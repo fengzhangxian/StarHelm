@@ -16,13 +16,38 @@ import (
 	"starhelm/internal/domain"
 )
 
-var (
-	voiceAtPrefixRe   = regexp.MustCompile(`(?:^|\s)@[\p{L}\p{N}_\-·.]{1,24}(?:\s+|$)`)
-	voiceURLOnlyRe    = regexp.MustCompile(`^https?://\S+$`)
-	voiceMediaOnlyRe  = regexp.MustCompile(`^(?:\[(?:图片|语音|文件|视频|表情|动画表情|链接|位置|卡片|钉钉文档|合并转发)\]\s*)+$`)
-	voiceMultiSpaceRe = regexp.MustCompile(`[ \t]{2,}`)
-	voiceMultiNLRe    = regexp.MustCompile(`\n{3,}`)
+const (
+	minVoiceSamplesToLearn = 3
+	maxDistillSamples      = 45
+	maxDistillSampleRunes  = 160
+	maxPromptExamples      = 6
+	maxPromptExampleRunes  = 120
 )
+
+var (
+	voiceAngleMentionRe = regexp.MustCompile(`<@[^>]{1,64}>`)
+	voiceMediaLinkRe    = regexp.MustCompile(`\[[^\]]{1,80}\]\((?:mediaId|fileId)=[^)]+\)`)
+	voiceAtTokenRe      = regexp.MustCompile(`(^|[\s,，:：;；(（])@[\p{L}\p{N}_\-·.()（）]{1,32}`)
+	voiceURLOnlyRe      = regexp.MustCompile(`^https?://\S+$`)
+	voiceMediaOnlyRe    = regexp.MustCompile(`^(?:\[(?:图片|图片消息|语音|语音消息|文件|文件消息|视频|视频消息|表情|动画表情|链接|位置|卡片|钉钉文档|合并转发)\]\s*)+$`)
+	voiceMultiSpaceRe   = regexp.MustCompile(`[ \t]{2,}`)
+	voiceMultiNLRe      = regexp.MustCompile(`\n{3,}`)
+)
+
+func stripDingTalkMentionsAndMedia(s string) string {
+	// 1. Strip DingTalk <@openDingTalkId> / <@all> placeholders and synthesized media tokens
+	s = voiceAngleMentionRe.ReplaceAllString(s, " ")
+	s = voiceMediaLinkRe.ReplaceAllString(s, " ")
+	// 2. Iteratively strip @name mentions (handles back-to-back "@A @B" and "@张三，看下")
+	for i := 0; i < 6; i++ {
+		next := voiceAtTokenRe.ReplaceAllString(s, "$1 ")
+		if next == s {
+			break
+		}
+		s = next
+	}
+	return s
+}
 
 // CleanDingTalkVoiceSampleText sanitizes a self-authored DingTalk message for style learning.
 // Returns ("", false) for noise (empty, media placeholders, pure URLs, code/JSON dumps, bot templates, or too short/long).
@@ -36,7 +61,7 @@ func CleanDingTalkVoiceSampleText(raw string) (string, bool) {
 	if strings.Contains(s, "```") || strings.Contains(s, "\tat ") || strings.Contains(s, "goroutine ") {
 		return "", false
 	}
-	for _, pfx := range []string{"【完成】", "【自动】", "【星舵】", "【告警】", "告警：", "[自动]", "{\"ok\":", "{\""} {
+	for _, pfx := range []string{"【完成】", "【自动】", "【星舵】", "【星舵自动化", "【告警】", "告警：", "[自动]", "{\"ok\":", "{\""} {
 		if strings.HasPrefix(s, pfx) {
 			return "", false
 		}
@@ -45,12 +70,13 @@ func CleanDingTalkVoiceSampleText(raw string) (string, bool) {
 		return "", false
 	}
 
-	// Strip @mentions so colleague names never leak into learned voice examples
 	lines := strings.Split(s, "\n")
 	cleanedLines := make([]string, 0, len(lines))
 	for _, ln := range lines {
-		ln = voiceAtPrefixRe.ReplaceAllString(ln, " ")
+		ln = stripDingTalkMentionsAndMedia(ln)
 		ln = voiceMultiSpaceRe.ReplaceAllString(strings.TrimSpace(ln), " ")
+		// Trim stray leading punctuation left behind after stripping "@张三，"
+		ln = strings.TrimLeft(ln, ",，:：;； ")
 		if ln == "" {
 			continue
 		}
@@ -94,7 +120,8 @@ func VoiceSampleExclusionKey(raw string) string {
 	cleaned, ok := CleanDingTalkVoiceSampleText(raw)
 	if !ok {
 		s := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
-		s = voiceAtPrefixRe.ReplaceAllString(s, " ")
+		s = stripDingTalkMentionsAndMedia(s)
+		s = strings.TrimLeft(strings.TrimSpace(s), ",，:：;； ")
 		cleaned = strings.TrimSpace(s)
 	}
 	if cleaned == "" {
@@ -109,11 +136,31 @@ func VoiceSampleExclusionKey(raw string) string {
 	return "vx_" + hex.EncodeToString(sum[:10])
 }
 
+// VoiceSamplesFingerprint computes a stable fingerprint over the current sample bank so scheduled
+// background learning skips redundant AI distillation when no samples changed.
+func VoiceSamplesFingerprint(samples []domain.DingTalkVoiceSample) string {
+	if len(samples) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(samples))
+	for _, s := range samples {
+		id := strings.TrimSpace(s.ID)
+		if id == "" {
+			id = VoiceSampleHash(s.ConvType, s.Text)
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	sum := sha1.Sum([]byte(strings.Join(ids, "|")))
+	return hex.EncodeToString(sum[:10])
+}
+
 // SelectDiverseVoiceSamples picks up to maxCount recent, diverse self-authored DingTalk samples
 // while preventing ultra-short acknowledgements ("好的"/"收到") from drowning out richer messages.
+// If non-short samples don't fill maxCount, overflow short samples backfill remaining slots.
 func SelectDiverseVoiceSamples(samples []domain.DingTalkVoiceSample, maxCount int) []domain.DingTalkVoiceSample {
 	if maxCount <= 0 {
-		maxCount = 60
+		maxCount = maxDistillSamples
 	}
 	arr := append([]domain.DingTalkVoiceSample(nil), samples...)
 	sort.SliceStable(arr, func(i, j int) bool {
@@ -126,6 +173,7 @@ func SelectDiverseVoiceSamples(samples []domain.DingTalkVoiceSample, maxCount in
 	}
 	shortCnt := 0
 	out := make([]domain.DingTalkVoiceSample, 0, min(maxCount, len(arr)))
+	var shortOverflow []domain.DingTalkVoiceSample
 	for _, s := range arr {
 		txt, ok := CleanDingTalkVoiceSampleText(s.Text)
 		if !ok {
@@ -135,20 +183,28 @@ func SelectDiverseVoiceSamples(samples []domain.DingTalkVoiceSample, maxCount in
 		if seenText[key] {
 			continue
 		}
-		rLen := len([]rune(txt))
-		if rLen <= 7 {
-			if shortCnt >= shortCap {
-				continue
-			}
-			shortCnt++
-		}
 		seenText[key] = true
 		cp := s
 		cp.Text = txt
-		out = append(out, cp)
+		if len([]rune(txt)) <= 7 {
+			if shortCnt < shortCap {
+				shortCnt++
+				out = append(out, cp)
+			} else {
+				shortOverflow = append(shortOverflow, cp)
+			}
+		} else {
+			out = append(out, cp)
+		}
 		if len(out) >= maxCount {
 			break
 		}
+	}
+	for _, cp := range shortOverflow {
+		if len(out) >= maxCount {
+			break
+		}
+		out = append(out, cp)
 	}
 	return out
 }
@@ -156,15 +212,19 @@ func SelectDiverseVoiceSamples(samples []domain.DingTalkVoiceSample, maxCount in
 // BuildLocalDingTalkVoiceProfile builds a deterministic statistical style profile directly from
 // real self-authored DingTalk messages (used when offline or as structural backing for AI distillation).
 func BuildLocalDingTalkVoiceProfile(samples []domain.DingTalkVoiceSample) domain.DingTalkVoiceProfile {
-	picked := SelectDiverseVoiceSamples(samples, 60)
+	picked := SelectDiverseVoiceSamples(samples, maxDistillSamples)
+	return buildLocalVoiceProfileFromPicked(len(samples), picked)
+}
+
+func buildLocalVoiceProfileFromPicked(totalSamples int, picked []domain.DingTalkVoiceSample) domain.DingTalkVoiceProfile {
 	now := time.Now().UTC()
 	prof := domain.DingTalkVoiceProfile{
-		SampleCount:        len(samples),
+		SampleCount:        totalSamples,
 		LearnedSampleCount: len(picked),
 		Engine:             "本地统计画像",
 		UpdatedAt:          now,
 	}
-	if len(picked) == 0 {
+	if len(picked) < minVoiceSamplesToLearn {
 		return prof
 	}
 
@@ -174,9 +234,10 @@ func BuildLocalDingTalkVoiceProfile(samples []domain.DingTalkVoiceSample) domain
 	hasActionVerb := 0
 	hasList := 0
 	hasTilde := 0
+	// Ordered longest-first so "我看下" matches before "看下" and never double-counts the same message.
 	phraseCandidates := []string{
-		"我看下", "看下", "收到", "好的", "可以", "没问题", "已处理", "已修复", "搞定了",
-		"麻烦", "辛苦", "谢谢", "稍等", "晚点", "复测", "确认下", "同步下", "先这样", "明白",
+		"我看下", "没问题", "已处理", "已修复", "搞定了", "确认下", "同步下", "先这样",
+		"看下", "收到", "好的", "可以", "麻烦", "辛苦", "谢谢", "稍等", "晚点", "复测", "明白",
 	}
 	phraseHits := map[string]int{}
 
@@ -198,9 +259,11 @@ func BuildLocalDingTalkVoiceProfile(samples []domain.DingTalkVoiceSample) domain
 		if strings.Contains(t, "\n") && (strings.Contains(t, "1.") || strings.Contains(t, "1、") || strings.Contains(t, "- ")) {
 			hasList++
 		}
+		remaining := t
 		for _, p := range phraseCandidates {
-			if strings.Contains(t, p) {
+			if strings.Contains(remaining, p) {
 				phraseHits[p]++
+				remaining = strings.ReplaceAll(remaining, p, " ")
 			}
 		}
 	}
@@ -260,7 +323,11 @@ func BuildLocalDingTalkVoiceProfile(samples []domain.DingTalkVoiceSample) domain
 		if hitList[i].v != hitList[j].v {
 			return hitList[i].v > hitList[j].v
 		}
-		return len([]rune(hitList[i].k)) > len([]rune(hitList[j].k))
+		li, lj := len([]rune(hitList[i].k)), len([]rune(hitList[j].k))
+		if li != lj {
+			return li > lj
+		}
+		return hitList[i].k < hitList[j].k
 	})
 	var freq []string
 	for _, it := range hitList {
@@ -270,7 +337,7 @@ func BuildLocalDingTalkVoiceProfile(samples []domain.DingTalkVoiceSample) domain
 		freq = append(freq, it.k)
 	}
 
-	examples := pickRepresentativeVoiceExamples(picked, 6)
+	examples := pickRepresentativeVoiceExamples(picked, maxPromptExamples)
 
 	prof.Ready = true
 	prof.Traits = dedupeCompactStrings(traits, 5)
@@ -284,7 +351,7 @@ func BuildLocalDingTalkVoiceProfile(samples []domain.DingTalkVoiceSample) domain
 
 func pickRepresentativeVoiceExamples(picked []domain.DingTalkVoiceSample, maxExamples int) []string {
 	if maxExamples <= 0 {
-		maxExamples = 6
+		maxExamples = maxPromptExamples
 	}
 	// Prefer a balanced mix: 2 concise (8..26 runes), 3 medium (27..95 runes), 1 detailed (96..200 runes)
 	var concise, medium, detailed, fallback []string
@@ -312,6 +379,7 @@ func pickRepresentativeVoiceExamples(picked []domain.DingTalkVoiceSample, maxExa
 	push(detailed, 1)
 	push(medium[min(3, len(medium)):], maxExamples)
 	push(concise[min(2, len(concise)):], maxExamples)
+	push(detailed[min(1, len(detailed)):], maxExamples)
 	push(fallback, maxExamples)
 	return dedupeCompactStrings(out, maxExamples)
 }
@@ -337,21 +405,32 @@ func dedupeCompactStrings(items []string, limit int) []string {
 	return out
 }
 
+func formatMultilineSampleIndented(text string, maxRunes int) string {
+	s := strings.TrimSpace(text)
+	if maxRunes > 0 {
+		s = truncate(s, maxRunes)
+	}
+	return strings.ReplaceAll(s, "\n", "\n    ")
+}
+
 // DistillDingTalkVoiceProfile analyzes the user's real self-authored DingTalk messages via AI
 // to build a reusable personal communication style profile. Falls back cleanly to local stats if AI is unavailable.
 func DistillDingTalkVoiceProfile(ctx context.Context, cfg domain.AppSettings, samples []domain.DingTalkVoiceSample, stations []domain.StationProbe) (domain.DingTalkVoiceProfile, error) {
-	picked := SelectDiverseVoiceSamples(samples, 60)
-	if len(picked) == 0 {
-		return domain.DingTalkVoiceProfile{SampleCount: 0}, errors.New("暂未采集到本人的钉钉聊天发言样本")
+	picked := SelectDiverseVoiceSamples(samples, maxDistillSamples)
+	if len(picked) < minVoiceSamplesToLearn {
+		return domain.DingTalkVoiceProfile{
+			SampleCount:        len(samples),
+			LearnedSampleCount: len(picked),
+		}, fmt.Errorf("本人真实钉钉发言样本不足（当前 %d/%d 条），请先在钉钉正常聊天或检查本机 dws 登录与本人别名配置", len(picked), minVoiceSamplesToLearn)
 	}
 
-	localBase := BuildLocalDingTalkVoiceProfile(samples)
+	localBase := buildLocalVoiceProfileFromPicked(len(samples), picked)
 
 	var b strings.Builder
 	b.WriteString("请分析以下「我本人」在钉钉群聊与单聊中的真实历史发言，提炼出我独特的日常沟通风格画像，供后续 AI 模仿我的真实口吻起草钉钉回复。\n\n")
 	b.WriteString("【分析要求】\n")
 	b.WriteString("1. 只总结语言风格、句式长短、开头/结尾习惯、语气温度、标点习惯、常用口头禅与表达结构；不要记录具体人名、项目机密或一次性业务数据。\n")
-	b.WriteString("2. representativeExamples 必须直接从下面样本中挑选 5~8 条最能体现我说话味道的原句（可轻微脱敏人名，严禁编造样本里没有的句子）。\n")
+	b.WriteString("2. representativeExamples 必须直接从下面样本中挑选 3~6 条最能体现我说话味道的原句（保留原始换行与标点，可轻微脱敏人名，严禁编造样本里没有的句子）。\n")
 	b.WriteString("3. 只输出严格合法的 JSON 对象，不要 markdown 代码块或额外解释，结构如下：\n")
 	b.WriteString(`{"summary":"1-2句自然中文总结我的钉钉沟通风格","styleGuide":"给AI模仿我口吻的详细写作指令（80-220字，覆盖语气、长度、标点、开头结尾、组织方式）","traits":["特征词1","特征词2","特征词3","特征词4"],"frequentPhrases":["高频用语1","高频用语2"],"avoidPatterns":["我从不使用的表达1","表达2"],"representativeExamples":["原句1","原句2"]}` + "\n\n")
 	b.WriteString(fmt.Sprintf("【本人近期真实钉钉发言样本（共 %d 条，按时间倒序）】\n", len(picked)))
@@ -360,8 +439,7 @@ func DistillDingTalkVoiceProfile(ctx context.Context, cfg domain.AppSettings, sa
 		if strings.EqualFold(s.ConvType, "dm") {
 			chTag = "单聊"
 		}
-		txt := strings.ReplaceAll(s.Text, "\n", " / ")
-		b.WriteString(fmt.Sprintf("%d. [%s] %s\n", i+1, chTag, txt))
+		b.WriteString(fmt.Sprintf("%d. [%s] %s\n", i+1, chTag, formatMultilineSampleIndented(s.Text, maxDistillSampleRunes)))
 	}
 
 	pref := strings.TrimSpace(cfg.PolishAgentStation)
@@ -418,7 +496,7 @@ func DistillDingTalkVoiceProfile(ctx context.Context, cfg domain.AppSettings, sa
 			}
 		}
 		if len(cleanedEx) >= 2 {
-			out.RepresentativeExamples = dedupeCompactStrings(cleanedEx, 8)
+			out.RepresentativeExamples = dedupeCompactStrings(cleanedEx, maxPromptExamples)
 		}
 	}
 	return out, nil
@@ -433,31 +511,23 @@ type distilledVoiceJSON struct {
 	RepresentativeExamples []string `json:"representativeExamples"`
 }
 
+// parseDistilledVoiceProfileJSON scans for the first valid JSON object matching the voice profile schema,
+// tolerating prose or markdown fences around it without breaking when surrounding prose contains '{' or '}'.
 func parseDistilledVoiceProfileJSON(raw string) (distilledVoiceJSON, error) {
 	s := strings.TrimSpace(raw)
-	// Strip markdown fences if model ignored instructions
-	if strings.HasPrefix(s, "```") {
-		if idx := strings.Index(s, "\n"); idx >= 0 {
-			s = s[idx+1:]
+	for offset := 0; offset < len(s); offset++ {
+		if s[offset] != '{' {
+			continue
 		}
-		if end := strings.LastIndex(s, "```"); end >= 0 {
-			s = s[:end]
+		dec := json.NewDecoder(strings.NewReader(s[offset:]))
+		var candidate distilledVoiceJSON
+		if err := dec.Decode(&candidate); err == nil {
+			if strings.TrimSpace(candidate.StyleGuide) != "" || strings.TrimSpace(candidate.Summary) != "" {
+				return candidate, nil
+			}
 		}
-		s = strings.TrimSpace(s)
 	}
-	start := strings.Index(s, "{")
-	end := strings.LastIndex(s, "}")
-	if start < 0 || end <= start {
-		return distilledVoiceJSON{}, errors.New("no JSON object found")
-	}
-	var out distilledVoiceJSON
-	if err := json.Unmarshal([]byte(s[start:end+1]), &out); err != nil {
-		return distilledVoiceJSON{}, err
-	}
-	if strings.TrimSpace(out.StyleGuide) == "" && strings.TrimSpace(out.Summary) == "" {
-		return distilledVoiceJSON{}, errors.New("empty voice profile payload")
-	}
-	return out, nil
+	return distilledVoiceJSON{}, errors.New("no valid voice profile JSON object found")
 }
 
 // FormatDingTalkVoicePromptBlock renders a learned personal voice profile into prompt guidance + few-shot anchors.
@@ -485,10 +555,10 @@ func FormatDingTalkVoicePromptBlock(p *domain.DingTalkVoiceProfile) string {
 	if len(p.RepresentativeExamples) > 0 {
 		b.WriteString("- 本人真实历史发言参考（仅模仿语气、节奏、长短与用词习惯，严禁照抄其中的无关业务内容）：\n")
 		for i, ex := range p.RepresentativeExamples {
-			if i >= 8 {
+			if i >= maxPromptExamples {
 				break
 			}
-			b.WriteString(fmt.Sprintf("  %d) %s\n", i+1, strings.ReplaceAll(strings.TrimSpace(ex), "\n", " / ")))
+			b.WriteString(fmt.Sprintf("  %d) %s\n", i+1, formatMultilineSampleIndented(ex, maxPromptExampleRunes)))
 		}
 	}
 	return b.String()

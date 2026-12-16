@@ -22,7 +22,9 @@ func TestDingTalkVoiceExclusionPreventsSelfFeedingLoop(t *testing.T) {
 	}
 	defer st.Close()
 
+	aiCalls := 0
 	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aiCalls++
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{
@@ -94,18 +96,37 @@ func TestDingTalkVoiceExclusionPreventsSelfFeedingLoop(t *testing.T) {
 		t.Fatalf("expected %d genuine samples after retroactive purge, got %d", len(humanMsgs), prof.SampleCount)
 	}
 
-	// 5. Learn profile (falls back cleanly to local stats without external AI/dws) and verify ZERO excluded text leaked in
+	// 5. Learn profile and verify ZERO excluded text leaked in + exact msgID exclusion + skip unchanged fingerprint
 	learned, err := s.LearnDingTalkVoiceProfile(ctx, true)
 	if err != nil {
 		t.Fatalf("LearnDingTalkVoiceProfile failed: %v", err)
 	}
-	if !learned.Ready || learned.LearnedSampleCount != len(humanMsgs) {
+	if !learned.Ready || learned.LearnedSampleCount != len(humanMsgs) || learned.LastSampleFingerprint == "" {
 		t.Fatalf("unexpected learned profile: %+v", learned)
 	}
 	for _, ex := range learned.RepresentativeExamples {
 		if strings.Contains(ex, "烦请协助复测确认") || strings.Contains(ex, "刚调通") {
 			t.Fatalf("excluded StarHelm reply leaked into learned examples: %q", ex)
 		}
+	}
+	// Non-forced second run with identical samples must skip redundant AI call via LastSampleFingerprint
+	callsBefore := aiCalls
+	if _, err := s.LearnDingTalkVoiceProfile(ctx, false); err != nil {
+		t.Fatalf("second LearnDingTalkVoiceProfile failed: %v", err)
+	}
+	if aiCalls != callsBefore {
+		t.Fatalf("expected unchanged fingerprint to skip AI call (before=%d after=%d)", callsBefore, aiCalls)
+	}
+	// Exact messageId exclusion must block even if DingTalk slightly altered text
+	s.MarkDingTalkVoiceExcluded(ctx, "open_msg_starhelm_99", "原始发送文案")
+	if added := s.RecordDingTalkVoiceSample(ctx, domain.DingTalkVoiceSample{
+		ID:       "open_msg_starhelm_99",
+		Text:     "钉钉略微改写过的回推文本",
+		ConvType: "group",
+		Source:   "stream",
+		SentAt:   time.Now().UTC(),
+	}); added {
+		t.Fatalf("expected exact openMessageId exclusion to block mutated echo")
 	}
 
 	// 6. Clearing voice profile must preserve exclusion ledger so history re-scans never re-learn old StarHelm replies

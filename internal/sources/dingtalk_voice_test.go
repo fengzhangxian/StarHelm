@@ -19,10 +19,16 @@ func TestCleanDingTalkVoiceSampleText(t *testing.T) {
 		ok   bool
 	}{
 		{"@张三 我看下日志，马上修", "我看下日志，马上修", true},
+		{"@张三 @李四 麻烦看下这个单子", "麻烦看下这个单子", true},
+		{"@张三，看下测试环境", "看下测试环境", true},
+		{"<@DbwUser1> <@all> 已部署测试环境", "已部署测试环境", true},
 		{"已发测试环境，麻烦复测下", "已发测试环境，麻烦复测下", true},
 		{"[图片]", "", false},
+		{"[图片消息](mediaId=abc123)", "", false},
+		{"[需求文档.pdf](fileId=f999)", "", false},
 		{"https://example.com/abc", "", false},
 		{"【完成】12-16 10:00 依据：已关闭", "", false},
+		{"【星舵自动化：日报】已完成", "", false},
 		{"```go\nfmt.Println(1)\n```", "", false},
 		{"111", "", false},
 		{"好", "", false},
@@ -37,12 +43,31 @@ func TestCleanDingTalkVoiceSampleText(t *testing.T) {
 }
 
 func TestVoiceSampleExclusionKeyMatchesAcrossMentionsAndWhitespace(t *testing.T) {
-	sent := "@张三 这个问题我刚修完，\n已发测试环境，麻烦复测下"
-	echoed := "这个问题我刚修完，   已发测试环境，麻烦复测下"
+	sent := "<@DbwUser1> @张三 @李四 这个问题我刚修完，\n已发测试环境，麻烦复测下"
+	echoed := "@张三，这个问题我刚修完，   已发测试环境，麻烦复测下"
 	k1 := VoiceSampleExclusionKey(sent)
 	k2 := VoiceSampleExclusionKey(echoed)
 	if k1 == "" || k1 != k2 {
 		t.Fatalf("expected identical exclusion keys, got k1=%q k2=%q", k1, k2)
+	}
+}
+
+func TestParseDistilledVoiceProfileJSONHandlesLeadingBraces(t *testing.T) {
+	raw := "提示：以下按 {summary} 格式输出：\n```json\n{\"summary\":\"干脆利落\",\"styleGuide\":\"短句直给\",\"traits\":[\"短句\"]}\n```\n说明：{done}"
+	got, err := parseDistilledVoiceProfileJSON(raw)
+	if err != nil || got.Summary != "干脆利落" || got.StyleGuide != "短句直给" {
+		t.Fatalf("parseDistilledVoiceProfileJSON failed: got=%+v err=%v", got, err)
+	}
+}
+
+func TestBuildLocalVoiceProfileRequiresMinThreeSamples(t *testing.T) {
+	now := time.Now().UTC()
+	p := BuildLocalDingTalkVoiceProfile([]domain.DingTalkVoiceSample{
+		{ID: "1", Text: "我看下日志", SentAt: now},
+		{ID: "2", Text: "已发测试环境", SentAt: now},
+	})
+	if p.Ready {
+		t.Fatalf("expected profile with <3 samples to stay not ready, got %+v", p)
 	}
 }
 

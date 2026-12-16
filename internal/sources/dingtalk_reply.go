@@ -1066,8 +1066,9 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		errHint := parseDWSErrorHint(rawText, execErr)
 		return fallback("dws 直发未完成：" + errHint)
 	}
-	// Check structured JSON error field even on exit 0
+	// Check structured JSON error field even on exit 0, and capture sent messageId when returned by dws
 	var obj map[string]any
+	sentMsgID := ""
 	if json.Unmarshal(extractJSONBlob(raw), &obj) == nil {
 		if errObj, ok := obj["error"].(map[string]any); ok {
 			msg := strAny(errObj["message"], errObj["hint"], errObj["reason"])
@@ -1078,6 +1079,17 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		if okVal, exists := obj["success"].(bool); exists && !okVal {
 			msg := strAny(obj["message"], obj["error"])
 			return fallback("dws 返回未成功：" + fallbackStr(msg, "请改用手动粘贴"))
+		}
+		sentMsgID = strAny(obj["openMessageId"], obj["messageId"], obj["msgId"], obj["processQueryKey"])
+		if sentMsgID == "" {
+			for _, subKey := range []string{"data", "result"} {
+				if sub, ok := obj[subKey].(map[string]any); ok {
+					if id := strAny(sub["openMessageId"], sub["messageId"], sub["msgId"], sub["processQueryKey"]); id != "" {
+						sentMsgID = id
+						break
+					}
+				}
+			}
 		}
 	}
 
@@ -1102,11 +1114,12 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		}
 	}
 	return domain.DingTalkReplyResult{
-		Sent:    true,
-		Method:  method,
-		Target:  targetDisp,
-		Message: msg,
-		Raw:     truncate(rawText, 600),
+		Sent:      true,
+		Method:    method,
+		Target:    targetDisp,
+		Message:   msg,
+		MessageID: sentMsgID,
+		Raw:       truncate(rawText, 600),
 	}, nil
 }
 

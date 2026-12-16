@@ -64,6 +64,13 @@ type Scheduler struct {
 	dwsProbeInFlight      atomic.Bool
 	dwsInstalling         atomic.Bool
 	dtVoiceMu              sync.Mutex
+	dtVoiceLoaded          bool
+	dtVoiceSamples         []domain.DingTalkVoiceSample
+	dtVoiceProfile         domain.DingTalkVoiceProfile
+	dtVoiceExcluded        []string
+	dtVoiceExcludedSet     map[string]bool
+	dtVoiceSampleCh        chan domain.DingTalkVoiceSample
+	dtVoiceEpoch           atomic.Uint64
 	dtVoiceLearning        atomic.Bool
 	dtVoiceLastAutoKick    time.Time
 	dtVoiceSkipHistoryScan bool
@@ -5303,16 +5310,27 @@ func (s *Scheduler) PolishDingTalkReply(ctx context.Context, req domain.PolishRe
 	if strings.TrimSpace(req.TaskID) != "" {
 		task, _ = s.store.GetTask(ctx, req.TaskID)
 	}
-	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") && req.VoiceProfile == nil {
+	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") && (req.VoiceProfile == nil || !req.VoiceProfile.Ready) {
 		prof := s.GetDingTalkVoiceProfile(ctx)
-		if !prof.Ready && !prof.Learning {
-			// Opportunistic first-use warm-up (bounded so it never stalls reply polishing)
-			if prof.SampleCount > 0 || sources.FindDWSBinary(cfg.DWSPath) != "" {
-				wCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-				if learned, err := s.LearnDingTalkVoiceProfile(wCtx, false); err == nil && learned.Ready {
-					prof = learned
-				}
-				cancel()
+		if !prof.Ready && prof.SampleCount >= 3 {
+			// Synthesize an instant (<1ms) local profile from cached samples without blocking reply polishing
+			samples := s.getVoiceSamplesSnapshot(ctx)
+			localProf := sources.BuildLocalDingTalkVoiceProfile(samples)
+			if localProf.Ready {
+				prof = localProf
+			}
+		}
+		if !prof.Ready && cfg.DingTalkVoiceLearnEnabled && !s.dtVoiceLearning.Load() {
+			// Trigger detached background learning so future replies get full AI-distilled voice without stalling this click
+			s.mu.Lock()
+			bgParent := s.bgCtx
+			s.mu.Unlock()
+			if bgParent != nil {
+				go func() {
+					lCtx, cancel := context.WithTimeout(bgParent, 90*time.Second)
+					defer cancel()
+					_, _ = s.LearnDingTalkVoiceProfile(lCtx, false)
+				}()
 			}
 		}
 		if prof.Ready {
@@ -5324,8 +5342,8 @@ func (s *Scheduler) PolishDingTalkReply(ctx context.Context, req domain.PolishRe
 	stations := append([]domain.StationProbe(nil), s.stations...)
 	s.mu.Unlock()
 	res, err := sources.PolishDingTalkReply(ctx, cfg, task, req, stations)
-	if err == nil && !res.Fallback && strings.TrimSpace(res.Reply) != "" {
-		// Exclude AI-polished outputs so even manual copy-paste into DingTalk never feeds back into "My Voice".
+	if err == nil && strings.TrimSpace(res.Reply) != "" {
+		// Exclude AI-polished AND fallback-template outputs so manual copy-paste into DingTalk never feeds back into "My Voice".
 		s.MarkDingTalkVoiceExcluded(ctx, "", res.Reply)
 	}
 	return res, err
@@ -5364,6 +5382,9 @@ func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkRe
 	res, err := sources.SendDingTalkReply(ctx, cfg, req, copyAndOpen)
 	if err != nil {
 		return res, err
+	}
+	if res.Sent && strings.TrimSpace(res.MessageID) != "" {
+		s.MarkDingTalkVoiceExcluded(ctx, res.MessageID, req.Content)
 	}
 	if strings.TrimSpace(req.TaskID) != "" {
 		modeStr := "群聊"
@@ -5581,6 +5602,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 	s.bgCtx = ctx
 	s.mu.Unlock()
 	defer s.dtWorker.Stop()
+	s.startDingTalkVoiceWorker(ctx)
 	s.reconcileOrphanedAutomationRuns(ctx)
 
 	tick := time.NewTicker(5 * time.Second)

@@ -208,16 +208,29 @@ function SwipeableTaskRow({
   onClose: () => void;
   children: React.ReactNode;
 }) {
-  const trayWidth = actions.length * 64 + 6;
+  const trayWidth = actions.length * 64;
   const tx = useRef(new Animated.Value(0)).current;
   const curOffsetRef = useRef(0);
+  const animSeqRef = useRef(0);
+  const draggingRef = useRef(false);
   const [trayMounted, setTrayMounted] = useState(Boolean(open && !disabled && actions.length > 0));
   const metaRef = useRef({ open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 });
   metaRef.current = { open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 };
 
   useEffect(() => {
-    const shouldBeOpen = Boolean(open && !disabled && actions.length > 0);
+    if (actions.length === 0) {
+      animSeqRef.current++;
+      draggingRef.current = false;
+      tx.stopAnimation();
+      tx.setValue(0);
+      curOffsetRef.current = 0;
+      setTrayMounted(false);
+      return;
+    }
+    if (draggingRef.current) return;
+    const shouldBeOpen = Boolean(open && !disabled);
     const target = shouldBeOpen ? -trayWidth : 0;
+    const seq = ++animSeqRef.current;
     curOffsetRef.current = target;
     if (shouldBeOpen) {
       setTrayMounted(true);
@@ -228,7 +241,7 @@ function SwipeableTaskRow({
       bounciness: 4,
       speed: 20,
     }).start(({ finished }) => {
-      if (finished && !shouldBeOpen && curOffsetRef.current === 0) {
+      if (finished && seq === animSeqRef.current && !draggingRef.current && !shouldBeOpen && curOffsetRef.current === 0 && !metaRef.current.open) {
         setTrayMounted(false);
       }
     });
@@ -245,7 +258,10 @@ function SwipeableTaskRow({
         if (!m.open && g.dx >= 0) return false;
         return true;
       },
+      onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
+        draggingRef.current = true;
+        animSeqRef.current++;
         tx.stopAnimation();
         setTrayMounted(true);
       },
@@ -253,14 +269,20 @@ function SwipeableTaskRow({
         const m = metaRef.current;
         const base = m.open ? -m.trayWidth : 0;
         const next = Math.max(-m.trayWidth - 18, Math.min(0, base + g.dx));
+        curOffsetRef.current = next;
         tx.setValue(next);
       },
       onPanResponderRelease: (_, g) => {
+        draggingRef.current = false;
         const m = metaRef.current;
+        const seq = ++animSeqRef.current;
         const base = m.open ? -m.trayWidth : 0;
         const endX = base + g.dx;
-        const shouldOpen = endX < -m.trayWidth * 0.36 || g.vx < -0.45;
+        // Asymmetric threshold: easy to open (~36% left swipe) AND easy to close (~35% right swipe)
+        const threshold = m.open ? -m.trayWidth * 0.65 : -m.trayWidth * 0.36;
+        const shouldOpen = endX < threshold || g.vx < -0.45;
         if (shouldOpen && g.vx <= 0.35) {
+          setTrayMounted(true);
           curOffsetRef.current = -m.trayWidth;
           Animated.spring(tx, { toValue: -m.trayWidth, useNativeDriver: true, bounciness: 4, speed: 20 }).start();
           if (!m.open) {
@@ -270,7 +292,7 @@ function SwipeableTaskRow({
         } else {
           curOffsetRef.current = 0;
           Animated.spring(tx, { toValue: 0, useNativeDriver: true, bounciness: 4, speed: 20 }).start(({ finished }) => {
-            if (finished && curOffsetRef.current === 0 && !metaRef.current.open) {
+            if (finished && seq === animSeqRef.current && !draggingRef.current && curOffsetRef.current === 0 && !metaRef.current.open) {
               setTrayMounted(false);
             }
           });
@@ -278,11 +300,14 @@ function SwipeableTaskRow({
         }
       },
       onPanResponderTerminate: () => {
+        draggingRef.current = false;
         const m = metaRef.current;
+        const seq = ++animSeqRef.current;
         const target = m.open ? -m.trayWidth : 0;
         curOffsetRef.current = target;
+        if (target !== 0) setTrayMounted(true);
         Animated.spring(tx, { toValue: target, useNativeDriver: true, bounciness: 4, speed: 20 }).start(({ finished }) => {
-          if (finished && target === 0 && curOffsetRef.current === 0 && !metaRef.current.open) {
+          if (finished && seq === animSeqRef.current && !draggingRef.current && target === 0 && curOffsetRef.current === 0 && !metaRef.current.open) {
             setTrayMounted(false);
           }
         });
@@ -306,7 +331,7 @@ function SwipeableTaskRow({
   });
 
   return (
-    <View style={styles.swipeWrap}>
+    <View style={[styles.swipeWrap, { overflow: trayMounted ? 'hidden' : 'visible' }]}>
       {trayMounted && (
         <Animated.View
           pointerEvents={open ? 'auto' : 'none'}
@@ -392,6 +417,10 @@ export function TasksScreen({
   const railAnim = useRef(new Animated.Value(0)).current;
 
   const online = conn.state === 'connected';
+  // Never leave a stale swipedTaskId eating taps after filter/search/mode/connection changes
+  useEffect(() => {
+    setSwipedTaskId('');
+  }, [filter, query, selectMode, dragTasks, online]);
   const readyStations = useMemo(() => stations.filter(s => s.ready), [stations]);
   const runningByStation = useMemo(() => {
     const map: Record<string, number> = {};
@@ -1018,6 +1047,9 @@ export function TasksScreen({
           data={filtered}
           keyExtractor={item => item.id}
           scrollEnabled={!dragTasks}
+          onScrollBeginDrag={() => {
+            if (swipedTaskId) setSwipedTaskId('');
+          }}
           initialNumToRender={10}
           maxToRenderPerBatch={10}
           windowSize={7}

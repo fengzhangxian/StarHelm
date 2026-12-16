@@ -622,6 +622,11 @@ func (s *Store) saveSettingsLocked(ctx context.Context, cfg *domain.AppSettings)
 	} else if cfg.AutoArchiveDays > 365 {
 		cfg.AutoArchiveDays = 365
 	}
+	if cfg.DingTalkVoiceLearnIntervalHours < 0 {
+		cfg.DingTalkVoiceLearnIntervalHours = 0
+	} else if cfg.DingTalkVoiceLearnIntervalHours > 720 {
+		cfg.DingTalkVoiceLearnIntervalHours = 720
+	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("store: encode settings: %w", err)

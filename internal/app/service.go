@@ -197,10 +197,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &incoming); err != nil {
 			return nil, err
 		}
+		var rawKeys map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &rawKeys)
 		var prevCfg domain.AppSettings
 		cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
 			prevCfg = *cur
 			next := incoming
+			if rawKeys != nil {
+				if _, ok := rawKeys["dingTalkVoiceLearnEnabled"]; !ok {
+					next.DingTalkVoiceLearnEnabled = cur.DingTalkVoiceLearnEnabled
+				}
+				if _, ok := rawKeys["dingTalkVoiceLearnIntervalHours"]; !ok {
+					next.DingTalkVoiceLearnIntervalHours = cur.DingTalkVoiceLearnIntervalHours
+				}
+			}
 			// Keep existing secrets when UI sends masked blank value while Has* remained true (§4.9)
 			if strings.TrimSpace(next.DidaToken) == "" && next.HasDidaToken {
 				next.DidaToken = cur.DidaToken

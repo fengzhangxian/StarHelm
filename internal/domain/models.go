@@ -1021,6 +1021,7 @@ type DingTalkReplyResult struct {
 	Method        string `json:"method"` // dws_group_reply | dws_dm_reply | dws_group | dws_dm | fallback_clipboard
 	Target        string `json:"target"`
 	Message       string `json:"message"`
+	MessageID     string `json:"messageId,omitempty"`
 	ClipboardText string `json:"clipboardText,omitempty"`
 	Raw           string `json:"raw,omitempty"`
 }
@@ -1047,6 +1048,7 @@ type DingTalkVoiceProfile struct {
 	RepresentativeExamples []string  `json:"representativeExamples,omitempty"`
 	SampleCount            int       `json:"sampleCount"`
 	LearnedSampleCount     int       `json:"learnedSampleCount"`
+	LastSampleFingerprint  string    `json:"lastSampleFingerprint,omitempty"`
 	Engine                 string    `json:"engine,omitempty"`
 	UpdatedAt              time.Time `json:"updatedAt,omitempty"`
 	LastCollectAt          time.Time `json:"lastCollectAt,omitempty"`

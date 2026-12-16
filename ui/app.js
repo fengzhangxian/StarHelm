@@ -4077,9 +4077,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     // Refresh Settings modal status dots without clobbering unsaved fields or user typing
-    if ($('#settingsModal').classList.contains('open') && !(document.activeElement && document.activeElement.closest('#settingsModal'))) {
-      captureActiveSettingsTab();
-      renderSettingsModal();
+    if ($('#settingsModal').classList.contains('open')) {
+      if (!(document.activeElement && document.activeElement.closest('#settingsModal'))) {
+        captureActiveSettingsTab();
+        renderSettingsModal();
+      } else {
+        renderSettingsDtVoiceCard();
+      }
     }
     if (ui.dockPreviewOpen && !drag.active && $('#dockOverlay')?.classList.contains('open')) {
       const dockSig = computeDockOverlaySig();
@@ -4116,6 +4120,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           engSel.value = [...engSel.options].some(o => o.value === curVal) ? curVal : '';
         }
       }
+      renderDtMyVoiceBar();
     } else if ($('#dtPolishEngineSel')) {
       delete $('#dtPolishEngineSel').dataset.sig;
     }
@@ -17089,37 +17094,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <button class="sw ${cfg.dingTalkVoiceLearnEnabled !== false ? 'on' : ''}" id="setDtVoiceLearnEnabled" type="button"></button>
           </div>
           ${cfg.dingTalkVoiceLearnEnabled !== false ? (() => {
-            const vp = ui.snap?.dingTalkVoiceProfile || {};
             const ivH = cfg.dingTalkVoiceLearnIntervalHours ?? 24;
-            const updStr = vp.updatedAt ? formatAutoTime(vp.updatedAt) : '';
-            const traitsHtml = Array.isArray(vp.traits) && vp.traits.length
-              ? `<div class="dt-voice-traits">${vp.traits.slice(0, 5).map(t => `<span class="dt-voice-trait">${esc(t)}</span>`).join('')}</div>`
-              : '';
-            const statusTxt = vp.learning
-              ? '正在采集并学习本人钉钉发言风格…'
-              : vp.ready
-                ? `已学习 ${vp.learnedSampleCount || vp.sampleCount || 0} 条真实发言（共收录 ${vp.sampleCount || 0} 条）${updStr ? ` · 更新于 ${updStr}` : ''}${vp.engine ? ` · ${vp.engine}` : ''}`
-                : (vp.sampleCount > 0 ? `已收集 ${vp.sampleCount} 条发言，待生成风格画像` : '尚未采集到本人钉钉发言样本');
+            const presets = [[12,'每 12 小时'],[24,'每天（推荐）'],[72,'每 3 天'],[168,'每周'],[0,'仅手动学习']];
+            const hasPreset = presets.some(([h]) => h === ivH);
+            const optsHtml = (hasPreset ? presets : [[ivH, `每 ${ivH} 小时（自定义）`], ...presets])
+              .map(([h, l]) => `<option value="${h}" ${ivH === h ? 'selected' : ''}>${l}</option>`).join('');
             return `
           <div class="s-row">
             <span>「我的口吻」自动学习周期</span>
             <select class="native-sel" id="setDtVoiceLearnInterval" style="height:28px;font-size:11.5px;width:280px">
-              ${[[12,'每 12 小时'],[24,'每天（推荐）'],[72,'每 3 天'],[168,'每周'],[0,'仅手动学习']].map(([h, l]) => `<option value="${h}" ${ivH === h ? 'selected' : ''}>${l}</option>`).join('')}
+              ${optsHtml}
             </select>
-          </div>
-          <div class="dt-voice-card">
-            <div class="dt-voice-bar-top">
-              <span class="dt-voice-bar-meta"><i class="s-dot ${vp.learning ? 'warn pulse' : (vp.ready ? 'ok' : 'muted')}"></i><span>${esc(statusTxt)}</span></span>
-              <span style="display:inline-flex;gap:6px;flex-shrink:0">
-                <button class="btn sm-mini-btn" id="btnLearnDtVoice" type="button"${vp.learning ? ' disabled' : ''}>${vp.learning ? '学习中…' : (vp.ready ? '立即重学' : '立即学习')}</button>
-                ${(vp.ready || vp.sampleCount > 0) ? `<button class="sb-mini-act" id="btnClearDtVoice" type="button"${vp.learning ? ' disabled' : ''}>重置</button>` : ''}
-              </span>
-            </div>
-            ${traitsHtml}
-            ${vp.summary ? `<div class="dt-voice-summary">${esc(vp.summary)}</div>` : ''}
-            ${vp.lastError ? `<div class="dt-voice-summary" style="color:var(--warn)">${esc(vp.lastError)}</div>` : ''}
           </div>`;
           })() : ''}
+          ${(cfg.dingTalkVoiceLearnEnabled !== false || ui.snap?.dingTalkVoiceProfile?.ready || (ui.snap?.dingTalkVoiceProfile?.sampleCount || 0) > 0) ? `<div class="dt-voice-card" id="settingsDtVoiceCard">${buildSettingsDtVoiceCardInnerHtml()}</div>` : ''}
           <div class="s-row">
             <span>定时兜底巡检周期（防休眠/断网漏消息）</span>
             <select class="native-sel" id="setDtFallbackMin" style="height:28px;font-size:11.5px;width:280px">
@@ -20455,28 +20443,40 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnDtLearnVoiceNow' || id === 'btnLearnDtVoice') {
-      const btn = e.target.closest('button');
-      const stopLoad = beginButtonLoading(btn, '学习中…');
+      if (ui.dtVoiceLearning) return;
+      ui.dtVoiceLearning = true;
+      renderDtMyVoiceBar();
+      renderSettingsDtVoiceCard();
       toast('正在从近期钉钉聊天记录学习你的沟通口吻…');
       callBackend('learnDingTalkVoice', { force: true }).then(prof => {
         if (ui.snap && prof) ui.snap.dingTalkVoiceProfile = prof;
-        renderDtMyVoiceBar();
-        if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
         toast(prof?.ready ? `「我的口吻」学习完成（基于 ${prof.learnedSampleCount || prof.sampleCount} 条发言）` : '已完成采集');
-      }).catch(err => {
+      }).catch(async err => {
         toast('口吻学习失败：' + (err?.message || err), 'warn');
+        try {
+          const latest = await callBackend('getDingTalkVoiceProfile', {});
+          if (ui.snap && latest) ui.snap.dingTalkVoiceProfile = latest;
+        } catch {}
+      }).finally(() => {
+        ui.dtVoiceLearning = false;
         renderDtMyVoiceBar();
-        if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
-      }).finally(() => stopLoad());
+        renderSettingsDtVoiceCard();
+      });
       return;
     }
     if (id === 'btnClearDtVoice') {
+      if (ui.dtVoiceClearing || ui.dtVoiceLearning) return;
+      ui.dtVoiceClearing = true;
+      renderSettingsDtVoiceCard();
       callBackend('clearDingTalkVoiceProfile', {}).then(prof => {
         if (ui.snap) ui.snap.dingTalkVoiceProfile = prof || { ready: false, sampleCount: 0 };
-        renderDtMyVoiceBar();
-        if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
         toast('已重置「我的口吻」学习画像');
-      }).catch(err => toast('重置失败：' + (err?.message || err), 'warn'));
+      }).catch(err => toast('重置失败：' + (err?.message || err), 'warn'))
+        .finally(() => {
+          ui.dtVoiceClearing = false;
+          renderDtMyVoiceBar();
+          renderSettingsDtVoiceCard();
+        });
       return;
     }
     if (id === 'btnDtPolish') { runDingTalkPolish(); return; }
@@ -24546,6 +24546,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     renderDtMyVoiceBar();
   }
 
+  function buildSettingsDtVoiceCardInnerHtml() {
+    const vp = ui.snap?.dingTalkVoiceProfile || {};
+    const isLearning = Boolean(ui.dtVoiceLearning || vp.learning);
+    const isClearing = Boolean(ui.dtVoiceClearing);
+    const updStr = vp.updatedAt ? formatAutoTime(vp.updatedAt) : '';
+    const traitsHtml = Array.isArray(vp.traits) && vp.traits.length
+      ? `<div class="dt-voice-traits">${vp.traits.slice(0, 5).map(t => `<span class="dt-voice-trait">${esc(t)}</span>`).join('')}</div>`
+      : '';
+    const statusTxt = isLearning
+      ? '正在采集并学习本人钉钉发言风格…'
+      : vp.ready
+        ? `已学习 ${vp.learnedSampleCount || vp.sampleCount || 0} 条真实发言（共收录 ${vp.sampleCount || 0} 条）${updStr ? ` · 更新于 ${updStr}` : ''}${vp.engine ? ` · ${vp.engine}` : ''}`
+        : (vp.sampleCount > 0 ? `已收集 ${vp.sampleCount} 条发言，待生成风格画像` : '尚未采集到本人钉钉发言样本');
+    return `
+      <div class="dt-voice-bar-top">
+        <span class="dt-voice-bar-meta"><i class="s-dot ${isLearning ? 'warn pulse' : (vp.ready ? 'ok' : 'muted')}"></i><span>${esc(statusTxt)}</span></span>
+        <span style="display:inline-flex;gap:6px;flex-shrink:0">
+          <button class="btn sm-mini-btn" id="btnLearnDtVoice" type="button"${(isLearning || isClearing) ? ' disabled' : ''}>${isLearning ? '学习中…' : (vp.ready ? '立即重学' : '立即学习')}</button>
+          ${(vp.ready || vp.sampleCount > 0) ? `<button class="sb-mini-act" id="btnClearDtVoice" type="button"${(isLearning || isClearing) ? ' disabled' : ''}>${isClearing ? '重置中…' : '重置'}</button>` : ''}
+        </span>
+      </div>
+      ${traitsHtml}
+      ${vp.summary ? `<div class="dt-voice-summary">${esc(vp.summary)}</div>` : ''}
+      ${vp.lastError ? `<div class="dt-voice-summary" style="color:var(--warn)">${esc(vp.lastError)}</div>` : ''}`;
+  }
+
+  function renderSettingsDtVoiceCard() {
+    const card = $('#settingsDtVoiceCard');
+    if (!card) return;
+    const html = buildSettingsDtVoiceCardInnerHtml();
+    if (card.dataset.sig !== html) {
+      card.dataset.sig = html;
+      card.innerHTML = html;
+    }
+  }
+
   function renderDtMyVoiceBar() {
     const bar = $('#dtMyVoiceBar');
     if (!bar) return;
@@ -24555,22 +24591,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     bar.style.display = 'flex';
     const vp = ui.snap?.dingTalkVoiceProfile || {};
+    const isLearning = Boolean(ui.dtVoiceLearning || vp.learning);
     const updStr = vp.updatedAt ? formatAutoTime(vp.updatedAt) : '';
     const traitsHtml = Array.isArray(vp.traits) && vp.traits.length
       ? `<div class="dt-voice-traits">${vp.traits.slice(0, 4).map(t => `<span class="dt-voice-trait">${esc(t)}</span>`).join('')}</div>`
       : '';
-    const metaTxt = vp.learning
+    const metaTxt = isLearning
       ? '正在学习你的钉钉口吻…'
       : vp.ready
         ? `已学习 ${vp.learnedSampleCount || vp.sampleCount || 0} 条钉钉发言${updStr ? ` · ${updStr}` : ''}`
         : (vp.sampleCount > 0 ? `已收集 ${vp.sampleCount} 条发言，润色时将自动提炼` : '尚未学习样本，可点右侧立即学习或直接润色');
-    bar.innerHTML = `
+    const html = `
       <div class="dt-voice-bar-top">
-        <span class="dt-voice-bar-meta"><i class="s-dot ${vp.learning ? 'warn pulse' : (vp.ready ? 'ok' : 'muted')}"></i><span>${esc(metaTxt)}</span></span>
-        <button type="button" class="sb-mini-act" id="btnDtLearnVoiceNow"${vp.learning ? ' disabled' : ''}>${vp.learning ? '学习中…' : (vp.ready ? '重新学习' : '立即学习')}</button>
+        <span class="dt-voice-bar-meta"><i class="s-dot ${isLearning ? 'warn pulse' : (vp.ready ? 'ok' : 'muted')}"></i><span>${esc(metaTxt)}</span></span>
+        <button type="button" class="sb-mini-act" id="btnDtLearnVoiceNow"${isLearning ? ' disabled' : ''}>${isLearning ? '学习中…' : (vp.ready ? '重新学习' : '立即学习')}</button>
       </div>
       ${traitsHtml}
-      ${vp.summary ? `<div class="dt-voice-summary">${esc(vp.summary)}</div>` : ''}`;
+      ${vp.summary ? `<div class="dt-voice-summary">${esc(vp.summary)}</div>` : ''}
+      ${vp.lastError ? `<div class="dt-voice-summary" style="color:var(--warn)">${esc(vp.lastError)}</div>` : ''}`;
+    if (bar.dataset.sig !== html) {
+      bar.dataset.sig = html;
+      bar.innerHTML = html;
+    }
   }
 
   function formatDingTalkPlainDraft(raw) {
@@ -24927,6 +24969,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (engEl) engEl.textContent = badge;
           renderDtVersionBar();
           syncDtSendBtnState();
+          if (reqStyle === 'my_voice' && !ui.snap?.dingTalkVoiceProfile?.ready) {
+            callBackend('getDingTalkVoiceProfile', {}).then(vp => {
+              if (ui.snap && vp) { ui.snap.dingTalkVoiceProfile = vp; renderDtMyVoiceBar(); }
+            }).catch(() => {});
+          }
         } else {
           toast('钉钉回复 AI 润色已完成，重新打开即可查看');
         }

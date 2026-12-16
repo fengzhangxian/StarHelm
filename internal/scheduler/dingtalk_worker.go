@@ -920,25 +920,26 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 	if kind == "direct" || kind == "group" {
 		w.rememberCIDType(meta.CID, kind)
 	}
-	// Passively learn user's authentic DingTalk phrasing from all self-authored messages (before todo triage filters)
-	if meta.IsSelf && !meta.IsBot && cfg.DingTalkVoiceLearnEnabled && strings.TrimSpace(meta.Text) != "" {
-		convType := "group"
-		if kind == "direct" || w.lookupCIDType(meta.CID) == "direct" {
-			convType = "dm"
+	// Passively learn user's authentic DingTalk phrasing from all self-authored messages (pre-filtered synchronously so noise never hits SQLite)
+	if meta.IsSelf && !meta.IsBot && cfg.DingTalkVoiceLearnEnabled {
+		if cleanedText, ok := sources.CleanDingTalkVoiceSampleText(meta.Text); ok {
+			convType := "group"
+			if kind == "direct" || w.lookupCIDType(meta.CID) == "direct" {
+				convType = "dm"
+			}
+			sentAt := time.Now().UTC()
+			if parsedTS, ok := sources.ParseDingTalkTime(meta.CreatedAt); ok {
+				sentAt = parsedTS.UTC()
+			}
+			w.sched.EnqueueDingTalkVoiceSample(domain.DingTalkVoiceSample{
+				ID:       strings.TrimSpace(meta.MsgID),
+				Text:     cleanedText,
+				ConvType: convType,
+				ConvName: strings.TrimSpace(meta.ConvName),
+				Source:   "stream",
+				SentAt:   sentAt,
+			})
 		}
-		sentAt := time.Now().UTC()
-		if parsedTS, ok := sources.ParseDingTalkTime(meta.CreatedAt); ok {
-			sentAt = parsedTS.UTC()
-		}
-		sample := domain.DingTalkVoiceSample{
-			ID:       strings.TrimSpace(meta.MsgID),
-			Text:     meta.Text,
-			ConvType: convType,
-			ConvName: strings.TrimSpace(meta.ConvName),
-			Source:   "stream",
-			SentAt:   sentAt,
-		}
-		go w.sched.RecordDingTalkVoiceSample(context.Background(), sample)
 	}
 	// Hot-backup for @me stream: if the group stream delivers a message explicitly @mentioning self,
 	// promote it to "at-me" immediately instead of waiting for (or risking a drop on) the at-me stream.

@@ -10283,11 +10283,11 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 
 .dt-voice-bar {
   margin-top: 6px; padding: 7px 9px; border-radius: 7px;
-  border: 1px solid var(--line); background: var(--surf-sub);
+  border: 1px solid var(--line); background: var(--surf-card);
   display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--text-2);
 }
 .dt-voice-bar-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.dt-voice-bar-meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-2); }
+.dt-voice-bar-meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 160px; color: var(--text-2); }
 .dt-voice-traits { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .dt-voice-trait {
   display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;

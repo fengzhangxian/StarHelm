@@ -10,6 +10,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
@@ -28,6 +29,8 @@ import type {
   PolishReplyRequest,
   PolishReplyResult,
 } from '../types';
+
+const KEY_DT_REPLY_STYLE = 'starhelm_dt_reply_style_v1';
 
 const POLISH_STYLES = [
   { id: 'my_voice', label: '我的口吻' },
@@ -119,16 +122,37 @@ export function DingTalkReplySheet({
   const userTouchedTargetRef = useRef(false);
   const userTouchedMentionsRef = useRef(false);
   const openSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
 
   useEffect(() => {
-    if (!visible) return;
+    mountedRef.current = true;
+    AsyncStorage.getItem(KEY_DT_REPLY_STYLE)
+      .then(saved => {
+        if (mountedRef.current && saved && POLISH_STYLES.some(s => s.id === saved)) {
+          setStyle(saved);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     const seq = ++openSeqRef.current;
+    setPolishing(false);
+    setSending(false);
+    if (!visible) return;
     userTouchedTargetRef.current = false;
     userTouchedMentionsRef.current = false;
     setFallbackResult(null);
     setTargetPickerOpen(false);
     setMentionPickerOpen(false);
     setMentionSearch('');
+    setCustomPrompt('');
+    setAiTag(false);
 
     const isDtSource = Boolean(task.source === 'dingtalk_dida' || task.dingTalkAnchor);
     const looksDm = Boolean(
@@ -302,22 +326,39 @@ export function DingTalkReplySheet({
     });
   };
 
+  const handleSelectStyle = (nextStyle: string) => {
+    setStyle(nextStyle);
+    AsyncStorage.setItem(KEY_DT_REPLY_STYLE, nextStyle).catch(() => {});
+  };
+
   const handleLearnVoice = async () => {
-    if (!online || learningVoice || !onLearnVoice) return;
+    if (!online || learningVoice || Boolean(voiceProfile?.learning) || !onLearnVoice) return;
     setLearningVoice(true);
     try {
       const prof = await onLearnVoice();
+      if (!mountedRef.current) return;
       if (prof) setVoiceProfile(prof);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } catch (e) {
-      Alert.alert('学习失败', e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && visibleRef.current) {
+        Alert.alert('学习失败', e instanceof Error ? e.message : String(e));
+      }
+      if (mountedRef.current && onLoadVoiceProfile) {
+        onLoadVoiceProfile()
+          .then(vp => {
+            if (mountedRef.current && vp) setVoiceProfile(vp);
+          })
+          .catch(() => {});
+      }
     } finally {
-      setLearningVoice(false);
+      if (mountedRef.current) setLearningVoice(false);
     }
   };
 
   const handlePolish = async () => {
     if (!online || polishing) return;
+    const seq = openSeqRef.current;
+    const reqStyle = style;
     const curVal = replyText.trim();
     const sourceDraft =
       polishedText && curVal === polishedText.trim() && originalText ? originalText : curVal;
@@ -329,10 +370,18 @@ export function DingTalkReplySheet({
       const res = await onPolish({
         taskId: task.id,
         draft: sourceDraft,
-        style,
-        customPrompt: style === 'custom' ? customPrompt.trim() : '',
+        style: reqStyle,
+        customPrompt: reqStyle === 'custom' ? customPrompt.trim() : '',
         target: targetName.trim(),
       });
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
+      if (reqStyle === 'my_voice' && onLoadVoiceProfile) {
+        onLoadVoiceProfile()
+          .then(vp => {
+            if (mountedRef.current && vp) setVoiceProfile(vp);
+          })
+          .catch(() => {});
+      }
       if (res?.fallback) {
         if (!curVal && res.reply) {
           setReplyText(res.reply);
@@ -349,9 +398,10 @@ export function DingTalkReplySheet({
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       }
     } catch (e) {
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       Alert.alert('润色失败', e instanceof Error ? e.message : String(e));
     } finally {
-      setPolishing(false);
+      if (mountedRef.current && openSeqRef.current === seq) setPolishing(false);
     }
   };
 
@@ -367,6 +417,7 @@ export function DingTalkReplySheet({
       Alert.alert('缺少目标', targetMode === 'dm' ? '请选择或输入单聊对象' : '请选择或输入目标群聊');
       return;
     }
+    const seq = openSeqRef.current;
     setSending(true);
     setFallbackResult(null);
     try {
@@ -384,21 +435,23 @@ export function DingTalkReplySheet({
         mentions: targetMode === 'group' ? mentions : [],
         atAll: targetMode === 'group' && atAll,
       });
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       if (res?.sent) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         onSentSuccess?.(res);
         onClose();
         const okMsg = res.message || '已发送到钉钉';
         setTimeout(() => {
-          Alert.alert('发送成功', okMsg);
+          if (mountedRef.current) Alert.alert('发送成功', okMsg);
         }, 120);
       } else {
         setFallbackResult(res);
       }
     } catch (e) {
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       Alert.alert('发送失败', e instanceof Error ? e.message : String(e));
     } finally {
-      setSending(false);
+      if (mountedRef.current && openSeqRef.current === seq) setSending(false);
     }
   };
 
@@ -715,7 +768,7 @@ export function DingTalkReplySheet({
             return (
               <Pressable
                 key={st.id}
-                onPress={() => setStyle(st.id)}
+                onPress={() => handleSelectStyle(st.id)}
                 style={[
                   styles.miniChip,
                   {
@@ -732,11 +785,13 @@ export function DingTalkReplySheet({
           })}
         </View>
 
-        {style === 'my_voice' && (
+        {style === 'my_voice' && (() => {
+          const isVoiceBusy = learningVoice || Boolean(voiceProfile?.learning);
+          return (
           <View style={[styles.voiceBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
             <View style={styles.voiceTop}>
               <Text style={{ color: theme.text2, fontSize: 12, flex: 1 }} numberOfLines={2}>
-                {learningVoice || voiceProfile?.learning
+                {isVoiceBusy
                   ? '正在从近期钉钉聊天记录学习你的口吻…'
                   : voiceProfile?.ready
                     ? `已学习 ${voiceProfile.learnedSampleCount || voiceProfile.sampleCount} 条发言${voiceProfile.traits?.length ? ` · ${voiceProfile.traits.slice(0, 3).join(' / ')}` : ''}`
@@ -746,25 +801,31 @@ export function DingTalkReplySheet({
               </Text>
               {onLearnVoice && (
                 <Pressable
-                  disabled={!online || learningVoice || Boolean(voiceProfile?.learning)}
+                  disabled={!online || isVoiceBusy}
                   onPress={() => void handleLearnVoice()}
                   style={[
                     styles.verChip,
                     {
                       backgroundColor: theme.accentSoft,
                       borderColor: theme.accentBorder,
-                      opacity: !online || learningVoice ? 0.5 : 1,
+                      opacity: !online || isVoiceBusy ? 0.5 : 1,
                     },
                   ]}
                 >
                   <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
-                    {learningVoice ? '学习中…' : voiceProfile?.ready ? '重学' : '立即学习'}
+                    {isVoiceBusy ? '学习中…' : voiceProfile?.ready ? '重学' : '立即学习'}
                   </Text>
                 </Pressable>
               )}
             </View>
+            {voiceProfile?.lastError ? (
+              <Text style={{ color: theme.warn, fontSize: 11, marginTop: 4 }} numberOfLines={2}>
+                {voiceProfile.lastError}
+              </Text>
+            ) : null}
           </View>
-        )}
+          );
+        })()}
 
         {style === 'custom' && (
           <TextInput
