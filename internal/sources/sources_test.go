@@ -78,11 +78,38 @@ func TestDingTalkParserAndCompletionNote(t *testing.T) {
 		t.Fatalf("unexpected completion format: %s", note)
 	}
 
-	// Yunxiao rich-text {"htmlValue":"..."} unwrapping & HTML stripping
+	// Yunxiao rich-text {"htmlValue":"..."} unwrapping & HTML -> Markdown conversion
 	rich := `{"htmlValue":" <article class=\"4ever-article\"> <p style=\"text-align:left;\">修复角色权限校验&amp;日志</p> <p>补充单测</p> </article>"}`
 	cleaned := cleanRichDescription(rich)
 	if strings.Contains(cleaned, "htmlValue") || strings.Contains(cleaned, "<p") || !strings.Contains(cleaned, "修复角色权限校验&日志") || !strings.Contains(cleaned, "补充单测") {
 		t.Fatalf("unexpected cleaned rich description: %q", cleaned)
+	}
+
+	// Full Yunxiao HTML with headings, bold, inline code, ordered + nested unordered lists
+	richFull := `{"htmlValue":"<article class=\"4ever-article\"><h3>问题背景</h3><p>线上进详情的 <code>detail_open</code> 走了攒批延迟。</p><h3>需要做什么（App 端）</h3><ol><li><p><strong>进详情立刻发 <code>detail_open</code></strong>：立即上报。</p></li><li><p><strong>想要和收藏接口带上推荐来源</strong>：调用 <code>POST /api/v1/want</code>：</p><ul><li><p>推荐入口：传 <code>source=\"recommendation\"</code>。</p></li><li><p>非推荐入口：传真实来源。</p></li></ul></li></ol><h3>目标</h3><ul><li><p>准确归因到推荐曝光。</p></li></ul></article>"}`
+	mdFull := cleanRichDescription(richFull)
+	for _, want := range []string{
+		"### 问题背景",
+		"`detail_open`",
+		"### 需要做什么（App 端）",
+		"1. **进详情立刻发 `detail_open`**：立即上报。",
+		"2. **想要和收藏接口带上推荐来源**：调用 `POST /api/v1/want`：",
+		"  - 推荐入口：传 `source=\"recommendation\"`。",
+		"  - 非推荐入口：传真实来源。",
+		"### 目标",
+		"- 准确归因到推荐曝光。",
+	} {
+		if !strings.Contains(mdFull, want) {
+			t.Fatalf("cleanRichDescription missing Markdown %q in:\n%s", want, mdFull)
+		}
+	}
+	// Pure plain-to-Markdown upgrade must NOT trigger a noisy "远端描述已修改" diff banner
+	legacyPlain := "问题背景\n线上进详情的 detail_open 走了攒批延迟。\n需要做什么（App 端）\n进详情立刻发 detail_open：立即上报。\n想要和收藏接口带上推荐来源：调用 POST /api/v1/want：\n推荐入口：传 source=\"recommendation\"。\n非推荐入口：传真实来源。\n目标\n准确归因到推荐曝光。"
+	if !isPureFormattingChange(legacyPlain, mdFull) {
+		t.Fatalf("expected legacy plain -> markdown upgrade to be treated as pure formatting change")
+	}
+	if isPureFormattingChange(legacyPlain, mdFull+"\n- 新增验收项") {
+		t.Fatalf("expected real text addition NOT to be treated as pure formatting change")
 	}
 }
 

@@ -269,6 +269,7 @@
           </div>
         </div>
       </div>
+      <div class="sb-drag-quick-dock" id="sbDragQuickDock" aria-hidden="true"></div>
       <div class="sb-scroll" id="sbScroll"></div>
       <div class="sb-footer">
         <div id="batchPillHost"></div>
@@ -1269,7 +1270,7 @@
 
   <!-- Dynamic Append Subtasks Modal (Drag-to-Active / Inspector / Context Menu) -->
   <div class="modal-layer" id="appendSubtaskModal">
-    <div class="modal-box medium-modal-box" role="dialog" aria-modal="true" aria-labelledby="asTitle">
+    <div class="modal-box medium-modal-box" data-drop-scope="appendsub" role="dialog" aria-modal="true" aria-labelledby="asTitle">
       <div class="modal-hd">
         <div>
           <h3 id="asTitle">追加待办到当前会话</h3>
@@ -1297,9 +1298,22 @@
         <div class="s-field dyn-note-field">
           <label for="asNote">
             <span>附言给智能体</span>
-            <span class="dyn-lbl-hint">可选 · Ctrl+Enter 提交</span>
+            <span class="dyn-lbl-hint">支持 / 调用技能与模板 · Ctrl+Enter 提交</span>
           </label>
-          <textarea class="native-ta dyn-note-ta" id="asNote" rows="3" placeholder="例如：新追加这项优先级更高，请先做这一项；或补充相关上下文说明..."></textarea>
+          <div class="slash-field-wrap">
+            <textarea class="native-ta dyn-note-ta" id="asNote" rows="3" placeholder="输入附言或按 / 调用技能与指令模板；支持直接粘贴截图或拖入文件..."></textarea>
+          </div>
+        </div>
+        <div class="dt-attach-zone as-attach-zone" id="asAttachZone">
+          <div class="dt-attach-hd">
+            <span class="dt-attach-lbl" id="asAttachLbl">附件</span>
+            <span class="dt-attach-acts">
+              <input id="asFilePicker" type="file" multiple style="display:none" />
+              <button type="button" class="sb-mini-act" id="btnAsPickFiles">+ 图片/文件</button>
+              <button type="button" class="sb-mini-act" id="btnAsClearFiles" style="display:none">清空</button>
+            </span>
+          </div>
+          <div id="asStagedHost" class="dt-staged-host"></div>
         </div>
       </div>
       <div class="modal-ft">

@@ -590,6 +590,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 
 /* Sidebar (Compact 2-Row Header) */
 .sidebar {
+  position: relative;
   display: flex; flex-direction: column; min-height: 0; min-width: 0;
   background: var(--surf-rail);
   border-right: 1px solid var(--line);
@@ -3582,6 +3583,19 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .kv-tr:last-child { border-bottom: none; }
 .kv-tr dt { color: var(--text-3); font-weight: 500; }
 .kv-tr dd { min-width: 0; color: var(--text-1); line-height: 1.62; word-break: break-word; white-space: pre-wrap; }
+.kv-tr dd:has(.md-body) { white-space: normal; }
+.kv-tr dd .md-body { font-size: calc(13px * var(--font-scale, 1)); line-height: 1.68; }
+.kv-tr dd .md-body h1,
+.kv-tr dd .md-body h2,
+.kv-tr dd .md-body h3,
+.kv-tr dd .md-body h4 { margin: 13px 0 6px; font-weight: 650; }
+.kv-tr dd .md-body h3 { font-size: calc(13.6px * var(--font-scale, 1)); }
+.kv-tr dd .md-body p { margin: 5px 0 7px; }
+.kv-tr dd .md-body ul,
+.kv-tr dd .md-body ol { margin: 5px 0 8px; padding-left: 20px; }
+.kv-tr dd .md-body li { margin: 4px 0; }
+.kv-tr dd .md-body li > ul { list-style-type: circle; margin: 4px 0 4px; }
+.kv-tr dd .md-body code.md-code { padding: 1px 6px; font-size: 0.87em; }
 
 /* Pinned Bottom Quick-Dispatch Dock (compact unified composer + single-line station pills) */
 .inbox-dispatch-dock {
@@ -6622,8 +6636,11 @@ body.has-open-dock .incoming-toast {
 .md-body h3 { font-size: calc(13.2px * var(--font-scale, 1)); color: var(--text-1); }
 .md-body h4 { font-size: calc(12.6px * var(--font-scale, 1)); color: var(--text-2); }
 .md-body ul, .md-body ol { margin: 5px 0 6px; padding-left: 20px; }
+.md-body ul { list-style-type: disc; }
+.md-body ol { list-style-type: decimal; }
 .md-body li { margin: 3px 0; }
 .md-body li > ul, .md-body li > ol { margin: 3px 0 4px; }
+.md-body li > ul { list-style-type: circle; }
 .md-body hr { border: none; border-top: 1px solid var(--line-hi); margin: 9px 0; }
 .md-body blockquote {
   margin: 6px 0; padding: 5px 10px; border-left: 3px solid var(--accent);
@@ -7708,6 +7725,101 @@ body.is-pointer-dragging.is-drag-from-shelved:not(.is-drag-dock-zone) .sb-drop-z
   outline: 1.5px solid rgba(167, 139, 250, 0.65);
   outline-offset: 2px;
   background: rgba(167, 139, 250, 0.06);
+}
+
+/* Floating Quick-Drop Group Dock pinned at top of sidebar while dragging any task */
+.sb-drag-quick-dock {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 108px;
+  z-index: 34;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--surf-panel) 92%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  opacity: 0;
+  transform: translateY(-8px) scale(0.98);
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.14s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.14s ease;
+}
+body.is-pointer-dragging:not(.is-drag-dock-zone) .sb-drag-quick-dock.is-open {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  visibility: visible;
+}
+.sb-qd-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.8px;
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+.sb-qd-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sb-qd-pill {
+  flex: 1 1 82px;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1.5px dashed var(--line-hi);
+  background: var(--surf-card);
+  color: var(--text-1);
+  font-size: 11.8px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.12s ease, box-shadow 0.12s ease, color 0.12s ease;
+}
+.sb-qd-pill .sb-qd-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent);
+}
+.sb-qd-pill.is-tone-shelve .sb-qd-dot { background: #a78bfa; }
+.sb-qd-pill.is-tone-review .sb-qd-dot { background: var(--warn); }
+.sb-qd-pill.is-tone-inbox .sb-qd-dot { background: var(--accent); }
+.sb-qd-pill.is-tone-done .sb-qd-dot { background: var(--ok); }
+.sb-qd-pill.is-tone-pin .sb-qd-dot { background: #f59e0b; }
+.sb-qd-pill.is-hot {
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-1);
+  transform: scale(1.03);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.sb-qd-pill.is-tone-shelve.is-hot {
+  border-color: #a78bfa;
+  background: rgba(167, 139, 250, 0.22);
+  box-shadow: 0 0 0 2px rgba(167, 139, 250, 0.28);
+}
+.sb-qd-pill.is-tone-done.is-hot {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 24%, transparent);
+}
+.sb-qd-pill.is-tone-review.is-hot {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 24%, transparent);
 }
 
 /* Tactile confirmation ripple on target card right after drop */

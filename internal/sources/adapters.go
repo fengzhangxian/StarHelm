@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -4903,54 +4902,6 @@ var (
 	multiSpaceRe     = regexp.MustCompile(`[ \t]{2,}`)
 	multiNewlineRe   = regexp.MustCompile(`\n{3,}`)
 )
-
-// cleanRichDescription unwraps Yunxiao {"htmlValue":"..."} / {"markdown":"..."} JSON payloads
-// and converts embedded HTML into clean, readable plain text.
-func cleanRichDescription(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
-		var obj map[string]any
-		if json.Unmarshal([]byte(s), &obj) == nil {
-			for _, k := range []string{"markdown", "text", "plainText", "htmlValue", "value", "content"} {
-				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
-					s = v
-					break
-				}
-			}
-		}
-	}
-	if strings.Contains(s, "<") && strings.Contains(s, ">") {
-		// Preserve inline <img src="..." alt="..."> as Markdown ![alt](src) in its exact original position in the text!
-		s = htmlImgTagRe.ReplaceAllStringFunc(s, func(tag string) string {
-			srcM := htmlAttrSrcRe.FindStringSubmatch(tag)
-			if len(srcM) < 2 || strings.TrimSpace(srcM[1]) == "" {
-				return ""
-			}
-			srcURL := strings.TrimSpace(srcM[1])
-			alt := "图片"
-			if altM := htmlAttrAltRe.FindStringSubmatch(tag); len(altM) > 1 && strings.TrimSpace(altM[1]) != "" {
-				alt = strings.TrimSpace(altM[1])
-			}
-			return "\n![" + alt + "](" + srcURL + ")\n"
-		})
-		s = htmlBlockBreakRe.ReplaceAllString(s, "\n")
-		s = htmlTagRe.ReplaceAllString(s, "")
-		s = html.UnescapeString(s)
-	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	lines := strings.Split(s, "\n")
-	var clean []string
-	for _, ln := range lines {
-		ln = strings.TrimSpace(multiSpaceRe.ReplaceAllString(ln, " "))
-		if ln != "" {
-			clean = append(clean, ln)
-		}
-	}
-	return multiNewlineRe.ReplaceAllString(strings.Join(clean, "\n"), "\n\n")
-}
 
 func extractJSONField(raw string, keys ...string) string {
 	var obj map[string]any

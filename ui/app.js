@@ -1765,7 +1765,7 @@
         continue;
       }
 
-      // Ordered or unordered list (supports -, *, +, •, <ol start>, and indented sub-bullets inside both OL & UL!)
+      // Ordered or unordered list (supports -, *, +, •, <ol start>, loose lists, continuation lines, and nested sub-lists!)
       const isOL = s => /^\s*\d+\.\s+/.test(s);
       const isUL = s => /^\s*[-*+•]\s+/.test(s);
       const indentOf = s => (s.match(/^(\s*)/)?.[1] || '').replace(/\t/g, '  ').length;
@@ -1776,34 +1776,65 @@
         const items = [];
         while (i < lines.length) {
           const cur = lines[i];
-          if (!cur.trim()) break;
+          if (!cur.trim()) {
+            const nxt = lines[i + 1];
+            if (nxt && (isOL(nxt) || isUL(nxt))) {
+              const nInd = indentOf(nxt);
+              const continuesRoot = (rootTag === 'ol' && isOL(nxt) && nInd <= baseIndent + 1)
+                || (rootTag === 'ul' && isUL(nxt) && nInd <= baseIndent + 1);
+              const continuesSub = items.length > 0 && (
+                (rootTag === 'ol' && (isUL(nxt) || (isOL(nxt) && nInd > baseIndent + 1))) ||
+                (rootTag === 'ul' && nInd > baseIndent + 1)
+              );
+              if (continuesRoot || continuesSub) {
+                i++;
+                continue;
+              }
+            }
+            break;
+          }
           const ind = indentOf(cur);
           if (rootTag === 'ol' && isOL(cur) && ind <= baseIndent + 1) {
-            items.push({ text: cur.replace(/^\s*\d+\.\s+/, ''), sub: [] });
+            items.push({ text: cur.replace(/^\s*\d+\.\s+/, ''), sub: [], subTag: 'ul' });
             i++;
           } else if (rootTag === 'ol' && (isUL(cur) || (isOL(cur) && ind > baseIndent + 1)) && items.length) {
-            items[items.length - 1].sub.push(cur.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ''));
+            const it = items[items.length - 1];
+            if (!it.sub.length) it.subTag = isOL(cur) ? 'ol' : 'ul';
+            it.sub.push(cur.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ''));
             i++;
           } else if (rootTag === 'ul' && (isUL(cur) || isOL(cur)) && ind > baseIndent + 1 && items.length) {
-            items[items.length - 1].sub.push(cur.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ''));
+            const it = items[items.length - 1];
+            if (!it.sub.length) it.subTag = isOL(cur) ? 'ol' : 'ul';
+            it.sub.push(cur.replace(/^\s*(?:[-*+•]|\d+\.)\s+/, ''));
             i++;
           } else if (rootTag === 'ul' && isUL(cur)) {
-            items.push({ text: cur.replace(/^\s*[-*+•]\s+/, ''), sub: [] });
+            items.push({ text: cur.replace(/^\s*[-*+•]\s+/, ''), sub: [], subTag: 'ul' });
+            i++;
+          } else if (ind >= baseIndent + 2 && items.length && !/^(?:#{1,6}\s|```|---|\*\*\*|>)/.test(cur.trim())) {
+            const it = items[items.length - 1];
+            if (it.sub.length) it.sub[it.sub.length - 1] += '\n' + cur.trim();
+            else it.text += '\n' + cur.trim();
             i++;
           } else {
             break;
           }
         }
         const renderListItem = txt => {
-          const mChk = txt.match(/^\[([ xX])\]\s+([\s\S]+)$/);
-          if (mChk) {
-            const done = mChk[1].toLowerCase() === 'x';
-            return `<span class="md-chk${done ? ' is-done' : ''}">${done ? '☑' : '☐'}</span>${inline(mChk[2])}`;
-          }
-          return inline(txt);
+          const parts = String(txt || '').split('\n');
+          return parts.map((p, pIdx) => {
+            if (pIdx === 0) {
+              const mChk = p.match(/^\[([ xX])\]\s+([\s\S]+)$/);
+              if (mChk) {
+                const done = mChk[1].toLowerCase() === 'x';
+                return `<span class="md-chk${done ? ' is-done' : ''}">${done ? '☑' : '☐'}</span>${inline(mChk[2])}`;
+              }
+            }
+            return inline(p);
+          }).join('<br />');
         };
         const htmlItems = items.map(it => {
-          const subHtml = it.sub.length ? `<ul>${it.sub.map(sub => `<li>${renderListItem(sub)}</li>`).join('')}</ul>` : '';
+          const stTag = it.subTag === 'ol' ? 'ol' : 'ul';
+          const subHtml = it.sub.length ? `<${stTag}>${it.sub.map(sub => `<li>${renderListItem(sub)}</li>`).join('')}</${stTag}>` : '';
           return `<li>${renderListItem(it.text)}${subHtml}</li>`;
         }).join('');
         const startAttr = rootTag === 'ol' && olStartNum > 1 ? ` start="${olStartNum}"` : '';
@@ -10569,7 +10600,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function getSlashCatalogForInput(inp) {
-    const isTaskComposer = inp && (inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput' || inp.id === 'autoPrompt');
+    const isTaskComposer = inp && (inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'asNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput' || inp.id === 'autoPrompt');
     const seen = new Set();
     const out = [];
     const pushItem = (it, kind) => {
@@ -10654,7 +10685,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const newPos = inp.value.length;
       try { inp.setSelectionRange(newPos, newPos); } catch {}
     }
-    if (inp.id !== 'autoPrompt' && inp.id !== 'nlDesc' && inp.id !== 'pfNote') {
+    if (inp.id !== 'autoPrompt' && inp.id !== 'nlDesc' && inp.id !== 'pfNote' && inp.id !== 'asNote') {
       autoGrowTextarea(inp);
     }
     inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -11163,7 +11194,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       : { top: 44, bottom: Math.min(window.innerHeight - 36, footTop), left: 12, right: window.innerWidth - 12 };
     const maxCap = modalBox ? 204 : 262;
     const menuH = Math.min(maxCap, menu.scrollHeight || 200);
-    const preferBelow = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote';
+    const preferBelow = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'asNote';
     const padB = modalBox ? 10 : 12;
     const spaceBelow = Math.max(0, bounds.bottom - r.bottom - padB);
     const spaceAbove = Math.max(0, r.top - bounds.top - padB);
@@ -11250,7 +11281,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.slashActiveInput = inp;
     ui.slashMenuItems = matches;
     if (ui.slashMenuIdx >= matches.length) ui.slashMenuIdx = 0;
-    const isTaskComposer = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput' || inp.id === 'autoPrompt';
+    const isTaskComposer = inp.id === 'nlDesc' || inp.id === 'nlTitle' || inp.id === 'pfNote' || inp.id === 'asNote' || inp.id === 'inboxQuickInput' || inp.id === 'rwFeedbackInput' || inp.id === 'autoPrompt';
     const tplCnt = typeof getPromptTemplates === 'function' ? getPromptTemplates().length : 0;
     const hdTitle = isTaskComposer ? `指令模板 / 技能 / 命令（共 ${matches.length} 项）` : `指令模板、技能与命令（共 ${matches.length} 项）`;
     const hdKeys = '↑↓ · Tab/Enter · Esc';
@@ -12836,7 +12867,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <dl class="kv-table">
           ${fullFields.map(f => {
             const isDesc = f.k === '描述' || f.k === '说明' || f.k === '需求描述';
-            return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd${isDesc ? ` class="kv-inline-dd" data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
+            return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd class="${isDesc ? 'kv-inline-dd md-prose' : 'md-prose'}"${isDesc ? ` data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
           }).join('')}
           ${showFullProgress ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
           <div class="kv-tr"><dt>派发补充/备注</dt><dd class="kv-inline-dd ${hasNotes ? '' : 'is-empty-hint'}" data-inline-edit="extraNotes" data-inline-task="${esc(t.id)}" title="双击直接编辑本地备注">${hasNotes ? renderMarkdown(t.extraNotes, t.id) : '双击添加本地备注…'}</dd></div>
@@ -13361,7 +13392,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <dl class="kv-table">
                     ${displayFields.map(f => {
                       const isDesc = f.k === '描述' || f.k === '说明';
-                      return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd${isDesc ? ` class="kv-inline-dd" data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
+                      return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd class="${isDesc ? 'kv-inline-dd md-prose' : 'md-prose'}"${isDesc ? ` data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
                     }).join('')}
                     ${(t.latestProgress && !isLatestProgressCoveredByComments(t)) ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
                     <div class="kv-tr"><dt>本地备注</dt><dd class="kv-inline-dd ${t.extraNotes ? '' : 'is-empty-hint'}" data-inline-edit="extraNotes" data-inline-task="${esc(t.id)}" title="双击直接编辑本地备注">${t.extraNotes ? renderMarkdown(t.extraNotes, t.id) : '双击添加本地备注…'}</dd></div>
@@ -18085,8 +18116,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     pending:false, active:false, startX:0, startY:0, tx:0, ty:0, cx:0, cy:0,
     scale:1, tScale:1, rot:0, ids:[], rect:null, els:[], floatEl:null,
     subEl:null, liveTargetEl:null, floatW:236, floatH:66,
-    bays:[], dockAppendPills:[], taskTargets:[],
-    sidebarRect:null, sbScrollRect:null, shelveRect:null, restoreReviewRect:null, restoreInboxRect:null,
+    bays:[], dockAppendPills:[], taskTargets:[], quickDockZones:[],
+    sidebarRect:null, sbScrollRect:null, quickDockRect:null, shelveRect:null, restoreReviewRect:null, restoreInboxRect:null, dropZoneTargetRect:null,
     dragMode:'inbox', dropZone:null,
     hasAnyAppendTarget:false, hasReadyStation:false, dockOpen:false,
     sidebarGeomDirty:false, lastHitTs:0, lastFrameTs:0,
@@ -18094,11 +18125,66 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   };
   let suppressClick = false;
 
+  function renderSidebarQuickDropDock(draggedTasks, dragMode) {
+    const dock = $('#sbDragQuickDock');
+    const sc = $('#sbScroll');
+    if (!dock) return;
+    const isSingle = draggedTasks.length === 1;
+    const first = draggedTasks[0];
+    const pills = [];
+    if (dragMode === 'shelved') {
+      pills.push({ zone: 'unshelve-review', label: '待验收', tone: 'review' });
+      pills.push({ zone: 'unshelve-inbox', label: '待派发', tone: 'inbox' });
+      if (isSingle) pills.push({ zone: 'done', label: '直接完成', tone: 'done' });
+    } else if (dragMode === 'active') {
+      pills.push({ zone: 'shelve', label: '搁置', tone: 'shelve' });
+      if (isSingle) {
+        pills.push({ zone: 'reset-inbox', label: first?.st === 'queued' ? '撤回待派发' : '退回待派发', tone: 'inbox' });
+        pills.push({ zone: 'done', label: first?.source === 'yunxiao' ? '流转 / 完结' : '验收 / 完成', tone: 'done' });
+      }
+    } else {
+      pills.push({ zone: 'shelve', label: draggedTasks.length >= 2 ? `搁置 (${draggedTasks.length})` : '搁置', tone: 'shelve' });
+      if (isSingle) {
+        pills.push({ zone: 'pin', label: first?.pinned ? '取消置顶' : '置顶', tone: 'pin' });
+        pills.push({ zone: 'done', label: first?.source === 'yunxiao' ? '流转 / 完结' : '直接完成', tone: 'done' });
+      }
+    }
+    if (!pills.length) {
+      dock.classList.remove('is-open');
+      dock.innerHTML = '';
+      return;
+    }
+    if (sc) {
+      dock.style.top = `${Math.max(48, sc.offsetTop + 6)}px`;
+    }
+    dock.innerHTML = `<div class="sb-qd-hd"><span>快捷移至分组</span><span>松手即生效</span></div><div class="sb-qd-grid">${pills.map(p =>
+      `<div class="sb-qd-pill is-tone-${p.tone}" data-qd-zone="${p.zone}"><span class="sb-qd-dot"></span><span>${esc(p.label)}</span></div>`
+    ).join('')}</div>`;
+    dock.classList.add('is-open');
+  }
+
   function cacheDragSidebarTargets() {
     const sb = $('#taskSidebar');
     const sc = $('#sbScroll');
+    const qd = $('#sbDragQuickDock');
     drag.sidebarRect = sb ? sb.getBoundingClientRect() : null;
     drag.sbScrollRect = sc ? sc.getBoundingClientRect() : null;
+    drag.quickDockRect = (qd && qd.classList.contains('is-open')) ? qd.getBoundingClientRect() : null;
+    const qdZones = [];
+    if (qd && qd.classList.contains('is-open')) {
+      qd.querySelectorAll('.sb-qd-pill[data-qd-zone]').forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          qdZones.push({
+            el,
+            zone: el.dataset.qdZone,
+            left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+            cx: r.left + r.width / 2, cy: r.top + r.height / 2,
+          });
+        }
+      });
+    }
+    drag.quickDockZones = qdZones;
     drag.shelveRect = null;
     drag.restoreReviewRect = null;
     drag.restoreInboxRect = null;
@@ -18209,6 +18295,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     document.querySelectorAll('#sbScroll .row-item.is-append-target').forEach(el => {
       el.classList.remove('is-append-target');
     });
+    document.querySelectorAll('#sbDragQuickDock .sb-qd-pill.is-hot').forEach(el => {
+      el.classList.remove('is-hot');
+    });
     $('#sbShelvedGroup')?.classList.remove('is-drop-hot');
     $('#sbAttnGroup')?.classList.remove('is-drop-hot');
     $('#sbInboxGroup')?.classList.remove('is-drop-hot');
@@ -18300,25 +18389,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function hitTestCached(px, py) {
-    let bay = null, hatch = null, appendTaskId = null, appendSource = null, appendTitle = '', dropZone = null;
+    let bay = null, hatch = null, appendTaskId = null, appendSource = null, appendTitle = '', dropZone = null, dropZoneTargetRect = null;
 
     if (!drag.dockOpen) {
-      // Zone 1: Left Sidebar — Shelve / Restore drop zones + Append Targets
-      if (drag.shelveRect && px >= drag.shelveRect.left && px <= drag.shelveRect.right && py >= drag.shelveRect.top && py <= drag.shelveRect.bottom) {
-        dropZone = 'shelve';
-      } else if (drag.restoreReviewRect && px >= drag.restoreReviewRect.left && px <= drag.restoreReviewRect.right && py >= drag.restoreReviewRect.top && py <= drag.restoreReviewRect.bottom) {
-        dropZone = 'unshelve-review';
-      } else if (drag.restoreInboxRect && px >= drag.restoreInboxRect.left && px <= drag.restoreInboxRect.right && py >= drag.restoreInboxRect.top && py <= drag.restoreInboxRect.bottom) {
-        dropZone = 'unshelve-inbox';
-      } else {
-        for (let i = 0; i < drag.taskTargets.length; i++) {
-          const tgt = drag.taskTargets[i];
-          const r = tgt.rect;
-          if (px >= r.left && px <= r.right && py >= r.top && py <= r.bottom) {
-            appendTaskId = tgt.id;
-            appendSource = 'sidebar';
-            appendTitle = tgt.title;
-            break;
+      // Zone 1: Left Sidebar — Floating Quick-Drop Group Dock first (zero scrolling needed!), then inline group zones & append targets
+      for (let i = 0; i < drag.quickDockZones.length; i++) {
+        const q = drag.quickDockZones[i];
+        if (px >= q.left && px <= q.right && py >= q.top && py <= q.bottom) {
+          dropZone = q.zone;
+          dropZoneTargetRect = q;
+          break;
+        }
+      }
+      if (!dropZone) {
+        if (drag.shelveRect && px >= drag.shelveRect.left && px <= drag.shelveRect.right && py >= drag.shelveRect.top && py <= drag.shelveRect.bottom) {
+          dropZone = 'shelve';
+          dropZoneTargetRect = drag.shelveRect;
+        } else if (drag.restoreReviewRect && px >= drag.restoreReviewRect.left && px <= drag.restoreReviewRect.right && py >= drag.restoreReviewRect.top && py <= drag.restoreReviewRect.bottom) {
+          dropZone = 'unshelve-review';
+          dropZoneTargetRect = drag.restoreReviewRect;
+        } else if (drag.restoreInboxRect && px >= drag.restoreInboxRect.left && px <= drag.restoreInboxRect.right && py >= drag.restoreInboxRect.top && py <= drag.restoreInboxRect.bottom) {
+          dropZone = 'unshelve-inbox';
+          dropZoneTargetRect = drag.restoreInboxRect;
+        } else {
+          for (let i = 0; i < drag.taskTargets.length; i++) {
+            const tgt = drag.taskTargets[i];
+            const r = tgt.rect;
+            if (px >= r.left && px <= r.right && py >= r.top && py <= r.bottom) {
+              appendTaskId = tgt.id;
+              appendSource = 'sidebar';
+              appendTitle = tgt.title;
+              break;
+            }
           }
         }
       }
@@ -18354,18 +18456,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
 
-    if (bay === drag.bay && hatch === drag.hatch && appendTaskId === drag.appendTaskId && appendSource === drag.appendSource && dropZone === drag.dropZone) return;
+    if (bay === drag.bay && hatch === drag.hatch && appendTaskId === drag.appendTaskId && appendSource === drag.appendSource && dropZone === drag.dropZone && dropZoneTargetRect === drag.dropZoneTargetRect) return;
     drag.bay = bay;
     drag.hatch = hatch;
     drag.appendTaskId = appendTaskId;
     drag.appendSource = appendSource;
     drag.dropZone = dropZone;
+    drag.dropZoneTargetRect = dropZoneTargetRect;
     drag.tScale = (bay || appendTaskId || dropZone) ? 0.93 : 1;
 
     // Only mutate DOM classes & hint text when the hovered target actually changes!
-    $('#sbShelvedGroup')?.classList.toggle('is-drop-hot', dropZone === 'shelve');
-    $('#sbAttnGroup')?.classList.toggle('is-drop-hot', dropZone === 'unshelve-review');
-    $('#sbInboxGroup')?.classList.toggle('is-drop-hot', dropZone === 'unshelve-inbox');
+    for (let i = 0; i < drag.quickDockZones.length; i++) {
+      const q = drag.quickDockZones[i];
+      q.el.classList.toggle('is-hot', Boolean(dropZone && dropZoneTargetRect === q));
+    }
+    $('#sbShelvedGroup')?.classList.toggle('is-drop-hot', dropZone === 'shelve' && dropZoneTargetRect === drag.shelveRect);
+    $('#sbAttnGroup')?.classList.toggle('is-drop-hot', dropZone === 'unshelve-review' && dropZoneTargetRect === drag.restoreReviewRect);
+    $('#sbInboxGroup')?.classList.toggle('is-drop-hot', dropZone === 'unshelve-inbox' && dropZoneTargetRect === drag.restoreInboxRect);
     for (let i = 0; i < drag.taskTargets.length; i++) {
       const tgt = drag.taskTargets[i];
       tgt.el.classList.toggle('is-append-target', appendSource === 'sidebar' && tgt.id === appendTaskId);
@@ -18396,6 +18503,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         hint = '→ 松手恢复到「待验收」';
       } else if (dropZone === 'unshelve-inbox') {
         hint = '→ 松手恢复到「待派发」';
+      } else if (dropZone === 'reset-inbox') {
+        hint = '→ 松手退回「待派发」';
+      } else if (dropZone === 'done') {
+        hint = '→ 松手进入验收 / 完结';
+      } else if (dropZone === 'pin') {
+        const firstT = (ui.snap?.tasks || []).find(x => x.id === drag.ids[0]);
+        hint = firstT?.pinned ? '→ 松手取消置顶' : '→ 松手置顶到顶部';
       } else if (appendTaskId) {
         const shortTitle = appendTitle.length > 18 ? appendTitle.slice(0, 18) + '…' : appendTitle;
         hint = drag.ids.length >= 2
@@ -18419,18 +18533,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const dt = drag.lastFrameTs ? Math.min(0.05, Math.max(0.004, (now - drag.lastFrameTs) / 1000)) : 0.016;
     drag.lastFrameTs = now;
 
-    // Smooth sidebar edge auto-scroll when dragging near top/bottom of #sbScroll in append zone
+    // Smooth sidebar edge auto-scroll (quadratic ramp near top/bottom edge; pauses while hovering the Floating Quick-Drop Dock!)
     if (!drag.dockOpen && drag.sbScrollRect) {
       const sr = drag.sbScrollRect;
-      if (drag.tx >= sr.left && drag.tx <= sr.right) {
-        const edge = 46;
+      const qdr = drag.quickDockRect;
+      const inQuickDock = Boolean(qdr && drag.tx >= qdr.left - 4 && drag.tx <= qdr.right + 4 && drag.ty >= qdr.top - 4 && drag.ty <= qdr.bottom + 4);
+      if (!inQuickDock && drag.tx >= sr.left && drag.tx <= sr.right) {
+        const edge = 54;
+        const topBoundary = qdr ? Math.max(sr.top, qdr.bottom + 2) : sr.top;
         let delta = 0;
-        if (drag.ty < sr.top + edge && drag.ty >= sr.top - 24) {
-          const ratio = Math.min(1, Math.max(0.15, (sr.top + edge - drag.ty) / edge));
-          delta = -Math.round(9 * ratio * (dt * 60));
+        if (drag.ty < topBoundary + edge && drag.ty >= topBoundary - 14) {
+          const ratio = Math.min(1, Math.max(0.18, (topBoundary + edge - drag.ty) / edge));
+          delta = -Math.round((6 + 18 * ratio * ratio) * (dt * 60));
         } else if (drag.ty > sr.bottom - edge && drag.ty <= sr.bottom + 24) {
-          const ratio = Math.min(1, Math.max(0.15, (drag.ty - (sr.bottom - edge)) / edge));
-          delta = Math.round(9 * ratio * (dt * 60));
+          const ratio = Math.min(1, Math.max(0.18, (drag.ty - (sr.bottom - edge)) / edge));
+          delta = Math.round((6 + 18 * ratio * ratio) * (dt * 60));
         }
         if (delta !== 0) {
           const sc = $('#sbScroll');
@@ -18482,7 +18599,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const appendTaskId = cancel ? null : drag.appendTaskId;
     const appendSource = cancel ? null : drag.appendSource;
     const dropZone = cancel ? null : drag.dropZone;
-    const dropZoneRect = dropZone === 'shelve' ? drag.shelveRect : dropZone === 'unshelve-review' ? drag.restoreReviewRect : dropZone === 'unshelve-inbox' ? drag.restoreInboxRect : null;
+    const dropZoneRect = drag.dropZoneTargetRect || (dropZone === 'shelve' ? drag.shelveRect : dropZone === 'unshelve-review' ? drag.restoreReviewRect : dropZone === 'unshelve-inbox' ? drag.restoreInboxRect : null);
     const ids = [...drag.ids], fl = drag.floatEl, orig = drag.rect, els = [...drag.els];
     const targetBayObj = bay ? drag.bays.find(b => b.id === bay) : null;
     const targetAppendObj = appendTaskId
@@ -18493,9 +18610,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const fw = drag.floatW || 236;
     cancelAnimationFrame(drag.raf);
     clearSidebarAppendHighlight();
+    const qdEl = $('#sbDragQuickDock');
+    if (qdEl) qdEl.classList.remove('is-open');
     drag.pending = drag.active = false; drag.floatEl = null; drag.subEl = null; drag.liveTargetEl = null;
-    drag.ids = []; drag.els = []; drag.bays = []; drag.dockAppendPills = []; drag.taskTargets = [];
-    drag.sidebarRect = null; drag.sbScrollRect = null; drag.shelveRect = null; drag.restoreReviewRect = null; drag.restoreInboxRect = null;
+    drag.ids = []; drag.els = []; drag.bays = []; drag.dockAppendPills = []; drag.taskTargets = []; drag.quickDockZones = [];
+    drag.sidebarRect = null; drag.sbScrollRect = null; drag.quickDockRect = null; drag.shelveRect = null; drag.restoreReviewRect = null; drag.restoreInboxRect = null; drag.dropZoneTargetRect = null;
     drag.hasAnyAppendTarget = false; drag.hasReadyStation = false; drag.dockOpen = false;
     drag.sidebarGeomDirty = false; drag.dropZone = null; drag.dragMode = 'inbox';
     drag.bay = drag.hatch = drag.appendTaskId = drag.appendSource = null; drag.lastFrameTs = 0;
@@ -18533,6 +18652,53 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           await unshelveTaskWithToast(ids[0], 'review');
         } else if (dropZone === 'unshelve-inbox') {
           await unshelveTaskWithToast(ids[0], 'inbox');
+        } else if (dropZone === 'done') {
+          const targetT = (ui.snap?.tasks || []).find(x => x.id === ids[0]);
+          if (targetT) openCloseTaskModal(targetT);
+        } else if (dropZone === 'pin') {
+          const tid = ids[0];
+          const targetT = (ui.snap?.tasks || []).find(x => x.id === tid);
+          if (targetT) {
+            const prevPin = Boolean(targetT.pinned);
+            targetT.pinned = !prevPin;
+            renderSidebar();
+            try {
+              const res = await callBackend('togglePinTask', { taskId: tid, lean: true });
+              const sv = Number(res?.stateVersion || 0);
+              if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+              if (res?.snapshot) setSnapshot(res.snapshot);
+              targetT.pinned = Boolean(res?.pinned);
+              renderSidebar();
+              toast(targetT.pinned ? '已置顶到顶部' : '已取消置顶');
+            } catch (err) {
+              targetT.pinned = prevPin;
+              renderSidebar();
+              toast('置顶失败：' + (err?.message || err));
+            }
+          }
+        } else if (dropZone === 'reset-inbox') {
+          const tid = ids[0];
+          const targetT = (ui.snap?.tasks || []).find(x => x.id === tid);
+          if (targetT) {
+            const isQ = targetT.st === 'queued';
+            const opt = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'running', 'needs_me', 'paused', 'queued', 'failed', 'cancelled'], nextSt: 'inbox', nextPhase: '待派发' });
+            try {
+              const snap = await callBackend(isQ ? 'withdrawQueued' : 'resetTaskToInbox', { taskId: tid });
+              opt?.commit();
+              if (!isQ) {
+                delete ui.streamViewByTask[tid];
+                delete ui.matrixViewByTask[tid];
+                delete ui.reviewDrawerPref[tid];
+              } else {
+                delete ui.drafts['livecfg:' + tid];
+              }
+              setSnapshot(snap);
+              toast(isQ ? '已撤回至待派发' : '已退回待派发并关闭关联会话，可重新派发');
+            } catch (err) {
+              opt?.rollback();
+              toast('退回待派发失败：' + (err?.message || err));
+            }
+          }
         }
       }, 160);
     } else if (appendTaskId && fl && !document.querySelector('.modal-layer.open')) {
@@ -18834,8 +19000,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       document.body.classList.add('is-pointer-dragging');
       if (dragMode !== 'shelved') document.body.classList.add('is-drag-can-shelve');
       else document.body.classList.add('is-drag-from-shelved');
-      // Cache sidebar drop-zone rects AFTER adding body classes so empty #sbShelvedGroup drop zone has real geometry!
+      renderSidebarQuickDropDock(draggedTasks, dragMode);
+      // Cache sidebar drop-zone rects AFTER adding body classes & quick-drop dock, then refresh once after 180ms entrance settles!
       cacheDragSidebarTargets();
+      setTimeout(() => { if (drag.active && !drag.dockOpen) cacheDragSidebarTargets(); }, 180);
       const hasVisibleSidebarTarget = drag.taskTargets.length > 0;
       drag.hasAnyAppendTarget = hasVisibleSidebarTarget || (!hasReadyStation && hasAppendable);
       if (drag.hasAnyAppendTarget) document.body.classList.add('is-drag-has-append');
@@ -20714,6 +20882,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         list.splice(idx, 1);
         ui.dtStagedByTask[dtDraftKey(ui.dtReplyTaskId)] = list;
         renderDtStagedInPlace(ui.dtReplyTaskId);
+      } else if (scope === 'appendsub') {
+        if (!Array.isArray(ui.appendModalStaged)) ui.appendModalStaged = [];
+        ui.appendModalStaged.splice(idx, 1);
+        renderAppendModalStagedInPlace();
       } else if (scope === 'cp' && ui.cpModalTaskId) {
         const list = ui.cpStagedByTask[ui.cpModalTaskId] || [];
         list.splice(idx, 1);
@@ -21850,7 +22022,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const pickedItem = (Number.isInteger(idx) && ui.slashMenuItems[idx]) ? ui.slashMenuItems[idx] : (pickSlash.dataset.pickSlash || '');
       const dock = pickSlash.closest('.term-dock, .m-chat-dock, .composer-bar, .slash-field-wrap, .inbox-quick-composer');
       const activeInp = ui.slashActiveInput?.isConnected ? ui.slashActiveInput : null;
-      const inp = activeInp || dock?.querySelector('.term-cmd-input, .m-chat-input, #steerInput, #inboxQuickInput, #rwFeedbackInput, #nlDesc, #nlTitle, #pfNote, #autoPrompt') || $('#termCmdInput');
+      const inp = activeInp || dock?.querySelector('.term-cmd-input, .m-chat-input, #steerInput, #inboxQuickInput, #rwFeedbackInput, #nlDesc, #nlTitle, #pfNote, #asNote, #autoPrompt') || $('#termCmdInput');
       if (inp && inp.isConnected && pickedItem) {
         applySlashPickToInput(inp, pickedItem);
       } else {
@@ -25990,6 +26162,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     e.target.value = '';
     if (files.length) await addFilesToStaged(files, 'dtreply');
   });
+  $('#asFilePicker')?.addEventListener('change', async e => {
+    const files = [...(e.target.files || [])];
+    e.target.value = '';
+    if (files.length) await addFilesToStaged(files, 'appendsub');
+  });
   $('#dtReplyPreview')?.addEventListener('dblclick', e => {
     if (e.target?.closest?.('a, img, button')) return;
     setDtReplyBodyMode('edit', true);
@@ -26029,6 +26206,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.dtStagedByTask[dtDraftKey(ui.dtReplyTaskId)] = [...list, ...items];
       renderDtStagedInPlace(ui.dtReplyTaskId);
       toast(`已添加 ${items.length} 个文件/图片到钉钉回复`);
+      return;
+    }
+    if (sc === 'appendsub') {
+      if (!Array.isArray(ui.appendModalStaged)) ui.appendModalStaged = [];
+      const items = [];
+      for (const f of fileList) {
+        if (ui.appendModalStaged.length + items.length >= 20) {
+          toast('单次最多附加 20 个文件或截图', 'warn');
+          break;
+        }
+        try { items.push(await readFileAsStaged(f)); }
+        catch (err) { toast(err?.message || String(err), 'warn'); }
+      }
+      if (!items.length) return;
+      ui.appendModalStaged = [...ui.appendModalStaged, ...items];
+      renderAppendModalStagedInPlace();
+      toast(`已添加 ${items.length} 个截图/文件到追加附言`);
       return;
     }
     if (sc === 'quickcapture') {
@@ -26152,6 +26346,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (topModal?.id === 'dingTalkReplyModal') {
       e.preventDefault();
       await addFilesToStaged(files, 'dtreply');
+      return;
+    }
+    if (topModal?.id === 'appendSubtaskModal') {
+      e.preventDefault();
+      await addFilesToStaged(files, 'appendsub');
       return;
     }
     if (topModal?.id === 'editTaskModal' && ui.editTaskId) {
@@ -27410,7 +27609,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     // Zero-Lag Native Terminal, Chat, Quick Dispatch, New Task & Dispatch Prompts: `/` template, skill & command autocomplete
-    const isTaskSlashInp = (!topModal || topModal.contains(e.target)) && (e.target.id === 'nlDesc' || e.target.id === 'nlTitle' || e.target.id === 'pfNote' || e.target.id === 'inboxQuickInput' || e.target.id === 'rwFeedbackInput' || e.target.id === 'autoPrompt');
+    const isTaskSlashInp = (!topModal || topModal.contains(e.target)) && (e.target.id === 'nlDesc' || e.target.id === 'nlTitle' || e.target.id === 'pfNote' || e.target.id === 'asNote' || e.target.id === 'inboxQuickInput' || e.target.id === 'rwFeedbackInput' || e.target.id === 'autoPrompt');
     const isTermPromptInp = !topModal && (e.target.id === 'termCmdInput' || Boolean(e.target.dataset?.mTermInput));
     const isChatSlashInp = !topModal && (e.target.id === 'steerInput' || Boolean(e.target.dataset?.mChatInput));
     const imeJustEnded = (performance.now() - (ui.lastCompositionEndAt || 0)) < 60;
@@ -30641,6 +30840,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         addPathsToDtReplyStaged(payload.paths);
         return;
       }
+      if (openModal?.id === 'appendSubtaskModal') {
+        addPathsToAppendModalStaged(payload.paths);
+        return;
+      }
       if (openModal?.id === 'quickCaptureModal') {
         window.StarHelmSmart?.addQuickCaptureFilePaths?.(payload.paths);
         return;
@@ -31264,7 +31467,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.drafts['mchat:' + tgt.dataset.mChatInput] = tgt.value;
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
-    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
+    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'asNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
       if (tgt.id === 'inboxQuickInput') autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
     }
@@ -31358,13 +31561,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (tgt.id === 'steerInput' || tgt.dataset?.mTermInput || tgt.dataset?.mChatInput) {
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
-    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
+    } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'asNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
       updateTermSlashMenu(tgt);
     }
   });
   document.addEventListener('focusout', e => {
     const tgt = e.target;
-    if (tgt?.id === 'termScreenBody' || tgt?.id === 'termCmdInput' || tgt?.closest?.('#xtermMount') || tgt?.id === 'steerInput' || tgt?.dataset?.mTermInput || tgt?.dataset?.mChatInput || tgt?.id === 'nlDesc' || tgt?.id === 'nlTitle' || tgt?.id === 'pfNote' || tgt?.id === 'inboxQuickInput' || tgt?.id === 'rwFeedbackInput' || tgt?.id === 'autoPrompt') {
+    if (tgt?.id === 'termScreenBody' || tgt?.id === 'termCmdInput' || tgt?.closest?.('#xtermMount') || tgt?.id === 'steerInput' || tgt?.dataset?.mTermInput || tgt?.dataset?.mChatInput || tgt?.id === 'nlDesc' || tgt?.id === 'nlTitle' || tgt?.id === 'pfNote' || tgt?.id === 'asNote' || tgt?.id === 'inboxQuickInput' || tgt?.id === 'rwFeedbackInput' || tgt?.id === 'autoPrompt') {
       setTimeout(() => {
         const ae = document.activeElement;
         if (!ae || !ae.closest?.('#termShell')) {
@@ -32370,6 +32573,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const list = getDtStagedList(ui.dtReplyTaskId);
       return { list, rerender: () => renderDtStagedInPlace(ui.dtReplyTaskId) };
     }
+    if (scope === 'appendsub') {
+      if (!Array.isArray(ui.appendModalStaged)) return null;
+      return { list: ui.appendModalStaged, rerender: () => renderAppendModalStagedInPlace() };
+    }
     if (scope === 'cp' && ui.cpModalTaskId) {
       if (!Array.isArray(ui.cpStagedByTask[ui.cpModalTaskId])) return null;
       return { list: ui.cpStagedByTask[ui.cpModalTaskId], rerender: () => updateCpStagedStripInPlace(ui.cpModalTaskId) };
@@ -32630,7 +32837,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Only re-sync caret position inside an ALREADY-OPEN slash menu on caret-navigation keys (never reopen Escape-dismissed menu!)
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
     if (!document.getElementById('termSlashPortal')?.classList.contains('open')) return;
-    if (tgt.id === 'termCmdInput' || tgt.id === 'steerInput' || tgt.dataset?.mTermInput || tgt.dataset?.mChatInput || tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'autoPrompt') {
+    if (tgt.id === 'termCmdInput' || tgt.id === 'steerInput' || tgt.dataset?.mTermInput || tgt.dataset?.mChatInput || tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'asNote' || tgt.id === 'autoPrompt') {
       updateTermSlashMenu(tgt);
     }
   });
@@ -32962,6 +33169,45 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function renderAppendModalStagedInPlace() {
+    const list = Array.isArray(ui.appendModalStaged) ? ui.appendModalStaged : [];
+    const host = $('#asStagedHost');
+    const lbl = $('#asAttachLbl');
+    const clearBtn = $('#btnAsClearFiles');
+    if (lbl) lbl.textContent = list.length ? `附件 · ${list.length}` : '附件';
+    if (clearBtn) clearBtn.style.display = list.length ? 'inline-flex' : 'none';
+    if (host) {
+      host.innerHTML = list.length
+        ? renderStagedChips(list, 'appendsub')
+        : '<div class="dt-attach-empty">拖拽文件或图片到此处，或直接 Ctrl+V 粘贴截图</div>';
+      if (list.length) hydrateInlineImages(host);
+    }
+  }
+
+  function addPathsToAppendModalStaged(paths) {
+    const clean = (paths || []).map(p => String(p || '').trim()).filter(Boolean);
+    if (!clean.length) return;
+    if (!Array.isArray(ui.appendModalStaged)) ui.appendModalStaged = [];
+    const existing = new Set(ui.appendModalStaged.map(it => (it.localPath || '').toLowerCase()).filter(Boolean));
+    let added = 0;
+    for (const fp of clean) {
+      if (ui.appendModalStaged.length >= 20) {
+        toast('单次最多附加 20 个文件或截图', 'warn');
+        break;
+      }
+      if (existing.has(fp.toLowerCase())) continue;
+      existing.add(fp.toLowerCase());
+      const name = fp.replace(/\\/g, '/').split('/').pop() || 'file';
+      const isImg = isTermImageFile(fp, '');
+      ui.appendModalStaged.push({ name, mimeType: isImg ? 'image/*' : 'application/octet-stream', localPath: fp, isImage: isImg });
+      added++;
+    }
+    if (added > 0) {
+      renderAppendModalStagedInPlace();
+      toast(`已添加 ${added} 个截图/文件到追加附言`);
+    }
+  }
+
   function openAppendSubtasksModal(targetTaskId, preselectedIds = []) {
     const target = (ui.snap?.tasks || []).find(x => x.id === targetTaskId);
     if (!target || !isAppendableTask(target)) {
@@ -32974,9 +33220,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       mode: cleanIds.length > 0 ? 'preselected' : 'picker',
       selectedIds: cleanIds
     };
+    ui.appendModalStaged = [];
     if ($('#asSearchInput')) $('#asSearchInput').value = '';
     if ($('#asNote')) $('#asNote').value = '';
     renderAppendModalState();
+    renderAppendModalStagedInPlace();
     openModalLayer($('#appendSubtaskModal'));
     setTimeout(() => {
       if (ui.appendModal.mode === 'picker') $('#asSearchInput')?.focus();
@@ -32989,11 +33237,45 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!st.targetId || !st.selectedIds.length) return;
     const targetId = st.targetId;
     const addIds = [...st.selectedIds];
-    const note = String($('#asNote')?.value || '').trim();
+    let note = String($('#asNote')?.value || '').trim();
+    const stagedFiles = Array.isArray(ui.appendModalStaged) ? [...ui.appendModalStaged] : [];
     const btn = $('#confirmAppendSub');
     await runGuardedAction('appendSub:' + targetId, btn, async () => {
       try {
+        const uploadedDesc = [];
+        if (stagedFiles.length) {
+          const pathItems = stagedFiles.filter(it => it.localPath);
+          const byteItems = stagedFiles.filter(it => !it.localPath && it.dataBase64);
+          if (pathItems.length) {
+            const rPaths = await callBackend('attachFilePaths', {
+              taskId: targetId,
+              paths: pathItems.map(it => it.localPath),
+              deliverNow: false,
+            });
+            for (const att of (rPaths?.attachments || [])) {
+              uploadedDesc.push(`${att.name}（${att.storedPath}）`);
+            }
+          }
+          for (const it of byteItems) {
+            const rByte = await callBackend('attachBytes', {
+              taskId: targetId,
+              name: it.name,
+              mimeType: it.mimeType,
+              dataBase64: it.dataBase64,
+              deliverNow: false,
+            });
+            if (rByte?.attachment?.storedPath) {
+              uploadedDesc.push(`${rByte.attachment.name || it.name}（${rByte.attachment.storedPath}）`);
+            }
+          }
+        }
+        if (uploadedDesc.length) {
+          const attLine = `【本次附带只读附件】${uploadedDesc.join('；')}`;
+          note = note ? `${note}\n${attLine}` : attLine;
+        }
         const res = await callBackend('appendSubtasks', { taskId: targetId, addTaskIds: addIds, note });
+        ui.appendModalStaged = [];
+        renderAppendModalStagedInPlace();
         closeModalLayer($('#appendSubtaskModal'));
         ui.batchChecked = ui.batchChecked.filter(id => !addIds.includes(id));
         addIds.forEach(id => ui.recentAppendedSubIds.add(id));
@@ -33088,6 +33370,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.appendModal.mode = 'picker';
       renderAppendModalState();
       $('#asSearchInput')?.focus();
+      return;
+    }
+    if (e.target.closest('#btnAsPickFiles')) {
+      $('#asFilePicker')?.click();
+      return;
+    }
+    if (e.target.closest('#btnAsClearFiles')) {
+      ui.appendModalStaged = [];
+      renderAppendModalStagedInPlace();
       return;
     }
     const rmChip = e.target.closest('[data-as-rm-chip]');

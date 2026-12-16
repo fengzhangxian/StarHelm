@@ -1677,7 +1677,7 @@ func describeSourceMetaDiffAt(oldTitle, newTitle, oldDue, newDue, oldDesc, newDe
 	}
 	nOldDesc := normalizeSourceTextForDiff(oldDesc)
 	nNewDesc := normalizeSourceTextForDiff(newDesc)
-	if nOldDesc != nNewDesc {
+	if nOldDesc != nNewDesc && !isPureFormattingChange(nOldDesc, nNewDesc) {
 		parts = append(parts, summarizeDescriptionChange(nOldDesc, nNewDesc))
 	}
 	return strings.Join(parts, "；")
