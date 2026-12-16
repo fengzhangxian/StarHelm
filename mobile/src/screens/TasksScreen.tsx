@@ -211,18 +211,27 @@ function SwipeableTaskRow({
   const trayWidth = actions.length * 64 + 6;
   const tx = useRef(new Animated.Value(0)).current;
   const curOffsetRef = useRef(0);
+  const [trayMounted, setTrayMounted] = useState(Boolean(open && !disabled && actions.length > 0));
   const metaRef = useRef({ open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 });
   metaRef.current = { open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 };
 
   useEffect(() => {
-    const target = open && !disabled && actions.length > 0 ? -trayWidth : 0;
+    const shouldBeOpen = Boolean(open && !disabled && actions.length > 0);
+    const target = shouldBeOpen ? -trayWidth : 0;
     curOffsetRef.current = target;
+    if (shouldBeOpen) {
+      setTrayMounted(true);
+    }
     Animated.spring(tx, {
       toValue: target,
       useNativeDriver: true,
       bounciness: 4,
       speed: 20,
-    }).start();
+    }).start(({ finished }) => {
+      if (finished && !shouldBeOpen && curOffsetRef.current === 0) {
+        setTrayMounted(false);
+      }
+    });
   }, [open, disabled, trayWidth, actions.length, tx]);
 
   const pan = useRef(
@@ -238,6 +247,7 @@ function SwipeableTaskRow({
       },
       onPanResponderGrant: () => {
         tx.stopAnimation();
+        setTrayMounted(true);
       },
       onPanResponderMove: (_, g) => {
         const m = metaRef.current;
@@ -259,46 +269,80 @@ function SwipeableTaskRow({
           }
         } else {
           curOffsetRef.current = 0;
-          Animated.spring(tx, { toValue: 0, useNativeDriver: true, bounciness: 4, speed: 20 }).start();
+          Animated.spring(tx, { toValue: 0, useNativeDriver: true, bounciness: 4, speed: 20 }).start(({ finished }) => {
+            if (finished && curOffsetRef.current === 0 && !metaRef.current.open) {
+              setTrayMounted(false);
+            }
+          });
           if (m.open) m.onClose();
         }
       },
       onPanResponderTerminate: () => {
         const m = metaRef.current;
         const target = m.open ? -m.trayWidth : 0;
-        Animated.spring(tx, { toValue: target, useNativeDriver: true, bounciness: 4, speed: 20 }).start();
+        curOffsetRef.current = target;
+        Animated.spring(tx, { toValue: target, useNativeDriver: true, bounciness: 4, speed: 20 }).start(({ finished }) => {
+          if (finished && target === 0 && curOffsetRef.current === 0 && !metaRef.current.open) {
+            setTrayMounted(false);
+          }
+        });
       },
     }),
   ).current;
 
   if (actions.length === 0) return <>{children}</>;
 
+  // Slide the action tray side-by-side with the card's right edge so it never overlaps
+  // behind the translucent GlassSurface card at rest, on tap, or mid-swipe.
+  const actionsTranslateX = tx.interpolate({
+    inputRange: [-trayWidth, 0],
+    outputRange: [0, trayWidth],
+    extrapolate: 'clamp',
+  });
+  const actionsOpacity = tx.interpolate({
+    inputRange: [-trayWidth, -12, 0],
+    outputRange: [1, 0.85, 0],
+    extrapolate: 'clamp',
+  });
+
   return (
     <View style={styles.swipeWrap}>
-      <View style={[styles.swipeActionsRow, { width: trayWidth }]}>
-        {actions.map(act => (
-          <Pressable
-            key={act.key}
-            onPress={() => {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-              onClose();
-              act.onPress();
-            }}
-            style={[
-              styles.swipeActionBtn,
-              {
-                backgroundColor: act.bg,
-                borderColor: act.border,
-              },
-            ]}
-          >
-            <Ionicons name={act.icon} size={17} color={act.fg} />
-            <Text style={{ color: act.fg, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
-              {act.label}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
+      {trayMounted && (
+        <Animated.View
+          pointerEvents={open ? 'auto' : 'none'}
+          style={[
+            styles.swipeActionsRow,
+            {
+              width: trayWidth,
+              opacity: actionsOpacity,
+              transform: [{ translateX: actionsTranslateX }],
+            },
+          ]}
+        >
+          {actions.map(act => (
+            <Pressable
+              key={act.key}
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                onClose();
+                act.onPress();
+              }}
+              style={[
+                styles.swipeActionBtn,
+                {
+                  backgroundColor: act.bg,
+                  borderColor: act.border,
+                },
+              ]}
+            >
+              <Ionicons name={act.icon} size={17} color={act.fg} />
+              <Text style={{ color: act.fg, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
+                {act.label}
+              </Text>
+            </Pressable>
+          ))}
+        </Animated.View>
+      )}
       <Animated.View style={{ transform: [{ translateX: tx }] }} {...pan.panHandlers}>
         {children}
       </Animated.View>
