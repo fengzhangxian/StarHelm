@@ -129,7 +129,7 @@ func (s *Scheduler) ensureTaskSourceMediaMaterialized(ctx context.Context, taskI
 				needRemoteMeta = true
 			}
 		case domain.SourceDida:
-			if strings.TrimSpace(cfg.DidaToken) != "" && len(t.SourceMedia) == 0 {
+			if cfg.EffectiveFeatures().Dida365 && strings.TrimSpace(cfg.DidaToken) != "" && len(t.SourceMedia) == 0 {
 				needRemoteMeta = true
 			}
 		}

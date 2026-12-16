@@ -712,17 +712,84 @@ type AppSettings struct {
 	QuickCaptureHotkey     string                        `json:"quickCaptureHotkey,omitempty"` // default "Alt+Shift+N"
 
 	// Role Profile, Capability Flags, Onboarding & Zero-Dependency Cloud AI Assistant
-	RoleProfile         RoleProfile       `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
-	Features            *FeatureFlags     `json:"features,omitempty"`
-	CodeReview          *CodeReviewConfig `json:"codeReview,omitempty"`
-	Connect             *ConnectConfig    `json:"connect,omitempty"`
-	OnboardingCompleted bool              `json:"onboardingCompleted"`
+	RoleProfile         RoleProfile          `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
+	Features            *FeatureFlags        `json:"features,omitempty"`
+	CodeReview          *CodeReviewConfig    `json:"codeReview,omitempty"`
+	Connect             *ConnectConfig       `json:"connect,omitempty"`
+	DesktopWidget       *DesktopWidgetConfig `json:"desktopWidget,omitempty"`
+	OnboardingCompleted bool                 `json:"onboardingCompleted"`
 	CloudAIProtocol     string        `json:"cloudAiProtocol,omitempty"` // openai | anthropic
 	CloudAIBaseURL      string        `json:"cloudAiBaseUrl,omitempty"`
 	CloudAIAPIKey       string        `json:"cloudAiApiKey,omitempty"`
 	HasCloudAIAPIKey    bool          `json:"hasCloudAiApiKey,omitempty"`
 	CloudAIModel        string        `json:"cloudAiModel,omitempty"`
 	CloudAISystemPrompt string        `json:"cloudAiSystemPrompt,omitempty"`
+}
+
+// DesktopWidgetConfig persists preferences and screen bounds for StarHelm's native desktop sticky widget.
+type DesktopWidgetConfig struct {
+	Enabled            bool   `json:"enabled"`
+	PinMode            string `json:"pinMode,omitempty"` // desktop | topmost | normal (default: desktop)
+	Locked             bool   `json:"locked"`
+	Opacity            int    `json:"opacity"`        // 55..100 (default: 90)
+	View               string `json:"view,omitempty"` // today | inbox | review | overdue | all (default: today)
+	ShowCompleted      bool   `json:"showCompleted"`
+	X                  int    `json:"x"`
+	Y                  int    `json:"y"`
+	Width              int    `json:"width"`
+	Height             int    `json:"height"`
+	HasBounds          bool   `json:"hasBounds,omitempty"`
+	DueReminderEnabled bool   `json:"dueReminderEnabled"`
+}
+
+// NormalizeDesktopWidgetConfig fills sane defaults and clamps bounds/opacity.
+func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
+	if in == nil {
+		return DesktopWidgetConfig{
+			Enabled:            false,
+			PinMode:            "desktop",
+			Locked:             false,
+			Opacity:            90,
+			View:               "today",
+			ShowCompleted:      false,
+			Width:              380,
+			Height:             620,
+			DueReminderEnabled: true,
+		}
+	}
+	out := *in
+	switch strings.ToLower(strings.TrimSpace(out.PinMode)) {
+	case "desktop", "topmost", "normal":
+		out.PinMode = strings.ToLower(strings.TrimSpace(out.PinMode))
+	default:
+		out.PinMode = "desktop"
+	}
+	if out.Opacity < 55 || out.Opacity > 100 {
+		if out.Opacity == 0 {
+			out.Opacity = 90
+		} else if out.Opacity < 55 {
+			out.Opacity = 55
+		} else {
+			out.Opacity = 100
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(out.View)) {
+	case "today", "inbox", "review", "overdue", "all":
+		out.View = strings.ToLower(strings.TrimSpace(out.View))
+	default:
+		out.View = "today"
+	}
+	if out.Width < 300 {
+		out.Width = 380
+	} else if out.Width > 760 {
+		out.Width = 760
+	}
+	if out.Height < 320 {
+		out.Height = 620
+	} else if out.Height > 1200 {
+		out.Height = 1200
+	}
+	return out
 }
 
 // PromptTemplate is a reusable user-defined dispatch/command prompt snippet.
@@ -818,6 +885,17 @@ func DefaultSettings() AppSettings {
 		CustomAgents:           []CustomAgentConfig{},
 		MCPServers:             []MCPServerConfig{},
 		Repos:                  []RepoEntry{},
+		DesktopWidget: &DesktopWidgetConfig{
+			Enabled:            false,
+			PinMode:            "desktop",
+			Locked:             false,
+			Opacity:            90,
+			View:               "today",
+			ShowCompleted:      false,
+			Width:              380,
+			Height:             620,
+			DueReminderEnabled: true,
+		},
 	}
 }
 

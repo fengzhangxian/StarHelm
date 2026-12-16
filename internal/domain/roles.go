@@ -45,6 +45,7 @@ type FeatureFlags struct {
 	YunxiaoSource  bool `json:"yunxiaoSource"`  // Yunxiao workitems sync & writeback
 	DevOpsPipeline bool `json:"devopsPipeline"` // Codeup MR & Flow pipeline panel
 	CodeReview     bool `json:"codeReview"`     // Optional plugin-style Yunxiao MR Code Review (default OFF even in RoleDev)
+	Dida365        bool `json:"dida365"`        // Optional Dida365 / TickTick two-way sync plugin (default OFF)
 }
 
 // FeaturesForRole returns the recommended capability bundle for a role profile.
@@ -106,7 +107,14 @@ func (cfg AppSettings) EffectiveFeatures() FeatureFlags {
 	if cfg.Features != nil {
 		return *cfg.Features
 	}
-	return FeaturesForRole(cfg.EffectiveRoleProfile())
+	f := FeaturesForRole(cfg.EffectiveRoleProfile())
+	// Preserve backward compatibility for existing setups/tests that already configured Dida365 credentials
+	// or a custom local Dida MCP endpoint without explicitly setting Features; virgin installs default Dida365 to false.
+	didaEP := strings.TrimSpace(cfg.DidaEndpoint)
+	if strings.TrimSpace(cfg.DidaToken) != "" || strings.TrimSpace(cfg.DidaMCPHeaders) != "" || (didaEP != "" && !strings.HasPrefix(didaEP, "https://mcp.dida365.com")) {
+		f.Dida365 = true
+	}
+	return f
 }
 
 // DefaultPromptTemplatesForRole provides starter quick-action prompt chips tailored to each role.

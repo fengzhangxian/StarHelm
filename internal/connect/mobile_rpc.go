@@ -117,6 +117,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.fetchTaskMeta":            true,
 	"mobile.editTask":                 true,
 	"mobile.postponeTasks":            true,
+	"mobile.postponeOverdue":          true,
+	"mobile.parseQuickCapture":        true,
 	"mobile.togglePinTask":            true,
 	"mobile.shelveTask":               true,
 	"mobile.unshelveTask":             true,
@@ -308,7 +310,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.sendChatMessage":
 		return m.handleMobileSendChatMessage(ctx, raw)
-	case "mobile.fetchTaskMeta",
+	case "mobile.fetchTaskMeta", "mobile.parseQuickCapture",
 		"mobile.getDingTalkReplyContext", "mobile.listDingTalkDirectory",
 		"mobile.listDingTalkGroupMembers", "mobile.searchDingTalkGroups",
 		"mobile.polishDingTalkReply", "mobile.getDingTalkVoiceProfile", "mobile.learnDingTalkVoice":
@@ -347,6 +349,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.syncSplitClarification":   "syncSplitClarification",
 		"mobile.editTask":                "editTask",
 		"mobile.postponeTasks":          "postponeTasks",
+		"mobile.postponeOverdue":        "postponeOverdueTasks",
 		"mobile.togglePinTask":          "togglePinTask",
 		"mobile.shelveTask":             "shelveTask",
 		"mobile.unshelveTask":           "unshelveTask",

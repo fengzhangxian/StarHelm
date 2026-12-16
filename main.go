@@ -278,15 +278,28 @@ func run(args []string) error {
 		case <-doneRun:
 		}
 	}()
+	wCfg := domain.NormalizeDesktopWidgetConfig(cfg.DesktopWidget)
 	runErr := ctrl.Run(uiFS, desktop.Options{
-		StartSilent:    startSilent,
-		CloseToTray:    closeToTray,
-		MinimizeToTray: cfg.MinimizeToTray,
+		StartSilent:        startSilent,
+		CloseToTray:        closeToTray,
+		MinimizeToTray:     cfg.MinimizeToTray,
 		GlassEnabled:       cfg.GlassEnabled,
 		BlurStrength:       cfg.BlurStrength,
 		ColorMode:          cfg.ColorMode,
 		QuickCaptureHotkey: cfg.QuickCaptureHotkey,
-		OnSyncTray:         func() { sched.SyncSources(ctx) },
+		Widget: desktop.WidgetOptions{
+			Enabled:   wCfg.Enabled,
+			PinMode:   wCfg.PinMode,
+			Locked:    wCfg.Locked,
+			Opacity:   wCfg.Opacity,
+			X:         wCfg.X,
+			Y:         wCfg.Y,
+			Width:     wCfg.Width,
+			Height:    wCfg.Height,
+			HasBounds: wCfg.HasBounds,
+			ColorMode: cfg.ColorMode,
+		},
+		OnSyncTray: func() { sched.SyncSources(ctx) },
 		OnToggleDND: func() {
 			if _, err := st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
 				c.DNDEnabled = !c.DNDEnabled
@@ -294,6 +307,30 @@ func run(args []string) error {
 			}); err == nil {
 				ctrl.PushEvent("state:changed", nil)
 			}
+		},
+		OnToggleWidget: func() {
+			_, _ = svc.Call(ctx, "toggleDesktopWidget", nil)
+		},
+		OnWidgetBounds: func(x, y, w, h int) {
+			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
+				n.X = x
+				n.Y = y
+				n.Width = w
+				n.Height = h
+				n.HasBounds = true
+				c.DesktopWidget = &n
+				return nil
+			})
+		},
+		OnWidgetClosed: func() {
+			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
+				n.Enabled = false
+				c.DesktopWidget = &n
+				return nil
+			})
+			ctrl.PushEvent("state:changed", nil)
 		},
 		OnBeforeExit: func() bool {
 			return sched.ActiveCountFast() == 0

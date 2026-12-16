@@ -108,6 +108,8 @@ type Scheduler struct {
 	reattachBackoffUntil map[string]time.Time
 	reattachZeroStreak   map[string]int
 	lastCheckpointNotify map[string]checkpointNotifyRecord
+	notifiedDueReminders map[string]time.Time
+	lastDueReminderCheck time.Time
 	stations             []domain.StationProbe
 	sourceStatus         []domain.SourceStatus
 	syncInFlightByID     map[string]bool
@@ -203,6 +205,7 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		reattachBackoffUntil: map[string]time.Time{},
 		reattachZeroStreak:   map[string]int{},
 		lastCheckpointNotify: map[string]checkpointNotifyRecord{},
+		notifiedDueReminders: map[string]time.Time{},
 		syncInFlightByID:     map[string]bool{},
 		yxCommentSeeded:      map[string]bool{},
 		lastStepTouch:        map[string]time.Time{},
@@ -957,6 +960,11 @@ func (s *Scheduler) CreateTask(ctx context.Context, targetSource, title, desc, d
 		t.Fields = []domain.TaskField{{Key: "说明", Value: t.Description}}
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
+	if targetSource == "dida365" {
+		if !cfg.EffectiveFeatures().Dida365 {
+			targetSource = "local"
+		}
+	}
 	if targetSource == "dida365" || targetSource == "yunxiao" {
 		created, err := s.syncer.CreateRemoteTask(ctx, cfg, targetSource, t)
 		if err != nil {
@@ -5753,6 +5761,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			}
 			s.tickAutomations(ctx, now)
 			s.tickTaskSchedules(ctx, now)
+			s.tickDueReminders(ctx, now)
 			if now.Sub(lastCadenceCheck) >= 15*time.Second {
 				s.maybeAutoLearnDingTalkVoice(ctx, now)
 			}

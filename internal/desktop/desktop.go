@@ -73,8 +73,12 @@ type Options struct {
 	BlurStrength       string
 	ColorMode          string // dark | light | system
 	QuickCaptureHotkey string // e.g. "Alt+Shift+N"
+	Widget             WidgetOptions
 	OnSyncTray         func()
 	OnToggleDND        func()
+	OnToggleWidget     func()
+	OnWidgetBounds     func(x, y, w, h int)
+	OnWidgetClosed     func()
 	OnBeforeExit       func() bool // lock-free check; returns true if quit can proceed immediately
 }
 
@@ -86,6 +90,7 @@ type queuedScreen struct {
 // Controller exposes native desktop window, tray, dialog, and notification operations to the business layer.
 type Controller struct {
 	window         atomic.Pointer[mygo.Window]
+	widgetWin      atomic.Pointer[mygo.Window]
 	tray           atomic.Pointer[mygo.Tray]
 	hotkey         atomic.Pointer[GlobalHotkey]
 	closeToTray    atomic.Bool
@@ -97,6 +102,14 @@ type Controller struct {
 	dialogBusy     atomic.Bool
 	pendingShow    atomic.Bool
 	pageTrusted    atomic.Bool
+	widgetTrusted  atomic.Bool
+
+	widgetMu       sync.Mutex
+	widgetCfg      WidgetOptions
+	widgetBoundTmr *time.Timer
+	onToggleWidget func()
+	onWidgetBounds func(x, y, w, h int)
+	onWidgetClosed func()
 
 	evalMu           sync.Mutex
 	evalNotify       chan struct{}
@@ -532,10 +545,14 @@ func (c *Controller) startEvalWorker() {
 						break
 					}
 					win := c.window.Load()
-					if win == nil || win.IsDestroyed() {
-						continue
+					if win != nil && !win.IsDestroyed() && (c.winVisible.Load() || ev.Event != "state:changed") {
+						_ = appEvent.Emit(win, ev)
 					}
-					_ = appEvent.Emit(win, ev)
+					if shouldForwardEventToWidget(ev.Event) {
+						if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && c.widgetTrusted.Load() {
+							_ = appEvent.Emit(ww, ev)
+						}
+					}
 				}
 			}
 		}()
@@ -782,8 +799,8 @@ func (c *Controller) PushEvent(event string, payload any) {
 		}
 		return
 	}
-	// While hidden/minimized, skip noisy incremental stream & state:changed pushes; visibility restore triggers a fresh snapshot (§5.4 / I3)
-	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen" || event == "state:changed") {
+	// While hidden/minimized, skip noisy incremental stream pushes; keep state:changed flowing if desktop widget is open!
+	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen" || (event == "state:changed" && !c.IsWidgetOpen())) {
 		return
 	}
 	c.startEvalWorker()
@@ -907,8 +924,11 @@ type bridge struct {
 
 func (b bridge) Call(ctx context.Context, action string, payload json.RawMessage) (any, error) {
 	win := b.ctrl.window.Load()
+	wWin := b.ctrl.widgetWin.Load()
 	page := mygo.CallerPage(ctx)
-	if page == nil || win == nil || page != win.Page() || !b.ctrl.pageTrusted.Load() {
+	isMain := page != nil && win != nil && page == win.Page() && b.ctrl.pageTrusted.Load()
+	isWidget := page != nil && wWin != nil && page == wWin.Page() && b.ctrl.widgetTrusted.Load()
+	if !isMain && !isWidget {
 		return nil, errors.New("desktop: bridge restricted to embedded StarHelm UI")
 	}
 	return b.call(ctx, action, payload)
@@ -933,6 +953,12 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	c.mu.Lock()
 	c.onBeforeExit = opts.OnBeforeExit
 	c.mu.Unlock()
+	c.widgetMu.Lock()
+	c.widgetCfg = opts.Widget
+	c.onToggleWidget = opts.OnToggleWidget
+	c.onWidgetBounds = opts.OnWidgetBounds
+	c.onWidgetClosed = opts.OnWidgetClosed
+	c.widgetMu.Unlock()
 
 	prepareWebViewUserData("星舵 StarHelm")
 	mygo.App.SetName("星舵 StarHelm")
@@ -969,6 +995,10 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		if hk := c.hotkey.Swap(nil); hk != nil {
 			hk.Stop()
+		}
+		c.widgetTrusted.Store(false)
+		if ww := c.widgetWin.Swap(nil); ww != nil && !ww.IsDestroyed() {
+			ww.Destroy()
 		}
 		if w := c.window.Swap(nil); w != nil && !w.IsDestroyed() {
 			w.Destroy()
@@ -1096,6 +1126,11 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 					c.ShowAndFocus()
 					c.PushEvent("quick_capture:open", nil)
 				}},
+				{Label: "切换桌面便签小组件", Click: func(*mygo.MenuItem, *mygo.Window) {
+					if opts.OnToggleWidget != nil {
+						go opts.OnToggleWidget()
+					}
+				}},
 				{Label: "立即同步来源", Click: func(*mygo.MenuItem, *mygo.Window) {
 					if opts.OnSyncTray != nil {
 						go opts.OnSyncTray()
@@ -1164,6 +1199,14 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 		if !opts.StartSilent || c.pendingShow.Load() {
 			fallbackTimer = time.AfterFunc(1500*time.Millisecond, showMain)
+		}
+		if opts.Widget.Enabled {
+			wOpts := opts.Widget
+			time.AfterFunc(450*time.Millisecond, func() {
+				if !c.quitting.Load() {
+					c.OpenWidget(wOpts)
+				}
+			})
 		}
 	})
 

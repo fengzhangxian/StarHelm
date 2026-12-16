@@ -360,6 +360,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				normConn := domain.NormalizeConnectConfig(next.Connect)
 				next.Connect = &normConn
 			}
+			if next.DesktopWidget == nil && cur.DesktopWidget != nil {
+				copied := *cur.DesktopWidget
+				next.DesktopWidget = &copied
+			}
+			normWidget := domain.NormalizeDesktopWidgetConfig(next.DesktopWidget)
+			next.DesktopWidget = &normWidget
 			*cur = next
 			return nil
 		})
@@ -3591,6 +3597,139 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.ParseQuickCapture(ctx, p.RawText, p.HasImage)
 
+	case "toggleDesktopWidget":
+		var enabled bool
+		var wCfg domain.DesktopWidgetConfig
+		cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+			n := domain.NormalizeDesktopWidgetConfig(cur.DesktopWidget)
+			n.Enabled = !n.Enabled
+			enabled = n.Enabled
+			wCfg = n
+			cur.DesktopWidget = &n
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if s.ctrl != nil {
+			if enabled {
+				s.ctrl.OpenWidget(desktopWidgetOptionsFrom(wCfg, cfg.ColorMode))
+			} else {
+				s.ctrl.CloseWidget()
+			}
+			s.ctrl.PushEvent("state:changed", nil)
+		}
+		return map[string]any{"enabled": enabled, "config": wCfg}, nil
+
+	case "updateDesktopWidgetConfig":
+		var patch struct {
+			Enabled            *bool   `json:"enabled"`
+			PinMode            *string `json:"pinMode"`
+			Locked             *bool   `json:"locked"`
+			Opacity            *int    `json:"opacity"`
+			View               *string `json:"view"`
+			ShowCompleted      *bool   `json:"showCompleted"`
+			DueReminderEnabled *bool   `json:"dueReminderEnabled"`
+			X                  *int    `json:"x"`
+			Y                  *int    `json:"y"`
+			Width              *int    `json:"width"`
+			Height             *int    `json:"height"`
+		}
+		if err := json.Unmarshal(raw, &patch); err != nil {
+			return nil, err
+		}
+		var wCfg domain.DesktopWidgetConfig
+		cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+			n := domain.NormalizeDesktopWidgetConfig(cur.DesktopWidget)
+			if patch.Enabled != nil {
+				n.Enabled = *patch.Enabled
+			}
+			if patch.PinMode != nil {
+				n.PinMode = *patch.PinMode
+			}
+			if patch.Locked != nil {
+				n.Locked = *patch.Locked
+			}
+			if patch.Opacity != nil {
+				n.Opacity = *patch.Opacity
+			}
+			if patch.View != nil {
+				n.View = *patch.View
+			}
+			if patch.ShowCompleted != nil {
+				n.ShowCompleted = *patch.ShowCompleted
+			}
+			if patch.DueReminderEnabled != nil {
+				n.DueReminderEnabled = *patch.DueReminderEnabled
+			}
+			if patch.X != nil && patch.Y != nil {
+				n.X = *patch.X
+				n.Y = *patch.Y
+				n.HasBounds = true
+			}
+			if patch.Width != nil && *patch.Width > 0 {
+				n.Width = *patch.Width
+			}
+			if patch.Height != nil && *patch.Height > 0 {
+				n.Height = *patch.Height
+			}
+			n = domain.NormalizeDesktopWidgetConfig(&n)
+			wCfg = n
+			cur.DesktopWidget = &n
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if s.ctrl != nil {
+			s.ctrl.ApplyWidgetOptions(desktopWidgetOptionsFrom(wCfg, cfg.ColorMode))
+			s.ctrl.PushEvent("state:changed", nil)
+		}
+		return map[string]any{"config": wCfg}, nil
+
+	case "getDesktopWidgetState":
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		wCfg := domain.NormalizeDesktopWidgetConfig(snap.Settings.DesktopWidget)
+		defaultStation := ""
+		for _, st := range snap.Stations {
+			if st.Ready {
+				defaultStation = string(st.ID)
+				break
+			}
+		}
+		return map[string]any{
+			"config":           wCfg,
+			"themeId":          snap.Settings.ThemeID,
+			"colorMode":        snap.Settings.ColorMode,
+			"defaultStationId": defaultStation,
+			"stations":         snap.Stations,
+			"tasks":            snap.Tasks,
+		}, nil
+
+	case "focusMainTask":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if s.ctrl != nil {
+			s.ctrl.ShowAndFocus()
+			if strings.TrimSpace(p.TaskID) != "" {
+				s.ctrl.PushEvent("widget:focus-task", map[string]string{"taskId": strings.TrimSpace(p.TaskID)})
+			}
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "postponeOverdueTasks":
+		count, err := s.sched.PostponeOverdueTasks(ctx)
+		if err != nil {
+			return nil, err
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"count": count, "snapshot": snap}, nil
+
 	case "previewAgentRollback":
 		var p struct {
 			TaskID string `json:"taskId"`
@@ -5145,4 +5284,19 @@ func (s *Service) discoverLocalSkills(ctx context.Context) []localSkillEntry {
 	s.skillsCacheAt = time.Now()
 	s.skillsMu.Unlock()
 	return out
+}
+
+func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) desktop.WidgetOptions {
+	return desktop.WidgetOptions{
+		Enabled:   cfg.Enabled,
+		PinMode:   cfg.PinMode,
+		Locked:    cfg.Locked,
+		Opacity:   cfg.Opacity,
+		X:         cfg.X,
+		Y:         cfg.Y,
+		Width:     cfg.Width,
+		Height:    cfg.Height,
+		HasBounds: cfg.HasBounds,
+		ColorMode: colorMode,
+	}
 }

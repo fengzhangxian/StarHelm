@@ -3,26 +3,62 @@ import { Image, Pressable, StyleSheet, Text, TextInput, View } from 'react-nativ
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
+import { parseLocalQuickInput } from '../widget/widgetSync';
 import type { ThemePalette } from '../theme';
+
+export interface QuickCreatePayload {
+  title: string;
+  description: string;
+  due: string;
+  priority: number;
+  image: PickedImageAttachment | null;
+  dispatchAfter?: boolean;
+}
+
+export interface QuickCaptureAIResult {
+  title?: string;
+  description?: string;
+  due?: string;
+  priority?: number;
+  engine?: string;
+}
 
 interface QuickCreateSheetProps {
   visible: boolean;
   theme: ThemePalette;
   submitting: boolean;
+  connected?: boolean;
+  canDispatch?: boolean;
   onClose: () => void;
-  onCreate: (title: string, description: string, image: PickedImageAttachment | null) => Promise<void>;
+  onCreate: (payload: QuickCreatePayload) => Promise<void>;
+  onAiParse?: (rawText: string) => Promise<QuickCaptureAIResult | null>;
 }
+
+const PRIO_ITEMS = [
+  { val: 0, label: '无', color: '#8E95A4' },
+  { val: 1, label: '低', color: '#4C8DFF' },
+  { val: 3, label: '中', color: '#E3A018' },
+  { val: 5, label: '高', color: '#E5534B' },
+] as const;
 
 export function QuickCreateSheet({
   visible,
   theme,
   submitting,
+  connected = true,
+  canDispatch = false,
   onClose,
   onCreate,
+  onAiParse,
 }: QuickCreateSheetProps) {
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
+  const [duePreset, setDuePreset] = useState<'today' | 'tomorrow' | 'none'>('today');
+  const [customDue, setCustomDue] = useState('');
+  const [priority, setPriority] = useState<number>(0);
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiNote, setAiNote] = useState('');
   const [err, setErr] = useState('');
 
   const handlePick = async () => {
@@ -35,47 +71,195 @@ export function QuickCreateSheet({
     }
   };
 
-  const handleSave = async () => {
+  const handleAiParse = async () => {
+    const raw = [title.trim(), desc.trim()].filter(Boolean).join('\n');
+    if (!raw || aiBusy) return;
+    setErr('');
+    setAiBusy(true);
+    setAiNote('AI 正在分析标题、时间与优先级…');
+    try {
+      if (connected && onAiParse) {
+        const res = await onAiParse(raw);
+        if (res) {
+          if (res.title) setTitle(res.title);
+          if (res.description) setDesc(res.description);
+          if (typeof res.priority === 'number' && res.priority > 0) setPriority(res.priority);
+          if (res.due) setCustomDue(res.due);
+          setAiNote(
+            res.due
+              ? `AI 已补全 · 截止 ${res.due}${res.engine ? ` · ${res.engine}` : ''}`
+              : `AI 已整理结构化内容${res.engine ? ` · ${res.engine}` : ''}`,
+          );
+          return;
+        }
+      }
+      const local = parseLocalQuickInput(title || raw, duePreset, priority);
+      setTitle(local.title);
+      setPriority(local.priority);
+      if (local.due) setCustomDue(local.due);
+      setAiNote(connected ? '已按本地语义整理时间与优先级' : '离线模式：已按本地语义整理时间与优先级');
+    } catch (e) {
+      setAiNote('');
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const resetAndClose = () => {
+    setTitle('');
+    setDesc('');
+    setDuePreset('today');
+    setCustomDue('');
+    setPriority(0);
+    setImage(null);
+    setAiNote('');
+    setErr('');
+    onClose();
+  };
+
+  const handleSave = async (dispatchAfter = false) => {
     if (!title.trim() || submitting) return;
     setErr('');
     try {
-      await onCreate(title.trim(), desc.trim(), image);
-      setTitle('');
-      setDesc('');
-      setImage(null);
-      onClose();
+      const parsed = parseLocalQuickInput(title.trim(), duePreset, priority);
+      await onCreate({
+        title: parsed.title,
+        description: desc.trim(),
+        due: customDue || parsed.due,
+        priority: parsed.priority,
+        image,
+        dispatchAfter,
+      });
+      resetAndClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
   };
 
+  const canSubmit = Boolean(title.trim()) && !submitting;
+
   return (
-    <BottomSheet visible={visible} title="快录本地任务" theme={theme} onClose={onClose}>
-      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>任务标题</Text>
-      <TextInput
-        style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-        value={title}
-        onChangeText={setTitle}
-        placeholder="一句话描述任务标题"
-        placeholderTextColor={theme.text3}
-      />
-      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>补充背景或验收要点（可选）</Text>
+    <BottomSheet visible={visible} title="快录待办" theme={theme} onClose={onClose}>
+      {!connected ? (
+        <View style={[styles.offlinePill, { backgroundColor: theme.warn + '20', borderColor: theme.warn + '44' }]}>
+          <Ionicons name="cloud-offline-outline" size={14} color={theme.warn} />
+          <Text style={{ color: theme.warn, fontSize: 12, flex: 1 }}>
+            离线模式：将先暂存到本机，连回电脑后自动同步
+          </Text>
+        </View>
+      ) : null}
+
+      <View style={styles.titleRow}>
+        <TextInput
+          style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+          value={title}
+          onChangeText={t => {
+            setTitle(t);
+            if (aiNote) setAiNote('');
+          }}
+          placeholder="准备做什么？（支持输入「明天 15:00」「!!」）"
+          placeholderTextColor={theme.text3}
+          autoFocus={visible}
+        />
+        <Pressable
+          style={[
+            styles.aiBtn,
+            {
+              backgroundColor: theme.accent + '1E',
+              borderColor: theme.accent + '48',
+              opacity: title.trim() && !aiBusy ? 1 : 0.45,
+            },
+          ]}
+          disabled={!title.trim() || aiBusy}
+          onPress={handleAiParse}
+        >
+          <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
+          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+            {aiBusy ? '分析中' : 'AI 补全'}
+          </Text>
+        </Pressable>
+      </View>
+
       <TextInput
         style={[styles.ta, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
         value={desc}
         onChangeText={setDesc}
-        placeholder="写清楚范围、约束或期望输出…"
+        placeholder="描述、背景或验收要点（可选）"
         placeholderTextColor={theme.text3}
         multiline
       />
+
+      <View style={styles.metaBar}>
+        <View style={styles.chipRow}>
+          {([
+            ['today', '今天'],
+            ['tomorrow', '明天'],
+            ['none', '无日期'],
+          ] as const).map(([key, label]) => {
+            const active = !customDue && duePreset === key;
+            return (
+              <Pressable
+                key={key}
+                style={[
+                  styles.chip,
+                  {
+                    backgroundColor: active ? theme.accent + '22' : theme.sub,
+                    borderColor: active ? theme.accent + '66' : theme.border,
+                  },
+                ]}
+                onPress={() => {
+                  setCustomDue('');
+                  setDuePreset(key);
+                }}
+              >
+                <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12, fontWeight: active ? '600' : '400' }}>
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
+          {customDue ? (
+            <Pressable
+              style={[styles.chip, { backgroundColor: theme.accent + '22', borderColor: theme.accent + '66' }]}
+              onPress={() => setCustomDue('')}
+            >
+              <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>{customDue} ×</Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        <View style={styles.prioRow}>
+          {PRIO_ITEMS.map(item => {
+            const active = priority === item.val;
+            return (
+              <Pressable
+                key={item.val}
+                style={[
+                  styles.prioSquare,
+                  {
+                    borderColor: item.color,
+                    backgroundColor: active ? item.color : 'transparent',
+                  },
+                ]}
+                onPress={() => setPriority(item.val)}
+                accessibilityLabel={`优先级 ${item.label}`}
+              />
+            );
+          })}
+        </View>
+      </View>
+
+      {aiNote ? <Text style={{ color: theme.accent, fontSize: 12, marginBottom: 8 }}>{aiNote}</Text> : null}
+
       <View style={styles.mediaRow}>
         <Pressable
           style={[styles.imgBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
           onPress={handlePick}
         >
           <Ionicons name="image-outline" size={14} color={theme.text2} />
-          <Text style={{ color: theme.text2, fontSize: 13, fontWeight: '500' }}>
-            {image ? '更换截图' : '附带手机截图'}
+          <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '500' }}>
+            {image ? '更换截图' : '附带截图'}
           </Text>
         </Pressable>
         {image && (
@@ -87,70 +271,159 @@ export function QuickCreateSheet({
           </View>
         )}
       </View>
+
       {err ? <Text style={{ color: theme.err, fontSize: 12, marginBottom: 8 }}>{err}</Text> : null}
-      <Pressable
-        style={[
-          styles.submitBtn,
-          {
-            backgroundColor: title.trim() && !submitting ? theme.accent : theme.sub,
-            borderWidth: 1,
-            borderColor: title.trim() && !submitting ? 'transparent' : theme.border,
-          },
-        ]}
-        disabled={!title.trim() || submitting}
-        onPress={handleSave}
-      >
-        <Text style={{ color: title.trim() && !submitting ? theme.accentFg : theme.text3, fontSize: 15, fontWeight: '600' }}>
-          {submitting ? '创建中…' : '创建任务'}
-        </Text>
-      </Pressable>
+
+      <View style={styles.actionRow}>
+        {canDispatch ? (
+          <Pressable
+            style={[
+              styles.dispatchBtn,
+              {
+                backgroundColor: canSubmit ? theme.accent + '1E' : theme.sub,
+                borderColor: canSubmit ? theme.accent + '55' : theme.border,
+              },
+            ]}
+            disabled={!canSubmit}
+            onPress={() => void handleSave(true)}
+          >
+            <Ionicons name="flash-outline" size={15} color={canSubmit ? theme.accent : theme.text3} />
+            <Text style={{ color: canSubmit ? theme.accent : theme.text3, fontSize: 14, fontWeight: '600' }}>
+              保存并派给 AI
+            </Text>
+          </Pressable>
+        ) : null}
+        <Pressable
+          style={[
+            styles.submitBtn,
+            {
+              backgroundColor: canSubmit ? theme.accent : theme.sub,
+              borderColor: canSubmit ? 'transparent' : theme.border,
+            },
+          ]}
+          disabled={!canSubmit}
+          onPress={() => void handleSave(false)}
+        >
+          <Text style={{ color: canSubmit ? theme.accentFg : theme.text3, fontSize: 14.5, fontWeight: '600' }}>
+            {submitting ? '保存中…' : connected ? '保存待办' : '离线暂存'}
+          </Text>
+        </Pressable>
+      </View>
     </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  fieldLbl: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    marginBottom: 5,
+  offlinePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 9,
+    borderWidth: 1,
+    marginBottom: 10,
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
   },
   input: {
+    flex: 1,
     borderWidth: 1,
     borderRadius: 10,
     paddingHorizontal: 12,
     height: 44,
     fontSize: 14,
-    marginBottom: 11,
+  },
+  aiBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    height: 44,
+    paddingHorizontal: 11,
+    borderRadius: 10,
+    borderWidth: 1,
   },
   ta: {
     borderWidth: 1,
     borderRadius: 10,
     paddingHorizontal: 12,
-    paddingVertical: 10,
-    minHeight: 96,
-    maxHeight: 160,
+    paddingVertical: 9,
+    minHeight: 74,
+    maxHeight: 140,
     fontSize: 13.5,
     lineHeight: 20,
     marginBottom: 10,
     textAlignVertical: 'top',
   },
-  mediaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 10 },
+  metaBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 10,
+  },
+  chipRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    flex: 1,
+  },
+  chip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  prioRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  prioSquare: {
+    width: 18,
+    height: 18,
+    borderRadius: 5,
+    borderWidth: 2,
+  },
+  mediaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 },
   imgBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 9,
     borderWidth: 1,
   },
   thumbWrap: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  thumb: { width: 38, height: 38, borderRadius: 6 },
-  submitBtn: {
-    height: 46,
+  thumb: { width: 34, height: 34, borderRadius: 6 },
+  actionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  dispatchBtn: {
+    flex: 1,
+    height: 45,
     borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 8,
+    gap: 5,
+  },
+  submitBtn: {
+    flex: 1,
+    height: 45,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

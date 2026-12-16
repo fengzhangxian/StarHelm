@@ -83,5 +83,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     'expo-secure-store',
     'expo-notifications',
     './plugins/withLocalNetworkSecurity',
+    './plugins/withStarHelmWidget',
   ],
 });

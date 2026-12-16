@@ -2558,7 +2558,7 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		}
 		// Mirror to Dida365 asynchronously so incoming DingTalk tasks appear in StarHelm within milliseconds
 		// instead of blocking 10-20s on remote Dida365 MCP creation.
-		if cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" {
+		if cfg.EffectiveFeatures().Dida365 && cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" {
 			taskCopy := task
 			cfgCopy := cfg
 			go func() {
@@ -2675,7 +2675,7 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		note := finalNote
 		commitDone()
 		// Sync progress comment to Dida365 asynchronously when mirrored so Dida & StarHelm stay consistent
-		if !dupProgress && cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !strings.HasPrefix(updatedTask.ExternalID, "dingtalk:") {
+		if !dupProgress && cfg.EffectiveFeatures().Dida365 && cfg.DingTalkSyncToDida && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !strings.HasPrefix(updatedTask.ExternalID, "dingtalk:") {
 			taskCopy := *updatedTask
 			noteCopy := note
 			go func() {
@@ -2765,7 +2765,7 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		commitDone()
 		// Mirror closure / completion comment back to Dida365 so next sync won't revert SourceStatus to "未完成",
 		// and surface any remote sync failure via WritebackStatus so the user can retry with 1 click!
-		if strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !sources.IsPureNativeDingTalk(*updatedTask) {
+		if cfg.EffectiveFeatures().Dida365 && strings.TrimSpace(cfg.DidaToken) != "" && updatedTask.ExternalID != "" && !sources.IsPureNativeDingTalk(*updatedTask) {
 			taskCopy := *updatedTask
 			noteCopy := note
 			closeNow := closedDirectly

@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-mode="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>星舵桌面待办</title>
+<link rel="stylesheet" href="widget.css" />
+</head>
+<body>
+<div class="w-shell" id="widgetShell">
+  <!-- Header: Drag region + View switcher + Lock / Sync / More -->
+  <header class="w-header" id="wHeader">
+    <div class="w-head-left">
+      <button type="button" class="w-view-btn" id="wViewBtn" aria-haspopup="menu" aria-expanded="false">
+        <span id="wViewTitle">今天</span>
+        <svg class="w-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
+    <div class="w-head-actions">
+      <button type="button" class="w-icon-btn" id="wLockBtn" title="锁定/解锁位置与大小" aria-label="锁定位置">
+        <svg id="wLockSvg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+      </button>
+      <button type="button" class="w-icon-btn" id="wSyncBtn" title="刷新任务列表" aria-label="刷新">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+      </button>
+      <button type="button" class="w-icon-btn" id="wMoreBtn" title="更多设置" aria-label="更多">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- View Switcher Popover -->
+  <div class="w-popover w-view-menu" id="wViewMenu" hidden></div>
+
+  <!-- More Settings Popover -->
+  <div class="w-popover w-more-menu" id="wMoreMenu" hidden>
+    <div class="w-menu-sec">
+      <div class="w-menu-lbl">窗口层级</div>
+      <div class="w-seg" id="wPinSeg">
+        <button type="button" data-pin="desktop">贴附桌面</button>
+        <button type="button" data-pin="topmost">始终置顶</button>
+        <button type="button" data-pin="normal">普通窗口</button>
+      </div>
+    </div>
+    <div class="w-menu-sec">
+      <div class="w-menu-row">
+        <span class="w-menu-lbl">不透明度</span>
+        <span class="w-menu-val" id="wOpacityVal">90%</span>
+      </div>
+      <input type="range" class="w-range" id="wOpacityRange" min="55" max="100" step="1" value="90" />
+    </div>
+    <div class="w-menu-div"></div>
+    <button type="button" class="w-menu-item" id="wToggleDoneItem">
+      <span>显示已完成分组</span>
+      <span class="w-menu-check" id="wShowDoneCheck"></span>
+    </button>
+    <button type="button" class="w-menu-item" id="wOpenMainItem">
+      <span>打开星舵主界面</span>
+    </button>
+    <div class="w-menu-div"></div>
+    <button type="button" class="w-menu-item is-danger" id="wCloseWidgetItem">
+      <span>关闭桌面小组件</span>
+    </button>
+  </div>
+
+  <!-- Quick Add Bar (Collapsed TickTick Bar -> Expandable AI Smart Composer) -->
+  <section class="w-quick-wrap" id="wQuickWrap">
+    <div class="w-quick-bar" id="wQuickBar">
+      <span class="w-quick-plus" aria-hidden="true">+</span>
+      <input type="text" class="w-quick-input" id="wQuickTitle" placeholder="添加任务" autocomplete="off" />
+      <button type="button" class="w-ai-spark-btn" id="wAiParseBtn" title="AI 自动补全标题、截止时间、优先级与描述">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+        <span>AI 补全</span>
+      </button>
+    </div>
+    <div class="w-quick-expand" id="wQuickExpand" hidden>
+      <textarea class="w-quick-desc" id="wQuickDesc" rows="2" placeholder="描述（可选）"></textarea>
+      <div class="w-quick-meta">
+        <div class="w-chip-group" id="wDueChips">
+          <button type="button" class="w-chip active" data-due="today">今天</button>
+          <button type="button" class="w-chip" data-due="tomorrow">明天</button>
+          <button type="button" class="w-chip" data-due="none">无日期</button>
+        </div>
+        <div class="w-prio-group" id="wPrioGroup" title="优先级">
+          <button type="button" class="w-prio-dot p0 active" data-prio="0" title="无优先级"></button>
+          <button type="button" class="w-prio-dot p1" data-prio="1" title="低优先级"></button>
+          <button type="button" class="w-prio-dot p3" data-prio="3" title="中优先级"></button>
+          <button type="button" class="w-prio-dot p5" data-prio="5" title="高优先级"></button>
+        </div>
+      </div>
+      <div class="w-quick-status" id="wQuickStatus" hidden></div>
+      <div class="w-quick-foot">
+        <button type="button" class="w-btn-ghost" id="wQuickCancel">取消</button>
+        <div class="w-quick-foot-r">
+          <button type="button" class="w-btn-ai" id="wQuickSaveDispatch" title="创建待办并立即派发给默认 AI 工位">添加并派给 AI</button>
+          <button type="button" class="w-btn-primary" id="wQuickSave">添加</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scrollable Grouped Task List -->
+  <main class="w-list" id="wList" role="list"></main>
+
+  <!-- Subtle Centered Footer Count -->
+  <footer class="w-footer" id="wFooter">今天 (0)</footer>
+
+  <!-- Undo / Feedback Toast -->
+  <div class="w-toast" id="wToast" hidden>
+    <span id="wToastMsg"></span>
+    <button type="button" class="w-toast-act" id="wToastUndo" hidden>撤销</button>
+  </div>
+</div>
+<script src="widget.js"></script>
+</body>
+</html>

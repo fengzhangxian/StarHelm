@@ -70,7 +70,13 @@ import { PairScannerScreen } from './src/screens/PairScannerScreen';
 import { HostSwitcherSheet } from './src/components/HostSwitcherSheet';
 import { DispatchSheet, type DispatchPayload } from './src/components/DispatchSheet';
 import { CheckpointSheet, type CheckpointReplyPayload } from './src/components/CheckpointSheet';
-import { QuickCreateSheet } from './src/components/QuickCreateSheet';
+import { QuickCreateSheet, type QuickCreatePayload, type QuickCaptureAIResult } from './src/components/QuickCreateSheet';
+import {
+  drainWidgetAndOfflineQueues,
+  enqueueOfflineTask,
+  syncTasksToHomeWidget,
+} from './src/widget/widgetSync';
+import { syncLocalDueReminders } from './src/widget/dueReminders';
 import { TaskSplitModal } from './src/components/TaskSplitModal';
 import { ChatModal } from './src/components/ChatModal';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
@@ -1064,15 +1070,47 @@ export default function App() {
     };
   }, [identity, activeHost?.hostId, activeHost?.relayUrl]);
 
-  // Foreground resume -> instant 1.5s probe
+  // Foreground resume -> instant 1.5s probe & flush any Android widget offline actions
   useEffect(() => {
     const sub = AppState.addEventListener('change', state => {
       if (state === 'active') {
         clientRef.current?.onForegroundResume();
+        if (clientRef.current && conn.state === 'connected') {
+          const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
+          void drainWidgetAndOfflineQueues(clientRef.current, defStation).then(res => {
+            if ((res.syncedCompletions > 0 || res.syncedCreates > 0) && activeHost && clientRef.current) {
+              scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+            }
+          });
+        }
       }
     });
     return () => sub.remove();
-  }, []);
+  }, [conn.state, activeHost, scheduleRefreshAllFromHost]);
+
+  // Keep Android home screen widget and local due-date reminders continuously synchronized
+  useEffect(() => {
+    void syncTasksToHomeWidget(tasks);
+    void syncLocalDueReminders(tasks);
+  }, [tasks]);
+
+  // Drain offline widget completions & offline quick-adds whenever desktop host connects
+  useEffect(() => {
+    if (conn.state !== 'connected' || !clientRef.current || !activeHost) return;
+    const client = clientRef.current;
+    const hostId = activeHost.hostId;
+    const defStation = bootstrap?.stations?.find(s => s.ready)?.id;
+    let cancelled = false;
+    void drainWidgetAndOfflineQueues(client, defStation).then(res => {
+      if (cancelled) return;
+      if (res.syncedCompletions > 0 || res.syncedCreates > 0) {
+        scheduleRefreshAllFromHost(client, hostId, 150);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [conn.state, activeHost, bootstrap?.stations, scheduleRefreshAllFromHost]);
 
   // Resilient live-sync fallback for active tasks (running / needs_me / queued):
   // When WS pushes task:screen cleanly, this timer stays completely silent; if desktop is on an
@@ -1181,22 +1219,52 @@ export default function App() {
     setPairOpen(false);
   }, [identity]);
 
-  // Handle starhelm://pair?v=1&d=... deep links directly
+  // Handle starhelm://pair, starhelm://quick-add, and starhelm://task/<id> deep links (e.g. from Android home screen widget)
   useEffect(() => {
     if (!identity) return;
     const onUrl = (url?: string | null) => {
-      if (!url || !url.startsWith('starhelm://pair')) return;
-      try {
-        const qr = parseQRPairingURI(url);
-        void handlePair(qr).catch(e => {
-          Alert.alert('配对失败', e instanceof Error ? e.message : String(e));
-        });
-      } catch {}
+      if (!url) return;
+      if (url.startsWith('starhelm://pair')) {
+        try {
+          const qr = parseQRPairingURI(url);
+          void handlePair(qr).catch(e => {
+            Alert.alert('配对失败', e instanceof Error ? e.message : String(e));
+          });
+        } catch {}
+        return;
+      }
+      if (url.startsWith('starhelm://quick-add')) {
+        setTab('tasks');
+        setQuickCreateOpen(true);
+        return;
+      }
+      if (url.startsWith('starhelm://task/')) {
+        const rawId = decodeURIComponent(url.slice('starhelm://task/'.length).split('?')[0] || '');
+        if (rawId) {
+          setTab('tasks');
+          const found = tasks.find(t => t.id === rawId);
+          if (found) {
+            void openTaskDetail(found);
+          } else if (clientRef.current) {
+            void clientRef.current
+              .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: rawId })
+              .then(res => {
+                const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+                if (det?.id) setSelectedTask(det);
+              })
+              .catch(() => {});
+          }
+        }
+        return;
+      }
+      if (url.startsWith('starhelm://tasks')) {
+        setTab('tasks');
+      }
     };
     void Linking.getInitialURL().then(onUrl).catch(() => {});
     const sub = Linking.addEventListener('url', ev => onUrl(ev.url));
     return () => sub.remove();
-  }, [identity, handlePair]);
+  }, [identity, handlePair, tasks]);
 
   const openTaskDetail = async (task: MobileTaskSummary) => {
     setSelectedTask({
@@ -1270,13 +1338,37 @@ export default function App() {
     }
   };
 
-  const handleQuickCreate = async (title: string, description: string, image: PickedImageAttachment | null) => {
-    if (!clientRef.current) throw new Error('未连接到桌面端');
+  const handleQuickCreate = async (payload: QuickCreatePayload) => {
+    const { title, description, due, priority, image, dispatchAfter } = payload;
+    const defaultStationId = bootstrap?.stations?.find(s => s.ready)?.id;
+    // Offline-first queue: when host PC is unreachable, store locally & auto-sync on reconnect!
+    if (!clientRef.current || conn.state !== 'connected') {
+      const queued = await enqueueOfflineTask({
+        title,
+        description,
+        due,
+        priority,
+        dispatchAfter: Boolean(dispatchAfter),
+      });
+      const optimistic: MobileTaskSummary = {
+        id: queued.id,
+        title,
+        status: 'inbox',
+        source: 'local',
+        sourceLabel: '离线暂存',
+        dueAt: due || undefined,
+        priority,
+        updatedAt: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+      };
+      setTasks(prev => [optimistic, ...prev]);
+      return;
+    }
     setBusy(true);
     try {
       const created = await clientRef.current.call<{ task?: { id: string }; id?: string }>(
         'mobile.createTask',
-        { title, description },
+        { title, description, due, priority },
         { idempotent: true },
       );
       const tid = created?.task?.id || created?.id;
@@ -1287,10 +1379,31 @@ export default function App() {
           { idempotent: true },
         );
       }
+      if (dispatchAfter && tid && defaultStationId) {
+        await clientRef.current.call(
+          'mobile.dispatchTask',
+          { taskId: tid, stationId: defaultStationId },
+          { idempotent: true },
+        );
+      }
     } finally {
       setBusy(false);
     }
     if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
+  };
+
+  const handleQuickAiParse = async (rawText: string): Promise<QuickCaptureAIResult | null> => {
+    if (!clientRef.current || conn.state !== 'connected') return null;
+    try {
+      const res = await clientRef.current.call<QuickCaptureAIResult>(
+        'mobile.parseQuickCapture',
+        { rawText, hasImage: false },
+        { timeoutMs: 25000 },
+      );
+      return res || null;
+    } catch {
+      return null;
+    }
   };
 
   const handleSendTaskMessage = async (text: string, mode: 'steer' | 'queue', image: PickedImageAttachment | null) => {
@@ -2690,8 +2803,11 @@ export default function App() {
             visible={quickCreateOpen}
             theme={theme}
             submitting={busy}
+            connected={conn.state === 'connected'}
+            canDispatch={Boolean(bootstrap?.stations?.some(s => s.ready))}
             onClose={() => setQuickCreateOpen(false)}
             onCreate={handleQuickCreate}
+            onAiParse={handleQuickAiParse}
           />
           <TaskSplitModal
             visible={splitModalOpen && (splitTargetTask || selectedTask) !== null}

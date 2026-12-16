@@ -218,6 +218,9 @@ func NewYunxiaoMCPClientForSettings(cfg domain.AppSettings, timeout time.Duratio
 func IsSourceConfigured(cfg domain.AppSettings, adapterID string) bool {
 	switch adapterID {
 	case "dida365":
+		if !cfg.EffectiveFeatures().Dida365 {
+			return false
+		}
 		ep := resolveDidaEndpoint(cfg)
 		if ep == "" {
 			return false

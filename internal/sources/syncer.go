@@ -239,12 +239,17 @@ func IsPureNativeDingTalk(task domain.Task) bool {
 	return strings.TrimSpace(task.SourceProjectID) == "" || strings.HasPrefix(strings.TrimSpace(task.ExternalID), "dingtalk:")
 }
 
+// isDidaTask reports whether task is backed by Dida365 (including legacy DingTalk-mirrored Dida tasks).
+func isDidaTask(task domain.Task) bool {
+	return task.Source == domain.SourceDida || (task.Source == domain.SourceDingTalkDida && !IsPureNativeDingTalk(task))
+}
+
 // UpdateRemoteTask pushes local task edits back to Dida365 or Yunxiao when two-way sync is enabled.
 func (s *Syncer) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error {
 	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
 		return nil
 	}
-	if (task.Source == domain.SourceDida || task.Source == domain.SourceDingTalkDida) && !cfg.DidaTwoWaySync {
+	if isDidaTask(task) && (!cfg.EffectiveFeatures().Dida365 || !cfg.DidaTwoWaySync) {
 		return nil
 	}
 	if task.Source == domain.SourceYunxiao && !cfg.YunxiaoTwoWaySync {
@@ -260,7 +265,7 @@ func (s *Syncer) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, t
 
 // FetchTaskMeta retrieves tool-specific comments, workflow statuses, and assignable members for a task.
 func (s *Syncer) FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.TaskRemoteMeta, error) {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
 		return domain.TaskRemoteMeta{
 			TaskID:           task.ID,
 			Source:           task.Source,
@@ -289,8 +294,8 @@ func (s *Syncer) FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task
 
 // AddRemoteComment posts a comment directly to Dida365 or Yunxiao.
 func (s *Syncer) AddRemoteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error) {
-	if IsPureNativeDingTalk(task) {
-		return domain.TaskComment{}, fmt.Errorf("钉钉直收任务仅保存本地评论")
+	if IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
+		return domain.TaskComment{}, fmt.Errorf("仅保存本地评论")
 	}
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
@@ -304,7 +309,7 @@ func (s *Syncer) AddRemoteComment(ctx context.Context, cfg domain.AppSettings, t
 
 // UpdateRemoteComment updates a comment on the remote source when supported.
 func (s *Syncer) UpdateRemoteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID, newContent string) (domain.TaskComment, bool, string, error) {
-	if IsPureNativeDingTalk(task) {
+	if IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
 		return domain.TaskComment{ID: commentID, Content: newContent, Edited: true, IsMine: true}, false, "", nil
 	}
 	for _, a := range s.adapters {
@@ -324,7 +329,7 @@ type CommentFetcherAdapter interface {
 
 // FetchRemoteComments retrieves the latest remote comments for a task (e.g. Yunxiao work item comments).
 func (s *Syncer) FetchRemoteComments(ctx context.Context, cfg domain.AppSettings, task domain.Task) ([]domain.TaskComment, error) {
-	if IsPureNativeDingTalk(task) {
+	if IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
 		return nil, nil
 	}
 	for _, a := range s.adapters {
@@ -383,7 +388,7 @@ func DiffRemoteComments(prev, next []domain.TaskComment) (changed bool, notifyAu
 
 // DeleteRemoteComment deletes a comment on the remote source when supported.
 func (s *Syncer) DeleteRemoteComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, commentID string) (bool, string, error) {
-	if IsPureNativeDingTalk(task) {
+	if IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
 		return false, "", nil
 	}
 	for _, a := range s.adapters {
@@ -408,7 +413,7 @@ func (s *Syncer) FetchYunxiaoStatuses(ctx context.Context, cfg domain.AppSetting
 
 // CloseRemoteTask closes/completes/transitions a task directly on Dida365 or Yunxiao with an optional closing note and target status.
 func (s *Syncer) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
 		return targetStatusID, targetStatusName, nil
 	}
 	for _, a := range s.adapters {
@@ -428,7 +433,7 @@ type RemoteTaskDeleter interface {
 
 // DeleteRemoteTask deletes a task on supported remote platforms (Dida365 / DingTalk->Dida365).
 func (s *Syncer) DeleteRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) (bool, error) {
-	if task.Source == domain.SourceLocal || strings.TrimSpace(task.ExternalID) == "" || IsPureNativeDingTalk(task) {
+	if task.Source == domain.SourceLocal || strings.TrimSpace(task.ExternalID) == "" || IsPureNativeDingTalk(task) || !cfg.EffectiveFeatures().Dida365 {
 		return false, nil
 	}
 	if task.Source != domain.SourceDida && task.Source != domain.SourceDingTalkDida {
@@ -467,7 +472,7 @@ func (s *Syncer) Writeback(ctx context.Context, cfg domain.AppSettings, task dom
 
 // WritebackWithStatus invokes the matching source adapter with idempotency protection and an optional target workflow status.
 func (s *Syncer) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (resolvedID, resolvedName, manualHint string, err error) {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) || (isDidaTask(task) && cfg.Features != nil && !cfg.Features.Dida365) {
 		return targetStatusID, targetStatusName, "", nil
 	}
 	if task.WritebackKey == "" {

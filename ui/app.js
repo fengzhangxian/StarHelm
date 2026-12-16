@@ -2261,12 +2261,12 @@
     { id: 'qa',  title: '测试质量 (QA)',   badge: '缺陷验收', desc: '云效缺陷流转 + 批量验收 + 截图快建 + 云端 AI 生成测试用例与回归清单。' },
     { id: 'dev', title: '研发全能',       badge: '完整模式', desc: '完整开放本地 CLI / Orca 终端、Git 分支、Worktree、行级 Diff、独立复审与云效流水线。' },
   ];
-  const OPT_IN_FEATURES = new Set(['codeReview']);
+  const OPT_IN_FEATURES = new Set(['codeReview', 'dida365']);
   const DEFAULT_FEATURES_BY_ROLE = {
-    dev: { cloudAiStation: true, cliStations: true,  codeWorkspace: true,  terminalView: true,  gitWorkbench: true,  yunxiaoSource: true,  devopsPipeline: true,  codeReview: false },
-    qa:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false },
-    pm:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false },
-    ops: { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: false, devopsPipeline: false, codeReview: false },
+    dev: { cloudAiStation: true, cliStations: true,  codeWorkspace: true,  terminalView: true,  gitWorkbench: true,  yunxiaoSource: true,  devopsPipeline: true,  codeReview: false, dida365: false },
+    qa:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false, dida365: false },
+    pm:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false, dida365: false },
+    ops: { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: false, devopsPipeline: false, codeReview: false, dida365: false },
   };
   const FEATURE_META = [
     { key: 'cloudAiStation', label: '云端 AI 助手（免环境）', desc: '直连大模型 API 处理文档、待办与回复，无需装任何本地 CLI' },
@@ -2277,6 +2277,7 @@
     { key: 'yunxiaoSource',  label: '云效任务与缺陷同步',     desc: '接入云效需求、任务、缺陷及状态流转回写' },
     { key: 'devopsPipeline', label: '云效 MR & 流水线面板',   desc: '在验收工作台追踪 Codeup 合并请求与 Flow 流水线状态' },
     { key: 'codeReview',     label: '代码评审（可选插件）',   desc: '默认关闭；开启后自动接管指派给我的云效 MR 并发评审与回写', plugin: true },
+    { key: 'dida365',        label: '滴答清单（可选同步源）', desc: '默认关闭；如需与滴答清单双向同步可按需开启，关闭后不影响已有本地待办', plugin: true },
   ];
   function getRoleProfile(cfg) {
     const s = cfg || ui.snap?.settings;
@@ -3896,7 +3897,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const srcErrOf = id => (sources || []).find(s => s.id === id && !s.ready && !s.unconfigured && (s.lastError || s.reason));
       const isSrcRateLimited = src => Boolean(src?.rateLimited) || /rate_limit|rate limit|too many requests|http 429|接口限流/i.test(`${src?.reason || ''} ${src?.lastError || ''}`);
       const isDidaAuthErr = src => !isSrcRateLimited(src) && /401|403|unauthorized|token|授权|令牌/i.test(`${src?.reason || ''} ${src?.lastError || ''}`);
-      const didaErrSrc = srcErrOf('dida365');
+      const didaErrSrc = canFeature('dida365') ? srcErrOf('dida365') : null;
       const didaRL = isSrcRateLimited(didaErrSrc);
       const yxErrSrc = canFeature('yunxiaoSource') ? srcErrOf('yunxiao') : null;
       const didaFocus = didaErrSrc ? (didaRL ? 'setDidaFreq' : ((isDidaAuthErr(didaErrSrc) || !settings.didaEndpoint || settings.didaEndpoint.includes('mcp.dida365.com')) ? 'btnDidaOAuth' : 'setDidaEp')) : '';
@@ -3968,7 +3969,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     // Bottom status bar source & AI health (calm muted dot for optional unconfigured sources; clear clickable alert for any broken source or missing AI!)
-    const visibleSources = (sources || []).filter(src => !(src.id === 'yunxiao' && !canFeature('yunxiaoSource')));
+    const visibleSources = (sources || []).filter(src => !(src.id === 'yunxiao' && !canFeature('yunxiaoSource')) && !(src.id === 'dida365' && !canFeature('dida365')));
+    const wBtn = $('#btnDesktopWidget');
+    if (wBtn) {
+      wBtn.classList.toggle('is-active', Boolean(settings?.desktopWidget?.enabled));
+    }
     const dtIssuesAll = ui.snap.dingTalkRuntime?.issues || [];
     const dtErrSt = dtIssuesAll.find(x => x.severity === 'error');
     const dtWarnSt = dtIssuesAll.find(x => x.severity === 'warn' && x.code !== 'dws_missing');
@@ -4299,7 +4304,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const hasTask = kind => tasks.some(t => t.source === kind);
     const defs = [
       { key: 'dingtalk_dida', label: '钉钉', show: hasReady('dingtalk_t3') || hasTask('dingtalk_dida') },
-      { key: 'dida365',       label: '滴答', show: hasReady('dida365') || hasTask('dida365') },
+      { key: 'dida365',       label: '滴答', show: (canFeature('dida365') && hasReady('dida365')) || hasTask('dida365') },
       { key: 'yunxiao',       label: '云效', show: (canFeature('yunxiaoSource') && hasReady('yunxiao')) || hasTask('yunxiao') },
       { key: 'local',         label: '本地', show: hasTask('local') },
     ];
@@ -16480,6 +16485,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const curRole = getRoleProfile(cfg);
     const roleShortLbl = { dev: '研发', qa: '测试', pm: '产品', ops: '运营', custom: '自定义' }[curRole] || '研发';
     if ((ui.settingsTab === 'yunxiao' && !draftFeats.yunxiaoSource) ||
+        (ui.settingsTab === 'dida' && !canFeature('dida365', cfg)) ||
         (ui.settingsTab === 'mcp_server' && !draftFeats.cliStations) ||
         (ui.settingsTab === 'projects' && !draftFeats.codeWorkspace) ||
         (ui.settingsTab === 'codereview' && !canFeature('codeReview', cfg))) {
@@ -16514,7 +16520,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="s-nav-group">工作模式</div>
       ${navItem('profile', '模式与协作', `<span class="s-nav-badge is-ok">${esc(roleShortLbl)}</span>`)}
       <div class="s-nav-group">来源与凭据（可选）</div>
-      ${navItem('dida', '滴答清单', statusBadge(didaSrc, '在线', isSrcAuthErr(didaSrc) ? '待授权' : '异常'))}
+      ${canFeature('dida365', cfg) ? navItem('dida', '滴答清单', statusBadge(didaSrc, '在线', isSrcAuthErr(didaSrc) ? '待授权' : '异常')) : ''}
       ${draftFeats.yunxiaoSource ? navItem('yunxiao', '云效', statusBadge(yxSrc, '在线', '异常')) : ''}
       ${navItem('dingtalk', '钉钉', dtNavBadge)}
       <div class="s-nav-group">${draftFeats.cliStations ? '工位与桌面' : '助手与外观'}</div>
@@ -17189,7 +17195,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="s-row"><span>监听群聊动态（覆盖已有待办的活跃群及下方重点关注群）</span><button class="sw ${cfg.dingTalkWatchGroup !== false ? 'on' : ''}" id="setDtWatchGroup" type="button"></button></div>
           <div class="s-row"><span>监听本人回复（24小时生效，用于自动更新进展与闭环待办）</span><button class="sw ${cfg.dingTalkWatchSelfReply !== false ? 'on' : ''}" id="setDtWatchSelfReply" type="button"></button></div>
           <div class="s-row"><span>被忽略群或发送人的 @我 也一并屏蔽</span><button class="sw ${cfg.dingTalkBlockAtMeIgnored ? 'on' : ''}" id="setDtBlockAtMeIgnored" type="button"></button></div>
-          <div class="s-row"><span>新建钉钉待办同时写入滴答清单（可选）</span><button class="sw ${cfg.dingTalkSyncToDida ? 'on' : ''}" id="setDtSyncDida" type="button"></button></div>
+          ${canFeature('dida365', cfg) ? `<div class="s-row"><span>新建钉钉待办同时写入滴答清单（可选）</span><button class="sw ${cfg.dingTalkSyncToDida ? 'on' : ''}" id="setDtSyncDida" type="button"></button></div>` : ''}
           <div class="s-grid-2">
             <div class="s-field">
               <label><span>重点关注群（逗号分隔，不 @我 也会关注）</span></label>
@@ -17833,6 +17839,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="s-row">
             <span>系统全局极速捕获快捷键（任意应用呼出）</span>
             <input type="text" id="setQuickCaptureHotkey" value="${esc(cfg.quickCaptureHotkey || 'Alt+Shift+N')}" placeholder="${isMacOS() ? '如 Option+Shift+N 或 Cmd+Shift+N（填 off 关闭）' : '如 Alt+Shift+N（留空或填 off 关闭）'}" class="native-input" style="width:196px;height:28px;font-family:var(--font-mono);font-size:12px" />
+          </div>
+        </div>
+        <div class="s-sec">
+          <h4>桌面小组件与到期提醒</h4>
+          <div class="s-row">
+            <span>启用桌面待办便签小组件</span>
+            <button class="sw ${cfg.desktopWidget?.enabled ? 'on' : ''}" id="setDesktopWidgetEnabled" type="button"></button>
+          </div>
+          <div class="s-row">
+            <span>小组件显示层级</span>
+            <div class="seg-native">${[['desktop','贴附桌面壁纸'],['topmost','始终置顶'],['normal','普通浮窗']].map(([k,l]) => `<button type="button" class="${(cfg.desktopWidget?.pinMode || 'desktop') === k ? 'active' : ''}" data-set-widget-pin="${k}">${l}</button>`).join('')}</div>
+          </div>
+          <div class="s-row">
+            <span>待办到期前自动提醒（桌面通知 + 音效）</span>
+            <button class="sw ${cfg.desktopWidget?.dueReminderEnabled !== false ? 'on' : ''}" id="setDueReminderEnabled" type="button"></button>
           </div>
         </div>
         <div class="s-sec">
@@ -19880,6 +19901,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
+    if (id === 'btnDesktopWidget') {
+      try {
+        const res = await callBackend('toggleDesktopWidget');
+        if (ui.snap?.settings) {
+          ui.snap.settings.desktopWidget = res?.config || ui.snap.settings.desktopWidget;
+        }
+        $('#btnDesktopWidget')?.classList.toggle('is-active', Boolean(res?.enabled));
+        toast(res?.enabled ? '已开启桌面便签小组件' : '已隐藏桌面便签小组件');
+      } catch (err) {
+        toast('切换桌面小组件失败：' + (err?.message || err));
+      }
+      return;
+    }
     if (id === 'btnSyncNow' || id === 'btnEmptySync' || id === 'btnSettingsSync') {
       const anyConfiguredSrc = (ui.snap?.sources || []).some(s => (s.id === 'dida365' || s.id === 'yunxiao') && !s.unconfigured);
       if (!anyConfiguredSrc) {
@@ -19954,6 +19988,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if ($('#nlPrio')) $('#nlPrio').value = '0';
       if ($('#nlTarget')) {
         $('#nlTarget').value = 'local';
+        const didaOpt = $('#nlTarget').querySelector('option[value="dida365"]');
+        if (didaOpt) didaOpt.hidden = !canFeature('dida365');
         const yxOpt = $('#nlTarget').querySelector('option[value="yunxiao"]');
         if (yxOpt) yxOpt.hidden = !canFeature('yunxiaoSource');
       }
@@ -23715,6 +23751,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'confirmMcpImport') { confirmImportLocalMCPs(); return; }
     if (id === 'setGlass') { await saveCurrentSettings(c => { c.glassEnabled = !c.glassEnabled; }); return; }
     if (id === 'setSoundEnabled') { await saveCurrentSettings(c => { c.soundEnabled = c.soundEnabled === false; }); return; }
+    if (id === 'setDesktopWidgetEnabled') {
+      try {
+        const res = await callBackend('toggleDesktopWidget');
+        if (ui.settingsDraft) ui.settingsDraft.desktopWidget = { ...(ui.settingsDraft.desktopWidget || {}), ...(res?.config || {}), enabled: Boolean(res?.enabled) };
+        if (ui.snap?.settings) ui.snap.settings.desktopWidget = { ...(ui.snap.settings.desktopWidget || {}), ...(res?.config || {}), enabled: Boolean(res?.enabled) };
+        renderSettingsModal();
+      } catch (err) {
+        toast('切换桌面小组件失败：' + (err?.message || err));
+      }
+      return;
+    }
+    const widgetPinBtn = e.target.closest('[data-set-widget-pin]');
+    if (widgetPinBtn) {
+      const pinMode = widgetPinBtn.dataset.setWidgetPin || 'desktop';
+      try {
+        const res = await callBackend('updateDesktopWidgetConfig', { pinMode });
+        if (ui.settingsDraft) ui.settingsDraft.desktopWidget = { ...(ui.settingsDraft.desktopWidget || {}), ...(res?.config || {}), pinMode };
+        if (ui.snap?.settings) ui.snap.settings.desktopWidget = { ...(ui.snap.settings.desktopWidget || {}), ...(res?.config || {}), pinMode };
+        renderSettingsModal();
+      } catch (err) {
+        toast('更新小组件层级失败：' + (err?.message || err));
+      }
+      return;
+    }
+    if (id === 'setDueReminderEnabled') {
+      await saveCurrentSettings(c => {
+        c.desktopWidget = { ...(c.desktopWidget || {}), dueReminderEnabled: c.desktopWidget?.dueReminderEnabled === false };
+      });
+      return;
+    }
     if (id === 'setAutoCrossReviewDefault') { await saveCurrentSettings(c => { c.autoCrossReviewDefault = !c.autoCrossReviewDefault; }); return; }
     const prevSnd = e.target.closest('[data-preview-sound]');
     if (prevSnd) {
@@ -30086,7 +30152,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const syncCb = $('#delSyncRemoteCb');
     const syncLbl = $('#delSyncRemoteLabel');
     if (syncWrap && syncCb) {
-      if (didaBacked.length > 0) {
+      if (didaBacked.length > 0 && canFeature('dida365')) {
         let pref = true;
         try {
           const saved = localStorage.getItem('starhelm_pref_del_sync_dida');
@@ -30631,6 +30697,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (event === 'app:quit-prompt') { openQuitPrompt(); return; }
     if (event === 'app:open-settings') { $('#btnSettings').click(); return; }
     if (event === 'quick_capture:open') { window.StarHelmSmart?.openQuickCapture?.(); return; }
+    if (event === 'widget:focus-task' && payload?.taskId) {
+      jumpToTask(payload.taskId);
+      return;
+    }
+    if (event === 'task:due-reminder' && payload?.taskId) {
+      toast(`到期提醒：「${payload.title || '待办'}」`, {
+        kind: 'warn',
+        undoLabel: '查看',
+        onUndo: () => jumpToTask(payload.taskId),
+      });
+      return;
+    }
     if (event === 'automation:changed') {
       loadAutomationsData(false);
       return;
