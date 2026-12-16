@@ -75,9 +75,9 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	b.WriteString("5. 精确引用行号：下方 Diff 每一行已预先标注新文件行号（如 `L142: + ...`）。`filePath` 必须使用 Diff 中的相对路径，`line` 必须直接填 `L` 后面的整数行号（如 `142`），不要自己重算偏移。\n")
 
 	if allowReadOnlyTools {
-		b.WriteString("6. 【本地仓库只读查证预算（必须严格遵守）】本地已存在该仓库只读副本（" + in.LocalRepoPath + "），你最多只能执行 **2 轮只读检索（总计不超过 4 次 rg/read_file）**：\n")
-		b.WriteString("   - 仅在需要核实上下游调用方、DTO/协议定义或边界逻辑时查证 1~3 个关联源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 无关文档）；\n")
-		b.WriteString("   - 严禁修改任何文件、严禁执行 git checkout/commit/push、严禁调用 subagent/swarm/workflow/schedule；查证完立刻输出 JSON。\n")
+		b.WriteString("6. 【本地仓库只读查证预算（必须严格遵守）】本地已存在该仓库只读副本（" + in.LocalRepoPath + "），你最多只能执行 **2 轮只读查看（总计不超过 4 次 read_file/Grep/Glob）**：\n")
+		b.WriteString("   - 仅在需要核实上下游调用方、DTO/协议定义或边界逻辑时直接读取 1~3 个关联源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 无关文档）；\n")
+		b.WriteString("   - 严禁执行任何终端 shell 命令、严禁修改文件、严禁调用 subagent/swarm/workflow/schedule；查证完立刻输出 JSON。\n")
 	}
 
 	b.WriteString("\n严格 JSON 输出格式：\n")

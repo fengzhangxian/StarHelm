@@ -431,8 +431,10 @@ func BuildCodexHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, strin
 }
 
 // BuildAgyHeadlessArgs constructs official Antigravity CLI (`agy`) read-only single-turn args.
-// Uses the same `--dangerously-skip-permissions` + `--settings` hard-deny pattern as AgyRunner so read-only
-// search commands (rg/dir/git) run cleanly while file writes, edits, MCP, async subagents, and mutating commands are hard-denied.
+// Uses `--dangerously-skip-permissions` + `--settings` hard-deny: allows native in-process `read_file`
+// when AllowReadOnlyTools=true while hard-denying `command(*)` (matching Claude's `--tools Read,Grep,Glob`)
+// so read-only Code Review / AI Split turns never spawn PowerShell/cmd.exe (which triggers Windows 11
+// Default Terminal COM handoff flashing visible black Windows Terminal windows on WinSta0\Default).
 func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
 	denyList := []string{
 		"write_file(*)",
@@ -443,17 +445,10 @@ func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
 		"swarm(*)",
 		"run_workflow(*)",
 		"schedule(*)",
-		"command(git commit*)",
-		"command(git push*)",
-		"command(git reset*)",
-		"command(git checkout*)",
-		"command(git clean*)",
-		"command(rm *)",
-		"command(del *)",
-		"command(Remove-Item*)",
+		"command(*)",
 	}
 	if !spec.AllowReadOnlyTools {
-		denyList = append(denyList, "read_file(*)", "command(*)", "search_web(*)")
+		denyList = append(denyList, "read_file(*)", "search_web(*)")
 	}
 	settingsObj := map[string]any{
 		"allowNonWorkspaceAccess": spec.AllowReadOnlyTools,
