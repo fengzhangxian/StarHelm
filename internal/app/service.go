@@ -2066,6 +2066,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
+		for i := range req.Attachments {
+			if fp := strings.TrimSpace(req.Attachments[i].Path); fp != "" {
+				absPath, aErr := s.resolveAllowedLocalFile(ctx, fp, req.TaskID)
+				if aErr != nil {
+					return nil, aErr
+				}
+				req.Attachments[i].Path = absPath
+				if strings.TrimSpace(req.Attachments[i].Name) == "" {
+					req.Attachments[i].Name = filepath.Base(absPath)
+				}
+			}
+		}
 		var fallbackFn func(string) error
 		if !req.NoDesktopFallback {
 			fallbackFn = func(text string) error {

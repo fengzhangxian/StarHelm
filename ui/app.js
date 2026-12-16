@@ -181,6 +181,8 @@
     dtReplyMentions: [],
     dtReplyAtAll: false,
     dtReplyGroupMembers: [],
+    dtReplyBodyMode: 'edit', // 'preview' | 'edit'
+    dtStagedByTask: {}, // dtDraftKey -> staged files/images for DingTalk reply
     dtReplyDrafts: {}, // taskId -> { originalText, polishedText, polishedEngine, activeVersion, currentText, style, customPrompt, ... }
     dtPolishInFlight: {}, // taskId -> seq
     dtDir: null,
@@ -20136,7 +20138,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
           if (openDtAfter && t) {
             openDingTalkReplyModal(tid);
-            if (noteVal.trim() && $('#dtReplyText')) $('#dtReplyText').value = formatDingTalkPlainDraft(noteVal.trim());
+            if (noteVal.trim() && $('#dtReplyText')) {
+              $('#dtReplyText').value = formatDingTalkPlainDraft(noteVal.trim());
+              saveDtReplyDraftState();
+              setDtReplyBodyMode('preview');
+            }
           }
         } catch (err) {
           toast('操作失败：' + (err?.message || err), 'warn');
@@ -20489,6 +20495,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'btnDtPolish') { runDingTalkPolish(); return; }
     if (id === 'btnDtUseOrig') { switchDtReplyVersion('original'); return; }
+    const dtBodyModeBtn = e.target.closest('[data-dt-body-mode]');
+    if (dtBodyModeBtn) { setDtReplyBodyMode(dtBodyModeBtn.dataset.dtBodyMode, true); return; }
+    if (id === 'btnDtPickFiles') { $('#dtFilePicker')?.click(); return; }
+    if (id === 'btnDtClearFiles') {
+      const k = dtDraftKey(ui.dtReplyTaskId);
+      delete ui.dtStagedByTask[k];
+      renderDtStagedInPlace(ui.dtReplyTaskId);
+      return;
+    }
     if (id === 'btnDtUsePolished') { switchDtReplyVersion('polished'); return; }
     if (id === 'btnDtTogglePicker') {
       const box = $('#dtGroupResults');
@@ -20617,7 +20632,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnDtSend') {
       const content = ($('#dtReplyText')?.value || '').trim();
       const target = ($('#dtTargetInput')?.value || '').trim();
-      if (!content) { toast('请先填写或 AI 润色回复正文'); return; }
+      const reqTaskId = ui.dtReplyTaskId;
+      const dtFiles = getDtStagedList(reqTaskId);
+      if (!content && !dtFiles.length) { toast('请先输入回复正文，或拖入图片/文件'); return; }
       const canQuoteNow = canQuoteCurrentDtTarget();
       const quoteOn = Boolean(canQuoteNow && $('#dtQuoteToggle')?.checked);
       if (!target && !ui.dtReplyTargetId && !quoteOn) {
@@ -20626,16 +20643,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
       const btn = $('#btnDtSend');
-      const reqTaskId = ui.dtReplyTaskId;
       ui.dtSending = true;
-      const stopLoading = beginButtonLoading(btn, '发送中…');
+      const stopLoading = beginButtonLoading(btn, dtFiles.length ? '上传并发送中…' : '发送中…');
       try {
+        const attachments = dtFiles.map(it => ({
+          name: it.name || 'file',
+          path: it.localPath || '',
+          mimeType: it.mimeType || '',
+          sizeBytes: Number(it.size || 0),
+          isImage: Boolean(it.isImage || String(it.mimeType || '').startsWith('image/') || isTermImageFile(it.localPath || it.name, it.mimeType)),
+          dataBase64: it.localPath ? '' : (it.dataBase64 || ''),
+        }));
         const res = await callBackend('sendDingTalkReply', {
           taskId: reqTaskId,
           targetMode: ui.dtReplyMode,
           target,
           targetId: ui.dtReplyTargetId || '',
           content,
+          attachments,
           aiTag: Boolean($('#dtAiTag')?.checked),
           quote: quoteOn,
           refMsgId: quoteOn ? (ui.dtReplyCtx?.refMsgId || '') : '',
@@ -20644,17 +20669,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           mentions: ui.dtReplyMode === 'group' ? ui.dtReplyMentions : [],
           atAll: ui.dtReplyMode === 'group' && Boolean(ui.dtReplyAtAll),
         });
-        if (res?.sent) clearDtReplyDraft(reqTaskId);
-        else saveDtReplyDraftState();
+        if (res?.sent) {
+          clearDtReplyDraft(reqTaskId);
+          delete ui.dtStagedByTask[dtDraftKey(reqTaskId)];
+          renderDtStagedInPlace(reqTaskId);
+        } else {
+          saveDtReplyDraftState();
+        }
         if (ui.dtReplyTaskId === reqTaskId) closeDingTalkReplyModal(Boolean(res?.sent));
         toast(res?.message || (res?.sent ? '已发送到钉钉' : '已复制回复并打开钉钉'));
         refreshSnapshot();
       } catch (err) {
-        toast('发送失败：' + (err?.message || err));
+        toast('发送失败：' + (err?.message || err), 'warn');
       } finally {
         ui.dtSending = false;
         stopLoading();
-        if (btn && btn.isConnected) btn.textContent = ui.dwsStatus?.ready ? '确认发送到钉钉' : '复制并打开钉钉';
+        syncDtSendBtnState();
       }
       return;
     }
@@ -20679,6 +20709,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (scope === 'newlocal') {
         ui.newLocalStaged.splice(idx, 1);
         updateNewLocalStagedInPlace();
+      } else if (scope === 'dtreply') {
+        const list = getDtStagedList(ui.dtReplyTaskId);
+        list.splice(idx, 1);
+        ui.dtStagedByTask[dtDraftKey(ui.dtReplyTaskId)] = list;
+        renderDtStagedInPlace(ui.dtReplyTaskId);
       } else if (scope === 'cp' && ui.cpModalTaskId) {
         const list = ui.cpStagedByTask[ui.cpModalTaskId] || [];
         list.splice(idx, 1);
@@ -24387,19 +24422,110 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     renderDtVersionBar();
     syncDtSendBtnState();
   }
+  function getDtStagedList(taskId) {
+    const key = dtDraftKey(taskId ?? ui.dtReplyTaskId);
+    if (!ui.dtStagedByTask || typeof ui.dtStagedByTask !== 'object') ui.dtStagedByTask = {};
+    if (!Array.isArray(ui.dtStagedByTask[key])) ui.dtStagedByTask[key] = [];
+    return ui.dtStagedByTask[key];
+  }
+  function renderDtStagedInPlace(taskId) {
+    const list = getDtStagedList(taskId ?? ui.dtReplyTaskId);
+    const host = $('#dtStagedHost');
+    const lbl = $('#dtAttachLbl');
+    const clearBtn = $('#btnDtClearFiles');
+    if (lbl) lbl.textContent = list.length ? `附件 · ${list.length}` : '附件';
+    if (clearBtn) clearBtn.style.display = list.length ? 'inline-flex' : 'none';
+    if (host) {
+      host.innerHTML = list.length
+        ? renderStagedChips(list, 'dtreply')
+        : '<div class="dt-attach-empty">拖拽文件或图片到此处，或直接 Ctrl+V 粘贴截图</div>';
+      if (list.length) hydrateInlineImages(host);
+    }
+    syncDtSendBtnState();
+  }
+  function addPathsToDtReplyStaged(paths) {
+    const clean = (paths || []).map(p => String(p || '').trim()).filter(Boolean);
+    if (!clean.length) return;
+    const list = getDtStagedList(ui.dtReplyTaskId);
+    const existing = new Set(list.map(it => (it.localPath || '').toLowerCase()).filter(Boolean));
+    let added = 0;
+    for (const fp of clean) {
+      if (list.length >= 10) {
+        toast('单次最多附发 10 个文件或图片', 'warn');
+        break;
+      }
+      if (existing.has(fp.toLowerCase())) continue;
+      existing.add(fp.toLowerCase());
+      const name = fp.replace(/\\/g, '/').split('/').pop() || 'file';
+      const isImg = isTermImageFile(fp, '');
+      list.push({ name, mimeType: isImg ? 'image/*' : 'application/octet-stream', localPath: fp, isImage: isImg });
+      added++;
+    }
+    if (added > 0) {
+      renderDtStagedInPlace(ui.dtReplyTaskId);
+      toast(`已添加 ${added} 个文件/图片到钉钉回复`);
+    }
+  }
+  function renderDtReplyPreview() {
+    const prev = $('#dtReplyPreview');
+    if (!prev) return;
+    const val = ($('#dtReplyText')?.value || '');
+    if (val.trim()) {
+      prev.classList.remove('is-empty');
+      prev.innerHTML = renderMarkdown(val, ui.dtReplyTaskId);
+      hydrateInlineImages(prev);
+    } else {
+      prev.classList.add('is-empty');
+      prev.innerHTML = '<span class="auto-prompt-empty-hint">暂无回复内容，双击此处或点击右上角「编辑」输入…</span>';
+    }
+  }
+  function setDtReplyBodyMode(mode, focusEditor) {
+    const next = mode === 'preview' ? 'preview' : 'edit';
+    ui.dtReplyBodyMode = next;
+    $('#dtReplyModeSeg')?.querySelectorAll('button[data-dt-body-mode]').forEach(b => {
+      b.classList.toggle('active', b.dataset.dtBodyMode === next);
+    });
+    const prev = $('#dtReplyPreview');
+    const ta = $('#dtReplyText');
+    if (next === 'preview') {
+      renderDtReplyPreview();
+      if (prev) prev.style.display = 'block';
+      if (ta) ta.style.display = 'none';
+    } else {
+      if (prev) prev.style.display = 'none';
+      if (ta) {
+        ta.style.display = '';
+        if (focusEditor) {
+          ta.focus();
+          try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+        }
+      }
+    }
+  }
   function syncDtSendBtnState() {
     const btn = $('#btnDtSend');
     const copyBtn = $('#btnDtCopyOnly');
     const hasText = Boolean(($('#dtReplyText')?.value || '').trim());
+    const fileCount = getDtStagedList(ui.dtReplyTaskId).length;
+    const hasPayload = hasText || fileCount > 0;
     if (copyBtn) {
       copyBtn.disabled = !hasText;
       copyBtn.title = hasText ? '复制回复正文到剪贴板' : '请先输入或润色回复正文';
     }
     if (!btn || ui.dtSending) return;
     const hasTarget = Boolean(($('#dtTargetInput')?.value || '').trim() || ui.dtReplyTargetId);
-    const needsTarget = Boolean(ui.dwsStatus?.ready);
-    btn.disabled = !hasText || (needsTarget && !hasTarget);
-    btn.title = !hasText ? '请先输入或润色回复正文' : (needsTarget && !hasTarget ? '请先选择目标群聊或单聊人员' : '');
+    const needsTarget = Boolean(ui.dwsStatus?.ready || fileCount > 0);
+    btn.disabled = !hasPayload || (needsTarget && !hasTarget);
+    if (ui.dwsStatus?.ready) {
+      btn.textContent = fileCount > 0
+        ? (hasText ? `发送（含 ${fileCount} 附件）` : `发送 ${fileCount} 个附件到钉钉`)
+        : '确认发送到钉钉';
+    } else {
+      btn.textContent = '复制并打开钉钉';
+    }
+    btn.title = !hasPayload
+      ? '请先输入回复正文或添加图片/文件'
+      : (needsTarget && !hasTarget ? '请先选择目标群聊或单聊人员' : '');
   }
   function switchDtReplyVersion(ver) {
     loadDtReplyDraftsFromSession();
@@ -24418,8 +24544,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     d.updatedAt = Date.now();
     persistDtReplyDraftsToSession();
     renderDtVersionBar();
+    if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
     syncDtSendBtnState();
-    $('#dtReplyText')?.focus();
+    if (ui.dtReplyBodyMode === 'edit') $('#dtReplyText')?.focus();
   }
   function clearDtReplyDraft(taskId) {
     loadDtReplyDraftsFromSession();
@@ -24631,7 +24758,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (noticeMatch && noticeMatch[1].trim().length >= 12) {
       text = noticeMatch[1].trim();
     }
-    // Strip Mermaid diagram blocks and internal write-isolation disclaimers from DingTalk plain-text drafts
+    // Strip Mermaid diagram blocks and internal write-isolation disclaimers, while preserving readable Markdown!
     text = text
       .replace(/```mermaid[\s\S]*?```/gi, '')
       .replace(/【任务回写约束[^】]*】[^\n]*/g, '')
@@ -24642,34 +24769,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     for (let rawLn of lines) {
       let ln = rawLn.trimEnd();
       const tr = ln.trim();
-      // Drop horizontal rules & code fence delimiters
-      if (/^[-*_─━═]{3,}$/.test(tr) || /^```[A-Za-z0-9_+-]*$/.test(tr)) continue;
-      // Strip markdown heading prefixes; drop pure meta-label headings like "可直接发群里的复测通知（纯文本）"
+      // Drop pure meta-label headings like "### 可直接发群里的复测通知（纯文本）"
       const mHead = tr.match(/^#{1,6}\s+(.+)$/);
       if (mHead) {
         const hTxt = mHead[1].replace(/\*\*|__|`/g, '').trim();
         if (/^(?:可直接发|钉钉回复|回复正文|复测通知|群内通知|纯文本)/.test(hTxt)) continue;
-        ln = hTxt;
       }
-      // Strip blockquote prefix
-      ln = ln.replace(/^\s*>\s?/, '');
-      // Convert markdown links: keep readable URL for http(s), drop local file:/// URIs
-      ln = ln.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, lbl, href) => {
-        if (/^file:\/\/\//i.test(href) || lbl.trim() === href.trim()) return lbl;
-        if (/^https?:\/\//i.test(href)) return `${lbl} (${href})`;
-        return lbl;
-      });
-      // Strip inline markdown styling (**bold**, __bold__, ~~strike~~, `code`, *italic*)
-      ln = ln.replace(/\*\*([^*\n]+)\*\*/g, '$1')
-        .replace(/__([^_\n]+)__/g, '$1')
-        .replace(/~~([^~\n]+)~~/g, '$1')
-        .replace(/`([^`\n]+)`/g, '$1')
-        .replace(/(^|[\s(（\[「『:：,，])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?=[\s)）\]」』.,;:!?。，；：！？]|$)/g, '$1$2');
-      // Convert markdown bullet markers (- / *) into clean plain bullet
-      ln = ln.replace(/^(\s*)[-*]\s+(\S.*)$/, '$1• $2');
-      // Expand terminal tail pipe-separated milestone snapshots into clean lines
+      // Drop local file:/// URIs to readable labels while preserving http(s) Markdown links
+      ln = ln.replace(/\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/gi, '$1');
+      // Expand terminal tail pipe-separated milestone snapshots into clean Markdown bullets
       if (/[●○✓]\s+/.test(ln) && ln.includes(' | ')) {
-        const segs = ln.split(/\s+\|\s+/).map(s => s.replace(/^[●○✓]\s*/, '• ').trim()).filter(Boolean);
+        const segs = ln.split(/\s+\|\s+/).map(s => s.replace(/^[●○✓]\s*/, '- ').trim()).filter(Boolean);
         out.push(...segs);
         continue;
       }
@@ -24858,6 +24968,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#dtReplySub').textContent = t ? `针对「${t.title}」起草或润色钉钉回复，确认后再发送` : '起草并润色钉钉回复';
     renderDtReplyControls();
     renderDtVersionBar();
+    setDtReplyBodyMode(initialText.trim() ? 'preview' : 'edit', false);
+    renderDtStagedInPlace(taskId);
     syncDtSendBtnState();
     openModalLayer($('#dingTalkReplyModal'));
     refreshDwsStatus();
@@ -24890,11 +25002,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }).catch(() => {});
     }
     setTimeout(() => {
-      const ta = $('#dtReplyText');
-      if (ta) {
-        ta.focus();
-        try { ta.setSelectionRange(0, 0); } catch {}
-        ta.scrollTop = 0;
+      if (ui.dtReplyBodyMode === 'edit') {
+        const ta = $('#dtReplyText');
+        if (ta) {
+          ta.focus();
+          try { ta.setSelectionRange(0, 0); } catch {}
+          ta.scrollTop = 0;
+        }
       }
     }, 40);
   }
@@ -24950,7 +25064,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           d.updatedAt = Date.now();
           ui.dtReplyDrafts[key] = d;
           persistDtReplyDraftsToSession();
-          if (isSameModalOpen && $('#dtReplyText')) $('#dtReplyText').value = res.reply;
+          if (isSameModalOpen && $('#dtReplyText')) {
+            $('#dtReplyText').value = res.reply;
+            if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
+          }
         }
         if (isSameModalOpen && engEl) {
           engEl.textContent = `AI 润色暂不可用${detail}，已保留当前正文`;
@@ -24976,6 +25093,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if ($('#dtReplyText')) $('#dtReplyText').value = res.reply;
           if (engEl) engEl.textContent = badge;
           renderDtVersionBar();
+          if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
           syncDtSendBtnState();
           if (reqStyle === 'my_voice' && !ui.snap?.dingTalkVoiceProfile?.ready) {
             callBackend('getDingTalkVoiceProfile', {}).then(vp => {
@@ -25867,6 +25985,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     e.target.value = '';
     if (files.length && ui.editTaskId) await attachFilesToTaskSilent(files, ui.editTaskId);
   });
+  $('#dtFilePicker')?.addEventListener('change', async e => {
+    const files = [...(e.target.files || [])];
+    e.target.value = '';
+    if (files.length) await addFilesToStaged(files, 'dtreply');
+  });
+  $('#dtReplyPreview')?.addEventListener('dblclick', e => {
+    if (e.target?.closest?.('a, img, button')) return;
+    setDtReplyBodyMode('edit', true);
+  });
 
   async function addFilesToStaged(fileList, scope, targetEl) {
     const sc = String(scope || 'composer');
@@ -25885,6 +26012,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.newLocalStaged = [...ui.newLocalStaged, ...items];
       updateNewLocalStagedInPlace();
       toast(`已添加 ${items.length} 个截图/文件到新任务`);
+      return;
+    }
+    if (sc === 'dtreply') {
+      const list = getDtStagedList(ui.dtReplyTaskId);
+      const items = [];
+      for (const f of fileList) {
+        if (list.length + items.length >= 10) {
+          toast('单次最多附发 10 个文件或图片', 'warn');
+          break;
+        }
+        try { items.push(await readFileAsStaged(f)); }
+        catch (err) { toast(err?.message || String(err), 'warn'); }
+      }
+      if (!items.length) return;
+      ui.dtStagedByTask[dtDraftKey(ui.dtReplyTaskId)] = [...list, ...items];
+      renderDtStagedInPlace(ui.dtReplyTaskId);
+      toast(`已添加 ${items.length} 个文件/图片到钉钉回复`);
       return;
     }
     if (sc === 'quickcapture') {
@@ -26003,6 +26147,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (topModal?.id === 'newLocalModal') {
       e.preventDefault();
       await addFilesToStaged(files, 'newlocal');
+      return;
+    }
+    if (topModal?.id === 'dingTalkReplyModal') {
+      e.preventDefault();
+      await addFilesToStaged(files, 'dtreply');
       return;
     }
     if (topModal?.id === 'editTaskModal' && ui.editTaskId) {
@@ -30488,6 +30637,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         addPathsToNewLocalStaged(payload.paths);
         return;
       }
+      if (openModal?.id === 'dingTalkReplyModal') {
+        addPathsToDtReplyStaged(payload.paths);
+        return;
+      }
       if (openModal?.id === 'quickCaptureModal') {
         window.StarHelmSmart?.addQuickCaptureFilePaths?.(payload.paths);
         return;
@@ -32212,6 +32365,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (scope === 'newlocal') {
       if (!Array.isArray(ui.newLocalStaged)) return null;
       return { list: ui.newLocalStaged, rerender: () => updateNewLocalStagedInPlace() };
+    }
+    if (scope === 'dtreply') {
+      const list = getDtStagedList(ui.dtReplyTaskId);
+      return { list, rerender: () => renderDtStagedInPlace(ui.dtReplyTaskId) };
     }
     if (scope === 'cp' && ui.cpModalTaskId) {
       if (!Array.isArray(ui.cpStagedByTask[ui.cpModalTaskId])) return null;

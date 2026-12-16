@@ -5413,6 +5413,23 @@ func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkRe
 				extras = append(extras, strings.Join(names, " "))
 			}
 		}
+		if res.SentAttachments > 0 {
+			attNames := make([]string, 0, len(req.Attachments))
+			for _, a := range req.Attachments {
+				nm := strings.TrimSpace(a.Name)
+				if nm == "" && strings.TrimSpace(a.Path) != "" {
+					nm = filepath.Base(strings.TrimSpace(a.Path))
+				}
+				if nm != "" {
+					attNames = append(attNames, nm)
+				}
+			}
+			if len(attNames) > 0 {
+				extras = append(extras, fmt.Sprintf("附件 %d 个(%s)", res.SentAttachments, strings.Join(attNames, ", ")))
+			} else {
+				extras = append(extras, fmt.Sprintf("附件 %d 个", res.SentAttachments))
+			}
+		}
 		prefix := "已回复钉钉"
 		if !res.Sent {
 			prefix = "已复制钉钉回复"
@@ -5421,9 +5438,13 @@ func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkRe
 		if len(extras) > 0 {
 			extraTag = " · " + strings.Join(extras, " ")
 		}
+		bodyPreview := strings.TrimSpace(req.Content)
+		if bodyPreview == "" && res.SentAttachments > 0 {
+			bodyPreview = fmt.Sprintf("发送了 %d 个文件/图片", res.SentAttachments)
+		}
 		_, _ = s.store.AppendStep(ctx, domain.StepEvent{
 			TaskID: req.TaskID, RunID: "dingtalk_reply", Kind: "USER",
-			Title: fmt.Sprintf("[%s · %s %s%s] %s", prefix, modeStr, req.Target, extraTag, strings.TrimSpace(req.Content)),
+			Title: fmt.Sprintf("[%s · %s %s%s] %s", prefix, modeStr, req.Target, extraTag, bodyPreview),
 		})
 		s.emit("state:changed", nil)
 	}

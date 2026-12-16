@@ -4229,6 +4229,66 @@ body.is-modal-resizing * {
 .dt-reply-modal-box .modal-body > * { flex-shrink: 0; }
 .dt-reply-body-field { flex: 1 1 200px; min-height: 180px; }
 .dt-reply-body-field textarea { flex: 1; min-height: 160px; resize: vertical; }
+.dt-body-hd-r { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dt-reply-mode-seg button { height: 22px; padding: 0 9px; font-size: 11px; }
+.dt-reply-preview {
+  flex: 1;
+  min-height: 160px;
+  max-height: 360px;
+  overflow-y: auto;
+  overflow-x: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surf-sub);
+  color: var(--text-1);
+  font-size: 12.5px;
+  line-height: 1.65;
+  cursor: text;
+  transition: border-color 0.14s ease;
+}
+.dt-reply-preview:hover { border-color: var(--line-hi); }
+.dt-reply-preview.is-empty { display: flex; align-items: center; cursor: pointer; }
+.dt-reply-preview .md-body > :first-child { margin-top: 0; }
+.dt-reply-preview .md-body > :last-child { margin-bottom: 0; }
+.dt-attach-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--line-hi);
+  background: var(--surf-sub);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.modal-box.is-drop-over .dt-attach-zone {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.dt-attach-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dt-attach-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.dt-attach-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.dt-staged-host {
+  min-height: 20px;
+}
+.dt-attach-empty {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.45;
+}
 .dt-ver-bar { display: inline-flex; align-items: center; gap: 5px; }
 .dt-ver-bar .sb-mini-act.is-on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); font-weight: 600; }
 

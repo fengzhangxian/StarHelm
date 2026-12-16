@@ -348,12 +348,22 @@ export interface PolishReplyResult {
   errorDetail?: string;
 }
 
+export interface DingTalkReplyAttachment {
+  name: string;
+  path?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  isImage?: boolean;
+  dataBase64?: string;
+}
+
 export interface DingTalkReplyRequest {
   taskId: string;
   targetMode: 'group' | 'dm';
   target: string;
   targetId?: string;
   content: string;
+  attachments?: DingTalkReplyAttachment[];
   aiTag?: boolean;
   quote?: boolean;
   refMsgId?: string;
@@ -368,6 +378,8 @@ export interface DingTalkReplyResult {
   method?: string;
   target?: string;
   message?: string;
+  sentAttachments?: number;
+  attachmentErrors?: string[];
   clipboardText?: string;
   raw?: string;
 }

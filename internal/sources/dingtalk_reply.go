@@ -3,12 +3,14 @@ package sources
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -853,8 +855,355 @@ func formatClipboardMentionPrefix(mentions []domain.DingTalkMention, atAll bool)
 	return strings.Join(parts, " ") + " "
 }
 
+var (
+	reDTReplyMdHeading    = regexp.MustCompile(`(?m)^#{1,6}\s+\S`)
+	reDTReplyMdBold       = regexp.MustCompile(`\*\*[^*\n]+\*\*|__[^_\n]+__`)
+	reDTReplyMdCodeInline = regexp.MustCompile("`[^`\n]+`")
+	reDTReplyMdLink       = regexp.MustCompile(`\[[^\]]+\]\(https?://[^)\s]+\)`)
+	reDTReplyMdQuote      = regexp.MustCompile(`(?m)^>\s+\S`)
+	reDTReplyMdBullet     = regexp.MustCompile(`(?m)^[-*]\s+\S`)
+)
+
+func looksLikeMarkdown(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "```") {
+		return true
+	}
+	return reDTReplyMdHeading.MatchString(s) ||
+		reDTReplyMdBold.MatchString(s) ||
+		reDTReplyMdCodeInline.MatchString(s) ||
+		reDTReplyMdLink.MatchString(s) ||
+		reDTReplyMdQuote.MatchString(s) ||
+		reDTReplyMdBullet.MatchString(s)
+}
+
+// IsDingTalkImageFile reports whether a filename or MIME type should be sent as an inline raster image in DingTalk.
+// SVG files are treated as regular file attachments because DingTalk's markdown image uploader expects raster formats.
+func IsDingTalkImageFile(name, mimeType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(mimeType))
+	if strings.HasPrefix(mt, "image/") {
+		return !strings.Contains(mt, "svg")
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeDWSFileName(raw string, fallbackBase string) string {
+	base := strings.TrimSpace(filepath.Base(strings.ReplaceAll(raw, "\\", "/")))
+	if base == "" || base == "." || base == ".." {
+		base = fallbackBase
+	}
+	var b strings.Builder
+	for _, r := range base {
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\r', '\n', '\t':
+			b.WriteRune('_')
+		default:
+			if r >= 0x20 {
+				b.WriteRune(r)
+			}
+		}
+	}
+	out := strings.Trim(strings.TrimSpace(b.String()), ".")
+	if out == "" {
+		out = fallbackBase
+	}
+	return out
+}
+
+func needsMarkdownImagePathCopy(base string) bool {
+	return strings.ContainsAny(base, " \t()[]<>\"'`#?&%")
+}
+
+// BuildDWSAttachmentArgs builds the `dws chat +messages-send` arguments for sending a single local image or file
+// relative to the command's working directory (`./<relFileName>`).
+func BuildDWSAttachmentArgs(req domain.DingTalkReplyRequest, relFileName string, isImage bool) ([]string, string, error) {
+	cleanBase := strings.TrimSpace(relFileName)
+	if cleanBase == "" || cleanBase == "." || cleanBase == ".." || strings.ContainsAny(cleanBase, `/\`) {
+		return nil, "", errors.New("附件文件名不合法")
+	}
+	aiTagFlag := "--ai-tag=false"
+	if req.AITag {
+		aiTagFlag = "--ai-tag=true"
+	}
+	target := strings.TrimSpace(req.Target)
+	targetID := strings.TrimSpace(req.TargetID)
+	refConvID := strings.TrimSpace(req.RefConvID)
+	refSenderID := strings.TrimSpace(req.RefSenderID)
+	isDM := strings.EqualFold(req.TargetMode, "dm")
+
+	args := []string{"chat", "+messages-send", "--as", "user"}
+	if isDM {
+		dmID := targetID
+		if dmID == "" || strings.HasPrefix(dmID, "cid") {
+			if refSenderID != "" && !strings.HasPrefix(refSenderID, "cid") {
+				dmID = refSenderID
+			}
+		}
+		if dmID == "" || strings.HasPrefix(dmID, "cid") {
+			return nil, "", errors.New("单聊发送文件/图片需先从人员列表选择对方（缺少 openDingTalkId）")
+		}
+		args = append(args, "--open-dingtalk-id", dmID)
+	} else {
+		groupCID := ""
+		switch {
+		case strings.HasPrefix(targetID, "cid"):
+			groupCID = targetID
+		case strings.HasPrefix(target, "cid"):
+			groupCID = target
+		case strings.HasPrefix(refConvID, "cid"):
+			groupCID = refConvID
+		}
+		if groupCID != "" {
+			args = append(args, "--group", groupCID)
+		} else if target != "" {
+			args = append(args, "--chat-query", target)
+		} else {
+			return nil, "", errors.New("请指定回复目标（群聊或单聊人员）")
+		}
+	}
+
+	relArg := "./" + cleanBase
+	if isImage {
+		alt := strings.TrimSuffix(cleanBase, filepath.Ext(cleanBase))
+		alt = strings.NewReplacer("[", "", "]", "", "\r", "", "\n", "").Replace(strings.TrimSpace(alt))
+		if alt == "" {
+			alt = "image"
+		}
+		args = append(args, "--markdown", fmt.Sprintf("![%s](%s)", alt, relArg), aiTagFlag, "-f", "json", "--yes")
+		if isDM {
+			return args, "dws_dm_image", nil
+		}
+		return args, "dws_group_image", nil
+	}
+
+	args = append(args, "--msg-type", "file", "--file", relArg, aiTagFlag, "-f", "json", "--yes")
+	if isDM {
+		return args, "dws_dm_file", nil
+	}
+	return args, "dws_group_file", nil
+}
+
+type preparedDTAttachment struct {
+	DisplayName string
+	WorkDir     string
+	RelFileName string
+	IsImage     bool
+}
+
+const (
+	maxDingTalkReplyAttachments      = 10
+	maxDingTalkReplyAttachmentBytes  = 50 * 1024 * 1024
+)
+
+func prepareDingTalkAttachments(atts []domain.DingTalkReplyAttachment) ([]preparedDTAttachment, func(), error) {
+	if len(atts) == 0 {
+		return nil, func() {}, nil
+	}
+	if len(atts) > maxDingTalkReplyAttachments {
+		return nil, func() {}, fmt.Errorf("单次最多发送 %d 个文件或图片", maxDingTalkReplyAttachments)
+	}
+	var tmpDir string
+	usedNames := map[string]int{}
+	ensureTmpDir := func() (string, error) {
+		if tmpDir != "" {
+			return tmpDir, nil
+		}
+		dir, err := os.MkdirTemp("", "starhelm-dt-att-*")
+		if err != nil {
+			return "", fmt.Errorf("创建临时附件目录失败：%w", err)
+		}
+		tmpDir = dir
+		return tmpDir, nil
+	}
+	cleanup := func() {
+		if tmpDir != "" {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}
+	uniqueName := func(base string) string {
+		low := strings.ToLower(base)
+		cnt := usedNames[low]
+		usedNames[low] = cnt + 1
+		if cnt == 0 {
+			return base
+		}
+		ext := filepath.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		return fmt.Sprintf("%s_%d%s", stem, cnt+1, ext)
+	}
+
+	out := make([]preparedDTAttachment, 0, len(atts))
+	for i, att := range atts {
+		dispName := strings.TrimSpace(att.Name)
+		localPath := strings.TrimSpace(att.Path)
+		rawB64 := strings.TrimSpace(att.DataBase64)
+		if localPath == "" && rawB64 == "" {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("第 %d 个附件缺少本地路径或文件内容", i+1)
+		}
+
+		if localPath != "" {
+			fi, err := os.Stat(localPath)
+			if err != nil || fi.IsDir() {
+				cleanup()
+				return nil, func() {}, fmt.Errorf("附件不存在或不可读取：%s", fallbackStr(dispName, filepath.Base(localPath)))
+			}
+			if fi.Size() > maxDingTalkReplyAttachmentBytes {
+				cleanup()
+				return nil, func() {}, fmt.Errorf("附件超过 50MB 上限：%s", fallbackStr(dispName, filepath.Base(localPath)))
+			}
+			base := filepath.Base(localPath)
+			if dispName == "" {
+				dispName = base
+			}
+			isImg := att.IsImage || IsDingTalkImageFile(dispName, att.MimeType) || IsDingTalkImageFile(base, att.MimeType)
+			if isImg && needsMarkdownImagePathCopy(base) {
+				dir, err := ensureTmpDir()
+				if err != nil {
+					cleanup()
+					return nil, func() {}, err
+				}
+				ext := strings.ToLower(filepath.Ext(base))
+				if ext == "" {
+					ext = ".png"
+				}
+				safeBase := uniqueName(fmt.Sprintf("img_%d%s", i+1, ext))
+				dst := filepath.Join(dir, safeBase)
+				data, err := os.ReadFile(localPath)
+				if err != nil {
+					cleanup()
+					return nil, func() {}, fmt.Errorf("读取图片失败：%s", dispName)
+				}
+				if err := os.WriteFile(dst, data, 0o600); err != nil {
+					cleanup()
+					return nil, func() {}, fmt.Errorf("暂存图片失败：%w", err)
+				}
+				out = append(out, preparedDTAttachment{
+					DisplayName: dispName,
+					WorkDir:     dir,
+					RelFileName: safeBase,
+					IsImage:     true,
+				})
+				continue
+			}
+			out = append(out, preparedDTAttachment{
+				DisplayName: dispName,
+				WorkDir:     filepath.Dir(localPath),
+				RelFileName: base,
+				IsImage:     isImg,
+			})
+			continue
+		}
+
+		// Decode base64 bytes (strip optional data URL prefix)
+		if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx > 0 {
+			rawB64 = rawB64[idx+1:]
+		}
+		if int64(len(rawB64))*3/4 > maxDingTalkReplyAttachmentBytes+1024 {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("附件超过 50MB 上限：%s", fallbackStr(dispName, fmt.Sprintf("附件%d", i+1)))
+		}
+		data, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			data, err = base64.RawStdEncoding.DecodeString(rawB64)
+		}
+		if err != nil {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("解析附件数据失败：%s", fallbackStr(dispName, fmt.Sprintf("附件%d", i+1)))
+		}
+		if int64(len(data)) > maxDingTalkReplyAttachmentBytes {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("附件超过 50MB 上限：%s", fallbackStr(dispName, fmt.Sprintf("附件%d", i+1)))
+		}
+		dir, err := ensureTmpDir()
+		if err != nil {
+			cleanup()
+			return nil, func() {}, err
+		}
+		isImg := att.IsImage || IsDingTalkImageFile(dispName, att.MimeType)
+		defaultExt := ""
+		if isImg && filepath.Ext(dispName) == "" {
+			switch strings.ToLower(strings.TrimSpace(att.MimeType)) {
+			case "image/jpeg", "image/jpg":
+				defaultExt = ".jpg"
+			case "image/webp":
+				defaultExt = ".webp"
+			case "image/gif":
+				defaultExt = ".gif"
+			default:
+				defaultExt = ".png"
+			}
+		}
+		fallbackName := fmt.Sprintf("attachment_%d%s", i+1, defaultExt)
+		if dispName == "" {
+			dispName = fallbackName
+		}
+		safeBase := sanitizeDWSFileName(dispName, fallbackName)
+		if defaultExt != "" && filepath.Ext(safeBase) == "" {
+			safeBase += defaultExt
+		}
+		if isImg && needsMarkdownImagePathCopy(safeBase) {
+			ext := filepath.Ext(safeBase)
+			if ext == "" {
+				ext = ".png"
+			}
+			safeBase = fmt.Sprintf("img_%d%s", i+1, ext)
+		}
+		safeBase = uniqueName(safeBase)
+		dst := filepath.Join(dir, safeBase)
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("写入临时附件失败：%w", err)
+		}
+		out = append(out, preparedDTAttachment{
+			DisplayName: dispName,
+			WorkDir:     dir,
+			RelFileName: safeBase,
+			IsImage:     isImg,
+		})
+	}
+	return out, cleanup, nil
+}
+
+func inspectDWSJSONResult(raw []byte) (sentMsgID string, errMsg string) {
+	var obj map[string]any
+	if json.Unmarshal(extractJSONBlob(raw), &obj) != nil {
+		return "", ""
+	}
+	if errObj, ok := obj["error"].(map[string]any); ok {
+		msg := strAny(errObj["message"], errObj["hint"], errObj["reason"])
+		if msg != "" {
+			return "", "dws 提示：" + msg
+		}
+	}
+	if okVal, exists := obj["success"].(bool); exists && !okVal {
+		msg := strAny(obj["message"], obj["error"])
+		return "", "dws 返回未成功：" + fallbackStr(msg, "请稍后重试")
+	}
+	sentMsgID = strAny(obj["openMessageId"], obj["messageId"], obj["msgId"], obj["processQueryKey"])
+	if sentMsgID == "" {
+		for _, subKey := range []string{"data", "result"} {
+			if sub, ok := obj[subKey].(map[string]any); ok {
+				if id := strAny(sub["openMessageId"], sub["messageId"], sub["msgId"], sub["processQueryKey"]); id != "" {
+					sentMsgID = id
+					break
+				}
+			}
+		}
+	}
+	return sentMsgID, ""
+}
+
 // BuildDWSReplyArgs constructs exact CLI arguments for `dws chat +messages-reply` (native quote + @mention),
-// `dws chat +messages-send` (group @mention or direct openDingTalkId DM), `+send-to-group`, or `+dm`.
+// `dws chat +messages-send` (group @mention, Markdown, or direct openDingTalkId DM), `+send-to-group`, or `+dm`.
 // Only called after explicit user confirmation in the UI.
 func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error) {
 	target := strings.TrimSpace(req.Target)
@@ -865,6 +1214,7 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 	if content == "" {
 		return nil, "", errors.New("回复内容不能为空")
 	}
+	isMD := looksLikeMarkdown(content)
 	aiTagFlag := "--ai-tag=false"
 	if req.AITag {
 		aiTagFlag = "--ai-tag=true"
@@ -883,7 +1233,14 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 	isDM := strings.EqualFold(req.TargetMode, "dm")
 
 	// 1. Native quote reply (`dws chat +messages-reply`) when enabled and source openMessageId is available.
+	// Note: `+messages-reply --as user` renders plain text only, so strip Markdown markers cleanly when present.
 	if req.Quote && refMsgID != "" {
+		plainContent := content
+		if isMD {
+			if stripped := StripMarkdownForDingTalk(content); stripped != "" {
+				plainContent = stripped
+			}
+		}
 		if isDM {
 			args := []string{"chat", "+messages-reply", "--message-id", refMsgID}
 			dmID := targetID
@@ -893,7 +1250,7 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 			if dmID != "" && !strings.HasPrefix(dmID, "cid") {
 				args = append(args, "--open-dingtalk-id", dmID)
 			}
-			args = append(args, "--content", content, aiTagFlag, "-f", "json", "--yes")
+			args = append(args, "--content", plainContent, aiTagFlag, "-f", "json", "--yes")
 			return args, "dws_dm_reply", nil
 		}
 		// Group quote reply:
@@ -926,7 +1283,7 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 			if groupCID != "" {
 				args = append(args, "--group", groupCID)
 			}
-			args = append(args, "--content", content, aiTagFlag, "-f", "json", "--yes")
+			args = append(args, "--content", plainContent, aiTagFlag, "-f", "json", "--yes")
 			return args, "dws_group_reply", nil
 		}
 		// Fall through to `+messages-send` for genuine group `@` mentions; ensure targetID carries groupCID.
@@ -942,17 +1299,27 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 	// 2. Direct message (`+messages-send --open-dingtalk-id` bypasses PAT-restricted contact search; fallback to `+dm --to`)
 	if isDM {
 		if targetID != "" && !strings.HasPrefix(targetID, "cid") {
+			bodyFlag := "--text"
+			if isMD {
+				bodyFlag = "--markdown"
+			}
 			return []string{
 				"chat", "+messages-send", "--as", "user",
 				"--open-dingtalk-id", targetID,
-				"--text", content, aiTagFlag, "-f", "json", "--yes",
+				bodyFlag, content, aiTagFlag, "-f", "json", "--yes",
 			}, "dws_dm", nil
 		}
-		return []string{"chat", "+dm", "--to", target, "--content", content, aiTagFlag, "-f", "json", "--yes"}, "dws_dm", nil
+		plainContent := content
+		if isMD {
+			if stripped := StripMarkdownForDingTalk(content); stripped != "" {
+				plainContent = stripped
+			}
+		}
+		return []string{"chat", "+dm", "--to", target, "--content", plainContent, aiTagFlag, "-f", "json", "--yes"}, "dws_dm", nil
 	}
 
-	// 3. Group message with @mentions or explicit openConversationId (`+messages-send` renders real blue `@` mentions)
-	if len(atIDs) > 0 || req.AtAll || strings.HasPrefix(targetID, "cid") {
+	// 3. Group message with @mentions, Markdown, or explicit openConversationId (`+messages-send` renders real blue `@` mentions and native Markdown)
+	if len(atIDs) > 0 || req.AtAll || strings.HasPrefix(targetID, "cid") || isMD {
 		args := []string{"chat", "+messages-send", "--as", "user"}
 		if strings.HasPrefix(targetID, "cid") {
 			args = append(args, "--group", targetID)
@@ -968,7 +1335,11 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 			args = append(args, "--at-all")
 		}
 		textWithAt := ensureMentionPlaceholders(content, atIDs)
-		args = append(args, "--text", textWithAt, aiTagFlag, "-f", "json", "--yes")
+		bodyFlag := "--text"
+		if isMD {
+			bodyFlag = "--markdown"
+		}
+		args = append(args, bodyFlag, textWithAt, aiTagFlag, "-f", "json", "--yes")
 		method := "dws_group"
 		if req.Quote && refMsgID != "" && (len(atIDs) > 0 || req.AtAll) {
 			method = "dws_group_at_send"
@@ -979,16 +1350,21 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 	return []string{"chat", "+send-to-group", "--group", target, "--content", content, aiTagFlag, "-f", "json", "--yes"}, "dws_group", nil
 }
 
-// SendDingTalkReply delivers a user-confirmed DingTalk reply via `dws`, or falls back to copying text + launching DingTalk.
+// SendDingTalkReply delivers a user-confirmed DingTalk reply (text, files/images, or both) via `dws`,
+// or falls back to copying text + launching DingTalk when text-only and `dws` is unavailable.
 func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.DingTalkReplyRequest, copyAndOpen func(text string) error) (domain.DingTalkReplyResult, error) {
 	req.Content = strings.TrimSpace(req.Content)
 	req.Target = strings.TrimSpace(req.Target)
 	req.TargetID = strings.TrimSpace(req.TargetID)
-	if req.Content == "" {
-		return domain.DingTalkReplyResult{}, errors.New("回复内容不能为空")
+	hasAttachments := len(req.Attachments) > 0
+	if req.Content == "" && !hasAttachments {
+		return domain.DingTalkReplyResult{}, errors.New("回复内容和附件不能同时为空")
 	}
 
 	fallback := func(reason string) (domain.DingTalkReplyResult, error) {
+		if req.Content == "" {
+			return domain.DingTalkReplyResult{}, fmt.Errorf("发送文件/图片需要本机 dws 通道就绪：%s", reason)
+		}
 		clipText := req.Content
 		if !strings.EqualFold(req.TargetMode, "dm") {
 			if prefix := formatClipboardMentionPrefix(req.Mentions, req.AtAll); prefix != "" && !strings.HasPrefix(clipText, "@") {
@@ -1004,13 +1380,17 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		if req.Target != "" {
 			targetHint = fmt.Sprintf("「%s」", req.Target)
 		}
+		attNotice := ""
+		if hasAttachments {
+			attNotice = fmt.Sprintf("；另有 %d 个文件/图片请在钉钉手动发送", len(req.Attachments))
+		}
 		if copyAndOpen == nil {
 			return domain.DingTalkReplyResult{
 				Sent:          false,
 				Method:        "fallback_clipboard",
 				Target:        req.Target,
 				ClipboardText: clipText,
-				Message:       fmt.Sprintf("钉钉直发暂不可用（%s），请复制或转发内容发送至 %s", reason, targetHint),
+				Message:       fmt.Sprintf("钉钉直发暂不可用（%s），请复制或转发内容发送至 %s%s", reason, targetHint, attNotice),
 			}, nil
 		}
 		pasteShortcut := "Ctrl+V"
@@ -1022,7 +1402,7 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 			Method:        "fallback_clipboard",
 			Target:        req.Target,
 			ClipboardText: clipText,
-			Message:       fmt.Sprintf("已复制回复内容并打开钉钉，请定位 %s 后直接 %s 发送（%s）", targetHint, pasteShortcut, reason),
+			Message:       fmt.Sprintf("已复制回复内容并打开钉钉，请定位 %s 后直接 %s 发送（%s）%s", targetHint, pasteShortcut, reason, attNotice),
 		}, nil
 	}
 
@@ -1031,95 +1411,158 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		return fallback(fallbackStr(st.Reason, "dws 通道未就绪"))
 	}
 
-	// Best-effort resolve missing TargetID from cached DingTalk directory so DM avoids PAT-blocked contact search
-	// and group @mentions resolve to exact openConversationId.
-	if req.TargetID == "" && req.Target != "" {
-		dtDirMu.Lock()
-		cachedGroups := append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...)
-		cachedPeople := append([]domain.DingTalkPersonOption(nil), dtDirCache.People...)
-		dtDirMu.Unlock()
+	// Best-effort resolve missing TargetID from cached DingTalk directory or original message context
+	// so DM avoids PAT-blocked contact search and group replies/attachments target the exact openConversationId.
+	if req.TargetID == "" {
 		if strings.EqualFold(req.TargetMode, "dm") {
-			if p := matchPersonByName(cachedPeople, req.Target); p != nil {
-				req.TargetID = p.OpenDingTalkID
-			}
-		} else {
-			for _, g := range cachedGroups {
-				if strings.EqualFold(strings.TrimSpace(g.Name), req.Target) {
-					req.TargetID = g.ID
-					break
+			if req.Target != "" {
+				dtDirMu.Lock()
+				cachedPeople := append([]domain.DingTalkPersonOption(nil), dtDirCache.People...)
+				dtDirMu.Unlock()
+				if p := matchPersonByName(cachedPeople, req.Target); p != nil {
+					req.TargetID = p.OpenDingTalkID
 				}
 			}
-		}
-	}
-
-	args, method, err := BuildDWSReplyArgs(req)
-	if err != nil {
-		return fallback(err.Error())
-	}
-
-	sCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	raw, execErr := sysutil.RunHiddenCombinedOutput(sCtx, st.Path, args, "", nil)
-	rawText := strings.TrimSpace(string(raw))
-
-	if execErr != nil {
-		errHint := parseDWSErrorHint(rawText, execErr)
-		return fallback("dws 直发未完成：" + errHint)
-	}
-	// Check structured JSON error field even on exit 0, and capture sent messageId when returned by dws
-	var obj map[string]any
-	sentMsgID := ""
-	if json.Unmarshal(extractJSONBlob(raw), &obj) == nil {
-		if errObj, ok := obj["error"].(map[string]any); ok {
-			msg := strAny(errObj["message"], errObj["hint"], errObj["reason"])
-			if msg != "" {
-				return fallback("dws 提示：" + msg)
+			if req.TargetID == "" && strings.TrimSpace(req.RefSenderID) != "" && !strings.HasPrefix(strings.TrimSpace(req.RefSenderID), "cid") {
+				req.TargetID = strings.TrimSpace(req.RefSenderID)
 			}
-		}
-		if okVal, exists := obj["success"].(bool); exists && !okVal {
-			msg := strAny(obj["message"], obj["error"])
-			return fallback("dws 返回未成功：" + fallbackStr(msg, "请改用手动粘贴"))
-		}
-		sentMsgID = strAny(obj["openMessageId"], obj["messageId"], obj["msgId"], obj["processQueryKey"])
-		if sentMsgID == "" {
-			for _, subKey := range []string{"data", "result"} {
-				if sub, ok := obj[subKey].(map[string]any); ok {
-					if id := strAny(sub["openMessageId"], sub["messageId"], sub["msgId"], sub["processQueryKey"]); id != "" {
-						sentMsgID = id
+		} else {
+			if req.Target != "" {
+				dtDirMu.Lock()
+				cachedGroups := append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...)
+				dtDirMu.Unlock()
+				for _, g := range cachedGroups {
+					if strings.EqualFold(strings.TrimSpace(g.Name), req.Target) {
+						req.TargetID = g.ID
 						break
 					}
 				}
 			}
+			if req.TargetID == "" && strings.HasPrefix(strings.TrimSpace(req.RefConvID), "cid") {
+				req.TargetID = strings.TrimSpace(req.RefConvID)
+			}
 		}
 	}
 
-	targetDisp := firstNonEmptyStr(req.Target, req.TargetID)
-	var msg string
-	switch method {
-	case "dws_group_reply":
-		msg = fmt.Sprintf("已通过 dws 引用回复钉钉群聊「%s」", targetDisp)
-	case "dws_group_at_send":
-		msg = fmt.Sprintf("已通过 dws 在钉钉群聊「%s」直接 @发送（规避引用 @ 显示异常）", targetDisp)
-	case "dws_dm_reply":
-		msg = fmt.Sprintf("已通过 dws 引用回复钉钉单聊「%s」", targetDisp)
-	case "dws_dm":
-		msg = fmt.Sprintf("已通过 dws 发送到钉钉单聊「%s」", targetDisp)
-	default:
-		msg = fmt.Sprintf("已通过 dws 发送到钉钉群聊「%s」", targetDisp)
+	preparedAtts, cleanupAtts, prepErr := prepareDingTalkAttachments(req.Attachments)
+	if prepErr != nil {
+		return domain.DingTalkReplyResult{}, prepErr
 	}
-	if !strings.EqualFold(req.TargetMode, "dm") && (req.AtAll || len(req.Mentions) > 0) {
-		atTxt := strings.TrimSpace(formatClipboardMentionPrefix(req.Mentions, req.AtAll))
-		if atTxt != "" {
-			msg += "（" + atTxt + "）"
+	defer cleanupAtts()
+
+	var (
+		method     string
+		sentMsgID  string
+		rawText    string
+		textSent   bool
+	)
+	if req.Content != "" {
+		args, m, err := BuildDWSReplyArgs(req)
+		if err != nil {
+			return fallback(err.Error())
+		}
+		method = m
+		sCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		raw, execErr := sysutil.RunHiddenCombinedOutput(sCtx, st.Path, args, "", nil)
+		cancel()
+		rawText = strings.TrimSpace(string(raw))
+		if execErr != nil {
+			errHint := parseDWSErrorHint(rawText, execErr)
+			return fallback("dws 直发未完成：" + errHint)
+		}
+		id, jsonErr := inspectDWSJSONResult(raw)
+		if jsonErr != "" {
+			return fallback(jsonErr)
+		}
+		sentMsgID = id
+		textSent = true
+	}
+
+	sentAttCount := 0
+	var attErrors []string
+	for _, pa := range preparedAtts {
+		attArgs, attMethod, argErr := BuildDWSAttachmentArgs(req, pa.RelFileName, pa.IsImage)
+		if argErr != nil {
+			attErrors = append(attErrors, fmt.Sprintf("%s：%s", pa.DisplayName, argErr.Error()))
+			continue
+		}
+		if method == "" {
+			method = attMethod
+		}
+		aCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		aRaw, aErr := sysutil.RunHiddenCombinedOutput(aCtx, st.Path, attArgs, pa.WorkDir, nil)
+		cancel()
+		aRawText := strings.TrimSpace(string(aRaw))
+		if rawText == "" {
+			rawText = aRawText
+		}
+		if aErr != nil {
+			attErrors = append(attErrors, fmt.Sprintf("%s：%s", pa.DisplayName, parseDWSErrorHint(aRawText, aErr)))
+			continue
+		}
+		aMsgID, aJSONErr := inspectDWSJSONResult(aRaw)
+		if aJSONErr != "" {
+			attErrors = append(attErrors, fmt.Sprintf("%s：%s", pa.DisplayName, aJSONErr))
+			continue
+		}
+		if sentMsgID == "" {
+			sentMsgID = aMsgID
+		}
+		sentAttCount++
+	}
+
+	if !textSent && sentAttCount == 0 {
+		if len(attErrors) > 0 {
+			return domain.DingTalkReplyResult{}, errors.New("附件发送失败：" + strings.Join(attErrors, "；"))
+		}
+		return domain.DingTalkReplyResult{}, errors.New("未发送任何内容或附件")
+	}
+
+	targetDisp := firstNonEmptyStr(req.Target, req.TargetID)
+	isDM := strings.EqualFold(req.TargetMode, "dm")
+	var msg string
+	if !textSent {
+		chatLabel := "钉钉群聊"
+		if isDM {
+			chatLabel = "钉钉单聊"
+		}
+		msg = fmt.Sprintf("已通过 dws 发送 %d 个文件/图片到%s「%s」", sentAttCount, chatLabel, targetDisp)
+	} else {
+		switch method {
+		case "dws_group_reply":
+			msg = fmt.Sprintf("已通过 dws 引用回复钉钉群聊「%s」", targetDisp)
+		case "dws_group_at_send":
+			msg = fmt.Sprintf("已通过 dws 在钉钉群聊「%s」直接 @发送（规避引用 @ 显示异常）", targetDisp)
+		case "dws_dm_reply":
+			msg = fmt.Sprintf("已通过 dws 引用回复钉钉单聊「%s」", targetDisp)
+		case "dws_dm":
+			msg = fmt.Sprintf("已通过 dws 发送到钉钉单聊「%s」", targetDisp)
+		default:
+			msg = fmt.Sprintf("已通过 dws 发送到钉钉群聊「%s」", targetDisp)
+		}
+		if !isDM && (req.AtAll || len(req.Mentions) > 0) {
+			atTxt := strings.TrimSpace(formatClipboardMentionPrefix(req.Mentions, req.AtAll))
+			if atTxt != "" {
+				msg += "（" + atTxt + "）"
+			}
+		}
+		if sentAttCount > 0 {
+			msg += fmt.Sprintf("，并附发 %d 个文件/图片", sentAttCount)
 		}
 	}
+	if len(attErrors) > 0 {
+		msg += fmt.Sprintf("（%d 个附件发送失败：%s）", len(attErrors), strings.Join(attErrors, "；"))
+	}
+
 	return domain.DingTalkReplyResult{
-		Sent:      true,
-		Method:    method,
-		Target:    targetDisp,
-		Message:   msg,
-		MessageID: sentMsgID,
-		Raw:       truncate(rawText, 600),
+		Sent:             true,
+		Method:           method,
+		Target:           targetDisp,
+		Message:          msg,
+		MessageID:        sentMsgID,
+		SentAttachments:  sentAttCount,
+		AttachmentErrors: attErrors,
+		Raw:              truncate(rawText, 600),
 	}, nil
 }
 

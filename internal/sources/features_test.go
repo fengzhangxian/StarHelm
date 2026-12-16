@@ -205,6 +205,98 @@ func TestBuildDWSReplyArgsAndFallback(t *testing.T) {
 	if !strings.Contains(plain, "社区服务 422 校验问题已修复") || !strings.Contains(plain, "• 线上链接 (https://example.com/a)") {
 		t.Fatalf("StripMarkdownForDingTalk mangled content: %q", plain)
 	}
+
+	// Verify Markdown content routes to --markdown for non-quote group & DM sends
+	mdGrpArgs, mdGrpMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode: "group",
+		Target:     "OONA 开发沟通群",
+		TargetID:   "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		Content:    "### 修复结论\n- **原因**：缓存未失效\n- 已发布测试环境",
+	})
+	mdGrpJoined := strings.Join(mdGrpArgs, " ")
+	if err != nil || mdGrpMethod != "dws_group" || !strings.Contains(mdGrpJoined, "--markdown") || strings.Contains(mdGrpJoined, "--text") {
+		t.Fatalf("expected --markdown for group markdown reply: method=%s args=%s err=%v", mdGrpMethod, mdGrpJoined, err)
+	}
+
+	mdDMArgs, mdDMMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode: "dm",
+		Target:     "Owen",
+		TargetID:   "DbwOwen1",
+		Content:    "**已修复**，请看 `order-service` 日志",
+	})
+	mdDMJoined := strings.Join(mdDMArgs, " ")
+	if err != nil || mdDMMethod != "dws_dm" || !strings.Contains(mdDMJoined, "--markdown") || !strings.Contains(mdDMJoined, "--open-dingtalk-id DbwOwen1") {
+		t.Fatalf("expected --markdown for DM markdown reply: method=%s args=%s err=%v", mdDMMethod, mdDMJoined, err)
+	}
+
+	// Verify Quote reply strips Markdown markers since +messages-reply is plain-text only
+	mdQuoteArgs, mdQuoteMethod, err := BuildDWSReplyArgs(domain.DingTalkReplyRequest{
+		TargetMode:  "group",
+		Target:      "OONA 开发沟通群",
+		TargetID:    "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		Quote:       true,
+		RefMsgID:    "msgA67aMOR2RWo1wRg+WFvlbA==",
+		RefConvID:   "cid5+wmyNPkJq5fnpwZnPrLLA==",
+		RefSenderID: "DbwUser1",
+		Content:     "**社区服务** `422` 问题已修复",
+	})
+	mdQuoteJoined := strings.Join(mdQuoteArgs, " ")
+	if err != nil || mdQuoteMethod != "dws_group_reply" || strings.Contains(mdQuoteJoined, "**") || strings.Contains(mdQuoteJoined, "`") {
+		t.Fatalf("expected quote reply to strip markdown: method=%s args=%s err=%v", mdQuoteMethod, mdQuoteJoined, err)
+	}
+
+	// Verify BuildDWSAttachmentArgs for Group Image, Group File, DM Image, DM File & missing DM openDingTalkId
+	grpImgArgs, grpImgMethod, err := BuildDWSAttachmentArgs(domain.DingTalkReplyRequest{
+		TargetMode: "group",
+		Target:     "研发群",
+		TargetID:   "cidTestGroup123",
+	}, "shot.png", true)
+	grpImgJoined := strings.Join(grpImgArgs, " ")
+	if err != nil || grpImgMethod != "dws_group_image" || !strings.Contains(grpImgJoined, "--group cidTestGroup123") || !strings.Contains(grpImgJoined, "--markdown ![shot](./shot.png)") {
+		t.Fatalf("unexpected group image attachment args: method=%s args=%s err=%v", grpImgMethod, grpImgJoined, err)
+	}
+
+	grpFileArgs, grpFileMethod, err := BuildDWSAttachmentArgs(domain.DingTalkReplyRequest{
+		TargetMode: "group",
+		Target:     "研发群",
+	}, "设计文档.pdf", false)
+	grpFileJoined := strings.Join(grpFileArgs, " ")
+	if err != nil || grpFileMethod != "dws_group_file" || !strings.Contains(grpFileJoined, "--chat-query 研发群") || !strings.Contains(grpFileJoined, "--msg-type file --file ./设计文档.pdf") {
+		t.Fatalf("unexpected group file attachment args: method=%s args=%s err=%v", grpFileMethod, grpFileJoined, err)
+	}
+
+	dmFileArgs, dmFileMethod, err := BuildDWSAttachmentArgs(domain.DingTalkReplyRequest{
+		TargetMode: "dm",
+		Target:     "Owen",
+		TargetID:   "DbwOwen1",
+	}, "report.xlsx", false)
+	dmFileJoined := strings.Join(dmFileArgs, " ")
+	if err != nil || dmFileMethod != "dws_dm_file" || !strings.Contains(dmFileJoined, "--open-dingtalk-id DbwOwen1") || !strings.Contains(dmFileJoined, "--msg-type file --file ./report.xlsx") {
+		t.Fatalf("unexpected dm file attachment args: method=%s args=%s err=%v", dmFileMethod, dmFileJoined, err)
+	}
+
+	if _, _, err := BuildDWSAttachmentArgs(domain.DingTalkReplyRequest{
+		TargetMode: "dm",
+		Target:     "Owen",
+	}, "report.xlsx", false); err == nil {
+		t.Fatalf("expected error when DM attachment lacks openDingTalkId")
+	}
+
+	if _, _, err := BuildDWSAttachmentArgs(domain.DingTalkReplyRequest{
+		TargetMode: "group",
+		TargetID:   "cidTestGroup123",
+	}, "../escape.txt", false); err == nil {
+		t.Fatalf("expected error on path traversal filename")
+	}
+
+	// Verify attachment-only SendDingTalkReply returns a clear error instead of empty-content error when dws is missing
+	if _, err := SendDingTalkReply(context.Background(), cfg, domain.DingTalkReplyRequest{
+		TargetMode:  "group",
+		Target:      "测试群",
+		Attachments: []domain.DingTalkReplyAttachment{{Name: "a.png", DataBase64: "iVBORw0KGgo=", IsImage: true}},
+	}, nil); err == nil || strings.Contains(err.Error(), "不能同时为空") {
+		t.Fatalf("expected dws-ready error for attachment-only send when dws missing, got: %v", err)
+	}
 }
 
 func TestPolishDingTalkReplyOpenAIMock(t *testing.T) {

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Image,
   Pressable,
   ScrollView,
   Share,
@@ -15,6 +16,8 @@ import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
+import { MarkdownView } from './MarkdownView';
+import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   DingTalkDirectory,
@@ -42,14 +45,19 @@ const POLISH_STYLES = [
   { id: 'custom', label: '自定义' },
 ] as const;
 
-function stripMarkdownForDingTalk(raw: string): string {
-  return String(raw || '')
-    .replace(/```[\s\S]*?```/g, m => m.replace(/```[a-zA-Z0-9_-]*\n?|```/g, '').trim())
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
+function formatDraftForDingTalk(raw: string): string {
+  let text = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!text) return '';
+  const noticeMatch = text.match(/(?:^|\n)#{1,6}\s*[^\n]*(?:可直接发(?:群|钉钉)|钉钉回复|群内回复|复测通知|群通知)[^\n]*\n+([\s\S]+)$/);
+  if (noticeMatch && noticeMatch[1].trim().length >= 12) {
+    text = noticeMatch[1].trim();
+  }
+  return text
+    .replace(/```mermaid[\s\S]*?```/gi, '')
+    .replace(/【任务回写约束[^】]*】[^\n]*/g, '')
+    .replace(/^[^\n]*按硬禁写约束[^\n]*$/gm, '')
+    .replace(/^#{0,6}\s*建议评论草稿[^\n]*$/gm, '')
+    .replace(/\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/gi, '$1')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -118,6 +126,9 @@ export function DingTalkReplySheet({
   const [fallbackResult, setFallbackResult] = useState<DingTalkReplyResult | null>(null);
   const [voiceProfile, setVoiceProfile] = useState<DingTalkVoiceProfile | null>(null);
   const [learningVoice, setLearningVoice] = useState(false);
+  const [bodyMode, setBodyMode] = useState<'preview' | 'edit'>('edit');
+  const [attachments, setAttachments] = useState<PickedImageAttachment[]>([]);
+  const [pickingAtt, setPickingAtt] = useState(false);
 
   const userTouchedTargetRef = useRef(false);
   const userTouchedMentionsRef = useRef(false);
@@ -168,7 +179,7 @@ export function DingTalkReplySheet({
         ? task.sourceRequester || task.sourceChannel || ''
         : task.sourceChannel || ''
       : '';
-    const initDraft = stripMarkdownForDingTalk(task.summary || task.wb || '');
+    const initDraft = formatDraftForDingTalk(task.summary || task.wb || '');
 
     setTargetMode(initMode);
     setTargetName(initTarget);
@@ -178,6 +189,8 @@ export function DingTalkReplySheet({
     setPolishedText('');
     setPolishBadge('');
     setActiveVer('orig');
+    setBodyMode(initDraft.trim() ? 'preview' : 'edit');
+    setAttachments([]);
     setQuote(true);
     setAtAll(false);
     setMentions([]);
@@ -432,11 +445,32 @@ export function DingTalkReplySheet({
     }
   };
 
+  const handlePickImage = async () => {
+    if (pickingAtt || sending) return;
+    if (attachments.length >= 5) {
+      Alert.alert('已达上限', '移动端单次最多附发 5 张图片');
+      return;
+    }
+    setPickingAtt(true);
+    try {
+      const picked = await pickCompressedScreenshot();
+      if (!mountedRef.current || !picked) return;
+      setAttachments(prev => [...prev, picked]);
+      Haptics.selectionAsync().catch(() => {});
+    } catch (e) {
+      if (mountedRef.current) {
+        Alert.alert('添加图片失败', e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (mountedRef.current) setPickingAtt(false);
+    }
+  };
+
   const handleSend = async () => {
     const content = replyText.trim();
     const target = targetName.trim();
-    if (!content) {
-      Alert.alert('内容为空', '请先填写或 AI 润色回复内容');
+    if (!content && attachments.length === 0) {
+      Alert.alert('内容为空', '请先输入回复正文，或添加图片');
       return;
     }
     const quoteOn = Boolean(canQuoteNow && quote);
@@ -454,6 +488,12 @@ export function DingTalkReplySheet({
         target,
         targetId,
         content,
+        attachments: attachments.map(a => ({
+          name: a.name,
+          mimeType: a.mimeType,
+          isImage: true,
+          dataBase64: a.dataBase64,
+        })),
         aiTag,
         quote: quoteOn,
         refMsgId: quoteOn ? ctx?.refMsgId || '' : '',
@@ -465,6 +505,7 @@ export function DingTalkReplySheet({
       if (!mountedRef.current || openSeqRef.current !== seq) return;
       if (res?.sent) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        setAttachments([]);
         onSentSuccess?.(res);
         onClose();
         const okMsg = res.message || '已发送到钉钉';
@@ -718,22 +759,98 @@ export function DingTalkReplySheet({
           </View>
         )}
 
-        {/* Reply Textarea */}
-        <TextInput
-          style={[
-            styles.replyInput,
-            { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
-          ]}
-          value={replyText}
-          onChangeText={v => {
-            setReplyText(v);
-            if (activeVer === 'orig') setOriginalText(v);
-          }}
-          placeholder="输入回复内容，或直接点击下方 AI 润色生成…"
-          placeholderTextColor={theme.text3}
-          multiline
-          textAlignVertical="top"
-        />
+        {/* Body mode toggle (Markdown Preview / Edit) + Image Attachment picker */}
+        <View style={styles.bodyBar}>
+          <View style={[styles.modeSeg, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+            {(['preview', 'edit'] as const).map(m => {
+              const on = bodyMode === m;
+              return (
+                <Pressable
+                  key={m}
+                  onPress={() => setBodyMode(m)}
+                  style={[
+                    styles.modeSegBtn,
+                    on && { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                  ]}
+                >
+                  <Text style={{ color: on ? theme.accent : theme.text2, fontSize: 12, fontWeight: on ? '700' : '500' }}>
+                    {m === 'preview' ? '预览' : '编辑'}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <Pressable
+            disabled={pickingAtt || sending}
+            onPress={() => void handlePickImage()}
+            style={[
+              styles.miniChip,
+              {
+                backgroundColor: attachments.length ? theme.accentSoft : theme.sub,
+                borderColor: attachments.length ? theme.accentBorder : theme.border,
+                opacity: pickingAtt || sending ? 0.5 : 1,
+              },
+            ]}
+          >
+            <Ionicons name="image-outline" size={14} color={attachments.length ? theme.accent : theme.text2} />
+            <Text style={{ color: attachments.length ? theme.accent : theme.text2, fontSize: 12, fontWeight: '600' }}>
+              {pickingAtt ? '读取中…' : attachments.length ? `图片 (${attachments.length})` : '+ 图片'}
+            </Text>
+          </Pressable>
+        </View>
+
+        {/* Reply Markdown Preview or Textarea */}
+        {bodyMode === 'preview' ? (
+          <Pressable
+            onPress={() => {
+              if (!replyText.trim()) setBodyMode('edit');
+            }}
+            style={[styles.replyPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}
+          >
+            {replyText.trim() ? (
+              <MarkdownView theme={theme} content={replyText} compact taskId={task.id} />
+            ) : (
+              <Text style={{ color: theme.text3, fontSize: 13 }}>暂无回复内容，点右上角「编辑」或此处输入…</Text>
+            )}
+          </Pressable>
+        ) : (
+          <TextInput
+            style={[
+              styles.replyInput,
+              { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+            ]}
+            value={replyText}
+            onChangeText={v => {
+              setReplyText(v);
+              if (activeVer === 'orig') setOriginalText(v);
+            }}
+            placeholder="输入回复内容（支持 Markdown），或直接点击下方 AI 润色生成…"
+            placeholderTextColor={theme.text3}
+            multiline
+            textAlignVertical="top"
+          />
+        )}
+
+        {/* Attached image thumbnails */}
+        {attachments.length > 0 ? (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attRow}>
+            {attachments.map((att, idx) => (
+              <View key={`${att.uri}_${idx}`} style={[styles.attCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <Image source={{ uri: att.uri }} style={styles.attThumb} resizeMode="cover" />
+                <Text style={{ color: theme.text2, fontSize: 11, maxWidth: 88 }} numberOfLines={1}>
+                  {att.name}
+                </Text>
+                <Pressable
+                  onPress={() => setAttachments(prev => prev.filter((_, i) => i !== idx))}
+                  hitSlop={6}
+                  style={styles.attRmBtn}
+                >
+                  <Ionicons name="close-circle" size={16} color={theme.text3} />
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+        ) : null}
 
         {/* Version switcher when AI polished */}
         {polishedText ? (
@@ -924,8 +1041,18 @@ export function DingTalkReplySheet({
             variant="primary"
             size="sm"
             icon="send-outline"
-            label={sending ? '发送中…' : dwsReady ? '发送到钉钉' : '发送 / 生成回复'}
-            disabled={!online || sending || !replyText.trim()}
+            label={
+              sending
+                ? '发送中…'
+                : dwsReady
+                  ? attachments.length
+                    ? replyText.trim()
+                      ? `发送（含 ${attachments.length} 图）`
+                      : `发送 ${attachments.length} 张图片`
+                    : '发送到钉钉'
+                  : '发送 / 生成回复'
+            }
+            disabled={!online || sending || (!replyText.trim() && attachments.length === 0)}
             onPress={() => void handleSend()}
             style={{ flex: 1.4 }}
           />
@@ -1007,6 +1134,56 @@ const styles = StyleSheet.create({
     minHeight: 112,
     fontSize: 14,
     lineHeight: 20,
+  },
+  bodyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  modeSeg: {
+    flexDirection: 'row',
+    borderWidth: 1,
+    borderRadius: RADIUS.pill,
+    padding: 2,
+    gap: 2,
+  },
+  modeSegBtn: {
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  replyPreviewBox: {
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 112,
+  },
+  attRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 2,
+  },
+  attCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    padding: 4,
+    paddingRight: 6,
+  },
+  attThumb: {
+    width: 34,
+    height: 34,
+    borderRadius: 6,
+  },
+  attRmBtn: {
+    padding: 2,
   },
   verRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   verChip: {

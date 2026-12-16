@@ -957,21 +957,32 @@ type DingTalkMention struct {
 	Name           string `json:"name,omitempty"`
 }
 
+// DingTalkReplyAttachment represents a local file or uploaded image/file to send alongside a DingTalk reply.
+type DingTalkReplyAttachment struct {
+	Name       string `json:"name"`
+	Path       string `json:"path,omitempty"`       // local absolute path on desktop
+	MimeType   string `json:"mimeType,omitempty"`
+	SizeBytes  int64  `json:"sizeBytes,omitempty"`
+	IsImage    bool   `json:"isImage,omitempty"`
+	DataBase64 string `json:"dataBase64,omitempty"` // base64 file bytes for HTML5 drop/paste or mobile upload
+}
+
 // DingTalkReplyRequest sends a confirmed reply via dws or falls back to clipboard + DingTalk launch.
 type DingTalkReplyRequest struct {
-	TaskID      string            `json:"taskId"`
-	TargetMode  string            `json:"targetMode"`            // group | dm
-	Target      string            `json:"target"`                // display name (group name or person name)
-	TargetID    string            `json:"targetId,omitempty"`    // openConversationId (group) or openDingTalkId (dm)
-	Content     string            `json:"content"`
-	AITag       bool              `json:"aiTag"`
-	Quote       bool              `json:"quote,omitempty"`       // send native DingTalk quote reply when RefMsgID is set
-	RefMsgID    string            `json:"refMsgId,omitempty"`    // original openMessageId to quote
-	RefConvID   string            `json:"refConvId,omitempty"`   // original openConversationId (for same-chat verification)
-	RefSenderID string            `json:"refSenderId,omitempty"` // original sender openDingTalkId
-	Mentions          []DingTalkMention `json:"mentions,omitempty"`          // group @mentions
-	AtAll             bool              `json:"atAll,omitempty"`             // @所有人 (group only)
-	NoDesktopFallback bool              `json:"noDesktopFallback,omitempty"` // headless/mobile caller: do not touch desktop clipboard or launch PC DingTalk
+	TaskID            string                    `json:"taskId"`
+	TargetMode        string                    `json:"targetMode"`            // group | dm
+	Target            string                    `json:"target"`                // display name (group name or person name)
+	TargetID          string                    `json:"targetId,omitempty"`    // openConversationId (group) or openDingTalkId (dm)
+	Content           string                    `json:"content"`
+	Attachments       []DingTalkReplyAttachment `json:"attachments,omitempty"` // optional files/images sent after text (or standalone)
+	AITag             bool                      `json:"aiTag"`
+	Quote             bool                      `json:"quote,omitempty"`       // send native DingTalk quote reply when RefMsgID is set
+	RefMsgID          string                    `json:"refMsgId,omitempty"`    // original openMessageId to quote
+	RefConvID         string                    `json:"refConvId,omitempty"`   // original openConversationId (for same-chat verification)
+	RefSenderID       string                    `json:"refSenderId,omitempty"` // original sender openDingTalkId
+	Mentions          []DingTalkMention         `json:"mentions,omitempty"`    // group @mentions
+	AtAll             bool                      `json:"atAll,omitempty"`       // @所有人 (group only)
+	NoDesktopFallback bool                      `json:"noDesktopFallback,omitempty"` // headless/mobile caller: do not touch desktop clipboard or launch PC DingTalk
 }
 
 // DingTalkGroupOption represents a selectable DingTalk group chat in the reply modal.
@@ -1017,13 +1028,15 @@ type DingTalkDirectory struct {
 
 // DingTalkReplyResult reports how the DingTalk reply was delivered.
 type DingTalkReplyResult struct {
-	Sent          bool   `json:"sent"`
-	Method        string `json:"method"` // dws_group_reply | dws_dm_reply | dws_group | dws_dm | fallback_clipboard
-	Target        string `json:"target"`
-	Message       string `json:"message"`
-	MessageID     string `json:"messageId,omitempty"`
-	ClipboardText string `json:"clipboardText,omitempty"`
-	Raw           string `json:"raw,omitempty"`
+	Sent             bool     `json:"sent"`
+	Method           string   `json:"method"` // dws_group_reply | dws_dm_reply | dws_group | dws_dm | dws_group_attachment | dws_dm_attachment | fallback_clipboard
+	Target           string   `json:"target"`
+	Message          string   `json:"message"`
+	MessageID        string   `json:"messageId,omitempty"`
+	SentAttachments  int      `json:"sentAttachments,omitempty"`
+	AttachmentErrors []string `json:"attachmentErrors,omitempty"`
+	ClipboardText    string   `json:"clipboardText,omitempty"`
+	Raw              string   `json:"raw,omitempty"`
 }
 
 // DingTalkVoiceSample stores one sanitized self-authored DingTalk message used to learn the user's personal speaking style.
