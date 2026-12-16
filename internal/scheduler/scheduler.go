@@ -5312,7 +5312,8 @@ func (s *Scheduler) PolishDingTalkReply(ctx context.Context, req domain.PolishRe
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") && (req.VoiceProfile == nil || !req.VoiceProfile.Ready) {
 		prof := s.GetDingTalkVoiceProfile(ctx)
-		if !prof.Ready && prof.SampleCount >= 3 {
+		persistedReady := prof.Ready
+		if !persistedReady && prof.SampleCount >= 3 {
 			// Synthesize an instant (<1ms) local profile from cached samples without blocking reply polishing
 			samples := s.getVoiceSamplesSnapshot(ctx)
 			localProf := sources.BuildLocalDingTalkVoiceProfile(samples)
@@ -5320,7 +5321,7 @@ func (s *Scheduler) PolishDingTalkReply(ctx context.Context, req domain.PolishRe
 				prof = localProf
 			}
 		}
-		if !prof.Ready && cfg.DingTalkVoiceLearnEnabled && !s.dtVoiceLearning.Load() {
+		if !persistedReady && cfg.DingTalkVoiceLearnEnabled && !s.dtVoiceLearning.Load() {
 			// Trigger detached background learning so future replies get full AI-distilled voice without stalling this click
 			s.mu.Lock()
 			bgParent := s.bgCtx
@@ -5598,11 +5599,11 @@ func (s *Scheduler) EmitEvent(ev string, payload any) {
 
 // RunBackgroundLoops runs independent Dida365, Yunxiao, and native DingTalk real-time/fallback loops, 5s watchdog, and 60s retention check.
 func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
+	s.startDingTalkVoiceWorker(ctx)
 	s.mu.Lock()
 	s.bgCtx = ctx
 	s.mu.Unlock()
 	defer s.dtWorker.Stop()
-	s.startDingTalkVoiceWorker(ctx)
 	s.reconcileOrphanedAutomationRuns(ctx)
 
 	tick := time.NewTicker(5 * time.Second)

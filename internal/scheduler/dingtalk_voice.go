@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -357,11 +358,20 @@ func (s *Scheduler) getVoiceSamplesSnapshot(ctx context.Context) []domain.DingTa
 // ClearDingTalkVoiceProfile clears all learned DingTalk voice samples and the distilled profile
 // while preserving the StarHelm reply exclusion ledger so history re-scans never re-learn old StarHelm replies.
 func (s *Scheduler) ClearDingTalkVoiceProfile(ctx context.Context) (domain.DingTalkVoiceProfile, error) {
+	if s.store == nil {
+		return domain.DingTalkVoiceProfile{}, errors.New("store not initialized")
+	}
 	s.dtVoiceEpoch.Add(1)
 	s.dtVoiceMu.Lock()
 	_ = s.ensureVoiceCacheLocked(ctx)
-	_ = s.persistVoiceSamplesLocked(ctx, []domain.DingTalkVoiceSample{})
-	_ = s.persistVoiceProfileLocked(ctx, domain.DingTalkVoiceProfile{})
+	if err := s.persistVoiceSamplesLocked(ctx, []domain.DingTalkVoiceSample{}); err != nil {
+		s.dtVoiceMu.Unlock()
+		return s.GetDingTalkVoiceProfile(ctx), err
+	}
+	if err := s.persistVoiceProfileLocked(ctx, domain.DingTalkVoiceProfile{}); err != nil {
+		s.dtVoiceMu.Unlock()
+		return s.GetDingTalkVoiceProfile(ctx), err
+	}
 	s.dtVoiceMu.Unlock()
 	s.emit("state:changed", nil)
 	return domain.DingTalkVoiceProfile{}, nil
@@ -518,7 +528,10 @@ func (s *Scheduler) LearnDingTalkVoiceProfile(ctx context.Context, force bool) (
 	}
 
 	s.dtVoiceMu.Lock()
-	_ = s.ensureVoiceCacheLocked(ctx)
+	if loadErr := s.ensureVoiceCacheLocked(ctx); loadErr != nil {
+		s.dtVoiceMu.Unlock()
+		return domain.DingTalkVoiceProfile{}, loadErr
+	}
 	samples := append([]domain.DingTalkVoiceSample(nil), s.dtVoiceSamples...)
 	prev := s.dtVoiceProfile
 	s.dtVoiceMu.Unlock()
@@ -538,7 +551,7 @@ func (s *Scheduler) LearnDingTalkVoiceProfile(ctx context.Context, force bool) (
 		} else if len(samples) == 0 {
 			prev.LastError = "暂未采集到本人的钉钉发言记录（请确认已在钉钉设置中配置本机 dws 或本人别名，并在钉钉里发过消息）"
 		} else {
-			prev.LastError = "本人真实钉钉发言样本不足（需至少 3 条，当前 " + string(rune('0'+len(samples))) + " 条），请正常在钉钉沟通后再学习"
+			prev.LastError = fmt.Sprintf("本人真实钉钉发言样本不足（需至少 3 条，当前 %d 条），请正常在钉钉沟通后再学习", len(samples))
 		}
 		s.dtVoiceMu.Lock()
 		if s.dtVoiceEpoch.Load() == epoch {

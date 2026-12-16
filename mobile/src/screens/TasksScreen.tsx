@@ -495,6 +495,13 @@ export function TasksScreen({
     return sortTasksByUpdatedDesc(matched);
   }, [tasks, filter, query]);
 
+  // Clear swipedTaskId if live snapshot updates remove the swiped card from the current filtered view
+  useEffect(() => {
+    if (swipedTaskId && !filtered.some(t => t.id === swipedTaskId)) {
+      setSwipedTaskId('');
+    }
+  }, [filtered, swipedTaskId]);
+
   const overdueFilteredIds = useMemo(() => {
     if (filter === 'done') return [];
     const out: string[] = [];

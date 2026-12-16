@@ -226,6 +226,31 @@ export function DingTalkReplySheet({
       });
   }, [visible, task.id]);
 
+  // Poll desktop voice profile while detached background learning is active so the sheet never stays stuck on "学习中…"
+  useEffect(() => {
+    if (!visible || !online || learningVoice || !voiceProfile?.learning || !onLoadVoiceProfile) return;
+    let cancelled = false;
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks++;
+      if (cancelled || ticks > 32) {
+        clearInterval(timer);
+        return;
+      }
+      onLoadVoiceProfile()
+        .then(vp => {
+          if (cancelled || !mountedRef.current || !vp) return;
+          setVoiceProfile(vp);
+          if (!vp.learning) clearInterval(timer);
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [visible, online, learningVoice, voiceProfile?.learning, onLoadVoiceProfile]);
+
   // Debounced remote group search when typing a group query
   useEffect(() => {
     if (!visible || !online || targetMode !== 'group' || !targetPickerOpen) return;
@@ -338,7 +363,9 @@ export function DingTalkReplySheet({
       const prof = await onLearnVoice();
       if (!mountedRef.current) return;
       if (prof) setVoiceProfile(prof);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      if (visibleRef.current) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
     } catch (e) {
       if (mountedRef.current && visibleRef.current) {
         Alert.alert('学习失败', e instanceof Error ? e.message : String(e));
