@@ -2024,6 +2024,33 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return s.sched.PolishDingTalkReply(ctx, req)
 
+	case "getDingTalkVoiceProfile":
+		return s.sched.GetDingTalkVoiceProfile(ctx), nil
+
+	case "learnDingTalkVoice":
+		var p struct {
+			Force bool `json:"force"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.sched.LearnDingTalkVoiceProfile(ctx, p.Force)
+
+	case "clearDingTalkVoiceProfile":
+		return s.sched.ClearDingTalkVoiceProfile(ctx)
+
+	case "excludeDingTalkVoiceSample":
+		var p struct {
+			Text string `json:"text"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		if strings.TrimSpace(p.Text) != "" {
+			s.sched.MarkDingTalkVoiceExcluded(ctx, "", p.Text)
+		}
+		return map[string]any{"ok": true}, nil
+
 	case "sendDingTalkReply":
 		var req domain.DingTalkReplyRequest
 		if err := json.Unmarshal(raw, &req); err != nil {

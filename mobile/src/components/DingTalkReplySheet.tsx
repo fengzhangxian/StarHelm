@@ -23,12 +23,14 @@ import type {
   DingTalkReplyContext,
   DingTalkReplyRequest,
   DingTalkReplyResult,
+  DingTalkVoiceProfile,
   MobileTaskDetail,
   PolishReplyRequest,
   PolishReplyResult,
 } from '../types';
 
 const POLISH_STYLES = [
+  { id: 'my_voice', label: '我的口吻' },
   { id: 'professional', label: '专业简洁' },
   { id: 'sync_progress', label: '同步进度' },
   { id: 'tech_report', label: '技术汇报' },
@@ -61,6 +63,8 @@ interface DingTalkReplySheetProps {
   onSearchGroups: (query: string) => Promise<DingTalkGroupOption[]>;
   onLoadGroupMembers: (groupId: string, groupName: string) => Promise<DingTalkPersonOption[]>;
   onPolish: (req: PolishReplyRequest) => Promise<PolishReplyResult>;
+  onLoadVoiceProfile?: () => Promise<DingTalkVoiceProfile | null>;
+  onLearnVoice?: () => Promise<DingTalkVoiceProfile>;
   onSend: (req: DingTalkReplyRequest) => Promise<DingTalkReplyResult>;
   onSentSuccess?: (res: DingTalkReplyResult) => void;
 }
@@ -77,6 +81,8 @@ export function DingTalkReplySheet({
   onSearchGroups,
   onLoadGroupMembers,
   onPolish,
+  onLoadVoiceProfile,
+  onLearnVoice,
   onSend,
   onSentSuccess,
 }: DingTalkReplySheetProps) {
@@ -107,6 +113,8 @@ export function DingTalkReplySheet({
   const [polishing, setPolishing] = useState(false);
   const [sending, setSending] = useState(false);
   const [fallbackResult, setFallbackResult] = useState<DingTalkReplyResult | null>(null);
+  const [voiceProfile, setVoiceProfile] = useState<DingTalkVoiceProfile | null>(null);
+  const [learningVoice, setLearningVoice] = useState(false);
 
   const userTouchedTargetRef = useRef(false);
   const userTouchedMentionsRef = useRef(false);
@@ -157,9 +165,11 @@ export function DingTalkReplySheet({
     Promise.all([
       onLoadContext(task.id).catch(() => null),
       onLoadDirectory(false).catch(() => null),
+      onLoadVoiceProfile ? onLoadVoiceProfile().catch(() => null) : Promise.resolve(null),
     ])
-      .then(([resolvedCtx, dir]) => {
+      .then(([resolvedCtx, dir, vp]) => {
         if (openSeqRef.current !== seq) return;
+        if (vp) setVoiceProfile(vp);
         if (dir) {
           setDirectory({
             groups: Array.isArray(dir.groups) ? dir.groups : [],
@@ -290,6 +300,20 @@ export function DingTalkReplySheet({
       if (exists) return prev.filter(x => x.openDingTalkId !== p.openDingTalkId);
       return [...prev, { openDingTalkId: p.openDingTalkId, name: p.name || p.displayName || p.openDingTalkId }];
     });
+  };
+
+  const handleLearnVoice = async () => {
+    if (!online || learningVoice || !onLearnVoice) return;
+    setLearningVoice(true);
+    try {
+      const prof = await onLearnVoice();
+      if (prof) setVoiceProfile(prof);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } catch (e) {
+      Alert.alert('学习失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      setLearningVoice(false);
+    }
   };
 
   const handlePolish = async () => {
@@ -708,6 +732,40 @@ export function DingTalkReplySheet({
           })}
         </View>
 
+        {style === 'my_voice' && (
+          <View style={[styles.voiceBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+            <View style={styles.voiceTop}>
+              <Text style={{ color: theme.text2, fontSize: 12, flex: 1 }} numberOfLines={2}>
+                {learningVoice || voiceProfile?.learning
+                  ? '正在从近期钉钉聊天记录学习你的口吻…'
+                  : voiceProfile?.ready
+                    ? `已学习 ${voiceProfile.learnedSampleCount || voiceProfile.sampleCount} 条发言${voiceProfile.traits?.length ? ` · ${voiceProfile.traits.slice(0, 3).join(' / ')}` : ''}`
+                    : voiceProfile && voiceProfile.sampleCount > 0
+                      ? `已收录 ${voiceProfile.sampleCount} 条发言，润色时将自动提炼`
+                      : '尚未学习样本，可点右侧立即学习或直接润色'}
+              </Text>
+              {onLearnVoice && (
+                <Pressable
+                  disabled={!online || learningVoice || Boolean(voiceProfile?.learning)}
+                  onPress={() => void handleLearnVoice()}
+                  style={[
+                    styles.verChip,
+                    {
+                      backgroundColor: theme.accentSoft,
+                      borderColor: theme.accentBorder,
+                      opacity: !online || learningVoice ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                    {learningVoice ? '学习中…' : voiceProfile?.ready ? '重学' : '立即学习'}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+        )}
+
         {style === 'custom' && (
           <TextInput
             style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
@@ -870,6 +928,18 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   footerTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  voiceBox: {
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  voiceTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
   fallbackBox: {
     borderWidth: 1,
     borderRadius: RADIUS.md,

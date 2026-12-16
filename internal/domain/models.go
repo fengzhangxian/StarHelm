@@ -685,8 +685,10 @@ type AppSettings struct {
 	DingTalkIgnoreGroups     []string                      `json:"dingTalkIgnoreGroups,omitempty"`   // ignored group names
 	DingTalkIgnoreUsers      []string                      `json:"dingTalkIgnoreUsers,omitempty"`    // ignored sender names
 	DingTalkIgnoreKeywords   []string                      `json:"dingTalkIgnoreKeywords,omitempty"` // ignored sender/group keywords
-	DingTalkSelfAliases      []string                      `json:"dingTalkSelfAliases,omitempty"`    // user names/aliases for self-reply & triage
-	DingTalkSelfOpenID       string                        `json:"dingTalkSelfOpenId,omitempty"`     // optional openDingTalkId for exact self detection
+	DingTalkSelfAliases             []string                      `json:"dingTalkSelfAliases,omitempty"`     // user names/aliases for self-reply & triage
+	DingTalkSelfOpenID              string                        `json:"dingTalkSelfOpenId,omitempty"`      // optional openDingTalkId for exact self detection
+	DingTalkVoiceLearnEnabled       bool                          `json:"dingTalkVoiceLearnEnabled"`         // periodically learn user's personal DingTalk speaking style
+	DingTalkVoiceLearnIntervalHours int                           `json:"dingTalkVoiceLearnIntervalHours"`   // auto-learn cadence in hours (default 24; 0 = manual only)
 	T3DBPath               string                        `json:"t3DbPath,omitempty"`
 	DingTalkMCPEndpoint  string                        `json:"dingTalkMcpEndpoint,omitempty"`
 	DingTalkToken        string                        `json:"dingTalkToken,omitempty"`
@@ -808,8 +810,10 @@ func DefaultSettings() AppSettings {
 		DingTalkIgnoreGroups:     []string{},
 		DingTalkIgnoreUsers:      []string{},
 		DingTalkIgnoreKeywords:   []string{"告警", "监控", "通知", "机器人", "助手", "审批", "应用中心", "播报", "推送"},
-		DingTalkSelfAliases:      []string{},
-		DingTalkSelfOpenID:       "",
+		DingTalkSelfAliases:             []string{},
+		DingTalkSelfOpenID:              "",
+		DingTalkVoiceLearnEnabled:       true,
+		DingTalkVoiceLearnIntervalHours: 24,
 		StationOverrides:       map[StationID]StationOverride{},
 		CustomAgents:           []CustomAgentConfig{},
 		MCPServers:             []MCPServerConfig{},
@@ -871,9 +875,10 @@ type Snapshot struct {
 	Tasks             []Task                  `json:"tasks"`
 	Stations          []StationProbe          `json:"stations"`
 	Sources           []SourceStatus          `json:"sources"`
-	DingTalkJobs      []DingTalkJobHealth     `json:"dingTalkJobs"`
-	DingTalkRuntime   *DingTalkRuntimeStatus  `json:"dingTalkRuntime,omitempty"`
-	DWSStatus         *DWSStatus              `json:"dwsStatus,omitempty"`
+	DingTalkJobs         []DingTalkJobHealth     `json:"dingTalkJobs"`
+	DingTalkRuntime      *DingTalkRuntimeStatus  `json:"dingTalkRuntime,omitempty"`
+	DingTalkVoiceProfile *DingTalkVoiceProfile   `json:"dingTalkVoiceProfile,omitempty"`
+	DWSStatus            *DWSStatus              `json:"dwsStatus,omitempty"`
 	PrivilegeNotice   *DesktopPrivilegeNotice `json:"privilegeNotice,omitempty"`
 	Settings          AppSettings             `json:"settings"`
 	UsedSlots         int                     `json:"usedSlots"`
@@ -1020,14 +1025,43 @@ type DingTalkReplyResult struct {
 	Raw           string `json:"raw,omitempty"`
 }
 
+// DingTalkVoiceSample stores one sanitized self-authored DingTalk message used to learn the user's personal speaking style.
+type DingTalkVoiceSample struct {
+	ID       string    `json:"id"`
+	Text     string    `json:"text"`
+	ConvType string    `json:"convType,omitempty"` // group | dm
+	ConvName string    `json:"convName,omitempty"`
+	Source   string    `json:"source,omitempty"` // stream | poll | sent
+	SentAt   time.Time `json:"sentAt"`
+}
+
+// DingTalkVoiceProfile stores the distilled personal communication style learned from the user's own DingTalk messages.
+type DingTalkVoiceProfile struct {
+	Ready                  bool      `json:"ready"`
+	Learning               bool      `json:"learning,omitempty"`
+	Summary                string    `json:"summary,omitempty"`
+	StyleGuide             string    `json:"styleGuide,omitempty"`
+	Traits                 []string  `json:"traits,omitempty"`
+	FrequentPhrases        []string  `json:"frequentPhrases,omitempty"`
+	AvoidPatterns          []string  `json:"avoidPatterns,omitempty"`
+	RepresentativeExamples []string  `json:"representativeExamples,omitempty"`
+	SampleCount            int       `json:"sampleCount"`
+	LearnedSampleCount     int       `json:"learnedSampleCount"`
+	Engine                 string    `json:"engine,omitempty"`
+	UpdatedAt              time.Time `json:"updatedAt,omitempty"`
+	LastCollectAt          time.Time `json:"lastCollectAt,omitempty"`
+	LastError              string    `json:"lastError,omitempty"`
+}
+
 // PolishReplyRequest requests AI-styled drafting/polishing for a DingTalk reply.
 type PolishReplyRequest struct {
-	TaskID       string `json:"taskId"`
-	Draft        string `json:"draft"`
-	Style        string `json:"style"` // professional | tech_report | sync_progress | schedule | one_liner | custom
-	CustomPrompt string `json:"customPrompt,omitempty"`
-	Target       string `json:"target,omitempty"`
-	Engine       string `json:"engine,omitempty"` // optional per-request AI station/engine override
+	TaskID       string                `json:"taskId"`
+	Draft        string                `json:"draft"`
+	Style        string                `json:"style"` // my_voice | professional | tech_report | sync_progress | schedule | one_liner | custom
+	CustomPrompt string                `json:"customPrompt,omitempty"`
+	Target       string                `json:"target,omitempty"`
+	Engine       string                `json:"engine,omitempty"` // optional per-request AI station/engine override
+	VoiceProfile *DingTalkVoiceProfile `json:"voiceProfile,omitempty"`
 }
 
 // PolishReplyResult holds the polished DingTalk reply text and engine attribution.

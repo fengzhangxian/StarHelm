@@ -43,6 +43,7 @@ import type {
   DingTalkReplyContext,
   DingTalkReplyRequest,
   DingTalkReplyResult,
+  DingTalkVoiceProfile,
   MobileTaskDetail,
   PolishReplyRequest,
   PolishReplyResult,
@@ -111,6 +112,8 @@ interface TaskDetailScreenProps {
   onSearchDingTalkGroups?: (query: string) => Promise<DingTalkGroupOption[]>;
   onLoadDingTalkGroupMembers?: (groupId: string, groupName: string) => Promise<DingTalkPersonOption[]>;
   onPolishDingTalkReply?: (req: PolishReplyRequest) => Promise<PolishReplyResult>;
+  onLoadDingTalkVoiceProfile?: () => Promise<DingTalkVoiceProfile | null>;
+  onLearnDingTalkVoice?: () => Promise<DingTalkVoiceProfile>;
   onSendDingTalkReply?: (req: DingTalkReplyRequest) => Promise<DingTalkReplyResult>;
   onDingTalkSent?: (res: DingTalkReplyResult) => void;
 }
@@ -175,6 +178,8 @@ export function TaskDetailScreen({
   onSearchDingTalkGroups,
   onLoadDingTalkGroupMembers,
   onPolishDingTalkReply,
+  onLoadDingTalkVoiceProfile,
+  onLearnDingTalkVoice,
   onSendDingTalkReply,
   onDingTalkSent,
 }: TaskDetailScreenProps) {
@@ -2090,6 +2095,8 @@ export function TaskDetailScreen({
             onSearchGroups={onSearchDingTalkGroups}
             onLoadGroupMembers={onLoadDingTalkGroupMembers}
             onPolish={onPolishDingTalkReply}
+            onLoadVoiceProfile={onLoadDingTalkVoiceProfile}
+            onLearnVoice={onLearnDingTalkVoice}
             onSend={onSendDingTalkReply}
             onSentSuccess={onDingTalkSent}
           />

@@ -133,6 +133,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.listDingTalkGroupMembers": true,
 	"mobile.searchDingTalkGroups":     true,
 	"mobile.polishDingTalkReply":      true,
+	"mobile.getDingTalkVoiceProfile":  true,
+	"mobile.learnDingTalkVoice":       true,
 	"mobile.sendDingTalkReply":        true,
 	"mobile.testNotification":         true,
 }
@@ -309,7 +311,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 	case "mobile.fetchTaskMeta",
 		"mobile.getDingTalkReplyContext", "mobile.listDingTalkDirectory",
 		"mobile.listDingTalkGroupMembers", "mobile.searchDingTalkGroups",
-		"mobile.polishDingTalkReply":
+		"mobile.polishDingTalkReply", "mobile.getDingTalkVoiceProfile", "mobile.learnDingTalkVoice":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.sendDingTalkReply":

@@ -1113,6 +1113,8 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 // StyleLabelFor returns the human-readable Chinese label and prompt guidance for each DingTalk reply style.
 func StyleLabelFor(style string) (label string, guide string) {
 	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "my_voice":
+		return "我的口吻", "严格模仿「我本人」平时在钉钉跟同事沟通的真实口吻、句式长短、标点节奏与常用表达，自然得像我亲手打字，不要像 AI 助手或官方客服模板。"
 	case "tech_report":
 		return "技术排查结论", "写成清晰的技术排查反馈：先给结论，再分点简要写明根因、修复方案/影响范围和验证状态，专业克制，不要使用 Markdown 标题符号 #。"
 	case "sync_progress":
@@ -1146,11 +1148,18 @@ func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *doma
 		pref = strings.TrimSpace(cfg.DingTalkAgentStation)
 	}
 
+	sysPrompt := "你是简洁专业的中文职场钉钉回复助手，只输出可直接发送到钉钉的纯文本回复正文，严禁使用任何 Markdown 语法。"
+	temp := 0.4
+	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") {
+		sysPrompt = "请完全代入用户本人的真实钉钉沟通口吻代拟回复，保持与用户历史发言一致的语气、节奏、长短和习惯用词；只输出可直接发送到钉钉的纯文本正文，严禁使用任何 Markdown 语法，不要出现 AI 腔或客套模板。"
+		temp = 0.45
+	}
+
 	reply, engine, err := RunUnifiedHelperAI(ctx, cfg, stations, HelperAIOptions{
 		PreferredEngine:  pref,
-		SystemPrompt:     "你是简洁专业的中文职场钉钉回复助手，只输出可直接发送到钉钉的纯文本回复正文，严禁使用任何 Markdown 语法。",
+		SystemPrompt:     sysPrompt,
 		UserPrompt:       prompt,
-		Temperature:      0.4,
+		Temperature:      temp,
 		Timeout:          50 * time.Second,
 		BackgroundBudget: false,
 	})
@@ -1329,6 +1338,13 @@ func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLa
 	b.WriteString("要求：只输出最终回复正文，不要加引号、不要写“好的/以下是润色结果”等前后缀。\n")
 	b.WriteString("格式要求：必须输出纯文本，严禁使用任何 Markdown 语法（不要出现 # 标题、** 加粗、` 反引号、``` 代码块、--- 分隔线、表格或 [文字](链接) 语法）；如需分点请用 1. / 2. 或 •。\n\n")
 	b.WriteString("【润色风格】" + styleLabel + "：" + styleGuide + "\n")
+	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") {
+		if vb := FormatDingTalkVoicePromptBlock(req.VoiceProfile); vb != "" {
+			b.WriteString(vb)
+		} else {
+			b.WriteString("【提示】暂未采集到足够的历史发言样本，请用自然、平实、像真人打字的中文日常职场口吻改写，去客套、去 AI 味。\n")
+		}
+	}
 	if strings.TrimSpace(req.CustomPrompt) != "" {
 		b.WriteString("【用户补充要求】" + strings.TrimSpace(req.CustomPrompt) + "\n")
 	}
@@ -1439,6 +1455,8 @@ func localFallbackPolish(task *domain.Task, req domain.PolishReplyRequest) strin
 		}
 	}
 	switch req.Style {
+	case "my_voice":
+		return core
 	case "one_liner":
 		return truncate(core, 40)
 	case "tech_report":

@@ -63,6 +63,10 @@ type Scheduler struct {
 	yxCommentSyncInFlight atomic.Bool
 	dwsProbeInFlight      atomic.Bool
 	dwsInstalling         atomic.Bool
+	dtVoiceMu              sync.Mutex
+	dtVoiceLearning        atomic.Bool
+	dtVoiceLastAutoKick    time.Time
+	dtVoiceSkipHistoryScan bool
 	initialSyncDone         atomic.Bool
 	hasPendingTaskSchedules atomic.Bool
 	taskSchedTickInFlight   atomic.Bool
@@ -5299,10 +5303,32 @@ func (s *Scheduler) PolishDingTalkReply(ctx context.Context, req domain.PolishRe
 	if strings.TrimSpace(req.TaskID) != "" {
 		task, _ = s.store.GetTask(ctx, req.TaskID)
 	}
+	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") && req.VoiceProfile == nil {
+		prof := s.GetDingTalkVoiceProfile(ctx)
+		if !prof.Ready && !prof.Learning {
+			// Opportunistic first-use warm-up (bounded so it never stalls reply polishing)
+			if prof.SampleCount > 0 || sources.FindDWSBinary(cfg.DWSPath) != "" {
+				wCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+				if learned, err := s.LearnDingTalkVoiceProfile(wCtx, false); err == nil && learned.Ready {
+					prof = learned
+				}
+				cancel()
+			}
+		}
+		if prof.Ready {
+			cp := prof
+			req.VoiceProfile = &cp
+		}
+	}
 	s.mu.Lock()
 	stations := append([]domain.StationProbe(nil), s.stations...)
 	s.mu.Unlock()
-	return sources.PolishDingTalkReply(ctx, cfg, task, req, stations)
+	res, err := sources.PolishDingTalkReply(ctx, cfg, task, req, stations)
+	if err == nil && !res.Fallback && strings.TrimSpace(res.Reply) != "" {
+		// Exclude AI-polished outputs so even manual copy-paste into DingTalk never feeds back into "My Voice".
+		s.MarkDingTalkVoiceExcluded(ctx, "", res.Reply)
+	}
+	return res, err
 }
 
 // GetDingTalkReplyContext resolves original DingTalk chat type (group/dm), quote message, sender ID, and group members.
@@ -5330,6 +5356,11 @@ func (s *Scheduler) ListDingTalkGroupMembers(ctx context.Context, groupID, group
 // SendDingTalkReply delivers a user-confirmed reply via dws or falls back to clipboard + DingTalk launch.
 func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkReplyRequest, copyAndOpen func(string) error) (domain.DingTalkReplyResult, error) {
 	cfg, _ := s.store.LoadSettings(ctx)
+	// Mark StarHelm-sent replies as excluded BEFORE sending so neither immediate DingTalk stream echoes
+	// nor future history scans ever ingest them into "My Voice" (prevents self-reinforcing overfitting).
+	if strings.TrimSpace(req.Content) != "" {
+		s.MarkDingTalkVoiceExcluded(ctx, "", req.Content)
+	}
 	res, err := sources.SendDingTalkReply(ctx, cfg, req, copyAndOpen)
 	if err != nil {
 		return res, err
@@ -5678,6 +5709,9 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			}
 			s.tickAutomations(ctx, now)
 			s.tickTaskSchedules(ctx, now)
+			if now.Sub(lastCadenceCheck) >= 15*time.Second {
+				s.maybeAutoLearnDingTalkVoice(ctx, now)
+			}
 			// Reload cadence periodically (every 15s) and keep queued tasks promoted if any slot freed up
 			if now.Sub(lastCadenceCheck) >= 15*time.Second {
 				lastCadenceCheck = now
@@ -6115,13 +6149,15 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		yxUID, yxUName = s.syncer.CachedYunxiaoUser()
 	}
 
+	dtVoiceProf := s.GetDingTalkVoiceProfile(ctx)
 	return domain.Snapshot{
-		Tasks:             tasks,
-		Stations:          stations,
-		Sources:           srcs,
-		DingTalkJobs:      jobs,
-		DingTalkRuntime:   dtRuntime,
-		DWSStatus:         &dwsSt,
+		Tasks:                tasks,
+		Stations:             stations,
+		Sources:              srcs,
+		DingTalkJobs:         jobs,
+		DingTalkRuntime:      dtRuntime,
+		DingTalkVoiceProfile: &dtVoiceProf,
+		DWSStatus:            &dwsSt,
 		PrivilegeNotice:   privNotice,
 		Settings:          cfg,
 		UsedSlots:         used,

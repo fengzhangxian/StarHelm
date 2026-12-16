@@ -16281,6 +16281,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ($('#setDtEnd')) d.dingTalkEndTime = $('#setDtEnd').value.trim() || '22:00';
     if ($('#setDtAgent')) d.dingTalkAgentStation = $('#setDtAgent').value;
     if ($('#setPolishAgent')) d.polishAgentStation = $('#setPolishAgent').value;
+    if ($('#setDtVoiceLearnInterval')) d.dingTalkVoiceLearnIntervalHours = Math.max(0, Math.min(720, Number($('#setDtVoiceLearnInterval').value) || 0));
     if ($('#setDtFallbackMin')) d.dingTalkFallbackMin = Math.max(0, Math.min(120, Number($('#setDtFallbackMin').value) || 0));
     if ($('#setDtCatchupVal') && $('#setDtCatchupUnit')) {
       const unit = $('#setDtCatchupUnit').value === 'day' ? 'day' : 'hour';
@@ -17083,6 +17084,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${buildAIEngineOptionsHtml(cfg, stations, cfg.polishAgentStation, '跟随上方消息研判设置 / 自动选择')}
             </select>
           </div>
+          <div class="s-row">
+            <span>定期自动学习「我的口吻」（用于钉钉回复模仿本人语气）</span>
+            <button class="sw ${cfg.dingTalkVoiceLearnEnabled !== false ? 'on' : ''}" id="setDtVoiceLearnEnabled" type="button"></button>
+          </div>
+          ${cfg.dingTalkVoiceLearnEnabled !== false ? (() => {
+            const vp = ui.snap?.dingTalkVoiceProfile || {};
+            const ivH = cfg.dingTalkVoiceLearnIntervalHours ?? 24;
+            const updStr = vp.updatedAt ? formatAutoTime(vp.updatedAt) : '';
+            const traitsHtml = Array.isArray(vp.traits) && vp.traits.length
+              ? `<div class="dt-voice-traits">${vp.traits.slice(0, 5).map(t => `<span class="dt-voice-trait">${esc(t)}</span>`).join('')}</div>`
+              : '';
+            const statusTxt = vp.learning
+              ? '正在采集并学习本人钉钉发言风格…'
+              : vp.ready
+                ? `已学习 ${vp.learnedSampleCount || vp.sampleCount || 0} 条真实发言（共收录 ${vp.sampleCount || 0} 条）${updStr ? ` · 更新于 ${updStr}` : ''}${vp.engine ? ` · ${vp.engine}` : ''}`
+                : (vp.sampleCount > 0 ? `已收集 ${vp.sampleCount} 条发言，待生成风格画像` : '尚未采集到本人钉钉发言样本');
+            return `
+          <div class="s-row">
+            <span>「我的口吻」自动学习周期</span>
+            <select class="native-sel" id="setDtVoiceLearnInterval" style="height:28px;font-size:11.5px;width:280px">
+              ${[[12,'每 12 小时'],[24,'每天（推荐）'],[72,'每 3 天'],[168,'每周'],[0,'仅手动学习']].map(([h, l]) => `<option value="${h}" ${ivH === h ? 'selected' : ''}>${l}</option>`).join('')}
+            </select>
+          </div>
+          <div class="dt-voice-card">
+            <div class="dt-voice-bar-top">
+              <span class="dt-voice-bar-meta"><i class="s-dot ${vp.learning ? 'warn pulse' : (vp.ready ? 'ok' : 'muted')}"></i><span>${esc(statusTxt)}</span></span>
+              <span style="display:inline-flex;gap:6px;flex-shrink:0">
+                <button class="btn sm-mini-btn" id="btnLearnDtVoice" type="button"${vp.learning ? ' disabled' : ''}>${vp.learning ? '学习中…' : (vp.ready ? '立即重学' : '立即学习')}</button>
+                ${(vp.ready || vp.sampleCount > 0) ? `<button class="sb-mini-act" id="btnClearDtVoice" type="button"${vp.learning ? ' disabled' : ''}>重置</button>` : ''}
+              </span>
+            </div>
+            ${traitsHtml}
+            ${vp.summary ? `<div class="dt-voice-summary">${esc(vp.summary)}</div>` : ''}
+            ${vp.lastError ? `<div class="dt-voice-summary" style="color:var(--warn)">${esc(vp.lastError)}</div>` : ''}
+          </div>`;
+          })() : ''}
           <div class="s-row">
             <span>定时兜底巡检周期（防休眠/断网漏消息）</span>
             <select class="native-sel" id="setDtFallbackMin" style="height:28px;font-size:11.5px;width:280px">
@@ -20409,10 +20446,37 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const dtStyleBtn = e.target.closest('[data-dt-style]');
     if (dtStyleBtn) {
       ui.dtReplyStyle = dtStyleBtn.dataset.dtStyle;
+      saveUiPref('starhelm_pref_dt_reply_style', ui.dtReplyStyle);
       $('#dtStylePills').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === dtStyleBtn));
       $('#dtStylePills').querySelectorAll('button').forEach(b => b.classList.toggle('on', b === dtStyleBtn));
+      renderDtMyVoiceBar();
       saveDtReplyDraftState();
       if (ui.dtReplyStyle === 'custom') $('#dtCustomPrompt')?.focus();
+      return;
+    }
+    if (id === 'btnDtLearnVoiceNow' || id === 'btnLearnDtVoice') {
+      const btn = e.target.closest('button');
+      const stopLoad = beginButtonLoading(btn, '学习中…');
+      toast('正在从近期钉钉聊天记录学习你的沟通口吻…');
+      callBackend('learnDingTalkVoice', { force: true }).then(prof => {
+        if (ui.snap && prof) ui.snap.dingTalkVoiceProfile = prof;
+        renderDtMyVoiceBar();
+        if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
+        toast(prof?.ready ? `「我的口吻」学习完成（基于 ${prof.learnedSampleCount || prof.sampleCount} 条发言）` : '已完成采集');
+      }).catch(err => {
+        toast('口吻学习失败：' + (err?.message || err), 'warn');
+        renderDtMyVoiceBar();
+        if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
+      }).finally(() => stopLoad());
+      return;
+    }
+    if (id === 'btnClearDtVoice') {
+      callBackend('clearDingTalkVoiceProfile', {}).then(prof => {
+        if (ui.snap) ui.snap.dingTalkVoiceProfile = prof || { ready: false, sampleCount: 0 };
+        renderDtMyVoiceBar();
+        if ($('#settingsModal')?.classList.contains('open')) renderSettingsModal();
+        toast('已重置「我的口吻」学习画像');
+      }).catch(err => toast('重置失败：' + (err?.message || err), 'warn'));
       return;
     }
     if (id === 'btnDtPolish') { runDingTalkPolish(); return; }
@@ -20537,6 +20601,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnDtCopyOnly') {
       const txt = ($('#dtReplyText')?.value || '').trim();
       if (!txt) { toast('正文为空'); return; }
+      callBackend('excludeDingTalkVoiceSample', { text: txt }).catch(() => {});
       await callBackend('copyText', { text: txt }).catch(() => navigator.clipboard?.writeText(txt));
       toast('已复制回复正文到剪贴板');
       return;
@@ -22948,6 +23013,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'setDtAtMeAlways') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkAtMeAlways = ui.settingsDraft.dingTalkAtMeAlways === false; renderSettingsModal(); return; }
     if (id === 'setDtCatchupEnabled') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkCatchupEnabled = ui.settingsDraft.dingTalkCatchupEnabled === false; renderSettingsModal(); return; }
+    if (id === 'setDtVoiceLearnEnabled') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkVoiceLearnEnabled = ui.settingsDraft.dingTalkVoiceLearnEnabled === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchDirect') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchDirect = ui.settingsDraft.dingTalkWatchDirect === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchGroup') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchGroup = ui.settingsDraft.dingTalkWatchGroup === false; renderSettingsModal(); return; }
     if (id === 'setDtWatchSelfReply') { captureActiveSettingsTab(); ui.settingsDraft.dingTalkWatchSelfReply = ui.settingsDraft.dingTalkWatchSelfReply === false; renderSettingsModal(); return; }
@@ -24477,6 +24543,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
+    renderDtMyVoiceBar();
+  }
+
+  function renderDtMyVoiceBar() {
+    const bar = $('#dtMyVoiceBar');
+    if (!bar) return;
+    if (ui.dtReplyStyle !== 'my_voice') {
+      bar.style.display = 'none';
+      return;
+    }
+    bar.style.display = 'flex';
+    const vp = ui.snap?.dingTalkVoiceProfile || {};
+    const updStr = vp.updatedAt ? formatAutoTime(vp.updatedAt) : '';
+    const traitsHtml = Array.isArray(vp.traits) && vp.traits.length
+      ? `<div class="dt-voice-traits">${vp.traits.slice(0, 4).map(t => `<span class="dt-voice-trait">${esc(t)}</span>`).join('')}</div>`
+      : '';
+    const metaTxt = vp.learning
+      ? '正在学习你的钉钉口吻…'
+      : vp.ready
+        ? `已学习 ${vp.learnedSampleCount || vp.sampleCount || 0} 条钉钉发言${updStr ? ` · ${updStr}` : ''}`
+        : (vp.sampleCount > 0 ? `已收集 ${vp.sampleCount} 条发言，润色时将自动提炼` : '尚未学习样本，可点右侧立即学习或直接润色');
+    bar.innerHTML = `
+      <div class="dt-voice-bar-top">
+        <span class="dt-voice-bar-meta"><i class="s-dot ${vp.learning ? 'warn pulse' : (vp.ready ? 'ok' : 'muted')}"></i><span>${esc(metaTxt)}</span></span>
+        <button type="button" class="sb-mini-act" id="btnDtLearnVoiceNow"${vp.learning ? ' disabled' : ''}>${vp.learning ? '学习中…' : (vp.ready ? '重新学习' : '立即学习')}</button>
+      </div>
+      ${traitsHtml}
+      ${vp.summary ? `<div class="dt-voice-summary">${esc(vp.summary)}</div>` : ''}`;
   }
 
   function formatDingTalkPlainDraft(raw) {
@@ -24654,7 +24748,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? saved.mentions.map(m => ({ ...m }))
       : [];
     ui.dtReplyAtAll = Boolean(saved?.userTouchedMentions && saved.atAll);
-    ui.dtReplyStyle = saved?.style || 'professional';
+    ui.dtReplyStyle = saved?.style || loadUiPref('starhelm_pref_dt_reply_style', 'professional') || 'professional';
 
     $('#dtStylePills').querySelectorAll('button').forEach(b => {
       const on = b.dataset.dtStyle === ui.dtReplyStyle;

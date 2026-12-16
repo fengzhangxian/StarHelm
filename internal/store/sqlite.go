@@ -512,6 +512,19 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 	if def.DingTalkCatchupUnit != "day" {
 		def.DingTalkCatchupUnit = "hour"
 	}
+	if rawKeys != nil {
+		if _, hasVoiceEn := rawKeys["dingTalkVoiceLearnEnabled"]; !hasVoiceEn {
+			def.DingTalkVoiceLearnEnabled = true
+		}
+		if _, hasVoiceInt := rawKeys["dingTalkVoiceLearnIntervalHours"]; !hasVoiceInt {
+			def.DingTalkVoiceLearnIntervalHours = 24
+		}
+	}
+	if def.DingTalkVoiceLearnIntervalHours < 0 {
+		def.DingTalkVoiceLearnIntervalHours = 0
+	} else if def.DingTalkVoiceLearnIntervalHours > 720 {
+		def.DingTalkVoiceLearnIntervalHours = 720
+	}
 	if def.DingTalkAtMeDebounceSec < 0 {
 		def.DingTalkAtMeDebounceSec = 0
 	} else if def.DingTalkAtMeDebounceSec > 120 {

@@ -98,6 +98,7 @@ import type {
   DingTalkReplyContext,
   DingTalkReplyRequest,
   DingTalkReplyResult,
+  DingTalkVoiceProfile,
   MobileBootstrapData,
   MobileFeaturePrefs,
   MobileTaskDetail,
@@ -1648,6 +1649,20 @@ export default function App() {
     );
   }, []);
 
+  const handleLoadDingTalkVoiceProfile = useCallback(async () => {
+    if (!clientRef.current) return null;
+    try {
+      return await clientRef.current.call<DingTalkVoiceProfile>('mobile.getDingTalkVoiceProfile', {}, { timeoutMs: 12_000 });
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleLearnDingTalkVoice = useCallback(async () => {
+    if (!clientRef.current) throw new Error('未连接到桌面端');
+    return clientRef.current.call<DingTalkVoiceProfile>('mobile.learnDingTalkVoice', { force: true }, { timeoutMs: 95_000 });
+  }, []);
+
   const handleSendDingTalkReply = useCallback(async (req: DingTalkReplyRequest) => {
     if (!clientRef.current) throw new Error('未连接到桌面端');
     return clientRef.current.call<DingTalkReplyResult>(
@@ -1989,6 +2004,8 @@ export default function App() {
             onSearchDingTalkGroups={handleSearchDingTalkGroups}
             onLoadDingTalkGroupMembers={handleLoadDingTalkGroupMembers}
             onPolishDingTalkReply={handlePolishDingTalkReply}
+            onLoadDingTalkVoiceProfile={handleLoadDingTalkVoiceProfile}
+            onLearnDingTalkVoice={handleLearnDingTalkVoice}
             onSendDingTalkReply={handleSendDingTalkReply}
             onDingTalkSent={() => {
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);

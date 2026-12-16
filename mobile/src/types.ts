@@ -314,6 +314,23 @@ export interface DingTalkDirectory {
   people: DingTalkPersonOption[];
 }
 
+export interface DingTalkVoiceProfile {
+  ready: boolean;
+  learning?: boolean;
+  summary?: string;
+  styleGuide?: string;
+  traits?: string[];
+  frequentPhrases?: string[];
+  avoidPatterns?: string[];
+  representativeExamples?: string[];
+  sampleCount: number;
+  learnedSampleCount: number;
+  engine?: string;
+  updatedAt?: string;
+  lastCollectAt?: string;
+  lastError?: string;
+}
+
 export interface PolishReplyRequest {
   taskId: string;
   draft: string;
