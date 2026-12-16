@@ -485,6 +485,17 @@ func ensureTerminalEnv(env []string) []string {
 	if !hasKey("FORCE_COLOR") {
 		base = append(base, "FORCE_COLOR=1")
 	}
+	// Prevent CLI background auto-updaters (e.g. `agy.exe --bg-updater` every 15 min) from
+	// spawning detached console processes that flash Windows 11 Windows Terminal windows.
+	if !hasKey("AGY_CLI_DISABLE_AUTO_UPDATE") {
+		base = append(base, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+	}
+	if !hasKey("DISABLE_AUTOUPDATER") {
+		base = append(base, "DISABLE_AUTOUPDATER=1")
+	}
+	if !hasKey("DISABLE_AUTO_UPDATE") {
+		base = append(base, "DISABLE_AUTO_UPDATE=true")
+	}
 	return base
 }
 

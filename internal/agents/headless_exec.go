@@ -105,9 +105,10 @@ func agyIsolatedMCPEnvWithDir() ([]string, string, func()) {
 		return nil, "", func() {}
 	}
 	env := os.Environ()
-	out := make([]string, 0, len(env)+2)
+	out := make([]string, 0, len(env)+5)
 	hasUserProfile := false
 	hasHome := false
+	hasAgyNoAutoUpdate := false
 	for _, kv := range env {
 		eq := strings.IndexByte(kv, '=')
 		if eq <= 0 {
@@ -121,6 +122,9 @@ func agyIsolatedMCPEnvWithDir() ([]string, string, func()) {
 		} else if strings.EqualFold(k, "HOME") {
 			out = append(out, k+"="+tmpHome)
 			hasHome = true
+		} else if strings.EqualFold(k, "AGY_CLI_DISABLE_AUTO_UPDATE") {
+			out = append(out, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+			hasAgyNoAutoUpdate = true
 		} else {
 			out = append(out, kv)
 		}
@@ -130,6 +134,11 @@ func agyIsolatedMCPEnvWithDir() ([]string, string, func()) {
 	}
 	if !hasHome {
 		out = append(out, "HOME="+tmpHome)
+	}
+	if !hasAgyNoAutoUpdate {
+		// Prevent ephemeral agy turns (whose fresh tmpHome lacks last_check.timestamp) from
+		// spawning detached `agy.exe --bg-updater` processes that flash Windows Terminal.
+		out = append(out, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
 	}
 	return out, tmpHome, func() { _ = os.RemoveAll(tmpHome) }
 }
@@ -664,6 +673,8 @@ func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt strin
 			}
 			defer cleanup()
 		}
+	} else {
+		runEnv = append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
 	}
 	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, runDir, runEnv, payload)
 	var finalResp strings.Builder

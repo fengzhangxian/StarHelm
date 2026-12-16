@@ -95,6 +95,35 @@ func ensureHiddenDesktop() bool {
 	return hiddenDesktopReady
 }
 
+// withNoBgUpdaterEnv injects environment variables that disable detached CLI background auto-updaters
+// (most critically `AGY_CLI_DISABLE_AUTO_UPDATE=true`, which stops `agy.exe` from spawning
+// `agy.exe --bg-updater` with CREATE_NEW_CONSOLE that triggers Windows 11 Windows Terminal COM handoff
+// and flashes visible 1112x605 black windows on WinSta0\Default).
+func withNoBgUpdaterEnv(env []string) []string {
+	var base []string
+	if len(env) > 0 {
+		base = append([]string(nil), env...)
+	} else {
+		base = os.Environ()
+	}
+	setDefault := func(key, val string) {
+		prefix := strings.ToUpper(key) + "="
+		for i, kv := range base {
+			if strings.HasPrefix(strings.ToUpper(kv), prefix) {
+				if strings.TrimSpace(kv[len(prefix):]) == "" {
+					base[i] = key + "=" + val
+				}
+				return
+			}
+		}
+		base = append(base, key+"="+val)
+	}
+	setDefault("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+	setDefault("DISABLE_AUTOUPDATER", "1")
+	setDefault("DISABLE_AUTO_UPDATE", "true")
+	return base
+}
+
 func buildUTF16EnvBlock(env []string) (*uint16, error) {
 	if len(env) == 0 {
 		return nil, nil
@@ -122,9 +151,7 @@ func runHiddenProcessFallback(ctx context.Context, exe string, args []string, di
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	if len(env) > 0 {
-		cmd.Env = env
-	}
+	cmd.Env = withNoBgUpdaterEnv(env)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -231,9 +258,7 @@ func startHiddenProcessFallback(ctx context.Context, exe string, args []string, 
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	if len(env) > 0 {
-		cmd.Env = env
-	}
+	cmd.Env = withNoBgUpdaterEnv(env)
 	ConfigureCmdLifecycle(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -320,7 +345,7 @@ func StartHiddenProcess(ctx context.Context, exe string, args []string, dir stri
 			return startHiddenProcessFallback(ctx, exe, args, dir, env)
 		}
 	}
-	envBlock, err := buildUTF16EnvBlock(env)
+	envBlock, err := buildUTF16EnvBlock(withNoBgUpdaterEnv(env))
 	if err != nil {
 		return startHiddenProcessFallback(ctx, exe, args, dir, env)
 	}
@@ -478,7 +503,7 @@ func RunHiddenProcess(ctx context.Context, exe string, args []string, dir string
 			return runHiddenProcessFallback(ctx, exe, args, dir, env, stdin)
 		}
 	}
-	envBlock, err := buildUTF16EnvBlock(env)
+	envBlock, err := buildUTF16EnvBlock(withNoBgUpdaterEnv(env))
 	if err != nil {
 		return runHiddenProcessFallback(ctx, exe, args, dir, env, stdin)
 	}

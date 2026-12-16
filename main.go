@@ -49,6 +49,17 @@ func run(args []string) error {
 	// On macOS/Linux GUI launches (.app bundle), hydrate login-shell PATH + Homebrew/nvm/local tool dirs
 	// before probing CLIs or spawning MCP/agent subprocesses.
 	sysutil.HydrateUserPATH()
+	// Suppress detached CLI background auto-updaters (e.g. `agy.exe --bg-updater`) across all child
+	// processes so Windows GUI launches never flash Windows Terminal windows on WinSta0\Default.
+	if os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") == "" {
+		_ = os.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+	}
+	if os.Getenv("DISABLE_AUTOUPDATER") == "" {
+		_ = os.Setenv("DISABLE_AUTOUPDATER", "1")
+	}
+	if os.Getenv("DISABLE_AUTO_UPDATE") == "" {
+		_ = os.Setenv("DISABLE_AUTO_UPDATE", "true")
+	}
 
 	var dataOverride string
 	var isAutostart bool

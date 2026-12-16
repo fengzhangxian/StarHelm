@@ -51,3 +51,12 @@ func TestBuildAgyHeadlessArgsDeniesShellCommands(t *testing.T) {
 		t.Fatalf("expected both command(*) and read_file(*) denied when AllowReadOnlyTools=false, got: %v", denyNoTools)
 	}
 }
+
+func TestAgyIsolatedMCPEnvDisablesAutoUpdate(t *testing.T) {
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "")
+	env, cleanup := AgyIsolatedMCPEnv()
+	defer cleanup()
+	if !slices.Contains(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("expected AGY_CLI_DISABLE_AUTO_UPDATE=true in AgyIsolatedMCPEnv to stop agy --bg-updater Windows Terminal flashes, got: %v", env)
+	}
+}
