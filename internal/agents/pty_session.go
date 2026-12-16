@@ -56,6 +56,7 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 
 	switch spec.StationID {
 	case domain.StationClaude:
+		exe, _, _ = resolveDirectWindowsCLI(domain.StationClaude, exe, nil)
 		if resumeID != "" {
 			args = append(args, "--resume", resumeID)
 		} else {
@@ -162,6 +163,15 @@ func BuildPTYLaunchOptions(spec RunSpec, resumeID string, cols, rows int) (pty.O
 		}
 
 	case domain.StationCursor:
+		var directArgs []string
+		var directEnv []string
+		exe, directArgs, directEnv = resolveDirectWindowsCLI(domain.StationCursor, exe, nil)
+		if len(directArgs) > 0 {
+			args = append(args, directArgs...)
+		}
+		if len(directEnv) > 0 {
+			env = directEnv
+		}
 		if strings.HasSuffix(strings.ToLower(exe), ".js") {
 			nodeBin := "node"
 			if runtime.GOOS == "windows" {

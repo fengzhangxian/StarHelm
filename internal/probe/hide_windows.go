@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"starhelm/internal/sysutil"
 )
 
 func hideWindow(cmd *exec.Cmd) {
@@ -18,9 +20,8 @@ func hideWindow(cmd *exec.Cmd) {
 		if cmd.Process != nil {
 			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			k := exec.CommandContext(tCtx, "taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid))
-			k.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-			return k.Run()
+			_, _, err := sysutil.RunHiddenProcess(tCtx, "taskkill.exe", []string{"/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid)}, "", nil, "")
+			return err
 		}
 		return nil
 	}

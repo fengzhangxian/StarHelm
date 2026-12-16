@@ -495,51 +495,59 @@ func StartDWSLoginWithHooks(
 		if suppressBrowser {
 			args = append(args, "--no-browser")
 		}
-		cmd := exec.CommandContext(ctx, bin, args...)
-		sysutil.ConfigureCmdLifecycle(cmd)
-
-		pr, pw := io.Pipe()
-		cmd.Stdout = pw
-		cmd.Stderr = pw
-		if err := cmd.Start(); err != nil {
-			_ = pr.Close()
-			_ = pw.Close()
+		proc, err := sysutil.StartHiddenProcess(ctx, bin, args, "", nil)
+		if err != nil {
 			return "", false, err
 		}
+		_ = proc.Stdin.Close()
 
+		var bufMu sync.Mutex
 		var buf bytes.Buffer
 		var urlSeen bool
-		scanDone := make(chan struct{})
-		go func() {
-			defer close(scanDone)
-			sc := bufio.NewScanner(pr)
+		scanStream := func(r io.ReadCloser) {
+			defer r.Close()
+			sc := bufio.NewScanner(r)
 			sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
 			for sc.Scan() {
 				ln := sc.Text()
+				bufMu.Lock()
 				if buf.Len() < 64*1024 {
 					buf.WriteString(ln)
 					buf.WriteByte('\n')
 				}
-				if !urlSeen {
-					if authURL := extractFirstHTTPURL(ln); authURL != "" {
+				shouldHandleURL := !urlSeen
+				var authURL string
+				if shouldHandleURL {
+					authURL = extractFirstHTTPURL(ln)
+					if authURL != "" {
 						urlSeen = true
-						var openErr error
-						if suppressBrowser && openBrowser != nil {
-							openErr = openBrowser(authURL)
-						}
-						if onURL != nil {
-							onURL(authURL, openErr)
-						}
+					}
+				}
+				bufMu.Unlock()
+				if authURL != "" {
+					var openErr error
+					if suppressBrowser && openBrowser != nil {
+						openErr = openBrowser(authURL)
+					}
+					if onURL != nil {
+						onURL(authURL, openErr)
 					}
 				}
 			}
-		}()
+		}
 
-		waitErr := cmd.Wait()
-		_ = pw.Close()
-		<-scanDone
-		_ = pr.Close()
-		return buf.String(), urlSeen, waitErr
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); scanStream(proc.Stdout) }()
+		go func() { defer wg.Done(); scanStream(proc.Stderr) }()
+
+		waitErr := proc.Wait()
+		wg.Wait()
+		bufMu.Lock()
+		outText := buf.String()
+		seen := urlSeen
+		bufMu.Unlock()
+		return outText, seen, waitErr
 	}
 
 	go func() {

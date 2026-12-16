@@ -623,7 +623,7 @@ func ReadLocalGitDiffFallback(ctx context.Context, localRepoPath, baseRef, headR
 	}
 	gCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	gitEnv := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
+	gitEnv := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never", "SSH_ASKPASS_REQUIRE=never")
 
 	resolveRef := func(ref string) string {
 		for _, cand := range []string{ref, "origin/" + ref} {

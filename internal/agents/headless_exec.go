@@ -491,7 +491,10 @@ func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
 
 // BuildCursorHeadlessSingleTurnArgs constructs official Cursor CLI read-only single-turn args.
 func BuildCursorHeadlessSingleTurnArgs(spec HeadlessTurnSpec) ([]string, string) {
-	args := []string{"-p", "--output-format", "text", "--mode", "ask", "--approve-mcps", "--trust"}
+	args := []string{"-p", "--output-format", "text", "--mode", "ask", "--trust"}
+	if spec.Mode == HeadlessModePersistent {
+		args = append(args, "--approve-mcps")
+	}
 	if m := strings.TrimSpace(spec.Model); m != "" {
 		args = append(args, "--model", m)
 	}

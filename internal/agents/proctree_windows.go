@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"starhelm/internal/sysutil"
 )
 
 func configureCmdWindow(cmd *exec.Cmd) {
@@ -25,7 +27,6 @@ func killProcessTree(pid int) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	tk := exec.CommandContext(ctx, "taskkill.exe", "/T", "/F", "/PID", fmt.Sprintf("%d", pid))
-	tk.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	return tk.Run()
+	_, _, err := sysutil.RunHiddenProcess(ctx, "taskkill.exe", []string{"/T", "/F", "/PID", fmt.Sprintf("%d", pid)}, "", nil, "")
+	return err
 }

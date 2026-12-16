@@ -777,11 +777,11 @@ func configureGitCmd(cmd *exec.Cmd) {
 	if len(base) == 0 {
 		base = os.Environ()
 	}
-	cmd.Env = append(base, "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
+	cmd.Env = append(base, "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never", "SSH_ASKPASS_REQUIRE=never")
 }
 
 func gitHiddenEnv() []string {
-	return append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never")
+	return append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never", "SSH_ASKPASS_REQUIRE=never")
 }
 
 // runGitHidden runs git inside the isolated invisible Win32 desktop ("StarHelmHeadless") on Windows

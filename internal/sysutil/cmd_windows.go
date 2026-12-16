@@ -42,9 +42,7 @@ func ConfigureCmdLifecycle(cmd *exec.Cmd) {
 		pid := cmd.Process.Pid
 		if pid > 0 {
 			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			tk := exec.CommandContext(tCtx, "taskkill.exe", "/PID", strconv.Itoa(pid), "/T", "/F")
-			HideCmdWindow(tk)
-			_ = tk.Run()
+			_, _, _ = RunHiddenProcess(tCtx, "taskkill.exe", []string{"/PID", strconv.Itoa(pid), "/T", "/F"}, "", nil, "")
 			cancel()
 		}
 		return cmd.Process.Kill()

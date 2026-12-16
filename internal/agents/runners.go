@@ -307,6 +307,13 @@ func (s *streamSession) runTurn(ctx context.Context, prompt, resumeID string) {
 		if spec.WorkDir != "" {
 			dir = spec.WorkDir
 		}
+		// Bypass Windows .CMD wrappers (claude.CMD -> claude.exe, agent.CMD -> node.exe index.js)
+		// to eliminate intermediate cmd.exe/powershell.exe shims and speed up startup.
+		var directEnv []string
+		exe, args, directEnv = resolveDirectWindowsCLI(spec.StationID, exe, args)
+		if len(directEnv) > 0 && len(env) == 0 {
+			env = directEnv
+		}
 		// Pass multi-line prompt over stdin (official NDJSON user event for Antigravity, plain text for Claude)
 		// so Windows .cmd wrappers never mangle &, |, %, ^ or exceed 32KB argv limits!
 		stdinPayload := curPrompt
@@ -3104,7 +3111,7 @@ func ensureOrcaRunning(ctx context.Context, exePath string) {
 		}
 	}
 	oCtx, oCancel := context.WithTimeout(ctx, 10*time.Second)
-	_, _, _ = runCmdSplitOutputVisibleDesktop(oCtx, "", "", exePath, "open")
+	_, _, _ = runCmdSplitOutputVisibleDesktop(oCtx, "", "", resolveOrcaCLIPath(exePath), "open")
 	oCancel()
 }
 
