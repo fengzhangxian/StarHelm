@@ -138,7 +138,10 @@ function parseListItemText(raw: string): MarkdownListItem {
 }
 
 export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
-  const normalized = normalizeFlattenedMarkdown(raw);
+  const normalized = normalizeFlattenedMarkdown(raw).replace(
+    /\[([^\]]*)\]\s*\n\s*\(\s*((?:mediaId|fileId)\s*=\s*[^)\s]+)\s*\)/gi,
+    '[$1]($2)',
+  );
   const lines = normalized.split('\n');
   const blocks: MarkdownBlock[] = [];
   let i = 0;

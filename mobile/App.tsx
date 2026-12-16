@@ -4,6 +4,7 @@ import {
   Animated,
   AppState,
   Easing,
+  Keyboard,
   Linking,
   Platform,
   Pressable,
@@ -360,6 +361,7 @@ export default function App() {
   const [pairMode, setPairMode] = useState<'scan' | 'paste'>('scan');
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [quickCreatePresetDue, setQuickCreatePresetDue] = useState('');
   const [chatOpen, setChatOpen] = useState(false);
   const [chatEventTick, setChatEventTick] = useState(0);
   const [chatStream, setChatStream] = useState<{ sessionId: string; text: string; engine?: string } | null>(null);
@@ -530,7 +532,10 @@ export default function App() {
           const cache = await loadHostCache(chosen).catch(() => null);
           if (cache) {
             if (cache.bootstrap) setBootstrap(cache.bootstrap);
-            if (cache.tasks) setTasks(cache.tasks);
+            if (cache.tasks) {
+        if (cache.tasks.length > 0) tasksHydratedRef.current = true;
+        setTasks(cache.tasks);
+      }
             if (cache.codeReviews) setCodeReviews(cache.codeReviews);
             if (cache.automations) setAutomations(cache.automations);
             if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
@@ -634,6 +639,7 @@ export default function App() {
             client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {}),
           ]);
           setBootstrap(bs);
+          tasksHydratedRef.current = true;
           setTasks(taskRes.tasks || []);
           let crList: CodeReviewItem[] = [];
           if (bs.codeReviewEnabled) {
@@ -709,7 +715,10 @@ export default function App() {
     loadHostCache(activeHost.hostId).then(cache => {
       if (cancelled || !cache) return;
       if (cache.bootstrap) setBootstrap(cache.bootstrap);
-      if (cache.tasks) setTasks(cache.tasks);
+      if (cache.tasks) {
+        if (cache.tasks.length > 0) tasksHydratedRef.current = true;
+        setTasks(cache.tasks);
+      }
       if (cache.codeReviews) setCodeReviews(cache.codeReviews);
       if (cache.automations) setAutomations(cache.automations);
       if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
@@ -1098,9 +1107,11 @@ export default function App() {
   const openTaskDetailRef = useRef<(task: MobileTaskSummary) => Promise<void>>(async () => {});
   const initialUrlHandledRef = useRef(false);
   const pendingDeepLinkTaskIdRef = useRef<string>('');
+  const tasksHydratedRef = useRef(false);
 
   // Keep Android home screen widget and local due-date reminders continuously synchronized
   useEffect(() => {
+    if (!tasksHydratedRef.current && tasks.length === 0) return;
     void syncTasksToHomeWidget(tasks);
     void syncLocalDueReminders(tasks, activeHostId);
     // Resolve cold-start starhelm://task/<id> once tasks hydrate from cache or host
@@ -1265,6 +1276,8 @@ export default function App() {
         return;
       }
       if (url.startsWith('starhelm://quick-add')) {
+        setSelectedTask(null);
+        setSplitModalOpen(false);
         setTab('tasks');
         setQuickCreateOpen(true);
         return;
@@ -1272,6 +1285,9 @@ export default function App() {
       if (url.startsWith('starhelm://task/')) {
         const rawId = decodeURIComponent(url.slice('starhelm://task/'.length).split('?')[0] || '');
         if (rawId) {
+          Keyboard.dismiss();
+          setQuickCreateOpen(false);
+          setSplitModalOpen(false);
           setTab('tasks');
           const found = tasksRef.current.find(t => t.id === rawId);
           if (found) {
@@ -1291,6 +1307,10 @@ export default function App() {
         return;
       }
       if (url.startsWith('starhelm://tasks')) {
+        Keyboard.dismiss();
+        setQuickCreateOpen(false);
+        setSplitModalOpen(false);
+        setSelectedTask(null);
         setTab('tasks');
       }
     };
@@ -1376,7 +1396,8 @@ export default function App() {
   };
 
   const handleQuickCreate = async (payload: QuickCreatePayload) => {
-    const { title, description, due, priority, image, dispatchAfter } = payload;
+    const { title, description, due, priority, image, images, dispatchAfter } = payload;
+    const uploadImages = Array.isArray(images) && images.length > 0 ? images : image ? [image] : [];
     const defaultStationId = bootstrap?.stations?.find(s => s.ready)?.id;
     // Offline-first queue: when host PC is unreachable, store locally & auto-sync on reconnect!
     if (!clientRef.current || conn.state !== 'connected') {
@@ -1398,6 +1419,7 @@ export default function App() {
         updatedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
       };
+      tasksHydratedRef.current = true;
       setTasks(prev => [optimistic, ...prev]);
       return;
     }
@@ -1409,12 +1431,14 @@ export default function App() {
         { idempotent: true },
       );
       const tid = created?.task?.id || created?.id;
-      if (tid && image) {
-        await clientRef.current.call(
-          'mobile.attachImage',
-          { taskId: tid, name: image.name, mimeType: image.mimeType, dataBase64: image.dataBase64 },
-          { idempotent: true },
-        );
+      if (tid && uploadImages.length > 0) {
+        for (const img of uploadImages) {
+          await clientRef.current.call(
+            'mobile.attachImage',
+            { taskId: tid, name: img.name, mimeType: img.mimeType, dataBase64: img.dataBase64 },
+            { idempotent: true },
+          );
+        }
       }
       if (dispatchAfter && tid && defaultStationId) {
         await clientRef.current.call(
@@ -2308,7 +2332,10 @@ export default function App() {
                   refreshing={refreshing}
                   syncingSources={syncingSources}
                   onOpenHostSwitcher={() => setHostSheetOpen(true)}
-                  onOpenQuickCreate={() => setQuickCreateOpen(true)}
+                  onOpenQuickCreate={presetDue => {
+                    setQuickCreatePresetDue(presetDue || '');
+                    setQuickCreateOpen(true);
+                  }}
                   onRefresh={async () => {
                     if (!clientRef.current || !activeHost) return;
                     setRefreshing(true);
@@ -2842,7 +2869,11 @@ export default function App() {
             submitting={busy}
             connected={conn.state === 'connected'}
             canDispatch={Boolean(bootstrap?.stations?.some(s => s.ready))}
-            onClose={() => setQuickCreateOpen(false)}
+            presetDue={quickCreatePresetDue}
+            onClose={() => {
+              setQuickCreateOpen(false);
+              setQuickCreatePresetDue('');
+            }}
             onCreate={handleQuickCreate}
             onAiParse={handleQuickAiParse}
           />

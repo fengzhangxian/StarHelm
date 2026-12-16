@@ -730,10 +730,13 @@ type AppSettings struct {
 // DesktopWidgetConfig persists preferences and screen bounds for StarHelm's native desktop sticky widget.
 type DesktopWidgetConfig struct {
 	Enabled            bool   `json:"enabled"`
-	PinMode            string `json:"pinMode,omitempty"` // desktop | topmost | normal (default: desktop)
+	PinMode            string `json:"pinMode,omitempty"`      // desktop | topmost | normal (default: desktop)
 	Locked             bool   `json:"locked"`
-	Opacity            int    `json:"opacity"`        // 55..100 (default: 90)
-	View               string `json:"view,omitempty"` // today | inbox | review | overdue | all (default: today)
+	Opacity            int    `json:"opacity"`                // 55..100 (default: 90)
+	View               string `json:"view,omitempty"`         // today | tomorrow | week | all (default: today)
+	StatusFilter       string `json:"statusFilter,omitempty"` // all | inbox | queued | running | needs_me | paused | review | failed | shelved | done
+	Mode               string `json:"mode,omitempty"`         // list | calendar (default: list)
+	DrawerWidth        int    `json:"drawerWidth,omitempty"`  // 280..680 (default: 380)
 	ShowCompleted      bool   `json:"showCompleted"`
 	X                  int    `json:"x"`
 	Y                  int    `json:"y"`
@@ -752,6 +755,9 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 			Locked:             false,
 			Opacity:            90,
 			View:               "today",
+			StatusFilter:       "all",
+			Mode:               "list",
+			DrawerWidth:        380,
 			ShowCompleted:      false,
 			Width:              380,
 			Height:             620,
@@ -775,15 +781,32 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(out.View)) {
-	case "today", "inbox", "review", "overdue", "all":
+	case "today", "tomorrow", "week", "all", "overdue", "inbox", "review":
 		out.View = strings.ToLower(strings.TrimSpace(out.View))
 	default:
 		out.View = "today"
 	}
+	switch strings.ToLower(strings.TrimSpace(out.StatusFilter)) {
+	case "all", "inbox", "running", "review", "shelved", "done", "other", "queued", "needs_me", "paused", "failed":
+		out.StatusFilter = strings.ToLower(strings.TrimSpace(out.StatusFilter))
+	default:
+		out.StatusFilter = "all"
+	}
+	switch strings.ToLower(strings.TrimSpace(out.Mode)) {
+	case "list", "calendar":
+		out.Mode = strings.ToLower(strings.TrimSpace(out.Mode))
+	default:
+		out.Mode = "list"
+	}
+	if out.DrawerWidth < 280 {
+		out.DrawerWidth = 380
+	} else if out.DrawerWidth > 680 {
+		out.DrawerWidth = 680
+	}
 	if out.Width < 300 {
 		out.Width = 380
-	} else if out.Width > 760 {
-		out.Width = 760
+	} else if out.Width > 920 {
+		out.Width = 920
 	}
 	if out.Height < 320 {
 		out.Height = 620

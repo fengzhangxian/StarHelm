@@ -1,7 +1,15 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NativeModules, Platform } from 'react-native';
 import type { ConnectClient } from '../transport/client';
 import type { MobileTaskSummary } from '../types';
+
+function getAsyncStorage(): { getItem(k: string): Promise<string | null>; setItem(k: string, v: string): Promise<void> } | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('@react-native-async-storage/async-storage');
+    return mod?.default || mod || null;
+  } catch {
+    return null;
+  }
+}
 
 const KEY_OFFLINE_CREATES = 'starhelm_offline_task_creates_v1';
 
@@ -30,8 +38,12 @@ interface PendingWidgetAction {
 
 export interface ParsedDueMeta {
   date: Date;
+  ymd: string;
+  dayOffset: number;
   hasTime: boolean;
   isToday: boolean;
+  isTomorrow: boolean;
+  inNext7Days: boolean;
   overdue: boolean;
   label: string;
 }
@@ -54,33 +66,36 @@ function inferYearNear(ref: Date, month1: number, day: number): number {
 }
 
 export function parseDueMeta(raw?: string, now = new Date()): ParsedDueMeta | null {
-  const s = String(raw || '').trim();
+  const s = String(raw || '').replace(/截止$/g, '').trim();
   if (!s) return null;
   let d: Date | null = null;
   let hasTime = false;
+  let showClockTime = false;
 
-  if (/^(今日|今天)$/.test(s)) {
-    d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 0, 0);
-    hasTime = false;
-  } else if (/^(明日|明天)$/.test(s)) {
-    const tm = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 23, 59, 0, 0);
-    d = tm;
-    hasTime = false;
+  const mRel = s.match(/^(今日|今天|明日|明天)(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (mRel) {
+    const isTom = /明/.test(mRel[1]);
+    const base = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (isTom ? 1 : 0));
+    const hh = mRel[2] !== undefined ? Number(mRel[2]) : 23;
+    const mm = mRel[3] !== undefined ? Number(mRel[3]) : 59;
+    showClockTime = mRel[2] !== undefined && !(hh === 0 && mm === 0);
+    hasTime = mRel[2] !== undefined && !(hh === 0 && mm === 0) && !(hh === 23 && mm === 59);
+    d = new Date(base.getFullYear(), base.getMonth(), base.getDate(), hh, mm, 0, 0);
   } else if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
     // ISO-8601 with explicit UTC/offset suffix: let Date convert to local time accurately
     const parsed = new Date(s);
     if (!Number.isNaN(parsed.getTime())) {
       d = parsed;
-      hasTime =
-        !(d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0) &&
-        !(d.getHours() === 23 && d.getMinutes() === 59);
+      showClockTime = !(d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0);
+      hasTime = showClockTime && !(d.getHours() === 23 && d.getMinutes() === 59);
     }
   } else {
     const mFull = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
     if (mFull) {
       const hh = mFull[4] !== undefined ? Number(mFull[4]) : 23;
       const mm = mFull[5] !== undefined ? Number(mFull[5]) : 59;
-      hasTime = mFull[4] !== undefined && !(hh === 0 && mm === 0) && !(hh === 23 && mm === 59);
+      showClockTime = mFull[4] !== undefined && !(hh === 0 && mm === 0);
+      hasTime = showClockTime && !(hh === 23 && mm === 59);
       d = new Date(Number(mFull[1]), Number(mFull[2]) - 1, Number(mFull[3]), hh, mm, 0, 0);
     } else {
       const mShort = s.match(/^(\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/);
@@ -90,13 +105,15 @@ export function parseDueMeta(raw?: string, now = new Date()): ParsedDueMeta | nu
         const yr = inferYearNear(now, mo, da);
         const hh = mShort[3] !== undefined ? Number(mShort[3]) : 23;
         const mm = mShort[4] !== undefined ? Number(mShort[4]) : 59;
-        hasTime = mShort[3] !== undefined && !(hh === 0 && mm === 0) && !(hh === 23 && mm === 59);
+        showClockTime = mShort[3] !== undefined && !(hh === 0 && mm === 0);
+        hasTime = showClockTime && !(hh === 23 && mm === 59);
         d = new Date(yr, mo - 1, da, hh, mm, 0, 0);
       } else {
         const parsed = new Date(s);
         if (!Number.isNaN(parsed.getTime())) {
           d = parsed;
-          hasTime = /T\d{2}:\d{2}|\s\d{2}:\d{2}/.test(s);
+          showClockTime = /T\d{2}:\d{2}|\s\d{2}:\d{2}/.test(s);
+          hasTime = showClockTime && !(d.getHours() === 23 && d.getMinutes() === 59);
         }
       }
     }
@@ -104,24 +121,27 @@ export function parseDueMeta(raw?: string, now = new Date()): ParsedDueMeta | nu
   if (!d || Number.isNaN(d.getTime())) return null;
 
   const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-  const endToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-  const startTomorrow = new Date(startToday.getTime() + 86400000);
-  const endTomorrow = new Date(endToday.getTime() + 86400000);
+  const dueDayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+  const dayOffset = Math.round((dueDayStart.getTime() - startToday.getTime()) / 86400000);
+  const ymd = formatLocalYMD(d);
 
-  const isToday = d >= startToday && d <= endToday;
-  const isTomorrow = d >= startTomorrow && d <= endTomorrow;
-  const overdue = hasTime ? d.getTime() < now.getTime() : d.getTime() < startToday.getTime();
+  const isToday = dayOffset === 0;
+  const isTomorrow = dayOffset === 1;
+  const inNext7Days = dayOffset >= 0 && dayOffset <= 6;
+  const overdue = dayOffset < 0 || (isToday && hasTime && d.getTime() < now.getTime());
 
   let label = '';
   if (isToday) {
-    label = hasTime ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : '今天';
+    label = showClockTime ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : '今天';
   } else if (isTomorrow) {
-    label = hasTime ? `明天 ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : '明天';
+    label = showClockTime ? `明天 ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : '明天';
+  } else if (d.getFullYear() !== now.getFullYear()) {
+    label = hasTime ? `${ymd} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ymd;
   } else {
     const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
     label = hasTime ? `${md} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : md;
   }
-  return { date: d, hasTime, isToday, overdue, label };
+  return { date: d, ymd, dayOffset, hasTime, isToday, isTomorrow, inNext7Days, overdue, label };
 }
 
 export function parseLocalQuickInput(
@@ -173,9 +193,15 @@ export function parseLocalQuickInput(
 }
 
 function getNativeBridge(): StarHelmWidgetBridgeAPI | null {
-  if (Platform.OS !== 'android') return null;
-  const mod = NativeModules?.StarHelmWidgetBridge as StarHelmWidgetBridgeAPI | undefined;
-  return mod && typeof mod.updateTasks === 'function' ? mod : null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { NativeModules, Platform } = require('react-native');
+    if (Platform?.OS !== 'android') return null;
+    const mod = NativeModules?.StarHelmWidgetBridge as StarHelmWidgetBridgeAPI | undefined;
+    return mod && typeof mod.updateTasks === 'function' ? mod : null;
+  } catch {
+    return null;
+  }
 }
 
 export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date()) {
@@ -195,9 +221,12 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
         status: t.status,
         priority: Number(t.priority || 0),
         dueAt: t.dueAt || '',
+        dueYmd: dueMeta ? dueMeta.ymd : '',
         dueLabel: dueMeta ? dueMeta.label : '',
         overdue: Boolean(dueMeta?.overdue),
-        isToday: dueMeta ? dueMeta.isToday : true,
+        isToday: Boolean(dueMeta?.isToday),
+        isTomorrow: Boolean(dueMeta?.isTomorrow),
+        inNext7Days: Boolean(dueMeta?.inNext7Days),
         _dueMs: dueMeta ? dueMeta.date.getTime() : Number.MAX_SAFE_INTEGER,
       };
     });
@@ -216,16 +245,36 @@ export async function syncTasksToHomeWidget(tasks: MobileTaskSummary[]): Promise
   const bridge = getNativeBridge();
   if (!bridge) return;
   try {
-    const payload = projectWidgetItems(tasks);
+    const offlineDrafts = await loadOfflineTaskQueue();
+    const seenIds = new Set(tasks.map(t => t.id));
+    const merged: MobileTaskSummary[] = [...tasks];
+    for (const d of offlineDrafts) {
+      if (!d?.id || seenIds.has(d.id)) continue;
+      seenIds.add(d.id);
+      merged.unshift({
+        id: d.id,
+        title: d.title,
+        status: 'inbox',
+        source: 'local',
+        sourceLabel: '离线暂存',
+        dueAt: d.due || undefined,
+        priority: d.priority || 0,
+        updatedAt: new Date(d.createdAt || Date.now()).toISOString(),
+        createdAt: new Date(d.createdAt || Date.now()).toISOString(),
+      });
+    }
+    const payload = projectWidgetItems(merged);
     await bridge.updateTasks(JSON.stringify(payload));
-  } catch {
-    // Non-fatal: widget may not be added on home screen yet
+  } catch (e) {
+    console.warn('[StarHelmWidget] syncTasksToHomeWidget failed:', e);
   }
 }
 
 export async function loadOfflineTaskQueue(): Promise<OfflineTaskDraft[]> {
   try {
-    const raw = await AsyncStorage.getItem(KEY_OFFLINE_CREATES);
+    const storage = getAsyncStorage();
+    if (!storage) return [];
+    const raw = await storage.getItem(KEY_OFFLINE_CREATES);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -241,7 +290,8 @@ export async function enqueueOfflineTask(draft: Omit<OfflineTaskDraft, 'id' | 'c
     id: `offline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     createdAt: Date.now(),
   };
-  await AsyncStorage.setItem(KEY_OFFLINE_CREATES, JSON.stringify([...cur, entry]));
+  const storage = getAsyncStorage();
+  if (storage) await storage.setItem(KEY_OFFLINE_CREATES, JSON.stringify([...cur, entry]));
   return entry;
 }
 
@@ -348,7 +398,8 @@ export async function drainWidgetAndOfflineQueues(
           // Re-read latest queue before filtering so tasks added mid-drain are NEVER overwritten!
           const latest = await loadOfflineTaskQueue();
           const remaining = latest.filter(x => !processedIds.has(x.id));
-          await AsyncStorage.setItem(KEY_OFFLINE_CREATES, JSON.stringify(remaining));
+          const storage = getAsyncStorage();
+          if (storage) await storage.setItem(KEY_OFFLINE_CREATES, JSON.stringify(remaining));
         }
       }
     } while (drainDirty);

@@ -89,27 +89,40 @@ type queuedScreen struct {
 
 // Controller exposes native desktop window, tray, dialog, and notification operations to the business layer.
 type Controller struct {
-	window         atomic.Pointer[mygo.Window]
-	widgetWin      atomic.Pointer[mygo.Window]
-	tray           atomic.Pointer[mygo.Tray]
-	hotkey         atomic.Pointer[GlobalHotkey]
-	closeToTray    atomic.Bool
-	minimizeToTray atomic.Bool
-	quitting       atomic.Bool
-	winVisible     atomic.Bool
-	winFocused     atomic.Bool
-	lastBadge      atomic.Bool
-	dialogBusy     atomic.Bool
-	pendingShow    atomic.Bool
-	pageTrusted    atomic.Bool
-	widgetTrusted  atomic.Bool
+	window              atomic.Pointer[mygo.Window]
+	widgetWin           atomic.Pointer[mygo.Window]
+	widgetDetailWin     atomic.Pointer[mygo.Window]
+	tray                atomic.Pointer[mygo.Tray]
+	hotkey              atomic.Pointer[GlobalHotkey]
+	closeToTray         atomic.Bool
+	minimizeToTray      atomic.Bool
+	quitting            atomic.Bool
+	winVisible          atomic.Bool
+	winFocused          atomic.Bool
+	lastBadge           atomic.Bool
+	dialogBusy          atomic.Bool
+	pendingShow         atomic.Bool
+	pageTrusted         atomic.Bool
+	widgetTrusted       atomic.Bool
+	widgetDetailTrusted atomic.Bool
 
-	widgetMu       sync.Mutex
-	widgetCfg      WidgetOptions
-	widgetBoundTmr *time.Timer
-	onToggleWidget func()
-	onWidgetBounds func(x, y, w, h int)
-	onWidgetClosed func()
+	widgetMu            sync.Mutex
+	widgetCfg           WidgetOptions
+	widgetBoundTmr      *time.Timer
+	widgetDetailOpen    bool
+	widgetDetailReady   bool
+	widgetDetailSide    string
+	widgetDetailW       int
+	widgetDetailTaskID  string
+	widgetDetailTmr     *time.Timer
+	widgetModalExpanded bool
+	widgetModalExtraW   int
+	widgetModalExtraH   int
+	widgetModalSide     string
+	widgetSuppressUntil time.Time
+	onToggleWidget      func()
+	onWidgetBounds      func(x, y, w, h int)
+	onWidgetClosed      func()
 
 	evalMu           sync.Mutex
 	evalNotify       chan struct{}
@@ -325,10 +338,15 @@ func (c *Controller) ForceQuit() {
 	c.quitting.Store(true)
 	c.pageTrusted.Store(false)
 	c.widgetTrusted.Store(false)
+	c.widgetDetailTrusted.Store(false)
 	c.widgetMu.Lock()
 	if c.widgetBoundTmr != nil {
 		c.widgetBoundTmr.Stop()
 		c.widgetBoundTmr = nil
+	}
+	if c.widgetDetailTmr != nil {
+		c.widgetDetailTmr.Stop()
+		c.widgetDetailTmr = nil
 	}
 	c.widgetMu.Unlock()
 	select {
@@ -342,6 +360,9 @@ func (c *Controller) ForceQuit() {
 	mygo.RunOnMain(func() {
 		// Explicitly destroy all native windows BEFORE mygo.App.Quit() so ICoreWebView2Controller::Close()
 		// runs synchronously and msedgewebview2.exe exits cleanly instead of lingering as an orphan!
+		if wd := c.widgetDetailWin.Swap(nil); wd != nil && !wd.IsDestroyed() {
+			wd.Destroy()
+		}
 		if ww := c.widgetWin.Swap(nil); ww != nil && !ww.IsDestroyed() {
 			ww.Destroy()
 		}
@@ -561,6 +582,9 @@ func (c *Controller) startEvalWorker() {
 					if shouldForwardEventToWidget(ev.Event) {
 						if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && c.widgetTrusted.Load() {
 							_ = appEvent.Emit(ww, ev)
+						}
+						if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() && c.widgetDetailTrusted.Load() {
+							_ = appEvent.Emit(wd, ev)
 						}
 					}
 				}
@@ -935,10 +959,12 @@ type bridge struct {
 func (b bridge) Call(ctx context.Context, action string, payload json.RawMessage) (any, error) {
 	win := b.ctrl.window.Load()
 	wWin := b.ctrl.widgetWin.Load()
+	wdWin := b.ctrl.widgetDetailWin.Load()
 	page := mygo.CallerPage(ctx)
 	isMain := page != nil && win != nil && page == win.Page() && b.ctrl.pageTrusted.Load()
 	isWidget := page != nil && wWin != nil && page == wWin.Page() && b.ctrl.widgetTrusted.Load()
-	if !isMain && !isWidget {
+	isDetailWidget := page != nil && wdWin != nil && page == wdWin.Page() && b.ctrl.widgetDetailTrusted.Load()
+	if !isMain && !isWidget && !isDetailWidget {
 		return nil, errors.New("desktop: bridge restricted to embedded StarHelm UI")
 	}
 	return b.call(ctx, action, payload)
@@ -994,6 +1020,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		c.quitting.Store(true)
 		c.pageTrusted.Store(false)
 		c.widgetTrusted.Store(false)
+		c.widgetDetailTrusted.Store(false)
 		select {
 		case c.evalNotify <- struct{}{}:
 		default:
@@ -1008,6 +1035,10 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			hk.Stop()
 		}
 		c.widgetTrusted.Store(false)
+		c.widgetDetailTrusted.Store(false)
+		if wd := c.widgetDetailWin.Swap(nil); wd != nil && !wd.IsDestroyed() {
+			wd.Destroy()
+		}
 		if ww := c.widgetWin.Swap(nil); ww != nil && !ww.IsDestroyed() {
 			ww.Destroy()
 		}

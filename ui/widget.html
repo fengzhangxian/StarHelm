@@ -8,103 +8,252 @@
 </head>
 <body>
 <div class="w-shell" id="widgetShell">
-  <!-- Header: Drag region + View switcher + Lock / Sync / More -->
-  <header class="w-header" id="wHeader">
-    <div class="w-head-left">
-      <button type="button" class="w-view-btn" id="wViewBtn" aria-haspopup="menu" aria-expanded="false">
-        <span id="wViewTitle">今天</span>
-        <svg class="w-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-      </button>
-    </div>
-    <div class="w-head-actions">
-      <button type="button" class="w-icon-btn" id="wLockBtn" title="锁定/解锁位置与大小" aria-label="锁定位置">
-        <svg id="wLockSvg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
-      </button>
-      <button type="button" class="w-icon-btn" id="wSyncBtn" title="刷新任务列表" aria-label="刷新">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
-      </button>
-      <button type="button" class="w-icon-btn" id="wMoreBtn" title="更多设置" aria-label="更多">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
-      </button>
-    </div>
-  </header>
+  <div class="w-body-split" id="wBodySplit">
+    <!-- Primary Pane: List Mode or Monthly Calendar Mode (shown in main widget window) -->
+    <div class="w-primary-pane" id="wPrimaryPane">
+      <header class="w-header" id="wHeader">
+        <div class="w-head-left" id="wHeadLeft">
+          <button type="button" class="w-view-btn" id="wViewBtn" aria-haspopup="menu" aria-expanded="false">
+            <span id="wViewTitle">今天</span>
+            <svg class="w-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
 
-  <!-- View Switcher Popover -->
-  <div class="w-popover w-view-menu" id="wViewMenu" hidden></div>
+          <div class="w-cal-nav" id="wCalNav" hidden>
+            <button type="button" class="w-cal-month-btn" id="wCalMonthBtn" title="快速切换年份与月份" aria-haspopup="dialog" aria-expanded="false">
+              <span id="wCalMonthTitle">2026年12月</span>
+              <svg class="w-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="w-cal-nav-btns">
+              <button type="button" class="w-cal-nav-btn" id="wCalPrevBtn" title="上个月（也可在日历上滚轮上滑）" aria-label="上个月">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+              </button>
+              <button type="button" class="w-cal-today-btn" id="wCalTodayBtn" title="回到今天">今天</button>
+              <button type="button" class="w-cal-nav-btn" id="wCalNextBtn" title="下个月（也可在日历上滚轮下滑）" aria-label="下个月">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
 
-  <!-- More Settings Popover -->
-  <div class="w-popover w-more-menu" id="wMoreMenu" hidden>
-    <div class="w-menu-sec">
-      <div class="w-menu-lbl">窗口层级</div>
-      <div class="w-seg" id="wPinSeg">
-        <button type="button" data-pin="desktop">贴附桌面</button>
-        <button type="button" data-pin="topmost">始终置顶</button>
-        <button type="button" data-pin="normal">普通窗口</button>
+        <div class="w-head-actions">
+          <div class="w-mode-switch" id="wModeSwitch" role="tablist" aria-label="视图模式">
+            <button type="button" class="w-mode-btn active" data-mode="list" title="待办清单视图" aria-label="清单视图">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              <span class="w-mode-lbl">清单</span>
+            </button>
+            <button type="button" class="w-mode-btn" data-mode="calendar" title="滴答风格月历视图" aria-label="月历视图">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+              <span class="w-mode-lbl">日历</span>
+            </button>
+          </div>
+          <button type="button" class="w-icon-btn" id="wLockBtn" title="锁定/解锁位置与大小" aria-label="锁定位置">
+            <svg id="wLockSvg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+          </button>
+          <button type="button" class="w-icon-btn" id="wSyncBtn" title="刷新任务列表" aria-label="刷新">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
+          <button type="button" class="w-icon-btn" id="wMoreBtn" title="更多设置" aria-label="更多">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Clean Orthogonal Status Filter Bar (7 Pills) -->
+      <div class="w-status-bar" id="wStatusBar" role="tablist" aria-label="任务状态筛选"></div>
+
+      <!-- Popovers -->
+      <div class="w-popover w-view-menu" id="wViewMenu" hidden></div>
+      <div class="w-popover w-ym-popover" id="wYmPopover" hidden></div>
+      <div class="w-popover w-more-menu" id="wMoreMenu" hidden>
+        <div class="w-menu-sec">
+          <div class="w-menu-lbl">组件模式</div>
+          <div class="w-seg w-seg-2" id="wModeSeg">
+            <button type="button" data-mode="list">待办清单</button>
+            <button type="button" data-mode="calendar">月历视图</button>
+          </div>
+        </div>
+        <div class="w-menu-sec">
+          <div class="w-menu-lbl">窗口层级</div>
+          <div class="w-seg" id="wPinSeg">
+            <button type="button" data-pin="desktop">贴附桌面</button>
+            <button type="button" data-pin="topmost">始终置顶</button>
+            <button type="button" data-pin="normal">普通窗口</button>
+          </div>
+        </div>
+        <div class="w-menu-sec">
+          <div class="w-menu-row">
+            <span class="w-menu-lbl">不透明度</span>
+            <span class="w-menu-val" id="wOpacityVal">90%</span>
+          </div>
+          <input type="range" class="w-range" id="wOpacityRange" min="55" max="100" step="1" value="90" />
+        </div>
+        <div class="w-menu-div"></div>
+        <button type="button" class="w-menu-item" id="wToggleDoneItem">
+          <span>显示已完成分组</span>
+          <span class="w-menu-check" id="wShowDoneCheck"></span>
+        </button>
+        <button type="button" class="w-menu-item" id="wOpenMainItem">
+          <span>打开星舵主界面</span>
+        </button>
+        <div class="w-menu-div"></div>
+        <button type="button" class="w-menu-item is-danger" id="wCloseWidgetItem">
+          <span>关闭桌面小组件</span>
+        </button>
       </div>
+
+      <!-- Fixed-Height Quick Add Trigger (opens Floating Overlay Modal without shifting list!) -->
+      <section class="w-quick-trigger-wrap">
+        <button type="button" class="w-quick-trigger" id="wQuickTrigger">
+          <span class="w-quick-plus" aria-hidden="true">+</span>
+          <span class="w-quick-trigger-txt">新建任务…</span>
+          <span class="w-quick-kbd">Ctrl+N</span>
+        </button>
+      </section>
+
+      <!-- List View -->
+      <main class="w-list w-view-fade" id="wList" role="list"></main>
+
+      <!-- Monthly Calendar View -->
+      <section class="w-cal-wrap w-view-fade" id="wCalWrap" hidden>
+        <div class="w-cal-weekdays" id="wCalWeekdays">
+          <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+        </div>
+        <div class="w-cal-grid" id="wCalGrid" title="滚轮上下滑动可快速切换月份"></div>
+        <div class="w-cal-agenda">
+          <div class="w-cal-agenda-hd">
+            <div class="w-cal-agenda-title" id="wCalAgendaTitle">今天 (0)</div>
+            <button type="button" class="w-cal-add-day-btn" id="wCalAddDayBtn" title="为选中日期快速创建任务">
+              <span>+ 添加到当日</span>
+            </button>
+          </div>
+          <div class="w-cal-agenda-list" id="wCalAgendaList" role="list"></div>
+        </div>
+      </section>
+
+      <footer class="w-footer" id="wFooter">今天 · 全部 (0)</footer>
     </div>
-    <div class="w-menu-sec">
-      <div class="w-menu-row">
-        <span class="w-menu-lbl">不透明度</span>
-        <span class="w-menu-val" id="wOpacityVal">90%</span>
-      </div>
-      <input type="range" class="w-range" id="wOpacityRange" min="55" max="100" step="1" value="90" />
-    </div>
-    <div class="w-menu-div"></div>
-    <button type="button" class="w-menu-item" id="wToggleDoneItem">
-      <span>显示已完成分组</span>
-      <span class="w-menu-check" id="wShowDoneCheck"></span>
-    </button>
-    <button type="button" class="w-menu-item" id="wOpenMainItem">
-      <span>打开星舵主界面</span>
-    </button>
-    <div class="w-menu-div"></div>
-    <button type="button" class="w-menu-item is-danger" id="wCloseWidgetItem">
-      <span>关闭桌面小组件</span>
-    </button>
+
+    <!-- Independent Companion Task Detail Pane (rendered in dedicated pre-warmed companion window!) -->
+    <aside class="w-detail-pane" id="wDetailPane" hidden aria-label="任务详情">
+      <header class="w-detail-header">
+        <div class="w-detail-badges" id="wDetailBadges"></div>
+        <div class="w-detail-hd-actions">
+          <button type="button" class="w-icon-btn" id="wDetailOpenMain" title="在星舵主窗口定位此任务" aria-label="在主窗口打开">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          </button>
+          <button type="button" class="w-icon-btn" id="wDetailClose" title="关闭详情窗口 (Esc)" aria-label="关闭">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </header>
+      <div class="w-detail-body" id="wDetailBody"></div>
+      <input type="file" id="wDetailAttachInput" multiple hidden />
+      <footer class="w-detail-foot" id="wDetailFoot"></footer>
+    </aside>
   </div>
 
-  <!-- Quick Add Bar (Collapsed TickTick Bar -> Expandable AI Smart Composer) -->
-  <section class="w-quick-wrap" id="wQuickWrap">
-    <div class="w-quick-bar" id="wQuickBar">
-      <span class="w-quick-plus" aria-hidden="true">+</span>
-      <input type="text" class="w-quick-input" id="wQuickTitle" placeholder="添加任务" autocomplete="off" />
-      <button type="button" class="w-ai-spark-btn" id="wAiParseBtn" title="AI 自动补全标题、截止时间、优先级与描述">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
-        <span>AI 补全</span>
-      </button>
-    </div>
-    <div class="w-quick-expand" id="wQuickExpand" hidden>
-      <textarea class="w-quick-desc" id="wQuickDesc" rows="2" placeholder="描述（可选）"></textarea>
-      <div class="w-quick-meta">
-        <div class="w-chip-group" id="wDueChips">
-          <button type="button" class="w-chip active" data-due="today">今天</button>
-          <button type="button" class="w-chip" data-due="tomorrow">明天</button>
-          <button type="button" class="w-chip" data-due="none">无日期</button>
-          <button type="button" class="w-chip active" id="wCustomDueChip" hidden title="点击清除自定义截止时间"></button>
+  <!-- Floating New Task Modal Overlay -->
+  <div class="w-modal-backdrop" id="wCreateBackdrop" hidden>
+    <div class="w-create-modal" id="wCreateModal" role="dialog" aria-modal="true" aria-label="新建任务">
+      <div class="w-modal-hd">
+        <div class="w-modal-hd-left">
+          <span class="w-modal-title">新建任务</span>
+          <div class="w-md-tabs" id="wCreateMdTabs">
+            <button type="button" class="w-md-tab active" data-md-mode="edit">编辑</button>
+            <button type="button" class="w-md-tab" data-md-mode="preview">Markdown 预览</button>
+            <button type="button" class="w-md-tab" data-md-mode="split">分栏</button>
+          </div>
         </div>
-        <div class="w-prio-group" id="wPrioGroup" title="优先级">
-          <button type="button" class="w-prio-dot p0 active" data-prio="0" title="无优先级"></button>
-          <button type="button" class="w-prio-dot p1" data-prio="1" title="低优先级"></button>
-          <button type="button" class="w-prio-dot p3" data-prio="3" title="中优先级"></button>
-          <button type="button" class="w-prio-dot p5" data-prio="5" title="高优先级"></button>
+        <div class="w-modal-hd-right">
+          <button type="button" class="w-ai-spark-btn is-visible" id="wAiParseBtn" title="AI 自动补全标题、截止时间、优先级与描述">
+            <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+            <span>AI 补全</span>
+          </button>
+          <button type="button" class="w-icon-btn" id="wCreateExpandBtn" title="放大/还原编辑窗口" aria-label="放大窗口">
+            <svg id="wCreateExpandSvg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </button>
+          <button type="button" class="w-icon-btn" id="wCreateCloseBtn" title="关闭 (Esc)" aria-label="关闭">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
       </div>
-      <div class="w-quick-status" id="wQuickStatus" hidden></div>
-      <div class="w-quick-foot">
+
+      <div class="w-modal-body" id="wCreateBody">
+        <input type="text" class="w-create-title-input" id="wQuickTitle" placeholder="任务标题（支持输入「明天 15:00」「!!」，可直接 Ctrl+V 粘贴截图/文件）" autocomplete="off" />
+
+        <div class="w-create-editor-area" id="wCreateEditorArea">
+          <div class="w-create-edit-pane" id="wCreateEditPane">
+            <textarea class="w-quick-desc" id="wQuickDesc" spellcheck="false" placeholder="支持 Markdown（标题、列表、代码块、表格、引用），可直接 Ctrl+V 粘贴截图或拖入文件（Ctrl+Enter 快速提交）…"></textarea>
+          </div>
+          <div class="w-create-preview-pane" id="wCreatePreviewPane" hidden></div>
+        </div>
+
+        <div class="w-attach-bar">
+          <button type="button" class="w-attach-pick-btn" id="wAttachPickBtn" title="添加图片或本地文件（也支持 Ctrl+V 粘贴或拖拽）">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+            <span>添加图片/文件</span>
+          </button>
+          <span class="w-attach-hint">支持 Ctrl+V 粘贴截图/文件，或直接拖拽到此处</span>
+          <input type="file" id="wAttachFileInput" multiple hidden />
+        </div>
+        <div class="w-attach-list" id="wCreateAttachList" hidden></div>
+
+        <div class="w-quick-meta-box">
+          <div class="w-quick-field-row">
+            <span class="w-quick-field-lbl">日期</span>
+            <div class="w-chip-group" id="wDueChips">
+              <button type="button" class="w-chip active" data-due="today">今天</button>
+              <button type="button" class="w-chip" data-due="tomorrow">明天</button>
+              <button type="button" class="w-chip" data-due="dayAfter">后天</button>
+              <button type="button" class="w-chip" data-due="none">无日期</button>
+              <button type="button" class="w-chip w-date-trigger" id="wQuickDatePickBtn" title="打开日历选择日期与时间">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                <span>选日期</span>
+              </button>
+              <button type="button" class="w-chip active" id="wCustomDueChip" hidden title="点击清除自定义截止时间"></button>
+            </div>
+          </div>
+          <div class="w-quick-field-row">
+            <span class="w-quick-field-lbl">优先级</span>
+            <div class="w-prio-pills" id="wPrioGroup" title="优先级">
+              <button type="button" class="w-prio-pill p0 active" data-prio="0"><i class="w-pdot"></i><span>无</span></button>
+              <button type="button" class="w-prio-pill p1" data-prio="1"><i class="w-pdot"></i><span>低</span></button>
+              <button type="button" class="w-prio-pill p3" data-prio="3"><i class="w-pdot"></i><span>中</span></button>
+              <button type="button" class="w-prio-pill p5" data-prio="5"><i class="w-pdot"></i><span>高</span></button>
+            </div>
+          </div>
+        </div>
+        <div class="w-quick-status" id="wQuickStatus" hidden></div>
+      </div>
+
+      <div class="w-modal-foot">
         <button type="button" class="w-btn-ghost" id="wQuickCancel">取消</button>
         <div class="w-quick-foot-r">
           <button type="button" class="w-btn-ai" id="wQuickSaveDispatch" title="创建待办并立即派发给默认 AI 工位">添加并派给 AI</button>
-          <button type="button" class="w-btn-primary" id="wQuickSave">添加</button>
+          <button type="button" class="w-btn-primary" id="wQuickSave">添加任务</button>
         </div>
       </div>
     </div>
-  </section>
+  </div>
 
-  <!-- Scrollable Grouped Task List -->
-  <main class="w-list" id="wList" role="list"></main>
+  <!-- Built-in Image Lightbox Preview Overlay -->
+  <div class="w-lightbox" id="wLightbox" hidden>
+    <div class="w-lb-bar">
+      <span class="w-lb-title" id="wLbTitle">图片预览</span>
+      <div class="w-lb-acts">
+        <button type="button" class="w-btn-ghost w-btn-sm" id="wLbOpenSys" hidden>系统打开</button>
+        <button type="button" class="w-icon-btn" id="wLbClose" title="关闭 (Esc)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="w-lb-stage" id="wLbStage">
+      <img class="w-lb-img" id="wLbImg" alt="预览图" />
+    </div>
+  </div>
 
-  <!-- Subtle Centered Footer Count -->
-  <footer class="w-footer" id="wFooter">今天 (0)</footer>
+  <!-- Custom Theme-Matched Date & Time Picker Popover -->
+  <div class="w-popover w-date-popover" id="wDatePopover" hidden></div>
 
   <!-- Right-Click Task Context Menu -->
   <div class="w-popover w-ctx-menu" id="wCtxMenu" hidden></div>

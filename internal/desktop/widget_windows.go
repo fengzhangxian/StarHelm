@@ -21,21 +21,34 @@ var (
 	procSetWinLong = user32Widget.NewProc("SetWindowLongPtrW")
 	procSetWinPos  = user32Widget.NewProc("SetWindowPos")
 	procDwmSetAttr = dwmapiWidget.NewProc("DwmSetWindowAttribute")
+	procDwmExtend  = dwmapiWidget.NewProc("DwmExtendFrameIntoClientArea")
 )
 
+type dwmMargins struct {
+	Left, Right, Top, Bottom int32
+}
+
 const (
-	gwlExStyle            = ^uintptr(19) // -20 (GWL_EXSTYLE)
-	gwlpHwndParent        = ^uintptr(7)  // -8  (GWLP_HWNDPARENT: sets owner on top-level windows)
-	wsExToolWindow        = 0x00000080
-	wsExAppWindow         = 0x00040000
-	hwndBottom            = uintptr(1)
-	swpNoSize             = 0x0001
-	swpNoMove             = 0x0002
-	swpNoZOrder           = 0x0004
-	swpNoActivate         = 0x0010
-	swpFrameChanged       = 0x0020
-	dwmwaWindowCornerPref = 33
-	dwmwcpRound           = 2
+	gwlStyle               = ^uintptr(15) // -16 (GWL_STYLE)
+	gwlExStyle             = ^uintptr(19) // -20 (GWL_EXSTYLE)
+	gwlpHwndParent         = ^uintptr(7)  // -8  (GWLP_HWNDPARENT: sets owner on top-level windows)
+	wsCaption              = 0x00C00000
+	wsSysMenu              = 0x00080000
+	wsExToolWindow         = 0x00000080
+	wsExAppWindow          = 0x00040000
+	hwndBottom             = uintptr(1)
+	swpNoSize              = 0x0001
+	swpNoMove              = 0x0002
+	swpNoZOrder            = 0x0004
+	swpNoActivate          = 0x0010
+	swpFrameChanged        = 0x0020
+	dwmwaNCRenderingPolicy = 2
+	dwmncrpDisabled        = 1
+	dwmwaWindowCornerPref  = 33
+	dwmwaBorderColor       = 34
+	dwmwaCaptionColor      = 35
+	dwmwcpDoNotRound       = 1
+	dwmwaColorNone         = 0xFFFFFFFE
 )
 
 type desktopFindCtx struct {
@@ -101,22 +114,42 @@ func applyWidgetNativeStyle(win *mygo.Window, pinMode string) {
 		return
 	}
 
-	// Hide from taskbar & Alt+Tab switcher via WS_EX_TOOLWINDOW and flush frame change.
+	// Strip WS_CAPTION (WS_BORDER | WS_DLGFRAME) & WS_SYSMENU so Windows never paints
+	// a 1px classic top line on focus/activation, while keeping WS_THICKFRAME for native edge resize.
+	// Also hide from taskbar & Alt+Tab via WS_EX_TOOLWINDOW.
 	if procGetWinLong.Find() == nil && procSetWinLong.Find() == nil {
+		changed := false
+		style, _, _ := procGetWinLong.Call(hwnd, gwlStyle)
+		nextWinStyle := style &^ (wsCaption | wsSysMenu)
+		if nextWinStyle != style {
+			_, _, _ = procSetWinLong.Call(hwnd, gwlStyle, nextWinStyle)
+			changed = true
+		}
 		exStyle, _, _ := procGetWinLong.Call(hwnd, gwlExStyle)
-		nextStyle := (exStyle | wsExToolWindow) &^ wsExAppWindow
-		if nextStyle != exStyle {
-			_, _, _ = procSetWinLong.Call(hwnd, gwlExStyle, nextStyle)
-			if procSetWinPos.Find() == nil {
-				_, _, _ = procSetWinPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
-			}
+		nextExStyle := (exStyle | wsExToolWindow) &^ wsExAppWindow
+		if nextExStyle != exStyle {
+			_, _, _ = procSetWinLong.Call(hwnd, gwlExStyle, nextExStyle)
+			changed = true
+		}
+		if changed && procSetWinPos.Find() == nil {
+			_, _, _ = procSetWinPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 		}
 	}
 
-	// Crisp Windows 11 DWM rounded corners
+	// Disable Windows 11 DWM non-client frame/rounding/border/caption and ensure zero top frame margin
+	// so the transparent WebView2 CSS .w-shell renders crisp borderless rounded corners with zero artifacts.
 	if procDwmSetAttr.Find() == nil {
-		pref := uint32(dwmwcpRound)
-		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaWindowCornerPref, uintptr(unsafe.Pointer(&pref)), unsafe.Sizeof(pref))
+		ncDisabled := uint32(dwmncrpDisabled)
+		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaNCRenderingPolicy, uintptr(unsafe.Pointer(&ncDisabled)), unsafe.Sizeof(ncDisabled))
+		noRound := uint32(dwmwcpDoNotRound)
+		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaWindowCornerPref, uintptr(unsafe.Pointer(&noRound)), unsafe.Sizeof(noRound))
+		borderNone := uint32(dwmwaColorNone)
+		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaBorderColor, uintptr(unsafe.Pointer(&borderNone)), unsafe.Sizeof(borderNone))
+		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaCaptionColor, uintptr(unsafe.Pointer(&borderNone)), unsafe.Sizeof(borderNone))
+	}
+	if procDwmExtend.Find() == nil {
+		zeroMargins := dwmMargins{}
+		_, _, _ = procDwmExtend.Call(hwnd, uintptr(unsafe.Pointer(&zeroMargins)))
 	}
 
 	switch normalizeWidgetPinMode(pinMode) {

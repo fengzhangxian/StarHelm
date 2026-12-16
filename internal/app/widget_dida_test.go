@@ -87,12 +87,14 @@ func TestDida365OptionalPluginAndDesktopWidgetRPCs(t *testing.T) {
 		t.Fatalf("expected enabled=true, got %+v", tm)
 	}
 
-	// Update widget config (pinMode, opacity, locked, view)
+	// Update widget config (pinMode, opacity, locked, view, statusFilter, mode)
 	patchRaw, _ := json.Marshal(map[string]any{
-		"pinMode": "topmost",
-		"opacity": 78,
-		"locked":  true,
-		"view":    "overdue",
+		"pinMode":      "topmost",
+		"opacity":      78,
+		"locked":       true,
+		"view":         "week",
+		"statusFilter": "review",
+		"mode":         "calendar",
 	})
 	if _, err := svc.Call(ctx, "updateDesktopWidgetConfig", patchRaw); err != nil {
 		t.Fatalf("updateDesktopWidgetConfig: %v", err)
@@ -105,8 +107,17 @@ func TestDida365OptionalPluginAndDesktopWidgetRPCs(t *testing.T) {
 	}
 	sm := stateRes.(map[string]any)
 	wCfg := sm["config"].(domain.DesktopWidgetConfig)
-	if !wCfg.Enabled || wCfg.PinMode != "topmost" || wCfg.Opacity != 78 || !wCfg.Locked || wCfg.View != "overdue" {
+	if !wCfg.Enabled || wCfg.PinMode != "topmost" || wCfg.Opacity != 78 || !wCfg.Locked || wCfg.View != "week" || wCfg.StatusFilter != "review" || wCfg.Mode != "calendar" {
 		t.Fatalf("unexpected persisted widget config: %+v", wCfg)
+	}
+	layoutRaw, _ := json.Marshal(map[string]any{"mode": "calendar", "drawerOpen": true, "drawerWidth": 360})
+	layoutRes, err := svc.Call(ctx, "setDesktopWidgetLayout", layoutRaw)
+	if err != nil {
+		t.Fatalf("setDesktopWidgetLayout: %v", err)
+	}
+	lm := layoutRes.(map[string]any)
+	if lm["ok"] != true {
+		t.Fatalf("expected setDesktopWidgetLayout ok=true, got %+v", lm)
 	}
 
 	// Create an overdue local task and postpone it via RPC

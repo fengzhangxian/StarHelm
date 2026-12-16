@@ -351,8 +351,14 @@ func TestTimeRangeTimezoneAndFilterPruning(t *testing.T) {
 	if !ok || lt.Year() != 2026 || lt.Month() != 11 || lt.Day() != 28 || lt.Hour() != 18 || lt.Minute() != 0 {
 		t.Fatalf("unexpected parsed +0800 time: ok=%v t=%v", ok, lt)
 	}
-	if got := formatShortDue("2027-01-18T00:00:00+0800"); got != "01-18" {
-		t.Fatalf("expected 01-18 (not 01-18 08:00), got %q", got)
+	// Cross-year dates preserve YYYY-MM-DD (never falsely shown as overdue MM-DD) and must NOT shift by +8h
+	nextYear := time.Now().Year() + 1
+	if got := formatShortDue(fmt.Sprintf("%d-01-18T00:00:00+0800", nextYear)); got != fmt.Sprintf("%d-01-18", nextYear) {
+		t.Fatalf("expected %d-01-18 (not %d-01-18 08:00), got %q", nextYear, nextYear, got)
+	}
+	curYear := time.Now().Year()
+	if got := formatShortDue(fmt.Sprintf("%d-01-18T00:00:00+0800", curYear)); got != "01-18" {
+		t.Fatalf("expected same-year 01-18 (not 01-18 08:00), got %q", got)
 	}
 
 	// 2. Dida client-side time-window guard: "today" rejects 2027-01-18 while keeping spanning today tasks

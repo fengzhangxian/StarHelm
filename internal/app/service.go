@@ -3653,6 +3653,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Locked             *bool   `json:"locked"`
 			Opacity            *int    `json:"opacity"`
 			View               *string `json:"view"`
+			StatusFilter       *string `json:"statusFilter"`
+			Mode               *string `json:"mode"`
+			DrawerWidth        *int    `json:"drawerWidth"`
 			ShowCompleted      *bool   `json:"showCompleted"`
 			DueReminderEnabled *bool   `json:"dueReminderEnabled"`
 			X                  *int    `json:"x"`
@@ -3680,6 +3683,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			if patch.View != nil {
 				n.View = *patch.View
+			}
+			if patch.StatusFilter != nil {
+				n.StatusFilter = *patch.StatusFilter
+			}
+			if patch.Mode != nil {
+				n.Mode = *patch.Mode
+			}
+			if patch.DrawerWidth != nil && *patch.DrawerWidth > 0 {
+				n.DrawerWidth = *patch.DrawerWidth
 			}
 			if patch.ShowCompleted != nil {
 				n.ShowCompleted = *patch.ShowCompleted
@@ -3734,26 +3746,35 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Title       string            `json:"title"`
 			Status      domain.TaskStatus `json:"st"`
 			Source      domain.SourceKind `json:"source"`
+			SourceLabel string            `json:"srcLbl,omitempty"`
 			DueAt       string            `json:"due,omitempty"`
 			Priority    int               `json:"priority"`
+			Pinned      bool              `json:"pinned,omitempty"`
+			Tags        []string          `json:"tags,omitempty"`
 			UpdatedAt   time.Time         `json:"updatedAt"`
 			CompletedAt *time.Time        `json:"completedAt,omitempty"`
 		}
 		var activeItems []widgetTaskItem
+		var shelvedItems []widgetTaskItem
 		var doneItems []widgetTaskItem
 		for _, t := range lightTasks {
 			switch t.Status {
-			case domain.StatusArchived, domain.StatusCancelled, domain.StatusShelved:
+			case domain.StatusArchived, domain.StatusCancelled:
 				continue
+			case domain.StatusShelved:
+				shelvedItems = append(shelvedItems, widgetTaskItem{
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: t.SourceLabel,
+					DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+				})
 			case domain.StatusDone:
 				doneItems = append(doneItems, widgetTaskItem{
-					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source,
-					DueAt: t.DueAt, Priority: t.Priority, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: t.SourceLabel,
+					DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
 				})
 			default:
 				activeItems = append(activeItems, widgetTaskItem{
-					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source,
-					DueAt: t.DueAt, Priority: t.Priority, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: t.SourceLabel,
+					DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
 				})
 			}
 		}
@@ -3767,11 +3788,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			return ti.After(tj)
 		})
-		if len(doneItems) > 30 {
-			doneItems = doneItems[:30]
+		if len(doneItems) > 50 {
+			doneItems = doneItems[:50]
 		}
-		widgetTasks := make([]widgetTaskItem, 0, len(activeItems)+len(doneItems))
+		widgetTasks := make([]widgetTaskItem, 0, len(activeItems)+len(shelvedItems)+len(doneItems))
 		widgetTasks = append(widgetTasks, activeItems...)
+		widgetTasks = append(widgetTasks, shelvedItems...)
 		widgetTasks = append(widgetTasks, doneItems...)
 		return map[string]any{
 			"config":           wCfg,
@@ -3780,6 +3802,41 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			"defaultStationId": defaultStation,
 			"tasks":            widgetTasks,
 		}, nil
+
+	case "setDesktopWidgetLayout":
+		var p struct {
+			Mode          string `json:"mode"`
+			DrawerOpen    bool   `json:"drawerOpen"`
+			DrawerWidth   int    `json:"drawerWidth"`
+			ModalExpanded bool   `json:"modalExpanded"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		side := "right"
+		appliedW := p.DrawerWidth
+		if s.ctrl != nil {
+			side, appliedW = s.ctrl.SetWidgetLayout(p.Mode, p.DrawerOpen, p.DrawerWidth, p.ModalExpanded)
+		}
+		return map[string]any{"ok": true, "drawerSide": side, "drawerWidth": appliedW}, nil
+
+	case "openDesktopWidgetDetail":
+		var p struct {
+			TaskID      string `json:"taskId"`
+			DrawerWidth int    `json:"drawerWidth"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("taskId 不能为空")
+		}
+		side := "right"
+		if s.ctrl != nil {
+			side = s.ctrl.OpenWidgetDetail(strings.TrimSpace(p.TaskID), p.DrawerWidth)
+		}
+		return map[string]any{"ok": true, "side": side}, nil
+
+	case "closeDesktopWidgetDetail":
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetDetail()
+		}
+		return map[string]any{"ok": true}, nil
 
 	case "focusMainTask":
 		var p struct {
@@ -5364,6 +5421,9 @@ func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) 
 		Locked:        cfg.Locked,
 		Opacity:       cfg.Opacity,
 		View:          cfg.View,
+		StatusFilter:  cfg.StatusFilter,
+		Mode:          cfg.Mode,
+		DrawerWidth:   cfg.DrawerWidth,
 		ShowCompleted: cfg.ShowCompleted,
 		X:             cfg.X,
 		Y:             cfg.Y,

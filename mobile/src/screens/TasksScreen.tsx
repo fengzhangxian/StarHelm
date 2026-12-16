@@ -23,6 +23,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { GlassSurface } from '../components/LiquidGlass';
 import { stripMarkdownPreview } from '../components/MarkdownView';
 import { formatDueBadge, sortTasksByUpdatedDesc } from '../utils/agentSteps';
+import { formatLocalYMD, parseDueMeta } from '../widget/widgetSync';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   ConnectionSnapshot,
@@ -31,7 +32,40 @@ import type {
   PairedHostRecord,
 } from '../types';
 
-type TaskFilter = 'attention' | 'active' | 'inbox' | 'done';
+type TimeScope = 'all' | 'today' | 'tomorrow' | 'week';
+type TaskFilter = 'all' | 'inbox' | 'running' | 'review' | 'shelved' | 'done' | 'other';
+type ViewMode = 'list' | 'calendar';
+
+const WEEKDAYS_CN = ['一', '二', '三', '四', '五', '六', '日'];
+const WEEKDAYS_FULL = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const OTHER_STATUS_SET = new Set(['queued', 'needs_me', 'paused', 'failed']);
+
+function addDaysLocal(d: Date, delta: number): Date {
+  const n = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+  n.setDate(n.getDate() + delta);
+  return n;
+}
+
+function isActiveStatus(status: string): boolean {
+  return status !== 'done' && status !== 'cancelled' && status !== 'shelved' && status !== 'archived';
+}
+
+function matchesTimeScopeMobile(t: MobileTaskSummary, scope: TimeScope, now: Date): boolean {
+  if (scope === 'all') return true;
+  const meta = parseDueMeta(t.dueAt, now);
+  if (!meta) return false;
+  if (scope === 'today') return meta.overdue || meta.isToday;
+  if (scope === 'tomorrow') return meta.isTomorrow;
+  if (scope === 'week') return meta.overdue || meta.inNext7Days;
+  return true;
+}
+
+function matchesStatusMobile(t: MobileTaskSummary, f: TaskFilter): boolean {
+  if (f === 'all') return isActiveStatus(t.status);
+  if (f === 'other') return OTHER_STATUS_SET.has(t.status) || Boolean(t.hasCheckpoint) || Boolean(t.waitingGateStepId);
+  if (f === 'done') return t.status === 'done' || t.status === 'cancelled';
+  return t.status === f;
+}
 
 interface TasksScreenProps {
   theme: ThemePalette;
@@ -43,7 +77,7 @@ interface TasksScreenProps {
   refreshing: boolean;
   syncingSources: boolean;
   onOpenHostSwitcher: () => void;
-  onOpenQuickCreate: () => void;
+  onOpenQuickCreate: (presetDue?: string) => void;
   onRefresh: () => void;
   onSyncSources: () => void;
   onSelectTask: (task: MobileTaskSummary) => void;
@@ -396,7 +430,13 @@ export function TasksScreen({
   onQuickReopenTask,
 }: TasksScreenProps) {
   const { width: screenWidth } = useWindowDimensions();
-  const [filter, setFilter] = useState<TaskFilter>('attention');
+  const [viewMode, setViewMode] = useState<ViewMode>('list');
+  const [timeScope, setTimeScope] = useState<TimeScope>('all');
+  const [filter, setFilter] = useState<TaskFilter>('all');
+  const [calYear, setCalYear] = useState(() => new Date().getFullYear());
+  const [calMonth, setCalMonth] = useState(() => new Date().getMonth());
+  const [calSelectedYmd, setCalSelectedYmd] = useState(() => formatLocalYMD(new Date()));
+  const [ymPickerOpen, setYmPickerOpen] = useState(false);
   const [swipedTaskId, setSwipedTaskId] = useState('');
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -451,25 +491,69 @@ export function TasksScreen({
   }, [conn.state, dotPulse]);
 
   const counts = useMemo(() => {
-    let attention = 0;
-    let active = 0;
-    let inbox = 0;
-    let done = 0;
+    const now = new Date();
+    const ymPrefix = `${calYear}-${String(calMonth + 1).padStart(2, '0')}-`;
+    const c: Record<TaskFilter, number> = {
+      all: 0,
+      inbox: 0,
+      running: 0,
+      review: 0,
+      shelved: 0,
+      done: 0,
+      other: 0,
+    };
     for (const t of tasks) {
-      if (t.status === 'needs_me' || t.status === 'paused' || t.status === 'review' || t.status === 'failed' || t.hasCheckpoint || Boolean(t.waitingGateStepId)) {
-        attention++;
-      } else if (t.status === 'running' || t.status === 'queued') {
-        active++;
-      } else if (t.status === 'inbox' || t.status === 'shelved') {
-        inbox++;
-      } else if (t.status === 'done' || t.status === 'cancelled') {
-        done++;
+      if (viewMode === 'calendar') {
+        const meta = parseDueMeta(t.dueAt, now);
+        if (!meta || !meta.ymd.startsWith(ymPrefix)) continue;
+      } else if (!matchesTimeScopeMobile(t, timeScope, now)) {
+        continue;
+      }
+      if (isActiveStatus(t.status)) c.all++;
+      if (t.status === 'inbox') c.inbox++;
+      else if (t.status === 'running') c.running++;
+      else if (t.status === 'review') c.review++;
+      else if (t.status === 'shelved') c.shelved++;
+      else if (t.status === 'done' || t.status === 'cancelled') c.done++;
+      if (OTHER_STATUS_SET.has(t.status) || Boolean(t.hasCheckpoint) || Boolean(t.waitingGateStepId)) {
+        c.other++;
       }
     }
-    return { attention, active, inbox, done };
-  }, [tasks]);
+    return c;
+  }, [tasks, timeScope, viewMode, calYear, calMonth]);
+
+  const calendarByDate = useMemo(() => {
+    const now = new Date();
+    const map = new Map<string, MobileTaskSummary[]>();
+    for (const t of tasks) {
+      if (!matchesStatusMobile(t, filter)) continue;
+      const meta = parseDueMeta(t.dueAt, now);
+      if (!meta) continue;
+      const list = map.get(meta.ymd);
+      if (list) list.push(t);
+      else map.set(meta.ymd, [t]);
+    }
+    return map;
+  }, [tasks, filter]);
+
+  const calendarCells = useMemo(() => {
+    const first = new Date(calYear, calMonth, 1);
+    const startWd = (first.getDay() + 6) % 7;
+    const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+    const total = startWd + daysInMonth > 35 ? 42 : 35;
+    const gridStart = addDaysLocal(first, -startWd);
+    return Array.from({ length: total }, (_, i) => {
+      const d = addDaysLocal(gridStart, i);
+      return {
+        ymd: formatLocalYMD(d),
+        day: d.getDate(),
+        inMonth: d.getMonth() === calMonth,
+      };
+    });
+  }, [calYear, calMonth]);
 
   const filtered = useMemo(() => {
+    const now = new Date();
     const q = query.trim().toLowerCase();
     const matched = tasks.filter(t => {
       if (q) {
@@ -479,21 +563,15 @@ export function TasksScreen({
           (t.sourceLabel || '').toLowerCase().includes(q)
         );
       }
-      if (filter === 'attention') {
-        if (!(t.status === 'needs_me' || t.status === 'paused' || t.status === 'review' || t.status === 'failed' || t.hasCheckpoint || Boolean(t.waitingGateStepId))) {
-          return false;
-        }
-      } else if (filter === 'active') {
-        if (!(t.status === 'running' || t.status === 'queued')) return false;
-      } else if (filter === 'inbox') {
-        if (t.status !== 'inbox' && t.status !== 'shelved') return false;
-      } else if (filter === 'done') {
-        if (t.status !== 'done' && t.status !== 'cancelled') return false;
+      if (!matchesStatusMobile(t, filter)) return false;
+      if (viewMode === 'calendar') {
+        const meta = parseDueMeta(t.dueAt, now);
+        return Boolean(meta && meta.ymd === calSelectedYmd);
       }
-      return true;
+      return matchesTimeScopeMobile(t, timeScope, now);
     });
     return sortTasksByUpdatedDesc(matched);
-  }, [tasks, filter, query]);
+  }, [tasks, filter, query, timeScope, viewMode, calSelectedYmd]);
 
   // Clear swipedTaskId if live snapshot updates remove the swiped card from the current filtered view
   useEffect(() => {
@@ -873,30 +951,140 @@ export function TasksScreen({
         </View>
       )}
 
-      {/* Unified Segmented Control Filter Track */}
+      {/* Dimension 1: Pure Time Scope + List/Calendar Mode Switch (Desktop-Aligned) */}
+      <View style={styles.dimBarWrap}>
+        {viewMode === 'list' ? (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.timeRow}>
+            {(
+              [
+                ['today', '今天'],
+                ['tomorrow', '明天'],
+                ['week', '最近7天'],
+                ['all', '所有'],
+              ] as Array<[TimeScope, string]>
+            ).map(([k, lbl]) => {
+              const active = timeScope === k;
+              return (
+                <Pressable
+                  key={k}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setTimeScope(k);
+                  }}
+                  style={[
+                    styles.timePill,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.sub,
+                      borderColor: active ? theme.accentBorder : theme.glassBorder,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                    {lbl}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : (
+          <View style={styles.calHeaderLeft}>
+            <Pressable
+              style={styles.calMonthBtn}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setYmPickerOpen(v => !v);
+              }}
+            >
+              <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>
+                {calYear}年{calMonth + 1}月
+              </Text>
+              <Ionicons name={ymPickerOpen ? 'chevron-up' : 'chevron-down'} size={14} color={theme.text2} />
+            </Pressable>
+            <View style={[styles.calNavGroup, { backgroundColor: theme.sub, borderColor: theme.glassBorder }]}>
+              <Pressable
+                style={styles.calNavBtn}
+                onPress={() => {
+                  if (calMonth === 0) {
+                    setCalYear(y => y - 1);
+                    setCalMonth(11);
+                  } else {
+                    setCalMonth(m => m - 1);
+                  }
+                }}
+              >
+                <Ionicons name="chevron-back" size={14} color={theme.text2} />
+              </Pressable>
+              <Pressable
+                style={styles.calTodayBtn}
+                onPress={() => {
+                  const now = new Date();
+                  setCalYear(now.getFullYear());
+                  setCalMonth(now.getMonth());
+                  setCalSelectedYmd(formatLocalYMD(now));
+                }}
+              >
+                <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>今天</Text>
+              </Pressable>
+              <Pressable
+                style={styles.calNavBtn}
+                onPress={() => {
+                  if (calMonth === 11) {
+                    setCalYear(y => y + 1);
+                    setCalMonth(0);
+                  } else {
+                    setCalMonth(m => m + 1);
+                  }
+                }}
+              >
+                <Ionicons name="chevron-forward" size={14} color={theme.text2} />
+              </Pressable>
+            </View>
+          </View>
+        )}
+
+        <View style={[styles.modeToggle, { backgroundColor: theme.sub, borderColor: theme.glassBorder }]}>
+          <Pressable
+            style={[styles.modeBtn, viewMode === 'list' && { backgroundColor: theme.accentSoft }]}
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setViewMode('list');
+              setYmPickerOpen(false);
+            }}
+          >
+            <Ionicons name="list-outline" size={14} color={viewMode === 'list' ? theme.accent : theme.text3} />
+            <Text style={{ color: viewMode === 'list' ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: '600' }}>清单</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.modeBtn, viewMode === 'calendar' && { backgroundColor: theme.accentSoft }]}
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setViewMode('calendar');
+            }}
+          >
+            <Ionicons name="calendar-outline" size={13.5} color={viewMode === 'calendar' ? theme.accent : theme.text3} />
+            <Text style={{ color: viewMode === 'calendar' ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: '600' }}>日历</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Dimension 2: Clean Orthogonal Status Filter Strip (Desktop-Aligned 7 Pills) */}
       <View style={styles.tabsWrap}>
-        <View
-          style={[
-            styles.segTrack,
-            {
-              backgroundColor: theme.sub,
-              borderColor: theme.glassBorder,
-            },
-          ]}
-        >
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.statusPillScroll}>
           {(
             [
-              ['attention', '需处理', counts.attention],
-              ['active', '进行中', counts.active],
+              ['all', '全部', counts.all],
               ['inbox', '待派发', counts.inbox],
+              ['running', '执行中', counts.running],
+              ['review', '待验收', counts.review],
+              ['shelved', '已搁置', counts.shelved],
               ['done', '已完成', counts.done],
+              ['other', '其他', counts.other],
             ] as Array<[TaskFilter, string, number]>
           ).map(([k, lbl, cnt]) => {
             const active = filter === k;
             return (
               <Pressable
                 key={k}
-                style={{ flex: 1 }}
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
                   if (filter === k) {
@@ -906,44 +1094,152 @@ export function TasksScreen({
                     listRef.current?.scrollToOffset({ offset: 0, animated: false });
                   }
                 }}
+                style={[
+                  styles.statusPill,
+                  {
+                    backgroundColor: active ? theme.accentSoft : theme.sub,
+                    borderColor: active ? theme.accentBorder : theme.glassBorder,
+                  },
+                ]}
               >
-                <View
-                  style={[
-                    styles.segItem,
-                    {
-                      backgroundColor: active ? theme.glassBgStrong : 'transparent',
-                      borderColor: active ? theme.accentBorder : 'transparent',
-                    },
-                  ]}
+                <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                  {lbl}
+                </Text>
+                <Text
+                  style={{
+                    color: active ? theme.accent : theme.text3,
+                    fontSize: 11,
+                    fontWeight: '600',
+                    fontVariant: ['tabular-nums'],
+                  }}
                 >
-                  <Text
-                    style={{
-                      color: active ? theme.text1 : theme.text2,
-                      fontSize: 12.5,
-                      fontWeight: active ? '700' : '500',
-                    }}
-                    numberOfLines={1}
-                  >
-                    {lbl}
-                  </Text>
-                  {cnt > 0 && (
-                    <Text
-                      style={{
-                        color: k === 'attention' ? theme.warn : active ? theme.accent : theme.text3,
-                        fontSize: 11,
-                        fontWeight: '700',
-                        fontVariant: ['tabular-nums'],
-                      }}
-                    >
-                      {cnt}
-                    </Text>
-                  )}
-                </View>
+                  {cnt}
+                </Text>
               </Pressable>
             );
           })}
-        </View>
+        </ScrollView>
       </View>
+
+      {/* Monthly Calendar Card (when viewMode === 'calendar') */}
+      {viewMode === 'calendar' && (
+        <View style={styles.calWrap}>
+          {ymPickerOpen && (
+            <GlassSurface theme={theme} strong radius={RADIUS.md} style={styles.ymCard}>
+              <View style={styles.ymYearRow}>
+                <Pressable onPress={() => setCalYear(y => y - 1)} hitSlop={8}>
+                  <Ionicons name="chevron-back" size={16} color={theme.text2} />
+                </Pressable>
+                <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '700' }}>{calYear}年</Text>
+                <Pressable onPress={() => setCalYear(y => y + 1)} hitSlop={8}>
+                  <Ionicons name="chevron-forward" size={16} color={theme.text2} />
+                </Pressable>
+              </View>
+              <View style={styles.ymMonthGrid}>
+                {Array.from({ length: 12 }, (_, m) => {
+                  const active = m === calMonth;
+                  return (
+                    <Pressable
+                      key={m}
+                      style={[
+                        styles.ymMonthCell,
+                        { backgroundColor: active ? theme.accent : theme.sub },
+                      ]}
+                      onPress={() => {
+                        setCalMonth(m);
+                        setYmPickerOpen(false);
+                      }}
+                    >
+                      <Text style={{ color: active ? '#fff' : theme.text1, fontSize: 12.5, fontWeight: active ? '700' : '500' }}>
+                        {m + 1}月
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </GlassSurface>
+          )}
+          <GlassSurface theme={theme} radius={RADIUS.md} style={styles.calCard}>
+            <View style={styles.calWeekRow}>
+              {WEEKDAYS_CN.map(w => (
+                <Text key={w} style={[styles.calWeekTxt, { color: theme.text3 }]}>
+                  {w}
+                </Text>
+              ))}
+            </View>
+            <View style={styles.calGrid}>
+              {calendarCells.map(cell => {
+                const todayStr = formatLocalYMD(new Date());
+                const isToday = cell.ymd === todayStr;
+                const isSel = cell.ymd === calSelectedYmd;
+                const dayTasks = calendarByDate.get(cell.ymd) || [];
+                const topDots = dayTasks.slice(0, 3);
+                return (
+                  <Pressable
+                    key={cell.ymd}
+                    style={[
+                      styles.calCell,
+                      isSel && { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder, borderWidth: 1 },
+                    ]}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setCalSelectedYmd(cell.ymd);
+                    }}
+                  >
+                    <View style={[styles.calNumBadge, isToday && { backgroundColor: theme.accent }]}>
+                      <Text
+                        style={{
+                          color: isToday ? '#fff' : cell.inMonth ? theme.text1 : theme.text3,
+                          opacity: cell.inMonth || isToday ? 1 : 0.38,
+                          fontSize: 12,
+                          fontWeight: isToday || isSel ? '700' : '500',
+                        }}
+                      >
+                        {cell.day}
+                      </Text>
+                    </View>
+                    <View style={styles.calDotsRow}>
+                      {topDots.map(dt => (
+                        <View
+                          key={dt.id}
+                          style={[
+                            styles.calDot,
+                            {
+                              backgroundColor:
+                                Number(dt.priority || 0) >= 5
+                                  ? '#E5534B'
+                                  : Number(dt.priority || 0) >= 3
+                                    ? '#E3A018'
+                                    : theme.accent,
+                            },
+                          ]}
+                        />
+                      ))}
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </GlassSurface>
+          <View style={styles.calAgendaBar}>
+            <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '700' }}>
+              {(() => {
+                const m = calSelectedYmd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+                if (!m) return `${calSelectedYmd} (${filtered.length})`;
+                const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+                const rel = calSelectedYmd === formatLocalYMD(new Date()) ? ' · 今天' : '';
+                return `${Number(m[2])}月${Number(m[3])}日 ${WEEKDAYS_FULL[d.getDay()]}${rel} (${filtered.length})`;
+              })()}
+            </Text>
+            <Pressable
+              style={[styles.calAddBtn, { backgroundColor: theme.accentSoft }]}
+              onPress={() => onOpenQuickCreate(calSelectedYmd)}
+            >
+              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>+ 添加到当日</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
 
       {/* Overdue Group Quick Postpone Strip */}
       {online &&
@@ -975,11 +1271,15 @@ export function TasksScreen({
                   setPostponingBatch(true);
                   try {
                     const grpName =
-                      filter === 'attention'
-                        ? '需处理'
-                        : filter === 'active'
-                          ? '进行中'
-                          : '待派发';
+                      filter === 'all'
+                        ? '全部'
+                        : filter === 'inbox'
+                          ? '待派发'
+                          : filter === 'running'
+                            ? '执行中'
+                            : filter === 'review'
+                              ? '待验收'
+                              : '其他';
                     await onPostponeTasks(overdueFilteredIds, grpName);
                   } finally {
                     setPostponingBatch(false);
@@ -1082,13 +1382,13 @@ export function TasksScreen({
                 <Ionicons name="checkmark-done-outline" size={24} color={theme.text3} />
               </View>
               <Text style={[styles.emptyTitle, { color: theme.text2 }]}>
-                {filter === 'attention'
-                  ? '暂无待处理事项'
-                  : filter === 'active'
-                    ? '当前没有执行中的任务'
-                    : filter === 'inbox'
-                      ? '收件箱已清空'
-                      : '暂无已完成记录'}
+                {viewMode === 'calendar'
+                  ? '当日暂无匹配任务'
+                  : filter === 'done'
+                    ? '暂无已完成记录'
+                    : filter === 'shelved'
+                      ? '暂无已搁置任务'
+                      : '当前筛选下暂无任务'}
               </Text>
             </View>
           </GlassSurface>
@@ -1989,5 +2289,163 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
+  },
+  dimBarWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingBottom: 6,
+    gap: 8,
+  },
+  timeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  timePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  modeToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 2,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 2,
+  },
+  modeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: RADIUS.sm,
+  },
+  statusPillScroll: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingRight: 8,
+  },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  calHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+  },
+  calMonthBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  calNavGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 2,
+  },
+  calNavBtn: {
+    paddingHorizontal: 5,
+    paddingVertical: 3,
+  },
+  calTodayBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+  },
+  calWrap: {
+    paddingHorizontal: 14,
+    paddingBottom: 6,
+    gap: 8,
+  },
+  ymCard: {
+    padding: 10,
+  },
+  ymYearRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+    paddingHorizontal: 4,
+  },
+  ymMonthGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  ymMonthCell: {
+    width: '23%',
+    height: 32,
+    borderRadius: RADIUS.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  calCard: {
+    padding: 8,
+  },
+  calWeekRow: {
+    flexDirection: 'row',
+    marginBottom: 4,
+  },
+  calWeekTxt: {
+    flex: 1,
+    textAlign: 'center',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  calGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+  },
+  calCell: {
+    width: '14.285%',
+    height: 40,
+    borderRadius: RADIUS.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  calNumBadge: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  calDotsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+    height: 5,
+  },
+  calDot: {
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+  },
+  calAgendaBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  calAddBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
   },
 });

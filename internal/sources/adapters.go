@@ -5412,6 +5412,12 @@ func formatShortDue(iso string) string {
 			}
 			return "今日 " + lt.Format("15:04")
 		}
+		if lt.Year() != now.Year() {
+			if lt.Hour() == 0 && lt.Minute() == 0 {
+				return lt.Format("2006-01-02")
+			}
+			return lt.Format("2006-01-02 15:04")
+		}
 		if lt.Hour() == 0 && lt.Minute() == 0 {
 			return lt.Format("01-02")
 		}
