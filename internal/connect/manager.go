@@ -505,7 +505,19 @@ func (m *Manager) StartPairingSession(ctx context.Context) (*domain.ConnectPairi
 	relayURL := cc.RelayURL
 	m.mu.Unlock()
 
-	routes, _, _ := DiscoverLocalRoutes(port, cc.AllowLAN, cc.AllowTailscale)
+	rawRoutes, _, _ := DiscoverLocalRoutes(port, cc.AllowLAN, cc.AllowTailscale)
+	// Keep QR payload compact (best 1 LAN + best 1 Tailscale + Relay) so QR version stays low & easy for phone cameras to scan.
+	routes := make([]connectproto.RouteCandidate, 0, 3)
+	hasLAN, hasTS := false, false
+	for _, rt := range rawRoutes {
+		if rt.Kind == connectproto.RouteLAN && !hasLAN {
+			routes = append(routes, rt)
+			hasLAN = true
+		} else if rt.Kind == connectproto.RouteTailscale && !hasTS {
+			routes = append(routes, rt)
+			hasTS = true
+		}
+	}
 	if cc.AllowRelay && relayURL != "" {
 		ep := relayEndpoint
 		if ep == "" {
@@ -533,7 +545,7 @@ func (m *Manager) StartPairingSession(ctx context.Context) (*domain.ConnectPairi
 	rawJSON, _ := json.Marshal(qrPayload)
 	pairURI := "starhelm://pair?v=1&d=" + connectproto.EncodeB64(rawJSON)
 
-	pngBytes, err := qrcode.Encode(pairURI, qrcode.Low, 512)
+	pngBytes, err := qrcode.Encode(pairURI, qrcode.Low, 640)
 	if err != nil {
 		return nil, fmt.Errorf("生成配对二维码失败: %w", err)
 	}
@@ -802,9 +814,6 @@ func (m *Manager) runSingleTunnelSession(ctx context.Context, relayBaseURL strin
 		m.mu.Unlock()
 	}()
 
-	m.setRelayStatus(true, authRes.RelayBaseURL, "")
-	m.syncStateToRelay(ctx)
-
 	// 4) Run 15s application-level ping/pong heartbeat on control stream (5s timeout, 2 consecutive misses -> tear down)
 	pongCh := make(chan struct{}, 4)
 	go func() {
@@ -820,6 +829,19 @@ func (m *Manager) runSingleTunnelSession(ctx context.Context, relayBaseURL strin
 		}
 		_ = ySess.Close()
 	}()
+
+	// Push initial allowlist & routes and wait for an ordered ping/pong barrier on the same control stream
+	// so Relay is guaranteed to have applied authorizedPubs before we advertise RelayConnected = true.
+	m.syncStateToRelay(ctx)
+	if err := m.sendRelayControl(connectproto.ControlMessage{Type: "ping"}); err == nil {
+		select {
+		case <-pongCh:
+		case <-time.After(3 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	m.setRelayStatus(true, authRes.RelayBaseURL, "")
 
 	go func() {
 		tk := time.NewTicker(15 * time.Second)

@@ -39,6 +39,7 @@ export function PairScannerScreen({
   const [perm, requestPerm] = useCameraPermissions();
   const [pasteMode, setPasteMode] = useState(Platform.OS === 'web' || initialMode === 'paste');
   const [torch, setTorch] = useState(false);
+  const [zoom, setZoom] = useState(0);
   const [rawUri, setRawUri] = useState('');
   const [busy, setBusy] = useState(false);
   const [statusText, setStatusText] = useState('');
@@ -152,7 +153,9 @@ export function PairScannerScreen({
           <CameraView
             style={StyleSheet.absoluteFill}
             facing="back"
-            autofocus="on"
+            // In expo-camera v16, autofocus="off" enables continuous automatic focus ("on" locks focus once at launch!)
+            autofocus="off"
+            zoom={zoom}
             enableTorch={torch}
             barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
             onBarcodeScanned={({ data }) => {
@@ -357,6 +360,23 @@ export function PairScannerScreen({
                     />
                     <Text style={[styles.camToolTxt, { color: torch ? theme.accent : theme.text1 }]}>
                       {torch ? '关闭手电' : '手电筒'}
+                    </Text>
+                  </Pressable>
+                  <View style={[styles.camToolDiv, { backgroundColor: theme.border }]} />
+                  <Pressable
+                    style={[styles.camToolBtn, zoom > 0 && { backgroundColor: theme.accentSoft }]}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setZoom(v => (v > 0 ? 0 : 0.2));
+                    }}
+                  >
+                    <Ionicons
+                      name="search-outline"
+                      size={17}
+                      color={zoom > 0 ? theme.accent : theme.text1}
+                    />
+                    <Text style={[styles.camToolTxt, { color: zoom > 0 ? theme.accent : theme.text1 }]}>
+                      {zoom > 0 ? '1.5×' : '1×'}
                     </Text>
                   </Pressable>
                   <View style={[styles.camToolDiv, { backgroundColor: theme.border }]} />

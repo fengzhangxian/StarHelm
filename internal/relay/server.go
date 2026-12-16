@@ -47,9 +47,16 @@ type hostSession struct {
 	hostName        string
 	routes          []connectproto.RouteCandidate
 	authorizedPubs  map[string]struct{}
+	stateSynced     bool
 	pairCodeHash    string
 	pairExpiresAtMs int64
 	connectedAt     time.Time
+}
+
+func (h *hostSession) isStateSynced() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.stateSynced
 }
 
 func (h *hostSession) snapshotState() (hostName string, routes []connectproto.RouteCandidate) {
@@ -439,6 +446,7 @@ func (s *Server) serveHostControlStream(hs *hostSession, stream net.Conn) {
 				}
 			}
 			hs.authorizedPubs = nextAuth
+			hs.stateSynced = true
 			hs.pairCodeHash = strings.TrimSpace(st.PairCodeHash)
 			hs.pairExpiresAtMs = st.PairExpiresAtMs
 			hs.mu.Unlock()
@@ -494,6 +502,19 @@ func (s *Server) handleHostRoutes(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if !hs.isStateSynced() {
+		// Validate edge signature format first; for valid signed phones arriving before initial sync_state,
+		// return 503 (never 403) so phones never mistake a host-restart race for revocation.
+		if _, err := s.verifyEdgeAuthHeaders(r, hostID, nil); err != nil {
+			s.writeAuthError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "desktop host syncing state",
+			"code":  "host_syncing",
+		})
+		return
+	}
 
 	if _, err := s.verifyEdgeAuthHeaders(r, hostID, hs); err != nil {
 		s.writeAuthError(w, err)
@@ -539,6 +560,14 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "desktop host offline",
 			"code":  "host_offline",
+		})
+		return
+	}
+
+	if !hs.isStateSynced() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "desktop host syncing state",
+			"code":  "host_syncing",
 		})
 		return
 	}

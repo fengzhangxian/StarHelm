@@ -106,7 +106,7 @@ export async function pairWithDesktopQR(params: {
   const candidates = [...(qr.routes || [])].sort(
     (a, b) => (a.priority ?? 9) - (b.priority ?? 9),
   );
-  if (candidates.length === 0 && qr.relayUrl) {
+  if (!candidates.some(c => c.kind === 'relay') && qr.relayUrl) {
     candidates.push({
       kind: 'relay',
       baseUrl: `${qr.relayUrl.replace(/\/+$/, '')}/h/${qr.hostId}`,
@@ -366,7 +366,8 @@ export class ConnectClient {
           continue;
         }
         if (res.status === 403) {
-          this.onRevoked?.();
+          // Never wipe local pairing on a Relay edge 403 alone (e.g. desktop restart sync_state race or transient edge error);
+          // only authoritative Desktop handshake (`device_revoked`) or E2EE WS `revoked` event may revoke pairing.
           return [];
         }
         if (res.ok && data.online && Array.isArray(data.routes)) {

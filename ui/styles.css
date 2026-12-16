@@ -10253,12 +10253,12 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 .conn-hint-muted { font-size: 12px; color: var(--text-3); line-height: 1.55; }
 .conn-qr-stage { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; padding-top: 4px; }
 .conn-qr-frame {
-  padding: 16px; border-radius: 16px; background: #ffffff;
+  padding: 20px; border-radius: 16px; background: #ffffff;
   border: 1px solid var(--line); display: inline-flex; flex-shrink: 0;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
 }
 .conn-qr-img {
-  display: block; image-rendering: pixelated; image-rendering: crisp-edges;
+  display: block; width: 280px; height: 280px;
 }
 .conn-qr-meta { display: flex; flex-direction: column; gap: 8px; min-width: 200px; flex: 1; }
 .conn-qr-status { font-size: 13px; font-weight: 600; color: var(--accent-text, var(--accent)); font-variant-numeric: tabular-nums; }

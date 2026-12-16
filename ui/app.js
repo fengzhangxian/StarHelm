@@ -252,6 +252,14 @@
   function saveUiPref(key, val) {
     try { localStorage.setItem(key, typeof val === 'boolean' ? (val ? '1' : '0') : String(val)); } catch (_) {}
   }
+  function loadUiPref(key, fallback = '') {
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? fallback : v;
+    } catch (_) {
+      return fallback;
+    }
+  }
   function closeFloatingPopovers() {
     try { closeShSelect(); } catch {}
     try { closeInlinePop(); } catch {}

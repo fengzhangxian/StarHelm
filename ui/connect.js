@@ -180,7 +180,7 @@
         ` : (pairingValid ? `
           <div class="conn-qr-stage">
             <div class="conn-qr-frame">
-              <img src="${esc(S.pairing.qrDataUrl)}" alt="StarHelm 配对二维码" width="248" height="248" class="conn-qr-img" />
+              <img src="${esc(S.pairing.qrDataUrl)}" alt="StarHelm 配对二维码" width="280" height="280" class="conn-qr-img" />
             </div>
             <div class="conn-qr-meta">
               <div class="conn-qr-status" id="connPairCountdown">有效期 ${esc(fmtRemaining(S.pairing.expiresAt))}</div>
