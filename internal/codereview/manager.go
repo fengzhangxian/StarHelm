@@ -145,7 +145,15 @@ func (m *Manager) triggerWake() {
 
 func (m *Manager) emitChanged(payload any) {
 	if m.emitFn != nil {
-		m.emitFn("codereview:changed", payload)
+		itemID := ""
+		if s, ok := payload.(string); ok {
+			itemID = strings.TrimSpace(s)
+		}
+		evPayload := map[string]any{
+			"itemId": itemID,
+			"stats":  m.SummaryStats(context.Background()),
+		}
+		m.emitFn("codereview:changed", evPayload)
 		m.emitFn("state:changed", nil)
 	}
 }

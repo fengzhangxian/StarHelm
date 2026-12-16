@@ -9927,7 +9927,7 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 [data-mode="light"] .cr-card-stage { color: #2563eb; }
-.cr-list-toggle-btn { display: none; }
+.cr-center-top .cr-list-toggle-btn { display: none; }
 .cr-drawer-backdrop { display: none; }
 
 /* Shared lightweight badges & chips */
@@ -10610,7 +10610,7 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   .cr-mode-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 860px) {
-  .cr-list-toggle-btn { display: inline-flex; }
+  .cr-center-top .cr-list-toggle-btn { display: inline-flex; }
   .cr-pane-toggle[data-cr-toggle-list-collapse] { display: none; }
   .cr-workspace, .cr-workspace.is-list-collapsed { grid-template-columns: minmax(0, 1fr); position: relative; }
   .cr-list-col, .cr-workspace.is-list-collapsed .cr-list-col {

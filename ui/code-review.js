@@ -452,6 +452,12 @@
     }
   }
 
+  function applyStats(stats) {
+    if (!stats || typeof stats !== 'object') return;
+    S.stats = stats;
+    C()?.updateCodeReviewStats?.(stats);
+  }
+
   async function loadReviews(force = false) {
     const core = C();
     if (!core?.callBackend) return;
@@ -460,7 +466,7 @@
     try {
       const res = await core.callBackend('listCodeReviews', {});
       S.items = mergeItemsPreservingDrafts(res?.items);
-      S.stats = res?.stats || S.stats;
+      applyStats(res?.stats);
       S.loaded = true;
       if (!S.selectedId && S.items.length) {
         S.selectedId = S.items[0].id;
@@ -483,7 +489,7 @@
     try {
       const res = await core.callBackend('syncCodeReviews', {});
       S.items = mergeItemsPreservingDrafts(res?.items || S.items);
-      S.stats = res?.stats || S.stats;
+      applyStats(res?.stats);
       S.loaded = true;
       if (!S.selectedId && S.items.length) S.selectedId = S.items[0].id;
       core.toast?.('已完成云效待评审 MR 同步');
@@ -505,7 +511,7 @@
     try {
       const res = await core.callBackend('triggerCodeReview', { input: raw });
       if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-      if (res?.stats) S.stats = res.stats;
+      applyStats(res?.stats);
       if (res?.item?.id) S.selectedId = res.item.id;
       S.triggerOpen = false;
       S.triggerInput = '';
@@ -554,7 +560,7 @@
     try {
       const res = await core.callBackend('stopCodeReview', { id });
       if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-      if (res?.stats) S.stats = res.stats;
+      applyStats(res?.stats);
       core.toast?.('已停止本次评审');
     } catch (err) {
       core.toast?.('停止评审失败：' + (err?.message || err), 'warn');
@@ -636,7 +642,7 @@
       try {
         const res = await C().callBackend('dismissCodeReview', { id: item.id });
         if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-        if (res?.stats) S.stats = res.stats;
+        applyStats(res?.stats);
         C()?.toast?.('已忽略该 MR');
         rerenderIfActive(true);
       } catch (err) { C()?.toast?.('操作失败：' + (err?.message || err), 'warn'); updateDetailDOM(); }
@@ -644,7 +650,7 @@
       try {
         const res = await C().callBackend('deleteCodeReview', { id: item.id });
         if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-        if (res?.stats) S.stats = res.stats;
+        applyStats(res?.stats);
         C()?.toast?.('已删除评审记录');
         rerenderIfActive(true);
       } catch (err) { C()?.toast?.('删除失败：' + (err?.message || err), 'warn'); updateDetailDOM(); }
@@ -671,7 +677,7 @@
         asDraft: Boolean(asDraft),
       });
       if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-      if (res?.stats) S.stats = res.stats;
+      applyStats(res?.stats);
       delete S.summaryEditing[item.id];
       const msg = asDraft
         ? '已保存草稿评论到云效'
@@ -2438,7 +2444,7 @@
         try {
           const res = await C().callBackend('rerunCodeReview', { id, extraInstruction: hint.trim() });
           if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
-          if (res?.stats) S.stats = res.stats;
+          applyStats(res?.stats);
           C()?.toast?.('已重新加入评审队列');
           rerenderIfActive(true);
         } catch (err) {
@@ -2691,7 +2697,10 @@
     onActivate() {
       loadReviews(!S.loaded);
     },
-    onBackendEvent() {
+    onBackendEvent(payload) {
+      if (payload && typeof payload === 'object' && payload.stats) {
+        applyStats(payload.stats);
+      }
       if (!isPanelActive() && !S.loaded) return;
       clearTimeout(S.eventDebounceTimer);
       S.eventDebounceTimer = setTimeout(() => {

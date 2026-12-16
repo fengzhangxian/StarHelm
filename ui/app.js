@@ -30644,6 +30644,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (event === 'codereview:changed') {
+      if (payload && typeof payload === 'object' && payload.stats) {
+        updateCodeReviewStats(payload.stats);
+      }
       window.StarHelmCodeReview?.onBackendEvent?.(payload);
       return;
     }
@@ -36146,10 +36149,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
   }
 
+  function updateCodeReviewStats(stats) {
+    if (!stats || typeof stats !== 'object') return;
+    if (ui.snap) {
+      ui.snap.codeReviewStats = stats;
+    }
+    renderNavRail();
+  }
+
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
-    callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, toast, handleTasksCompleted,
+    callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, refreshSnapshot, updateCodeReviewStats, toast, handleTasksCompleted,
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
