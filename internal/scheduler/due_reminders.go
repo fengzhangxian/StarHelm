@@ -3,36 +3,50 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"starhelm/internal/domain"
 )
 
-// ParseTaskDueTime parses StarHelm's common due-date formats into local time.
-// Returns (parsedTime, hasExplicitClock, ok). Date-only strings default to 09:00 local time for reminders
-// and end-of-day (23:59) when computing overdue status.
+var (
+	dueTimeOnlyRe = regexp.MustCompile(`(?i)(今天|今日|明天|明日)?\s*(\d{1,2}):(\d{2})`)
+	dueDateYMDRe  = regexp.MustCompile(`\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?\b`)
+)
+
+// ParseTaskDueTime parses StarHelm's common due-date formats into the reference location.
+// Returns (parsedTime, hasExplicitClock, ok).
 func ParseTaskDueTime(raw string, loc *time.Location) (time.Time, bool, bool) {
-	if loc == nil {
-		loc = time.Local
-	}
+	return ParseTaskDueTimeAt(raw, time.Now().In(safeLoc(loc)))
+}
+
+// ParseTaskDueTimeAt parses a due string deterministically relative to refNow (preserving refNow.Location()).
+func ParseTaskDueTimeAt(raw string, refNow time.Time) (time.Time, bool, bool) {
+	loc := safeLoc(refNow.Location())
+	ref := refNow.In(loc)
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return time.Time{}, false, false
 	}
-	// Strip Chinese/display suffixes if present
 	for _, layout := range []string{
+		time.RFC3339Nano,
 		time.RFC3339,
-		"2006-01-02T15:04:05-0700",
 		"2006-01-02T15:04:05.000-0700",
+		"2006-01-02T15:04:05-0700",
 		"2006-01-02T15:04:05Z07:00",
 		"2006-01-02 15:04:05",
+		"2006/01/02 15:04:05",
 		"2006-01-02 15:04",
 		"2006-01-02T15:04",
 		"2006/01/02 15:04",
 	} {
 		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
-			return t.In(loc), true, true
+			lt := t.In(loc)
+			// Treat 00:00 and 23:59 sentinel times as date-only so date-only tasks don't trigger midnight/23:59 alarms.
+			hasClock := !((lt.Hour() == 0 && lt.Minute() == 0 && lt.Second() == 0) || (lt.Hour() == 23 && lt.Minute() == 59))
+			return lt, hasClock, true
 		}
 	}
 	for _, layout := range []string{
@@ -43,15 +57,84 @@ func ParseTaskDueTime(raw string, loc *time.Location) (time.Time, bool, bool) {
 			return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 0, 0, loc), false, true
 		}
 	}
-	// Support short "MM-DD HH:MM" or "MM-DD" in current year
-	now := time.Now().In(loc)
+	// Support short "MM-DD HH:MM" or "MM-DD" with +-180-day year rollover inference
 	if t, err := time.ParseInLocation("01-02 15:04", s, loc); err == nil {
-		return time.Date(now.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, loc), true, true
+		yr := inferYearNear(ref, t.Month(), t.Day())
+		lt := time.Date(yr, t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, loc)
+		hasClock := !((lt.Hour() == 0 && lt.Minute() == 0) || (lt.Hour() == 23 && lt.Minute() == 59))
+		return lt, hasClock, true
 	}
 	if t, err := time.ParseInLocation("01-02", s, loc); err == nil {
-		return time.Date(now.Year(), t.Month(), t.Day(), 23, 59, 0, 0, loc), false, true
+		yr := inferYearNear(ref, t.Month(), t.Day())
+		return time.Date(yr, t.Month(), t.Day(), 23, 59, 0, 0, loc), false, true
 	}
 	return time.Time{}, false, false
+}
+
+func safeLoc(loc *time.Location) *time.Location {
+	if loc == nil {
+		return time.Local
+	}
+	return loc
+}
+
+func inferYearNear(ref time.Time, m time.Month, d int) int {
+	yr := ref.Year()
+	cand := time.Date(yr, m, d, 12, 0, 0, 0, ref.Location())
+	diff := cand.Sub(ref)
+	if diff > 180*24*time.Hour {
+		return yr - 1
+	}
+	if diff < -180*24*time.Hour {
+		return yr + 1
+	}
+	return yr
+}
+
+// extractHeuristicDue extracts an explicit deadline string ("YYYY-MM-DD" or "YYYY-MM-DD HH:MM") from raw Chinese/ISO quick-capture notes.
+func extractHeuristicDue(raw string, ref time.Time) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	loc := safeLoc(ref.Location())
+	now := ref.In(loc)
+	if m := dueDateYMDRe.FindStringSubmatch(s); len(m) >= 4 {
+		y, _ := strconv.Atoi(m[1])
+		mo, _ := strconv.Atoi(m[2])
+		d, _ := strconv.Atoi(m[3])
+		if mo >= 1 && mo <= 12 && d >= 1 && d <= 31 {
+			if m[4] != "" && m[5] != "" {
+				hh, _ := strconv.Atoi(m[4])
+				mm, _ := strconv.Atoi(m[5])
+				if hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 {
+					return fmt.Sprintf("%04d-%02d-%02d %02d:%02d", y, mo, d, hh, mm)
+				}
+			}
+			return fmt.Sprintf("%04d-%02d-%02d", y, mo, d)
+		}
+	}
+	if m := dueTimeOnlyRe.FindStringSubmatch(s); len(m) >= 4 {
+		hh, _ := strconv.Atoi(m[2])
+		mm, _ := strconv.Atoi(m[3])
+		if hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 {
+			base := now
+			if strings.Contains(m[1], "明") || (m[1] == "" && (strings.Contains(s, "明天") || strings.Contains(s, "明日"))) {
+				base = now.AddDate(0, 0, 1)
+			}
+			return fmt.Sprintf("%s %02d:%02d", base.Format("2006-01-02"), hh, mm)
+		}
+	}
+	if strings.Contains(s, "明天") || strings.Contains(s, "明日") {
+		return now.AddDate(0, 0, 1).Format("2006-01-02")
+	}
+	if strings.Contains(s, "后天") {
+		return now.AddDate(0, 0, 2).Format("2006-01-02")
+	}
+	if strings.Contains(s, "今天") || strings.Contains(s, "今日") {
+		return now.Format("2006-01-02")
+	}
+	return ""
 }
 
 // isTaskOverdueAt reports whether an active task's due time is strictly before now.
@@ -60,7 +143,7 @@ func isTaskOverdueAt(t domain.Task, now time.Time) bool {
 	case domain.StatusDone, domain.StatusCancelled, domain.StatusArchived, domain.StatusShelved:
 		return false
 	}
-	dueAt, hasClock, ok := ParseTaskDueTime(t.DueAt, now.Location())
+	dueAt, hasClock, ok := ParseTaskDueTimeAt(t.DueAt, now)
 	if !ok {
 		return false
 	}
@@ -99,9 +182,9 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 	if err != nil {
 		return 0
 	}
-	localNow := now.In(time.Local)
+	loc := safeLoc(now.Location())
+	localNow := now.In(loc)
 	inDnd := IsInDND(cfg, localNow)
-	fired := 0
 
 	// Prune old notification keys (>48h) so memory stays bounded.
 	s.mu.Lock()
@@ -113,21 +196,31 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 			delete(s.notifiedDueReminders, k)
 		}
 	}
+	startedAt := s.startedAt
 	s.mu.Unlock()
 
+	type dueHit struct {
+		task    domain.Task
+		dueText string
+	}
+	var hits []dueHit
 	for _, t := range tasks {
 		switch t.Status {
 		case domain.StatusDone, domain.StatusCancelled, domain.StatusArchived, domain.StatusShelved:
 			continue
 		}
-		dueAt, hasClock, ok := ParseTaskDueTime(t.DueAt, localNow.Location())
+		dueAt, hasClock, ok := ParseTaskDueTimeAt(t.DueAt, localNow)
 		if !ok {
 			continue
 		}
 		// For date-only tasks without explicit time, trigger a gentle morning reminder at 09:00 on the due day.
 		triggerAt := dueAt
 		if !hasClock {
-			triggerAt = time.Date(dueAt.Year(), dueAt.Month(), dueAt.Day(), 9, 0, 0, 0, localNow.Location())
+			triggerAt = time.Date(dueAt.Year(), dueAt.Month(), dueAt.Day(), 9, 0, 0, 0, loc)
+		}
+		// Avoid re-firing reminders that already passed before StarHelm started up (allow 2m grace for live startup).
+		if !startedAt.IsZero() && triggerAt.Before(startedAt.Add(-2*time.Minute)) && localNow.After(startedAt) {
+			continue
 		}
 		delta := localNow.Sub(triggerAt)
 		if delta < -1*time.Minute || delta > 10*time.Minute {
@@ -143,71 +236,67 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		if already {
 			continue
 		}
-
-		dueText := triggerAt.Format("15:04")
-		body := fmt.Sprintf("%s（截止 %s）", t.Title, dueText)
-		if s.notifier != nil {
-			s.notifier.Notify("星舵 · 待办到期提醒", body, inDnd)
-			if !inDnd && cfg.SoundEnabled {
-				preset := strings.TrimSpace(cfg.SoundAttention)
-				if preset == "" {
-					preset = "alert"
-				}
-				s.notifier.PlaySound(preset, cfg.SoundVolume)
-			}
-		}
-		s.emit("task:due-reminder", map[string]any{
-			"taskId":   t.ID,
-			"title":    t.Title,
-			"due":      t.DueAt,
-			"priority": t.Priority,
-		})
-		fired++
+		hits = append(hits, dueHit{task: t, dueText: triggerAt.Format("15:04")})
 	}
-	return fired
+	if len(hits) == 0 {
+		return 0
+	}
+
+	// Aggregate simultaneous due reminders into one clean desktop toast + single sound (zero DND violation, zero double-beep).
+	if s.notifier != nil && !inDnd {
+		var body string
+		if len(hits) == 1 {
+			body = fmt.Sprintf("%s（截止 %s）", hits[0].task.Title, hits[0].dueText)
+		} else {
+			body = fmt.Sprintf("%s 等 %d 项待办已到期", hits[0].task.Title, len(hits))
+		}
+		preset := strings.TrimSpace(cfg.SoundAttention)
+		if preset == "" {
+			preset = "alert"
+		}
+		wantSound := cfg.SoundEnabled && cfg.SoundVolume > 0 && preset != "none"
+		useSystemChime := wantSound && preset == "system"
+		// Pass silent=true when StarHelm plays its own custom synth preset so Windows doesn't double-beep.
+		s.notifier.Notify("星舵 · 待办到期提醒", body, !useSystemChime)
+		if wantSound && !useSystemChime {
+			s.notifier.PlaySound(preset, cfg.SoundVolume)
+		}
+	}
+	for _, h := range hits {
+		s.emit("task:due-reminder", map[string]any{
+			"taskId":   h.task.ID,
+			"title":    h.task.Title,
+			"due":      h.task.DueAt,
+			"priority": h.task.Priority,
+		})
+	}
+	return len(hits)
 }
 
-// PostponeOverdueTasks shifts all active overdue tasks to today's target deadline (23:59) in one click,
-// matching TickTick's iconic "顺延" interaction across Desktop Widget & Mobile.
+// PostponeOverdueTasks shifts all active overdue tasks to today (or tomorrow if already >=23:55) in one click,
+// delegating to the battle-tested PostponeTasks for Dida StartAt alignment, Yunxiao guards, and bounded remote sync.
 func (s *Scheduler) PostponeOverdueTasks(ctx context.Context) (int, error) {
 	now := time.Now().In(time.Local)
-	todayDate := now.Format("2006-01-02")
 	tasks, err := s.store.ListTasksLight(ctx)
 	if err != nil {
 		return 0, err
 	}
-	cfg, _ := s.store.LoadSettings(ctx)
-	postponed := 0
+	var overdueIDs []string
 	for _, t := range tasks {
-		if !isTaskOverdueAt(t, now) {
-			continue
-		}
-		origDue, hasClock, ok := ParseTaskDueTime(t.DueAt, now.Location())
-		newDue := todayDate + " 23:59"
-		if ok && hasClock {
-			cand := time.Date(now.Year(), now.Month(), now.Day(), origDue.Hour(), origDue.Minute(), 0, 0, now.Location())
-			if cand.After(now.Add(15 * time.Minute)) {
-				newDue = cand.Format("2006-01-02 15:04")
-			}
-		}
-		updated, uErr := s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-			cur.DueAt = newDue
-			return true, nil
-		})
-		if uErr == nil && updated != nil {
-			postponed++
-			if s.syncer != nil {
-				taskCopy := *updated
-				go func() {
-					rCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-					defer cancel()
-					_ = s.syncer.UpdateRemoteTask(rCtx, cfg, taskCopy)
-				}()
-			}
+		if isTaskOverdueAt(t, now) {
+			overdueIDs = append(overdueIDs, t.ID)
 		}
 	}
-	if postponed > 0 {
-		s.emit("state:changed", nil)
+	if len(overdueIDs) == 0 {
+		return 0, nil
 	}
-	return postponed, nil
+	targetDay := now.Format("2006-01-02")
+	if now.Hour() == 23 && now.Minute() >= 55 {
+		targetDay = now.AddDate(0, 0, 1).Format("2006-01-02")
+	}
+	updated, _, err := s.PostponeTasks(ctx, overdueIDs, targetDay, nil)
+	if err != nil {
+		return 0, err
+	}
+	return len(updated), nil
 }

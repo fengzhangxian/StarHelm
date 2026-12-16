@@ -682,7 +682,7 @@
           setTimeout(() => $('#smQualityRadar')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
         }
       },
-      { kind: 'cmd', badge: '同步', lbl: '立即同步滴答清单与来源任务', kw: 'sync 同步 滴答 云效', run: () => $('#btnSyncNow')?.click() },
+      { kind: 'cmd', badge: '同步', lbl: '立即同步已接入的外部来源任务', kw: 'sync 同步 外部 来源 云效 滴答', run: () => $('#btnSyncNow')?.click() },
       {
         kind: 'cmd', badge: '探测', lbl: `重新探测 ${stCount} 个${core?.tLbl?.('stationNoun') || '智能体工位'}`, kw: 'probe 探测 工位',
         run: () => runGuarded('refreshProbes', null, async () => {
@@ -10815,6 +10815,7 @@
             </div>
           </div>
         </div>
+        ${featMap.dida365 ? `
         <div class="ob-sub-box">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <div class="ob-src-info">
@@ -10832,7 +10833,7 @@
               <button type="button" class="btn" id="btnDidaCancelAuth" style="height:24px;font-size:11px">取消</button>
               <span style="font-size:11px;color:${didaOAuthOpenErr ? 'var(--warn)' : 'var(--text-3)'}">${didaOAuthOpenErr ? esc(didaOAuthOpenErr) : (didaOAuthURL ? '浏览器未弹出时可复制链接手动打开授权' : '正在连接滴答清单授权服务...')}</span>
             </div>` : ''}
-        </div>
+        </div>` : ''}
         ${featMap.yunxiaoSource ? `
         <div class="ob-sub-box">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">

@@ -1,6 +1,6 @@
 // Expo Config Plugin: injects StarHelm's native Android Home Screen Widget (TickTick-inspired dark frosted checklist)
-// with scrollable RemoteViews ListView, priority-colored square checkboxes, offline completion queue,
-// view switcher (Today / Review / All), and deep-link quick-add (starhelm://quick-add).
+// with scrollable RemoteViews ListView, priority-colored square checkboxes, thread-safe offline completion queue,
+// Android 14/15 BAL-compliant action trampolines, view switcher (Today / Review / All), and deep-link quick-add.
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -68,7 +68,7 @@ const WIDGET_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
 
         <TextView
             android:id="@+id/widget_btn_add"
-            android:layout_width="34dp"
+            android:layout_width="36dp"
             android:layout_height="34dp"
             android:gravity="center"
             android:text="+"
@@ -77,7 +77,7 @@ const WIDGET_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
 
         <TextView
             android:id="@+id/widget_btn_refresh"
-            android:layout_width="30dp"
+            android:layout_width="32dp"
             android:layout_height="34dp"
             android:gravity="center"
             android:text="⋮"
@@ -115,14 +115,18 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
     android:layout_height="44dp"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="2dp"
+    android:paddingStart="0dp"
     android:paddingEnd="2dp">
 
     <ImageView
         android:id="@+id/widget_item_cb"
-        android:layout_width="28dp"
-        android:layout_height="28dp"
-        android:padding="5dp"
+        android:layout_width="38dp"
+        android:layout_height="44dp"
+        android:paddingStart="4dp"
+        android:paddingEnd="10dp"
+        android:paddingTop="13dp"
+        android:paddingBottom="13dp"
+        android:scaleType="centerInside"
         android:src="@drawable/widget_cb_p0"
         android:contentDescription="完成待办" />
 
@@ -131,7 +135,6 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
-        android:layout_marginStart="6dp"
         android:layout_marginEnd="8dp"
         android:ellipsize="end"
         android:maxLines="1"
@@ -160,23 +163,69 @@ object StarHelmWidgetStore {
     private const val KEY_PENDING = "pending_actions_json"
     private const val KEY_VIEW = "current_view"
 
+    private fun pendingCompletedIdsLocked(context: Context): Set<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING, "[]") ?: "[]"
+        val out = HashSet<String>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("action") == "complete") {
+                    val tid = obj.optString("taskId")
+                    if (tid.isNotBlank()) out.add(tid)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    @Synchronized
     fun saveTasksJson(context: Context, json: String) {
+        val pendingDone = pendingCompletedIdsLocked(context)
+        val finalJson = if (pendingDone.isEmpty()) {
+            json
+        } else {
+            try {
+                val arr = JSONArray(json)
+                val next = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (pendingDone.contains(obj.optString("id"))) {
+                        obj.put("status", "done")
+                    }
+                    next.put(obj)
+                }
+                next.toString()
+            } catch (_: Exception) {
+                json
+            }
+        }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_TASKS, json)
+            .putString(KEY_TASKS, finalJson)
             .apply()
     }
 
+    @Synchronized
     fun loadTasksJson(context: Context): String {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_TASKS, "[]") ?: "[]"
     }
 
+    @Synchronized
+    fun getPendingCompletedIds(context: Context): Set<String> {
+        return pendingCompletedIdsLocked(context)
+    }
+
+    @Synchronized
     fun getCurrentView(context: Context): String {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_VIEW, "today") ?: "today"
     }
 
+    @Synchronized
     fun cycleView(context: Context): String {
         val next = when (getCurrentView(context)) {
             "today" -> "review"
@@ -198,6 +247,7 @@ object StarHelmWidgetStore {
         }
     }
 
+    @Synchronized
     fun markTaskCompletedOffline(context: Context, taskId: String) {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -237,11 +287,37 @@ object StarHelmWidgetStore {
         }
     }
 
+    @Synchronized
     fun getPendingActionsJson(context: Context): String {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_PENDING, "[]") ?: "[]"
     }
 
+    @Synchronized
+    fun removePendingActions(context: Context, taskIdsJson: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        try {
+            val toRemove = HashSet<String>()
+            val rmArr = JSONArray(taskIdsJson)
+            for (i in 0 until rmArr.length()) {
+                val s = rmArr.optString(i)
+                if (s.isNotBlank()) toRemove.add(s)
+            }
+            if (toRemove.isEmpty()) return
+            val curArr = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+            val kept = JSONArray()
+            for (i in 0 until curArr.length()) {
+                val obj = curArr.optJSONObject(i) ?: continue
+                if (!toRemove.contains(obj.optString("taskId"))) {
+                    kept.put(obj)
+                }
+            }
+            prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
     fun clearPendingActions(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -251,8 +327,43 @@ object StarHelmWidgetStore {
 }
 `;
 
+const WIDGET_ACTION_ACTIVITY_KT = `package dev.starhelm.mobile.widget
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+
+/**
+ * Transparent no-history trampoline Activity launched directly from AppWidget PendingIntent.getActivity
+ * so Android 14/15 Background Activity Launch (BAL) hardening never blocks widget item taps.
+ */
+class StarHelmWidgetActionActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val itemAction = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION) ?: "open"
+        val taskId = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_TASK_ID) ?: ""
+        if (itemAction == "toggle" && taskId.isNotBlank()) {
+            StarHelmWidgetStore.markTaskCompletedOffline(applicationContext, taskId)
+            StarHelmWidgetProvider.updateAllWidgets(applicationContext)
+        } else if (taskId.isNotBlank()) {
+            val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("starhelm://task/" + Uri.encode(taskId))).apply {
+                setPackage(packageName)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            try {
+                startActivity(openIntent)
+            } catch (_: Exception) {
+            }
+        }
+        finish()
+    }
+}
+`;
+
 const WIDGET_PROVIDER_KT = `package dev.starhelm.mobile.widget
 
+import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -261,15 +372,14 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.widget.RemoteViews
 import dev.starhelm.mobile.R
 
 class StarHelmWidgetProvider : AppWidgetProvider() {
 
     companion object {
-        const val ACTION_ITEM_CLICK = "dev.starhelm.mobile.widget.ACTION_ITEM_CLICK"
         const val ACTION_SWITCH_VIEW = "dev.starhelm.mobile.widget.ACTION_SWITCH_VIEW"
-        const val ACTION_REFRESH = "dev.starhelm.mobile.widget.ACTION_REFRESH"
         const val EXTRA_ITEM_ACTION = "item_action"
         const val EXTRA_TASK_ID = "task_id"
 
@@ -300,32 +410,52 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        private fun balOptionsBundle(): Bundle? {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+            } else {
+                null
+            }
+        }
+
+        private fun activityPendingIntent(context: Context, reqCode: Int, intent: Intent, flags: Int): PendingIntent {
+            val opts = balOptionsBundle()
+            return if (opts != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
+                PendingIntent.getActivity(context, reqCode, intent, flags, opts)
+            } else {
+                PendingIntent.getActivity(context, reqCode, intent, flags)
+            }
+        }
+
         fun updateAppWidget(context: Context, mgr: AppWidgetManager, appWidgetId: Int) {
             val views = RemoteViews(context.packageName, R.layout.widget_starhelm)
             val curView = StarHelmWidgetStore.getCurrentView(context)
             views.setTextViewText(R.id.widget_view_title, StarHelmWidgetStore.viewDisplayLabel(curView))
 
-            // View switcher header click
+            // View switcher header click (explicit broadcast, no BAL needed)
             val switchIntent = Intent(context, StarHelmWidgetProvider::class.java).apply {
                 action = ACTION_SWITCH_VIEW
             }
             val switchPi = PendingIntent.getBroadcast(context, 101, switchIntent, immutableFlags())
             views.setOnClickPendingIntent(R.id.widget_view_title, switchPi)
 
-            // Quick-add (+) launches StarHelm directly into AI Quick-Add sheet
+            // Quick-add (+) launches StarHelm directly into AI Quick-Add sheet (BAL-safe on API 34+)
             val addIntent = Intent(Intent.ACTION_VIEW, Uri.parse("starhelm://quick-add")).apply {
                 setPackage(context.packageName)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val addPi = PendingIntent.getActivity(context, 102, addIntent, immutableFlags())
-            views.setOnClickPendingIntent(R.id.widget_btn_add, addPi)
+            views.setOnClickPendingIntent(R.id.widget_btn_add, activityPendingIntent(context, 102, addIntent, immutableFlags()))
 
-            // More/Refresh button triggers widget reload & opens app when tapped
-            val refreshIntent = Intent(context, StarHelmWidgetProvider::class.java).apply {
-                action = ACTION_REFRESH
+            // More/Open button launches StarHelm tasks directly (BAL-safe on API 34+)
+            val openTasksIntent = Intent(Intent.ACTION_VIEW, Uri.parse("starhelm://tasks")).apply {
+                setPackage(context.packageName)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val refreshPi = PendingIntent.getBroadcast(context, 103, refreshIntent, immutableFlags())
-            views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshPi)
+            views.setOnClickPendingIntent(R.id.widget_btn_refresh, activityPendingIntent(context, 103, openTasksIntent, immutableFlags()))
 
             // Bind scrollable ListView adapter
             val serviceIntent = Intent(context, StarHelmWidgetService::class.java).apply {
@@ -336,12 +466,14 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             views.setRemoteAdapter(R.id.widget_list, serviceIntent)
             views.setEmptyView(R.id.widget_list, R.id.widget_empty)
 
-            // Collection item click template (supports both checkbox toggle & task open)
-            val itemTemplate = Intent(context, StarHelmWidgetProvider::class.java).apply {
-                action = ACTION_ITEM_CLICK
+            // Collection item click template via dedicated NoDisplay Activity (BAL-safe on Android 14/15)
+            val itemTemplate = Intent(context, StarHelmWidgetActionActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val itemPi = PendingIntent.getBroadcast(context, 104, itemTemplate, mutableFlags())
-            views.setPendingIntentTemplate(R.id.widget_list, itemPi)
+            views.setPendingIntentTemplate(
+                R.id.widget_list,
+                activityPendingIntent(context, 104, itemTemplate, mutableFlags())
+            )
 
             mgr.updateAppWidget(appWidgetId, views)
         }
@@ -356,33 +488,9 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        when (intent.action) {
-            ACTION_SWITCH_VIEW -> {
-                StarHelmWidgetStore.cycleView(context)
-                updateAllWidgets(context)
-            }
-            ACTION_REFRESH -> {
-                updateAllWidgets(context)
-                val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("starhelm://tasks")).apply {
-                    setPackage(context.packageName)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                try { context.startActivity(openIntent) } catch (_: Exception) {}
-            }
-            ACTION_ITEM_CLICK -> {
-                val itemAction = intent.getStringExtra(EXTRA_ITEM_ACTION) ?: "open"
-                val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: ""
-                if (itemAction == "toggle" && taskId.isNotBlank()) {
-                    StarHelmWidgetStore.markTaskCompletedOffline(context, taskId)
-                    updateAllWidgets(context)
-                } else if (taskId.isNotBlank()) {
-                    val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("starhelm://task/" + Uri.encode(taskId))).apply {
-                        setPackage(context.packageName)
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    }
-                    try { context.startActivity(openIntent) } catch (_: Exception) {}
-                }
-            }
+        if (intent.action == ACTION_SWITCH_VIEW) {
+            StarHelmWidgetStore.cycleView(context)
+            updateAllWidgets(context)
         }
     }
 }
@@ -416,19 +524,23 @@ class StarHelmWidgetService : RemoteViewsService() {
 }
 
 private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
-    private val items = ArrayList<WidgetTaskItem>()
+    @Volatile
+    private var items: List<WidgetTaskItem> = emptyList()
 
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
-        items.clear()
+        val next = ArrayList<WidgetTaskItem>()
         val view = StarHelmWidgetStore.getCurrentView(context)
         val raw = StarHelmWidgetStore.loadTasksJson(context)
+        val pendingDone = StarHelmWidgetStore.getPendingCompletedIds(context)
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj: JSONObject = arr.optJSONObject(i) ?: continue
+                val tid = obj.optString("id", "")
                 val status = obj.optString("status", "inbox")
+                if (tid.isBlank() || pendingDone.contains(tid)) continue
                 if (status == "done" || status == "cancelled" || status == "archived" || status == "shelved") {
                     continue
                 }
@@ -440,9 +552,9 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
                     else -> overdue || isToday || status == "running" || status == "needs_me" || status == "review"
                 }
                 if (!keep) continue
-                items.add(
+                next.add(
                     WidgetTaskItem(
-                        id = obj.optString("id", ""),
+                        id = tid,
                         title = obj.optString("title", ""),
                         status = status,
                         priority = obj.optInt("priority", 0),
@@ -452,21 +564,23 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
                     )
                 )
             }
-            items.sortWith(compareByDescending<WidgetTaskItem> { it.overdue }.thenByDescending { it.priority })
+            next.sortWith(compareByDescending<WidgetTaskItem> { it.overdue }.thenByDescending { it.priority })
         } catch (_: Exception) {
         }
+        items = next
     }
 
     override fun onDestroy() {
-        items.clear()
+        items = emptyList()
     }
 
     override fun getCount(): Int = items.size
 
     override fun getViewAt(position: Int): RemoteViews {
+        val snap = items
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_item)
-        if (position < 0 || position >= items.size) return rv
-        val item = items[position]
+        if (position < 0 || position >= snap.size) return rv
+        val item = snap[position]
         rv.setTextViewText(R.id.widget_item_title, item.title)
         rv.setTextViewText(R.id.widget_item_due, item.dueLabel)
         rv.setTextColor(
@@ -481,18 +595,17 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
         }
         rv.setImageViewResource(R.id.widget_item_cb, cbRes)
 
+        val openFill = Intent().apply {
+            putExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION, "open")
+            putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
+        }
+        rv.setOnClickFillInIntent(R.id.widget_item_root, openFill)
+
         val toggleFill = Intent().apply {
             putExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION, "toggle")
             putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
         }
         rv.setOnClickFillInIntent(R.id.widget_item_cb, toggleFill)
-
-        val openFill = Intent().apply {
-            putExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION, "open")
-            putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
-        }
-        rv.setOnClickFillInIntent(R.id.widget_item_title, openFill)
-        rv.setOnClickFillInIntent(R.id.widget_item_due, openFill)
         return rv
     }
 
@@ -532,6 +645,16 @@ class StarHelmWidgetBridgeModule(private val reactCtx: ReactApplicationContext) 
             promise.resolve(StarHelmWidgetStore.getPendingActionsJson(reactCtx))
         } catch (e: Exception) {
             promise.reject("WIDGET_READ_ERR", e)
+        }
+    }
+
+    @ReactMethod
+    fun removePendingActions(taskIdsJson: String, promise: Promise) {
+        try {
+            StarHelmWidgetStore.removePendingActions(reactCtx, taskIdsJson)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("WIDGET_REMOVE_ERR", e)
         }
     }
 
@@ -597,6 +720,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_item.xml'), WIDGET_ITEM_XML, 'utf8');
 
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetStore.kt'), WIDGET_STORE_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetActionActivity.kt'), WIDGET_ACTION_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetProvider.kt'), WIDGET_PROVIDER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetService.kt'), WIDGET_SERVICE_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetBridgeModule.kt'), WIDGET_BRIDGE_MODULE_KT, 'utf8');
@@ -610,7 +734,12 @@ function patchMainApplicationSource(src) {
     out = out.replace(/(package\s+[\w.]+\s*\r?\n)/, `$1${importLine}\n`);
   }
   if (!out.includes('StarHelmWidgetBridgePackage()')) {
-    if (/PackageList\(this\)\.packages\.apply\s*\{/.test(out)) {
+    if (/val\s+packages\s*=\s*PackageList\(this\)\.packages/.test(out)) {
+      out = out.replace(
+        /(val\s+packages\s*=\s*PackageList\(this\)\.packages)/,
+        '$1\n            packages.add(StarHelmWidgetBridgePackage())',
+      );
+    } else if (/PackageList\(this\)\.packages\.apply\s*\{/.test(out)) {
       out = out.replace(
         /(PackageList\(this\)\.packages\.apply\s*\{)/,
         '$1\n            add(StarHelmWidgetBridgePackage())',
@@ -620,6 +749,8 @@ function patchMainApplicationSource(src) {
         /return\s+PackageList\(this\)\.packages/,
         'return PackageList(this).packages.apply { add(StarHelmWidgetBridgePackage()) }',
       );
+    } else {
+      throw new Error('withStarHelmWidget: failed to locate PackageList(this).packages in MainApplication');
     }
   }
   return out;
@@ -670,6 +801,7 @@ function withStarHelmWidget(config) {
     const app = cfg.modResults.manifest.application?.[0];
     if (!app) return cfg;
 
+    // 1. Exported AppWidgetProvider receiver (ONLY standard APPWIDGET_UPDATE in intent-filter to prevent spoofing)
     app.receiver = app.receiver || [];
     const hasReceiver = app.receiver.some(
       r => r?.$?.['android:name'] === '.widget.StarHelmWidgetProvider',
@@ -685,9 +817,6 @@ function withStarHelmWidget(config) {
           {
             action: [
               { $: { 'android:name': 'android.appwidget.action.APPWIDGET_UPDATE' } },
-              { $: { 'android:name': 'dev.starhelm.mobile.widget.ACTION_ITEM_CLICK' } },
-              { $: { 'android:name': 'dev.starhelm.mobile.widget.ACTION_SWITCH_VIEW' } },
-              { $: { 'android:name': 'dev.starhelm.mobile.widget.ACTION_REFRESH' } },
             ],
           },
         ],
@@ -702,6 +831,25 @@ function withStarHelmWidget(config) {
       });
     }
 
+    // 2. Non-exported NoDisplay trampoline Activity for BAL-safe Android 14/15 widget clicks
+    app.activity = app.activity || [];
+    const hasActionActivity = app.activity.some(
+      a => a?.$?.['android:name'] === '.widget.StarHelmWidgetActionActivity',
+    );
+    if (!hasActionActivity) {
+      app.activity.push({
+        $: {
+          'android:name': '.widget.StarHelmWidgetActionActivity',
+          'android:exported': 'false',
+          'android:theme': '@android:style/Theme.NoDisplay',
+          'android:excludeFromRecents': 'true',
+          'android:noHistory': 'true',
+          'android:taskAffinity': '',
+        },
+      });
+    }
+
+    // 3. RemoteViewsService for scrollable ListView
     app.service = app.service || [];
     const hasService = app.service.some(
       s => s?.$?.['android:name'] === '.widget.StarHelmWidgetService',

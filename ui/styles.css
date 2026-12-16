@@ -469,6 +469,7 @@ body.has-open-modal .s-dot.pulse { animation-play-state: paused; }
 }
 .icon-btn .ico, .icon-btn .sm-ico { width: 14px; height: 14px; vertical-align: 0; }
 .icon-btn:hover { background: var(--hover-rgba); color: var(--text-1); }
+.icon-btn.is-active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
 
 .win-captions { position: relative; height: 100%; display: flex; margin-left: 8px; padding-left: 4px; }
 .win-captions::before {

@@ -1698,7 +1698,10 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 
 	// 2. Dida365
 	dida := domain.SourceStatus{ID: "dida365", Name: "滴答清单", Endpoint: didaURL}
-	if didaURL == "" {
+	if !cfg.EffectiveFeatures().Dida365 {
+		dida.Unconfigured = true
+		dida.Detail = "当前模式已关闭滴答清单同步（可选插件）"
+	} else if didaURL == "" {
 		dida.Unconfigured = true
 		dida.Detail = "未接入（可选，可在「设置 → 滴答清单」按需开启）"
 	} else if strings.TrimSpace(cfg.DidaToken) == "" && strings.TrimSpace(cfg.DidaMCPHeaders) == "" && strings.HasPrefix(didaURL, "https://mcp.dida365.com") {

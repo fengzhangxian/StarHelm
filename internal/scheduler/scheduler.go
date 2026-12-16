@@ -110,6 +110,7 @@ type Scheduler struct {
 	lastCheckpointNotify map[string]checkpointNotifyRecord
 	notifiedDueReminders map[string]time.Time
 	lastDueReminderCheck time.Time
+	startedAt            time.Time
 	stations             []domain.StationProbe
 	sourceStatus         []domain.SourceStatus
 	syncInFlightByID     map[string]bool
@@ -206,6 +207,7 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		reattachZeroStreak:   map[string]int{},
 		lastCheckpointNotify: map[string]checkpointNotifyRecord{},
 		notifiedDueReminders: map[string]time.Time{},
+		startedAt:            time.Now(),
 		syncInFlightByID:     map[string]bool{},
 		yxCommentSeeded:      map[string]bool{},
 		lastStepTouch:        map[string]time.Time{},
@@ -2263,9 +2265,12 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 		}
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
+	if m.Source == "dida365" && !cfg.EffectiveFeatures().Dida365 {
+		return domain.SourceMedia{}, errors.New("滴答清单同步插件未启用")
+	}
 	dlURL := strings.TrimSpace(m.RemoteURL)
 	bearer := ""
-	if m.Source == "dida365" || m.Source == "dingtalk" {
+	if cfg.EffectiveFeatures().Dida365 && (m.Source == "dida365" || m.Source == "dingtalk") && isDidaMediaHost(dlURL, cfg.DidaEndpoint) {
 		bearer = cfg.DidaToken
 	}
 
@@ -11664,6 +11669,22 @@ func (s *Scheduler) refreshTrayBadge(ctx context.Context) {
 	if s.notifier != nil {
 		s.notifier.UpdateTray(running, needsMe, review)
 	}
+}
+
+func isDidaMediaHost(rawURL, didaEndpoint string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "dida365.com" || strings.HasSuffix(host, ".dida365.com") ||
+		host == "ticktick.com" || strings.HasSuffix(host, ".ticktick.com") {
+		return true
+	}
+	if ep, err := url.Parse(strings.TrimSpace(didaEndpoint)); err == nil && ep.Hostname() != "" {
+		return strings.EqualFold(host, ep.Hostname())
+	}
+	return false
 }
 
 func (s *Scheduler) stationProbe(id domain.StationID) (domain.StationProbe, bool) {

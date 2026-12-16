@@ -668,7 +668,7 @@ func parseMRMap(m map[string]any, defaultOrgID string) (CodeupMR, bool) {
 		RepoPath:     mapStr(m, "targetProjectPathWithNamespace", "pathWithNamespace", "nameWithNamespace", "targetProjectNameWithNamespace", "projectNameWithNamespace", "sourceProjectPathWithNamespace"),
 		LocalID:      localID,
 		Title:        title,
-		Description:  mapStr(m, "description", "detail"),
+		Description:  unwrapCodeupDescription(mapStr(m, "description", "detail")),
 		WebURL:       normalizeCodeupMRURL(mapStr(m, "detailUrl", "webUrl", "url", "web_url"), defaultOrgID, mapStr(m, "targetProjectPathWithNamespace", "pathWithNamespace", "nameWithNamespace", "targetProjectNameWithNamespace", "projectNameWithNamespace", "sourceProjectPathWithNamespace"), localID),
 		State:        normalizeMRState(mapStr(m, "status", "state")),
 		SourceBranch: mapStr(m, "sourceBranch", "source_branch"),
@@ -713,6 +713,21 @@ func firstAny(m map[string]any, keys ...string) any {
 		}
 	}
 	return nil
+}
+
+// unwrapCodeupDescription extracts plain markdown/text when Codeup Web UI wraps description as {"htmlValue":"...","jsonMLValue":[]}.
+func unwrapCodeupDescription(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "{") || !strings.Contains(s, "htmlValue") {
+		return s
+	}
+	var obj struct {
+		HTMLValue string `json:"htmlValue"`
+	}
+	if json.Unmarshal([]byte(s), &obj) == nil && strings.TrimSpace(obj.HTMLValue) != "" {
+		return strings.TrimSpace(obj.HTMLValue)
+	}
+	return s
 }
 
 func normalizeMRState(raw string) string {

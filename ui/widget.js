@@ -32,6 +32,7 @@
     toastTimer: null,
     undoTaskId: '',
     refreshTimer: null,
+    ctxTaskId: '',
   };
 
   function callBackend(action, payload) {
@@ -55,20 +56,38 @@
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
   }
 
+  function isLocalTodayIso(isoStr) {
+    if (!isoStr) return false;
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return false;
+    return formatDateYMD(d) === formatDateYMD(new Date());
+  }
+
   function parseDueInfo(raw) {
     const s = String(raw || '').trim();
     if (!s) return null;
     let d = null;
     let hasTime = false;
-    const mFull = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{2}))?/);
-    if (mFull) {
-      hasTime = mFull[4] !== undefined;
-      d = new Date(Number(mFull[1]), Number(mFull[2]) - 1, Number(mFull[3]), hasTime ? Number(mFull[4]) : 23, hasTime ? Number(mFull[5]) : 59, 0, 0);
-    } else {
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
       const parsed = new Date(s);
       if (!Number.isNaN(parsed.getTime())) {
         d = parsed;
-        hasTime = /T\d{2}:\d{2}|\s\d{2}:\d{2}/.test(s);
+        hasTime = !(d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0) &&
+                  !(d.getHours() === 23 && d.getMinutes() === 59);
+      }
+    } else {
+      const mFull = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{2}))?/);
+      if (mFull) {
+        const hh = mFull[4] !== undefined ? Number(mFull[4]) : 23;
+        const mm = mFull[5] !== undefined ? Number(mFull[5]) : 59;
+        hasTime = mFull[4] !== undefined && !(hh === 0 && mm === 0) && !(hh === 23 && mm === 59);
+        d = new Date(Number(mFull[1]), Number(mFull[2]) - 1, Number(mFull[3]), hh, mm, 0, 0);
+      } else {
+        const parsed = new Date(s);
+        if (!Number.isNaN(parsed.getTime())) {
+          d = parsed;
+          hasTime = /T\d{2}:\d{2}|\s\d{2}:\d{2}/.test(s);
+        }
       }
     }
     if (!d || Number.isNaN(d.getTime())) return null;
@@ -132,14 +151,12 @@
         if (info?.isOverdue) overdue.push(t);
         else primary.push(t);
       } else {
-        // today: overdue + due today + active running/needs_me/review + no-due high/inbox items due today
         if (info?.isOverdue) overdue.push(t);
         else if (info?.isToday || !info || t.st === 'running' || t.st === 'needs_me' || t.st === 'review') primary.push(t);
       }
     }
-    const todayPrefix = formatDateYMD(new Date());
     const done = state.tasks
-      .filter(t => isDoneTask(t) && (viewId !== 'today' || String(t.completedAt || t.updatedAt || '').startsWith(todayPrefix) || true))
+      .filter(t => isDoneTask(t) && (viewId !== 'today' || isLocalTodayIso(t.completedAt || t.updatedAt)))
       .sort((a, b) => String(b.completedAt || b.updatedAt || '').localeCompare(String(a.completedAt || a.updatedAt || '')))
       .slice(0, 30);
     return { overdue: sortTasks(overdue), primary: sortTasks(primary), done };
@@ -276,11 +293,11 @@
     }
 
     if (done.length > 0 && (state.config.showCompleted || viewId === 'today')) {
-      const isCol = !state.config.showCompleted && state.collapsed.done;
+      const isCol = state.collapsed.done;
       parts.push(`
         <section class="w-sec ${isCol ? 'is-collapsed' : ''}" data-sec="done">
           <div class="w-sec-hd">
-            <button type="button" class="w-sec-toggle is-done" data-sec-toggle="done">${chevSvg}<span>已完成</span></button>
+            <button type="button" class="w-sec-toggle is-done" data-sec-toggle="done">${chevSvg}<span>已完成 (${done.length})</span></button>
           </div>
           ${isCol ? '' : done.map(t => renderRow(t, true)).join('')}
         </section>
@@ -301,7 +318,7 @@
     state.toastTimer = setTimeout(() => {
       $('#wToast').hidden = true;
       state.undoTaskId = '';
-    }, undoTaskId ? 4000 : 2400);
+    }, undoTaskId ? 4000 : 2600);
   }
 
   async function refreshState(spin = false) {
@@ -310,14 +327,17 @@
     try {
       const res = await callBackend('getDesktopWidgetState');
       if (res) {
-        if (res.config) state.config = { ...state.config, ...res.config };
+        if (res.config) {
+          state.config = { ...state.config, ...res.config };
+        }
         if (res.colorMode) state.colorMode = res.colorMode;
         if (Array.isArray(res.tasks)) state.tasks = res.tasks;
         state.defaultStationId = String(res.defaultStationId || '');
       }
       applyConfigUI();
       renderList();
-    } catch (_) {
+    } catch (err) {
+      if (spin) showToast('刷新失败：' + (err?.message || err));
     } finally {
       if (spin && syncBtn) setTimeout(() => syncBtn.classList.remove('is-spinning'), 320);
     }
@@ -331,6 +351,8 @@
   function closePopovers() {
     $('#wViewMenu').hidden = true;
     $('#wMoreMenu').hidden = true;
+    $('#wCtxMenu').hidden = true;
+    state.ctxTaskId = '';
     $('#wViewBtn')?.setAttribute('aria-expanded', 'false');
   }
 
@@ -343,38 +365,88 @@
     }
   }
 
-  function resolveQuickDue(rawTitle) {
-    if (state.quickCustomDue) return state.quickCustomDue;
-    const now = new Date();
-    if (/明天/.test(rawTitle)) {
-      const tm = new Date(now.getTime() + 86400000);
-      return `${formatDateYMD(tm)} 23:59`;
-    }
-    if (state.quickDuePreset === 'tomorrow') {
-      const tm = new Date(now.getTime() + 86400000);
-      return `${formatDateYMD(tm)} 23:59`;
-    }
-    if (state.quickDuePreset === 'none') return '';
-    return `${formatDateYMD(now)} 23:59`;
+  function resetQuickComposer() {
+    $('#wQuickTitle').value = '';
+    $('#wQuickDesc').value = '';
+    state.quickCustomDue = '';
+    state.quickPriority = 0;
+    state.quickDuePreset = 'today';
+    syncQuickPrioUI();
+    syncQuickDueUI();
+    setQuickExpanded(false);
   }
 
-  function localSmartParse(rawTitle) {
+  function resolveBaseDue(rawTitle, preset) {
+    const now = new Date();
+    if (/明天|明日/.test(rawTitle) || preset === 'tomorrow') {
+      return formatDateYMD(new Date(now.getTime() + 86400000));
+    }
+    if (preset === 'none') return '';
+    return formatDateYMD(now);
+  }
+
+  function localSmartParse(rawTitle, opts = {}) {
+    const stripTokens = opts.stripTokens !== false;
     let title = String(rawTitle || '').trim();
-    let prio = state.quickPriority;
-    let due = resolveQuickDue(title);
+    let prio = Number(state.quickPriority || 0);
+    let due = state.quickCustomDue || '';
+
     if (/!!|！{2}|紧急|高优/.test(title)) {
       prio = Math.max(prio, 5);
-      title = title.replace(/!!|！{2}/g, '').trim();
+      if (stripTokens) title = title.replace(/!!|！{2}/g, '').trim();
     } else if (/^!/.test(title)) {
       prio = Math.max(prio, 3);
-      title = title.replace(/^!+/, '').trim();
+      if (stripTokens) title = title.replace(/^!+/, '').trim();
     }
-    const timeMatch = title.match(/(今天|明天)?\s*(\d{1,2}):(\d{2})/);
-    if (timeMatch) {
-      const base = timeMatch[1] === '明天' ? new Date(Date.now() + 86400000) : new Date();
-      due = `${formatDateYMD(base)} ${pad2(Number(timeMatch[2]))}:${timeMatch[3]}`;
+
+    if (!due) {
+      const timeMatch = title.match(/(今天|今日|明天|明日)?\s*(\d{1,2}):(\d{2})/);
+      if (timeMatch) {
+        const hh = Number(timeMatch[2]);
+        const mm = Number(timeMatch[3]);
+        if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+          const baseDay = timeMatch[1]
+            ? (/明/.test(timeMatch[1]) ? formatDateYMD(new Date(Date.now() + 86400000)) : formatDateYMD(new Date()))
+            : (state.quickDuePreset === 'tomorrow' ? formatDateYMD(new Date(Date.now() + 86400000)) : formatDateYMD(new Date()));
+          due = `${baseDay} ${pad2(hh)}:${pad2(mm)}`;
+          if (stripTokens) {
+            title = title.replace(timeMatch[0], ' ').replace(/\s+/g, ' ').trim();
+          }
+        }
+      } else {
+        due = resolveBaseDue(title, state.quickDuePreset);
+        if (stripTokens && /^(今天|今日|明天|明日)\s+/.test(title)) {
+          title = title.replace(/^(今天|今日|明天|明日)\s+/, '').trim();
+        }
+      }
     }
     return { title: title || rawTitle.trim(), prio, due };
+  }
+
+  function syncQuickPrioUI() {
+    document.querySelectorAll('#wPrioGroup .w-prio-dot').forEach(b => {
+      b.classList.toggle('active', Number(b.dataset.prio) === Number(state.quickPriority));
+    });
+  }
+
+  function formatCompactDueChip(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    const thisYearPrefix = `${new Date().getFullYear()}-`;
+    return text.startsWith(thisYearPrefix) ? text.slice(thisYearPrefix.length) : text;
+  }
+
+  function syncQuickDueUI() {
+    const hasCustom = Boolean(state.quickCustomDue);
+    document.querySelectorAll('#wDueChips .w-chip[data-due]').forEach(b => {
+      b.classList.toggle('active', !hasCustom && b.dataset.due === state.quickDuePreset);
+    });
+    const chip = $('#wCustomDueChip');
+    if (chip) {
+      chip.hidden = !hasCustom;
+      chip.textContent = hasCustom ? `${formatCompactDueChip(state.quickCustomDue)} ×` : '';
+      chip.title = hasCustom ? `自定义截止：${state.quickCustomDue}（点击清除）` : '';
+    }
   }
 
   async function runAiParse() {
@@ -385,6 +457,9 @@
       titleEl.focus();
       return;
     }
+    // Capture any explicit deadline from raw text BEFORE AI cleans the title.
+    const preParsed = localSmartParse(titleEl.value.trim(), { stripTokens: false });
+    const hadExplicitDateInRaw = /(今天|今日|明天|明日|后天|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2})/.test(raw);
     setQuickExpanded(true);
     state.aiParsing = true;
     const btn = $('#wAiParseBtn');
@@ -401,14 +476,16 @@
           state.quickPriority = Number(draft.priority);
           syncQuickPrioUI();
         }
-        if (draft.due) {
-          state.quickCustomDue = draft.due;
-          statusEl.textContent = `AI 已补全 · 截止 ${draft.due}${draft.engine ? ' · ' + draft.engine : ''}`;
+        const resolvedDue = String(draft.due || '').trim() || (hadExplicitDateInRaw ? preParsed.due : '');
+        if (resolvedDue) {
+          state.quickCustomDue = resolvedDue;
+          syncQuickDueUI();
+          statusEl.textContent = `AI 已补全 · 截止 ${resolvedDue}${draft.engine ? ' · ' + draft.engine : ''}`;
         } else {
           statusEl.textContent = `AI 已整理结构化描述${draft.engine ? ' · ' + draft.engine : ''}`;
         }
       }
-    } catch (err) {
+    } catch (_) {
       statusEl.textContent = 'AI 分析不可用，已保留原文';
     } finally {
       state.aiParsing = false;
@@ -416,16 +493,18 @@
     }
   }
 
-  function syncQuickPrioUI() {
-    document.querySelectorAll('#wPrioGroup .w-prio-dot').forEach(b => {
-      b.classList.toggle('active', Number(b.dataset.prio) === Number(state.quickPriority));
+  async function dispatchTaskToDefault(taskId) {
+    if (!state.defaultStationId) {
+      showToast('当前没有在线的 AI 工位，请在星舵主界面配置');
+      return false;
+    }
+    await callBackend('dispatch', {
+      taskIds: [taskId],
+      stationId: state.defaultStationId,
+      strategy: 'single',
+      mode: 'editable',
     });
-  }
-
-  function syncQuickDueUI() {
-    document.querySelectorAll('#wDueChips .w-chip').forEach(b => {
-      b.classList.toggle('active', b.dataset.due === state.quickDuePreset);
-    });
+    return true;
   }
 
   async function submitQuickAdd(dispatchAfter = false) {
@@ -436,6 +515,7 @@
     state.saving = true;
     $('#wQuickSave').disabled = true;
     $('#wQuickSaveDispatch').disabled = true;
+    const prevIds = new Set(state.tasks.map(t => t.id));
     try {
       const parsed = localSmartParse(raw);
       const res = await callBackend('createLocalTask', {
@@ -445,23 +525,24 @@
         priority: parsed.prio,
         targetSource: 'local',
       });
-      const createdTask = res?.task || (Array.isArray(res?.snapshot?.tasks) ? res.snapshot.tasks.find(x => x.title === parsed.title) : null);
-      titleEl.value = '';
-      descEl.value = '';
-      state.quickCustomDue = '';
-      state.quickPriority = 0;
-      state.quickDuePreset = 'today';
-      syncQuickPrioUI();
-      syncQuickDueUI();
-      setQuickExpanded(false);
+      // createLocalTask returns domain.Snapshot ({ tasks: [...] }) directly
+      const allReturned = Array.isArray(res?.tasks) ? res.tasks : (Array.isArray(res?.snapshot?.tasks) ? res.snapshot.tasks : []);
+      const createdTask = res?.task
+        || allReturned.find(x => !prevIds.has(x.id) && x.title === parsed.title)
+        || allReturned.find(x => !prevIds.has(x.id))
+        || null;
 
-      if (dispatchAfter && createdTask?.id && state.defaultStationId) {
-        await callBackend('dispatch', {
-          taskId: createdTask.id,
-          stationId: state.defaultStationId,
-          permissionMode: 'editable',
-        });
-        showToast(`已创建并派给 AI：「${parsed.title}」`);
+      resetQuickComposer();
+
+      if (dispatchAfter) {
+        if (!state.defaultStationId) {
+          showToast(`已添加「${parsed.title}」，但暂无在线 AI 工位可派发`);
+        } else if (createdTask?.id) {
+          await dispatchTaskToDefault(createdTask.id);
+          showToast(`已创建并派给 AI：「${parsed.title}」`);
+        } else {
+          showToast(`已添加「${parsed.title}」，请在主界面派发`);
+        }
       } else {
         showToast(`已添加：「${parsed.title}」`);
       }
@@ -475,17 +556,51 @@
     }
   }
 
-  async function updateConfig(patch) {
+  async function updateConfig(patch, skipListRender = false) {
     state.config = { ...state.config, ...patch };
     applyConfigUI();
-    renderList();
+    if (!skipListRender) renderList();
     try {
       const res = await callBackend('updateDesktopWidgetConfig', patch);
       if (res?.config) {
         state.config = { ...state.config, ...res.config };
         applyConfigUI();
       }
-    } catch (_) {}
+    } catch (err) {
+      showToast('保存设置失败：' + (err?.message || err));
+    }
+  }
+
+  function openTaskContextMenu(task, clientX, clientY) {
+    closePopovers();
+    state.ctxTaskId = task.id;
+    const menu = $('#wCtxMenu');
+    const isDone = isDoneTask(task);
+    const todayYMD = formatDateYMD(new Date());
+    const tomYMD = formatDateYMD(new Date(Date.now() + 86400000));
+    menu.innerHTML = `
+      <div class="w-ctx-prio-row">
+        <span class="w-menu-lbl" style="margin:0">优先级</span>
+        <div class="w-ctx-prio-dots">
+          ${[0, 1, 3, 5].map(p => `<button type="button" class="w-prio-dot p${p} ${Number(task.priority || 0) === p ? 'active' : ''}" data-ctx-prio="${p}" title="优先级 ${p}"></button>`).join('')}
+        </div>
+      </div>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-due="${todayYMD}"><span>设为今天</span></button>
+      <button type="button" class="w-menu-item" data-ctx-due="${tomYMD}"><span>顺延到明天</span></button>
+      <button type="button" class="w-menu-item" data-ctx-due=""><span>清除截止时间</span></button>
+      <div class="w-menu-div"></div>
+      ${!isDone && task.st === 'inbox' && state.defaultStationId ? '<button type="button" class="w-menu-item" data-ctx-act="dispatch"><span>派给 AI 执行</span></button>' : ''}
+      <button type="button" class="w-menu-item" data-ctx-act="open"><span>在星舵主界面打开</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="toggle"><span>${isDone ? '恢复为未完成' : '标记已完成'}</span></button>
+    `;
+    menu.hidden = false;
+    const mw = 196;
+    const mh = menu.offsetHeight || 220;
+    const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - mw - 8));
+    const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - mh - 8));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
   }
 
   // Event wiring
@@ -519,7 +634,7 @@
   $('#wPinSeg').addEventListener('click', e => {
     const btn = e.target.closest('[data-pin]');
     if (!btn) return;
-    updateConfig({ pinMode: btn.dataset.pin });
+    updateConfig({ pinMode: btn.dataset.pin }, true);
   });
 
   $('#wOpacityRange').addEventListener('input', e => {
@@ -530,7 +645,7 @@
 
   $('#wOpacityRange').addEventListener('change', e => {
     const val = Math.max(55, Math.min(100, Number(e.target.value) || 90));
-    updateConfig({ opacity: val });
+    updateConfig({ opacity: val }, true);
   });
 
   $('#wToggleDoneItem').addEventListener('click', () => {
@@ -551,15 +666,16 @@
   });
 
   $('#wLockBtn').addEventListener('click', () => {
-    updateConfig({ locked: !state.config.locked });
+    updateConfig({ locked: !state.config.locked }, true);
     showToast(state.config.locked ? '已锁定桌面小组件位置' : '已解锁，可拖动移动与缩放');
   });
 
   $('#wSyncBtn').addEventListener('click', () => refreshState(true));
 
-  // Quick Add events
+  // Quick Add events (with IME composition guard for Chinese input)
   $('#wQuickTitle').addEventListener('focus', () => setQuickExpanded(true));
   $('#wQuickTitle').addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       submitQuickAdd(e.ctrlKey || e.metaKey);
@@ -569,24 +685,26 @@
     }
   });
   $('#wQuickDesc').addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       submitQuickAdd(false);
     } else if (e.key === 'Escape') {
       setQuickExpanded(false);
+      $('#wQuickDesc').blur();
     }
   });
   $('#wAiParseBtn').addEventListener('click', () => runAiParse());
-  $('#wQuickCancel').addEventListener('click', () => {
-    $('#wQuickTitle').value = '';
-    $('#wQuickDesc').value = '';
-    state.quickCustomDue = '';
-    setQuickExpanded(false);
-  });
+  $('#wQuickCancel').addEventListener('click', () => resetQuickComposer());
   $('#wQuickSave').addEventListener('click', () => submitQuickAdd(false));
   $('#wQuickSaveDispatch').addEventListener('click', () => submitQuickAdd(true));
 
   $('#wDueChips').addEventListener('click', e => {
+    if (e.target.closest('#wCustomDueChip')) {
+      state.quickCustomDue = '';
+      syncQuickDueUI();
+      return;
+    }
     const btn = e.target.closest('[data-due]');
     if (!btn) return;
     state.quickDuePreset = btn.dataset.due;
@@ -602,18 +720,80 @@
   });
 
   // Task list events
+  $('#wList').addEventListener('contextmenu', e => {
+    const row = e.target.closest('.w-row[data-task-id]');
+    if (!row) return;
+    e.preventDefault();
+    const task = state.tasks.find(t => t.id === row.dataset.taskId);
+    if (task) openTaskContextMenu(task, e.clientX, e.clientY);
+  });
+
+  $('#wCtxMenu').addEventListener('click', async e => {
+    const tid = state.ctxTaskId;
+    const task = state.tasks.find(t => t.id === tid);
+    if (!task) { closePopovers(); return; }
+
+    const prioBtn = e.target.closest('[data-ctx-prio]');
+    if (prioBtn) {
+      const nextPrio = Number(prioBtn.dataset.ctxPrio || 0);
+      closePopovers();
+      try {
+        await callBackend('editTask', { taskId: task.id, title: task.title, due: task.due || '', priority: nextPrio, lean: true });
+        await refreshState(false);
+      } catch (err) {
+        showToast('修改优先级失败：' + (err?.message || err));
+      }
+      return;
+    }
+
+    const dueBtn = e.target.closest('[data-ctx-due]');
+    if (dueBtn) {
+      const nextDue = dueBtn.dataset.ctxDue;
+      closePopovers();
+      try {
+        await callBackend('editTask', { taskId: task.id, title: task.title, due: nextDue, priority: Number(task.priority || 0), lean: true });
+        showToast(nextDue ? `已调整截止时间至 ${nextDue}` : '已清除截止时间');
+        await refreshState(false);
+      } catch (err) {
+        showToast('修改日期失败：' + (err?.message || err));
+      }
+      return;
+    }
+
+    const actBtn = e.target.closest('[data-ctx-act]');
+    if (actBtn) {
+      const act = actBtn.dataset.ctxAct;
+      closePopovers();
+      try {
+        if (act === 'open') {
+          await callBackend('focusMainTask', { taskId: task.id });
+        } else if (act === 'dispatch') {
+          if (await dispatchTaskToDefault(task.id)) {
+            showToast('已派发给 AI 执行');
+            await refreshState(false);
+          }
+        } else if (act === 'toggle') {
+          if (isDoneTask(task)) {
+            await callBackend('reopenTask', { taskId: task.id });
+            showToast(`已恢复：「${task.title}」`);
+          } else {
+            await callBackend('closeTask', { taskId: task.id, syncRemote: true });
+            showToast(`已完成：「${task.title}」`, task.id);
+          }
+          await refreshState(false);
+        }
+      } catch (err) {
+        showToast('操作失败：' + (err?.message || err));
+      }
+    }
+  });
+
   $('#wList').addEventListener('click', async e => {
     const secToggle = e.target.closest('[data-sec-toggle]');
     if (secToggle) {
       const k = secToggle.dataset.secToggle;
-      if (k === 'done') {
-        state.config.showCompleted = !state.config.showCompleted;
-        state.collapsed.done = !state.config.showCompleted;
-        renderList();
-      } else {
-        state.collapsed[k] = !state.collapsed[k];
-        renderList();
-      }
+      state.collapsed[k] = !state.collapsed[k];
+      renderList();
       return;
     }
 
@@ -654,14 +834,11 @@
     if (dispBtn) {
       e.stopPropagation();
       const taskId = dispBtn.dataset.dispatchId;
-      if (!state.defaultStationId) {
-        callBackend('focusMainTask', { taskId }).catch(() => {});
-        return;
-      }
       try {
-        await callBackend('dispatch', { taskId, stationId: state.defaultStationId, permissionMode: 'editable' });
-        showToast('已派发给 AI 执行');
-        await refreshState(false);
+        if (await dispatchTaskToDefault(taskId)) {
+          showToast('已派发给 AI 执行');
+          await refreshState(false);
+        }
       } catch (err) {
         showToast('派发失败：' + (err?.message || err));
       }
@@ -682,7 +859,9 @@
     try {
       await callBackend('reopenTask', { taskId: tid });
       await refreshState(false);
-    } catch (_) {}
+    } catch (err) {
+      showToast('撤销失败：' + (err?.message || err));
+    }
   });
 
   document.addEventListener('click', e => {
@@ -691,10 +870,23 @@
     }
   });
 
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      closePopovers();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      setQuickExpanded(true);
+      $('#wQuickTitle')?.focus();
+    }
+  });
+
   // Real-time backend events
   window.__starhelmEvent = (event, payload) => {
     if (event === 'widget:config' && payload) {
       state.config = { ...state.config, ...payload };
+      if (payload.colorMode) state.colorMode = payload.colorMode;
       applyConfigUI();
       renderList();
       return;

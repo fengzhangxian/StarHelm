@@ -81,7 +81,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 46px;
+  height: 44px;
   padding: 0 14px 0 16px;
   flex-shrink: 0;
   --app-region: drag;
@@ -93,12 +93,19 @@ html, body {
   -webkit-app-region: no-drag;
 }
 
+.w-head-left, .w-head-actions, .w-header button, .w-header button * {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
 .w-head-left, .w-head-actions {
   display: flex;
   align-items: center;
   gap: 2px;
-  --app-region: no-drag;
-  -webkit-app-region: no-drag;
+}
+
+.w-header button * {
+  pointer-events: none;
 }
 
 .w-view-btn {
@@ -192,6 +199,27 @@ html, body {
 .w-more-menu {
   right: 12px;
   width: 224px;
+}
+
+.w-ctx-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 196px;
+  z-index: 60;
+}
+
+.w-ctx-prio-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 4px;
+}
+
+.w-ctx-prio-dots {
+  display: flex;
+  align-items: center;
+  gap: 7px;
 }
 
 .w-menu-sec {
@@ -417,18 +445,27 @@ html, body {
 
 .w-chip-group {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  flex: 1;
+  min-width: 0;
 }
 
 .w-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 7px;
   border-radius: 5px;
   border: 1px solid var(--w-border);
   background: transparent;
   color: var(--w-text-2);
   font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -442,6 +479,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .w-prio-dot {

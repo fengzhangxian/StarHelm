@@ -2256,8 +2256,8 @@
 
   const ST_LBL = { inbox: '待派发', queued: '排队中', running: '执行中', needs_me: '待拍板', paused: '已暂停', review: '待验收', shelved: '已搁置', done: '已完成', failed: '异常中断', cancelled: '已中止', archived: '已归档' };
   const ROLE_META = [
-    { id: 'ops', title: '运营 / 综合办公', badge: '零门槛', desc: '钉钉收消息 + 滴答待办 + 云端 AI 帮写回复、拆待办、整日报；隐藏全部代码与终端功能。' },
-    { id: 'pm',  title: '产品经理',       badge: '需求协作', desc: '钉钉 / 滴答 / 云效需求同步 + 云端 AI 提炼需求与 PRD 大纲；无需安装任何开发工具。' },
+    { id: 'ops', title: '运营 / 综合办公', badge: '零门槛', desc: '钉钉收消息 + 桌面/手机待办 + 云端 AI 帮写回复、拆待办、整日报；隐藏全部代码与终端功能。' },
+    { id: 'pm',  title: '产品经理',       badge: '需求协作', desc: '钉钉 / 云效需求同步 + 本地待办 + 云端 AI 提炼需求与 PRD 大纲；无需安装任何开发工具。' },
     { id: 'qa',  title: '测试质量 (QA)',   badge: '缺陷验收', desc: '云效缺陷流转 + 批量验收 + 截图快建 + 云端 AI 生成测试用例与回归清单。' },
     { id: 'dev', title: '研发全能',       badge: '完整模式', desc: '完整开放本地 CLI / Orca 终端、Git 分支、Worktree、行级 Diff、独立复审与云效流水线。' },
   ];
@@ -3254,6 +3254,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     ui._lastLiveEventAt = Date.now();
     ui.snap = snap;
+    if (ui.settingsDraft && snap?.settings?.desktopWidget) {
+      ui.settingsDraft.desktopWidget = { ...snap.settings.desktopWidget };
+    }
     applyAppearance(snap.settings);
     if (ui.selectedId) {
       ui.showHomeSanctuary = false;
@@ -19915,7 +19918,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnSyncNow' || id === 'btnEmptySync' || id === 'btnSettingsSync') {
-      const anyConfiguredSrc = (ui.snap?.sources || []).some(s => (s.id === 'dida365' || s.id === 'yunxiao') && !s.unconfigured);
+      const anyConfiguredSrc = (ui.snap?.sources || []).some(s =>
+        ((s.id === 'dida365' && canFeature('dida365')) || (s.id === 'yunxiao' && canFeature('yunxiaoSource'))) && !s.unconfigured
+      );
       if (!anyConfiguredSrc) {
         toast('当前尚未接入外部来源（纯本地待办模式可直接正常使用），如需同步可在「设置」中按需开启');
         return;
@@ -23776,9 +23781,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'setDueReminderEnabled') {
-      await saveCurrentSettings(c => {
-        c.desktopWidget = { ...(c.desktopWidget || {}), dueReminderEnabled: c.desktopWidget?.dueReminderEnabled === false };
-      });
+      const nextDue = ui.snap?.settings?.desktopWidget?.dueReminderEnabled === false;
+      try {
+        const res = await callBackend('updateDesktopWidgetConfig', { dueReminderEnabled: nextDue });
+        if (ui.settingsDraft) ui.settingsDraft.desktopWidget = { ...(ui.settingsDraft.desktopWidget || {}), ...(res?.config || {}), dueReminderEnabled: nextDue };
+        if (ui.snap?.settings) ui.snap.settings.desktopWidget = { ...(ui.snap.settings.desktopWidget || {}), ...(res?.config || {}), dueReminderEnabled: nextDue };
+        renderSettingsModal();
+      } catch (err) {
+        toast('更新提醒设置失败：' + (err?.message || err));
+      }
       return;
     }
     if (id === 'setAutoCrossReviewDefault') { await saveCurrentSettings(c => { c.autoCrossReviewDefault = !c.autoCrossReviewDefault; }); return; }
@@ -27407,7 +27418,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const q = $('#cmdInput').value.trim().toLowerCase();
       const stCount = (ui.snap?.stations || []).length || 4;
       const acts = [
-        { lbl: '立即同步滴答清单与云效来源', run: () => $('#btnSyncNow').click() },
+        { lbl: '立即同步已接入的外部来源', run: () => $('#btnSyncNow').click() },
         {
           lbl: `重新探测 ${stCount} 个本地智能体工位`,
           run: () => runGuardedAction('refreshProbes', null, async () => {
@@ -30698,14 +30709,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (event === 'app:open-settings') { $('#btnSettings').click(); return; }
     if (event === 'quick_capture:open') { window.StarHelmSmart?.openQuickCapture?.(); return; }
     if (event === 'widget:focus-task' && payload?.taskId) {
-      jumpToTask(payload.taskId);
+      const tid = payload.taskId;
+      if ((ui.snap?.tasks || []).some(t => t.id === tid)) {
+        jumpToTask(tid);
+      } else {
+        refreshSnapshot().then(() => jumpToTask(tid)).catch(() => {});
+      }
       return;
     }
     if (event === 'task:due-reminder' && payload?.taskId) {
       toast(`到期提醒：「${payload.title || '待办'}」`, {
         kind: 'warn',
-        undoLabel: '查看',
-        onUndo: () => jumpToTask(payload.taskId),
+        actionLabel: '查看',
+        onAction: () => jumpToTask(payload.taskId),
       });
       return;
     }

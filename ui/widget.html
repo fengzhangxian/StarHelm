@@ -80,6 +80,7 @@
           <button type="button" class="w-chip active" data-due="today">今天</button>
           <button type="button" class="w-chip" data-due="tomorrow">明天</button>
           <button type="button" class="w-chip" data-due="none">无日期</button>
+          <button type="button" class="w-chip active" id="wCustomDueChip" hidden title="点击清除自定义截止时间"></button>
         </div>
         <div class="w-prio-group" id="wPrioGroup" title="优先级">
           <button type="button" class="w-prio-dot p0 active" data-prio="0" title="无优先级"></button>
@@ -104,6 +105,9 @@
 
   <!-- Subtle Centered Footer Count -->
   <footer class="w-footer" id="wFooter">今天 (0)</footer>
+
+  <!-- Right-Click Task Context Menu -->
+  <div class="w-popover w-ctx-menu" id="wCtxMenu" hidden></div>
 
   <!-- Undo / Feedback Toast -->
   <div class="w-toast" id="wToast" hidden>

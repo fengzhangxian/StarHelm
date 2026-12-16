@@ -201,10 +201,10 @@ export function subscribePushDeepLinks(
     const id = String(resp.notification.request.identifier || '');
     if (id && id === lastHandledId) return;
     const data = resp.notification.request.content.data as Partial<PushDeepLinkTarget> | undefined;
-    if (data?.hostId && data?.targetType) {
+    if (data?.targetType && (data?.hostId || data?.targetId)) {
       if (id) lastHandledId = id;
       onTarget({
-        hostId: String(data.hostId),
+        hostId: String(data.hostId || ''),
         targetType: data.targetType === 'codereview' ? 'codereview' : 'task',
         targetId: String(data.targetId || ''),
       });

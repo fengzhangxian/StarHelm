@@ -31,7 +31,7 @@ interface QuickCreateSheetProps {
   canDispatch?: boolean;
   onClose: () => void;
   onCreate: (payload: QuickCreatePayload) => Promise<void>;
-  onAiParse?: (rawText: string) => Promise<QuickCaptureAIResult | null>;
+  onAiParse?: (rawText: string, hasImage: boolean) => Promise<QuickCaptureAIResult | null>;
 }
 
 const PRIO_ITEMS = [
@@ -56,6 +56,7 @@ export function QuickCreateSheet({
   const [duePreset, setDuePreset] = useState<'today' | 'tomorrow' | 'none'>('today');
   const [customDue, setCustomDue] = useState('');
   const [priority, setPriority] = useState<number>(0);
+  const [prioManuallySet, setPrioManuallySet] = useState(false);
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiNote, setAiNote] = useState('');
@@ -77,23 +78,30 @@ export function QuickCreateSheet({
     setErr('');
     setAiBusy(true);
     setAiNote('AI 正在分析标题、时间与优先级…');
+    const preLocalDue = parseLocalQuickInput(raw, 'none', 0, { stripTokens: false }).due;
     try {
       if (connected && onAiParse) {
-        const res = await onAiParse(raw);
+        const res = await onAiParse(raw, Boolean(image));
         if (res) {
           if (res.title) setTitle(res.title);
           if (res.description) setDesc(res.description);
-          if (typeof res.priority === 'number' && res.priority > 0) setPriority(res.priority);
-          if (res.due) setCustomDue(res.due);
+          if (typeof res.priority === 'number' && res.priority > 0) {
+            setPriority(res.priority);
+            setPrioManuallySet(true);
+          }
+          const resolvedDue = (res.due || '').trim() || preLocalDue;
+          if (resolvedDue) setCustomDue(resolvedDue);
           setAiNote(
-            res.due
-              ? `AI 已补全 · 截止 ${res.due}${res.engine ? ` · ${res.engine}` : ''}`
+            resolvedDue
+              ? `AI 已补全 · 截止 ${resolvedDue}${res.engine ? ` · ${res.engine}` : ''}`
               : `AI 已整理结构化内容${res.engine ? ` · ${res.engine}` : ''}`,
           );
           return;
         }
       }
-      const local = parseLocalQuickInput(title || raw, duePreset, priority);
+      const local = parseLocalQuickInput(title || raw, duePreset, priority, {
+        respectExplicitPriority: prioManuallySet,
+      });
       setTitle(local.title);
       setPriority(local.priority);
       if (local.due) setCustomDue(local.due);
@@ -112,6 +120,7 @@ export function QuickCreateSheet({
     setDuePreset('today');
     setCustomDue('');
     setPriority(0);
+    setPrioManuallySet(false);
     setImage(null);
     setAiNote('');
     setErr('');
@@ -122,13 +131,15 @@ export function QuickCreateSheet({
     if (!title.trim() || submitting) return;
     setErr('');
     try {
-      const parsed = parseLocalQuickInput(title.trim(), duePreset, priority);
+      const parsed = parseLocalQuickInput(title.trim(), duePreset, priority, {
+        respectExplicitPriority: prioManuallySet,
+      });
       await onCreate({
         title: parsed.title,
         description: desc.trim(),
         due: customDue || parsed.due,
         priority: parsed.priority,
-        image,
+        image: connected ? image : null,
         dispatchAfter,
       });
       resetAndClose();
@@ -242,7 +253,11 @@ export function QuickCreateSheet({
                     backgroundColor: active ? item.color : 'transparent',
                   },
                 ]}
-                onPress={() => setPriority(item.val)}
+                onPress={() => {
+                  setPriority(item.val);
+                  setPrioManuallySet(true);
+                }}
+                hitSlop={8}
                 accessibilityLabel={`优先级 ${item.label}`}
               />
             );
@@ -252,25 +267,27 @@ export function QuickCreateSheet({
 
       {aiNote ? <Text style={{ color: theme.accent, fontSize: 12, marginBottom: 8 }}>{aiNote}</Text> : null}
 
-      <View style={styles.mediaRow}>
-        <Pressable
-          style={[styles.imgBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
-          onPress={handlePick}
-        >
-          <Ionicons name="image-outline" size={14} color={theme.text2} />
-          <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '500' }}>
-            {image ? '更换截图' : '附带截图'}
-          </Text>
-        </Pressable>
-        {image && (
-          <View style={styles.thumbWrap}>
-            <Image source={{ uri: image.uri }} style={styles.thumb} />
-            <Pressable onPress={() => setImage(null)}>
-              <Text style={{ color: theme.err, fontSize: 12 }}>移除</Text>
-            </Pressable>
-          </View>
-        )}
-      </View>
+      {connected ? (
+        <View style={styles.mediaRow}>
+          <Pressable
+            style={[styles.imgBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
+            onPress={handlePick}
+          >
+            <Ionicons name="image-outline" size={14} color={theme.text2} />
+            <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '500' }}>
+              {image ? '更换截图' : '附带截图'}
+            </Text>
+          </Pressable>
+          {image && (
+            <View style={styles.thumbWrap}>
+              <Image source={{ uri: image.uri }} style={styles.thumb} />
+              <Pressable onPress={() => setImage(null)}>
+                <Text style={{ color: theme.err, fontSize: 12 }}>移除</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      ) : null}
 
       {err ? <Text style={{ color: theme.err, fontSize: 12, marginBottom: 8 }}>{err}</Text> : null}
 

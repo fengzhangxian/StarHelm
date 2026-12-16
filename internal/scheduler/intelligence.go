@@ -7845,8 +7845,9 @@ func intelMatchProjectName(text string, knownProjects []string) string {
 func intelBuildQuickCapturePrompt(rawText string, hasImage bool, knownProjects []string) string {
 	var b strings.Builder
 	b.WriteString("请把下面这段零散速记/报错日志/会议记录整理为结构化研发任务草稿。\n")
+	b.WriteString("当前本地时间：" + time.Now().In(time.Local).Format("2006-01-02 15:04 (Mon)") + "\n")
 	b.WriteString("只输出合法 JSON 对象：\n")
-	b.WriteString(`{"title":"简洁标题（<=48字）","description":"整理后的清晰描述","priority":1,"project":"匹配到的项目名或空","tags":["标签1"]}` + "\n")
+	b.WriteString(`{"title":"简洁标题（<=48字，去掉日期时间词）","description":"整理后的清晰描述","due":"YYYY-MM-DD HH:MM 或 YYYY-MM-DD（原文未提时间则为空）","priority":1,"project":"匹配到的项目名或空","tags":["标签1"]}` + "\n")
 	b.WriteString("priority 仅允许 0(无)、1(低)、3(中/重要)、5(高/紧急)。\n")
 	if len(knownProjects) > 0 {
 		sample := knownProjects
@@ -7870,6 +7871,7 @@ func intelParseQuickCaptureJSON(raw, fallbackDesc string) (domain.QuickCaptureDr
 	var payload struct {
 		Title       string `json:"title"`
 		Description string `json:"description"`
+		Due         string `json:"due"`
 		Priority    any    `json:"priority"`
 		Project     string `json:"project"`
 		Tags        any    `json:"tags"`
@@ -7919,9 +7921,14 @@ func intelParseQuickCaptureJSON(raw, fallbackDesc string) (domain.QuickCaptureDr
 		}
 	}
 	tags := intelCleanTags(rawTags)
+	due := strings.TrimSpace(payload.Due)
+	if due == "" {
+		due = extractHeuristicDue(fallbackDesc, time.Now().In(time.Local))
+	}
 	return domain.QuickCaptureDraft{
 		Title:       title,
 		Description: desc,
+		Due:         due,
 		Priority:    prio,
 		Project:     strings.TrimSpace(payload.Project),
 		Tags:        tags,
@@ -7985,6 +7992,7 @@ func intelHeuristicQuickCapture(rawText string, hasImage bool, knownProjects []s
 	return domain.QuickCaptureDraft{
 		Title:       title,
 		Description: desc,
+		Due:         extractHeuristicDue(rawText, time.Now().In(time.Local)),
 		Priority:    priority,
 		Project:     project,
 		Tags:        tags,

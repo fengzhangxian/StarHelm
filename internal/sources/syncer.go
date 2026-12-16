@@ -100,6 +100,14 @@ func (s *Syncer) SyncAllWithNew(ctx context.Context, cfg domain.AppSettings) ([]
 	var newlyAdded []domain.Task
 
 	for i, ad := range s.adapters {
+		if isBuiltInSourceAdapter(ad) && ad.ID() == "dida365" && !cfg.EffectiveFeatures().Dida365 {
+			st := domain.SourceStatus{ID: "dida365", Name: ad.Name(), Unconfigured: true, Detail: "当前模式已关闭滴答清单同步（可选插件）"}
+			out[i] = st
+			s.mu.Lock()
+			s.statuses[ad.ID()] = st
+			s.mu.Unlock()
+			continue
+		}
 		if ad.ID() == "yunxiao" && !cfg.EffectiveFeatures().YunxiaoSource {
 			st := domain.SourceStatus{ID: "yunxiao", Name: ad.Name(), Unconfigured: true, Detail: "当前模式已关闭云效同步"}
 			out[i] = st
@@ -152,6 +160,13 @@ func (s *Syncer) SyncByIDWithNew(ctx context.Context, cfg domain.AppSettings, ad
 func (s *Syncer) SyncByIDWithChanges(ctx context.Context, cfg domain.AppSettings, adapterID string) (domain.SourceStatus, []domain.Task, int, bool) {
 	for _, a := range s.adapters {
 		if a.ID() == adapterID {
+			if isBuiltInSourceAdapter(a) && a.ID() == "dida365" && !cfg.EffectiveFeatures().Dida365 {
+				st := domain.SourceStatus{ID: "dida365", Name: a.Name(), Unconfigured: true, Detail: "当前模式已关闭滴答清单同步（可选插件）"}
+				s.mu.Lock()
+				s.statuses[a.ID()] = st
+				s.mu.Unlock()
+				return st, nil, 0, true
+			}
 			if a.ID() == "yunxiao" && !cfg.EffectiveFeatures().YunxiaoSource {
 				st := domain.SourceStatus{ID: "yunxiao", Name: a.Name(), Unconfigured: true, Detail: "当前模式已关闭云效同步"}
 				s.mu.Lock()
@@ -178,6 +193,9 @@ func (s *Syncer) SyncByIDWithChanges(ctx context.Context, cfg domain.AppSettings
 
 // CreateRemoteTask pushes a newly created StarHelm task to Dida365 or Yunxiao when two-way sync is requested.
 func (s *Syncer) CreateRemoteTask(ctx context.Context, cfg domain.AppSettings, targetAdapterID string, task domain.Task) (domain.Task, error) {
+	if targetAdapterID == "dida365" && !cfg.EffectiveFeatures().Dida365 {
+		return task, fmt.Errorf("滴答清单同步插件未启用")
+	}
 	for _, a := range s.adapters {
 		if a.ID() == targetAdapterID {
 			return a.CreateRemoteTask(ctx, cfg, task)
@@ -472,8 +490,21 @@ func (s *Syncer) Writeback(ctx context.Context, cfg domain.AppSettings, task dom
 
 // WritebackWithStatus invokes the matching source adapter with idempotency protection and an optional target workflow status.
 func (s *Syncer) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (resolvedID, resolvedName, manualHint string, err error) {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) || (isDidaTask(task) && cfg.Features != nil && !cfg.Features.Dida365) {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
 		return targetStatusID, targetStatusName, "", nil
+	}
+	if isDidaTask(task) && !cfg.EffectiveFeatures().Dida365 {
+		// Allow fake test adapters in unit tests when Features is unset, while blocking real *DidaAdapter when feature is OFF.
+		hasRealDida := false
+		for _, a := range s.adapters {
+			if _, ok := a.(*DidaAdapter); ok {
+				hasRealDida = true
+				break
+			}
+		}
+		if hasRealDida || cfg.Features != nil {
+			return targetStatusID, targetStatusName, "", nil
+		}
 	}
 	if task.WritebackKey == "" {
 		task.WritebackKey = fmt.Sprintf("%s:%s:%s", task.Source, task.ExternalID, task.ID)

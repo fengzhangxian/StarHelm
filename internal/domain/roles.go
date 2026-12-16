@@ -102,16 +102,26 @@ func (cfg AppSettings) EffectiveRoleProfile() RoleProfile {
 	return NormalizeRoleProfile(string(cfg.RoleProfile))
 }
 
+func hasLegacyDidaSetup(cfg AppSettings) bool {
+	didaEP := strings.TrimSpace(cfg.DidaEndpoint)
+	return strings.TrimSpace(cfg.DidaToken) != "" ||
+		strings.TrimSpace(cfg.DidaMCPHeaders) != "" ||
+		(didaEP != "" && !strings.HasPrefix(didaEP, "https://mcp.dida365.com"))
+}
+
 // EffectiveFeatures returns the resolved feature flags, falling back to the role preset if unset.
 func (cfg AppSettings) EffectiveFeatures() FeatureFlags {
 	if cfg.Features != nil {
-		return *cfg.Features
+		f := *cfg.Features
+		// One-time upgrade migration: preserve Dida365 for existing users who already configured Dida credentials
+		// before Features.Dida365 existed; once DidaFeatureMigrated is persisted, explicit user toggles always win.
+		if !f.Dida365 && !cfg.DidaFeatureMigrated && hasLegacyDidaSetup(cfg) {
+			f.Dida365 = true
+		}
+		return f
 	}
 	f := FeaturesForRole(cfg.EffectiveRoleProfile())
-	// Preserve backward compatibility for existing setups/tests that already configured Dida365 credentials
-	// or a custom local Dida MCP endpoint without explicitly setting Features; virgin installs default Dida365 to false.
-	didaEP := strings.TrimSpace(cfg.DidaEndpoint)
-	if strings.TrimSpace(cfg.DidaToken) != "" || strings.TrimSpace(cfg.DidaMCPHeaders) != "" || (didaEP != "" && !strings.HasPrefix(didaEP, "https://mcp.dida365.com")) {
+	if !cfg.DidaFeatureMigrated && hasLegacyDidaSetup(cfg) {
 		f.Dida365 = true
 	}
 	return f

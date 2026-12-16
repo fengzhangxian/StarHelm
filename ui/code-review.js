@@ -2696,6 +2696,16 @@
     },
     onActivate() {
       loadReviews(!S.loaded);
+      const lastPollMs = S.stats?.lastPollAt ? Date.parse(S.stats.lastPollAt) : 0;
+      if (!S.syncing && (!lastPollMs || Date.now() - lastPollMs > 30000)) {
+        const core = C();
+        if (core?.callBackend) {
+          core.callBackend('syncCodeReviews', {}).then(res => {
+            if (res?.stats) applyStats(res.stats);
+            if (isPanelActive()) loadReviews(false);
+          }).catch(() => {});
+        }
+      }
     },
     onBackendEvent(payload) {
       if (payload && typeof payload === 'object' && payload.stats) {

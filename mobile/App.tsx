@@ -1037,6 +1037,9 @@ export default function App() {
       .then(async () => {
         if (cancelled) return;
         if (!bootDoneRef.current) setBootStatus('正在同步工位与最新任务…');
+        // Drain any offline widget completions / quick-adds BEFORE fetching fresh tasks so state never reverts.
+        const defSt = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
+        await drainWidgetAndOfflineQueues(client, defSt).catch(() => {});
         await refreshAllFromHost(client, activeHost.hostId);
         finishBoot('星舵已就绪');
         await registerPushTokenWithHost(client, notifPrefs).catch(() => {});
@@ -1088,18 +1091,35 @@ export default function App() {
     return () => sub.remove();
   }, [conn.state, activeHost, scheduleRefreshAllFromHost]);
 
+  const tasksRef = useRef<MobileTaskSummary[]>([]);
+  tasksRef.current = tasks;
+  const connStateRef = useRef(conn.state);
+  connStateRef.current = conn.state;
+  const openTaskDetailRef = useRef<(task: MobileTaskSummary) => Promise<void>>(async () => {});
+  const initialUrlHandledRef = useRef(false);
+  const pendingDeepLinkTaskIdRef = useRef<string>('');
+
   // Keep Android home screen widget and local due-date reminders continuously synchronized
   useEffect(() => {
     void syncTasksToHomeWidget(tasks);
-    void syncLocalDueReminders(tasks);
-  }, [tasks]);
+    void syncLocalDueReminders(tasks, activeHostId);
+    // Resolve cold-start starhelm://task/<id> once tasks hydrate from cache or host
+    const pendingId = pendingDeepLinkTaskIdRef.current;
+    if (pendingId) {
+      const hit = tasks.find(t => t.id === pendingId);
+      if (hit) {
+        pendingDeepLinkTaskIdRef.current = '';
+        void openTaskDetailRef.current(hit);
+      }
+    }
+  }, [tasks, activeHostId]);
 
   // Drain offline widget completions & offline quick-adds whenever desktop host connects
   useEffect(() => {
     if (conn.state !== 'connected' || !clientRef.current || !activeHost) return;
     const client = clientRef.current;
     const hostId = activeHost.hostId;
-    const defStation = bootstrap?.stations?.find(s => s.ready)?.id;
+    const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
     let cancelled = false;
     void drainWidgetAndOfflineQueues(client, defStation).then(res => {
       if (cancelled) return;
@@ -1107,10 +1127,21 @@ export default function App() {
         scheduleRefreshAllFromHost(client, hostId, 150);
       }
     });
+    const pendingId = pendingDeepLinkTaskIdRef.current;
+    if (pendingId) {
+      pendingDeepLinkTaskIdRef.current = '';
+      void client
+        .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: pendingId })
+        .then(res => {
+          const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+          if (det?.id) setSelectedTask(det);
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
     };
-  }, [conn.state, activeHost, bootstrap?.stations, scheduleRefreshAllFromHost]);
+  }, [conn.state, activeHost, scheduleRefreshAllFromHost]);
 
   // Resilient live-sync fallback for active tasks (running / needs_me / queued):
   // When WS pushes task:screen cleanly, this timer stays completely silent; if desktop is on an
@@ -1242,10 +1273,10 @@ export default function App() {
         const rawId = decodeURIComponent(url.slice('starhelm://task/'.length).split('?')[0] || '');
         if (rawId) {
           setTab('tasks');
-          const found = tasks.find(t => t.id === rawId);
+          const found = tasksRef.current.find(t => t.id === rawId);
           if (found) {
-            void openTaskDetail(found);
-          } else if (clientRef.current) {
+            void openTaskDetailRef.current(found);
+          } else if (clientRef.current && connStateRef.current === 'connected') {
             void clientRef.current
               .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: rawId })
               .then(res => {
@@ -1253,6 +1284,8 @@ export default function App() {
                 if (det?.id) setSelectedTask(det);
               })
               .catch(() => {});
+          } else {
+            pendingDeepLinkTaskIdRef.current = rawId;
           }
         }
         return;
@@ -1261,10 +1294,13 @@ export default function App() {
         setTab('tasks');
       }
     };
-    void Linking.getInitialURL().then(onUrl).catch(() => {});
+    if (!initialUrlHandledRef.current) {
+      initialUrlHandledRef.current = true;
+      void Linking.getInitialURL().then(onUrl).catch(() => {});
+    }
     const sub = Linking.addEventListener('url', ev => onUrl(ev.url));
     return () => sub.remove();
-  }, [identity, handlePair, tasks]);
+  }, [identity, handlePair]);
 
   const openTaskDetail = async (task: MobileTaskSummary) => {
     setSelectedTask({
@@ -1288,7 +1324,7 @@ export default function App() {
     setTaskScreenText('');
     setLastScreenUpdatedAt(undefined);
     lastWsScreenAtRef.current = 0;
-    if (!clientRef.current || conn.state !== 'connected') return;
+    if (!clientRef.current || connStateRef.current !== 'connected') return;
     try {
       const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: task.id });
       const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
@@ -1312,6 +1348,7 @@ export default function App() {
       }
     } catch {}
   };
+  openTaskDetailRef.current = openTaskDetail;
 
   const handleDispatchSubmit = async (p: DispatchPayload) => {
     if (!clientRef.current) return;
@@ -1392,12 +1429,12 @@ export default function App() {
     if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
   };
 
-  const handleQuickAiParse = async (rawText: string): Promise<QuickCaptureAIResult | null> => {
+  const handleQuickAiParse = async (rawText: string, hasImage = false): Promise<QuickCaptureAIResult | null> => {
     if (!clientRef.current || conn.state !== 'connected') return null;
     try {
       const res = await clientRef.current.call<QuickCaptureAIResult>(
         'mobile.parseQuickCapture',
-        { rawText, hasImage: false },
+        { rawText, hasImage },
         { timeoutMs: 25000 },
       );
       return res || null;

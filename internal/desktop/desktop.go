@@ -324,6 +324,13 @@ func (c *Controller) RequestQuit() {
 func (c *Controller) ForceQuit() {
 	c.quitting.Store(true)
 	c.pageTrusted.Store(false)
+	c.widgetTrusted.Store(false)
+	c.widgetMu.Lock()
+	if c.widgetBoundTmr != nil {
+		c.widgetBoundTmr.Stop()
+		c.widgetBoundTmr = nil
+	}
+	c.widgetMu.Unlock()
 	select {
 	case c.evalNotify <- struct{}{}:
 	default:
@@ -333,8 +340,11 @@ func (c *Controller) ForceQuit() {
 	default:
 	}
 	mygo.RunOnMain(func() {
-		// Explicitly destroy the native window BEFORE mygo.App.Quit() so ICoreWebView2Controller::Close()
+		// Explicitly destroy all native windows BEFORE mygo.App.Quit() so ICoreWebView2Controller::Close()
 		// runs synchronously and msedgewebview2.exe exits cleanly instead of lingering as an orphan!
+		if ww := c.widgetWin.Swap(nil); ww != nil && !ww.IsDestroyed() {
+			ww.Destroy()
+		}
 		if w := c.window.Swap(nil); w != nil && !w.IsDestroyed() {
 			w.Destroy()
 		}
@@ -775,12 +785,12 @@ func (c *Controller) PushEvent(event string, payload any) {
 		return
 	}
 	win := c.window.Load()
-	if win == nil || win.IsDestroyed() {
+	if (win == nil || win.IsDestroyed()) && !c.IsWidgetOpen() {
 		return
 	}
 	// Fast path: stream native PTY chunks over mygo.Event (fire-and-forget batched enqueue, zero CDP round-trip!).
 	if event == "task:pty" {
-		if !c.winVisible.Load() {
+		if win == nil || win.IsDestroyed() || !c.winVisible.Load() {
 			return
 		}
 		if m, ok := payload.(map[string]any); ok {
@@ -983,6 +993,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 		c.quitting.Store(true)
 		c.pageTrusted.Store(false)
+		c.widgetTrusted.Store(false)
 		select {
 		case c.evalNotify <- struct{}{}:
 		default:

@@ -35,11 +35,22 @@ func TestDida365OptionalPluginAndDesktopWidgetRPCs(t *testing.T) {
 		t.Fatal("expected legacy DidaToken setup to report configured")
 	}
 
-	// 3. Explicit Features.Dida365 = false disables Dida365 even if an old token remains saved
+	// 3. Upgrade migration: existing user with saved Features (pre-Dida365) + DidaToken keeps Dida365 until explicitly migrated
+	upgraded := legacy
+	fOld := domain.FeaturesForRole(domain.RoleDev)
+	fOld.Dida365 = false
+	upgraded.Features = &fOld
+	upgraded.DidaFeatureMigrated = false
+	if !upgraded.EffectiveFeatures().Dida365 {
+		t.Fatal("expected pre-migration saved settings with DidaToken to preserve Dida365 on upgrade")
+	}
+
+	// 3b. Explicit Features.Dida365 = false after migration disables Dida365 even if an old token remains saved
 	disabled := legacy
 	f := domain.FeaturesForRole(domain.RoleDev)
 	f.Dida365 = false
 	disabled.Features = &f
+	disabled.DidaFeatureMigrated = true
 	if disabled.EffectiveFeatures().Dida365 {
 		t.Fatal("expected explicit Features.Dida365=false to disable Dida365")
 	}

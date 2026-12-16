@@ -714,6 +714,7 @@ type AppSettings struct {
 	// Role Profile, Capability Flags, Onboarding & Zero-Dependency Cloud AI Assistant
 	RoleProfile         RoleProfile          `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
 	Features            *FeatureFlags        `json:"features,omitempty"`
+	DidaFeatureMigrated bool                 `json:"didaFeatureMigrated,omitempty"`
 	CodeReview          *CodeReviewConfig    `json:"codeReview,omitempty"`
 	Connect             *ConnectConfig       `json:"connect,omitempty"`
 	DesktopWidget       *DesktopWidgetConfig `json:"desktopWidget,omitempty"`
@@ -2164,6 +2165,7 @@ type WorktreeCleanupResult struct {
 type QuickCaptureDraft struct {
 	Title       string   `json:"title"`
 	Description string   `json:"description"`
+	Due         string   `json:"due,omitempty"`
 	Priority    int      `json:"priority"` // 0, 1, 3, 5
 	Project     string   `json:"project,omitempty"`
 	Tags        []string `json:"tags,omitempty"`

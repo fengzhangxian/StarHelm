@@ -51,6 +51,7 @@ func TestDueRemindersFireOnceAndRespectToggle(t *testing.T) {
 	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), notif, func(string, any) {})
 
 	now := time.Date(2026, 12, 16, 14, 30, 0, 0, time.Local)
+	sched.startedAt = now.Add(-1 * time.Hour)
 	if err := st.SaveTask(ctx, domain.Task{
 		ID:     "tsk_due_1",
 		Source: domain.SourceLocal,

@@ -20,19 +20,3 @@ func applyWidgetNativeStyle(win *mygo.Window, pinMode string) {
 		win.SetVisibleOnAllWorkspaces(true)
 	}
 }
-
-func clampWidgetBounds(x, y, w, h int, hasBounds bool) (int, int, int, int) {
-	if w < 300 {
-		w = 380
-	}
-	if h < 320 {
-		h = 620
-	}
-	if !hasBounds {
-		return 980, 72, w, h
-	}
-	if y < 0 {
-		y = 48
-	}
-	return x, y, w, h
-}

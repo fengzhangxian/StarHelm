@@ -164,6 +164,24 @@ func (m *Manager) RunLoop(ctx context.Context) {
 	// Recover any items left in "reviewing" or "queued" across an unexpected app restart.
 	m.recoverOnStartup(ctx)
 
+	// Run an initial poll shortly after startup (5s) instead of waiting a full pollIntervalSec (120s)
+	// so newly assigned MRs are picked up immediately after launch or restart.
+	startupTimer := time.NewTimer(5 * time.Second)
+	select {
+	case <-ctx.Done():
+		startupTimer.Stop()
+		return
+	case <-m.baseCtx.Done():
+		startupTimer.Stop()
+		return
+	case <-startupTimer.C:
+		cfg0, _ := m.store.LoadSettings(ctx)
+		cr0 := cfg0.EffectiveCodeReviewConfig()
+		if cfg0.EffectiveFeatures().CodeReview && cr0.AutoPollEnabled && cr0.PollIntervalSec > 0 {
+			_, _ = m.SyncNow(ctx, false)
+		}
+	}
+
 	for {
 		cfg, _ := m.store.LoadSettings(ctx)
 		enabled := cfg.EffectiveFeatures().CodeReview
@@ -173,8 +191,17 @@ func (m *Manager) RunLoop(ctx context.Context) {
 		if !enabled || !crCfg.AutoPollEnabled || crCfg.PollIntervalSec <= 0 {
 			wait = 30 * time.Second
 		} else {
-			wait = time.Duration(crCfg.PollIntervalSec) * time.Second
+			interval := time.Duration(crCfg.PollIntervalSec) * time.Second
+			wait = interval
 			m.mu.Lock()
+			if m.lastPollAt != nil {
+				elapsed := time.Since(*m.lastPollAt)
+				if elapsed >= interval {
+					wait = 1 * time.Second
+				} else if rem := interval - elapsed; rem < wait {
+					wait = rem
+				}
+			}
 			if m.retryAfterAt != nil && time.Now().Before(*m.retryAfterAt) {
 				rem := time.Until(*m.retryAfterAt)
 				if rem > wait {
@@ -194,14 +221,15 @@ func (m *Manager) RunLoop(ctx context.Context) {
 			return
 		case <-m.wakeCh:
 			timer.Stop()
-			// Re-check immediately after feature enabled or settings changed.
+			// Re-check immediately after feature enabled or settings changed; never starve polling by resetting timer.
 			cfg2, _ := m.store.LoadSettings(ctx)
 			crCfg2 := cfg2.EffectiveCodeReviewConfig()
 			if cfg2.EffectiveFeatures().CodeReview && crCfg2.AutoPollEnabled && crCfg2.PollIntervalSec > 0 {
+				interval2 := time.Duration(crCfg2.PollIntervalSec) * time.Second
 				m.mu.Lock()
-				neverPolled := m.lastPollAt == nil
+				dueNow := m.lastPollAt == nil || time.Since(*m.lastPollAt) >= interval2
 				m.mu.Unlock()
-				if neverPolled {
+				if dueNow {
 					_, _ = m.SyncNow(ctx, false)
 				}
 			}

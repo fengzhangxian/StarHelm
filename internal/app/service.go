@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -245,6 +246,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				f := next.EffectiveFeatures()
 				next.Features = &f
 			}
+			// Mark Dida365 feature migration complete whenever settings are explicitly saved so user toggles always persist.
+			next.DidaFeatureMigrated = true
 			// Preserve & normalize optional CodeReviewConfig; stamp EnabledAt on first activation so old MRs never flood.
 			if next.CodeReview == nil && cur.CodeReview != nil {
 				copied := *cur.CodeReview
@@ -360,12 +363,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				normConn := domain.NormalizeConnectConfig(next.Connect)
 				next.Connect = &normConn
 			}
-			if next.DesktopWidget == nil && cur.DesktopWidget != nil {
-				copied := *cur.DesktopWidget
-				next.DesktopWidget = &copied
+			// Preserve server-owned DesktopWidget runtime bounds/state unless explicitly patched by dedicated widget RPCs
+			// so stale Settings modal drafts never overwrite concurrent widget drags, locks, opacity, or enabled state.
+			if cur.DesktopWidget != nil {
+				mergedW := domain.NormalizeDesktopWidgetConfig(cur.DesktopWidget)
+				if next.DesktopWidget != nil {
+					if rawKeys != nil {
+						if _, hasDW := rawKeys["desktopWidget"]; hasDW {
+							mergedW.DueReminderEnabled = next.DesktopWidget.DueReminderEnabled
+						}
+					}
+				}
+				next.DesktopWidget = &mergedW
+			} else {
+				normWidget := domain.NormalizeDesktopWidgetConfig(next.DesktopWidget)
+				next.DesktopWidget = &normWidget
 			}
-			normWidget := domain.NormalizeDesktopWidgetConfig(next.DesktopWidget)
-			next.DesktopWidget = &normWidget
 			*cur = next
 			return nil
 		})
@@ -388,6 +401,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			if cfg.GlassEnabled != prevCfg.GlassEnabled || cfg.BlurStrength != prevCfg.BlurStrength || cfg.ColorMode != prevCfg.ColorMode || cfg.ThemeID != prevCfg.ThemeID {
 				s.ctrl.ApplyVibrancy(cfg.GlassEnabled, cfg.BlurStrength, cfg.ColorMode)
+				if cfg.DesktopWidget != nil && cfg.DesktopWidget.Enabled {
+					s.ctrl.ApplyWidgetOptions(desktopWidgetOptionsFrom(*cfg.DesktopWidget, cfg.ColorMode))
+				}
 			}
 			if strings.TrimSpace(cfg.QuickCaptureHotkey) != strings.TrimSpace(prevCfg.QuickCaptureHotkey) {
 				s.ctrl.SetQuickCaptureHotkey(cfg.QuickCaptureHotkey)
@@ -417,6 +433,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		probesChanged := stationPathChanged ||
 			cfg.EffectiveFeatures().CLIStations != prevCfg.EffectiveFeatures().CLIStations ||
 			cfg.EffectiveFeatures().CloudAIStation != prevCfg.EffectiveFeatures().CloudAIStation ||
+			cfg.EffectiveFeatures().Dida365 != prevCfg.EffectiveFeatures().Dida365 ||
+			cfg.EffectiveFeatures().YunxiaoSource != prevCfg.EffectiveFeatures().YunxiaoSource ||
 			cfg.CloudAIBaseURL != prevCfg.CloudAIBaseURL ||
 			cfg.CloudAIAPIKey != prevCfg.CloudAIAPIKey ||
 			cfg.CloudAIModel != prevCfg.CloudAIModel ||
@@ -446,7 +464,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		} else {
 			s.sched.InvalidateDingTalkCache()
 		}
-		filtersChanged := !reflect.DeepEqual(cfg.DidaIncludeLists, prevCfg.DidaIncludeLists) ||
+		didaOn := cfg.EffectiveFeatures().Dida365
+		didaEnabledNow := didaOn && !prevCfg.EffectiveFeatures().Dida365
+		didaFiltersChanged := didaOn && (!reflect.DeepEqual(cfg.DidaIncludeLists, prevCfg.DidaIncludeLists) ||
 			!reflect.DeepEqual(cfg.ExcludedDidaLists, prevCfg.ExcludedDidaLists) ||
 			cfg.DidaIncludeInbox != prevCfg.DidaIncludeInbox ||
 			!reflect.DeepEqual(cfg.DidaKinds, prevCfg.DidaKinds) ||
@@ -455,7 +475,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			cfg.DidaTimeRange != prevCfg.DidaTimeRange ||
 			cfg.DidaStartDate != prevCfg.DidaStartDate ||
 			cfg.DidaEndDate != prevCfg.DidaEndDate ||
-			!reflect.DeepEqual(cfg.DidaStatuses, prevCfg.DidaStatuses) ||
+			!reflect.DeepEqual(cfg.DidaStatuses, prevCfg.DidaStatuses))
+		filtersChanged := didaEnabledNow || didaFiltersChanged ||
 			!reflect.DeepEqual(cfg.IncludedYXProjects, prevCfg.IncludedYXProjects) ||
 			!reflect.DeepEqual(cfg.YunxiaoCategories, prevCfg.YunxiaoCategories) ||
 			cfg.YunxiaoScope != prevCfg.YunxiaoScope ||
@@ -501,6 +522,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			c.DidaToken = res.AccessToken
 			c.DidaRefreshToken = res.RefreshToken
 			c.DidaTokenExpiresAt = res.ExpiresAt
+			f := c.EffectiveFeatures()
+			f.Dida365 = true
+			c.Features = &f
+			c.DidaFeatureMigrated = true
 			return nil
 		}); err != nil {
 			return nil, err
@@ -3688,25 +3713,72 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return map[string]any{"config": wCfg}, nil
 
 	case "getDesktopWidgetState":
-		snap, err := s.sched.Snapshot(ctx)
+		cfg, err := s.store.LoadSettings(ctx)
 		if err != nil {
 			return nil, err
 		}
-		wCfg := domain.NormalizeDesktopWidgetConfig(snap.Settings.DesktopWidget)
+		lightTasks, err := s.store.ListTasksLight(ctx)
+		if err != nil {
+			return nil, err
+		}
+		wCfg := domain.NormalizeDesktopWidgetConfig(cfg.DesktopWidget)
 		defaultStation := ""
-		for _, st := range snap.Stations {
+		for _, st := range s.sched.StationProbesSnapshot() {
 			if st.Ready {
 				defaultStation = string(st.ID)
 				break
 			}
 		}
+		type widgetTaskItem struct {
+			ID          string            `json:"id"`
+			Title       string            `json:"title"`
+			Status      domain.TaskStatus `json:"st"`
+			Source      domain.SourceKind `json:"source"`
+			DueAt       string            `json:"due,omitempty"`
+			Priority    int               `json:"priority"`
+			UpdatedAt   time.Time         `json:"updatedAt"`
+			CompletedAt *time.Time        `json:"completedAt,omitempty"`
+		}
+		var activeItems []widgetTaskItem
+		var doneItems []widgetTaskItem
+		for _, t := range lightTasks {
+			switch t.Status {
+			case domain.StatusArchived, domain.StatusCancelled, domain.StatusShelved:
+				continue
+			case domain.StatusDone:
+				doneItems = append(doneItems, widgetTaskItem{
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source,
+					DueAt: t.DueAt, Priority: t.Priority, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+				})
+			default:
+				activeItems = append(activeItems, widgetTaskItem{
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source,
+					DueAt: t.DueAt, Priority: t.Priority, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+				})
+			}
+		}
+		sort.Slice(doneItems, func(i, j int) bool {
+			ti, tj := doneItems[i].UpdatedAt, doneItems[j].UpdatedAt
+			if doneItems[i].CompletedAt != nil {
+				ti = *doneItems[i].CompletedAt
+			}
+			if doneItems[j].CompletedAt != nil {
+				tj = *doneItems[j].CompletedAt
+			}
+			return ti.After(tj)
+		})
+		if len(doneItems) > 30 {
+			doneItems = doneItems[:30]
+		}
+		widgetTasks := make([]widgetTaskItem, 0, len(activeItems)+len(doneItems))
+		widgetTasks = append(widgetTasks, activeItems...)
+		widgetTasks = append(widgetTasks, doneItems...)
 		return map[string]any{
 			"config":           wCfg,
-			"themeId":          snap.Settings.ThemeID,
-			"colorMode":        snap.Settings.ColorMode,
+			"themeId":          cfg.ThemeID,
+			"colorMode":        cfg.ColorMode,
 			"defaultStationId": defaultStation,
-			"stations":         snap.Stations,
-			"tasks":            snap.Tasks,
+			"tasks":            widgetTasks,
 		}, nil
 
 	case "focusMainTask":
@@ -3727,8 +3799,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
-		snap, _ := s.sched.Snapshot(ctx)
-		return map[string]any{"count": count, "snapshot": snap}, nil
+		return map[string]any{"count": count, "ok": true}, nil
 
 	case "previewAgentRollback":
 		var p struct {
@@ -5288,15 +5359,17 @@ func (s *Service) discoverLocalSkills(ctx context.Context) []localSkillEntry {
 
 func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) desktop.WidgetOptions {
 	return desktop.WidgetOptions{
-		Enabled:   cfg.Enabled,
-		PinMode:   cfg.PinMode,
-		Locked:    cfg.Locked,
-		Opacity:   cfg.Opacity,
-		X:         cfg.X,
-		Y:         cfg.Y,
-		Width:     cfg.Width,
-		Height:    cfg.Height,
-		HasBounds: cfg.HasBounds,
-		ColorMode: colorMode,
+		Enabled:       cfg.Enabled,
+		PinMode:       cfg.PinMode,
+		Locked:        cfg.Locked,
+		Opacity:       cfg.Opacity,
+		View:          cfg.View,
+		ShowCompleted: cfg.ShowCompleted,
+		X:             cfg.X,
+		Y:             cfg.Y,
+		Width:         cfg.Width,
+		Height:        cfg.Height,
+		HasBounds:     cfg.HasBounds,
+		ColorMode:     colorMode,
 	}
 }
