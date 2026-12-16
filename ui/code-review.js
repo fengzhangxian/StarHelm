@@ -24,6 +24,10 @@
     search: '',
     searchComposing: false,
     listDrawerOpen: false,
+    listCollapsed: (() => { try { return localStorage.getItem('starhelm_cr_list_collapsed') === '1'; } catch (_) { return false; } })(),
+    asideCollapsed: (() => { try { return localStorage.getItem('starhelm_cr_aside_collapsed') === '1'; } catch (_) { return false; } })(),
+    asideDrawerOpen: false,
+    summaryEditing: {}, // id -> bool
     detailTab: 'review', // review | diff | history
     commentFormatOverride: {}, // id -> inline_and_summary | global_only
     mrDescExpanded: {}, // id -> bool
@@ -118,6 +122,30 @@
     const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
     if (sec < 60) return `${sec}s`;
     return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}s`;
+  }
+
+  function splitFindingPath(fp) {
+    const clean = String(fp || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!clean) return { fileName: '', shortDir: '', fullPath: '' };
+    const parts = clean.split('/').filter(Boolean);
+    const fileName = parts.pop() || clean;
+    const dir = parts.join('/');
+    let shortDir = dir;
+    if (dir.length > 34 && parts.length > 2) {
+      shortDir = `…/${parts.slice(-2).join('/')}`;
+    }
+    return { fileName, shortDir, fullPath: clean };
+  }
+
+  function stripMdPreview(md) {
+    return String(md || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/^#+\s*/gm, '')
+      .replace(/[`*_>#~|]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
   function renderMdSafe(raw) {
@@ -644,6 +672,7 @@
       });
       if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
       if (res?.stats) S.stats = res.stats;
+      delete S.summaryEditing[item.id];
       const msg = asDraft
         ? '已保存草稿评论到云效'
         : (opinion === 'PASS' ? '已提交云效评审通过（PASS）' : (opinion === 'NOT_PASS' ? '已提交云效不通过（NOT_PASS）' : '已发布评审意见到云效'));
@@ -761,17 +790,20 @@
     }
 
     let oldLineNo = 0;
+    let newLineNo = 0;
     for (let i = 0; i < cap; i++) {
       const ln = allLines[i];
       if (ln.startsWith('@@')) {
-        const hm = /^@@ -(\d+)/.exec(ln);
+        const hm = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(ln);
         oldLineNo = hm ? Number(hm[1]) : 0;
+        newLineNo = hm ? Number(hm[2]) : 0;
         out.push(`<div class="cr-diff-line is-hunk">${esc(ln)}</div>`);
         continue;
       }
       const m = /^L(\d+):\s?(.*)$/.exec(ln);
       if (m) {
         const lineNo = Number(m[1]);
+        newLineNo = lineNo + 1;
         const code = m[2];
         const isAdd = code.startsWith('+');
         const isDel = code.startsWith('-');
@@ -797,12 +829,38 @@
         const delLn = oldLineNo > 0 ? oldLineNo++ : '';
         out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln is-old">${delLn}</span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
       } else if (ln.startsWith('+')) {
+        const lineNo = newLineNo > 0 ? newLineNo++ : 0;
         const { sign, rest } = splitDiffCodeSign(ln);
-        out.push(`<div class="cr-diff-line is-add"><span class="cr-diff-ln"></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
+        const hasF = lineNo > 0 && findingsByLine.has(lineNo);
+        const addBtn = !isWorking && lineNo > 0
+          ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${esc(filePath)}" title="在第 ${lineNo} 行添加评审意见">+</button>`
+          : '';
+        out.push(`<div class="cr-diff-line is-add${hasF ? ' has-finding' : ''}"${lineNo > 0 ? ` data-cr-diff-line="${lineNo}" data-cr-diff-file="${esc(filePath)}"` : ''}><span class="cr-diff-ln">${addBtn}<span>${lineNo || ''}</span></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
+        if (hasF) {
+          for (const entry of findingsByLine.get(lineNo)) {
+            out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
+          }
+        }
+        if (draft && lineNo > 0 && draft.line === lineNo) {
+          out.push(renderInlineComposerHTML(draft));
+        }
       } else {
         if (oldLineNo > 0) oldLineNo++;
+        const lineNo = newLineNo > 0 ? newLineNo++ : 0;
         const { sign, rest } = splitDiffCodeSign(ln);
-        out.push(`<div class="cr-diff-line"><span class="cr-diff-ln"></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
+        const hasF = lineNo > 0 && findingsByLine.has(lineNo);
+        const addBtn = !isWorking && lineNo > 0
+          ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${esc(filePath)}" title="在第 ${lineNo} 行添加评审意见">+</button>`
+          : '';
+        out.push(`<div class="cr-diff-line${hasF ? ' has-finding' : ''}"${lineNo > 0 ? ` data-cr-diff-line="${lineNo}" data-cr-diff-file="${esc(filePath)}"` : ''}><span class="cr-diff-ln">${addBtn}<span>${lineNo || ''}</span></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
+        if (hasF) {
+          for (const entry of findingsByLine.get(lineNo)) {
+            out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
+          }
+        }
+        if (draft && lineNo > 0 && draft.line === lineNo) {
+          out.push(renderInlineComposerHTML(draft));
+        }
       }
     }
     if (allLines.length > cap) {
@@ -858,9 +916,11 @@
             <span>${esc(base)}</span>
             ${fCnt > 0 ? `<span class="cr-tree-fbadge">${fCnt}</span>` : ''}
           </div>
-          ${dir ? `<div class="cr-diff-tree-dir">${esc(dir)}</div>` : ''}
+          <div class="cr-diff-tree-sub">
+            <span class="cr-diff-tree-dir">${esc(dir || '根目录')}</span>
+            <span class="cr-diff-tree-stat">${f.added ? `<em class="cr-stat-add">+${f.added}</em>` : ''}${f.deletedLines ? `<em class="cr-stat-del">-${f.deletedLines}</em>` : ''}${!f.added && !f.deletedLines ? '<em class="cr-muted">0</em>' : ''}</span>
+          </div>
         </div>
-        <span class="cr-diff-tree-stat">${f.added ? `<em class="cr-stat-add">+${f.added}</em>` : ''}${f.deletedLines ? `<em class="cr-stat-del">-${f.deletedLines}</em>` : ''}${!f.added && !f.deletedLines ? '<em class="cr-muted">0</em>' : ''}</span>
       </div>`;
     }).join('');
   }
@@ -901,13 +961,14 @@
     const statusTag = selStat.newFile ? '<span class="cr-pill is-ok">新增</span>'
       : (selStat.deleted ? '<span class="cr-pill is-err">删除</span>'
         : (selStat.renamed ? '<span class="cr-pill is-info">重命名</span>' : ''));
+    const selParts = splitFindingPath(selStat.path);
 
     return `
       <div class="cr-diff-workbench">
         <aside class="cr-diff-tree">
           <div class="cr-diff-tree-hd">
             <div class="cr-diff-progress-row">
-              <span class="cr-diff-progress-txt">已审 <strong>${reviewedCount}</strong> / ${files.length}</span>
+              <span class="cr-diff-progress-txt">已审 <strong>${reviewedCount}</strong> / ${files.length}${item.changedFiles > files.length ? `（共 ${item.changedFiles}）` : ''}</span>
               <div class="cr-diff-tree-filters">
                 <button type="button" class="cr-mini-flt${S.diffFileFilter === 'all' ? ' active' : ''}" data-cr-diff-flt="all">全部</button>
                 <button type="button" class="cr-mini-flt${S.diffFileFilter === 'unreviewed' ? ' active' : ''}" data-cr-diff-flt="unreviewed">未审</button>
@@ -923,14 +984,15 @@
         <div class="cr-diff-viewer">
           <div class="cr-diff-viewer-hd">
             <div class="cr-diff-viewer-path" title="${esc(selStat.path)}">
-              <code>${esc(selStat.path)}</code>
+              <span class="cr-diff-vh-file">${esc(selParts.fileName || selStat.path)}</span>
+              ${selParts.shortDir ? `<span class="cr-diff-vh-dir">${esc(selParts.shortDir)}</span>` : ''}
               ${statusTag}
               <span class="cr-diff-viewer-stat">${selStat.added ? `<em class="cr-stat-add">+${selStat.added}</em>` : ''}${selStat.deletedLines ? `<em class="cr-stat-del">-${selStat.deletedLines}</em>` : ''}</span>
             </div>
             <div class="cr-diff-viewer-acts">
               <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(prevFile)}"${prevFile ? '' : ' disabled'} title="上一个文件 ([)">上一个</button>
               <button type="button" class="btn sm-mini-btn" data-cr-select-diff-file="${esc(nextFile)}"${nextFile ? '' : ' disabled'} title="下一个文件 (])">下一个</button>
-              <button type="button" class="btn sm-mini-btn${selReviewed ? ' is-reviewed-btn' : ' cr-mark-rev-btn'}" data-cr-mark-file-next="${esc(selStat.path)}" data-cr-next-file="${esc(nextUnreviewed ? nextUnreviewed.path : nextFile)}" title="快捷键 v">${selReviewed ? '✓ 已审' : (nextUnreviewed ? '标记已审并看下一个' : '标记已审')}</button>
+              <button type="button" class="btn sm-mini-btn${selReviewed ? ' is-reviewed-btn' : ' cr-mark-rev-btn'}" data-cr-mark-file-next="${esc(selStat.path)}" data-cr-next-file="${esc(nextUnreviewed ? nextUnreviewed.path : nextFile)}" title="快捷键 v">${selReviewed ? '✓ 已审' : (nextUnreviewed ? '已审 · 下一个' : '标记已审')}</button>
             </div>
           </div>
           <div class="cr-diff-viewer-body">
@@ -1007,6 +1069,7 @@
           </div>
           <div class="cr-empty-title">${S.items.length ? '选择一条 MR 查看评审详情' : '暂无代码评审记录'}</div>
           <div class="cr-empty-actions">
+            ${S.listCollapsed ? '<button type="button" class="btn" data-cr-toggle-list-collapse="1">展开左侧列表</button>' : ''}
             <button type="button" class="btn primary" data-cr-open-trigger="1">+ 手动评审 MR</button>
             <button type="button" class="btn" data-cr-sync="1">${S.syncing ? '同步中…' : '同步指派给我的 MR'}</button>
           </div>
@@ -1021,49 +1084,61 @@
     const blockerCnt = findings.filter(f => f.included !== false && f.severity === 'blocker').length;
     const isWorking = item.status === 'queued' || item.status === 'reviewing';
     const canSubmit = !isWorking && item.status !== 'closed' && item.status !== 'passed';
+    const isPublished = ['commented', 'passed', 'rejected'].includes(item.status);
+    const isSumEditing = Boolean(S.summaryEditing[item.id]) || (!isPublished && !isWorking);
     const shortSha = item.headCommitSha ? String(item.headCommitSha).slice(0, 7) : '';
 
-    const primaryActionHtml = (() => {
+    const decisionButtonsHtml = (() => {
       if (isWorking) {
         const stageTxt = item.progressText || item.stage || (item.status === 'reviewing' ? 'AI 正在只读分析改动…' : '等待空闲评审槽位…');
         const batchTxt = item.totalBatches > 1 && !String(stageTxt).includes('批次') ? ` · 批次 ${Math.min(item.totalBatches, (item.completedBatches || 0) + 1)}/${item.totalBatches}` : '';
         const startedIso = item.startedAt || item.updatedAt || '';
         const elapsedTxt = item.status === 'reviewing' ? fmtElapsedFromISO(startedIso) : '';
         return `
-          <span class="cr-pill is-accent cr-live-stage">
-            <span class="cr-spin-dot"></span>
-            <span>${esc(stageTxt)}${esc(batchTxt)}</span>
-            ${elapsedTxt ? `<span class="cr-elapsed" data-cr-started-at="${esc(startedIso)}">${esc(elapsedTxt)}</span>` : ''}
-          </span>
-          <button type="button" class="btn sm-mini-btn cr-stop-btn" data-cr-stop-review="${esc(item.id)}"${S.stoppingId === item.id ? ' disabled' : ''}>${S.stoppingId === item.id ? '停止中…' : '停止评审'}</button>`;
+          <div class="cr-live-card">
+            <div class="cr-live-card-top">
+              <span class="cr-spin-dot"></span>
+              <span class="cr-live-card-txt">${esc(stageTxt)}${esc(batchTxt)}</span>
+              ${elapsedTxt ? `<span class="cr-elapsed" data-cr-started-at="${esc(startedIso)}">${esc(elapsedTxt)}</span>` : ''}
+            </div>
+          </div>
+          <button type="button" class="btn cr-btn-block cr-stop-btn" data-cr-stop-review="${esc(item.id)}"${S.stoppingId === item.id ? ' disabled' : ''}>${S.stoppingId === item.id ? '停止中…' : '停止评审'}</button>`;
       }
       if (!canSubmit) {
-        return `<button type="button" class="btn" data-cr-toggle-rerun="1">重新评审</button>`;
+        return `<button type="button" class="btn cr-btn-block" data-cr-toggle-rerun="1">重新评审</button>`;
       }
       const hasIssues = includedCnt > 0;
       const preferNotPass = cfgCR.issueAction === 'not_pass' && blockerCnt > 0;
       if (item.status === 'draft_saved') {
         return `
-          <button type="button" class="btn primary" data-cr-submit="${preferNotPass ? 'NOT_PASS' : (hasIssues ? 'COMMENT_ONLY' : 'PASS')}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (hasIssues ? '正式发布草稿' : '确认通过 (PASS)')}</button>
-          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
-          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>`;
+          <button type="button" class="btn primary cr-btn-block" data-cr-submit="${preferNotPass ? 'NOT_PASS' : (hasIssues ? 'COMMENT_ONLY' : 'PASS')}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (hasIssues ? '正式发布草稿' : '确认通过 (PASS)')}</button>
+          <div class="cr-decision-row">
+            <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
+            <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+          </div>`;
       }
       if (item.status === 'failed') {
         return `
-          <button type="button" class="btn primary" data-cr-confirm-rerun="${esc(item.id)}">立即重试</button>
-          <button type="button" class="btn" data-cr-toggle-rerun="1">加重点重评</button>
-          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>手动通过</button>`;
+          <button type="button" class="btn primary cr-btn-block" data-cr-confirm-rerun="${esc(item.id)}">立即重试</button>
+          <div class="cr-decision-row">
+            <button type="button" class="btn" data-cr-toggle-rerun="1">加重点重评</button>
+            <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>手动通过</button>
+          </div>`;
       }
       if (!hasIssues) {
         return `
-          <button type="button" class="btn primary" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : '通过 (PASS)'}</button>
-          <button type="button" class="btn" data-cr-submit="COMMENT_ONLY"${S.submitting ? ' disabled' : ''}>仅发评论</button>
-          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>`;
+          <button type="button" class="btn primary cr-btn-block" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : '通过 (PASS)'}</button>
+          <div class="cr-decision-row">
+            <button type="button" class="btn" data-cr-submit="COMMENT_ONLY"${S.submitting ? ' disabled' : ''}>仅发评论</button>
+            <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+          </div>`;
       }
       return `
-        <button type="button" class="btn primary" data-cr-submit="${preferNotPass ? 'NOT_PASS' : 'COMMENT_ONLY'}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (preferNotPass ? `不通过 (${includedCnt})` : `发布意见 (${includedCnt})`)}</button>
-        <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
-        <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>`;
+        <button type="button" class="btn primary cr-btn-block" data-cr-submit="${preferNotPass ? 'NOT_PASS' : 'COMMENT_ONLY'}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (preferNotPass ? `不通过 (${includedCnt})` : `发布意见 (${includedCnt})`)}</button>
+        <div class="cr-decision-row">
+          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
+          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+        </div>`;
     })();
 
     const moreMenuHtml = S.menuOpenId === item.id ? `
@@ -1089,23 +1164,27 @@
 
     const rerunBarHtml = S.rerunOpen ? `
       <div class="cr-rerun-bar">
-        <input type="text" class="native-input" id="crRerunInput" value="${esc(S.rerunHint)}" placeholder="补充本次重评关注点（可选，如：重点核对空指针和事务边界）" />
-        <button type="button" class="btn primary" data-cr-confirm-rerun="${esc(item.id)}">开始重评</button>
-        <button type="button" class="btn" data-cr-toggle-rerun="1">取消</button>
+        <input type="text" class="native-input" id="crRerunInput" value="${esc(S.rerunHint)}" placeholder="补充重评关注点（可选）" />
+        <div class="cr-rerun-acts">
+          <button type="button" class="btn primary sm-mini-btn" data-cr-confirm-rerun="${esc(item.id)}">开始重评</button>
+          <button type="button" class="btn sm-mini-btn" data-cr-toggle-rerun="1">取消</button>
+        </div>
       </div>` : '';
 
-    const riskStripHtml = item.highRisk && Array.isArray(item.riskFlags) && item.riskFlags.length ? `
-      <div class="cr-risk-strip">
-        <span class="cr-risk-ico">⚠</span>
-        <div class="cr-risk-chips">
-          ${item.riskFlags.map(rf => `<span class="cr-risk-chip">${esc(rf)}</span>`).join('')}
+    const riskAsideHtml = item.highRisk && Array.isArray(item.riskFlags) && item.riskFlags.length ? `
+      <div class="cr-aside-sec">
+        <div class="cr-aside-lbl">
+          <span>风险护栏</span>
+          <span class="cr-aside-risk-cnt">${item.riskFlags.length} 项</span>
+        </div>
+        <div class="cr-risk-list">
+          ${item.riskFlags.map(rf => `<div class="cr-risk-row"><span class="cr-risk-dot"></span><span>${esc(rf)}</span></div>`).join('')}
         </div>
       </div>` : '';
 
     const errorStripHtml = item.status === 'failed' && item.errorMsg ? `
       <div class="cr-err-strip">
         <span>⚠ ${esc(item.errorMsg)}</span>
-        <button type="button" class="btn sm-mini-btn" data-cr-confirm-rerun="${esc(item.id)}">立即重试</button>
       </div>` : '';
 
     let tabBodyHtml = '';
@@ -1131,15 +1210,17 @@
     } else {
       const ordered = getOrderedFindings(item);
       const mrDescRaw = String(item.description || '').trim();
-      const mrDescLong = mrDescRaw.length > 180 || (mrDescRaw.match(/\n/g) || []).length >= 3;
+      const mrDescPreview = stripMdPreview(mrDescRaw);
       const mrDescOpen = Boolean(S.mrDescExpanded[item.id]);
       const mrDescHtml = mrDescRaw ? `
-        <div class="cr-mr-desc-card">
-          <div class="cr-mr-desc-hd">
-            <span class="cr-section-lbl">MR 说明</span>
-            ${mrDescLong ? `<button type="button" class="cr-link-btn" data-cr-toggle-desc="${esc(item.id)}">${mrDescOpen ? '收起' : '展开全部'}</button>` : ''}
-          </div>
-          <div class="cr-mr-desc-body cr-md-body${mrDescLong && !mrDescOpen ? ' is-clamped' : ''}">${renderMdSafe(mrDescRaw)}</div>
+        <div class="cr-mr-desc-bar${mrDescOpen ? ' is-open' : ''}">
+          <button type="button" class="cr-mr-desc-trigger" data-cr-toggle-desc="${esc(item.id)}" aria-expanded="${mrDescOpen ? 'true' : 'false'}">
+            <span class="cr-mr-desc-chev" aria-hidden="true">${mrDescOpen ? '▾' : '▸'}</span>
+            <span class="cr-mr-desc-lbl">MR 说明</span>
+            ${!mrDescOpen ? `<span class="cr-mr-desc-preview">${esc(mrDescPreview)}</span>` : ''}
+            <span class="cr-mr-desc-act">${mrDescOpen ? '收起' : '展开'}</span>
+          </button>
+          ${mrDescOpen ? `<div class="cr-mr-desc-body cr-md-body">${renderMdSafe(mrDescRaw)}</div>` : ''}
         </div>` : '';
 
       const addDraft = S.addingFinding && S.addingFinding.itemId === item.id ? S.addingFinding : null;
@@ -1172,23 +1253,30 @@
               const isBlocker = f.severity === 'blocker';
               const isEdit = S.editingFindingId === f.id;
               const locTxt = f.filePath ? `${f.filePath}${f.line > 0 ? ':' + f.line : ''}` : '全局';
+              const { fileName, shortDir, fullPath } = splitFindingPath(f.filePath);
+              const stateTags = [];
+              if (curFmt === 'inline_and_summary') {
+                stateTags.push(f.inlineValid
+                  ? '<span class="cr-f-state is-inline">行内</span>'
+                  : '<span class="cr-f-state" title="行号不在变更 hunk 内，提交时将自动合并进全局总结">合并全局</span>');
+              }
+              if (f.published) stateTags.push('<span class="cr-f-state is-ok">已发</span>');
+              else if (f.isDraft) stateTags.push('<span class="cr-f-state is-draft">草稿</span>');
               return `
-              <div class="cr-finding-card${inc ? '' : ' is-excluded'}${isBlocker ? ' is-blocker' : ''}">
+              <div class="cr-finding-card${inc ? '' : ' is-excluded'}${isBlocker ? ' is-blocker' : ''}${isEdit ? ' is-editing' : ''}">
                 <div class="cr-finding-hd">
                   <label class="cr-chk-wrap" title="勾选后将随评审一起提交到云效">
                     <input type="checkbox" data-cr-toggle-finding="${fIdx}"${inc ? ' checked' : ''}${isWorking ? ' disabled' : ''} />
                   </label>
                   <span class="cr-sev-pill ${isBlocker ? 'is-blocker' : 'is-sug'}">${isBlocker ? '需修改' : '建议'}</span>
                   ${f.filePath
-                    ? `<code class="cr-loc-chip" title="点击定位到变更 Diff" data-cr-jump-finding="${fIdx}">${esc(locTxt)}</code><button type="button" class="cr-copy-mini" title="复制位置" data-cr-copy-loc="${esc(locTxt)}">复制</button>`
-                    : `<code class="cr-loc-chip">${esc(locTxt)}</code>`}
-                  ${curFmt === 'inline_and_summary'
-                    ? (f.inlineValid
-                      ? '<span class="cr-anchor-tag is-inline">行内评论</span>'
-                      : '<span class="cr-anchor-tag is-global" title="行号不在变更 hunk 内，提交时将自动合并进全局总结">合并至全局</span>')
-                    : ''}
-                  ${f.published ? '<span class="cr-anchor-tag is-ok">已发</span>' : (f.isDraft ? '<span class="cr-anchor-tag is-draft">草稿</span>' : '')}
+                    ? `<button type="button" class="cr-loc-btn" title="点击定位到变更 Diff · ${esc(fullPath)}${f.line > 0 ? ':' + f.line : ''}" data-cr-jump-finding="${fIdx}">
+                        <span class="cr-loc-file">${esc(fileName)}</span>${f.line > 0 ? `<span class="cr-loc-line">:${f.line}</span>` : ''}${shortDir ? `<span class="cr-loc-dir">${esc(shortDir)}</span>` : ''}
+                      </button>`
+                    : `<span class="cr-loc-global">全局意见</span>`}
+                  ${stateTags.length ? `<span class="cr-f-states">${stateTags.join('<span class="cr-dot-sep">·</span>')}</span>` : ''}
                   <div class="cr-finding-acts">
+                    ${f.filePath ? `<button type="button" class="cr-link-btn" title="复制位置" data-cr-copy-loc="${esc(locTxt)}">复制</button>` : ''}
                     <button type="button" class="cr-link-btn" data-cr-edit-finding="${esc(f.id)}">${isEdit ? '完成' : '编辑'}</button>
                     <button type="button" class="cr-link-btn" data-cr-ignore-rule="${fIdx}" title="把这类问题记入当前仓库忽略规则，后续评审不再报">忽略此类</button>
                     ${!isWorking ? `<button type="button" class="cr-link-btn is-danger" data-cr-del-finding="${fIdx}" title="删除该条问题">删除</button>` : ''}
@@ -1221,17 +1309,6 @@
 
       tabBodyHtml = `
         ${mrDescHtml}
-        <div class="cr-summary-card">
-          <div class="cr-summary-hd">
-            <span class="cr-section-lbl">云效评审意见（可修改）</span>
-            <div class="cr-fmt-seg" role="tablist">
-              <button type="button" class="${curFmt === 'inline_and_summary' ? 'active' : ''}" data-cr-fmt="inline_and_summary">行内 + 总结</button>
-              <button type="button" class="${curFmt === 'global_only' ? 'active' : ''}" data-cr-fmt="global_only">仅全局评论</button>
-            </div>
-          </div>
-          <textarea class="native-ta cr-summary-ta" id="crSummaryTa" rows="3" data-cr-summary="${esc(item.id)}" placeholder="${isWorking ? '正在生成自然评审意见…' : '编辑将提交到云效的评审意见'}"${isWorking ? ' disabled' : ''}>${esc(item.summary || '')}</textarea>
-          ${item.writebackNote ? `<div class="cr-wb-note">${esc(item.writebackNote)}</div>` : ''}
-        </div>
         <div class="cr-findings-sec">
           <div class="cr-findings-sec-hd">
             <span class="cr-section-lbl">问题明细${findings.length ? ` (${includedCnt}/${findings.length})` : ''}</span>
@@ -1248,47 +1325,100 @@
         </div>`;
     }
 
+    const summaryAsideHtml = `
+      <div class="cr-aside-sec">
+        <div class="cr-aside-lbl">
+          <span>评审总结</span>
+          ${isPublished && !isWorking ? `<button type="button" class="cr-link-btn" data-cr-toggle-sum-edit="${esc(item.id)}">${S.summaryEditing[item.id] ? '完成编辑' : '修改重发'}</button>` : ''}
+        </div>
+        ${isWorking
+          ? `<div class="cr-summary-placeholder">正在生成自然评审意见…</div>`
+          : (isSumEditing
+            ? `<textarea class="native-ta cr-summary-ta" id="crSummaryTa" rows="6" data-cr-summary="${esc(item.id)}" placeholder="编辑将提交到云效的评审意见">${esc(item.summary || '')}</textarea>
+               <div class="cr-aside-fmt-row">
+                 <span class="cr-muted">评论方式</span>
+                 <div class="cr-fmt-seg" role="tablist">
+                   <button type="button" class="${curFmt === 'inline_and_summary' ? 'active' : ''}" data-cr-fmt="inline_and_summary">行内 + 总结</button>
+                   <button type="button" class="${curFmt === 'global_only' ? 'active' : ''}" data-cr-fmt="global_only">仅全局</button>
+                 </div>
+               </div>`
+            : `<div class="cr-summary-prose cr-md-body">${item.summary ? renderMdSafe(item.summary) : '<span class="cr-muted">暂无文字总结</span>'}</div>`)}
+        ${item.writebackNote ? `<div class="cr-wb-note">${esc(item.writebackNote)}</div>` : ''}
+      </div>`;
+
+    const metaRows = [
+      ['提交人', esc(item.authorName || '未知')],
+      ['改动规模', `${item.changedFiles || 0} 文件 · <em class="cr-stat-add">+${item.addedLines || 0}</em> <em class="cr-stat-del">-${item.deletedLines || 0}</em>`],
+    ];
+    if (item.linkedWorkitemSerial) metaRows.push(['关联单号', `<span class="cr-mono-val">${esc(item.linkedWorkitemSerial)}</span>`]);
+    if (shortSha) metaRows.push(['PatchSet', `<span class="cr-mono-val">${item.patchSetCount ? `v${item.patchSetCount} · ` : ''}${esc(shortSha)}</span>`]);
+    if (item.engine) metaRows.push(['评审引擎', `${esc(item.engine)}${item.durationMs ? ` · ${esc(fmtDur(item.durationMs))}` : ''}`]);
+    if (item.inspectedLocalRepo) metaRows.push(['本地核查', `已查 ${esc(item.inspectedLocalRepo)}`]);
+    if (item.lastReviewedAt || item.updatedAt) metaRows.push(['更新时间', esc(relTime(item.lastReviewedAt || item.updatedAt))]);
+
+    const wrapClasses = [
+      'cr-detail-wrap',
+      S.asideCollapsed ? 'is-aside-collapsed' : '',
+      S.asideDrawerOpen ? 'is-aside-drawer-open' : '',
+      S.detailTab === 'diff' ? 'is-diff-tab' : '',
+    ].filter(Boolean).join(' ');
+
     return `
-      <div class="cr-detail-wrap">
-        <div class="cr-detail-hd">
-          <div class="cr-detail-meta-row">
-            <span class="cr-repo-chip">${esc(item.repoName || item.repoId)}</span>
-            <span class="cr-mono-chip">#${esc(item.localId)}</span>
-            <span class="cr-pill is-${sm.tone}">${sm.spin ? '<span class="cr-spin-dot"></span>' : ''}${esc(sm.label)}</span>
-            ${item.sourceBranch || item.targetBranch ? `<span class="cr-branch-chip" title="${esc((item.sourceBranch || '?') + ' → ' + (item.targetBranch || '?'))}">${esc(item.sourceBranch || '?')} → ${esc(item.targetBranch || '?')}</span>` : ''}
-            ${shortSha ? `<span class="cr-mono-chip" title="PatchSet 版本">${item.patchSetCount ? `v${item.patchSetCount} · ` : ''}${esc(shortSha)}</span>` : ''}
-            ${item.linkedWorkitemSerial ? `<span class="cr-mono-chip">${esc(item.linkedWorkitemSerial)}</span>` : ''}
-            ${item.url ? `<button type="button" class="cr-ext-link" data-cr-open-url="${esc(item.url)}">云效打开 ↗</button>` : ''}
+      <div class="${wrapClasses}">
+        <div class="cr-center-col">
+          <div class="cr-center-hd">
+            <div class="cr-center-top">
+              <button type="button" class="btn sm-mini-btn cr-list-toggle-btn" data-cr-toggle-drawer="1" title="展开/收起 MR 列表">列表</button>
+              <button type="button" class="cr-pane-toggle${S.listCollapsed ? '' : ' is-active'}" data-cr-toggle-list-collapse="1" title="${S.listCollapsed ? '展开左侧 MR 列表' : '收起左侧 MR 列表'}" aria-label="切换左侧列表">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+              </button>
+              <span class="cr-hd-repo">${esc(item.repoName || item.repoId)}</span>
+              <span class="cr-hd-num">#${esc(item.localId)}</span>
+              <span class="cr-pill is-${sm.tone}">${sm.spin ? '<span class="cr-spin-dot"></span>' : ''}${esc(sm.label)}</span>
+              ${item.sourceBranch || item.targetBranch ? `<span class="cr-hd-branch" title="${esc((item.sourceBranch || '?') + ' → ' + (item.targetBranch || '?'))}">${esc(item.sourceBranch || '?')} → ${esc(item.targetBranch || '?')}</span>` : ''}
+              <div class="cr-center-top-r">
+                ${item.url ? `<button type="button" class="cr-ext-link" data-cr-open-url="${esc(item.url)}">云效打开 ↗</button>` : ''}
+                <button type="button" class="cr-pane-toggle cr-aside-toggle-btn${S.asideCollapsed ? '' : ' is-active'}" data-cr-toggle-aside-collapse="1" title="${S.asideCollapsed ? '展开右侧决策栏' : '收起右侧决策栏'}" aria-label="切换右侧决策栏">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+                  <span class="cr-aside-toggle-lbl">决策栏</span>
+                </button>
+              </div>
+            </div>
+            <h3 class="cr-detail-title">${esc(item.title || item.displayTitle)}</h3>
+            <div class="cr-detail-tabs">
+              <button type="button" class="${S.detailTab === 'review' ? 'active' : ''}" data-cr-tab="review">评审意见${findings.length ? ` (${findings.length})` : ''}</button>
+              <button type="button" class="${S.detailTab === 'diff' ? 'active' : ''}" data-cr-tab="diff">变更 Diff${item.changedFiles ? ` (${item.changedFiles})` : ''}</button>
+              <button type="button" class="${S.detailTab === 'history' ? 'active' : ''}" data-cr-tab="history">历史轮次${(item.history || []).length ? ` (${item.history.length})` : ''}</button>
+            </div>
           </div>
-          <h3 class="cr-detail-title">${esc(item.title || item.displayTitle)}</h3>
-          <div class="cr-detail-sub-row">
-            <span>提交人：<strong>${esc(item.authorName || '未知')}</strong></span>
-            <span>${item.changedFiles || 0} 个文件 · <em class="cr-stat-add">+${item.addedLines || 0}</em> <em class="cr-stat-del">-${item.deletedLines || 0}</em></span>
-            ${item.engine ? `<span>${esc(item.engine)}${item.inspectedLocalRepo ? ` · 已查本地 ${esc(item.inspectedLocalRepo)}` : ''}${item.durationMs ? ` · ${fmtDur(item.durationMs)}` : ''}</span>` : ''}
-            ${item.lastReviewedAt ? `<span>更新于 ${esc(relTime(item.lastReviewedAt))}</span>` : ''}
-          </div>
-          <div class="cr-action-bar">
-            <div class="cr-action-left">${primaryActionHtml}</div>
-            <div class="cr-action-right">
+          <div class="cr-detail-body${S.detailTab === 'diff' ? ' is-diff-mode' : ''}">${tabBodyHtml}</div>
+        </div>
+        <div class="cr-aside-backdrop" data-cr-close-aside-drawer="1"></div>
+        <aside class="cr-aside-col">
+          <div class="cr-aside-sec">
+            <div class="cr-aside-lbl">
+              <span>提交决策</span>
               <div class="cr-more-wrap">
-                <button type="button" class="icon-btn" data-cr-more="${esc(item.id)}" title="更多操作" aria-label="更多操作">
+                <button type="button" class="cr-aside-more-btn" data-cr-more="${esc(item.id)}" title="更多操作" aria-label="更多操作">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
                 </button>
                 ${moreMenuHtml}
               </div>
             </div>
+            <div class="cr-decision-stack">${decisionButtonsHtml}</div>
+            ${confirmBarHtml}
+            ${rerunBarHtml}
+            ${errorStripHtml}
           </div>
-          ${confirmBarHtml}
-          ${rerunBarHtml}
-          ${riskStripHtml}
-          ${errorStripHtml}
-        </div>
-        <div class="cr-detail-tabs">
-          <button type="button" class="${S.detailTab === 'review' ? 'active' : ''}" data-cr-tab="review">评审意见${findings.length ? ` (${findings.length})` : ''}</button>
-          <button type="button" class="${S.detailTab === 'diff' ? 'active' : ''}" data-cr-tab="diff">变更 Diff${item.changedFiles ? ` (${item.changedFiles})` : ''}</button>
-          <button type="button" class="${S.detailTab === 'history' ? 'active' : ''}" data-cr-tab="history">历史轮次${(item.history || []).length ? ` (${item.history.length})` : ''}</button>
-        </div>
-        <div class="cr-detail-body${S.detailTab === 'diff' ? ' is-diff-mode' : ''}">${tabBodyHtml}</div>
+          ${summaryAsideHtml}
+          ${riskAsideHtml}
+          <div class="cr-aside-sec">
+            <div class="cr-aside-lbl"><span>MR 概览</span></div>
+            <div class="cr-kv-list">
+              ${metaRows.map(([k, v]) => `<div class="cr-kv"><span>${k}</span><span>${v}</span></div>`).join('')}
+            </div>
+          </div>
+        </aside>
       </div>`;
   }
 
@@ -1299,25 +1429,28 @@
     return list.map(it => {
       const sm = STATUS_META[it.status] || { label: it.status, tone: 'muted' };
       const active = sel && sel.id === it.id;
+      const isPassed = it.status === 'passed';
       const fList = Array.isArray(it.findings) ? it.findings : [];
       const fCnt = fList.length;
       const blkCnt = fList.filter(x => x.included !== false && x.severity === 'blocker').length;
       const liveHint = it.status === 'reviewing' && (it.progressText || it.stage) ? (it.progressText || it.stage) : '';
+      const stateHtml = isPassed
+        ? `<span class="cr-row-state is-ok">✓ ${esc(sm.label)}</span>`
+        : `<span class="cr-row-state is-${sm.tone}">${sm.spin ? '<span class="cr-spin-dot"></span>' : '<span class="cr-state-dot"></span>'}${esc(sm.label)}</span>`;
       return `
-      <div class="cr-card${active ? ' active' : ''}" data-cr-select="${esc(it.id)}" role="button" tabindex="0">
+      <div class="cr-card${active ? ' active' : ''}${isPassed ? ' is-passed' : ''}" data-cr-select="${esc(it.id)}" role="button" tabindex="0">
         <div class="cr-card-top">
-          <span class="cr-repo-chip">${esc(it.repoName || it.repoId)}</span>
-          <span class="cr-mono-chip">#${esc(it.localId)}</span>
-          ${it.highRisk ? '<span class="cr-card-risk" title="命中高风险护栏">⚠</span>' : ''}
-          <span class="cr-pill is-${sm.tone}" style="margin-left:auto">${sm.spin ? '<span class="cr-spin-dot"></span>' : ''}${esc(sm.label)}</span>
+          <span class="cr-row-repo">${esc(it.repoName || it.repoId)}</span>
+          <span class="cr-row-num">#${esc(it.localId)}</span>
+          ${it.highRisk && !isPassed ? '<span class="cr-card-risk" title="命中高风险护栏">⚠</span>' : ''}
+          ${stateHtml}
         </div>
         <div class="cr-card-title">${esc(it.title || it.displayTitle)}</div>
         ${liveHint ? `<div class="cr-card-stage">${esc(liveHint)}</div>` : ''}
         <div class="cr-card-meta">
-          <span>${esc(it.authorName || '')}</span>
-          ${it.targetBranch ? `<span>→ ${esc(it.targetBranch)}</span>` : ''}
+          <span class="cr-card-author">${esc(it.authorName || '')}${it.targetBranch ? ` · ${esc(it.targetBranch)}` : ''}</span>
           ${blkCnt > 0 ? `<span class="cr-card-blockers">${blkCnt} 需改</span>` : (fCnt > 0 ? `<span class="cr-card-issues">${fCnt} 问题</span>` : '')}
-          <span style="margin-left:auto">${esc(relTime(it.updatedAt || it.mrUpdatedAt))}</span>
+          <span class="cr-card-time">${esc(relTime(it.updatedAt || it.mrUpdatedAt))}</span>
         </div>
       </div>`;
     }).join('');
@@ -1340,7 +1473,7 @@
       ['active', '进行中'],
       ['issues', '有问题'],
       ['passed', '已通过'],
-    ].map(([k, lbl]) => `<button type="button" class="cr-filter-chip${S.filter === k ? ' active' : ''}" data-cr-filter="${k}">${lbl}${counts[k] > 0 ? ` <span>${counts[k]}</span>` : ''}</button>`).join('');
+    ].map(([k, lbl]) => `<button type="button" class="cr-filter-chip${S.filter === k ? ' active' : ''}${counts[k] === 0 && k !== 'all' ? ' is-zero' : ''}" data-cr-filter="${k}">${lbl}${counts[k] > 0 ? ` <span>${counts[k]}</span>` : ''}</button>`).join('');
   }
 
   function updateListDOM() {
@@ -1356,6 +1489,8 @@
     if (filterRow) filterRow.innerHTML = renderFilterRowHTML(computeCounts());
     const listScroll = stage.querySelector('.cr-list-scroll');
     if (listScroll) listScroll.innerHTML = renderListCardsHTML(list, sel);
+    const cntEl = stage.querySelector('[data-cr-list-count]');
+    if (cntEl) cntEl.textContent = `${list.length} 项`;
   }
 
   function updateDetailDOM() {
@@ -1369,11 +1504,14 @@
     if (detailCol) {
       const prevBody = detailCol.querySelector('.cr-detail-body');
       const prevScroll = prevBody ? prevBody.scrollTop : 0;
+      const prevAsideScroll = detailCol.querySelector('.cr-aside-col')?.scrollTop || 0;
       const prevTreeScroll = detailCol.querySelector('.cr-diff-tree-list')?.scrollTop || 0;
       const prevDiffScroll = detailCol.querySelector('.cr-diff-viewer-body')?.scrollTop || 0;
       detailCol.innerHTML = renderDetailHTML(sel);
       const nextBody = detailCol.querySelector('.cr-detail-body');
       if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+      const nextAside = detailCol.querySelector('.cr-aside-col');
+      if (nextAside && prevAsideScroll > 0) nextAside.scrollTop = prevAsideScroll;
       const nextTree = detailCol.querySelector('.cr-diff-tree-list');
       if (nextTree && prevTreeScroll > 0) nextTree.scrollTop = prevTreeScroll;
       const nextDiff = detailCol.querySelector('.cr-diff-viewer-body');
@@ -1400,7 +1538,7 @@
   }
 
   function isEditingInsidePanel(stage) {
-    if (S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm) {
+    if (S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || (S.selectedId && S.summaryEditing[S.selectedId])) {
       return true;
     }
     const ae = document.activeElement;
@@ -1433,8 +1571,8 @@
       S.pendingRefresh = true;
       const concEl = stage.querySelector('.cr-conc-pill');
       if (concEl) {
-        concEl.classList.toggle('is-active', runCnt > 0);
-        concEl.innerHTML = `${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}并发 ${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}`;
+        concEl.classList.toggle('is-active', runCnt > 0 || qCnt > 0);
+        concEl.innerHTML = `${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}`;
       }
       ensureElapsedTimer();
       return;
@@ -1443,6 +1581,7 @@
 
     const prevListScroll = stage.querySelector('.cr-list-scroll')?.scrollTop || 0;
     const prevDetailScroll = stage.querySelector('.cr-detail-body')?.scrollTop || 0;
+    const prevAsideScroll = stage.querySelector('.cr-aside-col')?.scrollTop || 0;
     const prevTreeScroll = stage.querySelector('.cr-diff-tree-list')?.scrollTop || 0;
     const prevDiffScroll = stage.querySelector('.cr-diff-viewer-body')?.scrollTop || 0;
     const list = filteredItems();
@@ -1467,49 +1606,58 @@
       </div>` : '';
 
     const statusBadgeHtml = stats.rateLimited
-      ? `<span class="cr-pill is-warn">云效限流退避中</span>`
+      ? `<span class="cr-pill is-warn">限流退避中</span>`
       : (stats.lastError
         ? `<span class="cr-pill is-err" title="${esc(stats.lastError)}">⚠ 同步异常</span>`
         : (stats.lastPollAt ? `<span class="cr-sync-ts">同步于 ${esc(relTime(stats.lastPollAt))}</span>` : ''));
 
-    const subFilterHtml = (repos.length >= 2 || hasClosed) ? `
-      <div class="cr-subfilter-row">
-        ${repos.length >= 2 ? `
-          <select class="native-sel cr-repo-sel" id="crRepoFilter" title="按仓库筛选">
-            <option value="">全部仓库 (${repos.length})</option>
-            ${repos.map(r => `<option value="${esc(r)}"${S.repoFilter === r ? ' selected' : ''}>${esc(r)}</option>`).join('')}
-          </select>` : ''}
-        ${hasClosed && S.filter === 'all' ? `
-          <button type="button" class="cr-mini-flt${S.hideClosed ? ' active' : ''}" data-cr-toggle-hide-closed="1" title="隐藏已关闭与已忽略的 MR">${S.hideClosed ? '已隐藏关闭/忽略' : '隐藏关闭/忽略'}</button>` : ''}
-      </div>` : '';
+    const wsClasses = [
+      'cr-workspace',
+      S.listDrawerOpen ? 'is-drawer-open' : '',
+      S.listCollapsed ? 'is-list-collapsed' : '',
+    ].filter(Boolean).join(' ');
 
     stage.innerHTML = `
       <div class="cr-shell">
-        <header class="cr-topbar">
-          <div class="cr-topbar-l">
-            <button type="button" class="btn sm-mini-btn cr-list-toggle-btn" data-cr-toggle-drawer="1" title="展开/收起 MR 列表">列表 (${list.length})</button>
-            <h2 class="cr-title">代码评审</h2>
-            <span class="cr-conc-pill${runCnt > 0 ? ' is-active' : ''}" title="独立代码评审并发池（可在评审设置中调整）">
-              ${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}并发 ${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}
-            </span>
-            ${statusBadgeHtml}
-          </div>
-          <div class="cr-topbar-r">
-            <button type="button" class="btn primary" data-cr-open-trigger="1">+ 手动评审</button>
-            <button type="button" class="btn" data-cr-sync="1"${S.syncing ? ' disabled' : ''}>${S.syncing ? '同步中…' : '同步 MR'}</button>
-            <button type="button" class="icon-btn" data-cr-open-settings="1" title="代码评审设置">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
-            </button>
-          </div>
-        </header>
         ${triggerDrawerHtml}
-        <div class="cr-workspace${S.listDrawerOpen ? ' is-drawer-open' : ''}">
+        <div class="${wsClasses}">
           <div class="cr-drawer-backdrop" data-cr-close-drawer="1"></div>
           <aside class="cr-list-col">
             <div class="cr-list-ctrl">
-              <input type="text" class="native-input cr-search-inp" id="crSearchInput" value="${esc(S.search)}" placeholder="搜索仓库 / #编号 / 标题 / 提交人 (Ctrl+F)" />
+              <div class="cr-list-hd-top">
+                <div class="cr-list-hd-l">
+                  <h2 class="cr-title">代码评审</h2>
+                  <span class="cr-conc-pill${runCnt > 0 || qCnt > 0 ? ' is-active' : ''}" title="独立代码评审并发池（可在评审设置中调整）">
+                    ${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}
+                  </span>
+                </div>
+                <div class="cr-list-hd-acts">
+                  <button type="button" class="cr-hd-icon-btn is-accent" data-cr-open-trigger="1" title="手动评审 MR" aria-label="手动评审 MR">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  </button>
+                  <button type="button" class="cr-hd-icon-btn${S.syncing ? ' is-spinning' : ''}" data-cr-sync="1"${S.syncing ? ' disabled' : ''} title="同步指派给我的 MR" aria-label="同步 MR">
+                    <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                  </button>
+                  <button type="button" class="cr-hd-icon-btn" data-cr-open-settings="1" title="代码评审设置" aria-label="代码评审设置">
+                    <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="cr-list-sync-row">
+                <div class="cr-list-sync-l">${statusBadgeHtml || '<span class="cr-sync-ts">自动同步已就绪</span>'}</div>
+                ${hasClosed && S.filter === 'all'
+                  ? `<button type="button" class="cr-mini-flt${S.hideClosed ? ' active' : ''}" data-cr-toggle-hide-closed="1" title="隐藏已关闭与已忽略的 MR">${S.hideClosed ? '已隐藏关闭' : '隐藏关闭'}</button>`
+                  : `<span class="cr-sync-ts" data-cr-list-count="1">${list.length} 项</span>`}
+              </div>
+              <div class="cr-search-row">
+                <input type="text" class="native-input cr-search-inp" id="crSearchInput" value="${esc(S.search)}" placeholder="搜索仓库 / #编号" />
+                ${repos.length >= 2 ? `
+                  <select class="native-sel cr-repo-sel" id="crRepoFilter" title="按仓库筛选">
+                    <option value="">全部 (${repos.length})</option>
+                    ${repos.map(r => `<option value="${esc(r)}"${S.repoFilter === r ? ' selected' : ''}>${esc(r)}</option>`).join('')}
+                  </select>` : ''}
+              </div>
               <div class="cr-filter-row">${renderFilterRowHTML(counts)}</div>
-              ${subFilterHtml}
             </div>
             <div class="cr-list-scroll">${renderListCardsHTML(list, sel)}</div>
           </aside>
@@ -1521,6 +1669,8 @@
     if (nextList && prevListScroll > 0) nextList.scrollTop = prevListScroll;
     const nextDetail = stage.querySelector('.cr-detail-body');
     if (nextDetail && prevDetailScroll > 0) nextDetail.scrollTop = prevDetailScroll;
+    const nextAside = stage.querySelector('.cr-aside-col');
+    if (nextAside && prevAsideScroll > 0) nextAside.scrollTop = prevAsideScroll;
     const nextTree = stage.querySelector('.cr-diff-tree-list');
     if (nextTree && prevTreeScroll > 0) nextTree.scrollTop = prevTreeScroll;
     const nextDiff = stage.querySelector('.cr-diff-viewer-body');
@@ -1854,6 +2004,52 @@
         document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
         return;
       }
+      if (t.closest('[data-cr-toggle-list-collapse]')) {
+        S.listCollapsed = !S.listCollapsed;
+        try { localStorage.setItem('starhelm_cr_list_collapsed', S.listCollapsed ? '1' : '0'); } catch (_) {}
+        document.querySelector('.cr-workspace')?.classList.toggle('is-list-collapsed', S.listCollapsed);
+        document.querySelectorAll('[data-cr-toggle-list-collapse]').forEach(btn => {
+          btn.classList.toggle('is-active', !S.listCollapsed);
+          btn.title = S.listCollapsed ? '展开左侧 MR 列表' : '收起左侧 MR 列表';
+        });
+        return;
+      }
+      if (t.closest('[data-cr-toggle-aside-collapse]')) {
+        const wrap = document.querySelector('.cr-detail-wrap');
+        if (window.innerWidth <= 1159) {
+          S.asideDrawerOpen = !S.asideDrawerOpen;
+          wrap?.classList.toggle('is-aside-drawer-open', S.asideDrawerOpen);
+        } else {
+          S.asideCollapsed = !S.asideCollapsed;
+          try { localStorage.setItem('starhelm_cr_aside_collapsed', S.asideCollapsed ? '1' : '0'); } catch (_) {}
+          wrap?.classList.toggle('is-aside-collapsed', S.asideCollapsed);
+          document.querySelectorAll('[data-cr-toggle-aside-collapse]').forEach(btn => {
+            btn.classList.toggle('is-active', !S.asideCollapsed);
+            btn.title = S.asideCollapsed ? '展开右侧决策栏' : '收起右侧决策栏';
+          });
+        }
+        return;
+      }
+      if (t.closest('[data-cr-close-aside-drawer]')) {
+        S.asideDrawerOpen = false;
+        document.querySelector('.cr-detail-wrap')?.classList.remove('is-aside-drawer-open');
+        return;
+      }
+      const toggleSumEdit = t.closest('[data-cr-toggle-sum-edit]');
+      if (toggleSumEdit) {
+        const id = toggleSumEdit.dataset.crToggleSumEdit;
+        if (id) {
+          S.summaryEditing[id] = !S.summaryEditing[id];
+          updateDetailDOM();
+          if (S.summaryEditing[id]) {
+            const ta = document.getElementById('crSummaryTa');
+            if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+          } else {
+            flushPendingRefreshIfIdle();
+          }
+        }
+        return;
+      }
       if (t.closest('[data-cr-toggle-hide-closed]')) {
         S.hideClosed = !S.hideClosed;
         rerenderIfActive(true);
@@ -1970,6 +2166,7 @@
         S.editingFindingId = '';
         S.addingFinding = null;
         S.listDrawerOpen = false;
+        S.asideDrawerOpen = false;
         document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
         updateDetailDOM();
         return;
@@ -2478,6 +2675,7 @@
         if (S.rerunOpen) { S.rerunOpen = false; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
         if (S.menuOpenId) { S.menuOpenId = ''; document.querySelectorAll('.cr-more-menu').forEach(el => el.remove()); return; }
         if (S.editingFindingId) { S.editingFindingId = ''; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
+        if (S.asideDrawerOpen) { S.asideDrawerOpen = false; document.querySelector('.cr-detail-wrap')?.classList.remove('is-aside-drawer-open'); return; }
         if (S.listDrawerOpen) { S.listDrawerOpen = false; document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open'); }
       }
     });
