@@ -1684,7 +1684,13 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 				m.enqueue(item.ID)
 			}
 		} else if item.Verdict == "pass" {
-			if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
+			if IsDraftOrWIPTitle(item.Title) {
+				item.Status = domain.CRStatusAwaitingConfirm
+				item.WritebackNote = "评审未发现问题，但标题含 WIP / Draft 标记，禁止自动通过，等待你确认后再提交。"
+				if m.notifyFn != nil {
+					m.notifyFn("代码评审待你确认", item.DisplayTitle+"："+item.WritebackNote)
+				}
+			} else if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
 				item.Status = domain.CRStatusAwaitingConfirm
 				item.WritebackNote = "自动通过回写失败：" + pErr.Error()
 			}

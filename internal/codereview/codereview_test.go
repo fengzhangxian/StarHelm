@@ -851,3 +851,105 @@ func TestWave1ReviewHardening_NoPhantomLineJSONCommasSanitizerAndStop(t *testing
 		t.Fatalf("expected StopReview to mark retryable failed/stopped state, got %+v", stopped)
 	}
 }
+
+func TestWIPMRReviewedButBlockedFromAutoPass(t *testing.T) {
+	def := domain.DefaultCodeReviewConfig()
+	if def.SkipDraftOrWIP {
+		t.Fatalf("expected DefaultCodeReviewConfig().SkipDraftOrWIP to default to false")
+	}
+	if def.PollIntervalSec != 60 {
+		t.Fatalf("expected DefaultCodeReviewConfig().PollIntervalSec to default to 60, got %d", def.PollIntervalSec)
+	}
+
+	for _, mode := range []string{domain.CRWritebackSemiAuto, domain.CRWritebackFullAuto} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			st, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer st.Close()
+
+			_, _ = st.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+				f := cur.EffectiveFeatures()
+				f.CodeReview = true
+				cur.Features = &f
+				cr := domain.DefaultCodeReviewConfig()
+				cr.WritebackMode = mode
+				cr.ProtectedBranches = []string{} // isolate WIP guardrail
+				cur.CodeReview = &cr
+				return nil
+			})
+
+			mrWIP := CodeupMR{
+				OrgID: "org1", RepoID: "r1", RepoName: "bffoona", LocalID: "275",
+				Title: "[WIP]perf(workbench): OONA 1.4.0 美甲工作台接口优化（WTFP-1806）",
+				AuthorID: "u_dev", AuthorName: "郭奕晗",
+				SourceBranch: "perf/wtfp-1806", TargetBranch: "test", State: "opened",
+				UpdatedAt: time.Now().UTC(),
+			}
+			mc := &mockCodeupClient{
+				identity: CodeupIdentity{OrgID: "org1", UserID: "u_me", UserName: "冯彰显"},
+				openMRs:  []CodeupMR{mrWIP},
+				mrDetails: map[string]CodeupMR{
+					"r1#275": mrWIP,
+				},
+				patchSets: map[string][]CodeupPatchSet{
+					"r1#275": {
+						{BizID: "ps_t", VersionNo: 1, RefType: "MERGE_TARGET", CommitID: "base275"},
+						{BizID: "ps_s", VersionNo: 2, RefType: "MERGE_SOURCE", CommitID: "sha275"},
+					},
+				},
+				diffs: map[string][]CodeupDiffFile{
+					"r1": {{
+						NewPath: "src/Workbench.java",
+						Diff:    "@@ -1,2 +1,3 @@\n class Workbench {\n+  int ok = 1;\n }",
+					}},
+				},
+			}
+			var notified int32
+			mgr := NewManager(Options{
+				Store:  st,
+				Codeup: mc,
+				NotifyFn: func(title, body string) {
+					atomic.AddInt32(&notified, 1)
+				},
+				RunAIFn: func(_ context.Context, _ domain.AppSettings, _ []domain.StationProbe, _ sources.HelperAIOptions) (string, string, error) {
+					return `{"verdict":"pass","summary":"逻辑清晰，未发现问题。","findings":[]}`, "MockAI", nil
+				},
+			})
+			defer mgr.Close()
+
+			if _, err := mgr.SyncNow(ctx, true); err != nil {
+				t.Fatalf("SyncNow: %v", err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			var got *domain.CodeReviewItem
+			for time.Now().Before(deadline) {
+				got, _ = st.GetCodeReviewByMR(ctx, "r1", "bffoona", "275")
+				if got != nil && got.Status != domain.CRStatusQueued && got.Status != domain.CRStatusReviewing {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if got == nil {
+				t.Fatalf("expected WIP MR #275 to be picked up under default SkipDraftOrWIP=false")
+			}
+			if got.Status != domain.CRStatusAwaitingConfirm {
+				t.Fatalf("expected WIP MR #275 in %s mode to hold at awaiting_confirm (never auto-PASS), got status=%s note=%q", mode, got.Status, got.WritebackNote)
+			}
+			if !got.HighRisk || !strings.Contains(strings.Join(got.RiskFlags, ","), "WIP") {
+				t.Fatalf("expected WIP guardrail risk flag, got highRisk=%v flags=%v", got.HighRisk, got.RiskFlags)
+			}
+			mc.mu.Lock()
+			subCount := len(mc.reviews)
+			mc.mu.Unlock()
+			if subCount != 0 {
+				t.Fatalf("expected zero auto-submitted reviews for WIP MR in %s mode, got %d", mode, subCount)
+			}
+			if atomic.LoadInt32(&notified) == 0 {
+				t.Fatalf("expected user notification when WIP MR is held for manual confirmation in %s mode", mode)
+			}
+		})
+	}
+}

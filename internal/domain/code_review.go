@@ -45,7 +45,7 @@ const (
 // CodeReviewConfig holds all settings for the optional, plugin-ready Code Review module.
 type CodeReviewConfig struct {
 	AutoPollEnabled       bool              `json:"autoPollEnabled"`
-	PollIntervalSec       int               `json:"pollIntervalSec"`       // 60 | 120 | 300 | 600 | 0 (manual)
+	PollIntervalSec       int               `json:"pollIntervalSec"`       // 30 | 60 | 120 | 300 | 600 | 0 (manual)
 	MaxConcurrency        int               `json:"maxConcurrency"`        // Independent worker slots (1..8, default 2)
 	Station               string            `json:"station,omitempty"`     // "" (auto) | claude | codex | agy | cursor | orca | t3code | cloud_ai | custom:...
 	SubAgent              string            `json:"subAgent,omitempty"`    // Host sub-agent override for orca/t3code
@@ -74,13 +74,13 @@ type CodeReviewConfig struct {
 func DefaultCodeReviewConfig() CodeReviewConfig {
 	return CodeReviewConfig{
 		AutoPollEnabled:     true,
-		PollIntervalSec:     120,
+		PollIntervalSec:     60,
 		MaxConcurrency:      2,
 		WritebackMode:       CRWritebackLocalOnly,
 		IssueAction:         CRIssueActionCommentOnly,
 		CommentFormat:       CRCommentFormatInlineAndSummary,
 		SkipSelfAuthored:    true,
-		SkipDraftOrWIP:      true,
+		SkipDraftOrWIP:      false,
 		OnlyAfterEnabled:    true,
 		LookbackHours:       24,
 		ProtectedBranches:   []string{"main", "master", "release/prod", "prod", "production"},

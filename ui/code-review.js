@@ -1716,7 +1716,7 @@
     if (!cfg.codeReview || typeof cfg.codeReview !== 'object') {
       cfg.codeReview = {
         autoPollEnabled: true,
-        pollIntervalSec: 120,
+        pollIntervalSec: 60,
         maxConcurrency: 2,
         station: '',
         subAgent: '',
@@ -1727,7 +1727,7 @@
         commentFormat: 'inline_and_summary',
         passCommentTemplate: '',
         skipSelfAuthored: true,
-        skipDraftOrWip: true,
+        skipDraftOrWip: false,
         onlyAfterEnabled: true,
         lookbackHours: 24,
         protectedBranches: ['main', 'master', 'release/prod', 'prod', 'production'],
@@ -1774,8 +1774,9 @@
     const suggestedModels = collectSuggestedModels(readyStations, cr.station, cr.subAgent);
     const repoRuleEntries = Object.entries(cr.repoRules || {}).filter(([, v]) => String(v || '').trim());
     const pollOpts = [
-      [60, '每 1 分钟'],
-      [120, '每 2 分钟（推荐）'],
+      [30, '每 30 秒'],
+      [60, '每 1 分钟（推荐）'],
+      [120, '每 2 分钟'],
       [300, '每 5 分钟'],
       [600, '每 10 分钟'],
       [0, '仅手动同步'],
@@ -1800,7 +1801,7 @@
           <div class="s-field">
             <label><span>轮询频率</span></label>
             <select class="native-sel" id="setCrPollSec">
-              ${pollOpts.map(([v, l]) => `<option value="${v}"${Number(cr.pollIntervalSec ?? 120) === v ? ' selected' : ''}>${l}</option>`).join('')}
+              ${pollOpts.map(([v, l]) => `<option value="${v}"${Number(cr.pollIntervalSec ?? 60) === v ? ' selected' : ''}>${l}</option>`).join('')}
             </select>
           </div>
         </div>
@@ -1884,7 +1885,7 @@
       <div class="s-card" style="margin-top:12px">
         <div class="cr-guard-checks">
           <label class="cr-sw-row"><input type="checkbox" id="setCrSkipSelf"${cr.skipSelfAuthored !== false ? ' checked' : ''} /><span>跳过自己提的 MR</span></label>
-          <label class="cr-sw-row"><input type="checkbox" id="setCrSkipWip"${cr.skipDraftOrWip !== false ? ' checked' : ''} /><span>跳过 WIP / Draft 标题</span></label>
+          <label class="cr-sw-row"><input type="checkbox" id="setCrSkipWip"${Boolean(cr.skipDraftOrWip) ? ' checked' : ''} /><span>跳过 WIP / Draft 标题</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setCrOnlyAfter"${cr.onlyAfterEnabled !== false ? ' checked' : ''} /><span>仅接启用后新更新的 MR（防扫陈年旧单）</span></label>
         </div>
         <div class="s-grid-2" style="margin-top:8px">

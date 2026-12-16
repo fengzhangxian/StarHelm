@@ -16183,7 +16183,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const cr = (d.codeReview && typeof d.codeReview === 'object') ? d.codeReview : {};
     d.codeReview = {
       autoPollEnabled: cr.autoPollEnabled !== false,
-      pollIntervalSec: Number(cr.pollIntervalSec) || 120,
+      pollIntervalSec: (cr.pollIntervalSec !== undefined && cr.pollIntervalSec !== null) ? Number(cr.pollIntervalSec) : 60,
       maxConcurrency: Number(cr.maxConcurrency) || 2,
       station: String(cr.station || '').trim(),
       subAgent: String(cr.subAgent || '').trim(),
@@ -16194,7 +16194,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       commentFormat: cr.commentFormat || 'inline_and_summary',
       passCommentTemplate: String(cr.passCommentTemplate || '').trim(),
       skipSelfAuthored: cr.skipSelfAuthored !== false,
-      skipDraftOrWip: cr.skipDraftOrWip !== false,
+      skipDraftOrWip: Boolean(cr.skipDraftOrWip),
       onlyAfterEnabled: cr.onlyAfterEnabled !== false,
       lookbackHours: Number(cr.lookbackHours) || 24,
       protectedBranches: Array.isArray(cr.protectedBranches) ? cr.protectedBranches : ['main', 'master', 'release/prod', 'prod', 'production'],

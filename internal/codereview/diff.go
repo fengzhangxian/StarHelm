@@ -493,6 +493,9 @@ func ValidateInlineTarget(filePath string, line int, valid map[string]map[int]bo
 // that prevent unattended auto-PASS in semi_auto mode.
 func EvaluateRiskGuardrails(mr CodeupMR, files []domain.CodeReviewDiffFileStat, totalAdded, totalDeleted int, cfg domain.CodeReviewConfig) ([]string, bool) {
 	var flags []string
+	if IsDraftOrWIPTitle(mr.Title) {
+		flags = append(flags, "标题含 WIP / Draft 标记（禁止自动通过，需人工确认）")
+	}
 	tbLow := strings.ToLower(strings.TrimSpace(mr.TargetBranch))
 	for _, pb := range cfg.ProtectedBranches {
 		pbLow := strings.ToLower(strings.TrimSpace(pb))
