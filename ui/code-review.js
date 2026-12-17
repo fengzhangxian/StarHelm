@@ -1561,8 +1561,10 @@
     }
   }
 
+  let activeSplit = null;
+
   function isEditingInsidePanel(stage) {
-    if (S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || (S.selectedId && S.summaryEditing[S.selectedId])) {
+    if (activeSplit || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || (S.selectedId && S.summaryEditing[S.selectedId])) {
       return true;
     }
     const ae = document.activeElement;
@@ -1578,6 +1580,22 @@
       S.pendingRefresh = false;
       renderPanel(stage, null, true);
     }
+  }
+
+  function resetAndSelectCard(nextId) {
+    if (!nextId) return;
+    S.selectedId = nextId;
+    S.rerunOpen = false;
+    S.pendingConfirm = null;
+    S.menuOpenId = '';
+    S.editingFindingId = '';
+    S.addingFinding = null;
+    S.inlineCommentDraft = null;
+    S.listDrawerOpen = false;
+    S.asideDrawerOpen = false;
+    document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
+    updateDetailDOM();
+    flushPendingRefreshIfIdle();
   }
 
   function renderPanel(stage, snapArg, forceFull = false) {
@@ -1603,6 +1621,9 @@
     }
     S.pendingRefresh = false;
 
+    const prevFocusedCardId = (document.activeElement?.classList?.contains('cr-card') && stage.contains(document.activeElement))
+      ? (document.activeElement.dataset.crSelect || '')
+      : '';
     const prevListScroll = stage.querySelector('.cr-list-scroll')?.scrollTop || 0;
     const prevDetailScroll = stage.querySelector('.cr-detail-body')?.scrollTop || 0;
     const prevAsideScroll = stage.querySelector('.cr-aside-col')?.scrollTop || 0;
@@ -1706,6 +1727,8 @@
     if (S.triggerOpen) {
       const inp = stage.querySelector('#crTriggerInput');
       if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    } else if (prevFocusedCardId) {
+      stage.querySelector(`.cr-card[data-cr-select="${CSS.escape(prevFocusedCardId)}"]`)?.focus({ preventScroll: true });
     }
     if (sel && S.detailTab === 'diff') {
       const hasFiles = Array.isArray(sel.files) && sel.files.length > 0;
@@ -2185,16 +2208,7 @@
 
       const selCard = t.closest('[data-cr-select]');
       if (selCard) {
-        S.selectedId = selCard.dataset.crSelect;
-        S.rerunOpen = false;
-        S.pendingConfirm = null;
-        S.menuOpenId = '';
-        S.editingFindingId = '';
-        S.addingFinding = null;
-        S.listDrawerOpen = false;
-        S.asideDrawerOpen = false;
-        document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
-        updateDetailDOM();
+        resetAndSelectCard(selCard.dataset.crSelect);
         return;
       }
       const flt = t.closest('[data-cr-filter]');
@@ -2639,7 +2653,26 @@
     });
 
     // Interactive panel splitters (left MR queue, right decision aside, diff file tree)
-    let activeSplit = null;
+    const finishSplitDrag = () => {
+      if (!activeSplit) return;
+      const { kind, spec, shell, handle, rafId, pendingW, moved, pointerId } = activeSplit;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (moved) {
+        const finalW = pendingW;
+        if (shell?.isConnected) shell.style.setProperty(spec.cssVar, `${finalW}px`);
+        if (kind === 'list') S.listW = finalW;
+        else if (kind === 'aside') S.asideW = finalW;
+        else if (kind === 'tree') S.treeW = finalW;
+        try { localStorage.setItem(spec.key, String(finalW)); } catch (_) {}
+      }
+      handle?.classList?.remove('is-dragging');
+      if (pointerId != null) {
+        try { handle?.releasePointerCapture?.(pointerId); } catch (_) {}
+      }
+      document.body.classList.remove('is-cr-resizing');
+      activeSplit = null;
+      flushPendingRefreshIfIdle();
+    };
     document.addEventListener('pointerdown', e => {
       if (!isPanelActive() || e.button !== 0) return;
       const handle = e.target?.closest?.('[data-cr-split]');
@@ -2648,38 +2681,52 @@
       const spec = CR_SPLIT_LIMITS[kind];
       const shell = handle.closest('.cr-shell');
       if (!spec || !shell) return;
+      if (activeSplit) finishSplitDrag();
       e.preventDefault();
-      const startW = kind === 'list' ? S.listW : (kind === 'aside' ? S.asideW : S.treeW);
-      activeSplit = { kind, spec, shell, handle, startX: e.clientX, startW, curW: startW };
+      // Measure actual rendered pane width & container cap once on pointerdown (zero layout thrash in pointermove, no narrow-viewport dead zone)
+      const targetEl = kind === 'list'
+        ? shell.querySelector('.cr-list-col')
+        : (kind === 'aside' ? shell.querySelector('.cr-aside-col') : handle.closest('.cr-diff-workbench')?.querySelector('.cr-diff-tree'));
+      const renderedW = targetEl ? Math.round(targetEl.getBoundingClientRect().width) : 0;
+      const savedW = kind === 'list' ? S.listW : (kind === 'aside' ? S.asideW : S.treeW);
+      const startW = renderedW >= spec.min ? renderedW : savedW;
+      const refContainerW = kind === 'tree'
+        ? (handle.closest('.cr-diff-workbench')?.clientWidth || shell.clientWidth)
+        : shell.clientWidth;
+      const maxCap = Math.min(spec.max, Math.max(spec.min, Math.round(refContainerW * (kind === 'tree' ? 0.42 : 0.45))));
+      activeSplit = { kind, spec, shell, handle, startX: e.clientX, startW, curW: startW, maxCap, rafId: 0, pendingW: startW, moved: false, pointerId: e.pointerId };
       handle.classList.add('is-dragging');
       document.body.classList.add('is-cr-resizing');
       try { handle.setPointerCapture(e.pointerId); } catch (_) {}
     });
     document.addEventListener('pointermove', e => {
       if (!activeSplit) return;
-      const { kind, spec, shell, startX, startW } = activeSplit;
-      const dx = e.clientX - startX;
-      const raw = kind === 'aside' ? (startW - dx) : (startW + dx);
-      const maxCap = Math.min(spec.max, Math.max(spec.min, Math.round(shell.clientWidth * 0.45)));
-      const next = Math.max(spec.min, Math.min(maxCap, Math.round(raw)));
-      if (next !== activeSplit.curW) {
-        activeSplit.curW = next;
-        shell.style.setProperty(spec.cssVar, `${next}px`);
+      if (!activeSplit.shell?.isConnected || !isPanelActive() || (e.buttons & 1) === 0) {
+        finishSplitDrag();
+        return;
       }
-    });
-    const finishSplitDrag = () => {
-      if (!activeSplit) return;
-      const { kind, spec, handle, curW } = activeSplit;
-      handle.classList.remove('is-dragging');
-      document.body.classList.remove('is-cr-resizing');
-      if (kind === 'list') S.listW = curW;
-      else if (kind === 'aside') S.asideW = curW;
-      else if (kind === 'tree') S.treeW = curW;
-      try { localStorage.setItem(spec.key, String(curW)); } catch (_) {}
-      activeSplit = null;
-    };
+      const { kind, spec, startX, startW, maxCap } = activeSplit;
+      const dx = e.clientX - startX;
+      if (dx === 0 && !activeSplit.moved) return;
+      const raw = kind === 'aside' ? (startW - dx) : (startW + dx);
+      const next = Math.max(spec.min, Math.min(maxCap, Math.round(raw)));
+      if (next !== activeSplit.pendingW) {
+        activeSplit.moved = true;
+        activeSplit.pendingW = next;
+        if (!activeSplit.rafId) {
+          const dragRef = activeSplit;
+          dragRef.rafId = requestAnimationFrame(() => {
+            if (activeSplit !== dragRef || !dragRef.shell?.isConnected) return;
+            dragRef.rafId = 0;
+            dragRef.curW = dragRef.pendingW;
+            dragRef.shell.style.setProperty(dragRef.spec.cssVar, `${dragRef.curW}px`);
+          });
+        }
+      }
+    }, { passive: true });
     document.addEventListener('pointerup', finishSplitDrag);
     document.addEventListener('pointercancel', finishSplitDrag);
+    window.addEventListener('blur', finishSplitDrag);
     document.addEventListener('dblclick', e => {
       if (!isPanelActive()) return;
       const handle = e.target?.closest?.('[data-cr-split]');
@@ -2711,11 +2758,7 @@
       }
       if ((e.key === 'Enter' || e.key === ' ') && t?.classList?.contains('cr-card')) {
         e.preventDefault();
-        S.selectedId = t.dataset.crSelect || S.selectedId;
-        S.rerunOpen = false;
-        S.menuOpenId = '';
-        S.editingFindingId = '';
-        updateDetailDOM();
+        resetAndSelectCard(t.dataset.crSelect || S.selectedId);
         return;
       }
       if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && t?.classList?.contains('cr-card')) {
@@ -2724,8 +2767,7 @@
         const idx = list.findIndex(x => x.id === t.dataset.crSelect);
         const nextIdx = e.key === 'ArrowDown' ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
         if (list[nextIdx] && nextIdx !== idx) {
-          S.selectedId = list[nextIdx].id;
-          updateDetailDOM();
+          resetAndSelectCard(list[nextIdx].id);
           document.querySelector(`.cr-card[data-cr-select="${CSS.escape(S.selectedId)}"]`)?.focus();
         }
         return;

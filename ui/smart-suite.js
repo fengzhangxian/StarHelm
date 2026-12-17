@@ -679,7 +679,7 @@
     const stCount = (core?.ui?.snap?.stations || []).length || 4;
     return [
       { kind: 'cmd', badge: '模式', lbl: '切换岗位模式 / 打开 3 步新手引导', kw: 'role profile mode onboarding 岗位 模式 引导 分享', run: () => openOnboardingWizard(true) },
-      { kind: 'cmd', badge: '视图', lbl: '打开泳道视图（看板总览）', kw: 'swimlane kanban 看板 泳道', run: () => core?.activatePanel('swimlane') },
+      ...(can('swimlaneView') ? [{ kind: 'cmd', badge: '视图', lbl: '打开泳道视图（看板总览）', kw: 'swimlane kanban 看板 泳道', run: () => core?.activatePanel('swimlane') }] : []),
       { kind: 'cmd', badge: '动态', lbl: '打开全局动态中心', kw: 'activity bell 通知 动态 拍板 来源', run: () => toggleActivityPopover(true) },
       { kind: 'cmd', badge: '捕获', lbl: '打开极速捕获（随手记 / 贴图入单）', kw: 'quick capture 捕获 新建 临时 截图', run: () => openQuickCapture() },
       ...(can('gitWorkbench') ? [{ kind: 'cmd', badge: '清理', lbl: '工作区大扫除（清理过期 Worktree）', kw: 'worktree clean 清理 磁盘 大扫除', run: () => openWorktreeCleanModal() }] : []),
@@ -701,7 +701,7 @@
         })
       },
       { kind: 'cmd', badge: '视图', lbl: '切换：任务聚焦', kw: 'focus tasks 任务 聚焦', run: () => core?.activatePanel('tasks') },
-      { kind: 'cmd', badge: '视图', lbl: '切换：多屏盯盘', kw: 'matrix 盯盘 多屏', run: () => core?.activatePanel('matrix') },
+      ...(can('matrixView') ? [{ kind: 'cmd', badge: '视图', lbl: '切换：多屏盯盘', kw: 'matrix 盯盘 多屏', run: () => core?.activatePanel('matrix') }] : []),
       { kind: 'cmd', badge: '视图', lbl: '切换：数据看板', kw: 'dashboard 看板 统计', run: () => core?.activatePanel('dashboard') },
       { kind: 'cmd', badge: '自动', lbl: '切换：自动化工作流', kw: 'automations 定时 自动化', run: () => core?.activatePanel('automations') },
       { kind: 'cmd', badge: '外观', lbl: '切换：深色 / 浅色模式', kw: 'theme dark light 主题 深色 浅色', run: () => $('#btnToggleMode')?.click() },

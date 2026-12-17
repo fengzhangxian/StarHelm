@@ -4467,7 +4467,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 				cur.Features = &f
 			} else {
+				prevF := cur.EffectiveFeatures()
 				f := domain.FeaturesForRole(role)
+				f.CodeReview = prevF.CodeReview
+				f.Dida365 = prevF.Dida365
+				f.MatrixView = prevF.MatrixView
+				f.SwimlaneView = prevF.SwimlaneView
 				cur.Features = &f
 			}
 			if p.CompleteOnboarding {

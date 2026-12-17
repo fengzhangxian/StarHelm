@@ -2275,12 +2275,12 @@
     { id: 'qa',  title: '测试质量 (QA)',   badge: '缺陷验收', desc: '云效缺陷流转 + 批量验收 + 截图快建 + 云端 AI 生成测试用例与回归清单。' },
     { id: 'dev', title: '研发全能',       badge: '完整模式', desc: '完整开放本地 CLI / Orca 终端、Git 分支、Worktree、行级 Diff、独立复审与云效流水线。' },
   ];
-  const OPT_IN_FEATURES = new Set(['codeReview', 'dida365']);
+  const OPT_IN_FEATURES = new Set(['codeReview', 'dida365', 'matrixView', 'swimlaneView']);
   const DEFAULT_FEATURES_BY_ROLE = {
-    dev: { cloudAiStation: true, cliStations: true,  codeWorkspace: true,  terminalView: true,  gitWorkbench: true,  yunxiaoSource: true,  devopsPipeline: true,  codeReview: false, dida365: false },
-    qa:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false, dida365: false },
-    pm:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false, dida365: false },
-    ops: { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: false, devopsPipeline: false, codeReview: false, dida365: false },
+    dev: { cloudAiStation: true, cliStations: true,  codeWorkspace: true,  terminalView: true,  gitWorkbench: true,  yunxiaoSource: true,  devopsPipeline: true,  codeReview: false, dida365: false, matrixView: false, swimlaneView: false },
+    qa:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false, dida365: false, matrixView: false, swimlaneView: false },
+    pm:  { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: true,  devopsPipeline: false, codeReview: false, dida365: false, matrixView: false, swimlaneView: false },
+    ops: { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: false, devopsPipeline: false, codeReview: false, dida365: false, matrixView: false, swimlaneView: false },
   };
   const FEATURE_META = [
     { key: 'cloudAiStation', label: '云端 AI 助手（免环境）', desc: '直连大模型 API 处理文档、待办与回复，无需装任何本地 CLI' },
@@ -2292,6 +2292,8 @@
     { key: 'devopsPipeline', label: '云效 MR & 流水线面板',   desc: '在验收工作台追踪 Codeup 合并请求与 Flow 流水线状态' },
     { key: 'codeReview',     label: '代码评审（可选插件）',   desc: '默认关闭；开启后自动接管指派给我的云效 MR 并发评审与回写', plugin: true },
     { key: 'dida365',        label: '滴答清单（可选同步源）', desc: '默认关闭；如需与滴答清单双向同步可按需开启，关闭后不影响已有本地待办', plugin: true },
+    { key: 'matrixView',     label: '盯盘视图（多屏实时巡航）', desc: '在左侧导航栏显示「盯盘」入口，并排查看多个运行中任务', plugin: true },
+    { key: 'swimlaneView',   label: '泳道视图（全局阶段看板）', desc: '在左侧导航栏显示「泳道」入口，按执行阶段纵览全部任务', plugin: true },
   ];
   function getRoleProfile(cfg) {
     const s = cfg || ui.snap?.settings;
@@ -3229,6 +3231,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.lastSidebarSig = '';
       ui.lastSidebarStructSig = '';
       ui.lastFocusSig = '';
+      ui.lastSanctuarySig = '';
     }
     // Preserve client-side _liveMainHash / _liveDockScreen / delta raw-line cache when snapshot carries
     // the same liveScreen so subsequent dockOnly & line-delta ticks stay matched with zero re-fetches!
@@ -3597,6 +3600,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       title: '多智能体并排实时盯盘 (Ctrl+2)',
       group: 'core',
       hasTaskSidebar: true,
+      visible: snap => canFeature('matrixView', snap?.settings),
       icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>',
       badge: snap => {
         const cnt = getMatrixTasks(snap).length;
@@ -3610,6 +3614,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       title: '全局阶段泳道进度视图 (Ctrl+5)',
       group: 'core',
       hasTaskSidebar: false,
+      visible: snap => canFeature('swimlaneView', snap?.settings),
       icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="5" height="16" rx="1.2"/><rect x="9.5" y="4" width="5" height="11" rx="1.2"/><rect x="16" y="4" width="5" height="14" rx="1.2"/></svg>',
       badge: () => null,
       render: stage => window.StarHelmSmart?.renderSwimlanePanel?.(stage),
@@ -3963,10 +3968,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const { stations, sources, settings, inDnd, retentionDue } = ui.snap;
     renderTopBarStatus();
     const curPanel = getActivePanel();
+    let panelFallbackChanged = false;
     if (curPanel.id !== ui.activePanel) {
+      const prevActivePanel = ui.activePanel;
+      panelFallbackChanged = true;
+      if (prevActivePanel === 'matrix') {
+        clearMatrixConnectors();
+        window.StarHelmPTY?.unmountAll();
+        if (ui._lastVisibleMatrixSig) {
+          ui._lastVisibleMatrixSig = '';
+          callBackend('setVisibleTasks', { taskIds: [] }).catch(() => {});
+        }
+      }
       ui.activePanel = curPanel.id;
       ui.canvasMode = curPanel.canvasMode || curPanel.id;
       ui.lastNavRailSig = '';
+      if (PANEL_REGISTRY.some(p => p.id === prevActivePanel)) {
+        saveUiPref('starhelm_pref_active_panel', curPanel.id);
+      }
     }
     if (ui.selectedId !== ui._lastSavedSelectedId) {
       ui._lastSavedSelectedId = ui.selectedId || '';
@@ -4059,12 +4078,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       else renderSidebar();
     }
 
+    const effIncremental = Boolean(isIncrementalRefresh && !panelFallbackChanged);
     if (curPanel.id === 'matrix') {
       ui.lastFocusSig = '';
       const mList = getMatrixTasks();
       const nextMSig = computeMatrixSig(mList);
-      if (!isIncrementalRefresh || (nextMSig !== ui.lastMatrixSig || !$('#matrixWrap'))) {
-        if (isIncrementalRefresh && ui.imeComposing) {
+      if (!effIncremental || (nextMSig !== ui.lastMatrixSig || !$('#matrixWrap'))) {
+        if (effIncremental && ui.imeComposing) {
           ui.deferredRenderAll = true;
         } else {
           ui.lastMatrixSig = nextMSig;
@@ -4080,8 +4100,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const view = cur ? getTaskStreamView(cur) : '';
       const nextFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
       const focusStatusChanged = Boolean(cur && ui.lastFocusTaskId === cur.id && ui.lastFocusTaskSt && ui.lastFocusTaskSt !== cur.st);
-      if (!isIncrementalRefresh || nextFocusSig !== ui.lastFocusSig) {
-        if (isIncrementalRefresh && isInlineTextEditing() && !(focusStatusChanged && isEditingControlStaleForTask(cur))) {
+      if (!effIncremental || nextFocusSig !== ui.lastFocusSig) {
+        if (effIncremental && isInlineTextEditing() && !(focusStatusChanged && isEditingControlStaleForTask(cur))) {
           if (focusStatusChanged) syncFocusStatusChromeInPlace(cur);
           if (cur) refreshQueueTraysForTask(cur.id, false);
           ui.deferredRenderAll = true;
@@ -4100,7 +4120,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (curPanel.id === 'dashboard') {
       clearMatrixConnectors();
       ui.lastFocusSig = '';
-      if (!isIncrementalRefresh || !$('#dashWrap')) {
+      if (!effIncremental || !$('#dashWrap')) {
         renderDashboard();
       }
       if (isIncrementalRefresh) {
@@ -13261,7 +13281,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="sh-sanc-acts">
             <button type="button" class="btn primary" id="btnEmptyNew">新建本地任务</button>
             <button type="button" class="btn" id="btnEmptySync">同步来源</button>
-            ${activeTasks.length > 0
+            ${activeTasks.length > 0 && canFeature('matrixView')
               ? `<button type="button" class="btn" data-sanctuary-act="matrix">进入多屏巡航</button>`
               : `<button type="button" class="btn" data-sanctuary-act="dashboard">查看数据看板</button>`}
           </div>
@@ -13294,7 +13314,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const readyCnt = stationsArr.filter(s => s.ready).length;
       const visStCnt = stationsArr.filter(s => s.showInDock !== false).length;
       const topDoneId = tasks.filter(x => x.st === 'done').map(x => `${x.id}:${x.completedAt || x.updatedAt || ''}`).sort().slice(-3).join(',');
-      const sancSig = `sanctuary:${nowS.toDateString()}:${greetBucket}:${doneCnt}:${runCnt}:${revCnt}:${inbCnt}:${readyCnt}:${visStCnt}:${topDoneId}`;
+      const sancSig = `sanctuary:${nowS.toDateString()}:${greetBucket}:${doneCnt}:${runCnt}:${revCnt}:${inbCnt}:${readyCnt}:${visStCnt}:${topDoneId}:${canFeature('matrixView') ? 1 : 0}`;
       if (ui.lastSanctuarySig !== sancSig || !stage.querySelector('.sh-sanctuary')) {
         ui.lastSanctuarySig = sancSig;
         stage.innerHTML = renderStarHelmSanctuaryHTML();
@@ -14774,7 +14794,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span class="matrix-tb-count">盯盘共 ${list.length} 个</span>
           ${runCnt ? `<span class="matrix-tb-chip"><i class="s-dot run pulse"></i>执行中 ${runCnt}</span>` : ''}
           ${attnCnt ? `<span class="matrix-tb-chip"><i class="s-dot review"></i>待确认/验收 ${attnCnt}</span>` : ''}
-          ${failedCnt ? `<span class="matrix-tb-chip" style="color:var(--danger)" title="可在左侧待办或泳道中查看并重试失败任务"><i class="s-dot err"></i>失败 ${failedCnt}</span>` : ''}
+          ${failedCnt ? `<span class="matrix-tb-chip" style="color:var(--danger)" title="${canFeature('swimlaneView') ? '可在左侧待办或泳道中查看并重试失败任务' : '可在左侧待办中查看并重试失败任务'}"><i class="s-dot err"></i>失败 ${failedCnt}</span>` : ''}
           ${needsScroll ? `<span style="font-size:11px;color:var(--text-3)">向下滚动查看全部</span>` : ''}
         </div>
         <div class="matrix-tb-r">
@@ -16607,7 +16627,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-card" style="margin-top:12px">
           <div class="s-pane-hd" style="margin-bottom:6px">
             <div>
-              <h4 style="font-size:13px">可选插件（按需开启，默认关闭）</h4>
+              <h4 style="font-size:13px">可选插件与导航入口（按需开启，默认关闭）</h4>
             </div>
             ${canFeature('codeReview', cfg) ? `<button type="button" class="btn" data-stab="codereview" style="height:26px;font-size:11.5px">配置评审策略</button>` : ''}
           </div>
@@ -21675,9 +21695,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         });
       } else if (act === 'active') {
         const running = tasks.filter(x => x.st === 'running' || x.st === 'queued');
-        if (running.length > 1) {
+        if (running.length > 1 && canFeature('matrixView')) {
           activatePanel('matrix');
-        } else if (running.length === 1) {
+        } else if (running.length >= 1) {
           jumpToTask(running[0].id);
         } else {
           toast('当前没有执行中或排队中的任务');
@@ -23144,7 +23164,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       captureActiveSettingsTab();
       const role = roleBtn.dataset.setRoleProfile;
       ui.settingsDraft.roleProfile = role;
-      ui.settingsDraft.features = { ...(DEFAULT_FEATURES_BY_ROLE[role] || DEFAULT_FEATURES_BY_ROLE.dev) };
+      const prevFeats = getEffectiveFeatures(ui.settingsDraft);
+      const nextFeats = { ...(DEFAULT_FEATURES_BY_ROLE[role] || DEFAULT_FEATURES_BY_ROLE.dev) };
+      for (const ok of OPT_IN_FEATURES) nextFeats[ok] = prevFeats[ok] === true;
+      ui.settingsDraft.features = nextFeats;
       if (!ui.settingsDraft.features.codeWorkspace && !ui.settingsDraft.defaultWorkspace) {
         ui.settingsDraft.defaultWorkspace = '__noncode__';
       }
@@ -27471,9 +27494,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         { lbl: '新建本地临时待办', run: () => $('#btnNewLocal').click() },
         { lbl: '预览：新任务飞入动效（飞入 + 邻居晃动 + Duang + 全屏涟漪）', run: () => previewIncomingArrivalDemo() },
         { lbl: '切换：任务聚焦', run: () => activatePanel('tasks') },
-        { lbl: '切换：多屏盯盘', run: () => activatePanel('matrix') },
+        ...(canFeature('matrixView') ? [{ lbl: '切换：多屏盯盘', run: () => activatePanel('matrix') }] : []),
+        ...(canFeature('swimlaneView') ? [{ lbl: '切换：全局泳道', run: () => activatePanel('swimlane') }] : []),
         { lbl: '切换：数据看板', run: () => activatePanel('dashboard') },
-        ...PANEL_REGISTRY.filter(p => p.group !== 'core').map(p => ({ lbl: `切换插件：${p.label}`, run: () => activatePanel(p.id) })),
+        ...PANEL_REGISTRY.filter(p => p.group !== 'core' && isPanelVisible(p)).map(p => ({ lbl: `切换插件：${p.label}`, run: () => activatePanel(p.id) })),
         { lbl: '切换：深色 / 浅色模式', run: () => $('#btnToggleMode').click() },
         ...(ui.snap?.tasks || []).filter(t => t.st !== 'archived').map(t => ({ lbl: `跳转：${t.title}`, run: () => { ui.selectedId = t.id; activatePanel('tasks'); } }))
       ].filter(a => !q || a.lbl.toLowerCase().includes(q));
@@ -28023,10 +28047,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !inField && !anyModal) {
       if (e.key === '1') { e.preventDefault(); activatePanel('tasks'); return; }
-      if (e.key === '2') { e.preventDefault(); activatePanel('matrix'); return; }
+      if (e.key === '2' && canFeature('matrixView')) { e.preventDefault(); activatePanel('matrix'); return; }
       if (e.key === '3') { e.preventDefault(); activatePanel('dashboard'); return; }
       if (e.key === '4') { e.preventDefault(); activatePanel('automations'); return; }
-      if (e.key === '5') { e.preventDefault(); activatePanel('swimlane'); return; }
+      if (e.key === '5' && canFeature('swimlaneView')) { e.preventDefault(); activatePanel('swimlane'); return; }
       if (e.key === '6' && (canFeature('gitWorkbench') || (ui.snap?.tasks || []).some(t => Boolean(t.release?.stage)))) { e.preventDefault(); activatePanel('releases'); return; }
     }
     if (e.key === 'Escape') {

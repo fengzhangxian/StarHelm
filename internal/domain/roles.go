@@ -46,6 +46,8 @@ type FeatureFlags struct {
 	DevOpsPipeline bool `json:"devopsPipeline"` // Codeup MR & Flow pipeline panel
 	CodeReview     bool `json:"codeReview"`     // Optional plugin-style Yunxiao MR Code Review (default OFF even in RoleDev)
 	Dida365        bool `json:"dida365"`        // Optional Dida365 / TickTick two-way sync plugin (default OFF)
+	MatrixView     bool `json:"matrixView"`     // Optional multi-pane live monitor view in left nav rail (default OFF)
+	SwimlaneView   bool `json:"swimlaneView"`   // Optional global stage swimlane view in left nav rail (default OFF)
 }
 
 // FeaturesForRole returns the recommended capability bundle for a role profile.
@@ -313,11 +315,20 @@ func ApplyTeamPreset(cur *AppSettings, p TeamPreset, roleOverride RoleProfile) {
 		role = cur.EffectiveRoleProfile()
 	}
 	cur.RoleProfile = role
+	prevOptIn := cur.EffectiveFeatures()
 	if p.Features != nil && strings.TrimSpace(string(roleOverride)) == "" {
 		f := *p.Features
+		f.CodeReview = f.CodeReview || prevOptIn.CodeReview
+		f.Dida365 = f.Dida365 || prevOptIn.Dida365
+		f.MatrixView = f.MatrixView || prevOptIn.MatrixView
+		f.SwimlaneView = f.SwimlaneView || prevOptIn.SwimlaneView
 		cur.Features = &f
 	} else {
 		f := FeaturesForRole(role)
+		f.CodeReview = prevOptIn.CodeReview
+		f.Dida365 = prevOptIn.Dida365
+		f.MatrixView = prevOptIn.MatrixView
+		f.SwimlaneView = prevOptIn.SwimlaneView
 		cur.Features = &f
 	}
 	if !cur.EffectiveFeatures().CodeWorkspace && strings.TrimSpace(cur.DefaultWorkspace) == "" {
