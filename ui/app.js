@@ -140,7 +140,7 @@
     dockPreviewOpen: false,
     attachTextTaskId: '',
     attachTextRefreshPf: false,
-    settingsTab: (() => { try { return localStorage.getItem('starhelm_pref_settings_tab') || 'dida'; } catch (_) { return 'dida'; } })(),
+    settingsTab: (() => { try { return localStorage.getItem('starhelm_pref_settings_tab') || 'profile'; } catch (_) { return 'profile'; } })(),
     settingsDraft: null,
     editingTplIdx: -1,
     tplAdding: false,
@@ -1320,9 +1320,23 @@
     });
   }
 
-  function stripMdPlain(rawText) {
-    let str = String(rawText ?? '')
+  const INTERNAL_DT_ANCHOR_LINE_RE = /^[ \t]*dingtalk:[A-Za-z0-9+/=_-]+(?::[A-Za-z0-9+/=_-]+)+[ \t]*$/gm;
+
+  function extractInternalDingTalkAnchors(rawText) {
+    const matches = String(rawText ?? '').replace(/\r\n/g, '\n').match(INTERNAL_DT_ANCHOR_LINE_RE);
+    return matches ? matches.map(s => s.trim()).join('\n') : '';
+  }
+
+  function stripInternalDingTalkAnchors(rawText) {
+    return String(rawText ?? '')
       .replace(/\r\n/g, '\n')
+      .replace(INTERNAL_DT_ANCHOR_LINE_RE, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function stripMdPlain(rawText) {
+    let str = stripInternalDingTalkAnchors(rawText)
       .replace(/```[\s\S]*?```/g, ' [代码] ')
       .replace(/<br\s*\/?>/gi, ' ')
       .replace(/\[([^\]]{0,240})\]\(\s*(?:mediaId|fileId)\s*=\s*[^)\s]+\s*\)/g, (_, l) => l ? `[${l.replace(/消息$/, '')}]` : '[附件]');
@@ -1665,7 +1679,7 @@
   }
 
   function renderMarkdown(rawText, taskId, opts) {
-    const src = normalizeFlattenedMarkdown(String(rawText ?? '').replace(/\r\n/g, '\n'));
+    const src = normalizeFlattenedMarkdown(stripInternalDingTalkAnchors(rawText));
     if (!src.trim()) return '';
     const isPlain = Boolean(opts?.plain);
     const inline = s => renderMdInline(s, taskId, opts);
@@ -3881,7 +3895,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!ui.snap) return;
     const { usedSlots, maxSlots, stations, sources, settings } = ui.snap;
     const slotEl = $('#topSlotTxt');
-    if (slotEl) slotEl.textContent = `${usedSlots}/${maxSlots} 并发`;
+    const safeUsed = Number.isFinite(Number(usedSlots)) ? Number(usedSlots) : 0;
+    const safeMax = Number.isFinite(Number(maxSlots)) ? Number(maxSlots) : Number(settings?.maxConcurrency || 0);
+    if (slotEl) slotEl.textContent = `${safeUsed}/${safeMax} 并发`;
     const pillHost = $('#topStatusPills');
     if (pillHost) {
       const allT = ui.snap.tasks || [];
@@ -4300,6 +4316,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return String(t.dingTalkCat || t.sourceCategory || t.sourceProject || '').trim();
   }
 
+  function isDidaSyncedTask(t) {
+    if (!t || !canFeature('dida365')) return false;
+    if (t.source === 'dida365') return true;
+    return t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId) && !String(t.externalId || '').startsWith('dingtalk:');
+  }
+
+  function displayTaskSrcLabel(t) {
+    const raw = String(t?.srcLbl || '').trim();
+    if (!raw) return t?.source === 'local' ? '本地任务' : '';
+    if (!canFeature('dida365')) {
+      return raw.replace(/钉钉→滴答/g, '钉钉');
+    }
+    return raw;
+  }
+
   function getConnectedSourceKeys() {
     const tasks = ui.snap?.tasks || [];
     const srcs = ui.snap?.sources || [];
@@ -4307,8 +4338,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const hasTask = kind => tasks.some(t => t.source === kind);
     const defs = [
       { key: 'dingtalk_dida', label: '钉钉', show: hasReady('dingtalk_t3') || hasTask('dingtalk_dida') },
-      { key: 'dida365',       label: '滴答', show: (canFeature('dida365') && hasReady('dida365')) || hasTask('dida365') },
-      { key: 'yunxiao',       label: '云效', show: (canFeature('yunxiaoSource') && hasReady('yunxiao')) || hasTask('yunxiao') },
+      { key: 'dida365',       label: '滴答', show: canFeature('dida365') && (hasReady('dida365') || hasTask('dida365')) },
+      { key: 'yunxiao',       label: '云效', show: canFeature('yunxiaoSource') && (hasReady('yunxiao') || hasTask('yunxiao')) },
       { key: 'local',         label: '本地', show: hasTask('local') },
     ];
     return defs.filter(d => d.show);
@@ -4375,7 +4406,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     for (let i = 0; i < eligible.length; i++) {
       const t = eligible[i];
       kindCounts[getSmartPackKind(t)]++;
-      if (t.source) srcSet.add(t.source);
+      if (t.source && !(t.source === 'dida365' && !canFeature('dida365')) && !(t.source === 'yunxiao' && !canFeature('yunxiaoSource'))) srcSet.add(t.source);
       const proj = String(t.sourceProject || t.sourceChannel || '').trim();
       if (proj) projSet.add(proj);
     }
@@ -12318,9 +12349,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const loading = ui.taskMetaLoading.has(t.id);
     const draft = ui.drafts['cmt:' + t.id] || '';
     const isYX = t.source === 'yunxiao';
+    const isDidaSync = isDidaSyncedTask(t);
     const srcHint = isYX
       ? '同步发表到云效评论 · 默认预览编辑模式 · 输入 @ 选择成员'
-      : (t.source === 'dida365' || t.source === 'dingtalk_dida') ? '同步发表到滴答评论' : '保存到本地备注历史';
+      : isDidaSync ? '同步发表到滴答评论' : '保存到本地备注历史';
     const replyCtx = ui.replyingComment && ui.replyingComment.taskId === t.id ? ui.replyingComment : null;
     const mainPh = replyCtx
       ? `回复 @${replyCtx.author}（Ctrl+Enter 提交 · Esc 取消回复）...`
@@ -12331,7 +12363,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <h4>评论与备注历史（${comments.length}）</h4>
           <div style="display:flex;align-items:center;gap:6px">
             <button class="sb-mini-act" type="button" id="btnToggleCmtSort" title="切换评论按时间倒序/正序排列">${ui.cmtSortDesc !== false ? '最新在前 ↓' : '最早在前 ↑'}</button>
-            ${t.source !== 'local' ? `<button class="sb-mini-act" data-refresh-meta="${esc(t.id)}">${loading ? '加载中...' : '刷新远端评论'}</button>` : ''}
+            ${(isYX || isDidaSync) ? `<button class="sb-mini-act" data-refresh-meta="${esc(t.id)}">${loading ? '加载中...' : '刷新远端评论'}</button>` : ''}
           </div>
         </div>
         <div class="comments-list">
@@ -13522,15 +13554,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (t.st === 'review') {
       const wbDraft = ui.drafts['wb:' + t.id] ?? cleanLegacyWritebackText(t.wb || '', t);
       const rwDraft = ui.drafts['rw:' + t.id] || '';
-      const isPureNativeDt = t.source === 'dingtalk_dida' && !t.sourceProjectId;
+      const didaOn = canFeature('dida365');
+      const isPureNativeDt = t.source === 'dingtalk_dida' && (!didaOn || !t.sourceProjectId);
       const batchHasRemoteSub = Array.isArray(t.subtasks) && t.subtasks.length > 0 && t.subtasks.some(sub => {
         const sid = String(sub?.id || sub?.taskId || '').trim();
         const real = (ui.snap?.tasks || []).find(x => x.id === sid);
         const lbl = String(sub?.srcLbl || real?.srcLbl || '');
         const src = real?.source || sub?.source || (lbl.includes('云效') ? 'yunxiao' : lbl.includes('钉钉') ? 'dingtalk_dida' : lbl.includes('滴答') ? 'dida365' : 'local');
-        return src === 'yunxiao' || src === 'dida365' || (src === 'dingtalk_dida' && Boolean(real?.sourceProjectId));
+        return src === 'yunxiao' || (didaOn && (src === 'dida365' || (src === 'dingtalk_dida' && Boolean(real?.sourceProjectId))));
       });
-      const canWB = (t.source !== 'local' && !isPureNativeDt) || batchHasRemoteSub;
+      const canWB = (t.source === 'yunxiao' || isDidaSyncedTask(t)) || batchHasRemoteSub;
       const readyStations = (ui.snap.stations || []).filter(s => s.ready);
       const curView = getTaskStreamView(t);
       const hasReplyAlready = curView === 'term' || (t.steps || []).some(s => s.kind === 'OUT' && !isLegacySystemNotice(s.title));
@@ -15047,9 +15080,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const projHTML = renderGroupList(stats.byProject, '暂无项目/群聊维度记录');
     const reqHTML = renderGroupList(stats.byRequester, '暂无提出人统计（同步云效/钉钉任务后自动汇总）');
 
-    const srcMax = Math.max(1, ...(stats.bySource || []).map(x => x.total || 0));
-    const srcHTML = (stats.bySource || []).length
-      ? stats.bySource.map(s => {
+    const visBySource = (stats.bySource || []).filter(s => !(s.source === 'dida365' && !canFeature('dida365')) && !(s.source === 'yunxiao' && !canFeature('yunxiaoSource')));
+    const srcMax = Math.max(1, ...visBySource.map(x => x.total || 0));
+    const srcHTML = visBySource.length
+      ? visBySource.map(s => {
           const openCnt = (s.inbox || 0) + (s.active || 0);
           const archCnt = Math.max(0, (s.total || 0) - openCnt - (s.completed || 0));
           const openPct = openCnt > 0 ? Math.max(3, Math.round((openCnt / srcMax) * 100)) : 0;
@@ -17954,7 +17988,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <span class="dash-pill">${esc(modeLbl)}</span>
               <span class="dash-pill">${esc(info.license || 'Apache-2.0')}</span>
             </div>
-            <div style="font-size:12px;color:var(--text-2)">汇聚钉钉 / 滴答清单 / 云效待办，驱动本地 Claude Code、Codex、Orca、Antigravity 与 T3 Code 协同交付。</div>
+            <div style="font-size:12px;color:var(--text-2)">汇聚${canFeature('dida365', cfg) ? '钉钉 / 滴答清单 / 云效待办' : '钉钉 / 云效 / 本地待办'}，驱动本地 Claude Code、Codex、Orca、Antigravity 与 T3 Code 协同交付。</div>
           </div>
         </div>
         <div class="about-kv-grid">
@@ -19994,9 +20028,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if ($('#nlTarget')) {
         $('#nlTarget').value = 'local';
         const didaOpt = $('#nlTarget').querySelector('option[value="dida365"]');
-        if (didaOpt) didaOpt.hidden = !canFeature('dida365');
+        if (didaOpt) { didaOpt.hidden = !canFeature('dida365'); didaOpt.disabled = !canFeature('dida365'); }
         const yxOpt = $('#nlTarget').querySelector('option[value="yunxiao"]');
-        if (yxOpt) yxOpt.hidden = !canFeature('yunxiaoSource');
+        if (yxOpt) { yxOpt.hidden = !canFeature('yunxiaoSource'); yxOpt.disabled = !canFeature('yunxiaoSource'); }
       }
       if ($('#nlIsCode')) {
         const allowCode = canFeature('codeWorkspace');
@@ -20170,10 +20204,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (hit) { assigneeId = hit.id || hit.username || hit.name; assigneeName = hit.name; }
           }
           const tagsRaw = ($('#etTags')?.value || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+          const rawEditDesc = String($('#etDesc').value || '').trim();
+          const finalEditDesc = ui.editHiddenAnchors
+            ? (rawEditDesc ? `${rawEditDesc}\n\n${ui.editHiddenAnchors}` : ui.editHiddenAnchors)
+            : rawEditDesc;
           const res = await callBackend('editTask', {
             taskId: ui.editTaskId,
             title: $('#etTitle').value,
-            description: $('#etDesc').value,
+            description: finalEditDesc,
             extraNotes: $('#etExtraNotes')?.value || '',
             startAt: $('#etStart')?.value || '',
             due: $('#etDue')?.value || '',
@@ -24524,9 +24562,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!t) return;
     ui.editTaskId = t.id;
     ui.editTaskMeta = ui.taskMetaCache[t.id] || null;
-    $('#etModalTitle').textContent = `编辑任务 · ${t.srcLbl}`;
+    const cleanSrcLbl = displayTaskSrcLabel(t) || '本地任务';
+    $('#etModalTitle').textContent = `编辑任务 · ${cleanSrcLbl}`;
     $('#etTitle').value = t.title || '';
-    $('#etDesc').value = t.description || '';
+    ui.editHiddenAnchors = extractInternalDingTalkAnchors(t.description || '');
+    $('#etDesc').value = stripInternalDingTalkAnchors(t.description || '');
     $('#etStart').value = t.startAt || '';
     $('#etDue').value = t.due || '';
     syncDateTimeInputWrap($('#etStart'));
@@ -24537,9 +24577,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#etProgVal').textContent = `${t.progress || 0}%`;
     $('#etAssignee').value = t.sourceAssignee || '';
     $('#etExtraNotes').value = t.extraNotes || '';
-    $('#etHint').textContent = t.source === 'local'
-      ? '本地任务：修改后立即保存在星舵本机数据库'
-      : `脱离原平台直接编辑 · 保存后双向同步回 ${t.srcLbl}`;
+    const willSyncRemote = t.source === 'yunxiao' || isDidaSyncedTask(t);
+    $('#etHint').textContent = !willSyncRemote
+      ? '本地保存：修改后立即保存在星舵本机数据库'
+      : `脱离原平台直接编辑 · 保存后双向同步回 ${cleanSrcLbl}`;
     const applyMetaToEditForm = meta => {
       ui.editTaskMeta = meta;
       const stSel = $('#etStatus');
@@ -28775,12 +28816,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     if (field === 'status') {
-      const isPureNativeDt = t.source === 'dingtalk_dida' && (!t.sourceProjectId || String(t.externalId || '').startsWith('dingtalk:'));
+      const isDidaSync = isDidaSyncedTask(t);
+      const isLocalOnly = t.source === 'local' || (t.source !== 'yunxiao' && !isDidaSync);
       let opts = (meta?.statuses || []).map(s => ({ id: s.id, name: s.name }));
       if (!opts.length) {
-        if (t.source === 'dida365' || (t.source === 'dingtalk_dida' && !isPureNativeDt)) {
+        if (isDidaSync) {
           opts = [{ id: 'undone', name: '未完成' }, { id: 'completed', name: '已完成' }, { id: 'abandoned', name: '已放弃' }];
-        } else if (t.source === 'local' || isPureNativeDt) {
+        } else if (isLocalOnly) {
           opts = [{ id: 'inbox', name: '待派发' }, { id: 'done', name: '已完成' }, { id: 'cancelled', name: '已中止' }];
         }
       }
@@ -28789,7 +28831,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         positionInlinePop(pop, anchorEl);
         return;
       }
-      pop.innerHTML = `<div class="inline-pop-hd"><span>切换状态</span><small>${(t.source === 'local' || isPureNativeDt) ? '本地' : '双向同步'}</small></div>
+      pop.innerHTML = `<div class="inline-pop-hd"><span>切换状态</span><small>${isLocalOnly ? '本地' : '双向同步'}</small></div>
         <div class="inline-pop-list">${opts.map(o => {
           const curStLbl = formatSourceStatus(t.sourceStatus, t);
           const active = o.id === t.sourceStatusId || o.id === t.sourceStatus || o.name === t.sourceStatus || o.name === curStLbl;
@@ -29450,7 +29492,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const stWrap = $('#ctStatusWrap');
     const isBatch = Array.isArray(t?.subtasks) && t.subtasks.length > 0;
     const isYunxiao = !isBatch && t?.source === 'yunxiao';
-    const hasDida = !isBatch && (t?.source === 'dida365' || (t?.source === 'dingtalk_dida' && Boolean(t?.sourceProjectId)));
+    const hasDida = !isBatch && isDidaSyncedTask(t);
     const hasBatchStatusOpts = Boolean($('#ctTargetStatus')?.options?.length) && $('#ctStatusWrap')?.dataset.batchAllowed === '1';
     if (stWrap) stWrap.style.display = (syncOn && (isYunxiao || hasDida || hasBatchStatusOpts)) ? 'flex' : 'none';
     if (!isBatch && $('#ctSingleTargetLbl')) {
@@ -29649,9 +29691,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ctEngSel.innerHTML = buildAIEngineOptionsHtml(ui.snap?.settings, ui.snap?.stations, prefEng, '默认 AI 引擎');
     }
     const isBatch = Array.isArray(t.subtasks) && t.subtasks.length > 0;
+    const didaOn = canFeature('dida365');
     const isYunxiao = t.source === 'yunxiao';
-    const isDidaBacked = t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId));
-    const isPureDingTalk = t.source === 'dingtalk_dida' && !t.sourceProjectId;
+    const isDidaBacked = isDidaSyncedTask(t);
+    const isPureDingTalk = t.source === 'dingtalk_dida' && !isDidaBacked;
     const resolveSubInfo = sub => {
       const sid = String(sub?.id || sub?.taskId || '').trim();
       const real = (ui.snap?.tasks || []).find(x => x.id === sid);
@@ -29664,8 +29707,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         else src = 'local';
       }
       const hasRemote = src === 'yunxiao'
-        || src === 'dida365'
-        || (src === 'dingtalk_dida' && Boolean(real?.sourceProjectId));
+        || (didaOn && (src === 'dida365' || (src === 'dingtalk_dida' && Boolean(real?.sourceProjectId))));
       const curSt = real ? formatSourceStatus(real.sourceStatus, real) : (sub?.done ? '已完成' : '待处理');
       return {
         id: sid,
@@ -29769,7 +29811,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#ctRemoteWrap').style.display = (isYunxiao || isDidaBacked || batchHasRemote) ? 'flex' : 'none';
     $('#ctSyncRemote').checked = (typeof opts.writeback === 'boolean') ? opts.writeback : (isYunxiao || isDidaBacked || batchHasRemote);
     $('#ctSyncRemoteLbl').textContent = isBatch
-      ? '同步完结已勾选子项的远端状态（滴答清单 / 云效）'
+      ? (didaOn ? '同步完结已勾选子项的远端状态（滴答清单 / 云效）' : '同步完结已勾选子项的远端状态（云效）')
       : isYunxiao
         ? '同步流转云效工作项状态并追加评论'
         : '同步更新滴答清单任务状态';
@@ -30094,7 +30136,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let opts = [];
     if (t.source === 'yunxiao') {
       opts = (meta?.statuses || []).map(s => ({ id: s.id, name: s.name }));
-    } else if (t.source === 'dida365' || (t.source === 'dingtalk_dida' && t.sourceProjectId)) {
+    } else if (isDidaSyncedTask(t)) {
       opts = [{ id: 'undone', name: '未完成' }, { id: 'completed', name: '已完成' }, { id: 'abandoned', name: '已放弃' }];
     } else {
       opts = [{ id: 'inbox', name: '待派发' }, { id: 'done', name: '已完成' }, { id: 'cancelled', name: '已中止' }];
@@ -30154,9 +30196,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#delTaskList').innerHTML = preview + moreHtml;
 
     const notes = [];
-    const didaBacked = deletable.filter(t => t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId)));
+    const didaBacked = canFeature('dida365')
+      ? deletable.filter(t => t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId)))
+      : [];
     const hasYunxiao = deletable.some(t => t.source === 'yunxiao');
-    const hasPureDingTalk = deletable.some(t => t.source === 'dingtalk_dida' && !t.sourceProjectId);
+    const hasPureDingTalk = deletable.some(t => t.source === 'dingtalk_dida' && (!canFeature('dida365') || !t.sourceProjectId));
     const unfinishedBatchCount = deletable.filter(t => Array.isArray(t.subtasks) && t.subtasks.length > 0 && t.st !== 'done' && t.st !== 'cancelled').length;
 
     const syncWrap = $('#delSyncRemoteWrap');
@@ -30222,7 +30266,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.ctxMenuBatchIds = batchIds;
         ui._lastCtxX = x; ui._lastCtxY = y;
         const allYunxiao = batchTasks.every(k => k.source === 'yunxiao');
-        const allDida = batchTasks.every(k => k.source === 'dida365' || (k.source === 'dingtalk_dida' && Boolean(k.sourceProjectId)));
+        const allDida = canFeature('dida365') && batchTasks.every(k => k.source === 'dida365' || (k.source === 'dingtalk_dida' && Boolean(k.sourceProjectId)));
         const remoteBatchBtns = allYunxiao ? `
           <div class="ctx-sec-lbl"><span>同步流转云效状态</span><small>批量双向</small></div>
           <button type="button" class="ctx-item" data-ctx-batch-sync="29|已修复"><span>批量流转 → 已修复（同步云效）</span></button>
@@ -30267,7 +30311,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const canArchive = !isArchived && !isRunning && !isQueued && !(t.st === 'done' && (t.writebackStatus === 'pending' || t.writebackStatus === 'failed'));
     const canClose = t.st !== 'done' && !isArchived;
     const cachedMeta = ui.taskMetaCache[taskId] || null;
-    const syncHint = t.source === 'local' || (t.source === 'dingtalk_dida' && !t.sourceProjectId) ? '本地' : '双向同步';
+    const syncHint = (t.source === 'yunxiao' || isDidaSyncedTask(t)) ? '双向同步' : '本地';
     const appendTargetsSingle = t.st === 'inbox'
       ? (ui.snap?.tasks || []).filter(k => isAppendableTask(k) && k.id !== taskId).slice(0, 4)
       : [];

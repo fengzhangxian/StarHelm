@@ -14,6 +14,8 @@ import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
+import { MarkdownView } from './MarkdownView';
+import { formatLocalYMD, parseDueMeta } from '../widget/widgetSync';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   MobileTaskDetail,
@@ -49,6 +51,13 @@ const PRIORITY_OPTIONS = [
 ];
 
 const QUICK_TAG_SUGGESTIONS = ['紧急', '线上排查', '需求变更', '待联调', '阻塞', '性能优化'];
+const DP_WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
+
+function addDaysLocalDate(d: Date, delta: number): Date {
+  const n = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+  n.setDate(n.getDate() + delta);
+  return n;
+}
 
 interface TaskAttributeSheetProps {
   mode: AttributeSheetMode | null;
@@ -99,11 +108,16 @@ export function TaskAttributeSheet({
 }: TaskAttributeSheetProps) {
   const [search, setSearch] = useState('');
   const [dueDraft, setDueDraft] = useState('');
+  const [dpYear, setDpYear] = useState(() => new Date().getFullYear());
+  const [dpMonth, setDpMonth] = useState(() => new Date().getMonth());
+  const [dpYmMode, setDpYmMode] = useState(false);
+  const [dpTime, setDpTime] = useState('');
   const [progressDraft, setProgressDraft] = useState(0);
   const [tagsDraft, setTagsDraft] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState('');
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
+  const [editDescPreview, setEditDescPreview] = useState(false);
   const [editNotes, setEditNotes] = useState('');
   const [editStartAt, setEditStartAt] = useState('');
 
@@ -112,7 +126,23 @@ export function TaskAttributeSheet({
     if (mode === 'assignee') {
       setSearch('');
     } else if (mode === 'due') {
-      setDueDraft(task.due || '');
+      const raw = (task.due || '').trim();
+      setDpYmMode(false);
+      const parsed = parseDueMeta(raw);
+      if (parsed) {
+        const hmMatch = raw.match(/(\d{1,2}):(\d{2})/);
+        const timeStr = hmMatch ? `${String(Number(hmMatch[1])).padStart(2, '0')}:${hmMatch[2]}` : '';
+        setDueDraft(timeStr ? `${parsed.ymd} ${timeStr}` : parsed.ymd);
+        setDpYear(parsed.date.getFullYear());
+        setDpMonth(parsed.date.getMonth());
+        setDpTime(timeStr);
+      } else {
+        setDueDraft(raw);
+        const now = new Date();
+        setDpYear(now.getFullYear());
+        setDpMonth(now.getMonth());
+        setDpTime('');
+      }
     } else if (mode === 'progress') {
       setProgressDraft(Math.max(0, Math.min(100, Number(task.progress) || 0)));
     } else if (mode === 'tags') {
@@ -121,10 +151,45 @@ export function TaskAttributeSheet({
     } else if (mode === 'edit') {
       setEditTitle(task.title || '');
       setEditDesc(task.description || '');
+      setEditDescPreview(false);
       setEditNotes(task.extraNotes || '');
       setEditStartAt(task.startAt || '');
     }
   }, [mode, task.id]);
+
+  const dpCells = useMemo(() => {
+    const first = new Date(dpYear, dpMonth, 1);
+    const startWd = (first.getDay() + 6) % 7;
+    const daysInMonth = new Date(dpYear, dpMonth + 1, 0).getDate();
+    const total = startWd + daysInMonth > 35 ? 42 : 35;
+    const gridStart = addDaysLocalDate(first, -startWd);
+    return Array.from({ length: total }, (_, i) => {
+      const d = addDaysLocalDate(gridStart, i);
+      return { ymd: formatLocalYMD(d), day: d.getDate(), inMonth: d.getMonth() === dpMonth };
+    });
+  }, [dpYear, dpMonth]);
+
+  const composeDue = (ymdRaw: string, timeRaw: string) => {
+    const ymd = ymdRaw.trim().slice(0, 10);
+    if (!ymd) return '';
+    const tm = timeRaw.trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (tm && Number(tm[1]) <= 23 && Number(tm[2]) <= 59) {
+      return `${ymd} ${String(Number(tm[1])).padStart(2, '0')}:${tm[2]}`;
+    }
+    return ymd;
+  };
+
+  const insertDescMd = (kind: 'h2' | 'bold' | 'code' | 'check') => {
+    const snippet =
+      kind === 'h2'
+        ? '\n## 小节标题\n'
+        : kind === 'bold'
+          ? '**加粗文字**'
+          : kind === 'code'
+            ? '\n```\n代码内容\n```\n'
+            : '\n- [ ] 待办事项';
+    setEditDesc(prev => (prev ? `${prev}${snippet}` : snippet.trimStart()));
+  };
 
   const myUID = (currentUserId || '').trim().toLowerCase();
   const myName = (currentUserName || '').trim().toLowerCase();
@@ -573,18 +638,32 @@ export function TaskAttributeSheet({
         {mode === 'due' && (
           <View style={{ gap: 12 }}>
             <View style={styles.chipGrid}>
-              {[
-                { label: '今天', val: formatDuePresetDate(0) },
-                { label: '明天', val: formatDuePresetDate(1) },
-                { label: '后天', val: formatDuePresetDate(2) },
-                { label: '本周五', val: formatDuePresetDate(0, 5) },
-                { label: '下周一', val: formatDuePresetDate(0, 1) },
-              ].map(p => {
+              {(() => {
+                const seen = new Set<string>();
+                return [
+                  { label: '今天', val: formatDuePresetDate(0) },
+                  { label: '明天', val: formatDuePresetDate(1) },
+                  { label: '后天', val: formatDuePresetDate(2) },
+                  { label: '本周五', val: formatDuePresetDate(0, 5) },
+                  { label: '下周一', val: formatDuePresetDate(0, 1) },
+                ].filter(p => {
+                  if (seen.has(p.val)) return false;
+                  seen.add(p.val);
+                  return true;
+                });
+              })().map(p => {
                 const active = dueDraft.startsWith(p.val);
                 return (
                   <Pressable
                     key={p.label}
-                    onPress={() => setDueDraft(p.val)}
+                    onPress={() => {
+                      setDueDraft(composeDue(p.val, dpTime));
+                      const m = p.val.match(/^(\d{4})-(\d{2})/);
+                      if (m) {
+                        setDpYear(Number(m[1]));
+                        setDpMonth(Number(m[2]) - 1);
+                      }
+                    }}
                     style={[
                       styles.presetChip,
                       {
@@ -602,15 +681,146 @@ export function TaskAttributeSheet({
               })}
             </View>
 
-            <View style={{ gap: 6 }}>
-              <Text style={[styles.fieldLbl, { color: theme.text2 }]}>日期或时间</Text>
-              <TextInput
-                style={[styles.textInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                value={dueDraft}
-                onChangeText={setDueDraft}
-                placeholder="YYYY-MM-DD 或 YYYY-MM-DD HH:mm"
-                placeholderTextColor={theme.text3}
-              />
+            {/* Symmetric Desktop-Aligned Mini Calendar with Year/Month Quick Picker */}
+            <View style={[styles.dpCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <View style={styles.dpHd}>
+                <Pressable
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                  onPress={() => setDpYmMode(v => !v)}
+                >
+                  <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '700' }}>
+                    {dpYmMode ? `${dpYear}年` : `${dpYear}年${dpMonth + 1}月`}
+                  </Text>
+                  <Ionicons name={dpYmMode ? 'chevron-up' : 'chevron-down'} size={13} color={theme.text3} />
+                </Pressable>
+                <View style={[styles.dpNavGroup, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+                  <Pressable
+                    style={styles.dpNavBtn}
+                    hitSlop={6}
+                    onPress={() => {
+                      if (dpYmMode) setDpYear(y => y - 1);
+                      else if (dpMonth === 0) { setDpYear(y => y - 1); setDpMonth(11); }
+                      else setDpMonth(m => m - 1);
+                    }}
+                  >
+                    <Ionicons name="chevron-back" size={14} color={theme.text2} />
+                  </Pressable>
+                  <Pressable
+                    style={styles.dpTodayBtn}
+                    onPress={() => {
+                      const now = new Date();
+                      setDpYear(now.getFullYear());
+                      setDpMonth(now.getMonth());
+                      setDpYmMode(false);
+                      setDueDraft(composeDue(formatLocalYMD(now), dpTime));
+                    }}
+                  >
+                    <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>今天</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.dpNavBtn}
+                    hitSlop={6}
+                    onPress={() => {
+                      if (dpYmMode) setDpYear(y => y + 1);
+                      else if (dpMonth === 11) { setDpYear(y => y + 1); setDpMonth(0); }
+                      else setDpMonth(m => m + 1);
+                    }}
+                  >
+                    <Ionicons name="chevron-forward" size={14} color={theme.text2} />
+                  </Pressable>
+                </View>
+              </View>
+
+              {dpYmMode ? (
+                <View style={styles.dpMonthGrid}>
+                  {Array.from({ length: 12 }, (_, m) => {
+                    const active = m === dpMonth;
+                    return (
+                      <Pressable
+                        key={m}
+                        style={[styles.dpMonthCell, { backgroundColor: active ? theme.accent : theme.bg }]}
+                        onPress={() => {
+                          setDpMonth(m);
+                          setDpYmMode(false);
+                        }}
+                      >
+                        <Text style={{ color: active ? '#fff' : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                          {m + 1}月
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : (
+                <>
+                  <View style={styles.dpWeekRow}>
+                    {DP_WEEKDAYS.map(w => (
+                      <Text key={w} style={[styles.dpWeekTxt, { color: theme.text3 }]}>
+                        {w}
+                      </Text>
+                    ))}
+                  </View>
+                  <View style={styles.dpGrid}>
+                    {dpCells.map(cell => {
+                      const todayYmd = formatLocalYMD(new Date());
+                      const isSel = dueDraft.startsWith(cell.ymd);
+                      const isToday = cell.ymd === todayYmd;
+                      return (
+                        <Pressable
+                          key={cell.ymd}
+                          style={[
+                            styles.dpCell,
+                            isSel && { backgroundColor: theme.accent },
+                            !isSel && isToday && { borderWidth: 1, borderColor: theme.accent },
+                          ]}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            setDueDraft(composeDue(cell.ymd, dpTime));
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: isSel ? '#fff' : cell.inMonth ? (isToday ? theme.accent : theme.text1) : theme.text3,
+                              opacity: cell.inMonth ? 1 : 0.42,
+                              fontSize: 12,
+                              fontWeight: isSel || isToday ? '700' : '400',
+                            }}
+                          >
+                            {cell.day}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <View style={{ flex: 1.4, gap: 5 }}>
+                <Text style={[styles.fieldLbl, { color: theme.text2 }]}>日期</Text>
+                <TextInput
+                  style={[styles.textInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                  value={dueDraft}
+                  onChangeText={setDueDraft}
+                  placeholder="YYYY-MM-DD 或 YYYY-MM-DD HH:mm"
+                  placeholderTextColor={theme.text3}
+                />
+              </View>
+              <View style={{ flex: 0.8, gap: 5 }}>
+                <Text style={[styles.fieldLbl, { color: theme.text2 }]}>时间</Text>
+                <TextInput
+                  style={[styles.textInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                  value={dpTime}
+                  onChangeText={t => {
+                    setDpTime(t);
+                    if (dueDraft) setDueDraft(composeDue(dueDraft, t));
+                  }}
+                  placeholder="HH:mm"
+                  placeholderTextColor={theme.text3}
+                  maxLength={5}
+                />
+              </View>
             </View>
 
             <View style={styles.btnRow}>
@@ -815,19 +1025,64 @@ export function TaskAttributeSheet({
               />
             </View>
             <View style={{ gap: 5 }}>
-              <Text style={[styles.fieldLbl, { color: theme.text2 }]}>需求描述</Text>
-              <TextInput
-                style={[
-                  styles.textArea,
-                  { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
-                ]}
-                value={editDesc}
-                onChangeText={setEditDesc}
-                placeholder="输入详细描述"
-                placeholderTextColor={theme.text3}
-                multiline
-                textAlignVertical="top"
-              />
+              <Text style={[styles.fieldLbl, { color: theme.text2 }]}>需求描述（支持 Markdown）</Text>
+              <View style={[styles.mdEditorCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <View style={[styles.mdToolbar, { borderBottomColor: theme.border }]}>
+                  <View style={[styles.mdTabs, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+                    <Pressable
+                      style={[styles.mdTab, !editDescPreview && { backgroundColor: theme.accentSoft }]}
+                      onPress={() => setEditDescPreview(false)}
+                    >
+                      <Text style={{ color: !editDescPreview ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: !editDescPreview ? '700' : '500' }}>
+                        编辑
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.mdTab, editDescPreview && { backgroundColor: theme.accentSoft }]}
+                      onPress={() => setEditDescPreview(true)}
+                    >
+                      <Text style={{ color: editDescPreview ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: editDescPreview ? '700' : '500' }}>
+                        预览
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {!editDescPreview && (
+                    <View style={styles.mdTools}>
+                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('h2')}>
+                        <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>H</Text>
+                      </Pressable>
+                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('bold')}>
+                        <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '800' }}>B</Text>
+                      </Pressable>
+                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('code')}>
+                        <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>{'</>'}</Text>
+                      </Pressable>
+                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('check')}>
+                        <Ionicons name="checkbox-outline" size={14} color={theme.text2} />
+                      </Pressable>
+                    </View>
+                  )}
+                </View>
+                {editDescPreview ? (
+                  <View style={styles.mdPreviewBox}>
+                    {editDesc.trim() ? (
+                      <MarkdownView theme={theme} content={editDesc} taskId={task.id} compact />
+                    ) : (
+                      <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无描述内容</Text>
+                    )}
+                  </View>
+                ) : (
+                  <TextInput
+                    style={[styles.mdTextArea, { color: theme.text1 }]}
+                    value={editDesc}
+                    onChangeText={setEditDesc}
+                    placeholder="支持 Markdown 语法（标题、加粗、清单、代码块…）"
+                    placeholderTextColor={theme.text3}
+                    multiline
+                    textAlignVertical="top"
+                  />
+                )}
+              </View>
             </View>
             <View style={{ gap: 5 }}>
               <Text style={[styles.fieldLbl, { color: theme.text2 }]}>补充备注（仅本地保留）</Text>
@@ -1124,4 +1379,30 @@ const styles = StyleSheet.create({
   progressHead: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between' },
   progressTrack: { height: 8, borderRadius: 4, overflow: 'hidden' },
   progressFill: { height: '100%', borderRadius: 4 },
+  mdEditorCard: { borderWidth: 1, borderRadius: RADIUS.md, overflow: 'hidden' },
+  mdToolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  mdTabs: { flexDirection: 'row', borderWidth: 1, borderRadius: 7, padding: 2, gap: 2 },
+  mdTab: { paddingHorizontal: 9, paddingVertical: 3, borderRadius: 5 },
+  mdTools: { flexDirection: 'row', alignItems: 'center', gap: 2 },
+  mdToolBtn: { minWidth: 26, height: 26, paddingHorizontal: 5, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
+  mdTextArea: { paddingHorizontal: 12, paddingVertical: 10, minHeight: 140, maxHeight: 240, fontSize: 13.5, lineHeight: 20 },
+  mdPreviewBox: { paddingHorizontal: 12, paddingVertical: 10, minHeight: 140 },
+  dpCard: { borderWidth: 1, borderRadius: RADIUS.md, padding: 10 },
+  dpHd: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 },
+  dpNavGroup: { flexDirection: 'row', alignItems: 'center', borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, padding: 2 },
+  dpNavBtn: { paddingHorizontal: 5, paddingVertical: 2 },
+  dpTodayBtn: { paddingHorizontal: 7, paddingVertical: 2 },
+  dpWeekRow: { flexDirection: 'row', marginBottom: 4 },
+  dpWeekTxt: { flex: 1, textAlign: 'center', fontSize: 11, fontWeight: '600' },
+  dpGrid: { flexDirection: 'row', flexWrap: 'wrap' },
+  dpCell: { width: '14.285%', height: 32, borderRadius: 7, alignItems: 'center', justifyContent: 'center' },
+  dpMonthGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  dpMonthCell: { width: '23%', height: 30, borderRadius: 7, alignItems: 'center', justifyContent: 'center' },
 });

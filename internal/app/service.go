@@ -936,6 +936,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			Title        string                   `json:"title"`
 			Description  string                   `json:"description"`
+			StartAt      string                   `json:"startAt"`
 			Due          string                   `json:"due"`
 			Priority     int                      `json:"priority"`
 			IsCodeTask   bool                     `json:"isCodeTask"`
@@ -975,6 +976,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		created, err := s.sched.CreateTask(ctx, p.TargetSource, title, p.Description, p.Due, p.ProjectID, p.Priority, p.IsCodeTask)
 		if err != nil {
 			return nil, err
+		}
+		if created != nil && strings.TrimSpace(p.StartAt) != "" {
+			if updated, uErr := s.store.UpdateTask(ctx, created.ID, func(cur *domain.Task) (bool, error) {
+				cur.StartAt = strings.TrimSpace(p.StartAt)
+				return true, nil
+			}); uErr == nil && updated != nil {
+				created = updated
+			}
 		}
 		if created != nil && (len(p.Tags) > 0 || strings.TrimSpace(p.RepoPath) != "") {
 			_, _ = s.sched.UpdateTaskMetaExtras(ctx, created.ID, p.Tags, strings.TrimSpace(p.RepoPath))
@@ -3655,6 +3664,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			View               *string `json:"view"`
 			StatusFilter       *string `json:"statusFilter"`
 			Mode               *string `json:"mode"`
+			FontSize           *string `json:"fontSize"`
+			ThemeMode          *string `json:"themeMode"`
 			DrawerWidth        *int    `json:"drawerWidth"`
 			ShowCompleted      *bool   `json:"showCompleted"`
 			DueReminderEnabled *bool   `json:"dueReminderEnabled"`
@@ -3689,6 +3700,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			if patch.Mode != nil {
 				n.Mode = *patch.Mode
+			}
+			if patch.FontSize != nil {
+				n.FontSize = *patch.FontSize
+			}
+			if patch.ThemeMode != nil {
+				n.ThemeMode = *patch.ThemeMode
 			}
 			if patch.DrawerWidth != nil && *patch.DrawerWidth > 0 {
 				n.DrawerWidth = *patch.DrawerWidth
@@ -3747,6 +3764,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Status      domain.TaskStatus `json:"st"`
 			Source      domain.SourceKind `json:"source"`
 			SourceLabel string            `json:"srcLbl,omitempty"`
+			StartAt     string            `json:"start,omitempty"`
 			DueAt       string            `json:"due,omitempty"`
 			Priority    int               `json:"priority"`
 			Pinned      bool              `json:"pinned,omitempty"`
@@ -3754,27 +3772,38 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			UpdatedAt   time.Time         `json:"updatedAt"`
 			CompletedAt *time.Time        `json:"completedAt,omitempty"`
 		}
+		didaEnabled := cfg.EffectiveFeatures().Dida365
+		if cfg.Features != nil && !cfg.Features.Dida365 {
+			didaEnabled = false
+		}
+		cleanWidgetSrcLbl := func(raw string) string {
+			if didaEnabled {
+				return raw
+			}
+			return strings.ReplaceAll(raw, "钉钉→滴答", "钉钉")
+		}
 		var activeItems []widgetTaskItem
 		var shelvedItems []widgetTaskItem
 		var doneItems []widgetTaskItem
 		for _, t := range lightTasks {
+			srcLbl := cleanWidgetSrcLbl(t.SourceLabel)
 			switch t.Status {
 			case domain.StatusArchived, domain.StatusCancelled:
 				continue
 			case domain.StatusShelved:
 				shelvedItems = append(shelvedItems, widgetTaskItem{
-					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: t.SourceLabel,
-					DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: srcLbl,
+					StartAt: t.StartAt, DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
 				})
 			case domain.StatusDone:
 				doneItems = append(doneItems, widgetTaskItem{
-					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: t.SourceLabel,
-					DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: srcLbl,
+					StartAt: t.StartAt, DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
 				})
 			default:
 				activeItems = append(activeItems, widgetTaskItem{
-					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: t.SourceLabel,
-					DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
+					ID: t.ID, Title: t.Title, Status: t.Status, Source: t.Source, SourceLabel: srcLbl,
+					StartAt: t.StartAt, DueAt: t.DueAt, Priority: t.Priority, Pinned: t.Pinned, Tags: t.Tags, UpdatedAt: t.UpdatedAt, CompletedAt: t.CompletedAt,
 				})
 			}
 		}
@@ -3799,6 +3828,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			"config":           wCfg,
 			"themeId":          cfg.ThemeID,
 			"colorMode":        cfg.ColorMode,
+			"didaEnabled":      didaEnabled,
 			"defaultStationId": defaultStation,
 			"tasks":            widgetTasks,
 		}, nil
@@ -3837,6 +3867,50 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			s.ctrl.CloseWidgetDetail()
 		}
 		return map[string]any{"ok": true}, nil
+
+	case "openDesktopWidgetCreate":
+		var payload map[string]any
+		_ = json.Unmarshal(raw, &payload)
+		if s.ctrl != nil {
+			s.ctrl.OpenWidgetCreate(payload)
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "closeDesktopWidgetCreate":
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetCreate()
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "toggleDesktopWidgetCreateMax":
+		maximized := false
+		if s.ctrl != nil {
+			maximized = s.ctrl.ToggleWidgetCreateMaximize()
+		}
+		return map[string]any{"ok": true, "maximized": maximized}, nil
+
+	case "openDesktopWidgetLightbox":
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+			return nil, errors.New("lightbox payload 不能为空")
+		}
+		if s.ctrl != nil {
+			s.ctrl.OpenWidgetLightbox(payload)
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "closeDesktopWidgetLightbox":
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetLightbox()
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "toggleDesktopWidgetLightboxMax":
+		maximized := false
+		if s.ctrl != nil {
+			maximized = s.ctrl.ToggleWidgetLightboxMaximize()
+		}
+		return map[string]any{"ok": true, "maximized": maximized}, nil
 
 	case "focusMainTask":
 		var p struct {
@@ -5424,6 +5498,8 @@ func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) 
 		StatusFilter:  cfg.StatusFilter,
 		Mode:          cfg.Mode,
 		DrawerWidth:   cfg.DrawerWidth,
+		FontSize:      cfg.FontSize,
+		ThemeMode:     cfg.ThemeMode,
 		ShowCompleted: cfg.ShowCompleted,
 		X:             cfg.X,
 		Y:             cfg.Y,

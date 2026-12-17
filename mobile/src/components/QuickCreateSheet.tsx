@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
@@ -63,14 +63,18 @@ export function QuickCreateSheet({
   onCreate,
   onAiParse,
 }: QuickCreateSheetProps) {
+  const scrollRef = useRef<ScrollView | null>(null);
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
   const [mdPreview, setMdPreview] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [duePreset, setDuePreset] = useState<'today' | 'tomorrow' | 'dayAfter' | 'none'>('today');
   const [customDue, setCustomDue] = useState('');
+  const [dpTime, setDpTime] = useState('');
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [dpYear, setDpYear] = useState(() => new Date().getFullYear());
   const [dpMonth, setDpMonth] = useState(() => new Date().getMonth());
+  const [dpYmMode, setDpYmMode] = useState(false);
   const [priority, setPriority] = useState<number>(0);
   const [prioManuallySet, setPrioManuallySet] = useState(false);
   const [images, setImages] = useState<PickedImageAttachment[]>([]);
@@ -107,8 +111,10 @@ export function QuickCreateSheet({
   const calendarDays = useMemo(() => {
     const first = new Date(dpYear, dpMonth, 1);
     const startWd = (first.getDay() + 6) % 7;
+    const daysInMonth = new Date(dpYear, dpMonth + 1, 0).getDate();
+    const total = startWd + daysInMonth > 35 ? 42 : 35;
     const gridStart = addDaysLocal(first, -startWd);
-    return Array.from({ length: 42 }, (_, i) => {
+    return Array.from({ length: total }, (_, i) => {
       const d = addDaysLocal(gridStart, i);
       return {
         ymd: formatLocalYMD(d),
@@ -179,15 +185,40 @@ export function QuickCreateSheet({
     setTitle('');
     setDesc('');
     setMdPreview(false);
+    setExpanded(false);
     setDuePreset('today');
     setCustomDue('');
+    setDpTime('');
     setDatePickerOpen(false);
+    setDpYmMode(false);
     setPriority(0);
     setPrioManuallySet(false);
     setImages([]);
     setAiNote('');
     setErr('');
     onClose();
+  };
+
+  const insertMdSnippet = (kind: 'h2' | 'bold' | 'code' | 'check') => {
+    const snippet =
+      kind === 'h2'
+        ? '\n## 小节标题\n'
+        : kind === 'bold'
+          ? '**加粗文字**'
+          : kind === 'code'
+            ? '\n```\n代码内容\n```\n'
+            : '\n- [ ] 待办事项';
+    setDesc(prev => (prev ? `${prev}${snippet}` : snippet.trimStart()));
+  };
+
+  const composeDueWithTime = (baseYmd: string, rawTime: string): string => {
+    const ymd = baseYmd.trim().slice(0, 10);
+    if (!ymd) return '';
+    const m = rawTime.trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (m && Number(m[1]) <= 23 && Number(m[2]) <= 59) {
+      return `${ymd} ${String(Number(m[1])).padStart(2, '0')}:${m[2]}`;
+    }
+    return ymd;
   };
 
   const handleSave = async (dispatchAfter = false) => {
@@ -218,7 +249,12 @@ export function QuickCreateSheet({
 
   return (
     <BottomSheet visible={visible} title="新建待办" theme={theme} onClose={onClose}>
-      <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={{ maxHeight: 540 }}>
+      <ScrollView
+        ref={scrollRef}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        style={{ maxHeight: expanded ? 580 : 500 }}
+      >
         {!connected ? (
           <View style={[styles.offlinePill, { backgroundColor: theme.warn + '20', borderColor: theme.warn + '44' }]}>
             <Ionicons name="cloud-offline-outline" size={14} color={theme.warn} />
@@ -259,47 +295,78 @@ export function QuickCreateSheet({
           </Pressable>
         </View>
 
-        {/* Markdown Write / Preview Switch */}
-        <View style={styles.mdTabRow}>
-          <Text style={{ color: theme.text3, fontSize: 11.5 }}>任务描述（支持 Markdown）</Text>
-          <View style={[styles.mdTabs, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-            <Pressable
-              style={[styles.mdTab, !mdPreview && { backgroundColor: theme.accent + '22' }]}
-              onPress={() => setMdPreview(false)}
-            >
-              <Text style={{ color: !mdPreview ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: !mdPreview ? '600' : '400' }}>
-                编辑
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[styles.mdTab, mdPreview && { backgroundColor: theme.accent + '22' }]}
-              onPress={() => setMdPreview(true)}
-            >
-              <Text style={{ color: mdPreview ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: mdPreview ? '600' : '400' }}>
-                Markdown 预览
-              </Text>
-            </Pressable>
+        {/* Desktop-Aligned Single-Row Markdown Editor Card */}
+        <View style={[styles.mdEditorCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+          <View style={[styles.mdToolbar, { borderBottomColor: theme.border }]}>
+            <View style={[styles.mdTabs, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+              <Pressable
+                style={[styles.mdTab, !mdPreview && { backgroundColor: theme.accent + '26' }]}
+                onPress={() => setMdPreview(false)}
+              >
+                <Text style={{ color: !mdPreview ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: !mdPreview ? '700' : '500' }}>
+                  编辑
+                </Text>
+              </Pressable>
+              <Pressable
+                style={[styles.mdTab, mdPreview && { backgroundColor: theme.accent + '26' }]}
+                onPress={() => setMdPreview(true)}
+              >
+                <Text style={{ color: mdPreview ? theme.accent : theme.text3, fontSize: 11.5, fontWeight: mdPreview ? '700' : '500' }}>
+                  预览
+                </Text>
+              </Pressable>
+            </View>
+            <View style={styles.mdToolsRight}>
+              {!mdPreview && (
+                <>
+                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('h2')}>
+                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>H</Text>
+                  </Pressable>
+                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('bold')}>
+                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '800' }}>B</Text>
+                  </Pressable>
+                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('code')}>
+                    <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>{'</>'}</Text>
+                  </Pressable>
+                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('check')}>
+                    <Ionicons name="checkbox-outline" size={14} color={theme.text2} />
+                  </Pressable>
+                </>
+              )}
+              <Pressable
+                style={styles.mdToolBtn}
+                onPress={() => setExpanded(v => !v)}
+                accessibilityLabel={expanded ? '收起编辑框' : '放大编辑框'}
+              >
+                <Ionicons name={expanded ? 'contract-outline' : 'expand-outline'} size={14} color={theme.text2} />
+              </Pressable>
+            </View>
           </View>
-        </View>
 
-        {mdPreview ? (
-          <View style={[styles.mdPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-            {desc.trim() ? (
-              <MarkdownView content={desc} theme={theme} compact />
-            ) : (
-              <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无描述内容，切回「编辑」输入 Markdown</Text>
-            )}
-          </View>
-        ) : (
-          <TextInput
-            style={[styles.ta, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-            value={desc}
-            onChangeText={setDesc}
-            placeholder="补充详细描述、排查背景、验收要点或 Markdown 列表/代码块（可选）"
-            placeholderTextColor={theme.text3}
-            multiline
-          />
-        )}
+          {mdPreview ? (
+            <View style={[styles.mdPreviewInner, datePickerOpen && { minHeight: 62 }, expanded && { minHeight: 190 }]}>
+              {desc.trim() ? (
+                <MarkdownView content={desc} theme={theme} compact />
+              ) : (
+                <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无描述内容，切回「编辑」输入 Markdown</Text>
+              )}
+            </View>
+          ) : (
+            <TextInput
+              style={[
+                styles.taInner,
+                { color: theme.text1 },
+                datePickerOpen && { minHeight: 62, maxHeight: 78 },
+                expanded && { minHeight: 190, maxHeight: 280 },
+              ]}
+              value={desc}
+              onChangeText={setDesc}
+              placeholder="支持 Markdown 语法（标题、加粗、清单、代码块…）"
+              placeholderTextColor={theme.text3}
+              multiline
+            />
+          )}
+        </View>
 
         {/* Date Row */}
         <View style={styles.fieldRow}>
@@ -311,7 +378,7 @@ export function QuickCreateSheet({
               ['dayAfter', '后天'],
               ['none', '无日期'],
             ] as const).map(([key, label]) => {
-              const active = !customDue && duePreset === key;
+              const active = !customDue && !datePickerOpen && duePreset === key;
               return (
                 <Pressable
                   key={key}
@@ -342,7 +409,15 @@ export function QuickCreateSheet({
                   borderColor: datePickerOpen || customDue ? theme.accent + '66' : theme.border,
                 },
               ]}
-              onPress={() => setDatePickerOpen(v => !v)}
+              onPress={() => {
+                setDatePickerOpen(v => {
+                  const next = !v;
+                  if (next) {
+                    setTimeout(() => scrollRef.current?.scrollTo({ y: 90, animated: true }), 80);
+                  }
+                  return next;
+                });
+              }}
             >
               <Ionicons name="calendar-outline" size={12} color={datePickerOpen || customDue ? theme.accent : theme.text2} />
               <Text style={{ color: datePickerOpen || customDue ? theme.accent : theme.text2, fontSize: 12, fontWeight: customDue ? '600' : '400' }}>
@@ -357,77 +432,145 @@ export function QuickCreateSheet({
           </View>
         </View>
 
-        {/* Inline Mini Calendar Date Picker */}
+        {/* Inline Mini Calendar Date & Time Picker with Symmetric Desktop-Aligned Header */}
         {datePickerOpen ? (
           <View style={[styles.dpCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
             <View style={styles.dpHd}>
               <Pressable
-                onPress={() => {
-                  if (dpMonth === 0) {
-                    setDpYear(y => y - 1);
-                    setDpMonth(11);
-                  } else {
-                    setDpMonth(m => m - 1);
-                  }
-                }}
-                hitSlop={8}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                onPress={() => setDpYmMode(v => !v)}
               >
-                <Ionicons name="chevron-back" size={16} color={theme.text2} />
-              </Pressable>
-              <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>
-                {dpYear}年{dpMonth + 1}月
-              </Text>
-              <Pressable
-                onPress={() => {
-                  if (dpMonth === 11) {
-                    setDpYear(y => y + 1);
-                    setDpMonth(0);
-                  } else {
-                    setDpMonth(m => m + 1);
-                  }
-                }}
-                hitSlop={8}
-              >
-                <Ionicons name="chevron-forward" size={16} color={theme.text2} />
-              </Pressable>
-            </View>
-            <View style={styles.dpWeekRow}>
-              {WEEKDAYS.map(w => (
-                <Text key={w} style={[styles.dpWeekTxt, { color: theme.text3 }]}>
-                  {w}
+                <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '700' }}>
+                  {dpYmMode ? `${dpYear}年` : `${dpYear}年${dpMonth + 1}月`}
                 </Text>
-              ))}
+                <Ionicons name={dpYmMode ? 'chevron-up' : 'chevron-down'} size={13} color={theme.text3} />
+              </Pressable>
+              <View style={[styles.dpNavGroup, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+                <Pressable
+                  style={styles.dpNavBtn}
+                  onPress={() => {
+                    if (dpYmMode) {
+                      setDpYear(y => y - 1);
+                    } else if (dpMonth === 0) {
+                      setDpYear(y => y - 1);
+                      setDpMonth(11);
+                    } else {
+                      setDpMonth(m => m - 1);
+                    }
+                  }}
+                  hitSlop={6}
+                >
+                  <Ionicons name="chevron-back" size={14} color={theme.text2} />
+                </Pressable>
+                <Pressable
+                  style={styles.dpTodayBtn}
+                  onPress={() => {
+                    const now = new Date();
+                    setDpYear(now.getFullYear());
+                    setDpMonth(now.getMonth());
+                    setDpYmMode(false);
+                    setCustomDue(composeDueWithTime(formatLocalYMD(now), dpTime));
+                  }}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>今天</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.dpNavBtn}
+                  onPress={() => {
+                    if (dpYmMode) {
+                      setDpYear(y => y + 1);
+                    } else if (dpMonth === 11) {
+                      setDpYear(y => y + 1);
+                      setDpMonth(0);
+                    } else {
+                      setDpMonth(m => m + 1);
+                    }
+                  }}
+                  hitSlop={6}
+                >
+                  <Ionicons name="chevron-forward" size={14} color={theme.text2} />
+                </Pressable>
+              </View>
             </View>
-            <View style={styles.dpGrid}>
-              {calendarDays.map(cell => {
-                const isSel = customDue === cell.ymd;
-                const isToday = cell.ymd === todayYmd;
-                return (
-                  <Pressable
-                    key={cell.ymd}
-                    style={[
-                      styles.dpCell,
-                      isSel && { backgroundColor: theme.accent },
-                      !isSel && isToday && { borderWidth: 1, borderColor: theme.accent },
-                    ]}
-                    onPress={() => {
-                      setCustomDue(cell.ymd);
-                      setDatePickerOpen(false);
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: isSel ? '#fff' : cell.inMonth ? (isToday ? theme.accent : theme.text1) : theme.text3,
-                        opacity: cell.inMonth ? 1 : 0.45,
-                        fontSize: 12,
-                        fontWeight: isSel || isToday ? '700' : '400',
+            {dpYmMode ? (
+              <View style={styles.dpMonthGrid}>
+                {Array.from({ length: 12 }, (_, m) => {
+                  const active = m === dpMonth;
+                  return (
+                    <Pressable
+                      key={m}
+                      style={[
+                        styles.dpMonthCell,
+                        { backgroundColor: active ? theme.accent : theme.bg },
+                      ]}
+                      onPress={() => {
+                        setDpMonth(m);
+                        setDpYmMode(false);
                       }}
                     >
-                      {cell.day}
+                      <Text style={{ color: active ? '#fff' : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                        {m + 1}月
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : (
+              <>
+                <View style={styles.dpWeekRow}>
+                  {WEEKDAYS.map(w => (
+                    <Text key={w} style={[styles.dpWeekTxt, { color: theme.text3 }]}>
+                      {w}
                     </Text>
-                  </Pressable>
-                );
-              })}
+                  ))}
+                </View>
+                <View style={styles.dpGrid}>
+                  {calendarDays.map(cell => {
+                    const isSel = customDue.startsWith(cell.ymd);
+                    const isToday = cell.ymd === todayYmd;
+                    return (
+                      <Pressable
+                        key={cell.ymd}
+                        style={[
+                          styles.dpCell,
+                          isSel && { backgroundColor: theme.accent },
+                          !isSel && isToday && { borderWidth: 1, borderColor: theme.accent },
+                        ]}
+                        onPress={() => {
+                          setCustomDue(composeDueWithTime(cell.ymd, dpTime));
+                          setDatePickerOpen(false);
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: isSel ? '#fff' : cell.inMonth ? (isToday ? theme.accent : theme.text1) : theme.text3,
+                            opacity: cell.inMonth ? 1 : 0.45,
+                            fontSize: 12,
+                            fontWeight: isSel || isToday ? '700' : '400',
+                          }}
+                        >
+                          {cell.day}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            )}
+            <View style={[styles.dpTimeRow, { borderTopColor: theme.border }]}>
+              <Ionicons name="time-outline" size={14} color={theme.text3} />
+              <Text style={{ color: theme.text3, fontSize: 11.5 }}>时间（可选）</Text>
+              <TextInput
+                style={[styles.dpTimeInput, { backgroundColor: theme.bg, borderColor: theme.border, color: theme.text1 }]}
+                value={dpTime}
+                onChangeText={t => {
+                  setDpTime(t);
+                  if (customDue) setCustomDue(composeDueWithTime(customDue, t));
+                }}
+                placeholder="HH:mm 如 18:00"
+                placeholderTextColor={theme.text3}
+                maxLength={5}
+              />
             </View>
           </View>
         ) : null}
@@ -497,43 +640,44 @@ export function QuickCreateSheet({
         ) : null}
 
         {err ? <Text style={{ color: theme.err, fontSize: 12, marginBottom: 8 }}>{err}</Text> : null}
+      </ScrollView>
 
-        <View style={styles.actionRow}>
-          {canDispatch ? (
-            <Pressable
-              style={[
-                styles.dispatchBtn,
-                {
-                  backgroundColor: canSubmit ? theme.accent + '1E' : theme.sub,
-                  borderColor: canSubmit ? theme.accent + '55' : theme.border,
-                },
-              ]}
-              disabled={!canSubmit}
-              onPress={() => void handleSave(true)}
-            >
-              <Ionicons name="flash-outline" size={15} color={canSubmit ? theme.accent : theme.text3} />
-              <Text style={{ color: canSubmit ? theme.accent : theme.text3, fontSize: 14, fontWeight: '600' }}>
-                保存并派给 AI
-              </Text>
-            </Pressable>
-          ) : null}
+      {/* Sticky Footer CTAs — ALWAYS visible even when inline datepicker is expanded */}
+      <View style={[styles.actionRow, { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10, marginTop: 4 }]}>
+        {canDispatch ? (
           <Pressable
             style={[
-              styles.submitBtn,
+              styles.dispatchBtn,
               {
-                backgroundColor: canSubmit ? theme.accent : theme.sub,
-                borderColor: canSubmit ? 'transparent' : theme.border,
+                backgroundColor: canSubmit ? theme.accent + '1E' : theme.sub,
+                borderColor: canSubmit ? theme.accent + '55' : theme.border,
               },
             ]}
             disabled={!canSubmit}
-            onPress={() => void handleSave(false)}
+            onPress={() => void handleSave(true)}
           >
-            <Text style={{ color: canSubmit ? theme.accentFg : theme.text3, fontSize: 14.5, fontWeight: '600' }}>
-              {submitting ? '保存中…' : connected ? '保存待办' : '离线暂存'}
+            <Ionicons name="flash-outline" size={15} color={canSubmit ? theme.accent : theme.text3} />
+            <Text style={{ color: canSubmit ? theme.accent : theme.text3, fontSize: 14, fontWeight: '600' }}>
+              保存并派给 AI
             </Text>
           </Pressable>
-        </View>
-      </ScrollView>
+        ) : null}
+        <Pressable
+          style={[
+            styles.submitBtn,
+            {
+              backgroundColor: canSubmit ? theme.accent : theme.sub,
+              borderColor: canSubmit ? 'transparent' : theme.border,
+            },
+          ]}
+          disabled={!canSubmit}
+          onPress={() => void handleSave(false)}
+        >
+          <Text style={{ color: canSubmit ? theme.accentFg : theme.text3, fontSize: 14.5, fontWeight: '600' }}>
+            {submitting ? '保存中…' : connected ? '保存待办' : '离线暂存'}
+          </Text>
+        </Pressable>
+      </View>
     </BottomSheet>
   );
 }
@@ -571,6 +715,77 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     borderRadius: 10,
     borderWidth: 1,
+  },
+  mdEditorCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    overflow: 'hidden',
+    marginBottom: 10,
+  },
+  mdToolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  mdToolsRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  mdToolBtn: {
+    minWidth: 26,
+    height: 26,
+    paddingHorizontal: 5,
+    borderRadius: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  taInner: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    minHeight: 104,
+    maxHeight: 180,
+    fontSize: 13.5,
+    lineHeight: 20,
+    textAlignVertical: 'top',
+  },
+  mdPreviewInner: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 104,
+  },
+  dpMonthGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginBottom: 4,
+  },
+  dpMonthCell: {
+    width: '23%',
+    height: 30,
+    borderRadius: 7,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dpTimeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  dpTimeInput: {
+    flex: 1,
+    height: 30,
+    borderRadius: 7,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    fontSize: 12,
+    paddingVertical: 0,
   },
   mdTabRow: {
     flexDirection: 'row',
@@ -662,6 +877,21 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 8,
+  },
+  dpNavGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 2,
+  },
+  dpNavBtn: {
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+  },
+  dpTodayBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
   },
   dpWeekRow: {
     flexDirection: 'row',

@@ -2,7 +2,10 @@
   'use strict';
 
   const $ = sel => document.querySelector(sel);
-  const IS_DETAIL_WINDOW = new URLSearchParams(window.location.search).get('pane') === 'detail';
+  const PANE_MODE = new URLSearchParams(window.location.search).get('pane') || 'main';
+  const IS_DETAIL_WINDOW = PANE_MODE === 'detail';
+  const IS_CREATE_WINDOW = PANE_MODE === 'create';
+  const IS_LIGHTBOX_WINDOW = PANE_MODE === 'lightbox';
 
   // Dimension 1: Pure Time Scope
   const TIME_VIEWS = [
@@ -12,10 +15,11 @@
     { id: 'all',      label: '所有' },
   ];
 
-  // Dimension 2: Clean 7-Pill Core Task Statuses + "其他"
+  // Dimension 2: Clean Orthogonal Task Statuses + "其他"
   const OTHER_STATUS_SET = new Set(['queued', 'needs_me', 'paused', 'failed']);
+  const SECONDARY_AUTO_HIDE_STATUSES = new Set(['shelved', 'other']);
   const STATUS_FILTERS = [
-    { id: 'all',     label: '全部' },
+    { id: 'all',     label: '待办' },
     { id: 'inbox',   label: '待派发' },
     { id: 'running', label: '执行中' },
     { id: 'review',  label: '待验收' },
@@ -49,19 +53,27 @@
       statusFilter: 'all',
       mode: 'list',
       drawerWidth: 400,
+      fontSize: 'md',
+      themeMode: 'auto',
       showCompleted: false,
       dueReminderEnabled: true,
     },
     colorMode: 'dark',
+    didaEnabled: false,
     tasks: [],
     defaultStationId: '',
+    searchOpen: false,
+    searchQuery: '',
+    lastSyncAt: null,
     collapsed: { overdue: false, active: false, undated: false, done: true },
-    // Floating Create Modal state
+    // Floating / Independent Create Modal state
     createOpen: false,
     createExpanded: false,
     createMdMode: 'edit',
     quickDuePreset: 'today',
     quickCustomDue: '',
+    quickStartPreset: '',
+    quickCustomStart: '',
     quickPriority: 0,
     stagedAttachments: [],
     aiParsing: false,
@@ -78,6 +90,7 @@
     detailEditingDesc: false,
     detailEditPreview: false,
     detailDraftDesc: '',
+    detailHiddenAnchors: '',
     detailSide: 'right',
     // Media preview caches (inline DingTalk/Markdown images & task attachments & sourceMedia)
     inlineImgCache: {},    // key ("taskId:url") -> { dataUrl, localPath, error }
@@ -86,12 +99,27 @@
     sourceMediaPending: new Set(),
     attPreviewCache: {},   // key ("taskId:attId") -> dataUrl
     attPreviewPending: new Set(),
-    // Lightbox state
-    lbMeta: null, // { title, src, taskId, mediaId, localPath }
+    // Lightbox state (supports dedicated full-size viewer window with zoom/rotate/pan/gallery)
+    lbMeta: null, // { title, src, taskId, mediaId, localPath, url }
+    lbImages: [],
+    lbIndex: 0,
+    lbScale: 1,
+    lbRot: 0,
+    lbTx: 0,
+    lbTy: 0,
+    lbActual: false,
+    lbDragging: false,
+    lbDragStartX: 0,
+    lbDragStartY: 0,
+    lbDragBaseX: 0,
+    lbDragBaseY: 0,
+    lbDragMoved: false,
+    lbMaximized: false,
     // Calendar state
     calYear: nowInit.getFullYear(),
     calMonth: nowInit.getMonth(),
     calSelectedYMD: formatDateYMD(nowInit),
+    calCollapsedWeek: false,
     calWheelLastAt: 0,
     ymViewMode: 'month',
     ymYear: nowInit.getFullYear(),
@@ -183,6 +211,18 @@
     return String(raw || '').toLowerCase().trim() === 'calendar' ? 'calendar' : 'list';
   }
 
+  function normalizeFontSize(raw) {
+    const v = String(raw || '').toLowerCase().trim();
+    if (v === 'sm' || v === 'md' || v === 'lg' || v === 'xl') return v;
+    return 'md';
+  }
+
+  function normalizeThemeMode(raw) {
+    const v = String(raw || '').toLowerCase().trim();
+    if (v === 'dark' || v === 'light' || v === 'auto') return v;
+    return 'auto';
+  }
+
   function clampDrawerWidth(w) {
     const n = Math.round(Number(w) || 400);
     return Math.max(300, Math.min(720, n));
@@ -266,6 +306,48 @@
   function isActiveTask(t) { return t && t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived' && t.st !== 'shelved'; }
   function isDoneTask(t) { return t && t.st === 'done'; }
 
+  function shortMDLabel(ymd) {
+    const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return String(ymd || '');
+    return `${m[2]}-${m[3]}`;
+  }
+
+  function getTaskDateSpan(t) {
+    if (!t) return null;
+    const startInfo = parseDueInfo(t.start || t.startAt);
+    const dueInfo = parseDueInfo(t.due);
+    if (!startInfo && !dueInfo) return null;
+    if (startInfo && dueInfo && startInfo.ymd < dueInfo.ymd) {
+      return {
+        startYmd: startInfo.ymd,
+        endYmd: dueInfo.ymd,
+        isMultiDay: true,
+        startInfo,
+        dueInfo,
+        spanLabel: `${shortMDLabel(startInfo.ymd)}~${shortMDLabel(dueInfo.ymd)}`,
+      };
+    }
+    const single = dueInfo || startInfo;
+    return {
+      startYmd: single.ymd,
+      endYmd: single.ymd,
+      isMultiDay: false,
+      startInfo: startInfo || null,
+      dueInfo: single,
+      spanLabel: '',
+    };
+  }
+
+  function matchesSearchQuery(t) {
+    const q = String(state.searchQuery || '').trim().toLowerCase();
+    if (!q) return true;
+    if (!t) return false;
+    if (String(t.title || '').toLowerCase().includes(q)) return true;
+    if (String(sourceLabelText(t)).toLowerCase().includes(q)) return true;
+    if (Array.isArray(t.tags) && t.tags.some(tag => String(tag || '').toLowerCase().includes(q))) return true;
+    return false;
+  }
+
   function matchesStatusFilter(t, statusId) {
     if (!t) return false;
     if (!statusId || statusId === 'all') return isActiveTask(t);
@@ -275,14 +357,24 @@
 
   function matchesTimeScope(t, viewId) {
     if (viewId === 'all') return true;
-    const info = parseDueInfo(t.due);
+    const span = getTaskDateSpan(t);
+    const info = span?.dueInfo || null;
     if (!info) {
       if (t.st === 'done' && viewId === 'today' && isLocalTodayIso(t.completedAt || t.updatedAt)) return true;
       return false;
     }
-    if (viewId === 'today') return info.isOverdue || info.isToday;
-    if (viewId === 'tomorrow') return info.isTomorrow;
-    if (viewId === 'week') return info.isOverdue || (info.dayOffset >= 0 && info.dayOffset <= 6);
+    const todayYMD = formatDateYMD(new Date());
+    const tomYMD = formatDateYMD(addDays(new Date(), 1));
+    const weekEndYMD = formatDateYMD(addDays(new Date(), 6));
+    if (viewId === 'today') {
+      return info.isOverdue || info.isToday || (span.isMultiDay && span.startYmd <= todayYMD && span.endYmd >= todayYMD);
+    }
+    if (viewId === 'tomorrow') {
+      return info.isTomorrow || (span.isMultiDay && span.startYmd <= tomYMD && span.endYmd >= tomYMD);
+    }
+    if (viewId === 'week') {
+      return info.isOverdue || (info.dayOffset >= 0 && info.dayOffset <= 6) || (span.isMultiDay && span.startYmd <= weekEndYMD && span.endYmd >= todayYMD);
+    }
     return true;
   }
 
@@ -302,7 +394,7 @@
   }
 
   function getTimeBuckets(viewId, statusId) {
-    const matched = state.tasks.filter(t => matchesTimeScope(t, viewId) && matchesStatusFilter(t, statusId));
+    const matched = state.tasks.filter(t => matchesTimeScope(t, viewId) && matchesStatusFilter(t, statusId) && matchesSearchQuery(t));
     const overdue = [];
     const primary = [];
     const undated = [];
@@ -315,7 +407,7 @@
     const done = statusId === 'done'
       ? []
       : state.tasks
-          .filter(t => isDoneTask(t) && (viewId !== 'today' || isLocalTodayIso(t.completedAt || t.updatedAt)))
+          .filter(t => isDoneTask(t) && matchesSearchQuery(t) && (viewId !== 'today' || isLocalTodayIso(t.completedAt || t.updatedAt)))
           .sort((a, b) => String(b.completedAt || b.updatedAt || '').localeCompare(String(a.completedAt || a.updatedAt || '')))
           .slice(0, 40);
     return { overdue: sortTasks(overdue), primary: sortTasks(primary), undated: sortTasks(undated), done };
@@ -330,14 +422,17 @@
     const mode = normalizeMode(state.config.mode);
     let scoped;
     if (mode === 'calendar') {
-      const ymPrefix = `${state.calYear}-${pad2(state.calMonth + 1)}-`;
+      const monthStart = `${state.calYear}-${pad2(state.calMonth + 1)}-01`;
+      const lastDay = new Date(state.calYear, state.calMonth + 1, 0).getDate();
+      const monthEnd = `${state.calYear}-${pad2(state.calMonth + 1)}-${pad2(lastDay)}`;
       scoped = state.tasks.filter(t => {
-        const info = parseDueInfo(t.due);
-        return info && info.ymd.startsWith(ymPrefix);
+        if (!matchesSearchQuery(t)) return false;
+        const span = getTaskDateSpan(t);
+        return span && span.startYmd <= monthEnd && span.endYmd >= monthStart;
       });
     } else {
       const viewId = normalizeTimeView(state.config.view);
-      scoped = state.tasks.filter(t => matchesTimeScope(t, viewId));
+      scoped = state.tasks.filter(t => matchesTimeScope(t, viewId) && matchesSearchQuery(t));
     }
     const counts = { all: 0, inbox: 0, running: 0, review: 0, shelved: 0, done: 0, other: 0 };
     for (const t of scoped) {
@@ -348,18 +443,38 @@
     return counts;
   }
 
+  function resolveEffectiveColorMode() {
+    const tm = normalizeThemeMode(state.config?.themeMode);
+    if (tm === 'light') return 'light';
+    if (tm === 'dark') return 'dark';
+    if (state.colorMode === 'light') return 'light';
+    if (state.colorMode === 'system' && window.matchMedia?.('(prefers-color-scheme: light)').matches) return 'light';
+    return 'dark';
+  }
+
+  function syncQuickTriggerLabel() {
+    const txtEl = document.querySelector('#wQuickTrigger .w-quick-trigger-txt');
+    if (!txtEl) return;
+    if (normalizeMode(state.config.mode) === 'calendar') {
+      const sel = parseYMD(state.calSelectedYMD);
+      if (sel) {
+        txtEl.textContent = `添加任务到 ${sel.getMonth() + 1}月${sel.getDate()}日…`;
+        return;
+      }
+    }
+    txtEl.textContent = '新建任务…';
+  }
+
   function applyConfigUI() {
     const cfg = state.config || {};
-    const mode = state.colorMode === 'light'
-      ? 'light'
-      : (state.colorMode === 'system' && window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
-    document.documentElement.dataset.mode = mode;
+    document.documentElement.dataset.mode = resolveEffectiveColorMode();
+    document.documentElement.dataset.fs = normalizeFontSize(cfg.fontSize);
 
     const opacity = Math.max(55, Math.min(100, Number(cfg.opacity) || 90));
     document.documentElement.style.setProperty('--w-opacity', (opacity / 100).toFixed(2));
     $('#widgetShell')?.classList.toggle('is-locked', Boolean(cfg.locked));
 
-    if (IS_DETAIL_WINDOW) return;
+    if (IS_DETAIL_WINDOW || IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW) return;
 
     const lockBtn = $('#wLockBtn');
     if (lockBtn) {
@@ -373,6 +488,8 @@
       }
     }
 
+    $('#wSearchBtn')?.classList.toggle('is-active', Boolean(state.searchOpen));
+
     const opRange = $('#wOpacityRange');
     if (opRange) opRange.value = String(opacity);
     const opVal = $('#wOpacityVal');
@@ -380,6 +497,12 @@
 
     document.querySelectorAll('#wPinSeg button').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.pin === (cfg.pinMode || 'desktop'));
+    });
+    document.querySelectorAll('#wFontSeg button').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.font === normalizeFontSize(cfg.fontSize));
+    });
+    document.querySelectorAll('#wThemeSeg button').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.theme === normalizeThemeMode(cfg.themeMode));
     });
 
     const wMode = normalizeMode(cfg.mode);
@@ -390,9 +513,10 @@
     $('#wCalNav').hidden = wMode !== 'calendar';
     $('#wList').hidden = wMode === 'calendar';
     $('#wCalWrap').hidden = wMode !== 'calendar';
+    syncQuickTriggerLabel();
 
     const showDoneCheck = $('#wShowDoneCheck');
-    if (showDoneCheck) showDoneCheck.textContent = cfg.showCompleted ? '✓' : '';
+    if (showDoneCheck) showDoneCheck.classList.toggle('is-on', Boolean(cfg.showCompleted));
   }
 
   function triggerSmoothViewFade(mode) {
@@ -408,7 +532,11 @@
     if (!bar) return;
     const cur = normalizeStatusFilter(state.config.statusFilter);
     const counts = getStatusCountsForCurrentContext();
-    bar.innerHTML = STATUS_FILTERS.map(st => `
+    const visibleFilters = STATUS_FILTERS.filter(st => {
+      if (st.id === 'all' || st.id === cur) return true;
+      return (counts[st.id] || 0) > 0;
+    });
+    bar.innerHTML = visibleFilters.map(st => `
       <button type="button" class="w-st-pill st-${st.id} ${st.id === cur ? 'active' : ''}" data-status="${st.id}" role="tab" aria-selected="${st.id === cur}">
         <span>${esc(st.label)}</span>
         <span class="w-st-cnt">${counts[st.id] ?? 0}</span>
@@ -446,23 +574,36 @@
   }
 
   function sourceLabelText(task) {
-    if (task.srcLbl) return task.srcLbl;
+    if (task.srcLbl) {
+      const raw = String(task.srcLbl);
+      return state.didaEnabled ? raw : raw.replace(/钉钉→滴答/g, '钉钉');
+    }
     const s = String(task.source || '').toLowerCase();
-    if (s === 'dida365') return '滴答清单';
+    if (s === 'dida365') return state.didaEnabled ? '滴答清单' : '本地任务';
     if (s === 'yunxiao') return '云效';
-    if (s === 'dingtalk') return '钉钉';
+    if (s === 'dingtalk' || s === 'dingtalk_dida') return '钉钉';
     return '本地任务';
   }
 
-  function renderRow(t, done) {
-    const info = parseDueInfo(t.due);
-    const dueCls = info ? (info.isOverdue && !done && t.st !== 'shelved' ? 'is-overdue' : (done ? 'is-muted' : '')) : 'is-muted';
-    const dueHtml = info
-      ? `<span class="w-due ${dueCls}">
+  function renderRow(t, done, opts = {}) {
+    const span = getTaskDateSpan(t);
+    const info = span?.dueInfo || parseDueInfo(t.due);
+    let dueHtml = '';
+    if (span?.isMultiDay) {
+      dueHtml = `<span class="w-due is-span-badge" title="跨多天任务：${esc(span.startYmd)} 至 ${esc(span.endYmd)}">
+          <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span>${esc(span.spanLabel)}</span>
+        </span>`;
+    } else if (opts.hideDueYMD && info && info.ymd === opts.hideDueYMD && !info.hasTime) {
+      const src = sourceLabelText(t);
+      dueHtml = src ? `<span class="w-due is-src-quiet">${esc(src)}</span>` : '';
+    } else if (info) {
+      const dueCls = info.isOverdue && !done && t.st !== 'shelved' ? 'is-overdue' : (done ? 'is-muted' : '');
+      dueHtml = `<span class="w-due ${dueCls}">
           <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
           <span>${esc(info.label)}</span>
-        </span>`
-      : '';
+        </span>`;
+    }
     const canDispatch = !done && t.st === 'inbox' && state.defaultStationId;
     const dispatchBtn = canDispatch
       ? `<button type="button" class="w-row-dispatch" data-dispatch-id="${esc(t.id)}" title="交给 AI 立即执行">派给 AI</button>`
@@ -491,13 +632,27 @@
       </div>`;
   }
 
+  function renderFooterStatus(countText) {
+    const leftEl = $('#wFooterLeft');
+    if (!leftEl) return;
+    const syncTime = state.lastSyncAt
+      ? `${pad2(state.lastSyncAt.getHours())}:${pad2(state.lastSyncAt.getMinutes())}`
+      : '';
+    const q = String(state.searchQuery || '').trim();
+    leftEl.textContent = q
+      ? `搜索「${q}」· ${countText}`
+      : `${syncTime ? `已同步 ${syncTime} · ` : ''}${countText}`;
+  }
+
   function renderMainContent() {
     if (IS_DETAIL_WINDOW) {
       renderDetailPane();
       return;
     }
+    if (IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW) return;
     renderStatusBar();
     renderViewMenu();
+    syncQuickTriggerLabel();
     const wMode = normalizeMode(state.config.mode);
     if (wMode === 'calendar') renderCalendar();
     else renderList();
@@ -512,7 +667,13 @@
 
     const { overdue, primary, undated, done } = getTimeBuckets(viewId, statusId);
     const totalCount = overdue.length + primary.length + undated.length;
-    $('#wFooter').textContent = `${viewDef.label} · ${stDef.label} (${totalCount})`;
+    const cntBadge = $('#wSearchCount');
+    if (cntBadge) {
+      const hasQ = Boolean(String(state.searchQuery || '').trim());
+      cntBadge.hidden = !hasQ;
+      if (hasQ) cntBadge.textContent = `${totalCount} 项`;
+    }
+    renderFooterStatus(`共 ${totalCount} 项`);
 
     const chevSvg = '<svg class="w-sec-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
     const parts = [];
@@ -588,7 +749,7 @@
       parts.push(`<div class="w-empty">${esc(hint)}</div>`);
     }
 
-    if (done.length > 0 && statusId !== 'done' && (state.config.showCompleted || viewId === 'today')) {
+    if (done.length > 0 && statusId !== 'done' && state.config.showCompleted) {
       const isCol = state.collapsed.done;
       parts.push(`
         <section class="w-sec ${isCol ? 'is-collapsed' : ''}" data-sec="done">
@@ -607,65 +768,193 @@
     const year = state.calYear;
     const month = state.calMonth;
     const statusId = normalizeStatusFilter(state.config.statusFilter);
-    const stDef = STATUS_FILTERS.find(s => s.id === statusId) || STATUS_FILTERS[0];
     $('#wCalMonthTitle').textContent = `${year}年${month + 1}月`;
-
-    const byDate = new Map();
-    const ymPrefix = `${year}-${pad2(month + 1)}-`;
-    let monthCount = 0;
-    for (const t of state.tasks) {
-      const matched = statusId === 'all'
-        ? (isActiveTask(t) || (isDoneTask(t) && state.config.showCompleted))
-        : matchesStatusFilter(t, statusId);
-      if (!matched) continue;
-      const info = parseDueInfo(t.due);
-      if (!info) continue;
-      if (!byDate.has(info.ymd)) byDate.set(info.ymd, []);
-      byDate.get(info.ymd).push(t);
-      if (info.ymd.startsWith(ymPrefix) && (statusId === 'done' || isActiveTask(t) || statusId === 'shelved')) {
-        monthCount++;
-      }
-    }
-    for (const [k, arr] of byDate.entries()) {
-      byDate.set(k, [...sortTasks(arr.filter(x => !isDoneTask(x))), ...arr.filter(isDoneTask)]);
-    }
 
     const firstOfMonth = new Date(year, month, 1);
     const startWeekday = (firstOfMonth.getDay() + 6) % 7;
     const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const totalCells = startWeekday + daysInMonth > 35 ? 42 : 35;
+    const totalWeeks = startWeekday + daysInMonth > 35 ? 6 : 5;
     const gridStart = addDays(firstOfMonth, -startWeekday);
+    const gridEnd = addDays(gridStart, totalWeeks * 7 - 1);
+    const gridStartYMD = formatDateYMD(gridStart);
+    const gridEndYMD = formatDateYMD(gridEnd);
+    const monthStartYMD = `${year}-${pad2(month + 1)}-01`;
+    const monthEndYMD = `${year}-${pad2(month + 1)}-${pad2(daysInMonth)}`;
     const todayYMD = formatDateYMD(new Date());
 
-    const cellsHtml = [];
-    for (let i = 0; i < totalCells; i++) {
-      const d = addDays(gridStart, i);
-      const ymd = formatDateYMD(d);
-      const isOther = d.getMonth() !== month;
-      const isToday = ymd === todayYMD;
-      const isSelected = ymd === state.calSelectedYMD;
-      const dayTasks = byDate.get(ymd) || [];
-      const visible = dayTasks.slice(0, 2);
-      const overflow = dayTasks.length - visible.length;
+    const byDate = new Map();
+    const calEntries = [];
+    let monthCount = 0;
 
-      const pillsHtml = visible.map(t => {
-        const done = isDoneTask(t);
-        return `<button type="button" class="w-cal-pill ${prioClass(t.priority)} ${done ? 'is-done' : ''}" data-cal-task-id="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</button>`;
-      }).join('');
-      const dotsHtml = dayTasks.slice(0, 3).map(t => `<span class="w-cal-dot ${prioClass(t.priority)}"></span>`).join('');
+    for (const t of state.tasks) {
+      if (!matchesSearchQuery(t)) continue;
+      const matched = statusId === 'all'
+        ? (isActiveTask(t) || (isDoneTask(t) && state.config.showCompleted))
+        : matchesStatusFilter(t, statusId);
+      if (!matched) continue;
+      const span = getTaskDateSpan(t);
+      if (!span) continue;
 
-      cellsHtml.push(`
-        <div class="w-cal-cell ${isOther ? 'is-other-month' : ''} ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''}" data-cal-ymd="${ymd}">
-          <div class="w-cal-cell-top">
-            <span class="w-cal-num">${d.getDate()}</span>
-            ${overflow > 0 ? `<span class="w-cal-more">+${overflow}</span>` : ''}
-          </div>
-          <div class="w-cal-pills">${pillsHtml}</div>
-          ${dayTasks.length > 0 ? `<div class="w-cal-dots">${dotsHtml}</div>` : ''}
-        </div>
-      `);
+      if (span.startYmd <= monthEndYMD && span.endYmd >= monthStartYMD && (statusId === 'done' || isActiveTask(t) || statusId === 'shelved')) {
+        monthCount++;
+      }
+
+      if (span.startYmd <= gridEndYMD && span.endYmd >= gridStartYMD) {
+        calEntries.push({ task: t, span });
+        const clampedStart = span.startYmd < gridStartYMD ? gridStart : (parseYMD(span.startYmd) || gridStart);
+        const clampedEnd = span.endYmd > gridEndYMD ? gridEnd : (parseYMD(span.endYmd) || gridEnd);
+        for (let cur = new Date(clampedStart.getTime()); cur <= clampedEnd; cur = addDays(cur, 1)) {
+          const ymd = formatDateYMD(cur);
+          if (!byDate.has(ymd)) byDate.set(ymd, []);
+          byDate.get(ymd).push(t);
+        }
+      } else if (state.calSelectedYMD >= span.startYmd && state.calSelectedYMD <= span.endYmd) {
+        if (!byDate.has(state.calSelectedYMD)) byDate.set(state.calSelectedYMD, []);
+        byDate.get(state.calSelectedYMD).push(t);
+      }
     }
-    $('#wCalGrid').innerHTML = cellsHtml.join('');
+
+    for (const [k, arr] of byDate.entries()) {
+      const spansFirst = arr.filter(x => !isDoneTask(x) && getTaskDateSpan(x)?.isMultiDay);
+      const singles = arr.filter(x => !isDoneTask(x) && !getTaskDateSpan(x)?.isMultiDay);
+      const dones = arr.filter(isDoneTask);
+      byDate.set(k, [...sortTasks(spansFirst), ...sortTasks(singles), ...dones]);
+    }
+
+    // Build week rows (either full month 5-6 weeks OR 1-week collapsed strip containing selected day)
+    let allWeeks = [];
+    for (let w = 0; w < totalWeeks; w++) {
+      const days = [];
+      for (let c = 0; c < 7; c++) days.push(addDays(gridStart, w * 7 + c));
+      allWeeks.push({
+        days,
+        ymds: days.map(formatDateYMD),
+        startYmd: formatDateYMD(days[0]),
+        endYmd: formatDateYMD(days[6]),
+      });
+    }
+
+    let visibleWeeks = allWeeks;
+    if (state.calCollapsedWeek) {
+      const targetWeek = allWeeks.find(wk => wk.ymds.includes(state.calSelectedYMD))
+        || allWeeks.find(wk => wk.ymds.includes(todayYMD))
+        || allWeeks[0];
+      visibleWeeks = targetWeek ? [targetWeek] : allWeeks.slice(0, 1);
+    }
+
+    const maxLanes = state.calCollapsedWeek ? 4 : 3;
+    const gridEl = $('#wCalGrid');
+    gridEl.classList.toggle('is-collapsed-week', Boolean(state.calCollapsedWeek));
+    const colBtn = $('#wCalCollapseBtn');
+    const colLbl = $('#wCalCollapseLbl');
+    if (colBtn) colBtn.classList.toggle('is-collapsed', Boolean(state.calCollapsedWeek));
+    if (colLbl) colLbl.textContent = state.calCollapsedWeek ? '展开月历' : '收起月历';
+
+    const weeksHtml = visibleWeeks.map(wk => {
+      // Collect entries overlapping this week
+      const weekSegs = [];
+      for (const entry of calEntries) {
+        const { task, span } = entry;
+        if (span.endYmd < wk.startYmd || span.startYmd > wk.endYmd) continue;
+        const cStart = span.startYmd <= wk.startYmd ? 0 : wk.ymds.indexOf(span.startYmd);
+        const cEnd = span.endYmd >= wk.endYmd ? 6 : wk.ymds.indexOf(span.endYmd);
+        if (cStart < 0 || cEnd < 0 || cEnd < cStart) continue;
+        weekSegs.push({
+          task,
+          span,
+          cStart,
+          cEnd,
+          colSpan: cEnd - cStart + 1,
+          startsBefore: span.startYmd < wk.startYmd,
+          endsAfter: span.endYmd > wk.endYmd,
+        });
+      }
+
+      // Sort: multi-day spans first (earlier start, longer span, higher priority), then single-day matching agenda order!
+      weekSegs.sort((a, b) => {
+        if (a.span.isMultiDay !== b.span.isMultiDay) return a.span.isMultiDay ? -1 : 1;
+        if (isDoneTask(a.task) !== isDoneTask(b.task)) return isDoneTask(a.task) ? 1 : -1;
+        if (a.span.isMultiDay) {
+          if (a.cStart !== b.cStart) return a.cStart - b.cStart;
+          if (b.colSpan !== a.colSpan) return b.colSpan - a.colSpan;
+        }
+        if (Boolean(b.task.pinned) !== Boolean(a.task.pinned)) return b.task.pinned ? 1 : -1;
+        const pa = Number(a.task.priority || 0);
+        const pb = Number(b.task.priority || 0);
+        if (pb !== pa) return pb - pa;
+        const da = parseDueInfo(a.task.due);
+        const db = parseDueInfo(b.task.due);
+        if (da && db && da.date.getTime() !== db.date.getTime()) return da.date.getTime() - db.date.getTime();
+        return String(b.task.updatedAt || '').localeCompare(String(a.task.updatedAt || ''));
+      });
+
+      const lanes = Array.from({ length: maxLanes }, () => Array(7).fill(false));
+      const placed = [];
+      const overflowByCol = Array(7).fill(0);
+
+      for (const seg of weekSegs) {
+        let laneIdx = -1;
+        for (let l = 0; l < maxLanes; l++) {
+          let free = true;
+          for (let c = seg.cStart; c <= seg.cEnd; c++) {
+            if (lanes[l][c]) { free = false; break; }
+          }
+          if (free) { laneIdx = l; break; }
+        }
+        if (laneIdx >= 0) {
+          for (let c = seg.cStart; c <= seg.cEnd; c++) lanes[laneIdx][c] = true;
+          placed.push({ ...seg, laneIdx });
+        } else {
+          for (let c = seg.cStart; c <= seg.cEnd; c++) overflowByCol[c]++;
+        }
+      }
+
+      const cellsHtml = wk.days.map((d, colIdx) => {
+        const ymd = wk.ymds[colIdx];
+        const isOther = d.getMonth() !== month;
+        const isToday = ymd === todayYMD;
+        const isSelected = ymd === state.calSelectedYMD;
+        const isWknd = colIdx >= 5;
+        const dayTasks = byDate.get(ymd) || [];
+        const overflow = overflowByCol[colIdx];
+        const dotsHtml = dayTasks.slice(0, 3).map(t => `<span class="w-cal-dot ${prioClass(t.priority)}"></span>`).join('');
+        return `
+          <div class="w-cal-cell ${isOther ? 'is-other-month' : ''} ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''} ${isWknd ? 'is-weekend' : ''}" data-cal-ymd="${ymd}">
+            <div class="w-cal-cell-top">
+              <span class="w-cal-num">${d.getDate()}</span>
+              ${overflow > 0 ? `<span class="w-cal-more">+${overflow}</span>` : ''}
+            </div>
+            ${dayTasks.length > 0 ? `<div class="w-cal-dots">${dotsHtml}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+
+      const barsHtml = placed.map(seg => {
+        const t = seg.task;
+        const done = isDoneTask(t);
+        const cls = [
+          'w-cal-bar',
+          prioClass(t.priority),
+          seg.span.isMultiDay ? 'is-span' : '',
+          seg.startsBefore ? 'cont-left' : '',
+          seg.endsAfter ? 'cont-right' : '',
+          done ? 'is-done' : '',
+        ].filter(Boolean).join(' ');
+        const tip = seg.span.isMultiDay ? `${t.title}（${seg.span.startYmd} ~ ${seg.span.endYmd}）` : t.title;
+        return `<button type="button" class="${cls}" style="grid-column:${seg.cStart + 1} / span ${seg.colSpan};grid-row:${seg.laneIdx + 1}" data-cal-task-id="${esc(t.id)}" data-cal-bar-ymd="${wk.ymds[seg.cStart]}" title="${esc(tip)}">${seg.startsBefore ? '<span class="w-cal-bar-cont">‹</span>' : ''}<span class="w-cal-bar-txt">${esc(t.title)}</span>${seg.endsAfter ? '<span class="w-cal-bar-cont">›</span>' : ''}</button>`;
+      }).join('');
+
+      const usedLanes = placed.reduce((acc, s) => Math.max(acc, s.laneIdx + 1), 0);
+      const minH = Math.max(state.calCollapsedWeek ? 86 : 70, 28 + usedLanes * 19 + 9);
+      return `
+        <div class="w-cal-week" style="min-height:${minH}px">
+          <div class="w-cal-week-bg">${cellsHtml}</div>
+          <div class="w-cal-week-bars">${barsHtml}</div>
+        </div>
+      `;
+    }).join('');
+
+    gridEl.innerHTML = weeksHtml;
 
     const selDate = parseYMD(state.calSelectedYMD) || new Date();
     const selTasks = byDate.get(state.calSelectedYMD) || [];
@@ -676,12 +965,18 @@
 
     const agendaEl = $('#wCalAgendaList');
     if (selTasks.length === 0) {
-      agendaEl.innerHTML = `<div class="w-empty" style="padding:20px 12px">当日暂无匹配任务，点击右上角「+ 添加到当日」快速创建</div>`;
+      agendaEl.innerHTML = `<div class="w-empty" style="padding:20px 12px">当日暂无匹配任务，点击上方输入框或双击日期快速创建</div>`;
     } else {
-      agendaEl.innerHTML = selTasks.map(t => renderRow(t, isDoneTask(t))).join('');
+      agendaEl.innerHTML = selTasks.map(t => renderRow(t, isDoneTask(t), { hideDueYMD: state.calSelectedYMD })).join('');
     }
 
-    $('#wFooter').textContent = `${year}年${month + 1}月 · ${stDef.label} (${monthCount})`;
+    const cntBadge = $('#wSearchCount');
+    if (cntBadge) {
+      const hasQ = Boolean(String(state.searchQuery || '').trim());
+      cntBadge.hidden = !hasQ;
+      if (hasQ) cntBadge.textContent = `${monthCount} 项`;
+    }
+    renderFooterStatus(`${year}年${month + 1}月 · 共 ${monthCount} 项`);
   }
 
   function renderYmPopover() {
@@ -798,12 +1093,23 @@
       state.quickCustomDue = val;
       if (!val) state.quickDuePreset = 'none';
       syncQuickDueUI();
+    } else if (target === 'create-start') {
+      state.quickCustomStart = val;
+      state.quickStartPreset = val ? 'custom' : '';
+      syncQuickStartUI();
     } else if (target === 'detail') {
       try {
         await saveDetailEdit({ due: val });
-        showToast(val ? `已调整日期至 ${val}` : '已清除截止日期');
+        showToast(val ? `已调整截止日期至 ${val}` : '已清除截止日期');
       } catch (err) {
         showToast('修改日期失败：' + (err?.message || err));
+      }
+    } else if (target === 'detail-start') {
+      try {
+        await saveDetailEdit({ startAt: val });
+        showToast(val ? `已设置开始日期为 ${val}` : '已清除开始日期');
+      } catch (err) {
+        showToast('修改开始日期失败：' + (err?.message || err));
       }
     } else if (target === 'ctx' && ctxId) {
       const task = state.tasks.find(t => t.id === ctxId);
@@ -813,6 +1119,7 @@
         const full = detail?.task || task;
         await callBackend('editTask', {
           taskId: ctxId, title: full.title, description: full.description || '',
+          startAt: full.startAt || full.start || '',
           due: val, priority: Number(full.priority || 0), tags: full.tags, lean: true,
         });
         showToast(val ? `已调整截止时间至 ${val}` : '已清除截止时间');
@@ -966,10 +1273,24 @@
     return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
   }
 
-  function renderMarkdownRich(md, taskId = '') {
-    // Normalize multi-line DingTalk `[图片消息]\n(mediaId=...)` onto one line so inline renderer catches it cleanly!
-    const raw = String(md || '')
+  const INTERNAL_DT_ANCHOR_LINE_RE = /^[ \t]*dingtalk:[A-Za-z0-9+/=_-]+(?::[A-Za-z0-9+/=_-]+)+[ \t]*$/gm;
+
+  function extractInternalDingTalkAnchors(text) {
+    const matches = String(text || '').replace(/\r\n/g, '\n').match(INTERNAL_DT_ANCHOR_LINE_RE);
+    return matches ? matches.map(s => s.trim()).join('\n') : '';
+  }
+
+  function stripInternalDingTalkAnchors(text) {
+    return String(text || '')
       .replace(/\r\n/g, '\n')
+      .replace(INTERNAL_DT_ANCHOR_LINE_RE, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function renderMarkdownRich(md, taskId = '') {
+    // Strip internal DingTalk anchor tokens (kept in DB only) & normalize multi-line [图片消息]\n(mediaId=...)
+    const raw = stripInternalDingTalkAnchors(md)
       .replace(/\[([^\]]*)\]\s*\n\s*\(\s*((?:mediaId|fileId)\s*=\s*[^)\s]+)\s*\)/g, '[$1]($2)')
       .trim();
     if (!raw) return '';
@@ -1180,9 +1501,11 @@
 
     const done = isDoneTask(t);
     const info = parseDueInfo(t.due);
+    const startInfo = parseDueInfo(t.startAt || t.start);
     const todayYMD = formatDateYMD(new Date());
     const tomYMD = formatDateYMD(addDays(new Date(), 1));
     const currentDueYMD = info ? info.ymd : '';
+    const currentStartYMD = startInfo ? startInfo.ymd : '';
 
     $('#wDetailBadges').innerHTML = `
       ${statusBadgeHtml(t.st, true)}
@@ -1190,8 +1513,8 @@
     `;
 
     const tags = Array.isArray(t.tags) ? t.tags.filter(Boolean) : [];
-    const descRaw = String(t.description || '').trim();
-    const summaryRaw = String(t.summary || t.latestProgress || '').trim();
+    const descRaw = stripInternalDingTalkAnchors(t.description || '');
+    const summaryRaw = stripInternalDingTalkAnchors(t.summary || t.latestProgress || '');
     const atts = Array.isArray(t.attachments) ? t.attachments : [];
     const sourceMedia = Array.isArray(t.sourceMedia) ? t.sourceMedia : [];
 
@@ -1294,7 +1617,7 @@
 
       <div class="w-detail-meta-card">
         <div class="w-detail-meta-row">
-          <span class="w-detail-meta-lbl">日期</span>
+          <span class="w-detail-meta-lbl">截止</span>
           <div class="w-chip-group">
             <button type="button" class="w-chip ${currentDueYMD === todayYMD ? 'active' : ''}" data-detail-due="${todayYMD}">今天</button>
             <button type="button" class="w-chip ${currentDueYMD === tomYMD ? 'active' : ''}" data-detail-due="${tomYMD}">明天</button>
@@ -1302,6 +1625,16 @@
               ${currentDueYMD && currentDueYMD !== todayYMD && currentDueYMD !== tomYMD ? esc(info.label) : '选日期'}
             </button>
             ${t.due ? '<button type="button" class="w-chip" data-detail-due="">清除</button>' : ''}
+          </div>
+        </div>
+        <div class="w-detail-meta-row">
+          <span class="w-detail-meta-lbl">开始</span>
+          <div class="w-chip-group">
+            <button type="button" class="w-chip ${!currentStartYMD ? 'active' : ''}" data-detail-start="">单天</button>
+            <button type="button" class="w-chip ${currentStartYMD === todayYMD ? 'active' : ''}" data-detail-start="${todayYMD}">今天</button>
+            <button type="button" class="w-chip ${currentStartYMD && currentStartYMD !== todayYMD ? 'active' : ''}" id="wDetailStartPickBtn">
+              ${currentStartYMD && currentStartYMD !== todayYMD ? esc(startInfo.label) : '选开始日'}
+            </button>
           </div>
         </div>
         <div class="w-detail-meta-row">
@@ -1366,18 +1699,188 @@
     hydrateInlineImages($('#wDetailBody'), t.id);
   }
 
-  function openLightbox(meta) {
-    if (!meta?.src) return;
+  function applyLbTransform() {
+    const img = $('#wLbImg');
+    if (!img) return;
+    img.classList.toggle('is-actual', Boolean(state.lbActual));
+    img.style.transform = `translate3d(${state.lbTx.toFixed(1)}px, ${state.lbTy.toFixed(1)}px, 0) scale(${state.lbScale.toFixed(3)}) rotate(${state.lbRot}deg)`;
+    const pctEl = $('#wLbZoomPct');
+    if (pctEl) pctEl.textContent = `${Math.round(state.lbScale * 100)}%`;
+    $('#wLbFit')?.classList.toggle('active', !state.lbActual && Math.abs(state.lbScale - 1) < 0.02);
+    $('#wLbActual')?.classList.toggle('active', Boolean(state.lbActual));
+  }
+
+  function lbResetView() {
+    state.lbScale = 1;
+    state.lbRot = 0;
+    state.lbTx = 0;
+    state.lbTy = 0;
+    state.lbActual = false;
+    applyLbTransform();
+  }
+
+  function lbZoomBy(factor) {
+    state.lbScale = Math.max(0.25, Math.min(5, state.lbScale * factor));
+    applyLbTransform();
+  }
+
+  function lbRotateBy(deg) {
+    state.lbRot += deg;
+    applyLbTransform();
+  }
+
+  function showLightboxAt(idx) {
+    const list = state.lbImages;
+    if (!list.length) return;
+    const safeIdx = ((idx % list.length) + list.length) % list.length;
+    state.lbIndex = safeIdx;
+    const meta = list[safeIdx];
     state.lbMeta = meta;
+
     $('#wLbTitle').textContent = meta.title || '图片预览';
-    $('#wLbImg').src = meta.src;
+    const dimsEl = $('#wLbDims');
+    if (dimsEl) { dimsEl.textContent = ''; dimsEl.hidden = true; }
+    const cntEl = $('#wLbCounter');
+    if (cntEl) {
+      cntEl.textContent = `${safeIdx + 1} / ${list.length}`;
+      cntEl.hidden = list.length <= 1;
+    }
+    const prevBtn = $('#wLbPrev');
+    const nextBtn = $('#wLbNext');
+    if (prevBtn) prevBtn.hidden = list.length <= 1;
+    if (nextBtn) nextBtn.hidden = list.length <= 1;
+
     const sysBtn = $('#wLbOpenSys');
-    sysBtn.hidden = !(meta.localPath || (meta.taskId && meta.mediaId));
+    if (sysBtn) sysBtn.hidden = !(meta.localPath || (meta.taskId && meta.mediaId));
+
+    const img = $('#wLbImg');
+    img.onload = () => {
+      if (dimsEl && img.naturalWidth > 0) {
+        dimsEl.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`;
+        dimsEl.hidden = false;
+      }
+    };
+    img.src = safeImgSrc(meta.src) || '';
+    lbResetView();
     $('#wLightbox').hidden = false;
+
+    // Auto-upgrade to full-resolution image in background if this is a DingTalk/inline/sourceMedia preview
+    const hdBadge = $('#wLbHdLoading');
+    const reqToken = `${safeIdx}:${meta.url || meta.mediaId || meta.src}`;
+    img.dataset.hdToken = reqToken;
+    if (meta.taskId && meta.url) {
+      if (hdBadge) hdBadge.hidden = false;
+      callBackend('previewInlineImage', { taskId: meta.taskId, url: meta.url, thumb: false })
+        .then(res => {
+          if (hdBadge) hdBadge.hidden = true;
+          if (res?.dataUrl && img.dataset.hdToken === reqToken) {
+            const safe = safeImgSrc(res.dataUrl);
+            if (safe) {
+              img.src = safe;
+              meta.src = safe;
+            }
+            if (res.localPath) {
+              meta.localPath = res.localPath;
+              if (sysBtn) sysBtn.hidden = false;
+            }
+          }
+        })
+        .catch(() => { if (hdBadge) hdBadge.hidden = true; });
+    } else if (meta.taskId && meta.mediaId && !meta.localPath) {
+      if (hdBadge) hdBadge.hidden = false;
+      callBackend('previewSourceMedia', { taskId: meta.taskId, mediaId: meta.mediaId, thumb: false })
+        .then(res => {
+          if (hdBadge) hdBadge.hidden = true;
+          if (res?.dataUrl && img.dataset.hdToken === reqToken) {
+            const safe = safeImgSrc(res.dataUrl);
+            if (safe) {
+              img.src = safe;
+              meta.src = safe;
+            }
+            if (res.localPath) {
+              meta.localPath = res.localPath;
+              if (sysBtn) sysBtn.hidden = false;
+            }
+          }
+        })
+        .catch(() => { if (hdBadge) hdBadge.hidden = true; });
+    } else if (hdBadge) {
+      hdBadge.hidden = true;
+    }
+  }
+
+  function collectDetailGalleryImages(clickedEl) {
+    const body = $('#wDetailBody');
+    if (!body) return { images: [], index: 0 };
+    const nodes = [...body.querySelectorAll('[data-inline-img-url], [data-lb-src]')];
+    const images = [];
+    let activeIdx = 0;
+    for (const el of nodes) {
+      let item = null;
+      if (el.hasAttribute('data-inline-img-url')) {
+        const url = el.dataset.inlineImgUrl;
+        const taskId = el.dataset.imgTask || state.selectedTaskId;
+        const mediaId = el.dataset.imgMedia || '';
+        const alt = el.dataset.imgAlt || '图片';
+        const cached = state.inlineImgCache[`${taskId}:${url}`];
+        if (cached?.dataUrl) {
+          item = {
+            title: alt,
+            src: cached.dataUrl,
+            url,
+            taskId,
+            mediaId: mediaId ? `dingtalk-file://mediaId:${mediaId}` : '',
+            localPath: cached.localPath || '',
+          };
+        }
+      } else if (el.hasAttribute('data-lb-src')) {
+        const src = el.dataset.lbSrc;
+        if (src) {
+          item = {
+            title: el.dataset.lbTitle || '图片预览',
+            src,
+            taskId: el.dataset.lbTask || state.selectedTaskId,
+            mediaId: el.dataset.lbMedia || '',
+            localPath: el.dataset.lbPath || '',
+          };
+        }
+      }
+      if (item) {
+        if (el === clickedEl) activeIdx = images.length;
+        images.push(item);
+      }
+    }
+    return { images, index: activeIdx };
+  }
+
+  function openLightbox(meta, galleryImages, galleryIndex) {
+    const images = Array.isArray(galleryImages) && galleryImages.length > 0 ? galleryImages : (meta?.src ? [meta] : []);
+    const index = Number.isFinite(galleryIndex) ? galleryIndex : 0;
+    if (!images.length) return;
+    if (!IS_LIGHTBOX_WINDOW) {
+      // Open in dedicated generous full-size viewer window (星舵图片预览)!
+      callBackend('openDesktopWidgetLightbox', {
+        images,
+        index,
+        colorMode: document.documentElement.dataset.mode || 'dark',
+      }).catch(() => {
+        // Fallback: open inline inside current window if backend unavailable
+        state.lbImages = images;
+        showLightboxAt(index);
+      });
+      return;
+    }
+    state.lbImages = images;
+    showLightboxAt(index);
   }
 
   function closeLightbox() {
     state.lbMeta = null;
+    if (IS_LIGHTBOX_WINDOW) {
+      $('#wLbImg').src = '';
+      callBackend('closeDesktopWidgetLightbox').catch(() => {});
+      return;
+    }
     $('#wLightbox').hidden = true;
     $('#wLbImg').src = '';
   }
@@ -1389,6 +1892,7 @@
       taskId: t.id,
       title: patch.title !== undefined ? patch.title : t.title,
       description: patch.description !== undefined ? patch.description : (t.description || ''),
+      startAt: patch.startAt !== undefined ? patch.startAt : (t.startAt || t.start || ''),
       due: patch.due !== undefined ? patch.due : (t.due || ''),
       priority: patch.priority !== undefined ? patch.priority : Number(t.priority || 0),
       tags: Array.isArray(t.tags) ? t.tags : undefined,
@@ -1469,19 +1973,23 @@
             view: normalizeTimeView(res.config.view),
             statusFilter: normalizeStatusFilter(res.config.statusFilter),
             mode: normalizeMode(res.config.mode),
+            fontSize: normalizeFontSize(res.config.fontSize || state.config.fontSize),
+            themeMode: normalizeThemeMode(res.config.themeMode || state.config.themeMode),
             drawerWidth: clampDrawerWidth(res.config.drawerWidth || state.config.drawerWidth),
           };
         }
         if (res.colorMode) state.colorMode = res.colorMode;
+        if (typeof res.didaEnabled === 'boolean') state.didaEnabled = res.didaEnabled;
         if (Array.isArray(res.tasks)) state.tasks = res.tasks;
         state.defaultStationId = String(res.defaultStationId || '');
+        state.lastSyncAt = new Date();
       }
       applyConfigUI();
       if (IS_DETAIL_WINDOW) {
         if (state.selectedTaskId && !state.detailEditingDesc) {
           await loadDetailTask(state.selectedTaskId, state.detailSide, false);
         }
-      } else {
+      } else if (!IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) {
         renderMainContent();
       }
     } catch (err) {
@@ -1592,37 +2100,58 @@
     }
   }
 
-  function openCreateModal(presetDateYMD = '') {
-    closePopovers();
-    state.createOpen = true;
-    state.createExpanded = false;
-    state.createMdMode = 'edit';
-    $('#wCreateModal').classList.remove('is-expanded');
-    $('#wCreateBackdrop').hidden = false;
-
+  function applyCreateFormPresets(presetDateYMD = '', presetStartYMD = '') {
+    const todayYMD = formatDateYMD(new Date());
+    const tomYMD = formatDateYMD(addDays(new Date(), 1));
+    const afterYMD = formatDateYMD(addDays(new Date(), 2));
     if (presetDateYMD) {
-      const todayYMD = formatDateYMD(new Date());
-      const tomYMD = formatDateYMD(addDays(new Date(), 1));
-      const afterYMD = formatDateYMD(addDays(new Date(), 2));
       if (presetDateYMD === todayYMD) { state.quickDuePreset = 'today'; state.quickCustomDue = ''; }
       else if (presetDateYMD === tomYMD) { state.quickDuePreset = 'tomorrow'; state.quickCustomDue = ''; }
       else if (presetDateYMD === afterYMD) { state.quickDuePreset = 'dayAfter'; state.quickCustomDue = ''; }
       else { state.quickCustomDue = presetDateYMD; }
     }
+    if (presetStartYMD) {
+      if (presetStartYMD === todayYMD) { state.quickStartPreset = 'today'; state.quickCustomStart = ''; }
+      else if (presetStartYMD === tomYMD) { state.quickStartPreset = 'tomorrow'; state.quickCustomStart = ''; }
+      else { state.quickStartPreset = 'custom'; state.quickCustomStart = presetStartYMD; }
+    }
     syncQuickDueUI();
+    syncQuickStartUI();
     syncQuickPrioUI();
     renderCreateMdMode();
     renderCreateAttachments();
-    setTimeout(() => $('#wQuickTitle')?.focus(), 20);
+  }
+
+  function openCreateModal(presetDateYMD = '', presetStartYMD = '') {
+    closePopovers();
+    if (!IS_CREATE_WINDOW) {
+      // Open centered, draggable, 8-edge resizable dedicated window (星舵新建任务)!
+      callBackend('openDesktopWidgetCreate', {
+        presetDue: presetDateYMD || '',
+        presetStart: presetStartYMD || '',
+        colorMode: resolveEffectiveColorMode(),
+        fontSize: normalizeFontSize(state.config.fontSize),
+        themeMode: normalizeThemeMode(state.config.themeMode),
+      }).catch(() => {
+        // Fallback: open inline modal if native create window unavailable
+        state.createOpen = true;
+        state.createExpanded = false;
+        state.createMdMode = 'edit';
+        $('#wCreateModal').classList.remove('is-expanded');
+        $('#wCreateBackdrop').hidden = false;
+        applyCreateFormPresets(presetDateYMD, presetStartYMD);
+        setTimeout(() => $('#wQuickTitle')?.focus(), 20);
+      });
+      return;
+    }
+    state.createOpen = true;
+    state.createMdMode = 'edit';
+    $('#wCreateBackdrop').hidden = false;
+    applyCreateFormPresets(presetDateYMD, presetStartYMD);
+    setTimeout(() => $('#wQuickTitle')?.focus(), 25);
   }
 
   async function closeCreateModal(clearDraft = false) {
-    if (!state.createOpen) return;
-    const wasExpanded = state.createExpanded;
-    state.createOpen = false;
-    state.createExpanded = false;
-    $('#wCreateModal').classList.remove('is-expanded');
-    $('#wCreateBackdrop').hidden = true;
     $('#wDatePopover').hidden = true;
     if (clearDraft) {
       $('#wQuickTitle').value = '';
@@ -1630,17 +2159,55 @@
       $('#wQuickStatus').hidden = true;
       $('#wQuickStatus').textContent = '';
       state.quickCustomDue = '';
-      state.quickPriority = 0;
       state.quickDuePreset = 'today';
+      state.quickStartPreset = '';
+      state.quickCustomStart = '';
+      state.quickPriority = 0;
       state.stagedAttachments = [];
       renderCreateAttachments();
+      syncQuickDueUI();
+      syncQuickStartUI();
+      syncQuickPrioUI();
     }
+    if (IS_CREATE_WINDOW) {
+      state.createOpen = false;
+      await callBackend('closeDesktopWidgetCreate').catch(() => {});
+      return;
+    }
+    if (!state.createOpen) return;
+    const wasExpanded = state.createExpanded;
+    state.createOpen = false;
+    state.createExpanded = false;
+    $('#wCreateModal').classList.remove('is-expanded');
+    $('#wCreateBackdrop').hidden = true;
     if (wasExpanded) {
       await callBackend('setDesktopWidgetLayout', { modalExpanded: false }).catch(() => {});
     }
   }
 
   async function toggleCreateModalExpanded() {
+    if (IS_CREATE_WINDOW) {
+      try {
+        const res = await callBackend('toggleDesktopWidgetCreateMax');
+        state.createExpanded = Boolean(res?.maximized);
+      } catch (_) {
+        state.createExpanded = !state.createExpanded;
+      }
+      if (state.createExpanded && state.createMdMode === 'edit') {
+        state.createMdMode = 'split';
+        renderCreateMdMode();
+      } else if (!state.createExpanded && state.createMdMode === 'split') {
+        state.createMdMode = 'edit';
+        renderCreateMdMode();
+      }
+      const svg = $('#wCreateExpandSvg');
+      if (svg) {
+        svg.innerHTML = state.createExpanded
+          ? '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>'
+          : '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>';
+      }
+      return;
+    }
     state.createExpanded = !state.createExpanded;
     $('#wCreateModal').classList.toggle('is-expanded', state.createExpanded);
     if (state.createExpanded && state.createMdMode === 'edit') {
@@ -1717,6 +2284,26 @@
     if (!text) return '';
     const thisYearPrefix = `${new Date().getFullYear()}-`;
     return text.startsWith(thisYearPrefix) ? text.slice(thisYearPrefix.length) : text;
+  }
+
+  function resolveQuickStartValue() {
+    if (state.quickCustomStart) return state.quickCustomStart;
+    if (state.quickStartPreset === 'today') return formatDateYMD(new Date());
+    if (state.quickStartPreset === 'tomorrow') return formatDateYMD(addDays(new Date(), 1));
+    return '';
+  }
+
+  function syncQuickStartUI() {
+    const hasCustom = Boolean(state.quickCustomStart);
+    document.querySelectorAll('#wStartChips .w-chip[data-start]').forEach(b => {
+      b.classList.toggle('active', !hasCustom && b.dataset.start === state.quickStartPreset);
+    });
+    const chip = $('#wCustomStartChip');
+    if (chip) {
+      chip.hidden = !hasCustom;
+      chip.textContent = hasCustom ? `${formatCompactDueChip(state.quickCustomStart)} ×` : '';
+      chip.title = hasCustom ? `自定义开始：${state.quickCustomStart}（点击清除）` : '';
+    }
   }
 
   function syncQuickDueUI() {
@@ -1796,10 +2383,12 @@
     const prevIds = new Set(state.tasks.map(t => t.id));
     try {
       const parsed = localSmartParse(raw);
+      const startAt = resolveQuickStartValue();
       const attachments = state.stagedAttachments.map(a => ({ name: a.name, mimeType: a.mimeType, dataBase64: a.dataBase64 }));
       const res = await callBackend('createLocalTask', {
         title: parsed.title,
         description: descEl.value.trim(),
+        startAt,
         due: parsed.due,
         priority: parsed.prio,
         targetSource: 'local',
@@ -2030,16 +2619,12 @@
       const alt = inlineImgCard.dataset.imgAlt || '图片';
       const cached = state.inlineImgCache[`${taskId}:${url}`];
       if (cached?.dataUrl) {
-        openLightbox({ title: alt, src: cached.dataUrl, taskId, mediaId: mediaId ? `dingtalk-file://mediaId:${mediaId}` : '', localPath: cached.localPath || '' });
-        // Upgrade to full resolution in background
-        callBackend('previewInlineImage', { taskId, url, thumb: false })
-          .then(res => {
-            if (res?.dataUrl && state.lbMeta && !$('#wLightbox').hidden) {
-              $('#wLbImg').src = res.dataUrl;
-              if (res.localPath) state.lbMeta.localPath = res.localPath;
-            }
-          })
-          .catch(() => {});
+        const gal = collectDetailGalleryImages(inlineImgCard);
+        openLightbox(
+          { title: alt, src: cached.dataUrl, url, taskId, mediaId: mediaId ? `dingtalk-file://mediaId:${mediaId}` : '', localPath: cached.localPath || '' },
+          gal.images,
+          gal.index,
+        );
       } else if (mediaId) {
         showToast('正在提取原图…');
         callBackend('openSourceMedia', { taskId, mediaId: `dingtalk-file://mediaId:${mediaId}` })
@@ -2051,20 +2636,41 @@
     const lbCard = e.target.closest('[data-lb-src]');
     if (lbCard) {
       e.stopPropagation();
-      openLightbox({
-        title: lbCard.dataset.lbTitle || '图片预览',
-        src: lbCard.dataset.lbSrc,
-        taskId: lbCard.dataset.lbTask || state.selectedTaskId,
-        mediaId: lbCard.dataset.lbMedia || '',
-        localPath: lbCard.dataset.lbPath || '',
-      });
+      const gal = collectDetailGalleryImages(lbCard);
+      openLightbox(
+        {
+          title: lbCard.dataset.lbTitle || '图片预览',
+          src: lbCard.dataset.lbSrc,
+          taskId: lbCard.dataset.lbTask || state.selectedTaskId,
+          mediaId: lbCard.dataset.lbMedia || '',
+          localPath: lbCard.dataset.lbPath || '',
+        },
+        gal.images,
+        gal.index,
+      );
     }
   });
 
-  // Lightbox Events
+  // Commercial-Grade Lightbox Interactions (Zoom, Rotate, Fit, 1:1, Wheel, Drag-Pan, Double-Click, Gallery, Maximize)
   $('#wLbClose')?.addEventListener('click', () => closeLightbox());
-  $('#wLbStage')?.addEventListener('click', e => {
-    if (e.target === $('#wLbStage')) closeLightbox();
+  $('#wLbZoomIn')?.addEventListener('click', () => lbZoomBy(1.22));
+  $('#wLbZoomOut')?.addEventListener('click', () => lbZoomBy(1 / 1.22));
+  $('#wLbFit')?.addEventListener('click', () => lbResetView());
+  $('#wLbActual')?.addEventListener('click', () => {
+    state.lbActual = !state.lbActual;
+    state.lbScale = 1;
+    state.lbTx = 0;
+    state.lbTy = 0;
+    applyLbTransform();
+  });
+  $('#wLbRotL')?.addEventListener('click', () => lbRotateBy(-90));
+  $('#wLbRotR')?.addEventListener('click', () => lbRotateBy(90));
+  $('#wLbPrev')?.addEventListener('click', e => { e.stopPropagation(); showLightboxAt(state.lbIndex - 1); });
+  $('#wLbNext')?.addEventListener('click', e => { e.stopPropagation(); showLightboxAt(state.lbIndex + 1); });
+  $('#wLbMaxBtn')?.addEventListener('click', () => {
+    callBackend('toggleDesktopWidgetLightboxMax').then(res => {
+      state.lbMaximized = Boolean(res?.maximized);
+    }).catch(() => {});
   });
   $('#wLbOpenSys')?.addEventListener('click', () => {
     const m = state.lbMeta;
@@ -2075,6 +2681,56 @@
       callBackend('openSourceMedia', { taskId: m.taskId, mediaId: m.mediaId }).catch(err => showToast('打开失败：' + (err?.message || err)));
     }
   });
+  (function initWidgetLightboxStage() {
+    const stage = $('#wLbStage');
+    if (!stage) return;
+    stage.addEventListener('wheel', e => {
+      if ($('#wLightbox').hidden) return;
+      e.preventDefault();
+      lbZoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);
+    }, { passive: false });
+    stage.addEventListener('dblclick', e => {
+      if (e.target.closest('.w-lb-nav')) return;
+      if (Math.abs(state.lbScale - 1) < 0.04 && !state.lbActual) {
+        state.lbScale = 2;
+        applyLbTransform();
+      } else {
+        lbResetView();
+      }
+    });
+    stage.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || e.target.closest('.w-lb-nav')) return;
+      state.lbDragging = true;
+      state.lbDragMoved = false;
+      state.lbDragStartX = e.clientX;
+      state.lbDragStartY = e.clientY;
+      state.lbDragBaseX = state.lbTx;
+      state.lbDragBaseY = state.lbTy;
+      stage.classList.add('is-panning');
+      stage.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+    });
+    stage.addEventListener('pointermove', e => {
+      if (!state.lbDragging) return;
+      const dx = e.clientX - state.lbDragStartX;
+      const dy = e.clientY - state.lbDragStartY;
+      if (Math.hypot(dx, dy) > 4) state.lbDragMoved = true;
+      state.lbTx = state.lbDragBaseX + dx;
+      state.lbTy = state.lbDragBaseY + dy;
+      applyLbTransform();
+    });
+    const endPan = e => {
+      if (!state.lbDragging) return;
+      state.lbDragging = false;
+      stage.classList.remove('is-panning');
+      // Click directly on empty dark stage backdrop (without dragging) closes viewer cleanly
+      if (!state.lbDragMoved && e && e.target === stage) {
+        closeLightbox();
+      }
+    };
+    stage.addEventListener('pointerup', endPan);
+    stage.addEventListener('pointercancel', endPan);
+  })();
 
   // Date Picker Popover Events (shared by both windows)
   $('#wDatePopover').addEventListener('click', e => {
@@ -2117,8 +2773,140 @@
     }
   });
 
-  // Wire Main Window Controls OR Detail Window Controls cleanly
-  if (IS_DETAIL_WINDOW) {
+  function wireCreateModalEvents() {
+    $('#wCreateBackdrop').addEventListener('pointerdown', e => {
+      if (!IS_CREATE_WINDOW && e.target === $('#wCreateBackdrop')) closeCreateModal(false);
+    });
+    $('#wCreateCloseBtn').addEventListener('click', () => closeCreateModal(false));
+    $('#wCreateExpandBtn').addEventListener('click', () => toggleCreateModalExpanded());
+    $('#wQuickCancel').addEventListener('click', () => closeCreateModal(true));
+    $('#wQuickSave').addEventListener('click', () => submitQuickAdd(false));
+    $('#wQuickSaveDispatch').addEventListener('click', () => submitQuickAdd(true));
+    $('#wAiParseBtn').addEventListener('click', () => runAiParse());
+
+    $('#wCreateMdTabs').addEventListener('click', e => {
+      const btn = e.target.closest('[data-md-mode]');
+      if (!btn) return;
+      state.createMdMode = btn.dataset.mdMode;
+      renderCreateMdMode();
+    });
+
+    $('#wQuickDesc').addEventListener('input', () => {
+      if (state.createMdMode === 'split') renderCreateMdMode();
+    });
+
+    $('#wQuickTitle').addEventListener('keydown', e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        submitQuickAdd(e.ctrlKey || e.metaKey);
+      }
+    });
+
+    $('#wQuickDesc').addEventListener('keydown', e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        submitQuickAdd(false);
+      }
+    });
+
+    $('#wCreateModal').addEventListener('paste', e => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const files = [];
+      if (cd.files && cd.files.length > 0) for (const f of cd.files) files.push(f);
+      else if (cd.items) {
+        for (const item of cd.items) {
+          if (item.kind === 'file') { const f = item.getAsFile(); if (f) files.push(f); }
+        }
+      }
+      if (files.length > 0) {
+        e.preventDefault();
+        addFilesToCreateModal(files);
+      }
+    });
+
+    $('#wCreateModal').addEventListener('dragover', e => { e.preventDefault(); $('#wCreateModal').classList.add('is-dragover'); });
+    $('#wCreateModal').addEventListener('dragleave', e => { if (!e.currentTarget.contains(e.relatedTarget)) $('#wCreateModal').classList.remove('is-dragover'); });
+    $('#wCreateModal').addEventListener('drop', e => {
+      e.preventDefault();
+      $('#wCreateModal').classList.remove('is-dragover');
+      if (e.dataTransfer?.files?.length) addFilesToCreateModal(e.dataTransfer.files);
+    });
+
+    $('#wAttachPickBtn').addEventListener('click', () => $('#wAttachFileInput')?.click());
+    $('#wAttachFileInput').addEventListener('change', e => {
+      if (e.target.files?.length) { addFilesToCreateModal(e.target.files); e.target.value = ''; }
+    });
+    $('#wCreateAttachList').addEventListener('click', e => {
+      const rm = e.target.closest('[data-rm-attach]');
+      if (!rm) return;
+      state.stagedAttachments = state.stagedAttachments.filter(a => a.id !== rm.dataset.rmAttach);
+      renderCreateAttachments();
+    });
+
+    $('#wDueChips').addEventListener('click', e => {
+      if (e.target.closest('#wQuickDatePickBtn')) {
+        e.stopPropagation();
+        openDatePickerPopover(e.target.closest('#wQuickDatePickBtn'), 'create', state.quickCustomDue);
+        return;
+      }
+      if (e.target.closest('#wCustomDueChip')) { state.quickCustomDue = ''; syncQuickDueUI(); return; }
+      const btn = e.target.closest('[data-due]');
+      if (!btn) return;
+      state.quickDuePreset = btn.dataset.due;
+      state.quickCustomDue = '';
+      syncQuickDueUI();
+    });
+
+    $('#wStartChips').addEventListener('click', e => {
+      if (e.target.closest('#wQuickStartPickBtn')) {
+        e.stopPropagation();
+        openDatePickerPopover(e.target.closest('#wQuickStartPickBtn'), 'create-start', resolveQuickStartValue());
+        return;
+      }
+      if (e.target.closest('#wCustomStartChip')) {
+        state.quickCustomStart = '';
+        state.quickStartPreset = '';
+        syncQuickStartUI();
+        return;
+      }
+      const btn = e.target.closest('[data-start]');
+      if (!btn) return;
+      state.quickStartPreset = btn.dataset.start;
+      state.quickCustomStart = '';
+      syncQuickStartUI();
+    });
+
+    $('#wPrioGroup').addEventListener('click', e => {
+      const btn = e.target.closest('[data-prio]');
+      if (!btn) return;
+      state.quickPriority = Number(btn.dataset.prio || 0);
+      syncQuickPrioUI();
+    });
+  }
+
+  // Wire Lightbox Window OR Create Window OR Detail Window OR Main Window Controls cleanly
+  if (IS_LIGHTBOX_WINDOW) {
+    document.title = '星舵图片预览';
+    document.body.classList.add('is-lightbox-window');
+    $('#wBodySplit').hidden = true;
+    $('#wPrimaryPane').hidden = true;
+    $('#wDetailPane').hidden = true;
+    $('#wLightbox').hidden = false;
+  } else if (IS_CREATE_WINDOW) {
+    document.title = '星舵新建任务';
+    document.body.classList.add('is-create-window');
+    $('#wBodySplit').hidden = true;
+    $('#wPrimaryPane').hidden = true;
+    $('#wDetailPane').hidden = true;
+    $('#wLightbox').hidden = true;
+    $('#wCreateBackdrop').hidden = false;
+    state.createOpen = true;
+    wireCreateModalEvents();
+    applyCreateFormPresets('', '');
+  } else if (IS_DETAIL_WINDOW) {
     document.title = '星舵任务详情';
     document.body.classList.add('is-detail-window');
     $('#wPrimaryPane').hidden = true;
@@ -2148,9 +2936,12 @@
       if (e.target.id === 'wDetailDescInput' && !e.isComposing && e.keyCode !== 229) {
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
-          const val = e.target.value;
+          const cleanVal = String(e.target.value || '').trim();
+          const finalDesc = state.detailHiddenAnchors
+            ? (cleanVal ? `${cleanVal}\n\n${state.detailHiddenAnchors}` : state.detailHiddenAnchors)
+            : cleanVal;
           state.detailEditingDesc = false;
-          saveDetailEdit({ description: val }).then(() => showToast('已保存任务描述')).catch(err => showToast('保存失败：' + (err?.message || err)));
+          saveDetailEdit({ description: finalDesc }).then(() => showToast('已保存任务描述')).catch(err => showToast('保存失败：' + (err?.message || err)));
         }
       }
     });
@@ -2178,6 +2969,19 @@
         openDatePickerPopover(e.target.closest('#wDetailDatePickBtn'), 'detail', state.detailTask?.due || '');
         return;
       }
+      if (e.target.closest('#wDetailStartPickBtn')) {
+        e.stopPropagation();
+        openDatePickerPopover(e.target.closest('#wDetailStartPickBtn'), 'detail-start', state.detailTask?.startAt || state.detailTask?.start || '');
+        return;
+      }
+      const startBtn = e.target.closest('[data-detail-start]');
+      if (startBtn) {
+        try {
+          await saveDetailEdit({ startAt: startBtn.dataset.detailStart });
+          showToast(startBtn.dataset.detailStart ? `已设置开始日期为 ${startBtn.dataset.detailStart}` : '已恢复单天任务');
+        } catch (err) { showToast('修改开始日期失败：' + (err?.message || err)); }
+        return;
+      }
       const dueBtn = e.target.closest('[data-detail-due]');
       if (dueBtn) {
         try {
@@ -2195,7 +2999,8 @@
       if (e.target.closest('#wDetailEditDescBtn')) {
         state.detailEditingDesc = true;
         state.detailEditPreview = false;
-        state.detailDraftDesc = state.detailTask?.description || '';
+        state.detailHiddenAnchors = extractInternalDingTalkAnchors(state.detailTask?.description || '');
+        state.detailDraftDesc = stripInternalDingTalkAnchors(state.detailTask?.description || '');
         renderDetailPane();
         $('#wDetailDescInput')?.focus();
         return;
@@ -2235,11 +3040,14 @@
         return;
       }
       if (e.target.closest('#wDetailDescSave')) {
-        const val = $('#wDetailDescInput')?.value ?? state.detailDraftDesc;
+        const cleanVal = String($('#wDetailDescInput')?.value ?? state.detailDraftDesc).trim();
+        const finalDesc = state.detailHiddenAnchors
+          ? (cleanVal ? `${cleanVal}\n\n${state.detailHiddenAnchors}` : state.detailHiddenAnchors)
+          : cleanVal;
         try {
           state.detailEditingDesc = false;
           state.detailEditPreview = false;
-          await saveDetailEdit({ description: val });
+          await saveDetailEdit({ description: finalDesc });
           showToast('已更新任务描述');
         } catch (err) { showToast('保存描述失败：' + (err?.message || err)); }
       }
@@ -2395,8 +3203,10 @@
       const pill = e.target.closest('[data-cal-task-id]');
       if (pill) {
         e.stopPropagation();
+        const barYmd = pill.dataset.calBarYmd;
         const cell = pill.closest('[data-cal-ymd]');
-        if (cell) state.calSelectedYMD = cell.dataset.calYmd;
+        if (barYmd) state.calSelectedYMD = barYmd;
+        else if (cell) state.calSelectedYMD = cell.dataset.calYmd;
         openTaskInCompanion(pill.dataset.calTaskId);
         return;
       }
@@ -2412,6 +3222,27 @@
       renderMainContent();
     });
 
+    // Synchronized hover highlight across all week segments of a multi-day spanning task
+    let lastHoverBarTaskId = '';
+    $('#wCalGrid').addEventListener('mouseover', e => {
+      const bar = e.target.closest('.w-cal-bar[data-cal-task-id]');
+      const tid = bar?.dataset?.calTaskId || '';
+      if (tid === lastHoverBarTaskId) return;
+      if (lastHoverBarTaskId) {
+        $('#wCalGrid').querySelectorAll(`.w-cal-bar.is-hovered`).forEach(el => el.classList.remove('is-hovered'));
+      }
+      lastHoverBarTaskId = tid;
+      if (tid) {
+        $('#wCalGrid').querySelectorAll(`.w-cal-bar[data-cal-task-id="${CSS.escape(tid)}"]`).forEach(el => el.classList.add('is-hovered'));
+      }
+    });
+    $('#wCalGrid').addEventListener('mouseleave', () => {
+      if (lastHoverBarTaskId) {
+        $('#wCalGrid').querySelectorAll('.w-cal-bar.is-hovered').forEach(el => el.classList.remove('is-hovered'));
+        lastHoverBarTaskId = '';
+      }
+    });
+
     $('#wCalGrid').addEventListener('dblclick', e => {
       const cell = e.target.closest('[data-cal-ymd]');
       if (!cell) return;
@@ -2420,13 +3251,50 @@
       openCreateModal(cell.dataset.calYmd);
     });
 
-    $('#wCalAddDayBtn').addEventListener('click', () => openCreateModal(state.calSelectedYMD));
+    $('#wCalCollapseBtn')?.addEventListener('click', () => {
+      state.calCollapsedWeek = !state.calCollapsedWeek;
+      renderCalendar();
+    });
 
     $('#wPinSeg').addEventListener('click', e => {
       const btn = e.target.closest('[data-pin]');
       if (!btn) return;
       updateConfig({ pinMode: btn.dataset.pin }, true);
     });
+
+    $('#wFontSeg')?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-font]');
+      if (!btn) return;
+      updateConfig({ fontSize: btn.dataset.font }, false);
+    });
+
+    $('#wThemeSeg')?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-theme]');
+      if (!btn) return;
+      updateConfig({ themeMode: btn.dataset.theme }, false);
+    });
+
+    function toggleSearchBar(forceOpen) {
+      const next = forceOpen !== undefined ? Boolean(forceOpen) : !state.searchOpen;
+      state.searchOpen = next;
+      const wrap = $('#wSearchWrap');
+      if (wrap) wrap.hidden = !next;
+      $('#wSearchBtn')?.classList.toggle('is-active', next);
+      if (next) {
+        setTimeout(() => $('#wSearchInput')?.focus(), 15);
+      } else if (state.searchQuery) {
+        state.searchQuery = '';
+        if ($('#wSearchInput')) $('#wSearchInput').value = '';
+        renderMainContent();
+      }
+    }
+
+    $('#wSearchBtn')?.addEventListener('click', () => toggleSearchBar());
+    $('#wSearchInput')?.addEventListener('input', e => {
+      state.searchQuery = e.target.value || '';
+      renderMainContent();
+    });
+    $('#wSearchClearBtn')?.addEventListener('click', () => toggleSearchBar(false));
 
     $('#wOpacityRange').addEventListener('input', e => {
       const val = Math.max(55, Math.min(100, Number(e.target.value) || 90));
@@ -2463,102 +3331,11 @@
 
     $('#wSyncBtn').addEventListener('click', () => refreshState(true));
 
-    // Create Modal Wiring
+    // Create Modal Wiring (fallback + trigger)
     $('#wQuickTrigger').addEventListener('click', () => {
       openCreateModal(normalizeMode(state.config.mode) === 'calendar' ? state.calSelectedYMD : '');
     });
-    $('#wCreateBackdrop').addEventListener('pointerdown', e => {
-      if (e.target === $('#wCreateBackdrop')) closeCreateModal(false);
-    });
-    $('#wCreateCloseBtn').addEventListener('click', () => closeCreateModal(false));
-    $('#wCreateExpandBtn').addEventListener('click', () => toggleCreateModalExpanded());
-    $('#wQuickCancel').addEventListener('click', () => closeCreateModal(true));
-    $('#wQuickSave').addEventListener('click', () => submitQuickAdd(false));
-    $('#wQuickSaveDispatch').addEventListener('click', () => submitQuickAdd(true));
-    $('#wAiParseBtn').addEventListener('click', () => runAiParse());
-
-    $('#wCreateMdTabs').addEventListener('click', e => {
-      const btn = e.target.closest('[data-md-mode]');
-      if (!btn) return;
-      state.createMdMode = btn.dataset.mdMode;
-      renderCreateMdMode();
-    });
-
-    $('#wQuickDesc').addEventListener('input', () => {
-      if (state.createMdMode === 'split') renderCreateMdMode();
-    });
-
-    $('#wQuickTitle').addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        submitQuickAdd(e.ctrlKey || e.metaKey);
-      }
-    });
-
-    $('#wQuickDesc').addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        submitQuickAdd(false);
-      }
-    });
-
-    $('#wCreateModal').addEventListener('paste', e => {
-      const cd = e.clipboardData;
-      if (!cd) return;
-      const files = [];
-      if (cd.files && cd.files.length > 0) for (const f of cd.files) files.push(f);
-      else if (cd.items) {
-        for (const item of cd.items) {
-          if (item.kind === 'file') { const f = item.getAsFile(); if (f) files.push(f); }
-        }
-      }
-      if (files.length > 0) {
-        e.preventDefault();
-        addFilesToCreateModal(files);
-      }
-    });
-
-    $('#wCreateModal').addEventListener('dragover', e => { e.preventDefault(); $('#wCreateModal').classList.add('is-dragover'); });
-    $('#wCreateModal').addEventListener('dragleave', e => { if (!e.currentTarget.contains(e.relatedTarget)) $('#wCreateModal').classList.remove('is-dragover'); });
-    $('#wCreateModal').addEventListener('drop', e => {
-      e.preventDefault();
-      $('#wCreateModal').classList.remove('is-dragover');
-      if (e.dataTransfer?.files?.length) addFilesToCreateModal(e.dataTransfer.files);
-    });
-
-    $('#wAttachPickBtn').addEventListener('click', () => $('#wAttachFileInput')?.click());
-    $('#wAttachFileInput').addEventListener('change', e => {
-      if (e.target.files?.length) { addFilesToCreateModal(e.target.files); e.target.value = ''; }
-    });
-    $('#wCreateAttachList').addEventListener('click', e => {
-      const rm = e.target.closest('[data-rm-attach]');
-      if (!rm) return;
-      state.stagedAttachments = state.stagedAttachments.filter(a => a.id !== rm.dataset.rmAttach);
-      renderCreateAttachments();
-    });
-
-    $('#wDueChips').addEventListener('click', e => {
-      if (e.target.closest('#wQuickDatePickBtn')) {
-        e.stopPropagation();
-        openDatePickerPopover(e.target.closest('#wQuickDatePickBtn'), 'create', state.quickCustomDue);
-        return;
-      }
-      if (e.target.closest('#wCustomDueChip')) { state.quickCustomDue = ''; syncQuickDueUI(); return; }
-      const btn = e.target.closest('[data-due]');
-      if (!btn) return;
-      state.quickDuePreset = btn.dataset.due;
-      state.quickCustomDue = '';
-      syncQuickDueUI();
-    });
-
-    $('#wPrioGroup').addEventListener('click', e => {
-      const btn = e.target.closest('[data-prio]');
-      if (!btn) return;
-      state.quickPriority = Number(btn.dataset.prio || 0);
-      syncQuickPrioUI();
-    });
+    wireCreateModalEvents();
 
     $('#wList').addEventListener('click', handleTaskContainerClick);
     $('#wList').addEventListener('contextmenu', handleTaskContainerContextMenu);
@@ -2579,6 +3356,7 @@
           const full = detail?.task || task;
           await callBackend('editTask', {
             taskId: task.id, title: full.title, description: full.description || '',
+            startAt: full.startAt || full.start || '',
             due: full.due || '', priority: nextPrio, tags: full.tags, lean: true,
           });
           await refreshState(false);
@@ -2595,6 +3373,7 @@
           const full = detail?.task || task;
           await callBackend('editTask', {
             taskId: task.id, title: full.title, description: full.description || '',
+            startAt: full.startAt || full.start || '',
             due: nextDue, priority: Number(full.priority || 0), tags: full.tags, lean: true,
           });
           showToast(nextDue ? `已调整截止时间至 ${nextDue}` : '已清除截止时间');
@@ -2693,17 +3472,33 @@
 
   document.addEventListener('pointerdown', e => {
     const insidePopover = e.target.closest('.w-popover');
-    const insideTrigger = e.target.closest('#wViewBtn, #wMoreBtn, #wCalMonthBtn, #wQuickDatePickBtn, #wDetailDatePickBtn');
+    const insideTrigger = e.target.closest('#wViewBtn, #wMoreBtn, #wCalMonthBtn, #wQuickDatePickBtn, #wQuickStartPickBtn, #wDetailDatePickBtn, #wDetailStartPickBtn');
     if (!insidePopover && !insideTrigger) closePopovers();
   }, true);
 
   window.addEventListener('blur', () => closePopovers());
 
   document.addEventListener('keydown', e => {
+    if (!$('#wLightbox').hidden || IS_LIGHTBOX_WINDOW) {
+      if (e.key === 'Escape') { closeLightbox(); return; }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === '+' || e.key === '=') { e.preventDefault(); lbZoomBy(1.22); return; }
+        if (e.key === '-' || e.key === '_') { e.preventDefault(); lbZoomBy(1 / 1.22); return; }
+        if (e.key === '0') { e.preventDefault(); lbResetView(); return; }
+        if (e.key.toLowerCase() === 'r') { e.preventDefault(); lbRotateBy(90); return; }
+        if (e.key.toLowerCase() === 'l') { e.preventDefault(); lbRotateBy(-90); return; }
+        if (e.key === 'ArrowLeft' && state.lbImages.length > 1) { e.preventDefault(); showLightboxAt(state.lbIndex - 1); return; }
+        if (e.key === 'ArrowRight' && state.lbImages.length > 1) { e.preventDefault(); showLightboxAt(state.lbIndex + 1); return; }
+      }
+      if (IS_LIGHTBOX_WINDOW) return;
+    }
     if (e.key === 'Escape') {
-      if (!$('#wLightbox').hidden) { closeLightbox(); return; }
       if (!$('#wDatePopover').hidden || !$('#wYmPopover').hidden || !$('#wViewMenu').hidden || !$('#wMoreMenu').hidden || !$('#wCtxMenu').hidden) {
         closePopovers();
+        return;
+      }
+      if (IS_CREATE_WINDOW) {
+        closeCreateModal(false);
         return;
       }
       if (IS_DETAIL_WINDOW) {
@@ -2716,6 +3511,15 @@
         }
         return;
       }
+      if (state.searchOpen) {
+        state.searchOpen = false;
+        state.searchQuery = '';
+        if ($('#wSearchWrap')) $('#wSearchWrap').hidden = true;
+        if ($('#wSearchInput')) $('#wSearchInput').value = '';
+        $('#wSearchBtn')?.classList.remove('is-active');
+        renderMainContent();
+        return;
+      }
       if (state.createOpen) { closeCreateModal(false); return; }
       if (state.selectedTaskId) {
         state.selectedTaskId = '';
@@ -2724,9 +3528,20 @@
       }
       return;
     }
-    if (!IS_DETAIL_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+    if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
       e.preventDefault();
       openCreateModal(normalizeMode(state.config.mode) === 'calendar' ? state.calSelectedYMD : '');
+    }
+    if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      state.searchOpen = true;
+      if ($('#wSearchWrap')) $('#wSearchWrap').hidden = false;
+      $('#wSearchBtn')?.classList.add('is-active');
+      setTimeout(() => {
+        const inp = $('#wSearchInput');
+        inp?.focus();
+        inp?.select?.();
+      }, 15);
     }
   });
 
@@ -2739,11 +3554,31 @@
         view: normalizeTimeView(payload.view ?? state.config.view),
         statusFilter: normalizeStatusFilter(payload.statusFilter ?? state.config.statusFilter),
         mode: normalizeMode(payload.mode ?? state.config.mode),
+        fontSize: normalizeFontSize(payload.fontSize ?? state.config.fontSize),
+        themeMode: normalizeThemeMode(payload.themeMode ?? state.config.themeMode),
         drawerWidth: clampDrawerWidth(payload.drawerWidth ?? state.config.drawerWidth),
       };
       if (payload.colorMode) state.colorMode = payload.colorMode;
       applyConfigUI();
-      if (!IS_DETAIL_WINDOW) renderMainContent();
+      if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) renderMainContent();
+      return;
+    }
+    if (event === 'widget:create-open' && IS_CREATE_WINDOW) {
+      const p = payload || {};
+      if (p.fontSize) state.config.fontSize = normalizeFontSize(p.fontSize);
+      if (p.themeMode) state.config.themeMode = normalizeThemeMode(p.themeMode);
+      if (p.colorMode) state.colorMode = p.colorMode;
+      applyConfigUI();
+      openCreateModal(String(p.presetDue || ''), String(p.presetStart || ''));
+      return;
+    }
+    if (event === 'widget:lightbox-open' && IS_LIGHTBOX_WINDOW && payload) {
+      if (payload.colorMode) document.documentElement.dataset.mode = payload.colorMode;
+      const imgs = Array.isArray(payload.images) ? payload.images : [];
+      if (imgs.length) {
+        state.lbImages = imgs;
+        showLightboxAt(Number(payload.index || 0));
+      }
       return;
     }
     if (event === 'widget:detail-open' && IS_DETAIL_WINDOW && payload?.taskId) {
@@ -2763,7 +3598,12 @@
   };
 
   if (Array.isArray(window.__starhelmEventBacklog)) {
-    window.__starhelmEventBacklog.splice(0);
+    const backlog = window.__starhelmEventBacklog.splice(0);
+    for (const item of backlog) {
+      if (item?.event) window.__starhelmEvent(item.event, item.payload);
+    }
   }
-  refreshState(false);
+  if (!IS_LIGHTBOX_WINDOW) {
+    refreshState(false);
+  }
 })();

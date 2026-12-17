@@ -146,10 +146,23 @@ func IsMobileActionAllowed(action string) bool {
 	return mobileAllowedActions[strings.TrimSpace(action)]
 }
 
+// MobileWidgetAttachment is a lightweight attachment/media descriptor for mobile lists & home screen widgets.
+type MobileWidgetAttachment struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"` // image | file
+	MimeType   string `json:"mimeType,omitempty"`
+	Target     string `json:"target,omitempty"`
+	PreviewURL string `json:"previewUrl,omitempty"`
+	SizeBytes  int64  `json:"sizeBytes,omitempty"`
+}
+
 // MobileTaskSummary is a compact, low-bandwidth task projection for mobile list views.
 type MobileTaskSummary struct {
-	ID              string            `json:"id"`
-	Title           string            `json:"title"`
+	ID              string                   `json:"id"`
+	Title           string                   `json:"title"`
+	Description     string                   `json:"description,omitempty"`
+	Attachments     []MobileWidgetAttachment `json:"attachments,omitempty"`
 	Status          domain.TaskStatus `json:"status"`
 	Source          domain.SourceKind `json:"source"`
 	SourceLabel     string            `json:"sourceLabel,omitempty"`
@@ -607,12 +620,79 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 	if latest == "" && cpTitle != "" {
 		latest = cpTitle
 	}
-	if len([]rune(latest)) > 140 {
-		latest = string([]rune(latest)[:140]) + "…"
+	if len([]rune(latest)) > 240 {
+		latest = string([]rune(latest)[:240]) + "…"
+	}
+	desc := strings.TrimSpace(t.Description)
+	if len([]rune(desc)) > 1500 {
+		desc = string([]rune(desc)[:1500]) + "…"
+	}
+	var widgetAtts []MobileWidgetAttachment
+	for _, a := range t.Attachments {
+		if len(widgetAtts) >= 10 {
+			break
+		}
+		target := strings.TrimSpace(a.StoredPath)
+		kind := "file"
+		lowerName := strings.ToLower(a.Name + " " + target)
+		if strings.HasPrefix(strings.ToLower(a.MimeType), "image/") ||
+			strings.HasSuffix(lowerName, ".png") || strings.HasSuffix(lowerName, ".jpg") ||
+			strings.HasSuffix(lowerName, ".jpeg") || strings.HasSuffix(lowerName, ".webp") ||
+			strings.HasSuffix(lowerName, ".gif") {
+			kind = "image"
+		}
+		widgetAtts = append(widgetAtts, MobileWidgetAttachment{
+			ID:        a.ID,
+			Name:      a.Name,
+			Kind:      kind,
+			MimeType:  a.MimeType,
+			Target:    target,
+			SizeBytes: a.SizeBytes,
+		})
+	}
+	for _, sm := range t.SourceMedia {
+		if len(widgetAtts) >= 10 {
+			break
+		}
+		kind := strings.TrimSpace(sm.Kind)
+		if kind == "" {
+			if strings.HasPrefix(strings.ToLower(sm.MimeType), "image/") {
+				kind = "image"
+			} else {
+				kind = "file"
+			}
+		}
+		target := strings.TrimSpace(sm.LocalPath)
+		if target == "" {
+			if strings.TrimSpace(sm.RemoteURL) != "" {
+				target = strings.TrimSpace(sm.RemoteURL)
+			} else if strings.TrimSpace(sm.ID) != "" {
+				target = "source-media:" + strings.TrimSpace(sm.ID)
+			}
+		}
+		previewURL := strings.TrimSpace(sm.PreviewURL)
+		if previewURL == "" && strings.HasPrefix(strings.ToLower(sm.RemoteURL), "http") && kind == "image" {
+			previewURL = strings.TrimSpace(sm.RemoteURL)
+		}
+		// Keep summary payload lean: skip huge inline base64 previews over 180KB
+		if len(previewURL) > 180000 {
+			previewURL = ""
+		}
+		widgetAtts = append(widgetAtts, MobileWidgetAttachment{
+			ID:         sm.ID,
+			Name:       sm.Name,
+			Kind:       kind,
+			MimeType:   sm.MimeType,
+			Target:     target,
+			PreviewURL: previewURL,
+			SizeBytes:  sm.SizeBytes,
+		})
 	}
 	return MobileTaskSummary{
 		ID:              t.ID,
 		Title:           t.Title,
+		Description:     desc,
+		Attachments:     widgetAtts,
 		Status:          t.Status,
 		Source:          t.Source,
 		SourceLabel:     t.SourceLabel,

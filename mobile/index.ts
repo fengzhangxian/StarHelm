@@ -16,6 +16,12 @@ if (!g.crypto || typeof g.crypto.getRandomValues !== 'function') {
   };
 }
 
+import { AppRegistry, Platform } from 'react-native';
 import App from './App';
+import { WIDGET_SYNC_HEADLESS_TASK, runWidgetBackgroundSync } from './src/widget/widgetBackgroundSync';
+
+if (Platform.OS === 'android') {
+  AppRegistry.registerHeadlessTask(WIDGET_SYNC_HEADLESS_TASK, () => runWidgetBackgroundSync);
+}
 
 registerRootComponent(App);

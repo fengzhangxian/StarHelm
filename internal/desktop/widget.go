@@ -11,9 +11,11 @@ import (
 )
 
 const (
-	widgetFrontendURL       = "mygo://localhost/widget.html"
-	widgetDetailFrontendURL = "mygo://localhost/widget.html?pane=detail"
-	widgetDetailDockGapDIP  = 8
+	widgetFrontendURL         = "mygo://localhost/widget.html"
+	widgetDetailFrontendURL   = "mygo://localhost/widget.html?pane=detail"
+	widgetCreateFrontendURL   = "mygo://localhost/widget.html?pane=create"
+	widgetLightboxFrontendURL = "mygo://localhost/widget.html?pane=lightbox"
+	widgetDetailDockGapDIP    = 8
 )
 
 // WidgetOptions configures the native desktop sticky widget window.
@@ -26,6 +28,8 @@ type WidgetOptions struct {
 	StatusFilter  string `json:"statusFilter,omitempty"`
 	Mode          string `json:"mode,omitempty"`
 	DrawerWidth   int    `json:"drawerWidth,omitempty"`
+	FontSize      string `json:"fontSize,omitempty"`
+	ThemeMode     string `json:"themeMode,omitempty"`
 	ShowCompleted bool   `json:"showCompleted"`
 	X             int    `json:"x"`
 	Y             int    `json:"y"`
@@ -425,6 +429,458 @@ func (c *Controller) CloseWidgetDetail() {
 	})
 }
 
+// computeCreateBounds centers a generous resizable New Task window on the active monitor work area.
+// Remembers user-resized dimensions across opens while keeping the window comfortably centered.
+func (c *Controller) computeCreateBounds() (mygo.Rectangle, mygo.Rectangle) {
+	var ref mygo.Rectangle
+	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() {
+		ref = ww.Bounds()
+	}
+	wa := findWidgetDisplayWorkArea(ref)
+	c.widgetMu.Lock()
+	uw, uh := c.widgetCreateUserW, c.widgetCreateUserH
+	c.widgetMu.Unlock()
+
+	w := 740
+	h := 640
+	if uw >= 480 && uw <= 1440 {
+		w = uw
+	}
+	if uh >= 420 && uh <= 1040 {
+		h = uh
+	}
+	if w > wa.Width-48 {
+		w = maxInt(480, wa.Width-48)
+	}
+	if h > wa.Height-48 {
+		h = maxInt(420, wa.Height-48)
+	}
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + (wa.Height-h)/2
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, wa
+}
+
+func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.Window {
+	if existing := c.widgetCreateWin.Load(); existing != nil && !existing.IsDestroyed() {
+		return existing
+	}
+	if c.quitting.Load() {
+		return nil
+	}
+	wc, err := createWindowSafe(mygo.WindowOptions{
+		Title:             "星舵新建任务",
+		X:                 bounds.X,
+		Y:                 bounds.Y,
+		Width:             bounds.Width,
+		Height:            bounds.Height,
+		MinWidth:          480,
+		MinHeight:         420,
+		Frameless:         true,
+		Transparent:       true,
+		DisableShadow:     true,
+		SkipTaskbar:       true,
+		DisableMinimize:   true,
+		DisableMaximize:   false,
+		DisableFullScreen: true,
+		AlwaysOnTop:       true,
+		Hidden:            true,
+		Page: mygo.PageOptions{
+			PreloadScript: bridgeScript,
+			DevTools:      mygo.DevToolsDisabled,
+		},
+	})
+	if err != nil {
+		log.Printf("StarHelm desktop widget create window: %v", err)
+		return nil
+	}
+	wc.SetSkipTaskbar(true)
+	wc.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
+		if !isFrontendURL(e.URL) {
+			e.PreventDefault()
+		}
+	})
+	wc.Page().SetWindowOpenHandler(func(mygo.WindowOpenRequest) *mygo.WindowOptions { return nil })
+
+	wc.OnClose(func(e *mygo.CloseEvent) {
+		if c.quitting.Load() {
+			return
+		}
+		if e != nil {
+			e.PreventDefault()
+		}
+		c.CloseWidgetCreate()
+	})
+
+	wc.OnResize(func() {
+		if c.quitting.Load() || wc.IsDestroyed() {
+			return
+		}
+		c.widgetMu.Lock()
+		open := c.widgetCreateOpen
+		isMax := c.widgetCreateMax
+		if open && !isMax {
+			b := wc.Bounds()
+			if b.Width >= 480 && b.Height >= 420 {
+				c.widgetCreateUserW = b.Width
+				c.widgetCreateUserH = b.Height
+			}
+		}
+		c.widgetMu.Unlock()
+	})
+
+	wc.OnReadyToShow(func() {
+		c.widgetMu.Lock()
+		c.widgetCreateReady = true
+		open := c.widgetCreateOpen
+		payload := c.widgetCreatePayload
+		c.widgetMu.Unlock()
+		if open && !wc.IsDestroyed() {
+			mygo.RunOnMain(func() {
+				if wc.IsDestroyed() {
+					return
+				}
+				wc.Show()
+				wc.Focus()
+				applyWidgetNativeStyle(wc, "topmost")
+				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:create-open", Payload: payload})
+			})
+		}
+	})
+
+	wc.OnClosed(func() {
+		if !c.widgetCreateWin.CompareAndSwap(wc, nil) {
+			return
+		}
+		c.widgetCreateTrusted.Store(false)
+		c.widgetMu.Lock()
+		c.widgetCreateOpen = false
+		c.widgetCreateReady = false
+		c.widgetCreateMax = false
+		c.widgetCreatePayload = nil
+		c.widgetMu.Unlock()
+	})
+
+	c.widgetCreateWin.Store(wc)
+	c.widgetCreateTrusted.Store(true)
+	if err := wc.Page().LoadURL(widgetCreateFrontendURL); err != nil {
+		c.widgetCreateWin.CompareAndSwap(wc, nil)
+		c.widgetCreateTrusted.Store(false)
+		wc.Destroy()
+		log.Printf("StarHelm desktop widget create window load failed: %v", err)
+		return nil
+	}
+	return wc
+}
+
+// OpenWidgetCreate opens the centered, freely resizable native New Task window.
+func (c *Controller) OpenWidgetCreate(payload map[string]any) {
+	if c == nil || c.quitting.Load() {
+		return
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	mygo.RunOnMain(func() {
+		bounds, _ := c.computeCreateBounds()
+		c.widgetMu.Lock()
+		wasOpen := c.widgetCreateOpen
+		ready := c.widgetCreateReady
+		c.widgetCreateOpen = true
+		c.widgetCreateMax = false
+		c.widgetCreateRestore = bounds
+		c.widgetCreatePayload = payload
+		c.widgetMu.Unlock()
+
+		wc := c.ensureWidgetCreateWindowMain(bounds)
+		if wc == nil || wc.IsDestroyed() {
+			return
+		}
+		if !wasOpen {
+			wc.SetBounds(bounds)
+		}
+		if ready || wasOpen {
+			wc.Show()
+			wc.Focus()
+			applyWidgetNativeStyle(wc, "topmost")
+			_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:create-open", Payload: payload})
+		}
+	})
+}
+
+// CloseWidgetCreate hides the New Task window cleanly (kept pre-warmed for instant reopen).
+func (c *Controller) CloseWidgetCreate() {
+	if c == nil {
+		return
+	}
+	c.widgetMu.Lock()
+	c.widgetCreateOpen = false
+	c.widgetCreateMax = false
+	c.widgetCreatePayload = nil
+	c.widgetMu.Unlock()
+	mygo.RunOnMain(func() {
+		if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() {
+			wc.Hide()
+		}
+	})
+}
+
+// ToggleWidgetCreateMaximize switches the centered New Task window between generous 88% screen size and restored bounds.
+func (c *Controller) ToggleWidgetCreateMaximize() bool {
+	if c == nil {
+		return false
+	}
+	done := make(chan bool, 1)
+	mygo.RunOnMain(func() {
+		wc := c.widgetCreateWin.Load()
+		if wc == nil || wc.IsDestroyed() {
+			done <- false
+			return
+		}
+		c.widgetMu.Lock()
+		isMax := c.widgetCreateMax
+		restore := c.widgetCreateRestore
+		c.widgetMu.Unlock()
+		if !isMax {
+			cur := wc.Bounds()
+			wa := findWidgetDisplayWorkArea(cur)
+			maxRect := mygo.Rectangle{
+				X:      wa.X + int(float64(wa.Width)*0.06),
+				Y:      wa.Y + int(float64(wa.Height)*0.06),
+				Width:  maxInt(640, int(float64(wa.Width)*0.88)),
+				Height: maxInt(520, int(float64(wa.Height)*0.88)),
+			}
+			c.widgetMu.Lock()
+			c.widgetCreateRestore = cur
+			c.widgetCreateMax = true
+			c.widgetMu.Unlock()
+			wc.SetBounds(maxRect)
+			done <- true
+		} else {
+			if restore.Width < 480 || restore.Height < 420 {
+				restore, _ = c.computeCreateBounds()
+			}
+			c.widgetMu.Lock()
+			c.widgetCreateMax = false
+			c.widgetMu.Unlock()
+			wc.SetBounds(restore)
+			done <- false
+		}
+	})
+	return <-done
+}
+
+// computeLightboxBounds centers a generous full-size image viewer (86% of active monitor work area).
+// Must be called on the main thread.
+func (c *Controller) computeLightboxBounds() (mygo.Rectangle, mygo.Rectangle) {
+	var ref mygo.Rectangle
+	if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() {
+		ref = wd.Bounds()
+	} else if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() {
+		ref = ww.Bounds()
+	}
+	wa := findWidgetDisplayWorkArea(ref)
+	w := minInt(1520, maxInt(880, int(float64(wa.Width)*0.86)))
+	h := minInt(1020, maxInt(600, int(float64(wa.Height)*0.86)))
+	if w > wa.Width-24 {
+		w = maxInt(640, wa.Width-24)
+	}
+	if h > wa.Height-24 {
+		h = maxInt(480, wa.Height-24)
+	}
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + (wa.Height-h)/2
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, wa
+}
+
+func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo.Window {
+	if existing := c.widgetLightboxWin.Load(); existing != nil && !existing.IsDestroyed() {
+		return existing
+	}
+	if c.quitting.Load() {
+		return nil
+	}
+	wl, err := createWindowSafe(mygo.WindowOptions{
+		Title:             "星舵图片预览",
+		X:                 bounds.X,
+		Y:                 bounds.Y,
+		Width:             bounds.Width,
+		Height:            bounds.Height,
+		MinWidth:          640,
+		MinHeight:         440,
+		Frameless:         true,
+		Transparent:       true,
+		DisableShadow:     true,
+		SkipTaskbar:       true,
+		DisableMinimize:   true,
+		DisableMaximize:   false,
+		DisableFullScreen: true,
+		AlwaysOnTop:       true,
+		Hidden:            true,
+		Page: mygo.PageOptions{
+			PreloadScript: bridgeScript,
+			DevTools:      mygo.DevToolsDisabled,
+		},
+	})
+	if err != nil {
+		log.Printf("StarHelm desktop widget lightbox window: %v", err)
+		return nil
+	}
+	wl.SetSkipTaskbar(true)
+	wl.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
+		if !isFrontendURL(e.URL) {
+			e.PreventDefault()
+		}
+	})
+	wl.Page().SetWindowOpenHandler(func(mygo.WindowOpenRequest) *mygo.WindowOptions { return nil })
+
+	wl.OnClose(func(e *mygo.CloseEvent) {
+		if c.quitting.Load() {
+			return
+		}
+		if e != nil {
+			e.PreventDefault()
+		}
+		c.CloseWidgetLightbox()
+	})
+
+	wl.OnReadyToShow(func() {
+		c.widgetMu.Lock()
+		c.widgetLightboxReady = true
+		open := c.widgetLightboxOpen
+		payload := c.widgetLightboxPayload
+		c.widgetMu.Unlock()
+		if open && payload != nil && !wl.IsDestroyed() {
+			mygo.RunOnMain(func() {
+				if wl.IsDestroyed() {
+					return
+				}
+				wl.Show()
+				wl.Focus()
+				applyWidgetNativeStyle(wl, "topmost")
+				_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-open", Payload: payload})
+			})
+		}
+	})
+
+	wl.OnClosed(func() {
+		if !c.widgetLightboxWin.CompareAndSwap(wl, nil) {
+			return
+		}
+		c.widgetLightboxTrusted.Store(false)
+		c.widgetMu.Lock()
+		c.widgetLightboxOpen = false
+		c.widgetLightboxReady = false
+		c.widgetLightboxMax = false
+		c.widgetLightboxPayload = nil
+		c.widgetMu.Unlock()
+	})
+
+	c.widgetLightboxWin.Store(wl)
+	c.widgetLightboxTrusted.Store(true)
+	if err := wl.Page().LoadURL(widgetLightboxFrontendURL); err != nil {
+		c.widgetLightboxWin.CompareAndSwap(wl, nil)
+		c.widgetLightboxTrusted.Store(false)
+		wl.Destroy()
+		log.Printf("StarHelm desktop widget lightbox load failed: %v", err)
+		return nil
+	}
+	return wl
+}
+
+// OpenWidgetLightbox opens a generous centered frameless image viewer window with zoom, rotate, pan, and gallery controls.
+func (c *Controller) OpenWidgetLightbox(payload map[string]any) {
+	if c == nil || c.quitting.Load() || payload == nil {
+		return
+	}
+	mygo.RunOnMain(func() {
+		bounds, _ := c.computeLightboxBounds()
+		c.widgetMu.Lock()
+		wasOpen := c.widgetLightboxOpen
+		ready := c.widgetLightboxReady
+		c.widgetLightboxOpen = true
+		c.widgetLightboxMax = false
+		c.widgetLightboxRestore = bounds
+		c.widgetLightboxPayload = payload
+		c.widgetMu.Unlock()
+
+		wl := c.ensureWidgetLightboxWindowMain(bounds)
+		if wl == nil || wl.IsDestroyed() {
+			return
+		}
+		if !wasOpen {
+			wl.SetBounds(bounds)
+		}
+		if ready || wasOpen {
+			wl.Show()
+			wl.Focus()
+			applyWidgetNativeStyle(wl, "topmost")
+			_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-open", Payload: payload})
+		}
+	})
+}
+
+// CloseWidgetLightbox hides the full-size image viewer window cleanly (kept pre-warmed for instant reopen).
+func (c *Controller) CloseWidgetLightbox() {
+	if c == nil {
+		return
+	}
+	c.widgetMu.Lock()
+	c.widgetLightboxOpen = false
+	c.widgetLightboxMax = false
+	c.widgetLightboxPayload = nil
+	c.widgetMu.Unlock()
+	mygo.RunOnMain(func() {
+		if wl := c.widgetLightboxWin.Load(); wl != nil && !wl.IsDestroyed() {
+			wl.Hide()
+		}
+	})
+}
+
+// ToggleWidgetLightboxMaximize toggles the image viewer between centered 86% size and full monitor work area.
+func (c *Controller) ToggleWidgetLightboxMaximize() bool {
+	if c == nil || c.quitting.Load() {
+		return false
+	}
+	ch := make(chan bool, 1)
+	mygo.RunOnMain(func() {
+		wl := c.widgetLightboxWin.Load()
+		if wl == nil || wl.IsDestroyed() {
+			ch <- false
+			return
+		}
+		c.widgetMu.Lock()
+		isMax := c.widgetLightboxMax
+		restore := c.widgetLightboxRestore
+		c.widgetMu.Unlock()
+
+		if isMax {
+			if restore.Width < 640 || restore.Height < 440 {
+				restore, _ = c.computeLightboxBounds()
+			}
+			wl.SetBounds(restore)
+			c.widgetMu.Lock()
+			c.widgetLightboxMax = false
+			c.widgetMu.Unlock()
+			ch <- false
+		} else {
+			cur := wl.Bounds()
+			wa := findWidgetDisplayWorkArea(cur)
+			c.widgetMu.Lock()
+			c.widgetLightboxRestore = cur
+			c.widgetLightboxMax = true
+			c.widgetMu.Unlock()
+			wl.SetBounds(mygo.Rectangle{X: wa.X + 8, Y: wa.Y + 8, Width: maxInt(640, wa.Width-16), Height: maxInt(480, wa.Height-16)})
+			ch <- true
+		}
+	})
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(800 * time.Millisecond):
+		return false
+	}
+}
+
 // syncDetailDockMain keeps the companion detail window neatly docked beside widgetWin when widgetWin moves or resizes,
 // while strictly preserving widgetDetailWin's own independent width!
 // Must be called on the main thread.
@@ -783,6 +1239,8 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 							c.widgetMu.Unlock()
 							dockRect, _ := computeDockedDetailBounds(mw.Bounds(), latest.DrawerWidth, "")
 							c.ensureWidgetDetailWindowMain(dockRect, latest)
+							createRect, _ := c.computeCreateBounds()
+							c.ensureWidgetCreateWindowMain(createRect)
 						})
 					})
 				})
@@ -813,6 +1271,12 @@ func (c *Controller) CloseWidget() {
 	c.widgetDetailOpen = false
 	c.widgetDetailReady = false
 	c.widgetDetailTaskID = ""
+	c.widgetCreateOpen = false
+	c.widgetCreateMax = false
+	c.widgetCreatePayload = nil
+	c.widgetLightboxOpen = false
+	c.widgetLightboxMax = false
+	c.widgetLightboxPayload = nil
 	c.widgetModalExpanded = false
 	c.widgetModalExtraW = 0
 	c.widgetModalExtraH = 0
@@ -830,6 +1294,14 @@ func (c *Controller) CloseWidget() {
 	mygo.RunOnMain(func() {
 		c.widgetTrusted.Store(false)
 		c.widgetDetailTrusted.Store(false)
+		c.widgetCreateTrusted.Store(false)
+		c.widgetLightboxTrusted.Store(false)
+		if wl := c.widgetLightboxWin.Swap(nil); wl != nil && !wl.IsDestroyed() {
+			wl.Destroy()
+		}
+		if wc := c.widgetCreateWin.Swap(nil); wc != nil && !wc.IsDestroyed() {
+			wc.Destroy()
+		}
 		if wd := c.widgetDetailWin.Swap(nil); wd != nil && !wd.IsDestroyed() {
 			wd.Destroy()
 		}

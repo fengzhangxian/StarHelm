@@ -694,7 +694,11 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 		}
 	} else {
 		jobs, _ = probe.ReadT3DingTalkHealth(cfg.T3DBPath)
-		dt = domain.SourceStatus{ID: "dingtalk_t3", Name: "钉钉→滴答同步链路"}
+		dtName := "钉钉定时同步链路"
+		if cfg.EffectiveFeatures().Dida365 {
+			dtName = "钉钉→滴答同步链路"
+		}
+		dt = domain.SourceStatus{ID: "dingtalk_t3", Name: dtName}
 		if len(jobs) > 0 {
 			totalRuns := 0
 			allOK := true

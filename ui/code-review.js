@@ -8,6 +8,19 @@
   const esc = s => (C()?.esc ? C().esc(s) : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
 
   const DIFF_INITIAL_LINES = 900;
+  const CR_SPLIT_LIMITS = {
+    list:  { key: 'starhelm_cr_list_w',  cssVar: '--cr-list-w',  min: 220, max: 520, def: 316 },
+    aside: { key: 'starhelm_cr_aside_w', cssVar: '--cr-aside-w', min: 256, max: 560, def: 336 },
+    tree:  { key: 'starhelm_cr_tree_w',  cssVar: '--cr-tree-w',  min: 180, max: 440, def: 256 },
+  };
+  function loadCrSplitWidth(kind) {
+    const spec = CR_SPLIT_LIMITS[kind];
+    try {
+      const n = Number(localStorage.getItem(spec.key));
+      if (Number.isFinite(n) && n >= spec.min && n <= spec.max) return Math.round(n);
+    } catch (_) {}
+    return spec.def;
+  }
 
   const S = {
     loaded: false,
@@ -27,6 +40,9 @@
     listCollapsed: (() => { try { return localStorage.getItem('starhelm_cr_list_collapsed') === '1'; } catch (_) { return false; } })(),
     asideCollapsed: (() => { try { return localStorage.getItem('starhelm_cr_aside_collapsed') === '1'; } catch (_) { return false; } })(),
     asideDrawerOpen: false,
+    listW: loadCrSplitWidth('list'),
+    asideW: loadCrSplitWidth('aside'),
+    treeW: loadCrSplitWidth('tree'),
     summaryEditing: {}, // id -> bool
     detailTab: 'review', // review | diff | history
     commentFormatOverride: {}, // id -> inline_and_summary | global_only
@@ -987,6 +1003,7 @@
             ${renderDiffTreeRowsHTML(visibleFiles, selStat.path, reviewedSet, findingCountByFile)}
           </div>
         </aside>
+        <div class="cr-splitter cr-splitter-tree" data-cr-split="tree" role="separator" aria-orientation="vertical" title="拖拽调整文件树宽度（双击重置）"></div>
         <div class="cr-diff-viewer">
           <div class="cr-diff-viewer-hd">
             <div class="cr-diff-viewer-path" title="${esc(selStat.path)}">
@@ -1399,6 +1416,7 @@
           </div>
           <div class="cr-detail-body${S.detailTab === 'diff' ? ' is-diff-mode' : ''}">${tabBodyHtml}</div>
         </div>
+        <div class="cr-splitter cr-splitter-aside" data-cr-split="aside" role="separator" aria-orientation="vertical" title="拖拽调整右侧决策栏宽度（双击重置）"></div>
         <div class="cr-aside-backdrop" data-cr-close-aside-drawer="1"></div>
         <aside class="cr-aside-col">
           <div class="cr-aside-sec">
@@ -1624,7 +1642,7 @@
     ].filter(Boolean).join(' ');
 
     stage.innerHTML = `
-      <div class="cr-shell">
+      <div class="cr-shell" style="--cr-list-w:${S.listW}px;--cr-aside-w:${S.asideW}px;--cr-tree-w:${S.treeW}px">
         ${triggerDrawerHtml}
         <div class="${wsClasses}">
           <div class="cr-drawer-backdrop" data-cr-close-drawer="1"></div>
@@ -1667,6 +1685,7 @@
             </div>
             <div class="cr-list-scroll">${renderListCardsHTML(list, sel)}</div>
           </aside>
+          <div class="cr-splitter cr-splitter-list" data-cr-split="list" role="separator" aria-orientation="vertical" title="拖拽调整左侧 MR 列表宽度（双击重置）"></div>
           <section class="cr-detail-col">${renderDetailHTML(sel)}</section>
         </div>
       </div>`;
@@ -2617,6 +2636,63 @@
     document.addEventListener('focusout', () => {
       if (!isPanelActive() || !S.pendingRefresh) return;
       setTimeout(() => flushPendingRefreshIfIdle(), 120);
+    });
+
+    // Interactive panel splitters (left MR queue, right decision aside, diff file tree)
+    let activeSplit = null;
+    document.addEventListener('pointerdown', e => {
+      if (!isPanelActive() || e.button !== 0) return;
+      const handle = e.target?.closest?.('[data-cr-split]');
+      if (!handle) return;
+      const kind = handle.dataset.crSplit;
+      const spec = CR_SPLIT_LIMITS[kind];
+      const shell = handle.closest('.cr-shell');
+      if (!spec || !shell) return;
+      e.preventDefault();
+      const startW = kind === 'list' ? S.listW : (kind === 'aside' ? S.asideW : S.treeW);
+      activeSplit = { kind, spec, shell, handle, startX: e.clientX, startW, curW: startW };
+      handle.classList.add('is-dragging');
+      document.body.classList.add('is-cr-resizing');
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    document.addEventListener('pointermove', e => {
+      if (!activeSplit) return;
+      const { kind, spec, shell, startX, startW } = activeSplit;
+      const dx = e.clientX - startX;
+      const raw = kind === 'aside' ? (startW - dx) : (startW + dx);
+      const maxCap = Math.min(spec.max, Math.max(spec.min, Math.round(shell.clientWidth * 0.45)));
+      const next = Math.max(spec.min, Math.min(maxCap, Math.round(raw)));
+      if (next !== activeSplit.curW) {
+        activeSplit.curW = next;
+        shell.style.setProperty(spec.cssVar, `${next}px`);
+      }
+    });
+    const finishSplitDrag = () => {
+      if (!activeSplit) return;
+      const { kind, spec, handle, curW } = activeSplit;
+      handle.classList.remove('is-dragging');
+      document.body.classList.remove('is-cr-resizing');
+      if (kind === 'list') S.listW = curW;
+      else if (kind === 'aside') S.asideW = curW;
+      else if (kind === 'tree') S.treeW = curW;
+      try { localStorage.setItem(spec.key, String(curW)); } catch (_) {}
+      activeSplit = null;
+    };
+    document.addEventListener('pointerup', finishSplitDrag);
+    document.addEventListener('pointercancel', finishSplitDrag);
+    document.addEventListener('dblclick', e => {
+      if (!isPanelActive()) return;
+      const handle = e.target?.closest?.('[data-cr-split]');
+      if (!handle) return;
+      const kind = handle.dataset.crSplit;
+      const spec = CR_SPLIT_LIMITS[kind];
+      const shell = handle.closest('.cr-shell');
+      if (!spec || !shell) return;
+      if (kind === 'list') S.listW = spec.def;
+      else if (kind === 'aside') S.asideW = spec.def;
+      else if (kind === 'tree') S.treeW = spec.def;
+      shell.style.setProperty(spec.cssVar, `${spec.def}px`);
+      try { localStorage.setItem(spec.key, String(spec.def)); } catch (_) {}
     });
 
     document.addEventListener('keydown', e => {

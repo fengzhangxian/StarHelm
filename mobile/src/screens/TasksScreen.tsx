@@ -77,6 +77,12 @@ interface TasksScreenProps {
   refreshing: boolean;
   syncingSources: boolean;
   onOpenHostSwitcher: () => void;
+  navSignal?: {
+    seq: number;
+    mode?: 'calendar' | 'list';
+    date?: string;
+    scope?: TimeScope;
+  };
   onOpenQuickCreate: (presetDue?: string) => void;
   onRefresh: () => void;
   onSyncSources: () => void;
@@ -418,6 +424,7 @@ export function TasksScreen({
   refreshing,
   syncingSources,
   onOpenHostSwitcher,
+  navSignal,
   onOpenQuickCreate,
   onRefresh,
   onSyncSources,
@@ -455,6 +462,21 @@ export function TasksScreen({
   const stationRectsRef = useRef<Record<string, DropRect>>({});
   const hoverStationRef = useRef<string | null>(null);
   const railAnim = useRef(new Animated.Value(0)).current;
+
+  // Handle deep-link navigation from Android Home Screen Widgets (e.g. Calendar / Today / Date)
+  useEffect(() => {
+    if (!navSignal || navSignal.seq === 0) return;
+    if (navSignal.mode) setViewMode(navSignal.mode);
+    if (navSignal.scope) setTimeScope(navSignal.scope);
+    if (navSignal.date) {
+      const m = navSignal.date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (m) {
+        setCalYear(Number(m[1]));
+        setCalMonth(Number(m[2]) - 1);
+        setCalSelectedYmd(navSignal.date);
+      }
+    }
+  }, [navSignal?.seq]);
 
   const online = conn.state === 'connected';
   // Never leave a stale swipedTaskId eating taps after filter/search/mode/connection changes
@@ -522,6 +544,52 @@ export function TasksScreen({
     return c;
   }, [tasks, timeScope, viewMode, calYear, calMonth]);
 
+  const timeCounts = useMemo(() => {
+    const now = new Date();
+    const out: Record<TimeScope, number> = { today: 0, tomorrow: 0, week: 0, all: 0 };
+    for (const t of tasks) {
+      if (!matchesStatusMobile(t, filter)) continue;
+      out.all++;
+      if (matchesTimeScopeMobile(t, 'today', now)) out.today++;
+      if (matchesTimeScopeMobile(t, 'tomorrow', now)) out.tomorrow++;
+      if (matchesTimeScopeMobile(t, 'week', now)) out.week++;
+    }
+    return out;
+  }, [tasks, filter]);
+
+  // Horizontal swipe gesture on the Monthly Calendar card to smoothly jump prev/next month
+  const calSwipeResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_evt, gs) =>
+          Math.abs(gs.dx) > 22 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4,
+        onPanResponderRelease: (_evt, gs) => {
+          if (Math.abs(gs.dx) < 42) return;
+          Haptics.selectionAsync().catch(() => {});
+          if (gs.dx < 0) {
+            // Swipe left -> next month
+            setCalMonth(m => {
+              if (m === 11) {
+                setCalYear(y => y + 1);
+                return 0;
+              }
+              return m + 1;
+            });
+          } else {
+            // Swipe right -> prev month
+            setCalMonth(m => {
+              if (m === 0) {
+                setCalYear(y => y - 1);
+                return 11;
+              }
+              return m - 1;
+            });
+          }
+        },
+      }),
+    [],
+  );
+
   const calendarByDate = useMemo(() => {
     const now = new Date();
     const map = new Map<string, MobileTaskSummary[]>();
@@ -535,6 +603,23 @@ export function TasksScreen({
     }
     return map;
   }, [tasks, filter]);
+
+  // Keep calSelectedYmd synced inside the displayed month whenever user swipes or jumps months
+  // so the Agenda below NEVER contradicts the month-scoped status counts!
+  useEffect(() => {
+    const ymPrefix = `${calYear}-${String(calMonth + 1).padStart(2, '0')}-`;
+    if (calSelectedYmd.startsWith(ymPrefix)) return;
+    const todayStr = formatLocalYMD(new Date());
+    if (todayStr.startsWith(ymPrefix)) {
+      setCalSelectedYmd(todayStr);
+      return;
+    }
+    // Pick the first day in this month that has tasks, otherwise the 1st of the month
+    const sortedMonthDates = Array.from(calendarByDate.keys())
+      .filter(k => k.startsWith(ymPrefix))
+      .sort();
+    setCalSelectedYmd(sortedMonthDates[0] || `${ymPrefix}01`);
+  }, [calYear, calMonth, calSelectedYmd, calendarByDate]);
 
   const calendarCells = useMemo(() => {
     const first = new Date(calYear, calMonth, 1);
@@ -982,6 +1067,16 @@ export function TasksScreen({
                   <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12, fontWeight: active ? '700' : '500' }}>
                     {lbl}
                   </Text>
+                  <Text
+                    style={{
+                      color: active ? theme.accent : theme.text3,
+                      fontSize: 11,
+                      fontWeight: '600',
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {timeCounts[k]}
+                  </Text>
                 </Pressable>
               );
             })}
@@ -1160,6 +1255,7 @@ export function TasksScreen({
             </GlassSurface>
           )}
           <GlassSurface theme={theme} radius={RADIUS.md} style={styles.calCard}>
+            <View {...calSwipeResponder.panHandlers}>
             <View style={styles.calWeekRow}>
               {WEEKDAYS_CN.map(w => (
                 <Text key={w} style={[styles.calWeekTxt, { color: theme.text3 }]}>
@@ -1174,6 +1270,7 @@ export function TasksScreen({
                 const isSel = cell.ymd === calSelectedYmd;
                 const dayTasks = calendarByDate.get(cell.ymd) || [];
                 const topDots = dayTasks.slice(0, 3);
+                const extraCount = dayTasks.length > 3 ? dayTasks.length - 3 : 0;
                 return (
                   <Pressable
                     key={cell.ymd}
@@ -1186,17 +1283,22 @@ export function TasksScreen({
                       setCalSelectedYmd(cell.ymd);
                     }}
                   >
-                    <View style={[styles.calNumBadge, isToday && { backgroundColor: theme.accent }]}>
-                      <Text
-                        style={{
-                          color: isToday ? '#fff' : cell.inMonth ? theme.text1 : theme.text3,
-                          opacity: cell.inMonth || isToday ? 1 : 0.38,
-                          fontSize: 12,
-                          fontWeight: isToday || isSel ? '700' : '500',
-                        }}
-                      >
-                        {cell.day}
-                      </Text>
+                    <View style={styles.calCellTop}>
+                      <View style={[styles.calNumBadge, isToday && { backgroundColor: theme.accent }]}>
+                        <Text
+                          style={{
+                            color: isToday ? '#fff' : cell.inMonth ? theme.text1 : theme.text3,
+                            opacity: cell.inMonth || isToday ? 1 : 0.38,
+                            fontSize: 12,
+                            fontWeight: isToday || isSel ? '700' : '500',
+                          }}
+                        >
+                          {cell.day}
+                        </Text>
+                      </View>
+                      {extraCount > 0 ? (
+                        <Text style={[styles.calMoreTxt, { color: theme.accent }]}>+{extraCount}</Text>
+                      ) : null}
                     </View>
                     <View style={styles.calDotsRow}>
                       {topDots.map(dt => (
@@ -1219,6 +1321,7 @@ export function TasksScreen({
                   </Pressable>
                 );
               })}
+            </View>
             </View>
           </GlassSurface>
           <View style={styles.calAgendaBar}>
@@ -2304,8 +2407,11 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   timePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    height: 30,
     paddingHorizontal: 10,
-    paddingVertical: 5,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -2412,11 +2518,22 @@ const styles = StyleSheet.create({
   },
   calCell: {
     width: '14.285%',
-    height: 40,
+    height: 44,
     borderRadius: RADIUS.sm,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
+  },
+  calCellTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  calMoreTxt: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   calNumBadge: {
     width: 22,

@@ -1,14 +1,167 @@
-// Expo Config Plugin: injects StarHelm's native Android Home Screen Widget (TickTick-aligned dark frosted checklist)
-// with borderless translucent surface, crisp vector icons, API 31+ RemoteCollectionItems (Samsung freeze-proof)
-// + RemoteViewsService fallback, priority-colored square checkboxes, thread-safe offline completion queue,
-// Android 14/15/16 compliant click handling, view switcher (Today / Review / All), and deep-link quick-add.
+// Expo Config Plugin: injects StarHelm's complete TickTick-aligned Android Home Screen Widget suite:
+//   1. 星舵待办清单 (4x3, resizable) — Time Scope switcher (今天/明天/最近7天/所有) + Status Filter strip + checkboxes + quick-add
+//   2. 星舵月历视图 (4x4, resizable) — Interactive 7x6 monthly calendar grid + prev/today/next month + tap any day + day agenda + date quick-add
+//   3. 星舵今日速览 (4x2, resizable) — Split date/stats block + top 3 interactive checklist items
+//   4. 星舵快速添加 (4x1, resizable) — Frosted dark capsule bar for 1-tap quick-add, Today count, and Calendar jump
+// Every widget ships with a dark-frosted API 31+ `android:previewLayout` so Samsung One UI / Android Widget Picker
+// displays a real commercial-grade preview instead of a blank grid.
 const fs = require('node:fs');
 const path = require('node:path');
+const {
+  WIDGET_CONFIG_ACTIVITY_KT,
+  WIDGET_QUICKADD_ACTIVITY_KT,
+  WIDGET_CALENDAR_POPUP_ACTIVITY_KT,
+  WIDGET_VIEW_PICKER_ACTIVITY_KT,
+} = require('./starhelmWidgetActivities');
+const {
+  WIDGET_MARKDOWN_RENDERER_KT,
+  WIDGET_IMAGE_VIEWER_ACTIVITY_KT,
+  WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT,
+} = require('./starhelmWidgetMediaAndDetail');
+const {
+  WIDGET_SYNC_WORKER_KT,
+} = require('./starhelmWidgetSyncWorker');
+
+// ---------------------------------------------------------------------------
+// Shared Drawables (Theme-Aware Frosted Glass + Crisp Vector Icons)
+// ---------------------------------------------------------------------------
 
 const WIDGET_BG_XML = `<?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#DF242529" />
+    <solid android:color="#E21C2029" />
     <corners android:radius="22dp" />
+</shape>
+`;
+
+const WIDGET_BG_DARK_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FF1C2029" />
+    <corners android:radius="22dp" />
+</shape>
+`;
+
+const WIDGET_BG_AMOLED_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FF080A0E" />
+    <corners android:radius="22dp" />
+</shape>
+`;
+
+const WIDGET_BG_LIGHT_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FFF6F8FC" />
+    <corners android:radius="22dp" />
+</shape>
+`;
+
+const WIDGET_CAPSULE_BG_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#E21C2029" />
+    <corners android:radius="26dp" />
+</shape>
+`;
+
+const WIDGET_CAPSULE_DARK_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FF1C2029" />
+    <corners android:radius="26dp" />
+</shape>
+`;
+
+const WIDGET_CAPSULE_AMOLED_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FF080A0E" />
+    <corners android:radius="26dp" />
+</shape>
+`;
+
+const WIDGET_CAPSULE_LIGHT_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#FFF6F8FC" />
+    <corners android:radius="26dp" />
+</shape>
+`;
+
+const WIDGET_PILL_BG_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#18FFFFFF" />
+    <corners android:radius="14dp" />
+</shape>
+`;
+
+const WIDGET_PILL_LIGHT_BG_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#14161B26" />
+    <corners android:radius="14dp" />
+</shape>
+`;
+
+const WIDGET_PILL_ACTIVE_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#334C8DFF" />
+    <corners android:radius="14dp" />
+</shape>
+`;
+
+const WIDGET_TODAY_CIRCLE_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="#4C8DFF" />
+</shape>
+`;
+
+const WIDGET_CAL_CELL_SELECTED_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#244C8DFF" />
+    <stroke android:width="1dp" android:color="#994C8DFF" />
+    <corners android:radius="8dp" />
+</shape>
+`;
+
+const WIDGET_CAL_CELL_NORMAL_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#08FFFFFF" />
+    <corners android:radius="8dp" />
+</shape>
+`;
+
+const WIDGET_CAL_CELL_LIGHT_NORMAL_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#0A161B26" />
+    <corners android:radius="8dp" />
+</shape>
+`;
+
+const WIDGET_TAG_P5_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#3DE5534B" />
+    <corners android:radius="3.5dp" />
+</shape>
+`;
+
+const WIDGET_TAG_P3_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#38E3A018" />
+    <corners android:radius="3.5dp" />
+</shape>
+`;
+
+const WIDGET_TAG_P1_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#384C8DFF" />
+    <corners android:radius="3.5dp" />
+</shape>
+`;
+
+const WIDGET_ACCENT_CIRCLE_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="#4C8DFF" />
+</shape>
+`;
+
+const WIDGET_OVERDUE_BADGE_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#2EE5534B" />
+    <corners android:radius="8dp" />
 </shape>
 `;
 
@@ -17,63 +170,151 @@ const makeCheckboxDrawable = (strokeColor, fillColor = '#00000000') => `<?xml ve
     <solid android:color="${fillColor}" />
     <corners android:radius="4.5dp" />
     <stroke android:width="1.7dp" android:color="${strokeColor}" />
-    <size android:width="18dp" android:height="18dp" />
+    <size android:width="17dp" android:height="17dp" />
 </shape>
 `;
 
-const ICON_CHEVRON_XML = `<?xml version="1.0" encoding="utf-8"?>
+const makeChevronIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="16dp"
-    android:height="16dp"
+    android:width="15dp"
+    android:height="15dp"
     android:viewportWidth="16"
     android:viewportHeight="16">
     <path
         android:fillColor="#00000000"
         android:pathData="M4,6.2 L8,10.2 L12,6.2"
-        android:strokeColor="#B4BAC7"
+        android:strokeColor="${strokeColor}"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="1.7" />
+        android:strokeWidth="1.8" />
 </vector>
 `;
 
-const ICON_ADD_XML = `<?xml version="1.0" encoding="utf-8"?>
+const makePrevIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="22dp"
-    android:height="22dp"
+    android:width="16dp"
+    android:height="16dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
         android:fillColor="#00000000"
-        android:pathData="M12,4.5 L12,19.5 M4.5,12 L19.5,12"
-        android:strokeColor="#ECEFF5"
+        android:pathData="M15,18 L9,12 L15,6"
+        android:strokeColor="${strokeColor}"
         android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.1" />
+</vector>
+`;
+
+const makeNextIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M9,18 L15,12 L9,6"
+        android:strokeColor="${strokeColor}"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.1" />
+</vector>
+`;
+
+const makeAddIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp"
+    android:height="20dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,5 L12,19 M5,12 L19,12"
+        android:strokeColor="${strokeColor}"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.2" />
+</vector>
+`;
+
+const makeCalendarIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="18dp"
+    android:height="18dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M5,4 L19,4 C20.1,4 21,4.9 21,6 L21,19 C21,20.1 20.1,21 19,21 L5,21 C3.9,21 3,20.1 3,19 L3,6 C3,4.9 3.9,4 5,4 Z M16,2 L16,6 M8,2 L8,6 M3,10 L21,10"
+        android:strokeColor="${strokeColor}"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
         android:strokeWidth="1.9" />
 </vector>
 `;
 
-const ICON_MORE_XML = `<?xml version="1.0" encoding="utf-8"?>
+const makeSettingsIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="22dp"
-    android:height="22dp"
+    android:width="18dp"
+    android:height="18dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
-        android:fillColor="#D4D9E3"
-        android:pathData="M12,5 m-1.7,0 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0" />
+        android:fillColor="#00000000"
+        android:pathData="M12,15 A3,3 0 1,0 12,9 A3,3 0 1,0 12,15 Z"
+        android:strokeColor="${strokeColor}"
+        android:strokeWidth="1.9" />
     <path
-        android:fillColor="#D4D9E3"
-        android:pathData="M12,12 m-1.7,0 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0" />
-    <path
-        android:fillColor="#D4D9E3"
-        android:pathData="M12,19 m-1.7,0 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0" />
+        android:fillColor="#00000000"
+        android:pathData="M19.4,15a1.65,1.65 0,0 0,0.33 1.82l0.06,0.06a2,2 0,1 1,-2.83 2.83l-0.06,-0.06a1.65,1.65 0,0 0,-1.82 -0.33 1.65,1.65 0,0 0,-1 1.51V21a2,2 0,1 1,-4 0v-0.09A1.65,1.65 0,0 0,9 19.4a1.65,1.65 0,0 0,-1.82 0.33l-0.06,0.06a2,2 0,1 1,-2.83 -2.83l0.06,-0.06a1.65,1.65 0,0 0,0.33 -1.82 1.65,1.65 0,0 0,-1.51 -1H3a2,2 0,1 1,0 -4h0.09A1.65,1.65 0,0 0,4.6 9a1.65,1.65 0,0 0,-0.33 -1.82l-0.06,-0.06a2,2 0,1 1,2.83 -2.83l0.06,0.06a1.65,1.65 0,0 0,1.82 0.33H9a1.65,1.65 0,0 0,1 -1.51V3a2,2 0,1 1,4 0v0.09a1.65,1.65 0,0 0,1 1.51 1.65,1.65 0,0 0,1.82 -0.33l0.06,-0.06a2,2 0,1 1,2.83 2.83l-0.06,0.06a1.65,1.65 0,0 0,-0.33 1.82V9a1.65,1.65 0,0 0,1.51 1H21a2,2 0,1 1,0 4h-0.09a1.65,1.65 0,0 0,-1.51 1z"
+        android:strokeColor="${strokeColor}"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.75" />
 </vector>
 `;
 
-const WIDGET_INFO_XML = `<?xml version="1.0" encoding="utf-8"?>
+const ICON_CHEVRON_XML = makeChevronIcon('#A8B3C7');
+const ICON_CHEVRON_LIGHT_XML = makeChevronIcon('#475569');
+const ICON_PREV_XML = makePrevIcon('#E2E8F0');
+const ICON_PREV_LIGHT_XML = makePrevIcon('#1F2937');
+const ICON_NEXT_XML = makeNextIcon('#E2E8F0');
+const ICON_NEXT_LIGHT_XML = makeNextIcon('#1F2937');
+const ICON_ADD_XML = makeAddIcon('#E2E8F0');
+const ICON_ADD_LIGHT_XML = makeAddIcon('#1F2937');
+const ICON_CALENDAR_XML = makeCalendarIcon('#E2E8F0');
+const ICON_CALENDAR_LIGHT_XML = makeCalendarIcon('#1F2937');
+const ICON_SETTINGS_XML = makeSettingsIcon('#E2E8F0');
+const ICON_SETTINGS_LIGHT_XML = makeSettingsIcon('#1F2937');
+
+const ICON_MORE_XML = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp"
+    android:height="20dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M12,5 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M12,12 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M12,19 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
+</vector>
+`;
+
+// ---------------------------------------------------------------------------
+// AppWidget Provider Metadata XMLs (ALL with previewLayout + reconfigurable Settings!)
+// ---------------------------------------------------------------------------
+
+const WIDGET_LIST_INFO_XML = `<?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="dev.starhelm.mobile.widget.StarHelmWidgetConfigActivity"
     android:description="@string/widget_starhelm_description"
     android:initialLayout="@layout/widget_starhelm"
+    android:previewLayout="@layout/widget_starhelm_preview"
     android:minWidth="250dp"
     android:minHeight="180dp"
     android:minResizeWidth="180dp"
@@ -82,110 +323,364 @@ const WIDGET_INFO_XML = `<?xml version="1.0" encoding="utf-8"?>
     android:targetCellHeight="3"
     android:resizeMode="horizontal|vertical"
     android:updatePeriodMillis="1800000"
-    android:widgetCategory="home_screen" />
+    android:widgetCategory="home_screen"
+    android:widgetFeatures="reconfigurable" />
 `;
 
+const WIDGET_CALENDAR_INFO_XML = `<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="dev.starhelm.mobile.widget.StarHelmWidgetConfigActivity"
+    android:description="@string/widget_calendar_description"
+    android:initialLayout="@layout/widget_starhelm_calendar"
+    android:previewLayout="@layout/widget_calendar_preview"
+    android:minWidth="250dp"
+    android:minHeight="250dp"
+    android:minResizeWidth="220dp"
+    android:minResizeHeight="200dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="4"
+    android:resizeMode="horizontal|vertical"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen"
+    android:widgetFeatures="reconfigurable" />
+`;
+
+const WIDGET_COMPACT_INFO_XML = `<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="dev.starhelm.mobile.widget.StarHelmWidgetConfigActivity"
+    android:description="@string/widget_compact_description"
+    android:initialLayout="@layout/widget_starhelm_compact"
+    android:previewLayout="@layout/widget_compact_preview"
+    android:minWidth="280dp"
+    android:minHeight="110dp"
+    android:minResizeWidth="220dp"
+    android:minResizeHeight="100dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="2"
+    android:resizeMode="horizontal|vertical"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen"
+    android:widgetFeatures="reconfigurable" />
+`;
+
+const WIDGET_QUICKADD_INFO_XML = `<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="dev.starhelm.mobile.widget.StarHelmWidgetConfigActivity"
+    android:description="@string/widget_quickadd_description"
+    android:initialLayout="@layout/widget_starhelm_quickadd"
+    android:previewLayout="@layout/widget_quickadd_preview"
+    android:minWidth="250dp"
+    android:minHeight="48dp"
+    android:minResizeWidth="180dp"
+    android:minResizeHeight="44dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="1"
+    android:resizeMode="horizontal"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen"
+    android:widgetFeatures="reconfigurable" />
+`;
+
+// ---------------------------------------------------------------------------
+// Widget 1: 星舵待办清单 (4x3) Layout + Item + Picker Preview
+// ---------------------------------------------------------------------------
+
 const WIDGET_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/widget_bg_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription=""
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_bg_dark" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="14dp"
+        android:paddingEnd="11dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="6dp">
+
+        <!-- Header: Time Scope Switcher + Calendar / Add / Settings -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="34dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:id="@+id/widget_view_switcher"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingEnd="8dp">
+
+                <TextView
+                    android:id="@+id/widget_view_title"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:singleLine="true"
+                    android:text="今天 · 0"
+                    android:textColor="#F5F7FA"
+                    android:textSize="17.5sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:id="@+id/widget_view_chevron"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:layout_marginStart="5dp"
+                    android:contentDescription="切换时间范围"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_widget_chevron" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/widget_header_spacer"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:text="" />
+
+            <ImageView
+                android:id="@+id/widget_btn_calendar"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:contentDescription="打开悬浮月历"
+                android:padding="7dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_calendar" />
+
+            <ImageView
+                android:id="@+id/widget_btn_add"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:contentDescription="快速添加待办"
+                android:padding="6dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_add" />
+
+            <ImageView
+                android:id="@+id/widget_btn_settings"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:contentDescription="小组件设置"
+                android:padding="6dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_settings" />
+        </LinearLayout>
+
+        <!-- Orthogonal Status Filter Strip (Full-Width Balanced Pills, Scaled to Font Setting!) -->
+        <LinearLayout
+            android:id="@+id/widget_status_strip"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="7dp"
+            android:layout_marginBottom="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/widget_st_all"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:minHeight="34dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/widget_pill_active"
+                android:gravity="center"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:paddingTop="5dp"
+                android:paddingBottom="5dp"
+                android:singleLine="true"
+                android:text="全部"
+                android:textColor="#7BB4FF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/widget_st_inbox"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:minHeight="34dp"
+                android:layout_weight="1.32"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/widget_pill_bg"
+                android:gravity="center"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:paddingTop="5dp"
+                android:paddingBottom="5dp"
+                android:singleLine="true"
+                android:text="待派发"
+                android:textColor="#C2CAD8"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/widget_st_running"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:minHeight="34dp"
+                android:layout_weight="1.32"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/widget_pill_bg"
+                android:gravity="center"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:paddingTop="5dp"
+                android:paddingBottom="5dp"
+                android:singleLine="true"
+                android:text="执行中"
+                android:textColor="#C2CAD8"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/widget_st_review"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:minHeight="34dp"
+                android:layout_weight="1.32"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/widget_pill_bg"
+                android:gravity="center"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:paddingTop="5dp"
+                android:paddingBottom="5dp"
+                android:singleLine="true"
+                android:text="待验收"
+                android:textColor="#C2CAD8"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/widget_st_other"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:minHeight="34dp"
+                android:layout_weight="1"
+                android:background="@drawable/widget_pill_bg"
+                android:gravity="center"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:paddingTop="5dp"
+                android:paddingBottom="5dp"
+                android:singleLine="true"
+                android:text="其他"
+                android:textColor="#C2CAD8"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <ListView
+            android:id="@+id/widget_list"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:divider="@null"
+            android:dividerHeight="0dp"
+            android:fadingEdgeLength="22dp"
+            android:listSelector="@android:color/transparent"
+            android:requiresFadingEdge="vertical"
+            android:scrollbars="none" />
+
+        <TextView
+            android:id="@+id/widget_empty"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:padding="12dp"
+            android:text="暂无待办 · 点右上角 + 快速添加"
+            android:textColor="#8E95A4"
+            android:textSize="13sp"
+            android:visibility="gone" />
+    </LinearLayout>
+</FrameLayout>
+`;
+
+const WIDGET_LIST_PREVIEW_XML = `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/widget_starhelm_bg"
     android:orientation="vertical"
-    android:paddingStart="15dp"
-    android:paddingEnd="12dp"
+    android:paddingStart="12dp"
+    android:paddingEnd="10dp"
     android:paddingTop="10dp"
-    android:paddingBottom="6dp">
+    android:paddingBottom="8dp">
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="38dp"
+        android:layout_height="28dp"
         android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingBottom="4dp">
-
-        <LinearLayout
-            android:id="@+id/widget_view_switcher"
-            android:layout_width="wrap_content"
-            android:layout_height="match_parent"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingStart="0dp"
-            android:paddingEnd="10dp">
-
-            <TextView
-                android:id="@+id/widget_view_title"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:singleLine="true"
-                android:text="今天"
-                android:textColor="#F5F7FA"
-                android:textSize="19.5sp"
-                android:textStyle="bold" />
-
-            <ImageView
-                android:id="@+id/widget_view_chevron"
-                android:layout_width="16dp"
-                android:layout_height="16dp"
-                android:layout_marginStart="6dp"
-                android:contentDescription="切换视图"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_widget_chevron" />
-        </LinearLayout>
-
+        android:orientation="horizontal">
         <TextView
-            android:id="@+id/widget_header_spacer"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1"
-            android:text="" />
-
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:singleLine="true"
+            android:text="今天 · 5"
+            android:textColor="#F5F7FA"
+            android:textSize="15.5sp"
+            android:textStyle="bold" />
         <ImageView
-            android:id="@+id/widget_btn_add"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
-            android:layout_marginEnd="2dp"
-            android:contentDescription="快速添加待办"
-            android:padding="7dp"
-            android:scaleType="centerInside"
-            android:src="@drawable/ic_widget_add" />
-
-        <ImageView
-            android:id="@+id/widget_btn_refresh"
-            android:layout_width="28dp"
-            android:layout_height="36dp"
-            android:contentDescription="打开任务列表"
-            android:paddingStart="4dp"
-            android:paddingEnd="0dp"
-            android:paddingTop="7dp"
-            android:paddingBottom="7dp"
-            android:scaleType="centerInside"
-            android:src="@drawable/ic_widget_more" />
+            android:layout_width="13dp"
+            android:layout_height="13dp"
+            android:layout_marginStart="4dp"
+            android:src="@drawable/ic_widget_chevron" />
+        <TextView android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" android:text="" />
+        <ImageView android:layout_width="16dp" android:layout_height="16dp" android:layout_marginEnd="9dp" android:src="@drawable/ic_widget_calendar" />
+        <ImageView android:layout_width="17dp" android:layout_height="17dp" android:src="@drawable/ic_widget_add" />
     </LinearLayout>
 
-    <ListView
-        android:id="@+id/widget_list"
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:divider="@null"
-        android:dividerHeight="0dp"
-        android:fadingEdgeLength="24dp"
-        android:listSelector="@android:color/transparent"
-        android:requiresFadingEdge="vertical"
-        android:scrollbars="none" />
+        android:layout_height="wrap_content"
+        android:layout_marginTop="5dp"
+        android:layout_marginBottom="6dp"
+        android:orientation="horizontal">
+        <TextView android:layout_width="0dp" android:layout_height="22dp" android:layout_weight="1" android:layout_marginEnd="4dp" android:background="@drawable/widget_pill_active" android:gravity="center" android:singleLine="true" android:text="全部" android:textColor="#7BB4FF" android:textSize="10.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="22dp" android:layout_weight="1.3" android:layout_marginEnd="4dp" android:background="@drawable/widget_pill_bg" android:gravity="center" android:singleLine="true" android:text="待派发" android:textColor="#C2CAD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="22dp" android:layout_weight="1.3" android:layout_marginEnd="4dp" android:background="@drawable/widget_pill_bg" android:gravity="center" android:singleLine="true" android:text="执行中" android:textColor="#C2CAD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="22dp" android:layout_weight="1.3" android:background="@drawable/widget_pill_bg" android:gravity="center" android:singleLine="true" android:text="待验收" android:textColor="#C2CAD8" android:textSize="10.5sp" />
+    </LinearLayout>
 
-    <TextView
-        android:id="@+id/widget_empty"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:gravity="center"
-        android:padding="12dp"
-        android:text="暂无待办 · 点右上角 + 快速添加"
-        android:textColor="#8E95A4"
-        android:textSize="13.5sp"
-        android:visibility="gone" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="31dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="15dp" android:layout_height="15dp" android:layout_marginEnd="8dp" android:src="@drawable/widget_cb_p5" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="紧急排查截图中的异常" android:textColor="#F2F4F8" android:textSize="12.5sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="6dp" android:singleLine="true" android:text="今天" android:textColor="#4C8DFF" android:textSize="11sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="31dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="15dp" android:layout_height="15dp" android:layout_marginEnd="8dp" android:src="@drawable/widget_cb_p3" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="撰写本周工作周报" android:textColor="#F2F4F8" android:textSize="12.5sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="6dp" android:singleLine="true" android:text="18:00" android:textColor="#8C92A0" android:textSize="11sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="31dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="15dp" android:layout_height="15dp" android:layout_marginEnd="8dp" android:src="@drawable/widget_cb_p1" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="推进监控群告警配置" android:textColor="#F2F4F8" android:textSize="12.5sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="6dp" android:singleLine="true" android:text="明天" android:textColor="#8C92A0" android:textSize="11sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="31dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="15dp" android:layout_height="15dp" android:layout_marginEnd="8dp" android:src="@drawable/widget_cb_p1" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="评审 1.4 接口压测报告" android:textColor="#F2F4F8" android:textSize="12.5sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="6dp" android:singleLine="true" android:text="12-19" android:textColor="#8C92A0" android:textSize="11sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="31dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="15dp" android:layout_height="15dp" android:layout_marginEnd="8dp" android:src="@drawable/widget_cb_p0" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="整理云侧技术债清单" android:textColor="#F2F4F8" android:textSize="12.5sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="6dp" android:singleLine="true" android:text="12-20" android:textColor="#8C92A0" android:textSize="11sp" />
+    </LinearLayout>
 </LinearLayout>
 `;
 
@@ -193,21 +688,24 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_item_root"
     android:layout_width="match_parent"
-    android:layout_height="36dp"
+    android:layout_height="wrap_content"
+    android:minHeight="46dp"
     android:gravity="center_vertical"
     android:orientation="horizontal"
     android:paddingStart="0dp"
-    android:paddingEnd="2dp">
+    android:paddingEnd="2dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="8dp">
 
     <ImageView
         android:id="@+id/widget_item_cb"
-        android:layout_width="32dp"
-        android:layout_height="36dp"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
         android:contentDescription="完成待办"
         android:paddingStart="0dp"
         android:paddingEnd="14dp"
-        android:paddingTop="9dp"
-        android:paddingBottom="9dp"
+        android:paddingTop="7dp"
+        android:paddingBottom="7dp"
         android:scaleType="centerInside"
         android:src="@drawable/widget_cb_p0" />
 
@@ -215,12 +713,12 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
         android:id="@+id/widget_item_title"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginEnd="10dp"
+        android:layout_marginEnd="8dp"
         android:layout_weight="1"
         android:ellipsize="end"
         android:maxLines="1"
         android:textColor="#F2F4F8"
-        android:textSize="15.5sp" />
+        android:textSize="16sp" />
 
     <TextView
         android:id="@+id/widget_item_due"
@@ -228,25 +726,847 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
         android:layout_height="wrap_content"
         android:singleLine="true"
         android:textColor="#8C92A0"
-        android:textSize="12.5sp" />
+        android:textSize="13.5sp" />
 </LinearLayout>
 `;
 
+// ---------------------------------------------------------------------------
+// Widget 2: 星舵月历视图 (4x4) — Full TickTick-Aligned Monthly Calendar Widget!
+// ---------------------------------------------------------------------------
+
+function buildCalendarGridRowsXml() {
+  const rows = [];
+  for (let r = 0; r < 6; r++) {
+    const cells = [];
+    for (let c = 0; c < 7; c++) {
+      const idx = r * 7 + c;
+      cells.push(`
+        <LinearLayout
+            android:id="@+id/cal_cell_${idx}"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:minHeight="46dp"
+            android:layout_weight="1"
+            android:layout_margin="1.5dp"
+            android:background="@drawable/widget_cal_cell_normal"
+            android:gravity="center_horizontal|top"
+            android:orientation="vertical"
+            android:paddingTop="3dp"
+            android:paddingBottom="3dp"
+            android:paddingStart="1dp"
+            android:paddingEnd="1dp">
+
+            <TextView
+                android:id="@+id/cal_day_${idx}"
+                android:layout_width="27dp"
+                android:layout_height="27dp"
+                android:gravity="center"
+                android:singleLine="true"
+                android:text=""
+                android:textColor="#ECEFF5"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/cal_tag_${idx}"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="16dp"
+                android:layout_marginTop="1dp"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:paddingStart="2dp"
+                android:paddingEnd="2dp"
+                android:singleLine="true"
+                android:text=""
+                android:textColor="#F4F6FA"
+                android:textSize="11sp"
+                android:visibility="invisible" />
+        </LinearLayout>`);
+    }
+    rows.push(`
+    <LinearLayout
+        android:id="@+id/cal_row_${r}"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">${cells.join('')}
+    </LinearLayout>`);
+  }
+  return rows.join('\n');
+}
+
+const WIDGET_CALENDAR_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/cal_widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/widget_bg_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription=""
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_bg_dark" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="8dp">
+
+        <!-- Calendar Header: Month Title + < 今 > + Quick Add + Settings -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="32dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/cal_month_title"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center_vertical"
+                android:paddingEnd="6dp"
+                android:singleLine="true"
+                android:text="2026年12月"
+                android:textColor="#F5F7FA"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" android:text="" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/widget_pill_bg"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="2dp"
+                android:paddingEnd="2dp">
+
+                <ImageView
+                    android:id="@+id/cal_btn_prev"
+                    android:layout_width="24dp"
+                    android:layout_height="24dp"
+                    android:contentDescription="上个月"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_widget_prev" />
+
+                <TextView
+                    android:id="@+id/cal_btn_today"
+                    android:layout_width="wrap_content"
+                    android:layout_height="24dp"
+                    android:gravity="center"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:text="今"
+                    android:textColor="#7BB4FF"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:id="@+id/cal_btn_next"
+                    android:layout_width="24dp"
+                    android:layout_height="24dp"
+                    android:contentDescription="下个月"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_widget_next" />
+            </LinearLayout>
+
+            <ImageView
+                android:id="@+id/cal_btn_add"
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/widget_pill_active"
+                android:contentDescription="添加到选中日期"
+                android:padding="5dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_add" />
+
+            <ImageView
+                android:id="@+id/cal_btn_settings"
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:contentDescription="小组件设置"
+                android:padding="4dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_settings" />
+        </LinearLayout>
+
+        <!-- Mon - Sun Weekday Strip (Unified Secondary Typography Tier) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="22dp"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView android:id="@+id/cal_wk_0" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="一" android:textColor="#9AA4B7" android:textSize="12.5sp" />
+            <TextView android:id="@+id/cal_wk_1" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="二" android:textColor="#9AA4B7" android:textSize="12.5sp" />
+            <TextView android:id="@+id/cal_wk_2" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="三" android:textColor="#9AA4B7" android:textSize="12.5sp" />
+            <TextView android:id="@+id/cal_wk_3" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="四" android:textColor="#9AA4B7" android:textSize="12.5sp" />
+            <TextView android:id="@+id/cal_wk_4" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="五" android:textColor="#9AA4B7" android:textSize="12.5sp" />
+            <TextView android:id="@+id/cal_wk_5" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="六" android:textColor="#8891A3" android:textSize="12.5sp" />
+            <TextView android:id="@+id/cal_wk_6" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="日" android:textColor="#8891A3" android:textSize="12.5sp" />
+        </LinearLayout>
+
+        <!-- 7x6 Interactive Calendar Grid (Row 6 auto-hidden on 5-row months) -->
+        ${buildCalendarGridRowsXml()}
+
+        <!-- Selected Day Agenda Strip (Harmonious Tier-2 Typography!) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:layout_marginBottom="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/cal_agenda_title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:singleLine="true"
+                android:text="12月17日 周四 · 今天"
+                android:textColor="#E2E8F0"
+                android:textSize="14.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/cal_agenda_add"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="+ 添加到当日"
+                android:textColor="#7BB4FF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <ListView
+            android:id="@+id/cal_agenda_list"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:divider="@null"
+            android:dividerHeight="0dp"
+            android:fadingEdgeLength="14dp"
+            android:listSelector="@android:color/transparent"
+            android:requiresFadingEdge="vertical"
+            android:scrollbars="none" />
+
+        <TextView
+            android:id="@+id/cal_agenda_empty"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="当日暂无待办 · 点右上角 + 添加"
+            android:textColor="#7D8698"
+            android:textSize="11.5sp"
+            android:visibility="gone" />
+    </LinearLayout>
+</FrameLayout>
+`;
+
+const WIDGET_CALENDAR_PREVIEW_XML = `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_starhelm_bg"
+    android:orientation="vertical"
+    android:paddingStart="11dp"
+    android:paddingEnd="11dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="8dp">
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="26dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:singleLine="true" android:text="2026年12月" android:textColor="#F5F7FA" android:textSize="14.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" android:text="" />
+        <TextView android:layout_width="wrap_content" android:layout_height="20dp" android:layout_marginEnd="5dp" android:background="@drawable/widget_pill_bg" android:gravity="center" android:paddingStart="7dp" android:paddingEnd="7dp" android:singleLine="true" android:text="&lt;  今  &gt;" android:textColor="#7BB4FF" android:textSize="10sp" android:textStyle="bold" />
+        <ImageView android:layout_width="21dp" android:layout_height="21dp" android:background="@drawable/widget_pill_active" android:padding="4dp" android:src="@drawable/ic_widget_add" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="16dp" android:layout_marginTop="4dp" android:orientation="horizontal">
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="一" android:textColor="#8891A3" android:textSize="9.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="二" android:textColor="#8891A3" android:textSize="9.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="三" android:textColor="#8891A3" android:textSize="9.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="四" android:textColor="#8891A3" android:textSize="9.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="五" android:textColor="#8891A3" android:textSize="9.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="六" android:textColor="#8891A3" android:textSize="9.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center" android:text="日" android:textColor="#8891A3" android:textSize="9.5sp" />
+    </LinearLayout>
+
+    <!-- Full 5-week Dec 2026 grid with uniform cell baseline -->
+    <LinearLayout android:layout_width="match_parent" android:layout_height="24dp" android:layout_marginTop="2dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="30" android:textColor="#565E70" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="1" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="2" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="3" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="4" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="5" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="6" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="24dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="7" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="8" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="9" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="10" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="11" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="12" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="13" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="31dp" android:gravity="top" android:orientation="horizontal">
+        <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_horizontal|top" android:orientation="vertical" android:paddingTop="2dp"><TextView android:layout_width="17dp" android:layout_height="17dp" android:gravity="center" android:text="14" android:textColor="#C4CBD8" android:textSize="10.5sp" /></LinearLayout>
+        <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_horizontal|top" android:orientation="vertical" android:paddingTop="2dp"><TextView android:layout_width="17dp" android:layout_height="17dp" android:gravity="center" android:text="15" android:textColor="#C4CBD8" android:textSize="10.5sp" /></LinearLayout>
+        <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_horizontal|top" android:orientation="vertical" android:paddingTop="2dp"><TextView android:layout_width="17dp" android:layout_height="17dp" android:gravity="center" android:text="16" android:textColor="#C4CBD8" android:textSize="10.5sp" /></LinearLayout>
+        <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="@drawable/widget_cal_cell_selected" android:gravity="center_horizontal|top" android:orientation="vertical" android:paddingTop="2dp" android:paddingStart="1dp" android:paddingEnd="1dp">
+            <TextView android:layout_width="17dp" android:layout_height="17dp" android:background="@drawable/widget_today_circle" android:gravity="center" android:text="17" android:textColor="#FFFFFF" android:textSize="10sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="10dp" android:layout_marginTop="1dp" android:background="@drawable/widget_tag_p5" android:gravity="center" android:singleLine="true" android:text="3项" android:textColor="#FFD5D2" android:textSize="7.5sp" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_horizontal|top" android:orientation="vertical" android:paddingTop="2dp" android:paddingStart="1dp" android:paddingEnd="1dp">
+            <TextView android:layout_width="17dp" android:layout_height="17dp" android:gravity="center" android:text="18" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+            <TextView android:layout_width="match_parent" android:layout_height="10dp" android:layout_marginTop="1dp" android:background="@drawable/widget_tag_p3" android:gravity="center" android:singleLine="true" android:text="周报" android:textColor="#FFF0C2" android:textSize="7.5sp" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_horizontal|top" android:orientation="vertical" android:paddingTop="2dp"><TextView android:layout_width="17dp" android:layout_height="17dp" android:gravity="center" android:text="19" android:textColor="#C4CBD8" android:textSize="10.5sp" /></LinearLayout>
+        <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_horizontal|top" android:orientation="vertical" android:paddingTop="2dp"><TextView android:layout_width="17dp" android:layout_height="17dp" android:gravity="center" android:text="20" android:textColor="#C4CBD8" android:textSize="10.5sp" /></LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="24dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="21" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="22" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="23" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="24" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="25" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="26" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="27" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="24dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="28" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="29" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="30" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="31" android:textColor="#C4CBD8" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="1" android:textColor="#565E70" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="2" android:textColor="#565E70" android:textSize="10.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center" android:text="3" android:textColor="#565E70" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="5dp" android:orientation="horizontal">
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:singleLine="true" android:text="12月17日 周四 · 今天 (3)" android:textColor="#CFD6E4" android:textSize="10.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:singleLine="true" android:text="+ 添加" android:textColor="#7BB4FF" android:textSize="10.5sp" android:textStyle="bold" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="26dp" android:layout_marginTop="2dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="13dp" android:layout_height="13dp" android:layout_marginEnd="7dp" android:src="@drawable/widget_cb_p5" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="紧急排查截图中的异常" android:textColor="#F2F4F8" android:textSize="12sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="5dp" android:singleLine="true" android:text="今天" android:textColor="#4C8DFF" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="26dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="13dp" android:layout_height="13dp" android:layout_marginEnd="7dp" android:src="@drawable/widget_cb_p3" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="撰写本周工作周报" android:textColor="#F2F4F8" android:textSize="12sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="5dp" android:singleLine="true" android:text="18:00" android:textColor="#8C92A0" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="26dp" android:gravity="center_vertical" android:orientation="horizontal">
+        <ImageView android:layout_width="13dp" android:layout_height="13dp" android:layout_marginEnd="7dp" android:src="@drawable/widget_cb_p1" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:singleLine="true" android:text="推进监控群告警配置" android:textColor="#F2F4F8" android:textSize="12sp" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="5dp" android:singleLine="true" android:text="20:00" android:textColor="#8C92A0" android:textSize="10.5sp" />
+    </LinearLayout>
+</LinearLayout>
+`;
+
+// ---------------------------------------------------------------------------
+// Widget 3: 星舵今日速览 (4x2 Compact Split Card) + Picker Preview
+// ---------------------------------------------------------------------------
+
+const WIDGET_COMPACT_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/compact_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/widget_bg_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription=""
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_bg_dark" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="12dp"
+        android:paddingBottom="12dp">
+
+        <!-- Left Date + Stats Column -->
+        <LinearLayout
+            android:id="@+id/compact_date_col"
+            android:layout_width="86dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="10dp"
+            android:gravity="center_vertical"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/compact_month_wk"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="12月 · 周四"
+                android:textColor="#8EA8D8"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/compact_day_num"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="17"
+                android:textColor="#F5F7FA"
+                android:textSize="34sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/compact_today_cnt"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="今日 0 项"
+                android:textColor="#A7B0C0"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/compact_overdue_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/widget_overdue_badge"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:paddingTop="2dp"
+                android:paddingBottom="2dp"
+                android:text="1 项逾期"
+                android:textColor="#FF7B75"
+                android:textSize="10sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- Right Top 3 Interactive Tasks -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="24dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/compact_right_title"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="今日待办"
+                    android:textColor="#9AA4B7"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:id="@+id/compact_btn_settings"
+                    android:layout_width="24dp"
+                    android:layout_height="24dp"
+                    android:layout_marginEnd="4dp"
+                    android:contentDescription="小组件设置"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_widget_settings" />
+
+                <ImageView
+                    android:id="@+id/compact_btn_add"
+                    android:layout_width="24dp"
+                    android:layout_height="24dp"
+                    android:background="@drawable/widget_pill_active"
+                    android:contentDescription="快速添加"
+                    android:padding="4dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_widget_add" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/compact_row_0"
+                android:layout_width="match_parent"
+                android:layout_height="28dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+                <ImageView android:id="@+id/compact_cb_0" android:layout_width="24dp" android:layout_height="28dp" android:paddingEnd="8dp" android:paddingTop="6dp" android:paddingBottom="6dp" android:scaleType="centerInside" android:src="@drawable/widget_cb_p0" />
+                <TextView android:id="@+id/compact_title_0" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:maxLines="1" android:textColor="#F2F4F8" android:textSize="13sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/compact_row_1"
+                android:layout_width="match_parent"
+                android:layout_height="28dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+                <ImageView android:id="@+id/compact_cb_1" android:layout_width="24dp" android:layout_height="28dp" android:paddingEnd="8dp" android:paddingTop="6dp" android:paddingBottom="6dp" android:scaleType="centerInside" android:src="@drawable/widget_cb_p0" />
+                <TextView android:id="@+id/compact_title_1" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:maxLines="1" android:textColor="#F2F4F8" android:textSize="13sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/compact_row_2"
+                android:layout_width="match_parent"
+                android:layout_height="28dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+                <ImageView android:id="@+id/compact_cb_2" android:layout_width="24dp" android:layout_height="28dp" android:paddingEnd="8dp" android:paddingTop="6dp" android:paddingBottom="6dp" android:scaleType="centerInside" android:src="@drawable/widget_cb_p0" />
+                <TextView android:id="@+id/compact_title_2" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:maxLines="1" android:textColor="#F2F4F8" android:textSize="13sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/compact_empty"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:gravity="center_vertical"
+                android:text="今日待办已全部完成 ✨"
+                android:textColor="#8E95A4"
+                android:textSize="12.5sp"
+                android:visibility="gone" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>
+`;
+
+const WIDGET_COMPACT_PREVIEW_XML = `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_starhelm_bg"
+    android:orientation="horizontal"
+    android:paddingStart="11dp"
+    android:paddingEnd="10dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="10dp">
+
+    <LinearLayout android:layout_width="64dp" android:layout_height="match_parent" android:layout_marginEnd="8dp" android:gravity="center_vertical" android:orientation="vertical">
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:singleLine="true" android:text="12月·周四" android:textColor="#8EA8D8" android:textSize="10sp" android:textStyle="bold" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:singleLine="true" android:text="17" android:textColor="#F5F7FA" android:textSize="28sp" android:textStyle="bold" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:singleLine="true" android:text="今日 3 项" android:textColor="#A7B0C0" android:textSize="10sp" />
+    </LinearLayout>
+
+    <LinearLayout android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="25dp" android:gravity="center_vertical" android:orientation="horizontal">
+            <ImageView android:layout_width="13dp" android:layout_height="13dp" android:layout_marginEnd="6dp" android:src="@drawable/widget_cb_p5" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:ellipsize="end" android:singleLine="true" android:text="排查截图异常" android:textColor="#F2F4F8" android:textSize="11.5sp" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="25dp" android:gravity="center_vertical" android:orientation="horizontal">
+            <ImageView android:layout_width="13dp" android:layout_height="13dp" android:layout_marginEnd="6dp" android:src="@drawable/widget_cb_p3" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:ellipsize="end" android:singleLine="true" android:text="撰写工作周报" android:textColor="#F2F4F8" android:textSize="11.5sp" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="25dp" android:gravity="center_vertical" android:orientation="horizontal">
+            <ImageView android:layout_width="13dp" android:layout_height="13dp" android:layout_marginEnd="6dp" android:src="@drawable/widget_cb_p1" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:ellipsize="end" android:singleLine="true" android:text="监控群搭建" android:textColor="#F2F4F8" android:textSize="11.5sp" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>
+`;
+
+// ---------------------------------------------------------------------------
+// Widget 4: 星舵快速添加 (4x1 Frosted Capsule Bar) + Picker Preview
+// ---------------------------------------------------------------------------
+
+const WIDGET_QUICKADD_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/qa_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/widget_bg_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription=""
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_capsule_dark" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingEnd="10dp">
+
+        <TextView
+            android:id="@+id/qa_input_hint"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:singleLine="true"
+            android:text="＋ 快速记录待办…"
+            android:textColor="#CFD6E4"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/qa_today_pill"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/widget_pill_bg"
+            android:gravity="center"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:singleLine="true"
+            android:text="今 0"
+            android:textColor="#A7B0C0"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <ImageView
+            android:id="@+id/qa_btn_calendar"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/widget_pill_bg"
+            android:contentDescription="悬浮月历"
+            android:padding="6dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_widget_calendar" />
+
+        <ImageView
+            android:id="@+id/qa_btn_settings"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/widget_pill_bg"
+            android:contentDescription="小组件设置"
+            android:padding="6dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_widget_settings" />
+
+        <ImageView
+            android:id="@+id/qa_btn_add"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="@drawable/widget_accent_circle"
+            android:contentDescription="新建待办"
+            android:padding="7dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_widget_add" />
+    </LinearLayout>
+</FrameLayout>
+`;
+
+const WIDGET_QUICKADD_PREVIEW_XML = `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="52dp"
+    android:background="@drawable/widget_capsule_bg"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="14dp"
+    android:paddingEnd="10dp">
+
+    <TextView
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:singleLine="true"
+        android:text="＋ 记录待办…"
+        android:textColor="#CFD6E4"
+        android:textSize="12.5sp" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="24dp"
+        android:layout_marginEnd="8dp"
+        android:background="@drawable/widget_pill_bg"
+        android:gravity="center"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
+        android:text="今 3"
+        android:textColor="#7BB4FF"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <ImageView
+        android:layout_width="28dp"
+        android:layout_height="28dp"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/widget_pill_bg"
+        android:padding="6dp"
+        android:src="@drawable/ic_widget_calendar" />
+
+    <ImageView
+        android:layout_width="30dp"
+        android:layout_height="30dp"
+        android:background="@drawable/widget_accent_circle"
+        android:padding="6dp"
+        android:src="@drawable/ic_widget_add" />
+</LinearLayout>
+`;
+
+// ---------------------------------------------------------------------------
+// Kotlin Native Layer: Store + Unified Updater + ActionActivity + 4 Providers + Services + Bridge
+// ---------------------------------------------------------------------------
+
 const WIDGET_STORE_KT = `package dev.starhelm.mobile.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.util.TypedValue
+import android.view.View
 import android.widget.RemoteViews
 import dev.starhelm.mobile.R
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Calendar
+import java.util.Locale
+
+data class WidgetAttachmentItem(
+    val id: String,
+    val name: String,
+    val kind: String,
+    val mimeType: String,
+    val target: String,
+    val previewUrl: String,
+    val sizeBytes: Long,
+)
+
+data class WidgetAppearanceConfig(
+    val theme: String = "dark",
+    val opacity: Int = 88,
+    val fontSize: String = "medium",
+    val defaultView: String = "today",
+    val showStatusBar: Boolean = true,
+    val showDueDate: Boolean = true,
+    val showOverdue: Boolean = true,
+) {
+    fun isLight(): Boolean = theme == "light"
+
+    fun titleSp(): Float = when (fontSize) {
+        "small" -> 13.5f
+        "large" -> 19f
+        "xlarge" -> 22.5f
+        else -> 16f
+    }
+
+    fun dueSp(): Float = when (fontSize) {
+        "small" -> 11.5f
+        "large" -> 15.5f
+        "xlarge" -> 17.5f
+        else -> 13.5f
+    }
+
+    fun headerSp(): Float = when (fontSize) {
+        "small" -> 17f
+        "large" -> 23f
+        "xlarge" -> 26f
+        else -> 20f
+    }
+
+    fun pillSp(): Float = when (fontSize) {
+        "small" -> 12.5f
+        "large" -> 16f
+        "xlarge" -> 18f
+        else -> 14f
+    }
+
+    fun calDaySp(): Float = when (fontSize) {
+        "small" -> 12.5f
+        "large" -> 16f
+        "xlarge" -> 18f
+        else -> 14f
+    }
+
+    fun calMetaSp(): Float = when (fontSize) {
+        "small" -> 11f
+        "large" -> 14f
+        "xlarge" -> 15.5f
+        else -> 12.5f
+    }
+
+    fun calSubSp(): Float = when (fontSize) {
+        "small" -> 13f
+        "large" -> 16.5f
+        "xlarge" -> 18.5f
+        else -> 14.5f
+    }
+
+    fun primaryTextColor(): Int = if (isLight()) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
+    fun secondaryTextColor(): Int = if (isLight()) Color.parseColor("#475569") else Color.parseColor("#C2CAD8")
+    fun mutedTextColor(): Int = if (isLight()) Color.parseColor("#64748B") else Color.parseColor("#8C92A0")
+    fun pillInactiveBg(): Int = if (isLight()) R.drawable.widget_pill_light_bg else R.drawable.widget_pill_bg
+    fun calCellNormalBg(): Int = if (isLight()) R.drawable.widget_cal_cell_light_normal else R.drawable.widget_cal_cell_normal
+    fun iconChevron(): Int = if (isLight()) R.drawable.ic_widget_chevron_light else R.drawable.ic_widget_chevron
+    fun iconCalendar(): Int = if (isLight()) R.drawable.ic_widget_calendar_light else R.drawable.ic_widget_calendar
+    fun iconAdd(): Int = if (isLight()) R.drawable.ic_widget_add_light else R.drawable.ic_widget_add
+    fun iconSettings(): Int = if (isLight()) R.drawable.ic_widget_settings_light else R.drawable.ic_widget_settings
+    fun iconPrev(): Int = if (isLight()) R.drawable.ic_widget_prev_light else R.drawable.ic_widget_prev
+    fun iconNext(): Int = if (isLight()) R.drawable.ic_widget_next_light else R.drawable.ic_widget_next
+
+    fun bgDrawableRes(capsule: Boolean = false): Int {
+        return if (capsule) {
+            when (theme) {
+                "light" -> R.drawable.widget_capsule_light
+                "amoled" -> R.drawable.widget_capsule_amoled
+                else -> R.drawable.widget_capsule_dark
+            }
+        } else {
+            when (theme) {
+                "light" -> R.drawable.widget_bg_light
+                "amoled" -> R.drawable.widget_bg_amoled
+                else -> R.drawable.widget_bg_dark
+            }
+        }
+    }
+}
 
 data class WidgetTaskItem(
     val id: String,
     val title: String,
+    val description: String,
+    val attachments: List<WidgetAttachmentItem>,
+    val latestSummary: String,
+    val source: String,
+    val sourceLabel: String,
+    val sourceStatus: String,
+    val sourceAssignee: String,
+    val tags: List<String>,
+    val repoName: String,
+    val stationId: String,
+    val model: String,
+    val checkpointTitle: String,
+    val splitCount: Int,
+    val releaseStage: String,
+    val updatedLabel: String,
     val status: String,
     val priority: Int,
+    val dueAt: String,
+    val dueYmd: String,
     val dueLabel: String,
     val overdue: Boolean,
     val isToday: Boolean,
@@ -258,7 +1578,127 @@ object StarHelmWidgetStore {
     private const val PREFS_NAME = "starhelm_widget_prefs"
     private const val KEY_TASKS = "tasks_json"
     private const val KEY_PENDING = "pending_actions_json"
+    private const val KEY_PENDING_CREATES = "pending_creates_json"
     private const val KEY_VIEW = "current_view"
+    private const val KEY_STATUS_FILTER = "current_status_filter"
+    private const val KEY_CAL_YEAR = "cal_year"
+    private const val KEY_CAL_MONTH = "cal_month"
+    private const val KEY_CAL_SELECTED_YMD = "cal_selected_ymd"
+    private const val KEY_CFG_THEME = "cfg_theme"
+    private const val KEY_CFG_OPACITY = "cfg_opacity"
+    private const val KEY_CFG_FONT_SIZE = "cfg_font_size"
+    private const val KEY_CFG_DEFAULT_VIEW = "cfg_default_view"
+    private const val KEY_CFG_SHOW_STATUS = "cfg_show_status_bar"
+    private const val KEY_CFG_SHOW_DUE = "cfg_show_due_date"
+    private const val KEY_CFG_SHOW_OVERDUE = "cfg_show_overdue"
+
+    private val OTHER_STATUSES = setOf("queued", "needs_me", "paused", "failed")
+
+    fun updateAllWidgetTypes(context: Context) {
+        StarHelmWidgetProvider.updateAllWidgets(context)
+        StarHelmCalendarWidgetProvider.updateAllWidgets(context)
+        StarHelmCompactWidgetProvider.updateAllWidgets(context)
+        StarHelmQuickAddWidgetProvider.updateAllWidgets(context)
+    }
+
+    /**
+     * Samsung One UI Launcher shrinks RemoteViews inside AppWidgetHostView via hsResizeRatio (~0.714 on Ultra).
+     * Compensate automatically so 小/标准/大/特大 render at their true intended visual sizes on every OEM!
+     */
+    fun launcherScaleCompensation(mgr: AppWidgetManager, appWidgetId: Int): Float {
+        return try {
+            val opts = mgr.getAppWidgetOptions(appWidgetId)
+            val hsRatio = opts?.getFloat("hsResizeRatio", 1f) ?: 1f
+            if (hsRatio in 0.55f..0.95f) (1f / hsRatio).coerceIn(1f, 1.42f) else 1f
+        } catch (_: Exception) {
+            1f
+        }
+    }
+
+    @Synchronized
+    fun getConfig(context: Context): WidgetAppearanceConfig {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return WidgetAppearanceConfig(
+            theme = prefs.getString(KEY_CFG_THEME, "dark") ?: "dark",
+            opacity = prefs.getInt(KEY_CFG_OPACITY, 88).coerceIn(0, 100),
+            fontSize = prefs.getString(KEY_CFG_FONT_SIZE, "medium") ?: "medium",
+            defaultView = prefs.getString(KEY_CFG_DEFAULT_VIEW, "today") ?: "today",
+            showStatusBar = prefs.getBoolean(KEY_CFG_SHOW_STATUS, true),
+            showDueDate = prefs.getBoolean(KEY_CFG_SHOW_DUE, true),
+            showOverdue = prefs.getBoolean(KEY_CFG_SHOW_OVERDUE, true),
+        )
+    }
+
+    @Synchronized
+    fun saveConfig(context: Context, cfg: WidgetAppearanceConfig) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CFG_THEME, cfg.theme)
+            .putInt(KEY_CFG_OPACITY, cfg.opacity.coerceIn(0, 100))
+            .putString(KEY_CFG_FONT_SIZE, cfg.fontSize)
+            .putString(KEY_CFG_DEFAULT_VIEW, cfg.defaultView)
+            .putBoolean(KEY_CFG_SHOW_STATUS, cfg.showStatusBar)
+            .putBoolean(KEY_CFG_SHOW_DUE, cfg.showDueDate)
+            .putBoolean(KEY_CFG_SHOW_OVERDUE, cfg.showOverdue)
+            .apply()
+    }
+
+    @Synchronized
+    fun setCurrentView(context: Context, view: String) {
+        val safe = when (view) {
+            "tomorrow", "week", "all" -> view
+            else -> "today"
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_VIEW, safe)
+            .apply()
+    }
+
+    fun applyBackground(views: RemoteViews, cfg: WidgetAppearanceConfig, capsule: Boolean = false) {
+        views.setImageViewResource(R.id.widget_bg_image, cfg.bgDrawableRes(capsule))
+        val alphaInt = ((cfg.opacity.coerceIn(0, 100) * 255) / 100)
+        views.setInt(R.id.widget_bg_image, "setImageAlpha", alphaInt)
+    }
+
+    private fun buildTaskJsonObject(
+        id: String,
+        title: String,
+        description: String,
+        dueYmd: String,
+        priority: Int,
+    ): JSONObject {
+        val now = Calendar.getInstance()
+        val todayYmd = formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+        val tom = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 1) }
+        val tomYmd = formatYmd(tom.get(Calendar.YEAR), tom.get(Calendar.MONTH), tom.get(Calendar.DAY_OF_MONTH))
+        val wkEnd = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 6) }
+        val wkEndYmd = formatYmd(wkEnd.get(Calendar.YEAR), wkEnd.get(Calendar.MONTH), wkEnd.get(Calendar.DAY_OF_MONTH))
+
+        val isToday = dueYmd.isNotBlank() && dueYmd == todayYmd
+        val isTomorrow = dueYmd.isNotBlank() && dueYmd == tomYmd
+        val overdue = dueYmd.isNotBlank() && dueYmd < todayYmd
+        val inNext7Days = dueYmd.isNotBlank() && dueYmd >= todayYmd && dueYmd <= wkEndYmd
+        val dueLabel = when {
+            isToday -> "今天"
+            isTomorrow -> "明天"
+            dueYmd.length == 10 -> dueYmd.substring(5)
+            else -> ""
+        }
+        return JSONObject().apply {
+            put("id", id)
+            put("title", title)
+            put("description", description)
+            put("status", "inbox")
+            put("priority", priority)
+            put("dueYmd", dueYmd)
+            put("dueLabel", dueLabel)
+            put("overdue", overdue)
+            put("isToday", isToday)
+            put("isTomorrow", isTomorrow)
+            put("inNext7Days", inNext7Days)
+        }
+    }
 
     private fun pendingCompletedIdsLocked(context: Context): Set<String> {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -280,29 +1720,113 @@ object StarHelmWidgetStore {
 
     @Synchronized
     fun saveTasksJson(context: Context, json: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val pendingDone = pendingCompletedIdsLocked(context)
-        val finalJson = if (pendingDone.isEmpty()) {
-            json
-        } else {
-            try {
-                val arr = JSONArray(json)
-                val next = JSONArray()
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    if (pendingDone.contains(obj.optString("id"))) {
-                        obj.put("status", "done")
-                    }
-                    next.put(obj)
-                }
-                next.toString()
-            } catch (_: Exception) {
-                json
+        val pendingCreatesRaw = prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]"
+        val finalJson = try {
+            val arr = JSONArray(json)
+            val next = JSONArray()
+            val seen = HashSet<String>()
+            // Prepend unsynced native widget quick-add drafts so a JS refresh never drops them before drain!
+            val creates = JSONArray(pendingCreatesRaw)
+            for (i in 0 until creates.length()) {
+                val c = creates.optJSONObject(i) ?: continue
+                val cid = c.optString("id")
+                if (cid.isBlank() || pendingDone.contains(cid) || seen.contains(cid)) continue
+                seen.add(cid)
+                next.put(
+                    buildTaskJsonObject(
+                        cid,
+                        c.optString("title", ""),
+                        c.optString("description", ""),
+                        c.optString("due", ""),
+                        c.optInt("priority", 0),
+                    )
+                )
             }
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val tid = obj.optString("id")
+                if (tid.isNotBlank() && seen.contains(tid)) continue
+                if (pendingDone.contains(tid)) {
+                    obj.put("status", "done")
+                }
+                if (tid.isNotBlank()) seen.add(tid)
+                next.put(obj)
+            }
+            next.toString()
+        } catch (_: Exception) {
+            json
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_TASKS, finalJson)
-            .apply()
+        prefs.edit().putString(KEY_TASKS, finalJson).apply()
+    }
+
+    @Synchronized
+    fun addTaskOffline(
+        context: Context,
+        title: String,
+        description: String,
+        dueYmd: String,
+        priority: Int,
+    ): String {
+        val id = "widget_\${System.currentTimeMillis()}_\${(1000..9999).random()}"
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val taskObj = buildTaskJsonObject(id, title, description, dueYmd, priority)
+        try {
+            val cur = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val next = JSONArray()
+            next.put(taskObj)
+            for (i in 0 until cur.length()) {
+                next.put(cur.get(i))
+            }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+        try {
+            val creates = JSONArray(prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]")
+            val draft = JSONObject().apply {
+                put("id", id)
+                put("title", title)
+                put("description", description)
+                put("due", dueYmd)
+                put("priority", priority)
+                put("createdAt", System.currentTimeMillis())
+            }
+            creates.put(draft)
+            prefs.edit().putString(KEY_PENDING_CREATES, creates.toString()).apply()
+        } catch (_: Exception) {
+        }
+        return id
+    }
+
+    @Synchronized
+    fun getPendingCreatesJson(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_CREATES, "[]") ?: "[]"
+    }
+
+    @Synchronized
+    fun removePendingCreates(context: Context, idsJson: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        try {
+            val idsArr = JSONArray(idsJson)
+            val removeSet = HashSet<String>()
+            for (i in 0 until idsArr.length()) {
+                val id = idsArr.optString(i)
+                if (id.isNotBlank()) removeSet.add(id)
+            }
+            if (removeSet.isEmpty()) return
+            val createsArr = JSONArray(prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]")
+            val kept = JSONArray()
+            for (i in 0 until createsArr.length()) {
+                val obj = createsArr.optJSONObject(i) ?: continue
+                if (!removeSet.contains(obj.optString("id"))) {
+                    kept.put(obj)
+                }
+            }
+            prefs.edit().putString(KEY_PENDING_CREATES, kept.toString()).apply()
+        } catch (_: Exception) {
+        }
     }
 
     @Synchronized
@@ -312,9 +1836,7 @@ object StarHelmWidgetStore {
     }
 
     @Synchronized
-    fun getPendingCompletedIds(context: Context): Set<String> {
-        return pendingCompletedIdsLocked(context)
-    }
+    fun getPendingCompletedIds(context: Context): Set<String> = pendingCompletedIdsLocked(context)
 
     @Synchronized
     fun getCurrentView(context: Context): String {
@@ -337,6 +1859,93 @@ object StarHelmWidgetStore {
         return next
     }
 
+    @Synchronized
+    fun getStatusFilter(context: Context): String {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_STATUS_FILTER, "all") ?: "all"
+    }
+
+    @Synchronized
+    fun setStatusFilter(context: Context, status: String) {
+        val safe = when (status) {
+            "inbox", "running", "review", "other" -> status
+            else -> "all"
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_STATUS_FILTER, safe)
+            .apply()
+    }
+
+    @Synchronized
+    fun getCalendarState(context: Context): Triple<Int, Int, String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val now = Calendar.getInstance()
+        val curY = now.get(Calendar.YEAR)
+        val curM = now.get(Calendar.MONTH)
+        val todayYmd = formatYmd(curY, curM, now.get(Calendar.DAY_OF_MONTH))
+        val y = prefs.getInt(KEY_CAL_YEAR, curY)
+        val m = prefs.getInt(KEY_CAL_MONTH, curM)
+        val sel = prefs.getString(KEY_CAL_SELECTED_YMD, todayYmd) ?: todayYmd
+        return Triple(y, m, sel)
+    }
+
+    @Synchronized
+    fun shiftCalendarMonth(context: Context, deltaMonths: Int) {
+        val (y, m, _) = getCalendarState(context)
+        val cal = Calendar.getInstance()
+        cal.set(y, m, 1)
+        cal.add(Calendar.MONTH, deltaMonths)
+        val ny = cal.get(Calendar.YEAR)
+        val nm = cal.get(Calendar.MONTH)
+        val now = Calendar.getInstance()
+        val sel = if (ny == now.get(Calendar.YEAR) && nm == now.get(Calendar.MONTH)) {
+            formatYmd(ny, nm, now.get(Calendar.DAY_OF_MONTH))
+        } else {
+            formatYmd(ny, nm, 1)
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_CAL_YEAR, ny)
+            .putInt(KEY_CAL_MONTH, nm)
+            .putString(KEY_CAL_SELECTED_YMD, sel)
+            .apply()
+    }
+
+    @Synchronized
+    fun resetCalendarToToday(context: Context) {
+        val now = Calendar.getInstance()
+        val y = now.get(Calendar.YEAR)
+        val m = now.get(Calendar.MONTH)
+        val sel = formatYmd(y, m, now.get(Calendar.DAY_OF_MONTH))
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_CAL_YEAR, y)
+            .putInt(KEY_CAL_MONTH, m)
+            .putString(KEY_CAL_SELECTED_YMD, sel)
+            .apply()
+    }
+
+    @Synchronized
+    fun selectCalendarDay(context: Context, ymd: String) {
+        val parts = ymd.split("-")
+        val edit = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        edit.putString(KEY_CAL_SELECTED_YMD, ymd)
+        if (parts.size == 3) {
+            val y = parts[0].toIntOrNull()
+            val m = parts[1].toIntOrNull()
+            if (y != null && m != null && m in 1..12) {
+                edit.putInt(KEY_CAL_YEAR, y)
+                edit.putInt(KEY_CAL_MONTH, m - 1)
+            }
+        }
+        edit.apply()
+    }
+
+    fun formatYmd(year: Int, monthZeroBased: Int, day: Int): String {
+        return String.format(Locale.US, "%04d-%02d-%02d", year, monthZeroBased + 1, day)
+    }
+
     fun viewDisplayLabel(view: String): String {
         return when (view) {
             "tomorrow" -> "明天"
@@ -355,8 +1964,8 @@ object StarHelmWidgetStore {
         }
     }
 
-    fun loadFilteredItems(context: Context, view: String = getCurrentView(context), maxItems: Int = 40): List<WidgetTaskItem> {
-        val next = ArrayList<WidgetTaskItem>()
+    fun loadAllActiveItems(context: Context): List<WidgetTaskItem> {
+        val out = ArrayList<WidgetTaskItem>()
         val raw = loadTasksJson(context)
         val pendingDone = getPendingCompletedIds(context)
         try {
@@ -369,68 +1978,148 @@ object StarHelmWidgetStore {
                 if (status == "done" || status == "cancelled" || status == "archived" || status == "shelved") {
                     continue
                 }
-                val overdue = obj.optBoolean("overdue", false)
-                val isToday = obj.optBoolean("isToday", false)
-                val isTomorrow = obj.optBoolean("isTomorrow", false)
-                val inNext7Days = obj.optBoolean("inNext7Days", false)
-                val keep = when (view) {
-                    "tomorrow" -> isTomorrow
-                    "week" -> overdue || inNext7Days
-                    "all" -> true
-                    else -> overdue || isToday
+                val tagList = ArrayList<String>()
+                val tArr = obj.optJSONArray("tags")
+                if (tArr != null) {
+                    for (j in 0 until tArr.length()) {
+                        val tv = tArr.optString(j, "").trim()
+                        if (tv.isNotBlank()) tagList.add(tv)
+                    }
                 }
-                if (!keep) continue
-                next.add(
+                val attList = ArrayList<WidgetAttachmentItem>()
+                val aArr = obj.optJSONArray("attachments")
+                if (aArr != null) {
+                    for (j in 0 until aArr.length()) {
+                        val ao = aArr.optJSONObject(j) ?: continue
+                        val t = ao.optString("target", "").trim()
+                        val p = ao.optString("previewUrl", "").trim()
+                        if (t.isBlank() && p.isBlank()) continue
+                        attList.add(
+                            WidgetAttachmentItem(
+                                id = ao.optString("id", "att_\$j"),
+                                name = ao.optString("name", ""),
+                                kind = ao.optString("kind", "file"),
+                                mimeType = ao.optString("mimeType", ""),
+                                target = t,
+                                previewUrl = p,
+                                sizeBytes = ao.optLong("sizeBytes", 0L),
+                            )
+                        )
+                    }
+                }
+                out.add(
                     WidgetTaskItem(
                         id = tid,
                         title = obj.optString("title", ""),
+                        description = obj.optString("description", ""),
+                        attachments = attList,
+                        latestSummary = obj.optString("latestSummary", ""),
+                        source = obj.optString("source", ""),
+                        sourceLabel = obj.optString("sourceLabel", ""),
+                        sourceStatus = obj.optString("sourceStatus", ""),
+                        sourceAssignee = obj.optString("sourceAssignee", ""),
+                        tags = tagList,
+                        repoName = obj.optString("repoName", ""),
+                        stationId = obj.optString("stationId", ""),
+                        model = obj.optString("model", ""),
+                        checkpointTitle = obj.optString("checkpointTitle", ""),
+                        splitCount = obj.optInt("splitCount", 0),
+                        releaseStage = obj.optString("releaseStage", ""),
+                        updatedLabel = obj.optString("updatedLabel", ""),
                         status = status,
                         priority = obj.optInt("priority", 0),
+                        dueAt = obj.optString("dueAt", ""),
+                        dueYmd = obj.optString("dueYmd", ""),
                         dueLabel = obj.optString("dueLabel", ""),
-                        overdue = overdue,
-                        isToday = isToday,
-                        isTomorrow = isTomorrow,
-                        inNext7Days = inNext7Days,
+                        overdue = obj.optBoolean("overdue", false),
+                        isToday = obj.optBoolean("isToday", false),
+                        isTomorrow = obj.optBoolean("isTomorrow", false),
+                        inNext7Days = obj.optBoolean("inNext7Days", false),
                     )
                 )
             }
-            next.sortWith(compareByDescending<WidgetTaskItem> { it.overdue }.thenByDescending { it.priority })
+            out.sortWith(compareByDescending<WidgetTaskItem> { it.overdue }.thenByDescending { it.priority })
         } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun loadFilteredItems(
+        context: Context,
+        view: String = getCurrentView(context),
+        statusFilter: String = getStatusFilter(context),
+        maxItems: Int = 50,
+    ): List<WidgetTaskItem> {
+        val cfg = getConfig(context)
+        val all = loadAllActiveItems(context)
+        val next = all.filter { item ->
+            val timeOk = when (view) {
+                "tomorrow" -> item.isTomorrow
+                "week" -> (if (cfg.showOverdue) item.overdue else false) || item.inNext7Days
+                "all" -> true
+                else -> (if (cfg.showOverdue) item.overdue else false) || item.isToday
+            }
+            val statusOk = when (statusFilter) {
+                "inbox" -> item.status == "inbox"
+                "running" -> item.status == "running"
+                "review" -> item.status == "review"
+                "other" -> OTHER_STATUSES.contains(item.status)
+                else -> true
+            }
+            timeOk && statusOk
         }
         return if (next.size > maxItems) next.subList(0, maxItems) else next
     }
 
-    fun buildItemRemoteViews(context: Context, item: WidgetTaskItem, view: String = "today"): RemoteViews {
+    fun loadItemsForDate(context: Context, ymd: String): List<WidgetTaskItem> {
+        return loadAllActiveItems(context).filter { it.dueYmd == ymd }
+    }
+
+    fun checkboxResForPriority(priority: Int): Int {
+        return when {
+            priority >= 5 -> R.drawable.widget_cb_p5
+            priority >= 3 -> R.drawable.widget_cb_p3
+            priority >= 1 -> R.drawable.widget_cb_p1
+            else -> R.drawable.widget_cb_p0
+        }
+    }
+
+    fun buildItemRemoteViews(
+        context: Context,
+        item: WidgetTaskItem,
+        view: String = "today",
+        scaleComp: Float = 1f,
+    ): RemoteViews {
+        val cfg = getConfig(context)
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         rv.setTextViewText(R.id.widget_item_title, item.title)
+        rv.setTextColor(R.id.widget_item_title, cfg.primaryTextColor())
+        rv.setTextViewTextSize(R.id.widget_item_title, TypedValue.COMPLEX_UNIT_SP, cfg.titleSp() * scaleComp)
 
         val rightText = when {
             item.dueLabel.isNotBlank() -> item.dueLabel
             item.status == "needs_me" -> "需处理"
             item.status == "running" -> "执行中"
-            item.status == "review" && view != "review" -> "待验收"
+            item.status == "review" -> "待验收"
             else -> ""
         }
         rv.setTextViewText(R.id.widget_item_due, rightText)
+        rv.setTextViewTextSize(R.id.widget_item_due, TypedValue.COMPLEX_UNIT_SP, cfg.dueSp() * scaleComp)
+        rv.setViewVisibility(R.id.widget_item_due, if (cfg.showDueDate && rightText.isNotBlank()) View.VISIBLE else View.GONE)
         val dueColor = when {
-            item.overdue -> Color.parseColor("#F06060")
-            item.dueLabel.isBlank() && (item.status == "review" || item.status == "needs_me") -> Color.parseColor("#6EA8FE")
-            item.dueLabel.isBlank() && item.status == "running" -> Color.parseColor("#4ADE80")
-            else -> Color.parseColor("#8C92A0")
+            item.overdue -> Color.parseColor("#E5534B")
+            item.isToday -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
+            item.dueLabel.isBlank() && (item.status == "review" || item.status == "needs_me") -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
+            item.dueLabel.isBlank() && item.status == "running" -> Color.parseColor("#22C55E")
+            else -> cfg.mutedTextColor()
         }
         rv.setTextColor(R.id.widget_item_due, dueColor)
-
-        val cbRes = when {
-            item.priority >= 5 -> R.drawable.widget_cb_p5
-            item.priority >= 3 -> R.drawable.widget_cb_p3
-            item.priority >= 1 -> R.drawable.widget_cb_p1
-            else -> R.drawable.widget_cb_p0
-        }
-        rv.setImageViewResource(R.id.widget_item_cb, cbRes)
+        rv.setImageViewResource(R.id.widget_item_cb, checkboxResForPriority(item.priority))
 
         val openFill = Intent().apply {
             putExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION, "open")
             putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
+            putExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE, view)
         }
         rv.setOnClickFillInIntent(R.id.widget_item_root, openFill)
         rv.setOnClickFillInIntent(R.id.widget_item_title, openFill)
@@ -448,9 +2137,9 @@ object StarHelmWidgetStore {
     fun markTaskCompletedOffline(context: Context, taskId: String) {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val rawTasks = prefs.getString(KEY_TASKS, "[]") ?: "[]"
+        val raw = prefs.getString(KEY_TASKS, "[]") ?: "[]"
         try {
-            val arr = JSONArray(rawTasks)
+            val arr = JSONArray(raw)
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -459,27 +2148,29 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            val rawPending = prefs.getString(KEY_PENDING, "[]") ?: "[]"
-            val pending = try { JSONArray(rawPending) } catch (_: Exception) { JSONArray() }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+
+        val pendRaw = prefs.getString(KEY_PENDING, "[]") ?: "[]"
+        try {
+            val pend = JSONArray(pendRaw)
             var exists = false
-            for (i in 0 until pending.length()) {
-                val p = pending.optJSONObject(i) ?: continue
-                if (p.optString("taskId") == taskId && p.optString("action") == "complete") {
+            for (i in 0 until pend.length()) {
+                val obj = pend.optJSONObject(i) ?: continue
+                if (obj.optString("taskId") == taskId && obj.optString("action") == "complete") {
                     exists = true
                     break
                 }
             }
             if (!exists) {
-                val entry = JSONObject()
-                entry.put("taskId", taskId)
-                entry.put("action", "complete")
-                entry.put("at", System.currentTimeMillis())
-                pending.put(entry)
+                val act = JSONObject()
+                act.put("taskId", taskId)
+                act.put("action", "complete")
+                act.put("at", System.currentTimeMillis())
+                pend.put(act)
+                prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
             }
-            prefs.edit()
-                .putString(KEY_TASKS, next.toString())
-                .putString(KEY_PENDING, pending.toString())
-                .apply()
         } catch (_: Exception) {
         }
     }
@@ -494,18 +2185,18 @@ object StarHelmWidgetStore {
     fun removePendingActions(context: Context, taskIdsJson: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         try {
-            val toRemove = HashSet<String>()
-            val rmArr = JSONArray(taskIdsJson)
-            for (i in 0 until rmArr.length()) {
-                val s = rmArr.optString(i)
-                if (s.isNotBlank()) toRemove.add(s)
+            val idsArr = JSONArray(taskIdsJson)
+            val removeSet = HashSet<String>()
+            for (i in 0 until idsArr.length()) {
+                val id = idsArr.optString(i)
+                if (id.isNotBlank()) removeSet.add(id)
             }
-            if (toRemove.isEmpty()) return
-            val curArr = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+            if (removeSet.isEmpty()) return
+            val pendArr = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
             val kept = JSONArray()
-            for (i in 0 until curArr.length()) {
-                val obj = curArr.optJSONObject(i) ?: continue
-                if (!toRemove.contains(obj.optString("taskId"))) {
+            for (i in 0 until pendArr.length()) {
+                val obj = pendArr.optJSONObject(i) ?: continue
+                if (!removeSet.contains(obj.optString("taskId"))) {
                     kept.put(obj)
                 }
             }
@@ -541,19 +2232,24 @@ class StarHelmWidgetActionActivity : Activity() {
         super.onCreate(savedInstanceState)
         val itemAction = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION) ?: "open"
         val taskId = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_TASK_ID) ?: ""
-        Log.i("StarHelmWidget", "ActionActivity action=$itemAction taskId=$taskId")
+        val listSource = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE) ?: "widget"
+        Log.i("StarHelmWidget", "ActionActivity action=$itemAction taskId=$taskId src=$listSource")
         if (itemAction == "toggle" && taskId.isNotBlank()) {
             StarHelmWidgetStore.markTaskCompletedOffline(applicationContext, taskId)
-            StarHelmWidgetProvider.updateAllWidgets(applicationContext)
+            StarHelmWidgetStore.updateAllWidgetTypes(applicationContext)
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_complete", force = true)
         } else if (taskId.isNotBlank()) {
-            val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("starhelm://task/" + Uri.encode(taskId))).apply {
-                setClassName(packageName, "$packageName.MainActivity")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_open_detail", force = false)
+            // TickTick-aligned: show rich swipeable floating Task Detail overlay over Home Screen (NO jump to MainActivity!)
+            val peekIntent = Intent(this, StarHelmWidgetTaskDetailActivity::class.java).apply {
+                putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, taskId)
+                putExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE, listSource)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             try {
-                startActivity(openIntent)
+                startActivity(peekIntent)
             } catch (e: Exception) {
-                Log.e("StarHelmWidget", "Failed to open task $taskId", e)
+                Log.e("StarHelmWidget", "Failed to open task quick-peek $taskId", e)
             }
         }
         finish()
@@ -571,10 +2267,12 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
 import dev.starhelm.mobile.R
@@ -584,15 +2282,17 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
     companion object {
         private const val TAG = "StarHelmWidget"
         const val ACTION_SWITCH_VIEW = "dev.starhelm.mobile.widget.ACTION_SWITCH_VIEW"
+        const val ACTION_SET_STATUS = "dev.starhelm.mobile.widget.ACTION_SET_STATUS"
+        const val EXTRA_STATUS = "status_filter"
         const val EXTRA_ITEM_ACTION = "item_action"
         const val EXTRA_TASK_ID = "task_id"
+        const val EXTRA_LIST_SOURCE = "list_source"
 
         fun updateAllWidgets(context: Context) {
             try {
                 val mgr = AppWidgetManager.getInstance(context)
                 val cn = ComponentName(context, StarHelmWidgetProvider::class.java)
                 val ids = mgr.getAppWidgetIds(cn)
-                Log.i(TAG, "updateAllWidgets ids=\${ids.joinToString(",")}")
                 if (ids.isEmpty()) return
                 for (id in ids) {
                     updateAppWidget(context, mgr, id)
@@ -606,7 +2306,7 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun mutableFlags(): Int {
+        internal fun mutableFlags(): Int {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
             } else {
@@ -614,7 +2314,7 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun immutableFlags(): Int {
+        internal fun immutableFlags(): Int {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             } else {
@@ -622,57 +2322,137 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun mainActivityIntent(context: Context, uriString: String): Intent {
+        internal fun mainActivityIntent(context: Context, uriString: String): Intent {
             return Intent(Intent.ACTION_VIEW, Uri.parse(uriString)).apply {
                 setClassName(context.packageName, "\${context.packageName}.MainActivity")
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
         }
 
+        internal fun quickAddIntent(context: Context, presetDue: String = ""): Intent {
+            return Intent(context, StarHelmWidgetQuickAddActivity::class.java).apply {
+                if (presetDue.isNotBlank()) {
+                    putExtra(StarHelmWidgetQuickAddActivity.EXTRA_PRESET_DUE, presetDue)
+                }
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+
+        internal fun calendarPopupIntent(context: Context): Intent {
+            return Intent(context, StarHelmWidgetCalendarPopupActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+
+        internal fun settingsIntent(context: Context, appWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID): Intent {
+            return Intent(context, StarHelmWidgetConfigActivity::class.java).apply {
+                if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                }
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+
+        internal fun viewPickerIntent(context: Context): Intent {
+            return Intent(context, StarHelmWidgetViewPickerActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+
+        private fun bindStatusPill(
+            context: Context,
+            views: RemoteViews,
+            cfg: WidgetAppearanceConfig,
+            scaleComp: Float,
+            viewId: Int,
+            statusKey: String,
+            curStatus: String,
+            reqCode: Int,
+        ) {
+            val active = curStatus == statusKey
+            views.setInt(viewId, "setBackgroundResource", if (active) R.drawable.widget_pill_active else cfg.pillInactiveBg())
+            val activeTxt = if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
+            views.setTextColor(viewId, if (active) activeTxt else cfg.secondaryTextColor())
+            views.setTextViewTextSize(viewId, TypedValue.COMPLEX_UNIT_SP, cfg.pillSp() * scaleComp)
+            val intent = Intent(context, StarHelmWidgetProvider::class.java).apply {
+                action = ACTION_SET_STATUS
+                putExtra(EXTRA_STATUS, statusKey)
+            }
+            views.setOnClickPendingIntent(viewId, PendingIntent.getBroadcast(context, reqCode, intent, immutableFlags()))
+        }
+
         fun updateAppWidget(context: Context, mgr: AppWidgetManager, appWidgetId: Int) {
             try {
+                val cfg = StarHelmWidgetStore.getConfig(context)
+                val comp = StarHelmWidgetStore.launcherScaleCompensation(mgr, appWidgetId)
                 val views = RemoteViews(context.packageName, R.layout.widget_starhelm)
+                StarHelmWidgetStore.applyBackground(views, cfg, false)
+
                 val curView = StarHelmWidgetStore.getCurrentView(context)
-                val items = StarHelmWidgetStore.loadFilteredItems(context, curView, 40)
+                val curStatus = StarHelmWidgetStore.getStatusFilter(context)
+                val items = StarHelmWidgetStore.loadFilteredItems(context, curView, curStatus, 50)
 
-                views.setTextViewText(R.id.widget_view_title, StarHelmWidgetStore.viewDisplayLabel(curView))
+                views.setTextViewText(
+                    R.id.widget_view_title,
+                    "\${StarHelmWidgetStore.viewDisplayLabel(curView)} · \${items.size}"
+                )
+                views.setTextColor(R.id.widget_view_title, cfg.primaryTextColor())
+                views.setTextViewTextSize(R.id.widget_view_title, TypedValue.COMPLEX_UNIT_SP, cfg.headerSp() * comp)
+                views.setImageViewResource(R.id.widget_view_chevron, cfg.iconChevron())
+                views.setImageViewResource(R.id.widget_btn_calendar, cfg.iconCalendar())
+                views.setImageViewResource(R.id.widget_btn_add, cfg.iconAdd())
+                views.setImageViewResource(R.id.widget_btn_settings, cfg.iconSettings())
                 views.setTextViewText(R.id.widget_empty, StarHelmWidgetStore.emptyMessageForView(curView))
+                views.setTextColor(R.id.widget_empty, cfg.mutedTextColor())
+                views.setTextViewTextSize(R.id.widget_empty, TypedValue.COMPLEX_UNIT_SP, cfg.calSubSp() * comp)
+                views.setViewVisibility(R.id.widget_status_strip, if (cfg.showStatusBar) View.VISIBLE else View.GONE)
 
-                // View switcher header click (explicit broadcast)
-                val switchIntent = Intent(context, StarHelmWidgetProvider::class.java).apply {
-                    action = ACTION_SWITCH_VIEW
-                }
-                val switchPi = PendingIntent.getBroadcast(context, 101, switchIntent, immutableFlags())
-                views.setOnClickPendingIntent(R.id.widget_view_switcher, switchPi)
-                views.setOnClickPendingIntent(R.id.widget_view_title, switchPi)
-                views.setOnClickPendingIntent(R.id.widget_view_chevron, switchPi)
+                // Time scope switcher header click -> Floating Dropdown Popover (1-tap jump to 今天/明天/最近7天/所有!)
+                val pickerPi = PendingIntent.getActivity(
+                    context,
+                    101,
+                    viewPickerIntent(context),
+                    immutableFlags()
+                )
+                views.setOnClickPendingIntent(R.id.widget_view_switcher, pickerPi)
+                views.setOnClickPendingIntent(R.id.widget_view_title, pickerPi)
+                views.setOnClickPendingIntent(R.id.widget_view_chevron, pickerPi)
 
-                // Quick-add (+) launches MainActivity directly into Quick-Add sheet
+                // Status filter strip clicks
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_all, "all", curStatus, 120)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_inbox, "inbox", curStatus, 121)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_running, "running", curStatus, 122)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_review, "review", curStatus, 123)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_other, "other", curStatus, 124)
+
+                // Calendar button -> Floating translucent Monthly Calendar overlay (NO MainActivity jump!)
+                val calPi = PendingIntent.getActivity(
+                    context,
+                    105,
+                    calendarPopupIntent(context),
+                    immutableFlags()
+                )
+                views.setOnClickPendingIntent(R.id.widget_btn_calendar, calPi)
+
+                // Quick-add (+) -> Floating translucent Quick-Add dialog over Home Screen (NO MainActivity jump!)
                 val addPi = PendingIntent.getActivity(
                     context,
                     102,
-                    mainActivityIntent(context, "starhelm://quick-add"),
+                    quickAddIntent(context),
                     immutableFlags()
                 )
                 views.setOnClickPendingIntent(R.id.widget_btn_add, addPi)
+                views.setOnClickPendingIntent(R.id.widget_empty, addPi)
 
-                // More (⋮) & header empty space open Tasks list directly
-                val openTasksPi = PendingIntent.getActivity(
+                // Settings gear -> TickTick-style Widget Settings Activity (spacer left inert to prevent accidental taps)
+                val settingsPi = PendingIntent.getActivity(
                     context,
                     103,
-                    mainActivityIntent(context, "starhelm://tasks"),
+                    settingsIntent(context, appWidgetId),
                     immutableFlags()
                 )
-                views.setOnClickPendingIntent(R.id.widget_btn_refresh, openTasksPi)
-                views.setOnClickPendingIntent(R.id.widget_header_spacer, openTasksPi)
+                views.setOnClickPendingIntent(R.id.widget_btn_settings, settingsPi)
 
-                // Empty state tap opens Quick-Add (or switches view in review mode)
-                views.setOnClickPendingIntent(
-                    R.id.widget_empty,
-                    if (curView == "review") switchPi else addPi
-                )
-
-                // Explicitly toggle empty vs list visibility so the widget is NEVER a blank void
                 if (items.isEmpty()) {
                     views.setViewVisibility(R.id.widget_list, View.GONE)
                     views.setViewVisibility(R.id.widget_empty, View.VISIBLE)
@@ -681,7 +2461,6 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                     views.setViewVisibility(R.id.widget_empty, View.GONE)
                 }
 
-                // Collection item click template via dedicated NoDisplay Activity
                 val itemTemplate = Intent(context, StarHelmWidgetActionActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 }
@@ -691,12 +2470,15 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 )
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    // Android 12–16 native RemoteCollectionItems: zero RemoteViewsService bind lag, immune to background freeze!
+                    val styleKey = "\${cfg.fontSize}_\${cfg.theme}_\${cfg.showDueDate}_\${(comp * 100).toInt()}"
                     val builder = RemoteViews.RemoteCollectionItems.Builder()
                         .setHasStableIds(true)
                         .setViewTypeCount(1)
                     for (item in items) {
-                        builder.addItem(item.id.hashCode().toLong(), StarHelmWidgetStore.buildItemRemoteViews(context, item, curView))
+                        builder.addItem(
+                            "\${item.id}_\$styleKey".hashCode().toLong(),
+                            StarHelmWidgetStore.buildItemRemoteViews(context, item, curView, comp)
+                        )
                     }
                     views.setRemoteAdapter(R.id.widget_list, builder.build())
                 } else {
@@ -710,15 +2492,18 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 }
 
                 mgr.updateAppWidget(appWidgetId, views)
-                Log.i(TAG, "updateAppWidget id=$appWidgetId view=$curView items=\${items.size} api=\${Build.VERSION.SDK_INT}")
             } catch (e: Exception) {
                 Log.e(TAG, "updateAppWidget id=$appWidgetId failed", e)
             }
         }
     }
 
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+    }
+
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        Log.i(TAG, "onUpdate ids=\${appWidgetIds.joinToString(",")}")
         for (appWidgetId in appWidgetIds) {
             updateAppWidget(context, appWidgetManager, appWidgetId)
         }
@@ -726,25 +2511,647 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             @Suppress("DEPRECATION")
             appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widget_list)
         }
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+        StarHelmWidgetSyncScheduler.triggerImmediate(context, "list_on_update", force = false)
     }
 
-    override fun onAppWidgetOptionsChanged(
-        context: Context,
-        appWidgetManager: AppWidgetManager,
-        appWidgetId: Int,
-        newOptions: Bundle
-    ) {
+    override fun onAppWidgetOptionsChanged(context: Context, appWidgetManager: AppWidgetManager, appWidgetId: Int, newOptions: Bundle) {
         super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
         updateAppWidget(context, appWidgetManager, appWidgetId)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == ACTION_SWITCH_VIEW) {
-            val next = StarHelmWidgetStore.cycleView(context)
-            Log.i(TAG, "ACTION_SWITCH_VIEW -> $next")
-            updateAllWidgets(context)
+        when (intent.action) {
+            ACTION_SWITCH_VIEW -> {
+                StarHelmWidgetStore.cycleView(context)
+                updateAllWidgets(context)
+                StarHelmWidgetSyncScheduler.triggerImmediate(context, "list_switch_view", force = false)
+            }
+            ACTION_SET_STATUS -> {
+                val st = intent.getStringExtra(EXTRA_STATUS) ?: "all"
+                StarHelmWidgetStore.setStatusFilter(context, st)
+                updateAllWidgets(context)
+                StarHelmWidgetSyncScheduler.triggerImmediate(context, "list_set_status", force = false)
+            }
         }
+    }
+}
+`;
+
+const WIDGET_CALENDAR_PROVIDER_KT = `package dev.starhelm.mobile.widget
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.util.TypedValue
+import android.view.View
+import android.widget.RemoteViews
+import dev.starhelm.mobile.R
+import java.util.Calendar
+
+class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
+
+    companion object {
+        private const val TAG = "StarHelmCalWidget"
+        const val ACTION_CAL_PREV = "dev.starhelm.mobile.widget.ACTION_CAL_PREV"
+        const val ACTION_CAL_NEXT = "dev.starhelm.mobile.widget.ACTION_CAL_NEXT"
+        const val ACTION_CAL_TODAY = "dev.starhelm.mobile.widget.ACTION_CAL_TODAY"
+        const val ACTION_CAL_SELECT_DAY = "dev.starhelm.mobile.widget.ACTION_CAL_SELECT_DAY"
+        const val EXTRA_YMD = "selected_ymd"
+
+        private val WK_IDS = intArrayOf(
+            R.id.cal_wk_0, R.id.cal_wk_1, R.id.cal_wk_2,
+            R.id.cal_wk_3, R.id.cal_wk_4, R.id.cal_wk_5, R.id.cal_wk_6
+        )
+        private val ROW_IDS = intArrayOf(
+            R.id.cal_row_0, R.id.cal_row_1, R.id.cal_row_2,
+            R.id.cal_row_3, R.id.cal_row_4, R.id.cal_row_5
+        )
+        private val CELL_IDS = intArrayOf(
+            R.id.cal_cell_0, R.id.cal_cell_1, R.id.cal_cell_2, R.id.cal_cell_3, R.id.cal_cell_4, R.id.cal_cell_5, R.id.cal_cell_6,
+            R.id.cal_cell_7, R.id.cal_cell_8, R.id.cal_cell_9, R.id.cal_cell_10, R.id.cal_cell_11, R.id.cal_cell_12, R.id.cal_cell_13,
+            R.id.cal_cell_14, R.id.cal_cell_15, R.id.cal_cell_16, R.id.cal_cell_17, R.id.cal_cell_18, R.id.cal_cell_19, R.id.cal_cell_20,
+            R.id.cal_cell_21, R.id.cal_cell_22, R.id.cal_cell_23, R.id.cal_cell_24, R.id.cal_cell_25, R.id.cal_cell_26, R.id.cal_cell_27,
+            R.id.cal_cell_28, R.id.cal_cell_29, R.id.cal_cell_30, R.id.cal_cell_31, R.id.cal_cell_32, R.id.cal_cell_33, R.id.cal_cell_34,
+            R.id.cal_cell_35, R.id.cal_cell_36, R.id.cal_cell_37, R.id.cal_cell_38, R.id.cal_cell_39, R.id.cal_cell_40, R.id.cal_cell_41
+        )
+        private val DAY_IDS = intArrayOf(
+            R.id.cal_day_0, R.id.cal_day_1, R.id.cal_day_2, R.id.cal_day_3, R.id.cal_day_4, R.id.cal_day_5, R.id.cal_day_6,
+            R.id.cal_day_7, R.id.cal_day_8, R.id.cal_day_9, R.id.cal_day_10, R.id.cal_day_11, R.id.cal_day_12, R.id.cal_day_13,
+            R.id.cal_day_14, R.id.cal_day_15, R.id.cal_day_16, R.id.cal_day_17, R.id.cal_day_18, R.id.cal_day_19, R.id.cal_day_20,
+            R.id.cal_day_21, R.id.cal_day_22, R.id.cal_day_23, R.id.cal_day_24, R.id.cal_day_25, R.id.cal_day_26, R.id.cal_day_27,
+            R.id.cal_day_28, R.id.cal_day_29, R.id.cal_day_30, R.id.cal_day_31, R.id.cal_day_32, R.id.cal_day_33, R.id.cal_day_34,
+            R.id.cal_day_35, R.id.cal_day_36, R.id.cal_day_37, R.id.cal_day_38, R.id.cal_day_39, R.id.cal_day_40, R.id.cal_day_41
+        )
+        private val TAG_IDS = intArrayOf(
+            R.id.cal_tag_0, R.id.cal_tag_1, R.id.cal_tag_2, R.id.cal_tag_3, R.id.cal_tag_4, R.id.cal_tag_5, R.id.cal_tag_6,
+            R.id.cal_tag_7, R.id.cal_tag_8, R.id.cal_tag_9, R.id.cal_tag_10, R.id.cal_tag_11, R.id.cal_tag_12, R.id.cal_tag_13,
+            R.id.cal_tag_14, R.id.cal_tag_15, R.id.cal_tag_16, R.id.cal_tag_17, R.id.cal_tag_18, R.id.cal_tag_19, R.id.cal_tag_20,
+            R.id.cal_tag_21, R.id.cal_tag_22, R.id.cal_tag_23, R.id.cal_tag_24, R.id.cal_tag_25, R.id.cal_tag_26, R.id.cal_tag_27,
+            R.id.cal_tag_28, R.id.cal_tag_29, R.id.cal_tag_30, R.id.cal_tag_31, R.id.cal_tag_32, R.id.cal_tag_33, R.id.cal_tag_34,
+            R.id.cal_tag_35, R.id.cal_tag_36, R.id.cal_tag_37, R.id.cal_tag_38, R.id.cal_tag_39, R.id.cal_tag_40, R.id.cal_tag_41
+        )
+        private val WEEKDAYS_CN = arrayOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
+
+        fun updateAllWidgets(context: Context) {
+            try {
+                val mgr = AppWidgetManager.getInstance(context)
+                val cn = ComponentName(context, StarHelmCalendarWidgetProvider::class.java)
+                val ids = mgr.getAppWidgetIds(cn)
+                if (ids.isEmpty()) return
+                for (id in ids) {
+                    updateAppWidget(context, mgr, id)
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                    @Suppress("DEPRECATION")
+                    mgr.notifyAppWidgetViewDataChanged(ids, R.id.cal_agenda_list)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "updateAllWidgets failed", e)
+            }
+        }
+
+        fun updateAppWidget(context: Context, mgr: AppWidgetManager, appWidgetId: Int) {
+            try {
+                val cfg = StarHelmWidgetStore.getConfig(context)
+                val comp = StarHelmWidgetStore.launcherScaleCompensation(mgr, appWidgetId)
+                val gridComp = (comp * 0.90f).coerceIn(1f, 1.24f)
+                val views = RemoteViews(context.packageName, R.layout.widget_starhelm_calendar)
+                StarHelmWidgetStore.applyBackground(views, cfg, false)
+
+                val (year, month, selectedYmd) = StarHelmWidgetStore.getCalendarState(context)
+                val now = Calendar.getInstance()
+                val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+
+                views.setTextViewText(R.id.cal_month_title, "\${year}年\${month + 1}月")
+                views.setTextColor(R.id.cal_month_title, cfg.primaryTextColor())
+                views.setTextViewTextSize(R.id.cal_month_title, TypedValue.COMPLEX_UNIT_SP, (cfg.headerSp() - 1f) * comp)
+                views.setTextViewTextSize(R.id.cal_btn_today, TypedValue.COMPLEX_UNIT_SP, cfg.calMetaSp() * gridComp)
+                views.setImageViewResource(R.id.cal_btn_prev, cfg.iconPrev())
+                views.setImageViewResource(R.id.cal_btn_next, cfg.iconNext())
+                views.setImageViewResource(R.id.cal_btn_add, cfg.iconAdd())
+                views.setImageViewResource(R.id.cal_btn_settings, cfg.iconSettings())
+                for (wkId in WK_IDS) {
+                    views.setTextViewTextSize(wkId, TypedValue.COMPLEX_UNIT_SP, cfg.calMetaSp() * gridComp)
+                    views.setTextColor(wkId, cfg.secondaryTextColor())
+                }
+                views.setTextColor(R.id.cal_agenda_title, cfg.primaryTextColor())
+                views.setTextViewTextSize(R.id.cal_agenda_title, TypedValue.COMPLEX_UNIT_SP, cfg.calSubSp() * comp)
+                views.setTextViewTextSize(R.id.cal_agenda_add, TypedValue.COMPLEX_UNIT_SP, (cfg.calSubSp() - 0.5f) * comp)
+                views.setTextColor(R.id.cal_agenda_empty, cfg.mutedTextColor())
+                views.setTextViewTextSize(R.id.cal_agenda_empty, TypedValue.COMPLEX_UNIT_SP, (cfg.calSubSp() - 0.5f) * comp)
+
+                // Header clicks -> Floating Monthly Calendar Popup + Floating Quick-Add + Widget Settings (ZERO MainActivity jump!)
+                views.setOnClickPendingIntent(
+                    R.id.cal_month_title,
+                    PendingIntent.getActivity(
+                        context,
+                        201,
+                        StarHelmWidgetProvider.calendarPopupIntent(context),
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+                views.setOnClickPendingIntent(
+                    R.id.cal_btn_settings,
+                    PendingIntent.getActivity(
+                        context,
+                        207,
+                        StarHelmWidgetProvider.settingsIntent(context, appWidgetId),
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+                views.setOnClickPendingIntent(
+                    R.id.cal_btn_prev,
+                    PendingIntent.getBroadcast(
+                        context,
+                        202,
+                        Intent(context, StarHelmCalendarWidgetProvider::class.java).apply { action = ACTION_CAL_PREV },
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+                views.setOnClickPendingIntent(
+                    R.id.cal_btn_today,
+                    PendingIntent.getBroadcast(
+                        context,
+                        203,
+                        Intent(context, StarHelmCalendarWidgetProvider::class.java).apply { action = ACTION_CAL_TODAY },
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+                views.setOnClickPendingIntent(
+                    R.id.cal_btn_next,
+                    PendingIntent.getBroadcast(
+                        context,
+                        204,
+                        Intent(context, StarHelmCalendarWidgetProvider::class.java).apply { action = ACTION_CAL_NEXT },
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+
+                val addForDayPi = PendingIntent.getActivity(
+                    context,
+                    205,
+                    StarHelmWidgetProvider.quickAddIntent(context, selectedYmd),
+                    StarHelmWidgetProvider.immutableFlags()
+                )
+                views.setOnClickPendingIntent(R.id.cal_btn_add, addForDayPi)
+                views.setOnClickPendingIntent(R.id.cal_agenda_add, addForDayPi)
+                views.setOnClickPendingIntent(R.id.cal_agenda_empty, addForDayPi)
+
+                // Group active tasks by YYYY-MM-DD
+                val allTasks = StarHelmWidgetStore.loadAllActiveItems(context)
+                val byDate = HashMap<String, ArrayList<WidgetTaskItem>>()
+                for (t in allTasks) {
+                    if (t.dueYmd.isNotBlank()) {
+                        byDate.getOrPut(t.dueYmd) { ArrayList() }.add(t)
+                    }
+                }
+
+                val firstCal = Calendar.getInstance().apply { set(year, month, 1) }
+                val startWd = (firstCal.get(Calendar.DAY_OF_WEEK) + 5) % 7 // Mon=0 .. Sun=6
+                val daysInMonth = firstCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+                val needSixRows = (startWd + daysInMonth) > 35
+                views.setViewVisibility(ROW_IDS[5], if (needSixRows) View.VISIBLE else View.GONE)
+
+                val cursor = Calendar.getInstance().apply {
+                    set(year, month, 1)
+                    add(Calendar.DAY_OF_MONTH, -startWd)
+                }
+
+                val totalCells = if (needSixRows) 42 else 35
+                for (i in 0 until totalCells) {
+                    val cy = cursor.get(Calendar.YEAR)
+                    val cm = cursor.get(Calendar.MONTH)
+                    val cd = cursor.get(Calendar.DAY_OF_MONTH)
+                    val cellYmd = StarHelmWidgetStore.formatYmd(cy, cm, cd)
+                    val inMonth = (cm == month)
+                    val isToday = (cellYmd == todayYmd)
+                    val isSelected = (cellYmd == selectedYmd)
+
+                    views.setTextViewText(DAY_IDS[i], cd.toString())
+                    views.setTextViewTextSize(DAY_IDS[i], TypedValue.COMPLEX_UNIT_SP, cfg.calDaySp() * gridComp)
+                    views.setInt(
+                        CELL_IDS[i],
+                        "setBackgroundResource",
+                        if (isSelected) R.drawable.widget_cal_cell_selected else cfg.calCellNormalBg()
+                    )
+                    views.setInt(
+                        DAY_IDS[i],
+                        "setBackgroundResource",
+                        if (isToday) R.drawable.widget_today_circle else 0
+                    )
+                    views.setTextColor(
+                        DAY_IDS[i],
+                        when {
+                            isToday -> Color.WHITE
+                            inMonth -> cfg.primaryTextColor()
+                            else -> if (cfg.isLight()) Color.parseColor("#9DA5B4") else Color.parseColor("#565E70")
+                        }
+                    )
+
+                    val dayItems = byDate[cellYmd]
+                    if (dayItems != null && dayItems.isNotEmpty()) {
+                        val top = dayItems[0]
+                        val tagBg = when {
+                            top.priority >= 5 -> R.drawable.widget_tag_p5
+                            top.priority >= 3 -> R.drawable.widget_tag_p3
+                            else -> R.drawable.widget_tag_p1
+                        }
+                        val tagColor = when {
+                            top.priority >= 5 -> Color.parseColor("#FFD4D1")
+                            top.priority >= 3 -> Color.parseColor("#FFF0BF")
+                            else -> Color.parseColor("#CFE2FF")
+                        }
+                        val tagTxt = if (dayItems.size > 1) "\${dayItems.size}项" else top.title.take(3)
+                        views.setViewVisibility(TAG_IDS[i], View.VISIBLE)
+                        views.setInt(TAG_IDS[i], "setBackgroundResource", tagBg)
+                        views.setTextColor(TAG_IDS[i], tagColor)
+                        views.setTextViewTextSize(TAG_IDS[i], TypedValue.COMPLEX_UNIT_SP, ((cfg.calMetaSp() - 1f) * gridComp).coerceAtLeast(11f))
+                        views.setTextViewText(TAG_IDS[i], tagTxt)
+                    } else {
+                        views.setViewVisibility(TAG_IDS[i], View.INVISIBLE)
+                        views.setTextViewText(TAG_IDS[i], "")
+                    }
+
+                    val selectIntent = Intent(context, StarHelmCalendarWidgetProvider::class.java).apply {
+                        action = ACTION_CAL_SELECT_DAY
+                        putExtra(EXTRA_YMD, cellYmd)
+                    }
+                    views.setOnClickPendingIntent(
+                        CELL_IDS[i],
+                        PendingIntent.getBroadcast(context, 300 + i, selectIntent, StarHelmWidgetProvider.immutableFlags())
+                    )
+
+                    cursor.add(Calendar.DAY_OF_MONTH, 1)
+                }
+
+                // Bottom selected-day agenda header & live list
+                val selItems = byDate[selectedYmd] ?: emptyList()
+                val selLabel = buildSelectedDayHeader(selectedYmd, todayYmd, selItems.size)
+                views.setTextViewText(R.id.cal_agenda_title, selLabel)
+
+                if (selItems.isEmpty()) {
+                    views.setViewVisibility(R.id.cal_agenda_list, View.GONE)
+                    views.setViewVisibility(R.id.cal_agenda_empty, View.VISIBLE)
+                } else {
+                    views.setViewVisibility(R.id.cal_agenda_list, View.VISIBLE)
+                    views.setViewVisibility(R.id.cal_agenda_empty, View.GONE)
+                }
+
+                val itemTemplate = Intent(context, StarHelmWidgetActionActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                views.setPendingIntentTemplate(
+                    R.id.cal_agenda_list,
+                    PendingIntent.getActivity(context, 206, itemTemplate, StarHelmWidgetProvider.mutableFlags())
+                )
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val styleKey = "\${cfg.fontSize}_\${cfg.theme}_\${cfg.showDueDate}_\${(comp * 100).toInt()}"
+                    val builder = RemoteViews.RemoteCollectionItems.Builder()
+                        .setHasStableIds(true)
+                        .setViewTypeCount(1)
+                    for (item in selItems) {
+                        builder.addItem(
+                            "\${item.id}_\$styleKey".hashCode().toLong(),
+                            StarHelmWidgetStore.buildItemRemoteViews(context, item, "calendar", comp)
+                        )
+                    }
+                    views.setRemoteAdapter(R.id.cal_agenda_list, builder.build())
+                } else {
+                    val serviceIntent = Intent(context, StarHelmCalendarWidgetService::class.java).apply {
+                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                        data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+                    }
+                    @Suppress("DEPRECATION")
+                    views.setRemoteAdapter(R.id.cal_agenda_list, serviceIntent)
+                    views.setEmptyView(R.id.cal_agenda_list, R.id.cal_agenda_empty)
+                }
+
+                mgr.updateAppWidget(appWidgetId, views)
+            } catch (e: Exception) {
+                Log.e(TAG, "updateAppWidget id=$appWidgetId failed", e)
+            }
+        }
+
+        private fun buildSelectedDayHeader(ymd: String, todayYmd: String, count: Int): String {
+            val parts = ymd.split("-")
+            if (parts.size != 3) return "$ymd ($count)"
+            val y = parts[0].toIntOrNull() ?: return "$ymd ($count)"
+            val m = parts[1].toIntOrNull() ?: return "$ymd ($count)"
+            val d = parts[2].toIntOrNull() ?: return "$ymd ($count)"
+            val cal = Calendar.getInstance().apply { set(y, m - 1, d) }
+            val wk = WEEKDAYS_CN[cal.get(Calendar.DAY_OF_WEEK) - 1]
+            val rel = if (ymd == todayYmd) " · 今天" else ""
+            return "\${m}月\${d}日 \${wk}\${rel} (\${count})"
+        }
+    }
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+    }
+
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        for (id in appWidgetIds) updateAppWidget(context, appWidgetManager, id)
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+        StarHelmWidgetSyncScheduler.triggerImmediate(context, "cal_on_update", force = false)
+    }
+
+    override fun onAppWidgetOptionsChanged(context: Context, appWidgetManager: AppWidgetManager, appWidgetId: Int, newOptions: Bundle) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+        updateAppWidget(context, appWidgetManager, appWidgetId)
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        when (intent.action) {
+            ACTION_CAL_PREV -> {
+                StarHelmWidgetStore.shiftCalendarMonth(context, -1)
+                updateAllWidgets(context)
+            }
+            ACTION_CAL_NEXT -> {
+                StarHelmWidgetStore.shiftCalendarMonth(context, 1)
+                updateAllWidgets(context)
+            }
+            ACTION_CAL_TODAY -> {
+                StarHelmWidgetStore.resetCalendarToToday(context)
+                updateAllWidgets(context)
+            }
+            ACTION_CAL_SELECT_DAY -> {
+                val ymd = intent.getStringExtra(EXTRA_YMD)
+                if (!ymd.isNullOrBlank()) {
+                    StarHelmWidgetStore.selectCalendarDay(context, ymd)
+                    updateAllWidgets(context)
+                }
+            }
+        }
+    }
+}
+`;
+
+const WIDGET_COMPACT_PROVIDER_KT = `package dev.starhelm.mobile.widget
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.util.Log
+import android.util.TypedValue
+import android.view.View
+import android.widget.RemoteViews
+import dev.starhelm.mobile.R
+import java.util.Calendar
+
+class StarHelmCompactWidgetProvider : AppWidgetProvider() {
+
+    companion object {
+        private const val TAG = "StarHelmCompactWidget"
+        private val WEEKDAYS_CN = arrayOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
+        private val ROW_IDS = intArrayOf(R.id.compact_row_0, R.id.compact_row_1, R.id.compact_row_2)
+        private val CB_IDS = intArrayOf(R.id.compact_cb_0, R.id.compact_cb_1, R.id.compact_cb_2)
+        private val TITLE_IDS = intArrayOf(R.id.compact_title_0, R.id.compact_title_1, R.id.compact_title_2)
+
+        fun updateAllWidgets(context: Context) {
+            try {
+                val mgr = AppWidgetManager.getInstance(context)
+                val ids = mgr.getAppWidgetIds(ComponentName(context, StarHelmCompactWidgetProvider::class.java))
+                for (id in ids) updateAppWidget(context, mgr, id)
+            } catch (e: Exception) {
+                Log.e(TAG, "updateAllWidgets failed", e)
+            }
+        }
+
+        fun updateAppWidget(context: Context, mgr: AppWidgetManager, appWidgetId: Int) {
+            try {
+                val cfg = StarHelmWidgetStore.getConfig(context)
+                val comp = StarHelmWidgetStore.launcherScaleCompensation(mgr, appWidgetId)
+                val views = RemoteViews(context.packageName, R.layout.widget_starhelm_compact)
+                StarHelmWidgetStore.applyBackground(views, cfg, false)
+
+                val now = Calendar.getInstance()
+                val month = now.get(Calendar.MONTH) + 1
+                val day = now.get(Calendar.DAY_OF_MONTH)
+                val wk = WEEKDAYS_CN[now.get(Calendar.DAY_OF_WEEK) - 1]
+
+                val todayItems = StarHelmWidgetStore.loadFilteredItems(context, "today", "all", 50)
+                val overdueCount = todayItems.count { it.overdue }
+
+                views.setTextViewText(R.id.compact_month_wk, "\${month}月 · \${wk}")
+                views.setTextViewText(R.id.compact_day_num, day.toString())
+                views.setTextColor(R.id.compact_day_num, cfg.primaryTextColor())
+                views.setTextViewText(R.id.compact_today_cnt, "今日 \${todayItems.size} 项")
+                views.setTextColor(R.id.compact_today_cnt, cfg.secondaryTextColor())
+                views.setTextColor(R.id.compact_right_title, cfg.secondaryTextColor())
+                views.setTextColor(R.id.compact_empty, cfg.mutedTextColor())
+                views.setImageViewResource(R.id.compact_btn_settings, cfg.iconSettings())
+                views.setImageViewResource(R.id.compact_btn_add, cfg.iconAdd())
+                if (overdueCount > 0) {
+                    views.setViewVisibility(R.id.compact_overdue_pill, View.VISIBLE)
+                    views.setTextViewText(R.id.compact_overdue_pill, "\${overdueCount} 项逾期")
+                } else {
+                    views.setViewVisibility(R.id.compact_overdue_pill, View.GONE)
+                }
+
+                views.setOnClickPendingIntent(
+                    R.id.compact_date_col,
+                    PendingIntent.getActivity(
+                        context,
+                        401,
+                        StarHelmWidgetProvider.calendarPopupIntent(context),
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+                val quickAddPi = PendingIntent.getActivity(
+                    context,
+                    402,
+                    StarHelmWidgetProvider.quickAddIntent(context),
+                    StarHelmWidgetProvider.immutableFlags()
+                )
+                views.setOnClickPendingIntent(R.id.compact_btn_add, quickAddPi)
+                views.setOnClickPendingIntent(R.id.compact_empty, quickAddPi)
+                views.setOnClickPendingIntent(
+                    R.id.compact_btn_settings,
+                    PendingIntent.getActivity(
+                        context,
+                        403,
+                        StarHelmWidgetProvider.settingsIntent(context, appWidgetId),
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+
+                if (todayItems.isEmpty()) {
+                    views.setViewVisibility(R.id.compact_empty, View.VISIBLE)
+                    for (i in 0..2) views.setViewVisibility(ROW_IDS[i], View.GONE)
+                } else {
+                    views.setViewVisibility(R.id.compact_empty, View.GONE)
+                    for (i in 0..2) {
+                        val item = todayItems.getOrNull(i)
+                        if (item != null) {
+                            views.setViewVisibility(ROW_IDS[i], View.VISIBLE)
+                            views.setImageViewResource(CB_IDS[i], StarHelmWidgetStore.checkboxResForPriority(item.priority))
+                            views.setTextViewText(TITLE_IDS[i], item.title)
+                            views.setTextColor(TITLE_IDS[i], cfg.primaryTextColor())
+                            views.setTextViewTextSize(TITLE_IDS[i], TypedValue.COMPLEX_UNIT_SP, (cfg.titleSp() - 1f) * comp)
+
+                            val toggleIntent = Intent(context, StarHelmWidgetActionActivity::class.java).apply {
+                                putExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION, "toggle")
+                                putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            }
+                            views.setOnClickPendingIntent(
+                                CB_IDS[i],
+                                PendingIntent.getActivity(context, 410 + i, toggleIntent, StarHelmWidgetProvider.immutableFlags())
+                            )
+
+                            val openIntent = Intent(context, StarHelmWidgetActionActivity::class.java).apply {
+                                putExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION, "open")
+                                putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
+                                putExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE, "today")
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            }
+                            views.setOnClickPendingIntent(
+                                TITLE_IDS[i],
+                                PendingIntent.getActivity(context, 420 + i, openIntent, StarHelmWidgetProvider.immutableFlags())
+                            )
+                        } else {
+                            views.setViewVisibility(ROW_IDS[i], View.GONE)
+                        }
+                    }
+                }
+
+                mgr.updateAppWidget(appWidgetId, views)
+            } catch (e: Exception) {
+                Log.e(TAG, "updateAppWidget id=$appWidgetId failed", e)
+            }
+        }
+    }
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+    }
+
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        for (id in appWidgetIds) updateAppWidget(context, appWidgetManager, id)
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+        StarHelmWidgetSyncScheduler.triggerImmediate(context, "compact_on_update", force = false)
+    }
+
+    override fun onAppWidgetOptionsChanged(context: Context, appWidgetManager: AppWidgetManager, appWidgetId: Int, newOptions: Bundle) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+        updateAppWidget(context, appWidgetManager, appWidgetId)
+    }
+}
+`;
+
+const WIDGET_QUICKADD_PROVIDER_KT = `package dev.starhelm.mobile.widget
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.os.Bundle
+import android.util.Log
+import android.util.TypedValue
+import android.widget.RemoteViews
+import dev.starhelm.mobile.R
+
+class StarHelmQuickAddWidgetProvider : AppWidgetProvider() {
+
+    companion object {
+        private const val TAG = "StarHelmQuickAddWidget"
+
+        fun updateAllWidgets(context: Context) {
+            try {
+                val mgr = AppWidgetManager.getInstance(context)
+                val ids = mgr.getAppWidgetIds(ComponentName(context, StarHelmQuickAddWidgetProvider::class.java))
+                for (id in ids) updateAppWidget(context, mgr, id)
+            } catch (e: Exception) {
+                Log.e(TAG, "updateAllWidgets failed", e)
+            }
+        }
+
+        fun updateAppWidget(context: Context, mgr: AppWidgetManager, appWidgetId: Int) {
+            try {
+                val cfg = StarHelmWidgetStore.getConfig(context)
+                val comp = StarHelmWidgetStore.launcherScaleCompensation(mgr, appWidgetId)
+                val views = RemoteViews(context.packageName, R.layout.widget_starhelm_quickadd)
+                StarHelmWidgetStore.applyBackground(views, cfg, true)
+
+                val todayCount = StarHelmWidgetStore.loadFilteredItems(context, "today", "all", 100).size
+                views.setTextViewText(R.id.qa_today_pill, "今 \${todayCount}")
+                views.setTextColor(R.id.qa_input_hint, cfg.primaryTextColor())
+                views.setTextViewTextSize(R.id.qa_input_hint, TypedValue.COMPLEX_UNIT_SP, cfg.titleSp() * comp)
+                views.setTextColor(R.id.qa_today_pill, cfg.secondaryTextColor())
+                views.setInt(R.id.qa_today_pill, "setBackgroundResource", cfg.pillInactiveBg())
+                views.setInt(R.id.qa_btn_calendar, "setBackgroundResource", cfg.pillInactiveBg())
+                views.setInt(R.id.qa_btn_settings, "setBackgroundResource", cfg.pillInactiveBg())
+                views.setImageViewResource(R.id.qa_btn_calendar, cfg.iconCalendar())
+                views.setImageViewResource(R.id.qa_btn_settings, cfg.iconSettings())
+
+                val addPi = PendingIntent.getActivity(
+                    context,
+                    501,
+                    StarHelmWidgetProvider.quickAddIntent(context),
+                    StarHelmWidgetProvider.immutableFlags()
+                )
+                views.setOnClickPendingIntent(R.id.qa_input_hint, addPi)
+                views.setOnClickPendingIntent(R.id.qa_btn_add, addPi)
+
+                val calPi = PendingIntent.getActivity(
+                    context,
+                    503,
+                    StarHelmWidgetProvider.calendarPopupIntent(context),
+                    StarHelmWidgetProvider.immutableFlags()
+                )
+                views.setOnClickPendingIntent(R.id.qa_today_pill, calPi)
+                views.setOnClickPendingIntent(R.id.qa_btn_calendar, calPi)
+
+                views.setOnClickPendingIntent(
+                    R.id.qa_btn_settings,
+                    PendingIntent.getActivity(
+                        context,
+                        504,
+                        StarHelmWidgetProvider.settingsIntent(context, appWidgetId),
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+
+                mgr.updateAppWidget(appWidgetId, views)
+            } catch (e: Exception) {
+                Log.e(TAG, "updateAppWidget id=$appWidgetId failed", e)
+            }
+        }
+    }
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+    }
+
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        for (id in appWidgetIds) updateAppWidget(context, appWidgetManager, id)
+        StarHelmWidgetSyncScheduler.schedulePeriodic(context)
+        StarHelmWidgetSyncScheduler.triggerImmediate(context, "quickadd_on_update", force = false)
+    }
+
+    override fun onAppWidgetOptionsChanged(context: Context, appWidgetManager: AppWidgetManager, appWidgetId: Int, newOptions: Bundle) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+        updateAppWidget(context, appWidgetManager, appWidgetId)
     }
 }
 `;
@@ -770,7 +3177,12 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
-        items = StarHelmWidgetStore.loadFilteredItems(context, StarHelmWidgetStore.getCurrentView(context), 40)
+        items = StarHelmWidgetStore.loadFilteredItems(
+            context,
+            StarHelmWidgetStore.getCurrentView(context),
+            StarHelmWidgetStore.getStatusFilter(context),
+            50
+        )
     }
 
     override fun onDestroy() {
@@ -785,6 +3197,43 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
             return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         }
         return StarHelmWidgetStore.buildItemRemoteViews(context, snap[position], StarHelmWidgetStore.getCurrentView(context))
+    }
+
+    override fun getLoadingView(): RemoteViews? = null
+    override fun getViewTypeCount(): Int = 1
+    override fun getItemId(position: Int): Long = items.getOrNull(position)?.id?.hashCode()?.toLong() ?: position.toLong()
+    override fun hasStableIds(): Boolean = true
+}
+
+class StarHelmCalendarWidgetService : RemoteViewsService() {
+    override fun onGetViewFactory(intent: Intent): RemoteViewsFactory {
+        return StarHelmCalendarWidgetFactory(applicationContext)
+    }
+}
+
+private class StarHelmCalendarWidgetFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
+    @Volatile
+    private var items: List<WidgetTaskItem> = emptyList()
+
+    override fun onCreate() {}
+
+    override fun onDataSetChanged() {
+        val (_, _, selectedYmd) = StarHelmWidgetStore.getCalendarState(context)
+        items = StarHelmWidgetStore.loadItemsForDate(context, selectedYmd)
+    }
+
+    override fun onDestroy() {
+        items = emptyList()
+    }
+
+    override fun getCount(): Int = items.size
+
+    override fun getViewAt(position: Int): RemoteViews {
+        val snap = items
+        if (position < 0 || position >= snap.size) {
+            return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
+        }
+        return StarHelmWidgetStore.buildItemRemoteViews(context, snap[position], "calendar")
     }
 
     override fun getLoadingView(): RemoteViews? = null
@@ -811,7 +3260,8 @@ class StarHelmWidgetBridgeModule(private val reactCtx: ReactApplicationContext) 
     fun updateTasks(tasksJson: String, promise: Promise) {
         try {
             StarHelmWidgetStore.saveTasksJson(reactCtx, tasksJson)
-            StarHelmWidgetProvider.updateAllWidgets(reactCtx)
+            StarHelmWidgetStore.updateAllWidgetTypes(reactCtx)
+            StarHelmWidgetSyncScheduler.schedulePeriodic(reactCtx)
             promise.resolve(true)
         } catch (e: Exception) {
             Log.e("StarHelmWidget", "Bridge updateTasks failed", e)
@@ -845,6 +3295,25 @@ class StarHelmWidgetBridgeModule(private val reactCtx: ReactApplicationContext) 
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("WIDGET_CLEAR_ERR", e)
+        }
+    }
+
+    @ReactMethod
+    fun getPendingCreates(promise: Promise) {
+        try {
+            promise.resolve(StarHelmWidgetStore.getPendingCreatesJson(reactCtx))
+        } catch (e: Exception) {
+            promise.reject("WIDGET_READ_CREATES_ERR", e)
+        }
+    }
+
+    @ReactMethod
+    fun removePendingCreates(idsJson: String, promise: Promise) {
+        try {
+            StarHelmWidgetStore.removePendingCreates(reactCtx, idsJson)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("WIDGET_REMOVE_CREATES_ERR", e)
         }
     }
 }
@@ -889,23 +3358,78 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
     fs.mkdirSync(dir, { recursive: true });
   }
 
+  // Drawables
   fs.writeFileSync(path.join(drawableDir, 'widget_starhelm_bg.xml'), WIDGET_BG_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_bg_dark.xml'), WIDGET_BG_DARK_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_bg_amoled.xml'), WIDGET_BG_AMOLED_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_bg_light.xml'), WIDGET_BG_LIGHT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_capsule_bg.xml'), WIDGET_CAPSULE_BG_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_capsule_dark.xml'), WIDGET_CAPSULE_DARK_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_capsule_amoled.xml'), WIDGET_CAPSULE_AMOLED_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_capsule_light.xml'), WIDGET_CAPSULE_LIGHT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_pill_bg.xml'), WIDGET_PILL_BG_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_pill_light_bg.xml'), WIDGET_PILL_LIGHT_BG_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_pill_active.xml'), WIDGET_PILL_ACTIVE_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_today_circle.xml'), WIDGET_TODAY_CIRCLE_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_cal_cell_selected.xml'), WIDGET_CAL_CELL_SELECTED_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_cal_cell_normal.xml'), WIDGET_CAL_CELL_NORMAL_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_cal_cell_light_normal.xml'), WIDGET_CAL_CELL_LIGHT_NORMAL_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_tag_p5.xml'), WIDGET_TAG_P5_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_tag_p3.xml'), WIDGET_TAG_P3_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_tag_p1.xml'), WIDGET_TAG_P1_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_accent_circle.xml'), WIDGET_ACCENT_CIRCLE_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_overdue_badge.xml'), WIDGET_OVERDUE_BADGE_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_chevron.xml'), ICON_CHEVRON_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_chevron_light.xml'), ICON_CHEVRON_LIGHT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_prev.xml'), ICON_PREV_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_prev_light.xml'), ICON_PREV_LIGHT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_next.xml'), ICON_NEXT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_next_light.xml'), ICON_NEXT_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_add.xml'), ICON_ADD_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_add_light.xml'), ICON_ADD_LIGHT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_calendar.xml'), ICON_CALENDAR_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_calendar_light.xml'), ICON_CALENDAR_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_more.xml'), ICON_MORE_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_settings.xml'), ICON_SETTINGS_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_settings_light.xml'), ICON_SETTINGS_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p5.xml'), makeCheckboxDrawable('#E5534B'), 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p3.xml'), makeCheckboxDrawable('#F0B43C'), 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p1.xml'), makeCheckboxDrawable('#4C8DFF'), 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p0.xml'), makeCheckboxDrawable('#7A808E'), 'utf8');
 
-  fs.writeFileSync(path.join(xmlDir, 'widget_starhelm_info.xml'), WIDGET_INFO_XML, 'utf8');
-  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm.xml'), WIDGET_LAYOUT_XML, 'utf8');
-  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_item.xml'), WIDGET_ITEM_XML, 'utf8');
+  // Provider Metadata XMLs
+  fs.writeFileSync(path.join(xmlDir, 'widget_starhelm_info.xml'), WIDGET_LIST_INFO_XML, 'utf8');
+  fs.writeFileSync(path.join(xmlDir, 'widget_calendar_info.xml'), WIDGET_CALENDAR_INFO_XML, 'utf8');
+  fs.writeFileSync(path.join(xmlDir, 'widget_compact_info.xml'), WIDGET_COMPACT_INFO_XML, 'utf8');
+  fs.writeFileSync(path.join(xmlDir, 'widget_quickadd_info.xml'), WIDGET_QUICKADD_INFO_XML, 'utf8');
 
+  // Layouts + Picker Previews
+  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm.xml'), WIDGET_LAYOUT_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_preview.xml'), WIDGET_LIST_PREVIEW_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_item.xml'), WIDGET_ITEM_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_calendar.xml'), WIDGET_CALENDAR_LAYOUT_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_calendar_preview.xml'), WIDGET_CALENDAR_PREVIEW_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_compact.xml'), WIDGET_COMPACT_LAYOUT_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_compact_preview.xml'), WIDGET_COMPACT_PREVIEW_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_quickadd.xml'), WIDGET_QUICKADD_LAYOUT_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_quickadd_preview.xml'), WIDGET_QUICKADD_PREVIEW_XML, 'utf8');
+
+  // Kotlin Sources
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetStore.kt'), WIDGET_STORE_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetActionActivity.kt'), WIDGET_ACTION_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetConfigActivity.kt'), WIDGET_CONFIG_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetQuickAddActivity.kt'), WIDGET_QUICKADD_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetCalendarPopupActivity.kt'), WIDGET_CALENDAR_POPUP_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmMarkdownRenderer.kt'), WIDGET_MARKDOWN_RENDERER_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetImageViewerActivity.kt'), WIDGET_IMAGE_VIEWER_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetTaskDetailActivity.kt'), WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetViewPickerActivity.kt'), WIDGET_VIEW_PICKER_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetProvider.kt'), WIDGET_PROVIDER_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmCalendarWidgetProvider.kt'), WIDGET_CALENDAR_PROVIDER_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmCompactWidgetProvider.kt'), WIDGET_COMPACT_PROVIDER_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmQuickAddWidgetProvider.kt'), WIDGET_QUICKADD_PROVIDER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetService.kt'), WIDGET_SERVICE_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetSyncWorker.kt'), WIDGET_SYNC_WORKER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetBridgeModule.kt'), WIDGET_BRIDGE_MODULE_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetBridgePackage.kt'), WIDGET_BRIDGE_PACKAGE_KT, 'utf8');
 }
@@ -939,8 +3463,51 @@ function patchMainApplicationSource(src) {
   return out;
 }
 
+function ensureWidgetReceiver(app, name, label, infoResource) {
+  app.receiver = app.receiver || [];
+  const existing = app.receiver.find(r => r?.$?.['android:name'] === name);
+  if (existing) {
+    existing.$['android:label'] = label;
+    return;
+  }
+  app.receiver.push({
+    $: {
+      'android:name': name,
+      'android:exported': 'true',
+      'android:label': label,
+    },
+    'intent-filter': [
+      {
+        action: [{ $: { 'android:name': 'android.appwidget.action.APPWIDGET_UPDATE' } }],
+      },
+    ],
+    'meta-data': [
+      {
+        $: {
+          'android:name': 'android.appwidget.provider',
+          'android:resource': infoResource,
+        },
+      },
+    ],
+  });
+}
+
+function ensureWidgetService(app, name) {
+  app.service = app.service || [];
+  const exists = app.service.some(s => s?.$?.['android:name'] === name);
+  if (exists) return;
+  app.service.push({
+    $: {
+      'android:name': name,
+      'android:permission': 'android.permission.BIND_REMOTEVIEWS',
+      'android:exported': 'false',
+    },
+  });
+}
+
 function withStarHelmWidget(config) {
   let withAndroidManifest;
+  let withAppBuildGradle;
   let withDangerousMod;
   let withMainApplication;
   let withStringsXml;
@@ -948,6 +3515,7 @@ function withStarHelmWidget(config) {
   try {
     ({
       withAndroidManifest,
+      withAppBuildGradle,
       withDangerousMod,
       withMainApplication,
       withStringsXml,
@@ -955,6 +3523,18 @@ function withStarHelmWidget(config) {
     } = require('@expo/config-plugins'));
   } catch {
     return config;
+  }
+
+  if (withAppBuildGradle) {
+    config = withAppBuildGradle(config, cfg => {
+      if (cfg.modResults?.contents && !cfg.modResults.contents.includes('androidx.work:work-runtime-ktx')) {
+        cfg.modResults.contents = cfg.modResults.contents.replace(
+          /implementation\("com\.facebook\.react:react-android"\)/,
+          'implementation("com.facebook.react:react-android")\n    implementation("androidx.work:work-runtime-ktx:2.9.1")',
+        );
+      }
+      return cfg;
+    });
   }
 
   config = withDangerousMod(config, [
@@ -971,7 +3551,19 @@ function withStarHelmWidget(config) {
         [
           {
             $: { name: 'widget_starhelm_description', translatable: 'false' },
-            _: '星舵待办清单（支持桌面勾选、AI 快建与离线同步）',
+            _: '星舵待办清单（时间/状态筛选、勾选完成与 AI 快建）',
+          },
+          {
+            $: { name: 'widget_calendar_description', translatable: 'false' },
+            _: '星舵月历视图（切月、点选任意日期查看与添加当日待办）',
+          },
+          {
+            $: { name: 'widget_compact_description', translatable: 'false' },
+            _: '星舵今日速览（日期统计、逾期提醒与顶部待办勾选）',
+          },
+          {
+            $: { name: 'widget_quickadd_description', translatable: 'false' },
+            _: '星舵快速添加栏（一键新建待办、查看今日计数与月历）',
           },
         ],
         cfg.modResults,
@@ -984,68 +3576,94 @@ function withStarHelmWidget(config) {
     const app = cfg.modResults.manifest.application?.[0];
     if (!app) return cfg;
 
-    // 1. Exported AppWidgetProvider receiver (ONLY standard APPWIDGET_UPDATE in intent-filter to prevent spoofing)
-    app.receiver = app.receiver || [];
-    const hasReceiver = app.receiver.some(
-      r => r?.$?.['android:name'] === '.widget.StarHelmWidgetProvider',
-    );
-    if (!hasReceiver) {
-      app.receiver.push({
-        $: {
-          'android:name': '.widget.StarHelmWidgetProvider',
-          'android:exported': 'true',
-          'android:label': '星舵待办',
-        },
-        'intent-filter': [
-          {
-            action: [
-              { $: { 'android:name': 'android.appwidget.action.APPWIDGET_UPDATE' } },
-            ],
-          },
-        ],
-        'meta-data': [
-          {
-            $: {
-              'android:name': 'android.appwidget.provider',
-              'android:resource': '@xml/widget_starhelm_info',
-            },
-          },
-        ],
-      });
-    }
+    // 1. Exported AppWidgetProvider receivers (all 4 TickTick-aligned home screen widgets!)
+    ensureWidgetReceiver(app, '.widget.StarHelmWidgetProvider', '星舵待办清单', '@xml/widget_starhelm_info');
+    ensureWidgetReceiver(app, '.widget.StarHelmCalendarWidgetProvider', '星舵月历视图', '@xml/widget_calendar_info');
+    ensureWidgetReceiver(app, '.widget.StarHelmCompactWidgetProvider', '星舵今日速览', '@xml/widget_compact_info');
+    ensureWidgetReceiver(app, '.widget.StarHelmQuickAddWidgetProvider', '星舵快速添加', '@xml/widget_quickadd_info');
 
-    // 2. Non-exported NoDisplay trampoline Activity for BAL-safe Android 14/15/16 widget clicks
+    // 2. Widget trampoline + TickTick-aligned Settings & Translucent Floating Overlay Activities
     app.activity = app.activity || [];
-    const hasActionActivity = app.activity.some(
-      a => a?.$?.['android:name'] === '.widget.StarHelmWidgetActionActivity',
-    );
-    if (!hasActionActivity) {
-      app.activity.push({
-        $: {
-          'android:name': '.widget.StarHelmWidgetActionActivity',
-          'android:exported': 'false',
-          'android:theme': '@android:style/Theme.NoDisplay',
-          'android:excludeFromRecents': 'true',
-          'android:noHistory': 'true',
-          'android:taskAffinity': '',
+    const ensureActivity = (name, entry) => {
+      if (!app.activity.some(a => a?.$?.['android:name'] === name)) {
+        app.activity.push(entry);
+      }
+    };
+    ensureActivity('.widget.StarHelmWidgetActionActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetActionActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.NoDisplay',
+        'android:excludeFromRecents': 'true',
+        'android:noHistory': 'true',
+        'android:taskAffinity': '',
+      },
+    });
+    ensureActivity('.widget.StarHelmWidgetConfigActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetConfigActivity',
+        'android:exported': 'true',
+        'android:label': '星舵小组件设置',
+        'android:theme': '@android:style/Theme.DeviceDefault.NoActionBar',
+        'android:excludeFromRecents': 'true',
+        'android:taskAffinity': '',
+      },
+      'intent-filter': [
+        {
+          action: [{ $: { 'android:name': 'android.appwidget.action.APPWIDGET_CONFIGURE' } }],
         },
-      });
-    }
+      ],
+    });
+    ensureActivity('.widget.StarHelmWidgetQuickAddActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetQuickAddActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:excludeFromRecents': 'true',
+        'android:taskAffinity': '',
+        'android:windowSoftInputMode': 'adjustResize|stateVisible',
+      },
+    });
+    ensureActivity('.widget.StarHelmWidgetCalendarPopupActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetCalendarPopupActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:excludeFromRecents': 'true',
+        'android:taskAffinity': '',
+      },
+    });
+    ensureActivity('.widget.StarHelmWidgetTaskDetailActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetTaskDetailActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:excludeFromRecents': 'true',
+        'android:taskAffinity': '',
+      },
+    });
+    ensureActivity('.widget.StarHelmWidgetImageViewerActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetImageViewerActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:excludeFromRecents': 'true',
+        'android:taskAffinity': '',
+      },
+    });
+    ensureActivity('.widget.StarHelmWidgetViewPickerActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetViewPickerActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:excludeFromRecents': 'true',
+        'android:taskAffinity': '',
+      },
+    });
 
-    // 3. RemoteViewsService for API < 31 scrollable ListView fallback
-    app.service = app.service || [];
-    const hasService = app.service.some(
-      s => s?.$?.['android:name'] === '.widget.StarHelmWidgetService',
-    );
-    if (!hasService) {
-      app.service.push({
-        $: {
-          'android:name': '.widget.StarHelmWidgetService',
-          'android:permission': 'android.permission.BIND_REMOTEVIEWS',
-          'android:exported': 'false',
-        },
-      });
-    }
+    // 3. RemoteViewsServices for API < 31 scrollable ListView fallback
+    ensureWidgetService(app, '.widget.StarHelmWidgetService');
+    ensureWidgetService(app, '.widget.StarHelmCalendarWidgetService');
 
     return cfg;
   });
@@ -1064,5 +3682,4 @@ function withStarHelmWidget(config) {
 
 withStarHelmWidget.writeAndroidWidgetFiles = writeAndroidWidgetFiles;
 withStarHelmWidget.patchMainApplicationSource = patchMainApplicationSource;
-
 module.exports = withStarHelmWidget;

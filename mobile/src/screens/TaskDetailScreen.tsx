@@ -1220,7 +1220,7 @@ export function TaskDetailScreen({
                               ]}
                               numberOfLines={1}
                             >
-                              {(dueBadge?.label || task.due || '未设置').replace(/^截止\s+/, '')}
+                              {(dueBadge?.label || task.due || '未设置').replace(/^截止\s+/, '').replace(/\s*截止$/, '')}
                             </Text>
                             <Ionicons name="chevron-down" size={12} color={theme.text3} />
                           </Pressable>
@@ -1748,7 +1748,7 @@ export function TaskDetailScreen({
                         <Text style={{ color: theme.text3, fontSize: 11.5 }}>
                           {task.source === 'yunxiao'
                             ? '将同步到云效评论'
-                            : task.source === 'dida365'
+                            : task.source === 'dida365' && Boolean(taskMeta?.supportsStatus)
                               ? '将同步到滴答评论'
                               : '保存至任务备注'}
                         </Text>

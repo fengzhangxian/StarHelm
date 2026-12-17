@@ -736,6 +736,8 @@ type DesktopWidgetConfig struct {
 	View               string `json:"view,omitempty"`         // today | tomorrow | week | all (default: today)
 	StatusFilter       string `json:"statusFilter,omitempty"` // all | inbox | queued | running | needs_me | paused | review | failed | shelved | done
 	Mode               string `json:"mode,omitempty"`         // list | calendar (default: list)
+	FontSize           string `json:"fontSize,omitempty"`     // small | medium | large | xlarge (default: medium)
+	ThemeMode          string `json:"themeMode,omitempty"`    // system | dark | light (default: system)
 	DrawerWidth        int    `json:"drawerWidth,omitempty"`  // 280..680 (default: 380)
 	ShowCompleted      bool   `json:"showCompleted"`
 	X                  int    `json:"x"`
@@ -757,6 +759,8 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 			View:               "today",
 			StatusFilter:       "all",
 			Mode:               "list",
+			FontSize:           "medium",
+			ThemeMode:          "system",
 			DrawerWidth:        380,
 			ShowCompleted:      false,
 			Width:              380,
@@ -797,6 +801,18 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 		out.Mode = strings.ToLower(strings.TrimSpace(out.Mode))
 	default:
 		out.Mode = "list"
+	}
+	switch strings.ToLower(strings.TrimSpace(out.FontSize)) {
+	case "small", "medium", "large", "xlarge":
+		out.FontSize = strings.ToLower(strings.TrimSpace(out.FontSize))
+	default:
+		out.FontSize = "medium"
+	}
+	switch strings.ToLower(strings.TrimSpace(out.ThemeMode)) {
+	case "system", "dark", "light":
+		out.ThemeMode = strings.ToLower(strings.TrimSpace(out.ThemeMode))
+	default:
+		out.ThemeMode = "system"
 	}
 	if out.DrawerWidth < 280 {
 		out.DrawerWidth = 380

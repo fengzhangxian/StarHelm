@@ -81,7 +81,7 @@ import { syncLocalDueReminders } from './src/widget/dueReminders';
 import { TaskSplitModal } from './src/components/TaskSplitModal';
 import { ChatModal } from './src/components/ChatModal';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
-import { PreviewProvider } from './src/context/PreviewContext';
+import { PreviewProvider, usePreview } from './src/context/PreviewContext';
 import { OverlayPortalHost, OverlayPortalProvider } from './src/context/OverlayPortalContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
@@ -307,6 +307,26 @@ function FloatingTabDock({
   );
 }
 
+function PreviewDeepLinkRelay({
+  signal,
+  onConsumed,
+}: {
+  signal: { seq: number; kind: 'image' | 'file'; target: string; title?: string; taskId?: string } | null;
+  onConsumed: () => void;
+}) {
+  const { openFilePreview, openImagePreview } = usePreview();
+  useEffect(() => {
+    if (!signal?.target) return;
+    if (signal.kind === 'image') {
+      openImagePreview(signal.target, { title: signal.title, taskId: signal.taskId });
+    } else {
+      openFilePreview(signal.target, { title: signal.title, taskId: signal.taskId });
+    }
+    onConsumed();
+  }, [signal, openFilePreview, openImagePreview, onConsumed]);
+  return null;
+}
+
 export default function App() {
   const sysScheme = useColorScheme();
   const [themePref, setThemePref] = useState<ThemePreference>('system');
@@ -362,6 +382,19 @@ export default function App() {
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const [quickCreatePresetDue, setQuickCreatePresetDue] = useState('');
+  const [previewLinkSignal, setPreviewLinkSignal] = useState<{
+    seq: number;
+    kind: 'image' | 'file';
+    target: string;
+    title?: string;
+    taskId?: string;
+  } | null>(null);
+  const [tasksNavSignal, setTasksNavSignal] = useState<{
+    seq: number;
+    mode?: 'calendar' | 'list';
+    date?: string;
+    scope?: 'today' | 'tomorrow' | 'week' | 'all';
+  }>({ seq: 0 });
   const [chatOpen, setChatOpen] = useState(false);
   const [chatEventTick, setChatEventTick] = useState(0);
   const [chatStream, setChatStream] = useState<{ sessionId: string; text: string; engine?: string } | null>(null);
@@ -1276,10 +1309,37 @@ export default function App() {
         return;
       }
       if (url.startsWith('starhelm://quick-add')) {
+        const qIdx = url.indexOf('?');
+        let dueParam = '';
+        if (qIdx >= 0) {
+          const qs = url.slice(qIdx + 1);
+          const m = qs.match(/(?:^|&)due=([^&]+)/);
+          if (m) dueParam = decodeURIComponent(m[1]);
+        }
+        setQuickCreatePresetDue(dueParam);
         setSelectedTask(null);
         setSplitModalOpen(false);
         setTab('tasks');
         setQuickCreateOpen(true);
+        return;
+      }
+      if (url.startsWith('starhelm://preview-file')) {
+        const qIdx = url.indexOf('?');
+        if (qIdx >= 0) {
+          const qs = url.slice(qIdx + 1);
+          const pick = (k: string) => {
+            const m = qs.match(new RegExp(`(?:^|&)${k}=([^&]+)`));
+            return m ? decodeURIComponent(m[1]) : '';
+          };
+          const target = pick('target');
+          const taskId = pick('taskId') || undefined;
+          const title = pick('title') || undefined;
+          const kind = pick('kind') === 'image' ? 'image' : 'file';
+          if (target) {
+            Keyboard.dismiss();
+            setPreviewLinkSignal({ seq: Date.now(), kind, target, title, taskId });
+          }
+        }
         return;
       }
       if (url.startsWith('starhelm://task/')) {
@@ -1312,6 +1372,19 @@ export default function App() {
         setSplitModalOpen(false);
         setSelectedTask(null);
         setTab('tasks');
+        const qIdx = url.indexOf('?');
+        if (qIdx >= 0) {
+          const qs = url.slice(qIdx + 1);
+          const modeM = qs.match(/(?:^|&)mode=(calendar|list)/);
+          const dateM = qs.match(/(?:^|&)date=(\d{4}-\d{2}-\d{2})/);
+          const viewM = qs.match(/(?:^|&)view=(today|tomorrow|week|all)/);
+          setTasksNavSignal(prev => ({
+            seq: prev.seq + 1,
+            mode: (modeM?.[1] as 'calendar' | 'list' | undefined) || undefined,
+            date: dateM?.[1] || undefined,
+            scope: (viewM?.[1] as 'today' | 'tomorrow' | 'week' | 'all' | undefined) || undefined,
+          }));
+        }
       }
     };
     if (!initialUrlHandledRef.current) {
@@ -2332,6 +2405,7 @@ export default function App() {
                   refreshing={refreshing}
                   syncingSources={syncingSources}
                   onOpenHostSwitcher={() => setHostSheetOpen(true)}
+                  navSignal={tasksNavSignal}
                   onOpenQuickCreate={presetDue => {
                     setQuickCreatePresetDue(presetDue || '');
                     setQuickCreateOpen(true);
@@ -3105,6 +3179,10 @@ export default function App() {
             onJumpToTask={tid => {
               void openTaskById(tid);
             }}
+          />
+          <PreviewDeepLinkRelay
+            signal={previewLinkSignal}
+            onConsumed={() => setPreviewLinkSignal(null)}
           />
           <FilePreviewModal theme={theme} />
           <UpdateModal

@@ -133,9 +133,21 @@ export type TaskStatus =
   | 'cancelled'
   | 'shelved';
 
+export interface MobileWidgetAttachment {
+  id: string;
+  name: string;
+  kind: 'image' | 'file' | string;
+  mimeType?: string;
+  target?: string;
+  previewUrl?: string;
+  sizeBytes?: number;
+}
+
 export interface MobileTaskSummary {
   id: string;
   title: string;
+  description?: string;
+  attachments?: MobileWidgetAttachment[];
   status: TaskStatus;
   source: string;
   sourceLabel?: string;

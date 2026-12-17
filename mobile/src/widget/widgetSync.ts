@@ -18,6 +18,8 @@ interface StarHelmWidgetBridgeAPI {
   getPendingActions(): Promise<string>;
   removePendingActions?(taskIdsJson: string): Promise<boolean>;
   clearPendingActions(): Promise<boolean>;
+  getPendingCreates?(): Promise<string>;
+  removePendingCreates?(idsJson: string): Promise<boolean>;
 }
 
 export interface OfflineTaskDraft {
@@ -215,9 +217,48 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
     )
     .map(t => {
       const dueMeta = parseDueMeta(t.dueAt, now);
+      let updatedLabel = '';
+      if (t.updatedAt) {
+        const ud = new Date(t.updatedAt);
+        if (!Number.isNaN(ud.getTime())) {
+          updatedLabel = `${pad2(ud.getMonth() + 1)}-${pad2(ud.getDate())} ${pad2(ud.getHours())}:${pad2(ud.getMinutes())}`;
+        }
+      }
+      const stripDtAnchor = (raw?: string) =>
+        String(raw || '')
+          .replace(/\r\n/g, '\n')
+          .replace(/^[ \t]*dingtalk:[A-Za-z0-9+/=_-]+(?::[A-Za-z0-9+/=_-]+)+[ \t]*$/gm, '')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
+      const cleanSrcLbl = String(t.sourceLabel || '').replace(/钉钉→滴答/g, '钉钉');
       return {
         id: t.id,
         title: t.title,
+        description: stripDtAnchor(t.description).slice(0, 1500),
+        attachments: Array.isArray(t.attachments)
+          ? t.attachments.slice(0, 8).map(a => ({
+              id: String(a.id || ''),
+              name: String(a.name || ''),
+              kind: String(a.kind || 'file'),
+              mimeType: String(a.mimeType || ''),
+              target: String(a.target || ''),
+              previewUrl: String(a.previewUrl || '').slice(0, 180000),
+              sizeBytes: Number(a.sizeBytes || 0),
+            }))
+          : [],
+        latestSummary: stripDtAnchor(t.latestSummary).slice(0, 500),
+        source: String(t.source || ''),
+        sourceLabel: cleanSrcLbl,
+        sourceStatus: String(t.sourceStatus || ''),
+        sourceAssignee: String(t.sourceAssignee || ''),
+        tags: Array.isArray(t.tags) ? t.tags.filter(Boolean).slice(0, 8) : [],
+        repoName: String(t.repoName || ''),
+        stationId: String(t.stationId || ''),
+        model: String(t.model || ''),
+        checkpointTitle: String(t.checkpointTitle || ''),
+        splitCount: Number(t.splitCount || 0),
+        releaseStage: String(t.releaseStage || ''),
+        updatedLabel,
         status: t.status,
         priority: Number(t.priority || 0),
         dueAt: t.dueAt || '',
@@ -238,7 +279,7 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
     return a._dueMs - b._dueMs;
   });
 
-  return projected.slice(0, 60).map(({ _dueMs: _, ...rest }) => rest);
+  return projected.slice(0, 120).map(({ _dueMs: _, ...rest }) => rest);
 }
 
 export async function syncTasksToHomeWidget(tasks: MobileTaskSummary[]): Promise<void> {
@@ -254,6 +295,7 @@ export async function syncTasksToHomeWidget(tasks: MobileTaskSummary[]): Promise
       merged.unshift({
         id: d.id,
         title: d.title,
+        description: d.description || '',
         status: 'inbox',
         source: 'local',
         sourceLabel: '离线暂存',
@@ -327,8 +369,8 @@ export async function drainWidgetAndOfflineQueues(
             const doneIds: string[] = [];
             for (const act of actions) {
               if (!act?.taskId) continue;
-              // If user completed a local offline_* draft before it was synced, simply cancel that draft locally!
-              if (act.taskId.startsWith('offline_')) {
+              // If user completed a local offline_* or widget_* draft before it was synced, simply cancel that draft locally!
+              if (act.taskId.startsWith('offline_') || act.taskId.startsWith('widget_')) {
                 cancelledOfflineIds.add(act.taskId);
                 doneIds.push(act.taskId);
                 continue;
@@ -354,6 +396,46 @@ export async function drainWidgetAndOfflineQueues(
               } else if (doneIds.length === actions.length) {
                 await bridge.clearPendingActions();
               }
+            }
+          }
+        } catch {
+          // Ignore bridge read failures
+        }
+      }
+
+      // 1b. Drain tasks created from the native Android floating home-screen Quick-Add overlay
+      if (bridge && typeof bridge.getPendingCreates === 'function') {
+        try {
+          const rawCreates = await bridge.getPendingCreates();
+          const parsedCreates = JSON.parse(rawCreates || '[]');
+          const nativeCreates: OfflineTaskDraft[] = Array.isArray(parsedCreates) ? parsedCreates : [];
+          if (nativeCreates.length > 0) {
+            const doneCreateIds: string[] = [];
+            for (const item of nativeCreates) {
+              if (!item?.id || !item?.title) continue;
+              if (cancelledOfflineIds.has(item.id)) {
+                doneCreateIds.push(item.id);
+                continue;
+              }
+              try {
+                await client.call<{ task?: { id: string }; id?: string }>(
+                  'mobile.createTask',
+                  {
+                    title: item.title,
+                    description: item.description || '',
+                    due: item.due || '',
+                    priority: item.priority || 0,
+                  },
+                  { idempotent: true, timeoutMs: 12000 },
+                );
+                doneCreateIds.push(item.id);
+                totalCreates++;
+              } catch {
+                // Keep failed item for next sync
+              }
+            }
+            if (doneCreateIds.length > 0 && typeof bridge.removePendingCreates === 'function') {
+              await bridge.removePendingCreates(JSON.stringify(doneCreateIds));
             }
           }
         } catch {

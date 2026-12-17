@@ -448,11 +448,20 @@
     core.activatePanel('tasks');
   }
 
+  function isDidaPluginEnabled() {
+    if (typeof C()?.canFeature === 'function') return Boolean(C().canFeature('dida365'));
+    return Boolean(getSnap()?.settings?.features?.dida365);
+  }
+
+  function isYunxiaoPluginEnabled() {
+    if (typeof C()?.canFeature === 'function') return Boolean(C().canFeature('yunxiaoSource'));
+    return getSnap()?.settings?.features?.yunxiaoSource !== false;
+  }
+
   function hasRemoteCloseSupport(t) {
     if (!t) return false;
     return t.source === 'yunxiao'
-      || t.source === 'dida365'
-      || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId));
+      || (isDidaPluginEnabled() && (t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId))));
   }
 
   // Styles live in ui/smart-suite.css (single source of truth for Dark & Light modes).
@@ -1289,7 +1298,8 @@
           ? `<span class="sm-badge-pill ${isOd ? 'danger' : isTd ? 'warn' : ''}" title="截止：${esc(t.due)}">${isOd ? '逾期 ' : ''}${esc(compactDue(t.due))}</span>`
           : '';
         const reqStr = String(t.sourceRequester || '').trim();
-        const projStr = String(t.sourceProject || t.srcLbl || '本地').trim();
+        const rawProj = String(t.sourceProject || t.srcLbl || '本地').trim();
+        const projStr = isDidaPluginEnabled() ? rawProj : rawProj.replace(/钉钉→滴答/g, '钉钉');
         const showReq = reqStr && reqStr !== projStr;
         const spProg = (Array.isArray(t.splitChildren) && t.splitChildren.length && typeof C()?.getTaskSplitProgress === 'function')
           ? C().getTaskSplitProgress(t)
@@ -1343,11 +1353,15 @@
       yunxiao: activeTasks.filter(t => t.source === 'yunxiao').length,
       local: activeTasks.filter(t => t.source === 'local').length,
     };
+    const didaOn = isDidaPluginEnabled();
+    const yxOn = isYunxiaoPluginEnabled();
+    if (!didaOn && S.swimSource === 'dida365') S.swimSource = 'all';
+    if (!yxOn && S.swimSource === 'yunxiao') S.swimSource = 'all';
     const sources = [
       { id: 'all', lbl: '全部来源' },
       { id: 'dingtalk', lbl: '钉钉' },
-      { id: 'dida365', lbl: '滴答' },
-      { id: 'yunxiao', lbl: '云效' },
+      ...(didaOn ? [{ id: 'dida365', lbl: '滴答' }] : []),
+      ...(yxOn ? [{ id: 'yunxiao', lbl: '云效' }] : []),
       { id: 'local', lbl: '本地' },
     ];
     const existingBoard = $('#smSwimBoard', target);
@@ -6638,7 +6652,7 @@
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:8px">${rowsHtml}</div>
       <div class="modal-ft">
-        <span class="sm-muted">支持按条自定义完结备注与是否回写云效 / 滴答远端</span>
+        <span class="sm-muted">支持按条自定义完结备注与是否回写${isDidaPluginEnabled() ? '云效 / 滴答' : '云效'}远端</span>
         <div style="display:flex;gap:7px">
           <button type="button" class="btn" data-sm-close-modal="batchCloseModal">取消</button>
           <button type="button" class="btn primary" id="smBcSubmitBtn" data-sm-bc-submit="1"${!selectedIds.length ? ' disabled' : ''}>批量完结所选 (${selectedIds.length})</button>

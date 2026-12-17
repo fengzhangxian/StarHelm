@@ -100,13 +100,17 @@ function InteractiveImageCanvas({
   uri,
   rotationDeg,
   resetSignal,
+  zoomAction,
   onTransformDirty,
+  onScaleChange,
   onImageError,
 }: {
   uri: string;
   rotationDeg: number;
   resetSignal: number;
+  zoomAction?: { seq: number; factor: number };
   onTransformDirty: (dirty: boolean) => void;
+  onScaleChange?: (scale: number) => void;
   onImageError?: () => void;
 }) {
   const win = useWindowDimensions();
@@ -175,10 +179,20 @@ function InteractiveImageCanvas({
         Animated.spring(txAnim, { toValue: tx, useNativeDriver: true, speed: 26, bounciness: 3 }),
         Animated.spring(tyAnim, { toValue: ty, useNativeDriver: true, speed: 26, bounciness: 3 }),
       ]).start();
+      onScaleChange?.(scale);
       notifyDirty(Math.abs(scale - 1) > 0.04 || Math.abs(tx) > 4 || Math.abs(ty) > 4);
     },
-    [scaleAnim, txAnim, tyAnim, notifyDirty],
+    [scaleAnim, txAnim, tyAnim, notifyDirty, onScaleChange],
   );
+
+  useEffect(() => {
+    if (!zoomAction || zoomAction.seq === 0) return;
+    const st = stateRef.current;
+    const { w, h } = getStageMetrics();
+    const nextScale = Math.max(0.5, Math.min(6, st.scale * zoomAction.factor));
+    const settled = nextScale <= 1.02 ? { tx: 0, ty: 0 } : clampImagePan(st.tx, st.ty, nextScale, w, h, 0);
+    springTo(nextScale, settled.tx, settled.ty);
+  }, [zoomAction?.seq, zoomAction?.factor, springTo]);
 
   useEffect(() => {
     Animated.spring(rotAnim, {
@@ -281,6 +295,7 @@ function InteractiveImageCanvas({
         scaleAnim.setValue(next.scale);
         txAnim.setValue(next.tx);
         tyAnim.setValue(next.ty);
+        onScaleChange?.(next.scale);
         notifyDirty(Math.abs(next.scale - 1) > 0.04 || Math.abs(next.tx) > 4 || Math.abs(next.ty) > 4);
       } else if (touches.length === 1) {
         const t = touches[0];
@@ -442,6 +457,8 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   const [viewMode, setViewMode] = useState<'render' | 'source'>('render');
   const [rotationDeg, setRotationDeg] = useState(0);
   const [resetSignal, setResetSignal] = useState(0);
+  const [zoomAction, setZoomAction] = useState({ seq: 0, factor: 1 });
+  const [imgScale, setImgScale] = useState(1);
   const insets = useSafeAreaInsets();
   const [imgDirty, setImgDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
@@ -451,6 +468,8 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
     setViewMode('render');
     setRotationDeg(0);
     setResetSignal(0);
+    setZoomAction({ seq: 0, factor: 1 });
+    setImgScale(1);
     setImgDirty(false);
     setToastMsg('');
   }, [activePreview?.title, activePreview?.subtitle]);
@@ -596,7 +615,9 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                   uri={payload.dataUrl}
                   rotationDeg={rotationDeg}
                   resetSignal={resetSignal}
+                  zoomAction={zoomAction}
                   onTransformDirty={setImgDirty}
+                  onScaleChange={setImgScale}
                   onImageError={retryActiveImageWithProxy}
                 />
               )}
@@ -732,7 +753,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
             </View>
           ) : null}
 
-          {/* Bottom Toolbar: Image Rotate/Reset + Save Locally + Share to Other Apps */}
+          {/* Bottom Toolbar: Desktop-Aligned Image Zoom/Rotate/Reset + Save Locally + Share */}
           {!loading && !error && payload && (payload.kind === 'image' || canExport) && (
             <View
               style={[
@@ -740,62 +761,107 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 {
                   borderTopColor: theme.border,
                   paddingBottom: Math.max(insets.bottom, 12) + 4,
+                  gap: 8,
                 },
               ]}
             >
-              <GlassSurface theme={theme} strong radius={RADIUS.pill}>
-                <View style={styles.footRow}>
-                  {payload.kind === 'image' && (
-                    <>
+              {payload.kind === 'image' && (
+                <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+                  <View style={styles.imgCtrlRow}>
+                    <Pressable
+                      accessibilityLabel="缩小图片"
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setZoomAction(prev => ({ seq: prev.seq + 1, factor: 1 / 1.35 }));
+                      }}
+                      style={styles.imgCtrlBtn}
+                    >
+                      <Ionicons name="remove-circle-outline" size={18} color={theme.text1} />
+                    </Pressable>
+                    <Pressable
+                      accessibilityLabel="重置缩放"
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setRotationDeg(0);
+                        setResetSignal(n => n + 1);
+                      }}
+                      style={styles.imgZoomBadge}
+                    >
+                      <Text style={{ color: theme.text1, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums'] }}>
+                        {Math.round(imgScale * 100)}%
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityLabel="放大图片"
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setZoomAction(prev => ({ seq: prev.seq + 1, factor: 1.35 }));
+                      }}
+                      style={styles.imgCtrlBtn}
+                    >
+                      <Ionicons name="add-circle-outline" size={18} color={theme.text1} />
+                    </Pressable>
+                    <View style={[styles.imgCtrlSep, { backgroundColor: theme.border }]} />
+                    <Pressable
+                      accessibilityLabel="逆时针旋转90度"
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setRotationDeg(d => d - 90);
+                      }}
+                      style={styles.imgCtrlBtn}
+                    >
+                      <Ionicons name="arrow-undo-outline" size={17} color={theme.text1} />
+                    </Pressable>
+                    <Pressable
+                      accessibilityLabel="顺时针旋转90度"
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setRotationDeg(d => d + 90);
+                      }}
+                      style={styles.imgCtrlBtn}
+                    >
+                      <Ionicons name="arrow-redo-outline" size={17} color={theme.text1} />
+                    </Pressable>
+                    {(imgDirty || rotationDeg % 360 !== 0) && (
                       <Pressable
+                        accessibilityLabel="恢复原状"
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => {});
-                          setRotationDeg(d => d + 90);
+                          setRotationDeg(0);
+                          setResetSignal(n => n + 1);
                         }}
-                        style={styles.footBtn}
+                        style={[styles.imgResetPill, { backgroundColor: theme.accentSoft }]}
                       >
-                        <Ionicons name="refresh-outline" size={16} color={theme.text1} />
-                        <Text style={[styles.footLbl, { color: theme.text1 }]}>旋转</Text>
+                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>复位</Text>
                       </Pressable>
-                      {(imgDirty || rotationDeg % 360 !== 0) && (
-                        <Pressable
-                          onPress={() => {
-                            Haptics.selectionAsync().catch(() => {});
-                            setRotationDeg(0);
-                            setResetSignal(n => n + 1);
-                          }}
-                          style={styles.footBtn}
-                        >
-                          <Ionicons name="contract-outline" size={16} color={theme.text2} />
-                          <Text style={[styles.footLbl, { color: theme.text2 }]}>复位</Text>
-                        </Pressable>
-                      )}
-                    </>
-                  )}
-                  {canExport && (
-                    <>
-                      <Pressable
-                        disabled={exportBusy}
-                        onPress={() => void handleSave()}
-                        style={[styles.footBtn, { opacity: exportBusy ? 0.45 : 1 }]}
-                      >
-                        <Ionicons name="download-outline" size={16} color={theme.accent} />
-                        <Text style={[styles.footLbl, { color: theme.text1 }]}>
-                          {payload.kind === 'image' ? '保存相册' : '保存本地'}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={exportBusy}
-                        onPress={() => void handleShare()}
-                        style={[styles.footBtn, { opacity: exportBusy ? 0.45 : 1 }]}
-                      >
-                        <Ionicons name="share-outline" size={16} color={theme.text1} />
-                        <Text style={[styles.footLbl, { color: theme.text1 }]}>分享</Text>
-                      </Pressable>
-                    </>
-                  )}
-                </View>
-              </GlassSurface>
+                    )}
+                  </View>
+                </GlassSurface>
+              )}
+              {canExport && (
+                <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+                  <View style={styles.footRow}>
+                    <Pressable
+                      disabled={exportBusy}
+                      onPress={() => void handleSave()}
+                      style={[styles.footBtn, { opacity: exportBusy ? 0.45 : 1 }]}
+                    >
+                      <Ionicons name="download-outline" size={16} color={theme.accent} />
+                      <Text style={[styles.footLbl, { color: theme.text1 }]}>
+                        {payload.kind === 'image' ? '保存相册' : '保存本地'}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      disabled={exportBusy}
+                      onPress={() => void handleShare()}
+                      style={[styles.footBtn, { opacity: exportBusy ? 0.45 : 1 }]}
+                    >
+                      <Ionicons name="share-outline" size={16} color={theme.text1} />
+                      <Text style={[styles.footLbl, { color: theme.text1 }]}>分享</Text>
+                    </Pressable>
+                  </View>
+                </GlassSurface>
+              )}
             </View>
           )}
         </SafeAreaView>
@@ -916,5 +982,38 @@ const styles = StyleSheet.create({
   footLbl: {
     fontSize: 12.5,
     fontWeight: '600',
+  },
+  imgCtrlRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 5,
+    paddingHorizontal: 10,
+  },
+  imgCtrlBtn: {
+    width: 36,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  imgZoomBadge: {
+    minWidth: 46,
+    height: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  imgCtrlSep: {
+    width: 1,
+    height: 16,
+    marginHorizontal: 4,
+  },
+  imgResetPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 12,
+    marginLeft: 2,
   },
 });
