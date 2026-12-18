@@ -4397,7 +4397,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     host.innerHTML = items.map(it => {
       const cnt = counts[it.key] || 0;
       const cls = `${ui.srcFilter === it.key ? 'active' : ''}${it.key === 'smart' ? ' is-smart-pill' : ''}`.trim();
-      return `<button class="${cls}" data-sf="${it.key}"${it.key === 'smart' ? ' title="AI 分析待派发中的未拆/不拆/子单任务（自动排除已拆父需求），智能推荐合并打包方案"' : ''}><span>${it.label}</span><span class="sb-src-cnt">${cnt}</span></button>`;
+      return `<button class="${cls}" data-sf="${it.key}"${it.key === 'smart' ? ' title="AI 分析待派发中的未拆/不拆/子单任务（自动排除已拆父需求），智能推荐合并打包方案"' : ''}><span class="sb-pill-in"><span>${it.label}</span><span class="sb-src-cnt">${cnt}</span></span></button>`;
     }).join('');
   }
 

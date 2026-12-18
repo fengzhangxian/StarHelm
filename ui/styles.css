@@ -651,8 +651,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .sb-src-pills button {
   flex: 1 0 auto; min-width: max-content; height: 23px; padding: 0 6px; border-radius: 5px;
   border: 1px solid transparent; background: transparent; color: var(--text-2);
-  font-size: calc(10.8px * var(--font-scale, 1)); cursor: pointer;
-  white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  font-size: calc(10.8px * var(--font-scale, 1)); line-height: 1; cursor: pointer;
+  white-space: nowrap; display: inline-flex; align-items: center; justify-content: center;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 .sb-src-pills button:hover { color: var(--text-1); background: var(--hover-rgba); }
@@ -661,7 +661,10 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   border-color: var(--accent-border);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
-.sb-src-cnt { font-size: calc(9.8px * var(--font-scale, 1)); font-variant-numeric: tabular-nums; color: var(--text-3); font-weight: 500; }
+.sb-pill-in {
+  display: inline-flex; align-items: baseline; justify-content: center; gap: 3.5px; line-height: 1;
+}
+.sb-src-cnt { font-size: 1em; line-height: 1; font-variant-numeric: tabular-nums; color: var(--text-3); font-weight: 500; }
 .sb-src-pills button.active .sb-src-cnt { color: var(--text-2); }
 .sb-src-pills button.is-smart-pill {
   color: var(--accent);
@@ -786,12 +789,12 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .sb-qpill {
   flex: 1 0 auto; min-width: max-content; height: 22px; padding: 0 7px; border-radius: 99px;
   border: 1px solid var(--line); background: var(--row-bg); color: var(--text-2);
-  font-size: calc(10.6px * var(--font-scale, 1)); cursor: pointer;
+  font-size: calc(10.6px * var(--font-scale, 1)); line-height: 1; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center; gap: 3.5px;
   white-space: nowrap; transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .sb-qpill:hover { color: var(--text-1); border-color: var(--line-hi); background: var(--hover-rgba); }
-.sb-qpill-cnt { font-size: 10px; font-variant-numeric: tabular-nums; color: var(--text-3); font-weight: 600; }
+.sb-qpill-cnt { font-size: 1em; line-height: 1; font-variant-numeric: tabular-nums; color: var(--text-3); font-weight: 600; }
 .sb-qpill.has-items[data-quick-view="due"] .sb-qpill-cnt { color: var(--warn); }
 .sb-qpill.active {
   background: var(--accent-soft); border-color: var(--accent-border);
