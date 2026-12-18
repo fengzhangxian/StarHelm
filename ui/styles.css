@@ -2491,48 +2491,59 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .term-prompt-box.is-queue-default .term-send-btn:hover { background: rgba(255, 255, 255, 0.14); border-color: var(--accent-border); color: #fff; }
 .task-queue-tray {
   margin: 0 12px 6px; padding: 6px 10px 7px;
-  border-radius: 8px; border: 1px solid var(--line-hi);
-  background: rgba(15, 23, 42, 0.46);
-  display: flex; flex-direction: column; gap: 4px;
+  border-radius: 8px; border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surf-card) 68%, transparent);
+  display: flex; flex-direction: column; gap: 5px;
 }
 .composer-bar .task-queue-tray { margin: 0 0 6px; background: var(--surf-sub); }
 .task-queue-tray.is-compact { margin: 0 8px 4px; padding: 5px 8px; }
 .task-qm-hd {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  font-size: 11px; color: var(--text-3);
+  font-size: 11px; color: var(--text-3); min-height: 20px;
 }
 .task-qm-hd-l { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-.task-qm-hd-r { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.task-qm-hd-l strong { color: var(--accent-text, var(--accent)); font-weight: 600; }
+.task-qm-hd-r { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.task-qm-hd-l strong { color: color-mix(in srgb, var(--accent) 42%, #ffffff); font-weight: 600; }
 .task-qm-clear {
-  border: none; background: transparent; color: var(--text-3);
-  font-size: 11px; cursor: pointer; padding: 1px 5px; border-radius: 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px; padding: 0 6px; border-radius: 5px;
+  border: 1px solid transparent; background: transparent; color: var(--text-3);
+  font-size: 11px; line-height: 1; cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
-.task-qm-clear:hover { color: var(--danger); background: rgba(239, 68, 68, 0.12); }
-.task-qm-list { display: flex; flex-direction: column; gap: 3px; max-height: 148px; overflow-y: auto; }
+.task-qm-clear:hover { color: var(--danger); background: rgba(var(--danger-rgb), 0.12); border-color: rgba(var(--danger-rgb), 0.28); }
+.task-qm-list { display: flex; flex-direction: column; gap: 4px; max-height: 148px; overflow-y: auto; }
 .task-qm-item {
   position: relative;
-  display: flex; align-items: center; gap: 6px; min-width: 0;
-  padding: 3px 6px; border-radius: 6px;
-  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(148, 163, 184, 0.14);
+  display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 30px;
+  padding: 3px 6px 3px 8px; border-radius: 6px;
+  background: color-mix(in srgb, var(--surf-input) 52%, transparent);
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
   font-size: 11.8px; color: var(--text-1);
   transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+.task-qm-item:hover {
+  background: color-mix(in srgb, var(--surf-input) 78%, transparent);
+  border-color: var(--line-hi);
 }
 .task-qm-item.is-draggable { cursor: grab; }
 .task-qm-item.is-draggable:active { cursor: grabbing; }
 .task-qm-item.is-dragging { opacity: 0.42; border-style: dashed; border-color: var(--accent-border); }
 .task-qm-item.is-drop-before { box-shadow: 0 -2px 0 0 var(--accent); }
 .task-qm-item.is-drop-after { box-shadow: 0 2px 0 0 var(--accent); }
-.task-qm-item.is-editing { align-items: flex-start; padding: 5px 6px; border-color: var(--accent-border); background: rgba(var(--accent-rgb), 0.08); }
+.task-qm-item.is-editing { align-items: flex-start; padding: 5px 6px 5px 8px; border-color: var(--accent-border); background: rgba(var(--accent-rgb), 0.08); }
 .task-qm-drag {
   flex-shrink: 0; color: var(--text-3); font-size: 12px; line-height: 1;
-  user-select: none; letter-spacing: -2px; padding: 0 2px 0 0; opacity: 0.7;
+  user-select: none; letter-spacing: -2px; padding: 0 2px 0 0; opacity: 0.65;
 }
 .task-qm-item.is-draggable:hover .task-qm-drag { opacity: 1; color: var(--text-2); }
 .task-qm-idx {
-  flex-shrink: 0; font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
-  color: var(--accent-text, var(--accent)); background: var(--accent-soft);
-  padding: 0 5px; border-radius: 4px; line-height: 1.5;
+  flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  height: 18px; min-width: 22px; padding: 0 5px; border-radius: 4px;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600; line-height: 1;
+  color: color-mix(in srgb, var(--accent) 44%, #ffffff);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .task-qm-txt { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 4px; overflow: hidden; cursor: text; }
 .task-qm-txt-body { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2565,20 +2576,57 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 }
 .task-qm-acts { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .task-qm-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  height: 22px; padding: 0 8px; border-radius: 5px;
   border: 1px solid transparent; background: transparent; color: var(--text-2);
-  font-size: 11px; padding: 1px 6px; border-radius: 5px; cursor: pointer; line-height: 1.45;
-  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  font-size: 11px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease, filter 0.12s ease;
 }
-.task-qm-btn.is-edit { border-color: rgba(148, 163, 184, 0.24); color: var(--text-2); }
-.task-qm-btn.is-edit:hover { background: rgba(255, 255, 255, 0.08); border-color: var(--line-hi); color: var(--text-1); }
-.task-qm-btn.is-save { border-color: var(--accent-border); background: var(--accent); color: #fff; font-weight: 500; }
+.task-qm-btn.is-edit {
+  color: var(--text-2);
+  background: transparent;
+  border-color: transparent;
+}
+.task-qm-btn.is-edit:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--line-hi);
+  color: var(--text-1);
+}
+.task-qm-btn.is-save {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
 .task-qm-btn.is-save:hover { filter: brightness(1.08); }
-.task-qm-btn.is-cancel { border-color: rgba(148, 163, 184, 0.24); color: var(--text-3); }
-.task-qm-btn.is-cancel:hover { color: var(--text-1); background: rgba(255, 255, 255, 0.08); }
-.task-qm-btn.is-send { border-color: var(--accent-border); color: var(--accent-text, var(--accent)); background: var(--accent-soft); }
-.task-qm-btn.is-send:hover { background: var(--accent); color: #fff; }
-.task-qm-btn.is-del { font-size: 13px; padding: 0 5px; color: var(--text-3); }
-.task-qm-btn.is-del:hover { color: var(--danger); background: rgba(239, 68, 68, 0.12); }
+.task-qm-btn.is-cancel {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--text-2);
+}
+.task-qm-btn.is-cancel:hover { color: var(--text-1); background: rgba(255, 255, 255, 0.08); border-color: var(--line-hi); }
+.task-qm-btn.is-send {
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: color-mix(in srgb, var(--accent) 36%, #ffffff);
+  font-weight: 500;
+}
+.task-qm-btn.is-send:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+.task-qm-btn.is-del {
+  width: 22px; height: 22px; padding: 0;
+  color: var(--text-3);
+  border-color: transparent;
+}
+.task-qm-btn.is-del svg { width: 11px; height: 11px; display: block; }
+.task-qm-btn.is-del:hover {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb), 0.14);
+  border-color: rgba(var(--danger-rgb), 0.30);
+}
 
 /* Slash-Command & Skill Autocomplete Menu (fixed-positioned so modals & panes never clip it, dark/light adaptive!) */
 .term-slash-menu {
@@ -3272,10 +3320,15 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   background: var(--hover-rgba); border-color: var(--accent-border); color: var(--text-1);
 }
 [data-mode="light"] .task-queue-tray { background: var(--surf-sub); border-color: var(--line); }
+[data-mode="light"] .task-qm-hd-l strong { color: var(--accent-text, var(--accent)); }
 [data-mode="light"] .task-qm-item { background: var(--surf-card); border-color: var(--line); }
+[data-mode="light"] .task-qm-item:hover { background: var(--surf-card); border-color: var(--line-hi); }
+[data-mode="light"] .task-qm-idx { color: var(--accent-text, var(--accent)); background: var(--accent-soft); border-color: var(--accent-border); }
 [data-mode="light"] .task-qm-edit-inp { background: var(--surf-input); color: var(--text-1); }
-[data-mode="light"] .task-qm-btn.is-edit { border-color: var(--line-hi); }
-[data-mode="light"] .task-qm-btn.is-edit:hover { background: var(--hover-rgba); }
+[data-mode="light"] .task-qm-btn.is-edit { border-color: transparent; color: var(--text-2); }
+[data-mode="light"] .task-qm-btn.is-edit:hover { background: var(--hover-rgba); border-color: var(--line-hi); color: var(--text-1); }
+[data-mode="light"] .task-qm-btn.is-send { color: var(--accent-text, var(--accent)); background: var(--accent-soft); border-color: var(--accent-border); }
+[data-mode="light"] .task-qm-btn.is-send:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 [data-mode="light"] .term-prompt-box {
   border-top-color: var(--line); border-bottom-color: var(--line);
 }

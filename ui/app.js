@@ -7814,7 +7814,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="task-qm-acts">
           <button type="button" class="task-qm-btn is-edit" data-qm-edit="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="编辑此条排队内容">编辑</button>
           <button type="button" class="task-qm-btn is-send" data-qm-send-now="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="立即插队发送此消息">立即发送</button>
-          <button type="button" class="task-qm-btn is-del" data-qm-remove="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="移出待发队列" aria-label="移出待发队列">×</button>
+          <button type="button" class="task-qm-btn is-del" data-qm-remove="${esc(t.id)}" data-qm-id="${esc(m.id)}" title="移出待发队列" aria-label="移出待发队列"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
         </div>
       </div>`;
     }).join('');
@@ -7823,7 +7823,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? (canDrag ? '<span>可拖动排序或编辑 · 当前轮次完成后自动依次发送</span>' : '<span>当前轮次完成后自动发送</span>')
       : '<span>已空闲 · 点击发送下一条继续执行队列</span>');
     const firstMsgId = list[0]?.id || '';
-    const resumeBtnHtml = (!isBusyNow && firstMsgId)
+    const resumeBtnHtml = (!isBusyNow && list.length > 1 && firstMsgId)
       ? `<button type="button" class="task-qm-btn is-send" data-qm-send-now="${esc(t.id)}" data-qm-id="${esc(firstMsgId)}" title="立即发送队首消息并继续执行队列">发送下一条</button>`
       : '';
     return `<div class="task-queue-tray${compact ? ' is-compact' : ''}" data-queue-tray="${esc(t.id)}">
