@@ -1588,18 +1588,20 @@ func maybeFlushOrcaImmediateSend(ctx context.Context, exePath, termID, subAgent 
 		}
 		return sResp.Result.Terminal.Tail, true
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		if attempt == 0 {
 			time.Sleep(180 * time.Millisecond)
+		} else if attempt == 1 {
+			time.Sleep(280 * time.Millisecond)
 		} else {
-			time.Sleep(240 * time.Millisecond)
+			time.Sleep(380 * time.Millisecond)
 		}
 		tail, ok := readTail()
 		if !ok {
 			continue
 		}
 		if !orcaScreenHasAltMQueuedItem(tail, subAgent) {
-			if attempt == 0 && isAntigravitySubAgent(subAgent) {
+			if attempt < 2 && isAntigravitySubAgent(subAgent) {
 				continue
 			}
 			return
@@ -1688,6 +1690,19 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 	if err == nil && receipt.hasJSON && receipt.explicitFail {
 		err = errors.New(receipt.errMsg)
 	}
+	finishNormalPrompt := func(baselineWorkingHint bool) error {
+		if isNormalPrompt {
+			orcaRecentPromptSendAt.Store(termID, time.Now())
+			// Never waste 840ms + 3 extra subprocesses probing for Alt+M when Orca already confirmed
+			// `receipt.submitted == true` on an idle prompt! Only check Alt+M when the agent was busy
+			// or submission was unconfirmed on Antigravity CLI.
+			needAltMCheck := immediate && (alreadyWorking || baselineWorkingHint || (!receipt.submitted && isAntigravitySubAgent(subAgent)))
+			if needAltMCheck {
+				maybeFlushOrcaImmediateSend(ctx, exePath, termID, subAgent)
+			}
+		}
+		return nil
+	}
 	if err != nil {
 		detail := formatCmdErrDetail(out, errOut)
 		if detail == "" && receipt.errMsg != "" {
@@ -1703,7 +1718,7 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 			if _, _, e1 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", rawPayload, "--json"); e1 == nil {
 				time.Sleep(150 * time.Millisecond)
 				if _, _, e2 := runCmdSplitOutput(ctx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json"); e2 == nil {
-					return nil
+					return finishNormalPrompt(true)
 				} else {
 					return fmt.Errorf("发送文本后补发回车失败: %v", e2)
 				}
@@ -1721,11 +1736,11 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 						eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
 						_, _, _ = runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
 						eCancel()
-						return nil
+						return finishNormalPrompt(true)
 					}
 					if (strings.Contains(strings.ToLower(detail), "timeout") || strings.Contains(strings.ToLower(detail), "timed out") || strings.Contains(strings.ToLower(detail), "queued")) &&
 						orcaScreenShowsSubmittedOrWorking(tail, trimText) {
-						return nil
+						return finishNormalPrompt(true)
 					}
 				}
 			}
@@ -1737,11 +1752,7 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 	// CLIs like Antigravity/Claude queue the message in-place without emitting a second `turn_started`.
 	// Return immediately instead of sleeping + probing + risking a duplicate raw re-send!
 	if isNormalPrompt && !receipt.submitted && receipt.hasPromptReceipt && !receipt.explicitFail && receipt.accepted && receipt.enteredAt > 0 && receipt.baselineWorking {
-		orcaRecentPromptSendAt.Store(termID, time.Now())
-		if immediate {
-			maybeFlushOrcaImmediateSend(ctx, exePath, termID, subAgent)
-		}
-		return nil
+		return finishNormalPrompt(true)
 	}
 	// If Orca accepted the input bytes without observing turn_started, inspect the live screen so we can
 	// (a) nudge a bare \r when Enter was swallowed, (b) fallback once via raw text+\r when agentPrompt dropped it,
@@ -1766,10 +1777,10 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 				eCtx, eCancel := context.WithTimeout(ctx, 4*time.Second)
 				_, _, _ = runCmdSplitOutput(eCtx, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
 				eCancel()
-				return nil
+				return finishNormalPrompt(true)
 			}
 			if orcaScreenShowsSubmittedOrWorking(tail, trimText) {
-				return nil
+				return finishNormalPrompt(true)
 			}
 			// Orca explicitly supports turn-start observation for this provider, yet neither turn_started nor
 			// screen echo/work appeared and the composer is completely empty -> retry once via raw text + \r!
@@ -1796,10 +1807,10 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 								eCtx2, eCancel2 := context.WithTimeout(ctx, 4*time.Second)
 								_, _, _ = runCmdSplitOutput(eCtx2, "", "", exePath, "terminal", "send", "--terminal", termID, "--text", "\r", "--json")
 								eCancel2()
-								return nil
+								return finishNormalPrompt(true)
 							}
 							if orcaScreenShowsSubmittedOrWorking(tail2, trimText) {
-								return nil
+								return finishNormalPrompt(true)
 							}
 						}
 					}
@@ -1808,13 +1819,15 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 			}
 		}
 	}
-	if isNormalPrompt {
-		orcaRecentPromptSendAt.Store(termID, time.Now())
-		if immediate && (alreadyWorking || isAntigravitySubAgent(subAgent)) {
-			maybeFlushOrcaImmediateSend(ctx, exePath, termID, subAgent)
-		}
+	return finishNormalPrompt(false)
+}
+
+// ClearOrcaRecentPromptSend clears the cached recent-send hint for termID once a turn settles idle
+// so the next queued follow-up prompt is verified cleanly with `--wait-submit`.
+func ClearOrcaRecentPromptSend(termID string) {
+	if tid := strings.TrimSpace(termID); tid != "" {
+		orcaRecentPromptSendAt.Delete(tid)
 	}
-	return nil
 }
 
 var (
@@ -5791,6 +5804,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	var steerRetriedEnter bool
 	var interruptIdleSince time.Time
 	var cancelIdleSince time.Time
+	var screenIdleSince time.Time
 	turnWatchStartedAt := time.Now()
 
 	// Shared state between the Orca viewport poller and the 20ms zero-subprocess local JSONL fast-lane!
@@ -5929,6 +5943,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			reattachNoPrompt = false
 			interruptIdleSince = time.Time{}
 			cancelIdleSince = time.Time{}
+			screenIdleSince = time.Time{}
 			turnWatchStartedAt = time.Now()
 			lastScreenChangeAt = time.Now()
 		}
@@ -6220,15 +6235,128 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						}
 						o.setWorkingState(false)
 						o.clearCancelRequested()
+						ClearOrcaRecentPromptSend(termID)
 						o.emit(AgentEvent{Kind: EventPaused, Phase: "已停止本轮，可继续"})
 						return
 					}
 				} else {
 					cancelIdleSince = time.Time{}
 				}
+				// Screen-settled completion fallback: Orca's `agent list` occasionally lags or stays stuck in "working"
+				// even after the CLI returned cleanly to its idle prompt. Once the screen has been completely quiet and
+				// idle (no spinner, no `esc to cancel`, no bg tasks, no interactive menu, empty input box) for >=4.5s
+				// after >=4.5s of screen stillness, re-verify on one fresh read and emit EventCompleted so queued
+				// follow-up messages drain promptly instead of stranding!
+				if !cancelRecent && !waitingNotified && (sawWorking || observedTailChange) &&
+					time.Since(turnWatchStartedAt) >= 4500*time.Millisecond &&
+					time.Since(lastScreenChangeAt) >= 4500*time.Millisecond &&
+					looksLikeTier2IdlePrompt(tailNow) &&
+					!orcaScreenShowsLiveExecution(tailNow) &&
+					orcaInputBoxDirtyContent(tailNow) == "" {
+					pqIdle := parseOrcaTerminalQuestion(tailNow, "")
+					if !pqIdle.HasInteractiveMenu && !pqIdle.IsApproval && !pqIdle.InWriteInMode {
+						if screenIdleSince.IsZero() {
+							screenIdleSince = time.Now()
+						}
+						if time.Since(screenIdleSince) >= 4500*time.Millisecond {
+							stillIdle := true
+							finalTail := tailNow
+							if !o.isStopped() {
+								fCtx, fCancel := context.WithTimeout(o.ctx, 3*time.Second)
+								fRaw, _, fErr := runCmdSplitOutput(fCtx, "", "", o.spec.ExecutablePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+								fCancel()
+								if fErr == nil {
+									if fResp, fOK := parseOrcaTerminalReadResp(fRaw); fOK && len(fResp.Result.Terminal.Tail) > 0 {
+										fTail := fResp.Result.Terminal.Tail
+										if orcaScreenShowsLiveExecution(fTail) || !looksLikeTier2IdlePrompt(fTail) || orcaInputBoxDirtyContent(fTail) != "" {
+											stillIdle = false
+										} else {
+											finalTail = fTail
+											if finalFrame := formatOrcaScreen(fTail); finalFrame != "" && !isOrcaTUIPickerScreen(finalFrame) && finalFrame != lastScreen {
+												lastScreen = finalFrame
+												o.emit(AgentEvent{
+													Kind:    EventTermScreen,
+													Screen:  finalFrame,
+													Summary: extractOrcaCurrentActivity(fTail),
+												})
+											}
+										}
+									}
+								}
+							}
+							if !stillIdle || o.isSendInFlight() || o.inSteerGrace() || o.isStopped() {
+								screenIdleSince = time.Time{}
+							} else {
+								o.setWorkingState(false)
+								ClearOrcaRecentPromptSend(termID)
+								metaMu.Lock()
+								resumeCmdFinal := curResumeCmd
+								osidFinal := info.OrcaSessionID
+								metaMu.Unlock()
+								if resumeCmdFinal == "" {
+									if scrCmd := ExtractOrcaScreenResumeCommand(lastScreen); scrCmd != "" {
+										resumeCmdFinal = scrCmd
+										metaMu.Lock()
+										curResumeCmd = scrCmd
+										metaMu.Unlock()
+										o.emit(AgentEvent{Kind: EventSessionID, OrcaResumeCmd: scrCmd})
+									} else if !o.isStopped() {
+										fCtx, fCancel := context.WithTimeout(o.ctx, 4*time.Second)
+										if cmd := normalizeOrcaResumeCommand(searchOrcaResumeCommand(fCtx, o.spec.ExecutablePath, osidFinal, o.spec.TaskID, o.spec.TaskTitle, o.spec.WorkDir, nil)); cmd != "" {
+											resumeCmdFinal = cmd
+											metaMu.Lock()
+											curResumeCmd = cmd
+											metaMu.Unlock()
+											o.emit(AgentEvent{Kind: EventSessionID, OrcaResumeCmd: cmd})
+										}
+										fCancel()
+									}
+								}
+								if !o.isStopped() && !isOrcaTUIPickerScreen(lastScreen) && (resumeCmdFinal != "" || strings.TrimSpace(o.spec.TaskID) != "") {
+									tCtx, tCancel := context.WithTimeout(o.ctx, 4*time.Second)
+									reconciled, ok := ResolveOrcaTranscriptScreen(tCtx, o.spec.ExecutablePath, termID, o.spec.TaskID, resumeCmdFinal, lastScreen)
+									tCancel()
+									screenEmitMu.Lock()
+									changedFinal := ok && reconciled != "" && reconciled != lastEmittedScreen
+									if changedFinal {
+										lastEmittedScreen = reconciled
+									}
+									screenEmitMu.Unlock()
+									if changedFinal {
+										o.emit(AgentEvent{
+											Kind:          EventTermScreen,
+											Screen:        reconciled,
+											ReplaceScreen: true,
+											PrependScroll: false,
+											Summary:       extractOrcaCurrentActivity(finalTail),
+										})
+									}
+								}
+								if o.isStopped() || o.isSendInFlight() || o.inSteerGrace() {
+									screenIdleSince = time.Time{}
+									continue
+								}
+								sum := truncateMarkdown(lastAgentMsg, 16000)
+								if sum == "" {
+									sum = extractCleanTailSummary(finalTail)
+								}
+								if sum == "" {
+									sum = "Orca 桌面端本轮执行已完成（会话标签页保持打开，可随时切回 Orca 继续对话）。"
+								}
+								o.emit(AgentEvent{Kind: EventCompleted, Summary: sum})
+								return
+							}
+						}
+					} else {
+						screenIdleSince = time.Time{}
+					}
+				} else {
+					screenIdleSince = time.Time{}
+				}
 			} else {
 				interruptIdleSince = time.Time{}
 				cancelIdleSince = time.Time{}
+				screenIdleSince = time.Time{}
 			}
 		}
 
@@ -6463,6 +6591,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						if sum == "" {
 							sum = "Orca 桌面端本轮执行已完成（会话标签页保持打开，可随时切回 Orca 继续对话）。"
 						}
+						ClearOrcaRecentPromptSend(termID)
 						o.emit(AgentEvent{Kind: EventCompleted, Summary: sum})
 						return
 					}

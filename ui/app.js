@@ -2826,7 +2826,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const steerStop = $('#btnSteerCancelTurn');
       if (steerStop && steerStop.dataset?.cancelTurn === t.id) steerStop.remove();
     }
-    syncComposerQueueModeUI(t.id);
+    refreshQueueTraysForTask(t.id, false);
   }
 
   function isEditingControlStaleForTask(t) {
@@ -7818,11 +7818,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>`;
     }).join('');
-    const hdSub = compact ? '' : (canDrag ? '<span>可拖动排序或编辑 · 当前轮次完成后自动依次发送</span>' : '<span>当前轮次完成后自动发送</span>');
+    const isBusyNow = t.st === 'running' || t.st === 'queued';
+    const hdSub = compact ? '' : (isBusyNow
+      ? (canDrag ? '<span>可拖动排序或编辑 · 当前轮次完成后自动依次发送</span>' : '<span>当前轮次完成后自动发送</span>')
+      : '<span>已空闲 · 点击发送下一条继续执行队列</span>');
+    const firstMsgId = list[0]?.id || '';
+    const resumeBtnHtml = (!isBusyNow && firstMsgId)
+      ? `<button type="button" class="task-qm-btn is-send" data-qm-send-now="${esc(t.id)}" data-qm-id="${esc(firstMsgId)}" title="立即发送队首消息并继续执行队列">发送下一条</button>`
+      : '';
     return `<div class="task-queue-tray${compact ? ' is-compact' : ''}" data-queue-tray="${esc(t.id)}">
       <div class="task-qm-hd">
         <span class="task-qm-hd-l"><strong>待发队列 (${list.length})</strong>${hdSub}</span>
-        <button type="button" class="task-qm-clear" data-qm-clear="${esc(t.id)}" title="清空全部待发消息">清空</button>
+        <span class="task-qm-hd-r">${resumeBtnHtml}<button type="button" class="task-qm-clear" data-qm-clear="${esc(t.id)}" title="清空全部待发消息">清空</button></span>
       </div>
       <div class="task-qm-list">${rows}</div>
     </div>`;
@@ -7830,7 +7837,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function isTaskQueuePreferred(t) {
     if (!t) return false;
-    return t.st === 'running' || t.st === 'queued' || (Array.isArray(t.queuedMessages) && t.queuedMessages.length > 0);
+    return t.st === 'running' || t.st === 'queued';
   }
 
   function renderTaskQueueHostHTML(t, compact) {
@@ -7847,6 +7854,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? '输入消息或 / 命令（Enter 排队 · Ctrl+Enter 立即发）'
         : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）';
       if (termInp.placeholder !== wantPh) termInp.placeholder = wantPh;
+      $('#termPromptBox')?.classList.toggle('is-queue-default', queueDefault);
+      const qBtn = $('#btnTermCmdQueue');
+      const sBtn = $('#btnTermCmdSend');
+      if (qBtn) qBtn.title = queueDefault ? '放入待发队列，本轮结束后自动发送（Enter）' : '放入待发队列（Ctrl+Enter）';
+      if (sBtn) sBtn.title = queueDefault ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送给智能体（Enter）';
     }
     const steerInp = ui.selectedId === tid ? $('#steerInput') : null;
     if (steerInp) {
@@ -7854,6 +7866,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? '补充指令（Enter 排队 · Ctrl+Enter 立即发 · Shift+Enter 换行）'
         : `继续追问或输入 / 命令（Enter 发送，续接 ${t.bayName || '智能体'}）`;
       if (steerInp.placeholder !== wantPh) steerInp.placeholder = wantPh;
+      const qBtn = $('#btnSteerQueue');
+      const sBtn = $('#btnSteer');
+      if (qBtn) {
+        qBtn.classList.toggle('primary', queueDefault);
+        qBtn.title = queueDefault ? '放入待发队列，本轮结束后自动发送（Enter）' : '放入待发队列（Ctrl+Enter）';
+      }
+      if (sBtn) {
+        sBtn.classList.toggle('primary', !queueDefault);
+        sBtn.title = queueDefault ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送（Enter）';
+      }
     }
     const mTermInp = document.querySelector(`[data-m-term-input="${CSS.escape(tid)}"]`);
     if (mTermInp) {
@@ -7861,6 +7883,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? '输入指令（Enter 排队 · Ctrl+Enter 立即发）'
         : '输入指令（Enter 立即发 · Ctrl+Enter 排队）';
       if (mTermInp.placeholder !== wantPh) mTermInp.placeholder = wantPh;
+      const mBox = mTermInp.closest('.term-prompt-box');
+      mBox?.classList.toggle('is-queue-default', queueDefault);
+      const mqBtn = mBox?.querySelector(`[data-m-term-queue="${CSS.escape(tid)}"]`);
+      const msBtn = mBox?.querySelector(`[data-m-term-send="${CSS.escape(tid)}"]`);
+      if (mqBtn) mqBtn.title = queueDefault ? '放入待发队列（Enter）' : '放入待发队列（Ctrl+Enter）';
+      if (msBtn) msBtn.title = queueDefault ? '立即发送（Ctrl+Enter）' : '立即发送（Enter）';
     }
     const mChatInp = document.querySelector(`[data-m-chat-input="${CSS.escape(tid)}"]`);
     if (mChatInp) {
@@ -7868,14 +7896,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? '补充指令（Enter 排队 · Ctrl+Enter 立即发）'
         : '补充指令（Enter 立即发 · Ctrl+Enter 排队）';
       if (mChatInp.placeholder !== wantPh) mChatInp.placeholder = wantPh;
+      const mBox = mChatInp.closest('.m-chat-box');
+      mBox?.classList.toggle('is-queue-default', queueDefault);
+      const mqBtn = mBox?.querySelector(`[data-m-chat-queue="${CSS.escape(tid)}"]`);
+      const msBtn = mBox?.querySelector(`[data-m-chat-send="${CSS.escape(tid)}"]`);
+      if (mqBtn) mqBtn.title = queueDefault ? '放入待发队列（Enter）' : '放入待发队列（Ctrl+Enter）';
+      if (msBtn) msBtn.title = queueDefault ? '立即发送（Ctrl+Enter）' : '立即发送（Enter）';
     }
   }
 
   function refreshQueueTraysForTask(tid, focusEdit) {
     const t = (ui.snap?.tasks || []).find(x => x.id === tid);
     if (!t) return;
+    const busyBit = isTaskQueuePreferred(t) ? '1' : '0';
     const editSig = ui.editingQM?.taskId === tid ? `${ui.editingQM.msgId}:${fastHashStr(ui.editingQM.text || '')}` : '';
-    const qSig = `${computeQueueSig(t)}|${editSig}`;
+    const qSig = `${busyBit}|${computeQueueSig(t)}|${editSig}`;
     const hosts = document.querySelectorAll(`.task-queue-host[data-queue-host="${CSS.escape(tid)}"]`);
     if (hosts.length) {
       hosts.forEach(host => {
@@ -10615,12 +10650,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${canInteract ? `
           ${renderTaskQueueHostHTML(t, false)}
           ${renderTermStagedTrayHTML(t.id)}
-          <div class="term-prompt-box" id="termPromptBox">
+          <div class="term-prompt-box${isTaskQueuePreferred(t) ? ' is-queue-default' : ''}" id="termPromptBox">
             <span class="term-prompt-glyph">&gt;</span>
             <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="${isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 排队 · Ctrl+Enter 立即发）' : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）'}" autocomplete="off">${esc(termDraft)}</textarea>
             <button type="button" class="term-att-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
-            <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
-            <button type="button" class="term-send-btn" id="btnTermCmdSend" title="立即发送给智能体（Enter）">立即发送</button>
+            <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="${isTaskQueuePreferred(t) ? '放入待发队列，本轮结束后自动发送（Enter）' : '放入待发队列（Ctrl+Enter）'}">排队</button>
+            <button type="button" class="term-send-btn" id="btnTermCmdSend" title="${isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送给智能体（Enter）'}">立即发送</button>
             ${isRunning ? `<button type="button" class="term-stop-ico-btn" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
           </div>
           <div class="term-bgtasks-bar" id="termBgTasksBar" data-sig="${esc(bgTasksHtml)}" style="${bgTasksHtml ? '' : 'display:none'}">${bgTasksHtml}</div>
@@ -13932,8 +13967,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <button class="icon-btn" data-att-txt="${esc(t.id)}" title="粘贴文本片段或链接作为只读附件">${ICONS.edit}</button>
                   <textarea id="steerInput" rows="1" placeholder="${composerPh}" autocomplete="off">${esc(steerDraft)}</textarea>
                   ${t.st === 'running' ? `<button type="button" class="term-stop-btn" id="btnSteerCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（保留会话上下文）">停止</button>` : ''}
-                  <button type="button" class="btn" id="btnSteerQueue" style="height:28px;padding:0 10px;flex-shrink:0" title="放入待发队列，当前轮次完成后自动依次发送（Ctrl+Enter）">排队</button>
-                  <button class="btn primary" id="btnSteer" style="height:28px;padding:0 11px;flex-shrink:0" title="立即发送（Enter）">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
+                  <button type="button" class="btn${isTaskQueuePreferred(t) ? ' primary' : ''}" id="btnSteerQueue" style="height:28px;padding:0 10px;flex-shrink:0" title="${isTaskQueuePreferred(t) ? '放入待发队列，本轮结束后自动发送（Enter）' : '放入待发队列（Ctrl+Enter）'}">排队</button>
+                  <button class="btn${isTaskQueuePreferred(t) ? '' : ' primary'}" id="btnSteer" style="height:28px;padding:0 11px;flex-shrink:0" title="${isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送（Enter）'}">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
                 </div>`;
             const hasComposerInput = t.st !== 'paused' && !isOrcaChatSession;
             return `<div class="composer-bar" id="liveComposerBar"${hasComposerInput ? ' data-drop-scope="composer"' : ''}>${paramsBarHtml}${composerHtml}</div>`;
@@ -14250,11 +14285,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${canInteractTerm ? `
           ${renderTaskQueueHostHTML(t, true)}
           ${renderTermStagedTrayHTML(t.id)}
-          <div class="term-prompt-box" data-m-prompt-box="${esc(t.id)}">
+          <div class="term-prompt-box${isTaskQueuePreferred(t) ? ' is-queue-default' : ''}" data-m-prompt-box="${esc(t.id)}">
             <span class="term-prompt-glyph">&gt;</span>
             <textarea class="term-cmd-input" data-m-term-input="${esc(t.id)}" rows="1" placeholder="${isTaskQueuePreferred(t) ? '输入指令（Enter 排队 · Ctrl+Enter 立即发）' : '输入指令（Enter 立即发 · Ctrl+Enter 排队）'}" autocomplete="off">${esc(draft)}</textarea>
-            <button type="button" class="term-queue-btn" data-m-term-queue="${esc(t.id)}"${draft.trim() ? '' : ' disabled'} title="放入待发队列（Ctrl+Enter）">排队</button>
-            <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}"${draft.trim() ? '' : ' disabled'} title="立即发送（Enter）">发送</button>
+            <button type="button" class="term-queue-btn" data-m-term-queue="${esc(t.id)}"${draft.trim() ? '' : ' disabled'} title="${isTaskQueuePreferred(t) ? '放入待发队列（Enter）' : '放入待发队列（Ctrl+Enter）'}">排队</button>
+            <button type="button" class="term-send-btn" data-m-term-send="${esc(t.id)}"${draft.trim() ? '' : ' disabled'} title="${isTaskQueuePreferred(t) ? '立即发送（Ctrl+Enter）' : '立即发送（Enter）'}">发送</button>
             ${isRunning ? `<button type="button" class="term-stop-ico-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
           </div>
           <div class="term-bgtasks-bar" data-m-bgtasks="${esc(t.id)}" data-sig="${esc(bgTasksHtml)}" style="${bgTasksHtml ? '' : 'display:none'}">${bgTasksHtml}</div>
@@ -14295,11 +14330,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         : `<div class="m-chat-dock">
             ${renderTaskQueueHostHTML(t, true)}
             ${renderStagedChips(mStaged, `mchat:${t.id}`)}
-            <div class="m-chat-box">
+            <div class="m-chat-box${isTaskQueuePreferred(t) ? ' is-queue-default' : ''}">
               <textarea class="m-chat-input" data-m-chat-input="${esc(t.id)}" rows="1" placeholder="${isTaskQueuePreferred(t) ? '补充指令（Enter 排队 · Ctrl+Enter 立即发）' : '补充指令（Enter 立即发 · Ctrl+Enter 排队）'}" autocomplete="off">${esc(draft)}</textarea>
               ${t.st === 'running' ? `<button type="button" class="term-stop-btn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（保留会话上下文）">停止</button>` : ''}
-              <button type="button" class="term-queue-btn" data-m-chat-queue="${esc(t.id)}"${(draft.trim() || mStaged.length) ? '' : ' disabled'} title="放入待发队列（Ctrl+Enter）">排队</button>
-              <button type="button" class="m-chat-send" data-m-chat-send="${esc(t.id)}"${(draft.trim() || mStaged.length) ? '' : ' disabled'} title="立即发送（Enter）">发送${mStaged.length ? `(${mStaged.length})` : ''}</button>
+              <button type="button" class="term-queue-btn" data-m-chat-queue="${esc(t.id)}"${(draft.trim() || mStaged.length) ? '' : ' disabled'} title="${isTaskQueuePreferred(t) ? '放入待发队列（Enter）' : '放入待发队列（Ctrl+Enter）'}">排队</button>
+              <button type="button" class="m-chat-send" data-m-chat-send="${esc(t.id)}"${(draft.trim() || mStaged.length) ? '' : ' disabled'} title="${isTaskQueuePreferred(t) ? '立即发送（Ctrl+Enter）' : '立即发送（Enter）'}">发送${mStaged.length ? `(${mStaged.length})` : ''}</button>
             </div>
           </div>`;
       const chatStepSig = `${(t.steps || []).length}:${t.steps?.length ? (t.steps[t.steps.length - 1].ts || '') + ':' + (t.steps[t.steps.length - 1].title || '').slice(-32) : ''}`;
@@ -22047,16 +22082,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = qmSendNowBtn.dataset.qmSendNow;
       const mid = qmSendNowBtn.dataset.qmId || '';
       if (!tid) return;
+      const tkNow = (ui.snap?.tasks || []).find(x => x.id === tid);
+      const qmItem = (tkNow?.queuedMessages || []).find(x => !mid || x.id === mid);
+      const qmTxt = String(qmItem?.text || '').trim();
       const stopLoading = beginButtonLoading(qmSendNowBtn, { delayMs: 0 });
       const optPromo = beginOptimisticTaskPromotion(tid, { fromStatuses: ['review', 'paused', 'failed', 'needs_me'], nextSt: 'running', nextPhase: '执行中' });
+      const liveTermBody = findLiveTermBody(tid);
+      const echoId = (qmTxt && liveTermBody) ? appendOptimisticTermEcho(tid, liveTermBody, qmTxt) : '';
       try {
         const snap = await callBackend('sendQueuedMessageNow', { taskId: tid, msgId: mid });
+        if (echoId) markOptimisticTermEchoDelivered(tid, echoId);
         optPromo?.commit();
         if (snap) setSnapshot(snap);
-        toast('已立即插队发送');
+        toast('已立即发送');
       } catch (err) {
+        if (echoId) removeOptimisticTermEcho(tid, echoId, qmTxt);
         optPromo?.rollback();
-        toast('立即发送失败：' + (err?.message || err));
+        toast('立即发送失败：' + (err?.message || err), { kind: 'warn', durationMs: 6500 });
       } finally {
         stopLoading();
       }
@@ -26570,7 +26612,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const box = bar.querySelector('.composer-box');
       if (html && box) box.insertAdjacentHTML('beforebegin', html);
       const btn = $('#btnSteer');
-      if (btn) btn.textContent = `发送${list.length ? `（含 ${list.length} 附件）` : ''}`;
+      if (btn) btn.textContent = `立即发送${list.length ? `（含 ${list.length} 附件）` : ''}`;
     }
   }
 
@@ -28102,7 +28144,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
-    if (!topModal && e.key === 'Enter' && !e.shiftKey && !e.altKey && e.target.id === 'steerInput' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $('#btnSteer')?.click(); return; }
     if (!topModal && e.key === 'Enter' && !e.shiftKey && !e.altKey && e.target.id === 'cpAnswerInput' && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       document.querySelector(`[data-cp-send="${CSS.escape(ui.selectedId)}"]`)?.click();

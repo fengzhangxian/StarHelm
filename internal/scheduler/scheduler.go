@@ -91,6 +91,9 @@ type Scheduler struct {
 	pendingResumePrompt    map[string]string    // taskID -> incremental message for resumed/reworked sessions
 	pendingSubtaskPrompt   map[string]string    // taskID -> deferred dynamic subtask notice flushed after checkpoint reply
 	suppressAutoDrainUntil map[string]time.Time // taskID -> temporary guard after manual CancelCurrentTurn so queue doesn't fire unexpectedly
+	queueDrainInFlight     map[string]bool      // taskID -> prevents concurrent double-pop of QueuedMessages
+	queueDrainFailCount    map[string]int       // taskID -> consecutive auto-drain failures (bounded backoff)
+	queueDrainRetryAfter   map[string]time.Time // taskID -> earliest next background auto-drain retry time
 	quitting            atomic.Bool
 	quitKeepDetachable  atomic.Bool
 	startupRecovered    atomic.Bool
@@ -197,6 +200,9 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		pendingResumePrompt:    map[string]string{},
 		pendingSubtaskPrompt:   map[string]string{},
 		suppressAutoDrainUntil: map[string]time.Time{},
+		queueDrainInFlight:     map[string]bool{},
+		queueDrainFailCount:    map[string]int{},
+		queueDrainRetryAfter:   map[string]time.Time{},
 		lastFocusFullSync:    map[string]time.Time{},
 		desktopSyncMu:        map[string]*sync.Mutex{},
 		lastAutoReopen:       map[string]time.Time{},
@@ -4458,18 +4464,15 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 		if ref, rErr := s.store.GetTask(persistCtx, taskID); rErr == nil && ref != nil {
 			updated = ref
 		}
-	} else if prevStatus.OccupiesSlot() && updated != nil && !updated.Status.OccupiesSlot() {
-		s.PromoteQueue(persistCtx)
-		// External/desktop-synced turn completion must also auto-drain pending QueuedMessages FIFO!
-		if updated.Status == domain.StatusReview && len(updated.QueuedMessages) > 0 {
-			s.mu.Lock()
-			drainSuppressed := time.Now().Before(s.suppressAutoDrainUntil[taskID])
-			s.mu.Unlock()
-			if !drainSuppressed {
-				if nextMsg := s.popNextQueuedForAutoDrain(persistCtx, taskID); nextMsg != nil {
-					dbChanged = true
-					go s.deliverQueuedMessageAsync(taskID, *nextMsg)
-				}
+	} else if updated != nil && !updated.Status.OccupiesSlot() {
+		if prevStatus.OccupiesSlot() {
+			s.PromoteQueue(persistCtx)
+		}
+		// External/desktop-synced turn completion (or already-settled StatusReview with stranded QueuedMessages)
+		// must auto-drain pending QueuedMessages FIFO, unless the user explicitly cancelled this turn ("已取消本轮").
+		if updated.Status == domain.StatusReview && updated.Phase != "已取消本轮" && len(updated.QueuedMessages) > 0 {
+			if s.tryTriggerAutoDrainQueued(persistCtx, taskID, false) {
+				dbChanged = true
 			}
 		}
 	}
@@ -4759,6 +4762,9 @@ func (s *Scheduler) SendTerminalInputWithOpts(ctx context.Context, taskID, text 
 	// Fast path: check active interactive session handle BEFORE touching SQLite so live arrow/TUI keystrokes do zero DB I/O!
 	s.resetAutoReopenBackoff(taskID)
 	s.clearReattachBackoff(taskID)
+	if enter && !raw && !interrupt && trimText != "" && !isSlashCmd {
+		s.clearAutoDrainGuard(taskID)
+	}
 	s.mu.Lock()
 	h := s.sessions[taskID]
 	if h == nil {
@@ -5828,6 +5834,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 					go func() {
 						defer s.desktopSweepInFlight.Store(false)
 						s.reconcileDesktopPass(ctx, true)
+						s.drainIdleQueuedTasks(ctx)
 					}()
 				}
 			}
@@ -5915,6 +5922,21 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 					for tid := range s.lastCheckpointNotify {
 						if !activeIDs[tid] {
 							delete(s.lastCheckpointNotify, tid)
+						}
+					}
+					for tid := range s.suppressAutoDrainUntil {
+						if !activeIDs[tid] {
+							delete(s.suppressAutoDrainUntil, tid)
+						}
+					}
+					for tid := range s.queueDrainFailCount {
+						if !activeIDs[tid] {
+							delete(s.queueDrainFailCount, tid)
+						}
+					}
+					for tid := range s.queueDrainRetryAfter {
+						if !activeIDs[tid] {
+							delete(s.queueDrainRetryAfter, tid)
 						}
 					}
 					for tid := range s.lastFocusFullSync {
@@ -8200,19 +8222,23 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			if drainSuppressed {
 				delete(s.suppressAutoDrainUntil, taskID)
 			}
+			delete(s.queueDrainFailCount, taskID)
+			delete(s.queueDrainRetryAfter, taskID)
 			s.mu.Unlock()
-			var nextQueued *domain.QueuedMessage
-			if !drainSuppressed {
-				nextQueued = s.popNextQueuedForAutoDrain(ctx, taskID)
+			if curMeta, mErr := s.store.GetTaskMeta(ctx, taskID); mErr == nil && curMeta != nil && curMeta.StationID == domain.StationOrca {
+				agents.ClearOrcaRecentPromptSend(curMeta.SessionID)
 			}
-			if verifyHandoffAfterTurn && !autoHandedOff && nextQueued == nil {
+			drainedQueued := false
+			if !drainSuppressed {
+				drainedQueued = s.tryTriggerAutoDrainQueued(ctx, taskID, false)
+			}
+			if verifyHandoffAfterTurn && !autoHandedOff && !drainedQueued {
 				go s.verifyYunxiaoHandoffAfterTurn(taskID)
 			}
-			if nextQueued != nil {
+			if drainedQueued {
 				s.clearReattachBackoff(taskID)
 				s.refreshTrayBadge(ctx)
 				s.emit("state:changed", nil)
-				go s.deliverQueuedMessageAsync(taskID, *nextQueued)
 			} else {
 				isAutoTask := strings.HasPrefix(taskID, "auto_tsk_")
 				if zeroOutputBounce {
@@ -8542,6 +8568,7 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 	}
 	s.resetAutoReopenBackoff(taskID)
 	s.clearReattachBackoff(taskID)
+	s.clearAutoDrainGuard(taskID)
 	s.mu.Lock()
 	h := s.sessions[taskID]
 	s.mu.Unlock()
@@ -8807,17 +8834,20 @@ func (s *Scheduler) EnqueueMessage(ctx context.Context, taskID, text string, att
 	if updated == nil {
 		return nil, errors.New("任务不存在")
 	}
-	// If the task is already idle in StatusReview with no active watcher (e.g. turn just finished right as user clicked 排队),
+	// If the task is already idle in StatusReview or StatusPaused (not restarting) with no active watcher
+	// (e.g. turn just finished right as user clicked 排队, or user queued on an idle paused card),
 	// immediately auto-drain the queued head instead of stranding it in the queue forever!
 	s.mu.Lock()
+	delete(s.queueDrainFailCount, taskID)
+	delete(s.queueDrainRetryAfter, taskID)
 	hasActiveSess := s.sessions[taskID] != nil || s.activeRunID[taskID] != ""
 	drainSuppressed := time.Now().Before(s.suppressAutoDrainUntil[taskID])
 	s.mu.Unlock()
-	if !hasActiveSess && !drainSuppressed && updated.Status == domain.StatusReview {
-		if nextMsg := s.popNextQueuedForAutoDrain(ctx, taskID); nextMsg != nil {
+	idleDrainable := updated.Status == domain.StatusReview || (updated.Status == domain.StatusPaused && updated.Phase != "重启待续接")
+	if !hasActiveSess && !drainSuppressed && idleDrainable {
+		if s.tryTriggerAutoDrainQueued(ctx, taskID, true) {
 			s.refreshTrayBadge(ctx)
 			s.emit("state:changed", nil)
-			go s.deliverQueuedMessageAsync(taskID, *nextMsg)
 			if latestT, gErr := s.store.GetTaskMeta(ctx, taskID); gErr == nil && latestT != nil {
 				return append([]domain.QueuedMessage(nil), latestT.QueuedMessages...), nil
 			}
@@ -9109,9 +9139,11 @@ func (s *Scheduler) SendQueuedMessageNow(ctx context.Context, taskID, msgID stri
 	if updated == nil || popped == nil {
 		return errors.New("任务不存在")
 	}
+	s.clearAutoDrainGuard(taskID)
 	if delErr := s.deliverQueuedMessageSync(ctx, taskID, popped.Text, true); delErr != nil {
-		// Restore message at its original position so user input is never lost on transient send failure!
-		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		// Always use a fresh bounded context for rollback so an expired caller ctx never drops the user's message!
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = s.store.UpdateTask(rbCtx, taskID, func(cur *domain.Task) (bool, error) {
 			ins := popIdx
 			if ins < 0 || ins > len(cur.QueuedMessages) {
 				ins = 0
@@ -9123,6 +9155,7 @@ func (s *Scheduler) SendQueuedMessageNow(ctx context.Context, taskID, msgID stri
 			cur.QueuedMessages = restored
 			return true, nil
 		})
+		rbCancel()
 		s.emit("state:changed", nil)
 		return delErr
 	}
@@ -9144,19 +9177,96 @@ func (s *Scheduler) deliverQueuedMessageSync(ctx context.Context, taskID, text s
 		return err
 	}
 	t, _ := s.store.GetTaskMeta(ctx, taskID)
-	if t != nil && t.StationID == domain.StationOrca && !strings.HasPrefix(strings.TrimSpace(t.SessionID), "orca_session_id:") && strings.TrimSpace(t.SessionID) != "" {
+	if t != nil && t.StationID == domain.StationOrca && !strings.HasPrefix(strings.TrimSpace(t.SessionID), "orca_session_id:") {
+		// Always route Orca terminal tasks through SendTerminalInputWithOpts even when SessionID is temporarily empty,
+		// so it can seamlessly reopen/rebind the closed Orca tab via OrcaResumeCmd / saved screen / orca search.
 		_, err := s.SendTerminalInputWithOpts(ctx, taskID, text, true, false, false, immediate)
 		return err
 	}
 	return s.SendSteerWithOpts(ctx, taskID, text, immediate)
 }
 
+func (s *Scheduler) clearAutoDrainGuard(taskID string) {
+	s.mu.Lock()
+	delete(s.suppressAutoDrainUntil, taskID)
+	delete(s.queueDrainFailCount, taskID)
+	delete(s.queueDrainRetryAfter, taskID)
+	s.mu.Unlock()
+}
+
+// tryTriggerAutoDrainQueued serializes FIFO auto-drain per task so concurrent callers (EventCompleted,
+// EnqueueMessage, desktop sync, and the background safety sweep) never double-pop QueuedMessages.
+func (s *Scheduler) tryTriggerAutoDrainQueued(ctx context.Context, taskID string, allowPaused bool) bool {
+	if s.quitting.Load() {
+		return false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.queueDrainInFlight == nil {
+		s.queueDrainInFlight = map[string]bool{}
+	}
+	if s.queueDrainInFlight[taskID] || s.sessions[taskID] != nil || s.activeRunID[taskID] != "" {
+		s.mu.Unlock()
+		return false
+	}
+	if now.Before(s.suppressAutoDrainUntil[taskID]) {
+		s.mu.Unlock()
+		return false
+	}
+	if until, ok := s.queueDrainRetryAfter[taskID]; ok && now.Before(until) {
+		s.mu.Unlock()
+		return false
+	}
+	if s.queueDrainFailCount[taskID] >= 3 {
+		s.mu.Unlock()
+		return false
+	}
+	s.queueDrainInFlight[taskID] = true
+	s.mu.Unlock()
+
+	nextMsg := s.popNextQueuedForAutoDrain(ctx, taskID, allowPaused)
+	if nextMsg == nil {
+		s.mu.Lock()
+		delete(s.queueDrainInFlight, taskID)
+		s.mu.Unlock()
+		return false
+	}
+	go s.deliverQueuedMessageAsync(taskID, *nextMsg)
+	return true
+}
+
+// drainIdleQueuedTasks is a lightweight safety sweep that drains any QueuedMessages stranded on an idle
+// StatusReview task (e.g. after transient send hiccups, starhelm restart, or race with turn completion).
+func (s *Scheduler) drainIdleQueuedTasks(ctx context.Context) {
+	if s.quitting.Load() || ctx.Err() != nil {
+		return
+	}
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return
+	}
+	for _, t := range tasks {
+		if ctx.Err() != nil || s.quitting.Load() {
+			return
+		}
+		if t.Status != domain.StatusReview || t.Phase == "已取消本轮" || len(t.QueuedMessages) == 0 {
+			continue
+		}
+		if s.tryTriggerAutoDrainQueued(ctx, t.ID, false) {
+			s.refreshTrayBadge(ctx)
+			s.emit("state:changed", nil)
+		}
+	}
+}
+
 // popNextQueuedForAutoDrain atomically pops the FIFO head of QueuedMessages when a task just settled to StatusReview
-// and keeps the task visibly in StatusRunning ("正在自动发送排队消息…") so the sidebar never flickers into 待验收 between turns.
-func (s *Scheduler) popNextQueuedForAutoDrain(ctx context.Context, taskID string) *domain.QueuedMessage {
+// (or idle StatusPaused when allowPaused=true) and keeps the task visibly in StatusRunning ("正在自动发送排队消息…")
+// so the sidebar never flickers into 待验收 between turns.
+func (s *Scheduler) popNextQueuedForAutoDrain(ctx context.Context, taskID string, allowPaused bool) *domain.QueuedMessage {
 	var nextQueued *domain.QueuedMessage
 	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
-		if cur.Status != domain.StatusReview || len(cur.QueuedMessages) == 0 {
+		okStatus := cur.Status == domain.StatusReview || (allowPaused && cur.Status == domain.StatusPaused && cur.Phase != "重启待续接")
+		if !okStatus || len(cur.QueuedMessages) == 0 {
 			return false, nil
 		}
 		msg := cur.QueuedMessages[0]
@@ -9172,6 +9282,11 @@ func (s *Scheduler) popNextQueuedForAutoDrain(ctx context.Context, taskID string
 }
 
 func (s *Scheduler) deliverQueuedMessageAsync(taskID string, msg domain.QueuedMessage) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.queueDrainInFlight, taskID)
+		s.mu.Unlock()
+	}()
 	if s.quitting.Load() {
 		return
 	}
@@ -9180,14 +9295,33 @@ func (s *Scheduler) deliverQueuedMessageAsync(taskID string, msg domain.QueuedMe
 	if s.quitting.Load() {
 		return
 	}
-	dCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	dCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	if err := s.deliverQueuedMessageSync(dCtx, taskID, msg.Text, false); err != nil {
+	err := s.deliverQueuedMessageSync(dCtx, taskID, msg.Text, false)
+	if err != nil && !s.quitting.Load() && dCtx.Err() == nil && isRetryableQueueDrainErr(err) {
+		// One brief automatic retry absorbs transient CLI repaint / ConPTY hiccups right after turn settlement.
+		time.Sleep(800 * time.Millisecond)
+		if !s.quitting.Load() {
+			err = s.deliverQueuedMessageSync(dCtx, taskID, msg.Text, false)
+		}
+	}
+	// Use a fresh bounded context for post-send rollback / tray refresh so a 40s send timeout never drops the message!
+	finCtx, finCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer finCancel()
+	if err != nil {
 		// Re-prepend failed message so user input is preserved cleanly, and restore StatusReview if no watcher is running.
 		s.mu.Lock()
 		hasActiveW := s.sessions[taskID] != nil || s.activeRunID[taskID] != ""
+		if s.queueDrainFailCount == nil {
+			s.queueDrainFailCount = map[string]int{}
+		}
+		if s.queueDrainRetryAfter == nil {
+			s.queueDrainRetryAfter = map[string]time.Time{}
+		}
+		s.queueDrainFailCount[taskID]++
+		s.queueDrainRetryAfter[taskID] = time.Now().Add(15 * time.Second)
 		s.mu.Unlock()
-		_, _ = s.store.UpdateTask(dCtx, taskID, func(cur *domain.Task) (bool, error) {
+		_, _ = s.store.UpdateTask(finCtx, taskID, func(cur *domain.Task) (bool, error) {
 			cur.QueuedMessages = append([]domain.QueuedMessage{msg}, cur.QueuedMessages...)
 			if !hasActiveW && cur.Status == domain.StatusRunning {
 				cur.Status = domain.StatusReview
@@ -9195,9 +9329,27 @@ func (s *Scheduler) deliverQueuedMessageAsync(taskID string, msg domain.QueuedMe
 			}
 			return true, nil
 		})
+	} else {
+		s.mu.Lock()
+		delete(s.queueDrainFailCount, taskID)
+		delete(s.queueDrainRetryAfter, taskID)
+		s.mu.Unlock()
 	}
-	s.refreshTrayBadge(dCtx)
+	s.refreshTrayBadge(finCtx)
 	s.emit("state:changed", nil)
+}
+
+func isRetryableQueueDrainErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, perm := range []string{"任务不存在", "未就绪", "不支持", "已不可续接", "无法直接发送"} {
+		if strings.Contains(msg, perm) {
+			return false
+		}
+	}
+	return true
 }
 
 // SyncSourceUpdateToAgent forwards a newly arrived source update to a running agent without resetting context (§4.2 / A3).
