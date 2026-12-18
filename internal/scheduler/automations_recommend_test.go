@@ -586,3 +586,145 @@ func TestAutomationRunDeleteClearAndRetentionPrune(t *testing.T) {
 		t.Fatalf("expected only active running run left after clear, got %+v", runs)
 	}
 }
+
+func TestAutomationPausedSelfHealAndRestartLifecycle(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	ctx := context.Background()
+
+	rule, err := sched.SaveAutomation(ctx, domain.AutomationRule{
+		Name:          "定时对账",
+		Enabled:       true,
+		SkipIfRunning: true,
+		Trigger:       domain.AutomationTrigger{Kind: "interval", IntervalMinutes: 30},
+		Prompt:        "对账",
+		StationID:     domain.StationAgy,
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation: %v", err)
+	}
+
+	now := time.Now().UTC()
+	// 1) Simulate an existing DB with an old stuck StatusPaused automation task + stale running AutomationRun
+	//    AND a newer completed run, with rule.LastStatus stuck on "running".
+	pausedAuto := domain.Task{
+		ID:         "auto_tsk_stuck",
+		ExternalID: "auto_tsk_stuck",
+		Source:     domain.SourceLocal,
+		Title:      "[自动] 定时对账",
+		Status:     domain.StatusPaused,
+		Phase:      "重启待续接",
+		StationID:  domain.StationAgy,
+		Detachable: true,
+		SessionID:  "sess-old-auto",
+		CreatedAt:  now.Add(-2 * time.Hour),
+		UpdatedAt:  now.Add(-2 * time.Hour),
+	}
+	if err := st.SaveTask(ctx, pausedAuto); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAutomationRun(ctx, domain.AutomationRun{
+		ID: "arun_stuck", AutomationID: rule.ID, AutomationName: rule.Name,
+		TriggerReason: "cron", TaskID: pausedAuto.ID, Status: "running",
+		StartedAt: now.Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doneAt := now.Add(-30 * time.Minute)
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "auto_tsk_ok", ExternalID: "auto_tsk_ok", Source: domain.SourceLocal,
+		Title: "[自动] 定时对账", Status: domain.StatusDone, CreatedAt: now.Add(-35 * time.Minute), UpdatedAt: doneAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAutomationRun(ctx, domain.AutomationRun{
+		ID: "arun_ok", AutomationID: rule.ID, AutomationName: rule.Name,
+		TriggerReason: "cron", TaskID: "auto_tsk_ok", Status: "completed",
+		StartedAt: now.Add(-35 * time.Minute), FinishedAt: &doneAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rule.LastStatus = "running"
+	if err := st.SaveAutomation(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even before reconciliation, a paused task must NOT block SkipIfRunning.
+	if sched.isAutomationCurrentlyRunning(ctx, rule) {
+		t.Fatalf("expected paused/completed runs not to report isAutomationCurrentlyRunning=true")
+	}
+
+	// 2) Also seed a running detachable CLI automation task + a normal interactive detachable CLI task to verify RecoverOnStartup.
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "auto_tsk_boot", ExternalID: "auto_tsk_boot", Source: domain.SourceLocal,
+		Title: "[自动] 重启时运行中", Status: domain.StatusRunning, StationID: domain.StationAgy,
+		Detachable: true, SessionID: "sess-boot-auto", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "tsk_human_boot", ExternalID: "tsk_human_boot", Source: domain.SourceLocal,
+		Title: "人工任务", Status: domain.StatusRunning, StationID: domain.StationClaude,
+		Detachable: true, SessionID: "sess-boot-human", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sched.RecoverOnStartup(ctx)
+	sched.reconcileOrphanedAutomationRuns(ctx)
+
+	gotStuck, err := st.GetTask(ctx, "auto_tsk_stuck")
+	if err != nil || gotStuck == nil {
+		t.Fatalf("GetTask(auto_tsk_stuck): %v", err)
+	}
+	if gotStuck.Status != domain.StatusFailed || gotStuck.Phase != "重启已中断" {
+		t.Fatalf("expected stuck paused automation task healed to failed/重启已中断, got %s/%s", gotStuck.Status, gotStuck.Phase)
+	}
+	gotBootAuto, _ := st.GetTask(ctx, "auto_tsk_boot")
+	if gotBootAuto == nil || gotBootAuto.Status != domain.StatusFailed || gotBootAuto.Phase != "重启已中断" {
+		t.Fatalf("expected RecoverOnStartup to fail auto_tsk_boot cleanly instead of pausing, got %+v", gotBootAuto)
+	}
+	gotHuman, _ := st.GetTask(ctx, "tsk_human_boot")
+	if gotHuman == nil || gotHuman.Status != domain.StatusPaused || gotHuman.Phase != "重启待续接" {
+		t.Fatalf("expected RecoverOnStartup to keep normal human task paused/重启待续接, got %+v", gotHuman)
+	}
+	gotRule, _ := st.GetAutomation(ctx, rule.ID)
+	if gotRule == nil || gotRule.LastStatus != "completed" {
+		t.Fatalf("expected rule LastStatus synced to completed after reconciling stale run, got %+v", gotRule)
+	}
+	runsAfter, _ := st.ListAutomationRuns(ctx, rule.ID, 10)
+	for _, r := range runsAfter {
+		if r.ID == "arun_stuck" && r.Status != "failed" {
+			t.Fatalf("expected stale run arun_stuck reconciled to failed, got %s", r.Status)
+		}
+	}
+
+	// 3) Edge case: rule whose ONLY run is stale "running" with a missing/deleted task must NEVER stay LastStatus="running".
+	rule2, err := sched.SaveAutomation(ctx, domain.AutomationRule{
+		Name:      "单次僵尸校验",
+		Enabled:   true,
+		Trigger:   domain.AutomationTrigger{Kind: "interval", IntervalMinutes: 30},
+		Prompt:    "check",
+		StationID: domain.StationAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveAutomationRun(ctx, domain.AutomationRun{
+		ID: "arun_only_stale", AutomationID: rule2.ID, AutomationName: rule2.Name,
+		TriggerReason: "cron", TaskID: "auto_tsk_deleted", Status: "running", StartedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rule2.LastStatus = "running"
+	_ = st.SaveAutomation(ctx, rule2)
+	sched.syncAutomationLastStatus(ctx, rule2.ID)
+	gotRule2, _ := st.GetAutomation(ctx, rule2.ID)
+	if gotRule2 == nil || gotRule2.LastStatus == "running" {
+		t.Fatalf("expected syncAutomationLastStatus never to keep stale running status, got %+v", gotRule2)
+	}
+}

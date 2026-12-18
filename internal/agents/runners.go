@@ -3222,6 +3222,173 @@ func buildOrcaLaunchArgs(spec RunSpec, promptArg string, target orcaLaunchTarget
 	return args
 }
 
+func isOrcaPaneAlreadyLiveErr(detail string) bool {
+	return strings.Contains(strings.ToLower(detail), "agent_launch_pane_already_live")
+}
+
+func quoteOrcaShellArg(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(s, " \t\"'&|<>^()%") {
+		return s
+	}
+	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+}
+
+func buildOrcaTerminalFallbackCommand(agentID string, spec RunSpec) string {
+	aid := strings.ToLower(strings.TrimSpace(agentID))
+	mode := spec.PermissionMode
+	if mode == "" {
+		mode = domain.PermAutonomousLocal
+	}
+	sb := strings.ToLower(strings.TrimSpace(spec.Sandbox))
+	var parts []string
+	switch aid {
+	case "antigravity", "agy":
+		parts = append(parts, "agy")
+		if m := strings.TrimSpace(spec.Model); m != "" {
+			parts = append(parts, "--model", quoteOrcaShellArg(m))
+		}
+		if ef := strings.TrimSpace(spec.Effort); ef != "" {
+			parts = append(parts, "--effort", quoteOrcaShellArg(ef))
+		}
+		if dirHasFiles(spec.AttachDir) {
+			parts = append(parts, "--add-dir", quoteOrcaShellArg(filepath.Clean(spec.AttachDir)))
+		}
+		if mode == domain.PermReadOnly {
+			parts = append(parts, "--mode", "plan")
+		}
+		parts = append(parts, "--dangerously-skip-permissions")
+	case "claude":
+		parts = append(parts, "claude")
+		if m := strings.TrimSpace(spec.Model); m != "" {
+			parts = append(parts, "--model", quoteOrcaShellArg(m))
+		}
+		if ef := strings.TrimSpace(spec.Effort); ef != "" {
+			parts = append(parts, "--effort", quoteOrcaShellArg(ef))
+		}
+		if dirHasFiles(spec.AttachDir) {
+			parts = append(parts, "--add-dir", quoteOrcaShellArg(filepath.Clean(spec.AttachDir)))
+		}
+		if mode == domain.PermReadOnly {
+			parts = append(parts, "--permission-mode", "plan")
+		}
+		parts = append(parts, "--dangerously-skip-permissions")
+	case "codex":
+		parts = append(parts, "codex")
+		if m := strings.TrimSpace(spec.Model); m != "" {
+			parts = append(parts, "-m", quoteOrcaShellArg(m))
+		}
+		if ef := strings.ReplaceAll(strings.TrimSpace(spec.Effort), `"`, ""); ef != "" {
+			parts = append(parts, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, ef))
+		}
+		if dirHasFiles(spec.AttachDir) {
+			parts = append(parts, "--add-dir", quoteOrcaShellArg(filepath.Clean(spec.AttachDir)))
+		}
+		switch mode {
+		case domain.PermReadOnly:
+			parts = append(parts, "-a", "never", "-s", "read-only")
+		case domain.PermEditable:
+			parts = append(parts, "-a", "never", "-s", "workspace-write")
+		default:
+			if sb == "off" {
+				parts = append(parts, "-a", "never", "-s", "danger-full-access")
+			} else {
+				parts = append(parts, "-a", "never", "-s", "workspace-write")
+			}
+		}
+	case "cursor":
+		parts = append(parts, "cursor-agent")
+		if m := strings.TrimSpace(spec.Model); m != "" {
+			parts = append(parts, "--model", quoteOrcaShellArg(m))
+		}
+	case "gemini":
+		parts = append(parts, "gemini")
+		if m := strings.TrimSpace(spec.Model); m != "" {
+			parts = append(parts, "--model", quoteOrcaShellArg(m))
+		}
+	default:
+		if aid != "" {
+			parts = append(parts, quoteOrcaShellArg(aid))
+		} else {
+			parts = append(parts, "claude")
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func buildOrcaTerminalFallbackArgs(target orcaLaunchTarget, agentID string, spec RunSpec) []string {
+	args := []string{"terminal", "create"}
+	sel := strings.TrimSpace(target.WorktreeSelector)
+	if sel == "" {
+		if rp := strings.TrimSpace(spec.RepoPath); rp != "" {
+			sel = "path:" + rp
+		} else if wd := strings.TrimSpace(spec.WorkDir); wd != "" {
+			sel = "path:" + wd
+		}
+	}
+	if sel != "" {
+		args = append(args, "--worktree", sel)
+	}
+	if runtime.GOOS == "windows" {
+		args = append(args, "--shell", "cmd.exe")
+	}
+	if shortTitle := truncateLine(strings.TrimSpace(spec.TaskTitle), 48); shortTitle != "" {
+		args = append(args, "--title", shortTitle)
+	}
+	args = append(args, "--command", buildOrcaTerminalFallbackCommand(agentID, spec), "--focus", "--keep-open", "--json")
+	return args
+}
+
+func screenLooksLikeAgentTUIReady(lines []string) bool {
+	for _, raw := range lines {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		if plain == "" {
+			continue
+		}
+		low := strings.ToLower(plain)
+		if strings.Contains(low, "? for shortcuts") ||
+			strings.Contains(low, "shift+tab") ||
+			strings.Contains(low, "bypass permissions") ||
+			strings.Contains(low, "antigravity cli") ||
+			strings.Contains(low, "claude code") ||
+			strings.Contains(low, "openai codex") ||
+			strings.HasPrefix(plain, "❯") ||
+			strings.HasPrefix(plain, "›") ||
+			strings.HasPrefix(low, "> auto mode") ||
+			strings.Contains(plain, "──────────") {
+			return true
+		}
+	}
+	return false
+}
+
+// waitOrcaFallbackTUIReady guards `orca terminal create --command <agent>` against `tui-idle` returning early
+// while cmd.exe/shell is still starting the CLI process before the agent TUI draws its prompt.
+func waitOrcaFallbackTUIReady(ctx context.Context, exePath, termID string) {
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return
+		}
+		rCtx, rCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		raw, _, _ := runCmdSplitOutput(rCtx, "", "", exePath, "terminal", "read", "--terminal", termID, "--screen", "--json")
+		rCancel()
+		if resp, ok := parseOrcaTerminalReadResp(raw); ok && screenLooksLikeAgentTUIReady(resp.Result.Terminal.Tail) {
+			return
+		}
+		t := time.NewTimer(350 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+}
+
 func isOrcaChatSurfaceRequested(customArgs string) bool {
 	parts := splitCustomArgs(customArgs)
 	for i, a := range parts {
@@ -3284,6 +3451,20 @@ func extractOrcaLaunchInfo(raw []byte) orcaLaunchInfo {
 		// `orca agent launch --json` puts outcome directly under `result.outcome`
 		if outcome, ok := res["outcome"].(map[string]any); ok {
 			applyOutcome(outcome)
+		}
+		// `orca terminal create --json` puts metadata under `result.terminal`
+		if termObj, ok := res["terminal"].(map[string]any); ok {
+			if wtID, ok := termObj["worktreeId"].(string); ok && wtID != "" && info.WorktreeID == "" {
+				info.WorktreeID = wtID
+			}
+			if wp, ok := termObj["worktreePath"].(string); ok && wp != "" && info.WorktreePath == "" {
+				info.WorktreePath = wp
+			}
+			tabID, _ := termObj["tabId"].(string)
+			leafID, _ := termObj["leafId"].(string)
+			if tabID != "" && leafID != "" && info.PaneKey == "" {
+				info.PaneKey = tabID + ":" + leafID
+			}
 		}
 		// `orca worktree create --agent --json` puts outcome under `result.launch.outcome`
 		if launch, ok := res["launch"].(map[string]any); ok {
@@ -3615,12 +3796,55 @@ func (o *orcaSession) run() {
 		return
 	}
 	info := extractOrcaLaunchInfo(out)
+	usedTerminalCreateFallback := false
 	// Even if the CLI wrapper returned a non-zero exit / teardown timeout after Orca already printed a valid
 	// `"ok": true` terminal handle or session ID to stdout, accept the launched session instead of orphaning it!
 	if err != nil && info.TerminalHandle == "" && info.OrcaSessionID == "" {
 		detail := formatCmdErrDetail(out, errOut)
-		o.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("Orca 启动失败: %s (%v)", truncateLine(detail, 220), err)})
-		return
+		// When Orca refuses `agent launch` because the workspace's default/first terminal pane already has a live
+		// process (e.g., `orca repo add` just auto-opened a default agent tab or another task is running in the same
+		// folder workspace), open a dedicated new terminal tab via `orca terminal create` instead of failing!
+		if isOrcaPaneAlreadyLiveErr(detail) && !isOrcaChatSurfaceRequested(spec.CustomArgs) {
+			effectiveAgent := strings.TrimSpace(spec.SubAgent)
+			if effectiveAgent == "" {
+				effectiveAgent = strings.TrimSpace(defaultAgent)
+			}
+			if effectiveAgent == "" {
+				effectiveAgent = "claude"
+			}
+			emitStep("TOOL", fmt.Sprintf("Orca · 工作区默认终端已被占用，自动新建独立标签页启动 %s", effectiveAgent))
+			fbArgs := buildOrcaTerminalFallbackArgs(target, effectiveAgent, spec)
+			fbCtx, fbCancel := context.WithTimeout(o.ctx, 45*time.Second)
+			fbOut, fbErrOut, fbErr := sysutil.RunHiddenProcess(fbCtx, spec.ExecutablePath, fbArgs, spec.WorkDir, nil, "")
+			fbCancel()
+			invalidateOrcaListCaches()
+			if o.isStopped() {
+				return
+			}
+			if len(fbOut) > 512*1024 {
+				fbOut = fbOut[:512*1024]
+			}
+			if len(fbErrOut) > 128*1024 {
+				fbErrOut = fbErrOut[:128*1024]
+			}
+			fbInfo := extractOrcaLaunchInfo(fbOut)
+			if fbInfo.TerminalHandle != "" {
+				out, errOut, err = fbOut, fbErrOut, nil
+				info = fbInfo
+				usedTerminalCreateFallback = true
+			} else {
+				if fbDetail := formatCmdErrDetail(fbOut, fbErrOut); fbDetail != "" {
+					detail = fbDetail
+				}
+				if fbErr != nil {
+					err = fbErr
+				}
+			}
+		}
+		if err != nil && info.TerminalHandle == "" && info.OrcaSessionID == "" {
+			o.emit(AgentEvent{Kind: EventFailed, Error: fmt.Sprintf("Orca 启动失败: %s (%v)", truncateLine(detail, 220), err)})
+			return
+		}
 	}
 	if info.TerminalHandle != "" || info.OrcaSessionID != "" {
 		markOrcaAlive(spec.ExecutablePath)
@@ -3680,6 +3904,12 @@ func (o *orcaSession) run() {
 			wCancel()
 			if o.isStopped() {
 				return
+			}
+			if usedTerminalCreateFallback {
+				waitOrcaFallbackTUIReady(o.ctx, spec.ExecutablePath, termID)
+				if o.isStopped() {
+					return
+				}
 			}
 			// Let any startup OSC 7501 / DA terminal handshake replies settle and clear leaked input-box
 			// control noise (e.g. "]7501;?:states=idle,working,...") before pasting the initial prompt.

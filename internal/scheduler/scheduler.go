@@ -4092,8 +4092,10 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	var rejectedByRace bool
 	var rejectedByQuit bool
 	var shouldCloseOrphanedReopen bool
+	var preUpdateStatus domain.TaskStatus
 	updated, err := s.store.UpdateTaskQuiet(persistCtx, taskID, func(cur *domain.Task) (bool, error) {
 		origStatus := cur.Status
+		preUpdateStatus = origStatus
 		origPhase := cur.Phase
 		filesMutated := false
 		if s.quitting.Load() {
@@ -4188,8 +4190,14 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			switch cur.Status {
 			case domain.StatusRunning, domain.StatusNeedsMe:
 				freezeElapsed(cur, now)
-				cur.Status = domain.StatusPaused
-				cur.Phase = "终端已自动恢复，待继续"
+				if isAutomationTaskID(cur.ID) {
+					recordTerminalTransition(cur, domain.StatusFailed, now)
+					cur.Phase = "桌面会话已中断"
+					cur.LastError = "自动化任务的桌面终端已关闭并重置，已自动标记为失败"
+				} else {
+					cur.Status = domain.StatusPaused
+					cur.Phase = "终端已自动恢复，待继续"
+				}
 				cur.Stalled = false
 				changed = true
 			case domain.StatusPaused:
@@ -4198,7 +4206,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 					changed = true
 				}
 			case domain.StatusFailed:
-				if isTransientDesktopErr(cur.LastError) {
+				if isTransientDesktopErr(cur.LastError) && !isAutomationTaskID(cur.ID) {
 					cur.Status = domain.StatusPaused
 					cur.Phase = "终端已自动恢复，待继续"
 					cur.LastError = ""
@@ -4256,8 +4264,14 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			}
 		} else if !isTerminal && !hasWatcher && info.Found && info.State == "interrupted" && cur.Status == domain.StatusRunning {
 			freezeElapsed(cur, now)
-			cur.Status = domain.StatusPaused
-			cur.Phase = "外部会话已中断，可继续"
+			if isAutomationTaskID(cur.ID) {
+				recordTerminalTransition(cur, domain.StatusFailed, now)
+				cur.Phase = "外部会话已中断"
+				cur.LastError = "自动化任务关联的外部会话已中断"
+			} else {
+				cur.Status = domain.StatusPaused
+				cur.Phase = "外部会话已中断，可继续"
+			}
 			cur.NeedsMeSince = nil
 			cur.Stalled = false
 			changed = true
@@ -4336,6 +4350,14 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	}
 	if resolveCheckpointsNote != "" {
 		_ = s.store.ResolveAllCheckpoints(persistCtx, taskID, resolveCheckpointsNote)
+	}
+	if dbChanged && updated != nil && updated.Status != preUpdateStatus && isAutomationTaskID(updated.ID) {
+		switch updated.Status {
+		case domain.StatusFailed:
+			s.onTaskTerminalForAutomation(persistCtx, taskID, "failed", "", firstNonEmpty(updated.LastError, "桌面端自动化会话已中断"))
+		case domain.StatusReview:
+			s.onTaskTerminalForAutomation(persistCtx, taskID, "completed", updated.Summary, "")
+		}
 	}
 	if dbChanged && updated != nil && updated.Status == domain.StatusReview && updated.Source == domain.SourceYunxiao && strings.TrimSpace(updated.ExternalID) != "" {
 		if looksLikeAgentReassignedTask(updated.Summary, info.LiveScreen) {
@@ -4516,15 +4538,26 @@ func (s *Scheduler) settleUnreachableStartupDesktopTasks(ctx context.Context) {
 		if isLive {
 			continue
 		}
+		isAuto := isAutomationTaskID(t.ID)
 		_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 			if (cur.Status != domain.StatusRunning && cur.Status != domain.StatusNeedsMe) || cur.Phase != "正在自动重连…" {
 				return false, nil
 			}
-			freezeElapsed(cur, time.Now().UTC())
-			cur.Status = domain.StatusPaused
-			cur.Phase = "重启待续接"
+			nowS := time.Now().UTC()
+			freezeElapsed(cur, nowS)
+			if isAuto {
+				recordTerminalTransition(cur, domain.StatusFailed, nowS)
+				cur.Phase = "重启已中断"
+				cur.LastError = "重启后自动化桌面会话不可达，已中断"
+			} else {
+				cur.Status = domain.StatusPaused
+				cur.Phase = "重启待续接"
+			}
 			return true, nil
 		})
+		if isAuto {
+			s.onTaskTerminalForAutomation(ctx, t.ID, "failed", "", "重启后自动化桌面会话不可达，已中断")
+		}
 		changed = true
 	}
 	if changed {
@@ -5917,6 +5950,7 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 			// Atomically claim the transition in SQLite FIRST so a concurrent ReplyCheckpoint/SendSteer resume is never killed.
 			if t.NeedsMeSince != nil && now.Sub(*t.NeedsMeSince) >= s.NeedsMeTimeout {
 				paused := false
+				isAutoTask := isAutomationTaskID(t.ID)
 				var pausedStation domain.StationID
 				var pausedRunID string
 				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
@@ -5924,8 +5958,14 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 						return false, nil
 					}
 					freezeElapsed(cur, now)
-					cur.Status = domain.StatusPaused
-					cur.Phase = "超时已暂停"
+					if isAutoTask {
+						recordTerminalTransition(cur, domain.StatusFailed, now)
+						cur.Phase = "超时已中止"
+						cur.LastError = "自动化任务等待响应超过 30 分钟，已自动中止"
+					} else {
+						cur.Status = domain.StatusPaused
+						cur.Phase = "超时已暂停"
+					}
 					paused = true
 					pausedStation = cur.StationID
 					pausedRunID = cur.ActiveRunID
@@ -5959,10 +5999,18 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 						_ = h.Abort()
 					}
 				}
-				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
-					TaskID: t.ID, RunID: pausedRunID, Kind: "SYSTEM",
-					Title: "待我处理超过 30 分钟未回复，已自动转入已暂停并释放并发槽位（可随时补答恢复）。",
-				})
+				if isAutoTask {
+					_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+						TaskID: t.ID, RunID: pausedRunID, Kind: "SYSTEM",
+						Title: "自动化任务待响应超过 30 分钟未处理，已自动中止并释放并发槽位。",
+					})
+					s.onTaskTerminalForAutomation(ctx, t.ID, "failed", "", "自动化任务等待响应超过 30 分钟，已自动中止")
+				} else {
+					_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+						TaskID: t.ID, RunID: pausedRunID, Kind: "SYSTEM",
+						Title: "待我处理超过 30 分钟未回复，已自动转入已暂停并释放并发槽位（可随时补答恢复）。",
+					})
+				}
 				changed = true
 			}
 		}
@@ -11414,6 +11462,7 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 				_ = handle.Abort()
 			}
 		}()
+		cancelledAuto := false
 		_, _ = s.store.UpdateTask(ctx, tid, func(t *domain.Task) (bool, error) {
 			if !t.Status.OccupiesSlot() {
 				return false, nil
@@ -11423,7 +11472,7 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 			if resumableSID == "" {
 				resumableSID = strings.TrimSpace(t.SessionID)
 			}
-			if keepDetachable && isManagedPTY && resumableSID != "" {
+			if keepDetachable && isManagedPTY && resumableSID != "" && !isAutomationTaskID(tid) {
 				// Preserve SessionID & pause cleanly so user can --resume on next StarHelm launch!
 				t.SessionID = resumableSID
 				t.Status = domain.StatusPaused
@@ -11433,9 +11482,23 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 			} else {
 				recordTerminalTransition(t, domain.StatusCancelled, time.Now().UTC())
 				t.Phase = "退出时已安全中止"
+				if isAutomationTaskID(tid) {
+					cancelledAuto = true
+				}
 			}
 			return true, nil
 		})
+		if cancelledAuto {
+			if run, rErr := s.store.GetAutomationRunByTask(ctx, tid); rErr == nil && run != nil && strings.EqualFold(strings.TrimSpace(run.Status), "running") {
+				fin := time.Now().UTC()
+				run.Status = "failed"
+				run.FinishedAt = &fin
+				run.DurationSec = max(0, int(fin.Sub(run.StartedAt).Seconds()))
+				run.Error = "退出时已安全中止"
+				_ = s.store.SaveAutomationRun(ctx, *run)
+				s.syncAutomationLastStatus(ctx, run.AutomationID)
+			}
+		}
 	}
 	// Also gracefully stop any parked (StatusReview / StatusPaused) StarHelm-managed PTY processes!
 	for taskID, ptyH := range allManagedPTYs {
@@ -11528,7 +11591,24 @@ func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
 				changed = true
 				continue
 			}
-			// Non-desktop CLI detachable sessions move to StatusPaused so replying/sending resumes via --resume.
+			// Non-desktop CLI detachable sessions move to StatusPaused so replying/sending resumes via --resume,
+			// EXCEPT unattended automation tasks (auto_tsk_*) which should fail cleanly instead of hanging forever.
+			if isAutomationTaskID(t.ID) {
+				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+					nowF := time.Now().UTC()
+					freezeElapsed(cur, nowF)
+					recordTerminalTransition(cur, domain.StatusFailed, nowF)
+					cur.Phase = "重启已中断"
+					cur.LastError = "宿主重启后自动化会话已中断"
+					return true, nil
+				})
+				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+					TaskID: t.ID, RunID: t.ActiveRunID, Kind: "SYSTEM",
+					Title: "宿主重启后自动化会话已中断，已自动标记为失败，不影响后续定时触发。",
+				})
+				changed = true
+				continue
+			}
 			_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 				freezeElapsed(cur, time.Now().UTC())
 				cur.Status = domain.StatusPaused

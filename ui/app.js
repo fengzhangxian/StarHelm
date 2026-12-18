@@ -1998,7 +1998,7 @@
     const el = document.createElement('div');
     const hasUndo = typeof opts.onUndo === 'function';
     const hasAction = !hasUndo && typeof opts.onAction === 'function';
-    el.className = 'toast' + (opts.kind === 'warn' ? ' is-warn' : '') + ((hasUndo || hasAction) ? ' has-undo' : '');
+    el.className = 'toast' + (opts.kind === 'warn' ? ' is-warn' : opts.kind === 'ok' ? ' is-ok' : '') + ((hasUndo || hasAction) ? ' has-undo' : '');
     const msgSpan = document.createElement('span');
     msgSpan.className = 'toast-msg';
     msgSpan.textContent = humanizeErrorText(msg);
@@ -4388,10 +4388,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.lastPillsSig = sig;
     if (avail.length === 0 && inboxCnt === 0) {
       if (ui.srcFilter === 'smart') ui.srcFilter = 'all';
+      delete host.dataset.count;
       host.innerHTML = '';
       return;
     }
     const items = [{ key: 'all', label: '全部' }, ...avail, smartItem];
+    host.dataset.count = String(items.length);
     host.innerHTML = items.map(it => {
       const cnt = counts[it.key] || 0;
       const cls = `${ui.srcFilter === it.key ? 'active' : ''}${it.key === 'smart' ? ' is-smart-pill' : ''}`.trim();
@@ -5668,7 +5670,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ctxDates: { startOfToday: startOfTodayFrame, endOfToday: startOfTodayFrame + 86400000 },
     };
     const autoTasksRaw = tasks.filter(t => isAutomationTask(t) && t.st !== 'archived' && !isHandedOffTask(t) && matchSidebarFilter(t));
-    const autoActive = sortSidebarTasks(autoTasksRaw.filter(t => t.st === 'running' || t.st === 'queued' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'review'));
+    const autoRunning = sortSidebarTasks(autoTasksRaw.filter(t => t.st === 'running' || t.st === 'queued'));
+    const autoAttention = sortSidebarTasks(autoTasksRaw.filter(t => t.st === 'needs_me' || t.st === 'paused' || t.st === 'review'));
+    const autoActive = [...autoRunning, ...autoAttention];
     const autoDone = sortSidebarTasks(autoTasksRaw.filter(t => !(t.st === 'running' || t.st === 'queued' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'review')));
     const autoTasks = [...autoActive, ...autoDone];
     const attn    = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') && matchSidebarFilter(t)));
@@ -6144,7 +6148,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       })() : ''}
       ${autoTasks.length ? (() => {
         const autoExpandAuto = !ui._sbForceCollapsed?.has('autoTasks') && (ui.showAutoTasks || autoActive.length > 0 || Boolean(ui.searchQuery.trim()));
-        const autoTitle = autoActive.length > 0 ? `自动化任务 · ${autoActive.length} 运行中` : '自动化任务';
+        const autoStatusParts = [];
+        if (autoRunning.length > 0) autoStatusParts.push(`${autoRunning.length} 运行中`);
+        if (autoAttention.length > 0) autoStatusParts.push(`${autoAttention.length} 待处理`);
+        const autoTitle = autoStatusParts.length > 0 ? `自动化任务 · ${autoStatusParts.join(' · ')}` : '自动化任务';
         return `<div class="sb-group" id="sbAutoTasksGroup" data-sb-group="autoTasks">${sbGroupHd({ id: 'btnToggleAutoTasks', key: 'autoTasks', title: autoTitle, count: autoTasks.length, expanded: autoExpandAuto, tone: 'auto' })}${autoExpandAuto ? autoTasks.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${history.length ? (() => {
@@ -16143,6 +16150,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const bar = $('#settingsUnsavedBar');
     if (bar) bar.style.display = 'none';
+    clearSettingsSaveFeedback();
     ui.settingsDraft = JSON.parse(JSON.stringify(ui.snap.settings));
     ui.yxConnMode = '';
     openModalLayer($('#settingsModal'));
@@ -16290,14 +16298,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return JSON.stringify(stripZeroValues(d) || {});
   }
 
+  function getNormalizedSettingsBaseline() {
+    const snapCfg = ui.snap?.settings;
+    if (!snapCfg) return '{}';
+    if (ui._settingsSnapRef !== snapCfg) {
+      ui._settingsSnapRef = snapCfg;
+      ui._settingsSnapNorm = normalizeSettingsForDiff(snapCfg);
+    }
+    return ui._settingsSnapNorm;
+  }
+
   function isSettingsDraftDirty() {
     if (!ui.settingsDraft || !ui.snap?.settings) return false;
     const cur = captureActiveSettingsTab();
     try {
-      return normalizeSettingsForDiff(cur) !== normalizeSettingsForDiff(ui.snap.settings);
+      return normalizeSettingsForDiff(cur) !== getNormalizedSettingsBaseline();
     } catch {
       return false;
     }
+  }
+
+  function clearSettingsSaveFeedback() {
+    ui.settingsSaving = false;
+    ui.settingsSavedUntil = 0;
+    ui.settingsSavedBtnUntil = 0;
+    if (ui._settingsSavedBtnTimer) { clearTimeout(ui._settingsSavedBtnTimer); ui._settingsSavedBtnTimer = 0; }
+    if (ui._settingsSavedHintTimer) { clearTimeout(ui._settingsSavedHintTimer); ui._settingsSavedHintTimer = 0; }
+    if (ui._settingsDirtyDebounce) { clearTimeout(ui._settingsDirtyDebounce); ui._settingsDirtyDebounce = 0; }
+  }
+
+  function scheduleSettingsDirtyIndicator() {
+    if (ui._settingsDirtyDebounce) clearTimeout(ui._settingsDirtyDebounce);
+    ui._settingsDirtyDebounce = setTimeout(() => {
+      ui._settingsDirtyDebounce = 0;
+      updateSettingsDirtyIndicator();
+    }, 80);
   }
 
   function updateSettingsDirtyIndicator() {
@@ -16305,22 +16340,103 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!hint || !$('#settingsModal')?.classList.contains('open')) return;
     const dirty = isSettingsDraftDirty();
     const saveBtn = $('#btnSaveSettings');
-    if (saveBtn) {
-      saveBtn.style.display = (ui.settingsTab === 'about' && !dirty) ? 'none' : '';
+    const nowMs = Date.now();
+    if (ui.settingsSaving) {
+      if (saveBtn) {
+        saveBtn.style.display = '';
+        saveBtn.disabled = true;
+        saveBtn.classList.add('is-loading');
+        saveBtn.classList.remove('is-saved');
+        saveBtn.innerHTML = '<span class="btn-spin" aria-hidden="true"></span><span>保存中…</span>';
+      }
+      hint.innerHTML = '<span style="color:var(--accent);font-weight:500">正在保存并应用配置…</span>';
+      return;
     }
     if (dirty) {
+      ui.settingsSavedUntil = 0;
+      ui.settingsSavedBtnUntil = 0;
+      if (saveBtn) {
+        saveBtn.style.display = '';
+        saveBtn.disabled = false;
+        saveBtn.classList.remove('is-loading', 'is-saved');
+        saveBtn.textContent = '保存并生效';
+      }
       hint.innerHTML = '<span style="color:var(--warn);font-weight:600">● 有未保存修改</span> · 点击「保存并生效」后生效';
     } else {
-      const credTabs = new Set(['dida', 'yunxiao', 'dingtalk']);
-      hint.textContent = ui.settingsTab === 'about'
-        ? '星舵 StarHelm · 本机桌面客户端'
-        : ui.settingsTab === 'connect'
-          ? '配对公钥与会话密钥仅保存在本机，支持端到端加密'
-          : credTabs.has(ui.settingsTab)
-            ? '凭据仅保存在本机数据库，不回显明文、不写入日志'
-            : '修改配置后点击右下角「保存并生效」立即应用';
+      const showSavedBtn = (ui.settingsSavedBtnUntil || 0) > nowMs;
+      if (saveBtn) {
+        if (showSavedBtn) {
+          saveBtn.style.display = '';
+          saveBtn.disabled = true;
+          saveBtn.classList.remove('is-loading');
+          saveBtn.classList.add('is-saved');
+          saveBtn.textContent = '✓ 已保存';
+        } else {
+          saveBtn.style.display = 'none';
+          saveBtn.disabled = false;
+          saveBtn.classList.remove('is-loading', 'is-saved');
+          saveBtn.textContent = '保存并生效';
+        }
+      }
+      if ((ui.settingsSavedUntil || 0) > nowMs) {
+        hint.innerHTML = '<span class="settings-saved-badge">✓ 设置已保存并立即生效</span>';
+      } else {
+        const credTabs = new Set(['dida', 'yunxiao', 'dingtalk']);
+        hint.textContent = ui.settingsTab === 'about'
+          ? '星舵 StarHelm · 本机桌面客户端'
+          : ui.settingsTab === 'connect'
+            ? '配对公钥与会话密钥仅保存在本机，支持端到端加密'
+            : credTabs.has(ui.settingsTab)
+              ? '凭据仅保存在本机数据库，不回显明文、不写入日志'
+              : '修改配置后可保存并立即生效';
+      }
       const bar = $('#settingsUnsavedBar');
       if (bar) bar.style.display = 'none';
+    }
+  }
+
+  async function handleSaveSettingsClick(closeAfter = false) {
+    if (ui.settingsSaving) return;
+    if (ui._settingsDirtyDebounce) { clearTimeout(ui._settingsDirtyDebounce); ui._settingsDirtyDebounce = 0; }
+    ui.settingsSaving = true;
+    const closeSaveBtn = closeAfter ? $('#btnSettingsSaveClose') : null;
+    if (closeSaveBtn) {
+      closeSaveBtn.disabled = true;
+      closeSaveBtn.textContent = '保存中…';
+    }
+    updateSettingsDirtyIndicator();
+    try {
+      const ok = await saveCurrentSettings();
+      ui.settingsSaving = false;
+      if (ok) {
+        toast('设置已保存并立即生效', 'ok');
+        if (closeAfter) {
+          closeSettingsModal();
+          return;
+        }
+        const nowMs = Date.now();
+        ui.settingsSavedBtnUntil = nowMs + 750;
+        ui.settingsSavedUntil = nowMs + 2800;
+        updateSettingsDirtyIndicator();
+        if (ui._settingsSavedBtnTimer) clearTimeout(ui._settingsSavedBtnTimer);
+        if (ui._settingsSavedHintTimer) clearTimeout(ui._settingsSavedHintTimer);
+        ui._settingsSavedBtnTimer = setTimeout(() => {
+          ui._settingsSavedBtnTimer = 0;
+          updateSettingsDirtyIndicator();
+        }, 780);
+        ui._settingsSavedHintTimer = setTimeout(() => {
+          ui._settingsSavedHintTimer = 0;
+          updateSettingsDirtyIndicator();
+        }, 2850);
+      } else {
+        updateSettingsDirtyIndicator();
+      }
+    } finally {
+      ui.settingsSaving = false;
+      if (closeSaveBtn) {
+        closeSaveBtn.disabled = false;
+        closeSaveBtn.textContent = '保存并关闭';
+      }
     }
   }
 
@@ -16337,6 +16453,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function closeSettingsModal() {
+    clearSettingsSaveFeedback();
     const bar = $('#settingsUnsavedBar');
     if (bar) bar.style.display = 'none';
     closeModalLayer($('#settingsModal'));
@@ -18183,7 +18300,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } else if (ui.snap?.settings) {
         applyAppearance(ui.snap.settings);
       }
-      toast('保存设置失败：' + (err?.message || err));
+      toast('保存设置失败：' + (err?.message || err), 'warn');
       return false;
     }
   }
@@ -23875,7 +23992,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'setCloseTray') { await saveCurrentSettings(c => { c.closeToTray = !c.closeToTray; }); return; }
     if (id === 'setMinTray') { await saveCurrentSettings(c => { c.minimizeToTray = !c.minimizeToTray; }); return; }
     if (id === 'btnResetAccent') { await saveCurrentSettings(c => { c.customAccent = ''; }); return; }
-    if (id === 'btnSaveSettings') { if (await saveCurrentSettings()) toast('设置已保存并立即生效'); return; }
+    if (id === 'btnSaveSettings') { await handleSaveSettingsClick(false); return; }
     if (id === 'btnCleanupWs' || id === 'sbRetentionBtn') {
       await runGuardedAction('cleanupWorkspaces', e.target, async () => {
         try { const r = await callBackend('cleanupWorkspaces'); if (r?.snapshot) setSnapshot(r.snapshot); toast(`已清理 ${r?.removed || 0} 个过期任务目录`); }
@@ -24548,7 +24665,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   };
   $('#btnSettings').onclick = () => openSettingsModal();
   $('#closeSettings').onclick = $('#cancelSettings').onclick = requestCloseSettingsModal;
-  $('#btnSettingsSaveClose').onclick = async () => { if (await saveCurrentSettings()) { toast('设置已保存并立即生效'); closeSettingsModal(); } };
+  $('#btnSettingsSaveClose').onclick = () => handleSaveSettingsClick(true);
   $('#btnSettingsDiscardClose').onclick = () => closeSettingsModal();
   $('#btnSettingsKeepEdit').onclick = () => { const bar = $('#settingsUnsavedBar'); if (bar) bar.style.display = 'none'; };
   $('#closeDispatchModal').onclick = $('#cancelDispatch').onclick = () => { closeTermSlashMenu(); closeModalLayer($('#dispatchModal')); };
@@ -35515,7 +35632,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (e.target.closest?.('#settingsPane')) {
-      updateSettingsDirtyIndicator();
+      const tid = e.target.id || '';
+      if (tid === 'setOpSlider' || tid === 'setSoundVol' || tid === 'setAccentPick' || e.target.matches?.('[data-repo-desc-input]')) {
+        return;
+      }
+      scheduleSettingsDirtyIndicator();
     }
   });
   // =========================================================================

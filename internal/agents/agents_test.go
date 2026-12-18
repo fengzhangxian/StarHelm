@@ -510,6 +510,61 @@ func TestOfficialAgyStreamJSONAndOrcaReceiptParsing(t *testing.T) {
 	}
 }
 
+func TestOrcaPaneAlreadyLiveFallback(t *testing.T) {
+	if !isOrcaPaneAlreadyLiveErr(`{"ok":false,"error":{"code":"agent_launch_pane_already_live","message":"agent_launch_pane_already_live"}}`) {
+		t.Fatalf("expected isOrcaPaneAlreadyLiveErr to detect agent_launch_pane_already_live")
+	}
+	if isOrcaPaneAlreadyLiveErr(`{"ok":false,"error":{"code":"worktree_not_found"}}`) {
+		t.Fatalf("expected unrelated Orca error not to match isOrcaPaneAlreadyLiveErr")
+	}
+
+	agyCmd := buildOrcaTerminalFallbackCommand("antigravity", RunSpec{
+		Model:          "gemini-4-neon-high",
+		Effort:         "high",
+		PermissionMode: domain.PermAutonomousLocal,
+	})
+	for _, want := range []string{"agy", "--model gemini-4-neon-high", "--effort high", "--dangerously-skip-permissions"} {
+		if !strings.Contains(agyCmd, want) {
+			t.Fatalf("expected agy fallback command to contain %q, got %q", want, agyCmd)
+		}
+	}
+
+	codexCmd := buildOrcaTerminalFallbackCommand("codex", RunSpec{
+		Model:          "gpt-5.4",
+		Effort:         "high",
+		PermissionMode: domain.PermReadOnly,
+	})
+	for _, want := range []string{"codex", "-m gpt-5.4", `model_reasoning_effort="high"`, "-s read-only"} {
+		if !strings.Contains(codexCmd, want) {
+			t.Fatalf("expected codex fallback command to contain %q, got %q", want, codexCmd)
+		}
+	}
+
+	fbArgs := buildOrcaTerminalFallbackArgs(
+		orcaLaunchTarget{WorktreeSelector: "id:repo1::D:\\cc-default", DisplayWorkspace: "cc-default"},
+		"antigravity",
+		RunSpec{TaskTitle: "排查并修复中豪建设网站安全漏洞", Model: "gemini-4-neon-high", Effort: "high"},
+	)
+	joined := strings.Join(fbArgs, " ")
+	for _, want := range []string{"terminal create", "--worktree id:repo1::D:\\cc-default", "--command", "--focus", "--keep-open", "--json"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected fallback args to contain %q, got %v", want, fbArgs)
+		}
+	}
+
+	termCreateJSON := []byte(`{"id":"req-1","ok":true,"result":{"terminal":{"handle":"term_new_1","worktreeId":"repo1::D:\\cc-default","worktreePath":"D:\\cc-default","tabId":"tab9","leafId":"leaf9"}}}`)
+	info := extractOrcaLaunchInfo(termCreateJSON)
+	if info.TerminalHandle != "term_new_1" || info.WorktreeID != "repo1::D:\\cc-default" || info.PaneKey != "tab9:leaf9" {
+		t.Fatalf("expected terminal create metadata extracted, got %+v", info)
+	}
+	if screenLooksLikeAgentTUIReady([]string{"Microsoft Windows [Version 10.0]", `D:\cc-default>agy --model gemini-4-neon-high`}) {
+		t.Fatalf("bare cmd.exe prompt must not be treated as ready agent TUI")
+	}
+	if !screenLooksLikeAgentTUIReady([]string{"Antigravity CLI 1.6.0", "> Auto mode: edits & safe commands auto-approved", "? for shortcuts"}) {
+		t.Fatalf("expected Antigravity TUI screen detected as ready")
+	}
+}
+
 func TestOrcaNativeScreenFormattingAndMilestoneFiltering(t *testing.T) {
 	rawLines := []string{
 		"",

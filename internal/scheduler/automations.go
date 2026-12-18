@@ -294,6 +294,29 @@ func (s *Scheduler) DeleteAutomationRun(ctx context.Context, runID string) error
 	return nil
 }
 
+func isAutomationTaskID(taskID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(taskID), "auto_tsk_")
+}
+
+func isAutomationTaskActiveStatus(st domain.TaskStatus) bool {
+	return st == domain.StatusRunning || st == domain.StatusQueued || st == domain.StatusNeedsMe
+}
+
+func (s *Scheduler) isAutomationRunTaskActive(ctx context.Context, run domain.AutomationRun) bool {
+	if !strings.EqualFold(strings.TrimSpace(run.Status), "running") {
+		return false
+	}
+	tid := strings.TrimSpace(run.TaskID)
+	if tid == "" {
+		return true
+	}
+	tk, err := s.store.GetTaskMeta(ctx, tid)
+	if err != nil || tk == nil {
+		return false
+	}
+	return isAutomationTaskActiveStatus(tk.Status)
+}
+
 func (s *Scheduler) syncAutomationLastStatus(ctx context.Context, automationID string) {
 	rule, err := s.store.GetAutomation(ctx, automationID)
 	if err != nil || rule == nil {
@@ -305,13 +328,21 @@ func (s *Scheduler) syncAutomationLastStatus(ctx context.Context, automationID s
 	}
 	nextStatus := ""
 	for _, r := range runs {
-		if strings.EqualFold(strings.TrimSpace(r.Status), "running") {
+		if s.isAutomationRunTaskActive(ctx, r) {
 			nextStatus = "running"
 			break
 		}
 	}
 	if nextStatus == "" && len(runs) > 0 {
-		nextStatus = runs[0].Status
+		for _, r := range runs {
+			if !strings.EqualFold(strings.TrimSpace(r.Status), "running") {
+				nextStatus = r.Status
+				break
+			}
+		}
+		if nextStatus == "" {
+			nextStatus = "failed"
+		}
 	}
 	if rule.LastStatus != nextStatus {
 		rule.LastStatus = nextStatus
@@ -319,55 +350,128 @@ func (s *Scheduler) syncAutomationLastStatus(ctx context.Context, automationID s
 	}
 }
 
-// reconcileOrphanedAutomationRuns marks leftover status='running' runs as failed on host boot when their linked task is missing or already terminal.
+// reconcileOrphanedAutomationRuns marks leftover status='running' runs as failed on host boot when their linked task is missing, paused/interrupted, or already terminal,
+// and ensures unattended automation tasks never remain stuck in StatusPaused ("重启待续接" / "超时已暂停").
 func (s *Scheduler) reconcileOrphanedAutomationRuns(ctx context.Context) {
-	runs, err := s.store.ListAutomationRuns(ctx, "", 120)
-	if err != nil || len(runs) == 0 {
-		return
-	}
-	touchedRules := map[string]bool{}
 	now := time.Now().UTC()
-	for _, run := range runs {
-		if !strings.EqualFold(strings.TrimSpace(run.Status), "running") {
-			continue
-		}
-		orphaned := true
-		finalStatus := "failed"
-		summary := ""
-		errMsg := "宿主重启后原自动化会话已中断"
-		if tid := strings.TrimSpace(run.TaskID); tid != "" {
-			if tk, tErr := s.store.GetTask(ctx, tid); tErr == nil && tk != nil {
-				switch tk.Status {
-				case domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe, domain.StatusPaused:
-					orphaned = false
-				case domain.StatusDone, domain.StatusReview:
-					finalStatus = "completed"
-					summary = strings.TrimSpace(tk.Summary)
-					errMsg = ""
-				case domain.StatusCancelled:
-					finalStatus = "failed"
-					errMsg = "关联自动化任务已取消"
-				case domain.StatusFailed:
-					finalStatus = "failed"
-					errMsg = firstNonEmpty(tk.LastError, errMsg)
+	touchedRules := map[string]bool{}
+	tasksChanged := false
+
+	failStalePausedAutoTask := func(tid string) (errMsg string, changed bool) {
+		errMsg = "宿主重启后自动化任务已中断"
+		_, _ = s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
+			if cur.Status != domain.StatusPaused {
+				return false, nil
+			}
+			freezeElapsed(cur, now)
+			recordTerminalTransition(cur, domain.StatusFailed, now)
+			if cur.Phase == "超时已暂停" {
+				cur.Phase = "超时已中断"
+				errMsg = "自动化任务等待响应超时，已自动中断"
+			} else {
+				cur.Phase = "重启已中断"
+				errMsg = "宿主重启后自动化任务已中断"
+			}
+			cur.LastError = errMsg
+			changed = true
+			return true, nil
+		})
+		return errMsg, changed
+	}
+
+	runs, err := s.store.ListAutomationRuns(ctx, "", 120)
+	if err == nil {
+		for _, run := range runs {
+			if !strings.EqualFold(strings.TrimSpace(run.Status), "running") {
+				continue
+			}
+			orphaned := true
+			finalStatus := "failed"
+			summary := ""
+			errMsg := "宿主重启后原自动化会话已中断"
+			if tid := strings.TrimSpace(run.TaskID); tid != "" {
+				if tk, tErr := s.store.GetTaskMeta(ctx, tid); tErr == nil && tk != nil {
+					switch tk.Status {
+					case domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe:
+						orphaned = false
+					case domain.StatusPaused:
+						s.mu.Lock()
+						isLive := s.sessions[tid] != nil || s.activeRunID[tid] != ""
+						s.mu.Unlock()
+						if isLive {
+							orphaned = false
+						} else {
+							msg, ch := failStalePausedAutoTask(tid)
+							if ch {
+								tasksChanged = true
+							}
+							finalStatus = "failed"
+							errMsg = msg
+						}
+					case domain.StatusDone, domain.StatusReview:
+						finalStatus = "completed"
+						summary = strings.TrimSpace(tk.Summary)
+						errMsg = ""
+					case domain.StatusCancelled:
+						finalStatus = "failed"
+						errMsg = "关联自动化任务已取消"
+					case domain.StatusFailed:
+						finalStatus = "failed"
+						errMsg = firstNonEmpty(tk.LastError, errMsg)
+					}
 				}
 			}
+			if !orphaned {
+				continue
+			}
+			run.Status = finalStatus
+			run.FinishedAt = &now
+			run.DurationSec = max(0, int(now.Sub(run.StartedAt).Seconds()))
+			if summary != "" {
+				run.Summary = summary
+			}
+			run.Error = errMsg
+			_ = s.store.SaveAutomationRun(ctx, run)
+			touchedRules[run.AutomationID] = true
 		}
-		if !orphaned {
-			continue
-		}
-		run.Status = finalStatus
-		run.FinishedAt = &now
-		run.DurationSec = max(0, int(now.Sub(run.StartedAt).Seconds()))
-		if summary != "" {
-			run.Summary = summary
-		}
-		run.Error = errMsg
-		_ = s.store.SaveAutomationRun(ctx, run)
-		touchedRules[run.AutomationID] = true
 	}
+
+	// Also sweep any leftover paused automation tasks (even if their run record was outside the latest 120 or pruned).
+	if lightTasks, lErr := s.store.ListTasksLight(ctx); lErr == nil {
+		for _, t := range lightTasks {
+			if !isAutomationTaskID(t.ID) || t.Status != domain.StatusPaused {
+				continue
+			}
+			s.mu.Lock()
+			isLive := s.sessions[t.ID] != nil || s.activeRunID[t.ID] != ""
+			s.mu.Unlock()
+			if isLive {
+				continue
+			}
+			if _, ch := failStalePausedAutoTask(t.ID); ch {
+				tasksChanged = true
+			}
+		}
+	}
+
+	// Ensure no rule stays stuck with LastStatus="running" when no active run remains.
+	if allRules, rErr := s.store.ListAutomations(ctx); rErr == nil {
+		for _, r := range allRules {
+			if strings.EqualFold(strings.TrimSpace(r.LastStatus), "running") {
+				touchedRules[r.ID] = true
+			}
+		}
+	}
+
 	for autoID := range touchedRules {
 		s.syncAutomationLastStatus(ctx, autoID)
+		if rule, gErr := s.store.GetAutomation(ctx, autoID); gErr == nil && rule != nil {
+			s.pruneAutomationRunsForRule(ctx, *rule)
+		}
+	}
+	if tasksChanged {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
 	}
 	if len(touchedRules) > 0 {
 		s.emit("automation:changed", nil)
@@ -738,18 +842,7 @@ func (s *Scheduler) isAutomationCurrentlyRunning(ctx context.Context, rule domai
 		return false
 	}
 	latest := runs[0]
-	if !strings.EqualFold(strings.TrimSpace(latest.Status), "running") {
-		return false
-	}
-	if strings.TrimSpace(latest.TaskID) != "" {
-		if tk, tErr := s.store.GetTask(ctx, latest.TaskID); tErr == nil && tk != nil {
-			switch tk.Status {
-			case domain.StatusDone, domain.StatusFailed, domain.StatusCancelled:
-				return false
-			}
-		}
-	}
-	return true
+	return s.isAutomationRunTaskActive(ctx, latest)
 }
 
 // onTaskTerminalForAutomation closes the automation execution loop when a task finishes (completed/failed):
@@ -784,7 +877,7 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 					stillRunning := false
 					if latestRuns, lrErr := s.store.ListAutomationRuns(persistCtx, rule.ID, 5); lrErr == nil {
 						for _, lr := range latestRuns {
-							if lr.ID != run.ID && strings.EqualFold(strings.TrimSpace(lr.Status), "running") {
+							if lr.ID != run.ID && s.isAutomationRunTaskActive(persistCtx, lr) {
 								stillRunning = true
 								break
 							}
