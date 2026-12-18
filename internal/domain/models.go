@@ -1026,6 +1026,7 @@ type DispatchRequest struct {
 	Sandbox        string         `json:"sandbox,omitempty"`
 	SubAgent       string         `json:"subAgent,omitempty"`
 	ExtraNotes        string         `json:"extraNotes"`
+	ReplaceExtraNotes bool           `json:"replaceExtraNotes,omitempty"`
 	AttachmentIDs     []string       `json:"attachmentIds,omitempty"`
 	DependsOnTaskID   string         `json:"dependsOnTaskId,omitempty"`
 	AutoDispatchOnDep bool           `json:"autoDispatchOnDep,omitempty"`

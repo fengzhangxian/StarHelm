@@ -728,3 +728,93 @@ func TestAutomationPausedSelfHealAndRestartLifecycle(t *testing.T) {
 		t.Fatalf("expected syncAutomationLastStatus never to keep stale running status, got %+v", gotRule2)
 	}
 }
+
+func TestRedispatchExtraNotesReplaceAndDedup(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// Configure a ready cloud_ai station via settings + fake probe cache so Dispatch succeeds in queuing.
+	cfg, _ := st.LoadSettings(context.Background())
+	cfg.CloudAIBaseURL = "https://example.com/v1"
+	cfg.CloudAIAPIKey = "sk-test"
+	cfg.CloudAIModel = "gpt-test"
+	cfg.MaxConcurrency = 1
+	_ = st.SaveSettings(context.Background(), cfg)
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	sched.stations = []domain.StationProbe{{ID: domain.StationCloudAI, Name: "Cloud AI", Ready: true}}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// Occupy concurrency slot so Dispatch stays in StatusQueued without starting external network calls.
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "tsk_blocker", ExternalID: "tsk_blocker", Source: domain.SourceLocal,
+		Title: "占用槽位", Status: domain.StatusRunning, StationID: domain.StationCloudAI,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID: "tsk_retry", ExternalID: "tsk_retry", Source: domain.SourceLocal,
+		Title: "失败重试任务", Status: domain.StatusFailed, StationID: domain.StationCloudAI,
+		ExtraNotes: "先检查所有漏洞是否都能无副作用修复", CreatedAt: now, UpdatedAt: now,
+	})
+
+	// 1. Re-dispatch with identical prefilled note + ReplaceExtraNotes=true: must NOT duplicate note or step.
+	got, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs:           []string{"tsk_retry"},
+		StationID:         domain.StationCloudAI,
+		Strategy:          "single",
+		ExtraNotes:        "先检查所有漏洞是否都能无副作用修复",
+		ReplaceExtraNotes: true,
+	})
+	if err != nil {
+		t.Fatalf("Dispatch(same note): %v", err)
+	}
+	if got.ExtraNotes != "先检查所有漏洞是否都能无副作用修复" {
+		t.Fatalf("expected ExtraNotes unchanged without duplication, got %q", got.ExtraNotes)
+	}
+	if len(got.Steps) != 0 {
+		t.Fatalf("expected no duplicate preflight step when ExtraNotes unchanged, got %d steps", len(got.Steps))
+	}
+
+	// Mark failed again, then edit ExtraNotes with ReplaceExtraNotes=true: must replace cleanly (not append old+new).
+	_, _ = st.UpdateTask(ctx, "tsk_retry", func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusFailed
+		return true, nil
+	})
+	got2, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs:           []string{"tsk_retry"},
+		StationID:         domain.StationCloudAI,
+		Strategy:          "single",
+		ExtraNotes:        "只修复高危漏洞并输出清单",
+		ReplaceExtraNotes: true,
+	})
+	if err != nil {
+		t.Fatalf("Dispatch(edited note): %v", err)
+	}
+	if got2.ExtraNotes != "只修复高危漏洞并输出清单" {
+		t.Fatalf("expected ExtraNotes replaced cleanly, got %q", got2.ExtraNotes)
+	}
+	if len(got2.Steps) != 1 {
+		t.Fatalf("expected 1 preflight step for edited ExtraNotes, got %d", len(got2.Steps))
+	}
+
+	// Mark failed again, then clear ExtraNotes with ReplaceExtraNotes=true: must clear to empty.
+	_, _ = st.UpdateTask(ctx, "tsk_retry", func(cur *domain.Task) (bool, error) {
+		cur.Status = domain.StatusFailed
+		return true, nil
+	})
+	got3, err := sched.Dispatch(ctx, domain.DispatchRequest{
+		TaskIDs:           []string{"tsk_retry"},
+		StationID:         domain.StationCloudAI,
+		Strategy:          "single",
+		ExtraNotes:        "",
+		ReplaceExtraNotes: true,
+	})
+	if err != nil {
+		t.Fatalf("Dispatch(clear note): %v", err)
+	}
+	if got3.ExtraNotes != "" {
+		t.Fatalf("expected ExtraNotes cleared cleanly, got %q", got3.ExtraNotes)
+	}
+}

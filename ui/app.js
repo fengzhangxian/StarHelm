@@ -15815,7 +15815,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.pfOrder = [...valid];
     ui.pfBay = readyStation ? readyStation.id : fallbackBay;
     if (presetStrategy === 'merge' || presetStrategy === 'split') ui.pfStrategy = presetStrategy;
-    $('#pfNote').value = '';
+    const pfNoteEl = $('#pfNote');
+    const canPrefillNotes = valid.length === 1 && Boolean(firstTask) && (
+      firstTask.st === 'failed' || firstTask.st === 'cancelled' ||
+      ((firstTask.st === 'inbox' || firstTask.st === 'paused') && !String(firstTask.sessionId || '').trim())
+    );
+    const initialNote = canPrefillNotes ? String(firstTask?.extraNotes || '').trim() : '';
+    ui.pfPrefilledExtraNotes = canPrefillNotes && initialNote !== '';
+    if (pfNoteEl) {
+      pfNoteEl.value = initialNote;
+    }
     if ($('#pfAddTplRow')) $('#pfAddTplRow').style.display = 'none';
     // Reset repo & runtime params on each fresh open so previous task's choices never leak across stations!
     const repoSel = $('#pfRepo');
@@ -15824,6 +15833,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     renderPromptTemplateChips();
     renderDispatchModal(presetRepo || firstTask?.repoPath || '');
     openModalLayer($('#dispatchModal'));
+    if (pfNoteEl) autoGrowTextarea(pfNoteEl);
     setTimeout(() => $('#pfNote')?.focus(), 50);
   }
 
@@ -16062,6 +16072,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         sandbox: ($('#pfSandbox')?.value || '').trim(),
         subAgent: isHostSubAgentStation(ui.pfBay) ? ($('#pfSubAgent')?.value || '').trim() : '',
         extraNotes: ($('#pfNote').value || '').trim(),
+        replaceExtraNotes: dispatchedIds.length === 1 && Boolean(ui.pfPrefilledExtraNotes),
         ...(window.StarHelmSmart?.collectPreflightExtras?.() || {}),
       },
     };
@@ -22607,7 +22618,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const bay = inqAdvBtn.dataset.inboxAdvBay || '';
       const note = ($('#inboxQuickInput')?.value || '').trim();
       openDispatchModal([tid], bay);
-      if (note && $('#pfNote')) $('#pfNote').value = note;
+      if (note && $('#pfNote')) {
+        const cur = ($('#pfNote').value || '').trim();
+        if (!cur) $('#pfNote').value = note;
+        else if (cur !== note) $('#pfNote').value = `${cur}\n${note}`;
+        autoGrowTextarea($('#pfNote'));
+      }
       return;
     }
     const openOutcomeBtn = e.target.closest('[data-open-outcome]');

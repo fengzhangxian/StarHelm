@@ -6625,7 +6625,12 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				cur.Model = strings.TrimSpace(req.Model)
 				cur.Effort = strings.TrimSpace(req.Effort)
 				cur.Sandbox = strings.TrimSpace(req.Sandbox)
-				cur.ExtraNotes = mergeNotes(cur.ExtraNotes, req.ExtraNotes)
+				nextExtra := strings.TrimSpace(req.ExtraNotes)
+				if req.ReplaceExtraNotes {
+					cur.ExtraNotes = nextExtra
+				} else if nextExtra != "" && nextExtra != strings.TrimSpace(cur.ExtraNotes) {
+					cur.ExtraNotes = mergeNotes(cur.ExtraNotes, nextExtra)
+				}
 				cur.AutoCrossReview = req.AutoCrossReview || cfg.AutoCrossReviewDefault
 				cur.UseWorktree = req.UseWorktree
 				if len(req.ReferenceTaskIDs) > 0 {
@@ -6734,10 +6739,10 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				_ = s.store.SaveTaskScreen(ctx, t.ID, "")
 			}
 			_ = s.store.ResolveAllCheckpoints(ctx, t.ID, "重新派发自动清理")
-			if strings.TrimSpace(req.ExtraNotes) != "" {
+			if nextExtra := strings.TrimSpace(req.ExtraNotes); nextExtra != "" && nextExtra != strings.TrimSpace(preDispSnap.ExtraNotes) {
 				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
 					TaskID: t.ID, RunID: "preflight", Kind: "USER",
-					Title: "派发补充说明：" + strings.TrimSpace(req.ExtraNotes),
+					Title: "派发补充说明：" + nextExtra,
 				})
 			}
 			if i == 0 {
