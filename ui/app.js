@@ -11437,7 +11437,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           liveInp.value = opts.text;
           ui.drafts[draftKey] = opts.text;
           autoGrowTextarea(liveInp);
-          toast('终端发送失败：' + errMsg, 'warn');
+          toast('终端发送失败，内容已放回输入框：' + errMsg, { kind: 'warn', durationMs: 6500 });
         } else if (canRestorePrompt) {
           toast('终端发送失败：' + errMsg, {
             kind: 'warn',

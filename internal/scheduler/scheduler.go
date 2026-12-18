@@ -3933,6 +3933,12 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 				return true
 			}
 		}
+		resumeHint := strings.TrimSpace(t.OrcaResumeCmd)
+		if resumeHint == "" && allowReopen {
+			if savedScr, sErr := s.store.GetTaskScreen(ctx, taskID); sErr == nil && savedScr != "" {
+				resumeHint = agents.ExtractOrcaScreenResumeCommand(savedScr)
+			}
+		}
 		req := agents.OrcaRecoveryRequest{
 			TaskID:                 t.ID,
 			SessionID:              t.SessionID,
@@ -3942,7 +3948,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			OrcaPaneKey:            t.OrcaPaneKey,
 			OrcaSessionID:          t.OrcaSessionID,
 			OrcaWorktreeID:         t.OrcaWorktreeID,
-			OrcaResumeCmd:          t.OrcaResumeCmd,
+			OrcaResumeCmd:          resumeHint,
 			PermissionMode:         t.PermissionMode,
 			Sandbox:                t.Sandbox,
 			AllowReopen:            allowReopen,
@@ -4171,6 +4177,14 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 		if info.OrcaResumeCmd != "" && info.OrcaResumeCmd != cur.OrcaResumeCmd {
 			cur.OrcaResumeCmd = info.OrcaResumeCmd
 			changed = true
+		} else if strings.TrimSpace(cur.OrcaResumeCmd) == "" {
+			if scrCmd := agents.ExtractOrcaScreenResumeCommand(mergedSyncScreen); scrCmd != "" {
+				cur.OrcaResumeCmd = scrCmd
+				changed = true
+			} else if scrCmd := agents.ExtractOrcaScreenResumeCommand(info.LiveScreen); scrCmd != "" {
+				cur.OrcaResumeCmd = scrCmd
+				changed = true
+			}
 		}
 		if info.WorkspacePath != "" && info.WorkspacePath != cur.WorkspacePath {
 			cur.WorkspacePath = info.WorkspacePath
@@ -4833,8 +4847,14 @@ func (s *Scheduler) SendTerminalInputWithOpts(ctx context.Context, taskID, text 
 		return "", errors.New("该会话不是托管终端，无法直接发送终端按键")
 	}
 	if sid == "" || watcherGone {
+		hasSavedResume := false
 		if sid == "" && t.OrcaPaneKey == "" && t.OrcaResumeCmd == "" && t.OrcaSessionID == "" {
-			return "", errors.New("该会话不是托管终端，无法直接发送终端按键")
+			if savedScr, sErr := s.store.GetTaskScreen(ctx, taskID); sErr == nil && agents.ExtractOrcaScreenResumeCommand(savedScr) != "" {
+				hasSavedResume = true
+			}
+			if !hasSavedResume {
+				return "", errors.New("该会话不是托管终端，无法直接发送终端按键")
+			}
 		}
 		recCtx, recCancel := context.WithTimeout(ctx, 25*time.Second)
 		upd, _, recErr := s.syncDesktopSessionWithOpts(recCtx, taskID, true, true)

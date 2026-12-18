@@ -4498,20 +4498,23 @@ func extractOrcaResumeConversationID(rawCmd string) string {
 	return ""
 }
 
+type orcaSearchEvidence struct {
+	Snippet string `json:"snippet"`
+	Role    string `json:"role"`
+}
+
 type orcaSearchHit struct {
-	Agent         string  `json:"agent"`
-	SessionID     string  `json:"sessionId"`
-	Title         string  `json:"title"`
-	Cwd           string  `json:"cwd"`
-	UpdatedAt     string  `json:"updatedAt"`
-	Score         float64 `json:"score"`
-	ResumeCommand string  `json:"resumeCommand"`
+	Agent         string             `json:"agent"`
+	SessionID     string             `json:"sessionId"`
+	Title         string             `json:"title"`
+	Cwd           string             `json:"cwd"`
+	UpdatedAt     string             `json:"updatedAt"`
+	Score         float64            `json:"score"`
+	ResumeCommand string             `json:"resumeCommand"`
 	Source        struct {
 		FilePath string `json:"filePath"`
 	} `json:"source"`
-	Evidence struct {
-		Snippet string `json:"snippet"`
-	} `json:"evidence"`
+	Evidence orcaSearchEvidence `json:"evidence"`
 }
 
 func runOrcaSearchHits(ctx context.Context, exePath, query string) []orcaSearchHit {
@@ -4570,7 +4573,9 @@ func searchOrcaResumeCommand(ctx context.Context, exePath, orcaSessionID, taskID
 
 func pickBestOrcaSearchResumeCmd(hits []orcaSearchHit, taskID, taskTitle, workspacePath string, usedConvIDs map[string]bool) string {
 	wantNorm := normalizeOrcaTitleKey(taskTitle)
+	wantCore := strings.TrimSpace(strings.TrimRight(wantNorm, "。！？.!?…"))
 	wantRunes := len([]rune(wantNorm))
+	wantCoreRunes := len([]rune(wantCore))
 	wantPrefix := wantNorm
 	if wantRunes > 12 {
 		wantPrefix = string([]rune(wantPrefix)[:12])
@@ -4620,6 +4625,17 @@ func pickBestOrcaSearchResumeCmd(hits []orcaSearchHit, taskID, taskTitle, worksp
 			score = 80
 		} else if wantRunes >= 10 && strings.Contains(hs, "任务"+wantNorm) {
 			score = 70
+		} else if (wantRunes >= 6 && strings.HasPrefix(hs, wantNorm)) || (wantCoreRunes >= 6 && strings.HasPrefix(hs, wantCore)) {
+			// Direct StarHelm user prompts (e.g. local tasks) start immediately with the task title,
+			// while CLIs like Antigravity auto-summarize `h.Title` into a shorter phrase.
+			if strings.EqualFold(strings.TrimSpace(h.Evidence.Role), "user") ||
+				strings.Contains(hs, "本任务由星舵") ||
+				strings.Contains(hs, "任务回写约束") {
+				score = 85
+			}
+		}
+		if score == 0 && fp != "" && (wantRunes >= 6 || wantCoreRunes >= 6) && transcriptFirstPromptMatchesTitle(fp, wantNorm, wantCore) {
+			score = 95
 		}
 		if score == 0 {
 			continue
@@ -4728,10 +4744,12 @@ func reopenOrcaTerminalSession(ctx context.Context, exePath string, req OrcaReco
 			pCancel()
 		}(exePath, handle, shortTitle)
 	}
-	// Give the resumed CLI TUI up to 6s to render the restored conversation before reading its screen
+	// Give the resumed CLI TUI up to 6s to render the restored conversation before reading its screen,
+	// then confirm the CLI prompt is actually drawn (guards cmd.exe premature tui-idle on Windows).
 	wCtx, wCancel := context.WithTimeout(ctx, 7*time.Second)
 	_, _, _ = runCmdSplitOutput(wCtx, "", "", exePath, "terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", "6000", "--json")
 	wCancel()
+	waitOrcaFallbackTUIReady(ctx, exePath, handle)
 	return handle, pk, wtID, nil
 }
 
@@ -11074,6 +11092,41 @@ func ExtractOrcaExitedResumeCommand(screen string) (string, bool) {
 	return extractOrcaExitedResumeCommand(strings.Split(screen, "\n"))
 }
 
+// ExtractOrcaScreenResumeCommand passively extracts an official CLI resume banner command
+// (an explicit resume header line like `Resume with -c (or command below):` immediately followed
+// by a bare `agy/claude/codex/cursor-agent` UUID resume command) from a saved or live terminal screen,
+// even when an active TUI prompt or status dock still sits below it. Never implies the CLI has exited.
+func ExtractOrcaScreenResumeCommand(screen string) string {
+	if strings.TrimSpace(screen) == "" {
+		return ""
+	}
+	lines := strings.Split(screen, "\n")
+	start := 0
+	if len(lines) > 120 {
+		start = len(lines) - 120
+	}
+	tail := lines[start:]
+	for i := len(tail) - 1; i >= 1; i-- {
+		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tail[i], ""))
+		if tr == "" || strings.HasPrefix(tr, "`") || !orcaExitResumeCmdRe.MatchString(tr) {
+			continue
+		}
+		for j := i - 1; j >= max(0, i-2); j-- {
+			hdr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tail[j], ""))
+			if hdr == "" {
+				continue
+			}
+			if orcaExitResumeHeaderRe.MatchString(hdr) {
+				if norm := normalizeOrcaResumeCommand(tr); norm != "" {
+					return norm
+				}
+			}
+			break
+		}
+	}
+	return ""
+}
+
 // stripOrcaExitedResumeNoticeLines removes a trailing CLI exit-resume notice block
 // (`Resume with -c (or command below):\nagy --conversation=...` + any trailing post-exit shell prompt)
 // from the very end of a terminal screen while preserving normal conversation content above it.
@@ -11929,6 +11982,70 @@ func transcriptOwnedByDifferentTask(filePath, title, taskID string) bool {
 		if len(m) >= 2 && strings.ToLower(strings.TrimSpace(m[1])) != tid {
 			return true
 		}
+	}
+	return false
+}
+
+// transcriptFirstPromptMatchesTitle checks whether a JSONL transcript's very first user turn
+// starts with the StarHelm task title (handling `<USER_REQUEST>\n<title>` and plain `<title>` prompts)
+// so local tasks without `tasks/<id>` file references still recover reliably when CLIs summarize `h.Title`.
+func transcriptFirstPromptMatchesTitle(filePath, wantNorm, wantCore string) bool {
+	if filePath == "" || (wantNorm == "" && wantCore == "") {
+		return false
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 16*1024)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return false
+	}
+	// Inspect only the first non-empty JSONL record (Turn 1 user prompt).
+	head := string(buf[:n])
+	firstLine := head
+	if nl := strings.IndexByte(head, '\n'); nl > 0 {
+		firstLine = head[:nl]
+	}
+	var rec struct {
+		Type    string `json:"type"`
+		Role    string `json:"role"`
+		Content any    `json:"content"`
+		Message struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(firstLine), &rec); err != nil {
+		return false
+	}
+	isUser := strings.EqualFold(rec.Type, "USER_INPUT") ||
+		strings.EqualFold(rec.Role, "user") ||
+		strings.EqualFold(rec.Message.Role, "user")
+	if !isUser {
+		return false
+	}
+	var text string
+	if s, ok := rec.Content.(string); ok {
+		text = s
+	} else if s, ok := rec.Message.Content.(string); ok {
+		text = s
+	}
+	if text == "" {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	if idx := strings.Index(text, "<USER_REQUEST>"); idx >= 0 {
+		text = strings.TrimSpace(text[idx+len("<USER_REQUEST>"):])
+	}
+	normPrompt := normalizeOrcaTitleKey(text)
+	if wantNorm != "" && len([]rune(wantNorm)) >= 6 && strings.HasPrefix(normPrompt, wantNorm) {
+		return true
+	}
+	if wantCore != "" && len([]rune(wantCore)) >= 6 && strings.HasPrefix(normPrompt, wantCore) {
+		return true
 	}
 	return false
 }

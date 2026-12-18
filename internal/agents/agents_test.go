@@ -970,7 +970,7 @@ func TestOrcaRebootRecoveryAndResumeCmdNormalization(t *testing.T) {
 			Title:         "钉钉@事件 · 实时待办记录器",
 			Cwd:           `D:\mywork`,
 			ResumeCommand: `claude --resume "dingtalk-triage-uuid"`,
-			Evidence:      struct{ Snippet string `json:"snippet"` }{Snippet: `提到 oona-设计卡款式归类失效了`},
+			Evidence:      orcaSearchEvidence{Snippet: `提到 oona-设计卡款式归类失效了`},
 		},
 		{
 			Agent:         "claude",
@@ -978,7 +978,7 @@ func TestOrcaRebootRecoveryAndResumeCmdNormalization(t *testing.T) {
 			Title:         "周报汇总与项目排期",
 			Cwd:           `D:\other`,
 			ResumeCommand: `claude --resume "random-mention-uuid"`,
-			Evidence:      struct{ Snippet string `json:"snippet"` }{Snippet: `本周跟踪了 oona-设计卡款式归类失效了 进展`},
+			Evidence:      orcaSearchEvidence{Snippet: `本周跟踪了 oona-设计卡款式归类失效了 进展`},
 		},
 		{
 			Agent:         "agy",
