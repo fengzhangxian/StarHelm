@@ -597,10 +597,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   border-right: 1px solid var(--line);
 }
 .sb-filter-bar {
-  padding: 8px 9px 7px; border-bottom: 1px solid var(--line);
-  display: flex; flex-direction: column; gap: 7px;
-  font-size: calc(11px * var(--font-scale, 1));
-  container-type: inline-size; container-name: sb-filter;
+  padding: 7px 9px 7px; border-bottom: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 5px;
 }
 .sb-search-row { display: flex; align-items: center; gap: 5px; }
 .sb-search-wrap { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
@@ -642,19 +640,19 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   font-size: 9.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
 }
 .sb-src-pills {
-  display: flex; flex-wrap: wrap; align-items: stretch; gap: 4px;
-  padding: 3px; border-radius: 8px;
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 2px;
+  padding: 2px; border-radius: 7px;
   background: color-mix(in srgb, var(--surf-input) 72%, transparent);
   border: 1px solid var(--line);
-  overflow: visible;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
 }
 .sb-src-pills::-webkit-scrollbar { display: none; }
 .sb-src-pills:empty { display: none; }
 .sb-src-pills button {
-  flex: 1 0 auto; min-width: 0; height: 24px; padding: 0 8px; border-radius: 6px;
+  flex: 1 0 auto; min-width: max-content; height: 23px; padding: 0 6px; border-radius: 5px;
   border: 1px solid transparent; background: transparent; color: var(--text-2);
-  font-size: calc(11px * var(--font-scale, 1)); cursor: pointer; overflow: hidden;
-  white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  font-size: calc(10.8px * var(--font-scale, 1)); cursor: pointer;
+  white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 3px;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 .sb-src-pills button:hover { color: var(--text-1); background: var(--hover-rgba); }
@@ -663,7 +661,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   border-color: var(--accent-border);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
-.sb-src-cnt { font-size: calc(10px * var(--font-scale, 1)); font-variant-numeric: tabular-nums; color: var(--text-3); font-weight: 500; }
+.sb-src-cnt { font-size: calc(9.8px * var(--font-scale, 1)); font-variant-numeric: tabular-nums; color: var(--text-3); font-weight: 500; }
 .sb-src-pills button.active .sb-src-cnt { color: var(--text-2); }
 .sb-src-pills button.is-smart-pill {
   color: var(--accent);
@@ -675,36 +673,6 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   border-color: rgba(var(--accent-rgb, 59, 130, 246), 0.36);
 }
 .sb-src-pills button.is-smart-pill.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
-@container sb-filter (max-width: 38em) {
-  .sb-src-pills[data-count="6"] {
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-@container sb-filter (max-width: 32em) {
-  .sb-src-pills[data-count="5"] {
-    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
-  .sb-src-pills[data-count="5"] > button:nth-child(-n+3) { grid-column: span 2; }
-  .sb-src-pills[data-count="5"] > button:nth-child(n+4)  { grid-column: span 3; }
-}
-@container sb-filter (max-width: 25.5em) {
-  .sb-src-pills[data-count="4"] {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@container sb-filter (max-width: 21em) {
-  .sb-src-pills[data-count="3"],
-  .sb-src-pills[data-count="5"],
-  .sb-src-pills[data-count="6"] {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .sb-src-pills[data-count="5"] > button:nth-child(-n+3),
-  .sb-src-pills[data-count="5"] > button:nth-child(n+4) { grid-column: auto; }
-  .sb-src-pills[data-count="3"] > button:last-child,
-  .sb-src-pills[data-count="5"] > button:last-child { grid-column: 1 / -1; }
-  .sb-src-pills button { padding: 0 5px; gap: 3px; }
-  .sb-qpill { flex: 1 1 100%; }
-}
 .smart-rec-wrap { display: flex; flex-direction: column; gap: 9px; padding: 6px 6px 14px; }
 .smart-rec-hd {
   padding: 9px 10px; border-radius: 8px; border: 1px solid var(--accent-border);
@@ -810,12 +778,16 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   flex-shrink: 0; white-space: nowrap;
   background: var(--surf-sub); color: var(--text-3); border: 1px solid var(--line);
 }
-.sb-quick-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.sb-quick-pills {
+  display: flex; flex-wrap: nowrap; gap: 4px; align-items: center;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+}
+.sb-quick-pills::-webkit-scrollbar { display: none; }
 .sb-qpill {
-  flex: 1 1 calc(50% - 4px); min-width: 0; height: 22px; padding: 0 8px; border-radius: 99px;
+  flex: 1 0 auto; min-width: max-content; height: 22px; padding: 0 7px; border-radius: 99px;
   border: 1px solid var(--line); background: var(--row-bg); color: var(--text-2);
-  font-size: calc(10.8px * var(--font-scale, 1)); cursor: pointer;
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  font-size: calc(10.6px * var(--font-scale, 1)); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3.5px;
   white-space: nowrap; transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .sb-qpill:hover { color: var(--text-1); border-color: var(--line-hi); background: var(--hover-rgba); }
@@ -842,8 +814,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 }
 .sb-fp-item.is-full { grid-column: 1 / -1; }
 .sb-qpill.is-saved {
-  flex: 0 1 auto; max-width: 100%; height: 22px; padding: 0 5px 0 8px; gap: 4px;
-  border-color: var(--line-hi); margin-top: 1px;
+  flex: 0 0 auto; height: 22px; padding: 0 5px 0 8px; gap: 4px;
+  border-color: var(--line-hi);
 }
 .sb-qpill.is-saved.active { border-color: var(--accent-border); }
 .sb-qpill-lbl {

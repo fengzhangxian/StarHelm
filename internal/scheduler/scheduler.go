@@ -61,6 +61,7 @@ type Scheduler struct {
 	chatSessionLocks      sync.Map    // sessionID -> *sync.Mutex (serializes per-session metadata/message/delete mutations)
 	syncInFlight          atomic.Bool
 	yxCommentSyncInFlight atomic.Bool
+	yxCommentLastRun      atomic.Int64
 	dwsProbeInFlight      atomic.Bool
 	dwsInstalling         atomic.Bool
 	dtVoiceMu              sync.Mutex
@@ -737,8 +738,17 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 		})
 	}
 	if ctx.Err() == nil {
-		go s.CheckYunxiaoComments(ctx)
-		go s.RefreshTrackedSplitParents(ctx, false)
+		yxReady := false
+		for _, st := range merged {
+			if st.ID == "yunxiao" && st.Ready {
+				yxReady = true
+				break
+			}
+		}
+		if yxReady {
+			go s.CheckYunxiaoComments(ctx)
+			go s.RefreshTrackedSplitParents(ctx, false)
+		}
 	}
 	return merged
 }
@@ -799,8 +809,10 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 			SoundPlayed: played,
 		})
 	}
-	if adapterID == "yunxiao" && ctx.Err() == nil {
-		go s.CheckYunxiaoComments(ctx)
+	if adapterID == "yunxiao" && st.Ready && ctx.Err() == nil {
+		if time.Since(time.Unix(s.yxCommentLastRun.Load(), 0)) >= 45*time.Second {
+			go s.CheckYunxiaoComments(ctx)
+		}
 		go s.RefreshTrackedSplitParents(ctx, false)
 	}
 }
@@ -815,6 +827,7 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 		return
 	}
 	defer s.yxCommentSyncInFlight.Store(false)
+	s.yxCommentLastRun.Store(time.Now().Unix())
 
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil || !sources.IsSourceConfigured(cfg, "yunxiao") {
@@ -5759,6 +5772,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			// force-reconnect stale dws real-time streams and trigger a catch-up fallback poll.
 			nowWall := now.Round(0)
 			if nowWall.Sub(prevWall) > 90*time.Second {
+				sources.CloseIdleMCPConnections()
 				go s.ReconcileDesktopSessions(ctx)
 				// Immediately catch up Dida365 & Yunxiao after OS sleep/hibernate instead of waiting up to 5m on paused monotonic timers.
 				if didaConfigured && didaSec > 0 {

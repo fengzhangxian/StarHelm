@@ -36084,6 +36084,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   // Right-click on saved filter pill removes it quickly
+  ['#sbSrcPills', '#sbQuickPills'].forEach(sel => {
+    const strip = $(sel);
+    if (!strip) return;
+    strip.addEventListener('wheel', e => {
+      if (strip.scrollWidth <= strip.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        strip.scrollLeft += e.deltaY;
+        e.preventDefault();
+      }
+    }, { passive: false });
+    strip.addEventListener('click', e => {
+      const btn = e.target.closest?.('button');
+      if (btn && strip.contains(btn)) {
+        try { btn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' }); } catch {}
+      }
+    });
+  });
+
   $('#sbQuickPills')?.addEventListener('contextmenu', e => {
     const pill = e.target.closest?.('[data-saved-filter]');
     if (!pill) return;

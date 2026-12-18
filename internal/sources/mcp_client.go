@@ -25,10 +25,12 @@ var (
 			t := base.Clone()
 			t.MaxIdleConns = 64
 			t.MaxIdleConnsPerHost = 16
-			t.IdleConnTimeout = 90 * time.Second
+			// Cloud gateways (e.g. Alibaba Cloud SLB / openapi-rdc.aliyuncs.com) frequently close idle
+			// keep-alive sockets after ~30-60s; keeping IdleConnTimeout at 25s avoids POSTing onto dead sockets.
+			t.IdleConnTimeout = 25 * time.Second
 			return t
 		}
-		return &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}
+		return &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 25 * time.Second}
 	}()
 	mcpSessionCacheMu  sync.Mutex
 	mcpSessionCache    = map[string]cachedMCPSession{}
@@ -36,8 +38,14 @@ var (
 	mcpSessionInitLock = map[string]*sync.Mutex{}
 )
 
+// CloseIdleMCPConnections flushes pooled keep-alive MCP sockets (e.g. after OS sleep/hibernate wake).
+func CloseIdleMCPConnections() {
+	sharedMCPTransport.CloseIdleConnections()
+}
+
 type cachedMCPSession struct {
 	id        string
+	stateless bool
 	updatedAt time.Time
 }
 
@@ -76,34 +84,34 @@ func mcpSessionCacheKey(endpoint, bearer string, headers map[string]string) stri
 	return b.String()
 }
 
-func loadCachedMCPSession(endpoint, bearer string, headers map[string]string) string {
+func loadCachedMCPSession(endpoint, bearer string, headers map[string]string) (sid string, stateless bool, ok bool) {
 	key := mcpSessionCacheKey(endpoint, bearer, headers)
 	mcpSessionCacheMu.Lock()
 	defer mcpSessionCacheMu.Unlock()
-	ent, ok := mcpSessionCache[key]
-	if !ok || ent.id == "" || time.Since(ent.updatedAt) > mcpSessionCacheTTL {
-		if ok {
+	ent, found := mcpSessionCache[key]
+	if !found || (ent.id == "" && !ent.stateless) || time.Since(ent.updatedAt) > mcpSessionCacheTTL {
+		if found {
 			delete(mcpSessionCache, key)
 		}
-		return ""
+		return "", false, false
 	}
-	return ent.id
+	return ent.id, ent.stateless, true
 }
 
-func saveCachedMCPSession(endpoint, bearer string, headers map[string]string, sid string) {
-	if endpoint == "" || sid == "" {
+func saveCachedMCPSession(endpoint, bearer string, headers map[string]string, sid string, stateless bool) {
+	if endpoint == "" || (sid == "" && !stateless) {
 		return
 	}
 	key := mcpSessionCacheKey(endpoint, bearer, headers)
 	mcpSessionCacheMu.Lock()
-	mcpSessionCache[key] = cachedMCPSession{id: sid, updatedAt: time.Now()}
+	mcpSessionCache[key] = cachedMCPSession{id: sid, stateless: stateless, updatedAt: time.Now()}
 	mcpSessionCacheMu.Unlock()
 }
 
 func clearCachedMCPSession(endpoint, bearer string, headers map[string]string, sid string) {
 	key := mcpSessionCacheKey(endpoint, bearer, headers)
 	mcpSessionCacheMu.Lock()
-	if ent, ok := mcpSessionCache[key]; ok && (sid == "" || ent.id == sid) {
+	if ent, ok := mcpSessionCache[key]; ok && (sid == "" || ent.id == sid || ent.stateless) {
 		delete(mcpSessionCache, key)
 	}
 	mcpSessionCacheMu.Unlock()
@@ -119,11 +127,12 @@ type MCPClient struct {
 	stripToolPrefix string
 	httpClient      *http.Client
 
-	mu        sync.Mutex
-	initMu    sync.Mutex
-	sessionID string
-	seededSID string
-	nextID    atomic.Int64
+	mu          sync.Mutex
+	initMu      sync.Mutex
+	initialized bool
+	sessionID   string
+	seededSID   string
+	nextID      atomic.Int64
 }
 
 func NewMCPClient(endpoint, bearer string, timeout time.Duration) *MCPClient {
@@ -186,6 +195,63 @@ type rpcResponse struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+}
+
+func isTransientMCPTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"eof",
+		"connection reset",
+		"forcibly closed",
+		"broken pipe",
+		"client connection lost",
+		"use of closed network connection",
+		"tls handshake timeout",
+		"timeout awaiting response headers",
+		"i/o timeout",
+		"client.timeout exceeded",
+		"mcp http 502",
+		"mcp http 503",
+		"mcp http 504",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMCPConnectionDropErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "eof") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "forcibly closed") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "client connection lost") ||
+		strings.Contains(low, "closed network connection")
+}
+
+func sleepMCPBackoff(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func isMutatingMCPTool(toolName string) bool {
@@ -257,7 +323,29 @@ func (c *MCPClient) callToolDirect(ctx context.Context, toolName string, argumen
 		"arguments": arguments,
 	})
 	if err != nil {
-		// Retry once on transport-level session rejection:
+		mutating := isMutatingMCPTool(toolName)
+		// 1. Retry transient transport/gateway errors (dead keep-alive EOF, TCP reset, 502/503/504, timeout)
+		//    for read-only tools ONLY so mutating tools never double-execute.
+		if !mutating && ctx.Err() == nil && isTransientMCPTransportErr(err) {
+			for _, backoff := range []time.Duration{250 * time.Millisecond, 600 * time.Millisecond} {
+				if isMCPConnectionDropErr(err) {
+					sharedMCPTransport.CloseIdleConnections()
+				}
+				if !sleepMCPBackoff(ctx, backoff) {
+					break
+				}
+				raw, err = c.doRPC(ctx, "tools/call", map[string]any{
+					"name":      toolName,
+					"arguments": arguments,
+				})
+				if err == nil || !isTransientMCPTransportErr(err) || ctx.Err() != nil {
+					break
+				}
+			}
+		}
+	}
+	if err != nil {
+		// 2. Retry once on transport-level session rejection:
 		// - read-only tools: any session/401/404/not-initialized error
 		// - mutating tools: ONLY if we sent a pre-cached session ID and server rejected the session before executing
 		errLow := strings.ToLower(err.Error())
@@ -271,6 +359,7 @@ func (c *MCPClient) callToolDirect(ctx context.Context, toolName string, argumen
 		if c.sessionID == usedSID {
 			c.sessionID = ""
 		}
+		c.initialized = false
 		c.seededSID = ""
 		c.mu.Unlock()
 		clearCachedMCPSession(c.endpoint, c.bearer, c.headers, usedSID)
@@ -314,29 +403,39 @@ func (c *MCPClient) callToolDirect(ctx context.Context, toolName string, argumen
 
 func (c *MCPClient) ensureSession(ctx context.Context) error {
 	c.mu.Lock()
-	sid := c.sessionID
-	if sid == "" {
-		if cached := loadCachedMCPSession(c.endpoint, c.bearer, c.headers); cached != "" {
-			c.sessionID = cached
-			c.seededSID = cached
-			sid = cached
+	ready := c.initialized || c.sessionID != ""
+	if !ready {
+		if cached, stateless, ok := loadCachedMCPSession(c.endpoint, c.bearer, c.headers); ok {
+			if cached != "" {
+				c.sessionID = cached
+				c.seededSID = cached
+			}
+			if cached != "" || stateless {
+				c.initialized = true
+				ready = true
+			}
 		}
 	}
 	c.mu.Unlock()
-	if sid != "" {
+	if ready {
 		return nil
 	}
-	// Serialize initialize handshakes per endpoint/credential tuple across ephemeral clients (eliminates 4x thundering herd).
+	// Serialize initialize handshakes per endpoint/credential tuple across ephemeral clients (eliminates thundering herd).
 	epMu := getMCPSessionInitMutex(mcpSessionCacheKey(c.endpoint, c.bearer, c.headers))
 	epMu.Lock()
 	defer epMu.Unlock()
 	c.mu.Lock()
-	if c.sessionID == "" {
-		if cached := loadCachedMCPSession(c.endpoint, c.bearer, c.headers); cached != "" {
-			c.sessionID = cached
-			c.seededSID = cached
-			c.mu.Unlock()
-			return nil
+	if !c.initialized && c.sessionID == "" {
+		if cached, stateless, ok := loadCachedMCPSession(c.endpoint, c.bearer, c.headers); ok {
+			if cached != "" {
+				c.sessionID = cached
+				c.seededSID = cached
+			}
+			if cached != "" || stateless {
+				c.initialized = true
+				c.mu.Unlock()
+				return nil
+			}
 		}
 	} else {
 		c.mu.Unlock()
@@ -350,16 +449,25 @@ func (c *MCPClient) ensureSession(ctx context.Context) error {
 
 func (c *MCPClient) ensureSessionLocked(ctx context.Context) error {
 	c.mu.Lock()
-	sid := c.sessionID
+	ready := c.initialized || c.sessionID != ""
 	c.mu.Unlock()
-	if sid != "" {
+	if ready {
 		return nil
 	}
-	_, err := c.doRPC(ctx, "initialize", map[string]any{
+	initParams := map[string]any{
 		"protocolVersion": "2025-03-26",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]string{"name": "starhelm", "version": "1.0.0"},
-	})
+	}
+	_, err := c.doRPC(ctx, "initialize", initParams)
+	if err != nil && ctx.Err() == nil && isTransientMCPTransportErr(err) {
+		if isMCPConnectionDropErr(err) {
+			sharedMCPTransport.CloseIdleConnections()
+		}
+		if sleepMCPBackoff(ctx, 250*time.Millisecond) {
+			_, err = c.doRPC(ctx, "initialize", initParams)
+		}
+	}
 	return err
 }
 
@@ -401,6 +509,7 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 			c.mu.Lock()
 			badSID := c.sessionID
 			c.sessionID = ""
+			c.initialized = false
 			c.seededSID = ""
 			c.mu.Unlock()
 			clearCachedMCPSession(c.endpoint, c.bearer, c.headers, badSID)
@@ -415,14 +524,22 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		c.mu.Lock()
 		c.sessionID = sid
+		c.initialized = true
 		c.mu.Unlock()
-		saveCachedMCPSession(c.endpoint, c.bearer, c.headers, sid)
+		saveCachedMCPSession(c.endpoint, c.bearer, c.headers, sid, false)
 	} else {
 		c.mu.Lock()
 		curSID := c.sessionID
+		if method == "initialize" {
+			c.initialized = true
+		}
 		c.mu.Unlock()
 		if curSID != "" {
-			saveCachedMCPSession(c.endpoint, c.bearer, c.headers, curSID)
+			saveCachedMCPSession(c.endpoint, c.bearer, c.headers, curSID, false)
+		} else if method == "initialize" {
+			// Stateless Streamable HTTP MCP gateway (e.g. Alibaba Cloud Yunxiao official MCP):
+			// cache initialized state so subsequent CallTool calls skip redundant serialized initialize handshakes.
+			saveCachedMCPSession(c.endpoint, c.bearer, c.headers, "", true)
 		}
 	}
 

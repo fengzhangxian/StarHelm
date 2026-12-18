@@ -23,6 +23,7 @@ type Syncer struct {
 	mu                   sync.RWMutex
 	statuses             map[string]domain.SourceStatus
 	missingInspectCursor map[string]int
+	consecutiveErrs      map[string]int
 }
 
 func NewSyncer(st *store.Store, adapters ...SourceAdapter) *Syncer {
@@ -34,6 +35,7 @@ func NewSyncer(st *store.Store, adapters ...SourceAdapter) *Syncer {
 		adapters:             adapters,
 		statuses:             map[string]domain.SourceStatus{},
 		missingInspectCursor: map[string]int{},
+		consecutiveErrs:      map[string]int{},
 	}
 }
 
@@ -582,9 +584,14 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 	res, err := a.FetchOpen(fetchCtx, cfg)
 	if err != nil {
 		st.Ready = false
-		s.mu.RLock()
+		s.mu.Lock()
 		prevSt := s.statuses[a.ID()]
-		s.mu.RUnlock()
+		if s.consecutiveErrs == nil {
+			s.consecutiveErrs = map[string]int{}
+		}
+		s.consecutiveErrs[a.ID()]++
+		fails := s.consecutiveErrs[a.ID()]
+		s.mu.Unlock()
 		if prevSt.LastSuccessAt != nil {
 			ts := *prevSt.LastSuccessAt
 			st.LastSuccessAt = &ts
@@ -604,6 +611,14 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 			st.LastError = rl.Raw
 			st.Reason = fmt.Sprintf("滴答清单触发接口限流，将在约 %d 秒后自动恢复同步（令牌正常，无需重新授权）", secs)
 			st.Detail = st.Reason
+			return st, nil, 0
+		}
+		// Tolerate a single transient network/gateway blip when the source was recently healthy
+		// so one-off jitter does not flash a false "连接异常" alert in the topbar.
+		if fails == 1 && prevSt.Ready && prevSt.LastSuccessAt != nil && time.Since(*prevSt.LastSuccessAt) < 3*time.Minute && isTransientSourceSyncErr(err) {
+			st.Ready = true
+			st.LastError = err.Error()
+			st.Detail = fmt.Sprintf("最近同步成功 · %d 项未完成（偶发网络波动，将自动重试）", prevSt.ItemCount)
 			return st, nil, 0
 		}
 		st.LastError = err.Error()
@@ -867,6 +882,12 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 		}
 	}
 
+	s.mu.Lock()
+	if s.consecutiveErrs != nil {
+		s.consecutiveErrs[a.ID()] = 0
+	}
+	s.mu.Unlock()
+
 	now := time.Now().UTC()
 	st.Ready = true
 	st.LastSuccessAt = &now
@@ -877,6 +898,46 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 		st.Detail = fmt.Sprintf("部分项目同步异常 · 已获取 %d 项（未触发误归档）", len(res.Tasks))
 	}
 	return st, newlyAdded, mutatedCount
+}
+
+func isTransientSourceSyncErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, authOrCfg := range []string{
+		"401", "403", "unauthorized", "forbidden",
+		"invalid token", "token expired", "令牌", "未授权",
+		"尚未配置", "未配置", "未返回 organizationid",
+	} {
+		if strings.Contains(low, authOrCfg) {
+			return false
+		}
+	}
+	if isTransientMCPTransportErr(err) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	for _, needle := range []string{
+		"context deadline exceeded",
+		"timeout",
+		"timed out",
+		"temporarily unavailable",
+		"no such host",
+		"connection refused",
+		"network is unreachable",
+		"http 500",
+		"http 502",
+		"http 503",
+		"http 504",
+		"bad gateway",
+		"service unavailable",
+		"gateway timeout",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func isExplicitReopenSourceStatus(name, id string) bool {

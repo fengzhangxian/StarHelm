@@ -1923,6 +1923,11 @@ type yxFieldConfigCacheEntry struct {
 	fetchedAt time.Time
 }
 
+type yxFetchProjCacheEntry struct {
+	projects  []yxProject
+	fetchedAt time.Time
+}
+
 type YunxiaoAdapter struct {
 	memberMu         sync.Mutex
 	memberCache      map[string]yxMemberCacheEntry
@@ -1931,6 +1936,10 @@ type YunxiaoAdapter struct {
 	splitMetaCache   map[string]yxSplitMetaCacheEntry
 	projListCache    map[string]yxProjectListCacheEntry
 	fieldConfigCache map[string]yxFieldConfigCacheEntry
+	fetchProjCache   map[string]yxFetchProjCacheEntry
+	orgCacheKey      string
+	orgIDCache       string
+	orgIDCacheAt     time.Time
 	statusCache      []domain.TaskStatusOption
 	statusCacheAt    time.Time
 	curUserID        string
@@ -1992,24 +2001,60 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 
 	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
 	if orgID == "" {
-		orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
-		if err != nil {
-			return FetchResult{}, fmt.Errorf("云效组织识别失败: %w", err)
+		orgKey := ep + "\x00" + strings.TrimSpace(cfg.YunxiaoToken)
+		y.memberMu.Lock()
+		if y.orgCacheKey == orgKey && y.orgIDCache != "" && time.Since(y.orgIDCacheAt) < 30*time.Minute {
+			orgID = y.orgIDCache
 		}
-		orgID = extractJSONField(orgRaw, "lastOrganization", "organizationId", "id")
+		y.memberMu.Unlock()
+		if orgID == "" {
+			orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{})
+			if err != nil {
+				return FetchResult{}, fmt.Errorf("云效组织识别失败: %w", err)
+			}
+			orgID = extractJSONField(orgRaw, "lastOrganization", "organizationId", "id")
+			if orgID != "" {
+				y.memberMu.Lock()
+				y.orgCacheKey = orgKey
+				y.orgIDCache = orgID
+				y.orgIDCacheAt = time.Now()
+				y.memberMu.Unlock()
+			}
+		}
 	}
 	if orgID == "" {
 		return FetchResult{}, errors.New("云效未返回 organizationId（可在设置 → 云效中手工填写）")
 	}
 
-	projRaw, err := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{
-		"organizationId": orgID,
-		"perPage":        30,
-	})
-	if err != nil {
-		return FetchResult{}, fmt.Errorf("获取云效项目列表失败: %w", err)
+	projCacheKey := ep + "\x00" + strings.TrimSpace(cfg.YunxiaoToken) + "\x00" + orgID
+	var projects []yxProject
+	y.memberMu.Lock()
+	if ent, ok := y.fetchProjCache[projCacheKey]; ok && time.Since(ent.fetchedAt) < 5*time.Minute {
+		projects = append([]yxProject(nil), ent.projects...)
 	}
-	projects := parseYunxiaoProjects(projRaw)
+	y.memberMu.Unlock()
+	if projects == nil {
+		projRaw, err := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{
+			"organizationId": orgID,
+			"perPage":        30,
+		})
+		if err != nil {
+			return FetchResult{}, fmt.Errorf("获取云效项目列表失败: %w", err)
+		}
+		parsed := parseYunxiaoProjects(projRaw)
+		if len(parsed) > 0 {
+			y.memberMu.Lock()
+			if y.fetchProjCache == nil {
+				y.fetchProjCache = map[string]yxFetchProjCacheEntry{}
+			}
+			y.fetchProjCache[projCacheKey] = yxFetchProjCacheEntry{
+				projects:  append([]yxProject(nil), parsed...),
+				fetchedAt: time.Now(),
+			}
+			y.memberMu.Unlock()
+		}
+		projects = parsed
+	}
 	if len(cfg.IncludedYXProjects) > 0 {
 		allow := toTrimmedSet(cfg.IncludedYXProjects)
 		var filtered []yxProject
