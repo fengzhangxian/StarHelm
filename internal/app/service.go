@@ -3655,6 +3655,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"enabled": enabled, "config": wCfg}, nil
 
+	case "previewDesktopWidgetOpacity":
+		var p struct {
+			Opacity int `json:"opacity"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if s.ctrl != nil {
+			s.ctrl.PreviewWidgetOpacity(p.Opacity)
+		}
+		return map[string]any{"ok": true}, nil
+
 	case "updateDesktopWidgetConfig":
 		var patch struct {
 			Enabled            *bool   `json:"enabled"`
@@ -3678,8 +3690,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		var wCfg domain.DesktopWidgetConfig
+		var mainRelevantChanged bool
 		cfg, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
-			n := domain.NormalizeDesktopWidgetConfig(cur.DesktopWidget)
+			prev := domain.NormalizeDesktopWidgetConfig(cur.DesktopWidget)
+			n := prev
 			if patch.Enabled != nil {
 				n.Enabled = *patch.Enabled
 			}
@@ -3728,6 +3742,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				n.Height = *patch.Height
 			}
 			n = domain.NormalizeDesktopWidgetConfig(&n)
+			mainRelevantChanged = (n.Enabled != prev.Enabled) || (n.DueReminderEnabled != prev.DueReminderEnabled) || (n.PinMode != prev.PinMode)
 			wCfg = n
 			cur.DesktopWidget = &n
 			return nil
@@ -3737,7 +3752,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if s.ctrl != nil {
 			s.ctrl.ApplyWidgetOptions(desktopWidgetOptionsFrom(wCfg, cfg.ColorMode))
-			s.ctrl.PushEvent("state:changed", nil)
+			if mainRelevantChanged {
+				s.ctrl.PushEvent("state:changed", nil)
+			}
 		}
 		return map[string]any{"config": wCfg}, nil
 

@@ -107,6 +107,8 @@ type Controller struct {
 	pageTrusted           atomic.Bool
 	widgetTrusted         atomic.Bool
 	widgetDetailTrusted   atomic.Bool
+	widgetDetailOpenFlag  atomic.Bool
+	widgetOpacityPending  atomic.Bool
 	widgetCreateTrusted   atomic.Bool
 	widgetLightboxTrusted atomic.Bool
 
@@ -607,7 +609,8 @@ func (c *Controller) startEvalWorker() {
 						if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && c.widgetTrusted.Load() {
 							_ = appEvent.Emit(ww, ev)
 						}
-						if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() && c.widgetDetailTrusted.Load() {
+						isDetailDataEv := ev.Event == "state:changed" || ev.Event == "tasks:incoming" || ev.Event == "task:due-reminder"
+						if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() && c.widgetDetailTrusted.Load() && (c.widgetDetailOpenFlag.Load() || !isDetailDataEv) {
 							_ = appEvent.Emit(wd, ev)
 						}
 						if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() && ev.Event == "widget:config" {

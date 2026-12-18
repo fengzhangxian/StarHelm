@@ -50,7 +50,7 @@ func normalizeWidgetPinMode(raw string) string {
 
 func shouldForwardEventToWidget(ev string) bool {
 	switch ev {
-	case "state:changed", "widget:config", "widget:detail-open", "widget:detail-closed", "task:due-reminder", "tasks:incoming":
+	case "state:changed", "widget:config", "widget:opacity", "widget:detail-open", "widget:detail-closed", "task:due-reminder", "tasks:incoming":
 		return true
 	default:
 		return false
@@ -282,7 +282,6 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 		open := c.widgetDetailOpen
 		tid := c.widgetDetailTaskID
 		side := c.widgetDetailSide
-		pin := c.widgetCfg.PinMode
 		c.widgetMu.Unlock()
 
 		if open && tid != "" && !wd.IsDestroyed() {
@@ -290,8 +289,16 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 				if wd.IsDestroyed() {
 					return
 				}
+				c.widgetMu.Lock()
+				stillOpen := c.widgetDetailOpen && c.widgetDetailTaskID == tid
+				latestCfg := c.widgetCfg
+				c.widgetMu.Unlock()
+				if !stillOpen {
+					return
+				}
 				wd.ShowInactive()
-				applyWidgetNativeStyle(wd, pin)
+				applyWidgetNativeStyle(wd, latestCfg.PinMode)
+				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:config", Payload: latestCfg})
 				_ = appEvent.Emit(wd, AppEventPayload{
 					Event:   "widget:detail-open",
 					Payload: map[string]any{"taskId": tid, "side": side},
@@ -305,6 +312,7 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 			return
 		}
 		c.widgetDetailTrusted.Store(false)
+		c.widgetDetailOpenFlag.Store(false)
 		c.widgetMu.Lock()
 		c.widgetDetailOpen = false
 		c.widgetDetailReady = false
@@ -367,6 +375,7 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 		c.widgetMu.Lock()
 		wasOpen := c.widgetDetailOpen
 		c.widgetDetailOpen = true
+		c.widgetDetailOpenFlag.Store(true)
 		c.widgetDetailSide = side
 		c.widgetDetailW = target.Width
 		c.widgetDetailTaskID = taskID
@@ -376,6 +385,11 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 
 		wd := c.ensureWidgetDetailWindowMain(target, curOpts)
 		if wd == nil || wd.IsDestroyed() {
+			c.widgetMu.Lock()
+			c.widgetDetailOpen = false
+			c.widgetDetailOpenFlag.Store(false)
+			c.widgetDetailTaskID = ""
+			c.widgetMu.Unlock()
 			sideCh <- side
 			return
 		}
@@ -390,6 +404,7 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 				wd.ShowInactive()
 				applyWidgetNativeStyle(wd, curOpts.PinMode)
 			}
+			_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:config", Payload: curOpts})
 			_ = appEvent.Emit(wd, AppEventPayload{
 				Event:   "widget:detail-open",
 				Payload: map[string]any{"taskId": taskID, "side": side},
@@ -414,6 +429,7 @@ func (c *Controller) CloseWidgetDetail() {
 	c.widgetMu.Lock()
 	wasOpen := c.widgetDetailOpen
 	c.widgetDetailOpen = false
+	c.widgetDetailOpenFlag.Store(false)
 	c.widgetDetailTaskID = ""
 	c.widgetMu.Unlock()
 	if !wasOpen {
@@ -422,6 +438,9 @@ func (c *Controller) CloseWidgetDetail() {
 	mygo.RunOnMain(func() {
 		if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() {
 			wd.Hide()
+			if c.widgetDetailTrusted.Load() {
+				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:detail-closed", Payload: nil})
+			}
 		}
 		if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && c.widgetTrusted.Load() {
 			_ = appEvent.Emit(ww, AppEventPayload{Event: "widget:detail-closed", Payload: nil})
@@ -539,9 +558,17 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 				if wc.IsDestroyed() {
 					return
 				}
+				c.widgetMu.Lock()
+				stillOpen := c.widgetCreateOpen
+				cfgSnap := c.widgetCfg
+				c.widgetMu.Unlock()
+				if !stillOpen {
+					return
+				}
 				wc.Show()
 				wc.Focus()
 				applyWidgetNativeStyle(wc, "topmost")
+				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
 				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:create-open", Payload: payload})
 			})
 		}
@@ -599,9 +626,13 @@ func (c *Controller) OpenWidgetCreate(payload map[string]any) {
 			wc.SetBounds(bounds)
 		}
 		if ready || wasOpen {
+			c.widgetMu.Lock()
+			cfgSnap := c.widgetCfg
+			c.widgetMu.Unlock()
 			wc.Show()
 			wc.Focus()
 			applyWidgetNativeStyle(wc, "topmost")
+			_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
 			_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:create-open", Payload: payload})
 		}
 	})
@@ -832,6 +863,9 @@ func (c *Controller) CloseWidgetLightbox() {
 	mygo.RunOnMain(func() {
 		if wl := c.widgetLightboxWin.Load(); wl != nil && !wl.IsDestroyed() {
 			wl.Hide()
+			if c.widgetLightboxTrusted.Load() {
+				_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-closed", Payload: nil})
+			}
 		}
 	})
 }
@@ -1189,6 +1223,7 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 			}
 			c.widgetMu.Lock()
 			c.widgetDetailOpen = false
+			c.widgetDetailOpenFlag.Store(false)
 			c.widgetDetailReady = false
 			c.widgetDetailTaskID = ""
 			c.widgetModalExpanded = false
@@ -1269,6 +1304,7 @@ func (c *Controller) CloseWidget() {
 	c.widgetMu.Lock()
 	c.widgetCfg.Enabled = false
 	c.widgetDetailOpen = false
+	c.widgetDetailOpenFlag.Store(false)
 	c.widgetDetailReady = false
 	c.widgetDetailTaskID = ""
 	c.widgetCreateOpen = false
@@ -1311,6 +1347,48 @@ func (c *Controller) CloseWidget() {
 	})
 }
 
+// PreviewWidgetOpacity coalesces live opacity drags and broadcasts latest value to visible companion windows
+// with zero SQLite disk writes, zero main-window reload, and zero out-of-order races.
+func (c *Controller) PreviewWidgetOpacity(opacity int) {
+	if c == nil || c.quitting.Load() {
+		return
+	}
+	if opacity < 55 {
+		opacity = 55
+	} else if opacity > 100 {
+		opacity = 100
+	}
+	c.widgetMu.Lock()
+	c.widgetCfg.Opacity = opacity
+	needEmit := c.widgetDetailOpen || c.widgetCreateOpen
+	c.widgetMu.Unlock()
+	if !needEmit || !c.widgetOpacityPending.CompareAndSwap(false, true) {
+		return
+	}
+	mygo.RunOnMain(func() {
+		c.widgetOpacityPending.Store(false)
+		if c.quitting.Load() {
+			return
+		}
+		c.widgetMu.Lock()
+		latestOp := c.widgetCfg.Opacity
+		detailOpen := c.widgetDetailOpen
+		createOpen := c.widgetCreateOpen
+		c.widgetMu.Unlock()
+		payload := map[string]any{"opacity": latestOp}
+		if detailOpen {
+			if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() && c.widgetDetailTrusted.Load() {
+				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:opacity", Payload: payload})
+			}
+		}
+		if createOpen {
+			if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() {
+				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:opacity", Payload: payload})
+			}
+		}
+	})
+}
+
 // ApplyWidgetOptions updates pin mode, lock state, bounds, and appearance on both main and detail windows.
 func (c *Controller) ApplyWidgetOptions(opts WidgetOptions) {
 	if c == nil {
@@ -1344,6 +1422,7 @@ func (c *Controller) ApplyWidgetOptions(opts WidgetOptions) {
 		c.widgetMu.Lock()
 		modalExpanded := c.widgetModalExpanded
 		detailOpen := c.widgetDetailOpen
+		createOpen := c.widgetCreateOpen
 		c.widgetMu.Unlock()
 		if boundsChanged && !modalExpanded {
 			cx, cy, cw, ch := clampWidgetBoundsDIP(opts.X, opts.Y, opts.Width, opts.Height, true)
@@ -1361,8 +1440,13 @@ func (c *Controller) ApplyWidgetOptions(opts WidgetOptions) {
 			if pinChanged && detailOpen {
 				applyWidgetNativeStyle(wd, opts.PinMode)
 			}
-			if c.widgetDetailTrusted.Load() {
+			if detailOpen && c.widgetDetailTrusted.Load() {
 				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:config", Payload: opts})
+			}
+		}
+		if createOpen {
+			if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() {
+				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:config", Payload: opts})
 			}
 		}
 	})

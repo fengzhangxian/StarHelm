@@ -83,6 +83,16 @@
     refreshTimer: null,
     ctxTaskId: '',
     ctxDeleteArmedId: '',
+    ctxMeta: null,
+    ctxClickX: 0,
+    ctxClickY: 0,
+    calJustDroppedTaskId: '',
+    calDragSuppressClickUntil: 0,
+    calDragging: false,
+    pendingRefreshAfterDrag: false,
+    pendingToggleIds: new Set(),
+    opacitySyncTimer: null,
+    lastDetailRenderKey: '',
     // Task Detail state (used in detail window & highlight in main window)
     selectedTaskId: '',
     detailTask: null,
@@ -465,6 +475,35 @@
     txtEl.textContent = '新建任务…';
   }
 
+  function setBoundedCache(obj, key, val, maxEntries = 60) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) delete obj[key];
+    obj[key] = val;
+    const keys = Object.keys(obj);
+    if (keys.length > maxEntries) {
+      for (let i = 0; i < keys.length - maxEntries; i++) delete obj[keys[i]];
+    }
+  }
+
+  async function patchTaskSafely(taskId, patch) {
+    const detail = await callBackend('getTaskDetail', { taskId });
+    const full = detail?.task;
+    if (!full || !full.id) {
+      throw new Error('无法读取完整任务数据，已取消保存以防丢失内容');
+    }
+    const req = {
+      taskId: full.id,
+      title: patch.title !== undefined ? patch.title : full.title,
+      description: patch.description !== undefined ? patch.description : (full.description || ''),
+      extraNotes: patch.extraNotes !== undefined ? patch.extraNotes : (full.extraNotes || ''),
+      startAt: patch.startAt !== undefined ? patch.startAt : (full.startAt || full.start || ''),
+      due: patch.due !== undefined ? patch.due : (full.due || ''),
+      priority: patch.priority !== undefined ? patch.priority : Number(full.priority || 0),
+      tags: patch.tags !== undefined ? patch.tags : full.tags,
+      lean: true,
+    };
+    return callBackend('editTask', req);
+  }
+
   function applyConfigUI() {
     const cfg = state.config || {};
     document.documentElement.dataset.mode = resolveEffectiveColorMode();
@@ -478,10 +517,12 @@
 
     const lockBtn = $('#wLockBtn');
     if (lockBtn) {
+      const lockedStr = cfg.locked ? '1' : '0';
       lockBtn.classList.toggle('is-active', Boolean(cfg.locked));
       lockBtn.title = cfg.locked ? '已锁定位置（点击解锁拖动）' : '未锁定（点击锁定位置与大小）';
       const svg = $('#wLockSvg');
-      if (svg) {
+      if (svg && svg.dataset.locked !== lockedStr) {
+        svg.dataset.locked = lockedStr;
         svg.innerHTML = cfg.locked
           ? '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
           : '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>';
@@ -651,7 +692,7 @@
     }
     if (IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW) return;
     renderStatusBar();
-    renderViewMenu();
+    if (!$('#wViewMenu')?.hidden) renderViewMenu();
     syncQuickTriggerLabel();
     const wMode = normalizeMode(state.config.mode);
     if (wMode === 'calendar') renderCalendar();
@@ -932,6 +973,7 @@
       const barsHtml = placed.map(seg => {
         const t = seg.task;
         const done = isDoneTask(t);
+        const justDropped = state.calJustDroppedTaskId && state.calJustDroppedTaskId === t.id;
         const cls = [
           'w-cal-bar',
           prioClass(t.priority),
@@ -939,13 +981,19 @@
           seg.startsBefore ? 'cont-left' : '',
           seg.endsAfter ? 'cont-right' : '',
           done ? 'is-done' : '',
+          justDropped ? 'is-just-dropped' : '',
         ].filter(Boolean).join(' ');
-        const tip = seg.span.isMultiDay ? `${t.title}（${seg.span.startYmd} ~ ${seg.span.endYmd}）` : t.title;
-        return `<button type="button" class="${cls}" style="grid-column:${seg.cStart + 1} / span ${seg.colSpan};grid-row:${seg.laneIdx + 1}" data-cal-task-id="${esc(t.id)}" data-cal-bar-ymd="${wk.ymds[seg.cStart]}" title="${esc(tip)}">${seg.startsBefore ? '<span class="w-cal-bar-cont">‹</span>' : ''}<span class="w-cal-bar-txt">${esc(t.title)}</span>${seg.endsAfter ? '<span class="w-cal-bar-cont">›</span>' : ''}</button>`;
+        const tip = seg.span.isMultiDay
+          ? `${t.title}（${seg.span.startYmd} ~ ${seg.span.endYmd}，拖动可平移日期，拖左右边可调跨度）`
+          : `${t.title}（拖动可换日期，拖左右边可拉成跨多天）`;
+        const leftHandle = !seg.startsBefore ? '<span class="w-cal-bar-handle is-left" data-cal-resize="start" title="拖动调整开始日期"></span>' : '';
+        const rightHandle = !seg.endsAfter ? '<span class="w-cal-bar-handle is-right" data-cal-resize="end" title="拖动调整结束日期"></span>' : '';
+        return `<button type="button" class="${cls}" style="grid-column:${seg.cStart + 1} / span ${seg.colSpan};grid-row:${seg.laneIdx + 1}" data-cal-task-id="${esc(t.id)}" data-cal-bar-ymd="${wk.ymds[seg.cStart]}" data-cal-start="${seg.span.startYmd}" data-cal-end="${seg.span.endYmd}" data-cal-multi="${seg.span.isMultiDay ? '1' : '0'}" title="${esc(tip)}">${leftHandle}${seg.startsBefore ? '<span class="w-cal-bar-cont">‹</span>' : ''}<span class="w-cal-bar-txt">${esc(t.title)}</span>${seg.endsAfter ? '<span class="w-cal-bar-cont">›</span>' : ''}${rightHandle}</button>`;
       }).join('');
 
       const usedLanes = placed.reduce((acc, s) => Math.max(acc, s.laneIdx + 1), 0);
-      const minH = Math.max(state.calCollapsedWeek ? 86 : 70, 28 + usedLanes * 19 + 9);
+      const laneH = Math.round(18 * (document.documentElement.dataset.fs === 'xl' ? 1.2 : (document.documentElement.dataset.fs === 'lg' ? 1.1 : 1))) + 2;
+      const minH = Math.max(state.calCollapsedWeek ? 86 : 70, 29 + usedLanes * laneH + 9);
       return `
         <div class="w-cal-week" style="min-height:${minH}px">
           <div class="w-cal-week-bg">${cellsHtml}</div>
@@ -1018,6 +1066,11 @@
   }
 
   function openDatePickerPopover(anchorEl, target, currentDue, ctxTaskId = '') {
+    // Capture anchor coordinates BEFORE closePopovers() hides #wCtxMenu!
+    const rawRect = anchorEl?.getBoundingClientRect?.();
+    const rect = (rawRect && (rawRect.width > 0 || rawRect.height > 0))
+      ? { left: rawRect.left, top: rawRect.top, bottom: rawRect.bottom, right: rawRect.right }
+      : { left: Math.max(24, state.ctxClickX || 40), top: Math.max(48, state.ctxClickY || 100), bottom: Math.max(64, (state.ctxClickY || 100) + 16), right: Math.max(60, (state.ctxClickX || 40) + 40) };
     closePopovers();
     state.dpTarget = target;
     state.dpCtxTaskId = ctxTaskId;
@@ -1031,7 +1084,6 @@
 
     const pop = $('#wDatePopover');
     pop.hidden = false;
-    const rect = anchorEl?.getBoundingClientRect?.() || { left: 40, bottom: 140, top: 100 };
     const pw = 266;
     const ph = pop.offsetHeight || 310;
     let left = Math.min(Math.max(10, rect.left), Math.max(10, window.innerWidth - pw - 10));
@@ -1112,20 +1164,21 @@
         showToast('修改开始日期失败：' + (err?.message || err));
       }
     } else if (target === 'ctx' && ctxId) {
-      const task = state.tasks.find(t => t.id === ctxId);
-      if (!task) return;
       try {
-        const detail = await callBackend('getTaskDetail', { taskId: ctxId }).catch(() => null);
-        const full = detail?.task || task;
-        await callBackend('editTask', {
-          taskId: ctxId, title: full.title, description: full.description || '',
-          startAt: full.startAt || full.start || '',
-          due: val, priority: Number(full.priority || 0), tags: full.tags, lean: true,
-        });
+        await patchTaskSafely(ctxId, { due: val });
         showToast(val ? `已调整截止时间至 ${val}` : '已清除截止时间');
         await refreshState(false);
       } catch (err) {
         showToast('修改日期失败：' + (err?.message || err));
+      }
+    } else if (target === 'ctx-start' && ctxId) {
+      try {
+        const cleanStart = String(val || '').slice(0, 10);
+        await patchTaskSafely(ctxId, { startAt: cleanStart });
+        showToast(cleanStart ? `已设置开始日期为 ${cleanStart}` : '已恢复为单天任务');
+        await refreshState(false);
+      } catch (err) {
+        showToast('修改开始日期失败：' + (err?.message || err));
       }
     }
   }
@@ -1152,12 +1205,12 @@
             name: String(res?.name || ''),
             error: res?.dataUrl ? '' : '图片加载失败',
           };
-          state.inlineImgCache[key] = entry;
+          setBoundedCache(state.inlineImgCache, key, entry);
           document.querySelectorAll(`[data-inline-img-url="${CSS.escape(url)}"]`).forEach(el => applyInlineImgCardState(el, entry));
         })
         .catch(() => {
           const entry = { dataUrl: '', localPath: '', error: '无法预览，点击尝试系统打开' };
-          state.inlineImgCache[key] = entry;
+          setBoundedCache(state.inlineImgCache, key, entry);
           document.querySelectorAll(`[data-inline-img-url="${CSS.escape(url)}"]`).forEach(el => applyInlineImgCardState(el, entry));
         })
         .finally(() => {
@@ -1410,9 +1463,12 @@
     const isSwitch = state.selectedTaskId === taskId;
     state.selectedTaskId = taskId;
     state.detailSide = side === 'left' ? 'left' : 'right';
-    state.detailEditingDesc = false;
-    state.detailEditPreview = false;
-    state.detailLoading = true;
+    const isSilentReload = !animate && isSwitch && state.detailTask?.id === taskId;
+    if (!isSilentReload) {
+      state.detailEditingDesc = false;
+      state.detailEditPreview = false;
+      state.detailLoading = true;
+    }
     const pane = $('#wDetailPane');
 
     if (animate && !isSwitch && pane) {
@@ -1423,7 +1479,7 @@
       });
     }
 
-    renderDetailPane();
+    if (!isSilentReload) renderDetailPane();
     try {
       const res = await callBackend('getTaskDetail', { taskId });
       if (state.selectedTaskId !== taskId) return;
@@ -1453,7 +1509,7 @@
           callBackend('readAttachmentPreview', { taskId, attachmentId: att.id })
             .then(pr => {
               if (pr?.dataUrl) {
-                state.attPreviewCache[key] = pr.dataUrl;
+                setBoundedCache(state.attPreviewCache, key, pr.dataUrl, 10);
                 if (state.selectedTaskId === taskId) renderDetailPane();
               }
             })
@@ -1472,15 +1528,15 @@
         state.sourceMediaPending.add(key);
         callBackend('previewSourceMedia', { taskId, mediaId: sm.id, thumb: true })
           .then(res => {
-            state.sourceMediaCache[key] = {
+            setBoundedCache(state.sourceMediaCache, key, {
               dataUrl: safeImgSrc(res?.dataUrl || ''),
               localPath: String(res?.localPath || sm.localPath || ''),
               error: res?.dataUrl ? '' : '预览不可用',
-            };
+            });
             if (state.selectedTaskId === taskId) renderDetailPane();
           })
           .catch(() => {
-            state.sourceMediaCache[key] = { dataUrl: '', localPath: sm.localPath || '', error: '点击系统打开' };
+            setBoundedCache(state.sourceMediaCache, key, { dataUrl: '', localPath: sm.localPath || '', error: '点击系统打开' });
           })
           .finally(() => state.sourceMediaPending.delete(key));
       }
@@ -1697,6 +1753,17 @@
 
     // Hydrate embedded DingTalk / Markdown images cleanly!
     hydrateInlineImages($('#wDetailBody'), t.id);
+
+    const renderKey = `${t.id}:${state.detailEditingDesc ? 1 : 0}:${state.detailEditPreview ? 1 : 0}`;
+    if (renderKey !== state.lastDetailRenderKey) {
+      state.lastDetailRenderKey = renderKey;
+      const bodyEl = $('#wDetailBody');
+      if (bodyEl) {
+        bodyEl.classList.remove('is-switching');
+        void bodyEl.offsetWidth;
+        bodyEl.classList.add('is-switching');
+      }
+    }
   }
 
   function applyLbTransform() {
@@ -1874,15 +1941,25 @@
     showLightboxAt(index);
   }
 
-  function closeLightbox() {
+  function clearLightboxMediaState() {
     state.lbMeta = null;
-    if (IS_LIGHTBOX_WINDOW) {
-      $('#wLbImg').src = '';
-      callBackend('closeDesktopWidgetLightbox').catch(() => {});
-      return;
+    state.lbImages = [];
+    state.lbIndex = 0;
+    const img = $('#wLbImg');
+    if (img) {
+      delete img.dataset.hdToken;
+      img.onload = null;
+      img.removeAttribute('src');
     }
+    if ($('#wLbHdLoading')) $('#wLbHdLoading').hidden = true;
     $('#wLightbox').hidden = true;
-    $('#wLbImg').src = '';
+  }
+
+  function closeLightbox() {
+    clearLightboxMediaState();
+    if (IS_LIGHTBOX_WINDOW) {
+      callBackend('closeDesktopWidgetLightbox').catch(() => {});
+    }
   }
 
   async function saveDetailEdit(patch) {
@@ -1892,6 +1969,7 @@
       taskId: t.id,
       title: patch.title !== undefined ? patch.title : t.title,
       description: patch.description !== undefined ? patch.description : (t.description || ''),
+      extraNotes: patch.extraNotes !== undefined ? patch.extraNotes : (t.extraNotes || ''),
       startAt: patch.startAt !== undefined ? patch.startAt : (t.startAt || t.start || ''),
       due: patch.due !== undefined ? patch.due : (t.due || ''),
       priority: patch.priority !== undefined ? patch.priority : Number(t.priority || 0),
@@ -1961,6 +2039,15 @@
   }
 
   async function refreshState(spin = false) {
+    if (IS_DETAIL_WINDOW && !spin && state.lastSyncAt) {
+      const ttlMs = state.defaultStationId ? 30000 : 10000;
+      if (Date.now() - state.lastSyncAt.getTime() < ttlMs) {
+        if (state.selectedTaskId && !state.detailEditingDesc) {
+          await loadDetailTask(state.selectedTaskId, state.detailSide, false);
+        }
+        return;
+      }
+    }
     const syncBtn = $('#wSyncBtn');
     if (spin && syncBtn) syncBtn.classList.add('is-spinning');
     try {
@@ -1980,7 +2067,7 @@
         }
         if (res.colorMode) state.colorMode = res.colorMode;
         if (typeof res.didaEnabled === 'boolean') state.didaEnabled = res.didaEnabled;
-        if (Array.isArray(res.tasks)) state.tasks = res.tasks;
+        if (!IS_DETAIL_WINDOW && Array.isArray(res.tasks)) state.tasks = res.tasks;
         state.defaultStationId = String(res.defaultStationId || '');
         state.lastSyncAt = new Date();
       }
@@ -1990,7 +2077,11 @@
           await loadDetailTask(state.selectedTaskId, state.detailSide, false);
         }
       } else if (!IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) {
-        renderMainContent();
+        if (state.calDragging) {
+          state.pendingRefreshAfterDrag = true;
+        } else {
+          renderMainContent();
+        }
       }
     } catch (err) {
       if (spin) showToast('刷新失败：' + (err?.message || err));
@@ -2012,6 +2103,7 @@
     $('#wDatePopover').hidden = true;
     state.ctxTaskId = '';
     state.ctxDeleteArmedId = '';
+    state.ctxMeta = null;
     state.dpTarget = null;
     $('#wViewBtn')?.setAttribute('aria-expanded', 'false');
     $('#wCalMonthBtn')?.setAttribute('aria-expanded', 'false');
@@ -2122,6 +2214,26 @@
     renderCreateAttachments();
   }
 
+  function resetCreateForm() {
+    if ($('#wQuickTitle')) $('#wQuickTitle').value = '';
+    if ($('#wQuickDesc')) $('#wQuickDesc').value = '';
+    if ($('#wQuickStatus')) {
+      $('#wQuickStatus').hidden = true;
+      $('#wQuickStatus').textContent = '';
+    }
+    state.quickCustomDue = '';
+    state.quickDuePreset = 'today';
+    state.quickStartPreset = '';
+    state.quickCustomStart = '';
+    state.quickPriority = 0;
+    state.stagedAttachments = [];
+    renderCreateAttachments();
+    syncQuickDueUI();
+    syncQuickStartUI();
+    syncQuickPrioUI();
+    renderCreateMdMode();
+  }
+
   function openCreateModal(presetDateYMD = '', presetStartYMD = '') {
     closePopovers();
     if (!IS_CREATE_WINDOW) {
@@ -2132,6 +2244,7 @@
         colorMode: resolveEffectiveColorMode(),
         fontSize: normalizeFontSize(state.config.fontSize),
         themeMode: normalizeThemeMode(state.config.themeMode),
+        opacity: Math.max(55, Math.min(100, Number(state.config.opacity) || 90)),
       }).catch(() => {
         // Fallback: open inline modal if native create window unavailable
         state.createOpen = true;
@@ -2153,22 +2266,7 @@
 
   async function closeCreateModal(clearDraft = false) {
     $('#wDatePopover').hidden = true;
-    if (clearDraft) {
-      $('#wQuickTitle').value = '';
-      $('#wQuickDesc').value = '';
-      $('#wQuickStatus').hidden = true;
-      $('#wQuickStatus').textContent = '';
-      state.quickCustomDue = '';
-      state.quickDuePreset = 'today';
-      state.quickStartPreset = '';
-      state.quickCustomStart = '';
-      state.quickPriority = 0;
-      state.stagedAttachments = [];
-      renderCreateAttachments();
-      syncQuickDueUI();
-      syncQuickStartUI();
-      syncQuickPrioUI();
-    }
+    if (clearDraft) resetCreateForm();
     if (IS_CREATE_WINDOW) {
       state.createOpen = false;
       await callBackend('closeDesktopWidgetCreate').catch(() => {});
@@ -2449,17 +2547,199 @@
     }
   }
 
-  function openTaskContextMenu(task, clientX, clientY) {
+  // ── StarHelm-Matched Confetti & Emerald Completion Celebration ──
+  let _activeWidgetConfettiCleanup = null;
+  function spawnWidgetConfetti(cx, cy) {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return;
+    if (typeof _activeWidgetConfettiCleanup === 'function') {
+      try { _activeWidgetConfettiCleanup(); } catch {}
+      _activeWidgetConfettiCleanup = null;
+    }
+    const vw = window.innerWidth || 440;
+    const vh = window.innerHeight || 660;
+    const ox = Number.isFinite(cx) ? cx : vw * 0.5;
+    const oy = Number.isFinite(cy) ? cy : vh * 0.45;
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const canvas = document.createElement('canvas');
+    canvas.className = 'w-confetti-canvas';
+    canvas.setAttribute('aria-hidden', 'true');
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+    canvas.style.width = `${vw}px`;
+    canvas.style.height = `${vh}px`;
+    document.body.appendChild(canvas);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) { canvas.remove(); return; }
+    ctx.scale(dpr, dpr);
+
+    const palette = ['#34d399', '#60a5fa', '#fbbf24', '#f472b6', '#a78bfa', '#f8fafc', '#2dd4bf'];
+    const parts = [];
+    const count = 56;
+    for (let i = 0; i < count; i++) {
+      const spread = (Math.PI * 1.45) * (Math.random() - 0.5) - Math.PI / 2;
+      const speed = 220 + Math.random() * 380;
+      const kind = i % 5 === 0 ? 'star' : (i % 3 === 0 ? 'dot' : 'ribbon');
+      parts.push({
+        x: ox + (Math.random() - 0.5) * 32,
+        y: oy + (Math.random() - 0.5) * 14,
+        vx: Math.cos(spread) * speed,
+        vy: Math.sin(spread) * speed - (50 + Math.random() * 120),
+        size: kind === 'dot' ? (2.8 + Math.random() * 2.2) : (5 + Math.random() * 4),
+        ratio: 0.45 + Math.random() * 0.4,
+        color: palette[i % palette.length],
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 11,
+        tilt: Math.random() * Math.PI * 2,
+        vtilt: 5 + Math.random() * 7,
+        drag: 0.98 + Math.random() * 0.01,
+        grav: 620 + Math.random() * 240,
+        life: 0,
+        maxLife: 0.95 + Math.random() * 0.45,
+        kind,
+      });
+    }
+
+    let lastTs = performance.now();
+    let rafId = 0;
+    let guardTimer = 0;
+    const onHiddenAbort = () => cleanup();
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (guardTimer) clearTimeout(guardTimer);
+      rafId = 0;
+      guardTimer = 0;
+      window.removeEventListener('blur', onHiddenAbort);
+      document.removeEventListener('visibilitychange', onHiddenAbort);
+      canvas.width = 0;
+      canvas.height = 0;
+      if (canvas.isConnected) canvas.remove();
+      if (_activeWidgetConfettiCleanup === cleanup) _activeWidgetConfettiCleanup = null;
+    };
+    _activeWidgetConfettiCleanup = cleanup;
+    window.addEventListener('blur', onHiddenAbort, { once: true });
+    document.addEventListener('visibilitychange', onHiddenAbort, { once: true });
+
+    const step = now => {
+      if (document.hidden) { cleanup(); return; }
+      const dt = Math.min(0.04, Math.max(0.008, (now - lastTs) / 1000));
+      lastTs = now;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, vw, vh);
+      let alive = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        p.life += dt;
+        if (p.life >= p.maxLife) continue;
+        alive++;
+        const dragStep = Math.pow(p.drag, dt * 60);
+        p.vx *= dragStep;
+        p.vy = p.vy * dragStep + p.grav * dt;
+        p.x += p.vx * dt + Math.sin(p.tilt) * 24 * dt;
+        p.y += p.vy * dt;
+        p.rot += p.vrot * dt;
+        p.tilt += p.vtilt * dt;
+
+        const prog = p.life / p.maxLife;
+        const alpha = prog < 0.12 ? (prog / 0.12) : Math.max(0, 1 - Math.pow((prog - 0.55) / 0.45, 2));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.globalAlpha = Math.min(1, alpha);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        if (p.kind === 'dot') {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 0.55, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.kind === 'star') {
+          const r = p.size * 0.65;
+          ctx.beginPath();
+          ctx.moveTo(0, -r);
+          ctx.quadraticCurveTo(0, 0, r, 0);
+          ctx.quadraticCurveTo(0, 0, 0, r);
+          ctx.quadraticCurveTo(0, 0, -r, 0);
+          ctx.quadraticCurveTo(0, 0, 0, -r);
+          ctx.fill();
+        } else {
+          const w = p.size;
+          const h = Math.max(2, p.size * p.ratio * Math.abs(Math.cos(p.tilt)));
+          ctx.fillRect(-w / 2, -h / 2, w, h);
+        }
+      }
+      ctx.globalAlpha = 1;
+      if (alive > 0 && canvas.isConnected) rafId = requestAnimationFrame(step);
+      else cleanup();
+    };
+    rafId = requestAnimationFrame(step);
+    guardTimer = setTimeout(cleanup, 1700);
+  }
+
+  let _activeWidgetRippleCleanup = null;
+  function triggerWidgetCompletionRipple(cx, cy) {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return;
+    if (typeof _activeWidgetRippleCleanup === 'function') {
+      try { _activeWidgetRippleCleanup(); } catch {}
+      _activeWidgetRippleCleanup = null;
+    }
+    const x = Number.isFinite(cx) ? cx : (window.innerWidth || 440) * 0.5;
+    const y = Number.isFinite(cy) ? cy : (window.innerHeight || 660) * 0.45;
+    const layer = document.createElement('div');
+    layer.className = 'w-done-ripple-layer';
+    layer.setAttribute('aria-hidden', 'true');
+    layer.innerHTML = `
+      <span class="w-done-ripple-flash" style="left:${x}px;top:${y}px"></span>
+      <span class="w-done-ripple-ring r1" style="left:${x}px;top:${y}px;--ripple-scale:3.6"></span>
+      <span class="w-done-ripple-ring r2" style="left:${x}px;top:${y}px;--ripple-scale:4.4"></span>
+    `;
+    document.body.appendChild(layer);
+    const tmr = setTimeout(cleanupRipple, 820);
+    function cleanupRipple() {
+      clearTimeout(tmr);
+      if (layer.isConnected) layer.remove();
+      if (_activeWidgetRippleCleanup === cleanupRipple) _activeWidgetRippleCleanup = null;
+    }
+    _activeWidgetRippleCleanup = cleanupRipple;
+  }
+
+  function playWidgetCompletionCelebration(originX, originY, cbEl) {
+    if (cbEl) {
+      const r = cbEl.getBoundingClientRect();
+      if (!Number.isFinite(originX)) originX = r.left + r.width / 2;
+      if (!Number.isFinite(originY)) originY = r.top + r.height / 2;
+      cbEl.classList.add('is-popping');
+      cbEl.innerHTML = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>';
+      cbEl.closest('.w-row')?.classList.add('is-completing');
+    }
+    triggerWidgetCompletionRipple(originX, originY);
+    spawnWidgetConfetti(originX, originY);
+  }
+
+  function showContextMenuAt(html, clientX, clientY, meta = {}) {
     closePopovers();
-    state.ctxTaskId = task.id;
+    state.ctxMeta = meta;
+    state.ctxTaskId = meta.taskId || '';
     state.ctxDeleteArmedId = '';
+    state.ctxClickX = clientX;
+    state.ctxClickY = clientY;
     const menu = $('#wCtxMenu');
+    menu.innerHTML = html;
+    menu.hidden = false;
+    const mw = Math.max(204, menu.offsetWidth || 204);
+    const mh = menu.offsetHeight || 260;
+    const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - mw - 8));
+    const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - mh - 8));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+  }
+
+  function openTaskContextMenu(task, clientX, clientY) {
     const isDone = isDoneTask(task);
     const isShelved = task.st === 'shelved';
+    const span = getTaskDateSpan(task);
     const todayYMD = formatDateYMD(new Date());
     const tomYMD = formatDateYMD(addDays(new Date(), 1));
     const nextWeekYMD = formatDateYMD(addDays(new Date(), 7));
-    menu.innerHTML = `
+    const html = `
+      <div class="w-ctx-hd" title="${esc(task.title)}">${esc(task.title)}</div>
       <div class="w-ctx-prio-row">
         <span class="w-menu-lbl" style="margin:0">优先级</span>
         <div class="w-ctx-prio-dots">
@@ -2467,11 +2747,15 @@
         </div>
       </div>
       <div class="w-menu-div"></div>
-      <button type="button" class="w-menu-item" data-ctx-due="${todayYMD}"><span>设为今天</span></button>
-      <button type="button" class="w-menu-item" data-ctx-due="${tomYMD}"><span>顺延到明天</span></button>
-      <button type="button" class="w-menu-item" data-ctx-due="${nextWeekYMD}"><span>顺延到下周</span></button>
-      <button type="button" class="w-menu-item" data-ctx-act="pick-date"><span>选择指定日期…</span></button>
-      <button type="button" class="w-menu-item" data-ctx-due=""><span>清除截止时间</span></button>
+      <div class="w-ctx-date-bar">
+        <button type="button" class="w-ctx-date-chip" data-ctx-due="${todayYMD}" title="设为今天">今天</button>
+        <button type="button" class="w-ctx-date-chip" data-ctx-due="${tomYMD}" title="顺延到明天">明天</button>
+        <button type="button" class="w-ctx-date-chip" data-ctx-due="${nextWeekYMD}" title="顺延到下周">下周</button>
+        <button type="button" class="w-ctx-date-chip" data-ctx-act="pick-date" title="指定截止日期">选日</button>
+        ${task.due ? '<button type="button" class="w-ctx-date-chip is-clear" data-ctx-due="" title="清除截止时间">×</button>' : ''}
+      </div>
+      <button type="button" class="w-menu-item" data-ctx-act="pick-start"><span>${span?.isMultiDay ? '调整跨天开始日…' : '设为跨多天（选开始日）…'}</span></button>
+      ${span?.isMultiDay ? '<button type="button" class="w-menu-item" data-ctx-start=""><span>恢复为单天任务</span></button>' : ''}
       <div class="w-menu-div"></div>
       <button type="button" class="w-menu-item" data-ctx-act="detail"><span>展开详情描述</span></button>
       <button type="button" class="w-menu-item" data-ctx-act="pin"><span>${task.pinned ? '取消置顶' : '置顶任务'}</span></button>
@@ -2485,16 +2769,170 @@
       <div class="w-menu-div"></div>
       <button type="button" class="w-menu-item is-danger" data-ctx-act="delete"><span>删除任务</span></button>
     `;
-    menu.hidden = false;
-    const mw = 204;
-    const mh = menu.offsetHeight || 360;
-    const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - mw - 8));
-    const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - mh - 8));
-    menu.style.left = `${x}px`;
-    menu.style.top = `${y}px`;
+    showContextMenuAt(html, clientX, clientY, { kind: 'task', taskId: task.id });
+  }
+
+  function openCalendarCellContextMenu(ymd, clientX, clientY) {
+    const d = parseYMD(ymd) || new Date();
+    const todayYMD = formatDateYMD(new Date());
+    const dateLbl = `${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAYS_CN[d.getDay()]}${ymd === todayYMD ? ' · 今天' : ''}`;
+    const html = `
+      <div class="w-ctx-hd">${esc(dateLbl)}</div>
+      <button type="button" class="w-menu-item" data-ctx-act="cal-new"><span>新建任务到 ${d.getMonth() + 1}月${d.getDate()}日</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="cal-select"><span>查看当日任务</span></button>
+      ${ymd !== todayYMD ? '<button type="button" class="w-menu-item" data-ctx-act="cal-today"><span>回到今天</span></button>' : ''}
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-act="cal-toggle-collapse"><span>${state.calCollapsedWeek ? '展开完整月历' : '收起为单周条'}</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="switch-mode" data-next-mode="list"><span>切换到清单视图</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="sync-now"><span>立即同步刷新</span></button>
+    `;
+    showContextMenuAt(html, clientX, clientY, { kind: 'cal-cell', ymd });
+  }
+
+  function openSurfaceContextMenu(clientX, clientY) {
+    const isCal = normalizeMode(state.config.mode) === 'calendar';
+    const html = `
+      <div class="w-ctx-hd">星舵桌面待办</div>
+      <button type="button" class="w-menu-item" data-ctx-act="new-task"><span>新建任务</span><span class="w-menu-kbd">Ctrl+N</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="toggle-search"><span>${state.searchOpen ? '关闭搜索' : '搜索任务'}</span><span class="w-menu-kbd">Ctrl+F</span></button>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-act="switch-mode" data-next-mode="${isCal ? 'list' : 'calendar'}"><span>${isCal ? '切换到清单视图' : '切换到日历视图'}</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="toggle-done-group"><span>${state.config.showCompleted ? '隐藏已完成分组' : '显示已完成分组'}</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="toggle-lock"><span>${state.config.locked ? '解锁窗口位置' : '锁定窗口位置'}</span></button>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-act="sync-now"><span>立即同步刷新</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="open-main-home"><span>打开星舵主界面</span></button>
+    `;
+    showContextMenuAt(html, clientX, clientY, { kind: 'surface' });
+  }
+
+  function openDetailContextMenu(e) {
+    const t = state.detailTask;
+    const selText = String(window.getSelection?.()?.toString() || '').trim();
+    const linkEl = e.target.closest('a.w-md-link, [data-open-url]');
+    const linkUrl = linkEl ? (linkEl.getAttribute('href') || linkEl.dataset.openUrl || '') : '';
+    const imgEl = e.target.closest('[data-inline-img-url], [data-lb-src]');
+    const isDone = t ? isDoneTask(t) : false;
+    const canDispatch = t && !isDone && t.st === 'inbox' && state.defaultStationId;
+    const extra = [];
+    if (selText) extra.push(`<button type="button" class="w-menu-item" data-ctx-act="copy-selection"><span>复制选中文本</span></button>`);
+    if (linkUrl) {
+      extra.push(`<button type="button" class="w-menu-item" data-ctx-act="open-link"><span>在浏览器打开链接</span></button>`);
+      extra.push(`<button type="button" class="w-menu-item" data-ctx-act="copy-link"><span>复制链接地址</span></button>`);
+    }
+    if (imgEl) extra.push(`<button type="button" class="w-menu-item" data-ctx-act="detail-view-img"><span>查看大图</span></button>`);
+    const html = `
+      <div class="w-ctx-hd">${esc(t ? t.title : '任务详情')}</div>
+      ${extra.length ? extra.join('') + '<div class="w-menu-div"></div>' : ''}
+      ${t ? `
+        <button type="button" class="w-menu-item" data-ctx-act="detail-edit"><span>${state.detailEditingDesc ? '退出描述编辑' : '编辑任务描述'}</span></button>
+        <button type="button" class="w-menu-item" data-ctx-act="detail-attach"><span>添加图片/文件附件…</span></button>
+        <div class="w-menu-div"></div>
+        <button type="button" class="w-menu-item" data-ctx-act="detail-toggle"><span>${isDone ? '恢复为未完成' : '标记已完成'}</span></button>
+        ${canDispatch ? '<button type="button" class="w-menu-item" data-ctx-act="detail-dispatch"><span>派给 AI 执行</span></button>' : ''}
+        <button type="button" class="w-menu-item" data-ctx-act="copy-title"><span>复制任务标题</span></button>
+        <button type="button" class="w-menu-item" data-ctx-act="copy-desc"><span>复制任务描述</span></button>
+        <button type="button" class="w-menu-item" data-ctx-act="open"><span>在星舵主界面打开</span></button>
+        <div class="w-menu-div"></div>
+        <button type="button" class="w-menu-item is-danger" data-ctx-act="delete"><span>删除任务</span></button>
+      ` : ''}
+      <button type="button" class="w-menu-item" data-ctx-act="detail-close"><span>关闭详情窗口</span><span class="w-menu-kbd">Esc</span></button>
+    `;
+    showContextMenuAt(html, e.clientX, e.clientY, { kind: 'detail', taskId: t?.id || '', selectedText: selText, linkUrl, imgEl });
+  }
+
+  function openCreateContextMenu(clientX, clientY) {
+    const html = `
+      <div class="w-ctx-hd">新建任务</div>
+      <button type="button" class="w-menu-item" data-ctx-act="create-ai"><span>AI 智能补全</span></button>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item ${state.createMdMode === 'edit' ? 'active' : ''}" data-ctx-act="create-md" data-md="edit"><span>纯编辑模式</span></button>
+      <button type="button" class="w-menu-item ${state.createMdMode === 'preview' ? 'active' : ''}" data-ctx-act="create-md" data-md="preview"><span>Markdown 预览</span></button>
+      <button type="button" class="w-menu-item ${state.createMdMode === 'split' ? 'active' : ''}" data-ctx-act="create-md" data-md="split"><span>左右分栏模式</span></button>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-act="create-attach"><span>添加图片/文件…</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="create-clear"><span>清空表单内容</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="create-close"><span>关闭窗口</span><span class="w-menu-kbd">Esc</span></button>
+    `;
+    showContextMenuAt(html, clientX, clientY, { kind: 'create' });
+  }
+
+  function openLightboxContextMenu(clientX, clientY) {
+    const html = `
+      <div class="w-ctx-hd">图片预览</div>
+      <button type="button" class="w-menu-item" data-ctx-act="lb-in"><span>放大</span><span class="w-menu-kbd">+</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="lb-out"><span>缩小</span><span class="w-menu-kbd">-</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="lb-fit"><span>适应窗口</span><span class="w-menu-kbd">0</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="lb-rot"><span>顺时针旋转 90°</span><span class="w-menu-kbd">R</span></button>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-act="lb-close"><span>关闭预览</span><span class="w-menu-kbd">Esc</span></button>
+    `;
+    showContextMenuAt(html, clientX, clientY, { kind: 'lightbox' });
+  }
+
+  function diffDaysYMD(aYmd, bYmd) {
+    const da = parseYMD(aYmd);
+    const db = parseYMD(bYmd);
+    if (!da || !db) return 0;
+    const ua = Date.UTC(da.getFullYear(), da.getMonth(), da.getDate());
+    const ub = Date.UTC(db.getFullYear(), db.getMonth(), db.getDate());
+    return Math.round((ub - ua) / 86400000);
+  }
+
+  function preserveDueTime(origDue, newYmd) {
+    const info = parseDueInfo(origDue);
+    if (info && info.hasTime) {
+      return `${newYmd} ${pad2(info.date.getHours())}:${pad2(info.date.getMinutes())}`;
+    }
+    return newYmd;
+  }
+
+  function formatShortMD(ymd) {
+    const d = parseYMD(ymd);
+    return d ? `${d.getMonth() + 1}月${d.getDate()}日` : ymd;
+  }
+
+  async function commitCalendarTaskDates(taskId, origStartYmd, origEndYmd, nextStartYmd, nextEndYmd, modeLabel) {
+    const task = state.tasks.find(t => t.id === taskId);
+    if (!task || !nextEndYmd) return;
+    if (nextStartYmd === origStartYmd && nextEndYmd === origEndYmd) return;
+
+    const cleanStart = (nextStartYmd && nextStartYmd < nextEndYmd) ? nextStartYmd : '';
+    const nextDue = preserveDueTime(task.due, nextEndYmd);
+    const prevStart = task.start;
+    const prevStartAt = task.startAt;
+    const prevDue = task.due || '';
+
+    // Optimistic update on BOTH `start` and `startAt` (getTaskDateSpan reads `t.start || t.startAt`!)
+    task.start = cleanStart;
+    task.startAt = cleanStart;
+    task.due = nextDue;
+    state.calSelectedYMD = nextEndYmd;
+    state.calJustDroppedTaskId = task.id;
+    renderMainContent();
+    setTimeout(() => {
+      if (state.calJustDroppedTaskId === task.id) state.calJustDroppedTaskId = '';
+    }, 520);
+
+    try {
+      await patchTaskSafely(task.id, { startAt: cleanStart, due: nextDue });
+      const daysCount = cleanStart ? (diffDaysYMD(cleanStart, nextEndYmd) + 1) : 1;
+      const rangeText = cleanStart
+        ? `${formatShortMD(cleanStart)} ~ ${formatShortMD(nextEndYmd)}（共 ${daysCount} 天）`
+        : formatShortMD(nextEndYmd);
+      showToast(`${modeLabel}：${rangeText}`);
+      await refreshState(false);
+    } catch (err) {
+      task.start = prevStart;
+      task.startAt = prevStartAt;
+      task.due = prevDue;
+      renderMainContent();
+      showToast('调整日期失败：' + (err?.message || err));
+    }
   }
 
   async function handleTaskContainerClick(e) {
+    if (Date.now() < state.calDragSuppressClickUntil) return;
     const secToggle = e.target.closest('[data-sec-toggle]');
     if (secToggle) {
       const k = secToggle.dataset.secToggle;
@@ -2519,6 +2957,8 @@
     if (cb) {
       e.stopPropagation();
       const taskId = cb.dataset.toggleId;
+      if (state.pendingToggleIds.has(taskId)) return;
+      state.pendingToggleIds.add(taskId);
       const isDone = cb.dataset.done === '1';
       const task = state.tasks.find(t => t.id === taskId);
       try {
@@ -2526,12 +2966,19 @@
           await callBackend('reopenTask', { taskId });
           showToast(`已恢复：「${task?.title || '待办'}」`);
         } else {
-          await callBackend('closeTask', { taskId, syncRemote: true });
+          playWidgetCompletionCelebration(undefined, undefined, cb);
+          await Promise.all([
+            callBackend('closeTask', { taskId, syncRemote: true }),
+            new Promise(r => setTimeout(r, 170)),
+          ]);
           showToast(`已完成：「${task?.title || '待办'}」`, taskId);
         }
         await refreshState(false);
       } catch (err) {
+        renderMainContent();
         showToast('操作失败：' + (err?.message || err));
+      } finally {
+        state.pendingToggleIds.delete(taskId);
       }
       return;
     }
@@ -2560,14 +3007,6 @@
 
     const row = e.target.closest('.w-row[data-task-id]');
     if (row) openTaskInCompanion(row.dataset.taskId);
-  }
-
-  function handleTaskContainerContextMenu(e) {
-    const row = e.target.closest('.w-row[data-task-id]');
-    if (!row) return;
-    e.preventDefault();
-    const task = state.tasks.find(t => t.id === row.dataset.taskId);
-    if (task) openTaskContextMenu(task, e.clientX, e.clientY);
   }
 
   // Global Interactive Handlers (Links -> Browser, Files -> Default App, Images -> Lightbox, Code -> Copy)
@@ -3070,16 +3509,21 @@
         return;
       }
       if (e.target.closest('#wDetailToggleDone')) {
+        if (state.pendingToggleIds.has(t.id)) return;
+        state.pendingToggleIds.add(t.id);
+        const btnRect = e.target.closest('#wDetailToggleDone').getBoundingClientRect();
         try {
           if (isDoneTask(t)) {
             await callBackend('reopenTask', { taskId: t.id });
             showToast(`已恢复：「${t.title}」`);
           } else {
+            playWidgetCompletionCelebration(btnRect.left + btnRect.width * 0.5, btnRect.top + btnRect.height * 0.5);
             await callBackend('closeTask', { taskId: t.id, syncRemote: true });
             showToast(`已完成：「${t.title}」`, t.id);
           }
           await loadDetailTask(t.id, state.detailSide, false);
         } catch (err) { showToast('操作失败：' + (err?.message || err)); }
+        finally { state.pendingToggleIds.delete(t.id); }
       }
     });
   } else {
@@ -3176,6 +3620,12 @@
       if (state.calMonth < 0) { state.calMonth = 11; state.calYear -= 1; }
       if (state.calMonth > 11) { state.calMonth = 0; state.calYear += 1; }
       renderMainContent();
+      const grid = $('#wCalGrid');
+      if (grid) {
+        grid.classList.remove('is-slide-left', 'is-slide-right', 'is-collapse-anim');
+        void grid.offsetWidth;
+        grid.classList.add(delta > 0 ? 'is-slide-left' : 'is-slide-right');
+      }
     }
 
     $('#wCalPrevBtn').addEventListener('click', () => stepCalendarMonth(-1));
@@ -3189,6 +3639,7 @@
     });
 
     const handleCalWheel = e => {
+      if (state.calDragging) { e.preventDefault(); return; }
       if (Math.abs(e.deltaY) < 4) return;
       e.preventDefault();
       const nowMs = Date.now();
@@ -3200,6 +3651,7 @@
     $('#wCalWeekdays').addEventListener('wheel', handleCalWheel, { passive: false });
 
     $('#wCalGrid').addEventListener('click', e => {
+      if (Date.now() < state.calDragSuppressClickUntil) return;
       const pill = e.target.closest('[data-cal-task-id]');
       if (pill) {
         e.stopPropagation();
@@ -3222,9 +3674,254 @@
       renderMainContent();
     });
 
+    // Zero-Reflow 120fps Interactive Calendar Drag-to-Move & Left/Right Edge Resize Engine
+    (function initCalendarDragEngine() {
+      let drag = null;
+      let moveRaf = 0;
+      let pendingX = 0;
+      let pendingY = 0;
+
+      function hitTestCellYmd(cells, x, y) {
+        for (let i = 0; i < cells.length; i++) {
+          const c = cells[i];
+          if (x >= c.left && x <= c.right && y >= c.top && y <= c.bottom) return c.ymd;
+        }
+        return '';
+      }
+
+      function clearHighlightedCells(cur) {
+        if (!cur || !cur.highlightedCells.length) return;
+        for (let i = 0; i < cur.highlightedCells.length; i++) {
+          cur.highlightedCells[i].classList.remove('is-drop-range', 'is-drop-start', 'is-drop-end');
+        }
+        cur.highlightedCells.length = 0;
+      }
+
+      function applyDragFrame(clientX, clientY) {
+        if (!drag || !drag.active) return;
+        const hoverYmd = hitTestCellYmd(drag.cells, clientX, clientY);
+        if (hoverYmd !== drag.lastHoverYmd) {
+          drag.lastHoverYmd = hoverYmd;
+          clearHighlightedCells(drag);
+          if (hoverYmd) {
+            drag.overGrid = true;
+            let nextStart = drag.origStart;
+            let nextEnd = drag.origEnd;
+            if (drag.mode === 'move') {
+              const delta = diffDaysYMD(drag.anchorYmd, hoverYmd);
+              nextStart = formatDateYMD(addDays(drag.origStartDate, delta));
+              nextEnd = formatDateYMD(addDays(drag.origEndDate, delta));
+            } else if (drag.mode === 'resize-start') {
+              nextStart = hoverYmd <= drag.origEnd ? hoverYmd : drag.origEnd;
+              nextEnd = drag.origEnd;
+            } else if (drag.mode === 'resize-end') {
+              nextStart = drag.origStart;
+              nextEnd = hoverYmd >= drag.origStart ? hoverYmd : drag.origStart;
+            }
+            drag.previewStart = nextStart;
+            drag.previewEnd = nextEnd;
+
+            for (let i = 0; i < drag.cells.length; i++) {
+              const c = drag.cells[i];
+              if (c.ymd >= nextStart && c.ymd <= nextEnd) {
+                c.el.classList.add('is-drop-range');
+                if (c.ymd === nextStart) c.el.classList.add('is-drop-start');
+                if (c.ymd === nextEnd) c.el.classList.add('is-drop-end');
+                drag.highlightedCells.push(c.el);
+              }
+            }
+            const days = diffDaysYMD(nextStart, nextEnd) + 1;
+            const rangeStr = days > 1
+              ? `${formatShortMD(nextStart)} ~ ${formatShortMD(nextEnd)} · 共 ${days} 天`
+              : formatShortMD(nextEnd);
+            drag.ghostTxt.textContent = rangeStr;
+          } else {
+            drag.overGrid = false;
+            drag.previewStart = '';
+            drag.previewEnd = '';
+            drag.ghostTxt.textContent = '拖到日历格松手以调整日期';
+          }
+          // Measure ghost size ONLY when text changes (crossing a day boundary — zero per-pixel reflow!)
+          drag.ghostW = drag.ghost.offsetWidth || 210;
+          drag.ghostH = drag.ghost.offsetHeight || 30;
+        }
+        const gx = (clientX + 14 + drag.ghostW > drag.vw - 10)
+          ? Math.max(8, clientX - drag.ghostW - 14)
+          : Math.max(8, clientX + 14);
+        const gy = (clientY + 14 + drag.ghostH > drag.vh - 10)
+          ? Math.max(8, clientY - drag.ghostH - 12)
+          : Math.max(8, clientY + 14);
+        drag.ghost.style.transform = `translate3d(${Math.round(gx)}px, ${Math.round(gy)}px, 0)`;
+      }
+
+      function finishDrag(commit, ev) {
+        if (!drag) {
+          if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
+          return;
+        }
+        // Flush final pointerup coordinates before cancelling rAF so fast <16ms flicks never drop stale/empty!
+        if (commit && drag.active && ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+          applyDragFrame(ev.clientX, ev.clientY);
+        } else if (commit && drag.active && moveRaf) {
+          applyDragFrame(pendingX, pendingY);
+        }
+        if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
+        const cur = drag;
+        drag = null;
+        state.calDragging = false;
+        document.body.classList.remove('is-cal-dragging', 'is-cal-dragging-move', 'is-cal-dragging-resize');
+        clearHighlightedCells(cur);
+        for (let i = 0; i < cur.originBars.length; i++) {
+          cur.originBars[i].classList.remove('is-dragging-origin');
+        }
+        if (cur.ghost && cur.ghost.isConnected) cur.ghost.remove();
+        const hadPendingRefresh = state.pendingRefreshAfterDrag;
+        state.pendingRefreshAfterDrag = false;
+        let committed = false;
+        if (cur.active) {
+          state.calDragSuppressClickUntil = Date.now() + 280;
+          if (commit && cur.overGrid && cur.previewStart && cur.previewEnd && (cur.previewStart !== cur.origStart || cur.previewEnd !== cur.origEnd)) {
+            committed = true;
+            const modeLabel = cur.mode === 'move' ? '已移动日期' : (cur.mode === 'resize-start' ? '已调整开始日期' : '已调整结束日期');
+            commitCalendarTaskDates(cur.taskId, cur.origStart, cur.origEnd, cur.previewStart, cur.previewEnd, modeLabel);
+          }
+        }
+        if (!committed && hadPendingRefresh) {
+          renderMainContent();
+        }
+      }
+
+      function snapshotCells() {
+        const nodes = $('#wCalGrid')?.querySelectorAll('.w-cal-cell[data-cal-ymd]') || [];
+        const out = [];
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const r = el.getBoundingClientRect();
+          out.push({ el, ymd: el.dataset.calYmd, left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+        }
+        return out;
+      }
+
+      function beginDragFromElement(e, task, mode, origStart, origEnd, anchorYmd) {
+        if (drag) finishDrag(false);
+        if (!task || !origStart || !origEnd) return;
+        const origStartDate = parseYMD(origStart);
+        const origEndDate = parseYMD(origEnd);
+        if (!origStartDate || !origEndDate) return;
+        drag = {
+          taskId: task.id,
+          mode,
+          origStart,
+          origEnd,
+          origStartDate,
+          origEndDate,
+          anchorYmd: anchorYmd || origStart,
+          previewStart: '',
+          previewEnd: '',
+          overGrid: false,
+          lastHoverYmd: '__init__',
+          startX: e.clientX,
+          startY: e.clientY,
+          active: false,
+          cells: [],
+          highlightedCells: [],
+          originBars: [],
+          ghost: null,
+          ghostTxt: null,
+          ghostW: 210,
+          ghostH: 30,
+          vw: window.innerWidth || 640,
+          vh: window.innerHeight || 720,
+        };
+      }
+
+      $('#wCalGrid').addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        const bar = e.target.closest('.w-cal-bar[data-cal-task-id]');
+        if (!bar) return;
+        const task = state.tasks.find(t => t.id === bar.dataset.calTaskId);
+        if (!task) return;
+        const resizeHandle = e.target.closest('[data-cal-resize]');
+        const mode = resizeHandle
+          ? (resizeHandle.dataset.calResize === 'start' ? 'resize-start' : 'resize-end')
+          : 'move';
+        const anchorYmd = bar.dataset.calBarYmd || bar.dataset.calStart;
+        beginDragFromElement(e, task, mode, bar.dataset.calStart, bar.dataset.calEnd, anchorYmd);
+      });
+
+      // Also allow dragging an agenda task row directly onto any calendar day cell to reschedule!
+      $('#wCalAgendaList').addEventListener('pointerdown', e => {
+        if (e.button !== 0 || e.target.closest('button, input')) return;
+        const row = e.target.closest('.w-row[data-task-id]');
+        if (!row) return;
+        const task = state.tasks.find(t => t.id === row.dataset.taskId);
+        if (!task) return;
+        const span = getTaskDateSpan(task);
+        const startY = span ? span.startYmd : state.calSelectedYMD;
+        const endY = span ? span.endYmd : state.calSelectedYMD;
+        beginDragFromElement(e, task, 'move', startY, endY, state.calSelectedYMD);
+      });
+
+      window.addEventListener('pointermove', e => {
+        if (!drag) return;
+        if (!drag.active) {
+          if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
+          drag.active = true;
+          state.calDragging = true;
+          closePopovers();
+          drag.cells = snapshotCells();
+          if (drag.mode === 'move') {
+            const exactAnchor = hitTestCellYmd(drag.cells, drag.startX, drag.startY);
+            if (exactAnchor) drag.anchorYmd = exactAnchor;
+          }
+          drag.vw = window.innerWidth || 640;
+          drag.vh = window.innerHeight || 720;
+          $('#wCalGrid')?.querySelectorAll('.w-cal-bar.is-hovered').forEach(el => el.classList.remove('is-hovered'));
+          drag.originBars = Array.from($('#wCalGrid')?.querySelectorAll(`.w-cal-bar[data-cal-task-id="${CSS.escape(drag.taskId)}"]`) || []);
+          for (let i = 0; i < drag.originBars.length; i++) drag.originBars[i].classList.add('is-dragging-origin');
+          document.body.classList.add('is-cal-dragging', drag.mode === 'move' ? 'is-cal-dragging-move' : 'is-cal-dragging-resize');
+
+          const ghost = document.createElement('div');
+          ghost.className = 'w-cal-drag-ghost';
+          const tagEl = document.createElement('span');
+          tagEl.className = 'w-cal-drag-ghost-tag';
+          tagEl.textContent = drag.mode === 'move' ? '移动' : (drag.mode === 'resize-start' ? '开始日' : '结束日');
+          const txtEl = document.createElement('span');
+          txtEl.textContent = '拖到日历格松手以调整日期';
+          ghost.appendChild(tagEl);
+          ghost.appendChild(txtEl);
+          document.body.appendChild(ghost);
+          drag.ghost = ghost;
+          drag.ghostTxt = txtEl;
+          drag.ghostW = ghost.offsetWidth || 210;
+          drag.ghostH = ghost.offsetHeight || 30;
+        }
+        e.preventDefault();
+        pendingX = e.clientX;
+        pendingY = e.clientY;
+        if (!moveRaf) {
+          moveRaf = requestAnimationFrame(() => {
+            moveRaf = 0;
+            applyDragFrame(pendingX, pendingY);
+          });
+        }
+      });
+
+      window.addEventListener('pointerup', e => finishDrag(true, e));
+      window.addEventListener('pointercancel', () => finishDrag(false));
+      window.addEventListener('blur', () => finishDrag(false));
+      window.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && drag) {
+          e.preventDefault();
+          finishDrag(false);
+        }
+      });
+    })();
+
     // Synchronized hover highlight across all week segments of a multi-day spanning task
     let lastHoverBarTaskId = '';
     $('#wCalGrid').addEventListener('mouseover', e => {
+      if (state.calDragging) return;
       const bar = e.target.closest('.w-cal-bar[data-cal-task-id]');
       const tid = bar?.dataset?.calTaskId || '';
       if (tid === lastHoverBarTaskId) return;
@@ -3254,6 +3951,12 @@
     $('#wCalCollapseBtn')?.addEventListener('click', () => {
       state.calCollapsedWeek = !state.calCollapsedWeek;
       renderCalendar();
+      const grid = $('#wCalGrid');
+      if (grid) {
+        grid.classList.remove('is-slide-left', 'is-slide-right', 'is-collapse-anim');
+        void grid.offsetWidth;
+        grid.classList.add('is-collapse-anim');
+      }
     });
 
     $('#wPinSeg').addEventListener('click', e => {
@@ -3299,10 +4002,17 @@
     $('#wOpacityRange').addEventListener('input', e => {
       const val = Math.max(55, Math.min(100, Number(e.target.value) || 90));
       state.config.opacity = val;
-      applyConfigUI();
+      document.documentElement.style.setProperty('--w-opacity', (val / 100).toFixed(2));
+      const opVal = $('#wOpacityVal');
+      if (opVal) opVal.textContent = `${val}%`;
+      clearTimeout(state.opacitySyncTimer);
+      state.opacitySyncTimer = setTimeout(() => {
+        callBackend('previewDesktopWidgetOpacity', { opacity: val }).catch(() => {});
+      }, 45);
     });
 
     $('#wOpacityRange').addEventListener('change', e => {
+      clearTimeout(state.opacitySyncTimer);
       const val = Math.max(55, Math.min(100, Number(e.target.value) || 90));
       updateConfig({ opacity: val }, true);
     });
@@ -3338,81 +4048,248 @@
     wireCreateModalEvents();
 
     $('#wList').addEventListener('click', handleTaskContainerClick);
-    $('#wList').addEventListener('contextmenu', handleTaskContainerContextMenu);
     $('#wCalAgendaList').addEventListener('click', handleTaskContainerClick);
-    $('#wCalAgendaList').addEventListener('contextmenu', handleTaskContainerContextMenu);
+  }
 
-    $('#wCtxMenu').addEventListener('click', async e => {
-      const tid = state.ctxTaskId;
-      const task = state.tasks.find(t => t.id === tid);
-      if (!task) { closePopovers(); return; }
+  // ── Universal Scenario-Aware Context Menu (Suppresses Native WebView2 Browser Menu Everywhere) ──
+  document.addEventListener('contextmenu', e => {
+    const editable = e.target.closest('input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), textarea, [contenteditable="true"]');
+    if (editable) return; // preserve native Copy/Cut/Paste inside text editors
+    e.preventDefault();
+    e.stopPropagation();
 
-      const prioBtn = e.target.closest('[data-ctx-prio]');
-      if (prioBtn) {
-        const nextPrio = Number(prioBtn.dataset.ctxPrio || 0);
-        closePopovers();
-        try {
-          const detail = await callBackend('getTaskDetail', { taskId: task.id }).catch(() => null);
-          const full = detail?.task || task;
-          await callBackend('editTask', {
-            taskId: task.id, title: full.title, description: full.description || '',
-            startAt: full.startAt || full.start || '',
-            due: full.due || '', priority: nextPrio, tags: full.tags, lean: true,
-          });
-          await refreshState(false);
-        } catch (err) { showToast('修改优先级失败：' + (err?.message || err)); }
-        return;
-      }
+    // Right-clicking inside an already-open popover/menu shouldn't hijack or replace it
+    if (e.target.closest('.w-popover')) return;
 
-      const dueBtn = e.target.closest('[data-ctx-due]');
-      if (dueBtn) {
-        const nextDue = dueBtn.dataset.ctxDue;
-        closePopovers();
-        try {
-          const detail = await callBackend('getTaskDetail', { taskId: task.id }).catch(() => null);
-          const full = detail?.task || task;
-          await callBackend('editTask', {
-            taskId: task.id, title: full.title, description: full.description || '',
-            startAt: full.startAt || full.start || '',
-            due: nextDue, priority: Number(full.priority || 0), tags: full.tags, lean: true,
-          });
-          showToast(nextDue ? `已调整截止时间至 ${nextDue}` : '已清除截止时间');
-          await refreshState(false);
-        } catch (err) { showToast('修改日期失败：' + (err?.message || err)); }
-        return;
-      }
+    if (IS_LIGHTBOX_WINDOW || !$('#wLightbox').hidden) {
+      openLightboxContextMenu(e.clientX, e.clientY);
+      return;
+    }
+    if (IS_CREATE_WINDOW || state.createOpen) {
+      openCreateContextMenu(e.clientX, e.clientY);
+      return;
+    }
+    if (IS_DETAIL_WINDOW) {
+      openDetailContextMenu(e);
+      return;
+    }
 
-      const actBtn = e.target.closest('[data-ctx-act]');
-      if (!actBtn) return;
-      const act = actBtn.dataset.ctxAct;
+    // Main Widget Window: adapt precisely to what the user right-clicked!
+    const calBar = e.target.closest('.w-cal-bar[data-cal-task-id]');
+    if (calBar) {
+      const task = state.tasks.find(t => t.id === calBar.dataset.calTaskId);
+      if (task) { openTaskContextMenu(task, e.clientX, e.clientY); return; }
+    }
+    const row = e.target.closest('.w-row[data-task-id]');
+    if (row) {
+      const task = state.tasks.find(t => t.id === row.dataset.taskId);
+      if (task) { openTaskContextMenu(task, e.clientX, e.clientY); return; }
+    }
+    const calCell = e.target.closest('.w-cal-cell[data-cal-ymd]');
+    if (calCell) {
+      openCalendarCellContextMenu(calCell.dataset.calYmd, e.clientX, e.clientY);
+      return;
+    }
+    openSurfaceContextMenu(e.clientX, e.clientY);
+  }, true);
 
-      if (act === 'delete') {
-        if (state.ctxDeleteArmedId !== task.id) {
-          state.ctxDeleteArmedId = task.id;
-          actBtn.classList.add('is-confirm-danger');
-          actBtn.innerHTML = '<span>确认删除？（再次点击）</span>';
-          return;
-        }
-        closePopovers();
-        try {
-          await callBackend('deleteTask', { taskId: task.id, syncRemote: true });
-          if (state.selectedTaskId === task.id) {
-            state.selectedTaskId = '';
-            callBackend('closeDesktopWidgetDetail').catch(() => {});
-          }
-          showToast(`已删除：「${task.title}」`);
-          await refreshState(false);
-        } catch (err) { showToast('删除失败：' + (err?.message || err)); }
-        return;
-      }
+  $('#wCtxMenu').addEventListener('click', async e => {
+    const meta = state.ctxMeta || {};
+    const tid = state.ctxTaskId || meta.taskId || '';
+    const task = (IS_DETAIL_WINDOW ? state.detailTask : state.tasks.find(t => t.id === tid)) || state.tasks.find(t => t.id === tid);
 
-      if (act === 'pick-date') {
-        openDatePickerPopover(actBtn, 'ctx', task.due || '', task.id);
-        return;
-      }
-
+    const prioBtn = e.target.closest('[data-ctx-prio]');
+    if (prioBtn && task) {
+      const nextPrio = Number(prioBtn.dataset.ctxPrio || 0);
       closePopovers();
       try {
+        await patchTaskSafely(task.id, { priority: nextPrio });
+        await refreshState(false);
+      } catch (err) { showToast('修改优先级失败：' + (err?.message || err)); }
+      return;
+    }
+
+    const dueBtn = e.target.closest('[data-ctx-due]');
+    if (dueBtn && task) {
+      const nextDue = dueBtn.dataset.ctxDue;
+      closePopovers();
+      try {
+        await patchTaskSafely(task.id, { due: nextDue });
+        showToast(nextDue ? `已调整截止时间至 ${nextDue}` : '已清除截止时间');
+        await refreshState(false);
+      } catch (err) { showToast('修改日期失败：' + (err?.message || err)); }
+      return;
+    }
+
+    const startBtn = e.target.closest('[data-ctx-start]');
+    if (startBtn && task) {
+      const nextStart = startBtn.dataset.ctxStart;
+      closePopovers();
+      try {
+        await patchTaskSafely(task.id, { startAt: nextStart });
+        showToast(nextStart ? `已设置开始日期为 ${nextStart}` : '已恢复为单天任务');
+        await refreshState(false);
+      } catch (err) { showToast('修改开始日期失败：' + (err?.message || err)); }
+      return;
+    }
+
+    const actBtn = e.target.closest('[data-ctx-act]');
+    if (!actBtn) return;
+    const act = actBtn.dataset.ctxAct;
+
+    if (act === 'delete' && task) {
+      if (state.ctxDeleteArmedId !== task.id) {
+        state.ctxDeleteArmedId = task.id;
+        actBtn.classList.add('is-confirm-danger');
+        actBtn.innerHTML = '<span>确认删除？（再次点击）</span>';
+        return;
+      }
+      closePopovers();
+      try {
+        await callBackend('deleteTask', { taskId: task.id, syncRemote: true });
+        if (IS_DETAIL_WINDOW || state.selectedTaskId === task.id) {
+          state.selectedTaskId = '';
+          callBackend('closeDesktopWidgetDetail').catch(() => {});
+        }
+        showToast(`已删除：「${task.title}」`);
+        await refreshState(false);
+      } catch (err) { showToast('删除失败：' + (err?.message || err)); }
+      return;
+    }
+
+    if (act === 'pick-date' && task) {
+      openDatePickerPopover(actBtn, 'ctx', task.due || '', task.id);
+      return;
+    }
+    if (act === 'pick-start' && task) {
+      openDatePickerPopover(actBtn, 'ctx-start', task.startAt || task.start || '', task.id);
+      return;
+    }
+
+    const cx = state.ctxClickX;
+    const cy = state.ctxClickY;
+    closePopovers();
+
+    try {
+      // Calendar Cell & Main Surface Actions
+      if (act === 'cal-new' && meta.ymd) {
+        state.calSelectedYMD = meta.ymd;
+        renderMainContent();
+        openCreateModal(meta.ymd);
+      } else if (act === 'cal-select' && meta.ymd) {
+        state.calSelectedYMD = meta.ymd;
+        const d = parseYMD(meta.ymd);
+        if (d && (d.getFullYear() !== state.calYear || d.getMonth() !== state.calMonth)) {
+          state.calYear = d.getFullYear();
+          state.calMonth = d.getMonth();
+        }
+        renderMainContent();
+      } else if (act === 'cal-today') {
+        const now = new Date();
+        state.calYear = now.getFullYear();
+        state.calMonth = now.getMonth();
+        state.calSelectedYMD = formatDateYMD(now);
+        renderMainContent();
+      } else if (act === 'cal-toggle-collapse') {
+        state.calCollapsedWeek = !state.calCollapsedWeek;
+        renderCalendar();
+      } else if (act === 'new-task') {
+        openCreateModal(normalizeMode(state.config.mode) === 'calendar' ? state.calSelectedYMD : '');
+      } else if (act === 'toggle-search') {
+        const next = !state.searchOpen;
+        state.searchOpen = next;
+        if ($('#wSearchWrap')) $('#wSearchWrap').hidden = !next;
+        $('#wSearchBtn')?.classList.toggle('is-active', next);
+        if (next) setTimeout(() => $('#wSearchInput')?.focus(), 15);
+        else { state.searchQuery = ''; if ($('#wSearchInput')) $('#wSearchInput').value = ''; renderMainContent(); }
+      } else if (act === 'switch-mode') {
+        updateConfig({ mode: actBtn.dataset.nextMode || 'list' });
+      } else if (act === 'toggle-done-group') {
+        const next = !state.config.showCompleted;
+        state.collapsed.done = !next;
+        updateConfig({ showCompleted: next });
+      } else if (act === 'toggle-lock') {
+        updateConfig({ locked: !state.config.locked }, true);
+        showToast(state.config.locked ? '已锁定桌面小组件位置' : '已解锁，可拖动移动与缩放');
+      } else if (act === 'sync-now') {
+        refreshState(true);
+      } else if (act === 'open-main-home') {
+        callBackend('focusMainTask', {}).catch(() => {});
+      }
+      // Detail Window Actions
+      else if (act === 'copy-selection' && meta.selectedText) {
+        await navigator.clipboard?.writeText(meta.selectedText);
+        showToast('已复制选中文本');
+      } else if (act === 'open-link' && meta.linkUrl) {
+        callBackend('openExternalURL', { url: meta.linkUrl }).catch(() => {});
+      } else if (act === 'copy-link' && meta.linkUrl) {
+        await navigator.clipboard?.writeText(meta.linkUrl);
+        showToast('已复制链接地址');
+      } else if (act === 'detail-view-img' && meta.imgEl) {
+        meta.imgEl.click();
+      } else if (act === 'detail-edit' && task) {
+        if (state.detailEditingDesc) {
+          state.detailEditingDesc = false;
+          state.detailEditPreview = false;
+          renderDetailPane();
+        } else {
+          state.detailEditingDesc = true;
+          state.detailEditPreview = false;
+          state.detailHiddenAnchors = extractInternalDingTalkAnchors(task.description || '');
+          state.detailDraftDesc = stripInternalDingTalkAnchors(task.description || '');
+          renderDetailPane();
+          $('#wDetailDescInput')?.focus();
+        }
+      } else if (act === 'detail-attach') {
+        $('#wDetailAttachInput')?.click();
+      } else if (act === 'detail-toggle' && task) {
+        if (state.pendingToggleIds.has(task.id)) return;
+        state.pendingToggleIds.add(task.id);
+        try {
+          if (isDoneTask(task)) {
+            await callBackend('reopenTask', { taskId: task.id });
+            showToast(`已恢复：「${task.title}」`);
+          } else {
+            playWidgetCompletionCelebration(cx, cy);
+            await callBackend('closeTask', { taskId: task.id, syncRemote: true });
+            showToast(`已完成：「${task.title}」`, task.id);
+          }
+          await loadDetailTask(task.id, state.detailSide, false);
+        } finally { state.pendingToggleIds.delete(task.id); }
+      } else if (act === 'detail-dispatch' && task) {
+        if (await dispatchTaskToDefault(task.id)) {
+          showToast('已派发给 AI 执行');
+          await loadDetailTask(task.id, state.detailSide, false);
+        }
+      } else if (act === 'copy-desc' && task) {
+        await navigator.clipboard?.writeText(stripInternalDingTalkAnchors(task.description || ''));
+        showToast('已复制任务描述');
+      } else if (act === 'detail-close') {
+        callBackend('closeDesktopWidgetDetail').catch(() => {});
+      }
+      // Create Window Actions
+      else if (act === 'create-ai') {
+        runAiParse();
+      } else if (act === 'create-md') {
+        state.createMdMode = actBtn.dataset.md || 'edit';
+        renderCreateMdMode();
+      } else if (act === 'create-attach') {
+        $('#wAttachFileInput')?.click();
+      } else if (act === 'create-clear') {
+        resetCreateForm();
+        $('#wQuickTitle')?.focus();
+        showToast('已清空表单内容');
+      } else if (act === 'create-close') {
+        closeCreateModal(false);
+      }
+      // Lightbox Window Actions
+      else if (act === 'lb-in') { lbZoomBy(1.22); }
+      else if (act === 'lb-out') { lbZoomBy(1 / 1.22); }
+      else if (act === 'lb-fit') { lbResetView(); }
+      else if (act === 'lb-rot') { lbRotateBy(90); }
+      else if (act === 'lb-close') { closeLightbox(); }
+      // Task Actions (Main Widget List / Agenda / Calendar Bar)
+      else if (task) {
         if (act === 'detail') openTaskInCompanion(task.id);
         else if (act === 'pin') {
           await callBackend('togglePinTask', { taskId: task.id, pinned: !task.pinned, lean: true });
@@ -3446,18 +4323,28 @@
             await refreshState(false);
           }
         } else if (act === 'toggle') {
-          if (isDoneTask(task)) {
-            await callBackend('reopenTask', { taskId: task.id });
-            showToast(`已恢复：「${task.title}」`);
-          } else {
-            await callBackend('closeTask', { taskId: task.id, syncRemote: true });
-            showToast(`已完成：「${task.title}」`, task.id);
+          if (state.pendingToggleIds.has(task.id)) return;
+          state.pendingToggleIds.add(task.id);
+          try {
+            if (isDoneTask(task)) {
+              await callBackend('reopenTask', { taskId: task.id });
+              showToast(`已恢复：「${task.title}」`);
+            } else {
+              playWidgetCompletionCelebration(cx, cy);
+              await Promise.all([
+                callBackend('closeTask', { taskId: task.id, syncRemote: true }),
+                new Promise(r => setTimeout(r, 170)),
+              ]);
+              showToast(`已完成：「${task.title}」`, task.id);
+            }
+            await refreshState(false);
+          } finally {
+            state.pendingToggleIds.delete(task.id);
           }
-          await refreshState(false);
         }
-      } catch (err) { showToast('操作失败：' + (err?.message || err)); }
-    });
-  }
+      }
+    } catch (err) { showToast('操作失败：' + (err?.message || err)); }
+  });
 
   $('#wToastUndo').addEventListener('click', async () => {
     const tid = state.undoTaskId;
@@ -3547,20 +4434,36 @@
 
   // Real-time Backend Events
   window.__starhelmEvent = (event, payload) => {
+    if (event === 'widget:opacity' && payload && payload.opacity != null) {
+      const op = Math.max(55, Math.min(100, Number(payload.opacity) || 90));
+      state.config.opacity = op;
+      document.documentElement.style.setProperty('--w-opacity', (op / 100).toFixed(2));
+      return;
+    }
     if (event === 'widget:config' && payload) {
-      state.config = {
-        ...state.config,
+      const prev = state.config || {};
+      const next = {
+        ...prev,
         ...payload,
-        view: normalizeTimeView(payload.view ?? state.config.view),
-        statusFilter: normalizeStatusFilter(payload.statusFilter ?? state.config.statusFilter),
-        mode: normalizeMode(payload.mode ?? state.config.mode),
-        fontSize: normalizeFontSize(payload.fontSize ?? state.config.fontSize),
-        themeMode: normalizeThemeMode(payload.themeMode ?? state.config.themeMode),
-        drawerWidth: clampDrawerWidth(payload.drawerWidth ?? state.config.drawerWidth),
+        view: normalizeTimeView(payload.view ?? prev.view),
+        statusFilter: normalizeStatusFilter(payload.statusFilter ?? prev.statusFilter),
+        mode: normalizeMode(payload.mode ?? prev.mode),
+        fontSize: normalizeFontSize(payload.fontSize ?? prev.fontSize),
+        themeMode: normalizeThemeMode(payload.themeMode ?? prev.themeMode),
+        drawerWidth: clampDrawerWidth(payload.drawerWidth ?? prev.drawerWidth),
       };
+      const layoutChanged = next.view !== prev.view
+        || next.statusFilter !== prev.statusFilter
+        || next.mode !== prev.mode
+        || Boolean(next.showCompleted) !== Boolean(prev.showCompleted)
+        || next.fontSize !== prev.fontSize;
+      state.config = next;
       if (payload.colorMode) state.colorMode = payload.colorMode;
       applyConfigUI();
-      if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) renderMainContent();
+      if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW && layoutChanged) {
+        if (state.calDragging) state.pendingRefreshAfterDrag = true;
+        else renderMainContent();
+      }
       return;
     }
     if (event === 'widget:create-open' && IS_CREATE_WINDOW) {
@@ -3568,6 +4471,7 @@
       if (p.fontSize) state.config.fontSize = normalizeFontSize(p.fontSize);
       if (p.themeMode) state.config.themeMode = normalizeThemeMode(p.themeMode);
       if (p.colorMode) state.colorMode = p.colorMode;
+      if (p.opacity != null) state.config.opacity = Math.max(55, Math.min(100, Number(p.opacity) || 90));
       applyConfigUI();
       openCreateModal(String(p.presetDue || ''), String(p.presetStart || ''));
       return;
@@ -3581,12 +4485,31 @@
       }
       return;
     }
+    if (event === 'widget:lightbox-closed' && IS_LIGHTBOX_WINDOW) {
+      clearLightboxMediaState();
+      return;
+    }
     if (event === 'widget:detail-open' && IS_DETAIL_WINDOW && payload?.taskId) {
       loadDetailTask(payload.taskId, payload.side || 'right', true);
       return;
     }
-    if (event === 'widget:detail-closed' && !IS_DETAIL_WINDOW) {
-      if (state.selectedTaskId) {
+    if (event === 'widget:detail-closed') {
+      if (IS_DETAIL_WINDOW) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = null;
+        closePopovers();
+        state.selectedTaskId = '';
+        state.detailTask = null;
+        state.detailEditingDesc = false;
+        state.detailEditPreview = false;
+        state.detailDraftDesc = '';
+        state.detailHiddenAnchors = '';
+        state.lastDetailRenderKey = '';
+        state.attPreviewCache = {};
+        if ($('#wDetailBody')) $('#wDetailBody').innerHTML = '';
+        if ($('#wDetailBadges')) $('#wDetailBadges').innerHTML = '';
+        if ($('#wDetailFoot')) $('#wDetailFoot').innerHTML = '';
+      } else if (state.selectedTaskId) {
         state.selectedTaskId = '';
         renderMainContent();
       }
