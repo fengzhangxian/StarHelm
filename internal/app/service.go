@@ -50,6 +50,7 @@ type Service struct {
 	skillsMu          sync.Mutex
 	skillsCache       []localSkillEntry
 	skillsCacheAt     time.Time
+	skillsGen         uint64
 }
 
 func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
@@ -3929,6 +3930,346 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"ok": true, "maximized": maximized}, nil
 
+	case "openDesktopWidgetDispatch":
+		var payload map[string]any
+		_ = json.Unmarshal(raw, &payload)
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		var seq uint64
+		if v, ok := payload["seq"].(float64); ok && v > 0 {
+			seq = uint64(v)
+		}
+		var taskIDs []string
+		if rawIDs, ok := payload["taskIds"].([]any); ok {
+			for _, it := range rawIDs {
+				if idStr, ok := it.(string); ok && strings.TrimSpace(idStr) != "" {
+					taskIDs = append(taskIDs, strings.TrimSpace(idStr))
+				}
+			}
+		}
+		lightTasks, _ := s.store.ListTasksLight(ctx)
+		runningByStation := map[string]int{}
+		for _, t := range lightTasks {
+			if t.Status == domain.StatusRunning || t.Status == domain.StatusQueued || t.Status == domain.StatusNeedsMe {
+				if sid := string(t.StationID); sid != "" {
+					runningByStation[sid]++
+				}
+			}
+		}
+		probes := s.sched.StationProbesSnapshot()
+		stations := make([]map[string]any, 0, len(probes))
+		for _, st := range probes {
+			if !st.ShowInDock && !st.Ready {
+				continue
+			}
+			stations = append(stations, map[string]any{
+				"id":           string(st.ID),
+				"name":         st.Name,
+				"role":         st.Role,
+				"ready":        st.Ready,
+				"reason":       st.Reason,
+				"runningCount": runningByStation[string(st.ID)],
+			})
+		}
+		sort.SliceStable(stations, func(i, j int) bool {
+			ri, _ := stations[i]["ready"].(bool)
+			rj, _ := stations[j]["ready"].(bool)
+			return ri && !rj
+		})
+		payload["stations"] = stations
+		noActivate := true
+		if v, ok := payload["noActivate"].(bool); ok {
+			noActivate = v
+		}
+		if s.ctrl != nil {
+			onDrop := func(dropIDs []string, inside bool, stID, stName string, ready bool) {
+				dropCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				s.handleWidgetDispatchDropResult(dropCtx, dropIDs, inside, stID, stName, ready)
+			}
+			s.ctrl.OpenWidgetDispatch(seq, payload, len(stations), taskIDs, noActivate, onDrop)
+		}
+		return map[string]any{"ok": true, "stationCount": len(stations)}, nil
+
+	case "closeDesktopWidgetDispatch":
+		var p struct {
+			Seq uint64 `json:"seq"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetDispatch(p.Seq)
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "setDesktopWidgetDispatchCards":
+		var p struct {
+			Cards   []desktop.WidgetDispatchCardRect `json:"cards"`
+			DockBox desktop.WidgetDispatchBox        `json:"dockBox"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if s.ctrl != nil {
+			s.ctrl.SetWidgetDispatchCards(p.Cards, p.DockBox)
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "updateDesktopWidgetDispatchHover":
+		inside, inDockBox, stID, stName, ready := false, false, "", "", false
+		if s.ctrl != nil {
+			inside, inDockBox, stID, stName, ready = s.ctrl.UpdateWidgetDispatchHover()
+		}
+		return map[string]any{"inside": inside, "inDockBox": inDockBox, "stationId": stID, "stationName": stName, "ready": ready}, nil
+
+	case "commitDesktopWidgetDispatchDrop":
+		var p struct {
+			TaskIDs []string `json:"taskIds"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if s.ctrl == nil {
+			return map[string]any{"dropped": false}, nil
+		}
+		claimed, inside, stID, stName, ready := s.ctrl.ClaimWidgetDispatchDrop()
+		if !claimed {
+			// Already handled by the native Win32 drag tracker!
+			return map[string]any{"handledByNative": true}, nil
+		}
+		return s.handleWidgetDispatchDropResult(ctx, p.TaskIDs, inside, stID, stName, ready), nil
+
+	case "dispatchWidgetTasksToStation":
+		var p struct {
+			TaskIDs   []string `json:"taskIds"`
+			StationID string   `json:"stationId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.StationID) == "" {
+			return nil, errors.New("stationId 不能为空")
+		}
+		return s.openWidgetDispatchPreflight(ctx, p.TaskIDs, strings.TrimSpace(p.StationID)), nil
+
+	case "submitDesktopWidgetPreflight":
+		pfCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		var p struct {
+			TaskIDs           []string                 `json:"taskIds"`
+			StationID         string                   `json:"stationId"`
+			StationName       string                   `json:"stationName"`
+			Strategy          string                   `json:"strategy"`
+			RepoPath          string                   `json:"repoPath"`
+			IsCodeTask        bool                     `json:"isCodeTask"`
+			Mode              string                   `json:"mode"`
+			Model             string                   `json:"model"`
+			Effort            string                   `json:"effort"`
+			Sandbox           string                   `json:"sandbox"`
+			SubAgent          string                   `json:"subAgent"`
+			ExtraNotes        string                   `json:"extraNotes"`
+			ReplaceExtraNotes bool                     `json:"replaceExtraNotes"`
+			UseWorktree       bool                     `json:"useWorktree"`
+			AutoCrossReview   bool                     `json:"autoCrossReview"`
+			ScheduleRunAt     string                   `json:"scheduleRunAt"`
+			Attachments       []domain.AttachmentInput `json:"attachments"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.StationID) == "" {
+			return nil, errors.New("参数无效：stationId 不能为空")
+		}
+		cleanIDs := make([]string, 0, len(p.TaskIDs))
+		seen := map[string]bool{}
+		for _, id := range p.TaskIDs {
+			id = strings.TrimSpace(id)
+			if id != "" && !seen[id] {
+				seen[id] = true
+				cleanIDs = append(cleanIDs, id)
+			}
+		}
+		if len(cleanIDs) == 0 {
+			return nil, errors.New("没有可派发的任务")
+		}
+		strat := strings.TrimSpace(p.Strategy)
+		if len(cleanIDs) < 2 {
+			strat = "single"
+		} else if strat != "merge" && strat != "split" {
+			strat = "merge"
+		}
+		permMode := domain.PermissionMode(strings.TrimSpace(p.Mode))
+		if permMode == "" {
+			permMode = domain.PermAutonomousLocal
+		}
+		stationID := domain.StationID(strings.TrimSpace(p.StationID))
+		// Pre-validate attachments (count, size, base64 integrity) BEFORE any disk/DB mutation!
+		validAtts := make([]domain.AttachmentInput, 0, len(p.Attachments))
+		const maxPreflightAttCount = 20
+		const maxPreflightAttSingle = 20 << 20
+		const maxPreflightAttTotal = 25 << 20
+		totalAttBytes := 0
+		for _, att := range p.Attachments {
+			b64 := strings.TrimSpace(att.DataBase64)
+			if b64 == "" {
+				continue
+			}
+			if len(validAtts) >= maxPreflightAttCount {
+				return nil, fmt.Errorf("单次最多附加 %d 个参考文件或图片", maxPreflightAttCount)
+			}
+			if idx := strings.Index(b64, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(b64[:idx]), "data:") {
+				b64 = b64[idx+1:]
+			}
+			decoded, dErr := base64.StdEncoding.DecodeString(b64)
+			if dErr != nil {
+				decoded, dErr = base64.RawStdEncoding.DecodeString(b64)
+			}
+			if dErr != nil {
+				return nil, fmt.Errorf("附件「%s」解码失败：%w", att.Name, dErr)
+			}
+			if len(decoded) == 0 {
+				return nil, fmt.Errorf("附件「%s」内容为空", att.Name)
+			}
+			if len(decoded) > maxPreflightAttSingle {
+				return nil, fmt.Errorf("附件「%s」超过 20MB 单文件上限", att.Name)
+			}
+			totalAttBytes += len(decoded)
+			if totalAttBytes > maxPreflightAttTotal {
+				return nil, errors.New("本次参考附件总大小超过 25MB 上限")
+			}
+			validAtts = append(validAtts, att)
+		}
+		// Pre-validate station readiness & target task states before attaching files to avoid orphaned disk writes.
+		stationReady := false
+		for _, pr := range s.sched.StationProbesSnapshot() {
+			if pr.ID == stationID {
+				if !pr.Ready {
+					reason := strings.TrimSpace(pr.Reason)
+					if reason == "" {
+						reason = "未就绪"
+					}
+					return nil, fmt.Errorf("工位「%s」当前不可用：%s", pr.Name, reason)
+				}
+				stationReady = true
+				break
+			}
+		}
+		if !stationReady {
+			return nil, fmt.Errorf("未找到可用工位：%s", stationID)
+		}
+		for _, id := range cleanIDs {
+			t, tErr := s.store.GetTask(pfCtx, id)
+			if tErr != nil {
+				return nil, tErr
+			}
+			if t == nil {
+				return nil, fmt.Errorf("任务不存在：%s", id)
+			}
+			if t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusQueued {
+				return nil, fmt.Errorf("任务「%s」当前已有活跃执行实例，无法重复派发", t.Title)
+			}
+			if t.Status == domain.StatusArchived || t.ParentBatchID != "" {
+				return nil, fmt.Errorf("任务「%s」已归档或已合并进批处理任务", t.Title)
+			}
+			if t.Status == domain.StatusDone || t.Status == domain.StatusReview {
+				return nil, fmt.Errorf("任务「%s」已完成或待验收，无法直接派发", t.Title)
+			}
+			if len(cleanIDs) > 1 && strat != "split" && len(t.Subtasks) > 0 {
+				return nil, fmt.Errorf("任务「%s」本身已是批处理任务，请选择「拆成独立任务」或移出该项", t.Title)
+			}
+		}
+		// Attach reference files atomically (to primary task for single/merge — merge copies into batch — or to ALL tasks for split)
+		// and roll back cleanly if any AttachBytes or Dispatch call fails!
+		type attachedRec struct {
+			taskID string
+			attID  string
+		}
+		var attached []attachedRec
+		rollbackAttachments := func() {
+			for i := len(attached) - 1; i >= 0; i-- {
+				_, _ = s.sched.RemoveAttachment(context.Background(), attached[i].taskID, attached[i].attID)
+			}
+		}
+		if len(validAtts) > 0 {
+			attachTargets := cleanIDs[:1]
+			if strat == "split" {
+				attachTargets = cleanIDs
+			}
+			for _, tid := range attachTargets {
+				for _, att := range validAtts {
+					savedAtt, aErr := s.sched.AttachBytes(pfCtx, tid, att, false)
+					if aErr != nil {
+						rollbackAttachments()
+						return nil, fmt.Errorf("附加参考文件「%s」失败：%w", att.Name, aErr)
+					}
+					attached = append(attached, attachedRec{taskID: tid, attID: savedAtt.ID})
+				}
+			}
+		}
+		req := domain.DispatchRequest{
+			TaskIDs:           cleanIDs,
+			StationID:         stationID,
+			Strategy:          strat,
+			RepoPath:          strings.TrimSpace(p.RepoPath),
+			IsCodeTask:        p.IsCodeTask,
+			PermissionMode:    permMode,
+			Model:             strings.TrimSpace(p.Model),
+			Effort:            strings.TrimSpace(p.Effort),
+			Sandbox:           strings.TrimSpace(p.Sandbox),
+			SubAgent:          strings.TrimSpace(p.SubAgent),
+			ExtraNotes:        strings.TrimSpace(p.ExtraNotes),
+			ReplaceExtraNotes: p.ReplaceExtraNotes,
+			UseWorktree:       p.UseWorktree,
+			AutoCrossReview:   p.AutoCrossReview,
+		}
+		schedRunAt := strings.TrimSpace(p.ScheduleRunAt)
+		if schedRunAt != "" && len(cleanIDs) != 1 {
+			rollbackAttachments()
+			return nil, errors.New("预约开工仅支持单个任务")
+		}
+		scheduled := false
+		scheduledAtStr := ""
+		if schedRunAt != "" {
+			runAt, sErr := scheduler.ParseFlexibleScheduleTime(schedRunAt)
+			if sErr != nil {
+				rollbackAttachments()
+				return nil, sErr
+			}
+			if _, err := s.sched.ScheduleDispatch(pfCtx, cleanIDs[0], runAt, req); err != nil {
+				rollbackAttachments()
+				return nil, err
+			}
+			scheduled = true
+			scheduledAtStr = runAt.Local().Format("01-02 15:04")
+		} else {
+			if _, err := s.sched.Dispatch(pfCtx, req); err != nil {
+				rollbackAttachments()
+				return nil, err
+			}
+		}
+		stName := strings.TrimSpace(p.StationName)
+		if stName == "" {
+			stName = strings.TrimSpace(p.StationID)
+		}
+		res := map[string]any{
+			"ok":          true,
+			"dropped":     true,
+			"scheduled":   scheduled,
+			"scheduledAt": scheduledAtStr,
+			"stationId":   strings.TrimSpace(p.StationID),
+			"stationName": stName,
+			"dispatched":  len(cleanIDs),
+			"skipped":     0,
+			"taskIds":     cleanIDs,
+		}
+		if s.ctrl != nil {
+			s.ctrl.FlashWidgetDispatchResultAndClose(res, 420*time.Millisecond)
+			s.ctrl.EmitWidgetEvent("widget:dispatch-done", res)
+		}
+		return res, nil
+
+	case "openMainSettingsTab":
+		var p struct {
+			Tab string `json:"tab"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetDispatch(0)
+			s.ctrl.ShowAndFocus()
+			s.ctrl.PushEvent("app:open-settings-tab", map[string]any{"tab": strings.TrimSpace(p.Tab)})
+		}
+		return map[string]any{"ok": true}, nil
+
 	case "focusMainTask":
 		var p struct {
 			TaskID string `json:"taskId"`
@@ -5423,6 +5764,7 @@ func parseSkillFrontmatter(path string) (name, desc string) {
 
 func (s *Service) invalidateSkillsCache() {
 	s.skillsMu.Lock()
+	s.skillsGen++
 	s.skillsCache = nil
 	s.skillsCacheAt = time.Time{}
 	s.skillsMu.Unlock()
@@ -5435,6 +5777,7 @@ func (s *Service) discoverLocalSkills(ctx context.Context) []localSkillEntry {
 		s.skillsMu.Unlock()
 		return cp
 	}
+	gen := s.skillsGen
 	s.skillsMu.Unlock()
 
 	var dirs []struct {
@@ -5504,10 +5847,258 @@ func (s *Service) discoverLocalSkills(ctx context.Context) []localSkillEntry {
 		}
 	}
 	s.skillsMu.Lock()
-	s.skillsCache = append([]localSkillEntry(nil), out...)
-	s.skillsCacheAt = time.Now()
+	if s.skillsGen == gen {
+		s.skillsCache = append([]localSkillEntry(nil), out...)
+		s.skillsCacheAt = time.Now()
+	}
 	s.skillsMu.Unlock()
 	return out
+}
+
+func (s *Service) openWidgetDispatchPreflight(ctx context.Context, taskIDs []string, stationID string) map[string]any {
+	cfg, _ := s.store.LoadSettings(ctx)
+	lightTasks, _ := s.store.ListTasksLight(ctx)
+	runningByStation := map[string]int{}
+	for _, t := range lightTasks {
+		if t.Status == domain.StatusRunning || t.Status == domain.StatusQueued || t.Status == domain.StatusNeedsMe {
+			if sid := string(t.StationID); sid != "" {
+				runningByStation[sid]++
+			}
+		}
+	}
+
+	didaEnabled := cfg.EffectiveFeatures().Dida365
+	if cfg.Features != nil && !cfg.Features.Dida365 {
+		didaEnabled = false
+	}
+	cleanSrcLbl := func(raw string) string {
+		if didaEnabled {
+			return raw
+		}
+		return strings.ReplaceAll(raw, "钉钉→滴答", "钉钉")
+	}
+
+	seen := map[string]bool{}
+	validTasks := make([]map[string]any, 0, len(taskIDs))
+	skippedNames := make([]string, 0)
+	for _, rawID := range taskIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		t, err := s.store.GetTask(ctx, id)
+		if err != nil || t == nil {
+			continue
+		}
+		if t.ParentBatchID != "" || (t.Status != domain.StatusInbox && t.Status != domain.StatusShelved && t.Status != domain.StatusFailed && t.Status != domain.StatusCancelled && t.Status != domain.StatusPaused) {
+			skippedNames = append(skippedNames, t.Title)
+			continue
+		}
+		atts := make([]map[string]any, 0, len(t.Attachments))
+		for _, a := range t.Attachments {
+			atts = append(atts, map[string]any{
+				"id":         a.ID,
+				"name":       a.Name,
+				"mimeType":   a.MimeType,
+				"size":       a.SizeBytes,
+				"storedPath": a.StoredPath,
+			})
+		}
+		validTasks = append(validTasks, map[string]any{
+			"id":              t.ID,
+			"title":           t.Title,
+			"st":              t.Status,
+			"srcLbl":          cleanSrcLbl(t.SourceLabel),
+			"source":          t.Source,
+			"sourceProject":   t.SourceProject,
+			"sourceStatus":    t.SourceStatus,
+			"sourceRequester": t.SourceRequester,
+			"sourceAssignee":  t.SourceAssignee,
+			"sourceCreatedAt": t.SourceCreatedAt,
+			"due":             t.DueAt,
+			"description":     t.Description,
+			"fields":          t.Fields,
+			"extraNotes":      t.ExtraNotes,
+			"repoPath":        t.RepoPath,
+			"isCodeTask":      t.IsCodeTask,
+			"bay":             t.StationID,
+			"sessionId":       t.SessionID,
+			"model":           t.Model,
+			"effort":          t.Effort,
+			"mode":            t.PermissionMode,
+			"sandbox":         t.Sandbox,
+			"subAgent":        t.SubAgent,
+			"hasSubtasks":     len(t.Subtasks) > 0,
+			"attachments":     atts,
+		})
+	}
+	if len(validTasks) == 0 {
+		errMsg := "所选任务当前状态不可派发（仅待派发/已搁置/失败/暂停/已取消任务可派发）"
+		res := map[string]any{"ok": false, "dropped": true, "dispatched": 0, "error": errMsg}
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetDispatch(0)
+			s.ctrl.EmitWidgetEvent("widget:dispatch-done", res)
+		}
+		return res
+	}
+
+	probes := s.sched.StationProbesSnapshot()
+	stations := make([]map[string]any, 0, len(probes))
+	for _, st := range probes {
+		if !st.ShowInDock && !st.Ready && string(st.ID) != stationID {
+			continue
+		}
+		ov := cfg.StationOverrides[st.ID]
+		stations = append(stations, map[string]any{
+			"id":              string(st.ID),
+			"name":            st.Name,
+			"role":            st.Role,
+			"ready":           st.Ready,
+			"reason":          st.Reason,
+			"isCustom":        st.IsCustom,
+			"availableModels": st.AvailableModels,
+			"subAgents":       st.SubAgents,
+			"runningCount":    runningByStation[string(st.ID)],
+			"defaultModel":    ov.DefaultModel,
+			"defaultEffort":   ov.DefaultEffort,
+			"defaultMode":     string(ov.DefaultMode),
+			"defaultSandbox":  ov.DefaultSandbox,
+			"defaultSubAgent": ov.DefaultSubAgent,
+		})
+	}
+	sort.SliceStable(stations, func(i, j int) bool {
+		ri, _ := stations[i]["ready"].(bool)
+		rj, _ := stations[j]["ready"].(bool)
+		return ri && !rj
+	})
+
+	repos := make([]map[string]any, 0, len(cfg.Repos)+4)
+	seenRepo := map[string]bool{}
+	addRepoOpt := func(name, rawPath string, isGit bool, fromHistory bool) {
+		cleanP := strings.TrimSpace(rawPath)
+		if cleanP == "" || cleanP == "__noncode__" {
+			return
+		}
+		norm := filepath.ToSlash(filepath.Clean(cleanP))
+		key := strings.ToLower(norm)
+		if seenRepo[key] {
+			return
+		}
+		seenRepo[key] = true
+		if name == "" {
+			name = filepath.Base(cleanP)
+		}
+		repos = append(repos, map[string]any{
+			"name":        name,
+			"path":        norm,
+			"isGit":       isGit,
+			"fromHistory": fromHistory,
+		})
+	}
+	for _, r := range cfg.Repos {
+		addRepoOpt(r.Name, r.Path, r.IsGit, false)
+	}
+	isUNCPath := func(p string) bool {
+		return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+	}
+	if defWs := strings.TrimSpace(cfg.DefaultWorkspace); defWs != "" && defWs != "__noncode__" && !isUNCPath(defWs) {
+		defNorm := filepath.ToSlash(filepath.Clean(defWs))
+		if !seenRepo[strings.ToLower(defNorm)] {
+			_, gitErr := os.Stat(filepath.Join(defWs, ".git"))
+			addRepoOpt(filepath.Base(defWs), defWs, gitErr == nil, false)
+		}
+	}
+	// Harvest valid existing local directories from most-recently-updated tasks (never re-stat failed/offline/UNC paths!)
+	recentTasks := append([]domain.Task(nil), lightTasks...)
+	sort.Slice(recentTasks, func(i, j int) bool {
+		return recentTasks[i].UpdatedAt.After(recentTasks[j].UpdatedAt)
+	})
+	histAdded := 0
+	probedFailed := map[string]bool{}
+	for _, lt := range recentTasks {
+		if histAdded >= 12 {
+			break
+		}
+		rp := strings.TrimSpace(lt.RepoPath)
+		if rp == "" || rp == "__noncode__" || isUNCPath(rp) {
+			continue
+		}
+		norm := filepath.ToSlash(filepath.Clean(rp))
+		key := strings.ToLower(norm)
+		if seenRepo[key] || probedFailed[key] {
+			continue
+		}
+		if info, err := os.Stat(rp); err == nil && info.IsDir() {
+			_, gitErr := os.Stat(filepath.Join(rp, ".git"))
+			addRepoOpt(filepath.Base(rp), rp, gitErr == nil, true)
+			histAdded++
+		} else {
+			probedFailed[key] = true
+		}
+	}
+	rawTpls := cfg.PromptTemplates
+	if len(rawTpls) == 0 {
+		rawTpls = domain.DefaultPromptTemplatesForRole(cfg.EffectiveRoleProfile())
+	}
+	templates := make([]map[string]any, 0, len(rawTpls))
+	for _, tpl := range rawTpls {
+		templates = append(templates, map[string]any{
+			"label":    tpl.Label,
+			"slash":    tpl.Slash,
+			"category": tpl.Category,
+			"pinned":   tpl.Pinned,
+			"text":     tpl.Text,
+		})
+	}
+	localSkills := s.discoverLocalSkills(ctx)
+	wCfg := domain.NormalizeDesktopWidgetConfig(cfg.DesktopWidget)
+	effFeats := cfg.EffectiveFeatures()
+	preflightPayload := map[string]any{
+		"stationId":              stationID,
+		"tasks":                  validTasks,
+		"skippedNames":           skippedNames,
+		"stations":               stations,
+		"repos":                  repos,
+		"defaultWorkspace":       cfg.DefaultWorkspace,
+		"promptTemplates":        templates,
+		"skills":                 localSkills,
+		"codeWorkspace":          effFeats.CodeWorkspace,
+		"gitWorkbench":           effFeats.GitWorkbench,
+		"autoCrossReviewDefault": cfg.AutoCrossReviewDefault,
+		"didaEnabled":            didaEnabled,
+		"colorMode":              cfg.ColorMode,
+		"fontSize":               wCfg.FontSize,
+		"themeMode":              wCfg.ThemeMode,
+		"opacity":                wCfg.Opacity,
+	}
+	if s.ctrl != nil {
+		// Tell primary widget drag ended cleanly (keeping multi-selection until user confirms or cancels preflight)
+		s.ctrl.EmitWidgetEvent("widget:dispatch-drag-ended", map[string]any{"preflight": true})
+		s.ctrl.TransitionWidgetDispatchToPreflight(preflightPayload)
+	}
+	return map[string]any{"ok": true, "preflight": true, "stationId": stationID, "taskCount": len(validTasks)}
+}
+
+func (s *Service) handleWidgetDispatchDropResult(ctx context.Context, taskIDs []string, inside bool, stID, stName string, ready bool) map[string]any {
+	if !inside || stID == "" {
+		res := map[string]any{"dropped": false}
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetDispatch(0)
+			s.ctrl.EmitWidgetEvent("widget:dispatch-done", res)
+		}
+		return res
+	}
+	if !ready {
+		res := map[string]any{"dropped": true, "dispatched": 0, "stationId": stID, "stationName": stName, "error": "该工位当前未就绪"}
+		if s.ctrl != nil {
+			s.ctrl.CloseWidgetDispatch(0)
+			s.ctrl.EmitWidgetEvent("widget:dispatch-done", res)
+		}
+		return res
+	}
+	// Transition smoothly into the StarHelm-matched "派发前补充信息" confirmation dialog right inside the centered floating window!
+	return s.openWidgetDispatchPreflight(ctx, taskIDs, stID)
 }
 
 func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) desktop.WidgetOptions {

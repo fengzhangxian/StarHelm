@@ -736,9 +736,9 @@ type DesktopWidgetConfig struct {
 	View               string `json:"view,omitempty"`         // today | tomorrow | week | all (default: today)
 	StatusFilter       string `json:"statusFilter,omitempty"` // all | inbox | queued | running | needs_me | paused | review | failed | shelved | done
 	Mode               string `json:"mode,omitempty"`         // list | calendar (default: list)
-	FontSize           string `json:"fontSize,omitempty"`     // small | medium | large | xlarge (default: medium)
-	ThemeMode          string `json:"themeMode,omitempty"`    // system | dark | light (default: system)
-	DrawerWidth        int    `json:"drawerWidth,omitempty"`  // 280..680 (default: 380)
+	FontSize           string `json:"fontSize,omitempty"`     // sm | md | lg | xl (also accepts legacy small | medium | large | xlarge; default: md)
+	ThemeMode          string `json:"themeMode,omitempty"`    // auto | dark | light (also accepts legacy system; default: auto)
+	DrawerWidth        int    `json:"drawerWidth,omitempty"`  // 280..720 (default: 380)
 	ShowCompleted      bool   `json:"showCompleted"`
 	X                  int    `json:"x"`
 	Y                  int    `json:"y"`
@@ -759,8 +759,8 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 			View:               "today",
 			StatusFilter:       "all",
 			Mode:               "list",
-			FontSize:           "medium",
-			ThemeMode:          "system",
+			FontSize:           "md",
+			ThemeMode:          "auto",
 			DrawerWidth:        380,
 			ShowCompleted:      false,
 			Width:              380,
@@ -803,26 +803,34 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 		out.Mode = "list"
 	}
 	switch strings.ToLower(strings.TrimSpace(out.FontSize)) {
-	case "small", "medium", "large", "xlarge":
-		out.FontSize = strings.ToLower(strings.TrimSpace(out.FontSize))
+	case "sm", "small":
+		out.FontSize = "sm"
+	case "md", "medium":
+		out.FontSize = "md"
+	case "lg", "large":
+		out.FontSize = "lg"
+	case "xl", "xlarge":
+		out.FontSize = "xl"
 	default:
-		out.FontSize = "medium"
+		out.FontSize = "md"
 	}
 	switch strings.ToLower(strings.TrimSpace(out.ThemeMode)) {
-	case "system", "dark", "light":
+	case "dark", "light":
 		out.ThemeMode = strings.ToLower(strings.TrimSpace(out.ThemeMode))
+	case "auto", "system":
+		out.ThemeMode = "auto"
 	default:
-		out.ThemeMode = "system"
+		out.ThemeMode = "auto"
 	}
 	if out.DrawerWidth < 280 {
 		out.DrawerWidth = 380
-	} else if out.DrawerWidth > 680 {
-		out.DrawerWidth = 680
+	} else if out.DrawerWidth > 720 {
+		out.DrawerWidth = 720
 	}
 	if out.Width < 300 {
 		out.Width = 380
-	} else if out.Width > 920 {
-		out.Width = 920
+	} else if out.Width > 1200 {
+		out.Width = 1200
 	}
 	if out.Height < 320 {
 		out.Height = 620

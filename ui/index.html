@@ -352,9 +352,12 @@
   <div class="modal-layer" id="dispatchModal">
     <div class="modal-box dispatch-modal-box" data-drop-scope="dispatch">
       <div class="modal-hd">
-        <div>
-          <h3 id="pfTitle">派发前补充信息</h3>
-          <p id="pfSub"></p>
+        <div class="pf-hd-l">
+          <span class="pf-hd-spark" aria-hidden="true">✦</span>
+          <div class="pf-hd-txt">
+            <h3 id="pfTitle">派发前补充信息</h3>
+            <p id="pfSub"></p>
+          </div>
         </div>
         <button class="icon-btn" id="closeDispatchModal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -401,8 +404,11 @@
               <textarea class="native-ta" id="pfNote" placeholder="输入 / 引用指令模板或本地技能，或补充排查入口、边界约束与验收口径..."></textarea>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <button class="btn" id="btnPfAttach" style="height:28px;font-size:12px">选择本地文件附加（≤50MB）</button>
-              <button class="btn" id="btnPfAttachText" style="height:28px;font-size:12px">贴文本 / 链接</button>
+              <button class="btn pf-attach-btn" id="btnPfAttach" title="选择本地参考文件或图片（≤50MB）">
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <span>附加参考文件/图片</span>
+              </button>
+              <button class="btn pf-attach-btn" id="btnPfAttachText">贴文本 / 链接</button>
               <div id="pfAttachList" style="display:flex;gap:5px;flex-wrap:wrap"></div>
             </div>
           </div>
@@ -422,7 +428,7 @@
               <select class="native-sel" id="pfRepo"></select>
             </div>
             <div style="display:flex;flex-direction:column;gap:4px">
-              <label style="font-size:11.5px;color:var(--text-2);font-weight:500;line-height:20px">审批模式</label>
+              <label style="font-size:11.5px;color:var(--text-2);font-weight:500">审批模式</label>
               <select class="native-sel" id="pfMode">
                 <option value="autonomous_local">自主执行（默认 · 跳过审批）</option>
                 <option value="editable">半自动可改（高危动作走卡点）</option>
@@ -453,10 +459,10 @@
             </div>
             <div style="display:flex;flex-direction:column;gap:4px">
               <label for="pfSandbox" style="font-size:11.5px;color:var(--text-2);font-weight:500">终端沙箱</label>
-              <select class="native-sel" id="pfSandbox">
-                <option value="">跟随模式（自主关）</option>
+              <select class="native-sel" id="pfSandbox" title="跟随模式时，自主执行默认关闭沙箱">
+                <option value="">跟随模式</option>
                 <option value="off">关闭（更自由）</option>
-                <option value="on">强制开启沙箱</option>
+                <option value="on">强制开启</option>
               </select>
             </div>
           </div>
@@ -465,7 +471,7 @@
       </div>
 
       <div class="modal-ft">
-        <span style="font-size:11px;color:var(--text-3)">Ctrl + Enter 快捷启动 · Esc 取消</span>
+        <span style="font-size:11px;color:var(--text-3)">输入 / 呼出技能与模板 · Ctrl + Enter 快捷启动 · Esc 取消</span>
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelDispatch">暂不启动</button>
           <div class="btn-split" id="dispatchSubmitGroup">

@@ -94,6 +94,7 @@ type Controller struct {
 	widgetDetailWin       atomic.Pointer[mygo.Window]
 	widgetCreateWin       atomic.Pointer[mygo.Window]
 	widgetLightboxWin     atomic.Pointer[mygo.Window]
+	widgetDispatchWin     atomic.Pointer[mygo.Window]
 	tray                  atomic.Pointer[mygo.Tray]
 	hotkey                atomic.Pointer[GlobalHotkey]
 	closeToTray           atomic.Bool
@@ -109,8 +110,12 @@ type Controller struct {
 	widgetDetailTrusted   atomic.Bool
 	widgetDetailOpenFlag  atomic.Bool
 	widgetOpacityPending  atomic.Bool
-	widgetCreateTrusted   atomic.Bool
-	widgetLightboxTrusted atomic.Bool
+	widgetCreateTrusted    atomic.Bool
+	widgetLightboxTrusted  atomic.Bool
+	widgetDispatchTrusted    atomic.Bool
+	widgetDispatchOpenFlag   atomic.Bool
+	widgetDispatchDialogOpen atomic.Bool
+	widgetDispatchDragGen    atomic.Uint64
 
 	widgetMu              sync.Mutex
 	widgetCfg             WidgetOptions
@@ -131,8 +136,26 @@ type Controller struct {
 	widgetLightboxOpen    bool
 	widgetLightboxReady   bool
 	widgetLightboxMax     bool
-	widgetLightboxRestore mygo.Rectangle
-	widgetLightboxPayload map[string]any
+	widgetLightboxRestore   mygo.Rectangle
+	widgetLightboxPayload   map[string]any
+	widgetDispatchOpen      bool
+	widgetDispatchReady     bool
+	widgetDispatchNoAct     bool
+	widgetDispatchPreflight bool
+	widgetDispatchGen       uint64
+	widgetDispatchSeq       uint64
+	widgetDispatchTaskIDs   []string
+	widgetDispatchPayload   map[string]any
+	widgetDispatchCards     []WidgetDispatchCardRect
+	widgetDispatchDockBox   WidgetDispatchBox
+	widgetDispatchPhysRect  widgetRect
+	widgetDispatchPhysValid bool
+	widgetDispatchLastHover string
+	widgetDispatchLastU     int
+	widgetDispatchLastV     int
+	widgetDispatchHideTmr   *time.Timer
+	widgetDispatchStopCh    chan struct{}
+	widgetDispatchOnDrop    func(taskIDs []string, inside bool, stationID, stationName string, ready bool)
 	widgetModalExpanded bool
 	widgetModalExtraW   int
 	widgetModalExtraH   int
@@ -359,7 +382,29 @@ func (c *Controller) ForceQuit() {
 	c.widgetDetailTrusted.Store(false)
 	c.widgetCreateTrusted.Store(false)
 	c.widgetLightboxTrusted.Store(false)
+	c.widgetDispatchTrusted.Store(false)
+	c.widgetDispatchOpenFlag.Store(false)
+	c.widgetDispatchDragGen.Store(0)
 	c.widgetMu.Lock()
+	c.widgetDispatchGen++
+	c.widgetDispatchOpen = false
+	c.widgetDispatchReady = false
+	c.widgetDispatchPreflight = false
+	c.widgetDispatchNoAct = false
+	c.widgetDispatchSeq = 0
+	c.widgetDispatchTaskIDs = nil
+	c.widgetDispatchPayload = nil
+	c.widgetDispatchCards = nil
+	c.widgetDispatchPhysValid = false
+	c.widgetDispatchOnDrop = nil
+	if c.widgetDispatchHideTmr != nil {
+		c.widgetDispatchHideTmr.Stop()
+		c.widgetDispatchHideTmr = nil
+	}
+	if c.widgetDispatchStopCh != nil {
+		close(c.widgetDispatchStopCh)
+		c.widgetDispatchStopCh = nil
+	}
 	if c.widgetBoundTmr != nil {
 		c.widgetBoundTmr.Stop()
 		c.widgetBoundTmr = nil
@@ -380,6 +425,32 @@ func (c *Controller) ForceQuit() {
 	mygo.RunOnMain(func() {
 		// Explicitly destroy all native windows BEFORE mygo.App.Quit() so ICoreWebView2Controller::Close()
 		// runs synchronously and msedgewebview2.exe exits cleanly instead of lingering as an orphan!
+		c.widgetTrusted.Store(false)
+		c.widgetDetailTrusted.Store(false)
+		c.widgetCreateTrusted.Store(false)
+		c.widgetLightboxTrusted.Store(false)
+		c.widgetDispatchTrusted.Store(false)
+		c.widgetDispatchOpenFlag.Store(false)
+		c.widgetMu.Lock()
+		c.widgetDispatchGen++
+		c.widgetDispatchOpen = false
+		c.widgetDispatchPayload = nil
+		c.widgetDispatchCards = nil
+		c.widgetDispatchPhysValid = false
+		c.widgetCreatePayload = nil
+		c.widgetLightboxPayload = nil
+		if c.widgetDispatchHideTmr != nil {
+			c.widgetDispatchHideTmr.Stop()
+			c.widgetDispatchHideTmr = nil
+		}
+		if c.widgetDispatchStopCh != nil {
+			close(c.widgetDispatchStopCh)
+			c.widgetDispatchStopCh = nil
+		}
+		c.widgetMu.Unlock()
+		if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
+			wdp.Destroy()
+		}
 		if wl := c.widgetLightboxWin.Swap(nil); wl != nil && !wl.IsDestroyed() {
 			wl.Destroy()
 		}
@@ -615,6 +686,9 @@ func (c *Controller) startEvalWorker() {
 						}
 						if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() && ev.Event == "widget:config" {
 							_ = appEvent.Emit(wc, ev)
+						}
+						if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() && c.widgetDispatchOpenFlag.Load() && ev.Event == "widget:config" {
+							_ = appEvent.Emit(wdp, ev)
 						}
 					}
 				}
@@ -962,19 +1036,67 @@ func (c *Controller) PickFile(ctx context.Context, title string) (string, error)
 }
 
 // PickFolder opens a native Windows directory dialog for adding a code repo or non-code folder.
+// Automatically parents to the calling widget window when invoked from a widget pane so the main window stays hidden!
 func (c *Controller) PickFolder(ctx context.Context, title string) (string, error) {
-	win := c.window.Load()
-	if win == nil || win.IsDestroyed() {
-		return "", errors.New("主窗口未就绪")
+	if c.quitting.Load() {
+		return "", errors.New("应用正在退出")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	var parent *mygo.Window
+	isWdpOwner := false
+	if page := mygo.CallerPage(ctx); page != nil {
+		wdp := c.widgetDispatchWin.Load()
+		if wdp != nil && !wdp.IsDestroyed() && wdp.Page() == page {
+			if !c.widgetDispatchOpenFlag.Load() {
+				return "", nil
+			}
+			parent = wdp
+			isWdpOwner = true
+		}
+		if parent == nil {
+			for _, cand := range []*mygo.Window{
+				c.widgetCreateWin.Load(),
+				c.widgetDetailWin.Load(),
+				c.widgetWin.Load(),
+			} {
+				if cand != nil && !cand.IsDestroyed() && cand.Page() == page {
+					parent = cand
+					break
+				}
+			}
+		}
+	}
+	if parent == nil {
+		parent = c.window.Load()
+	}
+	if parent == nil || parent.IsDestroyed() {
+		return "", errors.New("窗口未就绪")
 	}
 	if !c.dialogBusy.CompareAndSwap(false, true) {
 		return "", errors.New("已有目录选择框打开")
 	}
-	defer c.dialogBusy.Store(false)
+	if isWdpOwner {
+		c.widgetDispatchDialogOpen.Store(true)
+	}
+	defer func() {
+		if isWdpOwner {
+			c.widgetDispatchDialogOpen.Store(false)
+			c.widgetMu.Lock()
+			stillClosed := !c.widgetDispatchOpen
+			closeGen := c.widgetDispatchGen
+			c.widgetMu.Unlock()
+			if stillClosed {
+				c.hideWidgetDispatchOnMain(closeGen)
+			}
+		}
+		c.dialogBusy.Store(false)
+	}()
 	if title == "" {
 		title = "选择本地代码仓库或工作目录"
 	}
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: title, Directory: true})
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: parent, Title: title, Directory: true})
 	if err != nil || len(paths) == 0 {
 		return "", err
 	}
@@ -992,13 +1114,15 @@ func (b bridge) Call(ctx context.Context, action string, payload json.RawMessage
 	wdWin := b.ctrl.widgetDetailWin.Load()
 	wcWin := b.ctrl.widgetCreateWin.Load()
 	wlWin := b.ctrl.widgetLightboxWin.Load()
+	wdpWin := b.ctrl.widgetDispatchWin.Load()
 	page := mygo.CallerPage(ctx)
 	isMain := page != nil && win != nil && page == win.Page() && b.ctrl.pageTrusted.Load()
 	isWidget := page != nil && wWin != nil && page == wWin.Page() && b.ctrl.widgetTrusted.Load()
 	isDetailWidget := page != nil && wdWin != nil && page == wdWin.Page() && b.ctrl.widgetDetailTrusted.Load()
 	isCreateWidget := page != nil && wcWin != nil && page == wcWin.Page() && b.ctrl.widgetCreateTrusted.Load()
 	isLightboxWidget := page != nil && wlWin != nil && page == wlWin.Page() && b.ctrl.widgetLightboxTrusted.Load()
-	if !isMain && !isWidget && !isDetailWidget && !isCreateWidget && !isLightboxWidget {
+	isDispatchWidget := page != nil && wdpWin != nil && page == wdpWin.Page() && b.ctrl.widgetDispatchTrusted.Load()
+	if !isMain && !isWidget && !isDetailWidget && !isCreateWidget && !isLightboxWidget && !isDispatchWidget {
 		return nil, errors.New("desktop: bridge restricted to embedded StarHelm UI")
 	}
 	return b.call(ctx, action, payload)
@@ -1055,6 +1179,11 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		c.pageTrusted.Store(false)
 		c.widgetTrusted.Store(false)
 		c.widgetDetailTrusted.Store(false)
+		c.widgetCreateTrusted.Store(false)
+		c.widgetLightboxTrusted.Store(false)
+		c.widgetDispatchTrusted.Store(false)
+		c.widgetDispatchOpenFlag.Store(false)
+		c.widgetDispatchDragGen.Store(0)
 		select {
 		case c.evalNotify <- struct{}{}:
 		default:
@@ -1071,6 +1200,23 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		c.widgetTrusted.Store(false)
 		c.widgetDetailTrusted.Store(false)
 		c.widgetCreateTrusted.Store(false)
+		c.widgetLightboxTrusted.Store(false)
+		c.widgetDispatchTrusted.Store(false)
+		c.widgetDispatchOpenFlag.Store(false)
+		c.widgetMu.Lock()
+		c.widgetDispatchGen++
+		if c.widgetDispatchHideTmr != nil {
+			c.widgetDispatchHideTmr.Stop()
+			c.widgetDispatchHideTmr = nil
+		}
+		if c.widgetDispatchStopCh != nil {
+			close(c.widgetDispatchStopCh)
+			c.widgetDispatchStopCh = nil
+		}
+		c.widgetMu.Unlock()
+		if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
+			wdp.Destroy()
+		}
 		if wl := c.widgetLightboxWin.Swap(nil); wl != nil && !wl.IsDestroyed() {
 			wl.Destroy()
 		}

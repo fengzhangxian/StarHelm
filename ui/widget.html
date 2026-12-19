@@ -159,7 +159,23 @@
           </div>
           <div class="w-cal-agenda-list" id="wCalAgendaList" role="list"></div>
         </div>
+        <div class="w-cal-file-drop-badge" id="wCalFileDropBadge" hidden></div>
       </section>
+
+      <!-- Multi-Select Floating Batch Action Bar (Ctrl+Click) -->
+      <div class="w-batch-bar" id="wBatchBar" hidden role="toolbar" aria-label="批量操作">
+        <div class="w-batch-left">
+          <span class="w-batch-count" id="wBatchCount">已选 0 项</span>
+          <span class="w-batch-tip">可拖拽调期 / 拖出派发</span>
+        </div>
+        <div class="w-batch-acts">
+          <button type="button" class="w-batch-btn is-ai" id="wBatchDispatchBtn" title="打开屏幕中央工位面板批量派发">派给 AI</button>
+          <button type="button" class="w-batch-btn" id="wBatchTodayBtn" title="批量移到今天">今天</button>
+          <button type="button" class="w-batch-btn" id="wBatchTomorrowBtn" title="批量移到明天">明天</button>
+          <button type="button" class="w-batch-btn is-ok" id="wBatchDoneBtn" title="批量标记已完成">完成</button>
+          <button type="button" class="w-batch-close" id="wBatchClearBtn" title="取消多选 (Esc)" aria-label="取消多选">×</button>
+        </div>
+      </div>
 
       <footer class="w-footer" id="wFooter">
         <span class="w-footer-left" id="wFooterLeft">已同步 · 共 0 项</span>
@@ -330,6 +346,206 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
         </button>
       </div>
+    </div>
+  </div>
+
+  <!-- Centered Floating AI Station Dispatch Dock (used in dedicated 星舵工位派发 window, never opens main StarHelm window!) -->
+  <div class="w-dispatch-dock" id="wDispatchDock" hidden role="dialog" aria-label="AI 工位派发">
+    <div class="w-dispatch-card" id="wDispatchCard">
+      <div class="w-dispatch-hd">
+        <div class="w-dispatch-hd-l">
+          <span class="w-dispatch-spark" aria-hidden="true">✦</span>
+          <div class="w-dispatch-hd-txt">
+            <div class="w-dispatch-title" id="wDispatchTitle">派发到 AI 工位</div>
+            <div class="w-dispatch-sub" id="wDispatchSub">松手即可派发给对应工位</div>
+          </div>
+        </div>
+        <button type="button" class="w-icon-btn w-dispatch-close" id="wDispatchCloseBtn" hidden title="关闭 (Esc)" aria-label="关闭">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="w-dispatch-grid" id="wDispatchGrid"></div>
+      <div class="w-dispatch-foot" id="wDispatchFoot">拖到任意在线工位卡片上松手派发 · 拖回日历可取消</div>
+      <div class="w-dispatch-result-overlay" id="wDispatchResultOverlay" hidden>
+        <div class="w-dispatch-result-card" id="wDispatchResultText"></div>
+      </div>
+    </div>
+
+    <!-- StarHelm-Matched Dispatch Confirmation & Supplemental Info Dialog (shown after dropping/picking a Station, never opens main window!) -->
+    <div class="w-pf-card" id="wDispatchPreflight" hidden>
+      <div class="w-pf-hd">
+        <div class="w-pf-hd-l">
+          <span class="w-dispatch-spark" aria-hidden="true">✦</span>
+          <div class="w-dispatch-hd-txt">
+            <div class="w-pf-title" id="wPfTitle">派发前补充信息</div>
+            <div class="w-pf-sub" id="wPfSub">可补充说明、附加参考文件，或确认工作目录与执行参数后启动</div>
+          </div>
+        </div>
+        <button type="button" class="w-icon-btn" id="wPfCloseBtn" title="关闭 (Esc)" aria-label="关闭">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="w-pf-bays" id="wPfStationPills"></div>
+      <div class="w-pf-skip-banner" id="wPfSkipBanner" hidden></div>
+
+      <div class="w-pf-body">
+        <div class="w-pf-col-main">
+          <div class="w-pf-single" id="wPfSingleHost" hidden></div>
+          <div class="w-pf-multi" id="wPfMultiHost" hidden>
+            <div class="w-pf-strat-row" id="wPfStratRow">
+              <button type="button" class="w-pf-strat active" data-pf-strat="merge">
+                <span class="w-pf-strat-top"><strong>合并一次做完</strong><em>占 1 槽</em></span>
+                <small>同一会话按序完成，共享上下文</small>
+              </button>
+              <button type="button" class="w-pf-strat" data-pf-strat="split">
+                <span class="w-pf-strat-top"><strong>拆成独立任务</strong><em>并行 / 排队</em></span>
+                <small>各自独立执行，超槽自动排队</small>
+              </button>
+            </div>
+            <div class="w-pf-task-list" id="wPfTaskList"></div>
+          </div>
+
+          <div class="w-pf-note-sec">
+            <div class="w-pf-note-hd">
+              <label for="wPfNote">补充说明 / 额外指令（可选）</label>
+              <div class="w-pf-tpls" id="wPfTemplates"></div>
+            </div>
+            <div class="w-pf-inline-card" id="wPfAddTplRow" hidden>
+              <div class="w-pf-inline-top">
+                <input type="text" class="w-pf-inp" id="wPfTplLabel" style="flex:1;height:26px" placeholder="模板名称（如 查根因 / 按设计稿实现）" />
+                <div class="w-pf-slash-inp-wrap">
+                  <span class="w-pf-slash-prefix">/</span>
+                  <input type="text" class="w-pf-inp w-pf-slash-inp" id="wPfTplSlash" placeholder="快捷词" />
+                </div>
+                <button type="button" class="w-btn-primary w-pf-mini-btn" id="wPfConfirmSaveTpl">保存</button>
+                <button type="button" class="w-btn-ghost w-pf-mini-btn" id="wPfCancelSaveTpl">取消</button>
+              </div>
+              <textarea class="w-pf-ta w-pf-mini-ta" id="wPfTplText" rows="2" spellcheck="false" placeholder="指令正文（自动带入当前输入框内容，支持多行）..."></textarea>
+            </div>
+            <div class="w-pf-note-wrap">
+              <textarea class="w-pf-ta" id="wPfNote" spellcheck="false" placeholder="输入 / 呼出指令模板与本地技能，或补充排查入口、边界约束与验收口径，支持 Ctrl+V 粘贴截图/文件（Ctrl+Enter 启动）"></textarea>
+            </div>
+            <div class="w-pf-inline-card" id="wPfTextAttachRow" hidden>
+              <div class="w-pf-inline-top">
+                <input type="text" class="w-pf-inp" id="wPfTextAttachName" style="flex:1;height:26px" placeholder="文件名（如 报错日志.txt / 接口文档链接.txt）" />
+                <button type="button" class="w-btn-primary w-pf-mini-btn" id="wPfConfirmTextAttach">添加</button>
+                <button type="button" class="w-btn-ghost w-pf-mini-btn" id="wPfCancelTextAttach">取消</button>
+              </div>
+              <textarea class="w-pf-ta w-pf-mini-ta" id="wPfTextAttachBody" rows="2" spellcheck="false" placeholder="粘贴日志片段、接口地址或背景资料..."></textarea>
+            </div>
+            <div class="w-pf-attach-row">
+              <button type="button" class="w-pf-attach-btn" id="wPfAttachBtn">
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <span>附加参考文件/图片</span>
+              </button>
+              <button type="button" class="w-pf-attach-btn" id="wPfAttachTextBtn" title="粘贴一段日志或链接作为只读参考附件">
+                <span>贴文本 / 链接</span>
+              </button>
+              <input type="file" id="wPfAttachInput" multiple hidden />
+              <div class="w-pf-attach-list" id="wPfAttachList"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="w-pf-col-side">
+          <div class="w-pf-side-hd">执行环境与参数</div>
+          <div class="w-pf-field" id="wPfRepoField">
+            <div class="w-pf-field-hd">
+              <label for="wPfRepo">代码仓库 / 工作目录</label>
+              <div class="w-pf-field-acts">
+                <button type="button" class="w-pf-mini-act" id="wPfSetDefaultRepo" title="将当前选中的目录设为全局默认工作目录">设为默认</button>
+                <button type="button" class="w-pf-mini-act" id="wPfAddRepo" title="选择本地代码仓库或工作目录">+ 添加目录</button>
+              </div>
+            </div>
+            <select class="w-pf-sel" id="wPfRepo"></select>
+          </div>
+          <div class="w-pf-field" id="wPfModeField">
+            <label for="wPfMode">审批模式</label>
+            <select class="w-pf-sel" id="wPfMode">
+              <option value="autonomous_local">自主执行（默认 · 跳过审批）</option>
+              <option value="editable">半自动可改（高危动作走卡点）</option>
+              <option value="readonly">只读规划（禁止写文件）</option>
+            </select>
+          </div>
+          <div class="w-pf-field" id="wPfSubAgentWrap" hidden>
+            <label for="wPfSubAgent" id="wPfSubAgentLabel">内部智能体</label>
+            <select class="w-pf-sel" id="wPfSubAgent"></select>
+          </div>
+          <div class="w-pf-field">
+            <label for="wPfModel">运行模型（留空跟随工位默认）</label>
+            <input type="text" class="w-pf-inp" id="wPfModel" list="wPfModelList" placeholder="例如：opus / sonnet / gpt-5.4" autocomplete="off" />
+            <datalist id="wPfModelList"></datalist>
+          </div>
+          <div class="w-pf-grid-2">
+            <div class="w-pf-field" id="wPfEffortField">
+              <label for="wPfEffort">推理强度</label>
+              <select class="w-pf-sel" id="wPfEffort">
+                <option value="">跟随默认</option>
+                <option value="low">低 (low)</option>
+                <option value="medium">中 (medium)</option>
+                <option value="high">高 (high)</option>
+                <option value="xhigh">极高 (xhigh)</option>
+                <option value="max">最大 (max)</option>
+              </select>
+            </div>
+            <div class="w-pf-field" id="wPfSandboxField">
+              <label for="wPfSandbox">终端沙箱</label>
+              <select class="w-pf-sel" id="wPfSandbox">
+                <option value="">跟随模式</option>
+                <option value="off">关闭（更自由）</option>
+                <option value="on">强制开启</option>
+              </select>
+            </div>
+          </div>
+          <div class="w-pf-guards" id="wPfGuards">
+            <label class="w-pf-chk" id="wPfWorktreeWrap" title="为本次任务创建独立 Git Worktree 隔离改动">
+              <input type="checkbox" id="wPfUseWorktree" />
+              <span>切独立 Git Worktree 隔离</span>
+            </label>
+            <label class="w-pf-chk" id="wPfCrossReviewWrap" title="交付前自动触发双视角复审">
+              <input type="checkbox" id="wPfAutoCrossReview" />
+              <span>交付前自动双视角复审</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="w-pf-ft">
+        <span class="w-pf-ft-hint">输入 / 呼出技能与模板 · Ctrl + Enter 快捷启动 · Esc 取消</span>
+        <div class="w-pf-ft-acts">
+          <button type="button" class="w-btn-ghost" id="wPfCancelBtn">暂不启动</button>
+          <div class="w-pf-submit-split" id="wPfSubmitSplit">
+            <button type="button" class="w-btn-primary" id="wPfSubmitBtn">确认并启动 →</button>
+            <button type="button" class="w-btn-primary w-pf-sched-caret" id="wPfSchedBtn" title="预约开工时间" aria-label="预约开工时间">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg>
+            </button>
+            <div class="w-pf-sched-menu" id="wPfSchedMenu" hidden>
+              <div class="w-pf-sched-hd">预约开工时间</div>
+              <button type="button" data-pf-sched="+15m">15 分钟后</button>
+              <button type="button" data-pf-sched="+30m">30 分钟后</button>
+              <button type="button" data-pf-sched="+1h">1 小时后</button>
+              <button type="button" data-pf-sched="tonight20">今晚 20:00</button>
+              <button type="button" data-pf-sched="tomorrow09">明天 09:00</button>
+              <div class="w-pf-sched-custom">
+                <input type="datetime-local" class="w-pf-inp" id="wPfSchedCustom" />
+                <button type="button" class="w-btn-primary w-pf-mini-btn" id="wPfSchedCustomGo">预约</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="w-pf-slash-menu" id="wPfSlashMenu" hidden></div>
+      <div class="w-dispatch-result-overlay" id="wPfResultOverlay" hidden>
+        <div class="w-dispatch-result-card" id="wPfResultText"></div>
+      </div>
+    </div>
+    <!-- Real lifted task bar gliding freely across the entire screen during cross-window drag! -->
+    <div class="w-dispatch-cursor-ghost" id="wDispatchCursorGhost" hidden>
+      <span class="w-cal-drag-ghost-title" id="wDispatchGhostTitle"></span>
+      <span class="w-cal-drag-ghost-count" id="wDispatchGhostCount" hidden></span>
+      <span class="w-cal-drag-ghost-pill" id="wDispatchGhostPill">拖到工位松手派发</span>
     </div>
   </div>
 

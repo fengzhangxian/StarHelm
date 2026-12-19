@@ -15,8 +15,28 @@ const (
 	widgetDetailFrontendURL   = "mygo://localhost/widget.html?pane=detail"
 	widgetCreateFrontendURL   = "mygo://localhost/widget.html?pane=create"
 	widgetLightboxFrontendURL = "mygo://localhost/widget.html?pane=lightbox"
+	widgetDispatchFrontendURL = "mygo://localhost/widget.html?pane=dispatch"
 	widgetDetailDockGapDIP    = 8
 )
+
+// WidgetDispatchCardRect describes a station drop-card's normalized [0..1] bounds inside the floating Station Dock.
+type WidgetDispatchCardRect struct {
+	StationID   string  `json:"stationId"`
+	StationName string  `json:"stationName"`
+	Ready       bool    `json:"ready"`
+	U0          float64 `json:"u0"`
+	V0          float64 `json:"v0"`
+	U1          float64 `json:"u1"`
+	V1          float64 `json:"v1"`
+}
+
+// WidgetDispatchBox describes the centered dock card's normalized [0..1] bounds inside the overlay window.
+type WidgetDispatchBox struct {
+	U0 float64 `json:"u0"`
+	V0 float64 `json:"v0"`
+	U1 float64 `json:"u1"`
+	V1 float64 `json:"v1"`
+}
 
 // WidgetOptions configures the native desktop sticky widget window.
 type WidgetOptions struct {
@@ -60,8 +80,8 @@ func shouldForwardEventToWidget(ev string) bool {
 func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
 	if w < 300 {
 		w = 380
-	} else if w > 960 {
-		w = 960
+	} else if w > 1200 {
+		w = 1200
 	}
 	if h < 320 {
 		h = 620
@@ -109,6 +129,10 @@ func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
 	defY := wa.Y + 56
 	if defX < wa.X+16 {
 		defX = wa.X + 16
+	}
+	if defY+h > wa.Y+wa.Height-16 {
+		h = maxInt(320, wa.Height-72)
+		defY = wa.Y + maxInt(16, (wa.Height-h)/2)
 	}
 	return defX, defY, w, h
 }
@@ -551,7 +575,6 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 		c.widgetMu.Lock()
 		c.widgetCreateReady = true
 		open := c.widgetCreateOpen
-		payload := c.widgetCreatePayload
 		c.widgetMu.Unlock()
 		if open && !wc.IsDestroyed() {
 			mygo.RunOnMain(func() {
@@ -561,6 +584,8 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 				c.widgetMu.Lock()
 				stillOpen := c.widgetCreateOpen
 				cfgSnap := c.widgetCfg
+				payload := c.widgetCreatePayload
+				c.widgetCreatePayload = nil
 				c.widgetMu.Unlock()
 				if !stillOpen {
 					return
@@ -628,6 +653,7 @@ func (c *Controller) OpenWidgetCreate(payload map[string]any) {
 		if ready || wasOpen {
 			c.widgetMu.Lock()
 			cfgSnap := c.widgetCfg
+			c.widgetCreatePayload = nil
 			c.widgetMu.Unlock()
 			wc.Show()
 			wc.Focus()
@@ -649,6 +675,12 @@ func (c *Controller) CloseWidgetCreate() {
 	c.widgetCreatePayload = nil
 	c.widgetMu.Unlock()
 	mygo.RunOnMain(func() {
+		c.widgetMu.Lock()
+		stillClosed := !c.widgetCreateOpen
+		c.widgetMu.Unlock()
+		if !stillClosed {
+			return
+		}
 		if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() {
 			wc.Hide()
 		}
@@ -915,6 +947,687 @@ func (c *Controller) ToggleWidgetLightboxMaximize() bool {
 	}
 }
 
+// computeDispatchBounds returns either the full monitor work area (for seamless cross-window drag overlay)
+// or a compact centered rectangle (for click-to-pick mode).
+func (c *Controller) computeDispatchBounds(stationCount int, fullWorkArea bool) mygo.Rectangle {
+	var ref mygo.Rectangle
+	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() {
+		ref = ww.Bounds()
+	}
+	wa := findWidgetDisplayWorkArea(ref)
+	if fullWorkArea {
+		return wa
+	}
+	if stationCount < 1 {
+		stationCount = 3
+	}
+	cols := stationCount
+	if cols > 4 {
+		cols = 4
+	}
+	rows := (stationCount + 3) / 4
+	if rows > 2 {
+		rows = 2
+	}
+	w := cols*176 + 56
+	if w < 460 {
+		w = 460
+	}
+	if w > 780 {
+		w = 780
+	}
+	if w > wa.Width-48 {
+		w = maxInt(420, wa.Width-48)
+	}
+	h := 148 + rows*106
+	if h > wa.Height-64 {
+		h = maxInt(240, wa.Height-64)
+	}
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + (wa.Height-h)/2
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}
+}
+
+func (c *Controller) ensureWidgetDispatchWindowMain(bounds mygo.Rectangle) *mygo.Window {
+	if existing := c.widgetDispatchWin.Load(); existing != nil && !existing.IsDestroyed() {
+		return existing
+	}
+	if c.quitting.Load() {
+		return nil
+	}
+	wdp, err := createWindowSafe(mygo.WindowOptions{
+		Title:             "星舵工位派发",
+		X:                 bounds.X,
+		Y:                 bounds.Y,
+		Width:             bounds.Width,
+		Height:            bounds.Height,
+		Frameless:         true,
+		Transparent:       true,
+		DisableShadow:     true,
+		SkipTaskbar:       true,
+		DisableMinimize:   true,
+		DisableMaximize:   true,
+		DisableFullScreen: true,
+		AlwaysOnTop:       true,
+		Hidden:            true,
+		Page: mygo.PageOptions{
+			PreloadScript: bridgeScript,
+			DevTools:      mygo.DevToolsDisabled,
+		},
+	})
+	if err != nil {
+		log.Printf("StarHelm desktop widget dispatch dock window: %v", err)
+		return nil
+	}
+	wdp.SetSkipTaskbar(true)
+	wdp.SetResizable(false)
+	wdp.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
+		if !isFrontendURL(e.URL) {
+			e.PreventDefault()
+		}
+	})
+	wdp.Page().SetWindowOpenHandler(func(mygo.WindowOpenRequest) *mygo.WindowOptions { return nil })
+
+	wdp.OnClose(func(e *mygo.CloseEvent) {
+		if c.quitting.Load() {
+			return
+		}
+		if e != nil {
+			e.PreventDefault()
+		}
+		c.CloseWidgetDispatch(0)
+	})
+
+	// In click-to-pick mode (noActivate=false, preflight=false), clicking outside automatically dismisses the dock.
+	// In preflight confirmation mode, keep open on blur so user can copy-paste text from other windows!
+	wdp.OnBlur(func() {
+		if c.quitting.Load() {
+			return
+		}
+		c.widgetMu.Lock()
+		shouldClose := c.widgetDispatchOpen && !c.widgetDispatchNoAct && !c.widgetDispatchPreflight && !c.widgetDispatchDialogOpen.Load()
+		c.widgetMu.Unlock()
+		if shouldClose {
+			c.CloseWidgetDispatch(0)
+		}
+	})
+
+	wdp.OnReadyToShow(func() {
+		c.widgetMu.Lock()
+		c.widgetDispatchReady = true
+		open := c.widgetDispatchOpen
+		gen := c.widgetDispatchGen
+		c.widgetMu.Unlock()
+		if open && !wdp.IsDestroyed() {
+			mygo.RunOnMain(func() {
+				if wdp.IsDestroyed() {
+					return
+				}
+				c.widgetMu.Lock()
+				stillValid := c.widgetDispatchOpen && c.widgetDispatchGen == gen
+				noAct := c.widgetDispatchNoAct
+				isPreflight := c.widgetDispatchPreflight
+				payload := c.widgetDispatchPayload
+				c.widgetDispatchPayload = nil
+				cfgSnap := c.widgetCfg
+				c.widgetMu.Unlock()
+				if !stillValid {
+					return
+				}
+				showWidgetDispatchNative(wdp, noAct)
+				rc, ok := getWindowPhysicalRectMain(wdp)
+				c.widgetMu.Lock()
+				stillSame := c.widgetDispatchOpen && c.widgetDispatchGen == gen
+				if stillSame {
+					c.widgetDispatchPhysRect = rc
+					c.widgetDispatchPhysValid = ok
+				}
+				c.widgetMu.Unlock()
+				if !stillSame {
+					return
+				}
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
+				evName := "widget:dispatch-open"
+				if isPreflight {
+					evName = "widget:dispatch-preflight"
+				}
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: evName, Payload: payload})
+			})
+		}
+	})
+
+	wdp.OnClosed(func() {
+		if !c.widgetDispatchWin.CompareAndSwap(wdp, nil) {
+			return
+		}
+		c.widgetDispatchTrusted.Store(false)
+		c.widgetDispatchDragGen.Store(0)
+		c.widgetMu.Lock()
+		c.widgetDispatchGen++
+		c.widgetDispatchOpen = false
+		c.widgetDispatchOpenFlag.Store(false)
+		c.widgetDispatchReady = false
+		c.widgetDispatchNoAct = false
+		c.widgetDispatchPreflight = false
+		c.widgetDispatchTaskIDs = nil
+		c.widgetDispatchPayload = nil
+		c.widgetDispatchCards = nil
+		c.widgetDispatchPhysValid = false
+		c.widgetDispatchLastHover = ""
+		c.widgetDispatchOnDrop = nil
+		if c.widgetDispatchHideTmr != nil {
+			c.widgetDispatchHideTmr.Stop()
+			c.widgetDispatchHideTmr = nil
+		}
+		if c.widgetDispatchStopCh != nil {
+			close(c.widgetDispatchStopCh)
+			c.widgetDispatchStopCh = nil
+		}
+		c.widgetMu.Unlock()
+	})
+
+	c.widgetMu.Lock()
+	c.widgetDispatchReady = false
+	c.widgetMu.Unlock()
+	c.widgetDispatchWin.Store(wdp)
+	c.widgetDispatchTrusted.Store(true)
+	if err := wdp.Page().LoadURL(widgetDispatchFrontendURL); err != nil {
+		c.widgetDispatchWin.CompareAndSwap(wdp, nil)
+		c.widgetDispatchTrusted.Store(false)
+		wdp.Destroy()
+		log.Printf("StarHelm desktop widget dispatch dock load failed: %v", err)
+		return nil
+	}
+	return wdp
+}
+
+// EmitWidgetEvent pushes a real-time event directly to the primary desktop widget window.
+func (c *Controller) EmitWidgetEvent(event string, payload any) {
+	if c == nil || c.quitting.Load() {
+		return
+	}
+	ww := c.widgetWin.Load()
+	if ww == nil || ww.IsDestroyed() || !c.widgetTrusted.Load() {
+		return
+	}
+	mygo.RunOnMain(func() {
+		if !ww.IsDestroyed() && c.widgetTrusted.Load() {
+			_ = appEvent.Emit(ww, AppEventPayload{Event: event, Payload: payload})
+		}
+	})
+}
+
+func (c *Controller) startWidgetDispatchDragTracker(gen uint64, stopCh chan struct{}) {
+	ticker := time.NewTicker(16 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			if c.quitting.Load() {
+				return
+			}
+			c.widgetMu.Lock()
+			valid := c.widgetDispatchOpen && c.widgetDispatchGen == gen && c.widgetDispatchNoAct
+			physOK := c.widgetDispatchPhysValid
+			physRc := c.widgetDispatchPhysRect
+			cards := c.widgetDispatchCards
+			dockBox := c.widgetDispatchDockBox
+			c.widgetMu.Unlock()
+			if !valid {
+				return
+			}
+			if !isLeftMouseButtonDown() {
+				// User physically released left mouse button ANYWHERE on the screen!
+				inside, stID, stName, ready := false, "", "", false
+				if physOK {
+					if inWin, u, v := getCursorNormalizedInRect(physRc); inWin {
+						inside, _, stID, stName, ready = hitTestCardsNorm(cards, dockBox, u, v)
+					}
+				}
+				c.widgetMu.Lock()
+				if c.widgetDispatchGen != gen || !c.widgetDispatchOpen || c.widgetDispatchOnDrop == nil {
+					c.widgetMu.Unlock()
+					return
+				}
+				cb := c.widgetDispatchOnDrop
+				c.widgetDispatchOnDrop = nil
+				ids := append([]string(nil), c.widgetDispatchTaskIDs...)
+				c.widgetMu.Unlock()
+				if cb != nil {
+					cb(ids, inside, stID, stName, ready)
+				}
+				return
+			}
+			if !physOK {
+				continue
+			}
+			inWin, u, v := getCursorNormalizedInRect(physRc)
+			_, inDockBox, stID, _, _ := hitTestCardsNorm(cards, dockBox, u, v)
+			if !inWin {
+				stID = ""
+				inDockBox = false
+			}
+			uQ := int(u * 1000)
+			vQ := int(v * 1000)
+			hoverKey := stID
+			if !inWin {
+				hoverKey = "__out__"
+			}
+			c.widgetMu.Lock()
+			moved := c.widgetDispatchOpen && c.widgetDispatchGen == gen &&
+				(hoverKey != c.widgetDispatchLastHover || absInt(uQ-c.widgetDispatchLastU) >= 2 || absInt(vQ-c.widgetDispatchLastV) >= 2)
+			if moved {
+				c.widgetDispatchLastHover = hoverKey
+				c.widgetDispatchLastU = uQ
+				c.widgetDispatchLastV = vQ
+			}
+			c.widgetMu.Unlock()
+			if moved {
+				wdp := c.widgetDispatchWin.Load()
+				if wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() {
+					p := map[string]any{
+						"inside":    inWin,
+						"inDockBox": inDockBox,
+						"u":         u,
+						"v":         v,
+						"stationId": stID,
+					}
+					mygo.RunOnMain(func() {
+						if !wdp.IsDestroyed() && c.widgetDispatchOpenFlag.Load() && c.widgetDispatchDragGen.Load() == gen {
+							_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-hover", Payload: p})
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func hitTestCardsNorm(cards []WidgetDispatchCardRect, dockBox WidgetDispatchBox, u, v float64) (hitCard bool, inDockBox bool, stationID string, stationName string, ready bool) {
+	if dockBox.U1 > dockBox.U0 && dockBox.V1 > dockBox.V0 {
+		inDockBox = u >= dockBox.U0 && u <= dockBox.U1 && v >= dockBox.V0 && v <= dockBox.V1
+	}
+	const pad = 0.008
+	for _, card := range cards {
+		if u >= card.U0-pad && u <= card.U1+pad && v >= card.V0-pad && v <= card.V1+pad {
+			return true, true, card.StationID, card.StationName, card.Ready
+		}
+	}
+	return false, inDockBox, "", "", false
+}
+
+// OpenWidgetDispatch shows the centered floating AI Station Dock without ever showing or focusing the main StarHelm window.
+func (c *Controller) OpenWidgetDispatch(seq uint64, payload map[string]any, stationCount int, taskIDs []string, noActivate bool, onDrop func(taskIDs []string, inside bool, stationID, stationName string, ready bool)) {
+	if c == nil || c.quitting.Load() {
+		return
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	c.widgetMu.Lock()
+	if seq > 0 && seq < c.widgetDispatchSeq {
+		c.widgetMu.Unlock()
+		return
+	}
+	if seq > c.widgetDispatchSeq {
+		c.widgetDispatchSeq = seq
+	}
+	if c.widgetDispatchHideTmr != nil {
+		c.widgetDispatchHideTmr.Stop()
+		c.widgetDispatchHideTmr = nil
+	}
+	if c.widgetDispatchStopCh != nil {
+		close(c.widgetDispatchStopCh)
+		c.widgetDispatchStopCh = nil
+	}
+	c.widgetDispatchGen++
+	gen := c.widgetDispatchGen
+	c.widgetDispatchOpen = true
+	c.widgetDispatchOpenFlag.Store(true)
+	c.widgetDispatchNoAct = noActivate
+	c.widgetDispatchPreflight = false
+	if noActivate && supportsNativeDispatchTracker() {
+		c.widgetDispatchDragGen.Store(gen)
+	} else {
+		c.widgetDispatchDragGen.Store(0)
+	}
+	c.widgetDispatchTaskIDs = append([]string(nil), taskIDs...)
+	c.widgetDispatchPayload = payload
+	c.widgetDispatchCards = nil
+	c.widgetDispatchDockBox = WidgetDispatchBox{}
+	c.widgetDispatchPhysValid = false
+	c.widgetDispatchLastHover = ""
+	c.widgetDispatchLastU = -1
+	c.widgetDispatchLastV = -1
+	c.widgetDispatchOnDrop = onDrop
+	var stopCh chan struct{}
+	if noActivate && supportsNativeDispatchTracker() {
+		stopCh = make(chan struct{})
+		c.widgetDispatchStopCh = stopCh
+	}
+	c.widgetMu.Unlock()
+
+	mygo.RunOnMain(func() {
+		c.widgetMu.Lock()
+		stillValid := c.widgetDispatchOpen && c.widgetDispatchGen == gen
+		ready := c.widgetDispatchReady
+		cfgSnap := c.widgetCfg
+		c.widgetMu.Unlock()
+		if !stillValid {
+			return
+		}
+		bounds := c.computeDispatchBounds(stationCount, noActivate)
+		wdp := c.ensureWidgetDispatchWindowMain(bounds)
+		if wdp == nil || wdp.IsDestroyed() {
+			c.widgetMu.Lock()
+			if c.widgetDispatchGen == gen {
+				c.widgetDispatchOpen = false
+				c.widgetDispatchOpenFlag.Store(false)
+				c.widgetDispatchDragGen.Store(0)
+				c.widgetDispatchNoAct = false
+				c.widgetDispatchTaskIDs = nil
+				c.widgetDispatchPayload = nil
+				if c.widgetDispatchStopCh != nil {
+					close(c.widgetDispatchStopCh)
+					c.widgetDispatchStopCh = nil
+				}
+			}
+			c.widgetMu.Unlock()
+			return
+		}
+		wdp.SetBounds(bounds)
+		if ready {
+			showWidgetDispatchNative(wdp, noActivate)
+			rc, ok := getWindowPhysicalRectMain(wdp)
+			c.widgetMu.Lock()
+			if c.widgetDispatchGen == gen {
+				c.widgetDispatchPhysRect = rc
+				c.widgetDispatchPhysValid = ok
+				c.widgetDispatchPayload = nil
+			}
+			c.widgetMu.Unlock()
+			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
+			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-open", Payload: payload})
+		}
+		if stopCh != nil {
+			go c.startWidgetDispatchDragTracker(gen, stopCh)
+		}
+	})
+}
+
+// CloseWidgetDispatch hides the centered floating Station Dock cleanly (kept pre-warmed for instant drag-open).
+func (c *Controller) CloseWidgetDispatch(seq uint64) {
+	if c == nil {
+		return
+	}
+	c.widgetMu.Lock()
+	if seq > 0 && (seq < c.widgetDispatchSeq || c.widgetDispatchPreflight) {
+		c.widgetMu.Unlock()
+		return
+	}
+	if seq > c.widgetDispatchSeq {
+		c.widgetDispatchSeq = seq
+	}
+	closeGen := c.closeWidgetDispatchLocked()
+	c.widgetMu.Unlock()
+	c.hideWidgetDispatchOnMain(closeGen)
+}
+
+func (c *Controller) closeWidgetDispatchLocked() uint64 {
+	if c.widgetDispatchHideTmr != nil {
+		c.widgetDispatchHideTmr.Stop()
+		c.widgetDispatchHideTmr = nil
+	}
+	if c.widgetDispatchStopCh != nil {
+		close(c.widgetDispatchStopCh)
+		c.widgetDispatchStopCh = nil
+	}
+	c.widgetDispatchGen++
+	closeGen := c.widgetDispatchGen
+	c.widgetDispatchOpen = false
+	c.widgetDispatchOpenFlag.Store(false)
+	c.widgetDispatchDragGen.Store(0)
+	c.widgetDispatchNoAct = false
+	c.widgetDispatchPreflight = false
+	c.widgetDispatchTaskIDs = nil
+	c.widgetDispatchPayload = nil
+	c.widgetDispatchCards = nil
+	c.widgetDispatchDockBox = WidgetDispatchBox{}
+	c.widgetDispatchPhysValid = false
+	c.widgetDispatchLastHover = ""
+	c.widgetDispatchOnDrop = nil
+	return closeGen
+}
+
+func (c *Controller) hideWidgetDispatchOnMain(closeGen uint64) {
+	mygo.RunOnMain(func() {
+		c.widgetMu.Lock()
+		stillClosed := !c.widgetDispatchOpen && c.widgetDispatchGen == closeGen
+		c.widgetMu.Unlock()
+		if !stillClosed {
+			return
+		}
+		if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() {
+			if c.widgetDispatchDialogOpen.Load() {
+				return
+			}
+			if c.widgetDispatchTrusted.Load() {
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-closed", Payload: nil})
+			}
+			wdp.SetIgnoreMouseEvents(false)
+			wdp.Hide()
+		}
+	})
+}
+
+// SetWidgetDispatchCards caches the normalized [0..1] station card hit-test rectangles and dock box reported by the Dock UI.
+func (c *Controller) SetWidgetDispatchCards(cards []WidgetDispatchCardRect, dockBox WidgetDispatchBox) {
+	if c == nil {
+		return
+	}
+	cp := make([]WidgetDispatchCardRect, len(cards))
+	copy(cp, cards)
+	c.widgetMu.Lock()
+	c.widgetDispatchCards = cp
+	c.widgetDispatchDockBox = dockBox
+	c.widgetMu.Unlock()
+}
+
+func (c *Controller) hitTestWidgetDispatchCursor() (inside bool, inDockBox bool, stationID string, stationName string, ready bool) {
+	if c == nil {
+		return false, false, "", "", false
+	}
+	c.widgetMu.Lock()
+	open := c.widgetDispatchOpen
+	physOK := c.widgetDispatchPhysValid
+	physRc := c.widgetDispatchPhysRect
+	cards := c.widgetDispatchCards
+	dockBox := c.widgetDispatchDockBox
+	c.widgetMu.Unlock()
+	if !open || !physOK {
+		return false, false, "", "", false
+	}
+	inWin, u, v := getCursorNormalizedInRect(physRc)
+	if !inWin {
+		return false, false, "", "", false
+	}
+	hitCard, inBox, stID, stName, stReady := hitTestCardsNorm(cards, dockBox, u, v)
+	return hitCard, inBox, stID, stName, stReady
+}
+
+// UpdateWidgetDispatchHover checks live OS cursor position against cached Station Dock geometry (0 main-thread hops on steady state).
+func (c *Controller) UpdateWidgetDispatchHover() (inside bool, inDockBox bool, stationID string, stationName string, ready bool) {
+	return c.hitTestWidgetDispatchCursor()
+}
+
+// ClaimWidgetDispatchDrop atomically claims a pending drag drop (deduplicated with the native Win32 drag tracker).
+func (c *Controller) ClaimWidgetDispatchDrop() (claimed bool, inside bool, stationID string, stationName string, ready bool) {
+	if c == nil {
+		return false, false, "", "", false
+	}
+	hitCard, _, stID, stName, stReady := c.hitTestWidgetDispatchCursor()
+	c.widgetMu.Lock()
+	if !c.widgetDispatchOpen || c.widgetDispatchOnDrop == nil {
+		c.widgetMu.Unlock()
+		return false, false, "", "", false
+	}
+	// Claim ownership so the native tracker won't also fire onDrop!
+	c.widgetDispatchOnDrop = nil
+	if c.widgetDispatchStopCh != nil {
+		close(c.widgetDispatchStopCh)
+		c.widgetDispatchStopCh = nil
+	}
+	c.widgetMu.Unlock()
+	return true, hitCard, stID, stName, stReady
+}
+
+// computeDispatchPreflightBounds centers a generous interactive Dispatch Preflight modal on the active screen.
+func (c *Controller) computeDispatchPreflightBounds() mygo.Rectangle {
+	var ref mygo.Rectangle
+	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() {
+		ref = ww.Bounds()
+	}
+	wa := findWidgetDisplayWorkArea(ref)
+	w := 880
+	h := 630
+	if w > wa.Width-40 {
+		w = maxInt(560, wa.Width-40)
+	}
+	if h > wa.Height-40 {
+		h = maxInt(460, wa.Height-40)
+	}
+	return mygo.Rectangle{
+		X:      wa.X + (wa.Width-w)/2,
+		Y:      wa.Y + (wa.Height-h)/2,
+		Width:  w,
+		Height: h,
+	}
+}
+
+// TransitionWidgetDispatchToPreflight switches the centered Floating Station Dock into the interactive
+// StarHelm-matched "派发前补充信息" confirmation dialog without ever opening the main StarHelm window!
+func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any) {
+	if c == nil || c.quitting.Load() {
+		return
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	c.widgetMu.Lock()
+	if c.widgetDispatchHideTmr != nil {
+		c.widgetDispatchHideTmr.Stop()
+		c.widgetDispatchHideTmr = nil
+	}
+	if c.widgetDispatchStopCh != nil {
+		close(c.widgetDispatchStopCh)
+		c.widgetDispatchStopCh = nil
+	}
+	c.widgetDispatchGen++
+	gen := c.widgetDispatchGen
+	c.widgetDispatchOpen = true
+	c.widgetDispatchOpenFlag.Store(true)
+	c.widgetDispatchDragGen.Store(0)
+	c.widgetDispatchNoAct = false
+	c.widgetDispatchPreflight = true
+	c.widgetDispatchTaskIDs = nil
+	c.widgetDispatchPayload = payload
+	c.widgetDispatchCards = nil
+	c.widgetDispatchDockBox = WidgetDispatchBox{}
+	c.widgetDispatchPhysValid = false
+	c.widgetDispatchLastHover = ""
+	c.widgetDispatchOnDrop = nil
+	c.widgetMu.Unlock()
+
+	mygo.RunOnMain(func() {
+		c.widgetMu.Lock()
+		stillValid := c.widgetDispatchOpen && c.widgetDispatchGen == gen
+		ready := c.widgetDispatchReady
+		cfgSnap := c.widgetCfg
+		c.widgetMu.Unlock()
+		if !stillValid {
+			return
+		}
+		bounds := c.computeDispatchPreflightBounds()
+		wdp := c.ensureWidgetDispatchWindowMain(bounds)
+		if wdp == nil || wdp.IsDestroyed() {
+			c.widgetMu.Lock()
+			if c.widgetDispatchGen == gen {
+				c.widgetDispatchOpen = false
+				c.widgetDispatchOpenFlag.Store(false)
+				c.widgetDispatchPreflight = false
+				c.widgetDispatchPayload = nil
+				c.widgetDispatchTaskIDs = nil
+			}
+			c.widgetMu.Unlock()
+			return
+		}
+		wdp.SetBounds(bounds)
+		if ready {
+			c.widgetMu.Lock()
+			if c.widgetDispatchGen == gen {
+				c.widgetDispatchPayload = nil
+			}
+			c.widgetMu.Unlock()
+			showWidgetDispatchNative(wdp, false)
+			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
+			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-preflight", Payload: payload})
+		}
+	})
+}
+
+// FlashWidgetDispatchResultAndClose displays a crisp dispatch confirmation pulse inside the Dock, then hides it cleanly (generation-guarded!).
+func (c *Controller) FlashWidgetDispatchResultAndClose(payload map[string]any, delay time.Duration) {
+	if c == nil {
+		return
+	}
+	if delay <= 0 {
+		c.CloseWidgetDispatch(0)
+		return
+	}
+	c.widgetMu.Lock()
+	gen := c.widgetDispatchGen
+	if c.widgetDispatchStopCh != nil {
+		close(c.widgetDispatchStopCh)
+		c.widgetDispatchStopCh = nil
+	}
+	c.widgetDispatchOnDrop = nil
+	if c.widgetDispatchHideTmr != nil {
+		c.widgetDispatchHideTmr.Stop()
+	}
+	c.widgetDispatchHideTmr = time.AfterFunc(delay, func() {
+		c.widgetMu.Lock()
+		if c.widgetDispatchGen != gen {
+			c.widgetMu.Unlock()
+			return
+		}
+		closeGen := c.closeWidgetDispatchLocked()
+		c.widgetMu.Unlock()
+		c.hideWidgetDispatchOnMain(closeGen)
+	})
+	c.widgetMu.Unlock()
+
+	wdp := c.widgetDispatchWin.Load()
+	if wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() {
+		mygo.RunOnMain(func() {
+			c.widgetMu.Lock()
+			sameGen := c.widgetDispatchGen == gen && c.widgetDispatchOpen
+			c.widgetMu.Unlock()
+			if sameGen && !wdp.IsDestroyed() {
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-result", Payload: payload})
+			}
+		})
+	}
+}
+
 // syncDetailDockMain keeps the companion detail window neatly docked beside widgetWin when widgetWin moves or resizes,
 // while strictly preserving widgetDetailWin's own independent width!
 // Must be called on the main thread.
@@ -1097,6 +1810,9 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 			return
 		}
 
+		c.widgetMu.Lock()
+		c.widgetDispatchSeq = 0
+		c.widgetMu.Unlock()
 		x, y, w, h := clampWidgetBoundsDIP(opts.X, opts.Y, opts.Width, opts.Height, opts.HasBounds)
 		winOpts := mygo.WindowOptions{
 			Title:             "星舵桌面待办",
@@ -1218,10 +1934,47 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 			}
 			c.widgetTrusted.Store(false)
 			c.widgetDetailTrusted.Store(false)
+			c.widgetCreateTrusted.Store(false)
+			c.widgetLightboxTrusted.Store(false)
+			c.widgetDispatchTrusted.Store(false)
+			if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
+				wdp.Destroy()
+			}
+			if wl := c.widgetLightboxWin.Swap(nil); wl != nil && !wl.IsDestroyed() {
+				wl.Destroy()
+			}
+			if wc := c.widgetCreateWin.Swap(nil); wc != nil && !wc.IsDestroyed() {
+				wc.Destroy()
+			}
 			if wd := c.widgetDetailWin.Swap(nil); wd != nil && !wd.IsDestroyed() {
 				wd.Destroy()
 			}
 			c.widgetMu.Lock()
+			c.widgetDispatchGen++
+			c.widgetDispatchOpen = false
+			c.widgetDispatchOpenFlag.Store(false)
+			c.widgetDispatchDragGen.Store(0)
+			c.widgetDispatchReady = false
+			c.widgetDispatchNoAct = false
+			c.widgetDispatchPreflight = false
+			c.widgetDispatchSeq = 0
+			c.widgetDispatchTaskIDs = nil
+			c.widgetDispatchPayload = nil
+			c.widgetDispatchCards = nil
+			c.widgetDispatchPhysValid = false
+			c.widgetDispatchOnDrop = nil
+			if c.widgetDispatchHideTmr != nil {
+				c.widgetDispatchHideTmr.Stop()
+				c.widgetDispatchHideTmr = nil
+			}
+			if c.widgetDispatchStopCh != nil {
+				close(c.widgetDispatchStopCh)
+				c.widgetDispatchStopCh = nil
+			}
+			c.widgetCreateOpen = false
+			c.widgetCreatePayload = nil
+			c.widgetLightboxOpen = false
+			c.widgetLightboxPayload = nil
 			c.widgetDetailOpen = false
 			c.widgetDetailOpenFlag.Store(false)
 			c.widgetDetailReady = false
@@ -1276,6 +2029,7 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 							c.ensureWidgetDetailWindowMain(dockRect, latest)
 							createRect, _ := c.computeCreateBounds()
 							c.ensureWidgetCreateWindowMain(createRect)
+							c.ensureWidgetDispatchWindowMain(c.computeDispatchBounds(4, false))
 						})
 					})
 				})
@@ -1313,6 +2067,28 @@ func (c *Controller) CloseWidget() {
 	c.widgetLightboxOpen = false
 	c.widgetLightboxMax = false
 	c.widgetLightboxPayload = nil
+	c.widgetDispatchOpen = false
+	c.widgetDispatchOpenFlag.Store(false)
+	c.widgetDispatchDragGen.Store(0)
+	c.widgetDispatchReady = false
+	c.widgetDispatchNoAct = false
+	c.widgetDispatchPreflight = false
+	c.widgetDispatchSeq = 0
+	c.widgetDispatchGen++
+	c.widgetDispatchTaskIDs = nil
+	c.widgetDispatchPayload = nil
+	c.widgetDispatchCards = nil
+	c.widgetDispatchPhysValid = false
+	c.widgetDispatchLastHover = ""
+	c.widgetDispatchOnDrop = nil
+	if c.widgetDispatchHideTmr != nil {
+		c.widgetDispatchHideTmr.Stop()
+		c.widgetDispatchHideTmr = nil
+	}
+	if c.widgetDispatchStopCh != nil {
+		close(c.widgetDispatchStopCh)
+		c.widgetDispatchStopCh = nil
+	}
 	c.widgetModalExpanded = false
 	c.widgetModalExtraW = 0
 	c.widgetModalExtraH = 0
@@ -1332,6 +2108,10 @@ func (c *Controller) CloseWidget() {
 		c.widgetDetailTrusted.Store(false)
 		c.widgetCreateTrusted.Store(false)
 		c.widgetLightboxTrusted.Store(false)
+		c.widgetDispatchTrusted.Store(false)
+		if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
+			wdp.Destroy()
+		}
 		if wl := c.widgetLightboxWin.Swap(nil); wl != nil && !wl.IsDestroyed() {
 			wl.Destroy()
 		}
@@ -1360,7 +2140,7 @@ func (c *Controller) PreviewWidgetOpacity(opacity int) {
 	}
 	c.widgetMu.Lock()
 	c.widgetCfg.Opacity = opacity
-	needEmit := c.widgetDetailOpen || c.widgetCreateOpen
+	needEmit := c.widgetDetailOpen || c.widgetCreateOpen || c.widgetDispatchOpen
 	c.widgetMu.Unlock()
 	if !needEmit || !c.widgetOpacityPending.CompareAndSwap(false, true) {
 		return
@@ -1374,6 +2154,7 @@ func (c *Controller) PreviewWidgetOpacity(opacity int) {
 		latestOp := c.widgetCfg.Opacity
 		detailOpen := c.widgetDetailOpen
 		createOpen := c.widgetCreateOpen
+		dispatchOpen := c.widgetDispatchOpen
 		c.widgetMu.Unlock()
 		payload := map[string]any{"opacity": latestOp}
 		if detailOpen {
@@ -1384,6 +2165,11 @@ func (c *Controller) PreviewWidgetOpacity(opacity int) {
 		if createOpen {
 			if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() {
 				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:opacity", Payload: payload})
+			}
+		}
+		if dispatchOpen {
+			if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() {
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:opacity", Payload: payload})
 			}
 		}
 	})
@@ -1412,41 +2198,55 @@ func (c *Controller) ApplyWidgetOptions(opts WidgetOptions) {
 	}
 	boundsChanged := opts.HasBounds && (opts.X != prev.X || opts.Y != prev.Y || opts.Width != prev.Width || opts.Height != prev.Height)
 	pinChanged := opts.PinMode != prev.PinMode
+	lockChanged := opts.Locked != prev.Locked
 	mygo.RunOnMain(func() {
 		ww := c.widgetWin.Load()
 		if ww == nil || ww.IsDestroyed() {
 			return
 		}
-		ww.SetResizable(!opts.Locked)
-		ww.SetMovable(!opts.Locked)
+		if lockChanged {
+			ww.SetResizable(!opts.Locked)
+			ww.SetMovable(!opts.Locked)
+		}
 		c.widgetMu.Lock()
+		latestOpts := c.widgetCfg
 		modalExpanded := c.widgetModalExpanded
 		detailOpen := c.widgetDetailOpen
 		createOpen := c.widgetCreateOpen
+		if boundsChanged && !modalExpanded {
+			c.widgetSuppressUntil = time.Now().Add(450 * time.Millisecond)
+		}
 		c.widgetMu.Unlock()
 		if boundsChanged && !modalExpanded {
-			cx, cy, cw, ch := clampWidgetBoundsDIP(opts.X, opts.Y, opts.Width, opts.Height, true)
+			cx, cy, cw, ch := clampWidgetBoundsDIP(latestOpts.X, latestOpts.Y, latestOpts.Width, latestOpts.Height, true)
 			ww.SetBounds(mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch})
 			c.syncDetailDockMain(ww.Bounds())
 		}
 		if pinChanged {
-			applyWidgetNativeStyle(ww, opts.PinMode)
+			applyWidgetNativeStyle(ww, latestOpts.PinMode)
 		}
-		_ = appEvent.Emit(ww, AppEventPayload{Event: "widget:config", Payload: opts})
+		_ = appEvent.Emit(ww, AppEventPayload{Event: "widget:config", Payload: latestOpts})
 
 		if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() {
-			wd.SetResizable(!opts.Locked)
-			wd.SetMovable(!opts.Locked)
+			if lockChanged {
+				wd.SetResizable(!latestOpts.Locked)
+				wd.SetMovable(!latestOpts.Locked)
+			}
 			if pinChanged && detailOpen {
-				applyWidgetNativeStyle(wd, opts.PinMode)
+				applyWidgetNativeStyle(wd, latestOpts.PinMode)
 			}
 			if detailOpen && c.widgetDetailTrusted.Load() {
-				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:config", Payload: opts})
+				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:config", Payload: latestOpts})
 			}
 		}
 		if createOpen {
 			if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() {
-				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:config", Payload: opts})
+				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:config", Payload: latestOpts})
+			}
+		}
+		if c.widgetDispatchOpenFlag.Load() {
+			if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() {
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: latestOpts})
 			}
 		}
 	})

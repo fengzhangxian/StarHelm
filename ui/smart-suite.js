@@ -1639,7 +1639,11 @@
             <span>前置完结后自动派发</span>
           </label>
           ${(C()?.canFeature ? C().canFeature('gitWorkbench') : true) ? (() => {
-            const hasPfRepo = Boolean(normalizePreflightRepo($('#pfRepoSel')?.value ?? t?.repo ?? ''));
+            const pfRepoEl = $('#pfRepo');
+            const pfSelOpt = pfRepoEl && pfRepoEl.selectedIndex >= 0 ? pfRepoEl.options[pfRepoEl.selectedIndex] : null;
+            const hasPfRepo = pfRepoEl
+              ? (Boolean(normalizePreflightRepo(pfRepoEl.value)) && pfSelOpt?.dataset?.git === '1')
+              : Boolean(normalizePreflightRepo(t?.repoPath ?? '') && t?.isCodeTask);
             return `
           <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:${hasPfRepo ? 'pointer' : 'not-allowed'};opacity:${hasPfRepo ? '1' : '0.48'}" title="${hasPfRepo ? '为本次任务创建独立 Git Worktree 隔离改动' : '仅选择代码仓库时支持独立 Worktree'}">
             <input type="checkbox" id="smPfUseWorktree"${hasPfRepo && st.useWorktree ? ' checked' : ''}${hasPfRepo ? '' : ' disabled'} />
@@ -1736,7 +1740,7 @@
     if (depSel) S.pfState.dependsOnTaskId = depSel.value || '';
     if (depAuto) S.pfState.autoDispatchOnDep = Boolean(depAuto.checked);
     if (crossCb) S.pfState.autoCrossReview = Boolean(crossCb.checked);
-    if (wtCb) S.pfState.useWorktree = Boolean(wtCb.checked);
+    if (wtCb) S.pfState.useWorktree = Boolean(wtCb.checked && !wtCb.disabled);
     const refCbs = $$('[data-sm-pf-ref]');
     if (refCbs.length) {
       S.pfState.referenceTaskIds = refCbs.filter(cb => cb.checked).map(cb => cb.dataset.smPfRef);
@@ -9978,8 +9982,20 @@
       return;
     }
 
-    // Dispatch modal repo changed -> re-run preflight conflict/repo check
+    // Dispatch modal repo changed -> sync Worktree availability immediately & re-run preflight conflict/repo check
     if (t.id === 'pfRepo' && $('#dispatchModal')?.classList.contains('open') && S.pfTaskId) {
+      const selOpt = t.selectedIndex >= 0 ? t.options[t.selectedIndex] : null;
+      const isGitRepo = Boolean(normalizePreflightRepo(t.value)) && selOpt?.dataset?.git === '1';
+      const wtCb = $('#smPfUseWorktree');
+      if (wtCb) {
+        wtCb.disabled = !isGitRepo;
+        if (!isGitRepo) { wtCb.checked = false; S.pfState.useWorktree = false; }
+        const lbl = wtCb.closest('label');
+        if (lbl) {
+          lbl.style.cursor = isGitRepo ? 'pointer' : 'not-allowed';
+          lbl.style.opacity = isGitRepo ? '1' : '0.48';
+        }
+      }
       loadPreflightReport(S.pfTaskId, t.value);
       return;
     }

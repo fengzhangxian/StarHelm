@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -194,6 +195,15 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 	cleanReq.TaskIDs = []string{taskID}
 	cleanReq.StationID = station.ID
 	cleanReq.Strategy = "single"
+	if cleanReq.IsCodeTask {
+		rp := strings.TrimSpace(cleanReq.RepoPath)
+		if rp == "" {
+			return nil, errors.New("代码类任务必须选择有效的本地代码仓库")
+		}
+		if info, stErr := os.Stat(rp); stErr != nil || !info.IsDir() {
+			return nil, fmt.Errorf("所选代码仓库路径不存在或不是目录：%s", rp)
+		}
+	}
 
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusQueued {

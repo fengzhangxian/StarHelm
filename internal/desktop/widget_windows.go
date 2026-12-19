@@ -19,10 +19,22 @@ var (
 	procEnumWins   = user32Widget.NewProc("EnumWindows")
 	procGetWinLong = user32Widget.NewProc("GetWindowLongPtrW")
 	procSetWinLong = user32Widget.NewProc("SetWindowLongPtrW")
-	procSetWinPos  = user32Widget.NewProc("SetWindowPos")
-	procDwmSetAttr = dwmapiWidget.NewProc("DwmSetWindowAttribute")
+	procSetWinPos   = user32Widget.NewProc("SetWindowPos")
+	procGetCurPos   = user32Widget.NewProc("GetCursorPos")
+	procGetWinRect  = user32Widget.NewProc("GetWindowRect")
+	procIsWinVis    = user32Widget.NewProc("IsWindowVisible")
+	procGetAsyncKey = user32Widget.NewProc("GetAsyncKeyState")
+	procDwmSetAttr  = dwmapiWidget.NewProc("DwmSetWindowAttribute")
 	procDwmExtend  = dwmapiWidget.NewProc("DwmExtendFrameIntoClientArea")
 )
+
+type widgetPoint struct {
+	X, Y int32
+}
+
+type widgetRect struct {
+	Left, Top, Right, Bottom int32
+}
 
 type dwmMargins struct {
 	Left, Right, Top, Bottom int32
@@ -36,12 +48,15 @@ const (
 	wsSysMenu              = 0x00080000
 	wsExToolWindow         = 0x00000080
 	wsExAppWindow          = 0x00040000
+	wsExNoActivate         = 0x08000000
+	hwndTopMost            = ^uintptr(0)  // -1 (HWND_TOPMOST)
 	hwndBottom             = uintptr(1)
 	swpNoSize              = 0x0001
 	swpNoMove              = 0x0002
 	swpNoZOrder            = 0x0004
 	swpNoActivate          = 0x0010
 	swpFrameChanged        = 0x0020
+	swpShowWindow          = 0x0040
 	dwmwaNCRenderingPolicy = 2
 	dwmncrpDisabled        = 1
 	dwmwaWindowCornerPref  = 33
@@ -174,4 +189,95 @@ func applyWidgetNativeStyle(win *mygo.Window, pinMode string) {
 			_, _, _ = procSetWinPos.Call(hwnd, hwndBottom, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpFrameChanged)
 		}
 	}
+}
+
+// showWidgetDispatchNative shows the floating Station Dock window topmost.
+// When noActivate is true (drag-out overlay mode), it enables native click-through (SetIgnoreMouseEvents)
+// and uses ShowInactive + WS_EX_NOACTIVATE so the active drag in widgetWin is NEVER interrupted or blurred!
+func showWidgetDispatchNative(win *mygo.Window, noActivate bool) {
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	applyWidgetNativeStyle(win, "topmost")
+	win.SetIgnoreMouseEvents(noActivate)
+	hwnd := win.NativeHandle()
+	if hwnd != 0 && procGetWinLong.Find() == nil && procSetWinLong.Find() == nil {
+		exStyle, _, _ := procGetWinLong.Call(hwnd, gwlExStyle)
+		var nextExStyle uintptr
+		if noActivate {
+			nextExStyle = (exStyle | wsExToolWindow | wsExNoActivate) &^ wsExAppWindow
+		} else {
+			nextExStyle = (exStyle | wsExToolWindow) &^ (wsExAppWindow | wsExNoActivate)
+		}
+		if nextExStyle != exStyle {
+			_, _, _ = procSetWinLong.Call(hwnd, gwlExStyle, nextExStyle)
+		}
+	}
+	if noActivate {
+		win.ShowInactive()
+		if hwnd != 0 && procSetWinPos.Find() == nil {
+			_, _, _ = procSetWinPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpFrameChanged|swpShowWindow)
+		}
+		return
+	}
+	win.Show()
+	win.Focus()
+	if hwnd != 0 && procSetWinPos.Find() == nil {
+		_, _, _ = procSetWinPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpFrameChanged)
+	}
+}
+
+// getWindowPhysicalRectMain reads a visible window's physical screen rect (must be called on the main thread).
+func getWindowPhysicalRectMain(win *mygo.Window) (widgetRect, bool) {
+	if win == nil || win.IsDestroyed() {
+		return widgetRect{}, false
+	}
+	hwnd := win.NativeHandle()
+	if hwnd == 0 || procGetWinRect.Find() != nil {
+		return widgetRect{}, false
+	}
+	if procIsWinVis.Find() == nil {
+		vis, _, _ := procIsWinVis.Call(hwnd)
+		if vis == 0 {
+			return widgetRect{}, false
+		}
+	}
+	var rc widgetRect
+	r, _, _ := procGetWinRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+	if r == 0 || rc.Right <= rc.Left || rc.Bottom <= rc.Top {
+		return widgetRect{}, false
+	}
+	return rc, true
+}
+
+// getCursorNormalizedInRect computes DPI-independent [0..1] cursor coordinates inside a cached physical rect (thread-safe, 0 main-thread hops).
+func getCursorNormalizedInRect(rc widgetRect) (inside bool, u float64, v float64) {
+	w := rc.Right - rc.Left
+	h := rc.Bottom - rc.Top
+	if w <= 0 || h <= 0 || procGetCurPos.Find() != nil {
+		return false, 0, 0
+	}
+	var pt widgetPoint
+	r, _, _ := procGetCurPos.Call(uintptr(unsafe.Pointer(&pt)))
+	if r == 0 {
+		return false, 0, 0
+	}
+	if pt.X < rc.Left || pt.X > rc.Right || pt.Y < rc.Top || pt.Y > rc.Bottom {
+		return false, 0, 0
+	}
+	return true, float64(pt.X-rc.Left) / float64(w), float64(pt.Y-rc.Top) / float64(h)
+}
+
+// isLeftMouseButtonDown reports whether the physical primary mouse button is currently pressed (thread-safe).
+func isLeftMouseButtonDown() bool {
+	if procGetAsyncKey.Find() != nil {
+		return false
+	}
+	v, _, _ := procGetAsyncKey.Call(0x01) // VK_LBUTTON
+	return (v & 0x8000) != 0
+}
+
+// supportsNativeDispatchTracker reports whether OS-level cursor + mouse button polling is available.
+func supportsNativeDispatchTracker() bool {
+	return procGetCurPos.Find() == nil && procGetAsyncKey.Find() == nil && procGetWinRect.Find() == nil
 }

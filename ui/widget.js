@@ -6,6 +6,7 @@
   const IS_DETAIL_WINDOW = PANE_MODE === 'detail';
   const IS_CREATE_WINDOW = PANE_MODE === 'create';
   const IS_LIGHTBOX_WINDOW = PANE_MODE === 'lightbox';
+  const IS_DISPATCH_WINDOW = PANE_MODE === 'dispatch';
 
   // Dimension 1: Pure Time Scope
   const TIME_VIEWS = [
@@ -62,6 +63,14 @@
     didaEnabled: false,
     tasks: [],
     defaultStationId: '',
+    selectedTaskIds: new Set(),
+    dispatchState: { taskIds: [], titles: [], stations: [], mode: 'drag', hoveredStationId: '', busy: false },
+    preflightState: null,
+    dispatchSeq: 0,
+    configPatchSeq: 0,
+    configPatchInFlight: 0,
+    configQueuedPatch: null,
+    createFromFileDrop: false,
     searchOpen: false,
     searchQuery: '',
     lastSyncAt: null,
@@ -223,13 +232,15 @@
 
   function normalizeFontSize(raw) {
     const v = String(raw || '').toLowerCase().trim();
-    if (v === 'sm' || v === 'md' || v === 'lg' || v === 'xl') return v;
+    if (v === 'sm' || v === 'small') return 'sm';
+    if (v === 'lg' || v === 'large') return 'lg';
+    if (v === 'xl' || v === 'xlarge') return 'xl';
     return 'md';
   }
 
   function normalizeThemeMode(raw) {
     const v = String(raw || '').toLowerCase().trim();
-    if (v === 'dark' || v === 'light' || v === 'auto') return v;
+    if (v === 'dark' || v === 'light') return v;
     return 'auto';
   }
 
@@ -513,7 +524,7 @@
     document.documentElement.style.setProperty('--w-opacity', (opacity / 100).toFixed(2));
     $('#widgetShell')?.classList.toggle('is-locked', Boolean(cfg.locked));
 
-    if (IS_DETAIL_WINDOW || IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW) return;
+    if (IS_DETAIL_WINDOW || IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW || IS_DISPATCH_WINDOW) return;
 
     const lockBtn = $('#wLockBtn');
     if (lockBtn) {
@@ -558,6 +569,7 @@
 
     const showDoneCheck = $('#wShowDoneCheck');
     if (showDoneCheck) showDoneCheck.classList.toggle('is-on', Boolean(cfg.showCompleted));
+    syncMultiSelectUI();
   }
 
   function triggerSmoothViewFade(mode) {
@@ -653,8 +665,9 @@
       <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
     </button>`;
     const isSel = state.selectedTaskId === t.id;
+    const isMultiSel = state.selectedTaskIds.has(t.id);
     return `
-      <div class="w-row ${done ? 'is-done' : ''} ${isSel ? 'is-selected' : ''}" data-task-id="${esc(t.id)}" role="listitem">
+      <div class="w-row ${done ? 'is-done' : ''} ${isSel ? 'is-selected' : ''} ${isMultiSel ? 'is-multi-selected' : ''}" data-task-id="${esc(t.id)}" role="listitem">
         <button type="button" class="w-cb ${prioClass(t.priority)} ${done ? 'is-checked' : ''}" data-toggle-id="${esc(t.id)}" data-done="${done ? '1' : '0'}" aria-label="${done ? '恢复待办' : '完成待办'}">
           ${done ? '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' : ''}
         </button>
@@ -690,7 +703,7 @@
       renderDetailPane();
       return;
     }
-    if (IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW) return;
+    if (IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW || IS_DISPATCH_WINDOW) return;
     renderStatusBar();
     if (!$('#wViewMenu')?.hidden) renderViewMenu();
     syncQuickTriggerLabel();
@@ -803,6 +816,224 @@
     }
 
     $('#wList').innerHTML = parts.join('');
+  }
+
+  // ── Chinese Lunar Calendar, 24 Solar Terms & Statutory Holiday Engine (Zero-Dep, Cached) ──
+  const SOLAR_TERM_NAMES = [
+    '小寒', '大寒', '立春', '雨水', '惊蛰', '春分',
+    '清明', '谷雨', '立夏', '小满', '芒种', '夏至',
+    '小暑', '大暑', '立秋', '处暑', '白露', '秋分',
+    '寒露', '霜降', '立冬', '小雪', '大雪', '冬至',
+  ];
+  const SOLAR_TERM_OFFSETS = [
+    0, 21208, 42467, 63836, 85337, 107014,
+    128867, 150921, 173149, 195551, 218072, 240693,
+    263343, 285989, 308563, 331033, 353350, 375494,
+    397447, 419210, 440795, 462224, 483532, 504758,
+  ];
+  const LUNAR_DAY_CN = [
+    '', '初一', '初二', '初三', '初四', '初五', '初六', '初七', '初八', '初九', '初十',
+    '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十',
+    '廿一', '廿二', '廿三', '廿四', '廿五', '廿六', '廿七', '廿八', '廿九', '三十',
+  ];
+  const SOLAR_HOLIDAYS_MAJOR = {
+    '01-01': '元旦',
+    '05-01': '劳动节',
+    '10-01': '国庆节',
+  };
+  const SOLAR_FESTIVALS = {
+    '02-14': '情人节',
+    '03-08': '妇女节',
+    '04-01': '愚人节',
+    '05-04': '青年节',
+    '06-01': '儿童节',
+    '07-01': '建党节',
+    '08-01': '建军节',
+    '09-10': '教师节',
+    '12-24': '平安夜',
+    '12-25': '圣诞节',
+  };
+  const LUNAR_HOLIDAYS_MAJOR = {
+    '正月-1': '春节',
+    '五月-5': '端午',
+    '八月-15': '中秋',
+  };
+  const LUNAR_FESTIVALS = {
+    '正月-15': '元宵',
+    '二月-2': '龙抬头',
+    '七月-7': '七夕',
+    '七月-15': '中元',
+    '九月-9': '重阳',
+    '腊月-8': '腊八',
+    '腊月-23': '小年',
+  };
+  // China State Council statutory holidays ('off') & makeup workdays ('work') for 2025-2027
+  const CN_STATUTORY_DAYS = (() => {
+    const m = Object.create(null);
+    const mark = (arr, kind) => { for (const d of arr) m[d] = kind; };
+    const range = (y, mo, d1, d2, kind) => {
+      for (let d = d1; d <= d2; d++) m[`${y}-${pad2(mo)}-${pad2(d)}`] = kind;
+    };
+    // 2025
+    mark(['2025-01-01'], 'off');
+    range(2025, 1, 28, 31, 'off'); range(2025, 2, 1, 4, 'off');
+    mark(['2025-01-26', '2025-02-08'], 'work');
+    range(2025, 4, 4, 6, 'off');
+    range(2025, 5, 1, 5, 'off'); mark(['2025-04-27'], 'work');
+    mark(['2025-05-31', '2025-06-01', '2025-06-02'], 'off');
+    range(2025, 10, 1, 8, 'off'); mark(['2025-09-28', '2025-10-11'], 'work');
+    // 2026 official State Council schedule
+    range(2026, 1, 1, 3, 'off'); mark(['2026-01-04'], 'work');
+    range(2026, 2, 15, 23, 'off'); mark(['2026-02-14', '2026-02-28'], 'work');
+    range(2026, 4, 4, 6, 'off');
+    range(2026, 5, 1, 5, 'off'); mark(['2026-05-09'], 'work');
+    range(2026, 6, 19, 21, 'off');
+    range(2026, 9, 25, 27, 'off');
+    range(2026, 10, 1, 7, 'off'); mark(['2026-09-20', '2026-10-10'], 'work');
+    return m;
+  })();
+
+  // Astronomical midnight-CST corrections for solar terms near 23:45-00:15 Beijing Time
+  const SOLAR_TERM_OVERRIDES = {
+    '2026': { '06-05': '芒种', '06-06': '' },
+  };
+
+  let _lunarFmt = null;
+  try {
+    _lunarFmt = new Intl.DateTimeFormat('zh-CN-u-ca-chinese', { month: 'long', day: 'numeric' });
+  } catch {
+    _lunarFmt = null;
+  }
+  const _solarTermYearCache = new Map();
+  const _calDayMetaCache = new Map();
+
+  function getSolarTermForDay(year, month1, day) {
+    let yearMap = _solarTermYearCache.get(year);
+    if (!yearMap) {
+      yearMap = Object.create(null);
+      for (let i = 0; i < 24; i++) {
+        const ms = 31556925974.7 * (year - 1900) + SOLAR_TERM_OFFSETS[i] * 60000 + Date.UTC(1900, 0, 6, 2, 5);
+        const dt = new Date(ms);
+        const m1 = Math.floor(i / 2) + 1;
+        yearMap[`${pad2(m1)}-${pad2(dt.getUTCDate())}`] = SOLAR_TERM_NAMES[i];
+      }
+      const ov = SOLAR_TERM_OVERRIDES[String(year)];
+      if (ov) {
+        for (const [k, v] of Object.entries(ov)) {
+          if (v) yearMap[k] = v;
+          else delete yearMap[k];
+        }
+      }
+      if (_solarTermYearCache.size > 16) _solarTermYearCache.clear();
+      _solarTermYearCache.set(year, yearMap);
+    }
+    return yearMap[`${pad2(month1)}-${pad2(day)}`] || '';
+  }
+
+  function getRawLunarParts(dateObj) {
+    if (!_lunarFmt) return null;
+    try {
+      const noon = new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate(), 12, 0, 0);
+      const parts = _lunarFmt.formatToParts(noon);
+      let month = '';
+      let dayNum = 0;
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i].type === 'month') month = parts[i].value;
+        else if (parts[i].type === 'day') dayNum = parseInt(parts[i].value, 10) || 0;
+      }
+      if (!month || !dayNum) return null;
+      return { month, dayNum };
+    } catch {
+      return null;
+    }
+  }
+
+  function getCalendarDayMeta(dateObj, ymd) {
+    const key = ymd || formatDateYMD(dateObj);
+    const cached = _calDayMetaCache.get(key);
+    if (cached) return cached;
+
+    const y = dateObj.getFullYear();
+    const m1 = dateObj.getMonth() + 1;
+    const d = dateObj.getDate();
+    const md = `${pad2(m1)}-${pad2(d)}`;
+    const restType = CN_STATUTORY_DAYS[key] || ''; // 'off' | 'work' | ''
+    const solarTerm = getSolarTermForDay(y, m1, d);
+    const lunar = getRawLunarParts(dateObj);
+
+    let lunarMonth = '';
+    let lunarDay = '';
+    let lunarFull = '';
+    let isEve = false;
+    let lunarKey = '';
+    if (lunar) {
+      lunarMonth = lunar.month === '十一月' ? '冬月' : lunar.month;
+      lunarDay = LUNAR_DAY_CN[lunar.dayNum] || String(lunar.dayNum);
+      lunarFull = `${lunar.month}${lunarDay}`;
+      lunarKey = `${lunar.month}-${lunar.dayNum}`;
+      if (lunar.month === '腊月' && lunar.dayNum >= 29) {
+        const tom = getRawLunarParts(addDays(dateObj, 1));
+        if (tom && tom.month === '正月' && tom.dayNum === 1) isEve = true;
+      }
+    }
+
+    let label = '';
+    let kind = 'lunar'; // 'holiday' | 'festival' | 'term' | 'lunar-month' | 'lunar'
+    if (isEve) {
+      label = '除夕';
+      kind = 'holiday';
+    } else if (LUNAR_HOLIDAYS_MAJOR[lunarKey]) {
+      label = LUNAR_HOLIDAYS_MAJOR[lunarKey];
+      kind = 'holiday';
+    } else if (SOLAR_HOLIDAYS_MAJOR[md]) {
+      label = SOLAR_HOLIDAYS_MAJOR[md];
+      kind = 'holiday';
+    } else if (solarTerm === '清明') {
+      label = '清明';
+      kind = 'holiday';
+    } else if (LUNAR_FESTIVALS[lunarKey]) {
+      label = LUNAR_FESTIVALS[lunarKey];
+      kind = 'festival';
+    } else if (SOLAR_FESTIVALS[md]) {
+      label = SOLAR_FESTIVALS[md];
+      kind = 'festival';
+    } else if (solarTerm) {
+      label = solarTerm;
+      kind = 'term';
+    } else if (lunar && lunar.dayNum === 1) {
+      label = lunarMonth;
+      kind = 'lunar-month';
+    } else if (lunarDay) {
+      label = lunarDay;
+      kind = 'lunar';
+    }
+
+    const meta = { label, kind, restType, lunarFull, solarTerm };
+    if (_calDayMetaCache.size > 400) _calDayMetaCache.clear();
+    _calDayMetaCache.set(key, meta);
+    return meta;
+  }
+
+  function renderCalendarAgenda(byDateMap) {
+    const byDate = byDateMap || state.calLastByDate || new Map();
+    const todayYMD = formatDateYMD(new Date());
+    const selDate = parseYMD(state.calSelectedYMD) || new Date();
+    const selTasks = byDate.get(state.calSelectedYMD) || [];
+    const isSelToday = state.calSelectedYMD === todayYMD;
+    const isSelTom = state.calSelectedYMD === formatDateYMD(addDays(new Date(), 1));
+    const relTag = isSelToday ? ' · 今天' : (isSelTom ? ' · 明天' : '');
+    const meta = getCalendarDayMeta(selDate, state.calSelectedYMD);
+    const festivalTag = (meta.kind === 'holiday' || meta.kind === 'festival' || meta.kind === 'term') ? ` · ${meta.label}` : '';
+    const lunarTag = meta.lunarFull ? ` · ${meta.lunarFull}` : '';
+    const restTag = meta.restType === 'off' ? ' · 休' : (meta.restType === 'work' ? ' · 班' : '');
+    $('#wCalAgendaTitle').textContent = `${selDate.getMonth() + 1}月${selDate.getDate()}日 ${WEEKDAYS_CN[selDate.getDay()]}${relTag}${festivalTag}${lunarTag}${restTag} (${selTasks.length})`;
+
+    const agendaEl = $('#wCalAgendaList');
+    if (selTasks.length === 0) {
+      agendaEl.innerHTML = `<div class="w-empty" style="padding:20px 12px">当日暂无匹配任务，点击上方输入框或双击日期快速创建</div>`;
+    } else {
+      agendaEl.innerHTML = selTasks.map(t => renderRow(t, isDoneTask(t), { hideDueYMD: state.calSelectedYMD })).join('');
+    }
   }
 
   function renderCalendar() {
@@ -958,12 +1189,23 @@
         const isWknd = colIdx >= 5;
         const dayTasks = byDate.get(ymd) || [];
         const overflow = overflowByCol[colIdx];
+        const meta = getCalendarDayMeta(d, ymd);
+        const lunarCls = meta.kind === 'holiday'
+          ? 'is-holiday'
+          : (meta.kind === 'festival' ? 'is-festival' : (meta.kind === 'term' ? 'is-term' : (meta.kind === 'lunar-month' ? 'is-lunar-month' : '')));
+        const restHtml = meta.restType === 'off'
+          ? '<span class="w-cal-rest is-off">休</span>'
+          : (meta.restType === 'work' ? '<span class="w-cal-rest is-work">班</span>' : '');
         const dotsHtml = dayTasks.slice(0, 3).map(t => `<span class="w-cal-dot ${prioClass(t.priority)}"></span>`).join('');
+        const cellTitle = [ymd, meta.lunarFull, (meta.kind !== 'lunar' && meta.kind !== 'lunar-month') ? meta.label : '', meta.restType === 'off' ? '法定节假日' : (meta.restType === 'work' ? '调休上班' : ''), '双击空白处新建任务'].filter(Boolean).join(' · ');
         return `
-          <div class="w-cal-cell ${isOther ? 'is-other-month' : ''} ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''} ${isWknd ? 'is-weekend' : ''}" data-cal-ymd="${ymd}">
+          <div class="w-cal-cell ${isOther ? 'is-other-month' : ''} ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''} ${isWknd ? 'is-weekend' : ''} ${meta.restType === 'off' ? 'is-holiday-off' : ''}" data-cal-ymd="${ymd}" title="${esc(cellTitle)}">
             <div class="w-cal-cell-top">
-              <span class="w-cal-num">${d.getDate()}</span>
-              ${overflow > 0 ? `<span class="w-cal-more">+${overflow}</span>` : ''}
+              <div class="w-cal-day-head">
+                <span class="w-cal-num">${d.getDate()}</span>
+                ${meta.label ? `<span class="w-cal-lunar ${lunarCls}">${esc(meta.label)}</span>` : ''}
+              </div>
+              ${(restHtml || overflow > 0) ? `<div class="w-cal-cell-badges">${restHtml}${overflow > 0 ? `<span class="w-cal-more">+${overflow}</span>` : ''}</div>` : ''}
             </div>
             ${dayTasks.length > 0 ? `<div class="w-cal-dots">${dotsHtml}</div>` : ''}
           </div>
@@ -974,6 +1216,7 @@
         const t = seg.task;
         const done = isDoneTask(t);
         const justDropped = state.calJustDroppedTaskId && state.calJustDroppedTaskId === t.id;
+        const isMultiSel = state.selectedTaskIds.has(t.id);
         const cls = [
           'w-cal-bar',
           prioClass(t.priority),
@@ -982,20 +1225,22 @@
           seg.endsAfter ? 'cont-right' : '',
           done ? 'is-done' : '',
           justDropped ? 'is-just-dropped' : '',
+          isMultiSel ? 'is-multi-selected' : '',
         ].filter(Boolean).join(' ');
         const tip = seg.span.isMultiDay
           ? `${t.title}（${seg.span.startYmd} ~ ${seg.span.endYmd}，拖动可平移日期，拖左右边可调跨度）`
           : `${t.title}（拖动可换日期，拖左右边可拉成跨多天）`;
         const leftHandle = !seg.startsBefore ? '<span class="w-cal-bar-handle is-left" data-cal-resize="start" title="拖动调整开始日期"></span>' : '';
         const rightHandle = !seg.endsAfter ? '<span class="w-cal-bar-handle is-right" data-cal-resize="end" title="拖动调整结束日期"></span>' : '';
-        return `<button type="button" class="${cls}" style="grid-column:${seg.cStart + 1} / span ${seg.colSpan};grid-row:${seg.laneIdx + 1}" data-cal-task-id="${esc(t.id)}" data-cal-bar-ymd="${wk.ymds[seg.cStart]}" data-cal-start="${seg.span.startYmd}" data-cal-end="${seg.span.endYmd}" data-cal-multi="${seg.span.isMultiDay ? '1' : '0'}" title="${esc(tip)}">${leftHandle}${seg.startsBefore ? '<span class="w-cal-bar-cont">‹</span>' : ''}<span class="w-cal-bar-txt">${esc(t.title)}</span>${seg.endsAfter ? '<span class="w-cal-bar-cont">›</span>' : ''}${rightHandle}</button>`;
+        return `<button type="button" class="${cls}" style="grid-column:${seg.cStart + 1} / span ${seg.colSpan};grid-row:${seg.laneIdx + 1}" data-cal-task-id="${esc(t.id)}" data-cal-bar-ymd="${wk.ymds[seg.cStart]}" data-cal-start="${seg.span.startYmd}" data-cal-end="${seg.span.endYmd}" data-cal-multi="${seg.span.isMultiDay ? '1' : '0'}" data-cal-lane="${seg.laneIdx}" data-cal-wk="${wk.startYmd}" title="${esc(tip)}">${leftHandle}${seg.startsBefore ? '<span class="w-cal-bar-cont">‹</span>' : ''}<span class="w-cal-bar-txt">${esc(t.title)}</span>${seg.endsAfter ? '<span class="w-cal-bar-cont">›</span>' : ''}${rightHandle}</button>`;
       }).join('');
 
       const usedLanes = placed.reduce((acc, s) => Math.max(acc, s.laneIdx + 1), 0);
-      const laneH = Math.round(18 * (document.documentElement.dataset.fs === 'xl' ? 1.2 : (document.documentElement.dataset.fs === 'lg' ? 1.1 : 1))) + 2;
+      const fs = document.documentElement.dataset.fs;
+      const laneH = Math.round(18 * (fs === 'xl' ? 1.2 : (fs === 'lg' ? 1.1 : (fs === 'sm' ? 0.9 : 1)))) + 2;
       const minH = Math.max(state.calCollapsedWeek ? 86 : 70, 29 + usedLanes * laneH + 9);
       return `
-        <div class="w-cal-week" style="min-height:${minH}px">
+        <div class="w-cal-week" data-wk-start="${wk.startYmd}" data-wk-end="${wk.endYmd}" data-wk-ymds="${wk.ymds.join(',')}" style="min-height:${minH}px">
           <div class="w-cal-week-bg">${cellsHtml}</div>
           <div class="w-cal-week-bars">${barsHtml}</div>
         </div>
@@ -1003,20 +1248,8 @@
     }).join('');
 
     gridEl.innerHTML = weeksHtml;
-
-    const selDate = parseYMD(state.calSelectedYMD) || new Date();
-    const selTasks = byDate.get(state.calSelectedYMD) || [];
-    const isSelToday = state.calSelectedYMD === todayYMD;
-    const isSelTom = state.calSelectedYMD === formatDateYMD(addDays(new Date(), 1));
-    const relTag = isSelToday ? ' · 今天' : (isSelTom ? ' · 明天' : '');
-    $('#wCalAgendaTitle').textContent = `${selDate.getMonth() + 1}月${selDate.getDate()}日 ${WEEKDAYS_CN[selDate.getDay()]}${relTag} (${selTasks.length})`;
-
-    const agendaEl = $('#wCalAgendaList');
-    if (selTasks.length === 0) {
-      agendaEl.innerHTML = `<div class="w-empty" style="padding:20px 12px">当日暂无匹配任务，点击上方输入框或双击日期快速创建</div>`;
-    } else {
-      agendaEl.innerHTML = selTasks.map(t => renderRow(t, isDoneTask(t), { hideDueYMD: state.calSelectedYMD })).join('');
-    }
+    state.calLastByDate = byDate;
+    renderCalendarAgenda(byDate);
 
     const cntBadge = $('#wSearchCount');
     if (cntBadge) {
@@ -2050,10 +2283,11 @@
     }
     const syncBtn = $('#wSyncBtn');
     if (spin && syncBtn) syncBtn.classList.add('is-spinning');
+    const patchSeqAtStart = state.configPatchSeq;
     try {
       const res = await callBackend('getDesktopWidgetState');
       if (res) {
-        if (res.config) {
+        if (res.config && state.configPatchInFlight === 0 && state.configPatchSeq === patchSeqAtStart) {
           state.config = {
             ...state.config,
             ...res.config,
@@ -2069,6 +2303,13 @@
         if (typeof res.didaEnabled === 'boolean') state.didaEnabled = res.didaEnabled;
         if (!IS_DETAIL_WINDOW && Array.isArray(res.tasks)) state.tasks = res.tasks;
         state.defaultStationId = String(res.defaultStationId || '');
+        if (state.selectedTaskIds.size > 0) {
+          const validIds = new Set(state.tasks.map(t => t.id));
+          for (const id of Array.from(state.selectedTaskIds)) {
+            if (!validIds.has(id)) state.selectedTaskIds.delete(id);
+          }
+          syncMultiSelectUI();
+        }
         state.lastSyncAt = new Date();
       }
       applyConfigUI();
@@ -2076,7 +2317,7 @@
         if (state.selectedTaskId && !state.detailEditingDesc) {
           await loadDetailTask(state.selectedTaskId, state.detailSide, false);
         }
-      } else if (!IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) {
+      } else if (!IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW && !IS_DISPATCH_WINDOW) {
         if (state.calDragging) {
           state.pendingRefreshAfterDrag = true;
         } else {
@@ -2148,18 +2389,31 @@
     `).join('');
   }
 
-  async function addFilesToCreateModal(fileList) {
+  async function readFilesToStagedAttachments(fileList, maxBytes = 20 * 1024 * 1024, maxTotalBytes = 28 * 1024 * 1024, opts = {}) {
     const files = Array.from(fileList || []);
-    if (!files.length) return;
-    let added = 0;
+    const staged = [];
+    const maxCount = Number(opts.maxCount) > 0 ? Number(opts.maxCount) : 20;
+    const existingCount = Math.max(0, Number(opts.existingCount) || 0);
+    const includePreview = opts.includePreview !== false;
+    let totalBytes = Math.max(0, Number(opts.existingBytes) || 0);
+    let skippedZero = 0;
+    let skippedUnreadable = 0;
     for (const file of files) {
-      if (state.stagedAttachments.length >= 20) {
-        showToast('单次最多附加 20 个图片或文件');
+      if (existingCount + staged.length >= maxCount) {
+        showToast(`单次最多附加 ${maxCount} 个图片或文件`);
         break;
       }
-      if (file.size > 20 * 1024 * 1024) {
-        showToast(`文件过大（超过 20MB）：${file.name}`);
+      if (file.size <= 0) {
+        skippedZero++;
         continue;
+      }
+      if (file.size > maxBytes) {
+        showToast(`文件过大（超过 ${Math.round(maxBytes / (1024 * 1024))}MB）：${file.name}`);
+        continue;
+      }
+      if (totalBytes + file.size > maxTotalBytes) {
+        showToast(`总附件体积超过 ${Math.round(maxTotalBytes / (1024 * 1024))}MB 上限，已跳过剩余文件`);
+        break;
       }
       const dataUrl = await new Promise((resolve, reject) => {
         const fr = new FileReader();
@@ -2167,28 +2421,65 @@
         fr.onerror = () => reject(new Error('读取失败'));
         fr.readAsDataURL(file);
       }).catch(() => '');
-      if (!dataUrl) continue;
+      if (!dataUrl) {
+        skippedUnreadable++;
+        continue;
+      }
       const comma = dataUrl.indexOf(',');
       const dataBase64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      if (!dataBase64) {
+        skippedZero++;
+        continue;
+      }
       const mimeType = file.type || 'application/octet-stream';
       const isImg = /^image\//i.test(mimeType);
       const ext = isImg ? (mimeType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') : '';
       const name = file.name && file.name !== 'image.png'
         ? file.name
-        : `paste_${Date.now()}_${state.stagedAttachments.length + 1}.${ext || 'png'}`;
-      state.stagedAttachments.push({
+        : `paste_${Date.now()}_${staged.length + 1}.${ext || 'png'}`;
+      totalBytes += file.size || 0;
+      let previewUrl = '';
+      let isBlobPreview = false;
+      if (includePreview && isImg) {
+        if (opts.useObjectUrl && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          try {
+            previewUrl = URL.createObjectURL(file);
+            isBlobPreview = true;
+          } catch { previewUrl = ''; }
+        } else {
+          previewUrl = dataUrl;
+        }
+      }
+      staged.push({
         id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         name,
         mimeType,
         size: file.size || 0,
         dataBase64,
-        previewUrl: isImg ? dataUrl : '',
+        previewUrl,
+        isBlobPreview,
       });
-      added++;
     }
-    if (added > 0) {
+    if (staged.length === 0) {
+      if (skippedUnreadable > 0) showToast('暂不支持直接拖入文件夹或不可读文件');
+      else if (skippedZero > 0) showToast('跳过空文件（0 字节），请拖入有效文件或图片');
+    }
+    return staged;
+  }
+
+  async function addFilesToCreateModal(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const avail = Math.max(0, 20 - state.stagedAttachments.length);
+    if (avail === 0) {
+      showToast('单次最多附加 20 个图片或文件');
+      return;
+    }
+    const items = await readFilesToStagedAttachments(files.slice(0, avail), 20 * 1024 * 1024);
+    if (items.length > 0) {
+      state.stagedAttachments.push(...items);
       renderCreateAttachments();
-      showToast(`已附加 ${added} 个文件`);
+      showToast(`已附加 ${items.length} 个文件`);
     }
   }
 
@@ -2234,13 +2525,67 @@
     renderCreateMdMode();
   }
 
-  function openCreateModal(presetDateYMD = '', presetStartYMD = '') {
+  function openCreateModal(presetDateYMD = '', presetStartYMD = '', extraOpts = {}) {
     closePopovers();
+    const presetAttachments = Array.isArray(extraOpts?.presetAttachments) ? extraOpts.presetAttachments : [];
+    const presetTitle = String(extraOpts?.presetTitle || '');
+    const applyExtraPresets = () => {
+      if (presetAttachments.length > 0 || presetTitle) {
+        const curTitle = String($('#wQuickTitle')?.value || '').trim();
+        const curDesc = String($('#wQuickDesc')?.value || '').trim();
+        const hasUnsavedUserDraft = !state.createFromFileDrop && Boolean(curTitle || curDesc || state.stagedAttachments.length > 0);
+        if (!hasUnsavedUserDraft) {
+          resetCreateForm();
+        }
+        if (presetAttachments.length > 0) {
+          const normalized = presetAttachments.slice(0, Math.max(0, 20 - state.stagedAttachments.length)).map((att, idx) => {
+            const mimeType = String(att.mimeType || 'application/octet-stream');
+            const dataBase64 = String(att.dataBase64 || '');
+            const previewUrl = att.previewUrl
+              ? String(att.previewUrl)
+              : (/^image\//i.test(mimeType) && dataBase64 ? `data:${mimeType};base64,${dataBase64}` : '');
+            return {
+              id: att.id || `att_${Date.now()}_${idx}`,
+              name: String(att.name || `文件_${idx + 1}`),
+              mimeType,
+              size: Number(att.size || 0),
+              dataBase64,
+              previewUrl,
+            };
+          });
+          state.stagedAttachments.push(...normalized);
+        }
+        state.createFromFileDrop = !hasUnsavedUserDraft;
+        applyCreateFormPresets(presetDateYMD, presetStartYMD);
+        if (presetTitle && $('#wQuickTitle') && !hasUnsavedUserDraft) {
+          $('#wQuickTitle').value = presetTitle;
+          setTimeout(() => { $('#wQuickTitle')?.focus(); $('#wQuickTitle')?.select(); }, 30);
+          return;
+        }
+      } else {
+        if (state.createFromFileDrop) {
+          resetCreateForm();
+          state.createFromFileDrop = false;
+        }
+        applyCreateFormPresets(presetDateYMD, presetStartYMD);
+      }
+      setTimeout(() => $('#wQuickTitle')?.focus(), 25);
+    };
     if (!IS_CREATE_WINDOW) {
+      // Strip previewUrl before IPC (reconstructed from mimeType + dataBase64 in IS_CREATE_WINDOW -> 50% less IPC RAM!)
+      const ipcAttachments = presetAttachments.map(att => ({
+        id: att.id,
+        name: att.name,
+        mimeType: att.mimeType,
+        size: att.size,
+        dataBase64: att.dataBase64,
+      }));
       // Open centered, draggable, 8-edge resizable dedicated window (星舵新建任务)!
       callBackend('openDesktopWidgetCreate', {
         presetDue: presetDateYMD || '',
         presetStart: presetStartYMD || '',
+        presetTitle,
+        presetAttachments: ipcAttachments,
         colorMode: resolveEffectiveColorMode(),
         fontSize: normalizeFontSize(state.config.fontSize),
         themeMode: normalizeThemeMode(state.config.themeMode),
@@ -2252,21 +2597,22 @@
         state.createMdMode = 'edit';
         $('#wCreateModal').classList.remove('is-expanded');
         $('#wCreateBackdrop').hidden = false;
-        applyCreateFormPresets(presetDateYMD, presetStartYMD);
-        setTimeout(() => $('#wQuickTitle')?.focus(), 20);
+        applyExtraPresets();
       });
       return;
     }
     state.createOpen = true;
     state.createMdMode = 'edit';
     $('#wCreateBackdrop').hidden = false;
-    applyCreateFormPresets(presetDateYMD, presetStartYMD);
-    setTimeout(() => $('#wQuickTitle')?.focus(), 25);
+    applyExtraPresets();
   }
 
   async function closeCreateModal(clearDraft = false) {
     $('#wDatePopover').hidden = true;
-    if (clearDraft) resetCreateForm();
+    if (clearDraft || state.createFromFileDrop) {
+      resetCreateForm();
+      state.createFromFileDrop = false;
+    }
     if (IS_CREATE_WINDOW) {
       state.createOpen = false;
       await callBackend('closeDesktopWidgetCreate').catch(() => {});
@@ -2521,6 +2867,7 @@
   }
 
   async function updateConfig(patch, skipRender = false) {
+    ++state.configPatchSeq;
     const prevMode = normalizeMode(state.config.mode);
     state.config = { ...state.config, ...patch };
     applyConfigUI();
@@ -2529,21 +2876,46 @@
       renderMainContent();
       if (nextMode !== prevMode) triggerSmoothViewFade(nextMode);
     }
+    state.configQueuedPatch = { ...(state.configQueuedPatch || {}), ...patch };
+    if (state.configPatchInFlight > 0) return;
+    state.configPatchInFlight++;
     try {
-      const res = await callBackend('updateDesktopWidgetConfig', patch);
-      if (res?.config) {
-        state.config = {
-          ...state.config,
-          ...res.config,
-          view: normalizeTimeView(res.config.view),
-          statusFilter: normalizeStatusFilter(res.config.statusFilter),
-          mode: normalizeMode(res.config.mode),
-          drawerWidth: clampDrawerWidth(res.config.drawerWidth || state.config.drawerWidth),
-        };
-        applyConfigUI();
+      while (state.configQueuedPatch) {
+        const nextPatch = state.configQueuedPatch;
+        state.configQueuedPatch = null;
+        const sentSeq = state.configPatchSeq;
+        const res = await callBackend('updateDesktopWidgetConfig', nextPatch);
+        if (state.configQueuedPatch || sentSeq !== state.configPatchSeq) continue;
+        if (res?.config) {
+          const prev = state.config;
+          const merged = {
+            ...prev,
+            ...res.config,
+            view: normalizeTimeView(res.config.view),
+            statusFilter: normalizeStatusFilter(res.config.statusFilter),
+            mode: normalizeMode(res.config.mode),
+            fontSize: normalizeFontSize(res.config.fontSize ?? prev.fontSize),
+            themeMode: normalizeThemeMode(res.config.themeMode ?? prev.themeMode),
+            drawerWidth: clampDrawerWidth(res.config.drawerWidth || prev.drawerWidth),
+          };
+          const changed = merged.view !== prev.view
+            || merged.statusFilter !== prev.statusFilter
+            || merged.mode !== prev.mode
+            || merged.fontSize !== prev.fontSize
+            || merged.themeMode !== prev.themeMode
+            || merged.pinMode !== prev.pinMode
+            || Boolean(merged.locked) !== Boolean(prev.locked)
+            || Boolean(merged.showCompleted) !== Boolean(prev.showCompleted)
+            || Number(merged.opacity) !== Number(prev.opacity);
+          state.config = merged;
+          if (changed) applyConfigUI();
+        }
       }
     } catch (err) {
+      state.configQueuedPatch = null;
       showToast('保存设置失败：' + (err?.message || err));
+    } finally {
+      state.configPatchInFlight = Math.max(0, state.configPatchInFlight - 1);
     }
   }
 
@@ -2731,7 +3103,98 @@
     menu.style.top = `${y}px`;
   }
 
+  // ── Ctrl+Click Multi-Selection & Centered Floating Station Dispatch Helpers ──
+  function syncMultiSelectUI() {
+    if (IS_DETAIL_WINDOW || IS_CREATE_WINDOW || IS_LIGHTBOX_WINDOW || IS_DISPATCH_WINDOW) return;
+    const ids = state.selectedTaskIds;
+    document.querySelectorAll('.w-cal-bar[data-cal-task-id]').forEach(el => {
+      el.classList.toggle('is-multi-selected', ids.has(el.dataset.calTaskId));
+    });
+    document.querySelectorAll('.w-row[data-task-id]').forEach(el => {
+      el.classList.toggle('is-multi-selected', ids.has(el.dataset.taskId));
+    });
+    const bar = $('#wBatchBar');
+    if (!bar) return;
+    if (ids.size > 0) {
+      bar.hidden = false;
+      const cnt = $('#wBatchCount');
+      if (cnt) cnt.textContent = `已选 ${ids.size} 项`;
+      const tip = bar.querySelector('.w-batch-tip');
+      if (tip) {
+        tip.textContent = normalizeMode(state.config.mode) === 'calendar'
+          ? '可拖拽调期 / 拖出派发'
+          : '可拖出派发或点右侧批量操作';
+      }
+    } else {
+      bar.hidden = true;
+    }
+  }
+
+  function toggleMultiSelectTask(taskId) {
+    if (!taskId) return;
+    if (state.selectedTaskIds.has(taskId)) state.selectedTaskIds.delete(taskId);
+    else state.selectedTaskIds.add(taskId);
+    syncMultiSelectUI();
+  }
+
+  function clearMultiSelection() {
+    if (state.selectedTaskIds.size === 0) return;
+    state.selectedTaskIds.clear();
+    syncMultiSelectUI();
+  }
+
+  function openBatchDispatchDock(taskIds, opts = {}) {
+    const cleanIds = Array.from(new Set((taskIds || []).filter(Boolean)));
+    if (!cleanIds.length) return Promise.resolve();
+    const titles = cleanIds.map(id => state.tasks.find(t => t.id === id)?.title || '待办任务');
+    const seq = ++state.dispatchSeq;
+    return callBackend('openDesktopWidgetDispatch', {
+      seq,
+      taskIds: cleanIds,
+      titles,
+      mode: opts.mode || 'pick',
+      noActivate: Boolean(opts.noActivate),
+      colorMode: resolveEffectiveColorMode(),
+      fontSize: normalizeFontSize(state.config.fontSize),
+      themeMode: normalizeThemeMode(state.config.themeMode),
+      opacity: Math.max(55, Math.min(100, Number(state.config.opacity) || 90)),
+    });
+  }
+
+  async function runWithConcurrency(items, limit, worker) {
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (idx < items.length) {
+        const cur = idx++;
+        await worker(items[cur]);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  function openBatchContextMenu(clientX, clientY) {
+    const n = state.selectedTaskIds.size;
+    const html = `
+      <div class="w-ctx-hd">已多选 ${n} 项任务</div>
+      <button type="button" class="w-menu-item" data-ctx-act="batch-dispatch"><span>派给 AI（选择工位）…</span></button>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-act="batch-today"><span>批量移到今天</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="batch-tomorrow"><span>批量移到明天</span></button>
+      <button type="button" class="w-menu-item" data-ctx-act="batch-done"><span>批量标记已完成</span></button>
+      <div class="w-menu-div"></div>
+      <button type="button" class="w-menu-item" data-ctx-act="batch-clear"><span>取消多选</span><span class="w-menu-kbd">Esc</span></button>
+    `;
+    showContextMenuAt(html, clientX, clientY, { kind: 'batch' });
+  }
+
   function openTaskContextMenu(task, clientX, clientY) {
+    if (state.selectedTaskIds.size > 1 && state.selectedTaskIds.has(task.id)) {
+      openBatchContextMenu(clientX, clientY);
+      return;
+    }
+    if (state.selectedTaskIds.size > 0 && !state.selectedTaskIds.has(task.id)) {
+      clearMultiSelection();
+    }
     const isDone = isDoneTask(task);
     const isShelved = task.st === 'shelved';
     const span = getTaskDateSpan(task);
@@ -2931,6 +3394,157 @@
     }
   }
 
+  async function commitBatchCalendarDates(taskIds, deltaDays, fallbackYmd) {
+    const uniqueIds = Array.from(new Set((taskIds || []).filter(Boolean)));
+    if (!uniqueIds.length) return;
+    const snapshots = [];
+    for (const id of uniqueIds) {
+      const task = state.tasks.find(t => t.id === id);
+      if (!task) continue;
+      const span = getTaskDateSpan(task);
+      let nextStart = '';
+      let nextEnd = '';
+      if (span) {
+        const sDate = parseYMD(span.startYmd);
+        const eDate = parseYMD(span.endYmd);
+        if (!sDate || !eDate) continue;
+        nextStart = formatDateYMD(addDays(sDate, deltaDays));
+        nextEnd = formatDateYMD(addDays(eDate, deltaDays));
+      } else if (fallbackYmd) {
+        nextStart = fallbackYmd;
+        nextEnd = fallbackYmd;
+      } else {
+        continue;
+      }
+      const cleanStart = (nextStart && nextStart < nextEnd) ? nextStart : '';
+      const nextDue = preserveDueTime(task.due, nextEnd);
+      snapshots.push({
+        task,
+        prevStart: task.start,
+        prevStartAt: task.startAt,
+        prevDue: task.due || '',
+        cleanStart,
+        nextDue,
+        nextEnd,
+      });
+      task.start = cleanStart;
+      task.startAt = cleanStart;
+      task.due = nextDue;
+    }
+    if (!snapshots.length) return;
+    if (fallbackYmd) state.calSelectedYMD = fallbackYmd;
+    renderMainContent();
+
+    let okCount = 0;
+    let failCount = 0;
+    await runWithConcurrency(snapshots, 3, async item => {
+      try {
+        await patchTaskSafely(item.task.id, { startAt: item.cleanStart, due: item.nextDue });
+        okCount++;
+      } catch {
+        item.task.start = item.prevStart;
+        item.task.startAt = item.prevStartAt;
+        item.task.due = item.prevDue;
+        failCount++;
+      }
+    });
+
+    if (failCount > 0) renderMainContent();
+    const deltaLabel = deltaDays > 0 ? `+${deltaDays}天` : (deltaDays < 0 ? `${deltaDays}天` : formatShortMD(fallbackYmd));
+    showToast(failCount > 0
+      ? `已调整 ${okCount} 项，${failCount} 项失败`
+      : `已批量调整 ${okCount} 项任务日期（${deltaLabel}）`);
+    await refreshState(false);
+  }
+
+  async function commitBatchSetDate(taskIds, targetYmd, label) {
+    const uniqueIds = Array.from(new Set((taskIds || []).filter(Boolean)));
+    if (!uniqueIds.length || !targetYmd) return;
+    const snapshots = [];
+    for (const id of uniqueIds) {
+      const task = state.tasks.find(t => t.id === id);
+      if (!task) continue;
+      const span = getTaskDateSpan(task);
+      let cleanStart = '';
+      if (span?.isMultiDay) {
+        const spanDays = diffDaysYMD(span.startYmd, span.endYmd);
+        const targetD = parseYMD(targetYmd);
+        if (targetD && spanDays > 0) {
+          cleanStart = formatDateYMD(addDays(targetD, -spanDays));
+        }
+      }
+      const nextDue = preserveDueTime(task.due, targetYmd);
+      snapshots.push({
+        task,
+        prevStart: task.start,
+        prevStartAt: task.startAt,
+        prevDue: task.due || '',
+        cleanStart,
+        nextDue,
+      });
+      task.start = cleanStart;
+      task.startAt = cleanStart;
+      task.due = nextDue;
+    }
+    if (!snapshots.length) return;
+    renderMainContent();
+    let okCount = 0;
+    let failCount = 0;
+    await runWithConcurrency(snapshots, 3, async item => {
+      try {
+        await patchTaskSafely(item.task.id, { startAt: item.cleanStart, due: item.nextDue });
+        okCount++;
+      } catch {
+        item.task.start = item.prevStart;
+        item.task.startAt = item.prevStartAt;
+        item.task.due = item.prevDue;
+        failCount++;
+      }
+    });
+    if (failCount > 0) renderMainContent();
+    showToast(failCount > 0
+      ? `已更新 ${okCount} 项，${failCount} 项失败`
+      : `已将 ${okCount} 项任务移到${label || formatShortMD(targetYmd)}`);
+    await refreshState(false);
+  }
+
+  async function commitBatchComplete(taskIds, cx, cy) {
+    const todoIds = Array.from(new Set((taskIds || []).filter(id => {
+      if (state.pendingToggleIds.has(id)) return false;
+      const t = state.tasks.find(x => x.id === id);
+      return t && !isDoneTask(t);
+    })));
+    if (!todoIds.length) {
+      showToast('所选任务均已完成或正在处理');
+      return;
+    }
+    for (const id of todoIds) state.pendingToggleIds.add(id);
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      await runWithConcurrency(todoIds, 3, async id => {
+        try {
+          await callBackend('closeTask', { taskId: id, syncRemote: true });
+          okCount++;
+        } catch {
+          failCount++;
+        }
+      });
+    } finally {
+      for (const id of todoIds) state.pendingToggleIds.delete(id);
+    }
+    if (okCount > 0) {
+      playWidgetCompletionCelebration(cx, cy);
+      clearMultiSelection();
+      showToast(failCount > 0
+        ? `已批量完成 ${okCount} 项，${failCount} 项失败`
+        : `已批量完成 ${okCount} 项任务`);
+      await refreshState(false);
+    } else {
+      showToast('批量完成失败，请重试');
+    }
+  }
+
   async function handleTaskContainerClick(e) {
     if (Date.now() < state.calDragSuppressClickUntil) return;
     const secToggle = e.target.closest('[data-sec-toggle]');
@@ -3006,7 +3620,16 @@
     }
 
     const row = e.target.closest('.w-row[data-task-id]');
-    if (row) openTaskInCompanion(row.dataset.taskId);
+    if (row) {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleMultiSelectTask(row.dataset.taskId);
+        return;
+      }
+      if (state.selectedTaskIds.size > 0) clearMultiSelection();
+      openTaskInCompanion(row.dataset.taskId);
+    }
   }
 
   // Global Interactive Handlers (Links -> Browser, Files -> Default App, Images -> Lightbox, Code -> Copy)
@@ -3326,8 +3949,1315 @@
     });
   }
 
-  // Wire Lightbox Window OR Create Window OR Detail Window OR Main Window Controls cleanly
-  if (IS_LIGHTBOX_WINDOW) {
+  // ── Centered Floating AI Station Dispatch Dock Controller (pane=dispatch) ──
+  function reportDispatchCardRects() {
+    if (!IS_DISPATCH_WINDOW || state.preflightState || !state.dispatchState.stations.length) return;
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    const cardEl = $('#wDispatchCard');
+    const cr = cardEl ? cardEl.getBoundingClientRect() : { left: 0, top: 0, right: vw, bottom: vh };
+    const dockBox = { u0: cr.left / vw, v0: cr.top / vh, u1: cr.right / vw, v1: cr.bottom / vh };
+    const cards = [];
+    document.querySelectorAll('#wDispatchGrid .w-station-card[data-station-id]').forEach(el => {
+      const r = el.getBoundingClientRect();
+      cards.push({
+        stationId: el.dataset.stationId || '',
+        stationName: el.dataset.stationName || '',
+        ready: el.dataset.stationReady === '1',
+        u0: r.left / vw,
+        v0: r.top / vh,
+        u1: r.right / vw,
+        v1: r.bottom / vh,
+      });
+    });
+    callBackend('setDesktopWidgetDispatchCards', { cards, dockBox }).catch(() => {});
+  }
+
+  function renderDispatchDock(payload) {
+    const p = payload || {};
+    const taskIds = Array.isArray(p.taskIds) ? p.taskIds.filter(Boolean) : [];
+    const titles = Array.isArray(p.titles) ? p.titles : [];
+    const stations = Array.isArray(p.stations) ? p.stations : [];
+    const mode = p.mode === 'pick' ? 'pick' : 'drag';
+    closePfSlashMenu();
+    if (state.preflightState?.stagedAttachments) revokeStagedPreviews(state.preflightState.stagedAttachments);
+    state.dispatchState = { taskIds, titles, stations, mode, hoveredStationId: '', busy: false };
+    state.preflightState = null;
+
+    if ($('#wDispatchCard')) $('#wDispatchCard').hidden = false;
+    if ($('#wDispatchPreflight')) $('#wDispatchPreflight').hidden = true;
+    document.body.classList.toggle('is-drag-overlay', mode === 'drag');
+
+    const overlay = $('#wDispatchResultOverlay');
+    if (overlay) overlay.hidden = true;
+
+    const cursorGhost = $('#wDispatchCursorGhost');
+    if (cursorGhost) {
+      cursorGhost.hidden = true;
+      cursorGhost.classList.toggle('is-batch-drag', taskIds.length > 1);
+      const gt = $('#wDispatchGhostTitle');
+      const gc = $('#wDispatchGhostCount');
+      const gp = $('#wDispatchGhostPill');
+      if (gt) gt.textContent = titles[0] || '待办任务';
+      if (gc) {
+        gc.hidden = taskIds.length <= 1;
+        if (taskIds.length > 1) gc.textContent = `共 ${taskIds.length} 项`;
+      }
+      if (gp) gp.textContent = taskIds.length > 1 ? `松手派发 ${taskIds.length} 项` : '拖到工位松手派发';
+    }
+
+    const titleEl = $('#wDispatchTitle');
+    const subEl = $('#wDispatchSub');
+    const closeBtn = $('#wDispatchCloseBtn');
+    const footEl = $('#wDispatchFoot');
+    const gridEl = $('#wDispatchGrid');
+    if (!gridEl) return;
+
+    if (closeBtn) closeBtn.hidden = mode !== 'pick';
+    if (taskIds.length > 1) {
+      if (titleEl) titleEl.textContent = `批量派发 · 共 ${taskIds.length} 项任务`;
+      const previewTitles = titles.slice(0, 2).join('、') + (titles.length > 2 ? ` 等 ${titles.length} 项` : '');
+      if (subEl) subEl.textContent = previewTitles || '选择要执行的 AI 工位';
+    } else {
+      if (titleEl) titleEl.textContent = titles[0] ? `派发：${titles[0]}` : '派发到 AI 工位';
+      if (subEl) subEl.textContent = mode === 'pick' ? '点击下方在线工位立即派发' : '松手即可直接派发，无需打开星舵主窗口';
+    }
+    if (footEl) {
+      footEl.textContent = mode === 'pick'
+        ? '点击任意在线工位卡片立即派发 · 按 Esc 取消'
+        : '拖到任意在线工位卡片上松手派发 · 拖回日历可取消';
+    }
+
+    if (stations.length === 0) {
+      gridEl.innerHTML = `<div class="w-dispatch-empty">当前没有已配置的 AI 工位</div>`;
+    } else {
+      const ctaText = mode === 'pick' ? '点击立即派发 ↗' : '松手立即派发 ✦';
+      gridEl.innerHTML = stations.map(st => {
+        const ready = Boolean(st.ready);
+        const name = String(st.name || st.id || 'AI 工位');
+        const initial = name.trim().slice(0, 1).toUpperCase() || 'A';
+        const running = Number(st.runningCount || 0);
+        const metaTxt = ready
+          ? (running > 0 ? `在线就绪 · ${running} 运行中` : (st.role || '在线就绪 · 空闲'))
+          : (st.reason ? `未就绪 · ${st.reason}` : '未就绪');
+        return `
+          <button type="button" class="w-station-card ${ready ? '' : 'is-offline'}" data-station-id="${esc(st.id)}" data-station-name="${esc(name)}" data-station-ready="${ready ? '1' : '0'}" ${ready ? '' : 'disabled'}>
+            <div class="w-station-card-top">
+              <span class="w-station-avatar">${esc(initial)}</span>
+              <span class="w-station-dot" title="${ready ? '在线就绪' : '未就绪'}"></span>
+            </div>
+            <div class="w-station-name" title="${esc(name)}">${esc(name)}</div>
+            <div class="w-station-meta" title="${esc(metaTxt)}">${esc(metaTxt)}</div>
+            <div class="w-station-drop-cta">${ready ? ctaText : '暂不可用'}</div>
+          </button>
+        `;
+      }).join('');
+    }
+    requestAnimationFrame(() => reportDispatchCardRects());
+  }
+
+  function applyDispatchDockHover(hoverPayload) {
+    if (!IS_DISPATCH_WINDOW || state.preflightState) return;
+    const hp = (hoverPayload && typeof hoverPayload === 'object') ? hoverPayload : { inside: Boolean(hoverPayload), stationId: String(hoverPayload || '') };
+    const stId = hp.inside ? String(hp.stationId || '') : '';
+
+    // Move the real lifted task bar smoothly under the live OS cursor across the entire monitor!
+    const cursorGhost = $('#wDispatchCursorGhost');
+    if (cursorGhost && state.dispatchState.mode === 'drag') {
+      if (hp.inside && typeof hp.u === 'number' && typeof hp.v === 'number') {
+        const vw = window.innerWidth || 1;
+        const vh = window.innerHeight || 1;
+        const px = Math.round(hp.u * vw) - 56;
+        const py = Math.round(hp.v * vh) - 14;
+        cursorGhost.hidden = false;
+        cursorGhost.style.transform = `translate3d(${px}px, ${py}px, 0) scale(1.03)`;
+      } else {
+        cursorGhost.hidden = true;
+      }
+    }
+
+    if (state.dispatchState.hoveredStationId === stId) return;
+    state.dispatchState.hoveredStationId = stId;
+    let hoveredName = '';
+    let hoveredReady = false;
+    document.querySelectorAll('#wDispatchGrid .w-station-card[data-station-id]').forEach(el => {
+      const hit = Boolean(stId) && el.dataset.stationId === stId;
+      el.classList.toggle('is-drop-hover', hit);
+      if (hit) {
+        hoveredName = el.dataset.stationName || stId;
+        hoveredReady = el.dataset.stationReady === '1';
+      }
+    });
+    const gp = $('#wDispatchGhostPill');
+    if (gp) {
+      if (hoveredName && hoveredReady) gp.textContent = `松手派给 ${hoveredName}`;
+      else if (hoveredName && !hoveredReady) gp.textContent = '工位未就绪';
+      else gp.textContent = state.dispatchState.taskIds.length > 1 ? `松手派发 ${state.dispatchState.taskIds.length} 项` : '拖到工位松手派发';
+    }
+    const footEl = $('#wDispatchFoot');
+    if (footEl) {
+      if (hoveredName && hoveredReady) {
+        const cnt = state.dispatchState.taskIds.length;
+        footEl.textContent = cnt > 1
+          ? `松手立即将 ${cnt} 项任务派发给「${hoveredName}」`
+          : `松手立即派发给「${hoveredName}」`;
+      } else if (hoveredName && !hoveredReady) {
+        footEl.textContent = `「${hoveredName}」当前未就绪，请拖到其他在线工位`;
+      } else {
+        footEl.textContent = state.dispatchState.mode === 'pick'
+          ? '点击任意在线工位卡片立即派发 · 按 Esc 取消'
+          : '拖到任意在线工位卡片上松手派发 · 拖回日历可取消';
+      }
+    }
+  }
+
+  // ── StarHelm-Matched Dispatch Preflight Confirmation Controller (inside pane=dispatch, never opens main window!) ──
+  const WIDGET_SLASH_COMMANDS = [
+    { cmd: '/help',        desc: '查看所有可用命令与快捷键说明' },
+    { cmd: '/skills',      desc: '浏览和管理 Agent 技能（Skills）' },
+    { cmd: '/compact',     desc: '压缩当前会话上下文，释放 Token 空间' },
+    { cmd: '/clear',       desc: '清空当前对话上下文并开始新话题' },
+    { cmd: '/model',       desc: '切换当前会话模型与推理强度' },
+    { cmd: '/cs',          desc: '在代码库中快速搜索符号、类与文件' },
+    { cmd: '/plan',        desc: '进入分步规划模式，先出方案再动手' },
+    { cmd: '/review',      desc: '对当前代码改动执行严格代码审查' },
+    { cmd: '/status',      desc: '查看当前会话状态、上下文占比与配额' },
+    { cmd: '/mcp',         desc: '查看与管理当前挂载的 MCP 工具服务' },
+    { cmd: '/resume',      desc: '列出并恢复历史会话记录' },
+    { cmd: '/cost',        desc: '统计本次会话的 Token 与费用消耗' },
+    { cmd: '/init',        desc: '初始化或生成项目级规则说明文件' },
+    { cmd: '/permissions', desc: '查看或调整终端与工具审批权限策略' },
+    { cmd: '/doctor',      desc: '诊断当前 CLI 运行环境与配置问题' },
+    { cmd: '/goal',        desc: '设定持续推进直至彻底达成的长期目标' },
+    { cmd: '/learn',       desc: '把本次排错经验或规范沉淀为持久规则' },
+  ];
+
+  const DEFAULT_WIDGET_TEMPLATES = [
+    { label: '先查根因再改', slash: 'rootcause', category: '排障', pinned: true, text: '先输出根因分析与改动方案，确认后再改代码。' },
+    { label: '改完跑单测', slash: 'test', category: '研发', pinned: true, text: '改完跑通相关单元测试并附结果。' },
+    { label: '仅排查不改码', slash: 'readonly', category: '排障', pinned: true, text: '仅做排查定位，不要修改任何代码。' },
+  ];
+
+  function normalizeTemplateSlash(raw) {
+    return String(raw || '').trim().replace(/^[/\\]+/, '').replace(/\s+/g, '').slice(0, 24);
+  }
+
+  function isHostSubAgentStation(stationId) {
+    return stationId === 'orca' || stationId === 't3code';
+  }
+
+  function pfModelPlaceholderFor(st, subAgentId) {
+    if (!st) return '例如：opus / sonnet / gpt-5.4';
+    const effId = isHostSubAgentStation(st.id) && subAgentId ? subAgentId : st.id;
+    if (effId === 'codex') return '留空跟随 Codex 默认（如 gpt-5.4 / o3）';
+    if (effId === 'cursor') return '留空跟随 Cursor 默认（如 auto / claude-4-sonnet）';
+    if (effId === 'deepseek_harness') return '留空跟随 dsh 配置（如 deepseek-chat）';
+    if (st.isCustom) return `默认：${(st.availableModels || [])[0] || '自定义模型'}`;
+    return '例如：opus / sonnet / gpt-5.4';
+  }
+
+  function pfGetTemplates(pf) {
+    const list = pf?.promptTemplates;
+    return (Array.isArray(list) && list.length) ? list : DEFAULT_WIDGET_TEMPLATES;
+  }
+
+  function pfExtractSlashToken(inp) {
+    if (!inp) return null;
+    const val = String(inp.value || '');
+    const caret = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+    const before = val.slice(0, caret);
+    const m = before.match(/(?:^|[\s\n])(\/[^\s\n/]*)$/);
+    if (!m) return null;
+    const token = m[1];
+    return { query: token.slice(1).toLowerCase(), start: caret - token.length, end: caret };
+  }
+
+  function revokeStagedPreviews(list) {
+    if (!Array.isArray(list)) return;
+    for (const a of list) {
+      if (a?.isBlobPreview && a.previewUrl) {
+        try { URL.revokeObjectURL(a.previewUrl); } catch {}
+        a.previewUrl = '';
+      }
+    }
+  }
+
+  function pfBuildSlashCatalog(pf) {
+    if (pf && Array.isArray(pf._slashCatalog)) return pf._slashCatalog;
+    const seen = new Set();
+    const out = [];
+    const pushItem = (it, kind) => {
+      const k = String(it.cmd || '').toLowerCase() + '|' + kind + '|' + String(it.label || '').toLowerCase();
+      if (!it.cmd || seen.has(k)) return;
+      seen.add(k);
+      out.push({
+        cmd: it.cmd,
+        label: it.label || '',
+        slash: it.slash || '',
+        category: it.category || '',
+        pinned: Boolean(it.pinned),
+        desc: it.desc || '',
+        kind: it.kind || kind,
+        source: it.source || '',
+        insertText: it.insertText !== undefined ? it.insertText : '',
+      });
+    };
+    const tpls = [...pfGetTemplates(pf)].sort((a, b) => (b?.pinned ? 1 : 0) - (a?.pinned ? 1 : 0));
+    for (const tpl of tpls) {
+      const lbl = String(tpl?.label || '').trim();
+      const body = String(tpl?.text || '').trim();
+      if (!lbl || !body) continue;
+      const alias = normalizeTemplateSlash(tpl?.slash || '');
+      pushItem({
+        cmd: '/' + (alias || lbl),
+        label: lbl,
+        slash: alias,
+        category: String(tpl?.category || '').trim(),
+        pinned: Boolean(tpl?.pinned),
+        desc: body.replace(/\s*\n+\s*/g, ' · '),
+        kind: 'template',
+        insertText: body,
+      }, 'template');
+    }
+    for (const s of (pf?.skills || [])) {
+      pushItem({ cmd: s.cmd || ('/' + s.name), label: s.name || '', desc: s.desc || '', source: s.source || '', kind: 'skill' }, 'skill');
+    }
+    for (const c of WIDGET_SLASH_COMMANDS) {
+      pushItem(c, 'cmd');
+    }
+    if (pf) pf._slashCatalog = out;
+    return out;
+  }
+
+  let pfSlashItems = [];
+  let pfSlashActiveIdx = 0;
+
+  function closePfSlashMenu() {
+    const menu = $('#wPfSlashMenu');
+    if (menu) { menu.hidden = true; menu.innerHTML = ''; }
+    pfSlashItems = [];
+    pfSlashActiveIdx = 0;
+  }
+
+  function positionPfSlashMenu() {
+    const inp = $('#wPfNote');
+    const menu = $('#wPfSlashMenu');
+    if (!inp || !menu || menu.hidden) return;
+    const r = inp.getBoundingClientRect();
+    const vh = window.innerHeight || 630;
+    const vw = window.innerWidth || 880;
+    const spaceAbove = Math.max(0, r.top - 14);
+    const spaceBelow = Math.max(0, vh - r.bottom - 14);
+    const width = Math.min(vw - 24, Math.max(320, Math.round(r.width)));
+    const left = Math.max(12, Math.min(vw - width - 12, Math.round(r.left)));
+    menu.style.left = `${left}px`;
+    menu.style.width = `${width}px`;
+    if (spaceAbove >= 165 || spaceAbove >= spaceBelow) {
+      menu.style.top = '';
+      menu.style.bottom = `${Math.max(12, Math.round(vh - r.top + 6))}px`;
+      menu.style.maxHeight = `${Math.min(238, Math.max(128, Math.round(spaceAbove - 6)))}px`;
+    } else {
+      menu.style.bottom = '';
+      menu.style.top = `${Math.round(r.bottom + 6)}px`;
+      menu.style.maxHeight = `${Math.min(238, Math.max(128, Math.round(spaceBelow - 6)))}px`;
+    }
+  }
+
+  function updatePfSlashMenu() {
+    const pf = state.preflightState;
+    const inp = $('#wPfNote');
+    const menu = $('#wPfSlashMenu');
+    if (!pf || !inp || !menu) { closePfSlashMenu(); return; }
+    const tok = pfExtractSlashToken(inp);
+    if (!tok) { closePfSlashMenu(); return; }
+    const q = tok.query;
+    const catalog = pfBuildSlashCatalog(pf);
+    const tplBoost = q === '模板' || q === 'tpl' || q === 'template' || q === 'mb';
+    const scored = [];
+    for (const item of catalog) {
+      let score = -1;
+      const cmdL = item.cmd.toLowerCase();
+      const slL = (item.slash || '').toLowerCase();
+      const lblL = (item.label || '').toLowerCase();
+      const catL = (item.category || '').toLowerCase();
+      const descL = (item.desc || '').toLowerCase();
+      if (!q) {
+        score = item.kind === 'template' ? (item.pinned ? 2 : 1) : 0;
+      } else if (tplBoost && item.kind === 'template') {
+        score = item.pinned ? 5 : 4;
+      } else if (cmdL.startsWith('/' + q) || (slL && slL.startsWith(q))) {
+        score = 4;
+      } else if (lblL && lblL.startsWith(q)) {
+        score = 3.5;
+      } else if (cmdL.includes(q) || lblL.includes(q)) {
+        score = 2.5;
+      } else if (catL && catL.includes(q)) {
+        score = 2;
+      } else if (descL.includes(q) || (item.source || '').toLowerCase().includes(q)) {
+        score = 1;
+      }
+      if (score >= 0) scored.push({ item, score });
+    }
+    if (!scored.length) { closePfSlashMenu(); return; }
+    scored.sort((a, b) => b.score - a.score);
+    pfSlashItems = scored.slice(0, 16).map(x => x.item);
+    pfSlashActiveIdx = 0;
+    menu.innerHTML = `
+      <div class="w-pf-slash-hd">
+        <span>匹配 ${pfSlashItems.length} 项（模板 / 本地技能 / 命令）</span>
+        <span>↑↓ 选择 · Tab/Enter 插入 · Esc 关闭</span>
+      </div>
+      <div class="w-pf-slash-list">
+        ${pfSlashItems.map((it, idx) => {
+          const tagCls = it.kind === 'template' ? 'is-tpl' : (it.kind === 'skill' ? 'is-skill' : '');
+          const tagTxt = it.kind === 'template'
+            ? (it.category ? `模板·${it.category}` : '模板')
+            : (it.kind === 'skill' ? (it.source ? `技能·${it.source}` : '技能') : '命令');
+          const primaryDesc = it.kind === 'template' && it.label && it.cmd !== '/' + it.label
+            ? `${it.label} · ${it.desc}`
+            : it.desc;
+          return `<button type="button" class="w-pf-slash-item ${idx === 0 ? 'active' : ''}" data-pf-slash-idx="${idx}">
+            <span class="w-pf-slash-cmd">${esc(it.cmd)}</span>
+            <span class="w-pf-slash-tag ${tagCls}">${esc(tagTxt)}</span>
+            <span class="w-pf-slash-desc">${esc(primaryDesc)}</span>
+          </button>`;
+        }).join('')}
+      </div>
+    `;
+    menu.hidden = false;
+    positionPfSlashMenu();
+  }
+
+  function movePfSlashActive(delta) {
+    if (!pfSlashItems.length) return;
+    pfSlashActiveIdx = (pfSlashActiveIdx + delta + pfSlashItems.length) % pfSlashItems.length;
+    const nodes = document.querySelectorAll('#wPfSlashMenu .w-pf-slash-item');
+    nodes.forEach((n, i) => {
+      n.classList.toggle('active', i === pfSlashActiveIdx);
+      if (i === pfSlashActiveIdx) n.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function applyPfSlashPick(idx) {
+    const item = pfSlashItems[idx];
+    const inp = $('#wPfNote');
+    if (!item || !inp) return;
+    const isTpl = item.kind === 'template' && Boolean(item.insertText);
+    const textToInsert = isTpl ? String(item.insertText) : String(item.cmd);
+    const tok = pfExtractSlashToken(inp);
+    const val = String(inp.value || '');
+    if (tok) {
+      const before = val.slice(0, tok.start);
+      const after = val.slice(tok.end);
+      const needSpace = !isTpl && !after.startsWith(' ');
+      const ins = textToInsert + (needSpace ? ' ' : '');
+      inp.value = before + ins + after;
+      const pos = before.length + ins.length;
+      try { inp.setSelectionRange(pos, pos); } catch {}
+    } else {
+      inp.value = textToInsert + (isTpl ? '' : ' ');
+    }
+    closePfSlashMenu();
+    inp.focus();
+  }
+
+  function syncPfWorktreeAndRepoButtons(pf) {
+    const repoSel = $('#wPfRepo');
+    const repoVal = repoSel ? repoSel.value : '__noncode__';
+    const selOpt = repoSel && repoSel.selectedIndex >= 0 ? repoSel.options[repoSel.selectedIndex] : null;
+    const isGitRepo = repoVal !== '__noncode__' && selOpt?.dataset?.git === '1';
+    const defBtn = $('#wPfSetDefaultRepo');
+    if (defBtn && pf) {
+      const samePath = (a, b) => a && b && String(a).replace(/\\/g, '/').toLowerCase() === String(b).replace(/\\/g, '/').toLowerCase();
+      const isCurDef = repoVal === '__noncode__'
+        ? pf.defaultWorkspace === '__noncode__'
+        : samePath(repoVal, pf.defaultWorkspace);
+      defBtn.disabled = isCurDef;
+      defBtn.textContent = isCurDef ? '当前默认' : '设为默认';
+    }
+    const wtWrap = $('#wPfWorktreeWrap');
+    const wtChk = $('#wPfUseWorktree');
+    if (wtWrap && wtChk && pf) {
+      const canWt = Boolean(pf.gitWorkbench) && isGitRepo;
+      wtWrap.classList.toggle('is-disabled', !canWt);
+      wtChk.disabled = !canWt;
+      if (!canWt) wtChk.checked = false;
+      else wtChk.checked = Boolean(pf.useWorktree);
+    }
+  }
+
+  function renderPfAttachments(pf) {
+    const host = $('#wPfAttachList');
+    if (!host || !pf) return;
+    const existingAtts = [];
+    for (const t of pf.tasks) {
+      for (const a of (t.attachments || [])) {
+        existingAtts.push({ id: a.id, taskId: t.id, name: a.name, existing: true });
+      }
+    }
+    const stagedAtts = (pf.stagedAttachments || []).map((a, idx) => ({ name: a.name, previewUrl: a.previewUrl || '', existing: false, idx }));
+    host.innerHTML = [
+      ...existingAtts.map(a => `<span class="w-pf-att-pill" title="任务已有附件：${esc(a.name)}"><span>📎 ${esc(a.name)}</span><button type="button" data-pf-rm-existing="${esc(a.id)}" data-pf-rm-task="${esc(a.taskId)}" title="移除该附件">×</button></span>`),
+      ...stagedAtts.map(a => `<span class="w-pf-att-pill" title="本次新增参考附件：${esc(a.name)}">${a.previewUrl ? `<img class="w-pf-att-thumb" src="${a.previewUrl}" alt="" />` : ''}<span>${a.previewUrl ? '' : '📎 '}${esc(a.name)}</span><button type="button" data-pf-rm-att="${a.idx}" title="移除">×</button></span>`),
+    ].join('');
+  }
+
+  function renderPfSubAgentModels(pf, st) {
+    let availModels = st?.availableModels || [];
+    if (isHostSubAgentStation(st?.id) && Array.isArray(st?.subAgents)) {
+      const activeSub = st.subAgents.find(s => s.id === pf.subAgent);
+      if (activeSub && Array.isArray(activeSub.availableModels) && activeSub.availableModels.length) {
+        availModels = activeSub.availableModels;
+      }
+    }
+    const dl = $('#wPfModelList');
+    if (dl) dl.innerHTML = availModels.map(m => `<option value="${esc(m)}"></option>`).join('');
+    const modelInp = $('#wPfModel');
+    if (modelInp) {
+      modelInp.value = pf.model || '';
+      modelInp.placeholder = pfModelPlaceholderFor(st, pf.subAgent);
+    }
+  }
+
+  function applyPreflightStationDefaults(pf, stationObj, firstTask) {
+    if (!pf || !stationObj) return;
+    const matchTask = firstTask && firstTask.bay === stationObj.id ? firstTask : null;
+    pf.model = String(matchTask?.model || stationObj.defaultModel || '').trim();
+    pf.effort = String(matchTask?.effort || stationObj.defaultEffort || '').trim();
+    pf.mode = String(matchTask?.mode || stationObj.defaultMode || 'autonomous_local').trim() || 'autonomous_local';
+    pf.sandbox = String(matchTask?.sandbox || stationObj.defaultSandbox || '').trim();
+    if (isHostSubAgentStation(stationObj.id)) {
+      const subs = Array.isArray(stationObj.subAgents) ? stationObj.subAgents : [];
+      const defaultSub = subs.find(s => s.default)?.id || subs[0]?.id || '';
+      pf.subAgent = String(matchTask?.subAgent || stationObj.defaultSubAgent || defaultSub || '').trim();
+    } else {
+      pf.subAgent = '';
+    }
+  }
+
+  function renderDispatchPreflight() {
+    const pf = state.preflightState;
+    if (!IS_DISPATCH_WINDOW || !pf) return;
+
+    document.body.classList.remove('is-drag-overlay');
+    if ($('#wDispatchCard')) $('#wDispatchCard').hidden = true;
+    if ($('#wDispatchCursorGhost')) $('#wDispatchCursorGhost').hidden = true;
+    if ($('#wDispatchPreflight')) $('#wDispatchPreflight').hidden = false;
+    if ($('#wPfResultOverlay')) $('#wPfResultOverlay').hidden = true;
+
+    const stations = pf.stations || [];
+    const readyStations = stations.filter(s => s.ready);
+    const visibleStations = readyStations.length ? readyStations : stations;
+    let st = visibleStations.find(s => s.id === pf.stationId) || visibleStations[0] || { id: pf.stationId || 'claude', name: 'AI 工位', ready: false };
+    if (st.id && st.id !== pf.stationId) {
+      pf.stationId = st.id;
+      applyPreflightStationDefaults(pf, st, pf.tasks[0] || null);
+    }
+
+    const isMulti = pf.tasks.length >= 2;
+    const isDesktopBay = isHostSubAgentStation(st.id);
+    const isCloudStation = st.id === 'cloud_ai';
+    const showCodeEnv = Boolean(pf.codeWorkspace) && !isCloudStation;
+
+    $('#wPfTitle').textContent = isMulti
+      ? `批量派发 ${pf.tasks.length} 项任务 → ${st.name}`
+      : `派发前补充信息 → ${st.name}`;
+    $('#wPfSub').textContent = showCodeEnv
+      ? '可补充说明、输入 / 呼出技能与模板、附加参考文件，或确认工作目录与执行参数后启动'
+      : '可补充背景说明、套用快捷模板或附加参考文件，确认后立即启动';
+
+    $('#wPfStationPills').innerHTML = visibleStations.map(s => `
+      <button type="button" class="w-pf-bay ${s.id === st.id ? 'active' : ''}" data-pf-bay="${esc(s.id)}" ${s.ready ? '' : `disabled title="${esc(s.reason || '未就绪')}"`}>
+        <span class="w-pf-bay-dot"></span>
+        <span>${esc(s.name)}</span>
+      </button>
+    `).join('');
+
+    const skipEl = $('#wPfSkipBanner');
+    if (skipEl) {
+      if (pf.skippedNames && pf.skippedNames.length > 0) {
+        skipEl.hidden = false;
+        skipEl.textContent = `已自动跳过 ${pf.skippedNames.length} 项不可派发任务（已完成或执行中）：${pf.skippedNames.slice(0, 2).join('、')}${pf.skippedNames.length > 2 ? ' 等' : ''}`;
+      } else {
+        skipEl.hidden = true;
+      }
+    }
+
+    // Single vs Multi task display
+    if (isMulti) {
+      $('#wPfSingleHost').hidden = true;
+      $('#wPfMultiHost').hidden = false;
+      $('#wPfStratRow').querySelectorAll('[data-pf-strat]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.pfStrat === pf.strategy);
+      });
+      $('#wPfTaskList').innerHTML = pf.tasks.map((t, idx) => `
+        <div class="w-pf-task-item">
+          <span class="w-pf-task-name" title="${esc(t.title)}">${idx + 1}. ${esc(t.title)}</span>
+          <div class="w-pf-task-acts">
+            <button type="button" data-pf-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移">↑</button>
+            <button type="button" data-pf-down="${idx}" ${idx === pf.tasks.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+            <button type="button" data-pf-rm="${idx}" title="移出本次派发">×</button>
+          </div>
+        </div>
+      `).join('');
+    } else {
+      $('#wPfMultiHost').hidden = true;
+      $('#wPfSingleHost').hidden = false;
+      const t = pf.tasks[0];
+      const rawSrc = String(t?.srcLbl || '待办任务');
+      const srcLbl = pf.didaEnabled ? rawSrc : rawSrc.replace(/钉钉→滴答/g, '钉钉');
+      const metaParts = [];
+      if (t?.sourceProject && !srcLbl.includes(t.sourceProject)) metaParts.push(t.sourceProject);
+      if (t?.sourceRequester) metaParts.push(`提出人：${t.sourceRequester}`);
+      if (t?.sourceAssignee) metaParts.push(`处理人：${t.sourceAssignee}`);
+      const rawDesc = stripInternalDingTalkAnchors(t?.description || '')
+        || (Array.isArray(t?.fields) ? t.fields.map(f => `**${f.k}**：${f.v}`).join('\n') : '');
+      $('#wPfSingleHost').innerHTML = t ? `
+        <div class="w-pf-single-top">
+          <span>${esc(srcLbl)}${metaParts.length ? ' · ' + esc(metaParts.join(' · ')) : ''}</span>
+          <span>${esc(t.due || '')}</span>
+        </div>
+        <div class="w-pf-single-title">${esc(t.title)}</div>
+        ${rawDesc ? `<div class="w-pf-single-desc">${renderMarkdownRich(rawDesc, t.id)}</div>` : ''}
+      ` : '';
+    }
+
+    // Full Prompt Templates (sorted by pinned desc) + inline "+ 存为模板" & "管理"
+    const tpls = pfGetTemplates(pf)
+      .map((tpl, idx) => ({ tpl, idx }))
+      .sort((a, b) => (b.tpl?.pinned ? 1 : 0) - (a.tpl?.pinned ? 1 : 0) || a.idx - b.idx)
+      .map(x => x.tpl);
+    pf._renderedTpls = tpls;
+    $('#wPfTemplates').innerHTML = [
+      ...tpls.map((tpl, idx) => {
+        const alias = normalizeTemplateSlash(tpl.slash || '');
+        const tip = (alias ? `/${alias} · ` : '') + (tpl.text || '');
+        return `<button type="button" class="w-pf-tpl-chip" data-pf-tpl="${idx}" title="${esc(tip)}">+ ${esc(tpl.label)}</button>`;
+      }),
+      `<button type="button" class="w-pf-tpl-chip is-add" id="wPfOpenSaveTpl" title="将常用指令保存为模板">+ 存为模板</button>`,
+      `<button type="button" class="w-pf-tpl-chip is-manage" id="wPfManageTpls" title="在星舵设置中管理全部指令模板">管理</button>`,
+    ].join('');
+
+    // Attachments list (existing on tasks with remove button + newly staged in preflight with image thumb)
+    renderPfAttachments(pf);
+
+    // Right-column runtime parameters
+    if ($('#wPfRepoField')) $('#wPfRepoField').hidden = !showCodeEnv;
+    if ($('#wPfModeField')) $('#wPfModeField').hidden = !showCodeEnv;
+    if ($('#wPfEffortField')) $('#wPfEffortField').hidden = isCloudStation;
+    if ($('#wPfSandboxField')) $('#wPfSandboxField').hidden = !showCodeEnv;
+    if ($('#wPfGuards')) $('#wPfGuards').hidden = !showCodeEnv;
+
+    const repoSel = $('#wPfRepo');
+    if (repoSel && showCodeEnv) {
+      const defWs = String(pf.defaultWorkspace || '').trim();
+      const samePath = (a, b) => a && b && String(a).replace(/\\/g, '/').toLowerCase() === String(b).replace(/\\/g, '/').toLowerCase();
+      const firstTask = pf.tasks[0];
+      const hintStr = ((firstTask?.sourceProject || '') + ' ' + (firstTask?.title || '')).toLowerCase();
+      const rawRepos = [...(pf.repos || [])];
+      if (defWs && defWs !== '__noncode__' && !rawRepos.some(r => samePath(r.path, defWs))) {
+        rawRepos.unshift({ name: defWs.split(/[\\/]/).filter(Boolean).pop() || defWs, path: defWs, isGit: false });
+      }
+      const taskRepo = String(firstTask?.repoPath || '').trim();
+      if (taskRepo && taskRepo !== '__noncode__' && !rawRepos.some(r => samePath(r.path, taskRepo))) {
+        rawRepos.unshift({ name: taskRepo.split(/[\\/]/).filter(Boolean).pop() || taskRepo, path: taskRepo, isGit: Boolean(firstTask?.isCodeTask) });
+      }
+      rawRepos.sort((a, b) => {
+        const aDef = samePath(a.path, defWs) ? 1 : 0;
+        const bDef = samePath(b.path, defWs) ? 1 : 0;
+        if (aDef !== bDef) return bDef - aDef;
+        const aMatch = hintStr && (hintStr.includes(String(a.name || '').toLowerCase()) || String(a.name || '').toLowerCase().includes(hintStr.trim())) ? 1 : 0;
+        const bMatch = hintStr && (hintStr.includes(String(b.name || '').toLowerCase()) || String(b.name || '').toLowerCase().includes(hintStr.trim())) ? 1 : 0;
+        return bMatch - aMatch;
+      });
+      repoSel.innerHTML = [
+        ...rawRepos.map(r => {
+          const isDef = samePath(r.path, defWs);
+          const tag = r.isGit ? ' · Git' : '';
+          return `<option value="${esc(r.path)}" data-git="${r.isGit ? '1' : '0'}">${isDef ? '★ 默认 · ' : ''}${esc(r.name)} (${esc(r.path)})${tag}</option>`;
+        }),
+        `<option value="__noncode__" data-git="0">${defWs === '__noncode__' ? '★ 默认 · ' : ''}非代码任务 · 独立工作目录</option>`,
+      ].join('');
+      const opts = [...repoSel.options];
+      const matchPf = pf.repoPath ? opts.find(o => samePath(o.value, pf.repoPath)) : null;
+      const matchDef = defWs ? opts.find(o => samePath(o.value, defWs)) : null;
+      if (matchPf) {
+        repoSel.value = matchPf.value;
+      } else if (pf.repoPath === '__noncode__') {
+        repoSel.value = '__noncode__';
+      } else if (matchDef) {
+        repoSel.value = matchDef.value;
+      } else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') {
+        repoSel.value = '__noncode__';
+      } else if (rawRepos.length > 0) {
+        repoSel.value = rawRepos[0].path;
+      } else {
+        repoSel.value = '__noncode__';
+      }
+      pf.repoPath = repoSel.value;
+    }
+
+    const modeSel = $('#wPfMode');
+    if (modeSel) {
+      modeSel.disabled = isDesktopBay;
+      modeSel.value = pf.mode || 'autonomous_local';
+    }
+    const sandboxSel = $('#wPfSandbox');
+    if (sandboxSel) {
+      sandboxSel.disabled = isDesktopBay;
+      sandboxSel.value = pf.sandbox || '';
+    }
+    const subWrap = $('#wPfSubAgentWrap');
+    const subSel = $('#wPfSubAgent');
+    if (subWrap && subSel) {
+      if (isDesktopBay && Array.isArray(st.subAgents) && st.subAgents.length > 0) {
+        subWrap.hidden = false;
+        $('#wPfSubAgentLabel').textContent = st.id === 't3code' ? 'T3 Code 内部智能体' : 'Orca 内部智能体';
+        subSel.innerHTML = st.subAgents.map(sa =>
+          `<option value="${esc(sa.id)}">${esc(sa.name || sa.id)}${sa.default ? '（默认）' : ''}</option>`
+        ).join('');
+        const validSub = st.subAgents.some(s => s.id === pf.subAgent) ? pf.subAgent : '';
+        subSel.value = validSub || st.subAgents.find(s => s.default)?.id || st.subAgents[0]?.id || '';
+        pf.subAgent = subSel.value;
+      } else {
+        subWrap.hidden = true;
+      }
+    }
+    renderPfSubAgentModels(pf, st);
+    const effSel = $('#wPfEffort');
+    if (effSel) effSel.value = pf.effort || '';
+
+    const crChk = $('#wPfAutoCrossReview');
+    if (crChk) crChk.checked = Boolean(pf.autoCrossReview);
+    syncPfWorktreeAndRepoButtons(pf);
+
+    const isShelvedSingle = !isMulti && pf.tasks[0]?.st === 'shelved';
+    const submitSplit = $('#wPfSubmitSplit');
+    if (submitSplit) submitSplit.classList.toggle('is-single-only', isMulti || !st.ready || isShelvedSingle);
+    const schedBtn = $('#wPfSchedBtn');
+    if (schedBtn) schedBtn.disabled = !st.ready || pf.submitting || isMulti || isShelvedSingle;
+
+    const submitBtn = $('#wPfSubmitBtn');
+    if (submitBtn) {
+      submitBtn.disabled = !st.ready || pf.submitting;
+      submitBtn.textContent = pf.submitting
+        ? '派发启动中…'
+        : (!st.ready ? `${st.name} 未就绪` : (isMulti
+            ? (pf.strategy === 'merge' ? `合并启动 ${st.name}（占 1 槽）→` : `拆成 ${pf.tasks.length} 项启动 →`)
+            : `确认并启动 ${st.name} →`));
+    }
+  }
+
+  function openDispatchPreflightView(payload) {
+    const p = payload || {};
+    const tasks = Array.isArray(p.tasks) ? p.tasks : [];
+    if (!tasks.length) {
+      callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {});
+      return;
+    }
+    closePfSlashMenu();
+    if (state.preflightState?.stagedAttachments) revokeStagedPreviews(state.preflightState.stagedAttachments);
+    if ($('#wPfAddTplRow')) $('#wPfAddTplRow').hidden = true;
+    if ($('#wPfTextAttachRow')) $('#wPfTextAttachRow').hidden = true;
+    if ($('#wPfSchedMenu')) $('#wPfSchedMenu').hidden = true;
+    state.dispatchState = { taskIds: [], titles: [], stations: [], mode: 'pick', hoveredStationId: '', busy: false };
+    if ($('#wDispatchCursorGhost')) $('#wDispatchCursorGhost').hidden = true;
+    const stations = Array.isArray(p.stations) ? p.stations : [];
+    const st = stations.find(s => s.id === p.stationId) || stations.find(s => s.ready) || stations[0];
+    const firstTask = tasks[0];
+    const canPrefillNotes = tasks.length === 1 && Boolean(firstTask) && !String(firstTask.sessionId || '').trim();
+    const initNote = canPrefillNotes ? String(firstTask.extraNotes || '').trim() : '';
+    const hasBatchTask = tasks.some(t => Boolean(t.hasSubtasks));
+    const initialRepo = String(firstTask?.repoPath || '').trim()
+      || (String(p.defaultWorkspace || '').trim())
+      || (firstTask?.isCodeTask === false && firstTask?.source !== 'yunxiao' ? '__noncode__' : '');
+
+    const pf = {
+      stationId: st?.id || String(p.stationId || 'claude'),
+      tasks: tasks.slice(),
+      skippedNames: Array.isArray(p.skippedNames) ? p.skippedNames : [],
+      stations,
+      repos: Array.isArray(p.repos) ? p.repos : [],
+      defaultWorkspace: String(p.defaultWorkspace || ''),
+      promptTemplates: Array.isArray(p.promptTemplates) ? p.promptTemplates : [],
+      skills: Array.isArray(p.skills) ? p.skills : [],
+      codeWorkspace: p.codeWorkspace !== false,
+      gitWorkbench: p.gitWorkbench !== false,
+      didaEnabled: Boolean(p.didaEnabled),
+      useWorktree: false,
+      autoCrossReview: Boolean(p.autoCrossReviewDefault),
+      strategy: tasks.length >= 2 ? (hasBatchTask ? 'split' : 'merge') : 'single',
+      repoPath: initialRepo,
+      model: '',
+      effort: '',
+      mode: 'autonomous_local',
+      sandbox: '',
+      subAgent: '',
+      prefilledExtraNotes: canPrefillNotes && initNote !== '',
+      stagedAttachments: [],
+      submitting: false,
+    };
+    applyPreflightStationDefaults(pf, st, firstTask);
+    state.preflightState = pf;
+    const noteEl = $('#wPfNote');
+    if (noteEl) noteEl.value = initNote;
+    renderDispatchPreflight();
+    setTimeout(() => $('#wPfNote')?.focus(), 40);
+  }
+
+  async function submitDispatchPreflight(scheduleRunAt = '') {
+    const pf = state.preflightState;
+    if (!pf || pf.submitting || !pf.tasks.length) return;
+    const st = (pf.stations || []).find(s => s.id === pf.stationId);
+    if (!st || !st.ready) {
+      showToast('所选工位当前未就绪，无法派发');
+      return;
+    }
+    closePfSlashMenu();
+    if ($('#wPfSchedMenu')) $('#wPfSchedMenu').hidden = true;
+    if ($('#wPfAddTplRow')) $('#wPfAddTplRow').hidden = true;
+    if ($('#wPfTextAttachRow')) $('#wPfTextAttachRow').hidden = true;
+    pf.submitting = true;
+    renderDispatchPreflight();
+    try {
+      const repoSel = $('#wPfRepo');
+      const repoVal = (repoSel && !$('#wPfRepoField')?.hidden) ? repoSel.value : '__noncode__';
+      const selOpt = repoSel && repoSel.selectedIndex >= 0 ? repoSel.options[repoSel.selectedIndex] : null;
+      const isCodeTask = repoVal !== '__noncode__' && selOpt?.dataset?.git !== '0';
+      const attachments = (pf.stagedAttachments || []).map(a => ({
+        name: a.name,
+        mimeType: a.mimeType,
+        dataBase64: a.dataBase64,
+      }));
+      await callBackend('submitDesktopWidgetPreflight', {
+        taskIds: pf.tasks.map(t => t.id),
+        stationId: pf.stationId,
+        stationName: st.name || pf.stationId,
+        strategy: pf.tasks.length >= 2 ? pf.strategy : 'single',
+        repoPath: repoVal === '__noncode__' ? '' : repoVal,
+        isCodeTask,
+        mode: $('#wPfMode')?.value || pf.mode || 'autonomous_local',
+        model: String($('#wPfModel')?.value || '').trim(),
+        effort: String($('#wPfEffort')?.value || '').trim(),
+        sandbox: String($('#wPfSandbox')?.value || '').trim(),
+        subAgent: isHostSubAgentStation(pf.stationId) ? String($('#wPfSubAgent')?.value || '').trim() : '',
+        extraNotes: String($('#wPfNote')?.value || '').trim(),
+        replaceExtraNotes: pf.tasks.length === 1 && Boolean(pf.prefilledExtraNotes),
+        useWorktree: Boolean($('#wPfUseWorktree')?.checked && !$('#wPfUseWorktree')?.disabled),
+        autoCrossReview: Boolean($('#wPfAutoCrossReview')?.checked),
+        scheduleRunAt: String(scheduleRunAt || '').trim(),
+        attachments,
+      });
+    } catch (err) {
+      pf.submitting = false;
+      renderDispatchPreflight();
+      showToast('派发失败：' + (err?.message || err));
+    }
+  }
+
+  // Wire Dispatch Dock OR Lightbox Window OR Create Window OR Detail Window OR Main Window Controls cleanly
+  if (IS_DISPATCH_WINDOW) {
+    document.title = '星舵工位派发';
+    document.body.classList.add('is-dispatch-window');
+    $('#wBodySplit').hidden = true;
+    $('#wPrimaryPane').hidden = true;
+    $('#wDetailPane').hidden = true;
+    $('#wLightbox').hidden = true;
+    $('#wCreateBackdrop').hidden = true;
+    $('#wDispatchDock').hidden = false;
+
+    $('#wDispatchCloseBtn')?.addEventListener('click', () => {
+      callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {});
+    });
+    $('#wDispatchGrid')?.addEventListener('click', async e => {
+      if (state.dispatchState.busy) return;
+      const card = e.target.closest('.w-station-card[data-station-id]');
+      if (!card || card.dataset.stationReady !== '1') return;
+      const stationId = card.dataset.stationId;
+      const stationName = card.dataset.stationName || stationId;
+      const taskIds = state.dispatchState.taskIds || [];
+      if (!taskIds.length) return;
+      state.dispatchState.busy = true;
+      try {
+        const res = await callBackend('dispatchWidgetTasksToStation', { taskIds, stationId, stationName });
+        if (!res?.ok) {
+          state.dispatchState.busy = false;
+          showToast(res?.error ? `打开派发确认失败：${res.error}` : '没有可派发的待办任务');
+        }
+      } catch (err) {
+        state.dispatchState.busy = false;
+        showToast('操作失败：' + (err?.message || err));
+      }
+    });
+
+    // Wire Preflight Confirmation Dialog Controls
+    $('#wPfCloseBtn')?.addEventListener('click', () => callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {}));
+    $('#wPfCancelBtn')?.addEventListener('click', () => callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {}));
+    $('#wPfSubmitBtn')?.addEventListener('click', () => submitDispatchPreflight());
+    $('#wPfStationPills')?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-pf-bay]');
+      if (!btn || btn.disabled || !state.preflightState) return;
+      const nextId = btn.dataset.pfBay;
+      const st = state.preflightState.stations.find(s => s.id === nextId);
+      if (!st || !st.ready) return;
+      closePfSlashMenu();
+      state.preflightState.stationId = nextId;
+      applyPreflightStationDefaults(state.preflightState, st, state.preflightState.tasks[0] || null);
+      renderDispatchPreflight();
+    });
+    $('#wPfStratRow')?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-pf-strat]');
+      if (!btn || !state.preflightState) return;
+      state.preflightState.strategy = btn.dataset.pfStrat === 'split' ? 'split' : 'merge';
+      renderDispatchPreflight();
+    });
+    $('#wPfTaskList')?.addEventListener('click', e => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      const up = e.target.closest('[data-pf-up]');
+      if (up) {
+        const i = Number(up.dataset.pfUp);
+        if (i > 0) { [pf.tasks[i - 1], pf.tasks[i]] = [pf.tasks[i], pf.tasks[i - 1]]; renderDispatchPreflight(); }
+        return;
+      }
+      const dn = e.target.closest('[data-pf-down]');
+      if (dn) {
+        const i = Number(dn.dataset.pfDown);
+        if (i >= 0 && i < pf.tasks.length - 1) { [pf.tasks[i + 1], pf.tasks[i]] = [pf.tasks[i], pf.tasks[i + 1]]; renderDispatchPreflight(); }
+        return;
+      }
+      const rm = e.target.closest('[data-pf-rm]');
+      if (rm) {
+        const i = Number(rm.dataset.pfRm);
+        pf.tasks.splice(i, 1);
+        if (pf.tasks.length === 0) {
+          callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {});
+        } else {
+          if (pf.tasks.length < 2) pf.strategy = 'single';
+          renderDispatchPreflight();
+        }
+      }
+    });
+    $('#wPfTemplates')?.addEventListener('click', e => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      if (e.target.closest('#wPfOpenSaveTpl')) {
+        const row = $('#wPfAddTplRow');
+        if (row) {
+          row.hidden = !row.hidden;
+          if (!row.hidden) {
+            if ($('#wPfTplText')) $('#wPfTplText').value = String($('#wPfNote')?.value || '').trim();
+            if ($('#wPfTplLabel')) $('#wPfTplLabel').value = '';
+            if ($('#wPfTplSlash')) $('#wPfTplSlash').value = '';
+            $('#wPfTplLabel')?.focus();
+          }
+        }
+        return;
+      }
+      if (e.target.closest('#wPfManageTpls')) {
+        callBackend('openMainSettingsTab', { tab: 'templates' }).catch(() => {});
+        return;
+      }
+      const chip = e.target.closest('[data-pf-tpl]');
+      if (!chip || !pf._renderedTpls) return;
+      const tpl = pf._renderedTpls[Number(chip.dataset.pfTpl)];
+      const noteEl = $('#wPfNote');
+      if (!tpl || !noteEl) return;
+      closePfSlashMenu();
+      const cur = noteEl.value.trim();
+      noteEl.value = cur ? `${cur}\n${tpl.text}` : tpl.text;
+      noteEl.focus();
+    });
+    $('#wPfCancelSaveTpl')?.addEventListener('click', () => { if ($('#wPfAddTplRow')) $('#wPfAddTplRow').hidden = true; });
+    $('#wPfConfirmSaveTpl')?.addEventListener('click', async () => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      const txt = String($('#wPfTplText')?.value || '').trim();
+      if (!txt) { showToast('请输入指令模板正文'); return; }
+      const lbl = String($('#wPfTplLabel')?.value || '').trim() || txt.split('\n')[0].slice(0, 14);
+      const slash = normalizeTemplateSlash($('#wPfTplSlash')?.value || '');
+      const nextList = [...pfGetTemplates(pf), { label: lbl, slash, category: '常用', pinned: true, text: txt }];
+      try {
+        const snap = await callBackend('savePromptTemplates', { templates: nextList });
+        if (state.preflightState !== pf) return;
+        pf.promptTemplates = Array.isArray(snap?.settings?.promptTemplates) ? snap.settings.promptTemplates : nextList;
+        pf._slashCatalog = null;
+        if ($('#wPfAddTplRow')) $('#wPfAddTplRow').hidden = true;
+        renderDispatchPreflight();
+        showToast('已保存指令模板');
+      } catch (err) {
+        showToast('保存模板失败：' + (err?.message || err));
+      }
+    });
+
+    // Slash "/" Autocomplete Menu in #wPfNote (Templates -> Local Skills -> Built-in Commands)
+    $('#wPfNote')?.addEventListener('input', () => updatePfSlashMenu());
+    $('#wPfNote')?.addEventListener('compositionend', () => updatePfSlashMenu());
+    $('#wPfNote')?.addEventListener('keyup', e => {
+      if (!$('#wPfSlashMenu')?.hidden && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+        updatePfSlashMenu();
+      }
+    });
+    $('#wPfNote')?.addEventListener('keydown', e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      const menu = $('#wPfSlashMenu');
+      if (menu && !menu.hidden && pfSlashItems.length) {
+        if (e.key === 'ArrowDown') { e.preventDefault(); movePfSlashActive(1); return; }
+        if (e.key === 'ArrowUp') { e.preventDefault(); movePfSlashActive(-1); return; }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.ctrlKey && !e.metaKey)) {
+          e.preventDefault();
+          applyPfSlashPick(pfSlashActiveIdx);
+          return;
+        }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePfSlashMenu(); return; }
+      }
+    });
+    $('#wPfNote')?.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (!document.activeElement?.closest?.('#wPfSlashMenu')) closePfSlashMenu();
+      }, 130);
+    });
+    $('#wPfSlashMenu')?.addEventListener('mousedown', e => {
+      e.preventDefault();
+      const btn = e.target.closest('[data-pf-slash-idx]');
+      if (!btn) return;
+      applyPfSlashPick(Number(btn.dataset.pfSlashIdx));
+    });
+
+    // Helper: merge authoritative cfg.Repos with remaining fromHistory entries cleanly
+    const mergePreflightRepos = (pf, settingsRepos) => {
+      const normP = p => String(p || '').replace(/\\/g, '/').toLowerCase();
+      const merged = [];
+      const seen = new Set();
+      for (const r of (settingsRepos || [])) {
+        const k = normP(r.path);
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        merged.push({ name: r.name, path: r.path, isGit: Boolean(r.isGit), fromHistory: false });
+      }
+      for (const r of (pf.repos || [])) {
+        if (!r.fromHistory) continue;
+        const k = normP(r.path);
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        merged.push(r);
+      }
+      return merged;
+    };
+
+    // Add Repo & Set Default Repo directly from Widget Preflight (native picker parents to Preflight window!)
+    $('#wPfAddRepo')?.addEventListener('click', async () => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      try {
+        const prevConfigured = new Set((pf.repos || []).filter(r => !r.fromHistory).map(r => String(r.path || '').replace(/\\/g, '/').toLowerCase()));
+        const snap = await callBackend('addRepo', {});
+        if (state.preflightState !== pf) return;
+        const nextRepos = Array.isArray(snap?.settings?.repos) ? snap.settings.repos : null;
+        if (nextRepos) {
+          const added = nextRepos.find(r => !prevConfigured.has(String(r.path || '').replace(/\\/g, '/').toLowerCase()));
+          if (!added) return; // User cancelled folder picker — leave current selection & history repos untouched!
+          pf.repos = mergePreflightRepos(pf, nextRepos);
+          pf.repoPath = added.path;
+          renderDispatchPreflight();
+          callBackend('listLocalSkills', {}).then(sk => {
+            const list = Array.isArray(sk) ? sk : sk?.skills;
+            if (state.preflightState === pf && Array.isArray(list)) {
+              pf.skills = list;
+              pf._slashCatalog = null;
+            }
+          }).catch(() => {});
+          showToast(`已添加目录：${added.name || added.path}`);
+        }
+      } catch (err) {
+        showToast('添加目录失败：' + (err?.message || err));
+      }
+    });
+    $('#wPfSetDefaultRepo')?.addEventListener('click', async () => {
+      const pf = state.preflightState;
+      const repoSel = $('#wPfRepo');
+      if (!pf || !repoSel) return;
+      const pathVal = repoSel.value || '__noncode__';
+      try {
+        const snap = await callBackend('setDefaultWorkspace', { path: pathVal });
+        if (state.preflightState !== pf) return;
+        pf.defaultWorkspace = String(snap?.settings?.defaultWorkspace || pathVal);
+        if (Array.isArray(snap?.settings?.repos)) {
+          pf.repos = mergePreflightRepos(pf, snap.settings.repos);
+        }
+        renderDispatchPreflight();
+        showToast(pathVal === '__noncode__' ? '已设「非代码任务」为默认工作模式' : '已设为默认工作目录');
+      } catch (err) {
+        showToast('设置默认目录失败：' + (err?.message || err));
+      }
+    });
+
+    // Inline Paste Text/Link Attachment
+    $('#wPfAttachTextBtn')?.addEventListener('click', () => {
+      const row = $('#wPfTextAttachRow');
+      if (!row) return;
+      row.hidden = !row.hidden;
+      if (!row.hidden) {
+        if ($('#wPfTextAttachName')) $('#wPfTextAttachName').value = '';
+        if ($('#wPfTextAttachBody')) $('#wPfTextAttachBody').value = '';
+        $('#wPfTextAttachBody')?.focus();
+      }
+    });
+    $('#wPfCancelTextAttach')?.addEventListener('click', () => { if ($('#wPfTextAttachRow')) $('#wPfTextAttachRow').hidden = true; });
+    $('#wPfConfirmTextAttach')?.addEventListener('click', () => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      const body = String($('#wPfTextAttachBody')?.value || '').trim();
+      if (!body) { showToast('请输入或粘贴参考内容'); return; }
+      let name = String($('#wPfTextAttachName')?.value || '').trim() || `参考说明_${Date.now().toString().slice(-4)}.txt`;
+      if (!/\.[a-z0-9]{1,8}$/i.test(name)) name += '.txt';
+      const bytes = new TextEncoder().encode(body);
+      if (bytes.length > 15 * 1024 * 1024) {
+        showToast('文本附件超过 15MB 单文件上限');
+        return;
+      }
+      const existingBytes = (pf.stagedAttachments || []).reduce((sum, a) => sum + (Number(a.size) || 0), 0);
+      if (pf.stagedAttachments.length >= 20 || existingBytes + bytes.length > 25 * 1024 * 1024) {
+        showToast('已达到附件数量（20 个）或 25MB 体积上限');
+        return;
+      }
+      const chunks = [];
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+      }
+      pf.stagedAttachments.push({
+        id: `txt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        mimeType: 'text/plain; charset=utf-8',
+        size: bytes.length,
+        dataBase64: btoa(chunks.join('')),
+        previewUrl: '',
+        isBlobPreview: false,
+      });
+      if ($('#wPfTextAttachName')) $('#wPfTextAttachName').value = '';
+      if ($('#wPfTextAttachBody')) $('#wPfTextAttachBody').value = '';
+      if ($('#wPfTextAttachRow')) $('#wPfTextAttachRow').hidden = true;
+      renderPfAttachments(pf);
+    });
+
+    // Drag & Drop files/images directly onto #wDispatchPreflight!
+    const pfCardEl = $('#wDispatchPreflight');
+    state.resetPfDragDrop = () => {
+      if (pfCardEl) pfCardEl.classList.remove('is-drop-over');
+    };
+    if (pfCardEl) {
+      let pfDragDepth = 0;
+      state.resetPfDragDrop = () => {
+        pfDragDepth = 0;
+        pfCardEl.classList.remove('is-drop-over');
+      };
+      pfCardEl.addEventListener('dragenter', e => {
+        if (!state.preflightState || !Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+        e.preventDefault();
+        pfDragDepth++;
+        pfCardEl.classList.add('is-drop-over');
+      });
+      pfCardEl.addEventListener('dragover', e => {
+        if (!state.preflightState || !Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      });
+      pfCardEl.addEventListener('dragleave', () => {
+        pfDragDepth = Math.max(0, pfDragDepth - 1);
+        if (pfDragDepth === 0) pfCardEl.classList.remove('is-drop-over');
+      });
+      pfCardEl.addEventListener('drop', async e => {
+        pfDragDepth = 0;
+        pfCardEl.classList.remove('is-drop-over');
+        const pf = state.preflightState;
+        if (!pf) return;
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (!files.length) return;
+        e.preventDefault();
+        const existingBytes = (pf.stagedAttachments || []).reduce((sum, a) => sum + (Number(a.size) || 0), 0);
+        const items = await readFilesToStagedAttachments(files, 15 * 1024 * 1024, 25 * 1024 * 1024, {
+          existingCount: pf.stagedAttachments.length,
+          existingBytes,
+          maxCount: 20,
+          includePreview: true,
+          useObjectUrl: true,
+        });
+        if (state.preflightState !== pf) { revokeStagedPreviews(items); return; }
+        if (items.length) {
+          pf.stagedAttachments.push(...items);
+          renderPfAttachments(pf);
+          showToast(`已附加 ${items.length} 个参考文件`);
+        }
+      });
+    }
+
+    // Scheduled Dispatch popover for single-task preflight
+    $('#wPfSchedBtn')?.addEventListener('click', e => {
+      e.stopPropagation();
+      const menu = $('#wPfSchedMenu');
+      if (!menu) return;
+      menu.hidden = !menu.hidden;
+      if (!menu.hidden) {
+        const dt = new Date(Date.now() + 30 * 60 * 1000);
+        const inp = $('#wPfSchedCustom');
+        if (inp) inp.value = `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+      }
+    });
+    $('#wPfSchedMenu')?.addEventListener('click', e => {
+      e.stopPropagation();
+      const btn = e.target.closest('[data-pf-sched]');
+      if (!btn) return;
+      const preset = btn.dataset.pfSched;
+      let target = null;
+      const now = new Date();
+      if (preset === '+15m') target = new Date(now.getTime() + 15 * 60 * 1000);
+      else if (preset === '+30m') target = new Date(now.getTime() + 30 * 60 * 1000);
+      else if (preset === '+1h') target = new Date(now.getTime() + 60 * 60 * 1000);
+      else if (preset === 'tonight20') {
+        target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 20, 0, 0);
+        if (target.getTime() <= now.getTime() + 60 * 1000) target.setDate(target.getDate() + 1);
+      } else if (preset === 'tomorrow09') {
+        target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0);
+      }
+      if (target) submitDispatchPreflight(target.toISOString());
+    });
+    $('#wPfSchedCustomGo')?.addEventListener('click', e => {
+      e.stopPropagation();
+      const raw = String($('#wPfSchedCustom')?.value || '').trim();
+      if (!raw) { showToast('请先选择预约时间'); return; }
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime()) || d.getTime() <= Date.now()) {
+        showToast('预约时间必须晚于当前时间');
+        return;
+      }
+      submitDispatchPreflight(d.toISOString());
+    });
+    document.addEventListener('click', e => {
+      const sm = $('#wPfSchedMenu');
+      if (sm && !sm.hidden && !e.target.closest('#wPfSubmitSplit')) sm.hidden = true;
+    });
+
+    $('#wPfAttachBtn')?.addEventListener('click', () => $('#wPfAttachInput')?.click());
+    $('#wPfAttachInput')?.addEventListener('change', async e => {
+      const pf = state.preflightState;
+      if (!pf || !e.target.files?.length) return;
+      const existingBytes = (pf.stagedAttachments || []).reduce((sum, a) => sum + (Number(a.size) || 0), 0);
+      const items = await readFilesToStagedAttachments(e.target.files, 15 * 1024 * 1024, 25 * 1024 * 1024, {
+        existingCount: pf.stagedAttachments.length,
+        existingBytes,
+        maxCount: 20,
+        includePreview: true,
+        useObjectUrl: true,
+      });
+      e.target.value = '';
+      if (state.preflightState !== pf) { revokeStagedPreviews(items); return; }
+      if (items.length) {
+        pf.stagedAttachments.push(...items);
+        renderPfAttachments(pf);
+      }
+    });
+    $('#wPfAttachList')?.addEventListener('click', async e => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      const rmEx = e.target.closest('[data-pf-rm-existing]');
+      if (rmEx) {
+        const attId = rmEx.dataset.pfRmExisting;
+        const tid = rmEx.dataset.pfRmTask;
+        try {
+          await callBackend('removeAttachment', { taskId: tid, attachmentId: attId });
+          if (state.preflightState !== pf) return;
+          const tk = pf.tasks.find(t => t.id === tid);
+          if (tk && Array.isArray(tk.attachments)) tk.attachments = tk.attachments.filter(a => a.id !== attId);
+          renderPfAttachments(pf);
+        } catch (err) {
+          showToast('移除附件失败：' + (err?.message || err));
+        }
+        return;
+      }
+      const rm = e.target.closest('[data-pf-rm-att]');
+      if (!rm) return;
+      const removed = pf.stagedAttachments.splice(Number(rm.dataset.pfRmAtt), 1);
+      revokeStagedPreviews(removed);
+      renderPfAttachments(pf);
+    });
+    $('#wPfNote')?.addEventListener('paste', async e => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      let files = Array.from(e.clipboardData?.files || []);
+      if (!files.length && e.clipboardData?.items) {
+        files = Array.from(e.clipboardData.items)
+          .filter(it => it.kind === 'file')
+          .map(it => it.getAsFile())
+          .filter(Boolean);
+      }
+      if (files.length > 0) {
+        e.preventDefault();
+        const existingBytes = (pf.stagedAttachments || []).reduce((sum, a) => sum + (Number(a.size) || 0), 0);
+        const items = await readFilesToStagedAttachments(files, 15 * 1024 * 1024, 25 * 1024 * 1024, {
+          existingCount: pf.stagedAttachments.length,
+          existingBytes,
+          maxCount: 20,
+          includePreview: true,
+          useObjectUrl: true,
+        });
+        if (state.preflightState !== pf) { revokeStagedPreviews(items); return; }
+        if (items.length) {
+          pf.stagedAttachments.push(...items);
+          renderPfAttachments(pf);
+        }
+      }
+    });
+    $('#wPfRepo')?.addEventListener('change', e => {
+      if (state.preflightState) {
+        state.preflightState.repoPath = e.target.value;
+        syncPfWorktreeAndRepoButtons(state.preflightState);
+      }
+    });
+    $('#wPfMode')?.addEventListener('change', e => { if (state.preflightState) state.preflightState.mode = e.target.value; });
+    $('#wPfSubAgent')?.addEventListener('change', e => {
+      const pf = state.preflightState;
+      if (!pf) return;
+      pf.subAgent = e.target.value;
+      pf.model = '';
+      const st = (pf.stations || []).find(s => s.id === pf.stationId);
+      renderPfSubAgentModels(pf, st);
+    });
+    $('#wPfModel')?.addEventListener('input', e => { if (state.preflightState) state.preflightState.model = e.target.value; });
+    $('#wPfEffort')?.addEventListener('change', e => { if (state.preflightState) state.preflightState.effort = e.target.value; });
+    $('#wPfSandbox')?.addEventListener('change', e => { if (state.preflightState) state.preflightState.sandbox = e.target.value; });
+    $('#wPfUseWorktree')?.addEventListener('change', e => { if (state.preflightState) state.preflightState.useWorktree = Boolean(e.target.checked); });
+    $('#wPfAutoCrossReview')?.addEventListener('change', e => { if (state.preflightState) state.preflightState.autoCrossReview = Boolean(e.target.checked); });
+    window.addEventListener('keydown', e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (state.preflightState && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (document.activeElement?.closest?.('#wPfAddTplRow')) {
+          $('#wPfConfirmSaveTpl')?.click();
+          return;
+        }
+        if (document.activeElement?.closest?.('#wPfTextAttachRow')) {
+          $('#wPfConfirmTextAttach')?.click();
+          return;
+        }
+        submitDispatchPreflight();
+      }
+    });
+    let dispatchResizeRaf = 0;
+    window.addEventListener('resize', () => {
+      if (state.preflightState) {
+        if ($('#wPfSlashMenu') && !$('#wPfSlashMenu').hidden) positionPfSlashMenu();
+        return;
+      }
+      if (dispatchResizeRaf) return;
+      dispatchResizeRaf = requestAnimationFrame(() => {
+        dispatchResizeRaf = 0;
+        reportDispatchCardRects();
+      });
+    });
+    $('.w-pf-col-main')?.addEventListener('scroll', () => {
+      if ($('#wPfSlashMenu') && !$('#wPfSlashMenu').hidden) positionPfSlashMenu();
+    }, { passive: true });
+  } else if (IS_LIGHTBOX_WINDOW) {
     document.title = '星舵图片预览';
     document.body.classList.add('is-lightbox-window');
     $('#wBodySplit').hidden = true;
@@ -3650,11 +5580,36 @@
     $('#wCalGrid').addEventListener('wheel', handleCalWheel, { passive: false });
     $('#wCalWeekdays').addEventListener('wheel', handleCalWheel, { passive: false });
 
+    let lastCalCellClick = { ymd: '', ts: 0 };
+    let lastCalDblCreateTs = 0;
+    let pendingMonthSwitchTmr = null;
+
+    function triggerCalCellCreate(ymd) {
+      if (!ymd) return;
+      if (pendingMonthSwitchTmr) {
+        clearTimeout(pendingMonthSwitchTmr);
+        pendingMonthSwitchTmr = null;
+      }
+      const now = Date.now();
+      if (now < state.calDragSuppressClickUntil || now - lastCalDblCreateTs < 450) return;
+      lastCalDblCreateTs = now;
+      state.calSelectedYMD = ymd;
+      syncQuickTriggerLabel();
+      openCreateModal(ymd);
+    }
+
     $('#wCalGrid').addEventListener('click', e => {
       if (Date.now() < state.calDragSuppressClickUntil) return;
       const pill = e.target.closest('[data-cal-task-id]');
       if (pill) {
         e.stopPropagation();
+        lastCalCellClick = { ymd: '', ts: 0 };
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          toggleMultiSelectTask(pill.dataset.calTaskId);
+          return;
+        }
+        if (state.selectedTaskIds.size > 0) clearMultiSelection();
         const barYmd = pill.dataset.calBarYmd;
         const cell = pill.closest('[data-cal-ymd]');
         if (barYmd) state.calSelectedYMD = barYmd;
@@ -3664,14 +5619,42 @@
       }
       const cell = e.target.closest('[data-cal-ymd]');
       if (!cell) return;
+      if (e.ctrlKey || e.metaKey) return;
+      if (state.selectedTaskIds.size > 0) {
+        clearMultiSelection();
+      }
       const ymd = cell.dataset.calYmd;
+      const now = Date.now();
+      const isRapidSecondClick = lastCalCellClick.ymd === ymd && (now - lastCalCellClick.ts) < 380;
+      lastCalCellClick = { ymd, ts: now };
+
       state.calSelectedYMD = ymd;
       const d = parseYMD(ymd);
-      if (d && (d.getFullYear() !== state.calYear || d.getMonth() !== state.calMonth)) {
-        state.calYear = d.getFullYear();
-        state.calMonth = d.getMonth();
+      const monthChanged = Boolean(d && (d.getFullYear() !== state.calYear || d.getMonth() !== state.calMonth));
+      // Update selection in-place without tearing down #wCalGrid DOM so native dblclick ALWAYS fires!
+      $('#wCalGrid')?.querySelectorAll('.w-cal-cell.is-selected').forEach(el => {
+        if (el !== cell) el.classList.remove('is-selected');
+      });
+      cell.classList.add('is-selected');
+      syncQuickTriggerLabel();
+      renderCalendarAgenda();
+      if (pendingMonthSwitchTmr) {
+        clearTimeout(pendingMonthSwitchTmr);
+        pendingMonthSwitchTmr = null;
       }
-      renderMainContent();
+      if (isRapidSecondClick) {
+        triggerCalCellCreate(ymd);
+      } else if (monthChanged && d) {
+        // Defer adjacent-month switch past double-click window so double-clicking an adjacent-month cell creates a task!
+        const targetYear = d.getFullYear();
+        const targetMonth = d.getMonth();
+        pendingMonthSwitchTmr = setTimeout(() => {
+          pendingMonthSwitchTmr = null;
+          state.calYear = targetYear;
+          state.calMonth = targetMonth;
+          renderMainContent();
+        }, 240);
+      }
     });
 
     // Zero-Reflow 120fps Interactive Calendar Drag-to-Move & Left/Right Edge Resize Engine
@@ -3681,33 +5664,211 @@
       let pendingX = 0;
       let pendingY = 0;
 
-      function hitTestCellYmd(cells, x, y) {
+      function hitTestCellYmd(cells, x, y, gridRect) {
         for (let i = 0; i < cells.length; i++) {
           const c = cells[i];
           if (x >= c.left && x <= c.right && y >= c.top && y <= c.bottom) return c.ymd;
+        }
+        // Zero-flicker gutter snapping: if pointer is inside the calendar grid's 3px gaps, pick nearest cell!
+        if (gridRect && x >= gridRect.left && x <= gridRect.right && y >= gridRect.top && y <= gridRect.bottom) {
+          let bestYmd = '';
+          let bestDist = Infinity;
+          for (let i = 0; i < cells.length; i++) {
+            const c = cells[i];
+            const dx = x < c.left ? (c.left - x) : (x > c.right ? (x - c.right) : 0);
+            const dy = y < c.top ? (c.top - y) : (y > c.bottom ? (y - c.bottom) : 0);
+            const dist = dx * dx + dy * dy;
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestYmd = c.ymd;
+            }
+          }
+          if (bestYmd) return bestYmd;
         }
         return '';
       }
 
       function clearHighlightedCells(cur) {
-        if (!cur || !cur.highlightedCells.length) return;
-        for (let i = 0; i < cur.highlightedCells.length; i++) {
-          cur.highlightedCells[i].classList.remove('is-drop-range', 'is-drop-start', 'is-drop-end');
+        if (!cur) return;
+        if (cur.highlightedCells.length) {
+          for (let i = 0; i < cur.highlightedCells.length; i++) {
+            cur.highlightedCells[i].classList.remove('is-drop-range', 'is-drop-start', 'is-drop-end');
+          }
+          cur.highlightedCells.length = 0;
         }
-        cur.highlightedCells.length = 0;
+      }
+
+      function hideAllPreviewSlots(cur, destroyLayer = false) {
+        if (!cur) return;
+        if (destroyLayer) {
+          if (cur.layer && cur.layer.parentNode) cur.layer.parentNode.removeChild(cur.layer);
+          cur.layer = null;
+          cur.slotPool.length = 0;
+          cur.lastSlotScreenRect = null;
+          return;
+        }
+        for (let i = 0; i < cur.slotPool.length; i++) {
+          const item = cur.slotPool[i];
+          if (item.visible) {
+            item.visible = false;
+            item.el.style.opacity = '0';
+          }
+        }
+        cur.lastSlotScreenRect = null;
+      }
+
+      function ensurePoolSlot(cur, idx) {
+        if (cur.slotPool[idx]) return cur.slotPool[idx];
+        const pCls = prioClass(cur.taskPriority);
+        const bar = document.createElement('div');
+        bar.className = `w-cal-bar is-drag-preview ${pCls}${cur.mode === 'move' ? ' is-landing-slot' : ''}`;
+        bar.style.opacity = '0';
+
+        const cL = document.createElement('span');
+        cL.className = 'w-cal-bar-cont';
+        cL.textContent = '‹';
+        cL.hidden = true;
+        bar.appendChild(cL);
+
+        const txt = document.createElement('span');
+        txt.className = 'w-cal-bar-txt';
+        txt.textContent = cur.taskTitle;
+        bar.appendChild(txt);
+
+        const dur = document.createElement('span');
+        dur.className = 'w-cal-bar-dur';
+        dur.hidden = true;
+        bar.appendChild(dur);
+
+        const cR = document.createElement('span');
+        cR.className = 'w-cal-bar-cont';
+        cR.textContent = '›';
+        cR.hidden = true;
+        bar.appendChild(cR);
+
+        cur.layer.appendChild(bar);
+        const slot = { el: bar, refs: { cL, txt, dur, cR }, visible: false };
+        cur.slotPool[idx] = slot;
+        return slot;
+      }
+
+      function updateLivePreviewBars(cur, nextStart, nextEnd, clientX, pointerYmd) {
+        if (!cur || !cur.layer || !cur.weeks.length || !nextStart || !nextEnd) {
+          hideAllPreviewSlots(cur, false);
+          return;
+        }
+        const days = diffDaysYMD(nextStart, nextEnd) + 1;
+        const isResize = cur.mode === 'resize-start' || cur.mode === 'resize-end';
+        const segments = [];
+
+        for (let i = 0; i < cur.weeks.length; i++) {
+          const wk = cur.weeks[i];
+          if (nextEnd < wk.startYmd || nextStart > wk.endYmd) continue;
+          const cStart = nextStart <= wk.startYmd ? 0 : wk.ymds.indexOf(nextStart);
+          const cEnd = nextEnd >= wk.endYmd ? 6 : wk.ymds.indexOf(nextEnd);
+          if (cStart < 0 || cEnd < 0 || cEnd < cStart) continue;
+
+          const startsBefore = nextStart < wk.startYmd;
+          const endsAfter = nextEnd > wk.endYmd;
+          const gap = 3;
+          const colW = (wk.width - gap * 6) / 7;
+          const segLeft = startsBefore ? 0 : (cStart * (colW + gap) + 3);
+          const segRight = endsAfter ? wk.width : ((cEnd + 1) * colW + cEnd * gap - 3);
+          const widthPx = Math.max(22, segRight - segLeft);
+          const laneIdx = (wk.startYmd === cur.origWeekStart && cur.origLane >= 0) ? cur.origLane : 0;
+          const gridX = wk.relLeft + segLeft;
+          const gridY = wk.relTop + laneIdx * cur.laneStep;
+          segments.push({
+            gridX,
+            gridY,
+            screenX: wk.left + segLeft,
+            screenY: wk.top + laneIdx * cur.laneStep,
+            widthPx,
+            startsBefore,
+            endsAfter,
+          });
+        }
+
+        // Reuse the same persistent pool nodes inside the SINGLE unified .w-cal-drag-layer
+        // so moving or resizing between ANY two cells (same week OR across week rows) glides smoothly in 2D!
+        for (let idx = 0; idx < segments.length; idx++) {
+          const seg = segments[idx];
+          const slot = ensurePoolSlot(cur, idx);
+          const bar = slot.el;
+          const refs = slot.refs;
+
+          bar.classList.toggle('is-span', days > 1);
+          bar.classList.toggle('cont-left', seg.startsBefore);
+          bar.classList.toggle('cont-right', seg.endsAfter);
+
+          refs.cL.hidden = !seg.startsBefore;
+          refs.cR.hidden = !seg.endsAfter;
+          if (days > 1 && !seg.endsAfter) {
+            refs.dur.textContent = `${days}天`;
+            refs.dur.hidden = false;
+          } else {
+            refs.dur.hidden = true;
+          }
+
+          if (!slot.visible) {
+            // For primary slot on first appearance, seed from origin bar position so even the 1st move glides!
+            const seedFromOrigin = idx === 0 && cur.origBarRect && cur.gridRect && !cur.seededPrimary;
+            bar.style.transition = 'none';
+            if (seedFromOrigin) {
+              cur.seededPrimary = true;
+              const ox = cur.origBarRect.left - cur.gridRect.left;
+              const oy = cur.origBarRect.top - cur.gridRect.top;
+              bar.style.transform = `translate3d(${ox.toFixed(1)}px, ${oy.toFixed(1)}px, 0)`;
+              bar.style.width = `${Math.max(22, cur.origBarRect.width).toFixed(1)}px`;
+            } else {
+              bar.style.transform = `translate3d(${seg.gridX.toFixed(1)}px, ${seg.gridY.toFixed(1)}px, 0)`;
+              bar.style.width = `${seg.widthPx.toFixed(1)}px`;
+            }
+            void bar.offsetWidth; // isolated inside .w-cal-drag-layer (contain: layout style)
+            bar.style.transition = '';
+            bar.style.opacity = '';
+            if (seedFromOrigin) {
+              bar.style.transform = `translate3d(${seg.gridX.toFixed(1)}px, ${seg.gridY.toFixed(1)}px, 0)`;
+              bar.style.width = `${seg.widthPx.toFixed(1)}px`;
+            }
+            slot.visible = true;
+          } else {
+            bar.style.transform = `translate3d(${seg.gridX.toFixed(1)}px, ${seg.gridY.toFixed(1)}px, 0)`;
+            bar.style.width = `${seg.widthPx.toFixed(1)}px`;
+          }
+        }
+
+        // Gently fade out any surplus pool slots (e.g. when a 2-week wrap returns to 1 week)
+        for (let idx = segments.length; idx < cur.slotPool.length; idx++) {
+          const slot = cur.slotPool[idx];
+          if (slot.visible) {
+            slot.visible = false;
+            slot.el.style.opacity = '0';
+          }
+        }
+
+        cur.lastSlotScreenRect = segments.length > 0
+          ? { left: segments[0].screenX, top: segments[0].screenY, width: segments[0].widthPx }
+          : null;
       }
 
       function applyDragFrame(clientX, clientY) {
         if (!drag || !drag.active) return;
-        const hoverYmd = hitTestCellYmd(drag.cells, clientX, clientY);
-        if (hoverYmd !== drag.lastHoverYmd) {
+        const isMove = drag.mode === 'move';
+        // While pointer is hovering the centered Station Dock card (which may overlap widgetWin), suppress calendar cell highlights!
+        const hoverYmd = (drag.dispatchDockOpen && drag.inDispatchBox)
+          ? ''
+          : hitTestCellYmd(drag.cells, clientX, clientY, drag.gridRect);
+        const dayChanged = hoverYmd !== drag.lastHoverYmd;
+
+        if (dayChanged) {
           drag.lastHoverYmd = hoverYmd;
           clearHighlightedCells(drag);
           if (hoverYmd) {
             drag.overGrid = true;
             let nextStart = drag.origStart;
             let nextEnd = drag.origEnd;
-            if (drag.mode === 'move') {
+            if (isMove) {
               const delta = diffDaysYMD(drag.anchorYmd, hoverYmd);
               nextStart = formatDateYMD(addDays(drag.origStartDate, delta));
               nextEnd = formatDateYMD(addDays(drag.origEndDate, delta));
@@ -3730,31 +5891,166 @@
                 drag.highlightedCells.push(c.el);
               }
             }
+
             const days = diffDaysYMD(nextStart, nextEnd) + 1;
-            const rangeStr = days > 1
-              ? `${formatShortMD(nextStart)} ~ ${formatShortMD(nextEnd)} · 共 ${days} 天`
-              : formatShortMD(nextEnd);
+            const deltaDays = isMove ? diffDaysYMD(drag.origStart, nextStart) : 0;
+            const deltaTag = (isMove && drag.batchTaskIds.length > 1 && deltaDays !== 0)
+              ? ` (${deltaDays > 0 ? '+' : ''}${deltaDays}天)`
+              : '';
+            let rangeStr = '';
+            if (isMove) {
+              const sd = parseYMD(nextStart);
+              const ed = parseYMD(nextEnd);
+              if (sd && ed) {
+                if (days > 1) {
+                  const sameMonth = sd.getFullYear() === ed.getFullYear() && sd.getMonth() === ed.getMonth();
+                  rangeStr = sameMonth
+                    ? `${sd.getMonth() + 1}/${sd.getDate()}–${ed.getDate()} · ${days}天${deltaTag}`
+                    : `${sd.getMonth() + 1}/${sd.getDate()}–${ed.getMonth() + 1}/${ed.getDate()} · ${days}天${deltaTag}`;
+                } else {
+                  rangeStr = `${ed.getMonth() + 1}/${ed.getDate()}${deltaTag}`;
+                }
+              } else {
+                rangeStr = formatShortMD(nextEnd) + deltaTag;
+              }
+            } else {
+              rangeStr = days > 1
+                ? `${formatShortMD(nextStart)} ~ ${formatShortMD(nextEnd)} · 共 ${days} 天`
+                : formatShortMD(nextEnd);
+            }
             drag.ghostTxt.textContent = rangeStr;
+            if (isMove && drag.ghostOutsideMode) {
+              drag.ghostOutsideMode = false;
+              drag.ghost.classList.remove('is-outside-grid');
+              drag.ghostW = drag.batchTaskIds.length > 1 ? Math.max(176, drag.liftedW) : drag.liftedW;
+            }
           } else {
             drag.overGrid = false;
             drag.previewStart = '';
             drag.previewEnd = '';
             drag.ghostTxt.textContent = '拖到日历格松手以调整日期';
+            if (isMove && !drag.ghostOutsideMode) {
+              drag.ghostOutsideMode = true;
+              drag.ghost.classList.add('is-outside-grid');
+            }
+            hideAllPreviewSlots(drag, false);
           }
-          // Measure ghost size ONLY when text changes (crossing a day boundary — zero per-pixel reflow!)
-          drag.ghostW = drag.ghost.offsetWidth || 210;
-          drag.ghostH = drag.ghost.offsetHeight || 30;
+          // Avoid forced sync layout on cell-to-cell move drags where inline width/height are fixed!
+          if (!isMove || drag.ghostOutsideMode) {
+            drag.ghostW = drag.ghost.offsetWidth || (isMove ? drag.liftedW : 210);
+            drag.ghostH = drag.ghost.offsetHeight || (isMove ? 24 : 30);
+          }
         }
-        const gx = (clientX + 14 + drag.ghostW > drag.vw - 10)
-          ? Math.max(8, clientX - drag.ghostW - 14)
-          : Math.max(8, clientX + 14);
-        const gy = (clientY + 14 + drag.ghostH > drag.vh - 10)
-          ? Math.max(8, clientY - drag.ghostH - 12)
-          : Math.max(8, clientY + 14);
-        drag.ghost.style.transform = `translate3d(${Math.round(gx)}px, ${Math.round(gy)}px, 0)`;
+
+        // Update live preview task bars on day boundary changes inside the unified full-grid layer
+        // (smooth 2D GPU glide across columns & week rows for both move and edge-to-edge resize!)
+        if (drag.overGrid && dayChanged) {
+          updateLivePreviewBars(drag, drag.previewStart, drag.previewEnd, clientX, hoverYmd);
+        }
+
+        // Leave-Calendar / Leave-List -> Trigger Full-Screen Click-Through Floating AI Station Dock (without opening StarHelm main window!)
+        if (isMove) {
+          const gr = drag.gridRect;
+          let outsideCal = false;
+          if (drag.fromCalendar && gr) {
+            outsideCal = clientX < gr.left - 14 || clientX > gr.right + 14 || clientY < gr.top - 14 || clientY > gr.bottom + 14;
+          } else {
+            // Agenda rows and List rows open the centered Station Dock as soon as pointer leaves the widget edge (and cancel cleanly when dragged back inside!)
+            outsideCal = clientX < 8 || clientX > drag.vw - 8 || clientY < 8 || clientY > drag.vh - 8;
+          }
+          const wantsDispatch = outsideCal || (drag.dispatchDockOpen && drag.inDispatchBox);
+          if (wantsDispatch && !drag.dispatchDockOpen) {
+            const curDrag = drag;
+            curDrag.dispatchDockOpen = true;
+            curDrag.ghost.classList.add('is-dispatch-mode');
+            curDrag.ghost.style.opacity = '0';
+            curDrag.ghostTxt.textContent = curDrag.batchTaskIds.length > 1
+              ? `拖到屏幕中央工位派发 ${curDrag.batchTaskIds.length} 项`
+              : '拖到屏幕中央工位松手派发';
+            openBatchDispatchDock(curDrag.batchTaskIds, { mode: 'drag', noActivate: true }).catch(() => {
+              if (drag === curDrag) {
+                curDrag.dispatchDockOpen = false;
+                curDrag.inDispatchBox = false;
+                curDrag.ghost.classList.remove('is-dispatch-mode');
+                curDrag.ghost.style.opacity = '';
+              }
+            });
+          } else if (!wantsDispatch && drag.dispatchDockOpen) {
+            drag.dispatchDockOpen = false;
+            drag.inDispatchBox = false;
+            drag.ghost.classList.remove('is-dispatch-mode');
+            drag.ghost.style.opacity = '';
+            if (drag.overGrid) {
+              drag.lastHoverYmd = '__reenter__';
+            } else {
+              drag.ghostTxt.textContent = drag.fromList ? '拖出窗口到中央工位派发' : '拖到日历格松手以调整日期';
+            }
+            const closeSeq = ++state.dispatchSeq;
+            callBackend('closeDesktopWidgetDispatch', { seq: closeSeq }).catch(() => {});
+          }
+          if (drag.dispatchDockOpen) {
+            // Keep local widget ghost hidden while the full-workarea overlay's #wDispatchCursorGhost renders cleanly (zero double ghost!)
+            drag.ghost.style.opacity = '0';
+            const now = Date.now();
+            if (!drag.hoverPingInFlight && now - drag.lastHoverPing >= 36) {
+              drag.lastHoverPing = now;
+              drag.hoverPingInFlight = true;
+              const curDrag = drag;
+              callBackend('updateDesktopWidgetDispatchHover').then(res => {
+                if (drag === curDrag && res) {
+                  curDrag.inDispatchBox = Boolean(res.inDockBox || res.inside);
+                }
+              }).catch(() => {}).finally(() => {
+                curDrag.hoverPingInFlight = false;
+              });
+            }
+          }
+        }
+
+        if (isMove) {
+          // Lifted real task bar glides 1:1 directly beneath the pointer with subtle natural tilt!
+          const dx = clientX - drag.lastClientX;
+          drag.lastClientX = clientX;
+          const targetTilt = Math.max(-2.2, Math.min(2.2, dx * 0.11));
+          drag.tiltDeg = drag.tiltDeg * 0.72 + targetTilt * 0.28;
+          // When dispatch overlay is open, do NOT clamp against the widget window edge!
+          const gx = drag.dispatchDockOpen
+            ? (clientX - drag.grabOffX)
+            : Math.max(6, Math.min(drag.vw - drag.ghostW - 6, clientX - drag.grabOffX));
+          const gy = drag.dispatchDockOpen
+            ? (clientY - drag.grabOffY)
+            : Math.max(6, Math.min(drag.vh - drag.ghostH - 6, clientY - drag.grabOffY));
+          drag.ghost.style.transform = `translate3d(${gx.toFixed(1)}px, ${gy.toFixed(1)}px, 0) scale(1.03) rotate(${drag.tiltDeg.toFixed(2)}deg)`;
+        } else {
+          const gx = (clientX + 14 + drag.ghostW > drag.vw - 10)
+            ? Math.max(8, clientX - drag.ghostW - 14)
+            : Math.max(8, clientX + 14);
+          const gy = (clientY + 14 + drag.ghostH > drag.vh - 10)
+            ? Math.max(8, clientY - drag.ghostH - 12)
+            : Math.max(8, clientY + 14);
+          drag.ghost.style.transform = `translate3d(${Math.round(gx)}px, ${Math.round(gy)}px, 0)`;
+        }
       }
 
-      function finishDrag(commit, ev) {
+      function animateGhostSettle(ghost, targetRect) {
+        if (!ghost || !ghost.isConnected || !targetRect) {
+          if (ghost && ghost.isConnected) ghost.remove();
+          return;
+        }
+        ghost.classList.remove('is-outside-grid');
+        ghost.classList.add('is-settling');
+        requestAnimationFrame(() => {
+          if (!ghost.isConnected) return;
+          if (targetRect.width) ghost.style.width = `${Math.round(targetRect.width)}px`;
+          ghost.style.transform = `translate3d(${targetRect.left.toFixed(1)}px, ${targetRect.top.toFixed(1)}px, 0) scale(1)`;
+          ghost.style.opacity = '0';
+        });
+        setTimeout(() => {
+          if (ghost.isConnected) ghost.remove();
+        }, 175);
+      }
+
+      function finishDrag(commit, ev, fromNative = false) {
         if (!drag) {
           if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
           return;
@@ -3769,21 +6065,56 @@
         const cur = drag;
         drag = null;
         state.calDragging = false;
+        try {
+          if (cur.captureEl && cur.pointerId != null) cur.captureEl.releasePointerCapture(cur.pointerId);
+        } catch {}
         document.body.classList.remove('is-cal-dragging', 'is-cal-dragging-move', 'is-cal-dragging-resize');
         clearHighlightedCells(cur);
+        const landingRect = cur.lastSlotScreenRect;
+        hideAllPreviewSlots(cur, true);
         for (let i = 0; i < cur.originBars.length; i++) {
           cur.originBars[i].classList.remove('is-dragging-origin');
         }
-        if (cur.ghost && cur.ghost.isConnected) cur.ghost.remove();
         const hadPendingRefresh = state.pendingRefreshAfterDrag;
         state.pendingRefreshAfterDrag = false;
         let committed = false;
+        let dispatchedOut = fromNative;
         if (cur.active) {
           state.calDragSuppressClickUntil = Date.now() + 280;
-          if (commit && cur.overGrid && cur.previewStart && cur.previewEnd && (cur.previewStart !== cur.origStart || cur.previewEnd !== cur.origEnd)) {
+          if (cur.dispatchDockOpen) {
+            dispatchedOut = true;
+            if (commit) {
+              const idsToDispatch = cur.batchTaskIds.slice();
+              callBackend('commitDesktopWidgetDispatchDrop', { taskIds: idsToDispatch }).catch(err => {
+                showToast('派发失败：' + (err?.message || err));
+                const closeSeq = ++state.dispatchSeq;
+                callBackend('closeDesktopWidgetDispatch', { seq: closeSeq }).catch(() => {});
+              });
+            } else {
+              const closeSeq = ++state.dispatchSeq;
+              callBackend('closeDesktopWidgetDispatch', { seq: closeSeq }).catch(() => {});
+            }
+          } else if (commit && cur.overGrid && cur.previewStart && cur.previewEnd && (cur.previewStart !== cur.origStart || cur.previewEnd !== cur.origEnd)) {
             committed = true;
-            const modeLabel = cur.mode === 'move' ? '已移动日期' : (cur.mode === 'resize-start' ? '已调整开始日期' : '已调整结束日期');
-            commitCalendarTaskDates(cur.taskId, cur.origStart, cur.origEnd, cur.previewStart, cur.previewEnd, modeLabel);
+            if (cur.mode === 'move' && cur.batchTaskIds.length > 1) {
+              const delta = diffDaysYMD(cur.origStart, cur.previewStart);
+              commitBatchCalendarDates(cur.batchTaskIds, delta, cur.previewEnd);
+            } else {
+              const modeLabel = cur.mode === 'move' ? '已移动日期' : (cur.mode === 'resize-start' ? '已调整开始日期' : '已调整结束日期');
+              commitCalendarTaskDates(cur.taskId, cur.origStart, cur.origEnd, cur.previewStart, cur.previewEnd, modeLabel);
+            }
+          }
+        }
+        // Magnetic fly-into-slot settle on drop (or gentle spring-back to origin on cancel)!
+        if (cur.ghost && cur.ghost.isConnected) {
+          if (dispatchedOut) {
+            cur.ghost.remove();
+          } else if (cur.mode === 'move' && committed && landingRect) {
+            animateGhostSettle(cur.ghost, landingRect);
+          } else if (cur.mode === 'move' && !committed && cur.origBarRect) {
+            animateGhostSettle(cur.ghost, { left: cur.origBarRect.left, top: cur.origBarRect.top, width: cur.origBarRect.width });
+          } else {
+            cur.ghost.remove();
           }
         }
         if (!committed && hadPendingRefresh) {
@@ -3802,20 +6133,82 @@
         return out;
       }
 
-      function beginDragFromElement(e, task, mode, origStart, origEnd, anchorYmd) {
+      function snapshotWeeks(gridRect) {
+        const nodes = $('#wCalGrid')?.querySelectorAll('.w-cal-week[data-wk-start]') || [];
+        const out = [];
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const barsEl = el.querySelector('.w-cal-week-bars');
+          const br = barsEl ? barsEl.getBoundingClientRect() : el.getBoundingClientRect();
+          out.push({
+            startYmd: el.dataset.wkStart || '',
+            endYmd: el.dataset.wkEnd || '',
+            ymds: (el.dataset.wkYmds || '').split(','),
+            left: br.left,
+            top: br.top,
+            relLeft: gridRect ? (br.left - gridRect.left) : 0,
+            relTop: gridRect ? (br.top - gridRect.top) : 0,
+            width: br.width,
+          });
+        }
+        return out;
+      }
+
+      function beginDragFromElement(e, task, mode, origStart, origEnd, anchorYmd, origLane = -1, origWeekStart = '', origBarRect = null, fromCalendar = true, captureEl = null, fromList = false) {
         if (drag) finishDrag(false);
-        if (!task || !origStart || !origEnd) return;
-        const origStartDate = parseYMD(origStart);
-        const origEndDate = parseYMD(origEnd);
+        // Clean up any lingering settling ghost from a rapid previous drop
+        document.querySelectorAll('.w-cal-drag-ghost.is-settling').forEach(el => el.remove());
+        if (!task) return;
+        const todayFallback = formatDateYMD(new Date());
+        const effStart = origStart || todayFallback;
+        const effEnd = origEnd || effStart;
+        const origStartDate = parseYMD(effStart);
+        const origEndDate = parseYMD(effEnd);
         if (!origStartDate || !origEndDate) return;
+        const fs = document.documentElement.dataset.fs;
+        const fsScale = fs === 'xl' ? 1.2 : (fs === 'lg' ? 1.1 : (fs === 'sm' ? 0.9 : 1));
+        const liftedW = origBarRect
+          ? Math.max(128, Math.min(248, Math.round(origBarRect.width)))
+          : 196;
+        let grabOffX = 48;
+        let grabOffY = 11;
+        if (origBarRect && origBarRect.width > 0) {
+          const ratioX = Math.max(0.12, Math.min(0.88, (e.clientX - origBarRect.left) / origBarRect.width));
+          grabOffX = Math.round(ratioX * liftedW);
+          grabOffY = Math.max(5, Math.min(18, Math.round(e.clientY - origBarRect.top)));
+        }
+        const batchTaskIds = (mode === 'move' && state.selectedTaskIds.size > 1 && state.selectedTaskIds.has(task.id))
+          ? [task.id, ...Array.from(state.selectedTaskIds).filter(id => id !== task.id)]
+          : [task.id];
         drag = {
           taskId: task.id,
+          batchTaskIds,
+          taskTitle: task.title || '待办任务',
+          taskPriority: Number(task.priority || 0),
           mode,
-          origStart,
-          origEnd,
+          fromCalendar,
+          fromList,
+          pointerId: e.pointerId,
+          captureEl,
+          dispatchDockOpen: false,
+          inDispatchBox: false,
+          hoverPingInFlight: false,
+          ghostOutsideMode: false,
+          lastHoverPing: 0,
+          origStart: effStart,
+          origEnd: effEnd,
           origStartDate,
           origEndDate,
-          anchorYmd: anchorYmd || origStart,
+          origLane,
+          origWeekStart,
+          origBarRect,
+          liftedW,
+          grabOffX,
+          grabOffY,
+          lastClientX: e.clientX,
+          tiltDeg: 0,
+          laneStep: Math.round(18 * fsScale) + 2,
+          anchorYmd: anchorYmd || effStart,
           previewStart: '',
           previewEnd: '',
           overGrid: false,
@@ -3824,12 +6217,18 @@
           startY: e.clientY,
           active: false,
           cells: [],
+          weeks: [],
+          gridRect: null,
+          layer: null,
+          slotPool: [],
+          seededPrimary: false,
+          lastSlotScreenRect: null,
           highlightedCells: [],
           originBars: [],
           ghost: null,
           ghostTxt: null,
-          ghostW: 210,
-          ghostH: 30,
+          ghostW: liftedW,
+          ghostH: 24,
           vw: window.innerWidth || 640,
           vh: window.innerHeight || 720,
         };
@@ -3846,10 +6245,13 @@
           ? (resizeHandle.dataset.calResize === 'start' ? 'resize-start' : 'resize-end')
           : 'move';
         const anchorYmd = bar.dataset.calBarYmd || bar.dataset.calStart;
-        beginDragFromElement(e, task, mode, bar.dataset.calStart, bar.dataset.calEnd, anchorYmd);
+        const origLane = Number.isFinite(Number(bar.dataset.calLane)) ? Number(bar.dataset.calLane) : 0;
+        const origWk = bar.dataset.calWk || '';
+        const origBarRect = bar.getBoundingClientRect();
+        beginDragFromElement(e, task, mode, bar.dataset.calStart, bar.dataset.calEnd, anchorYmd, origLane, origWk, origBarRect, true, $('#wCalGrid'), false);
       });
 
-      // Also allow dragging an agenda task row directly onto any calendar day cell to reschedule!
+      // Allow dragging an agenda task row (single or Ctrl-selected batch!) onto any calendar cell OR out to Station Dock!
       $('#wCalAgendaList').addEventListener('pointerdown', e => {
         if (e.button !== 0 || e.target.closest('button, input')) return;
         const row = e.target.closest('.w-row[data-task-id]');
@@ -3859,42 +6261,98 @@
         const span = getTaskDateSpan(task);
         const startY = span ? span.startYmd : state.calSelectedYMD;
         const endY = span ? span.endYmd : state.calSelectedYMD;
-        beginDragFromElement(e, task, 'move', startY, endY, state.calSelectedYMD);
+        beginDragFromElement(e, task, 'move', startY, endY, state.calSelectedYMD, -1, '', null, false, $('#wCalAgendaList'), false);
+      });
+
+      // Allow dragging a List View task row (single or Ctrl-selected batch!) directly out to the centered Station Dock!
+      $('#wList')?.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || e.target.closest('button, input')) return;
+        const row = e.target.closest('.w-row[data-task-id]');
+        if (!row) return;
+        const task = state.tasks.find(t => t.id === row.dataset.taskId);
+        if (!task) return;
+        const span = getTaskDateSpan(task);
+        const startY = span ? span.startYmd : formatDateYMD(new Date());
+        const endY = span ? span.endYmd : startY;
+        beginDragFromElement(e, task, 'move', startY, endY, startY, -1, '', null, false, $('#wList'), true);
       });
 
       window.addEventListener('pointermove', e => {
         if (!drag) return;
         if (!drag.active) {
-          if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
+          const minMove = (e.ctrlKey || e.metaKey) ? 9 : 5;
+          if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < minMove) return;
           drag.active = true;
           state.calDragging = true;
+          try {
+            if (drag.captureEl && drag.pointerId != null) drag.captureEl.setPointerCapture(drag.pointerId);
+          } catch {}
           closePopovers();
-          drag.cells = snapshotCells();
+          const gEl = drag.fromList ? null : $('#wCalGrid');
+          drag.gridRect = gEl ? gEl.getBoundingClientRect() : null;
+          drag.cells = gEl ? snapshotCells() : [];
+          drag.weeks = gEl ? snapshotWeeks(drag.gridRect) : [];
+          if (gEl) {
+            const layer = document.createElement('div');
+            layer.className = 'w-cal-drag-layer';
+            layer.setAttribute('aria-hidden', 'true');
+            gEl.appendChild(layer);
+            drag.layer = layer;
+          }
           if (drag.mode === 'move') {
-            const exactAnchor = hitTestCellYmd(drag.cells, drag.startX, drag.startY);
+            const exactAnchor = hitTestCellYmd(drag.cells, drag.startX, drag.startY, drag.gridRect);
             if (exactAnchor) drag.anchorYmd = exactAnchor;
           }
           drag.vw = window.innerWidth || 640;
           drag.vh = window.innerHeight || 720;
           $('#wCalGrid')?.querySelectorAll('.w-cal-bar.is-hovered').forEach(el => el.classList.remove('is-hovered'));
-          drag.originBars = Array.from($('#wCalGrid')?.querySelectorAll(`.w-cal-bar[data-cal-task-id="${CSS.escape(drag.taskId)}"]`) || []);
+          const originSet = [];
+          for (const tid of drag.batchTaskIds) {
+            const bars = $('#wCalGrid')?.querySelectorAll(`.w-cal-bar[data-cal-task-id="${CSS.escape(tid)}"]`) || [];
+            for (let i = 0; i < bars.length; i++) originSet.push(bars[i]);
+          }
+          drag.originBars = originSet;
           for (let i = 0; i < drag.originBars.length; i++) drag.originBars[i].classList.add('is-dragging-origin');
           document.body.classList.add('is-cal-dragging', drag.mode === 'move' ? 'is-cal-dragging-move' : 'is-cal-dragging-resize');
 
           const ghost = document.createElement('div');
-          ghost.className = 'w-cal-drag-ghost';
-          const tagEl = document.createElement('span');
-          tagEl.className = 'w-cal-drag-ghost-tag';
-          tagEl.textContent = drag.mode === 'move' ? '移动' : (drag.mode === 'resize-start' ? '开始日' : '结束日');
-          const txtEl = document.createElement('span');
-          txtEl.textContent = '拖到日历格松手以调整日期';
-          ghost.appendChild(tagEl);
-          ghost.appendChild(txtEl);
+          const isMove = drag.mode === 'move';
+          if (isMove) {
+            const isBatch = drag.batchTaskIds.length > 1;
+            ghost.className = `w-cal-drag-ghost is-lifted-bar ${prioClass(drag.taskPriority)}${isBatch ? ' is-batch-drag' : ''}`;
+            ghost.style.width = `${isBatch ? Math.max(176, drag.liftedW) : drag.liftedW}px`;
+            const titleEl = document.createElement('span');
+            titleEl.className = 'w-cal-drag-ghost-title';
+            titleEl.textContent = drag.taskTitle;
+            ghost.appendChild(titleEl);
+            if (isBatch) {
+              const cntEl = document.createElement('span');
+              cntEl.className = 'w-cal-drag-ghost-count';
+              cntEl.textContent = `共 ${drag.batchTaskIds.length} 项`;
+              ghost.appendChild(cntEl);
+            }
+            const pillEl = document.createElement('span');
+            pillEl.className = 'w-cal-drag-ghost-pill';
+            pillEl.textContent = drag.fromList ? '拖出窗口到中央工位派发' : '拖到日历格松手以调整日期';
+            ghost.appendChild(pillEl);
+            drag.ghostTxt = pillEl;
+          } else {
+            ghost.className = 'w-cal-drag-ghost';
+            const tagEl = document.createElement('span');
+            tagEl.className = 'w-cal-drag-ghost-tag';
+            tagEl.textContent = drag.mode === 'resize-start' ? '开始日' : '结束日';
+            ghost.appendChild(tagEl);
+            const txtEl = document.createElement('span');
+            txtEl.textContent = '拖到日历格松手以调整日期';
+            ghost.appendChild(txtEl);
+            drag.ghostTxt = txtEl;
+          }
           document.body.appendChild(ghost);
           drag.ghost = ghost;
-          drag.ghostTxt = txtEl;
-          drag.ghostW = ghost.offsetWidth || 210;
-          drag.ghostH = ghost.offsetHeight || 30;
+          drag.ghostW = ghost.offsetWidth || (isMove ? drag.liftedW : 210);
+          drag.ghostH = ghost.offsetHeight || (isMove ? 24 : 30);
+          // Position immediately on activation so there is zero 1-frame (0,0) flash!
+          applyDragFrame(e.clientX, e.clientY);
         }
         e.preventDefault();
         pendingX = e.clientX;
@@ -3909,13 +6367,24 @@
 
       window.addEventListener('pointerup', e => finishDrag(true, e));
       window.addEventListener('pointercancel', () => finishDrag(false));
-      window.addEventListener('blur', () => finishDrag(false));
+      window.addEventListener('blur', () => {
+        // When native Win32 drag-tracker is active on the floating dispatch overlay, let the tracker handle drop cleanly!
+        if (drag && drag.dispatchDockOpen) return;
+        finishDrag(false);
+      });
       window.addEventListener('keydown', e => {
         if (e.key === 'Escape' && drag) {
           e.preventDefault();
           finishDrag(false);
         }
       });
+
+      // Expose clean teardown when Go's native 60fps Win32 drag tracker completes a cross-window drop!
+      state.finishCalDragFromNative = () => {
+        if (!drag) return;
+        drag.dispatchDockOpen = false;
+        finishDrag(false, null, true);
+      };
     })();
 
     // Synchronized hover highlight across all week segments of a multi-day spanning task
@@ -3941,12 +6410,144 @@
     });
 
     $('#wCalGrid').addEventListener('dblclick', e => {
+      if (Date.now() < state.calDragSuppressClickUntil) return;
+      if (e.ctrlKey || e.metaKey) return;
+      // Only trigger when double-clicking empty calendar cell area (never on a task bar!)
+      if (e.target.closest('[data-cal-task-id]')) return;
       const cell = e.target.closest('[data-cal-ymd]');
       if (!cell) return;
-      state.calSelectedYMD = cell.dataset.calYmd;
-      renderMainContent();
-      openCreateModal(cell.dataset.calYmd);
+      triggerCalCellCreate(cell.dataset.calYmd);
     });
+
+    // OS File & Image Drag-Drop directly onto any Calendar Cell -> auto-open Create Task window with date + staged files!
+    (function wireCalendarFileDrop() {
+      let activeFileDropCell = null;
+      const hasDragFiles = e => {
+        const types = e.dataTransfer?.types;
+        if (!types) return false;
+        for (let i = 0; i < types.length; i++) {
+          if (types[i] === 'Files') return true;
+        }
+        return false;
+      };
+      const findNearestCalCell = (clientX, clientY) => {
+        const direct = document.elementsFromPoint(clientX, clientY).find(el => el.classList?.contains('w-cal-cell') && el.dataset?.calYmd);
+        if (direct) return direct;
+        const nodes = $('#wCalGrid')?.querySelectorAll('.w-cal-cell[data-cal-ymd]') || [];
+        let best = null;
+        let bestDist = Infinity;
+        for (let i = 0; i < nodes.length; i++) {
+          const r = nodes[i].getBoundingClientRect();
+          const dx = clientX < r.left ? (r.left - clientX) : (clientX > r.right ? (clientX - r.right) : 0);
+          const dy = clientY < r.top ? (r.top - clientY) : (clientY > r.bottom ? (clientY - r.bottom) : 0);
+          const dist = dx * dx + dy * dy;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = nodes[i];
+          }
+        }
+        return bestDist <= 400 ? best : null;
+      };
+      const clearFileDropState = () => {
+        if (activeFileDropCell) {
+          activeFileDropCell.classList.remove('is-file-drop-target');
+          activeFileDropCell = null;
+        }
+        const badge = $('#wCalFileDropBadge');
+        if (badge) badge.hidden = true;
+      };
+      const calGrid = $('#wCalGrid');
+      if (!calGrid) return;
+
+      // Prevent WebView2 from navigating away when user drops OS files anywhere on the primary widget
+      window.addEventListener('dragover', e => {
+        if (!hasDragFiles(e)) return;
+        if (e.target.closest('#wCreateModal')) return;
+        e.preventDefault();
+      });
+      window.addEventListener('drop', e => {
+        if (!hasDragFiles(e)) return;
+        if (e.target.closest('#wCreateModal') || e.target.closest('#wCalGrid')) return;
+        e.preventDefault();
+        clearFileDropState();
+      });
+
+      calGrid.addEventListener('dragover', e => {
+        if (state.calDragging || !hasDragFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        const cell = e.target.closest('.w-cal-cell[data-cal-ymd]') || findNearestCalCell(e.clientX, e.clientY);
+        if (cell !== activeFileDropCell) {
+          if (activeFileDropCell) activeFileDropCell.classList.remove('is-file-drop-target');
+          activeFileDropCell = cell || null;
+          if (activeFileDropCell) {
+            activeFileDropCell.classList.add('is-file-drop-target');
+            const badge = $('#wCalFileDropBadge');
+            if (badge) {
+              badge.textContent = `松手以在 ${formatShortMD(activeFileDropCell.dataset.calYmd)} 创建带附件任务`;
+              badge.hidden = false;
+            }
+          } else {
+            const badge = $('#wCalFileDropBadge');
+            if (badge) badge.hidden = true;
+          }
+        }
+      });
+
+      calGrid.addEventListener('dragleave', e => {
+        if (!calGrid.contains(e.relatedTarget)) {
+          clearFileDropState();
+        }
+      });
+
+      calGrid.addEventListener('drop', async e => {
+        if (state.calDragging || !hasDragFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const cell = activeFileDropCell
+          || e.target.closest('.w-cal-cell[data-cal-ymd]')
+          || findNearestCalCell(e.clientX, e.clientY);
+        const ymd = cell?.dataset?.calYmd || state.calSelectedYMD;
+        clearFileDropState();
+
+        // Filter out directories with clear user feedback
+        const dtItems = Array.from(e.dataTransfer?.items || []);
+        const hasDirectory = dtItems.some(it => it.webkitGetAsEntry?.()?.isDirectory);
+        const files = Array.from(e.dataTransfer?.files || []).filter((f, idx) => {
+          const entry = dtItems[idx]?.webkitGetAsEntry?.();
+          return !entry || !entry.isDirectory;
+        });
+        if (!files.length) {
+          if (hasDirectory) showToast('暂不支持直接拖入文件夹，请拖入具体文件或图片');
+          return;
+        }
+        const staged = await readFilesToStagedAttachments(files, 15 * 1024 * 1024, 25 * 1024 * 1024, { includePreview: false });
+        if (!staged.length) return;
+        const firstStem = String(staged[0].name || '').replace(/\.[^.]+$/, '').trim() || '附件任务';
+        const presetTitle = staged.length > 1 ? `${firstStem} 等 ${staged.length} 个文件` : firstStem;
+        state.calSelectedYMD = ymd;
+        syncQuickTriggerLabel();
+        openCreateModal(ymd, '', { presetAttachments: staged, presetTitle });
+      });
+    })();
+
+    // Wire Floating Multi-Select Batch Action Bar
+    $('#wBatchDispatchBtn')?.addEventListener('click', () => {
+      const ids = Array.from(state.selectedTaskIds);
+      if (!ids.length) return;
+      openBatchDispatchDock(ids, { mode: 'pick', noActivate: false }).catch(err => showToast('打开工位失败：' + (err?.message || err)));
+    });
+    $('#wBatchTodayBtn')?.addEventListener('click', () => {
+      commitBatchSetDate(Array.from(state.selectedTaskIds), formatDateYMD(new Date()), '今天');
+    });
+    $('#wBatchTomorrowBtn')?.addEventListener('click', () => {
+      commitBatchSetDate(Array.from(state.selectedTaskIds), formatDateYMD(addDays(new Date(), 1)), '明天');
+    });
+    $('#wBatchDoneBtn')?.addEventListener('click', e => {
+      const r = e.currentTarget.getBoundingClientRect();
+      commitBatchComplete(Array.from(state.selectedTaskIds), r.left + r.width / 2, r.top);
+    });
+    $('#wBatchClearBtn')?.addEventListener('click', () => clearMultiSelection());
 
     $('#wCalCollapseBtn')?.addEventListener('click', () => {
       state.calCollapsedWeek = !state.calCollapsedWeek;
@@ -3961,20 +6562,24 @@
 
     $('#wPinSeg').addEventListener('click', e => {
       const btn = e.target.closest('[data-pin]');
-      if (!btn) return;
+      if (!btn || btn.dataset.pin === (state.config.pinMode || 'desktop')) return;
       updateConfig({ pinMode: btn.dataset.pin }, true);
     });
 
     $('#wFontSeg')?.addEventListener('click', e => {
       const btn = e.target.closest('[data-font]');
       if (!btn) return;
-      updateConfig({ fontSize: btn.dataset.font }, false);
+      const nextFs = normalizeFontSize(btn.dataset.font);
+      if (nextFs === normalizeFontSize(state.config.fontSize)) return;
+      updateConfig({ fontSize: nextFs }, normalizeMode(state.config.mode) !== 'calendar');
     });
 
     $('#wThemeSeg')?.addEventListener('click', e => {
       const btn = e.target.closest('[data-theme]');
       if (!btn) return;
-      updateConfig({ themeMode: btn.dataset.theme }, false);
+      const nextTm = normalizeThemeMode(btn.dataset.theme);
+      if (nextTm === normalizeThemeMode(state.config.themeMode)) return;
+      updateConfig({ themeMode: nextTm }, true);
     });
 
     function toggleSearchBar(forceOpen) {
@@ -4061,6 +6666,9 @@
     // Right-clicking inside an already-open popover/menu shouldn't hijack or replace it
     if (e.target.closest('.w-popover')) return;
 
+    if (IS_DISPATCH_WINDOW) {
+      return;
+    }
     if (IS_LIGHTBOX_WINDOW || !$('#wLightbox').hidden) {
       openLightboxContextMenu(e.clientX, e.clientY);
       return;
@@ -4288,6 +6896,18 @@
       else if (act === 'lb-fit') { lbResetView(); }
       else if (act === 'lb-rot') { lbRotateBy(90); }
       else if (act === 'lb-close') { closeLightbox(); }
+      // Batch Multi-Select Context Menu Actions
+      else if (act === 'batch-dispatch') {
+        openBatchDispatchDock(Array.from(state.selectedTaskIds), { mode: 'pick', noActivate: false }).catch(err => showToast('打开工位失败：' + (err?.message || err)));
+      } else if (act === 'batch-today') {
+        await commitBatchSetDate(Array.from(state.selectedTaskIds), formatDateYMD(new Date()), '今天');
+      } else if (act === 'batch-tomorrow') {
+        await commitBatchSetDate(Array.from(state.selectedTaskIds), formatDateYMD(addDays(new Date(), 1)), '明天');
+      } else if (act === 'batch-done') {
+        await commitBatchComplete(Array.from(state.selectedTaskIds), cx, cy);
+      } else if (act === 'batch-clear') {
+        clearMultiSelection();
+      }
       // Task Actions (Main Widget List / Agenda / Calendar Bar)
       else if (task) {
         if (act === 'detail') openTaskInCompanion(task.id);
@@ -4366,6 +6986,7 @@
   window.addEventListener('blur', () => closePopovers());
 
   document.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (!$('#wLightbox').hidden || IS_LIGHTBOX_WINDOW) {
       if (e.key === 'Escape') { closeLightbox(); return; }
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -4384,8 +7005,20 @@
         closePopovers();
         return;
       }
+      if (IS_DISPATCH_WINDOW) {
+        if ($('#wPfSlashMenu') && !$('#wPfSlashMenu').hidden) { closePfSlashMenu(); return; }
+        if ($('#wPfSchedMenu') && !$('#wPfSchedMenu').hidden) { $('#wPfSchedMenu').hidden = true; return; }
+        if ($('#wPfAddTplRow') && !$('#wPfAddTplRow').hidden) { $('#wPfAddTplRow').hidden = true; return; }
+        if ($('#wPfTextAttachRow') && !$('#wPfTextAttachRow').hidden) { $('#wPfTextAttachRow').hidden = true; return; }
+        callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {});
+        return;
+      }
       if (IS_CREATE_WINDOW) {
         closeCreateModal(false);
+        return;
+      }
+      if (state.selectedTaskIds.size > 0 && !IS_DETAIL_WINDOW) {
+        clearMultiSelection();
         return;
       }
       if (IS_DETAIL_WINDOW) {
@@ -4415,11 +7048,11 @@
       }
       return;
     }
-    if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+    if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_DISPATCH_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
       e.preventDefault();
       openCreateModal(normalizeMode(state.config.mode) === 'calendar' ? state.calSelectedYMD : '');
     }
-    if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+    if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_DISPATCH_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       state.searchOpen = true;
       if ($('#wSearchWrap')) $('#wSearchWrap').hidden = false;
@@ -4441,6 +7074,12 @@
       return;
     }
     if (event === 'widget:config' && payload) {
+      const colorChanged = Boolean(payload.colorMode && payload.colorMode !== state.colorMode);
+      if (payload.colorMode) state.colorMode = payload.colorMode;
+      if (state.configPatchInFlight > 0 && !IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW && !IS_DISPATCH_WINDOW) {
+        if (colorChanged) applyConfigUI();
+        return;
+      }
       const prev = state.config || {};
       const next = {
         ...prev,
@@ -4460,9 +7099,109 @@
       state.config = next;
       if (payload.colorMode) state.colorMode = payload.colorMode;
       applyConfigUI();
-      if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW && layoutChanged) {
+      if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW && !IS_DISPATCH_WINDOW && layoutChanged) {
         if (state.calDragging) state.pendingRefreshAfterDrag = true;
         else renderMainContent();
+      }
+      return;
+    }
+    if (event === 'widget:dispatch-open' && IS_DISPATCH_WINDOW) {
+      const p = payload || {};
+      if (p.fontSize) state.config.fontSize = normalizeFontSize(p.fontSize);
+      if (p.themeMode) state.config.themeMode = normalizeThemeMode(p.themeMode);
+      if (p.colorMode) state.colorMode = p.colorMode;
+      if (p.opacity != null) state.config.opacity = Math.max(55, Math.min(100, Number(p.opacity) || 90));
+      applyConfigUI();
+      renderDispatchDock(p);
+      return;
+    }
+    if (event === 'widget:dispatch-hover' && IS_DISPATCH_WINDOW) {
+      applyDispatchDockHover(payload);
+      return;
+    }
+    if (event === 'widget:dispatch-preflight' && IS_DISPATCH_WINDOW) {
+      const p = payload || {};
+      if (p.fontSize) state.config.fontSize = normalizeFontSize(p.fontSize);
+      if (p.themeMode) state.config.themeMode = normalizeThemeMode(p.themeMode);
+      if (p.colorMode) state.colorMode = p.colorMode;
+      if (p.opacity != null) state.config.opacity = Math.max(55, Math.min(100, Number(p.opacity) || 90));
+      applyConfigUI();
+      openDispatchPreflightView(p);
+      return;
+    }
+    if (event === 'widget:dispatch-result' && IS_DISPATCH_WINDOW) {
+      const cursorGhost = $('#wDispatchCursorGhost');
+      if (cursorGhost) cursorGhost.hidden = true;
+      const inPreflight = Boolean(state.preflightState);
+      const overlay = inPreflight ? $('#wPfResultOverlay') : $('#wDispatchResultOverlay');
+      const txt = inPreflight ? $('#wPfResultText') : $('#wDispatchResultText');
+      if (overlay && txt) {
+        const cnt = Number(payload?.dispatched || 1);
+        const skipped = Number(payload?.skipped || 0);
+        const stName = String(payload?.stationName || payload?.stationId || 'AI 工位');
+        const skipTxt = skipped > 0 ? `（跳过 ${skipped} 项）` : '';
+        if (payload?.scheduled) {
+          txt.textContent = `✓ 已预约于 ${payload.scheduledAt || '指定时间'} 交给「${stName}」`;
+        } else {
+          txt.textContent = cnt > 1 ? `✓ 已批量派发 ${cnt} 项到「${stName}」${skipTxt}` : `✓ 已派发到「${stName}」${skipTxt}`;
+        }
+        overlay.hidden = false;
+      }
+      return;
+    }
+    if (event === 'widget:dispatch-closed' && IS_DISPATCH_WINDOW) {
+      closePfSlashMenu();
+      if (state.preflightState?.stagedAttachments) revokeStagedPreviews(state.preflightState.stagedAttachments);
+      state.resetPfDragDrop?.();
+      state.dispatchState = { taskIds: [], titles: [], stations: [], mode: 'drag', hoveredStationId: '', busy: false };
+      state.preflightState = null;
+      document.body.classList.remove('is-drag-overlay');
+      if ($('#wDispatchResultOverlay')) $('#wDispatchResultOverlay').hidden = true;
+      if ($('#wPfResultOverlay')) $('#wPfResultOverlay').hidden = true;
+      if ($('#wDispatchCursorGhost')) $('#wDispatchCursorGhost').hidden = true;
+      if ($('#wDispatchPreflight')) $('#wDispatchPreflight').hidden = true;
+      if ($('#wPfAddTplRow')) $('#wPfAddTplRow').hidden = true;
+      if ($('#wPfTextAttachRow')) $('#wPfTextAttachRow').hidden = true;
+      if ($('#wPfSchedMenu')) $('#wPfSchedMenu').hidden = true;
+      if ($('#wDispatchCard')) $('#wDispatchCard').hidden = false;
+      if ($('#wDispatchGrid')) $('#wDispatchGrid').innerHTML = '';
+      if ($('#wPfSingleHost')) $('#wPfSingleHost').innerHTML = '';
+      if ($('#wPfTaskList')) $('#wPfTaskList').innerHTML = '';
+      if ($('#wPfAttachList')) $('#wPfAttachList').innerHTML = '';
+      if ($('#wPfTemplates')) $('#wPfTemplates').innerHTML = '';
+      if ($('#wPfStationPills')) $('#wPfStationPills').innerHTML = '';
+      if ($('#wPfRepo')) $('#wPfRepo').innerHTML = '';
+      if ($('#wPfModelList')) $('#wPfModelList').innerHTML = '';
+      if ($('#wPfNote')) $('#wPfNote').value = '';
+      if ($('#wPfTplText')) $('#wPfTplText').value = '';
+      if ($('#wPfTextAttachBody')) $('#wPfTextAttachBody').value = '';
+      return;
+    }
+    if (event === 'widget:dispatch-drag-ended' && !IS_DISPATCH_WINDOW && !IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) {
+      if (typeof state.finishCalDragFromNative === 'function') {
+        state.finishCalDragFromNative();
+      }
+      return;
+    }
+    if (event === 'widget:dispatch-done' && !IS_DISPATCH_WINDOW && !IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) {
+      if (typeof state.finishCalDragFromNative === 'function') {
+        state.finishCalDragFromNative();
+      }
+      const p = payload || {};
+      if (p.dropped && Number(p.dispatched || 0) > 0) {
+        const stLabel = p.stationName || p.stationId || 'AI 工位';
+        const skippedNote = Number(p.skipped || 0) > 0 ? `（跳过 ${p.skipped} 项）` : '';
+        if (p.scheduled) {
+          showToast(`已预约于 ${p.scheduledAt || '指定时间'} 启动「${stLabel}」`);
+        } else {
+          showToast(Number(p.dispatched) > 1
+            ? `已批量派发 ${p.dispatched} 项到「${stLabel}」${skippedNote}`
+            : `已派发到「${stLabel}」${skippedNote}`);
+        }
+        clearMultiSelection();
+        refreshState(false);
+      } else if (p.dropped && p.error) {
+        showToast(`派发失败：${p.error}`);
       }
       return;
     }
@@ -4473,7 +7212,10 @@
       if (p.colorMode) state.colorMode = p.colorMode;
       if (p.opacity != null) state.config.opacity = Math.max(55, Math.min(100, Number(p.opacity) || 90));
       applyConfigUI();
-      openCreateModal(String(p.presetDue || ''), String(p.presetStart || ''));
+      openCreateModal(String(p.presetDue || ''), String(p.presetStart || ''), {
+        presetTitle: String(p.presetTitle || ''),
+        presetAttachments: Array.isArray(p.presetAttachments) ? p.presetAttachments : [],
+      });
       return;
     }
     if (event === 'widget:lightbox-open' && IS_LIGHTBOX_WINDOW && payload) {
@@ -4526,7 +7268,7 @@
       if (item?.event) window.__starhelmEvent(item.event, item.payload);
     }
   }
-  if (!IS_LIGHTBOX_WINDOW) {
+  if (!IS_LIGHTBOX_WINDOW && !IS_DISPATCH_WINDOW) {
     refreshState(false);
   }
 })();

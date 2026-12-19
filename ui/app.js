@@ -3410,14 +3410,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     refreshSnapshot();
   }
 
+  let _snapNextPromise = null;
+  let _snapNextResolve = null;
   async function refreshSnapshot() {
     refreshTimer = null;
     if (_snapInFlight) {
       _snapDirty = true;
-      return;
+      if (!_snapNextPromise) {
+        _snapNextPromise = new Promise(r => { _snapNextResolve = r; });
+      }
+      return _snapNextPromise;
     }
     _snapInFlight = true;
     _snapDirty = false;
+    const myWaiterResolve = _snapNextResolve;
+    _snapNextPromise = null;
+    _snapNextResolve = null;
     const seq = ++ui.snapSeq;
     const sseAtStart = ui.sseSeq || 0;
     try {
@@ -3465,10 +3473,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     } finally {
       _snapInFlight = false;
-      if (_snapDirty || ((ui.sseSeq || 0) > (ui.appliedSseSeq || 0))) {
+      myWaiterResolve?.();
+      if (_snapDirty || _snapNextResolve || ((ui.sseSeq || 0) > (ui.appliedSseSeq || 0))) {
         _snapDirty = false;
-        if (!refreshTimer && document.documentElement.dataset.winHidden !== 'true') {
-          refreshTimer = setTimeout(refreshSnapshot, 60);
+        const hasWaiter = Boolean(_snapNextResolve);
+        if (!refreshTimer && (hasWaiter || document.documentElement.dataset.winHidden !== 'true')) {
+          refreshTimer = setTimeout(refreshSnapshot, hasWaiter ? 0 : 60);
         }
       }
     }
@@ -15979,13 +15989,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     repoSel.innerHTML = [
       ...repos.map(r => {
         const isDef = samePath(r.path, defWs);
-        return `<option value="${esc(r.path)}" data-git="${r.isGit ? '1' : '0'}">${isDef ? '★ 默认 · ' : ''}${esc(r.name)} (${esc(r.path)}) · ${r.isGit ? 'Git worktree 隔离' : '工作目录'}</option>`;
+        return `<option value="${esc(r.path)}" data-git="${r.isGit ? '1' : '0'}">${isDef ? '★ 默认 · ' : ''}${esc(r.name)} (${esc(r.path)})${r.isGit ? ' · Git' : ''}</option>`;
       }),
       `<option value="__noncode__" data-git="0">${defWs === '__noncode__' ? '★ 默认 · ' : ''}非代码任务 · 自动创建独立任务工作目录</option>`
     ].join('');
     if (!showCodeEnv) repoSel.value = '__noncode__';
-    else if (prevVal && [...repoSel.options].some(o => o.value === prevVal)) repoSel.value = prevVal;
-    else if (defWs && [...repoSel.options].some(o => samePath(o.value, defWs))) {
+    else if (prevVal && [...repoSel.options].some(o => samePath(o.value, prevVal) || o.value === prevVal)) {
+      const hitPrev = [...repoSel.options].find(o => samePath(o.value, prevVal) || o.value === prevVal);
+      if (hitPrev) repoSel.value = hitPrev.value;
+    } else if (defWs && [...repoSel.options].some(o => samePath(o.value, defWs))) {
       const hit = [...repoSel.options].find(o => samePath(o.value, defWs));
       if (hit) repoSel.value = hit.value;
     } else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') repoSel.value = '__noncode__';
@@ -16012,7 +16024,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       $('#pfMultiHost').style.display = 'none';
       $('#pfSingleHost').style.display = 'block';
       const metaParts = [];
-      if (firstTask?.sourceProject) metaParts.push(`项目：${firstTask.sourceProject}`);
+      const srcLblStr = String(firstTask?.srcLbl || '');
+      if (firstTask?.sourceProject && !srcLblStr.includes(firstTask.sourceProject)) metaParts.push(`项目：${firstTask.sourceProject}`);
       if (firstTask?.sourceStatus) metaParts.push(`状态：${formatSourceStatus(firstTask.sourceStatus, firstTask)}`);
       if (firstTask?.sourceRequester) metaParts.push(`提出人：${firstTask.sourceRequester}`);
       if (firstTask?.sourceAssignee) metaParts.push(`处理人：${firstTask.sourceAssignee}`);
@@ -30949,6 +30962,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   window.__starhelmEvent = (event, payload) => {
     if (event === 'app:quit-prompt') { openQuitPrompt(); return; }
     if (event === 'app:open-settings') { $('#btnSettings').click(); return; }
+    if (event === 'app:open-settings-tab') {
+      const targetTab = payload?.tab || 'templates';
+      const settingsOpen = $('#settingsModal')?.classList.contains('open');
+      if (settingsOpen) {
+        if (typeof captureActiveSettingsTab === 'function') captureActiveSettingsTab();
+        ui.settingsTab = targetTab;
+        if (typeof renderSettingsModal === 'function') renderSettingsModal();
+      } else {
+        refreshSnapshot().then(() => openSettingsModal(targetTab)).catch(() => openSettingsModal(targetTab));
+      }
+      return;
+    }
     if (event === 'quick_capture:open') { window.StarHelmSmart?.openQuickCapture?.(); return; }
     if (event === 'widget:focus-task' && payload?.taskId) {
       const tid = payload.taskId;
