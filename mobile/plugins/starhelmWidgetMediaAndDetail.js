@@ -1674,6 +1674,12 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
     override fun onDestroy() {
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        val pendingSync = syncDelayRunnable
+        if (pendingSync != null) {
+            mainHandler.removeCallbacks(pendingSync)
+            syncDelayRunnable = null
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_close_flush", force = true)
+        }
         if (::confettiOverlay.isInitialized) confettiOverlay.clearAnimations()
         super.onDestroy()
     }
@@ -1793,7 +1799,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
 
-        StarHelmCelebrationFx.vibrateSuccess(this)
+        StarHelmCelebrationFx.playSuccessFeedback(this, doneBtn)
         if (::confettiOverlay.isInitialized) {
             val (cx, cy) = StarHelmCelebrationFx.viewCenterInOverlay(doneBtn, confettiOverlay)
             confettiOverlay.burst(cx, cy, showCheckRipple = true)
@@ -1838,6 +1844,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         mainHandler.postDelayed(hideRun, 4000L)
 
         val syncRun = Runnable {
+            syncDelayRunnable = null
             StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_complete", force = true)
         }
         syncDelayRunnable = syncRun
@@ -2567,15 +2574,20 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.drawable.ColorDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -2583,29 +2595,44 @@ import android.widget.FrameLayout
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Shared haptic & coordinate helpers for task completion celebrations across
- * all Android Home Screen widgets and translucent floating overlay activities.
+ * Shared haptic, crystalline chime audio & coordinate helpers for task completion celebrations
+ * across all Android Home Screen widgets and translucent floating overlay activities.
  */
 object StarHelmCelebrationFx {
 
-    fun vibrateSuccess(context: Context) {
-        try {
-            val hapticDisabled = try {
-                Settings.System.getInt(
-                    context.contentResolver,
-                    Settings.System.HAPTIC_FEEDBACK_ENABLED,
-                    1
-                ) == 0
-            } catch (_: Throwable) {
-                false
-            }
-            if (hapticDisabled) return
+    private const val CHIME_SAMPLE_RATE = 44100
+    @Volatile
+    private var cachedChimePcm: ShortArray? = null
 
+    fun vibrateSuccess(context: Context) {
+        playSuccessFeedback(context, null)
+    }
+
+    fun playSuccessFeedback(context: Context, anchorView: View? = null) {
+        triggerHaptic(context, anchorView)
+        playSuccessChime(context)
+    }
+
+    private fun triggerHaptic(context: Context, anchorView: View?) {
+        try {
+            if (anchorView != null) {
+                val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    HapticFeedbackConstants.CONFIRM
+                } else {
+                    HapticFeedbackConstants.VIRTUAL_KEY
+                }
+                @Suppress("DEPRECATION")
+                anchorView.performHapticFeedback(flag, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+            }
+        } catch (_: Throwable) {
+        }
+        try {
             val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
                 vm?.defaultVibrator
@@ -2616,19 +2643,91 @@ object StarHelmCelebrationFx {
             if (vibrator == null || !vibrator.hasVibrator()) return
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val timings = longArrayOf(0L, 18L, 48L, 28L)
+                val timings = longArrayOf(0L, 26L, 54L, 46L)
                 val effect = if (vibrator.hasAmplitudeControl()) {
-                    VibrationEffect.createWaveform(timings, intArrayOf(0, 190, 0, 255), -1)
+                    VibrationEffect.createWaveform(timings, intArrayOf(0, 220, 0, 255), -1)
                 } else {
                     VibrationEffect.createWaveform(timings, -1)
                 }
-                vibrator.vibrate(effect)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val attrs = VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_NOTIFICATION)
+                        .build()
+                    vibrator.vibrate(effect, attrs)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val audioAttrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(effect, audioAttrs)
+                }
             } else {
                 @Suppress("DEPRECATION")
-                vibrator.vibrate(32L)
+                vibrator.vibrate(45L)
             }
         } catch (_: Throwable) {
-            // Gracefully ignore missing vibrator hardware, OEM policies, or permission exceptions
+            // Gracefully ignore missing vibrator hardware or OEM restrictions
+        }
+    }
+
+    private fun buildChimePcm(): ShortArray {
+        cachedChimePcm?.let { return it }
+        // Crisp 2-note ascending crystalline completion chime (C6 1046.5Hz -> E6 1318.5Hz, 260ms)
+        val totalMs = 260
+        val count = (CHIME_SAMPLE_RATE * totalMs) / 1000
+        val pcm = ShortArray(count)
+        val note2Start = (CHIME_SAMPLE_RATE * 85) / 1000
+        val twoPi = 2.0 * PI
+        for (i in 0 until count) {
+            var sample = 0.0
+            // Note 1: C6 (1046.5Hz) + soft 2nd harmonic
+            val t1 = i.toDouble() / CHIME_SAMPLE_RATE
+            val env1 = (1.0 - exp(-t1 / 0.004)) * exp(-t1 / 0.065)
+            sample += env1 * (0.78 * sin(twoPi * 1046.5 * t1) + 0.22 * sin(twoPi * 2093.0 * t1))
+            // Note 2: E6 (1318.5Hz) + gentle shimmer overtone
+            if (i >= note2Start) {
+                val t2 = (i - note2Start).toDouble() / CHIME_SAMPLE_RATE
+                val env2 = (1.0 - exp(-t2 / 0.004)) * exp(-t2 / 0.085)
+                sample += env2 * (0.82 * sin(twoPi * 1318.5 * t2) + 0.18 * sin(twoPi * 2637.0 * t2))
+            }
+            val scaled = (sample * 18500.0).toInt().coerceIn(-32767, 32767)
+            pcm[i] = scaled.toShort()
+        }
+        cachedChimePcm = pcm
+        return pcm
+    }
+
+    private fun playSuccessChime(context: Context) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (am.ringerMode != AudioManager.RINGER_MODE_NORMAL) return
+            val pcm = buildChimePcm()
+            Thread({
+                var track: AudioTrack? = null
+                try {
+                    val bufBytes = pcm.size * 2
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    val fmt = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(CHIME_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                    track = AudioTrack(attrs, fmt, bufBytes, AudioTrack.MODE_STATIC, AudioManager.AUDIO_SESSION_ID_GENERATE)
+                    track.write(pcm, 0, pcm.size)
+                    track.play()
+                    Thread.sleep(320L)
+                } catch (_: Throwable) {
+                } finally {
+                    try { track?.stop() } catch (_: Throwable) {}
+                    try { track?.release() } catch (_: Throwable) {}
+                }
+            }, "starhelm-chime").apply { isDaemon = true }.start()
+        } catch (_: Throwable) {
         }
     }
 
@@ -2969,6 +3068,7 @@ class StarHelmWidgetCelebrateActivity : Activity() {
     companion object {
         const val EXTRA_ORIGIN_X = "extra_origin_x"
         const val EXTRA_ORIGIN_Y = "extra_origin_y"
+        const val EXTRA_PLAY_FEEDBACK = "extra_play_feedback"
         private const val SAFETY_FINISH_MS = 1650L
     }
 
@@ -3043,11 +3143,15 @@ class StarHelmWidgetCelebrateActivity : Activity() {
 
     private fun triggerFromIntent(srcIntent: Intent?) {
         scheduleSafetyFinish()
+        val playFeedback = srcIntent?.getBooleanExtra(EXTRA_PLAY_FEEDBACK, true) ?: true
         val rawX = srcIntent?.getFloatExtra(EXTRA_ORIGIN_X, -1f) ?: -1f
         val rawY = srcIntent?.getFloatExtra(EXTRA_ORIGIN_Y, -1f) ?: -1f
 
         confettiOverlay.post {
             if (isFinishing || isDestroyed) return@post
+            if (playFeedback) {
+                StarHelmCelebrationFx.playSuccessFeedback(this, confettiOverlay)
+            }
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
             val w = if (confettiOverlay.width > 0) confettiOverlay.width.toFloat() else resources.displayMetrics.widthPixels.toFloat()
             val h = if (confettiOverlay.height > 0) confettiOverlay.height.toFloat() else resources.displayMetrics.heightPixels.toFloat()

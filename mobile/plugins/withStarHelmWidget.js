@@ -1988,6 +1988,8 @@ object StarHelmWidgetStore {
     private const val KEY_STATIONS = "stations_json"
     private const val KEY_PENDING = "pending_actions_json"
     private const val KEY_PENDING_CREATES = "pending_creates_json"
+    private const val KEY_RECENT_COMPLETED = "recent_completed_json"
+    private const val RECENT_COMPLETED_TTL_MS = 60_000L
     private const val KEY_VIEW = "current_view"
     private const val KEY_STATUS_FILTER = "current_status_filter"
     private const val KEY_CAL_YEAR = "cal_year"
@@ -2173,18 +2175,91 @@ object StarHelmWidgetStore {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val tid = obj.optString("taskId")
-                if (tid.isBlank()) continue
-                when (obj.optString("action")) {
-                    "complete" -> out[tid] = "done"
-                    "reopen" -> out[tid] = "inbox"
-                    "shelve" -> out[tid] = "shelved"
-                    "dispatch" -> out[tid] = "queued"
-                }
+                val tid = obj.optString("taskId").trim()
+                val sk = obj.optString("syncKey").trim()
+                if (tid.isBlank() && sk.isBlank()) continue
+                val nextSt = when (obj.optString("action")) {
+                    "complete" -> "done"
+                    "reopen" -> "inbox"
+                    "shelve" -> "shelved"
+                    "dispatch" -> "queued"
+                    else -> null
+                } ?: continue
+                if (tid.isNotBlank()) out[tid] = nextSt
+                if (sk.isNotBlank()) out["sk:\$sk"] = nextSt
             }
         } catch (_: Exception) {
         }
         return out
+    }
+
+    private fun loadRecentCompletedKeysLocked(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_RECENT_COMPLETED, "{}") ?: "{}"
+        val now = System.currentTimeMillis()
+        val active = HashSet<String>()
+        try {
+            val obj = JSONObject(raw)
+            val pruned = JSONObject()
+            var dirty = false
+            val iter = obj.keys()
+            while (iter.hasNext()) {
+                val k = iter.next()
+                val ts = obj.optLong(k, 0L)
+                if (ts > 0L && (now - ts) in 0..RECENT_COMPLETED_TTL_MS) {
+                    active.add(k)
+                    pruned.put(k, ts)
+                } else {
+                    dirty = true
+                }
+            }
+            if (dirty) {
+                prefs.edit().putString(KEY_RECENT_COMPLETED, pruned.toString()).commit()
+            }
+        } catch (_: Exception) {
+        }
+        return active
+    }
+
+    private fun recordRecentCompletedLocked(context: Context, taskId: String, syncKey: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        try {
+            val obj = try { JSONObject(prefs.getString(KEY_RECENT_COMPLETED, "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+            val next = JSONObject()
+            val iter = obj.keys()
+            while (iter.hasNext()) {
+                val k = iter.next()
+                val ts = obj.optLong(k, 0L)
+                if (ts > 0L && (now - ts) in 0..RECENT_COMPLETED_TTL_MS) {
+                    next.put(k, ts)
+                }
+            }
+            if (taskId.isNotBlank()) next.put(taskId.trim(), now)
+            if (syncKey.isNotBlank()) next.put("sk:\${syncKey.trim()}", now)
+            prefs.edit().putString(KEY_RECENT_COMPLETED, next.toString()).commit()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun clearRecentCompletedLocked(context: Context, taskId: String, syncKey: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        try {
+            val obj = JSONObject(prefs.getString(KEY_RECENT_COMPLETED, "{}") ?: "{}")
+            var changed = false
+            if (taskId.isNotBlank() && obj.has(taskId.trim())) {
+                obj.remove(taskId.trim())
+                changed = true
+            }
+            if (syncKey.isNotBlank() && obj.has("sk:\${syncKey.trim()}")) {
+                obj.remove("sk:\${syncKey.trim()}")
+                changed = true
+            }
+            if (changed) {
+                prefs.edit().putString(KEY_RECENT_COMPLETED, obj.toString()).commit()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun pendingCompletedIdsLocked(context: Context): Set<String> {
@@ -2385,6 +2460,7 @@ object StarHelmWidgetStore {
     fun saveTasksJson(context: Context, json: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val statusOverrides = computePendingStatusOverridesLocked(context)
+        val recentCompleted = loadRecentCompletedKeysLocked(context)
         val pendingCreatesRaw = prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]"
         var nextImageCacheJson: String? = null
         val finalJson = try {
@@ -2424,10 +2500,15 @@ object StarHelmWidgetStore {
             }
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val tid = obj.optString("id")
+                val tid = obj.optString("id").trim()
+                val sk = obj.optString("syncKey").trim()
                 if (tid.isNotBlank() && seen.contains(tid)) continue
-                statusOverrides[tid]?.let { st ->
-                    obj.put("status", st)
+                val overrideSt = statusOverrides[tid] ?: (if (sk.isNotBlank()) statusOverrides["sk:\$sk"] else null)
+                if (overrideSt != null) {
+                    obj.put("status", overrideSt)
+                } else if ((tid.isNotBlank() && recentCompleted.contains(tid)) || (sk.isNotBlank() && recentCompleted.contains("sk:\$sk"))) {
+                    // Grace-period tombstone prevents stale multi-host/background snapshots from resurrecting a just-completed task.
+                    obj.put("status", "done")
                 }
                 if (tid.isNotBlank()) seen.add(tid)
                 next.put(obj)
@@ -2440,7 +2521,7 @@ object StarHelmWidgetStore {
         if (nextImageCacheJson != null) {
             editor.putString(KEY_IMAGE_CACHE, nextImageCacheJson)
         }
-        editor.apply()
+        editor.commit()
     }
 
     @Synchronized
@@ -3005,9 +3086,10 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            prefs.edit().putString(KEY_TASKS, next.toString()).commit()
         } catch (_: Exception) {
         }
+        recordRecentCompletedLocked(context, taskId, taskSyncKey)
 
         val pendRaw = prefs.getString(KEY_PENDING, "[]") ?: "[]"
         try {
@@ -3033,7 +3115,7 @@ object StarHelmWidgetStore {
                 act.put("at", System.currentTimeMillis())
                 nextPend.put(act)
             }
-            prefs.edit().putString(KEY_PENDING, nextPend.toString()).apply()
+            prefs.edit().putString(KEY_PENDING, nextPend.toString()).commit()
         } catch (_: Exception) {
         }
     }
@@ -3054,9 +3136,10 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            prefs.edit().putString(KEY_TASKS, next.toString()).commit()
         } catch (_: Exception) {
         }
+        clearRecentCompletedLocked(context, taskId, taskSyncKey)
         try {
             val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
             val kept = JSONArray()
@@ -3078,7 +3161,7 @@ object StarHelmWidgetStore {
                 act.put("at", System.currentTimeMillis())
                 kept.put(act)
             }
-            prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
+            prefs.edit().putString(KEY_PENDING, kept.toString()).commit()
         } catch (_: Exception) {
         }
     }
@@ -3395,7 +3478,7 @@ object StarHelmWidgetStore {
                 }
                 kept.put(obj)
             }
-            prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
+            prefs.edit().putString(KEY_PENDING, kept.toString()).commit()
         } catch (_: Exception) {
         }
     }
@@ -3430,7 +3513,6 @@ class StarHelmWidgetActionActivity : Activity() {
         val listSource = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE) ?: "widget"
         Log.i("StarHelmWidget", "ActionActivity action=$itemAction taskId=$taskId src=$listSource")
         if (itemAction == "toggle" && taskId.isNotBlank()) {
-            StarHelmCelebrationFx.vibrateSuccess(applicationContext)
             StarHelmWidgetStore.markTaskCompletedOffline(applicationContext, taskId)
             StarHelmWidgetStore.updateAllWidgetTypes(applicationContext)
             StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_complete", force = true)
@@ -3440,6 +3522,7 @@ class StarHelmWidgetActionActivity : Activity() {
                     putExtra(StarHelmWidgetCelebrateActivity.EXTRA_ORIGIN_X, bounds.exactCenterX())
                     putExtra(StarHelmWidgetCelebrateActivity.EXTRA_ORIGIN_Y, bounds.exactCenterY())
                 }
+                putExtra(StarHelmWidgetCelebrateActivity.EXTRA_PLAY_FEEDBACK, true)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_NO_ANIMATION
@@ -3450,6 +3533,7 @@ class StarHelmWidgetActionActivity : Activity() {
                 overridePendingTransition(0, 0)
             } catch (e: Exception) {
                 Log.w("StarHelmWidget", "Failed to launch celebration overlay", e)
+                StarHelmCelebrationFx.playSuccessFeedback(applicationContext)
             }
         } else if (taskId.isNotBlank()) {
             StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_open_detail", force = false)

@@ -830,9 +830,9 @@ export async function syncTasksToHomeWidget(
           );
           if (newlyCached > 0) {
             await pruneWidgetThumbCache(fs, thumbDir);
-            if (widgetThumbPushSeq === syncSeq) {
-              await pushWidgetTasksAndCache(bridge, payload, updatedCache).catch(() => {});
-            } else if (typeof bridge.updateImageCache === 'function') {
+            // Only update the image cache map — NEVER re-push the earlier `payload` task snapshot here,
+            // because the user may have checked off a task on the home widget while thumbnails downloaded!
+            if (typeof bridge.updateImageCache === 'function') {
               await bridge.updateImageCache(JSON.stringify(updatedCache)).catch(() => {});
             }
           }
@@ -942,7 +942,7 @@ export async function drainWidgetAndOfflineQueues(
                     await client.call(
                       'mobile.closeTask',
                       { taskId: act.taskId, ...syncKeyPart, syncRemote: true },
-                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
+                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 15000 },
                     );
                     if (actionKey) doneKeys.push(actionKey);
                     totalCompletions++;
@@ -1034,7 +1034,10 @@ export async function drainWidgetAndOfflineQueues(
                 }
               } catch (e) {
                 const msg = e instanceof Error ? e.message : String(e);
-                if (/不存在|not found/i.test(msg)) {
+                const ageMs = Date.now() - Number(act.at || 0);
+                // Only discard "not found" after a 5-minute grace period so a temporary failover to a
+                // peer host that hasn't synced the task yet never silently drops a completion action.
+                if (/不存在|not found/i.test(msg) && ageMs > 5 * 60 * 1000) {
                   if (actionKey) doneKeys.push(actionKey);
                 }
               }

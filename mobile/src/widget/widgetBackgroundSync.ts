@@ -59,7 +59,7 @@ async function syncFromSingleHost(
     const defStation = cachedStations?.find(s => s.ready)?.id;
     // 1. Push any offline widget actions, quick-add drafts, and space pendingOutbox items
     await Promise.all([
-      withTimeout(drainWidgetAndOfflineQueues(client, defStation), 9000, 'widget-sync-drain').catch(() => {}),
+      withTimeout(drainWidgetAndOfflineQueues(client, defStation), 18000, 'widget-sync-drain').catch(() => {}),
       withTimeout(
         drainPendingOutbox(client, {
           load: loadPendingOutbox,
@@ -67,7 +67,7 @@ async function syncFromSingleHost(
           spaceId: host.spaceId,
           defaultStationId: defStation,
         }),
-        6000,
+        8000,
         'widget-sync-outbox',
       ).catch(() => {}),
     ]);

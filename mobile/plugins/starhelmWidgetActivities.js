@@ -1524,6 +1524,12 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
 
     override fun onDestroy() {
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        val pendingSync = syncDelayRunnable
+        if (pendingSync != null) {
+            mainHandler.removeCallbacks(pendingSync)
+            syncDelayRunnable = null
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_cal_close_flush", force = true)
+        }
         for (r in pendingRowRemoveRunnables) mainHandler.removeCallbacks(r)
         pendingRowRemoveRunnables.clear()
         completingTaskIds.clear()
@@ -1639,7 +1645,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
 
-        StarHelmCelebrationFx.vibrateSuccess(this)
+        StarHelmCelebrationFx.playSuccessFeedback(this, cbView)
         if (cbView != null && ::confettiOverlay.isInitialized) {
             val (cx, cy) = StarHelmCelebrationFx.viewCenterInOverlay(cbView, confettiOverlay)
             confettiOverlay.burst(cx, cy, showCheckRipple = true)
@@ -1662,6 +1668,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         mainHandler.postDelayed(hideRun, 4000L)
 
         val syncRun = Runnable {
+            syncDelayRunnable = null
             StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_cal_complete", force = true)
         }
         syncDelayRunnable = syncRun
@@ -2449,9 +2456,10 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
     private fun completeCurrentTask() {
         val item = taskList.getOrNull(currentIdx) ?: return
-        StarHelmCelebrationFx.vibrateSuccess(this)
+        StarHelmCelebrationFx.playSuccessFeedback(this, doneBtn)
         StarHelmWidgetStore.markTaskCompletedOffline(this, item.id)
         StarHelmWidgetStore.updateAllWidgetTypes(this)
+        StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_legacy_detail_complete", force = true)
         Toast.makeText(this, "已完成：\${item.title}", Toast.LENGTH_SHORT).show()
         taskList.removeAt(currentIdx)
         val emptyAfter = taskList.isEmpty()
@@ -3117,6 +3125,12 @@ class StarHelmWidgetSearchActivity : Activity() {
 
     override fun onDestroy() {
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        val pendingSync = syncDelayRunnable
+        if (pendingSync != null) {
+            mainHandler.removeCallbacks(pendingSync)
+            syncDelayRunnable = null
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_search_close_flush", force = true)
+        }
         for (r in pendingRowRemoveRunnables) mainHandler.removeCallbacks(r)
         pendingRowRemoveRunnables.clear()
         completingTaskIds.clear()
@@ -3129,7 +3143,7 @@ class StarHelmWidgetSearchActivity : Activity() {
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
 
-        StarHelmCelebrationFx.vibrateSuccess(this)
+        StarHelmCelebrationFx.playSuccessFeedback(this, cbView)
         if (cbView != null && ::confettiOverlay.isInitialized) {
             val (cx, cy) = StarHelmCelebrationFx.viewCenterInOverlay(cbView, confettiOverlay)
             confettiOverlay.burst(cx, cy, showCheckRipple = true)
@@ -3152,6 +3166,7 @@ class StarHelmWidgetSearchActivity : Activity() {
         mainHandler.postDelayed(hideRun, 4000L)
 
         val syncRun = Runnable {
+            syncDelayRunnable = null
             StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_search_complete", force = true)
         }
         syncDelayRunnable = syncRun
