@@ -1,6 +1,7 @@
 import {
   getOrCreateDeviceIdentity,
   loadActiveHostId,
+  loadHostCache,
   loadOfflineMailboxConfig,
   loadPairedHosts,
   loadPendingOutbox,
@@ -52,14 +53,18 @@ async function syncFromSingleHost(
 
   try {
     await withTimeout(client.connect({ silent: true }), 9000, `widget-sync-connect(${reason}:${host.hostId})`);
-    // 1. Push any offline widget completions, quick-add drafts, and space pendingOutbox items
+    const cached = await loadHostCache(host.hostId).catch(() => null);
+    const cachedStations = cached?.bootstrap?.stations;
+    const defStation = cachedStations?.find(s => s.ready)?.id;
+    // 1. Push any offline widget actions, quick-add drafts, and space pendingOutbox items
     await Promise.all([
-      withTimeout(drainWidgetAndOfflineQueues(client), 6000, 'widget-sync-drain').catch(() => {}),
+      withTimeout(drainWidgetAndOfflineQueues(client, defStation), 9000, 'widget-sync-drain').catch(() => {}),
       withTimeout(
         drainPendingOutbox(client, {
           load: loadPendingOutbox,
           remove: removePendingOutbox,
           spaceId: host.spaceId,
+          defaultStationId: defStation,
         }),
         6000,
         'widget-sync-outbox',
@@ -74,7 +79,7 @@ async function syncFromSingleHost(
     const tasks = Array.isArray(res?.tasks) ? res.tasks : null;
     if (tasks) {
       const saves: Promise<unknown>[] = [
-        syncTasksToHomeWidget(tasks),
+        syncTasksToHomeWidget(tasks, cachedStations),
         saveHostCache(host.hostId, { tasks }).catch(() => {}),
       ];
       if (primaryHostId && primaryHostId !== host.hostId) {
@@ -126,8 +131,9 @@ async function runSyncOnce(reason: string): Promise<void> {
         'widget-sync-mailbox',
       );
       if (snap.tasks.length > 0) {
+        const primaryCache = await loadHostCache(primary.hostId).catch(() => null);
         await Promise.all([
-          syncTasksToHomeWidget(snap.tasks),
+          syncTasksToHomeWidget(snap.tasks, primaryCache?.bootstrap?.stations),
           saveHostCache(primary.hostId, { tasks: snap.tasks }).catch(() => {}),
         ]);
       }

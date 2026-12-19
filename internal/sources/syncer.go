@@ -1151,7 +1151,9 @@ func (s *Syncer) reconcileCrossDeviceDingTalkDuplicates(
 
 		if loserLocal != nil && winnerLocal != nil && loserLocal.ID != winnerLocal.ID {
 			loserSnap := *loserLocal
-			_, _, delErr := s.store.DeleteTask(ctx, loserLocal.ID, true, func(latest *domain.Task) error {
+			// Never emit a global sync tombstone when dropping a duplicate loser that shares the
+			// winner's DingTalk sync_key — otherwise remote peers would delete the surviving winner!
+			_, _, delErr := s.store.DeleteTask(ctx, loserLocal.ID, false, func(latest *domain.Task) error {
 				if !canSafelyDropDuplicateTask(latest) {
 					return errors.New("task became active")
 				}
@@ -1160,6 +1162,9 @@ func (s *Syncer) reconcileCrossDeviceDingTalkDuplicates(
 			if delErr != nil {
 				kept = append(kept, t)
 				continue
+			}
+			if loserSnap.ExternalID != "" && loserSnap.ExternalID != winnerLocal.ExternalID {
+				_ = s.store.RecordLocalExternalDeleteTombstone(ctx, loserSnap.Source, loserSnap.ExternalID)
 			}
 			_, _ = s.store.UpdateTask(ctx, winnerLocal.ID, func(cur *domain.Task) (bool, error) {
 				return mergeRichLocalTaskFields(cur, loserSnap), nil

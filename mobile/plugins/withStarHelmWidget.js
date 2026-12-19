@@ -12,6 +12,7 @@ const {
   WIDGET_QUICKADD_ACTIVITY_KT,
   WIDGET_CALENDAR_POPUP_ACTIVITY_KT,
   WIDGET_VIEW_PICKER_ACTIVITY_KT,
+  WIDGET_SEARCH_ACTIVITY_KT,
 } = require('./starhelmWidgetActivities');
 const {
   WIDGET_MARKDOWN_RENDERER_KT,
@@ -152,6 +153,13 @@ const WIDGET_TAG_P1_XML = `<?xml version="1.0" encoding="utf-8"?>
 </shape>
 `;
 
+const WIDGET_TAG_SPAN_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#4D6366F1" />
+    <corners android:radius="3.5dp" />
+</shape>
+`;
+
 const WIDGET_ACCENT_CIRCLE_XML = `<?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
     <solid android:color="#4C8DFF" />
@@ -274,6 +282,22 @@ const makeSettingsIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
 </vector>
 `;
 
+const makeSearchIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="18dp"
+    android:height="18dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M11,19 A8,8 0 1,0 11,3 A8,8 0 1,0 11,19 Z M21,21 L16.65,16.65"
+        android:strokeColor="${strokeColor}"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.0" />
+</vector>
+`;
+
 const ICON_CHEVRON_XML = makeChevronIcon('#A8B3C7');
 const ICON_CHEVRON_LIGHT_XML = makeChevronIcon('#475569');
 const ICON_PREV_XML = makePrevIcon('#E2E8F0');
@@ -286,6 +310,8 @@ const ICON_CALENDAR_XML = makeCalendarIcon('#E2E8F0');
 const ICON_CALENDAR_LIGHT_XML = makeCalendarIcon('#1F2937');
 const ICON_SETTINGS_XML = makeSettingsIcon('#E2E8F0');
 const ICON_SETTINGS_LIGHT_XML = makeSettingsIcon('#1F2937');
+const ICON_SEARCH_XML = makeSearchIcon('#E2E8F0');
+const ICON_SEARCH_LIGHT_XML = makeSearchIcon('#1F2937');
 
 const ICON_MORE_XML = `<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -450,41 +476,66 @@ const WIDGET_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
                 android:layout_weight="1"
                 android:text="" />
 
+            <TextView
+                android:id="@+id/widget_btn_postpone"
+                android:layout_width="wrap_content"
+                android:layout_height="24dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/widget_overdue_badge"
+                android:gravity="center"
+                android:paddingStart="7dp"
+                android:paddingEnd="7dp"
+                android:singleLine="true"
+                android:text="顺延"
+                android:textColor="#FF7B75"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <ImageView
+                android:id="@+id/widget_btn_search"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:contentDescription="快速搜索待办"
+                android:padding="6dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_search" />
+
             <ImageView
                 android:id="@+id/widget_btn_calendar"
-                android:layout_width="32dp"
+                android:layout_width="30dp"
                 android:layout_height="32dp"
                 android:contentDescription="打开悬浮月历"
-                android:padding="7dp"
+                android:padding="6dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_widget_calendar" />
 
             <ImageView
                 android:id="@+id/widget_btn_add"
-                android:layout_width="32dp"
+                android:layout_width="30dp"
                 android:layout_height="32dp"
                 android:contentDescription="快速添加待办"
-                android:padding="6dp"
+                android:padding="5dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_widget_add" />
 
             <ImageView
                 android:id="@+id/widget_btn_settings"
-                android:layout_width="30dp"
+                android:layout_width="28dp"
                 android:layout_height="32dp"
                 android:contentDescription="小组件设置"
-                android:padding="6dp"
+                android:padding="5dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_widget_settings" />
         </LinearLayout>
 
-        <!-- Orthogonal Status Filter Strip (Full-Width Balanced Pills, Scaled to Font Setting!) -->
+        <!-- Orthogonal Status Filter Strip (Live Counts + Auto-Hide-Zero Pills!) -->
         <LinearLayout
             android:id="@+id/widget_status_strip"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="7dp"
-            android:layout_marginBottom="8dp"
+            android:layout_marginTop="6dp"
+            android:layout_marginBottom="6dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -492,91 +543,110 @@ const WIDGET_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
                 android:id="@+id/widget_st_all"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:minHeight="34dp"
-                android:layout_weight="1"
-                android:layout_marginEnd="6dp"
+                android:minHeight="32dp"
+                android:layout_weight="1.05"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/widget_pill_active"
                 android:gravity="center"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:paddingTop="5dp"
-                android:paddingBottom="5dp"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
                 android:singleLine="true"
                 android:text="全部"
                 android:textColor="#7BB4FF"
-                android:textSize="14sp"
+                android:textSize="13sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/widget_st_inbox"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:minHeight="34dp"
-                android:layout_weight="1.32"
-                android:layout_marginEnd="6dp"
+                android:minHeight="32dp"
+                android:layout_weight="1.25"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/widget_pill_bg"
                 android:gravity="center"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:paddingTop="5dp"
-                android:paddingBottom="5dp"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
                 android:singleLine="true"
                 android:text="待派发"
                 android:textColor="#C2CAD8"
-                android:textSize="14sp" />
+                android:textSize="13sp" />
 
             <TextView
                 android:id="@+id/widget_st_running"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:minHeight="34dp"
-                android:layout_weight="1.32"
-                android:layout_marginEnd="6dp"
+                android:minHeight="32dp"
+                android:layout_weight="1.25"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/widget_pill_bg"
                 android:gravity="center"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:paddingTop="5dp"
-                android:paddingBottom="5dp"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
                 android:singleLine="true"
                 android:text="执行中"
                 android:textColor="#C2CAD8"
-                android:textSize="14sp" />
+                android:textSize="13sp" />
 
             <TextView
                 android:id="@+id/widget_st_review"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:minHeight="34dp"
-                android:layout_weight="1.32"
-                android:layout_marginEnd="6dp"
+                android:minHeight="32dp"
+                android:layout_weight="1.25"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/widget_pill_bg"
                 android:gravity="center"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:paddingTop="5dp"
-                android:paddingBottom="5dp"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
                 android:singleLine="true"
                 android:text="待验收"
                 android:textColor="#C2CAD8"
-                android:textSize="14sp" />
+                android:textSize="13sp" />
 
             <TextView
                 android:id="@+id/widget_st_other"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:minHeight="34dp"
-                android:layout_weight="1"
+                android:minHeight="32dp"
+                android:layout_weight="1.05"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/widget_pill_bg"
                 android:gravity="center"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:paddingTop="5dp"
-                android:paddingBottom="5dp"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
                 android:singleLine="true"
                 android:text="其他"
                 android:textColor="#C2CAD8"
-                android:textSize="14sp" />
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/widget_st_shelved"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:minHeight="32dp"
+                android:layout_weight="1.25"
+                android:background="@drawable/widget_pill_bg"
+                android:gravity="center"
+                android:paddingStart="3dp"
+                android:paddingEnd="3dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:singleLine="true"
+                android:text="已搁置"
+                android:textColor="#C2CAD8"
+                android:textSize="13sp"
+                android:visibility="gone" />
         </LinearLayout>
 
         <ListView
@@ -730,6 +800,30 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
 </LinearLayout>
 `;
 
+const WIDGET_SECTION_XML = `<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_section_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="2dp"
+    android:paddingEnd="2dp"
+    android:paddingTop="6dp"
+    android:paddingBottom="2dp">
+
+    <TextView
+        android:id="@+id/widget_section_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:singleLine="true"
+        android:text="今天"
+        android:textColor="#8E95A4"
+        android:textSize="11.5sp"
+        android:textStyle="bold" />
+</LinearLayout>
+`;
+
 // ---------------------------------------------------------------------------
 // Widget 2: 星舵月历视图 (4x4) — Full TickTick-Aligned Monthly Calendar Widget!
 // ---------------------------------------------------------------------------
@@ -758,20 +852,31 @@ function buildCalendarGridRowsXml() {
 
             <TextView
                 android:id="@+id/cal_day_${idx}"
-                android:layout_width="27dp"
-                android:layout_height="27dp"
+                android:layout_width="24dp"
+                android:layout_height="22dp"
                 android:gravity="center"
                 android:singleLine="true"
                 android:text=""
                 android:textColor="#ECEFF5"
-                android:textSize="14sp"
+                android:textSize="13.5sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/cal_lunar_${idx}"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:singleLine="true"
+                android:text=""
+                android:textColor="#858E9E"
+                android:textSize="9sp" />
 
             <TextView
                 android:id="@+id/cal_tag_${idx}"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:minHeight="16dp"
+                android:minHeight="14dp"
                 android:layout_marginTop="1dp"
                 android:ellipsize="end"
                 android:gravity="center"
@@ -780,7 +885,7 @@ function buildCalendarGridRowsXml() {
                 android:singleLine="true"
                 android:text=""
                 android:textColor="#F4F6FA"
-                android:textSize="11sp"
+                android:textSize="10sp"
                 android:visibility="invisible" />
         </LinearLayout>`);
     }
@@ -838,6 +943,21 @@ const WIDGET_CALENDAR_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
                 android:textStyle="bold" />
 
             <TextView android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" android:text="" />
+
+            <TextView
+                android:id="@+id/cal_btn_week_toggle"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/widget_pill_bg"
+                android:gravity="center"
+                android:paddingStart="7dp"
+                android:paddingEnd="7dp"
+                android:singleLine="true"
+                android:text="周"
+                android:textColor="#7BB4FF"
+                android:textSize="11sp"
+                android:textStyle="bold" />
 
             <LinearLayout
                 android:layout_width="wrap_content"
@@ -1113,10 +1233,10 @@ const WIDGET_COMPACT_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
         android:paddingTop="12dp"
         android:paddingBottom="12dp">
 
-        <!-- Left Date + Stats Column -->
+        <!-- Left Date + Lunar + Stats Column -->
         <LinearLayout
             android:id="@+id/compact_date_col"
-            android:layout_width="86dp"
+            android:layout_width="96dp"
             android:layout_height="match_parent"
             android:layout_marginEnd="10dp"
             android:gravity="center_vertical"
@@ -1126,10 +1246,20 @@ const WIDGET_COMPACT_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
                 android:id="@+id/compact_month_wk"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:singleLine="true"
                 android:text="12月 · 周四"
                 android:textColor="#8EA8D8"
                 android:textSize="11.5sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/compact_lunar_tv"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:singleLine="true"
+                android:text="农历初一"
+                android:textColor="#9AA4B7"
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/compact_day_num"
@@ -1137,7 +1267,7 @@ const WIDGET_COMPACT_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
                 android:layout_height="wrap_content"
                 android:text="17"
                 android:textColor="#F5F7FA"
-                android:textSize="34sp"
+                android:textSize="32sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -1428,8 +1558,262 @@ const WIDGET_QUICKADD_PREVIEW_XML = `<?xml version="1.0" encoding="utf-8"?>
 `;
 
 // ---------------------------------------------------------------------------
-// Kotlin Native Layer: Store + Unified Updater + ActionActivity + 4 Providers + Services + Bridge
+// Kotlin Native Layer: Lunar Engine + Store + Unified Updater + ActionActivity + 4 Providers + Services + Bridge
 // ---------------------------------------------------------------------------
+
+const WIDGET_LUNAR_KT = `package dev.starhelm.mobile.widget
+
+import android.icu.util.ChineseCalendar
+import android.os.Build
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
+
+data class LunarDayInfo(
+    val subLabel: String,
+    val isFestivalOrTerm: Boolean,
+    val statutory: String, // "rest" (休), "work" (班), ""
+    val lunarFull: String,
+    val solarTerm: String,
+)
+
+/**
+ * Zero-dependency Chinese Lunar + 24 Solar Terms + 2025-2026 State Council 休/班 engine.
+ * Exact parity with StarHelm Desktop Widget (ui/widget.js) and mobile/src/utils/lunar.ts.
+ */
+object StarHelmLunar {
+    private val SOLAR_TERM_NAMES = arrayOf(
+        "小寒", "大寒", "立春", "雨水", "惊蛰", "春分",
+        "清明", "谷雨", "立夏", "小满", "芒种", "夏至",
+        "小暑", "大暑", "立秋", "处暑", "白露", "秋分",
+        "寒露", "霜降", "立冬", "小雪", "大雪", "冬至"
+    )
+    private val SOLAR_TERM_OFFSETS = longArrayOf(
+        0L, 21208L, 42467L, 63836L, 85337L, 107014L,
+        128867L, 150921L, 173149L, 195551L, 218072L, 240693L,
+        263343L, 285989L, 308563L, 331033L, 353350L, 375494L,
+        397447L, 419210L, 440795L, 462224L, 483532L, 504758L
+    )
+    private val LUNAR_MONTH_CN = arrayOf(
+        "", "正月", "二月", "三月", "四月", "五月", "六月",
+        "七月", "八月", "九月", "十月", "十一月", "腊月"
+    )
+    private val LUNAR_DAY_CN = arrayOf(
+        "", "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
+        "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
+        "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十"
+    )
+
+    private val SOLAR_HOLIDAYS_MAJOR = mapOf(
+        "01-01" to "元旦",
+        "05-01" to "劳动节",
+        "10-01" to "国庆节",
+    )
+    private val SOLAR_FESTIVALS = mapOf(
+        "02-14" to "情人节",
+        "03-08" to "妇女节",
+        "04-01" to "愚人节",
+        "05-04" to "青年节",
+        "06-01" to "儿童节",
+        "07-01" to "建党节",
+        "08-01" to "建军节",
+        "09-10" to "教师节",
+        "12-24" to "平安夜",
+        "12-25" to "圣诞节",
+    )
+    private val LUNAR_HOLIDAYS_MAJOR = mapOf(
+        "正月-1" to "春节",
+        "五月-5" to "端午",
+        "八月-15" to "中秋",
+    )
+    private val LUNAR_FESTIVALS = mapOf(
+        "正月-15" to "元宵",
+        "二月-2" to "龙抬头",
+        "七月-7" to "七夕",
+        "七月-15" to "中元",
+        "九月-9" to "重阳",
+        "腊月-8" to "腊八",
+        "腊月-23" to "小年",
+    )
+
+    private val BASE_1900_UTC_MS: Long by lazy {
+        Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            set(1900, 0, 6, 2, 5, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    private val STATUTORY_MAP: Map<String, String> by lazy {
+        val m = HashMap<String, String>()
+        fun mark(days: Array<String>, kind: String) {
+            for (d in days) m[d] = kind
+        }
+        fun range(y: Int, mo: Int, d1: Int, d2: Int, kind: String) {
+            for (d in d1..d2) {
+                m[String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)] = kind
+            }
+        }
+        // 2025 State Council schedule
+        mark(arrayOf("2025-01-01"), "rest")
+        range(2025, 1, 28, 31, "rest")
+        range(2025, 2, 1, 4, "rest")
+        mark(arrayOf("2025-01-26", "2025-02-08"), "work")
+        range(2025, 4, 4, 6, "rest")
+        range(2025, 5, 1, 5, "rest")
+        mark(arrayOf("2025-04-27"), "work")
+        mark(arrayOf("2025-05-31", "2025-06-01", "2025-06-02"), "rest")
+        range(2025, 10, 1, 8, "rest")
+        mark(arrayOf("2025-09-28", "2025-10-11"), "work")
+        // 2026 official State Council schedule
+        range(2026, 1, 1, 3, "rest")
+        mark(arrayOf("2026-01-04"), "work")
+        range(2026, 2, 15, 23, "rest")
+        mark(arrayOf("2026-02-14", "2026-02-28"), "work")
+        range(2026, 4, 4, 6, "rest")
+        range(2026, 5, 1, 5, "rest")
+        mark(arrayOf("2026-05-09"), "work")
+        range(2026, 6, 19, 21, "rest")
+        range(2026, 9, 25, 27, "rest")
+        range(2026, 10, 1, 7, "rest")
+        mark(arrayOf("2026-09-20", "2026-10-10"), "work")
+        m
+    }
+
+    private val termYearCache = HashMap<Int, HashMap<String, String>>()
+    private val dayCache = HashMap<String, LunarDayInfo>()
+
+    @Synchronized
+    private fun getSolarTerm(year: Int, month1: Int, day: Int): String {
+        var ym = termYearCache[year]
+        if (ym == null) {
+            ym = HashMap()
+            val utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+            for (i in 0 until 24) {
+                val ms = (31556925974.7 * (year - 1900) + SOLAR_TERM_OFFSETS[i] * 60000.0 + BASE_1900_UTC_MS).toLong()
+                utc.timeInMillis = ms
+                val m1 = (i / 2) + 1
+                val d = utc.get(Calendar.DAY_OF_MONTH)
+                ym[String.format(Locale.US, "%02d-%02d", m1, d)] = SOLAR_TERM_NAMES[i]
+            }
+            if (year == 2026) {
+                ym["06-05"] = "芒种"
+                ym.remove("06-06")
+            }
+            if (termYearCache.size > 16) termYearCache.clear()
+            termYearCache[year] = ym
+        }
+        return ym[String.format(Locale.US, "%02d-%02d", month1, day)] ?: ""
+    }
+
+    private fun readLunarParts(year: Int, month1: Int, day: Int): Triple<String, Int, Boolean>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+        return try {
+            val gcal = Calendar.getInstance().apply {
+                set(year, month1 - 1, day, 12, 0, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val cc = ChineseCalendar()
+            cc.timeInMillis = gcal.timeInMillis
+            val mIdx = (cc.get(ChineseCalendar.MONTH) + 1).coerceIn(1, 12)
+            val isLeap = cc.get(ChineseCalendar.IS_LEAP_MONTH) == 1
+            val lDay = cc.get(ChineseCalendar.DAY_OF_MONTH).coerceIn(1, 30)
+            val mName = (if (isLeap) "闰" else "") + LUNAR_MONTH_CN[mIdx]
+            Triple(mName, lDay, isLeap)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Synchronized
+    fun getDayInfo(year: Int, month1: Int, day: Int): LunarDayInfo {
+        val ymd = String.format(Locale.US, "%04d-%02d-%02d", year, month1, day)
+        dayCache[ymd]?.let { return it }
+
+        val md = String.format(Locale.US, "%02d-%02d", month1, day)
+        val statutory = STATUTORY_MAP[ymd] ?: ""
+        val solarTerm = getSolarTerm(year, month1, day)
+        val lunar = readLunarParts(year, month1, day)
+
+        var lunarMonthDisplay = ""
+        var lunarDayCn = ""
+        var lunarFull = ""
+        var isEve = false
+        var lunarKey = ""
+
+        if (lunar != null) {
+            val (mName, lDay, isLeap) = lunar
+            lunarMonthDisplay = when (mName) {
+                "十一月" -> "冬月"
+                "闰十一月" -> "闰冬月"
+                else -> mName
+            }
+            lunarDayCn = if (lDay in 1..30) LUNAR_DAY_CN[lDay] else lDay.toString()
+            lunarFull = mName + lunarDayCn
+            if (!isLeap) {
+                lunarKey = "\$mName-\$lDay"
+                if (mName == "腊月" && lDay >= 29) {
+                    val tomCal = Calendar.getInstance().apply {
+                        set(year, month1 - 1, day, 12, 0, 0)
+                        add(Calendar.DAY_OF_MONTH, 1)
+                    }
+                    val tom = readLunarParts(
+                        tomCal.get(Calendar.YEAR),
+                        tomCal.get(Calendar.MONTH) + 1,
+                        tomCal.get(Calendar.DAY_OF_MONTH)
+                    )
+                    if (tom != null && !tom.third && tom.first == "正月" && tom.second == 1) {
+                        isEve = true
+                    }
+                }
+            }
+        }
+
+        var subLabel = ""
+        var isFestOrTerm = false
+        when {
+            isEve -> {
+                subLabel = "除夕"
+                isFestOrTerm = true
+            }
+            LUNAR_HOLIDAYS_MAJOR.containsKey(lunarKey) -> {
+                subLabel = LUNAR_HOLIDAYS_MAJOR[lunarKey] ?: ""
+                isFestOrTerm = true
+            }
+            SOLAR_HOLIDAYS_MAJOR.containsKey(md) -> {
+                subLabel = SOLAR_HOLIDAYS_MAJOR[md] ?: ""
+                isFestOrTerm = true
+            }
+            solarTerm == "清明" -> {
+                subLabel = "清明"
+                isFestOrTerm = true
+            }
+            LUNAR_FESTIVALS.containsKey(lunarKey) -> {
+                subLabel = LUNAR_FESTIVALS[lunarKey] ?: ""
+                isFestOrTerm = true
+            }
+            SOLAR_FESTIVALS.containsKey(md) -> {
+                subLabel = SOLAR_FESTIVALS[md] ?: ""
+                isFestOrTerm = true
+            }
+            solarTerm.isNotBlank() -> {
+                subLabel = solarTerm
+                isFestOrTerm = true
+            }
+            lunar != null && lunar.second == 1 -> {
+                subLabel = lunarMonthDisplay
+            }
+            lunarDayCn.isNotBlank() -> {
+                subLabel = lunarDayCn
+            }
+        }
+
+        val info = LunarDayInfo(subLabel, isFestOrTerm, statutory, lunarFull, solarTerm)
+        if (dayCache.size > 450) dayCache.clear()
+        dayCache[ymd] = info
+        return info
+    }
+}
+`;
 
 const WIDGET_STORE_KT = `package dev.starhelm.mobile.widget
 
@@ -1525,6 +1909,7 @@ data class WidgetAppearanceConfig(
     fun iconCalendar(): Int = if (isLight()) R.drawable.ic_widget_calendar_light else R.drawable.ic_widget_calendar
     fun iconAdd(): Int = if (isLight()) R.drawable.ic_widget_add_light else R.drawable.ic_widget_add
     fun iconSettings(): Int = if (isLight()) R.drawable.ic_widget_settings_light else R.drawable.ic_widget_settings
+    fun iconSearch(): Int = if (isLight()) R.drawable.ic_widget_search_light else R.drawable.ic_widget_search
     fun iconPrev(): Int = if (isLight()) R.drawable.ic_widget_prev_light else R.drawable.ic_widget_prev
     fun iconNext(): Int = if (isLight()) R.drawable.ic_widget_next_light else R.drawable.ic_widget_next
 
@@ -1544,6 +1929,19 @@ data class WidgetAppearanceConfig(
         }
     }
 }
+
+data class WidgetStationItem(
+    val id: String,
+    val name: String,
+    val ready: Boolean,
+)
+
+data class WidgetListRow(
+    val isSection: Boolean,
+    val sectionTitle: String = "",
+    val isOverdueSection: Boolean = false,
+    val task: WidgetTaskItem? = null,
+)
 
 data class WidgetTaskItem(
     val id: String,
@@ -1572,11 +1970,16 @@ data class WidgetTaskItem(
     val isToday: Boolean,
     val isTomorrow: Boolean,
     val inNext7Days: Boolean,
+    val startAt: String = "",
+    val startYmd: String = "",
+    val spanLabel: String = "",
+    val pinned: Boolean = false,
 )
 
 object StarHelmWidgetStore {
     private const val PREFS_NAME = "starhelm_widget_prefs"
     private const val KEY_TASKS = "tasks_json"
+    private const val KEY_STATIONS = "stations_json"
     private const val KEY_PENDING = "pending_actions_json"
     private const val KEY_PENDING_CREATES = "pending_creates_json"
     private const val KEY_VIEW = "current_view"
@@ -1584,6 +1987,9 @@ object StarHelmWidgetStore {
     private const val KEY_CAL_YEAR = "cal_year"
     private const val KEY_CAL_MONTH = "cal_month"
     private const val KEY_CAL_SELECTED_YMD = "cal_selected_ymd"
+    private const val KEY_CAL_WEEK_COLLAPSED = "cal_week_collapsed"
+    private const val KEY_CAL_LAST_TAP_YMD = "cal_last_tap_ymd"
+    private const val KEY_CAL_LAST_TAP_MS = "cal_last_tap_ms"
     private const val KEY_CFG_THEME = "cfg_theme"
     private const val KEY_CFG_OPACITY = "cfg_opacity"
     private const val KEY_CFG_FONT_SIZE = "cfg_font_size"
@@ -1661,13 +2067,22 @@ object StarHelmWidgetStore {
         views.setInt(R.id.widget_bg_image, "setImageAlpha", alphaInt)
     }
 
-    private fun buildTaskJsonObject(
-        id: String,
-        title: String,
-        description: String,
-        dueYmd: String,
-        priority: Int,
-    ): JSONObject {
+    fun extractYmd(raw: String): String {
+        val m = Regex("^(\\\\d{4}-\\\\d{2}-\\\\d{2})").find(raw.trim())
+        return m?.groupValues?.getOrNull(1) ?: ""
+    }
+
+    fun extractClockTime(raw: String): String {
+        val m = Regex("(?:T|\\\\s+)(\\\\d{1,2}:\\\\d{2})").find(raw.trim())
+        val t = m?.groupValues?.getOrNull(1) ?: return ""
+        val parts = t.split(":")
+        val hh = parts.getOrNull(0)?.toIntOrNull() ?: return ""
+        val mm = parts.getOrNull(1)?.toIntOrNull() ?: return ""
+        if (hh == 0 && mm == 0) return ""
+        return String.format(Locale.US, "%02d:%02d", hh, mm)
+    }
+
+    private fun applyScheduleFields(obj: JSONObject, startRaw: String, dueRaw: String) {
         val now = Calendar.getInstance()
         val todayYmd = formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
         val tom = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 1) }
@@ -1675,42 +2090,88 @@ object StarHelmWidgetStore {
         val wkEnd = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 6) }
         val wkEndYmd = formatYmd(wkEnd.get(Calendar.YEAR), wkEnd.get(Calendar.MONTH), wkEnd.get(Calendar.DAY_OF_MONTH))
 
-        val isToday = dueYmd.isNotBlank() && dueYmd == todayYmd
-        val isTomorrow = dueYmd.isNotBlank() && dueYmd == tomYmd
+        val startYmd = extractYmd(startRaw)
+        val dueYmd = extractYmd(dueRaw)
+        val clock = extractClockTime(dueRaw)
+        val hasSpan = startYmd.isNotBlank() && dueYmd.isNotBlank() && startYmd < dueYmd
+        val spanLabel = if (hasSpan) "\${startYmd.substring(5)}~\${dueYmd.substring(5)}" else ""
+
+        fun spansDay(dayYmd: String): Boolean {
+            if (startYmd.isNotBlank() && dueYmd.isNotBlank() && startYmd <= dueYmd) {
+                return startYmd <= dayYmd && dayYmd <= dueYmd
+            }
+            if (dueYmd.isNotBlank()) return dueYmd == dayYmd
+            if (startYmd.isNotBlank()) return startYmd == dayYmd
+            return false
+        }
+
+        val isToday = spansDay(todayYmd)
+        val isTomorrow = spansDay(tomYmd)
+        val inNext7Days = (startYmd.isNotBlank() && dueYmd.isNotBlank() && startYmd <= wkEndYmd && dueYmd >= todayYmd) ||
+            (dueYmd.isNotBlank() && dueYmd >= todayYmd && dueYmd <= wkEndYmd) ||
+            (dueYmd.isBlank() && startYmd.isNotBlank() && startYmd >= todayYmd && startYmd <= wkEndYmd)
         val overdue = dueYmd.isNotBlank() && dueYmd < todayYmd
-        val inNext7Days = dueYmd.isNotBlank() && dueYmd >= todayYmd && dueYmd <= wkEndYmd
         val dueLabel = when {
-            isToday -> "今天"
-            isTomorrow -> "明天"
-            dueYmd.length == 10 -> dueYmd.substring(5)
+            dueYmd == todayYmd -> if (clock.isNotBlank()) clock else "今天"
+            dueYmd == tomYmd -> if (clock.isNotBlank()) "明天 \$clock" else "明天"
+            dueYmd.length == 10 -> if (clock.isNotBlank()) "\${dueYmd.substring(5)} \$clock" else dueYmd.substring(5)
+            startYmd == todayYmd -> "今天"
+            startYmd == tomYmd -> "明天"
+            startYmd.length == 10 -> startYmd.substring(5)
             else -> ""
         }
+        obj.put("startAt", startRaw)
+        obj.put("startYmd", startYmd)
+        obj.put("spanLabel", spanLabel)
+        obj.put("dueAt", dueRaw)
+        obj.put("dueYmd", dueYmd)
+        obj.put("dueLabel", dueLabel)
+        obj.put("overdue", overdue)
+        obj.put("isToday", isToday)
+        obj.put("isTomorrow", isTomorrow)
+        obj.put("inNext7Days", inNext7Days)
+    }
+
+    private fun buildTaskJsonObject(
+        id: String,
+        title: String,
+        description: String,
+        dueRaw: String,
+        priority: Int,
+        startAt: String = "",
+        pinned: Boolean = false,
+        status: String = "inbox",
+        stationId: String = "",
+    ): JSONObject {
         return JSONObject().apply {
             put("id", id)
             put("title", title)
             put("description", description)
-            put("status", "inbox")
+            put("status", status)
             put("priority", priority)
-            put("dueYmd", dueYmd)
-            put("dueLabel", dueLabel)
-            put("overdue", overdue)
-            put("isToday", isToday)
-            put("isTomorrow", isTomorrow)
-            put("inNext7Days", inNext7Days)
+            put("pinned", pinned)
+            put("source", "local")
+            put("sourceLabel", "离线暂存")
+            put("stationId", stationId)
+            applyScheduleFields(this, startAt, dueRaw)
         }
     }
 
-    private fun pendingCompletedIdsLocked(context: Context): Set<String> {
+    private fun computePendingStatusOverridesLocked(context: Context): Map<String, String> {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_PENDING, "[]") ?: "[]"
-        val out = HashSet<String>()
+        val out = HashMap<String, String>()
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                if (obj.optString("action") == "complete") {
-                    val tid = obj.optString("taskId")
-                    if (tid.isNotBlank()) out.add(tid)
+                val tid = obj.optString("taskId")
+                if (tid.isBlank()) continue
+                when (obj.optString("action")) {
+                    "complete" -> out[tid] = "done"
+                    "reopen" -> out[tid] = "inbox"
+                    "shelve" -> out[tid] = "shelved"
+                    "dispatch" -> out[tid] = "queued"
                 }
             }
         } catch (_: Exception) {
@@ -1718,10 +2179,81 @@ object StarHelmWidgetStore {
         return out
     }
 
+    private fun pendingCompletedIdsLocked(context: Context): Set<String> {
+        return computePendingStatusOverridesLocked(context).filterValues { it == "done" }.keys
+    }
+
+    @Synchronized
+    fun saveStationsJson(context: Context, json: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_STATIONS, json)
+            .apply()
+    }
+
+    @Synchronized
+    fun loadStations(context: Context): List<WidgetStationItem> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_STATIONS, "[]") ?: "[]"
+        val out = ArrayList<WidgetStationItem>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isBlank()) continue
+                out.add(
+                    WidgetStationItem(
+                        id = id,
+                        name = obj.optString("name", id).ifBlank { id },
+                        ready = obj.optBoolean("ready", false),
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    @Synchronized
+    fun isCalendarWeekCollapsed(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CAL_WEEK_COLLAPSED, false)
+    }
+
+    @Synchronized
+    fun setCalendarWeekCollapsed(context: Context, collapsed: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_CAL_WEEK_COLLAPSED, collapsed)
+            .apply()
+    }
+
+    @Synchronized
+    fun toggleCalendarWeekCollapsed(context: Context): Boolean {
+        val next = !isCalendarWeekCollapsed(context)
+        setCalendarWeekCollapsed(context, next)
+        return next
+    }
+
+    @Synchronized
+    fun recordCalendarTapAndCheckDouble(context: Context, ymd: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prevYmd = prefs.getString(KEY_CAL_LAST_TAP_YMD, "") ?: ""
+        val prevMs = prefs.getLong(KEY_CAL_LAST_TAP_MS, 0L)
+        val now = System.currentTimeMillis()
+        val isDouble = ymd.isNotBlank() && ymd == prevYmd && (now - prevMs) in 0L..2500L
+        prefs.edit()
+            .putString(KEY_CAL_LAST_TAP_YMD, ymd)
+            .putLong(KEY_CAL_LAST_TAP_MS, now)
+            .apply()
+        return isDouble
+    }
+
     @Synchronized
     fun saveTasksJson(context: Context, json: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val pendingDone = pendingCompletedIdsLocked(context)
+        val statusOverrides = computePendingStatusOverridesLocked(context)
         val pendingCreatesRaw = prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]"
         val finalJson = try {
             val arr = JSONArray(json)
@@ -1732,7 +2264,7 @@ object StarHelmWidgetStore {
             for (i in 0 until creates.length()) {
                 val c = creates.optJSONObject(i) ?: continue
                 val cid = c.optString("id")
-                if (cid.isBlank() || pendingDone.contains(cid) || seen.contains(cid)) continue
+                if (cid.isBlank() || statusOverrides[cid] == "done" || seen.contains(cid)) continue
                 seen.add(cid)
                 next.put(
                     buildTaskJsonObject(
@@ -1741,6 +2273,10 @@ object StarHelmWidgetStore {
                         c.optString("description", ""),
                         c.optString("due", ""),
                         c.optInt("priority", 0),
+                        c.optString("startAt", ""),
+                        false,
+                        if (c.optBoolean("dispatchAfter", false)) "queued" else "inbox",
+                        c.optString("stationId", ""),
                     )
                 )
             }
@@ -1748,8 +2284,8 @@ object StarHelmWidgetStore {
                 val obj = arr.optJSONObject(i) ?: continue
                 val tid = obj.optString("id")
                 if (tid.isNotBlank() && seen.contains(tid)) continue
-                if (pendingDone.contains(tid)) {
-                    obj.put("status", "done")
+                statusOverrides[tid]?.let { st ->
+                    obj.put("status", st)
                 }
                 if (tid.isNotBlank()) seen.add(tid)
                 next.put(obj)
@@ -1766,12 +2302,25 @@ object StarHelmWidgetStore {
         context: Context,
         title: String,
         description: String,
-        dueYmd: String,
+        dueRaw: String,
         priority: Int,
+        startAt: String = "",
+        dispatchAfter: Boolean = false,
+        stationId: String = "",
     ): String {
         val id = "widget_\${System.currentTimeMillis()}_\${(1000..9999).random()}"
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val taskObj = buildTaskJsonObject(id, title, description, dueYmd, priority)
+        val taskObj = buildTaskJsonObject(
+            id,
+            title,
+            description,
+            dueRaw,
+            priority,
+            startAt,
+            false,
+            if (dispatchAfter) "queued" else "inbox",
+            stationId,
+        )
         try {
             val cur = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
@@ -1788,8 +2337,11 @@ object StarHelmWidgetStore {
                 put("id", id)
                 put("title", title)
                 put("description", description)
-                put("due", dueYmd)
+                put("startAt", startAt)
+                put("due", dueRaw)
                 put("priority", priority)
+                put("dispatchAfter", dispatchAfter)
+                if (stationId.isNotBlank()) put("stationId", stationId)
                 put("createdAt", System.currentTimeMillis())
             }
             creates.put(draft)
@@ -1868,7 +2420,7 @@ object StarHelmWidgetStore {
     @Synchronized
     fun setStatusFilter(context: Context, status: String) {
         val safe = when (status) {
-            "inbox", "running", "review", "other" -> status
+            "inbox", "running", "review", "other", "shelved" -> status
             else -> "all"
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1964,6 +2516,83 @@ object StarHelmWidgetStore {
         }
     }
 
+    private fun parseTaskObject(obj: JSONObject): WidgetTaskItem? {
+        val tid = obj.optString("id", "")
+        if (tid.isBlank()) return null
+        val status = obj.optString("status", "inbox")
+        val tagList = ArrayList<String>()
+        val tArr = obj.optJSONArray("tags")
+        if (tArr != null) {
+            for (j in 0 until tArr.length()) {
+                val tv = tArr.optString(j, "").trim()
+                if (tv.isNotBlank()) tagList.add(tv)
+            }
+        }
+        val attList = ArrayList<WidgetAttachmentItem>()
+        val aArr = obj.optJSONArray("attachments")
+        if (aArr != null) {
+            for (j in 0 until aArr.length()) {
+                val ao = aArr.optJSONObject(j) ?: continue
+                val t = ao.optString("target", "").trim()
+                val p = ao.optString("previewUrl", "").trim()
+                if (t.isBlank() && p.isBlank()) continue
+                attList.add(
+                    WidgetAttachmentItem(
+                        id = ao.optString("id", "att_\$j"),
+                        name = ao.optString("name", ""),
+                        kind = ao.optString("kind", "file"),
+                        mimeType = ao.optString("mimeType", ""),
+                        target = t,
+                        previewUrl = p,
+                        sizeBytes = ao.optLong("sizeBytes", 0L),
+                    )
+                )
+            }
+        }
+        return WidgetTaskItem(
+            id = tid,
+            title = obj.optString("title", ""),
+            description = obj.optString("description", ""),
+            attachments = attList,
+            latestSummary = obj.optString("latestSummary", ""),
+            source = obj.optString("source", ""),
+            sourceLabel = obj.optString("sourceLabel", ""),
+            sourceStatus = obj.optString("sourceStatus", ""),
+            sourceAssignee = obj.optString("sourceAssignee", ""),
+            tags = tagList,
+            repoName = obj.optString("repoName", ""),
+            stationId = obj.optString("stationId", ""),
+            model = obj.optString("model", ""),
+            checkpointTitle = obj.optString("checkpointTitle", ""),
+            splitCount = obj.optInt("splitCount", 0),
+            releaseStage = obj.optString("releaseStage", ""),
+            updatedLabel = obj.optString("updatedLabel", ""),
+            status = status,
+            priority = obj.optInt("priority", 0),
+            dueAt = obj.optString("dueAt", ""),
+            dueYmd = obj.optString("dueYmd", ""),
+            dueLabel = obj.optString("dueLabel", ""),
+            overdue = obj.optBoolean("overdue", false),
+            isToday = obj.optBoolean("isToday", false),
+            isTomorrow = obj.optBoolean("isTomorrow", false),
+            inNext7Days = obj.optBoolean("inNext7Days", false),
+            startAt = obj.optString("startAt", ""),
+            startYmd = obj.optString("startYmd", ""),
+            spanLabel = obj.optString("spanLabel", ""),
+            pinned = obj.optBoolean("pinned", false),
+        )
+    }
+
+    fun taskMatchesDate(item: WidgetTaskItem, ymd: String): Boolean {
+        if (ymd.isBlank()) return false
+        if (item.startYmd.isNotBlank() && item.dueYmd.isNotBlank() && item.startYmd <= item.dueYmd) {
+            return ymd >= item.startYmd && ymd <= item.dueYmd
+        }
+        if (item.dueYmd.isNotBlank()) return item.dueYmd == ymd
+        if (item.startYmd.isNotBlank()) return item.startYmd == ymd
+        return false
+    }
+
     fun loadAllActiveItems(context: Context): List<WidgetTaskItem> {
         val out = ArrayList<WidgetTaskItem>()
         val raw = loadTasksJson(context)
@@ -1978,70 +2607,77 @@ object StarHelmWidgetStore {
                 if (status == "done" || status == "cancelled" || status == "archived" || status == "shelved") {
                     continue
                 }
-                val tagList = ArrayList<String>()
-                val tArr = obj.optJSONArray("tags")
-                if (tArr != null) {
-                    for (j in 0 until tArr.length()) {
-                        val tv = tArr.optString(j, "").trim()
-                        if (tv.isNotBlank()) tagList.add(tv)
-                    }
-                }
-                val attList = ArrayList<WidgetAttachmentItem>()
-                val aArr = obj.optJSONArray("attachments")
-                if (aArr != null) {
-                    for (j in 0 until aArr.length()) {
-                        val ao = aArr.optJSONObject(j) ?: continue
-                        val t = ao.optString("target", "").trim()
-                        val p = ao.optString("previewUrl", "").trim()
-                        if (t.isBlank() && p.isBlank()) continue
-                        attList.add(
-                            WidgetAttachmentItem(
-                                id = ao.optString("id", "att_\$j"),
-                                name = ao.optString("name", ""),
-                                kind = ao.optString("kind", "file"),
-                                mimeType = ao.optString("mimeType", ""),
-                                target = t,
-                                previewUrl = p,
-                                sizeBytes = ao.optLong("sizeBytes", 0L),
-                            )
-                        )
-                    }
-                }
-                out.add(
-                    WidgetTaskItem(
-                        id = tid,
-                        title = obj.optString("title", ""),
-                        description = obj.optString("description", ""),
-                        attachments = attList,
-                        latestSummary = obj.optString("latestSummary", ""),
-                        source = obj.optString("source", ""),
-                        sourceLabel = obj.optString("sourceLabel", ""),
-                        sourceStatus = obj.optString("sourceStatus", ""),
-                        sourceAssignee = obj.optString("sourceAssignee", ""),
-                        tags = tagList,
-                        repoName = obj.optString("repoName", ""),
-                        stationId = obj.optString("stationId", ""),
-                        model = obj.optString("model", ""),
-                        checkpointTitle = obj.optString("checkpointTitle", ""),
-                        splitCount = obj.optInt("splitCount", 0),
-                        releaseStage = obj.optString("releaseStage", ""),
-                        updatedLabel = obj.optString("updatedLabel", ""),
-                        status = status,
-                        priority = obj.optInt("priority", 0),
-                        dueAt = obj.optString("dueAt", ""),
-                        dueYmd = obj.optString("dueYmd", ""),
-                        dueLabel = obj.optString("dueLabel", ""),
-                        overdue = obj.optBoolean("overdue", false),
-                        isToday = obj.optBoolean("isToday", false),
-                        isTomorrow = obj.optBoolean("isTomorrow", false),
-                        inNext7Days = obj.optBoolean("inNext7Days", false),
-                    )
-                )
+                parseTaskObject(obj)?.let { out.add(it) }
             }
-            out.sortWith(compareByDescending<WidgetTaskItem> { it.overdue }.thenByDescending { it.priority })
+            out.sortWith(
+                compareByDescending<WidgetTaskItem> { it.pinned }
+                    .thenByDescending { it.overdue }
+                    .thenByDescending { it.priority }
+                    .thenBy { if (it.dueYmd.isBlank()) "9999-99-99" else it.dueYmd }
+            )
         } catch (_: Exception) {
         }
         return out
+    }
+
+    fun loadShelvedItems(context: Context): List<WidgetTaskItem> {
+        val out = ArrayList<WidgetTaskItem>()
+        val raw = loadTasksJson(context)
+        val pendingDone = getPendingCompletedIds(context)
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj: JSONObject = arr.optJSONObject(i) ?: continue
+                val tid = obj.optString("id", "")
+                if (tid.isBlank() || pendingDone.contains(tid)) continue
+                if (obj.optString("status", "") != "shelved") continue
+                parseTaskObject(obj)?.let { out.add(it) }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun loadAllCachedItems(context: Context, includeShelved: Boolean = false): List<WidgetTaskItem> {
+        val active = loadAllActiveItems(context)
+        return if (includeShelved) active + loadShelvedItems(context) else active
+    }
+
+    fun countByStatusForView(context: Context, view: String = getCurrentView(context)): Map<String, Int> {
+        val cfg = getConfig(context)
+        val all = loadAllActiveItems(context)
+        val scoped = all.filter { item ->
+            when (view) {
+                "tomorrow" -> item.isTomorrow
+                "week" -> (if (cfg.showOverdue) item.overdue else false) || item.inNext7Days
+                "all" -> true
+                else -> (if (cfg.showOverdue) item.overdue else false) || item.isToday
+            }
+        }
+        var inbox = 0
+        var running = 0
+        var review = 0
+        var other = 0
+        var overdue = 0
+        for (item in scoped) {
+            if (item.overdue) overdue++
+            when (item.status) {
+                "inbox" -> inbox++
+                "running" -> running++
+                "review" -> review++
+                else -> if (OTHER_STATUSES.contains(item.status)) other++
+            }
+        }
+        val shelved = loadShelvedItems(context).size
+        return mapOf(
+            "all" to scoped.size,
+            "inbox" to inbox,
+            "running" to running,
+            "review" to review,
+            "other" to other,
+            "shelved" to shelved,
+            "overdue" to overdue,
+        )
     }
 
     fun loadFilteredItems(
@@ -2050,6 +2686,10 @@ object StarHelmWidgetStore {
         statusFilter: String = getStatusFilter(context),
         maxItems: Int = 50,
     ): List<WidgetTaskItem> {
+        if (statusFilter == "shelved") {
+            val sh = loadShelvedItems(context)
+            return if (sh.size > maxItems) sh.subList(0, maxItems) else sh
+        }
         val cfg = getConfig(context)
         val all = loadAllActiveItems(context)
         val next = all.filter { item ->
@@ -2072,7 +2712,64 @@ object StarHelmWidgetStore {
     }
 
     fun loadItemsForDate(context: Context, ymd: String): List<WidgetTaskItem> {
-        return loadAllActiveItems(context).filter { it.dueYmd == ymd }
+        return loadAllActiveItems(context).filter { taskMatchesDate(it, ymd) }
+    }
+
+    fun buildDisplayRows(items: List<WidgetTaskItem>, view: String): List<WidgetListRow> {
+        if (items.isEmpty()) return emptyList()
+        val pinnedBucket = ArrayList<WidgetTaskItem>()
+        val overdueBucket = ArrayList<WidgetTaskItem>()
+        val todayBucket = ArrayList<WidgetTaskItem>()
+        val tomorrowBucket = ArrayList<WidgetTaskItem>()
+        val upcomingBucket = ArrayList<WidgetTaskItem>()
+        val undatedBucket = ArrayList<WidgetTaskItem>()
+
+        for (item in items) {
+            when {
+                item.pinned -> pinnedBucket.add(item)
+                item.overdue -> overdueBucket.add(item)
+                item.isToday -> todayBucket.add(item)
+                item.isTomorrow -> tomorrowBucket.add(item)
+                item.dueYmd.isNotBlank() || item.startYmd.isNotBlank() -> upcomingBucket.add(item)
+                else -> undatedBucket.add(item)
+            }
+        }
+        val groups = ArrayList<Triple<String, Boolean, List<WidgetTaskItem>>>()
+        if (pinnedBucket.isNotEmpty()) groups.add(Triple("★ 置顶 · \${pinnedBucket.size}", false, pinnedBucket))
+        if (overdueBucket.isNotEmpty()) groups.add(Triple("已逾期 · \${overdueBucket.size}", true, overdueBucket))
+        if (todayBucket.isNotEmpty()) groups.add(Triple("今天 · \${todayBucket.size}", false, todayBucket))
+        if (tomorrowBucket.isNotEmpty()) groups.add(Triple("明天 · \${tomorrowBucket.size}", false, tomorrowBucket))
+        if (upcomingBucket.isNotEmpty()) groups.add(Triple("后续安排 · \${upcomingBucket.size}", false, upcomingBucket))
+        if (undatedBucket.isNotEmpty()) groups.add(Triple("未设日期 · \${undatedBucket.size}", false, undatedBucket))
+
+        val showHeaders = groups.size >= 2 || (groups.size == 1 && groups[0].second && view == "today")
+        val rows = ArrayList<WidgetListRow>(items.size + groups.size)
+        for ((title, isOverdueSec, list) in groups) {
+            if (showHeaders) {
+                rows.add(WidgetListRow(isSection = true, sectionTitle = title, isOverdueSection = isOverdueSec))
+            }
+            for (t in list) {
+                rows.add(WidgetListRow(isSection = false, task = t))
+            }
+        }
+        return rows
+    }
+
+    fun buildSectionRemoteViews(
+        context: Context,
+        title: String,
+        isOverdue: Boolean,
+        scaleComp: Float = 1f,
+    ): RemoteViews {
+        val cfg = getConfig(context)
+        val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_section)
+        rv.setTextViewText(R.id.widget_section_title, title)
+        rv.setTextViewTextSize(R.id.widget_section_title, TypedValue.COMPLEX_UNIT_SP, (cfg.dueSp() - 1.5f).coerceAtLeast(10.5f) * scaleComp)
+        rv.setTextColor(
+            R.id.widget_section_title,
+            if (isOverdue) Color.parseColor("#FF6B65") else cfg.mutedTextColor()
+        )
+        return rv
     }
 
     fun checkboxResForPriority(priority: Int): Int {
@@ -2092,22 +2789,27 @@ object StarHelmWidgetStore {
     ): RemoteViews {
         val cfg = getConfig(context)
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_item)
-        rv.setTextViewText(R.id.widget_item_title, item.title)
+        val displayTitle = if (item.pinned) "★ \${item.title}" else item.title
+        rv.setTextViewText(R.id.widget_item_title, displayTitle)
         rv.setTextColor(R.id.widget_item_title, cfg.primaryTextColor())
         rv.setTextViewTextSize(R.id.widget_item_title, TypedValue.COMPLEX_UNIT_SP, cfg.titleSp() * scaleComp)
 
         val rightText = when {
+            item.spanLabel.isNotBlank() -> item.spanLabel
+            item.overdue && item.dueLabel.isNotBlank() -> "逾期 \${item.dueLabel}"
             item.dueLabel.isNotBlank() -> item.dueLabel
             item.status == "needs_me" -> "需处理"
             item.status == "running" -> "执行中"
             item.status == "review" -> "待验收"
+            item.status == "shelved" -> "已搁置"
             else -> ""
         }
         rv.setTextViewText(R.id.widget_item_due, rightText)
         rv.setTextViewTextSize(R.id.widget_item_due, TypedValue.COMPLEX_UNIT_SP, cfg.dueSp() * scaleComp)
         rv.setViewVisibility(R.id.widget_item_due, if (cfg.showDueDate && rightText.isNotBlank()) View.VISIBLE else View.GONE)
         val dueColor = when {
-            item.overdue -> Color.parseColor("#E5534B")
+            item.overdue -> Color.parseColor("#FF6B65")
+            item.spanLabel.isNotBlank() -> if (cfg.isLight()) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
             item.isToday -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
             item.dueLabel.isBlank() && (item.status == "review" || item.status == "needs_me") -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
             item.dueLabel.isBlank() && item.status == "running" -> Color.parseColor("#22C55E")
@@ -2133,6 +2835,9 @@ object StarHelmWidgetStore {
         return rv
     }
 
+    private fun newActionId(prefix: String): String =
+        "\${prefix}_\${System.currentTimeMillis()}_\${(1000..9999).random()}"
+
     @Synchronized
     fun markTaskCompletedOffline(context: Context, taskId: String) {
         if (taskId.isBlank()) return
@@ -2155,22 +2860,339 @@ object StarHelmWidgetStore {
         val pendRaw = prefs.getString(KEY_PENDING, "[]") ?: "[]"
         try {
             val pend = JSONArray(pendRaw)
+            val nextPend = JSONArray()
             var exists = false
             for (i in 0 until pend.length()) {
                 val obj = pend.optJSONObject(i) ?: continue
+                if (obj.optString("taskId") == taskId && obj.optString("action") == "reopen") {
+                    continue
+                }
                 if (obj.optString("taskId") == taskId && obj.optString("action") == "complete") {
                     exists = true
-                    break
                 }
+                nextPend.put(obj)
             }
             if (!exists) {
                 val act = JSONObject()
+                act.put("id", newActionId("cmp"))
                 act.put("taskId", taskId)
                 act.put("action", "complete")
                 act.put("at", System.currentTimeMillis())
-                pend.put(act)
-                prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+                nextPend.put(act)
             }
+            prefs.edit().putString(KEY_PENDING, nextPend.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
+    fun undoOrReopenTaskOffline(context: Context, taskId: String, restoreStatus: String = "inbox") {
+        if (taskId.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        try {
+            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val next = JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == taskId) {
+                    obj.put("status", restoreStatus.ifBlank { "inbox" })
+                }
+                next.put(obj)
+            }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+        try {
+            val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+            val kept = JSONArray()
+            var removedPendingComplete = false
+            for (i in 0 until pend.length()) {
+                val obj = pend.optJSONObject(i) ?: continue
+                if (obj.optString("taskId") == taskId && obj.optString("action") == "complete") {
+                    removedPendingComplete = true
+                    continue
+                }
+                kept.put(obj)
+            }
+            if (!removedPendingComplete) {
+                val act = JSONObject()
+                act.put("id", newActionId("reopen"))
+                act.put("taskId", taskId)
+                act.put("action", "reopen")
+                act.put("at", System.currentTimeMillis())
+                kept.put(act)
+            }
+            prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
+    fun postponeOverdueOffline(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val now = Calendar.getInstance()
+        val todayYmd = formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+        var moved = 0
+        try {
+            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val next = JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val status = obj.optString("status", "inbox")
+                val active = status != "done" && status != "cancelled" && status != "archived" && status != "shelved"
+                if (active && obj.optBoolean("overdue", false)) {
+                    val clock = extractClockTime(obj.optString("dueAt", ""))
+                    val nextDue = if (clock.isNotBlank()) "\$todayYmd \$clock" else todayYmd
+                    val curStart = obj.optString("startAt", "")
+                    val nextStart = if (curStart.isNotBlank() && extractYmd(curStart) > todayYmd) todayYmd else curStart
+                    applyScheduleFields(obj, nextStart, nextDue)
+                    moved++
+                }
+                next.put(obj)
+            }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+        if (moved > 0) {
+            try {
+                val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+                var exists = false
+                for (i in 0 until pend.length()) {
+                    val obj = pend.optJSONObject(i) ?: continue
+                    if (obj.optString("action") == "postpone_overdue") {
+                        exists = true
+                        break
+                    }
+                }
+                if (!exists) {
+                    val act = JSONObject()
+                    act.put("id", newActionId("postpone"))
+                    act.put("taskId", "__all__")
+                    act.put("action", "postpone_overdue")
+                    act.put("at", System.currentTimeMillis())
+                    pend.put(act)
+                    prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return moved
+    }
+
+    @Synchronized
+    fun editTaskOffline(
+        context: Context,
+        taskId: String,
+        title: String? = null,
+        description: String? = null,
+        startAt: String? = null,
+        due: String? = null,
+        priority: Int? = null,
+    ): WidgetTaskItem? {
+        if (taskId.isBlank()) return null
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var updatedItem: WidgetTaskItem? = null
+        try {
+            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val next = JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == taskId) {
+                    if (title != null) obj.put("title", title)
+                    if (description != null) obj.put("description", description)
+                    if (priority != null) obj.put("priority", priority)
+                    val nextStart = startAt ?: obj.optString("startAt", "")
+                    val nextDue = due ?: obj.optString("dueAt", obj.optString("dueYmd", ""))
+                    if (startAt != null || due != null) {
+                        applyScheduleFields(obj, nextStart, nextDue)
+                    }
+                    updatedItem = parseTaskObject(obj)
+                }
+                next.put(obj)
+            }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+
+        if (taskId.startsWith("widget_")) {
+            try {
+                val creates = JSONArray(prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]")
+                for (i in 0 until creates.length()) {
+                    val c = creates.optJSONObject(i) ?: continue
+                    if (c.optString("id") == taskId) {
+                        if (title != null) c.put("title", title)
+                        if (description != null) c.put("description", description)
+                        if (startAt != null) c.put("startAt", startAt)
+                        if (due != null) c.put("due", due)
+                        if (priority != null) c.put("priority", priority)
+                        break
+                    }
+                }
+                prefs.edit().putString(KEY_PENDING_CREATES, creates.toString()).apply()
+            } catch (_: Exception) {
+            }
+            return updatedItem
+        }
+
+        try {
+            val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+            var merged = false
+            for (i in 0 until pend.length()) {
+                val obj = pend.optJSONObject(i) ?: continue
+                if (obj.optString("taskId") == taskId && obj.optString("action") == "edit_task") {
+                    val p = obj.optJSONObject("payload") ?: JSONObject()
+                    if (title != null) p.put("title", title)
+                    if (description != null) p.put("description", description)
+                    if (startAt != null) p.put("startAt", startAt)
+                    if (due != null) p.put("due", due)
+                    if (priority != null) p.put("priority", priority)
+                    obj.put("payload", p)
+                    obj.put("at", System.currentTimeMillis())
+                    merged = true
+                    break
+                }
+            }
+            if (!merged) {
+                val p = JSONObject()
+                if (title != null) p.put("title", title)
+                if (description != null) p.put("description", description)
+                if (startAt != null) p.put("startAt", startAt)
+                if (due != null) p.put("due", due)
+                if (priority != null) p.put("priority", priority)
+                val act = JSONObject()
+                act.put("id", newActionId("edit"))
+                act.put("taskId", taskId)
+                act.put("action", "edit_task")
+                act.put("at", System.currentTimeMillis())
+                act.put("payload", p)
+                pend.put(act)
+            }
+            prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+        } catch (_: Exception) {
+        }
+        return updatedItem
+    }
+
+    @Synchronized
+    fun togglePinTaskOffline(context: Context, taskId: String): Boolean {
+        if (taskId.isBlank()) return false
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var nextPinned = false
+        try {
+            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val next = JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == taskId) {
+                    nextPinned = !obj.optBoolean("pinned", false)
+                    obj.put("pinned", nextPinned)
+                }
+                next.put(obj)
+            }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+        try {
+            val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+            val kept = JSONArray()
+            var cancelled = false
+            for (i in 0 until pend.length()) {
+                val obj = pend.optJSONObject(i) ?: continue
+                if (!cancelled && obj.optString("taskId") == taskId && obj.optString("action") == "toggle_pin") {
+                    cancelled = true
+                    continue
+                }
+                kept.put(obj)
+            }
+            if (!cancelled) {
+                val act = JSONObject()
+                act.put("id", newActionId("pin"))
+                act.put("taskId", taskId)
+                act.put("action", "toggle_pin")
+                act.put("at", System.currentTimeMillis())
+                kept.put(act)
+            }
+            prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
+        } catch (_: Exception) {
+        }
+        return nextPinned
+    }
+
+    @Synchronized
+    fun shelveTaskOffline(context: Context, taskId: String, reason: String = "小组件搁置") {
+        if (taskId.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        try {
+            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val next = JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == taskId) {
+                    obj.put("status", "shelved")
+                }
+                next.put(obj)
+            }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+        try {
+            val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+            val act = JSONObject()
+            act.put("id", newActionId("shelve"))
+            act.put("taskId", taskId)
+            act.put("action", "shelve")
+            act.put("at", System.currentTimeMillis())
+            act.put("payload", JSONObject().put("reason", reason))
+            pend.put(act)
+            prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
+    fun dispatchTaskOffline(context: Context, taskId: String, stationId: String = "") {
+        if (taskId.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        try {
+            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val next = JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == taskId) {
+                    obj.put("status", "queued")
+                    if (stationId.isNotBlank()) obj.put("stationId", stationId)
+                }
+                next.put(obj)
+            }
+            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+        } catch (_: Exception) {
+        }
+        if (taskId.startsWith("widget_")) {
+            try {
+                val creates = JSONArray(prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]")
+                for (i in 0 until creates.length()) {
+                    val c = creates.optJSONObject(i) ?: continue
+                    if (c.optString("id") == taskId) {
+                        c.put("dispatchAfter", true)
+                        if (stationId.isNotBlank()) c.put("stationId", stationId)
+                        break
+                    }
+                }
+                prefs.edit().putString(KEY_PENDING_CREATES, creates.toString()).apply()
+            } catch (_: Exception) {
+            }
+            return
+        }
+        try {
+            val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
+            val act = JSONObject()
+            act.put("id", newActionId("disp"))
+            act.put("taskId", taskId)
+            act.put("action", "dispatch")
+            if (stationId.isNotBlank()) act.put("stationId", stationId)
+            act.put("at", System.currentTimeMillis())
+            pend.put(act)
+            prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
         } catch (_: Exception) {
         }
     }
@@ -2182,10 +3204,10 @@ object StarHelmWidgetStore {
     }
 
     @Synchronized
-    fun removePendingActions(context: Context, taskIdsJson: String) {
+    fun removePendingActions(context: Context, keysJson: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         try {
-            val idsArr = JSONArray(taskIdsJson)
+            val idsArr = JSONArray(keysJson)
             val removeSet = HashSet<String>()
             for (i in 0 until idsArr.length()) {
                 val id = idsArr.optString(i)
@@ -2196,9 +3218,14 @@ object StarHelmWidgetStore {
             val kept = JSONArray()
             for (i in 0 until pendArr.length()) {
                 val obj = pendArr.optJSONObject(i) ?: continue
-                if (!removeSet.contains(obj.optString("taskId"))) {
-                    kept.put(obj)
+                val entryId = obj.optString("id", "")
+                val tid = obj.optString("taskId", "")
+                if ((entryId.isNotBlank() && removeSet.contains(entryId)) ||
+                    (tid.isNotBlank() && removeSet.contains(tid))
+                ) {
+                    continue
                 }
+                kept.put(obj)
             }
             prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
         } catch (_: Exception) {
@@ -2275,6 +3302,7 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
+import android.widget.Toast
 import dev.starhelm.mobile.R
 
 class StarHelmWidgetProvider : AppWidgetProvider() {
@@ -2283,6 +3311,7 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
         private const val TAG = "StarHelmWidget"
         const val ACTION_SWITCH_VIEW = "dev.starhelm.mobile.widget.ACTION_SWITCH_VIEW"
         const val ACTION_SET_STATUS = "dev.starhelm.mobile.widget.ACTION_SET_STATUS"
+        const val ACTION_POSTPONE_OVERDUE = "dev.starhelm.mobile.widget.ACTION_POSTPONE_OVERDUE"
         const val EXTRA_STATUS = "status_filter"
         const val EXTRA_ITEM_ACTION = "item_action"
         const val EXTRA_TASK_ID = "task_id"
@@ -2359,6 +3388,12 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        internal fun searchIntent(context: Context): Intent {
+            return Intent(context, StarHelmWidgetSearchActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+
         private fun bindStatusPill(
             context: Context,
             views: RemoteViews,
@@ -2366,14 +3401,24 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             scaleComp: Float,
             viewId: Int,
             statusKey: String,
+            label: String,
+            count: Int,
             curStatus: String,
             reqCode: Int,
+            alwaysShow: Boolean = false,
         ) {
             val active = curStatus == statusKey
+            if (!alwaysShow && count == 0 && !active) {
+                views.setViewVisibility(viewId, View.GONE)
+                return
+            }
+            views.setViewVisibility(viewId, View.VISIBLE)
+            val txt = if (count > 0) "\$label \$count" else label
+            views.setTextViewText(viewId, txt)
             views.setInt(viewId, "setBackgroundResource", if (active) R.drawable.widget_pill_active else cfg.pillInactiveBg())
             val activeTxt = if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
             views.setTextColor(viewId, if (active) activeTxt else cfg.secondaryTextColor())
-            views.setTextViewTextSize(viewId, TypedValue.COMPLEX_UNIT_SP, cfg.pillSp() * scaleComp)
+            views.setTextViewTextSize(viewId, TypedValue.COMPLEX_UNIT_SP, (cfg.pillSp() - 0.5f) * scaleComp)
             val intent = Intent(context, StarHelmWidgetProvider::class.java).apply {
                 action = ACTION_SET_STATUS
                 putExtra(EXTRA_STATUS, statusKey)
@@ -2390,7 +3435,9 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
 
                 val curView = StarHelmWidgetStore.getCurrentView(context)
                 val curStatus = StarHelmWidgetStore.getStatusFilter(context)
+                val counts = StarHelmWidgetStore.countByStatusForView(context, curView)
                 val items = StarHelmWidgetStore.loadFilteredItems(context, curView, curStatus, 50)
+                val overdueCount = counts["overdue"] ?: 0
 
                 views.setTextViewText(
                     R.id.widget_view_title,
@@ -2399,6 +3446,7 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_view_title, cfg.primaryTextColor())
                 views.setTextViewTextSize(R.id.widget_view_title, TypedValue.COMPLEX_UNIT_SP, cfg.headerSp() * comp)
                 views.setImageViewResource(R.id.widget_view_chevron, cfg.iconChevron())
+                views.setImageViewResource(R.id.widget_btn_search, cfg.iconSearch())
                 views.setImageViewResource(R.id.widget_btn_calendar, cfg.iconCalendar())
                 views.setImageViewResource(R.id.widget_btn_add, cfg.iconAdd())
                 views.setImageViewResource(R.id.widget_btn_settings, cfg.iconSettings())
@@ -2406,6 +3454,27 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_empty, cfg.mutedTextColor())
                 views.setTextViewTextSize(R.id.widget_empty, TypedValue.COMPLEX_UNIT_SP, cfg.calSubSp() * comp)
                 views.setViewVisibility(R.id.widget_status_strip, if (cfg.showStatusBar) View.VISIBLE else View.GONE)
+
+                // 1-Tap Overdue Postpone pill in header
+                if (overdueCount > 0) {
+                    views.setViewVisibility(R.id.widget_btn_postpone, View.VISIBLE)
+                    views.setTextViewText(R.id.widget_btn_postpone, "顺延 \$overdueCount")
+                    val postponePi = PendingIntent.getBroadcast(
+                        context,
+                        108,
+                        Intent(context, StarHelmWidgetProvider::class.java).apply { action = ACTION_POSTPONE_OVERDUE },
+                        immutableFlags()
+                    )
+                    views.setOnClickPendingIntent(R.id.widget_btn_postpone, postponePi)
+                } else {
+                    views.setViewVisibility(R.id.widget_btn_postpone, View.GONE)
+                }
+
+                // Quick Search icon -> Floating translucent Search overlay
+                views.setOnClickPendingIntent(
+                    R.id.widget_btn_search,
+                    PendingIntent.getActivity(context, 107, searchIntent(context), immutableFlags())
+                )
 
                 // Time scope switcher header click -> Floating Dropdown Popover (1-tap jump to 今天/明天/最近7天/所有!)
                 val pickerPi = PendingIntent.getActivity(
@@ -2418,12 +3487,13 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 views.setOnClickPendingIntent(R.id.widget_view_title, pickerPi)
                 views.setOnClickPendingIntent(R.id.widget_view_chevron, pickerPi)
 
-                // Status filter strip clicks
-                bindStatusPill(context, views, cfg, comp, R.id.widget_st_all, "all", curStatus, 120)
-                bindStatusPill(context, views, cfg, comp, R.id.widget_st_inbox, "inbox", curStatus, 121)
-                bindStatusPill(context, views, cfg, comp, R.id.widget_st_running, "running", curStatus, 122)
-                bindStatusPill(context, views, cfg, comp, R.id.widget_st_review, "review", curStatus, 123)
-                bindStatusPill(context, views, cfg, comp, R.id.widget_st_other, "other", curStatus, 124)
+                // Status filter strip clicks with live counts & auto-hide-zero secondary pills
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_all, "all", "全部", counts["all"] ?: 0, curStatus, 120, alwaysShow = true)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_inbox, "inbox", "待派发", counts["inbox"] ?: 0, curStatus, 121)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_running, "running", "执行中", counts["running"] ?: 0, curStatus, 122)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_review, "review", "待验收", counts["review"] ?: 0, curStatus, 123)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_other, "other", "其他", counts["other"] ?: 0, curStatus, 124)
+                bindStatusPill(context, views, cfg, comp, R.id.widget_st_shelved, "shelved", "已搁置", counts["shelved"] ?: 0, curStatus, 125)
 
                 // Calendar button -> Floating translucent Monthly Calendar overlay (NO MainActivity jump!)
                 val calPi = PendingIntent.getActivity(
@@ -2471,14 +3541,22 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val styleKey = "\${cfg.fontSize}_\${cfg.theme}_\${cfg.showDueDate}_\${(comp * 100).toInt()}"
+                    val displayRows = StarHelmWidgetStore.buildDisplayRows(items, curView)
                     val builder = RemoteViews.RemoteCollectionItems.Builder()
                         .setHasStableIds(true)
-                        .setViewTypeCount(1)
-                    for (item in items) {
-                        builder.addItem(
-                            "\${item.id}_\$styleKey".hashCode().toLong(),
-                            StarHelmWidgetStore.buildItemRemoteViews(context, item, curView, comp)
-                        )
+                        .setViewTypeCount(2)
+                    for (row in displayRows) {
+                        if (row.isSection) {
+                            builder.addItem(
+                                "sec_\${row.sectionTitle}_\$styleKey".hashCode().toLong(),
+                                StarHelmWidgetStore.buildSectionRemoteViews(context, row.sectionTitle, row.isOverdueSection, comp)
+                            )
+                        } else if (row.task != null) {
+                            builder.addItem(
+                                "\${row.task.id}_\$styleKey".hashCode().toLong(),
+                                StarHelmWidgetStore.buildItemRemoteViews(context, row.task, curView, comp)
+                            )
+                        }
                     }
                     views.setRemoteAdapter(R.id.widget_list, builder.build())
                 } else {
@@ -2534,6 +3612,16 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 updateAllWidgets(context)
                 StarHelmWidgetSyncScheduler.triggerImmediate(context, "list_set_status", force = false)
             }
+            ACTION_POSTPONE_OVERDUE -> {
+                val moved = StarHelmWidgetStore.postponeOverdueOffline(context)
+                StarHelmWidgetStore.updateAllWidgetTypes(context)
+                if (moved > 0) {
+                    StarHelmWidgetSyncScheduler.triggerImmediate(context, "widget_postpone_overdue", force = true)
+                    Toast.makeText(context, "已顺延 \$moved 项逾期任务至今天", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "当前无逾期任务", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 }
@@ -2566,6 +3654,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
         const val ACTION_CAL_NEXT = "dev.starhelm.mobile.widget.ACTION_CAL_NEXT"
         const val ACTION_CAL_TODAY = "dev.starhelm.mobile.widget.ACTION_CAL_TODAY"
         const val ACTION_CAL_SELECT_DAY = "dev.starhelm.mobile.widget.ACTION_CAL_SELECT_DAY"
+        const val ACTION_CAL_TOGGLE_WEEK = "dev.starhelm.mobile.widget.ACTION_CAL_TOGGLE_WEEK"
         const val EXTRA_YMD = "selected_ymd"
 
         private val WK_IDS = intArrayOf(
@@ -2591,6 +3680,14 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
             R.id.cal_day_21, R.id.cal_day_22, R.id.cal_day_23, R.id.cal_day_24, R.id.cal_day_25, R.id.cal_day_26, R.id.cal_day_27,
             R.id.cal_day_28, R.id.cal_day_29, R.id.cal_day_30, R.id.cal_day_31, R.id.cal_day_32, R.id.cal_day_33, R.id.cal_day_34,
             R.id.cal_day_35, R.id.cal_day_36, R.id.cal_day_37, R.id.cal_day_38, R.id.cal_day_39, R.id.cal_day_40, R.id.cal_day_41
+        )
+        private val LUNAR_IDS = intArrayOf(
+            R.id.cal_lunar_0, R.id.cal_lunar_1, R.id.cal_lunar_2, R.id.cal_lunar_3, R.id.cal_lunar_4, R.id.cal_lunar_5, R.id.cal_lunar_6,
+            R.id.cal_lunar_7, R.id.cal_lunar_8, R.id.cal_lunar_9, R.id.cal_lunar_10, R.id.cal_lunar_11, R.id.cal_lunar_12, R.id.cal_lunar_13,
+            R.id.cal_lunar_14, R.id.cal_lunar_15, R.id.cal_lunar_16, R.id.cal_lunar_17, R.id.cal_lunar_18, R.id.cal_lunar_19, R.id.cal_lunar_20,
+            R.id.cal_lunar_21, R.id.cal_lunar_22, R.id.cal_lunar_23, R.id.cal_lunar_24, R.id.cal_lunar_25, R.id.cal_lunar_26, R.id.cal_lunar_27,
+            R.id.cal_lunar_28, R.id.cal_lunar_29, R.id.cal_lunar_30, R.id.cal_lunar_31, R.id.cal_lunar_32, R.id.cal_lunar_33, R.id.cal_lunar_34,
+            R.id.cal_lunar_35, R.id.cal_lunar_36, R.id.cal_lunar_37, R.id.cal_lunar_38, R.id.cal_lunar_39, R.id.cal_lunar_40, R.id.cal_lunar_41
         )
         private val TAG_IDS = intArrayOf(
             R.id.cal_tag_0, R.id.cal_tag_1, R.id.cal_tag_2, R.id.cal_tag_3, R.id.cal_tag_4, R.id.cal_tag_5, R.id.cal_tag_6,
@@ -2697,6 +3794,19 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                     )
                 )
 
+                val weekCollapsed = StarHelmWidgetStore.isCalendarWeekCollapsed(context)
+                views.setTextViewText(R.id.cal_btn_week_toggle, if (weekCollapsed) "月" else "周")
+                views.setInt(R.id.cal_btn_week_toggle, "setBackgroundResource", if (weekCollapsed) R.drawable.widget_pill_active else cfg.pillInactiveBg())
+                views.setOnClickPendingIntent(
+                    R.id.cal_btn_week_toggle,
+                    PendingIntent.getBroadcast(
+                        context,
+                        208,
+                        Intent(context, StarHelmCalendarWidgetProvider::class.java).apply { action = ACTION_CAL_TOGGLE_WEEK },
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
+
                 val addForDayPi = PendingIntent.getActivity(
                     context,
                     205,
@@ -2707,20 +3817,12 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 views.setOnClickPendingIntent(R.id.cal_agenda_add, addForDayPi)
                 views.setOnClickPendingIntent(R.id.cal_agenda_empty, addForDayPi)
 
-                // Group active tasks by YYYY-MM-DD
                 val allTasks = StarHelmWidgetStore.loadAllActiveItems(context)
-                val byDate = HashMap<String, ArrayList<WidgetTaskItem>>()
-                for (t in allTasks) {
-                    if (t.dueYmd.isNotBlank()) {
-                        byDate.getOrPut(t.dueYmd) { ArrayList() }.add(t)
-                    }
-                }
 
                 val firstCal = Calendar.getInstance().apply { set(year, month, 1) }
                 val startWd = (firstCal.get(Calendar.DAY_OF_WEEK) + 5) % 7 // Mon=0 .. Sun=6
                 val daysInMonth = firstCal.getActualMaximum(Calendar.DAY_OF_MONTH)
                 val needSixRows = (startWd + daysInMonth) > 35
-                views.setViewVisibility(ROW_IDS[5], if (needSixRows) View.VISIBLE else View.GONE)
 
                 val cursor = Calendar.getInstance().apply {
                     set(year, month, 1)
@@ -2728,6 +3830,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 }
 
                 val totalCells = if (needSixRows) 42 else 35
+                var selectedRowIdx = 0
                 for (i in 0 until totalCells) {
                     val cy = cursor.get(Calendar.YEAR)
                     val cm = cursor.get(Calendar.MONTH)
@@ -2736,9 +3839,10 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                     val inMonth = (cm == month)
                     val isToday = (cellYmd == todayYmd)
                     val isSelected = (cellYmd == selectedYmd)
+                    if (isSelected) selectedRowIdx = i / 7
 
                     views.setTextViewText(DAY_IDS[i], cd.toString())
-                    views.setTextViewTextSize(DAY_IDS[i], TypedValue.COMPLEX_UNIT_SP, cfg.calDaySp() * gridComp)
+                    views.setTextViewTextSize(DAY_IDS[i], TypedValue.COMPLEX_UNIT_SP, (cfg.calDaySp() - 0.5f) * gridComp)
                     views.setInt(
                         CELL_IDS[i],
                         "setBackgroundResource",
@@ -2758,44 +3862,93 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                         }
                     )
 
-                    val dayItems = byDate[cellYmd]
-                    if (dayItems != null && dayItems.isNotEmpty()) {
+                    // Lunar / Solar Term / Statutory 休/班 sub-label
+                    val lInfo = StarHelmLunar.getDayInfo(cy, cm + 1, cd)
+                    val lunarTxt = when (lInfo.statutory) {
+                        "rest" -> if (lInfo.isFestivalOrTerm) "休·\${lInfo.subLabel.take(2)}" else "休"
+                        "work" -> "班"
+                        else -> lInfo.subLabel.take(3)
+                    }
+                    val lunarColor = when {
+                        lInfo.statutory == "rest" -> if (cfg.isLight()) Color.parseColor("#059669") else Color.parseColor("#34D399")
+                        lInfo.statutory == "work" -> if (cfg.isLight()) Color.parseColor("#D97706") else Color.parseColor("#FB923C")
+                        lInfo.isFestivalOrTerm -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
+                        !inMonth -> if (cfg.isLight()) Color.parseColor("#A9B2C2") else Color.parseColor("#4B5364")
+                        else -> cfg.mutedTextColor()
+                    }
+                    views.setTextViewText(LUNAR_IDS[i], lunarTxt)
+                    views.setTextColor(LUNAR_IDS[i], lunarColor)
+                    views.setTextViewTextSize(LUNAR_IDS[i], TypedValue.COMPLEX_UNIT_SP, (9f * gridComp).coerceIn(8.5f, 11f))
+
+                    // Multi-day span aware task matching
+                    val dayItems = allTasks.filter { StarHelmWidgetStore.taskMatchesDate(it, cellYmd) }
+                    if (dayItems.isNotEmpty()) {
                         val top = dayItems[0]
+                        val isSpan = top.spanLabel.isNotBlank()
                         val tagBg = when {
                             top.priority >= 5 -> R.drawable.widget_tag_p5
                             top.priority >= 3 -> R.drawable.widget_tag_p3
+                            isSpan -> R.drawable.widget_tag_span
                             else -> R.drawable.widget_tag_p1
                         }
                         val tagColor = when {
                             top.priority >= 5 -> Color.parseColor("#FFD4D1")
                             top.priority >= 3 -> Color.parseColor("#FFF0BF")
+                            isSpan -> Color.parseColor("#E0E7FF")
                             else -> Color.parseColor("#CFE2FF")
                         }
-                        val tagTxt = if (dayItems.size > 1) "\${dayItems.size}项" else top.title.take(3)
+                        val tagTxt = when {
+                            dayItems.size > 1 -> "\${dayItems.size}项"
+                            isSpan -> "↔\${top.title.take(2)}"
+                            else -> top.title.take(3)
+                        }
                         views.setViewVisibility(TAG_IDS[i], View.VISIBLE)
                         views.setInt(TAG_IDS[i], "setBackgroundResource", tagBg)
                         views.setTextColor(TAG_IDS[i], tagColor)
-                        views.setTextViewTextSize(TAG_IDS[i], TypedValue.COMPLEX_UNIT_SP, ((cfg.calMetaSp() - 1f) * gridComp).coerceAtLeast(11f))
+                        views.setTextViewTextSize(TAG_IDS[i], TypedValue.COMPLEX_UNIT_SP, ((cfg.calMetaSp() - 2f) * gridComp).coerceAtLeast(9.5f))
                         views.setTextViewText(TAG_IDS[i], tagTxt)
                     } else {
                         views.setViewVisibility(TAG_IDS[i], View.INVISIBLE)
                         views.setTextViewText(TAG_IDS[i], "")
                     }
 
-                    val selectIntent = Intent(context, StarHelmCalendarWidgetProvider::class.java).apply {
-                        action = ACTION_CAL_SELECT_DAY
-                        putExtra(EXTRA_YMD, cellYmd)
+                    // BAL-safe 2nd tap on already-selected day immediately opens QuickAdd for that date!
+                    if (isSelected) {
+                        views.setOnClickPendingIntent(
+                            CELL_IDS[i],
+                            PendingIntent.getActivity(
+                                context,
+                                300 + i,
+                                StarHelmWidgetProvider.quickAddIntent(context, cellYmd),
+                                StarHelmWidgetProvider.immutableFlags()
+                            )
+                        )
+                    } else {
+                        val selectIntent = Intent(context, StarHelmCalendarWidgetProvider::class.java).apply {
+                            action = ACTION_CAL_SELECT_DAY
+                            putExtra(EXTRA_YMD, cellYmd)
+                        }
+                        views.setOnClickPendingIntent(
+                            CELL_IDS[i],
+                            PendingIntent.getBroadcast(context, 300 + i, selectIntent, StarHelmWidgetProvider.immutableFlags())
+                        )
                     }
-                    views.setOnClickPendingIntent(
-                        CELL_IDS[i],
-                        PendingIntent.getBroadcast(context, 300 + i, selectIntent, StarHelmWidgetProvider.immutableFlags())
-                    )
 
                     cursor.add(Calendar.DAY_OF_MONTH, 1)
                 }
 
-                // Bottom selected-day agenda header & live list
-                val selItems = byDate[selectedYmd] ?: emptyList()
+                // Week-collapse visibility: show only selected week row when collapsed!
+                for (r in 0..5) {
+                    val rowVis = when {
+                        r == 5 && !needSixRows -> View.GONE
+                        weekCollapsed -> if (r == selectedRowIdx) View.VISIBLE else View.GONE
+                        else -> View.VISIBLE
+                    }
+                    views.setViewVisibility(ROW_IDS[r], rowVis)
+                }
+
+                // Bottom selected-day agenda header & live list (multi-day span aware)
+                val selItems = StarHelmWidgetStore.loadItemsForDate(context, selectedYmd)
                 val selLabel = buildSelectedDayHeader(selectedYmd, todayYmd, selItems.size)
                 views.setTextViewText(R.id.cal_agenda_title, selLabel)
 
@@ -2851,8 +4004,15 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
             val d = parts[2].toIntOrNull() ?: return "$ymd ($count)"
             val cal = Calendar.getInstance().apply { set(y, m - 1, d) }
             val wk = WEEKDAYS_CN[cal.get(Calendar.DAY_OF_WEEK) - 1]
+            val lInfo = StarHelmLunar.getDayInfo(y, m, d)
             val rel = if (ymd == todayYmd) " · 今天" else ""
-            return "\${m}月\${d}日 \${wk}\${rel} (\${count})"
+            val lunarPart = if (lInfo.lunarFull.isNotBlank()) " · \${lInfo.lunarFull}" else ""
+            val statPart = when (lInfo.statutory) {
+                "rest" -> " [休]"
+                "work" -> " [班]"
+                else -> ""
+            }
+            return "\${m}月\${d}日 \${wk}\${rel}\${lunarPart}\${statPart} (\${count})"
         }
     }
 
@@ -2887,11 +4047,23 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 StarHelmWidgetStore.resetCalendarToToday(context)
                 updateAllWidgets(context)
             }
+            ACTION_CAL_TOGGLE_WEEK -> {
+                StarHelmWidgetStore.toggleCalendarWeekCollapsed(context)
+                updateAllWidgets(context)
+            }
             ACTION_CAL_SELECT_DAY -> {
                 val ymd = intent.getStringExtra(EXTRA_YMD)
                 if (!ymd.isNullOrBlank()) {
+                    val (_, _, prevSel) = StarHelmWidgetStore.getCalendarState(context)
+                    val isDouble = StarHelmWidgetStore.recordCalendarTapAndCheckDouble(context, ymd)
                     StarHelmWidgetStore.selectCalendarDay(context, ymd)
                     updateAllWidgets(context)
+                    if (ymd == prevSel || isDouble) {
+                        try {
+                            context.startActivity(StarHelmWidgetProvider.quickAddIntent(context, ymd))
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
             }
         }
@@ -2942,14 +4114,26 @@ class StarHelmCompactWidgetProvider : AppWidgetProvider() {
                 StarHelmWidgetStore.applyBackground(views, cfg, false)
 
                 val now = Calendar.getInstance()
+                val year = now.get(Calendar.YEAR)
                 val month = now.get(Calendar.MONTH) + 1
                 val day = now.get(Calendar.DAY_OF_MONTH)
                 val wk = WEEKDAYS_CN[now.get(Calendar.DAY_OF_WEEK) - 1]
+                val lInfo = StarHelmLunar.getDayInfo(year, month, day)
 
                 val todayItems = StarHelmWidgetStore.loadFilteredItems(context, "today", "all", 50)
                 val overdueCount = todayItems.count { it.overdue }
 
                 views.setTextViewText(R.id.compact_month_wk, "\${month}月 · \${wk}")
+                val lunarBadge = buildString {
+                    if (lInfo.lunarFull.isNotBlank()) append("农历").append(lInfo.lunarFull)
+                    else if (lInfo.subLabel.isNotBlank()) append(lInfo.subLabel)
+                    if (lInfo.statutory == "rest") append(" · 休")
+                    else if (lInfo.statutory == "work") append(" · 班")
+                    else if (lInfo.isFestivalOrTerm && lInfo.subLabel.isNotBlank()) append(" · ").append(lInfo.subLabel)
+                }
+                views.setTextViewText(R.id.compact_lunar_tv, lunarBadge)
+                views.setViewVisibility(R.id.compact_lunar_tv, if (lunarBadge.isNotBlank()) View.VISIBLE else View.GONE)
+                views.setTextColor(R.id.compact_lunar_tv, cfg.mutedTextColor())
                 views.setTextViewText(R.id.compact_day_num, day.toString())
                 views.setTextColor(R.id.compact_day_num, cfg.primaryTextColor())
                 views.setTextViewText(R.id.compact_today_cnt, "今日 \${todayItems.size} 项")
@@ -2960,7 +4144,16 @@ class StarHelmCompactWidgetProvider : AppWidgetProvider() {
                 views.setImageViewResource(R.id.compact_btn_add, cfg.iconAdd())
                 if (overdueCount > 0) {
                     views.setViewVisibility(R.id.compact_overdue_pill, View.VISIBLE)
-                    views.setTextViewText(R.id.compact_overdue_pill, "\${overdueCount} 项逾期")
+                    views.setTextViewText(R.id.compact_overdue_pill, "\${overdueCount} 项逾期·顺延")
+                    val postponePi = PendingIntent.getBroadcast(
+                        context,
+                        409,
+                        Intent(context, StarHelmWidgetProvider::class.java).apply {
+                            action = StarHelmWidgetProvider.ACTION_POSTPONE_OVERDUE
+                        },
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                    views.setOnClickPendingIntent(R.id.compact_overdue_pill, postponePi)
                 } else {
                     views.setViewVisibility(R.id.compact_overdue_pill, View.GONE)
                 }
@@ -3002,7 +4195,7 @@ class StarHelmCompactWidgetProvider : AppWidgetProvider() {
                         if (item != null) {
                             views.setViewVisibility(ROW_IDS[i], View.VISIBLE)
                             views.setImageViewResource(CB_IDS[i], StarHelmWidgetStore.checkboxResForPriority(item.priority))
-                            views.setTextViewText(TITLE_IDS[i], item.title)
+                            views.setTextViewText(TITLE_IDS[i], if (item.pinned) "★ \${item.title}" else item.title)
                             views.setTextColor(TITLE_IDS[i], cfg.primaryTextColor())
                             views.setTextViewTextSize(TITLE_IDS[i], TypedValue.COMPLEX_UNIT_SP, (cfg.titleSp() - 1f) * comp)
 
@@ -3172,36 +4365,47 @@ class StarHelmWidgetService : RemoteViewsService() {
 
 private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
     @Volatile
-    private var items: List<WidgetTaskItem> = emptyList()
+    private var rows: List<WidgetListRow> = emptyList()
 
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
-        items = StarHelmWidgetStore.loadFilteredItems(
+        val curView = StarHelmWidgetStore.getCurrentView(context)
+        val items = StarHelmWidgetStore.loadFilteredItems(
             context,
-            StarHelmWidgetStore.getCurrentView(context),
+            curView,
             StarHelmWidgetStore.getStatusFilter(context),
             50
         )
+        rows = StarHelmWidgetStore.buildDisplayRows(items, curView)
     }
 
     override fun onDestroy() {
-        items = emptyList()
+        rows = emptyList()
     }
 
-    override fun getCount(): Int = items.size
+    override fun getCount(): Int = rows.size
 
     override fun getViewAt(position: Int): RemoteViews {
-        val snap = items
+        val snap = rows
         if (position < 0 || position >= snap.size) {
             return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         }
-        return StarHelmWidgetStore.buildItemRemoteViews(context, snap[position], StarHelmWidgetStore.getCurrentView(context))
+        val row = snap[position]
+        return if (row.isSection) {
+            StarHelmWidgetStore.buildSectionRemoteViews(context, row.sectionTitle, row.isOverdueSection)
+        } else {
+            val task = row.task ?: return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
+            StarHelmWidgetStore.buildItemRemoteViews(context, task, StarHelmWidgetStore.getCurrentView(context))
+        }
     }
 
     override fun getLoadingView(): RemoteViews? = null
-    override fun getViewTypeCount(): Int = 1
-    override fun getItemId(position: Int): Long = items.getOrNull(position)?.id?.hashCode()?.toLong() ?: position.toLong()
+    override fun getViewTypeCount(): Int = 2
+    override fun getItemId(position: Int): Long {
+        val r = rows.getOrNull(position) ?: return position.toLong()
+        return if (r.isSection) ("sec_" + r.sectionTitle).hashCode().toLong() else (r.task?.id?.hashCode()?.toLong() ?: position.toLong())
+    }
     override fun hasStableIds(): Boolean = true
 }
 
@@ -3266,6 +4470,17 @@ class StarHelmWidgetBridgeModule(private val reactCtx: ReactApplicationContext) 
         } catch (e: Exception) {
             Log.e("StarHelmWidget", "Bridge updateTasks failed", e)
             promise.reject("WIDGET_UPDATE_ERR", e)
+        }
+    }
+
+    @ReactMethod
+    fun updateStations(stationsJson: String, promise: Promise) {
+        try {
+            StarHelmWidgetStore.saveStationsJson(reactCtx, stationsJson)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e("StarHelmWidget", "Bridge updateStations failed", e)
+            promise.reject("WIDGET_STATIONS_ERR", e)
         }
     }
 
@@ -3377,6 +4592,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(drawableDir, 'widget_tag_p5.xml'), WIDGET_TAG_P5_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_tag_p3.xml'), WIDGET_TAG_P3_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_tag_p1.xml'), WIDGET_TAG_P1_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_tag_span.xml'), WIDGET_TAG_SPAN_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_accent_circle.xml'), WIDGET_ACCENT_CIRCLE_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_overdue_badge.xml'), WIDGET_OVERDUE_BADGE_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_chevron.xml'), ICON_CHEVRON_XML, 'utf8');
@@ -3392,6 +4608,8 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_more.xml'), ICON_MORE_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_settings.xml'), ICON_SETTINGS_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_settings_light.xml'), ICON_SETTINGS_LIGHT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_search.xml'), ICON_SEARCH_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_search_light.xml'), ICON_SEARCH_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p5.xml'), makeCheckboxDrawable('#E5534B'), 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p3.xml'), makeCheckboxDrawable('#F0B43C'), 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p1.xml'), makeCheckboxDrawable('#4C8DFF'), 'utf8');
@@ -3407,6 +4625,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(layoutDir, 'widget_starhelm.xml'), WIDGET_LAYOUT_XML, 'utf8');
   fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_preview.xml'), WIDGET_LIST_PREVIEW_XML, 'utf8');
   fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_item.xml'), WIDGET_ITEM_XML, 'utf8');
+  fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_section.xml'), WIDGET_SECTION_XML, 'utf8');
   fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_calendar.xml'), WIDGET_CALENDAR_LAYOUT_XML, 'utf8');
   fs.writeFileSync(path.join(layoutDir, 'widget_calendar_preview.xml'), WIDGET_CALENDAR_PREVIEW_XML, 'utf8');
   fs.writeFileSync(path.join(layoutDir, 'widget_starhelm_compact.xml'), WIDGET_COMPACT_LAYOUT_XML, 'utf8');
@@ -3415,6 +4634,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(layoutDir, 'widget_quickadd_preview.xml'), WIDGET_QUICKADD_PREVIEW_XML, 'utf8');
 
   // Kotlin Sources
+  fs.writeFileSync(path.join(ktDir, 'StarHelmLunar.kt'), WIDGET_LUNAR_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetStore.kt'), WIDGET_STORE_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetActionActivity.kt'), WIDGET_ACTION_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetConfigActivity.kt'), WIDGET_CONFIG_ACTIVITY_KT, 'utf8');
@@ -3424,6 +4644,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetImageViewerActivity.kt'), WIDGET_IMAGE_VIEWER_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetTaskDetailActivity.kt'), WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetViewPickerActivity.kt'), WIDGET_VIEW_PICKER_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetSearchActivity.kt'), WIDGET_SEARCH_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetProvider.kt'), WIDGET_PROVIDER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmCalendarWidgetProvider.kt'), WIDGET_CALENDAR_PROVIDER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmCompactWidgetProvider.kt'), WIDGET_COMPACT_PROVIDER_KT, 'utf8');
@@ -3658,6 +4879,16 @@ function withStarHelmWidget(config) {
         'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
         'android:excludeFromRecents': 'true',
         'android:taskAffinity': '',
+      },
+    });
+    ensureActivity('.widget.StarHelmWidgetSearchActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetSearchActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:excludeFromRecents': 'true',
+        'android:taskAffinity': '',
+        'android:windowSoftInputMode': 'adjustResize|stateVisible',
       },
     });
 

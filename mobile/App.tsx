@@ -1353,7 +1353,7 @@ export default function App() {
           ]).then(([res, outboxRes]) => {
             setPendingOutboxCount(outboxRes.remaining);
             if (
-              (res.syncedCompletions > 0 || res.syncedCreates > 0 || outboxRes.drained > 0) &&
+              (res.syncedCompletions > 0 || res.syncedCreates > 0 || res.syncedActions > 0 || outboxRes.drained > 0) &&
               activeHost &&
               clientRef.current
             ) {
@@ -1393,7 +1393,7 @@ export default function App() {
   // Keep Android home screen widget and local due-date reminders continuously synchronized
   useEffect(() => {
     if (!tasksHydratedRef.current && tasks.length === 0) return;
-    void syncTasksToHomeWidget(tasks);
+    void syncTasksToHomeWidget(tasks, bootstrap?.stations);
     void syncLocalDueReminders(tasks, activeHostId);
     // Resolve cold-start starhelm://task/<id> once tasks hydrate from cache or host
     const pendingId = pendingDeepLinkTaskIdRef.current;
@@ -1404,7 +1404,7 @@ export default function App() {
         void openTaskDetailRef.current(hit);
       }
     }
-  }, [tasks, activeHostId]);
+  }, [tasks, activeHostId, bootstrap?.stations]);
 
   // Drain offline widget completions & offline quick-adds whenever desktop host connects
   useEffect(() => {
@@ -1430,6 +1430,7 @@ export default function App() {
       if (
         res.syncedCompletions > 0 ||
         res.syncedCreates > 0 ||
+        res.syncedActions > 0 ||
         outboxRes.drained > 0 ||
         prevState !== 'connected'
       ) {

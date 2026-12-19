@@ -1,5 +1,5 @@
 import type { ConnectClient } from '../transport/client';
-import type { MobileTaskSummary } from '../types';
+import type { MobileTaskDetail, MobileTaskSummary, MobileWidgetAttachment, TaskStatus } from '../types';
 
 function getAsyncStorage(): { getItem(k: string): Promise<string | null>; setItem(k: string, v: string): Promise<void> } | null {
   try {
@@ -13,10 +13,17 @@ function getAsyncStorage(): { getItem(k: string): Promise<string | null>; setIte
 
 const KEY_OFFLINE_CREATES = 'starhelm_offline_task_creates_v1';
 
-interface StarHelmWidgetBridgeAPI {
+export interface WidgetStationOption {
+  id: string;
+  name: string;
+  ready?: boolean;
+}
+
+export interface StarHelmWidgetBridgeAPI {
   updateTasks(tasksJson: string): Promise<boolean>;
+  updateStations?(stationsJson: string): Promise<boolean>;
   getPendingActions(): Promise<string>;
-  removePendingActions?(taskIdsJson: string): Promise<boolean>;
+  removePendingActions?(keysJson: string): Promise<boolean>;
   clearPendingActions(): Promise<boolean>;
   getPendingCreates?(): Promise<string>;
   removePendingCreates?(idsJson: string): Promise<boolean>;
@@ -26,16 +33,80 @@ export interface OfflineTaskDraft {
   id: string;
   title: string;
   description: string;
+  startAt?: string;
   due?: string;
   priority: number;
   dispatchAfter?: boolean;
+  stationId?: string;
   createdAt: number;
 }
 
-interface PendingWidgetAction {
+export type WidgetActionType =
+  | 'complete'
+  | 'reopen'
+  | 'postpone_overdue'
+  | 'edit_task'
+  | 'toggle_pin'
+  | 'shelve'
+  | 'dispatch';
+
+export interface PendingWidgetActionPayload {
+  title?: string;
+  description?: string;
+  startAt?: string;
+  due?: string;
+  priority?: number;
+  reason?: string;
+}
+
+export interface PendingWidgetAction {
+  id?: string;
   taskId: string;
-  action: 'complete';
+  action: WidgetActionType;
   at: number;
+  stationId?: string;
+  payload?: PendingWidgetActionPayload;
+}
+
+export interface WidgetTaskItem {
+  id: string;
+  title: string;
+  description: string;
+  attachments: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    mimeType: string;
+    target: string;
+    previewUrl: string;
+    sizeBytes: number;
+  }>;
+  latestSummary: string;
+  source: string;
+  sourceLabel: string;
+  sourceStatus: string;
+  sourceAssignee: string;
+  tags: string[];
+  repoName: string;
+  stationId: string;
+  model: string;
+  checkpointTitle: string;
+  splitCount: number;
+  releaseStage: string;
+  updatedLabel: string;
+  status: TaskStatus;
+  priority: number;
+  pinned?: boolean;
+  startAt?: string;
+  startYmd?: string;
+  spanLabel?: string;
+  dueAt: string;
+  dueYmd: string;
+  dueLabel: string;
+  overdue: boolean;
+  isToday: boolean;
+  isTomorrow: boolean;
+  inNext7Days: boolean;
 }
 
 export interface ParsedDueMeta {
@@ -206,8 +277,102 @@ function getNativeBridge(): StarHelmWidgetBridgeAPI | null {
   }
 }
 
-export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date()) {
-  const projected = tasks
+export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date()): WidgetTaskItem[] {
+  const todayYmd = formatLocalYMD(now);
+  const tomDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12, 0, 0, 0);
+  const tomYmd = formatLocalYMD(tomDate);
+  const wkEndDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 6, 12, 0, 0, 0);
+  const wkEndYmd = formatLocalYMD(wkEndDate);
+
+  const stripDtAnchor = (raw?: string) =>
+    String(raw || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/^[ \t]*dingtalk:[A-Za-z0-9+/=_-]+(?::[A-Za-z0-9+/=_-]+)+[ \t]*$/gm, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+  const toProjected = (t: MobileTaskSummary) => {
+    const startMeta = parseDueMeta(t.startAt, now);
+    const dueMeta = parseDueMeta(t.dueAt, now);
+    const startYmd = startMeta ? startMeta.ymd : '';
+    const dueYmd = dueMeta ? dueMeta.ymd : '';
+    const hasSpan = Boolean(startYmd && dueYmd && startYmd < dueYmd);
+    const spanLabel = hasSpan ? `${startYmd.slice(5)}~${dueYmd.slice(5)}` : '';
+
+    const spansDay = (dayYmd: string) => {
+      if (startYmd && dueYmd && startYmd <= dueYmd) {
+        return startYmd <= dayYmd && dayYmd <= dueYmd;
+      }
+      if (dueYmd) return dueYmd === dayYmd;
+      if (startYmd) return startYmd === dayYmd;
+      return false;
+    };
+
+    const isToday = Boolean(dueMeta?.isToday || spansDay(todayYmd));
+    const isTomorrow = Boolean(dueMeta?.isTomorrow || spansDay(tomYmd));
+    const inNext7Days = Boolean(
+      dueMeta?.inNext7Days ||
+        (startYmd && dueYmd && startYmd <= wkEndYmd && dueYmd >= todayYmd) ||
+        (!dueYmd && startYmd && startYmd >= todayYmd && startYmd <= wkEndYmd),
+    );
+
+    let updatedLabel = '';
+    let updatedMs = 0;
+    if (t.updatedAt) {
+      const ud = new Date(t.updatedAt);
+      if (!Number.isNaN(ud.getTime())) {
+        updatedMs = ud.getTime();
+        updatedLabel = `${pad2(ud.getMonth() + 1)}-${pad2(ud.getDate())} ${pad2(ud.getHours())}:${pad2(ud.getMinutes())}`;
+      }
+    }
+    const cleanSrcLbl = String(t.sourceLabel || '').replace(/钉钉→滴答/g, '钉钉');
+    return {
+      id: t.id,
+      title: t.title,
+      description: stripDtAnchor(t.description).slice(0, 1500),
+      attachments: Array.isArray(t.attachments)
+        ? t.attachments.slice(0, 8).map((a: MobileWidgetAttachment) => ({
+            id: String(a.id || ''),
+            name: String(a.name || ''),
+            kind: String(a.kind || 'file'),
+            mimeType: String(a.mimeType || ''),
+            target: String(a.target || ''),
+            previewUrl: String(a.previewUrl || '').slice(0, 180000),
+            sizeBytes: Number(a.sizeBytes || 0),
+          }))
+        : [],
+      latestSummary: stripDtAnchor(t.latestSummary).slice(0, 500),
+      source: String(t.source || ''),
+      sourceLabel: cleanSrcLbl,
+      sourceStatus: String(t.sourceStatus || ''),
+      sourceAssignee: String(t.sourceAssignee || ''),
+      tags: Array.isArray(t.tags) ? t.tags.filter(Boolean).slice(0, 8) : [],
+      repoName: String(t.repoName || ''),
+      stationId: String(t.stationId || ''),
+      model: String(t.model || ''),
+      checkpointTitle: String(t.checkpointTitle || ''),
+      splitCount: Number(t.splitCount || 0),
+      releaseStage: String(t.releaseStage || ''),
+      updatedLabel,
+      status: t.status,
+      priority: Number(t.priority || 0),
+      pinned: Boolean(t.pinned),
+      startAt: t.startAt || '',
+      startYmd,
+      spanLabel,
+      dueAt: t.dueAt || '',
+      dueYmd,
+      dueLabel: dueMeta ? dueMeta.label : startMeta ? startMeta.label : '',
+      overdue: Boolean(dueMeta?.overdue),
+      isToday,
+      isTomorrow,
+      inNext7Days,
+      _dueMs: dueMeta ? dueMeta.date.getTime() : startMeta ? startMeta.date.getTime() : Number.MAX_SAFE_INTEGER,
+      _updatedMs: updatedMs,
+    };
+  };
+
+  const active = tasks
     .filter(
       t =>
         t.status !== 'done' &&
@@ -215,74 +380,30 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
         t.status !== 'shelved' &&
         String(t.status) !== 'archived',
     )
-    .map(t => {
-      const dueMeta = parseDueMeta(t.dueAt, now);
-      let updatedLabel = '';
-      if (t.updatedAt) {
-        const ud = new Date(t.updatedAt);
-        if (!Number.isNaN(ud.getTime())) {
-          updatedLabel = `${pad2(ud.getMonth() + 1)}-${pad2(ud.getDate())} ${pad2(ud.getHours())}:${pad2(ud.getMinutes())}`;
-        }
-      }
-      const stripDtAnchor = (raw?: string) =>
-        String(raw || '')
-          .replace(/\r\n/g, '\n')
-          .replace(/^[ \t]*dingtalk:[A-Za-z0-9+/=_-]+(?::[A-Za-z0-9+/=_-]+)+[ \t]*$/gm, '')
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
-      const cleanSrcLbl = String(t.sourceLabel || '').replace(/钉钉→滴答/g, '钉钉');
-      return {
-        id: t.id,
-        title: t.title,
-        description: stripDtAnchor(t.description).slice(0, 1500),
-        attachments: Array.isArray(t.attachments)
-          ? t.attachments.slice(0, 8).map(a => ({
-              id: String(a.id || ''),
-              name: String(a.name || ''),
-              kind: String(a.kind || 'file'),
-              mimeType: String(a.mimeType || ''),
-              target: String(a.target || ''),
-              previewUrl: String(a.previewUrl || '').slice(0, 180000),
-              sizeBytes: Number(a.sizeBytes || 0),
-            }))
-          : [],
-        latestSummary: stripDtAnchor(t.latestSummary).slice(0, 500),
-        source: String(t.source || ''),
-        sourceLabel: cleanSrcLbl,
-        sourceStatus: String(t.sourceStatus || ''),
-        sourceAssignee: String(t.sourceAssignee || ''),
-        tags: Array.isArray(t.tags) ? t.tags.filter(Boolean).slice(0, 8) : [],
-        repoName: String(t.repoName || ''),
-        stationId: String(t.stationId || ''),
-        model: String(t.model || ''),
-        checkpointTitle: String(t.checkpointTitle || ''),
-        splitCount: Number(t.splitCount || 0),
-        releaseStage: String(t.releaseStage || ''),
-        updatedLabel,
-        status: t.status,
-        priority: Number(t.priority || 0),
-        dueAt: t.dueAt || '',
-        dueYmd: dueMeta ? dueMeta.ymd : '',
-        dueLabel: dueMeta ? dueMeta.label : '',
-        overdue: Boolean(dueMeta?.overdue),
-        isToday: Boolean(dueMeta?.isToday),
-        isTomorrow: Boolean(dueMeta?.isTomorrow),
-        inNext7Days: Boolean(dueMeta?.inNext7Days),
-        _dueMs: dueMeta ? dueMeta.date.getTime() : Number.MAX_SAFE_INTEGER,
-      };
-    });
+    .map(toProjected);
 
-  // Sort BEFORE slicing so urgent/overdue tasks are never truncated when >60 active tasks exist.
-  projected.sort((a, b) => {
+  // Sort BEFORE slicing: pinned desc -> overdue desc -> priority desc -> _dueMs asc (matching Desktop Sticky Widget).
+  active.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     if (a.overdue !== b.overdue) return a.overdue ? -1 : 1;
     if (b.priority !== a.priority) return b.priority - a.priority;
     return a._dueMs - b._dueMs;
   });
 
-  return projected.slice(0, 120).map(({ _dueMs: _, ...rest }) => rest);
+  // Also include up to 15 recent shelved tasks so users can filter 「已搁置」 without polluting active counts.
+  const shelved = tasks
+    .filter(t => t.status === 'shelved')
+    .map(toProjected)
+    .sort((a, b) => b._updatedMs - a._updatedMs)
+    .slice(0, 15);
+
+  return [...active.slice(0, 120), ...shelved].map(({ _dueMs: _, _updatedMs: __, ...rest }) => rest);
 }
 
-export async function syncTasksToHomeWidget(tasks: MobileTaskSummary[]): Promise<void> {
+export async function syncTasksToHomeWidget(
+  tasks: MobileTaskSummary[],
+  stations?: WidgetStationOption[],
+): Promise<void> {
   const bridge = getNativeBridge();
   if (!bridge) return;
   try {
@@ -299,6 +420,7 @@ export async function syncTasksToHomeWidget(tasks: MobileTaskSummary[]): Promise
         status: 'inbox',
         source: 'local',
         sourceLabel: '离线暂存',
+        startAt: d.startAt || undefined,
         dueAt: d.due || undefined,
         priority: d.priority || 0,
         updatedAt: new Date(d.createdAt || Date.now()).toISOString(),
@@ -307,6 +429,12 @@ export async function syncTasksToHomeWidget(tasks: MobileTaskSummary[]): Promise
     }
     const payload = projectWidgetItems(merged);
     await bridge.updateTasks(JSON.stringify(payload));
+    if (Array.isArray(stations) && typeof bridge.updateStations === 'function') {
+      const compactStations = stations
+        .filter(s => s && s.id)
+        .map(s => ({ id: String(s.id), name: String(s.name || s.id), ready: Boolean(s.ready) }));
+      await bridge.updateStations(JSON.stringify(compactStations));
+    }
   } catch (e) {
     console.warn('[StarHelmWidget] syncTasksToHomeWidget failed:', e);
   }
@@ -338,13 +466,14 @@ export async function enqueueOfflineTask(draft: Omit<OfflineTaskDraft, 'id' | 'c
 }
 
 // Single-flight + dirty-rerun lock prevents concurrent double-drains from creating duplicate desktop tasks.
-let drainInFlight: Promise<{ syncedCompletions: number; syncedCreates: number }> | null = null;
+let drainInFlight: Promise<{ syncedCompletions: number; syncedCreates: number; syncedActions: number }> | null = null;
 let drainDirty = false;
 
 export async function drainWidgetAndOfflineQueues(
-  client: ConnectClient,
+  client: Pick<ConnectClient, 'call'>,
   defaultStationId?: string,
-): Promise<{ syncedCompletions: number; syncedCreates: number }> {
+  bridgeOverride?: StarHelmWidgetBridgeAPI | null,
+): Promise<{ syncedCompletions: number; syncedCreates: number; syncedActions: number }> {
   if (drainInFlight) {
     drainDirty = true;
     return drainInFlight;
@@ -353,47 +482,156 @@ export async function drainWidgetAndOfflineQueues(
   const run = (async () => {
     let totalCompletions = 0;
     let totalCreates = 0;
+    let totalActions = 0;
 
     do {
       drainDirty = false;
       const cancelledOfflineIds = new Set<string>();
 
-      // 1. Drain offline checkbox completions recorded by the Android home screen widget
-      const bridge = getNativeBridge();
+      // 1. Drain offline widget actions recorded by the Android home screen widgets & floating popups
+      const bridge = bridgeOverride !== undefined ? bridgeOverride : getNativeBridge();
       if (bridge) {
         try {
           const raw = await bridge.getPendingActions();
           const parsed = JSON.parse(raw || '[]');
           const actions: PendingWidgetAction[] = Array.isArray(parsed) ? parsed : [];
           if (actions.length > 0) {
-            const doneIds: string[] = [];
+            const doneKeys: string[] = [];
             for (const act of actions) {
-              if (!act?.taskId) continue;
-              // If user completed a local offline_* or widget_* draft before it was synced, simply cancel that draft locally!
-              if (act.taskId.startsWith('offline_') || act.taskId.startsWith('widget_')) {
-                cancelledOfflineIds.add(act.taskId);
-                doneIds.push(act.taskId);
+              if (!act?.action) continue;
+              const actionKey = act.id || act.taskId;
+              const isLocalDraft =
+                Boolean(act.taskId) && (act.taskId.startsWith('offline_') || act.taskId.startsWith('widget_'));
+
+              if (act.action === 'postpone_overdue') {
+                try {
+                  await client.call('mobile.postponeOverdue', {}, { idempotent: true, timeoutMs: 12000 });
+                  if (actionKey) doneKeys.push(actionKey);
+                  totalActions++;
+                } catch {
+                  // Retry next sync
+                }
                 continue;
               }
+
+              if (!act.taskId) continue;
+
+              // If user acted on a local offline_* or widget_* draft before it was synced:
+              if (isLocalDraft) {
+                if (act.action === 'complete' || act.action === 'shelve') {
+                  cancelledOfflineIds.add(act.taskId);
+                } else if (act.action === 'reopen') {
+                  cancelledOfflineIds.delete(act.taskId);
+                }
+                if (actionKey) doneKeys.push(actionKey);
+                continue;
+              }
+
               try {
-                await client.call(
-                  'mobile.closeTask',
-                  { taskId: act.taskId, syncRemote: true },
-                  { idempotent: true, timeoutMs: 10000 },
-                );
-                doneIds.push(act.taskId);
-                totalCompletions++;
+                switch (act.action) {
+                  case 'complete': {
+                    await client.call(
+                      'mobile.closeTask',
+                      { taskId: act.taskId, syncRemote: true },
+                      { idempotent: true, timeoutMs: 10000 },
+                    );
+                    if (actionKey) doneKeys.push(actionKey);
+                    totalCompletions++;
+                    totalActions++;
+                    break;
+                  }
+                  case 'reopen': {
+                    await client.call(
+                      'mobile.reopenTask',
+                      { taskId: act.taskId },
+                      { idempotent: true, timeoutMs: 10000 },
+                    );
+                    if (actionKey) doneKeys.push(actionKey);
+                    totalActions++;
+                    break;
+                  }
+                  case 'toggle_pin': {
+                    await client.call(
+                      'mobile.togglePinTask',
+                      { taskId: act.taskId },
+                      { idempotent: true, timeoutMs: 10000 },
+                    );
+                    if (actionKey) doneKeys.push(actionKey);
+                    totalActions++;
+                    break;
+                  }
+                  case 'shelve': {
+                    await client.call(
+                      'mobile.shelveTask',
+                      { taskId: act.taskId, reason: act.payload?.reason || '小组件搁置' },
+                      { idempotent: true, timeoutMs: 10000 },
+                    );
+                    if (actionKey) doneKeys.push(actionKey);
+                    totalActions++;
+                    break;
+                  }
+                  case 'dispatch': {
+                    const targetStation = act.stationId || defaultStationId;
+                    if (!targetStation) {
+                      // Wait until bootstrap provides a ready stationId
+                      break;
+                    }
+                    await client.call(
+                      'mobile.dispatchTask',
+                      { taskId: act.taskId, stationId: targetStation },
+                      { idempotent: true, timeoutMs: 12000 },
+                    );
+                    if (actionKey) doneKeys.push(actionKey);
+                    totalActions++;
+                    break;
+                  }
+                  case 'edit_task': {
+                    const detRes = await client.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+                      'mobile.getTaskDetail',
+                      { taskId: act.taskId },
+                      { timeoutMs: 10000 },
+                    );
+                    const full = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
+                    if (!full?.id) throw new Error('任务不存在');
+                    const p = act.payload || {};
+                    await client.call(
+                      'mobile.editTask',
+                      {
+                        taskId: full.id,
+                        title: p.title !== undefined ? p.title : full.title || '',
+                        description: p.description !== undefined ? p.description : full.description || '',
+                        extraNotes: full.extraNotes || '',
+                        startAt: p.startAt !== undefined ? p.startAt : full.startAt || '',
+                        due: p.due !== undefined ? p.due : full.due || '',
+                        priority: p.priority !== undefined ? p.priority : full.priority || 0,
+                        tags: full.tags || [],
+                        assignee: full.sourceAssignee || '',
+                        assigneeId: full.sourceAssigneeId || '',
+                        progress: full.progress || 0,
+                        lean: true,
+                      },
+                      { idempotent: true, timeoutMs: 15000 },
+                    );
+                    if (actionKey) doneKeys.push(actionKey);
+                    totalActions++;
+                    break;
+                  }
+                  default: {
+                    if (actionKey) doneKeys.push(actionKey);
+                    break;
+                  }
+                }
               } catch (e) {
                 const msg = e instanceof Error ? e.message : String(e);
                 if (/不存在|not found/i.test(msg)) {
-                  doneIds.push(act.taskId);
+                  if (actionKey) doneKeys.push(actionKey);
                 }
               }
             }
-            if (doneIds.length > 0) {
+            if (doneKeys.length > 0) {
               if (typeof bridge.removePendingActions === 'function') {
-                await bridge.removePendingActions(JSON.stringify(doneIds));
-              } else if (doneIds.length === actions.length) {
+                await bridge.removePendingActions(JSON.stringify(doneKeys));
+              } else if (doneKeys.length === actions.length) {
                 await bridge.clearPendingActions();
               }
             }
@@ -418,16 +656,28 @@ export async function drainWidgetAndOfflineQueues(
                 continue;
               }
               try {
-                await client.call<{ task?: { id: string }; id?: string }>(
+                const res = await client.call<{ task?: { id: string }; id?: string }>(
                   'mobile.createTask',
                   {
                     title: item.title,
                     description: item.description || '',
+                    startAt: item.startAt || '',
                     due: item.due || '',
                     priority: item.priority || 0,
                   },
                   { idempotent: true, timeoutMs: 12000 },
                 );
+                const tid = res?.task?.id || res?.id;
+                const dispatchSt = item.stationId || defaultStationId;
+                if (item.dispatchAfter && tid && dispatchSt) {
+                  await client
+                    .call(
+                      'mobile.dispatchTask',
+                      { taskId: tid, stationId: dispatchSt },
+                      { idempotent: true, timeoutMs: 12000 },
+                    )
+                    .catch(() => {});
+                }
                 doneCreateIds.push(item.id);
                 totalCreates++;
               } catch {
@@ -455,17 +705,19 @@ export async function drainWidgetAndOfflineQueues(
               {
                 title: item.title,
                 description: item.description,
+                startAt: item.startAt || '',
                 due: item.due || '',
                 priority: item.priority || 0,
               },
               { idempotent: true, timeoutMs: 12000 },
             );
             const tid = res?.task?.id || res?.id;
-            if (item.dispatchAfter && tid && defaultStationId) {
+            const dispatchSt = item.stationId || defaultStationId;
+            if (item.dispatchAfter && tid && dispatchSt) {
               await client
                 .call(
                   'mobile.dispatchTask',
-                  { taskId: tid, stationId: defaultStationId },
+                  { taskId: tid, stationId: dispatchSt },
                   { idempotent: true, timeoutMs: 12000 },
                 )
                 .catch(() => {});
@@ -486,7 +738,7 @@ export async function drainWidgetAndOfflineQueues(
       }
     } while (drainDirty);
 
-    return { syncedCompletions: totalCompletions, syncedCreates: totalCreates };
+    return { syncedCompletions: totalCompletions, syncedCreates: totalCreates, syncedActions: totalActions };
   })();
 
   drainInFlight = run;

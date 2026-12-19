@@ -1919,6 +1919,14 @@ func (s *Store) DeleteTask(ctx context.Context, taskID string, recordTombstone b
 
 	now := time.Now().UTC()
 	if recordTombstone {
+		taskSyncKey := ComputeTaskSyncKey(task)
+		var otherSameCanonical int
+		if strings.TrimSpace(taskSyncKey) != "" {
+			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE sync_key = ? AND id != ?`, taskSyncKey, taskID).Scan(&otherSameCanonical)
+		}
+		if otherSameCanonical == 0 && strings.TrimSpace(task.DingTalkAnchor) != "" {
+			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE id != ? AND json_extract(payload_json, '$.dingTalkAnchor') = ?`, taskID, strings.TrimSpace(task.DingTalkAnchor)).Scan(&otherSameCanonical)
+		}
 		if task.Source != domain.SourceLocal && strings.TrimSpace(task.ExternalID) != "" {
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO deleted_task_tombstones(source, external_id, deleted_at) VALUES(?, ?, ?)
@@ -1927,8 +1935,12 @@ ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 				return nil, nil, fmt.Errorf("store: record deleted tombstone %s: %w", taskID, err)
 			}
 		}
-		if err := s.recordTombstoneAndOpTx(ctx, tx, "task", ComputeTaskSyncKey(task), now); err != nil {
-			return nil, nil, fmt.Errorf("store: record sync tombstone %s: %w", taskID, err)
+		// Never emit a global sync tombstone when another surviving task row still owns the exact same sync_key
+		// or DingTalkAnchor (e.g. local duplicate cleanup), otherwise peers would delete their canonical surviving copy!
+		if otherSameCanonical == 0 {
+			if err := s.recordTombstoneAndOpTx(ctx, tx, "task", taskSyncKey, now); err != nil {
+				return nil, nil, fmt.Errorf("store: record sync tombstone %s: %w", taskID, err)
+			}
 		}
 	}
 
@@ -1957,6 +1969,21 @@ ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 		return nil, nil, fmt.Errorf("store: commit delete task %s: %w", taskID, err)
 	}
 	return &task, attPaths, nil
+}
+
+// RecordLocalExternalDeleteTombstone records a local-only external_id deletion marker (without emitting
+// a distributed sync_tombstones op) so dedup cleanup prevents re-importing a losing external ID without
+// deleting the surviving canonical task across peers that share the same DingTalk sync_key.
+func (s *Store) RecordLocalExternalDeleteTombstone(ctx context.Context, source domain.SourceKind, externalID string) error {
+	externalID = strings.TrimSpace(externalID)
+	if source == "" || source == domain.SourceLocal || externalID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO deleted_task_tombstones(source, external_id, deleted_at) VALUES(?, ?, ?)
+ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
+`, string(source), externalID, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 // IsExternalTaskDeleted reports whether an external (source, external_id) pair was explicitly deleted locally

@@ -560,6 +560,7 @@ const WIDGET_QUICKADD_ACTIVITY_KT = `package dev.starhelm.mobile.widget
 
 import android.app.Activity
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -568,21 +569,23 @@ import android.os.Bundle
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.util.Calendar
+import java.util.Locale
 
 /**
  * TickTick-aligned Translucent Floating Quick-Add Overlay right over the Android Home Screen!
- * NEVER jumps into StarHelm MainActivity — saves immediately into local widget store, refreshes
- * all 4 home screen widgets instantaneously, and queues background sync to Desktop StarHelm.
+ * Supports local natural-language parsing (!!/紧急/!高/明天 15:00), optional Start Date + Time picker,
+ * and 1-tap 「保存并派发」 directly to a ready AI station!
  */
 class StarHelmWidgetQuickAddActivity : Activity() {
 
@@ -590,11 +593,21 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         const val EXTRA_PRESET_DUE = "preset_due"
     }
 
+    private var selectedStartYmd: String = ""
     private var selectedDueYmd: String = ""
+    private var selectedDueTime: String = ""
     private var selectedPriority: Int = 0
+    private var userPickedDate: Boolean = false
+    private var userPickedPriority: Boolean = false
+    private var readyStations: List<WidgetStationItem> = emptyList()
+    private var selectedStationIdx: Int = 0
+
     private val dateBtns = LinkedHashMap<String, TextView>()
     private val prioBtns = LinkedHashMap<Int, TextView>()
     private lateinit var customDateBtn: TextView
+    private lateinit var startChipBtn: TextView
+    private lateinit var timeChipBtn: TextView
+    private var stationChipBtn: TextView? = null
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
@@ -611,6 +624,77 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         }
     }
 
+    private data class QuickParseOut(
+        val title: String,
+        val dueRaw: String,
+        val priority: Int,
+    )
+
+    private fun parseLocalQuickInput(rawTitle: String): QuickParseOut {
+        var title = rawTitle.trim()
+        var prio = selectedPriority
+        var dueYmd = selectedDueYmd
+        var dueTime = selectedDueTime
+
+        if (!userPickedPriority) {
+            when {
+                Regex("!!|！{2}|紧急").containsMatchIn(title) -> {
+                    prio = maxOf(prio, 5)
+                    title = title.replace(Regex("!!|！{2}"), "").trim()
+                }
+                Regex("!高|！高|高优").containsMatchIn(title) -> {
+                    prio = maxOf(prio, 4)
+                    title = title.replace(Regex("!高|！高"), "").trim()
+                }
+                Regex("^!+").containsMatchIn(title) -> {
+                    prio = maxOf(prio, 3)
+                    title = title.replaceFirst(Regex("^!+"), "").trim()
+                }
+            }
+        }
+
+        val now = Calendar.getInstance()
+        val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+        val tomCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 1) }
+        val tomYmd = StarHelmWidgetStore.formatYmd(tomCal.get(Calendar.YEAR), tomCal.get(Calendar.MONTH), tomCal.get(Calendar.DAY_OF_MONTH))
+        val afterCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 2) }
+        val afterYmd = StarHelmWidgetStore.formatYmd(afterCal.get(Calendar.YEAR), afterCal.get(Calendar.MONTH), afterCal.get(Calendar.DAY_OF_MONTH))
+
+        val tmMatch = Regex("(今天|今日|明天|明日|后天)?\\\\s*(\\\\d{1,2}):(\\\\d{2})").find(title)
+        if (tmMatch != null && dueTime.isBlank()) {
+            val hh = tmMatch.groupValues[2].toIntOrNull() ?: -1
+            val mm = tmMatch.groupValues[3].toIntOrNull() ?: -1
+            if (hh in 0..23 && mm in 0..59) {
+                dueTime = String.format(Locale.US, "%02d:%02d", hh, mm)
+                val relWord = tmMatch.groupValues[1]
+                if (!userPickedDate) {
+                    dueYmd = when {
+                        relWord == "后天" -> afterYmd
+                        relWord.contains("明") -> tomYmd
+                        relWord.contains("今") -> todayYmd
+                        dueYmd.isBlank() -> todayYmd
+                        else -> dueYmd
+                    }
+                }
+                title = title.replace(tmMatch.value, " ").replace(Regex("\\\\s+"), " ").trim()
+            }
+        } else if (!userPickedDate) {
+            when {
+                title.contains("后天") -> dueYmd = afterYmd
+                title.contains("明天") || title.contains("明日") -> dueYmd = tomYmd
+                title.contains("今天") || title.contains("今日") -> dueYmd = todayYmd
+            }
+        }
+
+        val dueRaw = when {
+            dueYmd.isNotBlank() && dueTime.isNotBlank() -> "\$dueYmd \$dueTime"
+            dueYmd.isNotBlank() -> dueYmd
+            dueTime.isNotBlank() -> "\$todayYmd \$dueTime"
+            else -> ""
+        }
+        return QuickParseOut(title.ifBlank { rawTitle.trim() }, dueRaw, prio)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setSoftInputMode(
@@ -621,7 +705,13 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         val now = Calendar.getInstance()
         val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
         val preset = intent?.getStringExtra(EXTRA_PRESET_DUE)?.trim().orEmpty()
-        selectedDueYmd = if (preset.matches(Regex("^\\\\d{4}-\\\\d{2}-\\\\d{2}$"))) preset else todayYmd
+        if (preset.matches(Regex("^\\\\d{4}-\\\\d{2}-\\\\d{2}$"))) {
+            selectedDueYmd = preset
+            userPickedDate = true
+        } else {
+            selectedDueYmd = todayYmd
+        }
+        readyStations = StarHelmWidgetStore.loadStations(this).filter { it.ready }
 
         val scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#88000000"))
@@ -638,7 +728,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg(Color.parseColor("#F51C2029"), 22, Color.parseColor("#24FFFFFF"), 1)
-            setPadding(dp(18), dp(16), dp(18), dp(18))
+            setPadding(dp(18), dp(15), dp(18), dp(16))
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -647,7 +737,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
             ).apply {
                 leftMargin = dp(10)
                 rightMargin = dp(10)
-                bottomMargin = dp(14)
+                bottomMargin = dp(12)
             }
         }
 
@@ -655,7 +745,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         val headTitle = TextView(this).apply {
             text = "快速添加待办"
@@ -675,46 +765,54 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         head.addView(closeTv)
         card.addView(head)
 
-        // Title EditText (Multi-line, generous height!)
+        // Title EditText
         val titleInput = EditText(this).apply {
             hint = "准备做什么？（支持换行输入多行内容）"
             setHintTextColor(Color.parseColor("#7D8698"))
             setTextColor(Color.parseColor("#F5F7FA"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             background = roundBg(Color.parseColor("#121620"), 12, Color.parseColor("#26FFFFFF"), 1)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
             isSingleLine = false
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             minLines = 2
             maxLines = 4
-            minHeight = dp(76)
+            minHeight = dp(68)
             gravity = Gravity.TOP or Gravity.START
             isVerticalScrollBarEnabled = true
         }
         card.addView(titleInput)
 
-        // Description EditText (Spacious multi-line notes box)
+        // Local NL Quick-Input Hint
+        card.addView(TextView(this).apply {
+            text = "支持快捷语法：!! 紧急 · !高 · 明天 15:00"
+            setTextColor(Color.parseColor("#7E8DA6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(4), dp(5), dp(4), dp(2))
+        })
+
+        // Description EditText
         val descInput = EditText(this).apply {
-            hint = "补充说明 / 详细背景 / 验收标准（可选，支持多行）"
+            hint = "补充说明 / 详细背景 / 验收标准（可选）"
             setHintTextColor(Color.parseColor("#6E7789"))
             setTextColor(Color.parseColor("#D9DFEB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             background = roundBg(Color.parseColor("#121620"), 12, Color.parseColor("#1AFFFFFF"), 1)
-            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             isSingleLine = false
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 4
-            maxLines = 8
-            minHeight = dp(132)
+            minLines = 2
+            maxLines = 6
+            minHeight = dp(82)
             gravity = Gravity.TOP or Gravity.START
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(6) }
         }
         card.addView(descInput)
 
-        // Date Chips Row
+        // Due Date Chips Row
         val tomCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 1) }
         val tomYmd = StarHelmWidgetStore.formatYmd(tomCal.get(Calendar.YEAR), tomCal.get(Calendar.MONTH), tomCal.get(Calendar.DAY_OF_MONTH))
         val afterCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 2) }
@@ -727,24 +825,25 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
         }
-        val dateLbl = TextView(this).apply {
-            text = "日期"
+        dateRow.addView(TextView(this).apply {
+            text = "截止"
             setTextColor(Color.parseColor("#8C95A8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(dp(34), LinearLayout.LayoutParams.WRAP_CONTENT)
-        }
-        dateRow.addView(dateLbl)
+        })
 
         listOf(todayYmd to "今天", tomYmd to "明天", afterYmd to "后天", "" to "无").forEach { (ymd, lbl) ->
             val chip = TextView(this).apply {
                 text = lbl
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setPadding(dp(9), dp(6), dp(9), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(6) }
+                ).apply { rightMargin = dp(5) }
                 setOnClickListener {
                     selectedDueYmd = ymd
+                    userPickedDate = true
+                    if (ymd.isBlank()) selectedDueTime = ""
                     refreshChips(todayYmd, tomYmd, afterYmd)
                 }
             }
@@ -754,7 +853,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         customDateBtn = TextView(this).apply {
             text = "选日期"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(9), dp(6), dp(9), dp(6))
             setOnClickListener {
                 val base = Calendar.getInstance()
                 val parts = selectedDueYmd.split("-")
@@ -768,6 +867,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                     this@StarHelmWidgetQuickAddActivity,
                     { _, y, m, d ->
                         selectedDueYmd = StarHelmWidgetStore.formatYmd(y, m, d)
+                        userPickedDate = true
                         refreshChips(todayYmd, tomYmd, afterYmd)
                     },
                     base.get(Calendar.YEAR),
@@ -779,6 +879,105 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         dateRow.addView(customDateBtn)
         card.addView(dateRow)
 
+        // Start Date + Time Picker Row (for Multi-day & Timed Tasks!)
+        val schedRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        schedRow.addView(TextView(this).apply {
+            text = "排期"
+            setTextColor(Color.parseColor("#8C95A8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(dp(34), LinearLayout.LayoutParams.WRAP_CONTENT)
+        })
+        startChipBtn = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener {
+                val base = Calendar.getInstance()
+                val parts = selectedStartYmd.ifBlank { selectedDueYmd }.split("-")
+                if (parts.size == 3) {
+                    val y = parts[0].toIntOrNull()
+                    val m = parts[1].toIntOrNull()
+                    val d = parts[2].toIntOrNull()
+                    if (y != null && m != null && d != null) base.set(y, m - 1, d)
+                }
+                DatePickerDialog(
+                    this@StarHelmWidgetQuickAddActivity,
+                    { _, y, m, d ->
+                        selectedStartYmd = StarHelmWidgetStore.formatYmd(y, m, d)
+                        if (selectedDueYmd.isNotBlank() && selectedStartYmd > selectedDueYmd) {
+                            selectedDueYmd = selectedStartYmd
+                        }
+                        refreshChips(todayYmd, tomYmd, afterYmd)
+                    },
+                    base.get(Calendar.YEAR),
+                    base.get(Calendar.MONTH),
+                    base.get(Calendar.DAY_OF_MONTH)
+                ).show()
+            }
+            setOnLongClickListener {
+                selectedStartYmd = ""
+                refreshChips(todayYmd, tomYmd, afterYmd)
+                Toast.makeText(this@StarHelmWidgetQuickAddActivity, "已清除开始日期", Toast.LENGTH_SHORT).show()
+                true
+            }
+        }
+        timeChipBtn = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener {
+                val base = Calendar.getInstance()
+                val tp = selectedDueTime.split(":")
+                val initH = tp.getOrNull(0)?.toIntOrNull() ?: base.get(Calendar.HOUR_OF_DAY)
+                val initM = tp.getOrNull(1)?.toIntOrNull() ?: 0
+                TimePickerDialog(
+                    this@StarHelmWidgetQuickAddActivity,
+                    { _, h, m ->
+                        selectedDueTime = String.format(Locale.US, "%02d:%02d", h, m)
+                        if (selectedDueYmd.isBlank()) {
+                            selectedDueYmd = todayYmd
+                            userPickedDate = true
+                        }
+                        refreshChips(todayYmd, tomYmd, afterYmd)
+                    },
+                    initH,
+                    initM,
+                    true
+                ).show()
+            }
+            setOnLongClickListener {
+                selectedDueTime = ""
+                refreshChips(todayYmd, tomYmd, afterYmd)
+                Toast.makeText(this@StarHelmWidgetQuickAddActivity, "已设为全天", Toast.LENGTH_SHORT).show()
+                true
+            }
+        }
+        schedRow.addView(startChipBtn)
+        schedRow.addView(timeChipBtn)
+        if (readyStations.size > 1) {
+            val stBtn = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                setOnClickListener {
+                    selectedStationIdx = (selectedStationIdx + 1) % readyStations.size
+                    refreshChips(todayYmd, tomYmd, afterYmd)
+                }
+            }
+            stationChipBtn = stBtn
+            schedRow.addView(stBtn)
+        }
+        card.addView(schedRow)
+
         // Priority Chips Row
         val prioRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -787,74 +986,111 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
-        val prioLbl = TextView(this).apply {
+        prioRow.addView(TextView(this).apply {
             text = "优先"
             setTextColor(Color.parseColor("#8C95A8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(dp(34), LinearLayout.LayoutParams.WRAP_CONTENT)
+        })
+        val prioScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        prioRow.addView(prioLbl)
-        listOf(0 to "无", 1 to "● 低", 3 to "● 中", 5 to "● 高").forEach { (valP, lbl) ->
+        val prioInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(0 to "无", 1 to "● 低", 3 to "● 中", 4 to "● 高", 5 to "● 紧急").forEach { (valP, lbl) ->
             val chip = TextView(this).apply {
                 text = lbl
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(dp(11), dp(6), dp(11), dp(6))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(6) }
+                ).apply { rightMargin = dp(5) }
                 setOnClickListener {
                     selectedPriority = valP
+                    userPickedPriority = true
                     refreshChips(todayYmd, tomYmd, afterYmd)
                 }
             }
             prioBtns[valP] = chip
-            prioRow.addView(chip)
+            prioInner.addView(chip)
         }
+        prioScroll.addView(prioInner)
+        prioRow.addView(prioScroll)
         card.addView(prioRow)
 
         // Footer Buttons
         val foot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) }
+            ).apply { topMargin = dp(14) }
         }
         val cancelBtn = TextView(this).apply {
             text = "取消"
             setTextColor(Color.parseColor("#9AA4B7"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             setOnClickListener { finish() }
         }
-        val doSaveTask: () -> Unit = {
-            val title = titleInput.text.toString().trim()
-            if (title.isEmpty()) {
+        val doSaveTask: (Boolean) -> Unit = { dispatchAfter ->
+            val raw = titleInput.text.toString().trim()
+            if (raw.isEmpty()) {
                 Toast.makeText(this@StarHelmWidgetQuickAddActivity, "请先输入待办内容", Toast.LENGTH_SHORT).show()
             } else {
+                val parsed = parseLocalQuickInput(raw)
+                val stationId = if (dispatchAfter) readyStations.getOrNull(selectedStationIdx)?.id.orEmpty() else ""
                 StarHelmWidgetStore.addTaskOffline(
                     this@StarHelmWidgetQuickAddActivity,
-                    title,
+                    parsed.title,
                     descInput.text.toString().trim(),
-                    selectedDueYmd,
-                    selectedPriority
+                    parsed.dueRaw,
+                    parsed.priority,
+                    selectedStartYmd,
+                    dispatchAfter,
+                    stationId,
                 )
                 StarHelmWidgetStore.updateAllWidgetTypes(this@StarHelmWidgetQuickAddActivity)
-                StarHelmWidgetSyncScheduler.triggerImmediate(this@StarHelmWidgetQuickAddActivity, "widget_quick_add", force = true)
-                Toast.makeText(this@StarHelmWidgetQuickAddActivity, "已添加到星舵待办", Toast.LENGTH_SHORT).show()
+                StarHelmWidgetSyncScheduler.triggerImmediate(
+                    this@StarHelmWidgetQuickAddActivity,
+                    if (dispatchAfter) "widget_quick_add_dispatch" else "widget_quick_add",
+                    force = true
+                )
+                val stName = readyStations.getOrNull(selectedStationIdx)?.name.orEmpty()
+                val msg = if (dispatchAfter) {
+                    if (stName.isNotBlank()) "已保存并派发至 \$stName" else "已保存并排队派发给 AI"
+                } else {
+                    "已添加到星舵待办"
+                }
+                Toast.makeText(this@StarHelmWidgetQuickAddActivity, msg, Toast.LENGTH_SHORT).show()
                 finish()
             }
         }
+        foot.addView(cancelBtn)
+        if (readyStations.isNotEmpty()) {
+            val dispatchBtn = TextView(this).apply {
+                text = "保存并派发"
+                setTextColor(Color.parseColor("#93C5FD"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                background = roundBg(Color.parseColor("#244C8DFF"), 12, Color.parseColor("#664C8DFF"), 1)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8) }
+                setOnClickListener { doSaveTask(true) }
+            }
+            foot.addView(dispatchBtn)
+        }
         val saveBtn = TextView(this).apply {
-            text = "保存待办"
+            text = "保存任务"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             background = roundBg(Color.parseColor("#4C8DFF"), 12)
-            setPadding(dp(22), dp(11), dp(22), dp(11))
-            setOnClickListener { doSaveTask() }
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setOnClickListener { doSaveTask(false) }
         }
-        foot.addView(cancelBtn)
         foot.addView(saveBtn)
         card.addView(foot)
 
@@ -893,10 +1129,38 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         )
         customDateBtn.setTextColor(if (isCustom) Color.parseColor("#7BB4FF") else Color.parseColor("#B6BFCE"))
 
+        val hasStart = selectedStartYmd.isNotBlank()
+        startChipBtn.text = if (hasStart) "开始 \${selectedStartYmd.substring(5)}" else "开始日期"
+        startChipBtn.background = roundBg(
+            if (hasStart) Color.parseColor("#2B6366F1") else Color.parseColor("#14FFFFFF"),
+            9,
+            if (hasStart) Color.parseColor("#99818CF8") else 0,
+            if (hasStart) 1 else 0
+        )
+        startChipBtn.setTextColor(if (hasStart) Color.parseColor("#C7D2FE") else Color.parseColor("#B6BFCE"))
+
+        val hasTime = selectedDueTime.isNotBlank()
+        timeChipBtn.text = if (hasTime) "⏰ \$selectedDueTime" else "时间: 全天"
+        timeChipBtn.background = roundBg(
+            if (hasTime) Color.parseColor("#2B4C8DFF") else Color.parseColor("#14FFFFFF"),
+            9,
+            if (hasTime) Color.parseColor("#994C8DFF") else 0,
+            if (hasTime) 1 else 0
+        )
+        timeChipBtn.setTextColor(if (hasTime) Color.parseColor("#7BB4FF") else Color.parseColor("#B6BFCE"))
+
+        stationChipBtn?.let { stBtn ->
+            val st = readyStations.getOrNull(selectedStationIdx)
+            stBtn.text = "工位: \${st?.name?.take(6) ?: "默认"}"
+            stBtn.background = roundBg(Color.parseColor("#1F22C55E"), 9, Color.parseColor("#6622C55E"), 1)
+            stBtn.setTextColor(Color.parseColor("#86EFAC"))
+        }
+
         for ((p, tv) in prioBtns) {
             val active = selectedPriority == p
             val c = when (p) {
                 5 -> Color.parseColor("#F87171")
+                4 -> Color.parseColor("#FB923C")
                 3 -> Color.parseColor("#FBBF24")
                 1 -> Color.parseColor("#60A5FA")
                 else -> Color.parseColor("#9AA4B7")
@@ -913,14 +1177,17 @@ class StarHelmWidgetQuickAddActivity : Activity() {
 const WIDGET_CALENDAR_POPUP_ACTIVITY_KT = `package dev.starhelm.mobile.widget
 
 import android.app.Activity
-import android.app.DatePickerDialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -930,22 +1197,46 @@ import android.widget.Toast
 import java.util.Calendar
 
 /**
- * TickTick-aligned Translucent Floating Monthly Calendar Overlay right over the Android Home Screen!
- * NEVER jumps into StarHelm MainActivity — lets users browse months, select any date, inspect day agenda,
- * complete tasks, and quick-add tasks for that date right over the wallpaper.
+ * Commercial-Grade Translucent Floating Monthly Calendar Overlay right over the Android Home Screen!
+ * - Chinese Lunar + 24 Solar Terms + 2025-2026 State Council 休/班 badges
+ * - Double-tap any date cell -> instant Quick-Add preset for that date
+ * - Collapse/Expand 1-Week Strip (persisted)
+ * - Multi-day task spans (startYmd..dueYmd) with span bars & range badges
+ * - Custom frosted Inline Year/Month 12-Grid Picker (zero jarring stock DatePickerDialog)
+ * - Completion Undo Snackbar + Long-Press Agenda Quick Reschedule & AI Dispatch menu
  */
 class StarHelmWidgetCalendarPopupActivity : Activity() {
 
     private var calYear = 2026
     private var calMonth = 11
     private var selectedYmd = ""
+    private var weekCollapsed = false
+    private var showYmPicker = false
+    private var ymPickerYear = 2026
 
+    private var lastTapYmd = ""
+    private var lastTapMs = 0L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingUndoTaskId = ""
+    private var pendingUndoRestoreStatus = "inbox"
+    private var undoHideRunnable: Runnable? = null
+    private var syncDelayRunnable: Runnable? = null
+
+    private lateinit var scrim: FrameLayout
     private lateinit var monthTitleTv: TextView
+    private lateinit var weekToggleBtn: TextView
+    private lateinit var ymPickerBox: LinearLayout
     private lateinit var gridBox: LinearLayout
     private lateinit var agendaTitleTv: TextView
+    private lateinit var agendaHintTv: TextView
     private lateinit var agendaScroll: ScrollView
     private lateinit var agendaListBox: LinearLayout
+    private lateinit var undoBar: LinearLayout
+    private lateinit var undoMsgTv: TextView
+    private var quickMenuOverlay: FrameLayout? = null
 
+    private var isLightTheme = false
     private val weekdays = arrayOf("一", "二", "三", "四", "五", "六", "日")
     private val wkFull = arrayOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
 
@@ -962,21 +1253,41 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         }
     }
 
+    private fun openQuickAddFor(ymd: String) {
+        val i = Intent(this, StarHelmWidgetQuickAddActivity::class.java).apply {
+            putExtra(StarHelmWidgetQuickAddActivity.EXTRA_PRESET_DUE, ymd)
+        }
+        startActivity(i)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val cfg = StarHelmWidgetStore.getConfig(this)
+        isLightTheme = cfg.isLight()
         val (y, m, sel) = StarHelmWidgetStore.getCalendarState(this)
         calYear = y
         calMonth = m
+        ymPickerYear = y
         selectedYmd = sel
+        weekCollapsed = StarHelmWidgetStore.isCalendarWeekCollapsed(this)
 
-        val scrim = FrameLayout(this).apply {
+        val cardBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#F51C2029")
+        val cardStroke = if (isLightTheme) Color.parseColor("#20161B26") else Color.parseColor("#24FFFFFF")
+        val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
+        val secondaryTxt = if (isLightTheme) Color.parseColor("#475569") else Color.parseColor("#CFD6E4")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8891A3")
+        val pillBg = if (isLightTheme) Color.parseColor("#12161B26") else Color.parseColor("#14FFFFFF")
+        val accentTxt = if (isLightTheme) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
+        val dividerCol = if (isLightTheme) Color.parseColor("#14161B26") else Color.parseColor("#18FFFFFF")
+
+        scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#88000000"))
             setOnClickListener { finish() }
         }
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#F51C2029"), 22, Color.parseColor("#24FFFFFF"), 1)
+            background = roundBg(cardBg, 22, cardStroke, 1)
             setPadding(dp(14), dp(14), dp(14), dp(14))
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -984,76 +1295,82 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             ).apply {
-                leftMargin = dp(14)
-                rightMargin = dp(14)
+                leftMargin = dp(12)
+                rightMargin = dp(12)
             }
         }
 
-        // Top Bar: 2026年12月   [ < 今 > ]  [+]  [✕]
+        // Top Bar: 2026年12月 ⌄  [收起]  [ < 今天 > ]  [✕]
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         monthTitleTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#F5F7FA"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            setTextColor(primaryTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
-                val parts = selectedYmd.split("-")
-                val d = parts.getOrNull(2)?.toIntOrNull() ?: 1
-                DatePickerDialog(
-                    this@StarHelmWidgetCalendarPopupActivity,
-                    { _, y, m, day ->
-                        calYear = y
-                        calMonth = m
-                        selectedYmd = StarHelmWidgetStore.formatYmd(y, m, day)
-                        StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, selectedYmd)
-                        StarHelmCalendarWidgetProvider.updateAllWidgets(this@StarHelmWidgetCalendarPopupActivity)
-                        renderCalendar()
-                    },
-                    calYear,
-                    calMonth,
-                    d.coerceIn(1, 28)
-                ).show()
+                showYmPicker = !showYmPicker
+                if (showYmPicker) ymPickerYear = calYear
+                renderYmPicker()
+                renderCalendar()
+            }
+        }
+        weekToggleBtn = TextView(this).apply {
+            setTextColor(accentTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundBg(pillBg, 9)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener {
+                weekCollapsed = !weekCollapsed
+                StarHelmWidgetStore.setCalendarWeekCollapsed(this@StarHelmWidgetCalendarPopupActivity, weekCollapsed)
+                StarHelmCalendarWidgetProvider.updateAllWidgets(this@StarHelmWidgetCalendarPopupActivity)
+                renderCalendar()
             }
         }
         val navPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundBg(Color.parseColor("#14FFFFFF"), 10)
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            background = roundBg(pillBg, 10)
+            setPadding(dp(3), dp(2), dp(3), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(8) }
+            ).apply { rightMargin = dp(6) }
         }
         val prevBtn = TextView(this).apply {
             text = "‹"
-            setTextColor(Color.parseColor("#CFD6E4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setTextColor(secondaryTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
             setOnClickListener { shiftMonth(-1) }
         }
         val todayBtn = TextView(this).apply {
-            text = "今天"
-            setTextColor(Color.parseColor("#7BB4FF"))
+            text = "今"
+            setTextColor(accentTxt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(6), dp(3), dp(6), dp(3))
             setOnClickListener {
                 val now = Calendar.getInstance()
                 calYear = now.get(Calendar.YEAR)
                 calMonth = now.get(Calendar.MONTH)
                 selectedYmd = StarHelmWidgetStore.formatYmd(calYear, calMonth, now.get(Calendar.DAY_OF_MONTH))
+                StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, selectedYmd)
+                StarHelmCalendarWidgetProvider.updateAllWidgets(this@StarHelmWidgetCalendarPopupActivity)
                 renderCalendar()
             }
         }
         val nextBtn = TextView(this).apply {
             text = "›"
-            setTextColor(Color.parseColor("#CFD6E4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setTextColor(secondaryTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
             setOnClickListener { shiftMonth(1) }
         }
         navPill.addView(prevBtn)
@@ -1062,15 +1379,28 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
 
         val closeBtn = TextView(this).apply {
             text = "✕"
-            setTextColor(Color.parseColor("#9AA4B7"))
+            setTextColor(mutedTxt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setPadding(dp(6), dp(2), dp(4), dp(2))
+            setPadding(dp(5), dp(2), dp(3), dp(2))
             setOnClickListener { finish() }
         }
         head.addView(monthTitleTv)
+        head.addView(weekToggleBtn)
         head.addView(navPill)
         head.addView(closeBtn)
         card.addView(head)
+
+        // Inline Frosted Year/Month 12-Grid Picker (Hidden by default)
+        ymPickerBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(if (isLightTheme) Color.parseColor("#EEF2F8") else Color.parseColor("#131823"), 14, cardStroke, 1)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        card.addView(ymPickerBox)
 
         // Weekdays row
         val wkRow = LinearLayout(this).apply {
@@ -1081,7 +1411,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
             wkRow.addView(TextView(this).apply {
                 text = w
                 gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#8891A3"))
+                setTextColor(mutedTxt)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
@@ -1093,41 +1423,45 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
 
         // Divider + Selected Day Agenda Header
         card.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#18FFFFFF"))
+            setBackgroundColor(dividerCol)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(8)
+                topMargin = dp(6)
+                bottomMargin = dp(7)
             }
         })
 
         val agHead = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, 0, 0, dp(2))
         }
         agendaTitleTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#E8ECF4"))
+            setTextColor(primaryTxt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val addDayBtn = TextView(this).apply {
-            text = "+ 添加到当日"
-            setTextColor(Color.parseColor("#7BB4FF"))
+            text = "+ 添加"
+            setTextColor(accentTxt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             background = roundBg(Color.parseColor("#244C8DFF"), 10)
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener {
-                val i = Intent(this@StarHelmWidgetCalendarPopupActivity, StarHelmWidgetQuickAddActivity::class.java).apply {
-                    putExtra(StarHelmWidgetQuickAddActivity.EXTRA_PRESET_DUE, selectedYmd)
-                }
-                startActivity(i)
-            }
+            setOnClickListener { openQuickAddFor(selectedYmd) }
         }
         agHead.addView(agendaTitleTv)
         agHead.addView(addDayBtn)
         card.addView(agHead)
+
+        agendaHintTv = TextView(this).apply {
+            text = "双击日期可新建 · 长按任务可改期/置顶/派发"
+            setTextColor(mutedTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(0, 0, 0, dp(6))
+        }
+        card.addView(agendaHintTv)
 
         agendaScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1139,6 +1473,35 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         agendaScroll.addView(agendaListBox)
         card.addView(agendaScroll)
 
+        // Inline Completion Undo Snackbar
+        undoBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundBg(Color.parseColor("#E614233B"), 12, Color.parseColor("#664C8DFF"), 1)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        undoMsgTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val undoActionBtn = TextView(this).apply {
+            text = "撤销"
+            setTextColor(Color.parseColor("#7BB4FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(2), dp(4), dp(2))
+            setOnClickListener { undoLastCompletion() }
+        }
+        undoBar.addView(undoMsgTv)
+        undoBar.addView(undoActionBtn)
+        card.addView(undoBar)
+
         scrim.addView(card)
         setContentView(scrim)
         renderCalendar()
@@ -1147,6 +1510,99 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
     override fun onResume() {
         super.onResume()
         renderCalendar()
+    }
+
+    override fun onDestroy() {
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        super.onDestroy()
+    }
+
+    private fun renderYmPicker() {
+        ymPickerBox.removeAllViews()
+        ymPickerBox.visibility = if (showYmPicker) View.VISIBLE else View.GONE
+        if (!showYmPicker) return
+
+        val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
+        val secondaryTxt = if (isLightTheme) Color.parseColor("#475569") else Color.parseColor("#C2CAD8")
+        val cellBg = if (isLightTheme) Color.parseColor("#10161B26") else Color.parseColor("#14FFFFFF")
+
+        val yearRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        yearRow.addView(TextView(this).apply {
+            text = "‹"
+            setTextColor(secondaryTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+            setOnClickListener {
+                ymPickerYear--
+                renderYmPicker()
+            }
+        })
+        yearRow.addView(TextView(this).apply {
+            text = "\${ymPickerYear}年"
+            setTextColor(primaryTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        yearRow.addView(TextView(this).apply {
+            text = "›"
+            setTextColor(secondaryTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+            setOnClickListener {
+                ymPickerYear++
+                renderYmPicker()
+            }
+        })
+        ymPickerBox.addView(yearRow)
+
+        for (rowIdx in 0 until 3) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { if (rowIdx < 2) bottomMargin = dp(6) }
+            }
+            for (colIdx in 0 until 4) {
+                val m0 = rowIdx * 4 + colIdx
+                val active = (ymPickerYear == calYear && m0 == calMonth)
+                val btn = TextView(this).apply {
+                    text = "\${m0 + 1}月"
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setTextColor(if (active) Color.WHITE else primaryTxt)
+                    background = roundBg(if (active) Color.parseColor("#4C8DFF") else cellBg, 9)
+                    setPadding(0, dp(8), 0, dp(8))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (colIdx < 3) rightMargin = dp(6)
+                    }
+                    setOnClickListener {
+                        calYear = ymPickerYear
+                        calMonth = m0
+                        val now = Calendar.getInstance()
+                        val day = if (calYear == now.get(Calendar.YEAR) && calMonth == now.get(Calendar.MONTH)) {
+                            now.get(Calendar.DAY_OF_MONTH)
+                        } else 1
+                        selectedYmd = StarHelmWidgetStore.formatYmd(calYear, calMonth, day)
+                        StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, selectedYmd)
+                        StarHelmCalendarWidgetProvider.updateAllWidgets(this@StarHelmWidgetCalendarPopupActivity)
+                        showYmPicker = false
+                        renderYmPicker()
+                        renderCalendar()
+                    }
+                }
+                row.addView(btn)
+            }
+            ymPickerBox.addView(row)
+        }
     }
 
     private fun shiftMonth(delta: Int) {
@@ -1159,28 +1615,199 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         } else {
             StarHelmWidgetStore.formatYmd(calYear, calMonth, 1)
         }
+        StarHelmWidgetStore.selectCalendarDay(this, selectedYmd)
+        StarHelmCalendarWidgetProvider.updateAllWidgets(this)
         renderCalendar()
     }
 
+    private fun triggerCompleteWithUndo(item: WidgetTaskItem) {
+        syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+
+        pendingUndoTaskId = item.id
+        pendingUndoRestoreStatus = item.status.ifBlank { "inbox" }
+        StarHelmWidgetStore.markTaskCompletedOffline(this, item.id)
+        StarHelmWidgetStore.updateAllWidgetTypes(this)
+
+        val shortTtl = if (item.title.length > 14) item.title.take(14) + "…" else item.title
+        undoMsgTv.text = "已完成「\$shortTtl」"
+        undoBar.visibility = View.VISIBLE
+
+        val hideRun = Runnable {
+            undoBar.visibility = View.GONE
+            pendingUndoTaskId = ""
+        }
+        undoHideRunnable = hideRun
+        mainHandler.postDelayed(hideRun, 4000L)
+
+        val syncRun = Runnable {
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_cal_complete", force = true)
+        }
+        syncDelayRunnable = syncRun
+        mainHandler.postDelayed(syncRun, 4200L)
+
+        renderCalendar()
+    }
+
+    private fun undoLastCompletion() {
+        val tid = pendingUndoTaskId
+        if (tid.isBlank()) return
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingUndoTaskId = ""
+        undoBar.visibility = View.GONE
+        StarHelmWidgetStore.undoOrReopenTaskOffline(this, tid, pendingUndoRestoreStatus)
+        StarHelmWidgetStore.updateAllWidgetTypes(this)
+        StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_cal_undo", force = true)
+        Toast.makeText(this, "已撤销完成", Toast.LENGTH_SHORT).show()
+        renderCalendar()
+    }
+
+    private fun dismissQuickMenu() {
+        quickMenuOverlay?.let { scrim.removeView(it) }
+        quickMenuOverlay = null
+    }
+
+    private fun showAgendaQuickMenu(item: WidgetTaskItem) {
+        dismissQuickMenu()
+        val now = Calendar.getInstance()
+        val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+        val tomCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 1) }
+        val tomYmd = StarHelmWidgetStore.formatYmd(tomCal.get(Calendar.YEAR), tomCal.get(Calendar.MONTH), tomCal.get(Calendar.DAY_OF_MONTH))
+        val wkCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 7) }
+        val nextWeekYmd = StarHelmWidgetStore.formatYmd(wkCal.get(Calendar.YEAR), wkCal.get(Calendar.MONTH), wkCal.get(Calendar.DAY_OF_MONTH))
+        val readyStations = StarHelmWidgetStore.loadStations(this).filter { it.ready }
+
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#80000000"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { dismissQuickMenu() }
+        }
+        val sheetBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#F81D2230")
+        val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#94A3B8")
+        val divCol = if (isLightTheme) Color.parseColor("#14161B26") else Color.parseColor("#18FFFFFF")
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(sheetBg, 18, Color.parseColor("#30FFFFFF"), 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply {
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+                bottomMargin = dp(24)
+            }
+        }
+        sheet.addView(TextView(this).apply {
+            text = item.title
+            setTextColor(mutedTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
+            setPadding(dp(6), dp(2), dp(6), dp(8))
+        })
+
+        fun addMenuRow(label: String, color: Int = primaryTxt, onClick: () -> Unit) {
+            sheet.addView(View(this).apply {
+                setBackgroundColor(divCol)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+            })
+            sheet.addView(TextView(this).apply {
+                text = label
+                setTextColor(color)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setPadding(dp(8), dp(11), dp(8), dp(11))
+                setOnClickListener {
+                    dismissQuickMenu()
+                    onClick()
+                }
+            })
+        }
+
+        fun rescheduleTo(targetYmd: String, label: String) {
+            val clock = StarHelmWidgetStore.extractClockTime(item.dueAt)
+            val nextDue = if (clock.isNotBlank()) "\$targetYmd \$clock" else targetYmd
+            StarHelmWidgetStore.editTaskOffline(this, item.id, due = nextDue)
+            StarHelmWidgetStore.updateAllWidgetTypes(this)
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_cal_reschedule", force = true)
+            Toast.makeText(this, "已改期至\$label", Toast.LENGTH_SHORT).show()
+            renderCalendar()
+        }
+
+        addMenuRow("改到今天") { rescheduleTo(todayYmd, "今天") }
+        addMenuRow("改到明天") { rescheduleTo(tomYmd, "明天") }
+        addMenuRow("改到下周 (\$nextWeekYmd)") { rescheduleTo(nextWeekYmd, "下周") }
+        addMenuRow(if (item.pinned) "取消置顶" else "★ 置顶任务", Color.parseColor("#FBBF24")) {
+            val pinned = StarHelmWidgetStore.togglePinTaskOffline(this, item.id)
+            StarHelmWidgetStore.updateAllWidgetTypes(this)
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_cal_pin", force = true)
+            Toast.makeText(this, if (pinned) "已置顶" else "已取消置顶", Toast.LENGTH_SHORT).show()
+            renderCalendar()
+        }
+        val dispatchLbl = if (readyStations.size == 1) "⚡ 派给 AI (\${readyStations[0].name})" else "⚡ 派给 AI"
+        addMenuRow(dispatchLbl, Color.parseColor("#60A5FA")) {
+            val stId = readyStations.firstOrNull()?.id.orEmpty()
+            StarHelmWidgetStore.dispatchTaskOffline(this, item.id, stId)
+            StarHelmWidgetStore.updateAllWidgetTypes(this)
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_cal_dispatch", force = true)
+            Toast.makeText(this, "已排队派发给 AI", Toast.LENGTH_SHORT).show()
+            renderCalendar()
+        }
+        addMenuRow("查看详情", Color.parseColor("#93C5FD")) {
+            val i = Intent(this, StarHelmWidgetTaskDetailActivity::class.java).apply {
+                putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
+                putExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE, "calendar")
+            }
+            startActivity(i)
+        }
+
+        overlay.addView(sheet)
+        scrim.addView(overlay)
+        quickMenuOverlay = overlay
+    }
+
     private fun renderCalendar() {
-        monthTitleTv.text = "\${calYear}年\${calMonth + 1}月 ▾"
+        val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#ECEFF5")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8891A3")
+        val dimTxt = if (isLightTheme) Color.parseColor("#9DA5B4") else Color.parseColor("#565E70")
+
+        monthTitleTv.text = "\${calYear}年\${calMonth + 1}月 \${if (showYmPicker) "▴" else "▾"}"
+        weekToggleBtn.text = if (weekCollapsed) "展开月历" else "收起月历"
         gridBox.removeAllViews()
 
         val now = Calendar.getInstance()
         val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
         val allTasks = StarHelmWidgetStore.loadAllActiveItems(this)
-        val byDate = HashMap<String, ArrayList<WidgetTaskItem>>()
-        for (t in allTasks) {
-            if (t.dueYmd.isNotBlank()) byDate.getOrPut(t.dueYmd) { ArrayList() }.add(t)
-        }
 
         val first = Calendar.getInstance().apply { set(calYear, calMonth, 1) }
         val startWd = (first.get(Calendar.DAY_OF_WEEK) + 5) % 7
         val daysInMonth = first.getActualMaximum(Calendar.DAY_OF_MONTH)
-        val rows = if (startWd + daysInMonth > 35) 6 else 5
+        val totalRows = if (startWd + daysInMonth > 35) 6 else 5
         val cursor = Calendar.getInstance().apply { set(calYear, calMonth, 1); add(Calendar.DAY_OF_MONTH, -startWd) }
 
-        for (r in 0 until rows) {
+        // Pre-compute cells so we know which row holds selectedYmd when collapsed!
+        data class CellData(val y: Int, val m0: Int, val d: Int, val ymd: String)
+        val gridCells = ArrayList<CellData>(totalRows * 7)
+        var selectedRowIdx = 0
+        for (idx in 0 until totalRows * 7) {
+            val cy = cursor.get(Calendar.YEAR)
+            val cm = cursor.get(Calendar.MONTH)
+            val cd = cursor.get(Calendar.DAY_OF_MONTH)
+            val ymd = StarHelmWidgetStore.formatYmd(cy, cm, cd)
+            if (ymd == selectedYmd) selectedRowIdx = idx / 7
+            gridCells.add(CellData(cy, cm, cd, ymd))
+            cursor.add(Calendar.DAY_OF_MONTH, 1)
+        }
+
+        for (r in 0 until totalRows) {
+            if (weekCollapsed && r != selectedRowIdx) continue
             val rowView = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -1188,98 +1815,191 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                 ).apply { bottomMargin = dp(3) }
             }
             for (c in 0 until 7) {
-                val cy = cursor.get(Calendar.YEAR)
-                val cm = cursor.get(Calendar.MONTH)
-                val cd = cursor.get(Calendar.DAY_OF_MONTH)
-                val ymd = StarHelmWidgetStore.formatYmd(cy, cm, cd)
-                val inMonth = cm == calMonth
+                val cellData = gridCells[r * 7 + c]
+                val ymd = cellData.ymd
+                val inMonth = cellData.m0 == calMonth
                 val isToday = ymd == todayYmd
                 val isSel = ymd == selectedYmd
-                val dayItems = byDate[ymd]
+                val dayItems = allTasks.filter { StarHelmWidgetStore.taskMatchesDate(it, ymd) }
+                val hasSpan = dayItems.any { it.spanLabel.isNotBlank() }
+                val lInfo = StarHelmLunar.getDayInfo(cellData.y, cellData.m0 + 1, cellData.d)
 
-                val cell = LinearLayout(this).apply {
+                val cellFrame = FrameLayout(this).apply {
+                    background = if (isSel) roundBg(Color.parseColor("#264C8DFF"), 8, Color.parseColor("#994C8DFF"), 1) else null
+                    layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+                }
+
+                val cellInner = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
-                    setPadding(dp(2), dp(3), dp(2), dp(3))
-                    background = if (isSel) roundBg(Color.parseColor("#264C8DFF"), 8, Color.parseColor("#994C8DFF"), 1) else null
-                    layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
-                    setOnClickListener {
-                        selectedYmd = ymd
-                        StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, ymd)
-                        StarHelmCalendarWidgetProvider.updateAllWidgets(this@StarHelmWidgetCalendarPopupActivity)
-                        renderCalendar()
-                    }
+                    setPadding(dp(2), dp(3), dp(2), dp(2))
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+                    )
                 }
+
                 val numTv = TextView(this).apply {
-                    text = cd.toString()
+                    text = cellData.d.toString()
                     gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                     typeface = if (isToday || isSel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                     setTextColor(when {
                         isToday -> Color.WHITE
-                        inMonth -> Color.parseColor("#ECEFF5")
-                        else -> Color.parseColor("#565E70")
+                        inMonth -> primaryTxt
+                        else -> dimTxt
                     })
                     if (isToday) background = roundBg(Color.parseColor("#4C8DFF"), 11)
                     layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
                 }
-                cell.addView(numTv)
+                cellInner.addView(numTv)
 
-                if (dayItems != null && dayItems.isNotEmpty()) {
+                // Lunar / Festival / Solar Term sub-label
+                if (lInfo.subLabel.isNotBlank()) {
+                    val subCol = when {
+                        lInfo.isFestivalOrTerm -> if (isLightTheme) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
+                        inMonth -> mutedTxt
+                        else -> dimTxt
+                    }
+                    cellInner.addView(TextView(this).apply {
+                        text = lInfo.subLabel.take(3)
+                        gravity = Gravity.CENTER
+                        isSingleLine = true
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+                        setTextColor(subCol)
+                    })
+                }
+
+                // Task indicator: multi-day span bar or priority dot/count
+                if (dayItems.isNotEmpty()) {
                     val top = dayItems[0]
                     val dotColor = when {
                         top.priority >= 5 -> Color.parseColor("#F87171")
                         top.priority >= 3 -> Color.parseColor("#FBBF24")
+                        hasSpan -> Color.parseColor("#818CF8")
                         else -> Color.parseColor("#60A5FA")
                     }
-                    val badge = TextView(this).apply {
-                        text = if (dayItems.size > 1) "\${dayItems.size}项" else "•"
-                        gravity = Gravity.CENTER
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-                        setTextColor(dotColor)
-                        typeface = Typeface.DEFAULT_BOLD
+                    if (hasSpan) {
+                        cellInner.addView(View(this).apply {
+                            background = roundBg(dotColor, 2)
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, dp(3)
+                            ).apply {
+                                leftMargin = dp(2)
+                                rightMargin = dp(2)
+                                topMargin = dp(2)
+                            }
+                        })
+                    } else {
+                        cellInner.addView(TextView(this).apply {
+                            text = if (dayItems.size > 1) "\${dayItems.size}项" else "•"
+                            gravity = Gravity.CENTER
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+                            setTextColor(dotColor)
+                            typeface = Typeface.DEFAULT_BOLD
+                        })
                     }
-                    cell.addView(badge)
                 }
-                rowView.addView(cell)
-                cursor.add(Calendar.DAY_OF_MONTH, 1)
+                cellFrame.addView(cellInner)
+
+                // Top-right 休 / 班 statutory badge
+                if (lInfo.statutory == "rest" || lInfo.statutory == "work") {
+                    val isRest = lInfo.statutory == "rest"
+                    cellFrame.addView(TextView(this).apply {
+                        text = if (isRest) "休" else "班"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(if (isRest) Color.parseColor("#34D399") else Color.parseColor("#FB923C"))
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            Gravity.TOP or Gravity.END
+                        ).apply {
+                            topMargin = dp(2)
+                            rightMargin = dp(2)
+                        }
+                    })
+                }
+
+                // Double-tap cell -> QuickAdd for that date (GestureDetector + rapid 2-tap fallback < 420ms!)
+                val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                    override fun onDown(e: MotionEvent): Boolean = true
+                    override fun onDoubleTap(e: MotionEvent): Boolean {
+                        selectedYmd = ymd
+                        StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, ymd)
+                        openQuickAddFor(ymd)
+                        return true
+                    }
+                    override fun onSingleTapUp(e: MotionEvent): Boolean {
+                        val nowMs = System.currentTimeMillis()
+                        if (lastTapYmd == ymd && (nowMs - lastTapMs) in 0L..420L) {
+                            lastTapYmd = ""
+                            lastTapMs = 0L
+                            selectedYmd = ymd
+                            StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, ymd)
+                            openQuickAddFor(ymd)
+                            return true
+                        }
+                        lastTapYmd = ymd
+                        lastTapMs = nowMs
+                        selectedYmd = ymd
+                        StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, ymd)
+                        StarHelmCalendarWidgetProvider.updateAllWidgets(this@StarHelmWidgetCalendarPopupActivity)
+                        renderCalendar()
+                        return true
+                    }
+                })
+                cellFrame.setOnTouchListener { _, ev -> detector.onTouchEvent(ev) }
+
+                rowView.addView(cellFrame)
             }
             gridBox.addView(rowView)
         }
 
-        // Render Day Agenda
-        val selItems = byDate[selectedYmd] ?: emptyList()
+        // Render Day Agenda (multi-day span aware)
+        val selItems = allTasks.filter { StarHelmWidgetStore.taskMatchesDate(it, selectedYmd) }
         val parts = selectedYmd.split("-")
         val headerTxt = if (parts.size == 3) {
             val y = parts[0].toIntOrNull() ?: calYear
             val m = parts[1].toIntOrNull() ?: (calMonth + 1)
             val d = parts[2].toIntOrNull() ?: 1
             val c = Calendar.getInstance().apply { set(y, m - 1, d) }
+            val lInfo = StarHelmLunar.getDayInfo(y, m, d)
             val rel = if (selectedYmd == todayYmd) " · 今天" else ""
-            "\${m}月\${d}日 \${wkFull[c.get(Calendar.DAY_OF_WEEK) - 1]}\${rel} (\${selItems.size})"
+            val lunarPart = if (lInfo.lunarFull.isNotBlank()) " · 农历\${lInfo.lunarFull}" else ""
+            val statPart = when (lInfo.statutory) {
+                "rest" -> " [休]"
+                "work" -> " [班]"
+                else -> ""
+            }
+            "\${m}月\${d}日 \${wkFull[c.get(Calendar.DAY_OF_WEEK) - 1]}\${rel}\${lunarPart}\${statPart} (\${selItems.size})"
         } else "$selectedYmd (\${selItems.size})"
         agendaTitleTv.text = headerTxt
 
         agendaListBox.removeAllViews()
-        // Smart height: wrap cleanly for 0-4 tasks (no dead space), cap at 210dp for 5+ tasks
+        val maxAgendaH = if (weekCollapsed) dp(340) else dp(200)
+        val wrapThreshold = if (weekCollapsed) 7 else 4
         agendaScroll.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            if (selItems.size > 4) dp(210) else LinearLayout.LayoutParams.WRAP_CONTENT
+            if (selItems.size > wrapThreshold) maxAgendaH else LinearLayout.LayoutParams.WRAP_CONTENT
         )
         if (selItems.isEmpty()) {
             agendaListBox.addView(TextView(this).apply {
-                text = "当日暂无待办 · 点右侧「+ 添加到当日」快速记录"
-                setTextColor(Color.parseColor("#7D8698"))
+                text = "当日暂无待办 · 双击日期或点「+ 添加」快速记录"
+                setTextColor(mutedTxt)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 gravity = Gravity.CENTER
-                setPadding(dp(8), dp(20), dp(8), dp(20))
+                setPadding(dp(8), dp(18), dp(8), dp(18))
             })
         } else {
             for (item in selItems) {
                 val r = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(4), dp(9), dp(4), dp(9))
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    setOnLongClickListener {
+                        showAgendaQuickMenu(item)
+                        true
+                    }
                 }
                 val cbColor = when {
                     item.priority >= 5 -> Color.parseColor("#E5534B")
@@ -1290,16 +2010,11 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                 val cb = View(this).apply {
                     background = roundBg(Color.TRANSPARENT, 4, cbColor, 2)
                     layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(10) }
-                    setOnClickListener {
-                        StarHelmWidgetStore.markTaskCompletedOffline(this@StarHelmWidgetCalendarPopupActivity, item.id)
-                        StarHelmWidgetStore.updateAllWidgetTypes(this@StarHelmWidgetCalendarPopupActivity)
-                        Toast.makeText(this@StarHelmWidgetCalendarPopupActivity, "已完成：\${item.title}", Toast.LENGTH_SHORT).show()
-                        renderCalendar()
-                    }
+                    setOnClickListener { triggerCompleteWithUndo(item) }
                 }
                 val ttl = TextView(this).apply {
-                    text = item.title
-                    setTextColor(Color.parseColor("#F2F4F8"))
+                    text = if (item.pinned) "★ \${item.title}" else item.title
+                    setTextColor(primaryTxt)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                     isSingleLine = true
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1310,10 +2025,25 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                         }
                         startActivity(i)
                     }
+                    setOnLongClickListener {
+                        showAgendaQuickMenu(item)
+                        true
+                    }
                 }
                 r.addView(cb)
                 r.addView(ttl)
-                if (item.dueLabel.isNotBlank()) {
+                if (item.spanLabel.isNotBlank()) {
+                    r.addView(TextView(this).apply {
+                        text = item.spanLabel
+                        setTextColor(Color.parseColor("#C7D2FE"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        background = roundBg(Color.parseColor("#336366F1"), 6)
+                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { leftMargin = dp(6) }
+                    })
+                } else if (item.dueLabel.isNotBlank()) {
                     r.addView(TextView(this).apply {
                         text = item.dueLabel
                         setTextColor(if (item.overdue) Color.parseColor("#F87171") else Color.parseColor("#7BB4FF"))
@@ -2058,10 +2788,407 @@ class StarHelmWidgetViewPickerActivity : Activity() {
 }
 `;
 
+const WIDGET_SEARCH_ACTIVITY_KT = `package dev.starhelm.mobile.widget
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+
+/**
+ * Translucent Floating Quick-Search Overlay right over the Android Home Screen!
+ * Filters cached tasks_json live by title, sourceLabel, tags, repo, or description,
+ * supports 1-tap completion (with Undo snackbar) and tapping any result to open Rich Task Detail.
+ */
+class StarHelmWidgetSearchActivity : Activity() {
+
+    private var queryText: String = ""
+    private var includeShelved: Boolean = false
+    private var isLightTheme: Boolean = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingUndoTaskId = ""
+    private var pendingUndoRestoreStatus = "inbox"
+    private var undoHideRunnable: Runnable? = null
+    private var syncDelayRunnable: Runnable? = null
+
+    private lateinit var countTv: TextView
+    private lateinit var shelvedToggleTv: TextView
+    private lateinit var resultsBox: LinearLayout
+    private lateinit var undoBar: LinearLayout
+    private lateinit var undoMsgTv: TextView
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+    ).toInt()
+
+    private fun roundBg(fillColor: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fillColor)
+            if (strokeDp > 0 && strokeColor != 0) setStroke(dp(strokeDp), strokeColor)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+        )
+        val cfg = StarHelmWidgetStore.getConfig(this)
+        isLightTheme = cfg.isLight()
+
+        val cardBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#F71B202C")
+        val cardStroke = if (isLightTheme) Color.parseColor("#20161B26") else Color.parseColor("#28FFFFFF")
+        val inputBg = if (isLightTheme) Color.parseColor("#EEF2F8") else Color.parseColor("#111622")
+        val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8C95A8")
+
+        val dm = resources.displayMetrics
+        val maxListH = (dm.heightPixels * 0.46f).toInt().coerceAtLeast(dp(220))
+
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#88000000"))
+            setOnClickListener { finish() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setOnApplyWindowInsetsListener { v, insets ->
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+                    v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                    insets
+                }
+            }
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(cardBg, 22, cardStroke, 1)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ).apply {
+                leftMargin = dp(12)
+                rightMargin = dp(12)
+                topMargin = dp(36)
+            }
+        }
+
+        // Search Bar Row
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundBg(inputBg, 13, cardStroke, 1)
+            setPadding(dp(12), dp(4), dp(8), dp(4))
+        }
+        val input = EditText(this).apply {
+            hint = "搜索待办标题、来源或 #标签…"
+            setHintTextColor(mutedTxt)
+            setTextColor(primaryTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            background = null
+            isSingleLine = true
+            setPadding(0, dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    queryText = s?.toString()?.trim().orEmpty()
+                    renderResults()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        val clearBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(mutedTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            setPadding(dp(8), dp(6), dp(6), dp(6))
+            setOnClickListener {
+                if (input.text.isNotEmpty()) {
+                    input.setText("")
+                } else {
+                    finish()
+                }
+            }
+        }
+        searchRow.addView(input)
+        searchRow.addView(clearBtn)
+        card.addView(searchRow)
+
+        // Meta Bar: count + include shelved toggle
+        val metaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(8), dp(2), dp(6))
+        }
+        countTv = TextView(this).apply {
+            setTextColor(mutedTxt)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        shelvedToggleTv = TextView(this).apply {
+            text = "含已搁置"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setOnClickListener {
+                includeShelved = !includeShelved
+                renderResults()
+            }
+        }
+        metaRow.addView(countTv)
+        metaRow.addView(shelvedToggleTv)
+        card.addView(metaRow)
+
+        // Scrollable Results List
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        resultsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(resultsBox)
+        val scrollFrame = object : FrameLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxListH, MeasureSpec.AT_MOST))
+            }
+        }
+        scrollFrame.addView(scroll)
+        card.addView(scrollFrame)
+
+        // Inline Undo Bar
+        undoBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundBg(Color.parseColor("#E614233B"), 12, Color.parseColor("#664C8DFF"), 1)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        undoMsgTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val undoBtn = TextView(this).apply {
+            text = "撤销"
+            setTextColor(Color.parseColor("#7BB4FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(2), dp(4), dp(2))
+            setOnClickListener { undoLastCompletion() }
+        }
+        undoBar.addView(undoMsgTv)
+        undoBar.addView(undoBtn)
+        card.addView(undoBar)
+
+        scrim.addView(card)
+        setContentView(scrim)
+        renderResults()
+
+        input.requestFocus()
+        input.postDelayed({
+            try {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+            } catch (_: Exception) {}
+        }, 120)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        renderResults()
+    }
+
+    override fun onDestroy() {
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        super.onDestroy()
+    }
+
+    private fun completeWithUndo(item: WidgetTaskItem) {
+        syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+
+        pendingUndoTaskId = item.id
+        pendingUndoRestoreStatus = item.status.ifBlank { "inbox" }
+        StarHelmWidgetStore.markTaskCompletedOffline(this, item.id)
+        StarHelmWidgetStore.updateAllWidgetTypes(this)
+
+        val shortTtl = if (item.title.length > 14) item.title.take(14) + "…" else item.title
+        undoMsgTv.text = "已完成「\$shortTtl」"
+        undoBar.visibility = View.VISIBLE
+
+        val hideRun = Runnable {
+            undoBar.visibility = View.GONE
+            pendingUndoTaskId = ""
+        }
+        undoHideRunnable = hideRun
+        mainHandler.postDelayed(hideRun, 4000L)
+
+        val syncRun = Runnable {
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_search_complete", force = true)
+        }
+        syncDelayRunnable = syncRun
+        mainHandler.postDelayed(syncRun, 4200L)
+
+        renderResults()
+    }
+
+    private fun undoLastCompletion() {
+        val tid = pendingUndoTaskId
+        if (tid.isBlank()) return
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingUndoTaskId = ""
+        undoBar.visibility = View.GONE
+        StarHelmWidgetStore.undoOrReopenTaskOffline(this, tid, pendingUndoRestoreStatus)
+        StarHelmWidgetStore.updateAllWidgetTypes(this)
+        StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_search_undo", force = true)
+        Toast.makeText(this, "已撤销完成", Toast.LENGTH_SHORT).show()
+        renderResults()
+    }
+
+    private fun renderResults() {
+        val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F2F4F8")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8C95A8")
+        val accentTxt = if (isLightTheme) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
+        val divCol = if (isLightTheme) Color.parseColor("#12161B26") else Color.parseColor("#14FFFFFF")
+
+        shelvedToggleTv.background = roundBg(
+            if (includeShelved) Color.parseColor("#2B4C8DFF") else Color.parseColor("#14FFFFFF"),
+            8,
+            if (includeShelved) Color.parseColor("#884C8DFF") else 0,
+            if (includeShelved) 1 else 0
+        )
+        shelvedToggleTv.setTextColor(if (includeShelved) accentTxt else mutedTxt)
+
+        val all = StarHelmWidgetStore.loadAllCachedItems(this, includeShelved)
+        val q = queryText.lowercase()
+        val matched = if (q.isEmpty()) {
+            all.take(30)
+        } else {
+            all.filter { item ->
+                item.title.lowercase().contains(q) ||
+                    item.sourceLabel.lowercase().contains(q) ||
+                    item.repoName.lowercase().contains(q) ||
+                    item.tags.any { it.lowercase().contains(q.removePrefix("#")) } ||
+                    item.description.lowercase().contains(q)
+            }.take(40)
+        }
+        countTv.text = if (q.isEmpty()) "共 \${all.size} 条待办（输入关键词实时筛选）" else "匹配 \${matched.size} 条待办"
+
+        resultsBox.removeAllViews()
+        if (matched.isEmpty()) {
+            resultsBox.addView(TextView(this).apply {
+                text = if (q.isEmpty()) "暂无缓存待办" else "未找到匹配「\$queryText」的待办"
+                setTextColor(mutedTxt)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(24), dp(12), dp(24))
+            })
+            return
+        }
+
+        matched.forEachIndexed { idx, item ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+            }
+            val cbColor = when {
+                item.priority >= 5 -> Color.parseColor("#E5534B")
+                item.priority >= 3 -> Color.parseColor("#E3A018")
+                item.priority >= 1 -> Color.parseColor("#4C8DFF")
+                else -> Color.parseColor("#7A808E")
+            }
+            val cb = View(this).apply {
+                background = roundBg(Color.TRANSPARENT, 4, cbColor, 2)
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(10) }
+                setOnClickListener { completeWithUndo(item) }
+            }
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    val i = Intent(this@StarHelmWidgetSearchActivity, StarHelmWidgetTaskDetailActivity::class.java).apply {
+                        putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, item.id)
+                        putExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE, "widget")
+                    }
+                    startActivity(i)
+                }
+            }
+            textCol.addView(TextView(this).apply {
+                text = if (item.pinned) "★ \${item.title}" else item.title
+                setTextColor(primaryTxt)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                isSingleLine = true
+            })
+            val subParts = ArrayList<String>()
+            if (item.status == "shelved") subParts.add("已搁置")
+            if (item.sourceLabel.isNotBlank()) subParts.add(item.sourceLabel)
+            if (item.tags.isNotEmpty()) subParts.add(item.tags.take(2).joinToString(" ") { "#\$it" })
+            if (subParts.isNotEmpty()) {
+                textCol.addView(TextView(this).apply {
+                    text = subParts.joinToString(" · ")
+                    setTextColor(mutedTxt)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    isSingleLine = true
+                })
+            }
+            row.addView(cb)
+            row.addView(textCol)
+            val rightTxt = item.spanLabel.ifBlank { item.dueLabel }
+            if (rightTxt.isNotBlank()) {
+                row.addView(TextView(this).apply {
+                    text = rightTxt
+                    setTextColor(if (item.overdue) Color.parseColor("#F87171") else accentTxt)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(8), 0, 0, 0)
+                })
+            }
+            resultsBox.addView(row)
+            if (idx < matched.size - 1) {
+                resultsBox.addView(View(this).apply {
+                    setBackgroundColor(divCol)
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+                })
+            }
+        }
+    }
+}
+`;
+
 module.exports = {
   WIDGET_CONFIG_ACTIVITY_KT,
   WIDGET_QUICKADD_ACTIVITY_KT,
   WIDGET_CALENDAR_POPUP_ACTIVITY_KT,
   WIDGET_TASK_DETAIL_ACTIVITY_KT,
   WIDGET_VIEW_PICKER_ACTIVITY_KT,
+  WIDGET_SEARCH_ACTIVITY_KT,
 };

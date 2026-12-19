@@ -898,11 +898,14 @@ private class ZoomRotateImageView(
 const WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT = `package dev.starhelm.mobile.widget
 
 import android.app.Activity
+import android.app.DatePickerDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -912,17 +915,21 @@ import android.view.WindowInsets
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.Calendar
 import kotlin.math.abs
 
 /**
  * Commercial-Grade Translucent Floating Task Detail Card over the Home Screen:
  * - Fixed 74% viewport height -> ZERO layout-jump jitter when switching tasks!
  * - Finger-following vertical drag + VelocityTracker + smooth two-stage slide animation!
+ * - Inline editable Priority selector, Due/Span quick reschedule bar, Pin / Shelve / Dispatch AI toolbar
+ *   with multi-station inline picker, and 4s Completion Undo Snackbar!
  * - Full native Markdown rendering for BOTH AI Progress Summary AND Task Description!
  * - Inline Images & Attachments shelf -> tap images for native Zoom/Pan/Rotate Lightbox,
  *   or tap desktop/DingTalk files to open directly in StarHelm FilePreviewModal!
@@ -934,13 +941,27 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
     private var listSource: String = "widget"
     private var isAnimatingSwitch = false
 
+    private var showPriorityEditor = false
+    private var showScheduleEditor = false
+    private var showStationPicker = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastCompletedItem: WidgetTaskItem? = null
+    private var lastCompletedIndex: Int = 0
+    private var undoHideRunnable: Runnable? = null
+    private var syncDelayRunnable: Runnable? = null
+
     private lateinit var cardContainer: LinearLayout
     private lateinit var contentStage: FrameLayout
     private lateinit var bodyScroll: ScrollView
     private lateinit var bodyContent: LinearLayout
     private lateinit var badgeStrip: LinearLayout
+    private lateinit var actionToolbar: LinearLayout
+    private lateinit var stationPickerStrip: LinearLayout
     private lateinit var counterTv: TextView
     private lateinit var swipeHintTv: TextView
+    private lateinit var undoBar: LinearLayout
+    private lateinit var undoMsgTv: TextView
     private lateinit var prevBtn: TextView
     private lateinit var nextBtn: TextView
     private lateinit var doneBtn: TextView
@@ -981,7 +1002,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         }
         val list = loaded.toMutableList()
         if (list.none { it.id == initialId }) {
-            val fallback = StarHelmWidgetStore.loadAllActiveItems(this)
+            val fallback = StarHelmWidgetStore.loadAllCachedItems(this, includeShelved = true)
             if (fallback.any { it.id == initialId }) return fallback.toMutableList()
         }
         return list
@@ -1000,7 +1021,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
         val dm = resources.displayMetrics
         // Fixed card height guarantees ZERO vertical jitter when switching between short and long tasks!
-        val fixedCardH = (dm.heightPixels * 0.74f).toInt().coerceIn(dp(440), dm.heightPixels - dp(96))
+        val fixedCardH = (dm.heightPixels * 0.76f).toInt().coerceIn(dp(460), dm.heightPixels - dp(88))
 
         val scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#92000000"))
@@ -1017,7 +1038,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         cardContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg(Color.parseColor("#F71A1F2B"), 22, Color.parseColor("#2AFFFFFF"), 1)
-            setPadding(dp(18), dp(14), dp(18), dp(16))
+            setPadding(dp(18), dp(14), dp(18), dp(14))
             isClickable = true
             clipChildren = true
             clipToPadding = false
@@ -1035,7 +1056,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(6))
         }
         badgeStrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1060,6 +1081,23 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         topRow.addView(closeTv)
         cardContainer.addView(topRow)
 
+        // Compact Action Toolbar: ★ 置顶 | 搁置 | ⚡ 派给 AI
+        actionToolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        cardContainer.addView(actionToolbar)
+
+        // Inline Multi-Station Picker Strip (hidden until 派给 AI tapped with >1 ready stations)
+        stationPickerStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(6))
+        }
+        cardContainer.addView(stationPickerStrip)
+
         // Clipped Stage for Silky Hardware-Accelerated Slide Transitions
         contentStage = FrameLayout(this).apply {
             clipChildren = true
@@ -1082,13 +1120,42 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         contentStage.addView(bodyScroll)
         cardContainer.addView(contentStage)
 
+        // Inline Completion Undo Snackbar
+        undoBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundBg(Color.parseColor("#E614233B"), 12, Color.parseColor("#664C8DFF"), 1)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        undoMsgTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val undoActionBtn = TextView(this).apply {
+            text = "撤销"
+            setTextColor(Color.parseColor("#7BB4FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(2), dp(4), dp(2))
+            setOnClickListener { undoLastCompletion() }
+        }
+        undoBar.addView(undoMsgTv)
+        undoBar.addView(undoActionBtn)
+        cardContainer.addView(undoBar)
+
         // Subtle Swipe Hint Strip
         swipeHintTv = TextView(this).apply {
             text = "⇅ 上下滑动或点下方箭头切换任务"
             setTextColor(Color.parseColor("#7E8799"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(6), 0, dp(6))
         }
         cardContainer.addView(swipeHintTv)
 
@@ -1164,6 +1231,11 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         bindCurrentTask()
     }
 
+    override fun onDestroy() {
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        super.onDestroy()
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (taskList.size > 1 && !isAnimatingSwitch) {
             when (ev.actionMasked) {
@@ -1185,7 +1257,6 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                         val atTopGoingDown = dy > 0 && !bodyScroll.canScrollVertically(-1)
                         if (atBottomGoingUp || atTopGoingDown) {
                             isDraggingSwitch = true
-                            // Cancel child scroll/press cleanly so there is zero fighting or jitter!
                             val cancelEv = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
                             super.dispatchTouchEvent(cancelEv)
                             cancelEv.recycle()
@@ -1215,7 +1286,6 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                             wantNext -> animateSwitchBy(1)
                             wantPrev -> animateSwitchBy(-1)
                             else -> {
-                                // Silky spring-back
                                 bodyScroll.animate()
                                     .translationY(0f)
                                     .alpha(1f)
@@ -1247,6 +1317,9 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             return
         }
         isAnimatingSwitch = true
+        showPriorityEditor = false
+        showScheduleEditor = false
+        showStationPicker = false
         val travel = dp(86).toFloat()
         val outY = if (delta > 0) -travel else travel
         val inStartY = if (delta > 0) travel else -travel
@@ -1275,16 +1348,103 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
     private fun completeCurrentTask() {
         val item = taskList.getOrNull(currentIdx) ?: return
+        syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+
+        lastCompletedItem = item
+        lastCompletedIndex = currentIdx
         StarHelmWidgetStore.markTaskCompletedOffline(this, item.id)
         StarHelmWidgetStore.updateAllWidgetTypes(this)
-        StarHelmWidgetSyncScheduler.triggerImmediate(this, "widget_detail_complete", force = true)
-        Toast.makeText(this, "已完成：\${item.title}", Toast.LENGTH_SHORT).show()
+
         taskList.removeAt(currentIdx)
-        if (taskList.isEmpty()) {
-            finish()
-            return
+        if (currentIdx >= taskList.size && taskList.isNotEmpty()) currentIdx = taskList.size - 1
+
+        val shortTtl = if (item.title.length > 14) item.title.take(14) + "…" else item.title
+        undoMsgTv.text = "已完成「\$shortTtl」"
+        undoBar.visibility = View.VISIBLE
+
+        val emptyAfter = taskList.isEmpty()
+        val hideRun = Runnable {
+            undoBar.visibility = View.GONE
+            lastCompletedItem = null
+            if (taskList.isEmpty()) finish()
         }
-        if (currentIdx >= taskList.size) currentIdx = taskList.size - 1
+        undoHideRunnable = hideRun
+        mainHandler.postDelayed(hideRun, 4000L)
+
+        val syncRun = Runnable {
+            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_complete", force = true)
+        }
+        syncDelayRunnable = syncRun
+        mainHandler.postDelayed(syncRun, 4200L)
+
+        if (emptyAfter) {
+            bodyContent.removeAllViews()
+            badgeStrip.removeAllViews()
+            actionToolbar.removeAllViews()
+            stationPickerStrip.visibility = View.GONE
+            doneBtn.alpha = 0.4f
+            bodyContent.addView(TextView(this).apply {
+                text = "本列表待办已全部完成 ✨\\n点下方「撤销」可恢复刚刚完成的任务"
+                setTextColor(Color.parseColor("#9AA4B7"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(64), dp(12), dp(40))
+            })
+        } else {
+            showPriorityEditor = false
+            showScheduleEditor = false
+            showStationPicker = false
+            bindCurrentTask()
+        }
+    }
+
+    private fun undoLastCompletion() {
+        val item = lastCompletedItem ?: return
+        undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        lastCompletedItem = null
+        undoBar.visibility = View.GONE
+        doneBtn.alpha = 1f
+
+        StarHelmWidgetStore.undoOrReopenTaskOffline(this, item.id, item.status.ifBlank { "inbox" })
+        StarHelmWidgetStore.updateAllWidgetTypes(this)
+        StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_undo", force = true)
+
+        val insertPos = lastCompletedIndex.coerceIn(0, taskList.size)
+        taskList.add(insertPos, item)
+        currentIdx = insertPos
+        Toast.makeText(this, "已撤销完成", Toast.LENGTH_SHORT).show()
+        bindCurrentTask()
+    }
+
+    private fun applyInlineEdit(startAt: String? = null, due: String? = null, priority: Int? = null, toastMsg: String) {
+        val item = taskList.getOrNull(currentIdx) ?: return
+        val updated = StarHelmWidgetStore.editTaskOffline(
+            this,
+            item.id,
+            startAt = startAt,
+            due = due,
+            priority = priority
+        )
+        if (updated != null) {
+            taskList[currentIdx] = updated
+        }
+        StarHelmWidgetStore.updateAllWidgetTypes(this)
+        StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_edit", force = true)
+        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+        bindCurrentTask()
+    }
+
+    private fun executeDispatch(stationId: String, stationName: String) {
+        val item = taskList.getOrNull(currentIdx) ?: return
+        StarHelmWidgetStore.dispatchTaskOffline(this, item.id, stationId)
+        taskList[currentIdx] = item.copy(status = "queued", stationId = stationId.ifBlank { item.stationId })
+        showStationPicker = false
+        StarHelmWidgetStore.updateAllWidgetTypes(this)
+        StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_dispatch", force = true)
+        val msg = if (stationName.isNotBlank()) "已派给 \$stationName" else "已排队派发给 AI"
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         bindCurrentTask()
     }
 
@@ -1299,6 +1459,20 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { rightMargin = dp(6) }
+    }
+
+    private fun makeToolbarChip(label: String, txtColor: Int, bgColor: Int, strokeColor: Int = 0, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        setTextColor(txtColor)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        typeface = Typeface.DEFAULT_BOLD
+        background = roundBg(bgColor, 9, strokeColor, if (strokeColor != 0) 1 else 0)
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        isSingleLine = true
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) }
+        setOnClickListener { onClick() }
     }
 
     private fun makeMetaRow(label: String, value: String, valColor: Int = Color.parseColor("#E2E8F0")): LinearLayout {
@@ -1335,7 +1509,9 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
     private fun bindCurrentTask() {
         val item = taskList.getOrNull(currentIdx) ?: return
+        doneBtn.alpha = 1f
 
+        // 1. Top Badges (Priority badge is clickable for inline editing!)
         badgeStrip.removeAllViews()
         val stLabel = when (item.status) {
             "running" -> "执行中"
@@ -1344,29 +1520,40 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             "needs_me" -> "待拍板"
             "paused" -> "已暂停"
             "failed" -> "失败"
+            "shelved" -> "已搁置"
             else -> "待派发"
         }
         badgeStrip.addView(makeBadge(stLabel, Color.parseColor("#7BB4FF"), Color.parseColor("#284C8DFF")))
 
         val prioTxt = when {
-            item.priority >= 5 -> "高优先级"
-            item.priority >= 3 -> "中优先级"
-            item.priority >= 1 -> "低优先级"
-            else -> ""
+            item.priority >= 5 -> "紧急 ▾"
+            item.priority >= 4 -> "高优 ▾"
+            item.priority >= 3 -> "中优 ▾"
+            item.priority >= 1 -> "低优 ▾"
+            else -> "无优先级 ▾"
         }
-        if (prioTxt.isNotEmpty()) {
-            val pCol = when {
-                item.priority >= 5 -> Color.parseColor("#F87171")
-                item.priority >= 3 -> Color.parseColor("#FBBF24")
-                else -> Color.parseColor("#60A5FA")
-            }
-            val pBg = when {
-                item.priority >= 5 -> Color.parseColor("#3B1F26")
-                item.priority >= 3 -> Color.parseColor("#382C16")
-                else -> Color.parseColor("#1D2E4D")
-            }
-            badgeStrip.addView(makeBadge(prioTxt, pCol, pBg))
+        val pCol = when {
+            item.priority >= 5 -> Color.parseColor("#F87171")
+            item.priority >= 4 -> Color.parseColor("#FB923C")
+            item.priority >= 3 -> Color.parseColor("#FBBF24")
+            item.priority >= 1 -> Color.parseColor("#60A5FA")
+            else -> Color.parseColor("#94A3B8")
         }
+        val pBg = when {
+            item.priority >= 5 -> Color.parseColor("#3B1F26")
+            item.priority >= 4 -> Color.parseColor("#3B2818")
+            item.priority >= 3 -> Color.parseColor("#382C16")
+            item.priority >= 1 -> Color.parseColor("#1D2E4D")
+            else -> Color.parseColor("#1AFFFFFF")
+        }
+        val prioBadge = makeBadge(prioTxt, pCol, pBg).apply {
+            setOnClickListener {
+                showPriorityEditor = !showPriorityEditor
+                bindCurrentTask()
+            }
+        }
+        badgeStrip.addView(prioBadge)
+
         val srcBadgeTxt = item.sourceLabel.ifBlank {
             when (item.source) {
                 "dingtalk" -> "钉钉"
@@ -1377,7 +1564,89 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             }
         }
         if (srcBadgeTxt.isNotBlank()) {
-            badgeStrip.addView(makeBadge(srcBadgeTxt.take(10), Color.parseColor("#CBD5E1"), Color.parseColor("#18FFFFFF")))
+            badgeStrip.addView(makeBadge(srcBadgeTxt.take(8), Color.parseColor("#CBD5E1"), Color.parseColor("#18FFFFFF")))
+        }
+
+        // 2. Action Toolbar: ★ 置顶 | 搁置 | ⚡ 派给 AI
+        actionToolbar.removeAllViews()
+        actionToolbar.addView(
+            makeToolbarChip(
+                if (item.pinned) "★ 已置顶" else "★ 置顶",
+                if (item.pinned) Color.parseColor("#FBBF24") else Color.parseColor("#CBD5E1"),
+                if (item.pinned) Color.parseColor("#33FBBF24") else Color.parseColor("#14FFFFFF"),
+                if (item.pinned) Color.parseColor("#88FBBF24") else 0
+            ) {
+                val nextPinned = StarHelmWidgetStore.togglePinTaskOffline(this, item.id)
+                taskList[currentIdx] = item.copy(pinned = nextPinned)
+                StarHelmWidgetStore.updateAllWidgetTypes(this)
+                StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_pin", force = true)
+                Toast.makeText(this, if (nextPinned) "已置顶" else "已取消置顶", Toast.LENGTH_SHORT).show()
+                bindCurrentTask()
+            }
+        )
+        if (item.status != "shelved") {
+            actionToolbar.addView(
+                makeToolbarChip(
+                    "搁置",
+                    Color.parseColor("#CBD5E1"),
+                    Color.parseColor("#14FFFFFF")
+                ) {
+                    StarHelmWidgetStore.shelveTaskOffline(this, item.id)
+                    StarHelmWidgetStore.updateAllWidgetTypes(this)
+                    StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_shelve", force = true)
+                    Toast.makeText(this, "已搁置：\${item.title}", Toast.LENGTH_SHORT).show()
+                    taskList.removeAt(currentIdx)
+                    if (taskList.isEmpty()) {
+                        finish()
+                    } else {
+                        if (currentIdx >= taskList.size) currentIdx = taskList.size - 1
+                        bindCurrentTask()
+                    }
+                }
+            )
+        }
+        val readyStations = StarHelmWidgetStore.loadStations(this).filter { it.ready }
+        actionToolbar.addView(
+            makeToolbarChip(
+                "⚡ 派给 AI",
+                Color.parseColor("#93C5FD"),
+                Color.parseColor("#244C8DFF"),
+                Color.parseColor("#554C8DFF")
+            ) {
+                if (readyStations.size > 1) {
+                    showStationPicker = !showStationPicker
+                    bindCurrentTask()
+                } else {
+                    val st = readyStations.firstOrNull()
+                    executeDispatch(st?.id.orEmpty(), st?.name.orEmpty())
+                }
+            }
+        )
+
+        // Multi-station inline picker when >1 ready stations
+        stationPickerStrip.removeAllViews()
+        if (showStationPicker && readyStations.size > 1) {
+            stationPickerStrip.visibility = View.VISIBLE
+            stationPickerStrip.addView(TextView(this).apply {
+                text = "选工位:"
+                setTextColor(Color.parseColor("#8C95A8"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, 0, dp(6), 0)
+            })
+            val hs = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val inner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (st in readyStations) {
+                inner.addView(makeToolbarChip(st.name, Color.parseColor("#86EFAC"), Color.parseColor("#2222C55E"), Color.parseColor("#6622C55E")) {
+                    executeDispatch(st.id, st.name)
+                })
+            }
+            hs.addView(inner)
+            stationPickerStrip.addView(hs)
+        } else {
+            stationPickerStrip.visibility = View.GONE
         }
 
         val multi = taskList.size > 1
@@ -1391,17 +1660,60 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         bodyContent.removeAllViews()
         bodyScroll.scrollTo(0, 0)
 
+        // Inline Priority Editor Strip (toggled by clicking priority badge)
+        if (showPriorityEditor) {
+            val prioCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundBg(Color.parseColor("#161D2C"), 12, Color.parseColor("#334C8DFF"), 1)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            listOf(0 to "无", 1 to "低", 3 to "中", 4 to "高", 5 to "紧急").forEach { (pVal, lbl) ->
+                val active = item.priority == pVal
+                val col = when (pVal) {
+                    5 -> Color.parseColor("#F87171")
+                    4 -> Color.parseColor("#FB923C")
+                    3 -> Color.parseColor("#FBBF24")
+                    1 -> Color.parseColor("#60A5FA")
+                    else -> Color.parseColor("#94A3B8")
+                }
+                prioCard.addView(TextView(this).apply {
+                    text = lbl
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setTextColor(if (active) Color.WHITE else col)
+                    background = roundBg(
+                        if (active) col else Color.parseColor("#14FFFFFF"),
+                        8
+                    )
+                    setPadding(dp(6), dp(6), dp(6), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (pVal != 5) rightMargin = dp(5)
+                    }
+                    setOnClickListener {
+                        showPriorityEditor = false
+                        applyInlineEdit(priority = pVal, toastMsg = "优先级已设为\$lbl")
+                    }
+                })
+            }
+            bodyContent.addView(prioCard)
+        }
+
         // 1. Full Multi-line Title
         bodyContent.addView(TextView(this).apply {
-            text = item.title
+            text = if (item.pinned) "★ \${item.title}" else item.title
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
             typeface = Typeface.DEFAULT_BOLD
             setLineSpacing(dp(3).toFloat(), 1f)
-            setPadding(0, dp(2), 0, dp(12))
+            setPadding(0, dp(2), 0, dp(10))
         })
 
-        // 2. Structured Metadata Card (deduplicated due time!)
+        // 2. Structured Metadata Card (clickable Due/Span row for inline quick-reschedule!)
         val metaCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg(Color.parseColor("#121722"), 14, Color.parseColor("#18FFFFFF"), 1)
@@ -1411,6 +1723,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             ).apply { bottomMargin = dp(10) }
         }
         val dueDisplay = when {
+            item.spanLabel.isNotBlank() -> "\${item.startYmd} ~ \${item.dueYmd}"
             item.dueAt.isNotBlank() && item.dueLabel.isNotBlank() && !item.dueAt.contains(item.dueLabel) ->
                 "\${item.dueAt}（\${item.dueLabel}）"
             item.dueAt.isNotBlank() -> item.dueAt
@@ -1420,11 +1733,101 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             else -> "未设置"
         }
         val overdueTag = if (item.overdue) " · 已逾期" else ""
-        metaCard.addView(makeMetaRow(
-            "截止时间",
-            dueDisplay + overdueTag,
-            if (item.overdue) Color.parseColor("#F87171") else Color.parseColor("#93C5FD")
-        ))
+        val dueRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            setOnClickListener {
+                showScheduleEditor = !showScheduleEditor
+                bindCurrentTask()
+            }
+        }
+        dueRow.addView(TextView(this).apply {
+            text = if (item.spanLabel.isNotBlank()) "排期范围" else "截止时间"
+            setTextColor(Color.parseColor("#8C95A8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            layoutParams = LinearLayout.LayoutParams(dp(72), LinearLayout.LayoutParams.WRAP_CONTENT)
+        })
+        dueRow.addView(TextView(this).apply {
+            text = dueDisplay + overdueTag
+            setTextColor(if (item.overdue) Color.parseColor("#F87171") else Color.parseColor("#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        dueRow.addView(TextView(this).apply {
+            text = if (showScheduleEditor) "收起 ▴" else "改期 ▾"
+            setTextColor(Color.parseColor("#7BB4FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(6), dp(2), 0, dp(2))
+        })
+        metaCard.addView(dueRow)
+
+        // Inline Quick-Reschedule Bar inside metaCard
+        if (showScheduleEditor) {
+            val now = Calendar.getInstance()
+            val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+            val tomCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 1) }
+            val tomYmd = StarHelmWidgetStore.formatYmd(tomCal.get(Calendar.YEAR), tomCal.get(Calendar.MONTH), tomCal.get(Calendar.DAY_OF_MONTH))
+            val wkCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 7) }
+            val nextWeekYmd = StarHelmWidgetStore.formatYmd(wkCal.get(Calendar.YEAR), wkCal.get(Calendar.MONTH), wkCal.get(Calendar.DAY_OF_MONTH))
+            val clock = StarHelmWidgetStore.extractClockTime(item.dueAt)
+
+            fun withClock(ymd: String): String = if (clock.isNotBlank()) "\$ymd \$clock" else ymd
+
+            val schedScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                setPadding(0, dp(6), 0, dp(6))
+            }
+            val schedInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            schedInner.addView(makeToolbarChip("今天", Color.parseColor("#93C5FD"), Color.parseColor("#244C8DFF")) {
+                showScheduleEditor = false
+                applyInlineEdit(due = withClock(todayYmd), toastMsg = "已改到今天")
+            })
+            schedInner.addView(makeToolbarChip("明天", Color.parseColor("#93C5FD"), Color.parseColor("#244C8DFF")) {
+                showScheduleEditor = false
+                applyInlineEdit(due = withClock(tomYmd), toastMsg = "已改到明天")
+            })
+            schedInner.addView(makeToolbarChip("下周", Color.parseColor("#93C5FD"), Color.parseColor("#244C8DFF")) {
+                showScheduleEditor = false
+                applyInlineEdit(due = withClock(nextWeekYmd), toastMsg = "已改到下周")
+            })
+            schedInner.addView(makeToolbarChip("设开始日", Color.parseColor("#C7D2FE"), Color.parseColor("#2A6366F1")) {
+                val base = Calendar.getInstance()
+                DatePickerDialog(
+                    this@StarHelmWidgetTaskDetailActivity,
+                    { _, y, m, d ->
+                        val pickedStart = StarHelmWidgetStore.formatYmd(y, m, d)
+                        showScheduleEditor = false
+                        applyInlineEdit(startAt = pickedStart, toastMsg = "开始日期已设为 \$pickedStart")
+                    },
+                    base.get(Calendar.YEAR),
+                    base.get(Calendar.MONTH),
+                    base.get(Calendar.DAY_OF_MONTH)
+                ).show()
+            })
+            schedInner.addView(makeToolbarChip("选截止日", Color.parseColor("#E2E8F0"), Color.parseColor("#1AFFFFFF")) {
+                val base = Calendar.getInstance()
+                DatePickerDialog(
+                    this@StarHelmWidgetTaskDetailActivity,
+                    { _, y, m, d ->
+                        val pickedDue = StarHelmWidgetStore.formatYmd(y, m, d)
+                        showScheduleEditor = false
+                        applyInlineEdit(due = withClock(pickedDue), toastMsg = "截止日期已设为 \$pickedDue")
+                    },
+                    base.get(Calendar.YEAR),
+                    base.get(Calendar.MONTH),
+                    base.get(Calendar.DAY_OF_MONTH)
+                ).show()
+            })
+            schedInner.addView(makeToolbarChip("清除", Color.parseColor("#FCA5A5"), Color.parseColor("#26E5534B")) {
+                showScheduleEditor = false
+                applyInlineEdit(startAt = "", due = "", toastMsg = "已清除排期")
+            })
+            schedScroll.addView(schedInner)
+            metaCard.addView(schedScroll)
+        }
+
         val srcParts = listOf(item.sourceLabel, item.sourceStatus, item.sourceAssignee).filter { it.isNotBlank() }
         if (srcParts.isNotEmpty()) {
             metaCard.addView(makeMetaRow("来源信息", srcParts.joinToString(" · ")))

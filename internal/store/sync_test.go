@@ -2003,3 +2003,74 @@ func TestSharedAppSettingsClearAndRemotePeerFilterOwnership(t *testing.T) {
 		t.Fatalf("expected IsFieldOwnedByRemotePeer=false when no clock exists on B")
 	}
 }
+
+func TestDeleteDuplicateSharedSyncKeySkipsGlobalTombstone(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	seq := 0
+	st.SetSyncRecorder("host-dedup", func() string {
+		seq++
+		return fmt.Sprintf("0000000000000500-%04d-host-dedup", seq)
+	})
+	anchor := "dingtalk:cid-abc:msg-xyz"
+	winner := domain.Task{
+		ID:             "dt_winner",
+		Source:         domain.SourceDingTalkDida,
+		ExternalID:     "dida-winner",
+		DingTalkAnchor: anchor,
+		Title:          "Canonical DingTalk task",
+		Status:         domain.StatusInbox,
+	}
+	loser := domain.Task{
+		ID:             "dt_loser",
+		Source:         domain.SourceDingTalkDida,
+		ExternalID:     "dida-loser",
+		DingTalkAnchor: anchor,
+		Title:          "Duplicate DingTalk task",
+		Status:         domain.StatusInbox,
+	}
+	if err := st.SaveTask(ctx, winner); err != nil {
+		t.Fatalf("SaveTask winner: %v", err)
+	}
+	if err := st.SaveTask(ctx, loser); err != nil {
+		t.Fatalf("SaveTask loser: %v", err)
+	}
+	opsBefore, _ := st.ListPendingSyncOps(ctx, 200)
+	var ids []string
+	for _, op := range opsBefore {
+		ids = append(ids, op.OpID)
+	}
+	_ = st.MarkSyncOpsUploaded(ctx, ids)
+
+	// Deleting loser while winner still shares the same DingTalkAnchor must NOT emit a global sync tombstone!
+	if _, _, err := st.DeleteTask(ctx, loser.ID, true, nil); err != nil {
+		t.Fatalf("DeleteTask loser: %v", err)
+	}
+	opsAfter, _ := st.ListPendingSyncOps(ctx, 200)
+	for _, op := range opsAfter {
+		if op.EntityType == "tombstone" {
+			t.Fatalf("unexpected global tombstone op emitted while winner still shares DingTalkAnchor: %+v", op)
+		}
+	}
+	if tb, _ := st.IsSyncTombstoned(ctx, "task", ComputeTaskSyncKey(winner)); tb {
+		t.Fatalf("winner sync_key must NOT be in sync_tombstones after deleting duplicate loser")
+	}
+	// RecordLocalExternalDeleteTombstone blocks local re-import of loser ExternalID without emitting sync_tombstones.
+	if err := st.RecordLocalExternalDeleteTombstone(ctx, loser.Source, loser.ExternalID); err != nil {
+		t.Fatalf("RecordLocalExternalDeleteTombstone: %v", err)
+	}
+	if del, _ := st.IsExternalTaskDeleted(ctx, loser.Source, loser.ExternalID); !del {
+		t.Fatalf("expected loser external_id to be locally tombstoned")
+	}
+	// Deleting the last remaining row (winner) MUST emit the global tombstone normally.
+	if _, _, err := st.DeleteTask(ctx, winner.ID, true, nil); err != nil {
+		t.Fatalf("DeleteTask winner: %v", err)
+	}
+	if tb, _ := st.IsSyncTombstoned(ctx, "task", ComputeTaskSyncKey(winner)); !tb {
+		t.Fatalf("expected winner sync_key to be tombstoned once no surviving row shares it")
+	}
+}

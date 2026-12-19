@@ -2965,8 +2965,17 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 	if op.EntityType == "task" || op.EntityType == "code_review" || op.EntityType == "automation" || op.EntityType == "chat" {
 		var tbHLC string
 		if qErr := tx.QueryRowContext(ctx, `SELECT deleted_hlc FROM sync_tombstones WHERE entity_type = ? AND sync_key = ?`,
-			op.EntityType, effectiveKey).Scan(&tbHLC); qErr == nil && tbHLC != "" && tbHLC >= op.HLC {
-			return false, false, nil
+			op.EntityType, effectiveKey).Scan(&tbHLC); qErr == nil && tbHLC != "" {
+			if tbHLC >= op.HLC {
+				return false, false, nil
+			}
+			// Strictly newer mutation resurrects the entity: clear the superseded tombstone so future
+			// source syncs no longer treat the resurrected entity as deleted.
+			_, _ = tx.ExecContext(ctx, `DELETE FROM sync_tombstones WHERE entity_type = ? AND sync_key = ? AND deleted_hlc < ?`,
+				op.EntityType, effectiveKey, op.HLC)
+			if op.EntityType == "task" {
+				_, _ = tx.ExecContext(ctx, `DELETE FROM deleted_task_tombstones WHERE external_id = ?`, effectiveKey)
+			}
 		}
 	}
 
