@@ -11,11 +11,18 @@ import type {
 
 export const LIVE_CONTROL_ACTIONS = new Set<string>([
   'mobile.getTaskScreen',
+  'mobile.getTaskDetail',
   'mobile.replyCheckpoint',
   'mobile.sendSteer',
+  'mobile.sendTerminalInput',
   'mobile.cancelCurrentTurn',
   'mobile.abortTask',
   'mobile.adviseCheckpoint',
+  'mobile.reviewRework',
+  'mobile.reviewAccept',
+  'mobile.enqueueMessage',
+  'mobile.withdrawQueued',
+  'mobile.attachImage',
 ]);
 
 export function isLiveControlAction(action: string): boolean {
@@ -89,10 +96,111 @@ export function buildSpaceFailoverOrder(
 }
 
 export interface SpaceRouteContext {
-  task?: Pick<MobileTaskSummary | MobileTaskDetail, 'ownerHostId' | 'ownerHostName' | 'targetHostId'> | null;
+  task?: Partial<
+    Pick<MobileTaskSummary | MobileTaskDetail, 'id' | 'syncKey' | 'ownerHostId' | 'ownerHostName' | 'targetHostId'>
+  > | null;
   ownerHostId?: string;
   targetHostId?: string;
   preferredHostId?: string;
+}
+
+export interface SyncKeyLookupSources {
+  selectedTask?: Pick<MobileTaskDetail, 'id' | 'syncKey'> | null;
+  tasks?: ReadonlyArray<Pick<MobileTaskSummary, 'id' | 'syncKey'>> | null;
+}
+
+export function resolveSyncKeyForTaskId(
+  taskId: string,
+  ctx?: SpaceRouteContext,
+  lookup?: SyncKeyLookupSources,
+): string {
+  const tid = String(taskId || '').trim();
+  const ctxTask = ctx?.task;
+  const ctxSk = String(ctxTask?.syncKey || '').trim();
+  if (ctxSk && (!tid || !ctxTask?.id || ctxTask.id === tid)) {
+    return ctxSk;
+  }
+  if (tid) {
+    if (lookup?.selectedTask?.id === tid && String(lookup.selectedTask.syncKey || '').trim()) {
+      return String(lookup.selectedTask.syncKey).trim();
+    }
+    if (Array.isArray(lookup?.tasks)) {
+      const hit = lookup.tasks.find(t => t && t.id === tid && String(t.syncKey || '').trim());
+      if (hit?.syncKey) return String(hit.syncKey).trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Automatically attaches `syncKey` (for single-task RPCs containing `taskId`) and `syncKeys`
+ * (for batch/single `mobile.dispatchTask` containing `taskIds`) so cross-PC RPCs always resolve
+ * to the exact task even when local SQLite task IDs differ between desktops.
+ */
+export function enrichSpaceRoutedPayload(
+  action: string,
+  payload: Record<string, unknown>,
+  ctx?: SpaceRouteContext,
+  lookup?: SyncKeyLookupSources,
+): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object') return payload;
+  const cleanAction = String(action || '').trim();
+  let next: Record<string, unknown> | null = null;
+
+  if (cleanAction === 'mobile.dispatchTask' && Array.isArray(payload.taskIds) && payload.taskIds.length > 0) {
+    const taskIds = payload.taskIds;
+    const existingSyncKeys = Array.isArray(payload.syncKeys) ? payload.syncKeys : [];
+    const needsFill =
+      existingSyncKeys.length !== taskIds.length ||
+      existingSyncKeys.some(
+        (sk, i) => !String(sk || '').trim() && Boolean(resolveSyncKeyForTaskId(String(taskIds[i] || ''), ctx, lookup)),
+      );
+    if (needsFill) {
+      const filled = taskIds.map((rawId, idx) => {
+        const existing = String(existingSyncKeys[idx] || '').trim();
+        if (existing) return existing;
+        return resolveSyncKeyForTaskId(String(rawId || ''), ctx, lookup);
+      });
+      next = { ...(next || payload), syncKeys: filled };
+    }
+  }
+
+  const rawTaskId = typeof payload.taskId === 'string' ? payload.taskId.trim() : '';
+  const rawSyncKey = typeof payload.syncKey === 'string' ? payload.syncKey.trim() : '';
+  if (rawTaskId && !rawSyncKey) {
+    const resolved = resolveSyncKeyForTaskId(rawTaskId, ctx, lookup);
+    if (resolved) {
+      next = { ...(next || payload), syncKey: resolved };
+    }
+  }
+
+  return next || payload;
+}
+
+export function isMatchingTaskDetail(
+  det: Pick<MobileTaskDetail, 'id' | 'syncKey'> | null | undefined,
+  expected: { id?: string; syncKey?: string } | null | undefined,
+): boolean {
+  if (!det?.id || !expected) return false;
+  const expId = String(expected.id || '').trim();
+  if (expId && det.id === expId) return true;
+  const detSk = String(det.syncKey || '').trim();
+  const expSk = String(expected.syncKey || '').trim();
+  return Boolean(detSk && expSk && detSk === expSk);
+}
+
+export function alignTaskDetailToLocalId(
+  det: MobileTaskDetail,
+  localTaskId?: string,
+  fallbackSyncKey?: string,
+): MobileTaskDetail {
+  const cleanLocalId = String(localTaskId || '').trim();
+  const cleanSyncKey = String(det.syncKey || fallbackSyncKey || '').trim();
+  return {
+    ...det,
+    id: cleanLocalId || det.id,
+    ...(cleanSyncKey ? { syncKey: cleanSyncKey } : {}),
+  };
 }
 
 export interface SpaceRouteDecision {
@@ -147,15 +255,43 @@ export async function drainPendingOutbox(
 
     let drained = 0;
     let failed = 0;
+    const createdTaskIdBySyncKey = new Map<string, string>();
 
     for (const item of candidates) {
-      try {
-        const rawPayload = { ...(item.payload || {}) };
-        const dispatchAfter = Boolean(rawPayload.dispatchAfter);
-        if ('dispatchAfter' in rawPayload) {
-          delete rawPayload.dispatchAfter;
+      const rawPayload = { ...(item.payload || {}) };
+      const dispatchAfter = Boolean(rawPayload.dispatchAfter);
+      if ('dispatchAfter' in rawPayload) {
+        delete rawPayload.dispatchAfter;
+      }
+      const itemSyncKey = String(
+        item.syncKey ||
+          (typeof rawPayload.syncKey === 'string' ? rawPayload.syncKey : '') ||
+          (item.action === 'mobile.createTask' ? `local:mob_${item.clientRequestId}` : ''),
+      ).trim();
+      if (itemSyncKey && !rawPayload.syncKey) {
+        rawPayload.syncKey = itemSyncKey;
+      }
+      if (itemSyncKey && item.action !== 'mobile.createTask') {
+        const createdTid = createdTaskIdBySyncKey.get(itemSyncKey);
+        if (createdTid) {
+          const curTid = typeof rawPayload.taskId === 'string' ? rawPayload.taskId.trim() : '';
+          if (!curTid || curTid === itemSyncKey) {
+            rawPayload.taskId = createdTid;
+          }
         }
-        const res = await client.call<{ task?: { id: string }; id?: string }>(
+      }
+      if (item.action === 'mobile.dispatchTask') {
+        const curStation = typeof rawPayload.stationId === 'string' ? rawPayload.stationId.trim() : '';
+        if (!curStation && opts.defaultStationId) {
+          rawPayload.stationId = opts.defaultStationId;
+        }
+        if (!rawPayload.stationId) {
+          failed++;
+          continue;
+        }
+      }
+      try {
+        const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
           item.action,
           rawPayload,
           {
@@ -164,13 +300,21 @@ export async function drainPendingOutbox(
             timeoutMs: 12_000,
           },
         );
-        if (item.action === 'mobile.createTask' && dispatchAfter && opts.defaultStationId) {
+        if (item.action === 'mobile.createTask') {
           const tid = res?.task?.id || res?.id;
-          if (tid) {
+          const createdSk = String(res?.task?.syncKey || itemSyncKey || '').trim();
+          if (tid && createdSk) {
+            createdTaskIdBySyncKey.set(createdSk, tid);
+          }
+          if (dispatchAfter && (tid || createdSk) && opts.defaultStationId) {
             await client
               .call(
                 'mobile.dispatchTask',
-                { taskId: tid, stationId: opts.defaultStationId },
+                {
+                  ...(tid ? { taskId: tid } : {}),
+                  ...(createdSk ? { syncKey: createdSk } : {}),
+                  stationId: opts.defaultStationId,
+                },
                 {
                   idempotent: true,
                   clientRequestId: `${item.clientRequestId}:dispatch`,
@@ -184,8 +328,13 @@ export async function drainPendingOutbox(
         drained++;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        // Keep fresh offline-mailbox follow-up attachImage/dispatchTask items until desktop pulls the mailbox op
+        const isFreshOfflineFollowup =
+          Boolean(itemSyncKey && itemSyncKey.startsWith('local:mob_')) &&
+          (item.action === 'mobile.attachImage' || item.action === 'mobile.dispatchTask') &&
+          Date.now() - (item.createdAt || 0) < 15 * 60 * 1000;
         // Drop unrecoverable "not found" items on close/edit so queue never blocks forever
-        if (item.action !== 'mobile.createTask' && /不存在|not found/i.test(msg)) {
+        if (item.action !== 'mobile.createTask' && !isFreshOfflineFollowup && /不存在|not found/i.test(msg)) {
           await opts.remove(item.clientRequestId);
         } else {
           failed++;

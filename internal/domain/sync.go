@@ -251,16 +251,33 @@ type LocalRepoMapping struct {
 
 // SyncPeerProfile is the decrypted hosts/<hostId>/profile.enc summary.
 type SyncPeerProfile struct {
-	HostID         string    `json:"hostId"`
-	HostName       string    `json:"hostName"`
-	Role           string    `json:"role"`
-	Online         bool      `json:"online,omitempty"`
-	ConnectEnabled *bool     `json:"connectEnabled,omitempty"`
-	ActiveRuns     int       `json:"activeRuns,omitempty"`
-	LastHeartbeat  time.Time `json:"lastHeartbeat"`
-	ConnectRoutes  []string  `json:"connectRoutes,omitempty"`
-	MappedRepos    []string  `json:"mappedRepos,omitempty"`
-	AppVersion     string    `json:"appVersion,omitempty"`
+	HostID              string    `json:"hostId"`
+	HostName            string    `json:"hostName"`
+	Role                string    `json:"role"`
+	Online              bool      `json:"online,omitempty"`
+	ConnectEnabled      *bool     `json:"connectEnabled,omitempty"`
+	ActiveRuns          int       `json:"activeRuns,omitempty"`
+	LastHeartbeat       time.Time `json:"lastHeartbeat"`
+	ConnectRoutes       []string  `json:"connectRoutes,omitempty"`
+	MappedRepos         []string  `json:"mappedRepos,omitempty"`
+	AppVersion          string    `json:"appVersion,omitempty"`
+	UpdateState         string    `json:"updateState,omitempty"`
+	UpdateProgress      int       `json:"updateProgress,omitempty"`
+	UpdateTargetVersion string    `json:"updateTargetVersion,omitempty"`
+	UpdateError         string    `json:"updateError,omitempty"`
+	UpdateUpdatedAt     time.Time `json:"updateUpdatedAt,omitempty"`
+}
+
+// RemoteUpdateCommand instructs a target host to trigger self-update via the encrypted sync mailbox channel.
+type RemoteUpdateCommand struct {
+	RequestID           string    `json:"requestId"`
+	TargetHostID        string    `json:"targetHostId"`
+	TargetVersion       string    `json:"targetVersion,omitempty"`
+	Force               bool      `json:"force,omitempty"`
+	RequestedByHostID   string    `json:"requestedByHostId,omitempty"`
+	RequestedByHostName string    `json:"requestedByHostName,omitempty"`
+	RequestedAt         time.Time `json:"requestedAt"`
+	ExpiresAt           time.Time `json:"expiresAt"`
 }
 
 // SyncDryRunPreview summarizes what will happen when a host with existing data joins a Sync Space.

@@ -1022,7 +1022,7 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 
 	// 1. Batch-load attachments for non-archived tasks only
 	attRows, err := s.rdb().QueryContext(ctx, `
-SELECT a.id, a.task_id, a.name, a.stored_path, a.size_bytes, a.mime_type, a.delivered, a.created_at
+SELECT a.id, a.task_id, a.name, a.stored_path, a.size_bytes, a.mime_type, a.delivered, a.blob_sha256, a.created_at
 FROM task_attachments a
 INNER JOIN tasks t ON t.id = a.task_id
 WHERE t.status != 'archived'
@@ -1034,7 +1034,7 @@ ORDER BY a.created_at ASC`)
 		var a domain.Attachment
 		var deliv int
 		var tsStr string
-		if scanErr := attRows.Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &tsStr); scanErr == nil {
+		if scanErr := attRows.Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &a.BlobSHA256, &tsStr); scanErr == nil {
 			a.Delivered = deliv != 0
 			a.CreatedAt, _ = time.Parse(time.RFC3339Nano, tsStr)
 			if idx, ok := idxByID[a.TaskID]; ok {
@@ -1187,10 +1187,10 @@ DELETE FROM task_steps WHERE task_id = ? AND id NOT IN (
 	return id, nil
 }
 
-func resolveAllCheckpointsTx(ctx context.Context, tx *sql.Tx, taskID, resolution string, now time.Time) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, payload_json FROM task_checkpoints WHERE task_id = ? AND resolved = 0`, taskID)
+func resolveAllCheckpointsLocalTx(ctx context.Context, tx *sql.Tx, taskID, resolution string, now time.Time) ([]domain.Checkpoint, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, payload_json FROM task_checkpoints WHERE task_id = ? AND resolved = 0 ORDER BY created_at ASC`, taskID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	type item struct {
 		id  string
@@ -1204,6 +1204,7 @@ func resolveAllCheckpointsTx(ctx context.Context, tx *sql.Tx, taskID, resolution
 		}
 	}
 	_ = rows.Close()
+	resolved := make([]domain.Checkpoint, 0, len(pending))
 	for _, it := range pending {
 		var cp domain.Checkpoint
 		if json.Unmarshal([]byte(it.raw), &cp) == nil {
@@ -1211,12 +1212,26 @@ func resolveAllCheckpointsTx(ctx context.Context, tx *sql.Tx, taskID, resolution
 			cp.Resolution = resolution
 			if b, mErr := json.Marshal(cp); mErr == nil {
 				_, _ = tx.ExecContext(ctx, `UPDATE task_checkpoints SET resolved = 1, payload_json = ? WHERE id = ?`, string(b), it.id)
+				resolved = append(resolved, cp)
 				continue
 			}
 		}
 		_, _ = tx.ExecContext(ctx, `UPDATE task_checkpoints SET resolved = 1 WHERE id = ?`, it.id)
+		resolved = append(resolved, domain.Checkpoint{ID: it.id, TaskID: taskID, ResolvedAt: &now, Resolution: resolution})
 	}
-	return nil
+	return resolved, nil
+}
+
+func (s *Store) resolveAllCheckpointsTx(ctx context.Context, tx *sql.Tx, taskID, resolution string, now time.Time) error {
+	resolved, err := resolveAllCheckpointsLocalTx(ctx, tx, taskID, resolution, now)
+	if err != nil {
+		return err
+	}
+	if len(resolved) == 0 {
+		return nil
+	}
+	lastCP := resolved[len(resolved)-1]
+	return s.recordCheckpointOpTx(ctx, tx, taskID, &lastCP, true, resolution, &now)
 }
 
 // ResolveAllCheckpoints marks all unresolved checkpoints for taskID as resolved (used on abort/close/re-dispatch).
@@ -1226,7 +1241,7 @@ func (s *Store) ResolveAllCheckpoints(ctx context.Context, taskID, resolution st
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := resolveAllCheckpointsTx(ctx, tx, taskID, resolution, time.Now().UTC()); err != nil {
+	if err := s.resolveAllCheckpointsTx(ctx, tx, taskID, resolution, time.Now().UTC()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1327,7 +1342,7 @@ ON CONFLICT(id) DO UPDATE SET
 		if err := saveOne(&pairs[i].after); err != nil {
 			return err
 		}
-		if err := resolveAllCheckpointsTx(ctx, tx, pairs[i].after.ID, "merged_into_batch", now); err != nil {
+		if err := s.resolveAllCheckpointsTx(ctx, tx, pairs[i].after.ID, "merged_into_batch", now); err != nil {
 			return err
 		}
 		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, pairs[i].after.ID)
@@ -1467,7 +1482,7 @@ ON CONFLICT(id) DO UPDATE SET
 		if err := saveOne(*sub, &subSnap); err != nil {
 			return nil, nil, err
 		}
-		if err := resolveAllCheckpointsTx(ctx, tx, sub.ID, "appended_into_batch", now); err != nil {
+		if err := s.resolveAllCheckpointsTx(ctx, tx, sub.ID, "appended_into_batch", now); err != nil {
 			return nil, nil, err
 		}
 		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, sub.ID)
@@ -1703,12 +1718,22 @@ func (s *Store) SaveCheckpoint(ctx context.Context, cp domain.Checkpoint) error 
 	if cp.ResolvedAt != nil {
 		resolved = 1
 	}
-	_, err = s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_checkpoints(id, task_id, run_id, payload_json, resolved, created_at)
 VALUES(?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json, resolved=excluded.resolved
-`, cp.ID, cp.TaskID, cp.RunID, string(b), resolved, cp.CreatedAt.Format(time.RFC3339Nano))
-	return err
+`, cp.ID, cp.TaskID, cp.RunID, string(b), resolved, cp.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	if err := s.recordCheckpointOpTx(ctx, tx, cp.TaskID, &cp, resolved != 0, cp.Resolution, cp.ResolvedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ActiveCheckpoint returns the oldest unresolved checkpoint for a task (FIFO serial queue per §4.5).
@@ -1739,29 +1764,45 @@ func (s *Store) SaveAttachment(ctx context.Context, att domain.Attachment) error
 	if att.Delivered {
 		deliv = 1
 	}
-	blobSHA := extractSHA256FromToken(att.StoredPath)
-	if blobSHA == "" {
-		blobSHA = extractSHA256FromToken(att.ID)
-	}
+	blobSHA := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
 	if blobSHA == "" {
 		if h, ok := fileContentSHA256(att.StoredPath); ok {
 			blobSHA = h
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if blobSHA == "" {
+		blobSHA = extractSHA256FromToken(att.StoredPath)
+	}
+	if blobSHA == "" {
+		blobSHA = extractSHA256FromToken(att.ID)
+	}
+	att.BlobSHA256 = blobSHA
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_attachments(id, task_id, name, stored_path, size_bytes, mime_type, delivered, blob_sha256, created_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	delivered=excluded.delivered,
+	stored_path=CASE WHEN excluded.stored_path != '' THEN excluded.stored_path ELSE task_attachments.stored_path END,
 	blob_sha256=CASE WHEN excluded.blob_sha256 != '' THEN excluded.blob_sha256 ELSE task_attachments.blob_sha256 END
-`, att.ID, att.TaskID, att.Name, att.StoredPath, att.SizeBytes, att.MimeType, deliv, blobSHA, att.CreatedAt.Format(time.RFC3339Nano))
-	return err
+`, att.ID, att.TaskID, att.Name, att.StoredPath, att.SizeBytes, att.MimeType, deliv, blobSHA, att.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	if err := s.recordAttachmentBlobRefOpTx(ctx, tx, att, blobSHA, "set"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListAttachments returns all attachments associated with a task.
 func (s *Store) ListAttachments(ctx context.Context, taskID string) ([]domain.Attachment, error) {
 	rows, err := s.rdb().QueryContext(ctx, `
-SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, created_at
+SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, blob_sha256, created_at
 FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC
 `, taskID)
 	if err != nil {
@@ -1774,7 +1815,7 @@ FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC
 		var a domain.Attachment
 		var deliv int
 		var ts string
-		if err := rows.Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &ts); err != nil {
+		if err := rows.Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &a.BlobSHA256, &ts); err != nil {
 			return nil, err
 		}
 		a.Delivered = deliv != 0
@@ -1786,13 +1827,19 @@ FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC
 
 // DeleteAttachment removes an attachment record from SQLite and returns the removed metadata.
 func (s *Store) DeleteAttachment(ctx context.Context, taskID, attachmentID string) (domain.Attachment, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Attachment{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var a domain.Attachment
 	var deliv int
 	var ts string
-	err := s.db.QueryRowContext(ctx, `
-SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, created_at
+	err = tx.QueryRowContext(ctx, `
+SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, blob_sha256, created_at
 FROM task_attachments WHERE task_id = ? AND id = ?
-`, taskID, attachmentID).Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &ts)
+`, taskID, attachmentID).Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &a.BlobSHA256, &ts)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Attachment{}, false, nil
@@ -1801,10 +1848,67 @@ FROM task_attachments WHERE task_id = ? AND id = ?
 	}
 	a.Delivered = deliv != 0
 	a.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM task_attachments WHERE task_id = ? AND id = ?`, taskID, attachmentID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_attachments WHERE task_id = ? AND id = ?`, taskID, attachmentID); err != nil {
+		return domain.Attachment{}, false, err
+	}
+	if err := s.recordAttachmentBlobRefOpTx(ctx, tx, a, a.BlobSHA256, "remove"); err != nil {
+		return domain.Attachment{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return domain.Attachment{}, false, err
 	}
 	return a, true, nil
+}
+
+// UpdateAttachmentStoredPath updates the local stored_path of an attachment after on-demand blob download
+// without emitting a sync op (stored_path is strictly machine-local).
+func (s *Store) UpdateAttachmentStoredPath(ctx context.Context, attachmentID, storedPath string) error {
+	attachmentID = strings.TrimSpace(attachmentID)
+	if attachmentID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE task_attachments SET stored_path = ? WHERE id = ?`, storedPath, attachmentID)
+	return err
+}
+
+// ListUploadableAttachments returns recent non-archived local attachments eligible for encrypted blob upload.
+func (s *Store) ListUploadableAttachments(ctx context.Context, maxAgeDays int, maxSizeBytes int64) ([]domain.Attachment, error) {
+	if maxAgeDays <= 0 {
+		maxAgeDays = domain.DefaultAttachmentAgeDays
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(maxAgeDays) * 24 * time.Hour)
+	rows, err := s.rdb().QueryContext(ctx, `
+SELECT a.id, a.task_id, a.name, a.stored_path, a.size_bytes, a.mime_type, a.delivered, a.blob_sha256, a.created_at
+FROM task_attachments a
+INNER JOIN tasks t ON t.id = a.task_id
+WHERE t.status != 'archived'
+  AND a.blob_sha256 != ''
+  AND a.stored_path != ''
+ORDER BY a.created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.Attachment
+	for rows.Next() {
+		var a domain.Attachment
+		var deliv int
+		var ts string
+		if err := rows.Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &a.BlobSHA256, &ts); err != nil {
+			continue
+		}
+		a.Delivered = deliv != 0
+		a.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+		if !a.CreatedAt.IsZero() && a.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if maxSizeBytes > 0 && a.SizeBytes > maxSizeBytes {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 // HasWritebackKey checks idempotency ledger before executing a writeback (§4.7 / F4).
@@ -1820,6 +1924,33 @@ func (s *Store) HasWritebackKey(ctx context.Context, key string) (bool, error) {
 	return err == nil, err
 }
 
+// HasRecentWritebackKey returns true if key exists in writeback_ledger and was recorded within window.
+// If window <= 0, falls back to permanent existence check (HasWritebackKey).
+func (s *Store) HasRecentWritebackKey(ctx context.Context, key string, window time.Duration) (bool, error) {
+	if key == "" {
+		return false, nil
+	}
+	if window <= 0 {
+		return s.HasWritebackKey(ctx, key)
+	}
+	var createdStr string
+	err := s.rdb().QueryRowContext(ctx, `SELECT created_at FROM writeback_ledger WHERE idempotency_key = ?`, key).Scan(&createdStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	ts, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(createdStr))
+	if pErr != nil {
+		ts, pErr = time.Parse(time.RFC3339, strings.TrimSpace(createdStr))
+	}
+	if pErr != nil {
+		return true, nil
+	}
+	return time.Since(ts) < window, nil
+}
+
 // RecordWritebackSuccess records a completed writeback key to guarantee idempotency.
 func (s *Store) RecordWritebackSuccess(ctx context.Context, key, taskID string, src domain.SourceKind, extID, content string) error {
 	now := time.Now().UTC()
@@ -1829,7 +1960,7 @@ func (s *Store) RecordWritebackSuccess(ctx context.Context, key, taskID string, 
 	}
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO writeback_ledger(idempotency_key, task_id, source, external_id, content, created_at)
+INSERT OR REPLACE INTO writeback_ledger(idempotency_key, task_id, source, external_id, content, created_at)
 VALUES(?, ?, ?, ?, ?, ?)
 `, key, taskID, string(src), extID, content, now.Format(time.RFC3339Nano))
 	if err != nil {

@@ -15,6 +15,33 @@ import (
 
 const maxMobileImageBytes = 2_500_000 // ~2MB image + base64 tolerance
 
+type incomingPeerRPCKey struct{}
+type incomingConnectRPCKey struct{}
+
+// WithIncomingPeerRPC marks ctx as originating from an incoming same-space desktop peer RPC
+// so downstream Service.Call handlers execute locally and never bounce back across hosts.
+func WithIncomingPeerRPC(ctx context.Context) context.Context {
+	return context.WithValue(ctx, incomingPeerRPCKey{}, true)
+}
+
+// IsIncomingPeerRPC reports whether ctx originated from an incoming same-space desktop peer RPC.
+func IsIncomingPeerRPC(ctx context.Context) bool {
+	v, _ := ctx.Value(incomingPeerRPCKey{}).(bool)
+	return v
+}
+
+// WithIncomingConnectRPC marks ctx as originating from any Connect RPC (mobile or desktop peer)
+// so read-only screen queries do not mutate Desktop WebView's delta streaming cursor.
+func WithIncomingConnectRPC(ctx context.Context) context.Context {
+	return context.WithValue(ctx, incomingConnectRPCKey{}, true)
+}
+
+// IsIncomingConnectRPC reports whether ctx originated from an incoming Connect RPC.
+func IsIncomingConnectRPC(ctx context.Context) bool {
+	v, _ := ctx.Value(incomingConnectRPCKey{}).(bool)
+	return v
+}
+
 // RPCDispatcher invokes StarHelm's desktop app.Service.Call for allowlisted mobile actions.
 type RPCDispatcher func(ctx context.Context, action string, raw json.RawMessage) (any, error)
 
@@ -37,6 +64,7 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.reviewAccept":        true,
 	"mobile.reviewRework":        true,
 	"mobile.sendSteer":           true,
+	"mobile.sendTerminalInput":   true,
 	"mobile.enqueueMessage":      true,
 	"mobile.cancelCurrentTurn":   true,
 	"mobile.abortTask":           true,
@@ -147,9 +175,40 @@ var mobileAllowedActions = map[string]bool{
 // desktop peers (role == "desktop_peer"). High-risk desktop actions (saveSettings, confirmQuit,
 // relaunchElevated, installOrUpdateStation, deleteTasks, etc.) remain strictly forbidden for ALL roles.
 var desktopPeerExtraActions = map[string]bool{
-	"peer.pushHotOps":          true,
-	"peer.handoffPrepare":      true,
-	"peer.fetchWorkspaceDelta": true,
+	"peer.pushHotOps":              true,
+	"peer.handoffPrepare":          true,
+	"peer.fetchWorkspaceDelta":     true,
+	"peer.relayMobileAlert":        true,
+	"peer.syncMobilePush":          true,
+	"peer.listMobilePush":          true,
+	"peer.getTaskFileDiff":         true,
+	"peer.refreshTaskGitChanges":   true,
+	"peer.previewAgentRollback":    true,
+	"peer.rollbackAgentChanges":    true,
+	"peer.runCrossReview":          true,
+	"peer.sendLineReviewFeedback":  true,
+	"peer.getTaskDevOpsStatus":     true,
+	"peer.stageTaskRelease":        true,
+	"peer.generateReviewChecklist": true,
+	"peer.previewSourceMedia":      true,
+	"peer.runAutomationNow":        true,
+	"peer.stopCodeReview":          true,
+	"peer.sendQueuedMessageNow":    true,
+	"peer.removeQueuedMessage":     true,
+	"peer.updateQueuedMessage":     true,
+	"peer.reorderQueuedMessages":   true,
+	"peer.attachBytes":             true,
+	"peer.updateTaskRunConfig":     true,
+	"peer.appendSubtasks":          true,
+	"peer.removeSubtask":           true,
+	"peer.previewLocalFile":        true,
+	"peer.previewLocalImage":       true,
+	"peer.previewInlineImage":      true,
+	"peer.runReleaseAutoRegression": true,
+	"peer.stopChatTurn":            true,
+	"peer.syncDesktopSession":      true,
+	"peer.triggerSelfUpdate":       true,
+	"peer.getSelfUpdateStatus":     true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
@@ -158,9 +217,12 @@ func IsMobileActionAllowed(action string) bool {
 }
 
 // IsPeerActionAllowed reports whether an action is allowed for a given Connect peer role
-// ("mobile" vs "desktop_peer").
+// ("mobile" vs "desktop_peer"). All "peer.*" actions are strictly restricted to desktop_peer.
 func IsPeerActionAllowed(role, action string) bool {
 	act := strings.TrimSpace(action)
+	if strings.HasPrefix(act, "peer.") {
+		return normalizePeerRole(role) == PeerRoleDesktopPeer && desktopPeerExtraActions[act]
+	}
 	if mobileAllowedActions[act] {
 		return true
 	}
@@ -291,12 +353,21 @@ func (m *Manager) executePeerRPC(ctx context.Context, devicePubKey, role string,
 		}
 	}
 
+	ctx = WithIncomingConnectRPC(ctx)
+	if normalizePeerRole(role) == PeerRoleDesktopPeer {
+		ctx = WithIncomingPeerRPC(ctx)
+	}
+
 	// 5-minute write idempotency deduplication keyed by (devicePubKey, clientRequestId)
 	if reqID := strings.TrimSpace(req.ClientRequestID); reqID != "" {
 		if cached, hit := m.getIdempotentResp(devicePubKey, reqID); hit {
 			return cached
 		}
-		resp := m.dispatchMobileAction(ctx, devicePubKey, action, req.Payload)
+		payload := req.Payload
+		if action == "mobile.createTask" {
+			payload = injectCreateTaskSyncKeyFromReqID(payload, reqID)
+		}
+		resp := m.dispatchMobileAction(ctx, devicePubKey, action, payload)
 		if resp.OK {
 			m.putIdempotentResp(devicePubKey, reqID, resp)
 		}
@@ -328,9 +399,13 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		if action == "mobile.getTaskScreen" {
 			desktopAct = "getTaskScreen"
 		}
-		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
-	case "mobile.previewLocalFile", "mobile.previewLocalImage", "mobile.previewInlineImage", "mobile.previewSourceMedia":
-		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
+	case "mobile.sendTerminalInput":
+		return m.forwardDesktopRPC(ctx, "sendTerminalInput", m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
+	case "mobile.previewLocalFile", "mobile.previewLocalImage", "mobile.previewInlineImage", "mobile.previewSourceMedia",
+		"peer.previewLocalFile", "peer.previewLocalImage", "peer.previewInlineImage":
+		desktopAct := strings.TrimPrefix(strings.TrimPrefix(action, "mobile."), "peer.")
+		raw = m.rewritePayloadTaskIDBySyncKey(ctx, raw)
 		if desktopAct == "previewLocalImage" || desktopAct == "previewLocalFile" {
 			var mp map[string]any
 			if json.Unmarshal(raw, &mp) == nil && mp != nil {
@@ -367,7 +442,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.cancelSplitJob", "mobile.retrySplitJob", "mobile.dismissSplitJob",
 		"mobile.clearFinishedSplitJobs", "mobile.updateSplitJobDraft", "mobile.applySplitJob":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
-		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
 	case "mobile.listAutomations", "mobile.listAutomationTemplates", "mobile.saveAutomation",
 		"mobile.deleteAutomation", "mobile.toggleAutomation", "mobile.runAutomationNow",
 		"mobile.listAutomationRuns", "mobile.deleteAutomationRun", "mobile.clearAutomationRuns",
@@ -402,6 +477,46 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.handlePeerHandoffPrepare(ctx, raw)
 	case "peer.fetchWorkspaceDelta":
 		return m.handlePeerFetchWorkspaceDelta(ctx, raw)
+	case "peer.relayMobileAlert":
+		return m.handlePeerRelayMobileAlert(ctx, raw)
+	case "peer.syncMobilePush":
+		return m.handlePeerSyncMobilePush(ctx, raw)
+	case "peer.listMobilePush":
+		return m.handlePeerListMobilePush(ctx, raw)
+	case "peer.getTaskFileDiff", "peer.previewAgentRollback", "peer.generateReviewChecklist", "peer.stopCodeReview":
+		desktopAct := strings.TrimPrefix(action, "peer.")
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
+	case "peer.refreshTaskGitChanges", "peer.rollbackAgentChanges", "peer.runCrossReview",
+		"peer.sendLineReviewFeedback", "peer.getTaskDevOpsStatus", "peer.stageTaskRelease",
+		"peer.sendQueuedMessageNow", "peer.removeQueuedMessage", "peer.updateQueuedMessage",
+		"peer.reorderQueuedMessages", "peer.attachBytes", "peer.updateTaskRunConfig",
+		"peer.appendSubtasks", "peer.removeSubtask", "peer.runReleaseAutoRegression",
+		"peer.syncDesktopSession":
+		desktopAct := strings.TrimPrefix(action, "peer.")
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), true)
+	case "peer.stopChatTurn":
+		return m.forwardDesktopRPC(ctx, "stopChatTurn", m.rewritePayloadChatSessionIDBySyncKey(ctx, raw), false)
+	case "peer.triggerSelfUpdate":
+		return m.forwardDesktopRPC(ctx, "peerTriggerSelfUpdate", raw, false)
+	case "peer.getSelfUpdateStatus":
+		return m.forwardDesktopRPC(ctx, "peerGetSelfUpdateStatus", raw, false)
+	case "peer.previewSourceMedia":
+		rewritten := m.rewritePayloadTaskIDBySyncKey(ctx, raw)
+		resp := m.forwardDesktopRPC(ctx, "previewSourceMedia", rewritten, false)
+		if resp.OK {
+			if encoded, err := json.Marshal(resp.Data); err == nil && len(encoded) > 2_800_000 {
+				var mp map[string]any
+				if json.Unmarshal(rewritten, &mp) == nil && mp != nil && mp["thumb"] != true {
+					mp["thumb"] = true
+					if b, err := json.Marshal(mp); err == nil {
+						return m.forwardDesktopRPC(ctx, "previewSourceMedia", b, false)
+					}
+				}
+			}
+		}
+		return resp
+	case "peer.runAutomationNow":
+		return m.forwardDesktopRPC(ctx, "runAutomationNow", m.rewritePayloadAutomationIDBySyncKey(ctx, raw), false)
 	}
 
 	// Slim mutation forwarding: executes desktop RPC and strips bulky desktop Snapshot/Settings before replying!
@@ -448,7 +563,28 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 	if !ok {
 		return connectproto.MobileRPCResponse{OK: false, Code: "forbidden_rpc", Error: "未授权操作"}
 	}
-	return m.forwardDesktopRPC(ctx, target, raw, true)
+	return m.forwardDesktopRPC(ctx, target, m.rewritePayloadTaskIDBySyncKey(ctx, raw), true)
+}
+
+func injectCreateTaskSyncKeyFromReqID(raw json.RawMessage, reqID string) json.RawMessage {
+	reqID = strings.TrimSpace(reqID)
+	if reqID == "" {
+		return raw
+	}
+	var mp map[string]any
+	if len(raw) == 0 {
+		mp = map[string]any{}
+	} else if err := json.Unmarshal(raw, &mp); err != nil || mp == nil {
+		return raw
+	}
+	if cur, _ := mp["syncKey"].(string); strings.TrimSpace(cur) != "" {
+		return raw
+	}
+	mp["syncKey"] = "local:mob_" + reqID
+	if encoded, err := json.Marshal(mp); err == nil {
+		return encoded
+	}
+	return raw
 }
 
 func (m *Manager) handleMobileCreateTask(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
@@ -456,16 +592,23 @@ func (m *Manager) handleMobileCreateTask(ctx context.Context, raw json.RawMessag
 		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面端 RPC 服务未就绪"}
 	}
 	var p struct {
-		Title       string                   `json:"title"`
-		Description string                   `json:"description"`
-		StartAt     string                   `json:"startAt"`
-		Due         string                   `json:"due"`
-		Priority    int                      `json:"priority"`
-		RepoPath    string                   `json:"repoPath"`
-		Attachments []domain.AttachmentInput `json:"attachments"`
+		Title           string                   `json:"title"`
+		Description     string                   `json:"description"`
+		StartAt         string                   `json:"startAt"`
+		Due             string                   `json:"due"`
+		Priority        int                      `json:"priority"`
+		RepoPath        string                   `json:"repoPath"`
+		SyncKey         string                   `json:"syncKey"`
+		ClientRequestID string                   `json:"clientRequestId"`
+		Attachments     []domain.AttachmentInput `json:"attachments"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	syncKey := strings.TrimSpace(p.SyncKey)
+	if syncKey == "" && strings.TrimSpace(p.ClientRequestID) != "" {
+		syncKey = "local:mob_" + strings.TrimSpace(p.ClientRequestID)
+		raw = injectCreateTaskSyncKeyFromReqID(raw, p.ClientRequestID)
 	}
 	for _, att := range p.Attachments {
 		if len(att.DataBase64) > maxMobileImageBytes*4/3+1024 {
@@ -488,32 +631,44 @@ func (m *Manager) handleMobileCreateTask(ctx context.Context, raw json.RawMessag
 	if err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
 	}
-	// Extract the newly created task ID cleanly without shipping desktop Settings/full Snapshot to mobile!
+	// Extract the newly created (or idempotently matched) task ID cleanly without shipping desktop Settings/full Snapshot to mobile!
 	createdID := ""
 	var createdTask *MobileTaskSummary
-	if snap, ok := res.(domain.Snapshot); ok {
-		var latestTime time.Time
-		for _, tk := range snap.Tasks {
-			if beforeIDs != nil && !beforeIDs[tk.ID] {
-				if createdID == "" || tk.CreatedAt.After(latestTime) {
-					createdID = tk.ID
-					latestTime = tk.CreatedAt
-					s := projectMobileTaskSummary(tk)
-					createdTask = &s
-				}
+	if syncKey != "" && m.store != nil {
+		if resolvedID, rErr := m.store.ResolveTaskIDBySyncKey(ctx, syncKey); rErr == nil && strings.TrimSpace(resolvedID) != "" {
+			createdID = strings.TrimSpace(resolvedID)
+			if tk, gErr := m.store.GetTask(ctx, createdID); gErr == nil && tk != nil {
+				s := projectMobileTaskSummary(*tk)
+				createdTask = &s
 			}
 		}
-	} else if mp, ok := res.(map[string]any); ok {
-		if id, ok := mp["id"].(string); ok {
-			createdID = id
+	}
+	if createdID == "" {
+		if snap, ok := res.(domain.Snapshot); ok {
+			var latestTime time.Time
+			for _, tk := range snap.Tasks {
+				if beforeIDs != nil && !beforeIDs[tk.ID] {
+					if createdID == "" || tk.CreatedAt.After(latestTime) {
+						createdID = tk.ID
+						latestTime = tk.CreatedAt
+						s := projectMobileTaskSummary(tk)
+						createdTask = &s
+					}
+				}
+			}
+		} else if mp, ok := res.(map[string]any); ok {
+			if id, ok := mp["id"].(string); ok {
+				createdID = id
+			}
 		}
 	}
 	return connectproto.MobileRPCResponse{
 		OK: true,
 		Data: map[string]any{
-			"ok":   true,
-			"id":   createdID,
-			"task": createdTask,
+			"ok":      true,
+			"id":      createdID,
+			"syncKey": syncKey,
+			"task":    createdTask,
 		},
 	}
 }
@@ -522,31 +677,72 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 	if m.rpcFn == nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面端 RPC 服务未就绪"}
 	}
-	// Accept both canonical DispatchRequest (`taskIds`, `stationId`) and compact mobile shorthand (`taskId`, `station`).
+	// Accept both canonical DispatchRequest (`taskIds`, `stationId`) and compact mobile/peer shorthand (`taskId`, `syncKey`, `station`).
 	var p struct {
-		TaskID       string           `json:"taskId"`
-		TaskIDs      []string         `json:"taskIds"`
-		Station      string           `json:"station"`
-		StationID    domain.StationID `json:"stationId"`
-		Strategy     string           `json:"strategy"`
-		SubAgent     string           `json:"subAgent"`
-		Model        string           `json:"model"`
-		Effort       string           `json:"effort"`
-		RepoPath     string           `json:"repoPath"`
-		UseWorktree  bool             `json:"useWorktree"`
-		ExtraNotes   string           `json:"extraNotes"`
-		TargetHostID string           `json:"targetHostId"`
+		TaskID            string                `json:"taskId"`
+		TaskIDs           []string              `json:"taskIds"`
+		SyncKey           string                `json:"syncKey"`
+		SyncKeys          []string              `json:"syncKeys"`
+		Station           string                `json:"station"`
+		StationID         domain.StationID      `json:"stationId"`
+		Strategy          string                `json:"strategy"`
+		SubAgent          string                `json:"subAgent"`
+		Model             string                `json:"model"`
+		Effort            string                `json:"effort"`
+		Mode              domain.PermissionMode `json:"mode"`
+		Sandbox           string                `json:"sandbox"`
+		RepoPath          string                `json:"repoPath"`
+		IsCodeTask        *bool                 `json:"isCodeTask"`
+		UseWorktree       bool                  `json:"useWorktree"`
+		ExtraNotes        string                `json:"extraNotes"`
+		ReplaceExtraNotes bool                  `json:"replaceExtraNotes"`
+		AttachmentIDs     []string              `json:"attachmentIds"`
+		DependsOnTaskID   string                `json:"dependsOnTaskId"`
+		DependsOnSyncKey  string                `json:"dependsOnSyncKey"`
+		AutoDispatchOnDep bool                  `json:"autoDispatchOnDep"`
+		AutoCrossReview   bool                  `json:"autoCrossReview"`
+		ReferenceTaskIDs  []string              `json:"referenceTaskIds"`
+		ReferenceSyncKeys []string              `json:"referenceSyncKeys"`
+		TargetHostID      string                `json:"targetHostId"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
 	}
-	ids := p.TaskIDs
+	ids := append([]string(nil), p.TaskIDs...)
 	if len(ids) == 0 && strings.TrimSpace(p.TaskID) != "" {
 		ids = []string{strings.TrimSpace(p.TaskID)}
+	}
+	if len(ids) == 0 && len(p.SyncKeys) > 0 {
+		for _, sk := range p.SyncKeys {
+			if resolved := m.resolveTaskIDFromPayload(ctx, "", sk); resolved != "" {
+				ids = append(ids, resolved)
+			}
+		}
+	} else if len(ids) == 0 && strings.TrimSpace(p.SyncKey) != "" {
+		if resolved := m.resolveTaskIDFromPayload(ctx, "", p.SyncKey); resolved != "" {
+			ids = []string{resolved}
+		}
+	} else if len(ids) > 0 {
+		for i, id := range ids {
+			sk := ""
+			if i < len(p.SyncKeys) {
+				sk = p.SyncKeys[i]
+			} else if len(ids) == 1 {
+				sk = p.SyncKey
+			}
+			if resolved := m.resolveTaskIDFromPayload(ctx, id, sk); resolved != "" {
+				ids[i] = resolved
+			}
+		}
 	}
 	stID := p.StationID
 	if stID == "" && strings.TrimSpace(p.Station) != "" {
 		stID = domain.StationID(strings.TrimSpace(p.Station))
+	}
+	if stID == "" && len(ids) == 1 && m.store != nil {
+		if tk, err := m.store.GetTaskMeta(ctx, ids[0]); err == nil && tk != nil && tk.StationID != "" {
+			stID = tk.StationID
+		}
 	}
 	if len(ids) == 0 || stID == "" {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: "缺少 taskIds 或 stationId"}
@@ -555,18 +751,54 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 	if strategy == "" {
 		strategy = "single"
 	}
+	isCodeTask := strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__"
+	if p.IsCodeTask != nil {
+		isCodeTask = *p.IsCodeTask
+	}
+	resolvedDepID := strings.TrimSpace(p.DependsOnTaskID)
+	if resolvedDepID != "" || strings.TrimSpace(p.DependsOnSyncKey) != "" {
+		resolvedDepID = m.resolveTaskIDFromPayload(ctx, resolvedDepID, p.DependsOnSyncKey)
+	}
+	var resolvedRefIDs []string
+	if len(p.ReferenceTaskIDs) > 0 || len(p.ReferenceSyncKeys) > 0 {
+		maxLen := len(p.ReferenceTaskIDs)
+		if len(p.ReferenceSyncKeys) > maxLen {
+			maxLen = len(p.ReferenceSyncKeys)
+		}
+		for i := 0; i < maxLen; i++ {
+			rid := ""
+			if i < len(p.ReferenceTaskIDs) {
+				rid = p.ReferenceTaskIDs[i]
+			}
+			rsk := ""
+			if i < len(p.ReferenceSyncKeys) {
+				rsk = p.ReferenceSyncKeys[i]
+			}
+			if res := m.resolveTaskIDFromPayload(ctx, rid, rsk); res != "" {
+				resolvedRefIDs = append(resolvedRefIDs, res)
+			}
+		}
+	}
 	dispatchReq := domain.DispatchRequest{
-		TaskIDs:      ids,
-		StationID:    stID,
-		Strategy:     strategy,
-		RepoPath:     strings.TrimSpace(p.RepoPath),
-		IsCodeTask:   strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__",
-		SubAgent:     strings.TrimSpace(p.SubAgent),
-		Model:        strings.TrimSpace(p.Model),
-		Effort:       strings.TrimSpace(p.Effort),
-		UseWorktree:  p.UseWorktree,
-		ExtraNotes:   strings.TrimSpace(p.ExtraNotes),
-		TargetHostID: strings.TrimSpace(p.TargetHostID),
+		TaskIDs:           ids,
+		StationID:         stID,
+		Strategy:          strategy,
+		RepoPath:          strings.TrimSpace(p.RepoPath),
+		IsCodeTask:        isCodeTask,
+		PermissionMode:    p.Mode,
+		SubAgent:          strings.TrimSpace(p.SubAgent),
+		Model:             strings.TrimSpace(p.Model),
+		Effort:            strings.TrimSpace(p.Effort),
+		Sandbox:           strings.TrimSpace(p.Sandbox),
+		UseWorktree:       p.UseWorktree,
+		ExtraNotes:        strings.TrimSpace(p.ExtraNotes),
+		ReplaceExtraNotes: p.ReplaceExtraNotes,
+		AttachmentIDs:     p.AttachmentIDs,
+		DependsOnTaskID:   resolvedDepID,
+		AutoDispatchOnDep: p.AutoDispatchOnDep,
+		AutoCrossReview:   p.AutoCrossReview,
+		ReferenceTaskIDs:  resolvedRefIDs,
+		TargetHostID:      strings.TrimSpace(p.TargetHostID),
 	}
 	reqBytes, _ := json.Marshal(dispatchReq)
 	res, err := m.rpcFn(ctx, "dispatch", reqBytes)
@@ -968,9 +1200,17 @@ func (m *Manager) handleMobileRegisterPush(ctx context.Context, devicePubKey str
 	dev.NotifyCodeReview = p.NotifyCodeReview
 	dev.DNDStart = strings.TrimSpace(p.DNDStart)
 	dev.DNDEnd = strings.TrimSpace(p.DNDEnd)
+	dev.Role = PeerRoleMobile
+	if strings.TrimSpace(dev.SpaceID) == "" {
+		if coord := m.getSyncCoordinator(); coord != nil && coord.IsEnabled() {
+			dev.SpaceID = strings.TrimSpace(coord.SpaceID())
+		}
+	}
 	if err := m.store.UpsertPairedMobileDevice(ctx, *dev); err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "store_error", Error: err.Error()}
 	}
+	savedDev := *dev
+	go m.BroadcastMobilePushToPeers(context.Background(), savedDev)
 	return connectproto.MobileRPCResponse{OK: true, Data: map[string]any{"ok": true}}
 }
 
@@ -1121,20 +1361,221 @@ func (m *Manager) handleMobileGetSyncSpace(ctx context.Context) connectproto.Mob
 func (m *Manager) resolveTaskIDFromPayload(ctx context.Context, taskID, syncKey string) string {
 	taskID = strings.TrimSpace(taskID)
 	syncKey = strings.TrimSpace(syncKey)
-	if taskID != "" {
-		if m.store == nil {
-			return taskID
-		}
-		if t, err := m.store.GetTask(ctx, taskID); err == nil && t != nil {
-			return taskID
-		}
-	}
 	if syncKey != "" && m.store != nil {
 		if id, err := m.store.ResolveTaskIDBySyncKey(ctx, syncKey); err == nil && strings.TrimSpace(id) != "" {
 			return strings.TrimSpace(id)
 		}
 	}
+	if taskID != "" {
+		if m.store == nil {
+			return taskID
+		}
+		if t, err := m.store.GetTask(ctx, taskID); err == nil && t != nil {
+			if syncKey != "" {
+				localSK := strings.TrimSpace(t.SyncKey)
+				if localSK == "" {
+					if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, taskID); sErr == nil {
+						localSK = strings.TrimSpace(sk)
+					}
+				}
+				if localSK != "" && !strings.EqualFold(localSK, syncKey) {
+					// Reject ID collision when the local task explicitly belongs to a different syncKey.
+					return ""
+				}
+			}
+			return taskID
+		}
+	}
 	return taskID
+}
+
+// rewritePayloadTaskIDBySyncKey resolves cross-host payload task IDs (taskId, deployTaskId,
+// subtaskId, subtaskIds, subtaskStatuses, markSourceReleasedIds, addTaskIds) to the local host's
+// task IDs via accompanying syncKey fields, rejecting colliding IDs that belong to a different syncKey.
+func (m *Manager) rewritePayloadTaskIDBySyncKey(ctx context.Context, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || m.store == nil {
+		return raw
+	}
+	var mp map[string]any
+	if err := json.Unmarshal(raw, &mp); err != nil || mp == nil {
+		return raw
+	}
+	changed := false
+	rewriteSingle := func(idField, skField string) {
+		tid, _ := mp[idField].(string)
+		sk, _ := mp[skField].(string)
+		if sk == "" && idField == "deployTaskId" {
+			sk, _ = mp["syncKey"].(string)
+		}
+		if strings.TrimSpace(sk) == "" && strings.TrimSpace(tid) == "" {
+			return
+		}
+		resolved := m.resolveTaskIDFromPayload(ctx, tid, sk)
+		if resolved != strings.TrimSpace(tid) {
+			mp[idField] = resolved
+			changed = true
+		}
+	}
+	rewriteStringSlice := func(idsField, sksField string) {
+		rawIDs, ok := mp[idsField].([]any)
+		if !ok || len(rawIDs) == 0 {
+			return
+		}
+		rawSKs, _ := mp[sksField].([]any)
+		if len(rawSKs) == 0 {
+			return
+		}
+		out := make([]any, len(rawIDs))
+		sliceChanged := false
+		for i, item := range rawIDs {
+			tid, _ := item.(string)
+			sk := ""
+			if i < len(rawSKs) {
+				sk, _ = rawSKs[i].(string)
+			}
+			resolved := m.resolveTaskIDFromPayload(ctx, tid, sk)
+			if resolved != strings.TrimSpace(tid) {
+				out[i] = resolved
+				sliceChanged = true
+			} else {
+				out[i] = item
+			}
+		}
+		if sliceChanged {
+			mp[idsField] = out
+			changed = true
+		}
+	}
+
+	rewriteSingle("taskId", "syncKey")
+	rewriteSingle("deployTaskId", "deployTaskSyncKey")
+	rewriteSingle("subtaskId", "subtaskSyncKey")
+	rewriteStringSlice("subtaskIds", "subtaskSyncKeys")
+	rewriteStringSlice("markSourceReleasedIds", "markSourceReleasedSyncKeys")
+	rewriteStringSlice("addTaskIds", "addTaskSyncKeys")
+
+	if rawStatuses, ok := mp["subtaskStatuses"].([]any); ok && len(rawStatuses) > 0 {
+		rawSKs, _ := mp["subtaskStatusSyncKeys"].([]any)
+		for i, item := range rawStatuses {
+			stMap, ok := item.(map[string]any)
+			if !ok || stMap == nil {
+				continue
+			}
+			tid, _ := stMap["taskId"].(string)
+			sk, _ := stMap["syncKey"].(string)
+			if sk == "" && i < len(rawSKs) {
+				sk, _ = rawSKs[i].(string)
+			}
+			if strings.TrimSpace(sk) == "" {
+				continue
+			}
+			resolved := m.resolveTaskIDFromPayload(ctx, tid, sk)
+			if resolved != strings.TrimSpace(tid) {
+				stMap["taskId"] = resolved
+				changed = true
+			}
+		}
+	}
+
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(mp)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+// rewritePayloadChatSessionIDBySyncKey resolves a cross-host chat sessionId to this host's local
+// ChatSession ID via sessionSyncKey/syncKey when present.
+func (m *Manager) rewritePayloadChatSessionIDBySyncKey(ctx context.Context, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || m.store == nil {
+		return raw
+	}
+	var mp map[string]any
+	if err := json.Unmarshal(raw, &mp); err != nil || mp == nil {
+		return raw
+	}
+	sid, _ := mp["sessionId"].(string)
+	sk, _ := mp["sessionSyncKey"].(string)
+	if strings.TrimSpace(sk) == "" {
+		sk, _ = mp["syncKey"].(string)
+	}
+	sk = strings.TrimSpace(sk)
+	if sk == "" {
+		return raw
+	}
+	if sessions, err := m.store.ListChatSessions(ctx); err == nil {
+		for _, cs := range sessions {
+			if strings.EqualFold(strings.TrimSpace(cs.SyncKey), sk) && strings.TrimSpace(cs.ID) != "" {
+				if strings.TrimSpace(cs.ID) == strings.TrimSpace(sid) {
+					return raw
+				}
+				mp["sessionId"] = strings.TrimSpace(cs.ID)
+				if encoded, mErr := json.Marshal(mp); mErr == nil {
+					return encoded
+				}
+				return raw
+			}
+		}
+	}
+	return raw
+}
+
+func (m *Manager) resolveAutomationIDFromPayload(ctx context.Context, ruleID, syncKey string) string {
+	ruleID = strings.TrimSpace(ruleID)
+	syncKey = strings.TrimSpace(syncKey)
+	if m.store == nil {
+		return ruleID
+	}
+	if syncKey != "" {
+		if rules, err := m.store.ListAutomations(ctx); err == nil {
+			for _, r := range rules {
+				if strings.EqualFold(strings.TrimSpace(r.SyncKey), syncKey) && strings.TrimSpace(r.ID) != "" {
+					return strings.TrimSpace(r.ID)
+				}
+			}
+		}
+	}
+	if ruleID != "" {
+		if r, err := m.store.GetAutomation(ctx, ruleID); err == nil && r != nil {
+			if syncKey != "" && strings.TrimSpace(r.SyncKey) != "" && !strings.EqualFold(strings.TrimSpace(r.SyncKey), syncKey) {
+				// Reject ID collision when the local automation rule explicitly belongs to a different syncKey.
+				return ""
+			}
+			return ruleID
+		}
+	}
+	return ruleID
+}
+
+// rewritePayloadAutomationIDBySyncKey resolves a cross-host automation payload's id to the local
+// host's automation rule ID via syncKey when present, rejecting colliding IDs that belong to a
+// different syncKey.
+func (m *Manager) rewritePayloadAutomationIDBySyncKey(ctx context.Context, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || m.store == nil {
+		return raw
+	}
+	var mp map[string]any
+	if err := json.Unmarshal(raw, &mp); err != nil || mp == nil {
+		return raw
+	}
+	ruleID, _ := mp["id"].(string)
+	syncKey, _ := mp["syncKey"].(string)
+	if strings.TrimSpace(syncKey) == "" && strings.TrimSpace(ruleID) == "" {
+		return raw
+	}
+	resolved := m.resolveAutomationIDFromPayload(ctx, ruleID, syncKey)
+	if resolved == strings.TrimSpace(ruleID) {
+		return raw
+	}
+	mp["id"] = resolved
+	encoded, err := json.Marshal(mp)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
 
 func (m *Manager) handleMobileHandoffTask(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {

@@ -676,7 +676,7 @@ func TestCommercialScaleTwoStepJoinMultiPartSnapshotAndBatchPerf(t *testing.T) {
 	factory := func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error) {
 		return memMB, nil
 	}
-	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 
 	stA, err := store.Open(filepath.Join(tmp, "scale-a"))
 	if err != nil {

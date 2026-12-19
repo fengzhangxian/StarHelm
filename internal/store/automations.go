@@ -231,8 +231,14 @@ func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, 
 	if runID == "" {
 		return "", "", nil
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var autoID, taskID, status string
-	err := s.rdb().QueryRowContext(ctx, `SELECT automation_id, task_id, status FROM automation_runs WHERE id = ?`, runID).Scan(&autoID, &taskID, &status)
+	err = tx.QueryRowContext(ctx, `SELECT automation_id, task_id, status FROM automation_runs WHERE id = ?`, runID).Scan(&autoID, &taskID, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", nil
 	}
@@ -242,7 +248,13 @@ func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, 
 	if strings.EqualFold(strings.TrimSpace(status), "running") {
 		return "", "", errors.New("正在运行中的执行记录不可删除，请先中止任务")
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE id = ?`, runID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM automation_runs WHERE id = ?`, runID); err != nil {
+		return "", "", err
+	}
+	if err := s.recordAutomationRunDeleteOpsTx(ctx, tx, []automationRunDeleteRef{{RunID: runID, AutomationID: autoID}}); err != nil {
+		return "", "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return "", "", err
 	}
 	return strings.TrimSpace(autoID), strings.TrimSpace(taskID), nil
@@ -252,42 +264,51 @@ func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, 
 // Returns deleted count and linked task IDs so callers can clean up orphaned automation tasks.
 func (s *Store) ClearAutomationRuns(ctx context.Context, automationID string) (int, []string, error) {
 	automationID = strings.TrimSpace(automationID)
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var rows *sql.Rows
 	if automationID != "" {
-		rows, err = s.rdb().QueryContext(ctx, `SELECT id, task_id FROM automation_runs WHERE automation_id = ? AND status != 'running'`, automationID)
+		rows, err = tx.QueryContext(ctx, `SELECT id, automation_id, task_id FROM automation_runs WHERE automation_id = ? AND status != 'running'`, automationID)
 	} else {
-		rows, err = s.rdb().QueryContext(ctx, `SELECT id, task_id FROM automation_runs WHERE status != 'running'`)
+		rows, err = tx.QueryContext(ctx, `SELECT id, automation_id, task_id FROM automation_runs WHERE status != 'running'`)
 	}
 	if err != nil {
 		return 0, nil, err
 	}
-	var runIDs []string
+	var refs []automationRunDeleteRef
 	var taskIDs []string
 	for rows.Next() {
-		var rid, tid string
-		if rows.Scan(&rid, &tid) == nil && rid != "" {
-			runIDs = append(runIDs, rid)
+		var rid, aid, tid string
+		if rows.Scan(&rid, &aid, &tid) == nil && rid != "" {
+			refs = append(refs, automationRunDeleteRef{RunID: rid, AutomationID: aid})
 			if tid = strings.TrimSpace(tid); tid != "" {
 				taskIDs = append(taskIDs, tid)
 			}
 		}
 	}
 	rows.Close()
-	if len(runIDs) == 0 {
+	if len(refs) == 0 {
 		return 0, nil, nil
 	}
 	if automationID != "" {
-		_, err = s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE automation_id = ? AND status != 'running'`, automationID)
+		_, err = tx.ExecContext(ctx, `DELETE FROM automation_runs WHERE automation_id = ? AND status != 'running'`, automationID)
 	} else {
-		_, err = s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE status != 'running'`)
+		_, err = tx.ExecContext(ctx, `DELETE FROM automation_runs WHERE status != 'running'`)
 	}
 	if err != nil {
 		return 0, nil, err
 	}
-	return len(runIDs), taskIDs, nil
+	if err := s.recordAutomationRunDeleteOpsTx(ctx, tx, refs); err != nil {
+		return 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return len(refs), taskIDs, nil
 }
 
 // PruneAutomationRuns enforces per-rule retention limits (maxRuns count and/or maxDays age)
@@ -347,14 +368,20 @@ func (s *Store) PruneAutomationRuns(ctx context.Context, automationID string, ma
 		_ = tx.Rollback()
 		return 0, nil, err
 	}
+	refs := make([]automationRunDeleteRef, 0, len(toDeleteIDs))
 	for _, rid := range toDeleteIDs {
 		if _, err := stmt.ExecContext(ctx, rid); err != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()
 			return 0, nil, err
 		}
+		refs = append(refs, automationRunDeleteRef{RunID: rid, AutomationID: automationID})
 	}
 	_ = stmt.Close()
+	if err := s.recordAutomationRunDeleteOpsTx(ctx, tx, refs); err != nil {
+		_ = tx.Rollback()
+		return 0, nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, nil, err
 	}

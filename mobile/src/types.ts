@@ -71,6 +71,7 @@ export interface PendingOutboxItem {
   clientRequestId: string;
   action: string;
   payload: Record<string, unknown>;
+  syncKey?: string;
   spaceId?: string;
   createdAt: number;
 }

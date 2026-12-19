@@ -28,9 +28,11 @@ func (s *Scheduler) RefreshTaskGitChanges(ctx context.Context, taskID string, fo
 	}
 
 	taskCopy := *t
+	ownedByOther := s.isOwnedByOtherHost(taskCopy.OwnerHostID)
+	hasLocalWS := devopsHasLocalWorkspaceDir(&taskCopy)
 	var discoveredFiles []domain.FileChange
 	scannedGit := false
-	if (forceRefresh || len(taskCopy.Files) == 0) && gitOpsResolveTaskWorkspace(&taskCopy) != "" {
+	if (forceRefresh || len(taskCopy.Files) == 0) && gitOpsResolveTaskWorkspace(&taskCopy) != "" && !(ownedByOther && !hasLocalWS) {
 		gCtx, gCancel := context.WithTimeout(ctx, 8*time.Second)
 		discoveredFiles = s.CollectTaskGitChanges(gCtx, &taskCopy)
 		gCancel()
@@ -56,7 +58,7 @@ func (s *Scheduler) RefreshTaskGitChanges(ctx context.Context, taskID string, fo
 			if len(discoveredFiles) > 0 {
 				cur.Files = discoveredFiles
 				changed = true
-			} else if forceRefresh && len(cur.Files) > 0 {
+			} else if forceRefresh && len(cur.Files) > 0 && !s.isOwnedByOtherHost(cur.OwnerHostID) {
 				cur.Files = nil
 				changed = true
 			}
@@ -96,9 +98,11 @@ func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forc
 	}
 
 	taskCopy := *t
+	ownedByOther := s.isOwnedByOtherHost(taskCopy.OwnerHostID)
+	hasLocalWS := devopsHasLocalWorkspaceDir(&taskCopy)
 	var discoveredFiles []domain.FileChange
 	scannedGit := false
-	if (forceRefresh || len(taskCopy.Files) == 0) && gitOpsResolveTaskWorkspace(&taskCopy) != "" {
+	if (forceRefresh || len(taskCopy.Files) == 0) && gitOpsResolveTaskWorkspace(&taskCopy) != "" && !(ownedByOther && !hasLocalWS) {
 		gCtx, gCancel := context.WithTimeout(ctx, 8*time.Second)
 		discoveredFiles = s.CollectTaskGitChanges(gCtx, &taskCopy)
 		gCancel()
@@ -153,7 +157,7 @@ func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forc
 			if len(discoveredFiles) > 0 {
 				cur.Files = discoveredFiles
 				changed = true
-			} else if forceRefresh && len(cur.Files) > 0 {
+			} else if forceRefresh && len(cur.Files) > 0 && !s.isOwnedByOtherHost(cur.OwnerHostID) {
 				cur.Files = nil
 				changed = true
 			}
@@ -168,6 +172,15 @@ func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forc
 
 	s.emit("state:changed", nil)
 	return status, nil
+}
+
+func devopsHasLocalWorkspaceDir(t *domain.Task) bool {
+	ws := gitOpsResolveTaskWorkspace(t)
+	if ws == "" {
+		return false
+	}
+	info, err := os.Stat(ws)
+	return err == nil && info.IsDir()
 }
 
 func devopsDetectTaskBranch(ctx context.Context, t *domain.Task) string {

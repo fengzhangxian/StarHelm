@@ -3,6 +3,8 @@ package sources
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -431,15 +433,53 @@ func (s *Syncer) FetchYunxiaoStatuses(ctx context.Context, cfg domain.AppSetting
 	return defaultYunxiaoStatuses()
 }
 
+func canonicalTaskSyncKey(task domain.Task) string {
+	if sk := strings.TrimSpace(task.SyncKey); sk != "" {
+		return sk
+	}
+	return store.ComputeTaskSyncKey(task)
+}
+
+func shortContentHash(raw string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// CloseWritebackKey returns the deterministic cross-host idempotency key for CloseRemoteTask.
+func CloseWritebackKey(task domain.Task, targetStatusID, note string) string {
+	return fmt.Sprintf("close:%s:%s:%s", canonicalTaskSyncKey(task), strings.TrimSpace(targetStatusID), shortContentHash(note))
+}
+
 // CloseRemoteTask closes/completes/transitions a task directly on Dida365 or Yunxiao with an optional closing note and target status.
 func (s *Syncer) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
 	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
 		return targetStatusID, targetStatusName, nil
 	}
+	wbKey := CloseWritebackKey(task, targetStatusID, note)
+	if s.store != nil {
+		already, err := s.store.HasWritebackKey(ctx, wbKey)
+		if err != nil {
+			return "", "", err
+		}
+		if already {
+			return targetStatusID, targetStatusName, nil
+		}
+	}
 	for _, a := range s.adapters {
 		if matchesAdapter(task.Source, a.ID()) {
 			if tm, ok := a.(TaskManagerAdapter); ok {
-				return tm.CloseRemoteTask(ctx, cfg, task, note, targetStatusID, targetStatusName)
+				resID, resName, err := tm.CloseRemoteTask(ctx, cfg, task, note, targetStatusID, targetStatusName)
+				if err != nil {
+					return resID, resName, err
+				}
+				if s.store != nil {
+					_ = s.store.RecordWritebackSuccess(ctx, wbKey, task.ID, task.Source, task.ExternalID, note)
+					if trimmedRes := strings.TrimSpace(resID); trimmedRes != "" && trimmedRes != strings.TrimSpace(targetStatusID) {
+						resolvedKey := CloseWritebackKey(task, trimmedRes, note)
+						_ = s.store.RecordWritebackSuccess(ctx, resolvedKey, task.ID, task.Source, task.ExternalID, note)
+					}
+				}
+				return resID, resName, nil
 			}
 		}
 	}
@@ -509,7 +549,7 @@ func (s *Syncer) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings
 		}
 	}
 	if task.WritebackKey == "" {
-		task.WritebackKey = fmt.Sprintf("%s:%s:%s", task.Source, task.ExternalID, task.ID)
+		task.WritebackKey = canonicalTaskSyncKey(task)
 	}
 	already, err := s.store.HasWritebackKey(ctx, task.WritebackKey)
 	if err != nil {

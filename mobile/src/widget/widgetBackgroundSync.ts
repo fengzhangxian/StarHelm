@@ -1,3 +1,4 @@
+import { deriveHostId } from '../crypto/e2ee';
 import {
   getOrCreateDeviceIdentity,
   loadActiveHostId,
@@ -119,8 +120,12 @@ async function runSyncOnce(reason: string): Promise<void> {
   try {
     const mbCfg = await loadOfflineMailboxConfig();
     if (mbCfg?.enabled && mbCfg.epochKeyB64 && (!primary.spaceId || mbCfg.spaceId === primary.spaceId)) {
+      const effectiveCfg = {
+        ...mbCfg,
+        mobileDeviceId: identity?.pub ? deriveHostId(identity.pub) : mbCfg.mobileDeviceId,
+      };
       const mailbox = new OfflineMailboxClient({
-        config: mbCfg,
+        config: effectiveCfg,
         devicePriv: identity.priv,
         devicePub: identity.pub,
         devicePubB64: identity.pubB64,

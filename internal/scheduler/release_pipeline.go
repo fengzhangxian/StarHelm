@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1561,6 +1560,8 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 		latestAt   time.Time
 		allCommits map[string]bool
 	}
+	canonicalToLocal := s.loadCanonicalRepoMap(ctx)
+	cfg, _ := s.store.LoadSettings(ctx)
 	uniqueRepos := map[string]*repoSnap{}
 	for _, id := range targetIDs {
 		t, ok := byID[strings.TrimSpace(id)]
@@ -1579,19 +1580,8 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 			if rn == "" || c == "" {
 				continue
 			}
-			dir := strings.TrimSpace(r.Dir)
-			if dir == "" && strings.TrimSpace(t.RepoPath) != "" {
-				cand := filepath.Join(strings.TrimSpace(t.RepoPath), rn)
-				if st, sErr := os.Stat(cand); sErr == nil && st.IsDir() {
-					dir = cand
-				} else if st2, sErr2 := os.Stat(strings.TrimSpace(t.RepoPath)); sErr2 == nil && st2.IsDir() {
-					dir = strings.TrimSpace(t.RepoPath)
-				}
-			}
-			if dir == "" {
-				continue
-			}
-			if st, sErr := os.Stat(dir); sErr != nil || !st.IsDir() {
+			dir, exists := resolveReleaseRepoDir(r, t.RepoPath, canonicalToLocal, cfg.Repos)
+			if !exists || dir == "" {
 				continue
 			}
 			cleanDir := filepath.Clean(dir)

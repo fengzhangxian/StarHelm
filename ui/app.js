@@ -119,6 +119,10 @@
     updateError: '',
     updateInstalling: false,
     updateProgress: null,
+    multiUpdateInfo: null,
+    multiUpdateInstalling: false,
+    multiUpdateResults: null,
+    multiUpdateConfirmOpen: false,
     stationUpdatesChecking: false,
     stationUpdatesAutoChecked: false,
     stationActionBusy: {},
@@ -3238,6 +3242,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const prevTaskById = new Map(prevTasks.map(pt => [pt.id, pt]));
     for (const nt of (snap.tasks || [])) {
       const pt = prevTaskById.get(nt.id);
+      const isRemoteOwned = Boolean(window.StarHelmSync?.getRemoteOwnerInfo?.(nt, snap));
+      if (isRemoteOwned) {
+        const cachedRemoteScr = window.StarHelmSync?.getCachedRemoteScreen?.(nt.id) || '';
+        const prevScr = pt ? getTaskLiveScreenText(pt) : '';
+        const bestRemoteScr = prevScr || cachedRemoteScr;
+        if (bestRemoteScr && nt.liveScreen !== bestRemoteScr) {
+          nt.liveScreen = bestRemoteScr;
+          if (pt && Array.isArray(pt._rawScreenLines)) {
+            nt._rawScreenLines = pt._rawScreenLines;
+            nt._incParseCache = pt._incParseCache;
+            nt._screenSeq = pt._screenSeq || 0;
+            nt._liveScreenDirty = Boolean(pt._liveScreenDirty);
+            if (Number.isFinite(pt._deltaKeepFrom)) nt._deltaKeepFrom = pt._deltaKeepFrom;
+          } else {
+            nt._rawScreenLines = bestRemoteScr.split('\n');
+          }
+          if (pt && pt._liveMainHash) {
+            nt._liveMainHash = pt._liveMainHash;
+            if (pt._liveDockScreen !== undefined && pt._liveDockForMainHash === pt._liveMainHash) {
+              nt._liveDockScreen = pt._liveDockScreen;
+              nt._liveDockForMainHash = pt._liveDockForMainHash;
+            }
+          }
+          continue;
+        }
+      }
       if (!pt) continue;
       const prevScr = getTaskLiveScreenText(pt);
       if (prevScr && nt.liveScreen === prevScr) {
@@ -3525,10 +3555,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const lastStep = t.steps?.length ? t.steps[t.steps.length - 1] : null;
     const view = getTaskStreamView(t);
     const isLiveTermView = view === 'term';
+    const remoteInfo = getRemoteTaskOwnerInfo(t);
+    const remoteSig = remoteInfo
+      ? `${remoteInfo.hostId}:${remoteInfo.hostName}:${remoteInfo.peerOnline ? 1 : 0}:${remoteInfo.connectEnabled ? 1 : 0}`
+      : '';
     // Omit liveScreen content (and step/running-summary churn in live terminal view) from structural Focus sig
     // so streaming frames and background milestone steps patch #termScreenBody in-place without tearing down #mainStage!
     return JSON.stringify([
       t.id, t.st, t.title, t.description, t.priority, t.due, t.startAt, t.progress,
+      t.ownerHostId || '', t.ownerHostName || '', remoteSig,
       t.sourceStatus, t.sourceAssignee, t.sourceRequester, t.sourceChannel, t.sourceCreatedAt,
       t.sourceChanged ? 1 : 0, t.sourceUpdateMsg || '',
       (t.sourceEvents || []).map(ev => `${ev.id}:${ev.dismissed ? 1 : 0}`).join(','),
@@ -3830,7 +3865,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.activePanel = panel.id;
     ui.canvasMode = panel.canvasMode || panel.id;
     saveUiPref('starhelm_pref_active_panel', panel.id);
-    if (panel.id !== 'tasks') notifyBackendFocusTask('', false);
+    if (panel.id !== 'tasks') {
+      notifyBackendFocusTask('', false);
+      window.StarHelmSync?.syncRemoteScreenPolling?.(null, ui.snap);
+    }
     if (panel.id !== 'matrix') {
       clearMatrixConnectors();
       if (prevPanel === 'matrix' || ui._lastVisibleMatrixSig) {
@@ -6382,10 +6420,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return lm === '' || lm === 'pty';
   }
 
+  function getRemoteTaskOwnerInfo(t) {
+    if (!t) return null;
+    return window.StarHelmSync?.getRemoteOwnerInfo?.(t, ui.snap) || null;
+  }
+
   function hasNativeTermScreen(t) {
     if (!t || !canFeature('terminalView')) return false;
     const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
     if (!isTerminalSt) {
+      if (getRemoteTaskOwnerInfo(t) && t.st !== 'inbox') return true;
       if (isStationNativePTY(t.bay) && t.st !== 'inbox') return true;
       const isOrcaChat = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
       if (t.bay === 'orca' && !isOrcaChat && t.st !== 'inbox') return true;
@@ -6413,6 +6457,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function canInteractUnifiedTerm(t) {
     if (!t || t.st === 'inbox' || t.st === 'queued' || t.st === 'shelved' || t.st === 'failed' || t.st === 'done' || t.st === 'cancelled' || t.st === 'archived') return false;
+    if (getRemoteTaskOwnerInfo(t)) return true;
     if (t.bay === 'orca') return hasOrcaResumableSession(t);
     if (isStationNativePTY(t.bay)) {
       if (t.st === 'running' || t.st === 'needs_me') return true;
@@ -10622,9 +10667,31 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
     ui._lastTermRenderedLines[t.id] = parts.lines;
     const titleLabel = `${t.bayName || t.bay || '终端'} 终端${t.repo ? ' · ' + t.repo : ''}`;
+    const remoteOwner = getRemoteTaskOwnerInfo(t);
+    const remoteState = remoteOwner ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) }) : null;
+    const isRemoteOffline = Boolean(remoteState && !remoteState.reachable);
+    const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
     const isOrcaTerm = t.bay === 'orca' && !!t.sessionId && !String(t.sessionId).startsWith('orca_session_id:');
     const canInteract = canInteractUnifiedTerm(t);
     const termDraft = ui.drafts['term:' + t.id] || '';
+    const liveBadgeIdle = !isRunning || isRemoteOffline || isTerminalSt;
+    const liveBadgeText = remoteState
+      ? (isRemoteOffline
+          ? `○ 离线快照 (${remoteState.hostName})`
+          : (isTerminalSt
+              ? `远程快照 (${remoteState.hostName})`
+              : (isRunning ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `远程快照 (${remoteState.hostName})`))))
+      : (isRunning ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格'));
+    const termPlaceholder = remoteState
+      ? (isRemoteOffline
+          ? `「${remoteState.hostName}」当前离线或未开直连，可点击上方「接管到本机」在当前电脑继续…`
+          : `输入消息或 / 命令，将发送到「${remoteState.hostName}」原地继续执行…`)
+      : (isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 排队 · Ctrl+Enter 立即发）' : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）');
+    const termSendTitle = remoteState
+      ? (isRemoteOffline
+          ? `「${remoteState.hostName}」当前离线，建议先点击「接管到本机」`
+          : `将发送到「${remoteState.hostName}」原地继续执行`)
+      : (isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送给智能体（Enter）');
     const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
     const rightHint = parts.hintRight || [t.mode === 'readonly' ? 'plan' : 'auto', t.model || '', t.effort || ''].filter(Boolean).join(' · ');
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
@@ -10642,7 +10709,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="term-hd-l">
             <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="term-title" title="${esc(t.workspacePath || titleLabel)}">${esc(titleLabel)}</span>
-            <span class="term-live-badge ${isRunning ? '' : 'is-idle'}">${isRunning ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格')}</span>
+            <span class="term-live-badge ${liveBadgeIdle ? 'is-idle' : ''}">${esc(liveBadgeText)}</span>
           </div>
           <div class="term-hd-r">
             <button type="button" class="term-btn term-btn-ico" data-term-jump="prev" title="上一轮提问 / 回到顶部" aria-label="上一轮提问或回到顶部"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
@@ -10664,10 +10731,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${renderTermStagedTrayHTML(t.id)}
           <div class="term-prompt-box${isTaskQueuePreferred(t) ? ' is-queue-default' : ''}" id="termPromptBox">
             <span class="term-prompt-glyph">&gt;</span>
-            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="${isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 排队 · Ctrl+Enter 立即发）' : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）'}" autocomplete="off">${esc(termDraft)}</textarea>
+            <textarea id="termCmdInput" class="term-cmd-input" rows="1" placeholder="${esc(termPlaceholder)}" autocomplete="off">${esc(termDraft)}</textarea>
             <button type="button" class="term-att-btn" data-pick-att="${esc(t.id)}" title="附加本地文件到只读隔离目录">${ICONS.clip}</button>
             <button type="button" class="term-queue-btn" id="btnTermCmdQueue" title="${isTaskQueuePreferred(t) ? '放入待发队列，本轮结束后自动发送（Enter）' : '放入待发队列（Ctrl+Enter）'}">排队</button>
-            <button type="button" class="term-send-btn" id="btnTermCmdSend" title="${isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送给智能体（Enter）'}">立即发送</button>
+            <button type="button" class="term-send-btn" id="btnTermCmdSend" title="${esc(termSendTitle)}">立即发送</button>
             ${isRunning ? `<button type="button" class="term-stop-ico-btn" id="btnTermCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（发送 Esc，保留会话上下文）" aria-label="停止本轮生成"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/></svg></button>` : ''}
           </div>
           <div class="term-bgtasks-bar" id="termBgTasksBar" data-sig="${esc(bgTasksHtml)}" style="${bgTasksHtml ? '' : 'display:none'}">${bgTasksHtml}</div>
@@ -11470,6 +11537,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (res?.screen && ui.tuiKeySeq[taskId] === seq) {
           window.__starhelmEvent('task:screen', { taskId, screen: res.screen });
         }
+        window.StarHelmSync?.nudgeRemoteScreenRefresh?.(taskId, 450);
       } catch (err) {
         optPromo?.rollback();
         removeOptimisticTermEcho(taskId, opts.echoId || '', opts.text || '');
@@ -13356,6 +13424,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const t = tasks.find(x => x.id === ui.selectedId);
     if (!t) {
       notifyBackendFocusTask('', false);
+      window.StarHelmSync?.syncRemoteScreenPolling?.(null, ui.snap);
       window.StarHelmPTY?.unmountAll();
       const stage = $('#mainStage');
       const nowS = new Date();
@@ -13397,6 +13466,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const canClose = t.st !== 'done' && t.st !== 'archived' && t.st !== 'cancelled';
 
     if (t.st === 'inbox') {
+      window.StarHelmSync?.syncRemoteScreenPolling?.(null, ui.snap);
       const stations = ui.snap.stations || [];
       const readyStations = stations.filter(s => s.ready);
       const lastBay = localStorage.getItem('starhelm_last_bay') || '';
@@ -13604,6 +13674,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>` : '';
 
+    const remoteOwner = getRemoteTaskOwnerInfo(t);
+    const remoteBanner = window.StarHelmSync?.renderRemoteControlBanner?.(t, ui.snap) || '';
     const isDesktopBay = t.bay === 'orca' || t.bay === 't3code';
     const isOrcaChatSession = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
     const isTerminalTask = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
@@ -13795,7 +13867,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <option value="" ${rwStationVal === '' ? 'selected' : ''}>沿用当前工位</option>
                 ${readyStations.map(s => `<option value="${esc(s.id)}" ${rwStationVal === s.id ? 'selected' : ''}>换 ${esc(s.name)}</option>`).join('')}
               </select>
-              <button class="btn" data-rework="${esc(t.id)}">退回重做</button>
+              <button class="btn" data-rework="${esc(t.id)}"${remoteOwner ? ` title="将发送到「${esc(remoteOwner.hostName)}」原地退回重做"` : ''}>退回重做</button>
             </div>
           </div>
         </div>`;
@@ -13885,7 +13957,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${activeHeaderTimeChip}
         </div>
         <div class="sb-actions">
-          ${window.StarHelmSync?.renderHandoffButton?.(t, ui.snap) || ''}
+          ${remoteBanner ? '' : (window.StarHelmSync?.renderHandoffButton?.(t, ui.snap) || '')}
           ${focusReopenInfo && t.st !== 'failed' ? `<button class="btn primary" data-reopen-task="${esc(t.id)}" data-reopen-target="" title="${esc(focusReopenInfo.tip)}">↩ 恢复到${esc(focusReopenInfo.label)}</button>` : ''}
           ${t.st === 'archived' && isHandedOffTask(t)
             ? `<button class="btn primary" data-reclaim-handoff="${esc(t.id)}" title="将云效处理人改回自己并立即回到待派发">↩ 收回给我</button><button class="btn" data-inline-pop="assignee" data-inline-task="${esc(t.id)}" title="改派给其他处理人">改派他人</button>`
@@ -13920,6 +13992,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </div>
       ${sourceBanner}
       ${conflictBanner}
+      ${remoteBanner}
       ${renderSourceNoticeHistoryDrawer(t)}
       ${window.StarHelmSmart?.renderReleasePipelineTaskBar?.(t) || ''}
       <div class="focus-grid${ui.inspectorCollapsed ? ' is-insp-hidden' : ''}" id="focusGrid">
@@ -13937,7 +14010,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${(() => {
             const canInteractTerm = canInteractUnifiedTerm(t);
             if (isTermFocus && canInteractTerm) return '';
-            const canFollowUpReview = t.st === 'review' && !isTermFocus && t.detachable && (Boolean(t.sessionId) || hasOrcaResumableSession(t)) && !isOrcaChatSession;
+            const canFollowUpReview = t.st === 'review' && !isTermFocus && (Boolean(remoteOwner) || (t.detachable && (Boolean(t.sessionId) || hasOrcaResumableSession(t)) && !isOrcaChatSession));
             if (!(t.st === 'running' || t.st === 'needs_me' || t.st === 'queued' || t.st === 'paused' || canFollowUpReview)) return '';
             const stInfo = (ui.snap.stations || []).find(x => x.id === t.bay) || {};
             const liveModels = isHostSubAgentStation(t.bay) ? getStationModelsForSubAgent(stInfo, t.subAgent) : (stInfo.availableModels || []);
@@ -13986,11 +14059,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <button class="btn live-param-ctl" id="btnApplyRunCfg" data-apply-now="0" title="保存参数，下一轮对话或续跑生效">下轮生效</button>
                   ${canHot ? `<button class="btn sm-tpl-enable-btn live-param-ctl" id="btnHotApplyRunCfg" data-apply-now="1" title="保留会话上下文并立即按新参数重启当前轮次">立即热切</button>` : ''}
                 </div>`;
-            const composerPh = isTaskQueuePreferred(t)
-              ? '补充指令（Enter 排队 · Ctrl+Enter 立即发 · Shift+Enter 换行）'
-              : (canFollowUpReview
-                ? `继续追问或输入 / 命令（Enter 发送，续接 ${esc(t.bayName || '智能体')}）`
-                : `补充指令、/ 命令或 Ctrl+V 粘贴截图（Enter 发送给 ${esc(t.bayName || '智能体')}）`);
+            const remoteState = remoteOwner ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) }) : null;
+            const composerPh = remoteState
+              ? (!remoteState.reachable
+                  ? `「${esc(remoteState.hostName)}」当前离线或未开直连，可点击上方「接管到本机」切换至本机继续…`
+                  : `输入补充指令，将发送到「${esc(remoteState.hostName)}」原地继续执行…`)
+              : isTaskQueuePreferred(t)
+                ? '补充指令（Enter 排队 · Ctrl+Enter 立即发 · Shift+Enter 换行）'
+                : (canFollowUpReview
+                  ? `继续追问或输入 / 命令（Enter 发送，续接 ${esc(t.bayName || '智能体')}）`
+                  : `补充指令、/ 命令或 Ctrl+V 粘贴截图（Enter 发送给 ${esc(t.bayName || '智能体')}）`);
+            const steerBtnTitle = remoteState
+              ? (!remoteState.reachable
+                  ? `「${remoteState.hostName}」当前离线，建议先点击「接管到本机」`
+                  : `将发送到「${remoteState.hostName}」原地继续执行`)
+              : (isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送（Enter）');
             const composerHtml = (t.st === 'paused' && Boolean(t.activeCheckpoint)) ? '' : isOrcaChatSession
               ? `<div class="banner-strip" style="margin-top:6px;border-radius:6px">
                   <span>该 Orca Chat 会话在桌面端继续对话后，星舵会自动实时同步最新进展。</span>
@@ -14002,7 +14085,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <textarea id="steerInput" rows="1" placeholder="${composerPh}" autocomplete="off">${esc(steerDraft)}</textarea>
                   ${t.st === 'running' ? `<button type="button" class="term-stop-btn" id="btnSteerCancelTurn" data-cancel-turn="${esc(t.id)}" title="停止本轮生成（保留会话上下文）">停止</button>` : ''}
                   <button type="button" class="btn${isTaskQueuePreferred(t) ? ' primary' : ''}" id="btnSteerQueue" style="height:28px;padding:0 10px;flex-shrink:0" title="${isTaskQueuePreferred(t) ? '放入待发队列，本轮结束后自动发送（Enter）' : '放入待发队列（Ctrl+Enter）'}">排队</button>
-                  <button class="btn${isTaskQueuePreferred(t) ? '' : ' primary'}" id="btnSteer" style="height:28px;padding:0 11px;flex-shrink:0" title="${isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送（Enter）'}">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
+                  <button class="btn${isTaskQueuePreferred(t) ? '' : ' primary'}" id="btnSteer" style="height:28px;padding:0 11px;flex-shrink:0" title="${esc(steerBtnTitle)}">立即发送${stagedList.length ? `（含 ${stagedList.length} 附件）` : ''}</button>
                 </div>`;
             const hasComposerInput = t.st !== 'paused' && !isOrcaChatSession;
             return `<div class="composer-bar" id="liveComposerBar"${hasComposerInput ? ' data-drop-scope="composer"' : ''}>${paramsBarHtml}${composerHtml}</div>`;
@@ -14014,6 +14097,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </aside>
       </div>`;
 
+    window.StarHelmSync?.syncRemoteScreenPolling?.(t, ui.snap);
     const termBody = $('#termScreenBody');
     if (termBody) {
       if (Array.isArray(ui._lastTermRenderedLines?.[t.id])) {
@@ -16831,7 +16915,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${navItem('system', '调度与系统', '')}
       ${canFeature('codeReview', cfg) ? `<div class="s-nav-group">可选插件</div>${navItem('codereview', '代码评审', `<span class="s-nav-badge is-ok">并发 ${Number(cfg.codeReview?.maxConcurrency || 2)}</span>`)}` : ''}
       <div class="s-nav-group">版本与开源</div>
-      ${navItem('about', '关于与更新', ui.updateInfo?.hasUpdate ? `<span class="s-nav-badge is-warn">新版本</span>` : '')}`;
+      ${navItem('about', '关于与更新', (ui.updateInfo?.hasUpdate || ui.multiUpdateInfo?.hasAnyUpdate) ? `<span class="s-nav-badge is-warn">新版本</span>` : '')}`;
 
     const freqOptions = curSec => [
       [15, '实时（每 15 秒）'], [30, '准实时（每 30 秒）'], [60, '每 1 分钟'],
@@ -18296,6 +18380,46 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               </div>
               <div class="about-upd-track"><div class="about-upd-fill" id="aboutUpdBar" style="width:${prog?.percent ?? 0}%"></div></div>
             </div>` : ''}
+          ${(() => {
+            const mu = ui.multiUpdateInfo;
+            const remoteUpdatable = Array.isArray(mu?.peers) ? mu.peers.filter(p => !p.isSelf && p.needsUpdate) : [];
+            const onlineRemote = remoteUpdatable.filter(p => p.online);
+            const busyRemote = remoteUpdatable.filter(p => Number(p.activeRuns || 0) > 0);
+            const results = Array.isArray(ui.multiUpdateResults) ? ui.multiUpdateResults : [];
+            if (remoteUpdatable.length === 0 && results.length === 0) return '';
+            const namesText = remoteUpdatable.map(p => `${p.hostName || p.hostId}${p.online ? '' : '（离线将走信箱）'}${p.activeRuns > 0 ? `·运行${p.activeRuns}` : ''}`).join('、');
+            const totalTarget = remoteUpdatable.length + (upd?.hasUpdate ? 1 : 0);
+            return `
+              <div class="about-multi-upd-box">
+                <div class="about-multi-upd-hd">
+                  <div class="about-multi-upd-txt">
+                    <strong>多端协同升级${remoteUpdatable.length > 0 ? ` · 同步空间内还有 ${remoteUpdatable.length} 台${onlineRemote.length === remoteUpdatable.length ? '在线' : ''}电脑可一起升级` : ''}</strong>
+                    ${namesText ? `<span class="about-multi-upd-hosts">${esc(namesText)}</span>` : ''}
+                  </div>
+                  ${remoteUpdatable.length > 0 ? `<button type="button" class="btn primary${ui.multiUpdateInstalling ? ' is-loading' : ''}" id="btnInstallMultiHostUpdate" ${ui.multiUpdateInstalling || ui.updateInstalling ? 'disabled' : ''}>${ui.multiUpdateInstalling ? '<span class="btn-spin" aria-hidden="true"></span><span>下发中…</span>' : `多端一键更新 (${totalTarget}台)`}</button>` : ''}
+                </div>
+                ${ui.multiUpdateConfirmOpen && busyRemote.length > 0 ? `
+                  <div class="sync-upd-confirm-bar">
+                    <div class="sync-upd-confirm-txt">
+                      <strong>${esc(busyRemote.map(p => `${p.hostName || p.hostId}(运行${p.activeRuns})`).join('、'))} 正在执行任务</strong>
+                      <span>请选择先更新空闲电脑，或强制全部升级：</span>
+                    </div>
+                    <div class="sync-btn-row">
+                      <button type="button" class="btn primary" data-about-multi-upd-confirm="idle">仅更新空闲电脑</button>
+                      <button type="button" class="btn danger" data-about-multi-upd-confirm="force">强制全部更新</button>
+                      <button type="button" class="btn" data-about-multi-upd-cancel="1">取消</button>
+                    </div>
+                  </div>` : ''}
+                ${results.length > 0 ? `
+                  <div class="about-multi-upd-res">
+                    ${results.map(r => {
+                      const tone = r.busy ? 'is-warn' : (r.accepted ? (r.channel === 'sync_mailbox' ? 'is-mailbox' : 'is-active') : 'is-err');
+                      const lbl = r.busy ? '运行中已跳过' : (r.channel === 'sync_mailbox' ? '已发往信箱' : (r.accepted ? '已启动升级' : '失败'));
+                      return `<span class="sync-upd-pill ${tone}" title="${esc(r.message || r.error || '')}">${esc(r.hostName || r.hostId)} · ${esc(lbl)}</span>`;
+                    }).join('')}
+                  </div>` : ''}
+              </div>`;
+          })()}
           ${upd?.releaseNotes ? `<div class="about-notes-box">${renderMarkdown(upd.releaseNotes)}</div>` : ''}
         </div>`;
     }
@@ -18329,10 +18453,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const res = await callBackend('checkUpdate');
       ui.updateInfo = res;
       ui.updateError = '';
+      let multiRes = null;
+      const syncOn = Boolean(ui.snap?.syncStatus?.enabled && ui.snap?.syncStatus?.spaceId);
+      if (syncOn && (res?.hasUpdate || !silent)) {
+        try {
+          multiRes = await callBackend('checkMultiHostUpdates');
+          if (multiRes && typeof multiRes === 'object') {
+            ui.multiUpdateInfo = multiRes;
+            window.StarHelmSync?.setMultiUpdateInfo?.(multiRes);
+          }
+        } catch (_) {}
+      }
       const dot = $('#railUpdateDot');
-      if (dot) dot.style.display = res?.hasUpdate ? 'block' : 'none';
+      if (dot) dot.style.display = (res?.hasUpdate || multiRes?.hasAnyUpdate) ? 'block' : 'none';
       if (!silent) {
-        toast(res?.hasUpdate ? `发现新版本 v${res.latestVersion}，可在「关于与更新」一键升级` : `当前已是最新版本 v${res?.currentVersion || ui.appInfo?.version || ''}`);
+        if (res?.hasUpdate) {
+          const remoteCnt = Number(multiRes?.remoteUpdatableCount || 0);
+          toast(remoteCnt > 0
+            ? `发现新版本 v${res.latestVersion}（含同步空间内另 ${remoteCnt} 台电脑），可在「关于与更新」一键升级`
+            : `发现新版本 v${res.latestVersion}，可在「关于与更新」一键升级`);
+        } else if (multiRes?.remoteUpdatableCount > 0) {
+          toast(`本机已是最新 v${res?.currentVersion || ui.appInfo?.version || ''}，同步空间内还有 ${multiRes.remoteUpdatableCount} 台电脑可升级`);
+        } else {
+          toast(`当前已是最新版本 v${res?.currentVersion || ui.appInfo?.version || ''}`);
+        }
       }
     } catch (err) {
       if (!silent) {
@@ -19615,6 +19759,80 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.updateInstalling = false;
         if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
       }
+      return;
+    }
+    const runAboutMultiHostUpdate = async (mode) => {
+      if (ui.multiUpdateInstalling || ui.updateInstalling) return;
+      const mu = ui.multiUpdateInfo;
+      const force = mode === 'force';
+      const remoteTargets = (Array.isArray(mu?.peers) ? mu.peers : []).filter(p => !p.isSelf && p.needsUpdate && (force || Number(p.activeRuns || 0) === 0));
+      const includeSelf = Boolean(ui.updateInfo?.hasUpdate && ui.updateInfo?.assetUrl && ui.updateInfo?.installKind !== 'browser_only');
+      ui.multiUpdateConfirmOpen = false;
+      ui.multiUpdateInstalling = true;
+      renderSettingsModal();
+      try {
+        if (remoteTargets.length > 0) {
+          const batchRes = await callBackend('triggerMultiHostUpdate', {
+            hostIds: remoteTargets.map(p => p.hostId),
+            includeSelf,
+            targetVersion: String(mu?.latestVersion || ui.updateInfo?.latestVersion || ''),
+            force,
+          });
+          ui.multiUpdateResults = Array.isArray(batchRes?.results) ? batchRes.results : [];
+          const okCnt = Number(batchRes?.acceptedCount || 0);
+          const mailCnt = Number(batchRes?.mailboxCount || 0);
+          const msgParts = [];
+          if (okCnt - mailCnt > 0) msgParts.push(`${okCnt - mailCnt} 台直连升级已启动`);
+          if (mailCnt > 0) msgParts.push(`${mailCnt} 台已发往加密信箱等待升级`);
+          if (Number(batchRes?.busyCount || 0) > 0) msgParts.push(`${batchRes.busyCount} 台因运行任务跳过`);
+          if (Number(batchRes?.failedCount || 0) > 0) msgParts.push(`${batchRes.failedCount} 台失败`);
+          toast(`远端更新已下发：${msgParts.join('，') || '完成'}`);
+          renderSettingsModal();
+        }
+        if (includeSelf) {
+          if (remoteTargets.length > 0) await new Promise(r => setTimeout(r, 750));
+          ui.updateInstalling = true;
+          ui.updateError = '';
+          ui.updateProgress = { stage: 'downloading', percent: 0, message: '远端已下发，正在下载本机更新...' };
+          renderSettingsModal();
+          try {
+            const res = await callBackend('downloadAndInstallUpdate');
+            ui.updateProgress = { stage: 'done', percent: 100, message: res?.message || '更新已启动' };
+            toast(res?.message || '更新已启动');
+          } catch (uErr) {
+            ui.updateError = String(uErr?.message || uErr || '下载更新失败');
+            ui.updateProgress = null;
+            toast('本机更新失败：' + ui.updateError);
+          } finally {
+            ui.updateInstalling = false;
+          }
+        }
+      } catch (err) {
+        toast('多端一键更新失败：' + (err?.message || err));
+      } finally {
+        ui.multiUpdateInstalling = false;
+        if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+      }
+    };
+    if (id === 'btnInstallMultiHostUpdate') {
+      const mu = ui.multiUpdateInfo;
+      const hasBusy = (Array.isArray(mu?.peers) ? mu.peers : []).some(p => !p.isSelf && p.needsUpdate && Number(p.activeRuns || 0) > 0);
+      if (hasBusy) {
+        ui.multiUpdateConfirmOpen = true;
+        renderSettingsModal();
+      } else {
+        await runAboutMultiHostUpdate('idle');
+      }
+      return;
+    }
+    const aboutMultiConfirm = e.target.closest('[data-about-multi-upd-confirm]');
+    if (aboutMultiConfirm) {
+      await runAboutMultiHostUpdate(aboutMultiConfirm.getAttribute('data-about-multi-upd-confirm') || 'idle');
+      return;
+    }
+    if (e.target.closest('[data-about-multi-upd-cancel]')) {
+      ui.multiUpdateConfirmOpen = false;
+      renderSettingsModal();
       return;
     }
     if (id === 'btnDashRefresh') { loadDashboardStats(false); return; }
@@ -31295,6 +31513,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const recentlyActive = Boolean(ui._recentUserInputAt && (Date.now() - ui._recentUserInputAt < 5000));
       const effectiveVisible = visible || Boolean(document.hasFocus?.()) || (!document.hidden && recentlyActive);
       document.documentElement.dataset.winHidden = String(!effectiveVisible);
+      window.StarHelmSync?.onWindowVisibilityChange?.(effectiveVisible);
       if (!effectiveVisible) clearMatrixConnectors();
       else { triggerVisibilityCatchUp(); requestAnimationFrame(syncAllOpenModalsToViewport); if (ui.canvasMode === 'matrix') scheduleMatrixLinks(); }
       return;
@@ -31902,6 +32121,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   document.addEventListener('visibilitychange', () => {
     // Only use visibilitychange for catch-up refresh when returning to foreground;
     // never set winHidden=true here (background/headless windows must still receive state:changed SSE!).
+    window.StarHelmSync?.onWindowVisibilityChange?.(!document.hidden);
     if (!document.hidden && ui.snap) {
       if (document.documentElement.dataset.winHidden === 'true') {
         document.documentElement.dataset.winHidden = 'false';

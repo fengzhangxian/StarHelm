@@ -172,14 +172,15 @@ type StepEvent struct {
 
 // Attachment is an isolated read-only file bound to a task (§4.6).
 type Attachment struct {
-	ID        string    `json:"id"`
-	TaskID    string    `json:"taskId"`
-	Name      string    `json:"name"`
-	StoredPath string   `json:"storedPath"`
-	SizeBytes int64     `json:"sizeBytes"`
-	MimeType  string    `json:"mimeType,omitempty"`
-	Delivered bool      `json:"delivered"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID         string    `json:"id"`
+	TaskID     string    `json:"taskId"`
+	Name       string    `json:"name"`
+	StoredPath string    `json:"storedPath"`
+	SizeBytes  int64     `json:"sizeBytes"`
+	MimeType   string    `json:"mimeType,omitempty"`
+	Delivered  bool      `json:"delivered"`
+	BlobSHA256 string    `json:"blobSha256,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
 }
 
 // TaskComment records a comment/remark from Dida365, Yunxiao, or local notes.
@@ -1031,9 +1032,10 @@ type Snapshot struct {
 type DispatchRequest struct {
 	TaskIDs        []string       `json:"taskIds"`
 	StationID      StationID      `json:"stationId"`
-	Strategy       string         `json:"strategy"` // single | merge | split
-	RepoPath       string         `json:"repoPath"`
-	IsCodeTask     bool           `json:"isCodeTask"`
+	Strategy        string         `json:"strategy"` // single | merge | split
+	RepoPath        string         `json:"repoPath"`
+	RepoCanonicalID string         `json:"repoCanonicalId,omitempty"`
+	IsCodeTask      bool           `json:"isCodeTask"`
 	PermissionMode PermissionMode `json:"mode"`
 	Model          string         `json:"model,omitempty"`
 	Effort         string         `json:"effort,omitempty"`
@@ -1175,12 +1177,13 @@ type DingTalkReplyResult struct {
 
 // DingTalkVoiceSample stores one sanitized self-authored DingTalk message used to learn the user's personal speaking style.
 type DingTalkVoiceSample struct {
-	ID       string    `json:"id"`
-	Text     string    `json:"text"`
-	ConvType string    `json:"convType,omitempty"` // group | dm
-	ConvName string    `json:"convName,omitempty"`
-	Source   string    `json:"source,omitempty"` // stream | poll | sent
-	SentAt   time.Time `json:"sentAt"`
+	ID        string     `json:"id"`
+	Text      string     `json:"text"`
+	ConvType  string     `json:"convType,omitempty"` // group | dm
+	ConvName  string     `json:"convName,omitempty"`
+	Source    string     `json:"source,omitempty"` // stream | poll | sent
+	SentAt    time.Time  `json:"sentAt"`
+	DeletedAt *time.Time `json:"deletedAt,omitempty"`
 }
 
 // DingTalkVoiceProfile stores the distilled personal communication style learned from the user's own DingTalk messages.
@@ -1312,9 +1315,10 @@ type AutomationRule struct {
 	StationID      StationID            `json:"stationId"`
 	SubAgent       string               `json:"subAgent,omitempty"`
 	Model          string               `json:"model,omitempty"`
-	Effort         string               `json:"effort,omitempty"`
-	RepoPath       string               `json:"repoPath,omitempty"`
-	IsCodeTask     bool                 `json:"isCodeTask"`
+	Effort          string               `json:"effort,omitempty"`
+	RepoPath        string               `json:"repoPath,omitempty"`
+	RepoCanonicalID string               `json:"repoCanonicalId,omitempty"`
+	IsCodeTask      bool                 `json:"isCodeTask"`
 	PermissionMode PermissionMode       `json:"permissionMode,omitempty"`
 	Sandbox        string               `json:"sandbox,omitempty"`
 	AutoAccept     bool                 `json:"autoAccept,omitempty"`
@@ -1345,6 +1349,7 @@ type AutomationRun struct {
 	ID              string                     `json:"id"`
 	AutomationID    string                     `json:"automationId"`
 	AutomationName  string                     `json:"automationName"`
+	HostID          string                     `json:"hostId,omitempty"`
 	TriggerReason   string                     `json:"triggerReason"` // cron | interval | daily | weekly | manual | event
 	TaskID          string                     `json:"taskId,omitempty"`
 	Status          string                     `json:"status"` // running | completed | failed
@@ -1385,12 +1390,13 @@ type ChatReference struct {
 
 // ChatAttachment records a saved image or file attached to a chat message.
 type ChatAttachment struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	MimeType string `json:"mimeType,omitempty"`
-	Path     string `json:"path,omitempty"`
-	Size     int64  `json:"size,omitempty"`
-	IsImage  bool   `json:"isImage,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	MimeType   string `json:"mimeType,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Size       int64  `json:"size,omitempty"`
+	IsImage    bool   `json:"isImage,omitempty"`
+	BlobSHA256 string `json:"blobSha256,omitempty"`
 }
 
 // ChatMessage is a single user or assistant turn inside a freeform ChatSession.
@@ -1428,6 +1434,8 @@ type ChatSession struct {
 	Model               string              `json:"model,omitempty"`
 	Effort              string              `json:"effort,omitempty"`
 	RepoPath            string              `json:"repoPath,omitempty"` // optional read-only local repo
+	RepoCanonicalID     string              `json:"repoCanonicalId,omitempty"`
+	ActiveHostID        string              `json:"activeHostId,omitempty"`
 	IncludeWorkspaceCtx bool                `json:"includeWorkspaceCtx"`
 	LastPreview         string              `json:"lastPreview,omitempty"`
 	MessageCount        int                 `json:"messageCount,omitempty"`
@@ -1700,9 +1708,10 @@ type QualityLesson struct {
 	Rule          string    `json:"rule"`
 	EvidenceCount int       `json:"evidenceCount"`
 	SourceTaskIDs []string  `json:"sourceTaskIds,omitempty"`
-	Enabled       bool      `json:"enabled"`
-	CreatedAt     time.Time `json:"createdAt"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+	Enabled       bool       `json:"enabled"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	UpdatedAt     time.Time  `json:"updatedAt"`
+	DeletedAt     *time.Time `json:"deletedAt,omitempty"`
 }
 
 // ReworkProjectStat aggregates delivery and rework metrics per project/repo (#19).
@@ -2069,6 +2078,7 @@ type SplitRoundSnapshot struct {
 // SplitJob tracks a background/continuous AI split session for one task (shared across desktop & mobile).
 type SplitJob struct {
 	TaskID            string                `json:"taskId"`
+	TaskSyncKey       string                `json:"taskSyncKey,omitempty"`
 	TaskTitle         string                `json:"taskTitle"`
 	Source            SourceKind            `json:"source,omitempty"`
 	SourceLabel       string                `json:"sourceLabel,omitempty"`
@@ -2094,6 +2104,7 @@ type SplitJob struct {
 	StartedAt         *time.Time            `json:"startedAt,omitempty"`
 	UpdatedAt         time.Time             `json:"updatedAt"`
 	FinishedAt        *time.Time            `json:"finishedAt,omitempty"`
+	DeletedAt         *time.Time            `json:"deletedAt,omitempty"`
 }
 
 // SplitJobSummary is a compact progress projection pushed in real time via events & snapshots.
@@ -2285,9 +2296,10 @@ const (
 
 // ReleaseRepoEntry snapshots one Git repository/service participating in a task's production release.
 type ReleaseRepoEntry struct {
-	Name          string   `json:"name"`
-	Dir           string   `json:"dir,omitempty"`
-	Branch        string   `json:"branch,omitempty"`
+	Name            string   `json:"name"`
+	Dir             string   `json:"dir,omitempty"`
+	RepoCanonicalID string   `json:"repoCanonicalId,omitempty"`
+	Branch          string   `json:"branch,omitempty"`
 	Commit        string   `json:"commit,omitempty"`
 	Commits       []string `json:"commits,omitempty"` // All commit SHAs covered by this entry (e.g. multi-commit adopted collab item)
 	MRID          string   `json:"mrId,omitempty"`
@@ -2468,14 +2480,15 @@ type ReleaseItemView struct {
 
 // ReleaseVersionArchive stores the consolidated release conclusion and audit record archived under a version/batch.
 type ReleaseVersionArchive struct {
-	Version    string    `json:"version"`
-	Conclusion string    `json:"conclusion"`
-	Repos      []string  `json:"repos,omitempty"`
-	TaskIDs    []string  `json:"taskIds,omitempty"`
-	TaskTitles []string  `json:"taskTitles,omitempty"`
-	TaskCount  int       `json:"taskCount"`
-	ReleasedAt time.Time `json:"releasedAt"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	Version    string     `json:"version"`
+	Conclusion string     `json:"conclusion"`
+	Repos      []string   `json:"repos,omitempty"`
+	TaskIDs    []string   `json:"taskIds,omitempty"`
+	TaskTitles []string   `json:"taskTitles,omitempty"`
+	TaskCount  int        `json:"taskCount"`
+	ReleasedAt time.Time  `json:"releasedAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
+	DeletedAt  *time.Time `json:"deletedAt,omitempty"`
 }
 
 // ReleasePipelineRunView summarizes an active or recent verify/deploy/rollback pipeline run linked to pending releases.

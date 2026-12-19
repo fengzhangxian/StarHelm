@@ -21,6 +21,31 @@ const (
 	maxVoiceExcludedStored  = 2000
 )
 
+// InvalidateDingTalkVoiceCache resets the in-memory voice cache flag so subsequent reads
+// reload freshly synced samples, profile, and exclusion ledger from SQLite.
+func (s *Scheduler) InvalidateDingTalkVoiceCache() {
+	if s == nil {
+		return
+	}
+	s.dtVoiceMu.Lock()
+	s.dtVoiceLoaded = false
+	s.dtVoiceMu.Unlock()
+}
+
+func (s *Scheduler) activeVoiceSamplesLocked() []domain.DingTalkVoiceSample {
+	if len(s.dtVoiceSamples) == 0 {
+		return nil
+	}
+	out := make([]domain.DingTalkVoiceSample, 0, len(s.dtVoiceSamples))
+	for _, it := range s.dtVoiceSamples {
+		if it.DeletedAt != nil {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 // ensureVoiceCacheLocked loads samples, profile, and exclusion ledger from SQLite once into memory.
 // Returns an error on transient DB failure without overwriting or corrupting existing persisted state.
 func (s *Scheduler) ensureVoiceCacheLocked(ctx context.Context) error {
@@ -220,19 +245,25 @@ func (s *Scheduler) MarkDingTalkVoiceExcluded(ctx context.Context, msgID, text s
 		_ = s.persistVoiceExcludedLocked(ctx, excl)
 	}
 
-	// Retroactively purge if a stream echo somehow raced ahead before MarkDingTalkVoiceExcluded ran
+	// Retroactively soft-delete if a stream echo somehow raced ahead before MarkDingTalkVoiceExcluded ran
+	// so tombstones propagate cleanly across multi-host sync without resurrecting excluded samples.
 	if len(s.dtVoiceSamples) > 0 {
-		filtered := make([]domain.DingTalkVoiceSample, 0, len(s.dtVoiceSamples))
+		updated := make([]domain.DingTalkVoiceSample, len(s.dtVoiceSamples))
+		copy(updated, s.dtVoiceSamples)
+		now := time.Now().UTC()
 		purged := false
-		for _, it := range s.dtVoiceSamples {
-			if (id != "" && it.ID == id) || (key != "" && sources.VoiceSampleExclusionKey(it.Text) == key) {
-				purged = true
+		for i := range updated {
+			if updated[i].DeletedAt != nil {
 				continue
 			}
-			filtered = append(filtered, it)
+			if (id != "" && updated[i].ID == id) || (key != "" && sources.VoiceSampleExclusionKey(updated[i].Text) == key) {
+				tCopy := now
+				updated[i].DeletedAt = &tCopy
+				purged = true
+			}
 		}
 		if purged {
-			_ = s.persistVoiceSamplesLocked(ctx, filtered)
+			_ = s.persistVoiceSamplesLocked(ctx, updated)
 		}
 	}
 }
@@ -276,14 +307,16 @@ func (s *Scheduler) recordDingTalkVoiceSamples(ctx context.Context, incoming []d
 	}
 
 	existing := append([]domain.DingTalkVoiceSample(nil), s.dtVoiceSamples...)
-	byID := make(map[string]bool, len(existing))
+	byID := make(map[string]int, len(existing))
 	byText := make(map[string]bool, len(existing))
-	for _, it := range existing {
+	for i, it := range existing {
 		if it.ID != "" {
-			byID[it.ID] = true
+			byID[it.ID] = i
 		}
-		if t := strings.ToLower(strings.TrimSpace(it.Text)); t != "" {
-			byText[t] = true
+		if it.DeletedAt == nil {
+			if t := strings.ToLower(strings.TrimSpace(it.Text)); t != "" {
+				byText[t] = true
+			}
 		}
 	}
 
@@ -305,7 +338,14 @@ func (s *Scheduler) recordDingTalkVoiceSamples(ctx context.Context, incoming []d
 			id = sources.VoiceSampleHash(convType, item.cleaned)
 		}
 		normKey := strings.ToLower(item.cleaned)
-		if byID[id] || byText[normKey] {
+		if idx, hasID := byID[id]; hasID {
+			if existing[idx].DeletedAt == nil {
+				continue
+			}
+			// Do not resurrect previously soft-deleted samples from older history scans.
+			continue
+		}
+		if byText[normKey] {
 			continue
 		}
 		sentAt := inc.SentAt
@@ -320,7 +360,7 @@ func (s *Scheduler) recordDingTalkVoiceSamples(ctx context.Context, incoming []d
 			Source:   strings.TrimSpace(inc.Source),
 			SentAt:   sentAt.UTC(),
 		})
-		byID[id] = true
+		byID[id] = len(existing) - 1
 		byText[normKey] = true
 		added++
 	}
@@ -339,24 +379,24 @@ func (s *Scheduler) GetDingTalkVoiceProfile(ctx context.Context) domain.DingTalk
 	s.dtVoiceMu.Lock()
 	_ = s.ensureVoiceCacheLocked(ctx)
 	prof := s.dtVoiceProfile
-	sampleCnt := len(s.dtVoiceSamples)
+	sampleCnt := len(s.activeVoiceSamplesLocked())
 	s.dtVoiceMu.Unlock()
 	prof.SampleCount = sampleCnt
 	prof.Learning = s.dtVoiceLearning.Load()
 	return prof
 }
 
-// getVoiceSamplesSnapshot returns a shallow copy of cached voice samples for read-only synthesis.
+// getVoiceSamplesSnapshot returns a shallow copy of active cached voice samples for read-only synthesis.
 func (s *Scheduler) getVoiceSamplesSnapshot(ctx context.Context) []domain.DingTalkVoiceSample {
 	s.dtVoiceMu.Lock()
 	_ = s.ensureVoiceCacheLocked(ctx)
-	out := append([]domain.DingTalkVoiceSample(nil), s.dtVoiceSamples...)
+	out := s.activeVoiceSamplesLocked()
 	s.dtVoiceMu.Unlock()
 	return out
 }
 
-// ClearDingTalkVoiceProfile clears all learned DingTalk voice samples and the distilled profile
-// while preserving the StarHelm reply exclusion ledger so history re-scans never re-learn old StarHelm replies.
+// ClearDingTalkVoiceProfile soft-deletes all learned DingTalk voice samples and clears the distilled profile
+// while preserving the StarHelm reply exclusion ledger and tombstones for multi-host sync.
 func (s *Scheduler) ClearDingTalkVoiceProfile(ctx context.Context) (domain.DingTalkVoiceProfile, error) {
 	if s.store == nil {
 		return domain.DingTalkVoiceProfile{}, errors.New("store not initialized")
@@ -364,11 +404,20 @@ func (s *Scheduler) ClearDingTalkVoiceProfile(ctx context.Context) (domain.DingT
 	s.dtVoiceEpoch.Add(1)
 	s.dtVoiceMu.Lock()
 	_ = s.ensureVoiceCacheLocked(ctx)
-	if err := s.persistVoiceSamplesLocked(ctx, []domain.DingTalkVoiceSample{}); err != nil {
+	now := time.Now().UTC()
+	tombstoned := make([]domain.DingTalkVoiceSample, len(s.dtVoiceSamples))
+	copy(tombstoned, s.dtVoiceSamples)
+	for i := range tombstoned {
+		if tombstoned[i].DeletedAt == nil {
+			tCopy := now
+			tombstoned[i].DeletedAt = &tCopy
+		}
+	}
+	if err := s.persistVoiceSamplesLocked(ctx, tombstoned); err != nil {
 		s.dtVoiceMu.Unlock()
 		return s.GetDingTalkVoiceProfile(ctx), err
 	}
-	if err := s.persistVoiceProfileLocked(ctx, domain.DingTalkVoiceProfile{}); err != nil {
+	if err := s.persistVoiceProfileLocked(ctx, domain.DingTalkVoiceProfile{UpdatedAt: now}); err != nil {
 		s.dtVoiceMu.Unlock()
 		return s.GetDingTalkVoiceProfile(ctx), err
 	}
@@ -532,7 +581,7 @@ func (s *Scheduler) LearnDingTalkVoiceProfile(ctx context.Context, force bool) (
 		s.dtVoiceMu.Unlock()
 		return domain.DingTalkVoiceProfile{}, loadErr
 	}
-	samples := append([]domain.DingTalkVoiceSample(nil), s.dtVoiceSamples...)
+	samples := s.activeVoiceSamplesLocked()
 	prev := s.dtVoiceProfile
 	s.dtVoiceMu.Unlock()
 

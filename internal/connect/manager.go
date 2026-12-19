@@ -126,6 +126,11 @@ type Manager struct {
 	pushDedupMu  sync.Mutex
 	recentPushAt map[string]time.Time
 
+	peerAlertMu       sync.Mutex
+	recentRelayAlerts map[string]time.Time
+	recentRelayPushes map[string]time.Time
+	lastPushPullAt    time.Time
+
 	mu               sync.RWMutex
 	running          bool
 	runCtx           context.Context
@@ -1052,6 +1057,9 @@ func (m *Manager) SyncSpaceMembers(ctx context.Context, group domain.SyncSpaceGr
 
 	m.syncStateToRelay(ctx)
 	m.emitChanged()
+	if len(activeMobilePubs) > 0 {
+		go m.PullMissingMobilePushFromPeers(context.Background())
+	}
 }
 
 // --- Outbound Pure-Go Tunnel Client (WSS + yamux + 15s Heartbeat + Sleep/Wake + Interface Watcher) ---
@@ -2417,29 +2425,62 @@ func FormatIncomingTasksPush(tasks []domain.Task) (targetID, title, body string)
 // a Checkpoint, Task completion/failure, Incoming task, or Code Review awaiting confirmation occurs.
 // When distributed sync is enabled, single-source push enforcement ensures only the task's executing
 // owner host sends execution pushes and only the intake lease holder (or local creator) sends incoming pushes.
+type pushDispatchParams struct {
+	EventType      string
+	TargetType     string
+	TargetID       string
+	SyncKey        string
+	SpaceID        string
+	OriginHostID   string
+	OriginHostName string
+	RawTitle       string
+	RawBody        string
+	AlertID        string
+	SkipOwnerCheck bool
+}
+
 func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, targetID, rawTitle, rawBody string) {
+	_ = m.dispatchPushEventInternal(ctx, pushDispatchParams{
+		EventType:  eventType,
+		TargetType: targetType,
+		TargetID:   targetID,
+		RawTitle:   rawTitle,
+		RawBody:    rawBody,
+	})
+}
+
+func (m *Manager) dispatchPushEventInternal(ctx context.Context, params pushDispatchParams) int {
 	if m.store == nil {
-		return
+		return 0
 	}
+	eventType := params.EventType
+	targetType := params.TargetType
+	targetID := params.TargetID
+	rawTitle := params.RawTitle
+	rawBody := params.RawBody
+
 	cfg, err := m.store.LoadSettings(ctx)
 	if err != nil {
-		return
+		return 0
 	}
 	cc := cfg.EffectiveConnectConfig()
 	if !cc.Enabled {
-		return
+		return 0
 	}
 	// Never send push notifications to desktop_peer records — only to mobile peers!
 	devices, err := m.store.ListPairedPeersByRole(ctx, PeerRoleMobile)
 	if err != nil || len(devices) == 0 {
-		return
+		return 0
 	}
 
-	var spaceID, syncKey string
+	spaceID := strings.TrimSpace(params.SpaceID)
+	syncKey := strings.TrimSpace(params.SyncKey)
 	var taskMeta *domain.Task
 	if targetType == "task" && strings.TrimSpace(targetID) != "" {
-		if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, targetID); sErr == nil {
-			syncKey = strings.TrimSpace(sk)
+		if syncKey == "" {
+			if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, targetID); sErr == nil {
+				syncKey = strings.TrimSpace(sk)
+			}
 		}
 		if t, tErr := m.store.GetTaskMeta(ctx, targetID); tErr == nil && t != nil {
 			taskMeta = t
@@ -2450,36 +2491,43 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	}
 
 	if coord := m.getSyncCoordinator(); coord != nil && coord.IsEnabled() {
-		spaceID = strings.TrimSpace(coord.SpaceID())
-		selfHostID := strings.TrimSpace(coord.SelfHostID())
-		switch eventType {
-		case "checkpoint", "task_done", "task_failed":
-			ownerHostID := ""
-			if taskMeta != nil {
-				ownerHostID = strings.TrimSpace(taskMeta.OwnerHostID)
-			}
-			if ownerHostID == "" && syncKey != "" {
-				if activeRun, rErr := m.store.GetLatestActiveRun(ctx, syncKey, 90*time.Second); rErr == nil && activeRun != nil {
-					ownerHostID = strings.TrimSpace(activeRun.OwnerHostID)
+		if spaceID == "" {
+			spaceID = strings.TrimSpace(coord.SpaceID())
+		}
+		if !params.SkipOwnerCheck {
+			selfHostID := strings.TrimSpace(coord.SelfHostID())
+			switch eventType {
+			case "checkpoint", "task_done", "task_failed":
+				ownerHostID := ""
+				if taskMeta != nil {
+					ownerHostID = strings.TrimSpace(taskMeta.OwnerHostID)
 				}
-			}
-			if ownerHostID != "" && selfHostID != "" && !strings.EqualFold(ownerHostID, selfHostID) {
-				return
-			}
-		case "task_incoming":
-			if !coord.IsLeaseHeldBySelf("worker:dingtalk_intake") {
-				localCreator := taskMeta != nil && taskMeta.Source == domain.SourceLocal &&
-					(strings.TrimSpace(taskMeta.OwnerHostID) == "" || strings.EqualFold(strings.TrimSpace(taskMeta.OwnerHostID), selfHostID))
-				if !localCreator {
-					return
+				if ownerHostID == "" && syncKey != "" {
+					if activeRun, rErr := m.store.GetLatestActiveRun(ctx, syncKey, 90*time.Second); rErr == nil && activeRun != nil {
+						ownerHostID = strings.TrimSpace(activeRun.OwnerHostID)
+					}
+				}
+				if ownerHostID != "" && selfHostID != "" && !strings.EqualFold(ownerHostID, selfHostID) {
+					return 0
+				}
+			case "task_incoming":
+				if !coord.IsLeaseHeldBySelf("worker:dingtalk_intake") {
+					localCreator := taskMeta != nil && taskMeta.Source == domain.SourceLocal &&
+						(strings.TrimSpace(taskMeta.OwnerHostID) == "" || strings.EqualFold(strings.TrimSpace(taskMeta.OwnerHostID), selfHostID))
+					if !localCreator {
+						return 0
+					}
 				}
 			}
 		}
 	}
 
-	// Suppress rapid duplicate pushes for the exact same event+target within 15s (skip dedup for manual test pushes).
-	if eventType != "test" && strings.TrimSpace(targetID) != "" {
+	// Suppress rapid duplicate pushes for the exact same event+target (or alertId) within 15s (skip dedup for manual test pushes).
+	if eventType != "test" && (strings.TrimSpace(targetID) != "" || strings.TrimSpace(params.AlertID) != "") {
 		dedupKey := eventType + "|" + targetID + "|" + strings.TrimSpace(rawTitle) + "|" + strings.TrimSpace(rawBody)
+		if aid := strings.TrimSpace(params.AlertID); aid != "" {
+			dedupKey = "alert:" + aid
+		}
 		now := time.Now()
 		if m.nowFn != nil {
 			now = m.nowFn()
@@ -2490,7 +2538,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 		}
 		if prev, ok := m.recentPushAt[dedupKey]; ok && now.Sub(prev) < 15*time.Second {
 			m.pushDedupMu.Unlock()
-			return
+			return 0
 		}
 		if len(m.recentPushAt) > 128 {
 			for k, ts := range m.recentPushAt {
@@ -2509,6 +2557,12 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	hostID := m.hostID
 	hostName := m.hostName
 	m.mu.RUnlock()
+	if strings.TrimSpace(params.OriginHostID) != "" {
+		hostID = strings.TrimSpace(params.OriginHostID)
+	}
+	if strings.TrimSpace(params.OriginHostName) != "" {
+		hostName = strings.TrimSpace(params.OriginHostName)
+	}
 
 	title, body := strings.TrimSpace(rawTitle), strings.TrimSpace(rawBody)
 	if cc.PrivacyPushMode {
@@ -2545,6 +2599,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 		}
 	}
 
+	sentCount := 0
 	for _, dev := range devices {
 		if normalizePeerRole(dev.Role) != PeerRoleMobile {
 			continue
@@ -2575,6 +2630,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 			Body:        body,
 		}
 		if strings.TrimSpace(dev.PushToken) != "" {
+			sentCount++
 			if strings.EqualFold(dev.PushChannel, "fcm") && fcmDisp != nil && fcmDisp.FCMConfigured() {
 				go func(d *relay.PushDispatcher, r connectproto.RelayPushDispatchRequest) {
 					pCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2586,6 +2642,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 				_ = m.sendRelayControl(connectproto.ControlMessage{Type: "push_dispatch", Data: data})
 			}
 		} else if cc.WebhookPushURL != "" && m.webhook != nil {
+			sentCount++
 			req.PushChannel = "webhook"
 			go func(r connectproto.RelayPushDispatchRequest) {
 				pCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -2594,6 +2651,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 			}(req)
 		}
 	}
+	return sentCount
 }
 
 // TestNotificationResult reports live delivery diagnostics when testing desktop -> mobile notifications.

@@ -39,6 +39,21 @@
     revokingHostId: '',
     migrateOpen: false,
     draftMailboxKind: null,
+    multiUpdate: null,
+    multiUpdateChecking: false,
+    multiUpdateTriggering: false,
+    multiUpdateHostBusyId: '',
+    multiUpdateHostFeedback: Object.create(null), // hostId -> { status, channel, message, error, at }
+    multiUpdateConfirmOpen: false,
+    multiUpdatePollTimer: null,
+    multiUpdatePollTicks: 0,
+    remoteScreenByTask: Object.create(null),
+    remoteLastScreenText: Object.create(null),
+    remotePollTaskId: '',
+    remotePollTimer: null,
+    remotePollInFlight: false,
+    remotePollInFlightGen: 0,
+    remotePollGen: 0,
     drafts: {
       enabled: null,
       inviteToken: '',
@@ -339,6 +354,264 @@
     }
   }
 
+  function stopMultiUpdatePolling() {
+    if (S.multiUpdatePollTimer) {
+      clearInterval(S.multiUpdatePollTimer);
+      S.multiUpdatePollTimer = null;
+    }
+    S.multiUpdatePollTicks = 0;
+  }
+
+  function hasActiveMultiUpdateProgress() {
+    const activeStates = new Set(['downloading', 'installing', 'restarting', 'queued_mailbox']);
+    const peers = Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : [];
+    for (const p of peers) {
+      if (p && activeStates.has(String(p.updateState || '').toLowerCase())) return true;
+    }
+    const statusPeers = Array.isArray(S.status?.peers) ? S.status.peers : [];
+    for (const p of statusPeers) {
+      if (p && activeStates.has(String(p.updateState || '').toLowerCase())) return true;
+    }
+    for (const hid of Object.keys(S.multiUpdateHostFeedback)) {
+      const fb = S.multiUpdateHostFeedback[hid];
+      if (fb && activeStates.has(String(fb.status || '').toLowerCase()) && (Date.now() - Number(fb.at || 0)) < 4 * 60 * 1000) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function startMultiUpdatePolling() {
+    if (S.multiUpdatePollTimer) return;
+    S.multiUpdatePollTicks = 0;
+    S.multiUpdatePollTimer = setInterval(async () => {
+      S.multiUpdatePollTicks += 1;
+      if (S.multiUpdatePollTicks > 60 || !isSettingsModalOpen()) {
+        stopMultiUpdatePolling();
+        return;
+      }
+      try {
+        await refreshStatus();
+        const res = await C()?.callBackend?.('checkMultiHostUpdates', {});
+        if (res && typeof res === 'object') {
+          S.multiUpdate = res;
+          syncMultiUpdateToApp(res);
+          // Clear transient optimistic feedback once peer profile reports live state or reached latest version.
+          const peers = Array.isArray(res.peers) ? res.peers : [];
+          for (const p of peers) {
+            if (!p?.hostId) continue;
+            const liveState = String(p.updateState || '').toLowerCase();
+            if (!p.needsUpdate || (liveState && liveState !== 'idle')) {
+              if (S.multiUpdateHostFeedback[p.hostId]?.status !== 'queued_mailbox' || !p.needsUpdate || liveState) {
+                delete S.multiUpdateHostFeedback[p.hostId];
+              }
+            }
+          }
+          if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+        }
+      } catch (_) {}
+      if (!hasActiveMultiUpdateProgress()) {
+        stopMultiUpdatePolling();
+      }
+    }, 4000);
+  }
+
+  function syncMultiUpdateToApp(res) {
+    const core = C();
+    if (!core?.ui || !res) return;
+    core.ui.multiUpdateInfo = res;
+    if (res.latestVersion) {
+      const dot = document.getElementById('railUpdateDot');
+      if (dot && (core.ui.updateInfo?.hasUpdate || res.hasAnyUpdate)) {
+        dot.style.display = 'block';
+      }
+    }
+  }
+
+  function setMultiUpdateInfo(res) {
+    if (!res || typeof res !== 'object') return;
+    S.multiUpdate = res;
+    if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
+      rerender(true);
+    }
+  }
+
+  async function checkMultiHostUpdates(opts = {}) {
+    const silent = Boolean(opts.silent);
+    const core = C();
+    if (!core?.callBackend || S.multiUpdateChecking) return S.multiUpdate;
+    S.multiUpdateChecking = true;
+    if (!silent && isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+    try {
+      const res = await core.callBackend('checkMultiHostUpdates', {});
+      if (res && typeof res === 'object') {
+        S.multiUpdate = res;
+        syncMultiUpdateToApp(res);
+        if (!silent) {
+          const cnt = Number(res.updatableCount || 0);
+          if (cnt > 0) {
+            core.toast?.(`发现最新版本 v${res.latestVersion}，同步空间内有 ${cnt} 台电脑可升级`, 'ok');
+          } else {
+            core.toast?.(`所有在线电脑均已是最新版本 v${res.latestVersion || res.currentVersion || ''}`, 'ok');
+          }
+        }
+        if (hasActiveMultiUpdateProgress()) startMultiUpdatePolling();
+      }
+      return res;
+    } catch (err) {
+      if (!silent) {
+        core.toast?.('检查多端更新失败：' + (err?.message || err), 'warn');
+      }
+      return null;
+    } finally {
+      S.multiUpdateChecking = false;
+      if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+    }
+  }
+
+  function fmtVersionTag(ver) {
+    const v = String(ver || '').trim().replace(/^v/i, '');
+    return v ? `v${v}` : '';
+  }
+
+  function resolveMemberUpdateView(member, peer, isSelf, multiInfo) {
+    const hostId = String(member?.hostId || '').trim();
+    const mPeer = Array.isArray(multiInfo?.peers)
+      ? multiInfo.peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hostId.toLowerCase())
+      : null;
+    const fb = S.multiUpdateHostFeedback[hostId] || null;
+    const latestVer = String(multiInfo?.latestVersion || '').trim().replace(/^v/i, '');
+    const rawAppVer = String(mPeer?.appVersion || peer?.appVersion || (isSelf ? (C()?.ui?.appInfo?.version || multiInfo?.currentVersion || '') : '')).trim();
+    const appVer = fmtVersionTag(rawAppVer);
+    const needsUpdate = Boolean(mPeer?.needsUpdate);
+    const activeRuns = Number(mPeer?.activeRuns ?? peer?.activeRuns ?? 0) || 0;
+
+    // Prefer live peer/multiUpdate state, falling back to recent optimistic trigger feedback.
+    let state = String(mPeer?.updateState || peer?.updateState || '').trim().toLowerCase();
+    let progress = Number(mPeer?.updateProgress ?? peer?.updateProgress ?? 0) || 0;
+    let errMsg = String(mPeer?.updateError || peer?.updateError || '').trim();
+    if ((!state || state === 'idle') && fb && (Date.now() - Number(fb.at || 0)) < 5 * 60 * 1000) {
+      state = String(fb.status || '').toLowerCase();
+      if (!errMsg && fb.error) errMsg = String(fb.error);
+    }
+    if (!needsUpdate && latestVer && appVer && (!state || state === 'idle')) {
+      state = 'up_to_date';
+    }
+    return {
+      hostId,
+      isDesktop: String(member?.role || '') !== 'mobile_client',
+      appVer,
+      latestVer,
+      needsUpdate,
+      activeRuns,
+      state,
+      progress,
+      errMsg,
+      feedbackMsg: fb?.message || '',
+      online: isSelf || Boolean(mPeer?.online ?? peer?.online),
+    };
+  }
+
+  function renderMemberUpdatePill(u) {
+    if (!u.isDesktop) return '';
+    switch (u.state) {
+      case 'downloading':
+        return `<span class="sync-upd-pill is-active">下载中 ${Math.max(0, Math.min(100, u.progress || 0))}%</span>`;
+      case 'installing':
+        return `<span class="sync-upd-pill is-active">安装中…</span>`;
+      case 'restarting':
+        return `<span class="sync-upd-pill is-active">重启中…</span>`;
+      case 'queued_mailbox':
+        return `<span class="sync-upd-pill is-mailbox" title="${esc(u.feedbackMsg || '已通过加密同步信箱下发更新指令，将在下次同步自动升级')}">已发往信箱等待升级</span>`;
+      case 'busy':
+        return `<span class="sync-upd-pill is-warn" title="${esc(u.errMsg || u.feedbackMsg || '存在运行中任务，可强制更新')}">运行中待确认</span>`;
+      case 'failed':
+        return `<span class="sync-upd-pill is-err" title="${esc(u.errMsg || '升级失败')}">升级失败</span>`;
+      case 'up_to_date':
+        return `<span class="sync-upd-pill is-ok">已是最新</span>`;
+      default:
+        if (u.needsUpdate && u.latestVer) {
+          return `<span class="sync-upd-pill is-avail">可更新至 v${esc(u.latestVer)}</span>`;
+        }
+        return '';
+    }
+  }
+
+  async function executeBatchUpdate(core, mode) {
+    const multi = S.multiUpdate;
+    if (!multi || S.multiUpdateTriggering) return;
+    const force = mode === 'force';
+    const peers = Array.isArray(multi.peers) ? multi.peers : [];
+    const targetRemote = peers.filter(p => !p.isSelf && p.needsUpdate && (force || Number(p.activeRuns || 0) === 0));
+    const includeSelf = Boolean(multi.selfNeedsUpdate);
+    const targetVersion = String(multi.latestVersion || '').trim();
+
+    if (targetRemote.length === 0 && !includeSelf) {
+      core.toast?.('没有符合条件的待更新电脑', 'warn');
+      S.multiUpdateConfirmOpen = false;
+      rerender(true);
+      return;
+    }
+
+    S.multiUpdateConfirmOpen = false;
+    S.multiUpdateTriggering = true;
+    rerender(true);
+    try {
+      let summaryParts = [];
+      if (targetRemote.length > 0) {
+        const res = await core.callBackend('triggerMultiHostUpdate', {
+          hostIds: targetRemote.map(p => p.hostId),
+          includeSelf,
+          targetVersion,
+          force,
+        });
+        const list = Array.isArray(res?.results) ? res.results : [];
+        for (const r of list) {
+          if (!r?.hostId) continue;
+          S.multiUpdateHostFeedback[r.hostId] = {
+            status: r.status || (r.accepted ? 'downloading' : (r.busy ? 'busy' : 'failed')),
+            channel: r.channel || '',
+            message: r.message || '',
+            error: r.error || '',
+            at: Date.now(),
+          };
+        }
+        const directCnt = Number(res?.acceptedCount || 0) - Number(res?.mailboxCount || 0);
+        const mailCnt = Number(res?.mailboxCount || 0);
+        const busyCnt = Number(res?.busyCount || 0);
+        const failCnt = Number(res?.failedCount || 0);
+        if (directCnt > 0) summaryParts.push(`${directCnt} 台直连升级已启动`);
+        if (mailCnt > 0) summaryParts.push(`${mailCnt} 台已发往加密信箱等待升级`);
+        if (busyCnt > 0) summaryParts.push(`${busyCnt} 台因运行中任务跳过`);
+        if (failCnt > 0) summaryParts.push(`${failCnt} 台失败`);
+        startMultiUpdatePolling();
+      }
+      if (summaryParts.length > 0) {
+        core.toast?.(`远端更新已下发：${summaryParts.join('，')}`, 'ok');
+      }
+      rerender(true);
+      if (includeSelf) {
+        if (targetRemote.length > 0) {
+          await new Promise(r => setTimeout(r, 700));
+        }
+        S.multiUpdateHostFeedback[S.status?.hostId || ''] = {
+          status: 'downloading',
+          channel: 'local',
+          message: '正在下载并安装本机更新…',
+          at: Date.now(),
+        };
+        rerender(true);
+        core.toast?.('远端指令已发出，即将启动本机更新…', 'ok');
+        await core.callBackend('downloadAndInstallUpdate', {});
+      }
+    } catch (err) {
+      core.toast?.('多端一键更新失败：' + (err?.message || err), 'warn');
+    } finally {
+      S.multiUpdateTriggering = false;
+      if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+    }
+  }
+
   function startPairCountdown() {
     clearPairCountdown();
     if (!S.pairing?.expiresAt) return;
@@ -633,9 +906,28 @@
           <div class="conn-sec-hd">
             <span class="cr-section-lbl">空间成员（${members.length} 台）</span>
             <div class="sync-btn-row">
-              <button type="button" class="btn primary" data-sync-gen-pair="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'pair' ? '生成中…' : (S.pairPanelOpen ? '重新生成配对码' : '添加新电脑')}</button>
+              <button type="button" class="btn" data-sync-check-updates="1"${S.busy || S.multiUpdateChecking || S.multiUpdateTriggering ? ' disabled' : ''}>${S.multiUpdateChecking ? '检查中…' : '检查多端更新'}</button>
+              ${Number(S.multiUpdate?.updatableCount || 0) > 0 ? `<button type="button" class="btn primary" data-sync-update-all="1"${S.busy || S.multiUpdateTriggering ? ' disabled' : ''}>${S.multiUpdateTriggering ? '正在下发…' : `一键更新全部 (${Number(S.multiUpdate.updatableCount)}台)`}</button>` : ''}
+              <button type="button" class="btn${Number(S.multiUpdate?.updatableCount || 0) > 0 ? '' : ' primary'}" data-sync-gen-pair="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'pair' ? '生成中…' : (S.pairPanelOpen ? '重新生成配对码' : '添加新电脑')}</button>
             </div>
           </div>
+
+          ${S.multiUpdateConfirmOpen ? (() => {
+            const busyPeers = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => !p.isSelf && p.needsUpdate && Number(p.activeRuns || 0) > 0);
+            const idleCount = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => p.needsUpdate && (p.isSelf || Number(p.activeRuns || 0) === 0)).length;
+            return `
+              <div class="sync-upd-confirm-bar">
+                <div class="sync-upd-confirm-txt">
+                  <strong>部分电脑正在执行任务</strong>
+                  <span>${esc(busyPeers.map(p => `${p.hostName || p.hostId}（${p.activeRuns} 个运行中）`).join('、'))} 正在跑任务，重启会暂存可续接会话。请选择更新策略：</span>
+                </div>
+                <div class="sync-btn-row">
+                  ${idleCount > 0 ? `<button type="button" class="btn primary" data-sync-update-all-confirm="idle"${S.multiUpdateTriggering ? ' disabled' : ''}>仅更新空闲电脑 (${idleCount}台)</button>` : ''}
+                  <button type="button" class="btn danger" data-sync-update-all-confirm="force"${S.multiUpdateTriggering ? ' disabled' : ''}>强制全部更新</button>
+                  <button type="button" class="btn" data-sync-update-all-cancel="1">取消</button>
+                </div>
+              </div>`;
+          })() : ''}
 
           ${S.pairPanelOpen ? `
             <div class="sync-pair-panel">
@@ -700,6 +992,13 @@
               const isSelf = m.hostId === st.hostId;
               const online = isSelf || Boolean(peer?.online);
               const isRevoking = S.busy && S.busyAction === 'revoke' && S.revokingHostId === m.hostId;
+              const uView = resolveMemberUpdateView(m, peer, isSelf, S.multiUpdate);
+              const isHostTriggering = S.multiUpdateHostBusyId === m.hostId;
+              const isInFlight = uView.state === 'downloading' || uView.state === 'installing' || uView.state === 'restarting';
+              const showUpdBtn = uView.isDesktop && !isInFlight && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
+              const updBtnLabel = isHostTriggering
+                ? '下发中…'
+                : (uView.state === 'busy' ? '强制更新' : (uView.state === 'failed' ? '重试更新' : '更新'));
               return `
                 <div class="sync-member-row">
                   <div class="sync-member-l">
@@ -709,12 +1008,17 @@
                         <strong title="${esc(m.hostName || peer?.hostName || m.hostId)}">${esc(m.hostName || peer?.hostName || m.hostId)}</strong>
                         ${isSelf ? '<span class="cr-mono-chip">本机</span>' : ''}
                         <span class="cr-mono-chip">${m.role === 'mobile_client' ? '移动端' : '桌面端'}</span>
+                        ${uView.appVer ? `<span class="cr-mono-chip">${esc(uView.appVer)}</span>` : ''}
                         ${peer?.activeRuns > 0 ? `<span class="cr-mono-chip">运行 ${peer.activeRuns}</span>` : ''}
+                        ${renderMemberUpdatePill(uView)}
                       </div>
-                      <div class="sync-member-sub" title="${esc(m.hostId)}">${esc(m.hostId)}${peer?.lastHeartbeat ? ` · 活跃于 ${esc(relTime(peer.lastHeartbeat))}` : ''}</div>
+                      <div class="sync-member-sub" title="${esc(m.hostId)}">${esc(m.hostId)}${peer?.lastHeartbeat ? ` · 活跃于 ${esc(relTime(peer.lastHeartbeat))}` : ''}${uView.state === 'failed' && uView.errMsg ? ` · ${esc(uView.errMsg)}` : ''}</div>
                     </div>
                   </div>
-                  ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
+                  <div class="sync-member-acts">
+                    ${showUpdBtn ? `<button type="button" class="btn${uView.state === 'busy' ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${uView.state === 'busy' ? '1' : '0'}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
+                    ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
+                  </div>
                 </div>`;
             }).join('')}
           </div>
@@ -872,18 +1176,356 @@
     if (creds) sc.syncCredentials = Boolean(creds.checked);
   }
 
+  function getRemoteOwnerInfo(task, snap) {
+    const s = snap || C()?.ui?.snap;
+    const selfHost = String(s?.syncStatus?.hostId || s?.connectStatus?.hostId || S.status?.hostId || '').trim();
+    const ownerHostId = String(task?.ownerHostId || '').trim();
+    if (!ownerHostId) return null;
+    if (selfHost && ownerHostId.toLowerCase() === selfHost.toLowerCase()) return null;
+    if (!selfHost && !s?.syncStatus?.enabled && !S.status?.enabled) return null;
+    const peers = Array.isArray(s?.syncStatus?.peers)
+      ? s.syncStatus.peers
+      : (Array.isArray(S.status?.peers) ? S.status.peers : []);
+    const peer = peers.find(p => String(p?.hostId || '').trim().toLowerCase() === ownerHostId.toLowerCase()) || null;
+    const hostName = String(task?.ownerHostName || peer?.hostName || ownerHostId).trim();
+    const peerOnline = peer ? Boolean(peer.online) : true;
+    const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
+    return {
+      hostId: ownerHostId,
+      hostName,
+      peerOnline,
+      connectEnabled,
+      peer,
+    };
+  }
+
+  function getRemoteBannerState(task, snap) {
+    const info = getRemoteOwnerInfo(task, snap);
+    if (!info) return null;
+    const probe = task?.id ? S.remoteScreenByTask[task.id] : null;
+    const reachable = (probe && typeof probe.reachable === 'boolean')
+      ? probe.reachable
+      : Boolean(info.peerOnline && info.connectEnabled);
+    const hostName = String(probe?.hostName || info.hostName || info.hostId).trim();
+    const error = String(probe?.error || '').trim();
+    const isActive = task.st === 'running' || task.st === 'queued' || task.st === 'needs_me' || task.st === 'paused' || task.st === 'review';
+    return {
+      ...info,
+      hostName,
+      reachable,
+      error,
+      isActive,
+    };
+  }
+
   function renderOwnerBadge(task, snap) {
-    const selfHost = snap?.syncStatus?.hostId || snap?.connectStatus?.hostId || '';
-    if (!task?.ownerHostId || task.ownerHostId === selfHost) return '';
-    const hostLabel = task.ownerHostName || task.ownerHostId;
+    const info = getRemoteOwnerInfo(task, snap);
+    if (!info) return '';
     const isRunning = task.st === 'running' || task.st === 'needs_me';
-    return `<span class="cr-mono-chip sync-owner-badge" title="由其他主机 ${esc(hostLabel)} 执行">${esc(hostLabel)}${isRunning ? ' · 运行中' : ''}</span>`;
+    return `<span class="cr-mono-chip sync-owner-badge" title="由其他主机 ${esc(info.hostName)} 执行">${esc(info.hostName)}${isRunning ? ' · 运行中' : ''}</span>`;
   }
 
   function renderHandoffButton(task, snap) {
-    const selfHost = snap?.syncStatus?.hostId || snap?.connectStatus?.hostId || '';
-    if (!task?.ownerHostId || task.ownerHostId === selfHost) return '';
+    const info = getRemoteOwnerInfo(task, snap);
+    if (!info) return '';
     return `<button type="button" class="btn" data-sync-handoff-task="${esc(task.id)}">接管到本机</button>`;
+  }
+
+  function renderRemoteControlBannerInner(task, st) {
+    if (st.reachable) {
+      const headline = st.isActive
+        ? `远程遥控 · 实际运行于「${esc(st.hostName)}」· 实时画面同步中`
+        : `远程任务 · 实际执行于「${esc(st.hostName)}」`;
+      const subline = st.isActive
+        ? `在此输入的追问、审批或终端指令将发送到「${esc(st.hostName)}」原地继续执行`
+        : `可随时拉取「${esc(st.hostName)}」最新输出快照，或点击「接管到本机」切换至当前电脑执行`;
+      return `
+        <div class="sync-remote-banner-l">
+          <span class="sync-remote-dot is-online" aria-hidden="true">●</span>
+          <div class="sync-remote-banner-txt">
+            <strong>${headline}</strong>
+            <span>${subline}</span>
+          </div>
+        </div>
+        <div class="sync-remote-banner-acts">
+          <button type="button" class="btn sync-remote-refresh-btn" data-sync-refresh-remote-screen="${esc(task.id)}" title="立即从「${esc(st.hostName)}」刷新远程画面">刷新画面</button>
+          <button type="button" class="btn" data-sync-handoff-task="${esc(task.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>
+        </div>`;
+    }
+    const errTip = st.error || `无法连接「${st.hostName}」，暂时无法实时同步画面或原地遥控；可点击「接管到本机」切换至当前电脑继续执行`;
+    return `
+      <div class="sync-remote-banner-l">
+        <span class="sync-remote-dot is-offline" aria-hidden="true">○</span>
+        <div class="sync-remote-banner-txt">
+          <strong>「${esc(st.hostName)}」当前离线或未开直连 · 展示最近同步快照</strong>
+          <span title="${esc(errTip)}">${esc(errTip)}</span>
+        </div>
+      </div>
+      <div class="sync-remote-banner-acts">
+        <button type="button" class="btn sync-remote-refresh-btn" data-sync-refresh-remote-screen="${esc(task.id)}" title="重新连接「${esc(st.hostName)}」并刷新画面">刷新画面</button>
+        <button type="button" class="btn primary" data-sync-handoff-task="${esc(task.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>
+      </div>`;
+  }
+
+  function renderRemoteControlBanner(task, snap) {
+    const st = getRemoteBannerState(task, snap);
+    if (!st) return '';
+    return `<div class="sync-remote-banner ${st.reachable ? 'is-online' : 'is-offline'}" id="syncRemoteBanner" data-remote-banner-task="${esc(task.id)}" role="status">${renderRemoteControlBannerInner(task, st)}</div>`;
+  }
+
+  function patchRemoteBannerInPlace(taskId) {
+    const el = document.getElementById('syncRemoteBanner');
+    if (!el || el.getAttribute('data-remote-banner-task') !== taskId) return;
+    const core = C();
+    const snap = core?.ui?.snap;
+    const task = (snap?.tasks || []).find(x => x.id === taskId);
+    if (!task) return;
+    const st = getRemoteBannerState(task, snap);
+    if (!st) return;
+    el.className = `sync-remote-banner ${st.reachable ? 'is-online' : 'is-offline'}`;
+    el.innerHTML = renderRemoteControlBannerInner(task, st);
+    const termShell = document.getElementById('termShell');
+    if (termShell && termShell.dataset.termTask === taskId) {
+      const badge = termShell.querySelector('.term-live-badge');
+      if (badge) {
+        const isTerminalSt = task.st === 'done' || task.st === 'cancelled' || task.st === 'archived';
+        if (!st.reachable) {
+          badge.classList.add('is-idle');
+          badge.textContent = `○ 离线快照 (${st.hostName})`;
+        } else if (isTerminalSt) {
+          badge.classList.add('is-idle');
+          badge.textContent = `远程快照 (${st.hostName})`;
+        } else if (task.st === 'running' || task.st === 'needs_me') {
+          badge.classList.remove('is-idle');
+          badge.textContent = `● 远程实时 (${st.hostName})`;
+        } else {
+          badge.classList.add('is-idle');
+          badge.textContent = `🖥 远程可续接 (${st.hostName})`;
+        }
+      }
+      const termInput = termShell.querySelector('#termCmdInput');
+      if (termInput && !st.reachable) {
+        termInput.placeholder = `「${st.hostName}」当前离线或未开直连，可点击上方「接管到本机」在当前电脑继续…`;
+      } else if (termInput && st.reachable) {
+        termInput.placeholder = `输入消息或 / 命令，将发送到「${st.hostName}」原地继续执行…`;
+      }
+    }
+    const steerInput = document.getElementById('steerInput');
+    if (steerInput && core?.ui?.selectedId === taskId) {
+      if (!st.reachable) {
+        steerInput.placeholder = `「${st.hostName}」当前离线或未开直连，可点击上方「接管到本机」切换至本机继续…`;
+      } else {
+        steerInput.placeholder = `输入补充指令，将发送到「${st.hostName}」原地继续执行…`;
+      }
+    }
+  }
+
+  function isWindowHiddenForRemotePoll() {
+    return Boolean(document.hidden || document.documentElement.dataset.winHidden === 'true');
+  }
+
+  function getRemotePollIntervalMs(task) {
+    if (!task) return 0;
+    if (task.st === 'running' || task.st === 'needs_me') return 1500;
+    if (task.st === 'queued' || task.st === 'paused' || task.st === 'review') return 4000;
+    return 0;
+  }
+
+  function stopRemoteScreenPolling() {
+    if (S.remotePollTimer) {
+      clearTimeout(S.remotePollTimer);
+      S.remotePollTimer = null;
+    }
+    S.remotePollGen += 1;
+    S.remotePollTaskId = '';
+    S.remotePollInFlight = false;
+    S.remotePollInFlightGen = 0;
+  }
+
+  async function fetchRemoteScreen(taskId, opts = {}) {
+    const core = C();
+    if (!taskId || !core?.callBackend) return null;
+    const manual = Boolean(opts.manual);
+    if (!manual && S.remotePollInFlight) return null;
+    const gen = S.remotePollGen;
+    if (!manual) {
+      S.remotePollInFlight = true;
+      S.remotePollInFlightGen = gen;
+    }
+    try {
+      const res = await core.callBackend('getTaskScreen', { taskId });
+      if (!manual && (S.remotePollGen !== gen || S.remotePollTaskId !== taskId)) {
+        return null;
+      }
+      // Always re-verify the task is still remote-owned before mutating cache or UI
+      // (guards against slow manual/auto responses landing right after handoffTaskToLocal!).
+      const latestSnap = core?.ui?.snap;
+      const curTask = (latestSnap?.tasks || []).find(x => x.id === taskId);
+      if (!curTask || !getRemoteOwnerInfo(curTask, latestSnap)) {
+        return null;
+      }
+      const reachable = res?.remoteReachable !== false;
+      const errStr = String(res?.remoteError || '').trim();
+      const hostName = String(res?.remoteHostName || '').trim();
+      const screen = typeof res?.screen === 'string' ? res.screen : '';
+      const dockScreen = typeof res?.dockScreen === 'string' ? res.dockScreen : '';
+      const seq = Number(res?.seq || 0);
+      S.remoteScreenByTask[taskId] = {
+        reachable,
+        error: errStr,
+        hostName,
+        live: Boolean(res?.live),
+        updatedAt: Date.now(),
+      };
+      patchRemoteBannerInPlace(taskId);
+      const prevScreen = S.remoteLastScreenText[taskId];
+      const displayedScreen = String(curTask.liveScreen || '');
+      if (screen && (screen !== prevScreen || screen !== displayedScreen || manual)) {
+        S.remoteLastScreenText[taskId] = screen;
+        window.__starhelmEvent?.('task:screen', { taskId, screen, seq });
+        if (dockScreen) {
+          window.__starhelmEvent?.('task:screen', { taskId, dockOnly: true, dockScreen });
+        }
+      }
+      if (manual) {
+        if (reachable) {
+          core.toast?.('已刷新远端实时画面', 'ok');
+        } else {
+          core.toast?.(errStr || '远端主机暂不可达，当前展示最近同步快照', 'warn');
+        }
+      }
+      return res;
+    } catch (err) {
+      if (manual) {
+        core.toast?.('刷新远端画面失败：' + (err?.message || err), 'warn');
+      }
+      return null;
+    } finally {
+      if (!manual && S.remotePollInFlightGen === gen) {
+        S.remotePollInFlight = false;
+      }
+    }
+  }
+
+  function scheduleNextRemotePoll(taskId, delayMs, gen) {
+    if (S.remotePollTimer) {
+      clearTimeout(S.remotePollTimer);
+      S.remotePollTimer = null;
+    }
+    if (!taskId || delayMs <= 0 || isWindowHiddenForRemotePoll()) return;
+    S.remotePollTimer = setTimeout(async () => {
+      S.remotePollTimer = null;
+      if (S.remotePollGen !== gen || S.remotePollTaskId !== taskId || isWindowHiddenForRemotePoll()) return;
+      const core = C();
+      const ui = core?.ui;
+      if (!ui || ui.canvasMode !== 'focus' || ui.activePanel !== 'tasks' || ui.selectedId !== taskId) {
+        stopRemoteScreenPolling();
+        return;
+      }
+      const latestTask = (ui.snap?.tasks || []).find(x => x.id === taskId);
+      if (!latestTask || !getRemoteOwnerInfo(latestTask, ui.snap)) {
+        stopRemoteScreenPolling();
+        return;
+      }
+      await fetchRemoteScreen(taskId, { manual: false });
+      if (S.remotePollGen !== gen || S.remotePollTaskId !== taskId || isWindowHiddenForRemotePoll()) return;
+      const refreshedTask = (core.ui?.snap?.tasks || []).find(x => x.id === taskId);
+      const nextMs = getRemotePollIntervalMs(refreshedTask);
+      if (nextMs > 0) {
+        scheduleNextRemotePoll(taskId, nextMs, gen);
+      }
+    }, delayMs);
+  }
+
+  function syncRemoteScreenPolling(task, snap) {
+    const info = getRemoteOwnerInfo(task, snap);
+    if (!task || !info || task.st === 'inbox') {
+      stopRemoteScreenPolling();
+      return;
+    }
+    const intervalMs = getRemotePollIntervalMs(task);
+    if (isWindowHiddenForRemotePoll()) {
+      if (S.remotePollTimer) {
+        clearTimeout(S.remotePollTimer);
+        S.remotePollTimer = null;
+      }
+      S.remotePollTaskId = task.id;
+      return;
+    }
+    if (S.remotePollTaskId !== task.id) {
+      if (S.remotePollTimer) {
+        clearTimeout(S.remotePollTimer);
+        S.remotePollTimer = null;
+      }
+      S.remotePollGen += 1;
+      const gen = S.remotePollGen;
+      S.remotePollTaskId = task.id;
+      S.remotePollInFlight = false;
+      fetchRemoteScreen(task.id, { manual: false }).then(() => {
+        if (S.remotePollGen !== gen || S.remotePollTaskId !== task.id || isWindowHiddenForRemotePoll()) return;
+        const curTask = (C()?.ui?.snap?.tasks || []).find(x => x.id === task.id) || task;
+        const nextMs = getRemotePollIntervalMs(curTask);
+        if (nextMs > 0) scheduleNextRemotePoll(task.id, nextMs, gen);
+      });
+      return;
+    }
+    if (intervalMs <= 0) {
+      if (S.remotePollTimer) {
+        clearTimeout(S.remotePollTimer);
+        S.remotePollTimer = null;
+      }
+      return;
+    }
+    if (!S.remotePollTimer && !S.remotePollInFlight) {
+      scheduleNextRemotePoll(task.id, intervalMs, S.remotePollGen);
+    }
+  }
+
+  function onWindowVisibilityChange(visible) {
+    if (S.remotePollTimer) {
+      clearTimeout(S.remotePollTimer);
+      S.remotePollTimer = null;
+    }
+    if (!visible || isWindowHiddenForRemotePoll()) {
+      return;
+    }
+    const core = C();
+    const ui = core?.ui;
+    if (!ui || ui.canvasMode !== 'focus' || ui.activePanel !== 'tasks' || !ui.selectedId) {
+      stopRemoteScreenPolling();
+      return;
+    }
+    const task = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+    if (!task || !getRemoteOwnerInfo(task, ui.snap) || task.st === 'inbox') {
+      stopRemoteScreenPolling();
+      return;
+    }
+    // If an auto-poll for this exact task is already in-flight, reuse it without bumping gen.
+    if (S.remotePollTaskId === task.id && S.remotePollInFlight) {
+      return;
+    }
+    S.remotePollGen += 1;
+    const gen = S.remotePollGen;
+    S.remotePollTaskId = task.id;
+    fetchRemoteScreen(task.id, { manual: false }).then(() => {
+      if (S.remotePollGen !== gen || S.remotePollTaskId !== task.id || isWindowHiddenForRemotePoll()) return;
+      const curTask = (C()?.ui?.snap?.tasks || []).find(x => x.id === task.id) || task;
+      const nextMs = getRemotePollIntervalMs(curTask);
+      if (nextMs > 0) scheduleNextRemotePoll(task.id, nextMs, gen);
+    });
+  }
+
+  function nudgeRemoteScreenRefresh(taskId, delayMs = 450) {
+    if (!taskId) return;
+    const core = C();
+    const task = (core?.ui?.snap?.tasks || []).find(x => x.id === taskId);
+    if (!task || !getRemoteOwnerInfo(task, core?.ui?.snap)) return;
+    setTimeout(() => {
+      if (isWindowHiddenForRemotePoll()) return;
+      const ui = C()?.ui;
+      if (!ui || ui.selectedId !== taskId) return;
+      fetchRemoteScreen(taskId, { manual: false });
+    }, Math.max(100, Number(delayMs) || 450));
   }
 
   function captureDraftInput(target) {
@@ -1106,6 +1748,91 @@
         return;
       }
 
+      if (target.closest('[data-sync-check-updates]')) {
+        await checkMultiHostUpdates({ silent: false });
+        return;
+      }
+
+      if (target.closest('[data-sync-update-all]')) {
+        if (!S.multiUpdate) {
+          await checkMultiHostUpdates({ silent: false });
+        }
+        const peers = Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : [];
+        const hasBusyRemote = peers.some(p => !p.isSelf && p.needsUpdate && Number(p.activeRuns || 0) > 0);
+        if (hasBusyRemote) {
+          S.multiUpdateConfirmOpen = true;
+          rerender(true);
+          return;
+        }
+        await executeBatchUpdate(core, 'idle');
+        return;
+      }
+
+      const confirmAllBtn = target.closest('[data-sync-update-all-confirm]');
+      if (confirmAllBtn) {
+        const mode = confirmAllBtn.getAttribute('data-sync-update-all-confirm') || 'idle';
+        await executeBatchUpdate(core, mode);
+        return;
+      }
+
+      if (target.closest('[data-sync-update-all-cancel]')) {
+        S.multiUpdateConfirmOpen = false;
+        rerender(true);
+        return;
+      }
+
+      const updHostBtn = target.closest('[data-sync-update-host]');
+      if (updHostBtn) {
+        const hostId = updHostBtn.getAttribute('data-sync-update-host') || '';
+        let force = updHostBtn.getAttribute('data-sync-update-force') === '1';
+        if (!hostId || S.multiUpdateHostBusyId) return;
+        const isSelf = S.status?.hostId && hostId.toLowerCase() === String(S.status.hostId).toLowerCase();
+        const targetVersion = String(S.multiUpdate?.latestVersion || '').trim();
+        S.multiUpdateHostBusyId = hostId;
+        rerender(true);
+        try {
+          if (isSelf) {
+            S.multiUpdateHostFeedback[hostId] = {
+              status: 'downloading',
+              channel: 'local',
+              message: '正在下载并安装本机更新…',
+              at: Date.now(),
+            };
+            rerender(true);
+            core.toast?.('已启动本机下载并安装更新', 'ok');
+            await core.callBackend('downloadAndInstallUpdate', {});
+          } else {
+            const res = await core.callBackend('triggerRemotePeerUpdate', { hostId, targetVersion, force });
+            S.multiUpdateHostFeedback[hostId] = {
+              status: res?.status || (res?.accepted ? 'downloading' : (res?.busy ? 'busy' : 'failed')),
+              channel: res?.channel || '',
+              message: res?.message || '',
+              error: res?.error || '',
+              at: Date.now(),
+            };
+            if (res?.busy) {
+              core.toast?.(res.message || '对方正在运行任务，请点击「强制更新」确认升级', 'warn');
+            } else if (res?.accepted) {
+              core.toast?.(res.message || '已下发远程更新指令', 'ok');
+              startMultiUpdatePolling();
+            } else {
+              core.toast?.(res?.error || res?.message || '触发远端更新失败', 'warn');
+            }
+          }
+        } catch (err) {
+          S.multiUpdateHostFeedback[hostId] = {
+            status: 'failed',
+            error: String(err?.message || err),
+            at: Date.now(),
+          };
+          core.toast?.('触发更新失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.multiUpdateHostBusyId = '';
+          if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+        }
+        return;
+      }
+
       if (target.closest('[data-sync-gen-pair]') || target.closest('[data-sync-regen-pair]')) {
         await generatePairingCode(core);
         return;
@@ -1314,6 +2041,24 @@
         return;
       }
 
+      const refreshRemoteBtn = target.closest('[data-sync-refresh-remote-screen]');
+      if (refreshRemoteBtn) {
+        const taskId = refreshRemoteBtn.getAttribute('data-sync-refresh-remote-screen') || '';
+        if (!taskId || refreshRemoteBtn.disabled) return;
+        const origHtml = refreshRemoteBtn.innerHTML;
+        refreshRemoteBtn.disabled = true;
+        refreshRemoteBtn.textContent = '刷新中…';
+        try {
+          await fetchRemoteScreen(taskId, { manual: true });
+        } finally {
+          if (refreshRemoteBtn.isConnected) {
+            refreshRemoteBtn.disabled = false;
+            refreshRemoteBtn.innerHTML = origHtml;
+          }
+        }
+        return;
+      }
+
       const handoffBtn = target.closest('[data-sync-handoff-task]');
       if (handoffBtn) {
         const taskId = handoffBtn.getAttribute('data-sync-handoff-task') || '';
@@ -1324,7 +2069,14 @@
         try {
           const res = await core.callBackend('handoffTaskToLocal', { taskId });
           if (res?.status) S.status = res.status;
+          delete S.remoteScreenByTask[taskId];
+          delete S.remoteLastScreenText[taskId];
+          if (S.remotePollTaskId === taskId) stopRemoteScreenPolling();
+          if (core.ui) core.ui.lastFocusSig = '';
           await core.refreshSnapshot?.();
+          if (core.ui?.canvasMode === 'focus' && core.ui?.selectedId === taskId) {
+            core.renderFocus?.();
+          }
           const wtMsg = res?.worktreePath
             ? `已接管到本机独立 Worktree：${res.worktreePath}`
             : '已接管任务到本机';
@@ -1443,13 +2195,22 @@
     renderNavBadge,
     renderStatusBar,
     refreshStatus,
+    checkMultiHostUpdates,
+    setMultiUpdateInfo,
     onSettingsModalOpen,
     onSnapshotUpdated,
     onStatusRefreshed,
     renderSettingsTab,
     captureSettingsTab,
+    getRemoteOwnerInfo,
+    getRemoteBannerState,
+    getCachedRemoteScreen: (taskId) => String(S.remoteLastScreenText[taskId] || ''),
     renderOwnerBadge,
     renderHandoffButton,
+    renderRemoteControlBanner,
+    syncRemoteScreenPolling,
+    onWindowVisibilityChange,
+    nudgeRemoteScreenRefresh,
     onBackendEvent,
   };
 

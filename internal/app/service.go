@@ -53,6 +53,17 @@ type Service struct {
 	skillsCache       []localSkillEntry
 	skillsCacheAt     time.Time
 	skillsGen         uint64
+	selfUpdMu         sync.Mutex
+	selfUpdInFlight   bool
+	selfUpdState      string
+	selfUpdProgress   int
+	selfUpdTargetVer  string
+	selfUpdError      string
+	selfUpdUpdatedAt  time.Time
+	selfUpdSeenReqIDs map[string]time.Time
+	updCheckFn           func(ctx context.Context) (updater.CheckResult, error)
+	updDownloadInstallFn func(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
+	updQuitFn            func()
 }
 
 func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
@@ -169,6 +180,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		tk, err := s.sched.TaskDetail(ctx, p.TaskID)
 		if err != nil {
 			return nil, err
+		}
+		if tk != nil && tk.ActiveCheckpoint == nil && tk.Status == domain.StatusNeedsMe {
+			if remote, ok := s.resolveRemoteTaskOwner(ctx, tk.ID); ok {
+				s.hydrateRemoteActiveCheckpoint(ctx, remote, tk)
+			}
 		}
 		return map[string]any{"task": tk}, nil
 
@@ -971,6 +987,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || len(p.TaskIDs) == 0 {
 			return nil, errors.New("未选择要批量流转的任务")
 		}
+		s.bestEffortAbortRemoteActiveTasks(ctx, p.TaskIDs)
 		succeeded, errs := s.sched.CloseTasksBatchWithStatus(ctx, p.TaskIDs, p.Note, p.SyncRemote, p.StatusID, p.StatusName)
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"succeeded": succeeded, "total": len(p.TaskIDs), "errors": errs, "snapshot": snap}, nil
@@ -987,11 +1004,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			ProjectID    string                   `json:"projectId"`
 			Tags         []string                 `json:"tags"`
 			RepoPath     string                   `json:"repoPath"`
+			SyncKey      string                   `json:"syncKey"`
 			Attachments  []domain.AttachmentInput `json:"attachments"`
 			FilePaths    []string                 `json:"filePaths"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if sk := strings.TrimSpace(p.SyncKey); sk != "" && s.store != nil {
+			if existID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, sk); rErr == nil && strings.TrimSpace(existID) != "" {
+				return s.sched.Snapshot(ctx)
+			}
 		}
 		if len(p.Attachments)+len(p.FilePaths) > 20 {
 			return nil, errors.New("单次最多附加 20 个文件或截图")
@@ -1016,7 +1039,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			resolvedPaths = append(resolvedPaths, absPath)
 		}
-		created, err := s.sched.CreateTask(ctx, p.TargetSource, title, p.Description, p.Due, p.ProjectID, p.Priority, p.IsCodeTask)
+		created, err := s.sched.CreateTaskWithSyncKey(ctx, p.TargetSource, title, p.Description, p.Due, p.ProjectID, p.Priority, p.IsCodeTask, p.SyncKey)
 		if err != nil {
 			return nil, err
 		}
@@ -1055,8 +1078,25 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, errors.New("taskId 不能为空")
 		}
-		scr, seq := s.sched.GetLiveOrStoredScreenWithSeq(ctx, strings.TrimSpace(p.TaskID))
-		return map[string]any{"taskId": strings.TrimSpace(p.TaskID), "screen": scr, "seq": seq}, nil
+		tid := strings.TrimSpace(p.TaskID)
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, tid); ok {
+			return s.getRemoteTaskScreen(ctx, remote), nil
+		}
+		var scr string
+		var seq uint64
+		if connect.IsIncomingPeerRPC(ctx) || connect.IsIncomingConnectRPC(ctx) {
+			scr, seq = s.sched.GetLiveOrStoredScreenReadOnly(ctx, tid)
+		} else {
+			scr, seq = s.sched.GetLiveOrStoredScreenWithSeq(ctx, tid)
+		}
+		live := false
+		if s.store != nil {
+			if tk, tErr := s.store.GetTaskMeta(ctx, tid); tErr == nil && tk != nil &&
+				(tk.Status == domain.StatusRunning || tk.Status == domain.StatusNeedsMe) {
+				live = true
+			}
+		}
+		return map[string]any{"taskId": tid, "screen": scr, "dockScreen": "", "seq": seq, "live": live}, nil
 
 	case "updateTask":
 		var p struct {
@@ -1089,6 +1129,44 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var req domain.DispatchRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
+		}
+		var extra struct {
+			ForceLocal bool `json:"forceLocal"`
+		}
+		_ = json.Unmarshal(raw, &extra)
+		targetHostID, targetHostName, syncKeys, isRemote, routeErr := s.resolveRemoteDispatchTarget(ctx, req, extra.ForceLocal)
+		if routeErr != nil {
+			return nil, routeErr
+		}
+		if isRemote {
+			payload := s.buildRemoteDispatchPayload(ctx, req, targetHostID, syncKeys)
+			resp, err := s.callRemoteOwnerAction(ctx, targetHostID, "mobile.dispatchTask", payload, 25*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var taskObj any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				taskObj = mp["task"]
+			}
+			if len(req.TaskIDs) == 1 {
+				if taskObj != nil {
+					taskObj = s.normalizeRemoteTaskForLocalUI(ctx, req.TaskIDs[0], taskObj)
+				} else if s.store != nil {
+					if tk, tErr := s.store.GetTaskMeta(ctx, req.TaskIDs[0]); tErr == nil && tk != nil {
+						taskObj = tk
+					}
+				}
+			}
+			snap, err := s.sched.Snapshot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"task":           taskObj,
+				"snapshot":       snap,
+				"remoteHostId":   targetHostID,
+				"remoteHostName": targetHostName,
+			}, nil
 		}
 		task, err := s.sched.Dispatch(ctx, req)
 		if err != nil {
@@ -1149,6 +1227,34 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, req.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.updateTaskRunConfig", map[string]any{
+				"taskId":   remote.TaskID,
+				"syncKey":  remote.SyncKey,
+				"model":    req.Model,
+				"effort":   req.Effort,
+				"mode":     req.PermissionMode,
+				"sandbox":  req.Sandbox,
+				"applyNow": req.ApplyNow,
+			}, 20*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var remoteTask any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				remoteTask = s.normalizeRemoteTaskForLocalUI(ctx, remote.TaskID, mp["task"])
+			}
+			snap, err := s.sched.Snapshot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"task":           remoteTask,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
+		}
 		task, err := s.sched.UpdateTaskRunConfig(ctx, req)
 		if err != nil {
 			return nil, err
@@ -1179,6 +1285,31 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.syncDesktopSession", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+			}, 20*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var remoteTask any
+			hint := ""
+			if mp, ok := resp.Data.(map[string]any); ok {
+				remoteTask = s.normalizeRemoteTaskForLocalUI(ctx, remote.TaskID, mp["task"])
+				if hv, ok := mp["hint"].(string); ok {
+					hint = hv
+				}
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"task":           remoteTask,
+				"hint":           hint,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
 		}
 		sCtx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 		defer cancel()
@@ -1226,6 +1357,33 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			payload := map[string]any{
+				"taskId":    remote.TaskID,
+				"syncKey":   remote.SyncKey,
+				"text":      p.Text,
+				"enter":     p.Enter,
+				"interrupt": p.Interrupt,
+				"raw":       p.Raw,
+				"immediate": p.Immediate,
+			}
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.sendTerminalInput", payload, 35*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			screen := ""
+			if mp, ok := resp.Data.(map[string]any); ok {
+				if sv, ok := mp["screen"].(string); ok {
+					screen = sv
+				}
+			}
+			return map[string]any{
+				"ok":             true,
+				"screen":         screen,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
 		}
 		verBefore := s.sched.CurrentStateVersion()
 		tCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
@@ -1317,6 +1475,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			payload := map[string]any{
+				"taskId":      remote.TaskID,
+				"syncKey":     remote.SyncKey,
+				"options":     p.Options,
+				"answer":      p.Answer,
+				"attachments": p.Attachments,
+			}
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.replyCheckpoint", payload, 20*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
+		}
 		if len(p.Options) > 0 || len(p.Attachments) > 0 {
 			if err := s.sched.ReplyCheckpointRich(ctx, p.TaskID, p.Options, p.Answer, p.Attachments); err != nil {
 				return nil, err
@@ -1338,6 +1509,38 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			payload := map[string]any{
+				"taskId":       remote.TaskID,
+				"syncKey":      remote.SyncKey,
+				"text":         p.Text,
+				"attachments":  p.Attachments,
+				"immediate":    p.Immediate,
+				"returnDetail": p.ReturnDetail,
+			}
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.sendSteer", payload, 20*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			if p.ReturnDetail {
+				var tk any
+				if mp, ok := resp.Data.(map[string]any); ok {
+					tk = mp["task"]
+				}
+				if tk != nil {
+					tk = s.normalizeRemoteTaskForLocalUI(ctx, remote.TaskID, tk)
+				} else {
+					tk, _ = s.sched.TaskDetail(ctx, remote.TaskID)
+				}
+				return map[string]any{
+					"ok":             true,
+					"task":           tk,
+					"remoteHostId":   remote.OwnerHostID,
+					"remoteHostName": remote.OwnerName,
+				}, nil
+			}
+			return s.sched.Snapshot(ctx)
 		}
 		if len(p.Attachments) > 0 {
 			if _, err := s.sched.SendSteerWithAttachmentsOpts(ctx, p.TaskID, p.Text, p.Attachments, p.Immediate); err != nil {
@@ -1364,6 +1567,37 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			payload := map[string]any{
+				"taskId":       remote.TaskID,
+				"syncKey":      remote.SyncKey,
+				"text":         p.Text,
+				"attachments":  p.Attachments,
+				"returnDetail": p.ReturnDetail,
+			}
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.enqueueMessage", payload, 20*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			if p.ReturnDetail {
+				var tk any
+				if mp, ok := resp.Data.(map[string]any); ok {
+					tk = mp["task"]
+				}
+				if tk != nil {
+					tk = s.normalizeRemoteTaskForLocalUI(ctx, remote.TaskID, tk)
+				} else {
+					tk, _ = s.sched.TaskDetail(ctx, remote.TaskID)
+				}
+				return map[string]any{
+					"ok":             true,
+					"task":           tk,
+					"remoteHostId":   remote.OwnerHostID,
+					"remoteHostName": remote.OwnerName,
+				}, nil
+			}
+			return s.sched.Snapshot(ctx)
+		}
 		if _, err := s.sched.EnqueueMessage(ctx, p.TaskID, p.Text, p.Attachments); err != nil {
 			return nil, err
 		}
@@ -1381,6 +1615,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.removeQueuedMessage", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"msgId":   p.MsgID,
+			}, 15*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
+		}
 		if _, err := s.sched.RemoveQueuedMessage(ctx, p.TaskID, p.MsgID); err != nil {
 			return nil, err
 		}
@@ -1393,6 +1637,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.sendQueuedMessageNow", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"msgId":   p.MsgID,
+			}, 35*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
 		}
 		tCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
@@ -1410,6 +1664,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.updateQueuedMessage", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"msgId":   p.MsgID,
+				"text":    p.Text,
+			}, 15*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
+		}
 		if _, err := s.sched.UpdateQueuedMessage(ctx, p.TaskID, p.MsgID, p.Text); err != nil {
 			return nil, err
 		}
@@ -1423,6 +1688,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.reorderQueuedMessages", map[string]any{
+				"taskId":     remote.TaskID,
+				"syncKey":    remote.SyncKey,
+				"orderedIds": p.OrderedIDs,
+			}, 15*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
+		}
 		if _, err := s.sched.ReorderQueuedMessages(ctx, p.TaskID, p.OrderedIDs); err != nil {
 			return nil, err
 		}
@@ -1434,6 +1709,31 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.cancelCurrentTurn", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+			}, 15*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			mode := ""
+			if mp, ok := resp.Data.(map[string]any); ok {
+				if mv, ok := mp["mode"].(string); ok {
+					mode = mv
+				}
+			}
+			snap, sErr := s.sched.Snapshot(ctx)
+			if sErr != nil {
+				return nil, sErr
+			}
+			return map[string]any{
+				"mode":           mode,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
 		}
 		tCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1457,6 +1757,30 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok && isRemoteTaskActiveOrDeliver(remote, p.DeliverNow) {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.attachBytes", map[string]any{
+				"taskId":     remote.TaskID,
+				"syncKey":    remote.SyncKey,
+				"name":       p.Name,
+				"mimeType":   p.MimeType,
+				"dataBase64": p.DataBase64,
+				"deliverNow": p.DeliverNow,
+			}, 30*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var remoteAtt any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				remoteAtt = mp["attachment"]
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"attachment":     remoteAtt,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
 		}
 		att, err := s.sched.AttachBytes(ctx, p.TaskID, domain.AttachmentInput{
 			Name:       p.Name,
@@ -1491,6 +1815,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if _, hErr := s.tryHydrateTaskAttachment(ctx, p.TaskID, p.AttachmentID, ""); hErr != nil {
+			return nil, hErr
 		}
 		dataURL, err := s.sched.Workspace().ReadAttachmentPreview(ctx, p.TaskID, p.AttachmentID)
 		if err != nil {
@@ -1559,7 +1886,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.sched.PreviewSourceMedia(ctx, p.TaskID, p.MediaID, p.Thumb)
+		res, err := s.sched.PreviewSourceMedia(ctx, p.TaskID, p.MediaID, p.Thumb)
+		if err == nil {
+			return res, nil
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, rErr := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.previewSourceMedia", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"mediaId": p.MediaID,
+				"thumb":   p.Thumb,
+			}, 25*time.Second)
+			if rErr == nil && resp.OK && resp.Data != nil {
+				return resp.Data, nil
+			}
+		}
+		return nil, err
 
 	case "previewInlineImage":
 		var p struct {
@@ -1570,7 +1912,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.sched.PreviewInlineURL(ctx, p.TaskID, p.URL, p.Thumb)
+		res, err := s.sched.PreviewInlineURL(ctx, p.TaskID, p.URL, p.Thumb)
+		if err == nil {
+			return res, nil
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, rErr := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.previewInlineImage", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"url":     p.URL,
+				"thumb":   p.Thumb,
+			}, 20*time.Second)
+			if rErr == nil && resp.OK && resp.Data != nil {
+				return resp.Data, nil
+			}
+		}
+		return nil, err
 
 	case "openSourceMedia":
 		var p struct {
@@ -1600,10 +1957,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "openLocalFile":
 		var p struct {
-			Path   string `json:"path"`
-			TaskID string `json:"taskId"`
+			Path         string `json:"path"`
+			TaskID       string `json:"taskId"`
+			AttachmentID string `json:"attachmentId"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+		if err := json.Unmarshal(raw, &p); err != nil || (strings.TrimSpace(p.Path) == "" && strings.TrimSpace(p.AttachmentID) == "") {
 			return nil, errors.New("文件路径为空")
 		}
 		// Allow opening any existing local directory clicked as a path pill directly in Explorer (reject UNC paths & executable bundles)
@@ -1617,9 +1975,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 			}
 		}
-		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
-		if err != nil {
-			return nil, err
+		var absPath string
+		var err error
+		if strings.TrimSpace(p.AttachmentID) != "" && strings.TrimSpace(p.TaskID) != "" {
+			if hydrated, hErr := s.tryHydrateTaskAttachment(ctx, p.TaskID, p.AttachmentID, p.Path); hErr != nil {
+				return nil, hErr
+			} else if hydrated != "" {
+				absPath = hydrated
+			}
+		}
+		if absPath == "" {
+			absPath, err = s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if isBlockedExecutableExt(filepath.Ext(absPath)) {
 			return nil, errors.New("安全限制：禁止直接运行本地可执行程序或脚本（" + filepath.Base(absPath) + "），请在资源管理器或编辑器中查看")
@@ -1689,9 +2058,25 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("图片路径为空")
 		}
+		tryRemotePreviewLocalImage := func(origErr error) (any, error) {
+			if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+				resp, rErr := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.previewLocalImage", map[string]any{
+					"taskId":   remote.TaskID,
+					"syncKey":  remote.SyncKey,
+					"path":     p.Path,
+					"baseDir":  p.BaseDir,
+					"thumb":    p.Thumb,
+					"maxBytes": p.MaxBytes,
+				}, 20*time.Second)
+				if rErr == nil && resp.OK && resp.Data != nil {
+					return resp.Data, nil
+				}
+			}
+			return nil, origErr
+		}
 		absPath, err := s.resolveAllowedLocalFileWithBaseDir(ctx, p.Path, p.TaskID, p.BaseDir)
 		if err != nil {
-			return nil, err
+			return tryRemotePreviewLocalImage(err)
 		}
 		ext := strings.ToLower(filepath.Ext(absPath))
 		switch ext {
@@ -1701,7 +2086,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		fi, err := os.Stat(absPath)
 		if err != nil || fi.IsDir() {
-			return nil, errors.New("未找到本地图片文件：" + filepath.Base(absPath))
+			return tryRemotePreviewLocalImage(errors.New("未找到本地图片文件：" + filepath.Base(absPath)))
 		}
 		if fi.Size() > 15*1024*1024 {
 			return nil, errors.New("图片超过 15MB 预览上限，请直接用系统看图打开")
@@ -1757,9 +2142,25 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("文件路径为空")
 		}
+		tryRemotePreviewLocalFile := func(origErr error) (any, error) {
+			if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+				resp, rErr := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.previewLocalFile", map[string]any{
+					"taskId":   remote.TaskID,
+					"syncKey":  remote.SyncKey,
+					"path":     p.Path,
+					"baseDir":  p.BaseDir,
+					"thumb":    p.Thumb,
+					"maxBytes": p.MaxBytes,
+				}, 20*time.Second)
+				if rErr == nil && resp.OK && resp.Data != nil {
+					return resp.Data, nil
+				}
+			}
+			return nil, origErr
+		}
 		absPath, err := s.resolveAllowedLocalFileWithBaseDir(ctx, p.Path, p.TaskID, p.BaseDir)
 		if err != nil {
-			return nil, err
+			return tryRemotePreviewLocalFile(err)
 		}
 		ext := strings.ToLower(filepath.Ext(absPath))
 		if isBlockedExecutableExt(ext) {
@@ -1767,7 +2168,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		fi, err := os.Stat(absPath)
 		if err != nil || fi.IsDir() {
-			return nil, errors.New("未找到本地文件：" + filepath.Base(absPath))
+			return tryRemotePreviewLocalFile(errors.New("未找到本地文件：" + filepath.Base(absPath)))
 		}
 		mt := mime.TypeByExtension(ext)
 		base := filepath.Base(absPath)
@@ -2003,6 +2404,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID)
 		var selIDs []string
 		hasSel := false
 		if p.SubtaskIDs != nil {
@@ -2247,6 +2649,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
 			return nil, errors.New("规则 ID 不能为空")
 		}
+		if res, handled, err := s.tryForwardRunAutomationNow(ctx, strings.TrimSpace(p.ID)); handled {
+			return res, err
+		}
 		return s.sched.RunAutomationNow(ctx, p.ID, "manual", "")
 
 	case "listAutomationRuns":
@@ -2363,6 +2768,27 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
+		}
+		if !connect.IsIncomingPeerRPC(ctx) && s.store != nil {
+			if sess, sErr := s.store.GetChatSession(ctx, p.SessionID); sErr == nil && sess != nil {
+				activeHost := strings.TrimSpace(sess.ActiveHostID)
+				selfHost := s.currentSelfHostID(ctx)
+				if activeHost != "" && selfHost != "" && !strings.EqualFold(activeHost, selfHost) {
+					resp, rErr := s.callRemoteOwnerAction(ctx, activeHost, "peer.stopChatTurn", map[string]any{
+						"sessionId":      sess.ID,
+						"sessionSyncKey": strings.TrimSpace(sess.SyncKey),
+					}, 10*time.Second)
+					if rErr == nil && resp.OK {
+						stopped := true
+						if mp, ok := resp.Data.(map[string]any); ok {
+							if sv, ok := mp["stopped"].(bool); ok {
+								stopped = sv
+							}
+						}
+						return map[string]any{"ok": true, "stopped": stopped, "remoteHostId": activeHost}, nil
+					}
+				}
+			}
 		}
 		return map[string]bool{"ok": true, "stopped": s.sched.StopChatTurn(p.SessionID)}, nil
 
@@ -2549,6 +2975,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if p.DeliverNow != nil {
 			deliver = *p.DeliverNow
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok && isRemoteTaskActiveOrDeliver(remote, deliver) {
+			att, err := s.forwardLocalFileToRemotePeer(ctx, remote, filePath, deliver)
+			if err != nil {
+				return nil, err
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"attachment":     att,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
+		}
 		att, err := s.sched.AttachFileWithMode(ctx, p.TaskID, filePath, deliver)
 		if err != nil {
 			return nil, err
@@ -2583,6 +3022,44 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			resolvedPaths = append(resolvedPaths, absPath)
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok && isRemoteTaskActiveOrDeliver(remote, deliver) {
+			attached := make([]any, 0, len(resolvedPaths))
+			names := make([]string, 0, len(resolvedPaths))
+			singleDeliver := deliver && len(resolvedPaths) == 1
+			for _, absPath := range resolvedPaths {
+				att, err := s.forwardLocalFileToRemotePeer(ctx, remote, absPath, singleDeliver)
+				if err != nil {
+					return nil, err
+				}
+				attached = append(attached, att)
+				if mp, ok := att.(map[string]any); ok {
+					nm, _ := mp["name"].(string)
+					sp, _ := mp["storedPath"].(string)
+					if nm != "" && sp != "" {
+						names = append(names, fmt.Sprintf("%s（%s）", nm, sp))
+					} else if nm != "" {
+						names = append(names, nm)
+					}
+				}
+			}
+			if deliver && !singleDeliver && len(names) > 0 {
+				msg := "【新增只读附件】" + strings.Join(names, "；")
+				if _, sendErr := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.sendSteer", map[string]any{
+					"taskId":  remote.TaskID,
+					"syncKey": remote.SyncKey,
+					"text":    msg,
+				}, 20*time.Second); sendErr != nil {
+					return nil, sendErr
+				}
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"attachments":    attached,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
+		}
 		var attached []domain.Attachment
 		var names []string
 		// Stage all files quietly first so dropping N files sends ONE bundled steer message instead of N spam turns!
@@ -2616,6 +3093,34 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok && isRemoteTaskActiveOrDeliver(remote, true) {
+			nm := strings.TrimSpace(p.Name)
+			if nm == "" {
+				nm = "note.txt"
+			}
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.attachBytes", map[string]any{
+				"taskId":     remote.TaskID,
+				"syncKey":    remote.SyncKey,
+				"name":       nm,
+				"mimeType":   "text/plain; charset=utf-8",
+				"dataBase64": base64.StdEncoding.EncodeToString([]byte(p.Content)),
+				"deliverNow": true,
+			}, 25*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var remoteAtt any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				remoteAtt = mp["attachment"]
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"attachment":     remoteAtt,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
+		}
 		att, err := s.sched.AttachText(ctx, p.TaskID, p.Name, p.Content)
 		if err != nil {
 			return nil, err
@@ -2640,6 +3145,69 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			payload := map[string]any{
+				"taskId":                remote.TaskID,
+				"syncKey":               remote.SyncKey,
+				"writeback":             p.Writeback,
+				"note":                  p.Note,
+				"statusId":              p.StatusID,
+				"statusName":            p.StatusName,
+				"subtaskIds":            p.SubtaskIDs,
+				"subtaskStatuses":       p.SubtaskStatuses,
+				"releaseStage":          p.ReleaseStage,
+				"releaseBatch":          p.ReleaseBatch,
+				"releaseNotes":          p.ReleaseNotes,
+				"directProd":            p.DirectProd,
+				"markSourceReleasedIds": p.MarkSourceReleasedIDs,
+			}
+			if p.SubtaskIDs != nil && len(*p.SubtaskIDs) > 0 {
+				subSKs := make([]string, len(*p.SubtaskIDs))
+				for i, sid := range *p.SubtaskIDs {
+					subSKs[i] = s.resolveTaskSyncKey(ctx, sid, nil)
+				}
+				payload["subtaskSyncKeys"] = subSKs
+			}
+			if len(p.SubtaskStatuses) > 0 {
+				stSKs := make([]string, len(p.SubtaskStatuses))
+				for i, st := range p.SubtaskStatuses {
+					stSKs[i] = s.resolveTaskSyncKey(ctx, st.TaskID, nil)
+				}
+				payload["subtaskStatusSyncKeys"] = stSKs
+			}
+			if len(p.MarkSourceReleasedIDs) > 0 {
+				msSKs := make([]string, len(p.MarkSourceReleasedIDs))
+				for i, mid := range p.MarkSourceReleasedIDs {
+					msSKs[i] = s.resolveTaskSyncKey(ctx, mid, nil)
+				}
+				payload["markSourceReleasedSyncKeys"] = msSKs
+			}
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.reviewAccept", payload, 25*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			hint := ""
+			var releaseRec any
+			markedReleasedCount := 0
+			if mp, ok := resp.Data.(map[string]any); ok {
+				if hv, ok := mp["hint"].(string); ok {
+					hint = hv
+				}
+				releaseRec = mp["release"]
+				if mv, ok := mp["markedReleasedCount"].(float64); ok {
+					markedReleasedCount = int(mv)
+				}
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"hint":                hint,
+				"release":             releaseRec,
+				"markedReleasedCount": markedReleasedCount,
+				"snapshot":            snap,
+				"remoteHostId":        remote.OwnerHostID,
+				"remoteHostName":      remote.OwnerName,
+			}, nil
 		}
 		var selIDs []string
 		hasSel := false
@@ -2716,6 +3284,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			payload := map[string]any{
+				"taskId":    remote.TaskID,
+				"syncKey":   remote.SyncKey,
+				"feedback":  p.Feedback,
+				"stationId": p.StationID,
+			}
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.reviewRework", payload, 20*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
+		}
 		if err := s.sched.ReviewRework(ctx, p.TaskID, p.Feedback, p.StationID); err != nil {
 			return nil, err
 		}
@@ -2727,6 +3307,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.abortTask", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+			}, 15*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
 		}
 		if err := s.sched.AbortTask(ctx, p.TaskID); err != nil {
 			return nil, err
@@ -2741,6 +3330,33 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			addSKs := make([]string, len(p.AddTaskIDs))
+			for i, aid := range p.AddTaskIDs {
+				addSKs[i] = s.resolveTaskSyncKey(ctx, aid, nil)
+			}
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.appendSubtasks", map[string]any{
+				"taskId":          remote.TaskID,
+				"syncKey":         remote.SyncKey,
+				"addTaskIds":      p.AddTaskIDs,
+				"addTaskSyncKeys": addSKs,
+				"note":            p.Note,
+			}, 25*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var remoteRes any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				remoteRes = mp["result"]
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"result":         remoteRes,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
 		}
 		res, err := s.sched.AppendSubtasksToTask(ctx, p.TaskID, p.AddTaskIDs, p.Note)
 		if err != nil {
@@ -2759,6 +3375,30 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.removeSubtask", map[string]any{
+				"taskId":         remote.TaskID,
+				"syncKey":        remote.SyncKey,
+				"subtaskId":      p.SubtaskID,
+				"subtaskSyncKey": s.resolveTaskSyncKey(ctx, p.SubtaskID, nil),
+				"note":           p.Note,
+				"revertChanges":  p.RevertChanges,
+			}, 25*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var remoteRes any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				remoteRes = mp["result"]
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"result":         remoteRes,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
+		}
 		res, err := s.sched.RemoveSubtaskFromTask(ctx, p.TaskID, p.SubtaskID, p.Note, p.RevertChanges)
 		if err != nil {
 			return nil, err
@@ -2773,6 +3413,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID)
 		if err := s.sched.ResetTaskToInbox(ctx, p.TaskID); err != nil {
 			return nil, err
 		}
@@ -2784,6 +3425,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.withdrawQueued", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+			}, 15*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
 		}
 		if err := s.sched.WithdrawQueued(ctx, p.TaskID); err != nil {
 			return nil, err
@@ -2809,6 +3459,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID) {
+			s.markRemoteAbortedLocally(ctx, p.TaskID)
+		}
 		if err := s.sched.ArchiveTask(ctx, p.TaskID); err != nil {
 			return nil, err
 		}
@@ -2830,6 +3483,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID) {
+			s.markRemoteAbortedLocally(ctx, p.TaskID)
+		}
 		remoteSynced, remoteWarn, err := s.sched.DeleteTaskWithOptions(ctx, p.TaskID, p.SyncRemote)
 		if err != nil {
 			return nil, err
@@ -2850,6 +3506,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		for _, abortedID := range s.bestEffortAbortRemoteActiveTasks(ctx, p.TaskIDs) {
+			s.markRemoteAbortedLocally(ctx, abortedID)
 		}
 		deleted, remoteSynced, errs, err := s.sched.DeleteTasksWithOptions(ctx, p.TaskIDs, p.SyncRemote)
 		if err != nil {
@@ -2875,6 +3534,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			wakePtr = &wt
 		}
+		s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID)
 		task, err := s.sched.ShelveTaskUntil(ctx, p.TaskID, wakePtr)
 		if err != nil {
 			return nil, err
@@ -2900,6 +3560,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			wakePtr = &wt
 		}
+		s.bestEffortAbortRemoteActiveTasks(ctx, p.TaskIDs)
 		count, err := s.sched.ShelveTasksUntil(ctx, p.TaskIDs, wakePtr)
 		if err != nil {
 			return nil, err
@@ -3041,25 +3702,74 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "checkUpdate":
 		cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		return s.upd.Check(cCtx)
+		return s.runUpdaterCheck(cCtx)
+
+	case "checkMultiHostUpdates":
+		return s.checkMultiHostUpdates(ctx)
+
+	case "triggerRemotePeerUpdate":
+		var p struct {
+			HostID        string `json:"hostId"`
+			TargetVersion string `json:"targetVersion"`
+			Force         bool   `json:"force"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		res := s.triggerOneRemotePeerUpdate(ctx, p.HostID, p.TargetVersion, p.Force)
+		if !res.Accepted && !res.Busy && !res.AlreadyLatest && res.Error != "" {
+			return res, errors.New(res.Error)
+		}
+		return res, nil
+
+	case "triggerMultiHostUpdate":
+		var p struct {
+			HostIDs       []string `json:"hostIds"`
+			IncludeSelf   bool     `json:"includeSelf"`
+			TargetVersion string   `json:"targetVersion"`
+			Force         bool     `json:"force"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.triggerMultiHostUpdate(ctx, p.HostIDs, p.IncludeSelf, p.TargetVersion, p.Force)
+
+	case "peerTriggerSelfUpdate":
+		var p struct {
+			TargetVersion string `json:"targetVersion"`
+			Force         bool   `json:"force"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		return s.StartControlledSelfUpdate(ctx, p.TargetVersion, p.Force, "connect"), nil
+
+	case "peerGetSelfUpdateStatus":
+		return s.GetSelfUpdateStatus(ctx), nil
 
 	case "downloadAndInstallUpdate":
 		uCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
-		res, err := s.upd.DownloadAndInstall(uCtx, func(ev updater.ProgressEvent) {
+		s.reportSelfUpdateProgress("downloading", "", "", 5)
+		res, err := s.runUpdaterDownloadAndInstall(uCtx, func(ev updater.ProgressEvent) {
+			s.reportSelfUpdateProgress(mapProgressStageToSyncState(ev.Stage), "", "", ev.Percent)
 			if s.ctrl != nil {
 				s.ctrl.PushEvent("update:progress", ev)
 			}
 		})
 		if err != nil {
+			s.reportSelfUpdateProgress("failed", "", err.Error(), 0)
 			return nil, err
 		}
-		if res.NeedExit && s.ctrl != nil {
-			go func() {
-				time.Sleep(450 * time.Millisecond)
-				s.sched.PrepareQuit(context.Background(), true)
-				s.ctrl.ForceQuit()
-			}()
+		if res.NeedExit {
+			s.reportSelfUpdateProgress("restarting", "", "", 100)
+			if s.ctrl != nil {
+				go func() {
+					time.Sleep(600 * time.Millisecond)
+					s.sched.PrepareQuit(context.Background(), true)
+					s.ctrl.ForceQuit()
+				}()
+			}
+		} else {
+			s.reportSelfUpdateProgress("idle", "", "", 100)
 		}
 		return res, nil
 
@@ -3643,6 +4353,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if p.UseAI != nil {
 			useAI = *p.UseAI
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.adviseCheckpoint", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"useAi":   useAI,
+			}, 35*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			return resp.Data, nil
+		}
 		return s.sched.AdviseCheckpoint(ctx, p.TaskID, useAI)
 
 	case "runCrossReview":
@@ -3656,6 +4377,32 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		useAI := true
 		if p.UseAI != nil {
 			useAI = *p.UseAI
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.runCrossReview", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"useAi":   useAI,
+			}, 60*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var findings any
+			engine := ""
+			if mp, ok := resp.Data.(map[string]any); ok {
+				findings = mp["findings"]
+				if ev, ok := mp["engine"].(string); ok {
+					engine = ev
+				}
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"findings":       findings,
+				"engine":         engine,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
 		}
 		findings, engine, err := s.sched.RunCrossReview(ctx, p.TaskID, useAI)
 		if err != nil {
@@ -4107,6 +4854,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			UseWorktree       bool                     `json:"useWorktree"`
 			AutoCrossReview   bool                     `json:"autoCrossReview"`
 			ScheduleRunAt     string                   `json:"scheduleRunAt"`
+			TargetHostID      string                   `json:"targetHostId"`
 			Attachments       []domain.AttachmentInput `json:"attachments"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.StationID) == "" {
@@ -4170,6 +4918,81 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, errors.New("本次参考附件总大小超过 25MB 上限")
 			}
 			validAtts = append(validAtts, att)
+		}
+		req := domain.DispatchRequest{
+			TaskIDs:           cleanIDs,
+			StationID:         stationID,
+			Strategy:          strat,
+			RepoPath:          strings.TrimSpace(p.RepoPath),
+			IsCodeTask:        p.IsCodeTask,
+			PermissionMode:    permMode,
+			Model:             strings.TrimSpace(p.Model),
+			Effort:            strings.TrimSpace(p.Effort),
+			Sandbox:           strings.TrimSpace(p.Sandbox),
+			SubAgent:          strings.TrimSpace(p.SubAgent),
+			ExtraNotes:        strings.TrimSpace(p.ExtraNotes),
+			ReplaceExtraNotes: p.ReplaceExtraNotes,
+			UseWorktree:       p.UseWorktree,
+			AutoCrossReview:   p.AutoCrossReview,
+			TargetHostID:      strings.TrimSpace(p.TargetHostID),
+		}
+		schedRunAt := strings.TrimSpace(p.ScheduleRunAt)
+		if schedRunAt != "" && len(cleanIDs) != 1 {
+			return nil, errors.New("预约开工仅支持单个任务")
+		}
+		if schedRunAt == "" {
+			if targetHostID, targetHostName, syncKeys, isRemote, rErr := s.resolveRemoteDispatchTarget(pfCtx, req, false); rErr != nil {
+				return nil, rErr
+			} else if isRemote {
+				if len(validAtts) > 0 {
+					attachTargets := cleanIDs[:1]
+					attachSKs := syncKeys[:1]
+					if strat == "split" {
+						attachTargets = cleanIDs
+						attachSKs = syncKeys
+					}
+					for i, tid := range attachTargets {
+						for _, att := range validAtts {
+							if _, aErr := s.callRemoteOwnerAction(pfCtx, targetHostID, "peer.attachBytes", map[string]any{
+								"taskId":     tid,
+								"syncKey":    attachSKs[i],
+								"name":       att.Name,
+								"mimeType":   att.MimeType,
+								"dataBase64": att.DataBase64,
+								"deliverNow": false,
+							}, 30*time.Second); aErr != nil {
+								return nil, fmt.Errorf("附加参考文件「%s」到远端主机失败：%w", att.Name, aErr)
+							}
+						}
+					}
+				}
+				payload := s.buildRemoteDispatchPayload(pfCtx, req, targetHostID, syncKeys)
+				if _, dErr := s.callRemoteOwnerAction(pfCtx, targetHostID, "mobile.dispatchTask", payload, 35*time.Second); dErr != nil {
+					return nil, dErr
+				}
+				stName := strings.TrimSpace(p.StationName)
+				if stName == "" {
+					stName = strings.TrimSpace(p.StationID)
+				}
+				res := map[string]any{
+					"ok":             true,
+					"dropped":        true,
+					"scheduled":      false,
+					"scheduledAt":    "",
+					"stationId":      strings.TrimSpace(p.StationID),
+					"stationName":    stName,
+					"dispatched":     len(cleanIDs),
+					"skipped":        0,
+					"taskIds":        cleanIDs,
+					"remoteHostId":   targetHostID,
+					"remoteHostName": targetHostName,
+				}
+				if s.ctrl != nil {
+					s.ctrl.FlashWidgetDispatchResultAndClose(res, 420*time.Millisecond)
+					s.ctrl.EmitWidgetEvent("widget:dispatch-done", res)
+				}
+				return res, nil
+			}
 		}
 		// Pre-validate station readiness & target task states before attaching files to avoid orphaned disk writes.
 		stationReady := false
@@ -4237,27 +5060,6 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					attached = append(attached, attachedRec{taskID: tid, attID: savedAtt.ID})
 				}
 			}
-		}
-		req := domain.DispatchRequest{
-			TaskIDs:           cleanIDs,
-			StationID:         stationID,
-			Strategy:          strat,
-			RepoPath:          strings.TrimSpace(p.RepoPath),
-			IsCodeTask:        p.IsCodeTask,
-			PermissionMode:    permMode,
-			Model:             strings.TrimSpace(p.Model),
-			Effort:            strings.TrimSpace(p.Effort),
-			Sandbox:           strings.TrimSpace(p.Sandbox),
-			SubAgent:          strings.TrimSpace(p.SubAgent),
-			ExtraNotes:        strings.TrimSpace(p.ExtraNotes),
-			ReplaceExtraNotes: p.ReplaceExtraNotes,
-			UseWorktree:       p.UseWorktree,
-			AutoCrossReview:   p.AutoCrossReview,
-		}
-		schedRunAt := strings.TrimSpace(p.ScheduleRunAt)
-		if schedRunAt != "" && len(cleanIDs) != 1 {
-			rollbackAttachments()
-			return nil, errors.New("预约开工仅支持单个任务")
 		}
 		scheduled := false
 		scheduledAtStr := ""
@@ -4339,6 +5141,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.previewAgentRollback", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+			}, 20*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			return normalizeRemoteTaskIDField(resp.Data, remote.TaskID), nil
+		}
 		return s.sched.PreviewAgentRollback(ctx, p.TaskID)
 
 	case "rollbackAgentChanges":
@@ -4347,6 +5159,26 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.rollbackAgentChanges", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+			}, 30*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var result any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				result = normalizeRemoteTaskIDField(mp["result"], remote.TaskID)
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{
+				"result":         result,
+				"snapshot":       snap,
+				"remoteHostId":   remote.OwnerHostID,
+				"remoteHostName": remote.OwnerName,
+			}, nil
 		}
 		res, err := s.sched.RollbackAgentChanges(ctx, p.TaskID)
 		if err != nil {
@@ -4363,6 +5195,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.getTaskFileDiff", map[string]any{
+				"taskId":   remote.TaskID,
+				"syncKey":  remote.SyncKey,
+				"filePath": p.FilePath,
+			}, 20*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			return normalizeRemoteTaskIDField(resp.Data, remote.TaskID), nil
+		}
 		return s.sched.GetTaskFileDiff(ctx, p.TaskID, p.FilePath)
 
 	case "generateReviewChecklist":
@@ -4377,6 +5220,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if p.UseAI != nil {
 			useAI = *p.UseAI
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.generateReviewChecklist", map[string]any{
+				"taskId":  remote.TaskID,
+				"syncKey": remote.SyncKey,
+				"useAi":   useAI,
+			}, 45*time.Second)
+			if err == nil {
+				return normalizeRemoteTaskIDField(resp.Data, remote.TaskID), nil
+			}
+			if !isPeerUnreachable(err) {
+				return nil, err
+			}
+		}
 		return s.sched.GenerateReviewChecklist(ctx, p.TaskID, useAI)
 
 	case "sendLineReviewFeedback":
@@ -4388,6 +5244,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.sendLineReviewFeedback", map[string]any{
+				"taskId":   remote.TaskID,
+				"syncKey":  remote.SyncKey,
+				"filePath": p.FilePath,
+				"line":     p.Line,
+				"comment":  p.Comment,
+			}, 25*time.Second); err != nil {
+				return nil, err
+			}
+			return s.sched.Snapshot(ctx)
 		}
 		if err := s.sched.SendLineReviewFeedback(ctx, p.TaskID, p.FilePath, p.Line, p.Comment); err != nil {
 			return nil, err
@@ -4433,6 +5301,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p domain.BatchCloseRequest
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if len(p.Items) > 0 {
+			abortIDs := make([]string, 0, len(p.Items))
+			for _, it := range p.Items {
+				abortIDs = append(abortIDs, it.TaskID)
+			}
+			s.bestEffortAbortRemoteActiveTasks(ctx, abortIDs)
 		}
 		res, err := s.sched.BatchCloseTasks(ctx, p)
 		if err != nil {
@@ -4507,6 +5382,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			return s.handleRemoteRefreshTaskGitChanges(ctx, remote, p.ForceRefresh, p.Lean)
+		}
 		files, branch, err := s.sched.RefreshTaskGitChanges(ctx, p.TaskID, p.ForceRefresh)
 		if err != nil {
 			return nil, err
@@ -4528,6 +5406,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			if res, handled, err := s.handleRemoteTaskDevOpsStatus(ctx, remote, p.ForceRefresh, p.FilesOnly, p.Lean); handled {
+				return res, err
+			}
 		}
 		if p.FilesOnly {
 			files, branch, err := s.sched.RefreshTaskGitChanges(ctx, p.TaskID, p.ForceRefresh)
@@ -4571,6 +5454,32 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.stageTaskRelease", map[string]any{
+				"taskId":     remote.TaskID,
+				"syncKey":    remote.SyncKey,
+				"stage":      p.Stage,
+				"batch":      p.Batch,
+				"notes":      p.Notes,
+				"directProd": p.DirectProd,
+			}, 25*time.Second)
+			if err == nil {
+				var releaseRec any
+				if mp, ok := resp.Data.(map[string]any); ok {
+					releaseRec = mp["release"]
+				}
+				snap, _ := s.sched.Snapshot(ctx)
+				return map[string]any{
+					"release":        releaseRec,
+					"snapshot":       snap,
+					"remoteHostId":   remote.OwnerHostID,
+					"remoteHostName": remote.OwnerName,
+				}, nil
+			}
+			if !isPeerUnreachable(err) {
+				return nil, err
+			}
 		}
 		rec, err := s.sched.StageTaskRelease(ctx, p.TaskID, p.Stage, p.Batch, p.Notes, p.DirectProd)
 		if err != nil {
@@ -4822,6 +5731,35 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var req domain.RunReleaseAutoRegressionRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
+		}
+		sendToLive := req.SendToLive == nil || *req.SendToLive
+		if sendToLive {
+			if remote, ok := s.resolveRemoteTaskOwner(ctx, req.DeployTaskID); ok {
+				resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.runReleaseAutoRegression", map[string]any{
+					"deployTaskId":      remote.TaskID,
+					"deployTaskSyncKey": remote.SyncKey,
+					"syncKey":           remote.SyncKey,
+					"checkIds":          req.CheckIDs,
+					"sendToLive":        req.SendToLive,
+				}, 35*time.Second)
+				if err != nil {
+					return nil, err
+				}
+				var remoteRes any
+				var remoteTask any
+				if mp, ok := resp.Data.(map[string]any); ok {
+					remoteRes = mp["result"]
+					remoteTask = s.normalizeRemoteTaskForLocalUI(ctx, remote.TaskID, mp["task"])
+				}
+				snap, _ := s.sched.Snapshot(ctx)
+				return map[string]any{
+					"result":         remoteRes,
+					"task":           remoteTask,
+					"snapshot":       snap,
+					"remoteHostId":   remote.OwnerHostID,
+					"remoteHostName": remote.OwnerName,
+				}, nil
+			}
 		}
 		res, err := s.sched.RunReleaseAutoRegression(ctx, req)
 		if err != nil {
@@ -5093,6 +6031,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, errors.New("评审 ID 不能为空")
 		}
 		mgr := s.ensureCodeReviewManager()
+		s.notifyRemoteReviewerStop(ctx, mgr, p.ID)
 		item, err := mgr.RerunReview(ctx, p.ID, p.ExtraInstruction)
 		if err != nil {
 			return nil, err
@@ -5102,13 +6041,26 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "stopCodeReview":
 		var p struct {
-			ID string `json:"id"`
+			ID       string `json:"id"`
+			RepoID   string `json:"repoId"`
+			RepoName string `json:"repoName"`
+			LocalID  string `json:"localId"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+		if err := json.Unmarshal(raw, &p); err != nil || (strings.TrimSpace(p.ID) == "" && strings.TrimSpace(p.LocalID) == "") {
 			return nil, errors.New("评审 ID 不能为空")
 		}
 		mgr := s.ensureCodeReviewManager()
-		item, err := mgr.StopReview(ctx, p.ID)
+		targetID := strings.TrimSpace(p.ID)
+		if connect.IsIncomingPeerRPC(ctx) && s.store != nil {
+			if existing, _ := mgr.GetItem(ctx, targetID); existing == nil && strings.TrimSpace(p.LocalID) != "" {
+				if byMR, _ := s.store.GetCodeReviewByMR(ctx, p.RepoID, p.RepoName, p.LocalID); byMR != nil {
+					targetID = byMR.ID
+				}
+			}
+		} else {
+			s.notifyRemoteReviewerStop(ctx, mgr, targetID)
+		}
+		item, err := mgr.StopReview(ctx, targetID)
 		if err != nil {
 			return nil, err
 		}
@@ -5498,6 +6450,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		s.bestEffortPeerHandoffPrepare(ctx, p.TaskID)
 		eng := s.ensureSyncEngine()
 		wtPath, hCtx, err := eng.HandoffTaskToLocal(ctx, p.TaskID)
 		if err != nil {
@@ -5832,6 +6785,13 @@ func (s *Service) resolveAllowedLocalFileWithBaseDir(ctx context.Context, rawPat
 		}
 	}
 	if filepath.IsAbs(cleaned) {
+		if strings.TrimSpace(taskID) != "" {
+			if hydrated, hErr := s.tryHydrateTaskAttachment(ctx, taskID, "", cleaned); hErr == nil && hydrated != "" {
+				if fi, sErr := os.Stat(hydrated); sErr == nil && !fi.IsDir() {
+					return hydrated, nil
+				}
+			}
+		}
 		return "", errors.New("本地文件不存在：" + filepath.Base(cleaned))
 	}
 
@@ -5901,7 +6861,111 @@ func (s *Service) resolveAllowedLocalFileWithBaseDir(ctx context.Context, rawPat
 			}
 		}
 	}
+	if strings.TrimSpace(taskID) != "" {
+		if hydrated, hErr := s.tryHydrateTaskAttachment(ctx, taskID, "", cleaned); hErr == nil && hydrated != "" {
+			if fi, sErr := os.Stat(hydrated); sErr == nil && !fi.IsDir() {
+				return hydrated, nil
+			}
+		}
+	}
 	return "", errors.New("未在工作区内找到本地文件：" + filepath.Base(cleaned))
+}
+
+// tryHydrateTaskAttachment resolves a synced task attachment on demand by decrypting its Sync Space
+// blob via Scheduler.EnsureAttachmentAvailable when the local file is missing on this host.
+func (s *Service) tryHydrateTaskAttachment(ctx context.Context, taskID, attachmentID, pathHint string) (string, error) {
+	if s.store == nil || s.sched == nil {
+		return "", nil
+	}
+	taskID = strings.TrimSpace(taskID)
+	attachmentID = strings.TrimSpace(attachmentID)
+	pathHint = strings.TrimSpace(pathHint)
+	if taskID == "" || (attachmentID == "" && pathHint == "") {
+		return "", nil
+	}
+	atts, err := s.store.ListAttachments(ctx, taskID)
+	if err != nil || len(atts) == 0 {
+		return "", nil
+	}
+	hintBase := ""
+	if pathHint != "" {
+		hintBase = filepath.Base(pathHint)
+	}
+	var matched *domain.Attachment
+	for i := range atts {
+		a := &atts[i]
+		if attachmentID != "" && a.ID == attachmentID {
+			matched = a
+			break
+		}
+		if pathHint == "" {
+			continue
+		}
+		if a.ID == pathHint ||
+			(a.StoredPath != "" && strings.EqualFold(a.StoredPath, pathHint)) ||
+			(a.Name != "" && strings.EqualFold(a.Name, pathHint)) ||
+			(hintBase != "" && a.Name != "" && strings.EqualFold(a.Name, hintBase)) ||
+			(hintBase != "" && a.StoredPath != "" && strings.EqualFold(filepath.Base(a.StoredPath), hintBase)) {
+			matched = a
+			break
+		}
+	}
+	if matched == nil {
+		return "", nil
+	}
+	if p := strings.TrimSpace(matched.StoredPath); p != "" {
+		if fi, sErr := os.Stat(p); sErr == nil && !fi.IsDir() {
+			return p, nil
+		}
+	}
+	if strings.TrimSpace(matched.BlobSHA256) == "" {
+		return "", nil
+	}
+	hydratedPath, hErr := s.sched.EnsureAttachmentAvailable(ctx, *matched)
+	if hErr != nil {
+		return "", hErr
+	}
+	hydratedPath = strings.TrimSpace(hydratedPath)
+	if hydratedPath != "" && hydratedPath != matched.StoredPath {
+		_ = s.store.UpdateAttachmentStoredPath(ctx, matched.ID, hydratedPath)
+	}
+	return hydratedPath, nil
+}
+
+// notifyRemoteReviewerStop asks the original reviewing host over E2EE Connect PeerClient (3s bounded)
+// to cancel its active review goroutine and release the distributed MR review lease before local stop/rerun.
+func (s *Service) notifyRemoteReviewerStop(ctx context.Context, mgr *codereview.Manager, itemID string) {
+	if mgr == nil || connect.IsIncomingPeerRPC(ctx) {
+		return
+	}
+	item, err := mgr.GetItem(ctx, strings.TrimSpace(itemID))
+	if err != nil || item == nil {
+		return
+	}
+	if item.Status != domain.CRStatusReviewing && item.Status != domain.CRStatusQueued {
+		return
+	}
+	reviewerHostID := strings.TrimSpace(item.ReviewerHostID)
+	if reviewerHostID == "" {
+		return
+	}
+	selfHostID := s.currentSelfHostID(ctx)
+	if selfHostID == "" || strings.EqualFold(reviewerHostID, selfHostID) {
+		return
+	}
+	connMgr := s.currentConnectManager()
+	if connMgr == nil {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	payload := map[string]any{
+		"id":       item.ID,
+		"repoId":   item.RepoID,
+		"repoName": item.RepoName,
+		"localId":  item.LocalID,
+	}
+	_, _ = connMgr.CallPeerAction(pCtx, reviewerHostID, "peer.stopCodeReview", payload, "cr-stop-"+uuid.NewString()[:8])
 }
 
 type localSkillEntry struct {

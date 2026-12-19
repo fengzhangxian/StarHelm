@@ -297,19 +297,67 @@ func (m *Manager) recoverOnStartup(ctx context.Context) {
 	}
 	cfg, _ := m.store.LoadSettings(ctx)
 	enabled := cfg.EffectiveFeatures().CodeReview
+	syncCoord := m.activeSyncCoord()
+	selfHostID := ""
+	if syncCoord != nil {
+		selfHostID = strings.TrimSpace(syncCoord.SelfHostID())
+	}
 	for _, it := range items {
-		if it.Status == domain.CRStatusReviewing || it.Status == domain.CRStatusQueued {
-			if enabled {
-				it.Status = domain.CRStatusQueued
-				it.UpdatedAt = time.Now().UTC()
-				_ = m.store.UpsertCodeReview(ctx, it)
-				m.enqueue(it.ID)
-			} else {
-				it.Status = domain.CRStatusFailed
-				it.ErrorMsg = "上次评审因应用关闭中断，可点击重评"
-				it.UpdatedAt = time.Now().UTC()
-				_ = m.store.UpsertCodeReview(ctx, it)
+		if it.Status != domain.CRStatusReviewing && it.Status != domain.CRStatusQueued {
+			continue
+		}
+		if syncCoord != nil {
+			reviewerHost := strings.TrimSpace(it.ReviewerHostID)
+			if it.Status == domain.CRStatusReviewing {
+				if reviewerHost != "" {
+					if selfHostID == "" || !strings.EqualFold(reviewerHost, selfHostID) {
+						// Another host in the Sync Space is actively reviewing this MR — never clobber it!
+						continue
+					}
+				} else {
+					// Legacy reviewing row without ReviewerHostID: conservatively probe the distributed
+					// review lease before assuming it was interrupted locally.
+					rk, lid, psid := crLeaseScopeKey(&it)
+					leaseName := fmt.Sprintf("cr:%s:%s:%s", rk, lid, psid)
+					pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+					tok, won, lErr := syncCoord.AcquireLease(pCtx, leaseName, "cr_recover_probe", 15*time.Second)
+					pCancel()
+					if !won || lErr != nil {
+						continue
+					}
+					if tok != nil {
+						rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_ = syncCoord.ReleaseLease(rCtx, tok)
+						rCancel()
+					}
+				}
+			} else if it.Status == domain.CRStatusQueued {
+				if reviewerHost != "" && (selfHostID == "" || !strings.EqualFold(reviewerHost, selfHostID)) {
+					continue
+				}
+				if enabled {
+					m.enqueue(it.ID)
+					continue
+				}
+				// When CodeReview is disabled on this host in multi-host mode, only fail queued items
+				// explicitly owned by this host so another peer's queued MR is never clobbered.
+				if reviewerHost == "" || selfHostID == "" || !strings.EqualFold(reviewerHost, selfHostID) {
+					continue
+				}
 			}
+		}
+		if enabled {
+			it.Status = domain.CRStatusQueued
+			it.ReviewerHostID = ""
+			it.UpdatedAt = time.Now().UTC()
+			_ = m.store.UpsertCodeReview(ctx, it)
+			m.enqueue(it.ID)
+		} else {
+			it.Status = domain.CRStatusFailed
+			it.ReviewerHostID = ""
+			it.ErrorMsg = "上次评审因应用关闭中断，可点击重评"
+			it.UpdatedAt = time.Now().UTC()
+			_ = m.store.UpsertCodeReview(ctx, it)
 		}
 	}
 	if enabled {
@@ -376,6 +424,11 @@ func (m *Manager) ListReviews(ctx context.Context) ([]domain.CodeReviewItem, *do
 // GetReview returns one review by ID.
 func (m *Manager) GetReview(ctx context.Context, id string) (*domain.CodeReviewItem, error) {
 	return m.store.GetCodeReview(ctx, id)
+}
+
+// GetItem returns one review by ID (alias for GetReview).
+func (m *Manager) GetItem(ctx context.Context, id string) (*domain.CodeReviewItem, error) {
+	return m.GetReview(ctx, id)
 }
 
 func reviewDiffCacheKey(item *domain.CodeReviewItem) string {
@@ -598,6 +651,24 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		m.mu.Unlock()
 	}()
 
+	// P0-6d: Guard automatic background polling with a distributed worker lease (TTL=3m)
+	// so multiple desktop hosts in the same Sync Space do not hammer Yunxiao Codeup concurrently.
+	// Manual user-triggered refreshes (manual=true) always bypass the poll lease.
+	if !manual {
+		if coord := m.activeSyncCoord(); coord != nil {
+			lCtx, lCancel := context.WithTimeout(ctx, 5*time.Second)
+			_, won, lErr := coord.AcquireLease(lCtx, "worker:code_review_poll", "code_review_poll", 3*time.Minute)
+			lCancel()
+			if !won || lErr != nil {
+				nowSkip := time.Now().UTC()
+				m.mu.Lock()
+				m.lastPollAt = &nowSkip
+				m.mu.Unlock()
+				return m.SummaryStats(ctx), nil
+			}
+		}
+	}
+
 	ident, err := m.codeup.ResolveIdentity(ctx, cfg)
 	if err != nil {
 		m.recordPollError(err)
@@ -705,6 +776,7 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 				m.cancelItem(updated.ID)
 				updated.TriggerSource = "incremental"
 				updated.Status = domain.CRStatusQueued
+				updated.ReviewerHostID = ""
 				updated.ErrorMsg = ""
 				updated.UpdatedAt = now
 				_ = m.store.UpsertCodeReview(ctx, updated)
@@ -964,6 +1036,7 @@ func (m *Manager) RerunReview(ctx context.Context, id, extraInstruction string) 
 	}
 	item.TriggerSource = "manual"
 	item.Status = domain.CRStatusQueued
+	item.ReviewerHostID = ""
 	item.Stage = "排队等待评审…"
 	item.ProgressText = ""
 	item.SubmittedOpinion = ""
@@ -997,6 +1070,7 @@ func (m *Manager) StopReview(ctx context.Context, id string) (*domain.CodeReview
 	item.StartedAt = nil
 	if item.Status == domain.CRStatusQueued || item.Status == domain.CRStatusReviewing {
 		item.Status = domain.CRStatusFailed
+		item.ReviewerHostID = ""
 		item.ErrorMsg = "已手动停止本轮评审，可随时点击「重评」继续。"
 	}
 	item.UpdatedAt = now
@@ -1312,6 +1386,11 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	crCfg := cfg.EffectiveCodeReviewConfig()
 	now := time.Now().UTC()
 	item.Status = domain.CRStatusReviewing
+	if syncCoord != nil {
+		if hid := strings.TrimSpace(syncCoord.SelfHostID()); hid != "" {
+			item.ReviewerHostID = hid
+		}
+	}
 	item.Stage = "正在拉取 MR 与代码变更…"
 	item.ProgressText = ""
 	item.CompletedBatches = 0

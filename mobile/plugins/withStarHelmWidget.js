@@ -1974,6 +1974,7 @@ data class WidgetTaskItem(
     val startYmd: String = "",
     val spanLabel: String = "",
     val pinned: Boolean = false,
+    val syncKey: String = "",
 )
 
 object StarHelmWidgetStore {
@@ -2142,9 +2143,11 @@ object StarHelmWidgetStore {
         pinned: Boolean = false,
         status: String = "inbox",
         stationId: String = "",
+        syncKey: String = "",
     ): JSONObject {
         return JSONObject().apply {
             put("id", id)
+            put("syncKey", syncKey.ifBlank { "local:mob_\$id" })
             put("title", title)
             put("description", description)
             put("status", status)
@@ -2277,6 +2280,7 @@ object StarHelmWidgetStore {
                         false,
                         if (c.optBoolean("dispatchAfter", false)) "queued" else "inbox",
                         c.optString("stationId", ""),
+                        c.optString("syncKey", ""),
                     )
                 )
             }
@@ -2309,6 +2313,7 @@ object StarHelmWidgetStore {
         stationId: String = "",
     ): String {
         val id = "widget_\${System.currentTimeMillis()}_\${(1000..9999).random()}"
+        val syncKey = "local:mob_\$id"
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val taskObj = buildTaskJsonObject(
             id,
@@ -2320,6 +2325,7 @@ object StarHelmWidgetStore {
             false,
             if (dispatchAfter) "queued" else "inbox",
             stationId,
+            syncKey,
         )
         try {
             val cur = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
@@ -2335,6 +2341,7 @@ object StarHelmWidgetStore {
             val creates = JSONArray(prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]")
             val draft = JSONObject().apply {
                 put("id", id)
+                put("syncKey", syncKey)
                 put("title", title)
                 put("description", description)
                 put("startAt", startAt)
@@ -2580,6 +2587,7 @@ object StarHelmWidgetStore {
             startYmd = obj.optString("startYmd", ""),
             spanLabel = obj.optString("spanLabel", ""),
             pinned = obj.optBoolean("pinned", false),
+            syncKey = obj.optString("syncKey", ""),
         )
     }
 
@@ -2843,12 +2851,14 @@ object StarHelmWidgetStore {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_TASKS, "[]") ?: "[]"
+        var taskSyncKey = ""
         try {
             val arr = JSONArray(raw)
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optString("id") == taskId) {
+                    taskSyncKey = obj.optString("syncKey", "")
                     obj.put("status", "done")
                 }
                 next.put(obj)
@@ -2876,6 +2886,7 @@ object StarHelmWidgetStore {
                 val act = JSONObject()
                 act.put("id", newActionId("cmp"))
                 act.put("taskId", taskId)
+                if (taskSyncKey.isNotBlank()) act.put("syncKey", taskSyncKey)
                 act.put("action", "complete")
                 act.put("at", System.currentTimeMillis())
                 nextPend.put(act)
@@ -2889,12 +2900,14 @@ object StarHelmWidgetStore {
     fun undoOrReopenTaskOffline(context: Context, taskId: String, restoreStatus: String = "inbox") {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var taskSyncKey = ""
         try {
             val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optString("id") == taskId) {
+                    taskSyncKey = obj.optString("syncKey", "")
                     obj.put("status", restoreStatus.ifBlank { "inbox" })
                 }
                 next.put(obj)
@@ -2918,6 +2931,7 @@ object StarHelmWidgetStore {
                 val act = JSONObject()
                 act.put("id", newActionId("reopen"))
                 act.put("taskId", taskId)
+                if (taskSyncKey.isNotBlank()) act.put("syncKey", taskSyncKey)
                 act.put("action", "reopen")
                 act.put("at", System.currentTimeMillis())
                 kept.put(act)
@@ -2992,12 +3006,14 @@ object StarHelmWidgetStore {
         if (taskId.isBlank()) return null
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var updatedItem: WidgetTaskItem? = null
+        var taskSyncKey = ""
         try {
             val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optString("id") == taskId) {
+                    taskSyncKey = obj.optString("syncKey", "")
                     if (title != null) obj.put("title", title)
                     if (description != null) obj.put("description", description)
                     if (priority != null) obj.put("priority", priority)
@@ -3062,6 +3078,7 @@ object StarHelmWidgetStore {
                 val act = JSONObject()
                 act.put("id", newActionId("edit"))
                 act.put("taskId", taskId)
+                if (taskSyncKey.isNotBlank()) act.put("syncKey", taskSyncKey)
                 act.put("action", "edit_task")
                 act.put("at", System.currentTimeMillis())
                 act.put("payload", p)
@@ -3078,12 +3095,14 @@ object StarHelmWidgetStore {
         if (taskId.isBlank()) return false
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var nextPinned = false
+        var taskSyncKey = ""
         try {
             val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optString("id") == taskId) {
+                    taskSyncKey = obj.optString("syncKey", "")
                     nextPinned = !obj.optBoolean("pinned", false)
                     obj.put("pinned", nextPinned)
                 }
@@ -3108,6 +3127,7 @@ object StarHelmWidgetStore {
                 val act = JSONObject()
                 act.put("id", newActionId("pin"))
                 act.put("taskId", taskId)
+                if (taskSyncKey.isNotBlank()) act.put("syncKey", taskSyncKey)
                 act.put("action", "toggle_pin")
                 act.put("at", System.currentTimeMillis())
                 kept.put(act)
@@ -3122,12 +3142,14 @@ object StarHelmWidgetStore {
     fun shelveTaskOffline(context: Context, taskId: String, reason: String = "小组件搁置") {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var taskSyncKey = ""
         try {
             val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optString("id") == taskId) {
+                    taskSyncKey = obj.optString("syncKey", "")
                     obj.put("status", "shelved")
                 }
                 next.put(obj)
@@ -3140,6 +3162,7 @@ object StarHelmWidgetStore {
             val act = JSONObject()
             act.put("id", newActionId("shelve"))
             act.put("taskId", taskId)
+            if (taskSyncKey.isNotBlank()) act.put("syncKey", taskSyncKey)
             act.put("action", "shelve")
             act.put("at", System.currentTimeMillis())
             act.put("payload", JSONObject().put("reason", reason))
@@ -3153,12 +3176,14 @@ object StarHelmWidgetStore {
     fun dispatchTaskOffline(context: Context, taskId: String, stationId: String = "") {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var taskSyncKey = ""
         try {
             val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optString("id") == taskId) {
+                    taskSyncKey = obj.optString("syncKey", "")
                     obj.put("status", "queued")
                     if (stationId.isNotBlank()) obj.put("stationId", stationId)
                 }
@@ -3188,6 +3213,7 @@ object StarHelmWidgetStore {
             val act = JSONObject()
             act.put("id", newActionId("disp"))
             act.put("taskId", taskId)
+            if (taskSyncKey.isNotBlank()) act.put("syncKey", taskSyncKey)
             act.put("action", "dispatch")
             if (stationId.isNotBlank()) act.put("stationId", stationId)
             act.put("at", System.currentTimeMillis())

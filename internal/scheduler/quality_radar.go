@@ -31,14 +31,18 @@ var (
 // 1. Quality Lessons Persistence & Rework Self-Evolution (#4)
 // =========================================================================
 
-// ListQualityLessons loads all distilled or manually authored quality lessons from kv_settings.
+// ListQualityLessons loads all active (non-deleted) distilled or manually authored quality lessons from kv_settings.
 func (s *Scheduler) ListQualityLessons(ctx context.Context) ([]domain.QualityLesson, error) {
 	if s == nil || s.store == nil {
 		return nil, errors.New("scheduler store unavailable")
 	}
 	qrLessonsMu.Lock()
 	defer qrLessonsMu.Unlock()
-	return s.qrLoadLessonsLocked(ctx)
+	all, err := s.qrLoadLessonsLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return qrFilterActiveLessons(all), nil
 }
 
 // SaveQualityLesson creates or updates a quality lesson in kv_settings and emits state:changed.
@@ -94,6 +98,7 @@ func (s *Scheduler) SaveQualityLesson(ctx context.Context, lesson domain.Quality
 			if len(lesson.SourceTaskIDs) == 0 && len(lessons[i].SourceTaskIDs) > 0 {
 				lesson.SourceTaskIDs = append([]string(nil), lessons[i].SourceTaskIDs...)
 			}
+			lesson.DeletedAt = nil
 			lesson.UpdatedAt = now
 			lessons[i] = lesson
 			updated = true
@@ -104,6 +109,7 @@ func (s *Scheduler) SaveQualityLesson(ctx context.Context, lesson domain.Quality
 		if lesson.CreatedAt.IsZero() {
 			lesson.CreatedAt = now
 		}
+		lesson.DeletedAt = nil
 		lesson.UpdatedAt = now
 		lessons = append(lessons, lesson)
 	}
@@ -118,7 +124,8 @@ func (s *Scheduler) SaveQualityLesson(ctx context.Context, lesson domain.Quality
 	return lesson, nil
 }
 
-// DeleteQualityLesson removes a quality lesson by ID and emits state:changed.
+// DeleteQualityLesson soft-deletes a quality lesson by ID (setting DeletedAt/UpdatedAt so lessons_union CRDT
+// merge never resurrects it across hosts) and emits state:changed.
 func (s *Scheduler) DeleteQualityLesson(ctx context.Context, id string) error {
 	if s == nil || s.store == nil {
 		return errors.New("scheduler store unavailable")
@@ -134,17 +141,20 @@ func (s *Scheduler) DeleteQualityLesson(ctx context.Context, id string) error {
 		qrLessonsMu.Unlock()
 		return err
 	}
-	filtered := make([]domain.QualityLesson, 0, len(lessons))
+	now := time.Now().UTC()
 	removed := false
-	for _, l := range lessons {
-		if l.ID == id {
+	for i := range lessons {
+		if lessons[i].ID == id && lessons[i].DeletedAt == nil {
+			delAt := now
+			lessons[i].DeletedAt = &delAt
+			lessons[i].UpdatedAt = now
+			lessons[i].Enabled = false
 			removed = true
-			continue
+			break
 		}
-		filtered = append(filtered, l)
 	}
 	if removed {
-		err = s.qrSaveLessonsLocked(ctx, filtered)
+		err = s.qrSaveLessonsLocked(ctx, lessons)
 	}
 	qrLessonsMu.Unlock()
 	if err != nil {
@@ -174,7 +184,7 @@ func (s *Scheduler) MatchingLessonsForTask(ctx context.Context, t domain.Task) [
 	var matched []qrScoredLesson
 
 	for _, l := range lessons {
-		if !l.Enabled {
+		if l.DeletedAt != nil || !l.Enabled {
 			continue
 		}
 		lp := strings.ToLower(strings.TrimSpace(l.Project))
@@ -376,8 +386,11 @@ func (s *Scheduler) AnalyzeReworkLessons(ctx context.Context, useAI bool) ([]dom
 	byKey := make(map[string]int, len(existing))
 	existingIDs := make(map[string]bool, len(existing))
 	for i, l := range existing {
-		byKey[qrNormalizeKey(l.Project, l.Title)] = i
 		existingIDs[l.ID] = true
+		if l.DeletedAt != nil {
+			continue
+		}
+		byKey[qrNormalizeKey(l.Project, l.Title)] = i
 	}
 
 	changed := false
@@ -449,7 +462,7 @@ func (s *Scheduler) AnalyzeReworkLessons(ctx context.Context, useAI bool) ([]dom
 	if changed {
 		s.emit("state:changed", nil)
 	}
-	return existing, engine, nil
+	return qrFilterActiveLessons(existing), engine, nil
 }
 
 func (s *Scheduler) qrAnalyzeReworkWithAI(ctx context.Context, samples []qrReworkSample) ([]domain.QualityLesson, string, error) {
@@ -1426,11 +1439,32 @@ func (s *Scheduler) qrLoadLessonsLocked(ctx context.Context) ([]domain.QualityLe
 	return lessons, nil
 }
 
-func (s *Scheduler) qrSaveLessonsLocked(ctx context.Context, lessons []domain.QualityLesson) error {
-	if lessons == nil {
-		lessons = []domain.QualityLesson{}
+func qrFilterActiveLessons(lessons []domain.QualityLesson) []domain.QualityLesson {
+	if len(lessons) == 0 {
+		return []domain.QualityLesson{}
 	}
-	b, err := json.Marshal(lessons)
+	out := make([]domain.QualityLesson, 0, len(lessons))
+	for _, l := range lessons {
+		if l.DeletedAt != nil {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+const qrLessonTombstoneMaxAge = 30 * 24 * time.Hour
+
+func (s *Scheduler) qrSaveLessonsLocked(ctx context.Context, lessons []domain.QualityLesson) error {
+	now := time.Now().UTC()
+	pruned := make([]domain.QualityLesson, 0, len(lessons))
+	for _, l := range lessons {
+		if l.DeletedAt != nil && now.Sub(*l.DeletedAt) > qrLessonTombstoneMaxAge {
+			continue
+		}
+		pruned = append(pruned, l)
+	}
+	b, err := json.Marshal(pruned)
 	if err != nil {
 		return err
 	}

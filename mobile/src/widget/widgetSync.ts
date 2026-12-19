@@ -31,6 +31,7 @@ export interface StarHelmWidgetBridgeAPI {
 
 export interface OfflineTaskDraft {
   id: string;
+  syncKey?: string;
   title: string;
   description: string;
   startAt?: string;
@@ -62,6 +63,7 @@ export interface PendingWidgetActionPayload {
 export interface PendingWidgetAction {
   id?: string;
   taskId: string;
+  syncKey?: string;
   action: WidgetActionType;
   at: number;
   stationId?: string;
@@ -70,6 +72,7 @@ export interface PendingWidgetAction {
 
 export interface WidgetTaskItem {
   id: string;
+  syncKey?: string;
   title: string;
   description: string;
   attachments: Array<{
@@ -328,6 +331,7 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
     const cleanSrcLbl = String(t.sourceLabel || '').replace(/钉钉→滴答/g, '钉钉');
     return {
       id: t.id,
+      syncKey: String(t.syncKey || ''),
       title: t.title,
       description: stripDtAnchor(t.description).slice(0, 1500),
       attachments: Array.isArray(t.attachments)
@@ -415,6 +419,7 @@ export async function syncTasksToHomeWidget(
       seenIds.add(d.id);
       merged.unshift({
         id: d.id,
+        syncKey: d.syncKey || `local:mob_${d.id}`,
         title: d.title,
         description: d.description || '',
         status: 'inbox',
@@ -455,9 +460,11 @@ export async function loadOfflineTaskQueue(): Promise<OfflineTaskDraft[]> {
 
 export async function enqueueOfflineTask(draft: Omit<OfflineTaskDraft, 'id' | 'createdAt'>): Promise<OfflineTaskDraft> {
   const cur = await loadOfflineTaskQueue();
+  const id = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const entry: OfflineTaskDraft = {
     ...draft,
-    id: `offline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id,
+    syncKey: String(draft.syncKey || '').trim() || `local:mob_${id}`,
     createdAt: Date.now(),
   };
   const storage = getAsyncStorage();
@@ -528,12 +535,15 @@ export async function drainWidgetAndOfflineQueues(
               }
 
               try {
+                const actSyncKey = String(act.syncKey || '').trim();
+                const syncKeyPart = actSyncKey ? { syncKey: actSyncKey } : {};
+                const actReqId = actionKey ? `widget:${actionKey}` : undefined;
                 switch (act.action) {
                   case 'complete': {
                     await client.call(
                       'mobile.closeTask',
-                      { taskId: act.taskId, syncRemote: true },
-                      { idempotent: true, timeoutMs: 10000 },
+                      { taskId: act.taskId, ...syncKeyPart, syncRemote: true },
+                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
                     );
                     if (actionKey) doneKeys.push(actionKey);
                     totalCompletions++;
@@ -543,8 +553,8 @@ export async function drainWidgetAndOfflineQueues(
                   case 'reopen': {
                     await client.call(
                       'mobile.reopenTask',
-                      { taskId: act.taskId },
-                      { idempotent: true, timeoutMs: 10000 },
+                      { taskId: act.taskId, ...syncKeyPart },
+                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
                     );
                     if (actionKey) doneKeys.push(actionKey);
                     totalActions++;
@@ -553,8 +563,8 @@ export async function drainWidgetAndOfflineQueues(
                   case 'toggle_pin': {
                     await client.call(
                       'mobile.togglePinTask',
-                      { taskId: act.taskId },
-                      { idempotent: true, timeoutMs: 10000 },
+                      { taskId: act.taskId, ...syncKeyPart },
+                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
                     );
                     if (actionKey) doneKeys.push(actionKey);
                     totalActions++;
@@ -563,8 +573,8 @@ export async function drainWidgetAndOfflineQueues(
                   case 'shelve': {
                     await client.call(
                       'mobile.shelveTask',
-                      { taskId: act.taskId, reason: act.payload?.reason || '小组件搁置' },
-                      { idempotent: true, timeoutMs: 10000 },
+                      { taskId: act.taskId, ...syncKeyPart, reason: act.payload?.reason || '小组件搁置' },
+                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
                     );
                     if (actionKey) doneKeys.push(actionKey);
                     totalActions++;
@@ -578,8 +588,8 @@ export async function drainWidgetAndOfflineQueues(
                     }
                     await client.call(
                       'mobile.dispatchTask',
-                      { taskId: act.taskId, stationId: targetStation },
-                      { idempotent: true, timeoutMs: 12000 },
+                      { taskId: act.taskId, ...syncKeyPart, stationId: targetStation },
+                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 12000 },
                     );
                     if (actionKey) doneKeys.push(actionKey);
                     totalActions++;
@@ -588,16 +598,18 @@ export async function drainWidgetAndOfflineQueues(
                   case 'edit_task': {
                     const detRes = await client.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
                       'mobile.getTaskDetail',
-                      { taskId: act.taskId },
+                      { taskId: act.taskId, ...syncKeyPart },
                       { timeoutMs: 10000 },
                     );
                     const full = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
                     if (!full?.id) throw new Error('任务不存在');
                     const p = act.payload || {};
+                    const editSyncKey = String(full.syncKey || actSyncKey || '').trim();
                     await client.call(
                       'mobile.editTask',
                       {
                         taskId: full.id,
+                        ...(editSyncKey ? { syncKey: editSyncKey } : {}),
                         title: p.title !== undefined ? p.title : full.title || '',
                         description: p.description !== undefined ? p.description : full.description || '',
                         extraNotes: full.extraNotes || '',
@@ -610,7 +622,7 @@ export async function drainWidgetAndOfflineQueues(
                         progress: full.progress || 0,
                         lean: true,
                       },
-                      { idempotent: true, timeoutMs: 15000 },
+                      { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 15000 },
                     );
                     if (actionKey) doneKeys.push(actionKey);
                     totalActions++;
@@ -656,7 +668,8 @@ export async function drainWidgetAndOfflineQueues(
                 continue;
               }
               try {
-                const res = await client.call<{ task?: { id: string }; id?: string }>(
+                const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
+                const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
                   'mobile.createTask',
                   {
                     title: item.title,
@@ -664,17 +677,23 @@ export async function drainWidgetAndOfflineQueues(
                     startAt: item.startAt || '',
                     due: item.due || '',
                     priority: item.priority || 0,
+                    syncKey: deterministicSyncKey,
                   },
-                  { idempotent: true, timeoutMs: 12000 },
+                  { idempotent: true, clientRequestId: item.id, timeoutMs: 12000 },
                 );
                 const tid = res?.task?.id || res?.id;
+                const dispatchSyncKey = String(res?.task?.syncKey || deterministicSyncKey).trim();
                 const dispatchSt = item.stationId || defaultStationId;
-                if (item.dispatchAfter && tid && dispatchSt) {
+                if (item.dispatchAfter && (tid || dispatchSyncKey) && dispatchSt) {
                   await client
                     .call(
                       'mobile.dispatchTask',
-                      { taskId: tid, stationId: dispatchSt },
-                      { idempotent: true, timeoutMs: 12000 },
+                      {
+                        ...(tid ? { taskId: tid } : {}),
+                        ...(dispatchSyncKey ? { syncKey: dispatchSyncKey } : {}),
+                        stationId: dispatchSt,
+                      },
+                      { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
                     )
                     .catch(() => {});
                 }
@@ -700,7 +719,8 @@ export async function drainWidgetAndOfflineQueues(
         for (const item of queued) {
           if (cancelledOfflineIds.has(item.id)) continue;
           try {
-            const res = await client.call<{ task?: { id: string }; id?: string }>(
+            const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
+            const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
               'mobile.createTask',
               {
                 title: item.title,
@@ -708,17 +728,23 @@ export async function drainWidgetAndOfflineQueues(
                 startAt: item.startAt || '',
                 due: item.due || '',
                 priority: item.priority || 0,
+                syncKey: deterministicSyncKey,
               },
-              { idempotent: true, timeoutMs: 12000 },
+              { idempotent: true, clientRequestId: item.id, timeoutMs: 12000 },
             );
             const tid = res?.task?.id || res?.id;
+            const dispatchSyncKey = String(res?.task?.syncKey || deterministicSyncKey).trim();
             const dispatchSt = item.stationId || defaultStationId;
-            if (item.dispatchAfter && tid && dispatchSt) {
+            if (item.dispatchAfter && (tid || dispatchSyncKey) && dispatchSt) {
               await client
                 .call(
                   'mobile.dispatchTask',
-                  { taskId: tid, stationId: dispatchSt },
-                  { idempotent: true, timeoutMs: 12000 },
+                  {
+                    ...(tid ? { taskId: tid } : {}),
+                    ...(dispatchSyncKey ? { syncKey: dispatchSyncKey } : {}),
+                    stationId: dispatchSt,
+                  },
+                  { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
                 )
                 .catch(() => {});
             }

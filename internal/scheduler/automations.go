@@ -307,13 +307,15 @@ func (s *Scheduler) isAutomationRunTaskActive(ctx context.Context, run domain.Au
 	if !strings.EqualFold(strings.TrimSpace(run.Status), "running") {
 		return false
 	}
+	selfHostID := s.syncSelfHostID()
+	remoteRun := selfHostID != "" && strings.TrimSpace(run.HostID) != "" && !strings.EqualFold(strings.TrimSpace(run.HostID), selfHostID)
 	tid := strings.TrimSpace(run.TaskID)
 	if tid == "" {
 		return true
 	}
 	tk, err := s.store.GetTaskMeta(ctx, tid)
 	if err != nil || tk == nil {
-		return false
+		return remoteRun
 	}
 	return isAutomationTaskActiveStatus(tk.Status)
 }
@@ -380,10 +382,18 @@ func (s *Scheduler) reconcileOrphanedAutomationRuns(ctx context.Context) {
 		return errMsg, changed
 	}
 
+	selfHostID := s.syncSelfHostID()
+	syncEnabled := selfHostID != ""
+
 	runs, err := s.store.ListAutomationRuns(ctx, "", 120)
 	if err == nil {
 		for _, run := range runs {
 			if !strings.EqualFold(strings.TrimSpace(run.Status), "running") {
+				continue
+			}
+			runHost := strings.TrimSpace(run.HostID)
+			if syncEnabled && runHost != "" && !strings.EqualFold(runHost, selfHostID) {
+				// Owned by another host in multi-host sync; never mark interrupted locally.
 				continue
 			}
 			orphaned := true
@@ -392,6 +402,9 @@ func (s *Scheduler) reconcileOrphanedAutomationRuns(ctx context.Context) {
 			errMsg := "宿主重启后原自动化会话已中断"
 			if tid := strings.TrimSpace(run.TaskID); tid != "" {
 				if tk, tErr := s.store.GetTaskMeta(ctx, tid); tErr == nil && tk != nil {
+					if s.isOwnedByOtherHost(tk.OwnerHostID) {
+						continue
+					}
 					switch tk.Status {
 					case domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe:
 						orphaned = false
@@ -420,7 +433,12 @@ func (s *Scheduler) reconcileOrphanedAutomationRuns(ctx context.Context) {
 						finalStatus = "failed"
 						errMsg = firstNonEmpty(tk.LastError, errMsg)
 					}
+				} else if syncEnabled && !strings.EqualFold(runHost, selfHostID) {
+					// Linked task has not arrived via sync yet and run was not created by this host; skip safely.
+					continue
 				}
+			} else if syncEnabled && !strings.EqualFold(runHost, selfHostID) {
+				continue
 			}
 			if !orphaned {
 				continue
@@ -441,6 +459,9 @@ func (s *Scheduler) reconcileOrphanedAutomationRuns(ctx context.Context) {
 	if lightTasks, lErr := s.store.ListTasksLight(ctx); lErr == nil {
 		for _, t := range lightTasks {
 			if !isAutomationTaskID(t.ID) || t.Status != domain.StatusPaused {
+				continue
+			}
+			if s.isOwnedByOtherHost(t.OwnerHostID) {
 				continue
 			}
 			s.mu.Lock()
@@ -508,6 +529,20 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 		rule.LastRunAt = existing.LastRunAt
 		rule.LastStatus = existing.LastStatus
 		rule.RunCount = existing.RunCount
+		if strings.TrimSpace(rule.SyncKey) == "" {
+			rule.SyncKey = existing.SyncKey
+		}
+		if strings.TrimSpace(rule.RepoCanonicalID) == "" && strings.TrimSpace(rule.RepoPath) == strings.TrimSpace(existing.RepoPath) {
+			rule.RepoCanonicalID = existing.RepoCanonicalID
+		}
+	}
+	if strings.TrimSpace(rule.SyncKey) == "" {
+		rule.SyncKey = store.ComputeAutomationSyncKey(rule)
+	}
+	if rp := strings.TrimSpace(rule.RepoPath); rp != "" {
+		if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+			rule.RepoCanonicalID = cid
+		}
 	}
 	if rule.Trigger.Kind == "" {
 		rule.Trigger.Kind = "cron"
@@ -627,12 +662,16 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	nowLocal := time.Now()
 	now := nowLocal.UTC()
 	runID := "arun_" + uuid.NewString()[:8]
+	selfHostID := s.syncSelfHostID()
+	effectiveRepoPath := s.resolveLocalRepoPath(ctx, rule.RepoPath, rule.RepoCanonicalID)
+	promptRule := *rule
+	promptRule.RepoPath = effectiveRepoPath
 
-	promptText := expandAutomationPromptVars(rule.Prompt, *rule, nowLocal)
+	promptText := expandAutomationPromptVars(rule.Prompt, promptRule, nowLocal)
 	if strings.TrimSpace(eventContext) != "" {
 		promptText = promptText + "\n\n【触发事件上下文】\n" + strings.TrimSpace(eventContext)
 	}
-	taskTitle := fmt.Sprintf("[自动] %s", expandAutomationPromptVars(rule.Name, *rule, nowLocal))
+	taskTitle := fmt.Sprintf("[自动] %s", expandAutomationPromptVars(rule.Name, promptRule, nowLocal))
 
 	taskID := "auto_tsk_" + uuid.NewString()[:8]
 	t := domain.Task{
@@ -643,7 +682,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 		Title:       taskTitle,
 		Description: promptText,
 		Tags:        []string{"自动化", rule.ID},
-		RepoPath:    strings.TrimSpace(rule.RepoPath),
+		RepoPath:    effectiveRepoPath,
 		IsCodeTask:  rule.IsCodeTask,
 		Status:      domain.StatusInbox,
 		CreatedAt:   now,
@@ -655,6 +694,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 			ID:             runID,
 			AutomationID:   rule.ID,
 			AutomationName: rule.Name,
+			HostID:         selfHostID,
 			TriggerReason:  triggerReason,
 			Status:         "failed",
 			StartedAt:      now,
@@ -681,6 +721,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 		ID:             runID,
 		AutomationID:   rule.ID,
 		AutomationName: rule.Name,
+		HostID:         selfHostID,
 		TriggerReason:  triggerReason,
 		TaskID:         taskID,
 		Status:         "running",
@@ -700,17 +741,18 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	unlock()
 
 	_, dispErr := s.Dispatch(ctx, domain.DispatchRequest{
-		TaskIDs:        []string{taskID},
-		StationID:      rule.StationID,
-		Strategy:       "single",
-		RepoPath:       strings.TrimSpace(rule.RepoPath),
-		IsCodeTask:     rule.IsCodeTask,
-		PermissionMode: rule.PermissionMode,
-		Model:          strings.TrimSpace(rule.Model),
-		Effort:         strings.TrimSpace(rule.Effort),
-		Sandbox:        strings.TrimSpace(rule.Sandbox),
-		SubAgent:       strings.TrimSpace(rule.SubAgent),
-		ExtraNotes:     "",
+		TaskIDs:         []string{taskID},
+		StationID:       rule.StationID,
+		Strategy:        "single",
+		RepoPath:        effectiveRepoPath,
+		RepoCanonicalID: strings.TrimSpace(rule.RepoCanonicalID),
+		IsCodeTask:      rule.IsCodeTask,
+		PermissionMode:  rule.PermissionMode,
+		Model:           strings.TrimSpace(rule.Model),
+		Effort:          strings.TrimSpace(rule.Effort),
+		Sandbox:         strings.TrimSpace(rule.Sandbox),
+		SubAgent:        strings.TrimSpace(rule.SubAgent),
+		ExtraNotes:      "",
 	})
 	if dispErr != nil {
 		fin := time.Now().UTC()
@@ -777,13 +819,23 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		if nowUTC.Before(*rule.NextRunAt) {
 			continue
 		}
+		ruleSyncKey := store.ComputeAutomationSyncKey(rule)
+		slotKey := rule.NextRunAt.UTC().Truncate(time.Minute).Format(time.RFC3339)
+		slotWBKey := "auto_slot:" + ruleSyncKey + ":" + slotKey
+		// Check synced writeback ledger BEFORE acquiring lease so a host waking from sleep >2min later never re-runs an old slot.
+		if has, _ := s.store.HasWritebackKey(ctx, slotWBKey); has {
+			if nextRun, nErr := ComputeNextAutomationRun(rule, nowUTC); nErr == nil {
+				rule.NextRunAt = nextRun
+				_ = s.store.SaveAutomation(ctx, rule)
+			}
+			continue
+		}
 		if coord := s.activeSyncCoord(); coord != nil {
 			runHost := strings.TrimSpace(rule.RunOnHostID)
 			if runHost != "" && runHost != strings.TrimSpace(coord.SelfHostID()) {
 				continue
 			}
-			slotKey := rule.NextRunAt.UTC().Truncate(time.Minute).Format(time.RFC3339)
-			leaseName := fmt.Sprintf("auto:%s:%s", store.ComputeAutomationSyncKey(rule), slotKey)
+			leaseName := fmt.Sprintf("auto:%s:%s", ruleSyncKey, slotKey)
 			_, won, lErr := coord.AcquireLease(ctx, leaseName, rule.ID, 2*time.Minute)
 			if !won || lErr != nil {
 				continue
@@ -799,6 +851,7 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(ctx, rule) {
 			continue
 		}
+		_ = s.store.RecordWritebackSuccess(ctx, slotWBKey, rule.ID, domain.SourceLocal, rule.ID, slotKey)
 		rCopy := rule
 		go func() {
 			rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -954,17 +1007,24 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 			if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(bgCtx, rule) {
 				continue
 			}
-			eventKey := eventName + ":" + taskKey
-			wbKey := fmt.Sprintf("auto_event:%s:%s", store.ComputeAutomationSyncKey(rule), eventKey)
-			if coord != nil {
-				if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
-					continue
-				}
+			ruleSyncKey := store.ComputeAutomationSyncKey(rule)
+			wbKey := fmt.Sprintf("auto_event:%s:%s:%s", ruleSyncKey, taskKey, eventName)
+			if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+				continue
+			}
+			releaseEv, won := s.acquireShortSyncLease(bgCtx, "auto_ev:"+ruleSyncKey+":"+taskKey+":"+eventName, 30*time.Second)
+			if !won {
+				continue
+			}
+			if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+				releaseEv()
+				continue
 			}
 			evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)
-			if _, rErr := s.RunAutomationNow(bgCtx, rule.ID, "event:"+eventName, evCtx); rErr == nil && coord != nil {
+			if _, rErr := s.RunAutomationNow(bgCtx, rule.ID, "event:"+eventName, evCtx); rErr == nil {
 				_ = s.store.RecordWritebackSuccess(bgCtx, wbKey, taskID, domain.SourceLocal, rule.ID, eventName)
 			}
+			releaseEv()
 		}
 	}()
 }
@@ -1109,7 +1169,7 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 				SourceLabel: "自动化后续",
 				Title:       ft,
 				Description: desc,
-				RepoPath:    rule.RepoPath,
+				RepoPath:    s.resolveLocalRepoPath(ctx, rule.RepoPath, rule.RepoCanonicalID),
 				Status:      domain.StatusInbox,
 				CreatedAt:   now,
 				UpdatedAt:   now,

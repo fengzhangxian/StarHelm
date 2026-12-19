@@ -3,9 +3,21 @@ import * as Notifications from 'expo-notifications';
 import * as Haptics from 'expo-haptics';
 import type { ConnectClient } from '../transport/client';
 import type { NotificationPrefs } from '../types';
-import { resolvePushTargetHost, type PushDeepLinkTarget, type PushHostResolution } from './routing';
+import {
+  findTaskForDeepLink,
+  resolvePushTargetHost,
+  type DeepLinkTaskCandidate,
+  type PushDeepLinkTarget,
+  type PushHostResolution,
+} from './routing';
 
-export { resolvePushTargetHost, type PushDeepLinkTarget, type PushHostResolution };
+export {
+  findTaskForDeepLink,
+  resolvePushTargetHost,
+  type DeepLinkTaskCandidate,
+  type PushDeepLinkTarget,
+  type PushHostResolution,
+};
 
 export const CHANNEL_ALERTS = 'starhelm_alerts_v1';
 export const CHANNEL_SILENT = 'starhelm_silent_v1';

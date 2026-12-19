@@ -163,30 +163,7 @@ func run(args []string) error {
 	emitAll := func(ev string, payload any) {
 		ctrl.PushEvent(ev, payload)
 		if connMgr != nil {
-			connMgr.BroadcastDesktopEvent(ev, payload)
-			if mp, ok := payload.(map[string]any); ok {
-				tid, _ := mp["taskId"].(string)
-				title, _ := mp["title"].(string)
-				msg, _ := mp["message"].(string)
-				station, _ := mp["station"].(string)
-				highRisk, _ := mp["highRisk"].(bool)
-				switch ev {
-				case "checkpoint:new":
-					pTitle, pBody := connect.FormatScenarioPush("checkpoint", title, msg, station, highRisk)
-					go connMgr.DispatchPushEvent(context.Background(), "checkpoint", "task", tid, pTitle, pBody)
-				case "task:done":
-					pTitle, pBody := connect.FormatScenarioPush("task_done", title, msg, station, false)
-					go connMgr.DispatchPushEvent(context.Background(), "task_done", "task", tid, pTitle, pBody)
-				case "task:failed":
-					pTitle, pBody := connect.FormatScenarioPush("task_failed", title, msg, station, false)
-					go connMgr.DispatchPushEvent(context.Background(), "task_failed", "task", tid, pTitle, pBody)
-				}
-			} else if inc, ok := payload.(domain.IncomingTasksPayload); ok && ev == "tasks:incoming" && len(inc.Tasks) > 0 {
-				tid, pTitle, pBody := connect.FormatIncomingTasksPush(inc.Tasks)
-				if pTitle != "" {
-					go connMgr.DispatchPushEvent(context.Background(), "task_incoming", "task", tid, pTitle, pBody)
-				}
-			}
+			connMgr.NotifyMobileEvent(context.Background(), ev, payload)
 		}
 	}
 	sched := scheduler.New(st, pr, sy, reg, ctrl, emitAll)
@@ -202,8 +179,7 @@ func run(args []string) error {
 		NotifyFn: func(title, body string) {
 			ctrl.Notify(title, body, false)
 			if connMgr != nil {
-				pTitle, pBody := connect.FormatScenarioPush("code_review", title, body, "", false)
-				go connMgr.DispatchPushEvent(context.Background(), "code_review", "codereview", "", pTitle, pBody)
+				go connMgr.NotifyCodeReviewAlert(context.Background(), title, body)
 			}
 		},
 	})
@@ -214,7 +190,7 @@ func run(args []string) error {
 		Store:    st,
 		RPCFn:    svc.Call,
 		SnapFn:   sched.Snapshot,
-		ScreenFn: sched.GetLiveOrStoredScreenWithSeq,
+		ScreenFn: sched.GetLiveOrStoredScreenReadOnly,
 		EmitFn: func(ev string, payload any) {
 			ctrl.PushEvent(ev, payload)
 		},
@@ -244,9 +220,32 @@ func run(args []string) error {
 				}
 			}
 		},
+		OnRemoteChanges: func(rCtx context.Context, summary store.RemoteSyncChangeSummary) {
+			if summary.SplitJobsChanged {
+				sched.ReloadSplitJobsFromStore(rCtx)
+			}
+			if summary.HasPendingScheduleOrShelve {
+				sched.MarkPendingTaskSchedules()
+			}
+			if summary.DingTalkVoiceChanged {
+				sched.InvalidateDingTalkVoiceCache()
+			}
+			if summary.SettingsChanged {
+				sched.RefreshCustomStationsFast(rCtx)
+				sched.ReconcileDingTalk(rCtx)
+			}
+			for _, tid := range summary.TerminatedTaskIDs {
+				sched.AbortLocalRunIfActive(rCtx, tid)
+			}
+		},
+		OnRemoteUpdateCommand: func(rCtx context.Context, cmd domain.RemoteUpdateCommand) {
+			svc.HandleRemoteUpdateCommand(rCtx, cmd)
+		},
 	})
 	_ = syncEng.Init(ctx)
 	sched.SetSyncCoordinator(syncEng)
+	sched.SetAttachmentHydrator(syncEng.EnsureAttachmentLocal)
+	sched.SetBlobTransfer(syncEng.UploadBlob, syncEng.DownloadBlob)
 	crMgr.SetSyncCoordinator(syncEng)
 	connMgr.SetSyncCoordinator(syncEng)
 	connMgr.SetOnMobileDevicePaired(func(pCtx context.Context, dev domain.PairedMobileDevice) {
@@ -291,7 +290,7 @@ func run(args []string) error {
 			defer subWG.Done()
 			// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
 			if curCfg, cErr := st.LoadSettings(ctx); cErr == nil && curCfg.OnboardingCompleted {
-				sched.SyncSources(ctx)
+				sched.SyncSourcesBackground(ctx)
 			}
 		}()
 		go func() {

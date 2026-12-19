@@ -63,18 +63,27 @@ import { ConnectClient, pairWithDesktopQR } from './src/transport/client';
 import { OfflineMailboxClient } from './src/transport/mailboxSync';
 import {
   SpaceRouter,
+  alignTaskDetailToLocalId,
   drainPendingOutbox,
+  enrichSpaceRoutedPayload,
   isLiveControlAction,
+  isMatchingTaskDetail,
   type SpaceRouteContext,
 } from './src/transport/spaceRouter';
 import { computePostponedDue } from './src/utils/agentSteps';
 import { enrichHostsConnectEnabled, resolveHostConnectStatus } from './src/utils/taskAttributes';
 import {
+  findTaskForDeepLink,
   registerPushTokenWithHost,
   resolvePushTargetHost,
   subscribePushDeepLinks,
   triggerLocalAlertNotification,
+  type PushDeepLinkTarget,
 } from './src/push/notifications';
+import {
+  createAlertDeduplicator,
+  formatAlertBodyWithOriginHost,
+} from './src/push/alertDedup';
 import { TasksScreen } from './src/screens/TasksScreen';
 import { TaskDetailScreen } from './src/screens/TaskDetailScreen';
 import { SplitWorkbenchScreen } from './src/screens/SplitWorkbenchScreen';
@@ -475,6 +484,11 @@ export default function App() {
   const [loadingTaskMeta, setLoadingTaskMeta] = useState(false);
   const [taskScreenText, setTaskScreenText] = useState('');
   const [lastScreenUpdatedAt, setLastScreenUpdatedAt] = useState<number | undefined>(undefined);
+  const [taskScreenRemoteNotice, setTaskScreenRemoteNotice] = useState<{
+    remoteReachable: boolean;
+    remoteError?: string;
+    remoteHostName?: string;
+  } | null>(null);
   const [loadingScreen, setLoadingScreen] = useState(false);
   const [dispatchTargets, setDispatchTargets] = useState<MobileTaskSummary[]>([]);
   const [dispatchStationId, setDispatchStationId] = useState<string | undefined>(undefined);
@@ -482,6 +496,8 @@ export default function App() {
   const [splitModalOpen, setSplitModalOpen] = useState(false);
   const [refreshingSplit, setRefreshingSplit] = useState(false);
 
+  const selectedTaskRef = useRef<MobileTaskDetail | null>(null);
+  selectedTaskRef.current = selectedTask;
   const selectedTaskIdRef = useRef('');
   selectedTaskIdRef.current = selectedTask?.id || '';
   const selectedTaskOwnerHostIdRef = useRef('');
@@ -564,6 +580,7 @@ export default function App() {
   }, [tab, selectedTask?.id, selectedCR?.id]);
 
   const clientRef = useRef<ConnectClient | null>(null);
+  const alertDedupRef = useRef(createAlertDeduplicator());
   const activeHost = hosts.find(h => h.hostId === activeHostId) || hosts[0] || null;
   const showSplitTab = featurePrefs.aiSplitEnabled;
   const showCodeReviewTab = Boolean(featurePrefs.codeReviewEnabled && bootstrap?.codeReviewEnabled);
@@ -745,6 +762,38 @@ export default function App() {
     } catch {}
   }, []);
 
+  const applyTaskScreenResponse = useCallback(
+    (
+      tid: string,
+      res:
+        | {
+            screen?: string;
+            remoteReachable?: boolean;
+            remoteError?: string;
+            remoteHostName?: string;
+          }
+        | null
+        | undefined,
+      options?: { allowEmptyScreen?: boolean },
+    ) => {
+      if (!tid || selectedTaskIdRef.current !== tid || !res) return;
+      if (typeof res.screen === 'string' && (options?.allowEmptyScreen || res.screen.length > 0)) {
+        setTaskScreenText(res.screen);
+        setLastScreenUpdatedAt(Date.now());
+      }
+      if (res.remoteReachable === false || Boolean(res.remoteError)) {
+        setTaskScreenRemoteNotice({
+          remoteReachable: false,
+          remoteError: res.remoteError || '',
+          remoteHostName: res.remoteHostName || selectedTaskRef.current?.ownerHostName || '',
+        });
+      } else if (res.remoteReachable === true || typeof res.screen === 'string') {
+        setTaskScreenRemoteNotice(null);
+      }
+    },
+    [],
+  );
+
   const callSpaceRouted = useCallback(
     async <T = unknown>(
       action: string,
@@ -752,6 +801,10 @@ export default function App() {
       ctx?: SpaceRouteContext,
       opts?: { idempotent?: boolean; clientRequestId?: string; timeoutMs?: number },
     ): Promise<T> => {
+      const enrichedPayload = enrichSpaceRoutedPayload(action, payload, ctx, {
+        selectedTask: selectedTaskRef.current,
+        tasks: tasksRef.current,
+      });
       const decision = spaceRouterRef.current.routeAction(action, ctx);
       const explicitTargetId = String(ctx?.targetHostId || ctx?.task?.targetHostId || '').trim();
       if (action === 'mobile.dispatchTask' && explicitTargetId) {
@@ -763,7 +816,7 @@ export default function App() {
           if (!peerClient) {
             throw new Error('目标电脑当前离线，请选择其他在线电脑');
           }
-          return peerClient.call<T>(action, payload, opts);
+          return peerClient.call<T>(action, enrichedPayload, opts);
         }
       }
       if (
@@ -773,13 +826,13 @@ export default function App() {
       ) {
         const peerClient = await getOrConnectPeerClient(decision.hostId);
         if (peerClient) {
-          return peerClient.call<T>(action, payload, opts);
+          return peerClient.call<T>(action, enrichedPayload, opts);
         }
       }
       if (!clientRef.current) {
         throw new Error('尚未连接到桌面端');
       }
-      return clientRef.current.call<T>(action, payload, opts);
+      return clientRef.current.call<T>(action, enrichedPayload, opts);
     },
     [activeHostId, getOrConnectPeerClient],
   );
@@ -989,12 +1042,19 @@ export default function App() {
           detailRefreshTimerRef.current = setTimeout(() => {
             detailRefreshTimerRef.current = null;
             if (cancelled || selectedTaskIdRef.current !== tid) return;
+            const curSel = selectedTaskRef.current;
             void client
-              .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: tid })
+              .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', {
+                taskId: tid,
+                ...(curSel?.syncKey ? { syncKey: curSel.syncKey } : {}),
+              })
               .then(res => {
                 if (cancelled || selectedTaskIdRef.current !== tid) return;
                 const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-                if (det?.id) setSelectedTask(det);
+                const latestSel = selectedTaskRef.current;
+                if (isMatchingTaskDetail(det, { id: tid, syncKey: latestSel?.syncKey })) {
+                  setSelectedTask(alignTaskDetailToLocalId(det, tid, latestSel?.syncKey));
+                }
               })
               .catch(() => {});
           }, 550);
@@ -1072,76 +1132,177 @@ export default function App() {
             return clean.length > max ? `${clean.slice(0, max)}…` : clean;
           };
           const p = (ev.payload || {}) as {
+            alertId?: string;
+            syncKey?: string;
+            spaceId?: string;
+            originHostId?: string;
+            originHostName?: string;
             taskId?: string;
             id?: string;
             title?: string;
             message?: string;
             station?: string;
             highRisk?: boolean;
-            tasks?: Array<{ id?: string; title?: string; source?: string; sourceRequester?: string; sourceChannel?: string; sourceProject?: string }>;
+            tasks?: Array<{
+              id?: string;
+              syncKey?: string;
+              title?: string;
+              source?: string;
+              sourceRequester?: string;
+              sourceChannel?: string;
+              sourceProject?: string;
+            }>;
           };
-          const tid = p.taskId || p.id || '';
+          const tid = String(p.taskId || p.id || '').trim();
+          const payloadSyncKey = String(p.syncKey || '').trim();
+          const payloadSpaceId = String(p.spaceId || activeHost.spaceId || '').trim();
+          const alertId = String(p.alertId || '').trim();
+          const originHostId = String(p.originHostId || '').trim();
+          const originHostName = String(p.originHostName || '').trim();
+          const originOpts = {
+            activeHostId: activeHost.hostId,
+            originHostId,
+            originHostName,
+          };
+          const targetHostId =
+            originHostId && hostsRef.current.some(h => h.hostId === originHostId)
+              ? originHostId
+              : activeHost.hostId;
+          const buildAlertData = (
+            targetType: 'task' | 'codereview',
+            targetId?: string,
+            syncKey?: string,
+          ): PushDeepLinkTarget | undefined => {
+            const cleanId = String(targetId || '').trim();
+            const cleanSyncKey = String(syncKey || '').trim();
+            if (!cleanId && !cleanSyncKey) return undefined;
+            return {
+              hostId: targetHostId,
+              targetType,
+              targetId: cleanId,
+              ...(payloadSpaceId ? { spaceId: payloadSpaceId } : {}),
+              ...(cleanSyncKey ? { syncKey: cleanSyncKey } : {}),
+            };
+          };
           const shortTitle = trimSnippet(p.title, 26);
           const detailMsg = trimSnippet(p.message, 96);
           const stationTag = (p.station || '').trim();
           if (ev.event === 'checkpoint:new' && np.notifyCheckpoint) {
-            const pfx = p.highRisk ? '高风险审批' : '等待回复';
-            const bodyTxt = detailMsg
-              ? (stationTag ? `${stationTag}：${detailMsg}` : detailMsg)
-              : (stationTag ? `${stationTag} 需要你确认后继续执行` : '需要你确认后继续执行，点击查看');
-            void triggerLocalAlertNotification({
-              title: shortTitle ? `${pfx} · ${shortTitle}` : `星舵 · ${pfx}`,
-              body: bodyTxt,
-              prefs: np,
-              urgent: true,
-              data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
-            });
+            if (
+              alertDedupRef.current.shouldNotify({
+                alertId,
+                event: ev.event,
+                syncKey: payloadSyncKey,
+                taskId: tid,
+                title: p.title,
+              })
+            ) {
+              const pfx = p.highRisk ? '高风险审批' : '等待回复';
+              const bodyTxt = detailMsg
+                ? (stationTag ? `${stationTag}：${detailMsg}` : detailMsg)
+                : (stationTag ? `${stationTag} 需要你确认后继续执行` : '需要你确认后继续执行，点击查看');
+              void triggerLocalAlertNotification({
+                title: shortTitle ? `${pfx} · ${shortTitle}` : `星舵 · ${pfx}`,
+                body: formatAlertBodyWithOriginHost(bodyTxt, originOpts),
+                prefs: np,
+                urgent: true,
+                data: buildAlertData('task', tid, payloadSyncKey),
+              });
+            }
           } else if (ev.event === 'task:done' && np.notifyDone) {
-            const bodyTxt = detailMsg && detailMsg !== '任务已完成' && detailMsg !== '已完成'
-              ? (stationTag ? `${stationTag} 已完成：${detailMsg}` : detailMsg)
-              : (stationTag ? `${stationTag} 已完成，点击查看结果并验收` : '任务已执行完成，点击查看结果并验收');
-            void triggerLocalAlertNotification({
-              title: shortTitle ? `待验收 · ${shortTitle}` : '星舵 · 任务待验收',
-              body: bodyTxt,
-              prefs: np,
-              data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
-            });
+            if (
+              alertDedupRef.current.shouldNotify({
+                alertId,
+                event: ev.event,
+                syncKey: payloadSyncKey,
+                taskId: tid,
+                title: p.title,
+              })
+            ) {
+              const bodyTxt = detailMsg && detailMsg !== '任务已完成' && detailMsg !== '已完成'
+                ? (stationTag ? `${stationTag} 已完成：${detailMsg}` : detailMsg)
+                : (stationTag ? `${stationTag} 已完成，点击查看结果并验收` : '任务已执行完成，点击查看结果并验收');
+              void triggerLocalAlertNotification({
+                title: shortTitle ? `待验收 · ${shortTitle}` : '星舵 · 任务待验收',
+                body: formatAlertBodyWithOriginHost(bodyTxt, originOpts),
+                prefs: np,
+                data: buildAlertData('task', tid, payloadSyncKey),
+              });
+            }
           } else if (ev.event === 'task:failed' && np.notifyDone) {
-            const bodyTxt = detailMsg
-              ? (stationTag ? `${stationTag} 异常中断：${detailMsg}` : `异常中断：${detailMsg}`)
-              : (stationTag ? `${stationTag} 执行异常中断，点击查看原因` : '任务执行异常中断，点击查看原因');
-            void triggerLocalAlertNotification({
-              title: shortTitle ? `执行异常 · ${shortTitle}` : '星舵 · 任务执行异常',
-              body: bodyTxt,
-              prefs: np,
-              urgent: true,
-              data: tid ? { hostId: activeHost.hostId, targetType: 'task', targetId: tid } : undefined,
-            });
+            if (
+              alertDedupRef.current.shouldNotify({
+                alertId,
+                event: ev.event,
+                syncKey: payloadSyncKey,
+                taskId: tid,
+                title: p.title,
+              })
+            ) {
+              const bodyTxt = detailMsg
+                ? (stationTag ? `${stationTag} 异常中断：${detailMsg}` : `异常中断：${detailMsg}`)
+                : (stationTag ? `${stationTag} 执行异常中断，点击查看原因` : '任务执行异常中断，点击查看原因');
+              void triggerLocalAlertNotification({
+                title: shortTitle ? `执行异常 · ${shortTitle}` : '星舵 · 任务执行异常',
+                body: formatAlertBodyWithOriginHost(bodyTxt, originOpts),
+                prefs: np,
+                urgent: true,
+                data: buildAlertData('task', tid, payloadSyncKey),
+              });
+            }
           } else if (ev.event === 'tasks:incoming' && np.notifyDone && Array.isArray(p.tasks) && p.tasks.length > 0) {
             const incTasks = p.tasks;
             if (incTasks.length === 1) {
               const t0 = incTasks[0];
-              const srcLbl =
-                t0.source === 'dingtalk_dida' ? '钉钉新待办'
-                  : t0.source === 'yunxiao' ? '云效新任务'
-                    : t0.source === 'dida365' ? '滴答新待办' : '新待办';
-              const tName = trimSnippet(t0.title, 24);
-              const metaParts = [t0.sourceRequester, t0.sourceChannel || t0.sourceProject].filter(Boolean);
-              void triggerLocalAlertNotification({
-                title: tName ? `${srcLbl} · ${tName}` : srcLbl,
-                body: metaParts.length ? `${metaParts.join(' · ')} 发来新待办，点击查看` : '收到一条新待办，点击查看详情',
-                prefs: np,
-                data: t0.id ? { hostId: activeHost.hostId, targetType: 'task', targetId: t0.id } : undefined,
-              });
+              const t0Id = String(t0.id || tid || '').trim();
+              const t0SyncKey = String(t0.syncKey || payloadSyncKey || '').trim();
+              if (
+                alertDedupRef.current.shouldNotify({
+                  alertId,
+                  event: ev.event,
+                  syncKey: t0SyncKey,
+                  taskId: t0Id,
+                  title: t0.title || p.title,
+                })
+              ) {
+                const srcLbl =
+                  t0.source === 'dingtalk_dida' ? '钉钉新待办'
+                    : t0.source === 'yunxiao' ? '云效新任务'
+                      : t0.source === 'dida365' ? '滴答新待办' : '新待办';
+                const tName = trimSnippet(t0.title, 24);
+                const metaParts = [t0.sourceRequester, t0.sourceChannel || t0.sourceProject].filter(Boolean);
+                const bodyTxt = metaParts.length
+                  ? `${metaParts.join(' · ')} 发来新待办，点击查看`
+                  : '收到一条新待办，点击查看详情';
+                void triggerLocalAlertNotification({
+                  title: tName ? `${srcLbl} · ${tName}` : srcLbl,
+                  body: formatAlertBodyWithOriginHost(bodyTxt, originOpts),
+                  prefs: np,
+                  data: buildAlertData('task', t0Id, t0SyncKey),
+                });
+              }
             } else {
               const names = incTasks.slice(0, 3).map(t => `「${trimSnippet(t.title, 18) || '未命名'}」`).join('、');
-              const firstId = incTasks[0]?.id || '';
-              void triggerLocalAlertNotification({
-                title: `收到 ${incTasks.length} 条新待办`,
-                body: incTasks.length > 3 ? `${names} 等 ${incTasks.length} 条` : names,
-                prefs: np,
-                data: firstId ? { hostId: activeHost.hostId, targetType: 'task', targetId: firstId } : undefined,
-              });
+              const firstTask = incTasks[0];
+              const firstId = String(firstTask?.id || tid || '').trim();
+              const firstSyncKey = String(firstTask?.syncKey || payloadSyncKey || '').trim();
+              if (
+                alertDedupRef.current.shouldNotify({
+                  alertId,
+                  event: ev.event,
+                  syncKey: firstSyncKey,
+                  taskId: firstId,
+                  title: names,
+                })
+              ) {
+                const bodyTxt = incTasks.length > 3 ? `${names} 等 ${incTasks.length} 条` : names;
+                void triggerLocalAlertNotification({
+                  title: `收到 ${incTasks.length} 条新待办`,
+                  body: formatAlertBodyWithOriginHost(bodyTxt, originOpts),
+                  prefs: np,
+                  data: buildAlertData('task', firstId, firstSyncKey),
+                });
+              }
             }
           } else if (
             ev.event === 'codereview:changed' &&
@@ -1150,12 +1311,23 @@ export default function App() {
             bootstrapRef.current?.codeReviewEnabled &&
             p.title
           ) {
-            void triggerLocalAlertNotification({
-              title: shortTitle ? `代码评审 · ${shortTitle}` : '代码评审待确认',
-              body: detailMsg || '云效 MR 评审已完成，点击查看意见',
-              prefs: np,
-              data: tid ? { hostId: activeHost.hostId, targetType: 'codereview', targetId: tid } : undefined,
-            });
+            if (
+              alertDedupRef.current.shouldNotify({
+                alertId,
+                event: ev.event,
+                syncKey: payloadSyncKey,
+                taskId: tid,
+                title: p.title,
+              })
+            ) {
+              const bodyTxt = detailMsg || '云效 MR 评审已完成，点击查看意见';
+              void triggerLocalAlertNotification({
+                title: shortTitle ? `代码评审 · ${shortTitle}` : '代码评审待确认',
+                body: formatAlertBodyWithOriginHost(bodyTxt, originOpts),
+                prefs: np,
+                data: buildAlertData('codereview', tid, payloadSyncKey),
+              });
+            }
           }
         }
 
@@ -1253,6 +1425,7 @@ export default function App() {
               lastScreenFlushAtRef.current = Date.now();
               setTaskScreenText(taskScreenTextRef.current);
               setLastScreenUpdatedAt(lastScreenFlushAtRef.current);
+              setTaskScreenRemoteNotice(null);
             };
             if (now - lastScreenFlushAtRef.current >= 300) {
               if (screenFlushTimerRef.current) {
@@ -1374,6 +1547,7 @@ export default function App() {
   const openTaskDetailRef = useRef<(task: MobileTaskSummary) => Promise<void>>(async () => {});
   const initialUrlHandledRef = useRef(false);
   const pendingDeepLinkTaskIdRef = useRef<string>('');
+  const pendingDeepLinkSyncKeyRef = useRef<string>('');
   const tasksHydratedRef = useRef(false);
 
   const handleManualReconnect = useCallback(() => {
@@ -1395,12 +1569,14 @@ export default function App() {
     if (!tasksHydratedRef.current && tasks.length === 0) return;
     void syncTasksToHomeWidget(tasks, bootstrap?.stations);
     void syncLocalDueReminders(tasks, activeHostId);
-    // Resolve cold-start starhelm://task/<id> once tasks hydrate from cache or host
+    // Resolve cold-start or deferred push deep link (targetId first, then cross-host syncKey)
     const pendingId = pendingDeepLinkTaskIdRef.current;
-    if (pendingId) {
-      const hit = tasks.find(t => t.id === pendingId);
+    const pendingSyncKey = pendingDeepLinkSyncKeyRef.current;
+    if (pendingId || pendingSyncKey) {
+      const hit = findTaskForDeepLink(tasks, { targetId: pendingId, syncKey: pendingSyncKey });
       if (hit) {
         pendingDeepLinkTaskIdRef.current = '';
+        pendingDeepLinkSyncKeyRef.current = '';
         void openTaskDetailRef.current(hit);
       }
     }
@@ -1438,15 +1614,26 @@ export default function App() {
       }
     });
     const pendingId = pendingDeepLinkTaskIdRef.current;
-    if (pendingId) {
-      pendingDeepLinkTaskIdRef.current = '';
-      void client
-        .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: pendingId })
-        .then(res => {
-          const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-          if (det?.id) setSelectedTask(det);
-        })
-        .catch(() => {});
+    const pendingSyncKey = pendingDeepLinkSyncKeyRef.current;
+    if (pendingId || pendingSyncKey) {
+      const hit = findTaskForDeepLink(tasksRef.current, { targetId: pendingId, syncKey: pendingSyncKey });
+      if (hit) {
+        pendingDeepLinkTaskIdRef.current = '';
+        pendingDeepLinkSyncKeyRef.current = '';
+        void openTaskDetailRef.current(hit);
+      } else if (pendingId) {
+        void client
+          .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: pendingId })
+          .then(res => {
+            const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+            if (det?.id && (!pendingSyncKey || !det.syncKey || det.syncKey === pendingSyncKey)) {
+              pendingDeepLinkTaskIdRef.current = '';
+              pendingDeepLinkSyncKeyRef.current = '';
+              setSelectedTask(det);
+            }
+          })
+          .catch(() => {});
+      }
     }
     return () => {
       cancelled = true;
@@ -1494,28 +1681,45 @@ export default function App() {
       tick++;
       const sinceWs = Date.now() - lastWsScreenAtRef.current;
       if (sinceWs > 2200) {
-        void callSpaceRouted<{ screen?: string }>(
+        const curSel = selectedTaskRef.current;
+        void callSpaceRouted<{
+          screen?: string;
+          remoteReachable?: boolean;
+          remoteError?: string;
+          remoteHostName?: string;
+        }>(
           'mobile.getTaskScreen',
           { taskId: tid },
-          { ownerHostId: selectedTaskOwnerHostIdRef.current || undefined },
+          {
+            task: curSel,
+            ownerHostId: selectedTaskOwnerHostIdRef.current || curSel?.ownerHostId || undefined,
+          },
           { timeoutMs: 8000 },
         )
           .then(res => {
             if (!alive || selectedTaskIdRef.current !== tid) return;
-            if (typeof res?.screen === 'string') {
-              setTaskScreenText(res.screen);
-              setLastScreenUpdatedAt(Date.now());
-            }
+            applyTaskScreenResponse(tid, res, { allowEmptyScreen: true });
           })
           .catch(() => {});
       }
       if (tick % 2 === 0) {
-        void cli
-          .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: tid }, { timeoutMs: 8000 })
+        const curSel = selectedTaskRef.current;
+        void callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId: tid },
+          {
+            task: curSel,
+            ownerHostId: selectedTaskOwnerHostIdRef.current || curSel?.ownerHostId || undefined,
+          },
+          { timeoutMs: 8000 },
+        )
           .then(res => {
             if (!alive || selectedTaskIdRef.current !== tid) return;
             const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-            if (det?.id) setSelectedTask(det);
+            const latestSel = selectedTaskRef.current;
+            if (isMatchingTaskDetail(det, { id: tid, syncKey: latestSel?.syncKey })) {
+              setSelectedTask(alignTaskDetailToLocalId(det, tid, latestSel?.syncKey));
+            }
           })
           .catch(() => {});
       }
@@ -1525,7 +1729,7 @@ export default function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, [selectedTask?.id, selectedTask?.st, conn.state, callSpaceRouted]);
+  }, [selectedTask?.id, selectedTask?.st, conn.state, callSpaceRouted, applyTaskScreenResponse]);
 
   // Multi-host & Sync Space push notification deep-link routing (with offline peer fallback)
   useEffect(() => {
@@ -1543,52 +1747,74 @@ export default function App() {
         }
       }
 
-      const resolved = resolvePushTargetHost(target, hostsRef.current, onlineIds);
+      const resolved = resolvePushTargetHost(target, hostsRef.current, onlineIds, activeHostId);
       const nextHostId = resolved.hostId || target.hostId;
-      if (nextHostId && nextHostId !== activeHostId) {
+      const switchingHost = Boolean(nextHostId && nextHostId !== activeHostId);
+      if (switchingHost) {
         setActiveHostId(nextHostId);
         void saveActiveHostId(nextHostId);
       }
       if (target.targetType === 'codereview') {
         setSelectedTask(null);
+        pendingDeepLinkTaskIdRef.current = '';
+        pendingDeepLinkSyncKeyRef.current = '';
         if (featurePrefsRef.current.codeReviewEnabled && bootstrapRef.current?.codeReviewEnabled) {
           setTab('codereview');
-          if (target.targetId) {
+          if (target.targetId && !switchingHost && clientRef.current) {
             const tid = target.targetId;
-            if (clientRef.current) {
-              clientRef.current
-                .call<{ item?: CodeReviewItem }>('mobile.getCodeReview', { id: tid })
-                .then(res => {
-                  if (res?.item?.id) {
-                    setCrDiffText(res.item.diffPreview || null);
-                    setCrDiffError('');
-                    setSelectedCR(res.item);
-                  }
-                })
-                .catch(() => {});
-            }
+            clientRef.current
+              .call<{ item?: CodeReviewItem }>('mobile.getCodeReview', { id: tid })
+              .then(res => {
+                if (res?.item?.id) {
+                  setCrDiffText(res.item.diffPreview || null);
+                  setCrDiffError('');
+                  setSelectedCR(res.item);
+                }
+              })
+              .catch(() => {});
           }
         } else {
           setTab('tasks');
         }
       } else {
         setTab('tasks');
-        const matchedTask =
-          (target.syncKey ? tasksRef.current.find(t => t.syncKey === target.syncKey) : undefined) ||
-          (target.targetId ? tasksRef.current.find(t => t.id === target.targetId) : undefined);
-        const lookupTaskId = matchedTask?.id || target.targetId;
-        if (lookupTaskId && clientRef.current) {
-          clientRef.current
-            .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: lookupTaskId })
-            .then(res => {
-              const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-              if (det?.id) setSelectedTask(det);
-            })
-            .catch(() => {});
+        const targetId = String(target.targetId || '').trim();
+        const syncKey = String(target.syncKey || '').trim();
+        if (switchingHost) {
+          pendingDeepLinkTaskIdRef.current = targetId;
+          pendingDeepLinkSyncKeyRef.current = syncKey;
+          return;
+        }
+        const matchedTask = findTaskForDeepLink(tasksRef.current, { targetId, syncKey });
+        if (matchedTask) {
+          pendingDeepLinkTaskIdRef.current = '';
+          pendingDeepLinkSyncKeyRef.current = '';
+          void openTaskDetailRef.current(matchedTask);
+          return;
+        }
+        pendingDeepLinkTaskIdRef.current = targetId;
+        pendingDeepLinkSyncKeyRef.current = syncKey;
+        if (clientRef.current && connStateRef.current === 'connected') {
+          if (activeHostId) {
+            scheduleRefreshAllFromHost(clientRef.current, activeHostId, 100);
+          }
+          if (targetId) {
+            clientRef.current
+              .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: targetId })
+              .then(res => {
+                const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+                if (det?.id && (!syncKey || !det.syncKey || det.syncKey === syncKey)) {
+                  pendingDeepLinkTaskIdRef.current = '';
+                  pendingDeepLinkSyncKeyRef.current = '';
+                  setSelectedTask(det);
+                }
+              })
+              .catch(() => {});
+          }
         }
       }
     });
-  }, [activeHostId]);
+  }, [activeHostId, scheduleRefreshAllFromHost]);
 
   const handlePair = useCallback(async (qr: QRPairingPayload) => {
     if (!identity) return;
@@ -1675,6 +1901,7 @@ export default function App() {
               .catch(() => {});
           } else {
             pendingDeepLinkTaskIdRef.current = rawId;
+            pendingDeepLinkSyncKeyRef.current = '';
           }
         }
         return;
@@ -1709,8 +1936,14 @@ export default function App() {
   }, [identity, handlePair]);
 
   const openTaskDetail = async (task: MobileTaskSummary) => {
+    pendingDeepLinkTaskIdRef.current = '';
+    pendingDeepLinkSyncKeyRef.current = '';
     setSelectedTask({
       id: task.id,
+      syncKey: task.syncKey,
+      ownerHostId: task.ownerHostId,
+      ownerHostName: task.ownerHostName,
+      targetHostId: task.targetHostId,
       title: task.title,
       st: task.status,
       source: task.source,
@@ -1718,6 +1951,7 @@ export default function App() {
       sourceStatus: task.sourceStatus,
       sourceAssignee: task.sourceAssignee,
       tags: task.tags,
+      startAt: task.startAt,
       due: task.dueAt,
       priority: task.priority,
       pinned: task.pinned,
@@ -1729,29 +1963,37 @@ export default function App() {
     });
     setTaskScreenText('');
     setLastScreenUpdatedAt(undefined);
+    setTaskScreenRemoteNotice(null);
     lastWsScreenAtRef.current = 0;
     if (!clientRef.current || connStateRef.current !== 'connected') return;
     try {
-      const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: task.id });
+      const res = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        'mobile.getTaskDetail',
+        { taskId: task.id },
+        { task },
+      );
       const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-      if (det?.id) {
-        setSelectedTask(det);
-        if (det.liveScreen) {
-          setTaskScreenText(det.liveScreen);
+      if (isMatchingTaskDetail(det, { id: task.id, syncKey: task.syncKey })) {
+        const aligned = alignTaskDetailToLocalId(det, task.id, task.syncKey);
+        setSelectedTask(aligned);
+        if (aligned.liveScreen) {
+          setTaskScreenText(aligned.liveScreen);
           setLastScreenUpdatedAt(Date.now());
         }
-        if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
-          void callSpaceRouted<{ screen?: string }>(
+        if (aligned.st === 'running' || aligned.st === 'needs_me' || aligned.st === 'queued') {
+          void callSpaceRouted<{
+            screen?: string;
+            remoteReachable?: boolean;
+            remoteError?: string;
+            remoteHostName?: string;
+          }>(
             'mobile.getTaskScreen',
-            { taskId: det.id },
-            { task: det },
+            { taskId: aligned.id },
+            { task: aligned },
             { timeoutMs: 8000 },
           )
             .then(sr => {
-              if (selectedTaskIdRef.current === det.id && typeof sr?.screen === 'string' && sr.screen) {
-                setTaskScreenText(sr.screen);
-                setLastScreenUpdatedAt(Date.now());
-              }
+              applyTaskScreenResponse(aligned.id, sr);
             })
             .catch(() => {});
         }
@@ -1764,9 +2006,21 @@ export default function App() {
     if (!clientRef.current) return;
     setBusy(true);
     try {
+      const dispatchSyncKeys =
+        Array.isArray(p.syncKeys) && p.syncKeys.length === p.taskIds.length
+          ? p.syncKeys
+          : p.taskIds.map(id => {
+              if (selectedTaskRef.current?.id === id && selectedTaskRef.current.syncKey) {
+                return selectedTaskRef.current.syncKey;
+              }
+              return tasksRef.current.find(t => t.id === id)?.syncKey || '';
+            });
       await callSpaceRouted(
         'mobile.dispatchTask',
-        p as unknown as Record<string, unknown>,
+        {
+          ...(p as unknown as Record<string, unknown>),
+          syncKeys: dispatchSyncKeys,
+        },
         { targetHostId: p.targetHostId },
         { idempotent: true },
       );
@@ -1780,11 +2034,18 @@ export default function App() {
     }
     if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
     if (selectedTask && p.taskIds.includes(selectedTask.id) && clientRef.current) {
-      void clientRef.current
-        .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: selectedTask.id })
+      const tid = selectedTask.id;
+      const syncKey = selectedTask.syncKey;
+      void callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        'mobile.getTaskDetail',
+        { taskId: tid },
+        { task: selectedTask, ownerHostId: p.targetHostId || selectedTask.ownerHostId },
+      )
         .then(res => {
           const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-          if (det?.id && selectedTaskIdRef.current === det.id) setSelectedTask(det);
+          if (selectedTaskIdRef.current === tid && isMatchingTaskDetail(det, { id: tid, syncKey })) {
+            setSelectedTask(alignTaskDetailToLocalId(det, tid, syncKey));
+          }
         })
         .catch(() => {});
     }
@@ -1815,10 +2076,49 @@ export default function App() {
           const res = await mailbox.quickCreateTaskOffline({
             title,
             description,
+            startAt: startAt || undefined,
             dueAt: due || undefined,
             priority,
             sourceLabel: '离线信箱',
           });
+          const baseFollowupTs = Date.now();
+          let queuedFollowups = false;
+          for (let idx = 0; idx < uploadImages.length; idx++) {
+            const img = uploadImages[idx];
+            await enqueuePendingOutbox({
+              clientRequestId: `${res.entityKey}:img:${idx}`,
+              action: 'mobile.attachImage',
+              syncKey: res.entityKey,
+              payload: {
+                taskId: res.entityKey,
+                syncKey: res.entityKey,
+                name: img.name,
+                mimeType: img.mimeType,
+                dataBase64: img.dataBase64,
+              },
+              spaceId: activeHost?.spaceId,
+              createdAt: baseFollowupTs + idx,
+            });
+            queuedFollowups = true;
+          }
+          if (dispatchAfter) {
+            await enqueuePendingOutbox({
+              clientRequestId: `${res.entityKey}:dispatch`,
+              action: 'mobile.dispatchTask',
+              syncKey: res.entityKey,
+              payload: {
+                taskId: res.entityKey,
+                syncKey: res.entityKey,
+                ...(defaultStationId ? { stationId: defaultStationId } : {}),
+              },
+              spaceId: activeHost?.spaceId,
+              createdAt: baseFollowupTs + uploadImages.length + 1,
+            });
+            queuedFollowups = true;
+          }
+          if (queuedFollowups) {
+            void refreshPendingOutboxCount();
+          }
           setOfflineMailboxMode(true);
           const nowIso = new Date().toISOString();
           const optimistic: MobileTaskSummary = {
@@ -1844,6 +2144,7 @@ export default function App() {
           setBusy(false);
         }
       }
+      const baseTs = Date.now();
       const queued = await enqueuePendingOutbox({
         action: 'mobile.createTask',
         payload: {
@@ -1852,13 +2153,47 @@ export default function App() {
           startAt: startAt || '',
           due: due || '',
           priority,
-          ...(dispatchAfter ? { dispatchAfter: true } : {}),
+          ...(dispatchAfter && uploadImages.length === 0 ? { dispatchAfter: true } : {}),
         },
         spaceId: activeHost?.spaceId,
+        createdAt: baseTs,
       });
+      const queuedSyncKey = queued.syncKey || `local:mob_${queued.clientRequestId}`;
+      for (let idx = 0; idx < uploadImages.length; idx++) {
+        const img = uploadImages[idx];
+        await enqueuePendingOutbox({
+          clientRequestId: `${queued.clientRequestId}:img:${idx}`,
+          action: 'mobile.attachImage',
+          syncKey: queuedSyncKey,
+          payload: {
+            taskId: queuedSyncKey,
+            syncKey: queuedSyncKey,
+            name: img.name,
+            mimeType: img.mimeType,
+            dataBase64: img.dataBase64,
+          },
+          spaceId: activeHost?.spaceId,
+          createdAt: baseTs + 1 + idx,
+        });
+      }
+      if (dispatchAfter && uploadImages.length > 0) {
+        await enqueuePendingOutbox({
+          clientRequestId: `${queued.clientRequestId}:dispatch`,
+          action: 'mobile.dispatchTask',
+          syncKey: queuedSyncKey,
+          payload: {
+            taskId: queuedSyncKey,
+            syncKey: queuedSyncKey,
+            ...(defaultStationId ? { stationId: defaultStationId } : {}),
+          },
+          spaceId: activeHost?.spaceId,
+          createdAt: baseTs + 1 + uploadImages.length,
+        });
+      }
       void refreshPendingOutboxCount();
       const optimistic: MobileTaskSummary = {
         id: queued.id,
+        syncKey: queuedSyncKey,
         title,
         status: 'inbox',
         source: 'local',
@@ -1941,9 +2276,10 @@ export default function App() {
     setBusy(true);
     try {
       if (image) {
-        await clientRef.current.call(
+        await callSpaceRouted(
           'mobile.attachImage',
           { taskId: tid, name: image.name, mimeType: image.mimeType, dataBase64: image.dataBase64 },
+          { task: selectedTask },
           { idempotent: true },
         );
       }
@@ -1957,15 +2293,20 @@ export default function App() {
           { idempotent: true },
         );
         const det = (res as { task?: MobileTaskDetail })?.task || ((res as MobileTaskDetail)?.id ? (res as MobileTaskDetail) : null);
-        if (det?.id === tid) returnedDet = det;
+        if (isMatchingTaskDetail(det, { id: tid, syncKey: selectedTask.syncKey })) {
+          returnedDet = alignTaskDetailToLocalId(det!, tid, selectedTask.syncKey);
+        }
       }
       if (!returnedDet && clientRef.current) {
-        const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        const res = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
           { taskId: tid },
+          { task: selectedTask },
         );
         const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-        if (det?.id === tid) returnedDet = det;
+        if (isMatchingTaskDetail(det, { id: tid, syncKey: selectedTask.syncKey })) {
+          returnedDet = alignTaskDetailToLocalId(det, tid, selectedTask.syncKey);
+        }
       }
       if (returnedDet && selectedTaskIdRef.current === tid) {
         setSelectedTask(prev => {
@@ -2002,10 +2343,12 @@ export default function App() {
   const handleTaskAction = async (action: string, payload: Record<string, unknown>) => {
     if (!clientRef.current || !selectedTask) return;
     const tid = selectedTask.id;
+    const syncKey = selectedTask.syncKey;
+    const taskSnapshot = selectedTask;
     setBusy(true);
     try {
       if (isLiveControlAction(action)) {
-        await callSpaceRouted(action, payload, { task: selectedTask }, { idempotent: true });
+        await callSpaceRouted(action, payload, { task: taskSnapshot }, { idempotent: true });
       } else {
         await clientRef.current.call(action, payload, { idempotent: true });
       }
@@ -2017,11 +2360,22 @@ export default function App() {
     }
     if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
     if (clientRef.current) {
-      void clientRef.current
-        .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: tid })
+      const detailPromise = isLiveControlAction(action)
+        ? callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+            'mobile.getTaskDetail',
+            { taskId: tid },
+            { task: taskSnapshot },
+          )
+        : clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', {
+            taskId: tid,
+            ...(syncKey ? { syncKey } : {}),
+          });
+      void detailPromise
         .then(res => {
           const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-          if (det?.id && selectedTaskIdRef.current === tid) setSelectedTask(det);
+          if (selectedTaskIdRef.current === tid && isMatchingTaskDetail(det, { id: tid, syncKey })) {
+            setSelectedTask(alignTaskDetailToLocalId(det, tid, syncKey));
+          }
         })
         .catch(() => {});
     }
@@ -2489,6 +2843,7 @@ export default function App() {
       });
       setTaskScreenText('');
       setLastScreenUpdatedAt(undefined);
+      setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
       try {
         const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
@@ -2503,17 +2858,19 @@ export default function App() {
             setLastScreenUpdatedAt(Date.now());
           }
           if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
-            void callSpaceRouted<{ screen?: string }>(
+            void callSpaceRouted<{
+              screen?: string;
+              remoteReachable?: boolean;
+              remoteError?: string;
+              remoteHostName?: string;
+            }>(
               'mobile.getTaskScreen',
               { taskId: det.id },
               { task: det },
               { timeoutMs: 8000 },
             )
               .then(sr => {
-                if (selectedTaskIdRef.current === det.id && typeof sr?.screen === 'string' && sr.screen) {
-                  setTaskScreenText(sr.screen);
-                  setLastScreenUpdatedAt(Date.now());
-                }
+                applyTaskScreenResponse(det.id, sr);
               })
               .catch(() => {});
           }
@@ -2533,12 +2890,22 @@ export default function App() {
     async (taskId: string) => {
       if (!clientRef.current || !taskId) return;
       try {
+        const curSel = selectedTaskRef.current;
+        const syncKey =
+          (curSel?.id === taskId ? curSel.syncKey : undefined) ||
+          tasksRef.current.find(t => t.id === taskId)?.syncKey;
         const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
-          { taskId },
+          { taskId, ...(syncKey ? { syncKey } : {}) },
         );
         const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-        if (det?.id) setSelectedTask(det);
+        if (det?.id) {
+          setSelectedTask(
+            isMatchingTaskDetail(det, { id: taskId, syncKey })
+              ? alignTaskDetailToLocalId(det, taskId, syncKey)
+              : det,
+          );
+        }
       } catch {}
     },
     [],
@@ -2697,6 +3064,7 @@ export default function App() {
       clearTimeout(screenFlushTimerRef.current);
       screenFlushTimerRef.current = null;
     }
+    setTaskScreenRemoteNotice(null);
     setSelectedTask(null);
   }, []);
 
@@ -2754,19 +3122,25 @@ export default function App() {
             screenText={taskScreenText}
             loadingScreen={loadingScreen}
             lastScreenUpdatedAt={lastScreenUpdatedAt}
+            remoteScreenOffline={taskScreenRemoteNotice?.remoteReachable === false}
+            remoteScreenError={taskScreenRemoteNotice?.remoteError}
             busy={busy}
             onBack={handleCloseTaskDetail}
             onLoadScreen={async () => {
               if (!clientRef.current) return;
               setLoadingScreen(true);
               try {
-                const res = await callSpaceRouted<{ screen?: string }>(
+                const res = await callSpaceRouted<{
+                  screen?: string;
+                  remoteReachable?: boolean;
+                  remoteError?: string;
+                  remoteHostName?: string;
+                }>(
                   'mobile.getTaskScreen',
                   { taskId: selectedTask.id },
                   { task: selectedTask },
                 );
-                setTaskScreenText(res?.screen || '');
-                setLastScreenUpdatedAt(Date.now());
+                applyTaskScreenResponse(selectedTask.id, res, { allowEmptyScreen: true });
               } finally {
                 setLoadingScreen(false);
               }

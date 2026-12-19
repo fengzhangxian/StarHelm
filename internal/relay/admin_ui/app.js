@@ -7,62 +7,273 @@
     return p;
   })();
 
-  const NAV_ITEMS = [
-    { id: 'overview', label: '运行总览', subtitle: '盲信箱空间、在线隧道与系统健康概览', perm: ['overview:read'], icon: 'grid' },
-    { id: 'spaces', label: '同步空间', subtitle: '零知识加密空间配额、在线成员、租约与冻结管理', perm: ['spaces:read'], badgeKey: 'spaces', icon: 'layers' },
-    { id: 'hosts', label: '在线电脑', subtitle: 'Connect 隧道在线桌面主机、路由与并发流监控', perm: ['hosts:read'], badgeKey: 'hosts', icon: 'monitor' },
-    { id: 'invites', label: '邀请与准入', subtitle: '新空间注册策略与一次性邀请码签发吊销', perm: ['invites:read'], icon: 'ticket' },
-    { id: 'push', label: '推送通道', subtitle: 'APNs / FCM / Expo / Webhook 离线推送状态与投递计数', perm: ['push:read'], icon: 'bell' },
-    { id: 'audit', label: '审计与事件', subtitle: '管理操作审计日志与运行时安全异常事件', perm: ['audit:read'], icon: 'shield' },
-    { id: 'rbac', label: '用户与权限', subtitle: '控制台账号、内置角色与自定义 RBAC 权限矩阵', perm: ['users:read', 'roles:read'], icon: 'users' },
-    { id: 'system', label: '系统状态', subtitle: 'Go 运行时内存、协程与中继安全限额参数', perm: ['system:read'], icon: 'cpu' }
+  // ==================== Navigation & Localization Maps ====================
+  const NAV_GROUPS = [
+    {
+      label: '实时监控',
+      items: [
+        { id: 'overview', label: '运行总览', subtitle: '零知识盲信箱、在线隧道与系统健康概览', perm: ['overview:read'], icon: 'grid' },
+        { id: 'spaces', label: '同步空间', subtitle: '加密空间容量配额、在线终端、活跃租约与冻结治理', perm: ['spaces:read'], badgeKey: 'spaces', icon: 'layers' },
+        { id: 'hosts', label: '在线电脑', subtitle: 'Connect 反向隧道桌面主机、可用路由与并发流监控', perm: ['hosts:read'], badgeKey: 'hosts', icon: 'monitor' }
+      ]
+    },
+    {
+      label: '准入与通知',
+      items: [
+        { id: 'invites', label: '邀请与准入', subtitle: '新空间注册准入策略与一次性邀请码签发吊销', perm: ['invites:read'], icon: 'ticket' },
+        { id: 'push', label: '推送通道', subtitle: 'APNs / FCM / Expo / Webhook 离线推送状态与投递统计', perm: ['push:read'], icon: 'bell' }
+      ]
+    },
+    {
+      label: '治理与系统',
+      items: [
+        { id: 'audit', label: '审计与事件', subtitle: '控制台管理操作审计记录与运行时安全异常事件', perm: ['audit:read'], icon: 'shield' },
+        { id: 'rbac', label: '用户与权限', subtitle: '控制台管理员账号、内置角色与细粒度 RBAC 权限矩阵', perm: ['users:read', 'roles:read'], icon: 'users' },
+        { id: 'system', label: '系统状态', subtitle: 'Go 运行时资源、服务运行模式与安全限流配额参数', perm: ['system:read'], icon: 'cpu' }
+      ]
+    }
   ];
 
-  const ICONS = {
-    grid: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>',
-    layers: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
-    monitor: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
-    ticket: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2"/><path d="M13 17v2"/><path d="M13 11v2"/></svg>',
-    bell: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
-    shield: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
-    users: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
-    cpu: '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>'
+  const ALL_NAV_ITEMS = NAV_GROUPS.reduce((acc, g) => acc.concat(g.items), []);
+
+  const ROLE_LABELS = {
+    super_admin: '超级管理员',
+    operator: '运维管理员',
+    viewer: '只读审计员'
   };
 
+  const REG_MODE_LABELS = {
+    invite_only: '仅邀请码',
+    open: '开放注册',
+    closed: '关闭注册'
+  };
+
+  const LISTENER_LABELS = {
+    mounted_on_main: '同端口挂载 (/admin)',
+    dedicated_listener: '独立管理端口',
+    dedicated_admin_addr: '独立管理端口'
+  };
+
+  const MEMBER_ROLE_LABELS = {
+    desktop_admin: '桌面主控',
+    mobile_client: '移动终端'
+  };
+
+  const ROUTE_KIND_LABELS = {
+    lan: '局域网直连',
+    tailscale: 'Tailscale',
+    relay: '中继转发'
+  };
+
+  const ACTION_LABELS = {
+    'auth.login': { label: '管理员登录', cat: 'auth', catLabel: '认证安全', tone: 'badge-accent' },
+    'auth.logout': { label: '退出登录', cat: 'auth', catLabel: '认证安全', tone: 'badge-neutral' },
+    'auth.change_password': { label: '修改个人密码', cat: 'auth', catLabel: '认证安全', tone: 'badge-info' },
+    'rbac.denied': { label: '权限校验拦截', cat: 'auth', catLabel: '认证安全', tone: 'badge-danger' },
+    'space.update': { label: '更新空间配置', cat: 'spaces', catLabel: '同步空间', tone: 'badge-info' },
+    'space.freeze': { label: '冻结空间', cat: 'spaces', catLabel: '同步空间', tone: 'badge-warn' },
+    'space.unfreeze': { label: '解冻空间', cat: 'spaces', catLabel: '同步空间', tone: 'badge-ok' },
+    'space.delete': { label: '删除空间', cat: 'spaces', catLabel: '同步空间', tone: 'badge-danger' },
+    'space.sweep_leases': { label: '清理过期租约', cat: 'spaces', catLabel: '同步空间', tone: 'badge-neutral' },
+    'host.disconnect': { label: '断开主机隧道', cat: 'hosts', catLabel: '在线电脑', tone: 'badge-warn' },
+    'invite.create': { label: '签发邀请码', cat: 'invites', catLabel: '邀请准入', tone: 'badge-ok' },
+    'invite.revoke': { label: '吊销邀请码', cat: 'invites', catLabel: '邀请准入', tone: 'badge-danger' },
+    'config.registration_mode': { label: '变更准入策略', cat: 'system', catLabel: '系统配置', tone: 'badge-warn' },
+    'config.update': { label: '变更准入策略', cat: 'system', catLabel: '系统配置', tone: 'badge-warn' },
+    'user.create': { label: '新建用户', cat: 'rbac', catLabel: '用户权限', tone: 'badge-ok' },
+    'user.update': { label: '编辑用户', cat: 'rbac', catLabel: '用户权限', tone: 'badge-info' },
+    'user.delete': { label: '删除用户', cat: 'rbac', catLabel: '用户权限', tone: 'badge-danger' },
+    'user.reset_password': { label: '重置用户密码', cat: 'rbac', catLabel: '用户权限', tone: 'badge-warn' },
+    'role.create': { label: '新建角色', cat: 'rbac', catLabel: '用户权限', tone: 'badge-ok' },
+    'role.update': { label: '编辑角色', cat: 'rbac', catLabel: '用户权限', tone: 'badge-info' },
+    'role.delete': { label: '删除角色', cat: 'rbac', catLabel: '用户权限', tone: 'badge-danger' }
+  };
+
+  const AUDIT_CATEGORIES = [
+    { id: '', label: '全部模块' },
+    { id: 'auth', label: '认证安全' },
+    { id: 'spaces', label: '同步空间' },
+    { id: 'hosts', label: '在线电脑' },
+    { id: 'invites', label: '邀请准入' },
+    { id: 'rbac', label: '用户权限' },
+    { id: 'system', label: '系统配置' }
+  ];
+
+  const EVENT_CAT_LABELS = {
+    auth: '认证安全',
+    rate_limit: '频控限流',
+    sync: '盲信箱同步',
+    tunnel: 'Connect 隧道',
+    push: '离线推送',
+    system: '系统运行'
+  };
+
+  const PERM_LABELS = {
+    'overview:read': '查看运行总览',
+    'spaces:read': '查看同步空间',
+    'spaces:write': '编辑空间与租约',
+    'spaces:delete': '永久删除空间',
+    'hosts:read': '查看在线电脑',
+    'hosts:disconnect': '强制断开主机',
+    'invites:read': '查看邀请与策略',
+    'invites:write': '签发/吊销邀请码',
+    'push:read': '查看推送通道',
+    'audit:read': '查看审计与事件',
+    'users:read': '查看用户列表',
+    'users:write': '管理用户账号',
+    'roles:read': '查看角色权限',
+    'roles:write': '管理自定义角色',
+    'system:read': '查看系统状态',
+    'system:write': '修改系统配置'
+  };
+
+  const PERM_GROUPS = [
+    { name: '总览与监控', keys: ['overview:read'] },
+    { name: '同步空间', keys: ['spaces:read', 'spaces:write', 'spaces:delete'] },
+    { name: '在线电脑', keys: ['hosts:read', 'hosts:disconnect'] },
+    { name: '邀请与准入', keys: ['invites:read', 'invites:write'] },
+    { name: '推送与审计', keys: ['push:read', 'audit:read'] },
+    { name: '用户与权限', keys: ['users:read', 'users:write', 'roles:read', 'roles:write'] },
+    { name: '系统配置', keys: ['system:read', 'system:write'] }
+  ];
+
+  const PUSH_CHANNEL_META = {
+    apns: {
+      title: 'Apple APNs',
+      subtitle: 'iOS / iPadOS 原生离线推送通道',
+      icon: 'apple',
+      envVars: [
+        { key: 'APNS_KEY_PATH', desc: 'Apple .p8 私钥文件路径' },
+        { key: 'APNS_KEY_ID', desc: 'Apple 开发者 Key ID' },
+        { key: 'APNS_TEAM_ID', desc: 'Apple Team ID' },
+        { key: 'APNS_BUNDLE_ID', desc: 'iOS 应用 Bundle ID' },
+        { key: 'APNS_SANDBOX', desc: '可选，true 启用沙盒环境' }
+      ]
+    },
+    fcm: {
+      title: 'Google FCM v1',
+      subtitle: 'Android Firebase HTTP v1 推送通道',
+      icon: 'android',
+      envVars: [
+        { key: 'FCM_SERVICE_ACCOUNT_PATH', desc: 'Firebase 服务账号 JSON 文件路径' },
+        { key: 'FCM_SERVICE_ACCOUNT_JSON', desc: '或直接注入服务账号 JSON 内容' },
+        { key: 'FCM_SERVER_URL', desc: '可选，自定义 FCM v1 投递地址' },
+        { key: 'FCM_BEARER', desc: '可选，静态 Bearer Token 鉴权' }
+      ]
+    },
+    expo: {
+      title: 'Expo Push',
+      subtitle: '跨端 Expo Push 托管转发服务',
+      icon: 'send',
+      envVars: []
+    },
+    webhook: {
+      title: 'Webhook 通知',
+      subtitle: '支持 Bark / 钉钉 / ntfy 等自定义回调',
+      icon: 'webhook',
+      envVars: []
+    }
+  };
+
+  const PUSH_DETAIL_LABELS = {
+    bundleId: 'Bundle ID',
+    teamId: 'Team ID',
+    keyId: 'Key ID',
+    env: '运行环境',
+    authMode: '鉴权方式',
+    projectId: 'Firebase 项目',
+    endpoint: '投递端点',
+    mode: '投递模式'
+  };
+
+  const PUSH_DETAIL_VAL_LABELS = {
+    sandbox: '沙盒环境 (Sandbox)',
+    production: '生产环境 (Production)',
+    service_account: '服务账号 JSON',
+    static_bearer: '静态令牌 (Bearer)'
+  };
+
+  // ==================== Crisp Inline SVG Icons (all with explicit width/height) ====================
+  const ICONS = {
+    grid: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>',
+    layers: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+    monitor: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+    ticket: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2"/><path d="M13 17v2"/><path d="M13 11v2"/></svg>',
+    bell: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
+    shield: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+    users: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    cpu: '<svg width="17" height="17" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>',
+    sun: '<svg width="14" height="14" class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
+    moon: '<svg width="14" height="14" class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+    eye: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    eyeOff: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+    copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    search: '<svg width="15" height="15" class="search-box-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+    close: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    check: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    database: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>',
+    activity: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+    clock: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
+    wifi: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>',
+    download: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    apple: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.94c1.5 0 2.75 1.06 4 1.06 3 0 6-8 6-12.22A4.91 4.91 0 0 0 17 5c-2.22 0-4 1.44-5 2-1-.56-2.78-2-5-2a4.9 4.9 0 0 0-5 4.78C2 14 5 22 8 22c1.25 0 2.5-1.06 4-1.06Z"/><path d="M10 2c1 .5 2 2 2 5"/></svg>',
+    android: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="9" rx="2"/><path d="M8 10V8a4 4 0 0 1 8 0v2"/><line x1="8" y1="4" x2="9.5" y2="6.5"/><line x1="16" y1="4" x2="14.5" y2="6.5"/></svg>',
+    send: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>',
+    webhook: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/></svg>',
+    memory: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 12h4"/><path d="M14 12h4"/><path d="M6 18v2"/><path d="M10 18v2"/><path d="M14 18v2"/><path d="M18 18v2"/></svg>'
+  };
+
+  // ==================== Application State ====================
   const state = {
     user: null,
     activeSection: 'overview',
     counts: { spaces: null, hosts: null },
     autoRefreshTimer: null,
     modalLocked: false,
+    lastLatencyMs: null,
+    lastUpdatedAt: null,
 
-    // Cached view states
     overview: null,
     spaces: [],
     spaceQuery: '',
     spaceFilter: 'all',
+    spaceSort: 'active',
+
     hosts: [],
+    hostQuery: '',
+    hostRouteFilter: 'all',
+
     registrationMode: 'invite_only',
     syncEnabled: true,
     invites: [],
     inviteFilter: 'all',
+    inviteQuery: '',
+    inviteQuotaPreset: '0',
+    lastCreatedInvite: null,
+
     pushStatus: null,
+
     auditSubTab: 'audit',
     auditEntries: [],
     auditTotal: 0,
     auditQuery: '',
+    auditCategoryFilter: '',
     auditResultFilter: '',
     runtimeEvents: [],
     eventSeverityFilter: '',
     eventQuery: '',
+
     rbacSubTab: 'users',
     users: [],
+    userQuery: '',
+    userFilter: 'all',
     roles: [],
     permissionDefs: [],
+
     systemInfo: null
   };
 
-  // DOM helpers
+  // ==================== Utility Helpers ====================
   const $ = (id) => document.getElementById(id);
 
   function esc(v) {
@@ -75,12 +286,53 @@
   }
 
   function hasPerm(perm) {
-    if (!state.user || !Array.isArray(state.user.permissions)) return false;
-    return state.user.permissions.includes(perm);
+    return Boolean(state.user && Array.isArray(state.user.permissions) && state.user.permissions.includes(perm));
   }
 
   function hasAnyPerm(perms) {
     return Array.isArray(perms) && perms.some(hasPerm);
+  }
+
+  function roleLabel(roleId, fallbackName) {
+    if (fallbackName && fallbackName !== roleId) return fallbackName;
+    return ROLE_LABELS[roleId] || fallbackName || roleId || '—';
+  }
+
+  function regModeMeta(mode) {
+    if (mode === 'invite_only') return { label: REG_MODE_LABELS.invite_only, cls: 'badge-accent' };
+    if (mode === 'open') return { label: REG_MODE_LABELS.open, cls: 'badge-ok' };
+    if (mode === 'closed') return { label: REG_MODE_LABELS.closed, cls: 'badge-danger' };
+    return { label: String(mode || '未知'), cls: 'badge-neutral' };
+  }
+
+  function listenerLabel(mode) {
+    return LISTENER_LABELS[mode] || mode || '—';
+  }
+
+  function actionMeta(action) {
+    if (ACTION_LABELS[action]) return ACTION_LABELS[action];
+    const prefix = String(action || '').split('.')[0];
+    const catMap = { auth: '认证安全', space: '同步空间', host: '在线电脑', invite: '邀请准入', user: '用户权限', role: '用户权限', config: '系统配置' };
+    return {
+      label: action || '未知操作',
+      cat: prefix === 'space' ? 'spaces' : prefix === 'host' ? 'hosts' : prefix === 'invite' ? 'invites' : (prefix === 'user' || prefix === 'role') ? 'rbac' : prefix === 'config' ? 'system' : 'auth',
+      catLabel: catMap[prefix] || '系统操作',
+      tone: 'badge-neutral'
+    };
+  }
+
+  function permLabel(key) {
+    if (PERM_LABELS[key]) return PERM_LABELS[key];
+    const found = (state.permissionDefs || []).find((d) => d.key === key);
+    return found ? found.label : key;
+  }
+
+  function relayBaseURL() {
+    if (state.systemInfo && state.systemInfo.publicBaseURL) {
+      return state.systemInfo.publicBaseURL.replace(/\/+$/, '');
+    }
+    const basePrefix = ADMIN_BASE.replace(/\/admin$/, '');
+    return window.location.origin + basePrefix;
   }
 
   function fmtBytes(n) {
@@ -101,22 +353,49 @@
     if (d > 0) parts.push(d + '天');
     if (h > 0 || d > 0) parts.push(h + '时');
     if (m > 0 || h > 0 || d > 0) parts.push(m + '分');
-    parts.push(s + '秒');
+    if (parts.length < 3) parts.push(s + '秒');
     return parts.slice(0, 3).join(' ');
   }
 
-  function fmtTime(iso) {
+  function fmtTime(iso, withSeconds = true) {
     if (!iso) return '—';
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
     const pad = (x) => String(x).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    const base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return withSeconds ? `${base}:${pad(d.getSeconds())}` : base;
+  }
+
+  function fmtClock(dateObj) {
+    const d = dateObj || new Date();
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
   function shortID(id, head = 8, tail = 4) {
     const s = String(id || '');
     if (s.length <= head + tail + 3) return s;
     return s.slice(0, head) + '…' + s.slice(-tail);
+  }
+
+  function renderCopyBtn(text, title = '复制') {
+    return `<button type="button" class="copy-inline-btn" data-copy="${esc(text)}" data-stop="1" title="${esc(title)}" aria-label="${esc(title)}">${ICONS.copy}</button>`;
+  }
+
+  function renderSearchBox(id, placeholder, value) {
+    const hasVal = Boolean(value && String(value).length > 0);
+    return `<div class="search-box">
+      ${ICONS.search}
+      <input id="${esc(id)}" type="search" class="input input-sm" placeholder="${esc(placeholder)}" value="${esc(value || '')}" autocomplete="off" />
+      <button type="button" class="search-clear-btn${hasVal ? '' : ' hidden'}" data-clear-input="${esc(id)}" title="清空搜索" aria-label="清空搜索">${ICONS.close}</button>
+    </div>`;
+  }
+
+  function renderChip(kind, value, label, activeValue, count) {
+    const cntHTML = count !== undefined && count !== null ? `<span class="chip-count">${esc(count)}</span>` : '';
+    return `<button type="button" class="chip ${activeValue === value ? 'active' : ''}" data-chip-kind="${esc(kind)}" data-chip-val="${esc(value)}">
+      <span>${esc(label)}</span>${cntHTML}
+    </button>`;
   }
 
   function toast(msg, kind = 'info') {
@@ -153,7 +432,47 @@
     }
   }
 
-  // API Client (cookie-based session auth, subpath safe)
+  function downloadJSON(filename, payload) {
+    try {
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`已导出 ${filename}`, 'ok');
+    } catch (_) {
+      toast('导出失败', 'danger');
+    }
+  }
+
+  // ==================== API Client ====================
+  function updateLatencyUI(ms) {
+    state.lastLatencyMs = ms;
+    const pill = $('apiLatencyPill');
+    if (pill) {
+      pill.textContent = ms + 'ms';
+      pill.classList.remove('hidden');
+    }
+  }
+
+  function updateLastUpdatedUI() {
+    state.lastUpdatedAt = new Date();
+    const el = $('lastUpdatedBadge');
+    if (el) {
+      el.textContent = '更新于 ' + fmtClock(state.lastUpdatedAt);
+      el.classList.remove('hidden');
+    }
+  }
+
+  function setRefreshLoading(loading) {
+    const btn = $('refreshBtn');
+    if (btn) btn.classList.toggle('is-loading', Boolean(loading));
+  }
+
   async function api(path, options = {}) {
     const opts = {
       method: options.method || 'GET',
@@ -164,7 +483,11 @@
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(options.body);
     }
+    const t0 = performance.now();
     const resp = await fetch(ADMIN_BASE + '/api/' + path, opts);
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    updateLatencyUI(ms);
+
     let data = null;
     const ct = resp.headers.get('Content-Type') || '';
     if (ct.includes('application/json')) {
@@ -195,11 +518,15 @@
     showLogin('会话已失效或已被管理员吊销，请重新登录。');
   }
 
-  // Theme management
-  function updateThemeButton() {
+  // ==================== Theme Management ====================
+  function updateThemeButtons() {
     const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-    const btn = $('themeToggleBtn');
-    if (btn) btn.textContent = cur === 'dark' ? '浅色' : '深色';
+    const isDark = cur === 'dark';
+    const html = (isDark ? ICONS.sun : ICONS.moon) + `<span>${isDark ? '浅色' : '深色'}</span>`;
+    ['themeToggleBtn', 'loginThemeToggleBtn'].forEach((id) => {
+      const btn = $(id);
+      if (btn) btn.innerHTML = html;
+    });
   }
 
   function toggleTheme() {
@@ -207,10 +534,10 @@
     const next = cur === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
     try { localStorage.setItem('starhelm_admin_theme', next); } catch (_) {}
-    updateThemeButton();
+    updateThemeButtons();
   }
 
-  // Modal & Drawer helpers
+  // ==================== Modal & Drawer Helpers ====================
   function openModal({ title, bodyHTML, footerHTML, large = false, locked = false, onOpen }) {
     state.modalLocked = Boolean(locked);
     const dlg = $('modalDialog');
@@ -231,9 +558,9 @@
     $('modalFooter').innerHTML = '';
   }
 
-  function openDrawer(title, subtitle, bodyHTML) {
+  function openDrawer(title, subtitleHTML, bodyHTML) {
     $('drawerTitle').textContent = title || '';
-    $('drawerSubtitle').textContent = subtitle || '';
+    $('drawerSubtitle').innerHTML = subtitleHTML || '';
     $('drawerBody').innerHTML = bodyHTML || '';
     $('drawerOverlay').classList.remove('hidden');
   }
@@ -243,7 +570,7 @@
     $('drawerBody').innerHTML = '';
   }
 
-  // Screen switching
+  // ==================== Screen & Shell Chrome ====================
   function showLogin(errMsg = '') {
     $('bootScreen').classList.add('hidden');
     $('appShell').classList.add('hidden');
@@ -275,37 +602,47 @@
   function renderUserChrome() {
     if (!state.user) return;
     const disp = state.user.displayName || state.user.username || 'admin';
+    const rLabel = roleLabel(state.user.roleId, state.user.roleName);
     $('userAvatar').textContent = disp.slice(0, 1).toUpperCase();
     $('userDisplayName').textContent = disp;
-    $('userRoleBadge').textContent = state.user.roleName || state.user.roleId || '';
+    $('userRoleBadge').textContent = rLabel;
     $('dropdownUserLine').textContent = `${disp} (@${state.user.username})`;
-    $('dropdownRoleLine').textContent = `${state.user.roleName || ''} · ${state.user.roleId || ''}`;
+    $('dropdownRoleLine').textContent = rLabel;
   }
 
   function getVisibleNavItems() {
-    return NAV_ITEMS.filter((it) => hasAnyPerm(it.perm));
+    return ALL_NAV_ITEMS.filter((it) => hasAnyPerm(it.perm));
   }
 
   function renderSidebar() {
     const nav = $('sidebarNav');
-    const items = getVisibleNavItems();
-    if (items.length > 0 && !items.some((i) => i.id === state.activeSection)) {
-      state.activeSection = items[0].id;
+    const visible = getVisibleNavItems();
+    if (visible.length > 0 && !visible.some((i) => i.id === state.activeSection)) {
+      state.activeSection = visible[0].id;
     }
-    nav.innerHTML = items.map((it) => {
-      const active = it.id === state.activeSection ? ' active' : '';
-      let badgeHTML = '';
-      if (it.badgeKey && state.counts[it.badgeKey] !== null) {
-        badgeHTML = `<span class="nav-badge">${esc(state.counts[it.badgeKey])}</span>`;
-      }
-      return `<button type="button" class="nav-item${active}" data-nav="${esc(it.id)}" title="${esc(it.label)}">
-        ${ICONS[it.icon] || ''}
-        <span class="nav-label">${esc(it.label)}</span>
-        ${badgeHTML}
-      </button>`;
+
+    nav.innerHTML = NAV_GROUPS.map((grp) => {
+      const grpItems = grp.items.filter((it) => hasAnyPerm(it.perm));
+      if (!grpItems.length) return '';
+      const btns = grpItems.map((it) => {
+        const active = it.id === state.activeSection ? ' active' : '';
+        let badgeHTML = '';
+        if (it.badgeKey && state.counts[it.badgeKey] !== null && state.counts[it.badgeKey] !== undefined) {
+          badgeHTML = `<span class="nav-badge">${esc(state.counts[it.badgeKey])}</span>`;
+        }
+        return `<button type="button" class="nav-item${active}" data-nav="${esc(it.id)}" title="${esc(it.label)}">
+          ${ICONS[it.icon] || ''}
+          <span class="nav-label">${esc(it.label)}</span>
+          ${badgeHTML}
+        </button>`;
+      }).join('');
+      return `<div class="nav-group">
+        <div class="nav-group-label">${esc(grp.label)}</div>
+        ${btns}
+      </div>`;
     }).join('');
 
-    const cur = items.find((i) => i.id === state.activeSection);
+    const cur = visible.find((i) => i.id === state.activeSection);
     if (cur) {
       $('sectionTitle').textContent = cur.label;
       $('sectionSubtitle').textContent = cur.subtitle;
@@ -317,7 +654,12 @@
     $('sidebarBackdrop').classList.add('hidden');
   }
 
-  function switchSection(sectionId) {
+  function switchSection(sectionId, opts = {}) {
+    const visible = getVisibleNavItems();
+    if (!visible.some((i) => i.id === sectionId)) return;
+    if (sectionId === 'audit' && opts.subTab) {
+      state.auditSubTab = opts.subTab;
+    }
     state.activeSection = sectionId;
     closeMobileSidebar();
     renderSidebar();
@@ -354,42 +696,60 @@
     } catch (_) {}
   }
 
+  function renderSkeleton(section) {
+    if (section === 'overview') {
+      return `
+        <div class="kpi-grid-3">
+          <div class="skeleton skeleton-kpi"></div><div class="skeleton skeleton-kpi"></div><div class="skeleton skeleton-kpi"></div>
+          <div class="skeleton skeleton-kpi"></div><div class="skeleton skeleton-kpi"></div><div class="skeleton skeleton-kpi"></div>
+        </div>
+        <div class="grid-2">
+          <div class="skeleton" style="height:150px"></div><div class="skeleton" style="height:150px"></div>
+        </div>
+        <div class="skeleton skeleton-card"></div>
+      `;
+    }
+    if (section === 'system') {
+      return `
+        <div class="kpi-grid-4">
+          <div class="skeleton skeleton-kpi"></div><div class="skeleton skeleton-kpi"></div><div class="skeleton skeleton-kpi"></div><div class="skeleton skeleton-kpi"></div>
+        </div>
+        <div class="grid-2"><div class="skeleton skeleton-card"></div><div class="skeleton skeleton-card"></div></div>
+      `;
+    }
+    return `
+      <div class="summary-strip">
+        <div class="skeleton" style="height:72px"></div><div class="skeleton" style="height:72px"></div>
+        <div class="skeleton" style="height:72px"></div><div class="skeleton" style="height:72px"></div>
+      </div>
+      <div class="skeleton skeleton-card" style="height:320px"></div>
+    `;
+  }
+
   async function loadActiveSection(opts = {}) {
     if (!state.user || state.user.mustChangePassword) return;
     const container = $('viewContainer');
+    setRefreshLoading(true);
     if (!opts.silent) {
-      container.innerHTML = '<div class="card"><div class="empty-state">加载中...</div></div>';
+      container.innerHTML = renderSkeleton(state.activeSection);
     }
     try {
       switch (state.activeSection) {
-        case 'overview':
-          await loadOverview();
-          break;
-        case 'spaces':
-          await loadSpaces();
-          break;
-        case 'hosts':
-          await loadHosts();
-          break;
-        case 'invites':
-          await loadInvites();
-          break;
-        case 'push':
-          await loadPush();
-          break;
-        case 'audit':
-          await loadAuditSection();
-          break;
-        case 'rbac':
-          await loadRBACSection();
-          break;
-        case 'system':
-          await loadSystem();
-          break;
+        case 'overview': await loadOverview(); break;
+        case 'spaces': await loadSpaces(); break;
+        case 'hosts': await loadHosts(); break;
+        case 'invites': await loadInvites(); break;
+        case 'push': await loadPush(); break;
+        case 'audit': await loadAuditSection(); break;
+        case 'rbac': await loadRBACSection(); break;
+        case 'system': await loadSystem(); break;
       }
+      updateLastUpdatedUI();
     } catch (err) {
       if (err && err.status === 401) return;
-      container.innerHTML = `<div class="alert alert-danger">加载失败：${esc(err.message || err)}</div>`;
+      container.innerHTML = `<div class="alert alert-danger">加载视图数据失败：${esc(err.message || err)}</div>`;
+    } finally {
+      setRefreshLoading(false);
     }
   }
 
@@ -405,112 +765,200 @@
     renderOverview();
   }
 
-  function modeLabel(mode) {
-    if (mode === 'invite_only') return { text: '仅邀请码 (invite_only)', cls: 'badge-accent' };
-    if (mode === 'open') return { text: '开放注册 (open)', cls: 'badge-ok' };
-    if (mode === 'closed') return { text: '关闭注册 (closed)', cls: 'badge-danger' };
-    return { text: String(mode || 'unknown'), cls: 'badge-neutral' };
-  }
-
   function renderOverview() {
     const ov = state.overview;
     if (!ov) return;
     const pct = ov.totalQuotaBytes > 0 ? Math.min(100, Math.round((ov.totalUsedBytes / ov.totalQuotaBytes) * 100)) : 0;
     const barCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'ok';
-    const ml = modeLabel(ov.registrationMode);
+    const ml = regModeMeta(ov.registrationMode);
     const push = ov.pushSummary || { channels: [], totalSent: 0, totalFailed: 0 };
+    const onlineWS = (ov.onlineDesktop || 0) + (ov.onlineMobile || 0);
+    const hostsOnline = ov.connectHostsOnline || 0;
+    const startedAtMs = ov.serverTimeMs && ov.uptimeSec != null ? (ov.serverTimeMs - ov.uptimeSec * 1000) : null;
+    const rURL = relayBaseURL();
 
     const pushPills = (push.channels || []).map((ch) => {
+      const meta = PUSH_CHANNEL_META[ch.channel] || { title: ch.label || ch.channel };
       const dot = ch.configured ? 'dot-ok' : 'dot-muted';
       return `<span class="badge ${ch.configured ? 'badge-ok' : 'badge-neutral'}">
         <span class="status-dot ${dot}"></span>
-        ${esc(ch.channel.toUpperCase())} ${ch.configured ? '就绪' : '未配置'}
+        ${esc(meta.title)} · ${ch.configured ? '就绪' : '未配置'}
       </span>`;
     }).join('');
 
+    const rlCount = ov.rateLimits24h || 0;
+    const errCount = ov.errors24h || 0;
+
     let recentAuditHTML = '';
     if (hasPerm('audit:read')) {
-      const rows = (ov.recentAudit || []).map((a) => `<tr>
-        <td class="mono muted">${esc(fmtTime(a.timestamp))}</td>
-        <td><strong>${esc(a.actor || '—')}</strong> <span class="muted mono">${esc(a.actorRole || '')}</span></td>
-        <td class="mono">${esc(a.action)}</td>
-        <td class="mono muted">${esc(shortID(a.target || '—', 14, 6))}</td>
-        <td>${renderResultBadge(a.result)}</td>
-      </tr>`).join('');
+      const entries = ov.recentAudit || [];
+      const rows = entries.map((a, idx) => {
+        const am = actionMeta(a.action);
+        return `<tr class="clickable" data-inspect-overview-audit="${idx}">
+          <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(a.timestamp))}</td>
+          <td>
+            <span style="font-weight:600">${esc(a.actor || '—')}</span>
+            ${a.actorRole ? `<span class="badge badge-neutral" style="margin-left:6px">${esc(roleLabel(a.actorRole))}</span>` : ''}
+          </td>
+          <td><span class="badge ${am.tone}">${esc(am.label)}</span></td>
+          <td class="mono secondary" style="font-size:12px">${esc(shortID(a.target || '—', 14, 6))}</td>
+          <td>${renderResultBadge(a.result)}</td>
+          <td style="text-align:right">
+            <button type="button" class="btn btn-ghost btn-xs" data-inspect-overview-audit="${idx}">详情</button>
+          </td>
+        </tr>`;
+      }).join('');
+
       recentAuditHTML = `<div class="card">
         <div class="card-header">
           <div>
             <h3 class="card-title">最近管理操作审计</h3>
-            <p class="card-subtitle">累计审计记录 ${esc(ov.auditCount || 0)} 条</p>
+            <p class="card-subtitle">累计审计记录 ${esc(ov.auditCount || 0)} 条 · 点击任意记录查看详细上下文</p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" data-goto="audit">查看全部</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-goto="audit">查看全部 →</button>
         </div>
         ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>结果</th></tr></thead>
+          <thead><tr><th>操作时间</th><th>操作人</th><th>管理动作</th><th>目标对象</th><th>结果</th><th style="text-align:right">详情</th></tr></thead>
           <tbody>${rows}</tbody>
-        </table></div>` : '<div class="empty-state">暂无审计操作记录</div>'}
+        </table></div>` : `<div class="empty-state" style="padding:28px 16px">
+          <div class="empty-desc">暂无管理操作审计记录</div>
+        </div>`}
       </div>`;
     }
 
+    const canSpaces = hasPerm('spaces:read');
+    const canHosts = hasPerm('hosts:read');
+    const canAudit = hasPerm('audit:read');
+    const canSystem = hasPerm('system:read');
+
     $('viewContainer').innerHTML = `
       <div class="kpi-grid-3">
-        <div class="kpi-card">
-          <div class="kpi-label">同步空间总数</div>
-          <div class="kpi-value">${esc(ov.totalSpaces)}</div>
-          <div class="kpi-sub">${ov.syncEnabled ? '盲信箱持久化已启用' : '纯内存无状态模式'}</div>
+        <div class="kpi-card${canSpaces ? ' is-clickable' : ''}" ${canSpaces ? 'data-goto="spaces"' : ''}>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile">${ICONS.layers}</span>
+              <span class="kpi-label">同步空间总数</span>
+            </div>
+            ${canSpaces ? '<span class="kpi-arrow">→</span>' : ''}
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${esc(ov.totalSpaces || 0)}</span>
+            <span class="kpi-unit">个空间</span>
+          </div>
+          <div class="kpi-sub">
+            <span class="status-dot ${ov.syncEnabled ? 'dot-ok' : 'dot-muted'}"></span>
+            <span>${ov.syncEnabled ? '盲信箱持久化已启用' : '纯内存无状态模式'}</span>
+          </div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">在线同步终端 (WS)</div>
-          <div class="kpi-value">${esc((ov.onlineDesktop || 0) + (ov.onlineMobile || 0))}</div>
-          <div class="kpi-sub">桌面 ${esc(ov.onlineDesktop || 0)} · 移动 ${esc(ov.onlineMobile || 0)}</div>
+
+        <div class="kpi-card${canSpaces ? ' is-clickable' : ''}" ${canSpaces ? 'data-goto="spaces"' : ''}>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile tone-ok">${ICONS.wifi}</span>
+              <span class="kpi-label">在线同步终端 (WS)</span>
+            </div>
+            ${canSpaces ? '<span class="kpi-arrow">→</span>' : ''}
+          </div>
+          <div class="kpi-value-row">
+            ${onlineWS > 0 ? '<span class="status-dot dot-ok dot-pulse" style="align-self:center"></span>' : ''}
+            <span class="kpi-value">${esc(onlineWS)}</span>
+            <span class="kpi-unit">台在线</span>
+          </div>
+          <div class="kpi-sub">桌面 ${esc(ov.onlineDesktop || 0)} 台 · 移动 ${esc(ov.onlineMobile || 0)} 台</div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">在线 Connect 电脑</div>
-          <div class="kpi-value">${esc(ov.connectHostsOnline || 0)}</div>
-          <div class="kpi-sub">活跃反向隧道会话</div>
+
+        <div class="kpi-card${canHosts ? ' is-clickable' : ''}" ${canHosts ? 'data-goto="hosts"' : ''}>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile tone-info">${ICONS.monitor}</span>
+              <span class="kpi-label">在线 Connect 电脑</span>
+            </div>
+            ${canHosts ? '<span class="kpi-arrow">→</span>' : ''}
+          </div>
+          <div class="kpi-value-row">
+            ${hostsOnline > 0 ? '<span class="status-dot dot-ok dot-pulse" style="align-self:center"></span>' : ''}
+            <span class="kpi-value">${esc(hostsOnline)}</span>
+            <span class="kpi-unit">台主机</span>
+          </div>
+          <div class="kpi-sub">活跃反向隧道多路复用会话</div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">空间存储占用</div>
-          <div class="kpi-value">${esc(fmtBytes(ov.totalUsedBytes))}</div>
+
+        <div class="kpi-card${canSpaces ? ' is-clickable' : ''}" ${canSpaces ? 'data-goto="spaces"' : ''}>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile ${barCls === 'danger' ? 'tone-danger' : barCls === 'warn' ? 'tone-warn' : ''}">${ICONS.database}</span>
+              <span class="kpi-label">空间存储占用</span>
+            </div>
+            <span class="badge ${barCls === 'danger' ? 'badge-danger' : barCls === 'warn' ? 'badge-warn' : 'badge-neutral'} mono">${pct}%</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${esc(fmtBytes(ov.totalUsedBytes))}</span>
+          </div>
           <div class="progress"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
-          <div class="kpi-sub">总配额 ${esc(fmtBytes(ov.totalQuotaBytes))} (${pct}%)</div>
+          <div class="kpi-sub">总配额 ${esc(fmtBytes(ov.totalQuotaBytes))}</div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">24h 请求 / 限流 / 异常</div>
-          <div class="kpi-value">${esc(ov.requests24h || 0)}</div>
-          <div class="kpi-sub">限流 <span class="mono">${esc(ov.rateLimits24h || 0)}</span> · 异常 <span class="mono">${esc(ov.errors24h || 0)}</span></div>
+
+        <div class="kpi-card${canAudit ? ' is-clickable' : ''}" ${canAudit ? 'data-goto="audit"' : ''}>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile ${errCount > 0 ? 'tone-danger' : rlCount > 0 ? 'tone-warn' : 'tone-ok'}">${ICONS.activity}</span>
+              <span class="kpi-label">24h 请求与健康</span>
+            </div>
+            ${canAudit ? '<span class="kpi-arrow">→</span>' : ''}
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${esc(ov.requests24h || 0)}</span>
+            <span class="kpi-unit">次请求</span>
+          </div>
+          <div class="kpi-sub">
+            <button type="button" class="badge badge-btn ${rlCount > 0 ? 'badge-warn' : 'badge-neutral'}" data-goto-events="1" data-stop="1" title="查看运行时限流与安全事件">限流 ${esc(rlCount)}</button>
+            <button type="button" class="badge badge-btn ${errCount > 0 ? 'badge-danger' : 'badge-neutral'}" data-goto-events="1" data-stop="1" title="查看运行时异常事件">异常 ${esc(errCount)}</button>
+          </div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">服务运行时长</div>
-          <div class="kpi-value" style="font-size:19px">${esc(fmtDuration(ov.uptimeSec))}</div>
-          <div class="kpi-sub mono">${esc(fmtTime(ov.serverTimeMs))}</div>
+
+        <div class="kpi-card${canSystem ? ' is-clickable' : ''}" ${canSystem ? 'data-goto="system"' : ''}>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile tone-neutral">${ICONS.clock}</span>
+              <span class="kpi-label">服务运行时长</span>
+            </div>
+            ${canSystem ? '<span class="kpi-arrow">→</span>' : ''}
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value kpi-value-md">${esc(fmtDuration(ov.uptimeSec))}</span>
+          </div>
+          <div class="kpi-sub mono">${startedAtMs ? '启动于 ' + esc(fmtTime(startedAtMs, false)) : '运行时长实时统计'}</div>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="card">
-          <div class="card-header">
+          <div class="card-header" style="margin-bottom:10px">
             <div>
-              <h3 class="card-title">空间准入策略</h3>
-              <p class="card-subtitle">控制新用户是否可初始化加密同步空间</p>
+              <h3 class="card-title">空间准入与快速入口</h3>
+              <p class="card-subtitle">控制新用户初始化零知识加密同步空间的准入策略</p>
             </div>
-            ${hasPerm('invites:read') ? '<button type="button" class="btn btn-secondary btn-sm" data-goto="invites">管理准入</button>' : ''}
+            <span class="badge ${ml.cls}">${esc(ml.label)}</span>
           </div>
-          <div class="toolbar">
-            <span class="badge ${ml.cls}">${esc(ml.text)}</span>
-            <span class="muted">盲信箱存储：${ov.syncEnabled ? '已启用' : '未启用'}</span>
+          <div class="url-well">
+            <span class="url-well-text" title="${esc(rURL)}">${esc(rURL)}</span>
+            <button type="button" class="btn btn-secondary btn-xs" data-copy="${esc(rURL)}">${ICONS.copy}<span>复制地址</span></button>
+          </div>
+          <div class="toolbar-group" style="margin-top:14px">
+            ${hasPerm('invites:write') ? '<button type="button" class="btn btn-primary btn-sm" data-goto="invites">签发邀请码</button>' : ''}
+            ${hasPerm('invites:read') ? '<button type="button" class="btn btn-secondary btn-sm" data-goto="invites">调整策略</button>' : ''}
           </div>
         </div>
 
         <div class="card">
-          <div class="card-header">
+          <div class="card-header" style="margin-bottom:12px">
             <div>
               <h3 class="card-title">离线推送通道就绪度</h3>
-              <p class="card-subtitle">累计成功 ${esc(push.totalSent || 0)} · 失败 ${esc(push.totalFailed || 0)}</p>
+              <p class="card-subtitle">累计投递成功 <strong class="mono">${esc(push.totalSent || 0)}</strong> · 失败 <strong class="mono" style="color:${(push.totalFailed || 0) > 0 ? 'var(--danger)' : 'inherit'}">${esc(push.totalFailed || 0)}</strong></p>
             </div>
-            ${hasPerm('push:read') ? '<button type="button" class="btn btn-secondary btn-sm" data-goto="push">推送详情</button>' : ''}
+            ${hasPerm('push:read') ? '<button type="button" class="btn btn-secondary btn-sm" data-goto="push">推送详情 →</button>' : ''}
           </div>
-          <div class="toolbar-group">${pushPills || '<span class="muted">无通道数据</span>'}</div>
+          <div class="toolbar-group" style="gap:8px">${pushPills || '<span class="muted">暂无推送通道信息</span>'}</div>
         </div>
       </div>
 
@@ -527,10 +975,28 @@
     renderSpaces();
   }
 
-  function renderSpaces() {
+  function getSpaceCounts() {
+    let onlineSpaces = 0, onlineTerminals = 0, highCount = 0, frozenCount = 0, totalUsed = 0, totalQuota = 0;
+    for (const sp of state.spaces) {
+      const term = (sp.onlineDesktop || 0) + (sp.onlineMobile || 0);
+      if (term > 0) onlineSpaces++;
+      onlineTerminals += term;
+      if (sp.frozen) frozenCount++;
+      const pct = sp.quotaBytes > 0 ? (sp.usedBytes / sp.quotaBytes) * 100 : 0;
+      if (pct >= 80) highCount++;
+      totalUsed += (sp.usedBytes || 0);
+      totalQuota += (sp.quotaBytes || 0);
+    }
+    return { total: state.spaces.length, onlineSpaces, onlineTerminals, highCount, frozenCount, totalUsed, totalQuota };
+  }
+
+  function renderSpacesListOnly() {
+    const mount = $('spacesListMount');
+    if (!mount) return;
     const canWrite = hasPerm('spaces:write');
     const canDelete = hasPerm('spaces:delete');
     const q = state.spaceQuery.trim().toLowerCase();
+
     const filtered = state.spaces.filter((sp) => {
       if (q && !sp.spaceId.toLowerCase().includes(q) && !(sp.remark || '').toLowerCase().includes(q)) return false;
       if (state.spaceFilter === 'frozen' && !sp.frozen) return false;
@@ -542,6 +1008,38 @@
       return true;
     });
 
+    filtered.sort((a, b) => {
+      if (state.spaceSort === 'used') return (b.usedBytes || 0) - (a.usedBytes || 0);
+      if (state.spaceSort === 'members') return (b.memberCount || 0) - (a.memberCount || 0);
+      if (state.spaceSort === 'reqs') return (b.requests24h || 0) - (a.requests24h || 0);
+      return new Date(b.lastActiveAt || 0).getTime() - new Date(a.lastActiveAt || 0).getTime();
+    });
+
+    if (state.spaces.length === 0) {
+      mount.innerHTML = `<div class="empty-state">
+        <div class="empty-icon">${ICONS.layers}</div>
+        <div class="empty-title">暂无同步空间</div>
+        <div class="empty-desc">客户端使用邀请码完成首次加密空间初始化后，这里会自动展示空间配额、在线终端与对象元数据。</div>
+        <div class="empty-actions">
+          ${hasPerm('invites:read') ? '<button type="button" class="btn btn-primary btn-sm" data-goto="invites">前往签发邀请码</button>' : ''}
+        </div>
+      </div>`;
+      return;
+    }
+
+    if (filtered.length === 0) {
+      mount.innerHTML = `<div class="empty-state">
+        <div class="empty-title">没有匹配条件的同步空间</div>
+        <div class="empty-desc">尝试调整搜索关键词或切换状态筛选标签。</div>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="resetSpaceFilterBtn">清空筛选条件</button>
+        </div>
+      </div>`;
+      const rb = $('resetSpaceFilterBtn');
+      if (rb) rb.addEventListener('click', () => { state.spaceQuery = ''; state.spaceFilter = 'all'; renderSpaces(); });
+      return;
+    }
+
     const rows = filtered.map((sp) => {
       const pct = sp.quotaBytes > 0 ? Math.min(100, Math.round((sp.usedBytes / sp.quotaBytes) * 100)) : 0;
       const barCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'ok';
@@ -549,31 +1047,34 @@
       const onlineTotal = (sp.onlineDesktop || 0) + (sp.onlineMobile || 0);
       return `<tr class="clickable" data-space-detail="${esc(sp.spaceId)}">
         <td>
-          <div class="toolbar-group" style="gap:6px">
-            <span class="mono" style="font-weight:600">${esc(shortID(sp.spaceId, 10, 6))}</span>
-            <button type="button" class="btn btn-ghost btn-xs" data-copy="${esc(sp.spaceId)}" data-stop="1">复制</button>
+          <div class="toolbar-group" style="gap:5px">
+            <span class="mono" style="font-weight:600" title="${esc(sp.spaceId)}">${esc(shortID(sp.spaceId, 10, 6))}</span>
+            ${renderCopyBtn(sp.spaceId, '复制完整 Space ID')}
           </div>
-          <div class="muted" style="font-size:12px">${esc(sp.remark || '未设置备注')}</div>
+          <div class="muted" style="font-size:12px;margin-top:2px">${esc(sp.remark || '未设置备注')}</div>
         </td>
         <td class="num">
-          <div>Epoch <span class="mono">${esc(sp.epoch)}</span> · 成员 ${esc(sp.memberCount)}</div>
-          <div style="font-size:12px" class="${onlineTotal > 0 ? '' : 'muted'}">
-            <span class="status-dot ${onlineTotal > 0 ? 'dot-ok' : 'dot-muted'}"></span>
-            在线 桌面 ${esc(sp.onlineDesktop)} / 移动 ${esc(sp.onlineMobile)}
+          <div style="font-size:12.5px">Epoch <span class="mono">${esc(sp.epoch)}</span> · 成员 ${esc(sp.memberCount)}</div>
+          <div style="font-size:12px;margin-top:3px;display:flex;align-items:center;gap:6px" class="${onlineTotal > 0 ? '' : 'muted'}">
+            <span class="status-dot ${onlineTotal > 0 ? 'dot-ok dot-pulse' : 'dot-muted'}"></span>
+            <span>在线 桌面 ${esc(sp.onlineDesktop || 0)} / 移动 ${esc(sp.onlineMobile || 0)}</span>
           </div>
         </td>
-        <td style="min-width:170px">
-          <div class="num" style="font-size:12.5px">${esc(fmtBytes(sp.usedBytes))} / ${esc(fmtBytes(sp.quotaBytes))} (${pct}%)</div>
-          <div class="progress" style="margin-top:5px"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
+        <td style="min-width:176px">
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px" class="num">
+            <span>${esc(fmtBytes(sp.usedBytes))} / ${esc(fmtBytes(sp.quotaBytes))}</span>
+            <span class="mono muted">${pct}%</span>
+          </div>
+          <div class="progress"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
         </td>
-        <td class="mono muted" style="font-size:12px">
-          ops:${esc(obj.ops || 0)} snap:${esc(obj.snapshots || 0)} blob:${esc(obj.blobs || 0)} lease:${esc(obj.leases || 0)}
+        <td class="mono muted" style="font-size:12px;white-space:nowrap">
+          ops:${esc(obj.ops || 0)} · snap:${esc(obj.snapshots || 0)} · blob:${esc(obj.blobs || 0)}
         </td>
         <td class="mono num">${esc(sp.requests24h || 0)}</td>
         <td>
           ${sp.frozen ? '<span class="badge badge-danger">已冻结</span>' : '<span class="badge badge-ok">正常</span>'}
         </td>
-        <td class="mono muted" style="font-size:12px">${esc(fmtTime(sp.lastActiveAt))}</td>
+        <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(sp.lastActiveAt))}</td>
         <td data-stop="1">
           <div class="action-row">
             <button type="button" class="btn btn-secondary btn-xs" data-space-detail="${esc(sp.spaceId)}">详情</button>
@@ -585,41 +1086,83 @@
       </tr>`;
     }).join('');
 
+    mount.innerHTML = `<div class="table-wrap"><table class="table">
+      <thead><tr>
+        <th>空间 / 备注</th><th>Epoch 与在线</th><th>容量配额</th><th>对象分布</th><th>24h 请求</th><th>状态</th><th>最近活跃</th><th>操作</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+  }
+
+  function renderSpaces() {
+    const c = getSpaceCounts();
+    const issueCount = c.highCount + c.frozenCount;
+
     $('viewContainer').innerHTML = `
+      <div class="summary-strip">
+        <div class="stat-mini">
+          <div><div class="stat-mini-label">同步空间总数</div><div class="stat-mini-val">${esc(c.total)}</div></div>
+          <span class="kpi-icon-tile">${ICONS.layers}</span>
+        </div>
+        <div class="stat-mini">
+          <div><div class="stat-mini-label">在线同步终端</div><div class="stat-mini-val" style="color:${c.onlineTerminals > 0 ? 'var(--ok)' : 'inherit'}">${esc(c.onlineTerminals)}</div></div>
+          <span class="kpi-icon-tile tone-ok">${ICONS.wifi}</span>
+        </div>
+        <div class="stat-mini">
+          <div><div class="stat-mini-label">空间总占用</div><div class="stat-mini-val">${esc(fmtBytes(c.totalUsed))}</div></div>
+          <span class="kpi-icon-tile tone-info">${ICONS.database}</span>
+        </div>
+        <div class="stat-mini">
+          <div><div class="stat-mini-label">高占用或已冻结</div><div class="stat-mini-val" style="color:${issueCount > 0 ? 'var(--warn)' : 'inherit'}">${esc(issueCount)}</div></div>
+          <span class="kpi-icon-tile ${issueCount > 0 ? 'tone-warn' : 'tone-neutral'}">${ICONS.shield}</span>
+        </div>
+      </div>
+
       <div class="card">
-        <div class="toolbar" style="margin-bottom:14px">
+        <div class="toolbar" style="margin-bottom:16px">
           <div class="toolbar-group">
-            <input id="spaceSearchInput" type="search" class="input input-sm" style="width:260px" placeholder="搜索 Space ID 或备注..." value="${esc(state.spaceQuery)}" />
+            ${renderSearchBox('spaceSearchInput', '搜索 Space ID 或备注...', state.spaceQuery)}
             <div class="chip-group">
-              ${renderChip('spaceFilter', 'all', '全部 (' + state.spaces.length + ')', state.spaceFilter)}
-              ${renderChip('spaceFilter', 'online', '在线', state.spaceFilter)}
-              ${renderChip('spaceFilter', 'high', '高占用 ≥80%', state.spaceFilter)}
-              ${renderChip('spaceFilter', 'frozen', '已冻结', state.spaceFilter)}
+              ${renderChip('spaceFilter', 'all', '全部', state.spaceFilter, c.total)}
+              ${renderChip('spaceFilter', 'online', '在线', state.spaceFilter, c.onlineSpaces)}
+              ${renderChip('spaceFilter', 'high', '高占用 ≥80%', state.spaceFilter, c.highCount)}
+              ${renderChip('spaceFilter', 'frozen', '已冻结', state.spaceFilter, c.frozenCount)}
             </div>
           </div>
-          <span class="muted" style="font-size:12px">点击任意行打开零知识元数据详情抽屉</span>
+          <div class="toolbar-group">
+            <select id="spaceSortSel" class="select select-sm" style="width:152px" aria-label="排序方式">
+              <option value="active" ${state.spaceSort === 'active' ? 'selected' : ''}>按最近活跃排序</option>
+              <option value="used" ${state.spaceSort === 'used' ? 'selected' : ''}>按存储占用排序</option>
+              <option value="members" ${state.spaceSort === 'members' ? 'selected' : ''}>按成员数量排序</option>
+              <option value="reqs" ${state.spaceSort === 'reqs' ? 'selected' : ''}>按 24h 请求排序</option>
+            </select>
+          </div>
         </div>
-
-        ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr>
-            <th>空间 / 备注</th><th>Epoch 与在线</th><th>容量配额</th><th>对象分布</th><th>24h 请求</th><th>状态</th><th>最近活跃</th><th>操作</th>
-          </tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>` : '<div class="empty-state">当前条件下暂无同步空间</div>'}
+        <div id="spacesListMount"></div>
       </div>
     `;
+
+    renderSpacesListOnly();
 
     const inp = $('spaceSearchInput');
     if (inp) {
       inp.addEventListener('input', (e) => {
         state.spaceQuery = e.target.value;
-        renderSpaces();
+        syncClearBtn(inp);
+        renderSpacesListOnly();
+      });
+    }
+    const sortSel = $('spaceSortSel');
+    if (sortSel) {
+      sortSel.addEventListener('change', (e) => {
+        state.spaceSort = e.target.value;
+        renderSpacesListOnly();
       });
     }
   }
 
   async function openSpaceDetailDrawer(spaceID) {
-    openDrawer('同步空间详情', spaceID, '<div class="empty-state">加载空间元数据...</div>');
+    openDrawer('同步空间详情', `<span>${esc(spaceID)}</span>${renderCopyBtn(spaceID, '复制 Space ID')}`, '<div class="empty-state">加载空间元数据...</div>');
     try {
       const d = await api('spaces/' + encodeURIComponent(spaceID) + '/detail');
       renderSpaceDetailDrawer(d);
@@ -631,99 +1174,145 @@
   function renderSpaceDetailDrawer(d) {
     const canWrite = hasPerm('spaces:write');
     const br = d.objectBreakdown || d.objects || {};
-    const totalObj = Math.max(1, br.total || 0);
-    const barRow = (label, count, cls = '') => {
-      const pct = Math.round(((count || 0) / totalObj) * 100);
-      return `<div class="bar-row">
-        <span class="secondary">${esc(label)}</span>
-        <div class="progress"><div class="progress-fill ${cls}" style="width:${pct}%"></div></div>
-        <span class="mono num" style="text-align:right">${esc(count || 0)}</span>
-      </div>`;
-    };
+    const totalObj = br.total || ((br.ops || 0) + (br.snapshots || 0) + (br.blobs || 0) + (br.leases || 0) + (br.other || 0));
+    const segments = [
+      { key: 'ops', label: '操作日志', count: br.ops || 0, cls: 'seg-ops', color: '#10B981' },
+      { key: 'snapshots', label: '状态快照', count: br.snapshots || 0, cls: 'seg-snapshots', color: '#3B82F6' },
+      { key: 'blobs', label: '大对象 Blob', count: br.blobs || 0, cls: 'seg-blobs', color: '#F59E0B' },
+      { key: 'leases', label: '活跃租约', count: br.leases || 0, cls: 'seg-leases', color: '#38BDF8' },
+      { key: 'other', label: '其他对象', count: br.other || 0, cls: 'seg-other', color: '#64748B' }
+    ];
+    const stackedSegs = totalObj > 0
+      ? segments.filter((s) => s.count > 0).map((s) => {
+          const pct = Math.max(2, (s.count / totalObj) * 100);
+          return `<div class="stacked-seg ${s.cls}" style="width:${pct.toFixed(1)}%" title="${esc(s.label)}: ${esc(s.count)}"></div>`;
+        }).join('')
+      : '';
+
+    const legendHTML = segments.map((s) => `<div class="legend-item">
+      <span class="legend-left"><span class="legend-swatch" style="background:${s.color}"></span><span>${esc(s.label)}</span></span>
+      <strong class="mono num">${esc(s.count)}</strong>
+    </div>`).join('');
+
+    const pct = d.quotaBytes > 0 ? Math.min(100, Math.round((d.usedBytes / d.quotaBytes) * 100)) : 0;
+    const barCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'ok';
 
     const memberRows = (d.members || []).map((m) => `<tr>
       <td>
-        <span class="status-dot ${m.online ? 'dot-ok' : 'dot-muted'}"></span>
-        ${m.online ? '<span class="badge badge-ok">在线</span>' : '<span class="badge badge-neutral">离线</span>'}
+        <span class="badge ${m.online ? 'badge-ok' : 'badge-neutral'}">
+          <span class="status-dot ${m.online ? 'dot-ok dot-pulse' : 'dot-muted'}"></span>
+          ${m.online ? '在线' : '离线'}
+        </span>
       </td>
-      <td class="mono">${esc(m.hostId)}</td>
-      <td><span class="badge ${m.role === 'desktop_admin' ? 'badge-accent' : 'badge-info'}">${esc(m.role)}</span></td>
+      <td class="mono" style="font-size:12px">
+        <div class="toolbar-group" style="gap:4px">
+          <span>${esc(shortID(m.hostId, 10, 6))}</span>
+          ${renderCopyBtn(m.hostId, '复制 Host ID')}
+        </div>
+      </td>
+      <td><span class="badge ${m.role === 'desktop_admin' ? 'badge-accent' : 'badge-info'}">${esc(MEMBER_ROLE_LABELS[m.role] || m.role)}</span></td>
       <td class="mono muted" style="font-size:12px">${esc(fmtTime(m.addedAt))}</td>
     </tr>`).join('');
 
     const leaseRows = (d.activeLeases || []).map((l) => `<tr>
-      <td class="mono" style="font-size:12px">${esc(l.key)}</td>
+      <td class="mono" style="font-size:12px;word-break:break-all">${esc(l.key)}</td>
       <td class="mono num">${esc(fmtBytes(l.sizeBytes))}</td>
       <td class="mono num">${esc(l.remainingSec)}s</td>
-      <td class="mono muted" style="font-size:12px">${esc(fmtTime(l.expiresAtMs))}</td>
+      <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(l.expiresAtMs))}</td>
     </tr>`).join('');
 
     const sampleRows = (d.objectsSample || []).map((o) => `<tr>
       <td class="mono" style="font-size:12px;word-break:break-all">${esc(o.key)}</td>
-      <td class="mono num">${esc(fmtBytes(o.size))}</td>
-      <td class="mono muted" style="font-size:12px">${esc(fmtTime(o.modTime))}</td>
+      <td class="mono num" style="white-space:nowrap">${esc(fmtBytes(o.size))}</td>
+      <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(o.modTime))}</td>
     </tr>`).join('');
 
     openDrawer(
       d.remark ? `空间详情 · ${d.remark}` : '同步空间详情',
-      d.spaceId,
+      `<span>${esc(d.spaceId)}</span>${renderCopyBtn(d.spaceId, '复制完整 Space ID')}`,
       `
-        <div class="alert alert-info">零知识边界：此处仅展示路径、大小、租约到期与在线成员等元数据，服务端永不解密密文内容。</div>
-
-        <div class="kv-grid">
-          <div class="kv-item"><div class="kv-key">协议版本 / Epoch</div><div class="kv-val mono">v${esc(d.protocolVersion || '1.0')} · Epoch ${esc(d.epoch)}</div></div>
-          <div class="kv-item"><div class="kv-key">状态</div><div class="kv-val">${d.frozen ? '<span class="badge badge-danger">已冻结</span>' : '<span class="badge badge-ok">正常读写</span>'}</div></div>
-          <div class="kv-item"><div class="kv-key">容量占用</div><div class="kv-val mono">${esc(fmtBytes(d.usedBytes))} / ${esc(fmtBytes(d.quotaBytes))}</div></div>
-          <div class="kv-item"><div class="kv-key">Account ID</div><div class="kv-val mono">${esc(d.accountId || '—')}</div></div>
-          <div class="kv-item"><div class="kv-key">注册邀请码</div><div class="kv-val mono">${esc(d.inviteToken || '—')}</div></div>
-          <div class="kv-item"><div class="kv-key">创建时间 / 最近活跃</div><div class="kv-val mono" style="font-size:12px">${esc(fmtTime(d.createdAt))}<br/>${esc(fmtTime(d.lastActiveAt))}</div></div>
+        <div class="alert alert-accent">
+          <span class="alert-icon">${ICONS.shield}</span>
+          <span>零知识边界：此处仅展示路径、大小、租约到期与在线成员等元数据，服务端永不接触用户密文内容。</span>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <h4 class="card-title">群组成员与实时在线状态 (${esc((d.members || []).length)})</h4>
+        <div class="drawer-section">
+          <div class="drawer-section-head">
+            <h4 class="drawer-section-title">基础元数据</h4>
+            <div class="toolbar-group" style="gap:6px">
+              <span class="badge badge-neutral mono">协议 v${esc(d.protocolVersion || '1.0')}</span>
+              <span class="badge badge-accent mono">Epoch ${esc(d.epoch)}</span>
+              ${d.frozen ? '<span class="badge badge-danger">已冻结</span>' : '<span class="badge badge-ok">正常读写</span>'}
+            </div>
+          </div>
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-row-key">容量配额占用</span>
+              <span class="kv-row-val mono">${esc(fmtBytes(d.usedBytes))} / ${esc(fmtBytes(d.quotaBytes))} (${pct}%)</span>
+            </div>
+            <div class="kv-row" style="padding-top:4px">
+              <div class="progress"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">Account ID</span>
+              <span class="kv-row-val mono">${esc(d.accountId || '—')}${d.accountId ? renderCopyBtn(d.accountId, '复制 Account ID') : ''}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">注册邀请码</span>
+              <span class="kv-row-val mono">${esc(d.inviteToken || '—')}${d.inviteToken ? renderCopyBtn(d.inviteToken, '复制邀请码') : ''}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">创建时间</span>
+              <span class="kv-row-val mono muted">${esc(fmtTime(d.createdAt))}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">最近活跃</span>
+              <span class="kv-row-val mono muted">${esc(fmtTime(d.lastActiveAt))}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-section">
+          <div class="drawer-section-head">
+            <h4 class="drawer-section-title">群组成员与在线状态 (${esc((d.members || []).length)})</h4>
           </div>
           ${memberRows ? `<div class="table-wrap"><table class="table">
-            <thead><tr><th>状态</th><th>Host ID</th><th>角色</th><th>加入时间</th></tr></thead>
+            <thead><tr><th>状态</th><th>Host ID</th><th>设备角色</th><th>加入时间</th></tr></thead>
             <tbody>${memberRows}</tbody>
-          </table></div>` : '<div class="empty-state">无成员信息</div>'}
+          </table></div>` : '<div class="muted" style="font-size:13px">暂无成员信息</div>'}
         </div>
 
-        <div class="card">
-          <div class="card-header">
+        <div class="drawer-section">
+          <div class="drawer-section-head">
             <div>
-              <h4 class="card-title">活跃租约 (${esc((d.activeLeases || []).length)})</h4>
-              <p class="card-subtitle">短期分布式锁租约对象</p>
+              <h4 class="drawer-section-title">活跃租约 (${esc((d.activeLeases || []).length)})</h4>
+              <div class="muted" style="font-size:12px;margin-top:2px">短期分布式锁租约对象，豁免于主配额</div>
             </div>
-            ${canWrite ? `<button type="button" id="sweepLeasesBtn" class="btn btn-secondary btn-sm">清理过期租约</button>` : ''}
+            ${canWrite ? '<button type="button" id="sweepLeasesBtn" class="btn btn-secondary btn-sm">清理过期租约</button>' : ''}
           </div>
           ${leaseRows ? `<div class="table-wrap"><table class="table">
             <thead><tr><th>租约路径</th><th>大小</th><th>剩余</th><th>到期时间</th></tr></thead>
             <tbody>${leaseRows}</tbody>
-          </table></div>` : '<div class="empty-state" style="padding:18px">当前无活跃租约</div>'}
+          </table></div>` : '<div class="muted" style="font-size:13px">当前无活跃租约</div>'}
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <h4 class="card-title">对象分类统计 (总计 ${esc(br.total || 0)})</h4>
+        <div class="drawer-section">
+          <div class="drawer-section-head">
+            <h4 class="drawer-section-title">对象分类分布</h4>
+            <span class="badge badge-neutral mono">总计 ${esc(totalObj)} 个对象</span>
           </div>
-          <div class="bar-list">
-            ${barRow('操作日志 ops', br.ops, 'ok')}
-            ${barRow('快照 snapshots', br.snapshots, '')}
-            ${barRow('大对象 blobs', br.blobs, 'warn')}
-            ${barRow('租约 leases', br.leases, '')}
-            ${barRow('其他 other', br.other, '')}
-          </div>
+          <div class="stacked-bar">${stackedSegs}</div>
+          <div class="stacked-legend">${legendHTML}</div>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <h4 class="card-title">对象样本 Top 50 (按体积降序)</h4>
+        <div class="drawer-section">
+          <div class="drawer-section-head">
+            <h4 class="drawer-section-title">对象样本 Top 50 (按体积降序)</h4>
           </div>
           ${sampleRows ? `<div class="table-wrap"><table class="table">
             <thead><tr><th>对象路径</th><th>体积</th><th>修改时间</th></tr></thead>
             <tbody>${sampleRows}</tbody>
-          </table></div>` : '<div class="empty-state" style="padding:18px">暂无对象</div>'}
+          </table></div>` : '<div class="muted" style="font-size:13px">当前空间暂无对象</div>'}
         </div>
       `
     );
@@ -758,7 +1347,7 @@
         </div>
         <div class="field">
           <label for="editSpaceRemark">备注名称</label>
-          <input id="editSpaceRemark" class="input" value="${esc(sp.remark || '')}" placeholder="例如：主工作站 / 团队空间" />
+          <input id="editSpaceRemark" class="input" value="${esc(sp.remark || '')}" placeholder="例如：研发主工作站 / 团队空间" />
         </div>
         <div class="field">
           <label for="editSpaceQuotaMB">存储配额 (MB)</label>
@@ -867,13 +1456,54 @@
     renderHosts();
   }
 
-  function renderHosts() {
+  function hostHasRoute(h, kind) {
+    return (h.routes || []).some((r) => String(r.kind || 'relay').toLowerCase() === kind);
+  }
+
+  function renderHostsListOnly() {
+    const mount = $('hostsListMount');
+    if (!mount) return;
     const canDisconnect = hasPerm('hosts:disconnect');
-    const rows = state.hosts.map((h) => {
+    const q = state.hostQuery.trim().toLowerCase();
+
+    const filtered = state.hosts.filter((h) => {
+      if (q && !(h.hostName || '').toLowerCase().includes(q) && !String(h.hostId || '').toLowerCase().includes(q)) return false;
+      if (state.hostRouteFilter !== 'all' && !hostHasRoute(h, state.hostRouteFilter)) return false;
+      return true;
+    });
+
+    if (state.hosts.length === 0) {
+      const rURL = relayBaseURL();
+      mount.innerHTML = `<div class="empty-state">
+        <div class="empty-icon">${ICONS.monitor}</div>
+        <div class="empty-title">当前没有在线的桌面 Connect 主机</div>
+        <div class="empty-desc">在桌面端 StarHelm 设置中填入下方中继地址并开启远程连接，主机通过 Ed25519 挑战认证后将自动上线。</div>
+        <div class="url-well" style="width:min(460px,100%);margin-top:6px">
+          <span class="url-well-text">${esc(rURL)}</span>
+          <button type="button" class="btn btn-secondary btn-xs" data-copy="${esc(rURL)}">${ICONS.copy}<span>复制中继地址</span></button>
+        </div>
+      </div>`;
+      return;
+    }
+
+    if (filtered.length === 0) {
+      mount.innerHTML = `<div class="empty-state">
+        <div class="empty-title">没有匹配条件的在线主机</div>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="resetHostFilterBtn">清空筛选条件</button>
+        </div>
+      </div>`;
+      const rb = $('resetHostFilterBtn');
+      if (rb) rb.addEventListener('click', () => { state.hostQuery = ''; state.hostRouteFilter = 'all'; renderHosts(); });
+      return;
+    }
+
+    const rows = filtered.map((h) => {
       const routePills = (h.routes || []).map((rt) => {
-        const kind = (rt.kind || 'relay').toUpperCase();
-        const cls = kind === 'LAN' ? 'badge-ok' : kind === 'TAILSCALE' ? 'badge-info' : 'badge-accent';
-        return `<span class="badge ${cls}" title="${esc(rt.baseUrl || '')}">${esc(kind)}</span>`;
+        const k = String(rt.kind || 'relay').toLowerCase();
+        const label = ROUTE_KIND_LABELS[k] || k.toUpperCase();
+        const cls = k === 'lan' ? 'badge-ok' : k === 'tailscale' ? 'badge-info' : 'badge-accent';
+        return `<span class="badge ${cls}" title="${esc(rt.baseUrl || '')}">${esc(label)}</span>`;
       }).join(' ');
       const maxS = Math.max(1, h.maxStreams || 32);
       const actS = h.activeStreams || 0;
@@ -883,54 +1513,106 @@
       return `<tr>
         <td>
           <div style="font-weight:600">${esc(h.hostName || '未命名主机')}</div>
-          <div class="toolbar-group" style="gap:6px;margin-top:2px">
-            <span class="mono muted" style="font-size:12px">${esc(h.hostId)}</span>
-            <button type="button" class="btn btn-ghost btn-xs" data-copy="${esc(h.hostId)}">复制</button>
+          <div class="toolbar-group" style="gap:5px;margin-top:2px">
+            <span class="mono muted" style="font-size:12px" title="${esc(h.hostId)}">${esc(shortID(h.hostId, 10, 6))}</span>
+            ${renderCopyBtn(h.hostId, '复制完整 Host ID')}
           </div>
         </td>
         <td>
-          ${h.stateSynced ? '<span class="badge badge-ok">已同步</span>' : '<span class="badge badge-warn">同步中</span>'}
+          ${h.stateSynced
+            ? '<span class="badge badge-ok"><span class="status-dot dot-ok dot-pulse"></span>已同步</span>'
+            : '<span class="badge badge-warn">同步中</span>'}
         </td>
         <td><div class="toolbar-group" style="gap:5px">${routePills || '<span class="muted">—</span>'}</div></td>
         <td class="num">
-          <div>${esc(h.pairedDevicesCount || 0)} 台设备</div>
-          ${h.pairingActive ? '<span class="badge badge-accent" style="margin-top:3px">配对窗口开启</span>' : ''}
+          <div>${esc(h.pairedDevicesCount || 0)} 台手机</div>
+          ${h.pairingActive ? '<span class="badge badge-accent" style="margin-top:4px">配对窗口开启</span>' : '<span class="muted" style="font-size:11.5px">配对关闭</span>'}
         </td>
-        <td style="min-width:130px">
-          <div class="mono num" style="font-size:12px">${esc(actS)} / ${esc(maxS)}</div>
-          <div class="progress" style="margin-top:4px"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
+        <td style="min-width:140px">
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px" class="mono num">
+            <span>${esc(actS)} / ${esc(maxS)}</span>
+            <span class="muted">${pct}%</span>
+          </div>
+          <div class="progress"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
         </td>
-        <td class="mono num">${esc(fmtDuration(h.uptimeSec))}</td>
+        <td class="mono num" style="white-space:nowrap">${esc(fmtDuration(h.uptimeSec))}</td>
         <td>
           ${canDisconnect ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-host-disconnect="${esc(h.hostId)}" data-host-name="${esc(h.hostName || h.hostId)}">强制断开</button>` : '<span class="muted">只读</span>'}
         </td>
       </tr>`;
     }).join('');
 
+    mount.innerHTML = `<div class="table-wrap"><table class="table">
+      <thead><tr>
+        <th>主机名 / Host ID</th><th>隧道状态</th><th>可用路由</th><th>配对与窗口</th><th>并发流负载</th><th>在线时长</th><th>操作</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+  }
+
+  function renderHosts() {
+    let totalPaired = 0, totalStreams = 0, totalCap = 0;
+    let lanCnt = 0, tsCnt = 0, relayCnt = 0;
+    for (const h of state.hosts) {
+      totalPaired += (h.pairedDevicesCount || 0);
+      totalStreams += (h.activeStreams || 0);
+      totalCap += (h.maxStreams || 32);
+      if (hostHasRoute(h, 'lan')) lanCnt++;
+      if (hostHasRoute(h, 'tailscale')) tsCnt++;
+      if (hostHasRoute(h, 'relay')) relayCnt++;
+    }
+
     $('viewContainer').innerHTML = `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">在线 Connect 隧道主机 (${esc(state.hosts.length)})</h3>
-            <p class="card-subtitle">实时展示已通过 Ed25519 挑战认证并建立 yamux 多路复用通道的桌面主机</p>
-          </div>
+      <div class="summary-strip summary-strip-3">
+        <div class="stat-mini">
+          <div><div class="stat-mini-label">在线桌面主机</div><div class="stat-mini-val" style="color:${state.hosts.length > 0 ? 'var(--ok)' : 'inherit'}">${esc(state.hosts.length)}</div></div>
+          <span class="kpi-icon-tile tone-ok">${ICONS.monitor}</span>
         </div>
-        ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr>
-            <th>主机名 / Host ID</th><th>状态</th><th>可用路由</th><th>配对设备</th><th>隧道并发流</th><th>在线时长</th><th>操作</th>
-          </tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>` : '<div class="empty-state">当前没有在线的桌面 Connect 主机</div>'}
+        <div class="stat-mini">
+          <div><div class="stat-mini-label">已配对手机总数</div><div class="stat-mini-val">${esc(totalPaired)}</div></div>
+          <span class="kpi-icon-tile tone-info">${ICONS.users}</span>
+        </div>
+        <div class="stat-mini">
+          <div><div class="stat-mini-label">并发隧道流占用</div><div class="stat-mini-val mono">${esc(totalStreams)} <span class="muted" style="font-size:13px;font-weight:500">/ ${esc(totalCap || 32)}</span></div></div>
+          <span class="kpi-icon-tile">${ICONS.activity}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="toolbar" style="margin-bottom:16px">
+          <div class="toolbar-group">
+            ${renderSearchBox('hostSearchInput', '搜索主机名或 Host ID...', state.hostQuery)}
+            <div class="chip-group">
+              ${renderChip('hostRouteFilter', 'all', '全部', state.hostRouteFilter, state.hosts.length)}
+              ${renderChip('hostRouteFilter', 'lan', '局域网直连', state.hostRouteFilter, lanCnt)}
+              ${renderChip('hostRouteFilter', 'tailscale', 'Tailscale', state.hostRouteFilter, tsCnt)}
+              ${renderChip('hostRouteFilter', 'relay', '中继', state.hostRouteFilter, relayCnt)}
+            </div>
+          </div>
+          <span class="muted" style="font-size:12px">基于 Ed25519 认证与 yamux 多路复用</span>
+        </div>
+        <div id="hostsListMount"></div>
       </div>
     `;
+
+    renderHostsListOnly();
+
+    const inp = $('hostSearchInput');
+    if (inp) {
+      inp.addEventListener('input', (e) => {
+        state.hostQuery = e.target.value;
+        syncClearBtn(inp);
+        renderHostsListOnly();
+      });
+    }
   }
 
   function openDisconnectHostModal(hostID, hostName) {
     openModal({
       title: '强制断开在线主机',
       bodyHTML: `
-        <p style="margin:0">确认要强制关闭主机 <strong>${esc(hostName)}</strong> (<span class="mono">${esc(hostID)}</span>) 的 yamux 隧道会话吗？</p>
-        <p class="muted" style="margin:0;font-size:13px">断开后该主机当前穿透请求会立即中断；桌面端若在线将自动尝试重新连接。</p>
+        <p style="margin:0">确认要强制关闭主机 <strong>${esc(hostName)}</strong> (<span class="mono">${esc(hostID)}</span>) 的反向隧道会话吗？</p>
+        <p class="muted" style="margin:0;font-size:13px">断开后该主机当前穿透请求将立即中断；桌面端若保持在线会自动重新建立连接。</p>
       `,
       footerHTML: `
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
@@ -962,10 +1644,7 @@
       renderInvites();
       return;
     }
-    const [cfg, invRes] = await Promise.all([
-      api('config'),
-      api('invites')
-    ]);
+    const [cfg, invRes] = await Promise.all([api('config'), api('invites')]);
     state.registrationMode = cfg.registrationMode || 'invite_only';
     state.invites = invRes.invites || [];
     renderInvites();
@@ -980,53 +1659,114 @@
     return `<span class="badge badge-neutral">${esc(inv.status)}</span>`;
   }
 
-  function renderInvites() {
-    if (!state.syncEnabled) {
-      $('viewContainer').innerHTML = `<div class="card"><div class="empty-state">当前中继未配置 <span class="mono">RELAY_SYNC_DATA_DIR</span>，盲信箱与邀请码功能处于关闭状态。</div></div>`;
+  function renderInvitesListOnly() {
+    const mount = $('invitesListMount');
+    if (!mount) return;
+    const canWrite = hasPerm('invites:write');
+    const q = state.inviteQuery.trim().toLowerCase();
+
+    const filtered = state.invites.filter((inv) => {
+      if (state.inviteFilter !== 'all' && inv.status !== state.inviteFilter) return false;
+      if (q) {
+        const hay = `${inv.token || ''} ${inv.note || ''} ${inv.usedBySpaceId || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      mount.innerHTML = `<div class="empty-state" style="padding:32px 16px">
+        <div class="empty-title">${state.invites.length === 0 ? '暂无已签发的邀请码' : '当前筛选条件下无匹配邀请码'}</div>
+        <div class="empty-desc">${state.invites.length === 0 ? '在上方表单填写备注与有效期即可签发一次性邀请码。' : '尝试清空搜索词或切换状态标签。'}</div>
+      </div>`;
       return;
     }
-    const canWrite = hasPerm('invites:write');
-    const canConfig = hasAnyPerm(['invites:write', 'system:write']);
-    const modes = [
-      { id: 'invite_only', title: '仅邀请码 (invite_only)', desc: '新空间初始化必须提供有效的一次性邀请码，推荐用于私有或受控部署。' },
-      { id: 'open', title: '开放注册 (open)', desc: '任何客户端均可直接创建加密空间（使用默认配额，也可附带邀请码覆盖配额）。' },
-      { id: 'closed', title: '关闭注册 (closed)', desc: '拒绝一切新空间初始化，现有已创建空间仍可正常同步读写。' }
-    ];
 
-    const filtered = state.invites.filter((inv) => state.inviteFilter === 'all' || inv.status === state.inviteFilter);
     const rows = filtered.map((inv) => `<tr>
       <td>
-        <div class="toolbar-group" style="gap:6px">
-          <span class="mono" style="font-size:12.5px">${esc(inv.token)}</span>
-          <button type="button" class="btn btn-ghost btn-xs" data-copy="${esc(inv.token)}">复制</button>
+        <div class="toolbar-group" style="gap:5px">
+          <span class="mono" style="font-size:12.5px;font-weight:500">${esc(inv.token)}</span>
+          ${renderCopyBtn(inv.token, '复制邀请码')}
         </div>
       </td>
       <td>${esc(inv.note || '—')}</td>
-      <td class="mono num">${inv.quotaBytes > 0 ? esc(fmtBytes(inv.quotaBytes)) : '默认配额'}</td>
+      <td class="mono num">${inv.quotaBytes > 0 ? esc(fmtBytes(inv.quotaBytes)) : '<span class="muted">默认配额</span>'}</td>
       <td>${inviteStatusBadge(inv)}</td>
-      <td class="mono muted" style="font-size:12px">${inv.expiresAt ? esc(fmtTime(inv.expiresAt)) : '永久有效'}</td>
+      <td class="mono muted" style="font-size:12px;white-space:nowrap">${inv.expiresAt ? esc(fmtTime(inv.expiresAt)) : '永久有效'}</td>
       <td class="mono muted" style="font-size:12px">${inv.usedBySpaceId ? esc(shortID(inv.usedBySpaceId, 10, 4)) : '—'}</td>
       <td>
-        ${canWrite && inv.status === 'active' ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-invite-revoke="${esc(inv.token)}">吊销</button>` : '<span class="muted">—</span>'}
+        ${canWrite && inv.status === 'active'
+          ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-invite-revoke="${esc(inv.token)}">吊销</button>`
+          : '<span class="muted">—</span>'}
       </td>
     </tr>`).join('');
+
+    mount.innerHTML = `<div class="table-wrap"><table class="table">
+      <thead><tr>
+        <th>邀请码 Token</th><th>备注</th><th>空间配额</th><th>状态</th><th>有效期至</th><th>绑定空间</th><th>操作</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+  }
+
+  function renderInvites() {
+    if (!state.syncEnabled) {
+      $('viewContainer').innerHTML = `<div class="card"><div class="empty-state">
+        <div class="empty-icon">${ICONS.ticket}</div>
+        <div class="empty-title">盲信箱存储未启用</div>
+        <div class="empty-desc">当前中继未配置 <span class="copy-code">RELAY_SYNC_DATA_DIR</span>，盲信箱同步与邀请码准入功能处于关闭状态。</div>
+      </div></div>`;
+      return;
+    }
+
+    const canWrite = hasPerm('invites:write');
+    const canConfig = hasAnyPerm(['invites:write', 'system:write']);
+    const modes = [
+      { id: 'invite_only', title: '仅邀请码', tag: '推荐', desc: '新空间初始化必须提供有效的一次性邀请码，适合私有部署与受控团队。' },
+      { id: 'open', title: '开放注册', tag: '公开', desc: '任何客户端均可直接初始化新加密空间，默认应用全局配额，也可附带邀请码覆盖。' },
+      { id: 'closed', title: '关闭注册', tag: '锁定', desc: '拒绝所有新空间初始化请求；已创建的现有空间不受影响，仍可正常读写。' }
+    ];
+
+    const counts = { all: state.invites.length, active: 0, used: 0, expired: 0, revoked: 0 };
+    for (const inv of state.invites) {
+      if (counts[inv.status] !== undefined) counts[inv.status]++;
+    }
+
+    const issuedBannerHTML = state.lastCreatedInvite ? `
+      <div class="invite-issued-banner">
+        <div class="invite-issued-left">
+          <div class="invite-issued-title">${ICONS.check}<span>新邀请码签发成功</span></div>
+          <div class="invite-issued-token">${esc(state.lastCreatedInvite.token)}</div>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-primary btn-sm" data-copy="${esc(state.lastCreatedInvite.token)}">${ICONS.copy}<span>复制邀请码</span></button>
+          <button type="button" class="btn btn-ghost btn-sm" id="dismissIssuedBanner">收起</button>
+        </div>
+      </div>` : '';
 
     $('viewContainer').innerHTML = `
       <div class="card">
         <div class="card-header">
           <div>
             <h3 class="card-title">空间注册准入模式</h3>
-            <p class="card-subtitle">修改后立即持久化并实时生效</p>
+            <p class="card-subtitle">切换策略后立即持久化并实时生效；切换到开放或关闭模式前将弹出二次确认</p>
           </div>
+          <span class="badge ${regModeMeta(state.registrationMode).cls}">当前：${esc(regModeMeta(state.registrationMode).label)}</span>
         </div>
         <div class="grid-3">
-          ${modes.map((m) => `<button type="button" class="mode-card ${state.registrationMode === m.id ? 'active' : ''}" data-reg-mode="${esc(m.id)}" ${canConfig ? '' : 'disabled'}>
-            <div class="mode-card-title">
-              <span>${esc(m.title)}</span>
-              ${state.registrationMode === m.id ? '<span class="badge badge-accent">当前</span>' : ''}
-            </div>
-            <div class="mode-card-desc">${esc(m.desc)}</div>
-          </button>`).join('')}
+          ${modes.map((m) => {
+            const active = state.registrationMode === m.id;
+            return `<button type="button" class="mode-card ${active ? 'active' : ''}" data-reg-mode="${esc(m.id)}" ${canConfig ? '' : 'disabled'}>
+              <div class="mode-card-top">
+                <div class="mode-card-title-wrap">
+                  <span class="mode-radio">${active ? ICONS.check : ''}</span>
+                  <span class="mode-card-title">${esc(m.title)}</span>
+                </div>
+                <span class="badge ${active ? 'badge-accent' : 'badge-neutral'}">${active ? '已启用' : esc(m.tag)}</span>
+              </div>
+              <div class="mode-card-desc">${esc(m.desc)}</div>
+            </button>`;
+          }).join('')}
         </div>
       </div>
 
@@ -1034,50 +1774,98 @@
         <div class="card-header">
           <div>
             <h3 class="card-title">签发一次性邀请码</h3>
-            <p class="card-subtitle">支持自定义有效期（含永久有效）与空间配额上限</p>
+            <p class="card-subtitle">支持自定义有效期与空间配额上限，签发后立即可复制分发</p>
           </div>
         </div>
-        <form id="createInviteForm" class="toolbar" style="align-items:flex-end">
-          <div class="field" style="flex:1;min-width:180px">
-            <label for="invNote">备注（可选）</label>
-            <input id="invNote" class="input input-sm" placeholder="例如：张三-研发电脑" />
+        <form id="createInviteForm" style="display:flex;flex-direction:column;gap:14px">
+          <div class="invite-form-grid">
+            <div class="field col-span-5">
+              <label for="invNote">备注（可选）</label>
+              <input id="invNote" class="input input-sm" placeholder="例如：张三-研发工作站" />
+            </div>
+            <div class="field col-span-3">
+              <label for="invExpiry">有效期</label>
+              <select id="invExpiry" class="select select-sm">
+                <option value="24">24 小时</option>
+                <option value="72" selected>72 小时 (3天)</option>
+                <option value="168">7 天</option>
+                <option value="720">30 天</option>
+                <option value="never">永久有效</option>
+              </select>
+            </div>
+            <div class="field col-span-4">
+              <label for="invQuotaMB">自定义配额 (MB，0 表示默认)</label>
+              <input id="invQuotaMB" type="number" min="0" value="${esc(state.inviteQuotaPreset === 'custom' ? '512' : state.inviteQuotaPreset)}" class="input input-sm mono" />
+            </div>
           </div>
-          <div class="field" style="width:165px">
-            <label for="invExpiry">有效期</label>
-            <select id="invExpiry" class="select select-sm">
-              <option value="24">24 小时</option>
-              <option value="72" selected>72 小时 (3天)</option>
-              <option value="168">7 天</option>
-              <option value="720">30 天</option>
-              <option value="never">永久有效</option>
-            </select>
+
+          <div class="preset-row">
+            <div class="preset-chips">
+              <span class="preset-label">快捷配额：</span>
+              <button type="button" class="chip ${state.inviteQuotaPreset === '0' ? 'active' : ''}" data-quota-preset="0">默认 500 MB</button>
+              <button type="button" class="chip ${state.inviteQuotaPreset === '1024' ? 'active' : ''}" data-quota-preset="1024">1 GB</button>
+              <button type="button" class="chip ${state.inviteQuotaPreset === '2048' ? 'active' : ''}" data-quota-preset="2048">2 GB</button>
+              <button type="button" class="chip ${state.inviteQuotaPreset === 'custom' ? 'active' : ''}" data-quota-preset="custom">自定义</button>
+            </div>
+            <button type="submit" id="createInviteSubmitBtn" class="btn btn-primary btn-sm">生成邀请码</button>
           </div>
-          <div class="field" style="width:155px">
-            <label for="invQuotaMB">自定义配额 MB (0=默认)</label>
-            <input id="invQuotaMB" type="number" min="0" value="0" class="input input-sm mono" />
-          </div>
-          <button type="submit" class="btn btn-primary btn-sm" style="height:34px">生成邀请码</button>
         </form>
+        ${issuedBannerHTML}
       </div>` : ''}
 
       <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">已签发邀请码</h3>
+            <p class="card-subtitle">按签发时间倒序排列 · 支持搜索 Token、备注或已绑定空间</p>
+          </div>
+          <span class="badge badge-neutral mono">共 ${esc(counts.all)} 条</span>
+        </div>
         <div class="toolbar" style="margin-bottom:14px">
-          <div class="chip-group">
-            ${renderChip('inviteFilter', 'all', '全部 (' + state.invites.length + ')', state.inviteFilter)}
-            ${renderChip('inviteFilter', 'active', '可用', state.inviteFilter)}
-            ${renderChip('inviteFilter', 'used', '已使用', state.inviteFilter)}
-            ${renderChip('inviteFilter', 'expired', '已过期', state.inviteFilter)}
-            ${renderChip('inviteFilter', 'revoked', '已吊销', state.inviteFilter)}
+          <div class="toolbar-group">
+            ${renderSearchBox('inviteSearchInput', '搜索邀请码、备注或空间 ID...', state.inviteQuery)}
+            <div class="chip-group">
+              ${renderChip('inviteFilter', 'all', '全部', state.inviteFilter, counts.all)}
+              ${renderChip('inviteFilter', 'active', '可用', state.inviteFilter, counts.active)}
+              ${renderChip('inviteFilter', 'used', '已使用', state.inviteFilter, counts.used)}
+              ${renderChip('inviteFilter', 'expired', '已过期', state.inviteFilter, counts.expired)}
+              ${renderChip('inviteFilter', 'revoked', '已吊销', state.inviteFilter, counts.revoked)}
+            </div>
           </div>
         </div>
-        ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr>
-            <th>邀请码 Token</th><th>备注</th><th>配额</th><th>状态</th><th>有效期至</th><th>绑定空间</th><th>操作</th>
-          </tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>` : '<div class="empty-state">暂无邀请码记录</div>'}
+        <div id="invitesListMount"></div>
       </div>
     `;
+
+    renderInvitesListOnly();
+
+    const searchInp = $('inviteSearchInput');
+    if (searchInp) {
+      searchInp.addEventListener('input', (e) => {
+        state.inviteQuery = e.target.value;
+        syncClearBtn(searchInp);
+        renderInvitesListOnly();
+      });
+    }
+
+    const quotaInp = $('invQuotaMB');
+    if (quotaInp) {
+      quotaInp.addEventListener('input', () => {
+        const v = String(quotaInp.value || '').trim();
+        state.inviteQuotaPreset = (v === '0' || v === '1024' || v === '2048') ? v : 'custom';
+        document.querySelectorAll('[data-quota-preset]').forEach((el) => {
+          el.classList.toggle('active', el.getAttribute('data-quota-preset') === state.inviteQuotaPreset);
+        });
+      });
+    }
+
+    const dismissBtn = $('dismissIssuedBanner');
+    if (dismissBtn) {
+      dismissBtn.addEventListener('click', () => {
+        state.lastCreatedInvite = null;
+        renderInvites();
+      });
+    }
 
     const form = $('createInviteForm');
     if (form) {
@@ -1089,16 +1877,62 @@
         const body = { note, quotaBytes: quotaMB > 0 ? quotaMB * 1024 * 1024 : 0 };
         if (expVal === 'never') body.noExpiry = true;
         else body.expiresInHours = parseInt(expVal, 10) || 72;
+        const btn = $('createInviteSubmitBtn');
+        btn.disabled = true;
         try {
           const inv = await api('invites', { method: 'POST', body });
-          toast('邀请码已创建', 'ok');
-          copyText(inv.token, '新邀请码已自动复制到剪贴板');
-          loadInvites();
+          state.lastCreatedInvite = inv;
+          toast('邀请码已签发并复制到剪贴板', 'ok');
+          copyText(inv.token, '新邀请码已复制到剪贴板');
+          await loadInvites();
         } catch (err) {
           toast('创建邀请码失败：' + err.message, 'danger');
+          btn.disabled = false;
         }
       });
     }
+  }
+
+  function confirmRegModeChange(nextMode) {
+    if (nextMode === state.registrationMode) return;
+    const applyMode = async () => {
+      try {
+        await api('config', { method: 'PATCH', body: { registrationMode: nextMode } });
+        state.registrationMode = nextMode;
+        toast(`空间准入策略已切换为「${REG_MODE_LABELS[nextMode] || nextMode}」`, 'ok');
+        renderInvites();
+      } catch (err) {
+        toast('更新策略失败：' + err.message, 'danger');
+      }
+    };
+
+    if (nextMode === 'invite_only') {
+      applyMode();
+      return;
+    }
+
+    const isOpen = nextMode === 'open';
+    openModal({
+      title: isOpen ? '确认切换为「开放注册」模式？' : '确认切换为「关闭注册」模式？',
+      bodyHTML: `
+        <div class="alert ${isOpen ? 'alert-warn' : 'alert-danger'}">
+          ${isOpen
+            ? '切换为开放注册后，任何能够访问此中继地址的客户端都无需邀请码即可创建新加密空间并占用磁盘配额。'
+            : '切换为关闭注册后，所有新空间初始化请求（即使持有有效邀请码）都将被拒绝；现有空间仍可正常同步。'}
+        </div>
+        <p class="muted" style="margin:0;font-size:13px">该变更会立即持久化并写入管理操作审计日志。</p>
+      `,
+      footerHTML: `
+        <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
+        <button type="button" id="confirmRegModeBtn" class="btn ${isOpen ? 'btn-primary' : 'btn-danger'}">确认切换</button>
+      `,
+      onOpen: () => {
+        $('confirmRegModeBtn').addEventListener('click', async () => {
+          closeModal();
+          await applyMode();
+        });
+      }
+    });
   }
 
   function openRevokeInviteModal(token) {
@@ -1132,66 +1966,152 @@
 
   function renderPush() {
     const ps = state.pushStatus || { channels: [], configuredCount: 0, totalSent: 0, totalFailed: 0 };
+    const totalAll = (ps.totalSent || 0) + (ps.totalFailed || 0);
+    const overallRate = totalAll > 0 ? ((ps.totalSent / totalAll) * 100).toFixed(1) + '%' : '—';
+
     const cards = (ps.channels || []).map((ch) => {
+      const meta = PUSH_CHANNEL_META[ch.channel] || { title: ch.label || ch.channel, subtitle: '离线通知推送通道', icon: 'bell', envVars: [] };
+      const sent = ch.sent || 0;
+      const failed = ch.failed || 0;
+      const chTotal = sent + failed;
+      const rate = chTotal > 0 ? ((sent / chTotal) * 100).toFixed(1) + '%' : '—';
+      const sentColor = (ch.configured && sent > 0) ? 'var(--ok)' : 'var(--text-muted)';
+      const failedColor = failed > 0 ? 'var(--danger)' : 'var(--text-muted)';
+
       const detailEntries = Object.entries(ch.details || {});
-      const detailsHTML = detailEntries.length
-        ? detailEntries.map(([k, v]) => `<div class="kv-item"><div class="kv-key">${esc(k)}</div><div class="kv-val mono" style="font-size:12.5px">${esc(v)}</div></div>`).join('')
-        : '<div class="muted" style="font-size:12.5px">未配置服务端凭据（请通过启动环境变量接入）</div>';
+      const kvRows = detailEntries.length
+        ? `<div class="kv-list" style="margin-top:6px">${detailEntries.map(([k, v]) => {
+            const kLabel = PUSH_DETAIL_LABELS[k] || k;
+            const vDisplay = PUSH_DETAIL_VAL_LABELS[v] || v;
+            const isURL = /^https?:\/\//i.test(String(v));
+            return `<div class="kv-row">
+              <span class="kv-row-key">${esc(kLabel)}</span>
+              <span class="kv-row-val ${isURL || k.endsWith('Id') ? 'mono' : ''}" style="font-size:12.5px">
+                <span class="truncate" style="max-width:280px" title="${esc(v)}">${esc(vDisplay)}</span>
+                ${isURL ? renderCopyBtn(v, '复制端点地址') : ''}
+              </span>
+            </div>`;
+          }).join('')}</div>`
+        : `<div class="muted" style="font-size:12.5px;padding:12px 0 4px">尚未配置此通道的服务端凭据</div>`;
 
-      return `<div class="card" style="display:flex;flex-direction:column;gap:12px">
-        <div class="card-header" style="margin-bottom:0">
-          <div>
-            <h3 class="card-title">${esc(ch.label || ch.channel)}</h3>
-            <p class="card-subtitle mono">${esc(ch.channel)}</p>
+      const envHintHTML = (!ch.configured && meta.envVars && meta.envVars.length > 0)
+        ? `<details class="env-details">
+            <summary>配置环境变量说明</summary>
+            <div class="env-code-list">
+              ${meta.envVars.map((ev) => `<div class="env-code-row"><code>${esc(ev.key)}</code><span>${esc(ev.desc)}</span></div>`).join('')}
+            </div>
+          </details>`
+        : '';
+
+      return `<div class="card push-card">
+        <div class="push-card-head">
+          <div class="push-card-title-group">
+            <span class="kpi-icon-tile ${ch.configured ? 'tone-ok' : 'tone-neutral'}">${ICONS[meta.icon] || ICONS.bell}</span>
+            <div style="min-width:0">
+              <h3 class="card-title">${esc(meta.title)}</h3>
+              <p class="card-subtitle">${esc(meta.subtitle)}</p>
+            </div>
           </div>
-          ${ch.configured ? '<span class="badge badge-ok">已就绪</span>' : '<span class="badge badge-neutral">未配置</span>'}
+          ${ch.configured
+            ? '<span class="badge badge-ok"><span class="status-dot dot-ok"></span>已就绪</span>'
+            : '<span class="badge badge-neutral">未配置</span>'}
         </div>
 
-        <div class="grid-2" style="gap:10px">
-          <div class="kv-item"><div class="kv-key">投递成功</div><div class="kv-val mono num" style="color:var(--ok)">${esc(ch.sent || 0)}</div></div>
-          <div class="kv-item"><div class="kv-key">投递失败</div><div class="kv-val mono num" style="color:${ch.failed > 0 ? 'var(--danger)' : 'inherit'}">${esc(ch.failed || 0)}</div></div>
+        <div class="push-stats-strip">
+          <div class="push-stat">
+            <span class="push-stat-label">投递成功</span>
+            <span class="push-stat-val mono" style="color:${sentColor}">${esc(sent)}</span>
+          </div>
+          <div class="push-stat">
+            <span class="push-stat-label">投递失败</span>
+            <span class="push-stat-val mono" style="color:${failedColor}">${esc(failed)}</span>
+          </div>
+          <div class="push-stat">
+            <span class="push-stat-label">成功率</span>
+            <span class="push-stat-val mono" style="color:${chTotal > 0 ? 'var(--text)' : 'var(--text-muted)'}">${esc(rate)}</span>
+          </div>
         </div>
 
-        <div style="display:flex;flex-direction:column;gap:8px">${detailsHTML}</div>
+        ${kvRows}
+        ${envHintHTML}
 
-        <div class="muted mono" style="font-size:11.5px">最近成功：${esc(fmtTime(ch.lastSentAt))}</div>
-        ${ch.lastError ? `<div class="alert alert-danger" style="font-size:12px"><strong>最近错误 (${esc(fmtTime(ch.lastErrorAt))})：</strong><br/>${esc(ch.lastError)}</div>` : ''}
+        <div class="push-card-foot">
+          <span>最近成功投递</span>
+          <span class="mono">${esc(fmtTime(ch.lastSentAt))}</span>
+        </div>
+        ${ch.lastError ? `<div class="alert alert-danger" style="margin-top:10px;font-size:12px"><div><strong>最近异常 (${esc(fmtTime(ch.lastErrorAt))})：</strong><br/>${esc(ch.lastError)}</div></div>` : ''}
       </div>`;
     }).join('');
 
     $('viewContainer').innerHTML = `
-      <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-label">已就绪通道</div><div class="kpi-value">${esc(ps.configuredCount || 0)} / ${esc((ps.channels || []).length)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">累计投递成功</div><div class="kpi-value" style="color:var(--ok)">${esc(ps.totalSent || 0)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">累计投递失败</div><div class="kpi-value" style="color:${ps.totalFailed > 0 ? 'var(--danger)' : 'inherit'}">${esc(ps.totalFailed || 0)}</div></div>
+      <div class="kpi-grid-3">
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile">${ICONS.bell}</span>
+              <span class="kpi-label">已就绪推送通道</span>
+            </div>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${esc(ps.configuredCount || 0)}</span>
+            <span class="kpi-unit">/ ${esc((ps.channels || []).length)} 个通道</span>
+          </div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile ${(ps.totalSent || 0) > 0 ? 'tone-ok' : 'tone-neutral'}">${ICONS.send}</span>
+              <span class="kpi-label">累计投递成功</span>
+            </div>
+            <span class="badge badge-neutral mono">成功率 ${esc(overallRate)}</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" style="color:${(ps.totalSent || 0) > 0 ? 'var(--ok)' : 'var(--text)'}">${esc(ps.totalSent || 0)}</span>
+            <span class="kpi-unit">次</span>
+          </div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile ${(ps.totalFailed || 0) > 0 ? 'tone-danger' : 'tone-neutral'}">${ICONS.shield}</span>
+              <span class="kpi-label">累计投递失败</span>
+            </div>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value" style="color:${(ps.totalFailed || 0) > 0 ? 'var(--danger)' : 'var(--text)'}">${esc(ps.totalFailed || 0)}</span>
+            <span class="kpi-unit">次</span>
+          </div>
+        </div>
       </div>
+
       <div class="grid-2">${cards}</div>
     `;
   }
 
   // ==================== 6. Audit & Runtime Events ====================
   async function loadAuditSection() {
-    if (state.auditSubTab === 'audit') {
-      const qs = new URLSearchParams({ limit: '150' });
-      if (state.auditResultFilter) qs.set('result', state.auditResultFilter);
-      if (state.auditQuery.trim()) qs.set('q', state.auditQuery.trim());
-      const res = await api('audit?' + qs.toString());
-      state.auditEntries = res.entries || [];
-      state.auditTotal = res.total || 0;
-    } else {
-      const qs = new URLSearchParams({ limit: '150' });
-      if (state.eventSeverityFilter) qs.set('severity', state.eventSeverityFilter);
-      if (state.eventQuery.trim()) qs.set('q', state.eventQuery.trim());
-      const res = await api('events?' + qs.toString());
-      state.runtimeEvents = res.events || [];
-    }
+    const aqs = new URLSearchParams({ limit: '150' });
+    if (state.auditResultFilter) aqs.set('result', state.auditResultFilter);
+    if (state.auditQuery.trim()) aqs.set('q', state.auditQuery.trim());
+
+    const eqs = new URLSearchParams({ limit: '150' });
+    if (state.eventSeverityFilter) eqs.set('severity', state.eventSeverityFilter);
+    if (state.eventQuery.trim()) eqs.set('q', state.eventQuery.trim());
+
+    const [auditRes, eventsRes] = await Promise.all([
+      api('audit?' + aqs.toString()),
+      api('events?' + eqs.toString())
+    ]);
+    state.auditEntries = auditRes.entries || [];
+    state.auditTotal = auditRes.total || 0;
+    state.runtimeEvents = eventsRes.events || [];
     renderAuditSection();
   }
 
   function renderResultBadge(result) {
     if (result === 'ok') return '<span class="badge badge-ok">成功</span>';
     if (result === 'denied') return '<span class="badge badge-warn">拒绝</span>';
-    return `<span class="badge badge-danger">${esc(result || 'error')}</span>`;
+    return `<span class="badge badge-danger">${esc(result === 'error' ? '失败' : (result || '失败'))}</span>`;
   }
 
   function renderSeverityBadge(sev) {
@@ -1200,44 +2120,70 @@
     return `<span class="badge badge-info">${esc((sev || 'info').toUpperCase())}</span>`;
   }
 
+  function getFilteredAuditEntries() {
+    if (!state.auditCategoryFilter) return state.auditEntries;
+    return state.auditEntries.filter((a) => actionMeta(a.action).cat === state.auditCategoryFilter);
+  }
+
   function renderAuditSection() {
     const isAudit = state.auditSubTab === 'audit';
     let bodyHTML = '';
+
     if (isAudit) {
-      const rows = state.auditEntries.map((a) => `<tr>
-        <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(a.timestamp))}</td>
-        <td><strong>${esc(a.actor || '—')}</strong><div class="mono muted" style="font-size:11px">${esc(a.actorRole || '')}</div></td>
-        <td class="mono">${esc(a.action)}</td>
-        <td class="mono" style="font-size:12px">${esc(a.target || '—')}</td>
-        <td class="mono muted" style="font-size:12px">${esc(a.ip || '—')}</td>
-        <td>${renderResultBadge(a.result)}</td>
-        <td class="secondary" style="font-size:12.5px">${esc(a.detail || '—')}</td>
-      </tr>`).join('');
+      const list = getFilteredAuditEntries();
+      const rows = list.map((a, idx) => {
+        const am = actionMeta(a.action);
+        return `<tr class="clickable" data-inspect-audit="${idx}">
+          <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(a.timestamp))}</td>
+          <td>
+            <div style="font-weight:600">${esc(a.actor || '—')}</div>
+            <div class="muted" style="font-size:11.5px">${esc(roleLabel(a.actorRole))}</div>
+          </td>
+          <td>
+            <span class="badge ${am.tone}">${esc(am.label)}</span>
+            <span class="muted" style="font-size:11.5px;margin-left:5px">${esc(am.catLabel)}</span>
+          </td>
+          <td class="mono" style="font-size:12px" title="${esc(a.target || '')}">${esc(shortID(a.target || '—', 16, 6))}</td>
+          <td class="mono muted" style="font-size:12px">${esc(a.ip || '—')}</td>
+          <td>${renderResultBadge(a.result)}</td>
+          <td class="secondary" style="font-size:12.5px;max-width:260px"><div class="truncate" title="${esc(a.detail || '')}">${esc(a.detail || '—')}</div></td>
+        </tr>`;
+      }).join('');
 
       bodyHTML = `
         <div class="toolbar" style="margin-bottom:14px">
           <div class="toolbar-group">
-            <input id="auditSearchInput" type="search" class="input input-sm" style="width:240px" placeholder="检索操作者 / 动作 / 目标 / IP..." value="${esc(state.auditQuery)}" />
-            <select id="auditResultSel" class="select select-sm" style="width:130px">
-              <option value="">全部结果</option>
-              <option value="ok" ${state.auditResultFilter === 'ok' ? 'selected' : ''}>成功 (ok)</option>
-              <option value="denied" ${state.auditResultFilter === 'denied' ? 'selected' : ''}>拒绝 (denied)</option>
-              <option value="error" ${state.auditResultFilter === 'error' ? 'selected' : ''}>错误 (error)</option>
+            ${renderSearchBox('auditSearchInput', '检索操作人 / 动作 / 目标 / IP...', state.auditQuery)}
+            <select id="auditCatSel" class="select select-sm" style="width:136px" aria-label="按模块筛选">
+              ${AUDIT_CATEGORIES.map((c) => `<option value="${esc(c.id)}" ${state.auditCategoryFilter === c.id ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}
             </select>
-            <button type="button" id="auditFilterGo" class="btn btn-secondary btn-sm">筛选</button>
+            <select id="auditResultSel" class="select select-sm" style="width:124px" aria-label="按结果筛选">
+              <option value="">全部结果</option>
+              <option value="ok" ${state.auditResultFilter === 'ok' ? 'selected' : ''}>成功</option>
+              <option value="denied" ${state.auditResultFilter === 'denied' ? 'selected' : ''}>拒绝</option>
+              <option value="error" ${state.auditResultFilter === 'error' ? 'selected' : ''}>失败</option>
+            </select>
+            <button type="button" id="auditFilterGo" class="btn btn-secondary btn-sm">查询</button>
+            <button type="button" id="auditFilterReset" class="btn btn-ghost btn-sm">重置</button>
           </div>
-          <span class="muted" style="font-size:12px">总保留上限 2000 条 · 当前总计 ${esc(state.auditTotal)} 条</span>
+          <div class="toolbar-group">
+            <span class="muted" style="font-size:12px">展示 ${esc(list.length)} / 总计 ${esc(state.auditTotal)} 条</span>
+            <button type="button" id="exportAuditBtn" class="btn btn-secondary btn-sm">${ICONS.download}<span>导出 JSON</span></button>
+          </div>
         </div>
         ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>IP</th><th>结果</th><th>详情</th></tr></thead>
+          <thead><tr><th>时间</th><th>操作人</th><th>管理动作</th><th>目标对象</th><th>来源 IP</th><th>结果</th><th>详情摘要</th></tr></thead>
           <tbody>${rows}</tbody>
-        </table></div>` : '<div class="empty-state">暂无匹配的操作审计记录</div>'}
+        </table></div>` : `<div class="empty-state" style="padding:36px 16px">
+          <div class="empty-title">暂无匹配的操作审计记录</div>
+          <div class="empty-desc">尝试清空搜索条件或放宽筛选范围。</div>
+        </div>`}
       `;
     } else {
-      const rows = state.runtimeEvents.map((e) => `<tr>
+      const rows = state.runtimeEvents.map((e, idx) => `<tr class="clickable" data-inspect-event="${idx}">
         <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(e.timestamp))}</td>
         <td>${renderSeverityBadge(e.severity)}</td>
-        <td><span class="badge badge-neutral mono">${esc(e.category)}</span></td>
+        <td><span class="badge badge-neutral">${esc(EVENT_CAT_LABELS[e.category] || e.category || '系统')}</span></td>
         <td class="mono" style="font-size:12px">${esc(e.code || '—')}</td>
         <td class="mono muted" style="font-size:12px">${esc(e.source || '—')}</td>
         <td style="font-size:13px">${esc(e.message)}</td>
@@ -1246,31 +2192,45 @@
       bodyHTML = `
         <div class="toolbar" style="margin-bottom:14px">
           <div class="toolbar-group">
-            <input id="eventSearchInput" type="search" class="input input-sm" style="width:240px" placeholder="检索分类 / 错误码 / 来源 / 描述..." value="${esc(state.eventQuery)}" />
-            <select id="eventSevSel" class="select select-sm" style="width:130px">
+            ${renderSearchBox('eventSearchInput', '检索分类 / 事件码 / 来源 / 描述...', state.eventQuery)}
+            <select id="eventSevSel" class="select select-sm" style="width:128px" aria-label="按级别筛选">
               <option value="">全部级别</option>
               <option value="error" ${state.eventSeverityFilter === 'error' ? 'selected' : ''}>ERROR</option>
               <option value="warn" ${state.eventSeverityFilter === 'warn' ? 'selected' : ''}>WARN</option>
               <option value="info" ${state.eventSeverityFilter === 'info' ? 'selected' : ''}>INFO</option>
             </select>
-            <button type="button" id="eventFilterGo" class="btn btn-secondary btn-sm">筛选</button>
+            <button type="button" id="eventFilterGo" class="btn btn-secondary btn-sm">查询</button>
+            <button type="button" id="eventFilterReset" class="btn btn-ghost btn-sm">重置</button>
           </div>
-          <span class="muted" style="font-size:12px">内存环形缓冲（最近 500 条）</span>
+          <div class="toolbar-group">
+            <span class="muted" style="font-size:12px">内存环形缓冲（最近 500 条）</span>
+            <button type="button" id="exportEventsBtn" class="btn btn-secondary btn-sm">${ICONS.download}<span>导出 JSON</span></button>
+          </div>
         </div>
         ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>事件码</th><th>来源</th><th>详情</th></tr></thead>
+          <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>事件码</th><th>来源</th><th>事件描述</th></tr></thead>
           <tbody>${rows}</tbody>
-        </table></div>` : '<div class="empty-state">暂无运行时安全或异常事件</div>'}
+        </table></div>` : `<div class="empty-state" style="padding:36px 16px">
+          <div class="empty-title">暂无运行时安全或异常事件</div>
+          <div class="empty-desc">服务运行平稳，当前未记录告警或异常日志。</div>
+        </div>`}
       `;
     }
 
     $('viewContainer').innerHTML = `
       <div class="card">
-        <div class="toolbar" style="margin-bottom:16px">
+        <div class="toolbar" style="margin-bottom:18px">
           <div class="segmented">
-            <button type="button" class="seg-btn ${isAudit ? 'active' : ''}" data-audit-tab="audit">管理操作审计</button>
-            <button type="button" class="seg-btn ${!isAudit ? 'active' : ''}" data-audit-tab="events">运行异常与安全事件</button>
+            <button type="button" class="seg-btn ${isAudit ? 'active' : ''}" data-audit-tab="audit">
+              <span>管理操作审计</span>
+              <span class="seg-count">${esc(state.auditTotal)}</span>
+            </button>
+            <button type="button" class="seg-btn ${!isAudit ? 'active' : ''}" data-audit-tab="events">
+              <span>运行异常与安全事件</span>
+              <span class="seg-count">${esc(state.runtimeEvents.length)}</span>
+            </button>
           </div>
+          <span class="muted" style="font-size:12px">点击任意行可检视完整结构化日志</span>
         </div>
         ${bodyHTML}
       </div>
@@ -1284,7 +2244,21 @@
       };
       $('auditFilterGo').addEventListener('click', go);
       $('auditResultSel').addEventListener('change', go);
+      $('auditCatSel').addEventListener('change', (e) => {
+        state.auditCategoryFilter = e.target.value;
+        renderAuditSection();
+      });
+      $('auditSearchInput').addEventListener('input', (e) => syncClearBtn(e.target));
       $('auditSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      $('auditFilterReset').addEventListener('click', () => {
+        state.auditQuery = '';
+        state.auditCategoryFilter = '';
+        state.auditResultFilter = '';
+        loadAuditSection();
+      });
+      $('exportAuditBtn').addEventListener('click', () => {
+        downloadJSON(`starhelm-audit-${Date.now()}.json`, getFilteredAuditEntries());
+      });
     } else {
       const go = () => {
         state.eventQuery = $('eventSearchInput').value;
@@ -1293,8 +2267,77 @@
       };
       $('eventFilterGo').addEventListener('click', go);
       $('eventSevSel').addEventListener('change', go);
+      $('eventSearchInput').addEventListener('input', (e) => syncClearBtn(e.target));
       $('eventSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      $('eventFilterReset').addEventListener('click', () => {
+        state.eventQuery = '';
+        state.eventSeverityFilter = '';
+        loadAuditSection();
+      });
+      $('exportEventsBtn').addEventListener('click', () => {
+        downloadJSON(`starhelm-events-${Date.now()}.json`, state.runtimeEvents);
+      });
     }
+  }
+
+  function openAuditInspectModal(entry) {
+    if (!entry) return;
+    const am = actionMeta(entry.action);
+    const jsonStr = JSON.stringify(entry, null, 2);
+    openModal({
+      title: `审计详情 · ${am.label}`,
+      bodyHTML: `
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-row-key">操作时间</span><span class="kv-row-val mono">${esc(fmtTime(entry.timestamp))}</span></div>
+          <div class="kv-row"><span class="kv-row-key">操作人</span><span class="kv-row-val"><strong>${esc(entry.actor || '—')}</strong> <span class="badge badge-neutral">${esc(roleLabel(entry.actorRole))}</span></span></div>
+          <div class="kv-row"><span class="kv-row-key">管理动作</span><span class="kv-row-val"><span class="badge ${am.tone}">${esc(am.label)}</span> <span class="mono muted" style="font-size:12px">${esc(entry.action)}</span></span></div>
+          <div class="kv-row"><span class="kv-row-key">目标对象</span><span class="kv-row-val mono">${esc(entry.target || '—')}${entry.target ? renderCopyBtn(entry.target, '复制目标') : ''}</span></div>
+          <div class="kv-row"><span class="kv-row-key">来源 IP</span><span class="kv-row-val mono">${esc(entry.ip || '—')}</span></div>
+          <div class="kv-row"><span class="kv-row-key">执行结果</span><span class="kv-row-val">${renderResultBadge(entry.result)}</span></div>
+          <div class="kv-row"><span class="kv-row-key">详情说明</span><span class="kv-row-val">${esc(entry.detail || '—')}</span></div>
+        </div>
+        <div class="field">
+          <label>原始 JSON 载荷</label>
+          <pre class="json-pre">${esc(jsonStr)}</pre>
+        </div>
+      `,
+      footerHTML: `
+        <button type="button" class="btn btn-secondary" id="copyInspectJsonBtn">${ICONS.copy}<span>复制 JSON</span></button>
+        <button type="button" class="btn btn-primary" data-modal-cancel>关闭</button>
+      `,
+      onOpen: () => {
+        $('copyInspectJsonBtn').addEventListener('click', () => copyText(jsonStr, '已复制审计 JSON'));
+      }
+    });
+  }
+
+  function openEventInspectModal(ev) {
+    if (!ev) return;
+    const jsonStr = JSON.stringify(ev, null, 2);
+    openModal({
+      title: `运行事件详情 · ${ev.code || ev.category || 'EVENT'}`,
+      bodyHTML: `
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-row-key">发生时间</span><span class="kv-row-val mono">${esc(fmtTime(ev.timestamp))}</span></div>
+          <div class="kv-row"><span class="kv-row-key">严重级别</span><span class="kv-row-val">${renderSeverityBadge(ev.severity)}</span></div>
+          <div class="kv-row"><span class="kv-row-key">事件分类</span><span class="kv-row-val"><span class="badge badge-neutral">${esc(EVENT_CAT_LABELS[ev.category] || ev.category || '系统')}</span></span></div>
+          <div class="kv-row"><span class="kv-row-key">事件码</span><span class="kv-row-val mono">${esc(ev.code || '—')}</span></div>
+          <div class="kv-row"><span class="kv-row-key">来源</span><span class="kv-row-val mono">${esc(ev.source || '—')}</span></div>
+          <div class="kv-row"><span class="kv-row-key">描述信息</span><span class="kv-row-val">${esc(ev.message || '—')}</span></div>
+        </div>
+        <div class="field">
+          <label>原始 JSON 载荷</label>
+          <pre class="json-pre">${esc(jsonStr)}</pre>
+        </div>
+      `,
+      footerHTML: `
+        <button type="button" class="btn btn-secondary" id="copyEventJsonBtn">${ICONS.copy}<span>复制 JSON</span></button>
+        <button type="button" class="btn btn-primary" data-modal-cancel>关闭</button>
+      `,
+      onOpen: () => {
+        $('copyEventJsonBtn').addEventListener('click', () => copyText(jsonStr, '已复制事件 JSON'));
+      }
+    });
   }
 
   // ==================== 7. Users & RBAC Roles ====================
@@ -1314,6 +2357,70 @@
     renderRBACSection();
   }
 
+  function renderUsersListOnly() {
+    const mount = $('usersListMount');
+    if (!mount) return;
+    const canUsersWrite = hasPerm('users:write');
+    const q = state.userQuery.trim().toLowerCase();
+
+    const filtered = state.users.filter((u) => {
+      if (state.userFilter === 'enabled' && !u.enabled) return false;
+      if (state.userFilter === 'disabled' && u.enabled) return false;
+      if (state.userFilter === 'must_change' && !u.mustChangePassword) return false;
+      if (q) {
+        const hay = `${u.username || ''} ${u.displayName || ''} ${roleLabel(u.roleId, u.roleName)}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      mount.innerHTML = `<div class="empty-state" style="padding:32px 16px"><div class="empty-title">暂无匹配的控制台用户</div></div>`;
+      return;
+    }
+
+    const rows = filtered.map((u) => {
+      const isSelf = state.user && u.id === state.user.id;
+      const initial = (u.displayName || u.username || 'U').slice(0, 1).toUpperCase();
+      return `<tr>
+        <td>
+          <div class="user-cell">
+            <span class="user-avatar-sm">${esc(initial)}</span>
+            <div>
+              <div style="font-weight:600;display:flex;align-items:center;gap:6px">
+                <span>${esc(u.username)}</span>
+                ${isSelf ? '<span class="badge badge-accent">当前账号</span>' : ''}
+              </div>
+              <div class="muted" style="font-size:12px">${esc(u.displayName || '未设置显示名')}</div>
+            </div>
+          </div>
+        </td>
+        <td><span class="badge ${u.roleId === 'super_admin' ? 'badge-accent' : 'badge-neutral'}">${esc(roleLabel(u.roleId, u.roleName))}</span></td>
+        <td>
+          <div class="toolbar-group" style="gap:5px">
+            ${u.enabled ? '<span class="badge badge-ok">已启用</span>' : '<span class="badge badge-danger">已禁用</span>'}
+            ${u.mustChangePassword ? '<span class="badge badge-warn">需改密</span>' : ''}
+          </div>
+        </td>
+        <td class="mono num">${esc(u.activeSessions || 0)}</td>
+        <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(u.lastLoginAt))}</td>
+        <td>
+          ${canUsersWrite ? `<div class="action-row">
+            <button type="button" class="btn btn-secondary btn-xs" data-user-edit="${esc(u.id)}">编辑</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-user-toggle="${esc(u.id)}" data-enabled="${u.enabled ? '1' : '0'}" ${isSelf ? 'disabled title="当前登录账号不可禁用自身"' : ''}>${u.enabled ? '禁用' : '启用'}</button>
+            <button type="button" class="btn btn-warn-ghost btn-xs" data-user-reset="${esc(u.id)}">重置密码</button>
+            <button type="button" class="btn btn-danger-ghost btn-xs" data-user-delete="${esc(u.id)}" ${isSelf ? 'disabled title="当前登录账号不可删除自身"' : ''}>删除</button>
+          </div>` : '<span class="muted">只读</span>'}
+        </td>
+      </tr>`;
+    }).join('');
+
+    mount.innerHTML = `<div class="table-wrap"><table class="table">
+      <thead><tr><th>账号 / 显示名</th><th>分配角色</th><th>账号状态</th><th>活跃会话</th><th>最近登录</th><th>操作</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+  }
+
   function renderRBACSection() {
     const canUsersRead = hasPerm('users:read');
     const canUsersWrite = hasPerm('users:write');
@@ -1323,81 +2430,93 @@
 
     let bodyHTML = '';
     if (isUsers && canUsersRead) {
-      const rows = state.users.map((u) => {
-        const isSelf = state.user && u.id === state.user.id;
-        return `<tr>
-          <td>
-            <div style="font-weight:600">${esc(u.username)} ${isSelf ? '<span class="badge badge-accent">当前账号</span>' : ''}</div>
-            <div class="muted" style="font-size:12px">${esc(u.displayName || '—')}</div>
-          </td>
-          <td><span class="badge ${u.roleId === 'super_admin' ? 'badge-accent' : 'badge-neutral'}">${esc(u.roleName || u.roleId)}</span></td>
-          <td>
-            ${u.enabled ? '<span class="badge badge-ok">已启用</span>' : '<span class="badge badge-danger">已禁用</span>'}
-            ${u.mustChangePassword ? '<span class="badge badge-warn" style="margin-left:4px">需改密</span>' : ''}
-          </td>
-          <td class="mono num">${esc(u.activeSessions || 0)}</td>
-          <td class="mono muted" style="font-size:12px">${esc(fmtTime(u.lastLoginAt))}</td>
-          <td>
-            ${canUsersWrite ? `<div class="action-row">
-              <button type="button" class="btn btn-secondary btn-xs" data-user-edit="${esc(u.id)}">编辑</button>
-              <button type="button" class="btn btn-secondary btn-xs" data-user-toggle="${esc(u.id)}" data-enabled="${u.enabled ? '1' : '0'}" ${isSelf ? 'disabled title="当前登录账号不可自禁用"' : ''}>${u.enabled ? '禁用' : '启用'}</button>
-              <button type="button" class="btn btn-warn-ghost btn-xs" data-user-reset="${esc(u.id)}">重置密码</button>
-              <button type="button" class="btn btn-danger-ghost btn-xs" data-user-delete="${esc(u.id)}" ${isSelf ? 'disabled title="当前登录账号不可自删除"' : ''}>删除</button>
-            </div>` : '<span class="muted">只读</span>'}
-          </td>
-        </tr>`;
-      }).join('');
+      let enabledCnt = 0, disabledCnt = 0, mustChangeCnt = 0;
+      for (const u of state.users) {
+        if (u.enabled) enabledCnt++; else disabledCnt++;
+        if (u.mustChangePassword) mustChangeCnt++;
+      }
 
       bodyHTML = `
+        <div class="alert alert-accent" style="margin-bottom:16px">
+          <span class="alert-icon">${ICONS.shield}</span>
+          <span>安全策略：禁用、删除账号或变更所属角色会<strong>立即吊销该账号的所有活跃会话</strong>，强制重新鉴权。</span>
+        </div>
         <div class="toolbar" style="margin-bottom:14px">
-          <span class="muted" style="font-size:12.5px">禁用、删除或变更角色会立即吊销该账号所有活跃会话。</span>
+          <div class="toolbar-group">
+            ${renderSearchBox('userSearchInput', '搜索用户名、显示名或角色...', state.userQuery)}
+            <div class="chip-group">
+              ${renderChip('userFilter', 'all', '全部', state.userFilter, state.users.length)}
+              ${renderChip('userFilter', 'enabled', '已启用', state.userFilter, enabledCnt)}
+              ${renderChip('userFilter', 'disabled', '已禁用', state.userFilter, disabledCnt)}
+              ${renderChip('userFilter', 'must_change', '需改密', state.userFilter, mustChangeCnt)}
+            </div>
+          </div>
           ${canUsersWrite ? '<button type="button" id="addUserBtn" class="btn btn-primary btn-sm">+ 新增用户</button>' : ''}
         </div>
-        ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr><th>账号 / 昵称</th><th>角色</th><th>状态</th><th>活跃会话</th><th>最近登录</th><th>操作</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>` : '<div class="empty-state">暂无用户</div>'}
+        <div id="usersListMount"></div>
       `;
     } else if (canRolesRead) {
-      const cards = state.roles.map((r) => `
-        <div class="card" style="display:flex;flex-direction:column;gap:10px">
-          <div class="card-header" style="margin-bottom:0">
+      const cards = state.roles.map((r) => {
+        const permBadges = (r.permissions || []).map((p) =>
+          `<span class="badge badge-neutral badge-tag" title="${esc(p)}">${esc(permLabel(p))}</span>`
+        ).join('');
+        return `<div class="role-card">
+          <div class="role-card-head">
             <div>
-              <h4 class="card-title">${esc(r.name)} ${r.builtin ? '<span class="badge badge-neutral">系统内置</span>' : '<span class="badge badge-accent">自定义</span>'}</h4>
-              <p class="card-subtitle mono">${esc(r.id)} · ${esc(r.userCount || 0)} 名用户</p>
+              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+                <h4 class="card-title">${esc(roleLabel(r.id, r.name))}</h4>
+                ${r.builtin ? '<span class="badge badge-neutral">系统内置</span>' : '<span class="badge badge-accent">自定义</span>'}
+              </div>
+              <div class="muted" style="font-size:12px;margin-top:3px">已绑定 <strong>${esc(r.userCount || 0)}</strong> 名用户 · 共 ${esc((r.permissions || []).length)} 项权限</div>
             </div>
             ${canRolesWrite && !r.builtin ? `<div class="action-row">
-              <button type="button" class="btn btn-secondary btn-xs" data-role-edit="${esc(r.id)}">编辑权限</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-role-edit="${esc(r.id)}">编辑</button>
               <button type="button" class="btn btn-danger-ghost btn-xs" data-role-delete="${esc(r.id)}">删除</button>
             </div>` : ''}
           </div>
-          <div class="secondary" style="font-size:12.5px">${esc(r.description || '无描述')}</div>
-          <div class="toolbar-group" style="gap:5px">
-            ${(r.permissions || []).map((p) => `<span class="badge badge-neutral mono" style="font-size:11px">${esc(p)}</span>`).join('') || '<span class="muted">无权限</span>'}
+          <div class="secondary" style="font-size:12.5px;line-height:1.5">${esc(r.description || '未填写角色描述')}</div>
+          <div class="role-perm-wrap">
+            ${permBadges || '<span class="muted" style="font-size:12px">未授予任何权限</span>'}
           </div>
-        </div>
-      `).join('');
+        </div>`;
+      }).join('');
 
       bodyHTML = `
+        <div class="alert alert-accent" style="margin-bottom:16px">
+          <span class="alert-icon">${ICONS.shield}</span>
+          <span>系统内置角色（超级管理员 / 运维管理员 / 只读审计员）受保护不可修改或删除；可按需创建细粒度自定义角色。</span>
+        </div>
         <div class="toolbar" style="margin-bottom:14px">
-          <span class="muted" style="font-size:12.5px">系统内置角色（super_admin / operator / viewer）受保护不可删除或修改，可按需创建细粒度自定义角色。</span>
+          <span class="muted" style="font-size:12.5px">共 ${esc(state.roles.length)} 个角色</span>
           ${canRolesWrite ? '<button type="button" id="addRoleBtn" class="btn btn-primary btn-sm">+ 新增自定义角色</button>' : ''}
         </div>
-        <div class="grid-2">${cards}</div>
+        <div class="roles-grid">${cards}</div>
       `;
     }
 
     $('viewContainer').innerHTML = `
       <div class="card">
-        <div class="toolbar" style="margin-bottom:16px">
+        <div class="toolbar" style="margin-bottom:18px">
           <div class="segmented">
-            ${canUsersRead ? `<button type="button" class="seg-btn ${isUsers ? 'active' : ''}" data-rbac-tab="users">用户管理 (${esc(state.users.length)})</button>` : ''}
-            ${canRolesRead ? `<button type="button" class="seg-btn ${!isUsers ? 'active' : ''}" data-rbac-tab="roles">角色与权限 (${esc(state.roles.length)})</button>` : ''}
+            ${canUsersRead ? `<button type="button" class="seg-btn ${isUsers ? 'active' : ''}" data-rbac-tab="users"><span>用户管理</span><span class="seg-count">${esc(state.users.length)}</span></button>` : ''}
+            ${canRolesRead ? `<button type="button" class="seg-btn ${!isUsers ? 'active' : ''}" data-rbac-tab="roles"><span>角色与权限</span><span class="seg-count">${esc(state.roles.length)}</span></button>` : ''}
           </div>
         </div>
         ${bodyHTML}
       </div>
     `;
+
+    if (isUsers && canUsersRead) {
+      renderUsersListOnly();
+      const inp = $('userSearchInput');
+      if (inp) {
+        inp.addEventListener('input', (e) => {
+          state.userQuery = e.target.value;
+          syncClearBtn(inp);
+          renderUsersListOnly();
+        });
+      }
+    }
 
     const addUserBtn = $('addUserBtn');
     if (addUserBtn) addUserBtn.addEventListener('click', openCreateUserModal);
@@ -1406,13 +2525,13 @@
   }
 
   function openCreateUserModal() {
-    const roleOptions = state.roles.map((r) => `<option value="${esc(r.id)}">${esc(r.name)} (${esc(r.id)})</option>`).join('');
+    const roleOptions = state.roles.map((r) => `<option value="${esc(r.id)}">${esc(roleLabel(r.id, r.name))}</option>`).join('');
     openModal({
       title: '新增控制台用户',
       bodyHTML: `
         <div class="field">
           <label for="newUserUsername">用户名</label>
-          <input id="newUserUsername" class="input" placeholder="2-64 位字母数字及 . _ -" />
+          <input id="newUserUsername" class="input" placeholder="2-64 位字母、数字及 . _ -" />
         </div>
         <div class="field">
           <label for="newUserDisplay">显示名称</label>
@@ -1426,8 +2545,8 @@
           <label for="newUserPassword">初始密码（至少 8 位）</label>
           <input id="newUserPassword" type="password" class="input" placeholder="至少 8 个字符" autocomplete="new-password" />
         </div>
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
-          <input id="newUserMustChange" type="checkbox" checked />
+        <label class="check-label">
+          <input id="newUserMustChange" type="checkbox" class="check-input" checked />
           <span>要求该用户首次登录时强制修改密码</span>
         </label>
       `,
@@ -1462,7 +2581,7 @@
   function openEditUserModal(userID) {
     const u = state.users.find((x) => x.id === userID);
     if (!u) return;
-    const roleOptions = state.roles.map((r) => `<option value="${esc(r.id)}" ${r.id === u.roleId ? 'selected' : ''}>${esc(r.name)} (${esc(r.id)})</option>`).join('');
+    const roleOptions = state.roles.map((r) => `<option value="${esc(r.id)}" ${r.id === u.roleId ? 'selected' : ''}>${esc(roleLabel(r.id, r.name))}</option>`).join('');
     openModal({
       title: '编辑用户 · ' + u.username,
       bodyHTML: `
@@ -1478,7 +2597,7 @@
       `,
       footerHTML: `
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
-        <button type="button" id="submitEditUserBtn" class="btn btn-primary">保存</button>
+        <button type="button" id="submitEditUserBtn" class="btn btn-primary">保存修改</button>
       `,
       onOpen: () => {
         $('submitEditUserBtn').addEventListener('click', async () => {
@@ -1529,7 +2648,7 @@
                   <label>一次性临时密码</label>
                   <div class="toolbar-group">
                     <input class="input mono" value="${esc(res.temporaryPassword)}" readonly style="flex:1" />
-                    <button type="button" id="copyTempPwBtn" class="btn btn-primary btn-sm">复制密码</button>
+                    <button type="button" id="copyTempPwBtn" class="btn btn-primary btn-sm">${ICONS.copy}<span>复制密码</span></button>
                   </div>
                 </div>
               `,
@@ -1575,22 +2694,33 @@
   function openRoleEditorModal(roleObj) {
     const isEdit = Boolean(roleObj);
     const selectedSet = new Set(roleObj ? (roleObj.permissions || []) : ['overview:read']);
-    const groups = {};
-    for (const d of state.permissionDefs) {
-      if (!groups[d.group]) groups[d.group] = [];
-      groups[d.group].push(d);
-    }
-    const matrixHTML = Object.entries(groups).map(([grpName, defs]) => `
-      <div class="perm-group">
-        <div class="perm-group-title">${esc(grpName)}</div>
-        <div class="perm-items">
-          ${defs.map((d) => `<label class="perm-check">
-            <input type="checkbox" name="rolePerm" value="${esc(d.key)}" ${selectedSet.has(d.key) ? 'checked' : ''} />
-            <span>${esc(d.label)}<span class="perm-key">${esc(d.key)}</span></span>
-          </label>`).join('')}
+    const validKeySet = new Set((state.permissionDefs || []).map((d) => d.key));
+    const defMap = {};
+    for (const d of (state.permissionDefs || [])) defMap[d.key] = d;
+
+    const matrixHTML = PERM_GROUPS.map((grp, gIdx) => {
+      const keys = grp.keys.filter((k) => validKeySet.size === 0 || validKeySet.has(k));
+      if (!keys.length) return '';
+      return `<div class="perm-group" data-perm-group="${gIdx}">
+        <div class="perm-group-head">
+          <span class="perm-group-title">${esc(grp.name)}</span>
+          <button type="button" class="btn btn-ghost btn-xs" data-toggle-group="${gIdx}">全选</button>
         </div>
-      </div>
-    `).join('');
+        <div class="perm-items">
+          ${keys.map((k) => {
+            const label = permLabel(k);
+            const desc = defMap[k] && defMap[k].label !== label ? defMap[k].label : k;
+            return `<label class="check-label">
+              <input type="checkbox" class="check-input" name="rolePerm" value="${esc(k)}" ${selectedSet.has(k) ? 'checked' : ''} />
+              <span>
+                <span style="font-weight:500">${esc(label)}</span>
+                <span class="perm-key">${esc(desc)}</span>
+              </span>
+            </label>`;
+          }).join('')}
+        </div>
+      </div>`;
+    }).join('');
 
     openModal({
       title: isEdit ? `编辑自定义角色 · ${roleObj.name}` : '新增自定义角色',
@@ -1611,7 +2741,10 @@
           <input id="roleDescInput" class="input" value="${esc(roleObj ? (roleObj.description || '') : '')}" placeholder="简述该角色的适用场景与权限边界" />
         </div>
         <div class="field">
-          <label>权限矩阵</label>
+          <div class="toolbar">
+            <label>权限矩阵</label>
+            <span id="rolePermCounter" class="badge badge-accent mono">已选 ${selectedSet.size} 项权限</span>
+          </div>
           <div class="perm-groups">${matrixHTML}</div>
         </div>
       `,
@@ -1620,6 +2753,34 @@
         <button type="button" id="saveRoleBtn" class="btn btn-primary">${isEdit ? '保存权限' : '创建角色'}</button>
       `,
       onOpen: (bodyEl) => {
+        const updateCounter = () => {
+          const all = bodyEl.querySelectorAll('input[name="rolePerm"]');
+          const checked = bodyEl.querySelectorAll('input[name="rolePerm"]:checked');
+          const cEl = $('rolePermCounter');
+          if (cEl) cEl.textContent = `已选 ${checked.length} / ${all.length} 项权限`;
+          bodyEl.querySelectorAll('[data-perm-group]').forEach((grpEl) => {
+            const gInputs = grpEl.querySelectorAll('input[name="rolePerm"]');
+            const gChecked = grpEl.querySelectorAll('input[name="rolePerm"]:checked');
+            const toggleBtn = grpEl.querySelector('[data-toggle-group]');
+            if (toggleBtn) toggleBtn.textContent = gChecked.length === gInputs.length ? '取消全选' : '全选';
+          });
+        };
+        updateCounter();
+
+        bodyEl.addEventListener('change', (e) => {
+          if (e.target.name === 'rolePerm') updateCounter();
+        });
+        bodyEl.addEventListener('click', (e) => {
+          const btn = e.target.closest('[data-toggle-group]');
+          if (!btn) return;
+          const grpEl = bodyEl.querySelector(`[data-perm-group="${btn.getAttribute('data-toggle-group')}"]`);
+          if (!grpEl) return;
+          const inputs = Array.from(grpEl.querySelectorAll('input[name="rolePerm"]'));
+          const allChecked = inputs.every((i) => i.checked);
+          inputs.forEach((i) => { i.checked = !allChecked; });
+          updateCounter();
+        });
+
         $('saveRoleBtn').addEventListener('click', async () => {
           const id = $('roleIdInput').value.trim();
           const name = $('roleNameInput').value.trim();
@@ -1678,61 +2839,187 @@
     renderSystem();
   }
 
+  function buildSystemDiagnosticSummary(sys) {
+    const lim = sys.limits || {};
+    return [
+      `=== StarHelm Relay 系统诊断摘要 ===`,
+      `Go 运行时: ${sys.goVersion} (${sys.goos}/${sys.goarch}, ${sys.numCPU} 逻辑核心)`,
+      `活跃协程 / GC: ${sys.goroutines} Goroutines / ${sys.gcCycles} 次 GC`,
+      `内存占用: HeapAlloc ${(sys.heapAllocMB || 0).toFixed(1)} MB / HeapSys ${(sys.heapSysMB || 0).toFixed(1)} MB / Sys ${(sys.sysMemMB || 0).toFixed(1)} MB`,
+      `运行时长: ${fmtDuration(sys.uptimeSec)} (启动于 ${fmtTime(sys.startedAt)})`,
+      `存储模式: ${sys.syncEnabled ? '持久化磁盘存储' : '纯内存无状态模式'} (磁盘扫描 ${sys.diskScanCount || 0} 次)`,
+      `控制台监听: ${listenerLabel(sys.adminListenerMode)}`,
+      `PublicBaseURL: ${sys.publicBaseURL || '自动推导'}`,
+      `限流与配额: 单主机并发流 ${lim.maxConcurrentStreamsPerHost}, 默认空间配额 ${fmtBytes(lim.defaultSyncQuotaBytes)}, 单对象上限 ${fmtBytes(lim.maxSyncObjectBytes)}`
+    ].join('\n');
+  }
+
   function renderSystem() {
     const sys = state.systemInfo;
     if (!sys) return;
     const lim = sys.limits || {};
+    const heapAlloc = Number(sys.heapAllocMB || 0);
+    const heapSys = Math.max(0.1, Number(sys.heapSysMB || 0));
+    const heapPct = Math.min(100, Math.round((heapAlloc / heapSys) * 100));
+    const heapBarCls = heapPct >= 88 ? 'danger' : heapPct >= 70 ? 'warn' : 'ok';
+
     $('viewContainer').innerHTML = `
-      <div class="kpi-grid">
+      <div class="kpi-grid-4">
         <div class="kpi-card">
-          <div class="kpi-label">Go 运行时版本</div>
-          <div class="kpi-value" style="font-size:19px">${esc(sys.goVersion)}</div>
-          <div class="kpi-sub mono">${esc(sys.goos)}/${esc(sys.goarch)} · ${esc(sys.numCPU)} CPU</div>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile">${ICONS.cpu}</span>
+              <span class="kpi-label">Go 运行时</span>
+            </div>
+          </div>
+          <div class="kpi-value-row"><span class="kpi-value kpi-value-md mono">${esc(sys.goVersion)}</span></div>
+          <div class="kpi-sub mono">${esc(sys.goos)}/${esc(sys.goarch)} · ${esc(sys.numCPU)} 逻辑核心</div>
         </div>
+
         <div class="kpi-card">
-          <div class="kpi-label">活跃 Goroutines</div>
-          <div class="kpi-value">${esc(sys.goroutines)}</div>
-          <div class="kpi-sub">GC 周期 ${esc(sys.gcCycles)}</div>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile tone-info">${ICONS.activity}</span>
+              <span class="kpi-label">活跃 Goroutines</span>
+            </div>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value">${esc(sys.goroutines)}</span>
+            <span class="kpi-unit">协程</span>
+          </div>
+          <div class="kpi-sub">累计 GC 周期 <span class="mono">${esc(sys.gcCycles)}</span> 次</div>
         </div>
+
         <div class="kpi-card">
-          <div class="kpi-label">堆内存 Heap Alloc / Sys</div>
-          <div class="kpi-value" style="font-size:19px">${esc((sys.heapAllocMB || 0).toFixed(1))} MB</div>
-          <div class="kpi-sub mono">HeapSys ${esc((sys.heapSysMB || 0).toFixed(1))} MB · Sys ${esc((sys.sysMemMB || 0).toFixed(1))} MB</div>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile ${heapBarCls === 'danger' ? 'tone-danger' : heapBarCls === 'warn' ? 'tone-warn' : 'tone-ok'}">${ICONS.memory}</span>
+              <span class="kpi-label">堆内存占用</span>
+            </div>
+            <span class="badge badge-neutral mono">${heapPct}%</span>
+          </div>
+          <div class="kpi-value-row">
+            <span class="kpi-value kpi-value-md">${esc(heapAlloc.toFixed(1))}</span>
+            <span class="kpi-unit">MB</span>
+          </div>
+          <div class="progress"><div class="progress-fill ${heapBarCls}" style="width:${heapPct}%"></div></div>
+          <div class="kpi-sub mono">HeapSys ${esc(heapSys.toFixed(1))} MB · Sys ${esc((sys.sysMemMB || 0).toFixed(1))} MB</div>
         </div>
+
         <div class="kpi-card">
-          <div class="kpi-label">运行时长</div>
-          <div class="kpi-value" style="font-size:19px">${esc(fmtDuration(sys.uptimeSec))}</div>
-          <div class="kpi-sub mono">启动于 ${esc(fmtTime(sys.startedAt))}</div>
+          <div class="kpi-head">
+            <div class="kpi-head-left">
+              <span class="kpi-icon-tile tone-neutral">${ICONS.clock}</span>
+              <span class="kpi-label">服务运行时长</span>
+            </div>
+          </div>
+          <div class="kpi-value-row"><span class="kpi-value kpi-value-md">${esc(fmtDuration(sys.uptimeSec))}</span></div>
+          <div class="kpi-sub mono">启动于 ${esc(fmtTime(sys.startedAt, false))}</div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">服务运行模式</h3></div>
-        <div class="kv-grid-3">
-          <div class="kv-item"><div class="kv-key">盲信箱存储模式</div><div class="kv-val">${sys.syncEnabled ? '<span class="badge badge-ok">持久化磁盘存储</span>' : '<span class="badge badge-neutral">纯内存无状态模式</span>'}</div></div>
-          <div class="kv-item"><div class="kv-key">控制台监听模式</div><div class="kv-val mono">${esc(sys.adminListenerMode)}</div></div>
-          <div class="kv-item"><div class="kv-key">认证与会话模式</div><div class="kv-val"><span class="badge badge-accent">账号密码 · HttpOnly Cookie</span></div></div>
-          <div class="kv-item"><div class="kv-key">对外 PublicBaseURL</div><div class="kv-val mono">${esc(sys.publicBaseURL || '自动根据请求推导')}</div></div>
-          <div class="kv-item"><div class="kv-key">懒加载磁盘扫描次数</div><div class="kv-val mono">${esc(sys.diskScanCount || 0)}</div></div>
-          <div class="kv-item"><div class="kv-key">服务端时间 (本地格式化)</div><div class="kv-val mono">${esc(fmtTime(sys.serverTimeMs))}</div></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">服务运行模式与诊断</h3>
+              <p class="card-subtitle">当前中继实例的持久化架构、监听入口与会话方式</p>
+            </div>
+            <button type="button" id="copyDiagBtn" class="btn btn-secondary btn-sm">${ICONS.copy}<span>复制诊断摘要</span></button>
+          </div>
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-row-key">盲信箱存储模式</span>
+              <span class="kv-row-val">${sys.syncEnabled ? '<span class="badge badge-ok">持久化磁盘存储</span>' : '<span class="badge badge-neutral">纯内存无状态模式</span>'}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">控制台监听模式</span>
+              <span class="kv-row-val"><span class="badge badge-neutral">${esc(listenerLabel(sys.adminListenerMode))}</span></span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">认证与会话方式</span>
+              <span class="kv-row-val"><span class="badge badge-accent">账号密码 · HttpOnly Cookie</span></span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">对外地址 PublicBaseURL</span>
+              <span class="kv-row-val mono" style="font-size:12.5px">
+                <span>${esc(sys.publicBaseURL || '自动根据请求推导')}</span>
+                ${sys.publicBaseURL ? renderCopyBtn(sys.publicBaseURL, '复制对外地址') : ''}
+              </span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">懒加载磁盘扫描次数</span>
+              <span class="kv-row-val mono">${esc(sys.diskScanCount || 0)} 次</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">服务端时间</span>
+              <span class="kv-row-val mono">${esc(fmtTime(sys.serverTimeMs))}</span>
+            </div>
+          </div>
         </div>
-      </div>
 
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">安全限流与配额参数参考</h3></div>
-        <div class="kv-grid-3">
-          <div class="kv-item"><div class="kv-key">单主机最大并发隧道流</div><div class="kv-val mono">${esc(lim.maxConcurrentStreamsPerHost)} streams</div></div>
-          <div class="kv-item"><div class="kv-key">登录防暴破限流 (每IP/分)</div><div class="kv-val mono">${esc(lim.adminAuthFailLimitPerMin)} 次失败</div></div>
-          <div class="kv-item"><div class="kv-key">空间初始化限流 (每IP/分)</div><div class="kv-val mono">${esc(lim.syncInitRateLimitPerMin)} 次</div></div>
-          <div class="kv-item"><div class="kv-key">配对 / 路由查询限流 (每IP/分)</div><div class="kv-val mono">${esc(lim.pairRateLimitPerMin)} / ${esc(lim.routesRateLimitPerMin)} 次</div></div>
-          <div class="kv-item"><div class="kv-key">默认同步空间配额</div><div class="kv-val mono">${esc(fmtBytes(lim.defaultSyncQuotaBytes))}</div></div>
-          <div class="kv-item"><div class="kv-key">单同步对象体积上限</div><div class="kv-val mono">${esc(fmtBytes(lim.maxSyncObjectBytes))}</div></div>
-          <div class="kv-item"><div class="kv-key">隧道 HTTP / 管理台 JSON 上限</div><div class="kv-val mono">${esc(fmtBytes(lim.maxHTTPBodyBytes))} / ${esc(fmtBytes(lim.maxAdminJSONBodyBytes))}</div></div>
-          <div class="kv-item"><div class="kv-key">租约豁免上限 (数量 / 总大小 / TTL)</div><div class="kv-val mono">${esc(lim.maxActiveLeasesPerSpace)} 个 / ${esc(fmtBytes(lim.maxExemptLeaseTotalBytes))} / ${esc(lim.maxLeaseTTLSec)}s</div></div>
-          <div class="kv-item"><div class="kv-key">防重放时钟偏差窗口</div><div class="kv-val mono">±${esc(Math.round((lim.maxClockSkewMs || 0) / 1000))}s</div></div>
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">安全限流与配额参数</h3>
+              <p class="card-subtitle">内置防滥用阈值与盲信箱存储保护边界</p>
+            </div>
+          </div>
+
+          <div class="kv-section-title">并发与防暴破限流</div>
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-row-key">单主机最大并发隧道流</span>
+              <span class="kv-row-val mono">${esc(lim.maxConcurrentStreamsPerHost)} streams</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">控制台登录防暴破（每 IP / 分钟）</span>
+              <span class="kv-row-val mono">${esc(lim.adminAuthFailLimitPerMin)} 次失败</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">空间初始化限流（每 IP / 分钟）</span>
+              <span class="kv-row-val mono">${esc(lim.syncInitRateLimitPerMin)} 次</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">配对 / 路由查询限流（每 IP / 分钟）</span>
+              <span class="kv-row-val mono">${esc(lim.pairRateLimitPerMin)} / ${esc(lim.routesRateLimitPerMin)} 次</span>
+            </div>
+          </div>
+
+          <div class="kv-section-title">存储与请求体配额</div>
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-row-key">默认同步空间配额</span>
+              <span class="kv-row-val mono">${esc(fmtBytes(lim.defaultSyncQuotaBytes))}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">单同步对象体积上限</span>
+              <span class="kv-row-val mono">${esc(fmtBytes(lim.maxSyncObjectBytes))}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">隧道 HTTP / 管理台 JSON 上限</span>
+              <span class="kv-row-val mono">${esc(fmtBytes(lim.maxHTTPBodyBytes))} / ${esc(fmtBytes(lim.maxAdminJSONBodyBytes))}</span>
+            </div>
+          </div>
+
+          <div class="kv-section-title">租约与防重放窗口</div>
+          <div class="kv-list">
+            <div class="kv-row">
+              <span class="kv-row-key">租约豁免上限（数量 / 总大小 / TTL）</span>
+              <span class="kv-row-val mono">${esc(lim.maxActiveLeasesPerSpace)} 个 · ${esc(fmtBytes(lim.maxExemptLeaseTotalBytes))} · ${esc(lim.maxLeaseTTLSec)}s</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-key">防重放时钟偏差窗口</span>
+              <span class="kv-row-val mono">±${esc(Math.round((lim.maxClockSkewMs || 0) / 1000))} 秒</span>
+            </div>
+          </div>
         </div>
       </div>
     `;
+
+    $('copyDiagBtn').addEventListener('click', () => {
+      copyText(buildSystemDiagnosticSummary(sys), '系统诊断摘要已复制');
+    });
   }
 
   // ==================== Change Password Modal ====================
@@ -1801,8 +3088,10 @@
     });
   }
 
-  function renderChip(kind, value, label, activeValue) {
-    return `<button type="button" class="chip ${activeValue === value ? 'active' : ''}" data-chip-kind="${esc(kind)}" data-chip-val="${esc(value)}">${esc(label)}</button>`;
+  function syncClearBtn(inputEl) {
+    if (!inputEl || !inputEl.id) return;
+    const btn = document.querySelector(`[data-clear-input="${CSS.escape(inputEl.id)}"]`);
+    if (btn) btn.classList.toggle('hidden', !inputEl.value);
   }
 
   async function doLogout() {
@@ -1825,7 +3114,7 @@
       const btn = $('loginSubmitBtn');
       errEl.classList.add('hidden');
       btn.disabled = true;
-      btn.textContent = '登录中...';
+      btn.textContent = '正在验证身份...';
       try {
         const res = await api('auth/login', { method: 'POST', body: { username, password } });
         state.user = res.user;
@@ -1841,7 +3130,7 @@
         errEl.classList.remove('hidden');
       } finally {
         btn.disabled = false;
-        btn.textContent = '登录控制台';
+        btn.textContent = '登录管理后台';
       }
     });
 
@@ -1849,7 +3138,10 @@
       const inp = $('loginPassword');
       const show = inp.type === 'password';
       inp.type = show ? 'text' : 'password';
-      $('toggleLoginPw').textContent = show ? '隐藏' : '显示';
+      const btn = $('toggleLoginPw');
+      btn.innerHTML = show ? ICONS.eyeOff : ICONS.eye;
+      btn.title = show ? '隐藏密码' : '显示密码';
+      btn.setAttribute('aria-label', btn.title);
     });
 
     // Sidebar toggle
@@ -1875,6 +3167,7 @@
     // Header actions
     $('refreshBtn').addEventListener('click', () => loadActiveSection());
     $('themeToggleBtn').addEventListener('click', toggleTheme);
+    $('loginThemeToggleBtn').addEventListener('click', toggleTheme);
     $('autoRefreshToggle').addEventListener('change', (e) => {
       if (e.target.checked) startAutoRefresh();
       else stopAutoRefresh();
@@ -1903,11 +3196,21 @@
     $('drawerCloseBtn').addEventListener('click', closeDrawer);
     $('drawerOverlay').addEventListener('click', (e) => {
       if (e.target === $('drawerOverlay')) closeDrawer();
+      const copyBtn = e.target.closest('[data-copy]');
+      if (copyBtn) {
+        e.stopPropagation();
+        copyText(copyBtn.getAttribute('data-copy'));
+      }
     });
     $('modalCloseBtn').addEventListener('click', () => closeModal(false));
     $('modalOverlay').addEventListener('click', (e) => {
       if (e.target === $('modalOverlay')) closeModal(false);
       if (e.target.closest('[data-modal-cancel]')) closeModal(false);
+      const copyBtn = e.target.closest('[data-copy]');
+      if (copyBtn) {
+        e.stopPropagation();
+        copyText(copyBtn.getAttribute('data-copy'));
+      }
     });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
@@ -1918,6 +3221,20 @@
 
     // Delegated clicks inside main view container
     $('viewContainer').addEventListener('click', async (e) => {
+      const clearBtn = e.target.closest('[data-clear-input]');
+      if (clearBtn) {
+        const targetId = clearBtn.getAttribute('data-clear-input');
+        const inp = $(targetId);
+        if (inp) {
+          inp.value = '';
+          inp.focus();
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          if (targetId === 'auditSearchInput') { state.auditQuery = ''; loadAuditSection(); }
+          if (targetId === 'eventSearchInput') { state.eventQuery = ''; loadAuditSection(); }
+        }
+        return;
+      }
+
       const copyBtn = e.target.closest('[data-copy]');
       if (copyBtn) {
         e.stopPropagation();
@@ -1925,9 +3242,59 @@
         return;
       }
 
+      const gotoEvents = e.target.closest('[data-goto-events]');
+      if (gotoEvents) {
+        e.stopPropagation();
+        switchSection('audit', { subTab: 'events' });
+        return;
+      }
+
       const gotoBtn = e.target.closest('[data-goto]');
-      if (gotoBtn) {
+      if (gotoBtn && !e.target.closest('[data-stop="1"]')) {
         switchSection(gotoBtn.getAttribute('data-goto'));
+        return;
+      }
+
+      const ovAuditIdx = e.target.closest('[data-inspect-overview-audit]');
+      if (ovAuditIdx) {
+        const idx = parseInt(ovAuditIdx.getAttribute('data-inspect-overview-audit'), 10);
+        const list = (state.overview && state.overview.recentAudit) || [];
+        if (list[idx]) openAuditInspectModal(list[idx]);
+        return;
+      }
+
+      const auditIdx = e.target.closest('[data-inspect-audit]');
+      if (auditIdx) {
+        const idx = parseInt(auditIdx.getAttribute('data-inspect-audit'), 10);
+        const list = getFilteredAuditEntries();
+        if (list[idx]) openAuditInspectModal(list[idx]);
+        return;
+      }
+
+      const evIdx = e.target.closest('[data-inspect-event]');
+      if (evIdx) {
+        const idx = parseInt(evIdx.getAttribute('data-inspect-event'), 10);
+        if (state.runtimeEvents[idx]) openEventInspectModal(state.runtimeEvents[idx]);
+        return;
+      }
+
+      const presetBtn = e.target.closest('[data-quota-preset]');
+      if (presetBtn) {
+        const val = presetBtn.getAttribute('data-quota-preset');
+        state.inviteQuotaPreset = val;
+        const inp = $('invQuotaMB');
+        if (inp) {
+          if (val === 'custom') {
+            if (!inp.value || inp.value === '0') inp.value = '512';
+            inp.focus();
+            inp.select();
+          } else {
+            inp.value = val;
+          }
+        }
+        document.querySelectorAll('[data-quota-preset]').forEach((el) => {
+          el.classList.toggle('active', el.getAttribute('data-quota-preset') === val);
+        });
         return;
       }
 
@@ -1937,7 +3304,9 @@
         const val = chip.getAttribute('data-chip-val');
         state[kind] = val;
         if (kind === 'spaceFilter') renderSpaces();
+        if (kind === 'hostRouteFilter') renderHosts();
         if (kind === 'inviteFilter') renderInvites();
+        if (kind === 'userFilter') renderRBACSection();
         return;
       }
 
@@ -1975,17 +3344,7 @@
 
       const regCard = e.target.closest('[data-reg-mode]');
       if (regCard && !regCard.disabled) {
-        const mode = regCard.getAttribute('data-reg-mode');
-        if (mode !== state.registrationMode) {
-          try {
-            await api('config', { method: 'PATCH', body: { registrationMode: mode } });
-            state.registrationMode = mode;
-            toast('注册准入模式已更新为 ' + mode, 'ok');
-            renderInvites();
-          } catch (err) {
-            toast('更新失败：' + err.message, 'danger');
-          }
-        }
+        confirmRegModeChange(regCard.getAttribute('data-reg-mode'));
         return;
       }
 
@@ -1995,7 +3354,7 @@
       const auditTab = e.target.closest('[data-audit-tab]');
       if (auditTab) {
         state.auditSubTab = auditTab.getAttribute('data-audit-tab');
-        loadAuditSection();
+        renderAuditSection();
         return;
       }
 
@@ -2010,12 +3369,12 @@
       if (uEdit) { openEditUserModal(uEdit.getAttribute('data-user-edit')); return; }
 
       const uToggle = e.target.closest('[data-user-toggle]');
-      if (uToggle) {
+      if (uToggle && !uToggle.disabled) {
         const id = uToggle.getAttribute('data-user-toggle');
         const nextEnabled = uToggle.getAttribute('data-enabled') !== '1';
         try {
           await api('users/' + encodeURIComponent(id), { method: 'PATCH', body: { enabled: nextEnabled } });
-          toast(nextEnabled ? '账号已启用' : '账号已禁用并注销其会话', 'ok');
+          toast(nextEnabled ? '账号已启用' : '账号已禁用并注销其活跃会话', 'ok');
           loadRBACSection();
         } catch (err) {
           toast('操作失败：' + err.message, 'danger');
@@ -2027,7 +3386,7 @@
       if (uReset) { openResetPasswordModal(uReset.getAttribute('data-user-reset')); return; }
 
       const uDel = e.target.closest('[data-user-delete]');
-      if (uDel) { openDeleteUserModal(uDel.getAttribute('data-user-delete')); return; }
+      if (uDel && !uDel.disabled) { openDeleteUserModal(uDel.getAttribute('data-user-delete')); return; }
 
       const rEdit = e.target.closest('[data-role-edit]');
       if (rEdit) {
@@ -2043,7 +3402,7 @@
 
   // ==================== Boot ====================
   async function boot() {
-    updateThemeButton();
+    updateThemeButtons();
     bindEvents();
     try {
       const me = await api('auth/me');

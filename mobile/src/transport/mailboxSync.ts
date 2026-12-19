@@ -16,7 +16,7 @@ import {
   randomToken,
   utf8ToBytes,
 } from '../crypto/e2ee.ts';
-import type { MobileTaskSummary, OfflineMailboxConfig, TaskStatus } from '../types.ts';
+import type { MobileTaskSummary, MobileWidgetAttachment, OfflineMailboxConfig, TaskStatus } from '../types.ts';
 
 export interface SyncEpochSubkeys {
   opsKey: Uint8Array;
@@ -48,6 +48,7 @@ export interface MobileQuickCreateInput {
   description?: string;
   priority?: number;
   status?: TaskStatus;
+  startAt?: string;
   dueAt?: string;
   tags?: string[];
   pinned?: boolean;
@@ -710,6 +711,7 @@ function normalizeSnapshotTasks(rawObj: unknown): MobileTaskSummary[] {
   for (const item of rawTasks) {
     if (!item || typeof item !== 'object') continue;
     const t = item as Record<string, unknown>;
+    if (t.manuallyArchived === true) continue;
     const id = String(t.id || t.syncKey || '').trim();
     const title = String(t.title || '').trim();
     if (!id || !title) continue;
@@ -719,12 +721,14 @@ function normalizeSnapshotTasks(rawObj: unknown): MobileTaskSummary[] {
       id,
       title,
       description: typeof t.description === 'string' ? t.description : undefined,
+      attachments: Array.isArray(t.attachments) ? (t.attachments as MobileWidgetAttachment[]) : undefined,
       status: st,
       source: String(t.source || 'local'),
       sourceLabel: typeof t.sourceLabel === 'string' ? t.sourceLabel : undefined,
       sourceStatus: typeof t.sourceStatus === 'string' ? t.sourceStatus : undefined,
       sourceAssignee: typeof t.sourceAssignee === 'string' ? t.sourceAssignee : undefined,
       tags: Array.isArray(t.tags) ? t.tags.map(String) : undefined,
+      startAt: typeof t.startAt === 'string' ? t.startAt : undefined,
       dueAt: typeof t.dueAt === 'string' ? t.dueAt : typeof t.due === 'string' ? t.due : undefined,
       priority: typeof t.priority === 'number' ? t.priority : 0,
       pinned: Boolean(t.pinned),
@@ -737,6 +741,15 @@ function normalizeSnapshotTasks(rawObj: unknown): MobileTaskSummary[] {
           : typeof t.summary === 'string'
             ? t.summary
             : undefined,
+      hasCheckpoint: Boolean(t.hasCheckpoint),
+      checkpointId: typeof t.checkpointId === 'string' ? t.checkpointId : undefined,
+      checkpointTitle: typeof t.checkpointTitle === 'string' ? t.checkpointTitle : undefined,
+      splitCount: typeof t.splitCount === 'number' ? t.splitCount : undefined,
+      splitReviewed: typeof t.splitReviewed === 'boolean' ? t.splitReviewed : undefined,
+      releaseStage: typeof t.releaseStage === 'string' ? t.releaseStage : undefined,
+      releaseDeployMode: typeof t.releaseDeployMode === 'string' ? t.releaseDeployMode : undefined,
+      waitingGateStepId: typeof t.waitingGateStepId === 'string' ? t.waitingGateStepId : undefined,
+      waitingGateTitle: typeof t.waitingGateTitle === 'string' ? t.waitingGateTitle : undefined,
       syncKey: typeof t.syncKey === 'string' ? t.syncKey : undefined,
       ownerHostId: typeof t.ownerHostId === 'string' ? t.ownerHostId : undefined,
       ownerHostName: typeof t.ownerHostName === 'string' ? t.ownerHostName : undefined,
@@ -748,17 +761,39 @@ function normalizeSnapshotTasks(rawObj: unknown): MobileTaskSummary[] {
   return out;
 }
 
+function inferAttachmentKind(name?: string, mimeType?: string, explicitKind?: string): 'image' | 'file' | string {
+  const cleanKind = String(explicitKind || '').trim();
+  if (cleanKind) return cleanKind;
+  const lowerMime = String(mimeType || '').trim().toLowerCase();
+  const lowerName = String(name || '').trim().toLowerCase();
+  if (
+    lowerMime.startsWith('image/') ||
+    lowerName.endsWith('.png') ||
+    lowerName.endsWith('.jpg') ||
+    lowerName.endsWith('.jpeg') ||
+    lowerName.endsWith('.webp') ||
+    lowerName.endsWith('.gif')
+  ) {
+    return 'image';
+  }
+  return 'file';
+}
+
 interface TaskReplayState {
   id: string;
   syncKey: string;
   title: string;
   description?: string;
+  baseAttachments?: MobileWidgetAttachment[];
+  sourceMediaAttachments?: MobileWidgetAttachment[];
   status: TaskStatus;
+  manuallyArchived: boolean;
   source: string;
   sourceLabel?: string;
   sourceStatus?: string;
   sourceAssignee?: string;
   tags: Set<string>;
+  startAt?: string;
   dueAt?: string;
   priority: number;
   pinned: boolean;
@@ -766,6 +801,15 @@ interface TaskReplayState {
   stationId?: string;
   model?: string;
   latestSummary?: string;
+  hasCheckpoint: boolean;
+  checkpointId?: string;
+  checkpointTitle?: string;
+  splitCount?: number;
+  splitReviewed?: boolean;
+  releaseStage?: string;
+  releaseDeployMode?: string;
+  waitingGateStepId?: string;
+  waitingGateTitle?: string;
   ownerHostId?: string;
   ownerHostName?: string;
   targetHostId?: string;
@@ -862,12 +906,15 @@ export function replaySyncOpsToTasks(
       syncKey: t.syncKey || key,
       title: t.title || '',
       description: t.description,
+      baseAttachments: Array.isArray(t.attachments) ? t.attachments : undefined,
       status: t.status || 'inbox',
+      manuallyArchived: false,
       source: t.source || inferSourceFromSyncKey(key),
       sourceLabel: t.sourceLabel,
       sourceStatus: t.sourceStatus,
       sourceAssignee: t.sourceAssignee,
       tags: new Set(Array.isArray(t.tags) ? t.tags.map(String).filter(Boolean) : []),
+      startAt: t.startAt,
       dueAt: t.dueAt,
       priority: typeof t.priority === 'number' ? t.priority : 0,
       pinned: Boolean(t.pinned),
@@ -875,6 +922,15 @@ export function replaySyncOpsToTasks(
       stationId: t.stationId,
       model: t.model,
       latestSummary: t.latestSummary,
+      hasCheckpoint: Boolean(t.hasCheckpoint),
+      checkpointId: t.checkpointId,
+      checkpointTitle: t.checkpointTitle,
+      splitCount: t.splitCount,
+      splitReviewed: t.splitReviewed,
+      releaseStage: t.releaseStage,
+      releaseDeployMode: t.releaseDeployMode,
+      waitingGateStepId: t.waitingGateStepId,
+      waitingGateTitle: t.waitingGateTitle,
       ownerHostId: t.ownerHostId,
       ownerHostName: t.ownerHostName,
       targetHostId: t.targetHostId,
@@ -885,12 +941,17 @@ export function replaySyncOpsToTasks(
     });
   }
 
-  // Sort task ops deterministically by HLC ascending (preserving original index as tie-breaker)
-  const indexedTaskOps = ops
+  // Sort task & blob_ref ops deterministically by HLC ascending (preserving original index as tie-breaker)
+  const indexedOps = ops
     .map((op, idx) => ({ op, idx }))
-    .filter(item => item.op && item.op.entityType === 'task' && item.op.entityKey);
+    .filter(
+      item =>
+        item.op &&
+        (item.op.entityType === 'task' || item.op.entityType === 'blob_ref') &&
+        item.op.entityKey,
+    );
 
-  indexedTaskOps.sort((a, b) => {
+  indexedOps.sort((a, b) => {
     const ha = String(a.op.hlc || '');
     const hb = String(b.op.hlc || '');
     if (ha !== hb) return ha < hb ? -1 : 1;
@@ -898,13 +959,69 @@ export function replaySyncOpsToTasks(
   });
 
   const fieldClocks = new Map<string, string>();
+  const blobAttachmentsByTask = new Map<string, Map<string, MobileWidgetAttachment>>();
 
-  for (const { op } of indexedTaskOps) {
+  for (const { op } of indexedOps) {
+    const opHlc = String(op.hlc || '');
+    const val = safeParseJson(op.valueJson);
+
+    if (op.entityType === 'blob_ref') {
+      const rec = val && typeof val === 'object' ? (val as Record<string, unknown>) : null;
+      const rawTaskKey =
+        (rec && typeof rec.taskSyncKey === 'string' && rec.taskSyncKey.trim()) || op.entityKey;
+      const taskSyncKey = resolveKey(rawTaskKey);
+      if (!taskSyncKey) continue;
+      if (tombstones.has(taskSyncKey)) {
+        const tbHlc = tombstones.get(taskSyncKey)!;
+        if (!tbHlc || !opHlc || tbHlc >= opHlc) {
+          continue;
+        }
+      }
+      const field = String(op.field || '');
+      const attId = String(
+        (rec && typeof rec.id === 'string' ? rec.id : '') ||
+          (field.startsWith('att:') ? field.slice('att:'.length) : field),
+      ).trim();
+      if (!attId) continue;
+
+      const blobClockKey = `blob_ref\0${taskSyncKey}\0${attId}`;
+      const prevBlobClock = fieldClocks.get(blobClockKey);
+      if (prevBlobClock && opHlc && opHlc < prevBlobClock) {
+        continue;
+      }
+      if (opHlc) {
+        fieldClocks.set(blobClockKey, opHlc);
+      }
+
+      let attMap = blobAttachmentsByTask.get(taskSyncKey);
+      if (!attMap) {
+        attMap = new Map<string, MobileWidgetAttachment>();
+        blobAttachmentsByTask.set(taskSyncKey, attMap);
+      }
+      if (op.opKind === 'remove') {
+        attMap.delete(attId);
+      } else {
+        const name = String((rec && typeof rec.name === 'string' ? rec.name : '') || attId);
+        const mimeType = rec && typeof rec.mimeType === 'string' ? rec.mimeType : undefined;
+        const sha = rec && typeof rec.blobSha256 === 'string' ? rec.blobSha256.trim() : '';
+        const sizeBytes =
+          rec && typeof rec.sizeBytes === 'number' && Number.isFinite(rec.sizeBytes) ? rec.sizeBytes : undefined;
+        attMap.set(attId, {
+          id: attId,
+          name,
+          kind: inferAttachmentKind(name, mimeType),
+          ...(mimeType ? { mimeType } : {}),
+          ...(sha ? { target: `blob:${sha}` } : {}),
+          ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        });
+      }
+      continue;
+    }
+
     const syncKey = resolveKey(op.entityKey);
     if (!syncKey) continue;
     if (op.field === 'deleted' || op.field === 'tombstone') continue;
 
-    const opHlc = String(op.hlc || '');
     if (tombstones.has(syncKey)) {
       const tbHlc = tombstones.get(syncKey)!;
       if (!tbHlc || !opHlc || tbHlc >= opHlc) {
@@ -930,10 +1047,12 @@ export function replaySyncOpsToTasks(
         syncKey,
         title: '',
         status: 'inbox',
+        manuallyArchived: false,
         source: inferSourceFromSyncKey(syncKey),
         tags: new Set<string>(),
         priority: 0,
         pinned: false,
+        hasCheckpoint: false,
         createdAt: opIso,
         createdAtExplicit: false,
         updatedAt: opIso,
@@ -952,7 +1071,6 @@ export function replaySyncOpsToTasks(
       st.createdAt = opIso;
     }
 
-    const val = safeParseJson(op.valueJson);
     const field = String(op.field || '');
 
     if (field.startsWith('tags:item:')) {
@@ -997,7 +1115,12 @@ export function replaySyncOpsToTasks(
           const lb = val as Record<string, unknown>;
           const nextSt = typeof lb.st === 'string' ? lb.st : typeof lb.status === 'string' ? lb.status : '';
           if (nextSt) st.status = nextSt as TaskStatus;
+          st.manuallyArchived = Boolean(lb.manuallyArchived);
         }
+        break;
+      case 'manually_archived':
+      case 'manuallyArchived':
+        st.manuallyArchived = Boolean(val);
         break;
       case 'status':
         if (typeof val === 'string' && val) st.status = val as TaskStatus;
@@ -1011,6 +1134,10 @@ export function replaySyncOpsToTasks(
         if (Array.isArray(val)) {
           st.tags = new Set(val.map(String).filter(Boolean));
         }
+        break;
+      case 'start_at':
+      case 'startAt':
+        if (typeof val === 'string') st.startAt = val || undefined;
         break;
       case 'due_at':
       case 'dueAt':
@@ -1031,6 +1158,106 @@ export function replaySyncOpsToTasks(
         break;
       case 'model':
         if (typeof val === 'string') st.model = val || undefined;
+        break;
+      case 'active_checkpoint': {
+        if (op.opKind === 'remove' || !val || typeof val !== 'object') {
+          st.hasCheckpoint = false;
+          st.checkpointId = undefined;
+          st.checkpointTitle = undefined;
+        } else {
+          const cpPayload = val as {
+            checkpoint?: { id?: string; title?: string; resolvedAt?: string | null } | null;
+            resolved?: boolean;
+            resolvedAt?: string | null;
+            id?: string;
+            title?: string;
+          };
+          const cpObj =
+            cpPayload.checkpoint && typeof cpPayload.checkpoint === 'object' ? cpPayload.checkpoint : cpPayload;
+          const isResolved = Boolean(cpPayload.resolved || cpPayload.resolvedAt || cpObj?.resolvedAt);
+          const cpId = typeof cpObj?.id === 'string' ? cpObj.id.trim() : '';
+          const cpTitle = typeof cpObj?.title === 'string' ? cpObj.title.trim() : '';
+          if (isResolved || (!cpId && !cpTitle)) {
+            st.hasCheckpoint = false;
+            st.checkpointId = undefined;
+            st.checkpointTitle = undefined;
+          } else {
+            st.hasCheckpoint = true;
+            st.checkpointId = cpId || undefined;
+            st.checkpointTitle = cpTitle || undefined;
+          }
+        }
+        break;
+      }
+      case 'source_media':
+      case 'sourceMedia':
+        if (Array.isArray(val)) {
+          st.sourceMediaAttachments = val
+            .filter((sm): sm is Record<string, unknown> => Boolean(sm && typeof sm === 'object'))
+            .map((sm): MobileWidgetAttachment => {
+              const id = String(sm.id || '').trim();
+              const name = String(sm.name || id || '附件');
+              const mimeType = typeof sm.mimeType === 'string' ? sm.mimeType : '';
+              const kind = inferAttachmentKind(name, mimeType, typeof sm.kind === 'string' ? sm.kind : '');
+              const localPath = typeof sm.localPath === 'string' ? sm.localPath.trim() : '';
+              const remoteUrl = typeof sm.remoteUrl === 'string' ? sm.remoteUrl.trim() : '';
+              const target = localPath || remoteUrl || (id ? `source-media:${id}` : '');
+              let previewUrl = typeof sm.previewUrl === 'string' ? sm.previewUrl.trim() : '';
+              if (!previewUrl && kind === 'image' && /^https?:\/\//i.test(remoteUrl)) {
+                previewUrl = remoteUrl;
+              }
+              if (previewUrl.length > 180000) previewUrl = '';
+              const sizeBytes =
+                typeof sm.sizeBytes === 'number' && Number.isFinite(sm.sizeBytes) ? sm.sizeBytes : undefined;
+              return {
+                id,
+                name,
+                kind,
+                ...(mimeType ? { mimeType } : {}),
+                ...(target ? { target } : {}),
+                ...(previewUrl ? { previewUrl } : {}),
+                ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+              };
+            });
+        } else if (val === null) {
+          st.sourceMediaAttachments = [];
+        }
+        break;
+      case 'split_children':
+      case 'splitChildren':
+        if (Array.isArray(val)) {
+          st.splitCount = val.length;
+        } else if (val === null) {
+          st.splitCount = 0;
+        }
+        break;
+      case 'split_reviewed':
+      case 'splitReviewed':
+        st.splitReviewed = Boolean(val);
+        break;
+      case 'release':
+        if (val && typeof val === 'object') {
+          const rel = val as {
+            stage?: string;
+            deployMode?: string;
+            pipelineSteps?: Array<{ id?: string; title?: string; status?: string }>;
+          };
+          st.releaseStage = typeof rel.stage === 'string' && rel.stage.trim() ? rel.stage.trim() : undefined;
+          st.releaseDeployMode =
+            typeof rel.deployMode === 'string' && rel.deployMode.trim() ? rel.deployMode.trim() : undefined;
+          const waitingStep = Array.isArray(rel.pipelineSteps)
+            ? rel.pipelineSteps.find(step => step && step.status === 'waiting_gate')
+            : undefined;
+          st.waitingGateStepId =
+            typeof waitingStep?.id === 'string' && waitingStep.id.trim() ? waitingStep.id.trim() : undefined;
+          st.waitingGateTitle =
+            typeof waitingStep?.title === 'string' && waitingStep.title.trim() ? waitingStep.title.trim() : undefined;
+        } else if (val === null) {
+          st.releaseStage = undefined;
+          st.releaseDeployMode = undefined;
+          st.waitingGateStepId = undefined;
+          st.waitingGateTitle = undefined;
+        }
         break;
       case 'owner_host_id':
       case 'ownerHostId':
@@ -1059,6 +1286,9 @@ export function replaySyncOpsToTasks(
 
   const out: MobileTaskSummary[] = [];
   for (const [syncKey, st] of states.entries()) {
+    if (st.manuallyArchived) {
+      continue;
+    }
     if (tombstones.has(syncKey)) {
       const tbHlc = tombstones.get(syncKey)!;
       if (!tbHlc || !st.maxHlc || tbHlc >= st.maxHlc) {
@@ -1067,17 +1297,48 @@ export function replaySyncOpsToTasks(
     }
     const title = st.title.trim();
     if (!title) continue;
+
+    const blobMap = blobAttachmentsByTask.get(syncKey);
+    const hasOpAttachments = Boolean(blobMap || st.sourceMediaAttachments !== undefined);
+    let attachments: MobileWidgetAttachment[] | undefined;
+    if (hasOpAttachments) {
+      const mergedAtts: MobileWidgetAttachment[] = [];
+      const seenAttIds = new Set<string>();
+      if (blobMap) {
+        for (const a of blobMap.values()) {
+          if (mergedAtts.length >= 10) break;
+          if (a.id) seenAttIds.add(a.id);
+          mergedAtts.push(a);
+        }
+      }
+      if (st.sourceMediaAttachments) {
+        for (const sm of st.sourceMediaAttachments) {
+          if (mergedAtts.length >= 10) break;
+          if (sm.id && seenAttIds.has(sm.id)) continue;
+          if (sm.id) seenAttIds.add(sm.id);
+          mergedAtts.push(sm);
+        }
+      }
+      if (mergedAtts.length > 0) {
+        attachments = mergedAtts;
+      }
+    } else if (st.baseAttachments && st.baseAttachments.length > 0) {
+      attachments = st.baseAttachments;
+    }
+
     out.push({
       id: st.id,
       syncKey: st.syncKey,
       title,
       description: st.description,
+      ...(attachments ? { attachments } : {}),
       status: st.status,
       source: st.source,
       sourceLabel: st.sourceLabel,
       sourceStatus: st.sourceStatus,
       sourceAssignee: st.sourceAssignee,
       tags: st.tags.size > 0 ? Array.from(st.tags) : undefined,
+      startAt: st.startAt,
       dueAt: st.dueAt,
       priority: st.priority,
       pinned: st.pinned,
@@ -1085,6 +1346,19 @@ export function replaySyncOpsToTasks(
       stationId: st.stationId,
       model: st.model,
       latestSummary: st.latestSummary,
+      ...(st.hasCheckpoint
+        ? {
+            hasCheckpoint: true,
+            ...(st.checkpointId ? { checkpointId: st.checkpointId } : {}),
+            ...(st.checkpointTitle ? { checkpointTitle: st.checkpointTitle } : {}),
+          }
+        : {}),
+      ...(typeof st.splitCount === 'number' && st.splitCount > 0 ? { splitCount: st.splitCount } : {}),
+      ...(st.splitReviewed ? { splitReviewed: true } : {}),
+      ...(st.releaseStage ? { releaseStage: st.releaseStage } : {}),
+      ...(st.releaseDeployMode ? { releaseDeployMode: st.releaseDeployMode } : {}),
+      ...(st.waitingGateStepId ? { waitingGateStepId: st.waitingGateStepId } : {}),
+      ...(st.waitingGateTitle ? { waitingGateTitle: st.waitingGateTitle } : {}),
       ownerHostId: st.ownerHostId,
       ownerHostName: st.ownerHostName,
       targetHostId: st.targetHostId,
@@ -1870,6 +2144,9 @@ export class OfflineMailboxClient {
       { entityType: 'task', entityKey, field: 'created_at', opKind: 'set', value: createdAtIso, nowMs },
     ];
 
+    if (typeof input.startAt === 'string' && input.startAt.trim()) {
+      ops.push({ entityType: 'task', entityKey, field: 'start_at', opKind: 'set', value: input.startAt.trim(), nowMs });
+    }
     if (typeof input.dueAt === 'string' && input.dueAt.trim()) {
       ops.push({ entityType: 'task', entityKey, field: 'due_at', opKind: 'set', value: input.dueAt.trim(), nowMs });
     }

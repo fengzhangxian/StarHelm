@@ -3,12 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StarHelm Relay · 运维控制台</title>
-  <style>
-    html, body { margin: 0; padding: 0; background: #0b0f17; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
-    html[data-theme="light"], html[data-theme="light"] body { background: #f8fafc; color: #0f172a; }
-    .hidden { display: none !important; }
-  </style>
+  <meta name="application-name" content="StarHelm Relay" />
+  <title>星舵 StarHelm · 管理后台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128' fill='none'%3E%3Cpath d='M64 14V38M64 90V114M14 64H38M90 64H114' stroke='%233B82F6' stroke-width='9' stroke-linecap='round'/%3E%3Ccircle cx='64' cy='64' r='36' stroke='%2364748B' stroke-opacity='0.65' stroke-width='6'/%3E%3Cpath d='M64 44L84 64L64 84L44 64L64 44Z' fill='%233B82F6'/%3E%3C/svg%3E" />
   <script>
     (function () {
       try {
@@ -17,6 +14,38 @@
           document.documentElement.setAttribute('data-theme', saved);
         }
       } catch (_) {}
+    })();
+  </script>
+  <style>
+    html { background: #090B10; color: #F1F5F9; }
+    html[data-theme="light"] { background: #F3F5F9; color: #0F172A; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: inherit;
+      color: inherit;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    .hidden { display: none !important; }
+    svg { flex-shrink: 0; }
+    .boot-screen {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .boot-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      color: #94A3B8;
+      font-size: 13.5px;
+    }
+  </style>
+  <script>
+    (function () {
       var p = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
       if (!p.endsWith('/admin')) {
         p = (p === '/' ? '' : p) + '/admin';
@@ -34,46 +63,57 @@
   <div id="bootScreen" class="boot-screen">
     <div class="boot-card">
       <div class="brand-mark brand-mark-lg">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+        <svg width="30" height="30" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+          <path d="M64 14V38M64 90V114M14 64H38M90 64H114" stroke="var(--accent, #3B82F6)" stroke-width="8" stroke-linecap="round"/>
+          <circle cx="64" cy="64" r="36" stroke="var(--text-muted, #64748B)" stroke-opacity="0.55" stroke-width="5"/>
+          <path d="M64 44L84 64L64 84L44 64L64 44Z" fill="var(--accent, #3B82F6)"/>
         </svg>
       </div>
-      <div class="boot-text">正在连接 StarHelm Relay 控制台...</div>
+      <div class="boot-text">正在连接星舵 StarHelm 管理后台...</div>
     </div>
   </div>
 
   <!-- Dedicated Login View (Username + Password only, HttpOnly Session Cookie) -->
   <div id="loginView" class="login-screen hidden">
+    <button type="button" id="loginThemeToggleBtn" class="btn btn-secondary btn-sm login-theme-btn" title="切换深色/浅色主题" aria-label="切换深色/浅色主题"></button>
     <div class="login-card">
       <div class="login-header">
         <div class="brand-mark brand-mark-lg">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+          <svg width="30" height="30" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+            <path d="M64 14V38M64 90V114M14 64H38M90 64H114" stroke="var(--accent, #3B82F6)" stroke-width="8" stroke-linecap="round"/>
+            <circle cx="64" cy="64" r="36" stroke="var(--text-muted, #64748B)" stroke-opacity="0.55" stroke-width="5"/>
+            <path d="M64 44L84 64L64 84L44 64L64 44Z" fill="var(--accent, #3B82F6)"/>
           </svg>
         </div>
         <div>
-          <h1 class="login-title">StarHelm Relay 运维控制台</h1>
-          <p class="login-subtitle">零知识盲信箱 · Connect 隧道 · RBAC 权限管理</p>
+          <h1 class="login-title"><span class="brand-lockup-inline"><strong>星舵</strong><span>StarHelm</span></span> · 管理后台</h1>
+          <p class="login-subtitle">零知识盲信箱 · Connect 隧道 · RBAC 权限治理</p>
         </div>
       </div>
 
       <form id="loginForm" class="login-form" autocomplete="on">
         <div class="field">
-          <label for="loginUsername">用户名</label>
-          <input id="loginUsername" name="username" type="text" class="input" placeholder="例如 admin" autocomplete="username" required />
+          <label for="loginUsername">管理员账号</label>
+          <input id="loginUsername" name="username" type="text" class="input" placeholder="输入用户名，例如 admin" autocomplete="username" required />
         </div>
         <div class="field">
-          <label for="loginPassword">密码</label>
+          <label for="loginPassword">登录密码</label>
           <div class="password-wrap">
-            <input id="loginPassword" name="password" type="password" class="input" placeholder="请输入控制台密码" autocomplete="current-password" required />
-            <button type="button" id="toggleLoginPw" class="icon-btn-inline" title="显示或隐藏密码" aria-label="显示或隐藏密码">显示</button>
+            <input id="loginPassword" name="password" type="password" class="input" placeholder="请输入管理后台密码" autocomplete="current-password" required />
+            <button type="button" id="toggleLoginPw" class="icon-btn-inline" title="显示密码" aria-label="显示密码">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
           </div>
         </div>
         <div id="loginError" class="alert alert-danger hidden" role="alert"></div>
-        <button type="submit" id="loginSubmitBtn" class="btn btn-primary btn-block">登录控制台</button>
+        <button type="submit" id="loginSubmitBtn" class="btn btn-primary btn-block">登录管理后台</button>
       </form>
 
       <div class="login-footer">
+        <span class="status-dot dot-ok"></span>
         <span>HttpOnly Session 安全认证 · 防暴力破解保护</span>
       </div>
     </div>
@@ -86,47 +126,63 @@
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-brand">
         <div class="brand-mark">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+          <svg width="26" height="26" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+            <path d="M64 14V38M64 90V114M14 64H38M90 64H114" stroke="var(--accent, #3B82F6)" stroke-width="8" stroke-linecap="round"/>
+            <circle cx="64" cy="64" r="36" stroke="var(--text-muted, #64748B)" stroke-opacity="0.55" stroke-width="5"/>
+            <path d="M64 44L84 64L64 84L44 64L64 44Z" fill="var(--accent, #3B82F6)"/>
           </svg>
         </div>
         <div class="brand-copy">
-          <div class="brand-name">StarHelm Relay</div>
-          <div class="brand-tag">DevOps Console</div>
+          <div class="brand-lockup"><strong>星舵</strong><span>StarHelm</span></div>
+          <div class="brand-tag">管理后台</div>
         </div>
       </div>
 
       <nav id="sidebarNav" class="sidebar-nav" aria-label="主导航"></nav>
 
       <div class="sidebar-footer">
-        <div class="zk-badge">
-          <span class="status-dot dot-ok"></span>
-          <span>零知识模式 · 仅元数据</span>
+        <div class="zk-badge" title="零知识盲信箱架构：仅展示空间与隧道元数据，不接触明文">
+          <span class="status-dot dot-ok dot-pulse"></span>
+          <span class="zk-text">零知识盲信箱 · 仅元数据</span>
         </div>
+        <span id="apiLatencyPill" class="latency-pill mono hidden" title="最近一次管理 API 响应耗时">--ms</span>
       </div>
     </aside>
 
     <div class="main-column">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" id="sidebarToggleBtn" class="btn btn-ghost btn-icon" title="切换侧边栏" aria-label="切换侧边栏">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-              <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+          <button type="button" id="sidebarToggleBtn" class="btn btn-ghost btn-icon" title="折叠或展开侧边栏" aria-label="折叠或展开侧边栏">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2"/>
+              <line x1="9" y1="4" x2="9" y2="20"/>
             </svg>
           </button>
           <div class="page-heading">
-            <h2 id="sectionTitle" class="page-title">运行总览</h2>
+            <div class="page-title-row">
+              <h2 id="sectionTitle" class="page-title">运行总览</h2>
+              <span id="lastUpdatedBadge" class="updated-pill mono hidden">更新于 --:--:--</span>
+            </div>
             <p id="sectionSubtitle" class="page-subtitle">实时监控盲信箱空间、在线隧道与系统健康</p>
           </div>
         </div>
 
         <div class="topbar-right">
-          <label class="auto-refresh-toggle" title="每 15 秒自动刷新当前视图">
-            <input type="checkbox" id="autoRefreshToggle" />
-            <span>自动刷新 (15s)</span>
+          <label class="switch-control" title="开启后每 15 秒静默刷新当前视图">
+            <input type="checkbox" id="autoRefreshToggle" class="switch-input" />
+            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+            <span class="switch-label">自动刷新 15s</span>
           </label>
-          <button type="button" id="refreshBtn" class="btn btn-secondary btn-sm">刷新</button>
-          <button type="button" id="themeToggleBtn" class="btn btn-secondary btn-sm" title="切换深色/浅色主题">浅色</button>
+
+          <button type="button" id="refreshBtn" class="btn btn-secondary btn-sm" title="立即刷新当前视图">
+            <svg width="14" height="14" class="btn-svg refresh-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <polyline points="21 3 21 9 15 9"/>
+            </svg>
+            <span>刷新</span>
+          </button>
+
+          <button type="button" id="themeToggleBtn" class="btn btn-secondary btn-sm" title="切换深色/浅色主题"></button>
 
           <div class="user-menu-wrap" id="userMenuWrap">
             <button type="button" id="userMenuBtn" class="user-chip" aria-haspopup="true" aria-expanded="false">
@@ -135,17 +191,30 @@
                 <span id="userDisplayName" class="user-name">admin</span>
                 <span id="userRoleBadge" class="user-role">超级管理员</span>
               </span>
-              <svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden="true">
+              <svg width="14" height="14" class="user-chevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                 <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/>
               </svg>
             </button>
             <div id="userDropdown" class="user-dropdown hidden" role="menu">
               <div class="dropdown-header">
                 <div id="dropdownUserLine" class="dropdown-user">admin</div>
-                <div id="dropdownRoleLine" class="dropdown-sub">super_admin</div>
+                <div id="dropdownRoleLine" class="dropdown-sub">超级管理员</div>
               </div>
-              <button type="button" id="openChangePwBtn" class="dropdown-item" role="menuitem">修改密码</button>
-              <button type="button" id="logoutBtn" class="dropdown-item dropdown-item-danger" role="menuitem">退出登录</button>
+              <button type="button" id="openChangePwBtn" class="dropdown-item" role="menuitem">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="11" width="18" height="11" rx="2"/>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                </svg>
+                <span>修改密码</span>
+              </button>
+              <button type="button" id="logoutBtn" class="dropdown-item dropdown-item-danger" role="menuitem">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                  <polyline points="16 17 21 12 16 7"/>
+                  <line x1="21" y1="12" x2="9" y2="12"/>
+                </svg>
+                <span>退出登录</span>
+              </button>
             </div>
           </div>
         </div>
@@ -155,15 +224,19 @@
     </div>
   </div>
 
-  <!-- Slide-Over Detail Drawer (for Space Deep Metadata) -->
+  <!-- Slide-Over Detail Drawer (Space Deep Metadata) -->
   <div id="drawerOverlay" class="drawer-overlay hidden">
     <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
       <div class="drawer-header">
-        <div>
+        <div class="drawer-title-group">
           <h3 id="drawerTitle" class="drawer-title">空间详情</h3>
-          <p id="drawerSubtitle" class="drawer-subtitle"></p>
+          <div id="drawerSubtitle" class="drawer-subtitle"></div>
         </div>
-        <button type="button" id="drawerCloseBtn" class="btn btn-ghost btn-sm">关闭</button>
+        <button type="button" id="drawerCloseBtn" class="btn btn-ghost btn-icon" title="关闭抽屉" aria-label="关闭抽屉">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
       </div>
       <div id="drawerBody" class="drawer-body"></div>
     </div>
@@ -174,7 +247,11 @@
     <div id="modalDialog" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-header">
         <h3 id="modalTitle" class="modal-title"></h3>
-        <button type="button" id="modalCloseBtn" class="btn btn-ghost btn-sm">关闭</button>
+        <button type="button" id="modalCloseBtn" class="btn btn-ghost btn-icon" title="关闭弹窗" aria-label="关闭弹窗">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
       </div>
       <div id="modalBody" class="modal-body"></div>
       <div id="modalFooter" class="modal-footer"></div>

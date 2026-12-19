@@ -40,6 +40,15 @@ func ParseFlexibleScheduleTime(raw string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("无法解析时间格式：%s", s)
 }
 
+// MarkPendingTaskSchedules wakes up the task schedule ticker fast-path after remote sync applies
+// tasks that may carry ShelvedUntil or ScheduledDispatchAt timestamps.
+func (s *Scheduler) MarkPendingTaskSchedules() {
+	if s == nil {
+		return
+	}
+	s.hasPendingTaskSchedules.Store(true)
+}
+
 // ShelveTaskUntil moves a non-terminal task into StatusShelved with an optional auto-wake timestamp (Snooze).
 // If the task is already shelved, it updates or clears ShelvedUntil in place.
 func (s *Scheduler) ShelveTaskUntil(ctx context.Context, taskID string, wakeAt *time.Time) (*domain.Task, error) {
@@ -211,6 +220,11 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 			return nil, fmt.Errorf("所选代码仓库路径不存在或不是目录：%s", rp)
 		}
 	}
+	if rp := strings.TrimSpace(cleanReq.RepoPath); rp != "" && strings.TrimSpace(cleanReq.RepoCanonicalID) == "" {
+		if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+			cleanReq.RepoCanonicalID = cid
+		}
+	}
 
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusQueued {
@@ -311,7 +325,19 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				continue
 			}
 			if !nowUTC.Before(t.ShelvedUntil.UTC()) {
+				taskKey := taskCanonicalSyncKey(t)
+				releaseWake, won := s.acquireShortSyncLease(ctx, "wake:"+taskKey, 60*time.Second)
+				if !won {
+					remainingPending = true
+					continue
+				}
+				fresh, fErr := s.store.GetTaskMeta(ctx, t.ID)
+				if fErr != nil || fresh == nil || fresh.Status != domain.StatusShelved || fresh.ShelvedUntil == nil || nowUTC.Before(fresh.ShelvedUntil.UTC()) {
+					releaseWake()
+					continue
+				}
 				woken, uErr := s.UnshelveTask(ctx, t.ID, "")
+				releaseWake()
 				if uErr == nil && woken != nil {
 					s.notifyWithSound(ctx, "定时唤醒", fmt.Sprintf("搁置任务「%s」已自动恢复", woken.Title), "incoming")
 					s.emit("task:woken", map[string]any{
@@ -357,66 +383,118 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 					remainingPending = true
 					continue
 				}
-				// Atomically claim & clear schedule before firing so transient errors never loop infinitely.
-				var claimedReq *domain.DispatchRequest
-				claimed := false
-				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-					if cur.ScheduledDispatchAt == nil || nowUTC.Before(cur.ScheduledDispatchAt.UTC()) {
-						return false, nil
+				taskKey := taskCanonicalSyncKey(t)
+				schedAtUTC := t.ScheduledDispatchAt.UTC().Format(time.RFC3339)
+				wbKey := "sched_dispatch:" + taskKey + ":" + schedAtUTC
+				if s.store != nil {
+					if already, hErr := s.store.HasWritebackKey(ctx, wbKey); hErr == nil && already {
+						// Already executed on another host: silently clear local pending schedule without polluting LastError.
+						_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+							if cur.ScheduledDispatchAt == nil || !cur.ScheduledDispatchAt.UTC().Equal(t.ScheduledDispatchAt.UTC()) {
+								return false, nil
+							}
+							cur.ScheduledDispatchAt = nil
+							cur.ScheduledDispatch = nil
+							if cur.Status == domain.StatusInbox && cur.Phase == "已预约开工" {
+								cur.Phase = "待派发"
+							}
+							return true, nil
+						})
+						continue
 					}
-					if cur.ScheduledDispatch != nil {
-						cp := *cur.ScheduledDispatch
-						claimedReq = &cp
-					}
-					cur.ScheduledDispatchAt = nil
-					cur.ScheduledDispatch = nil
-					if cur.Status == domain.StatusInbox && cur.Phase == "已预约开工" {
-						cur.Phase = "待派发"
-					}
-					claimed = true
-					return true, nil
-				})
-				if !claimed {
+				}
+				releaseSched, won := s.acquireShortSyncLease(ctx, "sched_dispatch:"+taskKey, 60*time.Second)
+				if !won {
+					// Another host is claiming/dispatching this scheduled task; skip silently without marking failure.
+					remainingPending = true
 					continue
 				}
-				if claimedReq == nil {
-					claimedReq = &domain.DispatchRequest{
-						TaskIDs:    []string{t.ID},
-						StationID:  t.StationID,
-						Strategy:   "single",
-						RepoPath:   t.RepoPath,
-						IsCodeTask: t.IsCodeTask,
+				func() {
+					defer releaseSched()
+					if s.store != nil {
+						if already, hErr := s.store.HasWritebackKey(ctx, wbKey); hErr == nil && already {
+							return
+						}
 					}
-				}
-				claimedReq.TaskIDs = []string{t.ID}
-				claimedReq.Strategy = "single"
-
-				dispatched, dErr := s.Dispatch(ctx, *claimedReq)
-				if dErr != nil {
-					errMsg := "预约开工失败：" + dErr.Error()
+					fresh, fErr := s.store.GetTaskMeta(ctx, t.ID)
+					if fErr != nil || fresh == nil || fresh.ScheduledDispatchAt == nil || nowUTC.Before(fresh.ScheduledDispatchAt.UTC()) {
+						return
+					}
+					if s.isOwnedByOtherHost(fresh.OwnerHostID) {
+						return
+					}
+					freshEligible := fresh.Status == domain.StatusInbox || fresh.Status == domain.StatusFailed ||
+						fresh.Status == domain.StatusCancelled || fresh.Status == domain.StatusPaused
+					if !freshEligible || fresh.ParentBatchID != "" {
+						return
+					}
+					// Atomically claim & clear schedule before firing so transient errors never loop infinitely.
+					var claimedReq *domain.DispatchRequest
+					claimed := false
 					_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-						cur.LastError = errMsg
+						if cur.ScheduledDispatchAt == nil || nowUTC.Before(cur.ScheduledDispatchAt.UTC()) {
+							return false, nil
+						}
+						if cur.ScheduledDispatch != nil {
+							cp := *cur.ScheduledDispatch
+							claimedReq = &cp
+						}
+						cur.ScheduledDispatchAt = nil
+						cur.ScheduledDispatch = nil
+						if cur.Status == domain.StatusInbox && cur.Phase == "已预约开工" {
+							cur.Phase = "待派发"
+						}
+						claimed = true
 						return true, nil
 					})
-					s.notifyWithSound(ctx, "预约开工失败", fmt.Sprintf("任务「%s」未能启动：%s", t.Title, dErr.Error()), "attention")
-					s.emit("task:scheduled_failed", map[string]any{
-						"taskId": t.ID,
-						"title":  t.Title,
-						"error":  dErr.Error(),
-					})
-					s.emit("state:changed", nil)
-				} else if dispatched != nil {
-					stName := dispatched.StationName
-					if stName == "" {
-						stName = string(dispatched.StationID)
+					if !claimed {
+						return
 					}
-					s.notifyWithSound(ctx, "预约开工已启动", fmt.Sprintf("任务「%s」已自动派发至 %s", dispatched.Title, stName), "incoming")
-					s.emit("task:scheduled_fired", map[string]any{
-						"taskId":      dispatched.ID,
-						"title":       dispatched.Title,
-						"stationName": stName,
-					})
-				}
+					if s.store != nil {
+						_ = s.store.RecordWritebackSuccess(ctx, wbKey, t.ID, t.Source, t.ExternalID, schedAtUTC)
+					}
+					if claimedReq == nil {
+						claimedReq = &domain.DispatchRequest{
+							TaskIDs:    []string{t.ID},
+							StationID:  t.StationID,
+							Strategy:   "single",
+							RepoPath:   t.RepoPath,
+							IsCodeTask: t.IsCodeTask,
+						}
+					}
+					claimedReq.TaskIDs = []string{t.ID}
+					claimedReq.Strategy = "single"
+					if strings.TrimSpace(claimedReq.RepoCanonicalID) != "" {
+						claimedReq.RepoPath = s.resolveLocalRepoPath(ctx, claimedReq.RepoPath, claimedReq.RepoCanonicalID)
+					}
+
+					dispatched, dErr := s.Dispatch(ctx, *claimedReq)
+					if dErr != nil {
+						errMsg := "预约开工失败：" + dErr.Error()
+						_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+							cur.LastError = errMsg
+							return true, nil
+						})
+						s.notifyWithSound(ctx, "预约开工失败", fmt.Sprintf("任务「%s」未能启动：%s", t.Title, dErr.Error()), "attention")
+						s.emit("task:scheduled_failed", map[string]any{
+							"taskId": t.ID,
+							"title":  t.Title,
+							"error":  dErr.Error(),
+						})
+						s.emit("state:changed", nil)
+					} else if dispatched != nil {
+						stName := dispatched.StationName
+						if stName == "" {
+							stName = string(dispatched.StationID)
+						}
+						s.notifyWithSound(ctx, "预约开工已启动", fmt.Sprintf("任务「%s」已自动派发至 %s", dispatched.Title, stName), "incoming")
+						s.emit("task:scheduled_fired", map[string]any{
+							"taskId":      dispatched.ID,
+							"title":       dispatched.Title,
+							"stationName": stName,
+						})
+					}
+				}()
 			} else {
 				remainingPending = true
 			}

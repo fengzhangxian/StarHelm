@@ -238,6 +238,13 @@ func intelDetectConflictsFromList(target *domain.Task, taskID, repoPath, branchN
 
 	normRepo := intelNormalizePath(effRepo)
 	normWorkspace := intelNormalizePath(effWorkspace)
+	effRepoLabel := ""
+	if target != nil {
+		effRepoLabel = strings.TrimSpace(target.RepoLabel)
+	}
+	if effRepoLabel == "" && effRepo != "" {
+		effRepoLabel = strings.TrimSpace(filepath.Base(filepath.Clean(effRepo)))
+	}
 
 	warnings := make([]domain.ConflictWarning, 0)
 	for _, other := range allTasks {
@@ -249,7 +256,28 @@ func intelDetectConflictsFromList(target *domain.Task, taskID, repoPath, branchN
 		}
 
 		otherNormRepo := intelNormalizePath(other.RepoPath)
+		otherBranch := strings.TrimSpace(other.BranchName)
 		sameRepo := normRepo != "" && otherNormRepo != "" && normRepo == otherNormRepo
+		if !sameRepo && (otherNormRepo == "" || normRepo == "") {
+			otherRepoLabel := strings.TrimSpace(other.RepoLabel)
+			if otherRepoLabel == "" && strings.TrimSpace(other.RepoPath) != "" {
+				otherRepoLabel = strings.TrimSpace(filepath.Base(filepath.Clean(other.RepoPath)))
+			}
+			if effRepoLabel != "" && otherRepoLabel != "" && strings.EqualFold(effRepoLabel, otherRepoLabel) {
+				sameRepo = true
+			} else if effBranch != "" && otherBranch != "" && strings.EqualFold(effBranch, otherBranch) {
+				sameRepo = true
+			} else if len(targetFileMap) > 0 && len(other.Files) > 0 {
+				for _, fc := range other.Files {
+					if nf := intelNormalizeFileKey(fc.Path); nf != "" {
+						if _, ok := targetFileMap[nf]; ok {
+							sameRepo = true
+							break
+						}
+					}
+				}
+			}
+		}
 		if !sameRepo {
 			continue
 		}
@@ -273,11 +301,17 @@ func intelDetectConflictsFromList(target *domain.Task, taskID, repoPath, branchN
 			sort.Strings(overlap)
 		}
 
-		otherBranch := strings.TrimSpace(other.BranchName)
 		otherNormWS := intelNormalizePath(other.WorkspacePath)
 		sameBranchNoIsolation := effBranch != "" && otherBranch != "" &&
 			strings.EqualFold(effBranch, otherBranch) &&
 			(normWorkspace == "" || otherNormWS == "" || normWorkspace == otherNormWS)
+		displayRepo := effRepo
+		if displayRepo == "" {
+			displayRepo = effRepoLabel
+		}
+		if displayRepo == "" {
+			displayRepo = strings.TrimSpace(other.RepoLabel)
+		}
 
 		if len(overlap) > 0 {
 			preview := overlap
@@ -291,7 +325,7 @@ func intelDetectConflictsFromList(target *domain.Task, taskID, repoPath, branchN
 				OtherTaskID:     other.ID,
 				OtherTaskTitle:  other.Title,
 				OtherTaskStatus: string(other.Status),
-				RepoPath:        effRepo,
+				RepoPath:        displayRepo,
 				BranchName:      otherBranch,
 				OverlapFiles:    overlap,
 				Message:         msg,
@@ -308,7 +342,7 @@ func intelDetectConflictsFromList(target *domain.Task, taskID, repoPath, branchN
 				OtherTaskID:     other.ID,
 				OtherTaskTitle:  other.Title,
 				OtherTaskStatus: string(other.Status),
-				RepoPath:        effRepo,
+				RepoPath:        displayRepo,
 				BranchName:      otherBranch,
 				Message:         msg,
 				SuggestedAction: "worktree",
@@ -324,7 +358,7 @@ func intelDetectConflictsFromList(target *domain.Task, taskID, repoPath, branchN
 				OtherTaskID:     other.ID,
 				OtherTaskTitle:  other.Title,
 				OtherTaskStatus: string(other.Status),
-				RepoPath:        effRepo,
+				RepoPath:        displayRepo,
 				BranchName:      otherBranch,
 				Message:         msg,
 				SuggestedAction: "worktree",

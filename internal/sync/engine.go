@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -47,21 +50,24 @@ const (
 	peerOnlineWindow        = 4 * time.Minute
 	groupRefreshMinGap      = 60 * time.Second
 	migrationCheckMinGap    = 10 * time.Minute
-	maxOpsPerSnapshotPart   = 1500
-	sameKeyEpochLookback    = 32
+	maxOpsPerSnapshotPart        = 1500
+	sameKeyEpochLookback         = 32
+	maxAttachmentBlobUploadBytes = 20 * 1024 * 1024
 )
 
 // EngineOptions injects desktop dependencies into the distributed Sync Engine.
 type EngineOptions struct {
-	Store               *store.Store
-	EmitFn              func(event string, payload any)
-	OnMembersChanged    func(ctx context.Context, group domain.SyncSpaceGroup)
-	OnHotOpsPush        func(ctx context.Context, ops []domain.SyncOp)
-	OnDualRunConflict   func(ctx context.Context, res DualRunResolution)
+	Store                  *store.Store
+	EmitFn                 func(event string, payload any)
+	OnMembersChanged       func(ctx context.Context, group domain.SyncSpaceGroup)
+	OnHotOpsPush           func(ctx context.Context, ops []domain.SyncOp)
+	OnDualRunConflict      func(ctx context.Context, res DualRunResolution)
+	OnRemoteChanges        func(ctx context.Context, summary store.RemoteSyncChangeSummary)
+	OnRemoteUpdateCommand  func(ctx context.Context, cmd domain.RemoteUpdateCommand)
 	LocalRoutesProvider    func() []string
 	ConnectEnabledProvider func() bool
 	MailboxFactory         func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
-	NowFunc             func() time.Time
+	NowFunc                func() time.Time
 }
 
 // OpChunkEnvelope is the compressed JSON payload stored inside hosts/<hostId>/ops/<start>_<end>.enc
@@ -188,8 +194,10 @@ type Engine struct {
 	store             *store.Store
 	emitFn            func(event string, payload any)
 	onMembersChanged  func(ctx context.Context, group domain.SyncSpaceGroup)
-	onHotOpsPush        func(ctx context.Context, ops []domain.SyncOp)
-	onDualRunConflict   func(ctx context.Context, res DualRunResolution)
+	onHotOpsPush           func(ctx context.Context, ops []domain.SyncOp)
+	onDualRunConflict      func(ctx context.Context, res DualRunResolution)
+	onRemoteChanges        func(ctx context.Context, summary store.RemoteSyncChangeSummary)
+	onRemoteUpdateCommand  func(ctx context.Context, cmd domain.RemoteUpdateCommand)
 	localRoutesProvider    func() []string
 	connectEnabledProvider func() bool
 	mailboxFactory         func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
@@ -221,6 +229,8 @@ type Engine struct {
 	peerProfileETags   map[string]string
 	heldLeases         map[string]*LeaseHandle
 	remoteLeaseHolders map[string]cachedRemoteLease
+	uploadedBlobs      map[string]bool
+	blobUploadInFlight atomic.Bool
 
 	lastSyncAt           *time.Time
 	lastCompactionAt     time.Time
@@ -235,10 +245,17 @@ type Engine struct {
 	chunkSeq             int
 	activityMode         string // active | idle | locked
 	hotSyncActive        bool
+	selfUpdateState      string
+	selfUpdateProgress   int
+	selfUpdateTargetVer  string
+	selfUpdateError      string
+	selfUpdateUpdatedAt  time.Time
 
-	syncOpMu      sync.Mutex // structural space mutations (Init / Approve / Revoke / Migrate)
-	syncRunMu     sync.Mutex // full SyncOnce cycle
-	uploadMu      sync.Mutex // independent fast upload path (FlushPendingOps)
+	syncOpMu         sync.Mutex // structural space mutations (Init / Approve / Revoke / Migrate)
+	syncRunMu        sync.Mutex // full SyncOnce cycle
+	uploadMu         sync.Mutex // independent fast upload path (FlushPendingOps)
+	profilePublishMu sync.Mutex // serialize profile.enc uploads so async update progress stays ordered
+	remoteUpdateMu   sync.Mutex // deduplicate concurrent remote update command receipt
 	wakeUploadCh  chan struct{}
 	wakeSyncCh    chan struct{}
 	restartWakeCh chan struct{}
@@ -258,18 +275,21 @@ func NewEngine(opts EngineOptions) *Engine {
 		store:             opts.Store,
 		emitFn:            opts.EmitFn,
 		onMembersChanged:  opts.OnMembersChanged,
-		onHotOpsPush:        opts.OnHotOpsPush,
+		onHotOpsPush:           opts.OnHotOpsPush,
 		onDualRunConflict:      opts.OnDualRunConflict,
+		onRemoteChanges:        opts.OnRemoteChanges,
+		onRemoteUpdateCommand:  opts.OnRemoteUpdateCommand,
 		localRoutesProvider:    opts.LocalRoutesProvider,
 		connectEnabledProvider: opts.ConnectEnabledProvider,
 		mailboxFactory:         opts.MailboxFactory,
-		nowFn:               nowFn,
-		state:               "disabled",
-		activityMode:        "active",
-		peers:              make(map[string]domain.SyncPeerProfile),
-		peerProfileETags:   make(map[string]string),
-		heldLeases:         make(map[string]*LeaseHandle),
-		remoteLeaseHolders: make(map[string]cachedRemoteLease),
+		nowFn:                  nowFn,
+		state:                  "disabled",
+		activityMode:           "active",
+		peers:                  make(map[string]domain.SyncPeerProfile),
+		peerProfileETags:       make(map[string]string),
+		heldLeases:             make(map[string]*LeaseHandle),
+		remoteLeaseHolders:     make(map[string]cachedRemoteLease),
+		uploadedBlobs:          make(map[string]bool),
 		wakeUploadCh:       make(chan struct{}, 1),
 		wakeSyncCh:        make(chan struct{}, 1),
 		restartWakeCh:     make(chan struct{}, 1),
@@ -2037,20 +2057,21 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	// 3. Upload pending local ops & throttled host profile.
+	// 3. Upload pending local ops, best-effort async attachment blobs & throttled host profile.
 	if err := e.FlushPendingOps(ctx); err != nil {
 		return err
 	}
+	e.triggerAsyncAttachmentBlobUpload(ctx)
 	_ = e.publishProfileThrottled(ctx, false)
 
 	// 4. Pull & merge remote hosts' snapshots and incremental op chunks.
-	applied, err := e.pullRemoteHosts(ctx)
+	summary, err := e.pullRemoteHosts(ctx)
 	if err != nil {
 		e.handleMailboxError(ctx, err)
 		return err
 	}
-	if applied > 0 && e.emitFn != nil {
-		e.emitFn("state:changed", nil)
+	if summary.Applied > 0 {
+		e.notifyRemoteChanges(ctx, summary)
 	}
 
 	// 5. Offline dual-run conflict circuit breaker (§5.2).
@@ -2266,7 +2287,8 @@ func snapshotGenerationKey(objKey string) string {
 	return base
 }
 
-func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
+func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSummary, error) {
+	var totalSummary store.RemoteSyncChangeSummary
 	e.mu.RLock()
 	mb := e.mb
 	meta := *e.meta
@@ -2276,7 +2298,7 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
 
 	objs, err := mb.List(ctx, "hosts/")
 	if err != nil {
-		return 0, err
+		return totalSummary, err
 	}
 
 	// Partition objects by hostId.
@@ -2312,7 +2334,6 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
 		}
 	}
 
-	totalApplied := 0
 	for hid, hf := range byHost {
 		if hf.profile != "" {
 			e.mu.RLock()
@@ -2357,11 +2378,11 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
 					if snapshotGenerationKey(sk) != latestGen {
 						continue
 					}
-					n, sErr := e.downloadAndApplyChunk(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, sk, sub.OpsKey)
-					totalApplied += n
+					chunkSummary, sErr := e.downloadAndApplyChunk(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, sk, sub.OpsKey)
+					totalSummary.Merge(chunkSummary)
 					if sErr != nil {
 						if strings.Contains(sErr.Error(), "upgrade_required") {
-							return totalApplied, sErr
+							return totalSummary, sErr
 						}
 						snapOK = false
 						break
@@ -2379,11 +2400,11 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
 			if opKey <= cursor.LastChunk {
 				continue
 			}
-			n, err := e.downloadAndApplyChunk(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, opKey, sub.OpsKey)
-			totalApplied += n
+			chunkSummary, err := e.downloadAndApplyChunk(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, opKey, sub.OpsKey)
+			totalSummary.Merge(chunkSummary)
 			if err != nil {
 				if strings.Contains(err.Error(), "upgrade_required") {
-					return totalApplied, err
+					return totalSummary, err
 				}
 				if errors.Is(err, errTransientMailbox) {
 					// Stop advancing cursor on transient transport failure so this chunk is retried next sync.
@@ -2397,27 +2418,28 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
 		cursor.LastSeenAt = e.nowFn().UTC()
 		_ = e.store.SaveSyncCursor(ctx, *cursor)
 	}
-	return totalApplied, nil
+	return totalSummary, nil
 }
 
-func (e *Engine) downloadAndApplyChunk(ctx context.Context, mb mailbox.SyncMailbox, spaceID string, epoch int, hostID, objKey string, opsKey []byte) (int, error) {
+func (e *Engine) downloadAndApplyChunk(ctx context.Context, mb mailbox.SyncMailbox, spaceID string, epoch int, hostID, objKey string, opsKey []byte) (store.RemoteSyncChangeSummary, error) {
+	var empty store.RemoteSyncChangeSummary
 	raw, _, err := mb.Get(ctx, objKey)
 	if err != nil {
 		if errors.Is(err, mailbox.ErrNotFound) {
-			return 0, err
+			return empty, err
 		}
-		return 0, fmt.Errorf("%w: %v", errTransientMailbox, err)
+		return empty, fmt.Errorf("%w: %v", errTransientMailbox, err)
 	}
 	env, err := e.decryptChunkAnySameKeyEpoch(opsKey, spaceID, epoch, hostID, objKey, raw)
 	if err != nil {
-		return 0, err
+		return empty, err
 	}
 	if env.ProtocolMajor > domain.SyncProtocolMajor {
 		e.mu.Lock()
 		e.state = "upgrade_required"
 		e.lastError = fmt.Sprintf("收到主机 %s 的 v%d 同步分片，请升级 StarHelm", hostID, env.ProtocolMajor)
 		e.mu.Unlock()
-		return 0, errors.New("upgrade_required")
+		return empty, errors.New("upgrade_required")
 	}
 	validOps := make([]domain.SyncOp, 0, len(env.Ops))
 	for _, op := range env.Ops {
@@ -2426,11 +2448,11 @@ func (e *Engine) downloadAndApplyChunk(ctx context.Context, mb mailbox.SyncMailb
 		}
 		validOps = append(validOps, op)
 	}
-	applied, aErr := e.store.ApplyRemoteSyncOpsBatch(ctx, validOps)
+	summary, aErr := e.store.ApplyRemoteSyncOpsBatchDetailed(ctx, validOps)
 	if aErr != nil {
-		return applied, fmt.Errorf("%w: apply batch %s: %v", errTransientMailbox, objKey, aErr)
+		return summary, fmt.Errorf("%w: apply batch %s: %v", errTransientMailbox, objKey, aErr)
 	}
-	return applied, nil
+	return summary, nil
 }
 
 func (e *Engine) collectAllRemoteOps(ctx context.Context, mb mailbox.SyncMailbox, spaceID string, epoch int, epochKey []byte) ([]domain.SyncOp, error) {
@@ -2789,6 +2811,9 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 									DeltaBlobSHA256 string `json:"deltaBlobSha256"`
 									BlobSHA256      string `json:"blobSha256"`
 									BlobHash        string `json:"blobHash"`
+									Attachments     []struct {
+										BlobSHA256 string `json:"blobSha256"`
+									} `json:"attachments"`
 								}
 								if json.Unmarshal([]byte(op.ValueJSON), &ref) == nil {
 									if ref.DeltaBlobSHA256 != "" {
@@ -2799,6 +2824,11 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 									}
 									if ref.BlobHash != "" {
 										referenced[ref.BlobHash] = true
+									}
+									for _, att := range ref.Attachments {
+										if h := strings.ToLower(strings.TrimSpace(att.BlobSHA256)); h != "" {
+											referenced[h] = true
+										}
 									}
 								}
 							}
@@ -2831,11 +2861,111 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 	return nil
 }
 
+// SetSelfUpdateProgress updates this host's self-update progress state in memory and
+// asynchronously publishes an updated hosts/<hostId>/profile.enc snapshot.
+func (e *Engine) SetSelfUpdateProgress(state, targetVersion, errMsg string, progress int) {
+	if progress < 0 {
+		progress = 0
+	} else if progress > 100 {
+		progress = 100
+	}
+	now := e.nowFn().UTC()
+	e.mu.Lock()
+	e.selfUpdateState = strings.TrimSpace(state)
+	e.selfUpdateTargetVer = strings.TrimSpace(targetVersion)
+	e.selfUpdateError = strings.TrimSpace(errMsg)
+	e.selfUpdateProgress = progress
+	e.selfUpdateUpdatedAt = now
+	enabled := e.enabled && e.mb != nil && e.meta != nil && e.subkeys != nil
+	e.mu.Unlock()
+
+	if !enabled || e.closed.Load() {
+		return
+	}
+	go func() {
+		if e.closed.Load() {
+			return
+		}
+		pubCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = e.publishProfileThrottled(pubCtx, true)
+	}()
+}
+
+// SendRemoteUpdateCommand enqueues an encrypted remote update command for targetHostID via sync_ops
+// (15-minute TTL) and triggers an immediate asynchronous push to the mailbox and LAN hot-sync peers.
+func (e *Engine) SendRemoteUpdateCommand(ctx context.Context, targetHostID, targetVersion string, force bool) (domain.RemoteUpdateCommand, error) {
+	targetHostID = strings.TrimSpace(targetHostID)
+	if targetHostID == "" {
+		return domain.RemoteUpdateCommand{}, errors.New("目标主机 ID 不能为空")
+	}
+	e.mu.RLock()
+	enabled := e.enabled
+	hostID := e.hostID
+	hostName := e.hostName
+	clk := e.clock
+	e.mu.RUnlock()
+	if !enabled || e.store == nil || hostID == "" || clk == nil {
+		return domain.RemoteUpdateCommand{}, errors.New("多端同步未启用，无法发送远端更新指令")
+	}
+
+	now := e.nowFn().UTC()
+	var randBuf [8]byte
+	_, _ = rand.Read(randBuf[:])
+	reqID := fmt.Sprintf("upd_%d_%s", now.UnixMilli(), hex.EncodeToString(randBuf[:]))
+
+	cmd := domain.RemoteUpdateCommand{
+		RequestID:           reqID,
+		TargetHostID:        targetHostID,
+		TargetVersion:       strings.TrimSpace(targetVersion),
+		Force:               force,
+		RequestedByHostID:   hostID,
+		RequestedByHostName: hostName,
+		RequestedAt:         now,
+		ExpiresAt:           now.Add(15 * time.Minute),
+	}
+	rawCmd, err := json.Marshal(cmd)
+	if err != nil {
+		return domain.RemoteUpdateCommand{}, err
+	}
+
+	hlc := clk.Next()
+	op := domain.SyncOp{
+		OpID:       fmt.Sprintf("%s_%s_%s", hlc, hostID, reqID),
+		HLC:        hlc,
+		HostID:     hostID,
+		EntityType: "host_cmd",
+		EntityKey:  targetHostID,
+		Field:      "remote_update",
+		OpKind:     "set",
+		ValueJSON:  string(rawCmd),
+		CreatedAt:  now,
+	}
+	if err := e.store.AppendSyncOps(ctx, []domain.SyncOp{op}); err != nil {
+		return domain.RemoteUpdateCommand{}, err
+	}
+	e.NotifyLocalWrite()
+	if !e.closed.Load() {
+		go func() {
+			if e.closed.Load() {
+				return
+			}
+			flushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = e.FlushPendingOps(flushCtx)
+		}()
+	}
+	return cmd, nil
+}
+
 func (e *Engine) publishProfile(ctx context.Context) error {
 	return e.publishProfileThrottled(ctx, true)
 }
 
 func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error {
+	e.profilePublishMu.Lock()
+	defer e.profilePublishMu.Unlock()
+
 	e.mu.RLock()
 	if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil {
 		e.mu.RUnlock()
@@ -2849,6 +2979,11 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	routesFn := e.localRoutesProvider
 	lastProfAt := e.lastProfileAt
 	lastProfSig := e.lastProfileSig
+	updateState := e.selfUpdateState
+	updateProgress := e.selfUpdateProgress
+	updateTargetVer := e.selfUpdateTargetVer
+	updateErr := e.selfUpdateError
+	updateUpdatedAt := e.selfUpdateUpdatedAt
 	e.mu.RUnlock()
 
 	activeRuns := 0
@@ -2883,22 +3018,30 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 			connSig = "0"
 		}
 	}
-	sig := fmt.Sprintf("%s|%d|%s|%s|%s", hostName, activeRuns, connSig, strings.Join(mappedRepos, ","), strings.Join(connectRoutes, ","))
+	sig := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%d|%s|%s",
+		hostName, activeRuns, connSig,
+		strings.Join(mappedRepos, ","), strings.Join(connectRoutes, ","),
+		updateState, updateProgress, updateTargetVer, updateErr)
 	now := e.nowFn().UTC()
 	if !force && sig == lastProfSig && !lastProfAt.IsZero() && now.Sub(lastProfAt) < profilePublishMinGap {
 		return nil
 	}
 	prof := domain.SyncPeerProfile{
-		HostID:         hostID,
-		HostName:       hostName,
-		Role:           domain.SyncRoleDesktopAdmin,
-		Online:         true,
-		ConnectEnabled: connectEnabledPtr,
-		ActiveRuns:     activeRuns,
-		LastHeartbeat:  now,
-		MappedRepos:    mappedRepos,
-		ConnectRoutes:  connectRoutes,
-		AppVersion:     buildinfo.Version,
+		HostID:              hostID,
+		HostName:            hostName,
+		Role:                domain.SyncRoleDesktopAdmin,
+		Online:              true,
+		ConnectEnabled:      connectEnabledPtr,
+		ActiveRuns:          activeRuns,
+		LastHeartbeat:       now,
+		MappedRepos:         mappedRepos,
+		ConnectRoutes:       connectRoutes,
+		AppVersion:          buildinfo.Version,
+		UpdateState:         updateState,
+		UpdateProgress:      updateProgress,
+		UpdateTargetVersion: updateTargetVer,
+		UpdateError:         updateErr,
+		UpdateUpdatedAt:     updateUpdatedAt,
 	}
 	raw, _ := json.Marshal(prof)
 	objKey := fmt.Sprintf("hosts/%s/profile.enc", hostID)
@@ -3183,9 +3326,331 @@ func (e *Engine) DownloadWorkspaceDelta(ctx context.Context, blobSHA256 string) 
 	return DecodeWorkspaceDelta(gzBytes)
 }
 
+func isValidHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func encryptRawAESGCM(key, aad, plaintext []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(nonce), len(nonce)+len(plaintext)+gcm.Overhead())
+	copy(out, nonce)
+	return gcm.Seal(out, nonce, plaintext, aad), nil
+}
+
+func decryptRawAESGCM(key, aad, ct []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(ct) < gcm.NonceSize()+gcm.Overhead() {
+		return nil, errors.New("sync: ciphertext too short")
+	}
+	nonce := ct[:gcm.NonceSize()]
+	body := ct[gcm.NonceSize():]
+	return gcm.Open(nil, nonce, body, aad)
+}
+
+// UploadBlob encrypts plaintext bytes with subkeys.BlobKey (AES-256-GCM, AAD = spaceID|blob|sha256Hex)
+// and stores the ciphertext at blobs/<sha256Hex>.enc.
+func (e *Engine) UploadBlob(ctx context.Context, sha256Hex string, plain []byte) error {
+	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
+	if !isValidHex64(sha256Hex) {
+		return fmt.Errorf("sync: invalid blob sha256 %q", sha256Hex)
+	}
+	sum := sha256.Sum256(plain)
+	if got := hex.EncodeToString(sum[:]); got != sha256Hex {
+		return fmt.Errorf("sync: blob sha256 mismatch: want %s got %s", sha256Hex, got)
+	}
+	e.mu.RLock()
+	if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil || len(e.subkeys.BlobKey) != 32 {
+		e.mu.RUnlock()
+		return errors.New("同步未启用")
+	}
+	mb := e.mb
+	meta := *e.meta
+	blobKey := append([]byte(nil), e.subkeys.BlobKey...)
+	e.mu.RUnlock()
+
+	aad := []byte(meta.SpaceID + "|blob|" + sha256Hex)
+	ct, err := encryptRawAESGCM(blobKey, aad, plain)
+	if err != nil {
+		return err
+	}
+	objKey := "blobs/" + sha256Hex + ".enc"
+	if _, err := mb.Put(ctx, objKey, ct); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if e.uploadedBlobs == nil {
+		e.uploadedBlobs = make(map[string]bool)
+	}
+	e.uploadedBlobs[sha256Hex] = true
+	e.mu.Unlock()
+	return nil
+}
+
+// DownloadBlob fetches blobs/<sha256Hex>.enc from the mailbox, decrypts it with subkeys.BlobKey
+// (AAD = spaceID|blob|sha256Hex, with same-key epoch lookback), and verifies its SHA-256 digest.
+func (e *Engine) DownloadBlob(ctx context.Context, sha256Hex string) ([]byte, error) {
+	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
+	if !isValidHex64(sha256Hex) {
+		return nil, fmt.Errorf("sync: invalid blob sha256 %q", sha256Hex)
+	}
+	e.mu.RLock()
+	if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil || len(e.subkeys.BlobKey) != 32 {
+		e.mu.RUnlock()
+		return nil, errors.New("同步未启用")
+	}
+	mb := e.mb
+	meta := *e.meta
+	blobKey := append([]byte(nil), e.subkeys.BlobKey...)
+	epochKey := append([]byte(nil), e.epochKey...)
+	e.mu.RUnlock()
+
+	objKey := "blobs/" + sha256Hex + ".enc"
+	ct, _, err := mb.Get(ctx, objKey)
+	if err != nil {
+		return nil, err
+	}
+	aad := []byte(meta.SpaceID + "|blob|" + sha256Hex)
+	plain, dErr := decryptRawAESGCM(blobKey, aad, ct)
+	if dErr != nil && len(epochKey) == 32 {
+		minEpoch := meta.GroupEpoch - sameKeyEpochLookback
+		if minEpoch < 1 {
+			minEpoch = 1
+		}
+		for ep := meta.GroupEpoch - 1; ep >= minEpoch; ep-- {
+			epSub, sErr := DeriveEpochSubkeys(epochKey, meta.SpaceID, ep)
+			if sErr != nil {
+				continue
+			}
+			if pt, okErr := decryptRawAESGCM(epSub.BlobKey, aad, ct); okErr == nil {
+				plain = pt
+				dErr = nil
+				break
+			}
+		}
+	}
+	if dErr != nil {
+		return nil, fmt.Errorf("sync: decrypt blob %s failed: %w", sha256Hex, dErr)
+	}
+	sum := sha256.Sum256(plain)
+	if got := hex.EncodeToString(sum[:]); got != sha256Hex {
+		return nil, fmt.Errorf("sync: decrypted blob sha256 mismatch: want %s got %s", sha256Hex, got)
+	}
+	return plain, nil
+}
+
+// EnsureAttachmentLocal ensures a task attachment exists locally on disk.
+// If the local file is missing and att.BlobSHA256 is set, it downloads and decrypts the blob
+// atomically into destPath and updates task_attachments.stored_path in SQLite.
+func (e *Engine) EnsureAttachmentLocal(ctx context.Context, att domain.Attachment, destPath string) (string, error) {
+	if p := strings.TrimSpace(att.StoredPath); p != "" {
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			return p, nil
+		}
+	}
+	blobHash := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
+	destPath = strings.TrimSpace(destPath)
+	if destPath == "" && e.store != nil {
+		safeName := filepath.Base(strings.TrimSpace(att.Name))
+		if safeName == "" || safeName == "." || safeName == string(filepath.Separator) {
+			safeName = "attachment.bin"
+		}
+		safeTask := filepath.Base(strings.TrimSpace(att.TaskID))
+		if safeTask == "" || safeTask == "." {
+			safeTask = "misc"
+		}
+		destPath = filepath.Join(e.store.RootDir(), "attachments", safeTask, att.ID+"_"+safeName)
+	}
+	if destPath == "" {
+		return "", errors.New("sync: attachment destination path is empty")
+	}
+	if blobHash != "" {
+		if info, err := os.Stat(destPath); err == nil && info.Mode().IsRegular() {
+			if existingBytes, rErr := os.ReadFile(destPath); rErr == nil {
+				sum := sha256.Sum256(existingBytes)
+				if hex.EncodeToString(sum[:]) == blobHash {
+					if e.store != nil && att.ID != "" {
+						_ = e.store.UpdateAttachmentStoredPath(ctx, att.ID, destPath)
+					}
+					return destPath, nil
+				}
+			}
+		}
+	}
+	if blobHash == "" {
+		return "", errors.New("附件本地文件不存在且缺少远端加密 Blob 哈希")
+	}
+	plain, err := e.DownloadBlob(ctx, blobHash)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	tmpFile, err := os.CreateTemp(dir, ".att-dl-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmpFile.Write(plain); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return "", err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		// On Windows os.Rename may fail if destPath already exists; remove stale target and retry once.
+		_ = os.Remove(destPath)
+		if rErr := os.Rename(tmpPath, destPath); rErr != nil {
+			cleanupTmp()
+			return "", rErr
+		}
+	}
+	if e.store != nil && att.ID != "" {
+		if err := e.store.UpdateAttachmentStoredPath(ctx, att.ID, destPath); err != nil {
+			return destPath, err
+		}
+	}
+	return destPath, nil
+}
+
+func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
+	if e.store == nil || e.closed.Load() {
+		return
+	}
+	if !e.blobUploadInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	e.mu.RLock()
+	enabled := e.enabled && e.mb != nil && e.meta != nil && e.subkeys != nil
+	maxAgeDays := e.cfg.AttachmentMaxAgeDay
+	e.mu.RUnlock()
+	if !enabled {
+		e.blobUploadInFlight.Store(false)
+		return
+	}
+	if maxAgeDays <= 0 {
+		maxAgeDays = domain.DefaultAttachmentAgeDays
+	}
+	atts, err := e.store.ListUploadableAttachments(ctx, maxAgeDays, maxAttachmentBlobUploadBytes)
+	if err != nil || len(atts) == 0 {
+		e.blobUploadInFlight.Store(false)
+		return
+	}
+	var pending []domain.Attachment
+	seenHash := make(map[string]bool, len(atts))
+	e.mu.RLock()
+	for _, att := range atts {
+		h := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
+		if !isValidHex64(h) || seenHash[h] || e.uploadedBlobs[h] {
+			continue
+		}
+		seenHash[h] = true
+		pending = append(pending, att)
+	}
+	e.mu.RUnlock()
+	if len(pending) == 0 {
+		e.blobUploadInFlight.Store(false)
+		return
+	}
+	go func(items []domain.Attachment) {
+		defer e.blobUploadInFlight.Store(false)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		for _, att := range items {
+			if e.closed.Load() {
+				return
+			}
+			h := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
+			e.mu.RLock()
+			already := e.uploadedBlobs[h]
+			e.mu.RUnlock()
+			if already {
+				continue
+			}
+			info, sErr := os.Stat(att.StoredPath)
+			if sErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxAttachmentBlobUploadBytes {
+				continue
+			}
+			plain, rErr := os.ReadFile(att.StoredPath)
+			if rErr != nil || int64(len(plain)) > maxAttachmentBlobUploadBytes {
+				continue
+			}
+			// Best-effort upload; errors never interrupt OpLog sync.
+			_ = e.UploadBlob(bgCtx, h, plain)
+		}
+	}(pending)
+}
+
+// pullRemoteQuick performs a best-effort bounded remote pull without blocking on a busy SyncOnce.
+func (e *Engine) pullRemoteQuick(ctx context.Context, timeout time.Duration) {
+	e.mu.RLock()
+	ready := e.enabled && e.mb != nil && e.meta != nil && e.subkeys != nil && e.state != "clone_conflict" && e.state != "upgrade_required"
+	e.mu.RUnlock()
+	if !ready {
+		return
+	}
+	pullCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if !e.syncRunMu.TryLock() {
+			return
+		}
+		defer e.syncRunMu.Unlock()
+		if summary, err := e.pullRemoteHosts(pullCtx); err == nil && summary.Applied > 0 {
+			e.notifyRemoteChanges(pullCtx, summary)
+		}
+	}()
+	select {
+	case <-done:
+	case <-pullCtx.Done():
+	}
+}
+
 // HandoffTaskToLocal restores the task's latest encrypted workspace delta into an isolated local worktree
 // without dirtying the primary working tree, and binds ownership to this host (§5.4).
 func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string, string, error) {
+	// Best-effort quick pull (2s timeout) so we see the latest task status and DeltaBlobSHA256 before handoff.
+	e.pullRemoteQuick(ctx, 2*time.Second)
+
 	t, err := e.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
 		return "", "", errors.New("任务不存在")
@@ -3261,6 +3726,12 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 		cur.OwnerHostID = e.SelfHostID()
 		cur.OwnerHostName = e.SelfHostName()
 		cur.TargetHostID = e.SelfHostID()
+		if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusQueued {
+			cur.Status = domain.StatusPaused
+			cur.ActiveRunID = ""
+			cur.NeedsMeSince = nil
+			cur.Stalled = false
+		}
 		if handoffCtx != "" {
 			cur.HandoffContext = handoffCtx
 		}
@@ -3327,14 +3798,77 @@ func (e *Engine) IngestHotOps(ctx context.Context, ops []domain.SyncOp) (int, er
 		}
 		validOps = append(validOps, op)
 	}
-	applied, err := e.store.ApplyRemoteSyncOpsBatch(ctx, validOps)
+	summary, err := e.store.ApplyRemoteSyncOpsBatchDetailed(ctx, validOps)
 	if err != nil {
-		return applied, err
+		return summary.Applied, err
 	}
-	if applied > 0 && e.emitFn != nil {
+	if summary.Applied > 0 {
+		e.notifyRemoteChanges(ctx, summary)
+	}
+	return summary.Applied, nil
+}
+
+func (e *Engine) notifyRemoteChanges(ctx context.Context, summary store.RemoteSyncChangeSummary) {
+	if summary.Applied <= 0 {
+		return
+	}
+	if e.emitFn != nil {
 		e.emitFn("state:changed", nil)
+		if summary.AutomationsChanged {
+			e.emitFn("automation:changed", nil)
+		}
+		if summary.CodeReviewsChanged {
+			e.emitFn("codereview:changed", nil)
+		}
+		if summary.ChatsChanged {
+			e.emitFn("chat:changed", nil)
+		}
 	}
-	return applied, nil
+	e.mu.RLock()
+	cb := e.onRemoteChanges
+	updateCb := e.onRemoteUpdateCommand
+	selfHostID := e.hostID
+	e.mu.RUnlock()
+	if cb != nil {
+		cb(ctx, summary)
+	}
+	if updateCb != nil && len(summary.RemoteUpdateCommands) > 0 && selfHostID != "" && e.store != nil {
+		now := e.nowFn().UTC()
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		for _, cmd := range summary.RemoteUpdateCommands {
+			reqID := strings.TrimSpace(cmd.RequestID)
+			if reqID == "" || !strings.EqualFold(strings.TrimSpace(cmd.TargetHostID), selfHostID) {
+				continue
+			}
+			if cmd.ExpiresAt.IsZero() || !now.Before(cmd.ExpiresAt.UTC()) {
+				continue
+			}
+			wbKey := "self_update:" + reqID
+			e.remoteUpdateMu.Lock()
+			seen, hErr := e.store.HasWritebackKey(baseCtx, wbKey)
+			if hErr != nil || seen {
+				e.remoteUpdateMu.Unlock()
+				continue
+			}
+			recErr := e.store.RecordWritebackSuccess(
+				store.WithWriteOrigin(baseCtx, store.OriginRemoteSync),
+				wbKey,
+				"",
+				domain.SourceLocal,
+				reqID,
+				cmd.TargetVersion,
+			)
+			e.remoteUpdateMu.Unlock()
+			if recErr != nil {
+				continue
+			}
+			cmdCopy := cmd
+			go updateCb(context.WithoutCancel(baseCtx), cmdCopy)
+		}
+	}
 }
 
 // Status returns a live sanitized SyncStatus snapshot for Settings UI and Snapshot.

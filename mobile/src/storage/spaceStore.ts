@@ -338,11 +338,19 @@ export async function enqueuePendingOutboxToKV(
   }
   const createdAt = typeof input.createdAt === 'number' ? input.createdAt : Date.now();
   const id = (input.id || '').trim() || `outbox_${createdAt}_${randomToken(4)}`;
+  const rawPayload = { ...(input.payload || {}) };
+  const resolvedSyncKey =
+    String(input.syncKey || (typeof rawPayload.syncKey === 'string' ? rawPayload.syncKey : '')).trim() ||
+    (input.action === 'mobile.createTask' ? `local:mob_${clientRequestId}` : '');
+  if (resolvedSyncKey && !rawPayload.syncKey) {
+    rawPayload.syncKey = resolvedSyncKey;
+  }
   const entry: PendingOutboxItem = {
     id,
     clientRequestId,
     action: input.action,
-    payload: input.payload || {},
+    payload: rawPayload,
+    ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
     ...(input.spaceId ? { spaceId: input.spaceId } : {}),
     createdAt,
   };

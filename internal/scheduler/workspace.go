@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -24,21 +25,286 @@ import (
 
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
-	"starhelm/internal/sysutil"
 	"starhelm/internal/store"
+	synclib "starhelm/internal/sync"
+	"starhelm/internal/sysutil"
 )
 
 const MaxAttachmentBytes int64 = 50 * 1024 * 1024 // 50MB single-file limit (§4.6)
 
 // WorkspaceManager handles isolated git worktrees, non-code task directories, attachments, and 30-day retention (§4.3/§4.6/§4.8).
 type WorkspaceManager struct {
-	dataRoot   string
-	store      *store.Store
-	thumbLocks sync.Map // thumbPath -> *sync.Mutex (prevents concurrent decode storms on large PNGs)
+	dataRoot           string
+	store              *store.Store
+	thumbLocks         sync.Map // thumbPath -> *sync.Mutex (prevents concurrent decode storms on large PNGs)
+	blobMu             sync.RWMutex
+	attachmentHydrator func(ctx context.Context, att domain.Attachment, destPath string) (string, error)
+	blobUploadFn       func(ctx context.Context, sha256Hex string, plain []byte) error
+	blobDownloadFn     func(ctx context.Context, sha256Hex string) ([]byte, error)
 }
 
 func NewWorkspaceManager(dataRoot string, st *store.Store) *WorkspaceManager {
 	return &WorkspaceManager{dataRoot: dataRoot, store: st}
+}
+
+// SetAttachmentHydrator registers the on-demand attachment download/decrypt callback (wired by sync engine).
+func (s *Scheduler) SetAttachmentHydrator(fn func(ctx context.Context, att domain.Attachment, destPath string) (string, error)) {
+	if s == nil || s.workspace == nil {
+		return
+	}
+	s.workspace.blobMu.Lock()
+	s.workspace.attachmentHydrator = fn
+	s.workspace.blobMu.Unlock()
+}
+
+// SetBlobTransfer registers encrypted blob upload/download callbacks for chat attachments and on-demand hydration.
+func (s *Scheduler) SetBlobTransfer(uploadFn func(ctx context.Context, sha256Hex string, plain []byte) error, downloadFn func(ctx context.Context, sha256Hex string) ([]byte, error)) {
+	if s == nil || s.workspace == nil {
+		return
+	}
+	s.workspace.blobMu.Lock()
+	s.workspace.blobUploadFn = uploadFn
+	s.workspace.blobDownloadFn = downloadFn
+	s.workspace.blobMu.Unlock()
+}
+
+func (s *Scheduler) getBlobUploadFn() func(ctx context.Context, sha256Hex string, plain []byte) error {
+	if s == nil || s.workspace == nil {
+		return nil
+	}
+	s.workspace.blobMu.RLock()
+	fn := s.workspace.blobUploadFn
+	s.workspace.blobMu.RUnlock()
+	return fn
+}
+
+func (s *Scheduler) getBlobDownloadFn() func(ctx context.Context, sha256Hex string) ([]byte, error) {
+	if s == nil || s.workspace == nil {
+		return nil
+	}
+	s.workspace.blobMu.RLock()
+	fn := s.workspace.blobDownloadFn
+	s.workspace.blobMu.RUnlock()
+	return fn
+}
+
+// EnsureAttachmentAvailable ensures a task attachment exists on local disk, hydrating it via the
+// configured attachment hydrator (or blob download fallback) when synced from another host.
+func (s *Scheduler) EnsureAttachmentAvailable(ctx context.Context, att domain.Attachment) (string, error) {
+	if s == nil || s.workspace == nil {
+		return "", errors.New("workspace manager unavailable")
+	}
+	return s.workspace.EnsureAttachmentAvailable(ctx, att)
+}
+
+// EnsureAttachmentAvailable verifies that att exists locally or fetches & decrypts it into AttachDir(att.TaskID).
+func (w *WorkspaceManager) EnsureAttachmentAvailable(ctx context.Context, att domain.Attachment) (string, error) {
+	if p := strings.TrimSpace(att.StoredPath); p != "" {
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			return p, nil
+		}
+	}
+	blobSHA := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
+	if blobSHA == "" {
+		return "", fmt.Errorf("附件本地文件不存在且缺少同步摘要：%s", firstNonEmpty(att.Name, att.ID))
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	safeFileName := sanitizeFilename(strings.TrimSpace(att.Name))
+	if safeFileName == "" {
+		safeFileName = "attachment.bin"
+	}
+	prefix := sanitizeName(strings.TrimSpace(att.ID))
+	if prefix == "" || prefix == "task" {
+		if len(blobSHA) >= 8 {
+			prefix = "att_" + blobSHA[:8]
+		} else {
+			prefix = "att"
+		}
+	}
+	if !strings.HasPrefix(strings.ToLower(safeFileName), strings.ToLower(prefix)+"_") {
+		safeFileName = prefix + "_" + safeFileName
+	}
+
+	destDir := w.AttachDir(att.TaskID)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return "", fmt.Errorf("create attachment dir: %w", err)
+	}
+	destPath := filepath.Join(destDir, safeFileName)
+
+	// Fast path: already hydrated into destPath with matching SHA-256.
+	if info, err := os.Stat(destPath); err == nil && info.Mode().IsRegular() {
+		if b, rErr := os.ReadFile(destPath); rErr == nil {
+			sum := sha256.Sum256(b)
+			if hex.EncodeToString(sum[:]) == blobSHA {
+				if w.store != nil && strings.TrimSpace(att.ID) != "" {
+					_ = w.store.UpdateAttachmentStoredPath(ctx, att.ID, destPath)
+				}
+				return destPath, nil
+			}
+		}
+	}
+
+	w.blobMu.RLock()
+	hydrator := w.attachmentHydrator
+	downloadFn := w.blobDownloadFn
+	w.blobMu.RUnlock()
+
+	if hydrator != nil {
+		localPath, err := hydrator(ctx, att, destPath)
+		if err != nil {
+			return "", err
+		}
+		localPath = strings.TrimSpace(localPath)
+		if localPath == "" {
+			localPath = destPath
+		}
+		if w.store != nil && strings.TrimSpace(att.ID) != "" {
+			_ = w.store.UpdateAttachmentStoredPath(ctx, att.ID, localPath)
+		}
+		return localPath, nil
+	}
+
+	if downloadFn != nil {
+		plain, err := downloadFn(ctx, blobSHA)
+		if err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(plain)
+		if got := hex.EncodeToString(sum[:]); got != blobSHA {
+			return "", fmt.Errorf("附件摘要校验失败：期望 %s 实际 %s", blobSHA, got)
+		}
+		_ = os.Chmod(destPath, 0o644)
+		tmpFile, err := os.CreateTemp(destDir, ".hydrate-*.tmp")
+		if err != nil {
+			return "", err
+		}
+		tmpPath := tmpFile.Name()
+		_, wErr := tmpFile.Write(plain)
+		cErr := tmpFile.Close()
+		if wErr != nil || cErr != nil {
+			_ = os.Remove(tmpPath)
+			if wErr != nil {
+				return "", wErr
+			}
+			return "", cErr
+		}
+		_ = os.Chmod(tmpPath, 0o444)
+		if rErr := os.Rename(tmpPath, destPath); rErr != nil {
+			_ = os.Chmod(destPath, 0o644)
+			_ = os.Remove(destPath)
+			if rErr2 := os.Rename(tmpPath, destPath); rErr2 != nil {
+				_ = os.Chmod(tmpPath, 0o644)
+				_ = os.Remove(tmpPath)
+				return "", rErr2
+			}
+		}
+		if w.store != nil && strings.TrimSpace(att.ID) != "" {
+			_ = w.store.UpdateAttachmentStoredPath(ctx, att.ID, destPath)
+		}
+		return destPath, nil
+	}
+
+	return "", errors.New("附件同步拉取器未就绪，无法按需下载远端附件")
+}
+
+// loadCanonicalRepoMap returns lower(repoCanonicalID) -> existing local directory path from local_repo_mappings.
+func (s *Scheduler) loadCanonicalRepoMap(ctx context.Context) map[string]string {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mappings, err := s.store.ListLocalRepoMappings(ctx)
+	if err != nil || len(mappings) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(mappings))
+	for _, m := range mappings {
+		cid := strings.ToLower(strings.TrimSpace(m.RepoCanonicalID))
+		lp := strings.TrimSpace(m.LocalPath)
+		if cid == "" || lp == "" {
+			continue
+		}
+		out[cid] = filepath.Clean(lp)
+	}
+	return out
+}
+
+// detectRepoCanonicalID resolves the stable canonical ID for a local repo directory using local_repo_mappings first,
+// then falling back to git remote / repo-name identity detection.
+func (s *Scheduler) detectRepoCanonicalID(ctx context.Context, repoPath string) string {
+	rp := strings.TrimSpace(repoPath)
+	if rp == "" {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clean := filepath.Clean(rp)
+	if s != nil && s.store != nil {
+		if mappings, err := s.store.ListLocalRepoMappings(ctx); err == nil {
+			for _, m := range mappings {
+				lp := strings.TrimSpace(m.LocalPath)
+				cid := strings.TrimSpace(m.RepoCanonicalID)
+				if lp != "" && cid != "" && strings.EqualFold(filepath.Clean(lp), clean) {
+					return cid
+				}
+			}
+		}
+	}
+	if info, err := os.Stat(clean); err == nil && info.IsDir() {
+		gCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if cid, _, _, err := synclib.DetectGitRepoIdentity(gCtx, clean); err == nil && strings.TrimSpace(cid) != "" {
+			return strings.TrimSpace(cid)
+		}
+	}
+	return ""
+}
+
+// resolveLocalRepoByCanonicalID looks up a canonical repository ID in local_repo_mappings and returns
+// the mapped local directory if it exists on this machine.
+func (s *Scheduler) resolveLocalRepoByCanonicalID(ctx context.Context, canonicalID string) string {
+	cid := strings.ToLower(strings.TrimSpace(canonicalID))
+	if cid == "" || s == nil || s.store == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mappings, err := s.store.ListLocalRepoMappings(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, m := range mappings {
+		if strings.EqualFold(strings.TrimSpace(m.RepoCanonicalID), cid) {
+			lp := strings.TrimSpace(m.LocalPath)
+			if lp != "" {
+				if info, stErr := os.Stat(lp); stErr == nil && info.IsDir() {
+					return filepath.Clean(lp)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// resolveLocalRepoPath returns repoPath if it exists locally as a directory; otherwise tries local_repo_mappings via canonicalID.
+func (s *Scheduler) resolveLocalRepoPath(ctx context.Context, repoPath, canonicalID string) string {
+	rp := strings.TrimSpace(repoPath)
+	if rp != "" {
+		if info, err := os.Stat(rp); err == nil && info.IsDir() {
+			return rp
+		}
+	}
+	if mapped := s.resolveLocalRepoByCanonicalID(ctx, canonicalID); mapped != "" {
+		return mapped
+	}
+	return rp
 }
 
 func (w *WorkspaceManager) TaskRoot(taskID string) string {
@@ -174,6 +440,14 @@ func (w *WorkspaceManager) ReadImageThumbnailFromPath(filePath, mimeHint string,
 func (w *WorkspaceManager) PrepareWorkspace(ctx context.Context, taskID, repoPath string, isCode bool) (workDir, branch string, err error) {
 	if err := os.MkdirAll(w.AttachDir(taskID), 0o755); err != nil {
 		return "", "", fmt.Errorf("create attachment dir: %w", err)
+	}
+	// Hydrate any remote-synced task attachments into AttachDir so cross-host task handoff always carries attachments.
+	if w.store != nil && strings.TrimSpace(taskID) != "" {
+		if atts, aErr := w.store.ListAttachments(ctx, taskID); aErr == nil && len(atts) > 0 {
+			for _, att := range atts {
+				_, _ = w.EnsureAttachmentAvailable(ctx, att)
+			}
+		}
 	}
 	if !isCode || strings.TrimSpace(repoPath) == "" {
 		dir := filepath.Join(w.TaskRoot(taskID), "workspace")
@@ -316,6 +590,9 @@ func (w *WorkspaceManager) AddAttachment(ctx context.Context, taskID, srcPath st
 // CopyAttachment copies an existing stored attachment into taskID's isolated directory while preserving its clean
 // display Name and deduplicating against attachments already present on the target task.
 func (w *WorkspaceManager) CopyAttachment(ctx context.Context, taskID string, srcAtt domain.Attachment) (domain.Attachment, bool, error) {
+	if resolvedPath, hErr := w.EnsureAttachmentAvailable(ctx, srcAtt); hErr == nil && resolvedPath != "" {
+		srcAtt.StoredPath = resolvedPath
+	}
 	if strings.TrimSpace(srcAtt.StoredPath) == "" {
 		return domain.Attachment{}, false, errors.New("源附件路径为空")
 	}
@@ -380,6 +657,7 @@ func (w *WorkspaceManager) CopyAttachment(ctx context.Context, taskID string, sr
 		StoredPath: dst,
 		SizeBytes:  n,
 		MimeType:   mimeType,
+		BlobSHA256: srcAtt.BlobSHA256,
 		CreatedAt:  time.Now().UTC(),
 	}
 	if err := w.store.SaveAttachment(ctx, att); err != nil {
@@ -627,7 +905,11 @@ func (w *WorkspaceManager) ReadAttachmentPreview(ctx context.Context, taskID, at
 		if a.SizeBytes > 12*1024*1024 {
 			return "", errors.New("图片超过 12MB，请在文件夹中查看")
 		}
-		b, rErr := os.ReadFile(a.StoredPath)
+		localPath := a.StoredPath
+		if p, hErr := w.EnsureAttachmentAvailable(ctx, a); hErr == nil && p != "" {
+			localPath = p
+		}
+		b, rErr := os.ReadFile(localPath)
 		if rErr != nil {
 			return "", rErr
 		}

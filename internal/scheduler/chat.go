@@ -2,7 +2,9 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -15,15 +17,34 @@ import (
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
+	"starhelm/internal/store"
 )
 
 type chatRunState struct {
-	mu        sync.Mutex
-	requestID string
-	cancel    context.CancelFunc
-	partial   string
-	engine    string
-	startedAt time.Time
+	mu           sync.Mutex
+	requestID    string
+	cancel       context.CancelFunc
+	releaseLease func()
+	partial      string
+	engine       string
+	startedAt    time.Time
+}
+
+func (r *chatRunState) takeLeaseRelease() func() {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	fn := r.releaseLease
+	r.releaseLease = nil
+	r.mu.Unlock()
+	return fn
+}
+
+func (r *chatRunState) releaseLeaseOnce() {
+	if fn := r.takeLeaseRelease(); fn != nil {
+		fn()
+	}
 }
 
 func (r *chatRunState) setPartial(text, engine string) {
@@ -56,6 +77,7 @@ func (s *Scheduler) ListChatSessions(ctx context.Context) ([]domain.ChatSession,
 		return nil, err
 	}
 	for i := range sessions {
+		s.resolveChatSessionRepo(ctx, &sessions[i])
 		if _, ok := s.chatActive.Load(sessions[i].ID); ok {
 			sessions[i].Running = true
 		}
@@ -72,9 +94,20 @@ func (s *Scheduler) GetChatSession(ctx context.Context, sessionID string) (*doma
 	if sess == nil {
 		return nil, errors.New("会话不存在")
 	}
+	s.resolveChatSessionRepo(ctx, sess)
+	for i := range sess.QueuedMessages {
+		if len(sess.QueuedMessages[i].Attachments) > 0 {
+			sess.QueuedMessages[i].Attachments = s.hydrateChatAttachmentList(ctx, sess.ID, sess.QueuedMessages[i].Attachments)
+		}
+	}
 	msgs, err := s.store.ListChatMessages(ctx, sess.ID, 200)
 	if err != nil {
 		return nil, err
+	}
+	for i := range msgs {
+		if len(msgs[i].Attachments) > 0 {
+			msgs[i].Attachments = s.hydrateChatAttachmentList(ctx, sess.ID, msgs[i].Attachments)
+		}
 	}
 	running := false
 	streaming := ""
@@ -93,6 +126,122 @@ func (s *Scheduler) GetChatSession(ctx context.Context, sessionID string) (*doma
 		StreamingText:   streaming,
 		StreamingEngine: streamingEng,
 	}, nil
+}
+
+func (s *Scheduler) resolveChatSessionRepo(ctx context.Context, sess *domain.ChatSession) {
+	if s == nil || sess == nil {
+		return
+	}
+	cid := strings.TrimSpace(sess.RepoCanonicalID)
+	if cid == "" {
+		return
+	}
+	rp := strings.TrimSpace(sess.RepoPath)
+	needMap := rp == ""
+	if !needMap {
+		if info, err := os.Stat(rp); err != nil || !info.IsDir() {
+			needMap = true
+		}
+	}
+	if needMap {
+		if mapped := s.resolveLocalRepoByCanonicalID(ctx, cid); mapped != "" {
+			sess.RepoPath = mapped
+		}
+	}
+}
+
+func (s *Scheduler) ensureChatAttachmentLocal(ctx context.Context, sessionID string, att domain.ChatAttachment) (domain.ChatAttachment, bool) {
+	if p := strings.TrimSpace(att.Path); p != "" {
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			return att, false
+		}
+	}
+	sha := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
+	if sha == "" || s == nil || s.store == nil {
+		return att, false
+	}
+	dir := filepath.Join(s.store.RootDir(), "chat-attachments", sanitizeChatToken(sessionID))
+	safeName := sanitizeChatFilename(att.Name)
+	if safeName == "" {
+		safeName = "attachment.bin"
+	}
+	prefix := sanitizeChatToken(att.ID)
+	if prefix == "" || prefix == "default" {
+		if len(sha) >= 8 {
+			prefix = "catt_" + sha[:8]
+		} else {
+			prefix = "catt"
+		}
+	}
+	destPath := filepath.Join(dir, prefix+"_"+safeName)
+	if info, err := os.Stat(destPath); err == nil && info.Mode().IsRegular() {
+		if b, rErr := os.ReadFile(destPath); rErr == nil {
+			sum := sha256.Sum256(b)
+			if hex.EncodeToString(sum[:]) == sha {
+				att.Path = destPath
+				if att.Size <= 0 {
+					att.Size = int64(len(b))
+				}
+				return att, true
+			}
+		}
+	}
+	downloadFn := s.getBlobDownloadFn()
+	if downloadFn == nil {
+		return att, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	plain, err := downloadFn(dCtx, sha)
+	if err != nil || len(plain) == 0 {
+		return att, false
+	}
+	sum := sha256.Sum256(plain)
+	if hex.EncodeToString(sum[:]) != sha {
+		return att, false
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return att, false
+	}
+	tmpFile, err := os.CreateTemp(dir, ".chatblob-*.tmp")
+	if err != nil {
+		return att, false
+	}
+	tmpPath := tmpFile.Name()
+	_, wErr := tmpFile.Write(plain)
+	cErr := tmpFile.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmpPath)
+		return att, false
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+	if rErr := os.Rename(tmpPath, destPath); rErr != nil {
+		_ = os.Remove(destPath)
+		if rErr2 := os.Rename(tmpPath, destPath); rErr2 != nil {
+			_ = os.Remove(tmpPath)
+			return att, false
+		}
+	}
+	att.Path = destPath
+	if att.Size <= 0 {
+		att.Size = int64(len(plain))
+	}
+	return att, true
+}
+
+func (s *Scheduler) hydrateChatAttachmentList(ctx context.Context, sessionID string, atts []domain.ChatAttachment) []domain.ChatAttachment {
+	if len(atts) == 0 {
+		return atts
+	}
+	out := make([]domain.ChatAttachment, len(atts))
+	for i, a := range atts {
+		hydrated, _ := s.ensureChatAttachmentLocal(ctx, sessionID, a)
+		out[i] = hydrated
+	}
+	return out
 }
 
 func (s *Scheduler) chatSessionLock(sessionID string) *sync.Mutex {
@@ -130,15 +279,18 @@ func (s *Scheduler) CreateChatSession(ctx context.Context, title string, repoPat
 	if t == "" {
 		t = "新对话"
 	}
+	resolvedRepo := resolveAllowedChatRepoPath(repoPath, cfg)
 	sess := domain.ChatSession{
 		ID:                  "chat_" + uuid.NewString()[:8],
 		Title:               t,
 		StationID:           stationID,
-		RepoPath:            resolveAllowedChatRepoPath(repoPath, cfg),
+		RepoPath:            resolvedRepo,
+		RepoCanonicalID:     s.detectRepoCanonicalID(ctx, resolvedRepo),
 		IncludeWorkspaceCtx: inc,
 		CreatedAt:           now,
 		UpdatedAt:           now,
 	}
+	sess.SyncKey = store.ComputeChatSessionSyncKey(sess)
 	if err := s.store.SaveChatSession(ctx, sess); err != nil {
 		return domain.ChatSession{}, err
 	}
@@ -198,6 +350,11 @@ func (s *Scheduler) UpdateChatSession(ctx context.Context, patch ChatSessionPatc
 	if patch.RepoPath != nil {
 		cfg, _ := s.store.LoadSettings(ctx)
 		sess.RepoPath = resolveAllowedChatRepoPath(*patch.RepoPath, cfg)
+		if sess.RepoPath != "" {
+			sess.RepoCanonicalID = s.detectRepoCanonicalID(ctx, sess.RepoPath)
+		} else {
+			sess.RepoCanonicalID = ""
+		}
 	}
 	if patch.IncludeWorkspaceCtx != nil {
 		sess.IncludeWorkspaceCtx = *patch.IncludeWorkspaceCtx
@@ -281,6 +438,7 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		if req.IncludeWorkspaceCtx != nil {
 			inc = *req.IncludeWorkspaceCtx
 		}
+		resolvedRepo := resolveAllowedChatRepoPath(req.RepoPath, cfg)
 		created := domain.ChatSession{
 			ID:                  sid,
 			Title:               deriveChatSessionTitle(text, req.Attachments),
@@ -288,13 +446,18 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 			SubAgent:            strings.TrimSpace(req.SubAgent),
 			Model:               strings.TrimSpace(req.Model),
 			Effort:              strings.TrimSpace(req.Effort),
-			RepoPath:            resolveAllowedChatRepoPath(req.RepoPath, cfg),
+			RepoPath:            resolvedRepo,
+			RepoCanonicalID:     s.detectRepoCanonicalID(ctx, resolvedRepo),
 			IncludeWorkspaceCtx: inc,
 			CreatedAt:           now,
 			UpdatedAt:           now,
 		}
+		created.SyncKey = store.ComputeChatSessionSyncKey(created)
 		sess = &created
 	} else {
+		if strings.TrimSpace(sess.SyncKey) == "" {
+			sess.SyncKey = store.ComputeChatSessionSyncKey(*sess)
+		}
 		if req.StationID != "" {
 			sess.StationID = req.StationID
 		}
@@ -309,12 +472,36 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		}
 		if req.RepoPath != "" {
 			sess.RepoPath = resolveAllowedChatRepoPath(req.RepoPath, cfg)
+			if sess.RepoPath != "" {
+				sess.RepoCanonicalID = s.detectRepoCanonicalID(ctx, sess.RepoPath)
+			}
 		}
 		if req.IncludeWorkspaceCtx != nil {
 			sess.IncludeWorkspaceCtx = *req.IncludeWorkspaceCtx
 		}
 		if sess.Title == "" || sess.Title == "新对话" {
 			sess.Title = deriveChatSessionTitle(text, req.Attachments)
+		}
+	}
+	s.resolveChatSessionRepo(ctx, sess)
+
+	_, isCurrentlyRunning := s.chatActive.Load(sess.ID)
+	wantQueue := strings.EqualFold(strings.TrimSpace(req.QueueMode), "queue")
+	willQueueOnly := wantQueue && (isCurrentlyRunning || len(sess.QueuedMessages) > 0)
+
+	var releaseLease func()
+	if !willQueueOnly {
+		var won bool
+		releaseLease, won = s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+		if !won {
+			mu.Unlock()
+			return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
+		}
+	}
+	abortLease := func() {
+		if releaseLease != nil && !isCurrentlyRunning {
+			releaseLease()
+			releaseLease = nil
 		}
 	}
 
@@ -327,13 +514,12 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		}
 	}
 	if text == "" && len(savedAtts) == 0 {
+		abortLease()
 		mu.Unlock()
 		return nil, errors.New("附件解析失败或超过大小限制，请重新选择")
 	}
 
-	_, isCurrentlyRunning := s.chatActive.Load(sess.ID)
-	wantQueue := strings.EqualFold(strings.TrimSpace(req.QueueMode), "queue")
-	if wantQueue && (isCurrentlyRunning || len(sess.QueuedMessages) > 0) {
+	if willQueueOnly {
 		qm := domain.ChatQueuedMessage{
 			ID:          "cqm_" + uuid.NewString()[:8],
 			Content:     text,
@@ -373,15 +559,20 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	}
 	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
 		cleanupSavedAtts()
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
 
+	if selfID := s.syncSelfHostID(); selfID != "" {
+		sess.ActiveHostID = selfID
+	}
 	sess.MessageCount++
 	sess.LastPreview = truncateChatPreview(text, savedAtts)
 	sess.UpdatedAt = now
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
 		cleanupSavedAtts()
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
@@ -392,14 +583,19 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		reqID = "chatreq_" + uuid.NewString()[:8]
 	}
 	runState := &chatRunState{
-		requestID: reqID,
-		cancel:    runCancel,
-		startedAt: time.Now(),
+		requestID:    reqID,
+		cancel:       runCancel,
+		releaseLease: releaseLease,
+		startedAt:    time.Now(),
 	}
 	// Atomic Swap guarantees a concurrent send cancels the previous turn cleanly with zero double-run race.
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
-		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
-			st.cancel()
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
+			// Detach previous turn's lease release so it doesn't drop the lease now owned by runState.
+			_ = st.takeLeaseRelease()
+			if st.cancel != nil {
+				st.cancel()
+			}
 		}
 	}
 	sessCopy := *sess
@@ -615,26 +811,46 @@ func (s *Scheduler) SendChatQueuedMessageNow(ctx context.Context, sessionID, que
 		mu.Unlock()
 		return nil, errors.New("未找到该排队消息")
 	}
+	if strings.TrimSpace(sess.SyncKey) == "" {
+		sess.SyncKey = store.ComputeChatSessionSyncKey(*sess)
+	}
+	s.resolveChatSessionRepo(ctx, sess)
+	_, wasRunning := s.chatActive.Load(sess.ID)
+	releaseLease, won := s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+	if !won {
+		mu.Unlock()
+		return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
+	}
 
 	now := time.Now().UTC()
+	hydratedAtts := s.hydrateChatAttachmentList(ctx, sess.ID, picked.Attachments)
 	userMsg := domain.ChatMessage{
 		ID:          "cmsg_" + uuid.NewString()[:8],
 		SessionID:   sess.ID,
 		Role:        "user",
 		Content:     picked.Content,
-		Attachments: picked.Attachments,
+		Attachments: hydratedAtts,
 		Refs:        picked.Refs,
 		CreatedAt:   now,
 	}
 	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
+		if !wasRunning {
+			releaseLease()
+		}
 		mu.Unlock()
 		return nil, err
+	}
+	if selfID := s.syncSelfHostID(); selfID != "" {
+		sess.ActiveHostID = selfID
 	}
 	sess.QueuedMessages = next
 	sess.MessageCount++
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = now
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		if !wasRunning {
+			releaseLease()
+		}
 		mu.Unlock()
 		return nil, err
 	}
@@ -642,13 +858,17 @@ func (s *Scheduler) SendChatQueuedMessageNow(ctx context.Context, sessionID, que
 	runCtx, runCancel := context.WithCancel(context.Background())
 	reqID := "chatreq_" + uuid.NewString()[:8]
 	runState := &chatRunState{
-		requestID: reqID,
-		cancel:    runCancel,
-		startedAt: time.Now(),
+		requestID:    reqID,
+		cancel:       runCancel,
+		releaseLease: releaseLease,
+		startedAt:    time.Now(),
 	}
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
-		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
-			st.cancel()
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
+			_ = st.takeLeaseRelease()
+			if st.cancel != nil {
+				st.cancel()
+			}
 		}
 	}
 	sessCopy := *sess
@@ -716,6 +936,16 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 		mu.Unlock()
 		return nil, errors.New("未找到对应的提问消息")
 	}
+	if strings.TrimSpace(sess.SyncKey) == "" {
+		sess.SyncKey = store.ComputeChatSessionSyncKey(*sess)
+	}
+	s.resolveChatSessionRepo(ctx, sess)
+	_, wasRunning := s.chatActive.Load(sess.ID)
+	releaseLease, won := s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+	if !won {
+		mu.Unlock()
+		return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
+	}
 
 	var delIDs []string
 	var delAttPaths []string
@@ -728,6 +958,9 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 		}
 	}
 	if err := s.store.DeleteChatMessagesByIDs(ctx, sid, delIDs); err != nil {
+		if !wasRunning {
+			releaseLease()
+		}
 		mu.Unlock()
 		return nil, err
 	}
@@ -736,10 +969,19 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 	}
 
 	userMsg := msgs[userIdx]
+	if len(userMsg.Attachments) > 0 {
+		userMsg.Attachments = s.hydrateChatAttachmentList(ctx, sess.ID, userMsg.Attachments)
+	}
+	if selfID := s.syncSelfHostID(); selfID != "" {
+		sess.ActiveHostID = selfID
+	}
 	sess.MessageCount = userIdx + 1
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = time.Now().UTC()
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		if !wasRunning {
+			releaseLease()
+		}
 		mu.Unlock()
 		return nil, err
 	}
@@ -747,13 +989,17 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 	runCtx, runCancel := context.WithCancel(context.Background())
 	reqID := "chatreq_" + uuid.NewString()[:8]
 	runState := &chatRunState{
-		requestID: reqID,
-		cancel:    runCancel,
-		startedAt: time.Now(),
+		requestID:    reqID,
+		cancel:       runCancel,
+		releaseLease: releaseLease,
+		startedAt:    time.Now(),
 	}
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
-		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
-			st.cancel()
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
+			_ = st.takeLeaseRelease()
+			if st.cancel != nil {
+				st.cancel()
+			}
 		}
 	}
 	sessCopy := *sess
@@ -806,6 +1052,16 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 		mu.Unlock()
 		return nil, errors.New("未找到要编辑的提问消息")
 	}
+	if strings.TrimSpace(sess.SyncKey) == "" {
+		sess.SyncKey = store.ComputeChatSessionSyncKey(*sess)
+	}
+	s.resolveChatSessionRepo(ctx, sess)
+	_, wasRunning := s.chatActive.Load(sess.ID)
+	releaseLease, won := s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+	if !won {
+		mu.Unlock()
+		return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
+	}
 
 	var delIDs []string
 	var delAttPaths []string
@@ -819,6 +1075,9 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	}
 	if len(delIDs) > 0 {
 		if err := s.store.DeleteChatMessagesByIDs(ctx, sid, delIDs); err != nil {
+			if !wasRunning {
+				releaseLease()
+			}
 			mu.Unlock()
 			return nil, err
 		}
@@ -828,15 +1087,27 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	}
 
 	userMsg := msgs[targetIdx]
+	if len(userMsg.Attachments) > 0 {
+		userMsg.Attachments = s.hydrateChatAttachmentList(ctx, sess.ID, userMsg.Attachments)
+	}
 	userMsg.Content = text
 	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
+		if !wasRunning {
+			releaseLease()
+		}
 		mu.Unlock()
 		return nil, err
+	}
+	if selfID := s.syncSelfHostID(); selfID != "" {
+		sess.ActiveHostID = selfID
 	}
 	sess.MessageCount = targetIdx + 1
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = time.Now().UTC()
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
+		if !wasRunning {
+			releaseLease()
+		}
 		mu.Unlock()
 		return nil, err
 	}
@@ -844,13 +1115,17 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	runCtx, runCancel := context.WithCancel(context.Background())
 	reqID := "chatreq_" + uuid.NewString()[:8]
 	runState := &chatRunState{
-		requestID: reqID,
-		cancel:    runCancel,
-		startedAt: time.Now(),
+		requestID:    reqID,
+		cancel:       runCancel,
+		releaseLease: releaseLease,
+		startedAt:    time.Now(),
 	}
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
-		if st, ok2 := prev.(*chatRunState); ok2 && st != nil && st.cancel != nil {
-			st.cancel()
+		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
+			_ = st.takeLeaseRelease()
+			if st.cancel != nil {
+				st.cancel()
+			}
 		}
 	}
 	sessCopy := *sess
@@ -871,8 +1146,10 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 	defer func() {
 		s.chatActive.CompareAndDelete(sess.ID, runState)
 		runState.cancel()
+		runState.releaseLeaseOnce()
 	}()
 
+	s.resolveChatSessionRepo(ctx, &sess)
 	startedAt := runState.startedAt
 	if startedAt.IsZero() {
 		startedAt = time.Now()
@@ -961,12 +1238,18 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		// If user clicked Stop after partial tokens already streamed, preserve the partial reply cleanly!
 		partial, partialEng := runState.snapshot()
 		partial = strings.TrimSpace(partial)
-		if partial != "" {
-			persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			mu := s.chatSessionLock(sess.ID)
-			mu.Lock()
-			if cur, ok := s.chatActive.Load(sess.ID); !ok || cur == runState {
-				if freshSess, err := s.store.GetChatSession(persistCtx, sess.ID); err == nil && freshSess != nil {
+		selfHostID := s.syncSelfHostID()
+		persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		mu := s.chatSessionLock(sess.ID)
+		mu.Lock()
+		if cur, ok := s.chatActive.Load(sess.ID); !ok || cur == runState {
+			if freshSess, err := s.store.GetChatSession(persistCtx, sess.ID); err == nil && freshSess != nil {
+				dirtySess := false
+				if selfHostID != "" && strings.EqualFold(strings.TrimSpace(freshSess.ActiveHostID), selfHostID) {
+					freshSess.ActiveHostID = ""
+					dirtySess = true
+				}
+				if partial != "" {
 					now := time.Now().UTC()
 					stoppedMsg := domain.ChatMessage{
 						ID:         "cmsg_" + uuid.NewString()[:8],
@@ -982,16 +1265,17 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 						freshSess.MessageCount++
 						freshSess.LastPreview = truncateChatPreview(partial, nil)
 						freshSess.UpdatedAt = now
-						_, _ = s.store.UpdateChatSessionIfExists(persistCtx, *freshSess)
+						dirtySess = true
 					}
 				}
+				if dirtySess {
+					_, _ = s.store.UpdateChatSessionIfExists(persistCtx, *freshSess)
+				}
 			}
-			s.chatActive.CompareAndDelete(sess.ID, runState)
-			mu.Unlock()
-			persistCancel()
-		} else {
-			s.chatActive.CompareAndDelete(sess.ID, runState)
 		}
+		s.chatActive.CompareAndDelete(sess.ID, runState)
+		mu.Unlock()
+		persistCancel()
 		if liveSess, _ := s.store.GetChatSession(context.Background(), sess.ID); liveSess != nil {
 			s.emit("chat:changed", map[string]any{"sessionId": sess.ID, "kind": "stopped"})
 		}
@@ -1063,6 +1347,7 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 	var nextRunState *chatRunState
 	var nextSessCopy domain.ChatSession
 	var nextUserMsg domain.ChatMessage
+	selfHostID := s.syncSelfHostID()
 	if len(freshSess.QueuedMessages) > 0 {
 		qm := freshSess.QueuedMessages[0]
 		freshSess.QueuedMessages = freshSess.QueuedMessages[1:]
@@ -1075,7 +1360,7 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 			SessionID:   sess.ID,
 			Role:        "user",
 			Content:     qm.Content,
-			Attachments: qm.Attachments,
+			Attachments: s.hydrateChatAttachmentList(persistCtx, sess.ID, qm.Attachments),
 			Refs:        qm.Refs,
 			CreatedAt:   nextNow,
 		}
@@ -1083,12 +1368,16 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 			freshSess.MessageCount++
 			freshSess.LastPreview = truncateChatPreview(nextUserMsg.Content, nextUserMsg.Attachments)
 			freshSess.UpdatedAt = nextNow
+			if selfHostID != "" {
+				freshSess.ActiveHostID = selfHostID
+			}
 			var nextCancel context.CancelFunc
 			nextRunCtx, nextCancel = context.WithCancel(context.Background())
 			nextRunState = &chatRunState{
-				requestID: "chatreq_" + uuid.NewString()[:8],
-				cancel:    nextCancel,
-				startedAt: time.Now(),
+				requestID:    "chatreq_" + uuid.NewString()[:8],
+				cancel:       nextCancel,
+				releaseLease: runState.takeLeaseRelease(),
+				startedAt:    time.Now(),
 			}
 			s.chatActive.Store(sess.ID, nextRunState)
 			nextSessCopy = *freshSess
@@ -1096,9 +1385,15 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		} else {
 			// Restore queued message on save failure
 			freshSess.QueuedMessages = append([]domain.ChatQueuedMessage{qm}, freshSess.QueuedMessages...)
+			if selfHostID != "" && strings.EqualFold(strings.TrimSpace(freshSess.ActiveHostID), selfHostID) {
+				freshSess.ActiveHostID = ""
+			}
 			s.chatActive.CompareAndDelete(sess.ID, runState)
 		}
 	} else {
+		if selfHostID != "" && strings.EqualFold(strings.TrimSpace(freshSess.ActiveHostID), selfHostID) {
+			freshSess.ActiveHostID = ""
+		}
 		s.chatActive.CompareAndDelete(sess.ID, runState)
 	}
 
@@ -1106,6 +1401,7 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 	if (updErr != nil || !updated) && nextRunState != nil {
 		s.chatActive.CompareAndDelete(sess.ID, nextRunState)
 		nextRunState.cancel()
+		nextRunState.releaseLeaseOnce()
 		nextRunState = nil
 	}
 	mu.Unlock()
@@ -1253,6 +1549,9 @@ func (s *Scheduler) buildChatTurnPrompt(ctx context.Context, sess domain.ChatSes
 		}
 	}
 
+	if len(curUserMsg.Attachments) > 0 {
+		curUserMsg.Attachments = s.hydrateChatAttachmentList(ctx, sess.ID, curUserMsg.Attachments)
+	}
 	var imagePaths []string
 	var extraDirs []string
 	dirSeen := map[string]bool{}
@@ -1616,6 +1915,7 @@ func (s *Scheduler) ConvertChatToTask(ctx context.Context, sessionID, messageID 
 	if err != nil || sess == nil {
 		return nil, errors.New("会话不存在")
 	}
+	s.resolveChatSessionRepo(ctx, sess)
 	msgs, err := s.store.ListChatMessages(ctx, sessionID, 200)
 	if err != nil {
 		return nil, err
@@ -1735,13 +2035,24 @@ func (s *Scheduler) saveChatAttachments(sessionID string, inputs []domain.Attach
 		mimeLow := strings.ToLower(strings.TrimSpace(in.MimeType))
 		extLow := strings.ToLower(filepath.Ext(name))
 		isImg := strings.HasPrefix(mimeLow, "image/") || extLow == ".png" || extLow == ".jpg" || extLow == ".jpeg" || extLow == ".gif" || extLow == ".webp"
+		sum := sha256.Sum256(data)
+		blobSHA := hex.EncodeToString(sum[:])
+		if uploadFn := s.getBlobUploadFn(); uploadFn != nil {
+			payload := append([]byte(nil), data...)
+			go func(sha string, plain []byte) {
+				uCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_ = uploadFn(uCtx, sha, plain)
+			}(blobSHA, payload)
+		}
 		out = append(out, domain.ChatAttachment{
-			ID:       id,
-			Name:     name,
-			MimeType: in.MimeType,
-			Path:     dst,
-			Size:     int64(len(data)),
-			IsImage:  isImg,
+			ID:         id,
+			Name:       name,
+			MimeType:   in.MimeType,
+			Path:       dst,
+			Size:       int64(len(data)),
+			IsImage:    isImg,
+			BlobSHA256: blobSHA,
 		})
 	}
 	return out

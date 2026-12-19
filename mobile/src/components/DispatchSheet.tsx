@@ -17,6 +17,7 @@ import type { MobileBootstrapData, MobileTaskSummary } from '../types';
 
 export interface DispatchPayload {
   taskIds: string[];
+  syncKeys?: string[];
   stationId: string;
   strategy: 'single' | 'split';
   targetHostId?: string;
@@ -127,6 +128,7 @@ export function DispatchSheet({
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     onSubmit({
       taskIds: tasks.map(t => t.id),
+      syncKeys: tasks.map(t => t.syncKey || ''),
       stationId,
       strategy: isBatch ? strategy : 'single',
       targetHostId: targetHostId || undefined,

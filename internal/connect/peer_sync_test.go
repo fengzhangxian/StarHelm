@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1322,4 +1324,973 @@ func TestMobileSyncPeerInfoRouteCandidatesAndOnMobileDevicePaired(t *testing.T) 
 		t.Fatalf("expected fallback Relay priority 3 third, got %+v", officePeer.Routes[2])
 	}
 	_ = st
+}
+
+func TestPeerRemoteLiveOutputAndSyncKeyResolutionAndErrors(t *testing.T) {
+	ctx := context.Background()
+
+	type recordedCall struct {
+		Action  string
+		TaskID  string
+		TaskIDs []string
+		Text    string
+	}
+	var callsMu sync.Mutex
+	var calls []recordedCall
+
+	stA, mgrA, _ := mustOpenConnectManager(t, "Desktop-A", "", func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+		var p struct {
+			TaskID  string   `json:"taskId"`
+			TaskIDs []string `json:"taskIds"`
+			Text    string   `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		callsMu.Lock()
+		calls = append(calls, recordedCall{
+			Action:  action,
+			TaskID:  p.TaskID,
+			TaskIDs: append([]string(nil), p.TaskIDs...),
+			Text:    p.Text,
+		})
+		callsMu.Unlock()
+
+		switch action {
+		case "getTaskScreen":
+			return map[string]any{"taskId": p.TaskID, "screen": "HOST-A-LIVE-SCREEN:" + p.TaskID, "seq": 7, "live": true}, nil
+		case "sendTerminalInput":
+			return map[string]any{"ok": true, "screen": "HOST-A-AFTER-INPUT:" + p.Text}, nil
+		case "adviseCheckpoint":
+			return map[string]any{"recommended": "approve", "taskId": p.TaskID}, nil
+		default:
+			return map[string]any{"ok": true, "taskId": p.TaskID}, nil
+		}
+	}, nil)
+
+	_, mgrB, _ := mustOpenConnectManager(t, "Desktop-B", "", nil, nil)
+
+	// Seed Host A with the canonical task under Host A's local ID AND an unrelated colliding ID
+	// matching Host B's local ID, proving syncKey resolution always targets the exact canonical task!
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:        "task_on_A_real",
+		SyncKey:   "yunxiao:org1:SHARED-42",
+		Source:    domain.SourceYunxiao,
+		Title:     "Shared Cross-PC Task",
+		Status:    domain.StatusRunning,
+		StationID: domain.StationClaude,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host A canonical task: %v", err)
+	}
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:        "task_on_B_local",
+		SyncKey:   "local:unrelated-task-on-A",
+		Source:    domain.SourceLocal,
+		Title:     "Unrelated Local Task on A",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host A colliding ID task: %v", err)
+	}
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, hostBPriv := mgrB.HostIdentity()
+
+	coordA := &stubSyncCoord{
+		enabled:      true,
+		selfHostID:   hostAID,
+		selfHostName: "Desktop-A",
+		spaceID:      "space_remote_ctrl",
+	}
+	mgrA.SetSyncCoordinator(coordA)
+
+	connOn := true
+	coordB := &stubSyncCoord{
+		enabled:      true,
+		selfHostID:   hostBID,
+		selfHostName: "Desktop-B",
+		spaceID:      "space_remote_ctrl",
+		status: &domain.SyncStatus{
+			Enabled:     true,
+			SpaceID:     "space_remote_ctrl",
+			HostID:      hostBID,
+			HostName:    "Desktop-B",
+			GroupEpoch:  1,
+			MailboxKind: domain.SyncMailboxRelay,
+			Members: []domain.SyncGroupMember{
+				{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+				{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+			},
+			Peers: []domain.SyncPeerProfile{
+				{
+					HostID:         hostAID,
+					HostName:       "Desktop-A",
+					Role:           domain.SyncRoleDesktopAdmin,
+					Online:         true,
+					ConnectEnabled: &connOn,
+					ConnectRoutes:  []string{mgrA.LocalBridgeURL()},
+					LastHeartbeat:  time.Now().UTC(),
+				},
+			},
+		},
+	}
+	mgrB.SetSyncCoordinator(coordB)
+
+	group := domain.SyncSpaceGroup{
+		SpaceID: "space_remote_ctrl",
+		Epoch:   1,
+		Members: []domain.SyncGroupMember{
+			{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+			{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+		},
+	}
+	mgrA.SyncSpaceMembers(ctx, group)
+	mgrB.SyncSpaceMembers(ctx, group)
+
+	// 1. Direct PeerClient.GetTaskScreen with Host B's local ID + shared syncKey resolves to task_on_A_real!
+	pc := NewPeerClient(hostBPub, hostBPriv, nil)
+	targetA := PeerTarget{
+		HostID:     hostAID,
+		HostPubKey: connectproto.EncodeB64(hostAPub),
+		Routes:     []string{mgrA.LocalBridgeURL()},
+	}
+	scrResp, err := pc.GetTaskScreen(ctx, targetA, "task_on_B_local", "yunxiao:org1:SHARED-42")
+	if err != nil || !scrResp.OK {
+		t.Fatalf("PeerClient.GetTaskScreen failed: resp=%+v err=%v", scrResp, err)
+	}
+	scrMap := scrResp.Data.(map[string]any)
+	if scrMap["screen"] != "HOST-A-LIVE-SCREEN:task_on_A_real" {
+		t.Fatalf("expected Host A live screen resolved via syncKey, got %+v", scrMap)
+	}
+
+	// 2. Manager.CallPeerAction round-trips across all in-place remote control actions using Host B's local ID + syncKey!
+	steerResp, err := mgrB.CallPeerAction(ctx, hostAID, "mobile.sendSteer", map[string]any{
+		"taskId":  "task_on_B_local",
+		"syncKey": "yunxiao:org1:SHARED-42",
+		"text":    "请补充单元测试",
+	}, "req-steer-1")
+	if err != nil || !steerResp.OK {
+		t.Fatalf("CallPeerAction(mobile.sendSteer) failed: resp=%+v err=%v", steerResp, err)
+	}
+
+	cpResp, err := mgrB.CallPeerAction(ctx, hostAID, "mobile.replyCheckpoint", map[string]any{
+		"taskId":  "task_on_B_local",
+		"syncKey": "yunxiao:org1:SHARED-42",
+		"answer":  "继续执行",
+	}, "req-cp-1")
+	if err != nil || !cpResp.OK {
+		t.Fatalf("CallPeerAction(mobile.replyCheckpoint) failed: resp=%+v err=%v", cpResp, err)
+	}
+
+	termResp, err := mgrB.CallPeerAction(ctx, hostAID, "mobile.sendTerminalInput", map[string]any{
+		"taskId":  "task_on_B_local",
+		"syncKey": "yunxiao:org1:SHARED-42",
+		"text":    "go test ./...",
+		"enter":   true,
+	}, "req-term-1")
+	if err != nil || !termResp.OK {
+		t.Fatalf("CallPeerAction(mobile.sendTerminalInput) failed: resp=%+v err=%v", termResp, err)
+	}
+	if termMap, ok := termResp.Data.(map[string]any); !ok || termMap["screen"] != "HOST-A-AFTER-INPUT:go test ./..." {
+		t.Fatalf("unexpected sendTerminalInput response: %+v", termResp.Data)
+	}
+
+	dispResp, err := mgrB.CallPeerAction(ctx, hostAID, "mobile.dispatchTask", map[string]any{
+		"taskIds":   []string{"task_on_B_local"},
+		"syncKeys":  []string{"yunxiao:org1:SHARED-42"},
+		"stationId": "claude",
+	}, "req-disp-1")
+	if err != nil || !dispResp.OK {
+		t.Fatalf("CallPeerAction(mobile.dispatchTask) failed: resp=%+v err=%v", dispResp, err)
+	}
+
+	callsMu.Lock()
+	gotCalls := append([]recordedCall(nil), calls...)
+	callsMu.Unlock()
+	if len(gotCalls) != 5 {
+		t.Fatalf("expected 5 recorded calls on Host A, got %d: %+v", len(gotCalls), gotCalls)
+	}
+	for i, wantAct := range []string{"getTaskScreen", "sendSteer", "replyCheckpoint", "sendTerminalInput"} {
+		if gotCalls[i].Action != wantAct || gotCalls[i].TaskID != "task_on_A_real" {
+			t.Fatalf("call[%d]: expected action=%s taskId=task_on_A_real, got %+v", i, wantAct, gotCalls[i])
+		}
+	}
+	if gotCalls[4].Action != "dispatch" || len(gotCalls[4].TaskIDs) != 1 || gotCalls[4].TaskIDs[0] != "task_on_A_real" {
+		t.Fatalf("call[4]: expected dispatch with taskIds=[task_on_A_real], got %+v", gotCalls[4])
+	}
+
+	// 3. Calling self or empty targetHostID returns ErrPeerTargetIsSelf.
+	if _, err := mgrB.CallPeerAction(ctx, "", "mobile.getTaskScreen", map[string]any{"taskId": "x"}, ""); !errors.Is(err, ErrPeerTargetIsSelf) {
+		t.Fatalf("expected ErrPeerTargetIsSelf for empty targetHostID, got %v", err)
+	}
+	if _, err := mgrB.CallPeerAction(ctx, hostBID, "mobile.getTaskScreen", map[string]any{"taskId": "x"}, ""); !errors.Is(err, ErrPeerTargetIsSelf) {
+		t.Fatalf("expected ErrPeerTargetIsSelf for self hostID, got %v", err)
+	}
+
+	// 4. Crisp Chinese error when Host A has ConnectEnabled = false.
+	connOff := false
+	coordB.mu.Lock()
+	coordB.status.Peers[0].ConnectEnabled = &connOff
+	coordB.mu.Unlock()
+	_, err = mgrB.CallPeerAction(ctx, hostAID, "mobile.sendSteer", map[string]any{"taskId": "task_on_B_local"}, "")
+	if err == nil {
+		t.Fatalf("expected error when Host A has ConnectEnabled=false")
+	}
+	var unreachErr *PeerUnreachableError
+	if !errors.As(err, &unreachErr) || unreachErr.Reason != "connect_disabled" {
+		t.Fatalf("expected PeerUnreachableError(connect_disabled), got %T %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "Desktop-A") || !strings.Contains(err.Error(), "接管到本机") {
+		t.Fatalf("expected human-friendly Chinese error mentioning Desktop-A and 接管到本机, got: %s", err.Error())
+	}
+
+	// 5. Crisp Chinese error when Host A is offline.
+	coordB.mu.Lock()
+	coordB.status.Peers[0].ConnectEnabled = &connOn
+	coordB.status.Peers[0].Online = false
+	coordB.mu.Unlock()
+	_, err = mgrB.CallPeerAction(ctx, hostAID, "mobile.getTaskScreen", map[string]any{"taskId": "task_on_B_local"}, "")
+	if err == nil {
+		t.Fatalf("expected error when Host A is offline")
+	}
+	if !errors.As(err, &unreachErr) || unreachErr.Reason != "offline" {
+		t.Fatalf("expected PeerUnreachableError(offline), got %T %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "Desktop-A") || !strings.Contains(err.Error(), "接管到本机") {
+		t.Fatalf("expected human-friendly Chinese offline error, got: %s", err.Error())
+	}
+}
+
+func TestPeerSyncKeyCollisionRejectedAndMobileCannotInvokePeerRPCs(t *testing.T) {
+	ctx := context.Background()
+
+	var calledTaskID string
+	stA, mgrA, _ := mustOpenConnectManager(t, "Desktop-A", "", func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		calledTaskID = p.TaskID
+		if strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("taskId 不能为空")
+		}
+		return map[string]any{"ok": true, "taskId": p.TaskID}, nil
+	}, nil)
+
+	// Host A has an unrelated local task whose ID happens to collide with Host B's local taskId,
+	// with a DIFFERENT syncKey!
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:        "shared_colliding_id",
+		SyncKey:   "local:unrelated-on-A",
+		Source:    domain.SourceLocal,
+		Title:     "Unrelated Local Task on A",
+		Status:    domain.StatusRunning,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	// Sending a different syncKey MUST reject the colliding local ID instead of mutating Host A's unrelated task!
+	resp := mgrA.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action:  "mobile.sendSteer",
+		Payload: json.RawMessage(`{"taskId":"shared_colliding_id","syncKey":"yunxiao:org1:NONEXISTENT","text":"do not touch unrelated"}`),
+	})
+	if resp.OK || calledTaskID != "" {
+		t.Fatalf("expected collision rejection (empty resolved taskId & error), got resp=%+v calledTaskID=%q", resp, calledTaskID)
+	}
+
+	// Mobile role MUST be strictly forbidden from calling desktop_peer-only alert/push sync RPCs!
+	for _, act := range []string{"peer.relayMobileAlert", "peer.syncMobilePush", "peer.listMobilePush"} {
+		if IsPeerActionAllowed(PeerRoleMobile, act) {
+			t.Fatalf("expected mobile role forbidden for %s", act)
+		}
+		if !IsPeerActionAllowed(PeerRoleDesktopPeer, act) {
+			t.Fatalf("expected desktop_peer role allowed for %s", act)
+		}
+		forb := mgrA.executeMobileRPC(ctx, "mob_pub", connectproto.MobileRPCRequest{
+			Action:  act,
+			Payload: json.RawMessage(`{}`),
+		})
+		if forb.OK || forb.Code != "forbidden_rpc" {
+			t.Fatalf("expected forbidden_rpc for mobile calling %s, got %+v", act, forb)
+		}
+	}
+}
+
+func TestCrossPCMobileAlertRelayWhenOriginConnectOffAndSingleFallbackPush(t *testing.T) {
+	ctx := context.Background()
+
+	// Capture offline webhook pushes received by either Desktop B or Desktop C.
+	var pushMu sync.Mutex
+	var capturedPushes []connectproto.RelayPushDispatchRequest
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req connectproto.RelayPushDispatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+			pushMu.Lock()
+			capturedPushes = append(capturedPushes, req)
+			pushMu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	// Boot Desktop B and Desktop C with Connect ON + webhook push configured.
+	stB, mgrB, _ := mustOpenConnectManager(t, "Desktop-B", "", nil, nil)
+	stC, mgrC, _ := mustOpenConnectManager(t, "Desktop-C", "", nil, nil)
+	for _, st := range []*store.Store{stB, stC} {
+		_, _ = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+			cc := s.EffectiveConnectConfig()
+			cc.WebhookPushURL = whSrv.URL
+			s.Connect = &cc
+			return nil
+		})
+	}
+
+	// Boot Desktop A with Connect OFF (simulating user only having Connect enabled on B/C, not on A!).
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	defer stA.Close()
+	_, _ = stA.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = false
+		cc.HostName = "Desktop-A"
+		s.Connect = &cc
+		return nil
+	})
+	mgrA := NewManager(Options{Store: stA})
+	defer mgrA.Close()
+	if err := mgrA.ensureIdentity(ctx, domain.DefaultConnectConfig()); err != nil {
+		t.Fatalf("mgrA.ensureIdentity: %v", err)
+	}
+	if mgrA.IsEnabled() {
+		t.Fatalf("expected Desktop A Connect to be OFF")
+	}
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, _ := mgrB.HostIdentity()
+	hostCID, hostCPub, _ := mgrC.HostIdentity()
+
+	mobPub, _, _ := ed25519.GenerateKey(nil)
+	mobPubB64 := connectproto.EncodeB64(mobPub)
+	mobHostID := connectproto.DeriveHostID(mobPub)
+
+	connOn := true
+	connOff := false
+	members := []domain.SyncGroupMember{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+		{HostID: hostCID, HostName: "Desktop-C", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostCPub)},
+		{HostID: mobHostID, HostName: "Phone-1", Role: domain.SyncRoleMobileClient, PubKey: mobPubB64},
+	}
+	peers := []domain.SyncPeerProfile{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOff, LastHeartbeat: time.Now().UTC()},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrB.LocalBridgeURL()}, LastHeartbeat: time.Now().UTC()},
+		{HostID: hostCID, HostName: "Desktop-C", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrC.LocalBridgeURL()}, LastHeartbeat: time.Now().UTC()},
+	}
+	mkCoord := func(hid, hname string) *stubSyncCoord {
+		return &stubSyncCoord{
+			enabled:      true,
+			selfHostID:   hid,
+			selfHostName: hname,
+			spaceID:      "space_alert_relay",
+			status: &domain.SyncStatus{
+				Enabled:     true,
+				SpaceID:     "space_alert_relay",
+				HostID:      hid,
+				HostName:    hname,
+				GroupEpoch:  1,
+				MailboxKind: domain.SyncMailboxRelay,
+				Members:     members,
+				Peers:       peers,
+			},
+		}
+	}
+	mgrA.SetSyncCoordinator(mkCoord(hostAID, "Desktop-A"))
+	mgrB.SetSyncCoordinator(mkCoord(hostBID, "Desktop-B"))
+	mgrC.SetSyncCoordinator(mkCoord(hostCID, "Desktop-C"))
+
+	grp := domain.SyncSpaceGroup{SpaceID: "space_alert_relay", Epoch: 1, Members: members}
+	mgrA.SyncSpaceMembers(ctx, grp)
+	mgrB.SyncSpaceMembers(ctx, grp)
+	mgrC.SyncSpaceMembers(ctx, grp)
+
+	// Seed shared task with different local IDs on A and B.
+	_ = stA.SaveTask(ctx, domain.Task{
+		ID: "task_A_1", SyncKey: "local:shared-cp-1", Source: domain.SourceLocal,
+		Title: "高危操作确认", Status: domain.StatusNeedsMe, OwnerHostID: hostAID, OwnerHostName: "Desktop-A",
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+	_ = stB.SaveTask(ctx, domain.Task{
+		ID: "task_B_local", SyncKey: "local:shared-cp-1", Source: domain.SourceLocal,
+		Title: "高危操作确认", Status: domain.StatusNeedsMe, OwnerHostID: hostAID, OwnerHostName: "Desktop-A",
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+	_ = stC.SaveTask(ctx, domain.Task{
+		ID: "task_C_local", SyncKey: "local:shared-cp-1", Source: domain.SourceLocal,
+		Title: "高危操作确认", Status: domain.StatusNeedsMe, OwnerHostID: hostAID, OwnerHostName: "Desktop-A",
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+
+	// Case 1: Mobile has an active WS session attached to Desktop B (while Desktop A has Connect OFF!).
+	wsCh := make(chan connectproto.MobileWSEvent, 8)
+	mgrB.mu.Lock()
+	mgrB.sessions["mob_ws_sess_1"] = &mobileSession{
+		sessionID:    "mob_ws_sess_1",
+		deviceID:     "mob_" + mobHostID,
+		devicePubKey: mobPubB64,
+		role:         PeerRoleMobile,
+		spaceID:      "space_alert_relay",
+		wsSendCh:     wsCh,
+		connected:    true,
+		expiresAt:    time.Now().Add(time.Hour),
+	}
+	mgrB.mu.Unlock()
+
+	mgrA.NotifyMobileEvent(ctx, "checkpoint:new", map[string]any{
+		"taskId":   "task_A_1",
+		"title":    "高危操作确认",
+		"message":  "是否执行生产迁移？",
+		"station":  "claude",
+		"highRisk": true,
+	})
+
+	select {
+	case ev := <-wsCh:
+		if ev.Event != "checkpoint:new" {
+			t.Fatalf("expected checkpoint:new on Desktop B mobile WS, got %+v", ev)
+		}
+		mp, ok := ev.Payload.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map payload, got %T", ev.Payload)
+		}
+		if mp["taskId"] != "task_B_local" || mp["syncKey"] != "local:shared-cp-1" || mp["originHostId"] != hostAID || mp["originHostName"] != "Desktop-A" || mp["alertId"] == "" {
+			t.Fatalf("unexpected relayed WS payload: %+v", mp)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for cross-PC relayed alert on Desktop B mobile WS")
+	}
+
+	// Give any stray push goroutines a brief moment, confirm ZERO offline pushes fired while WS was active!
+	time.Sleep(150 * time.Millisecond)
+	pushMu.Lock()
+	wsPushes := len(capturedPushes)
+	pushMu.Unlock()
+	if wsPushes != 0 {
+		t.Fatalf("expected 0 offline pushes when Desktop B had active mobile WS, got %d", wsPushes)
+	}
+
+	// Case 2: Disconnect mobile WS on B -> now BOTH B and C have mobilePushCount == 1, A has Connect OFF.
+	// Desktop A emits task:done -> EXACTLY ONE peer (not both!) dispatches a single offline push!
+	mgrB.mu.Lock()
+	delete(mgrB.sessions, "mob_ws_sess_1")
+	mgrB.mu.Unlock()
+
+	mgrA.NotifyMobileEvent(ctx, "task:done", map[string]any{
+		"taskId":  "task_A_1",
+		"title":   "数据库迁移完成",
+		"message": "全部测试通过",
+		"station": "claude",
+	})
+
+	waitUntil(t, 4*time.Second, func() bool {
+		pushMu.Lock()
+		defer pushMu.Unlock()
+		return len(capturedPushes) >= 1
+	}, "single fallback offline push received")
+
+	time.Sleep(200 * time.Millisecond)
+	pushMu.Lock()
+	gotPushes := append([]connectproto.RelayPushDispatchRequest(nil), capturedPushes...)
+	pushMu.Unlock()
+	if len(gotPushes) != 1 {
+		t.Fatalf("expected EXACTLY 1 fallback offline push across B & C, got %d: %+v", len(gotPushes), gotPushes)
+	}
+	if gotPushes[0].HostID != hostAID || gotPushes[0].EventType != "task_done" || (gotPushes[0].TargetID != "task_B_local" && gotPushes[0].TargetID != "task_C_local") || !strings.Contains(gotPushes[0].Title, "数据库迁移完成") {
+		t.Fatalf("unexpected fallback push metadata: %+v", gotPushes[0])
+	}
+
+	// Duplicate relayOfflinePushOnly with the same alertId must be deduplicated!
+	dupPayload := PeerMobileAlertRequest{
+		AlertID:              "dup_alert_fixed_99",
+		Event:                "task:done",
+		OriginHostID:         hostAID,
+		OriginHostName:       "Desktop-A",
+		TargetType:           "task",
+		TargetID:             "task_A_1",
+		SyncKey:              "local:shared-cp-1",
+		SpaceID:              "space_alert_relay",
+		Title:                "去重测试",
+		RelayOfflinePushOnly: true,
+	}
+	rawDup, _ := json.Marshal(dupPayload)
+	r1 := mgrB.executePeerRPC(ctx, connectproto.EncodeB64(hostAPub), PeerRoleDesktopPeer, connectproto.MobileRPCRequest{Action: "peer.relayMobileAlert", Payload: rawDup})
+	r2 := mgrB.executePeerRPC(ctx, connectproto.EncodeB64(hostAPub), PeerRoleDesktopPeer, connectproto.MobileRPCRequest{Action: "peer.relayMobileAlert", Payload: rawDup})
+	if !r1.OK || !r2.OK {
+		t.Fatalf("expected OK on relay dedup checks, got r1=%+v r2=%+v", r1, r2)
+	}
+	if mp2, ok := r2.Data.(map[string]any); !ok || mp2["deduped"] != true || mp2["pushed"] != false {
+		t.Fatalf("expected second relayOfflinePushOnly with same alertId to be deduped, got %+v", r2.Data)
+	}
+}
+
+func TestMobilePushTokenCrossPCSyncAndPullCatchUp(t *testing.T) {
+	ctx := context.Background()
+
+	stA, mgrA, _ := mustOpenConnectManager(t, "Desktop-A", "", nil, nil)
+	stB, mgrB, _ := mustOpenConnectManager(t, "Desktop-B", "", nil, nil)
+	stC, mgrC, _ := mustOpenConnectManager(t, "Desktop-C", "", nil, nil)
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, _ := mgrB.HostIdentity()
+	hostCID, hostCPub, _ := mgrC.HostIdentity()
+
+	mobPub, _, _ := ed25519.GenerateKey(nil)
+	mobPubB64 := connectproto.EncodeB64(mobPub)
+	mobHostID := connectproto.DeriveHostID(mobPub)
+
+	connOn := true
+	members := []domain.SyncGroupMember{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+		{HostID: hostCID, HostName: "Desktop-C", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostCPub)},
+		{HostID: mobHostID, HostName: "Phone-Sync", Role: domain.SyncRoleMobileClient, PubKey: mobPubB64},
+	}
+	peers := []domain.SyncPeerProfile{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrA.LocalBridgeURL()}, LastHeartbeat: time.Now().UTC()},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrB.LocalBridgeURL()}, LastHeartbeat: time.Now().UTC()},
+		// Desktop C is initially offline when mobile registers PushToken on A!
+		{HostID: hostCID, HostName: "Desktop-C", Role: domain.SyncRoleDesktopAdmin, Online: false, ConnectEnabled: &connOn, LastHeartbeat: time.Now().Add(-10 * time.Minute).UTC()},
+	}
+	mkCoord := func(hid, hname string, ps []domain.SyncPeerProfile) *stubSyncCoord {
+		return &stubSyncCoord{
+			enabled:      true,
+			selfHostID:   hid,
+			selfHostName: hname,
+			spaceID:      "space_push_sync",
+			status: &domain.SyncStatus{
+				Enabled:     true,
+				SpaceID:     "space_push_sync",
+				HostID:      hid,
+				HostName:    hname,
+				GroupEpoch:  1,
+				MailboxKind: domain.SyncMailboxRelay,
+				Members:     members,
+				Peers:       ps,
+			},
+		}
+	}
+	mgrA.SetSyncCoordinator(mkCoord(hostAID, "Desktop-A", peers))
+	mgrB.SetSyncCoordinator(mkCoord(hostBID, "Desktop-B", peers))
+
+	grp := domain.SyncSpaceGroup{SpaceID: "space_push_sync", Epoch: 1, Members: members}
+	mgrA.SyncSpaceMembers(ctx, grp)
+	mgrB.SyncSpaceMembers(ctx, grp)
+
+	// 1. Mobile calls mobile.registerPush on Desktop A -> asynchronously syncs to online Desktop B!
+	regRaw, _ := json.Marshal(connectproto.PushRegisterRequest{
+		PushToken:        "fcm-token-xyz-999",
+		Platform:         "android",
+		PushChannel:      "fcm",
+		NotifyCheckpoint: true,
+		NotifyDone:       false,
+		NotifyCodeReview: true,
+		DNDStart:         "23:00",
+		DNDEnd:           "07:30",
+	})
+	regResp := mgrA.executeMobileRPC(ctx, mobPubB64, connectproto.MobileRPCRequest{
+		Action:  "mobile.registerPush",
+		Payload: regRaw,
+	})
+	if !regResp.OK {
+		t.Fatalf("mobile.registerPush on A failed: %+v", regResp)
+	}
+
+	waitUntil(t, 4*time.Second, func() bool {
+		devB, err := stB.GetPairedMobileDeviceByPubKey(ctx, mobPubB64)
+		return err == nil && devB != nil && devB.PushToken == "fcm-token-xyz-999"
+	}, "Desktop B received synced PushToken via peer.syncMobilePush")
+
+	devB, err := stB.GetPairedMobileDeviceByPubKey(ctx, mobPubB64)
+	if err != nil || devB == nil || devB.PushChannel != "fcm" || !devB.NotifyCheckpoint || devB.NotifyDone || !devB.NotifyCodeReview || devB.DNDStart != "23:00" || devB.DNDEnd != "07:30" || normalizePeerRole(devB.Role) != PeerRoleMobile {
+		t.Fatalf("unexpected synced mobile push record on Desktop B: %+v err=%v", devB, err)
+	}
+
+	// 2. Desktop C comes online later with empty PushToken -> SyncSpaceMembers / PullMissingMobilePushFromPeers catches up!
+	peersC := []domain.SyncPeerProfile{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrA.LocalBridgeURL()}, LastHeartbeat: time.Now().UTC()},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrB.LocalBridgeURL()}, LastHeartbeat: time.Now().UTC()},
+		{HostID: hostCID, HostName: "Desktop-C", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrC.LocalBridgeURL()}, LastHeartbeat: time.Now().UTC()},
+	}
+	mgrC.SetSyncCoordinator(mkCoord(hostCID, "Desktop-C", peersC))
+	mgrC.SyncSpaceMembers(ctx, grp)
+
+	waitUntil(t, 4*time.Second, func() bool {
+		devC, err := stC.GetPairedMobileDeviceByPubKey(ctx, mobPubB64)
+		return err == nil && devC != nil && devC.PushToken == "fcm-token-xyz-999"
+	}, "Desktop C caught up missing PushToken via peer.listMobilePush")
+
+	devC, _ := stC.GetPairedMobileDeviceByPubKey(ctx, mobPubB64)
+	if devC == nil || devC.PushToken != "fcm-token-xyz-999" || devC.DNDStart != "23:00" || normalizePeerRole(devC.Role) != PeerRoleMobile {
+		t.Fatalf("unexpected caught-up mobile push record on Desktop C: %+v", devC)
+	}
+	_ = stA
+}
+
+func TestPeerWorkspaceReviewAndAutomationRPCsSyncKeyAndRoleGuard(t *testing.T) {
+	ctx := context.Background()
+
+	type capturedCall struct {
+		Action string
+		TaskID string
+		ID     string
+	}
+	var mu sync.Mutex
+	var calls []capturedCall
+
+	stA, mgrA, _ := mustOpenConnectManager(t, "Desktop-A", "", func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+		var p struct {
+			TaskID string `json:"taskId"`
+			ID     string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		calls = append(calls, capturedCall{Action: action, TaskID: p.TaskID, ID: p.ID})
+		mu.Unlock()
+		switch action {
+		case "getTaskFileDiff":
+			return domain.FileDiffResult{TaskID: p.TaskID, FilePath: "main.go", Diff: "+hello"}, nil
+		case "refreshTaskGitChanges":
+			return map[string]any{"files": []domain.FileChange{{Path: "main.go", Add: "+2", Del: "-1"}}, "branch": "feat/a", "snapshot": domain.Snapshot{}}, nil
+		case "previewAgentRollback":
+			return domain.RollbackPreview{TaskID: p.TaskID, Summary: "preview-ok"}, nil
+		case "rollbackAgentChanges":
+			return map[string]any{"result": domain.RollbackResult{TaskID: p.TaskID, Summary: "rolled-back"}, "snapshot": domain.Snapshot{}}, nil
+		case "runCrossReview":
+			return map[string]any{"findings": []domain.ReviewFinding{{ID: "f1", Title: "check"}}, "engine": "claude", "snapshot": domain.Snapshot{}}, nil
+		case "sendLineReviewFeedback":
+			return domain.Snapshot{}, nil
+		case "getTaskDevOpsStatus":
+			return map[string]any{"devOps": domain.DevOpsStatus{Branch: "feat/a", MRStatus: "opened"}, "snapshot": domain.Snapshot{}}, nil
+		case "stageTaskRelease":
+			return map[string]any{"release": &domain.ReleaseRecord{Stage: domain.ReleaseStagePendingProd}, "snapshot": domain.Snapshot{}}, nil
+		case "generateReviewChecklist":
+			return domain.ReviewChecklist{TaskID: p.TaskID, Summary: "checklist-ok"}, nil
+		case "previewSourceMedia":
+			return map[string]string{"dataUrl": "data:image/png;base64,AAA", "name": "shot.png"}, nil
+		case "runAutomationNow":
+			if strings.TrimSpace(p.ID) == "" {
+				return nil, errors.New("规则 ID 不能为空")
+			}
+			return domain.AutomationRun{ID: "run_1", AutomationID: p.ID, Status: "completed"}, nil
+		case "stopCodeReview":
+			return map[string]any{"item": map[string]any{"id": p.ID}, "items": []any{}, "stats": map[string]any{}}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	}, nil)
+
+	// Seed task & automation rule on Desktop A under local IDs different from caller's IDs.
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:        "task_on_A_peer",
+		SyncKey:   "local:peer-ws-1",
+		Source:    domain.SourceLocal,
+		Title:     "Peer Workspace Task",
+		Status:    domain.StatusReview,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	if err := stA.SaveAutomation(ctx, domain.AutomationRule{
+		ID:          "auto_on_A",
+		SyncKey:     "auto:shared-rule-1",
+		Name:        "Nightly Check",
+		Enabled:     true,
+		Prompt:      "run checks",
+		StationID:   domain.StationClaude,
+		RunOnHostID: "hostA",
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveAutomation: %v", err)
+	}
+	if err := stA.SaveAutomation(ctx, domain.AutomationRule{
+		ID:        "auto_collide_id",
+		SyncKey:   "auto:unrelated-A",
+		Name:      "Unrelated Rule",
+		Enabled:   true,
+		Prompt:    "unrelated",
+		StationID: domain.StationClaude,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveAutomation collide: %v", err)
+	}
+
+	newPeerActions := []string{
+		"peer.getTaskFileDiff",
+		"peer.refreshTaskGitChanges",
+		"peer.previewAgentRollback",
+		"peer.rollbackAgentChanges",
+		"peer.runCrossReview",
+		"peer.sendLineReviewFeedback",
+		"peer.getTaskDevOpsStatus",
+		"peer.stageTaskRelease",
+		"peer.generateReviewChecklist",
+		"peer.previewSourceMedia",
+		"peer.runAutomationNow",
+		"peer.stopCodeReview",
+	}
+
+	// 1. Mobile role MUST receive forbidden_rpc (403) for EVERY peer.* action, while existing mobile.* actions stay allowed.
+	for _, act := range newPeerActions {
+		if IsMobileActionAllowed(act) || IsPeerActionAllowed(PeerRoleMobile, act) {
+			t.Fatalf("expected mobile role strictly forbidden for %s", act)
+		}
+		if !IsPeerActionAllowed(PeerRoleDesktopPeer, act) {
+			t.Fatalf("expected desktop_peer allowed for %s", act)
+		}
+		resp := mgrA.executeMobileRPC(ctx, "mob_pub", connectproto.MobileRPCRequest{
+			Action:  act,
+			Payload: json.RawMessage(`{"taskId":"task_on_B","syncKey":"local:peer-ws-1","id":"auto_on_B"}`),
+		})
+		if resp.OK || resp.Code != "forbidden_rpc" {
+			t.Fatalf("expected forbidden_rpc for mobile calling %s, got %+v", act, resp)
+		}
+	}
+	for _, mobAct := range []string{"mobile.previewSourceMedia", "mobile.runAutomationNow", "mobile.stopCodeReview", "mobile.getCodeReviewFileDiff"} {
+		if !IsMobileActionAllowed(mobAct) || !IsPeerActionAllowed(PeerRoleMobile, mobAct) {
+			t.Fatalf("existing mobile action %s must remain allowed", mobAct)
+		}
+	}
+
+	// 2. Desktop peer calling all task-based peer.* RPCs resolves task_on_B -> task_on_A via syncKey,
+	//    preserves payload fields, and strips bulky snapshot blobs where applicable.
+	taskPeerCases := []struct {
+		action        string
+		desktopAction string
+		expectNoSnap  bool
+	}{
+		{"peer.getTaskFileDiff", "getTaskFileDiff", false},
+		{"peer.refreshTaskGitChanges", "refreshTaskGitChanges", true},
+		{"peer.previewAgentRollback", "previewAgentRollback", false},
+		{"peer.rollbackAgentChanges", "rollbackAgentChanges", true},
+		{"peer.runCrossReview", "runCrossReview", true},
+		{"peer.sendLineReviewFeedback", "sendLineReviewFeedback", true},
+		{"peer.getTaskDevOpsStatus", "getTaskDevOpsStatus", true},
+		{"peer.stageTaskRelease", "stageTaskRelease", true},
+		{"peer.generateReviewChecklist", "generateReviewChecklist", false},
+		{"peer.previewSourceMedia", "previewSourceMedia", false},
+	}
+
+	for _, tc := range taskPeerCases {
+		resp := mgrA.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+			Action:  tc.action,
+			Payload: json.RawMessage(`{"taskId":"task_on_B","syncKey":"local:peer-ws-1","filePath":"main.go","mediaId":"m1","stage":"pending_prod"}`),
+		})
+		if !resp.OK {
+			t.Fatalf("%s failed: %+v", tc.action, resp)
+		}
+		if tc.expectNoSnap {
+			if mp, ok := resp.Data.(map[string]any); ok {
+				if _, hasSnap := mp["snapshot"]; hasSnap {
+					t.Fatalf("%s leaked bulky snapshot field: %+v", tc.action, mp)
+				}
+			}
+		}
+	}
+
+	// 3. peer.runAutomationNow resolves id by syncKey (auto_on_B -> auto_on_A) and rejects colliding IDs.
+	autoResp := mgrA.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action:  "peer.runAutomationNow",
+		Payload: json.RawMessage(`{"id":"auto_on_B","syncKey":"auto:shared-rule-1"}`),
+	})
+	if !autoResp.OK {
+		t.Fatalf("peer.runAutomationNow failed: %+v", autoResp)
+	}
+	collideAuto := mgrA.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action:  "peer.runAutomationNow",
+		Payload: json.RawMessage(`{"id":"auto_collide_id","syncKey":"auto:nonexistent-other"}`),
+	})
+	if collideAuto.OK {
+		t.Fatalf("expected automation syncKey collision to be rejected, got %+v", collideAuto)
+	}
+
+	// 4. peer.stopCodeReview forwards cleanly for desktop_peer.
+	stopResp := mgrA.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action:  "peer.stopCodeReview",
+		Payload: json.RawMessage(`{"id":"cr_123"}`),
+	})
+	if !stopResp.OK {
+		t.Fatalf("peer.stopCodeReview failed: %+v", stopResp)
+	}
+
+	mu.Lock()
+	gotCalls := append([]capturedCall(nil), calls...)
+	mu.Unlock()
+
+	// Verify every task-based call got task_on_A_peer, runAutomationNow got auto_on_A (and "" on collision), stopCodeReview got cr_123.
+	if len(gotCalls) != len(taskPeerCases)+3 {
+		t.Fatalf("unexpected total forwarded calls: got %d (%+v)", len(gotCalls), gotCalls)
+	}
+	for i, tc := range taskPeerCases {
+		if gotCalls[i].Action != tc.desktopAction || gotCalls[i].TaskID != "task_on_A_peer" {
+			t.Fatalf("case[%d] (%s): want (%s, task_on_A_peer), got %+v", i, tc.action, tc.desktopAction, gotCalls[i])
+		}
+	}
+	autoCall := gotCalls[len(taskPeerCases)]
+	if autoCall.Action != "runAutomationNow" || autoCall.ID != "auto_on_A" {
+		t.Fatalf("expected runAutomationNow resolved to auto_on_A, got %+v", autoCall)
+	}
+	collideCall := gotCalls[len(taskPeerCases)+1]
+	if collideCall.Action != "runAutomationNow" || collideCall.ID != "" {
+		t.Fatalf("expected collided runAutomationNow to clear id, got %+v", collideCall)
+	}
+	stopCall := gotCalls[len(taskPeerCases)+2]
+	if stopCall.Action != "stopCodeReview" || stopCall.ID != "cr_123" {
+		t.Fatalf("expected stopCodeReview with id=cr_123, got %+v", stopCall)
+	}
+}
+
+func TestWave3_NewPeerActionsAllowlistSyncKeyTranslationAndIdempotentCreateTask(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	for _, tk := range []domain.Task{
+		{ID: "main_A", SyncKey: "local:main-1", Source: domain.SourceLocal, Title: "Main", Status: domain.StatusRunning, CreatedAt: now, UpdatedAt: now},
+		{ID: "sub1_A", SyncKey: "local:sub-1", Source: domain.SourceLocal, Title: "Sub1", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "rel1_A", SyncKey: "local:rel-1", Source: domain.SourceLocal, Title: "Rel1", Status: domain.StatusDone, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+	if err := st.SaveChatSession(ctx, domain.ChatSession{
+		ID: "chat_A", SyncKey: "chat:shared-1", Title: "Chat", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveChatSession: %v", err)
+	}
+
+	var mu sync.Mutex
+	var captured []struct {
+		Action string
+		Body   map[string]any
+	}
+	mgr := NewManager(Options{
+		Store: st,
+		RPCFn: func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+			var mp map[string]any
+			_ = json.Unmarshal(raw, &mp)
+			mu.Lock()
+			captured = append(captured, struct {
+				Action string
+				Body   map[string]any
+			}{Action: action, Body: mp})
+			mu.Unlock()
+			return map[string]any{"ok": true, "snapshot": map[string]any{"shouldBeStripped": true}}, nil
+		},
+	})
+	defer mgr.Close()
+
+	newPeerActions := []string{
+		"peer.sendQueuedMessageNow", "peer.removeQueuedMessage", "peer.updateQueuedMessage",
+		"peer.reorderQueuedMessages", "peer.attachBytes", "peer.updateTaskRunConfig",
+		"peer.appendSubtasks", "peer.removeSubtask", "peer.previewLocalFile",
+		"peer.previewLocalImage", "peer.previewInlineImage", "peer.runReleaseAutoRegression",
+		"peer.stopChatTurn", "peer.syncDesktopSession", "peer.triggerSelfUpdate", "peer.getSelfUpdateStatus",
+	}
+	// 1. ALL 16 new peer.* actions must be rejected for mobile role (403 forbidden_rpc) and allowed for desktop_peer.
+	for _, act := range newPeerActions {
+		if IsPeerActionAllowed(PeerRoleMobile, act) {
+			t.Fatalf("mobile role MUST NOT be allowed to call %s", act)
+		}
+		if !IsPeerActionAllowed(PeerRoleDesktopPeer, act) {
+			t.Fatalf("desktop_peer role MUST be allowed to call %s", act)
+		}
+		mobResp := mgr.executePeerRPC(ctx, "mob_pub", PeerRoleMobile, connectproto.MobileRPCRequest{Action: act})
+		if mobResp.OK || mobResp.Code != "forbidden_rpc" {
+			t.Fatalf("expected forbidden_rpc for mobile calling %s, got %+v", act, mobResp)
+		}
+	}
+
+	// 2. Verify syncKey translation across mobile.previewLocalFile, peer.appendSubtasks, peer.removeSubtask,
+	//    mobile.reviewAccept (subtaskIds + markSourceReleasedIds), peer.runReleaseAutoRegression, peer.stopChatTurn,
+	//    peer.triggerSelfUpdate, peer.getSelfUpdateStatus.
+	callsToRun := []struct {
+		role    string
+		action  string
+		payload string
+	}{
+		{PeerRoleMobile, "mobile.previewLocalFile", `{"taskId":"main_B","syncKey":"local:main-1","path":"README.md"}`},
+		{PeerRoleDesktopPeer, "peer.appendSubtasks", `{"taskId":"main_B","syncKey":"local:main-1","addTaskIds":["sub1_B"],"addTaskSyncKeys":["local:sub-1"]}`},
+		{PeerRoleDesktopPeer, "peer.removeSubtask", `{"taskId":"main_B","syncKey":"local:main-1","subtaskId":"sub1_B","subtaskSyncKey":"local:sub-1"}`},
+		{PeerRoleDesktopPeer, "mobile.reviewAccept", `{"taskId":"main_B","syncKey":"local:main-1","subtaskIds":["sub1_B"],"subtaskSyncKeys":["local:sub-1"],"markSourceReleasedIds":["rel1_B"],"markSourceReleasedSyncKeys":["local:rel-1"]}`},
+		{PeerRoleDesktopPeer, "peer.runReleaseAutoRegression", `{"deployTaskId":"main_B","deployTaskSyncKey":"local:main-1"}`},
+		{PeerRoleDesktopPeer, "peer.stopChatTurn", `{"sessionId":"chat_B","sessionSyncKey":"chat:shared-1"}`},
+		{PeerRoleDesktopPeer, "peer.triggerSelfUpdate", `{"targetVersion":"0.2.0","force":true}`},
+		{PeerRoleDesktopPeer, "peer.getSelfUpdateStatus", `{}`},
+	}
+	for _, tc := range callsToRun {
+		resp := mgr.executePeerRPC(ctx, "caller_pub", tc.role, connectproto.MobileRPCRequest{
+			Action:  tc.action,
+			Payload: json.RawMessage(tc.payload),
+		})
+		if !resp.OK {
+			t.Fatalf("%s failed: %+v", tc.action, resp)
+		}
+	}
+
+	// 3. mobile.createTask with clientRequestId injects deterministic syncKey "local:mob_<reqId>".
+	createResp := mgr.executePeerRPC(ctx, "mob_pub", PeerRoleMobile, connectproto.MobileRPCRequest{
+		Action:          "mobile.createTask",
+		ClientRequestID: "req_failover_99",
+		Payload:         json.RawMessage(`{"title":"Mobile Failover Task"}`),
+	})
+	if !createResp.OK {
+		t.Fatalf("mobile.createTask failed: %+v", createResp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != len(callsToRun)+1 {
+		t.Fatalf("expected %d RPC invocations, got %d", len(callsToRun)+1, len(captured))
+	}
+	if captured[0].Action != "previewLocalFile" || captured[0].Body["taskId"] != "main_A" {
+		t.Fatalf("mobile.previewLocalFile did not translate taskId: %+v", captured[0])
+	}
+	if captured[1].Action != "appendSubtasks" || captured[1].Body["taskId"] != "main_A" || captured[1].Body["addTaskIds"].([]any)[0] != "sub1_A" {
+		t.Fatalf("peer.appendSubtasks did not translate IDs: %+v", captured[1])
+	}
+	if captured[2].Action != "removeSubtask" || captured[2].Body["taskId"] != "main_A" || captured[2].Body["subtaskId"] != "sub1_A" {
+		t.Fatalf("peer.removeSubtask did not translate IDs: %+v", captured[2])
+	}
+	if captured[3].Action != "reviewAccept" || captured[3].Body["taskId"] != "main_A" ||
+		captured[3].Body["subtaskIds"].([]any)[0] != "sub1_A" ||
+		captured[3].Body["markSourceReleasedIds"].([]any)[0] != "rel1_A" {
+		t.Fatalf("mobile.reviewAccept did not translate subtaskIds/markSourceReleasedIds: %+v", captured[3])
+	}
+	if captured[4].Action != "runReleaseAutoRegression" || captured[4].Body["deployTaskId"] != "main_A" {
+		t.Fatalf("peer.runReleaseAutoRegression did not translate deployTaskId: %+v", captured[4])
+	}
+	if captured[5].Action != "stopChatTurn" || captured[5].Body["sessionId"] != "chat_A" {
+		t.Fatalf("peer.stopChatTurn did not translate sessionId: %+v", captured[5])
+	}
+	if captured[6].Action != "peerTriggerSelfUpdate" || captured[6].Body["targetVersion"] != "0.2.0" {
+		t.Fatalf("peer.triggerSelfUpdate mismatch: %+v", captured[6])
+	}
+	if captured[7].Action != "peerGetSelfUpdateStatus" {
+		t.Fatalf("peer.getSelfUpdateStatus mismatch: %+v", captured[7])
+	}
+	if captured[8].Action != "createLocalTask" || captured[8].Body["syncKey"] != "local:mob_req_failover_99" {
+		t.Fatalf("mobile.createTask did not inject deterministic syncKey: %+v", captured[8])
+	}
 }

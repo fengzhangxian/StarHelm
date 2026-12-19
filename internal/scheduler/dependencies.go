@@ -5,10 +5,28 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"starhelm/internal/domain"
 	"starhelm/internal/store"
 )
+
+type depExplicitLocalTriggerKey struct{}
+
+func withExplicitLocalDepTrigger(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, depExplicitLocalTriggerKey{}, true)
+}
+
+func isExplicitLocalDepTrigger(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(depExplicitLocalTriggerKey{}).(bool)
+	return v
+}
 
 // SetTaskDependency configures or clears a task's predecessor dependency with strict self-dependency
 // and cycle rejection, then emits state:changed (#15).
@@ -75,9 +93,11 @@ func (s *Scheduler) TriggerDependentTasks(ctx context.Context, finishedTaskID st
 	if err != nil || pred == nil {
 		return
 	}
-	if s.isOwnedByOtherHost(pred.OwnerHostID) {
-		return
-	}
+	predOwnedByOther := s.isOwnedByOtherHost(pred.OwnerHostID)
+	explicitLocal := isExplicitLocalDepTrigger(ctx)
+	selfHostID := s.syncSelfHostID()
+	predSyncKey := taskCanonicalSyncKey(*pred)
+
 	tasks, err := s.store.ListTasksLight(ctx)
 	if err != nil {
 		return
@@ -88,9 +108,25 @@ func (s *Scheduler) TriggerDependentTasks(ctx context.Context, finishedTaskID st
 		if t.Status != domain.StatusInbox || strings.TrimSpace(t.ParentBatchID) != "" {
 			continue
 		}
-		if strings.TrimSpace(t.DependsOnTaskID) == predID && t.AutoDispatchOnDep {
-			dependents = append(dependents, t)
+		depRef := strings.TrimSpace(t.DependsOnTaskID)
+		if !t.AutoDispatchOnDep || (depRef != predID && (predSyncKey == "" || depRef != predSyncKey)) {
+			continue
 		}
+		// Never steal a dependent task that is explicitly owned by or targeted to another host.
+		if s.isOwnedByOtherHost(t.OwnerHostID) || s.isTargetedToOtherHost(t.TargetHostID) {
+			continue
+		}
+		// If the predecessor was owned by another host, still allow triggering when:
+		// 1) the user explicitly closed/accepted the predecessor on this host, OR
+		// 2) the dependent task itself is explicitly owned by or targeted to this host.
+		if predOwnedByOther && !explicitLocal {
+			depOwnedOrTargetedHere := selfHostID != "" &&
+				(strings.TrimSpace(t.OwnerHostID) == selfHostID || strings.TrimSpace(t.TargetHostID) == selfHostID)
+			if !depOwnedOrTargetedHere {
+				continue
+			}
+		}
+		dependents = append(dependents, t)
 	}
 	if len(dependents) == 0 {
 		return
@@ -100,67 +136,77 @@ func (s *Scheduler) TriggerDependentTasks(ctx context.Context, finishedTaskID st
 	stationID, stationOK := depPickReadyStation(s, pred.StationID)
 
 	for _, dt := range dependents {
-		_, uErr := s.store.UpdateTask(ctx, dt.ID, func(cur *domain.Task) (bool, error) {
-			if cur.Status != domain.StatusInbox {
-				return false, nil
+		depSyncKey := taskCanonicalSyncKey(dt)
+		releaseDep, won := s.acquireShortSyncLease(ctx, "dep_trigger:"+depSyncKey, 30*time.Second)
+		if !won {
+			continue
+		}
+		func() {
+			defer releaseDep()
+			claimed := false
+			_, uErr := s.store.UpdateTask(ctx, dt.ID, func(cur *domain.Task) (bool, error) {
+				if cur.Status != domain.StatusInbox {
+					return false, nil
+				}
+				cur.HandoffContext = handoffCtx
+				cur.ExtraNotes = depMergeNotes(cur.ExtraNotes, handoffCtx)
+				claimed = true
+				return true, nil
+			})
+			if uErr != nil || !claimed {
+				return
 			}
-			cur.HandoffContext = handoffCtx
-			cur.ExtraNotes = depMergeNotes(cur.ExtraNotes, handoffCtx)
-			return true, nil
-		})
-		if uErr != nil {
-			continue
-		}
 
-		if !stationOK {
+			if !stationOK {
+				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+					TaskID: dt.ID,
+					RunID:  "dependency",
+					Kind:   "SYSTEM",
+					Title:  fmt.Sprintf("前置任务「%s」已完成并写入交接上下文，但当前无就绪工位，未自动派发", pred.Title),
+				})
+				s.emit("state:changed", nil)
+				return
+			}
+
+			repoPath := strings.TrimSpace(dt.RepoPath)
+			isCodeTask := dt.IsCodeTask
+			if repoPath == "" {
+				repoPath = strings.TrimSpace(pred.RepoPath)
+				isCodeTask = pred.IsCodeTask
+			}
+			if isCodeTask && repoPath == "" {
+				isCodeTask = false
+			}
+
 			_, _ = s.store.AppendStep(ctx, domain.StepEvent{
 				TaskID: dt.ID,
 				RunID:  "dependency",
 				Kind:   "SYSTEM",
-				Title:  fmt.Sprintf("前置任务「%s」已完成并写入交接上下文，但当前无就绪工位，未自动派发", pred.Title),
+				Title:  fmt.Sprintf("前置任务「%s」已完成，已注入交接上下文并自动派发", pred.Title),
 			})
-			s.emit("state:changed", nil)
-			continue
-		}
 
-		repoPath := strings.TrimSpace(dt.RepoPath)
-		isCodeTask := dt.IsCodeTask
-		if repoPath == "" {
-			repoPath = strings.TrimSpace(pred.RepoPath)
-			isCodeTask = pred.IsCodeTask
-		}
-		if isCodeTask && repoPath == "" {
-			isCodeTask = false
-		}
-
-		_, _ = s.store.AppendStep(ctx, domain.StepEvent{
-			TaskID: dt.ID,
-			RunID:  "dependency",
-			Kind:   "SYSTEM",
-			Title:  fmt.Sprintf("前置任务「%s」已完成，已注入交接上下文并自动派发", pred.Title),
-		})
-
-		_, dErr := s.Dispatch(ctx, domain.DispatchRequest{
-			TaskIDs:        []string{dt.ID},
-			StationID:      stationID,
-			Strategy:       "single",
-			RepoPath:       repoPath,
-			IsCodeTask:     isCodeTask,
-			PermissionMode: pred.PermissionMode,
-			Model:          pred.Model,
-			Effort:         pred.Effort,
-			Sandbox:        pred.Sandbox,
-			SubAgent:       pred.SubAgent,
-		})
-		if dErr != nil {
-			_, _ = s.store.AppendStep(ctx, domain.StepEvent{
-				TaskID: dt.ID,
-				RunID:  "dependency",
-				Kind:   "SYSTEM",
-				Title:  "前置依赖触发自动派发失败：" + dErr.Error(),
+			_, dErr := s.Dispatch(ctx, domain.DispatchRequest{
+				TaskIDs:        []string{dt.ID},
+				StationID:      stationID,
+				Strategy:       "single",
+				RepoPath:       repoPath,
+				IsCodeTask:     isCodeTask,
+				PermissionMode: pred.PermissionMode,
+				Model:          pred.Model,
+				Effort:         pred.Effort,
+				Sandbox:        pred.Sandbox,
+				SubAgent:       pred.SubAgent,
 			})
-			s.emit("state:changed", nil)
-		}
+			if dErr != nil {
+				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+					TaskID: dt.ID,
+					RunID:  "dependency",
+					Kind:   "SYSTEM",
+					Title:  "前置依赖触发自动派发失败：" + dErr.Error(),
+				})
+				s.emit("state:changed", nil)
+			}
+		}()
 	}
 }
 

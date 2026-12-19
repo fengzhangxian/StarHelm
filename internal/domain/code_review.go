@@ -242,6 +242,7 @@ type CodeReviewItem struct {
 	HighRisk           bool                    `json:"highRisk,omitempty"`
 	TriggerSource      string                  `json:"triggerSource,omitempty"` // auto | manual | incremental
 	Engine             string                  `json:"engine,omitempty"`
+	ReviewerHostID     string                  `json:"reviewerHostId,omitempty"`
 	InspectedLocalRepo string                  `json:"inspectedLocalRepo,omitempty"`
 	DurationMs         int64                   `json:"durationMs,omitempty"`
 	Stage              string                  `json:"stage,omitempty"`

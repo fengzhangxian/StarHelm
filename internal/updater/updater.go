@@ -684,12 +684,12 @@ func CompareVersions(a, b string) int {
 
 func splitSemver(v string) ([3]int, string) {
 	s := normalizeVer(v)
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
 	var pre string
 	if idx := strings.IndexByte(s, '-'); idx >= 0 {
 		pre = s[idx+1:]
-		s = s[:idx]
-	}
-	if idx := strings.IndexByte(s, '+'); idx >= 0 {
 		s = s[:idx]
 	}
 	parts := strings.Split(s, ".")

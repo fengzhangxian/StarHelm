@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ const (
 	splitJobsPersistKey        = "split_jobs_v1"
 	splitJobsPersistMaxCount   = 60
 	splitJobsPersistMaxAge     = 14 * 24 * time.Hour
+	splitJobsTombstoneMaxAge   = 30 * 24 * time.Hour
 )
 
 type splitJobEntry struct {
@@ -231,7 +233,7 @@ func (s *Scheduler) SyncSplitClarification(ctx context.Context, req domain.SyncS
 		}
 		m := s.splitQueue
 		m.mu.Lock()
-		if e, ok := m.jobs[taskID]; ok && e.job.Proposal != nil && e.job.Proposal.Clarification != nil {
+		if e, ok := m.jobs[taskID]; ok && e.job.DeletedAt == nil && e.job.Proposal != nil && e.job.Proposal.Clarification != nil {
 			rep := e.job.Proposal.Clarification
 			rep.LastSyncedAt = nowISO
 			if !intelSliceHasFold(rep.LastSyncedTo, target) {
@@ -265,6 +267,16 @@ func intelSliceHasFold(list []string, target string) bool {
 
 func compactSplitJobForPersist(j domain.SplitJob) domain.SplitJob {
 	cp := cloneSplitJob(j)
+	if cp.DeletedAt != nil {
+		// Tombstones only need identity & timestamps for split_jobs_union CRDT convergence.
+		cp.Proposal = nil
+		cp.DraftItems = nil
+		cp.History = nil
+		cp.Files = nil
+		cp.ApplyResult = nil
+		cp.MergedTasks = nil
+		return cp
+	}
 	// Strip bulky static Yunxiao member/sprint catalogs from historical round snapshots;
 	// the top-level cp.Proposal keeps them for immediate review after restart.
 	for i := range cp.History {
@@ -279,6 +291,17 @@ func compactSplitJobForPersist(j domain.SplitJob) domain.SplitJob {
 	return cp
 }
 
+func splitJobEffectiveTime(j domain.SplitJob) time.Time {
+	t := j.UpdatedAt
+	if j.DeletedAt != nil && j.DeletedAt.After(t) {
+		t = *j.DeletedAt
+	}
+	if t.IsZero() {
+		t = j.CreatedAt
+	}
+	return t
+}
+
 func (m *splitJobManager) snapshotForPersistLocked() (uint64, []domain.SplitJob) {
 	m.persistGen++
 	gen := m.persistGen
@@ -287,8 +310,16 @@ func (m *splitJobManager) snapshotForPersistLocked() (uint64, []domain.SplitJob)
 	}
 	now := time.Now().UTC()
 	out := make([]domain.SplitJob, 0, len(m.jobs))
-	for _, e := range m.jobs {
+	for k, e := range m.jobs {
 		j := e.job
+		if j.DeletedAt != nil {
+			if now.Sub(*j.DeletedAt) > splitJobsTombstoneMaxAge {
+				delete(m.jobs, k)
+				continue
+			}
+			out = append(out, compactSplitJobForPersist(j))
+			continue
+		}
 		isTerminal := j.Status == domain.SplitJobDone || j.Status == domain.SplitJobFailed || j.Status == domain.SplitJobCancelled
 		if isTerminal && !j.UpdatedAt.IsZero() && now.Sub(j.UpdatedAt) > splitJobsPersistMaxAge {
 			continue
@@ -296,14 +327,17 @@ func (m *splitJobManager) snapshotForPersistLocked() (uint64, []domain.SplitJob)
 		out = append(out, compactSplitJobForPersist(j))
 	}
 	sort.Slice(out, func(i, j int) bool {
-		// Always prioritize ready/active jobs over terminal ones when capping total persisted rows.
-		iActive := out[i].Status == domain.SplitJobReady || isSplitJobRunningStatus(out[i].Status)
-		jActive := out[j].Status == domain.SplitJobReady || isSplitJobRunningStatus(out[j].Status)
+		// Always prioritize live ready/active jobs over terminal ones and tombstones when capping total persisted rows.
+		iLive := out[i].DeletedAt == nil
+		jLive := out[j].DeletedAt == nil
+		iActive := iLive && (out[i].Status == domain.SplitJobReady || isSplitJobRunningStatus(out[i].Status))
+		jActive := jLive && (out[j].Status == domain.SplitJobReady || isSplitJobRunningStatus(out[j].Status))
 		if iActive != jActive {
 			return iActive
 		}
-		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
-			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		ti, tj := splitJobEffectiveTime(out[i]), splitJobEffectiveTime(out[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
 		}
 		return out[i].TaskID < out[j].TaskID
 	})
@@ -333,6 +367,190 @@ func (m *splitJobManager) savePersisted(gen uint64, list []domain.SplitJob) {
 	}
 }
 
+func (m *splitJobManager) resolvePersistedSplitJobTaskID(ctx context.Context, j domain.SplitJob) string {
+	if sk := strings.TrimSpace(j.TaskSyncKey); sk != "" && m != nil && m.sched != nil && m.sched.store != nil {
+		if resolved, err := m.sched.store.ResolveTaskIDBySyncKey(ctx, sk); err == nil && strings.TrimSpace(resolved) != "" {
+			return strings.TrimSpace(resolved)
+		}
+	}
+	if id := strings.TrimSpace(j.TaskID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(j.TaskSyncKey)
+}
+
+// ReloadSplitJobsFromStore reloads split jobs from kv_settings after multi-host sync applies remote split_jobs_v1 updates.
+func (s *Scheduler) ReloadSplitJobsFromStore(ctx context.Context) {
+	if s == nil || s.splitQueue == nil {
+		return
+	}
+	s.splitQueue.ReloadFromStore(ctx)
+}
+
+// sanitizeSplitJobLocalPaths strips foreign-host absolute paths that do not exist on this machine's
+// filesystem so synced split jobs never pollute local code inspection or retry runs.
+func sanitizeSplitJobLocalPaths(j *domain.SplitJob) {
+	if j == nil {
+		return
+	}
+	dirExists := func(p string) bool {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return false
+		}
+		st, err := os.Stat(p)
+		return err == nil && st.IsDir()
+	}
+	fileExists := func(p string) bool {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return false
+		}
+		st, err := os.Stat(p)
+		return err == nil && !st.IsDir()
+	}
+	if strings.TrimSpace(j.Options.RepoPath) != "" && !dirExists(j.Options.RepoPath) {
+		j.Options.RepoPath = ""
+	}
+	if len(j.Options.RepoPaths) > 0 {
+		kept := make([]string, 0, len(j.Options.RepoPaths))
+		for _, rp := range j.Options.RepoPaths {
+			if dirExists(rp) {
+				kept = append(kept, rp)
+			}
+		}
+		j.Options.RepoPaths = kept
+	}
+	if len(j.Options.FilePaths) > 0 {
+		kept := make([]string, 0, len(j.Options.FilePaths))
+		for _, fp := range j.Options.FilePaths {
+			if fileExists(fp) {
+				kept = append(kept, fp)
+			}
+		}
+		j.Options.FilePaths = kept
+	}
+	if len(j.RemovedFilePaths) > 0 {
+		kept := make([]string, 0, len(j.RemovedFilePaths))
+		for _, fp := range j.RemovedFilePaths {
+			if fileExists(fp) {
+				kept = append(kept, fp)
+			}
+		}
+		j.RemovedFilePaths = kept
+	}
+	for i := range j.Files {
+		if strings.TrimSpace(j.Files[i].StoredPath) != "" && !fileExists(j.Files[i].StoredPath) {
+			j.Files[i].StoredPath = ""
+		}
+	}
+}
+
+// ReloadFromStore merges persisted/synced split jobs from SQLite KV into the live in-memory queue
+// while preserving any locally running jobs and emitting `split:changed` so the UI refreshes immediately.
+func (m *splitJobManager) ReloadFromStore(ctx context.Context) {
+	if m == nil || m.sched == nil || m.sched.store == nil {
+		return
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	raw, err := m.sched.store.GetKV(ctx, splitJobsPersistKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var saved []domain.SplitJob
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	resolvedList := make([]domain.SplitJob, 0, len(saved))
+	for _, j := range saved {
+		id := m.resolvePersistedSplitJobTaskID(ctx, j)
+		if id == "" {
+			continue
+		}
+		j.TaskID = id
+		if j.DeletedAt != nil {
+			if now.Sub(*j.DeletedAt) > splitJobsTombstoneMaxAge {
+				continue
+			}
+			resolvedList = append(resolvedList, j)
+			continue
+		}
+		if tk, tErr := m.sched.store.GetTask(ctx, id); tErr == nil && tk != nil {
+			if strings.TrimSpace(j.TaskSyncKey) == "" {
+				j.TaskSyncKey = taskCanonicalSyncKey(*tk)
+			}
+			if tk.Status == domain.StatusDone || tk.Status == domain.StatusArchived || tk.Status == domain.StatusFailed {
+				continue
+			}
+		}
+		isTerminal := j.Status == domain.SplitJobDone || j.Status == domain.SplitJobFailed || j.Status == domain.SplitJobCancelled
+		if isTerminal && !j.UpdatedAt.IsZero() && now.Sub(j.UpdatedAt) > splitJobsPersistMaxAge {
+			continue
+		}
+		sanitizeSplitJobLocalPaths(&j)
+		resolvedList = append(resolvedList, j)
+	}
+
+	m.mu.Lock()
+	changed := false
+	for _, j := range resolvedList {
+		id := j.TaskID
+		cur := m.jobs[id]
+		oldKey := ""
+		if cur == nil && strings.TrimSpace(j.TaskSyncKey) != "" {
+			for k, existing := range m.jobs {
+				if existing != nil && strings.EqualFold(strings.TrimSpace(existing.job.TaskSyncKey), strings.TrimSpace(j.TaskSyncKey)) {
+					cur = existing
+					oldKey = k
+					break
+				}
+			}
+		}
+		// Never clobber a split job that is actively running on this host!
+		if cur != nil && cur.job.DeletedAt == nil && (cur.cancel != nil || isSplitJobRunningStatus(cur.job.Status)) {
+			if oldKey != "" && oldKey != id {
+				cur.job.TaskID = id
+				delete(m.jobs, oldKey)
+				m.jobs[id] = cur
+				changed = true
+			}
+			continue
+		}
+		if cur == nil {
+			m.jobs[id] = &splitJobEntry{job: cloneSplitJob(j)}
+			changed = true
+			continue
+		}
+		remoteTs := splitJobEffectiveTime(j)
+		localTs := splitJobEffectiveTime(cur.job)
+		shouldReplace := remoteTs.After(localTs) ||
+			(j.DeletedAt != nil && cur.job.DeletedAt == nil && !remoteTs.Before(localTs)) ||
+			(oldKey != "" && oldKey != id)
+		if shouldReplace {
+			if oldKey != "" && oldKey != id {
+				delete(m.jobs, oldKey)
+			}
+			m.jobs[id] = &splitJobEntry{job: cloneSplitJob(j)}
+			changed = true
+		}
+	}
+	summaries := m.summariesLocked()
+	m.mu.Unlock()
+
+	if changed {
+		m.sched.emit("split:changed", map[string]any{
+			"taskId": "",
+			"jobs":   summaries,
+			"reason": "sync_reload",
+		})
+	}
+}
+
 func (m *splitJobManager) loadPersisted() {
 	if m == nil || m.sched == nil || m.sched.store == nil {
 		return
@@ -351,13 +569,35 @@ func (m *splitJobManager) loadPersisted() {
 	changed := false
 	m.mu.Lock()
 	for _, j := range saved {
-		id := strings.TrimSpace(j.TaskID)
+		id := m.resolvePersistedSplitJobTaskID(ctx, j)
 		if id == "" {
 			continue
 		}
-		// Prune ghost split jobs whose parent task was deleted, done, failed, or archived before restart.
+		if id != j.TaskID {
+			j.TaskID = id
+			changed = true
+		}
+		if j.DeletedAt != nil {
+			if now.Sub(*j.DeletedAt) > splitJobsTombstoneMaxAge {
+				changed = true
+				continue
+			}
+			m.jobs[id] = &splitJobEntry{job: j}
+			continue
+		}
+		// Prune ghost split jobs whose parent task was done, failed, or archived before restart;
+		// preserve jobs with TaskSyncKey even if the synced task has not arrived locally yet.
 		if tk, tErr := m.sched.store.GetTask(ctx, id); tErr == nil {
-			if tk == nil || tk.Status == domain.StatusDone || tk.Status == domain.StatusArchived || tk.Status == domain.StatusFailed {
+			if tk != nil {
+				if strings.TrimSpace(j.TaskSyncKey) == "" {
+					j.TaskSyncKey = taskCanonicalSyncKey(*tk)
+					changed = true
+				}
+				if tk.Status == domain.StatusDone || tk.Status == domain.StatusArchived || tk.Status == domain.StatusFailed {
+					changed = true
+					continue
+				}
+			} else if strings.TrimSpace(j.TaskSyncKey) == "" {
 				changed = true
 				continue
 			}
@@ -534,6 +774,18 @@ func cloneSplitClarification(rep *domain.SplitClarificationReport) *domain.Split
 
 func cloneSplitJob(j domain.SplitJob) domain.SplitJob {
 	cp := j
+	if j.StartedAt != nil {
+		t := *j.StartedAt
+		cp.StartedAt = &t
+	}
+	if j.FinishedAt != nil {
+		t := *j.FinishedAt
+		cp.FinishedAt = &t
+	}
+	if j.DeletedAt != nil {
+		t := *j.DeletedAt
+		cp.DeletedAt = &t
+	}
 	cp.Proposal = cloneSplitProposal(j.Proposal)
 	cp.DraftItems = cloneSplitItems(j.DraftItems)
 	if len(j.Options.LockedRoles) > 0 {
@@ -719,6 +971,9 @@ func (m *splitJobManager) summariesLocked() []domain.SplitJobSummary {
 	}
 	out := make([]domain.SplitJobSummary, 0, len(m.jobs))
 	for _, e := range m.jobs {
+		if e.job.DeletedAt != nil {
+			continue
+		}
 		out = append(out, summarizeSplitJob(e.job))
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -756,6 +1011,9 @@ func (s *Scheduler) ListSplitJobs() []domain.SplitJob {
 	}
 	out := make([]domain.SplitJob, 0, len(m.jobs))
 	for _, e := range m.jobs {
+		if e.job.DeletedAt != nil {
+			continue
+		}
 		out = append(out, cloneSplitJob(e.job))
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -783,7 +1041,7 @@ func (s *Scheduler) GetSplitJob(taskID string) (domain.SplitJob, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e, ok := m.jobs[id]
-	if !ok {
+	if !ok || e.job.DeletedAt != nil {
 		return domain.SplitJob{}, false
 	}
 	return cloneSplitJob(e.job), true
@@ -832,9 +1090,14 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 
 	m := s.splitQueue
 	now := time.Now().UTC()
+	taskSyncKey := taskCanonicalSyncKey(*task)
 
 	m.mu.Lock()
 	existing := m.jobs[id]
+	if existing != nil && existing.job.DeletedAt != nil {
+		// Revive a previously soft-deleted split job cleanly on explicit new StartSplitJob.
+		existing = nil
+	}
 	if existing != nil && existing.job.Status == domain.SplitJobApplying {
 		m.mu.Unlock()
 		return domain.SplitJob{}, errors.New("该任务正在创建子单，请稍候")
@@ -866,12 +1129,15 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 	} else {
 		entry = &splitJobEntry{
 			job: domain.SplitJob{
-				TaskID:    id,
-				CreatedAt: now,
+				TaskID:      id,
+				TaskSyncKey: taskSyncKey,
+				CreatedAt:   now,
 			},
 		}
 		m.jobs[id] = entry
 	}
+	entry.job.TaskSyncKey = taskSyncKey
+	entry.job.DeletedAt = nil
 
 	// Save previous good proposal so follow-up cancellation/fallback preserves prior items.
 	if opts.FreshReset {
@@ -1252,7 +1518,7 @@ func (s *Scheduler) BatchStartSplitJobs(ctx context.Context, taskIDs []string, b
 		// Skip tasks already actively running or applying.
 		s.splitQueue.mu.Lock()
 		ex := s.splitQueue.jobs[id]
-		alreadyBusy := ex != nil && isSplitJobRunningStatus(ex.job.Status)
+		alreadyBusy := ex != nil && ex.job.DeletedAt == nil && isSplitJobRunningStatus(ex.job.Status)
 		s.splitQueue.mu.Unlock()
 		if alreadyBusy {
 			res.Skipped = append(res.Skipped, id)
@@ -1297,7 +1563,7 @@ func (s *Scheduler) CancelSplitJob(taskID string) (domain.SplitJob, bool) {
 	m := s.splitQueue
 	m.mu.Lock()
 	e, ok := m.jobs[id]
-	if !ok {
+	if !ok || e.job.DeletedAt != nil {
 		m.mu.Unlock()
 		return domain.SplitJob{}, false
 	}
@@ -1387,7 +1653,7 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 
 	m.mu.Lock()
 	e, ok := m.jobs[id]
-	if !ok {
+	if !ok || e.job.DeletedAt != nil {
 		m.mu.Unlock()
 		task, err := s.store.GetTask(ctx, id)
 		if err != nil {
@@ -1396,12 +1662,14 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 		if task == nil {
 			return domain.SplitJob{}, errors.New("任务不存在")
 		}
+		tsk := taskCanonicalSyncKey(*task)
 		m.mu.Lock()
 		e, ok = m.jobs[id]
-		if !ok {
+		if !ok || e.job.DeletedAt != nil {
 			e = &splitJobEntry{
 				job: domain.SplitJob{
 					TaskID:        id,
+					TaskSyncKey:   tsk,
 					TaskTitle:     task.Title,
 					Source:        task.Source,
 					SourceLabel:   task.SourceLabel,
@@ -1413,6 +1681,11 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 				},
 			}
 			m.jobs[id] = e
+		}
+	}
+	if strings.TrimSpace(e.job.TaskSyncKey) == "" && s.store != nil {
+		if sk, sErr := s.store.ResolveSyncKeyByTaskID(ctx, id); sErr == nil && strings.TrimSpace(sk) != "" {
+			e.job.TaskSyncKey = strings.TrimSpace(sk)
 		}
 	}
 	if e.job.Status == domain.SplitJobDone || e.job.Status == domain.SplitJobCancelled || e.job.Status == domain.SplitJobFailed || isSplitJobRunningStatus(e.job.Status) {
@@ -1530,9 +1803,14 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 	m := s.splitQueue
 	now := time.Now().UTC()
 	cleanItems := cloneSplitItems(items)
+	taskSyncKey := taskCanonicalSyncKey(*task)
 
 	m.mu.Lock()
 	e, ok := m.jobs[id]
+	if ok && e.job.DeletedAt != nil {
+		ok = false
+		e = nil
+	}
 	if ok && e.job.Status == domain.SplitJobApplying {
 		m.mu.Unlock()
 		return domain.SplitJob{}, errors.New("该任务正在创建子单，请勿重复提交")
@@ -1544,12 +1822,15 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 	if !ok {
 		e = &splitJobEntry{
 			job: domain.SplitJob{
-				TaskID:    id,
-				CreatedAt: now,
+				TaskID:      id,
+				TaskSyncKey: taskSyncKey,
+				CreatedAt:   now,
 			},
 		}
 		m.jobs[id] = e
 	}
+	e.job.TaskSyncKey = taskSyncKey
+	e.job.DeletedAt = nil
 	m.seq++
 	runID := m.seq
 	e.runID = runID
@@ -1658,16 +1939,18 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 	return cp, nil
 }
 
-// DismissSplitJob removes a split job from the active progress queue (cancelling first if still active).
+// DismissSplitJob soft-deletes a split job from the active progress queue (cancelling first if still active)
+// and writes a tombstone (DeletedAt/UpdatedAt) back to KV so split_jobs_union CRDT merge never resurrects it.
 func (s *Scheduler) DismissSplitJob(taskID string) bool {
 	id := strings.TrimSpace(taskID)
 	if id == "" || s.splitQueue == nil {
 		return false
 	}
 	m := s.splitQueue
+	now := time.Now().UTC()
 	m.mu.Lock()
 	e, ok := m.jobs[id]
-	if !ok {
+	if !ok || e.job.DeletedAt != nil {
 		m.mu.Unlock()
 		return false
 	}
@@ -1675,8 +1958,20 @@ func (s *Scheduler) DismissSplitJob(taskID string) bool {
 		m.mu.Unlock()
 		return false
 	}
+	m.seq++
+	e.runID = m.seq
 	cancel := e.cancel
-	delete(m.jobs, id)
+	e.cancel = nil
+	e.prevProposal = nil
+	e.prevItems = nil
+	e.prevStatus = ""
+	delAt := now
+	if e.job.Status != domain.SplitJobDone && e.job.Status != domain.SplitJobFailed && e.job.Status != domain.SplitJobCancelled {
+		e.job.Status = domain.SplitJobCancelled
+	}
+	e.job.DeletedAt = &delAt
+	e.job.UpdatedAt = now
+	e.job.FinishedAt = &now
 	m.emitChangedLocked(id)
 	m.mu.Unlock()
 	if cancel != nil {
@@ -1685,17 +1980,26 @@ func (s *Scheduler) DismissSplitJob(taskID string) bool {
 	return true
 }
 
-// ClearFinishedSplitJobs clears done, failed, and cancelled jobs from the split progress queue.
+// ClearFinishedSplitJobs soft-deletes done, failed, and cancelled jobs from the split progress queue.
 func (s *Scheduler) ClearFinishedSplitJobs() int {
 	if s == nil || s.splitQueue == nil {
 		return 0
 	}
 	m := s.splitQueue
+	now := time.Now().UTC()
 	m.mu.Lock()
 	removed := 0
-	for id, e := range m.jobs {
+	for _, e := range m.jobs {
+		if e.job.DeletedAt != nil {
+			continue
+		}
 		if e.job.Status == domain.SplitJobDone || e.job.Status == domain.SplitJobFailed || e.job.Status == domain.SplitJobCancelled {
-			delete(m.jobs, id)
+			delAt := now
+			e.job.DeletedAt = &delAt
+			e.job.UpdatedAt = now
+			e.prevProposal = nil
+			e.prevItems = nil
+			e.prevStatus = ""
 			removed++
 		}
 	}
@@ -1715,7 +2019,7 @@ func (s *Scheduler) markSplitJobSkipped(taskID string) {
 	now := time.Now().UTC()
 	m.mu.Lock()
 	e, ok := m.jobs[id]
-	if !ok || e.job.Status == domain.SplitJobApplying {
+	if !ok || e.job.DeletedAt != nil || e.job.Status == domain.SplitJobApplying {
 		m.mu.Unlock()
 		return
 	}
@@ -1748,7 +2052,7 @@ func (s *Scheduler) markSplitJobAppliedFromSync(taskID string, res domain.ApplyT
 	now := time.Now().UTC()
 	m.mu.Lock()
 	e, ok := m.jobs[id]
-	if !ok {
+	if !ok || e.job.DeletedAt != nil {
 		m.mu.Unlock()
 		return
 	}

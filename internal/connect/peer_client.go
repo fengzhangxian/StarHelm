@@ -373,7 +373,15 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 			lastErr = fmt.Errorf("peer route %s in backoff until %s", rt, until.Format(time.RFC3339))
 			continue
 		}
-		sess, hsErr := c.handshake(ctx, targetHostID, remoteHostPub, rt)
+		hsCtx := ctx
+		var hsCancel context.CancelFunc
+		if len(routes) > 1 && classifyPeerRoutePriority(rt) <= 2 {
+			hsCtx, hsCancel = context.WithTimeout(ctx, 3*time.Second)
+		}
+		sess, hsErr := c.handshake(hsCtx, targetHostID, remoteHostPub, rt)
+		if hsCancel != nil {
+			hsCancel()
+		}
 		if hsErr == nil {
 			c.mu.Lock()
 			c.sessions[targetHostID] = sess
@@ -559,9 +567,44 @@ func (c *PeerClient) FetchWorkspaceDelta(ctx context.Context, target PeerTarget,
 	return map[string]any{"ok": true}, nil
 }
 
+// ErrPeerTargetIsSelf indicates the target host is the local desktop itself (execute locally).
+var ErrPeerTargetIsSelf = errors.New("target peer is self")
+
+// PeerUnreachableError describes why a remote same-space desktop peer cannot currently be reached
+// over StarHelm Connect E2EE RPC, with a crisp user-facing Chinese message.
+type PeerUnreachableError struct {
+	HostID   string
+	HostName string
+	Reason   string // offline | connect_disabled | no_routes | no_identity | transport
+	Cause    error
+}
+
+func (e *PeerUnreachableError) Error() string {
+	name := strings.TrimSpace(e.HostName)
+	if name == "" {
+		name = strings.TrimSpace(e.HostID)
+	}
+	if name == "" {
+		name = "远端主机"
+	}
+	return fmt.Sprintf("执行机「%s」当前离线或未开启移动直连（StarHelm Connect），暂时无法远程查看实时输出或原地遥控；可点击「接管到本机」切换至当前电脑执行。", name)
+}
+
+func (e *PeerUnreachableError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
 // GetTaskScreen fetches live terminal output of a task running on a remote same-space desktop peer.
-func (c *PeerClient) GetTaskScreen(ctx context.Context, target PeerTarget, taskID string) (connectproto.MobileRPCResponse, error) {
-	resp, _, err := c.CallRPC(ctx, target, "mobile.getTaskScreen", map[string]any{"taskId": taskID}, "")
+// Optional syncKey enables cross-PC task ID resolution when local task IDs differ across hosts.
+func (c *PeerClient) GetTaskScreen(ctx context.Context, target PeerTarget, taskID string, syncKey ...string) (connectproto.MobileRPCResponse, error) {
+	payload := map[string]any{"taskId": strings.TrimSpace(taskID)}
+	if len(syncKey) > 0 && strings.TrimSpace(syncKey[0]) != "" {
+		payload["syncKey"] = strings.TrimSpace(syncKey[0])
+	}
+	resp, _, err := c.CallRPC(ctx, target, "mobile.getTaskScreen", payload, "")
 	return resp, err
 }
 
@@ -569,6 +612,222 @@ func (c *PeerClient) GetTaskScreen(ctx context.Context, target PeerTarget, taskI
 func (c *PeerClient) ReplyCheckpoint(ctx context.Context, target PeerTarget, payload any, clientRequestID string) (connectproto.MobileRPCResponse, error) {
 	resp, _, err := c.CallRPC(ctx, target, "mobile.replyCheckpoint", payload, clientRequestID)
 	return resp, err
+}
+
+// SelfHostID returns this desktop's canonical hostId from SyncCoordinator, Connect identity, or store.
+func (m *Manager) SelfHostID(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	if coord := m.getSyncCoordinator(); coord != nil {
+		if hid := strings.TrimSpace(coord.SelfHostID()); hid != "" {
+			return hid
+		}
+	}
+	if hid, _, _ := m.HostIdentity(); strings.TrimSpace(hid) != "" {
+		return strings.TrimSpace(hid)
+	}
+	if m.store != nil {
+		if ident, err := m.store.GetConnectHostIdentity(ctx); err == nil && ident != nil {
+			if pB, err1 := connectproto.DecodeB64(ident.PubKeyB64); err1 == nil && len(pB) == ed25519.PublicKeySize {
+				return connectproto.DeriveHostID(ed25519.PublicKey(pB))
+			}
+		}
+	}
+	return ""
+}
+
+// PeerHostName returns the best known human-readable display name for targetHostID.
+func (m *Manager) PeerHostName(ctx context.Context, targetHostID string) string {
+	hid := strings.TrimSpace(targetHostID)
+	if m == nil || hid == "" {
+		return hid
+	}
+	if coord := m.getSyncCoordinator(); coord != nil {
+		if st := coord.Status(ctx); st != nil {
+			for _, p := range st.Peers {
+				if strings.EqualFold(strings.TrimSpace(p.HostID), hid) && strings.TrimSpace(p.HostName) != "" {
+					return strings.TrimSpace(p.HostName)
+				}
+			}
+			for _, mem := range st.Members {
+				if strings.EqualFold(strings.TrimSpace(mem.HostID), hid) && strings.TrimSpace(mem.HostName) != "" {
+					return strings.TrimSpace(mem.HostName)
+				}
+			}
+		}
+	}
+	if m.store != nil {
+		if peers, err := m.store.ListPairedPeersByRole(ctx, PeerRoleDesktopPeer); err == nil {
+			for _, p := range peers {
+				if strings.EqualFold(strings.TrimSpace(p.HostID), hid) && strings.TrimSpace(p.Name) != "" {
+					return strings.TrimSpace(p.Name)
+				}
+			}
+		}
+	}
+	return hid
+}
+
+func (m *Manager) resolvePeerTarget(ctx context.Context, targetHostID string) (PeerTarget, string, error) {
+	hid := strings.TrimSpace(targetHostID)
+	selfHostID := m.SelfHostID(ctx)
+	if hid == "" || (selfHostID != "" && strings.EqualFold(hid, selfHostID)) {
+		return PeerTarget{}, "", ErrPeerTargetIsSelf
+	}
+
+	var (
+		hostName     string
+		pubKey       string
+		spaceID      string
+		prof         domain.SyncPeerProfile
+		hasProf      bool
+		relayURL     string
+		extraRoutes  []string
+	)
+
+	if coord := m.getSyncCoordinator(); coord != nil && coord.IsEnabled() {
+		if st := coord.Status(ctx); st != nil && st.Enabled {
+			spaceID = strings.TrimSpace(st.SpaceID)
+			for _, mem := range st.Members {
+				if strings.EqualFold(strings.TrimSpace(mem.HostID), hid) {
+					if strings.TrimSpace(mem.HostName) != "" {
+						hostName = strings.TrimSpace(mem.HostName)
+					}
+					if strings.TrimSpace(mem.PubKey) != "" {
+						pubKey = strings.TrimSpace(mem.PubKey)
+					}
+					break
+				}
+			}
+			for _, p := range st.Peers {
+				if strings.EqualFold(strings.TrimSpace(p.HostID), hid) {
+					prof = p
+					hasProf = true
+					if strings.TrimSpace(p.HostName) != "" {
+						hostName = strings.TrimSpace(p.HostName)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	if m.store != nil {
+		if peers, err := m.store.ListPairedPeersByRole(ctx, PeerRoleDesktopPeer); err == nil {
+			for _, p := range peers {
+				if !strings.EqualFold(strings.TrimSpace(p.HostID), hid) {
+					continue
+				}
+				if spaceID != "" && strings.TrimSpace(p.SpaceID) != "" && strings.TrimSpace(p.SpaceID) != spaceID {
+					continue
+				}
+				if pubKey == "" && strings.TrimSpace(p.DevicePubKey) != "" {
+					pubKey = strings.TrimSpace(p.DevicePubKey)
+				}
+				if hostName == "" && strings.TrimSpace(p.Name) != "" {
+					hostName = strings.TrimSpace(p.Name)
+				}
+				break
+			}
+		}
+		if cfg, err := m.store.LoadSettings(ctx); err == nil {
+			sc := cfg.EffectiveSyncConfig()
+			cc := cfg.EffectiveConnectConfig()
+			if strings.TrimSpace(sc.RelayURL) != "" {
+				relayURL = strings.TrimRight(strings.TrimSpace(sc.RelayURL), "/")
+			} else if strings.TrimSpace(cc.RelayURL) != "" {
+				relayURL = strings.TrimRight(strings.TrimSpace(cc.RelayURL), "/")
+			}
+		}
+	}
+	if relayURL == "" {
+		m.mu.RLock()
+		relayURL = strings.TrimRight(strings.TrimSpace(m.relayURL), "/")
+		m.mu.RUnlock()
+	}
+	if hostName == "" {
+		hostName = hid
+	}
+
+	if hasProf && prof.ConnectEnabled != nil && !*prof.ConnectEnabled {
+		return PeerTarget{}, hostName, &PeerUnreachableError{
+			HostID:   hid,
+			HostName: hostName,
+			Reason:   "connect_disabled",
+		}
+	}
+	if hasProf && !prof.Online {
+		return PeerTarget{}, hostName, &PeerUnreachableError{
+			HostID:   hid,
+			HostName: hostName,
+			Reason:   "offline",
+		}
+	}
+
+	routes := append([]string(nil), prof.ConnectRoutes...)
+	routes = append(routes, extraRoutes...)
+	connectAllowed := !hasProf || prof.ConnectEnabled == nil || *prof.ConnectEnabled
+	if connectAllowed && relayURL != "" {
+		routes = append(routes, relayURL+"/h/"+hid)
+	}
+	routes = sortPeerRoutes(routes)
+
+	if pubKey == "" {
+		return PeerTarget{}, hostName, &PeerUnreachableError{
+			HostID:   hid,
+			HostName: hostName,
+			Reason:   "no_identity",
+		}
+	}
+	if len(routes) == 0 {
+		return PeerTarget{}, hostName, &PeerUnreachableError{
+			HostID:   hid,
+			HostName: hostName,
+			Reason:   "no_routes",
+		}
+	}
+
+	return PeerTarget{
+		HostID:     hid,
+		HostPubKey: pubKey,
+		Routes:     routes,
+	}, hostName, nil
+}
+
+// CallPeerAction invokes an encrypted StarHelm Connect RPC on another desktop host in the same Sync Space.
+// Returns ErrPeerTargetIsSelf when targetHostID is empty or refers to this host, or *PeerUnreachableError
+// with a friendly Chinese explanation when the target host is offline or has Connect disabled.
+func (m *Manager) CallPeerAction(ctx context.Context, targetHostID, action string, payload any, clientRequestID string) (connectproto.MobileRPCResponse, error) {
+	if m == nil {
+		return connectproto.MobileRPCResponse{}, &PeerUnreachableError{
+			HostID:   strings.TrimSpace(targetHostID),
+			HostName: strings.TrimSpace(targetHostID),
+			Reason:   "no_identity",
+		}
+	}
+	target, hostName, err := m.resolvePeerTarget(ctx, targetHostID)
+	if err != nil {
+		return connectproto.MobileRPCResponse{}, err
+	}
+	client := m.getOrCreatePeerClient(ctx)
+	if client == nil {
+		return connectproto.MobileRPCResponse{}, &PeerUnreachableError{
+			HostID:   target.HostID,
+			HostName: hostName,
+			Reason:   "no_identity",
+		}
+	}
+	resp, _, callErr := client.CallRPC(ctx, target, action, payload, clientRequestID)
+	if callErr != nil {
+		return connectproto.MobileRPCResponse{}, &PeerUnreachableError{
+			HostID:   target.HostID,
+			HostName: hostName,
+			Reason:   "transport",
+			Cause:    callErr,
+		}
+	}
+	return resp, nil
 }
 
 func (m *Manager) getOrCreatePeerClient(ctx context.Context) *PeerClient {
@@ -591,7 +850,7 @@ func (m *Manager) getOrCreatePeerClient(ctx context.Context) *PeerClient {
 	if len(pub) != ed25519.PublicKeySize || len(priv) != ed25519.PrivateKeySize {
 		return nil
 	}
-	pc := NewPeerClient(pub, priv, &http.Client{Timeout: 5 * time.Second})
+	pc := NewPeerClient(pub, priv, &http.Client{Timeout: 35 * time.Second})
 	if m.nowFn != nil {
 		pc.nowFn = m.nowFn
 	}
@@ -599,29 +858,22 @@ func (m *Manager) getOrCreatePeerClient(ctx context.Context) *PeerClient {
 	return pc
 }
 
-// PushHotOpsToPeers pushes freshly written SyncOps best-effort to known online same-space desktop peers
-// over Connect E2EE channels (preferring LAN > Tailscale > Relay) for sub-second hot sync.
-func (m *Manager) PushHotOpsToPeers(ctx context.Context, ops []domain.SyncOp) {
-	if len(ops) == 0 || m.store == nil {
-		return
+// listOnlineDesktopPeerTargets returns all reachable online same-space desktop peers
+// with Connect allowed. Works even when local Connect is disabled, as long as Sync Space is active.
+func (m *Manager) listOnlineDesktopPeerTargets(ctx context.Context) []PeerTarget {
+	if m == nil || m.store == nil {
+		return nil
 	}
 	coord := m.getSyncCoordinator()
 	if coord == nil || !coord.IsEnabled() {
-		return
+		return nil
 	}
 	st := coord.Status(ctx)
 	if st == nil || !st.Enabled || strings.TrimSpace(st.SpaceID) == "" {
-		return
+		return nil
 	}
-	client := m.getOrCreatePeerClient(ctx)
-	if client == nil {
-		return
-	}
-
-	selfHostID := strings.TrimSpace(coord.SelfHostID())
-	if selfHostID == "" {
-		selfHostID, _, _ = m.HostIdentity()
-	}
+	spaceID := strings.TrimSpace(st.SpaceID)
+	selfHostID := m.SelfHostID(ctx)
 
 	relayURL := ""
 	if cfg, err := m.store.LoadSettings(ctx); err == nil {
@@ -633,6 +885,11 @@ func (m *Manager) PushHotOpsToPeers(ctx context.Context, ops []domain.SyncOp) {
 			relayURL = strings.TrimRight(strings.TrimSpace(cc.RelayURL), "/")
 		}
 	}
+	if relayURL == "" {
+		m.mu.RLock()
+		relayURL = strings.TrimRight(strings.TrimSpace(m.relayURL), "/")
+		m.mu.RUnlock()
+	}
 
 	profileByHost := make(map[string]domain.SyncPeerProfile, len(st.Peers))
 	for _, p := range st.Peers {
@@ -640,40 +897,87 @@ func (m *Manager) PushHotOpsToPeers(ctx context.Context, ops []domain.SyncOp) {
 			profileByHost[strings.ToLower(hid)] = p
 		}
 	}
-
-	peers, err := m.store.ListPairedPeersByRole(ctx, PeerRoleDesktopPeer)
-	if err != nil || len(peers) == 0 {
-		return
+	pubByHost := make(map[string]string, len(st.Members))
+	for _, mem := range st.Members {
+		if mem.Role != "" && !strings.EqualFold(strings.TrimSpace(mem.Role), domain.SyncRoleDesktopAdmin) {
+			continue
+		}
+		if hid := strings.TrimSpace(mem.HostID); hid != "" && strings.TrimSpace(mem.PubKey) != "" {
+			pubByHost[strings.ToLower(hid)] = strings.TrimSpace(mem.PubKey)
+		}
 	}
 
-	targets := make([]PeerTarget, 0, len(peers))
-	for _, peer := range peers {
-		if strings.TrimSpace(peer.SpaceID) != strings.TrimSpace(st.SpaceID) {
+	if peers, err := m.store.ListPairedPeersByRole(ctx, PeerRoleDesktopPeer); err == nil {
+		for _, peer := range peers {
+			if strings.TrimSpace(peer.SpaceID) != "" && strings.TrimSpace(peer.SpaceID) != spaceID {
+				continue
+			}
+			hid := strings.TrimSpace(peer.HostID)
+			if hid != "" && strings.TrimSpace(peer.DevicePubKey) != "" {
+				if _, exists := pubByHost[strings.ToLower(hid)]; !exists {
+					pubByHost[strings.ToLower(hid)] = strings.TrimSpace(peer.DevicePubKey)
+				}
+			}
+		}
+	}
+
+	targets := make([]PeerTarget, 0, len(pubByHost))
+	for lowerHid, pubKey := range pubByHost {
+		if pubKey == "" {
 			continue
 		}
-		hid := strings.TrimSpace(peer.HostID)
-		if hid == "" || (selfHostID != "" && strings.EqualFold(hid, selfHostID)) {
+		if selfHostID != "" && strings.EqualFold(lowerHid, selfHostID) {
 			continue
 		}
-		prof, hasProf := profileByHost[strings.ToLower(hid)]
+		prof, hasProf := profileByHost[lowerHid]
+		hid := lowerHid
+		if hasProf && strings.TrimSpace(prof.HostID) != "" {
+			hid = strings.TrimSpace(prof.HostID)
+		} else {
+			for _, mem := range st.Members {
+				if strings.EqualFold(strings.TrimSpace(mem.HostID), lowerHid) {
+					hid = strings.TrimSpace(mem.HostID)
+					break
+				}
+			}
+		}
+		connectAllowed := !hasProf || prof.ConnectEnabled == nil || *prof.ConnectEnabled
+		if !connectAllowed {
+			continue
+		}
 		if hasProf && !prof.Online && len(prof.ConnectRoutes) == 0 {
 			continue
 		}
 		routes := append([]string(nil), prof.ConnectRoutes...)
-		connectAllowed := !hasProf || prof.ConnectEnabled == nil || *prof.ConnectEnabled
-		if len(routes) == 0 && hasProf && prof.Online && connectAllowed && relayURL != "" {
+		if relayURL != "" && (!hasProf || prof.Online) {
 			routes = append(routes, relayURL+"/h/"+hid)
 		}
+		routes = sortPeerRoutes(routes)
 		if len(routes) == 0 {
 			continue
 		}
 		targets = append(targets, PeerTarget{
 			HostID:     hid,
-			HostPubKey: strings.TrimSpace(peer.DevicePubKey),
+			HostPubKey: pubKey,
 			Routes:     routes,
 		})
 	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].HostID < targets[j].HostID })
+	return targets
+}
+
+// PushHotOpsToPeers pushes freshly written SyncOps best-effort to known online same-space desktop peers
+// over Connect E2EE channels (preferring LAN > Tailscale > Relay) for sub-second hot sync.
+func (m *Manager) PushHotOpsToPeers(ctx context.Context, ops []domain.SyncOp) {
+	if len(ops) == 0 || m.store == nil {
+		return
+	}
+	targets := m.listOnlineDesktopPeerTargets(ctx)
 	if len(targets) == 0 {
+		return
+	}
+	client := m.getOrCreatePeerClient(ctx)
+	if client == nil {
 		return
 	}
 

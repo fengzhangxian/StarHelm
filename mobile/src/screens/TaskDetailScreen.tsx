@@ -71,6 +71,8 @@ interface TaskDetailScreenProps {
   screenText: string;
   loadingScreen: boolean;
   lastScreenUpdatedAt?: number;
+  remoteScreenOffline?: boolean;
+  remoteScreenError?: string;
   busy: boolean;
   handoffAvailable?: boolean;
   onHandoffTask?: () => Promise<MobileHandoffTaskResult | null | void>;
@@ -142,6 +144,8 @@ export function TaskDetailScreen({
   screenText,
   loadingScreen,
   lastScreenUpdatedAt,
+  remoteScreenOffline = false,
+  remoteScreenError,
   busy,
   handoffAvailable = false,
   onHandoffTask,
@@ -1198,6 +1202,27 @@ export function TaskDetailScreen({
                     ) : null}
                   </View>
 
+                  {remoteScreenOffline ? (
+                    <View
+                      style={[
+                        styles.handoffToast,
+                        { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+                      ]}
+                    >
+                      <Ionicons name="cloud-offline-outline" size={16} color={theme.warn} />
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={{ color: theme.warn, fontSize: 12.5, fontWeight: '700' }}>
+                          归属电脑离线，展示最近同步快照
+                        </Text>
+                        {remoteScreenError ? (
+                          <Text style={{ color: theme.text2, fontSize: 11.5 }} numberOfLines={2}>
+                            {remoteScreenError}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+                  ) : null}
+
                   {handoffBanner ? (
                     <View
                       style={[
@@ -2056,6 +2081,8 @@ export function TaskDetailScreen({
                   isRunning={isRunning}
                   lastScreenUpdatedAt={lastScreenUpdatedAt}
                   taskId={task.id}
+                  remoteScreenOffline={remoteScreenOffline}
+                  remoteScreenError={remoteScreenError}
                   onRequestTerminal={onLoadScreen}
                 />
               </View>

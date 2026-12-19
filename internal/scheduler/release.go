@@ -645,6 +645,22 @@ func relExtractConfigKeys(items []string) []string {
 
 // buildAutoReleaseManifest extracts structured release metadata from a task's Git workspaces, files, DevOps, and summary.
 // If existing != nil, user-edited manual fields are strictly preserved!
+func (s *Scheduler) populateReleaseReposCanonicalIDs(ctx context.Context, repos []domain.ReleaseRepoEntry) []domain.ReleaseRepoEntry {
+	if len(repos) == 0 || s == nil {
+		return repos
+	}
+	out := make([]domain.ReleaseRepoEntry, len(repos))
+	copy(out, repos)
+	for i := range out {
+		if strings.TrimSpace(out[i].RepoCanonicalID) == "" && strings.TrimSpace(out[i].Dir) != "" {
+			if cid := s.detectRepoCanonicalID(ctx, out[i].Dir); cid != "" {
+				out[i].RepoCanonicalID = cid
+			}
+		}
+	}
+	return out
+}
+
 func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task, existing *domain.ReleaseRecord) domain.ReleaseRecord {
 	now := time.Now().UTC()
 	var rec domain.ReleaseRecord
@@ -917,6 +933,9 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 					if old.Dir == "" && fresh.Dir != "" {
 						old.Dir = fresh.Dir
 					}
+					if old.RepoCanonicalID == "" && fresh.RepoCanonicalID != "" {
+						old.RepoCanonicalID = fresh.RepoCanonicalID
+					}
 				}
 				merged = append(merged, old)
 			}
@@ -925,6 +944,7 @@ func (s *Scheduler) buildAutoReleaseManifest(ctx context.Context, t domain.Task,
 			rec.Repos = repos
 		}
 	}
+	rec.Repos = s.populateReleaseReposCanonicalIDs(ctx, rec.Repos)
 	if len(normFiles) > 0 && (!rec.UserEdited || len(rec.Files) == 0) {
 		rec.Files = relDedupeStrings(append(rec.Files, normFiles...), 120)
 	}
@@ -1054,6 +1074,7 @@ func mergeAIExtractedManifest(t domain.Task, base domain.ReleaseRecord, raw, eng
 			}
 			if old, ok := baseRepoByKey[k]; ok {
 				entry.Dir = old.Dir
+				entry.RepoCanonicalID = old.RepoCanonicalID
 				entry.Files = old.Files
 				entry.CurrentBranch = old.CurrentBranch
 				entry.CurrentHead = old.CurrentHead
@@ -1179,6 +1200,7 @@ func (s *Scheduler) extractReleaseManifestWithAI(ctx context.Context, t domain.T
 		return base, nil
 	}
 	if merged, ok := mergeAIExtractedManifest(t, base, raw, engine); ok {
+		merged.Repos = s.populateReleaseReposCanonicalIDs(ctx, merged.Repos)
 		return merged, nil
 	}
 	if forceAI {
@@ -1300,6 +1322,16 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 		b := s.buildAutoReleaseManifest(ctx, *t, t.Release)
 		extracted = &b
 	}
+	preCanonicalByDir := map[string]string{}
+	if t.Release != nil {
+		for _, r := range t.Release.Repos {
+			if strings.TrimSpace(r.RepoCanonicalID) == "" && strings.TrimSpace(r.Dir) != "" {
+				if cid := s.detectRepoCanonicalID(ctx, r.Dir); cid != "" {
+					preCanonicalByDir[strings.ToLower(filepath.Clean(strings.TrimSpace(r.Dir)))] = cid
+				}
+			}
+		}
+	}
 
 	now := time.Now().UTC()
 	var saved domain.ReleaseRecord
@@ -1352,6 +1384,18 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 		shouldRefine := stage == domain.ReleaseStagePendingProd && !next.UserEdited && !next.ManualEntry && strings.TrimSpace(cur.Summary) != "" && s.canRunHelperAI(ctx)
 		if shouldRefine {
 			next.Refining = true
+		}
+		if len(next.Repos) > 0 && len(preCanonicalByDir) > 0 {
+			reposCopy := make([]domain.ReleaseRepoEntry, len(next.Repos))
+			copy(reposCopy, next.Repos)
+			for i := range reposCopy {
+				if strings.TrimSpace(reposCopy[i].RepoCanonicalID) == "" && strings.TrimSpace(reposCopy[i].Dir) != "" {
+					if cid := preCanonicalByDir[strings.ToLower(filepath.Clean(strings.TrimSpace(reposCopy[i].Dir)))]; cid != "" {
+						reposCopy[i].RepoCanonicalID = cid
+					}
+				}
+			}
+			next.Repos = reposCopy
 		}
 		next.UpdatedAt = now
 		copyRec := next
@@ -1528,6 +1572,7 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 			}
 			normRepos = append(normRepos, nr)
 		}
+		normRepos = s.populateReleaseReposCanonicalIDs(ctx, normRepos)
 		rec := domain.ReleaseRecord{
 			Stage:          stage,
 			Batch:          strings.TrimSpace(req.Batch),
@@ -1614,6 +1659,32 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 		autoExtracted = &b
 	}
 	fullFormSave := req.Repos != nil && req.Configs != nil && req.Migrations != nil
+	preCanonicalByDir := map[string]string{}
+	recordDirCanonical := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			return
+		}
+		key := strings.ToLower(filepath.Clean(d))
+		if _, exists := preCanonicalByDir[key]; exists {
+			return
+		}
+		if cid := s.detectRepoCanonicalID(ctx, d); cid != "" {
+			preCanonicalByDir[key] = cid
+		}
+	}
+	for _, r := range req.Repos {
+		if strings.TrimSpace(r.RepoCanonicalID) == "" {
+			recordDirCanonical(r.Dir)
+		}
+	}
+	if t.Release != nil {
+		for _, r := range t.Release.Repos {
+			if strings.TrimSpace(r.RepoCanonicalID) == "" {
+				recordDirCanonical(r.Dir)
+			}
+		}
+	}
 
 	updated, err := s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
 		if relIsDeployOrVerifyTask(cur.Release) {
@@ -1702,6 +1773,11 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 						if strings.TrimSpace(nr.Dir) == "" {
 							nr.Dir = oldR.Dir
 						}
+						if strings.TrimSpace(nr.RepoCanonicalID) == "" && strings.TrimSpace(oldR.RepoCanonicalID) != "" {
+							if strings.TrimSpace(nr.Dir) == "" || strings.EqualFold(filepath.Clean(strings.TrimSpace(nr.Dir)), filepath.Clean(strings.TrimSpace(oldR.Dir))) {
+								nr.RepoCanonicalID = oldR.RepoCanonicalID
+							}
+						}
 						if strings.TrimSpace(nr.MRID) == "" {
 							oldURL := strings.TrimSpace(oldR.MRURL)
 							newURL := strings.TrimSpace(nr.MRURL)
@@ -1735,6 +1811,11 @@ func (s *Scheduler) SaveReleaseManifest(ctx context.Context, req domain.SaveRele
 									}
 								}
 							}
+						}
+					}
+					if strings.TrimSpace(nr.RepoCanonicalID) == "" && strings.TrimSpace(nr.Dir) != "" {
+						if cid := preCanonicalByDir[strings.ToLower(filepath.Clean(strings.TrimSpace(nr.Dir)))]; cid != "" {
+							nr.RepoCanonicalID = cid
 						}
 					}
 					mergedRepos = append(mergedRepos, nr)
@@ -1998,7 +2079,7 @@ func (s *Scheduler) MarkTasksReleased(ctx context.Context, req domain.MarkReleas
 
 const releaseVersionArchivesKVKey = "release_version_archives"
 
-func (s *Scheduler) loadReleaseVersionArchives(ctx context.Context) []domain.ReleaseVersionArchive {
+func (s *Scheduler) loadAllReleaseVersionArchives(ctx context.Context) []domain.ReleaseVersionArchive {
 	if s.store == nil {
 		return nil
 	}
@@ -2014,6 +2095,21 @@ func (s *Scheduler) loadReleaseVersionArchives(ctx context.Context) []domain.Rel
 		return list[i].ReleasedAt.After(list[j].ReleasedAt)
 	})
 	return list
+}
+
+func (s *Scheduler) loadReleaseVersionArchives(ctx context.Context) []domain.ReleaseVersionArchive {
+	all := s.loadAllReleaseVersionArchives(ctx)
+	if len(all) == 0 {
+		return nil
+	}
+	active := make([]domain.ReleaseVersionArchive, 0, len(all))
+	for _, a := range all {
+		if a.DeletedAt != nil {
+			continue
+		}
+		active = append(active, a)
+	}
+	return active
 }
 
 func (s *Scheduler) saveReleaseVersionArchives(ctx context.Context, list []domain.ReleaseVersionArchive) error {
@@ -2039,7 +2135,7 @@ func (s *Scheduler) upsertReleaseVersionArchive(ctx context.Context, version, co
 		return errors.New("版本号不能为空")
 	}
 	conc := strings.TrimSpace(conclusion)
-	list := s.loadReleaseVersionArchives(ctx)
+	list := s.loadAllReleaseVersionArchives(ctx)
 	idx := -1
 	for i := range list {
 		if strings.EqualFold(strings.TrimSpace(list[i].Version), ver) {
@@ -2050,7 +2146,9 @@ func (s *Scheduler) upsertReleaseVersionArchive(ctx context.Context, version, co
 	if idx >= 0 {
 		cur := list[idx]
 		cur.Version = ver
-		if replaceConclusion {
+		wasDeleted := cur.DeletedAt != nil
+		cur.DeletedAt = nil
+		if replaceConclusion || wasDeleted {
 			cur.Conclusion = conc
 		} else if conc != "" {
 			if strings.TrimSpace(cur.Conclusion) == "" {
@@ -2060,9 +2158,15 @@ func (s *Scheduler) upsertReleaseVersionArchive(ctx context.Context, version, co
 				cur.Conclusion = strings.TrimSpace(cur.Conclusion) + fmt.Sprintf("\n\n---\n**[%s 追加发布]**\n%s", stamp, conc)
 			}
 		}
-		cur.Repos = relDedupeStrings(append(cur.Repos, repos...), 40)
-		cur.TaskIDs = relDedupeStrings(append(cur.TaskIDs, taskIDs...), 200)
-		cur.TaskTitles = relDedupeStrings(append(cur.TaskTitles, taskTitles...), 200)
+		if wasDeleted {
+			cur.Repos = relDedupeStrings(repos, 40)
+			cur.TaskIDs = relDedupeStrings(taskIDs, 200)
+			cur.TaskTitles = relDedupeStrings(taskTitles, 200)
+		} else {
+			cur.Repos = relDedupeStrings(append(cur.Repos, repos...), 40)
+			cur.TaskIDs = relDedupeStrings(append(cur.TaskIDs, taskIDs...), 200)
+			cur.TaskTitles = relDedupeStrings(append(cur.TaskTitles, taskTitles...), 200)
+		}
 		cur.TaskCount = max(len(cur.TaskIDs), len(cur.TaskTitles))
 		cur.ReleasedAt = now
 		cur.UpdatedAt = now
@@ -2161,26 +2265,28 @@ func (s *Scheduler) SaveReleaseVersionArchive(ctx context.Context, req domain.Sa
 	return domain.ReleaseVersionArchive{Version: ver, Conclusion: conc, UpdatedAt: now, ReleasedAt: now}, nil
 }
 
-// DeleteReleaseVersionArchive deletes an archived version conclusion record by version name.
+// DeleteReleaseVersionArchive soft-deletes an archived version conclusion record by version name
+// so tombstones propagate cleanly across multi-host Sync Spaces without resurrecting removed archives.
 func (s *Scheduler) DeleteReleaseVersionArchive(ctx context.Context, version string) error {
 	ver := strings.TrimSpace(version)
 	if ver == "" {
 		return errors.New("版本号不能为空")
 	}
-	list := s.loadReleaseVersionArchives(ctx)
-	next := make([]domain.ReleaseVersionArchive, 0, len(list))
+	list := s.loadAllReleaseVersionArchives(ctx)
+	now := time.Now().UTC()
 	removed := false
-	for _, a := range list {
-		if strings.EqualFold(strings.TrimSpace(a.Version), ver) {
+	for i := range list {
+		if strings.EqualFold(strings.TrimSpace(list[i].Version), ver) && list[i].DeletedAt == nil {
+			tCopy := now
+			list[i].DeletedAt = &tCopy
+			list[i].UpdatedAt = now
 			removed = true
-			continue
 		}
-		next = append(next, a)
 	}
 	if !removed {
 		return nil
 	}
-	if err := s.saveReleaseVersionArchives(ctx, next); err != nil {
+	if err := s.saveReleaseVersionArchives(ctx, list); err != nil {
 		return err
 	}
 	s.emit("state:changed", nil)
@@ -2201,7 +2307,9 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 		return domain.ReleaseCenterView{}, err
 	}
 	s.backfillActiveDeployTasks(ctx, tasks)
-	view, staleUnblockIDs := buildReleaseCenterView(ctx, tasks, refreshGit)
+	canonicalToLocal := s.loadCanonicalRepoMap(ctx)
+	cfg, _ := s.store.LoadSettings(ctx)
+	view, staleUnblockIDs := buildReleaseCenterViewWithRepos(ctx, tasks, refreshGit, canonicalToLocal, cfg.Repos)
 	if len(staleUnblockIDs) > 0 {
 		nowHeal := time.Now().UTC()
 		for _, healID := range staleUnblockIDs {
@@ -2236,6 +2344,10 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 }
 
 func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit bool) (domain.ReleaseCenterView, []string) {
+	return buildReleaseCenterViewWithRepos(ctx, tasks, refreshGit, nil, nil)
+}
+
+func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, refreshGit bool, canonicalToLocal map[string]string, cfgRepos []domain.RepoEntry) (domain.ReleaseCenterView, []string) {
 	view := domain.ReleaseCenterView{
 		Pending:   make([]domain.ReleaseItemView, 0, 16),
 		Released:  make([]domain.ReleaseItemView, 0, 24),
@@ -2260,27 +2372,7 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 	}
 
 	resolveRepoDir := func(repo domain.ReleaseRepoEntry, taskRepoPath string) (string, bool) {
-		dir := strings.TrimSpace(repo.Dir)
-		if dir != "" {
-			if st, err := os.Stat(dir); err == nil && st.IsDir() {
-				return filepath.Clean(dir), true
-			}
-		}
-		if rp := strings.TrimSpace(taskRepoPath); rp != "" {
-			if strings.TrimSpace(repo.Name) != "" {
-				cand := filepath.Join(rp, repo.Name)
-				if st, err := os.Stat(cand); err == nil && st.IsDir() {
-					return filepath.Clean(cand), true
-				}
-			}
-			if st, err := os.Stat(rp); err == nil && st.IsDir() {
-				return filepath.Clean(rp), true
-			}
-		}
-		if dir != "" {
-			return filepath.Clean(dir), false
-		}
-		return "", false
+		return resolveReleaseRepoDir(repo, taskRepoPath, canonicalToLocal, cfgRepos)
 	}
 
 	repoLiveCache := map[string]gitRepoLive{}
@@ -2424,12 +2516,19 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 		}
 
 		staleTotal := 0
-		if refreshGit && rec.Stage == domain.ReleaseStagePendingProd {
+		if rec.Stage == domain.ReleaseStagePendingProd && len(rec.Repos) > 0 {
 			reposCopy := make([]domain.ReleaseRepoEntry, len(rec.Repos))
 			copy(reposCopy, rec.Repos)
 			for i := range reposCopy {
-				dir, _ := resolveRepoDir(reposCopy[i], t.RepoPath)
-				if dir == "" {
+				dir, exists := resolveRepoDir(reposCopy[i], t.RepoPath)
+				if exists && dir != "" {
+					if orig := strings.TrimSpace(reposCopy[i].Dir); orig == "" {
+						reposCopy[i].Dir = dir
+					} else if st, err := os.Stat(orig); err != nil || !st.IsDir() {
+						reposCopy[i].Dir = dir
+					}
+				}
+				if !refreshGit || dir == "" {
 					continue
 				}
 				dk := strings.ToLower(dir)
@@ -3475,6 +3574,53 @@ func (s *Scheduler) extractVerifyConclusion(ctx context.Context, vt domain.Task,
 	return ""
 }
 
+// resolveReleaseRepoDir maps a ReleaseRepoEntry to an existing local directory on this host,
+// consulting repo.Dir first, then local_repo_mappings via RepoCanonicalID, then taskRepoPath,
+// and finally cfgRepos by repository name so cross-host release checks work seamlessly.
+func resolveReleaseRepoDir(repo domain.ReleaseRepoEntry, taskRepoPath string, canonicalToLocal map[string]string, cfgRepos []domain.RepoEntry) (string, bool) {
+	dir := strings.TrimSpace(repo.Dir)
+	if dir != "" {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return filepath.Clean(dir), true
+		}
+	}
+	if cid := strings.ToLower(strings.TrimSpace(repo.RepoCanonicalID)); cid != "" && len(canonicalToLocal) > 0 {
+		if mapped := strings.TrimSpace(canonicalToLocal[cid]); mapped != "" {
+			if st, err := os.Stat(mapped); err == nil && st.IsDir() {
+				return filepath.Clean(mapped), true
+			}
+		}
+	}
+	if rp := strings.TrimSpace(taskRepoPath); rp != "" {
+		if strings.TrimSpace(repo.Name) != "" {
+			cand := filepath.Join(rp, repo.Name)
+			if st, err := os.Stat(cand); err == nil && st.IsDir() {
+				return filepath.Clean(cand), true
+			}
+		}
+		if st, err := os.Stat(rp); err == nil && st.IsDir() {
+			return filepath.Clean(rp), true
+		}
+	}
+	if name := strings.TrimSpace(repo.Name); name != "" && len(cfgRepos) > 0 {
+		for _, cr := range cfgRepos {
+			cp := strings.TrimSpace(cr.Path)
+			if cp == "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(cr.Name), name) || strings.EqualFold(filepath.Base(filepath.Clean(cp)), name) {
+				if st, err := os.Stat(cp); err == nil && st.IsDir() {
+					return filepath.Clean(cp), true
+				}
+			}
+		}
+	}
+	if dir != "" {
+		return filepath.Clean(dir), false
+	}
+	return "", false
+}
+
 func (s *Scheduler) syncSourceItemsFromVerify(ctx context.Context, verifyTaskID string, targetIDs []string, refreshGit, markVerified bool) (int, int) {
 	if s == nil || s.store == nil || len(targetIDs) == 0 {
 		return 0, 0
@@ -3489,22 +3635,11 @@ func (s *Scheduler) syncSourceItemsFromVerify(ctx context.Context, verifyTaskID 
 		ok     bool
 	}
 	liveCache := map[string]liveGitInfo{}
+	canonicalToLocal := s.loadCanonicalRepoMap(ctx)
+	cfg, _ := s.store.LoadSettings(ctx)
 	resolveDir := func(repo domain.ReleaseRepoEntry, taskRepoPath string) string {
-		if d := strings.TrimSpace(repo.Dir); d != "" {
-			if st, err := os.Stat(d); err == nil && st.IsDir() {
-				return filepath.Clean(d)
-			}
-		}
-		if rp := strings.TrimSpace(taskRepoPath); rp != "" {
-			if rn := strings.TrimSpace(repo.Name); rn != "" {
-				cand := filepath.Join(rp, rn)
-				if st, err := os.Stat(cand); err == nil && st.IsDir() {
-					return filepath.Clean(cand)
-				}
-			}
-			if st, err := os.Stat(rp); err == nil && st.IsDir() {
-				return filepath.Clean(rp)
-			}
+		if dir, exists := resolveReleaseRepoDir(repo, taskRepoPath, canonicalToLocal, cfg.Repos); exists {
+			return dir
 		}
 		return ""
 	}

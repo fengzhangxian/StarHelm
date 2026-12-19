@@ -64,7 +64,7 @@ func isSafeGitRefToken(ref string) bool {
 	return true
 }
 
-func resolveCollabRepoDir(r domain.ReleaseRepoEntry, taskRepoPath string, cfgRepos []domain.RepoEntry) (string, string) {
+func resolveCollabRepoDir(r domain.ReleaseRepoEntry, taskRepoPath string, cfgRepos []domain.RepoEntry, canonicalMaps ...map[string]string) (string, string) {
 	hasGit := func(p string) bool {
 		if p == "" {
 			return false
@@ -78,6 +78,17 @@ func resolveCollabRepoDir(r domain.ReleaseRepoEntry, taskRepoPath string, cfgRep
 		dir = filepath.Clean(dir)
 		if !hasGit(dir) {
 			dir = ""
+		}
+	}
+	// Prefer local_repo_mappings when synced entry.Dir does not exist locally and RepoCanonicalID is present.
+	if dir == "" && len(canonicalMaps) > 0 && len(canonicalMaps[0]) > 0 {
+		if cid := strings.ToLower(strings.TrimSpace(r.RepoCanonicalID)); cid != "" {
+			if mapped := strings.TrimSpace(canonicalMaps[0][cid]); mapped != "" {
+				mapped = filepath.Clean(mapped)
+				if hasGit(mapped) {
+					dir = mapped
+				}
+			}
 		}
 	}
 	if dir == "" && strings.TrimSpace(taskRepoPath) != "" {
@@ -150,6 +161,7 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 		return out, err
 	}
 	cfg, _ := s.store.LoadSettings(scanCtx)
+	canonicalToLocal := s.loadCanonicalRepoMap(scanCtx)
 
 	// Build fast dedupe index of everything already tracked in pending_prod or released_prod
 	knownSHAs := map[string]bool{}
@@ -241,7 +253,7 @@ func (s *Scheduler) scanReleaseCollabInternal(ctx context.Context, includeAllRep
 			if u := strings.ToLower(strings.TrimSpace(r.MRURL)); u != "" {
 				knownMRURLs[u] = true
 			}
-			dir, name := resolveCollabRepoDir(r, t.RepoPath, cfg.Repos)
+			dir, name := resolveCollabRepoDir(r, t.RepoPath, cfg.Repos, canonicalToLocal)
 			if dir == "" {
 				continue
 			}
@@ -1023,15 +1035,17 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 		if strings.EqualFold(branchVal, "HEAD") {
 			branchVal = ""
 		}
+		repoDir := strings.TrimSpace(cand.RepoDir)
 		repos = append(repos, domain.ReleaseRepoEntry{
-			Name:    strings.TrimSpace(cand.RepoName),
-			Dir:     strings.TrimSpace(cand.RepoDir),
-			Branch:  branchVal,
-			Commit:  firstSHA,
-			Commits: commits,
-			MRID:    strings.TrimPrefix(strings.TrimSpace(cand.MRID), "#"),
-			MRURL:   strings.TrimSpace(cand.MRURL),
-			Files:   relDedupeStrings(cand.Files, 30),
+			Name:            strings.TrimSpace(cand.RepoName),
+			Dir:             repoDir,
+			RepoCanonicalID: s.detectRepoCanonicalID(ctx, repoDir),
+			Branch:          branchVal,
+			Commit:          firstSHA,
+			Commits:         commits,
+			MRID:            strings.TrimPrefix(strings.TrimSpace(cand.MRID), "#"),
+			MRURL:           strings.TrimSpace(cand.MRURL),
+			Files:           relDedupeStrings(cand.Files, 30),
 		})
 	}
 	contributor := strings.TrimSpace(cand.Contributor)
@@ -1234,12 +1248,19 @@ func (s *Scheduler) ParseReleaseCollabText(ctx context.Context, req domain.Parse
 		if len(sha) > 8 {
 			sha = sha[:8]
 		}
+		repoDir := strings.TrimSpace(r.Dir)
+		repoCID := strings.TrimSpace(r.RepoCanonicalID)
+		if repoCID == "" && repoDir != "" {
+			repoCID = s.detectRepoCanonicalID(ctx, repoDir)
+		}
 		cleanRepos = append(cleanRepos, domain.ReleaseRepoEntry{
-			Name:   rn,
-			Branch: br,
-			Commit: sha,
-			MRID:   strings.TrimPrefix(strings.TrimSpace(r.MRID), "#"),
-			MRURL:  strings.TrimSpace(r.MRURL),
+			Name:            rn,
+			Dir:             repoDir,
+			RepoCanonicalID: repoCID,
+			Branch:          br,
+			Commit:          sha,
+			MRID:            strings.TrimPrefix(strings.TrimSpace(r.MRID), "#"),
+			MRURL:           strings.TrimSpace(r.MRURL),
 		})
 	}
 	parsed.Repos = cleanRepos

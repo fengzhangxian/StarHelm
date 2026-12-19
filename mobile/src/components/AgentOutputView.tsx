@@ -264,6 +264,8 @@ export function AgentWorkbenchCard({
   isRunning = false,
   lastScreenUpdatedAt,
   taskId,
+  remoteScreenOffline = false,
+  remoteScreenError,
   onRequestTerminal,
 }: {
   theme: ThemePalette;
@@ -273,6 +275,8 @@ export function AgentWorkbenchCard({
   isRunning?: boolean;
   lastScreenUpdatedAt?: number;
   taskId?: string;
+  remoteScreenOffline?: boolean;
+  remoteScreenError?: string;
   onRequestTerminal: () => void;
 }) {
   const [tab, setTab] = useState<'clean' | 'all' | 'term'>('clean');
@@ -354,6 +358,27 @@ export function AgentWorkbenchCard({
         })}
       </View>
 
+      {remoteScreenOffline ? (
+        <View
+          style={[
+            styles.runningHintRow,
+            { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+          ]}
+        >
+          <Ionicons name="cloud-offline-outline" size={15} color={theme.warn} />
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '700' }}>
+              归属电脑离线，展示最近同步快照
+            </Text>
+            {remoteScreenError ? (
+              <Text style={{ color: theme.text2, fontSize: 11 }} numberOfLines={2}>
+                {remoteScreenError}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+
       {tab === 'term' ? (
         <AgentTerminalView
           theme={theme}
@@ -361,6 +386,7 @@ export function AgentWorkbenchCard({
           loading={loadingScreen}
           isRunning={isRunning}
           lastUpdatedAt={lastScreenUpdatedAt}
+          remoteScreenOffline={remoteScreenOffline}
           onRefresh={onRequestTerminal}
           taskId={taskId}
         />
@@ -733,6 +759,7 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   loading,
   isRunning = false,
   lastUpdatedAt,
+  remoteScreenOffline = false,
   onRefresh,
   taskId,
 }: {
@@ -741,6 +768,7 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   loading: boolean;
   isRunning?: boolean;
   lastUpdatedAt?: number;
+  remoteScreenOffline?: boolean;
   onRefresh?: () => void;
   taskId?: string;
 }) {
@@ -812,9 +840,26 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
     >
       <View style={[styles.termBar, { borderBottomColor: theme.border }]}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-          {isRunning && <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />}
-          <Text style={{ color: isRunning ? theme.ok : theme.text3, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
-            {isRunning ? `实时同步${clockStr ? ` · ${clockStr}` : ''}` : clockStr ? `更新于 ${clockStr}` : '终端记录'}
+          {remoteScreenOffline ? (
+            <Ionicons name="cloud-offline-outline" size={13} color={theme.warn} />
+          ) : isRunning ? (
+            <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />
+          ) : null}
+          <Text
+            style={{
+              color: remoteScreenOffline ? theme.warn : isRunning ? theme.ok : theme.text3,
+              fontSize: 11.5,
+              fontWeight: '600',
+            }}
+            numberOfLines={1}
+          >
+            {remoteScreenOffline
+              ? `最近同步快照${clockStr ? ` · ${clockStr}` : ''}`
+              : isRunning
+                ? `实时同步${clockStr ? ` · ${clockStr}` : ''}`
+                : clockStr
+                  ? `更新于 ${clockStr}`
+                  : '终端记录'}
           </Text>
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>

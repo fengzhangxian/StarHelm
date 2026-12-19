@@ -282,15 +282,20 @@ test('drainWidgetAndOfflineQueues drains all new widget action types and creates
   const shelveCall = calls.find(c => c.action === 'mobile.shelveTask')!;
   assert.equal(shelveCall.payload.reason, '小组件搁置');
 
-  // Verify dispatch station resolution (explicit + default + create-and-dispatch)
+  // Verify dispatch station resolution (explicit + default + create-and-dispatch with deterministic syncKey)
   const dispCalls = calls.filter(c => c.action === 'mobile.dispatchTask');
   assert.deepEqual(dispCalls[0].payload, { taskId: 't_6', stationId: 'st_custom' });
   assert.deepEqual(dispCalls[1].payload, { taskId: 't_7', stationId: 'st_default' });
-  assert.deepEqual(dispCalls[2].payload, { taskId: 'srv_created_99', stationId: 'st_picked' });
+  assert.deepEqual(dispCalls[2].payload, {
+    taskId: 'srv_created_99',
+    syncKey: 'local:mob_widget_create_1',
+    stationId: 'st_picked',
+  });
 
-  // Verify createTask included startAt and did NOT create the cancelled widget draft
+  // Verify createTask included startAt + deterministic syncKey and did NOT create the cancelled widget draft
   const createCalls = calls.filter(c => c.action === 'mobile.createTask');
   assert.equal(createCalls.length, 1);
   assert.equal(createCalls[0].payload.startAt, '2026-12-20');
   assert.equal(createCalls[0].payload.due, '2026-12-23 18:00');
+  assert.equal(createCalls[0].payload.syncKey, 'local:mob_widget_create_1');
 });

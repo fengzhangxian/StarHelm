@@ -1282,6 +1282,22 @@ func (s *Store) GetLatestActiveRun(ctx context.Context, syncKey string, maxHeart
 	return nil, nil
 }
 
+// AppendSyncOps appends ops to sync_ops and advances sync_field_clocks inside a transaction.
+func (s *Store) AppendSyncOps(ctx context.Context, ops []domain.SyncOp) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.AppendSyncOpsTx(ctx, tx, ops); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // AppendSyncOpsTx appends ops to sync_ops and advances sync_field_clocks inside tx.
 func (s *Store) AppendSyncOpsTx(ctx context.Context, tx *sql.Tx, ops []domain.SyncOp) error {
 	if len(ops) == 0 {
@@ -1757,7 +1773,14 @@ var sharedAppSettingsKeys = []string{
 	"splitGlobalRules",
 	"splitProjectRules",
 	"splitAmbiguityPolicy",
+	"splitMaxConcurrency",
+	"dndEnabled",
+	"dndStart",
+	"dndEnd",
 	"promptTemplates",
+	"dingTalkMode",
+	"dingTalkMcpEndpoint",
+	"dingTalkAgentStation",
 	"dingTalkActiveDays",
 	"dingTalkStartTime",
 	"dingTalkEndTime",
@@ -1791,7 +1814,10 @@ var sharedAppSettingsKeys = []string{
 	"didaStartDate",
 	"didaEndDate",
 	"didaStatuses",
+	"didaSyncIntervalSec",
 	"didaTwoWaySync",
+	"didaAuthMode",
+	"didaEndpoint",
 	"includedYunxiaoProjects",
 	"yunxiaoCategories",
 	"yunxiaoScope",
@@ -1802,8 +1828,11 @@ var sharedAppSettingsKeys = []string{
 	"yunxiaoStatusScope",
 	"yunxiaoSelectedStatuses",
 	"yunxiaoCustomStatus",
+	"yunxiaoPerPage",
 	"yunxiaoOrderBy",
+	"yunxiaoSyncIntervalSec",
 	"yunxiaoTwoWaySync",
+	"yunxiaoEndpoint",
 	"yunxiaoOrgId",
 	"codeReview",
 	"customAgents",
@@ -1816,6 +1845,7 @@ var sharedAppSettingsKeys = []string{
 	"cloudAiBaseUrl",
 	"cloudAiModel",
 	"cloudAiSystemPrompt",
+	"polishAgentStation",
 	"polishBaseUrl",
 	"polishModel",
 }
@@ -1840,6 +1870,39 @@ type syncedCredentialsBundle struct {
 	PolishAPIKey       string            `json:"polishApiKey,omitempty"`
 	CloudAIAPIKey      string            `json:"cloudAiApiKey,omitempty"`
 	CustomAgentKeys    map[string]string `json:"customAgentKeys,omitempty"`
+	ExplicitClear      []string          `json:"explicitClear,omitempty"`
+}
+
+func computeClearedCredentialFields(prev, cur syncedCredentialsBundle) []string {
+	var cleared []string
+	check := func(name, oldVal, newVal string) {
+		if oldVal != "" && newVal == "" {
+			cleared = append(cleared, name)
+		}
+	}
+	check("didaToken", prev.DidaToken, cur.DidaToken)
+	check("didaRefreshToken", prev.DidaRefreshToken, cur.DidaRefreshToken)
+	check("didaTokenExpiresAt", prev.DidaTokenExpiresAt, cur.DidaTokenExpiresAt)
+	check("didaMcpHeaders", prev.DidaMCPHeaders, cur.DidaMCPHeaders)
+	check("yunxiaoToken", prev.YunxiaoToken, cur.YunxiaoToken)
+	check("dingTalkToken", prev.DingTalkToken, cur.DingTalkToken)
+	check("dingTalkAppKey", prev.DingTalkAppKey, cur.DingTalkAppKey)
+	check("dingTalkAppSecret", prev.DingTalkAppSecret, cur.DingTalkAppSecret)
+	check("polishApiKey", prev.PolishAPIKey, cur.PolishAPIKey)
+	check("cloudAiApiKey", prev.CloudAIAPIKey, cur.CloudAIAPIKey)
+	if len(prev.CustomAgentKeys) > 0 {
+		var agentIDs []string
+		for id, oldVal := range prev.CustomAgentKeys {
+			if oldVal != "" && cur.CustomAgentKeys[id] == "" {
+				agentIDs = append(agentIDs, id)
+			}
+		}
+		sort.Strings(agentIDs)
+		for _, id := range agentIDs {
+			cleared = append(cleared, "customAgentKey:"+id)
+		}
+	}
+	return cleared
 }
 
 func extractSharedSettingsMap(cfg domain.AppSettings) map[string]string {
@@ -2039,6 +2102,153 @@ func translateSplitChildrenToLocalIDsTx(ctx context.Context, tx *sql.Tx, in []do
 	return out
 }
 
+func sanitizeScheduledDispatchToSyncKeysTx(ctx context.Context, tx *sql.Tx, in *domain.DispatchRequest, taskSyncByID map[string]string) *domain.DispatchRequest {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if strings.TrimSpace(out.RepoPath) != "__noncode__" {
+		out.RepoPath = ""
+	}
+	if len(in.TaskIDs) > 0 {
+		out.TaskIDs = append([]string(nil), in.TaskIDs...)
+	}
+	if len(in.AttachmentIDs) > 0 {
+		out.AttachmentIDs = append([]string(nil), in.AttachmentIDs...)
+	}
+	if strings.TrimSpace(out.DependsOnTaskID) != "" {
+		out.DependsOnTaskID = resolveSyncKeyByTaskIDCachedTx(ctx, tx, out.DependsOnTaskID, taskSyncByID)
+	}
+	if len(in.ReferenceTaskIDs) > 0 {
+		refs := make([]string, len(in.ReferenceTaskIDs))
+		for i, id := range in.ReferenceTaskIDs {
+			if strings.TrimSpace(id) != "" {
+				refs[i] = resolveSyncKeyByTaskIDCachedTx(ctx, tx, id, taskSyncByID)
+			}
+		}
+		out.ReferenceTaskIDs = refs
+	}
+	return &out
+}
+
+func translateScheduledDispatchToLocalIDsTx(ctx context.Context, tx *sql.Tx, in *domain.DispatchRequest) *domain.DispatchRequest {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if strings.TrimSpace(out.RepoPath) != "__noncode__" {
+		out.RepoPath = ""
+	}
+	if len(in.TaskIDs) > 0 {
+		out.TaskIDs = append([]string(nil), in.TaskIDs...)
+	}
+	if len(in.AttachmentIDs) > 0 {
+		out.AttachmentIDs = append([]string(nil), in.AttachmentIDs...)
+	}
+	if strings.TrimSpace(out.DependsOnTaskID) != "" {
+		out.DependsOnTaskID = resolveTaskIDBySyncKeyTx(ctx, tx, out.DependsOnTaskID)
+	}
+	if len(in.ReferenceTaskIDs) > 0 {
+		refs := make([]string, len(in.ReferenceTaskIDs))
+		for i, sk := range in.ReferenceTaskIDs {
+			if strings.TrimSpace(sk) != "" {
+				refs[i] = resolveTaskIDBySyncKeyTx(ctx, tx, sk)
+			}
+		}
+		out.ReferenceTaskIDs = refs
+	}
+	return &out
+}
+
+func sanitizeChatQueuedMessagesForSync(in []domain.ChatQueuedMessage) []domain.ChatQueuedMessage {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]domain.ChatQueuedMessage, len(in))
+	for i, qm := range in {
+		if len(qm.Attachments) > 0 {
+			atts := make([]domain.ChatAttachment, len(qm.Attachments))
+			for j, a := range qm.Attachments {
+				a.Path = ""
+				atts[j] = a
+			}
+			qm.Attachments = atts
+		}
+		out[i] = qm
+	}
+	return out
+}
+
+func translateReleaseToSyncKeysTx(ctx context.Context, tx *sql.Tx, in *domain.ReleaseRecord, taskSyncByID map[string]string) *domain.ReleaseRecord {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if len(in.SourceTaskIDs) > 0 {
+		ids := make([]string, len(in.SourceTaskIDs))
+		for i, id := range in.SourceTaskIDs {
+			if strings.TrimSpace(id) != "" {
+				ids[i] = resolveSyncKeyByTaskIDCachedTx(ctx, tx, id, taskSyncByID)
+			} else {
+				ids[i] = id
+			}
+		}
+		out.SourceTaskIDs = ids
+	}
+	if strings.TrimSpace(in.VerifyTaskID) != "" {
+		out.VerifyTaskID = resolveSyncKeyByTaskIDCachedTx(ctx, tx, in.VerifyTaskID, taskSyncByID)
+	}
+	if strings.TrimSpace(in.DeployTaskID) != "" {
+		out.DeployTaskID = resolveSyncKeyByTaskIDCachedTx(ctx, tx, in.DeployTaskID, taskSyncByID)
+	}
+	if strings.TrimSpace(in.RollbackTaskID) != "" {
+		out.RollbackTaskID = resolveSyncKeyByTaskIDCachedTx(ctx, tx, in.RollbackTaskID, taskSyncByID)
+	}
+	if strings.TrimSpace(in.RollbackOfTaskID) != "" {
+		out.RollbackOfTaskID = resolveSyncKeyByTaskIDCachedTx(ctx, tx, in.RollbackOfTaskID, taskSyncByID)
+	}
+	if len(in.Repos) > 0 {
+		repos := make([]domain.ReleaseRepoEntry, len(in.Repos))
+		for i, r := range in.Repos {
+			r.Dir = "" // Strip machine-local directory path on outbound sync; retain RepoCanonicalID.
+			repos[i] = r
+		}
+		out.Repos = repos
+	}
+	return &out
+}
+
+func translateReleaseToLocalIDsTx(ctx context.Context, tx *sql.Tx, in *domain.ReleaseRecord) *domain.ReleaseRecord {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if len(in.SourceTaskIDs) > 0 {
+		ids := make([]string, len(in.SourceTaskIDs))
+		for i, id := range in.SourceTaskIDs {
+			if strings.TrimSpace(id) != "" {
+				ids[i] = resolveTaskIDBySyncKeyTx(ctx, tx, id)
+			} else {
+				ids[i] = id
+			}
+		}
+		out.SourceTaskIDs = ids
+	}
+	if strings.TrimSpace(in.VerifyTaskID) != "" {
+		out.VerifyTaskID = resolveTaskIDBySyncKeyTx(ctx, tx, in.VerifyTaskID)
+	}
+	if strings.TrimSpace(in.DeployTaskID) != "" {
+		out.DeployTaskID = resolveTaskIDBySyncKeyTx(ctx, tx, in.DeployTaskID)
+	}
+	if strings.TrimSpace(in.RollbackTaskID) != "" {
+		out.RollbackTaskID = resolveTaskIDBySyncKeyTx(ctx, tx, in.RollbackTaskID)
+	}
+	if strings.TrimSpace(in.RollbackOfTaskID) != "" {
+		out.RollbackOfTaskID = resolveTaskIDBySyncKeyTx(ctx, tx, in.RollbackOfTaskID)
+	}
+	return &out
+}
+
 // buildTaskFieldOps constructs field-level sync ops for newTask relative to oldTask (nil means full create).
 // Strictly enforces:
 //   - High-frequency timer blacklist: ElapsedSec, LastOutputAt, CheckpointWaitSec NEVER emit ops.
@@ -2164,7 +2374,12 @@ func (s *Store) buildTaskFieldOps(
 
 	// 4. Scheduling, ownership & non-local execution parameters
 	emitIfChanged("scheduled_dispatch_at", ot.ScheduledDispatchAt, newTask.ScheduledDispatchAt, true)
-	emitIfChanged("scheduled_dispatch", ot.ScheduledDispatch, newTask.ScheduledDispatch, true)
+	var oldSched *domain.DispatchRequest
+	if oldTask != nil {
+		oldSched = sanitizeScheduledDispatchToSyncKeysTx(ctx, tx, ot.ScheduledDispatch, taskSyncByID)
+	}
+	newSched := sanitizeScheduledDispatchToSyncKeysTx(ctx, tx, newTask.ScheduledDispatch, taskSyncByID)
+	emitIfChanged("scheduled_dispatch", oldSched, newSched, true)
 	emitIfChanged("pinned", ot.Pinned, newTask.Pinned, true)
 	emitIfChanged("handed_off_to", ot.HandedOffTo, newTask.HandedOffTo, true)
 	emitIfChanged("handed_off_to_id", ot.HandedOffToID, newTask.HandedOffToID, true)
@@ -2247,7 +2462,12 @@ func (s *Store) buildTaskFieldOps(
 	emitIfChanged("rework_history", ot.ReworkHistory, newTask.ReworkHistory, true)
 	emitIfChanged("queued_messages", ot.QueuedMessages, newTask.QueuedMessages, true)
 	emitIfChanged("devops", ot.DevOps, newTask.DevOps, true)
-	emitIfChanged("release", ot.Release, newTask.Release, true)
+	var oldRelease *domain.ReleaseRecord
+	if oldTask != nil {
+		oldRelease = translateReleaseToSyncKeysTx(ctx, tx, ot.Release, taskSyncByID)
+	}
+	newRelease := translateReleaseToSyncKeysTx(ctx, tx, newTask.Release, taskSyncByID)
+	emitIfChanged("release", oldRelease, newRelease, true)
 	emitIfChanged("split_reviewed", ot.SplitReviewed, newTask.SplitReviewed, true)
 	emitIfChanged("split_review_note", ot.SplitReviewNote, newTask.SplitReviewNote, true)
 	emitIfChanged("split_ready_prompted", ot.SplitReadyPrompted, newTask.SplitReadyPrompted, true)
@@ -2368,6 +2588,145 @@ func (s *Store) recordTaskOpsTx(ctx context.Context, tx *sql.Tx, oldTask *domain
 		return nil
 	}
 	ops := s.buildTaskFieldOps(ctx, tx, oldTask, newTask, hostID, nextHLC, time.Now().UTC(), false, nil)
+	return s.AppendSyncOpsTx(ctx, tx, ops)
+}
+
+type checkpointSyncPayload struct {
+	Checkpoint *domain.Checkpoint `json:"checkpoint,omitempty"`
+	Resolved   bool               `json:"resolved,omitempty"`
+	Resolution string             `json:"resolution,omitempty"`
+	ResolvedAt *time.Time         `json:"resolvedAt,omitempty"`
+}
+
+func (s *Store) recordCheckpointOpTx(ctx context.Context, tx *sql.Tx, taskID string, cp *domain.Checkpoint, resolved bool, resolution string, resolvedAt *time.Time) error {
+	hostID, nextHLC, ok := s.syncRecorder(ctx)
+	if !ok {
+		return nil
+	}
+	taskSyncKey := resolveSyncKeyByTaskIDTx(ctx, tx, taskID)
+	if strings.TrimSpace(taskSyncKey) == "" {
+		return nil
+	}
+	var cpCopy *domain.Checkpoint
+	if cp != nil {
+		c := *cp
+		c.TaskID = taskSyncKey
+		cpCopy = &c
+	}
+	hlc := nextHLC()
+	now := time.Now().UTC()
+	payload := checkpointSyncPayload{
+		Checkpoint: cpCopy,
+		Resolved:   resolved,
+		Resolution: resolution,
+		ResolvedAt: resolvedAt,
+	}
+	op := domain.SyncOp{
+		OpID:       s.nextOpID(hlc, hostID),
+		HLC:        hlc,
+		HostID:     hostID,
+		EntityType: "task",
+		EntityKey:  taskSyncKey,
+		Field:      "active_checkpoint",
+		OpKind:     "set",
+		ValueJSON:  marshalJSONString(payload),
+		CreatedAt:  now,
+	}
+	return s.AppendSyncOpsTx(ctx, tx, []domain.SyncOp{op})
+}
+
+func (s *Store) recordAttachmentBlobRefOpTx(ctx context.Context, tx *sql.Tx, att domain.Attachment, blobSHA, opKind string) error {
+	hostID, nextHLC, ok := s.syncRecorder(ctx)
+	if !ok {
+		return nil
+	}
+	taskSyncKey := resolveSyncKeyByTaskIDTx(ctx, tx, att.TaskID)
+	if strings.TrimSpace(taskSyncKey) == "" || strings.TrimSpace(att.ID) == "" {
+		return nil
+	}
+	if opKind == "" {
+		opKind = "set"
+	}
+	createdAt := att.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	sha := strings.ToLower(strings.TrimSpace(blobSHA))
+	hlc := nextHLC()
+	payload := attachmentBlobRefPayload{
+		ID:                    att.ID,
+		TaskSyncKey:           taskSyncKey,
+		Name:                  att.Name,
+		SizeBytes:             att.SizeBytes,
+		MimeType:              att.MimeType,
+		BlobSHA256:            sha,
+		CreatedAt:             createdAt.UTC().Format(time.RFC3339Nano),
+		EligibleForBlobUpload: opKind != "remove" && sha != "",
+	}
+	op := domain.SyncOp{
+		OpID:       s.nextOpID(hlc, hostID),
+		HLC:        hlc,
+		HostID:     hostID,
+		EntityType: "blob_ref",
+		EntityKey:  taskSyncKey,
+		Field:      "att:" + att.ID,
+		OpKind:     opKind,
+		ValueJSON:  marshalJSONString(payload),
+		CreatedAt:  time.Now().UTC(),
+	}
+	return s.AppendSyncOpsTx(ctx, tx, []domain.SyncOp{op})
+}
+
+type automationRunDeleteRef struct {
+	RunID        string
+	AutomationID string
+}
+
+func (s *Store) recordAutomationRunDeleteOpsTx(ctx context.Context, tx *sql.Tx, refs []automationRunDeleteRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	hostID, nextHLC, ok := s.syncRecorder(ctx)
+	if !ok {
+		return nil
+	}
+	autoSyncCache := make(map[string]string, len(refs))
+	resolveAutoSyncKey := func(autoID string) string {
+		autoID = strings.TrimSpace(autoID)
+		if sk, exists := autoSyncCache[autoID]; exists {
+			return sk
+		}
+		sk := "auto:" + autoID
+		if autoID != "" {
+			var dbSK string
+			if err := tx.QueryRowContext(ctx, `SELECT sync_key FROM automations WHERE id = ?`, autoID).Scan(&dbSK); err == nil && strings.TrimSpace(dbSK) != "" {
+				sk = strings.TrimSpace(dbSK)
+			}
+		}
+		autoSyncCache[autoID] = sk
+		return sk
+	}
+	now := time.Now().UTC()
+	ops := make([]domain.SyncOp, 0, len(refs))
+	for _, ref := range refs {
+		rid := strings.TrimSpace(ref.RunID)
+		if rid == "" {
+			continue
+		}
+		autoSK := resolveAutoSyncKey(ref.AutomationID)
+		hlc := nextHLC()
+		ops = append(ops, domain.SyncOp{
+			OpID:       s.nextOpID(hlc, hostID),
+			HLC:        hlc,
+			HostID:     hostID,
+			EntityType: "automation",
+			EntityKey:  autoSK,
+			Field:      "run:" + rid,
+			OpKind:     "remove",
+			ValueJSON:  marshalJSONString(rid),
+			CreatedAt:  now,
+		})
+	}
 	return s.AppendSyncOpsTx(ctx, tx, ops)
 }
 
@@ -2567,6 +2926,7 @@ func (s *Store) recordChatSessionOpTx(ctx context.Context, tx *sql.Tx, sess doma
 	clean := sess
 	clean.RepoPath = ""
 	clean.Running = false
+	clean.QueuedMessages = sanitizeChatQueuedMessagesForSync(sess.QueuedMessages)
 	hlc := nextHLC()
 	op := domain.SyncOp{
 		OpID:       s.nextOpID(hlc, hostID),
@@ -2743,6 +3103,9 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 	// Credentials are NEVER synced unless syncCredentials is explicitly enabled.
 	if s.isSyncCredentialsEnabledTx(ctx, tx, &cfg) {
 		curCreds := extractCredentialsBundle(cfg)
+		if hasPrev {
+			curCreds.ExplicitClear = computeClearedCredentialFields(prevCreds, curCreds)
+		}
 		if !hasPrev || !jsonEqual(prevCreds, curCreds) {
 			hlc := nextHLC()
 			ops = append(ops, domain.SyncOp{
@@ -2813,6 +3176,72 @@ func isAppSettingsSyncOp(op domain.SyncOp) bool {
 // Remote Op Application (OriginRemoteSync, Forward Compatible, Zero Echo)
 // =========================================================================
 
+// RemoteSyncChangeSummary summarizes which entity domains changed during a remote sync batch
+// so callers (UI events, scheduler timers, process cleanup) can react precisely.
+type RemoteSyncChangeSummary struct {
+	Applied                    int                          `json:"applied"`
+	TasksChanged               bool                         `json:"tasksChanged"`
+	AutomationsChanged         bool                         `json:"automationsChanged"`
+	CodeReviewsChanged         bool                         `json:"codeReviewsChanged"`
+	ChatsChanged               bool                         `json:"chatsChanged"`
+	SplitJobsChanged           bool                         `json:"splitJobsChanged"`
+	DingTalkVoiceChanged       bool                         `json:"dingTalkVoiceChanged"`
+	SettingsChanged            bool                         `json:"settingsChanged"`
+	HasPendingScheduleOrShelve bool                         `json:"hasPendingScheduleOrShelve"`
+	TerminatedTaskIDs          []string                     `json:"terminatedTaskIds,omitempty"`
+	RemoteUpdateCommands       []domain.RemoteUpdateCommand `json:"remoteUpdateCommands,omitempty"`
+}
+
+func (s *RemoteSyncChangeSummary) addTerminatedTaskID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	for _, existing := range s.TerminatedTaskIDs {
+		if existing == id {
+			return
+		}
+	}
+	s.TerminatedTaskIDs = append(s.TerminatedTaskIDs, id)
+}
+
+func (s *RemoteSyncChangeSummary) addRemoteUpdateCommand(cmd domain.RemoteUpdateCommand) {
+	reqID := strings.TrimSpace(cmd.RequestID)
+	if reqID == "" {
+		return
+	}
+	for _, existing := range s.RemoteUpdateCommands {
+		if existing.RequestID == reqID {
+			return
+		}
+	}
+	s.RemoteUpdateCommands = append(s.RemoteUpdateCommands, cmd)
+}
+
+// Merge folds another RemoteSyncChangeSummary into s, deduplicating TerminatedTaskIDs and RemoteUpdateCommands.
+func (s *RemoteSyncChangeSummary) Merge(other RemoteSyncChangeSummary) {
+	s.Applied += other.Applied
+	s.TasksChanged = s.TasksChanged || other.TasksChanged
+	s.AutomationsChanged = s.AutomationsChanged || other.AutomationsChanged
+	s.CodeReviewsChanged = s.CodeReviewsChanged || other.CodeReviewsChanged
+	s.ChatsChanged = s.ChatsChanged || other.ChatsChanged
+	s.SplitJobsChanged = s.SplitJobsChanged || other.SplitJobsChanged
+	s.DingTalkVoiceChanged = s.DingTalkVoiceChanged || other.DingTalkVoiceChanged
+	s.SettingsChanged = s.SettingsChanged || other.SettingsChanged
+	s.HasPendingScheduleOrShelve = s.HasPendingScheduleOrShelve || other.HasPendingScheduleOrShelve
+	for _, id := range other.TerminatedTaskIDs {
+		s.addTerminatedTaskID(id)
+	}
+	for _, cmd := range other.RemoteUpdateCommands {
+		s.addRemoteUpdateCommand(cmd)
+	}
+}
+
+type remoteTaskOpEffect struct {
+	hasPendingScheduleOrShelve bool
+	terminatedTaskID           string
+}
+
 // ApplyRemoteSyncOp compares op.HLC against sync_field_clocks and, if strictly newer,
 // applies the entity mutation inside a single SQLite transaction under OriginRemoteSync
 // without emitting any new sync_ops. Unknown entity_types or fields are preserved without
@@ -2831,7 +3260,8 @@ func (s *Store) ApplyRemoteSyncOp(ctx context.Context, op domain.SyncOp) (bool, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op)
+	var summary RemoteSyncChangeSummary
+	applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op, &summary)
 	if err != nil {
 		return false, err
 	}
@@ -2853,12 +3283,19 @@ func (s *Store) ApplyRemoteSyncOp(ctx context.Context, op domain.SyncOp) (bool, 
 // per BeginTx/Commit while preserving exact per-op semantics, lock ordering (settingsMu -> db tx -> settingsCacheMu),
 // and zero-echo OriginRemoteSync guarantees.
 func (s *Store) ApplyRemoteSyncOpsBatch(ctx context.Context, ops []domain.SyncOp) (int, error) {
+	summary, err := s.ApplyRemoteSyncOpsBatchDetailed(ctx, ops)
+	return summary.Applied, err
+}
+
+// ApplyRemoteSyncOpsBatchDetailed applies remote SyncOps in transaction chunks of up to 250 ops
+// and returns a structured summary of changed domains, schedule/shelve triggers, and terminated tasks.
+func (s *Store) ApplyRemoteSyncOpsBatchDetailed(ctx context.Context, ops []domain.SyncOp) (RemoteSyncChangeSummary, error) {
+	var total RemoteSyncChangeSummary
 	if len(ops) == 0 {
-		return 0, nil
+		return total, nil
 	}
 	ctx = WithWriteOrigin(ctx, OriginRemoteSync)
 	const maxChunkSize = 250
-	totalApplied := 0
 
 	for i := 0; i < len(ops); {
 		if isAppSettingsSyncOp(ops[i]) {
@@ -2866,10 +3303,10 @@ func (s *Store) ApplyRemoteSyncOpsBatch(ctx context.Context, ops []domain.SyncOp
 			for end < len(ops) && end-i < maxChunkSize && isAppSettingsSyncOp(ops[end]) {
 				end++
 			}
-			n, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], true)
-			totalApplied += n
+			chunkSummary, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], true)
+			total.Merge(chunkSummary)
 			if err != nil {
-				return totalApplied, err
+				return total, err
 			}
 			i = end
 			continue
@@ -2878,19 +3315,20 @@ func (s *Store) ApplyRemoteSyncOpsBatch(ctx context.Context, ops []domain.SyncOp
 		for end < len(ops) && end-i < maxChunkSize && !isAppSettingsSyncOp(ops[end]) {
 			end++
 		}
-		n, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], false)
-		totalApplied += n
+		chunkSummary, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], false)
+		total.Merge(chunkSummary)
 		if err != nil {
-			return totalApplied, err
+			return total, err
 		}
 		i = end
 	}
-	return totalApplied, nil
+	return total, nil
 }
 
-func (s *Store) applyRemoteSyncOpsChunk(ctx context.Context, chunk []domain.SyncOp, lockSettings bool) (int, error) {
+func (s *Store) applyRemoteSyncOpsChunk(ctx context.Context, chunk []domain.SyncOp, lockSettings bool) (RemoteSyncChangeSummary, error) {
+	var summary RemoteSyncChangeSummary
 	if len(chunk) == 0 {
-		return 0, nil
+		return summary, nil
 	}
 	if lockSettings {
 		s.settingsMu.Lock()
@@ -2898,39 +3336,38 @@ func (s *Store) applyRemoteSyncOpsChunk(ctx context.Context, chunk []domain.Sync
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return summary, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	chunkApplied := 0
 	anySettingsDirty := false
 	for _, op := range chunk {
-		applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op)
+		applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op, &summary)
 		if err != nil {
-			return 0, err
+			return RemoteSyncChangeSummary{}, err
 		}
 		if applied {
-			chunkApplied++
+			summary.Applied++
 		}
 		if settingsDirty {
 			anySettingsDirty = true
 		}
 	}
-	if chunkApplied == 0 {
-		return 0, nil
+	if summary.Applied == 0 {
+		return RemoteSyncChangeSummary{}, nil
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return RemoteSyncChangeSummary{}, err
 	}
 	if anySettingsDirty {
 		s.settingsCacheMu.Lock()
 		s.settingsCached = false
 		s.settingsCacheMu.Unlock()
 	}
-	return chunkApplied, nil
+	return summary, nil
 }
 
-func (s *Store) applyRemoteSyncOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp) (applied bool, settingsDirty bool, err error) {
+func (s *Store) applyRemoteSyncOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp, summary *RemoteSyncChangeSummary) (applied bool, settingsDirty bool, err error) {
 	// Resolve canonical key for task entity ops.
 	effectiveKey := strings.TrimSpace(op.EntityKey)
 	if op.EntityType == "task" {
@@ -2981,10 +3418,13 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 
 	preserveRawOp := false
 	mutated := true
+	var taskEffect remoteTaskOpEffect
+	var tombstoneEntityType string
+	var tombstoneDeletedTaskID string
 
 	switch op.EntityType {
 	case "task":
-		resolvedKey, unknownField, aErr := s.applyRemoteTaskOpTx(ctx, tx, effectiveKey, op)
+		resolvedKey, unknownField, eff, aErr := s.applyRemoteTaskOpTx(ctx, tx, effectiveKey, op)
 		if aErr != nil {
 			return false, false, aErr
 		}
@@ -2992,6 +3432,7 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 			effectiveKey = resolvedKey
 		}
 		preserveRawOp = unknownField
+		taskEffect = eff
 
 	case "run":
 		var run domain.TaskRunProjection
@@ -3012,9 +3453,12 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 		}
 
 	case "tombstone":
-		if err := s.applyRemoteTombstoneOpTx(ctx, tx, op); err != nil {
-			return false, false, err
+		tbType, delTaskID, tErr := s.applyRemoteTombstoneOpTx(ctx, tx, op)
+		if tErr != nil {
+			return false, false, tErr
 		}
+		tombstoneEntityType = tbType
+		tombstoneDeletedTaskID = delTaskID
 
 	case "alias":
 		var alias domain.TaskAlias
@@ -3061,7 +3505,15 @@ WHERE excluded.hlc >= task_aliases.hlc`,
 		mutated = changed
 
 	case "blob_ref":
-		// Metadata reference op; preserve for lazy fetch / forward compat.
+		keepRaw, bErr := s.applyRemoteBlobRefOpTx(ctx, tx, effectiveKey, op)
+		if bErr != nil {
+			return false, false, bErr
+		}
+		preserveRawOp = keepRaw
+
+	case "host_cmd":
+		// Host control-plane commands (e.g. remote_update) are not written to business tables;
+		// preserve raw op as uploaded and surface them in RemoteSyncChangeSummary.
 		preserveRawOp = true
 
 	default:
@@ -3095,7 +3547,133 @@ ON CONFLICT(op_id) DO NOTHING
 	if err := advanceFieldClockTx(ctx, tx, op.EntityType, effectiveKey, op.Field, op.HLC); err != nil {
 		return false, false, err
 	}
+
+	if summary != nil {
+		switch op.EntityType {
+		case "task":
+			summary.TasksChanged = true
+			if taskEffect.hasPendingScheduleOrShelve {
+				summary.HasPendingScheduleOrShelve = true
+			}
+			if taskEffect.terminatedTaskID != "" {
+				summary.addTerminatedTaskID(taskEffect.terminatedTaskID)
+			}
+		case "run", "blob_ref", "writeback":
+			summary.TasksChanged = true
+		case "automation":
+			summary.AutomationsChanged = true
+		case "code_review":
+			summary.CodeReviewsChanged = true
+		case "chat":
+			summary.ChatsChanged = true
+		case "setting":
+			if strings.HasPrefix(op.EntityKey, "kv:") {
+				kvKey := strings.TrimSpace(strings.TrimPrefix(op.EntityKey, "kv:"))
+				if sharedKVWhitelist[kvKey] == "split_jobs_union" {
+					summary.SplitJobsChanged = true
+				}
+				if strings.HasPrefix(kvKey, "dingtalk_voice_") {
+					summary.DingTalkVoiceChanged = true
+				}
+			} else if effectiveKey == "app_settings" && settingsDirty {
+				summary.SettingsChanged = true
+			}
+		case "host_cmd":
+			if op.Field == "remote_update" {
+				var cmd domain.RemoteUpdateCommand
+				if json.Unmarshal([]byte(op.ValueJSON), &cmd) == nil &&
+					strings.TrimSpace(cmd.RequestID) != "" &&
+					strings.TrimSpace(cmd.TargetHostID) != "" {
+					summary.addRemoteUpdateCommand(cmd)
+				}
+			}
+		case "tombstone":
+			switch tombstoneEntityType {
+			case "task":
+				summary.TasksChanged = true
+				if tombstoneDeletedTaskID != "" {
+					summary.addTerminatedTaskID(tombstoneDeletedTaskID)
+				}
+			case "automation":
+				summary.AutomationsChanged = true
+			case "code_review":
+				summary.CodeReviewsChanged = true
+			case "chat":
+				summary.ChatsChanged = true
+			}
+		}
+	}
 	return true, settingsDirty, nil
+}
+
+func (s *Store) applyRemoteBlobRefOpTx(ctx context.Context, tx *sql.Tx, effectiveKey string, op domain.SyncOp) (preserveRawOp bool, err error) {
+	var payload attachmentBlobRefPayload
+	_ = json.Unmarshal([]byte(op.ValueJSON), &payload)
+
+	attID := strings.TrimSpace(payload.ID)
+	if attID == "" && strings.HasPrefix(op.Field, "att:") {
+		attID = strings.TrimSpace(strings.TrimPrefix(op.Field, "att:"))
+	}
+	taskSyncKey := strings.TrimSpace(payload.TaskSyncKey)
+	if taskSyncKey == "" {
+		taskSyncKey = strings.TrimSpace(effectiveKey)
+	}
+	taskSyncKey = resolveCanonicalSyncKeyTx(ctx, tx, taskSyncKey)
+
+	var localTaskID string
+	if taskSyncKey != "" {
+		_ = tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE sync_key = ?`, taskSyncKey).Scan(&localTaskID)
+		if localTaskID == "" {
+			_ = tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE id = ?`, taskSyncKey).Scan(&localTaskID)
+		}
+	}
+
+	if op.OpKind == "remove" {
+		if attID != "" {
+			if localTaskID != "" {
+				_, err = tx.ExecContext(ctx, `DELETE FROM task_attachments WHERE task_id = ? AND id = ?`, localTaskID, attID)
+			} else {
+				_, err = tx.ExecContext(ctx, `DELETE FROM task_attachments WHERE id = ?`, attID)
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		// Clear previously preserved blob_ref sync_ops so orphan GC can reclaim deleted attachment blobs.
+		_, _ = tx.ExecContext(ctx, `DELETE FROM sync_ops WHERE entity_type = 'blob_ref' AND entity_key = ? AND field = ? AND uploaded = 1`, effectiveKey, op.Field)
+		return false, nil
+	}
+
+	if attID != "" && localTaskID != "" {
+		var existingPath string
+		_ = tx.QueryRowContext(ctx, `SELECT stored_path FROM task_attachments WHERE id = ?`, attID).Scan(&existingPath)
+		storedPath := ""
+		if p := strings.TrimSpace(existingPath); p != "" {
+			if info, sErr := os.Stat(p); sErr == nil && info.Mode().IsRegular() {
+				storedPath = p
+			}
+		}
+		createdAt := strings.TrimSpace(payload.CreatedAt)
+		if createdAt == "" {
+			createdAt = parseHLCTime(op.HLC).UTC().Format(time.RFC3339Nano)
+		}
+		blobSHA := strings.ToLower(strings.TrimSpace(payload.BlobSHA256))
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO task_attachments(id, task_id, name, stored_path, size_bytes, mime_type, delivered, blob_sha256, created_at)
+VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	task_id = excluded.task_id,
+	name = CASE WHEN excluded.name != '' THEN excluded.name ELSE task_attachments.name END,
+	stored_path = excluded.stored_path,
+	size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE task_attachments.size_bytes END,
+	mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE task_attachments.mime_type END,
+	blob_sha256 = CASE WHEN excluded.blob_sha256 != '' THEN excluded.blob_sha256 ELSE task_attachments.blob_sha256 END
+`, attID, localTaskID, payload.Name, storedPath, payload.SizeBytes, payload.MimeType, blobSHA, createdAt)
+		if err != nil {
+			return true, err
+		}
+	}
+	return true, nil
 }
 
 func seedTaskFromSyncKey(syncKey string, ts time.Time) domain.Task {
@@ -3204,7 +3782,7 @@ WHERE excluded.hlc >= task_aliases.hlc`,
 	return err
 }
 
-func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey string, op domain.SyncOp) (resolvedSyncKey string, unknownField bool, err error) {
+func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey string, op domain.SyncOp) (resolvedSyncKey string, unknownField bool, effect remoteTaskOpEffect, err error) {
 	resolvedSyncKey = syncKey
 	var raw string
 	var existing *domain.Task
@@ -3215,7 +3793,7 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 			existing = &cur
 		}
 	} else if !errors.Is(qErr, sql.ErrNoRows) {
-		return resolvedSyncKey, false, qErr
+		return resolvedSyncKey, false, effect, qErr
 	}
 
 	opTime := parseHLCTime(op.HLC)
@@ -3233,10 +3811,10 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 			_ = json.Unmarshal(rawVal, &candExtID)
 		}
 		if otherSyncKey, otherTask, found, cErr := findTaskByExternalCollisionTx(ctx, tx, candSource, candExtID, ""); cErr != nil {
-			return resolvedSyncKey, false, cErr
+			return resolvedSyncKey, false, effect, cErr
 		} else if found {
 			if aErr := recordTaskAliasCollisionTx(ctx, tx, syncKey, otherSyncKey, op.HLC); aErr != nil {
-				return resolvedSyncKey, false, aErr
+				return resolvedSyncKey, false, effect, aErr
 			}
 			resolvedSyncKey = otherSyncKey
 			// Respect existing canonical field clock so older colliding ops do not regress newer fields.
@@ -3244,7 +3822,7 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 			if ckErr := tx.QueryRowContext(ctx, `
 SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? AND field = ?`,
 				otherSyncKey, op.Field).Scan(&canonHLC); ckErr == nil && canonHLC != "" && op.HLC <= canonHLC {
-				return resolvedSyncKey, false, nil
+				return resolvedSyncKey, false, effect, nil
 			}
 			existing = &otherTask
 			syncKey = otherSyncKey
@@ -3252,8 +3830,11 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 	}
 
 	var t domain.Task
+	var prevStatus domain.TaskStatus
+	hadExisting := existing != nil
 	if existing != nil {
 		t = *existing
+		prevStatus = existing.Status
 	} else {
 		t = seedTaskFromSyncKey(syncKey, opTime)
 		// Ensure generated local ID doesn't collide with an existing local task ID.
@@ -3263,11 +3844,13 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 		}
 	}
 
+	var cpSync *checkpointSyncPayload
+
 	switch {
 	case op.Field == "lifecycle_bundle":
 		var lb domain.LifecycleBundle
 		if uErr := json.Unmarshal(rawVal, &lb); uErr != nil {
-			return resolvedSyncKey, false, uErr
+			return resolvedSyncKey, false, effect, uErr
 		}
 		applyLifecycleBundle(&t, lb)
 	case op.Field == "source":
@@ -3350,7 +3933,10 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 	case op.Field == "scheduled_dispatch_at":
 		_ = json.Unmarshal(rawVal, &t.ScheduledDispatchAt)
 	case op.Field == "scheduled_dispatch":
-		_ = json.Unmarshal(rawVal, &t.ScheduledDispatch)
+		var sd *domain.DispatchRequest
+		if json.Unmarshal(rawVal, &sd) == nil {
+			t.ScheduledDispatch = translateScheduledDispatchToLocalIDsTx(ctx, tx, sd)
+		}
 	case op.Field == "pinned":
 		_ = json.Unmarshal(rawVal, &t.Pinned)
 	case op.Field == "handed_off_to":
@@ -3456,7 +4042,48 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 	case op.Field == "devops":
 		_ = json.Unmarshal(rawVal, &t.DevOps)
 	case op.Field == "release":
-		_ = json.Unmarshal(rawVal, &t.Release)
+		var rel *domain.ReleaseRecord
+		if json.Unmarshal(rawVal, &rel) == nil {
+			if rel != nil {
+				rel = translateReleaseToLocalIDsTx(ctx, tx, rel)
+				// Preserve existing machine-local repo Dir when remote stripped Dir.
+				if t.Release != nil && len(t.Release.Repos) > 0 && len(rel.Repos) > 0 {
+					dirByCanon := make(map[string]string, len(t.Release.Repos))
+					dirByName := make(map[string]string, len(t.Release.Repos))
+					for _, er := range t.Release.Repos {
+						if strings.TrimSpace(er.Dir) == "" {
+							continue
+						}
+						if c := strings.TrimSpace(er.RepoCanonicalID); c != "" {
+							dirByCanon[c] = er.Dir
+						}
+						if n := strings.TrimSpace(er.Name); n != "" {
+							dirByName[n] = er.Dir
+						}
+					}
+					for i := range rel.Repos {
+						if strings.TrimSpace(rel.Repos[i].Dir) != "" {
+							continue
+						}
+						if c := strings.TrimSpace(rel.Repos[i].RepoCanonicalID); c != "" && dirByCanon[c] != "" {
+							rel.Repos[i].Dir = dirByCanon[c]
+						} else if n := strings.TrimSpace(rel.Repos[i].Name); n != "" && dirByName[n] != "" {
+							rel.Repos[i].Dir = dirByName[n]
+						}
+					}
+				}
+			}
+			t.Release = rel
+		}
+	case op.Field == "active_checkpoint":
+		if op.OpKind == "remove" {
+			cpSync = &checkpointSyncPayload{Resolved: true, Resolution: "remote_resolved"}
+		} else {
+			var p checkpointSyncPayload
+			if uErr := json.Unmarshal(rawVal, &p); uErr == nil {
+				cpSync = &p
+			}
+		}
 	case op.Field == "split_reviewed":
 		_ = json.Unmarshal(rawVal, &t.SplitReviewed)
 	case op.Field == "split_review_note":
@@ -3552,7 +4179,7 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 		}
 	default:
 		// Unknown task field from a newer minor version: preserve raw op without error!
-		return resolvedSyncKey, true, nil
+		return resolvedSyncKey, true, effect, nil
 	}
 
 	// Never overwrite local runtime fields during remote sync.
@@ -3569,10 +4196,10 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 	// with another existing task row's UNIQUE(source, external_id), merge onto that existing row and alias.
 	if t.Source != domain.SourceLocal && strings.TrimSpace(t.ExternalID) != "" {
 		if otherSyncKey, otherTask, found, cErr := findTaskByExternalCollisionTx(ctx, tx, t.Source, t.ExternalID, t.ID); cErr != nil {
-			return resolvedSyncKey, false, cErr
+			return resolvedSyncKey, false, effect, cErr
 		} else if found {
 			if aErr := recordTaskAliasCollisionTx(ctx, tx, syncKey, otherSyncKey, op.HLC); aErr != nil {
-				return resolvedSyncKey, false, aErr
+				return resolvedSyncKey, false, effect, aErr
 			}
 			merged := otherTask
 			if op.Field == "external_id" && strings.TrimSpace(t.ExternalID) != "" {
@@ -3612,7 +4239,7 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 	stored.LiveScreen = ""
 	b, mErr := json.Marshal(stored)
 	if mErr != nil {
-		return resolvedSyncKey, false, mErr
+		return resolvedSyncKey, false, effect, mErr
 	}
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO tasks(id, source, external_id, sync_key, payload_json, status, queue_order, writeback_status, created_at, updated_at)
@@ -3628,7 +4255,93 @@ ON CONFLICT(id) DO UPDATE SET
 	updated_at = excluded.updated_at
 `, t.ID, string(t.Source), t.ExternalID, t.SyncKey, string(b), string(t.Status), t.QueueOrder, string(t.WritebackStatus),
 		t.CreatedAt.UTC().Format(time.RFC3339Nano), t.UpdatedAt.UTC().Format(time.RFC3339Nano))
-	return resolvedSyncKey, false, err
+	if err != nil {
+		return resolvedSyncKey, false, effect, err
+	}
+
+	// Materialize synced active_checkpoint AFTER tasks row exists to satisfy FOREIGN KEY(task_id).
+	if cpSync != nil {
+		if cpSync.Resolved {
+			resolvedAt := opTime
+			if cpSync.ResolvedAt != nil && !cpSync.ResolvedAt.IsZero() {
+				resolvedAt = cpSync.ResolvedAt.UTC()
+			}
+			if cpSync.Checkpoint != nil && strings.TrimSpace(cpSync.Checkpoint.ID) != "" {
+				cp := *cpSync.Checkpoint
+				cp.TaskID = t.ID
+				if cp.CreatedAt.IsZero() {
+					cp.CreatedAt = opTime
+				}
+				if cp.ResolvedAt == nil {
+					cp.ResolvedAt = &resolvedAt
+				}
+				if cp.Resolution == "" {
+					cp.Resolution = cpSync.Resolution
+				}
+				if cpBytes, cErr := json.Marshal(cp); cErr == nil {
+					_, err = tx.ExecContext(ctx, `
+INSERT INTO task_checkpoints(id, task_id, run_id, payload_json, resolved, created_at)
+VALUES(?, ?, ?, ?, 1, ?)
+ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, resolved = 1
+`, cp.ID, t.ID, cp.RunID, string(cpBytes), cp.CreatedAt.UTC().Format(time.RFC3339Nano))
+					if err != nil {
+						return resolvedSyncKey, false, effect, err
+					}
+				}
+			}
+			if _, rErr := resolveAllCheckpointsLocalTx(ctx, tx, t.ID, cpSync.Resolution, resolvedAt); rErr != nil {
+				return resolvedSyncKey, false, effect, rErr
+			}
+		} else if cpSync.Checkpoint != nil && strings.TrimSpace(cpSync.Checkpoint.ID) != "" {
+			cp := *cpSync.Checkpoint
+			cp.TaskID = t.ID
+			cp.ResolvedAt = nil
+			if cp.CreatedAt.IsZero() {
+				cp.CreatedAt = opTime
+			}
+			// Mark any older different unresolved checkpoints on this task as superseded so ActiveCheckpoint returns cp.
+			_, _ = tx.ExecContext(ctx, `UPDATE task_checkpoints SET resolved = 1 WHERE task_id = ? AND resolved = 0 AND id != ?`, t.ID, cp.ID)
+			cpBytes, cErr := json.Marshal(cp)
+			if cErr != nil {
+				return resolvedSyncKey, false, effect, cErr
+			}
+			_, err = tx.ExecContext(ctx, `
+INSERT INTO task_checkpoints(id, task_id, run_id, payload_json, resolved, created_at)
+VALUES(?, ?, ?, ?, 0, ?)
+ON CONFLICT(id) DO UPDATE SET task_id = excluded.task_id, run_id = excluded.run_id, payload_json = excluded.payload_json, resolved = 0
+`, cp.ID, t.ID, cp.RunID, string(cpBytes), cp.CreatedAt.UTC().Format(time.RFC3339Nano))
+			if err != nil {
+				return resolvedSyncKey, false, effect, err
+			}
+		}
+	}
+
+	// Compute task change effects for precise scheduler/UI notification.
+	switch op.Field {
+	case "scheduled_dispatch_at":
+		if t.ScheduledDispatchAt != nil && !t.ScheduledDispatchAt.IsZero() {
+			effect.hasPendingScheduleOrShelve = true
+		}
+	case "scheduled_dispatch":
+		if t.ScheduledDispatch != nil {
+			effect.hasPendingScheduleOrShelve = true
+		}
+	case "lifecycle_bundle":
+		if (t.Status == domain.StatusShelved && t.ShelvedUntil != nil && !t.ShelvedUntil.IsZero()) ||
+			(t.ScheduledDispatchAt != nil && !t.ScheduledDispatchAt.IsZero()) {
+			effect.hasPendingScheduleOrShelve = true
+		}
+		if hadExisting && prevStatus != t.Status {
+			wasActive := prevStatus == domain.StatusRunning || prevStatus == domain.StatusNeedsMe || prevStatus == domain.StatusQueued
+			isActive := t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusQueued
+			isTerminal := t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusDone || t.Status == domain.StatusFailed
+			if isTerminal || (wasActive && !isActive) {
+				effect.terminatedTaskID = t.ID
+			}
+		}
+	}
+
+	return resolvedSyncKey, false, effect, nil
 }
 
 func (s *Store) applyRemoteWritebackOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp) error {
@@ -3692,7 +4405,7 @@ func parseExternalSourceFromSyncKey(syncKey string) (domain.SourceKind, string, 
 	return "", "", false
 }
 
-func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp) error {
+func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp) (entityType string, deletedTaskID string, err error) {
 	var tb domain.SyncTombstone
 	if json.Unmarshal([]byte(op.ValueJSON), &tb) != nil || tb.EntityType == "" || tb.SyncKey == "" {
 		parts := strings.SplitN(op.EntityKey, ":", 2)
@@ -3708,7 +4421,7 @@ func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op dom
 		tb.DeletedAt = parseHLCTime(op.HLC)
 	}
 	if err := upsertSyncTombstoneTx(ctx, tx, tb); err != nil {
-		return err
+		return tb.EntityType, "", err
 	}
 	switch tb.EntityType {
 	case "task":
@@ -3717,7 +4430,7 @@ func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op dom
 			canonTB := tb
 			canonTB.SyncKey = canonical
 			if err := upsertSyncTombstoneTx(ctx, tx, canonTB); err != nil {
-				return err
+				return tb.EntityType, "", err
 			}
 		}
 		deletedAtStr := tb.DeletedAt.UTC().Format(time.RFC3339Nano)
@@ -3749,6 +4462,7 @@ ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 			qErr = tx.QueryRowContext(ctx, `SELECT id, source, external_id FROM tasks WHERE sync_key = ?`, tb.SyncKey).Scan(&id, &source, &extID)
 		}
 		if qErr == nil {
+			deletedTaskID = id
 			recordExternalTombstone(source, extID)
 			_, _ = tx.ExecContext(ctx, `DELETE FROM writeback_ledger WHERE task_id = ?`, id)
 			_, _ = tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id)
@@ -3768,7 +4482,7 @@ ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 			_, _ = tx.ExecContext(ctx, `DELETE FROM chat_sessions WHERE id = ?`, id)
 		}
 	}
-	return nil
+	return tb.EntityType, deletedTaskID, nil
 }
 
 func (s *Store) applyRemoteCodeReviewOpTx(ctx context.Context, tx *sql.Tx, syncKey string, op domain.SyncOp) error {
@@ -3875,6 +4589,18 @@ ON CONFLICT(id) DO UPDATE SET
 		return false, err
 
 	case strings.HasPrefix(op.Field, "run:"):
+		if op.OpKind == "remove" {
+			runID := strings.TrimSpace(strings.TrimPrefix(op.Field, "run:"))
+			if runID == "" {
+				_ = json.Unmarshal([]byte(op.ValueJSON), &runID)
+				runID = strings.TrimSpace(runID)
+			}
+			if runID == "" {
+				return false, nil
+			}
+			_, err := tx.ExecContext(ctx, `DELETE FROM automation_runs WHERE id = ?`, runID)
+			return false, err
+		}
 		var run domain.AutomationRun
 		if err := json.Unmarshal([]byte(op.ValueJSON), &run); err != nil {
 			return false, err
@@ -3920,6 +4646,7 @@ func (s *Store) applyRemoteChatOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 		}
 		sess.SyncKey = syncKey
 		sess.Running = false
+		sess.QueuedMessages = sanitizeChatQueuedMessagesForSync(sess.QueuedMessages)
 		var existingID, existingRaw string
 		if err := tx.QueryRowContext(ctx, `SELECT id, payload_json FROM chat_sessions WHERE sync_key = ?`, syncKey).Scan(&existingID, &existingRaw); err == nil && existingID != "" {
 			sess.ID = existingID
@@ -4228,17 +4955,26 @@ func extractJSONObjectString(obj map[string]json.RawMessage, key string) string 
 }
 
 func extractJSONObjectTime(obj map[string]json.RawMessage, fields []string) time.Time {
+	var best time.Time
 	for _, f := range fields {
 		if s := extractJSONObjectString(obj, f); s != "" {
-			if ts, ok := parseRFC3339Flexible(s); ok {
-				return ts
+			if ts, ok := parseRFC3339Flexible(s); ok && ts.After(best) {
+				best = ts
 			}
 		}
 	}
-	return time.Time{}
+	return best
+}
+
+func hasJSONObjectDeletedAt(obj map[string]json.RawMessage) bool {
+	return extractJSONObjectString(obj, "deletedAt") != ""
 }
 
 func mergeObjectSliceKV(curVal, remVal, keyField string, caseInsensitiveKey bool, tsFields []string, maxItems int, preferRemoteOnTie bool) (string, bool) {
+	return mergeObjectSliceKVKeys(curVal, remVal, []string{keyField}, caseInsensitiveKey, tsFields, maxItems, preferRemoteOnTie)
+}
+
+func mergeObjectSliceKVKeys(curVal, remVal string, keyFields []string, caseInsensitiveKey bool, tsFields []string, maxItems int, preferRemoteOnTie bool) (string, bool) {
 	curTrim := strings.TrimSpace(curVal)
 	remTrim := strings.TrimSpace(remVal)
 	if remTrim == "" {
@@ -4254,12 +4990,25 @@ func mergeObjectSliceKV(curVal, remVal, keyField string, caseInsensitiveKey bool
 		}
 		return curVal, false
 	}
-	normKey := func(obj map[string]json.RawMessage) string {
-		k := extractJSONObjectString(obj, keyField)
+	normStr := func(s string) string {
 		if caseInsensitiveKey {
-			k = strings.ToLower(k)
+			return strings.ToLower(s)
 		}
-		return k
+		return s
+	}
+	normKey := func(obj map[string]json.RawMessage) string {
+		for _, kf := range keyFields {
+			if k := extractJSONObjectString(obj, kf); k != "" {
+				return normStr(k)
+			}
+		}
+		return ""
+	}
+	primaryKey := func(obj map[string]json.RawMessage) string {
+		if len(keyFields) == 0 {
+			return ""
+		}
+		return normStr(extractJSONObjectString(obj, keyFields[0]))
 	}
 	merged := make([]map[string]json.RawMessage, 0, len(curItems)+len(remItems))
 	idxByKey := make(map[string]int, len(curItems)+len(remItems))
@@ -4280,6 +5029,44 @@ func mergeObjectSliceKV(curVal, remVal, keyField string, caseInsensitiveKey bool
 			continue
 		}
 		idx, exists := idxByKey[k]
+		if !exists && len(keyFields) > 1 {
+			// Rolling-upgrade bridge (forward): incoming item carries primary key (e.g. taskSyncKey)
+			// while local item only had fallback key (e.g. taskId) without primary key -> match & promote.
+			if pk := primaryKey(item); pk != "" {
+				for _, fk := range keyFields[1:] {
+					if sec := normStr(extractJSONObjectString(item, fk)); sec != "" {
+						if prevIdx, ok := idxByKey[sec]; ok && primaryKey(merged[prevIdx]) == "" {
+							idx = prevIdx
+							exists = true
+							delete(idxByKey, sec)
+							idxByKey[k] = idx
+							break
+						}
+					}
+				}
+			} else {
+				// Rolling-upgrade bridge (reverse): older node sent item without primary key (only fallback taskId),
+				// while local item already carries primary key (taskSyncKey) + matching fallback key -> match & preserve primary key.
+				for i, existing := range merged {
+					if primaryKey(existing) == "" {
+						continue
+					}
+					for _, fk := range keyFields[1:] {
+						if normStr(extractJSONObjectString(existing, fk)) == k {
+							idx = i
+							exists = true
+							if rawPK, hasPK := existing[keyFields[0]]; hasPK && len(rawPK) > 0 {
+								item[keyFields[0]] = rawPK
+							}
+							break
+						}
+					}
+					if exists {
+						break
+					}
+				}
+			}
+		}
 		if !exists {
 			idxByKey[k] = len(merged)
 			merged = append(merged, item)
@@ -4291,12 +5078,22 @@ func mergeObjectSliceKV(curVal, remVal, keyField string, caseInsensitiveKey bool
 		if tRem.After(tCur) {
 			merged[idx] = item
 			changed = true
-		} else if tRem.Equal(tCur) && preferRemoteOnTie {
-			bCur, _ := json.Marshal(merged[idx])
-			bRem, _ := json.Marshal(item)
-			if string(bCur) != string(bRem) {
+		} else if tRem.Equal(tCur) {
+			curDel := hasJSONObjectDeletedAt(merged[idx])
+			remDel := hasJSONObjectDeletedAt(item)
+			if remDel && !curDel {
+				// Soft-delete wins ties to prevent deleted records from resurrecting.
 				merged[idx] = item
 				changed = true
+			} else if curDel && !remDel {
+				// Keep local soft-deleted tombstone on tie.
+			} else if preferRemoteOnTie {
+				bCur, _ := json.Marshal(merged[idx])
+				bRem, _ := json.Marshal(item)
+				if string(bCur) != string(bRem) {
+					merged[idx] = item
+					changed = true
+				}
 			}
 		}
 	}
@@ -4355,13 +5152,13 @@ func (s *Store) applyRemoteSettingOpTx(ctx context.Context, tx *sql.Tx, op domai
 				return false, false, false, nil
 			}
 		case "lessons_union":
-			mergedVal, didChange = mergeObjectSliceKV(curVal, remoteVal, "id", false, []string{"updatedAt", "createdAt"}, 0, hlcNewer)
+			mergedVal, didChange = mergeObjectSliceKV(curVal, remoteVal, "id", false, []string{"updatedAt", "deletedAt", "createdAt"}, 0, hlcNewer)
 		case "voice_samples_union":
-			mergedVal, didChange = mergeObjectSliceKV(curVal, remoteVal, "id", false, []string{"sentAt"}, 180, hlcNewer)
+			mergedVal, didChange = mergeObjectSliceKV(curVal, remoteVal, "id", false, []string{"deletedAt", "sentAt"}, 180, hlcNewer)
 		case "release_archives_union":
-			mergedVal, didChange = mergeObjectSliceKV(curVal, remoteVal, "version", true, []string{"updatedAt", "releasedAt"}, 200, hlcNewer)
+			mergedVal, didChange = mergeObjectSliceKV(curVal, remoteVal, "version", true, []string{"updatedAt", "deletedAt", "releasedAt"}, 200, hlcNewer)
 		case "split_jobs_union":
-			mergedVal, didChange = mergeObjectSliceKV(curVal, remoteVal, "taskId", false, []string{"updatedAt", "createdAt"}, 60, hlcNewer)
+			mergedVal, didChange = mergeObjectSliceKVKeys(curVal, remoteVal, []string{"taskSyncKey", "taskId"}, false, []string{"updatedAt", "deletedAt", "createdAt"}, 60, hlcNewer)
 		default:
 			didChange = !hasCur || curVal != remoteVal
 		}
@@ -4388,6 +5185,47 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 			var raw string
 			_ = tx.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
 			cfg, _ := decodeAppSettings(strings.TrimSpace(raw) != "", raw)
+			for _, cleared := range creds.ExplicitClear {
+				switch cleared {
+				case "didaToken":
+					cfg.DidaToken = ""
+					cfg.HasDidaToken = false
+				case "didaRefreshToken":
+					cfg.DidaRefreshToken = ""
+				case "didaTokenExpiresAt":
+					cfg.DidaTokenExpiresAt = ""
+				case "didaMcpHeaders":
+					cfg.DidaMCPHeaders = ""
+					cfg.HasDidaMCPHeaders = false
+				case "yunxiaoToken":
+					cfg.YunxiaoToken = ""
+					cfg.HasYunxiaoToken = false
+				case "dingTalkToken":
+					cfg.DingTalkToken = ""
+					cfg.HasDingTalkToken = false
+				case "dingTalkAppKey":
+					cfg.DingTalkAppKey = ""
+				case "dingTalkAppSecret":
+					cfg.DingTalkAppSecret = ""
+					cfg.HasDingTalkAppSecret = false
+				case "polishApiKey":
+					cfg.PolishAPIKey = ""
+					cfg.HasPolishAPIKey = false
+				case "cloudAiApiKey":
+					cfg.CloudAIAPIKey = ""
+					cfg.HasCloudAIAPIKey = false
+				default:
+					if strings.HasPrefix(cleared, "customAgentKey:") {
+						aid := strings.TrimPrefix(cleared, "customAgentKey:")
+						for i := range cfg.CustomAgents {
+							if cfg.CustomAgents[i].ID == aid {
+								cfg.CustomAgents[i].APIKey = ""
+								cfg.CustomAgents[i].HasAPIKey = false
+							}
+						}
+					}
+				}
+			}
 			if creds.DidaToken != "" {
 				cfg.DidaToken = creds.DidaToken
 			}
@@ -4493,6 +5331,7 @@ type attachmentBlobRefPayload struct {
 	Name                  string `json:"name"`
 	SizeBytes             int64  `json:"sizeBytes"`
 	MimeType              string `json:"mimeType,omitempty"`
+	BlobSHA256            string `json:"blobSha256,omitempty"`
 	CreatedAt             string `json:"createdAt"`
 	Deferred              bool   `json:"deferred,omitempty"`
 	EligibleForBlobUpload bool   `json:"eligibleForBlobUpload,omitempty"`
@@ -4576,13 +5415,137 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 		out = append(out, ops...)
 	}
 
+	// 1b. Active (unresolved) task_checkpoints (oldest unresolved per task, matching ActiveCheckpoint/ListTasks FIFO)
+	cpRows, err := tx.QueryContext(ctx, `SELECT task_id, payload_json, created_at FROM task_checkpoints WHERE resolved = 0 ORDER BY created_at ASC`)
+	if err == nil {
+		exportedCPTasks := make(map[string]bool)
+		for cpRows.Next() {
+			var tid, raw, createdStr string
+			if cpRows.Scan(&tid, &raw, &createdStr) != nil {
+				continue
+			}
+			if exportedCPTasks[tid] {
+				continue
+			}
+			te, ok := taskByID[tid]
+			if !ok {
+				continue
+			}
+			var cp domain.Checkpoint
+			if json.Unmarshal([]byte(raw), &cp) != nil || strings.TrimSpace(cp.ID) == "" {
+				continue
+			}
+			exportedCPTasks[tid] = true
+			cpTS := cp.CreatedAt
+			if cpTS.IsZero() && createdStr != "" {
+				cpTS, _ = time.Parse(time.RFC3339Nano, createdStr)
+			}
+			if cpTS.IsZero() {
+				cpTS = te.ts
+			}
+			cp.TaskID = te.syncKey
+			hlc := nextHistorical(cpTS)()
+			out = append(out, domain.SyncOp{
+				OpID:       s.nextOpID(hlc, hostID),
+				HLC:        hlc,
+				HostID:     hostID,
+				EntityType: "task",
+				EntityKey:  te.syncKey,
+				Field:      "active_checkpoint",
+				OpKind:     "set",
+				ValueJSON: marshalJSONString(checkpointSyncPayload{
+					Checkpoint: &cp,
+					Resolved:   false,
+				}),
+				CreatedAt: cpTS,
+			})
+		}
+		_ = cpRows.Close()
+	}
+
+	// 1c. task_runs: export active runs plus latest paused/review and latest delta-bearing
+	// projections per task sync_key so snapshots & newly joined hosts can restore HandoffTaskToLocal
+	// workspace deltas and retain referenced delta blobs during orphan GC.
+	runRows, err := tx.QueryContext(ctx, `
+SELECT run_id, sync_key, status, delta_blob_sha256, payload_json, updated_at
+FROM task_runs
+WHERE status IN ('running','needs_me','paused','review') OR delta_blob_sha256 != ''
+ORDER BY updated_at DESC, run_id DESC`)
+	if err == nil {
+		exportedRunIDs := make(map[string]bool)
+		hasPausedOrReviewByTask := make(map[string]bool)
+		hasDeltaByTask := make(map[string]bool)
+		for runRows.Next() {
+			var runID, sk, status, deltaSHA, raw, updStr string
+			if runRows.Scan(&runID, &sk, &status, &deltaSHA, &raw, &updStr) != nil {
+				continue
+			}
+			runID = strings.TrimSpace(runID)
+			if runID == "" || exportedRunIDs[runID] {
+				continue
+			}
+			sk = strings.TrimSpace(sk)
+			deltaSHA = strings.TrimSpace(deltaSHA)
+			isActive := status == string(domain.StatusRunning) || status == string(domain.StatusNeedsMe)
+			isPausedOrReview := status == string(domain.StatusPaused) || status == string(domain.StatusReview)
+			needForActive := isActive
+			needForPausedOrReview := isPausedOrReview && (sk == "" || !hasPausedOrReviewByTask[sk])
+			needForDelta := deltaSHA != "" && (sk == "" || !hasDeltaByTask[sk])
+			if !needForActive && !needForPausedOrReview && !needForDelta {
+				continue
+			}
+			var run domain.TaskRunProjection
+			if json.Unmarshal([]byte(raw), &run) != nil {
+				continue
+			}
+			if strings.TrimSpace(run.RunID) == "" {
+				run.RunID = runID
+			}
+			if strings.TrimSpace(run.SyncKey) == "" {
+				run.SyncKey = sk
+			}
+			exportedRunIDs[runID] = true
+			if sk != "" {
+				if isPausedOrReview {
+					hasPausedOrReviewByTask[sk] = true
+				}
+				if deltaSHA != "" {
+					hasDeltaByTask[sk] = true
+				}
+			}
+			ts := run.UpdatedAt
+			if ts.IsZero() && updStr != "" {
+				ts, _ = time.Parse(time.RFC3339Nano, updStr)
+			}
+			if ts.IsZero() {
+				ts = run.HeartbeatAt
+			}
+			hlc := strings.TrimSpace(run.HLC)
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			}
+			out = append(out, domain.SyncOp{
+				OpID:       s.nextOpID(hlc, hostID),
+				HLC:        hlc,
+				HostID:     hostID,
+				EntityType: "run",
+				EntityKey:  run.RunID,
+				Field:      "projection",
+				OpKind:     "set",
+				ValueJSON:  marshalJSONString(run),
+				CreatedAt:  ts,
+			})
+		}
+		_ = runRows.Close()
+	}
+
 	// 2. Attachments metadata with 30-day age & non-archived filter
-	attRows, err := tx.QueryContext(ctx, `SELECT id, task_id, name, size_bytes, mime_type, created_at FROM task_attachments ORDER BY created_at ASC`)
+	attRows, err := tx.QueryContext(ctx, `SELECT id, task_id, name, size_bytes, mime_type, blob_sha256, created_at FROM task_attachments ORDER BY created_at ASC`)
 	if err == nil {
 		for attRows.Next() {
-			var aid, tid, name, mime, createdStr string
+			var aid, tid, name, mime, blobSHA, createdStr string
 			var size int64
-			if attRows.Scan(&aid, &tid, &name, &size, &mime, &createdStr) != nil {
+			if attRows.Scan(&aid, &tid, &name, &size, &mime, &blobSHA, &createdStr) != nil {
 				continue
 			}
 			te, ok := taskByID[tid]
@@ -4609,6 +5572,7 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 					Name:                  name,
 					SizeBytes:             size,
 					MimeType:              mime,
+					BlobSHA256:            strings.ToLower(strings.TrimSpace(blobSHA)),
 					CreatedAt:             createdAt.UTC().Format(time.RFC3339Nano),
 					Deferred:              !eligible,
 					EligibleForBlobUpload: eligible,
@@ -4847,6 +5811,7 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 			chatSyncByID[id] = sess.SyncKey
 			sess.RepoPath = ""
 			sess.Running = false
+			sess.QueuedMessages = sanitizeChatQueuedMessagesForSync(sess.QueuedMessages)
 			ts := sess.UpdatedAt
 			if ts.IsZero() {
 				ts, _ = time.Parse(chatSortTimeLayout, updStr)
@@ -5201,6 +6166,16 @@ func (s *Store) ResetSyncableTablesForSpaceJoin(ctx context.Context) error {
 			return fmt.Errorf("store: reset table %s: %w", tbl, err)
 		}
 	}
+	sharedKeys := make([]string, 0, len(sharedKVWhitelist))
+	for k := range sharedKVWhitelist {
+		sharedKeys = append(sharedKeys, k)
+	}
+	sort.Strings(sharedKeys)
+	for _, k := range sharedKeys {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kv_settings WHERE key = ?`, k); err != nil {
+			return fmt.Errorf("store: reset shared kv %s: %w", k, err)
+		}
+	}
 	return tx.Commit()
 }
 
@@ -5406,6 +6381,38 @@ func (s *Store) ListReferencedBlobHashes(ctx context.Context) (map[string]bool, 
 	_ = opRows.Close()
 	if err := opRows.Err(); err != nil {
 		return nil, err
+	}
+
+	// 4. chat_messages (attachments[].blobSha256)
+	chatRows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_messages WHERE payload_json LIKE '%blobSha256%'`)
+	if err == nil {
+		for chatRows.Next() {
+			var payloadJSON string
+			if sErr := chatRows.Scan(&payloadJSON); sErr != nil {
+				continue
+			}
+			var parsed any
+			if json.Unmarshal([]byte(payloadJSON), &parsed) == nil {
+				collectBlobHashesFromJSONValue(parsed, refs)
+			}
+		}
+		_ = chatRows.Close()
+	}
+
+	// 5. chat_sessions (queuedMessages[].attachments[].blobSha256)
+	chatSessRows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_sessions WHERE payload_json LIKE '%blobSha256%'`)
+	if err == nil {
+		for chatSessRows.Next() {
+			var payloadJSON string
+			if sErr := chatSessRows.Scan(&payloadJSON); sErr != nil {
+				continue
+			}
+			var parsed any
+			if json.Unmarshal([]byte(payloadJSON), &parsed) == nil {
+				collectBlobHashesFromJSONValue(parsed, refs)
+			}
+		}
+		_ = chatSessRows.Close()
 	}
 
 	return refs, nil

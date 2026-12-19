@@ -164,6 +164,7 @@ type Scheduler struct {
 	lastSmartRec         *domain.SmartRecommendResult
 	inspectDesktopFn     func(context.Context, domain.StationID, string, string) (agents.DesktopSessionInfo, error)
 	closeDesktopFn       func(context.Context, domain.StationID, string, agents.OrcaRecoveryRequest) error
+	sendDingTalkReplyFn  func(context.Context, domain.AppSettings, domain.DingTalkReplyRequest, func(string) error) (domain.DingTalkReplyResult, error)
 
 	// Configurable thresholds (defaults per §§4.4–4.5, overridable in unit tests)
 	StallThreshold         time.Duration
@@ -762,11 +763,123 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 			}
 		}
 		if yxReady {
-			go s.CheckYunxiaoComments(ctx)
+			go s.checkYunxiaoComments(ctx, true)
 			go s.RefreshTrackedSplitParents(ctx, false)
 		}
 	}
 	return merged
+}
+
+// SyncSourcesBackground performs lease-guarded background synchronization on app startup so multiple
+// hosts booting concurrently in the same Sync Space do not hammer Dida365 / Yunxiao / comment pollers.
+// Explicit manual user syncs continue to use SyncSources (which bypasses worker leases).
+func (s *Scheduler) SyncSourcesBackground(ctx context.Context) {
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	cfg, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return
+	}
+	var wg sync.WaitGroup
+	if cfg.EffectiveFeatures().Dida365 && sources.IsSourceConfigured(cfg, "dida365") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.SyncSourceByID(ctx, "dida365")
+		}()
+	}
+	if cfg.EffectiveFeatures().YunxiaoSource && sources.IsSourceConfigured(cfg, "yunxiao") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.SyncSourceByID(ctx, "yunxiao")
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return
+	}
+	// Refresh local DingTalk source status entry without acquiring external network leases.
+	var jobs []domain.DingTalkJobHealth
+	var dt domain.SourceStatus
+	if cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws" {
+		rt := s.dtWorker.Status(cfg)
+		dt = domain.SourceStatus{
+			ID:        "dingtalk_t3",
+			Name:      "钉钉消息直收",
+			Ready:     rt.Running && rt.LastError == "",
+			ItemCount: rt.CreatedCount,
+			Detail:    fmt.Sprintf("星舵直收 · %s（本次已判定 %d 条）", rt.ScheduleText, rt.HandledCount),
+			Reason:    rt.LastError,
+		}
+		if !rt.Running && rt.LastError == "" {
+			hasDws := sources.FindDWSBinary(cfg.DWSPath) != ""
+			dt.Ready = hasDws
+			if hasDws {
+				dt.Detail = fmt.Sprintf("星舵直收就绪 · %s", rt.ScheduleText)
+			} else if strings.TrimSpace(cfg.DWSPath) == "" {
+				dt.Unconfigured = true
+				dt.Detail = "未接入（可选，可在「设置 → 钉钉」按需安装）"
+			}
+		}
+	} else if cfg.DingTalkMode == "mcp" {
+		dt = domain.SourceStatus{ID: "dingtalk_t3", Name: "钉钉 MCP 直连", Endpoint: strings.TrimSpace(cfg.DingTalkMCPEndpoint)}
+		if dt.Endpoint == "" {
+			dt.Unconfigured = true
+			dt.Detail = "未接入（可选，可在「设置 → 钉钉」填写 MCP 端点）"
+		} else {
+			dt.Ready = true
+			dt.Detail = "钉钉 MCP 端点已配置"
+		}
+	} else {
+		jobs, _ = probe.ReadT3DingTalkHealth(cfg.T3DBPath)
+		dtName := "钉钉定时同步链路"
+		if cfg.EffectiveFeatures().Dida365 {
+			dtName = "钉钉→滴答同步链路"
+		}
+		dt = domain.SourceStatus{ID: "dingtalk_t3", Name: dtName}
+		if len(jobs) > 0 {
+			totalRuns := 0
+			allOK := true
+			for _, j := range jobs {
+				totalRuns += j.RunCount
+				if !j.Enabled || (j.LastRunStatus != "" && j.LastRunStatus != "succeeded") {
+					allOK = false
+				}
+			}
+			dt.Ready = allOK
+			dt.ItemCount = len(jobs)
+			dt.Detail = fmt.Sprintf("已复用 %d 条 T3 定时任务（累计 %d 次）", len(jobs), totalRuns)
+			if !allOK {
+				dt.Reason = "部分定时任务未启用或最近一次执行异常"
+			}
+		} else {
+			dt.Reason = "未检测到 T3 Code 定时任务"
+		}
+	}
+	s.mu.Lock()
+	replaced := false
+	for i := range s.sourceStatus {
+		if s.sourceStatus[i].ID == "dingtalk_t3" {
+			s.sourceStatus[i] = dt
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.sourceStatus = append(s.sourceStatus, dt)
+	}
+	s.dingTalkJobs = jobs
+	s.mu.Unlock()
+
+	s.initialSyncDone.Store(true)
+	s.refreshTrayBadge(ctx)
+	s.emit("state:changed", nil)
+	if ctx.Err() == nil && cfg.EffectiveFeatures().YunxiaoSource && sources.IsSourceConfigured(cfg, "yunxiao") {
+		go s.CheckYunxiaoComments(ctx)
+		go s.refreshTrackedSplitParentsBackground(ctx)
+	}
 }
 
 // SyncSourceByID synchronizes one source ("dida365" or "yunxiao") on its own real-time/custom cadence without waiting for other sources.
@@ -783,6 +896,17 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 		delete(s.syncInFlightByID, adapterID)
 		s.mu.Unlock()
 	}()
+
+	switch adapterID {
+	case "dida365":
+		if !s.tryAcquireSyncLease(ctx, "worker:dida365_poll", 2*time.Minute) {
+			return
+		}
+	case "yunxiao":
+		if !s.tryAcquireSyncLease(ctx, "worker:yunxiao_poll", 5*time.Minute) {
+			return
+		}
+	}
 
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil {
@@ -829,13 +953,17 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 		if time.Since(time.Unix(s.yxCommentLastRun.Load(), 0)) >= 45*time.Second {
 			go s.CheckYunxiaoComments(ctx)
 		}
-		go s.RefreshTrackedSplitParents(ctx, false)
+		go s.refreshTrackedSplitParentsBackground(ctx)
 	}
 }
 
 // CheckYunxiaoComments polls remote comments for open Yunxiao tasks, updates local SQLite in place,
 // pushes live UI updates, and notifies the user with desktop toast + sound when others add or edit comments.
 func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
+	s.checkYunxiaoComments(ctx, false)
+}
+
+func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -843,12 +971,15 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 		return
 	}
 	defer s.yxCommentSyncInFlight.Store(false)
-	s.yxCommentLastRun.Store(time.Now().Unix())
 
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil || !sources.IsSourceConfigured(cfg, "yunxiao") {
 		return
 	}
+	if !bypassLease && !s.tryAcquireSyncLease(ctx, "worker:yunxiao_comments", 2*time.Minute) {
+		return
+	}
+	s.yxCommentLastRun.Store(time.Now().Unix())
 	tasks, err := s.store.ListTasksLight(ctx)
 	if err != nil {
 		return
@@ -921,22 +1052,40 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 				snippet   string
 			)
 			_, _ = s.store.UpdateTaskQuiet(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-				// First check on a task with no persisted comments yet: silently seed baseline without bumping UpdatedAt or notification storm.
-				if !wasSeeded && len(cur.Comments) == 0 {
+				var preservedLocal []domain.TaskComment
+				var prevRemote []domain.TaskComment
+				for _, c := range cur.Comments {
+					if c.Source == "dingtalk_reply" {
+						preservedLocal = append(preservedLocal, c)
+					} else {
+						prevRemote = append(prevRemote, c)
+					}
+				}
+				mergedComments := func(rem []domain.TaskComment) []domain.TaskComment {
+					if len(preservedLocal) == 0 {
+						return rem
+					}
+					out := make([]domain.TaskComment, 0, len(preservedLocal)+len(rem))
+					out = append(out, preservedLocal...)
+					out = append(out, rem...)
+					return out
+				}
+				// First check on a task with no persisted remote comments yet: silently seed baseline without bumping UpdatedAt or notification storm.
+				if !wasSeeded && len(prevRemote) == 0 {
 					if len(remote) == 0 {
 						return false, nil
 					}
-					cur.Comments = remote
+					cur.Comments = mergedComments(remote)
 					seededNow = true
 					return true, nil
 				}
-				changed, a, k, sn := sources.DiffRemoteComments(cur.Comments, remote)
+				changed, a, k, sn := sources.DiffRemoteComments(prevRemote, remote)
 				if !changed {
 					return false, nil
 				}
 				didChange = true
 				author, kind, snippet = a, k, sn
-				cur.Comments = remote
+				cur.Comments = mergedComments(remote)
 				cur.UpdatedAt = time.Now().UTC()
 				return true, nil
 			})
@@ -979,13 +1128,27 @@ func (s *Scheduler) CheckYunxiaoComments(ctx context.Context) {
 
 // CreateTask creates a new task locally, and optionally pushes it immediately to Dida365 or Yunxiao (two-way sync).
 func (s *Scheduler) CreateTask(ctx context.Context, targetSource, title, desc, due, projectID string, priority int, isCode bool) (*domain.Task, error) {
+	return s.CreateTaskWithSyncKey(ctx, targetSource, title, desc, due, projectID, priority, isCode, "")
+}
+
+// CreateTaskWithSyncKey creates a new task with an optional caller-supplied SyncKey for cross-host failover idempotency.
+// When syncKey already maps to an existing local/synced task, the existing task is returned without creating a duplicate.
+func (s *Scheduler) CreateTaskWithSyncKey(ctx context.Context, targetSource, title, desc, due, projectID string, priority int, isCode bool, syncKey string) (*domain.Task, error) {
+	syncKey = strings.TrimSpace(syncKey)
+	if syncKey != "" && s.store != nil {
+		if existID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, syncKey); rErr == nil && strings.TrimSpace(existID) != "" {
+			if existTask, gErr := s.store.GetTask(ctx, existID); gErr == nil && existTask != nil {
+				return existTask, nil
+			}
+		}
+	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return nil, errors.New("任务标题不能为空")
 	}
 	id := "loc_" + uuid.NewString()[:8]
 	t := domain.Task{
-		ID: id, Source: domain.SourceLocal, ExternalID: id, SourceLabel: "本地临时任务",
+		ID: id, SyncKey: syncKey, Source: domain.SourceLocal, ExternalID: id, SourceLabel: "本地临时任务",
 		SourceProjectID: strings.TrimSpace(projectID),
 		Title: title, Description: strings.TrimSpace(desc), DueAt: strings.TrimSpace(due),
 		Priority: priority, IsCodeTask: isCode,
@@ -1007,6 +1170,9 @@ func (s *Scheduler) CreateTask(ctx context.Context, targetSource, title, desc, d
 		}
 		t = created
 		t.ID = "tsk_" + uuid.NewString()[:8]
+		if syncKey != "" && strings.TrimSpace(t.SyncKey) == "" {
+			t.SyncKey = syncKey
+		}
 	}
 	if err := s.store.SaveTask(ctx, t); err != nil {
 		return nil, err
@@ -1132,6 +1298,25 @@ func (s *Scheduler) GetLiveOrStoredScreenWithSeq(ctx context.Context, taskID str
 		s.resetSentScreenLocked(taskID)
 	}
 	s.mu.Unlock()
+	return scr, seq
+}
+
+// GetLiveOrStoredScreenReadOnly returns the freshest terminal screen and current seq WITHOUT
+// mutating Desktop WebView's delta/dock cursor (lastSentMainHash / lastSentSeq), so remote
+// peer polling or mobile reads never disrupt local desktop streaming.
+func (s *Scheduler) GetLiveOrStoredScreenReadOnly(ctx context.Context, taskID string) (string, uint64) {
+	s.mu.Lock()
+	scr := s.livePickerScreens[taskID]
+	if scr == "" {
+		scr = s.liveScreens[taskID]
+	}
+	seq := s.lastSentSeq[taskID]
+	s.mu.Unlock()
+	if scr == "" && s.store != nil {
+		if dbScr, err := s.store.GetTaskScreen(ctx, taskID); err == nil {
+			scr = dbScr
+		}
+	}
 	return scr, seq
 }
 
@@ -1717,7 +1902,7 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		taskForClose := *updated
 		taskForClose.SourceStatusID = preEditSnap.SourceStatusID
 		taskForClose.SourceStatus = preEditSnap.SourceStatus
-		rID, rName, wbErr := s.syncer.CloseRemoteTask(ctx, cfg, taskForClose, "", updated.SourceStatusID, updated.SourceStatus)
+		rID, rName, wbErr := s.closeRemoteTaskGuarded(ctx, cfg, taskForClose, "", updated.SourceStatusID, updated.SourceStatus)
 		if wbErr != nil {
 			_, _ = s.store.UpdateTask(ctx, updated.ID, func(cur *domain.Task) (bool, error) {
 				cur.WritebackStatus = domain.WritebackFailed
@@ -2617,10 +2802,49 @@ func (s *Scheduler) AddTaskCommentWithReply(ctx context.Context, taskID, content
 			ReplyToAuthor: replyToAuthor,
 		}
 	} else {
+		taskSyncKey := taskCanonicalSyncKey(*t)
+		wbKey := "comment_wb:" + taskSyncKey + ":" + syncShortHash(finalContent)
+		const commentDedupWindow = 2 * time.Minute
+		findExistingComment := func() domain.TaskComment {
+			for _, existing := range t.Comments {
+				if strings.TrimSpace(existing.Content) == finalContent {
+					return existing
+				}
+			}
+			return domain.TaskComment{
+				ID:            "dup_c_" + syncShortHash(wbKey),
+				Author:        "我",
+				Content:       finalContent,
+				CreatedAt:     nowTime.Local().Format("01-02 15:04"),
+				CreatedAtMs:   nowTime.UnixMilli(),
+				Source:        string(t.Source),
+				IsMine:        true,
+				ReplyToID:     strings.TrimSpace(replyToID),
+				ReplyToAuthor: replyToAuthor,
+			}
+		}
+		releaseLease, won := s.acquireShortSyncLease(ctx, "comment_wb:"+taskSyncKey, 30*time.Second)
+		if !won {
+			if s.store != nil {
+				if already, hErr := s.store.HasRecentWritebackKey(ctx, wbKey, commentDedupWindow); hErr == nil && already {
+					return findExistingComment(), nil
+				}
+			}
+			return domain.TaskComment{}, errors.New("另一台主机正在同步发表该任务的评论，请稍后重试")
+		}
+		defer releaseLease()
+		if s.store != nil {
+			if already, hErr := s.store.HasRecentWritebackKey(ctx, wbKey, commentDedupWindow); hErr == nil && already {
+				return findExistingComment(), nil
+			}
+		}
 		var rErr error
 		comment, rErr = s.syncer.AddRemoteComment(ctx, cfg, *t, finalContent)
 		if rErr != nil {
 			return domain.TaskComment{}, rErr
+		}
+		if s.store != nil {
+			_ = s.store.RecordWritebackSuccess(ctx, wbKey, t.ID, t.Source, t.ExternalID, finalContent)
 		}
 		if comment.CreatedAtMs == 0 {
 			comment.CreatedAtMs = nowTime.UnixMilli()
@@ -2848,7 +3072,7 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		!(t.Source == domain.SourceDingTalkDida && strings.TrimSpace(t.SourceProjectID) == "")
 	if canSyncRemote {
 		cfg, _ := s.store.LoadSettings(ctx)
-		rID, rName, cErr := s.syncer.CloseRemoteTask(ctx, cfg, *t, note, resID, resName)
+		rID, rName, cErr := s.closeRemoteTaskGuarded(ctx, cfg, *t, note, resID, resName)
 		if cErr != nil {
 			return cErr
 		}
@@ -2961,7 +3185,7 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		s.emit("state:changed", nil)
 	}
 	if targetSt == domain.StatusDone {
-		go s.TriggerDependentTasks(context.Background(), taskID)
+		go s.TriggerDependentTasks(withExplicitLocalDepTrigger(context.Background()), taskID)
 	}
 	return batchErr
 }
@@ -3028,7 +3252,7 @@ func (s *Scheduler) finalizeBatchSubtasks(
 				hostRemoteUpdated = true
 				hostWBKey = batch.WritebackKey
 				if hostWBKey == "" {
-					hostWBKey = fmt.Sprintf("%s:%s:%s", batch.Source, batch.ExternalID, batch.ID)
+					hostWBKey = taskCanonicalSyncKey(batch)
 				}
 				hostCopy := batch
 				hostCopy.WritebackKey = hostWBKey
@@ -3036,7 +3260,7 @@ func (s *Scheduler) finalizeBatchSubtasks(
 				var wbErr error
 				if useCloseAPI {
 					var cID, cName string
-					cID, cName, wbErr = s.syncer.CloseRemoteTask(ctx, cfg, hostCopy, note, rID, rName)
+					cID, cName, wbErr = s.closeRemoteTaskGuarded(ctx, cfg, hostCopy, note, rID, rName)
 					if cID != "" {
 						rID = cID
 					}
@@ -3117,11 +3341,11 @@ func (s *Scheduler) finalizeBatchSubtasks(
 		if canRemote {
 			wroteAny = true
 			if sub.WritebackKey == "" {
-				sub.WritebackKey = fmt.Sprintf("%s:%s:%s", sub.Source, sub.ExternalID, sub.ID)
+				sub.WritebackKey = taskCanonicalSyncKey(*sub)
 			}
 			if useCloseAPI {
 				var cID, cName string
-				cID, cName, wbErr = s.syncer.CloseRemoteTask(ctx, cfg, *sub, note, rID, rName)
+				cID, cName, wbErr = s.closeRemoteTaskGuarded(ctx, cfg, *sub, note, rID, rName)
 				if cID != "" {
 					rID = cID
 				}
@@ -5479,19 +5703,94 @@ func (s *Scheduler) ListDingTalkGroupMembers(ctx context.Context, groupID, group
 // SendDingTalkReply delivers a user-confirmed reply via dws or falls back to clipboard + DingTalk launch.
 func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkReplyRequest, copyAndOpen func(string) error) (domain.DingTalkReplyResult, error) {
 	cfg, _ := s.store.LoadSettings(ctx)
+
+	taskID := strings.TrimSpace(req.TaskID)
+	var taskMeta *domain.Task
+	taskSyncKey := ""
+	if taskID != "" && s.store != nil {
+		if meta, mErr := s.store.GetTaskMeta(ctx, taskID); mErr == nil && meta != nil {
+			taskMeta = meta
+			taskSyncKey = taskCanonicalSyncKey(*meta)
+		}
+	}
+	if taskSyncKey == "" {
+		taskSyncKey = firstNonEmpty(taskID, strings.TrimSpace(req.TargetID), strings.TrimSpace(req.Target), "adhoc")
+	}
+
+	hashInput := strings.TrimSpace(req.Content)
+	if len(req.Attachments) > 0 {
+		parts := make([]string, 0, len(req.Attachments))
+		for _, a := range req.Attachments {
+			parts = append(parts, strings.TrimSpace(a.Name)+"|"+strings.TrimSpace(a.Path))
+		}
+		if hashInput == "" {
+			hashInput = "attachments:" + strings.Join(parts, ",")
+		} else {
+			hashInput += "\x00att:" + strings.Join(parts, ",")
+		}
+	}
+	dedupKey := fmt.Sprintf("dt_reply:%s:%s:%s", taskSyncKey, strings.TrimSpace(req.RefMsgID), syncShortHash(hashInput))
+	const dtReplyDedupWindow = 2 * time.Minute
+
+	releaseLease, won := s.acquireShortSyncLease(ctx, "dt_reply:"+taskSyncKey, 30*time.Second)
+	if !won {
+		if s.store != nil {
+			if already, hErr := s.store.HasRecentWritebackKey(ctx, dedupKey, dtReplyDedupWindow); hErr == nil && already {
+				return domain.DingTalkReplyResult{
+					Sent:    true,
+					Method:  "idempotent_skip",
+					Target:  req.Target,
+					Message: "该钉钉回复刚刚已发送，已跳过重复发送。",
+				}, nil
+			}
+		}
+		return domain.DingTalkReplyResult{}, errors.New("另一台主机正在发送该任务的钉钉回复，请稍后再试")
+	}
+	defer releaseLease()
+
+	if s.store != nil {
+		if already, hErr := s.store.HasRecentWritebackKey(ctx, dedupKey, dtReplyDedupWindow); hErr == nil && already {
+			return domain.DingTalkReplyResult{
+				Sent:    true,
+				Method:  "idempotent_skip",
+				Target:  req.Target,
+				Message: "该钉钉回复刚刚已发送，已跳过重复发送。",
+			}, nil
+		}
+	}
+
 	// Mark StarHelm-sent replies as excluded BEFORE sending so neither immediate DingTalk stream echoes
 	// nor future history scans ever ingest them into "My Voice" (prevents self-reinforcing overfitting).
 	if strings.TrimSpace(req.Content) != "" {
 		s.MarkDingTalkVoiceExcluded(ctx, "", req.Content)
 	}
-	res, err := sources.SendDingTalkReply(ctx, cfg, req, copyAndOpen)
+	sendFn := s.sendDingTalkReplyFn
+	if sendFn == nil {
+		sendFn = sources.SendDingTalkReply
+	}
+	res, err := sendFn(ctx, cfg, req, copyAndOpen)
 	if err != nil {
 		return res, err
 	}
 	if res.Sent && strings.TrimSpace(res.MessageID) != "" {
 		s.MarkDingTalkVoiceExcluded(ctx, res.MessageID, req.Content)
 	}
-	if strings.TrimSpace(req.TaskID) != "" {
+	bodyPreview := strings.TrimSpace(req.Content)
+	if bodyPreview == "" && res.SentAttachments > 0 {
+		bodyPreview = fmt.Sprintf("发送了 %d 个文件/图片", res.SentAttachments)
+	}
+	if res.Sent && s.store != nil {
+		srcKind := domain.SourceDingTalkDida
+		extID := strings.TrimSpace(req.RefMsgID)
+		if taskMeta != nil {
+			srcKind = taskMeta.Source
+			if strings.TrimSpace(taskMeta.ExternalID) != "" {
+				extID = taskMeta.ExternalID
+			}
+		}
+		_ = s.store.RecordWritebackSuccess(ctx, dedupKey, taskID, srcKind, extID, bodyPreview)
+	}
+	if taskID != "" {
 		modeStr := "群聊"
 		if strings.EqualFold(req.TargetMode, "dm") {
 			modeStr = "单聊"
@@ -5542,14 +5841,41 @@ func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkRe
 		if len(extras) > 0 {
 			extraTag = " · " + strings.Join(extras, " ")
 		}
-		bodyPreview := strings.TrimSpace(req.Content)
-		if bodyPreview == "" && res.SentAttachments > 0 {
-			bodyPreview = fmt.Sprintf("发送了 %d 个文件/图片", res.SentAttachments)
-		}
+		stepTitle := fmt.Sprintf("[%s · %s %s%s] %s", prefix, modeStr, req.Target, extraTag, bodyPreview)
 		_, _ = s.store.AppendStep(ctx, domain.StepEvent{
-			TaskID: req.TaskID, RunID: "dingtalk_reply", Kind: "USER",
-			Title: fmt.Sprintf("[%s · %s %s%s] %s", prefix, modeStr, req.Target, extraTag, bodyPreview),
+			TaskID: taskID, RunID: "dingtalk_reply", Kind: "USER",
+			Title: stepTitle,
 		})
+		if res.Sent && s.store != nil {
+			hostName := s.syncSelfHostName()
+			crossHostPrefix := "已回复钉钉"
+			author := "我"
+			if hostName != "" {
+				crossHostPrefix = "已在 " + hostName + " 回复钉钉"
+				author = "我 (" + hostName + ")"
+			}
+			commentID := "dt_reply_" + syncShortHash(dedupKey)
+			commentText := fmt.Sprintf("[%s · %s %s%s] %s", crossHostPrefix, modeStr, req.Target, extraTag, bodyPreview)
+			nowC := time.Now()
+			_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+				for _, existing := range cur.Comments {
+					if existing.ID == commentID {
+						return false, nil
+					}
+				}
+				cur.Comments = append([]domain.TaskComment{{
+					ID:          commentID,
+					Author:      author,
+					Content:     commentText,
+					CreatedAt:   nowC.Local().Format("01-02 15:04"),
+					CreatedAtMs: nowC.UnixMilli(),
+					Source:      "dingtalk_reply",
+					SourceMsgID: strings.TrimSpace(res.MessageID),
+					IsMine:      true,
+				}}, cur.Comments...)
+				return true, nil
+			})
+		}
 		s.emit("state:changed", nil)
 	}
 	return res, nil
@@ -5659,6 +5985,175 @@ func (s *Scheduler) isTargetedToOtherHost(targetHostID string) bool {
 func syncShortHash(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:8])
+}
+
+func taskCanonicalSyncKey(t domain.Task) string {
+	if sk := strings.TrimSpace(t.SyncKey); sk != "" {
+		return sk
+	}
+	return store.ComputeTaskSyncKey(t)
+}
+
+// tryAcquireSyncLease acquires a distributed worker lease for background polling loops.
+// When multi-host sync is disabled (or syncCoord is nil), it returns true so single-host mode is unaffected.
+// Worker leases are intentionally retained until natural TTL expiry so peer hosts skip redundant polls in the same window.
+func (s *Scheduler) tryAcquireSyncLease(ctx context.Context, logicalName string, ttl time.Duration) bool {
+	coord := s.activeSyncCoord()
+	if coord == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	aCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_, won, err := coord.AcquireLease(aCtx, logicalName, logicalName, ttl)
+	cancel()
+	return won && err == nil
+}
+
+// acquireShortSyncLease acquires a short-lived critical-section lease (e.g. remote close, DingTalk reply, dependency trigger)
+// and returns a release closure that must be deferred by the caller.
+func (s *Scheduler) acquireShortSyncLease(ctx context.Context, logicalName string, ttl time.Duration) (func(), bool) {
+	coord := s.activeSyncCoord()
+	if coord == nil {
+		return func() {}, true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	aCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	tok, won, err := coord.AcquireLease(aCtx, logicalName, logicalName, ttl)
+	cancel()
+	if !won || err != nil {
+		return nil, false
+	}
+	return func() {
+		if tok == nil {
+			return
+		}
+		c := s.activeSyncCoord()
+		if c == nil {
+			return
+		}
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rCancel()
+		_ = c.ReleaseLease(rCtx, tok)
+	}, true
+}
+
+func (s *Scheduler) refreshTrackedSplitParentsBackground(ctx context.Context) {
+	if !s.tryAcquireSyncLease(ctx, "worker:split_refresh", 3*time.Minute) {
+		return
+	}
+	s.RefreshTrackedSplitParents(ctx, false)
+}
+
+// closeRemoteTaskGuarded serializes concurrent cross-host CloseRemoteTask calls with a short distributed lease
+// and relies on Syncer's writeback_ledger idempotency key to prevent duplicate remote close/comment calls.
+func (s *Scheduler) closeRemoteTaskGuarded(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
+	if task.Source == domain.SourceLocal || task.ExternalID == "" || sources.IsPureNativeDingTalk(task) ||
+		((task.Source == domain.SourceDida || task.Source == domain.SourceDingTalkDida) && !cfg.EffectiveFeatures().Dida365) {
+		return targetStatusID, targetStatusName, nil
+	}
+	taskSyncKey := taskCanonicalSyncKey(task)
+	wbKey := sources.CloseWritebackKey(task, targetStatusID, note)
+	releaseLease, won := s.acquireShortSyncLease(ctx, "wb_close:"+taskSyncKey, 45*time.Second)
+	if !won {
+		if s.store != nil {
+			if already, hErr := s.store.HasWritebackKey(ctx, wbKey); hErr == nil && already {
+				return targetStatusID, targetStatusName, nil
+			}
+		}
+		return "", "", errors.New("另一台主机正在同步关闭该远端任务，请稍后重试")
+	}
+	defer releaseLease()
+	return s.syncer.CloseRemoteTask(ctx, cfg, task, note, targetStatusID, targetStatusName)
+}
+
+// AbortLocalRunIfActive stops any locally running agent session, PTY, and task execution lease for taskID
+// without modifying the persisted task status/phase in SQLite (preserving remote terminal states such as
+// done, cancelled, archived, or shelved synced from another host).
+func (s *Scheduler) AbortLocalRunIfActive(ctx context.Context, taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if s == nil || taskID == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	h := s.sessions[taskID]
+	runID := s.activeRunID[taskID]
+	ptyH := s.livePTYs[taskID]
+	leaseTok := s.taskLeases[taskID]
+	scr := s.liveScreens[taskID]
+	termBurst := s.termBurstActive[taskID]
+	hasLocal := h != nil || runID != "" || ptyH != nil || leaseTok != nil || termBurst
+	if !hasLocal {
+		s.mu.Unlock()
+		return
+	}
+	if runID != "" {
+		s.abortedRuns[runID] = time.Now()
+		delete(s.reattachRuns, runID)
+	}
+	delete(s.sessions, taskID)
+	delete(s.activeRunID, taskID)
+	delete(s.lastStepTouch, taskID)
+	delete(s.pendingResumePrompt, taskID)
+	delete(s.pendingSubtaskPrompt, taskID)
+	delete(s.pendingReattachMeta, taskID)
+	delete(s.livePickerScreens, taskID)
+	s.pruneDesktopTaskMapsLocked(taskID)
+	if termBurst {
+		s.termBurstHotUntil[taskID] = time.Time{}
+		s.termBurstUntil[taskID] = time.Time{}
+		s.termBurstGen[taskID]++
+		if wakeCh := s.termBurstWake[taskID]; wakeCh != nil {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		}
+	} else {
+		delete(s.liveScreens, taskID)
+	}
+	s.mu.Unlock()
+
+	if scr != "" && s.store != nil {
+		_ = s.store.SaveTaskScreen(ctx, taskID, scr)
+	}
+	if s.store != nil {
+		_ = s.store.ResolveAllCheckpoints(ctx, taskID, "任务已由其他主机结束，本机残留运行已中止")
+	}
+	if h != nil {
+		_ = h.Abort()
+	}
+	if ptyH != nil {
+		s.closeManagedPTY(ctx, taskID)
+	}
+	s.releaseTaskLease(ctx, taskID)
+	if leaseTok == nil {
+		if coord := s.activeSyncCoord(); coord != nil && s.store != nil {
+			if meta, mErr := s.store.GetTaskMeta(ctx, taskID); mErr == nil && meta != nil {
+				leaseName := "task:" + taskCanonicalSyncKey(*meta)
+				if coord.IsLeaseHeldBySelf(leaseName) {
+					rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = coord.ReleaseLease(rCtx, &domain.SyncLeaseToken{
+						LogicalName: leaseName,
+						OwnerHostID: coord.SelfHostID(),
+					})
+					rCancel()
+				}
+			}
+		}
+	}
+	if h != nil || runID != "" || ptyH != nil {
+		s.PromoteQueue(ctx)
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
 }
 
 func formatTaskLeaseHeldErr(title string, tok *domain.SyncLeaseToken, t *domain.Task, err error) error {
@@ -10497,7 +10992,7 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 	}
 	go s.notifySplitParentsOnChildDone(context.Background(), t.ID, t.ExternalID, t.SourceStatus)
 	if t.Status == domain.StatusDone {
-		go s.TriggerDependentTasks(context.Background(), t.ID)
+		go s.TriggerDependentTasks(withExplicitLocalDepTrigger(context.Background()), t.ID)
 	}
 
 	// Task has entered StatusDone: close the Orca / T3 Code agent session opened for this task.
@@ -10549,7 +11044,7 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 
 	wbKey := t.WritebackKey
 	if wbKey == "" {
-		wbKey = fmt.Sprintf("%s:%s:%s", t.Source, t.ExternalID, t.ID)
+		wbKey = taskCanonicalSyncKey(*t)
 	}
 	t.WritebackKey = wbKey
 	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
@@ -10603,7 +11098,7 @@ func (s *Scheduler) refreshDoneTaskGitFilesAsync(taskID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	cur, err := s.store.GetTask(ctx, taskID)
-	if err != nil || cur == nil {
+	if err != nil || cur == nil || s.isOwnedByOtherHost(cur.OwnerHostID) {
 		return
 	}
 	fresh := s.CollectTaskGitChanges(ctx, cur)
@@ -11002,6 +11497,9 @@ func (s *Scheduler) ResetTaskToInbox(ctx context.Context, taskID string) error {
 		postTxHasHost = hasHostSubtask(cur.Subtasks, cur.ID)
 		postTxSubtasks = append([]domain.BatchSubtask(nil), cur.Subtasks...)
 		cur.Status = domain.StatusInbox
+		cur.OwnerHostID = ""
+		cur.OwnerHostName = ""
+		cur.TargetHostID = ""
 		cur.ManuallyArchived = false
 		cur.QueueOrder = 0
 		cur.ActiveRunID = ""
@@ -11604,6 +12102,10 @@ func (s *Scheduler) ReopenTask(ctx context.Context, taskID, targetStatus string)
 	if updated == nil {
 		return nil, errors.New("任务不存在")
 	}
+	if prevStatus == domain.StatusDone || prevStatus == domain.StatusCancelled {
+		// Clear stale writeback ledger so re-closing a reopened task writes back cleanly to Yunxiao/Dida.
+		_ = s.store.DeleteWritebackKeysForTask(ctx, updated.ID)
+	}
 	if detachedParentBatchID != "" {
 		// Clear stale writeback ledger so completing this independently reopened task again writes back cleanly.
 		_ = s.store.DeleteWritebackKeysForTask(ctx, updated.ID)
@@ -12173,6 +12675,9 @@ func (s *Scheduler) UnarchiveTask(ctx context.Context, taskID, targetStatus stri
 
 // AutoArchiveStaleHistory automatically archives finished/failed/cancelled tasks older than cfg.AutoArchiveDays.
 func (s *Scheduler) AutoArchiveStaleHistory(ctx context.Context, now time.Time) int {
+	if !s.tryAcquireSyncLease(ctx, "worker:auto_archive", 5*time.Minute) {
+		return 0
+	}
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil || cfg.AutoArchiveDays <= 0 {
 		return 0
@@ -12238,6 +12743,9 @@ func (s *Scheduler) BuildQuitPlan(ctx context.Context) domain.QuitPlan {
 	tasks, _ := s.store.ListTasksLight(ctx)
 	var plan domain.QuitPlan
 	for _, t := range tasks {
+		if s.isOwnedByOtherHost(t.OwnerHostID) {
+			continue
+		}
 		if !t.Status.OccupiesSlot() {
 			continue
 		}
@@ -12395,6 +12903,9 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 	if !keepDetachable {
 		if tasks, err := s.store.ListTasksLight(ctx); err == nil {
 			for _, t := range tasks {
+				if s.isOwnedByOtherHost(t.OwnerHostID) {
+					continue
+				}
 				if handled[t.ID] || !t.Status.OccupiesSlot() {
 					continue
 				}
@@ -12423,6 +12934,9 @@ func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
 	}
 	changed := false
 	for _, t := range tasks {
+		if s.isOwnedByOtherHost(t.OwnerHostID) {
+			continue
+		}
 		if t.Status == domain.StatusDone && t.WritebackStatus == domain.WritebackPending {
 			// Recover crash-interrupted writeback so user can immediately retry or archive instead of hitting a dead-end.
 			_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
