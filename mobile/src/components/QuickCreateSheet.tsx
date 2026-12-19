@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { LunarDatePicker } from './LunarDatePicker';
@@ -410,7 +410,8 @@ export function QuickCreateSheet({
                 setDatePickerOpen(v => {
                   const next = !v;
                   if (next) {
-                    setTimeout(() => scrollRef.current?.scrollTo({ y: 90, animated: true }), 80);
+                    Keyboard.dismiss();
+                    setTimeout(() => scrollRef.current?.scrollTo({ y: 150, animated: true }), 120);
                   }
                   return next;
                 });
