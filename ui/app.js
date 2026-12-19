@@ -120,7 +120,10 @@
     updateInstalling: false,
     updateProgress: null,
     multiUpdateInfo: null,
+    multiUpdateChecking: false,
     multiUpdateInstalling: false,
+    multiUpdateHostBusyId: '',
+    multiUpdateHostFeedback: {},
     multiUpdateResults: null,
     multiUpdateConfirmOpen: false,
     stationUpdatesChecking: false,
@@ -16329,6 +16332,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           window.StarHelmSync?.onStatusRefreshed?.();
         }
       });
+    } else if (ui.settingsTab === 'about') {
+      const syncOn = Boolean(ui.snap?.syncStatus?.enabled && ui.snap?.syncStatus?.spaceId);
+      if (syncOn) {
+        refreshAboutMultiHostUpdates({ pollOnly: true, silent: true });
+      }
     }
     if (focusId) {
       focusSettingsTarget(focusId);
@@ -16646,6 +16654,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function closeSettingsModal() {
+    stopAboutMultiUpdatePolling();
     clearSettingsSaveFeedback();
     const bar = $('#settingsUnsavedBar');
     if (bar) bar.style.display = 'none';
@@ -16915,7 +16924,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${navItem('system', '调度与系统', '')}
       ${canFeature('codeReview', cfg) ? `<div class="s-nav-group">可选插件</div>${navItem('codereview', '代码评审', `<span class="s-nav-badge is-ok">并发 ${Number(cfg.codeReview?.maxConcurrency || 2)}</span>`)}` : ''}
       <div class="s-nav-group">版本与开源</div>
-      ${navItem('about', '关于与更新', (ui.updateInfo?.hasUpdate || ui.multiUpdateInfo?.hasAnyUpdate) ? `<span class="s-nav-badge is-warn">新版本</span>` : '')}`;
+      ${navItem('about', '关于与更新', (() => {
+        if (ui.updateInfo?.hasUpdate) return '<span class="s-nav-badge is-warn">新版本</span>';
+        const remoteCnt = Number(ui.multiUpdateInfo?.remoteUpdatableCount || 0);
+        if (remoteCnt > 0) return `<span class="s-nav-badge is-neutral">${remoteCnt} 台待更</span>`;
+        return '';
+      })())}`;
 
     const freqOptions = curSec => [
       [15, '实时（每 15 秒）'], [30, '准实时（每 30 秒）'], [60, '每 1 分钟'],
@@ -18380,46 +18394,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               </div>
               <div class="about-upd-track"><div class="about-upd-fill" id="aboutUpdBar" style="width:${prog?.percent ?? 0}%"></div></div>
             </div>` : ''}
-          ${(() => {
-            const mu = ui.multiUpdateInfo;
-            const remoteUpdatable = Array.isArray(mu?.peers) ? mu.peers.filter(p => !p.isSelf && p.needsUpdate) : [];
-            const onlineRemote = remoteUpdatable.filter(p => p.online);
-            const busyRemote = remoteUpdatable.filter(p => Number(p.activeRuns || 0) > 0);
-            const results = Array.isArray(ui.multiUpdateResults) ? ui.multiUpdateResults : [];
-            if (remoteUpdatable.length === 0 && results.length === 0) return '';
-            const namesText = remoteUpdatable.map(p => `${p.hostName || p.hostId}${p.online ? '' : '（离线将走信箱）'}${p.activeRuns > 0 ? `·运行${p.activeRuns}` : ''}`).join('、');
-            const totalTarget = remoteUpdatable.length + (upd?.hasUpdate ? 1 : 0);
-            return `
-              <div class="about-multi-upd-box">
-                <div class="about-multi-upd-hd">
-                  <div class="about-multi-upd-txt">
-                    <strong>多端协同升级${remoteUpdatable.length > 0 ? ` · 同步空间内还有 ${remoteUpdatable.length} 台${onlineRemote.length === remoteUpdatable.length ? '在线' : ''}电脑可一起升级` : ''}</strong>
-                    ${namesText ? `<span class="about-multi-upd-hosts">${esc(namesText)}</span>` : ''}
-                  </div>
-                  ${remoteUpdatable.length > 0 ? `<button type="button" class="btn primary${ui.multiUpdateInstalling ? ' is-loading' : ''}" id="btnInstallMultiHostUpdate" ${ui.multiUpdateInstalling || ui.updateInstalling ? 'disabled' : ''}>${ui.multiUpdateInstalling ? '<span class="btn-spin" aria-hidden="true"></span><span>下发中…</span>' : `多端一键更新 (${totalTarget}台)`}</button>` : ''}
-                </div>
-                ${ui.multiUpdateConfirmOpen && busyRemote.length > 0 ? `
-                  <div class="sync-upd-confirm-bar">
-                    <div class="sync-upd-confirm-txt">
-                      <strong>${esc(busyRemote.map(p => `${p.hostName || p.hostId}(运行${p.activeRuns})`).join('、'))} 正在执行任务</strong>
-                      <span>请选择先更新空闲电脑，或强制全部升级：</span>
-                    </div>
-                    <div class="sync-btn-row">
-                      <button type="button" class="btn primary" data-about-multi-upd-confirm="idle">仅更新空闲电脑</button>
-                      <button type="button" class="btn danger" data-about-multi-upd-confirm="force">强制全部更新</button>
-                      <button type="button" class="btn" data-about-multi-upd-cancel="1">取消</button>
-                    </div>
-                  </div>` : ''}
-                ${results.length > 0 ? `
-                  <div class="about-multi-upd-res">
-                    ${results.map(r => {
-                      const tone = r.busy ? 'is-warn' : (r.accepted ? (r.channel === 'sync_mailbox' ? 'is-mailbox' : 'is-active') : 'is-err');
-                      const lbl = r.busy ? '运行中已跳过' : (r.channel === 'sync_mailbox' ? '已发往信箱' : (r.accepted ? '已启动升级' : '失败'));
-                      return `<span class="sync-upd-pill ${tone}" title="${esc(r.message || r.error || '')}">${esc(r.hostName || r.hostId)} · ${esc(lbl)}</span>`;
-                    }).join('')}
-                  </div>` : ''}
-              </div>`;
-          })()}
+          ${renderAboutMultiHostUpdateCard(upd)}
           ${upd?.releaseNotes ? `<div class="about-notes-box">${renderMarkdown(upd.releaseNotes)}</div>` : ''}
         </div>`;
     }
@@ -18429,6 +18404,348 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     targetPane.scrollTop = prevScroll;
     $('#settingsNav .s-nav-item.active')?.scrollIntoView({ block: 'nearest' });
     updateSettingsDirtyIndicator();
+  }
+
+  let aboutMultiPollTimer = null;
+  let aboutMultiPollTicks = 0;
+
+  function fmtUpdateVerTag(ver) {
+    const v = String(ver || '').trim().replace(/^v/i, '');
+    return v ? `v${v}` : '';
+  }
+
+  function syncRailUpdateDot() {
+    const dot = $('#railUpdateDot');
+    if (!dot) return;
+    const selfHasUpd = Boolean(ui.updateInfo?.hasUpdate);
+    const remoteCnt = Number(ui.multiUpdateInfo?.remoteUpdatableCount || 0);
+    dot.style.display = (selfHasUpd || remoteCnt > 0) ? 'block' : 'none';
+  }
+
+  function resolveAboutMultiPeerView(p, latestVer, upd) {
+    const hostId = String(p?.hostId || '').trim();
+    const isSelf = Boolean(p?.isSelf);
+    const online = isSelf || Boolean(p?.online);
+    const connectEnabled = Boolean(p?.connectEnabled);
+    const appVer = fmtUpdateVerTag(p?.appVersion || (isSelf ? (ui.appInfo?.version || upd?.currentVersion || '') : ''));
+    const normLatest = String(latestVer || '').trim().replace(/^v/i, '');
+    const needsUpdate = isSelf ? Boolean(upd ? upd.hasUpdate : p?.needsUpdate) : Boolean(p?.needsUpdate);
+    const supportsRemoteUpdate = isSelf ? true : (p?.supportsRemoteUpdate !== false);
+    const remoteUpdateHint = String(p?.remoteUpdateHint || '').trim();
+    const activeRuns = Number(p?.activeRuns || 0) || 0;
+    const fb = ui.multiUpdateHostFeedback?.[hostId] || null;
+    const fbFresh = Boolean(fb && (Date.now() - Number(fb.at || 0)) < 5 * 60 * 1000);
+
+    let state = String(p?.updateState || '').trim().toLowerCase();
+    let progress = Number(p?.updateProgress || 0) || 0;
+    let errMsg = String(p?.updateError || '').trim();
+    let feedbackMsg = fbFresh ? String(fb?.message || '').trim() : '';
+
+    if (isSelf && (ui.updateInstalling || ui.updateProgress)) {
+      const stg = String(ui.updateProgress?.stage || '').toLowerCase();
+      if (stg === 'downloading' || (ui.updateInstalling && !stg)) {
+        state = 'downloading';
+        progress = Number(ui.updateProgress?.percent || progress || 0) || 0;
+      } else if (stg === 'verifying' || stg === 'extracting' || stg === 'installing') {
+        state = 'installing';
+        progress = 100;
+      } else if (stg === 'done') {
+        state = needsUpdate ? 'restarting' : 'up_to_date';
+        progress = 100;
+      } else if (stg === 'error') {
+        state = 'failed';
+        if (!errMsg && ui.updateProgress?.message) errMsg = String(ui.updateProgress.message);
+      }
+    }
+
+    if ((!state || state === 'idle') && fbFresh) {
+      state = String(fb.status || '').toLowerCase();
+      if (!errMsg && fb.error) errMsg = String(fb.error);
+    }
+
+    if (!isSelf && !supportsRemoteUpdate && needsUpdate) {
+      state = 'unsupported_version';
+    } else if (!needsUpdate && normLatest && appVer && (!state || state === 'idle' || state === 'up_to_date')) {
+      state = 'up_to_date';
+    } else if (!state || state === 'idle') {
+      if (needsUpdate) {
+        state = (!isSelf && activeRuns > 0) ? 'busy' : 'pending';
+      } else {
+        state = 'up_to_date';
+      }
+    }
+
+    const isUpgrading = state === 'downloading' || state === 'installing' || state === 'restarting' || state === 'queued_mailbox';
+    const isProgressing = state === 'downloading' || state === 'installing' || state === 'restarting';
+    const canSelfAutoInstall = !isSelf || !upd || (Boolean(upd.assetUrl) && upd.installKind !== 'browser_only');
+    const canAutoUpgrade = needsUpdate && supportsRemoteUpdate && !isUpgrading && canSelfAutoInstall;
+
+    const channelLabel = isSelf ? '本机' : (online && connectEnabled ? '直连' : '信箱');
+    const channelTone = isSelf ? 'self' : (online && connectEnabled ? 'direct' : 'mailbox');
+
+    return {
+      hostId,
+      hostName: String(p?.hostName || hostId || (isSelf ? '本机' : '未知主机')),
+      isSelf,
+      online,
+      connectEnabled,
+      channelLabel,
+      channelTone,
+      appVer,
+      latestVer: normLatest,
+      needsUpdate,
+      supportsRemoteUpdate,
+      remoteUpdateHint,
+      activeRuns,
+      state,
+      progress: Math.max(0, Math.min(100, progress)),
+      errMsg,
+      feedbackMsg,
+      isUpgrading,
+      isProgressing,
+      canAutoUpgrade,
+    };
+  }
+
+  function renderAboutMultiPeerPill(v) {
+    const selfAttr = v.isSelf ? ' data-multi-self-pill="1"' : '';
+    switch (v.state) {
+      case 'downloading':
+        return `<span class="sync-upd-pill is-active"${selfAttr}>下载中 ${v.progress}%</span>`;
+      case 'installing':
+      case 'restarting':
+        return `<span class="sync-upd-pill is-active"${selfAttr}>安装重启中…</span>`;
+      case 'queued_mailbox':
+        return `<span class="sync-upd-pill is-mailbox" title="${esc(v.feedbackMsg || '已通过加密同步信箱下发升级指令，对方上线后自动升级')}">已发信箱等待上线</span>`;
+      case 'unsupported_version':
+        return `<span class="sync-upd-pill is-warn" title="${esc(v.remoteUpdateHint || '当前版本暂不支持远程自动升级，请先在该电脑手动升级到 v0.1.223+')}">需手动升至 v0.1.223+</span>`;
+      case 'busy':
+        return `<span class="sync-upd-pill is-warn" title="${esc(v.errMsg || v.feedbackMsg || `当前有 ${v.activeRuns} 个运行中任务，可强制更新`)}">${v.activeRuns > 0 ? `运行中 ${v.activeRuns} 项` : '运行中待确认'}</span>`;
+      case 'failed':
+        return `<span class="sync-upd-pill is-err"${selfAttr} title="${esc(v.errMsg || '升级失败')}">失败</span>`;
+      case 'up_to_date':
+        return `<span class="sync-upd-pill is-ok"${selfAttr}>✓ 已最新</span>`;
+      default:
+        if (v.activeRuns > 0 && !v.isSelf) {
+          return `<span class="sync-upd-pill is-warn">运行中 ${v.activeRuns} 项</span>`;
+        }
+        return `<span class="sync-upd-pill is-avail"${selfAttr}>待更新</span>`;
+    }
+  }
+
+  function renderAboutMultiHostUpdateCard(upd) {
+    const syncOn = Boolean(ui.snap?.syncStatus?.enabled && ui.snap?.syncStatus?.spaceId);
+    const mu = ui.multiUpdateInfo;
+    const rawPeers = Array.isArray(mu?.peers) ? mu.peers : [];
+    const hasRemotePeers = rawPeers.some(p => !p.isSelf);
+    if (!syncOn || (!hasRemotePeers && rawPeers.length <= 1)) return '';
+
+    const latestVer = String(upd?.latestVersion || mu?.latestVersion || '').trim().replace(/^v/i, '');
+    const views = rawPeers.map(p => resolveAboutMultiPeerView(p, latestVer, upd));
+    views.sort((a, b) => {
+      if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.needsUpdate !== b.needsUpdate) return a.needsUpdate ? -1 : 1;
+      return a.hostName.localeCompare(b.hostName);
+    });
+
+    const upgradingViews = views.filter(v => v.isUpgrading);
+    const actionableViews = views.filter(v => v.canAutoUpgrade);
+    const manualViews = views.filter(v => v.state === 'unsupported_version');
+    const doneViews = views.filter(v => v.state === 'up_to_date');
+    const outdatedViews = views.filter(v => v.needsUpdate);
+    const busyActionableRemote = actionableViews.filter(v => !v.isSelf && v.activeRuns > 0);
+    const allUpToDate = views.length > 0 && outdatedViews.length === 0 && upgradingViews.length === 0;
+
+    let subText = '';
+    if (allUpToDate) {
+      subText = `✓ 全部 ${views.length} 台电脑已是最新${latestVer ? ` (v${latestVer})` : ''}`;
+    } else if (upgradingViews.length > 0) {
+      subText = `${latestVer ? `目标版本 v${latestVer} · ` : ''}升级进行中 (${doneViews.length}/${views.length} 已完成)`;
+    } else if (outdatedViews.length > 0) {
+      subText = `${latestVer ? `目标版本 v${latestVer} · ` : ''}${outdatedViews.length} 台电脑待升级${manualViews.length > 0 ? `（含 ${manualViews.length} 台需手动升至 v0.1.223+）` : ''}`;
+    } else {
+      subText = `共 ${views.length} 台同步空间桌面端`;
+    }
+
+    let primaryActHtml = '';
+    if (ui.multiUpdateInstalling) {
+      primaryActHtml = `<button type="button" class="btn btn-sm primary is-loading" disabled><span class="btn-spin" aria-hidden="true"></span><span>下发中…</span></button>`;
+    } else if (upgradingViews.length > 0 && actionableViews.length === 0) {
+      primaryActHtml = `<button type="button" class="btn btn-sm multi-btn-progress" disabled><span class="btn-spin" aria-hidden="true"></span><span>升级中 (${doneViews.length}/${views.length})…</span></button>`;
+    } else if (actionableViews.length > 0) {
+      primaryActHtml = `<button type="button" class="btn btn-sm primary" id="btnInstallMultiHostUpdate" ${ui.updateInstalling ? 'disabled' : ''}>一键更新全部 (${actionableViews.length}台)</button>`;
+    } else if (allUpToDate) {
+      primaryActHtml = `<span class="multi-all-done-badge">✓ 全部已最新</span>`;
+    }
+
+    return `
+      <div class="about-multi-upd-box${allUpToDate ? ' is-all-done' : ''}">
+        <div class="about-multi-upd-hd">
+          <div class="about-multi-upd-txt">
+            <strong>多端协同升级</strong>
+            <span class="about-multi-sub">${esc(subText)}</span>
+          </div>
+          <div class="about-multi-upd-actions">
+            <button type="button" class="btn btn-sm${ui.multiUpdateChecking ? ' is-loading' : ''}" id="btnRefreshMultiHostUpdate" ${ui.multiUpdateChecking || ui.multiUpdateInstalling ? 'disabled' : ''}>${ui.multiUpdateChecking ? '<span class="btn-spin" aria-hidden="true"></span><span>刷新</span>' : '刷新'}</button>
+            ${primaryActHtml}
+          </div>
+        </div>
+        ${mu?.checkWarning ? `<div class="about-multi-warn">GitHub 检查暂不可用，当前显示缓存/已知版本信息：${esc(mu.checkWarning)}</div>` : ''}
+        ${ui.multiUpdateConfirmOpen && busyActionableRemote.length > 0 ? `
+          <div class="sync-upd-confirm-bar">
+            <div class="sync-upd-confirm-txt">
+              <strong>${esc(busyActionableRemote.map(v => `${v.hostName}（运行 ${v.activeRuns} 项）`).join('、'))} 正在执行任务</strong>
+              <span>请选择仅更新空闲电脑，或强制全部升级：</span>
+            </div>
+            <div class="sync-btn-row">
+              <button type="button" class="btn primary" data-about-multi-upd-confirm="idle">仅更新空闲电脑</button>
+              <button type="button" class="btn danger" data-about-multi-upd-confirm="force">强制全部更新</button>
+              <button type="button" class="btn" data-about-multi-upd-cancel="1">取消</button>
+            </div>
+          </div>` : ''}
+        <div class="about-multi-list">
+          ${views.map(v => {
+            const isHostBusy = ui.multiUpdateHostBusyId === v.hostId;
+            const showSingleBtn = (v.canAutoUpgrade || (v.state === 'failed' && v.supportsRemoteUpdate)) && !v.isUpgrading;
+            const singleForce = v.state === 'busy' || (!v.isSelf && v.activeRuns > 0);
+            const singleBtnLbl = isHostBusy ? '下发中…' : (v.state === 'failed' ? '重试' : (singleForce ? '强制更新' : '更新'));
+            const singleBtnCls = singleForce ? 'danger' : 'primary';
+            const verHtml = v.needsUpdate && v.latestVer
+              ? `<span class="about-multi-ver">${esc(v.appVer || '未知版本')}<span class="about-multi-ver-arrow">→</span><span class="about-multi-ver-new">v${esc(v.latestVer)}</span></span>`
+              : `<span class="about-multi-ver">${esc(v.appVer || '未知版本')}</span>`;
+            let subLine = '';
+            if (v.state === 'unsupported_version') {
+              subLine = v.remoteUpdateHint || '当前版本暂不支持远程自动升级，请先在该电脑手动升级到 v0.1.223+';
+            } else if (v.state === 'failed' && v.errMsg) {
+              subLine = v.errMsg;
+            } else if (v.state === 'queued_mailbox' && v.feedbackMsg) {
+              subLine = v.feedbackMsg;
+            }
+            const progWidth = v.state === 'downloading' ? Math.max(4, Math.min(100, v.progress || 0)) : 100;
+            return `
+              <div class="about-multi-row${v.isProgressing ? ' has-prog' : ''}">
+                <div class="about-multi-row-l">
+                  <i class="s-dot ${v.online ? 'ok' : 'muted'}" title="${v.online ? '在线' : '离线'}"></i>
+                  <div class="about-multi-row-main">
+                    <div class="about-multi-row-top">
+                      <strong class="about-multi-host" title="${esc(v.hostName)}">${esc(v.hostName)}</strong>
+                      <span class="about-multi-ch is-${v.channelTone}">${esc(v.channelLabel)}</span>
+                      ${verHtml}
+                    </div>
+                    ${subLine ? `<div class="about-multi-row-sub" title="${esc(subLine)}">${esc(subLine)}</div>` : ''}
+                  </div>
+                </div>
+                <div class="about-multi-row-r">
+                  ${renderAboutMultiPeerPill(v)}
+                  ${showSingleBtn ? `<button type="button" class="btn btn-xs ${singleBtnCls}" data-about-update-host="${esc(v.hostId)}" data-about-update-force="${singleForce ? '1' : '0'}" ${isHostBusy || ui.multiUpdateInstalling || (v.isSelf && ui.updateInstalling) ? 'disabled' : ''}>${esc(singleBtnLbl)}</button>` : ''}
+                </div>
+                ${v.isProgressing ? `<div class="multi-row-prog"><div class="multi-row-prog-fill${v.state !== 'downloading' ? ' is-indeterminate' : ''}"${v.isSelf ? ' data-multi-self-prog-fill="1"' : ''} style="width:${progWidth}%"></div></div>` : ''}
+              </div>`;
+          }).join('')}
+        </div>
+      </div>`;
+  }
+
+  function hasActiveAboutMultiUpdate() {
+    const activeStates = new Set(['downloading', 'installing', 'restarting', 'queued_mailbox']);
+    const peers = Array.isArray(ui.multiUpdateInfo?.peers) ? ui.multiUpdateInfo.peers : [];
+    for (const p of peers) {
+      if (p && activeStates.has(String(p.updateState || '').toLowerCase())) return true;
+    }
+    const fbMap = ui.multiUpdateHostFeedback || {};
+    for (const hid of Object.keys(fbMap)) {
+      const fb = fbMap[hid];
+      if (fb && activeStates.has(String(fb.status || '').toLowerCase()) && (Date.now() - Number(fb.at || 0)) < 4 * 60 * 1000) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function stopAboutMultiUpdatePolling() {
+    if (aboutMultiPollTimer) {
+      clearInterval(aboutMultiPollTimer);
+      aboutMultiPollTimer = null;
+    }
+    aboutMultiPollTicks = 0;
+  }
+
+  function reconcileAboutMultiFeedback(res) {
+    const peers = Array.isArray(res?.peers) ? res.peers : [];
+    const fbMap = ui.multiUpdateHostFeedback || {};
+    for (const p of peers) {
+      if (!p?.hostId || !fbMap[p.hostId]) continue;
+      const liveState = String(p.updateState || '').toLowerCase();
+      if (!p.needsUpdate || (liveState && liveState !== 'idle')) {
+        if (fbMap[p.hostId]?.status !== 'queued_mailbox' || !p.needsUpdate || (liveState && liveState !== 'idle')) {
+          delete fbMap[p.hostId];
+        }
+      }
+    }
+  }
+
+  function startAboutMultiUpdatePolling() {
+    if (aboutMultiPollTimer) return;
+    aboutMultiPollTicks = 0;
+    aboutMultiPollTimer = setInterval(async () => {
+      aboutMultiPollTicks += 1;
+      const isAboutOpen = $('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about';
+      if (!isAboutOpen || aboutMultiPollTicks > 100) {
+        stopAboutMultiUpdatePolling();
+        return;
+      }
+      try {
+        const res = await callBackend('checkMultiHostUpdates', { pollOnly: true });
+        if (res && typeof res === 'object') {
+          ui.multiUpdateInfo = res;
+          reconcileAboutMultiFeedback(res);
+          window.StarHelmSync?.setMultiUpdateInfo?.(res);
+          syncRailUpdateDot();
+          if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') {
+            renderSettingsModal();
+          }
+        }
+      } catch (_) {}
+      if (!hasActiveAboutMultiUpdate()) {
+        stopAboutMultiUpdatePolling();
+      }
+    }, 3000);
+  }
+
+  async function refreshAboutMultiHostUpdates(opts = {}) {
+    const pollOnly = Boolean(opts.pollOnly);
+    const forceRefresh = Boolean(opts.forceRefresh);
+    const silent = opts.silent !== false;
+    if (ui.multiUpdateChecking && !pollOnly) return ui.multiUpdateInfo;
+    if (!pollOnly) {
+      ui.multiUpdateChecking = true;
+      if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+    }
+    try {
+      const res = await callBackend('checkMultiHostUpdates', { pollOnly, forceRefresh });
+      if (res && typeof res === 'object') {
+        ui.multiUpdateInfo = res;
+        reconcileAboutMultiFeedback(res);
+        window.StarHelmSync?.setMultiUpdateInfo?.(res);
+        syncRailUpdateDot();
+        if (!silent && res.checkWarning) {
+          toast(res.checkWarning, 'warn');
+        }
+        if (hasActiveAboutMultiUpdate() && $('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') {
+          startAboutMultiUpdatePolling();
+        }
+      }
+      return res;
+    } catch (err) {
+      if (!silent) {
+        toast('刷新多端状态失败：' + (err?.message || err), 'warn');
+      }
+      return null;
+    } finally {
+      if (!pollOnly) ui.multiUpdateChecking = false;
+      if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+    }
   }
 
   async function loadAppInfo() {
@@ -18450,22 +18767,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!silent) ui.updateError = '';
     if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
     try {
-      const res = await callBackend('checkUpdate');
+      const res = await callBackend('checkUpdate', { forceRefresh: true });
       ui.updateInfo = res;
       ui.updateError = '';
       let multiRes = null;
       const syncOn = Boolean(ui.snap?.syncStatus?.enabled && ui.snap?.syncStatus?.spaceId);
-      if (syncOn && (res?.hasUpdate || !silent)) {
+      if (syncOn) {
         try {
-          multiRes = await callBackend('checkMultiHostUpdates');
+          multiRes = await callBackend('checkMultiHostUpdates', { pollOnly: false, forceRefresh: false });
           if (multiRes && typeof multiRes === 'object') {
             ui.multiUpdateInfo = multiRes;
+            reconcileAboutMultiFeedback(multiRes);
             window.StarHelmSync?.setMultiUpdateInfo?.(multiRes);
           }
         } catch (_) {}
       }
-      const dot = $('#railUpdateDot');
-      if (dot) dot.style.display = (res?.hasUpdate || multiRes?.hasAnyUpdate) ? 'block' : 'none';
+      syncRailUpdateDot();
       if (!silent) {
         if (res?.hasUpdate) {
           const remoteCnt = Number(multiRes?.remoteUpdatableCount || 0);
@@ -18479,6 +18796,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     } catch (err) {
+      const syncOn = Boolean(ui.snap?.syncStatus?.enabled && ui.snap?.syncStatus?.spaceId);
+      if (syncOn && !ui.multiUpdateInfo) {
+        callBackend('checkMultiHostUpdates', { pollOnly: true }).then(mRes => {
+          if (mRes && typeof mRes === 'object') {
+            ui.multiUpdateInfo = mRes;
+            window.StarHelmSync?.setMultiUpdateInfo?.(mRes);
+            syncRailUpdateDot();
+            if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+          }
+        }).catch(() => {});
+      }
       if (!silent) {
         ui.updateError = String(err?.message || err || '检查更新失败');
         toast('检查更新失败：' + ui.updateError);
@@ -19765,28 +20093,51 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ui.multiUpdateInstalling || ui.updateInstalling) return;
       const mu = ui.multiUpdateInfo;
       const force = mode === 'force';
-      const remoteTargets = (Array.isArray(mu?.peers) ? mu.peers : []).filter(p => !p.isSelf && p.needsUpdate && (force || Number(p.activeRuns || 0) === 0));
+      const latestVer = String(ui.updateInfo?.latestVersion || mu?.latestVersion || '').trim();
+      const rawPeers = Array.isArray(mu?.peers) ? mu.peers : [];
+      const remoteTargets = rawPeers
+        .map(p => resolveAboutMultiPeerView(p, latestVer, ui.updateInfo))
+        .filter(v => !v.isSelf && v.canAutoUpgrade && (force || v.activeRuns === 0));
       const includeSelf = Boolean(ui.updateInfo?.hasUpdate && ui.updateInfo?.assetUrl && ui.updateInfo?.installKind !== 'browser_only');
+      if (remoteTargets.length === 0 && !includeSelf) {
+        toast('当前没有符合条件的可自动更新电脑', 'warn');
+        ui.multiUpdateConfirmOpen = false;
+        renderSettingsModal();
+        return;
+      }
       ui.multiUpdateConfirmOpen = false;
       ui.multiUpdateInstalling = true;
       renderSettingsModal();
       try {
         if (remoteTargets.length > 0) {
           const batchRes = await callBackend('triggerMultiHostUpdate', {
-            hostIds: remoteTargets.map(p => p.hostId),
+            hostIds: remoteTargets.map(v => v.hostId),
             includeSelf,
-            targetVersion: String(mu?.latestVersion || ui.updateInfo?.latestVersion || ''),
+            targetVersion: latestVer,
             force,
           });
-          ui.multiUpdateResults = Array.isArray(batchRes?.results) ? batchRes.results : [];
+          const resList = Array.isArray(batchRes?.results) ? batchRes.results : [];
+          ui.multiUpdateResults = resList;
+          if (!ui.multiUpdateHostFeedback) ui.multiUpdateHostFeedback = {};
+          for (const r of resList) {
+            if (!r?.hostId) continue;
+            ui.multiUpdateHostFeedback[r.hostId] = {
+              status: r.status || (r.accepted ? 'downloading' : (r.busy ? 'busy' : 'failed')),
+              channel: r.channel || '',
+              message: r.message || '',
+              error: r.error || '',
+              at: Date.now(),
+            };
+          }
           const okCnt = Number(batchRes?.acceptedCount || 0);
           const mailCnt = Number(batchRes?.mailboxCount || 0);
           const msgParts = [];
           if (okCnt - mailCnt > 0) msgParts.push(`${okCnt - mailCnt} 台直连升级已启动`);
-          if (mailCnt > 0) msgParts.push(`${mailCnt} 台已发往加密信箱等待升级`);
+          if (mailCnt > 0) msgParts.push(`${mailCnt} 台已发往加密信箱等待上线`);
           if (Number(batchRes?.busyCount || 0) > 0) msgParts.push(`${batchRes.busyCount} 台因运行任务跳过`);
           if (Number(batchRes?.failedCount || 0) > 0) msgParts.push(`${batchRes.failedCount} 台失败`);
           toast(`远端更新已下发：${msgParts.join('，') || '完成'}`);
+          startAboutMultiUpdatePolling();
           renderSettingsModal();
         }
         if (includeSelf) {
@@ -19814,14 +20165,86 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
       }
     };
+    if (id === 'btnRefreshMultiHostUpdate') {
+      await refreshAboutMultiHostUpdates({ pollOnly: false, forceRefresh: true, silent: false });
+      return;
+    }
     if (id === 'btnInstallMultiHostUpdate') {
       const mu = ui.multiUpdateInfo;
-      const hasBusy = (Array.isArray(mu?.peers) ? mu.peers : []).some(p => !p.isSelf && p.needsUpdate && Number(p.activeRuns || 0) > 0);
+      const latestVer = String(ui.updateInfo?.latestVersion || mu?.latestVersion || '').trim();
+      const hasBusy = (Array.isArray(mu?.peers) ? mu.peers : [])
+        .map(p => resolveAboutMultiPeerView(p, latestVer, ui.updateInfo))
+        .some(v => !v.isSelf && v.canAutoUpgrade && v.activeRuns > 0);
       if (hasBusy) {
         ui.multiUpdateConfirmOpen = true;
         renderSettingsModal();
       } else {
         await runAboutMultiHostUpdate('idle');
+      }
+      return;
+    }
+    const aboutUpdateHostBtn = e.target.closest('[data-about-update-host]');
+    if (aboutUpdateHostBtn) {
+      const hostId = aboutUpdateHostBtn.getAttribute('data-about-update-host') || '';
+      const force = aboutUpdateHostBtn.getAttribute('data-about-update-force') === '1';
+      if (!hostId || ui.multiUpdateHostBusyId || ui.multiUpdateInstalling) return;
+      const mu = ui.multiUpdateInfo;
+      const peerObj = (Array.isArray(mu?.peers) ? mu.peers : []).find(p => String(p.hostId || '').toLowerCase() === hostId.toLowerCase());
+      const isSelf = Boolean(peerObj?.isSelf);
+      const targetVersion = String(ui.updateInfo?.latestVersion || mu?.latestVersion || '').trim();
+      if (isSelf) {
+        if (ui.updateInstalling) return;
+        ui.updateInstalling = true;
+        ui.updateError = '';
+        ui.updateProgress = { stage: 'downloading', percent: 0, message: '正在连接 GitHub 下载本机更新...' };
+        renderSettingsModal();
+        try {
+          const res = await callBackend('downloadAndInstallUpdate');
+          ui.updateProgress = { stage: 'done', percent: 100, message: res?.message || '更新已启动' };
+          toast(res?.message || '更新已启动');
+        } catch (uErr) {
+          ui.updateError = String(uErr?.message || uErr || '下载更新失败');
+          ui.updateProgress = null;
+          toast('本机更新失败：' + ui.updateError);
+        } finally {
+          ui.updateInstalling = false;
+          if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+        }
+        return;
+      }
+      ui.multiUpdateHostBusyId = hostId;
+      renderSettingsModal();
+      try {
+        const res = await callBackend('triggerRemotePeerUpdate', { hostId, targetVersion, force });
+        if (!ui.multiUpdateHostFeedback) ui.multiUpdateHostFeedback = {};
+        ui.multiUpdateHostFeedback[hostId] = {
+          status: res?.status || (res?.accepted ? 'downloading' : (res?.busy ? 'busy' : 'failed')),
+          channel: res?.channel || '',
+          message: res?.message || '',
+          error: res?.error || '',
+          at: Date.now(),
+        };
+        if (res?.status === 'unsupported_version') {
+          toast(res.message || '该电脑版本过旧，请先手动升级至 v0.1.223+', 'warn');
+        } else if (res?.busy) {
+          toast(res.message || '对方正在运行任务，请点击「强制更新」确认升级', 'warn');
+        } else if (res?.accepted) {
+          toast(res.message || '已下发远程更新指令');
+          startAboutMultiUpdatePolling();
+        } else {
+          toast(res?.error || res?.message || '触发远端更新失败', 'warn');
+        }
+      } catch (err) {
+        if (!ui.multiUpdateHostFeedback) ui.multiUpdateHostFeedback = {};
+        ui.multiUpdateHostFeedback[hostId] = {
+          status: 'failed',
+          error: String(err?.message || err),
+          at: Date.now(),
+        };
+        toast('触发更新失败：' + (err?.message || err), 'warn');
+      } finally {
+        ui.multiUpdateHostBusyId = '';
+        if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
       }
       return;
     }
@@ -23638,6 +24061,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.tplAdding = false;
       ui.settingsTab = stab.dataset.stab;
       saveUiPref('starhelm_pref_settings_tab', ui.settingsTab);
+      if (ui.settingsTab !== 'about') stopAboutMultiUpdatePolling();
       renderSettingsModal();
       if (ui.settingsTab === 'sync') {
         window.StarHelmSync?.refreshStatus?.().then(() => {
@@ -23645,6 +24069,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             window.StarHelmSync?.onStatusRefreshed?.();
           }
         });
+      } else if (ui.settingsTab === 'about') {
+        const syncOn = Boolean(ui.snap?.syncStatus?.enabled && ui.snap?.syncStatus?.spaceId);
+        if (syncOn) {
+          refreshAboutMultiHostUpdates({ pollOnly: true, silent: true });
+        }
       }
       return;
     }
@@ -31384,12 +31813,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (event === 'update:progress' && payload) {
       ui.updateProgress = payload;
+      const pctNum = Math.max(0, Math.min(100, Number(payload.percent) || 0));
       const bar = $('#aboutUpdBar');
       const txt = $('#aboutUpdTxt');
       const pct = $('#aboutUpdPct');
-      if (bar) bar.style.width = `${Math.max(0, Math.min(100, Number(payload.percent) || 0))}%`;
+      if (bar) bar.style.width = `${pctNum}%`;
       if (txt && payload.message) txt.textContent = payload.message;
-      if (pct) pct.textContent = `${Math.max(0, Math.min(100, Number(payload.percent) || 0))}%`;
+      if (pct) pct.textContent = `${pctNum}%`;
+      const selfFill = document.querySelector('[data-multi-self-prog-fill]');
+      const selfPill = document.querySelector('[data-multi-self-pill]');
+      const stg = String(payload.stage || '').toLowerCase();
+      if (selfFill) {
+        selfFill.style.width = `${stg === 'downloading' ? Math.max(4, pctNum) : 100}%`;
+        selfFill.classList.toggle('is-indeterminate', stg !== 'downloading');
+      }
+      if (selfPill) {
+        if (stg === 'downloading') selfPill.textContent = `下载中 ${pctNum}%`;
+        else if (stg === 'verifying' || stg === 'extracting' || stg === 'installing' || stg === 'done') selfPill.textContent = '安装重启中…';
+        else if (stg === 'error') selfPill.textContent = '失败';
+      }
       return;
     }
     if (event === 'tasks:incoming' && payload?.tasks?.length) {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,7 +26,11 @@ import (
 	"starhelm/internal/sysutil"
 )
 
-const maxAssetBytes = 256 << 20 // 256 MiB safety cap
+const (
+	maxAssetBytes    = 256 << 20 // 256 MiB safety cap
+	defaultCacheTTL  = 60 * time.Second
+	checkRetryDelay  = 500 * time.Millisecond
+)
 
 // CheckResult holds the parsed GitHub Release metadata and matched installer/portable asset for this host.
 type CheckResult struct {
@@ -79,14 +85,29 @@ type ghAsset struct {
 
 // Updater checks GitHub Releases and downloads/applies verified updates for Windows and macOS.
 type Updater struct {
-	apiBaseURL string
-	repo       string
-	currentVer string
-	goos       string
-	goarch     string
-	portable   bool
-	httpClient *http.Client
-	inFlight   atomic.Bool
+	apiBaseURL  string
+	repo        string
+	currentVer  string
+	goos        string
+	goarch      string
+	portable    bool
+	httpClient  *http.Client
+	inFlight    atomic.Bool
+	cacheMu     sync.RWMutex
+	lastCheck   CheckResult
+	lastCheckAt time.Time
+	cacheTTL    time.Duration
+}
+
+func newUpdaterTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr := base.Clone()
+		tr.Proxy = systemProxyFunc
+		return tr
+	}
+	return &http.Transport{
+		Proxy: systemProxyFunc,
+	}
 }
 
 // New creates an Updater bound to the running StarHelm binary's buildinfo.
@@ -99,9 +120,11 @@ func New() *Updater {
 		goos:       info.GOOS,
 		goarch:     info.GOARCH,
 		portable:   info.Portable,
+		cacheTTL:   defaultCacheTTL,
 	}
 	u.httpClient = &http.Client{
-		Timeout: 25 * time.Second,
+		Timeout:   25 * time.Second,
+		Transport: newUpdaterTransport(),
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("检查更新重定向次数过多")
@@ -110,6 +133,41 @@ func New() *Updater {
 		},
 	}
 	return u
+}
+
+// LastCachedCheck returns the most recent successful CheckResult stored in memory, regardless of TTL.
+func (u *Updater) LastCachedCheck() (CheckResult, bool) {
+	u.cacheMu.RLock()
+	defer u.cacheMu.RUnlock()
+	if u.lastCheckAt.IsZero() {
+		return CheckResult{}, false
+	}
+	return u.lastCheck, true
+}
+
+func (u *Updater) storeCheckCache(res CheckResult) {
+	u.cacheMu.Lock()
+	u.lastCheck = res
+	u.lastCheckAt = time.Now()
+	u.cacheMu.Unlock()
+}
+
+// CheckCached returns a cached CheckResult when within TTL (default 60s) unless forceRefresh is true.
+func (u *Updater) CheckCached(ctx context.Context, forceRefresh bool) (CheckResult, error) {
+	ttl := u.cacheTTL
+	if ttl <= 0 {
+		ttl = defaultCacheTTL
+	}
+	if !forceRefresh {
+		u.cacheMu.RLock()
+		if !u.lastCheckAt.IsZero() && time.Since(u.lastCheckAt) < ttl {
+			cached := u.lastCheck
+			u.cacheMu.RUnlock()
+			return cached, nil
+		}
+		u.cacheMu.RUnlock()
+	}
+	return u.Check(ctx)
 }
 
 // Check queries the latest GitHub Release and determines if a newer version is available.
@@ -125,16 +183,30 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 	}
 
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(u.apiBaseURL, "/"), u.repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return res, err
+	doReq := func() (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "StarHelm/"+res.CurrentVersion)
+		return u.httpClient.Do(req)
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "StarHelm/"+res.CurrentVersion)
 
-	resp, err := u.httpClient.Do(req)
+	resp, err := doReq()
+	if err != nil && ctx.Err() == nil {
+		// Retry once after releasing idle connections to recover from transient DNS/proxy/socket blips.
+		u.httpClient.CloseIdleConnections()
+		timer := time.NewTimer(checkRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+			resp, err = doReq()
+		}
+	}
 	if err != nil {
-		return res, fmt.Errorf("无法连接 GitHub 检查更新: %w", err)
+		return res, formatGitHubCheckError(err)
 	}
 	defer resp.Body.Close()
 
@@ -142,6 +214,7 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 		// Repository has no published release yet; treat gracefully as up-to-date.
 		res.LatestVersion = res.CurrentVersion
 		res.ReleaseURL = "https://github.com/" + u.repo + "/releases"
+		u.storeCheckCache(res)
 		return res, nil
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
@@ -181,7 +254,28 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 		res.AssetURL = asset.BrowserDownloadURL
 		res.AssetSize = asset.Size
 	}
+	u.storeCheckCache(res)
 	return res, nil
+}
+
+func formatGitHubCheckError(err error) error {
+	if err == nil {
+		return nil
+	}
+	raw := strings.ToLower(err.Error())
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) || strings.Contains(raw, "no such host") || strings.Contains(raw, "lookup ") {
+		return errors.New("无法连接 GitHub 检查更新：域名解析失败，请检查网络连接或系统代理设置后重试")
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) || strings.Contains(raw, "timeout") {
+		return errors.New("连接 GitHub 检查更新超时，请检查网络连接或系统代理设置后重试")
+	}
+	if strings.Contains(raw, "proxyconnect") || strings.Contains(raw, "connection refused") ||
+		strings.Contains(raw, "forcibly closed") || strings.Contains(raw, "eof") || strings.Contains(raw, "tls") {
+		return errors.New("无法连接 GitHub 检查更新，请检查网络连接或确认系统代理运行正常后重试")
+	}
+	return errors.New("无法连接 GitHub 检查更新，请检查网络连接或系统代理后重试")
 }
 
 // DownloadAndInstall downloads the matched update asset, verifies its SHA-256 if checksums.txt exists,
@@ -299,8 +393,15 @@ func (u *Updater) validateDownloadURL(raw string) error {
 }
 
 func (u *Updater) downloadFile(ctx context.Context, rawURL, dstPath string, expectedSize int64, emit func(ProgressEvent)) (string, error) {
+	var tr http.RoundTripper
+	if u.httpClient != nil && u.httpClient.Transport != nil {
+		tr = u.httpClient.Transport
+	} else {
+		tr = newUpdaterTransport()
+	}
 	dlClient := &http.Client{
-		Timeout: 10 * time.Minute,
+		Timeout:   10 * time.Minute,
+		Transport: tr,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("下载更新重定向次数过多")
@@ -706,4 +807,150 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// resolveWindowsProxyURL parses Windows WinINET registry proxy configuration
+// (ProxyEnable, ProxyServer, ProxyOverride) for a given HTTP request.
+func resolveWindowsProxyURL(req *http.Request, proxyEnable uint64, proxyServer, proxyOverride string) (*url.URL, error) {
+	if proxyEnable == 0 || req == nil || req.URL == nil {
+		return nil, nil
+	}
+	proxyServer = strings.TrimSpace(proxyServer)
+	if proxyServer == "" {
+		return nil, nil
+	}
+	if shouldBypassWindowsProxy(req.URL, proxyOverride) {
+		return nil, nil
+	}
+
+	reqScheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+	if reqScheme == "" {
+		reqScheme = "https"
+	}
+
+	var (
+		chosenAddr   string
+		chosenScheme string
+	)
+	if strings.Contains(proxyServer, "=") {
+		byScheme := make(map[string]string)
+		fallback := ""
+		for _, part := range strings.Split(proxyServer, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if eq := strings.IndexByte(part, '='); eq > 0 {
+				k := strings.ToLower(strings.TrimSpace(part[:eq]))
+				v := strings.TrimSpace(part[eq+1:])
+				if v != "" {
+					byScheme[k] = v
+				}
+			} else if fallback == "" {
+				fallback = part
+			}
+		}
+		var order []string
+		switch reqScheme {
+		case "https":
+			order = []string{"https", "http", "socks"}
+		case "http":
+			order = []string{"http", "socks"}
+		default:
+			order = []string{reqScheme, "http", "socks"}
+		}
+		for _, k := range order {
+			if v := byScheme[k]; v != "" {
+				chosenScheme = k
+				chosenAddr = v
+				break
+			}
+		}
+		if chosenAddr == "" && fallback != "" {
+			chosenAddr = fallback
+		}
+	} else {
+		chosenAddr = proxyServer
+	}
+
+	chosenAddr = strings.TrimSpace(chosenAddr)
+	if chosenAddr == "" {
+		return nil, nil
+	}
+	if !strings.Contains(chosenAddr, "://") {
+		if strings.HasPrefix(chosenScheme, "socks") {
+			chosenAddr = "socks5://" + chosenAddr
+		} else {
+			chosenAddr = "http://" + chosenAddr
+		}
+	}
+	parsed, err := url.Parse(chosenAddr)
+	if err != nil || parsed.Host == "" {
+		return nil, nil
+	}
+	return parsed, nil
+}
+
+func shouldBypassWindowsProxy(u *url.URL, proxyOverride string) bool {
+	if u == nil {
+		return false
+	}
+	proxyOverride = strings.TrimSpace(proxyOverride)
+	if proxyOverride == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	hostPort := strings.ToLower(strings.TrimSpace(u.Host))
+	if host == "" {
+		return false
+	}
+
+	for _, rawRule := range strings.Split(proxyOverride, ";") {
+		rule := strings.ToLower(strings.TrimSpace(rawRule))
+		if rule == "" {
+			continue
+		}
+		if rule == "<local>" {
+			if !strings.Contains(host, ".") || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+				return true
+			}
+			continue
+		}
+		if idx := strings.Index(rule, "://"); idx >= 0 {
+			rule = rule[idx+3:]
+		}
+		if matchWildcardPattern(rule, host) || matchWildcardPattern(rule, hostPort) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchWildcardPattern matches simple Windows ProxyOverride glob patterns (supporting '*' and '?').
+func matchWildcardPattern(pattern, target string) bool {
+	if pattern == "*" {
+		return true
+	}
+	pIdx, tIdx := 0, 0
+	starIdx, matchIdx := -1, 0
+	for tIdx < len(target) {
+		if pIdx < len(pattern) && (pattern[pIdx] == '?' || pattern[pIdx] == target[tIdx]) {
+			pIdx++
+			tIdx++
+		} else if pIdx < len(pattern) && pattern[pIdx] == '*' {
+			starIdx = pIdx
+			matchIdx = tIdx
+			pIdx++
+		} else if starIdx != -1 {
+			pIdx = starIdx + 1
+			matchIdx++
+			tIdx = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pIdx < len(pattern) && pattern[pIdx] == '*' {
+		pIdx++
+	}
+	return pIdx == len(pattern)
 }

@@ -904,6 +904,16 @@ func (s *Service) currentSyncEngine() *synceng.Engine {
 	return eng
 }
 
+func (s *Service) currentSyncStatus(ctx context.Context) *domain.SyncStatus {
+	if s.syncStatusFn != nil {
+		return s.syncStatusFn(ctx)
+	}
+	if eng := s.currentSyncEngine(); eng != nil {
+		return eng.Status(ctx)
+	}
+	return nil
+}
+
 func (s *Service) forwardLocalFileToRemotePeer(ctx context.Context, remote *remoteTaskOwner, localPath string, deliverNow bool) (any, error) {
 	fi, err := os.Stat(localPath)
 	if err != nil {
@@ -1037,15 +1047,17 @@ type MultiHostPeerUpdateInfo struct {
 	IsSelf              bool       `json:"isSelf"`
 	Online              bool       `json:"online"`
 	ConnectEnabled      bool       `json:"connectEnabled"`
-	AppVersion          string     `json:"appVersion"`
-	NeedsUpdate         bool       `json:"needsUpdate"`
-	ActiveRuns          int        `json:"activeRuns"`
-	LastHeartbeat       *time.Time `json:"lastHeartbeat,omitempty"`
-	UpdateState         string     `json:"updateState,omitempty"`
-	UpdateProgress      int        `json:"updateProgress,omitempty"`
-	UpdateTargetVersion string     `json:"updateTargetVersion,omitempty"`
-	UpdateError         string     `json:"updateError,omitempty"`
-	UpdateUpdatedAt     *time.Time `json:"updateUpdatedAt,omitempty"`
+	AppVersion           string     `json:"appVersion"`
+	NeedsUpdate          bool       `json:"needsUpdate"`
+	SupportsRemoteUpdate bool       `json:"supportsRemoteUpdate"`
+	RemoteUpdateHint     string     `json:"remoteUpdateHint,omitempty"`
+	ActiveRuns           int        `json:"activeRuns"`
+	LastHeartbeat        *time.Time `json:"lastHeartbeat,omitempty"`
+	UpdateState          string     `json:"updateState,omitempty"`
+	UpdateProgress       int        `json:"updateProgress,omitempty"`
+	UpdateTargetVersion  string     `json:"updateTargetVersion,omitempty"`
+	UpdateError          string     `json:"updateError,omitempty"`
+	UpdateUpdatedAt      *time.Time `json:"updateUpdatedAt,omitempty"`
 }
 
 type MultiHostUpdateCheckResult struct {
@@ -1061,6 +1073,8 @@ type MultiHostUpdateCheckResult struct {
 	RemoteUpdatableCount int                       `json:"remoteUpdatableCount"`
 	SelfNeedsUpdate      bool                      `json:"selfNeedsUpdate"`
 	SyncEnabled          bool                      `json:"syncEnabled"`
+	CheckWarning         string                    `json:"checkWarning,omitempty"`
+	FromCache            bool                      `json:"fromCache,omitempty"`
 	Peers                []MultiHostPeerUpdateInfo `json:"peers"`
 }
 
@@ -1071,8 +1085,8 @@ type MultiHostPeerTriggerResult struct {
 	Busy          bool       `json:"busy,omitempty"`
 	ActiveRuns    int        `json:"activeRuns,omitempty"`
 	AlreadyLatest bool       `json:"alreadyLatest,omitempty"`
-	Channel       string     `json:"channel,omitempty"` // local | connect | sync_mailbox
-	Status        string     `json:"status,omitempty"`  // downloading | busy | queued_mailbox | up_to_date | failed
+	Channel       string     `json:"channel,omitempty"` // local | connect | sync_mailbox | unsupported
+	Status        string     `json:"status,omitempty"`  // downloading | busy | queued_mailbox | up_to_date | unsupported_version | failed
 	TargetVersion string     `json:"targetVersion,omitempty"`
 	RequestID     string     `json:"requestId,omitempty"`
 	ExpiresAt     *time.Time `json:"expiresAt,omitempty"`
@@ -1090,14 +1104,101 @@ type MultiHostBatchUpdateResult struct {
 	Results       []MultiHostPeerTriggerResult `json:"results"`
 }
 
+const (
+	minRemoteAutoUpdateVersion = "v0.1.223"
+	updaterServiceCacheTTL     = 60 * time.Second
+)
+
+func peerSupportsRemoteAutoUpdate(appVersion string) (bool, string) {
+	ver := strings.TrimSpace(appVersion)
+	if ver != "" && updater.CompareVersions(ver, minRemoteAutoUpdateVersion) < 0 {
+		return false, "当前版本暂不支持远程自动升级，请先在该电脑手动升级到 v0.1.223+"
+	}
+	return true, ""
+}
+
+func normalizeSemverTag(v string) string {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(s, "v")
+	s = strings.TrimPrefix(s, "V")
+	return s
+}
+
+func (s *Service) rememberUpdaterCheck(res updater.CheckResult) {
+	s.updCacheMu.Lock()
+	s.lastUpdCheck = res
+	s.lastUpdCheckAt = time.Now()
+	s.updCacheMu.Unlock()
+}
+
+func (s *Service) lastKnownUpdaterCheck() (updater.CheckResult, bool) {
+	s.updCacheMu.RLock()
+	if !s.lastUpdCheckAt.IsZero() {
+		res := s.lastUpdCheck
+		s.updCacheMu.RUnlock()
+		return res, true
+	}
+	s.updCacheMu.RUnlock()
+	if s.upd != nil {
+		return s.upd.LastCachedCheck()
+	}
+	return updater.CheckResult{}, false
+}
+
 func (s *Service) runUpdaterCheck(ctx context.Context) (updater.CheckResult, error) {
+	return s.runUpdaterCheckCached(ctx, true)
+}
+
+func (s *Service) runUpdaterCheckCached(ctx context.Context, forceRefresh bool) (updater.CheckResult, error) {
 	if s.updCheckFn != nil {
-		return s.updCheckFn(ctx)
+		if !forceRefresh {
+			s.updCacheMu.RLock()
+			if !s.lastUpdCheckAt.IsZero() && time.Since(s.lastUpdCheckAt) < updaterServiceCacheTTL {
+				cached := s.lastUpdCheck
+				s.updCacheMu.RUnlock()
+				return cached, nil
+			}
+			s.updCacheMu.RUnlock()
+		}
+		res, err := s.updCheckFn(ctx)
+		if err == nil {
+			s.rememberUpdaterCheck(res)
+		}
+		return res, err
 	}
 	if s.upd == nil {
 		return updater.CheckResult{}, errors.New("更新服务未初始化")
 	}
-	return s.upd.Check(ctx)
+	res, err := s.upd.CheckCached(ctx, forceRefresh)
+	if err == nil {
+		s.rememberUpdaterCheck(res)
+	}
+	return res, err
+}
+
+func fallbackCheckResultFromPeers(curVer string, st *domain.SyncStatus) updater.CheckResult {
+	cur := normalizeSemverTag(curVer)
+	best := cur
+	consider := func(raw string) {
+		v := normalizeSemverTag(raw)
+		if v == "" {
+			return
+		}
+		if best == "" || updater.CompareVersions(v, best) > 0 {
+			best = v
+		}
+	}
+	if st != nil {
+		for _, p := range st.Peers {
+			consider(p.AppVersion)
+			consider(p.UpdateTargetVersion)
+		}
+	}
+	return updater.CheckResult{
+		CurrentVersion: cur,
+		LatestVersion:  best,
+		HasUpdate:      best != "" && cur != "" && updater.CompareVersions(best, cur) > 0,
+	}
 }
 
 func (s *Service) runUpdaterDownloadAndInstall(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error) {
@@ -1371,13 +1472,47 @@ func (s *Service) HandleRemoteUpdateCommand(ctx context.Context, cmd domain.Remo
 	}
 }
 
-func (s *Service) checkMultiHostUpdates(ctx context.Context) (MultiHostUpdateCheckResult, error) {
-	cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	chk, err := s.runUpdaterCheck(cCtx)
-	if err != nil {
-		return MultiHostUpdateCheckResult{}, err
+func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefresh bool) (MultiHostUpdateCheckResult, error) {
+	syncEng := s.currentSyncEngine()
+	connMgr := s.currentConnectManager()
+	st := s.currentSyncStatus(ctx)
+
+	var (
+		chk          updater.CheckResult
+		checkWarning string
+		fromCache    bool
+	)
+	if pollOnly {
+		if cached, ok := s.lastKnownUpdaterCheck(); ok {
+			chk = cached
+			fromCache = true
+		} else {
+			chk = fallbackCheckResultFromPeers(buildinfo.Version, st)
+			fromCache = true
+		}
+	} else {
+		cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		var err error
+		chk, err = s.runUpdaterCheckCached(cCtx, forceRefresh)
+		if err != nil {
+			if cached, ok := s.lastKnownUpdaterCheck(); ok {
+				chk = cached
+				fromCache = true
+				checkWarning = err.Error()
+			} else {
+				fallback := fallbackCheckResultFromPeers(buildinfo.Version, st)
+				if fallback.LatestVersion != "" || fallback.CurrentVersion != "" {
+					chk = fallback
+					fromCache = true
+					checkWarning = err.Error()
+				} else {
+					return MultiHostUpdateCheckResult{}, err
+				}
+			}
+		}
 	}
+
 	now := time.Now().UTC()
 	curVer := strings.TrimSpace(chk.CurrentVersion)
 	if curVer == "" {
@@ -1385,12 +1520,6 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context) (MultiHostUpdateChe
 	}
 	latestVer := strings.TrimSpace(chk.LatestVersion)
 
-	syncEng := s.currentSyncEngine()
-	connMgr := s.currentConnectManager()
-	var st *domain.SyncStatus
-	if syncEng != nil {
-		st = syncEng.Status(ctx)
-	}
 	selfHostID := s.currentSelfHostID(ctx)
 	selfHostName := ""
 	if st != nil {
@@ -1445,6 +1574,7 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context) (MultiHostUpdateChe
 			info.Online = true
 			info.ConnectEnabled = selfConnectEnabled
 			info.AppVersion = curVer
+			info.SupportsRemoteUpdate = true
 			info.ActiveRuns = selfActiveRuns
 			info.UpdateState = selfUpdState
 			info.UpdateProgress = selfUpdProg
@@ -1466,6 +1596,7 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context) (MultiHostUpdateChe
 			info.Online = prof.Online
 			info.ConnectEnabled = prof.ConnectEnabled != nil && *prof.ConnectEnabled
 			info.AppVersion = strings.TrimSpace(prof.AppVersion)
+			info.SupportsRemoteUpdate, info.RemoteUpdateHint = peerSupportsRemoteAutoUpdate(info.AppVersion)
 			info.ActiveRuns = prof.ActiveRuns
 			if !prof.LastHeartbeat.IsZero() {
 				tCopy := prof.LastHeartbeat
@@ -1482,6 +1613,8 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context) (MultiHostUpdateChe
 			if latestVer != "" && info.AppVersion != "" {
 				info.NeedsUpdate = updater.CompareVersions(info.AppVersion, latestVer) < 0
 			}
+		} else {
+			info.SupportsRemoteUpdate = true
 		}
 		peers = append(peers, info)
 	}
@@ -1540,7 +1673,9 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context) (MultiHostUpdateChe
 		UpdatableCount:       updatableCount,
 		RemoteUpdatableCount: remoteUpdatableCount,
 		SelfNeedsUpdate:      selfNeedsUpdate,
-		SyncEnabled:          syncEng != nil && syncEng.IsEnabled(),
+		SyncEnabled:          (syncEng != nil && syncEng.IsEnabled()) || (st != nil && st.Enabled),
+		CheckWarning:         checkWarning,
+		FromCache:            fromCache,
 		Peers:                peers,
 	}, nil
 }
@@ -1555,17 +1690,15 @@ func (s *Service) resolvePeerDisplayName(ctx context.Context, hostID string) str
 			return hn
 		}
 	}
-	if syncEng := s.currentSyncEngine(); syncEng != nil {
-		if st := syncEng.Status(ctx); st != nil {
-			for _, m := range st.Members {
-				if strings.EqualFold(strings.TrimSpace(m.HostID), hostID) && strings.TrimSpace(m.HostName) != "" {
-					return strings.TrimSpace(m.HostName)
-				}
+	if st := s.currentSyncStatus(ctx); st != nil {
+		for _, m := range st.Members {
+			if strings.EqualFold(strings.TrimSpace(m.HostID), hostID) && strings.TrimSpace(m.HostName) != "" {
+				return strings.TrimSpace(m.HostName)
 			}
-			for _, p := range st.Peers {
-				if strings.EqualFold(strings.TrimSpace(p.HostID), hostID) && strings.TrimSpace(p.HostName) != "" {
-					return strings.TrimSpace(p.HostName)
-				}
+		}
+		for _, p := range st.Peers {
+			if strings.EqualFold(strings.TrimSpace(p.HostID), hostID) && strings.TrimSpace(p.HostName) != "" {
+				return strings.TrimSpace(p.HostName)
 			}
 		}
 	}
@@ -1605,6 +1738,27 @@ func (s *Service) triggerOneRemotePeerUpdate(ctx context.Context, targetHostID, 
 	hostName := s.resolvePeerDisplayName(ctx, targetHostID)
 	connMgr := s.currentConnectManager()
 	syncEng := s.currentSyncEngine()
+
+	// 0. Guard against old remote versions (< v0.1.223) that do not support remote auto-upgrade.
+	if st := s.currentSyncStatus(ctx); st != nil {
+		for _, p := range st.Peers {
+			if strings.EqualFold(strings.TrimSpace(p.HostID), targetHostID) {
+				if ok, hint := peerSupportsRemoteAutoUpdate(p.AppVersion); !ok {
+					ver := normalizeSemverTag(p.AppVersion)
+					return MultiHostPeerTriggerResult{
+						HostID:        targetHostID,
+						HostName:      hostName,
+						Accepted:      false,
+						Channel:       "unsupported",
+						Status:        "unsupported_version",
+						TargetVersion: targetVersion,
+						Message:       fmt.Sprintf("「%s」当前版本 v%s：%s", hostName, ver, hint),
+					}
+				}
+				break
+			}
+		}
+	}
 
 	// 1. Prefer low-latency E2EE Connect direct peer action when Connect is configured.
 	var directErr error
@@ -1765,34 +1919,35 @@ func (s *Service) triggerMultiHostUpdate(ctx context.Context, hostIDs []string, 
 
 	// When no explicit hostIds were supplied, auto-select all updatable remote desktop peers from Sync Space.
 	if len(hostIDs) == 0 {
-		if syncEng := s.currentSyncEngine(); syncEng != nil {
-			if st := syncEng.Status(ctx); st != nil {
-				peerByID := make(map[string]domain.SyncPeerProfile, len(st.Peers))
-				for _, p := range st.Peers {
-					if hid := strings.TrimSpace(p.HostID); hid != "" {
-						peerByID[strings.ToLower(hid)] = p
+		if st := s.currentSyncStatus(ctx); st != nil {
+			peerByID := make(map[string]domain.SyncPeerProfile, len(st.Peers))
+			for _, p := range st.Peers {
+				if hid := strings.TrimSpace(p.HostID); hid != "" {
+					peerByID[strings.ToLower(hid)] = p
+				}
+			}
+			for _, m := range st.Members {
+				if strings.TrimSpace(m.Role) != domain.SyncRoleDesktopAdmin {
+					continue
+				}
+				hid := strings.TrimSpace(m.HostID)
+				if hid == "" || (selfHostID != "" && strings.EqualFold(hid, selfHostID)) {
+					continue
+				}
+				lk := strings.ToLower(hid)
+				if seen[lk] {
+					continue
+				}
+				if p, ok := peerByID[lk]; ok {
+					if canRemote, _ := peerSupportsRemoteAutoUpdate(p.AppVersion); !canRemote {
+						continue
+					}
+					if targetVersion != "" && strings.TrimSpace(p.AppVersion) != "" && updater.CompareVersions(p.AppVersion, targetVersion) >= 0 {
+						continue
 					}
 				}
-				for _, m := range st.Members {
-					if strings.TrimSpace(m.Role) != domain.SyncRoleDesktopAdmin {
-						continue
-					}
-					hid := strings.TrimSpace(m.HostID)
-					if hid == "" || (selfHostID != "" && strings.EqualFold(hid, selfHostID)) {
-						continue
-					}
-					lk := strings.ToLower(hid)
-					if seen[lk] {
-						continue
-					}
-					if p, ok := peerByID[lk]; ok && targetVersion != "" && strings.TrimSpace(p.AppVersion) != "" {
-						if updater.CompareVersions(p.AppVersion, targetVersion) >= 0 {
-							continue
-						}
-					}
-					seen[lk] = true
-					remoteIDs = append(remoteIDs, hid)
-				}
+				seen[lk] = true
+				remoteIDs = append(remoteIDs, hid)
 			}
 		}
 	}

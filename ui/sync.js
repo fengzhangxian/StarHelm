@@ -386,13 +386,13 @@
     S.multiUpdatePollTicks = 0;
     S.multiUpdatePollTimer = setInterval(async () => {
       S.multiUpdatePollTicks += 1;
-      if (S.multiUpdatePollTicks > 60 || !isSettingsModalOpen()) {
+      if (S.multiUpdatePollTicks > 100 || !isSettingsModalOpen()) {
         stopMultiUpdatePolling();
         return;
       }
       try {
         await refreshStatus();
-        const res = await C()?.callBackend?.('checkMultiHostUpdates', {});
+        const res = await C()?.callBackend?.('checkMultiHostUpdates', { pollOnly: true });
         if (res && typeof res === 'object') {
           S.multiUpdate = res;
           syncMultiUpdateToApp(res);
@@ -402,7 +402,7 @@
             if (!p?.hostId) continue;
             const liveState = String(p.updateState || '').toLowerCase();
             if (!p.needsUpdate || (liveState && liveState !== 'idle')) {
-              if (S.multiUpdateHostFeedback[p.hostId]?.status !== 'queued_mailbox' || !p.needsUpdate || liveState) {
+              if (S.multiUpdateHostFeedback[p.hostId]?.status !== 'queued_mailbox' || !p.needsUpdate || (liveState && liveState !== 'idle')) {
                 delete S.multiUpdateHostFeedback[p.hostId];
               }
             }
@@ -413,18 +413,17 @@
       if (!hasActiveMultiUpdateProgress()) {
         stopMultiUpdatePolling();
       }
-    }, 4000);
+    }, 3000);
   }
 
   function syncMultiUpdateToApp(res) {
     const core = C();
     if (!core?.ui || !res) return;
     core.ui.multiUpdateInfo = res;
-    if (res.latestVersion) {
-      const dot = document.getElementById('railUpdateDot');
-      if (dot && (core.ui.updateInfo?.hasUpdate || res.hasAnyUpdate)) {
-        dot.style.display = 'block';
-      }
+    const dot = document.getElementById('railUpdateDot');
+    if (dot) {
+      const show = Boolean(core.ui.updateInfo?.hasUpdate) || Number(res.remoteUpdatableCount || 0) > 0;
+      dot.style.display = show ? 'block' : 'none';
     }
   }
 
@@ -438,18 +437,22 @@
 
   async function checkMultiHostUpdates(opts = {}) {
     const silent = Boolean(opts.silent);
+    const pollOnly = Boolean(opts.pollOnly);
+    const forceRefresh = Boolean(opts.forceRefresh);
     const core = C();
-    if (!core?.callBackend || S.multiUpdateChecking) return S.multiUpdate;
-    S.multiUpdateChecking = true;
-    if (!silent && isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+    if (!core?.callBackend || (S.multiUpdateChecking && !pollOnly)) return S.multiUpdate;
+    if (!pollOnly) S.multiUpdateChecking = true;
+    if (!silent && !pollOnly && isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
     try {
-      const res = await core.callBackend('checkMultiHostUpdates', {});
+      const res = await core.callBackend('checkMultiHostUpdates', { pollOnly, forceRefresh });
       if (res && typeof res === 'object') {
         S.multiUpdate = res;
         syncMultiUpdateToApp(res);
         if (!silent) {
           const cnt = Number(res.updatableCount || 0);
-          if (cnt > 0) {
+          if (res.checkWarning) {
+            core.toast?.(res.checkWarning, 'warn');
+          } else if (cnt > 0) {
             core.toast?.(`发现最新版本 v${res.latestVersion}，同步空间内有 ${cnt} 台电脑可升级`, 'ok');
           } else {
             core.toast?.(`所有在线电脑均已是最新版本 v${res.latestVersion || res.currentVersion || ''}`, 'ok');
@@ -464,7 +467,7 @@
       }
       return null;
     } finally {
-      S.multiUpdateChecking = false;
+      if (!pollOnly) S.multiUpdateChecking = false;
       if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
     }
   }
@@ -484,6 +487,8 @@
     const rawAppVer = String(mPeer?.appVersion || peer?.appVersion || (isSelf ? (C()?.ui?.appInfo?.version || multiInfo?.currentVersion || '') : '')).trim();
     const appVer = fmtVersionTag(rawAppVer);
     const needsUpdate = Boolean(mPeer?.needsUpdate);
+    const supportsRemoteUpdate = isSelf ? true : (mPeer?.supportsRemoteUpdate !== false);
+    const remoteUpdateHint = String(mPeer?.remoteUpdateHint || '').trim();
     const activeRuns = Number(mPeer?.activeRuns ?? peer?.activeRuns ?? 0) || 0;
 
     // Prefer live peer/multiUpdate state, falling back to recent optimistic trigger feedback.
@@ -494,21 +499,29 @@
       state = String(fb.status || '').toLowerCase();
       if (!errMsg && fb.error) errMsg = String(fb.error);
     }
-    if (!needsUpdate && latestVer && appVer && (!state || state === 'idle')) {
+    if (!isSelf && !supportsRemoteUpdate && needsUpdate) {
+      state = 'unsupported_version';
+    } else if (!needsUpdate && latestVer && appVer && (!state || state === 'idle')) {
       state = 'up_to_date';
     }
+    const isUpgrading = state === 'downloading' || state === 'installing' || state === 'restarting' || state === 'queued_mailbox';
+    const isProgressing = state === 'downloading' || state === 'installing' || state === 'restarting';
     return {
       hostId,
       isDesktop: String(member?.role || '') !== 'mobile_client',
       appVer,
       latestVer,
       needsUpdate,
+      supportsRemoteUpdate,
+      remoteUpdateHint,
       activeRuns,
       state,
-      progress,
+      progress: Math.max(0, Math.min(100, progress)),
       errMsg,
       feedbackMsg: fb?.message || '',
       online: isSelf || Boolean(mPeer?.online ?? peer?.online),
+      isUpgrading,
+      isProgressing,
     };
   }
 
@@ -516,22 +529,23 @@
     if (!u.isDesktop) return '';
     switch (u.state) {
       case 'downloading':
-        return `<span class="sync-upd-pill is-active">下载中 ${Math.max(0, Math.min(100, u.progress || 0))}%</span>`;
+        return `<span class="sync-upd-pill is-active">下载中 ${u.progress}%</span>`;
       case 'installing':
-        return `<span class="sync-upd-pill is-active">安装中…</span>`;
       case 'restarting':
-        return `<span class="sync-upd-pill is-active">重启中…</span>`;
+        return `<span class="sync-upd-pill is-active">安装重启中…</span>`;
       case 'queued_mailbox':
-        return `<span class="sync-upd-pill is-mailbox" title="${esc(u.feedbackMsg || '已通过加密同步信箱下发更新指令，将在下次同步自动升级')}">已发往信箱等待升级</span>`;
+        return `<span class="sync-upd-pill is-mailbox" title="${esc(u.feedbackMsg || '已通过加密同步信箱下发更新指令，对方上线后自动升级')}">已发信箱等待上线</span>`;
+      case 'unsupported_version':
+        return `<span class="sync-upd-pill is-warn" title="${esc(u.remoteUpdateHint || '当前版本暂不支持远程自动升级，请先在该电脑手动升级到 v0.1.223+')}">需手动升至 v0.1.223+</span>`;
       case 'busy':
-        return `<span class="sync-upd-pill is-warn" title="${esc(u.errMsg || u.feedbackMsg || '存在运行中任务，可强制更新')}">运行中待确认</span>`;
+        return `<span class="sync-upd-pill is-warn" title="${esc(u.errMsg || u.feedbackMsg || '存在运行中任务，可强制更新')}">${u.activeRuns > 0 ? `运行中 ${u.activeRuns} 项` : '运行中待确认'}</span>`;
       case 'failed':
-        return `<span class="sync-upd-pill is-err" title="${esc(u.errMsg || '升级失败')}">升级失败</span>`;
+        return `<span class="sync-upd-pill is-err" title="${esc(u.errMsg || '升级失败')}">失败</span>`;
       case 'up_to_date':
-        return `<span class="sync-upd-pill is-ok">已是最新</span>`;
+        return `<span class="sync-upd-pill is-ok">✓ 已最新</span>`;
       default:
         if (u.needsUpdate && u.latestVer) {
-          return `<span class="sync-upd-pill is-avail">可更新至 v${esc(u.latestVer)}</span>`;
+          return `<span class="sync-upd-pill is-avail">待更新</span>`;
         }
         return '';
     }
@@ -542,7 +556,14 @@
     if (!multi || S.multiUpdateTriggering) return;
     const force = mode === 'force';
     const peers = Array.isArray(multi.peers) ? multi.peers : [];
-    const targetRemote = peers.filter(p => !p.isSelf && p.needsUpdate && (force || Number(p.activeRuns || 0) === 0));
+    const activeStates = new Set(['downloading', 'installing', 'restarting', 'queued_mailbox']);
+    const targetRemote = peers.filter(p => {
+      if (p.isSelf || !p.needsUpdate || p.supportsRemoteUpdate === false) return false;
+      const liveSt = String(p.updateState || '').toLowerCase();
+      const fbSt = String(S.multiUpdateHostFeedback[p.hostId]?.status || '').toLowerCase();
+      if (activeStates.has(liveSt) || activeStates.has(fbSt)) return false;
+      return force || Number(p.activeRuns || 0) === 0;
+    });
     const includeSelf = Boolean(multi.selfNeedsUpdate);
     const targetVersion = String(multi.latestVersion || '').trim();
 
@@ -705,6 +726,9 @@
   function onStatusRefreshed() {
     if (!S.status) return;
     renderStatusBar(S.status);
+    if (isSettingsSyncTabOpen() && hasActiveMultiUpdateProgress()) {
+      startMultiUpdatePolling();
+    }
     if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
       rerender();
     } else if (isSettingsModalOpen()) {
@@ -903,18 +927,37 @@
           `}
         </div>` : `
         <div class="s-card">
+          ${(() => {
+            const desktopMembers = members.filter(m => String(m.role || '') !== 'mobile_client');
+            const mViews = desktopMembers.map(m => resolveMemberUpdateView(m, peerByID.get(m.hostId), m.hostId === st.hostId, S.multiUpdate));
+            const upgradingCnt = mViews.filter(v => v.isUpgrading).length;
+            const doneCnt = mViews.filter(v => v.state === 'up_to_date').length;
+            const actionableCnt = mViews.filter(v => v.needsUpdate && v.supportsRemoteUpdate && !v.isUpgrading).length;
+            const allLatest = Boolean(S.multiUpdate) && mViews.length > 0 && mViews.every(v => v.state === 'up_to_date');
+            let updAllBtn = '';
+            if (S.multiUpdateTriggering) {
+              updAllBtn = `<button type="button" class="btn primary is-loading" disabled><span class="btn-spin" aria-hidden="true"></span><span>下发中…</span></button>`;
+            } else if (upgradingCnt > 0 && actionableCnt === 0) {
+              updAllBtn = `<button type="button" class="btn multi-btn-progress" disabled><span class="btn-spin" aria-hidden="true"></span><span>升级中 (${doneCnt}/${mViews.length})…</span></button>`;
+            } else if (actionableCnt > 0) {
+              updAllBtn = `<button type="button" class="btn primary" data-sync-update-all="1"${S.busy ? ' disabled' : ''}>一键更新全部 (${actionableCnt}台)</button>`;
+            } else if (allLatest) {
+              updAllBtn = `<span class="multi-all-done-badge">✓ 全部已最新</span>`;
+            }
+            return `
           <div class="conn-sec-hd">
             <span class="cr-section-lbl">空间成员（${members.length} 台）</span>
             <div class="sync-btn-row">
               <button type="button" class="btn" data-sync-check-updates="1"${S.busy || S.multiUpdateChecking || S.multiUpdateTriggering ? ' disabled' : ''}>${S.multiUpdateChecking ? '检查中…' : '检查多端更新'}</button>
-              ${Number(S.multiUpdate?.updatableCount || 0) > 0 ? `<button type="button" class="btn primary" data-sync-update-all="1"${S.busy || S.multiUpdateTriggering ? ' disabled' : ''}>${S.multiUpdateTriggering ? '正在下发…' : `一键更新全部 (${Number(S.multiUpdate.updatableCount)}台)`}</button>` : ''}
-              <button type="button" class="btn${Number(S.multiUpdate?.updatableCount || 0) > 0 ? '' : ' primary'}" data-sync-gen-pair="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'pair' ? '生成中…' : (S.pairPanelOpen ? '重新生成配对码' : '添加新电脑')}</button>
+              ${updAllBtn}
+              <button type="button" class="btn${actionableCnt > 0 ? '' : ' primary'}" data-sync-gen-pair="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'pair' ? '生成中…' : (S.pairPanelOpen ? '重新生成配对码' : '添加新电脑')}</button>
             </div>
-          </div>
+          </div>`;
+          })()}
 
           ${S.multiUpdateConfirmOpen ? (() => {
-            const busyPeers = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => !p.isSelf && p.needsUpdate && Number(p.activeRuns || 0) > 0);
-            const idleCount = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => p.needsUpdate && (p.isSelf || Number(p.activeRuns || 0) === 0)).length;
+            const busyPeers = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => !p.isSelf && p.needsUpdate && p.supportsRemoteUpdate !== false && Number(p.activeRuns || 0) > 0);
+            const idleCount = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => p.needsUpdate && p.supportsRemoteUpdate !== false && (p.isSelf || Number(p.activeRuns || 0) === 0)).length;
             return `
               <div class="sync-upd-confirm-bar">
                 <div class="sync-upd-confirm-txt">
@@ -994,13 +1037,17 @@
               const isRevoking = S.busy && S.busyAction === 'revoke' && S.revokingHostId === m.hostId;
               const uView = resolveMemberUpdateView(m, peer, isSelf, S.multiUpdate);
               const isHostTriggering = S.multiUpdateHostBusyId === m.hostId;
-              const isInFlight = uView.state === 'downloading' || uView.state === 'installing' || uView.state === 'restarting';
-              const showUpdBtn = uView.isDesktop && !isInFlight && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
+              const showUpdBtn = uView.isDesktop && uView.supportsRemoteUpdate && !uView.isUpgrading && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
+              const forceMode = uView.state === 'busy' || (!isSelf && uView.activeRuns > 0);
               const updBtnLabel = isHostTriggering
                 ? '下发中…'
-                : (uView.state === 'busy' ? '强制更新' : (uView.state === 'failed' ? '重试更新' : '更新'));
+                : (uView.state === 'failed' ? '重试' : (forceMode ? '强制更新' : '更新'));
+              const verDiffChip = uView.needsUpdate && uView.latestVer && uView.appVer
+                ? `<span class="cr-mono-chip">${esc(uView.appVer)} → v${esc(uView.latestVer)}</span>`
+                : (uView.appVer ? `<span class="cr-mono-chip">${esc(uView.appVer)}</span>` : '');
+              const progWidth = uView.state === 'downloading' ? Math.max(4, Math.min(100, uView.progress || 0)) : 100;
               return `
-                <div class="sync-member-row">
+                <div class="sync-member-row${uView.isProgressing ? ' has-prog' : ''}">
                   <div class="sync-member-l">
                     <i class="s-dot ${online ? 'ok' : 'muted'}"></i>
                     <div class="sync-member-info">
@@ -1008,17 +1055,18 @@
                         <strong title="${esc(m.hostName || peer?.hostName || m.hostId)}">${esc(m.hostName || peer?.hostName || m.hostId)}</strong>
                         ${isSelf ? '<span class="cr-mono-chip">本机</span>' : ''}
                         <span class="cr-mono-chip">${m.role === 'mobile_client' ? '移动端' : '桌面端'}</span>
-                        ${uView.appVer ? `<span class="cr-mono-chip">${esc(uView.appVer)}</span>` : ''}
+                        ${verDiffChip}
                         ${peer?.activeRuns > 0 ? `<span class="cr-mono-chip">运行 ${peer.activeRuns}</span>` : ''}
                         ${renderMemberUpdatePill(uView)}
                       </div>
-                      <div class="sync-member-sub" title="${esc(m.hostId)}">${esc(m.hostId)}${peer?.lastHeartbeat ? ` · 活跃于 ${esc(relTime(peer.lastHeartbeat))}` : ''}${uView.state === 'failed' && uView.errMsg ? ` · ${esc(uView.errMsg)}` : ''}</div>
+                      <div class="sync-member-sub" title="${esc(m.hostId)}">${esc(m.hostId)}${peer?.lastHeartbeat ? ` · 活跃于 ${esc(relTime(peer.lastHeartbeat))}` : ''}${uView.state === 'unsupported_version' ? ` · ${esc(uView.remoteUpdateHint || '请先手动升至 v0.1.223+')}` : (uView.state === 'failed' && uView.errMsg ? ` · ${esc(uView.errMsg)}` : '')}</div>
                     </div>
                   </div>
                   <div class="sync-member-acts">
-                    ${showUpdBtn ? `<button type="button" class="btn${uView.state === 'busy' ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${uView.state === 'busy' ? '1' : '0'}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
+                    ${showUpdBtn ? `<button type="button" class="btn${forceMode ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${forceMode ? '1' : '0'}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
                     ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
                   </div>
+                  ${uView.isProgressing ? `<div class="multi-row-prog"><div class="multi-row-prog-fill${uView.state !== 'downloading' ? ' is-indeterminate' : ''}" style="width:${progWidth}%"></div></div>` : ''}
                 </div>`;
             }).join('')}
           </div>
@@ -1749,16 +1797,16 @@
       }
 
       if (target.closest('[data-sync-check-updates]')) {
-        await checkMultiHostUpdates({ silent: false });
+        await checkMultiHostUpdates({ silent: false, forceRefresh: true });
         return;
       }
 
       if (target.closest('[data-sync-update-all]')) {
         if (!S.multiUpdate) {
-          await checkMultiHostUpdates({ silent: false });
+          await checkMultiHostUpdates({ silent: false, forceRefresh: false });
         }
         const peers = Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : [];
-        const hasBusyRemote = peers.some(p => !p.isSelf && p.needsUpdate && Number(p.activeRuns || 0) > 0);
+        const hasBusyRemote = peers.some(p => !p.isSelf && p.needsUpdate && p.supportsRemoteUpdate !== false && Number(p.activeRuns || 0) > 0);
         if (hasBusyRemote) {
           S.multiUpdateConfirmOpen = true;
           rerender(true);
@@ -1810,7 +1858,9 @@
               error: res?.error || '',
               at: Date.now(),
             };
-            if (res?.busy) {
+            if (res?.status === 'unsupported_version') {
+              core.toast?.(res.message || '该电脑版本过旧，请先手动升级至 v0.1.223+', 'warn');
+            } else if (res?.busy) {
               core.toast?.(res.message || '对方正在运行任务，请点击「强制更新」确认升级', 'warn');
             } else if (res?.accepted) {
               core.toast?.(res.message || '已下发远程更新指令', 'ok');

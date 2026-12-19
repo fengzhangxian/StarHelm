@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1187,7 +1189,7 @@ func TestWave3_RemainingRemoteRoutingAndMultiHostUpdate(t *testing.T) {
 			Peers: []domain.SyncPeerProfile{
 				{
 					HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin,
-					Online: true, ConnectEnabled: &connOn, AppVersion: "0.1.220", ActiveRuns: 1,
+					Online: true, ConnectEnabled: &connOn, AppVersion: "0.1.223", ActiveRuns: 1,
 					ConnectRoutes: []string{mgrA.LocalBridgeURL()}, LastHeartbeat: now,
 				},
 			},
@@ -1313,5 +1315,142 @@ func TestWave3_RemainingRemoteRoutingAndMultiHostUpdate(t *testing.T) {
 	stSelf := svcB.GetSelfUpdateStatus(ctx)
 	if stSelf["inFlight"] == true {
 		t.Fatalf("expected expired RemoteUpdateCommand to be ignored, got %+v", stSelf)
+	}
+}
+
+func TestMultiHostUpdates_PollOnlyCacheAndUnsupportedOldVersion(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(string, any) {})
+	svc := NewService(st, sched, nil, nil, true)
+
+	var ghCalls atomic.Int32
+	var failGH atomic.Bool
+	svc.updCheckFn = func(ctx context.Context) (updater.CheckResult, error) {
+		ghCalls.Add(1)
+		if failGH.Load() {
+			return updater.CheckResult{}, errors.New("无法连接 GitHub 检查更新：域名解析失败，请检查网络连接或系统代理设置后重试")
+		}
+		return updater.CheckResult{
+			CurrentVersion: "0.1.224",
+			LatestVersion:  "0.1.225",
+			HasUpdate:      true,
+			ReleaseNotes:   "v0.1.225 notes",
+		}, nil
+	}
+
+	now := time.Now().UTC()
+	connOn := true
+	coord := &stubAppSyncCoord{
+		enabled:      true,
+		selfHostID:   "host_self",
+		selfHostName: "Self-PC",
+		spaceID:      "space_upd_test",
+		status: &domain.SyncStatus{
+			Enabled:  true,
+			SpaceID:  "space_upd_test",
+			HostID:   "host_self",
+			HostName: "Self-PC",
+			Members: []domain.SyncGroupMember{
+				{HostID: "host_self", HostName: "Self-PC", Role: domain.SyncRoleDesktopAdmin},
+				{HostID: "host_old", HostName: "Old-PC", Role: domain.SyncRoleDesktopAdmin},
+				{HostID: "host_new", HostName: "New-PC", Role: domain.SyncRoleDesktopAdmin},
+			},
+			Peers: []domain.SyncPeerProfile{
+				{
+					HostID: "host_old", HostName: "Old-PC", Role: domain.SyncRoleDesktopAdmin,
+					Online: true, ConnectEnabled: &connOn, AppVersion: "0.1.222", LastHeartbeat: now,
+				},
+				{
+					HostID: "host_new", HostName: "New-PC", Role: domain.SyncRoleDesktopAdmin,
+					Online: true, ConnectEnabled: &connOn, AppVersion: "0.1.223", LastHeartbeat: now,
+					UpdateState: "downloading", UpdateProgress: 42,
+				},
+			},
+		},
+	}
+	mgr := connect.NewManager(connect.Options{Store: st, RPCFn: svc.Call, SnapFn: sched.Snapshot})
+	defer mgr.Close()
+	mgr.SetSyncCoordinator(coord)
+	svc.SetConnectManager(mgr)
+	svc.syncStatusFn = coord.Status
+
+	// 1. pollOnly=true MUST NOT hit GitHub API at all (0 calls), and still populates peers & version compatibility!
+	pollRaw, err := svc.Call(ctx, "checkMultiHostUpdates", json.RawMessage(`{"pollOnly":true}`))
+	if err != nil {
+		t.Fatalf("pollOnly checkMultiHostUpdates failed: %v", err)
+	}
+	if ghCalls.Load() != 0 {
+		t.Fatalf("expected 0 GitHub API calls in pollOnly mode, got %d", ghCalls.Load())
+	}
+	pollRes := pollRaw.(MultiHostUpdateCheckResult)
+	if !pollRes.FromCache {
+		t.Fatalf("expected FromCache=true on pollOnly result")
+	}
+
+	// 2. Non-poll check hits GitHub once, populates cache, and marks host_old (< v0.1.223) as SupportsRemoteUpdate=false.
+	fullRaw, err := svc.Call(ctx, "checkMultiHostUpdates", json.RawMessage(`{"pollOnly":false,"forceRefresh":false}`))
+	if err != nil {
+		t.Fatalf("full checkMultiHostUpdates failed: %v", err)
+	}
+	if ghCalls.Load() != 1 {
+		t.Fatalf("expected 1 GitHub API call, got %d", ghCalls.Load())
+	}
+	fullRes := fullRaw.(MultiHostUpdateCheckResult)
+	var oldPeer, newPeer *MultiHostPeerUpdateInfo
+	for i := range fullRes.Peers {
+		switch fullRes.Peers[i].HostID {
+		case "host_old":
+			oldPeer = &fullRes.Peers[i]
+		case "host_new":
+			newPeer = &fullRes.Peers[i]
+		}
+	}
+	if oldPeer == nil || oldPeer.SupportsRemoteUpdate || !strings.Contains(oldPeer.RemoteUpdateHint, "v0.1.223+") {
+		t.Fatalf("expected host_old (0.1.222) SupportsRemoteUpdate=false with v0.1.223+ hint, got %+v", oldPeer)
+	}
+	if newPeer == nil || !newPeer.SupportsRemoteUpdate || newPeer.UpdateState != "downloading" || newPeer.UpdateProgress != 42 {
+		t.Fatalf("expected host_new (0.1.223) SupportsRemoteUpdate=true with live progress, got %+v", newPeer)
+	}
+
+	// 3. Second non-poll call within 60s reuses cache (ghCalls stays 1); pollOnly also reuses cached LatestVersion (0.1.225).
+	if _, err := svc.Call(ctx, "checkMultiHostUpdates", json.RawMessage(`{"pollOnly":false}`)); err != nil {
+		t.Fatalf("cached checkMultiHostUpdates failed: %v", err)
+	}
+	if ghCalls.Load() != 1 {
+		t.Fatalf("expected 60s cache hit (ghCalls=1), got %d", ghCalls.Load())
+	}
+	pollAfterRaw, err := svc.Call(ctx, "checkMultiHostUpdates", json.RawMessage(`{"pollOnly":true}`))
+	if err != nil {
+		t.Fatalf("pollOnly after cache failed: %v", err)
+	}
+	if pollAfter := pollAfterRaw.(MultiHostUpdateCheckResult); pollAfter.LatestVersion != "0.1.225" || ghCalls.Load() != 1 {
+		t.Fatalf("expected pollOnly to reuse cached latestVersion=0.1.225 with 0 extra calls, got %+v calls=%d", pollAfter, ghCalls.Load())
+	}
+
+	// 4. forceRefresh=true when GitHub temporarily fails degrades gracefully using cache + CheckWarning!
+	failGH.Store(true)
+	warnRaw, err := svc.Call(ctx, "checkMultiHostUpdates", json.RawMessage(`{"pollOnly":false,"forceRefresh":true}`))
+	if err != nil {
+		t.Fatalf("expected graceful degradation with CheckWarning instead of error, got %v", err)
+	}
+	warnRes := warnRaw.(MultiHostUpdateCheckResult)
+	if ghCalls.Load() != 2 || warnRes.LatestVersion != "0.1.225" || warnRes.CheckWarning == "" {
+		t.Fatalf("expected CheckWarning with cached latestVersion=0.1.225, got %+v calls=%d", warnRes, ghCalls.Load())
+	}
+
+	// 5. triggerRemotePeerUpdate on host_old (< v0.1.223) immediately returns status=unsupported_version without RPC/mailbox!
+	trigRaw, err := svc.Call(ctx, "triggerRemotePeerUpdate", json.RawMessage(`{"hostId":"host_old","targetVersion":"0.1.225","force":true}`))
+	if err != nil {
+		t.Fatalf("triggerRemotePeerUpdate unsupported version should return structured result, got err=%v", err)
+	}
+	trigRes := trigRaw.(MultiHostPeerTriggerResult)
+	if trigRes.Accepted || trigRes.Status != "unsupported_version" || !strings.Contains(trigRes.Message, "v0.1.223+") {
+		t.Fatalf("expected unsupported_version result for 0.1.222 peer, got %+v", trigRes)
 	}
 }

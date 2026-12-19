@@ -59,11 +59,15 @@ type Service struct {
 	selfUpdProgress   int
 	selfUpdTargetVer  string
 	selfUpdError      string
-	selfUpdUpdatedAt  time.Time
-	selfUpdSeenReqIDs map[string]time.Time
+	selfUpdUpdatedAt     time.Time
+	selfUpdSeenReqIDs    map[string]time.Time
+	updCacheMu           sync.RWMutex
+	lastUpdCheck         updater.CheckResult
+	lastUpdCheckAt       time.Time
 	updCheckFn           func(ctx context.Context) (updater.CheckResult, error)
 	updDownloadInstallFn func(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
 	updQuitFn            func()
+	syncStatusFn         func(ctx context.Context) *domain.SyncStatus
 }
 
 func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
@@ -3700,12 +3704,29 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return map[string]bool{"ok": true}, desktop.OpenInExplorer(s.store.RootDir())
 
 	case "checkUpdate":
+		var p struct {
+			ForceRefresh *bool `json:"forceRefresh"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		forceRefresh := true
+		if p.ForceRefresh != nil {
+			forceRefresh = *p.ForceRefresh
+		}
 		cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		return s.runUpdaterCheck(cCtx)
+		return s.runUpdaterCheckCached(cCtx, forceRefresh)
 
 	case "checkMultiHostUpdates":
-		return s.checkMultiHostUpdates(ctx)
+		var p struct {
+			PollOnly     bool `json:"pollOnly"`
+			ForceRefresh bool `json:"forceRefresh"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		return s.checkMultiHostUpdates(ctx, p.PollOnly, p.ForceRefresh)
 
 	case "triggerRemotePeerUpdate":
 		var p struct {
@@ -3717,7 +3738,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		res := s.triggerOneRemotePeerUpdate(ctx, p.HostID, p.TargetVersion, p.Force)
-		if !res.Accepted && !res.Busy && !res.AlreadyLatest && res.Error != "" {
+		if !res.Accepted && !res.Busy && !res.AlreadyLatest && res.Status != "unsupported_version" && res.Error != "" {
 			return res, errors.New(res.Error)
 		}
 		return res, nil

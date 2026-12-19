@@ -7,11 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCompareVersions(t *testing.T) {
@@ -134,5 +138,135 @@ func TestCheckAndChecksumParsing(t *testing.T) {
 	}
 	if _, err := u.fetchExpectedChecksum(context.Background(), res.ChecksumURL, "NonExistentAsset.zip"); err == nil {
 		t.Fatalf("expected error when asset is missing from checksums.txt")
+	}
+}
+
+func TestResolveWindowsProxyURL(t *testing.T) {
+	mkReq := func(rawURL string) *http.Request {
+		r, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", rawURL, err)
+		}
+		return r
+	}
+
+	// Disabled proxy -> nil
+	if got, err := resolveWindowsProxyURL(mkReq("https://api.github.com/repos/a/b"), 0, "127.0.0.1:7890", ""); err != nil || got != nil {
+		t.Fatalf("expected nil when ProxyEnable=0, got %v err=%v", got, err)
+	}
+
+	// Simple single proxy address (Clash / FlClash / Mihomo style)
+	got, err := resolveWindowsProxyURL(mkReq("https://api.github.com/repos/a/b"), 1, "127.0.0.1:7890", "localhost;127.*;10.*;<local>")
+	if err != nil || got == nil || got.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("simple proxy mismatch: got=%v err=%v", got, err)
+	}
+
+	// Per-scheme mapping
+	multi := "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892"
+	got, err = resolveWindowsProxyURL(mkReq("https://api.github.com/repos/a/b"), 1, multi, "")
+	if err != nil || got == nil || got.String() != "http://127.0.0.1:7891" {
+		t.Fatalf("https scheme proxy mismatch: got=%v err=%v", got, err)
+	}
+	got, err = resolveWindowsProxyURL(mkReq("http://example.com/a"), 1, multi, "")
+	if err != nil || got == nil || got.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("http scheme proxy mismatch: got=%v err=%v", got, err)
+	}
+
+	// SOCKS-only mapping
+	got, err = resolveWindowsProxyURL(mkReq("https://api.github.com/repos/a/b"), 1, "socks=127.0.0.1:1080", "")
+	if err != nil || got == nil || got.String() != "socks5://127.0.0.1:1080" {
+		t.Fatalf("socks proxy mismatch: got=%v err=%v", got, err)
+	}
+
+	// ProxyOverride bypass rules: localhost, 127.*, *.local, <local>
+	ovr := "localhost;127.*;*.corp.local;<local>"
+	for _, bypassURL := range []string{
+		"http://localhost:8080/health",
+		"http://127.0.0.1:9000/api",
+		"https://git.corp.local/repo",
+		"http://intranet/status",
+	} {
+		if p, err := resolveWindowsProxyURL(mkReq(bypassURL), 1, "127.0.0.1:7890", ovr); err != nil || p != nil {
+			t.Fatalf("expected bypass for %s, got proxy=%v err=%v", bypassURL, p, err)
+		}
+	}
+}
+
+type flakyRoundTripper struct {
+	failCount atomic.Int32
+	base      http.RoundTripper
+	failErr   error
+}
+
+func (f *flakyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if f.failCount.Add(-1) >= 0 {
+		return nil, f.failErr
+	}
+	return f.base.RoundTrip(req)
+}
+
+func TestCheckCachedRetryAndFriendlyError(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode(ghRelease{
+			TagName: "v0.2.5",
+			Name:    "StarHelm v0.2.5",
+			Body:    "Release notes",
+			HTMLURL: "https://github.com/fengzhangxian/StarHelm/releases/tag/v0.2.5",
+		})
+	}))
+	defer srv.Close()
+
+	// 1. Transient first-attempt failure recovers cleanly on retry!
+	flaky := &flakyRoundTripper{
+		base:    srv.Client().Transport,
+		failErr: errors.New(`dial tcp: lookup api.github.com: no such host`),
+	}
+	flaky.failCount.Store(1)
+
+	u := &Updater{
+		apiBaseURL: srv.URL,
+		repo:       "fengzhangxian/StarHelm",
+		currentVer: "0.2.0",
+		goos:       "windows",
+		goarch:     "amd64",
+		cacheTTL:   60 * time.Second,
+		httpClient: &http.Client{Transport: flaky, Timeout: 5 * time.Second},
+	}
+
+	if _, ok := u.LastCachedCheck(); ok {
+		t.Fatalf("expected empty cache initially")
+	}
+	res1, err := u.CheckCached(context.Background(), false)
+	if err != nil {
+		t.Fatalf("expected retry to recover CheckCached, got err=%v", err)
+	}
+	if !res1.HasUpdate || res1.LatestVersion != "0.2.5" || hits.Load() != 1 {
+		t.Fatalf("unexpected res1=%+v hits=%d", res1, hits.Load())
+	}
+
+	// 2. Subsequent CheckCached(false) within TTL uses cache (no extra HTTP hit).
+	res2, err := u.CheckCached(context.Background(), false)
+	if err != nil || res2.LatestVersion != "0.2.5" || hits.Load() != 1 {
+		t.Fatalf("expected cache hit with hits=1, got res2=%+v hits=%d err=%v", res2, hits.Load(), err)
+	}
+	if cached, ok := u.LastCachedCheck(); !ok || cached.LatestVersion != "0.2.5" {
+		t.Fatalf("LastCachedCheck mismatch: ok=%v res=%+v", ok, cached)
+	}
+
+	// 3. CheckCached(true) forces refresh.
+	if _, err := u.CheckCached(context.Background(), true); err != nil || hits.Load() != 2 {
+		t.Fatalf("expected forceRefresh to hit server (hits=2), got hits=%d err=%v", hits.Load(), err)
+	}
+
+	// 4. Persistent DNS failure returns friendly Chinese error without raw Go stack noise.
+	flaky.failCount.Store(5)
+	_, dnsErr := u.Check(context.Background())
+	if dnsErr == nil {
+		t.Fatalf("expected error on persistent DNS failure")
+	}
+	if !strings.Contains(dnsErr.Error(), "系统代理") || strings.Contains(dnsErr.Error(), "dial tcp") {
+		t.Fatalf("expected friendly Chinese DNS error message, got: %q", dnsErr.Error())
 	}
 }
