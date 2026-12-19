@@ -585,16 +585,10 @@ export function gunzipPure(data: Uint8Array): Uint8Array {
   return out.subarray(0, outLen);
 }
 
-function isNodeRuntime(): boolean {
-  const g = globalThis as unknown as { process?: { versions?: { node?: string } } };
-  return Boolean(g.process?.versions?.node);
-}
-
 /**
  * Transparently decompresses gzipped payloads (`0x1f 0x8b`) using:
  * 1) Web Streams `DecompressionStream('gzip')` when available,
- * 2) dynamic `node:zlib` `gunzipSync` in Node runtimes,
- * 3) compact pure-JS RFC 1952/1951 `gunzipPure` fallback for Hermes / React Native.
+ * 2) compact pure-JS RFC 1952/1951 `gunzipPure` fallback for Hermes / React Native.
  * Passes uncompressed JSON bytes through unchanged.
  */
 export async function maybeGunzip(data: Uint8Array): Promise<Uint8Array> {
@@ -612,17 +606,6 @@ export async function maybeGunzip(data: Uint8Array): Promise<Uint8Array> {
       const buf = await new g.Response(stream).arrayBuffer();
       return new Uint8Array(buf);
     } catch {
-      // Fall through to node:zlib or pure-JS inflate
-    }
-  }
-  if (isNodeRuntime()) {
-    try {
-      const zlibSpec: string = ['node', 'zlib'].join(':');
-      const zlib = (await import(zlibSpec)) as { gunzipSync?: (buf: Uint8Array) => Uint8Array };
-      if (typeof zlib?.gunzipSync === 'function') {
-        return new Uint8Array(zlib.gunzipSync(data));
-      }
-    } catch {
       // Fall through to pure-JS inflate
     }
   }
@@ -630,7 +613,7 @@ export async function maybeGunzip(data: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * Compresses payload with gzip when `CompressionStream` or `node:zlib` is available.
+ * Compresses payload with gzip when Web Streams `CompressionStream` is available.
  * In Hermes / React Native without `CompressionStream`, writes raw UTF-8 JSON bytes
  * (Go `decryptChunk` transparently accepts both gzipped and uncompressed JSON envelopes).
  */
@@ -645,17 +628,6 @@ export async function maybeGzip(data: Uint8Array): Promise<Uint8Array> {
       const stream = new g.Blob([data as BlobPart]).stream().pipeThrough(new g.CompressionStream('gzip'));
       const buf = await new g.Response(stream).arrayBuffer();
       return new Uint8Array(buf);
-    } catch {
-      // Fall through
-    }
-  }
-  if (isNodeRuntime()) {
-    try {
-      const zlibSpec: string = ['node', 'zlib'].join(':');
-      const zlib = (await import(zlibSpec)) as { gzipSync?: (buf: Uint8Array) => Uint8Array };
-      if (typeof zlib?.gzipSync === 'function') {
-        return new Uint8Array(zlib.gzipSync(data));
-      }
     } catch {
       // Fall through to raw JSON bytes
     }
