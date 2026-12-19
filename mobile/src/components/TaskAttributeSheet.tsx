@@ -14,8 +14,9 @@ import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
+import { LunarDatePicker } from './LunarDatePicker';
 import { MarkdownView } from './MarkdownView';
-import { formatLocalYMD, parseDueMeta } from '../widget/widgetSync';
+import { parseDueMeta } from '../widget/widgetSync';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   MobileTaskDetail,
@@ -51,13 +52,6 @@ const PRIORITY_OPTIONS = [
 ];
 
 const QUICK_TAG_SUGGESTIONS = ['紧急', '线上排查', '需求变更', '待联调', '阻塞', '性能优化'];
-const DP_WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
-
-function addDaysLocalDate(d: Date, delta: number): Date {
-  const n = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
-  n.setDate(n.getDate() + delta);
-  return n;
-}
 
 interface TaskAttributeSheetProps {
   mode: AttributeSheetMode | null;
@@ -107,10 +101,8 @@ export function TaskAttributeSheet({
   onSwitchMode,
 }: TaskAttributeSheetProps) {
   const [search, setSearch] = useState('');
+  const [startDraft, setStartDraft] = useState('');
   const [dueDraft, setDueDraft] = useState('');
-  const [dpYear, setDpYear] = useState(() => new Date().getFullYear());
-  const [dpMonth, setDpMonth] = useState(() => new Date().getMonth());
-  const [dpYmMode, setDpYmMode] = useState(false);
   const [dpTime, setDpTime] = useState('');
   const [progressDraft, setProgressDraft] = useState(0);
   const [tagsDraft, setTagsDraft] = useState<string[]>([]);
@@ -126,21 +118,18 @@ export function TaskAttributeSheet({
     if (mode === 'assignee') {
       setSearch('');
     } else if (mode === 'due') {
+      const rawStart = (task.startAt || '').trim();
+      const parsedStart = parseDueMeta(rawStart);
+      setStartDraft(parsedStart ? parsedStart.ymd : rawStart);
       const raw = (task.due || '').trim();
-      setDpYmMode(false);
       const parsed = parseDueMeta(raw);
       if (parsed) {
         const hmMatch = raw.match(/(\d{1,2}):(\d{2})/);
         const timeStr = hmMatch ? `${String(Number(hmMatch[1])).padStart(2, '0')}:${hmMatch[2]}` : '';
         setDueDraft(timeStr ? `${parsed.ymd} ${timeStr}` : parsed.ymd);
-        setDpYear(parsed.date.getFullYear());
-        setDpMonth(parsed.date.getMonth());
         setDpTime(timeStr);
       } else {
         setDueDraft(raw);
-        const now = new Date();
-        setDpYear(now.getFullYear());
-        setDpMonth(now.getMonth());
         setDpTime('');
       }
     } else if (mode === 'progress') {
@@ -156,18 +145,6 @@ export function TaskAttributeSheet({
       setEditStartAt(task.startAt || '');
     }
   }, [mode, task.id]);
-
-  const dpCells = useMemo(() => {
-    const first = new Date(dpYear, dpMonth, 1);
-    const startWd = (first.getDay() + 6) % 7;
-    const daysInMonth = new Date(dpYear, dpMonth + 1, 0).getDate();
-    const total = startWd + daysInMonth > 35 ? 42 : 35;
-    const gridStart = addDaysLocalDate(first, -startWd);
-    return Array.from({ length: total }, (_, i) => {
-      const d = addDaysLocalDate(gridStart, i);
-      return { ymd: formatLocalYMD(d), day: d.getDate(), inMonth: d.getMonth() === dpMonth };
-    });
-  }, [dpYear, dpMonth]);
 
   const composeDue = (ymdRaw: string, timeRaw: string) => {
     const ymd = ymdRaw.trim().slice(0, 10);
@@ -227,7 +204,7 @@ export function TaskAttributeSheet({
       case 'priority':
         return '设置优先级';
       case 'due':
-        return '设置截止时间';
+        return '设置起止时间';
       case 'progress':
         return '调整进度';
       case 'tags':
@@ -658,11 +635,6 @@ export function TaskAttributeSheet({
                     key={p.label}
                     onPress={() => {
                       setDueDraft(composeDue(p.val, dpTime));
-                      const m = p.val.match(/^(\d{4})-(\d{2})/);
-                      if (m) {
-                        setDpYear(Number(m[1]));
-                        setDpMonth(Number(m[2]) - 1);
-                      }
                     }}
                     style={[
                       styles.presetChip,
@@ -681,124 +653,19 @@ export function TaskAttributeSheet({
               })}
             </View>
 
-            {/* Symmetric Desktop-Aligned Mini Calendar with Year/Month Quick Picker */}
-            <View style={[styles.dpCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-              <View style={styles.dpHd}>
-                <Pressable
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-                  onPress={() => setDpYmMode(v => !v)}
-                >
-                  <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '700' }}>
-                    {dpYmMode ? `${dpYear}年` : `${dpYear}年${dpMonth + 1}月`}
-                  </Text>
-                  <Ionicons name={dpYmMode ? 'chevron-up' : 'chevron-down'} size={13} color={theme.text3} />
-                </Pressable>
-                <View style={[styles.dpNavGroup, { backgroundColor: theme.bg, borderColor: theme.border }]}>
-                  <Pressable
-                    style={styles.dpNavBtn}
-                    hitSlop={6}
-                    onPress={() => {
-                      if (dpYmMode) setDpYear(y => y - 1);
-                      else if (dpMonth === 0) { setDpYear(y => y - 1); setDpMonth(11); }
-                      else setDpMonth(m => m - 1);
-                    }}
-                  >
-                    <Ionicons name="chevron-back" size={14} color={theme.text2} />
-                  </Pressable>
-                  <Pressable
-                    style={styles.dpTodayBtn}
-                    onPress={() => {
-                      const now = new Date();
-                      setDpYear(now.getFullYear());
-                      setDpMonth(now.getMonth());
-                      setDpYmMode(false);
-                      setDueDraft(composeDue(formatLocalYMD(now), dpTime));
-                    }}
-                  >
-                    <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>今天</Text>
-                  </Pressable>
-                  <Pressable
-                    style={styles.dpNavBtn}
-                    hitSlop={6}
-                    onPress={() => {
-                      if (dpYmMode) setDpYear(y => y + 1);
-                      else if (dpMonth === 11) { setDpYear(y => y + 1); setDpMonth(0); }
-                      else setDpMonth(m => m + 1);
-                    }}
-                  >
-                    <Ionicons name="chevron-forward" size={14} color={theme.text2} />
-                  </Pressable>
-                </View>
-              </View>
-
-              {dpYmMode ? (
-                <View style={styles.dpMonthGrid}>
-                  {Array.from({ length: 12 }, (_, m) => {
-                    const active = m === dpMonth;
-                    return (
-                      <Pressable
-                        key={m}
-                        style={[styles.dpMonthCell, { backgroundColor: active ? theme.accent : theme.bg }]}
-                        onPress={() => {
-                          setDpMonth(m);
-                          setDpYmMode(false);
-                        }}
-                      >
-                        <Text style={{ color: active ? '#fff' : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
-                          {m + 1}月
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ) : (
-                <>
-                  <View style={styles.dpWeekRow}>
-                    {DP_WEEKDAYS.map(w => (
-                      <Text key={w} style={[styles.dpWeekTxt, { color: theme.text3 }]}>
-                        {w}
-                      </Text>
-                    ))}
-                  </View>
-                  <View style={styles.dpGrid}>
-                    {dpCells.map(cell => {
-                      const todayYmd = formatLocalYMD(new Date());
-                      const isSel = dueDraft.startsWith(cell.ymd);
-                      const isToday = cell.ymd === todayYmd;
-                      return (
-                        <Pressable
-                          key={cell.ymd}
-                          style={[
-                            styles.dpCell,
-                            isSel && { backgroundColor: theme.accent },
-                            !isSel && isToday && { borderWidth: 1, borderColor: theme.accent },
-                          ]}
-                          onPress={() => {
-                            Haptics.selectionAsync().catch(() => {});
-                            setDueDraft(composeDue(cell.ymd, dpTime));
-                          }}
-                        >
-                          <Text
-                            style={{
-                              color: isSel ? '#fff' : cell.inMonth ? (isToday ? theme.accent : theme.text1) : theme.text3,
-                              opacity: cell.inMonth ? 1 : 0.42,
-                              fontSize: 12,
-                              fontWeight: isSel || isToday ? '700' : '400',
-                            }}
-                          >
-                            {cell.day}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </>
-              )}
-            </View>
+            {/* Lunar + Holiday + Multi-Day Start/Due Range Picker */}
+            <LunarDatePicker
+              theme={theme}
+              startYmd={startDraft}
+              dueYmd={dueDraft}
+              enableRange
+              onChangeStartYmd={setStartDraft}
+              onChangeDueYmd={ymd => setDueDraft(ymd ? composeDue(ymd, dpTime) : '')}
+            />
 
             <View style={{ flexDirection: 'row', gap: 8 }}>
               <View style={{ flex: 1.4, gap: 5 }}>
-                <Text style={[styles.fieldLbl, { color: theme.text2 }]}>日期</Text>
+                <Text style={[styles.fieldLbl, { color: theme.text2 }]}>截止日期</Text>
                 <TextInput
                   style={[styles.textInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
                   value={dueDraft}
@@ -828,10 +695,10 @@ export function TaskAttributeSheet({
                 theme={theme}
                 variant="glass"
                 size="sm"
-                label="清除截止"
+                label="清除日期"
                 disabled={!online || saving}
                 onPress={async () => {
-                  await onSavePatch({ due: '' });
+                  await onSavePatch({ startAt: '', due: '' });
                   onClose();
                 }}
                 style={{ flex: 1 }}
@@ -843,7 +710,7 @@ export function TaskAttributeSheet({
                 label={saving ? '保存中…' : '保存'}
                 disabled={!online || saving}
                 onPress={async () => {
-                  await onSavePatch({ due: dueDraft.trim() });
+                  await onSavePatch({ startAt: startDraft.trim(), due: dueDraft.trim() });
                   onClose();
                 }}
                 style={{ flex: 1 }}

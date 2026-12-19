@@ -72,15 +72,18 @@ func makeSignedGroup(t *testing.T, root testIdentity, signer testIdentity, signe
 }
 
 type syncTestEnv struct {
-	t          *testing.T
-	dir        string
-	srv        *Server
-	ts         *httptest.Server
-	adminToken string
-	clockMu    sync.Mutex
-	now        time.Time
-	nonceSeq   atomic.Int64
+	t           *testing.T
+	dir         string
+	srv         *Server
+	ts          *httptest.Server
+	adminToken  string
+	adminCookie *http.Cookie
+	clockMu     sync.Mutex
+	now         time.Time
+	nonceSeq    atomic.Int64
 }
+
+const testAdminPassword = "AdminTestPass123!"
 
 func newSyncTestEnv(t *testing.T, adminToken string, sweepInterval time.Duration) *syncTestEnv {
 	t.Helper()
@@ -91,12 +94,18 @@ func newSyncTestEnv(t *testing.T, adminToken string, sweepInterval time.Duration
 		adminToken: adminToken,
 		now:        time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC),
 	}
-	srv, err := NewServer(ServerConfig{
+	cfg := ServerConfig{
 		SyncDataDir:        dir,
 		AdminToken:         adminToken,
 		LeaseSweepInterval: sweepInterval,
 		NowFunc:            env.nowFunc,
-	})
+	}
+	if strings.TrimSpace(adminToken) != "" {
+		cfg.AdminEnabled = true
+		cfg.AdminUser = "admin"
+		cfg.AdminPassword = testAdminPassword
+	}
+	srv, err := NewServer(cfg)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -107,7 +116,34 @@ func newSyncTestEnv(t *testing.T, adminToken string, sweepInterval time.Duration
 		ts.Close()
 		_ = srv.Close()
 	})
+	if cfg.AdminEnabled {
+		env.adminCookie = env.adminLogin("admin", testAdminPassword)
+	}
 	return env
+}
+
+func (e *syncTestEnv) adminLogin(username, password string) *http.Cookie {
+	e.t.Helper()
+	b, _ := json.Marshal(map[string]string{
+		"username": username,
+		"password": password,
+	})
+	resp, err := http.Post(e.ts.URL+"/admin/api/auth/login", "application/json", bytes.NewReader(b))
+	if err != nil {
+		e.t.Fatalf("admin login request: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("admin login failed: %d %s", resp.StatusCode, string(raw))
+	}
+	for _, c := range resp.Cookies() {
+		if c.Name == AdminSessionCookieName {
+			return c
+		}
+	}
+	e.t.Fatalf("admin login did not set %s cookie", AdminSessionCookieName)
+	return nil
 }
 
 func (e *syncTestEnv) nowFunc() time.Time {
@@ -145,7 +181,11 @@ func (e *syncTestEnv) adminReq(method, path string, body any, token string) (*ht
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		if token == e.adminToken && e.adminCookie != nil {
+			req.AddCookie(e.adminCookie)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -1136,12 +1176,19 @@ func TestSyncRevokedMemberWSDisconnectedImmediately(t *testing.T) {
 	wsMob := dialWS(mob)
 	defer wsMob.CloseNow()
 
-	// Confirm all 3 are online before revocation
-	resp, raw = env.adminReq(http.MethodGet, "/admin/api/overview", nil, "adm")
+	// Confirm all 3 are online before revocation (poll briefly to avoid WS registration race)
 	var ov AdminOverviewResponse
-	_ = json.Unmarshal(raw, &ov)
-	if ov.OnlineDesktop != 2 || ov.OnlineMobile != 1 {
-		t.Fatalf("expected onlineDesktop=2 onlineMobile=1 before revoke, got %+v", ov)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for {
+		resp, raw = env.adminReq(http.MethodGet, "/admin/api/overview", nil, "adm")
+		_ = json.Unmarshal(raw, &ov)
+		if ov.OnlineDesktop == 2 && ov.OnlineMobile == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected onlineDesktop=2 onlineMobile=1 before revoke, got %+v", ov)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// desk1 updates group.json to epoch 2, revoking desk2 and mob
@@ -1495,8 +1542,12 @@ func TestSyncAdminHardeningCORSBodyLimitAndAuthRateLimit(t *testing.T) {
 	}
 
 	// 4) Admin UI escapes inv.status fallback label
-	if !strings.Contains(string(adminUIHTML), "esc(inv.status)") {
-		t.Fatalf("expected admin_ui/index.html to escape inv.status fallback with esc(inv.status)")
+	appJSBytes, err := adminUIFS.ReadFile("admin_ui/app.js")
+	if err != nil {
+		t.Fatalf("read admin_ui/app.js: %v", err)
+	}
+	if !strings.Contains(string(appJSBytes), "esc(inv.status)") {
+		t.Fatalf("expected admin_ui/app.js to escape inv.status fallback with esc(inv.status)")
 	}
 }
 
@@ -1858,28 +1909,63 @@ func TestSyncAdminSubpathRoutingAndCommercialUI(t *testing.T) {
 		t.Fatalf("canonicalAdminPath must not hijack /v1/* sync routes")
 	}
 
-	// 2) Verify embedded admin_ui/index.html uses dynamic ADMIN_BASE and zero window.prompt / confirm dialogs
-	html := string(adminUIHTML)
-	if !strings.Contains(html, "const ADMIN_BASE") {
-		t.Fatalf("expected admin_ui/index.html to define dynamic ADMIN_BASE")
+	// 2) Verify embedded admin_ui assets use dynamic ADMIN_BASE, cookie auth (no token login), and zero native dialogs
+	htmlBytes, err := adminUIFS.ReadFile("admin_ui/index.html")
+	if err != nil {
+		t.Fatalf("read admin_ui/index.html: %v", err)
 	}
-	if !strings.Contains(html, "fetch(ADMIN_BASE + '/api/'") {
-		t.Fatalf("expected admin_ui/index.html to call fetch(ADMIN_BASE + '/api/' + ...)")
+	cssBytes, err := adminUIFS.ReadFile("admin_ui/app.css")
+	if err != nil {
+		t.Fatalf("read admin_ui/app.css: %v", err)
 	}
-	if strings.Contains(html, "fetch('/admin/api/") {
-		t.Fatalf("admin_ui/index.html must not hardcode fetch('/admin/api/...')")
+	jsBytes, err := adminUIFS.ReadFile("admin_ui/app.js")
+	if err != nil {
+		t.Fatalf("read admin_ui/app.js: %v", err)
 	}
-	if strings.Contains(html, "window.prompt") || strings.Contains(html, "prompt(") {
-		t.Fatalf("admin_ui/index.html must not use window.prompt / prompt()")
+	html := string(htmlBytes)
+	css := string(cssBytes)
+	js := string(jsBytes)
+
+	// Subpath static assets (/starhelm-relay/admin/app.css and /app.js) also return 200
+	for _, asset := range []struct {
+		path string
+		ct   string
+	}{
+		{"/starhelm-relay/admin/app.css", "text/css"},
+		{"/starhelm-relay/admin/app.js", "application/javascript"},
+	} {
+		rec := httptest.NewRecorder()
+		env.srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://example.com"+asset.path, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), asset.ct) {
+			t.Fatalf("GET %s expected 200 %s, got %d %q", asset.path, asset.ct, rec.Code, rec.Header().Get("Content-Type"))
+		}
 	}
-	if strings.Contains(html, "window.confirm") || strings.Contains(html, "confirm(") {
-		t.Fatalf("admin_ui/index.html must not use window.confirm / confirm()")
+
+	if !strings.Contains(js, "const ADMIN_BASE") {
+		t.Fatalf("expected admin_ui/app.js to define dynamic ADMIN_BASE")
 	}
-	if !strings.Contains(html, "noExpiry") {
-		t.Fatalf("expected admin_ui/index.html to support permanent invites (noExpiry)")
+	if !strings.Contains(js, "fetch(ADMIN_BASE + '/api/'") {
+		t.Fatalf("expected admin_ui/app.js to call fetch(ADMIN_BASE + '/api/' + ...)")
 	}
-	if strings.Contains(html, "\uFFFD") {
-		t.Fatalf("admin_ui/index.html contains U+FFFD replacement character")
+	if strings.Contains(js, "fetch('/admin/api/") {
+		t.Fatalf("admin_ui/app.js must not hardcode fetch('/admin/api/...')")
+	}
+	if strings.Contains(js, "sessionStorage") || strings.Contains(js, "X-Admin-Token") || strings.Contains(html, "X-Admin-Token") {
+		t.Fatalf("admin UI must not contain legacy token login or sessionStorage token auth")
+	}
+	for name, content := range map[string]string{"index.html": html, "app.css": css, "app.js": js} {
+		if strings.Contains(content, "window.prompt") || strings.Contains(content, "prompt(") {
+			t.Fatalf("%s must not use window.prompt / prompt()", name)
+		}
+		if strings.Contains(content, "window.confirm") || strings.Contains(content, "confirm(") {
+			t.Fatalf("%s must not use window.confirm / confirm()", name)
+		}
+		if strings.Contains(content, "\uFFFD") {
+			t.Fatalf("%s contains U+FFFD replacement character", name)
+		}
+	}
+	if !strings.Contains(js, "noExpiry") {
+		t.Fatalf("expected admin_ui/app.js to support permanent invites (noExpiry)")
 	}
 }
 

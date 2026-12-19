@@ -32,6 +32,7 @@ import {
 import { DingTalkReplySheet } from '../components/DingTalkReplySheet';
 import { usePreview } from '../context/PreviewContext';
 import { formatDueBadge } from '../utils/agentSteps';
+import { formatTaskDateChip } from '../utils/taskBuckets';
 import { priorityToneKey } from '../utils/taskAttributes';
 import { normalizeSplitRoleOptions, splitRoleMeta } from '../utils/splitHelpers';
 import { isBareImageUrl, isHtmlExt, isImageExt, extractExt, formatFileSize } from '../utils/fileRef';
@@ -235,6 +236,7 @@ export function TaskDetailScreen({
   const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
   const dueBadge = formatDueBadge(task.due, task.st === 'done');
+  const dateChip = formatTaskDateChip({ startAt: task.startAt, due: task.due, st: task.st });
   const splitRoleOptions = useMemo(() => normalizeSplitRoleOptions(splitRoles), [splitRoles]);
 
   const isRunning = task.st === 'running';
@@ -1308,7 +1310,9 @@ export function TaskDetailScreen({
                               },
                             ]}
                           >
-                            <Text style={[styles.attrKey, { color: theme.text3 }]}>截止</Text>
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>
+                              {dateChip?.isMultiDay ? '起止' : '截止'}
+                            </Text>
                             <Text
                               style={[
                                 styles.attrVal,
@@ -1318,12 +1322,16 @@ export function TaskDetailScreen({
                                       ? theme.err
                                       : dueBadge?.tone === 'warn'
                                         ? theme.warn
-                                        : theme.text1,
+                                        : dateChip?.isMultiDay
+                                          ? theme.accent
+                                          : theme.text1,
                                 },
                               ]}
                               numberOfLines={1}
                             >
-                              {(dueBadge?.label || task.due || '未设置').replace(/^截止\s+/, '').replace(/\s*截止$/, '')}
+                              {dateChip?.isMultiDay
+                                ? dateChip.label
+                                : (dueBadge?.label || task.due || '未设置').replace(/^截止\s+/, '').replace(/\s*截止$/, '')}
                             </Text>
                             <Ionicons name="chevron-down" size={12} color={theme.text3} />
                           </Pressable>

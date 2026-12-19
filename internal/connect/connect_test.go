@@ -991,3 +991,84 @@ func TestSendTestNotificationBroadcastsAndReportsStatus(t *testing.T) {
 		t.Fatalf("expected connect:test_notify in evRing, got %+v", mgr.evRing)
 	}
 }
+
+func TestMobileTaskStartAtSummaryAndCreate(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	existing := domain.Task{
+		ID:        "t_span_1",
+		Title:     "跨多天任务",
+		Status:    domain.StatusInbox,
+		Source:    domain.SourceLocal,
+		StartAt:   "2026-12-19",
+		DueAt:     "2026-12-22 18:00",
+		Priority:  4,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	var createdPayload map[string]any
+	mgr := NewManager(Options{
+		Store: st,
+		SnapFn: func(context.Context) (domain.Snapshot, error) {
+			return domain.Snapshot{Tasks: []domain.Task{existing}}, nil
+		},
+		RPCFn: func(_ context.Context, action string, raw json.RawMessage) (any, error) {
+			if action != "createLocalTask" {
+				return map[string]any{"ok": true}, nil
+			}
+			if err := json.Unmarshal(raw, &createdPayload); err != nil {
+				return nil, err
+			}
+			newTask := domain.Task{
+				ID:        "t_span_new",
+				Title:     fmt.Sprint(createdPayload["title"]),
+				Status:    domain.StatusInbox,
+				Source:    domain.SourceLocal,
+				StartAt:   fmt.Sprint(createdPayload["startAt"]),
+				DueAt:     fmt.Sprint(createdPayload["due"]),
+				CreatedAt: now.Add(time.Second),
+				UpdatedAt: now.Add(time.Second),
+			}
+			return domain.Snapshot{Tasks: []domain.Task{existing, newTask}}, nil
+		},
+	})
+
+	// 1. mobile.listTasks exposes startAt on MobileTaskSummary
+	listResp := mgr.executeMobileRPC(context.Background(), "dev-pub", connectproto.MobileRPCRequest{
+		Action: "mobile.listTasks",
+	})
+	if !listResp.OK {
+		t.Fatalf("mobile.listTasks failed: %s", listResp.Error)
+	}
+	listData := listResp.Data.(map[string]any)
+	summaries, ok := listData["tasks"].([]MobileTaskSummary)
+	if !ok || len(summaries) != 1 {
+		t.Fatalf("expected 1 MobileTaskSummary, got %#v", listData["tasks"])
+	}
+	if summaries[0].StartAt != "2026-12-19" || summaries[0].DueAt != "2026-12-22 18:00" {
+		t.Fatalf("expected startAt=2026-12-19 dueAt=2026-12-22 18:00, got startAt=%q dueAt=%q", summaries[0].StartAt, summaries[0].DueAt)
+	}
+
+	// 2. mobile.createTask forwards startAt and returns it in created task summary
+	createResp := mgr.executeMobileRPC(context.Background(), "dev-pub", connectproto.MobileRPCRequest{
+		Action:  "mobile.createTask",
+		Payload: json.RawMessage(`{"title":"多日排期","startAt":"2026-12-20","due":"2026-12-24","priority":3}`),
+	})
+	if !createResp.OK {
+		t.Fatalf("mobile.createTask failed: %s", createResp.Error)
+	}
+	if createdPayload["startAt"] != "2026-12-20" || createdPayload["due"] != "2026-12-24" {
+		t.Fatalf("expected forwarded startAt/due, got %#v", createdPayload)
+	}
+	cData := createResp.Data.(map[string]any)
+	createdTask, ok := cData["task"].(*MobileTaskSummary)
+	if !ok || createdTask == nil || createdTask.StartAt != "2026-12-20" || createdTask.DueAt != "2026-12-24" {
+		t.Fatalf("expected createdTask with startAt/dueAt, got %#v", cData["task"])
+	}
+}

@@ -36,13 +36,19 @@ func main() {
 	fcmBearer := flag.String("fcm-bearer", envOr("FCM_BEARER", ""), "optional static FCM bearer token")
 	fcmServiceAccount := flag.String("fcm-service-account", envOr("FCM_SERVICE_ACCOUNT_PATH", ""), "optional Firebase service account JSON path for FCM HTTP v1")
 	syncDataDir := flag.String("sync-data-dir", envOr("RELAY_SYNC_DATA_DIR", ""), "optional persistent blind mailbox data directory (empty = stateless in-memory)")
-	adminToken := flag.String("admin-token", envOr("RELAY_ADMIN_TOKEN", ""), "optional lightweight admin console token (empty = disabled)")
+	adminEnabled := flag.Bool("admin-enabled", strings.EqualFold(envOr("RELAY_ADMIN_ENABLED", ""), "true") || envOr("RELAY_ADMIN_ENABLED", "") == "1", "enable embedded admin console (/admin)")
+	adminUser := flag.String("admin-user", envOr("RELAY_ADMIN_USER", ""), "initial super_admin username on first boot (default admin)")
+	adminPassword := flag.String("admin-password", envOr("RELAY_ADMIN_PASSWORD", ""), "optional initial super_admin password on first boot (empty = auto-generate)")
+	adminToken := flag.String("admin-token", envOr("RELAY_ADMIN_TOKEN", ""), "optional legacy headless admin API token (also enables admin console)")
 	adminAddr := flag.String("admin-addr", envOr("RELAY_ADMIN_ADDR", ""), "optional separate admin listen address (e.g. 127.0.0.1:8081)")
 	flag.Parse()
 
 	srv, err := relay.NewServer(relay.ServerConfig{
 		PublicBaseURL: *publicURL,
 		SyncDataDir:   *syncDataDir,
+		AdminEnabled:  *adminEnabled,
+		AdminUser:     *adminUser,
+		AdminPassword: *adminPassword,
 		AdminToken:    *adminToken,
 		AdminAddr:     *adminAddr,
 		Push: relay.PushConfig{
@@ -70,7 +76,7 @@ func main() {
 	}
 
 	var adminSrv *http.Server
-	if strings.TrimSpace(*adminToken) != "" && strings.TrimSpace(*adminAddr) != "" {
+	if srv.AdminEnabled() && strings.TrimSpace(*adminAddr) != "" {
 		adminSrv = &http.Server{
 			Addr:              strings.TrimSpace(*adminAddr),
 			Handler:           srv.AdminHandler(),
@@ -98,7 +104,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("starhelm-relay listening on %s (public=%s, sync=%v, admin=%v)", *addr, *publicURL, strings.TrimSpace(*syncDataDir) != "", strings.TrimSpace(*adminToken) != "")
+	log.Printf("starhelm-relay listening on %s (public=%s, sync=%v, admin=%v)", *addr, *publicURL, strings.TrimSpace(*syncDataDir) != "", srv.AdminEnabled())
 	if *tlsCert != "" && *tlsKey != "" {
 		err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
 	} else {

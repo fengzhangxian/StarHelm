@@ -197,6 +197,7 @@ type MobileTaskSummary struct {
 	SourceStatus    string            `json:"sourceStatus,omitempty"`
 	SourceAssignee  string            `json:"sourceAssignee,omitempty"`
 	Tags            []string          `json:"tags,omitempty"`
+	StartAt         string            `json:"startAt,omitempty"`
 	DueAt           string            `json:"dueAt,omitempty"`
 	Priority        int               `json:"priority"`
 	Pinned          bool              `json:"pinned,omitempty"`
@@ -457,6 +458,8 @@ func (m *Manager) handleMobileCreateTask(ctx context.Context, raw json.RawMessag
 	var p struct {
 		Title       string                   `json:"title"`
 		Description string                   `json:"description"`
+		StartAt     string                   `json:"startAt"`
+		Due         string                   `json:"due"`
 		Priority    int                      `json:"priority"`
 		RepoPath    string                   `json:"repoPath"`
 		Attachments []domain.AttachmentInput `json:"attachments"`
@@ -773,6 +776,7 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		SourceStatus:    strings.TrimSpace(t.SourceStatus),
 		SourceAssignee:  strings.TrimSpace(t.SourceAssignee),
 		Tags:            append([]string(nil), t.Tags...),
+		StartAt:         strings.TrimSpace(t.StartAt),
 		DueAt:           strings.TrimSpace(t.DueAt),
 		Priority:        t.Priority,
 		Pinned:          t.Pinned,

@@ -213,6 +213,7 @@ export interface MobileTaskSummary {
   sourceStatus?: string;
   sourceAssignee?: string;
   tags?: string[];
+  startAt?: string;
   dueAt?: string;
   priority: number;
   pinned?: boolean;

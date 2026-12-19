@@ -6,11 +6,13 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,11 +36,38 @@ const (
 type ServerConfig struct {
 	PublicBaseURL      string        // e.g. https://connect.starhelm.dev
 	SyncDataDir        string        // optional persistent blind mailbox directory (empty = 100% pure in-memory stateless)
-	AdminToken         string        // optional admin console bearer token (empty = disabled)
+	AdminEnabled       bool          // explicitly enable the /admin console
+	AdminUser          string        // initial super_admin username on first boot (default "admin")
+	AdminPassword      string        // optional initial super_admin password on first boot (empty = auto-generate random strong password)
+	AdminToken         string        // legacy/headless API bearer token (also enables admin console when set)
 	AdminAddr          string        // optional dedicated admin listen address (e.g. 127.0.0.1:8081)
 	LeaseSweepInterval time.Duration // optional lease expiry sweep interval (defaults to 15s)
 	Push               PushConfig
 	NowFunc            func() time.Time // optional clock injection for tests
+}
+
+// IsAdminEnabled returns true whenever the admin console is explicitly enabled or configured via any admin setting.
+func (c ServerConfig) IsAdminEnabled() bool {
+	return c.AdminEnabled ||
+		strings.TrimSpace(c.AdminAddr) != "" ||
+		strings.TrimSpace(c.AdminUser) != "" ||
+		strings.TrimSpace(c.AdminPassword) != "" ||
+		strings.TrimSpace(c.AdminToken) != ""
+}
+
+// AdminHostSummary exposes live Connect tunnel host session telemetry for the Admin Console.
+type AdminHostSummary struct {
+	HostID             string                        `json:"hostId"`
+	HostName           string                        `json:"hostName"`
+	ConnectedAt        time.Time                     `json:"connectedAt"`
+	UptimeSec          int64                         `json:"uptimeSec"`
+	StateSynced        bool                          `json:"stateSynced"`
+	Routes             []connectproto.RouteCandidate `json:"routes"`
+	PairedDevicesCount int                           `json:"pairedDevicesCount"`
+	PairingActive      bool                          `json:"pairingActive"`
+	PairExpiresAtMs    int64                         `json:"pairExpiresAtMs,omitempty"`
+	ActiveStreams      int                           `json:"activeStreams"`
+	MaxStreams         int                           `json:"maxStreams"`
 }
 
 type hostSession struct {
@@ -176,16 +205,22 @@ func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
 // Server is the zero-knowledge, stateless StarHelm Connect relay.
 // It stores ZERO business data and recovers automatically on restart as desktops reconnect.
 type Server struct {
-	cfg        ServerConfig
-	startedAt  time.Time
-	push       *PushDispatcher
-	replay     *connectproto.ReplayGuard
-	pairRL      *rateLimiter
-	routesRL    *rateLimiter
-	syncInitRL  *rateLimiter
-	adminAuthRL *rateLimiter
-	syncStore   *syncStore
-	nowFn      func() time.Time
+	cfg           ServerConfig
+	startedAt     time.Time
+	push          *PushDispatcher
+	replay        *connectproto.ReplayGuard
+	pairRL        *rateLimiter
+	routesRL      *rateLimiter
+	syncInitRL    *rateLimiter
+	adminAuthRL   *rateLimiter
+	syncStore     *syncStore
+	adminAuth     *adminAuthStore
+	runtimeEvents *runtimeEventBuffer
+	nowFn         func() time.Time
+
+	connectReqs       rolling24hCounter
+	connectRateLimits rolling24hCounter
+	connectErrors     rolling24hCounter
 
 	mu    sync.RWMutex
 	hosts map[string]*hostSession
@@ -205,25 +240,144 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 	cfg.SyncDataDir = strings.TrimSpace(cfg.SyncDataDir)
+	cfg.AdminUser = strings.TrimSpace(cfg.AdminUser)
+	cfg.AdminPassword = strings.TrimSpace(cfg.AdminPassword)
 	cfg.AdminToken = strings.TrimSpace(cfg.AdminToken)
 	cfg.AdminAddr = strings.TrimSpace(cfg.AdminAddr)
 	syncSt, err := newSyncStore(cfg.SyncDataDir, nowFn, cfg.LeaseSweepInterval)
 	if err != nil {
 		return nil, err
 	}
+	var authSt *adminAuthStore
+	if cfg.IsAdminEnabled() {
+		authSt, err = newAdminAuthStore(cfg.SyncDataDir, cfg.AdminUser, cfg.AdminPassword, nowFn)
+		if err != nil {
+			if syncSt != nil {
+				_ = syncSt.Close()
+			}
+			return nil, err
+		}
+		if u, pw, gen := authSt.InitialCredentials(); gen {
+			fmt.Printf("\n======================================================================\n"+
+				"  StarHelm Relay Admin Console Initialized (First Boot)\n"+
+				"  Username: %s\n"+
+				"  Password: %s\n"+
+				"  (One-time generated password — change immediately after first login)\n"+
+				"======================================================================\n\n", u, pw)
+		}
+	}
 	return &Server{
-		cfg:        cfg,
-		startedAt:  nowFn(),
-		push:       pd,
-		replay:     connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
-		pairRL:      newRateLimiter(PairRateLimitPerMin, time.Minute),
-		routesRL:    newRateLimiter(RoutesRateLimitPerMin, time.Minute),
-		syncInitRL:  newRateLimiter(SyncInitRateLimitPerMin, time.Minute),
-		adminAuthRL: newRateLimiter(AdminAuthFailLimitPerMin, time.Minute),
-		syncStore:   syncSt,
-		nowFn:      nowFn,
-		hosts:      make(map[string]*hostSession),
+		cfg:           cfg,
+		startedAt:     nowFn(),
+		push:          pd,
+		replay:        connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
+		pairRL:        newRateLimiter(PairRateLimitPerMin, time.Minute),
+		routesRL:      newRateLimiter(RoutesRateLimitPerMin, time.Minute),
+		syncInitRL:    newRateLimiter(SyncInitRateLimitPerMin, time.Minute),
+		adminAuthRL:   newRateLimiter(AdminAuthFailLimitPerMin, time.Minute),
+		syncStore:     syncSt,
+		adminAuth:     authSt,
+		runtimeEvents: newRuntimeEventBuffer(nowFn),
+		nowFn:         nowFn,
+		hosts:         make(map[string]*hostSession),
 	}, nil
+}
+
+// AdminEnabled reports whether the embedded admin console is active.
+func (s *Server) AdminEnabled() bool {
+	return s != nil && s.adminAuth != nil
+}
+
+// InitialAdminCredentials returns the first-boot admin credentials if created during this startup.
+func (s *Server) InitialAdminCredentials() (username, password string, generated bool) {
+	if s == nil || s.adminAuth == nil {
+		return "", "", false
+	}
+	return s.adminAuth.InitialCredentials()
+}
+
+// ListOnlineHosts returns live telemetry for all currently connected desktop Connect hosts.
+func (s *Server) ListOnlineHosts() []AdminHostSummary {
+	now := s.nowFn()
+	nowMs := now.UnixMilli()
+	s.mu.RLock()
+	sessions := make([]*hostSession, 0, len(s.hosts))
+	for _, hs := range s.hosts {
+		sessions = append(sessions, hs)
+	}
+	s.mu.RUnlock()
+
+	out := make([]AdminHostSummary, 0, len(sessions))
+	for _, hs := range sessions {
+		out = append(out, hs.adminSummary(now, nowMs))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ConnectedAt.Equal(out[j].ConnectedAt) {
+			return out[i].ConnectedAt.After(out[j].ConnectedAt)
+		}
+		return out[i].HostID < out[j].HostID
+	})
+	return out
+}
+
+// DisconnectHost forcibly closes a connected host's yamux session and removes it from active hosts.
+func (s *Server) DisconnectHost(hostID string) (AdminHostSummary, bool) {
+	key := strings.ToLower(strings.TrimSpace(hostID))
+	now := s.nowFn()
+	nowMs := now.UnixMilli()
+
+	s.mu.Lock()
+	hs, ok := s.hosts[key]
+	if ok {
+		delete(s.hosts, key)
+	}
+	s.mu.Unlock()
+	if !ok || hs == nil {
+		return AdminHostSummary{}, false
+	}
+	summary := hs.adminSummary(now, nowMs)
+	_ = hs.session.Close()
+	if s.runtimeEvents != nil {
+		s.runtimeEvents.Record("warn", "host", summary.HostID, "host_force_disconnected",
+			fmt.Sprintf("Host %s (%s) forcibly disconnected by admin", summary.HostName, summary.HostID))
+	}
+	return summary, true
+}
+
+func (h *hostSession) adminSummary(now time.Time, nowMs int64) AdminHostSummary {
+	h.mu.RLock()
+	hostName := h.hostName
+	routes := append([]connectproto.RouteCandidate(nil), h.routes...)
+	pairedCount := len(h.authorizedPubs)
+	stateSynced := h.stateSynced
+	pairActive := h.pairCodeHash != "" && h.pairExpiresAtMs > nowMs
+	pairExp := h.pairExpiresAtMs
+	connAt := h.connectedAt
+	h.mu.RUnlock()
+
+	if routes == nil {
+		routes = []connectproto.RouteCandidate{}
+	}
+	uptime := int64(now.Sub(connAt).Seconds())
+	if uptime < 0 {
+		uptime = 0
+	}
+	if !pairActive {
+		pairExp = 0
+	}
+	return AdminHostSummary{
+		HostID:             h.hostID,
+		HostName:           hostName,
+		ConnectedAt:        connAt.UTC(),
+		UptimeSec:          uptime,
+		StateSynced:        stateSynced,
+		Routes:             routes,
+		PairedDevicesCount: pairedCount,
+		PairingActive:      pairActive,
+		PairExpiresAtMs:    pairExp,
+		ActiveStreams:      len(h.sem),
+		MaxStreams:         cap(h.sem),
+	}
 }
 
 // Close stops optional background workers (such as the blind mailbox lease sweeper).
@@ -259,7 +413,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/hosts/", s.handleHostRoutes)
 	mux.HandleFunc("/h/", s.handleHostTunnelProxy)
 	mux.HandleFunc("/v1/sync/spaces/", s.handleSyncSpaces)
-	if s.cfg.AdminToken != "" && s.cfg.AdminAddr == "" {
+	if s.AdminEnabled() && s.cfg.AdminAddr == "" {
 		mux.HandleFunc("/admin", s.handleAdminRoute)
 		mux.HandleFunc("/admin/", s.handleAdminRoute)
 	}
@@ -268,7 +422,7 @@ func (s *Server) Handler() http.Handler {
 			if applyAdminCORS(w, r) {
 				return
 			}
-			if s.cfg.AdminToken != "" && s.cfg.AdminAddr == "" {
+			if s.AdminEnabled() && s.cfg.AdminAddr == "" {
 				s.handleAdminRoute(w, r)
 				return
 			}
@@ -354,24 +508,32 @@ func (s *Server) handleHostConnect(w http.ResponseWriter, r *http.Request) {
 	nowMs := s.nowMs()
 	if abs64(nowMs-authReq.TsMs) > connectproto.MaxClockSkewMs {
 		hsCancel()
+		s.connectErrors.Inc(s.nowFn())
+		s.runtimeEvents.Record("warn", "replay", clientIP(r), "clock_skew", "Host connect handshake rejected: clock skew")
 		s.writeHostAuthErr(r.Context(), wsConn, "clock_skew")
 		return
 	}
 	hostPubBytes, err := connectproto.DecodeB64(authReq.HostPubKeyB64)
 	if err != nil || len(hostPubBytes) != ed25519.PublicKeySize {
 		hsCancel()
+		s.connectErrors.Inc(s.nowFn())
+		s.runtimeEvents.Record("warn", "auth", clientIP(r), "invalid_host_key", "Host connect handshake rejected: invalid host public key")
 		s.writeHostAuthErr(r.Context(), wsConn, "invalid host public key")
 		return
 	}
 	sigBytes, err := connectproto.DecodeB64(authReq.SignatureB64)
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
 		hsCancel()
+		s.connectErrors.Inc(s.nowFn())
+		s.runtimeEvents.Record("warn", "auth", clientIP(r), "invalid_signature", "Host connect handshake rejected: invalid signature")
 		s.writeHostAuthErr(r.Context(), wsConn, "invalid signature")
 		return
 	}
 	hostPub := ed25519.PublicKey(hostPubBytes)
 	if !ed25519.Verify(hostPub, connectproto.HostChallengeMessage(challenge, authReq.TsMs), sigBytes) {
 		hsCancel()
+		s.connectErrors.Inc(s.nowFn())
+		s.runtimeEvents.Record("warn", "auth", clientIP(r), "signature_failed", "Host connect handshake rejected: signature verification failed")
 		s.writeHostAuthErr(r.Context(), wsConn, "signature verification failed")
 		return
 	}
@@ -478,15 +640,25 @@ func (s *Server) registerHost(hs *hostSession) {
 	if old != nil && old != hs {
 		_ = old.session.Close()
 	}
+	if s.runtimeEvents != nil {
+		s.runtimeEvents.Record("info", "host", hs.hostID, "host_connected",
+			fmt.Sprintf("Desktop host %s (%s) connected", hs.hostName, hs.hostID))
+	}
 }
 
 func (s *Server) unregisterHost(hs *hostSession) {
+	removed := false
 	s.mu.Lock()
 	if s.hosts[hs.hostID] == hs {
 		delete(s.hosts, hs.hostID)
+		removed = true
 	}
 	s.mu.Unlock()
 	_ = hs.session.Close()
+	if removed && s.runtimeEvents != nil {
+		s.runtimeEvents.Record("info", "host", hs.hostID, "host_disconnected",
+			fmt.Sprintf("Desktop host %s (%s) disconnected", hs.hostName, hs.hostID))
+	}
 }
 
 func (s *Server) getHost(hostID string) *hostSession {
@@ -547,7 +719,15 @@ func (s *Server) serveHostControlStream(hs *hostSession, stream net.Conn) {
 			go func(req connectproto.RelayPushDispatchRequest) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = s.push.Dispatch(ctx, req)
+				if err := s.push.Dispatch(ctx, req); err != nil {
+					s.connectErrors.Inc(s.nowFn())
+					ch := req.PushChannel
+					if ch == "" {
+						ch = "push"
+					}
+					s.runtimeEvents.Record("error", "push", ch, "push_failed",
+						fmt.Sprintf("Push dispatch failed for host %s: %v", req.HostID, err))
+				}
 			}(pReq)
 		}
 	}
@@ -559,7 +739,12 @@ func (s *Server) handleHostRoutes(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.routesRL.Allow(clientIP(r), s.nowMs()) {
+	now := s.nowFn()
+	s.connectReqs.Inc(now)
+	ip := clientIP(r)
+	if !s.routesRL.Allow(ip, now.UnixMilli()) {
+		s.connectRateLimits.Inc(now)
+		s.runtimeEvents.Record("warn", "rate_limit", ip, "routes_rate_limited", "Host routes lookup rate limit exceeded")
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded", "code": "rate_limited"})
 		return
 	}
@@ -576,6 +761,7 @@ func (s *Server) handleHostRoutes(w http.ResponseWriter, r *http.Request) {
 		// Return 403 unless caller is valid or host is offline? To avoid leaking online status to unauthorized callers,
 		// still require valid Ed25519 signature format; if host is offline we return online:false only after basic sig verify.
 		if _, err := s.verifyEdgeAuthHeaders(r, hostID, nil); err != nil {
+			s.recordEdgeAuthFailure(ip, hostID, err)
 			s.writeAuthError(w, err)
 			return
 		}
@@ -591,6 +777,7 @@ func (s *Server) handleHostRoutes(w http.ResponseWriter, r *http.Request) {
 		// Validate edge signature format first; for valid signed phones arriving before initial sync_state,
 		// return 503 (never 403) so phones never mistake a host-restart race for revocation.
 		if _, err := s.verifyEdgeAuthHeaders(r, hostID, nil); err != nil {
+			s.recordEdgeAuthFailure(ip, hostID, err)
 			s.writeAuthError(w, err)
 			return
 		}
@@ -602,6 +789,7 @@ func (s *Server) handleHostRoutes(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := s.verifyEdgeAuthHeaders(r, hostID, hs); err != nil {
+		s.recordEdgeAuthFailure(ip, hostID, err)
 		s.writeAuthError(w, err)
 		return
 	}
@@ -632,6 +820,8 @@ func (s *Server) handleHostRoutes(w http.ResponseWriter, r *http.Request) {
 
 // handleHostTunnelProxy handles /h/{hostId}/pair, /h/{hostId}/api/..., and /h/{hostId}/ws.
 func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
+	now := s.nowFn()
+	s.connectReqs.Inc(now)
 	rest := strings.TrimPrefix(r.URL.Path, "/h/")
 	slash := strings.IndexByte(rest, '/')
 	if slash <= 0 {
@@ -642,6 +832,7 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 	subPath := rest[slash:]
 	hs := s.getHost(hostID)
 	if hs == nil {
+		s.connectErrors.Inc(now)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "desktop host offline",
 			"code":  "host_offline",
@@ -650,6 +841,7 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !hs.isStateSynced() {
+		s.connectErrors.Inc(now)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "desktop host syncing state",
 			"code":  "host_syncing",
@@ -657,17 +849,22 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ip := clientIP(r)
 	if subPath == "/pair" || subPath == "/pair/status" {
-		if !s.pairRL.Allow(clientIP(r), s.nowMs()) {
+		if !s.pairRL.Allow(ip, now.UnixMilli()) {
+			s.connectRateLimits.Inc(now)
+			s.runtimeEvents.Record("warn", "rate_limit", ip, "pair_rate_limited", "Pair endpoint rate limit exceeded for host "+hostID)
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "pair rate limit exceeded", "code": "rate_limited"})
 			return
 		}
 		if err := s.verifyPairEdgeHeaders(r, hostID, hs); err != nil {
+			s.recordEdgeAuthFailure(ip, hostID, err)
 			s.writeAuthError(w, err)
 			return
 		}
 	} else {
 		if _, err := s.verifyEdgeAuthHeaders(r, hostID, hs); err != nil {
+			s.recordEdgeAuthFailure(ip, hostID, err)
 			s.writeAuthError(w, err)
 			return
 		}
@@ -683,6 +880,8 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 	case hs.sem <- struct{}{}:
 		defer func() { <-hs.sem }()
 	default:
+		s.connectRateLimits.Inc(now)
+		s.runtimeEvents.Record("warn", "rate_limit", hostID, "too_many_streams", "Host concurrent stream limit (32) reached")
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "host concurrency limit reached",
 			"code":  "too_many_streams",
@@ -746,6 +945,21 @@ func (s *Server) verifyEdgeAuthHeaders(r *http.Request, hostID string, hs *hostS
 		return "", errors.New("device not authorized for host")
 	}
 	return devPub, nil
+}
+
+func (s *Server) recordEdgeAuthFailure(ip, hostID string, err error) {
+	s.connectErrors.Inc(s.nowFn())
+	if s.runtimeEvents == nil || err == nil {
+		return
+	}
+	switch {
+	case errors.Is(err, connectproto.ErrClockSkew):
+		s.runtimeEvents.Record("warn", "replay", ip, "clock_skew", fmt.Sprintf("Edge auth clock skew on host %s", hostID))
+	case errors.Is(err, connectproto.ErrReplayDetected):
+		s.runtimeEvents.Record("warn", "replay", ip, "replay_detected", fmt.Sprintf("Edge auth replay detected on host %s", hostID))
+	default:
+		s.runtimeEvents.Record("warn", "auth", ip, "edge_auth_failed", fmt.Sprintf("Edge auth failed on host %s: %v", hostID, err))
+	}
 }
 
 func (s *Server) writeAuthError(w http.ResponseWriter, err error) {

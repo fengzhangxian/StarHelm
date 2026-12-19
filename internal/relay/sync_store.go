@@ -330,6 +330,37 @@ type SyncSpaceAdminSummary struct {
 	Requests24h    int64               `json:"requests24h"`
 }
 
+// SyncSpaceMemberDetail exposes zero-knowledge member metadata and live WS presence.
+type SyncSpaceMemberDetail struct {
+	HostID  string    `json:"hostId"`
+	Role    string    `json:"role"`
+	PubKey  string    `json:"pubKey"`
+	AddedAt time.Time `json:"addedAt"`
+	Online  bool      `json:"online"`
+}
+
+// SyncLeaseDetail exposes metadata for an active lease object (never inspects ciphertext).
+type SyncLeaseDetail struct {
+	Key          string `json:"key"`
+	ExpiresAtMs  int64  `json:"expiresAtMs"`
+	RemainingSec int64  `json:"remainingSec"`
+	SizeBytes    int64  `json:"sizeBytes"`
+}
+
+// SyncSpaceAdminDetail provides deep zero-knowledge metadata for one sync space.
+type SyncSpaceAdminDetail struct {
+	SyncSpaceAdminSummary
+	ProtocolMajor   int                     `json:"protocolMajor"`
+	ProtocolMinor   int                     `json:"protocolMinor"`
+	ProtocolVersion string                  `json:"protocolVersion"`
+	AccountID       string                  `json:"accountId,omitempty"`
+	InviteToken     string                  `json:"inviteToken,omitempty"`
+	Members         []SyncSpaceMemberDetail `json:"members"`
+	ActiveLeases    []SyncLeaseDetail       `json:"activeLeases"`
+	ObjectBreakdown SyncObjectBreakdown     `json:"objectBreakdown"`
+	ObjectsSample   []SyncObjectInfo        `json:"objectsSample"`
+}
+
 type hourBucket struct {
 	hourUnix int64
 	count    int64
@@ -563,6 +594,21 @@ func (e *syncSpaceEntry) onlineCounts() (desktop, mobile int) {
 		}
 	}
 	return len(deskSet), len(mobSet)
+}
+
+func (e *syncSpaceEntry) onlineHostSet() map[string]struct{} {
+	e.subMu.RLock()
+	defer e.subMu.RUnlock()
+	set := make(map[string]struct{}, len(e.subs))
+	for sub := range e.subs {
+		if sub.hostID != "" {
+			set[sub.hostID] = struct{}{}
+		}
+		if sub.pubB64 != "" {
+			set[sub.pubB64] = struct{}{}
+		}
+	}
+	return set
 }
 
 type syncCaller struct {
@@ -1282,6 +1328,7 @@ func (s *Server) handleSyncSpaceInit(w http.ResponseWriter, r *http.Request, spa
 	now := s.nowFn()
 	if !s.syncInitRL.Allow(clientIP(r), now.UnixMilli()) {
 		s.syncStore.globalRateLimits.Inc(now)
+		s.runtimeEvents.Record("warn", "rate_limit", clientIP(r), "sync_init_rate_limited", "Sync space init rate limit exceeded")
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "rate limit exceeded",
 			"code":  "rate_limited",
@@ -1426,6 +1473,7 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 
 	nowMs := s.nowMs()
 	if abs64(nowMs-tsMs) > connectproto.MaxClockSkewMs {
+		s.runtimeEvents.Record("warn", "replay", clientIP(r), "clock_skew", fmt.Sprintf("Sync auth clock skew on space %s", spaceID))
 		return nil, nil, http.StatusUnauthorized, map[string]any{
 			"error":        "clock_skew",
 			"code":         "clock_skew",
@@ -1435,6 +1483,7 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 
 	pubBytes, err := connectproto.DecodeB64(pubB64)
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		s.runtimeEvents.Record("warn", "auth", clientIP(r), "invalid_signature", fmt.Sprintf("Sync auth invalid public key on space %s", spaceID))
 		return nil, nil, http.StatusForbidden, map[string]any{
 			"error": "invalid public key",
 			"code":  "invalid_signature",
@@ -1442,6 +1491,7 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 	}
 	sigBytes, err := connectproto.DecodeB64(sigB64)
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		s.runtimeEvents.Record("warn", "auth", clientIP(r), "invalid_signature", fmt.Sprintf("Sync auth invalid signature on space %s", spaceID))
 		return nil, nil, http.StatusForbidden, map[string]any{
 			"error": "invalid signature",
 			"code":  "invalid_signature",
@@ -1450,6 +1500,7 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 	pub := ed25519.PublicKey(pubBytes)
 	msg := SyncAuthMessage(r.Method, signedURI, body, tsMs, nonce)
 	if !ed25519.Verify(pub, msg, sigBytes) {
+		s.runtimeEvents.Record("warn", "auth", clientIP(r), "invalid_signature", fmt.Sprintf("Sync signature verification failed on space %s", spaceID))
 		return nil, nil, http.StatusForbidden, map[string]any{
 			"error": "signature verification failed",
 			"code":  "invalid_signature",
@@ -1462,12 +1513,14 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 	}
 	if err := s.replay.CheckAt(nowMs, tsMs, replayKey); err != nil {
 		if errors.Is(err, connectproto.ErrClockSkew) {
+			s.runtimeEvents.Record("warn", "replay", clientIP(r), "clock_skew", fmt.Sprintf("Sync replay guard clock skew on space %s", spaceID))
 			return nil, nil, http.StatusUnauthorized, map[string]any{
 				"error":        "clock_skew",
 				"code":         "clock_skew",
 				"serverTimeMs": nowMs,
 			}
 		}
+		s.runtimeEvents.Record("warn", "replay", clientIP(r), "replay_detected", fmt.Sprintf("Sync replay detected on space %s", spaceID))
 		return nil, nil, http.StatusForbidden, map[string]any{
 			"error": err.Error(),
 			"code":  "replay_detected",
@@ -1677,6 +1730,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	// 1) Frozen check
 	if entry.meta.Frozen {
 		s.syncStore.globalErrors.Inc(now)
+		s.runtimeEvents.Record("warn", "sync", spaceID, "space_frozen", fmt.Sprintf("Write rejected on frozen space %s by %s", spaceID, caller.hostID))
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "space frozen",
 			"code":  "space_frozen",

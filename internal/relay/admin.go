@@ -2,14 +2,17 @@ package relay
 
 import (
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +21,9 @@ import (
 )
 
 const maxAdminJSONBodyBytes = 1 << 20 // 1 MiB limit for admin JSON payloads
+
+//go:embed admin_ui/*
+var adminUIFS embed.FS
 
 func isAllowedAdminOrigin(origin, reqHost string) bool {
 	u, err := url.Parse(strings.TrimSpace(origin))
@@ -40,6 +46,7 @@ func applyAdminCORS(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if isAllowedAdminOrigin(origin, r.Host) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token")
@@ -54,6 +61,38 @@ func applyAdminCORS(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func setAdminSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     AdminSessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(AdminSessionTTL.Seconds()),
+	})
+}
+
+func clearAdminSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     AdminSessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+	})
 }
 
 func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
@@ -81,24 +120,24 @@ func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty
 	return false
 }
 
-//go:embed admin_ui/index.html
-var adminUIHTML []byte
-
 // AdminOverviewResponse summarizes zero-knowledge relay operational metrics.
 type AdminOverviewResponse struct {
-	SyncEnabled        bool   `json:"syncEnabled"`
-	RegistrationMode   string `json:"registrationMode"`
-	TotalSpaces        int    `json:"totalSpaces"`
-	OnlineDesktop      int    `json:"onlineDesktop"`
-	OnlineMobile       int    `json:"onlineMobile"`
-	ConnectHostsOnline int    `json:"connectHostsOnline"`
-	TotalUsedBytes     int64  `json:"totalUsedBytes"`
-	TotalQuotaBytes    int64  `json:"totalQuotaBytes"`
-	Requests24h        int64  `json:"requests24h"`
-	RateLimits24h      int64  `json:"rateLimits24h"`
-	Errors24h          int64  `json:"errors24h"`
-	UptimeSec          int64  `json:"uptimeSec"`
-	ServerTimeMs       int64  `json:"serverTimeMs"`
+	SyncEnabled        bool                `json:"syncEnabled"`
+	RegistrationMode   string              `json:"registrationMode"`
+	TotalSpaces        int                 `json:"totalSpaces"`
+	OnlineDesktop      int                 `json:"onlineDesktop"`
+	OnlineMobile       int                 `json:"onlineMobile"`
+	ConnectHostsOnline int                 `json:"connectHostsOnline"`
+	TotalUsedBytes     int64               `json:"totalUsedBytes"`
+	TotalQuotaBytes    int64               `json:"totalQuotaBytes"`
+	Requests24h        int64               `json:"requests24h"`
+	RateLimits24h      int64               `json:"rateLimits24h"`
+	Errors24h          int64               `json:"errors24h"`
+	UptimeSec          int64               `json:"uptimeSec"`
+	ServerTimeMs       int64               `json:"serverTimeMs"`
+	PushSummary        *PushStatusResponse `json:"pushSummary,omitempty"`
+	AuditCount         int                 `json:"auditCount"`
+	RecentAudit        []AdminAuditEntry   `json:"recentAudit,omitempty"`
 }
 
 // canonicalAdminPath strips any reverse-proxy subpath prefix before "/admin"
@@ -120,20 +159,20 @@ func canonicalAdminPath(p string) (string, bool) {
 	return "", false
 }
 
-// AdminHandler returns the HTTP handler for the embedded lightweight admin console (/admin and /admin/api/*).
-// Returns 404 for all requests when ServerConfig.AdminToken is empty.
+// AdminHandler returns the HTTP handler for the embedded admin console (/admin and /admin/api/*).
+// Returns 404 for all requests when admin console is disabled.
 func (s *Server) AdminHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimSpace(s.cfg.AdminToken) == "" {
+		if !s.AdminEnabled() {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "admin console disabled", "code": "not_found"})
 			return
 		}
 		if applyAdminCORS(w, r) {
 			return
 		}
-		// Allow direct root "/" on dedicated AdminAddr listener to redirect to /admin.
+		// Allow direct root "/" on dedicated AdminAddr listener to redirect to /admin/.
 		if r.URL.Path == "/" {
-			http.Redirect(w, r, "/admin", http.StatusFound)
+			http.Redirect(w, r, "/admin/", http.StatusFound)
 			return
 		}
 		if _, ok := canonicalAdminPath(r.URL.Path); ok {
@@ -144,8 +183,27 @@ func (s *Server) AdminHandler() http.Handler {
 	})
 }
 
+func (s *Server) serveEmbeddedAsset(w http.ResponseWriter, r *http.Request, assetPath, contentType, cacheControl string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	data, err := adminUIFS.ReadFile(assetPath)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "asset not found", "code": "not_found"})
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(data)
+	}
+}
+
 func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
-	if strings.TrimSpace(s.cfg.AdminToken) == "" {
+	if !s.AdminEnabled() {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "admin console disabled", "code": "not_found"})
 		return
 	}
@@ -155,17 +213,16 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
 		return
 	}
-	if p == "/admin" || p == "/admin/" || p == "/admin/index.html" {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write(adminUIHTML)
-		}
+
+	switch p {
+	case "/admin", "/admin/", "/admin/index.html":
+		s.serveEmbeddedAsset(w, r, "admin_ui/index.html", "text/html; charset=utf-8", "no-store")
+		return
+	case "/admin/app.css":
+		s.serveEmbeddedAsset(w, r, "admin_ui/app.css", "text/css; charset=utf-8", "no-cache")
+		return
+	case "/admin/app.js":
+		s.serveEmbeddedAsset(w, r, "admin_ui/app.js", "application/javascript; charset=utf-8", "no-cache")
 		return
 	}
 
@@ -174,12 +231,23 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sub := strings.TrimPrefix(p, "/admin/api/")
+
+	// Public auth endpoints (do not require existing session)
+	switch sub {
+	case "auth/login":
+		s.handleAdminAuthLogin(w, r)
+		return
+	case "auth/logout":
+		s.handleAdminAuthLogout(w, r)
+		return
+	}
+
+	// Authenticate request via HttpOnly session cookie (or legacy headless API token if configured)
 	ip := clientIP(r)
 	now := s.nowFn()
 	if s.adminAuthRL != nil && s.adminAuthRL.IsLimited(ip, now.UnixMilli()) {
-		if s.syncStore != nil {
-			s.syncStore.globalRateLimits.Inc(now)
-		}
+		s.recordAdminRateLimit(now, ip, "too many failed admin auth attempts")
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "too many failed admin auth attempts",
 			"code":  "rate_limited",
@@ -187,9 +255,12 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.verifyAdminToken(r) {
-		if s.adminAuthRL != nil {
+	principal, hadInvalidTokenAttempt := s.authenticateAdminRequest(r)
+	if principal == nil {
+		if hadInvalidTokenAttempt && s.adminAuthRL != nil {
 			s.adminAuthRL.Record(ip, now.UnixMilli())
+			s.connectErrors.Inc(now)
+			s.runtimeEvents.Record("warn", "auth", ip, "admin_auth_failed", "Invalid admin API credentials")
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error": "unauthorized",
@@ -198,23 +269,105 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sub := strings.TrimPrefix(p, "/admin/api/")
+	// Authenticated self-service auth endpoints (allowed even when mustChangePassword == true)
+	switch sub {
+	case "auth/me":
+		s.handleAdminAuthMe(w, r, principal)
+		return
+	case "auth/change-password":
+		s.handleAdminAuthChangePassword(w, r, principal)
+		return
+	}
+
+	// Force password change gate before any operational API access
+	if principal.MustChangePassword {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "password change required before accessing admin console",
+			"code":  "password_change_required",
+		})
+		return
+	}
+
 	switch {
 	case sub == "overview":
-		s.handleAdminOverview(w, r)
+		s.handleAdminOverview(w, r, principal)
 	case sub == "config":
-		s.handleAdminConfig(w, r)
+		s.handleAdminConfig(w, r, principal)
 	case sub == "invites":
-		s.handleAdminInvites(w, r)
+		s.handleAdminInvites(w, r, principal)
 	case strings.HasPrefix(sub, "invites/"):
-		s.handleAdminInviteItem(w, r, strings.TrimPrefix(sub, "invites/"))
+		s.handleAdminInviteItem(w, r, principal, strings.TrimPrefix(sub, "invites/"))
 	case sub == "spaces":
-		s.handleAdminSpaces(w, r)
+		s.handleAdminSpaces(w, r, principal)
 	case strings.HasPrefix(sub, "spaces/"):
-		s.handleAdminSpaceItem(w, r, strings.TrimPrefix(sub, "spaces/"))
+		s.handleAdminSpaceItem(w, r, principal, strings.TrimPrefix(sub, "spaces/"))
+	case sub == "hosts":
+		s.handleAdminHosts(w, r, principal)
+	case strings.HasPrefix(sub, "hosts/"):
+		s.handleAdminHostItem(w, r, principal, strings.TrimPrefix(sub, "hosts/"))
+	case sub == "push/status":
+		s.handleAdminPushStatus(w, r, principal)
+	case sub == "audit":
+		s.handleAdminAudit(w, r, principal)
+	case sub == "events":
+		s.handleAdminEvents(w, r, principal)
+	case sub == "users":
+		s.handleAdminUsers(w, r, principal)
+	case strings.HasPrefix(sub, "users/"):
+		s.handleAdminUserItem(w, r, principal, strings.TrimPrefix(sub, "users/"))
+	case sub == "roles":
+		s.handleAdminRoles(w, r, principal)
+	case strings.HasPrefix(sub, "roles/"):
+		s.handleAdminRoleItem(w, r, principal, strings.TrimPrefix(sub, "roles/"))
+	case sub == "system":
+		s.handleAdminSystem(w, r, principal)
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
 	}
+}
+
+func (s *Server) recordAdminRateLimit(now time.Time, ip, msg string) {
+	if s.syncStore != nil {
+		s.syncStore.globalRateLimits.Inc(now)
+	} else {
+		s.connectRateLimits.Inc(now)
+	}
+	if s.runtimeEvents != nil {
+		s.runtimeEvents.Record("warn", "rate_limit", ip, "admin_auth_rate_limited", msg)
+	}
+}
+
+// authenticateAdminRequest checks HttpOnly session cookie first, then optional legacy headless API token header.
+// Returns (principal, hadInvalidHeaderToken).
+func (s *Server) authenticateAdminRequest(r *http.Request) (*adminPrincipal, bool) {
+	if c, err := r.Cookie(AdminSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		if p := s.adminAuth.ValidateSession(c.Value); p != nil {
+			return p, false
+		}
+	}
+	// Optional programmatic API token header fallback ONLY when AdminToken is configured (for headless CLI/CI automation).
+	hasTokenHeader := strings.TrimSpace(r.Header.Get("Authorization")) != "" || strings.TrimSpace(r.Header.Get("X-Admin-Token")) != ""
+	if hasTokenHeader {
+		if s.verifyAdminToken(r) {
+			allPerms := AllAdminPermissions()
+			permSet := make(map[string]struct{}, len(allPerms))
+			for _, perm := range allPerms {
+				permSet[perm] = struct{}{}
+			}
+			return &adminPrincipal{
+				UserID:         "api-token",
+				Username:       "api-token",
+				DisplayName:    "API Token",
+				RoleID:         RoleSuperAdmin,
+				RoleName:       "超级管理员 (API)",
+				Permissions:    permSet,
+				PermissionList: allPerms,
+				IsAPIToken:     true,
+			}, false
+		}
+		return nil, true
+	}
+	return nil, false
 }
 
 func (s *Server) verifyAdminToken(r *http.Request) bool {
@@ -237,26 +390,180 @@ func (s *Server) verifyAdminToken(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
 
-func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requireAdminPerm(w http.ResponseWriter, r *http.Request, p *adminPrincipal, perms ...string) bool {
+	if p != nil && p.HasAnyPerm(perms...) {
+		return true
+	}
+	if s.adminAuth != nil && p != nil {
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "rbac.denied", r.Method+" "+r.URL.Path, clientIP(r), "denied", "missing permission: "+strings.Join(perms, " or "))
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"error": "insufficient permissions",
+		"code":  "forbidden",
+	})
+	return false
+}
+
+func principalProfileJSON(p *adminPrincipal) map[string]any {
+	perms := p.PermissionList
+	if perms == nil {
+		perms = []string{}
+	}
+	return map[string]any{
+		"id":                 p.UserID,
+		"username":           p.Username,
+		"displayName":        p.DisplayName,
+		"roleId":             p.RoleID,
+		"roleName":           p.RoleName,
+		"permissions":        perms,
+		"mustChangePassword": p.MustChangePassword,
+		"lastLoginAt":        p.LastLoginAt,
+	}
+}
+
+func (s *Server) handleAdminAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	ip := clientIP(r)
+	now := s.nowFn()
+	if s.adminAuthRL != nil && s.adminAuthRL.IsLimited(ip, now.UnixMilli()) {
+		s.recordAdminRateLimit(now, ip, "too many failed login attempts")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "登录失败次数过多，请 1 分钟后再试",
+			"code":  "rate_limited",
+		})
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !decodeAdminJSON(w, r, &req, false) {
+		return
+	}
+	username := strings.TrimSpace(req.Username)
+	principal, sessionTok, err := s.adminAuth.AuthenticateLogin(username, req.Password, ip)
+	if err != nil {
+		if s.adminAuthRL != nil {
+			s.adminAuthRL.Record(ip, now.UnixMilli())
+		}
+		s.connectErrors.Inc(now)
+		s.runtimeEvents.Record("warn", "auth", ip, "admin_login_failed", fmt.Sprintf("Failed admin login attempt for username %q", username))
+		s.adminAuth.AppendAudit(username, "", "auth.login", username, ip, "denied", "invalid credentials or disabled user")
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": "用户名或密码错误，或账号已被禁用",
+			"code":  "invalid_credentials",
+		})
+		return
+	}
+	setAdminSessionCookie(w, r, sessionTok)
+	s.adminAuth.AppendAudit(principal.Username, principal.RoleID, "auth.login", principal.Username, ip, "ok", "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"user": principalProfileJSON(principal),
+	})
+}
+
+func (s *Server) handleAdminAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	ip := clientIP(r)
+	if c, err := r.Cookie(AdminSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		if p := s.adminAuth.ValidateSession(c.Value); p != nil {
+			s.adminAuth.AppendAudit(p.Username, p.RoleID, "auth.logout", p.Username, ip, "ok", "")
+		}
+		s.adminAuth.LogoutSession(c.Value)
+	}
+	clearAdminSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAdminAuthMe(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	writeJSON(w, http.StatusOK, principalProfileJSON(p))
+}
+
+func (s *Server) handleAdminAuthChangePassword(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if p.IsAPIToken {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "API token principal cannot change password",
+			"code":  "bad_request",
+		})
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if !decodeAdminJSON(w, r, &req, false) {
+		return
+	}
+	ip := clientIP(r)
+	updated, revokedOthers, err := s.adminAuth.ChangePassword(p.UserID, req.CurrentPassword, req.NewPassword, p.SessionToken)
+	if err != nil {
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "auth.change_password", p.Username, ip, "error", err.Error())
+		status := http.StatusBadRequest
+		code := "bad_request"
+		if errors.Is(err, errAdminInvalidPassword) {
+			status = http.StatusUnauthorized
+			code = "invalid_current_password"
+		} else if errors.Is(err, errAdminWeakPassword) {
+			code = "weak_password"
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error(), "code": code})
+		return
+	}
+	s.adminAuth.AppendAudit(p.Username, p.RoleID, "auth.change_password", p.Username, ip, "ok", fmt.Sprintf("revoked %d other session(s)", revokedOthers))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"revokedSessions": revokedOthers,
+		"user":            principalProfileJSON(updated),
+	})
+}
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdminPerm(w, r, p, PermOverviewRead) {
+		return
+	}
 	now := s.nowFn()
+	pushSt := s.push.Status()
 	resp := AdminOverviewResponse{
 		SyncEnabled:        s.syncStore != nil,
 		RegistrationMode:   RegistrationModeInviteOnly,
 		ConnectHostsOnline: s.HostsOnline(),
+		Requests24h:        s.connectReqs.Sum(now),
+		RateLimits24h:      s.connectRateLimits.Sum(now),
+		Errors24h:          s.connectErrors.Sum(now),
 		UptimeSec:          int64(now.Sub(s.startedAt).Seconds()),
 		ServerTimeMs:       now.UnixMilli(),
+		PushSummary:        &pushSt,
+		AuditCount:         s.adminAuth.AuditCount(),
+	}
+	if p.HasPerm(PermAuditRead) {
+		resp.RecentAudit = s.adminAuth.ListAudit("", "", "", 8)
 	}
 	if s.syncStore != nil {
 		summaries, regMode, reqs, rl, errs := s.syncStore.AdminOverviewSnapshot()
 		resp.RegistrationMode = regMode
 		resp.TotalSpaces = len(summaries)
-		resp.Requests24h = reqs
-		resp.RateLimits24h = rl
-		resp.Errors24h = errs
+		resp.Requests24h += reqs
+		resp.RateLimits24h += rl
+		resp.Errors24h += errs
 		for _, sp := range summaries {
 			resp.OnlineDesktop += sp.OnlineDesktop
 			resp.OnlineMobile += sp.OnlineMobile
@@ -267,17 +574,23 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
 	if s.syncStore == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sync blind mailbox disabled", "code": "sync_disabled"})
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if !s.requireAdminPerm(w, r, p, PermInvitesRead, PermSystemRead) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"registrationMode": s.syncStore.GetRegistrationMode(),
 		})
 	case http.MethodPut, http.MethodPost, http.MethodPatch:
+		if !s.requireAdminPerm(w, r, p, PermInvitesWrite, PermSystemWrite) {
+			return
+		}
 		var body struct {
 			RegistrationMode string `json:"registrationMode"`
 		}
@@ -289,6 +602,7 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "code": "invalid_mode"})
 			return
 		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "config.registration_mode", mode, clientIP(r), "ok", "updated registration mode")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":               true,
 			"registrationMode": mode,
@@ -298,17 +612,23 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleAdminInvites(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminInvites(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
 	if s.syncStore == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sync blind mailbox disabled", "code": "sync_disabled"})
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if !s.requireAdminPerm(w, r, p, PermInvitesRead) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"invites": s.syncStore.ListInvites(),
 		})
 	case http.MethodPost:
+		if !s.requireAdminPerm(w, r, p, PermInvitesWrite) {
+			return
+		}
 		var req struct {
 			Note           string `json:"note"`
 			ExpiresInHours int    `json:"expiresInHours"`
@@ -335,13 +655,14 @@ func (s *Server) handleAdminInvites(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 			return
 		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "invite.create", inv.Token, clientIP(r), "ok", strings.TrimSpace(req.Note))
 		writeJSON(w, http.StatusCreated, inv)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
-func (s *Server) handleAdminInviteItem(w http.ResponseWriter, r *http.Request, rest string) {
+func (s *Server) handleAdminInviteItem(w http.ResponseWriter, r *http.Request, p *adminPrincipal, rest string) {
 	if s.syncStore == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sync blind mailbox disabled", "code": "sync_disabled"})
 		return
@@ -358,20 +679,27 @@ func (s *Server) handleAdminInviteItem(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 	if (r.Method == http.MethodDelete && !isRevoke) || (r.Method == http.MethodPost && isRevoke) {
+		if !s.requireAdminPerm(w, r, p, PermInvitesWrite) {
+			return
+		}
 		inv, err := s.syncStore.RevokeInvite(token)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "code": "not_found"})
 			return
 		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "invite.revoke", token, clientIP(r), "ok", "")
 		writeJSON(w, http.StatusOK, inv)
 		return
 	}
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
-func (s *Server) handleAdminSpaces(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminSpaces(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdminPerm(w, r, p, PermSpacesRead) {
 		return
 	}
 	if s.syncStore == nil {
@@ -383,7 +711,7 @@ func (s *Server) handleAdminSpaces(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAdminSpaceItem(w http.ResponseWriter, r *http.Request, rest string) {
+func (s *Server) handleAdminSpaceItem(w http.ResponseWriter, r *http.Request, p *adminPrincipal, rest string) {
 	if s.syncStore == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sync blind mailbox disabled", "code": "sync_disabled"})
 		return
@@ -395,10 +723,24 @@ func (s *Server) handleAdminSpaceItem(w http.ResponseWriter, r *http.Request, re
 	}
 	spaceID := parts[0]
 
-	if len(parts) == 2 && r.Method == http.MethodPost {
+	if len(parts) == 2 {
 		action := parts[1]
-		switch action {
-		case "freeze":
+		switch {
+		case action == "detail" && r.Method == http.MethodGet:
+			if !s.requireAdminPerm(w, r, p, PermSpacesRead) {
+				return
+			}
+			detail, err := s.syncStore.SpaceDetailAdmin(spaceID)
+			if err != nil {
+				s.writeAdminSpaceErr(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, detail)
+			return
+		case action == "freeze" && r.Method == http.MethodPost:
+			if !s.requireAdminPerm(w, r, p, PermSpacesWrite) {
+				return
+			}
 			frozen := true
 			var body struct {
 				Frozen *bool `json:"frozen"`
@@ -414,16 +756,41 @@ func (s *Server) handleAdminSpaceItem(w http.ResponseWriter, r *http.Request, re
 				s.writeAdminSpaceErr(w, err)
 				return
 			}
+			act := "space.freeze"
+			if !frozen {
+				act = "space.unfreeze"
+			}
+			s.adminAuth.AppendAudit(p.Username, p.RoleID, act, spaceID, clientIP(r), "ok", "")
 			writeJSON(w, http.StatusOK, summary)
 			return
-		case "unfreeze":
+		case action == "unfreeze" && r.Method == http.MethodPost:
+			if !s.requireAdminPerm(w, r, p, PermSpacesWrite) {
+				return
+			}
 			frozen := false
 			summary, err := s.syncStore.UpdateSpaceAdmin(spaceID, nil, nil, &frozen)
 			if err != nil {
 				s.writeAdminSpaceErr(w, err)
 				return
 			}
+			s.adminAuth.AppendAudit(p.Username, p.RoleID, "space.unfreeze", spaceID, clientIP(r), "ok", "")
 			writeJSON(w, http.StatusOK, summary)
+			return
+		case action == "sweep-leases" && r.Method == http.MethodPost:
+			if !s.requireAdminPerm(w, r, p, PermSpacesWrite) {
+				return
+			}
+			removed, err := s.syncStore.SweepSpaceExpiredLeases(spaceID)
+			if err != nil {
+				s.writeAdminSpaceErr(w, err)
+				return
+			}
+			s.adminAuth.AppendAudit(p.Username, p.RoleID, "space.sweep_leases", spaceID, clientIP(r), "ok", fmt.Sprintf("removed=%d", removed))
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"spaceId": spaceID,
+				"removed": removed,
+			})
 			return
 		default:
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
@@ -438,6 +805,9 @@ func (s *Server) handleAdminSpaceItem(w http.ResponseWriter, r *http.Request, re
 
 	switch r.Method {
 	case http.MethodPatch, http.MethodPut:
+		if !s.requireAdminPerm(w, r, p, PermSpacesWrite) {
+			return
+		}
 		var req struct {
 			Remark     *string `json:"remark"`
 			QuotaBytes *int64  `json:"quotaBytes"`
@@ -455,15 +825,360 @@ func (s *Server) handleAdminSpaceItem(w http.ResponseWriter, r *http.Request, re
 			s.writeAdminSpaceErr(w, err)
 			return
 		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "space.update", spaceID, clientIP(r), "ok", fmt.Sprintf("quota=%d frozen=%v", summary.QuotaBytes, summary.Frozen))
 		writeJSON(w, http.StatusOK, summary)
 	case http.MethodDelete:
+		if !s.requireAdminPerm(w, r, p, PermSpacesDelete) {
+			return
+		}
 		if err := s.syncStore.DeleteSpaceAdmin(spaceID); err != nil {
 			s.writeAdminSpaceErr(w, err)
 			return
 		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "space.delete", spaceID, clientIP(r), "ok", "permanently deleted")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "spaceId": spaceID})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleAdminHosts(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdminPerm(w, r, p, PermHostsRead) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hosts": s.ListOnlineHosts(),
+	})
+}
+
+func (s *Server) handleAdminHostItem(w http.ResponseWriter, r *http.Request, p *adminPrincipal, rest string) {
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 2 && parts[1] == "disconnect" && r.Method == http.MethodPost {
+		if !s.requireAdminPerm(w, r, p, PermHostsDisconnect) {
+			return
+		}
+		hostID := strings.ToLower(strings.TrimSpace(parts[0]))
+		summary, ok := s.DisconnectHost(hostID)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "host not online", "code": "host_not_found"})
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "host.disconnect", hostID, clientIP(r), "ok", summary.HostName)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"hostId": hostID,
+			"host":   summary,
+		})
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
+}
+
+func (s *Server) handleAdminPushStatus(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdminPerm(w, r, p, PermPushRead) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.push.Status())
+}
+
+func (s *Server) handleAdminAudit(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdminPerm(w, r, p, PermAuditRead) {
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	entries := s.adminAuth.ListAudit(q.Get("action"), q.Get("result"), q.Get("q"), limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"total":   s.adminAuth.AuditCount(),
+	})
+}
+
+func (s *Server) handleAdminEvents(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdminPerm(w, r, p, PermAuditRead) {
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	entries := s.runtimeEvents.List(q.Get("severity"), q.Get("category"), q.Get("q"), limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events": entries,
+	})
+}
+
+func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	switch r.Method {
+	case http.MethodGet:
+		if !s.requireAdminPerm(w, r, p, PermUsersRead) {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"users": s.adminAuth.ListUsers(),
+		})
+	case http.MethodPost:
+		if !s.requireAdminPerm(w, r, p, PermUsersWrite) {
+			return
+		}
+		var req struct {
+			Username           string `json:"username"`
+			DisplayName        string `json:"displayName"`
+			Password           string `json:"password"`
+			RoleID             string `json:"roleId"`
+			MustChangePassword bool   `json:"mustChangePassword"`
+		}
+		if !decodeAdminJSON(w, r, &req, false) {
+			return
+		}
+		user, err := s.adminAuth.CreateUser(req.Username, req.DisplayName, req.Password, req.RoleID, req.MustChangePassword)
+		if err != nil {
+			s.writeAdminAuthErr(w, err)
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "user.create", user.Username, clientIP(r), "ok", "role="+user.RoleID)
+		writeJSON(w, http.StatusCreated, user)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request, p *adminPrincipal, rest string) {
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
+		return
+	}
+	userID := parts[0]
+
+	if len(parts) == 2 && parts[1] == "reset-password" && r.Method == http.MethodPost {
+		if !s.requireAdminPerm(w, r, p, PermUsersWrite) {
+			return
+		}
+		var req struct {
+			Password string `json:"password"`
+		}
+		if !decodeAdminJSON(w, r, &req, true) {
+			return
+		}
+		user, tempPw, err := s.adminAuth.ResetUserPassword(userID, req.Password)
+		if err != nil {
+			s.writeAdminAuthErr(w, err)
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "user.reset_password", user.Username, clientIP(r), "ok", "sessions revoked, mustChangePassword=true")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"user":              user,
+			"temporaryPassword": tempPw,
+		})
+		return
+	}
+
+	if len(parts) != 1 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPatch, http.MethodPut:
+		if !s.requireAdminPerm(w, r, p, PermUsersWrite) {
+			return
+		}
+		var req struct {
+			DisplayName *string `json:"displayName"`
+			RoleID      *string `json:"roleId"`
+			Enabled     *bool   `json:"enabled"`
+		}
+		if !decodeAdminJSON(w, r, &req, false) {
+			return
+		}
+		user, err := s.adminAuth.UpdateUser(userID, req.DisplayName, req.RoleID, req.Enabled)
+		if err != nil {
+			s.writeAdminAuthErr(w, err)
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "user.update", user.Username, clientIP(r), "ok", fmt.Sprintf("role=%s enabled=%v", user.RoleID, user.Enabled))
+		writeJSON(w, http.StatusOK, user)
+	case http.MethodDelete:
+		if !s.requireAdminPerm(w, r, p, PermUsersWrite) {
+			return
+		}
+		username, err := s.adminAuth.DeleteUser(userID)
+		if err != nil {
+			s.writeAdminAuthErr(w, err)
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "user.delete", username, clientIP(r), "ok", "userId="+userID)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": userID, "username": username})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleAdminRoles(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	switch r.Method {
+	case http.MethodGet:
+		if !s.requireAdminPerm(w, r, p, PermRolesRead, PermUsersRead) {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"roles":       s.adminAuth.ListRoles(),
+			"permissions": allAdminPermissionDefs,
+		})
+	case http.MethodPost:
+		if !s.requireAdminPerm(w, r, p, PermRolesWrite) {
+			return
+		}
+		var req struct {
+			ID          string   `json:"id"`
+			Name        string   `json:"name"`
+			Description string   `json:"description"`
+			Permissions []string `json:"permissions"`
+		}
+		if !decodeAdminJSON(w, r, &req, false) {
+			return
+		}
+		role, err := s.adminAuth.CreateRole(req.ID, req.Name, req.Description, req.Permissions)
+		if err != nil {
+			s.writeAdminAuthErr(w, err)
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "role.create", role.ID, clientIP(r), "ok", fmt.Sprintf("perms=%d", len(role.Permissions)))
+		writeJSON(w, http.StatusCreated, role)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleAdminRoleItem(w http.ResponseWriter, r *http.Request, p *adminPrincipal, rest string) {
+	roleID := strings.Trim(rest, "/")
+	if roleID == "" || strings.Contains(roleID, "/") {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
+		return
+	}
+	switch r.Method {
+	case http.MethodPatch, http.MethodPut:
+		if !s.requireAdminPerm(w, r, p, PermRolesWrite) {
+			return
+		}
+		var req struct {
+			Name        *string   `json:"name"`
+			Description *string   `json:"description"`
+			Permissions *[]string `json:"permissions"`
+		}
+		if !decodeAdminJSON(w, r, &req, false) {
+			return
+		}
+		role, err := s.adminAuth.UpdateRole(roleID, req.Name, req.Description, req.Permissions)
+		if err != nil {
+			s.writeAdminAuthErr(w, err)
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "role.update", role.ID, clientIP(r), "ok", fmt.Sprintf("perms=%d", len(role.Permissions)))
+		writeJSON(w, http.StatusOK, role)
+	case http.MethodDelete:
+		if !s.requireAdminPerm(w, r, p, PermRolesWrite) {
+			return
+		}
+		if err := s.adminAuth.DeleteRole(roleID); err != nil {
+			s.writeAdminAuthErr(w, err)
+			return
+		}
+		s.adminAuth.AppendAudit(p.Username, p.RoleID, "role.delete", roleID, clientIP(r), "ok", "")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": roleID})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleAdminSystem(w http.ResponseWriter, r *http.Request, p *adminPrincipal) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAdminPerm(w, r, p, PermSystemRead) {
+		return
+	}
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	now := s.nowFn()
+	var diskScans int64
+	if s.syncStore != nil {
+		diskScans = s.syncStore.diskScanCount.Load()
+	}
+	listenerMode := "mounted_on_main"
+	if s.cfg.AdminAddr != "" {
+		listenerMode = "dedicated_listener"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"goVersion":         runtime.Version(),
+		"goos":              runtime.GOOS,
+		"goarch":            runtime.GOARCH,
+		"numCPU":            runtime.NumCPU(),
+		"goroutines":        runtime.NumGoroutine(),
+		"heapAllocMB":       float64(mem.HeapAlloc) / (1024 * 1024),
+		"heapSysMB":         float64(mem.HeapSys) / (1024 * 1024),
+		"sysMemMB":          float64(mem.Sys) / (1024 * 1024),
+		"gcCycles":          mem.NumGC,
+		"uptimeSec":         int64(now.Sub(s.startedAt).Seconds()),
+		"startedAt":         s.startedAt.UTC(),
+		"serverTimeMs":      now.UnixMilli(),
+		"syncEnabled":       s.syncStore != nil,
+		"persistenceMode":   map[bool]string{true: "persistent_disk", false: "stateless_memory"}[s.syncStore != nil],
+		"adminListenerMode": listenerMode,
+		"publicBaseURL":     s.cfg.PublicBaseURL,
+		"diskScanCount":     diskScans,
+		"limits": map[string]any{
+			"maxConcurrentStreamsPerHost": MaxConcurrentStreamsPerHost,
+			"pairRateLimitPerMin":         PairRateLimitPerMin,
+			"routesRateLimitPerMin":       RoutesRateLimitPerMin,
+			"syncInitRateLimitPerMin":     SyncInitRateLimitPerMin,
+			"adminAuthFailLimitPerMin":    AdminAuthFailLimitPerMin,
+			"maxHTTPBodyBytes":            connectproto.MaxHTTPBodyBytes,
+			"maxAdminJSONBodyBytes":       maxAdminJSONBodyBytes,
+			"maxSyncObjectBytes":          MaxSyncObjectBytes,
+			"defaultSyncQuotaBytes":       domain.DefaultSyncQuotaBytes,
+			"maxLeaseObjectBytes":         MaxLeaseObjectBytes,
+			"maxLeaseTTLSec":              MaxLeaseTTLSec,
+			"maxActiveLeasesPerSpace":     MaxActiveLeasesPerSpace,
+			"maxExemptLeaseTotalBytes":    MaxExemptLeaseTotalBytes,
+			"maxClockSkewMs":              connectproto.MaxClockSkewMs,
+		},
+	})
+}
+
+func (s *Server) writeAdminAuthErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errAdminUserNotFound), errors.Is(err, errAdminRoleNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "code": "not_found"})
+	case errors.Is(err, errAdminUserExists), errors.Is(err, errAdminRoleExists):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "conflict"})
+	case errors.Is(err, errAdminRoleInUse):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "role_in_use"})
+	case errors.Is(err, errAdminLastSuperAdmin):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "last_super_admin"})
+	case errors.Is(err, errAdminBuiltinRoleLocked):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error(), "code": "builtin_role_locked"})
+	case errors.Is(err, errAdminInvalidUsername), errors.Is(err, errAdminWeakPassword),
+		errors.Is(err, errAdminInvalidRoleID), errors.Is(err, errAdminInvalidPermission):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "code": "validation_error"})
+	default:
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 	}
 }
 
@@ -646,6 +1361,144 @@ func (st *syncStore) ListSpacesAdmin() []SyncSpaceAdminSummary {
 		return out[i].SpaceID < out[j].SpaceID
 	})
 	return out
+}
+
+// SpaceDetailAdmin returns deep zero-knowledge metadata for one sync space (never reads ciphertext).
+func (st *syncStore) SpaceDetailAdmin(spaceID string) (SyncSpaceAdminDetail, error) {
+	e := st.getSpace(spaceID)
+	if e == nil {
+		return SyncSpaceAdminDetail{}, errSyncSpaceNotFound
+	}
+	now := st.nowFn().UTC()
+	nowMs := now.UnixMilli()
+
+	if err := st.acquireSpaceRLockReady(e, nowMs); err != nil {
+		return SyncSpaceAdminDetail{}, err
+	}
+	grp := e.group
+	meta := e.meta
+	usedBytes := e.usedBytes
+	breakdown := e.breakdown
+	lastActive := e.effectiveLastActive()
+
+	allObjs := make([]SyncObjectInfo, 0, len(e.objects))
+	leaseSizes := make(map[string]int64)
+	for _, obj := range e.objects {
+		allObjs = append(allObjs, SyncObjectInfo{
+			Key:     obj.Key,
+			Size:    obj.Size,
+			ETag:    obj.ETag,
+			ModTime: obj.ModTime,
+		})
+		if strings.HasPrefix(obj.Key, "leases/") {
+			leaseSizes[obj.Key] = obj.Size
+		}
+	}
+	leasesCopy := make(map[string]int64, len(meta.LeaseExpiries))
+	for k, v := range meta.LeaseExpiries {
+		leasesCopy[k] = v
+	}
+	e.mu.RUnlock()
+
+	onlineSet := e.onlineHostSet()
+	members := make([]SyncSpaceMemberDetail, 0, len(grp.Members))
+	deskMembers := 0
+	mobMembers := 0
+	for _, m := range grp.Members {
+		switch m.Role {
+		case domain.SyncRoleDesktopAdmin:
+			deskMembers++
+		case domain.SyncRoleMobileClient:
+			mobMembers++
+		}
+		_, onlineByHost := onlineSet[m.HostID]
+		_, onlineByPub := onlineSet[m.PubKey]
+		members = append(members, SyncSpaceMemberDetail{
+			HostID:  m.HostID,
+			Role:    m.Role,
+			PubKey:  m.PubKey,
+			AddedAt: m.AddedAt,
+			Online:  onlineByHost || onlineByPub,
+		})
+	}
+	onlineDesk, onlineMob := e.onlineCounts()
+	quota := meta.QuotaBytes
+	if quota <= 0 {
+		quota = domain.DefaultSyncQuotaBytes
+	}
+
+	activeLeases := make([]SyncLeaseDetail, 0, len(leasesCopy))
+	for key, expMs := range leasesCopy {
+		rem := (expMs - nowMs) / 1000
+		if rem < 0 {
+			rem = 0
+		}
+		activeLeases = append(activeLeases, SyncLeaseDetail{
+			Key:          key,
+			ExpiresAtMs:  expMs,
+			RemainingSec: rem,
+			SizeBytes:    leaseSizes[key],
+		})
+	}
+	sort.Slice(activeLeases, func(i, j int) bool {
+		return activeLeases[i].ExpiresAtMs < activeLeases[j].ExpiresAtMs
+	})
+
+	sort.Slice(allObjs, func(i, j int) bool {
+		if allObjs[i].Size != allObjs[j].Size {
+			return allObjs[i].Size > allObjs[j].Size
+		}
+		return allObjs[i].ModTime.After(allObjs[j].ModTime)
+	})
+	if len(allObjs) > 50 {
+		allObjs = allObjs[:50]
+	}
+
+	summary := SyncSpaceAdminSummary{
+		SpaceID:        e.spaceID,
+		Remark:         meta.Remark,
+		Epoch:          grp.Epoch,
+		MemberCount:    len(grp.Members),
+		DesktopMembers: deskMembers,
+		MobileMembers:  mobMembers,
+		OnlineDesktop:  onlineDesk,
+		OnlineMobile:   onlineMob,
+		UsedBytes:      usedBytes,
+		QuotaBytes:     quota,
+		Objects:        breakdown,
+		Frozen:         meta.Frozen,
+		CreatedAt:      meta.CreatedAt,
+		LastActiveAt:   lastActive,
+		Requests24h:    e.reqs24h.Sum(now),
+	}
+
+	return SyncSpaceAdminDetail{
+		SyncSpaceAdminSummary: summary,
+		ProtocolMajor:         grp.ProtocolMajor,
+		ProtocolMinor:         grp.ProtocolMinor,
+		ProtocolVersion:       fmt.Sprintf("%d.%d", grp.ProtocolMajor, grp.ProtocolMinor),
+		AccountID:             grp.AccountID,
+		InviteToken:           meta.InviteToken,
+		Members:               members,
+		ActiveLeases:          activeLeases,
+		ObjectBreakdown:       breakdown,
+		ObjectsSample:         allObjs,
+	}, nil
+}
+
+// SweepSpaceExpiredLeases sweeps expired leases for a single space on demand.
+func (st *syncStore) SweepSpaceExpiredLeases(spaceID string) (int, error) {
+	e := st.getSpace(spaceID)
+	if e == nil {
+		return 0, errSyncSpaceNotFound
+	}
+	nowMs := st.nowFn().UnixMilli()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := st.ensureObjectsLoadedLocked(e, nowMs); err != nil {
+		return 0, err
+	}
+	return st.sweepSpaceLeasesLocked(e, nowMs), nil
 }
 
 func (st *syncStore) AdminOverviewSnapshot() (spaces []SyncSpaceAdminSummary, regMode string, reqs24h, rateLimits24h, errors24h int64) {

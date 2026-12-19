@@ -47,6 +47,35 @@ type fcmServiceAccount struct {
 	PrivateKey  *rsa.PrivateKey
 }
 
+type pushChannelStats struct {
+	sent        int64
+	failed      int64
+	lastSentAt  *time.Time
+	lastError   string
+	lastErrorAt *time.Time
+}
+
+// PushChannelStatus is the sanitized operational status for one push channel (no secrets/keys).
+type PushChannelStatus struct {
+	Channel     string            `json:"channel"`
+	Label       string            `json:"label"`
+	Configured  bool              `json:"configured"`
+	Details     map[string]string `json:"details,omitempty"`
+	Sent        int64             `json:"sent"`
+	Failed      int64             `json:"failed"`
+	LastSentAt  *time.Time        `json:"lastSentAt,omitempty"`
+	LastError   string            `json:"lastError,omitempty"`
+	LastErrorAt *time.Time        `json:"lastErrorAt,omitempty"`
+}
+
+// PushStatusResponse summarizes all push channels for the Admin Console.
+type PushStatusResponse struct {
+	Channels          []PushChannelStatus `json:"channels"`
+	ConfiguredCount   int                 `json:"configuredCount"`
+	TotalSent         int64               `json:"totalSent"`
+	TotalFailed       int64               `json:"totalFailed"`
+}
+
 // PushDispatcher delivers privacy-masked offline notifications without storing user business data.
 type PushDispatcher struct {
 	cfg        PushConfig
@@ -59,6 +88,9 @@ type PushDispatcher struct {
 	fcmSA          *fcmServiceAccount
 	fcmAccessToken string
 	fcmTokenExpiry time.Time
+
+	statsMu sync.RWMutex
+	stats   map[string]*pushChannelStats
 }
 
 func NewPushDispatcher(cfg PushConfig) (*PushDispatcher, error) {
@@ -69,7 +101,16 @@ func NewPushDispatcher(cfg PushConfig) (*PushDispatcher, error) {
 	if strings.TrimSpace(cfg.ExpoPushURL) == "" {
 		cfg.ExpoPushURL = "https://exp.host/--/api/v2/push/send"
 	}
-	d := &PushDispatcher{cfg: cfg, httpClient: hc}
+	d := &PushDispatcher{
+		cfg:        cfg,
+		httpClient: hc,
+		stats: map[string]*pushChannelStats{
+			"apns":    {},
+			"fcm":     {},
+			"expo":    {},
+			"webhook": {},
+		},
+	}
 	if strings.TrimSpace(cfg.APNsKeyPath) != "" {
 		raw, err := os.ReadFile(cfg.APNsKeyPath)
 		if err != nil {
@@ -169,29 +210,190 @@ func parseFCMServiceAccount(raw []byte) (*fcmServiceAccount, error) {
 	}, nil
 }
 
+// APNsConfigured reports whether APNs key and identifiers are configured.
+func (d *PushDispatcher) APNsConfigured() bool {
+	if d == nil {
+		return false
+	}
+	return d.apnsKey != nil && strings.TrimSpace(d.cfg.APNsKeyID) != "" &&
+		strings.TrimSpace(d.cfg.APNsTeamID) != "" && strings.TrimSpace(d.cfg.APNsBundleID) != ""
+}
+
+func (d *PushDispatcher) recordOutcome(channel string, err error) {
+	if d == nil {
+		return
+	}
+	now := time.Now().UTC()
+	d.statsMu.Lock()
+	st, ok := d.stats[channel]
+	if !ok {
+		st = &pushChannelStats{}
+		d.stats[channel] = st
+	}
+	if err != nil {
+		st.failed++
+		st.lastError = err.Error()
+		t := now
+		st.lastErrorAt = &t
+	} else {
+		st.sent++
+		t := now
+		st.lastSentAt = &t
+	}
+	d.statsMu.Unlock()
+}
+
+// Status returns sanitized status and dispatch counters for all push channels (never exposes keys/tokens).
+func (d *PushDispatcher) Status() PushStatusResponse {
+	if d == nil {
+		return PushStatusResponse{Channels: []PushChannelStatus{}}
+	}
+	d.statsMu.RLock()
+	copyStats := func(ch string) pushChannelStats {
+		if st, ok := d.stats[ch]; ok && st != nil {
+			cp := *st
+			if st.lastSentAt != nil {
+				t := *st.lastSentAt
+				cp.lastSentAt = &t
+			}
+			if st.lastErrorAt != nil {
+				t := *st.lastErrorAt
+				cp.lastErrorAt = &t
+			}
+			return cp
+		}
+		return pushChannelStats{}
+	}
+	apnsSt := copyStats("apns")
+	fcmSt := copyStats("fcm")
+	expoSt := copyStats("expo")
+	whSt := copyStats("webhook")
+	d.statsMu.RUnlock()
+
+	apnsDetails := map[string]string{}
+	if d.APNsConfigured() {
+		apnsDetails["bundleId"] = d.cfg.APNsBundleID
+		apnsDetails["teamId"] = d.cfg.APNsTeamID
+		apnsDetails["keyId"] = d.cfg.APNsKeyID
+		if d.cfg.APNsSandbox {
+			apnsDetails["env"] = "sandbox"
+		} else {
+			apnsDetails["env"] = "production"
+		}
+	}
+
+	fcmDetails := map[string]string{}
+	if d.FCMConfigured() {
+		if d.fcmSA != nil {
+			fcmDetails["authMode"] = "service_account"
+			fcmDetails["projectId"] = d.fcmSA.ProjectID
+		} else {
+			fcmDetails["authMode"] = "static_bearer"
+		}
+		if u, err := url.Parse(strings.TrimSpace(d.cfg.FCMServerURL)); err == nil && u.Host != "" {
+			fcmDetails["endpoint"] = u.Scheme + "://" + u.Host
+		}
+	}
+
+	expoConfigured := strings.TrimSpace(d.cfg.ExpoPushURL) != ""
+	expoDetails := map[string]string{}
+	if expoConfigured {
+		expoDetails["endpoint"] = strings.TrimSpace(d.cfg.ExpoPushURL)
+	}
+
+	channels := []PushChannelStatus{
+		{
+			Channel:     "apns",
+			Label:       "Apple APNs (iOS)",
+			Configured:  d.APNsConfigured(),
+			Details:     apnsDetails,
+			Sent:        apnsSt.sent,
+			Failed:      apnsSt.failed,
+			LastSentAt:  apnsSt.lastSentAt,
+			LastError:   apnsSt.lastError,
+			LastErrorAt: apnsSt.lastErrorAt,
+		},
+		{
+			Channel:     "fcm",
+			Label:       "Firebase FCM HTTP v1 (Android)",
+			Configured:  d.FCMConfigured(),
+			Details:     fcmDetails,
+			Sent:        fcmSt.sent,
+			Failed:      fcmSt.failed,
+			LastSentAt:  fcmSt.lastSentAt,
+			LastError:   fcmSt.lastError,
+			LastErrorAt: fcmSt.lastErrorAt,
+		},
+		{
+			Channel:     "expo",
+			Label:       "Expo Push Service",
+			Configured:  expoConfigured,
+			Details:     expoDetails,
+			Sent:        expoSt.sent,
+			Failed:      expoSt.failed,
+			LastSentAt:  expoSt.lastSentAt,
+			LastError:   expoSt.lastError,
+			LastErrorAt: expoSt.lastErrorAt,
+		},
+		{
+			Channel:     "webhook",
+			Label:       "Webhook (Bark / 钉钉 / ntfy)",
+			Configured:  true,
+			Details:     map[string]string{"mode": "按设备动态目标 URL 投递"},
+			Sent:        whSt.sent,
+			Failed:      whSt.failed,
+			LastSentAt:  whSt.lastSentAt,
+			LastError:   whSt.lastError,
+			LastErrorAt: whSt.lastErrorAt,
+		},
+	}
+
+	resp := PushStatusResponse{Channels: channels}
+	for _, ch := range channels {
+		if ch.Configured {
+			resp.ConfiguredCount++
+		}
+		resp.TotalSent += ch.Sent
+		resp.TotalFailed += ch.Failed
+	}
+	return resp
+}
+
 // Dispatch routes a push notification by channel: Expo Push token, native APNs, FCM, or Webhook (Bark/DingTalk/ntfy).
 func (d *PushDispatcher) Dispatch(ctx context.Context, req connectproto.RelayPushDispatchRequest) error {
 	if req.PushChannel == "webhook" && strings.TrimSpace(req.WebhookURL) != "" {
-		return d.sendWebhook(ctx, req)
+		err := d.sendWebhook(ctx, req)
+		d.recordOutcome("webhook", err)
+		return err
 	}
 	tok := strings.TrimSpace(req.PushToken)
 	if tok == "" {
 		if strings.TrimSpace(req.WebhookURL) != "" {
-			return d.sendWebhook(ctx, req)
+			err := d.sendWebhook(ctx, req)
+			d.recordOutcome("webhook", err)
+			return err
 		}
 		return nil
 	}
 	if strings.HasPrefix(tok, "ExponentPushToken[") || strings.HasPrefix(tok, "ExpoPushToken[") {
-		return d.sendExpoPush(ctx, req)
+		err := d.sendExpoPush(ctx, req)
+		d.recordOutcome("expo", err)
+		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(req.PushChannel)) {
 	case "apns":
-		return d.sendAPNs(ctx, req)
+		err := d.sendAPNs(ctx, req)
+		d.recordOutcome("apns", err)
+		return err
 	case "fcm":
-		return d.sendFCM(ctx, req)
+		err := d.sendFCM(ctx, req)
+		d.recordOutcome("fcm", err)
+		return err
 	default:
 		if strings.TrimSpace(req.WebhookURL) != "" {
-			return d.sendWebhook(ctx, req)
+			err := d.sendWebhook(ctx, req)
+			d.recordOutcome("webhook", err)
+			return err
 		}
 		return nil
 	}

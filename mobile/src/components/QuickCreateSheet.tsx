@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
+import { LunarDatePicker } from './LunarDatePicker';
 import { MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { formatLocalYMD, parseLocalQuickInput } from '../widget/widgetSync';
@@ -10,6 +11,7 @@ import type { ThemePalette } from '../theme';
 export interface QuickCreatePayload {
   title: string;
   description: string;
+  startAt?: string;
   due: string;
   priority: number;
   image: PickedImageAttachment | null;
@@ -44,8 +46,6 @@ const PRIO_ITEMS = [
   { val: 5, label: '高', color: '#E5534B' },
 ] as const;
 
-const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
-
 function addDaysLocal(d: Date, delta: number): Date {
   const n = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
   n.setDate(n.getDate() + delta);
@@ -69,12 +69,10 @@ export function QuickCreateSheet({
   const [mdPreview, setMdPreview] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [duePreset, setDuePreset] = useState<'today' | 'tomorrow' | 'dayAfter' | 'none'>('today');
+  const [customStartAt, setCustomStartAt] = useState('');
   const [customDue, setCustomDue] = useState('');
   const [dpTime, setDpTime] = useState('');
   const [datePickerOpen, setDatePickerOpen] = useState(false);
-  const [dpYear, setDpYear] = useState(() => new Date().getFullYear());
-  const [dpMonth, setDpMonth] = useState(() => new Date().getMonth());
-  const [dpYmMode, setDpYmMode] = useState(false);
   const [priority, setPriority] = useState<number>(0);
   const [prioManuallySet, setPrioManuallySet] = useState(false);
   const [images, setImages] = useState<PickedImageAttachment[]>([]);
@@ -100,31 +98,28 @@ export function QuickCreateSheet({
       } else {
         setCustomDue(presetDue);
       }
-      const m = presetDue.match(/^(\d{4})-(\d{2})-(\d{2})/);
-      if (m) {
-        setDpYear(Number(m[1]));
-        setDpMonth(Number(m[2]) - 1);
-      }
     }
   }, [visible, presetDue]);
 
-  const calendarDays = useMemo(() => {
-    const first = new Date(dpYear, dpMonth, 1);
-    const startWd = (first.getDay() + 6) % 7;
-    const daysInMonth = new Date(dpYear, dpMonth + 1, 0).getDate();
-    const total = startWd + daysInMonth > 35 ? 42 : 35;
-    const gridStart = addDaysLocal(first, -startWd);
-    return Array.from({ length: total }, (_, i) => {
-      const d = addDaysLocal(gridStart, i);
-      return {
-        ymd: formatLocalYMD(d),
-        day: d.getDate(),
-        inMonth: d.getMonth() === dpMonth,
-      };
-    });
-  }, [dpYear, dpMonth]);
+  const effectiveDueYmd = useMemo(() => {
+    if (customDue) return customDue.slice(0, 10);
+    if (duePreset === 'today') return formatLocalYMD(new Date());
+    if (duePreset === 'tomorrow') return formatLocalYMD(addDaysLocal(new Date(), 1));
+    if (duePreset === 'dayAfter') return formatLocalYMD(addDaysLocal(new Date(), 2));
+    return '';
+  }, [customDue, duePreset]);
 
-  const todayYmd = formatLocalYMD(new Date());
+  const dateChipText = useMemo(() => {
+    const start = customStartAt.trim().slice(0, 10);
+    const dueStr = customDue.trim();
+    const dueYmd = dueStr ? dueStr.slice(0, 10) : effectiveDueYmd;
+    if (start && dueYmd && start < dueYmd) {
+      return `${start.slice(5)} ~ ${dueYmd.slice(5)}`;
+    }
+    if (dueStr) return dueStr;
+    if (start) return `起 ${start.slice(5)}`;
+    return '选日期';
+  }, [customStartAt, customDue, effectiveDueYmd]);
 
   const handlePick = async () => {
     setErr('');
@@ -187,10 +182,10 @@ export function QuickCreateSheet({
     setMdPreview(false);
     setExpanded(false);
     setDuePreset('today');
+    setCustomStartAt('');
     setCustomDue('');
     setDpTime('');
     setDatePickerOpen(false);
-    setDpYmMode(false);
     setPriority(0);
     setPrioManuallySet(false);
     setImages([]);
@@ -233,6 +228,7 @@ export function QuickCreateSheet({
       await onCreate({
         title: parsed.title,
         description: desc.trim(),
+        startAt: customStartAt.trim() || undefined,
         due: customDue || fallbackDue || parsed.due,
         priority: parsed.priority,
         image: connected && images.length > 0 ? images[0] : null,
@@ -378,7 +374,7 @@ export function QuickCreateSheet({
               ['dayAfter', '后天'],
               ['none', '无日期'],
             ] as const).map(([key, label]) => {
-              const active = !customDue && !datePickerOpen && duePreset === key;
+              const active = !customDue && !customStartAt && !datePickerOpen && duePreset === key;
               return (
                 <Pressable
                   key={key}
@@ -390,6 +386,7 @@ export function QuickCreateSheet({
                     },
                   ]}
                   onPress={() => {
+                    setCustomStartAt('');
                     setCustomDue('');
                     setDuePreset(key);
                     setDatePickerOpen(false);
@@ -405,8 +402,8 @@ export function QuickCreateSheet({
               style={[
                 styles.chip,
                 {
-                  backgroundColor: datePickerOpen || customDue ? theme.accent + '22' : theme.sub,
-                  borderColor: datePickerOpen || customDue ? theme.accent + '66' : theme.border,
+                  backgroundColor: datePickerOpen || customDue || customStartAt ? theme.accent + '22' : theme.sub,
+                  borderColor: datePickerOpen || customDue || customStartAt ? theme.accent + '66' : theme.border,
                 },
               ]}
               onPress={() => {
@@ -419,158 +416,69 @@ export function QuickCreateSheet({
                 });
               }}
             >
-              <Ionicons name="calendar-outline" size={12} color={datePickerOpen || customDue ? theme.accent : theme.text2} />
-              <Text style={{ color: datePickerOpen || customDue ? theme.accent : theme.text2, fontSize: 12, fontWeight: customDue ? '600' : '400' }}>
-                {customDue || '选日期'}
+              <Ionicons name="calendar-outline" size={12} color={datePickerOpen || customDue || customStartAt ? theme.accent : theme.text2} />
+              <Text style={{ color: datePickerOpen || customDue || customStartAt ? theme.accent : theme.text2, fontSize: 12, fontWeight: customDue || customStartAt ? '600' : '400' }}>
+                {dateChipText}
               </Text>
             </Pressable>
-            {customDue ? (
-              <Pressable onPress={() => setCustomDue('')} hitSlop={6}>
+            {customDue || customStartAt ? (
+              <Pressable
+                onPress={() => {
+                  setCustomStartAt('');
+                  setCustomDue('');
+                }}
+                hitSlop={6}
+              >
                 <Ionicons name="close-circle" size={16} color={theme.text3} />
               </Pressable>
             ) : null}
           </View>
         </View>
 
-        {/* Inline Mini Calendar Date & Time Picker with Symmetric Desktop-Aligned Header */}
+        {/* Inline Lunar + Holiday + Multi-Day Range Date Picker */}
         {datePickerOpen ? (
-          <View style={[styles.dpCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-            <View style={styles.dpHd}>
-              <Pressable
-                style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-                onPress={() => setDpYmMode(v => !v)}
-              >
-                <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '700' }}>
-                  {dpYmMode ? `${dpYear}年` : `${dpYear}年${dpMonth + 1}月`}
-                </Text>
-                <Ionicons name={dpYmMode ? 'chevron-up' : 'chevron-down'} size={13} color={theme.text3} />
-              </Pressable>
-              <View style={[styles.dpNavGroup, { backgroundColor: theme.bg, borderColor: theme.border }]}>
-                <Pressable
-                  style={styles.dpNavBtn}
-                  onPress={() => {
-                    if (dpYmMode) {
-                      setDpYear(y => y - 1);
-                    } else if (dpMonth === 0) {
-                      setDpYear(y => y - 1);
-                      setDpMonth(11);
-                    } else {
-                      setDpMonth(m => m - 1);
-                    }
-                  }}
-                  hitSlop={6}
-                >
-                  <Ionicons name="chevron-back" size={14} color={theme.text2} />
-                </Pressable>
-                <Pressable
-                  style={styles.dpTodayBtn}
-                  onPress={() => {
-                    const now = new Date();
-                    setDpYear(now.getFullYear());
-                    setDpMonth(now.getMonth());
-                    setDpYmMode(false);
-                    setCustomDue(composeDueWithTime(formatLocalYMD(now), dpTime));
-                  }}
-                >
-                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>今天</Text>
-                </Pressable>
-                <Pressable
-                  style={styles.dpNavBtn}
-                  onPress={() => {
-                    if (dpYmMode) {
-                      setDpYear(y => y + 1);
-                    } else if (dpMonth === 11) {
-                      setDpYear(y => y + 1);
-                      setDpMonth(0);
-                    } else {
-                      setDpMonth(m => m + 1);
-                    }
-                  }}
-                  hitSlop={6}
-                >
-                  <Ionicons name="chevron-forward" size={14} color={theme.text2} />
-                </Pressable>
-              </View>
-            </View>
-            {dpYmMode ? (
-              <View style={styles.dpMonthGrid}>
-                {Array.from({ length: 12 }, (_, m) => {
-                  const active = m === dpMonth;
-                  return (
-                    <Pressable
-                      key={m}
-                      style={[
-                        styles.dpMonthCell,
-                        { backgroundColor: active ? theme.accent : theme.bg },
-                      ]}
-                      onPress={() => {
-                        setDpMonth(m);
-                        setDpYmMode(false);
-                      }}
-                    >
-                      <Text style={{ color: active ? '#fff' : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
-                        {m + 1}月
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : (
-              <>
-                <View style={styles.dpWeekRow}>
-                  {WEEKDAYS.map(w => (
-                    <Text key={w} style={[styles.dpWeekTxt, { color: theme.text3 }]}>
-                      {w}
-                    </Text>
-                  ))}
-                </View>
-                <View style={styles.dpGrid}>
-                  {calendarDays.map(cell => {
-                    const isSel = customDue.startsWith(cell.ymd);
-                    const isToday = cell.ymd === todayYmd;
-                    return (
-                      <Pressable
-                        key={cell.ymd}
-                        style={[
-                          styles.dpCell,
-                          isSel && { backgroundColor: theme.accent },
-                          !isSel && isToday && { borderWidth: 1, borderColor: theme.accent },
-                        ]}
-                        onPress={() => {
-                          setCustomDue(composeDueWithTime(cell.ymd, dpTime));
-                          setDatePickerOpen(false);
-                        }}
-                      >
-                        <Text
-                          style={{
-                            color: isSel ? '#fff' : cell.inMonth ? (isToday ? theme.accent : theme.text1) : theme.text3,
-                            opacity: cell.inMonth ? 1 : 0.45,
-                            fontSize: 12,
-                            fontWeight: isSel || isToday ? '700' : '400',
-                          }}
-                        >
-                          {cell.day}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </>
-            )}
-            <View style={[styles.dpTimeRow, { borderTopColor: theme.border }]}>
+          <View style={styles.dpWrap}>
+            <LunarDatePicker
+              theme={theme}
+              startYmd={customStartAt}
+              dueYmd={customDue || effectiveDueYmd}
+              enableRange
+              onChangeStartYmd={ymd => {
+                setCustomStartAt(ymd);
+                if (ymd && !customDue && effectiveDueYmd) {
+                  setCustomDue(composeDueWithTime(effectiveDueYmd, dpTime));
+                }
+              }}
+              onChangeDueYmd={ymd => {
+                if (!ymd) {
+                  setCustomDue('');
+                  setDuePreset('none');
+                } else {
+                  setCustomDue(composeDueWithTime(ymd, dpTime));
+                }
+              }}
+            />
+            <View style={[styles.dpTimeRow, { backgroundColor: theme.sub, borderColor: theme.border }]}>
               <Ionicons name="time-outline" size={14} color={theme.text3} />
-              <Text style={{ color: theme.text3, fontSize: 11.5 }}>时间（可选）</Text>
+              <Text style={{ color: theme.text3, fontSize: 11.5 }}>截止时间（可选）</Text>
               <TextInput
                 style={[styles.dpTimeInput, { backgroundColor: theme.bg, borderColor: theme.border, color: theme.text1 }]}
                 value={dpTime}
                 onChangeText={t => {
                   setDpTime(t);
-                  if (customDue) setCustomDue(composeDueWithTime(customDue, t));
+                  const base = customDue || effectiveDueYmd;
+                  if (base) setCustomDue(composeDueWithTime(base, t));
                 }}
                 placeholder="HH:mm 如 18:00"
                 placeholderTextColor={theme.text3}
                 maxLength={5}
               />
+              <Pressable
+                onPress={() => setDatePickerOpen(false)}
+                style={[styles.dpDoneBtn, { backgroundColor: theme.accentSoft }]}
+              >
+                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>收起</Text>
+              </Pressable>
             </View>
           </View>
         ) : null}
@@ -757,26 +665,18 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     minHeight: 104,
   },
-  dpMonthGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
+  dpWrap: {
     gap: 6,
-    marginBottom: 4,
-  },
-  dpMonthCell: {
-    width: '23%',
-    height: 30,
-    borderRadius: 7,
-    alignItems: 'center',
-    justifyContent: 'center',
+    marginBottom: 10,
   },
   dpTimeRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    marginTop: 8,
-    paddingTop: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    borderWidth: 1,
   },
   dpTimeInput: {
     flex: 1,
@@ -786,6 +686,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     fontSize: 12,
     paddingVertical: 0,
+  },
+  dpDoneBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 7,
   },
   mdTabRow: {
     flexDirection: 'row',

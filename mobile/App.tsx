@@ -205,6 +205,7 @@ function FloatingTabDock({
   codeReviewBadgeActive,
   hasUpdate,
   onSelectTab,
+  onOpenChat,
 }: {
   theme: ReturnType<typeof resolveTheme>;
   tab: RootTab;
@@ -214,6 +215,7 @@ function FloatingTabDock({
   codeReviewBadgeActive: boolean;
   hasUpdate: boolean;
   onSelectTab: (next: RootTab) => void;
+  onOpenChat?: () => void;
 }) {
   const insets = useSafeAreaInsets();
   const bottomOffset =
@@ -235,7 +237,8 @@ function FloatingTabDock({
   ] as ReadonlyArray<
     readonly [RootTab, string, keyof typeof Ionicons.glyphMap, keyof typeof Ionicons.glyphMap]
   >;
-  const isStacked = tabEntries.length >= 5;
+  const isStacked = tabEntries.length >= 4;
+  const chatBtnSize = isStacked ? 54 : 52;
 
   return (
     <>
@@ -275,7 +278,7 @@ function FloatingTabDock({
                   <View style={{ position: 'relative' }}>
                     <Ionicons
                       name={active ? iconOn : iconOff}
-                      size={isStacked ? 19 : 18}
+                      size={isStacked ? 18 : 17}
                       color={active ? theme.accent : theme.text3}
                     />
                     {id === 'split' && splitBadgeActive && (
@@ -306,7 +309,7 @@ function FloatingTabDock({
                   <Text
                     style={{
                       color: active ? theme.accent : theme.text3,
-                      fontSize: isStacked ? 10.5 : 11.5,
+                      fontSize: isStacked ? 10 : 11.5,
                       fontWeight: active ? '700' : '500',
                     }}
                     numberOfLines={1}
@@ -318,6 +321,31 @@ function FloatingTabDock({
             })}
           </View>
         </GlassSurface>
+
+        {onOpenChat && (
+          <Pressable
+            accessibilityLabel="打开 AI 对话"
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              onOpenChat();
+            }}
+            style={({ pressed }) => [
+              styles.dockChatBtn,
+              {
+                width: chatBtnSize,
+                height: chatBtnSize,
+                borderRadius: chatBtnSize / 2,
+                backgroundColor: theme.accent,
+                shadowColor: theme.accent,
+                borderColor: theme.glassBorder,
+                transform: [{ scale: pressed ? 0.92 : 1 }],
+              },
+            ]}
+            hitSlop={4}
+          >
+            <Ionicons name="sparkles" size={20} color={theme.accentFg} />
+          </Pressable>
+        )}
       </View>
     </>
   );
@@ -1762,7 +1790,7 @@ export default function App() {
   };
 
   const handleQuickCreate = async (payload: QuickCreatePayload) => {
-    const { title, description, due, priority, image, images, dispatchAfter } = payload;
+    const { title, description, startAt, due, priority, image, images, dispatchAfter } = payload;
     const uploadImages = Array.isArray(images) && images.length > 0 ? images : image ? [image] : [];
     const defaultStationId = bootstrap?.stations?.find(s => s.ready)?.id;
     // Offline-first creation: when all desktops are offline, prefer configured OfflineMailboxClient
@@ -1800,6 +1828,7 @@ export default function App() {
             status: 'inbox',
             source: 'local',
             sourceLabel: '离线信箱',
+            startAt: startAt || undefined,
             dueAt: due || undefined,
             priority,
             updatedAt: nowIso,
@@ -1819,6 +1848,7 @@ export default function App() {
         payload: {
           title,
           description,
+          startAt: startAt || '',
           due: due || '',
           priority,
           ...(dispatchAfter ? { dispatchAfter: true } : {}),
@@ -1832,6 +1862,7 @@ export default function App() {
         status: 'inbox',
         source: 'local',
         sourceLabel: '离线暂存',
+        startAt: startAt || undefined,
         dueAt: due || undefined,
         priority,
         updatedAt: new Date(queued.createdAt).toISOString(),
@@ -1845,7 +1876,7 @@ export default function App() {
     try {
       const created = await clientRef.current.call<{ task?: { id: string }; id?: string }>(
         'mobile.createTask',
-        { title, description, due, priority },
+        { title, description, startAt: startAt || '', due, priority },
         { idempotent: true },
       );
       const tid = created?.task?.id || created?.id;
@@ -2115,6 +2146,127 @@ export default function App() {
       }
     },
     [tasks, selectedTask, activeHost, refreshAllFromHost],
+  );
+
+  const handleBatchSetDue = useCallback(
+    async (taskIds: string[], targetDate: string) => {
+      const cleanIds = [...new Set(taskIds.filter(Boolean))];
+      if (!clientRef.current || cleanIds.length === 0 || !targetDate) return;
+      const idSet = new Set(cleanIds);
+      const prevTasks = tasks;
+      setTasks(prev =>
+        prev.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt, Date.now(), targetDate) } : t)),
+      );
+      try {
+        await clientRef.current.call<{ count?: number }>(
+          'mobile.postponeTasks',
+          { taskIds: cleanIds, targetDate },
+          { idempotent: true, timeoutMs: 25_000 },
+        );
+        if (activeHost && clientRef.current) {
+          scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+        }
+      } catch (e) {
+        setTasks(prevTasks);
+        Alert.alert('批量修改日期失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [tasks, activeHost, scheduleRefreshAllFromHost],
+  );
+
+  const handleBatchSetPriority = useCallback(
+    async (taskIds: string[], priority: number) => {
+      const cleanIds = [...new Set(taskIds.filter(Boolean))];
+      const client = clientRef.current;
+      if (!client || cleanIds.length === 0) return;
+      const idSet = new Set(cleanIds);
+      const prevTasks = tasks;
+      setTasks(prev => prev.map(t => (idSet.has(t.id) ? { ...t, priority } : t)));
+      const failures: string[] = [];
+      const CONCURRENCY = 4;
+      for (let i = 0; i < cleanIds.length; i += CONCURRENCY) {
+        const chunk = cleanIds.slice(i, i + CONCURRENCY);
+        const results = await Promise.allSettled(
+          chunk.map(async tid => {
+            const detRes = await client.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+              'mobile.getTaskDetail',
+              { taskId: tid },
+            );
+            const full = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
+            if (!full?.id) throw new Error('无法读取任务详情');
+            await client.call(
+              'mobile.editTask',
+              {
+                taskId: full.id,
+                title: full.title || '',
+                description: full.description || '',
+                extraNotes: full.extraNotes || '',
+                startAt: full.startAt || '',
+                due: full.due || '',
+                priority,
+                tags: full.tags || [],
+                assignee: full.sourceAssignee || '',
+                assigneeId: full.sourceAssigneeId || '',
+                progress: full.progress || 0,
+                lean: true,
+              },
+              { idempotent: true, timeoutMs: 25_000 },
+            );
+          }),
+        );
+        for (const r of results) {
+          if (r.status === 'rejected') {
+            failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+          }
+        }
+      }
+      if (failures.length === cleanIds.length) {
+        setTasks(prevTasks);
+      }
+      if (activeHost && clientRef.current) {
+        scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+      }
+      if (failures.length > 0) {
+        Alert.alert(
+          '部分任务优先级修改失败',
+          `失败 ${failures.length}/${cleanIds.length} 项：${failures[0]}`,
+        );
+      }
+    },
+    [tasks, activeHost, scheduleRefreshAllFromHost],
+  );
+
+  const handleBatchCompleteTasks = useCallback(
+    async (taskIds: string[]) => {
+      const cleanIds = [...new Set(taskIds.filter(Boolean))];
+      const client = clientRef.current;
+      if (!client || cleanIds.length === 0) return;
+      const failures: string[] = [];
+      const CONCURRENCY = 4;
+      for (let i = 0; i < cleanIds.length; i += CONCURRENCY) {
+        const chunk = cleanIds.slice(i, i + CONCURRENCY);
+        const results = await Promise.allSettled(
+          chunk.map(tid =>
+            client.call('mobile.closeTask', { taskId: tid }, { idempotent: true, timeoutMs: 20_000 }),
+          ),
+        );
+        for (const r of results) {
+          if (r.status === 'rejected') {
+            failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+          }
+        }
+      }
+      if (activeHost && clientRef.current) {
+        scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+      }
+      if (failures.length > 0) {
+        Alert.alert(
+          '部分任务标记完成失败',
+          `失败 ${failures.length}/${cleanIds.length} 项：${failures[0]}`,
+        );
+      }
+    },
+    [activeHost, scheduleRefreshAllFromHost],
   );
 
   const handleAddTaskComment = useCallback(
@@ -2952,6 +3104,9 @@ export default function App() {
                     setDispatchTargets(list);
                   }}
                   onPostponeTasks={handlePostponeTasks}
+                  onBatchSetDue={handleBatchSetDue}
+                  onBatchSetPriority={handleBatchSetPriority}
+                  onBatchCompleteTasks={handleBatchCompleteTasks}
                   onQuickCloseTask={async taskItem => {
                     if (!clientRef.current) return;
                     try {
@@ -3380,28 +3535,22 @@ export default function App() {
               )}
             </Animated.View>
 
-            {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule (hidden inside Settings subpages) */}
+            {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule + inline AI Chat button */}
             {!(tab === 'settings' && settingsInSubpage) && (
-              <>
-                <FloatingTabDock
-                  theme={theme}
-                  tab={tab}
-                  showSplitTab={showSplitTab}
-                  splitBadgeActive={splitBadgeActive}
-                  showCodeReviewTab={showCodeReviewTab}
-                  codeReviewBadgeActive={codeReviews.some(x => x.status === 'awaiting_confirm' || x.status === 'draft_saved' || x.status === 'failed')}
-                  hasUpdate={Boolean(updateInfo?.hasUpdate)}
-                  onSelectTab={next => {
-                    if (next !== 'settings') setSettingsInSubpage(false);
-                    setTab(next);
-                  }}
-                />
-                <ChatFabButton
-                  theme={theme}
-                  extraBottom={(showSplitTab && showCodeReviewTab ? 62 : 58) + 14}
-                  onPress={() => setChatOpen(true)}
-                />
-              </>
+              <FloatingTabDock
+                theme={theme}
+                tab={tab}
+                showSplitTab={showSplitTab}
+                splitBadgeActive={splitBadgeActive}
+                showCodeReviewTab={showCodeReviewTab}
+                codeReviewBadgeActive={codeReviews.some(x => x.status === 'awaiting_confirm' || x.status === 'draft_saved' || x.status === 'failed')}
+                hasUpdate={Boolean(updateInfo?.hasUpdate)}
+                onSelectTab={next => {
+                  if (next !== 'settings') setSettingsInSubpage(false);
+                  setTab(next);
+                }}
+                onOpenChat={() => setChatOpen(true)}
+              />
             )}
           </>
         )}
@@ -3777,22 +3926,26 @@ const styles = StyleSheet.create({
   },
   tabDockWrap: {
     position: 'absolute',
-    left: 14,
-    right: 14,
+    left: 12,
+    right: 12,
     bottom: Platform.OS === 'ios' ? 24 : 34,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   tabDock: {
-    width: '100%',
+    flex: 1,
+    minWidth: 0,
   },
   tabbar: {
     flexDirection: 'row',
-    padding: 5,
-    gap: 4,
+    padding: 4,
+    gap: 2,
   },
   tabItem: {
     flex: 1,
-    height: 46,
-    borderRadius: 21,
+    height: 44,
+    borderRadius: 20,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -3800,11 +3953,21 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   tabItemStacked: {
-    height: 50,
-    borderRadius: 20,
+    height: 46,
+    borderRadius: 19,
     flexDirection: 'column',
     gap: 2,
     paddingHorizontal: 2,
+  },
+  dockChatBtn: {
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    shadowOpacity: 0.32,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
   },
   updateTabDot: {
     position: 'absolute',
