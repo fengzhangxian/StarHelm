@@ -251,15 +251,16 @@ type LocalRepoMapping struct {
 
 // SyncPeerProfile is the decrypted hosts/<hostId>/profile.enc summary.
 type SyncPeerProfile struct {
-	HostID         string             `json:"hostId"`
-	HostName       string             `json:"hostName"`
-	Role           string             `json:"role"`
-	Online         bool               `json:"online,omitempty"`
-	ActiveRuns     int                `json:"activeRuns,omitempty"`
-	LastHeartbeat  time.Time          `json:"lastHeartbeat"`
-	ConnectRoutes  []string           `json:"connectRoutes,omitempty"`
-	MappedRepos    []string           `json:"mappedRepos,omitempty"`
-	AppVersion     string             `json:"appVersion,omitempty"`
+	HostID         string    `json:"hostId"`
+	HostName       string    `json:"hostName"`
+	Role           string    `json:"role"`
+	Online         bool      `json:"online,omitempty"`
+	ConnectEnabled *bool     `json:"connectEnabled,omitempty"`
+	ActiveRuns     int       `json:"activeRuns,omitempty"`
+	LastHeartbeat  time.Time `json:"lastHeartbeat"`
+	ConnectRoutes  []string  `json:"connectRoutes,omitempty"`
+	MappedRepos    []string  `json:"mappedRepos,omitempty"`
+	AppVersion     string    `json:"appVersion,omitempty"`
 }
 
 // SyncDryRunPreview summarizes what will happen when a host with existing data joins a Sync Space.

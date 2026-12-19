@@ -32,6 +32,7 @@ import {
 import { DingTalkReplySheet } from '../components/DingTalkReplySheet';
 import { usePreview } from '../context/PreviewContext';
 import { formatDueBadge } from '../utils/agentSteps';
+import { priorityToneKey } from '../utils/taskAttributes';
 import { normalizeSplitRoleOptions, splitRoleMeta } from '../utils/splitHelpers';
 import { isBareImageUrl, isHtmlExt, isImageExt, extractExt, formatFileSize } from '../utils/fileRef';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
@@ -331,6 +332,7 @@ export function TaskDetailScreen({
     });
     const hideSub = Keyboard.addListener('keyboardDidHide', () => {
       composerInputRef.current?.blur();
+      commentInputRef.current?.blur();
       if (lastScrollYRef.current <= 24) setActionsCollapsed(false);
     });
     return () => {
@@ -411,6 +413,7 @@ export function TaskDetailScreen({
 
   const switchTab = useCallback(
     (next: DetailTabKey) => {
+      Keyboard.dismiss();
       setActionsCollapsed(false);
       lastScrollYRef.current = 0;
       if (next === activeTab) {
@@ -524,6 +527,8 @@ export function TaskDetailScreen({
   const handleSubmitComment = async () => {
     const text = commentInput.trim();
     if (!text || !online || commentSubmitting || !onAddComment) return;
+    Keyboard.dismiss();
+    commentInputRef.current?.blur();
     setCommentSubmitting(true);
     try {
       await onAddComment(
@@ -542,6 +547,7 @@ export function TaskDetailScreen({
 
   const handleSaveCommentEdit = async () => {
     if (!editingCommentId || !editingCommentText.trim() || !onEditComment || savingCommentEdit) return;
+    Keyboard.dismiss();
     setSavingCommentEdit(true);
     try {
       await onEditComment(editingCommentId, editingCommentText.trim());
@@ -579,13 +585,13 @@ export function TaskDetailScreen({
       task.source === 'dingtalk_dida' ||
       (Number(task.progress) || 0) > 0,
   );
-  const prioNum = Number(task.priority) || 0;
+  const prioKey = priorityToneKey(task.priority);
   const prioTone =
-    prioNum >= 5
+    prioKey === 'err'
       ? { bg: theme.errSoft, border: theme.errBorder, fg: theme.err }
-      : prioNum >= 3
+      : prioKey === 'warn'
         ? { bg: theme.warnSoft, border: theme.warnBorder, fg: theme.warn }
-        : prioNum >= 1
+        : prioKey === 'accent'
           ? { bg: theme.accentSoft, border: theme.accentBorder, fg: theme.accent }
           : { bg: theme.sub, border: theme.border, fg: theme.text2 };
 
@@ -965,7 +971,8 @@ export function TaskDetailScreen({
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.body}
-          keyboardShouldPersistTaps="handled"
+          keyboardShouldPersistTaps={activeTab === 'comments' ? 'always' : 'handled'}
+          keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
           onScroll={handleContentScroll}
           scrollEventThrottle={16}

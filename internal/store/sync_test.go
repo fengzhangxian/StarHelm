@@ -1792,3 +1792,60 @@ func TestExportBaselineOpsZeroNPlusOneAndBlobColumn(t *testing.T) {
 			sawParentRef, sawDepRef, sawSubtaskRef, sawSplitRef, sawWBRef, sawAutoRunRef)
 	}
 }
+
+func TestUpsertCodeReviewSkipsNoOpSyncOp(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	seq := 0
+	st.SetSyncRecorder("host-cr", func() string {
+		seq++
+		return fmt.Sprintf("0000000000000100-%04d-host-cr", seq)
+	})
+	item := domain.CodeReviewItem{
+		ID:       "cr-1",
+		RepoID:   "7669208",
+		LocalID:  "305",
+		Title:    "feat: sync test",
+		Status:   domain.CRStatusQueued,
+		RepoPath: `D:\local\path-a`,
+	}
+	if err := st.UpsertCodeReview(ctx, item); err != nil {
+		t.Fatalf("first UpsertCodeReview: %v", err)
+	}
+	ops1, err := st.ListPendingSyncOps(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListPendingSyncOps 1: %v", err)
+	}
+	if len(ops1) != 1 {
+		t.Fatalf("expected 1 op after initial insert, got %d", len(ops1))
+	}
+	// Repeat upsert with only volatile UpdatedAt / local RepoPath changed -> must NOT emit another sync_op!
+	item.UpdatedAt = time.Now().UTC().Add(time.Minute)
+	item.RepoPath = `D:\local\path-b`
+	if err := st.UpsertCodeReview(ctx, item); err != nil {
+		t.Fatalf("second UpsertCodeReview: %v", err)
+	}
+	ops2, err := st.ListPendingSyncOps(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListPendingSyncOps 2: %v", err)
+	}
+	if len(ops2) != 1 {
+		t.Fatalf("expected still 1 op after no-op refresh, got %d", len(ops2))
+	}
+	// Real semantic status change -> MUST emit second sync_op!
+	item.Status = domain.CRStatusPassed
+	if err := st.UpsertCodeReview(ctx, item); err != nil {
+		t.Fatalf("third UpsertCodeReview: %v", err)
+	}
+	ops3, err := st.ListPendingSyncOps(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListPendingSyncOps 3: %v", err)
+	}
+	if len(ops3) != 2 {
+		t.Fatalf("expected 2 ops after real status change, got %d", len(ops3))
+	}
+}

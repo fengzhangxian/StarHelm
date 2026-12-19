@@ -68,6 +68,7 @@ import {
   type SpaceRouteContext,
 } from './src/transport/spaceRouter';
 import { computePostponedDue } from './src/utils/agentSteps';
+import { enrichHostsConnectEnabled, resolveHostConnectStatus } from './src/utils/taskAttributes';
 import {
   registerPushTokenWithHost,
   resolvePushTargetHost,
@@ -835,7 +836,11 @@ export default function App() {
           setBootstrap(bs);
           if (bs.syncSpace) {
             spaceRouterRef.current.updateSpace(bs.syncSpace, hostId);
-            const reconciled = reconcileSpacePeers(hostsRef.current, bs.syncSpace, hostId);
+            const reconciled = enrichHostsConnectEnabled(
+              reconcileSpacePeers(hostsRef.current, bs.syncSpace, hostId),
+              bs.syncSpace,
+              hostId,
+            );
             if (JSON.stringify(reconciled) !== JSON.stringify(hostsRef.current)) {
               hostsRef.current = reconciled;
               setHosts(reconciled);
@@ -1407,7 +1412,9 @@ export default function App() {
     if (conn.state !== 'offline' && conn.state !== 'disconnected') return;
     if (!offlineMailboxConfig?.enabled || !identity) return;
     const peers = bootstrap?.syncSpace?.peers || [];
-    const anyOtherOnline = peers.some(p => p.hostId !== activeHostId && Boolean(p.online));
+    const anyOtherOnline = peers.some(
+      p => p.hostId !== activeHostId && Boolean(p.online) && p.connectEnabled !== false,
+    );
     if (anyOtherOnline) return;
     void refreshTasksFromOfflineMailbox(offlineMailboxConfig);
   }, [
@@ -1477,10 +1484,12 @@ export default function App() {
         onlineIds.add(activeHostId);
       }
       for (const peer of bootstrapRef.current?.syncSpace?.peers || []) {
-        if (peer.online && peer.hostId) onlineIds.add(peer.hostId);
+        if (peer.online && peer.connectEnabled !== false && peer.hostId) onlineIds.add(peer.hostId);
       }
       for (const h of hostsRef.current) {
-        if (h.online && h.hostId && h.hostId !== activeHostId) onlineIds.add(h.hostId);
+        if (h.online && h.connectEnabled !== false && h.hostId && h.hostId !== activeHostId) {
+          onlineIds.add(h.hostId);
+        }
       }
 
       const resolved = resolvePushTargetHost(target, hostsRef.current, onlineIds);
@@ -2373,7 +2382,9 @@ export default function App() {
     if (ownerOnline) return false;
     return peers.some(p => {
       if (!p.hostId || p.hostId === ownerId) return false;
-      return p.hostId === activeHostId ? conn.state === 'connected' : Boolean(p.online);
+      return p.hostId === activeHostId
+        ? conn.state === 'connected'
+        : Boolean(p.online) && p.connectEnabled !== false;
     });
   }, [selectedTask?.ownerHostId, bootstrap?.syncSpace, activeHostId, conn.state]);
 
@@ -2393,8 +2404,8 @@ export default function App() {
     const targetPeer =
       activePeer && activePeer.hostId !== ownerId
         ? activePeer
-        : peers.find(p => p.online && p.hostId !== ownerId) ||
-          (activePeer ? activePeer : peers.find(p => p.online));
+        : peers.find(p => p.online && p.connectEnabled !== false && p.hostId !== ownerId) ||
+          (activePeer ? activePeer : peers.find(p => p.online && p.connectEnabled !== false));
 
     if (!targetPeer) {
       Alert.alert('无法接管', '当前没有可用的在线电脑，请先确保至少一台电脑在线。');
@@ -3378,9 +3389,28 @@ export default function App() {
           theme={theme}
           hosts={hosts}
           activeHostId={activeHost?.hostId || ''}
+          syncSpace={bootstrap?.syncSpace || null}
           conn={conn}
           onClose={() => setHostSheetOpen(false)}
           onSelectHost={id => {
+            const targetHost = hosts.find(h => h.hostId === id);
+            const peer = bootstrap?.syncSpace?.peers?.find(p => p.hostId === id) || null;
+            if (targetHost) {
+              const st = resolveHostConnectStatus({
+                host: targetHost,
+                peer,
+                isActive: id === (activeHost?.hostId || ''),
+                connState: conn.state,
+              });
+              if (st.shouldBlockSwitch) {
+                Alert.alert(
+                  '该电脑未开启移动直连',
+                  `「${targetHost.hostName}」当前仅通过多端同步在线，尚未开启星舵移动直连（StarHelm Connect）。\n\n请先在该电脑的星舵设置中开启「移动端连接」，再切换直连控制。`,
+                  [{ text: '知道了' }],
+                );
+                return;
+              }
+            }
             setActiveHostId(id);
             void saveActiveHostId(id);
           }}

@@ -231,13 +231,14 @@ type MobileStationOption struct {
 
 // MobileSyncPeerInfo describes one desktop host member inside a Sync Space for mobile multi-host routing.
 type MobileSyncPeerInfo struct {
-	HostID        string                        `json:"hostId"`
-	HostName      string                        `json:"hostName"`
-	HostPubKey    string                        `json:"hostPubKey,omitempty"`
-	Online        bool                          `json:"online"`
-	ActiveRuns    int                           `json:"activeRuns"`
-	Routes        []connectproto.RouteCandidate `json:"routes,omitempty"`
-	LastHeartbeat time.Time                     `json:"lastHeartbeat,omitempty"`
+	HostID         string                        `json:"hostId"`
+	HostName       string                        `json:"hostName"`
+	HostPubKey     string                        `json:"hostPubKey,omitempty"`
+	Online         bool                          `json:"online"`
+	ConnectEnabled *bool                         `json:"connectEnabled,omitempty"`
+	ActiveRuns     int                           `json:"activeRuns"`
+	Routes         []connectproto.RouteCandidate `json:"routes,omitempty"`
+	LastHeartbeat  time.Time                     `json:"lastHeartbeat,omitempty"`
 }
 
 // MobileSyncSpaceInfo describes the distributed Sync Space exposed to paired mobile clients.
@@ -1038,6 +1039,7 @@ func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo
 			ent.HostName = strings.TrimSpace(p.HostName)
 		}
 		ent.Online = p.Online
+		ent.ConnectEnabled = p.ConnectEnabled
 		ent.ActiveRuns = p.ActiveRuns
 		if len(p.ConnectRoutes) > 0 {
 			ent.Routes = routeURLsToCandidates(p.ConnectRoutes)
@@ -1058,6 +1060,8 @@ func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo
 			ent.HostPubKey = selfPubB64
 		}
 		ent.Online = true
+		selfConnOn := true
+		ent.ConnectEnabled = &selfConnOn
 		if ent.LastHeartbeat.IsZero() {
 			ent.LastHeartbeat = m.nowFn().UTC()
 		}
@@ -1068,7 +1072,8 @@ func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo
 
 	peers := make([]MobileSyncPeerInfo, 0, len(peerMap))
 	for _, ent := range peerMap {
-		if relayURL != "" && ent.HostID != "" {
+		connectAllowed := ent.ConnectEnabled == nil || *ent.ConnectEnabled
+		if relayURL != "" && ent.HostID != "" && connectAllowed {
 			hasRelay := false
 			for _, rt := range ent.Routes {
 				if rt.Kind == connectproto.RouteRelay {

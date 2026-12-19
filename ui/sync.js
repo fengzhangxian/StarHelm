@@ -130,6 +130,150 @@
     return `<span class="s-nav-badge ${m.cls}"><i class="s-dot ${m.dot}"></i>${esc(m.navText)}</span>`;
   }
 
+  function renderStatusBar(st) {
+    const btn = document.getElementById('sbSyncStatus');
+    if (!btn) return;
+    const cur = (st && typeof st === 'object') ? st : (S.status || C()?.ui?.snap?.syncStatus || null);
+    const rawState = String(cur?.state || (cur?.enabled ? 'idle' : 'disabled'));
+    const effectiveState = cur?.cloneNotice ? 'clone_conflict' : rawState;
+    const alertStates = new Set(['error', 'frozen', 'clone_conflict', 'quota_exceeded', 'upgrade_required', 'offline', 'syncing']);
+    const visible = Boolean(cur && (cur.enabled || alertStates.has(effectiveState)));
+
+    if (!visible) {
+      if (btn.dataset.sig !== 'hidden') {
+        btn.dataset.sig = 'hidden';
+        btn.style.display = 'none';
+        btn.innerHTML = '';
+        btn.removeAttribute('title');
+      }
+      return;
+    }
+
+    const members = Array.isArray(cur.members) ? cur.members : [];
+    const peers = Array.isArray(cur.peers) ? cur.peers : [];
+    const peerByID = new Map(peers.map(p => [p.hostId, p]));
+    const onlineNames = [];
+    const seenIds = new Set();
+    for (const m of members) {
+      if (!m || !m.hostId) continue;
+      seenIds.add(m.hostId);
+      const peer = peerByID.get(m.hostId);
+      const isSelf = Boolean(cur.hostId && m.hostId === cur.hostId);
+      if (isSelf || Boolean(peer?.online)) {
+        const name = m.hostName || peer?.hostName || m.hostId;
+        onlineNames.push(isSelf ? `${name}（本机）` : name);
+      }
+    }
+    for (const p of peers) {
+      if (!p || !p.hostId || seenIds.has(p.hostId)) continue;
+      if (p.online || (cur.hostId && p.hostId === cur.hostId)) {
+        seenIds.add(p.hostId);
+        const isSelf = Boolean(cur.hostId && p.hostId === cur.hostId);
+        const name = p.hostName || p.hostId;
+        onlineNames.push(isSelf ? `${name}（本机）` : name);
+      }
+    }
+    const onlineCount = onlineNames.length;
+    const pendingCount = Number(cur.pendingOps ?? cur.pendingCount ?? 0) || 0;
+
+    let dot = 'ok';
+    let tone = 'is-ok';
+    let label = '多端同步 · 已同步';
+    let statusDesc = '已同步';
+
+    switch (effectiveState) {
+      case 'syncing':
+        dot = 'warn pulse';
+        tone = 'is-syncing';
+        label = pendingCount > 0 ? `多端同步 · 待传 ${pendingCount}` : '多端同步 · 同步中';
+        statusDesc = '同步中';
+        break;
+      case 'idle':
+        dot = 'ok';
+        tone = 'is-ok';
+        if (onlineCount >= 2) {
+          label = `多端同步 · ${onlineCount} 台在线`;
+          statusDesc = `已同步（${onlineCount} 台在线）`;
+        } else if (cur.spaceId) {
+          label = '多端同步 · 已同步';
+          statusDesc = '已同步';
+        } else {
+          dot = 'muted';
+          tone = 'is-muted';
+          label = '多端同步 · 待配置';
+          statusDesc = '已开启（待创建或加入空间）';
+        }
+        break;
+      case 'frozen':
+        dot = 'err';
+        tone = 'is-err';
+        label = '多端同步 · 已冻结';
+        statusDesc = '空间已冻结';
+        break;
+      case 'quota_exceeded':
+        dot = 'warn';
+        tone = 'is-warn';
+        label = '多端同步 · 空间已满';
+        statusDesc = '同步空间容量已满';
+        break;
+      case 'clone_conflict':
+        dot = 'err pulse';
+        tone = 'is-err';
+        label = '多端同步 · 克隆冲突';
+        statusDesc = '检测到目录克隆冲突，需确认设备身份';
+        break;
+      case 'upgrade_required':
+        dot = 'warn';
+        tone = 'is-warn';
+        label = '多端同步 · 需升级';
+        statusDesc = '需要升级星舵客户端版本';
+        break;
+      case 'offline':
+        dot = 'muted';
+        tone = 'is-muted';
+        label = pendingCount > 0 ? `多端同步 · 离线 (待传 ${pendingCount})` : '多端同步 · 离线';
+        statusDesc = '离线暂存';
+        break;
+      case 'error':
+      default:
+        dot = 'err pulse';
+        tone = 'is-err';
+        label = '多端同步 · 异常';
+        statusDesc = '同步异常';
+        break;
+    }
+
+    const tipLines = [`多端同步 · ${statusDesc}`];
+    if (cur.spaceId) {
+      tipLines.push(`空间 ID：${cur.spaceId}${cur.groupEpoch ? ` · Epoch #${cur.groupEpoch}` : ''}`);
+    } else if (cur.groupEpoch) {
+      tipLines.push(`Epoch：#${cur.groupEpoch}`);
+    }
+    if (members.length > 0 || onlineCount > 0) {
+      const countPart = members.length > 0 ? `${onlineCount}/${members.length} 台在线` : `${onlineCount} 台在线`;
+      const namesPart = onlineNames.length > 0 ? `：${onlineNames.join('、')}` : '';
+      tipLines.push(`在线成员（${countPart}）${namesPart}`);
+    }
+    tipLines.push(`待上传变更：${pendingCount}`);
+    if (cur.lastSyncAt) {
+      tipLines.push(`最近同步：${relTime(cur.lastSyncAt)}`);
+    }
+    if (cur.lastError) {
+      tipLines.push(`最近错误：${cur.lastError}`);
+    }
+    tipLines.push('点击打开「多端同步」设置');
+    const title = tipLines.join('\n');
+
+    const sig = `${tone}|${dot}|${label}|${title}`;
+    if (btn.dataset.sig === sig && btn.style.display !== 'none') return;
+    btn.dataset.sig = sig;
+    btn.className = `st-item st-sync-btn ${tone}`;
+    btn.title = title;
+    btn.setAttribute('aria-label', label);
+    btn.innerHTML = `<i class="s-dot ${dot}" aria-hidden="true"></i><span>${esc(label)}</span>`;
+    btn.style.display = 'inline-flex';
+  }
+
   function isSettingsModalOpen() {
     return Boolean(document.getElementById('settingsModal')?.classList.contains('open'));
   }
@@ -217,6 +361,7 @@
       if (res?.status) {
         S.status = res.status;
         if (C()?.ui?.snap) C().ui.snap.syncStatus = res.status;
+        renderStatusBar(res.status);
       }
     } catch (_) {}
     return S.status;
@@ -264,6 +409,7 @@
     if (core?.ui?.snap?.syncStatus) {
       S.status = core.ui.snap.syncStatus;
     }
+    renderStatusBar(S.status);
     if (opts.clearConfigDrafts) {
       S.draftMailboxKind = null;
       S.drafts.enabled = null;
@@ -285,6 +431,7 @@
 
   function onStatusRefreshed() {
     if (!S.status) return;
+    renderStatusBar(S.status);
     if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
       rerender();
     } else if (isSettingsModalOpen()) {
@@ -1265,11 +1412,23 @@
     if (initialized) return;
     initialized = true;
     bindGlobalHandlers();
+    if (C()?.ui?.snap?.syncStatus) {
+      S.status = C().ui.snap.syncStatus;
+    }
+    renderStatusBar(S.status || C()?.ui?.snap?.syncStatus);
+  }
+
+  function onSnapshotUpdated(snap) {
+    if (snap?.syncStatus && typeof snap.syncStatus === 'object') {
+      S.status = snap.syncStatus;
+    }
+    renderStatusBar(snap?.syncStatus || S.status);
   }
 
   function onBackendEvent(payload) {
     if (payload && typeof payload === 'object' && typeof payload.state === 'string') {
       S.status = payload;
+      renderStatusBar(payload);
       if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
         rerender();
       } else if (isSettingsModalOpen()) {
@@ -1282,8 +1441,10 @@
     init,
     getStatus: () => S.status,
     renderNavBadge,
+    renderStatusBar,
     refreshStatus,
     onSettingsModalOpen,
+    onSnapshotUpdated,
     onStatusRefreshed,
     renderSettingsTab,
     captureSettingsTab,

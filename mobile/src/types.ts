@@ -33,6 +33,7 @@ export interface PairedHostRecord {
   role?: string;
   activeRuns?: number;
   online?: boolean;
+  connectEnabled?: boolean;
 }
 
 export interface MobileSpacePeer {
@@ -40,10 +41,13 @@ export interface MobileSpacePeer {
   hostName: string;
   hostPubKey: string;
   online: boolean;
+  connectEnabled?: boolean;
   activeRuns: number;
   routes: RouteCandidateInput[];
   lastHeartbeat?: string;
 }
+
+export type SyncSpaceMemberInfo = MobileSpacePeer;
 
 export interface MobileHandoffTaskResult {
   ok: boolean;

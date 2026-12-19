@@ -359,7 +359,11 @@ func (w *dingTalkWorker) acquireOrRenewIntakeLease(ctx context.Context) bool {
 	}
 	w.intakeLeaseMu.Lock()
 	if w.intakeLeaseTok != nil {
-		if err := coord.RenewLease(ctx, w.intakeLeaseTok, 60*time.Second); err == nil {
+		if w.intakeLeaseTok.ExpiresAtMs > 0 && time.Until(time.UnixMilli(w.intakeLeaseTok.ExpiresAtMs)) > 45*time.Second {
+			w.intakeLeaseMu.Unlock()
+			return true
+		}
+		if err := coord.RenewLease(ctx, w.intakeLeaseTok, 120*time.Second); err == nil {
 			w.intakeLeaseMu.Unlock()
 			return true
 		}
@@ -394,7 +398,7 @@ func (w *dingTalkWorker) acquireOrRenewIntakeLease(ctx context.Context) bool {
 	if w.intakeLeaseTok != nil {
 		return true
 	}
-	tok, won, err := coord.AcquireLease(ctx, "worker:dingtalk_intake", "dingtalk_worker", 60*time.Second)
+	tok, won, err := coord.AcquireLease(ctx, "worker:dingtalk_intake", "dingtalk_worker", 120*time.Second)
 	if !won || err != nil {
 		return false
 	}

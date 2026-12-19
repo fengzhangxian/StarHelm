@@ -577,6 +577,16 @@ func (m *Manager) triggerTunnelReconnect() {
 	}
 }
 
+// IsEnabled reports whether StarHelm Connect is currently running and accepting mobile/peer connections.
+func (m *Manager) IsEnabled() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.running
+}
+
 // Status returns the live desktop Connect status for Settings UI & Snapshot.
 func (m *Manager) Status(ctx context.Context) *domain.ConnectStatus {
 	cfg, _ := m.store.LoadSettings(ctx)

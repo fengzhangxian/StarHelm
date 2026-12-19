@@ -37,12 +37,15 @@ const (
 	chunkRetentionAge       = 30 * 24 * time.Hour
 	orphanBlobGCInterval    = 7 * 24 * time.Hour
 	uploadDebounceWindow    = 2 * time.Second
-	activePollInterval      = 5 * time.Second
+	activePollInterval      = 10 * time.Second
+	wsConnectedPollInterval = 60 * time.Second
 	webdavActivePoll        = 20 * time.Second
-	idlePollInterval        = 30 * time.Second
+	idlePollInterval        = 45 * time.Second
 	lockedPollInterval      = 120 * time.Second
 	hotSyncPollInterval     = 60 * time.Second
-	profilePublishMinGap    = 30 * time.Second
+	profilePublishMinGap    = 90 * time.Second
+	peerOnlineWindow        = 4 * time.Minute
+	groupRefreshMinGap      = 60 * time.Second
 	migrationCheckMinGap    = 10 * time.Minute
 	maxOpsPerSnapshotPart   = 1500
 	sameKeyEpochLookback    = 32
@@ -55,8 +58,9 @@ type EngineOptions struct {
 	OnMembersChanged    func(ctx context.Context, group domain.SyncSpaceGroup)
 	OnHotOpsPush        func(ctx context.Context, ops []domain.SyncOp)
 	OnDualRunConflict   func(ctx context.Context, res DualRunResolution)
-	LocalRoutesProvider func() []string
-	MailboxFactory      func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
+	LocalRoutesProvider    func() []string
+	ConnectEnabledProvider func() bool
+	MailboxFactory         func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
 	NowFunc             func() time.Time
 }
 
@@ -186,8 +190,9 @@ type Engine struct {
 	onMembersChanged  func(ctx context.Context, group domain.SyncSpaceGroup)
 	onHotOpsPush        func(ctx context.Context, ops []domain.SyncOp)
 	onDualRunConflict   func(ctx context.Context, res DualRunResolution)
-	localRoutesProvider func() []string
-	mailboxFactory      func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
+	localRoutesProvider    func() []string
+	connectEnabledProvider func() bool
+	mailboxFactory         func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
 	nowFn             func() time.Time
 
 	mu               sync.RWMutex
@@ -222,6 +227,9 @@ type Engine struct {
 	lastProfileAt        time.Time
 	lastProfileSig       string
 	lastMigrationCheckAt time.Time
+	lastGroupCheckAt     time.Time
+	groupCheckNeeded     bool
+	wsConnected          bool
 	opsSinceCompact      int
 	chunkSeq             int
 	activityMode         string // active | idle | locked
@@ -250,9 +258,10 @@ func NewEngine(opts EngineOptions) *Engine {
 		emitFn:            opts.EmitFn,
 		onMembersChanged:  opts.OnMembersChanged,
 		onHotOpsPush:        opts.OnHotOpsPush,
-		onDualRunConflict:   opts.OnDualRunConflict,
-		localRoutesProvider: opts.LocalRoutesProvider,
-		mailboxFactory:      opts.MailboxFactory,
+		onDualRunConflict:      opts.OnDualRunConflict,
+		localRoutesProvider:    opts.LocalRoutesProvider,
+		connectEnabledProvider: opts.ConnectEnabledProvider,
+		mailboxFactory:         opts.MailboxFactory,
 		nowFn:               nowFn,
 		state:               "disabled",
 		activityMode:        "active",
@@ -1703,7 +1712,19 @@ func (e *Engine) RunLoop(ctx context.Context) {
 					}
 				}
 				connectedAt := time.Now()
-				_ = rm.WatchWake(wsCtx, func(ev mailbox.WakeEvent) {
+				_ = rm.WatchWakeWithStatus(wsCtx, func(up bool) {
+					e.mu.Lock()
+					e.wsConnected = up
+					if up {
+						e.groupCheckNeeded = true
+					}
+					e.mu.Unlock()
+				}, func(ev mailbox.WakeEvent) {
+					if ev.Key == "group.json" {
+						e.mu.Lock()
+						e.groupCheckNeeded = true
+						e.mu.Unlock()
+					}
 					if ev.HostID != e.SelfHostID() && isWakeRelevantKey(ev.Key) {
 						select {
 						case e.wakeSyncCh <- struct{}{}:
@@ -1807,10 +1828,16 @@ func (e *Engine) currentPollInterval() time.Duration {
 	case "locked":
 		return lockedPollInterval
 	case "idle":
+		if e.wsConnected && e.cfg.MailboxKind != domain.SyncMailboxWebDAV {
+			return wsConnectedPollInterval
+		}
 		return idlePollInterval
 	default:
 		if e.cfg.MailboxKind == domain.SyncMailboxWebDAV {
 			return webdavActivePoll
+		}
+		if e.wsConnected {
+			return wsConnectedPollInterval
 		}
 		return activePollInterval
 	}
@@ -1967,9 +1994,15 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	}
 
 	// 1. Refresh group.json and handle key rotations if another desktop_admin rotated epoch.
-	if err := e.refreshGroup(ctx); err != nil {
-		e.handleMailboxError(ctx, err)
-		return err
+	// Skip redundant HTTP round-trip when Relay WS is connected, group is cached, and <60s elapsed without group.json wake.
+	e.mu.RLock()
+	skipGroup := e.wsConnected && e.group != nil && e.groupETag != "" && !e.groupCheckNeeded && !e.lastGroupCheckAt.IsZero() && e.nowFn().Sub(e.lastGroupCheckAt) < groupRefreshMinGap
+	e.mu.RUnlock()
+	if !skipGroup {
+		if err := e.refreshGroup(ctx); err != nil {
+			e.handleMailboxError(ctx, err)
+			return err
+		}
 	}
 
 	// 2. Check for signed mailbox migration pointer (throttled to startup + every 10m to avoid 5s 404 churn).
@@ -2070,15 +2103,43 @@ func (e *Engine) refreshGroup(ctx context.Context) error {
 	e.mu.RLock()
 	mb := e.mb
 	cur := e.group
+	curETag := e.groupETag
 	hostID := e.hostID
 	hostXPriv := e.hostXPriv
 	meta := *e.meta
 	e.mu.RUnlock()
 
+	if rm, ok := mb.(*mailbox.RelayMailbox); ok && cur != nil && curETag != "" {
+		raw, etag, err := rm.GetIfModified(ctx, "group.json", curETag)
+		if errors.Is(err, mailbox.ErrNotModified) {
+			e.mu.Lock()
+			e.lastGroupCheckAt = e.nowFn()
+			e.groupCheckNeeded = false
+			e.mu.Unlock()
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var g domain.SyncSpaceGroup
+		if err := json.Unmarshal(raw, &g); err != nil {
+			return err
+		}
+		return e.applyFetchedGroup(ctx, mb, cur, hostID, hostXPriv, meta, &g, etag)
+	}
+
 	grp, etag, err := e.fetchGroupFrom(ctx, mb)
 	if err != nil {
 		return err
 	}
+	return e.applyFetchedGroup(ctx, mb, cur, hostID, hostXPriv, meta, grp, etag)
+}
+
+func (e *Engine) applyFetchedGroup(ctx context.Context, mb mailbox.SyncMailbox, cur *domain.SyncSpaceGroup, hostID string, hostXPriv *ecdh.PrivateKey, meta domain.SyncSpaceMeta, grp *domain.SyncSpaceGroup, etag string) error {
+	e.mu.Lock()
+	e.lastGroupCheckAt = e.nowFn()
+	e.groupCheckNeeded = false
+	e.mu.Unlock()
 	if cur != nil && grp.Epoch == cur.Epoch {
 		stillMember := false
 		for _, m := range grp.Members {
@@ -2247,7 +2308,7 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
 					if pt, dErr := e.decryptObjectAnySameKeyEpoch("ops", sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hid, hf.profile, raw); dErr == nil {
 						var prof domain.SyncPeerProfile
 						if json.Unmarshal(pt, &prof) == nil {
-							prof.Online = e.nowFn().Sub(prof.LastHeartbeat) <= 90*time.Second
+							prof.Online = e.nowFn().Sub(prof.LastHeartbeat) <= peerOnlineWindow
 							e.mu.Lock()
 							e.peers[hid] = prof
 							e.peerProfileETags[hid] = hf.profileStamp
@@ -2257,7 +2318,7 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (int, error) {
 				}
 			} else {
 				// Refresh online freshness without redundant network GET.
-				existingPeer.Online = e.nowFn().Sub(existingPeer.LastHeartbeat) <= 90*time.Second
+				existingPeer.Online = e.nowFn().Sub(existingPeer.LastHeartbeat) <= peerOnlineWindow
 				e.mu.Lock()
 				e.peers[hid] = existingPeer
 				e.mu.Unlock()
@@ -2792,21 +2853,36 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	if routesFn != nil {
 		connectRoutes = routesFn()
 	}
-	sig := fmt.Sprintf("%s|%d|%s|%s", hostName, activeRuns, strings.Join(mappedRepos, ","), strings.Join(connectRoutes, ","))
+	var connectEnabledPtr *bool
+	connSig := "nil"
+	e.mu.RLock()
+	connEnabledFn := e.connectEnabledProvider
+	e.mu.RUnlock()
+	if connEnabledFn != nil {
+		v := connEnabledFn()
+		connectEnabledPtr = &v
+		if v {
+			connSig = "1"
+		} else {
+			connSig = "0"
+		}
+	}
+	sig := fmt.Sprintf("%s|%d|%s|%s|%s", hostName, activeRuns, connSig, strings.Join(mappedRepos, ","), strings.Join(connectRoutes, ","))
 	now := e.nowFn().UTC()
 	if !force && sig == lastProfSig && !lastProfAt.IsZero() && now.Sub(lastProfAt) < profilePublishMinGap {
 		return nil
 	}
 	prof := domain.SyncPeerProfile{
-		HostID:        hostID,
-		HostName:      hostName,
-		Role:          domain.SyncRoleDesktopAdmin,
-		Online:        true,
-		ActiveRuns:    activeRuns,
-		LastHeartbeat: now,
-		MappedRepos:   mappedRepos,
-		ConnectRoutes: connectRoutes,
-		AppVersion:    buildinfo.Version,
+		HostID:         hostID,
+		HostName:       hostName,
+		Role:           domain.SyncRoleDesktopAdmin,
+		Online:         true,
+		ConnectEnabled: connectEnabledPtr,
+		ActiveRuns:     activeRuns,
+		LastHeartbeat:  now,
+		MappedRepos:    mappedRepos,
+		ConnectRoutes:  connectRoutes,
+		AppVersion:     buildinfo.Version,
 	}
 	raw, _ := json.Marshal(prof)
 	objKey := fmt.Sprintf("hosts/%s/profile.enc", hostID)

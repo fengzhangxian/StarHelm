@@ -4018,6 +4018,101 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .st-item { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .st-btn { border: none; background: transparent; color: var(--text-3); font-size: calc(11.2px * var(--font-scale, 1)); cursor: pointer; padding: 0 4px; height: 20px; border-radius: 3px; white-space: nowrap; }
 .st-btn:hover { background: var(--hover-rgba); color: var(--text-1); }
+.st-sync-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: calc(11.2px * var(--font-scale, 1));
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 7px;
+  height: 19px;
+  border-radius: 4px;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.st-sync-btn:hover {
+  background: var(--hover-rgba);
+  border-color: var(--line);
+  color: var(--text-1);
+}
+.st-sync-btn:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+.st-sync-btn.is-ok {
+  color: var(--text-2);
+}
+.st-sync-btn.is-ok:hover {
+  color: var(--text-1);
+  background: rgba(var(--ok-rgb), 0.10);
+  border-color: rgba(var(--ok-rgb), 0.24);
+}
+.st-sync-btn.is-syncing {
+  color: var(--warn);
+  background: rgba(var(--warn-rgb), 0.10);
+  border-color: rgba(var(--warn-rgb), 0.22);
+}
+.st-sync-btn.is-syncing:hover {
+  background: rgba(var(--warn-rgb), 0.16);
+  border-color: rgba(var(--warn-rgb), 0.34);
+}
+.st-sync-btn.is-warn {
+  color: var(--warn);
+  background: rgba(var(--warn-rgb), 0.11);
+  border-color: rgba(var(--warn-rgb), 0.25);
+}
+.st-sync-btn.is-warn:hover {
+  background: rgba(var(--warn-rgb), 0.18);
+  border-color: rgba(var(--warn-rgb), 0.38);
+}
+.st-sync-btn.is-err {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb), 0.12);
+  border-color: rgba(var(--danger-rgb), 0.28);
+}
+.st-sync-btn.is-err:hover {
+  background: rgba(var(--danger-rgb), 0.19);
+  border-color: rgba(var(--danger-rgb), 0.42);
+}
+.st-sync-btn.is-muted {
+  color: var(--text-3);
+}
+.st-sync-btn.is-muted:hover {
+  color: var(--text-1);
+}
+.st-sync-btn .s-dot {
+  width: 6px;
+  height: 6px;
+}
+.st-sync-btn.is-ok .s-dot.ok {
+  box-shadow: 0 0 0 2px rgba(var(--ok-rgb), 0.18);
+}
+.st-sync-btn.is-syncing .s-dot.warn {
+  box-shadow: 0 0 0 2px rgba(var(--warn-rgb), 0.22);
+}
+.st-sync-btn.is-err .s-dot.err {
+  box-shadow: 0 0 0 2px rgba(var(--danger-rgb), 0.22);
+}
+[data-mode="light"] .st-sync-btn.is-ok {
+  color: var(--text-2);
+}
+[data-mode="light"] .st-sync-btn.is-ok:hover {
+  color: var(--ok);
+  background: rgba(var(--ok-rgb), 0.10);
+  border-color: rgba(var(--ok-rgb), 0.28);
+}
+[data-mode="light"] .st-sync-btn.is-syncing,
+[data-mode="light"] .st-sync-btn.is-warn {
+  background: rgba(var(--warn-rgb), 0.10);
+  border-color: rgba(var(--warn-rgb), 0.28);
+}
+[data-mode="light"] .st-sync-btn.is-err {
+  background: rgba(var(--danger-rgb), 0.09);
+  border-color: rgba(var(--danger-rgb), 0.30);
+}
 
 /* Drag-Triggered Monochrome 4-Bay Workstation Sheet */
 body.is-pointer-dragging, body.is-pointer-dragging * { cursor: grabbing !important; -webkit-user-select: none !important; user-select: none !important; }

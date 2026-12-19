@@ -239,9 +239,21 @@ func (r *RelayMailbox) List(ctx context.Context, prefix string) ([]MailboxObject
 }
 
 func (r *RelayMailbox) Get(ctx context.Context, key string) ([]byte, string, error) {
-	resp, raw, err := r.doSigned(ctx, http.MethodGet, r.objectURL(key), nil, nil)
+	return r.GetIfModified(ctx, key, "")
+}
+
+// GetIfModified fetches an object only when its ETag differs from ifNoneMatch; returns ErrNotModified on HTTP 304.
+func (r *RelayMailbox) GetIfModified(ctx context.Context, key, ifNoneMatch string) ([]byte, string, error) {
+	var hdrs map[string]string
+	if tag := strings.Trim(strings.TrimSpace(ifNoneMatch), `"`); tag != "" {
+		hdrs = map[string]string{"If-None-Match": `"` + tag + `"`}
+	}
+	resp, raw, err := r.doSigned(ctx, http.MethodGet, r.objectURL(key), nil, hdrs)
 	if err != nil {
 		return nil, "", err
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, strings.Trim(resp.Header.Get("ETag"), `"`), ErrNotModified
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", r.mapError(resp.StatusCode, raw)
@@ -303,6 +315,12 @@ func (r *RelayMailbox) Delete(ctx context.Context, key string, expectedETag stri
 
 // WatchWake opens an authenticated WebSocket to /v1/sync/spaces/{spaceId}/ws and invokes onWake on incoming change notifications.
 func (r *RelayMailbox) WatchWake(ctx context.Context, onWake func(WakeEvent)) error {
+	return r.WatchWakeWithStatus(ctx, nil, onWake)
+}
+
+// WatchWakeWithStatus opens an authenticated WebSocket to /v1/sync/spaces/{spaceId}/ws,
+// invoking onConnected(true/false) on link state transitions and onWake on incoming notifications.
+func (r *RelayMailbox) WatchWakeWithStatus(ctx context.Context, onConnected func(bool), onWake func(WakeEvent)) error {
 	wsBase := r.baseURL
 	if strings.HasPrefix(wsBase, "https://") {
 		wsBase = "wss://" + strings.TrimPrefix(wsBase, "https://")
@@ -325,6 +343,10 @@ func (r *RelayMailbox) WatchWake(ctx context.Context, onWake func(WakeEvent)) er
 	conn, _, err := websocket.Dial(ctx, wsBase+wsPath, &websocket.DialOptions{HTTPHeader: hdr})
 	if err != nil {
 		return err
+	}
+	if onConnected != nil {
+		onConnected(true)
+		defer onConnected(false)
 	}
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 

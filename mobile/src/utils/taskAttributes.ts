@@ -1,4 +1,12 @@
-import type { MobileTaskDetail, TaskRemoteMeta, TaskStatusOption } from '../types';
+import type {
+  ConnectionSnapshot,
+  MobileSpacePeer,
+  MobileSyncSpaceInfo,
+  MobileTaskDetail,
+  PairedHostRecord,
+  TaskRemoteMeta,
+  TaskStatusOption,
+} from '../types';
 
 const SRC_STATUS_ZH: Record<string, string> = {
   undone: '未完成',
@@ -32,16 +40,96 @@ export function formatSourceStatus(raw?: string, task?: Pick<MobileTaskDetail, '
 }
 
 export function priorityLabel(priority?: number): string {
-  switch (Number(priority) || 0) {
-    case 5:
-      return '高';
-    case 3:
-      return '中';
-    case 1:
-      return '低';
-    default:
-      return '无';
+  const n = Number(priority);
+  if (!Number.isFinite(n) || n < 1) return '无';
+  if (n >= 4) return '高';
+  if (n >= 2) return '中';
+  return '低';
+}
+
+export type PriorityToneKey = 'err' | 'warn' | 'accent' | 'muted';
+
+export function priorityToneKey(priority?: number): PriorityToneKey {
+  const n = Number(priority);
+  if (!Number.isFinite(n) || n < 1) return 'muted';
+  if (n >= 4) return 'err';
+  if (n >= 2) return 'warn';
+  return 'accent';
+}
+
+export interface HostConnectStatus {
+  syncOnline: boolean;
+  connectEnabled: boolean | undefined;
+  connectReachable: boolean;
+  syncOnlyOnline: boolean;
+  shouldBlockSwitch: boolean;
+}
+
+export function resolveHostConnectStatus(params: {
+  host: Pick<PairedHostRecord, 'hostId' | 'online' | 'connectEnabled'>;
+  peer?: Pick<MobileSpacePeer, 'online' | 'connectEnabled'> | null;
+  isActive: boolean;
+  connState: ConnectionSnapshot['state'];
+}): HostConnectStatus {
+  const { host, peer, isActive, connState } = params;
+  const activeConnected = connState === 'connected';
+  const syncOnline = isActive
+    ? activeConnected
+    : typeof peer?.online === 'boolean'
+      ? peer.online
+      : Boolean(host.online);
+  const rawConnectEnabled =
+    typeof peer?.connectEnabled === 'boolean' ? peer.connectEnabled : host.connectEnabled;
+  const connectEnabled = isActive && activeConnected ? true : rawConnectEnabled;
+  const connectReachable = isActive ? activeConnected : syncOnline && connectEnabled !== false;
+  const syncOnlyOnline = !isActive && syncOnline && connectEnabled === false;
+  const shouldBlockSwitch = !isActive && connectEnabled === false && activeConnected;
+  return {
+    syncOnline,
+    connectEnabled,
+    connectReachable,
+    syncOnlyOnline,
+    shouldBlockSwitch,
+  };
+}
+
+export function enrichHostsConnectEnabled(
+  hosts: PairedHostRecord[],
+  syncSpace?: MobileSyncSpaceInfo | null,
+  activeHostId?: string,
+): PairedHostRecord[] {
+  if (!syncSpace || !Array.isArray(syncSpace.peers) || syncSpace.peers.length === 0) {
+    return hosts;
   }
+  const peerById = new Map<string, MobileSpacePeer>();
+  const peerByPub = new Map<string, MobileSpacePeer>();
+  for (const p of syncSpace.peers) {
+    if (!p?.hostId) continue;
+    peerById.set(p.hostId, p);
+    if (p.hostPubKey) peerByPub.set(p.hostPubKey.trim(), p);
+  }
+  return hosts.map(h => {
+    const matched =
+      peerById.get(h.hostId) ||
+      (h.hostPubKey ? peerByPub.get(h.hostPubKey.trim()) : undefined);
+    if (!matched) {
+      if (activeHostId && h.hostId === activeHostId && h.connectEnabled === false) {
+        const { connectEnabled: _drop, ...rest } = h;
+        return rest;
+      }
+      return h;
+    }
+    if (typeof matched.connectEnabled === 'boolean') {
+      return h.connectEnabled === matched.connectEnabled
+        ? h
+        : { ...h, connectEnabled: matched.connectEnabled };
+    }
+    if (h.connectEnabled !== undefined) {
+      const { connectEnabled: _drop, ...rest } = h;
+      return rest;
+    }
+    return h;
+  });
 }
 
 export function formatDuePresetDate(offsetDays: number, targetWeekday?: number): string {

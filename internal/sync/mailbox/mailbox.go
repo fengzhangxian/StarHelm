@@ -8,6 +8,7 @@ import (
 
 var (
 	ErrNotFound           = errors.New("mailbox: object not found")
+	ErrNotModified        = errors.New("mailbox: not modified (304)")
 	ErrPreconditionFailed = errors.New("mailbox: precondition failed (etag conflict)")
 	ErrQuotaExceeded      = errors.New("mailbox: space quota exceeded")
 	ErrSpaceFrozen        = errors.New("mailbox: space is frozen by administrator")

@@ -145,11 +145,15 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 	}
 	defer func() { _ = tx.Rollback() }()
 	// Avoid UNIQUE(repo_key, local_id) collision when concurrent sync/manual trigger generated a second ID for the same MR.
+	var prevRaw string
 	if rk != "" && localID != "" {
 		var existingID string
-		if qErr := tx.QueryRowContext(ctx, `SELECT id FROM code_review_items WHERE repo_key = ? AND local_id = ?`, rk, localID).Scan(&existingID); qErr == nil && existingID != "" && existingID != item.ID {
+		if qErr := tx.QueryRowContext(ctx, `SELECT id, payload_json FROM code_review_items WHERE repo_key = ? AND local_id = ?`, rk, localID).Scan(&existingID, &prevRaw); qErr == nil && existingID != "" && existingID != item.ID {
 			item.ID = existingID
 		}
+	}
+	if prevRaw == "" {
+		_ = tx.QueryRowContext(ctx, `SELECT payload_json FROM code_review_items WHERE id = ?`, item.ID).Scan(&prevRaw)
 	}
 	item.SyncKey = ComputeCodeReviewSyncKey(item)
 	mrUpd := ""
@@ -175,10 +179,32 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 	if err != nil {
 		return err
 	}
-	if err := s.recordCodeReviewOpTx(ctx, tx, item); err != nil {
-		return err
+	if !codeReviewSemanticallyEqual(prevRaw, item) {
+		if err := s.recordCodeReviewOpTx(ctx, tx, item); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
+}
+
+func codeReviewSemanticallyEqual(prevRaw string, next domain.CodeReviewItem) bool {
+	if strings.TrimSpace(prevRaw) == "" {
+		return false
+	}
+	var prev domain.CodeReviewItem
+	if err := json.Unmarshal([]byte(prevRaw), &prev); err != nil {
+		return false
+	}
+	normalize := func(x domain.CodeReviewItem) string {
+		x.CreatedAt = time.Time{}
+		x.UpdatedAt = time.Time{}
+		x.RepoPath = ""
+		x.InspectedLocalRepo = ""
+		x.SyncKey = ""
+		b, _ := json.Marshal(x)
+		return string(b)
+	}
+	return normalize(prev) == normalize(next)
 }
 
 // DeleteCodeReview removes a persisted CodeReviewItem by ID.

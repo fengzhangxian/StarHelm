@@ -234,7 +234,8 @@ func run(args []string) error {
 		OnHotOpsPush: func(hCtx context.Context, ops []domain.SyncOp) {
 			connMgr.PushHotOpsToPeers(hCtx, ops)
 		},
-		LocalRoutesProvider: connMgr.LocalRouteURLs,
+		LocalRoutesProvider:    connMgr.LocalRouteURLs,
+		ConnectEnabledProvider: connMgr.IsEnabled,
 		OnDualRunConflict: func(cCtx context.Context, res synceng.DualRunResolution) {
 			selfID := syncEng.SelfHostID()
 			for _, loser := range res.Losers {

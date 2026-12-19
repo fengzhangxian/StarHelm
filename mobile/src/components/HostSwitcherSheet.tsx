@@ -1,17 +1,24 @@
 import React, { useMemo } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
+import { resolveHostConnectStatus } from '../utils/taskAttributes';
 import type { ThemePalette } from '../theme';
-import type { ConnectionSnapshot, PairedHostRecord } from '../types';
+import type {
+  ConnectionSnapshot,
+  MobileSpacePeer,
+  MobileSyncSpaceInfo,
+  PairedHostRecord,
+} from '../types';
 
 interface HostSwitcherSheetProps {
   visible: boolean;
   theme: ThemePalette;
   hosts: PairedHostRecord[];
   activeHostId: string;
+  syncSpace?: MobileSyncSpaceInfo | null;
   conn: ConnectionSnapshot;
   onClose: () => void;
   onSelectHost: (hostId: string) => void;
@@ -30,12 +37,21 @@ export function HostSwitcherSheet({
   theme,
   hosts,
   activeHostId,
+  syncSpace,
   conn,
   onClose,
   onSelectHost,
   onAddHost,
   onReconnect,
 }: HostSwitcherSheetProps) {
+  const peerById = useMemo(() => {
+    const map = new Map<string, MobileSpacePeer>();
+    for (const p of syncSpace?.peers || []) {
+      if (p?.hostId) map.set(p.hostId, p);
+    }
+    return map;
+  }, [syncSpace]);
+
   const { spaceGroups, standaloneHosts } = useMemo(() => {
     const bySpace = new Map<string, PairedHostRecord[]>();
     const standalone: PairedHostRecord[] = [];
@@ -55,20 +71,23 @@ export function HostSwitcherSheet({
     };
   }, [hosts]);
 
-  const isHostOnline = (h: PairedHostRecord): boolean => {
-    const isCur = h.hostId === activeHostId;
-    return isCur ? conn.state === 'connected' : Boolean(h.online);
-  };
+  const getHostStatus = (h: PairedHostRecord) =>
+    resolveHostConnectStatus({
+      host: h,
+      peer: peerById.get(h.hostId) || null,
+      isActive: h.hostId === activeHostId,
+      connState: conn.state,
+    });
 
   const renderHostRow = (h: PairedHostRecord, inSpace: boolean) => {
     const isCur = h.hostId === activeHostId;
-    const online = isHostOnline(h);
+    const status = getHostStatus(h);
     const activeRuns = typeof h.activeRuns === 'number' ? h.activeRuns : 0;
     const runsBadge = activeRuns > 0 ? `${activeRuns} 运行中` : '空闲';
 
     let subText = `ID: ${h.hostId}`;
     if (isCur) {
-      if (online) {
+      if (status.connectReachable) {
         const routeText = `${ROUTE_LABEL[conn.routeKind || 'relay'] || '已连接'}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`;
         subText = inSpace ? `${routeText} · ${runsBadge}` : routeText;
       } else if (conn.state === 'connecting') {
@@ -77,8 +96,20 @@ export function HostSwitcherSheet({
         subText = '离线（仅展示缓存）';
       }
     } else if (inSpace) {
-      subText = online ? `在线 · ${runsBadge}` : '离线';
+      if (status.syncOnlyOnline) {
+        subText = '仅同步在线 · 未开直连';
+      } else if (status.connectReachable) {
+        subText = `在线 · ${runsBadge}`;
+      } else {
+        subText = status.connectEnabled === false ? '离线 · 未开直连' : '离线';
+      }
     }
+
+    const dotBg = status.connectReachable
+      ? theme.ok
+      : status.syncOnlyOnline || isCur
+        ? theme.warn
+        : theme.text3;
 
     return (
       <Pressable
@@ -87,32 +118,52 @@ export function HostSwitcherSheet({
           styles.row,
           {
             backgroundColor: isCur ? theme.accentSoft : theme.sub,
-            borderColor: isCur ? theme.accent : theme.border,
+            borderColor: isCur
+              ? theme.accent
+              : status.syncOnlyOnline
+                ? theme.warnBorder
+                : theme.border,
           },
         ]}
         onPress={() => {
+          if (status.shouldBlockSwitch) {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+            Alert.alert(
+              '该电脑未开启移动直连',
+              `「${h.hostName}」当前仅通过多端同步在线，尚未开启星舵移动直连（StarHelm Connect）。\n\n请先在该电脑的星舵设置中开启「移动端连接」，再切换直连控制。`,
+              [{ text: '知道了' }],
+            );
+            return;
+          }
           Haptics.selectionAsync().catch(() => {});
           onSelectHost(h.hostId);
           onClose();
         }}
       >
-        <View
-          style={[
-            styles.dot,
-            { backgroundColor: online ? theme.ok : isCur ? theme.warn : theme.text3 },
-          ]}
-        />
+        <View style={[styles.dot, { backgroundColor: dotBg }]} />
         <View style={styles.info}>
           <Text style={[styles.name, { color: theme.text1 }]} numberOfLines={1}>
             {h.hostName}
           </Text>
-          <Text style={[styles.sub, { color: theme.text3 }]} numberOfLines={1}>
+          <Text
+            style={[styles.sub, { color: status.syncOnlyOnline ? theme.warn : theme.text3 }]}
+            numberOfLines={1}
+          >
             {subText}
           </Text>
         </View>
         {isCur ? (
           <Text style={[styles.tag, { color: theme.accent }]}>当前</Text>
-        ) : inSpace && online && activeRuns > 0 ? (
+        ) : status.syncOnlyOnline ? (
+          <View
+            style={[
+              styles.syncOnlyBadge,
+              { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+            ]}
+          >
+            <Text style={[styles.syncOnlyBadgeText, { color: theme.warn }]}>仅同步</Text>
+          </View>
+        ) : inSpace && status.connectReachable && activeRuns > 0 ? (
           <Text style={[styles.loadTag, { color: theme.text2 }]}>{activeRuns} 任务</Text>
         ) : null}
       </Pressable>
@@ -137,18 +188,31 @@ export function HostSwitcherSheet({
           nestedScrollEnabled
         >
           {spaceGroups.map((group, idx) => {
-            const onlineCount = group.members.filter(isHostOnline).length;
-            const label =
+            const statuses = group.members.map(getHostStatus);
+            const syncOnlineCount = statuses.filter(s => s.syncOnline).length;
+            const connectOnlineCount = statuses.filter(s => s.connectReachable).length;
+            const prefix =
               spaceGroups.length > 1
-                ? `我的空间 (${group.spaceId.slice(0, 6)}) · ${onlineCount}/${group.members.length} 台在线`
-                : `我的空间 · ${onlineCount}/${group.members.length} 台在线`;
+                ? `我的空间 (${group.spaceId.slice(0, 6)})`
+                : '我的空间';
+            const label =
+              syncOnlineCount > connectOnlineCount
+                ? `${prefix} · ${connectOnlineCount}/${group.members.length} 可直连 · ${syncOnlineCount} 台在线`
+                : `${prefix} · ${syncOnlineCount}/${group.members.length} 台在线`;
             return (
               <View key={group.spaceId} style={[styles.group, idx > 0 && styles.groupSpaced]}>
                 <View style={styles.groupHeader}>
                   <View
                     style={[
                       styles.groupDot,
-                      { backgroundColor: onlineCount > 0 ? theme.ok : theme.text3 },
+                      {
+                        backgroundColor:
+                          connectOnlineCount > 0
+                            ? theme.ok
+                            : syncOnlineCount > 0
+                              ? theme.warn
+                              : theme.text3,
+                      },
                     ]}
                   />
                   <Text style={[styles.groupTitle, { color: theme.text2 }]} numberOfLines={1}>
@@ -239,5 +303,13 @@ const styles = StyleSheet.create({
   sub: { fontSize: 12, marginTop: 2 },
   tag: { fontSize: 12, fontWeight: '600' },
   loadTag: { fontSize: 11.5, fontWeight: '600' },
+  syncOnlyBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  syncOnlyBadgeText: { fontSize: 10.5, fontWeight: '700' },
   actions: { marginTop: 14, gap: 8 },
 });

@@ -46,11 +46,18 @@ import {
   type OpChunkEnvelope,
 } from '../src/transport/mailboxSync.ts';
 import { resolvePushTargetHost } from '../src/push/routing.ts';
+import {
+  enrichHostsConnectEnabled,
+  priorityLabel,
+  priorityToneKey,
+  resolveHostConnectStatus,
+} from '../src/utils/taskAttributes.ts';
 import type {
   MobileSpacePeer,
   MobileSyncSpaceInfo,
   OfflineMailboxConfig,
   PairedHostRecord,
+  SyncSpaceMemberInfo,
 } from '../src/types.ts';
 
 function createMemoryKV(): SimpleKVStorage & { dump: () => Map<string, string> } {
@@ -2043,5 +2050,183 @@ describe('RouteCandidate normalization, SpaceRouter explicit offline target chec
         'mob_dev_001',
       ),
     );
+  });
+});
+
+describe('priorityLabel & priorityToneKey (0..5 full range consistency)', () => {
+  it('maps every numeric priority 0..5 and edge values consistently across label and tone', () => {
+    const cases: Array<[number | undefined, string, string]> = [
+      [5, '高', 'err'],
+      [4, '高', 'err'],
+      [3, '中', 'warn'],
+      [2, '中', 'warn'],
+      [1, '低', 'accent'],
+      [0, '无', 'muted'],
+      [-1, '无', 'muted'],
+      [6, '高', 'err'],
+      [undefined, '无', 'muted'],
+      [Number.NaN, '无', 'muted'],
+    ];
+    for (const [input, expectedLabel, expectedTone] of cases) {
+      assert.equal(priorityLabel(input), expectedLabel, `priorityLabel(${String(input)})`);
+      assert.equal(priorityToneKey(input), expectedTone, `priorityToneKey(${String(input)})`);
+    }
+  });
+});
+
+describe('Sync-Online vs Connect-Reachable host classification (connectEnabled)', () => {
+  it('marks sync-online host with connectEnabled=false as syncOnlyOnline and blocks switching while another Connect host is active', () => {
+    const hostA: PairedHostRecord = {
+      hostId: 'pc-a',
+      hostName: 'DESKTOP-34RI8QB',
+      hostPubKey: 'pub-a',
+      deviceId: 'dev-1',
+      relayUrl: 'https://relay.example.com',
+      lastRoutes: [],
+      spaceId: 'sp-live',
+      online: true,
+      connectEnabled: true,
+    };
+    const hostB: PairedHostRecord = {
+      hostId: 'pc-b',
+      hostName: 'OFFICE-PC',
+      hostPubKey: 'pub-b',
+      deviceId: 'dev-1',
+      relayUrl: 'https://relay.example.com',
+      lastRoutes: [],
+      spaceId: 'sp-live',
+      online: true,
+      connectEnabled: false,
+    };
+    const peerB: SyncSpaceMemberInfo = {
+      hostId: 'pc-b',
+      hostName: 'OFFICE-PC',
+      hostPubKey: 'pub-b',
+      online: true,
+      connectEnabled: false,
+      activeRuns: 0,
+      routes: [],
+    };
+
+    // Active host A connected -> reachable & never blocked
+    const stA = resolveHostConnectStatus({
+      host: hostA,
+      peer: null,
+      isActive: true,
+      connState: 'connected',
+    });
+    assert.equal(stA.syncOnline, true);
+    assert.equal(stA.connectReachable, true);
+    assert.equal(stA.syncOnlyOnline, false);
+    assert.equal(stA.shouldBlockSwitch, false);
+
+    // Sync-only peer B while A is connected -> NOT green Connect-reachable, blocks switching
+    const stBWhileConnected = resolveHostConnectStatus({
+      host: hostB,
+      peer: peerB,
+      isActive: false,
+      connState: 'connected',
+    });
+    assert.equal(stBWhileConnected.syncOnline, true);
+    assert.equal(stBWhileConnected.connectEnabled, false);
+    assert.equal(stBWhileConnected.connectReachable, false);
+    assert.equal(stBWhileConnected.syncOnlyOnline, true);
+    assert.equal(stBWhileConnected.shouldBlockSwitch, true);
+
+    // Sync-only peer B when active host A is offline -> still syncOnlyOnline, does not block inspecting cache
+    const stBWhileOffline = resolveHostConnectStatus({
+      host: hostB,
+      peer: peerB,
+      isActive: false,
+      connState: 'offline',
+    });
+    assert.equal(stBWhileOffline.syncOnlyOnline, true);
+    assert.equal(stBWhileOffline.connectReachable, false);
+    assert.equal(stBWhileOffline.shouldBlockSwitch, false);
+  });
+
+  it('preserves backwards-compatible Connect-reachable behavior when connectEnabled is undefined (older desktops)', () => {
+    const legacyHost: PairedHostRecord = {
+      hostId: 'pc-legacy',
+      hostName: 'OLD-PC',
+      hostPubKey: 'pub-legacy',
+      deviceId: 'dev-1',
+      relayUrl: 'https://relay.example.com',
+      lastRoutes: [],
+      spaceId: 'sp-live',
+      online: true,
+    };
+    const legacyPeer: MobileSpacePeer = {
+      hostId: 'pc-legacy',
+      hostName: 'OLD-PC',
+      hostPubKey: 'pub-legacy',
+      online: true,
+      activeRuns: 1,
+      routes: [],
+    };
+
+    const st = resolveHostConnectStatus({
+      host: legacyHost,
+      peer: legacyPeer,
+      isActive: false,
+      connState: 'connected',
+    });
+    assert.equal(st.syncOnline, true);
+    assert.equal(st.connectEnabled, undefined);
+    assert.equal(st.connectReachable, true);
+    assert.equal(st.syncOnlyOnline, false);
+    assert.equal(st.shouldBlockSwitch, false);
+  });
+
+  it('enrichHostsConnectEnabled copies peer connectEnabled onto reconciled hosts and clears stale false values', () => {
+    const hosts: PairedHostRecord[] = [
+      {
+        hostId: 'pc-a',
+        hostName: 'PC-A',
+        hostPubKey: 'pub-a',
+        deviceId: 'dev-1',
+        relayUrl: '',
+        lastRoutes: [],
+        spaceId: 'sp-1',
+        online: true,
+        connectEnabled: false, // stale
+      },
+      {
+        hostId: 'pc-b',
+        hostName: 'PC-B',
+        hostPubKey: 'pub-b',
+        deviceId: 'dev-1',
+        relayUrl: '',
+        lastRoutes: [],
+        spaceId: 'sp-1',
+        online: true,
+      },
+      {
+        hostId: 'pc-legacy',
+        hostName: 'PC-Legacy',
+        hostPubKey: 'pub-l',
+        deviceId: 'dev-1',
+        relayUrl: '',
+        lastRoutes: [],
+        spaceId: 'sp-1',
+        online: true,
+        connectEnabled: false, // stale from earlier state
+      },
+    ];
+    const space: MobileSyncSpaceInfo = {
+      spaceId: 'sp-1',
+      groupEpoch: 2,
+      mailboxKind: 'relay',
+      peers: [
+        { hostId: 'pc-a', hostName: 'PC-A', hostPubKey: 'pub-a', online: true, connectEnabled: true, activeRuns: 0, routes: [] },
+        { hostId: 'pc-b', hostName: 'PC-B', hostPubKey: 'pub-b', online: true, connectEnabled: false, activeRuns: 0, routes: [] },
+        { hostId: 'pc-legacy', hostName: 'PC-Legacy', hostPubKey: 'pub-l', online: true, activeRuns: 0, routes: [] },
+      ],
+    };
+
+    const enriched = enrichHostsConnectEnabled(hosts, space, 'pc-a');
+    assert.equal(enriched.find(h => h.hostId === 'pc-a')?.connectEnabled, true);
+    assert.equal(enriched.find(h => h.hostId === 'pc-b')?.connectEnabled, false);
+    assert.equal(enriched.find(h => h.hostId === 'pc-legacy')?.connectEnabled, undefined);
   });
 });

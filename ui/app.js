@@ -3293,6 +3293,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     window.StarHelmSmart?.onSnapshotUpdated?.(snap);
+    window.StarHelmSync?.onSnapshotUpdated?.(snap);
     renderAll(prevTasks.length > 0);
     if (newlyAutoHandedOff.length > 0) {
       const hoBtn = $('#btnToggleHandedOff');
@@ -4074,6 +4075,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ? `写隔离：${isoMap[settings.isolationPolicy] || '硬禁写入'}`
         : `模式：${roleShortMap[getRoleProfile()] || '通用'}`;
     }
+    window.StarHelmSync?.renderStatusBar?.(ui.snap?.syncStatus);
     $('#sbDndStatus').style.display = inDnd ? 'inline-flex' : 'none';
     const retBtn = $('#sbRetentionBtn');
     if (retentionDue > 0) {

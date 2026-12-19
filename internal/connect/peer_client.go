@@ -47,8 +47,9 @@ type PeerClient struct {
 	httpClient *http.Client
 	nowFn      func() time.Time
 
-	mu       sync.Mutex
-	sessions map[string]*peerCachedSession // targetHostID -> active E2EE session
+	mu           sync.Mutex
+	sessions     map[string]*peerCachedSession // targetHostID -> active E2EE session
+	routeBackoff map[string]time.Time          // baseURL -> skip until after 503/404
 }
 
 // NewPeerClient constructs a pure-Go Connect client authenticated by the local desktop's Ed25519 keypair.
@@ -59,13 +60,14 @@ func NewPeerClient(selfPub ed25519.PublicKey, selfPriv ed25519.PrivateKey, httpC
 	pubCopy := append(ed25519.PublicKey(nil), selfPub...)
 	privCopy := append(ed25519.PrivateKey(nil), selfPriv...)
 	return &PeerClient{
-		selfHostID: connectproto.DeriveHostID(pubCopy),
-		selfPub:    pubCopy,
-		selfPubB64: connectproto.EncodeB64(pubCopy),
-		selfPriv:   privCopy,
-		httpClient: httpClient,
-		nowFn:      time.Now,
-		sessions:   make(map[string]*peerCachedSession),
+		selfHostID:   connectproto.DeriveHostID(pubCopy),
+		selfPub:      pubCopy,
+		selfPubB64:   connectproto.EncodeB64(pubCopy),
+		selfPriv:     privCopy,
+		httpClient:   httpClient,
+		nowFn:        time.Now,
+		sessions:     make(map[string]*peerCachedSession),
+		routeBackoff: make(map[string]time.Time),
 	}
 }
 
@@ -364,12 +366,25 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 
 	var lastErr error
 	for _, rt := range routes {
+		c.mu.Lock()
+		until := c.routeBackoff[rt]
+		c.mu.Unlock()
+		if !until.IsZero() && now.Before(until) {
+			lastErr = fmt.Errorf("peer route %s in backoff until %s", rt, until.Format(time.RFC3339))
+			continue
+		}
 		sess, hsErr := c.handshake(ctx, targetHostID, remoteHostPub, rt)
 		if hsErr == nil {
 			c.mu.Lock()
 			c.sessions[targetHostID] = sess
+			delete(c.routeBackoff, rt)
 			c.mu.Unlock()
 			return targetHostID, sess, nil
+		}
+		if strings.Contains(hsErr.Error(), "failed (503)") || strings.Contains(hsErr.Error(), "failed (404)") {
+			c.mu.Lock()
+			c.routeBackoff[rt] = now.Add(3 * time.Minute)
+			c.mu.Unlock()
 		}
 		lastErr = hsErr
 	}
@@ -645,7 +660,8 @@ func (m *Manager) PushHotOpsToPeers(ctx context.Context, ops []domain.SyncOp) {
 			continue
 		}
 		routes := append([]string(nil), prof.ConnectRoutes...)
-		if len(routes) == 0 && hasProf && prof.Online && relayURL != "" {
+		connectAllowed := !hasProf || prof.ConnectEnabled == nil || *prof.ConnectEnabled
+		if len(routes) == 0 && hasProf && prof.Online && connectAllowed && relayURL != "" {
 			routes = append(routes, relayURL+"/h/"+hid)
 		}
 		if len(routes) == 0 {

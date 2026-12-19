@@ -20,9 +20,11 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { GlassSurface } from '../components/LiquidGlass';
 import { stripMarkdownPreview } from '../components/MarkdownView';
 import { formatDueBadge, sortTasksByUpdatedDesc } from '../utils/agentSteps';
+import { priorityToneKey } from '../utils/taskAttributes';
 import { formatLocalYMD, parseDueMeta } from '../widget/widgetSync';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
@@ -446,6 +448,8 @@ export function TasksScreen({
   onQuickReopenTask,
 }: TasksScreenProps) {
   const { width: screenWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const listBottomPadding = Math.max(168, Math.max(insets.bottom, 14) + 154);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [timeScope, setTimeScope] = useState<TimeScope>('all');
   const [filter, setFilter] = useState<TaskFilter>('all');
@@ -842,25 +846,25 @@ export function TasksScreen({
     [hitTestStation, onDispatchTasks, exitSelectMode],
   );
 
-  const headerHostLabel = useMemo(() => {
-    const activeName = host?.hostName || '未配对电脑';
+  const headerHostName = host?.hostName || '未配对电脑';
+  const headerSpaceCount = useMemo(() => {
     const spaceId = (syncSpace?.spaceId || host?.spaceId || '').trim();
-    if (!spaceId) return activeName;
+    if (!spaceId) return null;
     const peers = syncSpace?.peers && syncSpace.peers.length > 0 ? syncSpace.peers : null;
     if (peers && peers.length > 1) {
       const onlineCount = peers.filter(p =>
         p.hostId === host?.hostId ? conn.state === 'connected' : Boolean(p.online),
       ).length;
-      return `${activeName} · 空间 ${onlineCount}/${peers.length}`;
+      return { onlineCount, totalCount: peers.length };
     }
     const members = (spaceHosts || []).filter(h => h.spaceId === spaceId);
     if (members.length > 1) {
       const onlineCount = members.filter(h =>
         h.hostId === host?.hostId ? conn.state === 'connected' : Boolean(h.online),
       ).length;
-      return `${activeName} · 空间 ${onlineCount}/${members.length}`;
+      return { onlineCount, totalCount: members.length };
     }
-    return activeName;
+    return null;
   }, [syncSpace, spaceHosts, host, conn.state]);
 
   const dotColor =
@@ -929,16 +933,44 @@ export function TasksScreen({
           >
             <View style={styles.hostPillInner}>
               <Animated.View style={[styles.dot, { backgroundColor: dotColor, opacity: dotPulse }]} />
-              <Text
-                style={[styles.hostName, { color: theme.text1 }]}
-                numberOfLines={1}
-                ellipsizeMode="tail"
-              >
-                {headerHostLabel}
-              </Text>
-              <Text style={[styles.routeBadge, { color: routeColor }]} numberOfLines={1}>
-                {routeLabel}
-              </Text>
+              <View style={styles.hostNameGroup}>
+                <Text
+                  style={[styles.hostName, { color: theme.text1 }]}
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                >
+                  {headerHostName}
+                </Text>
+                {headerSpaceCount ? (
+                  <View
+                    accessibilityLabel={`空间 ${headerSpaceCount.onlineCount}/${headerSpaceCount.totalCount} 台在线`}
+                    style={[
+                      styles.spaceCountPill,
+                      {
+                        backgroundColor:
+                          headerSpaceCount.onlineCount > 0 ? theme.accentSoft : theme.sub,
+                        borderColor:
+                          headerSpaceCount.onlineCount > 0 ? theme.accentBorder : theme.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.spaceCountText,
+                        { color: headerSpaceCount.onlineCount > 0 ? theme.accent : theme.text3 },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {`${headerSpaceCount.onlineCount}/${headerSpaceCount.totalCount}`}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              {routeLabel ? (
+                <Text style={[styles.routeBadge, { color: routeColor }]} numberOfLines={1}>
+                  {routeLabel}
+                </Text>
+              ) : null}
               <Ionicons name="chevron-down" size={13} color={theme.text3} style={styles.hostChevron} />
             </View>
           </GlassSurface>
@@ -1387,9 +1419,9 @@ export function TasksScreen({
                             styles.calDot,
                             {
                               backgroundColor:
-                                Number(dt.priority || 0) >= 5
+                                priorityToneKey(dt.priority) === 'err'
                                   ? '#E5534B'
-                                  : Number(dt.priority || 0) >= 3
+                                  : priorityToneKey(dt.priority) === 'warn'
                                     ? '#E3A018'
                                     : theme.accent,
                             },
@@ -1544,6 +1576,7 @@ export function TasksScreen({
           windowSize={7}
           contentContainerStyle={[
             styles.list,
+            { paddingBottom: listBottomPadding },
             isSplitSelect && styles.listWithLeftRail,
           ]}
           showsVerticalScrollIndicator={false}
@@ -2156,18 +2189,35 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     flexShrink: 0,
   },
-  hostName: {
+  hostNameGroup: {
     flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  hostName: {
+    flexShrink: 1,
     minWidth: 0,
     fontSize: 13.5,
     fontWeight: '700',
     letterSpacing: -0.2,
   },
+  spaceCountPill: {
+    flexShrink: 0,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  spaceCountText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
   routeBadge: {
     fontSize: 11,
     fontWeight: '500',
     flexShrink: 0,
-    minWidth: 26,
     textAlign: 'right',
   },
   hostChevron: { flexShrink: 0 },
@@ -2247,7 +2297,7 @@ const styles = StyleSheet.create({
   list: {
     paddingHorizontal: 16,
     paddingTop: 2,
-    paddingBottom: 108,
+    paddingBottom: 168,
     gap: 10,
   },
   listWithLeftRail: {
