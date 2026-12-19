@@ -1271,8 +1271,8 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         selectedYmd = sel
         weekCollapsed = StarHelmWidgetStore.isCalendarWeekCollapsed(this)
 
-        val cardBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#F51C2029")
-        val cardStroke = if (isLightTheme) Color.parseColor("#20161B26") else Color.parseColor("#24FFFFFF")
+        val cardBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#FF161B26")
+        val cardStroke = if (isLightTheme) Color.parseColor("#20161B26") else Color.parseColor("#28FFFFFF")
         val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
         val secondaryTxt = if (isLightTheme) Color.parseColor("#475569") else Color.parseColor("#CFD6E4")
         val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8891A3")

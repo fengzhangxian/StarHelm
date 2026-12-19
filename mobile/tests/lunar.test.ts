@@ -55,5 +55,23 @@ test('getCalendarDayMeta returns holidays, festivals, solar terms, lunar dates, 
   const xmas = getCalendarDayMeta(new Date(2026, 11, 25), '2026-12-25');
   assert.equal(xmas.label, '圣诞节');
   assert.equal(xmas.kind, 'festival');
-  assert.ok(xmas.lunarFull.length > 0);
+  assert.equal(xmas.lunarFull, '十一月十七');
+
+  // Regression guard for Android Hermes (no ICU u-ca-chinese): pure bitmask lunar must stay exact
+  const dongyue = getCalendarDayMeta(new Date(2026, 11, 9), '2026-12-09');
+  assert.equal(dongyue.label, '冬月');
+  assert.equal(dongyue.lunarFull, '十一月初一');
+
+  const dec19 = getCalendarDayMeta(new Date(2026, 11, 19), '2026-12-19');
+  assert.equal(dec19.label, '十一');
+  assert.equal(dec19.lunarFull, '十一月十一');
+
+  const jan1_2027 = getCalendarDayMeta(new Date(2027, 0, 1), '2027-01-01');
+  assert.equal(jan1_2027.label, '元旦');
+  assert.equal(jan1_2027.lunarFull, '十一月廿四');
+
+  const eve2027 = getCalendarDayMeta(new Date(2027, 1, 6), '2027-02-06');
+  assert.equal(eve2027.label, '除夕');
+  const spring2027 = getCalendarDayMeta(new Date(2027, 1, 7), '2027-02-07');
+  assert.equal(spring2027.label, '春节');
 });
