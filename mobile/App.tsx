@@ -4136,11 +4136,11 @@ export default function App() {
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
             }}
           />
-          {/* Allow launching contextual AI Chat from Task Detail / Code Review Detail too so @当前任务 / @当前评审 is 1-tap reachable */}
-          {(selectedTask || selectedCR) && !chatOpen && (
+          {/* Allow launching contextual AI Chat from Task Detail; hide in Code Review Detail so bottom cards & action bar stay unobstructed */}
+          {selectedTask && !selectedCR && !chatOpen && (
             <ChatFabButton
               theme={theme}
-              extraBottom={selectedCR ? 124 : 84}
+              extraBottom={84}
               onPress={() => setChatOpen(true)}
             />
           )}

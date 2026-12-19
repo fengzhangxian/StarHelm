@@ -24,6 +24,18 @@ import { usePreview } from '../context/PreviewContext';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { CodeReviewFinding, CodeReviewItem } from '../types';
 
+const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
+
+type ExtendedCodeReviewItem = CodeReviewItem & {
+  submittedAt?: string;
+  submittedOpinion?: string;
+  reviewRound?: number;
+  draftCommentIds?: string[];
+  publishedToYunxiao?: boolean;
+  lastAction?: string;
+  publishMessage?: string;
+};
+
 interface CodeReviewDetailScreenProps {
   theme: ThemePalette;
   item: CodeReviewItem;
@@ -58,6 +70,245 @@ interface FindingEditorState {
   suggestion: string;
 }
 
+interface PublishInfo {
+  isPublished: boolean;
+  kind: 'passed' | 'rejected' | 'commented' | 'manual' | 'draft' | 'error' | 'none';
+  bannerTitle: string;
+  bannerSubtitle: string;
+  badgeLabel: string;
+  publishedFindingCount: number;
+  inlineCount: number;
+  timeLabel: string;
+  consumesWritebackNote: boolean;
+}
+
+const HISTORY_ACTION_LABEL: Record<string, string> = {
+  PASS: '已通过',
+  NOT_PASS: '未通过',
+  COMMENT_ONLY: '已发意见',
+  DRAFT: '云效草稿',
+};
+
+const DETAIL_STATUS_META: Record<string, { label: string; tone: 'ok' | 'warn' | 'err' | 'accent' | 'neutral' }> = {
+  queued: { label: '排队中', tone: 'accent' },
+  reviewing: { label: '评审中', tone: 'accent' },
+  awaiting_confirm: { label: '待确认', tone: 'warn' },
+  draft_saved: { label: '云效草稿', tone: 'warn' },
+  passed: { label: '已通过', tone: 'ok' },
+  commented: { label: '已发意见', tone: 'ok' },
+  submitted: { label: '已发意见', tone: 'ok' },
+  rejected: { label: '未通过', tone: 'err' },
+  manual_taken: { label: '已人工审', tone: 'ok' },
+  skipped: { label: '已忽略', tone: 'neutral' },
+  closed: { label: '已关闭', tone: 'neutral' },
+  failed: { label: '评审失败', tone: 'err' },
+};
+
+function isFindingPublished(f: CodeReviewFinding): boolean {
+  return Boolean(f.published) && !f.isDraft;
+}
+
+function getFindingKey(f: CodeReviewFinding, idx: number): string {
+  return f.id || `idx_${idx}`;
+}
+
+function formatClockTime(iso?: string): string {
+  if (!iso) return '';
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return '';
+  const d = new Date(t);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const dy = String(d.getDate()).padStart(2, '0');
+  return `${mo}-${dy} ${hh}:${mm}`;
+}
+
+function cleanDescriptionPreview(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/[`*_~>|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatFileLocation(filePath: string, line?: number): {
+  fileName: string;
+  dirHint: string;
+  lineLabel: string;
+} {
+  const normalized = (filePath || '').trim().replace(/\\/g, '/').replace(/^\.?\//, '');
+  const parts = normalized.split('/').filter(Boolean);
+  const fileName = parts.length > 0 ? parts[parts.length - 1] : normalized;
+  let dirHint = '';
+  if (parts.length === 2) {
+    dirHint = parts[0];
+  } else if (parts.length === 3) {
+    dirHint = `${parts[0]}/${parts[1]}`;
+  } else if (parts.length > 3) {
+    dirHint = `${parts[0]}/…/${parts.slice(-3, -1).join('/')}`;
+  }
+  const lineLabel = line && line > 0 ? `L${line}` : '';
+  return { fileName, dirHint, lineLabel };
+}
+
+function inspectPublishInfo(rawItem: CodeReviewItem, localFindings: CodeReviewFinding[]): PublishInfo {
+  const it = rawItem as ExtendedCodeReviewItem;
+  const publishedFindingCount = localFindings.filter(isFindingPublished).length;
+  const draftFindingCount = localFindings.filter(f => Boolean(f.isDraft)).length;
+  const note = (it.writebackNote || it.publishMessage || '').trim();
+  const inlineMatch = note.match(/行内\s*(\d+)\s*条/);
+  const inlineCount = inlineMatch ? Number(inlineMatch[1]) : 0;
+  const op = (it.submittedOpinion || it.lastAction || '').toUpperCase();
+  const timeLabel = formatClockTime(it.submittedAt || it.updatedAt);
+
+  const noteIndicatesFailure = /失败/.test(note);
+  const noteIndicatesDraft = /保存草稿|云效草稿/.test(note) && !noteIndicatesFailure;
+  const noteIndicatesPublished =
+    /已发布评审意见|已提交云效/.test(note) && !noteIndicatesFailure && !noteIndicatesDraft;
+
+  const buildSub = (primary: string) => [primary, timeLabel].filter(Boolean).join(' · ');
+
+  if (it.status === 'passed' || op === 'PASS') {
+    const detail =
+      inlineCount > 0
+        ? `评审通过 (PASS) · 行内 ${inlineCount} 条`
+        : publishedFindingCount > 0
+          ? `评审通过 (PASS) · 已发 ${publishedFindingCount} 条`
+          : '评审通过 (PASS) 已回写';
+    return {
+      isPublished: true,
+      kind: 'passed',
+      bannerTitle: '已审批通过并发布到云效',
+      bannerSubtitle: buildSub(detail),
+      badgeLabel: '已通过',
+      publishedFindingCount,
+      inlineCount,
+      timeLabel,
+      consumesWritebackNote: noteIndicatesPublished || /PASS|自动通过/.test(note),
+    };
+  }
+
+  if (it.status === 'rejected' || op === 'NOT_PASS') {
+    const detail =
+      inlineCount > 0
+        ? `不通过 (NOT_PASS) · 行内 ${inlineCount} 条`
+        : publishedFindingCount > 0
+          ? `不通过 (NOT_PASS) · 已发 ${publishedFindingCount} 条`
+          : '已提交不通过 (NOT_PASS) 并阻塞合并';
+    return {
+      isPublished: true,
+      kind: 'rejected',
+      bannerTitle: '已提交不通过并发布到云效',
+      bannerSubtitle: buildSub(detail),
+      badgeLabel: '已发意见',
+      publishedFindingCount,
+      inlineCount,
+      timeLabel,
+      consumesWritebackNote: noteIndicatesPublished || /NOT_PASS/.test(note),
+    };
+  }
+
+  if (
+    it.status === 'commented' ||
+    it.status === 'submitted' ||
+    op === 'COMMENT_ONLY' ||
+    Boolean(it.publishedToYunxiao) ||
+    publishedFindingCount > 0 ||
+    (Boolean(it.submittedAt) && it.status !== 'draft_saved') ||
+    noteIndicatesPublished
+  ) {
+    const detail =
+      inlineCount > 0
+        ? `行内 ${inlineCount} 条`
+        : publishedFindingCount > 0
+          ? `已发 ${publishedFindingCount} 条意见`
+          : '评审总结已回写';
+    return {
+      isPublished: true,
+      kind: 'commented',
+      bannerTitle: '已发布评审意见到云效',
+      bannerSubtitle: buildSub(detail),
+      badgeLabel: '已发意见',
+      publishedFindingCount,
+      inlineCount,
+      timeLabel,
+      consumesWritebackNote: noteIndicatesPublished,
+    };
+  }
+
+  if (it.status === 'manual_taken') {
+    return {
+      isPublished: true,
+      kind: 'manual',
+      bannerTitle: '已在云效完成人工评审',
+      bannerSubtitle: note || buildSub('已检测到云效人工结论'),
+      badgeLabel: '已人工审',
+      publishedFindingCount,
+      inlineCount,
+      timeLabel,
+      consumesWritebackNote: true,
+    };
+  }
+
+  if (it.status === 'draft_saved' || op === 'DRAFT' || draftFindingCount > 0 || noteIndicatesDraft) {
+    const detail =
+      inlineCount > 0
+        ? `行内 ${inlineCount} 条草稿 · 确认后可一键发布`
+        : draftFindingCount > 0
+          ? `${draftFindingCount} 条草稿 · 确认后可一键发布`
+          : '仅自己可见 · 确认后可一键发布';
+    return {
+      isPublished: false,
+      kind: 'draft',
+      bannerTitle: '已存为云效草稿',
+      bannerSubtitle: buildSub(detail),
+      badgeLabel: '云效草稿',
+      publishedFindingCount,
+      inlineCount,
+      timeLabel,
+      consumesWritebackNote: noteIndicatesDraft,
+    };
+  }
+
+  if (noteIndicatesFailure && it.status !== 'failed') {
+    return {
+      isPublished: false,
+      kind: 'error',
+      bannerTitle: '回写云效失败',
+      bannerSubtitle: note,
+      badgeLabel: '',
+      publishedFindingCount,
+      inlineCount,
+      timeLabel,
+      consumesWritebackNote: true,
+    };
+  }
+
+  return {
+    isPublished: false,
+    kind: 'none',
+    bannerTitle: '',
+    bannerSubtitle: '',
+    badgeLabel: '',
+    publishedFindingCount,
+    inlineCount,
+    timeLabel,
+    consumesWritebackNote: false,
+  };
+}
+
 export function CodeReviewDetailScreen({
   theme,
   item,
@@ -76,11 +327,14 @@ export function CodeReviewDetailScreen({
   onDelete,
   onSubmit,
 }: CodeReviewDetailScreenProps) {
+  const extItem = item as ExtendedCodeReviewItem;
   const [tab, setTab] = useState<'review' | 'diff' | 'history'>('review');
   const [summary, setSummary] = useState(item.summary || '');
   const [summaryMode, setSummaryMode] = useState<'edit' | 'preview'>('edit');
+  const [summaryFocused, setSummaryFocused] = useState(false);
   const [commentFormat, setCommentFormat] = useState<'inline_and_summary' | 'global_only'>('inline_and_summary');
   const [findings, setFindings] = useState<CodeReviewFinding[]>(item.findings || []);
+  const [republishIds, setRepublishIds] = useState<Record<string, boolean>>({});
   const [descExpanded, setDescExpanded] = useState(false);
 
   // Rerun / More / Finding editor bottom sheets
@@ -108,6 +362,9 @@ export function CodeReviewDetailScreen({
       dirtyRef.current = false;
       setSummary(item.summary || '');
       setFindings(item.findings || []);
+      setRepublishIds({});
+      setDescExpanded(false);
+      setSummaryMode('edit');
       setSelectedFile(item.files?.[0]?.path || '');
       setFileDiffCache({});
       setFileDiffErr('');
@@ -128,9 +385,18 @@ export function CodeReviewDetailScreen({
 
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (findingEditor) { setFindingEditor(null); return true; }
-      if (rerunSheetOpen) { setRerunSheetOpen(false); return true; }
-      if (moreSheetOpen) { setMoreSheetOpen(false); return true; }
+      if (findingEditor) {
+        setFindingEditor(null);
+        return true;
+      }
+      if (rerunSheetOpen) {
+        setRerunSheetOpen(false);
+        return true;
+      }
+      if (moreSheetOpen) {
+        setMoreSheetOpen(false);
+        return true;
+      }
       onBack();
       return true;
     });
@@ -143,19 +409,56 @@ export function CodeReviewDetailScreen({
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
       void onSaveDraft(nextSummary, nextFindings)
-        .then(() => { dirtyRef.current = false; })
+        .then(() => {
+          dirtyRef.current = false;
+        })
         .catch(() => {});
     }, 800);
   };
 
-  const includedCnt = findings.filter(f => f.included !== false).length;
-  const blockerCnt = findings.filter(f => f.included !== false && f.severity === 'blocker').length;
+  const publishInfo = useMemo(() => inspectPublishInfo(item, findings), [item, findings]);
+
+  const {
+    publishedCnt,
+    unpublishedSelectedCnt,
+    republishSelectedCnt,
+    pendingPublishCnt,
+    unresolvedBlockerCnt,
+  } = useMemo(() => {
+    let pub = 0;
+    let unpubSel = 0;
+    let repubSel = 0;
+    let blockers = 0;
+    findings.forEach((f, idx) => {
+      const isPub = isFindingPublished(f);
+      if (isPub) {
+        pub++;
+        const rep = Boolean(republishIds[getFindingKey(f, idx)]);
+        if (rep) repubSel++;
+        if (f.severity === 'blocker') blockers++;
+      } else if (f.included !== false) {
+        unpubSel++;
+        if (f.severity === 'blocker') blockers++;
+      }
+    });
+    return {
+      publishedCnt: pub,
+      unpublishedSelectedCnt: unpubSel,
+      republishSelectedCnt: repubSel,
+      pendingPublishCnt: unpubSel + repubSel,
+      unresolvedBlockerCnt: blockers,
+    };
+  }, [findings, republishIds]);
+
   const isWorking = item.status === 'queued' || item.status === 'reviewing';
   const canEditOpinion = online && !isWorking && item.status !== 'closed';
   const canSubmit = canEditOpinion && item.status !== 'passed';
-  const hasIssues = includedCnt > 0;
   const files = item.files || [];
   const historyList = useMemo(() => [...(item.history || [])].reverse(), [item.history]);
+  const cleanedDescPreview = useMemo(
+    () => (item.description ? cleanDescriptionPreview(item.description) : ''),
+    [item.description],
+  );
 
   const orderedFindings = useMemo(
     () =>
@@ -170,7 +473,19 @@ export function CodeReviewDetailScreen({
   );
 
   const toggleFinding = (idx: number) => {
+    const target = findings[idx];
+    if (!target) return;
     Haptics.selectionAsync().catch(() => {});
+    if (isFindingPublished(target)) {
+      const key = getFindingKey(target, idx);
+      setRepublishIds(prev => {
+        const next = { ...prev };
+        if (next[key]) delete next[key];
+        else next[key] = true;
+        return next;
+      });
+      return;
+    }
     setFindings(prev => {
       const next = prev.map((f, i) => (i === idx ? { ...f, included: f.included === false } : f));
       scheduleDraftSave(summary, next);
@@ -208,13 +523,49 @@ export function CodeReviewDetailScreen({
     }
   };
 
+  const jumpToFindingFile = (filePath: string) => {
+    if (!filePath) return;
+    Haptics.selectionAsync().catch(() => {});
+    const norm = filePath.trim().replace(/\\/g, '/').replace(/^\.?\//, '');
+    const matched = files.find(f => {
+      const fp = f.path.replace(/\\/g, '/').replace(/^\.?\//, '');
+      return fp === norm || fp.endsWith(`/${norm}`) || norm.endsWith(`/${fp}`);
+    });
+    if (matched) {
+      setTab('diff');
+      void loadSingleFile(matched.path);
+      return;
+    }
+    openFilePreview(filePath);
+  };
+
+  const buildSubmitFindings = (): CodeReviewFinding[] =>
+    findings.map((f, idx) => {
+      if (!isFindingPublished(f)) {
+        return f;
+      }
+      const wantRepublish = Boolean(republishIds[getFindingKey(f, idx)]);
+      if (wantRepublish) {
+        return { ...f, included: true, published: false, isDraft: false };
+      }
+      return { ...f, included: false, published: true, isDraft: false };
+    });
+
   const confirmAndSubmit = (op: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS', asDraft = false) => {
     if ((!canSubmit && !(canEditOpinion && op === 'COMMENT_ONLY')) || submitting) return;
+    const submitFindings = buildSubmitFindings();
     if (asDraft) {
       void (async () => {
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
         dirtyRef.current = false;
-        const ok = await onSubmit(op, summary.trim(), findings, { commentFormat, asDraft: true });
-        if (ok) Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        const ok = await onSubmit(op, summary.trim(), submitFindings, { commentFormat, asDraft: true });
+        if (ok) {
+          setRepublishIds({});
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        }
       })();
       return;
     }
@@ -223,8 +574,8 @@ export function CodeReviewDetailScreen({
     let msg = '';
     if (op === 'PASS') {
       const warns: string[] = [];
-      if (blockerCnt > 0) warns.push(`仍有 ${blockerCnt} 条「需修改」意见`);
-      else if (includedCnt > 0) warns.push(`已勾选 ${includedCnt} 条意见`);
+      if (unresolvedBlockerCnt > 0) warns.push(`仍有 ${unresolvedBlockerCnt} 条「需修改」意见`);
+      else if (pendingPublishCnt > 0) warns.push(`已勾选 ${pendingPublishCnt} 条待发意见`);
       if (item.highRisk) warns.push('命中高风险护栏');
       title = '确认通过 (PASS)';
       msg = warns.length
@@ -232,10 +583,21 @@ export function CodeReviewDetailScreen({
         : '确认向云效提交评审通过（PASS）？';
     } else if (op === 'NOT_PASS') {
       title = '确认提交不通过';
-      msg = `将向云效提交「不通过 (NOT_PASS)」并阻塞合并${includedCnt > 0 ? `，附带 ${includedCnt} 条意见` : ''}。`;
+      msg = `将向云效提交「不通过 (NOT_PASS)」并阻塞合并${
+        pendingPublishCnt > 0 ? `，附带 ${pendingPublishCnt} 条新勾选意见` : ''
+      }。`;
+    } else if (publishInfo.isPublished && pendingPublishCnt === 0) {
+      title = '确认补充发布评审意见';
+      msg = '该 MR 此前已发布过意见，确认将当前总评意见补充发布到云效吗？（已发布的问题条目不会重复发送）';
+    } else if (publishInfo.isPublished && pendingPublishCnt > 0) {
+      title = republishSelectedCnt > 0 && unpublishedSelectedCnt === 0 ? '确认再次发布意见' : '确认补充发布评审意见';
+      const segs: string[] = [];
+      if (unpublishedSelectedCnt > 0) segs.push(`${unpublishedSelectedCnt} 条新意见`);
+      if (republishSelectedCnt > 0) segs.push(`${republishSelectedCnt} 条重新勾选的意见`);
+      msg = `将向云效发布 ${segs.join('、')}与评审总结（其余已发条目不会重复发送）。`;
     } else {
       title = '确认发布评审意见';
-      msg = `将向云效发布${includedCnt > 0 ? ` ${includedCnt} 条意见与` : ''}评审总结（不阻塞合并）。`;
+      msg = `将向云效发布${pendingPublishCnt > 0 ? ` ${pendingPublishCnt} 条意见与` : ''}评审总结（不阻塞合并）。`;
     }
 
     Alert.alert(title, msg, [
@@ -245,9 +607,16 @@ export function CodeReviewDetailScreen({
         style: op === 'NOT_PASS' ? 'destructive' : 'default',
         onPress: () => {
           void (async () => {
+            if (saveTimerRef.current) {
+              clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = null;
+            }
             dirtyRef.current = false;
-            const ok = await onSubmit(op, summary.trim(), findings, { commentFormat, asDraft: false });
-            if (ok) Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+            const ok = await onSubmit(op, summary.trim(), submitFindings, { commentFormat, asDraft: false });
+            if (ok) {
+              setRepublishIds({});
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+            }
           })();
         },
       },
@@ -262,20 +631,45 @@ export function CodeReviewDetailScreen({
       return;
     }
     const lineNum = Math.max(0, Number(findingEditor.line) || 0);
+    const prevFinding = findingEditor.index >= 0 ? findings[findingEditor.index] : undefined;
+    const cleanPath = findingEditor.filePath.trim();
+    const cleanDetail = findingEditor.detail.trim() || title;
+    const cleanSuggestion = findingEditor.suggestion.trim();
+
+    const contentChanged =
+      !prevFinding ||
+      prevFinding.severity !== findingEditor.severity ||
+      (prevFinding.filePath || '').trim() !== cleanPath ||
+      (prevFinding.line || 0) !== lineNum ||
+      (prevFinding.title || '').trim() !== title ||
+      (prevFinding.detail || '').trim() !== cleanDetail ||
+      (prevFinding.suggestion || '').trim() !== cleanSuggestion;
+
     const nextItem: CodeReviewFinding = {
-      id:
-        findingEditor.index >= 0 && findings[findingEditor.index]?.id
-          ? findings[findingEditor.index].id
-          : `crf_m_${Date.now().toString(36)}`,
+      ...(prevFinding || {}),
+      id: prevFinding?.id ? prevFinding.id : `crf_m_${Date.now().toString(36)}`,
       severity: findingEditor.severity,
-      filePath: findingEditor.filePath.trim(),
+      filePath: cleanPath,
       line: lineNum,
       title,
-      detail: findingEditor.detail.trim() || title,
-      suggestion: findingEditor.suggestion.trim(),
-      included: findingEditor.index >= 0 ? findings[findingEditor.index].included : true,
-      inlineValid: Boolean(findingEditor.filePath.trim() && lineNum > 0),
+      detail: cleanDetail,
+      suggestion: cleanSuggestion,
+      included: prevFinding ? (contentChanged && isFindingPublished(prevFinding) ? true : prevFinding.included) : true,
+      inlineValid: Boolean(cleanPath && lineNum > 0),
+      published: prevFinding && !contentChanged ? prevFinding.published : false,
+      isDraft: prevFinding && !contentChanged ? prevFinding.isDraft : false,
     };
+
+    if (prevFinding && contentChanged) {
+      const oldKey = getFindingKey(prevFinding, findingEditor.index);
+      setRepublishIds(prev => {
+        if (!prev[oldKey]) return prev;
+        const copy = { ...prev };
+        delete copy[oldKey];
+        return copy;
+      });
+    }
+
     setFindings(prev => {
       const next =
         findingEditor.index >= 0
@@ -290,6 +684,16 @@ export function CodeReviewDetailScreen({
   const deleteEditingFinding = () => {
     if (!findingEditor || findingEditor.index < 0) return;
     const idx = findingEditor.index;
+    const removed = findings[idx];
+    if (removed) {
+      const key = getFindingKey(removed, idx);
+      setRepublishIds(prev => {
+        if (!prev[key]) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+    }
     setFindings(prev => {
       const next = prev.filter((_, i) => i !== idx);
       scheduleDraftSave(summary, next);
@@ -297,6 +701,89 @@ export function CodeReviewDetailScreen({
     });
     setFindingEditor(null);
   };
+
+  // Status badge styling for MR overview header
+  const statusMeta = DETAIL_STATUS_META[item.status] || { label: item.status, tone: 'neutral' as const };
+  const toneColors = (tone: 'ok' | 'warn' | 'err' | 'accent' | 'neutral') => {
+    if (tone === 'ok') return { bg: theme.okSoft, border: theme.okBorder, fg: theme.ok };
+    if (tone === 'warn') return { bg: theme.warnSoft, border: theme.warnBorder, fg: theme.warn };
+    if (tone === 'err') return { bg: theme.errSoft, border: theme.errBorder, fg: theme.err };
+    if (tone === 'accent') return { bg: theme.accentSoft, border: theme.accentBorder, fg: theme.accent };
+    return { bg: theme.sub, border: theme.border, fg: theme.text2 };
+  };
+  const statusStyle = toneColors(statusMeta.tone);
+  const showPublishedOverviewBadge =
+    publishInfo.isPublished &&
+    item.status !== 'commented' &&
+    item.status !== 'submitted' &&
+    item.status !== 'passed' &&
+    item.status !== 'manual_taken';
+
+  const checkIconContrast = theme.mode === 'dark' ? '#062016' : '#FFFFFF';
+  const showResidualWritebackNote = Boolean(
+    item.writebackNote && item.writebackNote.trim() && !publishInfo.consumesWritebackNote,
+  );
+
+  // Findings section header count label
+  const findingsCountHint = useMemo(() => {
+    if (findings.length === 0) return '';
+    if (publishedCnt > 0 && unpublishedSelectedCnt === 0 && republishSelectedCnt === 0) {
+      return `共 ${findings.length} 条 · 已发布 ${publishedCnt} 条`;
+    }
+    const segs: string[] = [];
+    if (unpublishedSelectedCnt > 0) segs.push(`待发 ${unpublishedSelectedCnt} 条`);
+    if (republishSelectedCnt > 0) segs.push(`重发 ${republishSelectedCnt} 条`);
+    if (publishedCnt > 0) segs.push(`已发 ${publishedCnt} 条`);
+    if (segs.length === 0) return `已选 0/${findings.length} 条`;
+    return segs.join(' · ');
+  }, [findings.length, publishedCnt, unpublishedSelectedCnt, republishSelectedCnt]);
+
+  // Footer publish button state (prevents misleading "发布意见 (1)" when already published)
+  const publishBtnState = useMemo(() => {
+    if (submitting) {
+      return {
+        label: '提交中…',
+        variant: 'glass' as const,
+        icon: 'send-outline' as keyof typeof Ionicons.glyphMap,
+        flex: 1.15,
+      };
+    }
+    if (publishInfo.isPublished && pendingPublishCnt === 0) {
+      return {
+        label: '更新意见',
+        variant: 'glass' as const,
+        icon: 'create-outline' as keyof typeof Ionicons.glyphMap,
+        flex: 1.05,
+      };
+    }
+    if (publishInfo.isPublished && pendingPublishCnt > 0) {
+      const onlyRepublish = republishSelectedCnt > 0 && unpublishedSelectedCnt === 0;
+      return {
+        label: onlyRepublish ? `重发 (${republishSelectedCnt})` : `补充发布 (${pendingPublishCnt})`,
+        variant: 'primary' as const,
+        icon: 'send-outline' as keyof typeof Ionicons.glyphMap,
+        flex: 1.25,
+      };
+    }
+    if (pendingPublishCnt > 0) {
+      return {
+        label: `发布意见 (${pendingPublishCnt})`,
+        variant: 'primary' as const,
+        icon: 'send-outline' as keyof typeof Ionicons.glyphMap,
+        flex: 1.25,
+      };
+    }
+    return {
+      label: '发布意见',
+      variant: 'glass' as const,
+      icon: 'send-outline' as keyof typeof Ionicons.glyphMap,
+      flex: 1.05,
+    };
+  }, [submitting, publishInfo.isPublished, pendingPublishCnt, republishSelectedCnt, unpublishedSelectedCnt]);
+
+  const emphasizePassBtn = publishInfo.isPublished ? pendingPublishCnt === 0 : pendingPublishCnt === 0;
+  const showDraftAction = publishInfo.isPublished ? unpublishedSelectedCnt > 0 : pendingPublishCnt > 0;
+  const activeDiffFile = selectedFile || files[0]?.path || '';
 
   return (
     <KeyboardAvoidingView
@@ -361,7 +848,14 @@ export function CodeReviewDetailScreen({
         <GlassSurface theme={theme} radius={RADIUS.pill}>
           <View style={styles.segRow}>
             <Pressable
-              style={[styles.segBtn, tab === 'review' && { backgroundColor: theme.accentSoft }]}
+              style={[
+                styles.segBtn,
+                tab === 'review' && {
+                  backgroundColor: theme.accentSoft,
+                  borderColor: theme.accentBorder,
+                  borderWidth: StyleSheet.hairlineWidth,
+                },
+              ]}
               onPress={() => setTab('review')}
             >
               <Text style={{ color: tab === 'review' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12.5 }}>
@@ -369,7 +863,14 @@ export function CodeReviewDetailScreen({
               </Text>
             </Pressable>
             <Pressable
-              style={[styles.segBtn, tab === 'diff' && { backgroundColor: theme.accentSoft }]}
+              style={[
+                styles.segBtn,
+                tab === 'diff' && {
+                  backgroundColor: theme.accentSoft,
+                  borderColor: theme.accentBorder,
+                  borderWidth: StyleSheet.hairlineWidth,
+                },
+              ]}
               onPress={openDiff}
             >
               <Text style={{ color: tab === 'diff' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12.5 }}>
@@ -377,7 +878,14 @@ export function CodeReviewDetailScreen({
               </Text>
             </Pressable>
             <Pressable
-              style={[styles.segBtn, tab === 'history' && { backgroundColor: theme.accentSoft }]}
+              style={[
+                styles.segBtn,
+                tab === 'history' && {
+                  backgroundColor: theme.accentSoft,
+                  borderColor: theme.accentBorder,
+                  borderWidth: StyleSheet.hairlineWidth,
+                },
+              ]}
               onPress={() => setTab('history')}
             >
               <Text style={{ color: tab === 'history' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12.5 }}>
@@ -389,45 +897,207 @@ export function CodeReviewDetailScreen({
       </View>
 
       <ScrollView
-        contentContainerStyle={styles.body}
+        contentContainerStyle={[styles.body, { paddingBottom: canEditOpinion ? 36 : 48 }]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
-          <Text style={[styles.title, { color: theme.text1, flex: 1 }]}>{item.title || item.displayTitle}</Text>
-          {item.url ? (
-            <Pressable
-              onPress={() => {
-                Haptics.selectionAsync().catch(() => {});
-                void Linking.openURL(item.url!).catch(() => {});
-              }}
-              hitSlop={8}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 3,
-                paddingHorizontal: 9,
-                paddingVertical: 5,
-                borderRadius: RADIUS.pill,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: theme.accentBorder,
-                backgroundColor: theme.accentSoft,
-              }}
-            >
-              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>云效打开</Text>
-              <Ionicons name="open-outline" size={12} color={theme.accent} />
-            </Pressable>
-          ) : null}
-        </View>
+        {/* Clean Unified MR Overview Card */}
+        <GlassSurface theme={theme} radius={RADIUS.lg}>
+          <View style={styles.overviewInner}>
+            {/* Row 1: Status badges + compact Yunxiao link */}
+            <View style={styles.overviewTopRow}>
+              <View style={styles.overviewBadgeGroup}>
+                <View
+                  style={[
+                    styles.statusPill,
+                    { backgroundColor: statusStyle.bg, borderColor: statusStyle.border },
+                  ]}
+                >
+                  {item.status === 'reviewing' ? (
+                    <ActivityIndicator size={10} color={statusStyle.fg} />
+                  ) : statusMeta.tone === 'ok' ? (
+                    <Ionicons name="checkmark-circle" size={12} color={statusStyle.fg} />
+                  ) : item.status === 'draft_saved' ? (
+                    <Ionicons name="document-text-outline" size={11.5} color={statusStyle.fg} />
+                  ) : null}
+                  <Text style={{ color: statusStyle.fg, fontSize: 11.5, fontWeight: '700' }}>
+                    {statusMeta.label}
+                  </Text>
+                </View>
 
-        {/* Sub-meta row */}
-        <Text style={{ color: theme.text3, fontSize: 12 }}>
-          {item.authorName ? `${item.authorName} · ` : ''}
-          {item.sourceBranch || '?'} → {item.targetBranch || '?'} ·{' '}
-          <Text style={{ color: theme.ok, fontWeight: '600' }}>+{item.addedLines || 0}</Text>
-          {' / '}
-          <Text style={{ color: theme.err, fontWeight: '600' }}>-{item.deletedLines || 0}</Text>
-        </Text>
+                {showPublishedOverviewBadge && (
+                  <View
+                    style={[
+                      styles.statusPill,
+                      { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+                    ]}
+                  >
+                    <Ionicons name="checkmark-circle" size={12} color={theme.ok} />
+                    <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>已发意见</Text>
+                  </View>
+                )}
+
+                {(extItem.reviewRound || 0) > 1 && (
+                  <View style={[styles.statusPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                    <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>
+                      第 {extItem.reviewRound} 轮
+                    </Text>
+                  </View>
+                )}
+              </View>
+
+              {item.url ? (
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    void Linking.openURL(item.url!).catch(() => {});
+                  }}
+                  hitSlop={8}
+                  style={[
+                    styles.yunxiaoLinkPill,
+                    { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft },
+                  ]}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>云效</Text>
+                  <Ionicons name="open-outline" size={11.5} color={theme.accent} />
+                </Pressable>
+              ) : null}
+            </View>
+
+            {/* Row 2: Full-width MR title (never squeezed by right-side buttons) */}
+            <Text style={[styles.title, { color: theme.text1 }]}>
+              {item.title || item.displayTitle}
+            </Text>
+
+            {/* Row 3: Author + Files + Monospace Diff Stats */}
+            <View style={styles.overviewMetaRow}>
+              <View style={styles.metaAuthorGroup}>
+                {item.authorName ? (
+                  <>
+                    <Ionicons name="person-outline" size={12.5} color={theme.text3} />
+                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
+                      {item.authorName}
+                    </Text>
+                    <Text style={{ color: theme.text3, fontSize: 12 }}>·</Text>
+                  </>
+                ) : null}
+                <Text style={{ color: theme.text3, fontSize: 12 }}>
+                  {item.changedFiles || 0} 个文件
+                </Text>
+              </View>
+
+              <View style={[styles.diffStatPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <Text style={[styles.monoDiffStat, { color: theme.ok }]}>+{item.addedLines || 0}</Text>
+                <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
+                <Text style={[styles.monoDiffStat, { color: theme.err }]}>-{item.deletedLines || 0}</Text>
+              </View>
+            </View>
+
+            {/* Row 4: Clean Branch Flow Pill */}
+            {(item.sourceBranch || item.targetBranch) && (
+              <View style={[styles.branchFlowPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <Ionicons name="git-branch-outline" size={12} color={theme.text3} />
+                <Text
+                  style={[styles.branchFlowText, { color: theme.text2 }]}
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                >
+                  {item.sourceBranch || '?'}
+                </Text>
+                <Ionicons name="arrow-forward" size={11} color={theme.text3} />
+                <Text
+                  style={[styles.branchFlowText, { color: theme.text1, fontWeight: '600' }]}
+                  numberOfLines={1}
+                >
+                  {item.targetBranch || '?'}
+                </Text>
+              </View>
+            )}
+
+            {/* Compact Amber Risk / Large-Diff Strip (integrated cleanly, not a heavy separate box) */}
+            {item.highRisk && (item.riskFlags || []).length > 0 && (
+              <View
+                style={[
+                  styles.riskStrip,
+                  { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+                ]}
+              >
+                <Ionicons name="warning-outline" size={13.5} color={theme.warn} />
+                <Text style={[styles.riskStripText, { color: theme.warn }]} numberOfLines={2}>
+                  {(item.riskFlags || []).join(' · ')}
+                </Text>
+              </View>
+            )}
+          </View>
+        </GlassSurface>
+
+        {/* Prominent Emerald Published Status Banner (Above-the-fold Anchor) */}
+        {publishInfo.isPublished && (
+          <View
+            style={[
+              styles.publishBanner,
+              { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+            ]}
+          >
+            <View style={[styles.publishIconCircle, { backgroundColor: theme.ok }]}>
+              <Ionicons name="checkmark" size={15} color={checkIconContrast} />
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.publishBannerTitle, { color: theme.ok }]}>
+                {publishInfo.bannerTitle}
+              </Text>
+              {publishInfo.bannerSubtitle ? (
+                <Text style={[styles.publishBannerSub, { color: theme.text2 }]}>
+                  {publishInfo.bannerSubtitle}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+        )}
+
+        {/* Draft Saved Amber Banner */}
+        {publishInfo.kind === 'draft' && (
+          <View
+            style={[
+              styles.publishBanner,
+              { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+            ]}
+          >
+            <View style={[styles.publishIconCircle, { backgroundColor: theme.warn }]}>
+              <Ionicons name="document-text-outline" size={14} color={checkIconContrast} />
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.publishBannerTitle, { color: theme.warn }]}>
+                {publishInfo.bannerTitle}
+              </Text>
+              {publishInfo.bannerSubtitle ? (
+                <Text style={[styles.publishBannerSub, { color: theme.text2 }]}>
+                  {publishInfo.bannerSubtitle}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+        )}
+
+        {/* Writeback Failure Banner */}
+        {publishInfo.kind === 'error' && (
+          <View
+            style={[
+              styles.publishBanner,
+              { backgroundColor: theme.errSoft, borderColor: theme.errBorder },
+            ]}
+          >
+            <Ionicons name="alert-circle" size={19} color={theme.err} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.publishBannerTitle, { color: theme.err }]}>
+                {publishInfo.bannerTitle}
+              </Text>
+              <Text style={[styles.publishBannerSub, { color: theme.text2 }]}>
+                {publishInfo.bannerSubtitle}
+              </Text>
+            </View>
+          </View>
+        )}
 
         {/* Live Reviewing Progress Banner */}
         {isWorking && (
@@ -458,7 +1128,7 @@ export function CodeReviewDetailScreen({
 
         {/* Failed Banner */}
         {item.status === 'failed' && item.errorMsg ? (
-          <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: theme.err }}>
+          <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: theme.errBorder }}>
             <View style={styles.liveRow}>
               <Ionicons name="alert-circle" size={18} color={theme.err} />
               <Text style={{ color: theme.err, fontSize: 12.5, flex: 1, lineHeight: 18 }}>
@@ -476,19 +1146,6 @@ export function CodeReviewDetailScreen({
           </GlassSurface>
         ) : null}
 
-        {item.highRisk && (item.riskFlags || []).length > 0 && (
-          <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: theme.warnBorder }}>
-            <View style={styles.riskInner}>
-              {(item.riskFlags || []).map(rf => (
-                <View key={rf} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Ionicons name="warning" size={14} color={theme.warn} />
-                  <Text style={{ color: theme.warn, fontSize: 12.5, fontWeight: '500' }}>{rf}</Text>
-                </View>
-              ))}
-            </View>
-          </GlassSurface>
-        )}
-
         {tab === 'diff' ? (
           files.length > 0 ? (
             <View style={{ gap: 10 }}>
@@ -498,9 +1155,14 @@ export function CodeReviewDetailScreen({
                 contentContainerStyle={{ gap: 7, paddingVertical: 2 }}
               >
                 {files.map(f => {
-                  const active = (selectedFile || files[0].path) === f.path;
+                  const active = activeDiffFile === f.path;
                   const base = f.path.split('/').pop() || f.path;
-                  const fCnt = findings.filter(x => x.included !== false && x.filePath && (x.filePath === f.path || f.path.endsWith('/' + x.filePath))).length;
+                  const fMatches = findings.filter(
+                    x =>
+                      x.filePath &&
+                      (x.filePath === f.path || f.path.endsWith('/' + x.filePath) || x.filePath.endsWith('/' + f.path)),
+                  );
+                  const hasBlocker = fMatches.some(x => x.severity === 'blocker');
                   return (
                     <Pressable
                       key={f.path}
@@ -513,14 +1175,38 @@ export function CodeReviewDetailScreen({
                         },
                       ]}
                     >
-                      <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 12, fontWeight: active ? '700' : '500' }}>
+                      <Text
+                        style={{
+                          color: active ? theme.accent : theme.text1,
+                          fontSize: 12,
+                          fontWeight: active ? '700' : '500',
+                          fontFamily: MONO_FONT,
+                        }}
+                      >
                         {base}
                       </Text>
-                      <Text style={{ color: theme.ok, fontSize: 10.5, fontWeight: '600' }}>+{f.added || 0}</Text>
-                      <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '600' }}>-{f.deletedLines || 0}</Text>
-                      {fCnt > 0 && (
-                        <View style={[styles.fileBadge, { backgroundColor: theme.warnSoft }]}>
-                          <Text style={{ color: theme.warn, fontSize: 10, fontWeight: '700' }}>{fCnt}</Text>
+                      <Text style={{ color: theme.ok, fontSize: 10.5, fontWeight: '600', fontFamily: MONO_FONT }}>
+                        +{f.added || 0}
+                      </Text>
+                      <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '600', fontFamily: MONO_FONT }}>
+                        -{f.deletedLines || 0}
+                      </Text>
+                      {fMatches.length > 0 && (
+                        <View
+                          style={[
+                            styles.fileBadge,
+                            { backgroundColor: hasBlocker ? theme.errSoft : theme.warnSoft },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: hasBlocker ? theme.err : theme.warn,
+                              fontSize: 10,
+                              fontWeight: '700',
+                            }}
+                          >
+                            {fMatches.length}
+                          </Text>
                         </View>
                       )}
                     </Pressable>
@@ -528,23 +1214,47 @@ export function CodeReviewDetailScreen({
                 })}
               </ScrollView>
 
+              {activeDiffFile ? (
+                <View style={[styles.diffPathBar, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                  <Ionicons name="document-text-outline" size={13} color={theme.text3} />
+                  <Text
+                    style={[styles.diffPathText, { color: theme.text2 }]}
+                    numberOfLines={1}
+                    ellipsizeMode="head"
+                  >
+                    {activeDiffFile}
+                  </Text>
+                  <Pressable
+                    onPress={() => openFilePreview(activeDiffFile)}
+                    hitSlop={8}
+                    style={[styles.miniPillBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+                  >
+                    <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>全文</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
               {fileDiffLoading ? (
                 <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-                  <View style={styles.diffCard}>
+                  <View style={styles.stateCard}>
+                    <ActivityIndicator size="small" color={theme.accent} />
                     <Text style={{ color: theme.text3, fontSize: 13 }}>正在加载该文件 Diff…</Text>
                   </View>
                 </GlassSurface>
               ) : fileDiffErr ? (
                 <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-                  <View style={[styles.diffCard, { gap: 10 }]}>
-                    <Text style={{ color: theme.err, fontSize: 13 }}>加载失败：{fileDiffErr}</Text>
+                  <View style={styles.stateCard}>
+                    <Ionicons name="alert-circle-outline" size={20} color={theme.err} />
+                    <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }}>
+                      加载失败：{fileDiffErr}
+                    </Text>
                     <GlassButton
                       theme={theme}
                       variant="glass"
                       size="sm"
                       label="重新加载"
                       onPress={() => {
-                        const fp = selectedFile || files[0].path;
+                        const fp = activeDiffFile;
                         setFileDiffCache(prev => {
                           const next = { ...prev };
                           delete next[fp];
@@ -555,11 +1265,12 @@ export function CodeReviewDetailScreen({
                     />
                   </View>
                 </GlassSurface>
-              ) : fileDiffCache[selectedFile || files[0].path] ? (
-                <DiffCodeView theme={theme} diff={fileDiffCache[selectedFile || files[0].path]} maxLines={320} />
+              ) : fileDiffCache[activeDiffFile] ? (
+                <DiffCodeView theme={theme} diff={fileDiffCache[activeDiffFile]} maxLines={320} />
               ) : (
                 <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-                  <View style={styles.diffCard}>
+                  <View style={styles.stateCard}>
+                    <Ionicons name="code-slash-outline" size={20} color={theme.text3} />
                     <Text style={{ color: theme.text3, fontSize: 13 }}>该文件无文本 Diff 内容</Text>
                   </View>
                 </GlassSurface>
@@ -567,14 +1278,18 @@ export function CodeReviewDetailScreen({
             </View>
           ) : loadingDiff ? (
             <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-              <View style={styles.diffCard}>
+              <View style={styles.stateCard}>
+                <ActivityIndicator size="small" color={theme.accent} />
                 <Text style={{ color: theme.text3, fontSize: 13 }}>正在按需加载 Diff…</Text>
               </View>
             </GlassSurface>
           ) : diffError ? (
             <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-              <View style={[styles.diffCard, { gap: 10 }]}>
-                <Text style={{ color: theme.err, fontSize: 13 }}>加载 Diff 失败：{diffError}</Text>
+              <View style={styles.stateCard}>
+                <Ionicons name="alert-circle-outline" size={20} color={theme.err} />
+                <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }}>
+                  加载 Diff 失败：{diffError}
+                </Text>
                 <GlassButton theme={theme} variant="glass" size="sm" label="重试" onPress={onLoadDiff} />
               </View>
             </GlassSurface>
@@ -582,7 +1297,8 @@ export function CodeReviewDetailScreen({
             <DiffCodeView theme={theme} diff={diffText} maxLines={260} />
           ) : (
             <GlassSurface theme={theme} strong radius={RADIUS.lg}>
-              <View style={styles.diffCard}>
+              <View style={styles.stateCard}>
+                <Ionicons name="code-slash-outline" size={20} color={theme.text3} />
                 <Text style={{ color: theme.text3, fontSize: 13 }}>暂无 Diff 内容</Text>
               </View>
             </GlassSurface>
@@ -590,165 +1306,287 @@ export function CodeReviewDetailScreen({
         ) : tab === 'history' ? (
           historyList.length === 0 ? (
             <GlassSurface theme={theme} radius={RADIUS.lg}>
-              <View style={styles.cardInner}>
-                <Text style={{ color: theme.text3, fontSize: 13 }}>当前为第 1 轮评审，尚无历史轮次</Text>
+              <View style={styles.stateCard}>
+                <View style={[styles.emptyCircle, { backgroundColor: theme.sub }]}>
+                  <Ionicons name="time-outline" size={22} color={theme.text3} />
+                </View>
+                <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>尚无历史评审轮次</Text>
+                <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center' }}>
+                  当前为第 1 轮评审，后续增量推送或手动重评后会在此留存每轮记录
+                </Text>
               </View>
             </GlassSurface>
           ) : (
             <View style={{ gap: 10 }}>
-              {historyList.map(h => (
-                <GlassSurface key={`${h.round}_${h.commitSha || ''}`} theme={theme} radius={RADIUS.lg}>
-                  <View style={styles.cardInner}>
-                    <View style={styles.fTop}>
-                      <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '700' }}>第 {h.round} 轮</Text>
-                      {h.commitSha ? (
-                        <Text style={{ color: theme.text3, fontSize: 11.5 }}>{h.commitSha.slice(0, 7)}</Text>
-                      ) : null}
-                      <View
-                        style={[
-                          styles.miniBadge,
-                          { backgroundColor: h.verdict === 'pass' ? theme.okSoft : theme.warnSoft },
-                        ]}
-                      >
-                        <Text style={{ color: h.verdict === 'pass' ? theme.ok : theme.warn, fontSize: 11, fontWeight: '700' }}>
-                          {h.verdict === 'pass' ? '通过' : `${(h.findings || []).length} 处问题`}
-                        </Text>
+              {historyList.map(h => {
+                const subKey = (h.submittedAs || '').toUpperCase();
+                const subLbl = HISTORY_ACTION_LABEL[subKey] || h.submittedAs || '';
+                const subIsOk = subKey === 'PASS' || subKey === 'COMMENT_ONLY';
+                const subIsErr = subKey === 'NOT_PASS';
+                const hTime = formatClockTime(h.reviewedAt);
+                return (
+                  <GlassSurface key={`${h.round}_${h.commitSha || ''}`} theme={theme} radius={RADIUS.lg}>
+                    <View style={styles.cardInner}>
+                      <View style={styles.historyTopRow}>
+                        <View style={[styles.miniBadge, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                          <Text style={{ color: theme.text1, fontSize: 12, fontWeight: '700' }}>
+                            第 {h.round} 轮
+                          </Text>
+                        </View>
+                        {h.commitSha ? (
+                          <View style={[styles.miniBadge, { backgroundColor: theme.codeBg, borderColor: theme.border }]}>
+                            <Text style={{ color: theme.codeText, fontSize: 11, fontFamily: MONO_FONT }}>
+                              {h.commitSha.slice(0, 7)}
+                            </Text>
+                          </View>
+                        ) : null}
+                        <View
+                          style={[
+                            styles.miniBadge,
+                            {
+                              backgroundColor: h.verdict === 'pass' ? theme.okSoft : theme.warnSoft,
+                              borderColor: h.verdict === 'pass' ? theme.okBorder : theme.warnBorder,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: h.verdict === 'pass' ? theme.ok : theme.warn,
+                              fontSize: 11,
+                              fontWeight: '700',
+                            }}
+                          >
+                            {h.verdict === 'pass' ? '通过' : `${(h.findings || []).length} 处问题`}
+                          </Text>
+                        </View>
+                        {subLbl ? (
+                          <View
+                            style={[
+                              styles.miniBadge,
+                              {
+                                marginLeft: 'auto',
+                                backgroundColor: subIsOk ? theme.okSoft : subIsErr ? theme.errSoft : theme.sub,
+                                borderColor: subIsOk ? theme.okBorder : subIsErr ? theme.errBorder : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: subIsOk ? theme.ok : subIsErr ? theme.err : theme.text3,
+                                fontSize: 10.5,
+                                fontWeight: '700',
+                              }}
+                            >
+                              {subLbl}
+                            </Text>
+                          </View>
+                        ) : hTime ? (
+                          <Text style={{ color: theme.text3, fontSize: 11, marginLeft: 'auto' }}>{hTime}</Text>
+                        ) : null}
                       </View>
-                      {h.submittedAs ? (
-                        <Text style={{ color: theme.text3, fontSize: 11, marginLeft: 'auto' }}>{h.submittedAs}</Text>
+                      {subLbl && hTime ? (
+                        <Text style={{ color: theme.text3, fontSize: 11 }}>{hTime}</Text>
                       ) : null}
+                      {h.summary ? <MarkdownView theme={theme} content={h.summary} compact /> : null}
                     </View>
-                    {h.summary ? <MarkdownView theme={theme} content={h.summary} compact /> : null}
-                  </View>
-                </GlassSurface>
-              ))}
+                  </GlassSurface>
+                );
+              })}
             </View>
           )
         ) : (
           <>
+            {/* Collapsible Compact MR Description Accordion (Collapsed by default to save above-the-fold space) */}
             {item.description && item.description.trim() ? (
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
-                <View style={styles.cardInner}>
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Text style={[styles.secLbl, { color: theme.text3 }]}>MR 说明</Text>
-                    {item.description.length > 140 && (
-                      <Pressable onPress={() => setDescExpanded(v => !v)} hitSlop={8}>
-                        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                          {descExpanded ? '收起' : '展开'}
-                        </Text>
-                      </Pressable>
-                    )}
+              <GlassSurface theme={theme} radius={RADIUS.md}>
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setDescExpanded(v => !v);
+                  }}
+                  style={styles.descHeaderRow}
+                >
+                  <View style={[styles.descTag, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                    <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '700' }}>MR 说明</Text>
                   </View>
-                  <MarkdownView
-                    theme={theme}
-                    content={
-                      descExpanded || item.description.length <= 140
-                        ? item.description
-                        : `${item.description.slice(0, 140)}…`
-                    }
-                    compact
-                  />
-                </View>
+                  {!descExpanded ? (
+                    <Text
+                      style={[styles.descPreviewText, { color: theme.text2 }]}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                    >
+                      {cleanedDescPreview || '查看完整说明'}
+                    </Text>
+                  ) : (
+                    <View style={{ flex: 1 }} />
+                  )}
+                  <View style={styles.descToggle}>
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                      {descExpanded ? '收起' : '展开'}
+                    </Text>
+                    <Ionicons
+                      name={descExpanded ? 'chevron-up' : 'chevron-down'}
+                      size={13.5}
+                      color={theme.accent}
+                    />
+                  </View>
+                </Pressable>
+                {descExpanded && (
+                  <View style={[styles.descBody, { borderTopColor: theme.border }]}>
+                    <MarkdownView theme={theme} content={item.description} compact />
+                  </View>
+                )}
               </GlassSurface>
             ) : null}
 
+            {/* Streamlined Overall Review Summary Card */}
             <GlassSurface theme={theme} radius={RADIUS.lg}>
               <View style={styles.cardInner}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Text style={[styles.secLbl, { color: theme.text3 }]}>云效评审意见（可修改）</Text>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    {canEditOpinion && (
-                      <View style={[styles.miniSegTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                        <Pressable
-                          onPress={() => {
-                            Haptics.selectionAsync().catch(() => {});
-                            setCommentFormat('inline_and_summary');
-                          }}
-                          style={[
-                            styles.miniSegBtn,
-                            commentFormat === 'inline_and_summary' && { backgroundColor: theme.accentSoft },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: commentFormat === 'inline_and_summary' ? theme.accent : theme.text3,
-                              fontSize: 11,
-                              fontWeight: '700',
-                            }}
-                          >
-                            行内+总结
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => {
-                            Haptics.selectionAsync().catch(() => {});
-                            setCommentFormat('global_only');
-                          }}
-                          style={[
-                            styles.miniSegBtn,
-                            commentFormat === 'global_only' && { backgroundColor: theme.accentSoft },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: commentFormat === 'global_only' ? theme.accent : theme.text3,
-                              fontSize: 11,
-                              fontWeight: '700',
-                            }}
-                          >
-                            仅全局
-                          </Text>
-                        </Pressable>
+                {/* Clean 2-side card header */}
+                <View style={styles.summaryHeader}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                    <Text style={[styles.secLbl, { color: theme.text2 }]}>总评意见</Text>
+                    {publishInfo.isPublished && (
+                      <View
+                        style={[
+                          styles.miniBadge,
+                          { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+                        ]}
+                      >
+                        <Ionicons name="checkmark" size={10.5} color={theme.ok} />
+                        <Text style={{ color: theme.ok, fontSize: 10.5, fontWeight: '700' }}>已发</Text>
                       </View>
                     )}
-                    {canEditOpinion && (
-                      <Pressable
-                        onPress={() => {
-                          Haptics.selectionAsync().catch(() => {});
-                          setSummaryMode(m => (m === 'edit' ? 'preview' : 'edit'));
-                        }}
-                        hitSlop={6}
-                        style={[styles.miniModePill, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                      >
-                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
-                          {summaryMode === 'edit' ? '预览' : '编辑'}
-                        </Text>
-                      </Pressable>
-                    )}
                   </View>
+                  {canEditOpinion && (
+                    <Pressable
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setSummaryMode(m => (m === 'edit' ? 'preview' : 'edit'));
+                      }}
+                      hitSlop={6}
+                      style={[styles.miniModePill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                    >
+                      <Ionicons
+                        name={summaryMode === 'edit' ? 'eye-outline' : 'create-outline'}
+                        size={12}
+                        color={theme.accent}
+                      />
+                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                        {summaryMode === 'edit' ? '预览' : '编辑'}
+                      </Text>
+                    </Pressable>
+                  )}
                 </View>
+
                 {canEditOpinion && summaryMode === 'edit' ? (
                   <TextInput
-                    style={[styles.ta, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                    style={[
+                      styles.ta,
+                      {
+                        backgroundColor: theme.sub,
+                        borderColor: summaryFocused ? theme.accentBorder : theme.border,
+                        color: theme.text1,
+                      },
+                    ]}
                     value={summary}
+                    onFocus={() => setSummaryFocused(true)}
+                    onBlur={() => setSummaryFocused(false)}
                     onChangeText={txt => {
                       setSummary(txt);
                       scheduleDraftSave(txt, findings);
                     }}
                     multiline
-                    placeholder="输入或修改将发布到云效的评审意见…"
+                    placeholder="输入或修改将发布到云效的总评意见…"
                     placeholderTextColor={theme.text3}
                   />
                 ) : summary.trim() ? (
-                  <MarkdownView theme={theme} content={summary} />
+                  <View style={[styles.summaryPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                    <MarkdownView theme={theme} content={summary} />
+                  </View>
                 ) : (
                   <Text style={{ color: theme.text3, fontSize: 13 }}>
                     {isWorking ? '正在生成评审意见…' : '暂无评审意见，可直接编辑输入后发布'}
                   </Text>
                 )}
-                {item.writebackNote ? (
-                  <View style={{ marginTop: 4 }}>
-                    <MarkdownView theme={theme} content={item.writebackNote} compact />
+
+                {/* Dedicated Uncrowded Publish Mode Row */}
+                {canEditOpinion && (
+                  <View style={[styles.formatBar, { borderTopColor: theme.border }]}>
+                    <Text style={{ color: theme.text3, fontSize: 12, fontWeight: '600' }}>发布方式</Text>
+                    <View style={[styles.miniSegTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                      <Pressable
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setCommentFormat('inline_and_summary');
+                        }}
+                        style={[
+                          styles.miniSegBtn,
+                          commentFormat === 'inline_and_summary' && {
+                            backgroundColor: theme.accentSoft,
+                            borderColor: theme.accentBorder,
+                            borderWidth: StyleSheet.hairlineWidth,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: commentFormat === 'inline_and_summary' ? theme.accent : theme.text3,
+                            fontSize: 11.5,
+                            fontWeight: '700',
+                          }}
+                        >
+                          行内 + 总结
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setCommentFormat('global_only');
+                        }}
+                        style={[
+                          styles.miniSegBtn,
+                          commentFormat === 'global_only' && {
+                            backgroundColor: theme.accentSoft,
+                            borderColor: theme.accentBorder,
+                            borderWidth: StyleSheet.hairlineWidth,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: commentFormat === 'global_only' ? theme.accent : theme.text3,
+                            fontSize: 11.5,
+                            fontWeight: '700',
+                          }}
+                        >
+                          仅全局
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
+
+                {showResidualWritebackNote ? (
+                  <View style={[styles.infoNoteRow, { backgroundColor: theme.sub }]}>
+                    <Ionicons name="information-circle-outline" size={14} color={theme.text3} />
+                    <Text style={{ color: theme.text3, fontSize: 12, flex: 1, lineHeight: 17 }}>
+                      {item.writebackNote}
+                    </Text>
                   </View>
                 ) : null}
               </View>
             </GlassSurface>
 
+            {/* Findings Section */}
             <View style={{ gap: 10 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 4 }}>
-                <Text style={[styles.secLbl, { color: theme.text3 }]}>
-                  问题明细（已勾选 {includedCnt}/{findings.length} 条回写）
-                </Text>
+              <View style={styles.findingsHeader}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[styles.secLbl, { color: theme.text1, fontSize: 13.5 }]}>问题明细</Text>
+                  {findingsCountHint ? (
+                    <Text style={{ color: theme.text3, fontSize: 11.5 }}>{findingsCountHint}</Text>
+                  ) : null}
+                </View>
                 {canEditOpinion && (
                   <Pressable
                     onPress={() =>
@@ -763,19 +1601,25 @@ export function CodeReviewDetailScreen({
                       })
                     }
                     hitSlop={8}
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
+                    style={[
+                      styles.addFindingPill,
+                      { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                    ]}
                   >
-                    <Ionicons name="add-circle-outline" size={14} color={theme.accent} />
-                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>添加意见</Text>
+                    <Ionicons name="add" size={14} color={theme.accent} />
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>添加意见</Text>
                   </Pressable>
                 )}
               </View>
 
               {findings.length === 0 ? (
                 !isWorking && item.status !== 'failed' && item.verdict === 'pass' ? (
-                  <GlassSurface theme={theme} radius={RADIUS.lg}>
-                    <View style={styles.cardInner}>
-                      <Text style={{ color: theme.ok, fontSize: 14, fontWeight: '600' }}>✓ 未发现阻塞或风险问题</Text>
+                  <GlassSurface theme={theme} radius={RADIUS.lg} style={{ borderColor: theme.okBorder }}>
+                    <View style={[styles.cardInner, { flexDirection: 'row', alignItems: 'center', gap: 8 }]}>
+                      <Ionicons name="checkmark-circle" size={18} color={theme.ok} />
+                      <Text style={{ color: theme.ok, fontSize: 14, fontWeight: '600' }}>
+                        未发现阻塞或风险问题
+                      </Text>
                     </View>
                   </GlassSurface>
                 ) : !isWorking ? (
@@ -787,70 +1631,116 @@ export function CodeReviewDetailScreen({
                 ) : null
               ) : (
                 orderedFindings.map(({ f, idx }) => {
-                  const inc = f.included !== false;
+                  const fPublished = isFindingPublished(f);
+                  const fKey = getFindingKey(f, idx);
+                  const isRepublishChecked = fPublished && Boolean(republishIds[fKey]);
+                  const isSelected = fPublished ? isRepublishChecked : f.included !== false;
                   const isBlocker = f.severity === 'blocker';
                   const sevColor = isBlocker ? theme.err : theme.warn;
+                  const loc = f.filePath ? formatFileLocation(f.filePath, f.line) : null;
+
+                  const cardBorderColor = fPublished
+                    ? isRepublishChecked
+                      ? theme.accentBorder
+                      : theme.okBorder
+                    : undefined;
+
                   return (
-                    <Pressable key={f.id || idx} onPress={() => canEditOpinion && toggleFinding(idx)}>
+                    <Pressable key={fKey} onPress={() => canEditOpinion && toggleFinding(idx)}>
                       <GlassSurface
                         theme={theme}
                         radius={RADIUS.lg}
-                        style={{ opacity: inc ? 1 : 0.48 }}
+                        style={[
+                          cardBorderColor ? { borderColor: cardBorderColor } : null,
+                          !fPublished && !isSelected ? { opacity: 0.56 } : null,
+                        ]}
                       >
-                        <View style={styles.cardInner}>
-                          <View style={styles.fTop}>
-                            <Ionicons
-                              name={inc ? 'checkbox' : 'square-outline'}
-                              size={18}
-                              color={inc ? theme.accent : theme.text3}
-                            />
-                            <View
-                              style={[
-                                styles.miniBadge,
-                                { backgroundColor: isBlocker ? theme.errSoft : theme.warnSoft },
-                              ]}
-                            >
-                              <Text style={{ color: sevColor, fontSize: 11, fontWeight: '700' }}>
-                                {isBlocker ? '需修改' : '建议'}
-                              </Text>
-                            </View>
-                            {f.filePath ? (
-                              <Pressable
-                                style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 4 }}
-                                onPress={e => {
-                                  e.stopPropagation();
-                                  openFilePreview(f.filePath);
-                                }}
-                                hitSlop={6}
+                        <View style={styles.findingInner}>
+                          {/* Layer 1: Checkbox + Severity + Publish Badge + Edit */}
+                          <View style={styles.findingTopRow}>
+                            <View style={styles.findingTopLeft}>
+                              <Ionicons
+                                name={isSelected ? 'checkbox' : 'square-outline'}
+                                size={19}
+                                color={
+                                  isSelected
+                                    ? theme.accent
+                                    : fPublished
+                                      ? theme.ok
+                                      : theme.text3
+                                }
+                              />
+                              <View
+                                style={[
+                                  styles.miniBadge,
+                                  {
+                                    backgroundColor: isBlocker ? theme.errSoft : theme.warnSoft,
+                                    borderColor: isBlocker ? theme.errBorder : theme.warnBorder,
+                                  },
+                                ]}
                               >
-                                <Ionicons name="document-text-outline" size={12.5} color={theme.accent} />
-                                <Text
-                                  style={{ color: theme.accent, fontSize: 11.5, flex: 1, textDecorationLine: 'underline' }}
-                                  numberOfLines={1}
-                                >
-                                  {f.filePath}
-                                  {f.line ? `:${f.line}` : ''}
+                                <Text style={{ color: sevColor, fontSize: 11, fontWeight: '700' }}>
+                                  {isBlocker ? '需修改' : '建议'}
                                 </Text>
-                              </Pressable>
-                            ) : (
-                              <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }}>全局意见</Text>
-                            )}
-                            {f.published ? (
-                              <View style={[styles.miniBadge, { backgroundColor: theme.okSoft }]}>
-                                <Text style={{ color: theme.ok, fontSize: 10, fontWeight: '700' }}>已发</Text>
                               </View>
-                            ) : f.isDraft ? (
-                              <View style={[styles.miniBadge, { backgroundColor: theme.warnSoft }]}>
-                                <Text style={{ color: theme.warn, fontSize: 10, fontWeight: '700' }}>草稿</Text>
-                              </View>
-                            ) : commentFormat === 'inline_and_summary' && f.inlineValid ? (
-                              <View style={[styles.miniBadge, { backgroundColor: theme.accentSoft }]}>
-                                <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>行内</Text>
-                              </View>
-                            ) : null}
+
+                              {fPublished ? (
+                                <View
+                                  style={[
+                                    styles.miniBadge,
+                                    { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+                                  ]}
+                                >
+                                  <Ionicons name="checkmark-circle" size={11.5} color={theme.ok} />
+                                  <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
+                                    已发布
+                                  </Text>
+                                </View>
+                              ) : f.isDraft ? (
+                                <View
+                                  style={[
+                                    styles.miniBadge,
+                                    { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+                                  ]}
+                                >
+                                  <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
+                                    草稿
+                                  </Text>
+                                </View>
+                              ) : commentFormat === 'inline_and_summary' && f.inlineValid ? (
+                                <View
+                                  style={[
+                                    styles.miniBadge,
+                                    { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                                  ]}
+                                >
+                                  <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+                                    行内
+                                  </Text>
+                                </View>
+                              ) : null}
+
+                              {isRepublishChecked && (
+                                <View
+                                  style={[
+                                    styles.miniBadge,
+                                    { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                                  ]}
+                                >
+                                  <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+                                    再次发布
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+
                             {canEditOpinion && (
                               <Pressable
                                 hitSlop={8}
+                                style={[
+                                  styles.editBtnPill,
+                                  { backgroundColor: theme.sub, borderColor: theme.border },
+                                ]}
                                 onPress={e => {
                                   e.stopPropagation();
                                   setFindingEditor({
@@ -864,23 +1754,128 @@ export function CodeReviewDetailScreen({
                                   });
                                 }}
                               >
-                                <Ionicons name="create-outline" size={15} color={theme.text3} />
+                                <Ionicons name="create-outline" size={12.5} color={theme.text2} />
+                                <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>编辑</Text>
                               </Pressable>
                             )}
                           </View>
+
+                          {/* Layer 2: Clear High-Contrast Title */}
                           <InlineMarkdownText
                             theme={theme}
                             content={f.title}
                             style={{ ...styles.fTitle, color: theme.text1 }}
                           />
+
+                          {/* Layer 3: Standalone Readable File Location Pill (Filename + Line prioritized!) */}
+                          {loc ? (
+                            <Pressable
+                              onPress={e => {
+                                e.stopPropagation();
+                                jumpToFindingFile(f.filePath);
+                              }}
+                              style={({ pressed }) => [
+                                styles.fileLocPill,
+                                {
+                                  backgroundColor: theme.codeBg,
+                                  borderColor: theme.accentBorder,
+                                  opacity: pressed ? 0.78 : 1,
+                                },
+                              ]}
+                            >
+                              <View style={styles.fileLocTop}>
+                                <Ionicons name="document-text-outline" size={13.5} color={theme.accent} />
+                                <Text
+                                  style={[styles.fileLocName, { color: theme.accent }]}
+                                  numberOfLines={1}
+                                  ellipsizeMode="middle"
+                                >
+                                  {loc.fileName}
+                                </Text>
+                                {loc.lineLabel ? (
+                                  <View
+                                    style={[
+                                      styles.lineNumChip,
+                                      { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                                    ]}
+                                  >
+                                    <Text style={[styles.lineNumText, { color: theme.codeText }]}>
+                                      {loc.lineLabel}
+                                    </Text>
+                                  </View>
+                                ) : null}
+                                <Ionicons
+                                  name="open-outline"
+                                  size={12.5}
+                                  color={theme.accent}
+                                  style={{ marginLeft: 'auto' }}
+                                />
+                              </View>
+                              {loc.dirHint ? (
+                                <Text
+                                  style={[styles.fileLocDir, { color: theme.text3 }]}
+                                  numberOfLines={1}
+                                  ellipsizeMode="head"
+                                >
+                                  {loc.dirHint}
+                                </Text>
+                              ) : null}
+                            </Pressable>
+                          ) : (
+                            <View style={[styles.globalTagPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                              <Ionicons name="globe-outline" size={12} color={theme.text3} />
+                              <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>全局意见</Text>
+                            </View>
+                          )}
+
+                          {/* Layer 4: Description & Distinct Suggestion Callout */}
                           {f.detail && f.detail !== f.title ? (
-                            <MarkdownView theme={theme} content={f.detail} compact />
-                          ) : null}
-                          {f.suggestion ? (
-                            <View style={{ paddingTop: 4 }}>
-                              <MarkdownView theme={theme} content={`**改法：** ${f.suggestion}`} compact />
+                            <View style={{ paddingTop: 1 }}>
+                              <MarkdownView theme={theme} content={f.detail} compact />
                             </View>
                           ) : null}
+
+                          {f.suggestion ? (
+                            <View
+                              style={[
+                                styles.suggestionCallout,
+                                {
+                                  backgroundColor: theme.sub,
+                                  borderLeftColor: theme.accent,
+                                  borderColor: theme.border,
+                                },
+                              ]}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                                <Ionicons name="bulb-outline" size={12.5} color={theme.accent} />
+                                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                                  建议改法
+                                </Text>
+                              </View>
+                              <MarkdownView theme={theme} content={f.suggestion} compact />
+                            </View>
+                          ) : null}
+
+                          {fPublished && canEditOpinion && (
+                            <View style={[styles.publishedHintRow, { borderTopColor: theme.border }]}>
+                              <Ionicons
+                                name={isRepublishChecked ? 'repeat-outline' : 'checkmark-done-outline'}
+                                size={12.5}
+                                color={isRepublishChecked ? theme.accent : theme.ok}
+                              />
+                              <Text
+                                style={{
+                                  color: isRepublishChecked ? theme.accent : theme.text3,
+                                  fontSize: 11,
+                                  fontWeight: isRepublishChecked ? '600' : '500',
+                                }}
+                              >
+                                {isRepublishChecked
+                                  ? '已勾选 · 提交时将再次发布此意见'
+                                  : '已发至云效 · 勾选可再次发布'}
+                              </Text>
+                            </View>
+                          )}
                         </View>
                       </GlassSurface>
                     </Pressable>
@@ -892,21 +1887,40 @@ export function CodeReviewDetailScreen({
         )}
       </ScrollView>
 
+      {/* Bottom Action Bar */}
       {canEditOpinion && (
-        <View style={styles.footWrap}>
+        <View
+          style={[
+            styles.footWrap,
+            {
+              borderTopColor: theme.border,
+              backgroundColor: theme.railBg,
+              paddingBottom: Math.max(insets.bottom, Platform.OS === 'ios' ? 14 : 10),
+            },
+          ]}
+        >
           <GlassSurface theme={theme} strong radius={RADIUS.xl}>
             {canSubmit ? (
               <View style={styles.footCol}>
+                {publishInfo.isPublished && pendingPublishCnt === 0 && (
+                  <View style={styles.footPublishedHint}>
+                    <Ionicons name="checkmark-circle" size={13} color={theme.ok} />
+                    <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
+                      意见已发布到云效 · 可直接决定通过/不通过，或更新补充
+                    </Text>
+                  </View>
+                )}
+
                 <View style={styles.foot}>
                   <GlassButton
                     theme={theme}
-                    variant={hasIssues ? 'primary' : 'glass'}
+                    variant={publishBtnState.variant}
                     size="sm"
-                    icon="send-outline"
-                    label={submitting ? '提交中…' : hasIssues ? `发布意见 (${includedCnt})` : '发布意见'}
-                    disabled={submitting || (!summary.trim() && includedCnt === 0)}
+                    icon={publishBtnState.icon}
+                    label={publishBtnState.label}
+                    disabled={submitting || (!summary.trim() && pendingPublishCnt === 0)}
                     onPress={() => confirmAndSubmit('COMMENT_ONLY', false)}
-                    style={{ flex: 1.25 }}
+                    style={{ flex: publishBtnState.flex }}
                   />
                   <GlassButton
                     theme={theme}
@@ -915,44 +1929,60 @@ export function CodeReviewDetailScreen({
                     label="不通过"
                     disabled={submitting}
                     onPress={() => confirmAndSubmit('NOT_PASS', false)}
-                    style={{ flex: 0.9 }}
+                    style={{ flex: 0.85 }}
                   />
                   <GlassButton
                     theme={theme}
-                    variant={hasIssues ? 'glass' : 'success'}
+                    variant={emphasizePassBtn ? 'success' : 'glass'}
                     size="sm"
                     icon="checkmark"
-                    label={hasIssues ? '直接通过' : '通过'}
+                    label={emphasizePassBtn ? '通过' : '直接通过'}
                     disabled={submitting}
                     onPress={() => confirmAndSubmit('PASS', false)}
-                    style={{ flex: 1 }}
+                    style={{ flex: emphasizePassBtn ? 1.05 : 1 }}
                   />
                 </View>
-                {hasIssues && (
+
+                {showDraftAction && (
                   <Pressable
                     disabled={submitting}
                     onPress={() => confirmAndSubmit('COMMENT_ONLY', true)}
-                    style={styles.draftLinkRow}
+                    style={({ pressed }) => [
+                      styles.draftLinkPill,
+                      {
+                        backgroundColor: theme.sub,
+                        borderColor: theme.border,
+                        opacity: submitting ? 0.45 : pressed ? 0.78 : 1,
+                      },
+                    ]}
                   >
-                    <Ionicons name="document-outline" size={13} color={theme.text3} />
-                    <Text style={{ color: theme.text3, fontSize: 12, fontWeight: '600' }}>
+                    <Ionicons name="document-outline" size={13} color={theme.text2} />
+                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
                       存为云效草稿（仅自己可见）
                     </Text>
                   </Pressable>
                 )}
               </View>
             ) : (
-              <View style={styles.foot}>
-                <GlassButton
-                  theme={theme}
-                  variant="primary"
-                  size="sm"
-                  icon="send-outline"
-                  label={submitting ? '发布中…' : '追加发布评审意见到云效'}
-                  disabled={submitting || !summary.trim()}
-                  onPress={() => confirmAndSubmit('COMMENT_ONLY', false)}
-                  style={{ flex: 1 }}
-                />
+              <View style={styles.footCol}>
+                <View style={styles.foot}>
+                  <GlassButton
+                    theme={theme}
+                    variant={pendingPublishCnt > 0 ? 'primary' : 'glass'}
+                    size="sm"
+                    icon="send-outline"
+                    label={
+                      submitting
+                        ? '发布中…'
+                        : pendingPublishCnt > 0
+                          ? `追加发布意见 (${pendingPublishCnt})`
+                          : '追加发布评审意见到云效'
+                    }
+                    disabled={submitting || (!summary.trim() && pendingPublishCnt === 0)}
+                    onPress={() => confirmAndSubmit('COMMENT_ONLY', false)}
+                    style={{ flex: 1 }}
+                  />
+                </View>
               </View>
             )}
           </GlassSurface>
@@ -1142,9 +2172,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingTop: 10,
     paddingBottom: 10,
+    gap: 8,
   },
   navPill: {
     flexDirection: 'row',
@@ -1153,36 +2184,447 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 7,
   },
-  navTitle: { fontSize: 15.5, fontWeight: '700', maxWidth: 148, letterSpacing: -0.2 },
-  segWrap: { paddingHorizontal: 18, marginBottom: 10 },
+  navTitle: {
+    flex: 1,
+    textAlign: 'center',
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  segWrap: { paddingHorizontal: 16, marginBottom: 10 },
   segRow: { flexDirection: 'row', padding: 4, gap: 4 },
   segBtn: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 8.5,
+    paddingVertical: 8,
     borderRadius: RADIUS.pill,
   },
-  body: { paddingHorizontal: 18, paddingTop: 4, paddingBottom: 96, gap: 12 },
-  title: { fontSize: 17, fontWeight: '700', lineHeight: 24, letterSpacing: -0.3 },
+  body: { paddingHorizontal: 16, paddingTop: 2, gap: 12 },
+
+  // MR Overview Card
+  overviewInner: { padding: 14, gap: 10 },
+  overviewTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  overviewBadgeGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    flex: 1,
+  },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8.5,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  yunxiaoLinkPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  title: {
+    fontSize: 16.5,
+    fontWeight: '700',
+    lineHeight: 23,
+    letterSpacing: -0.25,
+  },
+  overviewMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  metaAuthorGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flex: 1,
+  },
+  diffStatPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3.5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  monoDiffStat: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    fontFamily: MONO_FONT,
+  },
+  branchFlowPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 5.5,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  branchFlowText: {
+    fontSize: 11.5,
+    fontFamily: MONO_FONT,
+    flexShrink: 1,
+  },
+  riskStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6.5,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  riskStripText: {
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
+    flex: 1,
+  },
+
+  // Prominent Published / Draft / Error Status Banner
+  publishBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    borderRadius: RADIUS.lg,
+    borderWidth: 1,
+  },
+  publishIconCircle: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  publishBannerTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    lineHeight: 18,
+  },
+  publishBannerSub: {
+    fontSize: 12,
+    lineHeight: 16.5,
+  },
+
+  // Collapsible MR Description Accordion
+  descHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+  },
+  descTag: {
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  descPreviewText: {
+    flex: 1,
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
+  descToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  descBody: {
+    paddingHorizontal: 13,
+    paddingTop: 10,
+    paddingBottom: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+
+  // Live / Error Banners
   liveRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
     padding: 12,
   },
-  riskInner: { padding: 12, gap: 6 },
-  cardInner: { padding: 15, gap: 9 },
-  secLbl: { fontSize: 12.5, fontWeight: '700' },
+
+  // Summary Card
+  cardInner: { padding: 14, gap: 10 },
+  summaryHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  secLbl: { fontSize: 13, fontWeight: '700', letterSpacing: -0.1 },
   ta: {
     borderWidth: 1,
     borderRadius: RADIUS.md,
-    padding: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     minHeight: 84,
     fontSize: 14,
-    lineHeight: 20,
+    lineHeight: 21,
     textAlignVertical: 'top',
   },
+  summaryPreviewBox: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    padding: 11,
+  },
+  formatBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 9,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  infoNoteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+  },
+  miniSegTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 2.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 2,
+  },
+  miniSegBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADIUS.pill,
+  },
+  miniModePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+
+  // Findings Section & Cards
+  findingsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+    marginTop: 2,
+    gap: 8,
+  },
+  addFindingPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  findingInner: { padding: 14, gap: 10 },
+  findingTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  findingTopLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    flex: 1,
+  },
+  editBtnPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3.5,
+    paddingHorizontal: 8.5,
+    paddingVertical: 4,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  miniBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3.5,
+    paddingHorizontal: 7.5,
+    paddingVertical: 2.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  fTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    lineHeight: 21.5,
+    letterSpacing: -0.15,
+  },
+  fileLocPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 3,
+  },
+  fileLocTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  fileLocName: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    fontFamily: MONO_FONT,
+    flexShrink: 1,
+  },
+  lineNumChip: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  lineNumText: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontFamily: MONO_FONT,
+  },
+  fileLocDir: {
+    fontSize: 11,
+    fontFamily: MONO_FONT,
+    paddingLeft: 19,
+  },
+  globalTagPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  suggestionCallout: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderLeftWidth: 3,
+    borderRadius: RADIUS.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 4,
+  },
+  publishedHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+
+  // Diff & History Tabs
+  fileChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  fileBadge: {
+    paddingHorizontal: 5.5,
+    paddingVertical: 1,
+    borderRadius: RADIUS.pill,
+  },
+  diffPathBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  diffPathText: {
+    flex: 1,
+    fontSize: 11.5,
+    fontFamily: MONO_FONT,
+  },
+  miniPillBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  stateCard: {
+    paddingVertical: 28,
+    paddingHorizontal: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+  },
+  emptyCircle: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  historyTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+
+  // Bottom Action Bar
+  footWrap: {
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  footCol: { padding: 10, gap: 9 },
+  footPublishedHint: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 4,
+  },
+  foot: { flexDirection: 'row', gap: 8 },
+  draftLinkPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'center',
+    gap: 5,
+    paddingHorizontal: 14,
+    minHeight: 32,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+
+  // BottomSheet Inputs
   sheetInput: {
     borderWidth: 1,
     borderRadius: RADIUS.md,
@@ -1200,60 +2642,5 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     borderRadius: RADIUS.md,
     borderWidth: 1,
-  },
-  fTop: { flexDirection: 'row', alignItems: 'center', gap: 7, flexWrap: 'wrap' },
-  miniBadge: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: RADIUS.pill,
-  },
-  fTitle: { fontSize: 14.5, fontWeight: '700', lineHeight: 20 },
-  fileChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6.5,
-    borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  fileBadge: {
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: RADIUS.pill,
-  },
-  diffCard: { padding: 14 },
-  footWrap: {
-    paddingHorizontal: 14,
-    paddingBottom: Platform.OS === 'ios' ? 20 : 12,
-    paddingTop: 4,
-  },
-  footCol: { padding: 10, gap: 8 },
-  foot: { flexDirection: 'row', gap: 8 },
-  draftLinkRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 2,
-  },
-  miniSegTrack: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 2,
-    borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 2,
-  },
-  miniSegBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: RADIUS.pill,
-  },
-  miniModePill: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
 });

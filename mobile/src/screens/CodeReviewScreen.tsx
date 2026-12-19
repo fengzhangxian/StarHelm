@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -18,6 +19,17 @@ import { GlassButton, GlassSurface } from '../components/LiquidGlass';
 import { stripMarkdownPreview } from '../components/MarkdownView';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { CodeReviewItem } from '../types';
+
+const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
+
+type ExtendedCodeReviewItem = CodeReviewItem & {
+  submittedAt?: string;
+  submittedOpinion?: string;
+  reviewRound?: number;
+  publishedToYunxiao?: boolean;
+  lastAction?: string;
+  publishMessage?: string;
+};
 
 interface CodeReviewScreenProps {
   theme: ThemePalette;
@@ -38,7 +50,7 @@ const CR_STATUS_LABEL: Record<string, string> = {
   awaiting_confirm: '待确认',
   draft_saved: '云效草稿',
   passed: '已通过',
-  commented: '已提意见',
+  commented: '已发意见',
   rejected: '未通过',
   manual_taken: '已人工审',
   skipped: '已忽略',
@@ -55,6 +67,61 @@ function relTime(iso?: string): string {
   if (sec < 3600) return `${Math.floor(sec / 60)}分钟前`;
   if (sec < 86400) return `${Math.floor(sec / 3600)}小时前`;
   return `${Math.floor(sec / 86400)}天前`;
+}
+
+function formatClockTime(iso?: string): string {
+  if (!iso) return '';
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return '';
+  const d = new Date(t);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const dy = String(d.getDate()).padStart(2, '0');
+  return `${mo}-${dy} ${hh}:${mm}`;
+}
+
+function inspectListPublishState(rawItem: CodeReviewItem) {
+  const it = rawItem as ExtendedCodeReviewItem;
+  const findings = it.findings || [];
+  const publishedFindings = findings.filter(f => Boolean(f.published) && !f.isDraft).length;
+  const note = (it.writebackNote || it.publishMessage || '').trim();
+  const inlineMatch = note.match(/行内\s*(\d+)\s*条/);
+  const inlineCount = inlineMatch ? Number(inlineMatch[1]) : 0;
+  const op = (it.submittedOpinion || it.lastAction || '').toUpperCase();
+  const noteSaysPublished =
+    /已发布评审意见|已提交云效/.test(note) && !/失败|保存草稿/.test(note);
+
+  const hasPublishedOpinion =
+    it.status === 'commented' ||
+    it.status === 'submitted' ||
+    it.status === 'passed' ||
+    it.status === 'rejected' ||
+    Boolean(it.publishedToYunxiao) ||
+    publishedFindings > 0 ||
+    op === 'COMMENT_ONLY' ||
+    op === 'PASS' ||
+    op === 'NOT_PASS' ||
+    (Boolean(it.submittedAt) && it.status !== 'draft_saved') ||
+    noteSaysPublished;
+
+  const count = inlineCount > 0 ? inlineCount : publishedFindings;
+  const timeLabel = formatClockTime(it.submittedAt || (hasPublishedOpinion ? it.updatedAt : undefined));
+  const detailSuffix = count > 0 ? `${count}条` : timeLabel;
+
+  return {
+    hasPublishedOpinion,
+    publishedFindings,
+    inlineCount,
+    timeLabel,
+    detailSuffix,
+  };
 }
 
 export function CodeReviewScreen({
@@ -248,23 +315,33 @@ export function CodeReviewScreen({
           </GlassSurface>
         }
         renderItem={({ item }) => {
+          const pub = inspectListPublishState(item);
           const isAttention = item.status === 'awaiting_confirm' || item.status === 'draft_saved';
           const isWorking = item.status === 'reviewing' || item.status === 'queued';
-          const isOk = item.status === 'passed';
+          const isOk = item.status === 'passed' || item.status === 'commented' || item.status === 'submitted';
           const isErr = item.status === 'failed' || item.status === 'rejected';
-          const stBg = isAttention
-            ? theme.warnSoft
-            : isOk
-              ? theme.okSoft
+          const stBg = isOk
+            ? theme.okSoft
+            : isAttention
+              ? theme.warnSoft
               : isErr
                 ? theme.errSoft
                 : isWorking
                   ? theme.accentSoft
                   : theme.sub;
-          const stFg = isAttention
-            ? theme.warn
-            : isOk
-              ? theme.ok
+          const stBorder = isOk
+            ? theme.okBorder
+            : isAttention
+              ? theme.warnBorder
+              : isErr
+                ? theme.errBorder
+                : isWorking
+                  ? theme.accentBorder
+                  : theme.border;
+          const stFg = isOk
+            ? theme.ok
+            : isAttention
+              ? theme.warn
               : isErr
                 ? theme.err
                 : isWorking
@@ -272,9 +349,24 @@ export function CodeReviewScreen({
                   : theme.text2;
           const findingsList = item.findings || [];
           const findingsCnt = findingsList.length;
+          const unpublishedCnt = findingsList.filter(f => !(Boolean(f.published) && !f.isDraft) && f.included !== false).length;
           const blockerCnt = findingsList.filter(f => f.included !== false && f.severity === 'blocker').length;
           const liveStage = isWorking ? (item.progressText || item.stage || '') : '';
           const ts = relTime(item.updatedAt || item.lastReviewedAt);
+
+          // Show a distinct emerald "✓ 已发意见" pill whenever opinions were published and primary status isn't already "commented"
+          const showExtraPublishedBadge =
+            pub.hasPublishedOpinion &&
+            item.status !== 'commented' &&
+            item.status !== 'submitted' &&
+            !(item.status === 'passed' && pub.publishedFindings === 0 && pub.inlineCount === 0);
+
+          const statusLabel =
+            item.status === 'commented' || item.status === 'submitted'
+              ? pub.detailSuffix
+                ? `已发意见 · ${pub.detailSuffix}`
+                : '已发意见'
+              : CR_STATUS_LABEL[item.status] || item.status;
 
           return (
             <Pressable
@@ -284,28 +376,48 @@ export function CodeReviewScreen({
               }}
               style={({ pressed }) => [{ opacity: pressed ? 0.88 : 1 }]}
             >
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface
+                theme={theme}
+                radius={RADIUS.lg}
+                style={pub.hasPublishedOpinion ? { borderColor: theme.okBorder } : undefined}
+              >
                 <View style={styles.cardInner}>
                   <View style={styles.cardTop}>
-                    <View style={[styles.badge, { backgroundColor: stBg }]}>
-                      {item.status === 'reviewing' && (
+                    <View style={[styles.badge, { backgroundColor: stBg, borderColor: stBorder }]}>
+                      {item.status === 'reviewing' ? (
                         <ActivityIndicator size={10} color={stFg} />
-                      )}
+                      ) : isOk ? (
+                        <Ionicons name="checkmark-circle" size={12} color={stFg} />
+                      ) : item.status === 'draft_saved' ? (
+                        <Ionicons name="document-text-outline" size={11.5} color={stFg} />
+                      ) : null}
                       <Text style={{ color: stFg, fontSize: 11.5, fontWeight: '700' }}>
-                        {CR_STATUS_LABEL[item.status] || item.status}
+                        {statusLabel}
                       </Text>
                     </View>
-                    <View style={[styles.repoChip, { backgroundColor: theme.sub }]}>
-                      <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
+
+                    {showExtraPublishedBadge && (
+                      <View style={[styles.badge, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+                        <Ionicons name="checkmark-circle" size={12} color={theme.ok} />
+                        <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
+                          {pub.detailSuffix ? `已发意见 · ${pub.detailSuffix}` : '已发意见'}
+                        </Text>
+                      </View>
+                    )}
+
+                    <View style={[styles.repoChip, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                      <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
                         {item.repoName} #{item.localId}
                       </Text>
                     </View>
+
                     {item.highRisk && (
-                      <View style={[styles.badge, { backgroundColor: theme.warnSoft }]}>
-                        <Ionicons name="warning-outline" size={12} color={theme.warn} />
+                      <View style={[styles.badge, { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder }]}>
+                        <Ionicons name="warning-outline" size={11.5} color={theme.warn} />
                         <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>高风险</Text>
                       </View>
                     )}
+
                     {ts ? (
                       <Text style={{ color: theme.text3, fontSize: 11, marginLeft: 'auto' }}>{ts}</Text>
                     ) : null}
@@ -316,9 +428,16 @@ export function CodeReviewScreen({
                   </Text>
 
                   {(item.sourceBranch || item.targetBranch) && (
-                    <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
-                      {item.sourceBranch || '?'} → {item.targetBranch || '?'}
-                    </Text>
+                    <View style={[styles.branchPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                      <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
+                      <Text style={[styles.branchTxt, { color: theme.text3 }]} numberOfLines={1} ellipsizeMode="middle">
+                        {item.sourceBranch || '?'}
+                      </Text>
+                      <Ionicons name="arrow-forward" size={10.5} color={theme.text3} />
+                      <Text style={[styles.branchTxt, { color: theme.text2, fontWeight: '600' }]} numberOfLines={1}>
+                        {item.targetBranch || '?'}
+                      </Text>
+                    </View>
                   )}
 
                   {liveStage ? (
@@ -334,14 +453,23 @@ export function CodeReviewScreen({
                   ) : null}
 
                   <View style={styles.cardMetaRow}>
-                    <Text style={{ color: theme.text3, fontSize: 12 }}>
-                      {item.authorName ? `${item.authorName} · ` : ''}
-                      {item.changedFiles || 0} 文件 ·{' '}
-                      <Text style={{ color: theme.ok, fontWeight: '600' }}>+{item.addedLines || 0}</Text>
-                      {' / '}
-                      <Text style={{ color: theme.err, fontWeight: '600' }}>-{item.deletedLines || 0}</Text>
-                    </Text>
-                    {blockerCnt > 0 ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
+                      <Text style={{ color: theme.text3, fontSize: 12 }} numberOfLines={1}>
+                        {item.authorName ? `${item.authorName} · ` : ''}
+                        {item.changedFiles || 0} 文件
+                      </Text>
+                      <View style={[styles.diffPill, { backgroundColor: theme.sub }]}>
+                        <Text style={[styles.monoNum, { color: theme.ok }]}>+{item.addedLines || 0}</Text>
+                        <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
+                        <Text style={[styles.monoNum, { color: theme.err }]}>-{item.deletedLines || 0}</Text>
+                      </View>
+                    </View>
+
+                    {pub.hasPublishedOpinion && unpublishedCnt === 0 && findingsCnt > 0 ? (
+                      <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>
+                        ✓ {findingsCnt} 条已发
+                      </Text>
+                    ) : blockerCnt > 0 ? (
                       <Text style={{ color: theme.err, fontSize: 12, fontWeight: '700' }}>
                         {blockerCnt} 需修改 / {findingsCnt} 条
                       </Text>
@@ -461,20 +589,55 @@ const styles = StyleSheet.create({
   emptyCard: { marginTop: 24 },
   emptyInner: { paddingVertical: 42, alignItems: 'center', gap: 12 },
   emptyIcon: { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center' },
-  cardInner: { padding: 15, gap: 8 },
-  cardTop: { flexDirection: 'row', alignItems: 'center', gap: 7, flexWrap: 'wrap' },
+  cardInner: { padding: 15, gap: 9 },
+  cardTop: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
   badge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 3.5,
+    paddingHorizontal: 8.5,
+    paddingVertical: 3,
     borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  repoChip: { paddingHorizontal: 9, paddingVertical: 3.5, borderRadius: RADIUS.pill },
+  repoChip: {
+    paddingHorizontal: 8.5,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   cardTitle: { fontSize: 15.5, fontWeight: '700', lineHeight: 22, letterSpacing: -0.2 },
-  cardMetaRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  summary: { fontSize: 13.5, lineHeight: 20 },
+  branchPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  branchTxt: {
+    fontSize: 11,
+    fontFamily: MONO_FONT,
+    flexShrink: 1,
+  },
+  cardMetaRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  diffPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6.5,
+    paddingVertical: 2,
+    borderRadius: RADIUS.sm,
+  },
+  monoNum: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontFamily: MONO_FONT,
+  },
+  summary: { fontSize: 13.2, lineHeight: 19.5 },
   input: {
     borderWidth: 1,
     borderRadius: RADIUS.md,

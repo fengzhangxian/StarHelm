@@ -832,7 +832,8 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 	subPath := rest[slash:]
 	hs := s.getHost(hostID)
 	if hs == nil {
-		s.connectErrors.Inc(now)
+		// Routine probes against a host that is powered off, restarting, or has Connect disabled
+		// are expected in multi-host setups and must not inflate the red 24h server error counter.
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "desktop host offline",
 			"code":  "host_offline",
@@ -841,7 +842,6 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !hs.isStateSynced() {
-		s.connectErrors.Inc(now)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "desktop host syncing state",
 			"code":  "host_syncing",
