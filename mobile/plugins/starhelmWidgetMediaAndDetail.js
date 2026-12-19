@@ -16,6 +16,7 @@ import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
+import android.text.TextUtils
 import android.text.method.LinkMovementMethod
 import android.text.style.BackgroundColorSpan
 import android.text.style.ClickableSpan
@@ -63,23 +64,66 @@ object StarHelmMarkdownRenderer {
         }
     }
 
-    fun isDirectImageSource(url: String): Boolean {
-        val s = url.trim().lowercase()
-        if (s.startsWith("data:image/")) return true
-        if (s.startsWith("http://") || s.startsWith("https://")) {
-            return s.contains(".png") || s.contains(".jpg") || s.contains(".jpeg") ||
-                s.contains(".webp") || s.contains(".gif") || s.contains("image")
+    private data class InlineMediaToken(
+        val range: IntRange,
+        val src: String,
+        val alt: String,
+    )
+
+    fun normalizeLocalFilePath(src: String): String? =
+        StarHelmWidgetStore.normalizeLocalFilePath(src)
+
+    fun isAuthGatedOrProxyRequired(src: String): Boolean {
+        val s = src.trim().lowercase()
+        if (s.isEmpty()) return false
+        if (s.startsWith("dingtalk-media://") ||
+            s.startsWith("source-media:") ||
+            s.startsWith("mediaid=")
+        ) {
+            return true
         }
-        if (s.startsWith("/") && File(url.trim()).exists()) return true
+        val isWinPath = (s.length >= 3 && s[0] in 'a'..'z' && s[1] == ':' && (s[2] == '/' || s[2] == '\\\\')) ||
+            s.startsWith("\\\\\\\\")
+        if (isWinPath) return true
+        return s.contains("devops.aliyun.com") ||
+            s.contains("fileidentifier=") ||
+            s.contains("dida365.com") ||
+            s.contains("ticktick.com") ||
+            s.contains("dingtalk.com") ||
+            s.contains("dingtalk-media://") ||
+            s.contains("oapi.dingtalk") ||
+            s.contains("alidocs.dingtalk")
+    }
+
+    fun isDirectImageSource(url: String, explicitImageSlot: Boolean = false): Boolean {
+        val clean = url.trim()
+        if (clean.isEmpty()) return false
+        val s = clean.lowercase()
+        if (s.startsWith("data:image/")) return true
+        if (normalizeLocalFilePath(clean) != null) return true
+        if (s.startsWith("http://") || s.startsWith("https://")) {
+            if (isAuthGatedOrProxyRequired(clean)) return false
+            if (explicitImageSlot) return true
+            val pathOnly = s.substringBefore('?').substringBefore('#')
+            return pathOnly.endsWith(".png") ||
+                pathOnly.endsWith(".jpg") ||
+                pathOnly.endsWith(".jpeg") ||
+                pathOnly.endsWith(".webp") ||
+                pathOnly.endsWith(".gif") ||
+                pathOnly.endsWith(".bmp") ||
+                pathOnly.endsWith(".avif") ||
+                s.contains("image")
+        }
         return false
     }
 
     fun loadBitmapAsync(source: String, onLoaded: (Bitmap?) -> Unit) {
-        val key = source.trim()
-        if (key.isEmpty()) {
+        val raw = source.trim()
+        if (raw.isEmpty()) {
             onLoaded(null)
             return
         }
+        val key = normalizeLocalFilePath(raw) ?: raw
         synchronized(memCache) {
             memCache[key]?.let {
                 onLoaded(it)
@@ -97,31 +141,43 @@ object StarHelmMarkdownRenderer {
 
     private fun decodeBitmap(src: String): Bitmap? {
         return try {
-            when {
-                src.startsWith("data:image/", ignoreCase = true) -> {
-                    val comma = src.indexOf(',')
-                    if (comma < 0) return null
-                    val b64 = src.substring(comma + 1)
-                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                    decodeSampled(bytes)
+            val clean = src.trim()
+            if (clean.isEmpty()) return null
+            if (clean.startsWith("data:image/", ignoreCase = true)) {
+                val comma = clean.indexOf(',')
+                if (comma < 0) return null
+                val b64 = clean.substring(comma + 1)
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                return decodeSampled(bytes)
+            }
+            val localPath = normalizeLocalFilePath(clean)
+            if (localPath != null) {
+                val f = File(localPath)
+                return if (f.exists() && f.isFile && f.length() > 0L) decodeSampled(f.readBytes()) else null
+            }
+            if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+                if (isAuthGatedOrProxyRequired(clean)) return null
+                val conn = (URL(clean).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 7000
+                    readTimeout = 9000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "StarHelm-Mobile")
                 }
-                src.startsWith("http://", ignoreCase = true) || src.startsWith("https://", ignoreCase = true) -> {
-                    val conn = (URL(src).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 7000
-                        readTimeout = 9000
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "StarHelm-Mobile")
+                return try {
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        null
+                    } else {
+                        conn.inputStream.use { stream ->
+                            val bytes = stream.readBytes()
+                            decodeSampled(bytes)
+                        }
                     }
-                    conn.inputStream.use { stream ->
-                        val bytes = stream.readBytes()
-                        decodeSampled(bytes)
-                    }
-                }
-                else -> {
-                    val f = File(src)
-                    if (f.exists() && f.isFile) decodeSampled(f.readBytes()) else null
+                } finally {
+                    try { conn.disconnect() } catch (_: Exception) {}
                 }
             }
+            null
         } catch (_: Exception) {
             null
         }
@@ -131,6 +187,7 @@ object StarHelmMarkdownRenderer {
         if (bytes.isEmpty()) return null
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
         var sample = 1
         while (opts.outWidth / sample > 2048 || opts.outHeight / sample > 2048) {
             sample *= 2
@@ -139,40 +196,216 @@ object StarHelmMarkdownRenderer {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decOpts)
     }
 
-    fun openMediaTarget(context: Context, taskId: String, target: String, title: String, kind: String) {
+    fun launchAppFilePreview(
+        context: Context,
+        taskId: String,
+        target: String,
+        title: String,
+        kind: String,
+    ) {
         val clean = target.trim()
         if (clean.isEmpty()) return
-        if (kind == "image" && (clean.startsWith("http://", true) || clean.startsWith("https://", true) || clean.startsWith("data:image/", true) || File(clean).exists())) {
-            val i = Intent(context, StarHelmWidgetImageViewerActivity::class.java).apply {
-                putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_SRC, clean)
-                putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_TITLE, title.ifBlank { "图片预览" })
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        val effectiveKind = kind.ifBlank { "file" }
+        val sb = StringBuilder("starhelm://preview-file?kind=")
+            .append(Uri.encode(effectiveKind))
+            .append("&target=").append(Uri.encode(clean))
+            .append("&title=").append(Uri.encode(title.ifBlank { if (effectiveKind == "image") "图片预览" else "文件预览" }))
+        if (taskId.isNotBlank()) {
+            sb.append("&taskId=").append(Uri.encode(taskId))
+        }
+        val i = StarHelmWidgetProvider.mainActivityIntent(context, sb.toString())
+        try { context.startActivity(i) } catch (_: Exception) {}
+    }
+
+    fun openMediaTarget(
+        context: Context,
+        taskId: String,
+        target: String,
+        title: String,
+        kind: String,
+        imageCache: Map<String, String> = emptyMap(),
+        rawTarget: String = "",
+    ) {
+        val clean = target.trim()
+        val originalTarget = rawTarget.trim().ifBlank { clean }
+        if (clean.isEmpty() && originalTarget.isEmpty()) return
+        val displayTitle = title.ifBlank { if (kind == "image") "图片预览" else "文件预览" }
+        if (kind == "image") {
+            val localCached = StarHelmWidgetStore.resolveLocalImagePath(clean, imageCache)
+                ?: StarHelmWidgetStore.resolveLocalImagePath(originalTarget, imageCache)
+            if (localCached != null) {
+                val i = Intent(context, StarHelmWidgetImageViewerActivity::class.java).apply {
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_SRC, localCached)
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_RAW_TARGET, originalTarget)
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_TASK_ID, taskId)
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_TITLE, displayTitle)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                try { context.startActivity(i) } catch (_: Exception) {}
+                return
             }
-            try { context.startActivity(i) } catch (_: Exception) {}
+            if (isDirectImageSource(clean, explicitImageSlot = true)) {
+                val i = Intent(context, StarHelmWidgetImageViewerActivity::class.java).apply {
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_SRC, clean)
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_RAW_TARGET, originalTarget)
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_TASK_ID, taskId)
+                    putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_TITLE, displayTitle)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                try { context.startActivity(i) } catch (_: Exception) {}
+                return
+            }
+            launchAppFilePreview(context, taskId, originalTarget, displayTitle, "image")
             return
         }
-        if (kind == "file" && (clean.startsWith("http://", true) || clean.startsWith("https://", true))) {
+        if (kind == "file" &&
+            (clean.startsWith("http://", true) || clean.startsWith("https://", true)) &&
+            !clean.lowercase().contains("fileidentifier=")
+        ) {
             val i = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
             }
             try { context.startActivity(i) } catch (_: Exception) {}
             return
         }
-        // Encrypted desktop/DingTalk media or local file -> launch StarHelm FilePreviewModal directly!
-        val uri = "starhelm://preview-file?kind=" + Uri.encode(kind) +
-            "&taskId=" + Uri.encode(taskId) +
-            "&target=" + Uri.encode(clean) +
-            "&title=" + Uri.encode(title.ifBlank { if (kind == "image") "图片预览" else "文件预览" })
-        val i = StarHelmWidgetProvider.mainActivityIntent(context, uri)
-        try { context.startActivity(i) } catch (_: Exception) {}
+        // Auth-gated/encrypted desktop/DingTalk/Yunxiao media or local file -> launch StarHelm FilePreviewModal directly!
+        launchAppFilePreview(context, taskId, originalTarget, displayTitle, kind)
+    }
+
+    private fun cleanMarkdownImageTarget(raw: String): String {
+        val t = raw.trim().removePrefix("<").removeSuffix(">").trim()
+        val titleSplit = Regex("^(\\\\S+)\\\\s+[\\\"'].*[\\\"']$").find(t)
+        return titleSplit?.groupValues?.getOrNull(1) ?: t
+    }
+
+    private fun unescapeHtmlAttr(raw: String): String {
+        return raw.trim()
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\\"")
+            .replace("&#39;", "'")
+    }
+
+    private fun findInlineMediaTokens(text: String): List<InlineMediaToken> {
+        val found = ArrayList<InlineMediaToken>()
+        fun overlapsExisting(range: IntRange): Boolean {
+            return found.any { it.range.first <= range.last && range.first <= it.range.last }
+        }
+        fun addIfClear(range: IntRange, src: String, alt: String) {
+            val s = src.trim()
+            if (s.isEmpty() || overlapsExisting(range)) return
+            found.add(InlineMediaToken(range, s, alt.trim().ifBlank { "图片附件" }))
+        }
+
+        // 1. Standard Markdown images: ![alt](url)
+        for (m in Regex("!\\\\[([^\\\\]]*)\\\\]\\\\(([^)]+)\\\\)").findAll(text)) {
+            val alt = m.groupValues[1].trim().ifBlank { "图片附件" }
+            val src = cleanMarkdownImageTarget(m.groupValues[2])
+            addIfClear(m.range, src, alt)
+        }
+
+        // 2. HTML <img ... src="..." ...>
+        val imgSrcRegex = Regex("\\\\bsrc\\\\s*=\\\\s*(?:\\\"([^\\\"]+)\\\"|'([^']+)'|([^\\\\s>]+))", RegexOption.IGNORE_CASE)
+        val imgAltRegex = Regex("\\\\balt\\\\s*=\\\\s*(?:\\\"([^\\\"]*)\\\"|'([^']*)')", RegexOption.IGNORE_CASE)
+        for (m in Regex("<img\\\\b[^>]*>", RegexOption.IGNORE_CASE).findAll(text)) {
+            val tag = m.value
+            val srcM = imgSrcRegex.find(tag) ?: continue
+            val rawSrc = srcM.groupValues[1].ifBlank { srcM.groupValues[2].ifBlank { srcM.groupValues[3] } }
+            val src = unescapeHtmlAttr(rawSrc)
+            val altM = imgAltRegex.find(tag)
+            val alt = altM?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }.orEmpty().ifBlank { "图片" }
+            addIfClear(m.range, src, alt)
+        }
+
+        // 3. DingTalk [图片消息](mediaId=...) or [xxx.png](mediaId=...)
+        for (m in Regex("\\\\[([^\\\\]]+)\\\\]\\\\s*\\\\(mediaId=([^)]+)\\\\)", RegexOption.IGNORE_CASE).findAll(text)) {
+            val label = m.groupValues[1].trim().ifBlank { "钉钉图片消息" }
+            val mediaId = m.groupValues[2].trim()
+            if (mediaId.isNotEmpty()) {
+                addIfClear(m.range, "dingtalk-media://\$mediaId", label)
+            }
+        }
+
+        // 4. DingTalk [图片] mediaId: xxx or [图片消息] mediaId=xxx
+        for (m in Regex("\\\\[图片(?:消息)?\\\\]\\\\s*mediaId\\\\s*[:=]\\\\s*([^\\\\s,;\\\\)\\\\]]+)", RegexOption.IGNORE_CASE).findAll(text)) {
+            val mediaId = m.groupValues[1].trim()
+            if (mediaId.isNotEmpty()) {
+                addIfClear(m.range, "dingtalk-media://\$mediaId", "钉钉图片")
+            }
+        }
+
+        // 5. Obsidian embed ![[img.png]] or ![[folder/img.png|alias]]
+        for (m in Regex("!\\\\[\\\\[([^\\\\]|]+)(?:\\\\|([^\\\\]]*))?\\\\]\\\\]").findAll(text)) {
+            val target = m.groupValues[1].trim()
+            val alias = m.groupValues[2].trim()
+            val fileName = target.substringAfterLast('/').substringAfterLast('\\\\').ifBlank { target }
+            val label = if (alias.isNotEmpty() && !alias.matches(Regex("^\\\\d+(?:x\\\\d+)?$"))) alias else fileName
+            addIfClear(m.range, target, label.ifBlank { "图片附件" })
+        }
+
+        // 6. Bare dingtalk-media://...
+        for (m in Regex("dingtalk-media://[^\\\\s\\\\)\\\\]>\\\"']+", RegexOption.IGNORE_CASE).findAll(text)) {
+            addIfClear(m.range, m.value.trim(), "钉钉图片")
+        }
+
+        found.sortBy { it.range.first }
+        return found
+    }
+
+    private fun renderSegmentsInto(
+        context: Context,
+        container: LinearLayout,
+        text: String,
+        taskId: String,
+        baseTextSizeSp: Float,
+        textColor: Int,
+        imageCache: Map<String, String>,
+        strikeAll: Boolean = false,
+    ) {
+        val tokens = findInlineMediaTokens(text)
+        if (tokens.isEmpty()) {
+            val sp = parseInlineSpans(context, text, taskId, imageCache)
+            if (strikeAll && sp.isNotEmpty()) {
+                sp.setSpan(StrikethroughSpan(), 0, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            container.addView(makeStyledTextView(context, sp, baseTextSizeSp, textColor))
+            return
+        }
+        var cursor = 0
+        for (tok in tokens) {
+            if (tok.range.first > cursor) {
+                val before = text.substring(cursor, tok.range.first).trim()
+                if (before.isNotEmpty()) {
+                    val sp = parseInlineSpans(context, before, taskId, imageCache)
+                    if (strikeAll && sp.isNotEmpty()) {
+                        sp.setSpan(StrikethroughSpan(), 0, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    container.addView(makeStyledTextView(context, sp, baseTextSizeSp, textColor))
+                }
+            }
+            container.addView(buildInlineImageCard(context, taskId, tok.src, tok.alt, imageCache, tok.src))
+            cursor = tok.range.last + 1
+        }
+        if (cursor < text.length) {
+            val after = text.substring(cursor).trim()
+            if (after.isNotEmpty()) {
+                val sp = parseInlineSpans(context, after, taskId, imageCache)
+                if (strikeAll && sp.isNotEmpty()) {
+                    sp.setSpan(StrikethroughSpan(), 0, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                container.addView(makeStyledTextView(context, sp, baseTextSizeSp, textColor))
+            }
+        }
     }
 
     fun renderInto(
         context: Context,
         container: LinearLayout,
         markdown: String,
-        taskId: String,
+        taskId: String = "",
         baseTextSizeSp: Float = 14f,
+        imageCache: Map<String, String> = emptyMap(),
     ) {
         val raw = markdown.replace("\\r\\n", "\\n").replace("\\r", "\\n").trim()
         if (raw.isEmpty()) return
@@ -226,39 +459,23 @@ object StarHelmMarkdownRenderer {
                 continue
             }
 
-            // 3. Standalone Markdown image ![alt](url)
-            val imgMatch = Regex("^!\\\\[([^\\\\]]*)\\\\]\\\\(([^)]+)\\\\)$").find(trimmed)
-            if (imgMatch != null) {
-                val alt = imgMatch.groupValues[1].ifBlank { "图片附件" }
-                val src = imgMatch.groupValues[2].trim()
-                container.addView(buildInlineImageCard(context, taskId, src, alt))
-                i++
-                continue
-            }
-
-            // 4. DingTalk [图片消息](mediaId=...) or standalone [图片消息] + next line (mediaId=...)
-            val dtImgInline = Regex("\\\\[图片消息\\\\]\\\\s*\\\\((mediaId=[^)]+)\\\\)").find(trimmed)
-            if (dtImgInline != null) {
-                val mediaId = dtImgInline.groupValues[1].removePrefix("mediaId=").trim()
-                container.addView(buildInlineImageCard(context, taskId, "dingtalk-media://\$mediaId", "钉钉图片消息"))
-                i++
-                continue
-            }
-            if (trimmed == "[图片消息]" && i + 1 < lines.size && lines[i + 1].trim().startsWith("(mediaId=")) {
+            // 3. Two-line DingTalk [图片消息] + next line (mediaId=...)
+            if ((trimmed == "[图片消息]" || trimmed == "[图片]") && i + 1 < lines.size && lines[i + 1].trim().startsWith("(mediaId=")) {
                 val m2 = Regex("mediaId=([^)\\\\s]+)").find(lines[i + 1])
                 val mediaId = m2?.groupValues?.getOrNull(1).orEmpty()
                 if (mediaId.isNotEmpty()) {
-                    container.addView(buildInlineImageCard(context, taskId, "dingtalk-media://\$mediaId", "钉钉图片消息"))
+                    val dtTarget = "dingtalk-media://\$mediaId"
+                    container.addView(buildInlineImageCard(context, taskId, dtTarget, "钉钉图片消息", imageCache, dtTarget))
                     val restAfter = lines[i + 1].replaceFirst(Regex("^\\\\(mediaId=[^)]+\\\\)\\\\s*"), "").trim()
                     if (restAfter.isNotEmpty()) {
-                        container.addView(makeStyledTextView(context, parseInlineSpans(context, restAfter, taskId), baseTextSizeSp, Color.parseColor("#D8E0EE")))
+                        renderSegmentsInto(context, container, restAfter, taskId, baseTextSizeSp, Color.parseColor("#D8E0EE"), imageCache)
                     }
                     i += 2
                     continue
                 }
             }
 
-            // 5. Headings # / ## / ### / ####
+            // 4. Headings # / ## / ### / ####
             val headMatch = Regex("^(#{1,4})\\\\s+(.+)$").find(trimmed)
             if (headMatch != null) {
                 val level = headMatch.groupValues[1].length
@@ -268,7 +485,7 @@ object StarHelmMarkdownRenderer {
                     2 -> baseTextSizeSp + 2f
                     else -> baseTextSizeSp + 1f
                 }
-                val tv = makeStyledTextView(context, parseInlineSpans(context, content, taskId), sp, Color.parseColor("#F8FAFC")).apply {
+                val tv = makeStyledTextView(context, parseInlineSpans(context, content, taskId, imageCache), sp, Color.parseColor("#F8FAFC")).apply {
                     typeface = Typeface.DEFAULT_BOLD
                     setPadding(0, dp(context, 7), 0, dp(context, 3))
                 }
@@ -277,7 +494,7 @@ object StarHelmMarkdownRenderer {
                 continue
             }
 
-            // 6. Blockquote > ...
+            // 5. Blockquote > ... (supports embedded images inside blockquotes)
             if (trimmed.startsWith(">")) {
                 val qLines = ArrayList<String>()
                 while (i < lines.size && lines[i].trim().startsWith(">")) {
@@ -298,16 +515,31 @@ object StarHelmMarkdownRenderer {
                         rightMargin = dp(context, 8)
                     }
                 })
-                qRow.addView(makeStyledTextView(context, parseInlineSpans(context, qLines.joinToString("\\n"), taskId), baseTextSizeSp - 0.5f, Color.parseColor("#CBD5E1")))
+                val hasMedia = qLines.any { findInlineMediaTokens(it).isNotEmpty() }
+                if (hasMedia) {
+                    val qCol = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    for (ql in qLines) {
+                        if (ql.isNotEmpty()) {
+                            renderSegmentsInto(context, qCol, ql, taskId, baseTextSizeSp - 0.5f, Color.parseColor("#CBD5E1"), imageCache)
+                        }
+                    }
+                    qRow.addView(qCol)
+                } else {
+                    qRow.addView(makeStyledTextView(context, parseInlineSpans(context, qLines.joinToString("\\n"), taskId, imageCache), baseTextSizeSp - 0.5f, Color.parseColor("#CBD5E1")))
+                }
                 container.addView(qRow)
                 continue
             }
 
-            // 7. Checklist - [ ] / - [x]
+            // 6. Checklist - [ ] / - [x] (supports embedded images inside checklist items)
             val chkMatch = Regex("^[-*]\\\\s+\\\\[([ xX])\\\\]\\\\s+(.+)$").find(trimmed)
             if (chkMatch != null) {
                 val done = chkMatch.groupValues[1].equals("x", ignoreCase = true)
                 val bodyTxt = chkMatch.groupValues[2]
+                val itemColor = if (done) Color.parseColor("#8C95A8") else Color.parseColor("#D8E0EE")
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(dp(context, 2), dp(context, 2), 0, dp(context, 3))
@@ -318,15 +550,24 @@ object StarHelmMarkdownRenderer {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, baseTextSizeSp)
                     setPadding(0, 0, dp(context, 7), 0)
                 })
-                val sp = parseInlineSpans(context, bodyTxt, taskId)
-                if (done) sp.setSpan(StrikethroughSpan(), 0, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                row.addView(makeStyledTextView(context, sp, baseTextSizeSp, if (done) Color.parseColor("#8C95A8") else Color.parseColor("#D8E0EE")))
+                if (findInlineMediaTokens(bodyTxt).isNotEmpty()) {
+                    val col = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    renderSegmentsInto(context, col, bodyTxt, taskId, baseTextSizeSp, itemColor, imageCache, strikeAll = done)
+                    row.addView(col)
+                } else {
+                    val sp = parseInlineSpans(context, bodyTxt, taskId, imageCache)
+                    if (done) sp.setSpan(StrikethroughSpan(), 0, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    row.addView(makeStyledTextView(context, sp, baseTextSizeSp, itemColor))
+                }
                 container.addView(row)
                 i++
                 continue
             }
 
-            // 8. Bullet / Numbered list
+            // 7. Bullet / Numbered list (supports embedded images inside list items)
             val bulletMatch = Regex("^([-*•]|\\\\d+\\\\.)\\\\s+(.+)$").find(trimmed)
             if (bulletMatch != null) {
                 val rawMark = bulletMatch.groupValues[1]
@@ -343,13 +584,22 @@ object StarHelmMarkdownRenderer {
                     typeface = Typeface.DEFAULT_BOLD
                     setPadding(0, 0, dp(context, 7), 0)
                 })
-                row.addView(makeStyledTextView(context, parseInlineSpans(context, bodyTxt, taskId), baseTextSizeSp, Color.parseColor("#D8E0EE")))
+                if (findInlineMediaTokens(bodyTxt).isNotEmpty()) {
+                    val col = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    renderSegmentsInto(context, col, bodyTxt, taskId, baseTextSizeSp, Color.parseColor("#D8E0EE"), imageCache)
+                    row.addView(col)
+                } else {
+                    row.addView(makeStyledTextView(context, parseInlineSpans(context, bodyTxt, taskId, imageCache), baseTextSizeSp, Color.parseColor("#D8E0EE")))
+                }
                 container.addView(row)
                 i++
                 continue
             }
 
-            // 9. Markdown Table (| a | b |)
+            // 8. Markdown Table (| a | b |)
             if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
                 val tableRows = ArrayList<List<String>>()
                 while (i < lines.size && lines[i].trim().startsWith("|") && lines[i].trim().endsWith("|")) {
@@ -376,7 +626,7 @@ object StarHelmMarkdownRenderer {
                         }
                         cols.forEach { cellTxt ->
                             rView.addView(TextView(context).apply {
-                                text = parseInlineSpans(context, cellTxt, taskId)
+                                text = parseInlineSpans(context, cellTxt, taskId, imageCache)
                                 setTextColor(if (rIdx == 0) Color.parseColor("#F8FAFC") else Color.parseColor("#CBD5E1"))
                                 typeface = if (rIdx == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                                 setTextSize(TypedValue.COMPLEX_UNIT_SP, baseTextSizeSp - 1f)
@@ -392,21 +642,8 @@ object StarHelmMarkdownRenderer {
                 continue
             }
 
-            // 10. Regular paragraph (also catches inline ![alt](url) embedded inside text)
-            val embeddedImg = Regex("!\\\\[([^\\\\]]*)\\\\]\\\\(([^)]+)\\\\)").find(trimmed)
-            if (embeddedImg != null) {
-                val before = trimmed.substring(0, embeddedImg.range.first).trim()
-                val after = trimmed.substring(embeddedImg.range.last + 1).trim()
-                if (before.isNotEmpty()) {
-                    container.addView(makeStyledTextView(context, parseInlineSpans(context, before, taskId), baseTextSizeSp, Color.parseColor("#D8E0EE")))
-                }
-                container.addView(buildInlineImageCard(context, taskId, embeddedImg.groupValues[2].trim(), embeddedImg.groupValues[1].ifBlank { "图片" }))
-                if (after.isNotEmpty()) {
-                    container.addView(makeStyledTextView(context, parseInlineSpans(context, after, taskId), baseTextSizeSp, Color.parseColor("#D8E0EE")))
-                }
-            } else {
-                container.addView(makeStyledTextView(context, parseInlineSpans(context, trimmed, taskId), baseTextSizeSp, Color.parseColor("#D8E0EE")))
-            }
+            // 9. Regular paragraph (supports multiple inline images, HTML <img>, DingTalk media & Obsidian embeds)
+            renderSegmentsInto(context, container, trimmed, taskId, baseTextSizeSp, Color.parseColor("#D8E0EE"), imageCache)
             i++
         }
     }
@@ -426,7 +663,63 @@ object StarHelmMarkdownRenderer {
         }
     }
 
-    fun buildInlineImageCard(context: Context, taskId: String, src: String, alt: String): View {
+    private fun buildCompactImageFallbackRow(context: Context, label: String, subtitle: String): LinearLayout {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(context, 4), dp(context, 4), dp(context, 4), dp(context, 4))
+        }
+        row.addView(TextView(context).apply {
+            text = "🖼"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setPadding(0, 0, dp(context, 8), 0)
+        })
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(context).apply {
+            text = label
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        textCol.addView(TextView(context).apply {
+            text = subtitle
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        row.addView(textCol)
+        row.addView(TextView(context).apply {
+            text = "查看 ›"
+            setTextColor(Color.parseColor("#60A5FA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(context, 6), 0, 0, 0)
+        })
+        return row
+    }
+
+    fun buildInlineImageCard(
+        context: Context,
+        taskId: String,
+        src: String,
+        alt: String,
+        imageCache: Map<String, String> = emptyMap(),
+        rawTarget: String = "",
+    ): View {
+        val cleanSrc = src.trim()
+        val fallbackTarget = rawTarget.trim().ifBlank { cleanSrc }
+        val label = alt.ifBlank { "图片附件" }
+        val localPath = StarHelmWidgetStore.resolveLocalImagePath(cleanSrc, imageCache)
+            ?: StarHelmWidgetStore.resolveLocalImagePath(fallbackTarget, imageCache)
+        val cachedOrSrc = localPath ?: imageCache[cleanSrc]?.trim()?.ifBlank { null } ?: cleanSrc
+        val canLoadDirectly = localPath != null || isDirectImageSource(cachedOrSrc, explicitImageSlot = true)
+
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg(context, Color.parseColor("#161E2E"), 12, Color.parseColor("#2A4C8DFF"), 1)
@@ -434,78 +727,117 @@ object StarHelmMarkdownRenderer {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(context, 5); bottomMargin = dp(context, 6) }
-            setOnClickListener { openMediaTarget(context, taskId, src, alt, "image") }
+            setOnClickListener {
+                openMediaTarget(context, taskId, cachedOrSrc, label, "image", imageCache, fallbackTarget)
+            }
         }
-        if (isDirectImageSource(src)) {
+        if (canLoadDirectly) {
             val iv = ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 background = roundBg(context, Color.parseColor("#0D111A"), 8)
                 clipToOutline = true
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(context, 164))
             }
-            box.addView(iv)
-            loadBitmapAsync(src) { bmp ->
-                if (bmp != null) iv.setImageBitmap(bmp)
-            }
-            box.addView(TextView(context).apply {
-                text = "🖼 \$alt · 点击查看大图（缩放 / 旋转 / 拖动）"
+            val captionTv = TextView(context).apply {
+                text = "🖼 \$label · 点击查看大图（缩放 / 旋转 / 拖动）"
                 setTextColor(Color.parseColor("#93C5FD"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(dp(context, 2), dp(context, 6), dp(context, 2), 0)
-            })
-        } else {
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(context, 4), dp(context, 4), dp(context, 4), dp(context, 4))
             }
-            row.addView(TextView(context).apply {
-                text = "🖼"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                setPadding(0, 0, dp(context, 8), 0)
-            })
-            row.addView(TextView(context).apply {
-                text = alt.ifBlank { "图片附件" }
-                setTextColor(Color.parseColor("#E2E8F0"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = Typeface.DEFAULT_BOLD
-                isSingleLine = true
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            row.addView(TextView(context).apply {
-                text = "查看大图 ›"
-                setTextColor(Color.parseColor("#60A5FA"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            box.addView(row)
+            val fallbackRow = buildCompactImageFallbackRow(context, label, "点击在星舵中查看原图").apply {
+                visibility = View.GONE
+            }
+            box.addView(iv)
+            box.addView(captionTv)
+            box.addView(fallbackRow)
+            loadBitmapAsync(cachedOrSrc) { bmp ->
+                if (bmp != null) {
+                    iv.setImageBitmap(bmp)
+                    iv.visibility = View.VISIBLE
+                    captionTv.visibility = View.VISIBLE
+                    fallbackRow.visibility = View.GONE
+                } else {
+                    iv.visibility = View.GONE
+                    captionTv.visibility = View.GONE
+                    fallbackRow.visibility = View.VISIBLE
+                    box.setOnClickListener {
+                        launchAppFilePreview(context, taskId, fallbackTarget, label, "image")
+                    }
+                }
+            }
+        } else {
+            box.addView(buildCompactImageFallbackRow(context, label, "点击在星舵中查看"))
+            box.setOnClickListener {
+                openMediaTarget(context, taskId, fallbackTarget, label, "image", imageCache, fallbackTarget)
+            }
         }
         return box
     }
 
-    /**
-     * Parses inline Markdown spans cleanly with zero raw token leakage:
-     * **bold**, __bold__, *italic*, \`code\`, ~~strike~~, [label](url), and bare https:// URLs.
-     */
-    fun parseInlineSpans(context: Context, input: String, taskId: String): SpannableStringBuilder {
-        // Close or strip dangling unclosed bold/code markers caused by server-side truncation (e.g. "**老版 Ap…")
-        val normalized = input
-            .replace(Regex("\\\\*\\\\*([^*]+?)([…\\\\.]{1,3})$")) { m -> "**" + m.groupValues[1] + "**" + m.groupValues[2] }
-            .replace(Regex("\`([^\`]+?)([…\\\\.]{1,3})$")) { m -> "\`" + m.groupValues[1] + "\`" + m.groupValues[2] }
-        val tokenRegex = Regex(
-            "(\\\\[([^\\\\]]+)\\\\]\\\\(([^)]+)\\\\))|" +
-                "(\\\\*\\\\*([^*]+)\\\\*\\\\*)|" +
-                "(__([^_]+)__)|" +
-                "(\`([^\`]+)\`)|" +
-                "(~~([^~]+)~~)|" +
-                "(\\\\*([^*\\\\s][^*]*?)\\\\*)|" +
-                "(https?://[^\\\\s)\\\\]>]+)"
-        )
-        val sb = SpannableStringBuilder()
+    private fun normalizeTruncatedInlineSpans(input: String): String {
+        if (!input.endsWith("…")) return input
+        var out = input
+        // Only close dangling backtick when total backtick count is odd AND string was truncated with …
+        if (out.count { it == '\`' } % 2 == 1) {
+            val lastTick = out.lastIndexOf('\`')
+            val ellIdx = out.length - 1
+            if (lastTick >= 0 && lastTick + 1 < ellIdx) {
+                out = out.substring(0, ellIdx) + "\`…"
+            }
+        }
+        // Only close dangling ** when total ** count is odd AND string was truncated with …
+        val boldCount = Regex("\\\\*\\\\*").findAll(out).count()
+        if (boldCount % 2 == 1) {
+            val lastBold = out.lastIndexOf("**")
+            val ellIdx = out.length - 1
+            if (lastBold >= 0 && lastBold + 2 < ellIdx) {
+                out = out.substring(0, ellIdx) + "**…"
+            }
+        }
+        return out
+    }
+
+    private fun applyColorIfUnset(sb: SpannableStringBuilder, start: Int, end: Int, color: Int) {
+        if (start >= end) return
+        val existing = sb.getSpans(start, end, ForegroundColorSpan::class.java)
+            .map { sb.getSpanStart(it) to sb.getSpanEnd(it) }
+            .filter { it.first < it.second }
+            .sortedBy { it.first }
+        var cursor = start
+        for ((s, e) in existing) {
+            val segEnd = s.coerceAtMost(end)
+            if (cursor < segEnd) {
+                sb.setSpan(ForegroundColorSpan(color), cursor, segEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (e > cursor) cursor = e
+        }
+        if (cursor < end) {
+            sb.setSpan(ForegroundColorSpan(color), cursor, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+
+    private val inlineTokenRegex = Regex(
+        "(\\\\[([^\\\\]]+)\\\\]\\\\(([^)]+)\\\\))|" +
+            "(\\\\*\\\\*((?:\`[^\`]+\`|(?!\\\\*\\\\*).)+?)\\\\*\\\\*)|" +
+            "(__((?:\`[^\`]+\`|(?!__).)+?)__)|" +
+            "(\`([^\`]+)\`)|" +
+            "(~~((?:\`[^\`]+\`|(?!~~).)+?)~~)|" +
+            "(\\\\*((?:\`[^\`]+\`|[^\\\\s*])(?:(?:\`[^\`]+\`|[^*])*?(?:\`[^\`]+\`|[^\\\\s*]))?)\\\\*)|" +
+            "(https?://[^\\\\s)\\\\]>]+)"
+    )
+
+    private fun appendInlineSpans(
+        sb: SpannableStringBuilder,
+        context: Context,
+        input: String,
+        taskId: String,
+        imageCache: Map<String, String>,
+        depth: Int,
+    ) {
         var last = 0
-        for (m in tokenRegex.findAll(normalized)) {
+        for (m in inlineTokenRegex.findAll(input)) {
             if (m.range.first > last) {
-                sb.append(normalized.substring(last, m.range.first).replace("**", ""))
+                sb.append(input.substring(last, m.range.first).replace("**", ""))
             }
             val start = sb.length
             when {
@@ -513,11 +845,15 @@ object StarHelmMarkdownRenderer {
                     // [label](url)
                     val label = m.groupValues[2]
                     val url = m.groupValues[3].trim()
-                    sb.append(label)
-                    val isImg = isDirectImageSource(url)
+                    if (depth < 4) {
+                        appendInlineSpans(sb, context, label, taskId, imageCache, depth + 1)
+                    } else {
+                        sb.append(label)
+                    }
+                    val isImg = StarHelmWidgetStore.resolveLocalImagePath(url, imageCache) != null || isDirectImageSource(url)
                     sb.setSpan(object : ClickableSpan() {
                         override fun onClick(widget: View) {
-                            openMediaTarget(context, taskId, url, label, if (isImg) "image" else "file")
+                            openMediaTarget(context, taskId, url, label, if (isImg) "image" else "file", imageCache)
                         }
                         override fun updateDrawState(ds: TextPaint) {
                             ds.color = Color.parseColor("#60A5FA")
@@ -526,14 +862,24 @@ object StarHelmMarkdownRenderer {
                     }, start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 m.groups[4] != null -> {
-                    sb.append(m.groupValues[5])
+                    val inner = m.groupValues[5]
+                    if (depth < 4) {
+                        appendInlineSpans(sb, context, inner, taskId, imageCache, depth + 1)
+                    } else {
+                        sb.append(inner)
+                    }
                     sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(ForegroundColorSpan(Color.parseColor("#F8FAFC")), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    applyColorIfUnset(sb, start, sb.length, Color.parseColor("#F8FAFC"))
                 }
                 m.groups[6] != null -> {
-                    sb.append(m.groupValues[7])
+                    val inner = m.groupValues[7]
+                    if (depth < 4) {
+                        appendInlineSpans(sb, context, inner, taskId, imageCache, depth + 1)
+                    } else {
+                        sb.append(inner)
+                    }
                     sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(ForegroundColorSpan(Color.parseColor("#F8FAFC")), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    applyColorIfUnset(sb, start, sb.length, Color.parseColor("#F8FAFC"))
                 }
                 m.groups[8] != null -> {
                     sb.append(" ").append(m.groupValues[9]).append(" ")
@@ -542,21 +888,31 @@ object StarHelmMarkdownRenderer {
                     sb.setSpan(ForegroundColorSpan(Color.parseColor("#93C5FD")), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 m.groups[10] != null -> {
-                    sb.append(m.groupValues[11])
+                    val inner = m.groupValues[11]
+                    if (depth < 4) {
+                        appendInlineSpans(sb, context, inner, taskId, imageCache, depth + 1)
+                    } else {
+                        sb.append(inner)
+                    }
                     sb.setSpan(StrikethroughSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(ForegroundColorSpan(Color.parseColor("#8C95A8")), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    applyColorIfUnset(sb, start, sb.length, Color.parseColor("#8C95A8"))
                 }
                 m.groups[12] != null -> {
-                    sb.append(m.groupValues[13])
+                    val inner = m.groupValues[13]
+                    if (depth < 4) {
+                        appendInlineSpans(sb, context, inner, taskId, imageCache, depth + 1)
+                    } else {
+                        sb.append(inner)
+                    }
                     sb.setSpan(StyleSpan(Typeface.ITALIC), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 m.groups[14] != null -> {
                     val url = m.groupValues[14]
                     sb.append(url)
-                    val isImg = isDirectImageSource(url)
+                    val isImg = StarHelmWidgetStore.resolveLocalImagePath(url, imageCache) != null || isDirectImageSource(url)
                     sb.setSpan(object : ClickableSpan() {
                         override fun onClick(widget: View) {
-                            openMediaTarget(context, taskId, url, url, if (isImg) "image" else "file")
+                            openMediaTarget(context, taskId, url, url, if (isImg) "image" else "file", imageCache)
                         }
                         override fun updateDrawState(ds: TextPaint) {
                             ds.color = Color.parseColor("#60A5FA")
@@ -567,9 +923,25 @@ object StarHelmMarkdownRenderer {
             }
             last = m.range.last + 1
         }
-        if (last < normalized.length) {
-            sb.append(normalized.substring(last).replace("**", ""))
+        if (last < input.length) {
+            sb.append(input.substring(last).replace("**", ""))
         }
+    }
+
+    /**
+     * Parses inline Markdown spans cleanly with zero raw token leakage:
+     * **bold**, __bold__, *italic*, \`code\`, ~~strike~~, [label](url), and bare https:// URLs.
+     * Supports nested inline \`code\` inside bold / italic / strikethrough spans.
+     */
+    fun parseInlineSpans(
+        context: Context,
+        input: String,
+        taskId: String = "",
+        imageCache: Map<String, String> = emptyMap(),
+    ): SpannableStringBuilder {
+        val normalized = normalizeTruncatedInlineSpans(input)
+        val sb = SpannableStringBuilder()
+        appendInlineSpans(sb, context, normalized, taskId, imageCache, 0)
         return sb
     }
 }
@@ -615,11 +987,15 @@ class StarHelmWidgetImageViewerActivity : Activity() {
     companion object {
         const val EXTRA_IMAGE_SRC = "image_src"
         const val EXTRA_IMAGE_TITLE = "image_title"
+        const val EXTRA_IMAGE_RAW_TARGET = "image_raw_target"
+        const val EXTRA_IMAGE_TASK_ID = "image_task_id"
     }
 
     private lateinit var imageCanvas: ZoomRotateImageView
     private lateinit var zoomPctTv: TextView
     private lateinit var loader: ProgressBar
+    private lateinit var errorBox: LinearLayout
+    private lateinit var bottomWrap: FrameLayout
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
@@ -636,12 +1012,18 @@ class StarHelmWidgetImageViewerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val src = intent?.getStringExtra(EXTRA_IMAGE_SRC).orEmpty()
+        val rawSrc = intent?.getStringExtra(EXTRA_IMAGE_SRC).orEmpty().trim()
+        val rawTarget = intent?.getStringExtra(EXTRA_IMAGE_RAW_TARGET).orEmpty().trim().ifBlank { rawSrc }
+        val taskId = intent?.getStringExtra(EXTRA_IMAGE_TASK_ID).orEmpty().trim()
         val title = intent?.getStringExtra(EXTRA_IMAGE_TITLE).orEmpty().ifBlank { "图片预览" }
-        if (src.isBlank()) {
+        if (rawSrc.isBlank() && rawTarget.isBlank()) {
             finish()
             return
         }
+        val imageCache = StarHelmWidgetStore.loadImageCache(this)
+        val resolvedSrc = StarHelmWidgetStore.resolveLocalImagePath(rawSrc, imageCache)
+            ?: StarHelmWidgetStore.resolveLocalImagePath(rawTarget, imageCache)
+            ?: rawSrc
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#F00A0D14"))
@@ -660,6 +1042,79 @@ class StarHelmWidgetImageViewerActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER)
         }
         root.addView(loader)
+
+        // Clean error fallback view with "在星舵中打开" button
+        errorBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            background = roundBg(Color.parseColor("#E6141B29"), 18, Color.parseColor("#2A4C8DFF"), 1)
+            setPadding(dp(24), dp(22), dp(24), dp(20))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            ).apply {
+                leftMargin = dp(28)
+                rightMargin = dp(28)
+            }
+        }
+        errorBox.addView(TextView(this).apply {
+            text = "🖼"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(8))
+        })
+        errorBox.addView(TextView(this).apply {
+            text = "当前无法在小组件内直接加载该图片"
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        })
+        errorBox.addView(TextView(this).apply {
+            text = "图片可能需要登录态、代理访问或链接已过期"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(16))
+        })
+        val errBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        errBtnRow.addView(TextView(this).apply {
+            text = "在星舵中打开"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#2563EB"), 12)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(10) }
+            setOnClickListener {
+                StarHelmMarkdownRenderer.launchAppFilePreview(
+                    this@StarHelmWidgetImageViewerActivity,
+                    taskId,
+                    rawTarget,
+                    title,
+                    "image"
+                )
+                finish()
+            }
+        })
+        errBtnRow.addView(TextView(this).apply {
+            text = "关闭"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#1E293B"), 12, Color.parseColor("#28FFFFFF"), 1)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setOnClickListener { finish() }
+        })
+        errorBox.addView(errBtnRow)
+        root.addView(errorBox)
 
         // Top Bar
         val topBar = LinearLayout(this).apply {
@@ -691,7 +1146,7 @@ class StarHelmWidgetImageViewerActivity : Activity() {
         root.addView(topBar)
 
         // Bottom Interactive Action Bar: － | 100% | ＋ | ↺ | ↻ | 复位
-        val bottomWrap = FrameLayout(this).apply {
+        bottomWrap = FrameLayout(this).apply {
             setPadding(dp(16), dp(8), dp(16), dp(22))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
@@ -745,12 +1200,17 @@ class StarHelmWidgetImageViewerActivity : Activity() {
 
         setContentView(root)
 
-        StarHelmMarkdownRenderer.loadBitmapAsync(src) { bmp ->
+        StarHelmMarkdownRenderer.loadBitmapAsync(resolvedSrc) { bmp ->
             loader.visibility = View.GONE
             if (bmp != null) {
+                imageCanvas.visibility = View.VISIBLE
+                bottomWrap.visibility = View.VISIBLE
+                errorBox.visibility = View.GONE
                 imageCanvas.setLoadedBitmap(bmp)
             } else {
-                Toast.makeText(this, "图片加载失败", Toast.LENGTH_SHORT).show()
+                imageCanvas.visibility = View.GONE
+                bottomWrap.visibility = View.GONE
+                errorBox.visibility = View.VISIBLE
             }
         }
     }
@@ -961,6 +1421,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
     private lateinit var undoMsgTv: TextView
     private lateinit var doneBtn: TextView
     private lateinit var openFullBtn: TextView
+    private lateinit var confettiOverlay: StarHelmConfettiOverlayView
 
     private var downX = 0f
     private var downY = 0f
@@ -1199,13 +1660,21 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         btnRow.addView(openFullBtn)
         cardContainer.addView(btnRow)
 
+        confettiOverlay = StarHelmConfettiOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         scrim.addView(cardContainer)
+        scrim.addView(confettiOverlay)
         setContentView(scrim)
         bindCurrentTask()
     }
 
     override fun onDestroy() {
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (::confettiOverlay.isInitialized) confettiOverlay.clearAnimations()
         super.onDestroy()
     }
 
@@ -1323,6 +1792,29 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         val item = taskList.getOrNull(currentIdx) ?: return
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+
+        StarHelmCelebrationFx.vibrateSuccess(this)
+        if (::confettiOverlay.isInitialized) {
+            val (cx, cy) = StarHelmCelebrationFx.viewCenterInOverlay(doneBtn, confettiOverlay)
+            confettiOverlay.burst(cx, cy, showCheckRipple = true)
+        }
+        doneBtn.animate().cancel()
+        doneBtn.scaleX = 0.92f
+        doneBtn.scaleY = 0.92f
+        doneBtn.animate()
+            .scaleX(1.04f)
+            .scaleY(1.04f)
+            .setDuration(110L)
+            .setInterpolator(DecelerateInterpolator(2f))
+            .withEndAction {
+                doneBtn.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(130L)
+                    .setInterpolator(DecelerateInterpolator(1.8f))
+                    .start()
+            }
+            .start()
 
         lastCompletedItem = item
         lastCompletedIndex = currentIdx
@@ -1917,6 +2409,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         bodyContent.addView(metaCard)
 
         // 5. AI Progress Summary — Full Native Markdown Rendering (ZERO raw ** or ###!)
+        val imageCache = StarHelmWidgetStore.loadImageCache(this)
         if (item.latestSummary.isNotBlank()) {
             val aiCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1936,7 +2429,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             aiCard.addView(makeHairlineDivider().apply {
                 (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(8)
             })
-            StarHelmMarkdownRenderer.renderInto(this, aiCard, item.latestSummary, item.id, 14f)
+            StarHelmMarkdownRenderer.renderInto(this, aiCard, item.latestSummary, item.id, 14f, imageCache)
             bodyContent.addView(aiCard)
         }
 
@@ -1960,7 +2453,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             descCard.addView(makeHairlineDivider().apply {
                 (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(8)
             })
-            StarHelmMarkdownRenderer.renderInto(this, descCard, item.description, item.id, 14f)
+            StarHelmMarkdownRenderer.renderInto(this, descCard, item.description, item.id, 14f, imageCache)
             bodyContent.addView(descCard)
         }
 
@@ -1984,8 +2477,22 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             for (att in item.attachments) {
                 val isImg = att.kind == "image" || att.mimeType.startsWith("image/", true)
                 if (isImg) {
-                    val imgSrc = att.previewUrl.ifBlank { att.target }
-                    attCard.addView(StarHelmMarkdownRenderer.buildInlineImageCard(this, item.id, imgSrc, att.name.ifBlank { "图片附件" }))
+                    val rawImgTarget = att.target.ifBlank { att.previewUrl }
+                    val effectiveSrc = StarHelmWidgetStore.resolveLocalImagePath(att.previewUrl, imageCache)
+                        ?: StarHelmWidgetStore.resolveLocalImagePath(att.target, imageCache)
+                        ?: imageCache[att.previewUrl]?.trim()?.ifBlank { null }
+                        ?: imageCache[att.target]?.trim()?.ifBlank { null }
+                        ?: att.previewUrl.ifBlank { att.target }
+                    attCard.addView(
+                        StarHelmMarkdownRenderer.buildInlineImageCard(
+                            this,
+                            item.id,
+                            effectiveSrc,
+                            att.name.ifBlank { "图片附件" },
+                            imageCache,
+                            rawImgTarget,
+                        )
+                    )
                 } else {
                     val fRow = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -1996,7 +2503,14 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                         ).apply { bottomMargin = dp(6) }
                         setOnClickListener {
-                            StarHelmMarkdownRenderer.openMediaTarget(this@StarHelmWidgetTaskDetailActivity, item.id, att.target, att.name, "file")
+                            StarHelmMarkdownRenderer.openMediaTarget(
+                                this@StarHelmWidgetTaskDetailActivity,
+                                item.id,
+                                att.target,
+                                att.name,
+                                "file",
+                                imageCache,
+                            )
                         }
                     }
                     fRow.addView(TextView(this).apply {
@@ -2039,8 +2553,528 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 }
 `;
 
+// ---------------------------------------------------------------------------
+// 4. StarHelmWidgetCelebration.kt — Shared 60/120fps Confetti Physics, Crisp
+//    Dual-Pulse Haptic Feedback & Zero-Flicker Transparent Home-Screen Overlay
+// ---------------------------------------------------------------------------
+const WIDGET_CELEBRATION_FX_KT = `package dev.starhelm.mobile.widget
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.drawable.ColorDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.random.Random
+
+/**
+ * Shared haptic & coordinate helpers for task completion celebrations across
+ * all Android Home Screen widgets and translucent floating overlay activities.
+ */
+object StarHelmCelebrationFx {
+
+    fun vibrateSuccess(context: Context) {
+        try {
+            val hapticDisabled = try {
+                Settings.System.getInt(
+                    context.contentResolver,
+                    Settings.System.HAPTIC_FEEDBACK_ENABLED,
+                    1
+                ) == 0
+            } catch (_: Throwable) {
+                false
+            }
+            if (hapticDisabled) return
+
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator == null || !vibrator.hasVibrator()) return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val timings = longArrayOf(0L, 18L, 48L, 28L)
+                val effect = if (vibrator.hasAmplitudeControl()) {
+                    VibrationEffect.createWaveform(timings, intArrayOf(0, 190, 0, 255), -1)
+                } else {
+                    VibrationEffect.createWaveform(timings, -1)
+                }
+                vibrator.vibrate(effect)
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(32L)
+            }
+        } catch (_: Throwable) {
+            // Gracefully ignore missing vibrator hardware, OEM policies, or permission exceptions
+        }
+    }
+
+    fun viewCenterInOverlay(target: View, overlay: View): Pair<Float, Float> {
+        val targetLoc = IntArray(2)
+        val overlayLoc = IntArray(2)
+        target.getLocationInWindow(targetLoc)
+        overlay.getLocationInWindow(overlayLoc)
+        val cx = (targetLoc[0] - overlayLoc[0]) + target.width * 0.5f
+        val cy = (targetLoc[1] - overlayLoc[1]) + target.height * 0.5f
+        return Pair(cx, cy)
+    }
+}
+
+/**
+ * Hardware-friendly 60/120Hz confetti & emerald check-ripple canvas aligned 1:1 with
+ * StarHelm Desktop's celebration physics (ui/app.js).
+ * - Never intercepts touches or steals focus.
+ * - Supports overlapping multi-bursts without interrupting in-flight particles.
+ */
+class StarHelmConfettiOverlayView(context: Context) : View(context) {
+
+    companion object {
+        private const val KIND_RIBBON = 0
+        private const val KIND_DOT = 1
+        private const val KIND_STAR = 2
+        private const val PARTICLES_PER_BURST = 56
+        private const val MAX_PARTICLES = 180
+        private val PALETTE = intArrayOf(
+            0xFF34D399.toInt(),
+            0xFF60A5FA.toInt(),
+            0xFFFBBF24.toInt(),
+            0xFFF472B6.toInt(),
+            0xFFA78BFA.toInt(),
+            0xFFF8FAFC.toInt(),
+            0xFF2DD4BF.toInt()
+        )
+    }
+
+    private class Particle(
+        var x: Float,
+        var y: Float,
+        var vx: Float,
+        var vy: Float,
+        val size: Float,
+        val ratio: Float,
+        val color: Int,
+        var rot: Float,
+        val vrot: Float,
+        var tilt: Float,
+        val vtilt: Float,
+        val drag: Float,
+        val grav: Float,
+        var life: Float,
+        val maxLife: Float,
+        val kind: Int
+    )
+
+    private class CheckRipple(
+        val x: Float,
+        val y: Float,
+        var life: Float = 0f,
+        val ringMaxLife: Float = 0.38f,
+        val badgeMaxLife: Float = 0.52f
+    )
+
+    private val density = resources.displayMetrics.density.coerceAtLeast(1f)
+    private val rng = Random(SystemClock.uptimeMillis())
+    private val particles = ArrayList<Particle>(128)
+    private val ripples = ArrayList<CheckRipple>(6)
+    private val finishCallbacks = ArrayList<() -> Unit>(4)
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.WHITE
+    }
+    private val starPath = Path()
+    private val checkPath = Path()
+
+    private var running = false
+    private var lastFrameMs = 0L
+
+    init {
+        isClickable = false
+        isFocusable = false
+        isFocusableInTouchMode = false
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        elevation = 64f * density
+        outlineProvider = null
+        setWillNotDraw(false)
+    }
+
+    override fun onTouchEvent(event: MotionEvent?): Boolean = false
+
+    fun burst(
+        originX: Float,
+        originY: Float,
+        showCheckRipple: Boolean = true,
+        onAllFinished: (() -> Unit)? = null
+    ) {
+        if (onAllFinished != null) {
+            finishCallbacks.add(onAllFinished)
+        }
+        if (showCheckRipple) {
+            ripples.add(CheckRipple(originX, originY))
+            if (ripples.size > 6) ripples.removeAt(0)
+        }
+
+        val overflow = (particles.size + PARTICLES_PER_BURST) - MAX_PARTICLES
+        if (overflow > 0) {
+            particles.subList(0, overflow.coerceAtMost(particles.size)).clear()
+        }
+
+        val twoPi = (2.0 * PI).toFloat()
+        for (i in 0 until PARTICLES_PER_BURST) {
+            val spread = (PI * 1.45) * (rng.nextDouble() - 0.5) - (PI / 2.0)
+            val speed = (220f + rng.nextFloat() * 350f) * density
+            val kind = when {
+                i % 5 == 0 -> KIND_STAR
+                i % 3 == 0 -> KIND_DOT
+                else -> KIND_RIBBON
+            }
+            val size = if (kind == KIND_DOT) {
+                (3.0f + rng.nextFloat() * 2.5f) * density
+            } else {
+                (5.5f + rng.nextFloat() * 4.5f) * density
+            }
+            particles.add(
+                Particle(
+                    x = originX + (rng.nextFloat() - 0.5f) * 34f * density,
+                    y = originY + (rng.nextFloat() - 0.5f) * 16f * density,
+                    vx = (cos(spread) * speed).toFloat(),
+                    vy = (sin(spread) * speed).toFloat() - (50f + rng.nextFloat() * 115f) * density,
+                    size = size,
+                    ratio = 0.45f + rng.nextFloat() * 0.4f,
+                    color = PALETTE[i % PALETTE.size],
+                    rot = rng.nextFloat() * 360f,
+                    vrot = (rng.nextFloat() - 0.5f) * 630f,
+                    tilt = rng.nextFloat() * twoPi,
+                    vtilt = 5f + rng.nextFloat() * 7f,
+                    drag = 0.982f + rng.nextFloat() * 0.01f,
+                    grav = (580f + rng.nextFloat() * 240f) * density,
+                    life = 0f,
+                    maxLife = 1.05f + rng.nextFloat() * 0.35f,
+                    kind = kind
+                )
+            )
+        }
+
+        if (!running) {
+            running = true
+            lastFrameMs = SystemClock.uptimeMillis()
+            postInvalidateOnAnimation()
+        }
+    }
+
+    fun clearAnimations() {
+        running = false
+        particles.clear()
+        ripples.clear()
+        finishCallbacks.clear()
+    }
+
+    override fun onDetachedFromWindow() {
+        clearAnimations()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (!running && particles.isEmpty() && ripples.isEmpty()) return
+
+        val now = SystemClock.uptimeMillis()
+        val dt = ((now - lastFrameMs) / 1000f).coerceIn(0.004f, 0.04f)
+        lastFrameMs = now
+
+        // 1. Emerald expanding glow ring & elastic checkmark badge
+        for (i in ripples.size - 1 downTo 0) {
+            val r = ripples[i]
+            r.life += dt
+            if (r.life >= r.badgeMaxLife && r.life >= r.ringMaxLife) {
+                ripples.removeAt(i)
+                continue
+            }
+
+            if (r.life < r.ringMaxLife) {
+                val rp = (r.life / r.ringMaxLife).coerceIn(0f, 1f)
+                val inv = 1f - rp
+                val ease = 1f - inv * inv * inv
+                val radius = (10f + 32f * ease) * density
+
+                fillPaint.color = 0xFF34D399.toInt()
+                fillPaint.alpha = (inv * inv * 52f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(r.x, r.y, radius * 0.85f, fillPaint)
+
+                ringPaint.color = 0xFF34D399.toInt()
+                ringPaint.alpha = (inv * 235f).toInt().coerceIn(0, 255)
+                ringPaint.strokeWidth = (3.2f * (1f - rp * 0.65f)) * density
+                canvas.drawCircle(r.x, r.y, radius, ringPaint)
+            }
+
+            if (r.life < r.badgeMaxLife) {
+                val scale = when {
+                    r.life < 0.16f -> {
+                        val t = (r.life / 0.16f).coerceIn(0f, 1f)
+                        val easeOut = 1f - (1f - t) * (1f - t)
+                        0.40f + (1.15f - 0.40f) * easeOut
+                    }
+                    r.life < 0.28f -> {
+                        val t = ((r.life - 0.16f) / 0.12f).coerceIn(0f, 1f)
+                        1.15f + (1.00f - 1.15f) * t
+                    }
+                    else -> {
+                        val t = ((r.life - 0.28f) / (r.badgeMaxLife - 0.28f)).coerceIn(0f, 1f)
+                        1.00f - 0.08f * t
+                    }
+                }
+                val alpha = when {
+                    r.life < 0.08f -> (r.life / 0.08f).coerceIn(0f, 1f)
+                    r.life < 0.34f -> 1f
+                    else -> (1f - (r.life - 0.34f) / (r.badgeMaxLife - 0.34f)).coerceIn(0f, 1f)
+                }
+                val alphaInt = (alpha * 255f).toInt().coerceIn(0, 255)
+                val badgeR = 13f * density
+
+                canvas.save()
+                canvas.translate(r.x, r.y)
+                canvas.scale(scale, scale)
+
+                fillPaint.color = 0xFF10B981.toInt()
+                fillPaint.alpha = alphaInt
+                canvas.drawCircle(0f, 0f, badgeR, fillPaint)
+
+                ringPaint.color = 0xFF6EE7B7.toInt()
+                ringPaint.alpha = (alphaInt * 0.85f).toInt().coerceIn(0, 255)
+                ringPaint.strokeWidth = 1.4f * density
+                canvas.drawCircle(0f, 0f, badgeR, ringPaint)
+
+                checkPath.reset()
+                checkPath.moveTo(-5.0f * density, 0.3f * density)
+                checkPath.lineTo(-1.3f * density, 4.1f * density)
+                checkPath.lineTo(5.6f * density, -3.7f * density)
+                checkPaint.color = Color.WHITE
+                checkPaint.alpha = alphaInt
+                checkPaint.strokeWidth = 2.4f * density
+                canvas.drawPath(checkPath, checkPaint)
+
+                canvas.restore()
+            }
+        }
+
+        // 2. Confetti particles (4-point stars, dots & 3D tumbling ribbons)
+        val dt60 = (dt * 60f).toDouble()
+        for (i in particles.size - 1 downTo 0) {
+            val p = particles[i]
+            p.life += dt
+            if (p.life >= p.maxLife) {
+                particles.removeAt(i)
+                continue
+            }
+
+            val dragFactor = p.drag.toDouble().pow(dt60).toFloat()
+            p.vx *= dragFactor
+            p.vy = p.vy * dragFactor + p.grav * dt
+            p.x += p.vx * dt + sin(p.tilt) * 26f * density * dt
+            p.y += p.vy * dt
+            p.rot += p.vrot * dt
+            p.tilt += p.vtilt * dt
+
+            val prog = (p.life / p.maxLife).coerceIn(0f, 1f)
+            val alpha = when {
+                prog < 0.12f -> prog / 0.12f
+                prog <= 0.55f -> 1f
+                else -> {
+                    val t = (prog - 0.55f) / 0.45f
+                    (1f - t * t).coerceIn(0f, 1f)
+                }
+            }
+            val alphaInt = (alpha * 255f).toInt().coerceIn(0, 255)
+            if (alphaInt <= 1) continue
+
+            fillPaint.color = p.color
+            fillPaint.alpha = alphaInt
+
+            canvas.save()
+            canvas.translate(p.x, p.y)
+            canvas.rotate(p.rot)
+            when (p.kind) {
+                KIND_DOT -> {
+                    canvas.drawCircle(0f, 0f, p.size * 0.55f, fillPaint)
+                }
+                KIND_STAR -> {
+                    val r = p.size * 0.65f
+                    starPath.reset()
+                    starPath.moveTo(0f, -r)
+                    starPath.quadTo(0f, 0f, r, 0f)
+                    starPath.quadTo(0f, 0f, 0f, r)
+                    starPath.quadTo(0f, 0f, -r, 0f)
+                    starPath.quadTo(0f, 0f, 0f, -r)
+                    starPath.close()
+                    canvas.drawPath(starPath, fillPaint)
+                }
+                else -> {
+                    val w = p.size
+                    val h = (p.size * p.ratio * abs(cos(p.tilt))).coerceAtLeast(2f * density)
+                    canvas.drawRect(-w * 0.5f, -h * 0.5f, w * 0.5f, h * 0.5f, fillPaint)
+                }
+            }
+            canvas.restore()
+        }
+
+        if (particles.isNotEmpty() || ripples.isNotEmpty()) {
+            postInvalidateOnAnimation()
+        } else {
+            running = false
+            if (finishCallbacks.isNotEmpty()) {
+                val pending = ArrayList(finishCallbacks)
+                finishCallbacks.clear()
+                post {
+                    for (cb in pending) cb()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Fully transparent, non-focusable, click-through overlay Activity used when the user
+ * ticks off a task directly on an Android Home Screen AppWidget.
+ * - Zero dimming, zero transition flicker, zero input blocking on Android 12-17 / Samsung One UI.
+ * - singleTop + onNewIntent stacks consecutive rapid taps seamlessly on one canvas.
+ */
+class StarHelmWidgetCelebrateActivity : Activity() {
+
+    companion object {
+        const val EXTRA_ORIGIN_X = "extra_origin_x"
+        const val EXTRA_ORIGIN_Y = "extra_origin_y"
+        private const val SAFETY_FINISH_MS = 1650L
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var confettiOverlay: StarHelmConfettiOverlayView
+    private var safetyFinishRunnable: Runnable? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+        configureOverlayWindow()
+
+        confettiOverlay = StarHelmConfettiOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        setContentView(confettiOverlay)
+        triggerFromIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        triggerFromIntent(intent)
+    }
+
+    override fun onDestroy() {
+        safetyFinishRunnable?.let { mainHandler.removeCallbacks(it) }
+        safetyFinishRunnable = null
+        if (::confettiOverlay.isInitialized) {
+            confettiOverlay.clearAnimations()
+        }
+        super.onDestroy()
+    }
+
+    override fun finish() {
+        safetyFinishRunnable?.let { mainHandler.removeCallbacks(it) }
+        safetyFinishRunnable = null
+        super.finish()
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+    }
+
+    private fun configureOverlayWindow() {
+        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        window.setDimAmount(0f)
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = lp
+        }
+    }
+
+    private fun scheduleSafetyFinish() {
+        safetyFinishRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (!isFinishing && !isDestroyed) finish()
+        }
+        safetyFinishRunnable = r
+        mainHandler.postDelayed(r, SAFETY_FINISH_MS)
+    }
+
+    private fun triggerFromIntent(srcIntent: Intent?) {
+        scheduleSafetyFinish()
+        val rawX = srcIntent?.getFloatExtra(EXTRA_ORIGIN_X, -1f) ?: -1f
+        val rawY = srcIntent?.getFloatExtra(EXTRA_ORIGIN_Y, -1f) ?: -1f
+
+        confettiOverlay.post {
+            if (isFinishing || isDestroyed) return@post
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val w = if (confettiOverlay.width > 0) confettiOverlay.width.toFloat() else resources.displayMetrics.widthPixels.toFloat()
+            val h = if (confettiOverlay.height > 0) confettiOverlay.height.toFloat() else resources.displayMetrics.heightPixels.toFloat()
+
+            val originX: Float
+            val originY: Float
+            if (rawX > 0f && rawY > 0f) {
+                val loc = IntArray(2)
+                confettiOverlay.getLocationOnScreen(loc)
+                originX = (rawX - loc[0]).coerceIn(16f * density, (w - 16f * density).coerceAtLeast(16f * density))
+                originY = (rawY - loc[1]).coerceIn(32f * density, (h - 32f * density).coerceAtLeast(32f * density))
+            } else {
+                originX = w * 0.28f
+                originY = h * 0.45f
+            }
+
+            confettiOverlay.burst(originX, originY, showCheckRipple = true) {
+                if (!isFinishing && !isDestroyed) finish()
+            }
+        }
+    }
+}
+`;
+
 module.exports = {
   WIDGET_MARKDOWN_RENDERER_KT,
   WIDGET_IMAGE_VIEWER_ACTIVITY_KT,
   WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT,
+  WIDGET_CELEBRATION_FX_KT,
 };

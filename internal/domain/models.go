@@ -751,6 +751,11 @@ type DesktopWidgetConfig struct {
 	Width              int    `json:"width"`
 	Height             int    `json:"height"`
 	HasBounds          bool   `json:"hasBounds,omitempty"`
+	CreateX            int    `json:"createX,omitempty"`
+	CreateY            int    `json:"createY,omitempty"`
+	CreateWidth        int    `json:"createWidth,omitempty"`
+	CreateHeight       int    `json:"createHeight,omitempty"`
+	HasCreateBounds    bool   `json:"hasCreateBounds,omitempty"`
 	DueReminderEnabled bool   `json:"dueReminderEnabled"`
 }
 
@@ -830,18 +835,32 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 	}
 	if out.DrawerWidth < 280 {
 		out.DrawerWidth = 380
-	} else if out.DrawerWidth > 720 {
-		out.DrawerWidth = 720
+	} else if out.DrawerWidth > 960 {
+		out.DrawerWidth = 960
 	}
 	if out.Width < 300 {
 		out.Width = 380
-	} else if out.Width > 1200 {
-		out.Width = 1200
+	} else if out.Width > 2400 {
+		out.Width = 2400
 	}
 	if out.Height < 320 {
 		out.Height = 620
-	} else if out.Height > 1200 {
-		out.Height = 1200
+	} else if out.Height > 1800 {
+		out.Height = 1800
+	}
+	if out.CreateWidth > 0 {
+		if out.CreateWidth < 480 {
+			out.CreateWidth = 480
+		} else if out.CreateWidth > 2200 {
+			out.CreateWidth = 2200
+		}
+	}
+	if out.CreateHeight > 0 {
+		if out.CreateHeight < 420 {
+			out.CreateHeight = 420
+		} else if out.CreateHeight > 1600 {
+			out.CreateHeight = 1600
+		}
 	}
 	return out
 }

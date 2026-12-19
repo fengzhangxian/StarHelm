@@ -17,9 +17,10 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
+import { usePreview } from '../context/PreviewContext';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton, LiquidBackdrop } from './LiquidGlass';
-import { MarkdownView } from './MarkdownView';
+import { InlinePreviewImage, MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot } from '../utils/media';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
@@ -129,12 +130,15 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onConvertTask,
   onConvertAuto,
 }: ChatMessageRowProps) {
+  const { openFilePreview } = usePreview();
   const isUser = msg.role === 'user';
   const durStr = fmtChatDuration(msg.durationMs);
   const footMeta = [msg.engine || 'AI 助手', durStr, msg.stopped ? '已停止' : ''].filter(Boolean).join(' · ');
+  const imgAttachments = (msg.attachments || []).filter(a => a.isImage && a.path);
+  const otherAttachments = (msg.attachments || []).filter(a => !(a.isImage && a.path));
   return (
     <View style={[styles.msgRow, isUser ? styles.msgUser : styles.msgAssistant]}>
-      {isUser && ((msg.refs && msg.refs.length > 0) || (msg.attachments && msg.attachments.length > 0)) && (
+      {isUser && ((msg.refs && msg.refs.length > 0) || otherAttachments.length > 0) && (
         <View style={styles.refWrap}>
           {(msg.refs || []).map((r, ri) => (
             <View key={`${r.kind}:${r.id}:${ri}`} style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
@@ -143,11 +147,42 @@ const ChatMessageRow = memo(function ChatMessageRow({
               </Text>
             </View>
           ))}
-          {(msg.attachments || []).map((a, ai) => (
-            <View key={`${a.id || a.name}:${ai}`} style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-              <Text style={{ color: theme.text2, fontSize: 10.5 }}>
-                {a.isImage ? '🖼' : '📎'} {a.name}
-              </Text>
+          {otherAttachments.map((a, ai) =>
+            a.path ? (
+              <Pressable
+                key={`${a.id || a.name}:${ai}`}
+                onPress={() => openFilePreview(a.path!, { title: a.name, baseDir: repoPath || undefined })}
+                style={({ pressed }) => [
+                  styles.refPill,
+                  { backgroundColor: theme.sub, borderColor: theme.accentBorder, opacity: pressed ? 0.78 : 1 },
+                ]}
+              >
+                <Ionicons name="document-text-outline" size={12} color={theme.accent} />
+                <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '600' }} numberOfLines={1}>
+                  {a.name}
+                </Text>
+              </Pressable>
+            ) : (
+              <View key={`${a.id || a.name}:${ai}`} style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <Text style={{ color: theme.text2, fontSize: 10.5 }}>
+                  {a.isImage ? '🖼' : '📎'} {a.name}
+                </Text>
+              </View>
+            ),
+          )}
+        </View>
+      )}
+      {isUser && imgAttachments.length > 0 && (
+        <View style={styles.chatImgWrap}>
+          {imgAttachments.map((a, ai) => (
+            <View key={`${a.id || a.name}:img:${ai}`} style={styles.chatImgThumbBox}>
+              <InlinePreviewImage
+                theme={theme}
+                target={a.path!}
+                alt={a.name}
+                baseDir={repoPath || undefined}
+                compact
+              />
             </View>
           ))}
         </View>
@@ -253,6 +288,7 @@ function ChatModalInner({
   onJumpToTask,
 }: ChatModalProps) {
   const insets = useSafeAreaInsets();
+  const { openImagePreview } = usePreview();
   const scrollRef = useRef<ScrollView | null>(null);
   const nearBottomRef = useRef(true);
 
@@ -1000,12 +1036,29 @@ function ChatModalInner({
                           ) : (
                             <>
                               <Pressable
-                                style={{ flex: 1, minWidth: 0 }}
+                                style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6 }}
                                 onPress={() => { setEditingQueuedId(qm.id); setEditingQueuedText(qm.content || ''); }}
                               >
-                                <Text style={{ color: theme.text1, fontSize: 12 }} numberOfLines={1}>
+                                <Text style={{ color: theme.text1, fontSize: 12, flex: 1 }} numberOfLines={1}>
                                   {qm.content || '（附件消息）'}
                                 </Text>
+                                {qm.attachments && qm.attachments.length > 0 ? (
+                                  <View
+                                    style={[
+                                      styles.queueAttBadge,
+                                      { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                                    ]}
+                                  >
+                                    <Ionicons
+                                      name={qm.attachments.some(a => a.isImage) ? 'image-outline' : 'attach-outline'}
+                                      size={11}
+                                      color={theme.accent}
+                                    />
+                                    <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+                                      {qm.attachments.length}
+                                    </Text>
+                                  </View>
+                                ) : null}
                               </Pressable>
                               {queuedMessages.length > 1 && (
                                 <>
@@ -1067,14 +1120,29 @@ function ChatModalInner({
                     </Pressable>
                   ))}
                   {pendingImgs.map((img, i) => (
-                    <Pressable
+                    <View
                       key={img.id}
-                      onPress={() => setPendingImgs(prev => prev.filter((_, idx) => idx !== i))}
-                      style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                      style={[styles.refPill, { backgroundColor: theme.sub, borderColor: theme.border, paddingRight: 6 }]}
                     >
-                      <Image source={{ uri: img.previewUri }} style={{ width: 16, height: 16, borderRadius: 3 }} />
-                      <Text style={{ color: theme.text2, fontSize: 11.5 }}>{img.name} ×</Text>
-                    </Pressable>
+                      <Pressable
+                        accessibilityLabel={`预览待发图片 ${img.name}`}
+                        onPress={() => openImagePreview(img.previewUri, { title: img.name })}
+                        style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
+                      >
+                        <Image source={{ uri: img.previewUri }} style={{ width: 18, height: 18, borderRadius: 4 }} />
+                        <Text style={{ color: theme.text2, fontSize: 11.5, maxWidth: 110 }} numberOfLines={1}>
+                          {img.name}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityLabel="移除待发图片"
+                        onPress={() => setPendingImgs(prev => prev.filter((_, idx) => idx !== i))}
+                        hitSlop={8}
+                        style={{ paddingLeft: 2 }}
+                      >
+                        <Ionicons name="close-circle" size={14} color={theme.text3} />
+                      </Pressable>
+                    </View>
                   ))}
                 </ScrollView>
               )}
@@ -1481,6 +1549,26 @@ const styles = StyleSheet.create({
     maxWidth: '100%',
   },
   refWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 5, justifyContent: 'flex-end' },
+  chatImgWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    justifyContent: 'flex-end',
+    maxWidth: '86%',
+  },
+  chatImgThumbBox: {
+    width: 170,
+    maxWidth: '100%',
+  },
+  queueAttBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   refPill: {
     flexDirection: 'row',
     alignItems: 'center',

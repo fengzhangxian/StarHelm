@@ -51,12 +51,18 @@ type WidgetOptions struct {
 	FontSize      string `json:"fontSize,omitempty"`
 	ThemeMode     string `json:"themeMode,omitempty"`
 	ShowCompleted bool   `json:"showCompleted"`
-	X             int    `json:"x"`
-	Y             int    `json:"y"`
-	Width         int    `json:"width"`
-	Height        int    `json:"height"`
-	HasBounds     bool   `json:"hasBounds,omitempty"`
-	ColorMode     string `json:"colorMode,omitempty"`
+	X               int    `json:"x"`
+	Y               int    `json:"y"`
+	Width           int    `json:"width"`
+	Height          int    `json:"height"`
+	HasBounds       bool   `json:"hasBounds,omitempty"`
+	CreateX         int    `json:"createX,omitempty"`
+	CreateY         int    `json:"createY,omitempty"`
+	CreateWidth     int    `json:"createWidth,omitempty"`
+	CreateHeight    int    `json:"createHeight,omitempty"`
+	HasCreateBounds bool   `json:"hasCreateBounds,omitempty"`
+	BoundsExplicit  bool   `json:"-"`
+	ColorMode       string `json:"colorMode,omitempty"`
 }
 
 func normalizeWidgetPinMode(raw string) string {
@@ -80,13 +86,13 @@ func shouldForwardEventToWidget(ev string) bool {
 func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
 	if w < 300 {
 		w = 380
-	} else if w > 1200 {
-		w = 1200
+	} else if w > 2400 {
+		w = 2400
 	}
 	if h < 320 {
 		h = 620
-	} else if h > 1200 {
-		h = 1200
+	} else if h > 1800 {
+		h = 1800
 	}
 	primary := mygo.Screen.PrimaryDisplay()
 	wa := primary.WorkArea
@@ -121,7 +127,7 @@ func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
 		iy1 := maxInt(y, a.Y)
 		ix2 := minInt(x+w, a.X+a.Width)
 		iy2 := minInt(y+h, a.Y+a.Height)
-		if ix2-ix1 >= 120 && iy2-iy1 >= 80 {
+		if ix2-ix1 >= 80 && iy2-iy1 >= 60 {
 			return x, y, w, h
 		}
 	}
@@ -152,13 +158,139 @@ func maxInt(a, b int) int {
 }
 
 func clampDetailWidthDIP(w int) int {
-	if w < 300 {
-		return 400
+	if w < 280 {
+		return 380
 	}
-	if w > 720 {
-		return 720
+	if w > 960 {
+		return 960
 	}
 	return w
+}
+
+// CurrentWidgetBounds returns the latest known live bounds (and detail drawer width) of the desktop widget.
+func (c *Controller) CurrentWidgetBounds() (x, y, w, h int, hasBounds bool, drawerW int) {
+	if c == nil {
+		return 0, 0, 0, 0, false, 0
+	}
+	c.widgetMu.Lock()
+	defer c.widgetMu.Unlock()
+	return c.widgetCfg.X, c.widgetCfg.Y, c.widgetCfg.Width, c.widgetCfg.Height, c.widgetCfg.HasBounds, c.widgetDetailW
+}
+
+// flushWidgetGeometryMain captures live bounds from open widget windows and persists them synchronously
+// (or asynchronously when syncSave is false) so closing/quitting right after a drag or resize never loses geometry.
+// Must be called on the main thread.
+func (c *Controller) flushWidgetGeometryMain(syncSave bool) {
+	if c == nil {
+		return
+	}
+	var (
+		hasMain           bool
+		mx, my, mw, mh    int
+		mainCB            func(x, y, w, h int)
+		hasDetail         bool
+		detailW           int
+		detailCB          func(width int)
+		hasCreate         bool
+		cx, cy, cw, ch    int
+		createCB          func(x, y, w, h int)
+	)
+
+	c.widgetMu.Lock()
+	if c.widgetBoundTmr != nil {
+		c.widgetBoundTmr.Stop()
+		c.widgetBoundTmr = nil
+	}
+	if c.widgetDetailBoundTmr != nil {
+		c.widgetDetailBoundTmr.Stop()
+		c.widgetDetailBoundTmr = nil
+	}
+	if c.widgetCreateBoundTmr != nil {
+		c.widgetCreateBoundTmr.Stop()
+		c.widgetCreateBoundTmr = nil
+	}
+	modalExtraW := c.widgetModalExtraW
+	modalExtraH := c.widgetModalExtraH
+	modalSide := c.widgetModalSide
+	detailOpen := c.widgetDetailOpen
+	createOpen := c.widgetCreateOpen
+	createMax := c.widgetCreateMax
+	suppressActive := time.Now().Before(c.widgetSuppressUntil)
+	mainCB = c.onWidgetBounds
+	detailCB = c.onWidgetDetailWidth
+	createCB = c.onWidgetCreateBounds
+	c.widgetMu.Unlock()
+
+	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && !suppressActive {
+		b := ww.Bounds()
+		if modalExtraW > 0 {
+			b.Width -= modalExtraW
+			if modalSide == "left" {
+				b.X += modalExtraW
+			}
+		}
+		if modalExtraH > 0 {
+			b.Height -= modalExtraH
+		}
+		if b.Width >= 280 && b.Height >= 280 {
+			mx, my, mw, mh = b.X, b.Y, b.Width, b.Height
+			hasMain = true
+			c.widgetMu.Lock()
+			c.widgetCfg.X = mx
+			c.widgetCfg.Y = my
+			c.widgetCfg.Width = mw
+			c.widgetCfg.Height = mh
+			c.widgetCfg.HasBounds = true
+			c.widgetMu.Unlock()
+		}
+	}
+	if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() && detailOpen && !suppressActive {
+		b := wd.Bounds()
+		if b.Width >= 280 && b.Width <= 960 {
+			detailW = b.Width
+			hasDetail = true
+			c.widgetMu.Lock()
+			c.widgetDetailW = detailW
+			c.widgetCfg.DrawerWidth = detailW
+			c.widgetMu.Unlock()
+		}
+	}
+	if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && createOpen && !createMax {
+		b := wc.Bounds()
+		if b.Width >= 480 && b.Height >= 420 {
+			cx, cy, cw, ch = b.X, b.Y, b.Width, b.Height
+			hasCreate = true
+			c.widgetMu.Lock()
+			c.widgetCreateUserX = cx
+			c.widgetCreateUserY = cy
+			c.widgetCreateUserW = cw
+			c.widgetCreateUserH = ch
+			c.widgetCreateHasPos = true
+			c.widgetMu.Unlock()
+		}
+	}
+
+	if hasMain && mainCB != nil {
+		if syncSave {
+			mainCB(mx, my, mw, mh)
+		} else {
+			go mainCB(mx, my, mw, mh)
+		}
+	}
+	if hasDetail && detailCB != nil {
+		if syncSave {
+			detailCB(detailW)
+		} else {
+			go detailCB(detailW)
+		}
+	}
+	if hasCreate && createCB != nil {
+		if syncSave {
+			createCB(cx, cy, cw, ch)
+		} else {
+			go createCB(cx, cy, cw, ch)
+		}
+	}
 }
 
 // findWidgetDisplayWorkArea returns the DIP work area of the monitor containing the rect's center.
@@ -238,10 +370,10 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 		Y:                 initialBounds.Y,
 		Width:             clampDetailWidthDIP(initialBounds.Width),
 		Height:            maxInt(320, initialBounds.Height),
-		MinWidth:          300,
+		MinWidth:          280,
 		MinHeight:         320,
-		MaxWidth:          760,
-		MaxHeight:         1200,
+		MaxWidth:          960,
+		MaxHeight:         1800,
 		Frameless:         true,
 		Transparent:       true,
 		DisableShadow:     true,
@@ -293,9 +425,20 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 			return
 		}
 		b := wd.Bounds()
-		if b.Width >= 280 && b.Width <= 760 {
+		if b.Width >= 280 && b.Width <= 960 {
 			c.widgetDetailW = b.Width
 			c.widgetCfg.DrawerWidth = b.Width
+			if c.widgetDetailBoundTmr != nil {
+				c.widgetDetailBoundTmr.Stop()
+			}
+			cb := c.onWidgetDetailWidth
+			savedW := b.Width
+			c.widgetDetailBoundTmr = time.AfterFunc(220*time.Millisecond, func() {
+				if c.quitting.Load() || cb == nil {
+					return
+				}
+				cb(savedW)
+			})
 		}
 		c.widgetMu.Unlock()
 	})
@@ -375,17 +518,17 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 		curOpts := c.widgetCfg
 		w := c.widgetDetailW
 		if existingWd := c.widgetDetailWin.Load(); existingWd != nil && !existingWd.IsDestroyed() && c.widgetDetailOpen {
-			if curW := existingWd.Bounds().Width; curW >= 300 {
+			if curW := existingWd.Bounds().Width; curW >= 280 {
 				w = curW
 			}
 		}
-		if w < 300 {
-			if drawerW >= 300 {
+		if w < 280 {
+			if drawerW >= 280 {
 				w = drawerW
-			} else if curOpts.DrawerWidth >= 300 {
+			} else if curOpts.DrawerWidth >= 280 {
 				w = curOpts.DrawerWidth
 			} else {
-				w = 400
+				w = 380
 			}
 		}
 		prefSide := ""
@@ -461,6 +604,21 @@ func (c *Controller) CloseWidgetDetail() {
 	}
 	mygo.RunOnMain(func() {
 		if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() {
+			b := wd.Bounds()
+			if b.Width >= 280 && b.Width <= 960 {
+				c.widgetMu.Lock()
+				c.widgetDetailW = b.Width
+				c.widgetCfg.DrawerWidth = b.Width
+				if c.widgetDetailBoundTmr != nil {
+					c.widgetDetailBoundTmr.Stop()
+					c.widgetDetailBoundTmr = nil
+				}
+				cb := c.onWidgetDetailWidth
+				c.widgetMu.Unlock()
+				if cb != nil {
+					go cb(b.Width)
+				}
+			}
 			wd.Hide()
 			if c.widgetDetailTrusted.Load() {
 				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:detail-closed", Payload: nil})
@@ -472,8 +630,8 @@ func (c *Controller) CloseWidgetDetail() {
 	})
 }
 
-// computeCreateBounds centers a generous resizable New Task window on the active monitor work area.
-// Remembers user-resized dimensions across opens while keeping the window comfortably centered.
+// computeCreateBounds restores user-positioned/resized New Task window geometry across opens and restarts,
+// or centers a generous resizable New Task window on the active monitor work area when unset or off-screen.
 func (c *Controller) computeCreateBounds() (mygo.Rectangle, mygo.Rectangle) {
 	var ref mygo.Rectangle
 	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() {
@@ -481,16 +639,34 @@ func (c *Controller) computeCreateBounds() (mygo.Rectangle, mygo.Rectangle) {
 	}
 	wa := findWidgetDisplayWorkArea(ref)
 	c.widgetMu.Lock()
+	ux, uy := c.widgetCreateUserX, c.widgetCreateUserY
 	uw, uh := c.widgetCreateUserW, c.widgetCreateUserH
+	hasPos := c.widgetCreateHasPos
 	c.widgetMu.Unlock()
 
 	w := 740
 	h := 640
-	if uw >= 480 && uw <= 1440 {
+	if uw >= 480 && uw <= 2200 {
 		w = uw
 	}
-	if uh >= 420 && uh <= 1040 {
+	if uh >= 420 && uh <= 1600 {
 		h = uh
+	}
+	if hasPos {
+		displays := mygo.Screen.Displays()
+		for _, d := range displays {
+			a := d.WorkArea
+			if a.Width <= 0 || a.Height <= 0 {
+				a = d.Bounds
+			}
+			ix1 := maxInt(ux, a.X)
+			iy1 := maxInt(uy, a.Y)
+			ix2 := minInt(ux+w, a.X+a.Width)
+			iy2 := minInt(uy+h, a.Y+a.Height)
+			if ix2-ix1 >= 100 && iy2-iy1 >= 80 {
+				return mygo.Rectangle{X: ux, Y: uy, Width: w, Height: h}, a
+			}
+		}
 	}
 	if w > wa.Width-48 {
 		w = maxInt(480, wa.Width-48)
@@ -554,7 +730,7 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 		c.CloseWidgetCreate()
 	})
 
-	wc.OnResize(func() {
+	saveCreateGeometry := func() {
 		if c.quitting.Load() || wc.IsDestroyed() {
 			return
 		}
@@ -564,12 +740,33 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 		if open && !isMax {
 			b := wc.Bounds()
 			if b.Width >= 480 && b.Height >= 420 {
+				c.widgetCreateUserX = b.X
+				c.widgetCreateUserY = b.Y
 				c.widgetCreateUserW = b.Width
 				c.widgetCreateUserH = b.Height
+				c.widgetCreateHasPos = true
+				c.widgetCfg.CreateX = b.X
+				c.widgetCfg.CreateY = b.Y
+				c.widgetCfg.CreateWidth = b.Width
+				c.widgetCfg.CreateHeight = b.Height
+				c.widgetCfg.HasCreateBounds = true
+				if c.widgetCreateBoundTmr != nil {
+					c.widgetCreateBoundTmr.Stop()
+				}
+				cb := c.onWidgetCreateBounds
+				bx, by, bw, bh := b.X, b.Y, b.Width, b.Height
+				c.widgetCreateBoundTmr = time.AfterFunc(220*time.Millisecond, func() {
+					if c.quitting.Load() || cb == nil {
+						return
+					}
+					cb(bx, by, bw, bh)
+				})
 			}
 		}
 		c.widgetMu.Unlock()
-	})
+	}
+	wc.OnMove(saveCreateGeometry)
+	wc.OnResize(saveCreateGeometry)
 
 	wc.OnReadyToShow(func() {
 		c.widgetMu.Lock()
@@ -670,6 +867,8 @@ func (c *Controller) CloseWidgetCreate() {
 		return
 	}
 	c.widgetMu.Lock()
+	wasOpen := c.widgetCreateOpen
+	wasMax := c.widgetCreateMax
 	c.widgetCreateOpen = false
 	c.widgetCreateMax = false
 	c.widgetCreatePayload = nil
@@ -682,6 +881,26 @@ func (c *Controller) CloseWidgetCreate() {
 			return
 		}
 		if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() {
+			if wasOpen && !wasMax {
+				b := wc.Bounds()
+				if b.Width >= 480 && b.Height >= 420 {
+					c.widgetMu.Lock()
+					c.widgetCreateUserX = b.X
+					c.widgetCreateUserY = b.Y
+					c.widgetCreateUserW = b.Width
+					c.widgetCreateUserH = b.Height
+					c.widgetCreateHasPos = true
+					if c.widgetCreateBoundTmr != nil {
+						c.widgetCreateBoundTmr.Stop()
+						c.widgetCreateBoundTmr = nil
+					}
+					cb := c.onWidgetCreateBounds
+					c.widgetMu.Unlock()
+					if cb != nil {
+						go cb(b.X, b.Y, b.Width, b.Height)
+					}
+				}
+			}
 			wc.Hide()
 		}
 	})
@@ -1791,6 +2010,18 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 	c.widgetMu.Lock()
 	c.widgetCfg = opts
 	c.widgetDetailW = opts.DrawerWidth
+	if opts.CreateWidth >= 480 {
+		c.widgetCreateUserW = opts.CreateWidth
+	}
+	if opts.CreateHeight >= 420 {
+		c.widgetCreateUserH = opts.CreateHeight
+	}
+	if opts.HasCreateBounds {
+		c.widgetCreateUserX = opts.CreateX
+		c.widgetCreateUserY = opts.CreateY
+		c.widgetCreateHasPos = true
+	}
+	c.widgetSuppressUntil = time.Now().Add(700 * time.Millisecond)
 	c.widgetMu.Unlock()
 
 	mygo.RunOnMain(func() {
@@ -1802,16 +2033,24 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 			existing.SetMovable(!opts.Locked)
 			if opts.HasBounds {
 				cx, cy, cw, ch := clampWidgetBoundsDIP(opts.X, opts.Y, opts.Width, opts.Height, true)
+				c.widgetMu.Lock()
+				c.widgetSuppressUntil = time.Now().Add(450 * time.Millisecond)
+				c.widgetMu.Unlock()
 				existing.SetBounds(mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch})
 			}
 			existing.ShowInactive()
 			applyWidgetNativeStyle(existing, opts.PinMode)
+			if opts.HasBounds {
+				cx, cy, cw, ch := clampWidgetBoundsDIP(opts.X, opts.Y, opts.Width, opts.Height, true)
+				existing.SetBounds(mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch})
+			}
 			_ = appEvent.Emit(existing, AppEventPayload{Event: "widget:config", Payload: opts})
 			return
 		}
 
 		c.widgetMu.Lock()
 		c.widgetDispatchSeq = 0
+		c.widgetSuppressUntil = time.Now().Add(900 * time.Millisecond)
 		c.widgetMu.Unlock()
 		x, y, w, h := clampWidgetBoundsDIP(opts.X, opts.Y, opts.Width, opts.Height, opts.HasBounds)
 		winOpts := mygo.WindowOptions{
@@ -1822,8 +2061,8 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 			Height:            h,
 			MinWidth:          300,
 			MinHeight:         320,
-			MaxWidth:          1200,
-			MaxHeight:         1200,
+			MaxWidth:          2400,
+			MaxHeight:         1800,
 			Frameless:         true,
 			Transparent:       true,
 			DisableShadow:     true,
@@ -1879,11 +2118,30 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 				c.widgetMu.Unlock()
 				return
 			}
+			// Update in-memory live bounds immediately so any concurrent config update (mode/view/opacity/lock)
+			// never snaps the window back to stale SQLite bounds before the debounce timer fires!
+			liveB := curB
+			if c.widgetModalExtraW > 0 {
+				liveB.Width -= c.widgetModalExtraW
+				if c.widgetModalSide == "left" {
+					liveB.X += c.widgetModalExtraW
+				}
+			}
+			if c.widgetModalExtraH > 0 {
+				liveB.Height -= c.widgetModalExtraH
+			}
+			if liveB.Width >= 280 && liveB.Height >= 280 {
+				c.widgetCfg.X = liveB.X
+				c.widgetCfg.Y = liveB.Y
+				c.widgetCfg.Width = liveB.Width
+				c.widgetCfg.Height = liveB.Height
+				c.widgetCfg.HasBounds = true
+			}
 			if c.widgetBoundTmr != nil {
 				c.widgetBoundTmr.Stop()
 			}
 			cb := c.onWidgetBounds
-			c.widgetBoundTmr = time.AfterFunc(450*time.Millisecond, func() {
+			c.widgetBoundTmr = time.AfterFunc(220*time.Millisecond, func() {
 				if c.quitting.Load() || cb == nil {
 					return
 				}
@@ -2007,9 +2265,16 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 					}
 					c.widgetMu.Lock()
 					cur := c.widgetCfg
+					c.widgetSuppressUntil = time.Now().Add(450 * time.Millisecond)
 					c.widgetMu.Unlock()
 					ww.ShowInactive()
 					applyWidgetNativeStyle(ww, cur.PinMode)
+					// Re-apply saved bounds after WS_CAPTION removal + SWP_FRAMECHANGED so neither
+					// DWM frame recalculation nor mygo's (0,0)->Center default ever shifts a saved widget!
+					if cur.HasBounds {
+						cx, cy, cw, ch := clampWidgetBoundsDIP(cur.X, cur.Y, cur.Width, cur.Height, true)
+						ww.SetBounds(mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch})
+					}
 
 					// Pre-warm hidden companion detail window shortly after main widget appears
 					// so the very first task click opens instantaneously with silky zero-jitter animation!
@@ -2097,6 +2362,14 @@ func (c *Controller) CloseWidget() {
 		c.widgetBoundTmr.Stop()
 		c.widgetBoundTmr = nil
 	}
+	if c.widgetDetailBoundTmr != nil {
+		c.widgetDetailBoundTmr.Stop()
+		c.widgetDetailBoundTmr = nil
+	}
+	if c.widgetCreateBoundTmr != nil {
+		c.widgetCreateBoundTmr.Stop()
+		c.widgetCreateBoundTmr = nil
+	}
 	if c.widgetDetailTmr != nil {
 		c.widgetDetailTmr.Stop()
 		c.widgetDetailTmr = nil
@@ -2104,6 +2377,7 @@ func (c *Controller) CloseWidget() {
 	c.widgetMu.Unlock()
 
 	mygo.RunOnMain(func() {
+		c.flushWidgetGeometryMain(false)
 		c.widgetTrusted.Store(false)
 		c.widgetDetailTrusted.Store(false)
 		c.widgetCreateTrusted.Store(false)
@@ -2175,15 +2449,31 @@ func (c *Controller) PreviewWidgetOpacity(opacity int) {
 	})
 }
 
+func mergeWidgetOptions(prev, opts WidgetOptions, liveDetailW int) WidgetOptions {
+	opts.PinMode = normalizeWidgetPinMode(opts.PinMode)
+	opts.DrawerWidth = clampDetailWidthDIP(opts.DrawerWidth)
+	if !opts.BoundsExplicit && prev.HasBounds {
+		// Preserve live dragged/resized bounds so non-geometry config patches never snap back!
+		opts.X = prev.X
+		opts.Y = prev.Y
+		opts.Width = prev.Width
+		opts.Height = prev.Height
+		opts.HasBounds = true
+	}
+	if liveDetailW >= 280 && opts.DrawerWidth == prev.DrawerWidth {
+		opts.DrawerWidth = liveDetailW
+	}
+	return opts
+}
+
 // ApplyWidgetOptions updates pin mode, lock state, bounds, and appearance on both main and detail windows.
 func (c *Controller) ApplyWidgetOptions(opts WidgetOptions) {
 	if c == nil {
 		return
 	}
-	opts.PinMode = normalizeWidgetPinMode(opts.PinMode)
-	opts.DrawerWidth = clampDetailWidthDIP(opts.DrawerWidth)
 	c.widgetMu.Lock()
 	prev := c.widgetCfg
+	opts = mergeWidgetOptions(prev, opts, c.widgetDetailW)
 	c.widgetCfg = opts
 	c.widgetDetailW = opts.DrawerWidth
 	c.widgetMu.Unlock()
@@ -2196,7 +2486,7 @@ func (c *Controller) ApplyWidgetOptions(opts WidgetOptions) {
 		c.OpenWidget(opts)
 		return
 	}
-	boundsChanged := opts.HasBounds && (opts.X != prev.X || opts.Y != prev.Y || opts.Width != prev.Width || opts.Height != prev.Height)
+	boundsChanged := opts.BoundsExplicit && opts.HasBounds && (opts.X != prev.X || opts.Y != prev.Y || opts.Width != prev.Width || opts.Height != prev.Height)
 	pinChanged := opts.PinMode != prev.PinMode
 	lockChanged := opts.Locked != prev.Locked
 	mygo.RunOnMain(func() {

@@ -104,7 +104,12 @@ import { syncLocalDueReminders } from './src/widget/dueReminders';
 import { TaskSplitModal } from './src/components/TaskSplitModal';
 import { ChatModal } from './src/components/ChatModal';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
-import { PreviewProvider, usePreview } from './src/context/PreviewContext';
+import {
+  checkLocalPhoneFileExists,
+  PreviewProvider,
+  usePreview,
+} from './src/context/PreviewContext';
+import { isProxyImageUrl } from './src/utils/fileRef';
 import { OverlayPortalHost, OverlayPortalProvider } from './src/context/OverlayPortalContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
@@ -360,6 +365,14 @@ function FloatingTabDock({
   );
 }
 
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function PreviewDeepLinkRelay({
   signal,
   onConsumed,
@@ -367,16 +380,125 @@ function PreviewDeepLinkRelay({
   signal: { seq: number; kind: 'image' | 'file'; target: string; title?: string; taskId?: string } | null;
   onConsumed: () => void;
 }) {
-  const { openFilePreview, openImagePreview } = usePreview();
+  const {
+    online,
+    activePreview,
+    openFilePreview,
+    openImagePreview,
+    openPendingConnectionPreview,
+    failPendingConnectionPreview,
+  } = usePreview();
+  const waitingSeqRef = useRef<number>(0);
+  const sawModalOpenRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearWaitTimer = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => clearWaitTimer();
+  }, [clearWaitTimer]);
+
+  // If user manually closes the modal while waiting for desktop reconnect, cancel the pending deep link.
+  useEffect(() => {
+    if (!signal || waitingSeqRef.current !== signal.seq) return;
+    if (activePreview && activePreview.sourceTarget === signal.target) {
+      sawModalOpenRef.current = true;
+      return;
+    }
+    if (sawModalOpenRef.current && !activePreview) {
+      clearWaitTimer();
+      waitingSeqRef.current = 0;
+      sawModalOpenRef.current = false;
+      onConsumed();
+    }
+  }, [activePreview, signal, clearWaitTimer, onConsumed]);
+
   useEffect(() => {
     if (!signal?.target) return;
-    if (signal.kind === 'image') {
-      openImagePreview(signal.target, { title: signal.title, taskId: signal.taskId });
-    } else {
-      openFilePreview(signal.target, { title: signal.title, taskId: signal.taskId });
+    const target = signal.target.trim();
+    if (!target) {
+      onConsumed();
+      return;
     }
-    onConsumed();
-  }, [signal, openFilePreview, openImagePreview, onConsumed]);
+
+    const fireNow = () => {
+      clearWaitTimer();
+      waitingSeqRef.current = 0;
+      sawModalOpenRef.current = false;
+      if (signal.kind === 'image') {
+        openImagePreview(target, { title: signal.title, taskId: signal.taskId });
+      } else {
+        openFilePreview(target, { title: signal.title, taskId: signal.taskId });
+      }
+      onConsumed();
+    };
+
+    const isDirectNoRpc =
+      /^data:image\//i.test(target) ||
+      (/^https?:\/\//i.test(target) && !isProxyImageUrl(target));
+
+    if (isDirectNoRpc || online) {
+      fireNow();
+      return;
+    }
+
+    let cancelled = false;
+    const startWaiting = () => {
+      if (cancelled || waitingSeqRef.current === signal.seq) return;
+      waitingSeqRef.current = signal.seq;
+      sawModalOpenRef.current = false;
+      openPendingConnectionPreview({
+        target,
+        mode: signal.kind,
+        title: signal.title,
+        taskId: signal.taskId,
+        loadingText: '正在连接桌面端…',
+      });
+      clearWaitTimer();
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        if (waitingSeqRef.current === signal.seq) {
+          waitingSeqRef.current = 0;
+          sawModalOpenRef.current = false;
+          failPendingConnectionPreview(target, '连接桌面端超时，请确认电脑端已开启后点击重试');
+          onConsumed();
+        }
+      }, 12_000);
+    };
+
+    if (/^file:\/\//i.test(target)) {
+      void checkLocalPhoneFileExists(target).then(exists => {
+        if (cancelled) return;
+        if (exists) {
+          fireNow();
+        } else {
+          startWaiting();
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    startWaiting();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    signal,
+    online,
+    openFilePreview,
+    openImagePreview,
+    openPendingConnectionPreview,
+    failPendingConnectionPreview,
+    clearWaitTimer,
+    onConsumed,
+  ]);
   return null;
 }
 
@@ -1564,10 +1686,37 @@ export default function App() {
       .catch(() => {});
   }, [activeHost?.hostId, scheduleRefreshAllFromHost]);
 
-  // Keep Android home screen widget and local due-date reminders continuously synchronized
+  const resolveTaskById = useCallback((taskId?: unknown) => {
+    const tid = typeof taskId === 'string' ? taskId.trim() : '';
+    if (!tid) return null;
+    if (selectedTaskRef.current?.id === tid) return selectedTaskRef.current;
+    return tasksRef.current.find(t => t.id === tid) || null;
+  }, []);
+
+  const callPreviewRpc = useCallback(
+    async <T = unknown,>(
+      action: string,
+      payload: Record<string, unknown> = {},
+      opts?: { idempotent?: boolean; timeoutMs?: number },
+    ): Promise<T> => {
+      const matchedTask = resolveTaskById(payload?.taskId);
+      return callSpaceRouted<T>(action, payload, matchedTask ? { task: matchedTask } : undefined, opts);
+    },
+    [callSpaceRouted, resolveTaskById],
+  );
+
+  // Keep Android home screen widget synchronized (including background thumbnail pre-caching when online)
   useEffect(() => {
     if (!tasksHydratedRef.current && tasks.length === 0) return;
-    void syncTasksToHomeWidget(tasks, bootstrap?.stations);
+    void syncTasksToHomeWidget(tasks, bootstrap?.stations, {
+      online: conn.state === 'connected',
+      callPreviewRpc,
+    });
+  }, [tasks, bootstrap?.stations, conn.state, callPreviewRpc]);
+
+  // Keep local due-date reminders continuously synchronized and resolve pending task deep links
+  useEffect(() => {
+    if (!tasksHydratedRef.current && tasks.length === 0) return;
     void syncLocalDueReminders(tasks, activeHostId);
     // Resolve cold-start or deferred push deep link (targetId first, then cross-host syncKey)
     const pendingId = pendingDeepLinkTaskIdRef.current;
@@ -1580,7 +1729,7 @@ export default function App() {
         void openTaskDetailRef.current(hit);
       }
     }
-  }, [tasks, activeHostId, bootstrap?.stations]);
+  }, [tasks, activeHostId]);
 
   // Drain offline widget completions & offline quick-adds whenever desktop host connects
   useEffect(() => {
@@ -1763,12 +1912,14 @@ export default function App() {
           if (target.targetId && !switchingHost && clientRef.current) {
             const tid = target.targetId;
             clientRef.current
-              .call<{ item?: CodeReviewItem }>('mobile.getCodeReview', { id: tid })
+              .call<{ item?: CodeReviewItem; repoPath?: string }>('mobile.getCodeReview', { id: tid })
               .then(res => {
                 if (res?.item?.id) {
                   setCrDiffText(res.item.diffPreview || null);
                   setCrDiffError('');
-                  setSelectedCR(res.item);
+                  setSelectedCR(
+                    res.repoPath && !res.item.repoPath ? { ...res.item, repoPath: res.repoPath } : res.item,
+                  );
                 }
               })
               .catch(() => {});
@@ -1853,7 +2004,7 @@ export default function App() {
         if (qIdx >= 0) {
           const qs = url.slice(qIdx + 1);
           const m = qs.match(/(?:^|&)due=([^&]+)/);
-          if (m) dueParam = decodeURIComponent(m[1]);
+          if (m) dueParam = safeDecodeURIComponent(m[1]);
         }
         setQuickCreatePresetDue(dueParam);
         setSelectedTask(null);
@@ -1868,7 +2019,7 @@ export default function App() {
           const qs = url.slice(qIdx + 1);
           const pick = (k: string) => {
             const m = qs.match(new RegExp(`(?:^|&)${k}=([^&]+)`));
-            return m ? decodeURIComponent(m[1]) : '';
+            return m ? safeDecodeURIComponent(m[1]) : '';
           };
           const target = pick('target');
           const taskId = pick('taskId') || undefined;
@@ -1882,7 +2033,7 @@ export default function App() {
         return;
       }
       if (url.startsWith('starhelm://task/')) {
-        const rawId = decodeURIComponent(url.slice('starhelm://task/'.length).split('?')[0] || '');
+        const rawId = safeDecodeURIComponent(url.slice('starhelm://task/'.length).split('?')[0] || '');
         if (rawId) {
           Keyboard.dismiss();
           setQuickCreateOpen(false);
@@ -1938,6 +2089,40 @@ export default function App() {
   const openTaskDetail = async (task: MobileTaskSummary) => {
     pendingDeepLinkTaskIdRef.current = '';
     pendingDeepLinkSyncKeyRef.current = '';
+    const initialAttachments: NonNullable<MobileTaskDetail['attachments']> = [];
+    const initialSourceMedia: NonNullable<MobileTaskDetail['sourceMedia']> = [];
+    for (let idx = 0; idx < (task.attachments?.length || 0); idx++) {
+      const a = task.attachments![idx];
+      if (!a) continue;
+      const target = String(a.target || '').trim();
+      const previewUrl = String(a.previewUrl || '').trim();
+      const isRemoteTarget = /^(?:source-media:|https?:\/\/|dingtalk-media:\/\/|dingtalk-file:\/\/)/i.test(target);
+      if (isRemoteTarget || previewUrl) {
+        const smId = target.startsWith('source-media:')
+          ? target.slice('source-media:'.length)
+          : a.id || `sm_${idx}`;
+        initialSourceMedia.push({
+          id: smId,
+          name: a.name,
+          kind: a.kind,
+          mimeType: a.mimeType,
+          sizeBytes: a.sizeBytes,
+          localPath: target && !isRemoteTarget ? target : undefined,
+          remoteUrl: /^(?:https?:\/\/|dingtalk-media:\/\/|dingtalk-file:\/\/)/i.test(target) ? target : undefined,
+          previewUrl: previewUrl || undefined,
+          inline: false,
+        });
+      } else if (target) {
+        initialAttachments.push({
+          id: a.id,
+          name: a.name,
+          storedPath: target,
+          path: target,
+          sizeBytes: a.sizeBytes,
+          mimeType: a.mimeType,
+        });
+      }
+    }
     setSelectedTask({
       id: task.id,
       syncKey: task.syncKey,
@@ -1945,6 +2130,7 @@ export default function App() {
       ownerHostName: task.ownerHostName,
       targetHostId: task.targetHostId,
       title: task.title,
+      description: task.description || '',
       st: task.status,
       source: task.source,
       srcLbl: task.sourceLabel,
@@ -1960,6 +2146,8 @@ export default function App() {
       bay: task.stationId,
       model: task.model,
       summary: task.latestSummary,
+      ...(initialAttachments.length > 0 ? { attachments: initialAttachments } : {}),
+      ...(initialSourceMedia.length > 0 ? { sourceMedia: initialSourceMedia } : {}),
     });
     setTaskScreenText('');
     setLastScreenUpdatedAt(undefined);
@@ -2812,18 +3000,6 @@ export default function App() {
   const showWelcome = Boolean(identity) && !pairOpen && hosts.length === 0;
   const showScanner = Boolean(identity) && pairOpen;
 
-  const callPreviewRpc = useCallback(
-    async <T = unknown,>(
-      action: string,
-      payload: Record<string, unknown> = {},
-      opts?: { idempotent?: boolean; timeoutMs?: number },
-    ): Promise<T> => {
-      if (!clientRef.current) throw new Error('未连接到桌面端');
-      return clientRef.current.call<T>(action, payload, opts);
-    },
-    [],
-  );
-
   const openTaskById = useCallback(
     async (taskId: string, fallbackTitle?: string) => {
       if (!taskId) return;
@@ -3306,6 +3482,7 @@ export default function App() {
           <CodeReviewDetailScreen
             theme={theme}
             item={selectedCR}
+            repos={bootstrap?.repos || []}
             online={conn.state === 'connected'}
             diffText={crDiffText}
             diffError={crDiffError}
@@ -3319,12 +3496,17 @@ export default function App() {
               setLoadingCRDiff(true);
               setCrDiffError('');
               try {
-                const res = await clientRef.current.call<{ item?: CodeReviewItem }>('mobile.getCodeReview', {
-                  id: targetId,
-                });
+                const res = await clientRef.current.call<{ item?: CodeReviewItem; repoPath?: string }>(
+                  'mobile.getCodeReview',
+                  {
+                    id: targetId,
+                  },
+                );
                 if (crDiffReqIdRef.current !== reqId || selectedCRIdRef.current !== targetId) return;
                 if (res?.item) {
-                  setSelectedCR(prev => (prev && prev.id === targetId ? { ...prev, ...res.item } : prev));
+                  const nextItem =
+                    res.repoPath && !res.item.repoPath ? { ...res.item, repoPath: res.repoPath } : res.item;
+                  setSelectedCR(prev => (prev && prev.id === targetId ? { ...prev, ...nextItem } : prev));
                 }
                 setCrDiffText(res?.item?.diffPreview || '');
               } catch (e) {

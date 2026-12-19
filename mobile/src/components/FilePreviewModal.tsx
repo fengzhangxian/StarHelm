@@ -453,7 +453,7 @@ function InteractiveImageCanvas({
 }
 
 export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
-  const { activePreview, closePreview, retryActiveImageWithProxy } = usePreview();
+  const { activePreview, closePreview, retryActivePreview, retryActiveImageWithProxy } = usePreview();
   const [viewMode, setViewMode] = useState<'render' | 'source'>('render');
   const [rotationDeg, setRotationDeg] = useState(0);
   const [resetSignal, setResetSignal] = useState(0);
@@ -483,11 +483,19 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
 
   if (!activePreview) return null;
 
-  const { title, subtitle, loading, error, payload } = activePreview;
+  const { title, subtitle, loading, loadingText, error, payload } = activePreview;
   const canToggleSource =
     payload?.kind === 'html' ||
     payload?.kind === 'markdown' ||
     /\.(?:mmd|mermaid)$/i.test(payload?.name || '');
+
+  const isSvgWebView = Boolean(
+    payload?.kind === 'image' &&
+      payload.dataUrl &&
+      (/^data:image\/svg\+xml/i.test(payload.dataUrl) ||
+        /\.svg(?:[?#]|$)/i.test(payload.name || payload.localPath || '')) &&
+      NativeWebView,
+  );
 
   const canExport = Boolean(
     payload &&
@@ -580,7 +588,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
             <View style={styles.center}>
               <ActivityIndicator size="large" color={theme.accent} />
               <Text style={{ color: theme.text3, fontSize: 13.5, marginTop: 12 }}>
-                正在从桌面端安全读取文件…
+                {loadingText || '正在从桌面端安全读取文件…'}
               </Text>
             </View>
           ) : error ? (
@@ -589,6 +597,22 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 <Ionicons name="alert-circle-outline" size={28} color={theme.err} />
               </View>
               <Text style={[styles.errTxt, { color: theme.text2 }]}>{error}</Text>
+              {activePreview.sourceTarget ? (
+                <Pressable
+                  accessibilityLabel="重试加载"
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    retryActivePreview();
+                  }}
+                  style={[
+                    styles.retryBtn,
+                    { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                  ]}
+                >
+                  <Ionicons name="refresh-outline" size={15} color={theme.accent} />
+                  <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '700' }}>重试</Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : !payload ? (
             <View style={styles.center}>
@@ -596,9 +620,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
             </View>
           ) : payload.kind === 'image' && payload.dataUrl ? (
             <View style={styles.flex1}>
-              {(/^data:image\/svg\+xml/i.test(payload.dataUrl) ||
-                /\.svg(?:[?#]|$)/i.test(payload.name || payload.localPath || '')) &&
-              NativeWebView ? (
+              {isSvgWebView && NativeWebView ? (
                 <NativeWebView
                   source={{
                     html: `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes"/><style>html,body{margin:0;padding:12px;background:${theme.bg};display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}img{max-width:100%;height:auto;display:block}</style></head><body><img id="s"/><script>document.getElementById('s').src=${JSON.stringify(payload.dataUrl)};</script></body></html>`,
@@ -720,28 +742,40 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                   : '该文件超过 2.2 MB 移动端直传上限，请在桌面端打开查看'}
               </Text>
             </View>
-          ) : (
-            <ScrollView
-              style={[styles.flex1, { backgroundColor: theme.codeBlockBg }]}
-              showsVerticalScrollIndicator
-            >
-              {payload.truncated && (
-                <View style={[styles.truncBar, { backgroundColor: theme.warnSoft }]}>
-                  <Text style={{ color: theme.warn, fontSize: 12 }}>文件较大，仅展示前 512 KB</Text>
-                </View>
-              )}
-              <View style={styles.codeWrap}>
-                {(payload.content || '').split('\n').slice(0, 1200).map((ln, idx) => (
-                  <View key={idx} style={styles.codeRow}>
-                    <Text style={[styles.lnNum, { color: theme.text3 }]}>{idx + 1}</Text>
-                    <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
-                      {ln || ' '}
+          ) : (() => {
+            const allLines = (payload.content || '').split('\n');
+            const lineTruncated = allLines.length > 1200;
+            const visibleLines = lineTruncated ? allLines.slice(0, 1200) : allLines;
+            return (
+              <ScrollView
+                style={[styles.flex1, { backgroundColor: theme.codeBlockBg }]}
+                showsVerticalScrollIndicator
+              >
+                {payload.truncated && (
+                  <View style={[styles.truncBar, { backgroundColor: theme.warnSoft }]}>
+                    <Text style={{ color: theme.warn, fontSize: 12 }}>文件较大，仅展示前 512 KB</Text>
+                  </View>
+                )}
+                {lineTruncated && (
+                  <View style={[styles.truncBar, { backgroundColor: theme.warnSoft }]}>
+                    <Text style={{ color: theme.warn, fontSize: 12 }}>
+                      共 {allLines.length} 行，仅展示前 1200 行，可通过下方「保存本地」或「分享」查看完整内容
                     </Text>
                   </View>
-                ))}
-              </View>
-            </ScrollView>
-          )}
+                )}
+                <View style={styles.codeWrap}>
+                  {visibleLines.map((ln, idx) => (
+                    <View key={idx} style={styles.codeRow}>
+                      <Text style={[styles.lnNum, { color: theme.text3 }]}>{idx + 1}</Text>
+                      <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
+                        {ln || ' '}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              </ScrollView>
+            );
+          })()}
 
           {/* Toast feedback banner */}
           {toastMsg ? (
@@ -754,7 +788,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
           ) : null}
 
           {/* Bottom Toolbar: Desktop-Aligned Image Zoom/Rotate/Reset + Save Locally + Share */}
-          {!loading && !error && payload && (payload.kind === 'image' || canExport) && (
+          {!loading && !error && payload && ((payload.kind === 'image' && !isSvgWebView) || canExport) && (
             <View
               style={[
                 styles.footBar,
@@ -765,7 +799,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 },
               ]}
             >
-              {payload.kind === 'image' && (
+              {payload.kind === 'image' && !isSvgWebView && (
                 <GlassSurface theme={theme} strong radius={RADIUS.pill}>
                   <View style={styles.imgCtrlRow}>
                     <Pressable
@@ -915,6 +949,16 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   errTxt: { fontSize: 13.5, lineHeight: 20, textAlign: 'center' },
+  retryBtn: {
+    marginTop: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+  },
   imgStage: {
     flex: 1,
     alignItems: 'center',

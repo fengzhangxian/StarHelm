@@ -2078,6 +2078,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 			return nil, origErr
 		}
+		if trimmedPath := strings.TrimSpace(p.Path); strings.HasPrefix(trimmedPath, "source-media:") || strings.HasPrefix(trimmedPath, "dingtalk-file://") || strings.HasPrefix(trimmedPath, "dingtalk-media://") {
+			mediaID := strings.TrimPrefix(trimmedPath, "source-media:")
+			if strings.TrimSpace(p.TaskID) != "" && s.sched != nil {
+				m, mErr := s.sched.EnsureSourceMediaLocal(ctx, p.TaskID, mediaID)
+				if mErr != nil {
+					return tryRemotePreviewLocalImage(mErr)
+				}
+				if strings.TrimSpace(m.LocalPath) != "" {
+					p.Path = m.LocalPath
+				}
+			}
+		}
 		absPath, err := s.resolveAllowedLocalFileWithBaseDir(ctx, p.Path, p.TaskID, p.BaseDir)
 		if err != nil {
 			return tryRemotePreviewLocalImage(err)
@@ -2161,6 +2173,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 			}
 			return nil, origErr
+		}
+		if trimmedPath := strings.TrimSpace(p.Path); strings.HasPrefix(trimmedPath, "source-media:") || strings.HasPrefix(trimmedPath, "dingtalk-file://") || strings.HasPrefix(trimmedPath, "dingtalk-media://") {
+			mediaID := strings.TrimPrefix(trimmedPath, "source-media:")
+			if strings.TrimSpace(p.TaskID) != "" && s.sched != nil {
+				m, mErr := s.sched.EnsureSourceMediaLocal(ctx, p.TaskID, mediaID)
+				if mErr != nil {
+					return tryRemotePreviewLocalFile(mErr)
+				}
+				if strings.TrimSpace(m.LocalPath) != "" {
+					p.Path = m.LocalPath
+				}
+			}
 		}
 		absPath, err := s.resolveAllowedLocalFileWithBaseDir(ctx, p.Path, p.TaskID, p.BaseDir)
 		if err != nil {
@@ -4552,6 +4576,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if patch.Height != nil && *patch.Height > 0 {
 				n.Height = *patch.Height
 			}
+			explicitBounds := (patch.X != nil && patch.Y != nil) || (patch.Width != nil && *patch.Width > 0) || (patch.Height != nil && *patch.Height > 0)
+			if !explicitBounds && s.ctrl != nil {
+				if lx, ly, lw, lh, lHas, lDw := s.ctrl.CurrentWidgetBounds(); lHas && lw >= 280 && lh >= 280 {
+					n.X = lx
+					n.Y = ly
+					n.Width = lw
+					n.Height = lh
+					n.HasBounds = true
+					if patch.DrawerWidth == nil && lDw >= 280 {
+						n.DrawerWidth = lDw
+					}
+				}
+			}
 			n = domain.NormalizeDesktopWidgetConfig(&n)
 			mainRelevantChanged = (n.Enabled != prev.Enabled) || (n.DueReminderEnabled != prev.DueReminderEnabled) || (n.PinMode != prev.PinMode)
 			wCfg = n
@@ -4562,7 +4599,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if s.ctrl != nil {
-			s.ctrl.ApplyWidgetOptions(desktopWidgetOptionsFrom(wCfg, cfg.ColorMode))
+			wOpts := desktopWidgetOptionsFrom(wCfg, cfg.ColorMode)
+			wOpts.BoundsExplicit = (patch.X != nil && patch.Y != nil) || (patch.Width != nil && *patch.Width > 0) || (patch.Height != nil && *patch.Height > 0)
+			s.ctrl.ApplyWidgetOptions(wOpts)
 			if mainRelevantChanged {
 				s.ctrl.PushEvent("state:changed", nil)
 			}
@@ -5994,7 +6033,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"item": item}, nil
+		repoPath := ""
+		if item != nil {
+			if cfg, cErr := s.store.LoadSettings(ctx); cErr == nil {
+				want := strings.ToLower(strings.TrimSpace(item.RepoName))
+				if want != "" {
+					for _, r := range cfg.Repos {
+						rn := strings.ToLower(strings.TrimSpace(r.Name))
+						rb := strings.ToLower(strings.TrimSpace(filepath.Base(r.Path)))
+						if rn == want || rb == want {
+							repoPath = strings.TrimSpace(r.Path)
+							break
+						}
+					}
+				}
+			}
+		}
+		return map[string]any{"item": item, "repoPath": repoPath}, nil
 
 	case "getCodeReviewFileDiff":
 		var p struct {
@@ -7477,22 +7532,27 @@ func (s *Service) handleWidgetDispatchDropResult(ctx context.Context, taskIDs []
 
 func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) desktop.WidgetOptions {
 	return desktop.WidgetOptions{
-		Enabled:       cfg.Enabled,
-		PinMode:       cfg.PinMode,
-		Locked:        cfg.Locked,
-		Opacity:       cfg.Opacity,
-		View:          cfg.View,
-		StatusFilter:  cfg.StatusFilter,
-		Mode:          cfg.Mode,
-		DrawerWidth:   cfg.DrawerWidth,
-		FontSize:      cfg.FontSize,
-		ThemeMode:     cfg.ThemeMode,
-		ShowCompleted: cfg.ShowCompleted,
-		X:             cfg.X,
-		Y:             cfg.Y,
-		Width:         cfg.Width,
-		Height:        cfg.Height,
-		HasBounds:     cfg.HasBounds,
-		ColorMode:     colorMode,
+		Enabled:         cfg.Enabled,
+		PinMode:         cfg.PinMode,
+		Locked:          cfg.Locked,
+		Opacity:         cfg.Opacity,
+		View:            cfg.View,
+		StatusFilter:    cfg.StatusFilter,
+		Mode:            cfg.Mode,
+		DrawerWidth:     cfg.DrawerWidth,
+		FontSize:        cfg.FontSize,
+		ThemeMode:       cfg.ThemeMode,
+		ShowCompleted:   cfg.ShowCompleted,
+		X:               cfg.X,
+		Y:               cfg.Y,
+		Width:           cfg.Width,
+		Height:          cfg.Height,
+		HasBounds:       cfg.HasBounds,
+		CreateX:         cfg.CreateX,
+		CreateY:         cfg.CreateY,
+		CreateWidth:     cfg.CreateWidth,
+		CreateHeight:    cfg.CreateHeight,
+		HasCreateBounds: cfg.HasCreateBounds,
+		ColorMode:       colorMode,
 	}
 }

@@ -441,19 +441,45 @@ export function TaskDetailScreen({
     return () => sub.remove();
   }, [onBack]);
 
-  // Filter attachment shelf: keep local attachments + non-inline sourceMedia (avoid duplicating inline images
-  // or showing bogus non-image web links mistakenly cached as `inl_*` in older versions).
+  const taskBaseDir = task.workspacePath || task.repoPath || undefined;
+
+  // Filter attachment shelf: keep local attachments + sourceMedia not already rendered inline in markdown
+  // (deduplicated per-item, and rejecting bogus non-image web links mistakenly cached as `inl_*` in older versions).
   const shelfSourceMedia = useMemo(() => {
     const all = task.sourceMedia || [];
-    const textPool = `${task.description || ''}\n${(task.comments || []).map(c => c.content).join('\n')}`;
-    const hasInlineImgSyntax = /!\[|mediaId=|<img\b/i.test(textPool);
+    const textPool = [
+      task.description || '',
+      task.extraNotes || '',
+      ...(task.fields || []).map(f => f.v || ''),
+      ...(task.comments || []).map(c => c.content || ''),
+    ].join('\n');
     const seen = new Set<string>();
+    const isReferencedInline = (sm: NonNullable<MobileTaskDetail['sourceMedia']>[number]): boolean => {
+      if (!sm.inline || !textPool) return false;
+      const candidates = [sm.remoteUrl, sm.remoteId, sm.localPath]
+        .map(v => String(v || '').trim())
+        .filter(Boolean);
+      for (const c of candidates) {
+        if (textPool.includes(c)) return true;
+        const base = c.split(/[\\/]/).pop() || '';
+        if (base.length >= 6 && !/^https?:/i.test(c) && textPool.includes(base)) return true;
+      }
+      return false;
+    };
     return all.filter(sm => {
       if (sm.remoteUrl && !isBareImageUrl(sm.remoteUrl) && !sm.localPath && !sm.previewUrl && sm.kind === 'image') {
         // Reject non-image webpage URLs (e.g. Yunxiao workitem page links)
         return false;
       }
-      if (sm.inline && hasInlineImgSyntax) {
+      const ext = extractExt(sm.localPath || sm.name || '');
+      const isImg =
+        sm.kind === 'image' ||
+        isImageExt(ext) ||
+        Boolean(sm.mimeType?.startsWith('image/'));
+      if (!isImg && !sm.localPath && !sm.id && !sm.remoteUrl) {
+        return false;
+      }
+      if (isReferencedInline(sm)) {
         return false;
       }
       const key = String(sm.remoteUrl || sm.localPath || sm.id || sm.name || '').trim().toLowerCase();
@@ -463,7 +489,7 @@ export function TaskDetailScreen({
       }
       return true;
     });
-  }, [task.sourceMedia, task.description, task.comments]);
+  }, [task.sourceMedia, task.description, task.extraNotes, task.fields, task.comments]);
 
   const hasAttachmentsOrMedia = (task.attachments?.length || 0) + shelfSourceMedia.length > 0;
 
@@ -1044,6 +1070,7 @@ export function TaskDetailScreen({
                       content={task.activeCheckpoint.prompt}
                       compact
                       taskId={task.id}
+                      baseDir={taskBaseDir}
                     />
                   ) : null}
 
@@ -1458,7 +1485,7 @@ export function TaskDetailScreen({
                   {!hasDingTalkStructuredFields && (
                     task.description ? (
                       <View style={[styles.canvasBodyDivider, { borderTopColor: theme.border }]}>
-                        <MarkdownView theme={theme} content={task.description} taskId={task.id} />
+                        <MarkdownView theme={theme} content={task.description} taskId={task.id} baseDir={taskBaseDir} />
                       </View>
                     ) : visibleExtraFields.length === 0 ? (
                       <Text style={{ color: theme.text3, fontSize: 13 }}>暂无详细需求描述</Text>
@@ -1468,7 +1495,7 @@ export function TaskDetailScreen({
                   {task.extraNotes ? (
                     <View style={[styles.extraNotesBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                       <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700' }}>补充备注</Text>
-                      <MarkdownView theme={theme} content={task.extraNotes} compact taskId={task.id} />
+                      <MarkdownView theme={theme} content={task.extraNotes} compact taskId={task.id} baseDir={taskBaseDir} />
                     </View>
                   ) : null}
 
@@ -1477,7 +1504,7 @@ export function TaskDetailScreen({
                       {visibleExtraFields.map((f, idx) => (
                         <View key={`${f.k}_${idx}`} style={styles.extraFieldItem}>
                           <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700' }}>{f.k}</Text>
-                          <MarkdownView theme={theme} content={f.v} compact taskId={task.id} />
+                          <MarkdownView theme={theme} content={f.v} compact taskId={task.id} baseDir={taskBaseDir} />
                         </View>
                       ))}
                     </View>
@@ -1657,6 +1684,7 @@ export function TaskDetailScreen({
                                 target={attPath}
                                 alt={att.name}
                                 taskId={task.id}
+                                baseDir={taskBaseDir}
                                 compact
                               />
                             );
@@ -1665,7 +1693,7 @@ export function TaskDetailScreen({
                           return (
                             <Pressable
                               key={att.id || `att_${idx}`}
-                              onPress={() => openFilePreview(attPath, { title: att.name, taskId: task.id })}
+                              onPress={() => openFilePreview(attPath, { title: att.name, taskId: task.id, baseDir: taskBaseDir })}
                               style={[
                                 styles.fileRow,
                                 {
@@ -1708,17 +1736,18 @@ export function TaskDetailScreen({
                                 target={target}
                                 alt={sm.name || '来源图片'}
                                 taskId={task.id}
+                                baseDir={taskBaseDir}
                                 compact
                               />
                             );
                           }
-                          const target = sm.localPath || '';
+                          const target = sm.localPath || (sm.id ? `source-media:${sm.id}` : sm.remoteUrl || '');
                           if (!target) return null;
                           const isHtml = isHtmlExt(ext);
                           return (
                             <Pressable
                               key={sm.id || `sm_${idx}`}
-                              onPress={() => openFilePreview(target, { title: sm.name || '来源文件', taskId: task.id })}
+                              onPress={() => openFilePreview(target, { title: sm.name || '来源文件', taskId: task.id, baseDir: taskBaseDir })}
                               style={[styles.fileRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
                             >
                               <Ionicons
@@ -1727,7 +1756,7 @@ export function TaskDetailScreen({
                                 color={isHtml ? theme.ok : theme.accent}
                               />
                               <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600', flex: 1 }} numberOfLines={1}>
-                                {sm.name || target}
+                                {sm.name || (target.startsWith('source-media:') ? '来源文件' : target)}
                               </Text>
                               <Text style={{ color: isHtml ? theme.ok : theme.accent, fontSize: 12, fontWeight: '600' }}>
                                 {isHtml ? '网页预览' : '预览'}
@@ -1755,7 +1784,7 @@ export function TaskDetailScreen({
                           return (
                             <Pressable
                               key={`${f.path}_${idx}`}
-                              onPress={() => openFilePreview(f.path, { taskId: task.id })}
+                              onPress={() => openFilePreview(f.path, { taskId: task.id, baseDir: taskBaseDir })}
                               style={[styles.fileRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
                             >
                               <Ionicons
@@ -1795,20 +1824,20 @@ export function TaskDetailScreen({
                       </Text>
                     </View>
                     {task.summary ? (
-                      <MarkdownView theme={theme} content={task.summary} taskId={task.id} />
+                      <MarkdownView theme={theme} content={task.summary} taskId={task.id} baseDir={taskBaseDir} />
                     ) : effectiveLatestProgress ? (
-                      <MarkdownView theme={theme} content={effectiveLatestProgress} taskId={task.id} />
+                      <MarkdownView theme={theme} content={effectiveLatestProgress} taskId={task.id} baseDir={taskBaseDir} />
                     ) : null}
                     {task.verifyResult ? (
                       <View style={[styles.subSec, { borderTopColor: theme.border }]}>
                         <Text style={[styles.subSecLbl, { color: theme.ok }]}>验证结果</Text>
-                        <MarkdownView theme={theme} content={task.verifyResult} compact taskId={task.id} />
+                        <MarkdownView theme={theme} content={task.verifyResult} compact taskId={task.id} baseDir={taskBaseDir} />
                       </View>
                     ) : null}
                     {task.caveats ? (
                       <View style={[styles.subSec, { borderTopColor: theme.border }]}>
                         <Text style={[styles.subSecLbl, { color: theme.warn }]}>注意事项</Text>
-                        <MarkdownView theme={theme} content={task.caveats} compact taskId={task.id} />
+                        <MarkdownView theme={theme} content={task.caveats} compact taskId={task.id} baseDir={taskBaseDir} />
                       </View>
                     ) : null}
                   </View>
@@ -1818,7 +1847,7 @@ export function TaskDetailScreen({
                   <GlassSurface theme={theme} radius={RADIUS.lg} style={{ borderColor: theme.errBorder }}>
                     <View style={styles.cardInner}>
                       <Text style={[styles.subSecLbl, { color: theme.err }]}>最近异常</Text>
-                      <MarkdownView theme={theme} content={task.lastError} compact taskId={task.id} />
+                      <MarkdownView theme={theme} content={task.lastError} compact taskId={task.id} baseDir={taskBaseDir} />
                     </View>
                   </GlassSurface>
                 ) : null}
@@ -2001,7 +2030,7 @@ export function TaskDetailScreen({
                             </View>
                           ) : (
                             <>
-                              <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} />
+                              <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} baseDir={taskBaseDir} />
                               {online && (
                                 <View style={styles.commentActions}>
                                   {onAddComment && (

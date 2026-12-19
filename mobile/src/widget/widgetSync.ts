@@ -21,12 +21,31 @@ export interface WidgetStationOption {
 
 export interface StarHelmWidgetBridgeAPI {
   updateTasks(tasksJson: string): Promise<boolean>;
+  updateImageCache?(imageCacheJson: string): Promise<boolean>;
   updateStations?(stationsJson: string): Promise<boolean>;
   getPendingActions(): Promise<string>;
   removePendingActions?(keysJson: string): Promise<boolean>;
   clearPendingActions(): Promise<boolean>;
   getPendingCreates?(): Promise<string>;
   removePendingCreates?(idsJson: string): Promise<boolean>;
+}
+
+export type WidgetPreviewRPCCall = <T = unknown>(
+  action: string,
+  payload?: Record<string, unknown>,
+  opts?: { idempotent?: boolean; timeoutMs?: number },
+) => Promise<T>;
+
+export interface SyncWidgetOptions {
+  online?: boolean;
+  callPreviewRpc?: WidgetPreviewRPCCall | null;
+}
+
+export interface WidgetImageRef {
+  taskId: string;
+  src: string;
+  keys: string[];
+  inlineDataUrl?: string;
 }
 
 export interface OfflineTaskDraft {
@@ -404,12 +423,325 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
   return [...active.slice(0, 120), ...shelved].map(({ _dueMs: _, _updatedMs: __, ...rest }) => rest);
 }
 
+const MAX_WIDGET_THUMB_FILES = 40;
+const MAX_WIDGET_THUMB_TASKS = 20;
+const WIDGET_THUMB_CONCURRENCY = 3;
+const WIDGET_THUMB_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
+
+interface ExpoFSCompat {
+  cacheDirectory?: string | null;
+  EncodingType?: { Base64?: string };
+  getInfoAsync?: (uri: string) => Promise<{ exists: boolean; size?: number; modificationTime?: number }>;
+  makeDirectoryAsync?: (uri: string, opts?: { intermediates?: boolean }) => Promise<void>;
+  writeAsStringAsync?: (uri: string, content: string, opts?: { encoding?: string }) => Promise<void>;
+  readDirectoryAsync?: (uri: string) => Promise<string[]>;
+  deleteAsync?: (uri: string, opts?: { idempotent?: boolean }) => Promise<void>;
+}
+
+function getExpoFileSystem(): ExpoFSCompat | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('expo-file-system');
+    return (mod?.default || mod || null) as ExpoFSCompat | null;
+  } catch {
+    return null;
+  }
+}
+
+function stableThumbHash(input: string): string {
+  // 64-bit-ish dual FNV-1a hex hash for collision-resistant cache filenames
+  let h1 = 2166136261;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 16777619);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+const widgetThumbMemCache = new Map<string, string>();
+const widgetThumbFailUntil = new Map<string, number>();
+let widgetThumbPushSeq = 0;
+
+/**
+ * Extracts image references from top active widget tasks (attachments with kind='image'
+ * plus Markdown `![alt](src)`, HTML `<img src="...">`, and `dingtalk-media://...` in descriptions).
+ */
+export function extractWidgetImageRefs(
+  items: WidgetTaskItem[],
+  maxTasks = MAX_WIDGET_THUMB_TASKS,
+): WidgetImageRef[] {
+  const byHash = new Map<string, WidgetImageRef>();
+  const addRef = (taskId: string, srcRaw: string, extraKeys: string[] = [], inlineDataUrl?: string) => {
+    const src = String(srcRaw || '').trim().replace(/^<|>$/g, '');
+    if (!src) return;
+    if (/^file:\/\//i.test(src)) return;
+    if (/^data:image\//i.test(src) && !inlineDataUrl) return;
+    const keySet = new Set<string>();
+    if (!/^data:/i.test(src)) keySet.add(src);
+    for (const k of extraKeys) {
+      const ck = String(k || '').trim();
+      if (ck && !/^data:/i.test(ck) && !/^file:\/\//i.test(ck)) keySet.add(ck);
+    }
+    if (keySet.size === 0) return;
+
+    const hashKey = stableThumbHash(src);
+    const existing = byHash.get(hashKey);
+    if (existing) {
+      for (const k of keySet) {
+        if (!existing.keys.includes(k)) existing.keys.push(k);
+      }
+      if (!existing.inlineDataUrl && inlineDataUrl) {
+        existing.inlineDataUrl = inlineDataUrl;
+      }
+      return;
+    }
+    byHash.set(hashKey, {
+      taskId,
+      src,
+      keys: Array.from(keySet),
+      inlineDataUrl,
+    });
+  };
+
+  const activeItems = items.filter(t => t.status !== 'shelved').slice(0, maxTasks);
+  for (const item of activeItems) {
+    // 1. Image attachments
+    for (const att of item.attachments || []) {
+      const isImg = att.kind === 'image' || /^image\//i.test(att.mimeType || '');
+      if (!isImg) continue;
+      const preview = String(att.previewUrl || '').trim();
+      const target = String(att.target || '').trim();
+      if (/^file:\/\//i.test(preview)) continue;
+      if (/^data:image\//i.test(preview)) {
+        // Tiny inline data URLs are already embedded cleanly; only materialize larger ones
+        if (preview.length < 16_000) continue;
+        const primaryKey = target || (att.id ? `source-media:${att.id}` : '');
+        if (primaryKey) {
+          addRef(item.id, primaryKey, [target], preview);
+        }
+        continue;
+      }
+      const fetchSrc = target || preview || (att.id ? `source-media:${att.id}` : '');
+      if (fetchSrc) {
+        addRef(item.id, fetchSrc, [target, preview]);
+      }
+    }
+
+    // 2. Inline images inside task description
+    const desc = String(item.description || '');
+    if (!desc) continue;
+
+    // Markdown: ![alt](src "title") or ![alt](<src>)
+    const mdImgRe = /!\[[^\]]*\]\(\s*(?:<([^>\r\n]+)>|([^)\s]+))(?:\s+["'][^"']*["'])?\s*\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = mdImgRe.exec(desc)) !== null) {
+      const src = (m[1] || m[2] || '').trim();
+      if (src) addRef(item.id, src, [src]);
+    }
+
+    // HTML: <img ... src="...">
+    const htmlImgRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+    while ((m = htmlImgRe.exec(desc)) !== null) {
+      const src = (m[1] || m[2] || m[3] || '').trim();
+      if (src) addRef(item.id, src, [src]);
+    }
+
+    // Bare dingtalk-media:// references
+    const dtMediaRe = /dingtalk-media:\/\/[^\s"'<>)\]]+/gi;
+    while ((m = dtMediaRe.exec(desc)) !== null) {
+      const src = (m[0] || '').trim();
+      if (src) addRef(item.id, src, [src]);
+    }
+  }
+
+  return Array.from(byHash.values());
+}
+
+/**
+ * Applies cached local `file://...` thumbnail URIs to image attachments in widget payload items.
+ */
+export function applyImageCacheToWidgetItems(
+  items: WidgetTaskItem[],
+  imageCache: Record<string, string>,
+): WidgetTaskItem[] {
+  const keys = Object.keys(imageCache);
+  if (keys.length === 0) return items;
+  return items.map(item => {
+    if (!item.attachments || item.attachments.length === 0) return item;
+    let changed = false;
+    const nextAtts = item.attachments.map(att => {
+      const isImg = att.kind === 'image' || /^image\//i.test(att.mimeType || '');
+      if (!isImg) return att;
+      const hit =
+        (att.target && imageCache[att.target]) ||
+        (att.previewUrl && imageCache[att.previewUrl]) ||
+        (att.id && imageCache[`source-media:${att.id}`]) ||
+        '';
+      if (hit && hit !== att.previewUrl) {
+        changed = true;
+        return { ...att, previewUrl: hit };
+      }
+      return att;
+    });
+    return changed ? { ...item, attachments: nextAtts } : item;
+  });
+}
+
+async function getWidgetThumbDir(fs: ExpoFSCompat): Promise<string | null> {
+  const base = fs.cacheDirectory;
+  if (!base || typeof fs.makeDirectoryAsync !== 'function') return null;
+  const dir = `${base.endsWith('/') ? base : `${base}/`}widget_thumbs/`;
+  try {
+    await fs.makeDirectoryAsync(dir, { intermediates: true });
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+async function pruneWidgetThumbCache(fs: ExpoFSCompat, dir: string): Promise<void> {
+  if (
+    typeof fs.readDirectoryAsync !== 'function' ||
+    typeof fs.getInfoAsync !== 'function' ||
+    typeof fs.deleteAsync !== 'function'
+  ) {
+    return;
+  }
+  try {
+    const names = await fs.readDirectoryAsync(dir);
+    if (names.length <= MAX_WIDGET_THUMB_FILES) return;
+    const stats = await Promise.all(
+      names.map(async name => {
+        const uri = `${dir}${name}`;
+        try {
+          const info = await fs.getInfoAsync!(uri);
+          return { uri, mtime: Number(info?.modificationTime || 0) };
+        } catch {
+          return { uri, mtime: 0 };
+        }
+      }),
+    );
+    stats.sort((a, b) => b.mtime - a.mtime);
+    const stale = stats.slice(MAX_WIDGET_THUMB_FILES);
+    for (const s of stale) {
+      await fs.deleteAsync(s.uri, { idempotent: true }).catch(() => {});
+      for (const [k, v] of widgetThumbMemCache.entries()) {
+        if (v === s.uri) widgetThumbMemCache.delete(k);
+      }
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+async function writeDataUrlToThumbFile(fs: ExpoFSCompat, fileUri: string, dataUrl: string): Promise<boolean> {
+  if (typeof fs.writeAsStringAsync !== 'function') return false;
+  const m = String(dataUrl || '').match(/^data:image\/([a-z0-9.+-]+);base64,([\s\S]+)$/i);
+  if (!m) return false;
+  if (m[1].toLowerCase().includes('svg')) return false;
+  try {
+    await fs.writeAsStringAsync(fileUri, m[2], {
+      encoding: fs.EncodingType?.Base64 || 'base64',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function collectCachedWidgetThumbs(
+  fs: ExpoFSCompat,
+  dir: string,
+  refs: WidgetImageRef[],
+): Promise<{ cache: Record<string, string>; missing: WidgetImageRef[] }> {
+  const cache: Record<string, string> = {};
+  const missing: WidgetImageRef[] = [];
+  for (const ref of refs) {
+    const fileUri = `${dir}${stableThumbHash(ref.src)}.jpg`;
+    let exists = false;
+    if (widgetThumbMemCache.get(ref.src) === fileUri && typeof fs.getInfoAsync === 'function') {
+      try {
+        const info = await fs.getInfoAsync(fileUri);
+        exists = Boolean(info?.exists && (info.size === undefined || info.size > 0));
+      } catch {
+        exists = false;
+      }
+    } else if (typeof fs.getInfoAsync === 'function') {
+      try {
+        const info = await fs.getInfoAsync(fileUri);
+        exists = Boolean(info?.exists && (info.size === undefined || info.size > 0));
+      } catch {
+        exists = false;
+      }
+    }
+    if (exists) {
+      widgetThumbMemCache.set(ref.src, fileUri);
+      for (const k of ref.keys) cache[k] = fileUri;
+    } else {
+      widgetThumbMemCache.delete(ref.src);
+      missing.push(ref);
+    }
+  }
+  return { cache, missing };
+}
+
+async function fetchSingleWidgetThumb(
+  ref: WidgetImageRef,
+  callPreviewRpc: WidgetPreviewRPCCall,
+): Promise<string> {
+  if (ref.inlineDataUrl) return ref.inlineDataUrl;
+  const src = ref.src;
+  if (src.startsWith('source-media:')) {
+    const mediaId = src.slice('source-media:'.length);
+    const res = await callPreviewRpc<{ dataUrl?: string }>(
+      'mobile.previewSourceMedia',
+      { taskId: ref.taskId, mediaId, thumb: true },
+      { timeoutMs: 10_000 },
+    );
+    return res?.dataUrl || '';
+  }
+  if (/^(?:https?:\/\/|dingtalk-media:\/\/)/i.test(src)) {
+    const res = await callPreviewRpc<{ dataUrl?: string }>(
+      'mobile.previewInlineImage',
+      { taskId: ref.taskId, url: src, thumb: true },
+      { timeoutMs: 10_000 },
+    );
+    return res?.dataUrl || '';
+  }
+  const res = await callPreviewRpc<{ dataUrl?: string }>(
+    'mobile.previewLocalImage',
+    { taskId: ref.taskId, path: src, thumb: true },
+    { timeoutMs: 10_000 },
+  );
+  return res?.dataUrl || '';
+}
+
+async function pushWidgetTasksAndCache(
+  bridge: StarHelmWidgetBridgeAPI,
+  payload: WidgetTaskItem[],
+  imageCache: Record<string, string>,
+): Promise<void> {
+  const patched = applyImageCacheToWidgetItems(payload, imageCache);
+  await bridge.updateTasks(
+    JSON.stringify({
+      tasks: patched,
+      imageCache,
+    }),
+  );
+}
+
 export async function syncTasksToHomeWidget(
   tasks: MobileTaskSummary[],
   stations?: WidgetStationOption[],
+  opts?: SyncWidgetOptions,
 ): Promise<void> {
   const bridge = getNativeBridge();
   if (!bridge) return;
+  const syncSeq = ++widgetThumbPushSeq;
   try {
     const offlineDrafts = await loadOfflineTaskQueue();
     const seenIds = new Set(tasks.map(t => t.id));
@@ -433,12 +765,79 @@ export async function syncTasksToHomeWidget(
       });
     }
     const payload = projectWidgetItems(merged);
-    await bridge.updateTasks(JSON.stringify(payload));
+    const refs = extractWidgetImageRefs(payload);
+    const fs = getExpoFileSystem();
+    const thumbDir = fs && refs.length > 0 ? await getWidgetThumbDir(fs) : null;
+
+    let initialCache: Record<string, string> = {};
+    let missingRefs: WidgetImageRef[] = [];
+    if (fs && thumbDir && refs.length > 0) {
+      const checked = await collectCachedWidgetThumbs(fs, thumbDir, refs);
+      initialCache = checked.cache;
+      missingRefs = checked.missing;
+    }
+
+    // Write immediate widget payload first (non-blocking)
+    await pushWidgetTasksAndCache(bridge, payload, initialCache);
     if (Array.isArray(stations) && typeof bridge.updateStations === 'function') {
       const compactStations = stations
         .filter(s => s && s.id)
         .map(s => ({ id: String(s.id), name: String(s.name || s.id), ready: Boolean(s.ready) }));
       await bridge.updateStations(JSON.stringify(compactStations));
+    }
+
+    // Background best-effort thumbnail pre-caching when online (or materializing large inline data URLs)
+    if (fs && thumbDir && missingRefs.length > 0) {
+      const now = Date.now();
+      const eligible = missingRefs.filter(ref => {
+        if (ref.inlineDataUrl) return true;
+        if (!opts?.online || !opts?.callPreviewRpc) return false;
+        const failUntil = widgetThumbFailUntil.get(ref.src) || 0;
+        return failUntil <= now;
+      });
+      if (eligible.length > 0) {
+        void (async () => {
+          const updatedCache: Record<string, string> = { ...initialCache };
+          let newlyCached = 0;
+          let cursor = 0;
+          const workerCount = Math.min(WIDGET_THUMB_CONCURRENCY, eligible.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (cursor < eligible.length) {
+                const idx = cursor++;
+                const ref = eligible[idx];
+                if (!ref) break;
+                const fileUri = `${thumbDir}${stableThumbHash(ref.src)}.jpg`;
+                try {
+                  const dataUrl = ref.inlineDataUrl
+                    ? ref.inlineDataUrl
+                    : await fetchSingleWidgetThumb(ref, opts!.callPreviewRpc!);
+                  if (dataUrl && (await writeDataUrlToThumbFile(fs, fileUri, dataUrl))) {
+                    widgetThumbMemCache.set(ref.src, fileUri);
+                    widgetThumbFailUntil.delete(ref.src);
+                    for (const k of ref.keys) updatedCache[k] = fileUri;
+                    newlyCached++;
+                  } else if (!ref.inlineDataUrl) {
+                    widgetThumbFailUntil.set(ref.src, Date.now() + WIDGET_THUMB_FAIL_COOLDOWN_MS);
+                  }
+                } catch {
+                  if (!ref.inlineDataUrl) {
+                    widgetThumbFailUntil.set(ref.src, Date.now() + WIDGET_THUMB_FAIL_COOLDOWN_MS);
+                  }
+                }
+              }
+            }),
+          );
+          if (newlyCached > 0) {
+            await pruneWidgetThumbCache(fs, thumbDir);
+            if (widgetThumbPushSeq === syncSeq) {
+              await pushWidgetTasksAndCache(bridge, payload, updatedCache).catch(() => {});
+            } else if (typeof bridge.updateImageCache === 'function') {
+              await bridge.updateImageCache(JSON.stringify(updatedCache)).catch(() => {});
+            }
+          }
+        })();
+      }
     }
   } catch (e) {
     console.warn('[StarHelmWidget] syncTasksToHomeWidget failed:', e);

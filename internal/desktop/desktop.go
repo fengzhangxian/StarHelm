@@ -76,9 +76,11 @@ type Options struct {
 	Widget             WidgetOptions
 	OnSyncTray         func()
 	OnToggleDND        func()
-	OnToggleWidget     func()
-	OnWidgetBounds     func(x, y, w, h int)
-	OnWidgetClosed     func()
+	OnToggleWidget       func()
+	OnWidgetBounds       func(x, y, w, h int)
+	OnWidgetDetailWidth  func(width int)
+	OnWidgetCreateBounds func(x, y, w, h int)
+	OnWidgetClosed       func()
 	OnBeforeExit       func() bool // lock-free check; returns true if quit can proceed immediately
 }
 
@@ -120,6 +122,8 @@ type Controller struct {
 	widgetMu              sync.Mutex
 	widgetCfg             WidgetOptions
 	widgetBoundTmr        *time.Timer
+	widgetDetailBoundTmr  *time.Timer
+	widgetCreateBoundTmr  *time.Timer
 	widgetDetailOpen      bool
 	widgetDetailReady     bool
 	widgetDetailSide      string
@@ -130,8 +134,11 @@ type Controller struct {
 	widgetCreateReady     bool
 	widgetCreateMax       bool
 	widgetCreateRestore   mygo.Rectangle
+	widgetCreateUserX     int
+	widgetCreateUserY     int
 	widgetCreateUserW     int
 	widgetCreateUserH     int
+	widgetCreateHasPos    bool
 	widgetCreatePayload   map[string]any
 	widgetLightboxOpen    bool
 	widgetLightboxReady   bool
@@ -161,9 +168,11 @@ type Controller struct {
 	widgetModalExtraH   int
 	widgetModalSide     string
 	widgetSuppressUntil time.Time
-	onToggleWidget      func()
-	onWidgetBounds      func(x, y, w, h int)
-	onWidgetClosed      func()
+	onToggleWidget       func()
+	onWidgetBounds       func(x, y, w, h int)
+	onWidgetDetailWidth  func(width int)
+	onWidgetCreateBounds func(x, y, w, h int)
+	onWidgetClosed       func()
 
 	evalMu           sync.Mutex
 	evalNotify       chan struct{}
@@ -409,6 +418,14 @@ func (c *Controller) ForceQuit() {
 		c.widgetBoundTmr.Stop()
 		c.widgetBoundTmr = nil
 	}
+	if c.widgetDetailBoundTmr != nil {
+		c.widgetDetailBoundTmr.Stop()
+		c.widgetDetailBoundTmr = nil
+	}
+	if c.widgetCreateBoundTmr != nil {
+		c.widgetCreateBoundTmr.Stop()
+		c.widgetCreateBoundTmr = nil
+	}
 	if c.widgetDetailTmr != nil {
 		c.widgetDetailTmr.Stop()
 		c.widgetDetailTmr = nil
@@ -448,6 +465,7 @@ func (c *Controller) ForceQuit() {
 			c.widgetDispatchStopCh = nil
 		}
 		c.widgetMu.Unlock()
+		c.flushWidgetGeometryMain(true)
 		if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
 			wdp.Destroy()
 		}
@@ -1149,8 +1167,22 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	c.mu.Unlock()
 	c.widgetMu.Lock()
 	c.widgetCfg = opts.Widget
+	c.widgetDetailW = clampDetailWidthDIP(opts.Widget.DrawerWidth)
+	if opts.Widget.CreateWidth >= 480 {
+		c.widgetCreateUserW = opts.Widget.CreateWidth
+	}
+	if opts.Widget.CreateHeight >= 420 {
+		c.widgetCreateUserH = opts.Widget.CreateHeight
+	}
+	if opts.Widget.HasCreateBounds {
+		c.widgetCreateUserX = opts.Widget.CreateX
+		c.widgetCreateUserY = opts.Widget.CreateY
+		c.widgetCreateHasPos = true
+	}
 	c.onToggleWidget = opts.OnToggleWidget
 	c.onWidgetBounds = opts.OnWidgetBounds
+	c.onWidgetDetailWidth = opts.OnWidgetDetailWidth
+	c.onWidgetCreateBounds = opts.OnWidgetCreateBounds
 	c.onWidgetClosed = opts.OnWidgetClosed
 	c.widgetMu.Unlock()
 
@@ -1214,6 +1246,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			c.widgetDispatchStopCh = nil
 		}
 		c.widgetMu.Unlock()
+		c.flushWidgetGeometryMain(true)
 		if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
 			wdp.Destroy()
 		}

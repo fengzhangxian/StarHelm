@@ -343,18 +343,28 @@ func run(args []string) error {
 		ColorMode:          cfg.ColorMode,
 		QuickCaptureHotkey: cfg.QuickCaptureHotkey,
 		Widget: desktop.WidgetOptions{
-			Enabled:       wCfg.Enabled,
-			PinMode:       wCfg.PinMode,
-			Locked:        wCfg.Locked,
-			Opacity:       wCfg.Opacity,
-			View:          wCfg.View,
-			ShowCompleted: wCfg.ShowCompleted,
-			X:             wCfg.X,
-			Y:             wCfg.Y,
-			Width:         wCfg.Width,
-			Height:        wCfg.Height,
-			HasBounds:     wCfg.HasBounds,
-			ColorMode:     cfg.ColorMode,
+			Enabled:         wCfg.Enabled,
+			PinMode:         wCfg.PinMode,
+			Locked:          wCfg.Locked,
+			Opacity:         wCfg.Opacity,
+			View:            wCfg.View,
+			StatusFilter:    wCfg.StatusFilter,
+			Mode:            wCfg.Mode,
+			DrawerWidth:     wCfg.DrawerWidth,
+			FontSize:        wCfg.FontSize,
+			ThemeMode:       wCfg.ThemeMode,
+			ShowCompleted:   wCfg.ShowCompleted,
+			X:               wCfg.X,
+			Y:               wCfg.Y,
+			Width:           wCfg.Width,
+			Height:          wCfg.Height,
+			HasBounds:       wCfg.HasBounds,
+			CreateX:         wCfg.CreateX,
+			CreateY:         wCfg.CreateY,
+			CreateWidth:     wCfg.CreateWidth,
+			CreateHeight:    wCfg.CreateHeight,
+			HasCreateBounds: wCfg.HasCreateBounds,
+			ColorMode:       cfg.ColorMode,
 		},
 		OnSyncTray: func() { sched.SyncSources(ctx) },
 		OnToggleDND: func() {
@@ -376,6 +386,29 @@ func run(args []string) error {
 				n.Width = w
 				n.Height = h
 				n.HasBounds = true
+				n = domain.NormalizeDesktopWidgetConfig(&n)
+				c.DesktopWidget = &n
+				return nil
+			})
+		},
+		OnWidgetDetailWidth: func(width int) {
+			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
+				n.DrawerWidth = width
+				n = domain.NormalizeDesktopWidgetConfig(&n)
+				c.DesktopWidget = &n
+				return nil
+			})
+		},
+		OnWidgetCreateBounds: func(x, y, w, h int) {
+			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
+				n.CreateX = x
+				n.CreateY = y
+				n.CreateWidth = w
+				n.CreateHeight = h
+				n.HasCreateBounds = true
+				n = domain.NormalizeDesktopWidgetConfig(&n)
 				c.DesktopWidget = &n
 				return nil
 			})

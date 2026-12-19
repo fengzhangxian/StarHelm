@@ -1234,7 +1234,10 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
     private lateinit var agendaListBox: LinearLayout
     private lateinit var undoBar: LinearLayout
     private lateinit var undoMsgTv: TextView
+    private lateinit var confettiOverlay: StarHelmConfettiOverlayView
     private var quickMenuOverlay: FrameLayout? = null
+    private val completingTaskIds = HashSet<String>()
+    private val pendingRowRemoveRunnables = ArrayList<Runnable>()
 
     private var isLightTheme = false
     private val weekdays = arrayOf("一", "二", "三", "四", "五", "六", "日")
@@ -1502,7 +1505,14 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         undoBar.addView(undoActionBtn)
         card.addView(undoBar)
 
+        confettiOverlay = StarHelmConfettiOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         scrim.addView(card)
+        scrim.addView(confettiOverlay)
         setContentView(scrim)
         renderCalendar()
     }
@@ -1514,6 +1524,10 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
 
     override fun onDestroy() {
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        for (r in pendingRowRemoveRunnables) mainHandler.removeCallbacks(r)
+        pendingRowRemoveRunnables.clear()
+        completingTaskIds.clear()
+        if (::confettiOverlay.isInitialized) confettiOverlay.clearAnimations()
         super.onDestroy()
     }
 
@@ -1620,9 +1634,16 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         renderCalendar()
     }
 
-    private fun triggerCompleteWithUndo(item: WidgetTaskItem) {
+    private fun triggerCompleteWithUndo(item: WidgetTaskItem, cbView: TextView? = null, rowView: View? = null) {
+        if (!completingTaskIds.add(item.id)) return
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+
+        StarHelmCelebrationFx.vibrateSuccess(this)
+        if (cbView != null && ::confettiOverlay.isInitialized) {
+            val (cx, cy) = StarHelmCelebrationFx.viewCenterInOverlay(cbView, confettiOverlay)
+            confettiOverlay.burst(cx, cy, showCheckRipple = true)
+        }
 
         pendingUndoTaskId = item.id
         pendingUndoRestoreStatus = item.status.ifBlank { "inbox" }
@@ -1646,7 +1667,40 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         syncDelayRunnable = syncRun
         mainHandler.postDelayed(syncRun, 4200L)
 
-        renderCalendar()
+        if (cbView != null && rowView != null) {
+            cbView.isEnabled = false
+            rowView.isEnabled = false
+            cbView.text = "✓"
+            cbView.background = roundBg(Color.parseColor("#22C55E"), 4, Color.parseColor("#34D399"), 1)
+            cbView.animate().cancel()
+            cbView.scaleX = 0.78f
+            cbView.scaleY = 0.78f
+            cbView.animate()
+                .scaleX(1.22f)
+                .scaleY(1.22f)
+                .setDuration(90L)
+                .withEndAction {
+                    cbView.animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
+                }
+                .start()
+
+            rowView.animate().cancel()
+            rowView.animate()
+                .alpha(0f)
+                .translationX(dp(36).toFloat())
+                .setDuration(200L)
+                .start()
+
+            val refreshRun = Runnable {
+                completingTaskIds.remove(item.id)
+                if (!isFinishing && !isDestroyed) renderCalendar()
+            }
+            pendingRowRemoveRunnables.add(refreshRun)
+            mainHandler.postDelayed(refreshRun, 210L)
+        } else {
+            completingTaskIds.remove(item.id)
+            renderCalendar()
+        }
     }
 
     private fun undoLastCompletion() {
@@ -1654,6 +1708,9 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         if (tid.isBlank()) return
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        for (r in pendingRowRemoveRunnables) mainHandler.removeCallbacks(r)
+        pendingRowRemoveRunnables.clear()
+        completingTaskIds.clear()
         pendingUndoTaskId = ""
         undoBar.visibility = View.GONE
         StarHelmWidgetStore.undoOrReopenTaskOffline(this, tid, pendingUndoRestoreStatus)
@@ -2007,10 +2064,16 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                     item.priority >= 1 -> Color.parseColor("#4C8DFF")
                     else -> Color.parseColor("#7A808E")
                 }
-                val cb = View(this).apply {
+                val cb = TextView(this).apply {
+                    text = ""
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    includeFontPadding = false
                     background = roundBg(Color.TRANSPARENT, 4, cbColor, 2)
                     layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(10) }
-                    setOnClickListener { triggerCompleteWithUndo(item) }
+                    setOnClickListener { triggerCompleteWithUndo(item, this, r) }
                 }
                 val ttl = TextView(this).apply {
                     text = if (item.pinned) "★ \${item.title}" else item.title
@@ -2107,6 +2170,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
     private lateinit var nextBtn: TextView
     private lateinit var doneBtn: TextView
     private lateinit var openFullBtn: TextView
+    private lateinit var confettiOverlay: StarHelmConfettiOverlayView
 
     private var downX = 0f
     private var downY = 0f
@@ -2318,9 +2382,21 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         btnRow.addView(openFullBtn)
         cardContainer.addView(btnRow)
 
+        confettiOverlay = StarHelmConfettiOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         scrim.addView(cardContainer)
+        scrim.addView(confettiOverlay)
         setContentView(scrim)
         renderCurrentTask(0)
+    }
+
+    override fun onDestroy() {
+        if (::confettiOverlay.isInitialized) confettiOverlay.clearAnimations()
+        super.onDestroy()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -2373,11 +2449,25 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
     private fun completeCurrentTask() {
         val item = taskList.getOrNull(currentIdx) ?: return
+        StarHelmCelebrationFx.vibrateSuccess(this)
         StarHelmWidgetStore.markTaskCompletedOffline(this, item.id)
         StarHelmWidgetStore.updateAllWidgetTypes(this)
         Toast.makeText(this, "已完成：\${item.title}", Toast.LENGTH_SHORT).show()
         taskList.removeAt(currentIdx)
-        if (taskList.isEmpty()) {
+        val emptyAfter = taskList.isEmpty()
+        if (::confettiOverlay.isInitialized) {
+            val (cx, cy) = StarHelmCelebrationFx.viewCenterInOverlay(doneBtn, confettiOverlay)
+            if (emptyAfter) {
+                doneBtn.isEnabled = false
+                doneBtn.alpha = 0.45f
+                confettiOverlay.burst(cx, cy, showCheckRipple = true) {
+                    if (!isFinishing && !isDestroyed) finish()
+                }
+                return
+            }
+            confettiOverlay.burst(cx, cy, showCheckRipple = true)
+        }
+        if (emptyAfter) {
             finish()
             return
         }
@@ -2562,6 +2652,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         bodyContent.addView(metaCard)
 
         // 3. AI Progress / Latest Summary (if available)
+        val imageCache = StarHelmWidgetStore.loadImageCache(this)
         if (item.latestSummary.isNotBlank()) {
             val aiCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -2578,16 +2669,11 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(0, 0, 0, dp(4))
             })
-            aiCard.addView(TextView(this).apply {
-                text = item.latestSummary
-                setTextColor(Color.parseColor("#E6ECF8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setLineSpacing(dp(3).toFloat(), 1f)
-            })
+            StarHelmMarkdownRenderer.renderInto(this, aiCard, item.latestSummary, item.id, 14f, imageCache)
             bodyContent.addView(aiCard)
         }
 
-        // 4. Full Task Description (Markdown-light + clickable links)
+        // 4. Full Task Description (Full Native Markdown + Cached Images)
         val descCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundBg(Color.parseColor("#121722"), 14, Color.parseColor("#18FFFFFF"), 1)
@@ -2601,14 +2687,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             setPadding(0, 0, 0, dp(5))
         })
         if (item.description.isNotBlank()) {
-            descCard.addView(TextView(this).apply {
-                text = formatMarkdownLight(item.description)
-                setTextColor(Color.parseColor("#D8E0EE"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setLineSpacing(dp(3).toFloat(), 1f)
-                autoLinkMask = Linkify.WEB_URLS
-                setLinkTextColor(Color.parseColor("#60A5FA"))
-            })
+            StarHelmMarkdownRenderer.renderInto(this, descCard, item.description, item.id, 14f, imageCache)
         } else {
             descCard.addView(TextView(this).apply {
                 text = "暂无更多文字描述 · 如需查看截图附件、终端日志或派给 AI，请点右下角「主程序详情」"
@@ -2836,6 +2915,9 @@ class StarHelmWidgetSearchActivity : Activity() {
     private lateinit var resultsBox: LinearLayout
     private lateinit var undoBar: LinearLayout
     private lateinit var undoMsgTv: TextView
+    private lateinit var confettiOverlay: StarHelmConfettiOverlayView
+    private val completingTaskIds = HashSet<String>()
+    private val pendingRowRemoveRunnables = ArrayList<Runnable>()
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
@@ -3008,7 +3090,14 @@ class StarHelmWidgetSearchActivity : Activity() {
         undoBar.addView(undoBtn)
         card.addView(undoBar)
 
+        confettiOverlay = StarHelmConfettiOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         scrim.addView(card)
+        scrim.addView(confettiOverlay)
         setContentView(scrim)
         renderResults()
 
@@ -3028,12 +3117,23 @@ class StarHelmWidgetSearchActivity : Activity() {
 
     override fun onDestroy() {
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        for (r in pendingRowRemoveRunnables) mainHandler.removeCallbacks(r)
+        pendingRowRemoveRunnables.clear()
+        completingTaskIds.clear()
+        if (::confettiOverlay.isInitialized) confettiOverlay.clearAnimations()
         super.onDestroy()
     }
 
-    private fun completeWithUndo(item: WidgetTaskItem) {
+    private fun completeWithUndo(item: WidgetTaskItem, cbView: TextView? = null, rowView: View? = null) {
+        if (!completingTaskIds.add(item.id)) return
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+
+        StarHelmCelebrationFx.vibrateSuccess(this)
+        if (cbView != null && ::confettiOverlay.isInitialized) {
+            val (cx, cy) = StarHelmCelebrationFx.viewCenterInOverlay(cbView, confettiOverlay)
+            confettiOverlay.burst(cx, cy, showCheckRipple = true)
+        }
 
         pendingUndoTaskId = item.id
         pendingUndoRestoreStatus = item.status.ifBlank { "inbox" }
@@ -3057,7 +3157,40 @@ class StarHelmWidgetSearchActivity : Activity() {
         syncDelayRunnable = syncRun
         mainHandler.postDelayed(syncRun, 4200L)
 
-        renderResults()
+        if (cbView != null && rowView != null) {
+            cbView.isEnabled = false
+            rowView.isEnabled = false
+            cbView.text = "✓"
+            cbView.background = roundBg(Color.parseColor("#22C55E"), 4, Color.parseColor("#34D399"), 1)
+            cbView.animate().cancel()
+            cbView.scaleX = 0.78f
+            cbView.scaleY = 0.78f
+            cbView.animate()
+                .scaleX(1.22f)
+                .scaleY(1.22f)
+                .setDuration(90L)
+                .withEndAction {
+                    cbView.animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
+                }
+                .start()
+
+            rowView.animate().cancel()
+            rowView.animate()
+                .alpha(0f)
+                .translationX(dp(36).toFloat())
+                .setDuration(200L)
+                .start()
+
+            val refreshRun = Runnable {
+                completingTaskIds.remove(item.id)
+                if (!isFinishing && !isDestroyed) renderResults()
+            }
+            pendingRowRemoveRunnables.add(refreshRun)
+            mainHandler.postDelayed(refreshRun, 210L)
+        } else {
+            completingTaskIds.remove(item.id)
+            renderResults()
+        }
     }
 
     private fun undoLastCompletion() {
@@ -3065,6 +3198,9 @@ class StarHelmWidgetSearchActivity : Activity() {
         if (tid.isBlank()) return
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
         syncDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        for (r in pendingRowRemoveRunnables) mainHandler.removeCallbacks(r)
+        pendingRowRemoveRunnables.clear()
+        completingTaskIds.clear()
         pendingUndoTaskId = ""
         undoBar.visibility = View.GONE
         StarHelmWidgetStore.undoOrReopenTaskOffline(this, tid, pendingUndoRestoreStatus)
@@ -3127,10 +3263,16 @@ class StarHelmWidgetSearchActivity : Activity() {
                 item.priority >= 1 -> Color.parseColor("#4C8DFF")
                 else -> Color.parseColor("#7A808E")
             }
-            val cb = View(this).apply {
+            val cb = TextView(this).apply {
+                text = ""
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                includeFontPadding = false
                 background = roundBg(Color.TRANSPARENT, 4, cbColor, 2)
                 layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(10) }
-                setOnClickListener { completeWithUndo(item) }
+                setOnClickListener { completeWithUndo(item, this, row) }
             }
             val textCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL

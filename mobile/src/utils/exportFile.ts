@@ -59,6 +59,25 @@ async function materializePayloadToCache(
       });
       return { uri, fileName, mimeType, isBase64: true, rawBase64: parsed.base64 };
     }
+    if (/^file:\/\//i.test(payload.dataUrl)) {
+      const info = await FileSystem.getInfoAsync(payload.dataUrl);
+      if (!info.exists) {
+        throw new Error('本地缓存图片不存在或已被清理，请重新打开预览');
+      }
+      if (!/\.[a-z0-9]{2,5}$/i.test(fileName)) {
+        const uriExt = payload.dataUrl.match(/\.([a-z0-9]{2,5})(?:[?#]|$)/i)?.[1];
+        fileName += uriExt ? `.${uriExt.toLowerCase()}` : guessExtFromMime(mimeType) || '.png';
+      }
+      if (mimeType === 'application/octet-stream') {
+        const lower = fileName.toLowerCase();
+        if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mimeType = 'image/jpeg';
+        else if (lower.endsWith('.webp')) mimeType = 'image/webp';
+        else if (lower.endsWith('.gif')) mimeType = 'image/gif';
+        else if (lower.endsWith('.svg')) mimeType = 'image/svg+xml';
+        else mimeType = 'image/png';
+      }
+      return { uri: payload.dataUrl, fileName, mimeType, isBase64: true };
+    }
     if (/^https?:\/\//i.test(payload.dataUrl)) {
       if (!/\.[a-z0-9]{2,5}$/i.test(fileName)) {
         fileName += '.png';

@@ -797,6 +797,7 @@ export interface MobileTaskDetail {
     sizeBytes?: number;
     localPath?: string;
     remoteUrl?: string;
+    remoteId?: string;
     previewUrl?: string;
     inline?: boolean;
   }>;
@@ -839,6 +840,7 @@ export interface CodeReviewHistoryRound {
 export interface CodeReviewItem {
   id: string;
   repoName: string;
+  repoPath?: string;
   localId: string;
   title: string;
   displayTitle: string;

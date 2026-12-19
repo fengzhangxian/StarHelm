@@ -905,6 +905,18 @@ func stripDesktopSnapshotFromResult(data any) any {
 	return map[string]any{"ok": true}
 }
 
+func isAuthGatedPreviewURL(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "devops.aliyun.com") ||
+		strings.Contains(low, "fileidentifier=") ||
+		strings.Contains(low, "dida365.com") ||
+		strings.Contains(low, "ticktick.com") ||
+		strings.Contains(low, "dingtalk.com")
+}
+
 func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 	repoName := strings.TrimSpace(t.RepoLabel)
 	if repoName == "" && strings.TrimSpace(t.RepoPath) != "" {
@@ -976,7 +988,7 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 			}
 		}
 		previewURL := strings.TrimSpace(sm.PreviewURL)
-		if previewURL == "" && strings.HasPrefix(strings.ToLower(sm.RemoteURL), "http") && kind == "image" {
+		if previewURL == "" && strings.HasPrefix(strings.ToLower(sm.RemoteURL), "http") && kind == "image" && !isAuthGatedPreviewURL(sm.RemoteURL) {
 			previewURL = strings.TrimSpace(sm.RemoteURL)
 		}
 		// Keep summary payload lean: skip huge inline base64 previews over 180KB

@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
-import { Platform } from 'react-native';
-import { isProxyImageUrl, parseLocalFileRef, resolveRelativeToBaseDir } from '../utils/fileRef';
+import { Linking, Platform } from 'react-native';
+import { isBareImageUrl, isProxyImageUrl, parseLocalFileRef, resolveRelativeToBaseDir } from '../utils/fileRef';
 
 export type PreviewFileKind = 'image' | 'html' | 'markdown' | 'diff' | 'code' | 'binary';
 
@@ -23,8 +23,10 @@ export interface ActivePreviewState {
   taskId?: string;
   baseDir?: string;
   sourceTarget?: string;
+  mode?: 'image' | 'file' | 'html';
   proxyRetried?: boolean;
   loading: boolean;
+  loadingText?: string;
   error?: string;
   payload?: PreviewFilePayload;
 }
@@ -47,6 +49,16 @@ interface PreviewContextValue {
   ) => Promise<string | null>;
   openFilePreview: (path: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
   openImagePreview: (target: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
+  openPendingConnectionPreview: (opts: {
+    target: string;
+    mode: 'image' | 'file';
+    title?: string;
+    taskId?: string;
+    baseDir?: string;
+    loadingText?: string;
+  }) => void;
+  failPendingConnectionPreview: (target: string, errorMessage: string) => void;
+  retryActivePreview: () => void;
   retryActiveImageWithProxy: () => void;
   openHtmlPreview: (html: string, title?: string) => void;
   closePreview: () => void;
@@ -59,6 +71,9 @@ const PreviewContext = createContext<PreviewContextValue>({
   resolveImageUri: async () => null,
   openFilePreview: () => {},
   openImagePreview: () => {},
+  openPendingConnectionPreview: () => {},
+  failPendingConnectionPreview: () => {},
+  retryActivePreview: () => {},
   retryActiveImageWithProxy: () => {},
   openHtmlPreview: () => {},
   closePreview: () => {},
@@ -72,8 +87,24 @@ function formatPreviewSubtitle(raw?: string): string | undefined {
   if (!s) return undefined;
   if (/^dingtalk-media:\/\//i.test(s)) return '钉钉图片附件';
   if (/^dingtalk-file:\/\//i.test(s)) return '钉钉文件附件';
+  if (/^source-media:/i.test(s)) return '来源文件附件';
   if (/^data:image\//i.test(s)) return '内嵌图片';
+  if (/^file:\/\//i.test(s)) return '本机缓存图片';
   return s;
+}
+
+export async function checkLocalPhoneFileExists(uri: string): Promise<boolean> {
+  if (Platform.OS === 'web') return false;
+  if (!/^file:\/\//i.test(String(uri || '').trim())) return false;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const FileSystem = require('expo-file-system');
+    if (typeof FileSystem?.getInfoAsync !== 'function') return false;
+    const info = await FileSystem.getInfoAsync(uri);
+    return Boolean(info?.exists);
+  } catch {
+    return false;
+  }
 }
 
 function shortHash(s: string): string {
@@ -122,10 +153,17 @@ export function PreviewProvider({
   children: React.ReactNode;
 }) {
   const [activePreview, setActivePreview] = useState<ActivePreviewState | null>(null);
+  const activePreviewRef = useRef<ActivePreviewState | null>(null);
+  const reqSeqRef = useRef(0);
   const imgCacheRef = useRef<Map<string, string>>(new Map());
   const inFlightRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const activeImgJobsRef = useRef(0);
   const imgQueueRef = useRef<Array<() => void>>([]);
+
+  const setPreviewState = useCallback((next: ActivePreviewState | null) => {
+    activePreviewRef.current = next;
+    setActivePreview(next);
+  }, []);
 
   const runBoundedImgJob = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
     if (activeImgJobsRef.current >= MAX_CONCURRENT_IMG_RPCS) {
@@ -163,6 +201,11 @@ export function PreviewProvider({
       const target = String(rawTarget || '').trim().replace(/^<|>$/g, '');
       if (!target) return null;
       if (/^data:image\//i.test(target)) return target;
+
+      // Local phone cache/picked file URI (no desktop RPC needed if it exists on this device)
+      if (/^file:\/\//i.test(target) && (await checkLocalPhoneFileExists(target))) {
+        return target;
+      }
 
       // Direct public HTTPS image URL (unless caller asks to proxy via desktop after direct load failed)
       if (!forceProxy && /^https?:\/\//i.test(target) && !isProxyImageUrl(target)) {
@@ -237,18 +280,20 @@ export function PreviewProvider({
     (rawTarget: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => {
       const target = String(rawTarget || '').trim();
       if (!target) return;
+      const seq = ++reqSeqRef.current;
       const tid = opts?.taskId || defaultTaskId || '';
       const bd = (opts?.baseDir || '').trim();
       const ref = parseLocalFileRef(target);
       const title = opts?.title || ref.baseName || '图片预览';
 
       if (/^data:image\//i.test(target) || (/^https?:\/\//i.test(target) && !isProxyImageUrl(target))) {
-        setActivePreview({
+        setPreviewState({
           title,
           subtitle: /^data:/i.test(target) ? '' : target,
           taskId: tid,
           baseDir: bd,
           sourceTarget: target,
+          mode: 'image',
           proxyRetried: false,
           loading: false,
           payload: { kind: 'image', name: title, dataUrl: target },
@@ -256,76 +301,127 @@ export function PreviewProvider({
         return;
       }
 
-      const cleanSub = formatPreviewSubtitle(ref.filePart);
-      setActivePreview({
+      const cleanSub = formatPreviewSubtitle(/^file:\/\//i.test(target) ? target : ref.filePart);
+      setPreviewState({
         title,
         subtitle: cleanSub,
         taskId: tid,
         baseDir: bd,
         sourceTarget: target,
+        mode: 'image',
         proxyRetried: false,
         loading: true,
       });
 
-      void resolveImageUri(target, tid, false, false, bd).then(uri => {
-        if (uri) {
-          setActivePreview({
-            title,
-            subtitle: cleanSub,
-            taskId: tid,
-            baseDir: bd,
-            sourceTarget: target,
-            proxyRetried: false,
-            loading: false,
-            payload: { kind: 'image', name: title, localPath: ref.filePart, dataUrl: uri },
-          });
-        } else {
-          setActivePreview({
-            title,
-            subtitle: cleanSub,
-            taskId: tid,
-            baseDir: bd,
-            sourceTarget: target,
-            proxyRetried: true,
-            loading: false,
-            error: online ? '无法加载图片，文件可能已移动或格式不支持' : '桌面端当前离线，无法拉取本地图片',
-          });
-        }
-      });
+      const loadViaRpc = () => {
+        void resolveImageUri(target, tid, false, false, bd).then(uri => {
+          if (reqSeqRef.current !== seq) return;
+          if (uri) {
+            setPreviewState({
+              title,
+              subtitle: cleanSub,
+              taskId: tid,
+              baseDir: bd,
+              sourceTarget: target,
+              mode: 'image',
+              proxyRetried: false,
+              loading: false,
+              payload: { kind: 'image', name: title, localPath: ref.filePart, dataUrl: uri },
+            });
+          } else {
+            setPreviewState({
+              title,
+              subtitle: cleanSub,
+              taskId: tid,
+              baseDir: bd,
+              sourceTarget: target,
+              mode: 'image',
+              proxyRetried: true,
+              loading: false,
+              error: online ? '无法加载图片，文件可能已移动或格式不支持' : '桌面端当前离线，无法拉取本地图片',
+            });
+          }
+        });
+      };
+
+      // Support phone-local file:// cache/picked images directly without desktop RPC
+      if (/^file:\/\//i.test(target)) {
+        void checkLocalPhoneFileExists(target).then(exists => {
+          if (reqSeqRef.current !== seq) return;
+          if (exists) {
+            setPreviewState({
+              title,
+              subtitle: cleanSub,
+              taskId: tid,
+              baseDir: bd,
+              sourceTarget: target,
+              mode: 'image',
+              proxyRetried: false,
+              loading: false,
+              payload: { kind: 'image', name: title, dataUrl: target },
+            });
+            return;
+          }
+          loadViaRpc();
+        });
+        return;
+      }
+
+      loadViaRpc();
     },
-    [resolveImageUri, online, defaultTaskId],
+    [resolveImageUri, online, defaultTaskId, setPreviewState],
   );
 
   const retryActiveImageWithProxy = useCallback(() => {
-    setActivePreview(cur => {
-      if (!cur || cur.proxyRetried || !cur.sourceTarget || !online) return cur;
-      const target = cur.sourceTarget;
-      if (!/^https?:\/\//i.test(target)) return cur;
-      const tid = cur.taskId || defaultTaskId || '';
-      const bd = cur.baseDir || '';
-      void resolveImageUri(target, tid, false, true, bd).then(uri => {
-        setActivePreview(latest => {
-          if (!latest || latest.sourceTarget !== target) return latest;
-          if (uri) {
-            return {
-              ...latest,
-              loading: false,
-              error: undefined,
-              proxyRetried: true,
-              payload: { kind: 'image', name: latest.title, dataUrl: uri },
-            };
-          }
-          return {
-            ...latest,
-            loading: false,
-            proxyRetried: true,
-            error: '图片加载失败（桌面端代理拉取未成功）',
-          };
-        });
+    const cur = activePreviewRef.current;
+    if (!cur || cur.proxyRetried || !cur.sourceTarget) return;
+    const target = cur.sourceTarget;
+    if (!/^https?:\/\//i.test(target)) {
+      setPreviewState({
+        ...cur,
+        loading: false,
+        proxyRetried: true,
+        error: '图片加载失败，文件可能已损坏或格式不受支持',
       });
-      return { ...cur, loading: true, proxyRetried: true, error: undefined };
+      return;
+    }
+    if (!online || !callRpc) {
+      setPreviewState({
+        ...cur,
+        loading: false,
+        proxyRetried: true,
+        error: '桌面端当前离线，无法通过桌面端代理加载该图片',
+      });
+      return;
+    }
+    const seq = ++reqSeqRef.current;
+    const tid = cur.taskId || defaultTaskId || '';
+    const bd = cur.baseDir || '';
+    setPreviewState({ ...cur, loading: true, loadingText: '正在通过桌面端代理加载图片…', proxyRetried: true, error: undefined });
+    void resolveImageUri(target, tid, false, true, bd).then(uri => {
+      if (reqSeqRef.current !== seq) return;
+      const latest = activePreviewRef.current;
+      if (!latest || latest.sourceTarget !== target) return;
+      if (uri) {
+        setPreviewState({
+          ...latest,
+          loading: false,
+          loadingText: undefined,
+          error: undefined,
+          proxyRetried: true,
+          payload: { kind: 'image', name: latest.title, dataUrl: uri },
+        });
+      } else {
+        setPreviewState({
+          ...latest,
+          loading: false,
+          loadingText: undefined,
+          proxyRetried: true,
+          error: '图片加载失败（桌面端代理拉取未成功）',
+        });
+      }
     });
-  }, [online, defaultTaskId, resolveImageUri]);
+  }, [online, callRpc, defaultTaskId, resolveImageUri, setPreviewState]);
 
   const openFilePreview = useCallback(
     (rawPath: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => {
@@ -334,44 +430,79 @@ export function PreviewProvider({
       const tid = opts?.taskId || defaultTaskId || '';
       const bd = (opts?.baseDir || '').trim();
 
-      // DingTalk file references cannot be read directly from local disk until extracted
-      if (cleaned.startsWith('dingtalk-file://')) {
-        setActivePreview({
-          title: opts?.title || '钉钉附件',
-          subtitle: cleaned,
-          taskId: tid,
-          loading: false,
-          error: '该钉钉附件暂请在桌面端点击打开并提取到本地后预览',
+      // Handle http(s) URLs cleanly: direct/proxy images go to image preview; other URLs open externally
+      if (/^https?:\/\//i.test(cleaned)) {
+        if (isBareImageUrl(cleaned) || parseLocalFileRef(cleaned).isImage) {
+          openImagePreview(cleaned, { title: opts?.title, taskId: tid, baseDir: bd });
+          return;
+        }
+        void Linking.openURL(cleaned).catch(e => {
+          const seq = ++reqSeqRef.current;
+          if (reqSeqRef.current !== seq) return;
+          setPreviewState({
+            title: opts?.title || '外部链接',
+            subtitle: cleaned,
+            taskId: tid,
+            baseDir: bd,
+            sourceTarget: cleaned,
+            mode: 'file',
+            loading: false,
+            error: `无法打开外部链接：${e instanceof Error ? e.message : String(e)}`,
+          });
         });
         return;
       }
 
-      const ref = parseLocalFileRef(cleaned);
-      if (ref.isImage) {
-        openImagePreview(ref.filePart, { title: opts?.title || ref.baseName, taskId: tid, baseDir: bd });
+      if (/^(?:data:image\/|dingtalk-media:\/\/)/i.test(cleaned)) {
+        openImagePreview(cleaned, { title: opts?.title, taskId: tid, baseDir: bd });
         return;
       }
 
-      const resolvedPath = bd ? resolveRelativeToBaseDir(ref.filePart, bd) : ref.filePart;
-      const title = opts?.title || (ref.linePart ? `${ref.baseName}:${ref.linePart}` : ref.baseName) || '文件预览';
-      setActivePreview({
-        title,
-        subtitle: resolvedPath,
-        taskId: tid,
-        baseDir: bd,
-        loading: true,
-      });
+      const isRemoteSourceRef = /^(?:source-media:|dingtalk-file:\/\/)/i.test(cleaned);
+      const ref = parseLocalFileRef(cleaned);
+      if (!isRemoteSourceRef && ref.isImage) {
+        const imgTarget = /^file:\/\//i.test(cleaned) ? cleaned : ref.filePart;
+        openImagePreview(imgTarget, { title: opts?.title || ref.baseName, taskId: tid, baseDir: bd });
+        return;
+      }
+
+      const seq = ++reqSeqRef.current;
+      const resolvedPath = isRemoteSourceRef ? cleaned : bd ? resolveRelativeToBaseDir(ref.filePart, bd) : ref.filePart;
+      const title =
+        opts?.title ||
+        (isRemoteSourceRef
+          ? cleaned.startsWith('dingtalk-file://')
+            ? '钉钉文件'
+            : '来源文件'
+          : ref.linePart
+            ? `${ref.baseName}:${ref.linePart}`
+            : ref.baseName) ||
+        '文件预览';
+      const subtitle = formatPreviewSubtitle(resolvedPath);
 
       if (!callRpc || !online) {
-        setActivePreview({
+        setPreviewState({
           title,
-          subtitle: resolvedPath,
+          subtitle,
           taskId: tid,
+          baseDir: bd,
+          sourceTarget: cleaned,
+          mode: 'file',
           loading: false,
           error: '桌面端当前离线，无法读取文件内容',
         });
         return;
       }
+
+      setPreviewState({
+        title,
+        subtitle,
+        taskId: tid,
+        baseDir: bd,
+        sourceTarget: cleaned,
+        mode: 'file',
+        loading: true,
+      });
 
       void callRpc<PreviewFilePayload>('mobile.previewLocalFile', {
         path: resolvedPath,
@@ -379,45 +510,126 @@ export function PreviewProvider({
         baseDir: bd || undefined,
         thumb: false,
       })
-        .then(res => {
-          setActivePreview({
-            title: res?.name || title,
-            subtitle: res?.localPath || resolvedPath,
+        .then(async res => {
+          if (reqSeqRef.current !== seq) return;
+          let finalPayload = res;
+          if (res?.kind === 'image' && res.dataUrl) {
+            const usableUri = await materializeImageDataUrlIfLarge(res.dataUrl, `file|${tid}|${resolvedPath}`);
+            if (reqSeqRef.current !== seq) return;
+            if (usableUri !== res.dataUrl) {
+              finalPayload = { ...res, dataUrl: usableUri };
+            }
+          }
+          setPreviewState({
+            title: finalPayload?.name || title,
+            subtitle: finalPayload?.localPath || subtitle,
             taskId: tid,
             baseDir: bd,
+            sourceTarget: cleaned,
+            mode: 'file',
             loading: false,
-            payload: res,
+            payload: finalPayload,
           });
         })
         .catch(e => {
-          setActivePreview({
+          if (reqSeqRef.current !== seq) return;
+          setPreviewState({
             title,
-            subtitle: resolvedPath,
+            subtitle,
             taskId: tid,
+            baseDir: bd,
+            sourceTarget: cleaned,
+            mode: 'file',
             loading: false,
             error: e instanceof Error ? e.message : String(e),
           });
         });
     },
-    [callRpc, online, defaultTaskId, openImagePreview],
+    [callRpc, online, defaultTaskId, openImagePreview, setPreviewState],
   );
 
-  const openHtmlPreview = useCallback((html: string, title = 'HTML 预览') => {
-    setActivePreview({
-      title,
-      loading: false,
-      payload: {
-        kind: 'html',
-        name: title,
-        mimeType: 'text/html',
-        content: html,
-      },
-    });
-  }, []);
+  const openPendingConnectionPreview = useCallback(
+    (opts: {
+      target: string;
+      mode: 'image' | 'file';
+      title?: string;
+      taskId?: string;
+      baseDir?: string;
+      loadingText?: string;
+    }) => {
+      const target = String(opts.target || '').trim();
+      if (!target) return;
+      ++reqSeqRef.current;
+      const ref = parseLocalFileRef(target);
+      const fallbackTitle = opts.mode === 'image' ? ref.baseName || '图片预览' : ref.baseName || '文件预览';
+      setPreviewState({
+        title: opts.title || fallbackTitle,
+        subtitle: formatPreviewSubtitle(target),
+        taskId: opts.taskId || defaultTaskId || '',
+        baseDir: (opts.baseDir || '').trim(),
+        sourceTarget: target,
+        mode: opts.mode,
+        loading: true,
+        loadingText: opts.loadingText || '正在连接桌面端…',
+      });
+    },
+    [defaultTaskId, setPreviewState],
+  );
+
+  const failPendingConnectionPreview = useCallback(
+    (target: string, errorMessage: string) => {
+      const cur = activePreviewRef.current;
+      if (!cur || !cur.loading || cur.sourceTarget !== target) return;
+      setPreviewState({
+        ...cur,
+        loading: false,
+        loadingText: undefined,
+        error: errorMessage,
+      });
+    },
+    [setPreviewState],
+  );
+
+  const retryActivePreview = useCallback(() => {
+    const cur = activePreviewRef.current;
+    if (!cur?.sourceTarget) return;
+    if (cur.mode === 'image') {
+      openImagePreview(cur.sourceTarget, {
+        title: cur.title,
+        taskId: cur.taskId,
+        baseDir: cur.baseDir,
+      });
+    } else {
+      openFilePreview(cur.sourceTarget, {
+        title: cur.title,
+        taskId: cur.taskId,
+        baseDir: cur.baseDir,
+      });
+    }
+  }, [openImagePreview, openFilePreview]);
+
+  const openHtmlPreview = useCallback(
+    (html: string, title = 'HTML 预览') => {
+      ++reqSeqRef.current;
+      setPreviewState({
+        title,
+        mode: 'html',
+        loading: false,
+        payload: {
+          kind: 'html',
+          name: title,
+          mimeType: 'text/html',
+          content: html,
+        },
+      });
+    },
+    [setPreviewState],
+  );
 
   const closePreview = useCallback(() => {
-    setActivePreview(null);
-  }, []);
+    ++reqSeqRef.current;
+    setPreviewState(null);
+  }, [setPreviewState]);
 
   const value = useMemo<PreviewContextValue>(
     () => ({
@@ -427,6 +639,9 @@ export function PreviewProvider({
       resolveImageUri,
       openFilePreview,
       openImagePreview,
+      openPendingConnectionPreview,
+      failPendingConnectionPreview,
+      retryActivePreview,
       retryActiveImageWithProxy,
       openHtmlPreview,
       closePreview,
@@ -438,6 +653,9 @@ export function PreviewProvider({
       resolveImageUri,
       openFilePreview,
       openImagePreview,
+      openPendingConnectionPreview,
+      failPendingConnectionPreview,
+      retryActivePreview,
       retryActiveImageWithProxy,
       openHtmlPreview,
       closePreview,

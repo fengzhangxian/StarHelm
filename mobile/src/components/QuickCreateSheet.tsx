@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { LunarDatePicker } from './LunarDatePicker';
 import { MarkdownView } from './MarkdownView';
+import { usePreview } from '../context/PreviewContext';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { formatLocalYMD, parseLocalQuickInput } from '../widget/widgetSync';
 import type { ThemePalette } from '../theme';
@@ -64,6 +65,7 @@ export function QuickCreateSheet({
   onAiParse,
 }: QuickCreateSheetProps) {
   const scrollRef = useRef<ScrollView | null>(null);
+  const { openImagePreview } = usePreview();
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
   const [mdPreview, setMdPreview] = useState(false);
@@ -231,8 +233,8 @@ export function QuickCreateSheet({
         startAt: customStartAt.trim() || undefined,
         due: customDue || fallbackDue || parsed.due,
         priority: parsed.priority,
-        image: connected && images.length > 0 ? images[0] : null,
-        images: connected ? images : [],
+        image: images.length > 0 ? images[0] : null,
+        images,
         dispatchAfter,
       });
       resetAndClose();
@@ -522,31 +524,35 @@ export function QuickCreateSheet({
 
         {aiNote ? <Text style={{ color: theme.accent, fontSize: 12, marginBottom: 8 }}>{aiNote}</Text> : null}
 
-        {connected ? (
-          <View style={styles.mediaRow}>
-            <Pressable
-              style={[styles.imgBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
-              onPress={handlePick}
-            >
-              <Ionicons name="image-outline" size={14} color={theme.text2} />
-              <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '500' }}>
-                {images.length > 0 ? `继续添加截图 (${images.length})` : '附带截图/图片'}
-              </Text>
-            </Pressable>
-            {images.map((img, idx) => (
-              <View key={`${img.name}_${idx}`} style={styles.thumbWrap}>
+        <View style={styles.mediaRow}>
+          <Pressable
+            style={[styles.imgBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
+            onPress={handlePick}
+          >
+            <Ionicons name="image-outline" size={14} color={theme.text2} />
+            <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '500' }}>
+              {images.length > 0 ? `继续添加截图 (${images.length})` : '附带截图/图片'}
+            </Text>
+          </Pressable>
+          {images.map((img, idx) => (
+            <View key={`${img.name}_${idx}`} style={styles.thumbWrap}>
+              <Pressable
+                accessibilityLabel={`预览截图 ${img.name}`}
+                onPress={() => openImagePreview(img.uri, { title: img.name })}
+              >
                 <Image source={{ uri: img.uri }} style={styles.thumb} />
-                <Pressable
-                  style={styles.thumbRm}
-                  onPress={() => setImages(prev => prev.filter((_, i) => i !== idx))}
-                  hitSlop={6}
-                >
-                  <Ionicons name="close-circle" size={15} color={theme.err} />
-                </Pressable>
-              </View>
-            ))}
-          </View>
-        ) : null}
+              </Pressable>
+              <Pressable
+                accessibilityLabel="移除截图"
+                style={styles.thumbRm}
+                onPress={() => setImages(prev => prev.filter((_, i) => i !== idx))}
+                hitSlop={6}
+              >
+                <Ionicons name="close-circle" size={15} color={theme.err} />
+              </Pressable>
+            </View>
+          ))}
+        </View>
 
         {err ? <Text style={{ color: theme.err, fontSize: 12, marginBottom: 8 }}>{err}</Text> : null}
       </ScrollView>

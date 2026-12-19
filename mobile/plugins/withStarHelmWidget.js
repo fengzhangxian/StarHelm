@@ -18,6 +18,7 @@ const {
   WIDGET_MARKDOWN_RENDERER_KT,
   WIDGET_IMAGE_VIEWER_ACTIVITY_KT,
   WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT,
+  WIDGET_CELEBRATION_FX_KT,
 } = require('./starhelmWidgetMediaAndDetail');
 const {
   WIDGET_SYNC_WORKER_KT,
@@ -1821,12 +1822,15 @@ import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
 import dev.starhelm.mobile.R
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.URLDecoder
 import java.util.Calendar
 import java.util.Locale
 
@@ -1980,6 +1984,7 @@ data class WidgetTaskItem(
 object StarHelmWidgetStore {
     private const val PREFS_NAME = "starhelm_widget_prefs"
     private const val KEY_TASKS = "tasks_json"
+    private const val KEY_IMAGE_CACHE = "image_cache_json"
     private const val KEY_STATIONS = "stations_json"
     private const val KEY_PENDING = "pending_actions_json"
     private const val KEY_PENDING_CREATES = "pending_creates_json"
@@ -2253,13 +2258,146 @@ object StarHelmWidgetStore {
         return isDouble
     }
 
+    private fun extractTasksArray(raw: String): JSONArray {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return JSONArray()
+        if (trimmed.startsWith("{")) {
+            val root = JSONObject(trimmed)
+            return root.optJSONArray("tasks")
+                ?: root.optJSONArray("items")
+                ?: JSONArray()
+        }
+        return JSONArray(trimmed)
+    }
+
+    private fun parseImageCacheObject(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()?.trim().orEmpty()
+            if (k.isEmpty()) continue
+            val v = obj.optString(k, "").trim()
+            if (v.isNotEmpty()) out[k] = v
+        }
+        return out
+    }
+
+    @Synchronized
+    fun saveImageCacheJson(context: Context, json: String) {
+        val trimmed = json.trim()
+        val normalized = try {
+            if (trimmed.startsWith("{")) JSONObject(trimmed).toString() else "{}"
+        } catch (_: Exception) {
+            "{}"
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_IMAGE_CACHE, normalized)
+            .apply()
+    }
+
+    @Synchronized
+    fun loadImageCache(context: Context): Map<String, String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawCache = prefs.getString(KEY_IMAGE_CACHE, "")?.trim().orEmpty()
+        if (rawCache.startsWith("{")) {
+            try {
+                return parseImageCacheObject(JSONObject(rawCache))
+            } catch (_: Exception) {
+            }
+        }
+        val rawTasks = prefs.getString(KEY_TASKS, "")?.trim().orEmpty()
+        if (rawTasks.startsWith("{")) {
+            try {
+                return parseImageCacheObject(JSONObject(rawTasks).optJSONObject("imageCache"))
+            } catch (_: Exception) {
+            }
+        }
+        return emptyMap()
+    }
+
+    fun normalizeLocalFilePath(src: String): String? {
+        val raw = src.trim()
+        if (raw.isEmpty()) return null
+        val candidates = ArrayList<String>(3)
+        when {
+            raw.startsWith("file://", ignoreCase = true) -> {
+                val parsed = try { Uri.parse(raw).path } catch (_: Exception) { null }
+                if (!parsed.isNullOrBlank()) candidates.add(parsed)
+                val stripped = raw.substring(7).substringBefore('?').substringBefore('#')
+                if (stripped.isNotBlank()) {
+                    candidates.add(stripped)
+                    val decoded = try { URLDecoder.decode(stripped, "UTF-8") } catch (_: Exception) { stripped }
+                    if (decoded != stripped) candidates.add(decoded)
+                }
+            }
+            raw.startsWith("file:/", ignoreCase = true) -> {
+                val parsed = try { Uri.parse(raw).path } catch (_: Exception) { null }
+                if (!parsed.isNullOrBlank()) candidates.add(parsed)
+                val stripped = raw.substring(5).substringBefore('?').substringBefore('#')
+                if (stripped.isNotBlank()) {
+                    candidates.add(stripped)
+                    val decoded = try { URLDecoder.decode(stripped, "UTF-8") } catch (_: Exception) { stripped }
+                    if (decoded != stripped) candidates.add(decoded)
+                }
+            }
+            raw.startsWith("/") -> {
+                candidates.add(raw)
+                if (raw.contains("%")) {
+                    val decoded = try { URLDecoder.decode(raw, "UTF-8") } catch (_: Exception) { raw }
+                    if (decoded != raw) candidates.add(decoded)
+                }
+            }
+            else -> return null
+        }
+        for (cand in candidates) {
+            val cleanPath = cand.trim()
+            if (cleanPath.isEmpty()) continue
+            val f = File(cleanPath)
+            if (f.exists() && f.isFile && f.length() > 0L) return f.absolutePath
+        }
+        return null
+    }
+
+    fun resolveLocalImagePath(src: String, imageCache: Map<String, String> = emptyMap()): String? {
+        val key = src.trim()
+        if (key.isEmpty()) return null
+        imageCache[key]?.let { cached ->
+            normalizeLocalFilePath(cached)?.let { return it }
+        }
+        if (key.startsWith("dingtalk-media://", ignoreCase = true)) {
+            val mediaId = key.substring("dingtalk-media://".length).trim()
+            if (mediaId.isNotEmpty()) {
+                imageCache[mediaId]?.let { cached ->
+                    normalizeLocalFilePath(cached)?.let { return it }
+                }
+                imageCache["mediaId=\$mediaId"]?.let { cached ->
+                    normalizeLocalFilePath(cached)?.let { return it }
+                }
+            }
+        }
+        normalizeLocalFilePath(key)?.let { return it }
+        return null
+    }
+
     @Synchronized
     fun saveTasksJson(context: Context, json: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val statusOverrides = computePendingStatusOverridesLocked(context)
         val pendingCreatesRaw = prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]"
+        var nextImageCacheJson: String? = null
         val finalJson = try {
-            val arr = JSONArray(json)
+            val trimmed = json.trim()
+            val arr = if (trimmed.startsWith("{")) {
+                val root = JSONObject(trimmed)
+                if (root.has("imageCache")) {
+                    nextImageCacheJson = root.optJSONObject("imageCache")?.toString() ?: "{}"
+                }
+                root.optJSONArray("tasks") ?: root.optJSONArray("items") ?: JSONArray()
+            } else {
+                JSONArray(if (trimmed.isEmpty()) "[]" else trimmed)
+            }
             val next = JSONArray()
             val seen = HashSet<String>()
             // Prepend unsynced native widget quick-add drafts so a JS refresh never drops them before drain!
@@ -2298,7 +2436,11 @@ object StarHelmWidgetStore {
         } catch (_: Exception) {
             json
         }
-        prefs.edit().putString(KEY_TASKS, finalJson).apply()
+        val editor = prefs.edit().putString(KEY_TASKS, finalJson)
+        if (nextImageCacheJson != null) {
+            editor.putString(KEY_IMAGE_CACHE, nextImageCacheJson)
+        }
+        editor.apply()
     }
 
     @Synchronized
@@ -2606,7 +2748,7 @@ object StarHelmWidgetStore {
         val raw = loadTasksJson(context)
         val pendingDone = getPendingCompletedIds(context)
         try {
-            val arr = JSONArray(raw)
+            val arr = extractTasksArray(raw)
             for (i in 0 until arr.length()) {
                 val obj: JSONObject = arr.optJSONObject(i) ?: continue
                 val tid = obj.optString("id", "")
@@ -2633,7 +2775,7 @@ object StarHelmWidgetStore {
         val raw = loadTasksJson(context)
         val pendingDone = getPendingCompletedIds(context)
         try {
-            val arr = JSONArray(raw)
+            val arr = extractTasksArray(raw)
             for (i in 0 until arr.length()) {
                 val obj: JSONObject = arr.optJSONObject(i) ?: continue
                 val tid = obj.optString("id", "")
@@ -3288,9 +3430,27 @@ class StarHelmWidgetActionActivity : Activity() {
         val listSource = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE) ?: "widget"
         Log.i("StarHelmWidget", "ActionActivity action=$itemAction taskId=$taskId src=$listSource")
         if (itemAction == "toggle" && taskId.isNotBlank()) {
+            StarHelmCelebrationFx.vibrateSuccess(applicationContext)
             StarHelmWidgetStore.markTaskCompletedOffline(applicationContext, taskId)
             StarHelmWidgetStore.updateAllWidgetTypes(applicationContext)
             StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_complete", force = true)
+            val bounds = intent?.sourceBounds
+            val celebrateIntent = Intent(this, StarHelmWidgetCelebrateActivity::class.java).apply {
+                if (bounds != null && !bounds.isEmpty) {
+                    putExtra(StarHelmWidgetCelebrateActivity.EXTRA_ORIGIN_X, bounds.exactCenterX())
+                    putExtra(StarHelmWidgetCelebrateActivity.EXTRA_ORIGIN_Y, bounds.exactCenterY())
+                }
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            }
+            try {
+                startActivity(celebrateIntent)
+                @Suppress("DEPRECATION")
+                overridePendingTransition(0, 0)
+            } catch (e: Exception) {
+                Log.w("StarHelmWidget", "Failed to launch celebration overlay", e)
+            }
         } else if (taskId.isNotBlank()) {
             StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_open_detail", force = false)
             // TickTick-aligned: show rich swipeable floating Task Detail overlay over Home Screen (NO jump to MainActivity!)
@@ -4511,6 +4671,17 @@ class StarHelmWidgetBridgeModule(private val reactCtx: ReactApplicationContext) 
     }
 
     @ReactMethod
+    fun updateImageCache(imageCacheJson: String, promise: Promise) {
+        try {
+            StarHelmWidgetStore.saveImageCacheJson(reactCtx, imageCacheJson)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e("StarHelmWidget", "Bridge updateImageCache failed", e)
+            promise.reject("WIDGET_IMAGE_CACHE_ERR", e)
+        }
+    }
+
+    @ReactMethod
     fun getPendingActions(promise: Promise) {
         try {
             promise.resolve(StarHelmWidgetStore.getPendingActionsJson(reactCtx))
@@ -4669,6 +4840,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(ktDir, 'StarHelmMarkdownRenderer.kt'), WIDGET_MARKDOWN_RENDERER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetImageViewerActivity.kt'), WIDGET_IMAGE_VIEWER_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetTaskDetailActivity.kt'), WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetCelebration.kt'), WIDGET_CELEBRATION_FX_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetViewPickerActivity.kt'), WIDGET_VIEW_PICKER_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetSearchActivity.kt'), WIDGET_SEARCH_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetProvider.kt'), WIDGET_PROVIDER_KT, 'utf8');
@@ -4820,8 +4992,17 @@ function withStarHelmWidget(config) {
   }
 
   config = withAndroidManifest(config, cfg => {
-    const app = cfg.modResults.manifest.application?.[0];
+    const manifest = cfg.modResults.manifest;
+    const app = manifest.application?.[0];
     if (!app) return cfg;
+
+    // 0. Ensure VIBRATE permission for crisp haptic feedback on widget task completion
+    manifest['uses-permission'] = manifest['uses-permission'] || [];
+    if (!manifest['uses-permission'].some(p => p?.$?.['android:name'] === 'android.permission.VIBRATE')) {
+      manifest['uses-permission'].push({
+        $: { 'android:name': 'android.permission.VIBRATE' },
+      });
+    }
 
     // 1. Exported AppWidgetProvider receivers (all 4 TickTick-aligned home screen widgets!)
     ensureWidgetReceiver(app, '.widget.StarHelmWidgetProvider', '星舵待办清单', '@xml/widget_starhelm_info');
@@ -4915,6 +5096,17 @@ function withStarHelmWidget(config) {
         'android:excludeFromRecents': 'true',
         'android:taskAffinity': '',
         'android:windowSoftInputMode': 'adjustResize|stateVisible',
+      },
+    });
+    ensureActivity('.widget.StarHelmWidgetCelebrateActivity', {
+      $: {
+        'android:name': '.widget.StarHelmWidgetCelebrateActivity',
+        'android:exported': 'false',
+        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:excludeFromRecents': 'true',
+        'android:noHistory': 'true',
+        'android:launchMode': 'singleTop',
+        'android:taskAffinity': '',
       },
     });
 

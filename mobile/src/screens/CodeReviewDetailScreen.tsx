@@ -22,7 +22,7 @@ import { InlineMarkdownText, MarkdownView } from '../components/MarkdownView';
 import { DiffCodeView } from '../components/AgentOutputView';
 import { usePreview } from '../context/PreviewContext';
 import { RADIUS, type ThemePalette } from '../theme';
-import type { CodeReviewFinding, CodeReviewItem } from '../types';
+import type { CodeReviewFinding, CodeReviewItem, RepoEntry } from '../types';
 
 const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -39,6 +39,7 @@ type ExtendedCodeReviewItem = CodeReviewItem & {
 interface CodeReviewDetailScreenProps {
   theme: ThemePalette;
   item: CodeReviewItem;
+  repos?: RepoEntry[];
   online: boolean;
   diffText: string | null;
   diffError?: string;
@@ -312,6 +313,7 @@ function inspectPublishInfo(rawItem: CodeReviewItem, localFindings: CodeReviewFi
 export function CodeReviewDetailScreen({
   theme,
   item,
+  repos,
   online,
   diffText,
   diffError = '',
@@ -355,6 +357,23 @@ export function CodeReviewDetailScreen({
   const lastItemIdRef = useRef(item.id);
   const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreview();
+
+  const matchedRepoPath = useMemo(() => {
+    const direct = String(item.repoPath || '').trim();
+    if (direct) return direct;
+    const targetName = String(item.repoName || '').trim().toLowerCase();
+    if (!targetName || !Array.isArray(repos)) return undefined;
+    const exact = repos.find(r => r?.path && String(r.name || '').trim().toLowerCase() === targetName);
+    if (exact?.path) return exact.path;
+    const shortName = targetName.split('/').pop() || targetName;
+    const byShort = repos.find(r => {
+      if (!r?.path) return false;
+      const rn = String(r.name || '').trim().toLowerCase();
+      const base = r.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() || '';
+      return rn === shortName || base === shortName;
+    });
+    return byShort?.path || undefined;
+  }, [item.repoPath, item.repoName, repos]);
 
   useEffect(() => {
     if (lastItemIdRef.current !== item.id) {
@@ -536,7 +555,8 @@ export function CodeReviewDetailScreen({
       void loadSingleFile(matched.path);
       return;
     }
-    openFilePreview(filePath);
+    const fileName = filePath.split(/[\\/]/).pop() || filePath;
+    openFilePreview(filePath, { baseDir: matchedRepoPath, title: fileName });
   };
 
   const buildSubmitFindings = (): CodeReviewFinding[] =>
@@ -1225,7 +1245,10 @@ export function CodeReviewDetailScreen({
                     {activeDiffFile}
                   </Text>
                   <Pressable
-                    onPress={() => openFilePreview(activeDiffFile)}
+                    onPress={() => {
+                      const fileName = activeDiffFile.split(/[\\/]/).pop() || activeDiffFile;
+                      openFilePreview(activeDiffFile, { baseDir: matchedRepoPath, title: fileName });
+                    }}
                     hitSlop={8}
                     style={[styles.miniPillBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
                   >
@@ -1387,7 +1410,7 @@ export function CodeReviewDetailScreen({
                       {subLbl && hTime ? (
                         <Text style={{ color: theme.text3, fontSize: 11 }}>{hTime}</Text>
                       ) : null}
-                      {h.summary ? <MarkdownView theme={theme} content={h.summary} compact /> : null}
+                      {h.summary ? <MarkdownView theme={theme} content={h.summary} compact baseDir={matchedRepoPath} /> : null}
                     </View>
                   </GlassSurface>
                 );
@@ -1433,7 +1456,7 @@ export function CodeReviewDetailScreen({
                 </Pressable>
                 {descExpanded && (
                   <View style={[styles.descBody, { borderTopColor: theme.border }]}>
-                    <MarkdownView theme={theme} content={item.description} compact />
+                    <MarkdownView theme={theme} content={item.description} compact baseDir={matchedRepoPath} />
                   </View>
                 )}
               </GlassSurface>
@@ -1502,7 +1525,7 @@ export function CodeReviewDetailScreen({
                   />
                 ) : summary.trim() ? (
                   <View style={[styles.summaryPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                    <MarkdownView theme={theme} content={summary} />
+                    <MarkdownView theme={theme} content={summary} baseDir={matchedRepoPath} />
                   </View>
                 ) : (
                   <Text style={{ color: theme.text3, fontSize: 13 }}>
@@ -1831,7 +1854,7 @@ export function CodeReviewDetailScreen({
                           {/* Layer 4: Description & Distinct Suggestion Callout */}
                           {f.detail && f.detail !== f.title ? (
                             <View style={{ paddingTop: 1 }}>
-                              <MarkdownView theme={theme} content={f.detail} compact />
+                              <MarkdownView theme={theme} content={f.detail} compact baseDir={matchedRepoPath} />
                             </View>
                           ) : null}
 
@@ -1852,7 +1875,7 @@ export function CodeReviewDetailScreen({
                                   建议改法
                                 </Text>
                               </View>
-                              <MarkdownView theme={theme} content={f.suggestion} compact />
+                              <MarkdownView theme={theme} content={f.suggestion} compact baseDir={matchedRepoPath} />
                             </View>
                           ) : null}
 

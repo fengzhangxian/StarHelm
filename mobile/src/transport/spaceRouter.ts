@@ -23,6 +23,10 @@ export const LIVE_CONTROL_ACTIONS = new Set<string>([
   'mobile.enqueueMessage',
   'mobile.withdrawQueued',
   'mobile.attachImage',
+  'mobile.previewLocalFile',
+  'mobile.previewLocalImage',
+  'mobile.previewInlineImage',
+  'mobile.previewSourceMedia',
 ]);
 
 export function isLiveControlAction(action: string): boolean {

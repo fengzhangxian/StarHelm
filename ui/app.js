@@ -29345,6 +29345,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const justReclaimedToInbox = Boolean(
           isLatest && isAssigneeEdit && prevSnap.st === 'archived' && nextTask && nextTask.st === 'inbox'
         );
+        const justCompletedViaStatus = Boolean(
+          isLatest && isStatusEdit && !opts.skipUndo &&
+          prevSnap.st !== 'done' && prevSnap.st !== 'archived' &&
+          nextTask && nextTask.st === 'done'
+        );
         if (isLatest) {
           if (justHandedOffActive) {
             if (!ui._manualHandoffIds) ui._manualHandoffIds = new Set();
@@ -29380,6 +29385,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 renderSidebar();
                 renderFocus();
               }
+            }
+          } else if (justCompletedViaStatus) {
+            if (res?.snapshot) {
+              handleTasksCompleted([prevSnap], res.snapshot, { label: patch.statusName || '已完成' });
+            } else {
+              applyTaskDelta(nextTask, res.stateVersion, { metaOnly: false });
+              const stageRect = $('#mainStage')?.getBoundingClientRect?.();
+              requestAnimationFrame(() => {
+                playTaskCompletionCelebration(prevSnap, {
+                  count: 1,
+                  label: patch.statusName || '已完成',
+                  fromRect: stageRect,
+                });
+              });
             }
           } else if (nextTask && !res?.snapshot) {
             applyTaskDelta(nextTask, res.stateVersion, { metaOnly: isMetaOnly && !isAssigneeEdit });
@@ -31373,9 +31392,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await runGuardedAction('ctxBatch', null, async () => {
         toast(`正在批量流转 ${ids.length} 项任务为「${statusName}」...`);
         try {
+          const prevList = ids.map(id => (ui.snap?.tasks || []).find(x => x.id === id) || id);
           const res = await callBackend('batchTransitionTasks', { taskIds: ids, statusId, statusName, syncRemote: true, note: '' });
           ui.batchChecked = ui.batchChecked.filter(id => !ids.includes(id));
-          if (res?.snapshot) setSnapshot(res.snapshot); else renderSidebar();
+          if (res?.snapshot) {
+            if (isTerminalStatusOption(statusId, statusName)) {
+              handleTasksCompleted(prevList, res.snapshot, { label: statusName || '批量完成' });
+            } else {
+              setSnapshot(res.snapshot);
+            }
+          } else {
+            renderSidebar();
+          }
           const errCnt = Array.isArray(res?.errors) ? res.errors.length : 0;
           toast(errCnt ? `批量流转完成：成功 ${res.succeeded}，失败 ${errCnt}` : `已同步流转 ${res.succeeded} 项任务 →「${statusName}」`);
         } catch (err) { toast('批量同步流转失败：' + (err?.message || err)); }
@@ -31413,9 +31441,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (act === 'done' && ids.length) {
         await runGuardedAction('ctxBatch', null, async () => {
           try {
+            const prevList = ids.map(id => (ui.snap?.tasks || []).find(x => x.id === id) || id);
             const res = await callBackend('batchTransitionTasks', { taskIds: ids, statusId: '', statusName: '', syncRemote: false, note: '' });
             ui.batchChecked = ui.batchChecked.filter(id => !ids.includes(id));
-            if (res?.snapshot) setSnapshot(res.snapshot); else renderSidebar();
+            if (res?.snapshot) {
+              handleTasksCompleted(prevList, res.snapshot, { label: '批量完成' });
+            } else {
+              renderSidebar();
+            }
             toast(`已批量标记完成 ${res?.succeeded || 0} / ${ids.length} 项任务`);
           } catch (err) { toast('批量完结失败：' + (err?.message || err)); }
         });

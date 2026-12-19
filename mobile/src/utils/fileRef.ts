@@ -204,25 +204,29 @@ export function isMarkdownExt(ext: string): boolean {
 export function parseLocalFileRef(raw: string): ParsedLocalFileRef {
   let cleaned = cleanFileUri(raw);
   let linePart = '';
+  const isRemoteScheme = /^(?:https?|data|dingtalk-media|dingtalk-file|source-media):/i.test(cleaned);
 
-  // Match #L12-L34 or #L12
-  const hashLine = cleaned.match(/#L(\d+(?:-L?\d+)?)$/i);
-  if (hashLine) {
-    linePart = hashLine[1].replace(/L/gi, '');
-    cleaned = cleaned.slice(0, hashLine.index);
-  } else {
-    // Strip query/hash
-    cleaned = cleaned.replace(/[?#].*$/, '');
-    // Match trailing :123 or :123-145 or :123:45 (avoiding Windows drive C:)
-    const colonLine = cleaned.match(/:(\d+(?:[-:]\d+)?)$/);
-    if (colonLine && (colonLine.index || 0) > 2) {
-      linePart = colonLine[1];
-      cleaned = cleaned.slice(0, colonLine.index);
+  if (!isRemoteScheme) {
+    // Match #L12-L34 or #L12
+    const hashLine = cleaned.match(/#L(\d+(?:-L?\d+)?)$/i);
+    if (hashLine) {
+      linePart = hashLine[1].replace(/L/gi, '');
+      cleaned = cleaned.slice(0, hashLine.index);
+    } else {
+      // Strip query/hash
+      cleaned = cleaned.replace(/[?#].*$/, '');
+      // Match trailing :123 or :123-145 or :123:45 (avoiding Windows drive C:)
+      const colonLine = cleaned.match(/:(\d+(?:[-:]\d+)?)$/);
+      if (colonLine && (colonLine.index || 0) > 2) {
+        linePart = colonLine[1];
+        cleaned = cleaned.slice(0, colonLine.index);
+      }
     }
   }
 
-  const slash = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
-  const baseName = slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
+  const baseSource = isRemoteScheme ? cleaned.replace(/[?#].*$/, '') : cleaned;
+  const slash = Math.max(baseSource.lastIndexOf('/'), baseSource.lastIndexOf('\\'));
+  const baseName = slash >= 0 ? baseSource.slice(slash + 1) : baseSource;
   const ext = extractExt(baseName);
 
   return {
