@@ -66,6 +66,14 @@ func (s *Store) SetSyncRecorder(hostID string, nextHLC func() string) {
 	s.syncNextHLC = nextHLC
 }
 
+// SetSyncWriteNotifier registers a non-blocking callback invoked whenever local unuploaded
+// sync_ops are appended, waking the debounced uploader so cross-device sync stays sub-2s.
+func (s *Store) SetSyncWriteNotifier(fn func()) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.syncWriteNotify = fn
+}
+
 // SetSyncCredentialsEnabled controls whether opt-in credential sync is active on this store.
 func (s *Store) SetSyncCredentialsEnabled(enabled bool) {
 	s.syncMu.Lock()
@@ -1279,6 +1287,7 @@ func (s *Store) AppendSyncOpsTx(ctx context.Context, tx *sql.Tx, ops []domain.Sy
 		return nil
 	}
 	now := time.Now().UTC()
+	hasLocalUnuploaded := false
 	for _, op := range ops {
 		if op.CreatedAt.IsZero() {
 			op.CreatedAt = now
@@ -1286,6 +1295,8 @@ func (s *Store) AppendSyncOpsTx(ctx context.Context, tx *sql.Tx, ops []domain.Sy
 		up := 0
 		if op.Uploaded {
 			up = 1
+		} else {
+			hasLocalUnuploaded = true
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO sync_ops(op_id, hlc, host_id, entity_type, entity_key, field, op_kind, value_json, uploaded, created_at)
@@ -1296,6 +1307,14 @@ ON CONFLICT(op_id) DO NOTHING
 		}
 		if err := advanceFieldClockTx(ctx, tx, op.EntityType, op.EntityKey, op.Field, op.HLC); err != nil {
 			return err
+		}
+	}
+	if hasLocalUnuploaded {
+		s.syncMu.RLock()
+		notify := s.syncWriteNotify
+		s.syncMu.RUnlock()
+		if notify != nil {
+			notify()
 		}
 	}
 	return nil

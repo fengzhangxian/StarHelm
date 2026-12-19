@@ -36,7 +36,7 @@ const (
 	compactionMaxAge        = 7 * 24 * time.Hour
 	chunkRetentionAge       = 30 * 24 * time.Hour
 	orphanBlobGCInterval    = 7 * 24 * time.Hour
-	uploadDebounceWindow    = 2 * time.Second
+	uploadDebounceWindow    = 1200 * time.Millisecond
 	activePollInterval      = 10 * time.Second
 	wsConnectedPollInterval = 60 * time.Second
 	webdavActivePoll        = 20 * time.Second
@@ -217,9 +217,10 @@ type Engine struct {
 	leases     *LeaseManager
 	clock      *Clock
 	cfg        domain.SyncConfig
-	peers            map[string]domain.SyncPeerProfile
-	peerProfileETags map[string]string
-	heldLeases       map[string]*LeaseHandle
+	peers              map[string]domain.SyncPeerProfile
+	peerProfileETags   map[string]string
+	heldLeases         map[string]*LeaseHandle
+	remoteLeaseHolders map[string]cachedRemoteLease
 
 	lastSyncAt           *time.Time
 	lastCompactionAt     time.Time
@@ -265,15 +266,19 @@ func NewEngine(opts EngineOptions) *Engine {
 		nowFn:               nowFn,
 		state:               "disabled",
 		activityMode:        "active",
-		peers:               make(map[string]domain.SyncPeerProfile),
-		peerProfileETags:    make(map[string]string),
-		heldLeases:          make(map[string]*LeaseHandle),
-		wakeUploadCh:      make(chan struct{}, 1),
+		peers:              make(map[string]domain.SyncPeerProfile),
+		peerProfileETags:   make(map[string]string),
+		heldLeases:         make(map[string]*LeaseHandle),
+		remoteLeaseHolders: make(map[string]cachedRemoteLease),
+		wakeUploadCh:       make(chan struct{}, 1),
 		wakeSyncCh:        make(chan struct{}, 1),
 		restartWakeCh:     make(chan struct{}, 1),
 	}
 	if e.mailboxFactory == nil {
 		e.mailboxFactory = defaultMailboxFactory
+	}
+	if e.store != nil {
+		e.store.SetSyncWriteNotifier(e.NotifyLocalWrite)
 	}
 	return e
 }
@@ -1970,6 +1975,12 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	e.syncRunMu.Lock()
 	defer e.syncRunMu.Unlock()
 
+	// Drain any already-queued wake signal so a wake received right before this cycle doesn't trigger a duplicate back-to-back SyncOnce.
+	select {
+	case <-e.wakeSyncCh:
+	default:
+	}
+
 	e.mu.RLock()
 	if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil {
 		e.mu.RUnlock()
@@ -2157,6 +2168,11 @@ func (e *Engine) applyFetchedGroup(ctx context.Context, mb mailbox.SyncMailbox, 
 			e.store.SetSyncRecorder("", nil)
 			e.emitStatus(ctx)
 			return fmt.Errorf("%w: %s", mailbox.ErrForbidden, errMsg)
+		}
+		if etag != "" {
+			e.mu.Lock()
+			e.groupETag = etag
+			e.mu.Unlock()
 		}
 		return nil
 	}
@@ -2959,6 +2975,11 @@ func (e *Engine) handleMailboxError(ctx context.Context, err error) {
 
 // --- SyncCoordinator interface methods ---
 
+type cachedRemoteLease struct {
+	holder     LeasePayload
+	recheckAt  time.Time
+}
+
 func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, ttl time.Duration) (*domain.SyncLeaseToken, bool, error) {
 	e.mu.RLock()
 	if !e.enabled || e.leases == nil {
@@ -2966,12 +2987,28 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 		return nil, true, nil
 	}
 	lm := e.leases
+	cached, hasCached := e.remoteLeaseHolders[logicalName]
 	e.mu.RUnlock()
+
+	now := e.nowFn()
+	if hasCached && now.Before(cached.recheckAt) && cached.holder.ExpiresAtMs > now.UTC().UnixMilli() {
+		return nil, false, &LeaseHeldError{LogicalName: logicalName, Holder: cached.holder}
+	}
 
 	h, err := lm.Acquire(ctx, logicalName, runID, ttl)
 	if err != nil {
 		var held *LeaseHeldError
 		if errors.As(err, &held) {
+			if strings.HasPrefix(logicalName, "worker:") && held.Holder.ExpiresAtMs > now.UTC().UnixMilli() {
+				recheck := time.UnixMilli(held.Holder.ExpiresAtMs)
+				capAt := now.Add(45 * time.Second)
+				if recheck.After(capAt) {
+					recheck = capAt
+				}
+				e.mu.Lock()
+				e.remoteLeaseHolders[logicalName] = cachedRemoteLease{holder: held.Holder, recheckAt: recheck}
+				e.mu.Unlock()
+			}
 			return nil, false, held
 		}
 		// When offline / unreachable, allow local execution (protected by offline dual-run circuit breaker on reconnect).
@@ -2979,6 +3016,7 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 	}
 	e.mu.Lock()
 	e.heldLeases[logicalName] = h
+	delete(e.remoteLeaseHolders, logicalName)
 	e.mu.Unlock()
 	return &domain.SyncLeaseToken{
 		LogicalName: h.LogicalName,

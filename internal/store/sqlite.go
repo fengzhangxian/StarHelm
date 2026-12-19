@@ -32,6 +32,7 @@ type Store struct {
 	syncMu          sync.RWMutex
 	syncHostID      string
 	syncNextHLC     func() string
+	syncWriteNotify func()
 	syncSeq         atomic.Uint64
 	syncCreds       bool
 }
