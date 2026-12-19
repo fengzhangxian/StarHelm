@@ -13582,6 +13582,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <button type="button" class="btn" data-dismiss-upd="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="忽略并收起到来源历史（随时可找回）">忽略</button>
         </div>
       </div>` : '';
+    if (!t.conflictPaused && t.st !== 'paused' && ui._syncConflictTasks?.[t.id]) {
+      delete ui._syncConflictTasks[t.id];
+    }
+    const isSyncConflictPaused = Boolean(t.conflictPaused) || (t.st === 'paused' && (Boolean(ui._syncConflictTasks?.[t.id]) || String(t.phase || '').includes('离线双开冲突已暂停')));
+    const conflictDetail = String(t.phase || ui._syncConflictTasks?.[t.id]?.phase || '另一台电脑正在执行同一任务，本机已安全暂停并阻止自动推送与回写，请核对改动后再决定继续或接管。');
+    const conflictBanner = isSyncConflictPaused ? `
+      <div class="sync-conflict-banner" role="alert">
+        <div class="sync-conflict-banner-l">
+          <i class="s-dot err pulse"></i>
+          <div class="sync-conflict-banner-txt">
+            <strong>检测到多端并发执行冲突 · 本机运行已安全暂停</strong>
+            <span>${esc(conflictDetail)}</span>
+          </div>
+        </div>
+        <div class="sync-conflict-banner-acts">
+          ${window.StarHelmSync?.renderHandoffButton?.(t, ui.snap) || ''}
+          <button type="button" class="btn" data-redispatch="${esc(t.id)}" style="height:24px;font-size:11px;padding:0 9px">重新派发</button>
+        </div>
+      </div>` : '';
 
     const isDesktopBay = t.bay === 'orca' || t.bay === 't3code';
     const isOrcaChatSession = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
@@ -13860,9 +13879,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
           ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
           <span class="sb-tag ${tagCls}">${esc(t.st === 'archived' ? (t.srcLbl || t.bayName) : (t.bayName || t.srcLbl))} · ${esc(t.st === 'archived' ? (isHandedOffTask(t) ? `已转交给 ${handedOffTargetName(t)}` : '已归档') : (t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st)))}</span>
+          ${window.StarHelmSync?.renderOwnerBadge?.(t, ui.snap) || ''}
           ${activeHeaderTimeChip}
         </div>
         <div class="sb-actions">
+          ${window.StarHelmSync?.renderHandoffButton?.(t, ui.snap) || ''}
           ${focusReopenInfo && t.st !== 'failed' ? `<button class="btn primary" data-reopen-task="${esc(t.id)}" data-reopen-target="" title="${esc(focusReopenInfo.tip)}">↩ 恢复到${esc(focusReopenInfo.label)}</button>` : ''}
           ${t.st === 'archived' && isHandedOffTask(t)
             ? `<button class="btn primary" data-reclaim-handoff="${esc(t.id)}" title="将云效处理人改回自己并立即回到待派发">↩ 收回给我</button><button class="btn" data-inline-pop="assignee" data-inline-task="${esc(t.id)}" title="改派给其他处理人">改派他人</button>`
@@ -13896,6 +13917,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>
       ${sourceBanner}
+      ${conflictBanner}
       ${renderSourceNoticeHistoryDrawer(t)}
       ${window.StarHelmSmart?.renderReleasePipelineTaskBar?.(t) || ''}
       <div class="focus-grid${ui.inspectorCollapsed ? ' is-insp-hidden' : ''}" id="focusGrid">
@@ -16204,7 +16226,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (!ui.settingsTab || ui.settingsTab === 'about') {
       ui.settingsTab = 'profile';
     }
-    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about', 'codereview', 'connect'].includes(ui.settingsTab)) {
+    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about', 'codereview', 'connect', 'sync'].includes(ui.settingsTab)) {
       ui.settingsTab = 'profile';
     }
     const bar = $('#settingsUnsavedBar');
@@ -16212,8 +16234,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     clearSettingsSaveFeedback();
     ui.settingsDraft = JSON.parse(JSON.stringify(ui.snap.settings));
     ui.yxConnMode = '';
+    window.StarHelmSync?.onSettingsModalOpen?.();
     openModalLayer($('#settingsModal'));
     renderSettingsModal();
+    if (ui.settingsTab === 'sync') {
+      window.StarHelmSync?.refreshStatus?.().then(() => {
+        if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'sync') {
+          window.StarHelmSync?.onStatusRefreshed?.();
+        }
+      });
+    }
     if (focusId) {
       focusSettingsTarget(focusId);
     } else {
@@ -16299,6 +16329,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       privacyPushMode: Boolean(cc.privacyPushMode),
       webhookPushUrl: String(cc.webhookPushUrl || '').trim(),
       fcmServiceAccountPath: String(cc.fcmServiceAccountPath || '').trim(),
+    };
+    // Normalize sync sub-config defaults so viewing Settings -> 多端同步 never causes false dirty state
+    const sy = (d.sync && typeof d.sync === 'object') ? d.sync : {};
+    d.sync = {
+      enabled: Boolean(sy.enabled),
+      mailboxKind: sy.mailboxKind || 'relay',
+      relayUrl: String(sy.relayUrl || d.connect.relayUrl || '').trim().replace(/\/+$/, ''),
+      webdavUrl: String(sy.webdavUrl || '').trim().replace(/\/+$/, ''),
+      webdavUsername: String(sy.webdavUsername || '').trim(),
+      webdavPassword: String(sy.webdavPassword || ''),
+      hasWebdavPassword: Boolean(sy.hasWebdavPassword),
+      preferIntakeHost: Boolean(sy.preferIntakeHost),
+      syncCredentials: Boolean(sy.syncCredentials),
+      autoDeltaOnPause: sy.autoDeltaOnPause !== false,
+      enableLanHotSync: sy.enableLanHotSync !== false,
+      attachmentMaxAgeDay: Number(sy.attachmentMaxAgeDay) > 0 ? Number(sy.attachmentMaxAgeDay) : 30,
     };
     // Normalize codeReview sub-config defaults so viewing Settings -> 代码评审 never causes false dirty state
     const cr = (d.codeReview && typeof d.codeReview === 'object') ? d.codeReview : {};
@@ -16445,9 +16491,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ? '星舵 StarHelm · 本机桌面客户端'
           : ui.settingsTab === 'connect'
             ? '配对公钥与会话密钥仅保存在本机，支持端到端加密'
-            : credTabs.has(ui.settingsTab)
-              ? '凭据仅保存在本机数据库，不回显明文、不写入日志'
-              : '修改配置后可保存并立即生效';
+            : ui.settingsTab === 'sync'
+              ? '所有同步内容均在本机端到端加密，空间主密钥仅保存在已授权设备'
+              : credTabs.has(ui.settingsTab)
+                ? '凭据仅保存在本机数据库，不回显明文、不写入日志'
+                : '修改配置后可保存并立即生效';
       }
       const bar = $('#settingsUnsavedBar');
       if (bar) bar.style.display = 'none';
@@ -16681,6 +16729,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
     window.StarHelmCodeReview?.captureSettingsTab?.(d);
     window.StarHelmConnect?.captureSettingsTab?.(d);
+    window.StarHelmSync?.captureSettingsTab?.(d);
     return d;
   }
 
@@ -16712,6 +16761,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       system: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2" fill="var(--surf-elev-solid)"/><circle cx="15" cy="12" r="2" fill="var(--surf-elev-solid)"/><circle cx="10" cy="17" r="2" fill="var(--surf-elev-solid)"/></svg>',
       codereview: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
       connect: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>',
+      sync: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="M12 11v5"/><path d="m9.5 13.5 2.5-2.5 2.5 2.5"/></svg>',
       about: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8.5" r="0.8" fill="currentColor" stroke="none"/></svg>',
     };
     const draftFeats = getEffectiveFeatures(cfg);
@@ -16763,6 +16813,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${navItem('templates', '指令模板', tplCntNav ? `<span class="s-nav-badge is-mono">${tplCntNav}</span>` : '')}
       ${navItem('appearance', '外观与主题', '')}
       ${navItem('connect', '移动连接', ui.snap.connectStatus?.enabled ? `<span class="s-nav-badge is-ok"><i class="s-dot ok"></i>${ui.snap.connectStatus.onlineDevices > 0 ? ui.snap.connectStatus.onlineDevices + ' 在线' : '已开启'}</span>` : '')}
+      ${navItem('sync', '多端同步', (() => {
+        if (window.StarHelmSync?.renderNavBadge) return window.StarHelmSync.renderNavBadge(ui.snap.syncStatus);
+        const ss = ui.snap.syncStatus;
+        const st = ss?.state || (ss?.enabled ? 'idle' : 'disabled');
+        if (st === 'syncing') return '<span class="s-nav-badge is-ok"><i class="s-dot ok"></i>同步中</span>';
+        if (st === 'idle') return `<span class="s-nav-badge is-ok"><i class="s-dot ok"></i>${ss?.spaceId ? '已同步' : '已开启'}</span>`;
+        if (st === 'offline') return '<span class="s-nav-badge is-warn"><i class="s-dot warn"></i>离线暂存</span>';
+        if (st === 'quota_exceeded') return '<span class="s-nav-badge is-warn"><i class="s-dot warn"></i>空间已满</span>';
+        if (st === 'frozen') return '<span class="s-nav-badge is-warn"><i class="s-dot warn"></i>已冻结</span>';
+        if (st === 'clone_conflict' || st === 'upgrade_required') return '<span class="s-nav-badge is-warn"><i class="s-dot warn"></i>需处理</span>';
+        if (st === 'error') return '<span class="s-nav-badge is-err"><i class="s-dot err"></i>异常</span>';
+        return '<span class="s-nav-badge"><i class="s-dot muted"></i>未开启</span>';
+      })())}
       ${navItem('system', '调度与系统', '')}
       ${canFeature('codeReview', cfg) ? `<div class="s-nav-group">可选插件</div>${navItem('codereview', '代码评审', `<span class="s-nav-badge is-ok">并发 ${Number(cfg.codeReview?.maxConcurrency || 2)}</span>`)}` : ''}
       <div class="s-nav-group">版本与开源</div>
@@ -18143,6 +18206,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pane = window.StarHelmCodeReview?.renderSettingsTab?.(cfg, stations) || '<div class="s-card">代码评审模块未加载</div>';
     } else if (ui.settingsTab === 'connect') {
       pane = window.StarHelmConnect?.renderSettingsTab?.(cfg, ui.snap) || '<div class="s-card">移动连接模块未加载</div>';
+    } else if (ui.settingsTab === 'sync') {
+      pane = window.StarHelmSync?.renderSettingsTab?.(cfg, ui.snap) || '<div class="s-card">多端同步模块未加载</div>';
     } else if (ui.settingsTab === 'about') {
       if (!ui.appInfo) loadAppInfo();
       const info = ui.appInfo || { version: '0.1.0', goos: '-', goarch: '-', mode: 'installed', repo: 'fengzhangxian/StarHelm', repoUrl: 'https://github.com/fengzhangxian/StarHelm', releasesUrl: 'https://github.com/fengzhangxian/StarHelm/releases', license: 'Apache-2.0', commit: 'dev', buildDate: '', dataDir: '' };
@@ -18343,6 +18408,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const typingInSettings = ae && ae.closest?.('#settingsPane') && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA');
         if (!typingInSettings) {
           ui.settingsDraft = JSON.parse(JSON.stringify(snap.settings));
+          window.StarHelmSync?.onSettingsModalOpen?.();
         }
         setSnapshot(snap);
         if (!typingInSettings) renderSettingsModal();
@@ -23346,7 +23412,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const focusSetBtn = e.target.closest('[data-focus-setting]');
     if (focusSetBtn) { focusSettingsTarget(focusSetBtn.dataset.focusSetting || ''); return; }
     const stab = e.target.closest('[data-stab]');
-    if (stab) { captureActiveSettingsTab(); ui.editingTplIdx = -1; ui.tplAdding = false; ui.settingsTab = stab.dataset.stab; saveUiPref('starhelm_pref_settings_tab', ui.settingsTab); renderSettingsModal(); return; }
+    if (stab) {
+      captureActiveSettingsTab();
+      ui.editingTplIdx = -1;
+      ui.tplAdding = false;
+      ui.settingsTab = stab.dataset.stab;
+      saveUiPref('starhelm_pref_settings_tab', ui.settingsTab);
+      renderSettingsModal();
+      if (ui.settingsTab === 'sync') {
+        window.StarHelmSync?.refreshStatus?.().then(() => {
+          if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'sync') {
+            window.StarHelmSync?.onStatusRefreshed?.();
+          }
+        });
+      }
+      return;
+    }
     const roleBtn = e.target.closest('[data-set-role-profile]');
     if (roleBtn) {
       captureActiveSettingsTab();
@@ -31015,6 +31096,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       window.StarHelmConnect?.onBackendEvent?.(payload);
       return;
     }
+    if (event === 'sync:status') {
+      if (ui.snap && payload && typeof payload === 'object') {
+        ui.snap.syncStatus = payload;
+      }
+      window.StarHelmSync?.onBackendEvent?.(payload);
+      return;
+    }
+    if (event === 'sync:conflict') {
+      const winner = payload?.winnerHostName || '其他主机';
+      const tid = payload?.taskId || '';
+      const phaseMsg = payload?.phase || `检测到多端并发执行冲突（${winner} 持有租约），本机已安全暂停执行`;
+      if (tid) {
+        ui._syncConflictTasks = ui._syncConflictTasks || {};
+        ui._syncConflictTasks[tid] = { winnerHostName: winner, phase: phaseMsg, at: Date.now() };
+      }
+      refreshSnapshot();
+      const alreadyViewingTask = Boolean(tid && ui.activePanel === 'tasks' && ui.selectedId === tid);
+      if (!alreadyViewingTask) {
+        toast(`多端执行冲突：${phaseMsg}`, {
+          kind: 'warn',
+          durationMs: 7000,
+          actionLabel: tid ? '查看任务' : undefined,
+          onAction: tid ? () => { ui.selectedId = tid; activatePanel('tasks'); renderAll(); } : undefined,
+        });
+      }
+      return;
+    }
     if (event === 'split:changed') {
       if (ui.snap) {
         ui.snap.splitJobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
@@ -36556,8 +36664,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   if (window.StarHelmCodeReview?.init) window.StarHelmCodeReview.init();
   if (window.StarHelmChat?.init) window.StarHelmChat.init();
   if (window.StarHelmConnect?.init) window.StarHelmConnect.init();
-  window.addEventListener('starhelm:rerender-settings', () => {
+  if (window.StarHelmSync?.init) window.StarHelmSync.init();
+  window.addEventListener('starhelm:rerender-settings', (ev) => {
     if ($('#settingsModal')?.classList.contains('open')) {
+      if (!ev?.detail?.skipCapture) captureActiveSettingsTab();
       renderSettingsModal();
       updateSettingsDirtyIndicator();
     }

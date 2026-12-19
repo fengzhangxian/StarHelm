@@ -73,13 +73,17 @@ type ConnectHostIdentity struct {
 	CreatedAt  time.Time `json:"createdAt"`
 }
 
-// PairedMobileDevice represents an authorized StarHelm Mobile device bound via Ed25519 public key.
+// PairedMobileDevice represents an authorized StarHelm Connect peer (mobile device or same-space desktop peer)
+// bound via Ed25519 public key.
 type PairedMobileDevice struct {
 	ID               string     `json:"id"`
 	DevicePubKey     string     `json:"devicePubKey"`
 	Fingerprint      string     `json:"fingerprint"`
 	Name             string     `json:"name"`
-	Platform         string     `json:"platform"` // ios | android | web
+	Platform         string     `json:"platform"` // ios | android | web | desktop
+	Role             string     `json:"role,omitempty"` // "" / "mobile" | "desktop_peer"
+	SpaceID          string     `json:"spaceId,omitempty"`
+	HostID           string     `json:"hostId,omitempty"` // set when role == desktop_peer
 	AccountID        string     `json:"accountId,omitempty"`
 	PushToken        string     `json:"pushToken,omitempty"`
 	PushChannel      string     `json:"pushChannel,omitempty"` // apns | fcm | webhook | none

@@ -607,9 +607,10 @@ export class ConnectClient {
   public async call<T = unknown>(
     action: string,
     payload: Record<string, unknown> = {},
-    opts?: { idempotent?: boolean; timeoutMs?: number },
+    opts?: { idempotent?: boolean; clientRequestId?: string; timeoutMs?: number },
   ): Promise<T> {
-    const clientRequestId = opts?.idempotent ? `req_${randomToken(10)}` : undefined;
+    const clientRequestId =
+      opts?.clientRequestId || (opts?.idempotent ? `req_${randomToken(10)}` : undefined);
 
     for (let attempt = 0; attempt < 2; attempt++) {
       let sess = this.session;

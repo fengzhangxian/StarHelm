@@ -3,12 +3,9 @@ import * as Notifications from 'expo-notifications';
 import * as Haptics from 'expo-haptics';
 import type { ConnectClient } from '../transport/client';
 import type { NotificationPrefs } from '../types';
+import { resolvePushTargetHost, type PushDeepLinkTarget, type PushHostResolution } from './routing';
 
-export interface PushDeepLinkTarget {
-  hostId: string;
-  targetType: 'task' | 'codereview';
-  targetId: string;
-}
+export { resolvePushTargetHost, type PushDeepLinkTarget, type PushHostResolution };
 
 export const CHANNEL_ALERTS = 'starhelm_alerts_v1';
 export const CHANNEL_SILENT = 'starhelm_silent_v1';
@@ -201,12 +198,14 @@ export function subscribePushDeepLinks(
     const id = String(resp.notification.request.identifier || '');
     if (id && id === lastHandledId) return;
     const data = resp.notification.request.content.data as Partial<PushDeepLinkTarget> | undefined;
-    if (data?.targetType && (data?.hostId || data?.targetId)) {
+    if (data?.targetType && (data?.hostId || data?.targetId || data?.syncKey)) {
       if (id) lastHandledId = id;
       onTarget({
         hostId: String(data.hostId || ''),
         targetType: data.targetType === 'codereview' ? 'codereview' : 'task',
         targetId: String(data.targetId || ''),
+        ...(data.spaceId ? { spaceId: String(data.spaceId) } : {}),
+        ...(data.syncKey ? { syncKey: String(data.syncKey) } : {}),
       });
     }
   };

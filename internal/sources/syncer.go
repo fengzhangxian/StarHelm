@@ -1183,6 +1183,46 @@ func (s *Syncer) reconcileCrossDeviceDingTalkDuplicates(
 	return kept, mutated
 }
 
+func (s *Syncer) isTaskSyncTombstoned(ctx context.Context, inc domain.Task) bool {
+	seen := map[string]bool{}
+	checkKey := func(k string) bool {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			return false
+		}
+		seen[k] = true
+		if tb, err := s.store.IsSyncTombstoned(ctx, "task", k); err == nil && tb {
+			return true
+		}
+		if canon, err := s.store.ResolveCanonicalSyncKey(ctx, k); err == nil && canon != "" && !seen[canon] {
+			seen[canon] = true
+			if tb, tErr := s.store.IsSyncTombstoned(ctx, "task", canon); tErr == nil && tb {
+				return true
+			}
+		}
+		return false
+	}
+
+	if checkKey(store.ComputeTaskSyncKey(inc)) {
+		return true
+	}
+	ext := strings.TrimSpace(inc.ExternalID)
+	if (inc.Source == domain.SourceDingTalkDida || inc.Source == domain.SourceDida) && ext != "" && !strings.HasPrefix(ext, "dingtalk:") {
+		if checkKey("dida365:" + ext) {
+			return true
+		}
+	}
+	if anchor := strings.TrimSpace(inc.DingTalkAnchor); anchor != "" {
+		if !strings.HasPrefix(anchor, "dingtalk:") {
+			anchor = "dingtalk:" + anchor
+		}
+		if checkKey(anchor) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Syncer) upsertIncoming(ctx context.Context, inc domain.Task) (bool, domain.Task, error) {
 	created, _, saved, err := s.upsertIncomingDetailed(ctx, inc)
 	return created, saved, err
@@ -1195,8 +1235,13 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 	}
 	now := time.Now().UTC()
 	if existing == nil {
-		if inc.Source != domain.SourceLocal && strings.TrimSpace(inc.ExternalID) != "" {
-			if deleted, dErr := s.store.IsExternalTaskDeleted(ctx, inc.Source, inc.ExternalID); dErr == nil && deleted {
+		if inc.Source != domain.SourceLocal {
+			if strings.TrimSpace(inc.ExternalID) != "" {
+				if deleted, dErr := s.store.IsExternalTaskDeleted(ctx, inc.Source, inc.ExternalID); dErr == nil && deleted {
+					return false, false, domain.Task{}, nil
+				}
+			}
+			if s.isTaskSyncTombstoned(ctx, inc) {
 				return false, false, domain.Task{}, nil
 			}
 		}

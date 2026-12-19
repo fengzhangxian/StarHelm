@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/store"
 )
 
 var (
@@ -200,8 +201,9 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 	s.mu.Unlock()
 
 	type dueHit struct {
-		task    domain.Task
-		dueText string
+		task      domain.Task
+		dueText   string
+		triggerAt time.Time
 	}
 	var hits []dueHit
 	for _, t := range tasks {
@@ -236,7 +238,7 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		if already {
 			continue
 		}
-		hits = append(hits, dueHit{task: t, dueText: triggerAt.Format("15:04")})
+		hits = append(hits, dueHit{task: t, dueText: triggerAt.Format("15:04"), triggerAt: triggerAt})
 	}
 	if len(hits) == 0 {
 		return 0
@@ -261,6 +263,34 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		if wantSound && !useSystemChime {
 			s.notifier.PlaySound(preset, cfg.SoundVolume)
 		}
+	}
+	if coord := s.activeSyncCoord(); coord != nil {
+		tok, won, lErr := coord.AcquireLease(ctx, "worker:reminders", "due_reminders", 60*time.Second)
+		if !won || lErr != nil {
+			return len(hits)
+		}
+		if tok != nil {
+			defer func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = coord.ReleaseLease(rCtx, tok)
+			}()
+		}
+		for _, h := range hits {
+			dueWindow := h.triggerAt.UTC().Format("200601021504")
+			wbKey := fmt.Sprintf("due_remind:%s:%s", store.ComputeTaskSyncKey(h.task), dueWindow)
+			if has, _ := s.store.HasWritebackKey(ctx, wbKey); has {
+				continue
+			}
+			s.emit("task:due-reminder", map[string]any{
+				"taskId":   h.task.ID,
+				"title":    h.task.Title,
+				"due":      h.task.DueAt,
+				"priority": h.task.Priority,
+			})
+			_ = s.store.RecordWritebackSuccess(ctx, wbKey, h.task.ID, h.task.Source, h.task.ExternalID, dueWindow)
+		}
+		return len(hits)
 	}
 	for _, h := range hits {
 		s.emit("task:due-reminder", map[string]any{

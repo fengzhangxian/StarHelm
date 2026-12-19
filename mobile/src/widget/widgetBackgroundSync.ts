@@ -1,12 +1,17 @@
 import {
   getOrCreateDeviceIdentity,
   loadActiveHostId,
+  loadOfflineMailboxConfig,
   loadPairedHosts,
+  loadPendingOutbox,
+  removePendingOutbox,
   saveHostCache,
   upsertPairedHost,
 } from '../storage/store';
 import { ConnectClient } from '../transport/client';
-import type { MobileTaskSummary, RouteCandidate } from '../types';
+import { OfflineMailboxClient } from '../transport/mailboxSync';
+import { buildSpaceFailoverOrder, drainPendingOutbox } from '../transport/spaceRouter';
+import type { MobileTaskSummary, PairedHostRecord, RouteCandidate } from '../types';
 import { drainWidgetAndOfflineQueues, syncTasksToHomeWidget } from './widgetSync';
 
 export const WIDGET_SYNC_HEADLESS_TASK = 'StarHelmWidgetSyncTask';
@@ -29,13 +34,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-async function runSyncOnce(reason: string): Promise<void> {
-  const [hosts, activeId] = await Promise.all([loadPairedHosts(), loadActiveHostId()]);
-  if (!hosts || hosts.length === 0) return;
-  const host = hosts.find(h => h.hostId === activeId) || hosts[0];
-  if (!host || !host.hostId) return;
-
-  const identity = await getOrCreateDeviceIdentity();
+async function syncFromSingleHost(
+  host: PairedHostRecord,
+  primaryHostId: string,
+  identity: Awaited<ReturnType<typeof getOrCreateDeviceIdentity>>,
+  reason: string,
+): Promise<boolean> {
   const client = new ConnectClient({
     host,
     devicePriv: identity.priv,
@@ -47,9 +51,20 @@ async function runSyncOnce(reason: string): Promise<void> {
   });
 
   try {
-    await withTimeout(client.connect({ silent: true }), 11000, `widget-sync-connect(${reason})`);
-    // 1. Push any offline widget checkbox completions or quick-add drafts immediately to Desktop StarHelm
-    await withTimeout(drainWidgetAndOfflineQueues(client), 6000, 'widget-sync-drain').catch(() => {});
+    await withTimeout(client.connect({ silent: true }), 9000, `widget-sync-connect(${reason}:${host.hostId})`);
+    // 1. Push any offline widget completions, quick-add drafts, and space pendingOutbox items
+    await Promise.all([
+      withTimeout(drainWidgetAndOfflineQueues(client), 6000, 'widget-sync-drain').catch(() => {}),
+      withTimeout(
+        drainPendingOutbox(client, {
+          load: loadPendingOutbox,
+          remove: removePendingOutbox,
+          spaceId: host.spaceId,
+        }),
+        6000,
+        'widget-sync-outbox',
+      ).catch(() => {}),
+    ]);
     // 2. Pull the freshest task list and push to all 4 Android Home Screen Widgets + local cache
     const res = await withTimeout(
       client.call<{ tasks?: MobileTaskSummary[] }>('mobile.listTasks', {}),
@@ -58,19 +73,67 @@ async function runSyncOnce(reason: string): Promise<void> {
     );
     const tasks = Array.isArray(res?.tasks) ? res.tasks : null;
     if (tasks) {
-      await Promise.all([
+      const saves: Promise<unknown>[] = [
         syncTasksToHomeWidget(tasks),
         saveHostCache(host.hostId, { tasks }).catch(() => {}),
-      ]);
+      ];
+      if (primaryHostId && primaryHostId !== host.hostId) {
+        saves.push(saveHostCache(primaryHostId, { tasks }).catch(() => {}));
+      }
+      await Promise.all(saves);
+      return true;
     }
+    return false;
   } catch {
-    // Silent background failure — keep existing cached widget tasks intact
+    return false;
   } finally {
     try {
       client.stop();
     } catch {
       // Ignore cleanup error
     }
+  }
+}
+
+async function runSyncOnce(reason: string): Promise<void> {
+  const [hosts, activeId] = await Promise.all([loadPairedHosts(), loadActiveHostId()]);
+  if (!hosts || hosts.length === 0) return;
+  const candidates = buildSpaceFailoverOrder(hosts, activeId);
+  if (candidates.length === 0) return;
+
+  const primary = candidates[0];
+  const identity = await getOrCreateDeviceIdentity();
+
+  // Multi-host failover: try primary host first, then automatically fall back to remaining space peers
+  for (const host of candidates) {
+    const ok = await syncFromSingleHost(host, primary.hostId, identity, reason);
+    if (ok) return;
+  }
+
+  // P3 opt-in fallback when ALL desktop hosts in the space are offline: read latest snapshot directly from blind mailbox
+  try {
+    const mbCfg = await loadOfflineMailboxConfig();
+    if (mbCfg?.enabled && mbCfg.epochKeyB64 && (!primary.spaceId || mbCfg.spaceId === primary.spaceId)) {
+      const mailbox = new OfflineMailboxClient({
+        config: mbCfg,
+        devicePriv: identity.priv,
+        devicePub: identity.pub,
+        devicePubB64: identity.pubB64,
+      });
+      const snap = await withTimeout(
+        mailbox.fetchLatestTasksFromSnapshots(),
+        10_000,
+        'widget-sync-mailbox',
+      );
+      if (snap.tasks.length > 0) {
+        await Promise.all([
+          syncTasksToHomeWidget(snap.tasks),
+          saveHostCache(primary.hostId, { tasks: snap.tasks }).catch(() => {}),
+        ]);
+      }
+    }
+  } catch {
+    // Silent background failure — keep existing cached widget tasks intact
   }
 }
 

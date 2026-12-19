@@ -33,6 +33,9 @@ import (
 
 const (
 	MaxConcurrentMobileDevices = 5
+	MaxConcurrentDesktopPeers  = 8
+	PeerRoleMobile             = "mobile"
+	PeerRoleDesktopPeer        = "desktop_peer"
 	SessionTTL                 = time.Hour
 	PairSlotTTL                = 3 * time.Minute
 	IdempotencyTTL             = 5 * time.Minute
@@ -40,17 +43,25 @@ const (
 	TerminalCoalesceInterval   = 100 * time.Millisecond
 )
 
+func normalizePeerRole(role string) string {
+	if strings.EqualFold(strings.TrimSpace(role), PeerRoleDesktopPeer) {
+		return PeerRoleDesktopPeer
+	}
+	return PeerRoleMobile
+}
+
 // ScreenProvider fetches the latest authoritative live terminal screen for a task.
 type ScreenProvider func(ctx context.Context, taskID string) (string, uint64)
 
 // Options wires desktop dependencies into the StarHelm Connect Manager.
 type Options struct {
-	Store    *store.Store
-	RPCFn    RPCDispatcher
-	SnapFn   SnapshotProvider
-	ScreenFn ScreenProvider
-	EmitFn   func(event string, payload any)
-	NowFunc  func() time.Time
+	Store     *store.Store
+	RPCFn     RPCDispatcher
+	SnapFn    SnapshotProvider
+	ScreenFn  ScreenProvider
+	EmitFn    func(event string, payload any)
+	NowFunc   func() time.Time
+	SyncCoord domain.SyncCoordinator
 }
 
 type activePairSlot struct {
@@ -73,6 +84,8 @@ type mobileSession struct {
 	token        string
 	deviceID     string
 	devicePubKey string
+	role         string // "mobile" | "desktop_peer"
+	spaceID      string
 	c2sKey       []byte
 	s2cKey       []byte
 	expiresAt    time.Time
@@ -145,6 +158,11 @@ type Manager struct {
 	evRing      []bufferedEvent
 	termPending map[string]any // taskId -> latest screen payload coalesced every 100ms
 
+	syncCoord            domain.SyncCoordinator
+	OnMobileDevicePaired func(ctx context.Context, dev domain.PairedMobileDevice)
+	peerClientMu         sync.Mutex
+	peerClient           *PeerClient
+
 	wakeTunnelCh chan struct{}
 	closed       atomic.Bool
 }
@@ -168,8 +186,149 @@ func NewManager(opts Options) *Manager {
 		idemp:        make(map[string]idempotencyEntry),
 		evRing:       make([]bufferedEvent, 0, EventRingCapacity),
 		termPending:  make(map[string]any),
+		syncCoord:    opts.SyncCoord,
 		wakeTunnelCh: make(chan struct{}, 1),
 	}
+}
+
+// SetSyncCoordinator wires the distributed sync engine into Connect for mutual trust,
+// LAN hot-op ingestion, unified space metadata, and single-source push enforcement.
+func (m *Manager) SetSyncCoordinator(coord domain.SyncCoordinator) {
+	m.mu.Lock()
+	m.syncCoord = coord
+	m.mu.Unlock()
+}
+
+// SetOnMobileDevicePaired registers an optional callback invoked whenever /pair approves
+// a mobile device so the host can automatically register it as a mobile_client in group.json.
+func (m *Manager) SetOnMobileDevicePaired(fn func(ctx context.Context, dev domain.PairedMobileDevice)) {
+	m.mu.Lock()
+	m.OnMobileDevicePaired = fn
+	m.mu.Unlock()
+}
+
+// LocalRouteCandidates returns this host's active LAN, Tailscale, and Relay route candidates.
+func (m *Manager) LocalRouteCandidates() []connectproto.RouteCandidate {
+	m.mu.RLock()
+	port := m.boundPort
+	lanURL := strings.TrimSpace(m.lanURL)
+	tsURL := strings.TrimSpace(m.tsURL)
+	relayURL := strings.TrimSpace(m.relayURL)
+	relayEndpoint := strings.TrimSpace(m.relayEndpointURL)
+	hostID := strings.TrimSpace(m.hostID)
+	m.mu.RUnlock()
+
+	allowLAN := true
+	allowTailscale := true
+	allowRelay := true
+	if m.store != nil {
+		if cfg, err := m.store.LoadSettings(context.Background()); err == nil {
+			cc := cfg.EffectiveConnectConfig()
+			sc := cfg.EffectiveSyncConfig()
+			allowLAN = cc.AllowLAN
+			allowTailscale = cc.AllowTailscale
+			allowRelay = cc.AllowRelay
+			if relayURL == "" {
+				if strings.TrimSpace(sc.RelayURL) != "" {
+					relayURL = strings.TrimSpace(sc.RelayURL)
+				} else if strings.TrimSpace(cc.RelayURL) != "" {
+					relayURL = strings.TrimSpace(cc.RelayURL)
+				}
+			}
+		}
+	}
+
+	out := make([]connectproto.RouteCandidate, 0, 4)
+	seen := make(map[string]bool, 4)
+	add := func(cand connectproto.RouteCandidate) {
+		clean := strings.TrimRight(strings.TrimSpace(cand.BaseURL), "/")
+		if clean == "" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		cand.BaseURL = clean
+		out = append(out, cand)
+	}
+
+	if port > 0 {
+		discovered, _, _ := DiscoverLocalRoutes(port, allowLAN, allowTailscale)
+		for _, rt := range discovered {
+			add(rt)
+		}
+	}
+	if allowLAN && lanURL != "" {
+		add(connectproto.RouteCandidate{
+			Kind:     connectproto.RouteLAN,
+			BaseURL:  lanURL,
+			Priority: 1,
+		})
+	}
+	if allowTailscale && tsURL != "" {
+		add(connectproto.RouteCandidate{
+			Kind:     connectproto.RouteTailscale,
+			BaseURL:  tsURL,
+			Priority: 2,
+		})
+	}
+	if allowRelay {
+		ep := relayEndpoint
+		if ep == "" && relayURL != "" && hostID != "" {
+			ep = strings.TrimRight(relayURL, "/") + "/h/" + hostID
+		}
+		if ep != "" {
+			add(connectproto.RouteCandidate{
+				Kind:     connectproto.RouteRelay,
+				BaseURL:  ep,
+				Priority: 3,
+			})
+		}
+	}
+	return out
+}
+
+// LocalRouteURLs returns the ordered BaseURL strings of this host's active local & relay routes.
+func (m *Manager) LocalRouteURLs() []string {
+	cands := m.LocalRouteCandidates()
+	if len(cands) == 0 {
+		return nil
+	}
+	urls := make([]string, 0, len(cands))
+	for _, c := range cands {
+		if strings.TrimSpace(c.BaseURL) != "" {
+			urls = append(urls, c.BaseURL)
+		}
+	}
+	return urls
+}
+
+func (m *Manager) getSyncCoordinator() domain.SyncCoordinator {
+	m.mu.RLock()
+	coord := m.syncCoord
+	m.mu.RUnlock()
+	return coord
+}
+
+// LocalBridgeURL returns the loopback HTTP URL of the active local Connect bridge (empty if not listening).
+func (m *Manager) LocalBridgeURL() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.running || m.boundPort <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", m.boundPort)
+}
+
+// HostIdentity returns a copy of this desktop's self-certifying Connect Ed25519 identity.
+func (m *Manager) HostIdentity() (hostID string, pub ed25519.PublicKey, priv ed25519.PrivateKey) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.hostPub) > 0 {
+		pub = append(ed25519.PublicKey(nil), m.hostPub...)
+	}
+	if len(m.hostPriv) > 0 {
+		priv = append(ed25519.PrivateKey(nil), m.hostPriv...)
+	}
+	return m.hostID, pub, priv
 }
 
 func (m *Manager) nowMs() int64 {
@@ -396,6 +555,13 @@ func (m *Manager) stopServices() {
 			wsCancel()
 		}
 	}
+	m.peerClientMu.Lock()
+	pc := m.peerClient
+	m.peerClient = nil
+	m.peerClientMu.Unlock()
+	if pc != nil {
+		pc.Close()
+	}
 }
 
 func (m *Manager) triggerTunnelReconnect() {
@@ -426,7 +592,9 @@ func (m *Manager) Status(ctx context.Context) *domain.ConnectStatus {
 		s.mu.Unlock()
 		if c {
 			onlineByPub[s.devicePubKey] = true
-			onlineCount++
+			if normalizePeerRole(s.role) == PeerRoleMobile {
+				onlineCount++
+			}
 		}
 	}
 	st := &domain.ConnectStatus{
@@ -602,10 +770,37 @@ func (m *Manager) RevokeDevice(ctx context.Context, idOrPubKey string) error {
 	}
 
 	// Disconnect active sessions for that device immediately (<1s revocation guarantee!)
+	idList := []string{idOrPubKey}
+	var pubList []string
+	if targetPub != "" {
+		pubList = append(pubList, targetPub)
+	}
+	pubList = append(pubList, idOrPubKey)
+	m.dropSessionsForPeers(idList, pubList)
+
+	m.syncStateToRelay(ctx)
+	m.emitChanged()
+	return nil
+}
+
+func (m *Manager) dropSessionsForPeers(deviceIDs, devicePubKeys []string) {
+	idSet := make(map[string]bool, len(deviceIDs))
+	for _, id := range deviceIDs {
+		if s := strings.TrimSpace(id); s != "" {
+			idSet[s] = true
+		}
+	}
+	pubSet := make(map[string]bool, len(devicePubKeys))
+	for _, pk := range devicePubKeys {
+		if s := strings.TrimSpace(pk); s != "" {
+			pubSet[s] = true
+		}
+	}
+
 	m.mu.Lock()
 	var toDrop []*mobileSession
 	for sid, sess := range m.sessions {
-		if sess.deviceID == idOrPubKey || sess.devicePubKey == idOrPubKey || (targetPub != "" && sess.devicePubKey == targetPub) {
+		if idSet[sess.deviceID] || pubSet[sess.devicePubKey] {
 			toDrop = append(toDrop, sess)
 			delete(m.sessions, sid)
 		}
@@ -632,10 +827,221 @@ func (m *Manager) RevokeDevice(ctx context.Context, idOrPubKey string) error {
 			cancel()
 		}
 	}
+}
+
+// SyncSpaceMembers automatically authorizes all other desktop_admin members (as desktop_peer)
+// and mobile_client members (as mobile) in the signed Sync Space group, and immediately revokes
+// any previously space-synced desktop_peer or mobile member in the same space that is no longer
+// present in group.Members. Locally paired mobile devices without a SpaceID are untouched.
+func (m *Manager) SyncSpaceMembers(ctx context.Context, group domain.SyncSpaceGroup) {
+	if m.store == nil {
+		return
+	}
+	spaceID := strings.TrimSpace(group.SpaceID)
+	if spaceID == "" {
+		return
+	}
+
+	m.mu.RLock()
+	selfHostID := strings.TrimSpace(m.hostID)
+	var selfPubB64 string
+	if len(m.hostPub) == ed25519.PublicKeySize {
+		selfPubB64 = connectproto.EncodeB64(m.hostPub)
+	}
+	coord := m.syncCoord
+	m.mu.RUnlock()
+
+	if selfHostID == "" && coord != nil {
+		selfHostID = strings.TrimSpace(coord.SelfHostID())
+	}
+	if selfHostID == "" || selfPubB64 == "" {
+		if ident, err := m.store.GetConnectHostIdentity(ctx); err == nil && ident != nil {
+			if selfHostID == "" {
+				selfHostID = strings.TrimSpace(ident.HostID)
+			}
+			if selfPubB64 == "" {
+				selfPubB64 = strings.TrimSpace(ident.PubKeyB64)
+			}
+		}
+	}
+
+	now := m.nowFn().UTC()
+	activeDesktopPubs := make(map[string]bool, len(group.Members))
+	activeMobilePubs := make(map[string]bool, len(group.Members))
+	for _, mem := range group.Members {
+		role := strings.TrimSpace(mem.Role)
+		isDesktop := strings.EqualFold(role, domain.SyncRoleDesktopAdmin)
+		isMobile := strings.EqualFold(role, domain.SyncRoleMobileClient)
+		if !isDesktop && !isMobile {
+			continue
+		}
+		pubB64 := strings.TrimSpace(mem.PubKey)
+		if pubB64 == "" {
+			continue
+		}
+		memHostID := strings.TrimSpace(mem.HostID)
+		if (selfHostID != "" && strings.EqualFold(memHostID, selfHostID)) || (selfPubB64 != "" && pubB64 == selfPubB64) {
+			continue
+		}
+
+		var fp string
+		if pubBytes, err := connectproto.DecodeB64(pubB64); err == nil && len(pubBytes) > 0 {
+			fp = connectproto.PubKeyFingerprint(ed25519.PublicKey(pubBytes))
+		}
+		existing, _ := m.store.GetPairedMobileDeviceByPubKey(ctx, pubB64)
+		accID := strings.TrimSpace(mem.AccountID)
+		if accID == "" {
+			accID = strings.TrimSpace(group.AccountID)
+		}
+
+		if isDesktop {
+			activeDesktopPubs[pubB64] = true
+			peerID := "peer_" + memHostID
+			if memHostID == "" {
+				peerID = "peer_" + uuid.NewString()[:8]
+			}
+			pairedAt := mem.AddedAt
+			if existing != nil {
+				if strings.TrimSpace(existing.ID) != "" {
+					peerID = existing.ID
+				}
+				if !existing.PairedAt.IsZero() {
+					pairedAt = existing.PairedAt
+				}
+			}
+			if pairedAt.IsZero() {
+				pairedAt = now
+			}
+			peer := domain.PairedMobileDevice{
+				ID:               peerID,
+				DevicePubKey:     pubB64,
+				Fingerprint:      fp,
+				Name:             fallbackName(mem.HostName, fallbackName(memHostID, "StarHelm 桌面")),
+				Platform:         "desktop",
+				Role:             PeerRoleDesktopPeer,
+				SpaceID:          spaceID,
+				HostID:           memHostID,
+				AccountID:        accID,
+				NotifyCheckpoint: false,
+				NotifyDone:       false,
+				NotifyCodeReview: false,
+				PairedAt:         pairedAt,
+			}
+			if existing != nil {
+				peer.LastSeenAt = existing.LastSeenAt
+			}
+			_ = m.store.UpsertPairedPeer(ctx, peer)
+			continue
+		}
+
+		// SyncRoleMobileClient -> authorize as PeerRoleMobile in paired_mobile_devices for cross-host access!
+		activeMobilePubs[pubB64] = true
+		mobID := ""
+		if existing != nil && strings.TrimSpace(existing.ID) != "" {
+			mobID = existing.ID
+		} else if memHostID != "" {
+			if strings.HasPrefix(memHostID, "mob_") {
+				mobID = memHostID
+			} else {
+				mobID = "mob_" + memHostID
+			}
+		} else {
+			mobID = "mob_" + uuid.NewString()[:8]
+		}
+		pairedAt := mem.AddedAt
+		platform := "mobile"
+		existingName := ""
+		if existing != nil {
+			if !existing.PairedAt.IsZero() {
+				pairedAt = existing.PairedAt
+			}
+			if strings.TrimSpace(existing.Platform) != "" {
+				platform = existing.Platform
+			}
+			existingName = existing.Name
+		}
+		if pairedAt.IsZero() {
+			pairedAt = now
+		}
+		mob := domain.PairedMobileDevice{
+			ID:               mobID,
+			DevicePubKey:     pubB64,
+			Fingerprint:      fp,
+			Name:             fallbackName(mem.HostName, fallbackName(existingName, fallbackName(memHostID, "StarHelm 手机"))),
+			Platform:         platform,
+			Role:             PeerRoleMobile,
+			SpaceID:          spaceID,
+			HostID:           memHostID,
+			AccountID:        accID,
+			NotifyCheckpoint: true,
+			NotifyDone:       true,
+			NotifyCodeReview: true,
+			PairedAt:         pairedAt,
+		}
+		if existing != nil {
+			mob.PushToken = existing.PushToken
+			mob.PushChannel = existing.PushChannel
+			mob.NotifyCheckpoint = existing.NotifyCheckpoint
+			mob.NotifyDone = existing.NotifyDone
+			mob.NotifyCodeReview = existing.NotifyCodeReview
+			mob.DNDStart = existing.DNDStart
+			mob.DNDEnd = existing.DNDEnd
+			mob.LastSeenAt = existing.LastSeenAt
+		}
+		_ = m.store.UpsertPairedPeer(ctx, mob)
+	}
+
+	var revokedIDs []string
+	var revokedPubs []string
+	var revokedHostIDs []string
+
+	if existingPeers, err := m.store.ListPairedPeersByRole(ctx, PeerRoleDesktopPeer); err == nil {
+		for _, p := range existingPeers {
+			if strings.TrimSpace(p.SpaceID) != spaceID {
+				continue
+			}
+			pub := strings.TrimSpace(p.DevicePubKey)
+			if !activeDesktopPubs[pub] {
+				if _, delErr := m.store.DeletePairedMobileDevice(ctx, pub); delErr == nil {
+					revokedIDs = append(revokedIDs, p.ID)
+					revokedPubs = append(revokedPubs, pub)
+					if strings.TrimSpace(p.HostID) != "" {
+						revokedHostIDs = append(revokedHostIDs, strings.TrimSpace(p.HostID))
+					}
+				}
+			}
+		}
+	}
+	if existingMobiles, err := m.store.ListPairedPeersByRole(ctx, PeerRoleMobile); err == nil {
+		for _, p := range existingMobiles {
+			if strings.TrimSpace(p.SpaceID) != spaceID {
+				continue
+			}
+			pub := strings.TrimSpace(p.DevicePubKey)
+			if !activeMobilePubs[pub] {
+				if _, delErr := m.store.DeletePairedMobileDevice(ctx, pub); delErr == nil {
+					revokedIDs = append(revokedIDs, p.ID)
+					revokedPubs = append(revokedPubs, pub)
+				}
+			}
+		}
+	}
+	if len(revokedPubs) > 0 {
+		m.dropSessionsForPeers(revokedIDs, revokedPubs)
+		if len(revokedHostIDs) > 0 {
+			m.peerClientMu.Lock()
+			pc := m.peerClient
+			m.peerClientMu.Unlock()
+			if pc != nil {
+				for _, hid := range revokedHostIDs {
+					pc.InvalidateSession(hid)
+				}
+			}
+		}
+	}
 
 	m.syncStateToRelay(ctx)
 	m.emitChanged()
-	return nil
 }
 
 // --- Outbound Pure-Go Tunnel Client (WSS + yamux + 15s Heartbeat + Sleep/Wake + Interface Watcher) ---
@@ -1158,6 +1564,7 @@ func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 		Fingerprint:      fp,
 		Name:             fallbackName(body.DeviceName, "StarHelm 手机"),
 		Platform:         fallbackName(body.Platform, "mobile"),
+		Role:             PeerRoleMobile,
 		AccountID:        body.AccountID,
 		NotifyCheckpoint: true,
 		NotifyDone:       true,
@@ -1173,6 +1580,12 @@ func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 	// Sync updated authorized device pubkey list to Relay immediately & invalidate pairCodeHash!
 	m.syncStateToRelay(r.Context())
 	m.emitChanged()
+	m.mu.RLock()
+	onPaired := m.OnMobileDevicePaired
+	m.mu.RUnlock()
+	if onPaired != nil {
+		onPaired(r.Context(), dev)
+	}
 
 	hostSig := ed25519.Sign(hostPriv, []byte(fmt.Sprintf("starhelm-pair-ok-v1|%s|%s|%s|%s", hostID, body.DevicePubKey, devID, code6)))
 	writeBridgeJSON(w, http.StatusOK, connectproto.PairResponseBody{
@@ -1267,27 +1680,43 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 	sid, _ := connectproto.RandomToken(16)
 	tok, _ := connectproto.RandomToken(24)
 	exp := m.nowFn().UTC().Add(SessionTTL)
+	role := normalizePeerRole(dev.Role)
 	sess := &mobileSession{
 		sessionID:    sid,
 		token:        tok,
 		deviceID:     dev.ID,
 		devicePubKey: req.DevicePubKey,
+		role:         role,
+		spaceID:      strings.TrimSpace(dev.SpaceID),
 		c2sKey:       c2sKey,
 		s2cKey:       s2cKey,
 		expiresAt:    exp,
 	}
 
-	// Enforce max 5 concurrent mobile devices (replace previous session of same device, or evict oldest expired/idle).
+	// Enforce separate concurrent session limits per role (5 mobile + 8 desktop_peer)
+	// so desktop peer connections never starve mobile devices.
 	m.mu.Lock()
 	for oldID, old := range m.sessions {
 		if old.devicePubKey == req.DevicePubKey || m.nowFn().After(old.expiresAt) {
 			delete(m.sessions, oldID)
 		}
 	}
-	if len(m.sessions) >= MaxConcurrentMobileDevices {
+	roleCount := 0
+	for _, old := range m.sessions {
+		if normalizePeerRole(old.role) == role {
+			roleCount++
+		}
+	}
+	limit := MaxConcurrentMobileDevices
+	limitErrMsg := "同时在线的移动设备已达上限（5 台）"
+	if role == PeerRoleDesktopPeer {
+		limit = MaxConcurrentDesktopPeers
+		limitErrMsg = "同时在线的桌面节点已达上限（8 台）"
+	}
+	if roleCount >= limit {
 		m.mu.Unlock()
 		writeBridgeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error": "同时在线的移动设备已达上限（5 台）",
+			"error": limitErrMsg,
 			"code":  "max_devices_reached",
 		})
 		return
@@ -1382,7 +1811,7 @@ func (m *Manager) handleBridgeRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rpcResp := m.executeMobileRPC(r.Context(), sess.devicePubKey, rpcReq)
+	rpcResp := m.executePeerRPC(r.Context(), sess.devicePubKey, sess.role, rpcReq)
 	respBytes, _ := json.Marshal(rpcResp)
 	respNonce, _ := connectproto.RandomNonce96()
 	respTs := m.nowMs()
@@ -1974,8 +2403,10 @@ func FormatIncomingTasksPush(tasks []domain.Task) (targetID, title, body string)
 	return tasks[0].ID, title, body
 }
 
-// DispatchPushEvent sends an offline push notification to paired devices when
+// DispatchPushEvent sends an offline push notification to paired mobile devices when
 // a Checkpoint, Task completion/failure, Incoming task, or Code Review awaiting confirmation occurs.
+// When distributed sync is enabled, single-source push enforcement ensures only the task's executing
+// owner host sends execution pushes and only the intake lease holder (or local creator) sends incoming pushes.
 func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, targetID, rawTitle, rawBody string) {
 	if m.store == nil {
 		return
@@ -1988,9 +2419,52 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	if !cc.Enabled {
 		return
 	}
-	devices, err := m.store.ListPairedMobileDevices(ctx)
+	// Never send push notifications to desktop_peer records — only to mobile peers!
+	devices, err := m.store.ListPairedPeersByRole(ctx, PeerRoleMobile)
 	if err != nil || len(devices) == 0 {
 		return
+	}
+
+	var spaceID, syncKey string
+	var taskMeta *domain.Task
+	if targetType == "task" && strings.TrimSpace(targetID) != "" {
+		if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, targetID); sErr == nil {
+			syncKey = strings.TrimSpace(sk)
+		}
+		if t, tErr := m.store.GetTaskMeta(ctx, targetID); tErr == nil && t != nil {
+			taskMeta = t
+			if syncKey == "" {
+				syncKey = strings.TrimSpace(t.SyncKey)
+			}
+		}
+	}
+
+	if coord := m.getSyncCoordinator(); coord != nil && coord.IsEnabled() {
+		spaceID = strings.TrimSpace(coord.SpaceID())
+		selfHostID := strings.TrimSpace(coord.SelfHostID())
+		switch eventType {
+		case "checkpoint", "task_done", "task_failed":
+			ownerHostID := ""
+			if taskMeta != nil {
+				ownerHostID = strings.TrimSpace(taskMeta.OwnerHostID)
+			}
+			if ownerHostID == "" && syncKey != "" {
+				if activeRun, rErr := m.store.GetLatestActiveRun(ctx, syncKey, 90*time.Second); rErr == nil && activeRun != nil {
+					ownerHostID = strings.TrimSpace(activeRun.OwnerHostID)
+				}
+			}
+			if ownerHostID != "" && selfHostID != "" && !strings.EqualFold(ownerHostID, selfHostID) {
+				return
+			}
+		case "task_incoming":
+			if !coord.IsLeaseHeldBySelf("worker:dingtalk_intake") {
+				localCreator := taskMeta != nil && taskMeta.Source == domain.SourceLocal &&
+					(strings.TrimSpace(taskMeta.OwnerHostID) == "" || strings.EqualFold(strings.TrimSpace(taskMeta.OwnerHostID), selfHostID))
+				if !localCreator {
+					return
+				}
+			}
+		}
 	}
 
 	// Suppress rapid duplicate pushes for the exact same event+target within 15s (skip dedup for manual test pushes).
@@ -2062,6 +2536,9 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 	}
 
 	for _, dev := range devices {
+		if normalizePeerRole(dev.Role) != PeerRoleMobile {
+			continue
+		}
 		if eventType == "checkpoint" && !dev.NotifyCheckpoint {
 			continue
 		}
@@ -2072,6 +2549,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 			continue
 		}
 		req := connectproto.RelayPushDispatchRequest{
+			SpaceID:     spaceID,
 			HostID:      hostID,
 			HostName:    hostName,
 			DeviceID:    dev.ID,
@@ -2082,6 +2560,7 @@ func (m *Manager) DispatchPushEvent(ctx context.Context, eventType, targetType, 
 			EventType:   eventType,
 			TargetType:  targetType,
 			TargetID:    targetID,
+			SyncKey:     syncKey,
 			Title:       title,
 			Body:        body,
 		}
@@ -2146,10 +2625,11 @@ func (m *Manager) SendTestNotification(ctx context.Context, title, body string) 
 	}
 
 	st := m.Status(ctx)
-	pairedCount := len(st.PairedDevices)
+	mobileDevices, _ := m.store.ListPairedPeersByRole(ctx, PeerRoleMobile)
+	pairedCount := len(mobileDevices)
 	onlineCount := st.OnlineDevices
 	pushTokenCount := 0
-	for _, dev := range st.PairedDevices {
+	for _, dev := range mobileDevices {
 		if strings.TrimSpace(dev.PushToken) != "" {
 			pushTokenCount++
 		}
@@ -2172,13 +2652,12 @@ func (m *Manager) SendTestNotification(ctx context.Context, title, body string) 
 	fcmDelivered := 0
 	var fcmErrMsg string
 	if pairedCount > 0 && (pushTokenCount > 0 || webhookConfigured) {
-		devices, _ := m.store.ListPairedMobileDevices(ctx)
 		m.mu.RLock()
 		hostID := m.hostID
 		hostName := m.hostName
 		m.mu.RUnlock()
 
-		for _, dev := range devices {
+		for _, dev := range mobileDevices {
 			req := connectproto.RelayPushDispatchRequest{
 				HostID:      hostID,
 				HostName:    hostName,

@@ -60,6 +60,7 @@ func (s *Store) SaveAutomation(ctx context.Context, rule domain.AutomationRule) 
 		rule.CreatedAt = now
 	}
 	rule.UpdatedAt = now
+	rule.SyncKey = ComputeAutomationSyncKey(rule)
 	b, err := json.Marshal(rule)
 	if err != nil {
 		return err
@@ -72,17 +73,29 @@ func (s *Store) SaveAutomation(ctx context.Context, rule domain.AutomationRule) 
 	if rule.NextRunAt != nil && !rule.NextRunAt.IsZero() {
 		nextStr = rule.NextRunAt.UTC().Format(time.RFC3339)
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO automations(id, name, enabled, next_run_at, payload_json, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO automations(id, name, enabled, next_run_at, sync_key, payload_json, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			enabled = excluded.enabled,
 			next_run_at = excluded.next_run_at,
+			sync_key = excluded.sync_key,
 			payload_json = excluded.payload_json,
 			updated_at = excluded.updated_at
-	`, rule.ID, rule.Name, en, nextStr, string(b), rule.CreatedAt.UTC().Format(time.RFC3339), rule.UpdatedAt.UTC().Format(time.RFC3339))
-	return err
+	`, rule.ID, rule.Name, en, nextStr, rule.SyncKey, string(b), rule.CreatedAt.UTC().Format(time.RFC3339), rule.UpdatedAt.UTC().Format(time.RFC3339))
+	if err != nil {
+		return err
+	}
+	if err := s.recordAutomationOpTx(ctx, tx, rule); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteAutomation removes an AutomationRule and its run history, returning linked task IDs for cleanup.
@@ -91,8 +104,18 @@ func (s *Store) DeleteAutomation(ctx context.Context, id string) ([]string, erro
 	if id == "" {
 		return nil, nil
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var syncKey string
+	_ = tx.QueryRowContext(ctx, `SELECT sync_key FROM automations WHERE id = ?`, id).Scan(&syncKey)
+	if strings.TrimSpace(syncKey) == "" {
+		syncKey = "auto:" + id
+	}
 	var taskIDs []string
-	if rows, err := s.rdb().QueryContext(ctx, `SELECT task_id FROM automation_runs WHERE automation_id = ?`, id); err == nil {
+	if rows, rErr := tx.QueryContext(ctx, `SELECT task_id FROM automation_runs WHERE automation_id = ?`, id); rErr == nil {
 		for rows.Next() {
 			var tid string
 			if rows.Scan(&tid) == nil && strings.TrimSpace(tid) != "" {
@@ -101,9 +124,17 @@ func (s *Store) DeleteAutomation(ctx context.Context, id string) ([]string, erro
 		}
 		_ = rows.Close()
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM automation_runs WHERE automation_id = ?`, id)
-	_, err := s.db.ExecContext(ctx, `DELETE FROM automations WHERE id = ?`, id)
-	return taskIDs, err
+	_, _ = tx.ExecContext(ctx, `DELETE FROM automation_runs WHERE automation_id = ?`, id)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM automations WHERE id = ?`, id); err != nil {
+		return nil, err
+	}
+	if err := s.recordTombstoneAndOpTx(ctx, tx, "automation", syncKey, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return taskIDs, nil
 }
 
 // SaveAutomationRun upserts one AutomationRun history record.
@@ -115,7 +146,12 @@ func (s *Store) SaveAutomationRun(ctx context.Context, run domain.AutomationRun)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO automation_runs(id, automation_id, task_id, status, started_at, payload_json)
 		VALUES(?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -123,7 +159,13 @@ func (s *Store) SaveAutomationRun(ctx context.Context, run domain.AutomationRun)
 			status = excluded.status,
 			payload_json = excluded.payload_json
 	`, run.ID, run.AutomationID, run.TaskID, run.Status, run.StartedAt.UTC().Format(time.RFC3339), string(b))
-	return err
+	if err != nil {
+		return err
+	}
+	if err := s.recordAutomationRunOpTx(ctx, tx, run); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListAutomationRuns returns recent execution runs (optionally filtered by automationID), ordered newest first.

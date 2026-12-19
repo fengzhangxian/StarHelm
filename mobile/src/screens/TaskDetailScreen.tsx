@@ -44,6 +44,7 @@ import type {
   DingTalkReplyRequest,
   DingTalkReplyResult,
   DingTalkVoiceProfile,
+  MobileHandoffTaskResult,
   MobileTaskDetail,
   PolishReplyRequest,
   PolishReplyResult,
@@ -69,6 +70,8 @@ interface TaskDetailScreenProps {
   loadingScreen: boolean;
   lastScreenUpdatedAt?: number;
   busy: boolean;
+  handoffAvailable?: boolean;
+  onHandoffTask?: () => Promise<MobileHandoffTaskResult | null | void>;
   onBack: () => void;
   onLoadScreen: () => void;
   onOpenDispatch: () => void;
@@ -138,6 +141,8 @@ export function TaskDetailScreen({
   loadingScreen,
   lastScreenUpdatedAt,
   busy,
+  handoffAvailable = false,
+  onHandoffTask,
   onBack,
   onLoadScreen,
   onOpenDispatch,
@@ -188,6 +193,29 @@ export function TaskDetailScreen({
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
   const [reworkOpen, setReworkOpen] = useState(false);
   const [reworkReason, setReworkReason] = useState('');
+  const [handingOff, setHandingOff] = useState(false);
+  const [handoffBanner, setHandoffBanner] = useState<{ hostName: string; worktreePath?: string } | null>(null);
+
+  useEffect(() => {
+    setHandoffBanner(null);
+  }, [task.id]);
+
+  const handleHandoffPress = useCallback(async () => {
+    if (!onHandoffTask || handingOff || busy) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    setHandingOff(true);
+    try {
+      const res = await onHandoffTask();
+      if (res && res.ok !== false) {
+        setHandoffBanner({
+          hostName: res.ownerHostName || '在线电脑',
+          worktreePath: res.worktreePath,
+        });
+      }
+    } finally {
+      setHandingOff(false);
+    }
+  }, [onHandoffTask, handingOff, busy]);
 
   // Attribute editor / More sheet & DingTalk reply sheet
   const [attrSheetMode, setAttrSheetMode] = useState<AttributeSheetMode | null>(null);
@@ -1101,6 +1129,47 @@ export function TaskDetailScreen({
                         </Text>
                       </View>
                     ) : null}
+                    {task.ownerHostName ? (
+                      <View
+                        style={[
+                          styles.chip,
+                          { backgroundColor: handoffAvailable ? theme.warnSoft : theme.sub },
+                        ]}
+                      >
+                        <Ionicons
+                          name="desktop-outline"
+                          size={11.5}
+                          color={handoffAvailable ? theme.warn : theme.text3}
+                        />
+                        <Text
+                          style={{
+                            color: handoffAvailable ? theme.warn : theme.text2,
+                            fontSize: 11.5,
+                            fontWeight: handoffAvailable ? '600' : '400',
+                          }}
+                        >
+                          {handoffAvailable ? `${task.ownerHostName} 离线` : task.ownerHostName}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {handoffAvailable && onHandoffTask ? (
+                      <Pressable
+                        disabled={handingOff || busy}
+                        onPress={() => void handleHandoffPress()}
+                        style={[
+                          styles.chip,
+                          {
+                            backgroundColor: theme.accentSoft,
+                            opacity: handingOff || busy ? 0.6 : 1,
+                          },
+                        ]}
+                      >
+                        <Ionicons name="swap-horizontal-outline" size={11.5} color={theme.accent} />
+                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                          {handingOff ? '接管中…' : '交给在线电脑接管'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
                     {task.sourceUrl ? (
                       <Pressable
                         onPress={() => void Linking.openURL(task.sourceUrl!).catch(() => {})}
@@ -1119,6 +1188,33 @@ export function TaskDetailScreen({
                       </Pressable>
                     ) : null}
                   </View>
+
+                  {handoffBanner ? (
+                    <View
+                      style={[
+                        styles.handoffToast,
+                        { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+                      ]}
+                    >
+                      <Ionicons name="checkmark-circle-outline" size={16} color={theme.ok} />
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={{ color: theme.ok, fontSize: 12.5, fontWeight: '700' }}>
+                          已由「{handoffBanner.hostName}」成功接管
+                        </Text>
+                        {handoffBanner.worktreePath ? (
+                          <Text
+                            style={{ color: theme.text2, fontSize: 11.5 }}
+                            numberOfLines={2}
+                          >
+                            工作树已恢复：{handoffBanner.worktreePath}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Pressable onPress={() => setHandoffBanner(null)} hitSlop={8}>
+                        <Ionicons name="close" size={15} color={theme.text3} />
+                      </Pressable>
+                    </View>
+                  ) : null}
 
                   {/* Interactive Task Attributes Card (aligned with Desktop Provenance Strip) */}
                   <GlassSurface theme={theme} radius={RADIUS.lg}>
@@ -2443,5 +2539,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
+  },
+  handoffToast: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
   },
 });

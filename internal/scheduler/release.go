@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
+	"starhelm/internal/store"
 )
 
 var (
@@ -1364,7 +1365,23 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 	}
 	s.emit("state:changed", nil)
 	if saved.Refining {
-		go s.refineReleaseManifestAsync(id)
+		if coord := s.activeSyncCoord(); coord != nil {
+			leaseName := "release_run:stage:" + store.ComputeTaskSyncKey(*t)
+			if tok, won, lErr := coord.AcquireLease(ctx, leaseName, t.ID, 60*time.Second); won && lErr == nil {
+				go func() {
+					if tok != nil {
+						defer func() {
+							rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer rCancel()
+							_ = coord.ReleaseLease(rCtx, tok)
+						}()
+					}
+					s.refineReleaseManifestAsync(id)
+				}()
+			}
+		} else {
+			go s.refineReleaseManifestAsync(id)
+		}
 	}
 	return &saved, nil
 }
@@ -3903,6 +3920,45 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 	}
 
 	deployID := "loc_" + uuid.NewString()[:8]
+	canonicalScope := make([]string, 0, len(plan.SelectedTaskIDs))
+	for _, sid := range plan.SelectedTaskIDs {
+		if sk, sErr := s.store.ResolveSyncKeyByTaskID(ctx, sid); sErr == nil && strings.TrimSpace(sk) != "" {
+			canonicalScope = append(canonicalScope, strings.TrimSpace(sk))
+		} else {
+			canonicalScope = append(canonicalScope, strings.TrimSpace(sid))
+		}
+	}
+	sort.Strings(canonicalScope)
+	manifestHash := syncShortHash(fmt.Sprintf("%s|%s|%d|%s|%s", mode, batch, round, dateTag, strings.Join(canonicalScope, ",")))
+	deploySyncKey := "release_deploy:" + manifestHash
+	releaseWBKey := "release_run:" + manifestHash
+	if coord := s.activeSyncCoord(); coord != nil {
+		if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, deploySyncKey); rErr == nil && existingID != "" {
+			if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil &&
+				existingTask.Status != domain.StatusCancelled && existingTask.Status != domain.StatusArchived {
+				return existingTask, plan, nil
+			}
+		}
+		tok, won, lErr := coord.AcquireLease(ctx, releaseWBKey, deployID, 60*time.Second)
+		if !won || lErr != nil {
+			return nil, plan, errors.New("其他主机正在创建相同的生产发布任务，请勿重复触发")
+		}
+		if tok != nil {
+			defer func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = coord.ReleaseLease(rCtx, tok)
+			}()
+		}
+		if has, _ := s.store.HasWritebackKey(ctx, releaseWBKey); has {
+			if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, deploySyncKey); rErr == nil && existingID != "" {
+				if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil {
+					return existingTask, plan, nil
+				}
+			}
+			return nil, plan, errors.New("该生产发布清单已由其他主机创建，已自动去重跳过")
+		}
+	}
 	verifyRefID := ""
 	if fromVerify != nil {
 		verifyRefID = fromVerify.ID
@@ -3913,6 +3969,7 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 	}
 	t := domain.Task{
 		ID:          deployID,
+		SyncKey:     deploySyncKey,
 		ExternalID:  deployID,
 		Source:      domain.SourceLocal,
 		SourceLabel: "发版任务",
@@ -3944,6 +4001,9 @@ func (s *Scheduler) CreateReleaseDeployTask(ctx context.Context, req domain.Crea
 	}
 	if err := s.store.SaveTask(ctx, t); err != nil {
 		return nil, plan, err
+	}
+	if s.activeSyncCoord() != nil {
+		_ = s.store.RecordWritebackSuccess(ctx, releaseWBKey, t.ID, domain.SourceLocal, deploySyncKey, mode)
 	}
 
 	if fromVerify != nil {

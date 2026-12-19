@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
+	"starhelm/internal/store"
 )
 
 const (
@@ -1731,6 +1732,23 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 	if len(cleanItems) == 0 {
 		return domain.ApplyTaskSplitResult{}, errors.New("没有有效的子任务标题")
 	}
+
+	parentSyncKey := store.ComputeTaskSyncKey(*parent)
+	syncCoord := s.activeSyncCoord()
+	if syncCoord != nil {
+		tok, won, lErr := syncCoord.AcquireLease(ctx, "split:"+parentSyncKey, parent.ID, 120*time.Second)
+		if !won || lErr != nil {
+			return domain.ApplyTaskSplitResult{}, fmt.Errorf("其他主机正在对该任务执行拆单建单（%s），请勿重复提交", parent.Title)
+		}
+		if tok != nil {
+			defer func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = syncCoord.ReleaseLease(rCtx, tok)
+			}()
+		}
+	}
+
 	for i := range cleanItems {
 		if mapped, ok := origToClean[cleanItems[i].DependsOnIndex]; ok && mapped != i {
 			cleanItems[i].DependsOnIndex = mapped
@@ -1775,10 +1793,22 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 	}
 
 	type yxCreateOutcome struct {
-		res sources.CreateLinkedWorkItemResult
-		err error
+		res          sources.CreateLinkedWorkItemResult
+		err          error
+		dedupSkipped bool
 	}
 	yxOutcomes := make([]yxCreateOutcome, len(cleanItems))
+
+	// Build normalized title index of already-created split children on parent to prevent cross-host duplicates.
+	existingChildByNormTitle := make(map[string]domain.SplitChildRecord, len(parent.SplitChildren))
+	for _, ex := range parent.SplitChildren {
+		if strings.TrimSpace(ex.YunxiaoID) != "" {
+			nt := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(ex.Title)), " "))
+			if nt != "" {
+				existingChildByNormTitle[nt] = ex
+			}
+		}
+	}
 
 	// Pass 1A: Parallel Yunxiao creation (bounded 3 concurrent workers for low latency without rate-limiting).
 	var yxWG sync.WaitGroup
@@ -1796,6 +1826,34 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 		go func(idx int, it domain.SubtaskSplitItem) {
 			defer yxWG.Done()
 			defer func() { <-sem }()
+			normRole := intelNormalizeSplitRoleWithCfg(it.Role, cfg)
+			normTitle := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(it.Title)), " "))
+			wbKey := fmt.Sprintf("split_child:%s:%s:%s", parentSyncKey, normRole, syncShortHash(normTitle))
+			if syncCoord != nil {
+				if ex, exists := existingChildByNormTitle[normTitle]; exists && strings.TrimSpace(ex.YunxiaoID) != "" {
+					yxOutcomes[idx] = yxCreateOutcome{
+						res: sources.CreateLinkedWorkItemResult{
+							OrgID:            ex.YunxiaoOrgID,
+							ProjectID:        ex.YunxiaoProjectID,
+							WorkitemID:       ex.YunxiaoID,
+							SerialNumber:     ex.YunxiaoSerial,
+							URL:              ex.YunxiaoURL,
+							Status:           ex.YunxiaoStatus,
+							WorkitemTypeID:   ex.WorkitemTypeID,
+							WorkitemTypeName: ex.WorkitemTypeName,
+							WorkitemCategory: ex.WorkitemCategory,
+							RelationType:     ex.RelationType,
+							AssignedToID:     ex.AssigneeID,
+							AssignedToName:   ex.AssigneeName,
+						},
+					}
+					return
+				}
+				if has, _ := s.store.HasWritebackKey(ctx, wbKey); has {
+					yxOutcomes[idx] = yxCreateOutcome{dedupSkipped: true}
+					return
+				}
+			}
 			yxDesc := intelResolveYunxiaoSubtaskDescription(*parent, it)
 			createdYX, yxErr := s.syncer.CreateLinkedSubWorkItem(ctx, cfg, *parent, sources.CreateLinkedWorkItemRequest{
 				ProjectID:        strings.TrimSpace(it.YunxiaoProjectID),
@@ -1812,6 +1870,9 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 				VerifierID:       strings.TrimSpace(it.VerifierID),
 				Attachments:      append([]domain.SplitRefFile(nil), it.Attachments...),
 			})
+			if syncCoord != nil && yxErr == nil && strings.TrimSpace(createdYX.WorkitemID) != "" {
+				_ = s.store.RecordWritebackSuccess(ctx, wbKey, parent.ID, domain.SourceYunxiao, createdYX.WorkitemID, strings.TrimSpace(it.Title))
+			}
 			yxOutcomes[idx] = yxCreateOutcome{res: createdYX, err: yxErr}
 		}(i, item)
 	}
@@ -1887,7 +1948,9 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 		var yxRes sources.CreateLinkedWorkItemResult
 		if item.CreateYunxiao {
 			outc := yxOutcomes[i]
-			if outc.err != nil {
+			if outc.dedupSkipped {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("「%s」已在其他主机创建云效子单，已自动去重跳过", title))
+			} else if outc.err != nil {
 				childRec.SyncError = outc.err.Error()
 				result.YunxiaoFailed++
 				result.Warnings = append(result.Warnings, fmt.Sprintf("「%s」云效建单失败：%v", title, outc.err))
@@ -2661,6 +2724,26 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 		return ch, nil
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
+	parentSyncKey := store.ComputeTaskSyncKey(*parent)
+	normRole := intelNormalizeSplitRoleWithCfg(ch.Role, cfg)
+	normTitle := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(ch.Title)), " "))
+	retryWBKey := fmt.Sprintf("split_child:%s:%s:%s", parentSyncKey, normRole, syncShortHash(normTitle))
+	if coord := s.activeSyncCoord(); coord != nil {
+		tok, won, lErr := coord.AcquireLease(ctx, "split:"+parentSyncKey, parent.ID+":retry:"+ch.ID, 60*time.Second)
+		if !won || lErr != nil {
+			return domain.SplitChildRecord{}, errors.New("其他主机正在重试创建该云效子单，请稍候")
+		}
+		if tok != nil {
+			defer func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = coord.ReleaseLease(rCtx, tok)
+			}()
+		}
+		if has, _ := s.store.HasWritebackKey(ctx, retryWBKey); has {
+			return ch, nil
+		}
+	}
 	yxDesc := intelResolveYunxiaoSubtaskDescription(*parent, domain.SubtaskSplitItem{
 		Title:              ch.Title,
 		Description:        ch.Description,
@@ -2698,6 +2781,9 @@ func (s *Scheduler) RetrySplitChildYunxiao(ctx context.Context, parentTaskID, ch
 			return false, nil
 		})
 		return domain.SplitChildRecord{}, yxErr
+	}
+	if s.activeSyncCoord() != nil && strings.TrimSpace(createdYX.WorkitemID) != "" {
+		_ = s.store.RecordWritebackSuccess(ctx, retryWBKey, parent.ID, domain.SourceYunxiao, createdYX.WorkitemID, strings.TrimSpace(ch.Title))
 	}
 	now := time.Now().UTC()
 	orgID := intelFallbackStr(createdYX.OrgID, intelFallbackStr(parent.SourceOrgID, cfg.YunxiaoOrgID))

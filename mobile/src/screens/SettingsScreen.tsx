@@ -30,10 +30,13 @@ import {
   resolvePlatformFontFamily,
 } from '../typography';
 import { formatBytes, getInstalledAppVersion, RELEASES_PAGE_URL } from '../utils/updater';
+import { loadOfflineMailboxConfig, saveOfflineMailboxConfig } from '../storage/store';
+import { parseSyncJoinUriToOfflineConfig } from '../storage/spaceStore';
 import type {
   ConnectionSnapshot,
   MobileFeaturePrefs,
   NotificationPrefs,
+  OfflineMailboxConfig,
   PairedHostRecord,
   ThemePreference,
   TypographyPrefs,
@@ -62,6 +65,9 @@ interface SettingsScreenProps {
   conn: ConnectionSnapshot;
   notifPrefs: NotificationPrefs;
   devicePubFingerprint: string;
+  mobileDeviceId?: string;
+  offlineMailboxMode?: boolean;
+  onOfflineMailboxConfigChanged?: (cfg: OfflineMailboxConfig | null) => void;
   onChangeTheme: (v: ThemePreference) => void;
   onChangeTypography: (next: TypographyPrefs) => void;
   onChangeFeaturePrefs: (next: MobileFeaturePrefs) => void;
@@ -115,6 +121,14 @@ const SEARCHABLE_SETTINGS: SearchableSettingItem[] = [
     title: '自定义中继地址',
     groupLabel: '连接与电脑管理',
     keywords: '中继 地址 relay 服务器 域名 托管',
+  },
+  {
+    id: 'conn-offline-mailbox',
+    subpage: 'connection',
+    icon: 'mail-unread-outline',
+    title: '离线盲信箱直连（全电脑离线可用）',
+    groupLabel: '连接与电脑管理',
+    keywords: '离线 盲信箱 sync-join webdav relay 同步 配对串 全电脑离线',
   },
   {
     id: 'notif-events',
@@ -386,6 +400,9 @@ export function SettingsScreen({
   conn,
   notifPrefs,
   devicePubFingerprint,
+  mobileDeviceId,
+  offlineMailboxMode = false,
+  onOfflineMailboxConfigChanged,
   onChangeTheme,
   onChangeTypography,
   onChangeFeaturePrefs,
@@ -405,6 +422,139 @@ export function SettingsScreen({
   const [searchQuery, setSearchQuery] = useState('');
   const [relayDraft, setRelayDraft] = useState(activeHost?.relayUrl || '');
   const subAnim = useRef(new Animated.Value(0)).current;
+
+  // Opt-in Offline Blind Mailbox configuration state
+  const [mailboxCfg, setMailboxCfg] = useState<OfflineMailboxConfig | null>(null);
+  const [pairUriDraft, setPairUriDraft] = useState('');
+  const [showManualMailbox, setShowManualMailbox] = useState(false);
+  const [mbKind, setMbKind] = useState<'relay' | 'webdav'>('relay');
+  const [mbSpaceId, setMbSpaceId] = useState('');
+  const [mbBaseUrl, setMbBaseUrl] = useState('');
+  const [mbEpoch, setMbEpoch] = useState('1');
+  const [mbEpochKey, setMbEpochKey] = useState('');
+  const [mbWebdavUser, setMbWebdavUser] = useState('');
+  const [mbWebdavPass, setMbWebdavPass] = useState('');
+  const [mbSaving, setMbSaving] = useState(false);
+  const [mbFeedback, setMbFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  const resolvedMobileDeviceId =
+    (mobileDeviceId || activeHost?.deviceId || '').trim() || 'mobile_client';
+
+  const hydrateMailboxFields = (cfg: OfflineMailboxConfig | null) => {
+    setMailboxCfg(cfg);
+    if (cfg && cfg.enabled) {
+      setMbKind(cfg.mailboxKind === 'webdav' ? 'webdav' : 'relay');
+      setMbSpaceId(cfg.spaceId);
+      setMbBaseUrl(cfg.baseUrl);
+      setMbEpoch(String(cfg.epoch || 1));
+      setMbEpochKey(cfg.epochKeyB64);
+      setMbWebdavUser(cfg.webdavUsername || '');
+      setMbWebdavPass(cfg.webdavPassword || '');
+    } else {
+      setMbKind('relay');
+      setMbSpaceId(activeHost?.spaceId || '');
+      setMbBaseUrl(activeHost?.relayUrl || '');
+      setMbEpoch('1');
+      setMbEpochKey('');
+      setMbWebdavUser('');
+      setMbWebdavPass('');
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    void loadOfflineMailboxConfig()
+      .then(cfg => {
+        if (!alive) return;
+        hydrateMailboxFields(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeSubpage === 'connection']);
+
+  const handleSavePairUri = async () => {
+    if (mbSaving) return;
+    setMbSaving(true);
+    setMbFeedback(null);
+    try {
+      const parsed = parseSyncJoinUriToOfflineConfig(pairUriDraft, resolvedMobileDeviceId);
+      await saveOfflineMailboxConfig(parsed);
+      hydrateMailboxFields(parsed);
+      setPairUriDraft('');
+      setMbFeedback({
+        tone: 'ok',
+        text: `已保存离线信箱配置（${parsed.mailboxKind === 'webdav' ? 'WebDAV' : 'Relay'} · 空间 ${parsed.spaceId.slice(0, 8)}）`,
+      });
+      onOfflineMailboxConfigChanged?.(parsed);
+    } catch (err) {
+      setMbFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setMbSaving(false);
+    }
+  };
+
+  const handleSaveManualMailbox = async () => {
+    if (mbSaving) return;
+    const spaceId = mbSpaceId.trim();
+    const baseUrl = mbBaseUrl.trim().replace(/\/+$/, '');
+    const epochKeyB64 = mbEpochKey.trim();
+    const epochNum = Math.max(1, Math.floor(Number(mbEpoch) || 1));
+    if (!spaceId || !baseUrl || !epochKeyB64) {
+      setMbFeedback({ tone: 'err', text: '请完整填写空间 ID、服务地址与空间密钥' });
+      return;
+    }
+    setMbSaving(true);
+    setMbFeedback(null);
+    try {
+      const nextCfg: OfflineMailboxConfig = {
+        enabled: true,
+        spaceId,
+        epoch: epochNum,
+        mailboxKind: mbKind,
+        baseUrl,
+        epochKeyB64,
+        mobileDeviceId: resolvedMobileDeviceId,
+        ...(mbKind === 'webdav' && mbWebdavUser.trim() ? { webdavUsername: mbWebdavUser.trim() } : {}),
+        ...(mbKind === 'webdav' && mbWebdavPass ? { webdavPassword: mbWebdavPass } : {}),
+      };
+      await saveOfflineMailboxConfig(nextCfg);
+      hydrateMailboxFields(nextCfg);
+      setMbFeedback({ tone: 'ok', text: '已保存离线盲信箱配置' });
+      onOfflineMailboxConfigChanged?.(nextCfg);
+    } catch (err) {
+      setMbFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setMbSaving(false);
+    }
+  };
+
+  const handleClearMailbox = async () => {
+    if (mbSaving) return;
+    setMbSaving(true);
+    setMbFeedback(null);
+    try {
+      await saveOfflineMailboxConfig(null);
+      hydrateMailboxFields(null);
+      setPairUriDraft('');
+      setMbFeedback({ tone: 'ok', text: '已清除离线信箱配置' });
+      onOfflineMailboxConfigChanged?.(null);
+    } catch (err) {
+      setMbFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setMbSaving(false);
+    }
+  };
 
   const installed = getInstalledAppVersion();
   const monoSampleFont = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
@@ -617,6 +767,294 @@ export function SettingsScreen({
                       />
                     )}
                   </View>
+                </View>
+              </GlassSurface>
+
+              <Text style={[styles.groupLabel, { color: theme.text3 }]}>
+                离线盲信箱直连（全电脑离线可用）
+              </Text>
+              <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <View style={styles.cardInner}>
+                  <View style={styles.row}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.itemTitle, { color: theme.text1 }]}>
+                        离线盲信箱直连
+                      </Text>
+                      <Text style={{ color: theme.text3, fontSize: 12, marginTop: 3 }}>
+                        所有桌面电脑离线时，手机仍可从端到端加密信箱读取任务快照并离线新建任务。
+                      </Text>
+                    </View>
+                    <View
+                      style={[
+                        styles.curThemeBadge,
+                        mailboxCfg?.enabled
+                          ? { backgroundColor: theme.okSoft, borderColor: theme.okBorder }
+                          : { backgroundColor: theme.sub, borderColor: theme.border },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: mailboxCfg?.enabled ? theme.ok : theme.text3,
+                          fontSize: 11,
+                          fontWeight: '700',
+                        }}
+                      >
+                        {mailboxCfg?.enabled
+                          ? offlineMailboxMode
+                            ? '离线直连中'
+                            : `已配置 · ${mailboxCfg.mailboxKind === 'webdav' ? 'WebDAV' : 'Relay'}`
+                          : '未启用'}
+                      </Text>
+                    </View>
+                  </View>
+
+                  {mailboxCfg?.enabled && (
+                    <View
+                      style={[
+                        styles.mailboxSummaryBox,
+                        { backgroundColor: theme.sub, borderColor: theme.border },
+                      ]}
+                    >
+                      <Text style={{ color: theme.text2, fontSize: 12 }} numberOfLines={1}>
+                        空间：{mailboxCfg.spaceId} · Epoch {mailboxCfg.epoch}
+                      </Text>
+                      <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                        地址：{mailboxCfg.baseUrl}
+                      </Text>
+                    </View>
+                  )}
+
+                  <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
+
+                  <Text style={[styles.fieldLbl, { color: theme.text3 }]}>
+                    方式一：粘贴桌面端同步配对串（starhelm://sync-join?d=...）
+                  </Text>
+                  <TextInput
+                    style={[
+                      styles.mailboxInput,
+                      { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                    ]}
+                    value={pairUriDraft}
+                    onChangeText={setPairUriDraft}
+                    placeholder="粘贴 starhelm://sync-join?d=..."
+                    placeholderTextColor={theme.text3}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    multiline
+                  />
+                  <GlassButton
+                    theme={theme}
+                    variant="primary"
+                    size="sm"
+                    icon="key-outline"
+                    label={mbSaving ? '保存中…' : '解析并保存配对串'}
+                    disabled={mbSaving || !pairUriDraft.trim()}
+                    onPress={() => void handleSavePairUri()}
+                  />
+
+                  <Pressable
+                    style={styles.manualToggleRow}
+                    onPress={() => setShowManualMailbox(v => !v)}
+                  >
+                    <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>
+                      {showManualMailbox ? '收起手动配置' : '方式二：手动配置 Relay / WebDAV 参数'}
+                    </Text>
+                    <Ionicons
+                      name={showManualMailbox ? 'chevron-up' : 'chevron-down'}
+                      size={14}
+                      color={theme.accent}
+                    />
+                  </Pressable>
+
+                  {showManualMailbox && (
+                    <View style={styles.manualMailboxBox}>
+                      <View
+                        style={[
+                          styles.segTrack,
+                          { backgroundColor: theme.sub, borderColor: theme.border },
+                        ]}
+                      >
+                        {(['relay', 'webdav'] as const).map(k => {
+                          const active = mbKind === k;
+                          return (
+                            <Pressable
+                              key={k}
+                              style={[
+                                styles.segPill,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : 'transparent',
+                                  borderColor: active ? theme.accentBorder : 'transparent',
+                                },
+                              ]}
+                              onPress={() => setMbKind(k)}
+                            >
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text2,
+                                  fontSize: 12.5,
+                                  fontWeight: '700',
+                                }}
+                              >
+                                {k === 'relay' ? '托管中继 (Relay)' : '自建 WebDAV'}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+
+                      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>空间 ID</Text>
+                      <TextInput
+                        style={[
+                          styles.input,
+                          { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                        ]}
+                        value={mbSpaceId}
+                        onChangeText={setMbSpaceId}
+                        placeholder="sp..."
+                        placeholderTextColor={theme.text3}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                      />
+
+                      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>
+                        {mbKind === 'webdav' ? 'WebDAV 目录地址' : 'Relay 服务地址'}
+                      </Text>
+                      <TextInput
+                        style={[
+                          styles.input,
+                          { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                        ]}
+                        value={mbBaseUrl}
+                        onChangeText={setMbBaseUrl}
+                        placeholder={
+                          mbKind === 'webdav'
+                            ? 'https://dav.example.com/starhelm-sync'
+                            : 'https://www.fengzx.net/starhelm-relay'
+                        }
+                        placeholderTextColor={theme.text3}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                      />
+
+                      <View style={styles.relayRow}>
+                        <View style={{ width: 88, gap: 4 }}>
+                          <Text style={[styles.fieldLbl, { color: theme.text3 }]}>Epoch</Text>
+                          <TextInput
+                            style={[
+                              styles.input,
+                              { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                            ]}
+                            value={mbEpoch}
+                            onChangeText={setMbEpoch}
+                            keyboardType="number-pad"
+                            placeholder="1"
+                            placeholderTextColor={theme.text3}
+                          />
+                        </View>
+                        <View style={{ flex: 1, gap: 4 }}>
+                          <Text style={[styles.fieldLbl, { color: theme.text3 }]}>空间加密密钥 (Base64Url)</Text>
+                          <TextInput
+                            style={[
+                              styles.input,
+                              { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                            ]}
+                            value={mbEpochKey}
+                            onChangeText={setMbEpochKey}
+                            placeholder="Epoch Key"
+                            placeholderTextColor={theme.text3}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            secureTextEntry
+                          />
+                        </View>
+                      </View>
+
+                      {mbKind === 'webdav' && (
+                        <View style={styles.relayRow}>
+                          <TextInput
+                            style={[
+                              styles.input,
+                              { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                            ]}
+                            value={mbWebdavUser}
+                            onChangeText={setMbWebdavUser}
+                            placeholder="WebDAV 用户名"
+                            placeholderTextColor={theme.text3}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                          />
+                          <TextInput
+                            style={[
+                              styles.input,
+                              { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                            ]}
+                            value={mbWebdavPass}
+                            onChangeText={setMbWebdavPass}
+                            placeholder="WebDAV 密码"
+                            placeholderTextColor={theme.text3}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            secureTextEntry
+                          />
+                        </View>
+                      )}
+
+                      <GlassButton
+                        theme={theme}
+                        variant="glass"
+                        size="sm"
+                        icon="save-outline"
+                        label={mbSaving ? '保存中…' : '保存手动配置'}
+                        disabled={mbSaving}
+                        onPress={() => void handleSaveManualMailbox()}
+                      />
+                    </View>
+                  )}
+
+                  {mbFeedback && (
+                    <View
+                      style={[
+                        styles.updateHintBar,
+                        {
+                          backgroundColor:
+                            mbFeedback.tone === 'ok' ? theme.okSoft : theme.errSoft,
+                          borderColor:
+                            mbFeedback.tone === 'ok' ? theme.okBorder : theme.errBorder,
+                        },
+                      ]}
+                    >
+                      <Ionicons
+                        name={
+                          mbFeedback.tone === 'ok'
+                            ? 'checkmark-circle-outline'
+                            : 'alert-circle-outline'
+                        }
+                        size={15}
+                        color={mbFeedback.tone === 'ok' ? theme.ok : theme.err}
+                      />
+                      <Text
+                        style={{
+                          color: mbFeedback.tone === 'ok' ? theme.ok : theme.err,
+                          fontSize: 12,
+                          flex: 1,
+                        }}
+                      >
+                        {mbFeedback.text}
+                      </Text>
+                    </View>
+                  )}
+
+                  {mailboxCfg?.enabled && (
+                    <GlassButton
+                      theme={theme}
+                      variant="danger"
+                      size="sm"
+                      icon="trash-outline"
+                      label="清除离线信箱配置"
+                      disabled={mbSaving}
+                      onPress={() => void handleClearMailbox()}
+                    />
+                  )}
                 </View>
               </GlassSurface>
 
@@ -1799,5 +2237,30 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  mailboxSummaryBox: {
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    gap: 3,
+  },
+  mailboxInput: {
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    minHeight: 54,
+    fontSize: 12.5,
+    textAlignVertical: 'top',
+  },
+  manualToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 4,
+  },
+  manualMailboxBox: {
+    gap: 8,
   },
 });

@@ -983,6 +983,20 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 	// Idempotency guard & local ExternalID collision check (tasks enforces UNIQUE(source, external_id))
 	localExtUsed := map[string]bool{}
 	cid := strings.TrimSpace(cand.ID)
+	syncSeed := cid
+	if syncSeed == "" {
+		syncSeed = strings.ToLower(strings.TrimSpace(cand.RepoName)) + "|" +
+			strings.TrimSpace(cand.Branch) + "|" +
+			strings.TrimSpace(cand.MRID) + "|" +
+			strings.TrimSpace(cand.ExternalID) + "|" +
+			strings.ToLower(title)
+	}
+	collabSyncKey := "release_collab:" + syncShortHash(syncSeed)
+	if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, collabSyncKey); rErr == nil && existingID != "" {
+		if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil {
+			return existingTask, nil
+		}
+	}
 	tasks, listErr := s.store.ListTasksLight(ctx)
 	if listErr != nil {
 		return nil, listErr
@@ -1065,6 +1079,7 @@ func (s *Scheduler) AdoptReleaseCollab(ctx context.Context, cand domain.ReleaseC
 
 	t := domain.Task{
 		ID:              relID,
+		SyncKey:         collabSyncKey,
 		Title:           title,
 		Description:     strings.TrimSpace(cand.Summary),
 		Summary:         strings.Join(summaryParts, "\n\n"),

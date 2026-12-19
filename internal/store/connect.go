@@ -124,3 +124,32 @@ func (s *Store) DeletePairedMobileDevice(ctx context.Context, idOrPubKey string)
 	n, _ := res.RowsAffected()
 	return n > 0, nil
 }
+
+// ListPairedPeersByRole lists authorized Connect peers filtered by role ("mobile" | "desktop_peer").
+// Legacy devices without an explicit Role are treated as "mobile". Empty role returns all peers.
+func (s *Store) ListPairedPeersByRole(ctx context.Context, role string) ([]domain.PairedMobileDevice, error) {
+	all, err := s.ListPairedMobileDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		return all, nil
+	}
+	out := make([]domain.PairedMobileDevice, 0, len(all))
+	for _, dev := range all {
+		devRole := strings.ToLower(strings.TrimSpace(dev.Role))
+		if devRole == "" {
+			devRole = "mobile"
+		}
+		if devRole == role {
+			out = append(out, dev)
+		}
+	}
+	return out, nil
+}
+
+// UpsertPairedPeer inserts or updates an authorized Connect peer (mobile device or same-space desktop peer).
+func (s *Store) UpsertPairedPeer(ctx context.Context, peer domain.PairedMobileDevice) error {
+	return s.UpsertPairedMobileDevice(ctx, peer)
+}

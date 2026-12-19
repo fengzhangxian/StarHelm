@@ -207,6 +207,7 @@ type CodeReviewRoundRecord struct {
 // CodeReviewItem is the self-contained persisted entity for one Yunxiao MR review.
 type CodeReviewItem struct {
 	ID                   string                   `json:"id"`
+	SyncKey              string                   `json:"syncKey,omitempty"`
 	OrgID                string                   `json:"orgId,omitempty"`
 	RepoID               string                   `json:"repoId"`
 	RepoName             string                   `json:"repoName"`

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/store"
 
 	"github.com/google/uuid"
 )
@@ -776,6 +777,18 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		if nowUTC.Before(*rule.NextRunAt) {
 			continue
 		}
+		if coord := s.activeSyncCoord(); coord != nil {
+			runHost := strings.TrimSpace(rule.RunOnHostID)
+			if runHost != "" && runHost != strings.TrimSpace(coord.SelfHostID()) {
+				continue
+			}
+			slotKey := rule.NextRunAt.UTC().Truncate(time.Minute).Format(time.RFC3339)
+			leaseName := fmt.Sprintf("auto:%s:%s", store.ComputeAutomationSyncKey(rule), slotKey)
+			_, won, lErr := coord.AcquireLease(ctx, leaseName, rule.ID, 2*time.Minute)
+			if !won || lErr != nil {
+				continue
+			}
+		}
 		// Advance NextRunAt immediately before async launch so the 5s ticker never double-fires!
 		nextRun, nErr := ComputeNextAutomationRun(rule, nowUTC)
 		if nErr != nil {
@@ -852,6 +865,9 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 	if strings.TrimSpace(taskID) == "" || s.quitting.Load() {
 		return
 	}
+	if store.WriteOriginFromContext(ctx) == store.OriginRemoteSync {
+		return
+	}
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
@@ -912,10 +928,16 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 			return
 		}
 		taskObj, _ := s.store.GetTask(bgCtx, taskID)
+		if taskObj != nil && s.isOwnedByOtherHost(taskObj.OwnerHostID) {
+			return
+		}
 		taskTitle := taskID
+		taskKey := taskID
 		if taskObj != nil {
 			taskTitle = taskObj.Title
+			taskKey = store.ComputeTaskSyncKey(*taskObj)
 		}
+		coord := s.activeSyncCoord()
 		for _, rule := range rules {
 			if !rule.Enabled || strings.ToLower(strings.TrimSpace(rule.Trigger.Kind)) != "event" {
 				continue
@@ -923,11 +945,26 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 			if !strings.EqualFold(strings.TrimSpace(rule.Trigger.EventKind), eventName) {
 				continue
 			}
+			if coord != nil {
+				runHost := strings.TrimSpace(rule.RunOnHostID)
+				if runHost != "" && runHost != strings.TrimSpace(coord.SelfHostID()) {
+					continue
+				}
+			}
 			if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(bgCtx, rule) {
 				continue
 			}
+			eventKey := eventName + ":" + taskKey
+			wbKey := fmt.Sprintf("auto_event:%s:%s", store.ComputeAutomationSyncKey(rule), eventKey)
+			if coord != nil {
+				if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+					continue
+				}
+			}
 			evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)
-			_, _ = s.RunAutomationNow(bgCtx, rule.ID, "event:"+eventName, evCtx)
+			if _, rErr := s.RunAutomationNow(bgCtx, rule.ID, "event:"+eventName, evCtx); rErr == nil && coord != nil {
+				_ = s.store.RecordWritebackSuccess(bgCtx, wbKey, taskID, domain.SourceLocal, rule.ID, eventName)
+			}
 		}
 	}()
 }
@@ -973,6 +1010,12 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 	if len(cbs) == 0 {
 		return nil
 	}
+	if len(override) == 0 && store.WriteOriginFromContext(ctx) == store.OriginRemoteSync {
+		return nil
+	}
+	isEventDriven := len(override) == 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(run.TriggerReason)), "event:")
+	coord := s.activeSyncCoord()
+	ruleSyncKey := store.ComputeAutomationSyncKey(rule)
 	results := make([]domain.AutomationCallbackResult, 0, len(cbs))
 	for _, cb := range cbs {
 		if !cb.Enabled {
@@ -981,6 +1024,14 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 		onSt := strings.ToLower(strings.TrimSpace(cb.OnStatus))
 		if onSt != "" && onSt != "all" && onSt != strings.ToLower(run.Status) {
 			continue
+		}
+		cbWBKey := ""
+		if isEventDriven && coord != nil {
+			evKey := fmt.Sprintf("%s:%s:%s", run.TriggerReason, run.ID, cb.ID)
+			cbWBKey = fmt.Sprintf("auto_event:%s:%s", ruleSyncKey, evKey)
+			if has, _ := s.store.HasWritebackKey(ctx, cbWBKey); has {
+				continue
+			}
 		}
 		res := domain.AutomationCallbackResult{
 			CallbackID: cb.ID,
@@ -1072,6 +1123,9 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 			}
 		default:
 			res.Detail = "未知回调类型：" + cb.Kind
+		}
+		if res.Success && cbWBKey != "" {
+			_ = s.store.RecordWritebackSuccess(ctx, cbWBKey, run.TaskID, domain.SourceLocal, rule.ID, cb.Kind)
 		}
 		results = append(results, res)
 	}

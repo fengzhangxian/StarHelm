@@ -2029,6 +2029,47 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 	}
 	prompt := sb.String()
 
+	origSyncKey := orig.ID
+	if sk, sErr := s.store.ResolveSyncKeyByTaskID(ctx, orig.ID); sErr == nil && strings.TrimSpace(sk) != "" {
+		origSyncKey = strings.TrimSpace(sk)
+	}
+	targetCheckIDs := make([]string, 0, len(autoTargets))
+	for _, ch := range autoTargets {
+		targetCheckIDs = append(targetCheckIDs, strings.TrimSpace(ch.ID))
+	}
+	sort.Strings(targetCheckIDs)
+	regManifestHash := syncShortHash("regression|" + origSyncKey + "|" + strings.Join(targetCheckIDs, ","))
+	regSyncKey := "release_deploy:" + regManifestHash
+	regWBKey := "release_run:" + regManifestHash
+	if coord := s.activeSyncCoord(); coord != nil {
+		tok, won, lErr := coord.AcquireLease(ctx, regWBKey, orig.ID+":regression", 60*time.Second)
+		if !won || lErr != nil {
+			return nil, errors.New("其他主机正在触发该发布单的线上自动回归，请勿重复执行")
+		}
+		if tok != nil {
+			defer func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = coord.ReleaseLease(rCtx, tok)
+			}()
+		}
+		if has, _ := s.store.HasWritebackKey(ctx, regWBKey); has {
+			if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, regSyncKey); rErr == nil && existingID != "" {
+				if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil {
+					return &domain.RunReleaseAutoRegressionResult{
+						Mode:          "existing",
+						TaskID:        existingTask.ID,
+						Task:          existingTask,
+						TargetCount:   len(autoTargets),
+						ManualSkipped: len(manualSkipped),
+						Message:       "检测到其他主机已触发相同线上只读回归，已自动去重复用",
+					}, nil
+				}
+			}
+			return nil, errors.New("相同线上只读回归已由其他主机触发，已自动去重跳过")
+		}
+	}
+
 	sendToLive := true
 	if req.SendToLive != nil {
 		sendToLive = *req.SendToLive
@@ -2037,6 +2078,9 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 		(orig.Status == domain.StatusRunning || orig.Status == domain.StatusReview || orig.Status == domain.StatusNeedsMe || orig.Status == domain.StatusPaused)
 	if canSteerLive {
 		if _, tErr := s.SendTerminalInput(ctx, orig.ID, prompt, true, false, false); tErr == nil {
+			if s.activeSyncCoord() != nil {
+				_ = s.store.RecordWritebackSuccess(ctx, regWBKey, orig.ID, domain.SourceLocal, regSyncKey, "regression_sent")
+			}
 			updated, _ := s.store.GetTask(ctx, orig.ID)
 			return &domain.RunReleaseAutoRegressionResult{
 				Mode:          "sent",
@@ -2047,6 +2091,9 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 				Message:       fmt.Sprintf("已向当前发布会话发送 %d 项只读自动回归指令（跳过 %d 项写操作）", len(autoTargets), len(manualSkipped)),
 			}, nil
 		} else if sErr := s.SendSteer(ctx, orig.ID, prompt); sErr == nil {
+			if s.activeSyncCoord() != nil {
+				_ = s.store.RecordWritebackSuccess(ctx, regWBKey, orig.ID, domain.SourceLocal, regSyncKey, "regression_sent")
+			}
 			updated, _ := s.store.GetTask(ctx, orig.ID)
 			return &domain.RunReleaseAutoRegressionResult{
 				Mode:          "sent",
@@ -2059,10 +2106,26 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 		}
 	}
 
+	if s.activeSyncCoord() != nil {
+		if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, regSyncKey); rErr == nil && existingID != "" {
+			if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil {
+				return &domain.RunReleaseAutoRegressionResult{
+					Mode:          "existing",
+					TaskID:        existingTask.ID,
+					Task:          existingTask,
+					TargetCount:   len(autoTargets),
+					ManualSkipped: len(manualSkipped),
+					Message:       "检测到已存在相同的线上只读回归任务，已自动复用",
+				}, nil
+			}
+		}
+	}
+
 	now := time.Now().UTC()
 	regID := "loc_" + uuid.NewString()[:8]
 	regTask := domain.Task{
 		ID:          regID,
+		SyncKey:     regSyncKey,
 		ExternalID:  regID,
 		Source:      domain.SourceLocal,
 		SourceLabel: "线上回归",
@@ -2087,6 +2150,9 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 	}
 	if err := s.store.SaveTask(ctx, regTask); err != nil {
 		return nil, err
+	}
+	if s.activeSyncCoord() != nil {
+		_ = s.store.RecordWritebackSuccess(ctx, regWBKey, regTask.ID, domain.SourceLocal, regSyncKey, "regression_created")
 	}
 	s.emit("state:changed", nil)
 	return &domain.RunReleaseAutoRegressionResult{

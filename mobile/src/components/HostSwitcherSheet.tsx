@@ -1,6 +1,7 @@
-import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useMemo } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
+import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
 import type { ThemePalette } from '../theme';
@@ -35,53 +36,142 @@ export function HostSwitcherSheet({
   onAddHost,
   onReconnect,
 }: HostSwitcherSheetProps) {
+  const { spaceGroups, standaloneHosts } = useMemo(() => {
+    const bySpace = new Map<string, PairedHostRecord[]>();
+    const standalone: PairedHostRecord[] = [];
+    for (const h of hosts) {
+      const sid = (h.spaceId || '').trim();
+      if (sid) {
+        const list = bySpace.get(sid) || [];
+        list.push(h);
+        bySpace.set(sid, list);
+      } else {
+        standalone.push(h);
+      }
+    }
+    return {
+      spaceGroups: Array.from(bySpace.entries()).map(([spaceId, members]) => ({ spaceId, members })),
+      standaloneHosts: standalone,
+    };
+  }, [hosts]);
+
+  const isHostOnline = (h: PairedHostRecord): boolean => {
+    const isCur = h.hostId === activeHostId;
+    return isCur ? conn.state === 'connected' : Boolean(h.online);
+  };
+
+  const renderHostRow = (h: PairedHostRecord, inSpace: boolean) => {
+    const isCur = h.hostId === activeHostId;
+    const online = isHostOnline(h);
+    const activeRuns = typeof h.activeRuns === 'number' ? h.activeRuns : 0;
+    const runsBadge = activeRuns > 0 ? `${activeRuns} 运行中` : '空闲';
+
+    let subText = `ID: ${h.hostId}`;
+    if (isCur) {
+      if (online) {
+        const routeText = `${ROUTE_LABEL[conn.routeKind || 'relay'] || '已连接'}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`;
+        subText = inSpace ? `${routeText} · ${runsBadge}` : routeText;
+      } else if (conn.state === 'connecting') {
+        subText = '连接中…';
+      } else {
+        subText = '离线（仅展示缓存）';
+      }
+    } else if (inSpace) {
+      subText = online ? `在线 · ${runsBadge}` : '离线';
+    }
+
+    return (
+      <Pressable
+        key={h.hostId}
+        style={[
+          styles.row,
+          {
+            backgroundColor: isCur ? theme.accentSoft : theme.sub,
+            borderColor: isCur ? theme.accent : theme.border,
+          },
+        ]}
+        onPress={() => {
+          Haptics.selectionAsync().catch(() => {});
+          onSelectHost(h.hostId);
+          onClose();
+        }}
+      >
+        <View
+          style={[
+            styles.dot,
+            { backgroundColor: online ? theme.ok : isCur ? theme.warn : theme.text3 },
+          ]}
+        />
+        <View style={styles.info}>
+          <Text style={[styles.name, { color: theme.text1 }]} numberOfLines={1}>
+            {h.hostName}
+          </Text>
+          <Text style={[styles.sub, { color: theme.text3 }]} numberOfLines={1}>
+            {subText}
+          </Text>
+        </View>
+        {isCur ? (
+          <Text style={[styles.tag, { color: theme.accent }]}>当前</Text>
+        ) : inSpace && online && activeRuns > 0 ? (
+          <Text style={[styles.loadTag, { color: theme.text2 }]}>{activeRuns} 任务</Text>
+        ) : null}
+      </Pressable>
+    );
+  };
+
   return (
     <BottomSheet visible={visible} title="切换电脑" theme={theme} onClose={onClose}>
-      <View style={styles.list}>
-        {hosts.map(h => {
-          const isCur = h.hostId === activeHostId;
-          const online = isCur && conn.state === 'connected';
-          return (
-            <Pressable
-              key={h.hostId}
-              style={[
-                styles.row,
-                {
-                  backgroundColor: isCur ? theme.accentSoft : theme.sub,
-                  borderColor: isCur ? theme.accent : theme.border,
-                },
-              ]}
-              onPress={() => {
-                Haptics.selectionAsync().catch(() => {});
-                onSelectHost(h.hostId);
-                onClose();
-              }}
-            >
-              <View
-                style={[
-                  styles.dot,
-                  { backgroundColor: online ? theme.ok : isCur ? theme.warn : theme.text3 },
-                ]}
-              />
-              <View style={styles.info}>
-                <Text style={[styles.name, { color: theme.text1 }]}>{h.hostName}</Text>
-                <Text style={[styles.sub, { color: theme.text3 }]}>
-                  {isCur
-                    ? online
-                      ? `${ROUTE_LABEL[conn.routeKind || 'relay'] || '已连接'}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`
-                      : conn.state === 'connecting'
-                        ? '连接中…'
-                        : '离线（仅展示缓存）'
-                    : `ID: ${h.hostId}`}
-                </Text>
+      {hosts.length === 0 ? (
+        <View style={[styles.emptyBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+          <Ionicons name="desktop-outline" size={26} color={theme.text3} />
+          <Text style={[styles.emptyTitle, { color: theme.text2 }]}>暂未配对任何电脑</Text>
+          <Text style={[styles.emptySub, { color: theme.text3 }]}>
+            点击下方按钮扫码连接你的桌面端星舵
+          </Text>
+        </View>
+      ) : (
+        <ScrollView
+          style={styles.listScroll}
+          contentContainerStyle={styles.list}
+          showsVerticalScrollIndicator={false}
+          nestedScrollEnabled
+        >
+          {spaceGroups.map((group, idx) => {
+            const onlineCount = group.members.filter(isHostOnline).length;
+            const label =
+              spaceGroups.length > 1
+                ? `我的空间 (${group.spaceId.slice(0, 6)}) · ${onlineCount}/${group.members.length} 台在线`
+                : `我的空间 · ${onlineCount}/${group.members.length} 台在线`;
+            return (
+              <View key={group.spaceId} style={[styles.group, idx > 0 && styles.groupSpaced]}>
+                <View style={styles.groupHeader}>
+                  <View
+                    style={[
+                      styles.groupDot,
+                      { backgroundColor: onlineCount > 0 ? theme.ok : theme.text3 },
+                    ]}
+                  />
+                  <Text style={[styles.groupTitle, { color: theme.text2 }]} numberOfLines={1}>
+                    {label}
+                  </Text>
+                </View>
+                <View style={styles.list}>{group.members.map(h => renderHostRow(h, true))}</View>
               </View>
-              {isCur && (
-                <Text style={[styles.tag, { color: theme.accent }]}>当前</Text>
+            );
+          })}
+
+          {standaloneHosts.length > 0 && (
+            <View style={[styles.group, spaceGroups.length > 0 && styles.groupSpaced]}>
+              {spaceGroups.length > 0 && (
+                <View style={styles.groupHeader}>
+                  <Text style={[styles.groupTitle, { color: theme.text3 }]}>独立电脑</Text>
+                </View>
               )}
-            </Pressable>
-          );
-        })}
-      </View>
+              <View style={styles.list}>{standaloneHosts.map(h => renderHostRow(h, false))}</View>
+            </View>
+          )}
+        </ScrollView>
+      )}
 
       <View style={styles.actions}>
         <GlassButton
@@ -112,7 +202,29 @@ export function HostSwitcherSheet({
 }
 
 const styles = StyleSheet.create({
+  listScroll: { maxHeight: 340 },
   list: { gap: 8 },
+  emptyBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 24,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 6,
+  },
+  emptyTitle: { fontSize: 14, fontWeight: '600' },
+  emptySub: { fontSize: 12, textAlign: 'center' },
+  group: { gap: 6 },
+  groupSpaced: { marginTop: 6 },
+  groupHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 2,
+  },
+  groupDot: { width: 6, height: 6, borderRadius: 3 },
+  groupTitle: { fontSize: 12, fontWeight: '600', flex: 1 },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -126,12 +238,6 @@ const styles = StyleSheet.create({
   name: { fontSize: 15, fontWeight: '600' },
   sub: { fontSize: 12, marginTop: 2 },
   tag: { fontSize: 12, fontWeight: '600' },
+  loadTag: { fontSize: 11.5, fontWeight: '600' },
   actions: { marginTop: 14, gap: 8 },
-  btn: {
-    height: 44,
-    borderRadius: 11,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  btnTxt: { fontSize: 14, fontWeight: '600' },
 });

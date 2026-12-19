@@ -35,10 +35,16 @@ func main() {
 	fcmURL := flag.String("fcm-url", envOr("FCM_SERVER_URL", ""), "optional FCM v1 endpoint")
 	fcmBearer := flag.String("fcm-bearer", envOr("FCM_BEARER", ""), "optional static FCM bearer token")
 	fcmServiceAccount := flag.String("fcm-service-account", envOr("FCM_SERVICE_ACCOUNT_PATH", ""), "optional Firebase service account JSON path for FCM HTTP v1")
+	syncDataDir := flag.String("sync-data-dir", envOr("RELAY_SYNC_DATA_DIR", ""), "optional persistent blind mailbox data directory (empty = stateless in-memory)")
+	adminToken := flag.String("admin-token", envOr("RELAY_ADMIN_TOKEN", ""), "optional lightweight admin console token (empty = disabled)")
+	adminAddr := flag.String("admin-addr", envOr("RELAY_ADMIN_ADDR", ""), "optional separate admin listen address (e.g. 127.0.0.1:8081)")
 	flag.Parse()
 
 	srv, err := relay.NewServer(relay.ServerConfig{
 		PublicBaseURL: *publicURL,
+		SyncDataDir:   *syncDataDir,
+		AdminToken:    *adminToken,
+		AdminAddr:     *adminAddr,
 		Push: relay.PushConfig{
 			APNsKeyPath:           *apnsKey,
 			APNsKeyID:             *apnsKeyID,
@@ -54,12 +60,29 @@ func main() {
 	if err != nil {
 		log.Fatalf("starhelm-relay init failed: %v", err)
 	}
+	defer func() { _ = srv.Close() }()
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+	}
+
+	var adminSrv *http.Server
+	if strings.TrimSpace(*adminToken) != "" && strings.TrimSpace(*adminAddr) != "" {
+		adminSrv = &http.Server{
+			Addr:              strings.TrimSpace(*adminAddr),
+			Handler:           srv.AdminHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		go func() {
+			log.Printf("starhelm-relay admin console listening on %s", adminSrv.Addr)
+			if err := adminSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("starhelm-relay admin console error: %v", err)
+			}
+		}()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -70,9 +93,12 @@ func main() {
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shCtx)
+		if adminSrv != nil {
+			_ = adminSrv.Shutdown(shCtx)
+		}
 	}()
 
-	log.Printf("starhelm-relay listening on %s (public=%s)", *addr, *publicURL)
+	log.Printf("starhelm-relay listening on %s (public=%s, sync=%v, admin=%v)", *addr, *publicURL, strings.TrimSpace(*syncDataDir) != "", strings.TrimSpace(*adminToken) != "")
 	if *tlsCert != "" && *tlsKey != "" {
 		err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
 	} else {

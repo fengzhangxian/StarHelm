@@ -11,11 +11,26 @@ import type {
   MobileFeaturePrefs,
   MobileTaskSummary,
   NotificationPrefs,
+  OfflineMailboxConfig,
   PairedHostRecord,
+  PendingOutboxItem,
   ThemePreference,
   TypographyPrefs,
   UpdatePrefs,
 } from '../types';
+import {
+  enqueuePendingOutboxToKV,
+  loadOfflineMailboxConfigFromKV,
+  loadPendingOutboxFromKV,
+  reconcileSpacePeers,
+  removePendingOutboxFromKV,
+  saveOfflineMailboxConfigToKV,
+  type EnqueuePendingOutboxInput,
+  type SecretKVStorage,
+  type SimpleKVStorage,
+} from './spaceStore';
+
+export { reconcileSpacePeers };
 
 const KEY_DEVICE_PRIV = 'starhelm_device_ed25519_priv_v1';
 const KEY_DEVICE_PUB = 'starhelm_device_ed25519_pub_v1';
@@ -238,4 +253,61 @@ export async function saveHostCache(hostId: string, patch: Partial<HostLocalCach
   const prev = (await loadHostCache(hostId)) || { savedAt: Date.now() };
   const next: HostLocalCache = { ...prev, ...patch, savedAt: Date.now() };
   await AsyncStorage.setItem(KEY_CACHE_PREFIX + hostId, JSON.stringify(next));
+}
+
+const asyncKVAdapter: SimpleKVStorage = {
+  getItem: key => AsyncStorage.getItem(key),
+  setItem: (key, value) => AsyncStorage.setItem(key, value),
+  removeItem: key => AsyncStorage.removeItem(key),
+};
+
+const secureSecretAdapter: SecretKVStorage = {
+  async getSecret(key: string): Promise<string | null> {
+    try {
+      return await SecureStore.getItemAsync(key);
+    } catch {
+      try {
+        return await AsyncStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    }
+  },
+  async setSecret(key: string, value: string): Promise<void> {
+    try {
+      await SecureStore.setItemAsync(key, value, {
+        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+      });
+    } catch {
+      await AsyncStorage.setItem(key, value);
+    }
+  },
+  async deleteSecret(key: string): Promise<void> {
+    try {
+      await SecureStore.deleteItemAsync(key);
+    } catch {
+      // Ignore SecureStore unavailable on web/test
+    }
+    await AsyncStorage.removeItem(key).catch(() => {});
+  },
+};
+
+export function loadPendingOutbox(): Promise<PendingOutboxItem[]> {
+  return loadPendingOutboxFromKV(asyncKVAdapter);
+}
+
+export function enqueuePendingOutbox(item: EnqueuePendingOutboxInput): Promise<PendingOutboxItem> {
+  return enqueuePendingOutboxToKV(asyncKVAdapter, item);
+}
+
+export function removePendingOutbox(idOrClientRequestId: string): Promise<PendingOutboxItem[]> {
+  return removePendingOutboxFromKV(asyncKVAdapter, idOrClientRequestId);
+}
+
+export function loadOfflineMailboxConfig(): Promise<OfflineMailboxConfig | null> {
+  return loadOfflineMailboxConfigFromKV(asyncKVAdapter, secureSecretAdapter);
+}
+
+export function saveOfflineMailboxConfig(cfg: OfflineMailboxConfig | null): Promise<void> {
+  return saveOfflineMailboxConfigToKV(asyncKVAdapter, secureSecretAdapter, cfg);
 }

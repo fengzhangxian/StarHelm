@@ -28,6 +28,7 @@ import { RADIUS, type ThemePalette } from '../theme';
 import type {
   ConnectionSnapshot,
   MobileStationOption,
+  MobileSyncSpaceInfo,
   MobileTaskSummary,
   PairedHostRecord,
 } from '../types';
@@ -70,10 +71,14 @@ function matchesStatusMobile(t: MobileTaskSummary, f: TaskFilter): boolean {
 interface TasksScreenProps {
   theme: ThemePalette;
   host: PairedHostRecord | null;
+  spaceHosts?: PairedHostRecord[];
+  syncSpace?: MobileSyncSpaceInfo | null;
   conn: ConnectionSnapshot;
   tasks: MobileTaskSummary[];
   stations: MobileStationOption[];
   cachedAt?: number;
+  pendingOutboxCount?: number;
+  offlineMailboxMode?: boolean;
   refreshing: boolean;
   syncingSources: boolean;
   onOpenHostSwitcher: () => void;
@@ -418,9 +423,13 @@ function SwipeableTaskRow({
 export function TasksScreen({
   theme,
   host,
+  spaceHosts,
+  syncSpace,
   conn,
   tasks,
   stations,
+  pendingOutboxCount = 0,
+  offlineMailboxMode = false,
   refreshing,
   syncingSources,
   onOpenHostSwitcher,
@@ -833,17 +842,52 @@ export function TasksScreen({
     [hitTestStation, onDispatchTasks, exitSelectMode],
   );
 
+  const headerHostLabel = useMemo(() => {
+    const activeName = host?.hostName || '未配对电脑';
+    const spaceId = (syncSpace?.spaceId || host?.spaceId || '').trim();
+    if (!spaceId) return activeName;
+    const peers = syncSpace?.peers && syncSpace.peers.length > 0 ? syncSpace.peers : null;
+    if (peers && peers.length > 1) {
+      const onlineCount = peers.filter(p =>
+        p.hostId === host?.hostId ? conn.state === 'connected' : Boolean(p.online),
+      ).length;
+      return `${activeName} · 空间 ${onlineCount}/${peers.length}`;
+    }
+    const members = (spaceHosts || []).filter(h => h.spaceId === spaceId);
+    if (members.length > 1) {
+      const onlineCount = members.filter(h =>
+        h.hostId === host?.hostId ? conn.state === 'connected' : Boolean(h.online),
+      ).length;
+      return `${activeName} · 空间 ${onlineCount}/${members.length}`;
+    }
+    return activeName;
+  }, [syncSpace, spaceHosts, host, conn.state]);
+
   const dotColor =
-    conn.state === 'connected' ? theme.ok : conn.state === 'connecting' ? theme.warn : theme.text3;
+    conn.state === 'connected'
+      ? theme.ok
+      : conn.state === 'connecting'
+        ? theme.warn
+        : offlineMailboxMode
+          ? theme.accent
+          : theme.text3;
   const routeLabel =
     conn.state === 'connected' && conn.routeKind
       ? ROUTE_SHORT[conn.routeKind] || ''
       : conn.state === 'connecting'
         ? '连接中'
-        : conn.state === 'offline'
-          ? '离线'
-          : '';
-  const routeColor = conn.state === 'connecting' ? theme.warn : theme.text3;
+        : offlineMailboxMode
+          ? '离线信箱'
+          : conn.state === 'offline'
+            ? '离线'
+            : '';
+  const routeColor =
+    conn.state === 'connecting'
+      ? theme.warn
+      : !online && offlineMailboxMode
+        ? theme.accent
+        : theme.text3;
+  const canQuickCreate = online || offlineMailboxMode || Boolean(host);
 
   const badgeColors = (tone: 'ok' | 'warn' | 'err' | 'accent' | 'muted') => {
     switch (tone) {
@@ -890,7 +934,7 @@ export function TasksScreen({
                 numberOfLines={1}
                 ellipsizeMode="tail"
               >
-                {host?.hostName || '未配对电脑'}
+                {headerHostLabel}
               </Text>
               <Text style={[styles.routeBadge, { color: routeColor }]} numberOfLines={1}>
                 {routeLabel}
@@ -983,12 +1027,12 @@ export function TasksScreen({
           </Pressable>
 
           <Pressable
-            disabled={!online}
+            disabled={!canQuickCreate}
             onPress={() => {
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
               onOpenQuickCreate();
             }}
-            style={[styles.fab, { opacity: online ? 1 : 0.4 }]}
+            style={[styles.fab, { opacity: canQuickCreate ? 1 : 0.4 }]}
           >
             <LinearGradient
               colors={[theme.accent, theme.accent2]}
@@ -1000,6 +1044,41 @@ export function TasksScreen({
           </Pressable>
         </View>
       </View>
+
+      {/* Offline Blind Mailbox / Pending Outbox compact status bar */}
+      {((!online && offlineMailboxMode) || pendingOutboxCount > 0) && (
+        <View style={styles.offlineStatusStrip}>
+          {!online && offlineMailboxMode ? (
+            <View
+              style={[
+                styles.offlineModeBadge,
+                { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+              ]}
+            >
+              <Ionicons name="mail-unread-outline" size={13} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                离线盲信箱模式
+              </Text>
+              <Text style={{ color: theme.text2, fontSize: 11, flexShrink: 1 }} numberOfLines={1}>
+                只读查看 · 支持离线新建
+              </Text>
+            </View>
+          ) : null}
+          {pendingOutboxCount > 0 ? (
+            <View
+              style={[
+                styles.outboxBadge,
+                { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+              ]}
+            >
+              <Ionicons name="cloud-upload-outline" size={12.5} color={theme.warn} />
+              <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
+                待同步 {pendingOutboxCount}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      )}
 
       {/* On-Demand Search Bar */}
       {(searchOpen || query.length > 0) && (
@@ -1627,8 +1706,8 @@ export function TasksScreen({
                     </View>
                   </View>
 
-                  {/* Row 2: Single non-wrapping quiet meta line + due / split pills */}
-                  {(metaParts || dueBadge || (item.splitCount && item.splitCount > 0)) && (
+                  {/* Row 2: Single non-wrapping quiet meta line + owner host / due / split pills */}
+                  {(metaParts || dueBadge || item.ownerHostName || (item.splitCount && item.splitCount > 0)) && (
                     <View style={styles.cardMetaRow}>
                       <View style={styles.metaQuietWrap}>
                         {item.repoName ? (
@@ -1639,6 +1718,17 @@ export function TasksScreen({
                         </Text>
                       </View>
                       <View style={styles.metaPillsRight}>
+                        {item.ownerHostName ? (
+                          <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                            <Ionicons name="desktop-outline" size={10} color={theme.text3} />
+                            <Text
+                              style={[styles.metaChipTxt, { color: theme.text2, maxWidth: 86 }]}
+                              numberOfLines={1}
+                            >
+                              {item.ownerHostName}
+                            </Text>
+                          </View>
+                        ) : null}
                         {item.splitCount && item.splitCount > 0 ? (
                           <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
                             <Ionicons name="layers-outline" size={10} color={theme.accent} />
@@ -2235,6 +2325,33 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.pill,
   },
   metaChipTxt: { fontSize: 11, fontWeight: '500' },
+  offlineStatusStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingBottom: 6,
+  },
+  offlineModeBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 1,
+  },
+  outboxBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   postponeChip: {
     paddingHorizontal: 7,
     paddingVertical: 2.5,

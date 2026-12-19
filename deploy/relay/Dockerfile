@@ -3,6 +3,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY internal/connectproto ./internal/connectproto
+COPY internal/domain ./internal/domain
 COPY internal/relay ./internal/relay
 COPY cmd/starhelm-relay ./cmd/starhelm-relay
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/starhelm-relay ./cmd/starhelm-relay

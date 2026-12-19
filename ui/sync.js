@@ -1,0 +1,1298 @@
+// StarHelm Desktop Settings & Workspace Module: Distributed Multi-Device Sync
+// Renders Settings -> 多端同步 tab, 2-step multi-PC handshake (Host B identity + Host A approval/pairing),
+// Dry-Run merge preview, 24-word recovery phrase card, credential sync 2nd-confirm gate,
+// machine clone dialog, mailbox migration, and remote-task handoff helpers.
+(() => {
+  'use strict';
+
+  const C = () => window.StarHelmCore;
+  const esc = s => (C()?.esc ? C().esc(s) : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
+
+  const DEFAULT_SYNC = {
+    enabled: false,
+    mailboxKind: 'relay',
+    relayUrl: '',
+    webdavUrl: '',
+    webdavUsername: '',
+    webdavPassword: '',
+    preferIntakeHost: false,
+    syncCredentials: false,
+    autoDeltaOnPause: true,
+    enableLanHotSync: true,
+    attachmentMaxAgeDay: 30,
+  };
+
+  const S = {
+    status: null,
+    pairing: null,
+    pairPanelOpen: false,
+    pairCountdownTimer: null,
+    joinIdentity: null,
+    loadingJoinIdentity: false,
+    joinIdentityError: '',
+    recoveryPhrase: '',
+    dryRun: null,
+    pendingJoinInput: null,
+    joinMode: 'create', // create | join | recover
+    busy: false,
+    busyAction: '', // create | preview | join | recover | sync | scan | approve | pair | migrate | revoke | clone
+    revokingHostId: '',
+    migrateOpen: false,
+    draftMailboxKind: null,
+    drafts: {
+      enabled: null,
+      inviteToken: '',
+      joinUri: '',
+      approveReqCode: '',
+      recoverPhrase: '',
+      migKind: 'relay',
+      migUrl: '',
+      migInviteToken: '',
+      migWebdavUser: '',
+      migPass: '',
+      relayUrl: null,
+      webdavUrl: null,
+      webdavUsername: null,
+      webdavPassword: '',
+    },
+  };
+
+  function getSyncView(cfg) {
+    const raw = (cfg && cfg.sync && typeof cfg.sync === 'object') ? cfg.sync : {};
+    const baseRelay = String(raw.relayUrl || cfg?.connect?.relayUrl || '').trim().replace(/\/+$/, '');
+    const baseWebdav = String(raw.webdavUrl || '').trim().replace(/\/+$/, '');
+    return {
+      ...DEFAULT_SYNC,
+      ...raw,
+      enabled: S.drafts.enabled !== null ? Boolean(S.drafts.enabled) : Boolean(raw.enabled ?? DEFAULT_SYNC.enabled),
+      mailboxKind: S.draftMailboxKind || raw.mailboxKind || DEFAULT_SYNC.mailboxKind,
+      relayUrl: S.drafts.relayUrl !== null ? S.drafts.relayUrl : baseRelay,
+      webdavUrl: S.drafts.webdavUrl !== null ? S.drafts.webdavUrl : baseWebdav,
+      webdavUsername: S.drafts.webdavUsername !== null ? S.drafts.webdavUsername : String(raw.webdavUsername || ''),
+      webdavPassword: S.drafts.webdavPassword || '',
+    };
+  }
+
+  function ensureDraftSync(cfg) {
+    if (!cfg.sync || typeof cfg.sync !== 'object') {
+      cfg.sync = { ...DEFAULT_SYNC };
+    }
+    return cfg.sync;
+  }
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+    if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function relTime(iso) {
+    if (!iso) return '尚未同步';
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return '';
+    const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+    return `${Math.floor(diff / 86400)} 天前`;
+  }
+
+  function fmtRemaining(iso) {
+    if (!iso) return '';
+    const rem = Math.max(0, Math.floor((Date.parse(iso) - Date.now()) / 1000));
+    if (rem <= 0) return '已过期';
+    const m = Math.floor(rem / 60);
+    const s = rem % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function stateMeta(st) {
+    const state = st?.state || (st?.enabled ? 'idle' : 'disabled');
+    const map = {
+      disabled: { text: '未开启', navText: '未开启', dot: 'muted', cls: '' },
+      idle: { text: st?.spaceId ? '已同步' : '已开启', navText: st?.spaceId ? '已同步' : '已开启', dot: 'ok', cls: 'is-ok' },
+      syncing: { text: '同步中', navText: '同步中', dot: 'ok', cls: 'is-ok' },
+      offline: { text: '离线暂存', navText: '离线暂存', dot: 'warn', cls: 'is-warn' },
+      quota_exceeded: { text: '空间已满', navText: '空间已满', dot: 'warn', cls: 'is-warn' },
+      frozen: { text: '已冻结', navText: '已冻结', dot: 'warn', cls: 'is-warn' },
+      clone_conflict: { text: '检测到目录拷贝', navText: '目录冲突', dot: 'warn', cls: 'is-warn' },
+      upgrade_required: { text: '需要升级版本', navText: '需升级', dot: 'warn', cls: 'is-warn' },
+      error: { text: '异常', navText: '异常', dot: 'err', cls: 'is-err' },
+    };
+    return map[state] || map.disabled;
+  }
+
+  function renderNavBadge(st) {
+    const cur = S.status || st || { enabled: false, state: 'disabled' };
+    const m = stateMeta(cur);
+    return `<span class="s-nav-badge ${m.cls}"><i class="s-dot ${m.dot}"></i>${esc(m.navText)}</span>`;
+  }
+
+  function isSettingsModalOpen() {
+    return Boolean(document.getElementById('settingsModal')?.classList.contains('open'));
+  }
+
+  function isSettingsSyncTabOpen() {
+    return isSettingsModalOpen() && C()?.ui?.settingsTab === 'sync';
+  }
+
+  function isEditingInSettingsPane() {
+    const ae = document.activeElement;
+    if (!ae || !(ae instanceof HTMLElement)) return false;
+    if (!ae.closest('#settingsPane')) return false;
+    const tag = ae.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable;
+  }
+
+  function updateStatusChromeInPlace(st) {
+    const m = stateMeta(st);
+    const paneBadge = document.getElementById('syncPaneStatusBadge');
+    if (paneBadge) {
+      paneBadge.className = `s-nav-badge ${m.cls}`.trim();
+      paneBadge.innerHTML = `<i class="s-dot ${m.dot}"></i>${esc(m.text)}${st?.pendingOps > 0 ? ` · 待传 ${st.pendingOps}` : ''}`;
+    }
+    const navBtn = document.querySelector('#settingsNav [data-stab="sync"]');
+    if (navBtn) {
+      const oldBadge = navBtn.querySelector('.s-nav-badge');
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderNavBadge(st);
+      const nextBadge = tmp.firstElementChild;
+      if (nextBadge) {
+        if (oldBadge) oldBadge.replaceWith(nextBadge);
+        else navBtn.appendChild(nextBadge);
+      }
+    }
+  }
+
+  function rerender(skipCapture = false) {
+    window.dispatchEvent(new CustomEvent('starhelm:rerender-settings', { detail: { skipCapture: Boolean(skipCapture) } }));
+  }
+
+  async function copyText(text, okMsg) {
+    const core = C();
+    const val = String(text || '');
+    if (!val) return;
+    try {
+      if (core?.copyTextSafe) {
+        await core.copyTextSafe(val);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(val);
+      } else {
+        throw new Error('剪贴板不可用');
+      }
+      if (okMsg) core?.toast?.(okMsg, 'ok');
+    } catch (err) {
+      core?.toast?.('复制失败：' + (err?.message || err), 'warn');
+    }
+  }
+
+  function clearPairCountdown() {
+    if (S.pairCountdownTimer) {
+      clearInterval(S.pairCountdownTimer);
+      S.pairCountdownTimer = null;
+    }
+  }
+
+  function startPairCountdown() {
+    clearPairCountdown();
+    if (!S.pairing?.expiresAt) return;
+    S.pairCountdownTimer = setInterval(() => {
+      const el = document.getElementById('syncPairCountdown');
+      if (!el || !S.pairing?.expiresAt) {
+        clearPairCountdown();
+        return;
+      }
+      const txt = fmtRemaining(S.pairing.expiresAt);
+      el.textContent = txt === '已过期' ? '配对码已过期，请重新生成' : `有效期 ${txt}`;
+      el.classList.toggle('is-expired', txt === '已过期');
+      if (txt === '已过期') clearPairCountdown();
+    }, 1000);
+  }
+
+  async function refreshStatus() {
+    try {
+      const res = await C()?.callBackend?.('getSyncStatus', {});
+      if (res?.status) {
+        S.status = res.status;
+        if (C()?.ui?.snap) C().ui.snap.syncStatus = res.status;
+      }
+    } catch (_) {}
+    return S.status;
+  }
+
+  async function fetchJoinIdentity(force = false) {
+    if (S.loadingJoinIdentity) return;
+    if (S.joinIdentity && !force) return;
+    const core = C();
+    if (!core?.callBackend) return;
+    S.loadingJoinIdentity = true;
+    S.joinIdentityError = '';
+    if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender();
+    try {
+      const res = await core.callBackend('getSyncJoinIdentity', {});
+      const idObj = res?.identity || res;
+      if (idObj && idObj.requestCode) {
+        S.joinIdentity = idObj;
+      } else {
+        S.joinIdentityError = '未获取到本机入组身份码，请重试';
+      }
+    } catch (err) {
+      S.joinIdentityError = String(err?.message || err || '获取身份码失败');
+    } finally {
+      S.loadingJoinIdentity = false;
+      if (isSettingsSyncTabOpen()) {
+        if (!isEditingInSettingsPane()) rerender();
+        else {
+          const reqInp = document.getElementById('syncSelfReqCode');
+          if (reqInp && S.joinIdentity?.requestCode) reqInp.value = S.joinIdentity.requestCode;
+        }
+      }
+    }
+  }
+
+  async function syncAfterMutation(core, opts = {}) {
+    try {
+      await core?.refreshSnapshot?.();
+    } catch (_) {}
+    const latestSync = core?.ui?.snap?.settings?.sync;
+    if (latestSync && core?.ui?.settingsDraft) {
+      core.ui.settingsDraft.sync = JSON.parse(JSON.stringify(latestSync));
+      core.ui._settingsSnapRef = null;
+    }
+    if (core?.ui?.snap?.syncStatus) {
+      S.status = core.ui.snap.syncStatus;
+    }
+    if (opts.clearConfigDrafts) {
+      S.draftMailboxKind = null;
+      S.drafts.enabled = null;
+      S.drafts.relayUrl = null;
+      S.drafts.webdavUrl = null;
+      S.drafts.webdavUsername = null;
+      S.drafts.webdavPassword = '';
+    }
+  }
+
+  function onSettingsModalOpen() {
+    S.draftMailboxKind = null;
+    S.drafts.enabled = null;
+    S.drafts.relayUrl = null;
+    S.drafts.webdavUrl = null;
+    S.drafts.webdavUsername = null;
+    S.drafts.webdavPassword = '';
+  }
+
+  function onStatusRefreshed() {
+    if (!S.status) return;
+    if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
+      rerender();
+    } else if (isSettingsModalOpen()) {
+      updateStatusChromeInPlace(S.status);
+    }
+  }
+
+  function renderSettingsTab(cfg, snap) {
+    const sc = getSyncView(cfg);
+    const st = S.status || snap?.syncStatus || { enabled: false, state: 'disabled' };
+    const meta = stateMeta(st);
+    const hasSpace = Boolean(st.spaceId);
+    const members = Array.isArray(st.members) ? st.members : [];
+    const peers = Array.isArray(st.peers) ? st.peers : [];
+    const peerByID = new Map(peers.map(p => [p.hostId, p]));
+    const mappings = Array.isArray(st.repoMappings) ? st.repoMappings : [];
+    const pct = st.quotaBytes > 0 ? Math.min(100, Math.round((st.usedBytes || 0) * 100 / st.quotaBytes)) : 0;
+    const quotaCls = pct >= 95 ? 'is-err' : pct > 85 ? 'is-warn' : '';
+    const pairRem = S.pairing?.expiresAt ? fmtRemaining(S.pairing.expiresAt) : '';
+    const pairExpired = pairRem === '已过期';
+
+    if (!hasSpace && S.joinMode === 'join' && !S.joinIdentity && !S.loadingJoinIdentity && !S.joinIdentityError) {
+      setTimeout(() => fetchJoinIdentity(false), 0);
+    }
+    if (hasSpace && S.pairPanelOpen && S.pairing?.expiresAt && !pairExpired) {
+      setTimeout(() => startPairCountdown(), 0);
+    } else {
+      clearPairCountdown();
+    }
+
+    const migKind = S.drafts.migKind || 'relay';
+
+    return `
+      <div class="s-pane-hd">
+        <div>
+          <h4>多端同步</h4>
+          <p>本地优先、端到端加密的分布式任务与工作区同步，支持多台电脑无缝接力。</p>
+        </div>
+        <span id="syncPaneStatusBadge" class="s-nav-badge ${meta.cls}">
+          <i class="s-dot ${meta.dot}"></i>
+          ${esc(meta.text)}${st.pendingOps > 0 ? ` · 待传 ${st.pendingOps}` : ''}
+        </span>
+      </div>
+
+      ${st.cloneNotice ? `
+        <div class="s-card s-card-warn">
+          <div class="conn-confirm-hd">
+            <div><strong>检测到数据目录运行于新机器</strong></div>
+            <span class="cr-mono-chip">原 ID: ${esc(st.cloneNotice.oldHostId)}</span>
+          </div>
+          <div class="conn-hint-muted">为避免两台电脑共用同一主机身份引发冲突，请确认当前设备类型：</div>
+          <div class="conn-confirm-acts">
+            <button type="button" class="btn primary" data-sync-clone-resolve="new_host"${S.busy ? ' disabled' : ''}>${S.busyAction === 'clone' ? '处理中…' : '拷贝到新电脑（生成新 ID）'}</button>
+            <button type="button" class="btn" data-sync-clone-resolve="reinstall"${S.busy ? ' disabled' : ''}>${S.busyAction === 'clone' ? '处理中…' : '原电脑重装系统（沿用原 ID）'}</button>
+          </div>
+        </div>` : ''}
+
+      ${st.clockSkewWarning ? `<div class="s-card s-card-warn"><strong>时钟偏差提醒：</strong><span>${esc(st.clockSkewWarning)}</span></div>` : ''}
+      ${st.mailboxMigratedTo ? `<div class="s-card s-card-accent"><strong>同步信箱已迁移：</strong><span>空间已切换至 <code class="inline-code">${esc(st.mailboxMigratedTo)}</code>，请点击「切换/迁移信箱」同步本机配置。</span></div>` : ''}
+      ${st.lastError && st.state !== 'idle' && st.state !== 'disabled' ? `<div class="s-card s-card-warn"><strong>同步状态提示：</strong><span>${esc(st.lastError)}</span></div>` : ''}
+
+      <div class="s-card">
+        <div class="conn-master-row">
+          <div class="conn-master-l">
+            <input type="checkbox" id="setSyncEnabled"${sc.enabled ? ' checked' : ''} style="display:none" />
+            <button type="button" class="sw ${sc.enabled ? 'on' : ''}" data-sync-toggle-enabled="1" role="switch" aria-checked="${sc.enabled ? 'true' : 'false'}" aria-label="开启多端同步"></button>
+            <div class="conn-master-txt">
+              <strong>开启分布式多端同步</strong>
+              <span>${hasSpace ? `上次同步：${esc(relTime(st.lastSyncAt))}` : '本地优先 · 端到端加密 · 零服务端明文'}</span>
+            </div>
+          </div>
+          <div class="sync-chip-group">
+            ${st.spaceId ? `<button type="button" class="cr-mono-chip sync-copy-chip" data-sync-copy-text="${esc(st.spaceId)}" data-sync-copy-label="空间 ID" title="点击复制同步空间 ID">Space: ${esc(st.spaceId)}</button>` : ''}
+            ${st.hostId ? `<button type="button" class="cr-mono-chip sync-copy-chip" data-sync-copy-text="${esc(st.hostId)}" data-sync-copy-label="本机 ID" title="点击复制本机主机 ID">Host: ${esc(st.hostId)}</button>` : ''}
+          </div>
+        </div>
+
+        ${hasSpace && st.quotaBytes > 0 ? `
+          <div class="sync-quota-wrap">
+            <div class="sync-quota-meta">
+              <span>空间用量（Epoch #${st.groupEpoch || 1}）</span>
+              <span>${esc(fmtBytes(st.usedBytes))} / ${esc(fmtBytes(st.quotaBytes))} (${pct}%)</span>
+            </div>
+            <div class="sync-quota-track">
+              <div class="sync-quota-fill ${quotaCls}" style="width:${pct}%"></div>
+            </div>
+          </div>` : ''}
+      </div>
+
+      <div class="s-card">
+        <div class="conn-sec-hd">
+          <span class="cr-section-lbl">同步信箱配置</span>
+          <div class="sync-btn-row">
+            ${hasSpace ? `<button type="button" class="btn" data-sync-now="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'sync' ? '同步中…' : '立即同步'}</button>` : ''}
+            ${hasSpace ? `<button type="button" class="btn" data-sync-toggle-migrate="1"${S.busy ? ' disabled' : ''}>${S.migrateOpen ? '收起迁移面板' : '切换/迁移信箱'}</button>` : ''}
+          </div>
+        </div>
+        <div class="s-grid-2">
+          <div class="s-field">
+            <label for="setSyncMailboxKind"><span>信箱类型</span></label>
+            <select id="setSyncMailboxKind" class="native-sel" data-sync-field="mailboxKind">
+              <option value="relay"${sc.mailboxKind === 'relay' ? ' selected' : ''}>StarHelm Relay 盲信箱（推荐）</option>
+              <option value="webdav"${sc.mailboxKind === 'webdav' ? ' selected' : ''}>WebDAV（坚果云 / NAS / Alist）</option>
+            </select>
+          </div>
+          ${sc.mailboxKind === 'relay' ? `
+            <div class="s-field">
+              <label for="setSyncRelayUrl"><span>Relay 地址</span></label>
+              <input type="text" id="setSyncRelayUrl" class="native-input" data-sync-field="relayUrl" value="${esc(sc.relayUrl)}" placeholder="留空沿用移动连接中继，或填入自建 Relay 地址" />
+            </div>` : `
+            <div class="s-field">
+              <label for="setSyncWebdavUrl"><span>WebDAV 地址</span></label>
+              <input type="text" id="setSyncWebdavUrl" class="native-input" data-sync-field="webdavUrl" value="${esc(sc.webdavUrl)}" placeholder="例如：https://dav.jianguoyun.com/dav/StarHelm" />
+            </div>`}
+        </div>
+        ${sc.mailboxKind === 'webdav' ? `
+          <div class="s-grid-2">
+            <div class="s-field">
+              <label for="setSyncWebdavUser"><span>WebDAV 账号</span></label>
+              <input type="text" id="setSyncWebdavUser" class="native-input" data-sync-field="webdavUsername" value="${esc(sc.webdavUsername)}" placeholder="输入 WebDAV 用户名" />
+            </div>
+            <div class="s-field">
+              <label for="setSyncWebdavPass"><span>WebDAV 密码 / 应用密码</span></label>
+              <input type="password" id="setSyncWebdavPass" class="native-input" data-sync-field="webdavPassword" value="${esc(sc.webdavPassword)}" placeholder="${sc.hasWebdavPassword ? '已保存（留空保持不变）' : '输入密码或应用专用密码'}" />
+            </div>
+          </div>` : ''}
+      </div>
+
+      ${!hasSpace ? `
+        <div class="s-card">
+          <div class="conn-sec-hd">
+            <span class="cr-section-lbl">初始化同步空间</span>
+            <div class="sync-btn-row">
+              <button type="button" class="btn ${S.joinMode === 'create' ? 'primary' : ''}" data-sync-mode="create">创建新空间</button>
+              <button type="button" class="btn ${S.joinMode === 'join' ? 'primary' : ''}" data-sync-mode="join">加入已有空间</button>
+              <button type="button" class="btn ${S.joinMode === 'recover' ? 'primary' : ''}" data-sync-mode="recover">24 词口令恢复</button>
+            </div>
+          </div>
+
+          ${S.joinMode === 'create' ? `
+            ${sc.mailboxKind === 'relay' ? `
+              <div class="s-field">
+                <label for="syncInviteToken"><span>空间邀请码（若服务端开启 invite_only 时必填）</span></label>
+                <input type="text" id="syncInviteToken" class="native-input" value="${esc(S.drafts.inviteToken)}" placeholder="留空表示开放注册模式" />
+              </div>` : ''}
+            <div class="sync-act-foot">
+              <button type="button" class="btn primary" data-sync-create-space="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'create' ? '创建中…' : '初始化并创建同步空间'}</button>
+            </div>
+          ` : S.joinMode === 'join' ? `
+            <div class="sync-step-box">
+              <div class="sync-step-hd">
+                <span class="sync-step-num">1</span>
+                <div class="sync-step-title">
+                  <strong>步骤 1：将本机入组身份码发送给已有电脑批准</strong>
+                  <span>在已有电脑的「多端同步 → 添加新电脑」中粘贴此身份码完成授权</span>
+                </div>
+                <button type="button" class="btn" data-sync-refresh-identity="1"${S.loadingJoinIdentity ? ' disabled' : ''}>${S.loadingJoinIdentity ? '获取中…' : '刷新'}</button>
+              </div>
+              ${S.loadingJoinIdentity && !S.joinIdentity ? `
+                <div class="conn-hint-muted">正在生成本机端到端加密公钥与入组身份码…</div>
+              ` : S.joinIdentityError && !S.joinIdentity ? `
+                <div class="sync-inline-warn">${esc(S.joinIdentityError)}</div>
+              ` : `
+                <div class="sync-inline-input-row">
+                  <input type="text" id="syncSelfReqCode" class="native-input sync-mono-input" readonly value="${esc(S.joinIdentity?.requestCode || '')}" placeholder="正在获取本机入组身份码…" onclick="this.select()" />
+                  <button type="button" class="btn" data-sync-copy-req-code="1"${!S.joinIdentity?.requestCode ? ' disabled' : ''}>复制身份码</button>
+                </div>
+                ${S.joinIdentity?.hostId ? `<div class="conn-hint-muted">本机标识：${esc(S.joinIdentity.hostName || '本机')}（<code>${esc(S.joinIdentity.hostId)}</code>）</div>` : ''}
+              `}
+            </div>
+
+            <div class="sync-step-box">
+              <div class="sync-step-hd">
+                <span class="sync-step-num">2</span>
+                <div class="sync-step-title">
+                  <strong>步骤 2：粘贴已有电脑生成的配对连接串</strong>
+                  <span>待已有电脑批准本机后，粘贴其提供的配对串并预览合并结果</span>
+                </div>
+              </div>
+              <div class="s-field">
+                <label for="syncJoinUri"><span>配对连接串（从已有电脑「添加新电脑」复制）</span></label>
+                <textarea id="syncJoinUri" class="native-ta sync-mono-ta" rows="3" placeholder="starhelm://sync-join?d=...">${esc(S.drafts.joinUri)}</textarea>
+              </div>
+              <div class="sync-act-foot">
+                <button type="button" class="btn primary" data-sync-preview-join="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'preview' ? '试算中…' : '试算合并预览并加入'}</button>
+              </div>
+            </div>
+          ` : `
+            <div class="s-field">
+              <label for="syncRecoverPhrase"><span>24 词恢复口令（空格分隔）</span></label>
+              <textarea id="syncRecoverPhrase" class="native-ta sync-mono-ta" rows="3" placeholder="输入创建空间时备份的 24 个英文恢复词（空格分隔）">${esc(S.drafts.recoverPhrase)}</textarea>
+            </div>
+            <div class="sync-act-foot">
+              <button type="button" class="btn primary" data-sync-recover="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'recover' ? '恢复中…' : '验证口令并灾备恢复'}</button>
+            </div>
+          `}
+        </div>` : `
+        <div class="s-card">
+          <div class="conn-sec-hd">
+            <span class="cr-section-lbl">空间成员（${members.length} 台）</span>
+            <div class="sync-btn-row">
+              <button type="button" class="btn primary" data-sync-gen-pair="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'pair' ? '生成中…' : (S.pairPanelOpen ? '重新生成配对码' : '添加新电脑')}</button>
+            </div>
+          </div>
+
+          ${S.pairPanelOpen ? `
+            <div class="sync-pair-panel">
+              <div class="conn-sec-hd" style="margin-bottom:0">
+                <span class="cr-section-lbl">添加新电脑 · 两步端到端授权</span>
+                <button type="button" class="btn" data-sync-close-pair="1">收起</button>
+              </div>
+
+              <div class="sync-step-box">
+                <div class="sync-step-hd">
+                  <span class="sync-step-num">1</span>
+                  <div class="sync-step-title">
+                    <strong>步骤 1：批准新电脑身份码</strong>
+                    <span>粘贴新电脑「加入已有空间」中显示的入组身份码，批准后将加密授权空间主密钥</span>
+                  </div>
+                </div>
+                <div class="s-field">
+                  <label for="syncApproveReqCode"><span>新电脑入组身份码</span></label>
+                  <div class="sync-inline-input-row">
+                    <input type="text" id="syncApproveReqCode" class="native-input sync-mono-input" value="${esc(S.drafts.approveReqCode)}" placeholder="starhelm://sync-req?d=..." />
+                    <button type="button" class="btn primary" data-sync-approve-member="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'approve' ? '批准中…' : '批准新电脑加入'}</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sync-step-box">
+                <div class="sync-step-hd">
+                  <span class="sync-step-num">2</span>
+                  <div class="sync-step-title">
+                    <strong>步骤 2：向新电脑提供配对码</strong>
+                    <span>将下方一次性配对连接串（或二维码）提供给新电脑完成入组</span>
+                  </div>
+                  ${S.pairing?.expiresAt ? `<span id="syncPairCountdown" class="sync-pair-countdown${pairExpired ? ' is-expired' : ''}">${pairExpired ? '配对码已过期，请重新生成' : `有效期 ${esc(pairRem)}`}</span>` : ''}
+                </div>
+                ${S.busyAction === 'pair' && !S.pairing ? `
+                  <div class="conn-hint-muted">正在生成一次性配对码与二维码…</div>
+                ` : S.pairing ? `
+                  <div class="sync-pair-qr-row">
+                    ${S.pairing.qrDataUrl ? `<img src="${esc(S.pairing.qrDataUrl)}" alt="Sync QR" class="sync-pair-qr-img" />` : ''}
+                    <div class="sync-pair-meta">
+                      <div class="s-field">
+                        <label><span>配对连接串</span></label>
+                        <input type="text" class="native-input sync-mono-input" readonly value="${esc(S.pairing.pairUri || '')}" onclick="this.select()" />
+                      </div>
+                      <div class="sync-btn-row">
+                        <button type="button" class="btn primary" data-sync-copy-uri="1">复制配对串</button>
+                        <button type="button" class="btn" data-sync-regen-pair="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'pair' ? '生成中…' : '重新生成'}</button>
+                      </div>
+                    </div>
+                  </div>
+                ` : `
+                  <div class="sync-btn-row">
+                    <button type="button" class="btn primary" data-sync-regen-pair="1"${S.busy ? ' disabled' : ''}>生成配对码</button>
+                  </div>
+                `}
+              </div>
+            </div>` : ''}
+
+          <div class="sync-list">
+            ${members.map(m => {
+              const peer = peerByID.get(m.hostId);
+              const isSelf = m.hostId === st.hostId;
+              const online = isSelf || Boolean(peer?.online);
+              const isRevoking = S.busy && S.busyAction === 'revoke' && S.revokingHostId === m.hostId;
+              return `
+                <div class="sync-member-row">
+                  <div class="sync-member-l">
+                    <i class="s-dot ${online ? 'ok' : 'muted'}"></i>
+                    <div class="sync-member-info">
+                      <div class="sync-member-name">
+                        <strong title="${esc(m.hostName || peer?.hostName || m.hostId)}">${esc(m.hostName || peer?.hostName || m.hostId)}</strong>
+                        ${isSelf ? '<span class="cr-mono-chip">本机</span>' : ''}
+                        <span class="cr-mono-chip">${m.role === 'mobile_client' ? '移动端' : '桌面端'}</span>
+                        ${peer?.activeRuns > 0 ? `<span class="cr-mono-chip">运行 ${peer.activeRuns}</span>` : ''}
+                      </div>
+                      <div class="sync-member-sub" title="${esc(m.hostId)}">${esc(m.hostId)}${peer?.lastHeartbeat ? ` · 活跃于 ${esc(relTime(peer.lastHeartbeat))}` : ''}</div>
+                    </div>
+                  </div>
+                  ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
+                </div>`;
+            }).join('')}
+          </div>
+        </div>`}
+
+      ${S.recoveryPhrase ? `
+        <div class="s-card s-card-accent">
+          <div class="conn-sec-hd">
+            <strong>24 词灾备恢复口令（请离线妥善抄录，关闭后不再展示）</strong>
+            <div class="sync-btn-row">
+              <button type="button" class="btn" data-sync-copy-phrase="1">复制口令</button>
+              <button type="button" class="btn primary" data-sync-dismiss-phrase="1">我已妥善抄录，关闭提示</button>
+            </div>
+          </div>
+          <code class="sync-phrase-box">${esc(S.recoveryPhrase)}</code>
+        </div>` : ''}
+
+      ${S.dryRun ? `
+        <div class="s-card s-card-warn">
+          <div class="conn-sec-hd" style="margin-bottom:0">
+            <strong>首次合并试算预览（已自动生成本地安全备份）</strong>
+            ${S.dryRun.spaceId ? `<span class="cr-mono-chip">Space: ${esc(S.dryRun.spaceId)}</span>` : ''}
+          </div>
+          <div class="sync-dryrun-grid">
+            <div class="sync-dryrun-tile"><span>本机存量任务</span><strong>${Number(S.dryRun.localTaskCount || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>空间远端任务</span><strong>${Number(S.dryRun.remoteTaskCount || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>外部任务匹配去重</span><strong>${Number(S.dryRun.matchedExternalTasks || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>保留本机独有</span><strong>${Number(S.dryRun.localOnlyTasksKept || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>新增空间任务</span><strong>${Number(S.dryRun.remoteOnlyTasksAdded || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>状态差异（按最新时间）</span><strong>${Number(S.dryRun.statusConflicts || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>钉钉重复任务合并</span><strong>${Number(S.dryRun.dingTalkDupsMerged || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>回写幂等键合并</span><strong>${Number(S.dryRun.writebackKeysMerged || 0)}</strong></div>
+            <div class="sync-dryrun-tile"><span>延迟按需拉取附件</span><strong>${Number(S.dryRun.attachmentsDeferred || 0)}</strong></div>
+          </div>
+          <div class="conn-confirm-acts">
+            <button type="button" class="btn primary" data-sync-confirm-join="merge"${S.busy ? ' disabled' : ''}>${S.busyAction === 'join' ? '加入合并中…' : '智能合并两边数据（推荐）'}</button>
+            <button type="button" class="btn danger" data-sync-confirm-join="reset"${S.busy ? ' disabled' : ''}>${S.busyAction === 'join' ? '覆盖中…' : '以空间为准覆盖本机'}</button>
+            <button type="button" class="btn" data-sync-cancel-join="1"${S.busy ? ' disabled' : ''}>取消</button>
+          </div>
+        </div>` : ''}
+
+      ${S.migrateOpen ? `
+        <div class="s-card s-card-accent">
+          <div class="conn-sec-hd">
+            <span class="cr-section-lbl">平滑迁移至新信箱</span>
+            <button type="button" class="btn" data-sync-toggle-migrate="1"${S.busy ? ' disabled' : ''}>关闭</button>
+          </div>
+          <div class="s-grid-2">
+            <div class="s-field">
+              <label for="syncMigKind"><span>目标信箱类型</span></label>
+              <select id="syncMigKind" class="native-sel">
+                <option value="relay"${migKind === 'relay' ? ' selected' : ''}>StarHelm Relay 盲信箱</option>
+                <option value="webdav"${migKind === 'webdav' ? ' selected' : ''}>WebDAV（坚果云 / NAS / Alist）</option>
+              </select>
+            </div>
+            <div class="s-field">
+              <label for="syncMigUrl"><span>${migKind === 'webdav' ? '目标 WebDAV 地址' : '目标 Relay 地址'}</span></label>
+              <input type="text" id="syncMigUrl" class="native-input" value="${esc(S.drafts.migUrl)}" placeholder="${migKind === 'webdav' ? '例如：https://dav.jianguoyun.com/dav/StarHelm' : '例如：https://relay.example.com/starhelm-relay'}" />
+            </div>
+          </div>
+          ${migKind === 'relay' ? `
+            <div class="s-field">
+              <label for="syncMigInviteToken"><span>目标空间邀请码（若服务端开启 invite_only 时必填）</span></label>
+              <input type="text" id="syncMigInviteToken" class="native-input" value="${esc(S.drafts.migInviteToken)}" placeholder="留空表示开放注册模式" />
+            </div>
+          ` : `
+            <div class="s-grid-2">
+              <div class="s-field">
+                <label for="syncMigUser"><span>目标 WebDAV 账号</span></label>
+                <input type="text" id="syncMigUser" class="native-input" value="${esc(S.drafts.migWebdavUser)}" placeholder="输入 WebDAV 用户名" />
+              </div>
+              <div class="s-field">
+                <label for="syncMigPass"><span>目标 WebDAV 密码 / 应用密码</span></label>
+                <input type="password" id="syncMigPass" class="native-input" value="${esc(S.drafts.migPass)}" placeholder="输入密码或应用专用密码" />
+              </div>
+            </div>
+          `}
+          <div class="sync-act-foot">
+            <button type="button" class="btn primary" data-sync-do-migrate="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'migrate' ? '迁移中…' : '确认并执行迁移'}</button>
+          </div>
+        </div>` : ''}
+
+      <div class="s-card">
+        <div class="conn-sec-hd">
+          <span class="cr-section-lbl">本地仓库映射与交接策略</span>
+          <button type="button" class="btn" data-sync-scan-repos="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'scan' ? '扫描中…' : '自动扫描本地仓库'}</button>
+        </div>
+        ${mappings.length === 0 ? `<div class="conn-hint-muted">暂无仓库映射，点击「自动扫描本地仓库」按 Git Remote 自动匹配。</div>` : `
+          <div class="sync-list">
+            ${mappings.map(mp => `
+              <div class="sync-repo-row">
+                <div class="sync-repo-info">
+                  <strong title="${esc(mp.repoName)}">${esc(mp.repoName)}</strong>
+                  <div class="sync-repo-path" title="${esc(mp.localPath)}">${esc(mp.localPath)}</div>
+                </div>
+                <select class="native-sel sync-repo-sel" data-sync-wip-mode="${esc(mp.repoCanonicalId)}" data-prev-val="${esc(mp.wipBranchMode || 'off')}">
+                  <option value="off"${mp.wipBranchMode === 'off' ? ' selected' : ''}>仅加密增量包</option>
+                  <option value="manual_on_handoff"${mp.wipBranchMode === 'manual_on_handoff' ? ' selected' : ''}>接管时推 WIP 分支</option>
+                  <option value="auto_on_pause"${mp.wipBranchMode === 'auto_on_pause' ? ' selected' : ''}>暂停自动推 WIP 分支</option>
+                </select>
+              </div>`).join('')}
+          </div>`}
+      </div>
+
+      <div class="s-card">
+        <div class="conn-sec-hd"><span class="cr-section-lbl">协同策略与安全边界</span></div>
+        <div class="sync-opt-list">
+          <label class="sync-opt-row">
+            <span>优先作为钉钉 / 外部来源主拉取机</span>
+            <input type="checkbox" data-sync-bool="preferIntakeHost"${sc.preferIntakeHost ? ' checked' : ''} />
+          </label>
+          <label class="sync-opt-row">
+            <span>每轮结束自动上传加密工作区增量包</span>
+            <input type="checkbox" data-sync-bool="autoDeltaOnPause"${sc.autoDeltaOnPause ? ' checked' : ''} />
+          </label>
+          <label class="sync-opt-row">
+            <span>同局域网 / Tailscale 直连热同步</span>
+            <input type="checkbox" data-sync-bool="enableLanHotSync"${sc.enableLanHotSync ? ' checked' : ''} />
+          </label>
+          <label class="sync-opt-row">
+            <span>随端到端加密同步第三方平台凭据（默认关闭）</span>
+            <input type="checkbox" data-sync-creds-toggle="1"${sc.syncCredentials ? ' checked' : ''} />
+          </label>
+        </div>
+      </div>
+    `;
+  }
+
+  function captureSettingsTab(draftCfg) {
+    if (!document.getElementById('setSyncEnabled')) return;
+    const sc = ensureDraftSync(draftCfg);
+    const en = document.getElementById('setSyncEnabled');
+    if (en) sc.enabled = Boolean(en.checked);
+    const kind = document.getElementById('setSyncMailboxKind');
+    if (kind) {
+      sc.mailboxKind = kind.value || 'relay';
+      S.draftMailboxKind = sc.mailboxKind;
+    }
+    const rUrl = document.getElementById('setSyncRelayUrl');
+    if (rUrl) sc.relayUrl = rUrl.value.trim().replace(/\/+$/, '');
+    const wUrl = document.getElementById('setSyncWebdavUrl');
+    if (wUrl) sc.webdavUrl = wUrl.value.trim().replace(/\/+$/, '');
+    const wUser = document.getElementById('setSyncWebdavUser');
+    if (wUser) sc.webdavUsername = wUser.value.trim();
+    const wPass = document.getElementById('setSyncWebdavPass');
+    if (wPass && wPass.value) sc.webdavPassword = wPass.value;
+
+    const prefIntake = document.querySelector('[data-sync-bool="preferIntakeHost"]');
+    if (prefIntake) sc.preferIntakeHost = Boolean(prefIntake.checked);
+    const autoDelta = document.querySelector('[data-sync-bool="autoDeltaOnPause"]');
+    if (autoDelta) sc.autoDeltaOnPause = Boolean(autoDelta.checked);
+    const lanHot = document.querySelector('[data-sync-bool="enableLanHotSync"]');
+    if (lanHot) sc.enableLanHotSync = Boolean(lanHot.checked);
+    const creds = document.querySelector('[data-sync-creds-toggle]');
+    if (creds) sc.syncCredentials = Boolean(creds.checked);
+  }
+
+  function renderOwnerBadge(task, snap) {
+    const selfHost = snap?.syncStatus?.hostId || snap?.connectStatus?.hostId || '';
+    if (!task?.ownerHostId || task.ownerHostId === selfHost) return '';
+    const hostLabel = task.ownerHostName || task.ownerHostId;
+    const isRunning = task.st === 'running' || task.st === 'needs_me';
+    return `<span class="cr-mono-chip sync-owner-badge" title="由其他主机 ${esc(hostLabel)} 执行">${esc(hostLabel)}${isRunning ? ' · 运行中' : ''}</span>`;
+  }
+
+  function renderHandoffButton(task, snap) {
+    const selfHost = snap?.syncStatus?.hostId || snap?.connectStatus?.hostId || '';
+    if (!task?.ownerHostId || task.ownerHostId === selfHost) return '';
+    return `<button type="button" class="btn" data-sync-handoff-task="${esc(task.id)}">接管到本机</button>`;
+  }
+
+  function captureDraftInput(target) {
+    if (!(target instanceof HTMLElement)) return;
+    switch (target.id) {
+      case 'setSyncEnabled': S.drafts.enabled = Boolean(target.checked); break;
+      case 'syncInviteToken': S.drafts.inviteToken = target.value; break;
+      case 'syncJoinUri': S.drafts.joinUri = target.value; break;
+      case 'syncApproveReqCode': S.drafts.approveReqCode = target.value; break;
+      case 'syncRecoverPhrase': S.drafts.recoverPhrase = target.value; break;
+      case 'syncMigKind': S.drafts.migKind = target.value || 'relay'; break;
+      case 'syncMigUrl': S.drafts.migUrl = target.value; break;
+      case 'syncMigInviteToken': S.drafts.migInviteToken = target.value; break;
+      case 'syncMigUser': S.drafts.migWebdavUser = target.value; break;
+      case 'syncMigPass': S.drafts.migPass = target.value; break;
+      case 'setSyncRelayUrl': S.drafts.relayUrl = target.value; break;
+      case 'setSyncWebdavUrl': S.drafts.webdavUrl = target.value; break;
+      case 'setSyncWebdavUser': S.drafts.webdavUsername = target.value; break;
+      case 'setSyncWebdavPass': S.drafts.webdavPassword = target.value; break;
+      default: break;
+    }
+  }
+
+  async function generatePairingCode(core) {
+    S.pairPanelOpen = true;
+    S.busy = true;
+    S.busyAction = 'pair';
+    rerender();
+    try {
+      const res = await core.callBackend('startSyncPairing', {});
+      S.pairing = res?.pairing || null;
+      if (res?.status) S.status = res.status;
+      startPairCountdown();
+    } catch (err) {
+      core.toast?.('生成配对码失败：' + (err?.message || err), 'warn');
+    } finally {
+      S.busy = false;
+      S.busyAction = '';
+      rerender();
+    }
+  }
+
+  function bindGlobalHandlers() {
+    document.addEventListener('input', e => {
+      captureDraftInput(e.target);
+    });
+
+    document.addEventListener('click', async e => {
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      const core = C();
+      if (!core?.callBackend) return;
+
+      if (target.closest('[data-sync-toggle-enabled]')) {
+        const box = document.getElementById('setSyncEnabled');
+        const btn = target.closest('[data-sync-toggle-enabled]');
+        if (box && btn) {
+          box.checked = !box.checked;
+          S.drafts.enabled = box.checked;
+          btn.classList.toggle('on', box.checked);
+          btn.setAttribute('aria-checked', box.checked ? 'true' : 'false');
+          box.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return;
+      }
+
+      const copyChip = target.closest('[data-sync-copy-text]');
+      if (copyChip) {
+        const txt = copyChip.getAttribute('data-sync-copy-text') || '';
+        const lbl = copyChip.getAttribute('data-sync-copy-label') || '内容';
+        await copyText(txt, `已复制${lbl}`);
+        return;
+      }
+
+      const modeBtn = target.closest('[data-sync-mode]');
+      if (modeBtn) {
+        S.joinMode = modeBtn.getAttribute('data-sync-mode') || 'create';
+        rerender();
+        if (S.joinMode === 'join') {
+          fetchJoinIdentity(false);
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-refresh-identity]')) {
+        await fetchJoinIdentity(true);
+        return;
+      }
+
+      if (target.closest('[data-sync-copy-req-code]') && S.joinIdentity?.requestCode) {
+        await copyText(S.joinIdentity.requestCode, '已复制本机入组身份码');
+        return;
+      }
+
+      if (target.closest('[data-sync-create-space]')) {
+        const inviteToken = (document.getElementById('syncInviteToken')?.value ?? S.drafts.inviteToken ?? '').trim();
+        const mailboxKind = document.getElementById('setSyncMailboxKind')?.value || S.draftMailboxKind || 'relay';
+        const relayUrl = (document.getElementById('setSyncRelayUrl')?.value ?? S.drafts.relayUrl ?? '').trim().replace(/\/+$/, '');
+        const webdavUrl = (document.getElementById('setSyncWebdavUrl')?.value ?? S.drafts.webdavUrl ?? '').trim().replace(/\/+$/, '');
+        const webdavUsername = (document.getElementById('setSyncWebdavUser')?.value ?? S.drafts.webdavUsername ?? '').trim();
+        const webdavPassword = document.getElementById('setSyncWebdavPass')?.value ?? S.drafts.webdavPassword ?? '';
+        S.drafts.inviteToken = inviteToken;
+        S.busy = true;
+        S.busyAction = 'create';
+        rerender();
+        let synced = false;
+        try {
+          const res = await core.callBackend('createSyncSpace', {
+            mailboxKind, relayUrl, webdavUrl, webdavUsername, webdavPassword, inviteToken,
+          });
+          if (res?.status) S.status = res.status;
+          if (res?.recoveryPhrase) S.recoveryPhrase = res.recoveryPhrase;
+          S.drafts.inviteToken = '';
+          await syncAfterMutation(core, { clearConfigDrafts: true });
+          synced = true;
+          core.toast?.('同步空间已创建，请抄录 24 词恢复口令', 'ok');
+        } catch (err) {
+          core.toast?.('创建同步空间失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender(synced && isSettingsSyncTabOpen());
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-preview-join]')) {
+        const pairUri = (document.getElementById('syncJoinUri')?.value ?? S.drafts.joinUri ?? '').trim();
+        S.drafts.joinUri = pairUri;
+        if (!pairUri) {
+          core.toast?.('请先输入配对连接串', 'warn');
+          return;
+        }
+        S.busy = true;
+        S.busyAction = 'preview';
+        rerender();
+        try {
+          const res = await core.callBackend('previewSyncJoin', { pairUri });
+          S.dryRun = res?.preview || null;
+          S.pendingJoinInput = { pairUri };
+        } catch (err) {
+          core.toast?.('试算预览失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender();
+        }
+        return;
+      }
+
+      const confirmJoin = target.closest('[data-sync-confirm-join]');
+      if (confirmJoin && S.pendingJoinInput) {
+        const strategy = confirmJoin.getAttribute('data-sync-confirm-join') || 'merge';
+        if (strategy === 'reset') {
+          const ok = window.confirm('「以空间为准覆盖本机」将用远端同步空间数据覆盖本机存量任务记录（已自动生成本地备份）。确定继续覆盖？');
+          if (!ok) return;
+        }
+        S.busy = true;
+        S.busyAction = 'join';
+        rerender();
+        let synced = false;
+        try {
+          const res = await core.callBackend('joinSyncSpace', { ...S.pendingJoinInput, strategy });
+          if (res?.status) S.status = res.status;
+          S.dryRun = null;
+          S.pendingJoinInput = null;
+          S.drafts.joinUri = '';
+          await syncAfterMutation(core, { clearConfigDrafts: true });
+          synced = true;
+          core.toast?.('已加入同步空间并完成合并', 'ok');
+        } catch (err) {
+          core.toast?.('加入同步空间失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender(synced && isSettingsSyncTabOpen());
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-cancel-join]')) {
+        S.dryRun = null;
+        S.pendingJoinInput = null;
+        rerender();
+        return;
+      }
+
+      if (target.closest('[data-sync-recover]')) {
+        const phrase = (document.getElementById('syncRecoverPhrase')?.value ?? S.drafts.recoverPhrase ?? '').trim();
+        const mailboxKind = document.getElementById('setSyncMailboxKind')?.value || S.draftMailboxKind || 'relay';
+        const relayUrl = (document.getElementById('setSyncRelayUrl')?.value ?? S.drafts.relayUrl ?? '').trim().replace(/\/+$/, '');
+        const webdavUrl = (document.getElementById('setSyncWebdavUrl')?.value ?? S.drafts.webdavUrl ?? '').trim().replace(/\/+$/, '');
+        const webdavUsername = (document.getElementById('setSyncWebdavUser')?.value ?? S.drafts.webdavUsername ?? '').trim();
+        const webdavPassword = document.getElementById('setSyncWebdavPass')?.value ?? S.drafts.webdavPassword ?? '';
+        S.drafts.recoverPhrase = phrase;
+        if (!phrase) {
+          core.toast?.('请输入 24 词恢复口令', 'warn');
+          return;
+        }
+        S.busy = true;
+        S.busyAction = 'recover';
+        rerender();
+        let synced = false;
+        try {
+          const res = await core.callBackend('recoverSyncSpace', {
+            phrase, mailboxKind, relayUrl, webdavUrl, webdavUsername, webdavPassword,
+          });
+          if (res?.status) S.status = res.status;
+          S.drafts.recoverPhrase = '';
+          await syncAfterMutation(core, { clearConfigDrafts: true });
+          synced = true;
+          core.toast?.('24 词口令灾备恢复成功', 'ok');
+        } catch (err) {
+          core.toast?.('灾备恢复失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender(synced && isSettingsSyncTabOpen());
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-gen-pair]') || target.closest('[data-sync-regen-pair]')) {
+        await generatePairingCode(core);
+        return;
+      }
+
+      if (target.closest('[data-sync-close-pair]')) {
+        S.pairPanelOpen = false;
+        clearPairCountdown();
+        rerender();
+        return;
+      }
+
+      if (target.closest('[data-sync-approve-member]')) {
+        const requestCode = (document.getElementById('syncApproveReqCode')?.value ?? S.drafts.approveReqCode ?? '').trim();
+        S.drafts.approveReqCode = requestCode;
+        if (!requestCode) {
+          core.toast?.('请先粘贴新电脑的入组身份码', 'warn');
+          return;
+        }
+        S.busy = true;
+        S.busyAction = 'approve';
+        rerender();
+        let synced = false;
+        try {
+          const res = await core.callBackend('approveSyncMember', { requestCode });
+          if (res?.status) S.status = res.status;
+          S.drafts.approveReqCode = '';
+          await syncAfterMutation(core, { clearConfigDrafts: false });
+          synced = true;
+          core.toast?.('已批准新电脑加入，请将下方配对码提供给新电脑', 'ok');
+        } catch (err) {
+          core.toast?.('批准新电脑失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender(synced && isSettingsSyncTabOpen());
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-copy-uri]') && S.pairing?.pairUri) {
+        await copyText(S.pairing.pairUri, '已复制配对串');
+        return;
+      }
+
+      if (target.closest('[data-sync-copy-phrase]') && S.recoveryPhrase) {
+        await copyText(S.recoveryPhrase, '已复制 24 词恢复口令');
+        return;
+      }
+
+      if (target.closest('[data-sync-dismiss-phrase]')) {
+        S.recoveryPhrase = '';
+        rerender();
+        return;
+      }
+
+      if (target.closest('[data-sync-now]')) {
+        S.busy = true;
+        S.busyAction = 'sync';
+        rerender();
+        try {
+          const res = await core.callBackend('triggerSyncNow', {});
+          if (res?.status) S.status = res.status;
+          await core.refreshSnapshot?.();
+          core.toast?.('同步完成', 'ok');
+        } catch (err) {
+          core.toast?.('同步失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender();
+        }
+        return;
+      }
+
+      const revokeBtn = target.closest('[data-sync-revoke]');
+      if (revokeBtn) {
+        const hostId = revokeBtn.getAttribute('data-sync-revoke') || '';
+        if (!hostId || !window.confirm(`确认吊销设备 ${hostId} 并轮换空间加密密钥？`)) return;
+        S.busy = true;
+        S.busyAction = 'revoke';
+        S.revokingHostId = hostId;
+        rerender();
+        let synced = false;
+        try {
+          const res = await core.callBackend('revokeSyncMember', { hostId });
+          if (res?.status) S.status = res.status;
+          await syncAfterMutation(core, { clearConfigDrafts: false });
+          synced = true;
+          core.toast?.('已吊销设备并完成密钥轮换', 'ok');
+        } catch (err) {
+          core.toast?.('吊销失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          S.revokingHostId = '';
+          rerender(synced && isSettingsSyncTabOpen());
+        }
+        return;
+      }
+
+      const cloneBtn = target.closest('[data-sync-clone-resolve]');
+      if (cloneBtn) {
+        const mode = cloneBtn.getAttribute('data-sync-clone-resolve');
+        S.busy = true;
+        S.busyAction = 'clone';
+        rerender();
+        let synced = false;
+        try {
+          const res = await core.callBackend('resolveMachineClone', { mode });
+          if (res?.status) S.status = res.status;
+          await syncAfterMutation(core, { clearConfigDrafts: false });
+          synced = true;
+          core.toast?.(mode === 'reinstall' ? '已沿用原主机 ID 恢复同步' : '已生成独立主机 ID', 'ok');
+        } catch (err) {
+          core.toast?.('处理失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender(synced && isSettingsSyncTabOpen());
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-scan-repos]')) {
+        S.busy = true;
+        S.busyAction = 'scan';
+        rerender();
+        try {
+          const res = await core.callBackend('scanSyncRepoMappings', {});
+          if (res?.status) S.status = res.status;
+          core.toast?.(`已扫描并更新 ${res?.count ?? 0} 个仓库映射`, 'ok');
+        } catch (err) {
+          core.toast?.('扫描仓库失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender();
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-toggle-migrate]')) {
+        S.migrateOpen = !S.migrateOpen;
+        rerender();
+        return;
+      }
+
+      if (target.closest('[data-sync-do-migrate]')) {
+        const kind = document.getElementById('syncMigKind')?.value || S.drafts.migKind || 'relay';
+        const url = (document.getElementById('syncMigUrl')?.value ?? S.drafts.migUrl ?? '').trim().replace(/\/+$/, '');
+        const inviteToken = kind === 'relay'
+          ? (document.getElementById('syncMigInviteToken')?.value ?? S.drafts.migInviteToken ?? '').trim()
+          : '';
+        const webdavUsername = kind === 'webdav'
+          ? (document.getElementById('syncMigUser')?.value ?? S.drafts.migWebdavUser ?? '').trim()
+          : '';
+        const pass = kind === 'webdav'
+          ? (document.getElementById('syncMigPass')?.value ?? S.drafts.migPass ?? '')
+          : '';
+        S.drafts.migKind = kind;
+        S.drafts.migUrl = url;
+        if (kind === 'relay') {
+          S.drafts.migInviteToken = inviteToken;
+        } else {
+          S.drafts.migWebdavUser = webdavUsername;
+          S.drafts.migPass = pass;
+        }
+        if (!url) {
+          core.toast?.('请填写目标信箱地址', 'warn');
+          return;
+        }
+        const kindLabel = kind === 'webdav' ? 'WebDAV' : 'StarHelm Relay';
+        if (!window.confirm(`确认将整个同步空间平滑迁移至新的 ${kindLabel} 信箱（${url}）？迁移完成后其他已配对电脑将收到迁移提示。`)) {
+          return;
+        }
+        S.busy = true;
+        S.busyAction = 'migrate';
+        rerender();
+        let synced = false;
+        try {
+          const res = await core.callBackend('migrateSyncMailbox', {
+            mailboxKind: kind,
+            relayUrl: kind === 'relay' ? url : '',
+            webdavUrl: kind === 'webdav' ? url : '',
+            inviteToken,
+            webdavUsername,
+            webdavPassword: pass,
+          });
+          if (res?.status) S.status = res.status;
+          S.migrateOpen = false;
+          S.drafts.migUrl = '';
+          S.drafts.migInviteToken = '';
+          S.drafts.migWebdavUser = '';
+          S.drafts.migPass = '';
+          await syncAfterMutation(core, { clearConfigDrafts: true });
+          synced = true;
+          core.toast?.('信箱迁移完成', 'ok');
+        } catch (err) {
+          core.toast?.('信箱迁移失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender(synced && isSettingsSyncTabOpen());
+        }
+        return;
+      }
+
+      const handoffBtn = target.closest('[data-sync-handoff-task]');
+      if (handoffBtn) {
+        const taskId = handoffBtn.getAttribute('data-sync-handoff-task') || '';
+        if (!taskId || handoffBtn.disabled) return;
+        const origHtml = handoffBtn.innerHTML;
+        handoffBtn.disabled = true;
+        handoffBtn.textContent = '接管中…';
+        try {
+          const res = await core.callBackend('handoffTaskToLocal', { taskId });
+          if (res?.status) S.status = res.status;
+          await core.refreshSnapshot?.();
+          const wtMsg = res?.worktreePath
+            ? `已接管到本机独立 Worktree：${res.worktreePath}`
+            : '已接管任务到本机';
+          core.toast?.(wtMsg, 'ok');
+        } catch (err) {
+          core.toast?.('接管失败：' + (err?.message || err), 'warn');
+        } finally {
+          if (handoffBtn.isConnected) {
+            handoffBtn.disabled = false;
+            handoffBtn.innerHTML = origHtml;
+          }
+        }
+      }
+    });
+
+    document.addEventListener('change', async e => {
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      captureDraftInput(target);
+      const core = C();
+      if (target.matches('[data-sync-creds-toggle]')) {
+        const input = target;
+        const nextVal = Boolean(input.checked);
+        if (nextVal) {
+          const ok = window.confirm('开启后，云效/滴答/AI 等第三方 API 密钥将经空间主密钥端到端加密后随同步组流转。确认开启？');
+          if (!ok) {
+            input.checked = false;
+            return;
+          }
+        }
+        try {
+          const res = await core?.callBackend?.('setSyncOption', { key: 'syncCredentials', value: nextVal });
+          if (res?.status) S.status = res.status;
+          await syncAfterMutation(core, { clearConfigDrafts: false });
+          if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+        } catch (err) {
+          input.checked = !nextVal;
+          core?.toast?.('更新凭据同步选项失败：' + (err?.message || err), 'warn');
+        }
+        return;
+      }
+      if (target.matches('[data-sync-bool]')) {
+        const k = target.getAttribute('data-sync-bool');
+        const nextVal = Boolean(target.checked);
+        try {
+          const res = await core?.callBackend?.('setSyncOption', { key: k, value: nextVal });
+          if (res?.status) S.status = res.status;
+          await syncAfterMutation(core, { clearConfigDrafts: false });
+          if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+        } catch (err) {
+          target.checked = !nextVal;
+          core?.toast?.('更新同步策略失败：' + (err?.message || err), 'warn');
+        }
+        return;
+      }
+      if (target.matches('[data-sync-wip-mode]')) {
+        const repoId = target.getAttribute('data-sync-wip-mode');
+        const prevVal = target.getAttribute('data-prev-val') || '';
+        const nextVal = target.value;
+        try {
+          const res = await core?.callBackend?.('saveSyncRepoMapping', { repoCanonicalId: repoId, wipBranchMode: nextVal });
+          if (res?.status) S.status = res.status;
+          target.setAttribute('data-prev-val', nextVal);
+          core?.toast?.('已更新仓库交接策略', 'ok');
+        } catch (err) {
+          if (prevVal) target.value = prevVal;
+          core?.toast?.('保存失败：' + (err?.message || err), 'warn');
+        }
+        return;
+      }
+      if (target.id === 'setSyncMailboxKind') {
+        S.draftMailboxKind = target.value || 'relay';
+        rerender();
+        return;
+      }
+      if (target.id === 'syncMigKind') {
+        S.drafts.migKind = target.value || 'relay';
+        rerender();
+      }
+    });
+  }
+
+  let initialized = false;
+  function init() {
+    if (initialized) return;
+    initialized = true;
+    bindGlobalHandlers();
+  }
+
+  function onBackendEvent(payload) {
+    if (payload && typeof payload === 'object' && typeof payload.state === 'string') {
+      S.status = payload;
+      if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
+        rerender();
+      } else if (isSettingsModalOpen()) {
+        updateStatusChromeInPlace(payload);
+      }
+    }
+  }
+
+  window.StarHelmSync = {
+    init,
+    getStatus: () => S.status,
+    renderNavBadge,
+    refreshStatus,
+    onSettingsModalOpen,
+    onStatusRefreshed,
+    renderSettingsTab,
+    captureSettingsTab,
+    renderOwnerBadge,
+    renderHandoffButton,
+    onBackendEvent,
+  };
+
+  if (window.StarHelmCore) {
+    window.StarHelmSync.init();
+  }
+})();

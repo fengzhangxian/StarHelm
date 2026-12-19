@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -12,12 +12,14 @@ import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton, GlassSwitch } from './LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
+import { recommendDispatchHost } from '../transport/spaceRouter';
 import type { MobileBootstrapData, MobileTaskSummary } from '../types';
 
 export interface DispatchPayload {
   taskIds: string[];
   stationId: string;
   strategy: 'single' | 'split';
+  targetHostId?: string;
   subAgent?: string;
   model?: string;
   effort?: string;
@@ -56,10 +58,15 @@ export function DispatchSheet({
 }: DispatchSheetProps) {
   const stations = bootstrap?.stations || [];
   const repos = bootstrap?.repos || [];
+  const spacePeers = useMemo(
+    () => bootstrap?.syncSpace?.peers || [],
+    [bootstrap?.syncSpace?.peers],
+  );
   const primaryTask = tasks[0] || null;
   const isBatch = tasks.length > 1;
   const taskKey = tasks.map(t => t.id).join(',');
 
+  const [targetHostId, setTargetHostId] = useState('');
   const [stationId, setStationId] = useState('');
   const [strategy, setStrategy] = useState<'single' | 'split'>('single');
   const [subAgent, setSubAgent] = useState('');
@@ -72,6 +79,23 @@ export function DispatchSheet({
 
   useEffect(() => {
     if (!visible || tasks.length === 0) return;
+    if (spacePeers.length > 0) {
+      const recommended = recommendDispatchHost(spacePeers);
+      const taskTargetOnline = primaryTask?.targetHostId
+        ? spacePeers.find(p => p.hostId === primaryTask.targetHostId && p.online)
+        : undefined;
+      const activeOnline = bootstrap?.hostId
+        ? spacePeers.find(p => p.hostId === bootstrap.hostId && p.online)
+        : undefined;
+      setTargetHostId(
+        taskTargetOnline?.hostId ||
+          recommended?.hostId ||
+          activeOnline?.hostId ||
+          '',
+      );
+    } else {
+      setTargetHostId('');
+    }
     const defSt = initialStationId || primaryTask?.stationId || stations[0]?.id || '';
     const stObj = stations.find(s => s.id === defSt) || stations[0];
     setStationId(stObj?.id || '');
@@ -84,8 +108,12 @@ export function DispatchSheet({
     setUseWorktree(true);
     setExtraNotes('');
     setShowAdvanced(false);
-  }, [visible, taskKey, initialStationId]);
+  }, [visible, taskKey, initialStationId, bootstrap?.hostId, spacePeers]);
 
+  const hasOnlineSpacePeer = spacePeers.some(p => p.online);
+  const isCrossHost = Boolean(
+    targetHostId && bootstrap?.hostId && targetHostId !== bootstrap.hostId,
+  );
   const curStation = stations.find(s => s.id === stationId);
   const subAgents = curStation?.subAgents || [];
   const curSub = subAgents.find(a => a.id === subAgent) || subAgents.find(a => a.default);
@@ -95,15 +123,17 @@ export function DispatchSheet({
 
   const handleDispatch = () => {
     if (tasks.length === 0 || !stationId || submitting) return;
+    if (spacePeers.length > 0 && !targetHostId) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     onSubmit({
       taskIds: tasks.map(t => t.id),
       stationId,
       strategy: isBatch ? strategy : 'single',
+      targetHostId: targetHostId || undefined,
       subAgent: subAgent || undefined,
       model: model || undefined,
       effort: effort || undefined,
-      repoPath: repoPath || undefined,
+      repoPath: isCrossHost ? '' : repoPath || undefined,
       useWorktree,
       extraNotes: extraNotes.trim() || undefined,
     });
@@ -189,6 +219,80 @@ export function DispatchSheet({
                 </Text>
               </Pressable>
             </View>
+          </>
+        )}
+
+        {spacePeers.length > 0 && (
+          <>
+            <Text style={[styles.lbl, { color: theme.text3 }]}>执行电脑</Text>
+            <View style={styles.chipWrap}>
+              {spacePeers.map(peer => {
+                const active = peer.online && peer.hostId === targetHostId;
+                const statusText = peer.online
+                  ? peer.activeRuns > 0
+                    ? `${peer.activeRuns}`
+                    : '空闲'
+                  : '离线';
+                return (
+                  <Pressable
+                    key={peer.hostId}
+                    disabled={!peer.online}
+                    style={[
+                      styles.chip,
+                      styles.hostChip,
+                      {
+                        backgroundColor: active ? theme.accentSoft : theme.sub,
+                        borderColor: active ? theme.accent : theme.border,
+                        opacity: peer.online ? 1 : 0.45,
+                      },
+                    ]}
+                    onPress={() => {
+                      if (!peer.online) return;
+                      Haptics.selectionAsync().catch(() => {});
+                      setTargetHostId(peer.hostId);
+                    }}
+                  >
+                    <View
+                      style={[
+                        styles.hostDot,
+                        { backgroundColor: peer.online ? theme.ok : theme.text3 },
+                      ]}
+                    />
+                    <Text
+                      style={[
+                        styles.hostPeerName,
+                        { color: active ? theme.accent : peer.online ? theme.text1 : theme.text3 },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {peer.hostName}
+                    </Text>
+                    <Text
+                      style={{
+                        color: active ? theme.accent : theme.text3,
+                        fontSize: 11,
+                        fontWeight: peer.online ? '400' : '600',
+                      }}
+                    >
+                      {statusText}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {isCrossHost && (
+              <View style={[styles.crossHostHint, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <Ionicons name="git-network-outline" size={13} color={theme.accent} />
+                <Text style={{ color: theme.text2, fontSize: 11.5, flex: 1 }}>
+                  将使用目标主机本地仓库映射
+                </Text>
+              </View>
+            )}
+            {!hasOnlineSpacePeer && (
+              <Text style={{ color: theme.warn, fontSize: 12, marginBottom: 8 }}>
+                当前空间暂无在线电脑，请先上线任意桌面端
+              </Text>
+            )}
           </>
         )}
 
@@ -349,26 +453,32 @@ export function DispatchSheet({
             {repos.length > 0 && (
               <>
                 <Text style={[styles.lbl, { color: theme.text3 }]}>目标项目</Text>
-                <View style={styles.chipWrap}>
-                  {repos.slice(0, 10).map(r => {
-                    const active = r.path === repoPath;
-                    return (
-                      <Pressable
-                        key={r.path}
-                        style={[
-                          styles.chip,
-                          {
-                            backgroundColor: active ? theme.accentSoft : theme.sub,
-                            borderColor: active ? theme.accent : theme.border,
-                          },
-                        ]}
-                        onPress={() => setRepoPath(r.path)}
-                      >
-                        <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>{r.name}</Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+                {isCrossHost ? (
+                  <Text style={{ color: theme.text3, fontSize: 12, marginBottom: 10 }}>
+                    将使用目标主机本地仓库映射（不透传当前主机本地路径）
+                  </Text>
+                ) : (
+                  <View style={styles.chipWrap}>
+                    {repos.slice(0, 10).map(r => {
+                      const active = r.path === repoPath;
+                      return (
+                        <Pressable
+                          key={r.path}
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.sub,
+                              borderColor: active ? theme.accent : theme.border,
+                            },
+                          ]}
+                          onPress={() => setRepoPath(r.path)}
+                        >
+                          <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>{r.name}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
               </>
             )}
 
@@ -397,7 +507,7 @@ export function DispatchSheet({
                 ? `派发 ${tasks.length} 个任务到 ${curStation?.name || '工位'}`
                 : `派发到 ${curStation?.name || '工位'}`
           }
-          disabled={!stationId || submitting}
+          disabled={!stationId || submitting || (spacePeers.length > 0 && !targetHostId)}
           onPress={handleDispatch}
         />
       </View>
@@ -442,6 +552,19 @@ const styles = StyleSheet.create({
   lbl: { fontSize: 12, fontWeight: '600', marginBottom: 6, marginTop: 6 },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 10 },
   chip: { paddingHorizontal: 11, paddingVertical: 6.5, borderRadius: RADIUS.pill, borderWidth: 1 },
+  hostChip: { flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' },
+  hostDot: { width: 6, height: 6, borderRadius: 3 },
+  hostPeerName: { fontSize: 12.5, fontWeight: '600', maxWidth: 140 },
+  crossHostHint: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 10,
+  },
   input: {
     borderWidth: 1,
     borderRadius: RADIUS.md,

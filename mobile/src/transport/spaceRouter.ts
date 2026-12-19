@@ -1,0 +1,413 @@
+import { normalizeRouteCandidate, normalizeRouteCandidates } from '../storage/spaceStore.ts';
+import type {
+  MobileSpacePeer,
+  MobileSyncSpaceInfo,
+  MobileTaskDetail,
+  MobileTaskSummary,
+  PairedHostRecord,
+  PendingOutboxItem,
+  RouteKind,
+} from '../types.ts';
+
+export const LIVE_CONTROL_ACTIONS = new Set<string>([
+  'mobile.getTaskScreen',
+  'mobile.replyCheckpoint',
+  'mobile.sendSteer',
+  'mobile.cancelCurrentTurn',
+  'mobile.abortTask',
+  'mobile.adviseCheckpoint',
+]);
+
+export function isLiveControlAction(action: string): boolean {
+  return LIVE_CONTROL_ACTIONS.has(String(action || '').trim());
+}
+
+const ROUTE_RANK: Record<RouteKind, number> = {
+  lan: 0,
+  tailscale: 1,
+  relay: 2,
+};
+
+function bestRouteRank(peer: MobileSpacePeer): number {
+  const routes = Array.isArray(peer.routes) ? peer.routes : [];
+  if (routes.length === 0) return 9;
+  let best = 9;
+  for (const r of routes) {
+    const normalized = normalizeRouteCandidate(r);
+    if (!normalized) continue;
+    const rank = ROUTE_RANK[normalized.kind] ?? 9;
+    if (rank < best) best = rank;
+  }
+  return best;
+}
+
+function heartbeatMs(peer: MobileSpacePeer): number {
+  if (!peer.lastHeartbeat) return 0;
+  const ms = Date.parse(peer.lastHeartbeat);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Recommends the best online desktop peer for dispatching a new task:
+ * picks the online peer with the fewest active runs, tie-breaking by local route quality
+ * (LAN > Tailscale > Relay) and freshest heartbeat.
+ */
+export function recommendDispatchHost(peers: MobileSpacePeer[]): MobileSpacePeer | null {
+  const online = (peers || []).filter(p => Boolean(p && p.hostId && p.online));
+  if (online.length === 0) return null;
+  const sorted = [...online].sort((a, b) => {
+    const runsDiff = (a.activeRuns ?? 0) - (b.activeRuns ?? 0);
+    if (runsDiff !== 0) return runsDiff;
+    const routeDiff = bestRouteRank(a) - bestRouteRank(b);
+    if (routeDiff !== 0) return routeDiff;
+    return heartbeatMs(b) - heartbeatMs(a);
+  });
+  return sorted[0] || null;
+}
+
+/**
+ * Builds an ordered list of hosts for multi-host failover (e.g. home screen widget sync):
+ * starts with the active host, followed by any remaining peers sharing the same `spaceId`
+ * (preferring peers marked online with fewer active runs). Standalone hosts return `[primary]`.
+ */
+export function buildSpaceFailoverOrder(
+  hosts: PairedHostRecord[],
+  activeHostId: string,
+): PairedHostRecord[] {
+  if (!Array.isArray(hosts) || hosts.length === 0) return [];
+  const primary = hosts.find(h => h.hostId === activeHostId) || hosts[0];
+  if (!primary || !primary.hostId) return [];
+  if (!primary.spaceId) return [primary];
+
+  const others = hosts
+    .filter(h => h.spaceId === primary.spaceId && h.hostId !== primary.hostId)
+    .sort((a, b) => {
+      if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+      return (a.activeRuns ?? 0) - (b.activeRuns ?? 0);
+    });
+  return [primary, ...others];
+}
+
+export interface SpaceRouteContext {
+  task?: Pick<MobileTaskSummary | MobileTaskDetail, 'ownerHostId' | 'ownerHostName' | 'targetHostId'> | null;
+  ownerHostId?: string;
+  targetHostId?: string;
+  preferredHostId?: string;
+}
+
+export interface SpaceRouteDecision {
+  host: MobileSpacePeer | null;
+  hostId: string;
+  kind: 'ledger' | 'live_control' | 'dispatch';
+  routedToOwner: boolean;
+  fallbackUsed: boolean;
+  handoffAvailable: boolean;
+  reason: string;
+}
+
+export interface OutboxRpcClient {
+  call<T = unknown>(
+    action: string,
+    payload?: Record<string, unknown>,
+    opts?: { idempotent?: boolean; clientRequestId?: string; timeoutMs?: number },
+  ): Promise<T>;
+}
+
+export interface OutboxDrainOptions {
+  load: () => Promise<PendingOutboxItem[]>;
+  remove: (idOrClientRequestId: string) => Promise<unknown>;
+  spaceId?: string;
+  defaultStationId?: string;
+}
+
+export interface OutboxDrainResult {
+  drained: number;
+  failed: number;
+  remaining: number;
+}
+
+const activeDrains = new WeakMap<object, Promise<OutboxDrainResult>>();
+
+/**
+ * Replays queued offline quick-create / comment / edit mutations with their original
+ * `clientRequestId` once any host in the space comes online.
+ */
+export async function drainPendingOutbox(
+  client: OutboxRpcClient,
+  opts: OutboxDrainOptions,
+): Promise<OutboxDrainResult> {
+  const existing = activeDrains.get(client as object);
+  if (existing) return existing;
+
+  const job = (async (): Promise<OutboxDrainResult> => {
+    const all = await opts.load();
+    const candidates = all
+      .filter(item => !opts.spaceId || !item.spaceId || item.spaceId === opts.spaceId)
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+
+    let drained = 0;
+    let failed = 0;
+
+    for (const item of candidates) {
+      try {
+        const rawPayload = { ...(item.payload || {}) };
+        const dispatchAfter = Boolean(rawPayload.dispatchAfter);
+        if ('dispatchAfter' in rawPayload) {
+          delete rawPayload.dispatchAfter;
+        }
+        const res = await client.call<{ task?: { id: string }; id?: string }>(
+          item.action,
+          rawPayload,
+          {
+            idempotent: true,
+            clientRequestId: item.clientRequestId,
+            timeoutMs: 12_000,
+          },
+        );
+        if (item.action === 'mobile.createTask' && dispatchAfter && opts.defaultStationId) {
+          const tid = res?.task?.id || res?.id;
+          if (tid) {
+            await client
+              .call(
+                'mobile.dispatchTask',
+                { taskId: tid, stationId: opts.defaultStationId },
+                {
+                  idempotent: true,
+                  clientRequestId: `${item.clientRequestId}:dispatch`,
+                  timeoutMs: 12_000,
+                },
+              )
+              .catch(() => {});
+          }
+        }
+        await opts.remove(item.clientRequestId);
+        drained++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Drop unrecoverable "not found" items on close/edit so queue never blocks forever
+        if (item.action !== 'mobile.createTask' && /不存在|not found/i.test(msg)) {
+          await opts.remove(item.clientRequestId);
+        } else {
+          failed++;
+        }
+      }
+    }
+
+    const left = await opts.load();
+    return { drained, failed, remaining: left.length };
+  })().finally(() => {
+    activeDrains.delete(client as object);
+  });
+
+  activeDrains.set(client as object, job);
+  return job;
+}
+
+/**
+ * Smart transport router for a StarHelm Sync Space:
+ * - Routes ledger ops (listTasks, createTask, editTask, closeTask, saveCodeReviewDraft, etc.)
+ *   to the best reachable online host (preferring active or idle host).
+ * - Routes live execution control ops (getTaskScreen, replyCheckpoint, sendSteer,
+ *   cancelCurrentTurn, abortTask) directly to `task.ownerHostId` when online; falls back to
+ *   another online peer with `handoffAvailable: true` when the owner is offline.
+ * - Recommends the least-busy online desktop peer for new dispatches.
+ */
+export class SpaceRouter {
+  private spaceId = '';
+  private peers: MobileSpacePeer[] = [];
+  private activeHostId = '';
+
+  constructor(spaceInfo?: MobileSyncSpaceInfo | null, activeHostId = '') {
+    this.updateSpace(spaceInfo, activeHostId);
+  }
+
+  public updateSpace(spaceInfo?: MobileSyncSpaceInfo | null, activeHostId?: string): void {
+    this.spaceId = spaceInfo?.spaceId?.trim() || '';
+    this.peers = Array.isArray(spaceInfo?.peers)
+      ? spaceInfo.peers.map(p => ({
+          ...p,
+          routes: normalizeRouteCandidates(p?.routes),
+        }))
+      : [];
+    if (typeof activeHostId === 'string') {
+      this.activeHostId = activeHostId.trim();
+    }
+  }
+
+  public setActiveHostId(hostId: string): void {
+    this.activeHostId = String(hostId || '').trim();
+  }
+
+  public getSpaceId(): string {
+    return this.spaceId;
+  }
+
+  public getPeers(): MobileSpacePeer[] {
+    return [...this.peers];
+  }
+
+  public getOnlinePeers(): MobileSpacePeer[] {
+    return this.peers.filter(p => Boolean(p && p.hostId && p.online));
+  }
+
+  public recommendDispatchHost(): MobileSpacePeer | null {
+    return recommendDispatchHost(this.peers);
+  }
+
+  public pickBestLedgerHost(preferredHostId?: string): SpaceRouteDecision {
+    const pref = String(preferredHostId || this.activeHostId || '').trim();
+    const online = this.getOnlinePeers();
+    if (online.length === 0) {
+      return {
+        host: null,
+        hostId: '',
+        kind: 'ledger',
+        routedToOwner: false,
+        fallbackUsed: false,
+        handoffAvailable: false,
+        reason: 'all_offline',
+      };
+    }
+
+    if (pref) {
+      const activeOnline = online.find(p => p.hostId === pref);
+      if (activeOnline) {
+        return {
+          host: activeOnline,
+          hostId: activeOnline.hostId,
+          kind: 'ledger',
+          routedToOwner: false,
+          fallbackUsed: false,
+          handoffAvailable: false,
+          reason: 'active_host_online',
+        };
+      }
+    }
+
+    // Prefer best local route (LAN > Tailscale > Relay) and idle host (fewest activeRuns)
+    const sorted = [...online].sort((a, b) => {
+      const routeDiff = bestRouteRank(a) - bestRouteRank(b);
+      if (routeDiff !== 0) return routeDiff;
+      const runsDiff = (a.activeRuns ?? 0) - (b.activeRuns ?? 0);
+      if (runsDiff !== 0) return runsDiff;
+      return heartbeatMs(b) - heartbeatMs(a);
+    });
+    const best = sorted[0];
+    return {
+      host: best,
+      hostId: best.hostId,
+      kind: 'ledger',
+      routedToOwner: false,
+      fallbackUsed: Boolean(pref && pref !== best.hostId),
+      handoffAvailable: false,
+      reason: 'best_online_idle_peer',
+    };
+  }
+
+  public routeAction(action: string, ctx?: SpaceRouteContext): SpaceRouteDecision {
+    const cleanAction = String(action || '').trim();
+
+    if (cleanAction === 'mobile.dispatchTask') {
+      const targetId = String(ctx?.targetHostId || ctx?.task?.targetHostId || '').trim();
+      if (targetId) {
+        const target = this.peers.find(p => p.hostId === targetId);
+        if (target && target.online) {
+          return {
+            host: target,
+            hostId: target.hostId,
+            kind: 'dispatch',
+            routedToOwner: true,
+            fallbackUsed: false,
+            handoffAvailable: false,
+            reason: 'target_host_online',
+          };
+        }
+        if (this.peers.length > 0) {
+          return {
+            host: null,
+            hostId: '',
+            kind: 'dispatch',
+            routedToOwner: false,
+            fallbackUsed: false,
+            handoffAvailable: false,
+            reason: 'target_host_offline',
+          };
+        }
+      }
+      const recommended = this.recommendDispatchHost();
+      if (recommended) {
+        return {
+          host: recommended,
+          hostId: recommended.hostId,
+          kind: 'dispatch',
+          routedToOwner: false,
+          fallbackUsed: false,
+          handoffAvailable: false,
+          reason: 'recommended_least_busy',
+        };
+      }
+      return {
+        host: null,
+        hostId: '',
+        kind: 'dispatch',
+        routedToOwner: false,
+        fallbackUsed: false,
+        handoffAvailable: false,
+        reason: 'all_offline',
+      };
+    }
+
+    if (isLiveControlAction(cleanAction)) {
+      const ownerId = String(ctx?.ownerHostId || ctx?.task?.ownerHostId || '').trim();
+      if (ownerId) {
+        const owner = this.peers.find(p => p.hostId === ownerId);
+        if (owner && owner.online) {
+          return {
+            host: owner,
+            hostId: owner.hostId,
+            kind: 'live_control',
+            routedToOwner: true,
+            fallbackUsed: false,
+            handoffAvailable: false,
+            reason: 'owner_online',
+          };
+        }
+        const fallback = this.pickBestLedgerHost(ctx?.preferredHostId);
+        if (fallback.host) {
+          return {
+            host: fallback.host,
+            hostId: fallback.hostId,
+            kind: 'live_control',
+            routedToOwner: false,
+            fallbackUsed: true,
+            handoffAvailable: true,
+            reason: 'owner_offline_fallback',
+          };
+        }
+        return {
+          host: null,
+          hostId: '',
+          kind: 'live_control',
+          routedToOwner: false,
+          fallbackUsed: false,
+          handoffAvailable: false,
+          reason: 'all_offline',
+        };
+      }
+      const ledger = this.pickBestLedgerHost(ctx?.preferredHostId);
+      return { ...ledger, kind: 'live_control' };
+    }
+
+    return this.pickBestLedgerHost(ctx?.preferredHostId);
+  }
+
+  public drainPendingOutbox(
+    client: OutboxRpcClient,
+    opts: Omit<OutboxDrainOptions, 'spaceId'> & { spaceId?: string },
+  ): Promise<OutboxDrainResult> {
+    return drainPendingOutbox(client, {
+      ...opts,
+      spaceId: opts.spaceId ?? (this.spaceId || undefined),
+    });
+  }
+}

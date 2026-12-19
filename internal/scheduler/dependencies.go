@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/store"
 )
 
 // SetTaskDependency configures or clears a task's predecessor dependency with strict self-dependency
@@ -63,12 +64,18 @@ func (s *Scheduler) SetTaskDependency(ctx context.Context, taskID, dependsOnID s
 // builds and persists predecessor handoff context into HandoffContext + ExtraNotes, and auto-dispatches
 // each dependent task inheriting the predecessor's execution settings (#15).
 func (s *Scheduler) TriggerDependentTasks(ctx context.Context, finishedTaskID string) {
+	if store.WriteOriginFromContext(ctx) == store.OriginRemoteSync {
+		return
+	}
 	predID := strings.TrimSpace(finishedTaskID)
 	if predID == "" {
 		return
 	}
 	pred, err := s.store.GetTask(ctx, predID)
 	if err != nil || pred == nil {
+		return
+	}
+	if s.isOwnedByOtherHost(pred.OwnerHostID) {
 		return
 	}
 	tasks, err := s.store.ListTasksLight(ctx)

@@ -27,13 +27,18 @@ const (
 	MaxConcurrentStreamsPerHost = 32
 	PairRateLimitPerMin         = 5
 	RoutesRateLimitPerMin       = 30
+	AdminAuthFailLimitPerMin    = 10
 )
 
-// ServerConfig configures the stateless StarHelm Connect relay server.
+// ServerConfig configures the StarHelm Connect relay server and optional blind mailbox / admin console.
 type ServerConfig struct {
-	PublicBaseURL string // e.g. https://connect.starhelm.dev
-	Push          PushConfig
-	NowFunc       func() time.Time // optional clock injection for tests
+	PublicBaseURL      string        // e.g. https://connect.starhelm.dev
+	SyncDataDir        string        // optional persistent blind mailbox directory (empty = 100% pure in-memory stateless)
+	AdminToken         string        // optional admin console bearer token (empty = disabled)
+	AdminAddr          string        // optional dedicated admin listen address (e.g. 127.0.0.1:8081)
+	LeaseSweepInterval time.Duration // optional lease expiry sweep interval (defaults to 15s)
+	Push               PushConfig
+	NowFunc            func() time.Time // optional clock injection for tests
 }
 
 type hostSession struct {
@@ -100,6 +105,47 @@ func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 	}
 }
 
+func (rl *rateLimiter) IsLimited(key string, nowMs int64) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	cutoff := nowMs - rl.window.Milliseconds()
+	arr := rl.buckets[key]
+	kept := arr[:0]
+	for _, ts := range arr {
+		if ts >= cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(rl.buckets, key)
+		return false
+	}
+	rl.buckets[key] = kept
+	return len(kept) >= rl.limit
+}
+
+func (rl *rateLimiter) Record(key string, nowMs int64) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	cutoff := nowMs - rl.window.Milliseconds()
+	arr := rl.buckets[key]
+	kept := arr[:0]
+	for _, ts := range arr {
+		if ts >= cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, nowMs)
+	rl.buckets[key] = kept
+	if len(rl.buckets) > 4096 {
+		for k, v := range rl.buckets {
+			if len(v) == 0 || v[len(v)-1] < cutoff {
+				delete(rl.buckets, k)
+			}
+		}
+	}
+}
+
 func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -134,8 +180,11 @@ type Server struct {
 	startedAt  time.Time
 	push       *PushDispatcher
 	replay     *connectproto.ReplayGuard
-	pairRL     *rateLimiter
-	routesRL   *rateLimiter
+	pairRL      *rateLimiter
+	routesRL    *rateLimiter
+	syncInitRL  *rateLimiter
+	adminAuthRL *rateLimiter
+	syncStore   *syncStore
 	nowFn      func() time.Time
 
 	mu    sync.RWMutex
@@ -155,16 +204,34 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		nowFn = time.Now
 	}
 	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
+	cfg.SyncDataDir = strings.TrimSpace(cfg.SyncDataDir)
+	cfg.AdminToken = strings.TrimSpace(cfg.AdminToken)
+	cfg.AdminAddr = strings.TrimSpace(cfg.AdminAddr)
+	syncSt, err := newSyncStore(cfg.SyncDataDir, nowFn, cfg.LeaseSweepInterval)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
-		cfg:       cfg,
-		startedAt: nowFn(),
-		push:      pd,
-		replay:    connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
-		pairRL:    newRateLimiter(PairRateLimitPerMin, time.Minute),
-		routesRL:  newRateLimiter(RoutesRateLimitPerMin, time.Minute),
-		nowFn:     nowFn,
-		hosts:     make(map[string]*hostSession),
+		cfg:        cfg,
+		startedAt:  nowFn(),
+		push:       pd,
+		replay:     connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
+		pairRL:      newRateLimiter(PairRateLimitPerMin, time.Minute),
+		routesRL:    newRateLimiter(RoutesRateLimitPerMin, time.Minute),
+		syncInitRL:  newRateLimiter(SyncInitRateLimitPerMin, time.Minute),
+		adminAuthRL: newRateLimiter(AdminAuthFailLimitPerMin, time.Minute),
+		syncStore:   syncSt,
+		nowFn:      nowFn,
+		hosts:      make(map[string]*hostSession),
 	}, nil
+}
+
+// Close stops optional background workers (such as the blind mailbox lease sweeper).
+func (s *Server) Close() error {
+	if s.syncStore != nil {
+		return s.syncStore.Close()
+	}
+	return nil
 }
 
 // SetPushObserver registers an optional callback (used in integration tests).
@@ -183,18 +250,36 @@ func (s *Server) HostsOnline() int {
 	return len(s.hosts)
 }
 
-// Handler returns the HTTP handler serving healthz, host tunnel connect, routes lookup, and /h/{hostId} proxy.
+// Handler returns the HTTP handler serving healthz, host tunnel connect, routes lookup, /h/{hostId} proxy,
+// optional blind mailbox /v1/sync/spaces/..., and (when AdminAddr is empty) /admin console.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/v1/host/connect", s.handleHostConnect)
 	mux.HandleFunc("/v1/hosts/", s.handleHostRoutes)
 	mux.HandleFunc("/h/", s.handleHostTunnelProxy)
+	mux.HandleFunc("/v1/sync/spaces/", s.handleSyncSpaces)
+	if s.cfg.AdminToken != "" && s.cfg.AdminAddr == "" {
+		mux.HandleFunc("/admin", s.handleAdminRoute)
+		mux.HandleFunc("/admin/", s.handleAdminRoute)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, isAdmin := canonicalAdminPath(r.URL.Path); isAdmin {
+			if applyAdminCORS(w, r) {
+				return
+			}
+			if s.cfg.AdminToken != "" && s.cfg.AdminAddr == "" {
+				s.handleAdminRoute(w, r)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
 		if r.Header.Get("Origin") != "" && r.Header.Get("Upgrade") == "" {
 			w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-StarHelm-Device-Pub, X-StarHelm-Ts, X-StarHelm-Nonce, X-StarHelm-Sig, X-StarHelm-Pair-Proof")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token, X-StarHelm-Device-Pub, X-StarHelm-Pub, X-StarHelm-Ts, X-StarHelm-Nonce, X-StarHelm-Sig, X-StarHelm-Pair-Proof, If-Match, If-None-Match, X-Lease-TTL-Sec, X-Sync-Compaction")
+			w.Header().Set("Access-Control-Expose-Headers", "ETag")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -679,15 +764,18 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 }
 
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx > 0 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return xff
-	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	// Only trust X-Forwarded-For when the direct peer is loopback or a private-network reverse proxy.
+	if remoteIP := net.ParseIP(host); remoteIP != nil && (remoteIP.IsLoopback() || remoteIP.IsPrivate()) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			if idx := strings.IndexByte(xff, ','); idx > 0 {
+				return strings.TrimSpace(xff[:idx])
+			}
+			return xff
+		}
 	}
 	return host
 }

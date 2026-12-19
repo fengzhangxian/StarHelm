@@ -295,6 +295,7 @@ type QueuedMessage struct {
 
 type Task struct {
 	ID                   string          `json:"id"`
+	SyncKey              string          `json:"syncKey,omitempty"`
 	Source               SourceKind      `json:"source"`
 	ExternalID           string          `json:"externalId"`
 	SourceProjectID      string          `json:"sourceProjectId,omitempty"`
@@ -349,6 +350,9 @@ type Task struct {
 	QueueOrder       int             `json:"queueOrder"`
 	StationID       StationID       `json:"bay,omitempty"`
 	StationName     string          `json:"bayName,omitempty"`
+	OwnerHostID     string          `json:"ownerHostId,omitempty"`
+	OwnerHostName   string          `json:"ownerHostName,omitempty"`
+	TargetHostID    string          `json:"targetHostId,omitempty"`
 	ActiveRunID     string          `json:"activeRunId,omitempty"`
 	SessionID       string          `json:"sessionId,omitempty"`
 	OrcaPaneKey     string          `json:"orcaPaneKey,omitempty"`
@@ -717,6 +721,7 @@ type AppSettings struct {
 	DidaFeatureMigrated bool                 `json:"didaFeatureMigrated,omitempty"`
 	CodeReview          *CodeReviewConfig    `json:"codeReview,omitempty"`
 	Connect             *ConnectConfig       `json:"connect,omitempty"`
+	Sync                *SyncConfig          `json:"sync,omitempty"`
 	DesktopWidget       *DesktopWidgetConfig `json:"desktopWidget,omitempty"`
 	OnboardingCompleted bool                 `json:"onboardingCompleted"`
 	CloudAIProtocol     string        `json:"cloudAiProtocol,omitempty"` // openai | anthropic
@@ -1017,6 +1022,7 @@ type Snapshot struct {
 	YunxiaoUserName   string                  `json:"yunxiaoUserName,omitempty"`
 	CodeReviewStats   *CodeReviewSummaryStats `json:"codeReviewStats,omitempty"`
 	ConnectStatus     *ConnectStatus          `json:"connectStatus,omitempty"`
+	SyncStatus        *SyncStatus             `json:"syncStatus,omitempty"`
 	SplitJobs         []SplitJobSummary       `json:"splitJobs"`
 	StateVersion      uint64                  `json:"stateVersion"`
 }
@@ -1041,6 +1047,7 @@ type DispatchRequest struct {
 	AutoCrossReview   bool           `json:"autoCrossReview,omitempty"`
 	ReferenceTaskIDs  []string       `json:"referenceTaskIds,omitempty"`
 	UseWorktree       bool           `json:"useWorktree,omitempty"`
+	TargetHostID      string         `json:"targetHostId,omitempty"`
 }
 
 // UpdateTaskRunConfigRequest updates a task's live agent parameters (model, reasoning effort, approval mode, sandbox)
@@ -1295,6 +1302,8 @@ type AutomationCallback struct {
 // AutomationRule represents a full closed-loop scheduled or event-driven agent automation.
 type AutomationRule struct {
 	ID             string               `json:"id"`
+	SyncKey        string               `json:"syncKey,omitempty"`
+	RunOnHostID    string               `json:"runOnHostId,omitempty"`
 	Name           string               `json:"name"`
 	Description    string               `json:"description,omitempty"`
 	Enabled        bool                 `json:"enabled"`
@@ -1411,6 +1420,7 @@ type ChatQueuedMessage struct {
 // ChatSession is a persistent, non-task-driven AI conversation synced between Desktop and Mobile.
 type ChatSession struct {
 	ID                  string              `json:"id"`
+	SyncKey             string              `json:"syncKey,omitempty"`
 	Title               string              `json:"title"`
 	Pinned              bool                `json:"pinned,omitempty"`
 	StationID           StationID           `json:"stationId,omitempty"` // "" = auto

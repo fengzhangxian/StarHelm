@@ -139,11 +139,35 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.learnDingTalkVoice":       true,
 	"mobile.sendDingTalkReply":        true,
 	"mobile.testNotification":         true,
+	"mobile.handoffTask":              true,
+	"mobile.getSyncSpace":             true,
+}
+
+// desktopPeerExtraActions defines additional RPC actions permitted ONLY for authorized same-space
+// desktop peers (role == "desktop_peer"). High-risk desktop actions (saveSettings, confirmQuit,
+// relaunchElevated, installOrUpdateStation, deleteTasks, etc.) remain strictly forbidden for ALL roles.
+var desktopPeerExtraActions = map[string]bool{
+	"peer.pushHotOps":          true,
+	"peer.handoffPrepare":      true,
+	"peer.fetchWorkspaceDelta": true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
 func IsMobileActionAllowed(action string) bool {
 	return mobileAllowedActions[strings.TrimSpace(action)]
+}
+
+// IsPeerActionAllowed reports whether an action is allowed for a given Connect peer role
+// ("mobile" vs "desktop_peer").
+func IsPeerActionAllowed(role, action string) bool {
+	act := strings.TrimSpace(action)
+	if mobileAllowedActions[act] {
+		return true
+	}
+	if normalizePeerRole(role) == PeerRoleDesktopPeer && desktopPeerExtraActions[act] {
+		return true
+	}
+	return false
 }
 
 // MobileWidgetAttachment is a lightweight attachment/media descriptor for mobile lists & home screen widgets.
@@ -160,6 +184,10 @@ type MobileWidgetAttachment struct {
 // MobileTaskSummary is a compact, low-bandwidth task projection for mobile list views.
 type MobileTaskSummary struct {
 	ID              string                   `json:"id"`
+	SyncKey         string                   `json:"syncKey,omitempty"`
+	OwnerHostID     string                   `json:"ownerHostId,omitempty"`
+	OwnerHostName   string                   `json:"ownerHostName,omitempty"`
+	TargetHostID    string                   `json:"targetHostId,omitempty"`
 	Title           string                   `json:"title"`
 	Description     string                   `json:"description,omitempty"`
 	Attachments     []MobileWidgetAttachment `json:"attachments,omitempty"`
@@ -201,6 +229,26 @@ type MobileStationOption struct {
 	SubAgents       []domain.SubAgentOption `json:"subAgents,omitempty"`
 }
 
+// MobileSyncPeerInfo describes one desktop host member inside a Sync Space for mobile multi-host routing.
+type MobileSyncPeerInfo struct {
+	HostID        string                        `json:"hostId"`
+	HostName      string                        `json:"hostName"`
+	HostPubKey    string                        `json:"hostPubKey,omitempty"`
+	Online        bool                          `json:"online"`
+	ActiveRuns    int                           `json:"activeRuns"`
+	Routes        []connectproto.RouteCandidate `json:"routes,omitempty"`
+	LastHeartbeat time.Time                     `json:"lastHeartbeat,omitempty"`
+}
+
+// MobileSyncSpaceInfo describes the distributed Sync Space exposed to paired mobile clients.
+type MobileSyncSpaceInfo struct {
+	SpaceID     string               `json:"spaceId"`
+	GroupEpoch  int                  `json:"groupEpoch"`
+	MailboxKind string               `json:"mailboxKind"`
+	RelayURL    string               `json:"relayUrl,omitempty"`
+	Peers       []MobileSyncPeerInfo `json:"peers"`
+}
+
 // MobileBootstrapData gives the mobile app everything needed for fast cold-start rendering & dispatch defaults.
 type MobileBootstrapData struct {
 	HostID            string                         `json:"hostId"`
@@ -219,16 +267,25 @@ type MobileBootstrapData struct {
 	YunxiaoUserName     string                         `json:"yunxiaoUserName,omitempty"`
 	DWSReady            bool                           `json:"dwsReady,omitempty"`
 	DWSReason           string                         `json:"dwsReason,omitempty"`
+	SyncSpace           *MobileSyncSpaceInfo           `json:"syncSpace,omitempty"`
 	ServerTimeMs        int64                          `json:"serverTimeMs"`
 }
 
 func (m *Manager) executeMobileRPC(ctx context.Context, devicePubKey string, req connectproto.MobileRPCRequest) connectproto.MobileRPCResponse {
+	return m.executePeerRPC(ctx, devicePubKey, PeerRoleMobile, req)
+}
+
+func (m *Manager) executePeerRPC(ctx context.Context, devicePubKey, role string, req connectproto.MobileRPCRequest) connectproto.MobileRPCResponse {
 	action := strings.TrimSpace(req.Action)
-	if !IsMobileActionAllowed(action) {
+	if !IsPeerActionAllowed(role, action) {
+		errMsg := "该接口未向移动端开放：" + action
+		if normalizePeerRole(role) == PeerRoleDesktopPeer {
+			errMsg = "该接口未向桌面节点开放：" + action
+		}
 		return connectproto.MobileRPCResponse{
 			OK:    false,
 			Code:  "forbidden_rpc",
-			Error: "该接口未向移动端开放：" + action,
+			Error: errMsg,
 		}
 	}
 
@@ -333,6 +390,16 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.handleMobileSendDingTalkReply(ctx, raw)
 	case "mobile.testNotification":
 		return m.forwardDesktopRPC(ctx, "testConnectNotification", raw, false)
+	case "mobile.getSyncSpace":
+		return m.handleMobileGetSyncSpace(ctx)
+	case "mobile.handoffTask":
+		return m.handleMobileHandoffTask(ctx, raw)
+	case "peer.pushHotOps":
+		return m.handlePeerPushHotOps(ctx, raw)
+	case "peer.handoffPrepare":
+		return m.handlePeerHandoffPrepare(ctx, raw)
+	case "peer.fetchWorkspaceDelta":
+		return m.handlePeerFetchWorkspaceDelta(ctx, raw)
 	}
 
 	// Slim mutation forwarding: executes desktop RPC and strips bulky desktop Snapshot/Settings before replying!
@@ -453,17 +520,18 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 	}
 	// Accept both canonical DispatchRequest (`taskIds`, `stationId`) and compact mobile shorthand (`taskId`, `station`).
 	var p struct {
-		TaskID      string           `json:"taskId"`
-		TaskIDs     []string         `json:"taskIds"`
-		Station     string           `json:"station"`
-		StationID   domain.StationID `json:"stationId"`
-		Strategy    string           `json:"strategy"`
-		SubAgent    string           `json:"subAgent"`
-		Model       string           `json:"model"`
-		Effort      string           `json:"effort"`
-		RepoPath    string           `json:"repoPath"`
-		UseWorktree bool             `json:"useWorktree"`
-		ExtraNotes  string           `json:"extraNotes"`
+		TaskID       string           `json:"taskId"`
+		TaskIDs      []string         `json:"taskIds"`
+		Station      string           `json:"station"`
+		StationID    domain.StationID `json:"stationId"`
+		Strategy     string           `json:"strategy"`
+		SubAgent     string           `json:"subAgent"`
+		Model        string           `json:"model"`
+		Effort       string           `json:"effort"`
+		RepoPath     string           `json:"repoPath"`
+		UseWorktree  bool             `json:"useWorktree"`
+		ExtraNotes   string           `json:"extraNotes"`
+		TargetHostID string           `json:"targetHostId"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
@@ -484,16 +552,17 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 		strategy = "single"
 	}
 	dispatchReq := domain.DispatchRequest{
-		TaskIDs:     ids,
-		StationID:   stID,
-		Strategy:    strategy,
-		RepoPath:    strings.TrimSpace(p.RepoPath),
-		IsCodeTask:  strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__",
-		SubAgent:    strings.TrimSpace(p.SubAgent),
-		Model:       strings.TrimSpace(p.Model),
-		Effort:      strings.TrimSpace(p.Effort),
-		UseWorktree: p.UseWorktree,
-		ExtraNotes:  strings.TrimSpace(p.ExtraNotes),
+		TaskIDs:      ids,
+		StationID:    stID,
+		Strategy:     strategy,
+		RepoPath:     strings.TrimSpace(p.RepoPath),
+		IsCodeTask:   strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__",
+		SubAgent:     strings.TrimSpace(p.SubAgent),
+		Model:        strings.TrimSpace(p.Model),
+		Effort:       strings.TrimSpace(p.Effort),
+		UseWorktree:  p.UseWorktree,
+		ExtraNotes:   strings.TrimSpace(p.ExtraNotes),
+		TargetHostID: strings.TrimSpace(p.TargetHostID),
 	}
 	reqBytes, _ := json.Marshal(dispatchReq)
 	res, err := m.rpcFn(ctx, "dispatch", reqBytes)
@@ -690,6 +759,10 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 	}
 	return MobileTaskSummary{
 		ID:              t.ID,
+		SyncKey:         strings.TrimSpace(t.SyncKey),
+		OwnerHostID:     strings.TrimSpace(t.OwnerHostID),
+		OwnerHostName:   strings.TrimSpace(t.OwnerHostName),
+		TargetHostID:    strings.TrimSpace(t.TargetHostID),
 		Title:           t.Title,
 		Description:     desc,
 		Attachments:     widgetAtts,
@@ -806,6 +879,7 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			YunxiaoUserName:     snap.YunxiaoUserName,
 			DWSReady:            dwsReady,
 			DWSReason:           dwsReason,
+			SyncSpace:           m.buildMobileSyncSpace(ctx),
 			ServerTimeMs:        m.nowMs(),
 		},
 	}
@@ -837,6 +911,11 @@ func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.Mobile
 			continue
 		}
 		sm := projectMobileTaskSummary(t)
+		if sm.SyncKey == "" && m.store != nil {
+			if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, t.ID); sErr == nil {
+				sm.SyncKey = strings.TrimSpace(sk)
+			}
+		}
 		if splitChildLocalIDs[t.ID] || (t.ExternalID != "" && splitChildYxIDs[t.ExternalID]) {
 			sm.IsSplitChild = true
 		} else {
@@ -891,3 +970,418 @@ func (m *Manager) handleMobileRegisterPush(ctx context.Context, devicePubKey str
 }
 
 var ErrForbiddenMobileAction = errors.New("forbidden mobile rpc action")
+
+func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo {
+	coord := m.getSyncCoordinator()
+	if coord == nil || !coord.IsEnabled() {
+		return nil
+	}
+	st := coord.Status(ctx)
+	if st == nil || !st.Enabled {
+		return nil
+	}
+
+	m.mu.RLock()
+	selfHostID := strings.TrimSpace(m.hostID)
+	selfHostName := strings.TrimSpace(m.hostName)
+	var selfPubB64 string
+	if len(m.hostPub) > 0 {
+		selfPubB64 = connectproto.EncodeB64(m.hostPub)
+	}
+	relayURL := strings.TrimSpace(m.relayURL)
+	m.mu.RUnlock()
+
+	if selfHostID == "" {
+		selfHostID = strings.TrimSpace(coord.SelfHostID())
+	}
+	if selfHostName == "" {
+		selfHostName = strings.TrimSpace(coord.SelfHostName())
+	}
+	if m.store != nil {
+		if cfg, err := m.store.LoadSettings(ctx); err == nil {
+			sc := cfg.EffectiveSyncConfig()
+			cc := cfg.EffectiveConnectConfig()
+			if strings.TrimSpace(sc.RelayURL) != "" {
+				relayURL = strings.TrimSpace(sc.RelayURL)
+			} else if strings.TrimSpace(cc.RelayURL) != "" {
+				relayURL = strings.TrimSpace(cc.RelayURL)
+			}
+		}
+	}
+
+	peerMap := make(map[string]*MobileSyncPeerInfo, len(st.Members)+len(st.Peers)+1)
+	for _, mem := range st.Members {
+		if mem.Role != "" && !strings.EqualFold(strings.TrimSpace(mem.Role), domain.SyncRoleDesktopAdmin) {
+			continue
+		}
+		hid := strings.TrimSpace(mem.HostID)
+		if hid == "" {
+			continue
+		}
+		peerMap[hid] = &MobileSyncPeerInfo{
+			HostID:     hid,
+			HostName:   fallbackName(mem.HostName, hid),
+			HostPubKey: strings.TrimSpace(mem.PubKey),
+		}
+	}
+	for _, p := range st.Peers {
+		hid := strings.TrimSpace(p.HostID)
+		if hid == "" {
+			continue
+		}
+		ent, ok := peerMap[hid]
+		if !ok {
+			ent = &MobileSyncPeerInfo{HostID: hid}
+			peerMap[hid] = ent
+		}
+		if strings.TrimSpace(p.HostName) != "" {
+			ent.HostName = strings.TrimSpace(p.HostName)
+		}
+		ent.Online = p.Online
+		ent.ActiveRuns = p.ActiveRuns
+		if len(p.ConnectRoutes) > 0 {
+			ent.Routes = routeURLsToCandidates(p.ConnectRoutes)
+		}
+		ent.LastHeartbeat = p.LastHeartbeat
+	}
+
+	if selfHostID != "" {
+		ent, ok := peerMap[selfHostID]
+		if !ok {
+			ent = &MobileSyncPeerInfo{HostID: selfHostID}
+			peerMap[selfHostID] = ent
+		}
+		if ent.HostName == "" {
+			ent.HostName = fallbackName(selfHostName, selfHostID)
+		}
+		if ent.HostPubKey == "" {
+			ent.HostPubKey = selfPubB64
+		}
+		ent.Online = true
+		if ent.LastHeartbeat.IsZero() {
+			ent.LastHeartbeat = m.nowFn().UTC()
+		}
+		if len(ent.Routes) == 0 {
+			ent.Routes = m.LocalRouteCandidates()
+		}
+	}
+
+	peers := make([]MobileSyncPeerInfo, 0, len(peerMap))
+	for _, ent := range peerMap {
+		if relayURL != "" && ent.HostID != "" {
+			hasRelay := false
+			for _, rt := range ent.Routes {
+				if rt.Kind == connectproto.RouteRelay {
+					hasRelay = true
+					break
+				}
+			}
+			if !hasRelay {
+				ent.Routes = append(ent.Routes, connectproto.RouteCandidate{
+					Kind:     connectproto.RouteRelay,
+					BaseURL:  strings.TrimRight(relayURL, "/") + "/h/" + ent.HostID,
+					Priority: 3,
+				})
+			}
+		}
+		peers = append(peers, *ent)
+	}
+	sort.Slice(peers, func(i, j int) bool { return peers[i].HostID < peers[j].HostID })
+
+	return &MobileSyncSpaceInfo{
+		SpaceID:     strings.TrimSpace(st.SpaceID),
+		GroupEpoch:  st.GroupEpoch,
+		MailboxKind: strings.TrimSpace(st.MailboxKind),
+		RelayURL:    relayURL,
+		Peers:       peers,
+	}
+}
+
+func (m *Manager) handleMobileGetSyncSpace(ctx context.Context) connectproto.MobileRPCResponse {
+	info := m.buildMobileSyncSpace(ctx)
+	return connectproto.MobileRPCResponse{
+		OK: true,
+		Data: map[string]any{
+			"enabled":      info != nil,
+			"syncSpace":    info,
+			"serverTimeMs": m.nowMs(),
+		},
+	}
+}
+
+func (m *Manager) resolveTaskIDFromPayload(ctx context.Context, taskID, syncKey string) string {
+	taskID = strings.TrimSpace(taskID)
+	syncKey = strings.TrimSpace(syncKey)
+	if taskID != "" {
+		if m.store == nil {
+			return taskID
+		}
+		if t, err := m.store.GetTask(ctx, taskID); err == nil && t != nil {
+			return taskID
+		}
+	}
+	if syncKey != "" && m.store != nil {
+		if id, err := m.store.ResolveTaskIDBySyncKey(ctx, syncKey); err == nil && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
+		}
+	}
+	return taskID
+}
+
+func (m *Manager) handleMobileHandoffTask(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	coord := m.getSyncCoordinator()
+	if coord == nil || !coord.IsEnabled() {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "多端同步未启用"}
+	}
+	var p struct {
+		TaskID  string `json:"taskId"`
+		SyncKey string `json:"syncKey"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	taskID := m.resolveTaskIDFromPayload(ctx, p.TaskID, p.SyncKey)
+	if taskID == "" {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: "缺少 taskId 或 syncKey"}
+	}
+	worktreePath, handoffContext, err := coord.HandoffTaskToLocal(ctx, taskID)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	return connectproto.MobileRPCResponse{
+		OK: true,
+		Data: map[string]any{
+			"ok":             true,
+			"taskId":         taskID,
+			"worktreePath":   worktreePath,
+			"handoffContext": handoffContext,
+			"ownerHostId":    coord.SelfHostID(),
+			"ownerHostName":  coord.SelfHostName(),
+		},
+	}
+}
+
+func (m *Manager) handlePeerPushHotOps(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	coord := m.getSyncCoordinator()
+	if coord == nil || !coord.IsEnabled() {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "多端同步未启用"}
+	}
+	var ops []domain.SyncOp
+	var wrapped struct {
+		Ops []domain.SyncOp `json:"ops"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Ops != nil {
+		ops = wrapped.Ops
+	} else if err2 := json.Unmarshal(raw, &ops); err2 != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err2.Error()}
+	}
+	applied, err := coord.IngestHotOps(ctx, ops)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	return connectproto.MobileRPCResponse{
+		OK: true,
+		Data: map[string]any{
+			"ok":       true,
+			"applied":  applied,
+			"received": len(ops),
+		},
+	}
+}
+
+func (m *Manager) resolveLocalTaskRepoDir(ctx context.Context, task *domain.Task) string {
+	if task == nil {
+		return ""
+	}
+	if m.store != nil {
+		if rt, err := m.store.GetTaskLocalRuntime(ctx, task.ID); err == nil && rt != nil {
+			if strings.TrimSpace(rt.WorkspacePath) != "" {
+				return strings.TrimSpace(rt.WorkspacePath)
+			}
+			if strings.TrimSpace(rt.RepoPath) != "" {
+				return strings.TrimSpace(rt.RepoPath)
+			}
+		}
+	}
+	if strings.TrimSpace(task.WorkspacePath) != "" {
+		return strings.TrimSpace(task.WorkspacePath)
+	}
+	return strings.TrimSpace(task.RepoPath)
+}
+
+func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	coord := m.getSyncCoordinator()
+	if coord == nil || !coord.IsEnabled() {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "多端同步未启用"}
+	}
+	var p struct {
+		TaskID  string `json:"taskId"`
+		SyncKey string `json:"syncKey"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	taskID := m.resolveTaskIDFromPayload(ctx, p.TaskID, p.SyncKey)
+	if taskID == "" {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: "缺少 taskId 或 syncKey"}
+	}
+	if m.store == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "存储未就绪"}
+	}
+	task, err := m.store.GetTaskMeta(ctx, taskID)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	if task == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "not_found", Error: "任务不存在"}
+	}
+
+	// Best-effort pause if the task is actively running on this host.
+	if (task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe) && m.rpcFn != nil {
+		pauseReq, _ := json.Marshal(map[string]any{"taskId": taskID})
+		_, _ = m.rpcFn(ctx, "cancelCurrentTurn", pauseReq)
+	}
+
+	syncKey := strings.TrimSpace(task.SyncKey)
+	if syncKey == "" {
+		if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, taskID); sErr == nil {
+			syncKey = strings.TrimSpace(sk)
+		}
+	}
+
+	var blobSHA, baseCommit, canonicalRepoID string
+	repoDir := m.resolveLocalTaskRepoDir(ctx, task)
+	if repoDir != "" {
+		blobSHA, baseCommit, canonicalRepoID, err = coord.UploadWorkspaceDelta(ctx, repoDir)
+		if err != nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+		}
+	}
+
+	handoffCtx := strings.TrimSpace(task.HandoffContext)
+	if handoffCtx == "" {
+		parts := make([]string, 0, 3)
+		if s := strings.TrimSpace(task.Summary); s != "" {
+			parts = append(parts, s)
+		}
+		if s := strings.TrimSpace(task.LatestProgress); s != "" && s != strings.TrimSpace(task.Summary) {
+			parts = append(parts, s)
+		}
+		if s := strings.TrimSpace(task.Phase); s != "" {
+			parts = append(parts, "阶段："+s)
+		}
+		handoffCtx = strings.Join(parts, "\n")
+	}
+
+	if syncKey != "" && (blobSHA != "" || handoffCtx != "") {
+		runID := strings.TrimSpace(task.ActiveRunID)
+		if runID == "" {
+			runID = "handoff_" + taskID
+		}
+		_ = coord.PublishTaskRun(ctx, domain.TaskRunProjection{
+			RunID:           runID,
+			SyncKey:         syncKey,
+			OwnerHostID:     coord.SelfHostID(),
+			OwnerHostName:   coord.SelfHostName(),
+			Status:          domain.StatusPaused,
+			Phase:           task.Phase,
+			StationID:       task.StationID,
+			RepoCanonicalID: canonicalRepoID,
+			RepoName:        task.RepoLabel,
+			BranchName:      task.BranchName,
+			BaseCommitSHA:   baseCommit,
+			DeltaBlobSHA256: blobSHA,
+			HandoffContext:  handoffCtx,
+			HeartbeatAt:     m.nowFn().UTC(),
+			UpdatedAt:       m.nowFn().UTC(),
+		})
+	}
+
+	return connectproto.MobileRPCResponse{
+		OK: true,
+		Data: map[string]any{
+			"ok":              true,
+			"taskId":          taskID,
+			"syncKey":         syncKey,
+			"blobSHA256":      blobSHA,
+			"baseCommitSHA":   baseCommit,
+			"repoCanonicalId": canonicalRepoID,
+			"handoffContext":  handoffCtx,
+		},
+	}
+}
+
+func (m *Manager) handlePeerFetchWorkspaceDelta(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	coord := m.getSyncCoordinator()
+	if coord == nil || !coord.IsEnabled() {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "多端同步未启用"}
+	}
+	var p struct {
+		TaskID  string `json:"taskId"`
+		SyncKey string `json:"syncKey"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	taskID := m.resolveTaskIDFromPayload(ctx, p.TaskID, p.SyncKey)
+	if taskID == "" {
+		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: "缺少 taskId 或 syncKey"}
+	}
+	if m.store == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "存储未就绪"}
+	}
+	task, err := m.store.GetTaskMeta(ctx, taskID)
+	if err != nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	}
+	if task == nil {
+		return connectproto.MobileRPCResponse{OK: false, Code: "not_found", Error: "任务不存在"}
+	}
+	syncKey := strings.TrimSpace(task.SyncKey)
+	if syncKey == "" {
+		if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, taskID); sErr == nil {
+			syncKey = strings.TrimSpace(sk)
+		}
+	}
+
+	if repoDir := m.resolveLocalTaskRepoDir(ctx, task); repoDir != "" {
+		blobSHA, baseCommit, canonicalRepoID, upErr := coord.UploadWorkspaceDelta(ctx, repoDir)
+		if upErr != nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: upErr.Error()}
+		}
+		return connectproto.MobileRPCResponse{
+			OK: true,
+			Data: map[string]any{
+				"ok":              true,
+				"taskId":          taskID,
+				"syncKey":         syncKey,
+				"blobSHA256":      blobSHA,
+				"baseCommitSHA":   baseCommit,
+				"repoCanonicalId": canonicalRepoID,
+				"handoffContext":  strings.TrimSpace(task.HandoffContext),
+			},
+		}
+	}
+
+	if syncKey != "" {
+		if runs, rErr := m.store.ListTaskRunsBySyncKey(ctx, syncKey); rErr == nil {
+			for _, r := range runs {
+				if strings.TrimSpace(r.DeltaBlobSHA256) != "" {
+					return connectproto.MobileRPCResponse{
+						OK: true,
+						Data: map[string]any{
+							"ok":              true,
+							"taskId":          taskID,
+							"syncKey":         syncKey,
+							"blobSHA256":      r.DeltaBlobSHA256,
+							"baseCommitSHA":   r.BaseCommitSHA,
+							"repoCanonicalId": r.RepoCanonicalID,
+							"handoffContext":  r.HandoffContext,
+						},
+					}
+				}
+			}
+		}
+	}
+	return connectproto.MobileRPCResponse{OK: false, Code: "not_found", Error: "当前主机无可用的工作区增量"}
+}

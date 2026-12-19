@@ -2,6 +2,8 @@ package codereview
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -68,6 +70,7 @@ type Manager struct {
 	consecutiveErr int
 	wakeCh         chan struct{}
 	closed         bool
+	syncCoord      domain.SyncCoordinator
 }
 
 // Options wires external host dependencies into Manager cleanly (future plugin host boundary).
@@ -134,6 +137,50 @@ func (m *Manager) Close() {
 func (m *Manager) OnSettingsChanged() {
 	m.triggerWake()
 	m.pumpQueue()
+}
+
+// SetSyncCoordinator wires the distributed multi-host sync coordinator into the Code Review manager.
+// When coord is nil or disabled, all multi-host guards are transparent no-ops.
+func (m *Manager) SetSyncCoordinator(coord domain.SyncCoordinator) {
+	m.mu.Lock()
+	m.syncCoord = coord
+	m.mu.Unlock()
+}
+
+func (m *Manager) activeSyncCoord() domain.SyncCoordinator {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	coord := m.syncCoord
+	m.mu.Unlock()
+	if coord == nil || !coord.IsEnabled() {
+		return nil
+	}
+	return coord
+}
+
+func crLeaseScopeKey(item *domain.CodeReviewItem) (repoKey, localID, patchSetID string) {
+	repoKey = strings.TrimSpace(fallbackStr(item.RepoID, fallbackStr(item.RepoName, item.RepoPath)))
+	localID = strings.TrimSpace(item.LocalID)
+	patchSetID = strings.TrimSpace(fallbackStr(item.PatchSetBizID, fallbackStr(item.ToPatchSetBizID, fallbackStr(item.HeadCommitSHA, "latest"))))
+	return repoKey, localID, patchSetID
+}
+
+func crOpinionHash(opinion, commentFormat string, asDraft bool, item *domain.CodeReviewItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%s|%v|%s", strings.ToUpper(strings.TrimSpace(opinion)), strings.TrimSpace(commentFormat), asDraft, strings.TrimSpace(item.Summary))
+	for _, f := range item.Findings {
+		if !f.Included {
+			continue
+		}
+		fmt.Fprintf(&b, "\n%s:%d|%s|%s|%s|%s",
+			strings.ToLower(NormalizeDiffPath(f.FilePath)), f.Line,
+			strings.TrimSpace(f.Severity), strings.TrimSpace(f.Title),
+			strings.TrimSpace(f.Detail), strings.TrimSpace(f.Suggestion))
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:8])
 }
 
 func (m *Manager) triggerWake() {
@@ -1239,6 +1286,25 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	if err != nil || item == nil {
 		return
 	}
+	syncCoord := m.activeSyncCoord()
+	var activeCRLeaseTok *domain.SyncLeaseToken
+	currentCRLeaseName := ""
+	if syncCoord != nil {
+		rk, lid, psid := crLeaseScopeKey(item)
+		currentCRLeaseName = fmt.Sprintf("cr:%s:%s:%s", rk, lid, psid)
+		tok, won, lErr := syncCoord.AcquireLease(ctx, currentCRLeaseName, fmt.Sprintf("cr_%d", gen), 5*time.Minute)
+		if !won || lErr != nil {
+			return
+		}
+		activeCRLeaseTok = tok
+		defer func() {
+			if activeCRLeaseTok != nil {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = syncCoord.ReleaseLease(rCtx, activeCRLeaseTok)
+			}
+		}()
+	}
 	cfg, err := m.store.LoadSettings(ctx)
 	if err != nil {
 		return
@@ -1344,6 +1410,23 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, item.LocalID)
 	fromPS, toPS := resolveLatestPatchSetPair(patchSets)
 	applyMRMetaToItem(item, mr, orgID, fromPS, toPS, countSourcePatchSetVersions(patchSets, toPS), time.Now().UTC())
+	if syncCoord != nil {
+		rk2, lid2, ps2 := crLeaseScopeKey(item)
+		nextLeaseName := fmt.Sprintf("cr:%s:%s:%s", rk2, lid2, ps2)
+		if nextLeaseName != currentCRLeaseName {
+			tok2, won2, lErr2 := syncCoord.AcquireLease(ctx, nextLeaseName, fmt.Sprintf("cr_%d", gen), 5*time.Minute)
+			if !won2 || lErr2 != nil {
+				return
+			}
+			if activeCRLeaseTok != nil {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = syncCoord.ReleaseLease(rCtx, activeCRLeaseTok)
+				rCancel()
+			}
+			activeCRLeaseTok = tok2
+			currentCRLeaseName = nextLeaseName
+		}
+	}
 
 	fromRef := fallbackStr(fromPS.CommitID, mr.TargetBranch)
 	toRef := fallbackStr(toPS.CommitID, mr.SourceBranch)
@@ -1715,7 +1798,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	m.emitChanged(item.ID)
 }
 
-func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, item *domain.CodeReviewItem, opinion, commentFormat string, asDraft bool) error {
+func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, item *domain.CodeReviewItem, opinion, commentFormat string, asDraft bool) (retErr error) {
 	orgID := strings.TrimSpace(item.OrgID)
 	if orgID == "" {
 		if ident, err := m.codeup.ResolveIdentity(ctx, cfg); err == nil {
@@ -1740,6 +1823,36 @@ func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, 
 				item.FromPatchSetBizID = fromPS.BizID
 			}
 		}
+	}
+
+	// Cross-host submit lease & global writeback_ledger idempotency guard.
+	submitWBKey := ""
+	if coord := m.activeSyncCoord(); coord != nil {
+		rk, lid, psid := crLeaseScopeKey(item)
+		submitLeaseName := fmt.Sprintf("cr_submit:%s:%s:%s", rk, lid, psid)
+		tok, won, lErr := coord.AcquireLease(ctx, submitLeaseName, item.ID, 60*time.Second)
+		if !won || lErr != nil {
+			return errors.New("其他主机正在提交该 MR 的评审意见，请稍候")
+		}
+		if tok != nil {
+			defer func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = coord.ReleaseLease(rCtx, tok)
+			}()
+		}
+		opHash := crOpinionHash(opinion, commentFormat, asDraft, item)
+		submitWBKey = fmt.Sprintf("cr_submit:%s:%s:%s:%s", rk, lid, psid, opHash)
+		if has, _ := m.store.HasWritebackKey(ctx, submitWBKey); has {
+			item.WritebackNote = "检测到相同评审意见已提交至云效，已自动去重跳过。"
+			item.UpdatedAt = time.Now().UTC()
+			return nil
+		}
+		defer func() {
+			if retErr == nil && submitWBKey != "" {
+				_ = m.store.RecordWritebackSuccess(ctx, submitWBKey, item.ID, domain.SourceYunxiao, item.LocalID, opinion)
+			}
+		}()
 	}
 
 	useInline := commentFormat == domain.CRCommentFormatInlineAndSummary &&

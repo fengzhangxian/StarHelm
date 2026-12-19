@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"embed"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/codereview"
 	"starhelm/internal/connect"
+	"starhelm/internal/connectproto"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
 	"starhelm/internal/mcpserver"
@@ -22,6 +25,7 @@ import (
 	"starhelm/internal/scheduler"
 	"starhelm/internal/sources"
 	"starhelm/internal/store"
+	synceng "starhelm/internal/sync"
 	"starhelm/internal/sysutil"
 )
 
@@ -217,6 +221,53 @@ func run(args []string) error {
 	})
 	sched.SetConnectStatusProvider(connMgr.Status)
 	svc.SetConnectManager(connMgr)
+
+	var syncEng *synceng.Engine
+	syncEng = synceng.NewEngine(synceng.EngineOptions{
+		Store: st,
+		EmitFn: func(ev string, payload any) {
+			emitAll(ev, payload)
+		},
+		OnMembersChanged: func(mCtx context.Context, grp domain.SyncSpaceGroup) {
+			connMgr.SyncSpaceMembers(mCtx, grp)
+		},
+		OnHotOpsPush: func(hCtx context.Context, ops []domain.SyncOp) {
+			connMgr.PushHotOpsToPeers(hCtx, ops)
+		},
+		LocalRoutesProvider: connMgr.LocalRouteURLs,
+		OnDualRunConflict: func(cCtx context.Context, res synceng.DualRunResolution) {
+			selfID := syncEng.SelfHostID()
+			for _, loser := range res.Losers {
+				if loser.OwnerHostID == selfID && loser.RunID != "" {
+					sched.PauseTaskForSyncConflict(cCtx, loser.RunID, res.Winner.OwnerHostName)
+				}
+			}
+		},
+	})
+	_ = syncEng.Init(ctx)
+	sched.SetSyncCoordinator(syncEng)
+	crMgr.SetSyncCoordinator(syncEng)
+	connMgr.SetSyncCoordinator(syncEng)
+	connMgr.SetOnMobileDevicePaired(func(pCtx context.Context, dev domain.PairedMobileDevice) {
+		if !syncEng.IsEnabled() || strings.TrimSpace(dev.DevicePubKey) == "" {
+			return
+		}
+		go func() {
+			aCtx, aCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer aCancel()
+			memberHostID := dev.ID
+			if pubB, err := connectproto.DecodeB64(dev.DevicePubKey); err == nil && len(pubB) == ed25519.PublicKeySize {
+				memberHostID = connectproto.DeriveHostID(ed25519.PublicKey(pubB))
+			}
+			_, _ = syncEng.ApproveJoinMember(aCtx, domain.SyncGroupMember{
+				HostID:   memberHostID,
+				HostName: dev.Name,
+				Role:     domain.SyncRoleMobileClient,
+				PubKey:   dev.DevicePubKey,
+			})
+		}()
+	})
+	svc.SetSyncEngine(syncEng)
 	// Recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
 	// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.
 	sched.RecoverOnStartup(ctx)
@@ -234,7 +285,7 @@ func run(args []string) error {
 			return
 		}
 		var subWG sync.WaitGroup
-		subWG.Add(4)
+		subWG.Add(5)
 		go func() {
 			defer subWG.Done()
 			// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
@@ -253,6 +304,10 @@ func run(args []string) error {
 		go func() {
 			defer subWG.Done()
 			connMgr.RunLoop(ctx)
+		}()
+		go func() {
+			defer subWG.Done()
+			syncEng.RunLoop(ctx)
 		}()
 		subWG.Wait()
 	}()
@@ -347,6 +402,9 @@ func run(args []string) error {
 	quitCtx, quitCancel := context.WithTimeout(context.Background(), 6*time.Second)
 	sched.PrepareQuit(quitCtx, true)
 	quitCancel()
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = syncEng.FlushPendingOps(flushCtx)
+	flushCancel()
 	cancel()
 	bgDone := make(chan struct{})
 	go func() {

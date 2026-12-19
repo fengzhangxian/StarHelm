@@ -33,6 +33,7 @@ import (
 	"starhelm/internal/scheduler"
 	"starhelm/internal/sources"
 	"starhelm/internal/store"
+	synceng "starhelm/internal/sync"
 	"starhelm/internal/updater"
 )
 
@@ -45,6 +46,7 @@ type Service struct {
 	codeReviewMu      sync.Mutex
 	codeReview        *codereview.Manager
 	connect           *connect.Manager
+	syncEngine        *synceng.Engine
 	extraArgs         []string
 	skipAutostartSync bool
 	skillsMu          sync.Mutex
@@ -60,10 +62,38 @@ func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
 }
 
 func (s *Service) SetConnectManager(m *connect.Manager) {
+	s.codeReviewMu.Lock()
 	s.connect = m
+	s.codeReviewMu.Unlock()
+}
+
+func (s *Service) SetSyncEngine(e *synceng.Engine) {
+	s.codeReviewMu.Lock()
+	s.syncEngine = e
+	s.codeReviewMu.Unlock()
+}
+
+func (s *Service) ensureSyncEngine() *synceng.Engine {
+	s.codeReviewMu.Lock()
+	defer s.codeReviewMu.Unlock()
+	if s.syncEngine != nil {
+		return s.syncEngine
+	}
+	s.syncEngine = synceng.NewEngine(synceng.EngineOptions{
+		Store: s.store,
+		EmitFn: func(ev string, payload any) {
+			if s.ctrl != nil {
+				s.ctrl.PushEvent(ev, payload)
+			}
+		},
+	})
+	_ = s.syncEngine.Init(context.Background())
+	return s.syncEngine
 }
 
 func (s *Service) ensureConnectManager() *connect.Manager {
+	s.codeReviewMu.Lock()
+	defer s.codeReviewMu.Unlock()
 	if s.connect != nil {
 		return s.connect
 	}
@@ -380,6 +410,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				normWidget := domain.NormalizeDesktopWidgetConfig(next.DesktopWidget)
 				next.DesktopWidget = &normWidget
 			}
+			if next.Sync != nil {
+				if strings.TrimSpace(next.Sync.WebDAVPassword) == "" && cur.Sync != nil {
+					next.Sync.WebDAVPassword = cur.Sync.WebDAVPassword
+				}
+				next.Sync.HasWebDAVPassword = strings.TrimSpace(next.Sync.WebDAVPassword) != ""
+			} else if cur.Sync != nil {
+				cp := *cur.Sync
+				next.Sync = &cp
+			}
 			*cur = next
 			return nil
 		})
@@ -395,6 +434,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if s.connect != nil {
 			s.connect.OnSettingsChanged(ctx)
+		}
+		if s.syncEngine != nil {
+			_ = s.syncEngine.ReloadOptions(ctx)
 		}
 		if s.ctrl != nil {
 			if cfg.MinimizeToTray != prevCfg.MinimizeToTray || cfg.CloseToTray != prevCfg.CloseToTray {
@@ -5215,6 +5257,253 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		mgr := s.ensureConnectManager()
 		return mgr.SendTestNotification(ctx, p.Title, p.Body)
+
+	case "getSyncStatus":
+		eng := s.ensureSyncEngine()
+		return map[string]any{"status": eng.Status(ctx)}, nil
+
+	case "getSyncJoinIdentity":
+		eng := s.ensureSyncEngine()
+		id, err := eng.GetJoinIdentity(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"identity": id}, nil
+
+	case "createSyncSpace":
+		var req synceng.CreateSpaceRequest
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+		}
+		eng := s.ensureSyncEngine()
+		phrase, st, err := eng.CreateSpace(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"recoveryPhrase": phrase, "status": st}, nil
+
+	case "startSyncPairing":
+		eng := s.ensureSyncEngine()
+		sess, err := eng.StartPairing(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"pairing": sess, "status": eng.Status(ctx)}, nil
+
+	case "approveSyncMember":
+		var p struct {
+			RequestCode string                 `json:"requestCode"`
+			Member      domain.SyncGroupMember `json:"member"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		member := p.Member
+		if strings.TrimSpace(p.RequestCode) != "" {
+			parsed, err := synceng.ParseSyncJoinRequest(p.RequestCode)
+			if err != nil {
+				return nil, err
+			}
+			member = parsed
+		}
+		if strings.TrimSpace(member.HostID) == "" || strings.TrimSpace(member.PubKey) == "" {
+			return nil, errors.New("缺少新设备身份信息或入组身份码")
+		}
+		eng := s.ensureSyncEngine()
+		grp, err := eng.ApproveJoinMember(ctx, member)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"group": grp, "status": eng.Status(ctx)}, nil
+
+	case "previewSyncJoin":
+		var p struct {
+			PairURI string `json:"pairUri"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		prev, err := eng.PreviewJoinSpace(ctx, p.PairURI)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"preview": prev}, nil
+
+	case "joinSyncSpace":
+		var p struct {
+			PairURI  string `json:"pairUri"`
+			Strategy string `json:"strategy"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		st, err := eng.JoinSpace(ctx, p.PairURI, p.Strategy)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": st}, nil
+
+	case "recoverSyncSpace":
+		var p struct {
+			Phrase string `json:"phrase"`
+			synceng.CreateSpaceRequest
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		st, err := eng.RecoverSpaceWithMnemonic(ctx, p.Phrase, p.CreateSpaceRequest)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": st}, nil
+
+	case "triggerSyncNow":
+		eng := s.ensureSyncEngine()
+		if err := eng.SyncOnce(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": eng.Status(ctx)}, nil
+
+	case "revokeSyncMember":
+		var p struct {
+			HostID string `json:"hostId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		st, err := eng.RevokeMember(ctx, p.HostID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": st}, nil
+
+	case "resolveMachineClone":
+		var p struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		st, err := eng.ResolveMachineClone(ctx, p.Mode)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": st}, nil
+
+	case "scanSyncRepoMappings":
+		eng := s.ensureSyncEngine()
+		cnt, err := eng.ScanLocalRepoMappings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"count": cnt, "status": eng.Status(ctx)}, nil
+
+	case "saveSyncRepoMapping":
+		var p struct {
+			RepoCanonicalID string `json:"repoCanonicalId"`
+			RepoName        string `json:"repoName"`
+			LocalPath       string `json:"localPath"`
+			WIPBranchMode   string `json:"wipBranchMode"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		mappings, _ := s.store.ListLocalRepoMappings(ctx)
+		var cur domain.LocalRepoMapping
+		for _, m := range mappings {
+			if m.RepoCanonicalID == p.RepoCanonicalID {
+				cur = m
+				break
+			}
+		}
+		cur.RepoCanonicalID = p.RepoCanonicalID
+		if p.RepoName != "" {
+			cur.RepoName = p.RepoName
+		}
+		if p.LocalPath != "" {
+			cur.LocalPath = p.LocalPath
+		}
+		if p.WIPBranchMode != "" {
+			cur.WIPBranchMode = p.WIPBranchMode
+		}
+		cur.UpdatedAt = time.Now().UTC()
+		if err := s.store.UpsertLocalRepoMapping(ctx, cur); err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": s.ensureSyncEngine().Status(ctx)}, nil
+
+	case "migrateSyncMailbox":
+		var req synceng.CreateSpaceRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		st, err := eng.MigrateMailbox(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": st}, nil
+
+	case "setSyncOption":
+		var p struct {
+			Key   string `json:"key"`
+			Value bool   `json:"value"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		_, err := s.store.UpdateSettings(ctx, func(cur *domain.AppSettings) error {
+			sc := cur.EffectiveSyncConfig()
+			switch p.Key {
+			case "preferIntakeHost":
+				sc.PreferIntakeHost = p.Value
+			case "autoDeltaOnPause":
+				sc.AutoDeltaOnPause = p.Value
+			case "enableLanHotSync":
+				sc.EnableLANHotSync = p.Value
+			case "syncCredentials":
+				sc.SyncCredentials = p.Value
+			}
+			cur.Sync = &sc
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if p.Key == "syncCredentials" {
+			s.store.SetSyncCredentialsEnabled(p.Value)
+			if p.Value {
+				_ = s.store.EmitCredentialsSyncOp(ctx)
+			}
+		}
+		if s.syncEngine != nil {
+			_ = s.syncEngine.ReloadOptions(ctx)
+			if p.Key == "syncCredentials" && p.Value {
+				s.syncEngine.NotifyLocalWrite()
+			}
+		}
+		return map[string]any{"status": s.ensureSyncEngine().Status(ctx)}, nil
+
+	case "handoffTaskToLocal":
+		var p struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		wtPath, hCtx, err := eng.HandoffTaskToLocal(ctx, p.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"worktreePath": wtPath, "handoffContext": hCtx, "status": eng.Status(ctx)}, nil
 
 	case "exportTeamPreset":
 		var p struct {

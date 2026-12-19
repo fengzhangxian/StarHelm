@@ -12,6 +12,7 @@ import (
 	"starhelm/internal/agents"
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
+	"starhelm/internal/store"
 )
 
 func hasHostSubtask(subs []domain.BatchSubtask, taskID string) bool {
@@ -176,6 +177,57 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 	}
 
 	s.dispatchMu.Lock()
+	// Multi-host active-owner & lease guard: verify no incoming subtask is owned/running on another host
+	// or holds an active remote task:<syncKey> lease before appending into the target task.
+	var probeLeases []*domain.SyncLeaseToken
+	coord := s.activeSyncCoord()
+	releaseProbeLeases := func() {
+		if coord == nil || len(probeLeases) == 0 {
+			return
+		}
+		for _, pt := range probeLeases {
+			_ = coord.ReleaseLease(context.Background(), pt)
+		}
+		probeLeases = nil
+	}
+	defer releaseProbeLeases()
+
+	if coord != nil {
+		seenAdd := make(map[string]bool, len(addTaskIDs))
+		for _, rawID := range addTaskIDs {
+			id := strings.TrimSpace(rawID)
+			if id == "" || id == targetTaskID || seenAdd[id] {
+				continue
+			}
+			seenAdd[id] = true
+			sub, gErr := s.store.GetTask(ctx, id)
+			if gErr != nil || sub == nil {
+				continue
+			}
+			if s.isOwnedByOtherHost(sub.OwnerHostID) && sub.Status.OccupiesSlot() {
+				releaseProbeLeases()
+				s.dispatchMu.Unlock()
+				return domain.DynamicSubtaskResult{}, formatTaskLeaseHeldErr(sub.Title, nil, sub, nil)
+			}
+			if sub.Status != domain.StatusInbox {
+				continue
+			}
+			leaseKey := "task:" + store.ComputeTaskSyncKey(*sub)
+			if coord.IsLeaseHeldBySelf(leaseKey) {
+				continue
+			}
+			tok, won, lErr := coord.AcquireLease(ctx, leaseKey, "append_subtask_check", 30*time.Second)
+			if !won {
+				releaseProbeLeases()
+				s.dispatchMu.Unlock()
+				return domain.DynamicSubtaskResult{}, formatTaskLeaseHeldErr(sub.Title, tok, sub, lErr)
+			}
+			if tok != nil {
+				probeLeases = append(probeLeases, tok)
+			}
+		}
+	}
+
 	// Always hold promoteMu across the tx + attachment copy + queued notice write (dispatchMu -> promoteMu order)
 	// so a task transitioning into StatusQueued concurrently can never race ahead of CopyAttachment/pendingResumePrompt.
 	s.promoteMu.Lock()
@@ -223,6 +275,7 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 		return nil
 	})
 	if err != nil {
+		releaseProbeLeases()
 		s.promoteMu.Unlock()
 		s.dispatchMu.Unlock()
 		if s.promotePending.Load() {
@@ -230,6 +283,7 @@ func (s *Scheduler) AppendSubtasksToTask(ctx context.Context, targetTaskID strin
 		}
 		return domain.DynamicSubtaskResult{}, err
 	}
+	releaseProbeLeases()
 
 	// Carry over pre-staged attachments & stage materialized SourceMedia BEFORE releasing promoteMu
 	// so queued tasks always launch with their readable files in AttachDir!

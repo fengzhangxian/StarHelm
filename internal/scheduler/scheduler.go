@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	"starhelm/internal/probe"
 	"starhelm/internal/sources"
 	"starhelm/internal/store"
+	"starhelm/internal/sync/mailbox"
 )
 
 // Notifier abstracts OS desktop notifications so scheduler stays cleanly testable.
@@ -83,6 +85,10 @@ type Scheduler struct {
 	privilegeNoticeFn     func() *domain.DesktopPrivilegeNotice
 	codeReviewStatsFn     func(context.Context) *domain.CodeReviewSummaryStats
 	connectStatusFn       func(context.Context) *domain.ConnectStatus
+	syncCoord             domain.SyncCoordinator
+	taskLeases            map[string]*domain.SyncLeaseToken
+	taskLeaseCancels      map[string]context.CancelFunc
+	syncTaskRunLastPub    map[string]time.Time
 
 	mu                  sync.Mutex
 	sessions            map[string]agents.SessionHandle // taskID -> active session
@@ -160,8 +166,9 @@ type Scheduler struct {
 	closeDesktopFn       func(context.Context, domain.StationID, string, agents.OrcaRecoveryRequest) error
 
 	// Configurable thresholds (defaults per §§4.4–4.5, overridable in unit tests)
-	StallThreshold time.Duration
-	NeedsMeTimeout time.Duration
+	StallThreshold         time.Duration
+	NeedsMeTimeout         time.Duration
+	taskLeaseRenewInterval time.Duration
 }
 
 type reattachRunMeta struct {
@@ -242,6 +249,9 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		termSyncDirty:        map[string]bool{},
 		termTouchInFlight:    map[string]bool{},
 		gitFilesScanAt:       map[string]time.Time{},
+		taskLeases:           map[string]*domain.SyncLeaseToken{},
+		taskLeaseCancels:     map[string]context.CancelFunc{},
+		syncTaskRunLastPub:   map[string]time.Time{},
 		StallThreshold:       10 * time.Minute,
 		NeedsMeTimeout:       30 * time.Minute,
 	}
@@ -2923,6 +2933,8 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 	}
 	// Once a task is completed/closed in StarHelm, stop active runner process trees (Claude/Agy/Orca/T3Code)
 	// and close any desktop session tab opened for this task.
+	s.releaseTaskLease(ctx, taskID)
+	s.publishTaskRunProjection(ctx, taskSnap, "", "")
 	s.closeDesktopSessionForTask(ctx, taskSnap)
 	if t.Status.OccupiesSlot() {
 		s.PromoteQueue(ctx)
@@ -4608,6 +4620,9 @@ func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) 
 	var candidates []domain.Task
 	missingStationForActive := false
 	for _, t := range tasks {
+		if s.isOwnedByOtherHost(t.OwnerHostID) {
+			continue
+		}
 		if !isExternalSessionStation(t.StationID) {
 			continue
 		}
@@ -5586,6 +5601,448 @@ func (s *Scheduler) SetConnectStatusProvider(fn func(context.Context) *domain.Co
 	s.mu.Unlock()
 }
 
+var errRemoteLeaseHeld = errors.New("task lease held by another host")
+
+// SetSyncCoordinator wires the distributed multi-host sync coordinator into Scheduler.
+// When coord is nil or disabled, all multi-host guards are transparent no-ops.
+func (s *Scheduler) SetSyncCoordinator(coord domain.SyncCoordinator) {
+	s.mu.Lock()
+	s.syncCoord = coord
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) activeSyncCoord() domain.SyncCoordinator {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	coord := s.syncCoord
+	s.mu.Unlock()
+	if coord == nil || !coord.IsEnabled() {
+		return nil
+	}
+	return coord
+}
+
+func (s *Scheduler) syncSelfHostID() string {
+	if coord := s.activeSyncCoord(); coord != nil {
+		return strings.TrimSpace(coord.SelfHostID())
+	}
+	return ""
+}
+
+func (s *Scheduler) syncSelfHostName() string {
+	if coord := s.activeSyncCoord(); coord != nil {
+		return strings.TrimSpace(coord.SelfHostName())
+	}
+	return ""
+}
+
+func (s *Scheduler) isOwnedByOtherHost(ownerHostID string) bool {
+	owner := strings.TrimSpace(ownerHostID)
+	if owner == "" {
+		return false
+	}
+	selfID := s.syncSelfHostID()
+	return selfID != "" && owner != selfID
+}
+
+func (s *Scheduler) isTargetedToOtherHost(targetHostID string) bool {
+	target := strings.TrimSpace(targetHostID)
+	if target == "" {
+		return false
+	}
+	selfID := s.syncSelfHostID()
+	return selfID != "" && target != selfID
+}
+
+func syncShortHash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:8])
+}
+
+func formatTaskLeaseHeldErr(title string, tok *domain.SyncLeaseToken, t *domain.Task, err error) error {
+	owner := ""
+	if tok != nil && strings.TrimSpace(tok.OwnerHostID) != "" {
+		owner = strings.TrimSpace(tok.OwnerHostID)
+	}
+	if owner == "" && t != nil {
+		owner = strings.TrimSpace(t.OwnerHostName)
+		if owner == "" {
+			owner = strings.TrimSpace(t.OwnerHostID)
+		}
+	}
+	if owner == "" && err != nil {
+		owner = strings.TrimSpace(err.Error())
+	}
+	if owner == "" {
+		owner = "其他主机"
+	}
+	return fmt.Errorf("%w: 任务「%s」正由 %s 持有执行租约，已拦截重复派发", errRemoteLeaseHeld, title, owner)
+}
+
+func (s *Scheduler) buildTaskRunProjection(t domain.Task, checkpointID, checkpointSummary string) domain.TaskRunProjection {
+	now := time.Now().UTC()
+	ownerID := strings.TrimSpace(t.OwnerHostID)
+	ownerName := strings.TrimSpace(t.OwnerHostName)
+	if coord := s.activeSyncCoord(); coord != nil {
+		if ownerID == "" {
+			ownerID = strings.TrimSpace(coord.SelfHostID())
+		}
+		if ownerName == "" {
+			ownerName = strings.TrimSpace(coord.SelfHostName())
+		}
+	}
+	runID := strings.TrimSpace(t.ActiveRunID)
+	if runID == "" {
+		runID = "run_" + strings.TrimSpace(t.ID)
+	}
+	repoName := strings.TrimSpace(t.RepoLabel)
+	if repoName == "" && strings.TrimSpace(t.RepoPath) != "" {
+		repoName = filepath.Base(strings.TrimSpace(t.RepoPath))
+	}
+	return domain.TaskRunProjection{
+		RunID:             runID,
+		SyncKey:           store.ComputeTaskSyncKey(t),
+		OwnerHostID:       ownerID,
+		OwnerHostName:     ownerName,
+		Status:            t.Status,
+		Phase:             t.Phase,
+		StationID:         t.StationID,
+		RepoName:          repoName,
+		BranchName:        t.BranchName,
+		LatestProgress:    firstNonEmpty(t.LatestProgress, t.Summary, t.Phase),
+		HandoffContext:    t.HandoffContext,
+		Files:             append([]domain.FileChange(nil), t.Files...),
+		CheckpointID:      strings.TrimSpace(checkpointID),
+		CheckpointSummary: strings.TrimSpace(checkpointSummary),
+		StartedAt:         t.StartedAt,
+		HeartbeatAt:       now,
+		UpdatedAt:         now,
+	}
+}
+
+func (s *Scheduler) publishTaskRunProjection(ctx context.Context, t domain.Task, checkpointID, checkpointSummary string) {
+	coord := s.activeSyncCoord()
+	if coord == nil {
+		return
+	}
+	if s.isOwnedByOtherHost(t.OwnerHostID) {
+		return
+	}
+	proj := s.buildTaskRunProjection(t, checkpointID, checkpointSummary)
+	s.mu.Lock()
+	s.syncTaskRunLastPub[t.ID] = time.Now()
+	s.mu.Unlock()
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = coord.PublishTaskRun(pCtx, proj)
+}
+
+func (s *Scheduler) maybePublishTaskRunHeartbeat(ctx context.Context, taskID, runID string) {
+	coord := s.activeSyncCoord()
+	if coord == nil {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.activeRunID[taskID] != runID {
+		s.mu.Unlock()
+		return
+	}
+	if last := s.syncTaskRunLastPub[taskID]; !last.IsZero() && now.Sub(last) < 25*time.Second {
+		s.mu.Unlock()
+		return
+	}
+	s.syncTaskRunLastPub[taskID] = now
+	s.mu.Unlock()
+	go func() {
+		hCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if meta, err := s.store.GetTaskMeta(hCtx, taskID); err == nil && meta != nil && meta.ActiveRunID == runID {
+			s.publishTaskRunProjection(hCtx, *meta, "", "")
+		}
+	}()
+}
+
+func isLeaseLostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, mailbox.ErrPreconditionFailed) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "lease held") ||
+		strings.Contains(msg, "precondition failed") ||
+		strings.Contains(msg, "claim")
+}
+
+func (s *Scheduler) startTaskLeaseRenewal(taskID, runID string, tok *domain.SyncLeaseToken) {
+	coord := s.activeSyncCoord()
+	if coord == nil || tok == nil {
+		return
+	}
+	s.mu.Lock()
+	if prevCancel := s.taskLeaseCancels[taskID]; prevCancel != nil {
+		prevCancel()
+	}
+	baseCtx := s.bgCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	interval := s.taskLeaseRenewInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	rCtx, cancel := context.WithCancel(baseCtx)
+	s.taskLeases[taskID] = tok
+	s.taskLeaseCancels[taskID] = cancel
+	s.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-rCtx.Done():
+				return
+			case <-ticker.C:
+				c := s.activeSyncCoord()
+				if c == nil || s.quitting.Load() {
+					return
+				}
+				s.mu.Lock()
+				stillActive := s.activeRunID[taskID] == runID
+				curTok := s.taskLeases[taskID]
+				s.mu.Unlock()
+				if !stillActive || curTok == nil || curTok != tok {
+					return
+				}
+				tCtx, tCancel := context.WithTimeout(rCtx, 8*time.Second)
+				err := c.RenewLease(tCtx, tok, 90*time.Second)
+				if err != nil {
+					tCancel()
+					if isLeaseLostError(err) {
+						s.PauseTaskForSyncConflict(baseCtx, runID, "其他主机")
+						return
+					}
+					continue
+				}
+				if meta, err := s.store.GetTaskMeta(tCtx, taskID); err == nil && meta != nil && meta.ActiveRunID == runID {
+					s.publishTaskRunProjection(tCtx, *meta, "", "")
+				}
+				tCancel()
+			}
+		}
+	}()
+}
+
+func (s *Scheduler) releaseTaskLease(ctx context.Context, taskID string) {
+	s.mu.Lock()
+	cancel := s.taskLeaseCancels[taskID]
+	delete(s.taskLeaseCancels, taskID)
+	tok := s.taskLeases[taskID]
+	delete(s.taskLeases, taskID)
+	delete(s.syncTaskRunLastPub, taskID)
+	coord := s.syncCoord
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if tok != nil && coord != nil && coord.IsEnabled() {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rCancel()
+		_ = coord.ReleaseLease(rCtx, tok)
+	}
+}
+
+// PauseTaskForSyncConflict pauses a locally active task that lost an offline dual-run conflict (§5.2),
+// aborting its live agent session so it cannot execute Git Push or remote writeback, releasing its lease,
+// and emitting "sync:conflict" and "state:changed" events.
+func (s *Scheduler) PauseTaskForSyncConflict(ctx context.Context, runID, winnerHostName string) {
+	runID = strings.TrimSpace(runID)
+	if s == nil || runID == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	winner := strings.TrimSpace(winnerHostName)
+	if winner == "" {
+		winner = "其他主机"
+	}
+	phase := "离线双开冲突已暂停（主机 " + winner + " 优先）"
+
+	var targetID string
+	s.mu.Lock()
+	for tid, rid := range s.activeRunID {
+		if strings.TrimSpace(rid) == runID {
+			targetID = tid
+			break
+		}
+	}
+	s.mu.Unlock()
+
+	if targetID == "" {
+		tasks, err := s.store.ListTasksLight(ctx)
+		if err != nil {
+			return
+		}
+		for _, t := range tasks {
+			if s.isOwnedByOtherHost(t.OwnerHostID) {
+				continue
+			}
+			if !t.Status.OccupiesSlot() && t.Status != domain.StatusQueued {
+				continue
+			}
+			tid := strings.TrimSpace(t.ID)
+			ar := strings.TrimSpace(t.ActiveRunID)
+			if ar == runID || (ar == "" && runID == "run_"+tid) {
+				targetID = tid
+				break
+			}
+		}
+	}
+	if targetID == "" {
+		return
+	}
+
+	now := time.Now().UTC()
+	paused := false
+	var pausedRunID string
+	// Wrap UpdateTask with OriginRemoteSync so pausing the LOSER host never emits a new HLC
+	// `paused` op that would clobber the WINNER host's running state across the sync space.
+	remoteCtx := store.WithWriteOrigin(ctx, store.OriginRemoteSync)
+	pausedSnap, err := s.store.UpdateTask(remoteCtx, targetID, func(cur *domain.Task) (bool, error) {
+		if s.isOwnedByOtherHost(cur.OwnerHostID) {
+			return false, nil
+		}
+		if !cur.Status.OccupiesSlot() && cur.Status != domain.StatusQueued {
+			return false, nil
+		}
+		curRun := strings.TrimSpace(cur.ActiveRunID)
+		if curRun != "" && curRun != runID {
+			return false, nil
+		}
+		freezeElapsed(cur, now)
+		cur.Status = domain.StatusPaused
+		cur.Phase = phase
+		cur.NeedsMeSince = nil
+		cur.Stalled = false
+		paused = true
+		pausedRunID = curRun
+		if pausedRunID == "" {
+			pausedRunID = runID
+		}
+		return true, nil
+	})
+	if err != nil || !paused || pausedSnap == nil {
+		return
+	}
+
+	s.mu.Lock()
+	h := s.sessions[targetID]
+	scr := s.liveScreens[targetID]
+	if rid := s.activeRunID[targetID]; rid != "" {
+		s.abortedRuns[rid] = now
+		delete(s.reattachRuns, rid)
+	} else {
+		s.abortedRuns[runID] = now
+		delete(s.reattachRuns, runID)
+	}
+	delete(s.sessions, targetID)
+	delete(s.activeRunID, targetID)
+	delete(s.lastStepTouch, targetID)
+	delete(s.pendingResumePrompt, targetID)
+	delete(s.pendingSubtaskPrompt, targetID)
+	delete(s.livePickerScreens, targetID)
+	s.pruneDesktopTaskMapsLocked(targetID)
+	if !s.termBurstActive[targetID] {
+		delete(s.liveScreens, targetID)
+	}
+	s.mu.Unlock()
+
+	if scr != "" {
+		_ = s.store.SaveTaskScreen(ctx, targetID, scr)
+	}
+	if h != nil {
+		_ = h.Abort()
+	}
+
+	s.releaseTaskLease(ctx, targetID)
+	if coord := s.activeSyncCoord(); coord != nil {
+		proj := s.buildTaskRunProjection(*pausedSnap, "", "")
+		if pausedRunID != "" {
+			proj.RunID = pausedRunID
+		}
+		proj.ConflictPaused = true
+		s.mu.Lock()
+		s.syncTaskRunLastPub[targetID] = time.Now()
+		s.mu.Unlock()
+		pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = coord.PublishTaskRun(pCtx, proj)
+		pCancel()
+	}
+
+	_, _ = s.store.AppendStep(ctx, domain.StepEvent{
+		TaskID: targetID,
+		RunID:  pausedRunID,
+		Kind:   "SYSTEM",
+		Title:  phase + "（已阻止自动推送与回写，请人工核对冲突）",
+	})
+
+	s.PromoteQueue(ctx)
+	s.refreshTrayBadge(ctx)
+	s.emit("sync:conflict", map[string]any{
+		"taskId":         targetID,
+		"runId":          pausedRunID,
+		"syncKey":        store.ComputeTaskSyncKey(*pausedSnap),
+		"winnerHostName": winner,
+		"phase":          phase,
+	})
+	s.emit("state:changed", nil)
+}
+
+func (s *Scheduler) maybeUploadWorkspaceDeltaAsync(t domain.Task) {
+	coord := s.activeSyncCoord()
+	if coord == nil {
+		return
+	}
+	if s.isOwnedByOtherHost(t.OwnerHostID) {
+		return
+	}
+	repoDir := strings.TrimSpace(t.WorkspacePath)
+	if repoDir == "" {
+		repoDir = strings.TrimSpace(t.RepoPath)
+	}
+	if repoDir == "" {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
+		return
+	}
+	go func(task domain.Task, dir string) {
+		uCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cfg, err := s.store.LoadSettings(uCtx)
+		if err != nil || !cfg.EffectiveSyncConfig().AutoDeltaOnPause {
+			return
+		}
+		blobSHA, baseSHA, canonicalID, err := coord.UploadWorkspaceDelta(uCtx, dir)
+		if err != nil || (strings.TrimSpace(blobSHA) == "" && strings.TrimSpace(baseSHA) == "") {
+			return
+		}
+		proj := s.buildTaskRunProjection(task, "", "")
+		proj.DeltaBlobSHA256 = strings.TrimSpace(blobSHA)
+		proj.BaseCommitSHA = strings.TrimSpace(baseSHA)
+		if strings.TrimSpace(canonicalID) != "" {
+			proj.RepoCanonicalID = strings.TrimSpace(canonicalID)
+		}
+		_ = coord.PublishTaskRun(uCtx, proj)
+	}(t, repoDir)
+}
+
 // StationProbesSnapshot returns a thread-safe copy of the latest probed stations for plugin modules.
 func (s *Scheduler) StationProbesSnapshot() []domain.StationProbe {
 	return s.intelSnapshotStations()
@@ -5799,6 +6256,9 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			nowWall := now.Round(0)
 			if nowWall.Sub(prevWall) > 90*time.Second {
 				sources.CloseIdleMCPConnections()
+				if coord := s.activeSyncCoord(); coord != nil {
+					go coord.OnSystemWake(ctx)
+				}
 				go s.ReconcileDesktopSessions(ctx)
 				// Immediately catch up Dida365 & Yunxiao after OS sleep/hibernate instead of waiting up to 5m on paused monotonic timers.
 				if didaConfigured && didaSec > 0 {
@@ -5988,12 +6448,15 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 	}
 	changed := false
 	for _, t := range tasks {
+		if s.isOwnedByOtherHost(t.OwnerHostID) {
+			continue
+		}
 		switch t.Status {
 		case domain.StatusRunning:
 			// Zero-I/O while healthy: only write to SQLite when transitioning into stalled (§4.4 / C2)
 			if !t.Stalled && t.LastOutputAt != nil && now.Sub(*t.LastOutputAt) >= s.StallThreshold {
 				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-					if cur.Status != domain.StatusRunning || cur.Stalled {
+					if cur.Status != domain.StatusRunning || cur.Stalled || s.isOwnedByOtherHost(cur.OwnerHostID) {
 						return false, nil
 					}
 					cur.Stalled = true
@@ -6009,8 +6472,9 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 				isAutoTask := isAutomationTaskID(t.ID)
 				var pausedStation domain.StationID
 				var pausedRunID string
+				var pausedSnap domain.Task
 				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
-					if cur.Status != domain.StatusNeedsMe || cur.NeedsMeSince == nil || now.Sub(*cur.NeedsMeSince) < s.NeedsMeTimeout {
+					if cur.Status != domain.StatusNeedsMe || cur.NeedsMeSince == nil || now.Sub(*cur.NeedsMeSince) < s.NeedsMeTimeout || s.isOwnedByOtherHost(cur.OwnerHostID) {
 						return false, nil
 					}
 					freezeElapsed(cur, now)
@@ -6025,10 +6489,16 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 					paused = true
 					pausedStation = cur.StationID
 					pausedRunID = cur.ActiveRunID
+					pausedSnap = *cur
 					return true, nil
 				})
 				if !paused {
 					continue
+				}
+				s.releaseTaskLease(ctx, t.ID)
+				s.publishTaskRunProjection(ctx, pausedSnap, "", "")
+				if pausedSnap.Status == domain.StatusPaused {
+					s.maybeUploadWorkspaceDeltaAsync(pausedSnap)
 				}
 				s.mu.Lock()
 				h := s.sessions[t.ID]
@@ -6137,6 +6607,12 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	cfg.PolishAPIKey = ""
 	cfg.HasCloudAIAPIKey = strings.TrimSpace(cfg.CloudAIAPIKey) != ""
 	cfg.CloudAIAPIKey = ""
+	if cfg.Sync != nil {
+		sc := *cfg.Sync
+		sc.HasWebDAVPassword = strings.TrimSpace(sc.WebDAVPassword) != ""
+		sc.WebDAVPassword = ""
+		cfg.Sync = &sc
+	}
 	effRole := cfg.EffectiveRoleProfile()
 	cfg.RoleProfile = effRole
 	effFeats := cfg.EffectiveFeatures()
@@ -6315,6 +6791,13 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		yxUID, yxUName = s.syncer.CachedYunxiaoUser()
 	}
 
+	var syncStatus *domain.SyncStatus
+	s.mu.Lock()
+	syncCoordSnap := s.syncCoord
+	s.mu.Unlock()
+	if syncCoordSnap != nil {
+		syncStatus = syncCoordSnap.Status(ctx)
+	}
 	dtVoiceProf := s.GetDingTalkVoiceProfile(ctx)
 	return domain.Snapshot{
 		Tasks:                tasks,
@@ -6336,6 +6819,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		YunxiaoUserName:   yxUName,
 		CodeReviewStats:   crStats,
 		ConnectStatus:     connStatus,
+		SyncStatus:        syncStatus,
 		SplitJobs:         s.ListSplitJobSummaries(),
 		StateVersion:      snapVer,
 	}, nil
@@ -6561,6 +7045,10 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		if t == nil {
 			return nil, fmt.Errorf("任务不存在：%s", id)
 		}
+		// Multi-host active-owner guard: block dispatching or merging a task owned & running on another host
+		if s.isOwnedByOtherHost(t.OwnerHostID) && t.Status.OccupiesSlot() {
+			return t, formatTaskLeaseHeldErr(t.Title, nil, t, nil)
+		}
 		// Single active execution instance per card guard (§4.3) + reject archived/done/review/merged subtasks
 		if t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusQueued {
 			return t, fmt.Errorf("任务「%s」当前已有活跃执行实例（%s），禁止重复派发", t.Title, t.Status)
@@ -6634,8 +7122,55 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		}
 	}
 
+	targetHostID := strings.TrimSpace(req.TargetHostID)
+	if targetHostID == "" {
+		targetHostID = s.syncSelfHostID()
+	}
+
 	// Single task OR split multi-task
 	if len(targets) == 1 || req.Strategy == "split" {
+		// Pre-acquire distributed task:<syncKey> leases before mutating local SQLite so double-dispatch is blocked immediately.
+		var preAcquired []struct {
+			taskID string
+			tok    *domain.SyncLeaseToken
+		}
+		if coord := s.activeSyncCoord(); coord != nil {
+			depIDCheck := strings.TrimSpace(req.DependsOnTaskID)
+			waitingDepGlobal := false
+			if depIDCheck != "" {
+				if depTask, dErr := s.store.GetTaskMeta(ctx, depIDCheck); dErr == nil && depTask != nil &&
+					depTask.Status != domain.StatusReview && depTask.Status != domain.StatusDone {
+					waitingDepGlobal = true
+				}
+			}
+			for i := range targets {
+				if waitingDepGlobal && depIDCheck != targets[i].ID {
+					continue
+				}
+				syncKey := store.ComputeTaskSyncKey(targets[i])
+				tok, won, lErr := coord.AcquireLease(ctx, "task:"+syncKey, "dispatch_"+targets[i].ID, 90*time.Second)
+				if !won {
+					for _, pa := range preAcquired {
+						_ = coord.ReleaseLease(ctx, pa.tok)
+						s.mu.Lock()
+						if s.taskLeases[pa.taskID] == pa.tok {
+							delete(s.taskLeases, pa.taskID)
+						}
+						s.mu.Unlock()
+					}
+					return nil, formatTaskLeaseHeldErr(targets[i].Title, tok, &targets[i], lErr)
+				}
+				if tok != nil {
+					preAcquired = append(preAcquired, struct {
+						taskID string
+						tok    *domain.SyncLeaseToken
+					}{taskID: targets[i].ID, tok: tok})
+					s.mu.Lock()
+					s.taskLeases[targets[i].ID] = tok
+					s.mu.Unlock()
+				}
+			}
+		}
 		var first *domain.Task
 		maxOrd := s.nextQueueOrder(ctx)
 		for i := range targets {
@@ -6732,6 +7267,9 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 					cur.ActiveRunID = ""
 					cur.Phase = "排队中"
 					cur.QueueOrder = maxOrd + i
+					if targetHostID != "" {
+						cur.TargetHostID = targetHostID
+					}
 				}
 				markReleaseBlockedLocked(cur, "任务已重新派发执行")
 				cur.ShelvedUntil = nil
@@ -6746,6 +7284,9 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				s.clearReattachBackoff(tid)
 			}
 			if uErr != nil {
+				for _, pa := range preAcquired {
+					s.releaseTaskLease(ctx, pa.taskID)
+				}
 				return nil, uErr
 			}
 			if updatedTask == nil {
@@ -6808,6 +7349,13 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		}
 		unlockDispatch()
 		s.PromoteQueue(ctx)
+		// If a pre-acquired task stayed StatusQueued (slots full or targeted to another host), release the pre-flight lease
+		// so we do not hold a running lease while queued; startTaskRun will acquire a fresh lease upon promotion.
+		for _, pa := range preAcquired {
+			if curMeta, mErr := s.store.GetTaskMeta(ctx, pa.taskID); mErr == nil && curMeta != nil && curMeta.Status == domain.StatusQueued {
+				s.releaseTaskLease(ctx, pa.taskID)
+			}
+		}
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
 		if first != nil {
@@ -6819,6 +7367,40 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 	}
 
 	// Multi-task merge into 1 unified batch mission occupying only 1 concurrency slot!
+	// Active-lease guard: verify no subtask is owned/active on another host before merging.
+	var subSyncKeys []string
+	var subProbeLeases []*domain.SyncLeaseToken
+	if coord := s.activeSyncCoord(); coord != nil {
+		for _, t := range targets {
+			if s.isOwnedByOtherHost(t.OwnerHostID) && t.Status.OccupiesSlot() {
+				for _, pt := range subProbeLeases {
+					_ = coord.ReleaseLease(ctx, pt)
+				}
+				return nil, formatTaskLeaseHeldErr(t.Title, nil, &t, nil)
+			}
+			sk := store.ComputeTaskSyncKey(t)
+			subSyncKeys = append(subSyncKeys, sk)
+			tok, won, lErr := coord.AcquireLease(ctx, "task:"+sk, "batch_merge_check", 30*time.Second)
+			if !won {
+				for _, pt := range subProbeLeases {
+					_ = coord.ReleaseLease(ctx, pt)
+				}
+				return nil, formatTaskLeaseHeldErr(t.Title, tok, &t, lErr)
+			}
+			if tok != nil {
+				subProbeLeases = append(subProbeLeases, tok)
+			}
+		}
+		defer func() {
+			for _, pt := range subProbeLeases {
+				_ = coord.ReleaseLease(context.Background(), pt)
+			}
+		}()
+	} else {
+		for _, t := range targets {
+			subSyncKeys = append(subSyncKeys, store.ComputeTaskSyncKey(t))
+		}
+	}
 	batchID := "batch_" + uuid.NewString()[:8]
 	subtasks := make([]domain.BatchSubtask, 0, len(targets))
 	archivedSubs := make([]domain.Task, 0, len(targets))
@@ -6891,12 +7473,14 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 	}
 	batch := domain.Task{
 		ID:                batchID,
+		SyncKey:           store.DeterministicBatchSyncKey(subSyncKeys),
 		Source:            domain.SourceLocal,
 		ExternalID:        batchID,
 		SourceLabel:       fmt.Sprintf("批量 %d 项", len(subtasks)),
 		Title:             fmt.Sprintf("批处理：%s 等 %d 项", subtasks[0].Title, len(subtasks)),
 		Description:       strings.Join(descParts, "\n\n"),
 		Status:            batchStatus,
+		TargetHostID:      targetHostID,
 		QueueOrder:        s.nextQueueOrder(ctx),
 		StationID:         station.ID,
 		StationName:       station.Name,
@@ -7003,9 +7587,13 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 	var queued []domain.Task
 	for _, t := range tasks {
 		if t.Status.OccupiesSlot() {
-			used++
+			if !s.isOwnedByOtherHost(t.OwnerHostID) {
+				used++
+			}
 		} else if t.Status == domain.StatusQueued {
-			queued = append(queued, t)
+			if !s.isTargetedToOtherHost(t.TargetHostID) {
+				queued = append(queued, t)
+			}
 		}
 	}
 	sort.Slice(queued, func(i, j int) bool {
@@ -7022,8 +7610,14 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 		if err != nil || full == nil || full.Status != domain.StatusQueued {
 			continue
 		}
+		if s.isTargetedToOtherHost(full.TargetHostID) {
+			continue
+		}
 		started, err := s.startTaskRun(ctx, *full, cfg)
 		if err != nil {
+			if errors.Is(err, errRemoteLeaseHeld) {
+				continue
+			}
 			errTitle := "启动失败：" + err.Error()
 			dupStep := false
 			if len(full.Steps) > 0 && strings.TrimSpace(full.Steps[len(full.Steps)-1].Title) == errTitle {
@@ -7070,10 +7664,34 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		return false, fmt.Errorf("未注册执行引擎：%s", t.StationID)
 	}
 
+	runID := "run_" + uuid.NewString()[:8]
+	var taskLeaseTok *domain.SyncLeaseToken
+	if coord := s.activeSyncCoord(); coord != nil {
+		s.mu.Lock()
+		existingTok := s.taskLeases[t.ID]
+		s.mu.Unlock()
+		if existingTok != nil {
+			taskLeaseTok = existingTok
+		} else {
+			syncKey := store.ComputeTaskSyncKey(t)
+			tok, won, lErr := coord.AcquireLease(ctx, "task:"+syncKey, runID, 90*time.Second)
+			if !won {
+				return false, formatTaskLeaseHeldErr(t.Title, tok, &t, lErr)
+			}
+			taskLeaseTok = tok
+			if tok != nil {
+				s.mu.Lock()
+				s.taskLeases[t.ID] = tok
+				s.mu.Unlock()
+			}
+		}
+	}
+
 	// Desktop-managed stations (Orca, T3 Code) manage their own worktrees/projects directly unless UseWorktree is explicitly requested:
 	createStarHelmWorktree := t.IsCodeTask && (t.UseWorktree || (t.StationID != domain.StationOrca && t.StationID != domain.StationT3Code))
 	workDir, branch, err := s.workspace.PrepareWorkspace(ctx, t.ID, t.RepoPath, createStarHelmWorktree)
 	if err != nil {
+		s.releaseTaskLease(ctx, t.ID)
 		return false, err
 	}
 	emptyMCP, _ := agents.EnsureEmptyMCPConfig(s.store.RootDir())
@@ -7090,8 +7708,9 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		bCancel()
 	}
 
-	runID := "run_" + uuid.NewString()[:8]
 	now := time.Now().UTC()
+	selfHostID := s.syncSelfHostID()
+	selfHostName := s.syncSelfHostName()
 	var launched bool
 	updated, uErr := s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 		if cur.Status != domain.StatusQueued {
@@ -7099,6 +7718,13 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		}
 		cur.Status = domain.StatusRunning
 		cur.ActiveRunID = runID
+		if selfHostID != "" {
+			cur.OwnerHostID = selfHostID
+			cur.OwnerHostName = selfHostName
+		}
+		if strings.TrimSpace(cur.SyncKey) == "" {
+			cur.SyncKey = store.ComputeTaskSyncKey(*cur)
+		}
 		cur.WorkspacePath = workDir
 		cur.BranchName = branch
 		if capturedBase != nil && cur.Baseline == nil {
@@ -7114,10 +7740,12 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		return true, nil
 	})
 	if uErr != nil {
+		s.releaseTaskLease(ctx, t.ID)
 		return false, uErr
 	}
 	if !launched || updated == nil {
 		// Task was withdrawn, closed, or cancelled while PrepareWorkspace was running.
+		s.releaseTaskLease(ctx, t.ID)
 		return false, nil
 	}
 	prevAtts, prevScr := t.Attachments, t.LiveScreen
@@ -7149,6 +7777,7 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 	s.mu.Lock()
 	if _, alreadyAborted := s.abortedRuns[runID]; alreadyAborted || s.quitting.Load() {
 		s.mu.Unlock()
+		s.releaseTaskLease(ctx, t.ID)
 		return false, nil
 	}
 	s.activeRunID[t.ID] = runID
@@ -7374,6 +8003,8 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			s.touchLivePTYOrderLocked(t.ID)
 			s.mu.Unlock()
 			if err := warmPTY.(agents.SessionHandle).SendInput(ctx, promptToSend); err == nil {
+				s.startTaskLeaseRenewal(t.ID, runID, taskLeaseTok)
+				s.publishTaskRunProjection(ctx, t, "", "")
 				return true, nil
 			}
 			// SendInput failed (PTY died concurrently): detach s.sessions before closing & relaunching!
@@ -7416,7 +8047,7 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		delete(s.reattachRuns, runID)
 		s.mu.Unlock()
 		// Roll back StatusRunning -> StatusFailed immediately so concurrency slot is never leaked!
-		_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+		failedSnap, _ := s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 			if cur.ActiveRunID != runID || cur.Status != domain.StatusRunning {
 				return false, nil
 			}
@@ -7427,6 +8058,10 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			cur.Phase = "启动失败"
 			return true, nil
 		})
+		s.releaseTaskLease(ctx, t.ID)
+		if failedSnap != nil {
+			s.publishTaskRunProjection(ctx, *failedSnap, "", "")
+		}
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
 		return false, err
@@ -7443,6 +8078,8 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			s.registerManagedPTYLocked(t.ID, t.StationID, wantFP, ptyH)
 		}
 		s.mu.Unlock()
+		s.startTaskLeaseRenewal(t.ID, runID, taskLeaseTok)
+		s.publishTaskRunProjection(ctx, t, "", "")
 		return true, nil
 	}
 	if !wasAborted && !isQuitting && finishedEarly.Load() {
@@ -7696,6 +8333,9 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				s.emit("task:step", ev.Step)
 				_, _ = s.store.AppendStep(ctx, *ev.Step)
 				s.tryIngestReleasePipelineMarkers(ctx, taskID, ev.Step.Title+"\n"+ev.Step.Raw)
+				if needMetaWrite {
+					s.maybePublishTaskRunHeartbeat(ctx, taskID, runID)
+				}
 				if clearedStalled {
 					s.emit("state:changed", nil)
 				}
@@ -7963,12 +8603,13 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			if clearedStalled {
 				s.emit("state:changed", nil)
 			}
+			s.maybePublishTaskRunHeartbeat(ctx, taskID, runID)
 		}
 
 	case agents.EventCheckpointCleared:
 		// Bidirectional sync: user answered/approved directly inside Orca or T3 Code Desktop!
 		var resumed bool
-		_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+		resumedTask, _ := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 			if t.ActiveRunID != runID || t.Status != domain.StatusNeedsMe {
 				return false, nil
 			}
@@ -7982,6 +8623,9 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			return true, nil
 		})
 		if resumed {
+			if resumedTask != nil {
+				s.publishTaskRunProjection(ctx, *resumedTask, "", "")
+			}
 			s.mu.Lock()
 			delete(s.lastCheckpointNotify, taskID)
 			s.mu.Unlock()
@@ -8022,7 +8666,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			prevNotify := s.lastCheckpointNotify[taskID]
 			recentDupNotify := !alreadyWaitingSameID && prevNotify.sig == cpSig && !prevNotify.at.IsZero() && time.Since(prevNotify.at) < 60*time.Second
 			s.mu.Unlock()
-			_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+			cpTask, _ := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 				if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusPaused || t.Status == domain.StatusQueued {
 					return false, nil
 				}
@@ -8040,6 +8684,10 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			})
 			if transitioned {
 				_ = s.store.SaveCheckpoint(ctx, cpToSave)
+				if cpTask != nil {
+					s.publishTaskRunProjection(ctx, *cpTask, cpToSave.ID, cpToSave.Prompt)
+					s.maybeUploadWorkspaceDeltaAsync(*cpTask)
+				}
 				if !alreadyWaitingSameID {
 					s.refreshTrayBadge(ctx)
 					if !recentDupNotify {
@@ -8077,7 +8725,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		if phase == "" {
 			phase = "已暂停"
 		}
-		_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+		pausedTask, _ := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 			// Allow both StatusRunning and StatusNeedsMe (keeping any unresolved checkpoint in task_checkpoints!)
 			if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusQueued {
 				return false, nil
@@ -8106,10 +8754,15 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		delete(s.reattachRuns, runID)
 		hasParkedPTY := s.livePTYs[taskID] != nil
 		s.mu.Unlock()
+		s.releaseTaskLease(ctx, taskID)
 		if hasParkedPTY {
 			go s.evictExcessParkedPTYs(context.Background())
 		}
 		if transitioned {
+			if pausedTask != nil {
+				s.publishTaskRunProjection(ctx, *pausedTask, "", "")
+				s.maybeUploadWorkspaceDeltaAsync(*pausedTask)
+			}
 			if msg := strings.TrimSpace(ev.Summary); msg != "" {
 				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
 					TaskID: taskID, RunID: runID, Kind: "SYSTEM", Title: msg,
@@ -8128,7 +8781,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		var title, stationName string
 		var transitioned, needGitFiles, autoHandedOff, verifyHandoffAfterTurn bool
 		var taskForGit domain.Task
-		_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+		completedTask, _ := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 			// NEVER overwrite done/cancelled/archived/paused/queued or active needs_me checkpoint! (§4.5 / D3)
 			if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusPaused || t.Status == domain.StatusQueued {
 				return false, nil
@@ -8193,10 +8846,17 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		delete(s.reattachRuns, runID)
 		hasParkedPTY := s.livePTYs[taskID] != nil
 		s.mu.Unlock()
+		s.releaseTaskLease(ctx, taskID)
 		if hasParkedPTY {
 			go s.evictExcessParkedPTYs(context.Background())
 		}
 		if transitioned {
+			if completedTask != nil {
+				s.publishTaskRunProjection(ctx, *completedTask, "", "")
+				if completedTask.Status == domain.StatusReview {
+					s.maybeUploadWorkspaceDeltaAsync(*completedTask)
+				}
+			}
 			_ = s.store.ResolveAllCheckpoints(ctx, taskID, "本轮执行已完成")
 			// Collect git diff/status OUTSIDE SQLite's write lock with a bounded timeout.
 			if needGitFiles {
@@ -8281,7 +8941,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		s.mu.Unlock()
 		var title, stationName string
 		var transitioned bool
-		_, _ = s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
+		failedTask, _ := s.store.UpdateTask(ctx, taskID, func(t *domain.Task) (bool, error) {
 			if t.ActiveRunID != runID || t.Status == domain.StatusDone || t.Status == domain.StatusCancelled || t.Status == domain.StatusArchived || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusPaused || t.Status == domain.StatusQueued {
 				return false, nil
 			}
@@ -8312,8 +8972,12 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		}
 		delete(s.reattachRuns, runID)
 		s.mu.Unlock()
+		s.releaseTaskLease(ctx, taskID)
 		s.closeManagedPTY(ctx, taskID)
 		if transitioned {
+			if failedTask != nil {
+				s.publishTaskRunProjection(ctx, *failedTask, "", "")
+			}
 			_ = s.store.ResolveAllCheckpoints(ctx, taskID, "执行异常退出")
 			_, _ = s.store.AppendStep(ctx, domain.StepEvent{
 				TaskID: taskID, RunID: runID, Kind: "SYSTEM", Title: "异常退出：" + ev.Error,
@@ -9249,6 +9913,9 @@ func (s *Scheduler) drainIdleQueuedTasks(ctx context.Context) {
 		if ctx.Err() != nil || s.quitting.Load() {
 			return
 		}
+		if s.isTargetedToOtherHost(t.TargetHostID) || s.isOwnedByOtherHost(t.OwnerHostID) {
+			continue
+		}
 		if t.Status != domain.StatusReview || t.Phase == "已取消本轮" || len(t.QueuedMessages) == 0 {
 			continue
 		}
@@ -9834,6 +10501,8 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 	}
 
 	// Task has entered StatusDone: close the Orca / T3 Code agent session opened for this task.
+	s.releaseTaskLease(ctx, t.ID)
+	s.publishTaskRunProjection(ctx, *t, "", "")
 	s.closeDesktopSessionForTask(ctx, *t)
 
 	// Merged batch mission: propagate resolved host status to selected subtasks locally & (when writeback=true) remotely,
@@ -10039,6 +10708,9 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 			clearedSess = true
 		}
 		cur.Status = domain.StatusQueued
+		if selfID := s.syncSelfHostID(); selfID != "" {
+			cur.TargetHostID = selfID
+		}
 		cur.ShelvedFrom = ""
 		cur.ShelvedAt = nil
 		cur.ShelvedUntil = nil
@@ -10178,6 +10850,10 @@ func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
 	if h != nil {
 		_ = h.Abort()
 	}
+	s.releaseTaskLease(ctx, taskID)
+	if cancelledSnap != nil {
+		s.publishTaskRunProjection(ctx, *cancelledSnap, "", "")
+	}
 	s.closeDesktopSessionForTask(ctx, *t)
 	// Use post-StatusCancelled subtask snapshot so any subtask appended right before AbortTask is never orphaned.
 	subtasksToCheck := t.Subtasks
@@ -10313,6 +10989,7 @@ func (s *Scheduler) ResetTaskToInbox(ctx context.Context, taskID string) error {
 		}
 	}
 	s.mu.Unlock()
+	s.releaseTaskLease(ctx, taskID)
 
 	var (
 		postTxHasHost  bool

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/store"
 )
 
 const (
@@ -989,6 +990,50 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 		return
 	}
 	defer m.releaseSlot()
+
+	// Cross-host split job lease: prevent duplicate AI split draft generation across hosts.
+	var splitJobLeaseTok *domain.SyncLeaseToken
+	if m.sched != nil {
+		if coord := m.sched.activeSyncCoord(); coord != nil {
+			parentSyncKey := taskID
+			if pt, gErr := m.sched.store.GetTaskMeta(runCtx, taskID); gErr == nil && pt != nil {
+				parentSyncKey = store.ComputeTaskSyncKey(*pt)
+			}
+			tok, won, lErr := coord.AcquireLease(runCtx, "split_job:"+parentSyncKey, fmt.Sprintf("split_job_%d", runID), 3*time.Minute)
+			if !won || lErr != nil {
+				nowSkip := time.Now().UTC()
+				m.mu.Lock()
+				if e, ok := m.jobs[taskID]; ok && e.runID == runID {
+					e.cancel = nil
+					e.job.UpdatedAt = nowSkip
+					e.job.FinishedAt = &nowSkip
+					if len(e.prevItems) > 0 || (e.prevProposal != nil && e.prevProposal.Clarification != nil) {
+						e.job.Status = domain.SplitJobReady
+						e.job.Stage = "其他主机正在生成拆单方案，已保留当前方案"
+					} else {
+						e.job.Status = domain.SplitJobFailed
+						e.job.Stage = "其他主机正在生成拆单方案"
+						e.job.Error = "其他主机正在生成该任务的拆单方案，已跳过重复执行"
+					}
+					m.emitChangedLocked(taskID)
+				}
+				m.mu.Unlock()
+				return
+			}
+			splitJobLeaseTok = tok
+		}
+	}
+	if splitJobLeaseTok != nil {
+		defer func() {
+			if m.sched != nil {
+				if coord := m.sched.activeSyncCoord(); coord != nil {
+					rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer rCancel()
+					_ = coord.ReleaseLease(rCtx, splitJobLeaseTok)
+				}
+			}
+		}()
+	}
 
 	// Mark active start time when slot is acquired.
 	m.updateStage(taskID, runID, domain.SplitJobPreparing, "准备拆单上下文", true)

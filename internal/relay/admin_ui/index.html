@@ -1,0 +1,1376 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>StarHelm Relay · 盲信箱轻量运维管理台</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f17;
+    --panel: #121826;
+    --panel-2: #182132;
+    --border: #253147;
+    --border-strong: #334563;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  code, .mono { font-family: var(--mono); font-size: 12.5px; }
+  button {
+    font-family: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 6px 12px;
+    transition: background .15s, border-color .15s, opacity .15s, color .15s;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { border-color: #3a4c6b; background: #1e293d; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.danger { color: #fecaca; border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.12); }
+  button.danger:hover:not(:disabled) { background: rgba(239,68,68,.24); border-color: rgba(239,68,68,.7); }
+  button.danger-solid { background: #dc2626; border-color: #dc2626; color: #fff; font-weight: 500; }
+  button.danger-solid:hover:not(:disabled) { background: #b91c1c; border-color: #b91c1c; }
+  button.warn { color: #fde68a; border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.12); }
+  button.warn:hover:not(:disabled) { background: rgba(245,158,11,.24); border-color: rgba(245,158,11,.7); }
+  button.sm { padding: 4px 9px; font-size: 12px; }
+  input, select {
+    font-family: inherit;
+    font-size: 13px;
+    background: #0d1320;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    outline: none;
+    transition: border-color .15s;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  input:disabled { opacity: .5; cursor: not-allowed; }
+  input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    padding: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* Login Gate */
+  #loginView {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .login-card {
+    width: 100%;
+    max-width: 410px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 28px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.45);
+  }
+  .login-card h1 { margin: 0 0 6px; font-size: 19px; }
+  .login-card p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  .login-card label { display: block; margin-bottom: 6px; font-size: 12.5px; color: var(--muted); }
+  .login-card input { width: 100%; margin-bottom: 14px; }
+  .login-card button { width: 100%; padding: 9px 14px; }
+  .err-msg { color: #fca5a5; font-size: 12.5px; margin-top: 10px; min-height: 18px; }
+
+  /* Main App */
+  #appView { display: none; max-width: 1340px; margin: 0 auto; padding: 20px 24px 56px; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); flex-shrink: 0; }
+  .brand h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  .zk-badge {
+    font-size: 11.5px;
+    color: #93c5fd;
+    background: rgba(59,130,246,.12);
+    border: 1px solid rgba(59,130,246,.3);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .toggle-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 12.5px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .toggle-pill.active {
+    border-color: rgba(59,130,246,.55);
+    color: #dbeafe;
+    background: rgba(59,130,246,.14);
+  }
+
+  /* Banners */
+  .banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px;
+    border-radius: 10px;
+    margin-bottom: 14px;
+    font-size: 13px;
+    flex-wrap: wrap;
+  }
+  .banner.show { display: flex; }
+  .banner-warn {
+    background: rgba(245,158,11,.12);
+    border: 1px solid rgba(245,158,11,.38);
+    color: #fde68a;
+  }
+  .banner-err {
+    background: rgba(239,68,68,.12);
+    border: 1px solid rgba(239,68,68,.42);
+    color: #fecaca;
+  }
+
+  /* KPI Cards */
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 15px 16px;
+  }
+  .card-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .card-val { font-size: 24px; font-weight: 650; letter-spacing: -.02em; }
+  .card-sub { font-size: 12px; color: var(--muted); margin-top: 5px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .kpi-bar { width: 100%; height: 6px; margin-top: 8px; }
+  .metric-alert {
+    color: #fde68a;
+    background: rgba(245,158,11,.16);
+    border: 1px solid rgba(245,158,11,.38);
+    padding: 0 6px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .metric-danger {
+    color: #fecaca;
+    background: rgba(239,68,68,.18);
+    border: 1px solid rgba(239,68,68,.45);
+    padding: 0 6px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+
+  /* Sections */
+  .section {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 18px;
+  }
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .section-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .section-desc { color: var(--muted); font-size: 12.5px; }
+
+  .mode-group { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+  .mode-btn.active {
+    background: rgba(59,130,246,.2);
+    border-color: var(--accent);
+    color: #dbeafe;
+    font-weight: 600;
+  }
+
+  .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  .check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12.5px;
+    color: var(--text);
+    cursor: pointer;
+    user-select: none;
+    padding: 0 4px;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .chip-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .chip {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    border: 1px solid var(--border);
+    background: #0d1320;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .chip:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); background: #141d2e; }
+  .chip.active {
+    background: rgba(59,130,246,.18);
+    border-color: var(--accent);
+    color: #dbeafe;
+    font-weight: 600;
+  }
+  .search-input { min-width: 240px; max-width: 100%; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; }
+  table.spaces-table { min-width: 960px; }
+  th, td {
+    text-align: left;
+    padding: 10px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+  td.col-nowrap { white-space: nowrap; }
+  td.col-note { min-width: 120px; max-width: 240px; word-break: break-word; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(255,255,255,.02); }
+
+  .space-id-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 2px 6px;
+    margin: -2px -6px;
+    border-radius: 6px;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    gap: 5px;
+  }
+  .space-id-btn:hover {
+    background: rgba(59,130,246,.12);
+    border-color: rgba(59,130,246,.35);
+    color: #dbeafe;
+  }
+  .copy-hint { font-size: 11px; color: var(--muted); font-family: var(--sans); }
+
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .badge-ok { background: rgba(34,197,94,.14); color: #86efac; border: 1px solid rgba(34,197,94,.3); }
+  .badge-warn { background: rgba(245,158,11,.14); color: #fde68a; border: 1px solid rgba(245,158,11,.3); }
+  .badge-danger { background: rgba(239,68,68,.14); color: #fca5a5; border: 1px solid rgba(239,68,68,.3); }
+  .badge-muted { background: rgba(148,163,184,.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,.25); }
+
+  .bar-bg {
+    width: 126px;
+    height: 7px;
+    background: #0d1320;
+    border-radius: 999px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    margin-top: 4px;
+  }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .2s ease; }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-fill.danger { background: var(--danger); }
+
+  .obj-stats { cursor: help; border-bottom: 1px dotted var(--border-strong); display: inline-block; white-space: nowrap; }
+  .actions-cell { white-space: nowrap; }
+  .actions-group { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 6px; }
+  .empty { text-align: center; color: var(--muted); padding: 24px 0; }
+
+  /* Modals */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 15, .72);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 120;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 100%;
+    max-width: 460px;
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 22px 22px 18px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.6);
+  }
+  .modal-card h3 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+  .modal-sub { margin: 0 0 14px; color: var(--muted); font-size: 13px; }
+  .modal-warn-box {
+    background: rgba(239,68,68,.1);
+    border: 1px solid rgba(239,68,68,.38);
+    color: #fecaca;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12.5px;
+    margin-bottom: 14px;
+  }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 5px; }
+  .field input { width: 100%; }
+  .modal-err { color: #fca5a5; font-size: 12.5px; min-height: 18px; margin-bottom: 8px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+
+  /* Toast */
+  #toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    background: #1e293b;
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 9px;
+    box-shadow: 0 12px 32px rgba(0,0,0,.5);
+    display: none;
+    z-index: 200;
+    font-size: 13px;
+    max-width: 420px;
+    word-break: break-word;
+  }
+  #toast.toast-ok { border-color: rgba(34,197,94,.55); background: #10251c; color: #bbf7d0; }
+  #toast.toast-warn { border-color: rgba(245,158,11,.55); background: #291e0e; color: #fde68a; }
+  #toast.toast-err { border-color: rgba(239,68,68,.6); background: #2c1215; color: #fecaca; }
+
+  @media (max-width: 640px) {
+    #appView { padding: 14px 12px 44px; }
+    header { gap: 10px; }
+    .header-actions { width: 100%; justify-content: flex-start; }
+    .section { padding: 14px 12px; }
+    .form-row > input, .form-row > button { width: 100% !important; min-width: 0 !important; }
+    .search-input { width: 100%; min-width: 0; }
+    .toolbar { align-items: stretch; }
+    .modal-card { padding: 18px 16px 14px; }
+    #toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+  }
+</style>
+</head>
+<body>
+  <div id="loginView">
+    <div class="login-card">
+      <h1>StarHelm Relay 管理台</h1>
+      <p>零知识运维视角：仅管理空间资源、配额与准入，无法读取任何明文业务数据。</p>
+      <label for="tokenInput">Admin Token</label>
+      <input id="tokenInput" type="password" placeholder="输入 RELAY_ADMIN_TOKEN" autocomplete="off" />
+      <button id="loginBtn" class="primary">验证并进入</button>
+      <div id="loginErr" class="err-msg"></div>
+    </div>
+  </div>
+
+  <div id="appView">
+    <header>
+      <div class="brand">
+        <span class="brand-dot" id="statusDot"></span>
+        <h1>StarHelm Relay 盲信箱管理台</h1>
+        <span class="zk-badge">Zero-Knowledge · 仅资源与准入</span>
+      </div>
+      <div class="header-actions">
+        <span id="lastUpdated" class="section-desc"></span>
+        <label class="toggle-pill" id="autoRefreshLabel" title="每 15 秒自动刷新总览、邀请码与空间状态">
+          <input type="checkbox" id="autoRefreshToggle" />
+          <span>自动刷新 15s</span>
+        </label>
+        <button id="refreshBtn">刷新</button>
+        <button id="logoutBtn" class="danger">退出登录</button>
+      </div>
+    </header>
+
+    <div id="syncDisabledBanner" class="banner banner-warn">
+      <div><strong>盲信箱存储未启用：</strong>当前 Relay 运行于纯内存无状态隧道模式（未配置 <code>SYNC_DATA_DIR</code>），注册策略与邀请码管理已禁用。</div>
+    </div>
+
+    <div id="errorBanner" class="banner banner-err">
+      <div id="errorBannerText">数据加载失败</div>
+      <button id="retryLoadBtn" class="sm danger">重试加载</button>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="card-label">总空间数（用户空间）</div>
+        <div class="card-val" id="statSpaces">-</div>
+        <div class="card-sub" id="statMode">注册模式：-</div>
+      </div>
+      <div class="card">
+        <div class="card-label">实时在线同步设备</div>
+        <div class="card-val" id="statOnline">-</div>
+        <div class="card-sub" id="statOnlineBreak">桌面端 - / 移动端 -</div>
+      </div>
+      <div class="card">
+        <div class="card-label">总磁盘占用 / 总配额</div>
+        <div class="card-val" id="statDisk">-</div>
+        <div class="card-sub" id="statDiskSub">-</div>
+        <div class="bar-bg kpi-bar"><div class="bar-fill" id="statDiskBar" style="width:0%"></div></div>
+      </div>
+      <div class="card">
+        <div class="card-label">近 24 小时请求 / 限流</div>
+        <div class="card-val" id="statReqs">-</div>
+        <div class="card-sub" id="statLimits">限流 - · 错误 - · 运行 -</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <div>
+          <h2>空间准入控制与一次性邀请码</h2>
+          <div class="section-desc">控制新 spaceId 首次建空间策略；既有空间扫码入组与 24 词灾备恢复始终豁免邀请码。</div>
+        </div>
+        <div class="mode-group">
+          <button class="mode-btn" data-mode="invite_only">仅邀请码 (invite_only)</button>
+          <button class="mode-btn" data-mode="open">开放自助 (open)</button>
+          <button class="mode-btn" data-mode="closed">暂停注册 (closed)</button>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <input id="invNote" type="text" placeholder="备注（如：同事 A 主力机）" style="min-width:200px" />
+        <input id="invHours" type="number" min="1" step="1" value="72" style="width:96px" title="有效期（小时）" />
+        <span class="section-desc">小时</span>
+        <label class="check-label">
+          <input id="invNoExpiry" type="checkbox" />
+          <span>长期有效</span>
+        </label>
+        <input id="invQuotaMB" type="number" min="0" step="1" placeholder="配额 MB（0=默认500）" style="width:176px" />
+        <button id="createInvBtn" class="primary">生成一次性邀请码</button>
+      </div>
+
+      <div class="toolbar">
+        <div class="chip-group" id="inviteFilters">
+          <button class="chip active" data-inv-filter="all">全部</button>
+          <button class="chip" data-inv-filter="active">有效</button>
+          <button class="chip" data-inv-filter="used">已使用</button>
+          <button class="chip" data-inv-filter="revoked">已撤销</button>
+          <button class="chip" data-inv-filter="expired">已过期</button>
+        </div>
+        <span id="inviteCountHint" class="section-desc"></span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>邀请码</th>
+              <th>备注</th>
+              <th>状态</th>
+              <th>配额</th>
+              <th>有效期 / 使用记录</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="invitesBody">
+            <tr><td colspan="6" class="empty">暂无邀请码</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <div>
+          <h2>同步空间列表</h2>
+          <div class="section-desc">按 spaceId 监控成员、磁盘配额、对象分片统计；支持搜索筛选、编辑配额备注、应急冻结与二次确认清理。</div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="chip-group" id="spaceFilters">
+          <button class="chip active" data-space-filter="all">全部</button>
+          <button class="chip" data-space-filter="normal">正常</button>
+          <button class="chip" data-space-filter="frozen">已冻结</button>
+          <button class="chip" data-space-filter="high">高用量 &gt;80%</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <input id="spaceSearch" class="search-input" type="search" placeholder="搜索 spaceId 或备注..." />
+          <span id="spaceCountHint" class="section-desc"></span>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="spaces-table">
+          <thead>
+            <tr>
+              <th>Space ID &amp; 备注</th>
+              <th>成员 / 在线</th>
+              <th>磁盘已用 / 配额</th>
+              <th>对象统计 (ops/snap/blob/lease)</th>
+              <th>最后活跃 / 24h 请求</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="spacesBody">
+            <tr><td colspan="7" class="empty">暂无同步空间</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Space Modal -->
+  <div id="editModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
+    <div class="modal-card">
+      <h3 id="editModalTitle">编辑空间配置</h3>
+      <p class="modal-sub">Space ID：<code id="editSpaceIdLabel"></code></p>
+      <div class="field">
+        <label for="editRemarkInput">管理员备注（仅本管理台可见）</label>
+        <input id="editRemarkInput" type="text" placeholder="如：主力工作站 / 团队测试空间" />
+      </div>
+      <div class="field">
+        <label for="editQuotaInput">磁盘配额（MB，正整数）</label>
+        <input id="editQuotaInput" type="number" min="1" step="1" placeholder="500" />
+      </div>
+      <div id="editModalErr" class="modal-err"></div>
+      <div class="modal-actions">
+        <button id="editCancelBtn">取消</button>
+        <button id="editSaveBtn" class="primary">保存更改</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Space Modal -->
+  <div id="deleteModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+    <div class="modal-card">
+      <h3 id="deleteModalTitle">彻底清理同步空间</h3>
+      <div class="modal-warn-box">
+        <strong>高危不可逆操作：</strong>删除后该空间及其全部密文对象（ops / snapshots / blobs / leases）和元数据将被立即从磁盘永久清除，在线设备将被断开，且无法恢复。
+      </div>
+      <p class="modal-sub">请输入完整的 Space ID <code id="deleteSpaceIdLabel"></code> 以确认删除：</p>
+      <div class="field">
+        <input id="deleteConfirmInput" type="text" autocomplete="off" placeholder="输入完整 spaceId 启用删除按钮" />
+      </div>
+      <div id="deleteModalErr" class="modal-err"></div>
+      <div class="modal-actions">
+        <button id="deleteCancelBtn">取消</button>
+        <button id="deleteConfirmBtn" class="danger-solid" disabled>确认彻底删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lightweight Action Confirm Modal (Freeze / Revoke) -->
+  <div id="actionModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="actionModalTitle">
+    <div class="modal-card">
+      <h3 id="actionModalTitle">确认操作</h3>
+      <p id="actionModalDesc" class="modal-sub"></p>
+      <div id="actionModalErr" class="modal-err"></div>
+      <div class="modal-actions">
+        <button id="actionCancelBtn">取消</button>
+        <button id="actionConfirmBtn" class="warn">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+
+<script>
+(function() {
+  const TOKEN_KEY = 'starhelm_admin_token';
+  const ADMIN_BASE = location.pathname.replace(/\/(index\.html)?$/, '').replace(/\/$/, '') || '/admin';
+
+  let currentToken = sessionStorage.getItem(TOKEN_KEY) || '';
+  let syncEnabled = true;
+  let allInvites = [];
+  let allSpaces = [];
+  let inviteFilter = 'all';
+  let spaceFilter = 'all';
+  let spaceSearchQuery = '';
+  let loadingAll = false;
+  let autoRefreshTimer = null;
+
+  let editTargetSpaceId = '';
+  let deleteTargetSpaceId = '';
+  let pendingAction = null;
+  let modalBusy = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function toast(msg, variant) {
+    const el = $('toast');
+    const kind = variant || 'ok';
+    el.textContent = msg;
+    el.className = 'toast-' + kind;
+    el.style.display = 'block';
+    clearTimeout(toast._t);
+    const ttl = kind === 'err' ? 4500 : 2600;
+    toast._t = setTimeout(() => { el.style.display = 'none'; }, ttl);
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function fmtBytes(b) {
+    if (!b || b <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0, v = b;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + units[i];
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '-';
+    return d.toLocaleString();
+  }
+
+  function fmtUptime(sec) {
+    if (!sec || sec < 0) return '0s';
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return d + 'd ' + h + 'h';
+    if (h > 0) return h + 'h ' + m + 'm';
+    return m + 'm ' + (sec % 60) + 's';
+  }
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function setButtonLoading(btn, loading, loadingLabel) {
+    if (!btn) return;
+    if (loading) {
+      if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
+      btn.disabled = true;
+      if (loadingLabel) btn.textContent = loadingLabel;
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.origText) {
+        btn.textContent = btn.dataset.origText;
+        delete btn.dataset.origText;
+      }
+    }
+  }
+
+  function setErrorBanner(msg) {
+    const el = $('errorBanner');
+    if (msg) {
+      $('errorBannerText').textContent = msg;
+      el.classList.add('show');
+    } else {
+      el.classList.remove('show');
+    }
+  }
+
+  function applySyncEnabledState(enabled) {
+    syncEnabled = !!enabled;
+    $('syncDisabledBanner').classList.toggle('show', !syncEnabled);
+    document.querySelectorAll('.mode-btn').forEach(btn => { btn.disabled = !syncEnabled; });
+    $('invNote').disabled = !syncEnabled;
+    $('invNoExpiry').disabled = !syncEnabled;
+    $('invHours').disabled = !syncEnabled || $('invNoExpiry').checked;
+    $('invQuotaMB').disabled = !syncEnabled;
+    $('createInvBtn').disabled = !syncEnabled;
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ 'Authorization': 'Bearer ' + currentToken }, opts.headers || {});
+    if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    const res = await fetch(ADMIN_BASE + '/api/' + path, Object.assign({}, opts, { headers }));
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      logout('Token 无效或已失效，请重新验证');
+      throw new Error('unauthorized');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || ('HTTP ' + res.status));
+    }
+    return data;
+  }
+
+  function showLogin(errMsg) {
+    $('loginView').style.display = 'flex';
+    $('appView').style.display = 'none';
+    $('loginErr').textContent = errMsg || '';
+  }
+
+  function showApp() {
+    $('loginView').style.display = 'none';
+    $('appView').style.display = 'block';
+  }
+
+  function stopAutoRefresh() {
+    if (autoRefreshTimer) {
+      clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+    $('autoRefreshToggle').checked = false;
+    $('autoRefreshLabel').classList.remove('active');
+  }
+
+  function closeAllModals() {
+    $('editModal').classList.remove('open');
+    $('deleteModal').classList.remove('open');
+    $('actionModal').classList.remove('open');
+    editTargetSpaceId = '';
+    deleteTargetSpaceId = '';
+    pendingAction = null;
+    modalBusy = false;
+  }
+
+  function logout(msg) {
+    stopAutoRefresh();
+    closeAllModals();
+    currentToken = '';
+    sessionStorage.removeItem(TOKEN_KEY);
+    $('tokenInput').value = '';
+    setErrorBanner('');
+    showLogin(msg || '');
+  }
+
+  async function loadAll() {
+    if (loadingAll) return;
+    loadingAll = true;
+    try {
+      // Sequential auth verification: check overview first so an invalid token consumes only 1 rate-limit slot.
+      const ov = await api('overview');
+      renderOverview(ov);
+
+      if (ov.syncEnabled === false) {
+        allInvites = [];
+        allSpaces = [];
+        setErrorBanner('');
+        renderInvites();
+        renderSpaces();
+        $('lastUpdated').textContent = '更新于 ' + new Date().toLocaleTimeString();
+        return;
+      }
+
+      const [invRes, spRes] = await Promise.allSettled([
+        api('invites'),
+        api('spaces')
+      ]);
+
+      const errs = [];
+      if (invRes.status === 'fulfilled') {
+        allInvites = (invRes.value && invRes.value.invites) || [];
+      } else {
+        if (invRes.reason && invRes.reason.message === 'unauthorized') throw invRes.reason;
+        errs.push('邀请码加载失败：' + (invRes.reason ? invRes.reason.message : '未知错误'));
+      }
+
+      if (spRes.status === 'fulfilled') {
+        allSpaces = (spRes.value && spRes.value.spaces) || [];
+      } else {
+        if (spRes.reason && spRes.reason.message === 'unauthorized') throw spRes.reason;
+        errs.push('空间列表加载失败：' + (spRes.reason ? spRes.reason.message : '未知错误'));
+      }
+
+      setErrorBanner(errs.join('；'));
+      renderInvites();
+      renderSpaces();
+      $('lastUpdated').textContent = '更新于 ' + new Date().toLocaleTimeString();
+    } finally {
+      loadingAll = false;
+    }
+  }
+
+  function renderOverview(ov) {
+    applySyncEnabledState(ov.syncEnabled !== false);
+    $('statSpaces').textContent = ov.totalSpaces;
+    $('statMode').textContent = '注册模式：' + ov.registrationMode + (ov.syncEnabled ? '' : '（盲信箱未启用）');
+    $('statOnline').textContent = (ov.onlineDesktop + ov.onlineMobile);
+    $('statOnlineBreak').textContent = '桌面端 ' + ov.onlineDesktop + ' / 移动端 ' + ov.onlineMobile + ' · 隧道主机 ' + ov.connectHostsOnline;
+
+    const diskPct = ov.totalQuotaBytes > 0 ? Math.min(100, Math.round((ov.totalUsedBytes / ov.totalQuotaBytes) * 100)) : 0;
+    $('statDisk').textContent = fmtBytes(ov.totalUsedBytes);
+    $('statDiskSub').textContent = '总配额 ' + fmtBytes(ov.totalQuotaBytes) + '（已用 ' + diskPct + '%）';
+    const barEl = $('statDiskBar');
+    barEl.style.width = diskPct + '%';
+    barEl.className = 'bar-fill' + (diskPct >= 90 ? ' danger' : (diskPct >= 75 ? ' warn' : ''));
+
+    $('statReqs').textContent = ov.requests24h;
+    const rlHtml = ov.rateLimits24h > 0
+      ? '<span class="metric-alert">限流 ' + ov.rateLimits24h + '</span>'
+      : '<span>限流 0</span>';
+    const errHtml = ov.errors24h > 0
+      ? '<span class="metric-danger">错误 ' + ov.errors24h + '</span>'
+      : '<span>错误 0</span>';
+    $('statLimits').innerHTML = rlHtml + '<span>·</span>' + errHtml + '<span>· 运行 ' + esc(fmtUptime(ov.uptimeSec)) + '</span>';
+
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.mode === ov.registrationMode);
+    });
+  }
+
+  function renderInvites() {
+    const tbody = $('invitesBody');
+    const filtered = allInvites.filter(inv => inviteFilter === 'all' || inv.status === inviteFilter);
+    $('inviteCountHint').textContent = allInvites.length
+      ? ('显示 ' + filtered.length + ' / ' + allInvites.length + ' 条')
+      : '';
+
+    if (!allInvites.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">暂无邀请码</td></tr>';
+      return;
+    }
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">当前筛选条件下无邀请码</td></tr>';
+      return;
+    }
+    tbody.innerHTML = filtered.map(inv => {
+      const stMap = { active: ['badge-ok', '有效'], used: ['badge-muted', '已使用'], revoked: ['badge-danger', '已撤销'], expired: ['badge-warn', '已过期'] };
+      const [cls, label] = stMap[inv.status] || ['badge-muted', esc(inv.status)];
+      const quotaTxt = inv.quotaBytes > 0 ? fmtBytes(inv.quotaBytes) : '默认 500 MB';
+      const detail = inv.usedAt
+        ? '已用于 <span class="mono">' + esc(inv.usedBySpaceId) + '</span> (' + fmtTime(inv.usedAt) + ')'
+        : (inv.expiresAt ? '到期：' + fmtTime(inv.expiresAt) : '长期有效');
+      const revokeBtn = inv.status === 'active'
+        ? '<button class="sm danger" data-revoke="' + esc(inv.token) + '">撤销</button>'
+        : '';
+      return '<tr>' +
+        '<td class="mono col-nowrap">' + esc(inv.token) + '</td>' +
+        '<td class="col-note">' + esc(inv.note || '-') + '</td>' +
+        '<td class="col-nowrap"><span class="badge ' + cls + '">' + label + '</span></td>' +
+        '<td class="col-nowrap">' + quotaTxt + '</td>' +
+        '<td class="section-desc col-nowrap">' + detail + '</td>' +
+        '<td class="actions-cell"><div class="actions-group">' +
+          '<button class="sm" data-copy="' + esc(inv.token) + '">复制</button>' +
+          revokeBtn +
+        '</div></td></tr>';
+    }).join('');
+  }
+
+  function renderSpaces() {
+    const tbody = $('spacesBody');
+    const q = spaceSearchQuery.trim().toLowerCase();
+    const filtered = allSpaces.filter(sp => {
+      const pct = sp.quotaBytes > 0 ? (sp.usedBytes / sp.quotaBytes) * 100 : 0;
+      if (spaceFilter === 'normal' && sp.frozen) return false;
+      if (spaceFilter === 'frozen' && !sp.frozen) return false;
+      if (spaceFilter === 'high' && pct <= 80) return false;
+      if (q) {
+        const sid = (sp.spaceId || '').toLowerCase();
+        const rem = (sp.remark || '').toLowerCase();
+        if (!sid.includes(q) && !rem.includes(q)) return false;
+      }
+      return true;
+    });
+
+    $('spaceCountHint').textContent = allSpaces.length
+      ? ('显示 ' + filtered.length + ' / ' + allSpaces.length + ' 个空间')
+      : '';
+
+    if (!allSpaces.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无同步空间</td></tr>';
+      return;
+    }
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">无匹配的同步空间</td></tr>';
+      return;
+    }
+    tbody.innerHTML = filtered.map(sp => {
+      const pct = sp.quotaBytes > 0 ? Math.min(100, Math.round((sp.usedBytes / sp.quotaBytes) * 100)) : 0;
+      const barCls = pct >= 90 ? 'danger' : (pct >= 75 ? 'warn' : '');
+      const statusBadge = sp.frozen
+        ? '<span class="badge badge-danger">已冻结</span>'
+        : '<span class="badge badge-ok">正常</span>';
+      const freezeBtn = sp.frozen
+        ? '<button class="sm" data-unfreeze="' + esc(sp.spaceId) + '">解冻</button>'
+        : '<button class="sm warn" data-freeze="' + esc(sp.spaceId) + '">冻结</button>';
+      const objs = sp.objects || {};
+      const ops = objs.ops || 0;
+      const snaps = objs.snapshots || 0;
+      const blobs = objs.blobs || 0;
+      const leases = objs.leases || 0;
+      const other = objs.other || 0;
+      const total = objs.total || (ops + snaps + blobs + leases + other);
+      const objTip = 'ops: ' + ops + ' · snapshots: ' + snaps + ' · blobs: ' + blobs + ' · leases: ' + leases + ' · other: ' + other + ' · total: ' + total;
+      const quotaMB = Math.max(1, Math.round((sp.quotaBytes || 0) / (1024 * 1024)));
+      return '<tr>' +
+        '<td>' +
+          '<div><button class="space-id-btn" data-copy-space="' + esc(sp.spaceId) + '" title="点击复制 Space ID"><span>' + esc(sp.spaceId) + '</span><span class="copy-hint">复制</span></button></div>' +
+          '<div class="section-desc">' + esc(sp.remark || '未备注') + ' · epoch ' + sp.epoch + '</div>' +
+        '</td>' +
+        '<td>' + sp.memberCount + ' 成员 <span class="section-desc">(桌' + sp.desktopMembers + '/移' + sp.mobileMembers + ')</span><div class="section-desc">在线：桌 ' + sp.onlineDesktop + ' / 移 ' + sp.onlineMobile + '</div></td>' +
+        '<td><div>' + fmtBytes(sp.usedBytes) + ' / ' + fmtBytes(sp.quotaBytes) + ' (' + pct + '%)</div><div class="bar-bg"><div class="bar-fill ' + barCls + '" style="width:' + pct + '%"></div></div></td>' +
+        '<td><span class="mono obj-stats" title="' + esc(objTip) + '">' + ops + ' / ' + snaps + ' / ' + blobs + ' / ' + leases + (other > 0 ? ' (+' + other + ')' : '') + '</span></td>' +
+        '<td><div>' + fmtTime(sp.lastActiveAt) + '</div><div class="section-desc">24h: ' + sp.requests24h + ' 次</div></td>' +
+        '<td class="col-nowrap">' + statusBadge + '</td>' +
+        '<td class="actions-cell"><div class="actions-group">' +
+          '<button class="sm" data-edit-space="' + esc(sp.spaceId) + '" data-cur-remark="' + esc(sp.remark || '') + '" data-cur-quota="' + quotaMB + '">编辑</button>' +
+          freezeBtn +
+          '<button class="sm danger" data-del-space="' + esc(sp.spaceId) + '">清理</button>' +
+        '</div></td></tr>';
+    }).join('');
+  }
+
+  // Modal helpers
+  function openEditModal(spaceId, curRemark, curQuotaMB) {
+    editTargetSpaceId = spaceId;
+    $('editSpaceIdLabel').textContent = spaceId;
+    $('editRemarkInput').value = curRemark || '';
+    $('editQuotaInput').value = String(curQuotaMB || 500);
+    $('editModalErr').textContent = '';
+    $('editModal').classList.add('open');
+    setTimeout(() => $('editRemarkInput').focus(), 20);
+  }
+
+  function openDeleteModal(spaceId) {
+    deleteTargetSpaceId = spaceId;
+    $('deleteSpaceIdLabel').textContent = spaceId;
+    $('deleteConfirmInput').value = '';
+    $('deleteModalErr').textContent = '';
+    $('deleteConfirmBtn').disabled = true;
+    $('deleteModal').classList.add('open');
+    setTimeout(() => $('deleteConfirmInput').focus(), 20);
+  }
+
+  function openActionModal(cfg) {
+    pendingAction = cfg;
+    $('actionModalTitle').textContent = cfg.title;
+    $('actionModalDesc').textContent = cfg.desc;
+    $('actionModalErr').textContent = '';
+    const btn = $('actionConfirmBtn');
+    btn.className = cfg.btnClass || 'warn';
+    btn.textContent = cfg.confirmLabel || '确认';
+    delete btn.dataset.origText;
+    btn.disabled = false;
+    $('actionModal').classList.add('open');
+  }
+
+  async function tryLogin() {
+    const tok = $('tokenInput').value.trim();
+    if (!tok) { $('loginErr').textContent = '请输入 Admin Token'; return; }
+    const btn = $('loginBtn');
+    setButtonLoading(btn, true, '验证中...');
+    currentToken = tok;
+    $('loginErr').textContent = '';
+    try {
+      await loadAll();
+      sessionStorage.setItem(TOKEN_KEY, tok);
+      showApp();
+    } catch (e) {
+      if (e.message !== 'unauthorized') $('loginErr').textContent = e.message;
+    } finally {
+      setButtonLoading(btn, false);
+    }
+  }
+
+  // Event wiring
+  $('loginBtn').addEventListener('click', tryLogin);
+  $('tokenInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') tryLogin(); });
+  $('logoutBtn').addEventListener('click', () => logout('已退出登录'));
+
+  $('refreshBtn').addEventListener('click', async () => {
+    const btn = $('refreshBtn');
+    setButtonLoading(btn, true, '刷新中...');
+    try {
+      await loadAll();
+      toast('已刷新', 'ok');
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast(e.message, 'err');
+    } finally {
+      setButtonLoading(btn, false);
+    }
+  });
+
+  $('retryLoadBtn').addEventListener('click', async () => {
+    const btn = $('retryLoadBtn');
+    setButtonLoading(btn, true, '重试中...');
+    try {
+      await loadAll();
+      toast('数据已重新加载', 'ok');
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast(e.message, 'err');
+    } finally {
+      setButtonLoading(btn, false);
+    }
+  });
+
+  $('autoRefreshToggle').addEventListener('change', (e) => {
+    const on = e.target.checked;
+    $('autoRefreshLabel').classList.toggle('active', on);
+    if (autoRefreshTimer) {
+      clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+    if (on) {
+      autoRefreshTimer = setInterval(() => {
+        if (!currentToken || loadingAll) return;
+        loadAll().catch(() => {});
+      }, 15000);
+      toast('已开启每 15 秒自动刷新', 'ok');
+    } else {
+      toast('已关闭自动刷新', 'ok');
+    }
+  });
+
+  $('invNoExpiry').addEventListener('change', (e) => {
+    $('invHours').disabled = !syncEnabled || e.target.checked;
+  });
+
+  document.querySelectorAll('.mode-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (!syncEnabled) return;
+      const mode = btn.dataset.mode;
+      const allModeBtns = Array.from(document.querySelectorAll('.mode-btn'));
+      allModeBtns.forEach(b => { b.disabled = true; });
+      try {
+        await api('config', { method: 'PUT', body: JSON.stringify({ registrationMode: mode }) });
+        toast('已切换注册模式为 ' + mode, 'ok');
+        await loadAll();
+      } catch (e) {
+        if (e.message !== 'unauthorized') toast(e.message, 'err');
+      } finally {
+        allModeBtns.forEach(b => { b.disabled = !syncEnabled; });
+      }
+    });
+  });
+
+  $('createInvBtn').addEventListener('click', async () => {
+    if (!syncEnabled) return;
+    const note = $('invNote').value.trim();
+    const noExpiry = $('invNoExpiry').checked;
+    let hours = 0;
+    if (!noExpiry) {
+      const rawH = $('invHours').value.trim();
+      const parsedH = Number(rawH);
+      if (!rawH || !Number.isInteger(parsedH) || parsedH <= 0) {
+        toast('有效期请输入正整数小时，或勾选「长期有效」', 'warn');
+        $('invHours').focus();
+        return;
+      }
+      hours = parsedH;
+    }
+    const rawQ = $('invQuotaMB').value.trim();
+    let quotaMB = 0;
+    if (rawQ !== '') {
+      const parsedQ = Number(rawQ);
+      if (!Number.isInteger(parsedQ) || parsedQ < 0) {
+        toast('配额请输入非负整数 MB（0 表示默认 500 MB）', 'warn');
+        $('invQuotaMB').focus();
+        return;
+      }
+      quotaMB = parsedQ;
+    }
+
+    const btn = $('createInvBtn');
+    setButtonLoading(btn, true, '生成中...');
+    try {
+      const payload = { note, quotaBytes: quotaMB > 0 ? quotaMB * 1024 * 1024 : 0 };
+      if (noExpiry) {
+        payload.noExpiry = true;
+      } else {
+        payload.expiresInHours = hours;
+      }
+      const inv = await api('invites', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      $('invNote').value = '';
+      const copied = await copyText(inv.token);
+      toast(copied ? ('已生成并复制邀请码：' + inv.token) : ('已生成邀请码（请手动复制）：' + inv.token), copied ? 'ok' : 'warn');
+      await loadAll();
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast(e.message, 'err');
+    } finally {
+      setButtonLoading(btn, false);
+      if (!syncEnabled) btn.disabled = true;
+    }
+  });
+
+  $('inviteFilters').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-inv-filter]');
+    if (!chip) return;
+    inviteFilter = chip.dataset.invFilter;
+    $('inviteFilters').querySelectorAll('.chip').forEach(c => c.classList.toggle('active', c === chip));
+    renderInvites();
+  });
+
+  $('spaceFilters').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-space-filter]');
+    if (!chip) return;
+    spaceFilter = chip.dataset.spaceFilter;
+    $('spaceFilters').querySelectorAll('.chip').forEach(c => c.classList.toggle('active', c === chip));
+    renderSpaces();
+  });
+
+  $('spaceSearch').addEventListener('input', (e) => {
+    spaceSearchQuery = e.target.value || '';
+    renderSpaces();
+  });
+
+  $('invitesBody').addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('[data-copy]');
+    if (copyBtn) {
+      const tok = copyBtn.getAttribute('data-copy');
+      const ok = await copyText(tok);
+      toast(ok ? '已复制邀请码' : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
+      return;
+    }
+    const revokeBtn = e.target.closest('[data-revoke]');
+    if (revokeBtn) {
+      const revTok = revokeBtn.getAttribute('data-revoke');
+      openActionModal({
+        title: '撤销邀请码',
+        desc: '确认撤销邀请码 ' + revTok + '？撤销后该邀请码将立即失效，无法用于创建新空间。',
+        confirmLabel: '确认撤销',
+        btnClass: 'danger',
+        run: async () => {
+          await api('invites/' + encodeURIComponent(revTok), { method: 'DELETE' });
+          closeAllModals();
+          toast('邀请码已撤销', 'ok');
+          await loadAll();
+        }
+      });
+    }
+  });
+
+  $('spacesBody').addEventListener('click', async (e) => {
+    const copySpBtn = e.target.closest('[data-copy-space]');
+    if (copySpBtn) {
+      const sid = copySpBtn.getAttribute('data-copy-space');
+      const ok = await copyText(sid);
+      toast(ok ? ('已复制 Space ID：' + sid) : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
+      return;
+    }
+
+    const editBtn = e.target.closest('[data-edit-space]');
+    if (editBtn) {
+      openEditModal(
+        editBtn.getAttribute('data-edit-space'),
+        editBtn.getAttribute('data-cur-remark') || '',
+        parseInt(editBtn.getAttribute('data-cur-quota'), 10) || 500
+      );
+      return;
+    }
+
+    const freezeBtn = e.target.closest('[data-freeze]');
+    if (freezeBtn) {
+      const spFreeze = freezeBtn.getAttribute('data-freeze');
+      openActionModal({
+        title: '冻结空间写入',
+        desc: '确认冻结空间 ' + spFreeze + '？冻结后该空间仍可只读拉取，但所有写入请求将收到 403 space_frozen。',
+        confirmLabel: '确认冻结',
+        btnClass: 'warn',
+        run: async () => {
+          await api('spaces/' + encodeURIComponent(spFreeze) + '/freeze', { method: 'POST' });
+          closeAllModals();
+          toast('空间已冻结', 'ok');
+          await loadAll();
+        }
+      });
+      return;
+    }
+
+    const unfreezeBtn = e.target.closest('[data-unfreeze]');
+    if (unfreezeBtn) {
+      const spUnfreeze = unfreezeBtn.getAttribute('data-unfreeze');
+      setButtonLoading(unfreezeBtn, true, '解冻中...');
+      try {
+        await api('spaces/' + encodeURIComponent(spUnfreeze) + '/unfreeze', { method: 'POST' });
+        toast('空间已解冻', 'ok');
+        await loadAll();
+      } catch (err) {
+        if (err.message !== 'unauthorized') toast(err.message, 'err');
+      } finally {
+        setButtonLoading(unfreezeBtn, false);
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-del-space]');
+    if (delBtn) {
+      openDeleteModal(delBtn.getAttribute('data-del-space'));
+    }
+  });
+
+  // Edit Space Modal handlers
+  $('editCancelBtn').addEventListener('click', () => { if (!modalBusy) closeAllModals(); });
+  $('editSaveBtn').addEventListener('click', async () => {
+    if (modalBusy || !editTargetSpaceId) return;
+    const remark = $('editRemarkInput').value.trim();
+    const rawMB = $('editQuotaInput').value.trim();
+    const mb = Number(rawMB);
+    if (!rawMB || !Number.isInteger(mb) || mb <= 0) {
+      $('editModalErr').textContent = '配额必须为正整数 MB';
+      $('editQuotaInput').focus();
+      return;
+    }
+    $('editModalErr').textContent = '';
+    modalBusy = true;
+    const saveBtn = $('editSaveBtn');
+    const cancelBtn = $('editCancelBtn');
+    setButtonLoading(saveBtn, true, '保存中...');
+    cancelBtn.disabled = true;
+    try {
+      await api('spaces/' + encodeURIComponent(editTargetSpaceId), {
+        method: 'PATCH',
+        body: JSON.stringify({ remark, quotaBytes: mb * 1024 * 1024 })
+      });
+      closeAllModals();
+      toast('空间配置已更新（配额 ' + mb + ' MB）', 'ok');
+      await loadAll();
+    } catch (err) {
+      if (err.message !== 'unauthorized') $('editModalErr').textContent = err.message;
+    } finally {
+      modalBusy = false;
+      setButtonLoading(saveBtn, false);
+      cancelBtn.disabled = false;
+    }
+  });
+
+  // Delete Space Modal handlers
+  $('deleteConfirmInput').addEventListener('input', (e) => {
+    $('deleteConfirmBtn').disabled = (e.target.value.trim() !== deleteTargetSpaceId);
+  });
+  $('deleteCancelBtn').addEventListener('click', () => { if (!modalBusy) closeAllModals(); });
+  $('deleteConfirmBtn').addEventListener('click', async () => {
+    if (modalBusy || !deleteTargetSpaceId) return;
+    if ($('deleteConfirmInput').value.trim() !== deleteTargetSpaceId) return;
+    $('deleteModalErr').textContent = '';
+    modalBusy = true;
+    const delBtn = $('deleteConfirmBtn');
+    const cancelBtn = $('deleteCancelBtn');
+    setButtonLoading(delBtn, true, '清理中...');
+    cancelBtn.disabled = true;
+    try {
+      const targetId = deleteTargetSpaceId;
+      await api('spaces/' + encodeURIComponent(targetId), { method: 'DELETE' });
+      closeAllModals();
+      toast('空间 ' + targetId + ' 已彻底清理', 'ok');
+      await loadAll();
+    } catch (err) {
+      if (err.message !== 'unauthorized') $('deleteModalErr').textContent = err.message;
+    } finally {
+      modalBusy = false;
+      setButtonLoading(delBtn, false);
+      cancelBtn.disabled = false;
+      $('deleteConfirmBtn').disabled = ($('deleteConfirmInput').value.trim() !== deleteTargetSpaceId);
+    }
+  });
+
+  // Lightweight Action Confirm Modal handlers
+  $('actionCancelBtn').addEventListener('click', () => { if (!modalBusy) closeAllModals(); });
+  $('actionConfirmBtn').addEventListener('click', async () => {
+    if (modalBusy || !pendingAction) return;
+    $('actionModalErr').textContent = '';
+    modalBusy = true;
+    const okBtn = $('actionConfirmBtn');
+    const cancelBtn = $('actionCancelBtn');
+    setButtonLoading(okBtn, true, '处理中...');
+    cancelBtn.disabled = true;
+    try {
+      const act = pendingAction;
+      await act.run();
+      closeAllModals();
+    } catch (err) {
+      if (err.message !== 'unauthorized') $('actionModalErr').textContent = err.message;
+    } finally {
+      modalBusy = false;
+      setButtonLoading(okBtn, false);
+      cancelBtn.disabled = false;
+    }
+  });
+
+  // Backdrop click & Escape key close modals when idle
+  ['editModal', 'deleteModal', 'actionModal'].forEach(id => {
+    $(id).addEventListener('click', (e) => {
+      if (e.target === $(id) && !modalBusy) closeAllModals();
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !modalBusy) closeAllModals();
+  });
+
+  // Boot: preserve logout() error message on 401; show network error message on other failures
+  if (currentToken) {
+    loadAll().then(() => showApp()).catch((e) => {
+      if (e && e.message !== 'unauthorized') {
+        showLogin(e.message || '无法连接管理台接口，请重试');
+      }
+    });
+  } else {
+    showLogin('');
+  }
+})();
+</script>
+</body>
+</html>

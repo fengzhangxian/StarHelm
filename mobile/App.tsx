@@ -26,27 +26,33 @@ import {
   setGlobalTypography,
 } from './src/typography';
 import { checkMobileUpdate } from './src/utils/updater';
-import { parseQRPairingURI, pubKeyFingerprint } from './src/crypto/e2ee';
+import { deriveHostId, parseQRPairingURI, pubKeyFingerprint } from './src/crypto/e2ee';
 import { GlassSurface, LiquidBackdrop } from './src/components/LiquidGlass';
 import { BootSplash } from './src/components/BootSplash';
 import { UpdateModal } from './src/components/UpdateModal';
 import { WelcomeScreen } from './src/screens/WelcomeScreen';
 import {
   DEFAULT_FEATURE_PREFS,
+  enqueuePendingOutbox,
   getOrCreateDeviceIdentity,
   loadActiveHostId,
   loadFeaturePrefs,
   loadHostCache,
   loadNotifPrefs,
+  loadOfflineMailboxConfig,
   loadPairedHosts,
+  loadPendingOutbox,
   loadThemePref,
   loadTypographyPrefs,
   loadUpdatePrefs,
+  reconcileSpacePeers,
   removePairedHost,
+  removePendingOutbox,
   saveActiveHostId,
   saveFeaturePrefs,
   saveHostCache,
   saveNotifPrefs,
+  savePairedHosts,
   saveThemePref,
   saveTypographyPrefs,
   saveUpdatePrefs,
@@ -54,9 +60,17 @@ import {
   type DeviceIdentity,
 } from './src/storage/store';
 import { ConnectClient, pairWithDesktopQR } from './src/transport/client';
+import { OfflineMailboxClient } from './src/transport/mailboxSync';
+import {
+  SpaceRouter,
+  drainPendingOutbox,
+  isLiveControlAction,
+  type SpaceRouteContext,
+} from './src/transport/spaceRouter';
 import { computePostponedDue } from './src/utils/agentSteps';
 import {
   registerPushTokenWithHost,
+  resolvePushTargetHost,
   subscribePushDeepLinks,
   triggerLocalAlertNotification,
 } from './src/push/notifications';
@@ -74,7 +88,6 @@ import { CheckpointSheet, type CheckpointReplyPayload } from './src/components/C
 import { QuickCreateSheet, type QuickCreatePayload, type QuickCaptureAIResult } from './src/components/QuickCreateSheet';
 import {
   drainWidgetAndOfflineQueues,
-  enqueueOfflineTask,
   syncTasksToHomeWidget,
 } from './src/widget/widgetSync';
 import { syncLocalDueReminders } from './src/widget/dueReminders';
@@ -108,9 +121,11 @@ import type {
   DingTalkVoiceProfile,
   MobileBootstrapData,
   MobileFeaturePrefs,
+  MobileHandoffTaskResult,
   MobileTaskDetail,
   MobileTaskSummary,
   NotificationPrefs,
+  OfflineMailboxConfig,
   PairedHostRecord,
   PolishReplyRequest,
   PolishReplyResult,
@@ -360,7 +375,11 @@ export default function App() {
 
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
   const [hosts, setHosts] = useState<PairedHostRecord[]>([]);
+  const hostsRef = useRef<PairedHostRecord[]>(hosts);
+  hostsRef.current = hosts;
   const [activeHostId, setActiveHostId] = useState('');
+  const spaceRouterRef = useRef<SpaceRouter>(new SpaceRouter());
+  const peerClientsRef = useRef<Map<string, ConnectClient>>(new Map());
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>({
     notifyCheckpoint: true,
     notifyDone: true,
@@ -411,6 +430,11 @@ export default function App() {
   const [automationTemplates, setAutomationTemplates] = useState<AutomationTemplate[]>([]);
   const [automationsUnsupported, setAutomationsUnsupported] = useState(false);
   const [cachedAt, setCachedAt] = useState<number | undefined>(undefined);
+  const [offlineMailboxConfig, setOfflineMailboxConfig] = useState<OfflineMailboxConfig | null>(null);
+  const offlineMailboxConfigRef = useRef<OfflineMailboxConfig | null>(null);
+  offlineMailboxConfigRef.current = offlineMailboxConfig;
+  const [offlineMailboxMode, setOfflineMailboxMode] = useState(false);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingSources, setSyncingSources] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -431,6 +455,8 @@ export default function App() {
 
   const selectedTaskIdRef = useRef('');
   selectedTaskIdRef.current = selectedTask?.id || '';
+  const selectedTaskOwnerHostIdRef = useRef('');
+  selectedTaskOwnerHostIdRef.current = selectedTask?.ownerHostId || '';
   const lastWsScreenAtRef = useRef(0);
   const lastScreenFlushAtRef = useRef(0);
   const taskScreenTextRef = useRef('');
@@ -541,7 +567,7 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [id, list, lastId, tp, np, typo, up, fp] = await Promise.all([
+        const [id, list, lastId, tp, np, typo, up, fp, mbCfg, outbox] = await Promise.all([
           getOrCreateDeviceIdentity(),
           loadPairedHosts(),
           loadActiveHostId(),
@@ -550,6 +576,8 @@ export default function App() {
           loadTypographyPrefs(),
           loadUpdatePrefs(),
           loadFeaturePrefs(),
+          loadOfflineMailboxConfig().catch(() => null),
+          loadPendingOutbox().catch(() => []),
         ]);
         setIdentity(id);
         setHosts(list);
@@ -559,6 +587,8 @@ export default function App() {
         setTypography(typo);
         setUpdatePrefs(up);
         setFeaturePrefs(fp);
+        setOfflineMailboxConfig(mbCfg);
+        setPendingOutboxCount(outbox.length);
         const chosen = list.find(h => h.hostId === lastId)?.hostId || list[0]?.hostId || '';
         setActiveHostId(chosen);
         if (chosen) {
@@ -648,6 +678,94 @@ export default function App() {
     }
   }, []);
 
+  const getOrConnectPeerClient = useCallback(
+    async (targetHostId: string): Promise<ConnectClient | null> => {
+      const cleanId = String(targetHostId || '').trim();
+      if (!cleanId) return clientRef.current;
+      if (cleanId === activeHostId && clientRef.current) return clientRef.current;
+      if (!identity) return null;
+      const peerHost = hostsRef.current.find(h => h.hostId === cleanId);
+      if (!peerHost) return null;
+
+      let peerClient = peerClientsRef.current.get(cleanId);
+      if (!peerClient) {
+        peerClient = new ConnectClient({
+          host: peerHost,
+          devicePub: identity.pub,
+          devicePriv: identity.priv,
+          devicePubB64: identity.pubB64,
+        });
+        peerClientsRef.current.set(cleanId, peerClient);
+      } else {
+        peerClient.updateHost(peerHost);
+      }
+      try {
+        await peerClient.connect({ silent: true });
+        return peerClient;
+      } catch {
+        return null;
+      }
+    },
+    [activeHostId, identity],
+  );
+
+  const refreshPendingOutboxCount = useCallback(async () => {
+    try {
+      const items = await loadPendingOutbox();
+      setPendingOutboxCount(items.length);
+    } catch {}
+  }, []);
+
+  const callSpaceRouted = useCallback(
+    async <T = unknown>(
+      action: string,
+      payload: Record<string, unknown>,
+      ctx?: SpaceRouteContext,
+      opts?: { idempotent?: boolean; clientRequestId?: string; timeoutMs?: number },
+    ): Promise<T> => {
+      const decision = spaceRouterRef.current.routeAction(action, ctx);
+      const explicitTargetId = String(ctx?.targetHostId || ctx?.task?.targetHostId || '').trim();
+      if (action === 'mobile.dispatchTask' && explicitTargetId) {
+        if (decision.reason === 'target_host_offline') {
+          throw new Error('目标电脑当前离线，请选择其他在线电脑');
+        }
+        if (decision.hostId && decision.hostId !== activeHostId) {
+          const peerClient = await getOrConnectPeerClient(decision.hostId);
+          if (!peerClient) {
+            throw new Error('目标电脑当前离线，请选择其他在线电脑');
+          }
+          return peerClient.call<T>(action, payload, opts);
+        }
+      }
+      if (
+        decision.hostId &&
+        decision.hostId !== activeHostId &&
+        (decision.routedToOwner || decision.kind === 'dispatch')
+      ) {
+        const peerClient = await getOrConnectPeerClient(decision.hostId);
+        if (peerClient) {
+          return peerClient.call<T>(action, payload, opts);
+        }
+      }
+      if (!clientRef.current) {
+        throw new Error('尚未连接到桌面端');
+      }
+      return clientRef.current.call<T>(action, payload, opts);
+    },
+    [activeHostId, getOrConnectPeerClient],
+  );
+
+  useEffect(() => {
+    return () => {
+      for (const c of peerClientsRef.current.values()) {
+        try {
+          c.stop();
+        } catch {}
+      }
+      peerClientsRef.current.clear();
+    };
+  }, [identity]);
+
   const scheduleSaveHostCache = useCallback(
     (hostId: string, data: Parameters<typeof saveHostCache>[1]) => {
       if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current);
@@ -657,6 +775,49 @@ export default function App() {
       }, 1500);
     },
     [],
+  );
+
+  const refreshTasksFromOfflineMailbox = useCallback(
+    async (cfgOverride?: OfflineMailboxConfig | null): Promise<boolean> => {
+      if (!identity) return false;
+      const mbCfg =
+        cfgOverride !== undefined
+          ? cfgOverride
+          : offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
+      if (!mbCfg?.enabled || !mbCfg.epochKeyB64) {
+        setOfflineMailboxMode(false);
+        return false;
+      }
+      if (mbCfg !== offlineMailboxConfigRef.current) {
+        setOfflineMailboxConfig(mbCfg);
+      }
+      try {
+        const effectiveCfg: OfflineMailboxConfig = {
+          ...mbCfg,
+          mobileDeviceId: identity ? deriveHostId(identity.pub) : mbCfg.mobileDeviceId,
+        };
+        const mailbox = new OfflineMailboxClient({
+          config: effectiveCfg,
+          devicePriv: identity.priv,
+          devicePub: identity.pub,
+          devicePubB64: identity.pubB64,
+        });
+        const snap = await mailbox.fetchSnapshotTasks();
+        setOfflineMailboxMode(true);
+        if (snap.tasks.length > 0 || !tasksHydratedRef.current) {
+          tasksHydratedRef.current = true;
+          setTasks(snap.tasks);
+        }
+        setCachedAt(Date.now());
+        if (activeHostId && snap.tasks.length > 0) {
+          scheduleSaveHostCache(activeHostId, { tasks: snap.tasks });
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [identity, activeHostId, scheduleSaveHostCache],
   );
 
   const refreshAllFromHost = useCallback(
@@ -672,6 +833,17 @@ export default function App() {
             client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {}),
           ]);
           setBootstrap(bs);
+          if (bs.syncSpace) {
+            spaceRouterRef.current.updateSpace(bs.syncSpace, hostId);
+            const reconciled = reconcileSpacePeers(hostsRef.current, bs.syncSpace, hostId);
+            if (JSON.stringify(reconciled) !== JSON.stringify(hostsRef.current)) {
+              hostsRef.current = reconciled;
+              setHosts(reconciled);
+              void savePairedHosts(reconciled).catch(() => {});
+            }
+          } else {
+            spaceRouterRef.current.updateSpace(null, hostId);
+          }
           tasksHydratedRef.current = true;
           setTasks(taskRes.tasks || []);
           let crList: CodeReviewItem[] = [];
@@ -1078,17 +1250,32 @@ export default function App() {
       .connect()
       .then(async () => {
         if (cancelled) return;
+        setOfflineMailboxMode(false);
         if (!bootDoneRef.current) setBootStatus('正在同步工位与最新任务…');
-        // Drain any offline widget completions / quick-adds BEFORE fetching fresh tasks so state never reverts.
+        // Drain any offline widget completions / quick-adds & pendingOutbox BEFORE fetching fresh tasks so state never reverts.
         const defSt = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
-        await drainWidgetAndOfflineQueues(client, defSt).catch(() => {});
+        await Promise.all([
+          drainWidgetAndOfflineQueues(client, defSt).catch(() => {}),
+          drainPendingOutbox(client, {
+            load: loadPendingOutbox,
+            remove: removePendingOutbox,
+            spaceId: activeHost.spaceId,
+            defaultStationId: defSt,
+          }).catch(() => {}),
+        ]);
+        void refreshPendingOutboxCount();
         await refreshAllFromHost(client, activeHost.hostId);
         finishBoot('星舵已就绪');
         await registerPushTokenWithHost(client, notifPrefs).catch(() => {});
       })
-      .catch(() => {
+      .catch(async () => {
         if (!cancelled) {
-          finishBoot('电脑暂未在线，已加载本地缓存');
+          const mailboxOk = await refreshTasksFromOfflineMailbox().catch(() => false);
+          finishBoot(
+            mailboxOk
+              ? '已切入离线盲信箱只读快照'
+              : '电脑暂未在线，已加载本地缓存',
+          );
         }
       });
 
@@ -1122,8 +1309,21 @@ export default function App() {
         clientRef.current?.onForegroundResume();
         if (clientRef.current && conn.state === 'connected') {
           const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
-          void drainWidgetAndOfflineQueues(clientRef.current, defStation).then(res => {
-            if ((res.syncedCompletions > 0 || res.syncedCreates > 0) && activeHost && clientRef.current) {
+          void Promise.all([
+            drainWidgetAndOfflineQueues(clientRef.current, defStation),
+            drainPendingOutbox(clientRef.current, {
+              load: loadPendingOutbox,
+              remove: removePendingOutbox,
+              spaceId: activeHost?.spaceId,
+              defaultStationId: defStation,
+            }),
+          ]).then(([res, outboxRes]) => {
+            setPendingOutboxCount(outboxRes.remaining);
+            if (
+              (res.syncedCompletions > 0 || res.syncedCreates > 0 || outboxRes.drained > 0) &&
+              activeHost &&
+              clientRef.current
+            ) {
               scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
             }
           });
@@ -1161,13 +1361,23 @@ export default function App() {
   // Drain offline widget completions & offline quick-adds whenever desktop host connects
   useEffect(() => {
     if (conn.state !== 'connected' || !clientRef.current || !activeHost) return;
+    setOfflineMailboxMode(false);
     const client = clientRef.current;
     const hostId = activeHost.hostId;
     const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
     let cancelled = false;
-    void drainWidgetAndOfflineQueues(client, defStation).then(res => {
+    void Promise.all([
+      drainWidgetAndOfflineQueues(client, defStation),
+      drainPendingOutbox(client, {
+        load: loadPendingOutbox,
+        remove: removePendingOutbox,
+        spaceId: activeHost.spaceId,
+        defaultStationId: defStation,
+      }),
+    ]).then(([res, outboxRes]) => {
       if (cancelled) return;
-      if (res.syncedCompletions > 0 || res.syncedCreates > 0) {
+      setPendingOutboxCount(outboxRes.remaining);
+      if (res.syncedCompletions > 0 || res.syncedCreates > 0 || outboxRes.drained > 0) {
         scheduleRefreshAllFromHost(client, hostId, 150);
       }
     });
@@ -1187,6 +1397,28 @@ export default function App() {
     };
   }, [conn.state, activeHost, scheduleRefreshAllFromHost]);
 
+  // When all desktop hosts in the space are offline and opt-in blind mailbox is configured,
+  // automatically fall back to OfflineMailboxClient for read-only snapshot viewing.
+  useEffect(() => {
+    if (conn.state === 'connected') {
+      setOfflineMailboxMode(false);
+      return;
+    }
+    if (conn.state !== 'offline' && conn.state !== 'disconnected') return;
+    if (!offlineMailboxConfig?.enabled || !identity) return;
+    const peers = bootstrap?.syncSpace?.peers || [];
+    const anyOtherOnline = peers.some(p => p.hostId !== activeHostId && Boolean(p.online));
+    if (anyOtherOnline) return;
+    void refreshTasksFromOfflineMailbox(offlineMailboxConfig);
+  }, [
+    conn.state,
+    offlineMailboxConfig,
+    identity,
+    bootstrap?.syncSpace,
+    activeHostId,
+    refreshTasksFromOfflineMailbox,
+  ]);
+
   // Resilient live-sync fallback for active tasks (running / needs_me / queued):
   // When WS pushes task:screen cleanly, this timer stays completely silent; if desktop is on an
   // older build or WS momentarily stalls, it pulls fresh terminal & task detail every 2.5s.
@@ -1204,8 +1436,12 @@ export default function App() {
       tick++;
       const sinceWs = Date.now() - lastWsScreenAtRef.current;
       if (sinceWs > 2200) {
-        void cli
-          .call<{ screen?: string }>('mobile.getTaskScreen', { taskId: tid }, { timeoutMs: 8000 })
+        void callSpaceRouted<{ screen?: string }>(
+          'mobile.getTaskScreen',
+          { taskId: tid },
+          { ownerHostId: selectedTaskOwnerHostIdRef.current || undefined },
+          { timeoutMs: 8000 },
+        )
           .then(res => {
             if (!alive || selectedTaskIdRef.current !== tid) return;
             if (typeof res?.screen === 'string') {
@@ -1231,14 +1467,27 @@ export default function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, [selectedTask?.id, selectedTask?.st, conn.state]);
+  }, [selectedTask?.id, selectedTask?.st, conn.state, callSpaceRouted]);
 
-  // Multi-host push notification deep-link routing
+  // Multi-host & Sync Space push notification deep-link routing (with offline peer fallback)
   useEffect(() => {
     return subscribePushDeepLinks(target => {
-      if (target.hostId && target.hostId !== activeHostId) {
-        setActiveHostId(target.hostId);
-        void saveActiveHostId(target.hostId);
+      const onlineIds = new Set<string>();
+      if (activeHostId && connStateRef.current === 'connected') {
+        onlineIds.add(activeHostId);
+      }
+      for (const peer of bootstrapRef.current?.syncSpace?.peers || []) {
+        if (peer.online && peer.hostId) onlineIds.add(peer.hostId);
+      }
+      for (const h of hostsRef.current) {
+        if (h.online && h.hostId && h.hostId !== activeHostId) onlineIds.add(h.hostId);
+      }
+
+      const resolved = resolvePushTargetHost(target, hostsRef.current, onlineIds);
+      const nextHostId = resolved.hostId || target.hostId;
+      if (nextHostId && nextHostId !== activeHostId) {
+        setActiveHostId(nextHostId);
+        void saveActiveHostId(nextHostId);
       }
       if (target.targetType === 'codereview') {
         setSelectedTask(null);
@@ -1264,9 +1513,13 @@ export default function App() {
         }
       } else {
         setTab('tasks');
-        if (target.targetId && clientRef.current) {
+        const matchedTask =
+          (target.syncKey ? tasksRef.current.find(t => t.syncKey === target.syncKey) : undefined) ||
+          (target.targetId ? tasksRef.current.find(t => t.id === target.targetId) : undefined);
+        const lookupTaskId = matchedTask?.id || target.targetId;
+        if (lookupTaskId && clientRef.current) {
           clientRef.current
-            .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: target.targetId })
+            .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: lookupTaskId })
             .then(res => {
               const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
               if (det?.id) setSelectedTask(det);
@@ -1428,8 +1681,12 @@ export default function App() {
           setLastScreenUpdatedAt(Date.now());
         }
         if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
-          void clientRef.current
-            .call<{ screen?: string }>('mobile.getTaskScreen', { taskId: det.id }, { timeoutMs: 8000 })
+          void callSpaceRouted<{ screen?: string }>(
+            'mobile.getTaskScreen',
+            { taskId: det.id },
+            { task: det },
+            { timeoutMs: 8000 },
+          )
             .then(sr => {
               if (selectedTaskIdRef.current === det.id && typeof sr?.screen === 'string' && sr.screen) {
                 setTaskScreenText(sr.screen);
@@ -1447,7 +1704,12 @@ export default function App() {
     if (!clientRef.current) return;
     setBusy(true);
     try {
-      await clientRef.current.call('mobile.dispatchTask', p as unknown as Record<string, unknown>, { idempotent: true });
+      await callSpaceRouted(
+        'mobile.dispatchTask',
+        p as unknown as Record<string, unknown>,
+        { targetHostId: p.targetHostId },
+        { idempotent: true },
+      );
       setDispatchTargets([]);
       setDispatchStationId(undefined);
     } catch (e) {
@@ -1472,15 +1734,67 @@ export default function App() {
     const { title, description, due, priority, image, images, dispatchAfter } = payload;
     const uploadImages = Array.isArray(images) && images.length > 0 ? images : image ? [image] : [];
     const defaultStationId = bootstrap?.stations?.find(s => s.ready)?.id;
-    // Offline-first queue: when host PC is unreachable, store locally & auto-sync on reconnect!
+    // Offline-first creation: when all desktops are offline, prefer configured OfflineMailboxClient
+    // direct blind-mailbox write, falling back to local pendingOutbox queue with clientRequestId.
     if (!clientRef.current || conn.state !== 'connected') {
-      const queued = await enqueueOfflineTask({
-        title,
-        description,
-        due,
-        priority,
-        dispatchAfter: Boolean(dispatchAfter),
+      const mbCfg =
+        offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
+      if (mbCfg?.enabled && mbCfg.epochKeyB64 && identity) {
+        setBusy(true);
+        try {
+          const effectiveCfg: OfflineMailboxConfig = {
+            ...mbCfg,
+            mobileDeviceId: identity ? deriveHostId(identity.pub) : mbCfg.mobileDeviceId,
+          };
+          const mailbox = new OfflineMailboxClient({
+            config: effectiveCfg,
+            devicePriv: identity.priv,
+            devicePub: identity.pub,
+            devicePubB64: identity.pubB64,
+          });
+          const res = await mailbox.quickCreateTaskOffline({
+            title,
+            description,
+            dueAt: due || undefined,
+            priority,
+            sourceLabel: '离线信箱',
+          });
+          setOfflineMailboxMode(true);
+          const nowIso = new Date().toISOString();
+          const optimistic: MobileTaskSummary = {
+            id: res.entityKey,
+            syncKey: res.entityKey,
+            title,
+            description: description || undefined,
+            status: 'inbox',
+            source: 'local',
+            sourceLabel: '离线信箱',
+            dueAt: due || undefined,
+            priority,
+            updatedAt: nowIso,
+            createdAt: nowIso,
+          };
+          tasksHydratedRef.current = true;
+          setTasks(prev => [optimistic, ...prev]);
+          return;
+        } catch {
+          // Network or mailbox write failed — fall back to local outbox queue
+        } finally {
+          setBusy(false);
+        }
+      }
+      const queued = await enqueuePendingOutbox({
+        action: 'mobile.createTask',
+        payload: {
+          title,
+          description,
+          due: due || '',
+          priority,
+          ...(dispatchAfter ? { dispatchAfter: true } : {}),
+        },
+        spaceId: activeHost?.spaceId,
       });
+      void refreshPendingOutboxCount();
       const optimistic: MobileTaskSummary = {
         id: queued.id,
         title,
@@ -1489,8 +1803,8 @@ export default function App() {
         sourceLabel: '离线暂存',
         dueAt: due || undefined,
         priority,
-        updatedAt: new Date().toISOString(),
-        createdAt: new Date().toISOString(),
+        updatedAt: new Date(queued.createdAt).toISOString(),
+        createdAt: new Date(queued.createdAt).toISOString(),
       };
       tasksHydratedRef.current = true;
       setTasks(prev => [optimistic, ...prev]);
@@ -1573,9 +1887,10 @@ export default function App() {
       let returnedDet: MobileTaskDetail | null = null;
       if (text) {
         const act = mode === 'queue' ? 'mobile.enqueueMessage' : 'mobile.sendSteer';
-        const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        const res = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           act,
           { taskId: tid, text, immediate: mode === 'steer', returnDetail: true },
+          { task: selectedTask },
           { idempotent: true },
         );
         const det = (res as { task?: MobileTaskDetail })?.task || ((res as MobileTaskDetail)?.id ? (res as MobileTaskDetail) : null);
@@ -1626,7 +1941,11 @@ export default function App() {
     const tid = selectedTask.id;
     setBusy(true);
     try {
-      await clientRef.current.call(action, payload, { idempotent: true });
+      if (isLiveControlAction(action)) {
+        await callSpaceRouted(action, payload, { task: selectedTask }, { idempotent: true });
+      } else {
+        await clientRef.current.call(action, payload, { idempotent: true });
+      }
     } catch (e) {
       Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
       return;
@@ -2000,8 +2319,12 @@ export default function App() {
             setLastScreenUpdatedAt(Date.now());
           }
           if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
-            void clientRef.current
-              .call<{ screen?: string }>('mobile.getTaskScreen', { taskId: det.id }, { timeoutMs: 8000 })
+            void callSpaceRouted<{ screen?: string }>(
+              'mobile.getTaskScreen',
+              { taskId: det.id },
+              { task: det },
+              { timeoutMs: 8000 },
+            )
               .then(sr => {
                 if (selectedTaskIdRef.current === det.id && typeof sr?.screen === 'string' && sr.screen) {
                   setTaskScreenText(sr.screen);
@@ -2036,6 +2359,152 @@ export default function App() {
     },
     [],
   );
+
+  // Derive handoffAvailable reactively from bootstrap.syncSpace + selectedTask state
+  // (never reads spaceRouterRef.current during render).
+  const handoffAvailable = useMemo(() => {
+    const ownerId = (selectedTask?.ownerHostId || '').trim();
+    if (!ownerId) return false;
+    const peers = bootstrap?.syncSpace?.peers || [];
+    if (peers.length === 0) return false;
+    const ownerPeer = peers.find(p => p.hostId === ownerId);
+    const ownerOnline =
+      ownerId === activeHostId ? conn.state === 'connected' : Boolean(ownerPeer?.online);
+    if (ownerOnline) return false;
+    return peers.some(p => {
+      if (!p.hostId || p.hostId === ownerId) return false;
+      return p.hostId === activeHostId ? conn.state === 'connected' : Boolean(p.online);
+    });
+  }, [selectedTask?.ownerHostId, bootstrap?.syncSpace, activeHostId, conn.state]);
+
+  const handleHandoffTask = useCallback(async (): Promise<MobileHandoffTaskResult | null> => {
+    if (!selectedTask) return null;
+    const ownerId = (selectedTask.ownerHostId || '').trim();
+    const peers = bootstrapRef.current?.syncSpace?.peers || [];
+    const activeIsOnline =
+      connStateRef.current === 'connected' && Boolean(activeHostId) && Boolean(clientRef.current);
+    const activePeer = activeIsOnline
+      ? peers.find(p => p.hostId === activeHostId) || {
+          hostId: activeHostId,
+          hostName: activeHost?.hostName || activeHostId,
+          online: true,
+        }
+      : null;
+    const targetPeer =
+      activePeer && activePeer.hostId !== ownerId
+        ? activePeer
+        : peers.find(p => p.online && p.hostId !== ownerId) ||
+          (activePeer ? activePeer : peers.find(p => p.online));
+
+    if (!targetPeer) {
+      Alert.alert('无法接管', '当前没有可用的在线电脑，请先确保至少一台电脑在线。');
+      return null;
+    }
+
+    setBusy(true);
+    try {
+      const payload: Record<string, unknown> = {
+        taskId: selectedTask.id,
+        ...(selectedTask.syncKey ? { syncKey: selectedTask.syncKey } : {}),
+      };
+      const isTargetActiveHost =
+        targetPeer.hostId === activeHostId && Boolean(clientRef.current) && connStateRef.current === 'connected';
+      let res: MobileHandoffTaskResult;
+      let peerClient: ConnectClient | null = null;
+      if (isTargetActiveHost && clientRef.current) {
+        res = await clientRef.current.call<MobileHandoffTaskResult>('mobile.handoffTask', payload, {
+          idempotent: true,
+          timeoutMs: 30_000,
+        });
+      } else {
+        peerClient = await getOrConnectPeerClient(targetPeer.hostId);
+        if (!peerClient) {
+          throw new Error(`无法连接到目标在线电脑（${targetPeer.hostName || targetPeer.hostId}）`);
+        }
+        res = await peerClient.call<MobileHandoffTaskResult>('mobile.handoffTask', payload, {
+          idempotent: true,
+          timeoutMs: 30_000,
+        });
+      }
+
+      const nextTaskId = res?.taskId || selectedTask.id;
+      const nextOwnerHostId = res?.ownerHostId || targetPeer.hostId;
+      const nextOwnerHostName = res?.ownerHostName || targetPeer.hostName || selectedTask.ownerHostName;
+      setSelectedTask(prev =>
+        prev && prev.id === selectedTask.id
+          ? {
+              ...prev,
+              id: nextTaskId,
+              ownerHostId: nextOwnerHostId,
+              ownerHostName: nextOwnerHostName,
+              workspacePath: res?.worktreePath || prev.workspacePath,
+            }
+          : prev,
+      );
+
+      if (isTargetActiveHost) {
+        const refreshOps: Promise<unknown>[] = [reloadSelectedTaskDetail(nextTaskId)];
+        if (activeHost && clientRef.current && connStateRef.current === 'connected') {
+          refreshOps.push(refreshAllFromHost(clientRef.current, activeHost.hostId));
+        }
+        await Promise.all(refreshOps);
+      } else {
+        const refreshOps: Promise<unknown>[] = [];
+        if (peerClient && nextTaskId) {
+          refreshOps.push(
+            peerClient
+              .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', {
+                taskId: nextTaskId,
+              })
+              .then(detailRes => {
+                const det =
+                  (detailRes as { task?: MobileTaskDetail })?.task || (detailRes as MobileTaskDetail);
+                if (det?.id) {
+                  setSelectedTask(prev =>
+                    prev && (prev.id === nextTaskId || prev.id === selectedTask.id)
+                      ? {
+                          ...det,
+                          ownerHostId: det.ownerHostId || nextOwnerHostId,
+                          ownerHostName: det.ownerHostName || nextOwnerHostName,
+                          workspacePath: det.workspacePath || res?.worktreePath || prev.workspacePath,
+                        }
+                      : prev,
+                  );
+                }
+              })
+              .catch(() => {}),
+          );
+        }
+        if (activeHost && clientRef.current && connStateRef.current === 'connected') {
+          refreshOps.push(refreshAllFromHost(clientRef.current, activeHost.hostId));
+        }
+        if (refreshOps.length > 0) {
+          await Promise.all(refreshOps);
+        }
+      }
+
+      return {
+        ok: res?.ok !== false,
+        taskId: nextTaskId,
+        worktreePath: res?.worktreePath,
+        handoffContext: res?.handoffContext,
+        ownerHostId: nextOwnerHostId,
+        ownerHostName: nextOwnerHostName,
+      };
+    } catch (err) {
+      Alert.alert('接管失败', err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }, [
+    selectedTask,
+    activeHostId,
+    activeHost,
+    getOrConnectPeerClient,
+    reloadSelectedTaskDetail,
+    refreshAllFromHost,
+  ]);
 
   const handleCloseTaskDetail = useCallback(() => {
     if (screenFlushTimerRef.current) {
@@ -2105,15 +2574,19 @@ export default function App() {
               if (!clientRef.current) return;
               setLoadingScreen(true);
               try {
-                const res = await clientRef.current.call<{ screen?: string }>('mobile.getTaskScreen', {
-                  taskId: selectedTask.id,
-                });
+                const res = await callSpaceRouted<{ screen?: string }>(
+                  'mobile.getTaskScreen',
+                  { taskId: selectedTask.id },
+                  { task: selectedTask },
+                );
                 setTaskScreenText(res?.screen || '');
                 setLastScreenUpdatedAt(Date.now());
               } finally {
                 setLoadingScreen(false);
               }
             }}
+            handoffAvailable={handoffAvailable}
+            onHandoffTask={handleHandoffTask}
             onOpenDispatch={() => {
               setDispatchStationId(undefined);
               setDispatchTargets([
@@ -2122,10 +2595,14 @@ export default function App() {
                   title: selectedTask.title,
                   status: selectedTask.st,
                   source: selectedTask.source || 'local',
-                  priority: 0,
+                  priority: selectedTask.priority ?? 0,
                   repoPath: selectedTask.repoPath,
                   stationId: selectedTask.bay,
                   model: selectedTask.model,
+                  syncKey: selectedTask.syncKey,
+                  ownerHostId: selectedTask.ownerHostId,
+                  ownerHostName: selectedTask.ownerHostName,
+                  targetHostId: selectedTask.targetHostId,
                   updatedAt: '',
                   createdAt: '',
                 },
@@ -2398,10 +2875,14 @@ export default function App() {
                 <TasksScreen
                   theme={theme}
                   host={activeHost}
+                  spaceHosts={hosts}
+                  syncSpace={bootstrap?.syncSpace || null}
                   conn={conn}
                   tasks={tasks}
                   stations={bootstrap?.stations || []}
                   cachedAt={cachedAt}
+                  pendingOutboxCount={pendingOutboxCount}
+                  offlineMailboxMode={offlineMailboxMode}
                   refreshing={refreshing}
                   syncingSources={syncingSources}
                   onOpenHostSwitcher={() => setHostSheetOpen(true)}
@@ -2411,10 +2892,16 @@ export default function App() {
                     setQuickCreateOpen(true);
                   }}
                   onRefresh={async () => {
-                    if (!clientRef.current || !activeHost) return;
                     setRefreshing(true);
-                    await refreshAllFromHost(clientRef.current, activeHost.hostId);
-                    setRefreshing(false);
+                    try {
+                      if (clientRef.current && activeHost && conn.state === 'connected') {
+                        await refreshAllFromHost(clientRef.current, activeHost.hostId);
+                      } else {
+                        await refreshTasksFromOfflineMailbox();
+                      }
+                    } finally {
+                      setRefreshing(false);
+                    }
                   }}
                   onSyncSources={async () => {
                     if (!clientRef.current || !activeHost) return;
@@ -2775,6 +3262,18 @@ export default function App() {
                   conn={conn}
                   notifPrefs={notifPrefs}
                   devicePubFingerprint={devicePubFp}
+                  mobileDeviceId={
+                    identity ? deriveHostId(identity.pub) : activeHost?.deviceId || ''
+                  }
+                  offlineMailboxMode={offlineMailboxMode}
+                  onOfflineMailboxConfigChanged={cfg => {
+                    setOfflineMailboxConfig(cfg);
+                    if (!cfg?.enabled) {
+                      setOfflineMailboxMode(false);
+                    } else if (connStateRef.current !== 'connected') {
+                      void refreshTasksFromOfflineMailbox(cfg);
+                    }
+                  }}
                   onChangeTheme={v => {
                     setThemePref(v);
                     void saveThemePref(v);
@@ -2914,9 +3413,10 @@ export default function App() {
           onClose={() => setCpSheetOpen(false)}
           onRequestAdvice={async () => {
             if (!clientRef.current || !selectedTask) return null;
-            return clientRef.current.call<CheckpointAdvice>(
+            return callSpaceRouted<CheckpointAdvice>(
               'mobile.adviseCheckpoint',
               { taskId: selectedTask.id, useAi: true },
+              { task: selectedTask },
               { timeoutMs: 45_000 },
             );
           }}

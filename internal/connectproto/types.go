@@ -187,6 +187,7 @@ type PushRegisterRequest struct {
 
 // RelayPushDispatchRequest is sent by Desktop -> Relay over stream #1 when an important event occurs.
 type RelayPushDispatchRequest struct {
+	SpaceID       string `json:"spaceId,omitempty"`
 	HostID        string `json:"hostId"`
 	HostName      string `json:"hostName,omitempty"`
 	DeviceID      string `json:"deviceId"`
@@ -194,9 +195,10 @@ type RelayPushDispatchRequest struct {
 	PushChannel   string `json:"pushChannel"` // apns | fcm | webhook
 	PushToken     string `json:"pushToken"`
 	WebhookURL    string `json:"webhookUrl,omitempty"`
-	EventType     string `json:"eventType"`   // checkpoint | task_done | task_failed | code_review
+	EventType     string `json:"eventType"`   // checkpoint | task_done | task_failed | code_review | task_incoming
 	TargetType    string `json:"targetType"`  // task | codereview
 	TargetID      string `json:"targetId"`
+	SyncKey       string `json:"syncKey,omitempty"`
 	Title         string `json:"title"`
 	Body          string `json:"body"`
 }

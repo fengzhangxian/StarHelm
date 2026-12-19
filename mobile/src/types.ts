@@ -6,6 +6,8 @@ export interface RouteCandidate {
   priority?: number;
 }
 
+export type RouteCandidateInput = RouteCandidate | string;
+
 export interface QRPairingPayload {
   v: number;
   hostId: string;
@@ -27,6 +29,58 @@ export interface PairedHostRecord {
   relayUrl: string;
   lastRoutes: RouteCandidate[];
   lastConnectedAt?: number;
+  spaceId?: string;
+  role?: string;
+  activeRuns?: number;
+  online?: boolean;
+}
+
+export interface MobileSpacePeer {
+  hostId: string;
+  hostName: string;
+  hostPubKey: string;
+  online: boolean;
+  activeRuns: number;
+  routes: RouteCandidateInput[];
+  lastHeartbeat?: string;
+}
+
+export interface MobileHandoffTaskResult {
+  ok: boolean;
+  taskId: string;
+  worktreePath?: string;
+  handoffContext?: string;
+  ownerHostId?: string;
+  ownerHostName?: string;
+}
+
+export interface MobileSyncSpaceInfo {
+  spaceId: string;
+  groupEpoch: number;
+  mailboxKind: string;
+  relayUrl?: string;
+  peers: MobileSpacePeer[];
+}
+
+export interface PendingOutboxItem {
+  id: string;
+  clientRequestId: string;
+  action: string;
+  payload: Record<string, unknown>;
+  spaceId?: string;
+  createdAt: number;
+}
+
+export interface OfflineMailboxConfig {
+  enabled: boolean;
+  spaceId: string;
+  epoch: number;
+  mailboxKind: 'relay' | 'webdav' | string;
+  baseUrl: string;
+  epochKeyB64: string;
+  mobileDeviceId: string;
+  webdavUsername?: string;
+  webdavPassword?: string;
 }
 
 export interface MobileStationSubAgent {
@@ -118,6 +172,7 @@ export interface MobileBootstrapData {
   yunxiaoUserName?: string;
   dwsReady?: boolean;
   dwsReason?: string;
+  syncSpace?: MobileSyncSpaceInfo;
   serverTimeMs: number;
 }
 
@@ -172,6 +227,10 @@ export interface MobileTaskSummary {
   releaseDeployMode?: string;
   waitingGateStepId?: string;
   waitingGateTitle?: string;
+  syncKey?: string;
+  ownerHostId?: string;
+  ownerHostName?: string;
+  targetHostId?: string;
   updatedAt: string;
   createdAt: string;
 }
@@ -658,6 +717,10 @@ export interface ApplyTaskSplitResult {
 export interface MobileTaskDetail {
   id: string;
   title: string;
+  syncKey?: string;
+  ownerHostId?: string;
+  ownerHostName?: string;
+  targetHostId?: string;
   description?: string;
   extraNotes?: string;
   st: TaskStatus;

@@ -128,6 +128,8 @@ func (s *Scheduler) ShelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 	if prevStatus == domain.StatusNeedsMe || prevStatus == domain.StatusPaused || prevStatus == domain.StatusRunning {
 		_ = s.store.ResolveAllCheckpoints(ctx, taskID, "任务已搁置（可随时恢复继续）")
 	}
+	s.releaseTaskLease(ctx, taskID)
+	s.publishTaskRunProjection(ctx, *updated, "", "")
 	s.closeDesktopSessionForTask(ctx, preSnap)
 	if prevStatus.OccupiesSlot() {
 		s.PromoteQueue(ctx)
@@ -195,6 +197,11 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 	cleanReq.TaskIDs = []string{taskID}
 	cleanReq.StationID = station.ID
 	cleanReq.Strategy = "single"
+	if strings.TrimSpace(cleanReq.TargetHostID) == "" {
+		if selfID := s.syncSelfHostID(); selfID != "" {
+			cleanReq.TargetHostID = selfID
+		}
+	}
 	if cleanReq.IsCodeTask {
 		rp := strings.TrimSpace(cleanReq.RepoPath)
 		if rp == "" {
@@ -221,6 +228,9 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 		cur.ScheduledDispatchAt = &runUTC
 		reqCopy := cleanReq
 		cur.ScheduledDispatch = &reqCopy
+		if strings.TrimSpace(cleanReq.TargetHostID) != "" {
+			cur.TargetHostID = strings.TrimSpace(cleanReq.TargetHostID)
+		}
 		if cur.Status == domain.StatusInbox {
 			cur.Phase = "已预约开工"
 		}
@@ -331,6 +341,14 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				continue
 			}
 			if !nowUTC.Before(t.ScheduledDispatchAt.UTC()) {
+				targetHost := strings.TrimSpace(t.TargetHostID)
+				if targetHost == "" && t.ScheduledDispatch != nil {
+					targetHost = strings.TrimSpace(t.ScheduledDispatch.TargetHostID)
+				}
+				if s.isTargetedToOtherHost(targetHost) {
+					remainingPending = true
+					continue
+				}
 				// Avoid firing prematurely during cold boot before initial station probe completes.
 				s.mu.Lock()
 				stationsReady := len(s.stations) > 0

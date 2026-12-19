@@ -643,11 +643,31 @@ func (s *Scheduler) maybeAutoLearnDingTalkVoice(ctx context.Context, now time.Ti
 		s.dtVoiceMu.Unlock()
 		return
 	}
+	var voiceLeaseTok *domain.SyncLeaseToken
+	if coord := s.activeSyncCoord(); coord != nil {
+		lCtx, lCancel := context.WithTimeout(ctx, 5*time.Second)
+		tok, won, lErr := coord.AcquireLease(lCtx, "worker:dingtalk_voice", "dingtalk_voice", 5*time.Minute)
+		lCancel()
+		if !won || lErr != nil {
+			return
+		}
+		voiceLeaseTok = tok
+	}
+
 	s.dtVoiceMu.Lock()
 	s.dtVoiceLastAutoKick = now
 	s.dtVoiceMu.Unlock()
 
 	go func() {
+		if voiceLeaseTok != nil {
+			defer func() {
+				if coord := s.activeSyncCoord(); coord != nil {
+					rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer rCancel()
+					_ = coord.ReleaseLease(rCtx, voiceLeaseTok)
+				}
+			}()
+		}
 		lCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()
 		_, _ = s.LearnDingTalkVoiceProfile(lCtx, false)

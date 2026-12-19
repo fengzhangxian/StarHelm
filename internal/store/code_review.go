@@ -139,13 +139,19 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 	}
 	rk := codeReviewRepoKey(item.RepoID, item.RepoName)
 	localID := strings.TrimSpace(item.LocalID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	// Avoid UNIQUE(repo_key, local_id) collision when concurrent sync/manual trigger generated a second ID for the same MR.
 	if rk != "" && localID != "" {
 		var existingID string
-		if qErr := s.db.QueryRowContext(ctx, `SELECT id FROM code_review_items WHERE repo_key = ? AND local_id = ?`, rk, localID).Scan(&existingID); qErr == nil && existingID != "" && existingID != item.ID {
+		if qErr := tx.QueryRowContext(ctx, `SELECT id FROM code_review_items WHERE repo_key = ? AND local_id = ?`, rk, localID).Scan(&existingID); qErr == nil && existingID != "" && existingID != item.ID {
 			item.ID = existingID
 		}
 	}
+	item.SyncKey = ComputeCodeReviewSyncKey(item)
 	mrUpd := ""
 	if item.MRUpdatedAt != nil && !item.MRUpdatedAt.IsZero() {
 		mrUpd = item.MRUpdatedAt.UTC().Format(time.RFC3339Nano)
@@ -154,24 +160,49 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO code_review_items (id, repo_key, local_id, status, mr_updated_at, updated_at, payload_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO code_review_items (id, repo_key, local_id, sync_key, status, mr_updated_at, updated_at, payload_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			repo_key = excluded.repo_key,
 			local_id = excluded.local_id,
+			sync_key = excluded.sync_key,
 			status = excluded.status,
 			mr_updated_at = excluded.mr_updated_at,
 			updated_at = excluded.updated_at,
 			payload_json = excluded.payload_json`,
-		item.ID, rk, localID, string(item.Status), mrUpd, item.UpdatedAt.UTC().Format(time.RFC3339Nano), string(raw))
-	return err
+		item.ID, rk, localID, item.SyncKey, string(item.Status), mrUpd, item.UpdatedAt.UTC().Format(time.RFC3339Nano), string(raw))
+	if err != nil {
+		return err
+	}
+	if err := s.recordCodeReviewOpTx(ctx, tx, item); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteCodeReview removes a persisted CodeReviewItem by ID.
 func (s *Store) DeleteCodeReview(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM code_review_items WHERE id = ?`, strings.TrimSpace(id))
-	return err
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var syncKey string
+	_ = tx.QueryRowContext(ctx, `SELECT sync_key FROM code_review_items WHERE id = ?`, id).Scan(&syncKey)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM code_review_items WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if strings.TrimSpace(syncKey) != "" {
+		if err := s.recordTombstoneAndOpTx(ctx, tx, "code_review", syncKey, time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // CountCodeReviewStats computes fast summary counts directly from SQLite.

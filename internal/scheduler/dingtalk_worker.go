@@ -75,6 +75,9 @@ type dingTalkWorker struct {
 	lastReconnectPoll   time.Time
 	lastSelfHealRestart time.Time
 	bootAt              time.Time // startup timestamp used to skip pre-boot messages when offline catch-up is disabled
+	intakeLeaseMu       sync.Mutex
+	intakeLeaseTok      *domain.SyncLeaseToken
+	intakeYieldDelay    time.Duration
 }
 
 func newDingTalkWorker(s *Scheduler) *dingTalkWorker {
@@ -346,6 +349,76 @@ func (w *dingTalkWorker) clearRuntimeError() {
 	w.mu.Unlock()
 }
 
+func (w *dingTalkWorker) acquireOrRenewIntakeLease(ctx context.Context) bool {
+	if w == nil || w.sched == nil {
+		return true
+	}
+	coord := w.sched.activeSyncCoord()
+	if coord == nil {
+		return true
+	}
+	w.intakeLeaseMu.Lock()
+	if w.intakeLeaseTok != nil {
+		if err := coord.RenewLease(ctx, w.intakeLeaseTok, 60*time.Second); err == nil {
+			w.intakeLeaseMu.Unlock()
+			return true
+		}
+		w.intakeLeaseTok = nil
+	}
+	yieldDelay := w.intakeYieldDelay
+	w.intakeLeaseMu.Unlock()
+
+	// If sync is enabled and this host is not preferred for intake, yield briefly before
+	// acquiring the single-leader intake lease so PreferIntakeHost peers win consistently.
+	shouldYield := true
+	if w.sched.store != nil {
+		if cfg, err := w.sched.store.LoadSettings(ctx); err == nil && cfg.EffectiveSyncConfig().PreferIntakeHost {
+			shouldYield = false
+		}
+	}
+	if shouldYield {
+		if yieldDelay <= 0 {
+			yieldDelay = 2 * time.Second
+		}
+		timer := time.NewTimer(yieldDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+
+	w.intakeLeaseMu.Lock()
+	defer w.intakeLeaseMu.Unlock()
+	if w.intakeLeaseTok != nil {
+		return true
+	}
+	tok, won, err := coord.AcquireLease(ctx, "worker:dingtalk_intake", "dingtalk_worker", 60*time.Second)
+	if !won || err != nil {
+		return false
+	}
+	w.intakeLeaseTok = tok
+	return true
+}
+
+func (w *dingTalkWorker) releaseIntakeLease(ctx context.Context) {
+	if w == nil || w.sched == nil {
+		return
+	}
+	w.intakeLeaseMu.Lock()
+	tok := w.intakeLeaseTok
+	w.intakeLeaseTok = nil
+	w.intakeLeaseMu.Unlock()
+	if tok != nil {
+		if coord := w.sched.activeSyncCoord(); coord != nil {
+			rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer rCancel()
+			_ = coord.ReleaseLease(rCtx, tok)
+		}
+	}
+}
+
 // Reconcile starts or stops the native dws event listeners according to current settings.
 func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSettings) {
 	wantNative := cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws"
@@ -361,6 +434,7 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 		w.lastError = ""
 		w.mu.Unlock()
 		w.clearBatchTimer()
+		w.releaseIntakeLease(context.Background())
 		return
 	}
 	bin := sources.FindDWSBinary(cfg.DWSPath)
@@ -375,6 +449,7 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 		w.lastError = "未检测到本机 dws CLI（可在「设置 → 钉钉」一键下载安装）"
 		w.mu.Unlock()
 		w.clearBatchTimer()
+		w.releaseIntakeLease(context.Background())
 		return
 	}
 	// Do not spawn `dws event +listen-im` while dws is known unauthenticated: otherwise dws exits with
@@ -390,8 +465,28 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 		w.lastError = ""
 		w.mu.Unlock()
 		w.clearBatchTimer()
+		w.releaseIntakeLease(context.Background())
 		return
 	}
+	w.mu.Unlock()
+
+	// Multi-host single-leader intake lease: only the holder of worker:dingtalk_intake runs active streams.
+	if !w.acquireOrRenewIntakeLease(parentCtx) {
+		w.mu.Lock()
+		if w.cancelRun != nil {
+			w.cancelRun()
+			w.cancelRun = nil
+		}
+		w.runCtx = nil
+		w.runSig = ""
+		w.running = false
+		w.lastError = ""
+		w.mu.Unlock()
+		w.clearBatchTimer()
+		return
+	}
+
+	w.mu.Lock()
 	sig := fmt.Sprintf("%s|%v|%v", bin, cfg.DingTalkWatchDirect, cfg.DingTalkWatchGroup)
 	if w.running && w.cancelRun != nil && w.runSig == sig {
 		w.mu.Unlock()
@@ -433,6 +528,32 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 	w.mu.Unlock()
 	w.clearBatchTimer()
 	w.invalidateCaches()
+
+	if w.sched != nil && w.sched.activeSyncCoord() != nil {
+		go func(leaseCtx context.Context, stopFn context.CancelFunc) {
+			t := time.NewTicker(20 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-leaseCtx.Done():
+					return
+				case <-t.C:
+					if !w.acquireOrRenewIntakeLease(leaseCtx) {
+						stopFn()
+						w.mu.Lock()
+						if w.runCtx == leaseCtx {
+							w.runCtx = nil
+							w.cancelRun = nil
+							w.runSig = ""
+							w.running = false
+						}
+						w.mu.Unlock()
+						return
+					}
+				}
+			}
+		}(runCtx, cancel)
+	}
 
 	go func(wg *sync.WaitGroup) {
 		defer wg.Done()
@@ -554,6 +675,7 @@ func (w *dingTalkWorker) Stop() {
 	w.streamWG = nil
 	w.mu.Unlock()
 	w.clearBatchTimer()
+	w.releaseIntakeLease(context.Background())
 	if wg == nil {
 		return
 	}
@@ -905,6 +1027,9 @@ func extractDingTalkCIDFromTask(t domain.Task) string {
 }
 
 func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map[string]any) {
+	if w.sched != nil && w.sched.activeSyncCoord() != nil && !w.acquireOrRenewIntakeLease(ctx) {
+		return
+	}
 	w.clearStreamErrorIfHealthy(kind)
 	cfg := w.getCachedSettings(ctx)
 	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
@@ -1579,6 +1704,10 @@ func isMessageAtOrAfter(ts string, since time.Time) bool {
 func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int, error) {
 	w.fallbackMu.Lock()
 	defer w.fallbackMu.Unlock()
+
+	if !w.acquireOrRenewIntakeLease(ctx) {
+		return 0, nil
+	}
 
 	cfg, _ := w.sched.store.LoadSettings(ctx)
 	now := time.Now()

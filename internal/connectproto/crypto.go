@@ -302,6 +302,11 @@ func DecryptPairPayload(hostPairXPriv *ecdh.PrivateKey, hostID, clientXPubB64, n
 	return DecryptAESGCM(key, nonce, ct, []byte(hostID))
 }
 
+const (
+	maxReplayGuardEntries = 65536
+	replayGuardMinGCGapMs = 5000
+)
+
 // ReplayGuard enforces a +/- windowMs timestamp window and bounded nonce deduplication.
 type ReplayGuard struct {
 	mu       sync.Mutex
@@ -335,7 +340,12 @@ func (g *ReplayGuard) CheckAt(nowMs, tsMs int64, nonce string) error {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if nowMs-g.lastGC > g.windowMs || len(g.seen) > 4096 {
+	if g.lastGC == 0 {
+		g.lastGC = nowMs
+	}
+	if nowMs-g.lastGC > g.windowMs ||
+		(len(g.seen) > 4096 && nowMs-g.lastGC >= replayGuardMinGCGapMs) ||
+		len(g.seen) >= maxReplayGuardEntries {
 		cutoff := nowMs - g.windowMs*2
 		for k, exp := range g.seen {
 			if exp < cutoff {
@@ -345,6 +355,9 @@ func (g *ReplayGuard) CheckAt(nowMs, tsMs int64, nonce string) error {
 		g.lastGC = nowMs
 	}
 	if _, exists := g.seen[nonce]; exists {
+		return ErrReplayDetected
+	}
+	if len(g.seen) >= maxReplayGuardEntries {
 		return ErrReplayDetected
 	}
 	g.seen[nonce] = tsMs
