@@ -18460,6 +18460,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     if ((!state || state === 'idle') && fbFresh) {
       state = String(fb.status || '').toLowerCase();
+      if (!progress && Number(fb.progress || 0) > 0) progress = Number(fb.progress || 0);
       if (!errMsg && fb.error) errMsg = String(fb.error);
     }
 
@@ -18511,7 +18512,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const selfAttr = v.isSelf ? ' data-multi-self-pill="1"' : '';
     switch (v.state) {
       case 'downloading':
-        return `<span class="sync-upd-pill is-active"${selfAttr}>下载中 ${v.progress}%</span>`;
+        return `<span class="sync-upd-pill is-active"${selfAttr}>${v.progress > 0 ? `下载中 ${v.progress}%` : '准备下载…'}</span>`;
       case 'installing':
       case 'restarting':
         return `<span class="sync-upd-pill is-active"${selfAttr}>安装重启中…</span>`;
@@ -18622,7 +18623,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             } else if (v.state === 'queued_mailbox' && v.feedbackMsg) {
               subLine = v.feedbackMsg;
             }
-            const progWidth = v.state === 'downloading' ? Math.max(4, Math.min(100, v.progress || 0)) : 100;
+            const isIndet = v.state !== 'downloading' || v.progress <= 0;
+            const progWidth = v.state === 'downloading' ? (v.progress > 0 ? Math.max(4, Math.min(100, v.progress)) : 100) : 100;
             return `
               <div class="about-multi-row${v.isProgressing ? ' has-prog' : ''}">
                 <div class="about-multi-row-l">
@@ -18640,7 +18642,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   ${renderAboutMultiPeerPill(v)}
                   ${showSingleBtn ? `<button type="button" class="btn btn-xs ${singleBtnCls}" data-about-update-host="${esc(v.hostId)}" data-about-update-force="${singleForce ? '1' : '0'}" ${isHostBusy || ui.multiUpdateInstalling || (v.isSelf && ui.updateInstalling) ? 'disabled' : ''}>${esc(singleBtnLbl)}</button>` : ''}
                 </div>
-                ${v.isProgressing ? `<div class="multi-row-prog"><div class="multi-row-prog-fill${v.state !== 'downloading' ? ' is-indeterminate' : ''}"${v.isSelf ? ' data-multi-self-prog-fill="1"' : ''} style="width:${progWidth}%"></div></div>` : ''}
+                ${v.isProgressing ? `<div class="multi-row-prog"><div class="multi-row-prog-fill${isIndet ? ' is-indeterminate' : ''}"${v.isSelf ? ' data-multi-self-prog-fill="1"' : ''} style="width:${progWidth}%"></div></div>` : ''}
               </div>`;
           }).join('')}
         </div>
@@ -18688,10 +18690,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function startAboutMultiUpdatePolling() {
     if (aboutMultiPollTimer) return;
     aboutMultiPollTicks = 0;
-    aboutMultiPollTimer = setInterval(async () => {
+    const pollOnce = async () => {
       aboutMultiPollTicks += 1;
       const isAboutOpen = $('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about';
-      if (!isAboutOpen || aboutMultiPollTicks > 100) {
+      if (!isAboutOpen || aboutMultiPollTicks > 200) {
         stopAboutMultiUpdatePolling();
         return;
       }
@@ -18710,7 +18712,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (!hasActiveAboutMultiUpdate()) {
         stopAboutMultiUpdatePolling();
       }
-    }, 3000);
+    };
+    aboutMultiPollTimer = setInterval(pollOnce, 1500);
+    setTimeout(() => { if (aboutMultiPollTimer) pollOnce(); }, 700);
   }
 
   async function refreshAboutMultiHostUpdates(opts = {}) {

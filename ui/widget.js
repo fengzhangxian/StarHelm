@@ -2064,11 +2064,13 @@
     lbResetView();
     $('#wLightbox').hidden = false;
 
-    // Auto-upgrade to full-resolution image in background if this is a DingTalk/inline/sourceMedia preview
+    // Auto-upgrade to full-resolution image in background for inline, sourceMedia (DingTalk/Yunxiao), or local attachment previews
     const hdBadge = $('#wLbHdLoading');
-    const reqToken = `${safeIdx}:${meta.url || meta.mediaId || meta.src}`;
+    const reqToken = `${safeIdx}:${meta.url || meta.mediaId || meta.localPath || meta.src}`;
     img.dataset.hdToken = reqToken;
-    if (meta.taskId && meta.url) {
+    if (meta.hdLoaded) {
+      if (hdBadge) hdBadge.hidden = true;
+    } else if (meta.taskId && meta.url) {
       if (hdBadge) hdBadge.hidden = false;
       callBackend('previewInlineImage', { taskId: meta.taskId, url: meta.url, thumb: false })
         .then(res => {
@@ -2078,6 +2080,7 @@
             if (safe) {
               img.src = safe;
               meta.src = safe;
+              meta.hdLoaded = true;
             }
             if (res.localPath) {
               meta.localPath = res.localPath;
@@ -2086,7 +2089,7 @@
           }
         })
         .catch(() => { if (hdBadge) hdBadge.hidden = true; });
-    } else if (meta.taskId && meta.mediaId && !meta.localPath) {
+    } else if (meta.taskId && meta.mediaId) {
       if (hdBadge) hdBadge.hidden = false;
       callBackend('previewSourceMedia', { taskId: meta.taskId, mediaId: meta.mediaId, thumb: false })
         .then(res => {
@@ -2096,6 +2099,26 @@
             if (safe) {
               img.src = safe;
               meta.src = safe;
+              meta.hdLoaded = true;
+            }
+            if (res.localPath) {
+              meta.localPath = res.localPath;
+              if (sysBtn) sysBtn.hidden = false;
+            }
+          }
+        })
+        .catch(() => { if (hdBadge) hdBadge.hidden = true; });
+    } else if (meta.localPath) {
+      if (hdBadge) hdBadge.hidden = false;
+      callBackend('previewLocalImage', { path: meta.localPath, taskId: meta.taskId || '', thumb: false })
+        .then(res => {
+          if (hdBadge) hdBadge.hidden = true;
+          if (res?.dataUrl && img.dataset.hdToken === reqToken) {
+            const safe = safeImgSrc(res.dataUrl);
+            if (safe) {
+              img.src = safe;
+              meta.src = safe;
+              meta.hdLoaded = true;
             }
             if (res.localPath) {
               meta.localPath = res.localPath;

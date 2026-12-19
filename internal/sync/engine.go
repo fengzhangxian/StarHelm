@@ -245,11 +245,15 @@ type Engine struct {
 	chunkSeq             int
 	activityMode         string // active | idle | locked
 	hotSyncActive        bool
-	selfUpdateState      string
-	selfUpdateProgress   int
-	selfUpdateTargetVer  string
-	selfUpdateError      string
-	selfUpdateUpdatedAt  time.Time
+	selfUpdateState          string
+	selfUpdateProgress       int
+	selfUpdateTargetVer      string
+	selfUpdateError          string
+	selfUpdateUpdatedAt      time.Time
+	lastSelfUpdPubAt         time.Time
+	lastSelfUpdPubState      string
+	lastSelfUpdPubProg       int
+	lastPeerProfileRefreshAt time.Time
 
 	syncOpMu         sync.Mutex // structural space mutations (Init / Approve / Revoke / Migrate)
 	syncRunMu        sync.Mutex // full SyncOnce cycle
@@ -2862,24 +2866,39 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 }
 
 // SetSelfUpdateProgress updates this host's self-update progress state in memory and
-// asynchronously publishes an updated hosts/<hostId>/profile.enc snapshot.
+// asynchronously publishes an updated hosts/<hostId>/profile.enc snapshot (coalesced during downloads).
 func (e *Engine) SetSelfUpdateProgress(state, targetVersion, errMsg string, progress int) {
 	if progress < 0 {
 		progress = 0
 	} else if progress > 100 {
 		progress = 100
 	}
+	normState := strings.TrimSpace(state)
 	now := e.nowFn().UTC()
 	e.mu.Lock()
-	e.selfUpdateState = strings.TrimSpace(state)
+	e.selfUpdateState = normState
 	e.selfUpdateTargetVer = strings.TrimSpace(targetVersion)
 	e.selfUpdateError = strings.TrimSpace(errMsg)
 	e.selfUpdateProgress = progress
 	e.selfUpdateUpdatedAt = now
 	enabled := e.enabled && e.mb != nil && e.meta != nil && e.subkeys != nil
+	shouldPublish := false
+	if enabled {
+		stateChanged := normState != e.lastSelfUpdPubState
+		progDelta := progress - e.lastSelfUpdPubProg
+		if progDelta < 0 {
+			progDelta = -progDelta
+		}
+		if stateChanged || normState != "downloading" || e.lastSelfUpdPubAt.IsZero() || progDelta >= 10 || now.Sub(e.lastSelfUpdPubAt) >= 1500*time.Millisecond {
+			shouldPublish = true
+			e.lastSelfUpdPubAt = now
+			e.lastSelfUpdPubState = normState
+			e.lastSelfUpdPubProg = progress
+		}
+	}
 	e.mu.Unlock()
 
-	if !enabled || e.closed.Load() {
+	if !shouldPublish || e.closed.Load() {
 		return
 	}
 	go func() {
@@ -2890,6 +2909,70 @@ func (e *Engine) SetSelfUpdateProgress(state, targetVersion, errMsg string, prog
 		defer cancel()
 		_ = e.publishProfileThrottled(pubCtx, true)
 	}()
+}
+
+// RefreshPeerProfiles performs a lightweight, rate-limited fetch of changed hosts/*/profile.enc
+// objects from the mailbox so multi-host update progress and online status update promptly.
+func (e *Engine) RefreshPeerProfiles(ctx context.Context) {
+	if e == nil || e.closed.Load() {
+		return
+	}
+	now := e.nowFn().UTC()
+	e.mu.Lock()
+	if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil {
+		e.mu.Unlock()
+		return
+	}
+	if !e.lastPeerProfileRefreshAt.IsZero() && now.Sub(e.lastPeerProfileRefreshAt) < 1500*time.Millisecond {
+		e.mu.Unlock()
+		return
+	}
+	e.lastPeerProfileRefreshAt = now
+	mb := e.mb
+	meta := *e.meta
+	sub := e.subkeys
+	selfHostID := e.hostID
+	e.mu.Unlock()
+
+	objs, err := mb.List(ctx, "hosts/")
+	if err != nil {
+		return
+	}
+	for _, o := range objs {
+		parts := strings.Split(o.Key, "/")
+		if len(parts) != 3 || parts[0] != "hosts" || parts[2] != "profile.enc" {
+			continue
+		}
+		hid := parts[1]
+		if hid == "" || hid == selfHostID {
+			continue
+		}
+		stamp := o.ETag + "|" + strconv.FormatInt(o.ModTime.UnixNano(), 10) + "|" + strconv.FormatInt(o.Size, 10)
+		e.mu.RLock()
+		prevStamp := e.peerProfileETags[hid]
+		_, hasPeer := e.peers[hid]
+		e.mu.RUnlock()
+		if prevStamp == stamp && hasPeer {
+			continue
+		}
+		raw, _, gErr := mb.Get(ctx, o.Key)
+		if gErr != nil {
+			continue
+		}
+		pt, dErr := e.decryptObjectAnySameKeyEpoch("ops", sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hid, o.Key, raw)
+		if dErr != nil {
+			continue
+		}
+		var prof domain.SyncPeerProfile
+		if json.Unmarshal(pt, &prof) != nil {
+			continue
+		}
+		prof.Online = e.nowFn().Sub(prof.LastHeartbeat) <= peerOnlineWindow
+		e.mu.Lock()
+		e.peers[hid] = prof
+		e.peerProfileETags[hid] = stamp
+		e.mu.Unlock()
+	}
 }
 
 // SendRemoteUpdateCommand enqueues an encrypted remote update command for targetHostID via sync_ops

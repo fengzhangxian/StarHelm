@@ -1475,6 +1475,11 @@ func (s *Service) HandleRemoteUpdateCommand(ctx context.Context, cmd domain.Remo
 func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefresh bool) (MultiHostUpdateCheckResult, error) {
 	syncEng := s.currentSyncEngine()
 	connMgr := s.currentConnectManager()
+	if syncEng != nil && (pollOnly || forceRefresh) {
+		pCtx, pCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		syncEng.RefreshPeerProfiles(pCtx)
+		pCancel()
+	}
 	st := s.currentSyncStatus(ctx)
 
 	var (
@@ -1645,6 +1650,71 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 	// Always ensure self is included in the result list.
 	if selfHostID == "" || !seen[strings.ToLower(selfHostID)] {
 		addDesktopEntry(selfHostID, selfHostName, true, nil)
+	}
+
+	// Probe live download/install progress directly from online Connect peers via peer.getSelfUpdateStatus
+	// so the progress bar tracks real-time download % (instead of waiting on periodic mailbox profile sync).
+	if connMgr != nil && len(peers) > 1 {
+		var wg sync.WaitGroup
+		for i := range peers {
+			p := &peers[i]
+			if p.IsSelf || !p.Online || !p.ConnectEnabled || !p.SupportsRemoteUpdate || p.HostID == "" {
+				continue
+			}
+			activeSt := strings.ToLower(strings.TrimSpace(p.UpdateState))
+			shouldProbe := pollOnly || forceRefresh || p.NeedsUpdate ||
+				activeSt == "downloading" || activeSt == "installing" || activeSt == "restarting"
+			if !shouldProbe {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, hostID string) {
+				defer wg.Done()
+				qCtx, qCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				defer qCancel()
+				resp, callErr := connMgr.CallPeerAction(qCtx, hostID, "peer.getSelfUpdateStatus", nil, "")
+				if callErr != nil || !resp.OK {
+					return
+				}
+				mp, ok := resp.Data.(map[string]any)
+				if !ok || mp == nil {
+					return
+				}
+				target := &peers[idx]
+				if av, ok := mp["appVersion"].(string); ok && strings.TrimSpace(av) != "" {
+					target.AppVersion = strings.TrimSpace(av)
+					target.SupportsRemoteUpdate, target.RemoteUpdateHint = peerSupportsRemoteAutoUpdate(target.AppVersion)
+					if latestVer != "" {
+						target.NeedsUpdate = updater.CompareVersions(target.AppVersion, latestVer) < 0
+					}
+				}
+				if fv, ok := mp["activeRuns"].(float64); ok {
+					target.ActiveRuns = int(fv)
+				} else if iv, ok := mp["activeRuns"].(int); ok {
+					target.ActiveRuns = iv
+				}
+				if us, ok := mp["updateState"].(string); ok && strings.TrimSpace(us) != "" {
+					target.UpdateState = strings.TrimSpace(us)
+				}
+				if fv, ok := mp["updateProgress"].(float64); ok {
+					target.UpdateProgress = int(fv)
+				} else if iv, ok := mp["updateProgress"].(int); ok {
+					target.UpdateProgress = iv
+				}
+				if tv, ok := mp["updateTargetVersion"].(string); ok && strings.TrimSpace(tv) != "" {
+					target.UpdateTargetVersion = strings.TrimSpace(tv)
+				}
+				if ue, ok := mp["updateError"].(string); ok {
+					target.UpdateError = strings.TrimSpace(ue)
+				}
+				if tsStr, ok := mp["updateUpdatedAt"].(string); ok && strings.TrimSpace(tsStr) != "" {
+					if parsed, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(tsStr)); pErr == nil {
+						target.UpdateUpdatedAt = &parsed
+					}
+				}
+			}(i, p.HostID)
+		}
+		wg.Wait()
 	}
 
 	updatableCount := 0

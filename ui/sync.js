@@ -386,12 +386,11 @@
     S.multiUpdatePollTicks = 0;
     S.multiUpdatePollTimer = setInterval(async () => {
       S.multiUpdatePollTicks += 1;
-      if (S.multiUpdatePollTicks > 100 || !isSettingsModalOpen()) {
+      if (S.multiUpdatePollTicks > 200 || !isSettingsModalOpen()) {
         stopMultiUpdatePolling();
         return;
       }
       try {
-        await refreshStatus();
         const res = await C()?.callBackend?.('checkMultiHostUpdates', { pollOnly: true });
         if (res && typeof res === 'object') {
           S.multiUpdate = res;
@@ -413,7 +412,7 @@
       if (!hasActiveMultiUpdateProgress()) {
         stopMultiUpdatePolling();
       }
-    }, 3000);
+    }, 1500);
   }
 
   function syncMultiUpdateToApp(res) {
@@ -529,7 +528,7 @@
     if (!u.isDesktop) return '';
     switch (u.state) {
       case 'downloading':
-        return `<span class="sync-upd-pill is-active">下载中 ${u.progress}%</span>`;
+        return `<span class="sync-upd-pill is-active">${u.progress > 0 ? `下载中 ${u.progress}%` : '准备下载…'}</span>`;
       case 'installing':
       case 'restarting':
         return `<span class="sync-upd-pill is-active">安装重启中…</span>`;

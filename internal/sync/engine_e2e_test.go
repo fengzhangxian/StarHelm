@@ -808,7 +808,7 @@ func TestCommercial1000TasksBenchmarkAndMultiPartGCCompactRevoke(t *testing.T) {
 	factory := func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error) {
 		return memMB, nil
 	}
-	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 
 	stA, err := store.Open(filepath.Join(tmp, "bench-a"))
 	if err != nil {
