@@ -198,6 +198,7 @@ func codeReviewSemanticallyEqual(prevRaw string, next domain.CodeReviewItem) boo
 	normalize := func(x domain.CodeReviewItem) string {
 		x.CreatedAt = time.Time{}
 		x.UpdatedAt = time.Time{}
+		x.LastSyncedAt = nil
 		x.RepoPath = ""
 		x.InspectedLocalRepo = ""
 		x.SyncKey = ""

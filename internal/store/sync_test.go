@@ -1823,11 +1823,18 @@ func TestUpsertCodeReviewSkipsNoOpSyncOp(t *testing.T) {
 	if len(ops1) != 1 {
 		t.Fatalf("expected 1 op after initial insert, got %d", len(ops1))
 	}
-	// Repeat upsert with only volatile UpdatedAt / local RepoPath changed -> must NOT emit another sync_op!
-	item.UpdatedAt = time.Now().UTC().Add(time.Minute)
+	// Repeat upsert with only volatile UpdatedAt / LastSyncedAt / local RepoPath changed -> must NOT emit another sync_op!
+	syncedAt1 := time.Now().UTC()
+	item.LastSyncedAt = &syncedAt1
+	item.UpdatedAt = syncedAt1.Add(time.Minute)
 	item.RepoPath = `D:\local\path-b`
 	if err := st.UpsertCodeReview(ctx, item); err != nil {
 		t.Fatalf("second UpsertCodeReview: %v", err)
+	}
+	syncedAt2 := syncedAt1.Add(2 * time.Minute)
+	item.LastSyncedAt = &syncedAt2
+	if err := st.UpsertCodeReview(ctx, item); err != nil {
+		t.Fatalf("third UpsertCodeReview (LastSyncedAt bump): %v", err)
 	}
 	ops2, err := st.ListPendingSyncOps(ctx, 100)
 	if err != nil {
@@ -1839,7 +1846,7 @@ func TestUpsertCodeReviewSkipsNoOpSyncOp(t *testing.T) {
 	// Real semantic status change -> MUST emit second sync_op!
 	item.Status = domain.CRStatusPassed
 	if err := st.UpsertCodeReview(ctx, item); err != nil {
-		t.Fatalf("third UpsertCodeReview: %v", err)
+		t.Fatalf("fourth UpsertCodeReview: %v", err)
 	}
 	ops3, err := st.ListPendingSyncOps(ctx, 100)
 	if err != nil {
@@ -1847,5 +1854,152 @@ func TestUpsertCodeReviewSkipsNoOpSyncOp(t *testing.T) {
 	}
 	if len(ops3) != 2 {
 		t.Fatalf("expected 2 ops after real status change, got %d", len(ops3))
+	}
+}
+
+func TestSourceMediaSignedURLRotationSkipsSyncOp(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	seq := 0
+	st.SetSyncRecorder("host-media", func() string {
+		seq++
+		return fmt.Sprintf("0000000000000200-%04d-host-media", seq)
+	})
+	task := domain.Task{
+		ID:         "tsk-media-1",
+		Source:     "yunxiao",
+		ExternalID: "ext-media-1",
+		Title:      "OSS signed media test",
+		Status:     domain.StatusInbox,
+		SourceMedia: []domain.SourceMedia{
+			{
+				ID:        "att-1",
+				Name:      "spec.md",
+				Kind:      "file",
+				RemoteURL: "https://aone.oss-cn-hangzhou.aliyuncs.com/org/spec.md?Expires=1700000100&OSSAccessKeyId=LTAI5t&Signature=aaa111",
+			},
+		},
+	}
+	if err := st.SaveTask(ctx, task); err != nil {
+		t.Fatalf("initial SaveTask: %v", err)
+	}
+	ops1, _ := st.ListPendingSyncOps(ctx, 200)
+	countMediaOps := func(ops []domain.SyncOp) int {
+		n := 0
+		for _, op := range ops {
+			if op.Field == "source_media" {
+				n++
+			}
+		}
+		return n
+	}
+	if got := countMediaOps(ops1); got != 1 {
+		t.Fatalf("expected 1 initial source_media op, got %d", got)
+	}
+	// Rotating only OSS Expires/Signature query params must NOT emit a phantom source_media op.
+	task.SourceMedia[0].RemoteURL = "https://aone.oss-cn-hangzhou.aliyuncs.com/org/spec.md?Expires=1700000900&OSSAccessKeyId=LTAI5t&Signature=bbb222"
+	if err := st.SaveTask(ctx, task); err != nil {
+		t.Fatalf("second SaveTask: %v", err)
+	}
+	ops2, _ := st.ListPendingSyncOps(ctx, 200)
+	if got := countMediaOps(ops2); got != 1 {
+		t.Fatalf("expected still 1 source_media op after OSS signature rotation, got %d", got)
+	}
+	// Adding a real second attachment MUST emit a new source_media op.
+	task.SourceMedia = append(task.SourceMedia, domain.SourceMedia{
+		ID:        "att-2",
+		Name:      "diagram.png",
+		Kind:      "image",
+		RemoteURL: "https://aone.oss-cn-hangzhou.aliyuncs.com/org/diagram.png?Expires=1700000900&Signature=ccc333",
+	})
+	if err := st.SaveTask(ctx, task); err != nil {
+		t.Fatalf("third SaveTask: %v", err)
+	}
+	ops3, _ := st.ListPendingSyncOps(ctx, 200)
+	if got := countMediaOps(ops3); got != 2 {
+		t.Fatalf("expected 2 source_media ops after adding attachment, got %d", got)
+	}
+}
+
+func TestSharedAppSettingsClearAndRemotePeerFilterOwnership(t *testing.T) {
+	stA, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open A: %v", err)
+	}
+	defer stA.Close()
+	stB, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open B: %v", err)
+	}
+	defer stB.Close()
+	ctx := context.Background()
+	seqA := 0
+	stA.SetSyncRecorder("host-a", func() string {
+		seqA++
+		return fmt.Sprintf("0000000000000300-%04d-host-a", seqA)
+	})
+	stB.SetSyncRecorder("host-b", func() string {
+		return "0000000000000300-0001-host-b"
+	})
+
+	cfgA, _ := stA.LoadSettings(ctx)
+	cfgA.YunxiaoStatusScope = "custom"
+	cfgA.YunxiaoSelectedStatuses = []string{"待处理", "处理中"}
+	if err := stA.SaveSettings(ctx, cfgA); err != nil {
+		t.Fatalf("SaveSettings set custom: %v", err)
+	}
+	ops1, _ := stA.ListPendingSyncOps(ctx, 200)
+	if _, err := stB.ApplyRemoteSyncOpsBatch(ctx, ops1); err != nil {
+		t.Fatalf("ApplyRemoteSyncOpsBatch 1: %v", err)
+	}
+	gotB1, _ := stB.LoadSettings(ctx)
+	if gotB1.YunxiaoStatusScope != "custom" || len(gotB1.YunxiaoSelectedStatuses) != 2 {
+		t.Fatalf("expected B to receive custom statuses, got scope=%q sel=%v", gotB1.YunxiaoStatusScope, gotB1.YunxiaoSelectedStatuses)
+	}
+	var uploadedIDs []string
+	for _, op := range ops1 {
+		uploadedIDs = append(uploadedIDs, op.OpID)
+	}
+	_ = stA.MarkSyncOpsUploaded(ctx, uploadedIDs)
+
+	// Clearing omitempty slice YunxiaoSelectedStatuses must emit a null clear op and clear B cleanly.
+	cfgA.YunxiaoSelectedStatuses = nil
+	cfgA.YunxiaoStatusScope = "open"
+	if err := stA.SaveSettings(ctx, cfgA); err != nil {
+		t.Fatalf("SaveSettings clear custom: %v", err)
+	}
+	ops2, _ := stA.ListPendingSyncOps(ctx, 200)
+	if _, err := stB.ApplyRemoteSyncOpsBatch(ctx, ops2); err != nil {
+		t.Fatalf("ApplyRemoteSyncOpsBatch 2: %v", err)
+	}
+	gotB2, _ := stB.LoadSettings(ctx)
+	if gotB2.YunxiaoStatusScope != "open" || len(gotB2.YunxiaoSelectedStatuses) != 0 {
+		t.Fatalf("expected B to clear YunxiaoSelectedStatuses, got scope=%q sel=%v", gotB2.YunxiaoStatusScope, gotB2.YunxiaoSelectedStatuses)
+	}
+
+	// Verify IsFieldOwnedByRemotePeer accurately detects remote vs local HLC host ownership.
+	remoteOp := domain.SyncOp{
+		OpID:       "0000000000000400-0001-host-b_host-b_1",
+		HLC:        "0000000000000400-0001-host-b",
+		HostID:     "host-b",
+		EntityType: "task",
+		EntityKey:  "yunxiao:org1:wi1",
+		Field:      "lifecycle_bundle",
+		OpKind:     "set",
+		ValueJSON:  `{"st":"archived"}`,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if _, err := stA.ApplyRemoteSyncOp(ctx, remoteOp); err != nil {
+		t.Fatalf("ApplyRemoteSyncOp lifecycle_bundle: %v", err)
+	}
+	if !stA.IsFieldOwnedByRemotePeer(ctx, "task", "yunxiao:org1:wi1", "lifecycle_bundle") {
+		t.Fatalf("expected IsFieldOwnedByRemotePeer=true for host-b op on host-a")
+	}
+	if stB.IsFieldOwnedByRemotePeer(ctx, "task", "yunxiao:org1:wi1", "lifecycle_bundle") {
+		t.Fatalf("expected IsFieldOwnedByRemotePeer=false when no clock exists on B")
 	}
 }

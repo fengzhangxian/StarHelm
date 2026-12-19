@@ -75,11 +75,22 @@ async function fetchWithTimeout(
   timeoutMs: number,
 ): Promise<Response> {
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  let t: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    t = setTimeout(() => {
+      try {
+        ctrl.abort();
+      } catch {}
+      reject(new Error('请求超时'));
+    }, timeoutMs);
+  });
   try {
-    return await fetchFn(url, { ...init, signal: ctrl.signal });
+    return await Promise.race([
+      fetchFn(url, { ...init, signal: ctrl.signal }),
+      timeoutPromise,
+    ]);
   } finally {
-    clearTimeout(t);
+    if (t) clearTimeout(t);
   }
 }
 
@@ -291,6 +302,8 @@ export class ConnectClient {
   private reconnectAttempts = 0;
   private stopped = false;
   private connectingPromise: Promise<ActiveSession> | null = null;
+  private connectingStartedAtMs = 0;
+  private connectAttemptGen = 0;
   private status: ConnectionSnapshot = { state: 'disconnected' };
 
   constructor(opts: ConnectClientOptions) {
@@ -478,18 +491,42 @@ export class ConnectClient {
     return await raceList(merged);
   }
 
-  public async connect(opts?: { silent?: boolean }): Promise<ActiveSession> {
+  public async connect(opts?: { silent?: boolean; force?: boolean }): Promise<ActiveSession> {
     this.stopped = false;
-    if (this.connectingPromise) return this.connectingPromise;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const staleInFlight =
+      this.connectingPromise !== null &&
+      Date.now() - this.connectingStartedAtMs > 15_000;
+    if (this.connectingPromise && !opts?.force && !staleInFlight) {
+      return this.connectingPromise;
+    }
 
-    this.connectingPromise = (async () => {
+    const gen = ++this.connectAttemptGen;
+    if (opts?.force || staleInFlight) {
+      this.reconnectAttempts = 0;
+      this.session = null;
+      this.closeWebSocketOnly();
+    }
+    this.connectingStartedAtMs = Date.now();
+
+    const attemptPromise = (async () => {
       if (!(opts?.silent && this.status.state === 'offline')) {
         this.setStatus({ ...this.status, state: 'connecting', error: undefined });
       }
       try {
         const { route, latencyMs } = await this.selectBestRoute();
+        if (this.stopped || gen !== this.connectAttemptGen) {
+          throw new Error('连接尝试已被取消');
+        }
         const sess = await this.performHandshake(route);
+        if (this.stopped || gen !== this.connectAttemptGen) {
+          throw new Error('连接尝试已被取消');
+        }
         this.session = sess;
+        this.reconnectAttempts = 0;
         this.setStatus({
           state: 'connected',
           routeKind: route.kind,
@@ -500,20 +537,26 @@ export class ConnectClient {
         this.openWebSocket(sess);
         return sess;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.setStatus({
-          ...this.status,
-          state: 'offline',
-          error: msg,
-        });
-        this.scheduleReconnect();
+        if (!this.stopped && gen === this.connectAttemptGen) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.setStatus({
+            ...this.status,
+            state: 'offline',
+            error: msg,
+          });
+          this.scheduleReconnect();
+        }
         throw err;
       } finally {
-        this.connectingPromise = null;
+        if (gen === this.connectAttemptGen) {
+          this.connectingPromise = null;
+          this.connectingStartedAtMs = 0;
+        }
       }
     })();
 
-    return this.connectingPromise;
+    this.connectingPromise = attemptPromise;
+    return attemptPromise;
   }
 
   private async performHandshake(route: RouteCandidate): Promise<ActiveSession> {
@@ -755,6 +798,9 @@ export class ConnectClient {
       } catch {}
     };
     ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.session = null;
       this.clearHeartbeat();
       if (!this.stopped) {
         this.setStatus({ ...this.status, state: 'offline' });
@@ -810,7 +856,7 @@ export class ConnectClient {
   public onForegroundResume(): void {
     if (this.stopped) return;
     if (!this.ws || this.ws.readyState !== 1) {
-      this.connect({ silent: true }).catch(() => {});
+      this.connect({ silent: true, force: true }).catch(() => {});
       return;
     }
     const timeoutMs = this.status.routeKind === 'lan' ? 2500 : 4500;
@@ -853,6 +899,9 @@ export class ConnectClient {
 
   public stop(): void {
     this.stopped = true;
+    this.connectAttemptGen++;
+    this.connectingPromise = null;
+    this.connectingStartedAtMs = 0;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

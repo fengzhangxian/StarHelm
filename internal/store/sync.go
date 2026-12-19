@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1415,6 +1416,27 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 	return hlc, err
 }
 
+// IsFieldOwnedByRemotePeer returns true when distributed sync is active on this store and the
+// latest recorded HLC for (entityType, entityKey, field) originated from a different host.
+func (s *Store) IsFieldOwnedByRemotePeer(ctx context.Context, entityType, entityKey, field string) bool {
+	s.syncMu.RLock()
+	localHost := s.syncHostID
+	s.syncMu.RUnlock()
+	if localHost == "" || strings.TrimSpace(entityKey) == "" {
+		return false
+	}
+	hlc, err := s.GetFieldClock(ctx, entityType, entityKey, field)
+	if err != nil || strings.TrimSpace(hlc) == "" {
+		return false
+	}
+	parts := strings.SplitN(strings.TrimSpace(hlc), "-", 3)
+	if len(parts) < 3 {
+		return false
+	}
+	ownerHost := strings.TrimSpace(parts[2])
+	return ownerHost != "" && ownerHost != "local" && ownerHost != localHost
+}
+
 // UpsertSyncTombstone persists a cross-entity deletion tombstone, keeping the highest deleted_hlc.
 func (s *Store) UpsertSyncTombstone(ctx context.Context, tb domain.SyncTombstone) error {
 	if tb.DeletedAt.IsZero() {
@@ -1925,6 +1947,42 @@ func sanitizeSourceMediaForSync(in []domain.SourceMedia) []domain.SourceMedia {
 	return out
 }
 
+func normalizeSignedMediaURLForDiff(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.Contains(raw, "?") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.RawQuery == "" {
+		return raw
+	}
+	q := u.Query()
+	volatile := false
+	for key := range q {
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if lk == "expires" || lk == "ossaccesskeyid" || lk == "signature" ||
+			lk == "token" || lk == "sig" || lk == "auth_key" ||
+			lk == "security-token" || strings.HasPrefix(lk, "x-oss-") ||
+			strings.HasPrefix(lk, "x-amz-") {
+			q.Del(key)
+			volatile = true
+		}
+	}
+	if !volatile {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func normalizeSourceMediaForDiff(in []domain.SourceMedia) []domain.SourceMedia {
+	sanitized := sanitizeSourceMediaForSync(in)
+	for i := range sanitized {
+		sanitized[i].RemoteURL = normalizeSignedMediaURLForDiff(sanitized[i].RemoteURL)
+	}
+	return sanitized
+}
+
 func translateSubtasksToSyncKeysTx(ctx context.Context, tx *sql.Tx, in []domain.BatchSubtask, taskSyncByID map[string]string) []domain.BatchSubtask {
 	if len(in) == 0 {
 		return nil
@@ -2095,7 +2153,13 @@ func (s *Store) buildTaskFieldOps(
 	emitIfChanged("due_at", ot.DueAt, newTask.DueAt, true)
 	emitIfChanged("progress", ot.Progress, newTask.Progress, true)
 	emitIfChanged("fields", ot.Fields, newTask.Fields, true)
-	emitIfChanged("source_media", sanitizeSourceMediaForSync(ot.SourceMedia), sanitizeSourceMediaForSync(newTask.SourceMedia), true)
+	if oldTask == nil {
+		if len(newTask.SourceMedia) > 0 {
+			emit("source_media", "set", sanitizeSourceMediaForSync(newTask.SourceMedia))
+		}
+	} else if !jsonEqual(normalizeSourceMediaForDiff(ot.SourceMedia), normalizeSourceMediaForDiff(newTask.SourceMedia)) {
+		emit("source_media", "set", sanitizeSourceMediaForSync(newTask.SourceMedia))
+	}
 	emitIfChanged("latest_progress", ot.LatestProgress, newTask.LatestProgress, true)
 
 	// 4. Scheduling, ownership & non-local execution parameters
@@ -2625,14 +2689,20 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 	curShared := extractSharedSettingsMap(cfg)
 	now := time.Now().UTC()
 	var ops []domain.SyncOp
+	emittedKeys := make(map[string]bool, len(sharedAppSettingsKeys))
 	for _, k := range sharedAppSettingsKeys {
 		newVal, exists := curShared[k]
+		prevVal, hadPrev := prevShared[k]
 		if !exists {
+			if !hasPrev || !hadPrev || prevVal == "" || prevVal == "null" {
+				continue
+			}
+			// An omitempty field was explicitly cleared back to its zero value: emit a null clear op.
+			newVal = "null"
+		} else if hasPrev && prevVal == newVal {
 			continue
 		}
-		if hasPrev && prevShared[k] == newVal {
-			continue
-		}
+		emittedKeys[k] = true
 		hlc := nextHLC()
 		ops = append(ops, domain.SyncOp{
 			OpID:       s.nextOpID(hlc, hostID),
@@ -2645,6 +2715,30 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 			ValueJSON:  newVal,
 			CreatedAt:  now,
 		})
+	}
+	// Keep Yunxiao status scope coherent with its companion filter fields when scope changes.
+	if emittedKeys["yunxiaoStatusScope"] {
+		for _, depKey := range []string{"yunxiaoSelectedStatuses", "yunxiaoCustomStatus"} {
+			if emittedKeys[depKey] {
+				continue
+			}
+			val := curShared[depKey]
+			if val == "" {
+				val = "null"
+			}
+			hlc := nextHLC()
+			ops = append(ops, domain.SyncOp{
+				OpID:       s.nextOpID(hlc, hostID),
+				HLC:        hlc,
+				HostID:     hostID,
+				EntityType: "setting",
+				EntityKey:  "app_settings",
+				Field:      depKey,
+				OpKind:     "set",
+				ValueJSON:  val,
+				CreatedAt:  now,
+			})
+		}
 	}
 	// Credentials are NEVER synced unless syncCredentials is explicitly enabled.
 	if s.isSyncCredentialsEnabledTx(ctx, tx, &cfg) {
@@ -4361,6 +4455,8 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 					m["customAgents"] = b
 				}
 			}
+		} else if strings.TrimSpace(op.ValueJSON) == "null" {
+			delete(m, op.Field)
 		} else {
 			m[op.Field] = json.RawMessage(op.ValueJSON)
 		}

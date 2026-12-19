@@ -1429,6 +1429,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 			incStatus = domain.StatusInbox
 		}
 		lastEvtWasReassigned := len(cur.SourceEvents) > 0 && cur.SourceEvents[len(cur.SourceEvents)-1].Kind == string(RemoteStateReassigned)
+		lastEvtWasFiltered := len(cur.SourceEvents) > 0 && cur.SourceEvents[len(cur.SourceEvents)-1].Kind == string(RemoteStateFiltered)
 		incAssignee := strings.TrimSpace(inc.SourceAssignee)
 		incAssigneeID := strings.TrimSpace(inc.SourceAssigneeID)
 		assigneeSwitchedBack := (prevAssignee != "" && incAssignee != "" && !strings.EqualFold(prevAssignee, incAssignee)) ||
@@ -1438,7 +1439,18 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 			lastEvtWasReassigned ||
 			(cur.Status == domain.StatusArchived && assigneeSwitchedBack)
 
-		if !justHandedOffGrace && cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && (!cur.ManuallyArchived || wasHandedOff) && incStatus == domain.StatusInbox {
+		// Prevent cross-PC ping-pong when another peer archived this task via RemoteStateFiltered
+		// (different local filter snapshot) and its remote status has not actually changed.
+		remoteFilteredKeepArchived := false
+		if cur.Status == domain.StatusArchived && lastEvtWasFiltered && !wasHandedOff &&
+			strings.EqualFold(strings.TrimSpace(prevSrcStatus), strings.TrimSpace(inc.SourceStatus)) {
+			taskSyncKey := fallbackStr(strings.TrimSpace(cur.SyncKey), store.ComputeTaskSyncKey(*cur))
+			if s.store.IsFieldOwnedByRemotePeer(ctx, "task", taskSyncKey, "lifecycle_bundle") {
+				remoteFilteredKeepArchived = true
+			}
+		}
+
+		if !justHandedOffGrace && !remoteFilteredKeepArchived && cur.Status == domain.StatusArchived && cur.ParentBatchID == "" && (!cur.ManuallyArchived || wasHandedOff) && incStatus == domain.StatusInbox {
 			fromColleague := fallbackStr(strings.TrimSpace(cur.HandedOffTo), ExtractHandedOffName(cur.SourceUpdateMsg))
 			if fromColleague == "" && prevAssignee != "" && !strings.EqualFold(prevAssignee, incAssignee) {
 				fromColleague = prevAssignee

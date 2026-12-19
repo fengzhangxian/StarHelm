@@ -1341,11 +1341,26 @@ export default function App() {
   const tasksRef = useRef<MobileTaskSummary[]>([]);
   tasksRef.current = tasks;
   const connStateRef = useRef(conn.state);
+  const prevConnStateForSyncRef = useRef<ConnectionSnapshot['state']>(conn.state);
   connStateRef.current = conn.state;
   const openTaskDetailRef = useRef<(task: MobileTaskSummary) => Promise<void>>(async () => {});
   const initialUrlHandledRef = useRef(false);
   const pendingDeepLinkTaskIdRef = useRef<string>('');
   const tasksHydratedRef = useRef(false);
+
+  const handleManualReconnect = useCallback(() => {
+    const cli = clientRef.current;
+    const hostId = activeHost?.hostId;
+    if (!cli) return;
+    void cli
+      .connect({ force: true })
+      .then(() => {
+        if (hostId && clientRef.current === cli) {
+          scheduleRefreshAllFromHost(cli, hostId, 120);
+        }
+      })
+      .catch(() => {});
+  }, [activeHost?.hostId, scheduleRefreshAllFromHost]);
 
   // Keep Android home screen widget and local due-date reminders continuously synchronized
   useEffect(() => {
@@ -1365,6 +1380,8 @@ export default function App() {
 
   // Drain offline widget completions & offline quick-adds whenever desktop host connects
   useEffect(() => {
+    const prevState = prevConnStateForSyncRef.current;
+    prevConnStateForSyncRef.current = conn.state;
     if (conn.state !== 'connected' || !clientRef.current || !activeHost) return;
     setOfflineMailboxMode(false);
     const client = clientRef.current;
@@ -1382,7 +1399,12 @@ export default function App() {
     ]).then(([res, outboxRes]) => {
       if (cancelled) return;
       setPendingOutboxCount(outboxRes.remaining);
-      if (res.syncedCompletions > 0 || res.syncedCreates > 0 || outboxRes.drained > 0) {
+      if (
+        res.syncedCompletions > 0 ||
+        res.syncedCreates > 0 ||
+        outboxRes.drained > 0 ||
+        prevState !== 'connected'
+      ) {
         scheduleRefreshAllFromHost(client, hostId, 150);
       }
     });
@@ -2967,7 +2989,7 @@ export default function App() {
                       Alert.alert('重新打开失败', e instanceof Error ? e.message : String(e));
                     }
                   }}
-                  onReconnect={() => void clientRef.current?.connect().catch(() => {})}
+                  onReconnect={handleManualReconnect}
                 />
               )}
 
@@ -3352,7 +3374,7 @@ export default function App() {
                     setActiveHostId(nextId);
                     await saveActiveHostId(nextId);
                   }}
-                  onReconnect={() => void clientRef.current?.connect().catch(() => {})}
+                  onReconnect={handleManualReconnect}
                   onSubpageChange={setSettingsInSubpage}
                 />
               )}
@@ -3418,7 +3440,7 @@ export default function App() {
             setPairMode('scan');
             setPairOpen(true);
           }}
-          onReconnect={() => void clientRef.current?.connect().catch(() => {})}
+          onReconnect={handleManualReconnect}
         />
 
         <DispatchSheet
