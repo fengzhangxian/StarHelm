@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Animated,
   AppState,
@@ -1970,11 +1971,15 @@ export const TasksScreen = React.memo(function TasksScreen({
               }
             >
               <View style={styles.iconPillInner}>
-                <Ionicons
-                  name="sync-outline"
-                  size={15}
-                  color={syncingSources ? theme.accent : theme.text2}
-                />
+                {syncingSources ? (
+                  <ActivityIndicator size={14} color={theme.accent} />
+                ) : (
+                  <Ionicons
+                    name="sync-outline"
+                    size={15}
+                    color={theme.text2}
+                  />
+                )}
               </View>
             </GlassSurface>
           </Pressable>

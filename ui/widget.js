@@ -4557,6 +4557,35 @@
     }
   });
 
+  function hasDragFiles(e) {
+    const types = e?.dataTransfer?.types;
+    if (!types) return false;
+    for (let i = 0; i < types.length; i++) {
+      if (types[i] === 'Files') return true;
+    }
+    return false;
+  }
+
+  function isEditablePasteEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.id === 'wDetailDescInput' || el.isContentEditable) return true;
+    if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
+    if (el.tagName === 'INPUT') {
+      const tp = String(el.type || 'text').toLowerCase();
+      return !el.readOnly && !el.disabled && !['file', 'checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'hidden', 'image'].includes(tp);
+    }
+    return false;
+  }
+
+  function shouldPreferTextPaste(e, cd, files) {
+    const pastePlain = String(cd?.getData?.('text/plain') || '');
+    return Boolean(
+      pastePlain.trim()
+      && (isEditablePasteEl(e.target) || isEditablePasteEl(document.activeElement))
+      && files.every(f => !f?.type || String(f.type).startsWith('image/'))
+    );
+  }
+
   function wireCreateModalEvents() {
     $('#wCreateBackdrop').addEventListener('pointerdown', e => {
       if (!IS_CREATE_WINDOW && e.target === $('#wCreateBackdrop')) closeCreateModal(false);
@@ -4605,15 +4634,20 @@
           if (item.kind === 'file') { const f = item.getAsFile(); if (f) files.push(f); }
         }
       }
-      if (files.length > 0) {
-        e.preventDefault();
-        addFilesToCreateModal(files);
-      }
+      if (!files.length) return;
+      if (shouldPreferTextPaste(e, cd, files)) return;
+      e.preventDefault();
+      addFilesToCreateModal(files);
     });
 
-    $('#wCreateModal').addEventListener('dragover', e => { e.preventDefault(); $('#wCreateModal').classList.add('is-dragover'); });
+    $('#wCreateModal').addEventListener('dragover', e => {
+      if (!hasDragFiles(e)) return;
+      e.preventDefault();
+      $('#wCreateModal').classList.add('is-dragover');
+    });
     $('#wCreateModal').addEventListener('dragleave', e => { if (!e.currentTarget.contains(e.relatedTarget)) $('#wCreateModal').classList.remove('is-dragover'); });
     $('#wCreateModal').addEventListener('drop', e => {
+      if (!hasDragFiles(e)) return;
       e.preventDefault();
       $('#wCreateModal').classList.remove('is-dragover');
       if (e.dataTransfer?.files?.length) addFilesToCreateModal(e.dataTransfer.files);
@@ -6112,28 +6146,30 @@
     $('#wPfNote')?.addEventListener('paste', async e => {
       const pf = state.preflightState;
       if (!pf) return;
-      let files = Array.from(e.clipboardData?.files || []);
-      if (!files.length && e.clipboardData?.items) {
-        files = Array.from(e.clipboardData.items)
+      const cd = e.clipboardData;
+      if (!cd) return;
+      let files = Array.from(cd.files || []);
+      if (!files.length && cd.items) {
+        files = Array.from(cd.items)
           .filter(it => it.kind === 'file')
           .map(it => it.getAsFile())
           .filter(Boolean);
       }
-      if (files.length > 0) {
-        e.preventDefault();
-        const existingBytes = (pf.stagedAttachments || []).reduce((sum, a) => sum + (Number(a.size) || 0), 0);
-        const items = await readFilesToStagedAttachments(files, 15 * 1024 * 1024, 25 * 1024 * 1024, {
-          existingCount: pf.stagedAttachments.length,
-          existingBytes,
-          maxCount: 20,
-          includePreview: true,
-          useObjectUrl: true,
-        });
-        if (state.preflightState !== pf) { revokeStagedPreviews(items); return; }
-        if (items.length) {
-          pf.stagedAttachments.push(...items);
-          renderPfAttachments(pf);
-        }
+      if (!files.length) return;
+      if (shouldPreferTextPaste(e, cd, files)) return;
+      e.preventDefault();
+      const existingBytes = (pf.stagedAttachments || []).reduce((sum, a) => sum + (Number(a.size) || 0), 0);
+      const items = await readFilesToStagedAttachments(files, 15 * 1024 * 1024, 25 * 1024 * 1024, {
+        existingCount: pf.stagedAttachments.length,
+        existingBytes,
+        maxCount: 20,
+        includePreview: true,
+        useObjectUrl: true,
+      });
+      if (state.preflightState !== pf) { revokeStagedPreviews(items); return; }
+      if (items.length) {
+        pf.stagedAttachments.push(...items);
+        renderPfAttachments(pf);
       }
     });
     $('#wPfRepo')?.addEventListener('change', e => {
@@ -6260,20 +6296,7 @@
         }
       }
       if (!files.length) return;
-      const pastePlain = String(cd.getData('text/plain') || '');
-      const isEditablePasteEl = el => {
-        if (!el || el.nodeType !== 1) return false;
-        if (el.id === 'wDetailDescInput' || el.isContentEditable) return true;
-        if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
-        if (el.tagName === 'INPUT') {
-          const tp = String(el.type || 'text').toLowerCase();
-          return !el.readOnly && !el.disabled && !['file', 'checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'hidden', 'image'].includes(tp);
-        }
-        return false;
-      };
-      if (pastePlain.trim() && (isEditablePasteEl(e.target) || isEditablePasteEl(document.activeElement)) && files.every(f => !f?.type || String(f.type).startsWith('image/'))) {
-        return;
-      }
+      if (shouldPreferTextPaste(e, cd, files)) return;
       e.preventDefault();
       attachFilesToDetailTask(files);
     });
@@ -7406,14 +7429,6 @@
     // OS File & Image Drag-Drop directly onto any Calendar Cell -> auto-open Create Task window with date + staged files!
     (function wireCalendarFileDrop() {
       let activeFileDropCell = null;
-      const hasDragFiles = e => {
-        const types = e.dataTransfer?.types;
-        if (!types) return false;
-        for (let i = 0; i < types.length; i++) {
-          if (types[i] === 'Files') return true;
-        }
-        return false;
-      };
       const findNearestCalCell = (clientX, clientY) => {
         const direct = document.elementsFromPoint(clientX, clientY).find(el => el.classList?.contains('w-cal-cell') && el.dataset?.calYmd);
         if (direct) return direct;

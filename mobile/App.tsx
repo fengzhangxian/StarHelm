@@ -1306,13 +1306,14 @@ export default function App() {
             crList = crRes.items || [];
             setCodeReviews(crList);
           }
-          void client
-            .call<{ jobs?: SplitJobSummary[] | null }>('mobile.listSplitJobs', {})
-            .then(res => {
-              if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
-            })
-            .catch(() => {});
-          const autoData = await refreshAutomationsFromHost(client);
+          const [splitRes, autoRes] = await Promise.allSettled([
+            client.call<{ jobs?: SplitJobSummary[] | null }>('mobile.listSplitJobs', {}, { timeoutMs: 8_000 }),
+            refreshAutomationsFromHost(client),
+          ]);
+          if (splitRes.status === 'fulfilled' && splitRes.value && 'jobs' in splitRes.value) {
+            applySplitJobs(Array.isArray(splitRes.value.jobs) ? splitRes.value.jobs : []);
+          }
+          const autoData = autoRes.status === 'fulfilled' ? autoRes.value : null;
           setCachedAt(Date.now());
           scheduleSaveHostCache(hostId, {
             bootstrap: bs,
@@ -4183,11 +4184,13 @@ export default function App() {
 
   const handleSyncSourcesScreen = useCallback(async () => {
     const hostId = activeHost?.hostId || '';
-    if (!clientRef.current || !hostId) return;
+    if (!clientRef.current || !hostId || connStateRef.current !== 'connected') return;
     setSyncingSources(true);
     try {
       await clientRef.current.call('mobile.syncSources', {});
       await refreshAllFromHost(clientRef.current, hostId);
+    } catch (e) {
+      Alert.alert('同步来源失败', e instanceof Error ? e.message : String(e));
     } finally {
       setSyncingSources(false);
     }
@@ -5070,10 +5073,13 @@ export default function App() {
                   hasRepos={Boolean((bootstrap?.repos || EMPTY_REPOS).length > 0 || bootstrap?.defaultWorkspace)}
                   openingTaskId={openingSplitTaskId}
                   onRefresh={async () => {
-                    if (!clientRef.current || !activeHost) return;
+                    if (!clientRef.current || !activeHost || connStateRef.current !== 'connected') return;
                     setRefreshing(true);
-                    await refreshAllFromHost(clientRef.current, activeHost.hostId);
-                    setRefreshing(false);
+                    try {
+                      await refreshAllFromHost(clientRef.current, activeHost.hostId);
+                    } finally {
+                      setRefreshing(false);
+                    }
                   }}
                   onOpenTaskSplit={async taskId => {
                     if (!clientRef.current || openingSplitTaskRef.current) return;
@@ -5192,10 +5198,13 @@ export default function App() {
                   refreshing={refreshing}
                   unsupportedByHost={automationsUnsupported}
                   onRefresh={async () => {
-                    if (!clientRef.current) return;
+                    if (!clientRef.current || connStateRef.current !== 'connected') return;
                     setRefreshing(true);
-                    await refreshAutomationsFromHost(clientRef.current);
-                    setRefreshing(false);
+                    try {
+                      await refreshAutomationsFromHost(clientRef.current);
+                    } finally {
+                      setRefreshing(false);
+                    }
                   }}
                   onSaveRule={async rule => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
@@ -5304,7 +5313,7 @@ export default function App() {
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
                   onSync={async () => {
-                    if (!clientRef.current) return;
+                    if (!clientRef.current || connStateRef.current !== 'connected') return;
                     setRefreshing(true);
                     try {
                       const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>('mobile.syncCodeReviews', {});

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
@@ -131,17 +131,34 @@ export function QuickCreateSheet({
   const [aiNote, setAiNote] = useState('');
   const [err, setErr] = useState('');
 
+  const mountedRef = useRef(true);
+  const openSeqRef = useRef(0);
+  const submittingRef = useRef(false);
   const wasVisibleRef = useRef(false);
   const targetHostIdRef = useRef(targetHostId);
   targetHostIdRef.current = targetHostId;
 
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openSeqRef.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     if (!visible) {
+      if (wasVisibleRef.current) {
+        openSeqRef.current += 1;
+        setAiBusy(false);
+      }
       wasVisibleRef.current = false;
       return;
     }
     if (wasVisibleRef.current) return;
     wasVisibleRef.current = true;
+    openSeqRef.current += 1;
+    setAiBusy(false);
 
     const initHostId =
       spacePeers.length > 0 ? recommendDispatchHost(spacePeers)?.hostId || '' : '';
@@ -209,6 +226,7 @@ export function QuickCreateSheet({
   const handleAiParse = async () => {
     const raw = [title.trim(), desc.trim()].filter(Boolean).join('\n');
     if (!raw || aiBusy) return;
+    const seq = openSeqRef.current;
     setErr('');
     setAiBusy(true);
     setAiNote('AI 正在分析标题、时间与优先级…');
@@ -216,6 +234,7 @@ export function QuickCreateSheet({
     try {
       if (connected && onAiParse) {
         const res = await onAiParse(raw, images.length > 0);
+        if (!mountedRef.current || openSeqRef.current !== seq) return;
         if (res) {
           if (res.title) setTitle(res.title);
           if (res.description) setDesc(res.description);
@@ -233,6 +252,7 @@ export function QuickCreateSheet({
           return;
         }
       }
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       const mappedPreset = duePreset === 'dayAfter' ? 'none' : duePreset;
       const local = parseLocalQuickInput(title || raw, mappedPreset, priority, {
         respectExplicitPriority: prioManuallySet,
@@ -242,14 +262,19 @@ export function QuickCreateSheet({
       if (local.due) setCustomDue(local.due);
       setAiNote(connected ? '已按本地语义整理时间与优先级' : '离线模式：已按本地语义整理时间与优先级');
     } catch (e) {
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       setAiNote('');
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setAiBusy(false);
+      if (mountedRef.current && openSeqRef.current === seq) {
+        setAiBusy(false);
+      }
     }
   };
 
   const resetAndClose = () => {
+    openSeqRef.current += 1;
+    setAiBusy(false);
     setTitle('');
     setDesc('');
     setMdPreview(false);
@@ -290,7 +315,8 @@ export function QuickCreateSheet({
   };
 
   const handleSave = async (dispatchAfter = false) => {
-    if (!title.trim() || submitting) return;
+    if (!title.trim() || submittingRef.current || submitting) return;
+    submittingRef.current = true;
     setErr('');
     try {
       const fallbackDue = duePreset === 'dayAfter' ? formatLocalYMD(addDaysLocal(new Date(), 2)) : '';
@@ -309,9 +335,15 @@ export function QuickCreateSheet({
         dispatchAfter,
         targetHostId: dispatchAfter && targetHostId ? targetHostId : undefined,
       });
-      resetAndClose();
+      if (mountedRef.current) {
+        resetAndClose();
+      }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 

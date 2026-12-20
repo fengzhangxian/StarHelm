@@ -3214,11 +3214,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, fmt.Errorf("打开文件失败: %w", oErr)
 		}
 		head := make([]byte, 8192)
-		n, _ := f.Read(head)
+		n, _ := io.ReadFull(f, head)
 		_ = f.Close()
 		sample := head[:n]
-		isText := lang != "" || (!bytes.Contains(sample, []byte{0}) && utf8.Valid(sample))
-		if isText && !bytes.Contains(sample, []byte{0}) {
+		isText := (lang != "" && !bytes.Contains(sample, []byte{0})) || isUTF8TextSample(head, n)
+		if isText {
 			content, truncated, rErr := readTextFileBounded(absPath, maxText)
 			if rErr != nil {
 				return nil, fmt.Errorf("读取文本文件失败: %w", rErr)
@@ -8826,6 +8826,35 @@ func readTextFileBounded(absPath string, maxBytes int64) (string, bool, error) {
 		}
 	}
 	return string(bytes.TrimPrefix(buf, []byte{0xEF, 0xBB, 0xBF})), truncated, nil
+}
+
+// isUTF8TextSample reports whether the first n bytes read into head represent valid UTF-8 text
+// without NUL bytes. When n == len(head) (the sniff buffer filled completely, e.g. 8 KB), up to
+// 3 trailing bytes are trimmed if a multi-byte UTF-8 rune was split across the read boundary.
+func isUTF8TextSample(head []byte, n int) bool {
+	if n < 0 {
+		n = 0
+	}
+	if n > len(head) {
+		n = len(head)
+	}
+	sample := head[:n]
+	if bytes.Contains(sample, []byte{0}) {
+		return false
+	}
+	if n == len(head) && n > 0 {
+		minLen := n - 3
+		if minLen < 0 {
+			minLen = 0
+		}
+		for len(sample) > minLen && !utf8.Valid(sample) {
+			sample = sample[:len(sample)-1]
+		}
+		if len(sample) == 0 {
+			return false
+		}
+	}
+	return utf8.Valid(sample)
 }
 
 func detectPreviewCodeLang(ext, base string) string {

@@ -541,6 +541,8 @@ func TestPreviewLocalFileAndImageRPCs(t *testing.T) {
 		_, _ = w.Write(pngBytes)
 	}))
 	defer imgSrv.Close()
+	sched.SetInlineImageHTTPClient(imgSrv.Client())
+	defer sched.SetInlineImageHTTPClient(nil)
 	rawRemote, _ := json.Marshal(map[string]any{"taskId": "", "url": imgSrv.URL + "/shot.png", "thumb": true})
 	resRemote, err := svc.Call(ctx, "previewInlineImage", rawRemote)
 	if err != nil {

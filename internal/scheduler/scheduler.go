@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,9 +50,10 @@ type Scheduler struct {
 	prober    *probe.Prober
 	syncer    *sources.Syncer
 	registry  *agents.Registry
-	workspace *WorkspaceManager
-	notifier  Notifier
-	onChange  func(event string, payload any)
+	workspace         *WorkspaceManager
+	notifier          Notifier
+	onChange          func(event string, payload any)
+	inlineImageClient *http.Client // optional override for tests; defaults to inlineImageHTTPClient
 
 	dispatchMu            sync.Mutex  // serializes Dispatch / Rework duplicate-check + queue insert
 	promoteMu             sync.Mutex  // serializes PromoteQueue / WithdrawQueued to prevent double-launching a queued card
@@ -3054,10 +3058,168 @@ func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string,
 	return res, pErr
 }
 
+var errBlockedInlineImageTarget = errors.New("图片目标地址被安全策略拦截（禁止访问本机回环、链路本地、云元数据、组播或未指定地址）")
+
+func isBlockedInlineImageAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() ||
+		addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast()
+}
+
+func isBlockedInlineImageIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isBlockedInlineImageAddr(addr)
+}
+
+func validateInlineImageURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("无效的图片地址")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return errors.New("无效的图片地址")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if strings.TrimSpace(u.Host) == "" || host == "" {
+		return errors.New("无效的图片地址")
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return errBlockedInlineImageTarget
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && isBlockedInlineImageAddr(addr) {
+		return errBlockedInlineImageTarget
+	}
+	return nil
+}
+
+func inlineImageSafeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, addr string, _ syscall.RawConn) error {
+			h, _, sErr := net.SplitHostPort(addr)
+			if sErr != nil {
+				return sErr
+			}
+			parsed, pErr := netip.ParseAddr(h)
+			if pErr != nil || isBlockedInlineImageAddr(parsed) {
+				return errBlockedInlineImageTarget
+			}
+			return nil
+		},
+	}
+	if addr, pErr := netip.ParseAddr(host); pErr == nil {
+		if isBlockedInlineImageAddr(addr) {
+			return nil, errBlockedInlineImageTarget
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("无法解析图片主机地址：%s", host)
+	}
+	for _, ipAddr := range ips {
+		if isBlockedInlineImageIP(ipAddr.IP) {
+			return nil, errBlockedInlineImageTarget
+		}
+	}
+	var lastErr error
+	for _, ipAddr := range ips {
+		targetHost := ipAddr.IP.String()
+		if ipAddr.Zone != "" {
+			targetHost += "%" + ipAddr.Zone
+		}
+		conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(targetHost, port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, lastErr
+}
+
+func inlineImageCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 5 {
+		return errors.New("远端图片重定向次数过多")
+	}
+	return validateInlineImageURL(req.URL)
+}
+
+func newInlineImageHTTPClient() *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.DialContext = inlineImageSafeDialContext
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		Transport:     tr,
+		CheckRedirect: inlineImageCheckRedirect,
+	}
+}
+
+var inlineImageHTTPClient = newInlineImageHTTPClient()
+
+func sniffInlineImageMIME(head []byte) string {
+	if len(head) == 0 {
+		return ""
+	}
+	sniff := strings.TrimSpace(strings.Split(http.DetectContentType(head), ";")[0])
+	if strings.HasPrefix(strings.ToLower(sniff), "image/") {
+		return sniff
+	}
+	if strings.Contains(strings.ToLower(string(head[:min(512, len(head))])), "<svg") {
+		return "image/svg+xml"
+	}
+	return ""
+}
+
+// SetInlineImageHTTPClient overrides the HTTP client used by fetchStandaloneInlineImageURL (intended for tests).
+// Passing nil restores the default SSRF-guarded shared client.
+func (s *Scheduler) SetInlineImageHTTPClient(c *http.Client) {
+	if s == nil {
+		return
+	}
+	s.inlineImageClient = c
+}
+
 func (s *Scheduler) fetchStandaloneInlineImageURL(ctx context.Context, rawURL string, thumb bool) (map[string]string, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
 		return nil, errors.New("无效的图片地址")
+	}
+	client := s.inlineImageClient
+	if client == nil {
+		if vErr := validateInlineImageURL(u); vErr != nil {
+			return nil, vErr
+		}
+		client = inlineImageHTTPClient
+	} else {
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
+			return nil, errors.New("无效的图片地址")
+		}
 	}
 	sum := sha1.Sum([]byte(rawURL))
 	cacheDir := filepath.Join(s.store.RootDir(), "thumb-cache")
@@ -3069,7 +3231,7 @@ func (s *Scheduler) fetchStandaloneInlineImageURL(ctx context.Context, rawURL st
 		ext = ".img"
 	}
 	localPath := filepath.Join(cacheDir, "url_"+hex.EncodeToString(sum[:8])+ext)
-	mt := mime.TypeByExtension(ext)
+	mt := strings.TrimSpace(strings.Split(mime.TypeByExtension(ext), ";")[0])
 	if _, statErr := os.Stat(localPath); statErr != nil {
 		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
@@ -3079,7 +3241,7 @@ func (s *Scheduler) fetchStandaloneInlineImageURL(ctx context.Context, rawURL st
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) StarHelm/1.0")
 		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
-		resp, dErr := http.DefaultClient.Do(req)
+		resp, dErr := client.Do(req)
 		if dErr != nil {
 			return nil, fmt.Errorf("桌面端拉取远端图片失败: %w", dErr)
 		}
@@ -3096,20 +3258,24 @@ func (s *Scheduler) fetchStandaloneInlineImageURL(ctx context.Context, rawURL st
 		}
 		if ct := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]); strings.HasPrefix(strings.ToLower(ct), "image/") {
 			mt = ct
-		} else if len(data) > 0 {
-			sniff := http.DetectContentType(data)
-			if strings.HasPrefix(strings.ToLower(sniff), "image/") {
-				mt = sniff
-			}
+		} else if sniffed := sniffInlineImageMIME(data); sniffed != "" {
+			mt = sniffed
 		}
 		if mt == "" {
-			if strings.Contains(strings.ToLower(string(data[:min(256, len(data))])), "<svg") {
-				mt = "image/svg+xml"
-			} else {
-				mt = "image/png"
+			mt = "image/png"
+		}
+		if wErr := writeBytesAtomically(cacheDir, localPath, data); wErr != nil {
+			return nil, wErr
+		}
+	} else if mt == "" {
+		if f, fErr := os.Open(localPath); fErr == nil {
+			var head [512]byte
+			n, _ := io.ReadFull(f, head[:])
+			_ = f.Close()
+			if sniffed := sniffInlineImageMIME(head[:n]); sniffed != "" {
+				mt = sniffed
 			}
 		}
-		_ = os.WriteFile(localPath, data, 0o644)
 	}
 	if mt == "" {
 		mt = "image/png"

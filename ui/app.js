@@ -38039,6 +38039,70 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     updateAutoPromptStatsInDOM();
   }
 
+  function renderAutomationsListHtml(rules, d, stations) {
+    const list = Array.isArray(rules) ? rules : [];
+    const autoQ = String(ui.autoRuleSearch || '').trim().toLowerCase();
+    const autoFilter = ui.autoRuleFilter || 'all';
+    const filteredRules = list.filter(r => {
+      if (autoFilter === 'enabled' && !r.enabled) return false;
+      if (autoFilter === 'running' && r.lastStatus !== 'running') return false;
+      if (autoFilter === 'failed' && r.lastStatus !== 'failed') return false;
+      if (autoQ) {
+        const hay = `${r.name || ''} ${r.description || ''} ${r.stationId || ''} ${r.model || ''}`.toLowerCase();
+        if (!hay.includes(autoQ)) return false;
+      }
+      return true;
+    });
+    const stList = Array.isArray(stations) ? stations : (ui.snap?.stations || []);
+    return filteredRules.length ? filteredRules.map(r => {
+      const isAct = d?.id && d.id === r.id;
+      const isRun = r.lastStatus === 'running';
+      const isFail = r.lastStatus === 'failed';
+      const isPaused = !r.enabled && !isRun;
+      const dot = isRun ? 'run pulse' : isFail ? 'err' : (r.enabled ? 'ok' : 'muted');
+      const schedPv = computeAutoSchedulePreview(r.trigger || {});
+      const humanTrig = (schedPv && schedPv.human) ? schedPv.human : formatAutoTriggerSummary(r.trigger);
+      const rawTrigTip = formatAutoTriggerSummary(r.trigger);
+      return `
+        <div class="auto-rule-card${isAct ? ' active' : ''}${isPaused ? ' is-paused' : ''}${isRun ? ' is-running' : ''}${isFail ? ' is-failed' : ''}" data-auto-select="${esc(r.id)}">
+          <div class="auto-rule-top">
+            <span class="auto-rule-name"><i class="s-dot ${dot}" style="margin-right:6px"></i>${esc(r.name)}</span>
+            <button type="button" class="sw ${r.enabled ? 'on' : ''}" data-auto-toggle="${esc(r.id)}" title="${r.enabled ? '停用' : '启用'}"></button>
+          </div>
+          <div class="auto-rule-meta">
+            <span class="st-pill-tag" title="${esc(rawTrigTip)}">${esc(humanTrig)}</span>
+            <span class="st-pill-tag">${esc((stList.find(st => st.id === r.stationId)?.name) || r.stationId || 'Orca')}${r.model ? ' · ' + esc(r.model) : ''}</span>
+            ${r.runOnHostId ? (window.StarHelmSync?.renderHostBadgeById?.(r.runOnHostId, ui.snap, { prefix: '指定: ', includeSelf: true, compact: true }) || '') : ''}
+            ${isRun ? `<span class="st-pill-tag is-run">运行中</span>` : (isFail ? `<span class="st-pill-tag is-err">上次失败</span>` : (isPaused ? `<span class="st-pill-tag">已停用</span>` : ''))}
+          </div>
+          <div class="auto-rule-foot">
+            <span>${r.nextRunAt && r.enabled ? '下次：' + esc(formatAutoTime(r.nextRunAt)) : (r.runCount ? `已运行 ${r.runCount} 次` : '未计划')}</span>
+            <button type="button" class="sb-mini-act" data-auto-run="${esc(r.id)}">▶ 运行</button>
+          </div>
+        </div>`;
+    }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">${list.length ? '没有匹配的自动化规则' : '暂无自动化规则'}</div>`;
+  }
+
+  function updateAutomationsRuleListInDOM() {
+    const listEl = $('#autoStudio .auto-list-scroll');
+    if (!listEl) return false;
+    const rules = ui.automations || [];
+    const d = ui.autoDraft || {};
+    const autoHostsAll = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+    const curRunHostId = String(d.runOnHostId || '').trim();
+    const selfAutoHostId = String(ui.snap?.syncStatus?.hostId || '').trim();
+    const autoTargetHost = curRunHostId && (!selfAutoHostId || curRunHostId.toLowerCase() !== selfAutoHostId.toLowerCase())
+      ? (autoHostsAll.find(h => !h.isSelf && String(h.hostId || '').toLowerCase() === curRunHostId.toLowerCase()) || null)
+      : null;
+    const { stations } = resolveStationsForTargetHost(autoTargetHost);
+    listEl.innerHTML = renderAutomationsListHtml(rules, d, stations);
+    const activeFilter = ui.autoRuleFilter || 'all';
+    document.querySelectorAll('#autoStudio .auto-fpill[data-auto-filter]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.autoFilter === activeFilter);
+    });
+    return true;
+  }
+
   function renderAutomationsPanel(stage) {
     if (!stage) return;
     const prevListScroll = $('#autoStudio .auto-list-scroll')?.scrollTop || 0;
@@ -38486,18 +38550,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const aiOpen = Boolean(ui.autoAI?.open);
     const aiHasDraft = Boolean(ui.autoAI?.rounds > 0);
-    const autoQ = String(ui.autoRuleSearch || '').trim().toLowerCase();
     const autoFilter = ui.autoRuleFilter || 'all';
-    const filteredRules = rules.filter(r => {
-      if (autoFilter === 'enabled' && !r.enabled) return false;
-      if (autoFilter === 'running' && r.lastStatus !== 'running') return false;
-      if (autoFilter === 'failed' && r.lastStatus !== 'failed') return false;
-      if (autoQ) {
-        const hay = `${r.name || ''} ${r.description || ''} ${r.stationId || ''} ${r.model || ''}`.toLowerCase();
-        if (!hay.includes(autoQ)) return false;
-      }
-      return true;
-    });
     const enabledCnt = rules.filter(r => r.enabled).length;
     const runningCnt = rules.filter(r => r.lastStatus === 'running').length;
     const failedCnt = rules.filter(r => r.lastStatus === 'failed').length;
@@ -38522,33 +38575,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
           </div>` : ''}
           <div class="auto-list-scroll">
-            ${filteredRules.length ? filteredRules.map(r => {
-              const isAct = d.id && d.id === r.id;
-              const isRun = r.lastStatus === 'running';
-              const isFail = r.lastStatus === 'failed';
-              const isPaused = !r.enabled && !isRun;
-              const dot = isRun ? 'run pulse' : isFail ? 'err' : (r.enabled ? 'ok' : 'muted');
-              const schedPv = computeAutoSchedulePreview(r.trigger || {});
-              const humanTrig = (schedPv && schedPv.human) ? schedPv.human : formatAutoTriggerSummary(r.trigger);
-              const rawTrigTip = formatAutoTriggerSummary(r.trigger);
-              return `
-                <div class="auto-rule-card${isAct ? ' active' : ''}${isPaused ? ' is-paused' : ''}${isRun ? ' is-running' : ''}${isFail ? ' is-failed' : ''}" data-auto-select="${esc(r.id)}">
-                  <div class="auto-rule-top">
-                    <span class="auto-rule-name"><i class="s-dot ${dot}" style="margin-right:6px"></i>${esc(r.name)}</span>
-                    <button type="button" class="sw ${r.enabled ? 'on' : ''}" data-auto-toggle="${esc(r.id)}" title="${r.enabled ? '停用' : '启用'}"></button>
-                  </div>
-                  <div class="auto-rule-meta">
-                    <span class="st-pill-tag" title="${esc(rawTrigTip)}">${esc(humanTrig)}</span>
-                    <span class="st-pill-tag">${esc((stations.find(st => st.id === r.stationId)?.name) || r.stationId || 'Orca')}${r.model ? ' · ' + esc(r.model) : ''}</span>
-                    ${r.runOnHostId ? (window.StarHelmSync?.renderHostBadgeById?.(r.runOnHostId, ui.snap, { prefix: '指定: ', includeSelf: true, compact: true }) || '') : ''}
-                    ${isRun ? `<span class="st-pill-tag is-run">运行中</span>` : (isFail ? `<span class="st-pill-tag is-err">上次失败</span>` : (isPaused ? `<span class="st-pill-tag">已停用</span>` : ''))}
-                  </div>
-                  <div class="auto-rule-foot">
-                    <span>${r.nextRunAt && r.enabled ? '下次：' + esc(formatAutoTime(r.nextRunAt)) : (r.runCount ? `已运行 ${r.runCount} 次` : '未计划')}</span>
-                    <button type="button" class="sb-mini-act" data-auto-run="${esc(r.id)}">▶ 运行</button>
-                  </div>
-                </div>`;
-            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">${rules.length ? '没有匹配的自动化规则' : '暂无自动化规则'}</div>`}
+            ${renderAutomationsListHtml(rules, d, stations)}
           </div>
         </aside>
         <div class="auto-resizer" data-auto-resizer="1" title="拖动调节规则列表宽度（双击恢复默认）"></div>
@@ -38777,7 +38804,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const filterBtn = e.target.closest('[data-auto-filter]');
     if (filterBtn) {
       ui.autoRuleFilter = filterBtn.dataset.autoFilter || 'all';
-      renderAutomationsPanel($('#mainStage'));
+      if (!updateAutomationsRuleListInDOM()) renderAutomationsPanel($('#mainStage'));
       return;
     }
     const abortRunBtn = e.target.closest('[data-auto-abort-task]');
@@ -39253,6 +39280,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     setTimeout(() => $('#autoPrompt')?.focus(), 20);
   });
   document.addEventListener('keydown', e => {
+    if (getTopOpenModal()) return;
     if (e.target?.id === 'autoAIPrompt' && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       $('#btnAutoAIGenerate')?.click();
@@ -39267,14 +39295,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const studio = e.target.closest('#autoStudio');
     if (!studio || !ui.autoDraft) return;
     if (e.target.id === 'autoRuleSearch') {
+      if (e.isComposing || ui.imeComposing) return;
       ui.autoRuleSearch = e.target.value || '';
-      const pos = e.target.selectionStart;
-      renderAutomationsPanel($('#mainStage'));
-      const nextInp = $('#autoRuleSearch');
-      if (nextInp) {
-        nextInp.focus();
-        if (typeof pos === 'number') { try { nextInp.setSelectionRange(pos, pos); } catch {} }
-      }
+      updateAutomationsRuleListInDOM();
       return;
     }
     if (e.target.id === 'autoAIPrompt') {
@@ -39289,6 +39312,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (e.target.id === 'autoIntervalMin' || e.target.id === 'autoTimeOfDay') {
       updateAutoTriggerPreviewInDOM();
     }
+  });
+  document.addEventListener('compositionend', e => {
+    if (e.target?.id !== 'autoRuleSearch') return;
+    if (!e.target.closest?.('#autoStudio') || !ui.autoDraft) return;
+    ui.autoRuleSearch = e.target.value || '';
+    updateAutomationsRuleListInDOM();
   });
   document.addEventListener('change', e => {
     const studio = e.target.closest('#autoStudio');
