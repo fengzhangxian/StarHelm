@@ -2183,7 +2183,7 @@ object StarHelmWidgetStore {
     @Volatile
     private var cachedSnapshot: ParsedWidgetSnapshot? = null
 
-    private fun invalidateSnapshotCache() {
+    fun invalidateSnapshotCache() {
         cachedSnapshot = null
     }
 
@@ -2639,6 +2639,7 @@ object StarHelmWidgetStore {
             .edit()
             .putString(KEY_IMAGE_CACHE, normalized)
             .apply()
+        invalidateSnapshotCache()
     }
 
     @Synchronized
@@ -5363,6 +5364,8 @@ class StarHelmWidgetBridgeModule(private val reactCtx: ReactApplicationContext) 
     fun updateImageCache(imageCacheJson: String, promise: Promise) {
         try {
             StarHelmWidgetStore.saveImageCacheJson(reactCtx, imageCacheJson)
+            StarHelmWidgetStore.invalidateSnapshotCache()
+            StarHelmWidgetStore.updateAllWidgetTypes(reactCtx)
             promise.resolve(true)
         } catch (e: Exception) {
             Log.e("StarHelmWidget", "Bridge updateImageCache failed", e)

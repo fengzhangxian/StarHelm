@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -116,6 +117,21 @@ func FormatHistoricalHLC(ts time.Time, counter uint16, hostID string) string {
 		hostID = "local"
 	}
 	return fmt.Sprintf("%016x-%04x-%s", uint64(ms), counter, hostID)
+}
+
+func isValidHLCFormat(hlc string) bool {
+	parts := strings.SplitN(strings.TrimSpace(hlc), "-", 3)
+	if len(parts) != 3 || len(parts[0]) != 16 || len(parts[1]) != 4 || parts[2] == "" {
+		return false
+	}
+	ms, err := strconv.ParseUint(parts[0], 16, 64)
+	if err != nil || ms > math.MaxInt64 {
+		return false
+	}
+	if _, err := strconv.ParseUint(parts[1], 16, 16); err != nil {
+		return false
+	}
+	return true
 }
 
 func parseHLCTime(hlc string) time.Time {
@@ -799,7 +815,9 @@ func (s *Store) backfillCodeReviewsSyncKey(ctx context.Context) error {
 	}
 	for _, r := range list {
 		var item domain.CodeReviewItem
-		_ = json.Unmarshal([]byte(r.raw), &item)
+		if err := json.Unmarshal([]byte(r.raw), &item); err != nil {
+			continue
+		}
 		sk := ""
 		if strings.TrimSpace(r.rk) != "" && strings.TrimSpace(r.lid) != "" {
 			sk = fmt.Sprintf("cr:%s:%s", strings.TrimSpace(r.rk), strings.TrimSpace(r.lid))
@@ -848,7 +866,9 @@ func (s *Store) backfillAutomationsSyncKey(ctx context.Context) error {
 	_ = rows.Close()
 	for _, r := range list {
 		var rule domain.AutomationRule
-		_ = json.Unmarshal([]byte(r.raw), &rule)
+		if err := json.Unmarshal([]byte(r.raw), &rule); err != nil {
+			continue
+		}
 		sk := "auto:" + strings.TrimSpace(r.id)
 		rule.SyncKey = sk
 		if b, mErr := json.Marshal(rule); mErr == nil {
@@ -888,7 +908,9 @@ func (s *Store) backfillChatSessionsSyncKey(ctx context.Context) error {
 	_ = rows.Close()
 	for _, r := range list {
 		var sess domain.ChatSession
-		_ = json.Unmarshal([]byte(r.raw), &sess)
+		if err := json.Unmarshal([]byte(r.raw), &sess); err != nil {
+			continue
+		}
 		sk := "chat:" + strings.TrimSpace(r.id)
 		sess.SyncKey = sk
 		if b, mErr := json.Marshal(sess); mErr == nil {
@@ -2111,18 +2133,26 @@ func (s *Store) ListSyncTombstones(ctx context.Context) ([]domain.SyncTombstone,
 
 // UpsertTaskAlias records a duplicate/merged alias_key -> canonical_key mapping.
 func (s *Store) UpsertTaskAlias(ctx context.Context, alias domain.TaskAlias) error {
-	if strings.TrimSpace(alias.AliasKey) == "" || strings.TrimSpace(alias.CanonicalKey) == "" {
+	alias.AliasKey = strings.TrimSpace(alias.AliasKey)
+	alias.CanonicalKey = strings.TrimSpace(alias.CanonicalKey)
+	if alias.AliasKey == "" || alias.CanonicalKey == "" {
 		return errors.New("store: alias_key and canonical_key are required")
 	}
-	if alias.HLC == "" {
-		alias.HLC = FormatHistoricalHLC(time.Now().UTC(), 0, "local")
+	alias.HLC = strings.TrimSpace(alias.HLC)
+	hostID, nextHLC, recOK := s.syncRecorder(ctx)
+	if !isValidHLCFormat(alias.HLC) {
+		if recOK {
+			alias.HLC = nextHLC()
+		} else {
+			alias.HLC = FormatHistoricalHLC(time.Now().UTC(), 0, "local")
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer s.rollbackTx(tx)
-	_, err = tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO task_aliases(alias_key, canonical_key, reason, hlc)
 VALUES(?, ?, ?, ?)
 ON CONFLICT(alias_key) DO UPDATE SET
@@ -2130,20 +2160,25 @@ ON CONFLICT(alias_key) DO UPDATE SET
 	reason = excluded.reason,
 	hlc = excluded.hlc
 WHERE excluded.hlc >= task_aliases.hlc
-`, strings.TrimSpace(alias.AliasKey), strings.TrimSpace(alias.CanonicalKey), alias.Reason, alias.HLC)
+`, alias.AliasKey, alias.CanonicalKey, alias.Reason, alias.HLC)
 	if err != nil {
 		return err
 	}
-	if hostID, nextHLC, ok := s.syncRecorder(ctx); ok {
-		hlc := nextHLC()
-		alias.HLC = hlc
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected <= 0 {
+		return nil
+	}
+	if recOK {
 		raw, _ := json.Marshal(alias)
 		op := domain.SyncOp{
-			OpID:       s.nextOpID(hlc, hostID),
-			HLC:        hlc,
+			OpID:       s.nextOpID(alias.HLC, hostID),
+			HLC:        alias.HLC,
 			HostID:     hostID,
 			EntityType: "alias",
-			EntityKey:  strings.TrimSpace(alias.AliasKey),
+			EntityKey:  alias.AliasKey,
 			Field:      "canonical",
 			OpKind:     "set",
 			ValueJSON:  string(raw),

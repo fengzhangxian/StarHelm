@@ -212,6 +212,31 @@ func clampDetailWidthDIP(w int) int {
 	return w
 }
 
+func (c *Controller) recordWidgetCreateBoundsLocked(x, y, w, h int) {
+	c.widgetCreateUserX = x
+	c.widgetCreateUserY = y
+	c.widgetCreateUserW = w
+	c.widgetCreateUserH = h
+	c.widgetCreateHasPos = true
+	c.widgetCfg.CreateX = x
+	c.widgetCfg.CreateY = y
+	c.widgetCfg.CreateWidth = w
+	c.widgetCfg.CreateHeight = h
+	c.widgetCfg.HasCreateBounds = true
+}
+
+func (c *Controller) rollbackWidgetCreateOpenLocked() {
+	c.widgetCreateOpen = false
+	c.widgetCreateMax = false
+	c.widgetCreatePayload = nil
+}
+
+func (c *Controller) rollbackWidgetLightboxOpenLocked() {
+	c.widgetLightboxOpen = false
+	c.widgetLightboxMax = false
+	c.widgetLightboxPayload = nil
+}
+
 // CurrentWidgetBounds returns the latest known live bounds (and detail drawer width) of the desktop widget.
 func (c *Controller) CurrentWidgetBounds() (x, y, w, h int, hasBounds bool, drawerW int) {
 	if c == nil {
@@ -317,11 +342,7 @@ func (c *Controller) flushWidgetGeometryMain(syncSave bool) {
 			cx, cy, cw, ch = b.X, b.Y, b.Width, b.Height
 			hasCreate = true
 			c.widgetMu.Lock()
-			c.widgetCreateUserX = cx
-			c.widgetCreateUserY = cy
-			c.widgetCreateUserW = cw
-			c.widgetCreateUserH = ch
-			c.widgetCreateHasPos = true
+			c.recordWidgetCreateBoundsLocked(cx, cy, cw, ch)
 			c.widgetMu.Unlock()
 		}
 	}
@@ -397,13 +418,45 @@ func findWidgetDisplayWorkArea(r mygo.Rectangle) mygo.Rectangle {
 	return mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
 }
 
-// computeDockedDetailBounds positions the independent companion detail window flush beside mainRect
-// on whichever side (right or left) has comfortable monitor space, keeping mainRect untouched!
-// Must be called on the main thread.
-func computeDockedDetailBounds(mainRect mygo.Rectangle, detailW int, preferredSide string) (mygo.Rectangle, string) {
-	wa := findWidgetDisplayWorkArea(mainRect)
+func clampDockedDetailX(x, w int, wa mygo.Rectangle) int {
+	minX := wa.X + 6
+	maxX := wa.X + wa.Width - 6 - w
+	if maxX < minX {
+		if w <= wa.Width {
+			if x < wa.X {
+				x = wa.X
+			}
+			if x+w > wa.X+wa.Width {
+				x = wa.X + wa.Width - w
+			}
+			return x
+		}
+		return wa.X
+	}
+	if x < minX {
+		return minX
+	}
+	if x > maxX {
+		return maxX
+	}
+	return x
+}
+
+func computeDockedDetailBoundsInWorkArea(mainRect, wa mygo.Rectangle, detailW int, preferredSide string) (mygo.Rectangle, string) {
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
+	}
 	w := clampDetailWidthDIP(detailW)
-	w = minInt(w, maxInt(300, wa.Width-mainRect.Width-widgetDetailDockGapDIP-16))
+	maxDockedW := maxInt(300, wa.Width-mainRect.Width-widgetDetailDockGapDIP-16)
+	if wa.Width > 12 {
+		maxDockedW = minInt(maxDockedW, wa.Width-12)
+	} else {
+		maxDockedW = minInt(maxDockedW, wa.Width)
+	}
+	w = minInt(w, maxDockedW)
+	if w > wa.Width {
+		w = wa.Width
+	}
 
 	rightSpace := (wa.X + wa.Width) - (mainRect.X + mainRect.Width + widgetDetailDockGapDIP)
 	leftSpace := (mainRect.X - widgetDetailDockGapDIP) - wa.X
@@ -424,16 +477,58 @@ func computeDockedDetailBounds(mainRect mygo.Rectangle, detailW int, preferredSi
 	var x int
 	if side == "left" {
 		x = mainRect.X - widgetDetailDockGapDIP - w
-		if x < wa.X+6 {
-			x = wa.X + 6
-		}
 	} else {
 		x = mainRect.X + mainRect.Width + widgetDetailDockGapDIP
-		if x+w > wa.X+wa.Width-6 {
-			x = maxInt(wa.X+6, wa.X+wa.Width-6-w)
-		}
 	}
-	return mygo.Rectangle{X: x, Y: mainRect.Y, Width: w, Height: mainRect.Height}, side
+	x = clampDockedDetailX(x, w, wa)
+
+	h := mainRect.Height
+	if h < 320 {
+		h = 320
+	}
+	h = minInt(h, wa.Height)
+	y := mainRect.Y
+	maxY := wa.Y + wa.Height - h
+	if y > maxY {
+		y = maxY
+	}
+	if y < wa.Y {
+		y = wa.Y
+	}
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, side
+}
+
+// computeSyncedDetailDockBoundsInWorkArea keeps the companion detail window docked beside mainRect
+// while preserving its independent width up to the current monitor work area and clamping X/Y/Height
+// so the detail window never overflows wa.
+func computeSyncedDetailDockBoundsInWorkArea(mainRect, wa mygo.Rectangle, detailW int, preferredSide string) (mygo.Rectangle, string) {
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
+	}
+	w := clampDetailWidthDIP(detailW)
+	maxW := maxInt(280, wa.Width-12)
+	if wa.Width < 280 {
+		maxW = wa.Width
+	}
+	w = minInt(w, maxW)
+
+	target, side := computeDockedDetailBoundsInWorkArea(mainRect, wa, w, preferredSide)
+	target.Width = w
+	if side == "left" {
+		target.X = mainRect.X - widgetDetailDockGapDIP - w
+	} else {
+		target.X = mainRect.X + mainRect.Width + widgetDetailDockGapDIP
+	}
+	target.X = clampDockedDetailX(target.X, w, wa)
+	return target, side
+}
+
+// computeDockedDetailBounds positions the independent companion detail window flush beside mainRect
+// on whichever side (right or left) has comfortable monitor space, keeping mainRect untouched!
+// Must be called on the main thread.
+func computeDockedDetailBounds(mainRect mygo.Rectangle, detailW int, preferredSide string) (mygo.Rectangle, string) {
+	wa := findWidgetDisplayWorkArea(mainRect)
+	return computeDockedDetailBoundsInWorkArea(mainRect, wa, detailW, preferredSide)
 }
 
 // ensureWidgetDetailWindowLocked creates (if absent) the pre-warmed independent companion detail window.
@@ -840,16 +935,7 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 		if open && !isMax {
 			b := wc.Bounds()
 			if b.Width >= 480 && b.Height >= 420 {
-				c.widgetCreateUserX = b.X
-				c.widgetCreateUserY = b.Y
-				c.widgetCreateUserW = b.Width
-				c.widgetCreateUserH = b.Height
-				c.widgetCreateHasPos = true
-				c.widgetCfg.CreateX = b.X
-				c.widgetCfg.CreateY = b.Y
-				c.widgetCfg.CreateWidth = b.Width
-				c.widgetCfg.CreateHeight = b.Height
-				c.widgetCfg.HasCreateBounds = true
+				c.recordWidgetCreateBoundsLocked(b.X, b.Y, b.Width, b.Height)
 				if c.widgetCreateBoundTmr != nil {
 					c.widgetCreateBoundTmr.Stop()
 				}
@@ -945,6 +1031,9 @@ func (c *Controller) OpenWidgetCreate(payload map[string]any) {
 
 		wc := c.ensureWidgetCreateWindowMain(bounds)
 		if wc == nil || wc.IsDestroyed() {
+			c.widgetMu.Lock()
+			c.rollbackWidgetCreateOpenLocked()
+			c.widgetMu.Unlock()
 			return
 		}
 		c.widgetMu.Lock()
@@ -991,11 +1080,7 @@ func (c *Controller) CloseWidgetCreate() {
 				b := wc.Bounds()
 				if b.Width >= 480 && b.Height >= 420 {
 					c.widgetMu.Lock()
-					c.widgetCreateUserX = b.X
-					c.widgetCreateUserY = b.Y
-					c.widgetCreateUserW = b.Width
-					c.widgetCreateUserH = b.Height
-					c.widgetCreateHasPos = true
+					c.recordWidgetCreateBoundsLocked(b.X, b.Y, b.Width, b.Height)
 					if c.widgetCreateBoundTmr != nil {
 						c.widgetCreateBoundTmr.Stop()
 						c.widgetCreateBoundTmr = nil
@@ -1010,6 +1095,12 @@ func (c *Controller) CloseWidgetCreate() {
 			wc.Hide()
 		}
 	})
+}
+
+func clampCreateRestoreBoundsAgainstDisplays(restore, fallbackWA mygo.Rectangle, displays []mygo.Display) mygo.Rectangle {
+	hasPos := restore.Width >= 480 && restore.Height >= 420
+	rect, _ := computeCreateBoundsAgainstDisplays(fallbackWA, restore.X, restore.Y, restore.Width, restore.Height, hasPos, displays)
+	return rect
 }
 
 // ToggleWidgetCreateMaximize switches the centered New Task window between generous 88% screen size and restored bounds.
@@ -1046,9 +1137,13 @@ func (c *Controller) ToggleWidgetCreateMaximize() bool {
 		} else {
 			if restore.Width < 480 || restore.Height < 420 {
 				restore, _ = c.computeCreateBounds()
+			} else {
+				wa := findWidgetDisplayWorkArea(wc.Bounds())
+				restore = clampCreateRestoreBoundsAgainstDisplays(restore, wa, mygo.Screen.Displays())
 			}
 			c.widgetMu.Lock()
 			c.widgetCreateMax = false
+			c.widgetCreateRestore = restore
 			c.widgetMu.Unlock()
 			wc.SetBounds(restore)
 			done <- false
@@ -1062,6 +1157,47 @@ func (c *Controller) ToggleWidgetCreateMaximize() bool {
 	}
 }
 
+func computeLightboxBoundsForWorkArea(wa mygo.Rectangle) mygo.Rectangle {
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
+	}
+	w := minInt(1520, maxInt(880, int(float64(wa.Width)*0.86)))
+	h := minInt(1020, maxInt(600, int(float64(wa.Height)*0.86)))
+	if w > wa.Width-24 {
+		w = maxInt(640, wa.Width-24)
+	}
+	if h > wa.Height-24 {
+		h = maxInt(480, wa.Height-24)
+	}
+	w = minInt(w, wa.Width)
+	h = minInt(h, wa.Height)
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + (wa.Height-h)/2
+	x, y, w, h = clampRectToDisplayWorkArea(x, y, w, h, wa)
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}
+}
+
+func clampLightboxRestoreBoundsAgainstDisplays(restore, fallbackWA mygo.Rectangle, displays []mygo.Display) mygo.Rectangle {
+	if restore.Width < 640 || restore.Height < 440 {
+		return computeLightboxBoundsForWorkArea(fallbackWA)
+	}
+	for _, d := range displays {
+		a := d.WorkArea
+		if a.Width <= 0 || a.Height <= 0 {
+			a = d.Bounds
+		}
+		ix1 := maxInt(restore.X, a.X)
+		iy1 := maxInt(restore.Y, a.Y)
+		ix2 := minInt(restore.X+restore.Width, a.X+a.Width)
+		iy2 := minInt(restore.Y+restore.Height, a.Y+a.Height)
+		if ix2-ix1 >= 100 && iy2-iy1 >= 80 {
+			cx, cy, cw, ch := clampRectToDisplayWorkArea(restore.X, restore.Y, restore.Width, restore.Height, a)
+			return mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch}
+		}
+	}
+	return computeLightboxBoundsForWorkArea(fallbackWA)
+}
+
 // computeLightboxBounds centers a generous full-size image viewer (86% of active monitor work area).
 // Must be called on the main thread.
 func (c *Controller) computeLightboxBounds() (mygo.Rectangle, mygo.Rectangle) {
@@ -1072,17 +1208,7 @@ func (c *Controller) computeLightboxBounds() (mygo.Rectangle, mygo.Rectangle) {
 		ref = ww.Bounds()
 	}
 	wa := findWidgetDisplayWorkArea(ref)
-	w := minInt(1520, maxInt(880, int(float64(wa.Width)*0.86)))
-	h := minInt(1020, maxInt(600, int(float64(wa.Height)*0.86)))
-	if w > wa.Width-24 {
-		w = maxInt(640, wa.Width-24)
-	}
-	if h > wa.Height-24 {
-		h = maxInt(480, wa.Height-24)
-	}
-	x := wa.X + (wa.Width-w)/2
-	y := wa.Y + (wa.Height-h)/2
-	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, wa
+	return computeLightboxBoundsForWorkArea(wa), wa
 }
 
 func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo.Window {
@@ -1207,6 +1333,9 @@ func (c *Controller) OpenWidgetLightbox(payload map[string]any) {
 
 		wl := c.ensureWidgetLightboxWindowMain(bounds)
 		if wl == nil || wl.IsDestroyed() {
+			c.widgetMu.Lock()
+			c.rollbackWidgetLightboxOpenLocked()
+			c.widgetMu.Unlock()
 			return
 		}
 		c.widgetMu.Lock()
@@ -1264,10 +1393,14 @@ func (c *Controller) ToggleWidgetLightboxMaximize() bool {
 		if isMax {
 			if restore.Width < 640 || restore.Height < 440 {
 				restore, _ = c.computeLightboxBounds()
+			} else {
+				wa := findWidgetDisplayWorkArea(wl.Bounds())
+				restore = clampLightboxRestoreBoundsAgainstDisplays(restore, wa, mygo.Screen.Displays())
 			}
 			wl.SetBounds(restore)
 			c.widgetMu.Lock()
 			c.widgetLightboxMax = false
+			c.widgetLightboxRestore = restore
 			c.widgetMu.Unlock()
 			ch <- false
 		} else {
@@ -2041,6 +2174,12 @@ func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any)
 	})
 }
 
+func clampDispatchRestoreBoundsAgainstDisplays(restore, fallbackWA mygo.Rectangle, displays []mygo.Display) mygo.Rectangle {
+	hasPos := restore.Width >= 560 && restore.Height >= 460
+	rect, _ := computeDispatchPreflightBoundsAgainstDisplays(fallbackWA, restore.X, restore.Y, restore.Width, restore.Height, hasPos, displays)
+	return rect
+}
+
 // ToggleWidgetDispatchMaximize switches the Dispatch Preflight window between generous 88% screen size and restored bounds.
 func (c *Controller) ToggleWidgetDispatchMaximize() bool {
 	if c == nil || c.quitting.Load() {
@@ -2081,9 +2220,13 @@ func (c *Controller) ToggleWidgetDispatchMaximize() bool {
 		} else {
 			if restore.Width < 560 || restore.Height < 460 {
 				restore, _ = c.computeDispatchPreflightBounds()
+			} else {
+				wa := findWidgetDisplayWorkArea(wdp.Bounds())
+				restore = clampDispatchRestoreBoundsAgainstDisplays(restore, wa, mygo.Screen.Displays())
 			}
 			c.widgetMu.Lock()
 			c.widgetDispatchMax = false
+			c.widgetDispatchRestore = restore
 			c.widgetSuppressUntil = time.Now().Add(220 * time.Millisecond)
 			c.widgetMu.Unlock()
 			wdp.SetBounds(restore)
@@ -2163,9 +2306,8 @@ func (c *Controller) syncDetailDockMain(mainRect mygo.Rectangle) {
 	if curWd.Width >= 280 {
 		detailW = curWd.Width
 	}
-	target, _ := computeDockedDetailBounds(mainRect, detailW, side)
-	// Never alter detail window width when main widget resizes!
-	target.Width = detailW
+	wa := findWidgetDisplayWorkArea(mainRect)
+	target, _ := computeSyncedDetailDockBoundsInWorkArea(mainRect, wa, detailW, side)
 	if target != curWd {
 		c.widgetMu.Lock()
 		c.widgetSuppressUntil = time.Now().Add(200 * time.Millisecond)

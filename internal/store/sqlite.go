@@ -411,68 +411,73 @@ END;
 		return fmt.Errorf("store: migrate task logs fts5: %w", err)
 	}
 
-	// Wave-16: Use a regular content-owning FTS5 table for task_screens_fts with AI + AD triggers ONLY
-	// (explicitly dropping task_screens_fts_au) so live streaming updates to task_screens incur zero
-	// synchronous FTS5 trigram write amplification, while deletes remain 100% consistent and
-	// IndexTaskScreenFTS cleanly indexes the final screen when a task leaves StatusRunning.
-	var screensV2 string
-	v2Err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'fts5_task_screens_v2'`).Scan(&screensV2)
-	if v2Err != nil && !errors.Is(v2Err, sql.ErrNoRows) {
-		return fmt.Errorf("store: check fts5_task_screens_v2: %w", v2Err)
+	// Wave-16 / Wave-28: Use a regular content-owning FTS5 table for task_screens_fts with an
+	// unindexed task_id column and AI + AD triggers ONLY (explicitly dropping task_screens_fts_au).
+	// Keying by task_id instead of implicit rowid makes task_screens_fts 100% immune to VACUUM /
+	// VACUUM INTO rowid renumbering, while live streaming updates to task_screens incur zero
+	// synchronous FTS5 trigram write amplification and SaveTask/UpdateTask/IndexTaskScreenFTS keep
+	// the index in sync.
+	var screensV3 string
+	v3Err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'fts5_task_screens_v3'`).Scan(&screensV3)
+	if v3Err != nil && !errors.Is(v3Err, sql.ErrNoRows) {
+		return fmt.Errorf("store: check fts5_task_screens_v3: %w", v3Err)
 	}
-	if strings.TrimSpace(screensV2) == "" {
+	if strings.TrimSpace(screensV3) == "" {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			return fmt.Errorf("store: begin fts5_task_screens_v2: %w", err)
+			return fmt.Errorf("store: begin fts5_task_screens_v3: %w", err)
 		}
 		defer s.rollbackTx(tx)
-		const screensV2DDL = `
+		const screensV3DDL = `
 DROP TRIGGER IF EXISTS task_screens_fts_ai;
 DROP TRIGGER IF EXISTS task_screens_fts_ad;
 DROP TRIGGER IF EXISTS task_screens_fts_au;
 DROP TABLE IF EXISTS task_screens_fts;
 
 CREATE VIRTUAL TABLE task_screens_fts USING fts5(
+	task_id UNINDEXED,
 	screen,
 	tokenize='trigram'
 );
 
 CREATE TRIGGER task_screens_fts_ai AFTER INSERT ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE rowid = new.rowid;
-	INSERT INTO task_screens_fts(rowid, screen) VALUES (new.rowid, new.screen);
+	DELETE FROM task_screens_fts WHERE task_id = new.task_id;
+	INSERT INTO task_screens_fts(task_id, screen)
+	SELECT new.task_id, new.screen WHERE new.screen != '';
 END;
 
 CREATE TRIGGER task_screens_fts_ad AFTER DELETE ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE rowid = old.rowid;
+	DELETE FROM task_screens_fts WHERE task_id = old.task_id;
 END;
 `
-		if _, err := tx.ExecContext(ctx, screensV2DDL); err != nil {
-			return fmt.Errorf("store: migrate task_screens_fts v2: %w", err)
+		if _, err := tx.ExecContext(ctx, screensV3DDL); err != nil {
+			return fmt.Errorf("store: migrate task_screens_fts v3: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO task_screens_fts(rowid, screen)
-SELECT rowid, screen FROM task_screens WHERE screen != ''
+INSERT INTO task_screens_fts(task_id, screen)
+SELECT task_id, screen FROM task_screens WHERE screen != ''
 `); err != nil {
-			return fmt.Errorf("store: populate task_screens_fts v2: %w", err)
+			return fmt.Errorf("store: populate task_screens_fts v3: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO kv_settings(key, value_json, updated_at) VALUES('fts5_task_screens_v2', '"1"', ?)
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('fts5_task_screens_v3', '"1"', ?)
 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
 `, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("store: mark fts5_task_screens_v2: %w", err)
+			return fmt.Errorf("store: mark fts5_task_screens_v3: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("store: commit fts5_task_screens_v2: %w", err)
+			return fmt.Errorf("store: commit fts5_task_screens_v3: %w", err)
 		}
 	} else {
 		const ensureScreenFTSDDL = `
 DROP TRIGGER IF EXISTS task_screens_fts_au;
 CREATE TRIGGER IF NOT EXISTS task_screens_fts_ai AFTER INSERT ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE rowid = new.rowid;
-	INSERT INTO task_screens_fts(rowid, screen) VALUES (new.rowid, new.screen);
+	DELETE FROM task_screens_fts WHERE task_id = new.task_id;
+	INSERT INTO task_screens_fts(task_id, screen)
+	SELECT new.task_id, new.screen WHERE new.screen != '';
 END;
 CREATE TRIGGER IF NOT EXISTS task_screens_fts_ad AFTER DELETE ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE rowid = old.rowid;
+	DELETE FROM task_screens_fts WHERE task_id = old.task_id;
 END;
 `
 		if _, err := s.db.ExecContext(ctx, ensureScreenFTSDDL); err != nil {
@@ -1233,6 +1238,9 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 `, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
 			return fmt.Errorf("store: save task screen %s: %w", t.ID, err)
 		}
+		if err := syncTaskScreenFTSTx(ctx, tx, t.ID, t.LiveScreen); err != nil {
+			return err
+		}
 	}
 	if err := s.commitTxWith(tx, func() {
 		s.taskCacheMu.Lock()
@@ -1322,6 +1330,29 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 	})
 }
 
+func syncTaskScreenFTSTx(ctx context.Context, tx *sql.Tx, taskID, screen string) error {
+	var indexed string
+	idxErr := tx.QueryRowContext(ctx, `SELECT screen FROM task_screens_fts WHERE task_id = ?`, taskID).Scan(&indexed)
+	if idxErr == nil && screen != "" && indexed == screen {
+		return nil
+	}
+	if errors.Is(idxErr, sql.ErrNoRows) && screen == "" {
+		return nil
+	}
+	if idxErr != nil && !errors.Is(idxErr, sql.ErrNoRows) {
+		return fmt.Errorf("store: index task screen fts read %s: %w", taskID, idxErr)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens_fts WHERE task_id = ?`, taskID); err != nil {
+		return fmt.Errorf("store: index task screen fts delete %s: %w", taskID, err)
+	}
+	if screen != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_screens_fts(task_id, screen) VALUES (?, ?)`, taskID, screen); err != nil {
+			return fmt.Errorf("store: index task screen fts insert %s: %w", taskID, err)
+		}
+	}
+	return nil
+}
+
 // IndexTaskScreenFTS synchronizes a task's persisted task_screens row into task_screens_fts.
 // Invoke when a task leaves running (review/done/failed/paused/cancelled) or after screen hydration
 // so global FTS5 search stays accurate without live-streaming trigram write amplification.
@@ -1336,32 +1367,13 @@ func (s *Store) IndexTaskScreenFTS(ctx context.Context, taskID string) error {
 	}
 	defer s.rollbackTx(tx)
 
-	var rowID int64
 	var screen string
-	err = tx.QueryRowContext(ctx, `SELECT rowid, screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&rowID, &screen)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+	err = tx.QueryRowContext(ctx, `SELECT screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&screen)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("store: index task screen fts lookup %s: %w", taskID, err)
 	}
-
-	var indexed string
-	idxErr := tx.QueryRowContext(ctx, `SELECT screen FROM task_screens_fts WHERE rowid = ?`, rowID).Scan(&indexed)
-	if idxErr == nil && indexed == screen {
-		return nil
-	}
-	if idxErr != nil && !errors.Is(idxErr, sql.ErrNoRows) {
-		return fmt.Errorf("store: index task screen fts read %s: %w", taskID, idxErr)
-	}
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens_fts WHERE rowid = ?`, rowID); err != nil {
-		return fmt.Errorf("store: index task screen fts delete %s: %w", taskID, err)
-	}
-	if screen != "" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_screens_fts(rowid, screen) VALUES (?, ?)`, rowID, screen); err != nil {
-			return fmt.Errorf("store: index task screen fts insert %s: %w", taskID, err)
-		}
+	if err := syncTaskScreenFTSTx(ctx, tx, taskID, screen); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1607,6 +1619,9 @@ INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
 ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
 `, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
 			return nil, fmt.Errorf("store: save task screen %s: %w", t.ID, err)
+		}
+		if err := syncTaskScreenFTSTx(ctx, tx, t.ID, t.LiveScreen); err != nil {
+			return nil, err
 		}
 		screenUpdated = true
 		newScreen = t.LiveScreen
@@ -3551,7 +3566,22 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 }
 
 func quoteFTS5TrigramTerm(term string) string {
+	term = strings.ReplaceAll(term, "\x00", "")
 	return `"` + strings.ReplaceAll(term, `"`, `""`) + `"`
+}
+
+func isFTS5QuerySyntaxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "fts5: syntax error") ||
+		strings.Contains(msg, "malformed match expression") ||
+		strings.Contains(msg, "unterminated string") ||
+		strings.Contains(msg, "fts5: unknown special query")
 }
 
 func formatTaskStepSearchSnippet(title, raw, diff string) string {
@@ -3599,7 +3629,7 @@ func (s *Store) SearchTaskLogsMulti(ctx context.Context, terms []string, limit i
 	var shortTerms []string
 	seenNorm := make(map[string]bool, 4)
 	for _, raw := range terms {
-		t := strings.TrimSpace(raw)
+		t := strings.TrimSpace(strings.ReplaceAll(raw, "\x00", ""))
 		if t == "" {
 			continue
 		}
@@ -3648,7 +3678,10 @@ func (s *Store) SearchTaskLogsMulti(ctx context.Context, terms []string, limit i
 		out[tid] = append(out[tid], truncateUTF8(trimmed, 1200))
 	}
 
-	// 1. FTS5 trigram path for >=3-rune terms
+	stepLikeTerms := append([]string(nil), shortTerms...)
+	scrLikeTerms := append([]string(nil), shortTerms...)
+
+	// 1. FTS5 trigram path for >=3-rune terms (gracefully falls back to bounded LIKE on FTS5 syntax errors)
 	if len(ftsTerms) > 0 {
 		ftsParts := make([]string, len(ftsTerms))
 		for i, t := range ftsTerms {
@@ -3656,6 +3689,7 @@ func (s *Store) SearchTaskLogsMulti(ctx context.Context, terms []string, limit i
 		}
 		matchExpr := strings.Join(ftsParts, " OR ")
 
+		ftsFallback := false
 		rows, err := s.rdb().QueryContext(ctx, `
 SELECT task_id, title, raw, diff FROM (
 	SELECT s.task_id, s.title, s.raw, s.diff, s.id,
@@ -3667,63 +3701,72 @@ SELECT task_id, title, raw, diff FROM (
 ORDER BY id DESC LIMIT ?
 `, matchExpr, limit)
 		if err != nil {
-			return nil, fmt.Errorf("store: search task_steps fts5: %w", err)
-		}
-		for rows.Next() {
-			var tid, title, raw, diff string
-			if err := rows.Scan(&tid, &title, &raw, &diff); err != nil {
-				_ = rows.Close()
-				return nil, fmt.Errorf("store: scan task_steps fts5: %w", err)
+			if isFTS5QuerySyntaxError(err) {
+				stepLikeTerms = append(stepLikeTerms, ftsTerms...)
+				scrLikeTerms = append(scrLikeTerms, ftsTerms...)
+				ftsFallback = true
+			} else {
+				return nil, fmt.Errorf("store: search task_steps fts5: %w", err)
 			}
-			appendStepSnippet(tid, formatTaskStepSearchSnippet(title, raw, diff))
-		}
-		if err := rows.Err(); err != nil {
+		} else {
+			for rows.Next() {
+				var tid, title, raw, diff string
+				if err := rows.Scan(&tid, &title, &raw, &diff); err != nil {
+					_ = rows.Close()
+					return nil, fmt.Errorf("store: scan task_steps fts5: %w", err)
+				}
+				appendStepSnippet(tid, formatTaskStepSearchSnippet(title, raw, diff))
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("store: iterate task_steps fts5: %w", err)
+			}
 			_ = rows.Close()
-			return nil, fmt.Errorf("store: iterate task_steps fts5: %w", err)
 		}
-		_ = rows.Close()
 
-		sRows, err := s.rdb().QueryContext(ctx, `
+		if !ftsFallback {
+			sRows, err := s.rdb().QueryContext(ctx, `
 SELECT s.task_id, s.screen
 FROM task_screens_fts f
-JOIN task_screens s ON s.rowid = f.rowid
+JOIN task_screens s ON s.task_id = f.task_id
 WHERE task_screens_fts MATCH ?
 LIMIT ?
 `, matchExpr, limit)
-		if err != nil {
-			return nil, fmt.Errorf("store: search task_screens fts5: %w", err)
-		}
-		for sRows.Next() {
-			var tid, scr string
-			if err := sRows.Scan(&tid, &scr); err != nil {
+			if err != nil {
+				if isFTS5QuerySyntaxError(err) {
+					scrLikeTerms = append(scrLikeTerms, ftsTerms...)
+				} else {
+					return nil, fmt.Errorf("store: search task_screens fts5: %w", err)
+				}
+			} else {
+				for sRows.Next() {
+					var tid, scr string
+					if err := sRows.Scan(&tid, &scr); err != nil {
+						_ = sRows.Close()
+						return nil, fmt.Errorf("store: scan task_screens fts5: %w", err)
+					}
+					appendScreenSnippet(tid, scr)
+				}
+				if err := sRows.Err(); err != nil {
+					_ = sRows.Close()
+					return nil, fmt.Errorf("store: iterate task_screens fts5: %w", err)
+				}
 				_ = sRows.Close()
-				return nil, fmt.Errorf("store: scan task_screens fts5: %w", err)
 			}
-			appendScreenSnippet(tid, scr)
 		}
-		if err := sRows.Err(); err != nil {
-			_ = sRows.Close()
-			return nil, fmt.Errorf("store: iterate task_screens fts5: %w", err)
-		}
-		_ = sRows.Close()
 	}
 
-	// 2. Bounded LIKE fallback for 1-2 rune terms
-	if len(shortTerms) > 0 {
-		escaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-		stepConds := make([]string, 0, len(shortTerms))
-		stepArgs := make([]any, 0, len(shortTerms)*3+1)
-		scrConds := make([]string, 0, len(shortTerms))
-		scrArgs := make([]any, 0, len(shortTerms)+1)
-		for _, t := range shortTerms {
+	// 2. Bounded LIKE fallback for 1-2 rune terms (and any FTS5 syntax-error fallback terms)
+	escaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	if len(stepLikeTerms) > 0 {
+		stepConds := make([]string, 0, len(stepLikeTerms))
+		stepArgs := make([]any, 0, len(stepLikeTerms)*3+1)
+		for _, t := range stepLikeTerms {
 			pat := "%" + escaper.Replace(strings.ToLower(t)) + "%"
 			stepConds = append(stepConds, `(LOWER(title) LIKE ? ESCAPE '\' OR LOWER(raw) LIKE ? ESCAPE '\' OR LOWER(diff) LIKE ? ESCAPE '\')`)
 			stepArgs = append(stepArgs, pat, pat, pat)
-			scrConds = append(scrConds, `LOWER(screen) LIKE ? ESCAPE '\'`)
-			scrArgs = append(scrArgs, pat)
 		}
 		stepArgs = append(stepArgs, limit)
-		scrArgs = append(scrArgs, limit)
 
 		stepSQL := `
 SELECT task_id, title, raw, diff FROM (
@@ -3750,6 +3793,17 @@ ORDER BY id DESC LIMIT ?`
 			return nil, fmt.Errorf("store: iterate task_steps like: %w", err)
 		}
 		_ = rows.Close()
+	}
+
+	if len(scrLikeTerms) > 0 {
+		scrConds := make([]string, 0, len(scrLikeTerms))
+		scrArgs := make([]any, 0, len(scrLikeTerms)+1)
+		for _, t := range scrLikeTerms {
+			pat := "%" + escaper.Replace(strings.ToLower(t)) + "%"
+			scrConds = append(scrConds, `LOWER(screen) LIKE ? ESCAPE '\'`)
+			scrArgs = append(scrArgs, pat)
+		}
+		scrArgs = append(scrArgs, limit)
 
 		scrSQL := `SELECT task_id, screen FROM task_screens WHERE ` + strings.Join(scrConds, " OR ") + ` LIMIT ?`
 		sRows, err := s.rdb().QueryContext(ctx, scrSQL, scrArgs...)

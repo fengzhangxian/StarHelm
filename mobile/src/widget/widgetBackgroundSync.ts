@@ -212,118 +212,122 @@ async function syncFromSingleHost(
 }
 
 async function runSyncOnce(reason: string): Promise<void> {
-  const [hosts, activeId] = await Promise.all([loadPairedHosts(), loadActiveHostId()]);
-  if (!hosts || hosts.length === 0) return;
-  const candidates = buildSpaceFailoverOrder(hosts, activeId);
-  if (candidates.length === 0) return;
-
-  const primary = candidates[0];
-  const identity = await getOrCreateDeviceIdentity();
-
-  // Multi-host failover: cap combined offline-host connect attempts to 18s so the blind mailbox
-  // fallback always retains a full 45s+ budget inside the 65s WorkManager HeadlessJS timeout.
-  const HOST_FAILOVER_CONNECT_BUDGET_MS = 18_000;
-  const failoverStartedAt = Date.now();
-  for (const host of candidates) {
-    if (
-      host.hostId !== primary.hostId &&
-      (host.mobileConnectEnabled === false || host.connectEnabled === false)
-    ) {
-      continue;
-    }
-    const remaining = HOST_FAILOVER_CONNECT_BUDGET_MS - (Date.now() - failoverStartedAt);
-    if (remaining < 2500) break;
-    const ok = await syncFromSingleHost(host, primary.hostId, candidates, identity, reason, Math.min(8000, remaining));
-    if (ok) return;
-  }
-
-  // P3 opt-in fallback when ALL desktop hosts in the space are offline:
-  // 1) Drain native widget creates & actions into blind OfflineMailboxClient FIRST
-  // 2) Pull latest snapshot + incremental ops from blind mailbox with persisted cursor cache
   try {
-    const mbCfg = await loadOfflineMailboxConfig();
-    if (mbCfg?.enabled && mbCfg.epochKeyB64 && (!primary.spaceId || mbCfg.spaceId === primary.spaceId)) {
-      const effectiveCfg = {
-        ...mbCfg,
-        mobileDeviceId: identity?.pub ? deriveHostId(identity.pub) : mbCfg.mobileDeviceId,
-      };
-      const mailbox = new OfflineMailboxClient({
-        config: effectiveCfg,
-        devicePriv: identity.priv,
-        devicePub: identity.pub,
-        devicePubB64: identity.pubB64,
-      });
-      const primaryCache = await loadHostCache(primary.hostId).catch(() => null);
-      const primaryStations = primaryCache?.bootstrap?.stations;
-      const defaultStationId = primaryStations?.find(s => s.ready)?.id;
+    const [hosts, activeId] = await Promise.all([loadPairedHosts(), loadActiveHostId()]);
+    if (!hosts || hosts.length === 0) return;
+    const candidates = buildSpaceFailoverOrder(hosts, activeId);
+    if (candidates.length === 0) return;
 
-      await withTimeout(
-        drainWidgetQueuesToOfflineMailbox(mailbox, {
-          cachedTasks: primaryCache?.tasks,
-          defaultStationId,
-          onDispatchFollowup: async ({ syncKey, stationId, targetHostId, clientRequestId }) => {
-            await enqueuePendingOutbox({
-              clientRequestId,
-              action: 'mobile.dispatchTask',
-              syncKey,
-              payload: {
-                taskId: syncKey,
+    const primary = candidates[0];
+    const identity = await getOrCreateDeviceIdentity();
+
+    // Multi-host failover: cap combined offline-host connect attempts to 18s so the blind mailbox
+    // fallback always retains a full 45s+ budget inside the 65s WorkManager HeadlessJS timeout.
+    const HOST_FAILOVER_CONNECT_BUDGET_MS = 18_000;
+    const failoverStartedAt = Date.now();
+    for (const host of candidates) {
+      if (
+        host.hostId !== primary.hostId &&
+        (host.mobileConnectEnabled === false || host.connectEnabled === false)
+      ) {
+        continue;
+      }
+      const remaining = HOST_FAILOVER_CONNECT_BUDGET_MS - (Date.now() - failoverStartedAt);
+      if (remaining < 2500) break;
+      const ok = await syncFromSingleHost(host, primary.hostId, candidates, identity, reason, Math.min(8000, remaining));
+      if (ok) return;
+    }
+
+    // P3 opt-in fallback when ALL desktop hosts in the space are offline:
+    // 1) Drain native widget creates & actions into blind OfflineMailboxClient FIRST
+    // 2) Pull latest snapshot + incremental ops from blind mailbox with persisted cursor cache
+    try {
+      const mbCfg = await loadOfflineMailboxConfig();
+      if (mbCfg?.enabled && mbCfg.epochKeyB64 && (!primary.spaceId || mbCfg.spaceId === primary.spaceId)) {
+        const effectiveCfg = {
+          ...mbCfg,
+          mobileDeviceId: identity?.pub ? deriveHostId(identity.pub) : mbCfg.mobileDeviceId,
+        };
+        const mailbox = new OfflineMailboxClient({
+          config: effectiveCfg,
+          devicePriv: identity.priv,
+          devicePub: identity.pub,
+          devicePubB64: identity.pubB64,
+        });
+        const primaryCache = await loadHostCache(primary.hostId).catch(() => null);
+        const primaryStations = primaryCache?.bootstrap?.stations;
+        const defaultStationId = primaryStations?.find(s => s.ready)?.id;
+
+        await withTimeout(
+          drainWidgetQueuesToOfflineMailbox(mailbox, {
+            cachedTasks: primaryCache?.tasks,
+            defaultStationId,
+            onDispatchFollowup: async ({ syncKey, stationId, targetHostId, clientRequestId }) => {
+              await enqueuePendingOutbox({
+                clientRequestId,
+                action: 'mobile.dispatchTask',
                 syncKey,
-                ...(stationId ? { stationId } : {}),
-                ...(targetHostId ? { targetHostId } : {}),
-              },
-              spaceId: primary.spaceId,
-              createdAt: Date.now(),
-            });
-          },
-        }),
-        15_000,
-        'widget-sync-mailbox-drain',
-      ).catch(() => {});
-
-      const cursorKey = `${effectiveCfg.spaceId || primary.spaceId || primary.hostId}:${effectiveCfg.epoch}:${effectiveCfg.mailboxKind}`;
-      const cursorCache = await loadMailboxCursorCache(cursorKey).catch(() => null);
-      const [snap, freshPeers] = await Promise.all([
-        withTimeout(
-          mailbox.fetchSnapshotTasks({
-            cache: cursorCache,
-            onCacheUpdate: async nextCache => {
-              await saveMailboxCursorCache(cursorKey, nextCache).catch(() => {});
+                payload: {
+                  taskId: syncKey,
+                  syncKey,
+                  ...(stationId ? { stationId } : {}),
+                  ...(targetHostId ? { targetHostId } : {}),
+                },
+                spaceId: primary.spaceId,
+                createdAt: Date.now(),
+              });
             },
           }),
-          25_000,
-          'widget-sync-mailbox',
-        ),
-        withTimeout(mailbox.fetchPeerProfiles(), 10_000, 'widget-sync-mailbox-peers').catch(
-          () => [] as MobileSpacePeer[],
-        ),
-      ]);
-      if (snap.tasks.length > 0) {
-        const primaryHolidays = primaryCache?.bootstrap?.calendarHolidays;
-        const offlineAliases =
-          snap.memberAliases ||
-          primaryCache?.bootstrap?.syncSpace?.memberAliases ||
-          primaryCache?.bootstrap?.memberAliases;
-        const offlinePeers = applyMemberAliasesToPeers(
-          resolveOfflineWidgetPeers(freshPeers, primaryCache?.bootstrap?.syncSpace?.peers),
-          offlineAliases,
-        );
-        if (primaryHolidays) {
-          setDynamicStatutoryDays(primaryHolidays);
-        }
-        await Promise.all([
-          syncTasksToHomeWidget(snap.tasks, primaryStations, {
-            online: false,
-            ...(primaryHolidays ? { holidays: primaryHolidays } : {}),
-            ...(offlinePeers.length > 0 ? { peers: offlinePeers } : {}),
-            ...(offlineAliases ? { memberAliases: offlineAliases } : {}),
-          }),
-          saveHostCache(primary.hostId, { tasks: snap.tasks }).catch(() => {}),
+          15_000,
+          'widget-sync-mailbox-drain',
+        ).catch(() => {});
+
+        const cursorKey = `${effectiveCfg.spaceId || primary.spaceId || primary.hostId}:${effectiveCfg.epoch}:${effectiveCfg.mailboxKind}`;
+        const cursorCache = await loadMailboxCursorCache(cursorKey).catch(() => null);
+        const [snap, freshPeers] = await Promise.all([
+          withTimeout(
+            mailbox.fetchSnapshotTasks({
+              cache: cursorCache,
+              onCacheUpdate: async nextCache => {
+                await saveMailboxCursorCache(cursorKey, nextCache).catch(() => {});
+              },
+            }),
+            25_000,
+            'widget-sync-mailbox',
+          ),
+          withTimeout(mailbox.fetchPeerProfiles(), 10_000, 'widget-sync-mailbox-peers').catch(
+            () => [] as MobileSpacePeer[],
+          ),
         ]);
+        if (snap.tasks.length > 0) {
+          const primaryHolidays = primaryCache?.bootstrap?.calendarHolidays;
+          const offlineAliases =
+            snap.memberAliases ||
+            primaryCache?.bootstrap?.syncSpace?.memberAliases ||
+            primaryCache?.bootstrap?.memberAliases;
+          const offlinePeers = applyMemberAliasesToPeers(
+            resolveOfflineWidgetPeers(freshPeers, primaryCache?.bootstrap?.syncSpace?.peers),
+            offlineAliases,
+          );
+          if (primaryHolidays) {
+            setDynamicStatutoryDays(primaryHolidays);
+          }
+          await Promise.all([
+            syncTasksToHomeWidget(snap.tasks, primaryStations, {
+              online: false,
+              ...(primaryHolidays ? { holidays: primaryHolidays } : {}),
+              ...(offlinePeers.length > 0 ? { peers: offlinePeers } : {}),
+              ...(offlineAliases ? { memberAliases: offlineAliases } : {}),
+            }),
+            saveHostCache(primary.hostId, { tasks: snap.tasks }).catch(() => {}),
+          ]);
+        }
       }
+    } catch {
+      // Silent background failure — keep existing cached widget tasks intact
     }
   } catch {
-    // Silent background failure — keep existing cached widget tasks intact
+    // Silent background failure — never propagate unhandled rejection to HeadlessJS
   }
 }
 
@@ -332,18 +336,29 @@ let pendingResyncReason: string | null = null;
 export async function runWidgetBackgroundSync(taskData?: { reason?: string }): Promise<void> {
   const reason = String(taskData?.reason || 'background');
   if (inFlightSync) {
-    // Remember the latest mid-flight trigger (e.g. a widget_action tap) so it runs once right after.
+    // Remember the latest mid-flight trigger (e.g. a widget_action tap) so it runs right after.
     pendingResyncReason = reason;
     return inFlightSync;
   }
   const job = (async () => {
-    await runSyncOnce(reason);
-    if (pendingResyncReason) {
+    let pass = 1;
+    try {
+      await runSyncOnce(reason);
+    } catch {
+      // Defensive guard: never allow an unhandled rejection to escape HeadlessJS
+    }
+    while (pendingResyncReason && pass < 3) {
       const followUp = pendingResyncReason;
       pendingResyncReason = null;
-      await runSyncOnce(followUp);
+      pass++;
+      try {
+        await runSyncOnce(followUp);
+      } catch {
+        // Defensive guard: never allow an unhandled rejection to escape HeadlessJS
+      }
     }
   })().finally(() => {
+    pendingResyncReason = null;
     if (inFlightSync === job) {
       inFlightSync = null;
     }
