@@ -63,13 +63,13 @@ func (s *Service) currentSelfHostName(ctx context.Context) string {
 	syncEng := s.syncEngine
 	connMgr := s.connect
 	s.codeReviewMu.Unlock()
-	if syncEng != nil {
-		if hn := strings.TrimSpace(syncEng.SelfHostName()); hn != "" {
+	if st := s.currentSyncStatus(ctx); st != nil {
+		if hn := strings.TrimSpace(st.HostName); hn != "" {
 			return hn
 		}
 	}
-	if st := s.currentSyncStatus(ctx); st != nil {
-		if hn := strings.TrimSpace(st.HostName); hn != "" {
+	if syncEng != nil {
+		if hn := strings.TrimSpace(syncEng.SelfHostName()); hn != "" {
 			return hn
 		}
 	}
@@ -122,13 +122,24 @@ func (s *Service) resolveTargetHostIdentity(ctx context.Context, rawTarget strin
 		for _, mem := range st.Members {
 			hid := strings.TrimSpace(mem.HostID)
 			if hid != "" && strings.EqualFold(hid, target) {
+				disp := fallbackNonEmpty(mem.CustomName, mem.HostName)
 				if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
-					return selfHostID, fallbackNonEmpty(mem.HostName, selfHostName), true
+					return selfHostID, fallbackNonEmpty(disp, selfHostName), true
 				}
-				return hid, fallbackNonEmpty(mem.HostName, hid), false
+				return hid, fallbackNonEmpty(disp, hid), false
 			}
 		}
-		// Pass 2: case-insensitive match by HostName.
+		// Pass 2: case-insensitive match by custom alias or HostName.
+		for aliasHostID, aliasName := range st.MemberAliases {
+			hid := strings.TrimSpace(aliasHostID)
+			an := strings.TrimSpace(aliasName)
+			if hid != "" && an != "" && strings.EqualFold(an, target) {
+				if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+					return selfHostID, an, true
+				}
+				return hid, an, false
+			}
+		}
 		for _, p := range st.Peers {
 			hid := strings.TrimSpace(p.HostID)
 			hn := strings.TrimSpace(p.HostName)
@@ -141,12 +152,14 @@ func (s *Service) resolveTargetHostIdentity(ctx context.Context, rawTarget strin
 		}
 		for _, mem := range st.Members {
 			hid := strings.TrimSpace(mem.HostID)
+			cn := strings.TrimSpace(mem.CustomName)
 			hn := strings.TrimSpace(mem.HostName)
-			if hid != "" && hn != "" && strings.EqualFold(hn, target) {
+			if hid != "" && ((cn != "" && strings.EqualFold(cn, target)) || (hn != "" && strings.EqualFold(hn, target))) {
+				disp := fallbackNonEmpty(cn, hn)
 				if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
-					return selfHostID, hn, true
+					return selfHostID, disp, true
 				}
-				return hid, hn, false
+				return hid, disp, false
 			}
 		}
 	}

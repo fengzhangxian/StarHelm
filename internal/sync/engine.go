@@ -419,8 +419,15 @@ func (e *Engine) SelfHostID() string {
 
 func (e *Engine) SelfHostName() string {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.hostName
+	hid := e.hostID
+	hn := e.hostName
+	e.mu.RUnlock()
+	if hid != "" {
+		if alias := resolveMemberAlias(e.effectiveMemberAliases(context.Background()), hid); alias != "" {
+			return alias
+		}
+	}
+	return hn
 }
 
 func (e *Engine) SpaceID() string {

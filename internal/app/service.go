@@ -5642,8 +5642,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if selfHostID == "" {
 				selfHostID = strings.TrimSpace(syncStatus.HostID)
 			}
-			if selfHostName == "" {
-				selfHostName = strings.TrimSpace(syncStatus.HostName)
+			if hn := strings.TrimSpace(syncStatus.HostName); hn != "" {
+				selfHostName = hn
 			}
 			if len(syncStatus.Peers) > 0 {
 				peers = append([]domain.SyncPeerProfile(nil), syncStatus.Peers...)
@@ -8827,8 +8827,8 @@ func (s *Service) openWidgetDispatchPreflight(ctx context.Context, taskIDs []str
 		if selfHostID == "" {
 			selfHostID = strings.TrimSpace(syncStatus.HostID)
 		}
-		if selfHostName == "" {
-			selfHostName = strings.TrimSpace(syncStatus.HostName)
+		if hn := strings.TrimSpace(syncStatus.HostName); hn != "" {
+			selfHostName = hn
 		}
 		if len(syncStatus.Peers) > 0 {
 			peers = append([]domain.SyncPeerProfile(nil), syncStatus.Peers...)

@@ -7583,8 +7583,21 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		}
 	})
 	for i := range tasks {
-		if tasks[i].Status == domain.StatusArchived {
+		isTerminalUnfocused := tasks[i].ID != focusedID &&
+			(tasks[i].Status == domain.StatusArchived || tasks[i].Status == domain.StatusDone || tasks[i].Status == domain.StatusCancelled)
+		if isTerminalUnfocused {
+			// Strip heavy body fields on unfocused terminal tasks (hydrated on demand via getTaskDetail);
+			// cuts real-world 750-task Snapshot JSON by ~10x (5.25MB -> ~500KB) while keeping all sidebar/filter/release/split metadata intact.
 			tasks[i].LiveScreen = ""
+			tasks[i].Description = ""
+			tasks[i].Summary = ""
+			tasks[i].SourceMedia = nil
+			tasks[i].Comments = nil
+			tasks[i].Fields = nil
+			tasks[i].SourceEvents = nil
+			tasks[i].ExtraNotes = ""
+			tasks[i].Files = nil
+			tasks[i].DismissedSourceSig = ""
 		} else if pScr, ok := pickerCopy[tasks[i].ID]; ok && pScr != "" {
 			// Preserve active TUI modals (/mcp, /model, /resume) across periodic Snapshot refreshes!
 			tasks[i].LiveScreen = pScr

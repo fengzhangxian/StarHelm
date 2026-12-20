@@ -848,6 +848,11 @@ func (m *Manager) SelfHostName(ctx context.Context) string {
 		return ""
 	}
 	if coord := m.getSyncCoordinator(); coord != nil {
+		if st := coord.Status(ctx); st != nil {
+			if hn := strings.TrimSpace(st.HostName); hn != "" {
+				return hn
+			}
+		}
 		if hn := strings.TrimSpace(coord.SelfHostName()); hn != "" {
 			return hn
 		}

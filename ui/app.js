@@ -3315,6 +3315,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (!Array.isArray(t.attachments) || t.attachments.length === 0) t.attachments = cached.attachments;
         if (!t.liveScreen && cached.liveScreen) t.liveScreen = cached.liveScreen;
         if (cached.activeCheckpoint && !t.activeCheckpoint) t.activeCheckpoint = cached.activeCheckpoint;
+        if (!t.description && cached.description) t.description = cached.description;
+        if (!t.summary && cached.summary) t.summary = cached.summary;
+        if ((!Array.isArray(t.sourceMedia) || t.sourceMedia.length === 0) && Array.isArray(cached.sourceMedia) && cached.sourceMedia.length > 0) t.sourceMedia = cached.sourceMedia;
+        if ((!Array.isArray(t.comments) || t.comments.length === 0) && Array.isArray(cached.comments) && cached.comments.length > 0) t.comments = cached.comments;
+        if ((!Array.isArray(t.fields) || t.fields.length === 0) && Array.isArray(cached.fields) && cached.fields.length > 0) t.fields = cached.fields;
+        if ((!Array.isArray(t.sourceEvents) || t.sourceEvents.length === 0) && Array.isArray(cached.sourceEvents) && cached.sourceEvents.length > 0) t.sourceEvents = cached.sourceEvents;
+        if (!t.extraNotes && cached.extraNotes) t.extraNotes = cached.extraNotes;
+        if ((!Array.isArray(t.files) || t.files.length === 0) && Array.isArray(cached.files) && cached.files.length > 0) t.files = cached.files;
         t._detailHydrated = true;
       } else {
         delete ui.hydratedTaskDetails[t.id];
@@ -12299,6 +12307,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           attachments: Array.isArray(full.attachments) ? full.attachments : [],
           liveScreen: String(full.liveScreen || ''),
           activeCheckpoint: full.activeCheckpoint || null,
+          description: String(full.description || ''),
+          summary: String(full.summary || ''),
+          sourceMedia: Array.isArray(full.sourceMedia) ? full.sourceMedia : [],
+          comments: Array.isArray(full.comments) ? full.comments : [],
+          fields: Array.isArray(full.fields) ? full.fields : [],
+          sourceEvents: Array.isArray(full.sourceEvents) ? full.sourceEvents : [],
+          extraNotes: String(full.extraNotes || ''),
+          files: Array.isArray(full.files) ? full.files : [],
           updatedAt: String(full.updatedAt || t.updatedAt || ''),
         };
         ui.hydratedTaskDetails[tid] = entry;
@@ -12314,6 +12330,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           cur.attachments = entry.attachments;
           cur.liveScreen = entry.liveScreen;
           if (entry.activeCheckpoint && !cur.activeCheckpoint) cur.activeCheckpoint = entry.activeCheckpoint;
+          if (entry.description) cur.description = entry.description;
+          if (entry.summary) cur.summary = entry.summary;
+          if (entry.sourceMedia.length) cur.sourceMedia = entry.sourceMedia;
+          if (entry.comments.length) cur.comments = entry.comments;
+          if (entry.fields.length) cur.fields = entry.fields;
+          if (entry.sourceEvents.length) cur.sourceEvents = entry.sourceEvents;
+          if (entry.extraNotes) cur.extraNotes = entry.extraNotes;
+          if (entry.files.length) cur.files = entry.files;
           cur._detailHydrated = true;
         }
       }
