@@ -157,7 +157,8 @@ type Manager struct {
 	cachedRoutesLAN     bool
 	cachedRoutesTS      bool
 	cachedRoutesValid   bool
-	relayURL            string
+	relayURL         string
+	allowRelay       bool
 	relayEndpointURL string
 	relayConnected   bool
 	relayError       string
@@ -491,8 +492,10 @@ func (m *Manager) applyFromSettings(ctx context.Context) {
 	m.mu.Lock()
 	alreadyRunning := m.running
 	prevRelay := m.relayURL
+	prevAllowRelay := m.allowRelay
 	prevPort := m.boundPort
 	m.relayURL = cc.RelayURL
+	m.allowRelay = cc.AllowRelay
 	if cc.HostName != "" {
 		m.hostName = cc.HostName
 	}
@@ -501,7 +504,7 @@ func (m *Manager) applyFromSettings(ctx context.Context) {
 	if !alreadyRunning || (cc.PreferredPort != 0 && prevPort != 0 && prevPort != cc.PreferredPort) {
 		m.stopServices()
 		m.startServices(cc)
-	} else if prevRelay != cc.RelayURL {
+	} else if prevRelay != cc.RelayURL || prevAllowRelay != cc.AllowRelay {
 		m.triggerTunnelReconnect()
 	} else {
 		m.refreshLocalRoutesAndSync(cc)
@@ -611,6 +614,7 @@ func (m *Manager) startServices(cc domain.ConnectConfig) {
 	m.cachedRoutesTS = cc.AllowTailscale
 	m.cachedRoutesValid = true
 	m.relayURL = cc.RelayURL
+	m.allowRelay = cc.AllowRelay
 	m.relayConnected = false
 	m.relayError = ""
 	m.mu.Unlock()
@@ -638,6 +642,7 @@ func (m *Manager) stopServices() {
 	m.cachedLocalRoutes = nil
 	m.cachedRoutesValid = false
 	m.relaySession = nil
+	m.allowRelay = false
 	m.relayConnected = false
 	m.relayError = ""
 	m.relayEndpointURL = ""
@@ -684,6 +689,17 @@ func (m *Manager) stopServices() {
 	}
 }
 
+// WakeTunnel signals the outbound relay tunnel loop to re-read settings immediately.
+func (m *Manager) WakeTunnel() {
+	if m == nil {
+		return
+	}
+	select {
+	case m.wakeTunnelCh <- struct{}{}:
+	default:
+	}
+}
+
 func (m *Manager) triggerTunnelReconnect() {
 	m.mu.RLock()
 	ySess := m.relaySession
@@ -691,10 +707,7 @@ func (m *Manager) triggerTunnelReconnect() {
 	if ySess != nil {
 		_ = ySess.Close()
 	}
-	select {
-	case m.wakeTunnelCh <- struct{}{}:
-	default:
-	}
+	m.WakeTunnel()
 }
 
 // IsEnabled reports whether StarHelm Connect is currently running and accepting mobile/peer connections.
@@ -1179,12 +1192,17 @@ func (m *Manager) SyncSpaceMembers(ctx context.Context, group domain.SyncSpaceGr
 
 // --- Outbound Pure-Go Tunnel Client (WSS + yamux + 15s Heartbeat + Sleep/Wake + Interface Watcher) ---
 
+const (
+	connectNetworkWatchInterval = 15 * time.Second
+	connectSleepWakeGap         = 35 * time.Second
+)
+
 func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 	// Monitor OS network interface changes (VPN connect/disconnect, Wi-Fi switches) & laptop sleep/wake
 	go func() {
 		lastFP := InterfaceFingerprint()
 		lastTick := time.Now()
-		tk := time.NewTicker(5 * time.Second)
+		tk := time.NewTicker(connectNetworkWatchInterval)
 		defer tk.Stop()
 		for {
 			select {
@@ -1194,7 +1212,7 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 				wallGap := now.Sub(lastTick)
 				lastTick = now
 				fp := InterfaceFingerprint()
-				if wallGap > 25*time.Second || (fp != "" && fp != lastFP) {
+				if wallGap > connectSleepWakeGap || (fp != "" && fp != lastFP) {
 					lastFP = fp
 					if cfg, err := m.store.LoadSettings(ctx); err == nil {
 						m.refreshLocalRoutesAndSync(cfg.EffectiveConnectConfig())
@@ -1221,7 +1239,6 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-m.wakeTunnelCh:
-			case <-time.After(10 * time.Second):
 			}
 			continue
 		}

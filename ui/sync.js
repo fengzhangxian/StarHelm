@@ -386,6 +386,100 @@
     return false;
   }
 
+  function canSelfAutoInstall(core) {
+    const upd = (core || C())?.ui?.updateInfo;
+    if (!upd) return true;
+    return Boolean(upd.assetUrl) && upd.installKind !== 'browser_only';
+  }
+
+  function reconcileMultiUpdateFeedback(res) {
+    const peers = Array.isArray(res?.peers) ? res.peers : [];
+    const now = Date.now();
+    const activeLiveStates = new Set(['downloading', 'installing', 'restarting']);
+    for (const p of peers) {
+      if (!p?.hostId) continue;
+      const fb = S.multiUpdateHostFeedback[p.hostId];
+      if (!fb) continue;
+      const fbAt = Number(fb.at || 0);
+      const fbStatus = String(fb.status || '').toLowerCase();
+      const liveState = String(p.updateState || '').toLowerCase();
+      const backendUpdatedMs = Date.parse(p.updateUpdatedAt || '') || 0;
+      if (!p.needsUpdate || (fbAt > 0 && (now - fbAt) >= 5 * 60 * 1000)) {
+        delete S.multiUpdateHostFeedback[p.hostId];
+        continue;
+      }
+      if (activeLiveStates.has(liveState)) {
+        delete S.multiUpdateHostFeedback[p.hostId];
+        continue;
+      }
+      if (fbStatus === 'downloading' || fbStatus === 'queued_mailbox') {
+        if (backendUpdatedMs > 0 && backendUpdatedMs > fbAt + 2000 && liveState && liveState !== 'idle') {
+          delete S.multiUpdateHostFeedback[p.hostId];
+        }
+      } else if (fbStatus !== 'manual_install' && liveState && liveState !== 'idle') {
+        delete S.multiUpdateHostFeedback[p.hostId];
+      }
+    }
+  }
+
+  function onUpdateProgress(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    const selfHostId = String(S.status?.hostId || S.multiUpdate?.peers?.find(p => p.isSelf)?.hostId || '').trim();
+    const stg = String(payload.stage || '').toLowerCase();
+    const pct = Math.max(0, Math.min(100, Number(payload.percent) || 0));
+    if (selfHostId) {
+      if (stg === 'downloading') {
+        S.multiUpdateHostFeedback[selfHostId] = {
+          status: 'downloading',
+          channel: 'local',
+          progress: pct,
+          message: String(payload.message || '正在下载本机更新…'),
+          at: Date.now(),
+        };
+      } else if (stg === 'verifying' || stg === 'extracting' || stg === 'installing') {
+        S.multiUpdateHostFeedback[selfHostId] = {
+          status: 'installing',
+          channel: 'local',
+          progress: 100,
+          message: String(payload.message || '正在安装本机更新…'),
+          at: Date.now(),
+        };
+      } else if (stg === 'manual_install' || (stg === 'done' && payload.needExit === false)) {
+        S.multiUpdateHostFeedback[selfHostId] = {
+          status: 'manual_install',
+          channel: 'local',
+          progress: 100,
+          message: String(payload.message || '已打开安装包，请按系统提示完成安装'),
+          at: Date.now(),
+        };
+      } else if (stg === 'done') {
+        S.multiUpdateHostFeedback[selfHostId] = {
+          status: 'restarting',
+          channel: 'local',
+          progress: 100,
+          message: String(payload.message || '安装重启中…'),
+          at: Date.now(),
+        };
+      } else if (stg === 'error') {
+        const msg = String(payload.message || '本机更新失败');
+        S.multiUpdateHostFeedback[selfHostId] = {
+          status: 'failed',
+          channel: 'local',
+          message: msg,
+          error: msg,
+          at: Date.now(),
+        };
+      }
+    }
+    if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
+      const hasFill = Boolean(document.querySelector('#settingsPane [data-multi-self-prog-fill]'));
+      const needsBar = stg === 'downloading' || stg === 'verifying' || stg === 'extracting' || stg === 'installing' || (stg === 'done' && payload.needExit !== false);
+      if (needsBar !== hasFill || stg === 'manual_install' || stg === 'error' || stg === 'done') {
+        rerender(true);
+      }
+    }
+  }
+
   function startMultiUpdatePolling() {
     if (S.multiUpdatePollTimer) return;
     S.multiUpdatePollTicks = 0;
@@ -404,17 +498,7 @@
         if (res && typeof res === 'object') {
           S.multiUpdate = res;
           syncMultiUpdateToApp(res);
-          // Clear transient optimistic feedback once peer profile reports live state or reached latest version.
-          const peers = Array.isArray(res.peers) ? res.peers : [];
-          for (const p of peers) {
-            if (!p?.hostId) continue;
-            const liveState = String(p.updateState || '').toLowerCase();
-            if (!p.needsUpdate || (liveState && liveState !== 'idle')) {
-              if (S.multiUpdateHostFeedback[p.hostId]?.status !== 'queued_mailbox' || !p.needsUpdate || (liveState && liveState !== 'idle')) {
-                delete S.multiUpdateHostFeedback[p.hostId];
-              }
-            }
-          }
+          reconcileMultiUpdateFeedback(res);
           if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
         }
       } catch (_) {
@@ -441,6 +525,7 @@
   function setMultiUpdateInfo(res) {
     if (!res || typeof res !== 'object') return;
     S.multiUpdate = res;
+    reconcileMultiUpdateFeedback(res);
     if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
       rerender(true);
     }
@@ -459,6 +544,7 @@
       if (res && typeof res === 'object') {
         S.multiUpdate = res;
         syncMultiUpdateToApp(res);
+        reconcileMultiUpdateFeedback(res);
         if (!silent) {
           const cnt = Number(res.updatableCount || 0);
           if (res.checkWarning) {
@@ -503,12 +589,47 @@
     const activeRuns = Number(mPeer?.activeRuns ?? peer?.activeRuns ?? 0) || 0;
 
     // Prefer live peer/multiUpdate state, falling back to recent optimistic trigger feedback.
+    const coreUi = C()?.ui;
     let state = String(mPeer?.updateState || peer?.updateState || '').trim().toLowerCase();
     let progress = Number(mPeer?.updateProgress ?? peer?.updateProgress ?? 0) || 0;
     let errMsg = String(mPeer?.updateError || peer?.updateError || '').trim();
-    if ((!state || state === 'idle') && fb && (Date.now() - Number(fb.at || 0)) < 5 * 60 * 1000) {
-      state = String(fb.status || '').toLowerCase();
+    const fbAt = Number(fb?.at || 0);
+    const fbFresh = Boolean(fb && fbAt > 0 && (Date.now() - fbAt) < 5 * 60 * 1000);
+    const fbStatus = fbFresh ? String(fb?.status || '').toLowerCase() : '';
+    const fbIsOptimistic = fbFresh && (fbStatus === 'downloading' || fbStatus === 'queued_mailbox');
+    const backendUpdatedMs = Date.parse(mPeer?.updateUpdatedAt || peer?.updateUpdatedAt || '') || 0;
+    const fbNewerThanBackend = !backendUpdatedMs || backendUpdatedMs <= fbAt + 2000;
+    let feedbackMsg = fbFresh ? String(fb?.message || '').trim() : '';
+
+    if (isSelf && (coreUi?.updateInstalling || coreUi?.updateProgress)) {
+      const stg = String(coreUi?.updateProgress?.stage || '').toLowerCase();
+      if (stg === 'downloading' || (coreUi?.updateInstalling && !stg)) {
+        state = 'downloading';
+        progress = Number(coreUi?.updateProgress?.percent || progress || 0) || 0;
+      } else if (stg === 'verifying' || stg === 'extracting' || stg === 'installing') {
+        state = 'installing';
+        progress = 100;
+      } else if (stg === 'manual_install' || (stg === 'done' && coreUi?.updateProgress?.needExit === false)) {
+        state = 'manual_install';
+        progress = 100;
+        if (!feedbackMsg && coreUi?.updateProgress?.message) feedbackMsg = String(coreUi.updateProgress.message);
+      } else if (stg === 'done') {
+        state = needsUpdate ? 'restarting' : 'up_to_date';
+        progress = 100;
+      } else if (stg === 'error') {
+        state = 'failed';
+        if (!errMsg && coreUi?.updateProgress?.message) errMsg = String(coreUi.updateProgress.message);
+      }
+    }
+
+    if ((!state || state === 'idle') && fbFresh) {
+      state = fbStatus;
+      if (!progress && Number(fb.progress || 0) > 0) progress = Number(fb.progress || 0);
       if (!errMsg && fb.error) errMsg = String(fb.error);
+    } else if ((state === 'failed' || state === 'busy') && fbIsOptimistic && fbNewerThanBackend) {
+      state = fbStatus;
+      progress = Number(fb.progress || 0) || 0;
+      errMsg = fb.error ? String(fb.error) : '';
     }
     if (!isSelf && !supportsRemoteUpdate && needsUpdate) {
       state = 'unsupported_version';
@@ -517,19 +638,25 @@
     }
     const isUpgrading = state === 'downloading' || state === 'installing' || state === 'restarting' || state === 'queued_mailbox';
     const isProgressing = state === 'downloading' || state === 'installing' || state === 'restarting';
+    const selfCanAuto = !isSelf || canSelfAutoInstall(C());
+    const canAutoInstall = isSelf ? selfCanAuto : supportsRemoteUpdate;
+    const canAutoUpgrade = needsUpdate && canAutoInstall && !isUpgrading;
     return {
       hostId,
+      isSelf,
       isDesktop: String(member?.role || '') !== 'mobile_client',
       appVer,
       latestVer,
       needsUpdate,
       supportsRemoteUpdate,
+      canAutoInstall,
+      canAutoUpgrade,
       remoteUpdateHint,
       activeRuns,
       state,
       progress: Math.max(0, Math.min(100, progress)),
       errMsg,
-      feedbackMsg: fb?.message || '',
+      feedbackMsg,
       online: isSelf || Boolean(mPeer?.online ?? peer?.online),
       isUpgrading,
       isProgressing,
@@ -538,25 +665,28 @@
 
   function renderMemberUpdatePill(u) {
     if (!u.isDesktop) return '';
+    const selfAttr = u.isSelf ? ' data-multi-self-pill="1"' : '';
     switch (u.state) {
       case 'downloading':
-        return `<span class="sync-upd-pill is-active">${u.progress > 0 ? `下载中 ${u.progress}%` : '准备下载…'}</span>`;
+        return `<span class="sync-upd-pill is-active"${selfAttr}>${u.progress > 0 ? `下载中 ${u.progress}%` : '准备下载…'}</span>`;
       case 'installing':
       case 'restarting':
-        return `<span class="sync-upd-pill is-active">安装重启中…</span>`;
+        return `<span class="sync-upd-pill is-active"${selfAttr}>安装重启中…</span>`;
+      case 'manual_install':
+        return `<span class="sync-upd-pill is-ok"${selfAttr} title="${esc(u.feedbackMsg || '已打开安装包，请按系统提示完成安装')}">已打开安装包</span>`;
       case 'queued_mailbox':
         return `<span class="sync-upd-pill is-mailbox" title="${esc(u.feedbackMsg || '已通过加密同步信箱下发更新指令，对方上线后自动升级')}">已发信箱等待上线</span>`;
       case 'unsupported_version':
         return `<span class="sync-upd-pill is-warn" title="${esc(u.remoteUpdateHint || '当前版本暂不支持远程自动升级，请先在该电脑手动升级到 v0.1.223+')}">需手动升至 v0.1.223+</span>`;
       case 'busy':
-        return `<span class="sync-upd-pill is-warn" title="${esc(u.errMsg || u.feedbackMsg || '存在运行中任务，可强制更新')}">${u.activeRuns > 0 ? `运行中 ${u.activeRuns} 项` : '运行中待确认'}</span>`;
+        return `<span class="sync-upd-pill is-warn"${selfAttr} title="${esc(u.errMsg || u.feedbackMsg || '存在运行中任务，可强制更新')}">${u.activeRuns > 0 ? `运行中 ${u.activeRuns} 项` : '运行中待确认'}</span>`;
       case 'failed':
-        return `<span class="sync-upd-pill is-err" title="${esc(u.errMsg || '升级失败')}">失败</span>`;
+        return `<span class="sync-upd-pill is-err"${selfAttr} title="${esc(u.errMsg || '升级失败')}">失败</span>`;
       case 'up_to_date':
-        return `<span class="sync-upd-pill is-ok">✓ 已最新</span>`;
+        return `<span class="sync-upd-pill is-ok"${selfAttr}>✓ 已最新</span>`;
       default:
         if (u.needsUpdate && u.latestVer) {
-          return `<span class="sync-upd-pill is-avail">待更新</span>`;
+          return `<span class="sync-upd-pill is-avail"${selfAttr}>待更新</span>`;
         }
         return '';
     }
@@ -575,7 +705,13 @@
       if (activeStates.has(liveSt) || activeStates.has(fbSt)) return false;
       return force || Number(p.activeRuns || 0) === 0;
     });
-    const includeSelf = Boolean(multi.selfNeedsUpdate);
+    const selfPeer = peers.find(p => p.isSelf) || null;
+    const selfHostId = String(selfPeer?.hostId || S.status?.hostId || '').trim();
+    const selfLiveSt = String(selfPeer?.updateState || '').toLowerCase();
+    const selfFbSt = String(S.multiUpdateHostFeedback[selfHostId]?.status || '').toLowerCase();
+    const selfUpgrading = activeStates.has(selfLiveSt) || activeStates.has(selfFbSt) || Boolean(core?.ui?.updateInstalling);
+    const selfActiveRuns = Number(selfPeer?.activeRuns || 0) || 0;
+    const includeSelf = Boolean(multi.selfNeedsUpdate) && canSelfAutoInstall(core) && !selfUpgrading && (force || selfActiveRuns === 0);
     const targetVersion = String(multi.latestVersion || '').trim();
 
     if (targetRemote.length === 0 && !includeSelf) {
@@ -626,15 +762,76 @@
         if (targetRemote.length > 0) {
           await new Promise(r => setTimeout(r, 700));
         }
-        S.multiUpdateHostFeedback[S.status?.hostId || ''] = {
-          status: 'downloading',
-          channel: 'local',
-          message: '正在下载并安装本机更新…',
-          at: Date.now(),
-        };
+        if (selfHostId) {
+          S.multiUpdateHostFeedback[selfHostId] = {
+            status: 'downloading',
+            channel: 'local',
+            progress: 0,
+            message: '正在下载并安装本机更新…',
+            at: Date.now(),
+          };
+        }
+        if (core?.ui) {
+          core.ui.updateInstalling = true;
+          core.ui.updateError = '';
+          core.ui.updateProgress = {
+            stage: 'downloading',
+            percent: 0,
+            message: targetRemote.length > 0 ? '远端已下发，正在下载本机更新...' : '正在下载本机更新...',
+          };
+        }
+        startMultiUpdatePolling();
         rerender(true);
-        core.toast?.('远端指令已发出，即将启动本机更新…', 'ok');
-        await core.callBackend('downloadAndInstallUpdate', {});
+        core.toast?.(targetRemote.length > 0 ? '远端指令已发出，即将启动本机更新…' : '已启动本机下载并安装更新…', 'ok');
+        try {
+          const selfRes = await core.callBackend('downloadAndInstallUpdate', {});
+          if (selfRes?.needExit === false) {
+            const msg = selfRes?.message || '已打开安装包，请按系统提示完成安装';
+            if (core?.ui) core.ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: msg };
+            if (selfHostId) {
+              S.multiUpdateHostFeedback[selfHostId] = {
+                status: 'manual_install',
+                channel: 'local',
+                progress: 100,
+                message: msg,
+                at: Date.now(),
+              };
+            }
+            core.toast?.(msg, 'ok');
+          } else {
+            const msg = selfRes?.message || '本机更新已启动';
+            if (core?.ui) core.ui.updateProgress = { stage: 'done', percent: 100, needExit: true, message: msg };
+            if (selfHostId) {
+              S.multiUpdateHostFeedback[selfHostId] = {
+                status: 'restarting',
+                channel: 'local',
+                progress: 100,
+                message: msg,
+                at: Date.now(),
+              };
+            }
+            core.toast?.(msg, 'ok');
+          }
+        } catch (selfErr) {
+          const errMsg = String(selfErr?.message || selfErr || '下载更新失败');
+          if (core?.ui) {
+            core.ui.updateError = errMsg;
+            core.ui.updateProgress = null;
+          }
+          if (selfHostId) {
+            S.multiUpdateHostFeedback[selfHostId] = {
+              status: 'failed',
+              channel: 'local',
+              message: errMsg,
+              error: errMsg,
+              at: Date.now(),
+            };
+          }
+          core.toast?.('本机更新失败：' + errMsg, 'warn');
+          rerender(true);
+        } finally {
+          if (core?.ui) core.ui.updateInstalling = false;
+        }
       }
     } catch (err) {
       core.toast?.('多端一键更新失败：' + (err?.message || err), 'warn');
@@ -946,7 +1143,7 @@
             const mViews = desktopMembers.map(m => resolveMemberUpdateView(m, peerByID.get(m.hostId), m.hostId === st.hostId, S.multiUpdate));
             const upgradingCnt = mViews.filter(v => v.isUpgrading).length;
             const doneCnt = mViews.filter(v => v.state === 'up_to_date').length;
-            const actionableCnt = mViews.filter(v => v.needsUpdate && v.supportsRemoteUpdate && !v.isUpgrading).length;
+            const actionableCnt = mViews.filter(v => v.canAutoUpgrade).length;
             const allLatest = Boolean(S.multiUpdate) && mViews.length > 0 && mViews.every(v => v.state === 'up_to_date');
             let updAllBtn = '';
             if (S.multiUpdateTriggering) {
@@ -970,13 +1167,22 @@
           })()}
 
           ${S.multiUpdateConfirmOpen ? (() => {
-            const busyPeers = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => !p.isSelf && p.needsUpdate && p.supportsRemoteUpdate !== false && Number(p.activeRuns || 0) > 0);
-            const idleCount = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => p.needsUpdate && p.supportsRemoteUpdate !== false && (p.isSelf || Number(p.activeRuns || 0) === 0)).length;
+            const activeStates = new Set(['downloading', 'installing', 'restarting', 'queued_mailbox']);
+            const selfCanAuto = canSelfAutoInstall(C());
+            const eligiblePeers = (Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : []).filter(p => {
+              if (!p?.needsUpdate) return false;
+              if (p.isSelf ? !selfCanAuto : p.supportsRemoteUpdate === false) return false;
+              const liveSt = String(p.updateState || '').toLowerCase();
+              const fbSt = String(S.multiUpdateHostFeedback[p.hostId]?.status || '').toLowerCase();
+              return !activeStates.has(liveSt) && !activeStates.has(fbSt);
+            });
+            const busyPeers = eligiblePeers.filter(p => Number(p.activeRuns || 0) > 0);
+            const idleCount = eligiblePeers.filter(p => Number(p.activeRuns || 0) === 0).length;
             return `
               <div class="sync-upd-confirm-bar">
                 <div class="sync-upd-confirm-txt">
                   <strong>部分电脑正在执行任务</strong>
-                  <span>${esc(busyPeers.map(p => `${resolveCustomHostName(p.hostId, { syncStatus: st }, p.hostName) || p.hostId}（${p.activeRuns} 个运行中）`).join('、'))} 正在跑任务，重启会暂存可续接会话。请选择更新策略：</span>
+                  <span>${esc(busyPeers.map(p => `${resolveCustomHostName(p.hostId, { syncStatus: st }, p.hostName) || p.hostId}${p.isSelf ? '（本机）' : ''}（${p.activeRuns} 个运行中）`).join('、'))} 正在跑任务，重启会暂存可续接会话。请选择更新策略：</span>
                 </div>
                 <div class="sync-btn-row">
                   ${idleCount > 0 ? `<button type="button" class="btn primary" data-sync-update-all-confirm="idle"${S.multiUpdateTriggering ? ' disabled' : ''}>仅更新空闲电脑 (${idleCount}台)</button>` : ''}
@@ -1056,7 +1262,7 @@
               const isRenaming = Boolean(S.renamingHostId && String(S.renamingHostId).trim().toLowerCase() === String(m.hostId || '').trim().toLowerCase());
               const uView = resolveMemberUpdateView(m, peer, isSelf, S.multiUpdate);
               const isHostTriggering = S.multiUpdateHostBusyId === m.hostId;
-              const showUpdBtn = !isRenaming && uView.isDesktop && uView.supportsRemoteUpdate && !uView.isUpgrading && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
+              const showUpdBtn = !isRenaming && uView.isDesktop && uView.canAutoInstall && !uView.isUpgrading && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
               const forceMode = uView.state === 'busy' || (!isSelf && uView.activeRuns > 0);
               const updBtnLabel = isHostTriggering
                 ? '下发中…'
@@ -1064,7 +1270,8 @@
               const verDiffChip = uView.needsUpdate && uView.latestVer && uView.appVer
                 ? `<span class="cr-mono-chip">${esc(uView.appVer)} → v${esc(uView.latestVer)}</span>`
                 : (uView.appVer ? `<span class="cr-mono-chip">${esc(uView.appVer)}</span>` : '');
-              const progWidth = uView.state === 'downloading' ? Math.max(4, Math.min(100, uView.progress || 0)) : 100;
+              const isIndet = uView.state !== 'downloading' || uView.progress <= 0;
+              const progWidth = uView.state === 'downloading' ? (uView.progress > 0 ? Math.max(4, Math.min(100, uView.progress)) : 100) : 100;
               return `
                 <div class="sync-member-row${uView.isProgressing ? ' has-prog' : ''}${isRenaming ? ' is-renaming' : ''}">
                   <div class="sync-member-l">
@@ -1092,12 +1299,12 @@
                       <button type="button" class="btn primary" data-sync-rename-save="${esc(m.hostId)}"${S.renamingSaving ? ' disabled' : ''}>${S.renamingSaving ? '保存中…' : '保存'}</button>
                       <button type="button" class="btn" data-sync-rename-cancel="1"${S.renamingSaving ? ' disabled' : ''}>取消</button>
                     ` : `
-                      <button type="button" class="btn" data-sync-rename="${esc(m.hostId)}"${S.busy || S.renamingSaving ? ' disabled' : ''}>改名</button>
-                      ${showUpdBtn ? `<button type="button" class="btn${forceMode ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${forceMode ? '1' : '0'}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
-                      ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
+                      <button type="button" class="btn" data-sync-rename="${esc(m.hostId)}" aria-label="改名 ${esc(displayName)}"${S.busy || S.renamingSaving ? ' disabled' : ''}>改名</button>
+                      ${showUpdBtn ? `<button type="button" class="btn${forceMode ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${forceMode ? '1' : '0'}" aria-label="更新 ${esc(displayName)}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
+                      ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}" aria-label="吊销 ${esc(displayName)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
                     `}
                   </div>
-                  ${uView.isProgressing ? `<div class="multi-row-prog"><div class="multi-row-prog-fill${uView.state !== 'downloading' ? ' is-indeterminate' : ''}" style="width:${progWidth}%"></div></div>` : ''}
+                  ${uView.isProgressing ? `<div class="multi-row-prog"><div class="multi-row-prog-fill${isIndet ? ' is-indeterminate' : ''}"${isSelf ? ' data-multi-self-prog-fill="1"' : ''} style="width:${progWidth}%"></div></div>` : ''}
                 </div>`;
             }).join('')}
           </div>
@@ -2236,8 +2443,17 @@
           await checkMultiHostUpdates({ silent: false, forceRefresh: false });
         }
         const peers = Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : [];
-        const hasBusyRemote = peers.some(p => !p.isSelf && p.needsUpdate && p.supportsRemoteUpdate !== false && Number(p.activeRuns || 0) > 0);
-        if (hasBusyRemote) {
+        const activeStates = new Set(['downloading', 'installing', 'restarting', 'queued_mailbox']);
+        const selfCanAuto = canSelfAutoInstall(core);
+        const hasBusy = peers.some(p => {
+          if (!p?.needsUpdate) return false;
+          if (p.isSelf ? !selfCanAuto : p.supportsRemoteUpdate === false) return false;
+          const liveSt = String(p.updateState || '').toLowerCase();
+          const fbSt = String(S.multiUpdateHostFeedback[p.hostId]?.status || '').toLowerCase();
+          if (activeStates.has(liveSt) || activeStates.has(fbSt)) return false;
+          return Number(p.activeRuns || 0) > 0;
+        });
+        if (hasBusy) {
           S.multiUpdateConfirmOpen = true;
           rerender(true);
           return;
@@ -2273,12 +2489,41 @@
             S.multiUpdateHostFeedback[hostId] = {
               status: 'downloading',
               channel: 'local',
+              progress: 0,
               message: '正在下载并安装本机更新…',
               at: Date.now(),
             };
+            if (core?.ui) {
+              core.ui.updateInstalling = true;
+              core.ui.updateError = '';
+              core.ui.updateProgress = { stage: 'downloading', percent: 0, message: '正在下载本机更新...' };
+            }
+            startMultiUpdatePolling();
             rerender(true);
             core.toast?.('已启动本机下载并安装更新', 'ok');
-            await core.callBackend('downloadAndInstallUpdate', {});
+            const res = await core.callBackend('downloadAndInstallUpdate', {});
+            if (res?.needExit === false) {
+              const msg = res?.message || '已打开安装包，请按系统提示完成安装';
+              if (core?.ui) core.ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: msg };
+              S.multiUpdateHostFeedback[hostId] = {
+                status: 'manual_install',
+                channel: 'local',
+                progress: 100,
+                message: msg,
+                at: Date.now(),
+              };
+              core.toast?.(msg, 'ok');
+            } else {
+              const msg = res?.message || '本机更新已启动';
+              if (core?.ui) core.ui.updateProgress = { stage: 'done', percent: 100, needExit: true, message: msg };
+              S.multiUpdateHostFeedback[hostId] = {
+                status: 'restarting',
+                channel: 'local',
+                progress: 100,
+                message: msg,
+                at: Date.now(),
+              };
+            }
           } else {
             const res = await core.callBackend('triggerRemotePeerUpdate', { hostId, targetVersion, force });
             S.multiUpdateHostFeedback[hostId] = {
@@ -2300,13 +2545,20 @@
             }
           }
         } catch (err) {
+          const errMsg = String(err?.message || err);
+          if (isSelf && core?.ui) {
+            core.ui.updateError = errMsg;
+            core.ui.updateProgress = null;
+          }
           S.multiUpdateHostFeedback[hostId] = {
             status: 'failed',
-            error: String(err?.message || err),
+            message: errMsg,
+            error: errMsg,
             at: Date.now(),
           };
-          core.toast?.('触发更新失败：' + (err?.message || err), 'warn');
+          core.toast?.('触发更新失败：' + errMsg, 'warn');
         } finally {
+          if (isSelf && core?.ui) core.ui.updateInstalling = false;
           S.multiUpdateHostBusyId = '';
           if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
         }
@@ -2720,6 +2972,7 @@
     refreshStatus,
     checkMultiHostUpdates,
     setMultiUpdateInfo,
+    onUpdateProgress,
     onSettingsModalOpen,
     onSnapshotUpdated,
     onStatusRefreshed,

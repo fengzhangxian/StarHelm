@@ -2587,13 +2587,17 @@ func fallbackCheckResultFromPeers(curVer string, st *domain.SyncStatus) updater.
 }
 
 func (s *Service) runUpdaterDownloadAndInstall(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error) {
+	return s.runUpdaterDownloadAndInstallForVersion(ctx, "", onProgress)
+}
+
+func (s *Service) runUpdaterDownloadAndInstallForVersion(ctx context.Context, targetVersion string, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error) {
 	if s.updDownloadInstallFn != nil {
 		return s.updDownloadInstallFn(ctx, onProgress)
 	}
 	if s.upd == nil {
 		return updater.ApplyResult{}, errors.New("更新服务未初始化")
 	}
-	return s.upd.DownloadAndInstall(ctx, onProgress)
+	return s.upd.DownloadAndInstallForVersion(ctx, targetVersion, onProgress)
 }
 
 func (s *Service) countLocalActiveRuns(ctx context.Context) int {
@@ -2621,18 +2625,28 @@ func (s *Service) countLocalActiveRuns(ctx context.Context) int {
 
 func (s *Service) reportSelfUpdateProgress(state, targetVersion, errMsg string, progress int) {
 	now := time.Now().UTC()
+	normState := strings.TrimSpace(state)
+	normTarget := strings.TrimSpace(targetVersion)
+	normErr := strings.TrimSpace(errMsg)
 	s.selfUpdMu.Lock()
-	s.selfUpdState = state
+	s.selfUpdState = normState
 	s.selfUpdProgress = progress
-	if strings.TrimSpace(targetVersion) != "" {
-		s.selfUpdTargetVer = strings.TrimSpace(targetVersion)
+	if normTarget != "" {
+		s.selfUpdTargetVer = normTarget
 	}
-	s.selfUpdError = strings.TrimSpace(errMsg)
+	s.selfUpdError = normErr
 	s.selfUpdUpdatedAt = now
 	s.selfUpdMu.Unlock()
 
 	if syncEng := s.currentSyncEngine(); syncEng != nil {
-		syncEng.SetSelfUpdateProgress(state, strings.TrimSpace(targetVersion), strings.TrimSpace(errMsg), progress)
+		if strings.EqualFold(normState, "restarting") {
+			syncEng.SetSelfUpdateProgressState(normState, normTarget, normErr, progress)
+			pubCtx, pubCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = syncEng.PublishProfileNow(pubCtx)
+			pubCancel()
+		} else {
+			syncEng.SetSelfUpdateProgress(normState, normTarget, normErr, progress)
+		}
 	}
 }
 
@@ -2645,6 +2659,11 @@ func (s *Service) selfUpdateSnapshot() (inFlight bool, state string, progress in
 // GetSelfUpdateStatus returns this host's current self-update progress and version for peer queries.
 func (s *Service) GetSelfUpdateStatus(ctx context.Context) map[string]any {
 	inFlight, state, progress, targetVer, errMsg, updatedAt := s.selfUpdateSnapshot()
+	activeRuns := s.countLocalActiveRuns(ctx)
+	if strings.EqualFold(strings.TrimSpace(state), "busy") && activeRuns == 0 && !inFlight {
+		s.reportSelfUpdateProgress("idle", targetVer, "", 0)
+		inFlight, state, progress, targetVer, errMsg, updatedAt = s.selfUpdateSnapshot()
+	}
 	if state == "" {
 		state = "idle"
 	}
@@ -2652,7 +2671,7 @@ func (s *Service) GetSelfUpdateStatus(ctx context.Context) map[string]any {
 		"hostId":              s.currentSelfHostID(ctx),
 		"appVersion":          buildinfo.Version,
 		"inFlight":            inFlight,
-		"activeRuns":          s.countLocalActiveRuns(ctx),
+		"activeRuns":          activeRuns,
 		"updateState":         state,
 		"updateProgress":      progress,
 		"updateTargetVersion": targetVer,
@@ -2750,7 +2769,7 @@ func (s *Service) StartControlledSelfUpdate(ctx context.Context, targetVersion s
 		uCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 
-		res, err := s.runUpdaterDownloadAndInstall(uCtx, func(ev updater.ProgressEvent) {
+		res, err := s.runUpdaterDownloadAndInstallForVersion(uCtx, targetVersion, func(ev updater.ProgressEvent) {
 			pct := ev.Percent
 			if pct < 5 && ev.Stage == "downloading" {
 				pct = 5
@@ -2786,8 +2805,6 @@ func (s *Service) StartControlledSelfUpdate(ctx context.Context, targetVersion s
 					Message: "更新就绪，正在重启星舵...",
 				})
 			}
-			// Give profile.enc 600ms to flush the "restarting" status to the sync mailbox before exiting.
-			time.Sleep(600 * time.Millisecond)
 			if s.updQuitFn != nil {
 				s.updQuitFn()
 				return
@@ -2805,6 +2822,19 @@ func (s *Service) StartControlledSelfUpdate(ctx context.Context, targetVersion s
 		s.selfUpdMu.Lock()
 		s.selfUpdInFlight = false
 		s.selfUpdMu.Unlock()
+		if !res.Started && targetVersion != "" && updater.CompareVersions(buildinfo.Version, targetVersion) < 0 {
+			verLabel := strings.TrimPrefix(strings.TrimPrefix(targetVersion, "v"), "V")
+			errMsg := fmt.Sprintf("未获取到目标版本 v%s 的安装包，请稍后重试", verLabel)
+			s.reportSelfUpdateProgress("failed", targetVersion, errMsg, 0)
+			if s.ctrl != nil {
+				s.ctrl.PushEvent("update:progress", updater.ProgressEvent{
+					Stage:   "error",
+					Percent: 0,
+					Message: errMsg,
+				})
+			}
+			return
+		}
 		s.reportSelfUpdateProgress("idle", targetVersion, "", 100)
 	}()
 
@@ -2938,8 +2968,12 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 		}
 	}
 
-	_, selfUpdState, selfUpdProg, selfUpdTarget, selfUpdErr, selfUpdAt := s.selfUpdateSnapshot()
+	selfInFlight, selfUpdState, selfUpdProg, selfUpdTarget, selfUpdErr, selfUpdAt := s.selfUpdateSnapshot()
 	selfActiveRuns := s.countLocalActiveRuns(ctx)
+	if strings.EqualFold(strings.TrimSpace(selfUpdState), "busy") && selfActiveRuns == 0 && !selfInFlight {
+		s.reportSelfUpdateProgress("idle", selfUpdTarget, "", 0)
+		selfInFlight, selfUpdState, selfUpdProg, selfUpdTarget, selfUpdErr, selfUpdAt = s.selfUpdateSnapshot()
+	}
 	selfConnectEnabled := connMgr != nil && connMgr.IsEnabled()
 
 	peers := make([]MultiHostPeerUpdateInfo, 0)
@@ -3039,6 +3073,13 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 		addDesktopEntry(selfHostID, selfHostName, true, nil)
 	}
 
+	activeRunsKnown := make([]bool, len(peers))
+	for i := range peers {
+		if peers[i].IsSelf {
+			activeRunsKnown[i] = true
+		}
+	}
+
 	// Probe live download/install progress directly from online Connect peers via peer.getSelfUpdateStatus
 	// so the progress bar tracks real-time download % (instead of waiting on periodic mailbox profile sync).
 	if connMgr != nil && len(peers) > 1 {
@@ -3050,7 +3091,7 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 			}
 			activeSt := strings.ToLower(strings.TrimSpace(p.UpdateState))
 			shouldProbe := pollOnly || forceRefresh || p.NeedsUpdate ||
-				activeSt == "downloading" || activeSt == "installing" || activeSt == "restarting"
+				activeSt == "downloading" || activeSt == "installing" || activeSt == "restarting" || activeSt == "busy"
 			if !shouldProbe {
 				continue
 			}
@@ -3077,8 +3118,10 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 				}
 				if fv, ok := mp["activeRuns"].(float64); ok {
 					target.ActiveRuns = int(fv)
+					activeRunsKnown[idx] = true
 				} else if iv, ok := mp["activeRuns"].(int); ok {
 					target.ActiveRuns = iv
+					activeRunsKnown[idx] = true
 				}
 				if us, ok := mp["updateState"].(string); ok && strings.TrimSpace(us) != "" {
 					target.UpdateState = strings.TrimSpace(us)
@@ -3102,6 +3145,10 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 			}(i, p.HostID)
 		}
 		wg.Wait()
+	}
+
+	for i := range peers {
+		decayPeerUpdateState(&peers[i], now, activeRunsKnown[i])
 	}
 
 	updatableCount := 0
@@ -3135,6 +3182,49 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 		FromCache:            fromCache,
 		Peers:                peers,
 	}, nil
+}
+
+const (
+	staleUpdateOnlineTTL  = 12 * time.Minute
+	staleUpdateOfflineTTL = 3 * time.Minute
+	busyUnknownGraceTTL   = 15 * time.Second
+)
+
+func decayPeerUpdateState(p *MultiHostPeerUpdateInfo, now time.Time, activeRunsKnown bool) {
+	if p == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(p.UpdateState)) {
+	case "downloading", "installing", "restarting":
+		refTime := p.UpdateUpdatedAt
+		if refTime == nil && !p.Online {
+			refTime = p.LastHeartbeat
+		}
+		stale := false
+		if refTime != nil {
+			age := now.Sub(refTime.UTC())
+			if p.Online {
+				stale = age > staleUpdateOnlineTTL
+			} else {
+				stale = age > staleUpdateOfflineTTL
+			}
+		} else if !p.Online {
+			stale = true
+		}
+		if stale {
+			p.UpdateState = "idle"
+			p.UpdateProgress = 0
+		}
+	case "busy":
+		if p.ActiveRuns == 0 {
+			recentUnknown := !activeRunsKnown && p.UpdateUpdatedAt != nil && now.Sub(p.UpdateUpdatedAt.UTC()) <= busyUnknownGraceTTL
+			if !recentUnknown {
+				p.UpdateState = "idle"
+				p.UpdateProgress = 0
+				p.UpdateError = ""
+			}
+		}
+	}
 }
 
 func (s *Service) resolvePeerDisplayName(ctx context.Context, hostID string) string {

@@ -277,3 +277,46 @@ func TestHandoffTaskToLocalQuickPullsAndResetsZombieStates(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishProfileNowFlushesRestartingSynchronouslyAndRespectsContext(t *testing.T) {
+	ctx := context.Background()
+	_, engA, _, engB, _ := setupTwoEnginesWithSharedMemoryMailbox(t, nil)
+
+	// 1. Synchronous flush immediately persists "restarting" to profile.enc without waiting on async goroutines.
+	engA.SetSelfUpdateProgressState("restarting", "v0.1.225", "", 100)
+	if err := engA.PublishProfileNow(ctx); err != nil {
+		t.Fatalf("PublishProfileNow: %v", err)
+	}
+
+	// Single immediate SyncOnce on Host B must already see "restarting".
+	if err := engB.SyncOnce(ctx); err != nil {
+		t.Fatalf("engB.SyncOnce: %v", err)
+	}
+	st := engB.Status(ctx)
+	var peerA *domain.SyncPeerProfile
+	for i := range st.Peers {
+		if st.Peers[i].HostID == engA.SelfHostID() {
+			cp := st.Peers[i]
+			peerA = &cp
+			break
+		}
+	}
+	if peerA == nil || peerA.UpdateState != "restarting" || peerA.UpdateProgress != 100 || peerA.UpdateTargetVersion != "v0.1.225" {
+		t.Fatalf("expected Host B to immediately observe restarting profile, got %+v", peerA)
+	}
+
+	// 2. When another publish holds profilePublishSem, PublishProfileNow respects ctx timeout instead of blocking indefinitely.
+	engA.profilePublishSem <- struct{}{}
+	defer func() { <-engA.profilePublishSem }()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := engA.PublishProfileNow(shortCtx)
+	if err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("expected deadline exceeded while profilePublishSem is held, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("PublishProfileNow did not respect ctx timeout promptly: elapsed=%v", elapsed)
+	}
+}

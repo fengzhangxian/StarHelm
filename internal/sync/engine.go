@@ -304,11 +304,11 @@ type Engine struct {
 	lastSelfUpdPubProg       int
 	lastPeerProfileRefreshAt time.Time
 
-	syncOpMu         sync.Mutex // structural space mutations (Init / Approve / Revoke / Migrate)
-	syncRunMu        sync.Mutex // full SyncOnce cycle
-	uploadMu         sync.Mutex // independent fast upload path (FlushPendingOps)
-	profilePublishMu sync.Mutex // serialize profile.enc uploads so async update progress stays ordered
-	remoteUpdateMu   sync.Mutex // deduplicate concurrent remote update command receipt
+	syncOpMu          sync.Mutex    // structural space mutations (Init / Approve / Revoke / Migrate)
+	syncRunMu         sync.Mutex    // full SyncOnce cycle
+	uploadMu          sync.Mutex    // independent fast upload path (FlushPendingOps)
+	profilePublishSem chan struct{} // 1-buffered lock to serialize profile.enc uploads while respecting ctx cancellation
+	remoteUpdateMu    sync.Mutex    // deduplicate concurrent remote update command receipt
 	wakeUploadCh  chan struct{}
 	wakeSyncCh    chan struct{}
 	restartWakeCh chan struct{}
@@ -352,7 +352,8 @@ func NewEngine(opts EngineOptions) *Engine {
 		uploadedBlobs:          make(map[string]bool),
 		uploadedBlobRetryAfter: make(map[string]time.Time),
 		backfillOversizedSkip:  make(map[string]time.Time),
-		wakeUploadCh:       make(chan struct{}, 1),
+		profilePublishSem: make(chan struct{}, 1),
+		wakeUploadCh:      make(chan struct{}, 1),
 		wakeSyncCh:        make(chan struct{}, 1),
 		restartWakeCh:     make(chan struct{}, 1),
 		lifeCtx:           lifeCtx,
@@ -4463,6 +4464,16 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 // SetSelfUpdateProgress updates this host's self-update progress state in memory and
 // asynchronously publishes an updated hosts/<hostId>/profile.enc snapshot (coalesced during downloads).
 func (e *Engine) SetSelfUpdateProgress(state, targetVersion, errMsg string, progress int) {
+	e.setSelfUpdateProgress(state, targetVersion, errMsg, progress, true)
+}
+
+// SetSelfUpdateProgressState records this host's self-update progress state in memory without
+// spawning an async publish goroutine; callers should follow up synchronously with PublishProfileNow.
+func (e *Engine) SetSelfUpdateProgressState(state, targetVersion, errMsg string, progress int) {
+	e.setSelfUpdateProgress(state, targetVersion, errMsg, progress, false)
+}
+
+func (e *Engine) setSelfUpdateProgress(state, targetVersion, errMsg string, progress int, publishAsync bool) {
 	if progress < 0 {
 		progress = 0
 	} else if progress > 100 {
@@ -4484,8 +4495,8 @@ func (e *Engine) SetSelfUpdateProgress(state, targetVersion, errMsg string, prog
 		if progDelta < 0 {
 			progDelta = -progDelta
 		}
-		if stateChanged || normState != "downloading" || e.lastSelfUpdPubAt.IsZero() || progDelta >= 10 || now.Sub(e.lastSelfUpdPubAt) >= 1500*time.Millisecond {
-			shouldPublish = true
+		if !publishAsync || stateChanged || normState != "downloading" || e.lastSelfUpdPubAt.IsZero() || progDelta >= 10 || now.Sub(e.lastSelfUpdPubAt) >= 1500*time.Millisecond {
+			shouldPublish = publishAsync
 			e.lastSelfUpdPubAt = now
 			e.lastSelfUpdPubState = normState
 			e.lastSelfUpdPubProg = progress
@@ -4700,13 +4711,50 @@ func (e *Engine) SendRemoteUpdateCommand(ctx context.Context, targetHostID, targ
 	return cmd, nil
 }
 
+func (e *Engine) acquireProfilePublishLock(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	if e.profilePublishSem == nil {
+		e.profilePublishSem = make(chan struct{}, 1)
+	}
+	sem := e.profilePublishSem
+	e.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// PublishProfileNow synchronously writes the latest hosts/<hostId>/profile.enc snapshot
+// to the mailbox, serializing with in-flight profile publishes and respecting ctx cancellation.
+func (e *Engine) PublishProfileNow(ctx context.Context) error {
+	if e == nil || e.closed.Load() {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return e.publishProfileThrottled(ctx, true)
+}
+
 func (e *Engine) publishProfile(ctx context.Context) error {
 	return e.publishProfileThrottled(ctx, true)
 }
 
 func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error {
-	e.profilePublishMu.Lock()
-	defer e.profilePublishMu.Unlock()
+	unlock, lockErr := e.acquireProfilePublishLock(ctx)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
 
 	e.mu.RLock()
 	if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil {

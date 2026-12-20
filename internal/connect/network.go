@@ -152,22 +152,21 @@ func DiscoverLocalRoutes(port int, allowLAN, allowTailscale bool) (routes []conn
 	return routes, lanURL, tsURL
 }
 
-// InterfaceFingerprint returns a deterministic string of active non-loopback IPv4 addresses so
-// VPN connect/disconnect and Wi-Fi switches trigger immediate tunnel self-healing.
+// InterfaceFingerprint returns a deterministic string of active non-loopback interfaces and
+// IPv4 addresses so VPN connect/disconnect and Wi-Fi switches trigger immediate tunnel self-healing.
+// Uses net.Interfaces() + net.InterfaceAddrs() (2 OS calls total, O(N)) instead of calling
+// iface.Addrs() per interface (O(N^2) GetAdaptersAddresses calls on Windows).
 func InterfaceFingerprint() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ""
+	var parts []string
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			parts = append(parts, "up:"+iface.Name)
+		}
 	}
-	var ips []string
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			var ip net.IP
 			switch v := a.(type) {
@@ -177,10 +176,13 @@ func InterfaceFingerprint() string {
 				ip = v.IP
 			}
 			if v4 := ip.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
-				ips = append(ips, iface.Name+"="+v4.String())
+				parts = append(parts, "ip:"+v4.String())
 			}
 		}
 	}
-	sort.Strings(ips)
-	return strings.Join(ips, ";")
+	if len(parts) == 0 {
+		return ""
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
 }

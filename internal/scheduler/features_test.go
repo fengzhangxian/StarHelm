@@ -255,15 +255,15 @@ func TestSnapshotKeepsExtraNotesAndFilesOnUnfocusedTerminalTasks(t *testing.T) {
 		byID[tk.ID] = tk
 	}
 	doneTk := byID["done_unfocused"]
-	if doneTk.ExtraNotes != "re-dispatch note" || len(doneTk.Files) != 2 {
-		t.Fatalf("expected ExtraNotes and Files preserved on unfocused done task, got notes=%q files=%v", doneTk.ExtraNotes, doneTk.Files)
+	if doneTk.ExtraNotes != "" || doneTk.FileCount != 2 || len(doneTk.Files) != 2 {
+		t.Fatalf("expected ExtraNotes stripped and FileCount+top30 Files preserved on unfocused done task, got notes=%q fileCount=%d files=%v", doneTk.ExtraNotes, doneTk.FileCount, doneTk.Files)
 	}
 	if doneTk.Description != "" || doneTk.Summary != "" || doneTk.LiveScreen != "" || doneTk.DismissedSourceSig != "" {
 		t.Fatalf("expected heavy fields still stripped on unfocused done task, got %+v", doneTk)
 	}
 	cancelTk := byID["cancelled_unfocused"]
-	if cancelTk.ExtraNotes != "keep me for redispatch" || len(cancelTk.Files) != 1 {
-		t.Fatalf("expected ExtraNotes and Files preserved on unfocused cancelled task, got notes=%q files=%v", cancelTk.ExtraNotes, cancelTk.Files)
+	if cancelTk.ExtraNotes != "keep me for redispatch" || cancelTk.FileCount != 1 || len(cancelTk.Files) != 0 {
+		t.Fatalf("expected ExtraNotes and FileCount preserved (Files stripped) on unfocused cancelled task, got notes=%q fileCount=%d files=%v", cancelTk.ExtraNotes, cancelTk.FileCount, cancelTk.Files)
 	}
 	if cancelTk.Description != "" || cancelTk.Summary != "" {
 		t.Fatalf("expected heavy fields still stripped on unfocused cancelled task, got %+v", cancelTk)

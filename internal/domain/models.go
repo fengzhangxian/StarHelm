@@ -393,6 +393,7 @@ type Task struct {
 	LastError       string          `json:"lastError,omitempty"`
 
 	Files           []FileChange    `json:"files,omitempty"`
+	FileCount       int             `json:"fileCount,omitempty"`
 	Subtasks        []BatchSubtask  `json:"subtasks,omitempty"`
 	ParentBatchID   string          `json:"parentBatchId,omitempty"`
 
@@ -1463,6 +1464,7 @@ type ChatSession struct {
 	LastPreview         string              `json:"lastPreview,omitempty"`
 	MessageCount        int                 `json:"messageCount,omitempty"`
 	Running             bool                `json:"running,omitempty"`
+	RemoteRunning       bool                `json:"remoteRunning,omitempty"`
 	QueuedMessages      []ChatQueuedMessage `json:"queuedMessages,omitempty"`
 	CreatedAt           time.Time           `json:"createdAt"`
 	UpdatedAt           time.Time           `json:"updatedAt"`
@@ -1473,6 +1475,8 @@ type ChatSessionDetail struct {
 	Session         ChatSession   `json:"session"`
 	Messages        []ChatMessage `json:"messages"`
 	Running         bool          `json:"running,omitempty"`
+	RemoteRunning   bool          `json:"remoteRunning,omitempty"`
+	ActiveHostID    string        `json:"activeHostId,omitempty"`
 	StreamingText   string        `json:"streamingText,omitempty"`
 	StreamingEngine string        `json:"streamingEngine,omitempty"`
 }
@@ -2102,6 +2106,7 @@ type SplitRoundSnapshot struct {
 type SplitJob struct {
 	TaskID            string                `json:"taskId"`
 	TaskSyncKey       string                `json:"taskSyncKey,omitempty"`
+	OwnerHostID       string                `json:"ownerHostId,omitempty"`
 	TaskTitle         string                `json:"taskTitle"`
 	Source            SourceKind            `json:"source,omitempty"`
 	SourceLabel       string                `json:"sourceLabel,omitempty"`
@@ -2133,6 +2138,7 @@ type SplitJob struct {
 // SplitJobSummary is a compact progress projection pushed in real time via events & snapshots.
 type SplitJobSummary struct {
 	TaskID         string         `json:"taskId"`
+	OwnerHostID    string         `json:"ownerHostId,omitempty"`
 	TaskTitle      string         `json:"taskTitle"`
 	Source         SourceKind     `json:"source,omitempty"`
 	SourceLabel    string         `json:"sourceLabel,omitempty"`
@@ -2330,9 +2336,10 @@ type ReleaseRepoEntry struct {
 	Files         []string `json:"files,omitempty"`
 	CurrentBranch string   `json:"currentBranch,omitempty"`
 	CurrentHead   string   `json:"currentHead,omitempty"`
-	AheadCommits  int      `json:"aheadCommits,omitempty"`
-	BehindOrigin  int      `json:"behindOrigin,omitempty"`
-	DriftWarning  string   `json:"driftWarning,omitempty"`
+	AheadCommits    int      `json:"aheadCommits,omitempty"`
+	BehindOrigin    int      `json:"behindOrigin,omitempty"`
+	DriftWarning    string   `json:"driftWarning,omitempty"`
+	RemoteUnmapped  bool     `json:"remoteUnmapped,omitempty"`
 }
 
 // ReleaseCustomChange represents any flexible non-code release change (Kafka, Elasticsearch, Redis, K8s, Cron, etc.).
@@ -2498,6 +2505,8 @@ type ReleaseItemView struct {
 	Overlaps        []ReleaseOverlapHint `json:"overlaps,omitempty"`
 	StaleCommits    int                  `json:"staleCommits,omitempty"`
 	HasWorktree     bool                 `json:"hasWorktree,omitempty"`
+	OwnerHostID     string               `json:"ownerHostId,omitempty"`
+	OwnerHostName   string               `json:"ownerHostName,omitempty"`
 	Summary         string               `json:"summary,omitempty"`
 }
 
@@ -2761,9 +2770,11 @@ type CheckReleaseDriftRequest struct {
 
 // CheckReleaseDriftResult reports live pre-flight drift findings across target repositories.
 type CheckReleaseDriftResult struct {
-	HasDrift  bool               `json:"hasDrift"`
-	Items     []ReleaseDriftItem `json:"items,omitempty"`
-	CheckedAt time.Time          `json:"checkedAt"`
+	HasDrift     bool               `json:"hasDrift"`
+	Items        []ReleaseDriftItem `json:"items,omitempty"`
+	CheckedCount int                `json:"checkedCount"`
+	SkippedRepos []string           `json:"skippedRepos,omitempty"`
+	CheckedAt    time.Time          `json:"checkedAt"`
 }
 
 // UpdateReleaseStepRequest updates a pipeline step status, approves a high-risk gate, or toggles a verification checklist item.

@@ -214,10 +214,45 @@
     };
   }
 
+  function getSelfHostId() {
+    const snap = C()?.ui?.snap;
+    return String(
+      snap?.syncStatus?.hostId
+      || snap?.connectStatus?.hostId
+      || window.StarHelmSync?.getStatus?.()?.hostId
+      || ''
+    ).trim();
+  }
+
+  function isNonLocalHostId(hostId) {
+    const hid = String(hostId || '').trim();
+    if (!hid) return false;
+    const selfHid = getSelfHostId();
+    return !selfHid || hid.toLowerCase() !== selfHid.toLowerCase();
+  }
+
+  function getActiveRemoteRunInfo() {
+    if (!S.activeId) return { remoteRunning: false, activeHostId: '' };
+    const det = S.detail?.session?.id === S.activeId ? S.detail : null;
+    const listHit = S.sessions.find(s => s.id === S.activeId) || null;
+    const activeHostId = String(det?.activeHostId || det?.session?.activeHostId || listHit?.activeHostId || '').trim();
+    const remoteRunning = Boolean(
+      det?.remoteRunning
+      || det?.session?.remoteRunning
+      || listHit?.remoteRunning
+      || (activeHostId && isNonLocalHostId(activeHostId))
+    );
+    return { remoteRunning, activeHostId };
+  }
+
   function isRunningForActive() {
     const activeKey = S.activeId || '__draft__';
     if (S.sendingSessionId && S.sendingSessionId === activeKey) return true;
-    return Boolean(S.activeId && S.detail?.session?.id === S.activeId && S.detail.running);
+    if (!S.activeId) return false;
+    if (S.detail?.session?.id === S.activeId && (S.detail.running || S.detail.remoteRunning || S.detail.session?.running || S.detail.session?.remoteRunning)) {
+      return true;
+    }
+    return getActiveRemoteRunInfo().remoteRunning;
   }
 
   function getActiveQueuedMessages() {
@@ -413,6 +448,10 @@
 
   function buildHeaderInnerHTML(mode) {
     const sess = currentSessionMeta();
+    const remoteRun = getActiveRemoteRunInfo();
+    const remoteBadge = remoteRun.remoteRunning && remoteRun.activeHostId
+      ? (window.StarHelmSync?.renderHostBadgeById?.(remoteRun.activeHostId, C()?.ui?.snap, { compact: true, title: '当前对话正在远端主机执行' }) || '')
+      : '';
     const isDrawer = mode === 'drawer';
     if (isDrawer) {
       return `
@@ -421,6 +460,7 @@
             <option value="">✦ 新对话</option>
             ${S.sessions.map(s => `<option value="${esc(s.id)}"${s.id === S.activeId ? ' selected' : ''}>${s.pinned ? '★ ' : ''}${esc(s.title || '新对话')}</option>`).join('')}
           </select>
+          ${remoteBadge}
           <button type="button" class="sb-mini-act" data-chat-new="1">+ 新建</button>
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
@@ -435,6 +475,7 @@
         ${S.renamingId && S.renamingId === sess.id
           ? `<input class="native-input" data-chat-rename-input="${esc(sess.id)}" value="${esc(sess.title || '')}" style="height:26px;font-size:13px;max-width:280px" />`
           : `<span class="chat-title-txt" data-chat-start-rename="${esc(sess.id)}" title="${sess.id ? '点击重命名对话' : ''}">${esc(sess.title || '新对话')}</span>`}
+        ${remoteBadge}
       </div>
       ${buildCapsulesHTML(sess)}`;
   }
@@ -553,6 +594,10 @@
         </div>`;
     }).join('');
 
+    const remoteRun = getActiveRemoteRunInfo();
+    const remoteStatusBadge = remoteRun.remoteRunning && remoteRun.activeHostId
+      ? (window.StarHelmSync?.renderHostBadgeById?.(remoteRun.activeHostId, C()?.ui?.snap, { compact: true, title: '正在远端主机执行' }) || '')
+      : '';
     const runningHtml = isRunning ? `
       <div class="chat-msg is-assistant is-latest is-streaming" data-chat-stream-row="1">
         <div class="chat-ast-row">
@@ -561,7 +606,8 @@
             <div class="chat-bubble is-streaming" data-chat-stream-bubble="1" style="${streamingText ? '' : 'display:none'}">${streamingText ? renderMdSafe(streamingText) : ''}</div>
             <div class="chat-thinking" data-chat-stream-status="1">
               <span class="chat-thinking-dots"><i></i><i></i><i></i></span>
-              <span>${streamingText ? `${streamingEng ? esc(streamingEng) + ' · ' : ''}正在输出…` : `${streamingEng ? esc(streamingEng) + ' ' : ''}正在思考…`}</span>
+              ${remoteStatusBadge}
+              <span>${streamingText ? `${streamingEng ? esc(streamingEng) + ' · ' : ''}正在输出…` : (remoteRun.remoteRunning ? '远端主机正在生成回复…' : `${streamingEng ? esc(streamingEng) + ' ' : ''}正在思考…`)}</span>
             </div>
           </div>
         </div>
@@ -769,12 +815,17 @@
       for (const s of items) {
         const isAct = s.id === S.activeId;
         const plainPreview = s.lastPreview ? (C()?.stripMdPlain ? C().stripMdPlain(s.lastPreview) : s.lastPreview) : '';
+        const isRemoteSessRunning = Boolean(s.remoteRunning || (s.activeHostId && isNonLocalHostId(s.activeHostId)));
+        const sessRemoteBadge = isRemoteSessRunning && s.activeHostId
+          ? (window.StarHelmSync?.renderHostBadgeById?.(s.activeHostId, C()?.ui?.snap, { compact: true }) || '')
+          : '';
         parts.push(`
           <div class="chat-sess-card${isAct ? ' active' : ''}" data-chat-select="${esc(s.id)}">
             <div class="chat-sess-top">
               <span class="chat-sess-title" title="${esc(s.title || '新对话')}">
-                ${s.running ? '<i class="s-dot run pulse"></i>' : (s.pinned ? `<span class="chat-pin-ico">${ICONS.star}</span>` : '')}
+                ${(s.running || isRemoteSessRunning) ? '<i class="s-dot run pulse"></i>' : (s.pinned ? `<span class="chat-pin-ico">${ICONS.star}</span>` : '')}
                 <span class="chat-sess-title-txt">${esc(s.title || '新对话')}</span>
+                ${sessRemoteBadge}
               </span>
               <span class="chat-sess-acts">
                 <button type="button" class="chat-sess-act" data-chat-pin="${esc(s.id)}" title="${s.pinned ? '取消置顶' : '置顶'}">${s.pinned ? '★' : '☆'}</button>
@@ -1770,6 +1821,8 @@
       S.pendingEventSid = sid;
       const isQueueOnly = payload?.kind === 'queued' || payload?.kind === 'queue_updated';
       if (!isQueueOnly) S.pendingEventScroll = true;
+    } else if (!sid && S.activeId) {
+      S.pendingEventSid = S.activeId;
     }
     if (S.eventTimer) return;
     S.eventTimer = setTimeout(async () => {

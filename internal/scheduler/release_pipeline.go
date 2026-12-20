@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1563,6 +1564,8 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 	canonicalToLocal := s.loadCanonicalRepoMap(ctx)
 	cfg, _ := s.store.LoadSettings(ctx)
 	uniqueRepos := map[string]*repoSnap{}
+	resolvedRepoNames := map[string]bool{}
+	skippedRepoNames := map[string]string{} // lower(name) -> original name
 	for _, id := range targetIDs {
 		t, ok := byID[strings.TrimSpace(id)]
 		if !ok || t.Release == nil {
@@ -1582,8 +1585,13 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 			}
 			dir, exists := resolveReleaseRepoDir(r, t.RepoPath, canonicalToLocal, cfg.Repos)
 			if !exists || dir == "" {
+				lk := strings.ToLower(rn)
+				if _, seen := skippedRepoNames[lk]; !seen {
+					skippedRepoNames[lk] = rn
+				}
 				continue
 			}
+			resolvedRepoNames[strings.ToLower(rn)] = true
 			cleanDir := filepath.Clean(dir)
 			key := strings.ToLower(cleanDir)
 			cur, exists := uniqueRepos[key]
@@ -1609,7 +1617,14 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 			}
 		}
 	}
+	for lk := range resolvedRepoNames {
+		delete(skippedRepoNames, lk)
+	}
 	if len(uniqueRepos) == 0 {
+		for _, rn := range skippedRepoNames {
+			res.SkippedRepos = append(res.SkippedRepos, rn)
+		}
+		sort.Strings(res.SkippedRepos)
 		return res, nil
 	}
 
@@ -1632,8 +1647,17 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 			}
 			liveBr, liveHead, ok := relGitBranchAndHead(probeCtx, rs.dir)
 			if !ok || liveHead == "" {
+				mu.Lock()
+				lk := strings.ToLower(rs.name)
+				if _, seen := skippedRepoNames[lk]; !seen {
+					skippedRepoNames[lk] = rs.name
+				}
+				mu.Unlock()
 				return
 			}
+			mu.Lock()
+			res.CheckedCount++
+			mu.Unlock()
 			// Prefer origin/<branch> when FetchRemote succeeded and branch is known
 			targetRef := "HEAD"
 			compareHead := liveHead
@@ -1678,8 +1702,52 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 		}()
 	}
 	wg.Wait()
+	for _, rn := range skippedRepoNames {
+		res.SkippedRepos = append(res.SkippedRepos, rn)
+	}
+	sort.Strings(res.SkippedRepos)
 	sort.Slice(res.Items, func(i, j int) bool { return res.Items[i].Repo < res.Items[j].Repo })
 	return res, nil
+}
+
+// resolveReleaseFollowupTargetAndRepo preserves cross-host ownership affinity and avoids blindly copying
+// foreign-OS RepoPath values when creating resume or rollback follow-up tasks from a remote-owned deploy task.
+func (s *Scheduler) resolveReleaseFollowupTargetAndRepo(ctx context.Context, orig *domain.Task) (targetHostID, repoPath string, repos []domain.ReleaseRepoEntry) {
+	if orig == nil {
+		return "", "", nil
+	}
+	if s.isOwnedByOtherHost(orig.OwnerHostID) {
+		targetHostID = strings.TrimSpace(orig.OwnerHostID)
+	} else if s.isTargetedToOtherHost(orig.TargetHostID) {
+		targetHostID = strings.TrimSpace(orig.TargetHostID)
+	}
+	if orig.Release != nil && len(orig.Release.Repos) > 0 {
+		repos = make([]domain.ReleaseRepoEntry, len(orig.Release.Repos))
+		copy(repos, orig.Release.Repos)
+	}
+	origRepo := strings.TrimSpace(orig.RepoPath)
+	if targetHostID == "" {
+		return "", origRepo, repos
+	}
+	if origRepo != "" {
+		if st, err := os.Stat(origRepo); err == nil && st.IsDir() {
+			repoPath = filepath.Clean(origRepo)
+		}
+	}
+	canonicalToLocal := s.loadCanonicalRepoMap(ctx)
+	cfg, _ := s.store.LoadSettings(ctx)
+	for i := range repos {
+		if dir, exists := resolveReleaseRepoDir(repos[i], repoPath, canonicalToLocal, cfg.Repos); exists && dir != "" {
+			repos[i].Dir = dir
+			if repoPath == "" {
+				repoPath = dir
+			}
+		} else {
+			// Clear foreign-OS Dir that does not exist locally while keeping RepoCanonicalID & Name intact.
+			repos[i].Dir = ""
+		}
+	}
+	return targetHostID, repoPath, repos
 }
 
 // UpdateReleaseStep updates a pipeline step status, approves a high-risk gate (optionally notifying the running agent),
@@ -1904,22 +1972,26 @@ func (s *Scheduler) ResumeReleaseDeploy(ctx context.Context, req domain.ResumeRe
 	sb.WriteString("\n---\n\n")
 	sb.WriteString(origDesc)
 
+	targetHostID, resolvedRepoPath, inheritedRepos := s.resolveReleaseFollowupTargetAndRepo(ctx, orig)
 	resumeID := "loc_" + uuid.NewString()[:8]
 	resumed := domain.Task{
-		ID:          resumeID,
-		ExternalID:  resumeID,
-		Source:      domain.SourceLocal,
-		SourceLabel: "发版任务",
-		Title:       "断点续发：" + strings.TrimPrefix(orig.Title, "断点续发："),
-		Description: sb.String(),
-		Priority:    4,
-		RepoPath:    orig.RepoPath,
-		IsCodeTask:  true,
-		Tags:        append([]string(nil), orig.Tags...),
-		Status:      domain.StatusInbox,
-		Phase:       "待派发",
+		ID:           resumeID,
+		ExternalID:   resumeID,
+		Source:       domain.SourceLocal,
+		SourceLabel:  "发版任务",
+		Title:        "断点续发：" + strings.TrimPrefix(orig.Title, "断点续发："),
+		Description:  sb.String(),
+		Priority:     4,
+		TargetHostID: targetHostID,
+		RepoPath:     resolvedRepoPath,
+		RepoLabel:    orig.RepoLabel,
+		IsCodeTask:   true,
+		Tags:         append([]string(nil), orig.Tags...),
+		Status:       domain.StatusInbox,
+		Phase:        "待派发",
 		Release: &domain.ReleaseRecord{
 			DeployMode:       "deploy",
+			Repos:            inheritedRepos,
 			SourceTaskIDs:    append([]string(nil), orig.Release.SourceTaskIDs...),
 			Batch:            orig.Release.Batch,
 			VerifyTaskID:     orig.Release.VerifyTaskID,
@@ -2309,22 +2381,26 @@ func (s *Scheduler) CreateReleaseRollback(ctx context.Context, req domain.Create
 	}
 	sb.WriteString(buildDeployMarkerInstructions(rbSteps, nil, gateBefore))
 
+	targetHostID, resolvedRepoPath, inheritedRepos := s.resolveReleaseFollowupTargetAndRepo(ctx, orig)
 	rbID := "loc_" + uuid.NewString()[:8]
 	rbTask := domain.Task{
-		ID:          rbID,
-		ExternalID:  rbID,
-		Source:      domain.SourceLocal,
-		SourceLabel: "发版回滚",
-		Title:       "生产回滚：" + strings.TrimPrefix(orig.Title, "生产发布："),
-		Description: sb.String(),
-		Priority:    4,
-		RepoPath:    orig.RepoPath,
-		IsCodeTask:  true,
-		Tags:        []string{"生产回滚", now.Format("01-02")},
-		Status:      domain.StatusInbox,
-		Phase:       "待派发",
+		ID:           rbID,
+		ExternalID:   rbID,
+		Source:       domain.SourceLocal,
+		SourceLabel:  "发版回滚",
+		Title:        "生产回滚：" + strings.TrimPrefix(orig.Title, "生产发布："),
+		Description:  sb.String(),
+		Priority:     4,
+		TargetHostID: targetHostID,
+		RepoPath:     resolvedRepoPath,
+		RepoLabel:    orig.RepoLabel,
+		IsCodeTask:   true,
+		Tags:         []string{"生产回滚", now.Format("01-02")},
+		Status:       domain.StatusInbox,
+		Phase:        "待派发",
 		Release: &domain.ReleaseRecord{
 			DeployMode:       "rollback",
+			Repos:            inheritedRepos,
 			SourceTaskIDs:    append([]string(nil), orig.Release.SourceTaskIDs...),
 			Batch:            orig.Release.Batch,
 			RollbackOfTaskID: orig.ID,

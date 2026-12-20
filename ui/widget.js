@@ -786,6 +786,23 @@
       return true;
     });
     if (!remoteDesktop.length) return [];
+    let localActiveRuns = 0;
+    const localStations = Array.isArray(state.preflightState?.stations) ? state.preflightState.stations : [];
+    if (Array.isArray(state.tasks) && state.tasks.length > 0) {
+      for (const tk of state.tasks) {
+        if (!tk || (tk.st !== 'running' && tk.st !== 'needs_me')) continue;
+        const oid = String(tk.ownerHostId || '').trim();
+        if (!oid || (selfId && oid.toLowerCase() === selfId.toLowerCase())) {
+          localActiveRuns++;
+        }
+      }
+    } else if (localStations.length > 0) {
+      for (const st of localStations) {
+        localActiveRuns += Math.max(0, Number(st?.runningCount || 0));
+      }
+    }
+    const localMaxConc = Math.max(1, Number(state.syncStatus?.maxConcurrency || 4));
+    const localLoadText = localActiveRuns > 0 ? `${localActiveRuns}/${localMaxConc}` : '空闲';
     const selfItem = {
       hostId: selfId,
       hostName: selfName,
@@ -793,9 +810,9 @@
       online: true,
       connectEnabled: true,
       reachable: true,
-      activeRuns: 0,
-      maxConcurrency: 4,
-      loadText: '本机',
+      activeRuns: localActiveRuns,
+      maxConcurrency: localMaxConc,
+      loadText: localLoadText,
       readyStations: [],
       repoEntries: [],
     };
@@ -4963,8 +4980,9 @@
         hostRowEl.innerHTML = `<span class="w-pf-host-lbl">执行主机</span><div class="w-pf-host-pills">${hosts.map(h => {
           const isAct = h.isSelf ? !isRemoteHost : (selectedHost?.hostId === h.hostId);
           const dotCls = h.isSelf ? 'is-ok' : (!h.online ? 'is-offline' : (h.reachable ? 'is-ok' : 'is-amber'));
-          const tip = h.isSelf ? `本机执行（${h.hostName}）` : (!h.online ? `「${h.hostName}」离线` : (!h.reachable ? `「${h.hostName}」未开直连` : `远程派发到「${h.hostName}」（${h.loadText}）`));
-          return `<button type="button" class="w-pf-host-pill${isAct ? ' active' : ''}" data-pf-host="${esc(h.isSelf ? '' : h.hostId)}"${!h.reachable ? ' disabled' : ''} title="${esc(tip)}"><i class="w-pf-host-dot ${dotCls}"></i><span>${h.isSelf ? `本机 (${esc(h.hostName)})` : esc(h.hostName)}</span><em class="w-pf-host-load">${esc(h.loadText)}</em></button>`;
+          const tip = h.isSelf ? `本机执行（${h.hostName} · ${h.loadText || '空闲'}）` : (!h.online ? `「${h.hostName}」离线` : (!h.reachable ? `「${h.hostName}」未开直连` : `远程派发到「${h.hostName}」（${h.loadText}）`));
+          const loadHtml = (h.loadText && !(h.isSelf && h.loadText === '本机')) ? `<em class="w-pf-host-load">${esc(h.loadText)}</em>` : '';
+          return `<button type="button" class="w-pf-host-pill${isAct ? ' active' : ''}" data-pf-host="${esc(h.isSelf ? '' : h.hostId)}"${!h.reachable ? ' disabled' : ''} title="${esc(tip)}"><i class="w-pf-host-dot ${dotCls}"></i><span>${h.isSelf ? `本机 (${esc(h.hostName)})` : esc(h.hostName)}</span>${loadHtml}</button>`;
         }).join('')}</div>`;
       } else {
         hostRowEl.hidden = true;
@@ -5010,7 +5028,10 @@
     }
 
     const readyStations = stations.filter(s => s.ready);
-    const visibleStations = isRemoteHost && remoteAdvertised ? stations : (readyStations.length ? readyStations : stations);
+    const visibleStations = readyStations.length ? readyStations : stations;
+    const hiddenUnreadyStations = isRemoteHost && remoteAdvertised && readyStations.length > 0
+      ? stations.filter(s => !s.ready)
+      : [];
     let st = visibleStations.find(s => s.id === pf.stationId && s.ready)
       || visibleStations.find(s => s.ready)
       || visibleStations.find(s => s.id === pf.stationId)
@@ -5034,12 +5055,15 @@
       ? '可补充说明、输入 / 呼出技能与模板、附加参考文件，或确认工作目录与执行参数后启动'
       : '可补充背景说明、套用快捷模板或附加参考文件，确认后立即启动';
 
+    const hiddenUnreadyNoteHTML = hiddenUnreadyStations.length > 0
+      ? `<span class="w-pf-bay-unready-note" style="font-size:11px;color:var(--t3);padding:0 4px;white-space:nowrap;" title="${esc(hiddenUnreadyStations.map(s => `${s.name}${s.reason ? `（${s.reason}）` : ''}`).join('、'))}">+${hiddenUnreadyStations.length} 个工位未就绪</span>`
+      : '';
     $('#wPfStationPills').innerHTML = visibleStations.map(s => `
       <button type="button" class="w-pf-bay ${s.id === st.id ? 'active' : ''}" data-pf-bay="${esc(s.id)}" ${s.ready ? '' : `disabled title="${esc(s.reason || '未就绪')}"`}>
         <span class="w-pf-bay-dot"></span>
         <span>${esc(s.name)}</span>
       </button>
-    `).join('');
+    `).join('') + hiddenUnreadyNoteHTML;
 
     const skipEl = $('#wPfSkipBanner');
     if (skipEl) {
@@ -5263,6 +5287,16 @@
     const initialRepo = String(firstTask?.repoPath || '').trim()
       || (String(p.defaultWorkspace || '').trim())
       || (firstTask?.isCodeTask === false && firstTask?.source !== 'yunxiao' ? '__noncode__' : '');
+
+    if (p.syncStatus && typeof p.syncStatus === 'object') {
+      state.syncStatus = p.syncStatus;
+      if (p.syncStatus.hostId) state.selfHostId = String(p.syncStatus.hostId).trim();
+      if (p.syncStatus.hostName) state.selfHostName = String(p.syncStatus.hostName).trim();
+      if (Array.isArray(p.syncStatus.peers)) state.peers = p.syncStatus.peers;
+    }
+    if (p.selfHostId) state.selfHostId = String(p.selfHostId).trim();
+    if (p.selfHostName) state.selfHostName = String(p.selfHostName).trim();
+    if (Array.isArray(p.peers)) state.peers = p.peers;
 
     const pfSelfHostId = String(p.selfHostId || state.selfHostId || '').trim();
     const pfSelfHostName = String(p.selfHostName || state.selfHostName || '本机').trim() || '本机';
@@ -7784,7 +7818,7 @@
         const cnt = Number(payload?.dispatched || 1);
         const skipped = Number(payload?.skipped || 0);
         const stName = String(payload?.stationName || payload?.stationId || 'AI 工位');
-        const rHost = String(payload?.remoteHostName || '').trim();
+        const rHost = resolveWidgetHostName(payload?.remoteHostId, payload?.remoteHostName);
         const hostPrefix = rHost ? `「${rHost}」· ` : '';
         const skipTxt = skipped > 0 ? `（跳过 ${skipped} 项）` : '';
         if (payload?.scheduled) {
@@ -7839,7 +7873,7 @@
       const p = payload || {};
       if (p.dropped && Number(p.dispatched || 0) > 0) {
         const stLabel = p.stationName || p.stationId || 'AI 工位';
-        const rHost = String(p.remoteHostName || '').trim();
+        const rHost = resolveWidgetHostName(p.remoteHostId, p.remoteHostName);
         const hostPrefix = rHost ? `「${rHost}」· ` : '';
         const skippedNote = Number(p.skipped || 0) > 0 ? `（跳过 ${p.skipped} 项）` : '';
         if (p.scheduled) {

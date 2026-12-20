@@ -880,6 +880,42 @@ func TestParseReleaseCollabTextFromMarkdownFileAndUnblockRPC(t *testing.T) {
 	}
 }
 
+func TestWave8_WidgetDispatchPreflightIncludesSyncStatusAndCancelSplitJob(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := scheduler.New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	svc := NewService(st, sched, nil, nil, true)
+
+	now := time.Now().UTC()
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "widget_t1", ExternalID: "widget_t1", Source: domain.SourceLocal,
+		Status: domain.StatusInbox, Title: "Widget Preflight Task",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	res := svc.openWidgetDispatchPreflight(ctx, []string{"widget_t1"}, string(domain.StationCodex))
+	if _, hasKey := res["syncStatus"]; !hasKey {
+		t.Fatalf("expected openWidgetDispatchPreflight response to include syncStatus key, got %+v", res)
+	}
+
+	// cancelSplitJob cleanly falls back locally when no remote peer is reachable
+	cancelRes := mustCall(t, svc, ctx, "cancelSplitJob", map[string]any{"taskId": "widget_t1"})
+	mp, ok := cancelRes.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected cancelSplitJob result type %T", cancelRes)
+	}
+	if _, hasCancelled := mp["cancelled"]; !hasCancelled {
+		t.Fatalf("expected cancelSplitJob response to contain cancelled key, got %+v", mp)
+	}
+}
+
 func mustCall(t *testing.T, svc *Service, ctx context.Context, action string, payload any) any {
 	t.Helper()
 	res, err := svc.Call(ctx, action, mustMarshal(payload))

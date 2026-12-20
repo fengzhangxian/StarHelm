@@ -78,9 +78,14 @@ func (s *Scheduler) ListChatSessions(ctx context.Context) ([]domain.ChatSession,
 	}
 	for i := range sessions {
 		s.resolveChatSessionRepo(ctx, &sessions[i])
+		localRunning := false
 		if _, ok := s.chatActive.Load(sessions[i].ID); ok {
-			sessions[i].Running = true
+			localRunning = true
 		}
+		activeHost := strings.TrimSpace(sessions[i].ActiveHostID)
+		remoteRunning := !localRunning && activeHost != "" && s.isOwnedByOtherHost(activeHost)
+		sessions[i].Running = localRunning || remoteRunning
+		sessions[i].RemoteRunning = remoteRunning
 	}
 	return sessions, nil
 }
@@ -109,20 +114,29 @@ func (s *Scheduler) GetChatSession(ctx context.Context, sessionID string) (*doma
 			msgs[i].Attachments = s.hydrateChatAttachmentList(ctx, sess.ID, msgs[i].Attachments)
 		}
 	}
-	running := false
+	localRunning := false
 	streaming := ""
 	streamingEng := ""
 	if v, ok := s.chatActive.Load(sess.ID); ok {
-		running = true
+		localRunning = true
 		if st, ok2 := v.(*chatRunState); ok2 {
 			streaming, streamingEng = st.snapshot()
 		}
 	}
+	activeHostID := strings.TrimSpace(sess.ActiveHostID)
+	if localRunning && activeHostID == "" {
+		activeHostID = s.syncSelfHostID()
+	}
+	remoteRunning := !localRunning && activeHostID != "" && s.isOwnedByOtherHost(activeHostID)
+	running := localRunning || remoteRunning
 	sess.Running = running
+	sess.RemoteRunning = remoteRunning
 	return &domain.ChatSessionDetail{
 		Session:         *sess,
 		Messages:        msgs,
 		Running:         running,
+		RemoteRunning:   remoteRunning,
+		ActiveHostID:    activeHostID,
 		StreamingText:   streaming,
 		StreamingEngine: streamingEng,
 	}, nil

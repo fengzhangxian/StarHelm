@@ -26,6 +26,7 @@
   const errMsg = err => (C()?.humanizeErrorText ? C().humanizeErrorText(err) : String(err?.message || err || '未知错误'));
   const getTasks = () => (C()?.ui?.snap?.tasks || []);
   const getTaskById = id => (C()?.ui?.taskByIdMap instanceof Map ? C().ui.taskByIdMap.get(id) : null) || getTasks().find(t => t.id === id) || null;
+  const getTaskFileCount = t => (Array.isArray(t?.files) && t.files.length) ? t.files.length : (Number(t?.fileCount) || 0);
   const openModal = el => { if (!el) return; if (C()?.openModalLayer) C().openModalLayer(el); else el.classList.add('open'); };
   const closeModal = el => { if (!el) return; if (C()?.closeModalLayer) C().closeModalLayer(el); else el.classList.remove('open'); };
   const safeHttpUrl = url => {
@@ -1312,7 +1313,7 @@
       const total = grouped[col.id].length;
       const cardsHtml = list.length ? list.map(t => {
         const dep = t.dependsOnTaskId ? byId.get(t.dependsOnTaskId) : null;
-        const fileCnt = (t.files || []).length;
+        const fileCnt = getTaskFileCount(t);
         const dueMs = t.due ? Date.parse(String(t.due).replace(' ', 'T')) : NaN;
         const isOd = col.id !== 'done' && Number.isFinite(dueMs) && dueMs < todayStart;
         const isTd = col.id !== 'done' && !isOd && (String(t.due || '').includes('今日') || (Number.isFinite(dueMs) && dueMs >= todayStart && dueMs < todayEnd));
@@ -1391,7 +1392,7 @@
     const boardSig = `${S.swimSource}|${S.swimSearch}|${reviewCnt}|${allTasks.map(t => {
       const rh = window.StarHelmSync?.getRemoteHostBadgeInfo?.(t, C()?.ui?.snap);
       const rhSig = rh ? `${rh.kind}:${rh.hostId}:${rh.hostName}:${rh.online ? 1 : 0}:${rh.reachable ? 1 : 0}` : '';
-      return `${t.id}:${t.st}:${t.pinned ? 1 : 0}:${t.title || ''}:${t.due || ''}:${t.bayName || ''}:${t.updatedAt || ''}:${t.reworkCount || 0}:${t.sourceChanged ? 1 : 0}:${t.crossReviewStatus || ''}:${(t.files || []).length}:${(t.splitChildren || []).length}:${t.dependsOnTaskId || ''}:${rhSig}`;
+      return `${t.id}:${t.st}:${t.pinned ? 1 : 0}:${t.title || ''}:${t.due || ''}:${t.bayName || ''}:${t.updatedAt || ''}:${t.reworkCount || 0}:${t.sourceChanged ? 1 : 0}:${t.crossReviewStatus || ''}:${getTaskFileCount(t)}:${(t.splitChildren || []).length}:${t.dependsOnTaskId || ''}:${rhSig}`;
     }).join(',')}`;
     const existingBoard = $('#smSwimBoard', target);
     if (existingBoard && target.querySelector('#smSwimWrap')) {
@@ -3088,7 +3089,7 @@
 
     const syncMetaParts = [`${members.length}人`];
     if (prop?.syncedCommentCount > 0) syncMetaParts.push(`${prop.syncedCommentCount}评论`);
-    if (prop?.historyMatchCount > 0) syncMetaParts.push(`参考${prop.historyMatchCount}史`);
+    if (prop?.historyMatchCount > 0) syncMetaParts.push(`参考 ${prop.historyMatchCount} 条历史`);
     const isNonYxTask = t?.source !== 'yunxiao';
     const showYxProjSelect = canYX && yxProjects.length > 0 && (isNonYxTask || yxProjects.length > 1);
     const yxProjCtrlHtml = showYxProjSelect
@@ -3097,7 +3098,7 @@
         </select>`
       : `<strong>${esc(prop?.yunxiaoProjectName || t?.sourceProject || '默认项目')}</strong>`;
     const yxSprintBulkHtml = canYX && yxSprints.length > 0
-      ? `<span class="sm-split-yx-proj-grp">迭代：<select class="native-sel sm-split-yx-proj-sel" data-sm-split-yx-sprint-all="1"${isJobBusy || S.splitPreparing ? ' disabled' : ''} title="批量设置所有子单的默认迭代">
+      ? `<span class="sm-split-yx-proj-grp">迭代：<select class="native-sel sm-split-yx-proj-sel" style="min-width:136px;max-width:240px" data-sm-split-yx-sprint-all="1"${isJobBusy || S.splitPreparing ? ' disabled' : ''} title="批量设置所有子单的默认迭代">
           <option value="">不指定</option>
           ${yxSprints.map(sp => `<option value="${esc(sp.id)}"${(S.splitDefaultSprintId || prop?.defaultSprintId || '') === sp.id ? ' selected' : ''}>${esc(formatSprintOptionLabel(sp))}</option>`).join('')}
         </select></span>`
@@ -3125,7 +3126,7 @@
           <div class="sm-split-yx-meta">
             <span class="sm-split-yx-proj-grp">项目：${yxProjCtrlHtml}</span>
             ${yxSprintBulkHtml}
-            <span class="sm-split-yx-stats">${esc(syncMetaParts.join(' · '))}</span>
+            <span class="sm-split-yx-stats" style="padding-left:6px">${esc(syncMetaParts.join(' · '))}</span>
           </div>
         </div>`
       : (S.splitPreparing
@@ -6726,7 +6727,7 @@
             <strong style="font-size:12.5px;color:var(--text-1);flex:1;min-width:140px">${esc(t.title)}</strong>
             <span class="sm-badge-pill">${esc(t.srcLbl || '本地')}</span>
             ${linkedPendingCnt > 0 ? `<span class="sm-badge-pill warn" title="此发版任务关联 ${linkedPendingCnt} 项待发生产清单，建议单独验收以一并勾选标记已发生产">关联 ${linkedPendingCnt} 项待发生产 · 建议单独验收</span>` : ''}
-            ${(t.files || []).length ? `<span class="sm-badge-pill">${SM_ICONS.edit}${t.files.length} 文件</span>` : ''}
+            ${getTaskFileCount(t) ? `<span class="sm-badge-pill">${SM_ICONS.edit}${getTaskFileCount(t)} 文件</span>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-bc-ai="${esc(id)}"${r.loadingAi ? ' disabled' : ''}>${r.loadingAi ? '生成中…' : '✦ AI 生成评论'}</button>
             <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:${remoteOk ? 'var(--text-2)' : 'var(--text-3)'};cursor:${remoteOk ? 'pointer' : 'not-allowed'}">
               <input type="checkbox" data-sm-bc-sync="${esc(id)}"${remoteOk && r.syncRemote ? ' checked' : ''}${remoteOk ? '' : ' disabled'} />
@@ -11631,11 +11632,26 @@
       statusPills.push(`<span class="sm-rel-pill is-muted">手工</span>`);
     }
 
+    const taskRef = getTaskById(it.taskId);
+    const hostTaskObj = taskRef
+      ? { ...taskRef, ownerHostId: taskRef.ownerHostId || it.ownerHostId, ownerHostName: taskRef.ownerHostName || it.ownerHostName }
+      : it;
+    const remoteHostBadgeHtml = window.StarHelmSync?.renderRemoteHostBadge?.(hostTaskObj, C()?.ui?.snap) || '';
+    const remoteHostLbl = hostTaskObj?.ownerHostId
+      ? (window.StarHelmSync?.resolveCustomHostName?.(hostTaskObj.ownerHostId, C()?.ui?.snap, hostTaskObj.ownerHostName) || hostTaskObj.ownerHostName || '')
+      : (hostTaskObj?.ownerHostName || '');
+
     // Repo chips (concise engineering coordinates)
     const repoRows = repos.map(r => {
       const staleTag = r.aheadCommits > 0 ? `<span class="sm-rel-inline-warn">+${r.aheadCommits}</span>` : '';
       const behindTag = r.behindOrigin > 0 ? `<span class="sm-rel-inline-warn">落后 ${r.behindOrigin}</span>` : '';
-      const driftTag = r.driftWarning ? `<span class="sm-rel-inline-warn" title="${esc(r.driftWarning)}">漂移</span>` : '';
+      const isRemoteUnmapped = Boolean(r.remoteUnmapped || it.remoteUnmapped);
+      const remoteUnmappedTip = remoteHostLbl
+        ? `该仓库位于远端主机「${remoteHostLbl}」，本机未映射目录（非代码漂移）`
+        : '该仓库位于其他主机，本机未映射目录（非代码漂移）';
+      const driftTag = isRemoteUnmapped
+        ? `<span class="sm-muted" style="font-size:10.5px;padding:0 4px;border-radius:4px;border:1px solid var(--line);background:var(--surf-sub)" title="${esc(remoteUnmappedTip)}">远端未映射</span>`
+        : (r.driftWarning ? `<span class="sm-rel-inline-warn" title="${esc(r.driftWarning)}">漂移</span>` : '');
       const mrLabel = r.mrId ? `MR #${r.mrId}` : 'MR';
       const mrLink = safeHttpUrl(r.mrUrl) ? `<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(r.mrUrl)}">${esc(mrLabel)} ↗</a>` : '';
       return `<span class="sm-rel-repo-chip"><strong>${esc(r.name || '仓库')}</strong>${r.branch ? `<code>${esc(r.branch)}</code>` : ''}${r.commit ? `<span class="sm-rel-sha">${esc(r.commit)}</span>` : ''}${staleTag}${behindTag}${driftTag}${mrLink}</span>`;
@@ -11782,7 +11798,7 @@
               <div class="sm-rel-card-title-row">
                 <button type="button" class="sm-rel-title-btn" ${hasDetails ? `data-sm-rel-toggle-expand="${esc(it.taskId)}"` : `data-sm-rel-context="${esc(it.taskId)}"`} title="${esc(it.title)}">${esc(it.title)}</button>
                 ${inlineTicketHTML}
-                ${window.StarHelmSync?.renderRemoteHostBadge?.(getTaskById(it.taskId) || it, C()?.ui?.snap, { compact: true }) || ''}
+                ${remoteHostBadgeHtml}
               </div>
               <div class="sm-rel-card-right">
                 ${statusPills.length ? `<div class="sm-rel-card-badges">${statusPills.join('')}</div>` : ''}
@@ -13699,7 +13715,28 @@
     const metaEl = $('#smRelPromoteMeta');
     if (metaEl) metaEl.textContent = `第 ${round} 轮 · ${linkedPending.length} 项待发${vt.release?.batch ? ` · ${vt.release.batch}` : ''}`;
     const ta = $('#smRelPromoteConclusion');
-    if (ta) ta.value = String(vt.release?.verifiedSummary || vt.summary || '').trim();
+    if (ta) {
+      const initSummary = String(vt.release?.verifiedSummary || vt.summary || '').trim();
+      ta.value = initSummary;
+      delete ta.dataset.smRelEdited;
+      if (!initSummary && vt.st === 'done' && typeof C()?.ensureTaskDetailHydrated === 'function') {
+        const markEdited = () => { ta.dataset.smRelEdited = '1'; };
+        ta.addEventListener('input', markEdited, { once: true });
+        Promise.resolve(C().ensureTaskDetailHydrated(vid))
+          .then(hydrated => {
+            ta.removeEventListener('input', markEdited);
+            if (S.relPromoteVerifyTaskId !== vid || !$('#smRelPromoteModal')?.classList.contains('open')) return;
+            const liveTa = $('#smRelPromoteConclusion');
+            if (!liveTa || liveTa.dataset.smRelEdited === '1' || liveTa.value.trim() !== '') return;
+            const curVt = hydrated || getTaskById(vid);
+            const nextSummary = String(curVt?.release?.verifiedSummary || curVt?.summary || '').trim();
+            if (nextSummary) liveTa.value = nextSummary;
+          })
+          .catch(() => {
+            ta.removeEventListener('input', markEdited);
+          });
+      }
+    }
     const rg = $('#smRelPromoteRefreshGit');
     if (rg) rg.checked = true;
     const mv = $('#smRelPromoteMarkVer');
@@ -13728,11 +13765,13 @@
       callBackend('checkReleaseDrift', { verifyTaskId: vid, taskIds: linkedPending.map(x => x.id), fetchRemote: true })
         .then(dr => {
           if (S.relPromoteVerifyTaskId !== vid || !$('#smRelPromoteModal')?.classList.contains('open')) return;
-          if (!dr?.hasDrift || !Array.isArray(dr.items) || !dr.items.length) {
-            driftEl.className = 'sm-rel-drift-box is-ok';
-            driftEl.textContent = '✓ 发前防漂移检查通过：目标分支相对核对快照无新增提交';
-          } else {
+          const skippedRepos = Array.isArray(dr?.skippedRepos) ? dr.skippedRepos.filter(Boolean) : [];
+          const hasDrift = Boolean(dr?.hasDrift && Array.isArray(dr.items) && dr.items.length > 0);
+          if (hasDrift) {
             driftEl.className = 'sm-rel-drift-box is-warn';
+            const skippedNoteHtml = skippedRepos.length > 0
+              ? `<div class="sm-rel-drift-row">⚠ 另有 ${skippedRepos.length} 个远端仓库未在本机映射，未完成本地漂移校验：${skippedRepos.slice(0, 5).map(r => `<code>${esc(r)}</code>`).join('、')}${skippedRepos.length > 5 ? ` 等 ${skippedRepos.length} 个` : ''}</div>`
+              : '';
             driftEl.innerHTML = `
               <div class="sm-rel-drift-hd">⚠ 检测到核对后分支有新增提交（建议确认或再核一轮）</div>
               ${dr.items.map(it => `
@@ -13740,7 +13779,24 @@
                   <strong>${esc(it.repo)}</strong> <code>${esc(it.branch || '')}</code>
                   <span>${esc(it.warning || '')}</span>
                   ${(it.newCommits || []).slice(0, 3).map(c => `<div class="sm-rel-drift-c">${esc(c)}</div>`).join('')}
-                </div>`).join('')}`;
+                </div>`).join('')}
+              ${skippedNoteHtml}`;
+          } else if (skippedRepos.length > 0) {
+            driftEl.className = 'sm-rel-drift-box is-warn';
+            const checkedHint = (typeof dr?.checkedCount === 'number' && dr.checkedCount > 0)
+              ? `（已本地核对 ${dr.checkedCount} 个仓库无漂移）`
+              : '';
+            const skippedList = skippedRepos.slice(0, 5).map(r => `<code>${esc(r)}</code>`).join('、')
+              + (skippedRepos.length > 5 ? ` 等 ${skippedRepos.length} 个` : '');
+            driftEl.innerHTML = `
+              <div class="sm-rel-drift-hd">⚠ 有 ${skippedRepos.length} 个远端仓库未在本机映射，未完成本地漂移校验${checkedHint}</div>
+              <div class="sm-rel-drift-row">${skippedList}</div>`;
+          } else if (typeof dr?.checkedCount === 'number' && dr.checkedCount === 0) {
+            driftEl.className = 'sm-rel-drift-box is-warn';
+            driftEl.textContent = '⚠ 本机未找到对应仓库，无法执行本地防漂移核对（请核对仓库映射或在对应主机确认提交）';
+          } else {
+            driftEl.className = 'sm-rel-drift-box is-ok';
+            driftEl.textContent = '✓ 发前防漂移检查通过：目标分支相对核对快照无新增提交';
           }
         })
         .catch(() => {

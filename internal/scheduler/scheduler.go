@@ -141,6 +141,12 @@ type Scheduler struct {
 	desktopSweepInFlight atomic.Bool
 	focusedTaskID        string
 	visibleTaskIDs       []string
+	focusSkipSeq         map[string]uint64
+	focusSkipHost        string
+	desktopSweepEmptySeq  uint64
+	desktopSweepEmptyHost string
+	drainQueuedEmptySeq   uint64
+	drainQueuedEmptyHost  string
 	lastFocusFullSync    map[string]time.Time
 	desktopSyncMu        map[string]*sync.Mutex
 	lastAutoReopen       map[string]time.Time
@@ -382,6 +388,7 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		queueDrainFailCount:    map[string]int{},
 		queueDrainRetryAfter:   map[string]time.Time{},
 		lastFocusFullSync:    map[string]time.Time{},
+		focusSkipSeq:         map[string]uint64{},
 		desktopSyncMu:        map[string]*sync.Mutex{},
 		lastAutoReopen:       map[string]time.Time{},
 		autoReopenAttempts:   map[string]int{},
@@ -4064,6 +4071,7 @@ func (s *Scheduler) SetFocusedTask(ctx context.Context, taskID string) {
 	taskID = strings.TrimSpace(taskID)
 	s.mu.Lock()
 	s.focusedTaskID = taskID
+	delete(s.focusSkipSeq, taskID)
 	s.resetSentScreenLocked(taskID)
 	bg := s.bgCtx
 	sess := s.sessions[taskID]
@@ -4129,9 +4137,35 @@ func (s *Scheduler) SetVisibleTasks(ctx context.Context, taskIDs []string) {
 	s.mu.Lock()
 	s.visibleTaskIDs = clean
 	for _, id := range clean {
+		delete(s.focusSkipSeq, id)
 		s.resetSentScreenLocked(id)
 	}
 	s.mu.Unlock()
+}
+
+func (s *Scheduler) shouldSkipFocusSyncLocked(taskID string, storeSeq uint64, selfHost string) bool {
+	if taskID == "" || s.sessions[taskID] != nil || s.activeRunID[taskID] != "" || s.termBurstActive[taskID] {
+		return true
+	}
+	if storeSeq > 0 && s.focusSkipHost == selfHost {
+		if skipSeq, ok := s.focusSkipSeq[taskID]; ok && skipSeq == storeSeq {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) shouldSkipIdleDesktopSweep() bool {
+	curSeq := s.store.MutationSeq()
+	if curSeq == 0 {
+		return false
+	}
+	selfHost := s.syncSelfHostID()
+	s.mu.Lock()
+	skip := s.desktopSweepEmptySeq == curSeq && s.desktopSweepEmptyHost == selfHost &&
+		s.drainQueuedEmptySeq == curSeq && s.drainQueuedEmptyHost == selfHost
+	s.mu.Unlock()
+	return skip
 }
 
 func (s *Scheduler) syncFocusedTaskSilent(ctx context.Context, taskID string) {
@@ -4146,17 +4180,36 @@ func (s *Scheduler) syncFocusedTaskSilent(ctx context.Context, taskID string) {
 	if isLive || burstActive {
 		return
 	}
+	seqBefore := s.store.MutationSeq()
+	selfHost := s.syncSelfHostID()
+	recordSkip := func() {
+		if seqBefore > 0 && s.store.MutationSeq() == seqBefore {
+			s.mu.Lock()
+			if s.focusSkipHost != selfHost || s.focusSkipSeq == nil || len(s.focusSkipSeq) > 32 {
+				s.focusSkipSeq = make(map[string]uint64)
+				s.focusSkipHost = selfHost
+			}
+			s.focusSkipSeq[taskID] = seqBefore
+			s.mu.Unlock()
+		}
+	}
 	t, err := s.store.GetTaskMeta(ctx, taskID)
-	if err != nil || t == nil || !isExternalSessionStation(t.StationID) {
+	if err != nil {
+		return
+	}
+	if t == nil || s.isOwnedByOtherHost(t.OwnerHostID) || !isExternalSessionStation(t.StationID) {
+		recordSkip()
 		return
 	}
 	switch t.Status {
 	case domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusReview, domain.StatusFailed:
 	default:
+		recordSkip()
 		return
 	}
 	sid := strings.TrimSpace(t.SessionID)
 	if sid == "" && t.StationID != domain.StationOrca {
+		recordSkip()
 		return
 	}
 	var stationExe string
@@ -4341,6 +4394,9 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	if err != nil || t == nil {
 		return nil, "", errors.New("任务不存在")
 	}
+	if silentBg && s.isOwnedByOtherHost(t.OwnerHostID) {
+		return t, "任务归属其他主机，跳过本地后台桌面会话同步", nil
+	}
 	if !isExternalSessionStation(t.StationID) {
 		return nil, "", errors.New("当前工位暂不支持外部会话双向同步")
 	}
@@ -4384,7 +4440,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 				chkCtx, chkCancel := context.WithTimeout(context.Background(), 3*time.Second)
 				latestMeta, mErr := s.store.GetTaskMeta(chkCtx, taskID)
 				chkCancel()
-				if mErr != nil || latestMeta == nil || latestMeta.ActiveRunID != origActiveRunID {
+				if mErr != nil || latestMeta == nil || latestMeta.ActiveRunID != origActiveRunID || s.isOwnedByOtherHost(latestMeta.OwnerHostID) {
 					return false
 				}
 				switch latestMeta.Status {
@@ -5080,6 +5136,16 @@ func (s *Scheduler) settleUnreachableStartupDesktopTasks(ctx context.Context) {
 }
 
 func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) bool {
+	curSeq := s.store.MutationSeq()
+	selfHost := s.syncSelfHostID()
+	if fastStartup && curSeq > 0 {
+		s.mu.Lock()
+		skip := s.desktopSweepEmptySeq == curSeq && s.desktopSweepEmptyHost == selfHost
+		s.mu.Unlock()
+		if skip {
+			return false
+		}
+	}
 	tasks, err := listTasksByStatusesFast(ctx, s.store,
 		domain.StatusRunning,
 		domain.StatusNeedsMe,
@@ -5095,6 +5161,7 @@ func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) 
 	s.mu.Unlock()
 	var candidates []domain.Task
 	missingStationForActive := false
+	hasLocalExternal := false
 	for _, t := range tasks {
 		if s.isOwnedByOtherHost(t.OwnerHostID) {
 			continue
@@ -5117,6 +5184,7 @@ func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) 
 		default:
 			continue
 		}
+		hasLocalExternal = true
 		// Throttle off-focus idle external review/paused/non-transient-failed sweeps to 60s to avoid spawning CLI probes every 10s per card.
 		if fastStartup && t.ID != focusedID &&
 			(t.Status == domain.StatusReview || t.Status == domain.StatusPaused ||
@@ -5148,8 +5216,19 @@ func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) 
 		candidates = append(candidates, t)
 	}
 	if len(candidates) == 0 {
+		s.mu.Lock()
+		if !hasLocalExternal && !missingStationForActive && curSeq > 0 && s.store.MutationSeq() == curSeq {
+			s.desktopSweepEmptySeq = curSeq
+			s.desktopSweepEmptyHost = selfHost
+		} else {
+			s.desktopSweepEmptySeq = 0
+		}
+		s.mu.Unlock()
 		return missingStationForActive
 	}
+	s.mu.Lock()
+	s.desktopSweepEmptySeq = 0
+	s.mu.Unlock()
 	// Prioritize focused, then active/reconnecting/paused tasks first so running terminals attach before background review refreshes!
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].ID == focusedID && candidates[j].ID != focusedID {
@@ -6194,6 +6273,12 @@ func (s *Scheduler) SetWidgetRefreshHint(fn func(reason string)) {
 func (s *Scheduler) SetSyncCoordinator(coord domain.SyncCoordinator) {
 	s.mu.Lock()
 	s.syncCoord = coord
+	s.focusSkipSeq = make(map[string]uint64)
+	s.focusSkipHost = ""
+	s.desktopSweepEmptySeq = 0
+	s.desktopSweepEmptyHost = ""
+	s.drainQueuedEmptySeq = 0
+	s.drainQueuedEmptyHost = ""
 	s.mu.Unlock()
 }
 
@@ -6249,6 +6334,47 @@ func (s *Scheduler) isTargetedToOtherHost(targetHostID string) bool {
 		return false
 	}
 	return true
+}
+
+func (s *Scheduler) resolveHostDisplayName(ctx context.Context, hostID, fallbackName string) string {
+	hid := strings.TrimSpace(hostID)
+	fb := strings.TrimSpace(fallbackName)
+	if hid == "" {
+		return fb
+	}
+	if coord := s.activeSyncCoord(); coord != nil {
+		if st := coord.Status(ctx); st != nil {
+			for k, v := range st.MemberAliases {
+				if strings.EqualFold(strings.TrimSpace(k), hid) && strings.TrimSpace(v) != "" {
+					return strings.TrimSpace(v)
+				}
+			}
+			for _, m := range st.Members {
+				if strings.EqualFold(strings.TrimSpace(m.HostID), hid) {
+					if cn := strings.TrimSpace(m.CustomName); cn != "" {
+						return cn
+					}
+					if hn := strings.TrimSpace(m.HostName); hn != "" && fb == "" {
+						fb = hn
+					}
+				}
+			}
+			for _, p := range st.Peers {
+				if strings.EqualFold(strings.TrimSpace(p.HostID), hid) {
+					if hn := strings.TrimSpace(p.HostName); hn != "" && fb == "" {
+						fb = hn
+					}
+				}
+			}
+			if strings.EqualFold(strings.TrimSpace(st.HostID), hid) && strings.TrimSpace(st.HostName) != "" && fb == "" {
+				fb = strings.TrimSpace(st.HostName)
+			}
+		}
+	}
+	if fb != "" {
+		return fb
+	}
+	return hid
 }
 
 func syncShortHash(raw string) string {
@@ -6969,21 +7095,35 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 	didaConfigured := false
 	yxConfigured := false
 	dtConfigured := false
+	var cachedCfg domain.AppSettings
+	var lastCadenceStoreSeq uint64
+	cadenceLoaded := false
+	var lastPromoteStoreSeq uint64
+	var lastPromoteActive int32 = -1
+	lastPromoteAt := time.Time{}
 	reloadCadence := func() {
-		if cfg, err := s.store.LoadSettings(ctx); err == nil {
-			didaSec = cfg.DidaSyncIntervalSec
-			yxSec = cfg.YunxiaoSyncIntervalSec
-			dtFallbackMin = cfg.DingTalkFallbackMin
-			dtMode = cfg.DingTalkMode
-			didaConfigured = sources.IsSourceConfigured(cfg, "dida365")
-			yxConfigured = sources.IsSourceConfigured(cfg, "yunxiao")
-			dtConfigured = (dtMode == "" || dtMode == "native_dws") && s.cachedFindDWSBinary(cfg.DWSPath) != ""
-			if cfg.RetentionDays >= 1 {
-				retentionDays = cfg.RetentionDays
+		curSeq := s.store.MutationSeq()
+		if !cadenceLoaded || curSeq != lastCadenceStoreSeq {
+			if cfg, err := s.store.LoadSettings(ctx); err == nil {
+				cachedCfg = cfg
+				lastCadenceStoreSeq = curSeq
+				cadenceLoaded = true
+				didaSec = cfg.DidaSyncIntervalSec
+				yxSec = cfg.YunxiaoSyncIntervalSec
+				dtFallbackMin = cfg.DingTalkFallbackMin
+				dtMode = cfg.DingTalkMode
+				didaConfigured = sources.IsSourceConfigured(cfg, "dida365")
+				yxConfigured = sources.IsSourceConfigured(cfg, "yunxiao")
+				if cfg.RetentionDays >= 1 {
+					retentionDays = cfg.RetentionDays
+				}
 			}
-			if !s.dwsInstalling.Load() && (dtConfigured || s.dtWorker.Status(cfg).Running) {
+		}
+		if cadenceLoaded {
+			dtConfigured = (dtMode == "" || dtMode == "native_dws") && s.cachedFindDWSBinary(cachedCfg.DWSPath) != ""
+			if !s.dwsInstalling.Load() && (dtConfigured || s.dtWorker.Status(cachedCfg).Running) {
 				if s.dtReconcileInFlight.CompareAndSwap(false, true) {
-					cfgCopy := cfg
+					cfgCopy := cachedCfg
 					go func() {
 						defer s.dtReconcileInFlight.Store(false)
 						s.dtWorker.Reconcile(ctx, cfgCopy)
@@ -7016,19 +7156,28 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			// Seamless real-time reverse sync (<=2s) for the currently viewed external-session task
 			// (or visible Matrix panes) so interactions in desktop/CLI apps appear automatically.
 			if s.desktopStartupReady.Load() && !s.quitting.Load() {
+				curSeq := s.store.MutationSeq()
+				selfHost := s.syncSelfHostID()
 				s.mu.Lock()
 				fid := s.focusedTaskID
-				vis := append([]string(nil), s.visibleTaskIDs...)
-				s.mu.Unlock()
+				var targets []string
 				if fid != "" {
-					go s.syncFocusedTaskSilent(ctx, fid)
-				} else if len(vis) > 0 {
-					for i, vid := range vis {
+					if !s.shouldSkipFocusSyncLocked(fid, curSeq, selfHost) {
+						targets = []string{fid}
+					}
+				} else if len(s.visibleTaskIDs) > 0 {
+					for i, vid := range s.visibleTaskIDs {
 						if i >= 4 {
 							break
 						}
-						go s.syncFocusedTaskSilent(ctx, vid)
+						if !s.shouldSkipFocusSyncLocked(vid, curSeq, selfHost) {
+							targets = append(targets, vid)
+						}
 					}
+				}
+				s.mu.Unlock()
+				for _, tid := range targets {
+					go s.syncFocusedTaskSilent(ctx, tid)
 				}
 			}
 		case now := <-tick.C:
@@ -7093,7 +7242,7 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			// (Orca, T3 Code, Codex, Claude) so off-focus external interactions & anomaly recoveries stay in sync!
 			if s.desktopStartupReady.Load() && !s.quitting.Load() && now.Sub(lastDesktopSweep) >= 10*time.Second {
 				lastDesktopSweep = now
-				if s.desktopSweepInFlight.CompareAndSwap(false, true) {
+				if !s.shouldSkipIdleDesktopSweep() && s.desktopSweepInFlight.CompareAndSwap(false, true) {
 					go func() {
 						defer s.desktopSweepInFlight.Store(false)
 						s.reconcileDesktopPass(ctx, true)
@@ -7115,7 +7264,14 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			if now.Sub(lastCadenceCheck) >= 15*time.Second {
 				lastCadenceCheck = now
 				reloadCadence()
-				s.PromoteQueue(ctx)
+				curSeq := s.store.MutationSeq()
+				curActive := s.activeCount.Load()
+				if curSeq != lastPromoteStoreSeq || curActive != lastPromoteActive || now.Sub(lastPromoteAt) >= 60*time.Second {
+					lastPromoteStoreSeq = curSeq
+					lastPromoteActive = curActive
+					lastPromoteAt = now
+					s.PromoteQueue(ctx)
+				}
 			}
 			if now.Sub(lastRetCheck) >= 30*time.Minute {
 				lastRetCheck = now
@@ -7582,14 +7738,49 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 			}
 		}
 	})
+	// Keep Files intact on the 30 most recent unfocused done tasks so Kanban's 30-item done column
+	// preserves immediate file badges while older done / archived / cancelled tasks carry FileCount only.
+	type doneRank struct {
+		idx int
+		ts  time.Time
+	}
+	var unfocusedDone []doneRank
+	for i := range tasks {
+		if tasks[i].ID != focusedID && tasks[i].Status == domain.StatusDone {
+			ts := tasks[i].UpdatedAt
+			if tasks[i].CompletedAt != nil && !tasks[i].CompletedAt.IsZero() {
+				ts = *tasks[i].CompletedAt
+			}
+			unfocusedDone = append(unfocusedDone, doneRank{idx: i, ts: ts})
+		}
+	}
+	keepFilesDoneIdx := make(map[int]bool, 30)
+	if len(unfocusedDone) <= 30 {
+		for _, dr := range unfocusedDone {
+			keepFilesDoneIdx[dr.idx] = true
+		}
+	} else {
+		sort.SliceStable(unfocusedDone, func(a, b int) bool {
+			return unfocusedDone[a].ts.After(unfocusedDone[b].ts)
+		})
+		for _, dr := range unfocusedDone[:30] {
+			keepFilesDoneIdx[dr.idx] = true
+		}
+	}
+
 	for i := range tasks {
 		isTerminalUnfocused := tasks[i].ID != focusedID &&
 			(tasks[i].Status == domain.StatusArchived || tasks[i].Status == domain.StatusDone || tasks[i].Status == domain.StatusCancelled)
 		if isTerminalUnfocused {
 			// Strip heavy body fields on unfocused terminal tasks (hydrated on demand via getTaskDetail);
-			// cuts real-world 750-task Snapshot JSON by ~10x (5.25MB -> ~500KB) while keeping all sidebar/filter/release/split metadata intact.
-			// Keep ExtraNotes (needed by openDispatchModal when re-dispatching cancelled tasks)
-			// and Files (needed by Kanban done "N 文件" badges).
+			// preserves all sidebar/filter/kanban/release/split metadata while slashing Snapshot JSON size.
+			tasks[i].FileCount = len(tasks[i].Files)
+			if !keepFilesDoneIdx[i] {
+				tasks[i].Files = nil
+			}
+			if tasks[i].Status != domain.StatusCancelled {
+				tasks[i].ExtraNotes = ""
+			}
 			tasks[i].LiveScreen = ""
 			tasks[i].Description = ""
 			tasks[i].Summary = ""
@@ -7598,6 +7789,72 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 			tasks[i].Fields = nil
 			tasks[i].SourceEvents = nil
 			tasks[i].DismissedSourceSig = ""
+			tasks[i].WritebackDraft = ""
+			tasks[i].VerifyResult = ""
+			tasks[i].Caveats = ""
+			tasks[i].ArtifactRef = ""
+			tasks[i].LatestProgress = ""
+			tasks[i].LastError = ""
+			tasks[i].WritebackError = ""
+			tasks[i].WritebackKey = ""
+			tasks[i].Baseline = nil
+			tasks[i].HandoffContext = ""
+			tasks[i].ReviewFindings = nil
+			tasks[i].ReworkHistory = nil
+			tasks[i].DevOps = nil
+			tasks[i].QueuedMessages = nil
+			tasks[i].ScheduledDispatch = nil
+			tasks[i].DingTalkAnchor = ""
+			tasks[i].OrcaResumeCmd = ""
+			tasks[i].ScreenBlobSHA256 = ""
+			tasks[i].StepsBlobSHA256 = ""
+			tasks[i].Steps = nil
+			tasks[i].Attachments = nil
+			if len(tasks[i].Subtasks) > 0 {
+				compactSubs := make([]domain.BatchSubtask, len(tasks[i].Subtasks))
+				for j, sub := range tasks[i].Subtasks {
+					sub.Writeback = ""
+					compactSubs[j] = sub
+				}
+				tasks[i].Subtasks = compactSubs
+			}
+			if tasks[i].Release != nil {
+				r := tasks[i].Release
+				isActivePipeline := r.DeployMode != "" &&
+					tasks[i].Status != domain.StatusArchived &&
+					r.Stage != domain.ReleaseStageReleasedProd
+				if !isActivePipeline && (tasks[i].Status == domain.StatusArchived ||
+					(tasks[i].Status == domain.StatusDone && r.Stage == domain.ReleaseStageReleasedProd)) {
+					tasks[i].Release = &domain.ReleaseRecord{
+						Stage:      r.Stage,
+						Batch:      r.Batch,
+						Blocked:    r.Blocked,
+						DirectProd: r.DirectProd,
+						DeployMode: r.DeployMode,
+						ReleasedAt: r.ReleasedAt,
+					}
+				}
+			}
+			if len(tasks[i].SplitChildren) > 0 {
+				compactChildren := make([]domain.SplitChildRecord, len(tasks[i].SplitChildren))
+				for j, ch := range tasks[i].SplitChildren {
+					compactChildren[j] = domain.SplitChildRecord{
+						ID:              ch.ID,
+						Title:           ch.Title,
+						Role:            ch.Role,
+						RoleLabel:       ch.RoleLabel,
+						OwnerScope:      ch.OwnerScope,
+						AssigneeName:    ch.AssigneeName,
+						YunxiaoID:       ch.YunxiaoID,
+						YunxiaoSerial:   ch.YunxiaoSerial,
+						YunxiaoStatus:   ch.YunxiaoStatus,
+						LocalTaskID:     ch.LocalTaskID,
+						SyncError:       ch.SyncError,
+						StatusUpdatedAt: ch.StatusUpdatedAt,
+					}
+				}
+				tasks[i].SplitChildren = compactChildren
+			}
 		} else if pScr, ok := pickerCopy[tasks[i].ID]; ok && pScr != "" {
 			// Preserve active TUI modals (/mcp, /model, /resume) across periodic Snapshot refreshes!
 			tasks[i].LiveScreen = pScr
@@ -10886,11 +11143,22 @@ func (s *Scheduler) drainIdleQueuedTasks(ctx context.Context) {
 	if s.quitting.Load() || ctx.Err() != nil {
 		return
 	}
+	curSeq := s.store.MutationSeq()
+	selfHost := s.syncSelfHostID()
+	if curSeq > 0 {
+		s.mu.Lock()
+		skip := s.drainQueuedEmptySeq == curSeq && s.drainQueuedEmptyHost == selfHost
+		s.mu.Unlock()
+		if skip {
+			return
+		}
+	}
 	tasks, err := listTasksByStatusesFast(ctx, s.store, domain.StatusReview)
 	if err != nil {
 		return
 	}
 	anyDrained := false
+	hasLocalReviewQueued := false
 	for _, t := range tasks {
 		if ctx.Err() != nil || s.quitting.Load() {
 			break
@@ -10901,10 +11169,19 @@ func (s *Scheduler) drainIdleQueuedTasks(ctx context.Context) {
 		if t.Status != domain.StatusReview || t.Phase == "已取消本轮" || len(t.QueuedMessages) == 0 {
 			continue
 		}
+		hasLocalReviewQueued = true
 		if s.tryTriggerAutoDrainQueued(ctx, t.ID, false) {
 			anyDrained = true
 		}
 	}
+	s.mu.Lock()
+	if !hasLocalReviewQueued && curSeq > 0 && s.store.MutationSeq() == curSeq {
+		s.drainQueuedEmptySeq = curSeq
+		s.drainQueuedEmptyHost = selfHost
+	} else {
+		s.drainQueuedEmptySeq = 0
+	}
+	s.mu.Unlock()
 	if anyDrained {
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)

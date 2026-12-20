@@ -2906,7 +2906,7 @@ html[data-mode="light"] .w-pf-sel option { background: #ffffff; color: #111827; 
   padding: 0 5px;
   gap: 3px;
   font-size: 10px;
-  max-width: 108px;
+  max-width: 148px;
 }
 .w-remote-host-badge .w-rhb-ico {
   flex-shrink: 0;
@@ -3057,8 +3057,11 @@ html[data-mode="light"] .w-pf-remote-strip {
 
 .w-detail-host-sel {
   height: 28px;
-  max-width: 132px;
-  padding: 0 22px 0 8px;
+  max-width: 210px;
+  padding: 0 24px 0 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border-radius: 7px;
   border: 1px solid var(--w-border);
   background: var(--w-bg-card);

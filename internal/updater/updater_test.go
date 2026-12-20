@@ -411,3 +411,75 @@ func TestPruneStaleUpdateDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadAndInstallForVersionBypassesStaleCache(t *testing.T) {
+	var hits atomic.Int32
+	var latestTag atomic.Value
+	latestTag.Store("v0.1.0")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		tag := latestTag.Load().(string)
+		_ = json.NewEncoder(w).Encode(ghRelease{
+			TagName: tag,
+			Name:    "StarHelm " + tag,
+			HTMLURL: "https://github.com/fengzhangxian/StarHelm/releases/tag/" + tag,
+		})
+	}))
+	defer srv.Close()
+
+	u := &Updater{
+		apiBaseURL: srv.URL,
+		repo:       "fengzhangxian/StarHelm",
+		currentVer: "0.1.0",
+		goos:       "windows",
+		goarch:     "amd64",
+		cacheTTL:   60 * time.Second,
+		httpClient: srv.Client(),
+	}
+
+	// 1. Seed 60s cache with no update (v0.1.0 == currentVer).
+	chk0, err := u.CheckCached(context.Background(), false)
+	if err != nil || chk0.HasUpdate || hits.Load() != 1 {
+		t.Fatalf("initial CheckCached mismatch: chk=%+v err=%v hits=%d", chk0, err, hits.Load())
+	}
+
+	// 2. Server publishes v0.2.0 within the 60s cache window; DownloadAndInstallForVersion
+	// MUST bypass the stale !HasUpdate cache and discover v0.2.0 (failing on browser_only assets,
+	// not returning a silent no-op).
+	latestTag.Store("v0.2.0")
+	_, err = u.DownloadAndInstallForVersion(context.Background(), "v0.2.0", nil)
+	if err == nil || !strings.Contains(err.Error(), "未找到适配当前系统架构的安装包") {
+		t.Fatalf("expected browser_only error after fresh check for v0.2.0, got err=%v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected stale !HasUpdate cache to be refreshed (hits=2), got %d", hits.Load())
+	}
+	cached, ok := u.LastCachedCheck()
+	if !ok || cached.LatestVersion != "0.2.0" || !cached.HasUpdate {
+		t.Fatalf("expected cache updated to v0.2.0, got ok=%v chk=%+v", ok, cached)
+	}
+
+	// 3. Requesting targetVersion v0.3.0 when cache only has v0.2.0 MUST also force a fresh check.
+	latestTag.Store("v0.3.0")
+	_, err = u.DownloadAndInstallForVersion(context.Background(), "v0.3.0", nil)
+	if err == nil || !strings.Contains(err.Error(), "未找到适配当前系统架构的安装包") {
+		t.Fatalf("expected browser_only error after fresh check for v0.3.0, got err=%v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected lagging cache (0.2.0 < 0.3.0) to force refresh (hits=3), got %d", hits.Load())
+	}
+	cached, _ = u.LastCachedCheck()
+	if cached.LatestVersion != "0.3.0" {
+		t.Fatalf("expected cache updated to 0.3.0, got %+v", cached)
+	}
+
+	// 4. Requesting targetVersion v0.3.0 when cache already has v0.3.0 with HasUpdate=true reuses cache.
+	_, err = u.DownloadAndInstallForVersion(context.Background(), "v0.3.0", nil)
+	if err == nil || !strings.Contains(err.Error(), "未找到适配当前系统架构的安装包") {
+		t.Fatalf("expected browser_only error from fresh v0.3.0 cache, got err=%v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected matching v0.3.0 cache to be reused (hits=3), got %d", hits.Load())
+	}
+}

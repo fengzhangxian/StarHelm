@@ -540,7 +540,7 @@ func (m *splitJobManager) ReloadFromStore(ctx context.Context) {
 			}
 		}
 		// Never clobber a split job that is actively running on this host!
-		if cur != nil && cur.job.DeletedAt == nil && (cur.cancel != nil || isSplitJobRunningStatus(cur.job.Status)) {
+		if cur != nil && cur.job.DeletedAt == nil && (cur.cancel != nil || (!m.sched.isOwnedByOtherHost(cur.job.OwnerHostID) && isSplitJobRunningStatus(cur.job.Status))) {
 			if oldKey != "" && oldKey != id {
 				cur.job.TaskID = id
 				delete(m.jobs, oldKey)
@@ -906,6 +906,7 @@ func summarizeSplitJob(j domain.SplitJob) domain.SplitJobSummary {
 	}
 	sum := domain.SplitJobSummary{
 		TaskID:                     j.TaskID,
+		OwnerHostID:                j.OwnerHostID,
 		TaskTitle:                  j.TaskTitle,
 		Source:                     j.Source,
 		SourceLabel:                j.SourceLabel,
@@ -1229,6 +1230,9 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 
 	entry.runID = runID
 	entry.cancel = cancelFn
+	if selfHostID := s.syncSelfHostID(); selfHostID != "" {
+		entry.job.OwnerHostID = selfHostID
+	}
 	entry.job.TaskTitle = task.Title
 	entry.job.Source = task.Source
 	entry.job.SourceLabel = task.SourceLabel
@@ -1323,6 +1327,13 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 				return
 			} else if tok != nil {
 				splitJobLeaseTok = tok
+				if selfHostID := m.sched.syncSelfHostID(); selfHostID != "" {
+					m.mu.Lock()
+					if _, e := m.findJobByRunLocked(taskID, runID, entry); e != nil && strings.TrimSpace(e.job.OwnerHostID) == "" {
+						e.job.OwnerHostID = selfHostID
+					}
+					m.mu.Unlock()
+				}
 				leaseRenewStop = make(chan struct{})
 				renewEvery := m.leaseRenewInterval
 				if renewEvery <= 0 {
@@ -1901,6 +1912,9 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 	m.seq++
 	runID := m.seq
 	e.runID = runID
+	if selfHostID := s.syncSelfHostID(); selfHostID != "" {
+		e.job.OwnerHostID = selfHostID
+	}
 	e.job.TaskTitle = task.Title
 	e.job.Source = task.Source
 	e.job.SourceLabel = task.SourceLabel

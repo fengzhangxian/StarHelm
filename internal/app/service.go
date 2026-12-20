@@ -5089,6 +5089,40 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if !connect.IsIncomingPeerRPC(ctx) {
+			if existing, found := s.sched.GetSplitJob(p.TaskID); found {
+				ownerHost := strings.TrimSpace(existing.OwnerHostID)
+				selfHost := s.currentSelfHostID(ctx)
+				isRunning := existing.Status == domain.SplitJobQueued ||
+					existing.Status == domain.SplitJobPreparing ||
+					existing.Status == domain.SplitJobAnalyzing ||
+					existing.Status == domain.SplitJobApplying
+				if ownerHost != "" && selfHost != "" && !strings.EqualFold(ownerHost, selfHost) && isRunning {
+					payload := map[string]any{
+						"taskId":  existing.TaskID,
+						"syncKey": strings.TrimSpace(existing.TaskSyncKey),
+					}
+					if resp, rErr := s.callRemoteOwnerAction(ctx, ownerHost, "mobile.cancelSplitJob", payload, 10*time.Second); rErr == nil && resp.OK {
+						cancelled := true
+						var remoteJob any
+						if mp, ok := resp.Data.(map[string]any); ok {
+							if cv, ok := mp["cancelled"].(bool); ok {
+								cancelled = cv
+							}
+							remoteJob = mp["job"]
+						}
+						s.triggerFastPeerSyncPull()
+						return map[string]any{
+							"cancelled":      cancelled,
+							"job":            remoteJob,
+							"jobs":           s.sched.ListSplitJobSummaries(),
+							"remoteHostId":   ownerHost,
+							"remoteHostName": s.resolvePeerDisplayName(ctx, ownerHost),
+						}, nil
+					}
+				}
+			}
+		}
 		job, ok := s.sched.CancelSplitJob(p.TaskID)
 		return map[string]any{"cancelled": ok, "job": job, "jobs": s.sched.ListSplitJobSummaries()}, nil
 
@@ -8860,6 +8894,7 @@ func (s *Service) openWidgetDispatchPreflight(ctx context.Context, taskIDs []str
 		"selfHostId":             selfHostID,
 		"selfHostName":           selfHostName,
 		"peers":                  peers,
+		"syncStatus":             syncStatus,
 	}
 	if s.ctrl != nil {
 		// Tell primary widget drag ended cleanly (keeping multi-selection until user confirms or cancels preflight)
@@ -8875,6 +8910,7 @@ func (s *Service) openWidgetDispatchPreflight(ctx context.Context, taskIDs []str
 		"selfHostId":   selfHostID,
 		"selfHostName": selfHostName,
 		"peers":        peers,
+		"syncStatus":   syncStatus,
 	}
 }
 

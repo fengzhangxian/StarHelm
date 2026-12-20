@@ -1120,6 +1120,43 @@
     return `<div class="cr-diff-box">${out.join('')}</div>`;
   }
 
+  function renderReviewerHostBadgeHTML(item, opts = {}) {
+    const hid = String(item?.reviewerHostId || '').trim();
+    if (!hid) return '';
+    const snap = opts.snap || C()?.ui?.snap;
+    const selfHost = String(snap?.syncStatus?.hostId || snap?.connectStatus?.hostId || '').trim();
+    if (selfHost && hid.toLowerCase() === selfHost.toLowerCase()) return '';
+    if (typeof window.StarHelmSync?.renderHostBadgeById === 'function') {
+      return window.StarHelmSync.renderHostBadgeById(hid, snap, {
+        compact: opts.compact !== false,
+        title: opts.title || undefined,
+      }) || '';
+    }
+    const ss = snap?.syncStatus;
+    let resolved = '';
+    const aliases = ss?.memberAliases && typeof ss.memberAliases === 'object' ? ss.memberAliases : null;
+    if (aliases) {
+      for (const [k, v] of Object.entries(aliases)) {
+        if (String(k || '').trim().toLowerCase() === hid.toLowerCase() && String(v || '').trim()) {
+          resolved = String(v).trim();
+          break;
+        }
+      }
+    }
+    if (!resolved && Array.isArray(ss?.members)) {
+      const m = ss.members.find(x => String(x?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
+      if (m?.customName) resolved = String(m.customName).trim();
+      else if (m?.hostName) resolved = String(m.hostName).trim();
+    }
+    if (!resolved && Array.isArray(ss?.peers)) {
+      const p = ss.peers.find(x => String(x?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
+      if (p?.hostName) resolved = String(p.hostName).trim();
+    }
+    const lbl = resolved || hid;
+    const compactCls = opts.compact !== false ? ' is-compact' : '';
+    return `<span class="remote-host-badge is-owner is-online${compactCls}" title="${esc(opts.title || `评审主机：${lbl}`)}"><i class="rhb-dot" aria-hidden="true"></i><span class="rhb-name">${esc(lbl)}</span></span>`;
+  }
+
   function renderDecisionButtonsHTML(item) {
     const core = C();
     const cfgCR = core?.ui?.snap?.settings?.codeReview || {};
@@ -1133,6 +1170,7 @@
       const batchTxt = item.totalBatches > 1 && !String(stageTxt).includes('批次') ? ` · 批次 ${Math.min(item.totalBatches, (item.completedBatches || 0) + 1)}/${item.totalBatches}` : '';
       const startedIso = item.startedAt || item.updatedAt || '';
       const elapsedTxt = item.status === 'reviewing' ? fmtElapsedFromISO(startedIso) : '';
+      const reviewerBadgeHtml = renderReviewerHostBadgeHTML(item, { compact: true });
       return `
         <div class="cr-live-card">
           <div class="cr-live-card-top">
@@ -1140,6 +1178,7 @@
             <span class="cr-live-card-txt">${esc(stageTxt)}${esc(batchTxt)}</span>
             ${elapsedTxt ? `<span class="cr-elapsed" data-cr-started-at="${esc(startedIso)}">${esc(elapsedTxt)}</span>` : ''}
           </div>
+          ${reviewerBadgeHtml ? `<div style="margin-top:6px;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-3)"><span>评审主机</span>${reviewerBadgeHtml}</div>` : ''}
         </div>
         <button type="button" class="btn cr-btn-block cr-stop-btn" data-cr-stop-review="${esc(item.id)}"${S.stoppingId === item.id ? ' disabled' : ''}>${S.stoppingId === item.id ? '停止中…' : '停止评审'}</button>`;
     }
@@ -1422,6 +1461,8 @@
     ];
     if (item.linkedWorkitemSerial) metaRows.push(['关联单号', `<span class="cr-mono-val">${esc(item.linkedWorkitemSerial)}</span>`]);
     if (shortSha) metaRows.push(['PatchSet', `<span class="cr-mono-val">${item.patchSetCount ? `v${item.patchSetCount} · ` : ''}${esc(shortSha)}</span>`]);
+    const reviewerHostBadgeHtml = renderReviewerHostBadgeHTML(item, { compact: true });
+    if (reviewerHostBadgeHtml) metaRows.push(['评审主机', reviewerHostBadgeHtml]);
     if (item.engine) metaRows.push(['评审引擎', `${esc(item.engine)}${item.durationMs ? ` · ${esc(fmtDur(item.durationMs))}` : ''}`]);
     if (item.inspectedLocalRepo) metaRows.push(['本地核查', `已查 ${esc(item.inspectedLocalRepo)}`]);
     if (item.lastReviewedAt || item.updatedAt) metaRows.push(['更新时间', esc(relTime(item.lastReviewedAt || item.updatedAt))]);
@@ -1445,6 +1486,7 @@
               <span class="cr-hd-repo">${esc(item.repoName || item.repoId)}</span>
               <span class="cr-hd-num">#${esc(item.localId)}</span>
               <span class="cr-pill is-${sm.tone}">${sm.spin ? '<span class="cr-spin-dot"></span>' : ''}${esc(sm.label)}</span>
+              ${reviewerHostBadgeHtml}
               ${item.sourceBranch || item.targetBranch ? `<span class="cr-hd-branch" title="${esc((item.sourceBranch || '?') + ' → ' + (item.targetBranch || '?'))}">${esc(item.sourceBranch || '?')} → ${esc(item.targetBranch || '?')}</span>` : ''}
               <div class="cr-center-top-r">
                 ${item.url ? `<button type="button" class="cr-ext-link" data-cr-open-url="${esc(item.url)}">云效打开 ↗</button>` : ''}
@@ -1505,6 +1547,7 @@
       const fCnt = fList.length;
       const blkCnt = fList.filter(x => x.included !== false && x.severity === 'blocker').length;
       const liveHint = it.status === 'reviewing' && (it.progressText || it.stage) ? (it.progressText || it.stage) : '';
+      const remoteHostBadgeHtml = renderReviewerHostBadgeHTML(it, { compact: true });
       const stateHtml = isPassed
         ? `<span class="cr-row-state is-ok">✓ ${esc(sm.label)}</span>`
         : `<span class="cr-row-state is-${sm.tone}">${sm.spin ? '<span class="cr-spin-dot"></span>' : '<span class="cr-state-dot"></span>'}${esc(sm.label)}</span>`;
@@ -1520,6 +1563,7 @@
         ${liveHint ? `<div class="cr-card-stage">${esc(liveHint)}</div>` : ''}
         <div class="cr-card-meta">
           <span class="cr-card-author">${esc(it.authorName || '')}${it.targetBranch ? ` · ${esc(it.targetBranch)}` : ''}</span>
+          ${remoteHostBadgeHtml}
           ${blkCnt > 0 ? `<span class="cr-card-blockers">${blkCnt} 需改</span>` : (fCnt > 0 ? `<span class="cr-card-issues">${fCnt} 问题</span>` : '')}
           <span class="cr-card-time">${esc(relTime(it.updatedAt || it.mrUpdatedAt))}</span>
         </div>
@@ -1737,14 +1781,21 @@
     const maxConc = stats.maxConcurrency || cfgCR.maxConcurrency || 2;
     const runCnt = Number(stats.runningCount || 0);
     const qCnt = Number(stats.queuedCount || 0);
+    const selfHostId = String(snap?.syncStatus?.hostId || snap?.connectStatus?.hostId || '').trim().toLowerCase();
+    const remoteRunCnt = S.items.filter(x => {
+      if (x.status !== 'reviewing' && x.status !== 'queued') return false;
+      const rid = String(x.reviewerHostId || '').trim().toLowerCase();
+      return Boolean(rid && (!selfHostId || rid !== selfHostId));
+    }).length;
+    const concInnerHtml = `${(runCnt > 0 || remoteRunCnt > 0) ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}${remoteRunCnt > 0 ? ` · 远端 ${remoteRunCnt}` : ''}`;
 
     // Protect active typing / Chinese IME composition / open editors from background snapshot re-renders!
     if (!forceFull && stage.querySelector('.cr-shell') && isEditingInsidePanel(stage)) {
       S.pendingRefresh = true;
       const concEl = stage.querySelector('.cr-conc-pill');
       if (concEl) {
-        concEl.classList.toggle('is-active', runCnt > 0 || qCnt > 0);
-        concEl.innerHTML = `${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}`;
+        concEl.classList.toggle('is-active', runCnt > 0 || qCnt > 0 || remoteRunCnt > 0);
+        concEl.innerHTML = concInnerHtml;
       }
       ensureElapsedTimer();
       return;
@@ -1802,8 +1853,8 @@
               <div class="cr-list-hd-top">
                 <div class="cr-list-hd-l">
                   <h2 class="cr-title">代码评审</h2>
-                  <span class="cr-conc-pill${runCnt > 0 || qCnt > 0 ? ' is-active' : ''}" title="独立代码评审并发池（可在评审设置中调整）">
-                    ${runCnt > 0 ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}
+                  <span class="cr-conc-pill${runCnt > 0 || qCnt > 0 || remoteRunCnt > 0 ? ' is-active' : ''}" title="${remoteRunCnt > 0 ? `本机并发 ${runCnt}/${maxConc}，另有 ${remoteRunCnt} 项在远端主机评审中` : '独立代码评审并发池（可在评审设置中调整）'}">
+                    ${concInnerHtml}
                   </span>
                 </div>
                 <div class="cr-list-hd-acts">

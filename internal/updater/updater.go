@@ -205,6 +205,11 @@ func (u *Updater) storeCheckCache(res CheckResult) {
 
 // CheckCached returns a cached CheckResult when within TTL (default 60s) unless forceRefresh is true.
 func (u *Updater) CheckCached(ctx context.Context, forceRefresh bool) (CheckResult, error) {
+	res, _, err := u.checkCachedWithSource(ctx, forceRefresh)
+	return res, err
+}
+
+func (u *Updater) checkCachedWithSource(ctx context.Context, forceRefresh bool) (CheckResult, bool, error) {
 	ttl := u.cacheTTL
 	if ttl <= 0 {
 		ttl = defaultCacheTTL
@@ -214,11 +219,12 @@ func (u *Updater) CheckCached(ctx context.Context, forceRefresh bool) (CheckResu
 		if !u.lastCheckAt.IsZero() && time.Since(u.lastCheckAt) < ttl {
 			cached := u.lastCheck
 			u.cacheMu.RUnlock()
-			return cached, nil
+			return cached, true, nil
 		}
 		u.cacheMu.RUnlock()
 	}
-	return u.Check(ctx)
+	res, err := u.Check(ctx)
+	return res, false, err
 }
 
 // Check queries the latest GitHub Release and determines if a newer version is available.
@@ -332,6 +338,12 @@ func formatGitHubCheckError(err error) error {
 // DownloadAndInstall downloads the matched update asset, verifies its SHA-256 if checksums.txt exists,
 // and launches the appropriate platform updater (Windows setup / Windows portable swap / macOS DMG or ZIP).
 func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(ProgressEvent)) (ApplyResult, error) {
+	return u.DownloadAndInstallForVersion(ctx, "", onProgress)
+}
+
+// DownloadAndInstallForVersion downloads and installs the latest matching release, forcing a fresh
+// GitHub release check whenever the cached check reports no update or lags behind targetVersion.
+func (u *Updater) DownloadAndInstallForVersion(ctx context.Context, targetVersion string, onProgress func(ProgressEvent)) (ApplyResult, error) {
 	if !u.inFlight.CompareAndSwap(false, true) {
 		return ApplyResult{}, errors.New("已有更新任务正在进行中")
 	}
@@ -343,9 +355,16 @@ func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(Progre
 		}
 	}
 
-	chk, err := u.CheckCached(ctx, false)
+	targetVersion = strings.TrimSpace(targetVersion)
+	chk, fromCache, err := u.checkCachedWithSource(ctx, false)
 	if err != nil {
 		return ApplyResult{}, err
+	}
+	if fromCache && (!chk.HasUpdate || (targetVersion != "" && CompareVersions(chk.LatestVersion, targetVersion) < 0)) {
+		chk, err = u.CheckCached(ctx, true)
+		if err != nil {
+			return ApplyResult{}, err
+		}
 	}
 	if !chk.HasUpdate {
 		return ApplyResult{Message: "当前已是最新版本 v" + chk.CurrentVersion}, nil

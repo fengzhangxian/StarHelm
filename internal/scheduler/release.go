@@ -2461,7 +2461,11 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 	if refreshGit {
 		relInvalidateGitHeadCache()
 	}
-	view, staleUnblockIDs := buildReleaseCenterViewWithRepos(ctx, tasks, refreshGit, canonicalToLocal, cfg.Repos)
+	selfHostID := s.syncSelfHostID()
+	resolveHostName := func(hostID, fallback string) string {
+		return s.resolveHostDisplayName(ctx, hostID, fallback)
+	}
+	view, staleUnblockIDs := buildReleaseCenterViewWithHost(ctx, tasks, refreshGit, canonicalToLocal, cfg.Repos, selfHostID, resolveHostName)
 	if len(staleUnblockIDs) > 0 {
 		nowHeal := time.Now().UTC()
 		for _, healID := range staleUnblockIDs {
@@ -2500,6 +2504,10 @@ func buildReleaseCenterView(ctx context.Context, tasks []domain.Task, refreshGit
 }
 
 func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, refreshGit bool, canonicalToLocal map[string]string, cfgRepos []domain.RepoEntry) (domain.ReleaseCenterView, []string) {
+	return buildReleaseCenterViewWithHost(ctx, tasks, refreshGit, canonicalToLocal, cfgRepos, "", nil)
+}
+
+func buildReleaseCenterViewWithHost(ctx context.Context, tasks []domain.Task, refreshGit bool, canonicalToLocal map[string]string, cfgRepos []domain.RepoEntry, selfHostID string, resolveHostName func(hostID, fallback string) string) (domain.ReleaseCenterView, []string) {
 	view := domain.ReleaseCenterView{
 		Pending:   make([]domain.ReleaseItemView, 0, 16),
 		Released:  make([]domain.ReleaseItemView, 0, 24),
@@ -2695,6 +2703,8 @@ func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, r
 		}
 
 		staleTotal := 0
+		ownerHostID := strings.TrimSpace(t.OwnerHostID)
+		isRemoteOwner := selfHostID != "" && ownerHostID != "" && !strings.EqualFold(ownerHostID, selfHostID)
 		if rec.Stage == domain.ReleaseStagePendingProd && len(rec.Repos) > 0 {
 			reposCopy := make([]domain.ReleaseRepoEntry, len(rec.Repos))
 			copy(reposCopy, rec.Repos)
@@ -2707,13 +2717,27 @@ func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, r
 						reposCopy[i].Dir = dir
 					}
 				}
+				if !exists {
+					if isRemoteOwner {
+						reposCopy[i].RemoteUnmapped = true
+						continue
+					}
+					if refreshGit && dir != "" && repoLiveCache[strings.ToLower(dir)].missingDir {
+						reposCopy[i].DriftWarning = "本地工作目录已不存在，请核对远端仓库最新提交"
+					}
+					continue
+				}
 				if !refreshGit || dir == "" {
 					continue
 				}
 				dk := strings.ToLower(dir)
 				live := repoLiveCache[dk]
 				if live.missingDir {
-					reposCopy[i].DriftWarning = "本地工作目录已不存在，请核对远端仓库最新提交"
+					if isRemoteOwner {
+						reposCopy[i].RemoteUnmapped = true
+					} else {
+						reposCopy[i].DriftWarning = "本地工作目录已不存在，请核对远端仓库最新提交"
+					}
 					continue
 				}
 				if live.checked {
@@ -2776,6 +2800,10 @@ func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, r
 		if extID == t.ID || relIsOpaqueOrInternalID(extID) {
 			extID = ""
 		}
+		ownerHostName := strings.TrimSpace(t.OwnerHostName)
+		if ownerHostID != "" && resolveHostName != nil {
+			ownerHostName = resolveHostName(ownerHostID, ownerHostName)
+		}
 		item := domain.ReleaseItemView{
 			TaskID:          t.ID,
 			Title:           t.Title,
@@ -2792,6 +2820,8 @@ func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, r
 			Release:         rec,
 			StaleCommits:    staleTotal,
 			HasWorktree:     hasWT,
+			OwnerHostID:     ownerHostID,
+			OwnerHostName:   ownerHostName,
 			Summary:         sum,
 		}
 		allTracked = append(allTracked, item)
