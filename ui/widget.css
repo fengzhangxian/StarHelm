@@ -443,7 +443,7 @@ html[data-mode="light"] .w-view-btn[aria-expanded="true"] { color: var(--w-accen
 }
 .w-ym-popover { left: 14px; width: 236px; padding: 10px; }
 .w-ctx-menu { position: fixed; top: 0; left: 0; width: 204px; z-index: 108; max-height: calc(100vh - 16px); overflow-y: auto; }
-.w-date-popover { position: fixed; top: 0; left: 0; width: 266px; padding: 10px; z-index: 110; }
+.w-date-popover { position: fixed; top: 0; left: 0; width: 266px; padding: 10px; z-index: 255; backdrop-filter: blur(20px) saturate(160%); -webkit-backdrop-filter: blur(20px) saturate(160%); }
 
 .w-dp-hd { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .w-dp-title-btn { border: none; background: transparent; color: var(--w-text-1); font-size: 13.5px; font-weight: 600; padding: 3px 8px; border-radius: 6px; cursor: pointer; }
@@ -2759,11 +2759,13 @@ html[data-mode="light"] #wPfCancelBtn { background: rgba(255, 255, 255, 0.92); }
   position: absolute;
   right: 0;
   bottom: calc(100% + 6px);
-  width: 224px;
+  width: 248px;
   padding: 6px;
   border-radius: 10px;
   border: 1px solid rgba(139, 92, 246, 0.44);
-  background: rgba(18, 22, 33, 0.98);
+  background: rgba(18, 22, 33, 0.96);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.54);
   display: flex;
   flex-direction: column;
@@ -2788,7 +2790,36 @@ html[data-mode="light"] .w-pf-sched-menu {
 }
 .w-pf-sched-menu > button:hover { background: var(--w-accent-soft); color: var(--w-accent); }
 .w-pf-sched-custom { display: flex; align-items: center; gap: 5px; padding: 5px 4px 2px; border-top: 1px solid var(--w-divider); margin-top: 3px; }
-.w-pf-sched-custom input { flex: 1; min-width: 0; height: 26px !important; font-size: 11px !important; padding: 0 6px !important; }
+.w-pf-sched-pick {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--w-border);
+  background: var(--w-bg-inset);
+  color: var(--w-text-1);
+  font-size: 11px;
+  font-family: Consolas, 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.w-pf-sched-pick svg { flex-shrink: 0; color: var(--w-text-3); transition: color 0.12s ease; }
+.w-pf-sched-pick:hover {
+  border-color: var(--w-accent);
+  background: var(--w-accent-soft);
+}
+.w-pf-sched-pick:hover svg { color: var(--w-accent); }
+.w-pf-sched-pick.is-placeholder .w-pf-sched-pick-txt { color: var(--w-text-3); font-family: inherit; }
+.w-pf-sched-pick-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-mode="light"] .w-pf-sched-pick {
+  background: rgba(248, 250, 252, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+}
 .w-pf-ta {
   flex: 1;
   min-height: 88px;

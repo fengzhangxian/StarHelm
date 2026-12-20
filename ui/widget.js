@@ -1672,7 +1672,14 @@
     state.dpYear = ref.getFullYear();
     state.dpMonth = ref.getMonth();
     state.dpSelectedYMD = info ? info.ymd : formatDateYMD(new Date());
-    state.dpTime = info && info.hasTime ? `${pad2(ref.getHours())}:${pad2(ref.getMinutes())}` : '';
+    if (info && info.hasTime) {
+      state.dpTime = `${pad2(ref.getHours())}:${pad2(ref.getMinutes())}`;
+    } else if (target === 'pf-sched') {
+      const defDt = new Date(Date.now() + 30 * 60 * 1000);
+      state.dpTime = `${pad2(defDt.getHours())}:${pad2(defDt.getMinutes())}`;
+    } else {
+      state.dpTime = '';
+    }
     renderDatePopover();
 
     const pop = $('#wDatePopover');
@@ -1716,8 +1723,8 @@
       <div class="w-dp-weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
       <div class="w-dp-days">${daysHtml.join('')}</div>
       <div class="w-dp-time-row">
-        <span class="w-dp-time-lbl">时间(可选)</span>
-        <input type="text" class="w-dp-time-input" id="wDpTimeInput" placeholder="如 18:00，留空全天" value="${esc(state.dpTime)}" maxlength="5" />
+        <span class="w-dp-time-lbl">${state.dpTarget === 'pf-sched' ? '预约时间' : '时间(可选)'}</span>
+        <input type="text" class="w-dp-time-input" id="wDpTimeInput" placeholder="${state.dpTarget === 'pf-sched' ? '如 18:30 (24h)' : '如 18:00，留空全天'}" value="${esc(state.dpTime)}" maxlength="5" />
       </div>
       <div class="w-dp-foot">
         <button type="button" class="w-btn-ghost w-btn-sm" data-dp-clear="1">清除</button>
@@ -1727,6 +1734,17 @@
         </div>
       </div>
     `;
+  }
+
+  function setPfSchedCustomValue(rawVal) {
+    const clean = String(rawVal || '').trim().replace('T', ' ').slice(0, 16);
+    const btn = $('#wPfSchedCustom');
+    const txt = $('#wPfSchedCustomText');
+    if (btn) {
+      btn.dataset.val = clean;
+      btn.classList.toggle('is-placeholder', !clean);
+    }
+    if (txt) txt.textContent = clean || '选择日期时间';
   }
 
   async function applyDatePickerValue(val) {
@@ -1763,6 +1781,17 @@
         await refreshState(false);
       } catch (err) {
         showToast('修改日期失败：' + (err?.message || err));
+      }
+    } else if (target === 'pf-sched') {
+      if (!val) {
+        setPfSchedCustomValue('');
+      } else if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+        const todayYMD = formatDateYMD(new Date());
+        const defDt = new Date(Date.now() + 30 * 60 * 1000);
+        const fallbackTime = val === todayYMD ? `${pad2(defDt.getHours())}:${pad2(defDt.getMinutes())}` : '09:00';
+        setPfSchedCustomValue(`${val} ${fallbackTime}`);
+      } else {
+        setPfSchedCustomValue(val);
       }
     } else if (target === 'ctx-start' && ctxId) {
       try {
@@ -5893,9 +5922,16 @@
       menu.hidden = !menu.hidden;
       if (!menu.hidden) {
         const dt = new Date(Date.now() + 30 * 60 * 1000);
-        const inp = $('#wPfSchedCustom');
-        if (inp) inp.value = `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+        setPfSchedCustomValue(`${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`);
+      } else if (state.dpTarget === 'pf-sched') {
+        $('#wDatePopover').hidden = true;
+        state.dpTarget = null;
       }
+    });
+    $('#wPfSchedCustom')?.addEventListener('click', e => {
+      e.stopPropagation();
+      const btn = e.currentTarget;
+      openDatePickerPopover(btn, 'pf-sched', String(btn?.dataset.val || '').trim());
     });
     $('#wPfSchedMenu')?.addEventListener('click', e => {
       e.stopPropagation();
@@ -5917,18 +5953,24 @@
     });
     $('#wPfSchedCustomGo')?.addEventListener('click', e => {
       e.stopPropagation();
-      const raw = String($('#wPfSchedCustom')?.value || '').trim();
+      const raw = String($('#wPfSchedCustom')?.dataset.val || '').trim();
       if (!raw) { showToast('请先选择预约时间'); return; }
-      const d = new Date(raw);
+      const d = new Date(raw.replace(' ', 'T'));
       if (Number.isNaN(d.getTime()) || d.getTime() <= Date.now()) {
         showToast('预约时间必须晚于当前时间');
         return;
+      }
+      const sm = $('#wPfSchedMenu');
+      if (sm) sm.hidden = true;
+      if (state.dpTarget === 'pf-sched') {
+        $('#wDatePopover').hidden = true;
+        state.dpTarget = null;
       }
       submitDispatchPreflight(d.toISOString());
     });
     document.addEventListener('click', e => {
       const sm = $('#wPfSchedMenu');
-      if (sm && !sm.hidden && !e.target.closest('#wPfSubmitSplit')) sm.hidden = true;
+      if (sm && !sm.hidden && !e.target.closest('#wPfSubmitSplit, #wDatePopover')) sm.hidden = true;
     });
 
     $('#wPfAttachBtn')?.addEventListener('click', () => $('#wPfAttachInput')?.click());

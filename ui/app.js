@@ -309,6 +309,7 @@
     try { hideSelActPop(); } catch {}
     try { closeShQuickPop(); } catch {}
     try { if (typeof closeDateTimePicker === 'function') closeDateTimePicker(); } catch {}
+    try { if (typeof closeAccentPicker === 'function') closeAccentPicker(); } catch {}
     try { window.StarHelmSmart?.toggleActivityPopover?.(false); } catch {}
     try { window.StarHelmSmart?.closeReleaseExtractPopover?.(); } catch {}
   }
@@ -560,7 +561,7 @@
     modalGeomCache.delete(id);
     persistModalGeomCache();
   }
-  const MODAL_POPOVER_SEL = '#shSelectPop, #shComboPop, #smRelExtractPopover, #dtPickerPop, #inlineEditPop, #pathActPop, .activity-pop, .mention-popover, .term-slash-menu, .md-hover-tip, .ctx-menu';
+  const MODAL_POPOVER_SEL = '#shSelectPop, #shComboPop, #smRelExtractPopover, #dtPickerPop, #accentPickerPop, #inlineEditPop, #pathActPop, .activity-pop, .mention-popover, .term-slash-menu, .md-hover-tip, .ctx-menu';
   let modalDragSuppressClickUntil = 0;
   let activeModalOp = null;
   let cachedTopModal = null;
@@ -17942,11 +17943,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function closeSettingsModal() {
     stopAboutMultiUpdatePolling();
     clearSettingsSaveFeedback();
+    try { if (typeof closeAccentPicker === 'function') closeAccentPicker(); } catch {}
+    try { if (typeof closeDateTimePicker === 'function') closeDateTimePicker(); } catch {}
     const bar = $('#settingsUnsavedBar');
     if (bar) bar.style.display = 'none';
     closeModalLayer($('#settingsModal'));
     ui.settingsDraft = null;
     window.StarHelmSmart?.onSettingsModalClosed?.();
+  }
+
+  function renderSettingsDatePickerField(id, val, title) {
+    const v = String(val || '').trim();
+    return `<div class="dtp-input-wrap is-compact${v ? ' has-val' : ''}">` +
+      `<input type="text" id="${id}" class="native-input dtp-input" data-dtp-mode="date" data-dtp-title="${esc(title)}" style="height:28px" value="${esc(v)}" placeholder="YYYY-MM-DD" autocomplete="off" />` +
+      `<button type="button" class="dtp-clear-btn" data-dtp-clear="${id}" title="清空日期" tabindex="-1">✕</button>` +
+      `<button type="button" class="dtp-trig-btn" data-dtp-trigger="${id}" title="打开日期选择器" tabindex="-1" aria-label="${esc(title)}"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></button>` +
+      `</div>`;
   }
 
   function captureActiveSettingsTab() {
@@ -18425,7 +18437,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               </select>
             </div>
           </div>
-          ${dTime === 'custom' ? `<div class="s-grid-2"><div class="s-field"><label><span>开始日期</span></label><input type="date" id="setDidaStart" class="native-input" style="height:28px" value="${esc(cfg.didaStartDate||'')}" /></div><div class="s-field"><label><span>结束日期</span></label><input type="date" id="setDidaEnd" class="native-input" style="height:28px" value="${esc(cfg.didaEndDate||'')}" /></div></div>` : ''}
+          ${dTime === 'custom' ? `<div class="s-grid-2"><div class="s-field"><label><span>开始日期</span></label>${renderSettingsDatePickerField('setDidaStart', cfg.didaStartDate, '选择开始日期')}</div><div class="s-field"><label><span>结束日期</span></label>${renderSettingsDatePickerField('setDidaEnd', cfg.didaEndDate, '选择结束日期')}</div></div>` : ''}
           <div class="s-row"><span>双向同步</span><button class="sw ${cfg.didaTwoWaySync !== false ? 'on' : ''}" id="setDida2Way"></button></div>
           <div class="s-row"><span>包含收集箱 (Inbox)</span><button class="sw ${cfg.didaIncludeInbox !== false ? 'on' : ''}" id="setDidaInbox"></button></div>
         </div>
@@ -18605,7 +18617,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               </select>
             </div>
           </div>
-          ${yTime === 'custom' ? `<div class="s-grid-2"><div class="s-field"><label><span>起始日期</span></label><input type="date" id="setYxStart" class="native-input" style="height:28px" value="${esc(cfg.yunxiaoStartDate||'')}" /></div><div class="s-field"><label><span>截止日期</span></label><input type="date" id="setYxEnd" class="native-input" style="height:28px" value="${esc(cfg.yunxiaoEndDate||'')}" /></div></div>` : ''}
+          ${yTime === 'custom' ? `<div class="s-grid-2"><div class="s-field"><label><span>起始日期</span></label>${renderSettingsDatePickerField('setYxStart', cfg.yunxiaoStartDate, '选择起始日期')}</div><div class="s-field"><label><span>截止日期</span></label>${renderSettingsDatePickerField('setYxEnd', cfg.yunxiaoEndDate, '选择截止日期')}</div></div>` : ''}
           <div class="s-row"><span>双向同步</span><button class="sw ${cfg.yunxiaoTwoWaySync !== false ? 'on' : ''}" id="setYx2Way"></button></div>
         </div>
 
@@ -19320,7 +19332,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>
         <div class="s-sec">
-          <h4><span>精选主题</span><div style="display:flex;gap:6px;align-items:center"><span style="font-size:11px;font-weight:400;color:var(--text-3)">强调色</span><input type="color" id="setAccentPick" value="${esc(cfg.customAccent || activeTh.c)}" style="width:26px;height:20px;border:none;background:none;cursor:pointer" /><button class="sb-mini-act" id="btnResetAccent">还原默认</button></div></h4>
+          ${(() => {
+            const curAccentHex = normalizeHexColor(cfg.customAccent || activeTh.c) || activeTh.c;
+            const isPopOpen = Boolean(document.getElementById('accentPickerPop')?.classList.contains('open'));
+            return `<h4><span>精选主题</span><div class="accent-ctrl-row"><span style="font-size:11px;font-weight:400;color:var(--text-3)">强调色</span><button type="button" class="accent-pick-trig${isPopOpen ? ' is-open' : ''}" id="setAccentPick" data-accent-val="${esc(curAccentHex)}" title="自定义强调色" aria-haspopup="dialog" aria-expanded="${isPopOpen ? 'true' : 'false'}"><span class="accent-pick-dot" style="background:${esc(curAccentHex)}"></span><span class="accent-pick-hex">${esc(curAccentHex.toUpperCase())}</span><svg class="accent-pick-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg></button><button class="sb-mini-act" id="btnResetAccent">还原默认</button></div></h4>`;
+          })()}
           ${themeGroups.filter(g => g.items.length).map((g, idx) => `
             <div class="theme-group-lbl"${idx > 0 ? ' style="margin-top:6px"' : ''}>${g.lbl}</div>
             <div class="theme-grid${g.light ? ' light-row' : ''}">${g.items.map(swHTML).join('')}</div>
@@ -21345,6 +21361,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         inp.value = '';
         syncDateTimeInputWrap(inp);
         inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
       }
       closeDateTimePicker();
       return;
@@ -26281,7 +26298,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'setAutoSilent') { await saveCurrentSettings(c => { c.autostartSilent = !c.autostartSilent; }); return; }
     if (id === 'setCloseTray') { await saveCurrentSettings(c => { c.closeToTray = !c.closeToTray; }); return; }
     if (id === 'setMinTray') { await saveCurrentSettings(c => { c.minimizeToTray = !c.minimizeToTray; }); return; }
-    if (id === 'btnResetAccent') { await saveCurrentSettings(c => { c.customAccent = ''; }); return; }
+    const accentTrig = e.target.closest?.('#setAccentPick');
+    if (accentTrig) {
+      e.stopPropagation();
+      openAccentPicker(accentTrig);
+      return;
+    }
+    if (id === 'btnResetAccent') {
+      closeAccentPicker();
+      await saveCurrentSettings(c => { c.customAccent = ''; });
+      return;
+    }
     if (id === 'btnSaveSettings') { await handleSaveSettingsClick(false); return; }
     if (id === 'btnCleanupWs' || id === 'sbRetentionBtn') {
       await runGuardedAction('cleanupWorkspaces', e.target, async () => {
@@ -26445,9 +26472,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const v = Number(e.target.value);
       if ($('#setSoundVolLbl')) $('#setSoundVolLbl').textContent = v + '%';
     }
-    if (e.target.id === 'setAccentPick') {
-      const cfg = Object.assign({}, ui.settingsDraft || ui.snap?.settings || {}, { customAccent: e.target.value });
-      applyAppearance(cfg);
+    if (e.target.id === 'setAccentNative') {
+      const hex = normalizeHexColor(e.target.value);
+      if (hex) {
+        applyAccentLivePreview(hex);
+        syncAccentPickerPopoverUI(hex);
+      }
     }
   });
   document.addEventListener('keyup', e => {
@@ -26547,7 +26577,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (e.target.id === 'setSoundAttention') c.soundAttention = preset;
       });
     }
-    if (e.target.id === 'setAccentPick') await saveCurrentSettings(c => { c.customAccent = e.target.value; });
+    if (e.target.id === 'setAccentNative') {
+      const hex = normalizeHexColor(e.target.value);
+      if (hex) await commitAccentColor(hex);
+    }
     if (e.target.id === 'mcpTransport') {
       const isHttp = e.target.value === 'http';
       if ($('#mcpStdioFields')) $('#mcpStdioFields').style.display = isHttp ? 'none' : 'flex';
@@ -26596,10 +26629,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!modalEl) return;
     let downOnBackdrop = false;
     modalEl.addEventListener('mousedown', e => {
-      if (e.target === modalEl && ($('#smRelExtractPopover') || $('#dtPickerPop')?.classList.contains('open'))) {
+      if (e.target === modalEl && ($('#smRelExtractPopover') || $('#dtPickerPop')?.classList.contains('open') || $('#accentPickerPop')?.classList.contains('open'))) {
         downOnBackdrop = false;
         closeFloatingPopovers();
         if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
+        if (typeof closeAccentPicker === 'function') closeAccentPicker();
         return;
       }
       downOnBackdrop = (e.target === modalEl);
@@ -30745,6 +30779,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (sInp) { sInp.focus(); sInp.select(); }
       return;
     }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'n' && !inField && !anyModal) {
+      e.preventDefault();
+      $('#btnNewLocal')?.click();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'n') {
       if (!topModal || topModal.id !== 'quickCaptureModal') {
         e.preventDefault();
@@ -30790,6 +30829,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         });
         return;
       }
+      if ($('#accentPickerPop')?.classList.contains('open')) { closeAccentPicker(); return; }
       if ($('#dtPickerPop')?.classList.contains('open')) { closeDateTimePicker(); return; }
       if ($('#shQuickPop')?.classList.contains('open')) { closeShQuickPop(); return; }
       if ($('#selActPop')?.classList.contains('open')) { hideSelActPop(); return; }
@@ -31804,11 +31844,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     selY: 0,
     selM: 0,
     selD: 0,
+    dateOnly: false,
     useTime: true,
     hour: 18,
     min: 0,
     title: '选择日期时间',
     instantPresets: false,
+    _presetsMode: '',
     onCommit: null,
   };
 
@@ -31859,9 +31901,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function closeDateTimePicker() {
     const pop = document.getElementById('dtPickerPop');
     if (pop) {
-      pop.classList.remove('open');
+      pop.classList.remove('open', 'is-date-only');
       pop.setAttribute('aria-hidden', 'true');
-      pop.innerHTML = '';
     }
     dtpState.openKey = '';
     dtpState.anchorEl = null;
@@ -31885,6 +31926,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     pop.style.left = `${Math.round(left)}px`;
     pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function buildDateOnlyPresets() {
+    const now = new Date();
+    const mk = (dObj, label) => ({ y: dObj.getFullYear(), m: dObj.getMonth() + 1, d: dObj.getDate(), hour: 0, min: 0, useTime: false, label });
+    const ago = days => new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    return [
+      mk(ago(0), '今天'),
+      mk(ago(1), '昨天'),
+      mk(ago(7), '7 天前'),
+      mk(ago(30), '30 天前'),
+      mk(monthStart, '本月 1 日'),
+      mk(prevMonthStart, '上月 1 日'),
+    ];
   }
 
   function buildDateTimePresets() {
@@ -32032,18 +32089,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const now = new Date();
     const todayY = now.getFullYear(), todayM = now.getMonth() + 1, todayD = now.getDate();
     const y = dtpState.viewY, m = dtpState.viewM;
-    const previewVal = formatDateTimePickerValue(dtpState.selY, dtpState.selM, dtpState.selD, dtpState.useTime, dtpState.hour, dtpState.min);
+    const previewVal = formatDateTimePickerValue(dtpState.selY, dtpState.selM, dtpState.selD, dtpState.dateOnly ? false : dtpState.useTime, dtpState.hour, dtpState.min);
+    pop.classList.toggle('is-date-only', Boolean(dtpState.dateOnly));
 
     const titleEl = pop.querySelector('#dtpTitleEl');
     if (titleEl && titleEl.textContent !== dtpState.title) titleEl.textContent = dtpState.title;
     const valEl = pop.querySelector('#dtpValEl');
     if (valEl) valEl.textContent = previewVal || '未选择';
+    const clearBtn = pop.querySelector('#dtpClearAction');
+    if (clearBtn) clearBtn.textContent = dtpState.dateOnly ? '清除日期' : '清除时间';
 
-    // Refresh presets only when day rolls over or picker first renders
+    // Refresh presets when day rolls over, mode switches, or picker first renders
     const todayKey = `${todayY}-${todayM}-${todayD}`;
-    if (dtpState._presetsDay !== todayKey) {
+    const presetMode = dtpState.dateOnly ? 'date' : 'dt';
+    if (dtpState._presetsDay !== todayKey || dtpState._presetsMode !== presetMode) {
       dtpState._presetsDay = todayKey;
-      dtpState._presets = buildDateTimePresets();
+      dtpState._presetsMode = presetMode;
+      dtpState._presets = dtpState.dateOnly ? buildDateOnlyPresets() : buildDateTimePresets();
       const presetsHost = pop.querySelector('#dtpPresetsEl');
       if (presetsHost) {
         presetsHost.innerHTML = dtpState._presets.map((p, idx) => `<button type="button" class="dtp-preset-btn" data-dtp-preset="${idx}">${p.label}</button>`).join('');
@@ -32109,6 +32171,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     const parsed = parseDateTimePickerValue(opts?.value || '');
+    const dateOnly = Boolean(opts?.dateOnly);
     dtpState.openKey = key;
     dtpState.anchorEl = anchorEl;
     dtpState.viewY = parsed.y;
@@ -32116,31 +32179,269 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     dtpState.selY = parsed.y;
     dtpState.selM = parsed.m;
     dtpState.selD = parsed.d;
-    dtpState.useTime = parsed.hasDate ? parsed.useTime : (opts?.defaultUseTime !== false);
+    dtpState.dateOnly = dateOnly;
+    dtpState.useTime = dateOnly ? false : (parsed.hasDate ? parsed.useTime : (opts?.defaultUseTime !== false));
     dtpState.hour = parsed.hasDate ? parsed.hour : (opts?.defaultHour ?? 23);
     dtpState.min = parsed.hasDate ? parsed.min : (opts?.defaultMin ?? 59);
-    dtpState.title = opts?.title || '选择日期时间';
+    dtpState.title = opts?.title || (dateOnly ? '选择日期' : '选择日期时间');
     dtpState.onCommit = typeof opts?.onCommit === 'function' ? opts.onCommit : null;
     renderDateTimePicker(true);
   }
 
   function openDateTimePickerForInput(inputEl) {
     if (!inputEl) return;
-    const title = inputEl.dataset.dtpTitle || '选择日期时间';
+    const dateOnly = inputEl.dataset.dtpMode === 'date';
+    const title = inputEl.dataset.dtpTitle || (dateOnly ? '选择日期' : '选择日期时间');
     const isStart = inputEl.id === 'etStart';
     openDateTimePicker(inputEl.closest('.dtp-input-wrap') || inputEl, {
       key: 'inp:' + (inputEl.id || title),
       title,
       value: inputEl.value,
-      defaultUseTime: true,
+      dateOnly,
+      defaultUseTime: !dateOnly,
       defaultHour: isStart ? 9 : 23,
       defaultMin: isStart ? 0 : 59,
       onCommit: val => {
         inputEl.value = val;
         syncDateTimeInputWrap(inputEl);
         inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
       },
     });
+  }
+
+  // =========================================================================
+  // Frosted-Glass Custom Accent Color Popover (#accentPickerPop)
+  // =========================================================================
+  const ACCENT_SWATCH_GROUPS = [
+    {
+      label: '低饱和护眼 · 莫兰迪',
+      items: [
+        { hex: '#7a90a8', name: '雾蓝' },
+        { hex: '#7d9b8c', name: '雪松绿' },
+        { hex: '#a8937e', name: '暖岩褐' },
+        { hex: '#958ba8', name: '烟岚紫' },
+        { hex: '#8c98a6', name: '松烟灰' },
+        { hex: '#ad8378', name: '赤陶粉' },
+        { hex: '#8e9c78', name: '橄榄青' },
+        { hex: '#6f96a6', name: '峡湾蓝' },
+      ],
+    },
+    {
+      label: '星舵经典高亮',
+      items: [
+        { hex: '#4466ee', name: '星舵靛蓝' },
+        { hex: '#38bdf8', name: '晴空冰蓝' },
+        { hex: '#34d399', name: '翡翠松绿' },
+        { hex: '#a78bfa', name: '星云淡紫' },
+        { hex: '#f0a33a', name: '琥珀暖金' },
+        { hex: '#fb7185', name: '绯红玫瑰' },
+        { hex: '#2dd4bf', name: '赛博青碧' },
+        { hex: '#526d8a', name: '静谧石青' },
+      ],
+    },
+  ];
+  const accentPopState = { pop: null, anchorEl: null };
+
+  function normalizeHexColor(raw) {
+    const s = String(raw || '').trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(s)) return '#' + s.toLowerCase();
+    if (/^[0-9a-fA-F]{3}$/.test(s)) return '#' + s.split('').map(ch => ch + ch).join('').toLowerCase();
+    return '';
+  }
+
+  function getActiveAccentHex() {
+    const cfg = ui.settingsDraft || ui.snap?.settings || {};
+    const activeTh = THEMES.find(t => t.id === cfg.themeId) || THEMES[0];
+    return normalizeHexColor(cfg.customAccent || activeTh.c) || '#4466ee';
+  }
+
+  function syncAccentTriggerUI(hex) {
+    const norm = normalizeHexColor(hex) || getActiveAccentHex();
+    const trig = document.getElementById('setAccentPick');
+    if (!trig) return;
+    trig.dataset.accentVal = norm;
+    const dot = trig.querySelector('.accent-pick-dot');
+    if (dot) dot.style.background = norm;
+    const txt = trig.querySelector('.accent-pick-hex');
+    if (txt) txt.textContent = norm.toUpperCase();
+  }
+
+  function applyAccentLivePreview(hex) {
+    const norm = normalizeHexColor(hex);
+    if (!norm) return;
+    const cfg = Object.assign({}, ui.settingsDraft || ui.snap?.settings || {}, { customAccent: norm });
+    applyAppearance(cfg);
+    syncAccentTriggerUI(norm);
+  }
+
+  function syncAccentPickerPopoverUI(hex) {
+    const pop = document.getElementById('accentPickerPop');
+    if (!pop) return;
+    const norm = normalizeHexColor(hex) || getActiveAccentHex();
+    const badge = pop.querySelector('#accentPopCurHex');
+    if (badge) badge.textContent = norm.toUpperCase();
+    const previewDot = pop.querySelector('#accentPopPreviewDot');
+    if (previewDot) previewDot.style.background = norm;
+    const hexInp = pop.querySelector('#accentHexInput');
+    if (hexInp && document.activeElement !== hexInp) {
+      hexInp.value = norm.toUpperCase();
+      hexInp.classList.remove('is-invalid');
+    }
+    const nativeInp = pop.querySelector('#setAccentNative');
+    if (nativeInp) nativeInp.value = norm;
+    pop.querySelectorAll('[data-accent-swatch]').forEach(btn => {
+      btn.classList.toggle('active', String(btn.dataset.accentSwatch || '').toLowerCase() === norm);
+    });
+  }
+
+  async function commitAccentColor(hex) {
+    const norm = normalizeHexColor(hex);
+    if (!norm) return;
+    applyAccentLivePreview(norm);
+    syncAccentPickerPopoverUI(norm);
+    await saveCurrentSettings(c => { c.customAccent = norm; });
+    const trig = document.getElementById('setAccentPick');
+    if (trig && document.getElementById('accentPickerPop')?.classList.contains('open')) {
+      accentPopState.anchorEl = trig;
+      trig.classList.add('is-open');
+      trig.setAttribute('aria-expanded', 'true');
+    }
+  }
+
+  function closeAccentPicker() {
+    const pop = document.getElementById('accentPickerPop');
+    if (pop) {
+      pop.classList.remove('open');
+      pop.setAttribute('aria-hidden', 'true');
+    }
+    const trig = document.getElementById('setAccentPick') || accentPopState.anchorEl;
+    if (trig) {
+      trig.classList.remove('is-open');
+      trig.setAttribute('aria-expanded', 'false');
+    }
+    accentPopState.anchorEl = null;
+  }
+
+  function ensureAccentPickerDOM() {
+    let pop = document.getElementById('accentPickerPop');
+    if (pop && pop.dataset.ready === '1') return pop;
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'accentPickerPop';
+      pop.className = 'accent-pop';
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', '自定义强调色');
+      pop.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(pop);
+    }
+    pop.dataset.ready = '1';
+    pop.innerHTML = `
+      <div class="accent-pop-hd">
+        <span class="accent-pop-title">自定义强调色</span>
+        <span class="accent-pop-badge" id="accentPopCurHex">#4466EE</span>
+      </div>
+      ${ACCENT_SWATCH_GROUPS.map(g => `
+        <div class="accent-pop-group">
+          <div class="accent-pop-grp-lbl">${esc(g.label)}</div>
+          <div class="accent-swatch-grid">
+            ${g.items.map(sw => `<button type="button" class="accent-swatch-btn" data-accent-swatch="${sw.hex}" title="${esc(sw.name)} (${sw.hex.toUpperCase()})" aria-label="${esc(sw.name)}"><span style="background:${sw.hex}"></span></button>`).join('')}
+          </div>
+        </div>
+      `).join('')}
+      <div class="accent-pop-foot">
+        <div class="accent-hex-wrap">
+          <span class="accent-hex-dot" id="accentPopPreviewDot"></span>
+          <input type="text" id="accentHexInput" class="native-input accent-hex-inp" maxlength="7" spellcheck="false" autocomplete="off" placeholder="#4466EE" aria-label="Hex 色值" />
+        </div>
+        <button type="button" class="btn primary accent-apply-btn" id="btnAccentHexApply">应用</button>
+        <label class="accent-spectrum-btn" title="打开系统调色盘微调">
+          <span class="accent-spectrum-wheel" aria-hidden="true"></span>
+          <span>调色盘</span>
+          <input type="color" id="setAccentNative" class="accent-native-hidden" value="#4466ee" tabindex="-1" />
+        </label>
+      </div>`;
+
+    pop.addEventListener('click', async ev => {
+      ev.stopPropagation();
+      const swBtn = ev.target.closest?.('[data-accent-swatch]');
+      if (swBtn) {
+        const hex = normalizeHexColor(swBtn.dataset.accentSwatch);
+        if (hex) await commitAccentColor(hex);
+        return;
+      }
+      if (ev.target.closest?.('#btnAccentHexApply')) {
+        const inp = pop.querySelector('#accentHexInput');
+        const hex = normalizeHexColor(inp?.value);
+        if (!hex) {
+          inp?.classList.add('is-invalid');
+          inp?.focus();
+          return;
+        }
+        inp?.classList.remove('is-invalid');
+        await commitAccentColor(hex);
+      }
+    });
+    pop.addEventListener('input', ev => {
+      if (ev.target?.id === 'accentHexInput') {
+        const hex = normalizeHexColor(ev.target.value);
+        ev.target.classList.toggle('is-invalid', Boolean(ev.target.value.trim()) && !hex);
+        if (hex) {
+          applyAccentLivePreview(hex);
+          const badge = pop.querySelector('#accentPopCurHex');
+          if (badge) badge.textContent = hex.toUpperCase();
+          const previewDot = pop.querySelector('#accentPopPreviewDot');
+          if (previewDot) previewDot.style.background = hex;
+          const nativeInp = pop.querySelector('#setAccentNative');
+          if (nativeInp) nativeInp.value = hex;
+          pop.querySelectorAll('[data-accent-swatch]').forEach(btn => {
+            btn.classList.toggle('active', String(btn.dataset.accentSwatch || '').toLowerCase() === hex);
+          });
+        }
+      }
+    });
+    pop.addEventListener('keydown', async ev => {
+      if (ev.target?.id === 'accentHexInput' && ev.key === 'Enter') {
+        ev.preventDefault();
+        const hex = normalizeHexColor(ev.target.value);
+        if (!hex) { ev.target.classList.add('is-invalid'); return; }
+        ev.target.classList.remove('is-invalid');
+        await commitAccentColor(hex);
+      }
+    });
+    accentPopState.pop = pop;
+    return pop;
+  }
+
+  function openAccentPicker(anchorEl) {
+    if (!anchorEl) return;
+    const pop = ensureAccentPickerDOM();
+    if (pop.classList.contains('open') && accentPopState.anchorEl === anchorEl) {
+      closeAccentPicker();
+      return;
+    }
+    try { closeDateTimePicker(); } catch {}
+    const curHex = normalizeHexColor(anchorEl.dataset.accentVal) || getActiveAccentHex();
+    syncAccentPickerPopoverUI(curHex);
+    accentPopState.anchorEl = anchorEl;
+    anchorEl.classList.add('is-open');
+    anchorEl.setAttribute('aria-expanded', 'true');
+    pop.classList.add('open');
+    pop.setAttribute('aria-hidden', 'false');
+
+    const r = anchorEl.getBoundingClientRect();
+    const pw = pop.offsetWidth || 276;
+    const ph = pop.offsetHeight || 226;
+    let left = r.right - pw;
+    if (left < 10) left = Math.max(10, r.left);
+    if (left + pw > window.innerWidth - 10) left = Math.max(10, window.innerWidth - pw - 10);
+    let top = r.bottom + 6;
+    if (top + ph > window.innerHeight - 10) {
+      const above = r.top - ph - 6;
+      top = above >= 10 ? above : Math.max(10, window.innerHeight - ph - 10);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
   }
 
   function openQuickDuePicker(anchorEl, taskId) {
@@ -34895,6 +35196,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (dtpPop?.classList.contains('open') && !e.target?.closest?.('#dtPickerPop, #shSelectPop, #shComboPop, #shQuickPop, .dtp-input-wrap, [data-quick-due-btn], [data-inline-pop="due"], #btnBatchDue')) {
       closeDateTimePicker();
     }
+    const accentPop = document.getElementById('accentPickerPop');
+    if (accentPop?.classList.contains('open') && !e.target?.closest?.('#accentPickerPop, #setAccentPick')) {
+      closeAccentPicker();
+    }
     const quickPop = document.getElementById('shQuickPop');
     if (quickPop?.classList.contains('open') && !e.target?.closest?.('#shQuickPop, #dtPickerPop, [data-shelve], [data-shelve-wake], [data-sched-badge], [data-inbox-quick-sched], #btnDispatchScheduleMenu')) {
       closeShQuickPop();
@@ -35588,7 +35893,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     const isCompact = inp.classList.contains('live-param-ctl') || rect.height <= 27;
-    let isMono = inp.id === 'pfModel' || inp.id === 'liveModel' || inp.id === 'autoModel' || inp.id === 'setCrModel' ||
+    let isMono = inp.id === 'pfModel' || inp.id === 'liveModel' || inp.id === 'autoModel' || inp.id === 'autoTimeOfDay' || inp.id === 'setCrModel' ||
       inp.hasAttribute('data-ov-model') || inp.hasAttribute('data-sm-split-model');
     if (!isMono) {
       try {
@@ -37082,6 +37387,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `${(dayPart + timePart).trim()} 执行`;
   }
 
+  const AUTO_TIME_SLOT_LABELS = {
+    '00:00': '零点', '08:00': '晨间', '09:00': '早班', '09:30': '晨会后',
+    '12:00': '午间', '14:00': '午后', '18:00': '下班前', '18:30': '晚间',
+    '20:00': '夜班', '22:00': '睡前',
+  };
+  const AUTO_TIME_SLOTS_HTML = Array.from({ length: 48 }, (_, idx) => {
+    const hh = String(Math.floor(idx / 2)).padStart(2, '0');
+    const mm = idx % 2 === 0 ? '00' : '30';
+    const val = `${hh}:${mm}`;
+    const lbl = AUTO_TIME_SLOT_LABELS[val];
+    return lbl ? `<option value="${val}" label="${lbl}"></option>` : `<option value="${val}"></option>`;
+  }).join('');
+
+  function normalizeAutoTimeOfDay(raw) {
+    const s = String(raw ?? '').trim().replace(/：/g, ':');
+    if (!s) return '';
+    let hh = -1, mm = -1;
+    const mColon = s.match(/^(\d{1,2}):(\d{2})$/);
+    if (mColon) {
+      hh = Number(mColon[1]);
+      mm = Number(mColon[2]);
+    } else {
+      const mCompact = s.match(/^(\d{1,2})(\d{2})$/);
+      if (mCompact) {
+        hh = Number(mCompact[1]);
+        mm = Number(mCompact[2]);
+      }
+    }
+    if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return '';
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  }
+
   function computeAutoSchedulePreview(tr) {
     if (!tr) return { ok: true, human: '仅手动触发', nextRuns: [] };
     const kind = tr.kind || 'cron';
@@ -37105,13 +37442,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return { ok: true, human, nextRuns };
     }
     if (kind === 'daily' || kind === 'weekly') {
-      const parts = String(tr.timeOfDay || '09:00').trim().split(':');
-      const hh = Number(parts[0]), mm = Number(parts[1]);
-      if (parts.length !== 2 || !Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+      const rawTime = String(tr.timeOfDay ?? '').trim();
+      const normTime = normalizeAutoTimeOfDay(rawTime);
+      if (!normTime) {
         return { ok: false, error: '时间格式须为合法 24 小时制 HH:MM' };
       }
-      const pad = n => String(n).padStart(2, '0');
-      const hhmm = `${pad(hh)}:${pad(mm)}`;
+      const [hh, mm] = normTime.split(':').map(Number);
+      const hhmm = normTime;
       if (kind === 'daily') {
         const nextRuns = [];
         let cur = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
@@ -37606,7 +37943,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     d.trigger = d.trigger || { kind: 'cron' };
     if ($('#autoCronExpr')) d.trigger.cronExpr = g('#autoCronExpr') || '';
     if ($('#autoIntervalMin')) d.trigger.intervalMinutes = Math.max(1, Number(g('#autoIntervalMin')) || 60);
-    if ($('#autoTimeOfDay')) d.trigger.timeOfDay = g('#autoTimeOfDay') || '09:00';
+    if ($('#autoTimeOfDay')) {
+      const timeInp = $('#autoTimeOfDay');
+      const rawTime = g('#autoTimeOfDay');
+      const normTime = normalizeAutoTimeOfDay(rawTime);
+      d.trigger.timeOfDay = normTime || rawTime;
+      timeInp.classList.toggle('is-invalid', !normTime);
+    }
     if ($('#autoEventKind')) d.trigger.eventKind = g('#autoEventKind') || 'task_completed';
 
     const cbRows = [...document.querySelectorAll('#autoCallbacksList .auto-cb-item')];
@@ -37714,19 +38057,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>`;
       }
       if (trKind === 'daily') {
+        const curT = String(tr.timeOfDay ?? '09:00').trim();
+        const isInv = !normalizeAutoTimeOfDay(curT);
         return `
           <div class="s-field">
             <label><span>每天执行时间（24 小时制 HH:MM）</span></label>
-            <input id="autoTimeOfDay" type="time" class="native-input" style="width:160px" value="${esc(tr.timeOfDay || '09:00')}" />
+            <input id="autoTimeOfDay" type="text" data-sh-list="autoTimeSlotsList" class="native-input sh-combo-inp auto-time-inp${isInv ? ' is-invalid' : ''}" role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" inputmode="numeric" maxlength="5" placeholder="HH:MM" style="width:160px" value="${esc(curT)}" />
+            <datalist id="autoTimeSlotsList">${AUTO_TIME_SLOTS_HTML}</datalist>
           </div>`;
       }
       if (trKind === 'weekly') {
+        const curT = String(tr.timeOfDay ?? '09:00').trim();
+        const isInv = !normalizeAutoTimeOfDay(curT);
         const labels = [['1', '周一'], ['2', '周二'], ['3', '周三'], ['4', '周四'], ['5', '周五'], ['6', '周六'], ['0', '周日']];
         return `
           <div class="auto-grid-2">
             <div class="s-field">
               <label><span>执行时间</span></label>
-              <input id="autoTimeOfDay" type="time" class="native-input" value="${esc(tr.timeOfDay || '09:00')}" />
+              <input id="autoTimeOfDay" type="text" data-sh-list="autoTimeSlotsList" class="native-input sh-combo-inp auto-time-inp${isInv ? ' is-invalid' : ''}" role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" inputmode="numeric" maxlength="5" placeholder="HH:MM" value="${esc(curT)}" />
+              <datalist id="autoTimeSlotsList">${AUTO_TIME_SLOTS_HTML}</datalist>
             </div>
             <div class="s-field">
               <label><span>每周重复日期</span></label>
@@ -38941,6 +39290,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (e.target.id === 'autoEventKind' || e.target.id === 'autoTimeOfDay' || e.target.id === 'autoIntervalMin') {
+      if (e.target.id === 'autoTimeOfDay') {
+        const norm = normalizeAutoTimeOfDay(e.target.value);
+        if (norm) e.target.value = norm;
+      }
       syncAutomationDraftFromDOM();
       updateAutoTriggerPreviewInDOM();
       return;
@@ -38962,8 +39315,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (e.target.closest?.('#settingsPane')) {
       const tid = e.target.id || '';
-      if (tid === 'setOpSlider' || tid === 'setSoundVol' || tid === 'setAccentPick' || tid === 'syncMemberRenameInput' || e.target.matches?.('[data-repo-desc-input], [data-sync-rename-input]')) {
+      if (tid === 'setOpSlider' || tid === 'setSoundVol' || tid === 'setAccentPick' || tid === 'setAccentNative' || tid === 'accentHexInput' || tid === 'syncMemberRenameInput' || e.target.matches?.('[data-repo-desc-input], [data-sync-rename-input]')) {
         return;
+      }
+      if (tid === 'setDidaStart' || tid === 'setDidaEnd' || tid === 'setYxStart' || tid === 'setYxEnd') {
+        syncDateTimeInputWrap(e.target);
+        if (ui.settingsDraft) {
+          const val = String(e.target.value || '').trim();
+          if (tid === 'setDidaStart') ui.settingsDraft.didaStartDate = val;
+          else if (tid === 'setDidaEnd') ui.settingsDraft.didaEndDate = val;
+          else if (tid === 'setYxStart') ui.settingsDraft.yunxiaoStartDate = val;
+          else if (tid === 'setYxEnd') ui.settingsDraft.yunxiaoEndDate = val;
+        }
       }
       scheduleSettingsDirtyIndicator();
     }
