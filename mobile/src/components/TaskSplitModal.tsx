@@ -1819,7 +1819,7 @@ function TaskSplitModalInner({
             >
               {/* Collapsible Original Requirement Description Card */}
               {origDescOpen && (
-                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                   <View style={styles.cardInner}>
                     <View style={styles.rowBetween}>
                       <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '700', flex: 1 }}>
@@ -2161,7 +2161,7 @@ function TaskSplitModalInner({
                   <Ionicons name="chevron-down" size={14} color={theme.accent} />
                 </Pressable>
               ) : (
-              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+              <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   {hasResults && (
                     <View style={styles.rowBetween}>
@@ -2842,7 +2842,7 @@ function TaskSplitModalInner({
 
               {/* Loading / Empty / Proposal Results */}
               {effectiveLoading ? (
-                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                   <View style={styles.loadingBox}>
                     <GlassSpinner theme={theme} size={30} />
                     <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '700', marginTop: 12 }}>

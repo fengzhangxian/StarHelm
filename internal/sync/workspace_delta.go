@@ -70,12 +70,16 @@ func DetectGitRepoIdentity(ctx context.Context, repoDir string) (canonicalID, re
 	return canonicalID, repoName, branch, nil
 }
 
-// ResolveBaseCommitSHA resolves the remote common ancestor via `git merge-base HEAD @{upstream}`,
-// falling back to `HEAD` when no upstream tracking branch is configured (§5.4).
+// ResolveBaseCommitSHA resolves the remote common ancestor via `git merge-base HEAD <ref>`,
+// checking `@{upstream}`, `origin/HEAD`, `origin/main`, and `origin/master` before falling back
+// to `HEAD` so unpushed local commits on branches without an upstream (e.g. starhelm/<id>) are
+// captured in TrackedDiff against a commit peer hosts can fetch (§5.4).
 func ResolveBaseCommitSHA(ctx context.Context, repoDir string) (string, error) {
-	if out, err := runGit(ctx, repoDir, "merge-base", "HEAD", "@{upstream}"); err == nil {
-		if sha := strings.TrimSpace(out); sha != "" {
-			return sha, nil
+	for _, ref := range []string{"@{upstream}", "origin/HEAD", "origin/main", "origin/master"} {
+		if out, err := runGit(ctx, repoDir, "merge-base", "HEAD", ref); err == nil {
+			if sha := strings.TrimSpace(out); sha != "" {
+				return sha, nil
+			}
 		}
 	}
 	out, err := runGit(ctx, repoDir, "rev-parse", "HEAD")
@@ -149,8 +153,8 @@ func BuildWorkspaceDelta(ctx context.Context, repoDir string) (*domain.Workspace
 		return nil, fmt.Errorf("sync: resolve base commit: %w", err)
 	}
 
-	// Capture all tracked changes since baseCommitSha (covers both unpushed local commits AND unstaged/staged edits).
-	diffOut, err := runGit(ctx, repoDir, "diff", "--no-color", baseSHA)
+	// Capture all tracked changes since baseCommitSha (covers both unpushed local commits AND unstaged/staged edits, including binary files).
+	diffOut, err := runGit(ctx, repoDir, "diff", "--binary", "--no-color", baseSHA)
 	if err != nil {
 		return nil, fmt.Errorf("sync: git diff %s: %w", baseSHA, err)
 	}
@@ -262,7 +266,7 @@ func DecodeWorkspaceDelta(compressed []byte) (*domain.WorkspaceDeltaBundle, erro
 // ApplyWorkspaceDeltaInWorktree creates an isolated git worktree at worktreeDir anchored on bundle.BaseCommitSHA
 // (after best-effort `git fetch origin`), applies TrackedDiff with CRLF/LF compatibility, and restores UntrackedFiles.
 // Never touches or dirties repoDir's primary working tree (§5.4).
-func ApplyWorkspaceDeltaInWorktree(ctx context.Context, repoDir, worktreeDir string, bundle *domain.WorkspaceDeltaBundle) error {
+func ApplyWorkspaceDeltaInWorktree(ctx context.Context, repoDir, worktreeDir string, bundle *domain.WorkspaceDeltaBundle) (retErr error) {
 	if bundle == nil {
 		return errors.New("sync: nil bundle")
 	}
@@ -291,9 +295,18 @@ func ApplyWorkspaceDeltaInWorktree(ctx context.Context, repoDir, worktreeDir str
 		_ = os.RemoveAll(worktreeDir)
 	}
 	_, _ = runGit(ctx, repoDir, "worktree", "prune")
-	if _, err := runGit(ctx, repoDir, "worktree", "add", "--detach", "--", worktreeDir, strings.TrimSpace(bundle.BaseCommitSHA)); err != nil {
+	if _, err := runGit(ctx, repoDir, "worktree", "add", "--detach", "--", worktreeDir, baseSHA); err != nil {
 		return fmt.Errorf("sync: create isolated handoff worktree: %w", err)
 	}
+	defer func() {
+		if retErr != nil {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cleanCancel()
+			_, _ = runGit(cleanCtx, repoDir, "worktree", "remove", "--force", worktreeDir)
+			_ = os.RemoveAll(worktreeDir)
+			_, _ = runGit(cleanCtx, repoDir, "worktree", "prune")
+		}
+	}()
 
 	if strings.TrimSpace(bundle.TrackedDiff) != "" {
 		// Apply tracked diff tolerating Windows/macOS CRLF/LF differences.

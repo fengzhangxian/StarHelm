@@ -319,6 +319,7 @@ type Engine struct {
 	lifeCtx       context.Context
 	lifeCancel    context.CancelFunc
 	wsCancel      context.CancelFunc
+	workersWG     sync.WaitGroup
 	closed        atomic.Bool
 }
 
@@ -2141,14 +2142,23 @@ func isWakeRelevantKey(key string) bool {
 // RunLoop executes the background debounced uploader, adaptive poller, Relay WS wake listener,
 // periodic compaction, and 7-day orphan blob GC until ctx is canceled.
 func (e *Engine) RunLoop(ctx context.Context) {
-	defer e.Close()
-	if e.SelfHostID() == "" {
-		_ = e.Init(ctx)
-	}
 	var debounceTimer *time.Timer
 	var debounceC <-chan time.Time
 	var wakeSyncTimer *time.Timer
 	var wakeSyncC <-chan time.Time
+	defer func() {
+		if debounceTimer != nil {
+			debounceTimer.Stop()
+		}
+		if wakeSyncTimer != nil {
+			wakeSyncTimer.Stop()
+		}
+		e.Close()
+		e.workersWG.Wait()
+	}()
+	if e.SelfHostID() == "" {
+		_ = e.Init(ctx)
+	}
 
 	var triggerUploadAsync func()
 	triggerUploadAsync = func() {
@@ -2159,7 +2169,9 @@ func (e *Engine) RunLoop(ctx context.Context) {
 		if !e.uploadRunning.CompareAndSwap(false, true) {
 			return
 		}
+		e.workersWG.Add(1)
 		go func() {
+			defer e.workersWG.Done()
 			for e.uploadDirty.Swap(false) {
 				if ctx.Err() != nil || e.closed.Load() || !e.IsEnabled() {
 					e.uploadRunning.Store(false)
@@ -2183,7 +2195,9 @@ func (e *Engine) RunLoop(ctx context.Context) {
 		if !e.syncRunning.CompareAndSwap(false, true) {
 			return
 		}
+		e.workersWG.Add(1)
 		go func() {
+			defer e.workersWG.Done()
 			for e.syncDirty.Swap(false) {
 				if ctx.Err() != nil || e.closed.Load() || !e.IsEnabled() {
 					e.syncRunning.Store(false)

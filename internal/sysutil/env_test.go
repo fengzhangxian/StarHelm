@@ -1,10 +1,12 @@
 package sysutil
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMergePATHLists(t *testing.T) {
@@ -44,4 +46,11 @@ func TestManagedDWSPathForOS(t *testing.T) {
 	if !strings.HasSuffix(filepath.ToSlash(lin), "/.local/share/starhelm/bin/dws") {
 		t.Fatalf("unexpected linux managed dws path: %q", lin)
 	}
+}
+
+func TestHydrateUserPATHFastAndWaitNonBlocking(t *testing.T) {
+	HydrateUserPATHFast()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	WaitUserPATHHydrated(ctx)
 }

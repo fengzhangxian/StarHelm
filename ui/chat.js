@@ -2278,12 +2278,14 @@
       }
       // Ctrl+N inside Chat Studio starts a fresh conversation
       if ((e.ctrlKey || e.metaKey) && (e.key === 'n' || e.key === 'N') && !e.shiftKey && !e.altKey) {
+        if (isImeBusy(e) || Boolean(C()?.getTopOpenModal?.())) return;
         if (C()?.ui?.activePanel === 'chat' || S.drawerOpen) {
           e.preventDefault();
           startNewDraftSession();
           return;
         }
       }
+      if (e.key === 'Escape' && (isImeBusy(e) || Boolean(C()?.getTopOpenModal?.()))) return;
       const target = e.target;
       if (target?.matches?.('[data-chat-rename-input]')) {
         if (e.key === 'Enter' && !isImeBusy(e)) {
@@ -2412,10 +2414,23 @@
       if (!target?.closest?.('#chatStudio, #chatDrawerLayer')) return;
       const items = [...(e.clipboardData?.items || [])];
       const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
-      if (files.length > 0) {
-        e.preventDefault();
-        addFilesToPending(files);
+      if (!files.length) return;
+      const pastePlain = String(e.clipboardData?.getData('text/plain') || '');
+      const isEditablePasteEl = el => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.isContentEditable) return true;
+        if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
+        if (el.tagName === 'INPUT') {
+          const tp = String(el.type || 'text').toLowerCase();
+          return !el.readOnly && !el.disabled && !['file', 'checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'hidden', 'image'].includes(tp);
+        }
+        return false;
+      };
+      if (pastePlain.trim() && (isEditablePasteEl(target) || isEditablePasteEl(document.activeElement)) && files.every(f => !f?.type || String(f.type).startsWith('image/'))) {
+        return;
       }
+      e.preventDefault();
+      addFilesToPending(files);
     });
 
     document.addEventListener('dblclick', e => {

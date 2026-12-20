@@ -10,7 +10,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
-import { GlassBlurLayer, GlassTopSheen } from './LiquidGlass';
+import { GlassBlurLayer, GlassTopSheen, resolveAndroidBlurSurfaceBg } from './LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
 
 interface BottomSheetProps {
@@ -33,6 +33,11 @@ export function BottomSheet({ visible, title, theme, onClose, zIndex = 100, chil
         } as unknown as Record<string, string>)
       : null;
 
+  const sheetBg =
+    Platform.OS === 'android'
+      ? resolveAndroidBlurSurfaceBg(theme.glassBgStrong, theme.mode, true)
+      : theme.glassBgStrong;
+
   return (
     <OverlayPortal visible={visible} zIndex={zIndex} onRequestClose={onClose}>
       <KeyboardAvoidingView
@@ -47,7 +52,7 @@ export function BottomSheet({ visible, title, theme, onClose, zIndex = 100, chil
           style={[
             styles.sheet,
             {
-              backgroundColor: theme.glassBgStrong,
+              backgroundColor: sheetBg,
               borderColor: theme.glassBorder,
               paddingBottom: Math.max(insets.bottom, 14) + 8,
             },

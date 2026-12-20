@@ -70,6 +70,8 @@ interface TaskDetailScreenProps {
   theme: ThemePalette;
   task: MobileTaskDetail;
   online: boolean;
+  offlineMailboxMode?: boolean;
+  canOfflineMutate?: boolean;
   screenText: string;
   loadingScreen: boolean;
   lastScreenUpdatedAt?: number;
@@ -145,6 +147,8 @@ export function TaskDetailScreen({
   theme,
   task,
   online,
+  offlineMailboxMode = false,
+  canOfflineMutate = false,
   screenText,
   loadingScreen,
   lastScreenUpdatedAt,
@@ -200,6 +204,7 @@ export function TaskDetailScreen({
   onSendDingTalkReply,
   onDingTalkSent,
 }: TaskDetailScreenProps) {
+  const canMutate = online || Boolean(offlineMailboxMode) || Boolean(canOfflineMutate);
   const [input, setInput] = useState('');
   const [sendMode, setSendMode] = useState<'queue' | 'steer'>('queue');
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
@@ -695,7 +700,7 @@ export function TaskDetailScreen({
       {/* Compact Top Navigation + Status Pill */}
       <View style={styles.nav}>
         <Pressable onPress={onBack} hitSlop={10}>
-          <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+          <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
             <View style={styles.backPill}>
               <Ionicons name="chevron-back" size={16} color={theme.text1} />
               <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>返回</Text>
@@ -729,7 +734,7 @@ export function TaskDetailScreen({
             hitSlop={8}
             accessibilityLabel="更多操作"
           >
-            <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+            <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
               <View style={styles.morePill}>
                 <Ionicons name="ellipsis-horizontal" size={16} color={theme.text1} />
               </View>
@@ -856,7 +861,7 @@ export function TaskDetailScreen({
                   size="sm"
                   icon="sunny-outline"
                   label="恢复搁置"
-                  disabled={!online || busy}
+                  disabled={!canMutate || busy}
                   onPress={() => void onToggleShelve?.()}
                   style={{ flex: 1.25 }}
                 />
@@ -866,7 +871,7 @@ export function TaskDetailScreen({
                   size="sm"
                   icon="checkmark-done-outline"
                   label="标记完成"
-                  disabled={!online || busy}
+                  disabled={!canMutate || busy}
                   onPress={() =>
                     Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
                       { text: '取消', style: 'cancel' },
@@ -883,7 +888,7 @@ export function TaskDetailScreen({
                 size="sm"
                 icon="refresh-circle-outline"
                 label="重新打开任务"
-                disabled={!online || busy}
+                disabled={!canMutate || busy}
                 onPress={() => void onReopenTask?.()}
                 style={{ flex: 1 }}
               />
@@ -912,7 +917,7 @@ export function TaskDetailScreen({
                       style={{ flex: 1 }}
                     />
                     <Pressable
-                      disabled={!online || busy}
+                      disabled={!canMutate || busy}
                       accessibilityLabel="标记完成"
                       onPress={() => {
                         Haptics.selectionAsync().catch(() => {});
@@ -926,7 +931,7 @@ export function TaskDetailScreen({
                         {
                           backgroundColor: theme.okSoft,
                           borderColor: theme.okBorder,
-                          opacity: !online || busy ? 0.45 : 1,
+                          opacity: !canMutate || busy ? 0.45 : 1,
                         },
                       ]}
                     >
@@ -940,7 +945,7 @@ export function TaskDetailScreen({
                     size="sm"
                     icon="checkmark-done-outline"
                     label="标记完成"
-                    disabled={!online || busy}
+                    disabled={!canMutate || busy}
                     onPress={() =>
                       Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
                         { text: '取消', style: 'cancel' },
@@ -1045,6 +1050,7 @@ export function TaskDetailScreen({
               <GlassSurface
                 theme={theme}
                 strong
+                blur={false}
                 radius={RADIUS.lg}
                 style={{
                   borderColor:
@@ -1284,7 +1290,7 @@ export function TaskDetailScreen({
                         <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>原单 ↗</Text>
                       </Pressable>
                     ) : null}
-                    {online && onEditTask ? (
+                    {canMutate && onEditTask ? (
                       <Pressable
                         onPress={() => setAttrSheetMode('edit')}
                         style={[styles.chip, { backgroundColor: theme.sub }]}
@@ -1406,7 +1412,7 @@ export function TaskDetailScreen({
 
                         {canPrio && (
                           <Pressable
-                            disabled={!online || savingAttr}
+                            disabled={!canMutate || savingAttr}
                             onPress={() => setAttrSheetMode('priority')}
                             style={[
                               styles.attrPill,
@@ -1423,7 +1429,7 @@ export function TaskDetailScreen({
 
                         {canDue && (
                           <Pressable
-                            disabled={!online || savingAttr}
+                            disabled={!canMutate || savingAttr}
                             onPress={() => setAttrSheetMode('due')}
                             style={[
                               styles.attrPill,
@@ -1472,7 +1478,7 @@ export function TaskDetailScreen({
 
                         {canDue && dueBadge?.tone === 'err' && onPostponeTask && (
                           <Pressable
-                            disabled={!online || savingAttr}
+                            disabled={!canMutate || savingAttr}
                             onPress={() => {
                               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
                               void onPostponeTask();
@@ -1491,7 +1497,7 @@ export function TaskDetailScreen({
 
                         {canProg && (
                           <Pressable
-                            disabled={!online || savingAttr}
+                            disabled={!canMutate || savingAttr}
                             onPress={() => setAttrSheetMode('progress')}
                             style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
                           >
@@ -1512,7 +1518,7 @@ export function TaskDetailScreen({
                             {(task.tags || []).map(tag => (
                               <Pressable
                                 key={tag}
-                                disabled={!canTags || !online || savingAttr}
+                                disabled={!canTags || !canMutate || savingAttr}
                                 onPress={() => canTags && setAttrSheetMode('tags')}
                                 style={[
                                   styles.tagChip,
@@ -1526,7 +1532,7 @@ export function TaskDetailScreen({
                             ))}
                             {canTags && (
                               <Pressable
-                                disabled={!online || savingAttr}
+                                disabled={!canMutate || savingAttr}
                                 onPress={() => setAttrSheetMode('tags')}
                                 style={[styles.tagChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
                               >
@@ -2307,6 +2313,7 @@ export function TaskDetailScreen({
         loadingMeta={loadingMeta}
         saving={savingAttr}
         online={online}
+        canMutate={canMutate}
         currentUserId={currentUserId}
         currentUserName={currentUserName}
         aiSplitEnabled={aiSplitEnabled}

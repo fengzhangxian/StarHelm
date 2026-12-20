@@ -128,6 +128,12 @@ a.sm-badge-pill:hover {
   background: var(--accent-soft);
 }
 
+.sm-badge-pill.shelved {
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.34);
+  background: rgba(167, 139, 250, 0.12);
+}
+
 [data-mode="light"] .sm-badge-pill {
   background: rgba(15, 23, 42, 0.045);
 }
@@ -149,6 +155,12 @@ a.sm-badge-pill:hover {
 
 [data-mode="light"] .sm-badge-pill.accent {
   color: var(--accent);
+}
+
+[data-mode="light"] .sm-badge-pill.shelved {
+  color: #6d28d9;
+  border-color: rgba(109, 40, 217, 0.26);
+  background: rgba(109, 40, 217, 0.08);
 }
 
 .sm-mini-btn {
@@ -508,7 +520,11 @@ body.has-open-modal .activity-pop {
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
-.sm-cmd-item:hover,
+.sm-cmd-item:hover:not(.active) {
+  background: var(--row-bg-hover);
+  border-color: transparent;
+}
+
 .sm-cmd-item.active {
   background: var(--sel-rgba);
   border-color: var(--accent-border);
@@ -3766,6 +3782,20 @@ body.has-open-modal .activity-pop {
   font-size: 10.5px;
   color: #fbbf24;
   font-weight: 600;
+}
+
+.sm-rel-inline-remote {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surf-elev, var(--surf-elev-solid)));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+  white-space: nowrap;
 }
 
 .sm-rel-link {

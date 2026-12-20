@@ -1072,12 +1072,13 @@ html[data-mode="light"] .w-cal-file-drop-badge {
 .w-cal-lunar {
   font-size: calc(9.5px * var(--w-fs));
   line-height: 1.1;
-  color: var(--w-text-3);
+  color: rgba(203, 213, 225, 0.56);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
 }
+html[data-mode="light"] .w-cal-lunar { color: var(--w-text-3); }
 .w-cal-lunar.is-lunar-month { color: var(--w-text-2); font-weight: 500; }
 .w-cal-lunar.is-term { color: var(--w-ok); font-weight: 500; }
 .w-cal-lunar.is-festival { color: var(--w-accent); font-weight: 500; }

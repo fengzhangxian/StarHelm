@@ -3369,6 +3369,7 @@
     $('#wQuickSave').disabled = true;
     $('#wQuickSaveDispatch').disabled = true;
     const prevIds = new Set(state.tasks.map(t => t.id));
+    const beforeMs = Date.now();
     try {
       const parsed = localSmartParse(raw);
       const startAt = resolveQuickStartValue();
@@ -3383,24 +3384,48 @@
         attachments,
       });
       const allReturned = Array.isArray(res?.tasks) ? res.tasks : (Array.isArray(res?.snapshot?.tasks) ? res.snapshot.tasks : []);
-      const createdTask = res?.task
-        || allReturned.find(x => !prevIds.has(x.id) && x.title === parsed.title)
-        || allReturned.find(x => !prevIds.has(x.id))
-        || null;
-
-      await closeCreateModal(true);
+      const explicitId = String(res?.createdTaskId || res?.task?.id || '').trim();
+      const parseCreatedMs = t => {
+        if (!t) return 0;
+        if (Number(t.createdAtMs) > 0) return Number(t.createdAtMs);
+        const ms = Date.parse(t.createdAt || '');
+        return Number.isFinite(ms) ? ms : 0;
+      };
+      const expectedTitle = parsed.title || (attachments[0]?.name ? `附件任务 · ${attachments[0].name}` : '');
+      let createdTask = res?.task || (explicitId ? allReturned.find(x => x.id === explicitId) : null) || null;
+      if (!createdTask && allReturned.length) {
+        const freshCandidates = allReturned
+          .filter(x => {
+            const cMs = parseCreatedMs(x);
+            return cMs >= beforeMs - 5000 && (!x.source || x.source === 'local');
+          })
+          .sort((a, b) => parseCreatedMs(b) - parseCreatedMs(a));
+        createdTask = freshCandidates.find(x => !prevIds.has(x.id) && expectedTitle && x.title === expectedTitle)
+          || freshCandidates.find(x => expectedTitle && x.title === expectedTitle)
+          || (!IS_CREATE_WINDOW ? freshCandidates.find(x => !prevIds.has(x.id)) : null)
+          || freshCandidates[0]
+          || null;
+      }
 
       const finalTitle = parsed.title || createdTask?.title || '附件任务';
+      let toastMsg = `已添加：「${finalTitle}」`;
       if (dispatchAfter) {
-        if (!state.defaultStationId) showToast(`已添加「${finalTitle}」，但暂无在线 AI 工位可派发`);
+        if (!state.defaultStationId) toastMsg = `已添加「${finalTitle}」，但暂无在线 AI 工位可派发`;
         else if (createdTask?.id) {
           await dispatchTaskToDefault(createdTask.id);
-          showToast(`已创建并派给 AI：「${finalTitle}」`);
-        } else showToast(`已添加「${finalTitle}」，请在主界面派发`);
-      } else {
-        showToast(`已添加：「${finalTitle}」`);
+          toastMsg = `已创建并派给 AI：「${finalTitle}」`;
+        } else toastMsg = `已添加「${finalTitle}」，请在主界面派发`;
       }
-      await refreshState(false);
+
+      if (IS_CREATE_WINDOW) {
+        showToast(toastMsg);
+        await new Promise(resolve => setTimeout(resolve, 650));
+        await closeCreateModal(true);
+      } else {
+        await closeCreateModal(true);
+        showToast(toastMsg);
+        await refreshState(false);
+      }
     } catch (err) {
       showToast('创建失败：' + (err?.message || err));
     } finally {
@@ -6018,10 +6043,23 @@
           if (item.kind === 'file') { const f = item.getAsFile(); if (f) files.push(f); }
         }
       }
-      if (files.length > 0) {
-        e.preventDefault();
-        attachFilesToDetailTask(files);
+      if (!files.length) return;
+      const pastePlain = String(cd.getData('text/plain') || '');
+      const isEditablePasteEl = el => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.id === 'wDetailDescInput' || el.isContentEditable) return true;
+        if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
+        if (el.tagName === 'INPUT') {
+          const tp = String(el.type || 'text').toLowerCase();
+          return !el.readOnly && !el.disabled && !['file', 'checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'hidden', 'image'].includes(tp);
+        }
+        return false;
+      };
+      if (pastePlain.trim() && (isEditablePasteEl(e.target) || isEditablePasteEl(document.activeElement)) && files.every(f => !f?.type || String(f.type).startsWith('image/'))) {
+        return;
       }
+      e.preventDefault();
+      attachFilesToDetailTask(files);
     });
 
     $('#wDetailBody').addEventListener('click', async e => {

@@ -66,6 +66,30 @@ export function LiquidBackdrop({
 }
 
 /**
+ * On Android with `dimezisBlurView` active, `BlurView` already composites a ~30% tint overlay.
+ * Lowering the container surface alpha avoids double-tinting so frosted glass stays crystal-clear
+ * and translucent rather than washed-out opaque.
+ */
+export function resolveAndroidBlurSurfaceBg(
+  color: string,
+  mode: 'dark' | 'light',
+  strong = false,
+): string {
+  const targetAlpha = mode === 'dark' ? (strong ? 0.42 : 0.34) : strong ? 0.56 : 0.50;
+  const m = color.match(/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i);
+  if (m) {
+    const existingAlpha = Number(m[4]);
+    const finalAlpha = Number.isFinite(existingAlpha)
+      ? Math.min(existingAlpha, targetAlpha)
+      : targetAlpha;
+    return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${finalAlpha})`;
+  }
+  return mode === 'dark'
+    ? `rgba(18, 22, 34, ${targetAlpha})`
+    : `rgba(255, 255, 255, ${targetAlpha})`;
+}
+
+/**
  * Shared real backdrop blur layer for both iOS (UIBlurEffect) and Android (dimezisBlurView).
  * Keep inside an `overflow: 'hidden'` container so native blur clips strictly to borderRadius.
  */
@@ -151,11 +175,15 @@ export function GlassSurface({
         } as unknown as ViewStyle)
       : null;
 
-  const surfaceBg = strong
+  const rawSurfaceBg = strong
     ? theme.glassBgStrong
     : blur
       ? theme.glassBg
       : theme.card;
+  const surfaceBg =
+    Platform.OS === 'android' && blur
+      ? resolveAndroidBlurSurfaceBg(rawSurfaceBg, theme.mode, strong)
+      : rawSurfaceBg;
 
   return (
     <View

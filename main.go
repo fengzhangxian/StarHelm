@@ -292,6 +292,20 @@ func run(args []string) error {
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
+		var subWG sync.WaitGroup
+		defer subWG.Wait()
+		// Start LAN/Relay Connect and calendar holiday loops immediately BEFORE the 6s initial SyncOnce gate
+		// so Connect & local startup never stall when Relay/WebDAV is slow at boot.
+		subWG.Add(2)
+		go func() {
+			defer subWG.Done()
+			connMgr.RunLoop(ctx)
+		}()
+		go func() {
+			defer subWG.Done()
+			svc.RunCalendarHolidaysLoop(ctx)
+		}()
+
 		if syncEng.IsEnabled() {
 			// Multi-host mode: pull peer CRDT ops FIRST (bounded 6s) BEFORE RecoverOnStartup, Bootstrap,
 			// SyncSourcesBackground, and crMgr.RunLoop so restarting PCs see remote completions, host ownership,
@@ -304,21 +318,15 @@ func run(args []string) error {
 			}
 			sched.RecoverOnStartup(ctx)
 		}
-		var subWG sync.WaitGroup
-		// Start independent runtime loops immediately without waiting behind slow serial CLI probes in Bootstrap.
-		subWG.Add(3)
-		go func() {
-			defer subWG.Done()
-			connMgr.RunLoop(ctx)
-		}()
+		subWG.Add(1)
 		go func() {
 			defer subWG.Done()
 			syncEng.RunLoop(ctx)
 		}()
-		go func() {
-			defer subWG.Done()
-			svc.RunCalendarHolidaysLoop(ctx)
-		}()
+
+		pathWaitCtx, pathWaitCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		sysutil.WaitUserPATHHydrated(pathWaitCtx)
+		pathWaitCancel()
 
 		if err := sched.Bootstrap(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, "StarHelm bootstrap:", err)
@@ -341,7 +349,6 @@ func run(args []string) error {
 				crMgr.RunLoop(ctx)
 			}()
 		}
-		subWG.Wait()
 	}()
 
 	single.SetRPCHandler(svc.Call)

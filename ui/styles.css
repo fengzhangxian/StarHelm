@@ -4467,7 +4467,8 @@ body.is-modal-resizing * {
 }
 
 .pf-brief { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surf-sub); display: flex; flex-direction: column; gap: 5px; }
-.pf-brief-top { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-3); }
+.pf-brief-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; font-size: 11px; color: var(--text-3); }
+.pf-brief-due { white-space: nowrap; flex-shrink: 0; }
 .pf-brief-t { font-size: calc(13.5px * var(--font-scale, 1)); font-weight: 650; color: var(--text-1); }
 .pf-brief-c { font-size: calc(12px * var(--font-scale, 1)); color: var(--text-2); line-height: 1.5; max-height: 150px; overflow-y: auto; padding-right: 4px; }
 .pf-brief-c::-webkit-scrollbar { width: 5px; }
@@ -4555,7 +4556,7 @@ body.is-modal-resizing * {
   .modal-split-body.is-dispatch-split .modal-col-side {
     min-height: 0;
     overflow-y: auto;
-    padding: 13px 14px;
+    padding: 13px 14px 14px;
     border-radius: 12px;
     border: 1px solid var(--line);
     background: var(--surf-sub);

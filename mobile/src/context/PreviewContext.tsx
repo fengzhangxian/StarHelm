@@ -146,6 +146,21 @@ async function materializeImageDataUrlIfLarge(dataUrl: string, cacheKey: string)
   }
 }
 
+function deleteMaterializedTempImage(uri?: string | null) {
+  if (Platform.OS === 'web') return;
+  const trimmed = String(uri || '').trim();
+  if (!trimmed || !/^file:\/\//i.test(trimmed) || !trimmed.includes('sh_img_')) return;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const FileSystem = require('expo-file-system');
+    if (typeof FileSystem?.deleteAsync === 'function') {
+      void FileSystem.deleteAsync(trimmed, { idempotent: true }).catch(() => {});
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 export function PreviewProvider({
   callRpc,
   online,
@@ -188,11 +203,41 @@ export function PreviewProvider({
 
   const putCache = (key: string, val: string) => {
     const cache = imgCacheRef.current;
-    if (cache.size >= MAX_CACHE) {
+    const prevVal = cache.get(key);
+    if (prevVal !== undefined) {
+      cache.delete(key);
+    } else if (cache.size >= MAX_CACHE) {
       const oldest = cache.keys().next().value;
-      if (oldest) cache.delete(oldest);
+      if (oldest) {
+        const evictedVal = cache.get(oldest);
+        cache.delete(oldest);
+        if (evictedVal && evictedVal !== val) {
+          let stillReferenced = false;
+          for (const v of cache.values()) {
+            if (v === evictedVal) {
+              stillReferenced = true;
+              break;
+            }
+          }
+          if (!stillReferenced) {
+            deleteMaterializedTempImage(evictedVal);
+          }
+        }
+      }
     }
     cache.set(key, val);
+    if (prevVal && prevVal !== val) {
+      let stillReferenced = false;
+      for (const v of cache.values()) {
+        if (v === prevVal) {
+          stillReferenced = true;
+          break;
+        }
+      }
+      if (!stillReferenced) {
+        deleteMaterializedTempImage(prevVal);
+      }
+    }
   };
 
   const resolveImageUri = useCallback(

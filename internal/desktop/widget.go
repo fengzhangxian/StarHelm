@@ -76,11 +76,42 @@ func normalizeWidgetPinMode(raw string) string {
 
 func shouldForwardEventToWidget(ev string) bool {
 	switch ev {
-	case "state:changed", "widget:config", "widget:opacity", "widget:detail-open", "widget:detail-closed", "task:due-reminder", "tasks:incoming":
+	case "state:changed", "widget:config", "widget:opacity", "widget:detail-open", "widget:detail-closed", "task:due-reminder", "tasks:incoming", "sync:status":
 		return true
 	default:
 		return false
 	}
+}
+
+func clampRectToDisplayWorkArea(x, y, w, h int, a mygo.Rectangle) (int, int, int, int) {
+	if a.Width > 0 {
+		w = minInt(w, a.Width)
+	}
+	if a.Height > 0 {
+		h = minInt(h, a.Height)
+	}
+	if y < a.Y {
+		y = a.Y
+	}
+	if a.Height > 0 {
+		minVisH := minInt(h, 120)
+		if y+minVisH > a.Y+a.Height {
+			y = a.Y + a.Height - minVisH
+		}
+		if y < a.Y {
+			y = a.Y
+		}
+	}
+	if a.Width > 0 {
+		minVisW := minInt(w, 220)
+		if x > a.X+a.Width-minVisW {
+			x = a.X + a.Width - minVisW
+		}
+		if x+w < a.X+minVisW {
+			x = a.X + minVisW - w
+		}
+	}
+	return x, y, w, h
 }
 
 func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
@@ -105,6 +136,8 @@ func clampWidgetBoundsAgainstDisplays(x, y, w, h int, hasBounds bool, primary my
 		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
 	}
 	if !hasBounds {
+		w = minInt(w, wa.Width)
+		h = minInt(h, wa.Height)
 		defX := wa.X + wa.Width - w - 28
 		defY := wa.Y + 56
 		if defX < wa.X+16 {
@@ -113,10 +146,10 @@ func clampWidgetBoundsAgainstDisplays(x, y, w, h int, hasBounds bool, primary my
 		if defY+h > wa.Y+wa.Height-16 {
 			h = wa.Y + wa.Height - defY - 16
 			if h < 360 {
-				h = 360
+				h = minInt(360, wa.Height)
 			}
 		}
-		return defX, defY, w, h
+		return clampRectToDisplayWorkArea(defX, defY, w, h, wa)
 	}
 
 	if len(displays) == 0 {
@@ -132,13 +165,11 @@ func clampWidgetBoundsAgainstDisplays(x, y, w, h int, hasBounds bool, primary my
 		ix2 := minInt(x+w, a.X+a.Width)
 		iy2 := minInt(y+h, a.Y+a.Height)
 		if ix2-ix1 >= 80 && iy2-iy1 >= 60 {
-			// Ensure top drag handle can never escape above the monitor work-area top edge.
-			if y < a.Y {
-				y = a.Y
-			}
-			return x, y, w, h
+			return clampRectToDisplayWorkArea(x, y, w, h, a)
 		}
 	}
+	w = minInt(w, wa.Width)
+	h = minInt(h, wa.Height)
 	defX := wa.X + wa.Width - w - 28
 	defY := wa.Y + 56
 	if defX < wa.X+16 {
@@ -146,9 +177,10 @@ func clampWidgetBoundsAgainstDisplays(x, y, w, h int, hasBounds bool, primary my
 	}
 	if defY+h > wa.Y+wa.Height-16 {
 		h = maxInt(320, wa.Height-72)
+		h = minInt(h, wa.Height)
 		defY = wa.Y + maxInt(16, (wa.Height-h)/2)
 	}
-	return defX, defY, w, h
+	return clampRectToDisplayWorkArea(defX, defY, w, h, wa)
 }
 
 func minInt(a, b int) int {
@@ -644,6 +676,46 @@ func (c *Controller) CloseWidgetDetail() {
 	})
 }
 
+func computeCreateBoundsAgainstDisplays(wa mygo.Rectangle, ux, uy, uw, uh int, hasPos bool, displays []mygo.Display) (mygo.Rectangle, mygo.Rectangle) {
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
+	}
+	w := 740
+	h := 640
+	if uw >= 480 && uw <= 2200 {
+		w = uw
+	}
+	if uh >= 420 && uh <= 1600 {
+		h = uh
+	}
+	if hasPos {
+		for _, d := range displays {
+			a := d.WorkArea
+			if a.Width <= 0 || a.Height <= 0 {
+				a = d.Bounds
+			}
+			ix1 := maxInt(ux, a.X)
+			iy1 := maxInt(uy, a.Y)
+			ix2 := minInt(ux+w, a.X+a.Width)
+			iy2 := minInt(uy+h, a.Y+a.Height)
+			if ix2-ix1 >= 100 && iy2-iy1 >= 80 {
+				cx, cy, cw, ch := clampRectToDisplayWorkArea(ux, uy, w, h, a)
+				return mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch}, a
+			}
+		}
+	}
+	if w > wa.Width-48 {
+		w = maxInt(480, wa.Width-48)
+	}
+	if h > wa.Height-48 {
+		h = maxInt(420, wa.Height-48)
+	}
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + (wa.Height-h)/2
+	x, y, w, h = clampRectToDisplayWorkArea(x, y, w, h, wa)
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, wa
+}
+
 // computeCreateBounds restores user-positioned/resized New Task window geometry across opens and restarts,
 // or centers a generous resizable New Task window on the active monitor work area when unset or off-screen.
 func (c *Controller) computeCreateBounds() (mygo.Rectangle, mygo.Rectangle) {
@@ -658,39 +730,11 @@ func (c *Controller) computeCreateBounds() (mygo.Rectangle, mygo.Rectangle) {
 	hasPos := c.widgetCreateHasPos
 	c.widgetMu.Unlock()
 
-	w := 740
-	h := 640
-	if uw >= 480 && uw <= 2200 {
-		w = uw
-	}
-	if uh >= 420 && uh <= 1600 {
-		h = uh
-	}
+	var displays []mygo.Display
 	if hasPos {
-		displays := mygo.Screen.Displays()
-		for _, d := range displays {
-			a := d.WorkArea
-			if a.Width <= 0 || a.Height <= 0 {
-				a = d.Bounds
-			}
-			ix1 := maxInt(ux, a.X)
-			iy1 := maxInt(uy, a.Y)
-			ix2 := minInt(ux+w, a.X+a.Width)
-			iy2 := minInt(uy+h, a.Y+a.Height)
-			if ix2-ix1 >= 100 && iy2-iy1 >= 80 {
-				return mygo.Rectangle{X: ux, Y: uy, Width: w, Height: h}, a
-			}
-		}
+		displays = mygo.Screen.Displays()
 	}
-	if w > wa.Width-48 {
-		w = maxInt(480, wa.Width-48)
-	}
-	if h > wa.Height-48 {
-		h = maxInt(420, wa.Height-48)
-	}
-	x := wa.X + (wa.Width-w)/2
-	y := wa.Y + (wa.Height-h)/2
-	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, wa
+	return computeCreateBoundsAgainstDisplays(wa, ux, uy, uw, uh, hasPos, displays)
 }
 
 func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.Window {
@@ -2354,64 +2398,71 @@ func (c *Controller) CloseWidget() {
 	}
 	c.widgetMu.Lock()
 	c.widgetCfg.Enabled = false
-	c.widgetDetailOpen = false
-	c.widgetDetailOpenFlag.Store(false)
-	c.widgetDetailReady = false
-	c.widgetDetailTaskID = ""
-	c.widgetCreateOpen = false
-	c.widgetCreateReady = false
-	c.widgetCreateMax = false
-	c.widgetCreatePayload = nil
-	c.widgetLightboxOpen = false
-	c.widgetLightboxReady = false
-	c.widgetLightboxMax = false
-	c.widgetLightboxPayload = nil
-	c.widgetDispatchOpen = false
-	c.widgetDispatchOpenFlag.Store(false)
-	c.widgetDispatchDragGen.Store(0)
-	c.widgetDispatchReady = false
-	c.widgetDispatchNoAct = false
-	c.widgetDispatchPreflight = false
-	c.widgetDispatchSeq = 0
-	c.widgetDispatchGen++
-	c.widgetDispatchTaskIDs = nil
-	c.widgetDispatchPayload = nil
-	c.widgetDispatchCards = nil
-	c.widgetDispatchPhysValid = false
-	c.widgetDispatchLastHover = ""
-	c.widgetDispatchOnDrop = nil
-	if c.widgetDispatchHideTmr != nil {
-		c.widgetDispatchHideTmr.Stop()
-		c.widgetDispatchHideTmr = nil
-	}
-	if c.widgetDispatchStopCh != nil {
-		close(c.widgetDispatchStopCh)
-		c.widgetDispatchStopCh = nil
-	}
-	c.widgetModalExpanded = false
-	c.widgetModalExtraW = 0
-	c.widgetModalExtraH = 0
-	c.widgetModalSide = ""
-	if c.widgetBoundTmr != nil {
-		c.widgetBoundTmr.Stop()
-		c.widgetBoundTmr = nil
-	}
-	if c.widgetDetailBoundTmr != nil {
-		c.widgetDetailBoundTmr.Stop()
-		c.widgetDetailBoundTmr = nil
-	}
-	if c.widgetCreateBoundTmr != nil {
-		c.widgetCreateBoundTmr.Stop()
-		c.widgetCreateBoundTmr = nil
-	}
-	if c.widgetDetailTmr != nil {
-		c.widgetDetailTmr.Stop()
-		c.widgetDetailTmr = nil
-	}
 	c.widgetMu.Unlock()
 
 	mygo.RunOnMain(func() {
+		// Flush live geometry BEFORE zeroing detail/create/modal expansion state so closing
+		// while a detail drawer, create modal, or expanded modal is open persists the true
+		// base widget bounds and companion geometry instead of dropping or inflating them.
 		c.flushWidgetGeometryMain(false)
+
+		c.widgetMu.Lock()
+		c.widgetDetailOpen = false
+		c.widgetDetailOpenFlag.Store(false)
+		c.widgetDetailReady = false
+		c.widgetDetailTaskID = ""
+		c.widgetCreateOpen = false
+		c.widgetCreateReady = false
+		c.widgetCreateMax = false
+		c.widgetCreatePayload = nil
+		c.widgetLightboxOpen = false
+		c.widgetLightboxReady = false
+		c.widgetLightboxMax = false
+		c.widgetLightboxPayload = nil
+		c.widgetDispatchOpen = false
+		c.widgetDispatchOpenFlag.Store(false)
+		c.widgetDispatchDragGen.Store(0)
+		c.widgetDispatchReady = false
+		c.widgetDispatchNoAct = false
+		c.widgetDispatchPreflight = false
+		c.widgetDispatchSeq = 0
+		c.widgetDispatchGen++
+		c.widgetDispatchTaskIDs = nil
+		c.widgetDispatchPayload = nil
+		c.widgetDispatchCards = nil
+		c.widgetDispatchPhysValid = false
+		c.widgetDispatchLastHover = ""
+		c.widgetDispatchOnDrop = nil
+		if c.widgetDispatchHideTmr != nil {
+			c.widgetDispatchHideTmr.Stop()
+			c.widgetDispatchHideTmr = nil
+		}
+		if c.widgetDispatchStopCh != nil {
+			close(c.widgetDispatchStopCh)
+			c.widgetDispatchStopCh = nil
+		}
+		c.widgetModalExpanded = false
+		c.widgetModalExtraW = 0
+		c.widgetModalExtraH = 0
+		c.widgetModalSide = ""
+		if c.widgetBoundTmr != nil {
+			c.widgetBoundTmr.Stop()
+			c.widgetBoundTmr = nil
+		}
+		if c.widgetDetailBoundTmr != nil {
+			c.widgetDetailBoundTmr.Stop()
+			c.widgetDetailBoundTmr = nil
+		}
+		if c.widgetCreateBoundTmr != nil {
+			c.widgetCreateBoundTmr.Stop()
+			c.widgetCreateBoundTmr = nil
+		}
+		if c.widgetDetailTmr != nil {
+			c.widgetDetailTmr.Stop()
+			c.widgetDetailTmr = nil
+		}
+		c.widgetMu.Unlock()
+
 		c.widgetTrusted.Store(false)
 		c.widgetDetailTrusted.Store(false)
 		c.widgetCreateTrusted.Store(false)

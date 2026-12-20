@@ -133,13 +133,15 @@ func (c *PeerClient) setClockOffset(targetHostID string, serverTimeMs int64) {
 	c.mu.Unlock()
 }
 
-// Close clears all cached E2EE peer sessions and closes idle HTTP connections.
+// Close clears all cached E2EE peer sessions, backoff/clock maps, and closes idle HTTP connections.
 func (c *PeerClient) Close() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	c.sessions = make(map[string]*peerCachedSession)
+	c.routeBackoff = make(map[string]routeBackoffState)
+	c.clockOffsets = make(map[string]int64)
 	c.mu.Unlock()
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
@@ -465,6 +467,17 @@ func isRelayBackoffError(err error) bool {
 		strings.Contains(msg, "EOF")
 }
 
+func (c *PeerClient) pruneExpiredRouteBackoffLocked(now time.Time, keepRoute string) {
+	for k, st := range c.routeBackoff {
+		if k == keepRoute {
+			continue
+		}
+		if st.until.IsZero() || !now.Before(st.until) {
+			delete(c.routeBackoff, k)
+		}
+	}
+}
+
 func (c *PeerClient) markRouteFailed(rt string, err error) {
 	now := time.Now()
 	if c.nowFn != nil {
@@ -474,12 +487,14 @@ func (c *PeerClient) markRouteFailed(rt string, err error) {
 	if cand.Kind == connectproto.RouteLAN || cand.Kind == connectproto.RouteTailscale {
 		// Failed direct LAN/Tailscale IPs back off for 30s so immediate failover to Relay stays fast.
 		c.mu.Lock()
+		c.pruneExpiredRouteBackoffLocked(now, rt)
 		bo := c.routeBackoff[rt]
 		c.routeBackoff[rt] = routeBackoffState{until: now.Add(30 * time.Second), failures: bo.failures + 1}
 		c.mu.Unlock()
 	} else if isRelayBackoffError(err) {
 		// Relay 502/503/504/404, dial/transport errors, and timeouts use bounded 5s -> 30s exponential backoff (never 3 minutes!).
 		c.mu.Lock()
+		c.pruneExpiredRouteBackoffLocked(now, rt)
 		bo := c.routeBackoff[rt]
 		failures := bo.failures + 1
 		delay := 5 * time.Second

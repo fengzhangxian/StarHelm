@@ -726,10 +726,10 @@ func (c *Controller) startEvalWorker() {
 						if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() && c.widgetDetailTrusted.Load() && (c.widgetDetailOpenFlag.Load() || !isDetailDataEv) {
 							_ = appEvent.Emit(wd, ev)
 						}
-						if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() && ev.Event == "widget:config" {
+						if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() && c.widgetCreateTrusted.Load() && (ev.Event == "widget:config" || ev.Event == "sync:status") {
 							_ = appEvent.Emit(wc, ev)
 						}
-						if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() && c.widgetDispatchOpenFlag.Load() && ev.Event == "widget:config" {
+						if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() && c.widgetDispatchOpenFlag.Load() && (ev.Event == "widget:config" || ev.Event == "sync:status") {
 							_ = appEvent.Emit(wdp, ev)
 						}
 					}

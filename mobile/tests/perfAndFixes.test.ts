@@ -876,7 +876,7 @@ describe('P4 & P5: Fast widget sync & TaskComputedMeta sorting/filtering parity'
 });
 
 describe('F3, F4, P6: Android widget plugin codegen smoke test', () => {
-  it('generates all 21 Kotlin files cleanly with balanced braces and all fixes/optimizations present', () => {
+  it('generates all 22 Kotlin files cleanly with balanced braces and all fixes/optimizations present', () => {
     const req = createRequire(import.meta.url);
     const plugin = req('../plugins/withStarHelmWidget.js') as {
       writeAndroidWidgetFiles: (root: string) => void;
@@ -886,7 +886,8 @@ describe('F3, F4, P6: Android widget plugin codegen smoke test', () => {
       plugin.writeAndroidWidgetFiles(tmp);
       const ktDir = path.join(tmp, 'app', 'src', 'main', 'java', 'dev', 'starhelm', 'mobile', 'widget');
       const files = fs.readdirSync(ktDir).filter(f => f.endsWith('.kt')).sort();
-      assert.equal(files.length, 21);
+      assert.equal(files.length, 22);
+      assert.ok(files.includes('StarHelmWidgetGlass.kt'), 'StarHelmWidgetGlass.kt must be generated');
 
       for (const f of files) {
         const src = fs.readFileSync(path.join(ktDir, f), 'utf8');
@@ -927,6 +928,9 @@ describe('F3, F4, P6: Android widget plugin codegen smoke test', () => {
       const calKt = readKt('StarHelmCalendarWidgetProvider.kt');
       const mdKt = readKt('StarHelmMarkdownRenderer.kt');
       const searchKt = readKt('StarHelmWidgetSearchActivity.kt');
+      const glassKt = readKt('StarHelmWidgetGlass.kt');
+      assert.ok(glassKt.includes('object StarHelmWidgetGlass'));
+      assert.ok(glassKt.includes('fun applyGlassWindow('));
 
       // F3
       assert.ok(workerKt.includes('65_000L'));

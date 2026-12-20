@@ -61,6 +61,7 @@ interface TaskAttributeSheetProps {
   loadingMeta?: boolean;
   saving?: boolean;
   online: boolean;
+  canMutate?: boolean;
   currentUserId?: string;
   currentUserName?: string;
   aiSplitEnabled?: boolean;
@@ -85,6 +86,7 @@ export function TaskAttributeSheet({
   loadingMeta = false,
   saving = false,
   online,
+  canMutate,
   currentUserId,
   currentUserName,
   aiSplitEnabled = false,
@@ -100,6 +102,7 @@ export function TaskAttributeSheet({
   onRefreshMeta,
   onSwitchMode,
 }: TaskAttributeSheetProps) {
+  const canEdit = canMutate ?? online;
   const [search, setSearch] = useState('');
   const [startDraft, setStartDraft] = useState('');
   const [dueDraft, setDueDraft] = useState('');
@@ -378,7 +381,7 @@ export function TaskAttributeSheet({
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                 {task.st !== 'done' && task.st !== 'running' && onCloseTask && (
                   <Pressable
-                    disabled={!online || saving}
+                    disabled={!canEdit || saving}
                     onPress={() => {
                       Haptics.selectionAsync().catch(() => {});
                       Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
@@ -409,7 +412,7 @@ export function TaskAttributeSheet({
                 )}
                 {(task.st === 'done' || task.st === 'cancelled') && (
                   <Pressable
-                    disabled={!online || saving}
+                    disabled={!canEdit || saving}
                     onPress={async () => {
                       Haptics.selectionAsync().catch(() => {});
                       await onReopenTask();
@@ -432,7 +435,7 @@ export function TaskAttributeSheet({
                 )}
                 {task.st !== 'running' && (
                   <Pressable
-                    disabled={!online || saving}
+                    disabled={!canEdit || saving}
                     onPress={async () => {
                       Haptics.selectionAsync().catch(() => {});
                       await onToggleShelve();
@@ -466,7 +469,7 @@ export function TaskAttributeSheet({
                   </Pressable>
                 )}
                 <Pressable
-                  disabled={!online || saving}
+                  disabled={!canEdit || saving}
                   onPress={async () => {
                     Haptics.selectionAsync().catch(() => {});
                     await onTogglePin();
@@ -580,7 +583,7 @@ export function TaskAttributeSheet({
               return (
                 <Pressable
                   key={opt.value}
-                  disabled={!online || saving}
+                  disabled={!canEdit || saving}
                   onPress={async () => {
                     Haptics.selectionAsync().catch(() => {});
                     await onSavePatch({ priority: opt.value });
@@ -696,7 +699,7 @@ export function TaskAttributeSheet({
                 variant="glass"
                 size="sm"
                 label="清除日期"
-                disabled={!online || saving}
+                disabled={!canEdit || saving}
                 onPress={async () => {
                   await onSavePatch({ startAt: '', due: '' });
                   onClose();
@@ -708,7 +711,7 @@ export function TaskAttributeSheet({
                 variant="primary"
                 size="sm"
                 label={saving ? '保存中…' : '保存'}
-                disabled={!online || saving}
+                disabled={!canEdit || saving}
                 onPress={async () => {
                   await onSavePatch({ startAt: startDraft.trim(), due: dueDraft.trim() });
                   onClose();
@@ -783,7 +786,7 @@ export function TaskAttributeSheet({
                 variant="primary"
                 size="sm"
                 label={saving ? '保存中…' : '确定'}
-                disabled={!online || saving}
+                disabled={!canEdit || saving}
                 onPress={async () => {
                   await onSavePatch({ progress: progressDraft, hasProgress: true });
                   onClose();
@@ -873,7 +876,7 @@ export function TaskAttributeSheet({
               variant="primary"
               size="sm"
               label={saving ? '保存中…' : '保存标签'}
-              disabled={!online || saving}
+              disabled={!canEdit || saving}
               onPress={() => void commitTags()}
             />
           </View>
@@ -981,7 +984,7 @@ export function TaskAttributeSheet({
               variant="primary"
               size="sm"
               label={saving ? '保存中…' : '保存修改'}
-              disabled={!online || saving || !editTitle.trim()}
+              disabled={!canEdit || saving || !editTitle.trim()}
               onPress={async () => {
                 await onSavePatch({
                   title: editTitle.trim(),
@@ -1025,7 +1028,7 @@ export function TaskAttributeSheet({
                 theme={theme}
                 icon="checkmark-done-outline"
                 label="标记完成"
-                disabled={!online || saving}
+                disabled={!canEdit || saving}
                 onPress={() => {
                   Alert.alert('确认标记完成', '将此任务移入「已完成」列表？', [
                     { text: '取消', style: 'cancel' },
@@ -1044,14 +1047,14 @@ export function TaskAttributeSheet({
               theme={theme}
               icon="create-outline"
               label="编辑标题与描述"
-              disabled={!online}
+              disabled={!canEdit}
               onPress={() => onSwitchMode('edit')}
             />
             <ActionRow
               theme={theme}
               icon={task.pinned ? 'pin' : 'pin-outline'}
               label={task.pinned ? '取消置顶' : '置顶任务'}
-              disabled={!online || saving}
+              disabled={!canEdit || saving}
               onPress={async () => {
                 await onTogglePin();
                 onClose();
@@ -1061,7 +1064,7 @@ export function TaskAttributeSheet({
               theme={theme}
               icon={task.st === 'shelved' ? 'sunny-outline' : 'moon-outline'}
               label={task.st === 'shelved' ? '恢复搁置' : '暂时搁置'}
-              disabled={!online || saving}
+              disabled={!canEdit || saving}
               onPress={async () => {
                 await onToggleShelve();
                 onClose();
@@ -1072,7 +1075,7 @@ export function TaskAttributeSheet({
                 theme={theme}
                 icon="refresh-circle-outline"
                 label="重新打开任务"
-                disabled={!online || saving}
+                disabled={!canEdit || saving}
                 onPress={async () => {
                   await onReopenTask();
                   onClose();
@@ -1105,7 +1108,7 @@ export function TaskAttributeSheet({
               icon="archive-outline"
               label="归档任务"
               danger
-              disabled={!online || saving}
+              disabled={!canEdit || saving}
               onPress={() => {
                 Alert.alert('确认归档', '归档后该任务将从待办列表隐藏，确定继续吗？', [
                   { text: '取消', style: 'cancel' },

@@ -1113,7 +1113,7 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 	if meta.IsSelf && !meta.IsBot && cfg.DingTalkVoiceLearnEnabled {
 		if cleanedText, ok := sources.CleanDingTalkVoiceSampleText(meta.Text); ok {
 			convType := "group"
-			if kind == "direct" || w.lookupCIDType(meta.CID) == "direct" {
+			if kind == "direct" || w.lookupCIDType(meta.CID) == "dm" {
 				convType = "dm"
 			}
 			sentAt := time.Now().UTC()

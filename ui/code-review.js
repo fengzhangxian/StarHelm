@@ -2936,6 +2936,8 @@
     });
 
     document.addEventListener('keydown', e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (window.StarHelmCore?.getTopOpenModal?.()) return;
       if (!isPanelActive()) return;
       const t = e.target;
       if (e.key === 'Enter' && t?.id === 'crTriggerInput') {

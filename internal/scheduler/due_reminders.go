@@ -13,7 +13,7 @@ import (
 )
 
 var (
-	dueTimeOnlyRe = regexp.MustCompile(`(?i)(今天|今日|明天|明日)?\s*(\d{1,2}):(\d{2})`)
+	dueTimeOnlyRe = regexp.MustCompile(`(?i)(今天|今日|明天|明日|后天)?\s*(\d{1,2}):(\d{2})`)
 	dueDateYMDRe  = regexp.MustCompile(`\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?\b`)
 )
 
@@ -184,7 +184,9 @@ func extractHeuristicDue(raw string, ref time.Time) string {
 		mm, _ := strconv.Atoi(m[3])
 		if hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 {
 			base := now
-			if strings.Contains(m[1], "明") || (m[1] == "" && (strings.Contains(s, "明天") || strings.Contains(s, "明日"))) {
+			if strings.Contains(m[1], "后") || (m[1] == "" && strings.Contains(s, "后天")) {
+				base = now.AddDate(0, 0, 2)
+			} else if strings.Contains(m[1], "明") || (m[1] == "" && (strings.Contains(s, "明天") || strings.Contains(s, "明日"))) {
 				base = now.AddDate(0, 0, 1)
 			}
 			return fmt.Sprintf("%s %02d:%02d", base.Format("2006-01-02"), hh, mm)
@@ -221,12 +223,12 @@ func isTaskOverdueAt(t domain.Task, now time.Time) bool {
 
 // tickDueReminders fires native desktop notifications (and an app event for mobile/UI) when a task's due time arrives.
 func (s *Scheduler) tickDueReminders(ctx context.Context, now time.Time) {
+	nowWall := now.Round(0)
 	s.mu.Lock()
-	if !s.lastDueReminderCheck.IsZero() && now.Sub(s.lastDueReminderCheck) < 30*time.Second {
+	if !s.lastDueReminderCheck.IsZero() && nowWall.Sub(s.lastDueReminderCheck.Round(0)) < 30*time.Second {
 		s.mu.Unlock()
 		return
 	}
-	s.lastDueReminderCheck = now
 	s.mu.Unlock()
 
 	s.CheckDueRemindersAt(ctx, now)
@@ -235,6 +237,24 @@ func (s *Scheduler) tickDueReminders(ctx context.Context, now time.Time) {
 // CheckDueRemindersAt checks all active tasks against now and fires deduplicated due reminders.
 // Exported for deterministic unit testing.
 func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int {
+	// Strip monotonic clock reading so OS sleep/hibernate jumps are accurately measured via wall time.
+	nowWall := now.Round(0)
+	s.mu.Lock()
+	prevCheck := s.lastDueReminderCheck
+	s.lastDueReminderCheck = nowWall
+	if s.notifiedDueReminders == nil {
+		s.notifiedDueReminders = map[string]time.Time{}
+	}
+	for k, ts := range s.notifiedDueReminders {
+		if nowWall.Sub(ts.Round(0)) > 48*time.Hour {
+			delete(s.notifiedDueReminders, k)
+		}
+	}
+	startedAt := s.startedAt
+	s.mu.Unlock()
+
+	wakeJump := !prevCheck.IsZero() && nowWall.Sub(prevCheck.Round(0)) > 2*time.Minute
+
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil {
 		return 0
@@ -256,21 +276,8 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		return 0
 	}
 	loc := safeLoc(now.Location())
-	localNow := now.In(loc)
+	localNow := nowWall.In(loc)
 	inDnd := IsInDND(cfg, localNow)
-
-	// Prune old notification keys (>48h) so memory stays bounded.
-	s.mu.Lock()
-	if s.notifiedDueReminders == nil {
-		s.notifiedDueReminders = map[string]time.Time{}
-	}
-	for k, ts := range s.notifiedDueReminders {
-		if now.Sub(ts) > 48*time.Hour {
-			delete(s.notifiedDueReminders, k)
-		}
-	}
-	startedAt := s.startedAt
-	s.mu.Unlock()
 
 	type dueHit struct {
 		task      domain.Task
@@ -298,8 +305,16 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 			continue
 		}
 		delta := localNow.Sub(triggerAt)
-		if delta < -1*time.Minute || delta > 10*time.Minute {
+		if delta < -1*time.Minute {
 			continue
+		}
+		if delta > 10*time.Minute {
+			sameDay := triggerAt.Year() == localNow.Year() &&
+				triggerAt.Month() == localNow.Month() &&
+				triggerAt.Day() == localNow.Day()
+			if !wakeJump || !sameDay || delta > 4*time.Hour {
+				continue
+			}
 		}
 		key := t.ID + "|" + strings.TrimSpace(t.DueAt)
 		s.mu.Lock()
@@ -314,29 +329,29 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		return 0
 	}
 
-	fireHits := hits
-	var recordWritebacks []dueHit
 	coord := s.activeSyncCoord()
 	if coord != nil {
 		// Acquire a window-scoped lease and let it expire naturally (90s TTL) instead of releasing
 		// immediately before CRDT sync propagates writeback keys, preventing multi-PC duplicate reminders.
-		leaseName := fmt.Sprintf("worker:reminders:%d", now.Unix()/60)
+		leaseName := fmt.Sprintf("worker:reminders:%d", nowWall.Unix()/60)
 		_, won, lErr := coord.AcquireLease(ctx, leaseName, "due_reminders", 90*time.Second)
 		if !won || lErr != nil {
 			return 0
 		}
-		fireHits = make([]dueHit, 0, len(hits))
-		for _, h := range hits {
-			dueWindow := h.triggerAt.UTC().Format("200601021504")
-			wbKey := fmt.Sprintf("due_remind:%s:%s", store.ComputeTaskSyncKey(h.task), dueWindow)
-			if has, _ := s.store.HasWritebackKey(ctx, wbKey); has {
-				continue
-			}
-			fireHits = append(fireHits, h)
+	}
+	// Always deduplicate against persistent writeback_ledger regardless of sync coordinator
+	// so single-PC restarts never re-fire the same due reminder.
+	fireHits := make([]dueHit, 0, len(hits))
+	for _, h := range hits {
+		dueWindow := h.triggerAt.UTC().Format("200601021504")
+		wbKey := fmt.Sprintf("due_remind:%s:%s", store.ComputeTaskSyncKey(h.task), dueWindow)
+		if has, _ := s.store.HasWritebackKey(ctx, wbKey); has {
+			continue
 		}
-		if len(fireHits) == 0 {
-			return 0
-		}
+		fireHits = append(fireHits, h)
+	}
+	if len(fireHits) == 0 {
+		return 0
 	}
 
 	// Mark notified keys only after lease acquisition and writeback deduplication succeed
@@ -350,7 +365,7 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		if _, already := s.notifiedDueReminders[h.key]; already {
 			continue
 		}
-		s.notifiedDueReminders[h.key] = now
+		s.notifiedDueReminders[h.key] = nowWall
 		committedHits = append(committedHits, h)
 	}
 	s.mu.Unlock()
@@ -358,9 +373,7 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 	if len(fireHits) == 0 {
 		return 0
 	}
-	if coord != nil {
-		recordWritebacks = fireHits
-	}
+	recordWritebacks := fireHits
 
 	// Aggregate simultaneous due reminders into one clean desktop toast + single sound (zero DND violation, zero double-beep).
 	if s.notifier != nil && !inDnd {

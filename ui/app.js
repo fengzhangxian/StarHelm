@@ -2876,8 +2876,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ? (isRemoteUnreachable
               ? (remoteState.online ? `○ 同步快照 (${remoteState.hostName})` : `○ 离线快照 (${remoteState.hostName})`)
               : (isTerminalSt
-                  ? `远程快照 (${remoteState.hostName})`
-                  : (isRun ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `远程快照 (${remoteState.hostName})`))))
+                  ? `🖥 远程快照 (${remoteState.hostName})`
+                  : (isRun ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `🖥 远程快照 (${remoteState.hostName})`))))
           : (isRun ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格'));
       }
       const kbdTxt = termShell.querySelector('.term-kbd-badge span');
@@ -2949,7 +2949,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function setTaskAt(idx, next) {
     if (!ui.snap?.tasks || idx < 0 || idx >= ui.snap.tasks.length || !next) return;
+    stampTaskSortTimes(next);
     ui.snap.tasks[idx] = next;
+    ui.snapSeq++;
     if (ui.taskByIdMap instanceof Map && next.id) ui.taskByIdMap.set(next.id, next);
   }
 
@@ -4723,6 +4725,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const updMs = rawUpd ? Date.parse(rawUpd) : NaN;
     t._updMs = Number.isFinite(updMs) ? updMs : t._crtMs;
     t._dueMs = parseTaskTimeMs(t.due, '', true);
+    t._dueMsKey = t.due || '';
     const rawFin = t.endedAt || t.completedAt || t.updatedAt || t.createdAt || '';
     const finMs = rawFin ? Date.parse(rawFin) : NaN;
     t._finMs = Number.isFinite(finMs) ? finMs : 0;
@@ -4752,8 +4755,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return Number.isFinite(ms) ? ms : taskCreatedMs(t);
   }
   function taskDueMs(t) {
-    if (t && t._dueMs !== undefined) return t._dueMs;
-    return parseTaskTimeMs(t.due, '', true);
+    if (!t) return 0;
+    const dueStr = t.due || '';
+    if (t._dueMs !== undefined && t._dueMsKey === dueStr) return t._dueMs;
+    const ms = parseTaskTimeMs(dueStr, '', true);
+    t._dueMs = ms;
+    t._dueMsKey = dueStr;
+    return ms;
   }
   function taskCategoryText(t) {
     return String(t.dingTalkCat || t.sourceCategory || t.sourceProject || '').trim();
@@ -11269,8 +11277,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? (isRemoteUnreachable
           ? (remoteState.online ? `○ 同步快照 (${remoteState.hostName})` : `○ 离线快照 (${remoteState.hostName})`)
           : (isTerminalSt
-              ? `远程快照 (${remoteState.hostName})`
-              : (isRunning ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `远程快照 (${remoteState.hostName})`))))
+              ? `🖥 远程快照 (${remoteState.hostName})`
+              : (isRunning ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `🖥 远程快照 (${remoteState.hostName})`))))
       : (isRunning ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格'));
     const termPlaceholder = remoteState
       ? (isRemoteUnreachable
@@ -17237,7 +17245,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const descMd = firstTask?.description || (firstTask?.fields?.map(f => `**${f.k}**：${f.v}`).join('\n') || '');
       $('#pfSingleHost').innerHTML = firstTask
         ? `<div class="pf-brief">
-             <div class="pf-brief-top"><span>${esc(firstTask.srcLbl)}${metaParts.length ? ' · ' + esc(metaParts.join(' · ')) : ''}</span><span>${esc(firstTask.due || '')}</span></div>
+             <div class="pf-brief-top"><span>${esc(firstTask.srcLbl)}${metaParts.length ? ' · ' + esc(metaParts.join(' · ')) : ''}</span>${firstTask.due ? `<span class="pf-brief-due">截止 ${esc(firstTask.due)}</span>` : ''}</div>
              <div class="pf-brief-t">${esc(firstTask.title)}</div>
              ${descMd ? `<div class="pf-brief-c">${renderMarkdown(descMd, firstTask.id)}</div>` : ''}
            </div>`
@@ -28710,7 +28718,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (topModal) return;
-    if (ui.activePanel === 'split' || ui.activePanel === 'codereview' || ui.activePanel === 'dashboard') return;
+    if (document.getElementById('chatDrawerLayer')?.classList.contains('open') || e.target?.closest?.('#chatStudio, #chatDrawerLayer')) return;
+    if (ui.activePanel !== 'tasks' && ui.activePanel !== 'matrix') return;
     const activeEl = document.activeElement;
     const termShellEl = e.target?.closest?.('#termShell') || activeEl?.closest?.('#termShell');
     const focusTermInp = $('#termCmdInput');
@@ -29908,7 +29917,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     if (topModal?.id === 'imageLightboxModal') {
-      if (e.key === 'Escape') { closeModalLayer($('#imageLightboxModal')); return; }
+      if (e.key === 'Escape') {
+        if (e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeModalLayer($('#imageLightboxModal'));
+        return;
+      }
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === '+' || e.key === '=') { e.preventDefault(); lbZoomBy(1.2); return; }
         if (e.key === '-' || e.key === '_') { e.preventDefault(); lbZoomBy(0.83); return; }
@@ -30318,8 +30333,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       // settingsModal checks for unsaved changes before closing!
       const topModal = getTopOpenModal();
       if (topModal) {
+        e.stopImmediatePropagation();
         closeTermSlashMenu();
         if (topModal.id === 'settingsModal') {
+          e.preventDefault();
           if (ui.settingsTab === 'templates' && (ui.tplAdding || ui.editingTplIdx >= 0)) {
             ui.tplAdding = false;
             ui.editingTplIdx = -1;
@@ -30346,6 +30363,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           topModal.id === 'smRelMarkModal' || topModal.id === 'smRelBatchVerModal' || topModal.id === 'smRelArchiveModal' ||
           topModal.id === 'smRelPromoteModal' || topModal.id === 'smRelRollbackModal'
         ) {
+          e.preventDefault();
           if (topModal.id === 'deleteTaskModal') ui.deleteTaskIds = [];
           if (topModal.id === 'checkpointModal') ui.cpModalTaskId = '';
           if (topModal.id === 'dispatchModal') closeTermSlashMenu();
@@ -30830,6 +30848,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             statusName: '',
             progress: t.progress || 0,
             hasProgress: false,
+            preserveOmittedBody: true,
             lean: true,
             asyncSync: true,
           },
@@ -30844,6 +30863,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
       let ok = 0;
       const syncErrs = [];
+      const failedIds = new Set();
+      const failErrs = [];
       let maxSV = 0;
       const CONC = 4;
       let cursor = 0;
@@ -30859,13 +30880,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             }
             if (res?.syncError) syncErrs.push(`${job.t.title || job.t.id}：${res.syncError}`);
             ok++;
-          } catch {}
+          } catch (err) {
+            failedIds.add(job.t.id);
+            failErrs.push(`${job.t.title || job.t.id}：${err?.message || err}`);
+          }
         }
       };
       await Promise.all(Array.from({ length: Math.min(CONC, jobs.length) }, worker));
+      if (failedIds.size > 0) {
+        prevItems.forEach(it => {
+          if (!failedIds.has(it.id)) return;
+          const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
+          if (i !== -1) setTaskAt(i, it.snap);
+        });
+      }
       if (maxSV > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = maxSV;
       invalidateSplitOriginCache();
       renderSidebar();
+      if (ui.canvasMode === 'focus' && (failedIds.has(ui.selectedId) || ids.includes(ui.selectedId))) {
+        const curSel = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+        if (curSel) patchInspectorMetaInPlace(curSel);
+      }
       if (!ok) {
         prevItems.forEach(it => {
           const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
@@ -30873,16 +30908,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         });
         invalidateSplitOriginCache();
         renderSidebar();
-        toast('批量修改失败', 'warn');
+        if (ui.canvasMode === 'focus' && ids.includes(ui.selectedId)) {
+          const curSel = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+          if (curSel) patchInspectorMetaInPlace(curSel);
+        }
+        toast(failErrs.length ? `批量修改失败：${failErrs[0]}` : '批量修改失败', 'warn');
+        return;
+      }
+      if (failedIds.size > 0) {
+        const syncSuffix = syncErrs.length ? `，另 ${syncErrs.length} 项远端同步失败` : '';
+        toast(`已更新 ${ok} 项，${failedIds.size} 项修改失败已回滚${syncSuffix}：${failErrs[0]}`, 'warn');
         return;
       }
       if (syncErrs.length) {
         toast(`已本地更新 ${ok} 项，但 ${syncErrs.length} 项远端同步失败：${syncErrs[0]}`, 'warn');
         return;
       }
+      const undoItems = prevItems.filter(it => !failedIds.has(it.id));
       toast(`已批量更新 ${ok} 项任务（${label}）`, {
         onUndo: async () => {
-          for (const it of prevItems) {
+          for (const it of undoItems) {
             const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
             if (i !== -1) {
               setTaskAt(i, {
@@ -30892,8 +30937,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               });
             }
           }
+          invalidateSplitOriginCache();
           renderSidebar();
-          await Promise.all(prevItems.map(async it => {
+          if (ui.canvasMode === 'focus' && undoItems.some(it => it.id === ui.selectedId)) {
+            const curSel = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+            if (curSel) patchInspectorMetaInPlace(curSel);
+          }
+          await Promise.all(undoItems.map(async it => {
             const cur = (ui.snap?.tasks || []).find(x => x.id === it.id);
             if (!cur) return;
             try {
@@ -30912,6 +30962,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 statusName: '',
                 progress: cur.progress || 0,
                 hasProgress: false,
+                preserveOmittedBody: true,
                 lean: true,
                 asyncSync: true,
               });
@@ -30920,7 +30971,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               }
             } catch {}
           }));
-          toast(`已撤销 ${prevItems.length} 项任务的批量修改`);
+          toast(`已撤销 ${undoItems.length} 项任务的批量修改`);
         }
       });
     });

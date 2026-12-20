@@ -4801,27 +4801,14 @@ func humanizeYunxiaoErr(err error) string {
 	return truncate(s, 120)
 }
 
-// CloseRemoteTask posts an optional comment and transitions a Yunxiao work item to the chosen workflow status
-// (defaulting to 已修复 for defects or 已完成/开发完成 for tasks/reqs instead of blindly forcing 已关闭).
+// CloseRemoteTask transitions a Yunxiao work item to the chosen workflow status BEFORE posting an optional
+// closing comment so a rejected workflow jump or validation error never spams duplicate comments on retry.
 func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
 	if task.SourceOrgID == "" || task.ExternalID == "" {
 		return "", "", errors.New("缺少云效组织或工作项信息，请重新同步任务后再试")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
 	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 18*time.Second)
-	if cleanNote := StripInternalStationTag(note); cleanNote != "" {
-		if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
-			"organizationId": task.SourceOrgID,
-			"workItemId":     task.ExternalID,
-			"formatType":     "MARKDOWN",
-			"content":        cleanNote,
-		}); err != nil {
-			if isYunxiaoRecycledOrDeletedErr(err) {
-				return "recycled", "原平台已进回收站", nil
-			}
-			return "", "", fmt.Errorf("发表云效评论失败（%s）", humanizeYunxiaoErr(err))
-		}
-	}
 	closeStatusID, closeStatusName, alreadyAtTarget := y.resolveTargetStatus(ctx, cfg, task, targetStatusID, targetStatusName)
 	if !alreadyAtTarget {
 		if _, err := client.CallTool(ctx, "yunxiao__update_work_item", map[string]any{
@@ -4835,6 +4822,19 @@ func (y *YunxiaoAdapter) CloseRemoteTask(ctx context.Context, cfg domain.AppSett
 				return "recycled", "原平台已进回收站", nil
 			}
 			return "", "", fmt.Errorf("流转「%s」失败（%s）", closeStatusName, humanizeYunxiaoErr(err))
+		}
+	}
+	if cleanNote := StripInternalStationTag(note); cleanNote != "" {
+		if _, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+			"formatType":     "MARKDOWN",
+			"content":        cleanNote,
+		}); err != nil {
+			if isYunxiaoRecycledOrDeletedErr(err) {
+				return "recycled", "原平台已进回收站", nil
+			}
+			return "", "", fmt.Errorf("发表云效评论失败（%s）", humanizeYunxiaoErr(err))
 		}
 	}
 	return closeStatusID, closeStatusName, nil

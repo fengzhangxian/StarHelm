@@ -2605,6 +2605,38 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if len(updated) > 0 && s.currentConnectManager() != nil {
+			selfHostID := strings.TrimSpace(s.currentSelfHostID(ctx))
+			seen := make(map[string]struct{}, 4)
+			var targets []string
+			addPeer := func(rawID string) {
+				hid := strings.TrimSpace(rawID)
+				if hid == "" || (selfHostID != "" && strings.EqualFold(hid, selfHostID)) {
+					return
+				}
+				key := strings.ToLower(hid)
+				if _, exists := seen[key]; exists {
+					return
+				}
+				seen[key] = struct{}{}
+				targets = append(targets, hid)
+			}
+			for _, tk := range updated {
+				addPeer(tk.OwnerHostID)
+				addPeer(tk.TargetHostID)
+			}
+			if st := s.currentSyncStatus(ctx); st != nil {
+				for _, peer := range st.Peers {
+					if peer.Online && (peer.ConnectEnabled == nil || *peer.ConnectEnabled) {
+						addPeer(peer.HostID)
+					}
+				}
+			}
+			for _, hid := range targets {
+				targetHostID := hid
+				go s.pushHotOpsToPeer(context.Background(), targetHostID)
+			}
+		}
 		return map[string]any{
 			"tasks":        updated,
 			"prevDue":      prevDue,
@@ -6490,6 +6522,21 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if count > 0 && s.currentConnectManager() != nil {
+			selfHostID := strings.TrimSpace(s.currentSelfHostID(ctx))
+			if st := s.currentSyncStatus(ctx); st != nil {
+				for _, peer := range st.Peers {
+					hid := strings.TrimSpace(peer.HostID)
+					if hid == "" || (selfHostID != "" && strings.EqualFold(hid, selfHostID)) {
+						continue
+					}
+					if peer.Online && (peer.ConnectEnabled == nil || *peer.ConnectEnabled) {
+						targetHostID := hid
+						go s.pushHotOpsToPeer(context.Background(), targetHostID)
+					}
+				}
+			}
+		}
 		return map[string]any{"count": count, "ok": true}, nil
 
 	case "previewAgentRollback":
@@ -8148,12 +8195,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "handoffTaskToLocal":
 		var p struct {
-			TaskID string `json:"taskId"`
+			TaskID            string `json:"taskId"`
+			ForceWithoutDelta bool   `json:"forceWithoutDelta,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		s.bestEffortPeerHandoffPrepare(ctx, p.TaskID)
+		if _, ownerOnline, prepErr := s.bestEffortPeerHandoffPrepare(ctx, p.TaskID); ownerOnline && prepErr != nil && !p.ForceWithoutDelta {
+			return nil, fmt.Errorf("无法从原执行主机获取最新工作区改动（%v），为防丢失未提交代码已中止接管；请待网络恢复后重试或选择强制接管", prepErr)
+		}
 		eng := s.ensureSyncEngine()
 		wtPath, hCtx, err := eng.HandoffTaskToLocal(ctx, p.TaskID)
 		if err != nil {

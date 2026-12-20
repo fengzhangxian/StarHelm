@@ -48,10 +48,14 @@ export function clampImagePan(
   stageW: number,
   stageH: number,
   overscroll = 48,
+  rotationDeg = 0,
 ): { tx: number; ty: number } {
   const effectiveScale = Math.max(1, scale);
-  const maxX = (stageW * (effectiveScale - 1)) / 2 + (effectiveScale > 1.01 ? overscroll : 0);
-  const maxY = (stageH * (effectiveScale - 1)) / 2 + (effectiveScale > 1.01 ? overscroll : 0);
+  const swapped = Math.abs(Math.round(rotationDeg)) % 180 === 90;
+  const effW = swapped ? stageH : stageW;
+  const effH = swapped ? stageW : stageH;
+  const maxX = (effW * (effectiveScale - 1)) / 2 + (effectiveScale > 1.01 ? overscroll : 0);
+  const maxY = (effH * (effectiveScale - 1)) / 2 + (effectiveScale > 1.01 ? overscroll : 0);
   return {
     tx: Math.max(-maxX, Math.min(maxX, tx)),
     ty: Math.max(-maxY, Math.min(maxY, ty)),
@@ -69,6 +73,7 @@ export function computePinchTransform(
   currentMidY: number,
   stageW: number,
   stageH: number,
+  rotationDeg = 0,
 ): TransformState {
   if (anchor.startDist <= 1 || currentDist <= 0) {
     return { scale: anchor.startScale, tx: anchor.startTx, ty: anchor.startTy };
@@ -78,7 +83,7 @@ export function computePinchTransform(
   const ratio = nextScale / anchor.startScale;
   const rawTx = currentMidX - (anchor.startMidX - anchor.startTx) * ratio;
   const rawTy = currentMidY - (anchor.startMidY - anchor.startTy) * ratio;
-  const clamped = clampImagePan(rawTx, rawTy, nextScale, stageW, stageH, 80);
+  const clamped = clampImagePan(rawTx, rawTy, nextScale, stageW, stageH, 80, rotationDeg);
   return { scale: nextScale, tx: clamped.tx, ty: clamped.ty };
 }
 
@@ -92,12 +97,13 @@ export function computeDoubleTapTransform(
   stageW: number,
   stageH: number,
   zoomScale = DOUBLE_TAP_SCALE,
+  rotationDeg = 0,
 ): TransformState {
   if (currentScale > 1.3) {
     return { scale: 1, tx: 0, ty: 0 };
   }
   const rawTx = -tapOffsetX * (zoomScale - 1);
   const rawTy = -tapOffsetY * (zoomScale - 1);
-  const clamped = clampImagePan(rawTx, rawTy, zoomScale, stageW, stageH, 0);
+  const clamped = clampImagePan(rawTx, rawTy, zoomScale, stageW, stageH, 0, rotationDeg);
   return { scale: zoomScale, tx: clamped.tx, ty: clamped.ty };
 }

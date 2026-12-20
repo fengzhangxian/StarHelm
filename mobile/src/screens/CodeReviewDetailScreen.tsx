@@ -860,7 +860,7 @@ export function CodeReviewDetailScreen({
       {/* Floating Liquid Glass Nav */}
       <View style={styles.nav}>
         <Pressable onPress={onBack} hitSlop={10}>
-          <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+          <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
             <View style={styles.navPill}>
               <Ionicons name="chevron-back" size={16} color={theme.text1} />
               <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '600' }}>返回</Text>
@@ -875,7 +875,7 @@ export function CodeReviewDetailScreen({
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           {isWorking ? (
             <Pressable disabled={!online || submitting} onPress={() => void onStop()} hitSlop={8}>
-              <GlassSurface theme={theme} radius={RADIUS.pill}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.pill}>
                 <View style={styles.navPill}>
                   <Ionicons name="stop-circle-outline" size={14} color={theme.err} />
                   <Text style={{ color: theme.err, fontSize: 13, fontWeight: '600' }}>停止</Text>
@@ -891,7 +891,7 @@ export function CodeReviewDetailScreen({
               }}
               hitSlop={8}
             >
-              <GlassSurface theme={theme} radius={RADIUS.pill}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.pill}>
                 <View style={styles.navPill}>
                   <Ionicons name="refresh-outline" size={14} color={online ? theme.accent : theme.text3} />
                   <Text style={{ color: online ? theme.accent : theme.text3, fontSize: 13, fontWeight: '600' }}>重评</Text>
@@ -900,7 +900,7 @@ export function CodeReviewDetailScreen({
             </Pressable>
           )}
           <Pressable disabled={!online} onPress={() => setMoreSheetOpen(true)} hitSlop={8}>
-            <GlassSurface theme={theme} radius={RADIUS.pill}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.pill}>
               <View style={[styles.navPill, { paddingHorizontal: 9 }]}>
                 <Ionicons name="ellipsis-horizontal" size={15} color={theme.text2} />
               </View>
@@ -911,7 +911,7 @@ export function CodeReviewDetailScreen({
 
       {/* Glass Segmented Switcher */}
       <View style={styles.segWrap}>
-        <GlassSurface theme={theme} radius={RADIUS.pill}>
+        <GlassSurface theme={theme} blur={false} radius={RADIUS.pill}>
           <View style={styles.segRow}>
             <Pressable
               style={[
@@ -968,7 +968,7 @@ export function CodeReviewDetailScreen({
         showsVerticalScrollIndicator={false}
       >
         {/* Clean Unified MR Overview Card */}
-        <GlassSurface theme={theme} radius={RADIUS.lg}>
+        <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
           <View style={styles.overviewInner}>
             {/* Row 1: Status badges + compact Yunxiao link */}
             <View style={styles.overviewTopRow}>
@@ -1176,7 +1176,7 @@ export function CodeReviewDetailScreen({
 
         {/* Live Reviewing Progress Banner */}
         {isWorking && (
-          <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: theme.accentBorder }}>
+          <GlassSurface theme={theme} blur={false} radius={RADIUS.md} style={{ borderColor: theme.accentBorder }}>
             <View style={styles.liveRow}>
               <ActivityIndicator size="small" color={theme.accent} />
               <View style={{ flex: 1, gap: 2 }}>
@@ -1203,7 +1203,7 @@ export function CodeReviewDetailScreen({
 
         {/* Failed Banner */}
         {item.status === 'failed' && item.errorMsg ? (
-          <GlassSurface theme={theme} radius={RADIUS.md} style={{ borderColor: theme.errBorder }}>
+          <GlassSurface theme={theme} blur={false} radius={RADIUS.md} style={{ borderColor: theme.errBorder }}>
             <View style={styles.liveRow}>
               <Ionicons name="alert-circle" size={18} color={theme.err} />
               <Text style={{ color: theme.err, fontSize: 12.5, flex: 1, lineHeight: 18 }}>
@@ -1309,14 +1309,14 @@ export function CodeReviewDetailScreen({
               ) : null}
 
               {fileDiffLoading ? (
-                <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                   <View style={styles.stateCard}>
                     <ActivityIndicator size="small" color={theme.accent} />
                     <Text style={{ color: theme.text3, fontSize: 13 }}>正在加载该文件 Diff…</Text>
                   </View>
                 </GlassSurface>
               ) : fileDiffErr ? (
-                <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                   <View style={styles.stateCard}>
                     <Ionicons name="alert-circle-outline" size={20} color={theme.err} />
                     <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }}>
@@ -1342,7 +1342,7 @@ export function CodeReviewDetailScreen({
               ) : fileDiffCache[activeDiffFile] ? (
                 <DiffCodeView theme={theme} diff={fileDiffCache[activeDiffFile]} maxLines={320} />
               ) : (
-                <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                   <View style={styles.stateCard}>
                     <Ionicons name="code-slash-outline" size={20} color={theme.text3} />
                     <Text style={{ color: theme.text3, fontSize: 13 }}>该文件无文本 Diff 内容</Text>
@@ -1351,14 +1351,14 @@ export function CodeReviewDetailScreen({
               )}
             </View>
           ) : loadingDiff ? (
-            <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+            <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
               <View style={styles.stateCard}>
                 <ActivityIndicator size="small" color={theme.accent} />
                 <Text style={{ color: theme.text3, fontSize: 13 }}>正在按需加载 Diff…</Text>
               </View>
             </GlassSurface>
           ) : diffError ? (
-            <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+            <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
               <View style={styles.stateCard}>
                 <Ionicons name="alert-circle-outline" size={20} color={theme.err} />
                 <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }}>
@@ -1370,7 +1370,7 @@ export function CodeReviewDetailScreen({
           ) : diffText ? (
             <DiffCodeView theme={theme} diff={diffText} maxLines={260} />
           ) : (
-            <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+            <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
               <View style={styles.stateCard}>
                 <Ionicons name="code-slash-outline" size={20} color={theme.text3} />
                 <Text style={{ color: theme.text3, fontSize: 13 }}>暂无 Diff 内容</Text>
@@ -1379,7 +1379,7 @@ export function CodeReviewDetailScreen({
           )
         ) : tab === 'history' ? (
           historyList.length === 0 ? (
-            <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
               <View style={styles.stateCard}>
                 <View style={[styles.emptyCircle, { backgroundColor: theme.sub }]}>
                   <Ionicons name="time-outline" size={22} color={theme.text3} />
@@ -1399,7 +1399,7 @@ export function CodeReviewDetailScreen({
                 const subIsErr = subKey === 'NOT_PASS';
                 const hTime = formatClockTime(h.reviewedAt);
                 return (
-                  <GlassSurface key={`${h.round}_${h.commitSha || ''}`} theme={theme} radius={RADIUS.lg}>
+                  <GlassSurface key={`${h.round}_${h.commitSha || ''}`} theme={theme} blur={false} radius={RADIUS.lg}>
                     <View style={styles.cardInner}>
                       <View style={styles.historyTopRow}>
                         <View style={[styles.miniBadge, { backgroundColor: theme.sub, borderColor: theme.border }]}>
@@ -1472,7 +1472,7 @@ export function CodeReviewDetailScreen({
           <>
             {/* Collapsible Compact MR Description Accordion (Collapsed by default to save above-the-fold space) */}
             {item.description && item.description.trim() ? (
-              <GlassSurface theme={theme} radius={RADIUS.md}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.md}>
                 <Pressable
                   onPress={() => {
                     Haptics.selectionAsync().catch(() => {});
@@ -1514,7 +1514,7 @@ export function CodeReviewDetailScreen({
             ) : null}
 
             {/* Streamlined Overall Review Summary Card */}
-            <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
               <View style={styles.cardInner}>
                 {/* Clean 2-side card header */}
                 <View style={styles.summaryHeader}>
@@ -1688,7 +1688,7 @@ export function CodeReviewDetailScreen({
 
               {findings.length === 0 ? (
                 !isWorking && item.status !== 'failed' && item.verdict === 'pass' ? (
-                  <GlassSurface theme={theme} radius={RADIUS.lg} style={{ borderColor: theme.okBorder }}>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={{ borderColor: theme.okBorder }}>
                     <View style={[styles.cardInner, { flexDirection: 'row', alignItems: 'center', gap: 8 }]}>
                       <Ionicons name="checkmark-circle" size={18} color={theme.ok} />
                       <Text style={{ color: theme.ok, fontSize: 14, fontWeight: '600' }}>
@@ -1697,7 +1697,7 @@ export function CodeReviewDetailScreen({
                     </View>
                   </GlassSurface>
                 ) : !isWorking ? (
-                  <GlassSurface theme={theme} radius={RADIUS.lg}>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                     <View style={styles.cardInner}>
                       <Text style={{ color: theme.text3, fontSize: 13 }}>暂无具体问题条目</Text>
                     </View>
@@ -1723,6 +1723,7 @@ export function CodeReviewDetailScreen({
                     <Pressable key={fKey} onPress={() => canEditOpinion && toggleFinding(idx)}>
                       <GlassSurface
                         theme={theme}
+                        blur={false}
                         radius={RADIUS.lg}
                         style={[
                           cardBorderColor ? { borderColor: cardBorderColor } : null,

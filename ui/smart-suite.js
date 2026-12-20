@@ -398,6 +398,7 @@
       paused: '已暂停',
       review: '待验收',
       done: '已闭环',
+      shelved: '已搁置',
       failed: '执行失败',
       cancelled: '已取消',
       archived: '已归档',
@@ -483,8 +484,14 @@
 
   function hasRemoteCloseSupport(t) {
     if (!t) return false;
-    return t.source === 'yunxiao'
-      || (isDidaPluginEnabled() && (t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId))));
+    if (t.source === 'yunxiao'
+      || (isDidaPluginEnabled() && (t.source === 'dida365' || (t.source === 'dingtalk_dida' && Boolean(t.sourceProjectId))))) {
+      return true;
+    }
+    return Array.isArray(t.subtasks) && t.subtasks.some(sub =>
+      sub?.source === 'yunxiao'
+      || (isDidaPluginEnabled() && (sub?.source === 'dida365' || sub?.source === 'dingtalk_dida'))
+    );
   }
 
   // Styles live in ui/smart-suite.css (single source of truth for Dark & Light modes).
@@ -761,16 +768,27 @@
         const hay = `${t.title || ''} ${t.sourceProject || ''} ${t.srcLbl || ''} ${t.externalId || ''} ${t.ownerHostName || ''} ${resolvedOwnerHost} ${remoteHost} ${(t.tags || []).join(' ')}`.toLowerCase();
         return hay.includes(ql);
       }).slice(0, S.cmdTab === 'task' ? 40 : 12);
-      tasks.forEach(t => items.push({
-        type: 'task',
-        _tid: t.id,
-        badge: statusLabel(t.st),
-        badgeCls: t.st === 'needs_me' ? 'warn' : (t.st === 'done' ? 'ok' : ''),
-        remoteBadgeHtml: window.StarHelmSync?.renderRemoteHostBadge?.(t, snap, { compact: true }) || '',
-        titleHtml: highlightEsc(t.title, q),
-        snippetHtml: esc([t.srcLbl, t.sourceProject, t.externalId].filter(Boolean).join(' · ')),
-        run: () => jumpToTask(t.id),
-      }));
+      tasks.forEach(t => {
+        const srcLbl = String(t.srcLbl || '').trim();
+        const srcProj = String(t.sourceProject || '').trim();
+        const extId = String(t.externalId || '').trim();
+        const subParts = [];
+        if (srcLbl) subParts.push(srcLbl);
+        if (srcProj && !srcLbl.includes(srcProj)) subParts.push(srcProj);
+        if (extId && !/^dingtalk:|^[a-f0-9]{20,}$/i.test(extId) && !subParts.some(p => p.includes(extId))) {
+          subParts.push(extId);
+        }
+        items.push({
+          type: 'task',
+          _tid: t.id,
+          badge: statusLabel(t.st),
+          badgeCls: t.st === 'needs_me' ? 'warn' : (t.st === 'done' ? 'ok' : (t.st === 'shelved' ? 'shelved' : '')),
+          remoteBadgeHtml: window.StarHelmSync?.renderRemoteHostBadge?.(t, snap, { compact: true }) || '',
+          titleHtml: highlightEsc(t.title, q),
+          snippetHtml: esc(subParts.join(' · ')),
+          run: () => jumpToTask(t.id),
+        });
+      });
     }
 
     if ((S.cmdTab === 'all' || S.cmdTab === 'fulltext') && q.length >= 1) {
@@ -874,6 +892,8 @@
       box.insertBefore(bar, listEl);
     }
 
+    clearTimeout(S.cmdTimer);
+    S.cmdSeq++;
     S.cmdTab = 'all';
     S.cmdQuery = '';
     S.cmdHits = [];
@@ -6763,6 +6783,7 @@
           <div style="border:1px solid var(--line-hi);border-radius:7px;background:var(--surf-input);padding:7px 10px">
             <textarea class="native-ta" rows="4" style="display:block;width:100%;height:76px;min-height:76px;padding:0;border:none;border-radius:0;background:transparent;box-shadow:none;font-size:12px;line-height:19px;box-sizing:border-box;resize:vertical" data-sm-bc-note="${esc(id)}" placeholder="输入完结备注或点击「AI 生成评论」…">${esc(r.note || '')}</textarea>
           </div>
+          ${r.error ? `<div class="sm-bc-row-err" style="font-size:11.5px;color:var(--danger);line-height:1.45;padding:4px 8px;border-radius:6px;background:rgba(var(--danger-rgb,255,156,165),0.10);border:1px solid rgba(var(--danger-rgb,255,156,165),0.28)">完结失败：${esc(r.error)}</div>` : ''}
         </div>`;
     }).join('') : `<div class="sm-empty">当前没有处于「待验收」状态的任务。</div>`;
 
@@ -9455,9 +9476,9 @@
       await runGuarded('sm:batchClose', bcSubmitBtn, async () => {
         try {
           const res = await callBackend('batchCloseTasks', { items });
-          closeModal($('#batchCloseModal'));
           const ok = Number(res?.result?.succeeded || 0);
           const fail = Number(res?.result?.failed || 0);
+          const results = Array.isArray(res?.result?.results) ? res.result.results : [];
           if (res?.snapshot) {
             const doneIds = items.map(x => x.taskId).filter(id => res.snapshot.tasks?.some(t => t.id === id && (t.st === 'done' || t.st === 'archived')));
             if (ok > 0 && doneIds.length > 0 && typeof core.handleTasksCompleted === 'function') {
@@ -9466,7 +9487,36 @@
               core.setSnapshot(res.snapshot);
             }
           }
-          toast(fail ? `批量完结完成：成功 ${ok} 项，失败 ${fail} 项` : `已成功批量完结 ${ok} 项任务`, fail ? 'warn' : undefined);
+          if (fail > 0) {
+            const failedMap = new Map();
+            for (const r of results) {
+              if (r && !r.ok && r.taskId) failedMap.set(r.taskId, String(r.error || '完结失败'));
+            }
+            const failedIds = failedMap.size
+              ? items.map(x => x.taskId).filter(id => failedMap.has(id))
+              : items.map(x => x.taskId).filter(id => {
+                  const t = getTaskById(id);
+                  return t && t.st !== 'done' && t.st !== 'archived';
+                });
+            S.batchCloseOrder = failedIds;
+            const nextRows = Object.create(null);
+            for (const id of failedIds) {
+              const prev = S.batchCloseRows[id] || { checked: true, note: '', syncRemote: hasRemoteCloseSupport(getTaskById(id)), loadingAi: false };
+              nextRows[id] = {
+                ...prev,
+                checked: true,
+                error: failedMap.get(id) || '完结失败，请检查后重试',
+              };
+            }
+            S.batchCloseRows = nextRows;
+            renderBatchCloseModal();
+            const firstReason = failedIds.length ? (failedMap.get(failedIds[0]) || '') : '';
+            const reasonText = firstReason ? `：${firstReason}` : '';
+            toast(ok > 0 ? `成功 ${ok} 项，失败 ${fail} 项（已保留失败项可重试）${reasonText}` : `批量完结失败 ${fail} 项${reasonText}`, 'warn');
+            return;
+          }
+          closeModal($('#batchCloseModal'));
+          toast(`已成功批量完结 ${ok} 项任务`);
         } catch (err) { toast('批量完结失败：' + errMsg(err), 'warn'); }
       }, '完结中…');
       return;
@@ -10529,8 +10579,9 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         const item = S.cmdItems[S.cmdActiveIdx];
+        if (!item) return;
         closeModal(cmdModal);
-        if (item?.run) item.run();
+        item.run?.();
         return;
       }
       if (e.key === 'Tab') {
@@ -11676,7 +11727,7 @@
         ? `该仓库位于远端主机「${remoteHostLbl}」，本机未映射目录（非代码漂移）`
         : '该仓库位于其他主机，本机未映射目录（非代码漂移）';
       const driftTag = isRemoteUnmapped
-        ? `<span class="sm-muted" style="font-size:10.5px;padding:0 4px;border-radius:4px;border:1px solid var(--line);background:var(--surf-sub)" title="${esc(remoteUnmappedTip)}">远端未映射</span>`
+        ? `<span class="sm-rel-inline-remote" title="${esc(remoteUnmappedTip)}">远端未映射</span>`
         : (r.driftWarning ? `<span class="sm-rel-inline-warn" title="${esc(r.driftWarning)}">漂移</span>` : '');
       const mrLabel = r.mrId ? `MR #${r.mrId}` : 'MR';
       const mrLink = safeHttpUrl(r.mrUrl) ? `<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(r.mrUrl)}">${esc(mrLabel)} ↗</a>` : '';

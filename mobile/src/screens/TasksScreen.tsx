@@ -848,7 +848,8 @@ export const TasksScreen = React.memo(function TasksScreen({
       : !online && offlineMailboxMode
         ? theme.accent
         : theme.text3;
-  const canQuickCreate = online || offlineMailboxMode || Boolean(host);
+  const canMutate = online || Boolean(offlineMailboxMode) || Boolean(host);
+  const canQuickCreate = canMutate;
 
   const badgeColors = (tone: 'ok' | 'warn' | 'err' | 'accent' | 'muted') => {
     switch (tone) {
@@ -884,6 +885,7 @@ export const TasksScreen = React.memo(function TasksScreen({
           <GlassSurface
             theme={theme}
             strong
+            blur={false}
             radius={RADIUS.pill}
             style={styles.hostPillSurface}
             contentStyle={styles.hostPillContent}
@@ -951,6 +953,7 @@ export const TasksScreen = React.memo(function TasksScreen({
           >
             <GlassSurface
               theme={theme}
+              blur={false}
               radius={RADIUS.pill}
               style={searchOpen || query ? { borderColor: theme.accent, backgroundColor: theme.accentSoft } : undefined}
             >
@@ -965,16 +968,17 @@ export const TasksScreen = React.memo(function TasksScreen({
           </Pressable>
 
           <Pressable
-            disabled={!online}
+            disabled={!canMutate}
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
               if (selectMode) exitSelectMode();
               else setSelectMode(true);
             }}
-            style={{ opacity: online ? 1 : 0.4 }}
+            style={{ opacity: canMutate ? 1 : 0.4 }}
           >
             <GlassSurface
               theme={theme}
+              blur={false}
               radius={RADIUS.pill}
               style={selectMode ? { borderColor: theme.accent } : undefined}
             >
@@ -1002,6 +1006,7 @@ export const TasksScreen = React.memo(function TasksScreen({
           >
             <GlassSurface
               theme={theme}
+              blur={false}
               radius={RADIUS.pill}
               style={syncingSources ? { borderColor: theme.accent } : undefined}
             >
@@ -1049,7 +1054,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 离线盲信箱模式
               </Text>
               <Text style={{ color: theme.text2, fontSize: 11, flexShrink: 1 }} numberOfLines={1}>
-                只读查看 · 支持离线新建
+                支持离线编辑与新建
               </Text>
             </View>
           ) : null}
@@ -1072,7 +1077,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       {/* On-Demand Search Bar */}
       {(searchOpen || query.length > 0) && (
         <View style={styles.searchWrap}>
-          <GlassSurface theme={theme} radius={RADIUS.md}>
+          <GlassSurface theme={theme} blur={false} radius={RADIUS.md}>
             <View style={styles.searchRow}>
               <Ionicons name="search-outline" size={15} color={theme.text3} />
               <TextInput
@@ -1231,7 +1236,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       {/* Multi-Select Action Strip (1 crisp row) */}
       {(selectMode || selectedIds.size > 0) && (
         <View style={styles.selBarWrap}>
-          <GlassSurface theme={theme} strong radius={RADIUS.md} style={{ borderColor: theme.accent }}>
+          <GlassSurface theme={theme} strong blur={false} radius={RADIUS.md} style={{ borderColor: theme.accent }}>
             <View style={styles.selBar}>
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '700' }} numberOfLines={1}>
@@ -1302,7 +1307,7 @@ export const TasksScreen = React.memo(function TasksScreen({
             />
           }
           ListEmptyComponent={
-            <GlassSurface theme={theme} radius={RADIUS.lg} style={styles.emptyCard}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={styles.emptyCard}>
               <View style={styles.emptyInner}>
                 <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
                   <Ionicons name="checkmark-done-outline" size={24} color={theme.text3} />
@@ -1377,7 +1382,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                   {row.sectionId === 'overdue' &&
                     row.overdueIds &&
                     row.overdueIds.length > 0 &&
-                    online &&
+                    canMutate &&
                     onPostponeTasks &&
                     !selectMode &&
                     selectedIds.size === 0 && (
@@ -1436,7 +1441,7 @@ export const TasksScreen = React.memo(function TasksScreen({
             );
 
             const swipeActions: SwipeActionItem[] = [];
-            if (online && !isMultiMode) {
+            if (canMutate && !isMultiMode) {
               if (item.status !== 'done' && item.status !== 'running' && onQuickCloseTask) {
                 swipeActions.push({
                   key: 'done',
@@ -1504,7 +1509,7 @@ export const TasksScreen = React.memo(function TasksScreen({
             return (
               <SwipeableTaskRow
                 open={swipedTaskId === item.id}
-                disabled={!online || isMultiMode || Boolean(dragTasks)}
+                disabled={!canMutate || isMultiMode || Boolean(dragTasks)}
                 actions={swipeActions}
                 onOpen={() => setSwipedTaskId(item.id)}
                 onClose={() => setSwipedTaskId(prev => (prev === item.id ? '' : prev))}
@@ -1523,7 +1528,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                     }
                   }}
                   onLongPress={() => {
-                    if (!online) return;
+                    if (!canMutate) return;
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
                     setSelectMode(true);
                     setSelectedIds(prev => {
@@ -1677,7 +1682,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                                 </Text>
                               </View>
                             ) : null}
-                            {dateChip?.overdue && online && onPostponeTasks && !isMultiMode ? (
+                            {dateChip?.overdue && canMutate && onPostponeTasks && !isMultiMode ? (
                               <Pressable
                                 onPress={e => {
                                   e.stopPropagation();
@@ -1839,6 +1844,7 @@ export const TasksScreen = React.memo(function TasksScreen({
               <GlassSurface
                 theme={theme}
                 strong
+                blur={false}
                 radius={RADIUS.xl}
                 style={{
                   borderColor:
@@ -2003,7 +2009,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                     exitSelectMode();
                     onDispatchTasks(targets);
                   }}
-                  style={[styles.batchBtn, { backgroundColor: theme.accentSoft }]}
+                  style={[styles.batchBtn, { backgroundColor: theme.accentSoft, opacity: online ? 1 : 0.4 }]}
                 >
                   <Ionicons name="paper-plane-outline" size={15} color={theme.accent} />
                   <Text style={[styles.batchBtnTxt, { color: theme.accent }]} numberOfLines={1}>
@@ -2012,7 +2018,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 </Pressable>
 
                 <Pressable
-                  disabled={!online || batchBusy || !onBatchSetDue}
+                  disabled={!canMutate || batchBusy || !onBatchSetDue}
                   onPress={async () => {
                     if (!onBatchSetDue || batchBusy) return;
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -2036,7 +2042,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 </Pressable>
 
                 <Pressable
-                  disabled={!online || batchBusy || !onBatchSetDue}
+                  disabled={!canMutate || batchBusy || !onBatchSetDue}
                   onPress={async () => {
                     if (!onBatchSetDue || batchBusy) return;
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -2060,7 +2066,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 </Pressable>
 
                 <Pressable
-                  disabled={!online || batchBusy || !onBatchSetPriority}
+                  disabled={!canMutate || batchBusy || !onBatchSetPriority}
                   onPress={() => {
                     Haptics.selectionAsync().catch(() => {});
                     setBatchPrioSheetOpen(true);
@@ -2074,7 +2080,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 </Pressable>
 
                 <Pressable
-                  disabled={!online || batchBusy || !onBatchCompleteTasks}
+                  disabled={!canMutate || batchBusy || !onBatchCompleteTasks}
                   onPress={() => {
                     if (!onBatchCompleteTasks || batchBusy) return;
                     const ids = selectedTaskList.map(t => t.id);

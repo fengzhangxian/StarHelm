@@ -2198,9 +2198,20 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 	flushBlobs := m.flushTaskBlobsFn
 	m.mu.RUnlock()
 	if flushBlobs != nil {
-		flushCtx, flushCancel := context.WithTimeout(ctx, 4*time.Second)
-		flushBlobs(flushCtx, taskID)
-		flushCancel()
+		// Bound non-critical blob flush to remaining RPC budget (max 2s, leaving 500ms response headroom)
+		// so a completed workspace delta upload never times out waiting on screen/step blobs.
+		flushBudget := 2 * time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl) - 500*time.Millisecond
+			if rem < flushBudget {
+				flushBudget = rem
+			}
+		}
+		if flushBudget > 200*time.Millisecond {
+			flushCtx, flushCancel := context.WithTimeout(ctx, flushBudget)
+			flushBlobs(flushCtx, taskID)
+			flushCancel()
+		}
 	}
 
 	return connectproto.MobileRPCResponse{

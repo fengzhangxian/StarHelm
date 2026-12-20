@@ -66,6 +66,11 @@ test('imageGesture pinch zoom anchors focal point, supports 2-finger pan, and cl
   // Clamp keeps translation inside stage bounds
   const clamped = clampImagePan(999, -999, 2, 400, 600, 0);
   assert.deepEqual(clamped, { tx: 200, ty: -300 });
+
+  // Rotated 90° / -90° / 270° swaps effective stage width & height bounds
+  assert.deepEqual(clampImagePan(999, -999, 2, 400, 600, 0, 90), { tx: 300, ty: -200 });
+  assert.deepEqual(clampImagePan(999, -999, 2, 400, 600, 0, -90), { tx: 300, ty: -200 });
+  assert.deepEqual(clampImagePan(999, -999, 2, 400, 600, 0, 180), { tx: 200, ty: -300 });
 });
 
 test('imageGesture double-tap zooms into tapped point and resets when already zoomed', () => {

@@ -621,6 +621,7 @@ func (s *Scheduler) DeleteAutomation(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	autoRuleLaunchMu.Delete(strings.TrimSpace(id))
 	s.InvalidateAutomationsCache()
 	if len(taskIDs) > 0 && s.cleanupPrunedAutoTasks(ctx, taskIDs) {
 		s.refreshTrayBadge(ctx)
@@ -1128,6 +1129,29 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 				evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)
 				if rErr := remoteFn(bgCtx, strings.TrimSpace(rule.RunOnHostID), rule.ID, ruleSyncKey, "event:"+eventName+"\n"+evCtx); rErr == nil {
 					_ = s.store.RecordWritebackSuccess(bgCtx, wbKey, taskID, domain.SourceLocal, rule.ID, eventName)
+				} else if !isBenignAutomationSkipErr(rErr) {
+					now := time.Now().UTC()
+					failedRun := domain.AutomationRun{
+						ID:             "arun_" + uuid.NewString()[:8],
+						AutomationID:   rule.ID,
+						AutomationName: rule.Name,
+						HostID:         s.syncSelfHostID(),
+						TriggerReason:  "event:" + eventName,
+						Status:         "failed",
+						StartedAt:      now,
+						FinishedAt:     &now,
+						DurationSec:    0,
+						Error:          "目标主机离线或触发失败: " + rErr.Error(),
+					}
+					_ = s.store.SaveAutomationRun(bgCtx, failedRun)
+					if freshRule, fErr := s.store.GetAutomation(bgCtx, rule.ID); fErr == nil && freshRule != nil {
+						freshRule.LastRunAt = &now
+						freshRule.LastStatus = "failed"
+						_ = s.store.SaveAutomation(bgCtx, *freshRule)
+						s.pruneAutomationRunsForRule(bgCtx, *freshRule)
+					}
+					s.emit("automation:changed", nil)
+					s.notifyWithSound(bgCtx, "星舵 · 跨主机自动化触发失败", fmt.Sprintf("规则「%s」触发失败：%s", rule.Name, rErr.Error()), "attention")
 				}
 				releaseEv()
 				continue
@@ -1155,6 +1179,17 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 			releaseEv()
 		}
 	}()
+}
+
+func isBenignAutomationSkipErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return strings.Contains(msg, "已跳过") ||
+		strings.Contains(msg, "正在执行中") ||
+		strings.Contains(msg, "skipifrunning") ||
+		strings.Contains(msg, "already running")
 }
 
 // TestAutomationCallback executes a single callback immediately with a test payload for user verification.

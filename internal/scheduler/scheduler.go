@@ -1231,7 +1231,7 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 			// Fast read-only pre-diff before opening a SQLite write transaction.
 			var prevRemotePre []domain.TaskComment
 			for _, c := range t.Comments {
-				if c.Source != "dingtalk_reply" {
+				if c.Source != "dingtalk_reply" && !strings.HasPrefix(c.ID, "local_") && !strings.HasPrefix(c.ID, "dt_reply_") {
 					prevRemotePre = append(prevRemotePre, c)
 				}
 			}
@@ -1244,17 +1244,18 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 			}
 
 			var (
-				didChange bool
-				seededNow bool
-				author    string
-				kind      string
-				snippet   string
+				didChange   bool
+				seededNow   bool
+				author      string
+				kind        string
+				snippet     string
+				finalMerged []domain.TaskComment
 			)
 			_, _ = s.store.UpdateTaskQuiet(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 				var preservedLocal []domain.TaskComment
 				var prevRemote []domain.TaskComment
 				for _, c := range cur.Comments {
-					if c.Source == "dingtalk_reply" {
+					if c.Source == "dingtalk_reply" || strings.HasPrefix(c.ID, "local_") || strings.HasPrefix(c.ID, "dt_reply_") {
 						preservedLocal = append(preservedLocal, c)
 					} else {
 						prevRemote = append(prevRemote, c)
@@ -1274,7 +1275,8 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 					if len(remote) == 0 {
 						return false, nil
 					}
-					cur.Comments = mergedComments(remote)
+					finalMerged = mergedComments(remote)
+					cur.Comments = finalMerged
 					seededNow = true
 					return true, nil
 				}
@@ -1284,7 +1286,8 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 				}
 				didChange = true
 				author, kind, snippet = a, k, sn
-				cur.Comments = mergedComments(remote)
+				finalMerged = mergedComments(remote)
+				cur.Comments = finalMerged
 				cur.UpdatedAt = time.Now().UTC()
 				return true, nil
 			})
@@ -1293,7 +1296,7 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 					TaskID:    t.ID,
 					TaskTitle: t.Title,
 					SourceKey: t.SourceLabel,
-					Comments:  remote,
+					Comments:  finalMerged,
 				})
 				return
 			}
@@ -1307,7 +1310,7 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 				Author:    author,
 				Kind:      kind,
 				Snippet:   snippet,
-				Comments:  remote,
+				Comments:  finalMerged,
 			})
 			if author != "" {
 				verb := "发表了新评论"
@@ -2443,8 +2446,8 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 		}
 		meta.Members = sources.MergeMemberOptions(meta.Members, localMembers)
 	}
-	// Preserve local DingTalk progress/complete comments (dt_p_*, dt_c_*) that may not exist on Dida365 yet
-	if t.Source == domain.SourceDingTalkDida || t.Source == domain.SourceDida {
+	// Preserve local comments (dt_p_*, dt_c_*, dt_reply_*, local_*, dingtalk_reply) across all non-local sources
+	if t.Source != domain.SourceLocal {
 		meta.Comments = mergeTaskCommentsPreservingLocal(meta.Comments, t.Comments)
 	}
 	statusChanged := (meta.CurrentStatus != "" && meta.CurrentStatus != t.SourceStatus) ||
@@ -2461,10 +2464,7 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 			hadCommentsBefore := len(cur.Comments) > 0
 			realUpdate := statusChanged
 			if len(meta.Comments) > 0 && cur.Source != domain.SourceLocal {
-				mergedComments := meta.Comments
-				if cur.Source == domain.SourceDingTalkDida || cur.Source == domain.SourceDida {
-					mergedComments = mergeTaskCommentsPreservingLocal(meta.Comments, cur.Comments)
-				}
+				mergedComments := mergeTaskCommentsPreservingLocal(meta.Comments, cur.Comments)
 				if hadCommentsBefore {
 					if cChanged, _, _, _ := sources.DiffRemoteComments(cur.Comments, mergedComments); cChanged {
 						realUpdate = true
@@ -2627,7 +2627,11 @@ func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []d
 		out = append(out, c)
 	}
 	for _, c := range existing {
-		isLocalDT := strings.HasPrefix(c.ID, "dt_p_") || strings.HasPrefix(c.ID, "dt_c_") || strings.HasPrefix(c.ID, "local_")
+		isLocalDT := strings.HasPrefix(c.ID, "dt_p_") ||
+			strings.HasPrefix(c.ID, "dt_c_") ||
+			strings.HasPrefix(c.ID, "dt_reply_") ||
+			strings.HasPrefix(c.ID, "local_") ||
+			c.Source == "dingtalk_reply"
 		if !isLocalDT {
 			continue
 		}
@@ -4571,6 +4575,30 @@ func (s *Scheduler) pruneDesktopTaskMapsLocked(taskID string) {
 	if mu := s.termSendMu[taskID]; mu != nil && mu.TryLock() {
 		mu.Unlock()
 		delete(s.termSendMu, taskID)
+	}
+}
+
+func (s *Scheduler) pruneInactiveSyncMaps(activeIDs map[string]bool) {
+	s.screenEmitLocks.Range(func(k, v any) bool {
+		if tid, ok := k.(string); ok && !activeIDs[tid] {
+			if mu, ok := v.(*sync.Mutex); ok {
+				if mu.TryLock() {
+					mu.Unlock()
+					s.screenEmitLocks.Delete(k)
+				}
+			} else {
+				s.screenEmitLocks.Delete(k)
+			}
+		}
+		return true
+	})
+	for _, sm := range []*sync.Map{&s.relTaskModeCache, &s.relLastMarkerSig, &s.relBackfilledTasks} {
+		sm.Range(func(k, _ any) bool {
+			if tid, ok := k.(string); ok && !activeIDs[tid] {
+				sm.Delete(k)
+			}
+			return true
+		})
 	}
 }
 
@@ -7570,8 +7598,21 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 							delete(s.lastFocusFullSync, tid)
 						}
 					}
+					for tid := range s.liveScreenRev {
+						if !activeIDs[tid] {
+							delete(s.liveScreenRev, tid)
+						}
+					}
+					for tid := range s.gitFilesScanAt {
+						if !activeIDs[tid] {
+							delete(s.gitFilesScanAt, tid)
+						}
+					}
 				}
 				s.mu.Unlock()
+				if listOK {
+					s.pruneInactiveSyncMaps(activeIDs)
+				}
 			}
 			if now.Sub(lastAutoArchiveCheck) >= 10*time.Minute {
 				lastAutoArchiveCheck = now

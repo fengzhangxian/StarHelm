@@ -3022,23 +3022,26 @@ func (s *Service) forwardLocalFileToRemotePeer(ctx context.Context, remote *remo
 }
 
 // bestEffortPeerHandoffPrepare coordinates with an online remote owner host via peer.handoffPrepare
-// (short 6s timeout) so the owner pauses any active turn and uploads the freshest workspace delta
-// right before this host executes HandoffTaskToLocal. Failures never block local handoff.
-func (s *Service) bestEffortPeerHandoffPrepare(ctx context.Context, taskID string) {
+// (20s timeout) so the owner pauses any active turn and uploads the freshest workspace delta right
+// before this host executes HandoffTaskToLocal.
+// Returns (prepared, ownerOnline, err): when ownerOnline is true and err != nil, the caller should
+// abort handoff (unless forceWithoutDelta is explicitly set) rather than silently stranding Peer B's
+// uncommitted work. Offline owners return (false, false, nil) so offline handoff with existing valid
+// delta continues cleanly.
+func (s *Service) bestEffortPeerHandoffPrepare(ctx context.Context, taskID string) (prepared bool, ownerOnline bool, err error) {
 	remote, ok := s.resolveRemoteTaskOwner(ctx, taskID)
 	if !ok || remote == nil {
-		return
+		return false, false, nil
 	}
-	// If sync status explicitly shows the owner peer offline, skip waiting on a dead connection.
-	if syncEng := s.currentSyncEngine(); syncEng != nil {
-		if st := syncEng.Status(ctx); st != nil && len(st.Peers) > 0 {
-			for _, p := range st.Peers {
-				if strings.EqualFold(strings.TrimSpace(p.HostID), remote.OwnerHostID) {
-					if !p.Online || (p.ConnectEnabled != nil && !*p.ConnectEnabled) {
-						return
-					}
-					break
+	// Check sync status to see whether the owner peer is online and reachable via Connect.
+	if st := s.currentSyncStatus(ctx); st != nil && len(st.Peers) > 0 {
+		for _, p := range st.Peers {
+			if strings.EqualFold(strings.TrimSpace(p.HostID), remote.OwnerHostID) {
+				if !p.Online || (p.ConnectEnabled != nil && !*p.ConnectEnabled) {
+					return false, false, nil
 				}
+				ownerOnline = true
+				break
 			}
 		}
 	}
@@ -3046,15 +3049,22 @@ func (s *Service) bestEffortPeerHandoffPrepare(ctx context.Context, taskID strin
 		"taskId":  remote.TaskID,
 		"syncKey": remote.SyncKey,
 	}
-	resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.handoffPrepare", payload, 6*time.Second)
-	if err != nil || !resp.OK {
-		return
+	resp, callErr := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.handoffPrepare", payload, 20*time.Second)
+	if callErr != nil {
+		return false, ownerOnline, callErr
+	}
+	if !resp.OK {
+		msg := strings.TrimSpace(resp.Error)
+		if msg == "" {
+			msg = "peer.handoffPrepare failed"
+		}
+		return false, true, errors.New(msg)
 	}
 	// Persist the returned workspace delta projection locally under OriginRemoteSync so HandoffTaskToLocal
 	// sees the fresh blob immediately without waiting for the next mailbox poll tick.
 	mp, ok := resp.Data.(map[string]any)
 	if !ok || s.store == nil {
-		return
+		return true, true, nil
 	}
 	blobSHA, _ := mp["blobSHA256"].(string)
 	baseCommit, _ := mp["baseCommitSHA"].(string)
@@ -3065,7 +3075,7 @@ func (s *Service) bestEffortPeerHandoffPrepare(ctx context.Context, taskID strin
 		syncKey = remote.SyncKey
 	}
 	if strings.TrimSpace(syncKey) == "" || (strings.TrimSpace(blobSHA) == "" && strings.TrimSpace(hCtx) == "") {
-		return
+		return true, true, nil
 	}
 	now := time.Now().UTC()
 	runID := ""
@@ -3103,6 +3113,7 @@ func (s *Service) bestEffortPeerHandoffPrepare(ctx context.Context, taskID strin
 		HeartbeatAt:     now,
 		UpdatedAt:       now,
 	})
+	return true, true, nil
 }
 
 // =========================================================================

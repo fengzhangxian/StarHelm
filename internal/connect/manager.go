@@ -1605,6 +1605,7 @@ func (m *Manager) runSingleTunnelSession(ctx context.Context, relayBaseURL strin
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	defer srv.Close()
 	err = srv.Serve(&yamuxListener{session: ySess})
 	return err
 }

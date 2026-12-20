@@ -302,19 +302,26 @@ export function subscribeNotificationReceived(
   return () => sub.remove();
 }
 
+let lastHandledNotificationId = '';
+
 export function subscribePushDeepLinks(
   onTarget: (target: PushDeepLinkTarget) => void,
 ): () => void {
   const Notifications = getNotificationsModule();
   if (getPlatformOS() === 'web' || !Notifications) return () => {};
-  let lastHandledId = '';
   const handleResp = (resp: ExpoNotifications.NotificationResponse | null | undefined) => {
     if (!resp) return;
     const id = String(resp.notification.request.identifier || '');
-    if (id && id === lastHandledId) return;
+    if (id && id === lastHandledNotificationId) return;
     const data = resp.notification.request.content.data as Partial<PushDeepLinkTarget> | undefined;
     if (data?.targetType && (data?.hostId || data?.targetId || data?.syncKey)) {
-      if (id) lastHandledId = id;
+      if (id) lastHandledNotificationId = id;
+      const clearLastResp = (
+        Notifications as unknown as { clearLastNotificationResponseAsync?: () => Promise<void> }
+      ).clearLastNotificationResponseAsync;
+      if (typeof clearLastResp === 'function') {
+        void clearLastResp().catch(() => {});
+      }
       onTarget({
         hostId: String(data.hostId || ''),
         targetType: data.targetType === 'codereview' ? 'codereview' : 'task',

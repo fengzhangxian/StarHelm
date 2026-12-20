@@ -564,6 +564,9 @@ export default function App() {
   const hostsRef = useRef<PairedHostRecord[]>(hosts);
   hostsRef.current = hosts;
   const [activeHostId, setActiveHostId] = useState('');
+  const activeHostIdRef = useRef(activeHostId);
+  activeHostIdRef.current = activeHostId;
+  const pushDeepLinkedHostRef = useRef<string>('');
   const spaceRouterRef = useRef<SpaceRouter>(new SpaceRouter());
   const peerClientsRef = useRef<Map<string, ConnectClient>>(new Map());
   const peerClientIdleTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -797,10 +800,21 @@ export default function App() {
         setFeaturePrefs(fp);
         setOfflineMailboxConfig(mbCfg);
         setPendingOutboxCount(outbox.length);
-        const chosen = list.find(h => h.hostId === lastId)?.hostId || list[0]?.hostId || '';
-        setActiveHostId(chosen);
+        const deepLinkedHost = pushDeepLinkedHostRef.current;
+        const chosen =
+          (deepLinkedHost && list.find(h => h.hostId === deepLinkedHost)?.hostId) ||
+          deepLinkedHost ||
+          list.find(h => h.hostId === lastId)?.hostId ||
+          list[0]?.hostId ||
+          '';
+        if (!pushDeepLinkedHostRef.current) {
+          setActiveHostId(prev => prev || chosen);
+        }
         if (chosen) {
           const cache = await loadHostCache(chosen).catch(() => null);
+          if (pushDeepLinkedHostRef.current && pushDeepLinkedHostRef.current !== chosen) {
+            return;
+          }
           coldStartHydratedHostRef.current = chosen;
           if (cache) {
             if (cache.bootstrap) {
@@ -2418,23 +2432,28 @@ export default function App() {
   // Multi-host & Sync Space push notification deep-link routing (with offline peer fallback)
   useEffect(() => {
     return subscribePushDeepLinks(target => {
+      const curActiveHostId = activeHostIdRef.current;
       const onlineIds = new Set<string>();
-      if (activeHostId && connStateRef.current === 'connected') {
-        onlineIds.add(activeHostId);
+      if (curActiveHostId && connStateRef.current === 'connected') {
+        onlineIds.add(curActiveHostId);
       }
       for (const peer of bootstrapRef.current?.syncSpace?.peers || []) {
         if (peer.online && peer.connectEnabled !== false && peer.hostId) onlineIds.add(peer.hostId);
       }
       for (const h of hostsRef.current) {
-        if (h.online && h.connectEnabled !== false && h.hostId && h.hostId !== activeHostId) {
+        if (h.online && h.connectEnabled !== false && h.hostId && h.hostId !== curActiveHostId) {
           onlineIds.add(h.hostId);
         }
       }
 
-      const resolved = resolvePushTargetHost(target, hostsRef.current, onlineIds, activeHostId);
+      const resolved = resolvePushTargetHost(target, hostsRef.current, onlineIds, curActiveHostId);
       const nextHostId = resolved.hostId || target.hostId;
-      const switchingHost = Boolean(nextHostId && nextHostId !== activeHostId);
+      const switchingHost = Boolean(nextHostId && nextHostId !== curActiveHostId);
+      if (nextHostId) {
+        pushDeepLinkedHostRef.current = nextHostId;
+      }
       if (switchingHost) {
+        activeHostIdRef.current = nextHostId;
         setActiveHostId(nextHostId);
         void saveActiveHostId(nextHostId);
       }
@@ -2481,8 +2500,8 @@ export default function App() {
         pendingDeepLinkTaskIdRef.current = targetId;
         pendingDeepLinkSyncKeyRef.current = syncKey;
         if (clientRef.current && connStateRef.current === 'connected') {
-          if (activeHostId) {
-            scheduleRefreshAllFromHost(clientRef.current, activeHostId, 100);
+          if (curActiveHostId) {
+            scheduleRefreshAllFromHost(clientRef.current, curActiveHostId, 100);
           }
           if (targetId) {
             clientRef.current
@@ -2500,7 +2519,7 @@ export default function App() {
         }
       }
     });
-  }, [activeHostId, scheduleRefreshAllFromHost]);
+  }, [scheduleRefreshAllFromHost]);
 
   const handlePair = useCallback(async (qr: QRPairingPayload) => {
     if (!identity) return;
@@ -3314,6 +3333,7 @@ export default function App() {
       'mobile.shelveTask',
       'mobile.unshelveTask',
       'mobile.togglePinTask',
+      'mobile.archiveTask',
     ]);
 
     if (!clientRef.current || conn.state !== 'connected') {
@@ -3326,6 +3346,7 @@ export default function App() {
       const ops: MobileOfflineOpInput[] = [];
       let nextStatus: MobileTaskSummary['status'] | undefined;
       let nextPinned: boolean | undefined;
+      const isArchive = action === 'mobile.archiveTask';
 
       if (action === 'mobile.closeTask') {
         nextStatus = 'done';
@@ -3354,6 +3375,17 @@ export default function App() {
         if (syncKey) {
           ops.push({ entityType: 'task', entityKey: syncKey, field: 'pinned', opKind: 'set', value: nextPinned, nowMs });
         }
+      } else if (isArchive) {
+        if (syncKey) {
+          ops.push({
+            entityType: 'task',
+            entityKey: syncKey,
+            field: 'lifecycle_bundle',
+            opKind: 'set',
+            value: { st: 'archived', manuallyArchived: true },
+            nowMs,
+          });
+        }
       }
 
       setBusy(true);
@@ -3364,24 +3396,30 @@ export default function App() {
           syncKey: syncKey || undefined,
           ops,
           optimisticTasks: list =>
-            list.map(t =>
-              t.id === tid
-                ? {
-                    ...t,
-                    ...(nextStatus !== undefined ? { status: nextStatus } : {}),
-                    ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
-                    updatedAt: nowIso,
-                  }
-                : t,
-            ),
+            isArchive
+              ? list.filter(t => t.id !== tid)
+              : list.map(t =>
+                  t.id === tid
+                    ? {
+                        ...t,
+                        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+                        ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
+                        updatedAt: nowIso,
+                      }
+                    : t,
+                ),
           optimisticDetail: prev =>
-            prev && prev.id === tid
-              ? {
-                  ...prev,
-                  ...(nextStatus !== undefined ? { st: nextStatus } : {}),
-                  ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
-                }
-              : prev,
+            isArchive
+              ? prev && prev.id === tid
+                ? null
+                : prev
+              : prev && prev.id === tid
+                ? {
+                    ...prev,
+                    ...(nextStatus !== undefined ? { st: nextStatus } : {}),
+                    ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
+                  }
+                : prev,
         });
       } catch (e) {
         Alert.alert('离线保存失败', e instanceof Error ? e.message : String(e));
@@ -4592,6 +4630,8 @@ export default function App() {
             theme={theme}
             task={selectedTask}
             online={conn.state === 'connected'}
+            offlineMailboxMode={offlineMailboxMode}
+            canOfflineMutate={Boolean(activeHost)}
             screenText={taskScreenText}
             loadingScreen={loadingScreen}
             lastScreenUpdatedAt={lastScreenUpdatedAt}
@@ -4741,7 +4781,11 @@ export default function App() {
               await handleTaskAction('mobile.reopenTask', { taskId: selectedTask.id });
             }}
             onArchiveTask={async () => {
-              if (!clientRef.current || !selectedTask) return;
+              if (!selectedTask) return;
+              if (!clientRef.current || conn.state !== 'connected') {
+                await handleTaskAction('mobile.archiveTask', { taskId: selectedTask.id });
+                return;
+              }
               const tid = selectedTask.id;
               setBusy(true);
               try {

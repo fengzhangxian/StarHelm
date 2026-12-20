@@ -122,6 +122,8 @@ function InteractiveImageCanvas({
     w: baseW,
     h: baseH,
   });
+  const rotationDegRef = useRef(rotationDeg);
+  rotationDegRef.current = rotationDeg;
 
   const scaleAnim = useRef(new Animated.Value(1)).current;
   const txAnim = useRef(new Animated.Value(0)).current;
@@ -143,6 +145,7 @@ function InteractiveImageCanvas({
     wasMultiTouch: boolean;
     moved: boolean;
     lastDirty: boolean;
+    lastReportedPct: number;
   }>({
     scale: 1,
     tx: 0,
@@ -158,6 +161,7 @@ function InteractiveImageCanvas({
     wasMultiTouch: false,
     moved: false,
     lastDirty: false,
+    lastReportedPct: 100,
   });
 
   const notifyDirty = useCallback(
@@ -175,6 +179,7 @@ function InteractiveImageCanvas({
       stateRef.current.scale = scale;
       stateRef.current.tx = tx;
       stateRef.current.ty = ty;
+      stateRef.current.lastReportedPct = Math.round(scale * 100);
       Animated.parallel([
         Animated.spring(scaleAnim, { toValue: scale, useNativeDriver: true, speed: 26, bounciness: 3 }),
         Animated.spring(txAnim, { toValue: tx, useNativeDriver: true, speed: 26, bounciness: 3 }),
@@ -191,7 +196,10 @@ function InteractiveImageCanvas({
     const st = stateRef.current;
     const { w, h } = getStageMetrics();
     const nextScale = Math.max(0.5, Math.min(6, st.scale * zoomAction.factor));
-    const settled = nextScale <= 1.02 ? { tx: 0, ty: 0 } : clampImagePan(st.tx, st.ty, nextScale, w, h, 0);
+    const settled =
+      nextScale <= 1.02
+        ? { tx: 0, ty: 0 }
+        : clampImagePan(st.tx, st.ty, nextScale, w, h, 0, rotationDegRef.current);
     springTo(nextScale, settled.tx, settled.ty);
   }, [zoomAction?.seq, zoomAction?.factor, springTo]);
 
@@ -215,11 +223,13 @@ function InteractiveImageCanvas({
     stateRef.current.tx = 0;
     stateRef.current.ty = 0;
     stateRef.current.pinchAnchor = null;
+    stateRef.current.lastReportedPct = 100;
     scaleAnim.setValue(1);
     txAnim.setValue(0);
     tyAnim.setValue(0);
     notifyDirty(false);
-  }, [uri, scaleAnim, txAnim, tyAnim, notifyDirty]);
+    onScaleChange?.(1);
+  }, [uri, scaleAnim, txAnim, tyAnim, notifyDirty, onScaleChange]);
 
   const toLocalPoint = (t: { locationX?: number; locationY?: number; pageX: number; pageY: number }) => ({
     pageX: typeof t.locationX === 'number' && Number.isFinite(t.locationX) ? t.locationX : t.pageX,
@@ -289,13 +299,26 @@ function InteractiveImageCanvas({
         }
         st.wasMultiTouch = true;
         st.moved = true;
-        const next = computePinchTransform(st.pinchAnchor, dist, mid.x, mid.y, w, h);
+        const next = computePinchTransform(
+          st.pinchAnchor,
+          dist,
+          mid.x,
+          mid.y,
+          w,
+          h,
+          rotationDegRef.current,
+        );
         st.scale = next.scale;
         st.tx = next.tx;
         st.ty = next.ty;
         scaleAnim.setValue(next.scale);
         txAnim.setValue(next.tx);
         tyAnim.setValue(next.ty);
+        const pct = Math.round(next.scale * 100);
+        if (pct !== st.lastReportedPct) {
+          st.lastReportedPct = pct;
+          onScaleChange?.(next.scale);
+        }
         notifyDirty(Math.abs(next.scale - 1) > 0.04 || Math.abs(next.tx) > 4 || Math.abs(next.ty) > 4);
       } else if (touches.length === 1) {
         const t = touches[0];
@@ -322,7 +345,15 @@ function InteractiveImageCanvas({
           txAnim.setValue(dampTx);
           tyAnim.setValue(dampTy);
         } else {
-          const clamped = clampImagePan(st.panStartTx + rawDx, st.panStartTy + rawDy, st.scale, w, h, 72);
+          const clamped = clampImagePan(
+            st.panStartTx + rawDx,
+            st.panStartTy + rawDy,
+            st.scale,
+            w,
+            h,
+            72,
+            rotationDegRef.current,
+          );
           st.tx = clamped.tx;
           st.ty = clamped.ty;
           txAnim.setValue(clamped.tx);
@@ -331,7 +362,7 @@ function InteractiveImageCanvas({
         }
       }
     },
-    [scaleAnim, txAnim, tyAnim, notifyDirty],
+    [scaleAnim, txAnim, tyAnim, notifyDirty, onScaleChange],
   );
 
   const handleTouchEnd = useCallback(
@@ -374,13 +405,15 @@ function InteractiveImageCanvas({
           springTo(1, 0, 0);
         } else {
           notifyDirty(false);
+          st.lastReportedPct = 100;
           onScaleChange?.(1);
         }
       } else {
-        const settled = clampImagePan(st.tx, st.ty, st.scale, w, h, 0);
+        const settled = clampImagePan(st.tx, st.ty, st.scale, w, h, 0, rotationDegRef.current);
         if (Math.abs(settled.tx - st.tx) > 1 || Math.abs(settled.ty - st.ty) > 1) {
           springTo(st.scale, settled.tx, settled.ty);
         } else {
+          st.lastReportedPct = Math.round(st.scale * 100);
           onScaleChange?.(st.scale);
         }
       }
@@ -396,6 +429,8 @@ function InteractiveImageCanvas({
             st.tapLocalY - cy,
             w,
             h,
+            undefined,
+            rotationDegRef.current,
           );
           springTo(next.scale, next.tx, next.ty);
         } else {
@@ -485,7 +520,12 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
     setImgScale(1);
     setImgDirty(false);
     setToastMsg('');
-  }, [activePreview?.title, activePreview?.subtitle]);
+  }, [
+    activePreview?.sourceTarget,
+    activePreview?.payload?.dataUrl,
+    activePreview?.title,
+    activePreview?.subtitle,
+  ]);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -600,7 +640,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 onPress={() => setViewMode(m => (m === 'render' ? 'source' : 'render'))}
                 hitSlop={8}
               >
-                <GlassSurface theme={theme} radius={RADIUS.pill}>
+                <GlassSurface theme={theme} blur={false} radius={RADIUS.pill}>
                   <View style={styles.modePill}>
                     <Ionicons
                       name={viewMode === 'render' ? 'code-slash-outline' : 'eye-outline'}
@@ -856,7 +896,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
               ]}
             >
               {payload.kind === 'image' && !isSvgWebView && (
-                <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+                <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
                   <View style={styles.imgCtrlRow}>
                     <Pressable
                       accessibilityLabel="缩小图片"
@@ -929,7 +969,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 </GlassSurface>
               )}
               {canExport && (
-                <GlassSurface theme={theme} strong radius={RADIUS.pill}>
+                <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
                   <View style={styles.footRow}>
                     <Pressable
                       disabled={exportBusy}
