@@ -86,7 +86,7 @@ func wave26Handshake(
 	if err != nil {
 		t.Fatalf("decode hostSig: %v", err)
 	}
-	th := connectproto.HandshakeTranscriptHash(hostID, hostPub, devPub, cXPubBytes, hXBytes, tsMs, nonce)
+	th := connectproto.HandshakeTranscriptHashWithFlags(hostID, hostPub, devPub, cXPubBytes, hXBytes, tsMs, nonce, hsResp.BindReqNonce)
 	if !ed25519.Verify(hostPub, th, hSigBytes) {
 		t.Fatalf("host handshake signature verification failed")
 	}

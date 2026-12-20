@@ -411,27 +411,43 @@ END;
 		return fmt.Errorf("store: migrate task logs fts5: %w", err)
 	}
 
-	// Wave-16 / Wave-28: Use a regular content-owning FTS5 table for task_screens_fts with an
-	// unindexed task_id column and AI + AD triggers ONLY (explicitly dropping task_screens_fts_au).
-	// Keying by task_id instead of implicit rowid makes task_screens_fts 100% immune to VACUUM /
-	// VACUUM INTO rowid renumbering, while live streaming updates to task_screens incur zero
-	// synchronous FTS5 trigram write amplification and SaveTask/UpdateTask/IndexTaskScreenFTS keep
-	// the index in sync.
-	var screensV3 string
-	v3Err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'fts5_task_screens_v3'`).Scan(&screensV3)
-	if v3Err != nil && !errors.Is(v3Err, sql.ErrNoRows) {
-		return fmt.Errorf("store: check fts5_task_screens_v3: %w", v3Err)
+	// Wave-16 / Wave-28 / Wave-29: Use a regular content-owning FTS5 table for task_screens_fts with an
+	// unindexed task_id column, a tiny PK-indexed sidecar map (task_screens_fts_map) for O(1) FTS5 rowid
+	// lookups/deletes, and AI + AD triggers ONLY (explicitly dropping task_screens_fts_au).
+	// Keying by task_id via task_screens_fts_map (referencing FTS5's explicit INTEGER PRIMARY KEY
+	// task_screens_fts_content.id, which SQLite guarantees is never renumbered by VACUUM / VACUUM INTO)
+	// makes task_screens_fts 100% immune to VACUUM rowid shifts while avoiding full FTS5 table scans and
+	// live-streaming trigram write amplification.
+	var screensV4 string
+	v4Err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'fts5_task_screens_v4'`).Scan(&screensV4)
+	if v4Err != nil && !errors.Is(v4Err, sql.ErrNoRows) {
+		return fmt.Errorf("store: check fts5_task_screens_v4: %w", v4Err)
 	}
-	if strings.TrimSpace(screensV3) == "" {
+	needsV4 := strings.TrimSpace(screensV4) == ""
+	if !needsV4 {
+		var ftsSQL string
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='task_screens_fts'), '')`).Scan(&ftsSQL); err != nil {
+			return fmt.Errorf("store: inspect task_screens_fts schema: %w", err)
+		}
+		var mapCount int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='task_screens_fts_map'`).Scan(&mapCount); err != nil {
+			return fmt.Errorf("store: inspect task_screens_fts_map schema: %w", err)
+		}
+		if !strings.Contains(strings.ToLower(ftsSQL), "task_id") || mapCount == 0 {
+			needsV4 = true
+		}
+	}
+	if needsV4 {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			return fmt.Errorf("store: begin fts5_task_screens_v3: %w", err)
+			return fmt.Errorf("store: begin fts5_task_screens_v4: %w", err)
 		}
 		defer s.rollbackTx(tx)
-		const screensV3DDL = `
+		const screensV4DDL = `
 DROP TRIGGER IF EXISTS task_screens_fts_ai;
 DROP TRIGGER IF EXISTS task_screens_fts_ad;
 DROP TRIGGER IF EXISTS task_screens_fts_au;
+DROP TABLE IF EXISTS task_screens_fts_map;
 DROP TABLE IF EXISTS task_screens_fts;
 
 CREATE VIRTUAL TABLE task_screens_fts USING fts5(
@@ -440,44 +456,67 @@ CREATE VIRTUAL TABLE task_screens_fts USING fts5(
 	tokenize='trigram'
 );
 
+CREATE TABLE IF NOT EXISTS task_screens_fts_map (
+	task_id TEXT PRIMARY KEY,
+	fts_rowid INTEGER NOT NULL
+);
+
 CREATE TRIGGER task_screens_fts_ai AFTER INSERT ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE task_id = new.task_id;
+	DELETE FROM task_screens_fts WHERE rowid = (SELECT fts_rowid FROM task_screens_fts_map WHERE task_id = new.task_id);
+	DELETE FROM task_screens_fts_map WHERE task_id = new.task_id;
 	INSERT INTO task_screens_fts(task_id, screen)
 	SELECT new.task_id, new.screen WHERE new.screen != '';
+	INSERT OR REPLACE INTO task_screens_fts_map(task_id, fts_rowid)
+	SELECT new.task_id, last_insert_rowid() WHERE new.screen != '';
 END;
 
 CREATE TRIGGER task_screens_fts_ad AFTER DELETE ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE task_id = old.task_id;
+	DELETE FROM task_screens_fts WHERE rowid = (SELECT fts_rowid FROM task_screens_fts_map WHERE task_id = old.task_id);
+	DELETE FROM task_screens_fts_map WHERE task_id = old.task_id;
 END;
 `
-		if _, err := tx.ExecContext(ctx, screensV3DDL); err != nil {
-			return fmt.Errorf("store: migrate task_screens_fts v3: %w", err)
+		if _, err := tx.ExecContext(ctx, screensV4DDL); err != nil {
+			return fmt.Errorf("store: migrate task_screens_fts v4: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_screens_fts(task_id, screen)
 SELECT task_id, screen FROM task_screens WHERE screen != ''
 `); err != nil {
-			return fmt.Errorf("store: populate task_screens_fts v3: %w", err)
+			return fmt.Errorf("store: populate task_screens_fts v4: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO kv_settings(key, value_json, updated_at) VALUES('fts5_task_screens_v3', '"1"', ?)
+INSERT INTO task_screens_fts_map(task_id, fts_rowid)
+SELECT task_id, rowid FROM task_screens_fts
+`); err != nil {
+			return fmt.Errorf("store: populate task_screens_fts_map v4: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('fts5_task_screens_v4', '"1"', ?)
 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
 `, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("store: mark fts5_task_screens_v3: %w", err)
+			return fmt.Errorf("store: mark fts5_task_screens_v4: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("store: commit fts5_task_screens_v3: %w", err)
+			return fmt.Errorf("store: commit fts5_task_screens_v4: %w", err)
 		}
 	} else {
 		const ensureScreenFTSDDL = `
 DROP TRIGGER IF EXISTS task_screens_fts_au;
+CREATE TABLE IF NOT EXISTS task_screens_fts_map (
+	task_id TEXT PRIMARY KEY,
+	fts_rowid INTEGER NOT NULL
+);
 CREATE TRIGGER IF NOT EXISTS task_screens_fts_ai AFTER INSERT ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE task_id = new.task_id;
+	DELETE FROM task_screens_fts WHERE rowid = (SELECT fts_rowid FROM task_screens_fts_map WHERE task_id = new.task_id);
+	DELETE FROM task_screens_fts_map WHERE task_id = new.task_id;
 	INSERT INTO task_screens_fts(task_id, screen)
 	SELECT new.task_id, new.screen WHERE new.screen != '';
+	INSERT OR REPLACE INTO task_screens_fts_map(task_id, fts_rowid)
+	SELECT new.task_id, last_insert_rowid() WHERE new.screen != '';
 END;
 CREATE TRIGGER IF NOT EXISTS task_screens_fts_ad AFTER DELETE ON task_screens BEGIN
-	DELETE FROM task_screens_fts WHERE task_id = old.task_id;
+	DELETE FROM task_screens_fts WHERE rowid = (SELECT fts_rowid FROM task_screens_fts_map WHERE task_id = old.task_id);
+	DELETE FROM task_screens_fts_map WHERE task_id = old.task_id;
 END;
 `
 		if _, err := s.db.ExecContext(ctx, ensureScreenFTSDDL); err != nil {
@@ -1232,13 +1271,7 @@ ON CONFLICT(id) DO UPDATE SET
 	}
 	if t.LiveScreen != "" {
 		t.LiveScreen = capTaskScreenBytes(t.LiveScreen, maxTaskScreenBytes)
-		if _, err = tx.ExecContext(ctx, `
-INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
-ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
-`, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("store: save task screen %s: %w", t.ID, err)
-		}
-		if err := syncTaskScreenFTSTx(ctx, tx, t.ID, t.LiveScreen); err != nil {
+		if err := upsertTaskScreenAndSyncFTSTx(ctx, tx, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
 	}
@@ -1330,24 +1363,57 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 	})
 }
 
+func upsertTaskScreenAndSyncFTSTx(ctx context.Context, tx *sql.Tx, taskID, screen, updatedAt string) error {
+	res, err := tx.ExecContext(ctx, `
+INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
+ON CONFLICT(task_id) DO NOTHING
+`, taskID, screen, updatedAt)
+	if err != nil {
+		return fmt.Errorf("store: save task screen %s: %w", taskID, err)
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: save task screen rows %s: %w", taskID, err)
+	}
+	if inserted > 0 {
+		// Fresh INSERT already fired task_screens_fts_ai which indexed screen and updated task_screens_fts_map.
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE task_screens SET screen = ?, updated_at = ? WHERE task_id = ?
+`, screen, updatedAt, taskID); err != nil {
+		return fmt.Errorf("store: save task screen %s: %w", taskID, err)
+	}
+	return syncTaskScreenFTSTx(ctx, tx, taskID, screen)
+}
+
 func syncTaskScreenFTSTx(ctx context.Context, tx *sql.Tx, taskID, screen string) error {
 	var indexed string
-	idxErr := tx.QueryRowContext(ctx, `SELECT screen FROM task_screens_fts WHERE task_id = ?`, taskID).Scan(&indexed)
+	idxErr := tx.QueryRowContext(ctx, `SELECT screen FROM task_screens_fts WHERE rowid = (SELECT fts_rowid FROM task_screens_fts_map WHERE task_id = ?)`, taskID).Scan(&indexed)
 	if idxErr == nil && screen != "" && indexed == screen {
 		return nil
 	}
 	if errors.Is(idxErr, sql.ErrNoRows) && screen == "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens_fts_map WHERE task_id = ?`, taskID); err != nil {
+			return fmt.Errorf("store: index task screen fts map delete %s: %w", taskID, err)
+		}
 		return nil
 	}
 	if idxErr != nil && !errors.Is(idxErr, sql.ErrNoRows) {
 		return fmt.Errorf("store: index task screen fts read %s: %w", taskID, idxErr)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens_fts WHERE task_id = ?`, taskID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens_fts WHERE rowid = (SELECT fts_rowid FROM task_screens_fts_map WHERE task_id = ?)`, taskID); err != nil {
 		return fmt.Errorf("store: index task screen fts delete %s: %w", taskID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens_fts_map WHERE task_id = ?`, taskID); err != nil {
+		return fmt.Errorf("store: index task screen fts map delete %s: %w", taskID, err)
 	}
 	if screen != "" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_screens_fts(task_id, screen) VALUES (?, ?)`, taskID, screen); err != nil {
 			return fmt.Errorf("store: index task screen fts insert %s: %w", taskID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO task_screens_fts_map(task_id, fts_rowid) VALUES (?, last_insert_rowid())`, taskID); err != nil {
+			return fmt.Errorf("store: index task screen fts map insert %s: %w", taskID, err)
 		}
 	}
 	return nil
@@ -1614,13 +1680,7 @@ UPDATE tasks SET source=?, external_id=?, sync_key=?, payload_json=?, status=?, 
 	newScreen := ""
 	if t.LiveScreen != "" {
 		t.LiveScreen = capTaskScreenBytes(t.LiveScreen, maxTaskScreenBytes)
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
-ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
-`, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
-			return nil, fmt.Errorf("store: save task screen %s: %w", t.ID, err)
-		}
-		if err := syncTaskScreenFTSTx(ctx, tx, t.ID, t.LiveScreen); err != nil {
+		if err := upsertTaskScreenAndSyncFTSTx(ctx, tx, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
 			return nil, err
 		}
 		screenUpdated = true

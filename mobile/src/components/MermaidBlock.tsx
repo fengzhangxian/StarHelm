@@ -15,7 +15,6 @@ let NativeWebView: React.ComponentType<{
   javaScriptEnabled?: boolean;
   domStorageEnabled?: boolean;
   allowFileAccess?: boolean;
-  allowUniversalAccessFromFileURLs?: boolean;
   allowingReadAccessToURL?: string;
   scrollEnabled?: boolean;
   scalesPageToFit?: boolean;
@@ -143,7 +142,7 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
         try {
           window.mermaid.initialize({
             startOnLoad: false,
-            securityLevel: 'loose',
+            securityLevel: 'strict',
             theme: '${dark ? 'dark' : 'default'}',
             themeVariables: {
               darkMode: ${dark ? 'true' : 'false'},
@@ -286,7 +285,6 @@ export function MermaidBlock({
             javaScriptEnabled
             domStorageEnabled
             allowFileAccess
-            allowUniversalAccessFromFileURLs
             allowingReadAccessToURL={Platform.OS === 'ios' && IOS_BUNDLE_DIR ? IOS_BUNDLE_DIR : undefined}
             scrollEnabled={false}
             style={{ flex: 1, backgroundColor: theme.mermaid.bg }}

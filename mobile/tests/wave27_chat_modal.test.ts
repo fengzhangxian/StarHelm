@@ -219,6 +219,7 @@ function createChatModalHarness(callbacks: Partial<ChatModalCallbacks> = {}): Ch
     let editingQueuedText = '';
     let renamingId = '';
     let sessionsSheetOpen = false;
+    let loadError = null;
     let syncSendingClosure = true;
     let currentMeta = {
       id: '',
@@ -242,6 +243,9 @@ function createChatModalHarness(callbacks: Partial<ChatModalCallbacks> = {}): Ch
     };
     const setInput = (next) => {
       input = typeof next === 'function' ? next(input) : next;
+    };
+    const setLoadError = (next) => {
+      loadError = typeof next === 'function' ? next(loadError) : next;
     };
     const setSending = (next) => {
       if (!syncSendingClosure) return;

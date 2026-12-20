@@ -207,6 +207,7 @@ type Manager struct {
 	runTunnelSessionFn   func(ctx context.Context, relayBaseURL string) error
 	tunnelBackoffInitial time.Duration
 	networkWatchInterval time.Duration
+	wsReplayHandoffHook  func()
 
 	widgetPushMu       sync.Mutex
 	widgetPushTimer    *time.Timer
@@ -2130,7 +2131,7 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "ecdh failed"})
 		return
 	}
-	transcriptHash := connectproto.HandshakeTranscriptHash(hostID, hostPub, ed25519.PublicKey(devPubBytes), clientXBytes, hostXPriv.PublicKey().Bytes(), req.TsMs, req.Nonce)
+	transcriptHash := connectproto.HandshakeTranscriptHashWithFlags(hostID, hostPub, ed25519.PublicKey(devPubBytes), clientXBytes, hostXPriv.PublicKey().Bytes(), req.TsMs, req.Nonce, req.BindReqNonce)
 	c2sKey, s2cKey, err := connectproto.DeriveSessionKeys(shared, transcriptHash)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -2435,8 +2436,11 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 	// while sendCh is exclusively owned and guaranteed empty. This preserves strict replay-before-live
 	// ordering and prevents concurrent publishEvent() bursts from filling sendCh and deadlocking
 	// before the writer goroutine starts.
+	var lastReplayedSeq uint64
+	var resyncQueued bool
 	if lastSeq > 0 {
-		missed, gap := m.missedEventsSince(lastSeq)
+		missed, gap, snapshotSeq := m.missedEventsSince(lastSeq)
+		lastReplayedSeq = snapshotSeq
 		enqueueResync := func() bool {
 			for draining := true; draining; {
 				select {
@@ -2450,6 +2454,7 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			select {
 			case sendCh <- connectproto.MobileWSEvent{Type: "resync_required", TsMs: m.nowMs()}:
+				resyncQueued = true
 				return true
 			case <-wsCtx.Done():
 				return false
@@ -2470,6 +2475,9 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 				}
 				select {
 				case sendCh <- ev:
+					if ev.Seq > lastReplayedSeq {
+						lastReplayedSeq = ev.Seq
+					}
 				case <-wsCtx.Done():
 					wsCancel()
 					_ = wsConn.CloseNow()
@@ -2491,6 +2499,13 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	m.mu.RLock()
+	handoffHook := m.wsReplayHandoffHook
+	m.mu.RUnlock()
+	if handoffHook != nil {
+		handoffHook()
+	}
+
 	sess.mu.Lock()
 	sess.wsCancel = wsCancel
 	sess.wsSendCh = sendCh
@@ -2499,6 +2514,29 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 	sess.lastC2S = 0
 	sess.nextS2C = 0
 	sess.mu.Unlock()
+
+	// Close the replay-to-live handoff drop window: if any event published between
+	// missedEventsSince() and sess.wsSendCh attachment, notify the client to resync.
+	if lastSeq > 0 && !resyncQueued {
+		m.evMu.Lock()
+		curEvSeq := m.evSeq
+		m.evMu.Unlock()
+		if curEvSeq > lastReplayedSeq {
+			resyncEv := connectproto.MobileWSEvent{Type: "resync_required", TsMs: m.nowMs()}
+			select {
+			case sendCh <- resyncEv:
+			default:
+				select {
+				case <-sendCh:
+				default:
+				}
+				select {
+				case sendCh <- resyncEv:
+				default:
+				}
+			}
+		}
+	}
 	m.emitChanged()
 
 	defer func() {
@@ -2810,14 +2848,15 @@ func (m *Manager) publishEvent(event string, payload any) {
 	}
 }
 
-func (m *Manager) missedEventsSince(lastSeq uint64) ([]connectproto.MobileWSEvent, bool) {
+func (m *Manager) missedEventsSince(lastSeq uint64) ([]connectproto.MobileWSEvent, bool, uint64) {
 	m.evMu.Lock()
 	defer m.evMu.Unlock()
+	snapshotSeq := m.evSeq
 	if len(m.evRing) == 0 {
-		return nil, false
+		return nil, false, snapshotSeq
 	}
 	if lastSeq < m.evRing[0].seq-1 {
-		return nil, true
+		return nil, true, snapshotSeq
 	}
 	var out []connectproto.MobileWSEvent
 	for _, item := range m.evRing {
@@ -2825,7 +2864,7 @@ func (m *Manager) missedEventsSince(lastSeq uint64) ([]connectproto.MobileWSEven
 			out = append(out, item.event)
 		}
 	}
-	return out, false
+	return out, false, snapshotSeq
 }
 
 // resolveLocalFCMDispatcher loads and caches a desktop-local FCM HTTP v1 dispatcher from

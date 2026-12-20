@@ -21,6 +21,10 @@ import (
 	"starhelm/internal/domain"
 )
 
+// ErrBindReqNonceDowngrade is returned when a peer previously negotiated BindReqNonce=true
+// and a subsequent handshake response attempts to downgrade to BindReqNonce=false.
+var ErrBindReqNonceDowngrade = errors.New("bindReqNonce downgrade detected")
+
 // PeerTarget identifies a remote same-space desktop peer and its candidate Connect base URLs.
 type PeerTarget struct {
 	HostID     string   // self-certifying hostId (derived from HostPubKey if omitted)
@@ -56,11 +60,12 @@ type PeerClient struct {
 	httpClient *http.Client
 	nowFn      func() time.Time
 
-	mu           sync.Mutex
-	sessions     map[string]*peerCachedSession // targetHostID -> active E2EE session
-	routeBackoff map[string]routeBackoffState  // baseURL -> skip until after failure
-	clockOffsets map[string]int64              // targetHostID -> serverTimeMs - localNowMs
-	hsMu         map[string]*sync.Mutex        // targetHostID -> singleflight handshake mutex
+	mu                 sync.Mutex
+	sessions           map[string]*peerCachedSession // targetHostID -> active E2EE session
+	routeBackoff       map[string]routeBackoffState  // baseURL -> skip until after failure
+	clockOffsets       map[string]int64              // targetHostID -> serverTimeMs - localNowMs
+	hsMu               map[string]*sync.Mutex        // targetHostID -> singleflight handshake mutex
+	pinnedBindReqNonce map[string]bool               // targetHostID -> peer negotiated BindReqNonce=true (anti-downgrade pin)
 }
 
 // NewPeerClient constructs a pure-Go Connect client authenticated by the local desktop's Ed25519 keypair.
@@ -71,16 +76,17 @@ func NewPeerClient(selfPub ed25519.PublicKey, selfPriv ed25519.PrivateKey, httpC
 	pubCopy := append(ed25519.PublicKey(nil), selfPub...)
 	privCopy := append(ed25519.PrivateKey(nil), selfPriv...)
 	return &PeerClient{
-		selfHostID:   connectproto.DeriveHostID(pubCopy),
-		selfPub:      pubCopy,
-		selfPubB64:   connectproto.EncodeB64(pubCopy),
-		selfPriv:     privCopy,
-		httpClient:   httpClient,
-		nowFn:        time.Now,
-		sessions:     make(map[string]*peerCachedSession),
-		routeBackoff: make(map[string]routeBackoffState),
-		clockOffsets: make(map[string]int64),
-		hsMu:         make(map[string]*sync.Mutex),
+		selfHostID:         connectproto.DeriveHostID(pubCopy),
+		selfPub:            pubCopy,
+		selfPubB64:         connectproto.EncodeB64(pubCopy),
+		selfPriv:           privCopy,
+		httpClient:         httpClient,
+		nowFn:              time.Now,
+		sessions:           make(map[string]*peerCachedSession),
+		routeBackoff:       make(map[string]routeBackoffState),
+		clockOffsets:       make(map[string]int64),
+		hsMu:               make(map[string]*sync.Mutex),
+		pinnedBindReqNonce: make(map[string]bool),
 	}
 }
 
@@ -374,10 +380,22 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 		if err != nil || len(hSigBytes) != ed25519.SignatureSize {
 			return nil, connectproto.ErrInvalidSignature
 		}
-		th := connectproto.HandshakeTranscriptHash(targetHostID, remoteHostPub, c.selfPub, cXPubBytes, hXBytes, tsMs, nonce)
+		th := connectproto.HandshakeTranscriptHashWithFlags(targetHostID, remoteHostPub, c.selfPub, cXPubBytes, hXBytes, tsMs, nonce, hsResp.BindReqNonce)
 		if !ed25519.Verify(remoteHostPub, th, hSigBytes) {
 			return nil, connectproto.ErrInvalidSignature
 		}
+		hostKey := strings.ToLower(strings.TrimSpace(targetHostID))
+		c.mu.Lock()
+		if c.pinnedBindReqNonce == nil {
+			c.pinnedBindReqNonce = make(map[string]bool)
+		}
+		if hsResp.BindReqNonce {
+			c.pinnedBindReqNonce[hostKey] = true
+		} else if c.pinnedBindReqNonce[hostKey] {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("peer handshake %s rejected: %w for host %s", baseURL, ErrBindReqNonceDowngrade, targetHostID)
+		}
+		c.mu.Unlock()
 		hXPub, err := cXPriv.Curve().NewPublicKey(hXBytes)
 		if err != nil {
 			return nil, fmt.Errorf("parse host x25519 pubkey: %w", err)

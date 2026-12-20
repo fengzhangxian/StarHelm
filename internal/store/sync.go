@@ -2138,6 +2138,9 @@ func (s *Store) UpsertTaskAlias(ctx context.Context, alias domain.TaskAlias) err
 	if alias.AliasKey == "" || alias.CanonicalKey == "" {
 		return errors.New("store: alias_key and canonical_key are required")
 	}
+	if alias.AliasKey == alias.CanonicalKey {
+		return nil
+	}
 	alias.HLC = strings.TrimSpace(alias.HLC)
 	hostID, nextHLC, recOK := s.syncRecorder(ctx)
 	if !isValidHLCFormat(alias.HLC) {

@@ -52,7 +52,16 @@ export interface WSEventMessage {
   type: 'event' | 'ping' | 'pong' | 'revoked' | 'resync_required';
   event?: string;
   payload?: unknown;
+  data?: unknown;
   tsMs: number;
+}
+
+// Anti-downgrade pin: once a host completes an authenticated bindReqNonce=true handshake,
+// refuse subsequent handshakes from the same hostId that attempt to strip bindReqNonce.
+const pinnedBindReqNonceByHost = new Map<string, boolean>();
+
+export function resetPinnedBindReqNonceForTests(): void {
+  pinnedBindReqNonceByHost.clear();
 }
 
 export const DEFAULT_CONNECT_RELAY_URL = 'https://www.fengzx.net/starhelm-relay';
@@ -790,6 +799,11 @@ export class ConnectClient {
         throw new Error(data.error || `握手失败 (HTTP ${status})`);
       }
 
+      const negotiatedBindReqNonce = Boolean(data.bindReqNonce);
+      if (pinnedBindReqNonceByHost.get(this.host.hostId) === true && !negotiatedBindReqNonce) {
+        throw new Error('检测到握手降级 (bindReqNonce downgrade)：桌面端已启用 bindReqNonce，拒绝降级连接');
+      }
+
       const hostXPub = decodeB64Url(data.hostXPub);
       const th = handshakeTranscriptHash(
         this.host.hostId,
@@ -799,9 +813,13 @@ export class ConnectClient {
         hostXPub,
         tsMs,
         nonce,
+        negotiatedBindReqNonce,
       );
       if (!verifyEd25519(this.hostPubBytes, th, data.hostSignature)) {
         throw new Error('桌面端握手签名校验失败');
+      }
+      if (negotiatedBindReqNonce) {
+        pinnedBindReqNonceByHost.set(this.host.hostId, true);
       }
       const shared = x25519SharedSecret(clientX.priv, hostXPub);
       const { c2sKey, s2cKey } = deriveSessionKeys(shared, th);
@@ -813,7 +831,7 @@ export class ConnectClient {
         expiresAtMs: data.expiresAtMs || Date.now() + 3600_000,
         baseUrl: route.baseUrl.replace(/\/+$/, ''),
         routeKind: route.kind,
-        bindReqNonce: Boolean(data.bindReqNonce),
+        bindReqNonce: negotiatedBindReqNonce,
       };
     }
     throw new Error('握手超时');
@@ -1025,14 +1043,25 @@ export class ConnectClient {
           this.onRevoked?.();
           return;
         }
-        if (ev.seq && ev.seq > this.lastEventSeq) {
-          this.lastEventSeq = ev.seq;
-        }
       } catch {
         ws.close();
         return;
       }
       // Never tear down a healthy E2EE WebSocket if a UI listener throws synchronously.
+      if (ev.seq && this.lastEventSeq > 0 && ev.seq > this.lastEventSeq + 1 && ev.type !== 'resync_required') {
+        const expected = this.lastEventSeq + 1;
+        try {
+          this.onEvent?.({
+            type: 'resync_required',
+            seq: ev.seq,
+            data: { reason: 'seq_gap', expected, got: ev.seq },
+            tsMs: ev.tsMs || this.nowMs(),
+          });
+        } catch {}
+      }
+      if (ev.seq && ev.seq > this.lastEventSeq) {
+        this.lastEventSeq = ev.seq;
+      }
       try {
         this.onEvent?.(ev);
       } catch {}

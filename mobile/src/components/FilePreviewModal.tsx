@@ -45,7 +45,6 @@ let NativeWebView: React.ComponentType<{
   javaScriptEnabled?: boolean;
   domStorageEnabled?: boolean;
   allowFileAccess?: boolean;
-  allowUniversalAccessFromFileURLs?: boolean;
   allowingReadAccessToURL?: string;
   scalesPageToFit?: boolean;
   setBuiltInZoomControls?: boolean;
@@ -559,6 +558,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   if (!activePreview) return null;
 
   const { title, subtitle, loading, loadingText, error, payload } = activePreview;
+  const isMermaidPreview = Boolean(payload?.name && payload.name.includes('Mermaid'));
   const canToggleSource =
     payload?.kind === 'html' ||
     payload?.kind === 'markdown' ||
@@ -737,7 +737,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                       width: '100%',
                       height: '100%',
                       border: 'none',
-                      backgroundColor: payload.name?.includes('Mermaid') ? theme.mermaid.bg : '#FFFFFF',
+                      backgroundColor: isMermaidPreview ? theme.mermaid.bg : '#FFFFFF',
                     },
                   })}
                 </View>
@@ -745,25 +745,27 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                 <NativeWebView
                   source={{
                     html: injectResponsiveViewport(payload.content || ''),
-                    baseUrl:
-                      Platform.OS === 'android'
+                    baseUrl: isMermaidPreview
+                      ? Platform.OS === 'android'
                         ? 'file:///android_asset/'
                         : Platform.OS === 'ios' && IOS_BUNDLE_DIR
                           ? IOS_BUNDLE_DIR
-                          : '',
+                          : ''
+                      : '',
                   }}
                   originWhitelist={['*']}
                   javaScriptEnabled
                   domStorageEnabled
-                  allowFileAccess
-                  allowUniversalAccessFromFileURLs
-                  allowingReadAccessToURL={Platform.OS === 'ios' && IOS_BUNDLE_DIR ? IOS_BUNDLE_DIR : undefined}
+                  allowFileAccess={isMermaidPreview}
+                  allowingReadAccessToURL={
+                    isMermaidPreview && Platform.OS === 'ios' && IOS_BUNDLE_DIR ? IOS_BUNDLE_DIR : undefined
+                  }
                   scalesPageToFit
                   setBuiltInZoomControls
                   setDisplayZoomControls={false}
                   style={[
                     styles.webview,
-                    { backgroundColor: payload.name?.includes('Mermaid') ? theme.mermaid.bg : '#FFFFFF' },
+                    { backgroundColor: isMermaidPreview ? theme.mermaid.bg : '#FFFFFF' },
                   ]}
                 />
               ) : (

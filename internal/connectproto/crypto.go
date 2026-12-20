@@ -170,6 +170,15 @@ func HostChallengeMessage(challenge string, tsMs int64) []byte {
 // HandshakeTranscriptHash computes SHA-256 over the full handshake context so both directional keys
 // and signatures are cryptographically bound to both identities, ephemeral keys, and nonce.
 func HandshakeTranscriptHash(hostID string, hostPub, devicePub ed25519.PublicKey, clientXPub, hostXPub []byte, tsMs int64, nonce string) []byte {
+	return HandshakeTranscriptHashWithFlags(hostID, hostPub, devicePub, clientXPub, hostXPub, tsMs, nonce, false)
+}
+
+// HandshakeTranscriptHashWithFlags computes SHA-256 over the full handshake context including
+// negotiated protocol flags. When bindReqNonce is false, the bytes are identical to
+// HandshakeTranscriptHash for full backward compatibility with older peers. When bindReqNonce is
+// true, "|bindReqNonce=1" is appended so both hostSignature and HKDF-derived session keys
+// cryptographically authenticate the negotiated flag.
+func HandshakeTranscriptHashWithFlags(hostID string, hostPub, devicePub ed25519.PublicKey, clientXPub, hostXPub []byte, tsMs int64, nonce string, bindReqNonce bool) []byte {
 	h := sha256.New()
 	h.Write([]byte("starhelm-hs-v1|"))
 	h.Write([]byte(hostID))
@@ -179,6 +188,9 @@ func HandshakeTranscriptHash(hostID string, hostPub, devicePub ed25519.PublicKey
 	h.Write(clientXPub)
 	h.Write(hostXPub)
 	fmt.Fprintf(h, "|%d|%s", tsMs, nonce)
+	if bindReqNonce {
+		h.Write([]byte("|bindReqNonce=1"))
+	}
 	return h.Sum(nil)
 }
 

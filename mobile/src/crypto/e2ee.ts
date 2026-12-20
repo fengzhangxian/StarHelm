@@ -287,7 +287,9 @@ export function handshakeTranscriptHash(
   hostXPub: Uint8Array,
   tsMs: number,
   nonce: string,
+  bindReqNonce?: boolean,
 ): Uint8Array {
+  const suffix = bindReqNonce === true ? `|${tsMs}|${nonce}|bindReqNonce=1` : `|${tsMs}|${nonce}`;
   return sha256(
     concatBytes(
       utf8ToBytes(`starhelm-hs-v1|${hostId}|`),
@@ -295,7 +297,7 @@ export function handshakeTranscriptHash(
       devicePub,
       clientXPub,
       hostXPub,
-      utf8ToBytes(`|${tsMs}|${nonce}`),
+      utf8ToBytes(suffix),
     ),
   );
 }

@@ -1547,33 +1547,50 @@ export async function drainWidgetAndOfflineQueues(
             .catch(() => {});
         }
         const dispatchSt = effective.stationId || activeDefaultStationId;
-        if (effective.dispatchAfter && (tid || resolvedSyncKey) && dispatchSt) {
-          try {
-            await targetClient.call(
-              'mobile.dispatchTask',
-              {
-                ...(tid ? { taskId: tid } : {}),
-                ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
-                stationId: dispatchSt,
-                ...(cleanTargetHostId ? { targetHostId: cleanTargetHostId } : {}),
-              },
-              { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
-            );
-          } catch (dispatchErr) {
-            // Do NOT silently swallow dispatch errors: either hand off to caller's retryable outbox
-            // handler, or rethrow so this draft remains queued for idempotent retry.
+        if (effective.dispatchAfter && (tid || resolvedSyncKey)) {
+          if (!dispatchSt) {
+            const missingStationErr = new Error('default station is not ready for dispatch');
             if (activeDrainOpts?.onDispatchError) {
               await activeDrainOpts.onDispatchError({
                 draftId: item.id,
                 taskId: tid,
                 syncKey: resolvedSyncKey,
-                stationId: dispatchSt,
+                stationId: '',
                 targetHostId: cleanTargetHostId || undefined,
                 clientRequestId: `${item.id}:dispatch`,
-                error: dispatchErr,
+                error: missingStationErr,
               });
             } else {
-              throw dispatchErr;
+              throw missingStationErr;
+            }
+          } else {
+            try {
+              await targetClient.call(
+                'mobile.dispatchTask',
+                {
+                  ...(tid ? { taskId: tid } : {}),
+                  ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
+                  stationId: dispatchSt,
+                  ...(cleanTargetHostId ? { targetHostId: cleanTargetHostId } : {}),
+                },
+                { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
+              );
+            } catch (dispatchErr) {
+              // Do NOT silently swallow dispatch errors: either hand off to caller's retryable outbox
+              // handler, or rethrow so this draft remains queued for idempotent retry.
+              if (activeDrainOpts?.onDispatchError) {
+                await activeDrainOpts.onDispatchError({
+                  draftId: item.id,
+                  taskId: tid,
+                  syncKey: resolvedSyncKey,
+                  stationId: dispatchSt,
+                  targetHostId: cleanTargetHostId || undefined,
+                  clientRequestId: `${item.id}:dispatch`,
+                  error: dispatchErr,
+                });
+              } else {
+                throw dispatchErr;
+              }
             }
           }
         }

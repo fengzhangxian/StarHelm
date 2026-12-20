@@ -578,7 +578,35 @@
       tags: patch.tags !== undefined ? patch.tags : full.tags,
       lean: true,
     };
-    return callBackend('editTask', req);
+    const res = await callBackend('editTask', req);
+    if (!res?.task && res?.syncError) {
+      throw new Error(res.syncError);
+    }
+    if (res?.task) {
+      const idx = Array.isArray(state.tasks) ? state.tasks.findIndex(t => t && t.id === res.task.id) : -1;
+      if (idx >= 0) {
+        const prev = state.tasks[idx];
+        const nextTask = {
+          ...prev,
+          title: res.task.title !== undefined ? res.task.title : prev.title,
+          start: res.task.startAt !== undefined ? (res.task.startAt || '') : prev.start,
+          startAt: res.task.startAt !== undefined ? (res.task.startAt || '') : prev.startAt,
+          due: res.task.due !== undefined ? (res.task.due || '') : prev.due,
+          priority: res.task.priority !== undefined ? Number(res.task.priority || 0) : prev.priority,
+          tags: Array.isArray(res.task.tags) ? res.task.tags : prev.tags,
+          updatedAt: res.task.updatedAt || prev.updatedAt,
+        };
+        delete nextTask._spanKey;
+        state.tasks[idx] = nextTask;
+      }
+      if (state.detailTask && state.detailTask.id === res.task.id) {
+        state.detailTask = res.task;
+      }
+      if (res?.syncError) {
+        showToast(`本地已保存，远端同步失败：${res.syncError}`);
+      }
+    }
+    return res;
   }
 
   function applyConfigUI() {
@@ -1783,22 +1811,22 @@
       syncQuickStartUI();
     } else if (target === 'detail') {
       try {
-        await saveDetailEdit({ due: val });
-        showToast(val ? `已调整截止日期至 ${val}` : '已清除截止日期');
+        const res = await saveDetailEdit({ due: val });
+        if (!res?.syncError) showToast(val ? `已调整截止日期至 ${val}` : '已清除截止日期');
       } catch (err) {
         showToast('修改日期失败：' + (err?.message || err));
       }
     } else if (target === 'detail-start') {
       try {
-        await saveDetailEdit({ startAt: val });
-        showToast(val ? `已设置开始日期为 ${val}` : '已清除开始日期');
+        const res = await saveDetailEdit({ startAt: val });
+        if (!res?.syncError) showToast(val ? `已设置开始日期为 ${val}` : '已清除开始日期');
       } catch (err) {
         showToast('修改开始日期失败：' + (err?.message || err));
       }
     } else if (target === 'ctx' && ctxId) {
       try {
-        await patchTaskSafely(ctxId, { due: val });
-        showToast(val ? `已调整截止时间至 ${val}` : '已清除截止时间');
+        const res = await patchTaskSafely(ctxId, { due: val });
+        if (!res?.syncError) showToast(val ? `已调整截止时间至 ${val}` : '已清除截止时间');
         await refreshState(false);
       } catch (err) {
         showToast('修改日期失败：' + (err?.message || err));
@@ -1817,8 +1845,8 @@
     } else if (target === 'ctx-start' && ctxId) {
       try {
         const cleanStart = String(val || '').slice(0, 10);
-        await patchTaskSafely(ctxId, { startAt: cleanStart });
-        showToast(cleanStart ? `已设置开始日期为 ${cleanStart}` : '已恢复为单天任务');
+        const res = await patchTaskSafely(ctxId, { startAt: cleanStart });
+        if (!res?.syncError) showToast(cleanStart ? `已设置开始日期为 ${cleanStart}` : '已恢复为单天任务');
         await refreshState(false);
       } catch (err) {
         showToast('修改开始日期失败：' + (err?.message || err));
@@ -2733,7 +2761,7 @@
 
   async function saveDetailEdit(patch, opts = null) {
     const t = state.detailTask;
-    if (!t) return;
+    if (!t) return null;
     const req = {
       taskId: t.id,
       title: patch.title !== undefined ? patch.title : t.title,
@@ -2746,9 +2774,16 @@
       lean: true,
     };
     const res = await callBackend('editTask', req);
+    if (!res?.task && res?.syncError) {
+      throw new Error(res.syncError);
+    }
     if (res?.task) state.detailTask = res.task;
     else state.detailTask = { ...t, ...req };
     if (!opts?.skipRender) renderDetailPane();
+    if (res?.task && res?.syncError) {
+      showToast(`本地已保存，远端同步失败：${res.syncError}`);
+    }
+    return res;
   }
 
   async function attachFilesToDetailTask(fileList) {
@@ -4025,12 +4060,12 @@
     }, 520);
 
     try {
-      await patchTaskSafely(task.id, { startAt: cleanStart, due: nextDue });
+      const res = await patchTaskSafely(task.id, { startAt: cleanStart, due: nextDue });
       const daysCount = cleanStart ? (diffDaysYMD(cleanStart, nextEndYmd) + 1) : 1;
       const rangeText = cleanStart
         ? `${formatShortMD(cleanStart)} ~ ${formatShortMD(nextEndYmd)}（共 ${daysCount} 天）`
         : formatShortMD(nextEndYmd);
-      showToast(`${modeLabel}：${rangeText}`);
+      if (!res?.syncError) showToast(`${modeLabel}：${rangeText}`);
       await refreshState(false);
     } catch (err) {
       task.start = prevStart;
@@ -4084,10 +4119,16 @@
 
     let okCount = 0;
     let failCount = 0;
+    let syncWarnCount = 0;
+    let lastSyncErr = '';
     await runWithConcurrency(snapshots, 3, async item => {
       try {
-        await patchTaskSafely(item.task.id, { startAt: item.cleanStart, due: item.nextDue });
+        const res = await patchTaskSafely(item.task.id, { startAt: item.cleanStart, due: item.nextDue });
         okCount++;
+        if (res?.syncError) {
+          syncWarnCount++;
+          lastSyncErr = res.syncError;
+        }
       } catch {
         item.task.start = item.prevStart;
         item.task.startAt = item.prevStartAt;
@@ -4098,9 +4139,17 @@
 
     if (failCount > 0) renderMainContent();
     const deltaLabel = deltaDays > 0 ? `+${deltaDays}天` : (deltaDays < 0 ? `${deltaDays}天` : formatShortMD(fallbackYmd));
-    showToast(failCount > 0
-      ? `已调整 ${okCount} 项，${failCount} 项失败`
-      : `已批量调整 ${okCount} 项任务日期（${deltaLabel}）`);
+    if (failCount > 0 && syncWarnCount > 0) {
+      showToast(`已调整 ${okCount} 项（${syncWarnCount} 项远端同步失败），${failCount} 项失败`);
+    } else if (failCount > 0) {
+      showToast(`已调整 ${okCount} 项，${failCount} 项失败`);
+    } else if (syncWarnCount > 0) {
+      showToast(syncWarnCount === 1
+        ? `本地已保存，远端同步失败：${lastSyncErr}`
+        : `本地已保存 ${okCount} 项，其中 ${syncWarnCount} 项远端同步失败：${lastSyncErr}`);
+    } else {
+      showToast(`已批量调整 ${okCount} 项任务日期（${deltaLabel}）`);
+    }
     await refreshState(false);
   }
 
@@ -4137,10 +4186,16 @@
     renderMainContent();
     let okCount = 0;
     let failCount = 0;
+    let syncWarnCount = 0;
+    let lastSyncErr = '';
     await runWithConcurrency(snapshots, 3, async item => {
       try {
-        await patchTaskSafely(item.task.id, { startAt: item.cleanStart, due: item.nextDue });
+        const res = await patchTaskSafely(item.task.id, { startAt: item.cleanStart, due: item.nextDue });
         okCount++;
+        if (res?.syncError) {
+          syncWarnCount++;
+          lastSyncErr = res.syncError;
+        }
       } catch {
         item.task.start = item.prevStart;
         item.task.startAt = item.prevStartAt;
@@ -4149,9 +4204,17 @@
       }
     });
     if (failCount > 0) renderMainContent();
-    showToast(failCount > 0
-      ? `已更新 ${okCount} 项，${failCount} 项失败`
-      : `已将 ${okCount} 项任务移到${label || formatShortMD(targetYmd)}`);
+    if (failCount > 0 && syncWarnCount > 0) {
+      showToast(`已更新 ${okCount} 项（${syncWarnCount} 项远端同步失败），${failCount} 项失败`);
+    } else if (failCount > 0) {
+      showToast(`已更新 ${okCount} 项，${failCount} 项失败`);
+    } else if (syncWarnCount > 0) {
+      showToast(syncWarnCount === 1
+        ? `本地已保存，远端同步失败：${lastSyncErr}`
+        : `本地已保存 ${okCount} 项，其中 ${syncWarnCount} 项远端同步失败：${lastSyncErr}`);
+    } else {
+      showToast(`已将 ${okCount} 项任务移到${label || formatShortMD(targetYmd)}`);
+    }
     await refreshState(false);
   }
 
@@ -6175,8 +6238,12 @@
           const finalDesc = state.detailHiddenAnchors
             ? (cleanVal ? `${cleanVal}\n\n${state.detailHiddenAnchors}` : state.detailHiddenAnchors)
             : cleanVal;
-          state.detailEditingDesc = false;
-          saveDetailEdit({ description: finalDesc }).then(() => showToast('已保存任务描述')).catch(err => showToast('保存失败：' + (err?.message || err)));
+          saveDetailEdit({ description: finalDesc }, { skipRender: true }).then(res => {
+            state.detailEditingDesc = false;
+            state.detailEditPreview = false;
+            renderDetailPane();
+            if (!res?.syncError) showToast('已保存任务描述');
+          }).catch(err => showToast('保存失败：' + (err?.message || err)));
         }
       }
     });
@@ -6225,16 +6292,16 @@
       const startBtn = e.target.closest('[data-detail-start]');
       if (startBtn) {
         try {
-          await saveDetailEdit({ startAt: startBtn.dataset.detailStart });
-          showToast(startBtn.dataset.detailStart ? `已设置开始日期为 ${startBtn.dataset.detailStart}` : '已恢复单天任务');
+          const res = await saveDetailEdit({ startAt: startBtn.dataset.detailStart });
+          if (!res?.syncError) showToast(startBtn.dataset.detailStart ? `已设置开始日期为 ${startBtn.dataset.detailStart}` : '已恢复单天任务');
         } catch (err) { showToast('修改开始日期失败：' + (err?.message || err)); }
         return;
       }
       const dueBtn = e.target.closest('[data-detail-due]');
       if (dueBtn) {
         try {
-          await saveDetailEdit({ due: dueBtn.dataset.detailDue });
-          showToast(dueBtn.dataset.detailDue ? `已调整日期至 ${dueBtn.dataset.detailDue}` : '已清除截止日期');
+          const res = await saveDetailEdit({ due: dueBtn.dataset.detailDue });
+          if (!res?.syncError) showToast(dueBtn.dataset.detailDue ? `已调整日期至 ${dueBtn.dataset.detailDue}` : '已清除截止日期');
         } catch (err) { showToast('修改日期失败：' + (err?.message || err)); }
         return;
       }
@@ -6301,11 +6368,11 @@
         const prevTxt = saveDescBtn.textContent;
         saveDescBtn.textContent = '保存中…';
         try {
-          await saveDetailEdit({ description: finalDesc }, { skipRender: true });
+          const res = await saveDetailEdit({ description: finalDesc }, { skipRender: true });
           state.detailEditingDesc = false;
           state.detailEditPreview = false;
           renderDetailPane();
-          showToast('已更新任务描述');
+          if (!res?.syncError) showToast('已更新任务描述');
         } catch (err) {
           showToast('保存描述失败：' + humanizeWidgetError(err));
         } finally {
@@ -7639,8 +7706,8 @@
       const nextDue = dueBtn.dataset.ctxDue;
       closePopovers();
       try {
-        await patchTaskSafely(task.id, { due: nextDue });
-        showToast(nextDue ? `已调整截止时间至 ${nextDue}` : '已清除截止时间');
+        const res = await patchTaskSafely(task.id, { due: nextDue });
+        if (!res?.syncError) showToast(nextDue ? `已调整截止时间至 ${nextDue}` : '已清除截止时间');
         await refreshState(false);
       } catch (err) { showToast('修改日期失败：' + (err?.message || err)); }
       return;
@@ -7651,8 +7718,8 @@
       const nextStart = startBtn.dataset.ctxStart;
       closePopovers();
       try {
-        await patchTaskSafely(task.id, { startAt: nextStart });
-        showToast(nextStart ? `已设置开始日期为 ${nextStart}` : '已恢复为单天任务');
+        const res = await patchTaskSafely(task.id, { startAt: nextStart });
+        if (!res?.syncError) showToast(nextStart ? `已设置开始日期为 ${nextStart}` : '已恢复为单天任务');
         await refreshState(false);
       } catch (err) { showToast('修改开始日期失败：' + (err?.message || err)); }
       return;

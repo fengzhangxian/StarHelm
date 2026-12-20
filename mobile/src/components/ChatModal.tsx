@@ -521,6 +521,7 @@ function ChatModalInner({
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeId, setActiveId] = useState('');
   const [detail, setDetail] = useState<ChatSessionDetail | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -561,7 +562,11 @@ function ChatModalInner({
       const det = await callbacksRef.current.onGetSession(id);
       if (!mountedRef.current || detailReqSeqRef.current !== seq || activeIdRef.current !== id) return;
       setDetail(det);
-    } catch {}
+      setLoadError(null);
+    } catch (e) {
+      if (!mountedRef.current || detailReqSeqRef.current !== seq || activeIdRef.current !== id) return;
+      setLoadError(e instanceof Error ? e.message : '加载对话详情失败');
+    }
   }, []);
 
   const refreshSessions = useCallback(async (autoPickFirst: boolean) => {
@@ -571,6 +576,7 @@ function ChatModalInner({
       const list = await callbacksRef.current.onListSessions();
       if (!mountedRef.current || seq !== listReqSeqRef.current) return;
       setSessions(list);
+      setLoadError(null);
       const curId = activeIdRef.current;
       if (curId && list.some(s => s.id === curId)) {
         await fetchDetailSafe(curId);
@@ -584,7 +590,10 @@ function ChatModalInner({
         setActiveId(first);
         await fetchDetailSafe(first);
       }
-    } catch {}
+    } catch (e) {
+      if (!mountedRef.current || seq !== listReqSeqRef.current) return;
+      setLoadError(e instanceof Error ? e.message : '加载会话列表失败');
+    }
   }, [online, fetchDetailSafe]);
 
   useEffect(() => {
@@ -674,6 +683,7 @@ function ChatModalInner({
     activeIdRef.current = '';
     setActiveId('');
     setDetail(null);
+    setLoadError(null);
     setInput('');
     setPendingRefs([]);
     setPendingImgs([]);
@@ -714,29 +724,37 @@ function ChatModalInner({
       });
       if (!mountedRef.current) return;
       const nextSess = res?.session;
-      const nextId = nextSess?.id || activeIdRef.current;
+      const nextId = nextSess?.id || sentSessionId;
       if (nextSess || nextId) {
         listReqSeqRef.current++;
       }
       if (res?.queued && nextSess) {
         setSessions(prev => [nextSess, ...prev.filter(s => s.id !== nextSess.id)]);
-        setDetail(prev => (prev && prev.session.id === nextSess.id ? { ...prev, session: { ...prev.session, ...nextSess } } : prev));
+        if (activeIdRef.current === sentSessionId || activeIdRef.current === nextSess.id) {
+          setDetail(prev => (prev && prev.session.id === nextSess.id ? { ...prev, session: { ...prev.session, ...nextSess } } : prev));
+        }
         return;
       }
       if (nextId) {
-        activeIdRef.current = nextId;
-        setActiveId(nextId);
-        // Optimistically render user bubble + running state immediately without risking false send errors.
         if (nextSess) {
           setSessions(prev => [nextSess, ...prev.filter(s => s.id !== nextSess.id)]);
-          setDetail(prev => {
-            const existingMsgs = prev?.session?.id === nextId ? prev.messages || [] : [];
-            const nextMsgs =
-              res?.userMessage && !existingMsgs.some(m => m.id === res.userMessage!.id)
-                ? [...existingMsgs, res.userMessage!]
-                : existingMsgs;
-            return { session: { ...nextSess, running: true }, messages: nextMsgs, running: true };
-          });
+        }
+        // Guard active-view switch so navigating to another session mid-send is never hijacked.
+        if (activeIdRef.current === sentSessionId || activeIdRef.current === nextId) {
+          activeIdRef.current = nextId;
+          setActiveId(nextId);
+          setLoadError(null);
+          // Optimistically render user bubble + running state immediately without risking false send errors.
+          if (nextSess) {
+            setDetail(prev => {
+              const existingMsgs = prev?.session?.id === nextId ? prev.messages || [] : [];
+              const nextMsgs =
+                res?.userMessage && !existingMsgs.some(m => m.id === res.userMessage!.id)
+                  ? [...existingMsgs, res.userMessage!]
+                  : existingMsgs;
+              return { session: { ...nextSess, running: true }, messages: nextMsgs, running: true };
+            });
+          }
         }
         void refreshSessions(false);
       }
@@ -978,6 +996,7 @@ function ChatModalInner({
                 activeIdRef.current = '';
                 setActiveId('');
                 setDetail(null);
+                setLoadError(null);
               }
               const next = await callbacksRef.current.onListSessions();
               if (!mountedRef.current || seq !== listReqSeqRef.current) return;
@@ -1249,6 +1268,34 @@ function ChatModalInner({
                 )}
               </ScrollView>
             </View>
+
+            {loadError ? (
+              <Pressable
+                onPress={() => {
+                  setLoadError(null);
+                  if (sessions.length === 0) {
+                    void refreshSessions(!activeIdRef.current);
+                  } else if (activeIdRef.current) {
+                    void fetchDetailSafe(activeIdRef.current);
+                  } else {
+                    void refreshSessions(false);
+                  }
+                }}
+                style={[
+                  styles.loadErrBanner,
+                  {
+                    backgroundColor: theme.errSoft,
+                    borderBottomColor: theme.border,
+                  },
+                ]}
+              >
+                <Ionicons name="alert-circle-outline" size={15} color={theme.err} />
+                <Text style={[styles.loadErrTxt, { color: theme.err }]} numberOfLines={2}>
+                  加载失败，点击重试{loadError ? `（${loadError}）` : ''}
+                </Text>
+                <Ionicons name="refresh-outline" size={15} color={theme.err} />
+              </Pressable>
+            ) : null}
 
             {/* Messages */}
             <FlatList
@@ -1594,6 +1641,7 @@ function ChatModalInner({
                       if (isRen) return;
                       setSessionsSheetOpen(false);
                       listReqSeqRef.current++;
+                      setLoadError(null);
                       activeIdRef.current = s.id;
                       setActiveId(s.id);
                       void fetchDetailSafe(s.id);
@@ -1854,6 +1902,19 @@ const styles = StyleSheet.create({
     minHeight: 34,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  loadErrBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  loadErrTxt: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: '600',
   },
   msgList: {
     paddingHorizontal: 14,

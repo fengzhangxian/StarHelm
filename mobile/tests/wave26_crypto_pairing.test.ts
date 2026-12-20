@@ -300,6 +300,7 @@ describe('Wave-26 P1 #3: Negotiated request-nonce AAD binding on encrypted HTTP 
           hostX.pub,
           req.tsMs,
           req.nonce,
+          opts.desktopSupportsBindReqNonce,
         );
         const shared = x25519SharedSecret(hostX.priv, decodeB64Url(req.clientXPub));
         sessionKeys = deriveSessionKeys(shared, th);
@@ -379,17 +380,20 @@ describe('Wave-26 P1 #3: Negotiated request-nonce AAD binding on encrypted HTTP 
       desktopSupportsBindReqNonce: true,
       replayFirstResponseOnSecondCall: true,
     });
-    const sess = await client.connect();
-    assert.equal(getSawBindReqNonce(), true, 'HandshakeRequest must advertise bindReqNonce: true');
-    assert.equal(sess.bindReqNonce, true, 'ActiveSession must record bindReqNonce: true');
+    try {
+      const sess = await client.connect();
+      assert.equal(getSawBindReqNonce(), true, 'HandshakeRequest must advertise bindReqNonce: true');
+      assert.equal(sess.bindReqNonce, true, 'ActiveSession must record bindReqNonce: true');
 
-    // First call succeeds with request-nonce-bound AAD
-    const res1 = await client.call<{ call: number }>('mobile.ping', {});
-    assert.equal(res1.call, 1);
+      // First call succeeds with request-nonce-bound AAD
+      const res1 = await client.call<{ call: number }>('mobile.ping', {});
+      assert.equal(res1.call, 1);
 
-    // Second call receives the exact encrypted envelope from call #1 -> MUST fail GCM verification!
-    await assert.rejects(() => client.call('mobile.ping', {}));
-    client.stop();
+      // Second call receives the exact encrypted envelope from call #1 -> MUST fail GCM verification!
+      await assert.rejects(() => client.call('mobile.ping', {}));
+    } finally {
+      client.stop();
+    }
   });
 
   it('rejects encrypted RPC response whose envelope sessionId does not match active session', async () => {
@@ -397,22 +401,28 @@ describe('Wave-26 P1 #3: Negotiated request-nonce AAD binding on encrypted HTTP 
       desktopSupportsBindReqNonce: true,
       tamperResponseSessionId: 'sess-other',
     });
-    await client.connect();
-    await assert.rejects(() => client.call('mobile.ping', {}), /会话标识不匹配/);
-    client.stop();
+    try {
+      await client.connect();
+      await assert.rejects(() => client.call('mobile.ping', {}), /会话标识不匹配/);
+    } finally {
+      client.stop();
+    }
   });
 
   it('remains 100% backward-compatible with legacy desktops returning bindReqNonce: false / omitted', async () => {
     const { client, getSawBindReqNonce } = setupRpcHarness({
       desktopSupportsBindReqNonce: false,
     });
-    const sess = await client.connect();
-    assert.equal(getSawBindReqNonce(), true);
-    assert.equal(sess.bindReqNonce, false);
+    try {
+      const sess = await client.connect();
+      assert.equal(getSawBindReqNonce(), true);
+      assert.equal(sess.bindReqNonce, false);
 
-    const res = await client.call<{ call: number }>('mobile.ping', {});
-    assert.equal(res.call, 1);
-    client.stop();
+      const res = await client.call<{ call: number }>('mobile.ping', {});
+      assert.equal(res.call, 1);
+    } finally {
+      client.stop();
+    }
   });
 });
 

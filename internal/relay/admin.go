@@ -1716,8 +1716,22 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 
 	e.mu.Lock()
 	if e.deleted {
-		e.mu.Unlock()
-		return errSyncSpaceNotFound
+		if e.deleting.Load() {
+			e.mu.Unlock()
+			return errSyncSpaceNotFound
+		}
+		if _, statErr := os.Stat(st.spaceDir(spaceID)); errors.Is(statErr, os.ErrNotExist) {
+			_ = os.Remove(st.spaceAdminMetaPath(spaceID))
+			e.deleting.Store(true)
+			e.mu.Unlock()
+			e.closeAllSubscribers()
+			st.mu.Lock()
+			if st.spaces[spaceID] == e {
+				delete(st.spaces, spaceID)
+			}
+			st.mu.Unlock()
+			return errSyncSpaceNotFound
+		}
 	}
 	e.deleted = true
 	e.deleting.Store(true)
@@ -1737,10 +1751,16 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 		if err := os.Remove(st.spaceAdminMetaPath(spaceID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			metaErr = err
 		}
+	} else {
+		e.deleting.Store(false)
 	}
 	e.mu.Unlock()
 
 	e.closeAllSubscribers()
+
+	if rmErr != nil {
+		return rmErr
+	}
 
 	st.mu.Lock()
 	if st.spaces[spaceID] == e {
@@ -1748,9 +1768,6 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 	}
 	st.mu.Unlock()
 
-	if rmErr != nil {
-		return rmErr
-	}
 	if metaErr != nil {
 		return metaErr
 	}
