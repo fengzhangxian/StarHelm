@@ -5840,6 +5840,44 @@ func (e *Engine) DownloadBlob(ctx context.Context, sha256Hex string) ([]byte, er
 	return plain, nil
 }
 
+// sanitizeAttachmentIDSegment normalizes an attachment TaskID or ID using sanitizeTaskDirName
+// (strictly [a-zA-Z0-9_-]), falling back when the raw input is empty or contains only disallowed characters.
+func sanitizeAttachmentIDSegment(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	cleaned := sanitizeTaskDirName(trimmed)
+	if cleaned == "" || (cleaned == "task" && strings.Trim(trimmed, "._ ") != "task") {
+		return fallback
+	}
+	return cleaned
+}
+
+// sanitizeAttachmentFileName strips volume names and any '/' or '\' path segments from an
+// attachment filename and rejects empty, ".", "..", or separator/control-bearing names.
+func sanitizeAttachmentFileName(name string) string {
+	raw := strings.TrimSpace(name)
+	if vol := filepath.VolumeName(raw); vol != "" {
+		raw = strings.TrimPrefix(raw, vol)
+	}
+	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
+		raw = raw[2:]
+	}
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	raw = strings.TrimRight(raw, "/")
+	if idx := strings.LastIndexByte(raw, '/'); idx >= 0 {
+		raw = raw[idx+1:]
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "." || raw == ".." ||
+		strings.ContainsAny(raw, `/\:`+"\x00") ||
+		filepath.VolumeName(raw) != "" {
+		return "attachment.bin"
+	}
+	return raw
+}
+
 // EnsureAttachmentLocal ensures a task attachment exists locally on disk.
 // If the local file is missing and att.BlobSHA256 is set, it downloads and decrypts the blob
 // atomically into destPath and updates task_attachments.stored_path in SQLite.
@@ -5852,15 +5890,14 @@ func (e *Engine) EnsureAttachmentLocal(ctx context.Context, att domain.Attachmen
 	blobHash := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
 	destPath = strings.TrimSpace(destPath)
 	if destPath == "" && e.store != nil {
-		safeName := filepath.Base(strings.TrimSpace(att.Name))
-		if safeName == "" || safeName == "." || safeName == string(filepath.Separator) {
-			safeName = "attachment.bin"
+		safeName := sanitizeAttachmentFileName(att.Name)
+		safeTask := sanitizeAttachmentIDSegment(att.TaskID, "misc")
+		safeID := sanitizeAttachmentIDSegment(att.ID, "att")
+		baseDir := filepath.Clean(filepath.Join(e.store.RootDir(), "attachments"))
+		destPath = filepath.Clean(filepath.Join(baseDir, safeTask, safeID+"_"+safeName))
+		if !strings.HasPrefix(destPath, baseDir+string(filepath.Separator)) {
+			return "", fmt.Errorf("sync: attachment destination escapes attachments dir: %q", destPath)
 		}
-		safeTask := filepath.Base(strings.TrimSpace(att.TaskID))
-		if safeTask == "" || safeTask == "." {
-			safeTask = "misc"
-		}
-		destPath = filepath.Join(e.store.RootDir(), "attachments", safeTask, att.ID+"_"+safeName)
 	}
 	if destPath == "" {
 		return "", errors.New("sync: attachment destination path is empty")

@@ -1947,17 +1947,42 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, err
 			}
 			screen := ""
+			var seq uint64
 			if mp, ok := resp.Data.(map[string]any); ok {
 				if sv, ok := mp["screen"].(string); ok {
 					screen = sv
 				}
+				switch v := mp["seq"].(type) {
+				case uint64:
+					seq = v
+				case int64:
+					if v > 0 {
+						seq = uint64(v)
+					}
+				case int:
+					if v > 0 {
+						seq = uint64(v)
+					}
+				case float64:
+					if v > 0 {
+						seq = uint64(v)
+					}
+				case json.Number:
+					if iv, nErr := v.Int64(); nErr == nil && iv > 0 {
+						seq = uint64(iv)
+					}
+				}
 			}
-			return map[string]any{
+			out := map[string]any{
 				"ok":             true,
 				"screen":         screen,
 				"remoteHostId":   remote.OwnerHostID,
 				"remoteHostName": remote.OwnerName,
-			}, nil
+			}
+			if seq > 0 {
+				out["seq"] = seq
+			}
+			return out, nil
 		}
 		verBefore := s.sched.CurrentStateVersion()
 		tCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
@@ -1966,7 +1991,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
-		resp := map[string]any{"ok": true, "screen": screen}
+		var seq uint64
+		if screen != "" {
+			if connect.IsIncomingPeerRPC(ctx) || connect.IsIncomingConnectRPC(ctx) {
+				_, seq = s.sched.GetLiveOrStoredScreenReadOnly(ctx, p.TaskID)
+			} else if alignedScr, alignedSeq := s.sched.GetLiveOrStoredScreenWithSeq(ctx, p.TaskID); alignedScr != "" {
+				screen = alignedScr
+				seq = alignedSeq
+			}
+		}
+		resp := map[string]any{"ok": true, "screen": screen, "seq": seq}
 		if verAfter := s.sched.CurrentStateVersion(); verAfter > verBefore {
 			if tk, tErr := s.store.GetTaskMeta(ctx, p.TaskID); tErr == nil && tk != nil {
 				resp["task"] = tk

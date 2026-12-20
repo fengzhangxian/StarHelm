@@ -52,7 +52,7 @@ interface CodeReviewDetailScreenProps {
   onBack: () => void;
   onLoadDiff: () => void;
   onLoadFileDiff: (filePath: string) => Promise<string>;
-  onSaveDraft: (summary: string, findings: CodeReviewFinding[]) => Promise<void>;
+  onSaveDraft: (itemId: string, summary: string, findings: CodeReviewFinding[]) => Promise<void>;
   onRerun: (extraInstruction?: string) => Promise<void>;
   onStop: () => Promise<void>;
   onDismiss: () => Promise<void>;
@@ -372,6 +372,8 @@ export function CodeReviewDetailScreen({
   // Dirty draft guard so background refreshes don't overwrite active edits
   const dirtyRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftSaveSeqRef = useRef(0);
+  const submitInFlightRef = useRef(false);
   const lastItemIdRef = useRef(item.id);
   const insets = useSafeAreaInsets();
   const { openFilePreview } = usePreviewActions();
@@ -404,6 +406,12 @@ export function CodeReviewDetailScreen({
   useEffect(() => {
     if (lastItemIdRef.current !== item.id) {
       lastItemIdRef.current = item.id;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      draftSaveSeqRef.current += 1;
+      fileDiffSeqRef.current += 1;
       dirtyRef.current = false;
       setSummary(item.summary || '');
       setFindings(item.findings || []);
@@ -413,6 +421,7 @@ export function CodeReviewDetailScreen({
       setSelectedFile(item.files?.[0]?.path || '');
       setFileDiffCache({});
       setFileDiffErr('');
+      setFileDiffLoading(false);
       setTab('review');
       return;
     }
@@ -424,7 +433,12 @@ export function CodeReviewDetailScreen({
 
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      draftSaveSeqRef.current += 1;
+      fileDiffSeqRef.current += 1;
     };
   }, []);
 
@@ -449,13 +463,23 @@ export function CodeReviewDetailScreen({
   }, [onBack, findingEditor, rerunSheetOpen, moreSheetOpen]);
 
   const scheduleDraftSave = (nextSummary: string, nextFindings: CodeReviewFinding[]) => {
+    const capturedId = item.id;
+    const seq = ++draftSaveSeqRef.current;
     dirtyRef.current = true;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
-      void onSaveDraft(nextSummary, nextFindings)
+      if (!mountedRef.current || seq !== draftSaveSeqRef.current || lastItemIdRef.current !== capturedId) {
+        return;
+      }
+      void onSaveDraft(capturedId, nextSummary, nextFindings)
         .then(() => {
-          dirtyRef.current = false;
+          if (mountedRef.current && seq === draftSaveSeqRef.current && lastItemIdRef.current === capturedId) {
+            dirtyRef.current = false;
+          }
         })
         .catch(() => {});
     }, 800);
@@ -618,21 +642,40 @@ export function CodeReviewDetailScreen({
     });
 
   const confirmAndSubmit = (op: 'PASS' | 'COMMENT_ONLY' | 'NOT_PASS', asDraft = false) => {
-    if ((!canSubmit && !(canEditOpinion && op === 'COMMENT_ONLY')) || submitting) return;
+    if ((!canSubmit && !(canEditOpinion && op === 'COMMENT_ONLY')) || submitting || submitInFlightRef.current) {
+      return;
+    }
+    submitInFlightRef.current = true;
+    const capturedId = item.id;
     const submitFindings = buildSubmitFindings();
-    if (asDraft) {
-      void (async () => {
+
+    const executeSubmit = async (submitAsDraft: boolean) => {
+      try {
         if (saveTimerRef.current) {
           clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
         }
-        dirtyRef.current = false;
-        const ok = await onSubmit(op, summary.trim(), submitFindings, { commentFormat, asDraft: true });
-        if (ok) {
+        const submitSeq = ++draftSaveSeqRef.current;
+        const ok = await onSubmit(op, summary.trim(), submitFindings, {
+          commentFormat,
+          asDraft: submitAsDraft,
+        });
+        if (ok && mountedRef.current && lastItemIdRef.current === capturedId) {
+          if (draftSaveSeqRef.current === submitSeq) {
+            dirtyRef.current = false;
+          }
           setRepublishIds({});
           Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         }
-      })();
+      } catch {
+        // Caller handles user-facing error alerts
+      } finally {
+        submitInFlightRef.current = false;
+      }
+    };
+
+    if (asDraft) {
+      void executeSubmit(true);
       return;
     }
 
@@ -666,27 +709,30 @@ export function CodeReviewDetailScreen({
       msg = `将向云效发布${pendingPublishCnt > 0 ? ` ${pendingPublishCnt} 条意见与` : ''}评审总结（不阻塞合并）。`;
     }
 
-    Alert.alert(title, msg, [
-      { text: '取消', style: 'cancel' },
-      {
-        text: op === 'NOT_PASS' ? '确认不通过' : '确认提交',
-        style: op === 'NOT_PASS' ? 'destructive' : 'default',
-        onPress: () => {
-          void (async () => {
-            if (saveTimerRef.current) {
-              clearTimeout(saveTimerRef.current);
-              saveTimerRef.current = null;
-            }
-            dirtyRef.current = false;
-            const ok = await onSubmit(op, summary.trim(), submitFindings, { commentFormat, asDraft: false });
-            if (ok) {
-              setRepublishIds({});
-              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-            }
-          })();
+    let settled = false;
+    const releaseOnCancel = () => {
+      if (settled) return;
+      settled = true;
+      submitInFlightRef.current = false;
+    };
+
+    Alert.alert(
+      title,
+      msg,
+      [
+        { text: '取消', style: 'cancel', onPress: releaseOnCancel },
+        {
+          text: op === 'NOT_PASS' ? '确认不通过' : '确认提交',
+          style: op === 'NOT_PASS' ? 'destructive' : 'default',
+          onPress: () => {
+            if (settled) return;
+            settled = true;
+            void executeSubmit(false);
+          },
         },
-      },
-    ]);
+      ],
+      { cancelable: true, onDismiss: releaseOnCancel },
+    );
   };
 
   const saveFindingEditor = () => {

@@ -4215,8 +4215,7 @@ body.is-pointer-dragging .sidebar .row-item { pointer-events: none; }
 [data-mode="light"] .dock-overlay { background: rgba(15, 23, 42, 0.30); }
 .dock-overlay.open { opacity: 1; pointer-events: auto; visibility: visible; }
 
-.dock-sheet,
-#dockOverlay .dock-sheet {
+.dock-sheet {
   width: min(1020px, 100%); max-height: calc(100% - 16px); overflow: hidden; border-radius: 12px; padding: 0;
   background: var(--surf-modal);
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
@@ -4226,7 +4225,8 @@ body.is-pointer-dragging .sidebar .row-item { pointer-events: none; }
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease-out;
   contain: layout style;
 }
-.dock-overlay.open .dock-sheet { transform: none; opacity: 1; will-change: auto; }
+.dock-overlay.open .dock-sheet,
+#dockOverlay.open .dock-sheet { transform: none; opacity: 1; will-change: auto; }
 .dock-hd { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 16px 11px; border-bottom: 1px solid var(--line); }
 .dock-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 .dock-hd-l { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: calc(13.5px * var(--font-scale, 1)); font-weight: 600; }

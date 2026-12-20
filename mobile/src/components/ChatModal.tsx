@@ -512,6 +512,9 @@ function ChatModalInner({
   const initialLoadedRef = useRef(false);
   const activeIdRef = useRef('');
   const detailReqSeqRef = useRef(0);
+  const listReqSeqRef = useRef(0);
+  const sendingRef = useRef(false);
+  const queueOpInFlightRef = useRef(false);
   const refSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refSearchSeqRef = useRef(0);
 
@@ -545,6 +548,8 @@ function ChatModalInner({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      listReqSeqRef.current++;
+      detailReqSeqRef.current++;
       if (refSearchTimerRef.current) clearTimeout(refSearchTimerRef.current);
     };
   }, []);
@@ -561,9 +566,10 @@ function ChatModalInner({
 
   const refreshSessions = useCallback(async (autoPickFirst: boolean) => {
     if (!online) return;
+    const seq = ++listReqSeqRef.current;
     try {
       const list = await callbacksRef.current.onListSessions();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== listReqSeqRef.current) return;
       setSessions(list);
       const curId = activeIdRef.current;
       if (curId && list.some(s => s.id === curId)) {
@@ -664,6 +670,7 @@ function ChatModalInner({
   const handleNewChat = () => {
     Haptics.selectionAsync().catch(() => {});
     detailReqSeqRef.current++;
+    listReqSeqRef.current++;
     activeIdRef.current = '';
     setActiveId('');
     setDetail(null);
@@ -676,24 +683,27 @@ function ChatModalInner({
 
   const handleSend = async (overrideText?: string, queueMode?: 'now' | 'queue') => {
     const text = (overrideText !== undefined ? overrideText : input).trim();
-    if ((!text && pendingImgs.length === 0) || sending || !online) return;
-    Haptics.selectionAsync().catch(() => {});
+    if ((!text && pendingImgs.length === 0) || sendingRef.current || sending || !online) return;
+    sendingRef.current = true;
     const resolvedMode: 'now' | 'queue' = queueMode || (isRunning || queuedMessages.length > 0 ? 'queue' : 'now');
+    const sentSessionId = activeIdRef.current;
     const refsSnapshot = [...pendingRefs];
     const imgsSnapshot = [...pendingImgs];
-    const atts = imgsSnapshot.map(i => ({
-      name: i.name,
-      mimeType: i.mimeType,
-      dataBase64: i.dataBase64,
-    }));
-    setSending(true);
-    setInput('');
-    setPendingRefs([]);
-    setPendingImgs([]);
-    if (resolvedMode === 'now') nearBottomRef.current = true;
     try {
+      Haptics.selectionAsync().catch(() => {});
+      const atts = imgsSnapshot.map(i => ({
+        name: i.name,
+        mimeType: i.mimeType,
+        dataBase64: i.dataBase64,
+      }));
+      setSending(true);
+      setInput('');
+      setPendingRefs([]);
+      setPendingImgs([]);
+      if (resolvedMode === 'now') nearBottomRef.current = true;
+      listReqSeqRef.current++;
       const res = await callbacksRef.current.onSendMessage({
-        sessionId: activeIdRef.current || '',
+        sessionId: sentSessionId || '',
         content: text,
         attachments: atts,
         refs: refsSnapshot,
@@ -705,6 +715,9 @@ function ChatModalInner({
       if (!mountedRef.current) return;
       const nextSess = res?.session;
       const nextId = nextSess?.id || activeIdRef.current;
+      if (nextSess || nextId) {
+        listReqSeqRef.current++;
+      }
       if (res?.queued && nextSess) {
         setSessions(prev => [nextSess, ...prev.filter(s => s.id !== nextSess.id)]);
         setDetail(prev => (prev && prev.session.id === nextSess.id ? { ...prev, session: { ...prev.session, ...nextSess } } : prev));
@@ -729,11 +742,14 @@ function ChatModalInner({
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      setInput(text);
-      setPendingRefs(refsSnapshot);
-      setPendingImgs(imgsSnapshot);
+      if (mountedRef.current && activeIdRef.current === sentSessionId) {
+        setInput(text);
+        setPendingRefs(refsSnapshot);
+        setPendingImgs(imgsSnapshot);
+      }
       Alert.alert(resolvedMode === 'queue' ? '加入队列失败' : '发送失败', e instanceof Error ? e.message : String(e));
     } finally {
+      sendingRef.current = false;
       if (mountedRef.current) setSending(false);
     }
   };
@@ -747,63 +763,78 @@ function ChatModalInner({
   const handleSaveQueuedEdit = async (qid: string) => {
     const cur = activeIdRef.current;
     const clean = editingQueuedText.trim();
-    if (!cur || !clean || !callbacksRef.current.onUpdateQueuedMessage) return;
+    if (!cur || !clean || !callbacksRef.current.onUpdateQueuedMessage || queueOpInFlightRef.current) return;
+    queueOpInFlightRef.current = true;
     setEditingQueuedId('');
     setEditingQueuedText('');
     try {
       const updated = await callbacksRef.current.onUpdateQueuedMessage(cur, qid, clean);
       applyQueueSession(updated);
     } catch (e) {
-      Alert.alert('修改失败', e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) Alert.alert('修改失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      queueOpInFlightRef.current = false;
     }
   };
 
   const handleMoveQueued = async (qid: string, delta: -1 | 1) => {
     const cur = activeIdRef.current;
-    if (!cur || !callbacksRef.current.onReorderQueuedMessages) return;
+    if (!cur || !callbacksRef.current.onReorderQueuedMessages || queueOpInFlightRef.current) return;
     const ids = queuedMessages.map(m => m.id);
     const idx = ids.indexOf(qid);
     const nextIdx = idx + delta;
     if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
     [ids[idx], ids[nextIdx]] = [ids[nextIdx], ids[idx]];
+    queueOpInFlightRef.current = true;
     try {
       const updated = await callbacksRef.current.onReorderQueuedMessages(cur, ids);
       applyQueueSession(updated);
     } catch (e) {
-      Alert.alert('排序失败', e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) Alert.alert('排序失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      queueOpInFlightRef.current = false;
     }
   };
 
   const handleRemoveQueued = async (qid: string) => {
     const cur = activeIdRef.current;
-    if (!cur || !callbacksRef.current.onRemoveQueuedMessage) return;
+    if (!cur || !callbacksRef.current.onRemoveQueuedMessage || queueOpInFlightRef.current) return;
+    queueOpInFlightRef.current = true;
     try {
       const updated = await callbacksRef.current.onRemoveQueuedMessage(cur, qid);
       applyQueueSession(updated);
     } catch (e) {
-      Alert.alert('移除失败', e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) Alert.alert('移除失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      queueOpInFlightRef.current = false;
     }
   };
 
   const handleClearQueued = async () => {
     const cur = activeIdRef.current;
-    if (!cur || !callbacksRef.current.onClearQueuedMessages) return;
+    if (!cur || !callbacksRef.current.onClearQueuedMessages || queueOpInFlightRef.current) return;
+    queueOpInFlightRef.current = true;
     try {
       const updated = await callbacksRef.current.onClearQueuedMessages(cur);
       applyQueueSession(updated);
     } catch (e) {
-      Alert.alert('清空失败', e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) Alert.alert('清空失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      queueOpInFlightRef.current = false;
     }
   };
 
   const handleSendQueuedNow = async (qid: string) => {
     const cur = activeIdRef.current;
-    if (!cur || !callbacksRef.current.onSendQueuedNow) return;
+    if (!cur || !callbacksRef.current.onSendQueuedNow || queueOpInFlightRef.current) return;
+    queueOpInFlightRef.current = true;
     nearBottomRef.current = true;
+    listReqSeqRef.current++;
     try {
       const res = await callbacksRef.current.onSendQueuedNow(cur, qid);
       if (!mountedRef.current) return;
       if (res?.session) {
+        listReqSeqRef.current++;
         const nextSess = { ...res.session, running: true };
         setSessions(prev => prev.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s)));
         setDetail(prev => {
@@ -817,7 +848,9 @@ function ChatModalInner({
       }
       void refreshSessions(false);
     } catch (e) {
-      Alert.alert('立即发送失败', e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) Alert.alert('立即发送失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      queueOpInFlightRef.current = false;
     }
   };
 
@@ -934,19 +967,25 @@ function ChatModalInner({
         text: '删除',
         style: 'destructive',
         onPress: () => {
+          listReqSeqRef.current++;
           void callbacksRef.current
             .onDeleteSession(sess.id)
             .then(async () => {
               if (!mountedRef.current) return;
+              const seq = ++listReqSeqRef.current;
               if (activeIdRef.current === sess.id) {
+                detailReqSeqRef.current++;
                 activeIdRef.current = '';
                 setActiveId('');
                 setDetail(null);
               }
               const next = await callbacksRef.current.onListSessions();
-              if (mountedRef.current) setSessions(next);
+              if (!mountedRef.current || seq !== listReqSeqRef.current) return;
+              setSessions(next);
             })
-            .catch(e => Alert.alert('删除失败', e instanceof Error ? e.message : String(e)));
+            .catch(e => {
+              if (mountedRef.current) Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
+            });
         },
       },
     ]);
@@ -1244,11 +1283,16 @@ function ChatModalInner({
                       {STARTER_PROMPTS.map((st, idx) => (
                         <Pressable
                           key={idx}
+                          disabled={sending}
                           onPress={() => {
+                            if (sendingRef.current) return;
                             if (st.autoSend) void handleSend(st.text);
                             else setInput(st.text);
                           }}
-                          style={[styles.starterChip, { backgroundColor: theme.card, borderColor: theme.border }]}
+                          style={[
+                            styles.starterChip,
+                            { backgroundColor: theme.card, borderColor: theme.border, opacity: sending ? 0.6 : 1 },
+                          ]}
                         >
                           <Text style={{ color: theme.text1, fontSize: 12.5 }}>{st.label}</Text>
                         </Pressable>
@@ -1549,6 +1593,7 @@ function ChatModalInner({
                     onPress={() => {
                       if (isRen) return;
                       setSessionsSheetOpen(false);
+                      listReqSeqRef.current++;
                       activeIdRef.current = s.id;
                       setActiveId(s.id);
                       void fetchDetailSafe(s.id);

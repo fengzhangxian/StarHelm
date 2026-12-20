@@ -4935,10 +4935,10 @@ export default function App() {
               );
               return res?.file?.diff || '';
             }}
-            onSaveDraft={async (summary, findings) => {
-              if (!clientRef.current || !selectedCR) return;
+            onSaveDraft={async (itemId, summary, findings) => {
+              if (!clientRef.current || !itemId) return;
               await clientRef.current.call('mobile.saveCodeReviewDraft', {
-                id: selectedCR.id,
+                id: itemId,
                 summary,
                 findings,
               });

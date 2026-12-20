@@ -257,7 +257,6 @@ func (w *WorkspaceManager) EnsureAttachmentAvailable(ctx context.Context, att do
 		if got := hex.EncodeToString(sum[:]); got != blobSHA {
 			return "", fmt.Errorf("附件摘要校验失败：期望 %s 实际 %s", blobSHA, got)
 		}
-		_ = os.Chmod(destPath, 0o644)
 		tmpFile, err := os.CreateTemp(destDir, ".hydrate-*.tmp")
 		if err != nil {
 			return "", err

@@ -1074,17 +1074,23 @@ export const TasksScreen = React.memo(function TasksScreen({
   const hoverStationRef = useRef<string | null>(null);
   const railAnim = useRef(new Animated.Value(0)).current;
   const uiTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const mountedRef = useRef(true);
+  const batchBusyRef = useRef(false);
+  const postponingOverdueRef = useRef(false);
+  const postponingIdsRef = useRef<Set<string>>(new Set());
 
   const scheduleUiTimer = useCallback((fn: () => void, ms: number) => {
     const id = setTimeout(() => {
       uiTimersRef.current.delete(id);
-      fn();
+      if (mountedRef.current) fn();
     }, ms);
     uiTimersRef.current.add(id);
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       for (const t of uiTimersRef.current) clearTimeout(t);
       uiTimersRef.current.clear();
     };
@@ -1431,8 +1437,6 @@ export const TasksScreen = React.memo(function TasksScreen({
   selectedIdsRef.current = selectedIds;
   const selectedTaskListRef = useRef(selectedTaskList);
   selectedTaskListRef.current = selectedTaskList;
-  const postponingBatchRef = useRef(postponingBatch);
-  postponingBatchRef.current = postponingBatch;
 
   const handleScrollBeginDrag = useCallback(() => {
     if (swipedTaskIdRef.current) setSwipedTaskId('');
@@ -1476,22 +1480,123 @@ export const TasksScreen = React.memo(function TasksScreen({
 
   const handlePostponeOverdue = useCallback(
     (overdueIds: string[]) => {
-      if (!onPostponeTasks || postponingBatchRef.current || overdueIds.length === 0) return;
+      if (!onPostponeTasks || postponingOverdueRef.current || overdueIds.length === 0) return;
+      postponingOverdueRef.current = true;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       setPostponingBatch(true);
-      void Promise.resolve(onPostponeTasks(overdueIds, '已逾期')).finally(() => {
-        setPostponingBatch(false);
-      });
+      void (async () => {
+        try {
+          await onPostponeTasks(overdueIds, '已逾期');
+        } catch {
+          // Caller handles user-facing error reporting
+        } finally {
+          postponingOverdueRef.current = false;
+          if (mountedRef.current) setPostponingBatch(false);
+        }
+      })();
     },
     [onPostponeTasks],
   );
 
   const handlePostponeSingle = useCallback(
     (taskId: string) => {
-      if (!onPostponeTasks) return;
-      void onPostponeTasks([taskId]);
+      if (!onPostponeTasks || !taskId || postponingIdsRef.current.has(taskId)) return;
+      postponingIdsRef.current.add(taskId);
+      void (async () => {
+        try {
+          await onPostponeTasks([taskId]);
+        } catch {
+          // Caller handles user-facing error reporting
+        } finally {
+          postponingIdsRef.current.delete(taskId);
+        }
+      })();
     },
     [onPostponeTasks],
+  );
+
+  const handleBatchSetDue = useCallback(
+    async (targetDate: string) => {
+      if (!onBatchSetDue || batchBusyRef.current) return;
+      const ids = selectedTaskListRef.current.map(t => t.id);
+      if (ids.length === 0) return;
+      batchBusyRef.current = true;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      setBatchBusy(true);
+      try {
+        await onBatchSetDue(ids, targetDate);
+        if (mountedRef.current) exitSelectMode();
+      } catch {
+        // Caller handles user-facing error alerts
+      } finally {
+        batchBusyRef.current = false;
+        if (mountedRef.current) setBatchBusy(false);
+      }
+    },
+    [onBatchSetDue, exitSelectMode],
+  );
+
+  const handleBatchComplete = useCallback(() => {
+    if (!onBatchCompleteTasks || batchBusyRef.current) return;
+    const ids = selectedTaskListRef.current.map(t => t.id);
+    if (ids.length === 0) return;
+    batchBusyRef.current = true;
+    let settled = false;
+    const releaseOnCancel = () => {
+      if (settled) return;
+      settled = true;
+      batchBusyRef.current = false;
+    };
+    Alert.alert(
+      '批量标记完成',
+      `确认将选中的 ${ids.length} 项任务移入已完成？`,
+      [
+        { text: '取消', style: 'cancel', onPress: releaseOnCancel },
+        {
+          text: '标记完成',
+          onPress: () => {
+            if (settled) return;
+            settled = true;
+            void (async () => {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+              if (mountedRef.current) setBatchBusy(true);
+              try {
+                await onBatchCompleteTasks(ids);
+                if (mountedRef.current) exitSelectMode();
+              } catch {
+                // Caller handles user-facing error alerts
+              } finally {
+                batchBusyRef.current = false;
+                if (mountedRef.current) setBatchBusy(false);
+              }
+            })();
+          },
+        },
+      ],
+      { cancelable: true, onDismiss: releaseOnCancel },
+    );
+  }, [onBatchCompleteTasks, exitSelectMode]);
+
+  const handleBatchSetPriority = useCallback(
+    async (priority: number) => {
+      if (!onBatchSetPriority || batchBusyRef.current) return;
+      const ids = selectedTaskListRef.current.map(t => t.id);
+      if (ids.length === 0) return;
+      batchBusyRef.current = true;
+      setBatchPrioSheetOpen(false);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      setBatchBusy(true);
+      try {
+        await onBatchSetPriority(ids, priority);
+        if (mountedRef.current) exitSelectMode();
+      } catch {
+        // Caller handles user-facing error alerts
+      } finally {
+        batchBusyRef.current = false;
+        if (mountedRef.current) setBatchBusy(false);
+      }
+    },
+    [onBatchSetPriority, exitSelectMode],
   );
 
   const handleDispatchFromRow = useCallback(
@@ -2376,6 +2481,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 <Pressable
                   disabled={!online || batchBusy}
                   onPress={() => {
+                    if (batchBusyRef.current) return;
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
                     const targets = [...selectedTaskList];
                     exitSelectMode();
@@ -2391,19 +2497,8 @@ export const TasksScreen = React.memo(function TasksScreen({
 
                 <Pressable
                   disabled={!canMutate || batchBusy || !onBatchSetDue}
-                  onPress={async () => {
-                    if (!onBatchSetDue || batchBusy) return;
-                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                    setBatchBusy(true);
-                    try {
-                      await onBatchSetDue(
-                        selectedTaskList.map(t => t.id),
-                        formatYmdLocal(new Date()),
-                      );
-                      exitSelectMode();
-                    } finally {
-                      setBatchBusy(false);
-                    }
+                  onPress={() => {
+                    void handleBatchSetDue(formatYmdLocal(new Date()));
                   }}
                   style={[styles.batchBtn, { backgroundColor: theme.sub }]}
                 >
@@ -2415,19 +2510,8 @@ export const TasksScreen = React.memo(function TasksScreen({
 
                 <Pressable
                   disabled={!canMutate || batchBusy || !onBatchSetDue}
-                  onPress={async () => {
-                    if (!onBatchSetDue || batchBusy) return;
-                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                    setBatchBusy(true);
-                    try {
-                      await onBatchSetDue(
-                        selectedTaskList.map(t => t.id),
-                        formatYmdLocal(addDaysLocalDate(new Date(), 1)),
-                      );
-                      exitSelectMode();
-                    } finally {
-                      setBatchBusy(false);
-                    }
+                  onPress={() => {
+                    void handleBatchSetDue(formatYmdLocal(addDaysLocalDate(new Date(), 1)));
                   }}
                   style={[styles.batchBtn, { backgroundColor: theme.sub }]}
                 >
@@ -2440,6 +2524,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 <Pressable
                   disabled={!canMutate || batchBusy || !onBatchSetPriority}
                   onPress={() => {
+                    if (batchBusyRef.current) return;
                     Haptics.selectionAsync().catch(() => {});
                     setBatchPrioSheetOpen(true);
                   }}
@@ -2453,26 +2538,7 @@ export const TasksScreen = React.memo(function TasksScreen({
 
                 <Pressable
                   disabled={!canMutate || batchBusy || !onBatchCompleteTasks}
-                  onPress={() => {
-                    if (!onBatchCompleteTasks || batchBusy) return;
-                    const ids = selectedTaskList.map(t => t.id);
-                    Alert.alert('批量标记完成', `确认将选中的 ${ids.length} 项任务移入已完成？`, [
-                      { text: '取消', style: 'cancel' },
-                      {
-                        text: '标记完成',
-                        onPress: async () => {
-                          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-                          setBatchBusy(true);
-                          try {
-                            await onBatchCompleteTasks(ids);
-                            exitSelectMode();
-                          } finally {
-                            setBatchBusy(false);
-                          }
-                        },
-                      },
-                    ]);
-                  }}
+                  onPress={handleBatchComplete}
                   style={[styles.batchBtn, { backgroundColor: theme.okSoft }]}
                 >
                   <Ionicons name="checkmark-done-outline" size={15} color={theme.ok} />
@@ -2809,20 +2875,8 @@ export const TasksScreen = React.memo(function TasksScreen({
               <Pressable
                 key={opt.val}
                 disabled={batchBusy}
-                onPress={async () => {
-                  if (!onBatchSetPriority || batchBusy) return;
-                  setBatchPrioSheetOpen(false);
-                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                  setBatchBusy(true);
-                  try {
-                    await onBatchSetPriority(
-                      selectedTaskList.map(t => t.id),
-                      opt.val,
-                    );
-                    exitSelectMode();
-                  } finally {
-                    setBatchBusy(false);
-                  }
+                onPress={() => {
+                  void handleBatchSetPriority(opt.val);
                 }}
                 style={[
                   styles.sheetOptRow,

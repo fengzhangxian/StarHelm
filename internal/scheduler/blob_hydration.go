@@ -231,8 +231,9 @@ func writeBytesAtomically(dir, destPath string, data []byte) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	_ = os.Chmod(destPath, 0o644)
+	_ = os.Chmod(tmpPath, 0o644)
 	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Chmod(destPath, 0o644)
 		_ = os.Remove(destPath)
 		if err2 := os.Rename(tmpPath, destPath); err2 != nil {
 			_ = os.Remove(tmpPath)
@@ -709,7 +710,7 @@ func (s *Scheduler) hydrateSourceMediaFromBlob(ctx context.Context, taskID strin
 	destPath := chooseSourceMediaFilePath(mediaDir, m.ID, m.Name, m.MimeType, blobSHA)
 
 	// Fast path: already hydrated on disk at canonical destination with matching SHA-256.
-	if info, err := os.Stat(destPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+	if info, err := os.Stat(destPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxSourceMediaUploadBytes {
 		if existingBytes, rErr := os.ReadFile(destPath); rErr == nil && sha256HexBytes(existingBytes) == blobSHA {
 			m.LocalPath = destPath
 			m.SizeBytes = int64(len(existingBytes))

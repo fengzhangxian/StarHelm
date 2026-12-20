@@ -323,10 +323,14 @@ func TestWave25HostTunnelProxyMaxBytesWithBogusUpgrade(t *testing.T) {
 	hostIDObj := newTestIdentity(t)
 	deviceIDObj := newTestIdentity(t)
 
-	var backendReceived atomic.Int64
+	var backendMu sync.Mutex
+	backendByCase := make(map[string]int64)
 	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n, _ := io.Copy(io.Discard, r.Body)
-		backendReceived.Add(n)
+		caseKey := r.Header.Get("X-Wave25-Case")
+		backendMu.Lock()
+		backendByCase[caseKey] += n
+		backendMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
@@ -366,7 +370,6 @@ func TestWave25HostTunnelProxyMaxBytesWithBogusUpgrade(t *testing.T) {
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			backendReceived.Store(0)
 			// Use a streaming reader with ContentLength == -1 so MaxBytesReader itself (not just ContentLength pre-check) is enforced.
 			oversize := int64(connectproto.MaxHTTPBodyBytes) + 128*1024
 			streamBody := &wave25CountingReader{remaining: oversize}
@@ -377,6 +380,7 @@ func TestWave25HostTunnelProxyMaxBytesWithBogusUpgrade(t *testing.T) {
 			}
 			req.ContentLength = -1
 			req.Header.Set("Upgrade", tc.upgradeHeader)
+			req.Header.Set("X-Wave25-Case", tc.name)
 			signEdge(req, fmt.Sprintf("wave25-upgrade-%d", i))
 
 			resp, err := ts.Client().Do(req)
@@ -389,7 +393,10 @@ func TestWave25HostTunnelProxyMaxBytesWithBogusUpgrade(t *testing.T) {
 			if resp.StatusCode != http.StatusRequestEntityTooLarge {
 				t.Fatalf("expected 413 Request Entity Too Large with Upgrade=%q, got %d body=%s", tc.upgradeHeader, resp.StatusCode, string(raw))
 			}
-			if got := backendReceived.Load(); got > connectproto.MaxHTTPBodyBytes {
+			backendMu.Lock()
+			got := backendByCase[tc.name]
+			backendMu.Unlock()
+			if got > connectproto.MaxHTTPBodyBytes {
 				t.Fatalf("backend received %d bytes (> %d ceiling) despite MaxBytesReader", got, connectproto.MaxHTTPBodyBytes)
 			}
 		})

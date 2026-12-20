@@ -1547,6 +1547,19 @@ func (s *Scheduler) resetSentScreenLocked(taskID string) {
 	delete(s.pendingScreenEmit, taskID)
 }
 
+// resetSentScreenDiffLocked clears delta/dock diff trackers and pending flush timers for taskID
+// while preserving s.lastSentSeq[taskID] so sequence numbers remain strictly monotonic across focus switches.
+func (s *Scheduler) resetSentScreenDiffLocked(taskID string) {
+	delete(s.lastSentMainHash, taskID)
+	delete(s.lastSentScreen, taskID)
+	delete(s.lastSentLineCount, taskID)
+	if tm := s.screenFlushTimers[taskID]; tm != nil {
+		tm.Stop()
+		delete(s.screenFlushTimers, taskID)
+	}
+	delete(s.pendingScreenEmit, taskID)
+}
+
 func (s *Scheduler) clearAllSentScreensLocked() {
 	clear(s.lastSentMainHash)
 	clear(s.lastSentScreen)
@@ -4280,40 +4293,52 @@ func (s *Scheduler) clearReattachBackoff(taskID string) {
 // flushes any cached screen snapshot, or triggers a non-blocking silent catch-up sync for external sessions.
 func (s *Scheduler) SetFocusedTask(ctx context.Context, taskID string) {
 	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		s.mu.Lock()
+		s.focusedTaskID = ""
+		s.mu.Unlock()
+		return
+	}
+
+	// Acquire per-task screen emit lock OUTSIDE s.mu (matching handleAgentEvent & flushPendingTermScreen)
+	// so diff reset, monotonic seq advancement, and task:screen emit are strictly serialized per task.
+	emitMu := s.taskScreenEmitMu(taskID)
+	emitMu.Lock()
+	defer emitMu.Unlock()
+
 	s.mu.Lock()
 	s.focusedTaskID = taskID
 	delete(s.focusSkipSeq, taskID)
-	s.resetSentScreenLocked(taskID)
+	s.resetSentScreenDiffLocked(taskID)
 	bg := s.bgCtx
 	sess := s.sessions[taskID]
 	cachedPicker := s.livePickerScreens[taskID]
 	cachedLive := s.liveScreens[taskID]
+	var emitScr string
 	var focusSeq uint64
 	if sess != nil {
-		if scr := cachedPicker; scr != "" {
-			focusSeq = s.lastSentSeq[taskID] + 1
-			s.lastSentSeq[taskID] = focusSeq
-			s.lastSentScreen[taskID] = scr
-			s.lastSentLineCount[taskID] = strings.Count(scr, "\n")
+		if cachedPicker != "" {
+			emitScr = cachedPicker
 		} else if cachedLive != "" {
+			emitScr = cachedLive
+		}
+		if emitScr != "" {
 			focusSeq = s.lastSentSeq[taskID] + 1
 			s.lastSentSeq[taskID] = focusSeq
-			s.lastSentScreen[taskID] = cachedLive
-			s.lastSentLineCount[taskID] = strings.Count(cachedLive, "\n")
+			s.lastSentScreen[taskID] = emitScr
+			s.lastSentLineCount[taskID] = strings.Count(emitScr, "\n")
 		}
 	}
 	s.mu.Unlock()
-	if taskID == "" || s.quitting.Load() {
+	if s.quitting.Load() {
 		return
 	}
 	if sess != nil {
 		if fh, ok := sess.(agents.FastRefreshHandle); ok {
 			fh.TriggerFastRefresh()
 		}
-		if scr := cachedPicker; scr != "" {
-			s.emit("task:screen", map[string]any{"taskId": taskID, "screen": scr, "seq": focusSeq})
-		} else if cachedLive != "" {
-			s.emit("task:screen", map[string]any{"taskId": taskID, "screen": cachedLive, "seq": focusSeq})
+		if emitScr != "" {
+			s.emit("task:screen", map[string]any{"taskId": taskID, "screen": emitScr, "seq": focusSeq})
 		}
 		return
 	}

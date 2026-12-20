@@ -12328,7 +12328,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
         }
         if (res?.screen && ui.tuiKeySeq[taskId] === seq) {
-          window.__starhelmEvent('task:screen', { taskId, screen: res.screen });
+          window.__starhelmEvent('task:screen', {
+            taskId,
+            screen: res.screen,
+            ...(Number(res.seq) > 0 ? { seq: Number(res.seq) } : {}),
+          });
         }
         window.StarHelmSync?.nudgeRemoteScreenRefresh?.(taskId, 450);
       } catch (err) {
@@ -22713,9 +22717,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const loadingTxt = isBatch
         ? (syncRemote ? `正在同步完成（${selectedSubtaskIds.length} 项）…` : `正在完成（${selectedSubtaskIds.length} 项）…`)
         : (syncRemote ? '正在同步完成…' : '正在处理…');
-      if (cancelBtn) cancelBtn.disabled = true;
       await runGuardedAction('lifecycle:' + tid, confirmBtn, async () => {
         try {
+          if (cancelBtn) cancelBtn.disabled = true;
           if (mode === 'accept') {
             const payload = { taskId: tid, writeback: syncRemote, note: noteVal, statusId, statusName };
             if (isBatch) {
@@ -22770,8 +22774,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             toast(relMsg || batchMsg || (statusName && syncRemote ? `已流转至「${statusName}」并完结任务` : '任务已完结'));
           }
           if (openDtAfter && t) {
-            openDingTalkReplyModal(tid);
-            if (noteVal.trim() && $('#dtReplyText')) {
+            await openDingTalkReplyModal(tid);
+            if (noteVal.trim() && ui.dtReplyTaskId === tid && $('#dingTalkReplyModal')?.classList.contains('open') && $('#dtReplyText')) {
               $('#dtReplyText').value = formatDingTalkPlainDraft(noteVal.trim());
               saveDtReplyDraftState();
               setDtReplyBodyMode('preview');
@@ -34468,12 +34472,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           t._liveScreenDirty = true;
           if (!t.liveScreen) t.liveScreen = ' ';
         } else {
+          const incomingSeq = Number(payload.seq || 0);
+          const curSeq = Number(t._screenSeq || 0);
+          if (incomingSeq > 0 && curSeq > 0 && incomingSeq < curSeq) {
+            return;
+          }
           const fullStr = String(payload.screen || '');
           const prevRaw = Array.isArray(t._rawScreenLines) ? t._rawScreenLines : null;
           const nextRaw = fullStr ? fullStr.split('\n') : [];
           t.liveScreen = fullStr;
           t._rawScreenLines = nextRaw;
-          t._screenSeq = Number(payload.seq || 0);
+          if (incomingSeq > 0) {
+            t._screenSeq = incomingSeq;
+          } else if (!(curSeq > 0)) {
+            t._screenSeq = 0;
+          }
           t._liveScreenDirty = false;
           let reusedPrefix = false;
           if (t._incParseCache && prevRaw && prevRaw.length >= 16 && nextRaw.length >= 16) {
