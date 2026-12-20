@@ -2583,7 +2583,7 @@ func (s *Scheduler) PreviewSourceMedia(ctx context.Context, taskID, mediaID stri
 	}
 	var dataURL string
 	if thumb {
-		dataURL, err = s.workspace.ReadImageThumbnailFromPath(m.LocalPath, m.MimeType, 360)
+		dataURL, err = s.workspace.ReadImageThumbnailFromPath(m.LocalPath, m.MimeType, 960)
 	} else {
 		dataURL, err = s.workspace.ReadImagePreviewFromPath(m.LocalPath, m.MimeType)
 	}
@@ -2724,7 +2724,7 @@ func (s *Scheduler) fetchStandaloneInlineImageURL(ctx context.Context, rawURL st
 	}
 	var dataURL string
 	if thumb && mt != "image/svg+xml" && mt != "image/gif" {
-		dataURL, err = s.workspace.ReadImageThumbnailFromPath(localPath, mt, 480)
+		dataURL, err = s.workspace.ReadImageThumbnailFromPath(localPath, mt, 1080)
 	} else {
 		dataURL, err = s.workspace.ReadImagePreviewFromPath(localPath, mt)
 	}
@@ -5512,9 +5512,9 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 	return gen
 }
 
-// ReadImageThumbnail returns a cached 480px JPEG thumbnail data URL for fast inline image preview.
+// ReadImageThumbnail returns a cached high-DPI JPEG preview data URL for fast inline image display.
 func (s *Scheduler) ReadImageThumbnail(filePath, mimeHint string) (string, error) {
-	return s.workspace.ReadImageThumbnailFromPath(filePath, mimeHint, 480)
+	return s.workspace.ReadImageThumbnailFromPath(filePath, mimeHint, 1080)
 }
 
 // LoadTerminalHistory backfills full retained scrollback history from Orca and stitches it above the live screen.

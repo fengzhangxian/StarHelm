@@ -594,9 +594,14 @@ export function applyImageCacheToWidgetItems(
 async function getWidgetThumbDir(fs: ExpoFSCompat): Promise<string | null> {
   const base = fs.cacheDirectory;
   if (!base || typeof fs.makeDirectoryAsync !== 'function') return null;
-  const dir = `${base.endsWith('/') ? base : `${base}/`}widget_thumbs/`;
+  const prefix = base.endsWith('/') ? base : `${base}/`;
+  const dir = `${prefix}widget_imgs_hd/`;
   try {
     await fs.makeDirectoryAsync(dir, { intermediates: true });
+    // Clean up legacy 360px low-res thumbnail cache once in background
+    if (typeof fs.deleteAsync === 'function') {
+      void fs.deleteAsync(`${prefix}widget_thumbs/`, { idempotent: true }).catch(() => {});
+    }
     return dir;
   } catch {
     return null;
@@ -699,23 +704,23 @@ async function fetchSingleWidgetThumb(
     const mediaId = src.slice('source-media:'.length);
     const res = await callPreviewRpc<{ dataUrl?: string }>(
       'mobile.previewSourceMedia',
-      { taskId: ref.taskId, mediaId, thumb: true },
-      { timeoutMs: 10_000 },
+      { taskId: ref.taskId, mediaId, thumb: false },
+      { timeoutMs: 15_000 },
     );
     return res?.dataUrl || '';
   }
   if (/^(?:https?:\/\/|dingtalk-media:\/\/)/i.test(src)) {
     const res = await callPreviewRpc<{ dataUrl?: string }>(
       'mobile.previewInlineImage',
-      { taskId: ref.taskId, url: src, thumb: true },
-      { timeoutMs: 10_000 },
+      { taskId: ref.taskId, url: src, thumb: false },
+      { timeoutMs: 15_000 },
     );
     return res?.dataUrl || '';
   }
   const res = await callPreviewRpc<{ dataUrl?: string }>(
     'mobile.previewLocalImage',
-    { taskId: ref.taskId, path: src, thumb: true },
-    { timeoutMs: 10_000 },
+    { taskId: ref.taskId, path: src, thumb: false },
+    { timeoutMs: 15_000 },
   );
   return res?.dataUrl || '';
 }

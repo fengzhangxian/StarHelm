@@ -353,9 +353,9 @@ func (w *WorkspaceManager) ReadImageThumbnailFromPath(filePath, mimeHint string,
 		return w.ReadImagePreviewFromPath(filePath, mimeHint)
 	}
 	if maxWidth <= 0 {
-		maxWidth = 360
+		maxWidth = 960
 	}
-	sum := sha1.Sum([]byte(fmt.Sprintf("%s:%d:%d:%d", filepath.Clean(filePath), info.Size(), info.ModTime().UnixNano(), maxWidth)))
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s:%d:%d:%d:v2", filepath.Clean(filePath), info.Size(), info.ModTime().UnixNano(), maxWidth)))
 	// Always store thumbnails under StarHelm's own data directory so previewing repo images never pollutes user Git worktrees!
 	thumbDir := filepath.Join(w.dataRoot, "thumb-cache")
 	thumbPath := filepath.Join(thumbDir, hex.EncodeToString(sum[:8])+".jpg")
@@ -395,28 +395,59 @@ func (w *WorkspaceManager) ReadImageThumbnailFromPath(filePath, mimeHint string,
 		dstW := maxWidth
 		dstH := max(1, srcH*dstW/srcW)
 		rgba := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+		// Area/box-averaged downsampling keeps UI screenshot text crisp instead of nearest-neighbor aliasing.
 		for y := 0; y < dstH; y++ {
-			sy := b.Min.Y + y*srcH/dstH
+			sy0 := b.Min.Y + y*srcH/dstH
+			sy1 := b.Min.Y + (y+1)*srcH/dstH
+			if sy1 <= sy0 {
+				sy1 = sy0 + 1
+			}
+			if sy1 > b.Max.Y {
+				sy1 = b.Max.Y
+			}
 			for x := 0; x < dstW; x++ {
-				sx := b.Min.X + x*srcW/dstW
-				c := color.RGBAModel.Convert(img.At(sx, sy)).(color.RGBA)
-				// Composite transparent pixels over dark neutral slate so PNGs look crisp in JPEG
-				if c.A < 255 {
-					a := uint32(c.A)
-					inv := 255 - a
-					c.R = uint8((uint32(c.R)*a + 24*inv) / 255)
-					c.G = uint8((uint32(c.G)*a + 28*inv) / 255)
-					c.B = uint8((uint32(c.B)*a + 36*inv) / 255)
-					c.A = 255
+				sx0 := b.Min.X + x*srcW/dstW
+				sx1 := b.Min.X + (x+1)*srcW/dstW
+				if sx1 <= sx0 {
+					sx1 = sx0 + 1
 				}
-				rgba.SetRGBA(x, y, c)
+				if sx1 > b.Max.X {
+					sx1 = b.Max.X
+				}
+				var rSum, gSum, bSum, cnt uint64
+				for sy := sy0; sy < sy1; sy++ {
+					for sx := sx0; sx < sx1; sx++ {
+						c := color.RGBAModel.Convert(img.At(sx, sy)).(color.RGBA)
+						r, g, bl := uint64(c.R), uint64(c.G), uint64(c.B)
+						if c.A < 255 {
+							a := uint64(c.A)
+							inv := 255 - a
+							r = (r*a + 24*inv) / 255
+							g = (g*a + 28*inv) / 255
+							bl = (bl*a + 36*inv) / 255
+						}
+						rSum += r
+						gSum += g
+						bSum += bl
+						cnt++
+					}
+				}
+				if cnt == 0 {
+					cnt = 1
+				}
+				rgba.SetRGBA(x, y, color.RGBA{
+					R: uint8(rSum / cnt),
+					G: uint8(gSum / cnt),
+					B: uint8(bSum / cnt),
+					A: 255,
+				})
 			}
 		}
 		dstImg = rgba
 	}
 
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, dstImg, &jpeg.Options{Quality: 82}); err != nil {
+	if err := jpeg.Encode(&buf, dstImg, &jpeg.Options{Quality: 86}); err != nil {
 		return w.ReadImagePreviewFromPath(filePath, mimeHint)
 	}
 	if err := os.MkdirAll(thumbDir, 0o755); err == nil {

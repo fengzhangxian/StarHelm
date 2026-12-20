@@ -663,43 +663,25 @@ object StarHelmMarkdownRenderer {
         }
     }
 
-    private fun buildCompactImageFallbackRow(context: Context, label: String, subtitle: String): LinearLayout {
+    private fun buildCompactImageFallbackRow(context: Context, subtitle: String): LinearLayout {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(context, 4), dp(context, 4), dp(context, 4), dp(context, 4))
+            setPadding(dp(context, 10), dp(context, 10), dp(context, 10), dp(context, 10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
         row.addView(TextView(context).apply {
             text = "🖼"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setPadding(0, 0, dp(context, 8), 0)
         })
-        val textCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        textCol.addView(TextView(context).apply {
-            text = label
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        textCol.addView(TextView(context).apply {
-            text = subtitle
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        row.addView(textCol)
         row.addView(TextView(context).apply {
-            text = "查看 ›"
-            setTextColor(Color.parseColor("#60A5FA"))
+            text = subtitle.ifBlank { "图片待加载" }
+            setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(context, 6), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         return row
     }
@@ -714,7 +696,7 @@ object StarHelmMarkdownRenderer {
     ): View {
         val cleanSrc = src.trim()
         val fallbackTarget = rawTarget.trim().ifBlank { cleanSrc }
-        val label = alt.ifBlank { "图片附件" }
+        val label = alt.ifBlank { "图片" }
         val localPath = StarHelmWidgetStore.resolveLocalImagePath(cleanSrc, imageCache)
             ?: StarHelmWidgetStore.resolveLocalImagePath(fallbackTarget, imageCache)
         val cachedOrSrc = localPath ?: imageCache[cleanSrc]?.trim()?.ifBlank { null } ?: cleanSrc
@@ -722,43 +704,36 @@ object StarHelmMarkdownRenderer {
 
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(context, Color.parseColor("#161E2E"), 12, Color.parseColor("#2A4C8DFF"), 1)
-            setPadding(dp(context, 8), dp(context, 8), dp(context, 8), dp(context, 8))
+            background = roundBg(context, Color.parseColor("#0D111A"), 12, Color.parseColor("#24FFFFFF"), 1)
+            clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(context, 5); bottomMargin = dp(context, 6) }
+            ).apply { topMargin = dp(context, 6); bottomMargin = dp(context, 6) }
             setOnClickListener {
                 openMediaTarget(context, taskId, cachedOrSrc, label, "image", imageCache, fallbackTarget)
             }
         }
         if (canLoadDirectly) {
             val iv = ImageView(context).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                background = roundBg(context, Color.parseColor("#0D111A"), 8)
-                clipToOutline = true
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(context, 164))
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                maxHeight = dp(context, 360)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             }
-            val captionTv = TextView(context).apply {
-                text = "🖼 \$label · 点击查看大图（缩放 / 旋转 / 拖动）"
-                setTextColor(Color.parseColor("#93C5FD"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(context, 2), dp(context, 6), dp(context, 2), 0)
-            }
-            val fallbackRow = buildCompactImageFallbackRow(context, label, "点击在星舵中查看原图").apply {
+            val fallbackRow = buildCompactImageFallbackRow(context, "图片待加载").apply {
                 visibility = View.GONE
             }
             box.addView(iv)
-            box.addView(captionTv)
             box.addView(fallbackRow)
             loadBitmapAsync(cachedOrSrc) { bmp ->
                 if (bmp != null) {
                     iv.setImageBitmap(bmp)
                     iv.visibility = View.VISIBLE
-                    captionTv.visibility = View.VISIBLE
                     fallbackRow.visibility = View.GONE
                 } else {
                     iv.visibility = View.GONE
-                    captionTv.visibility = View.GONE
                     fallbackRow.visibility = View.VISIBLE
                     box.setOnClickListener {
                         launchAppFilePreview(context, taskId, fallbackTarget, label, "image")
@@ -766,7 +741,7 @@ object StarHelmMarkdownRenderer {
                 }
             }
         } else {
-            box.addView(buildCompactImageFallbackRow(context, label, "点击在星舵中查看"))
+            box.addView(buildCompactImageFallbackRow(context, "图片待加载"))
             box.setOnClickListener {
                 openMediaTarget(context, taskId, fallbackTarget, label, "image", imageCache, fallbackTarget)
             }

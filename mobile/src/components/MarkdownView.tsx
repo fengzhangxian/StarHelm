@@ -95,18 +95,20 @@ export function InlinePreviewImage({
   const [loading, setLoading] = useState(!uri);
   const [failed, setFailed] = useState(false);
   const [proxyTried, setProxyTried] = useState(false);
+  const [aspectRatio, setAspectRatio] = useState<number | null>(null);
 
   useEffect(() => {
     let alive = true;
     setFailed(false);
     setProxyTried(false);
+    setAspectRatio(null);
     if (/^data:image\//i.test(target)) {
       setUri(target);
       setLoading(false);
       return;
     }
     setLoading(true);
-    void resolveImageUri(target, taskId, true, false, baseDir).then(res => {
+    void resolveImageUri(target, taskId, false, false, baseDir).then(res => {
       if (!alive) return;
       if (res) {
         setUri(res);
@@ -126,7 +128,7 @@ export function InlinePreviewImage({
     if (!proxyTried && /^https?:\/\//i.test(target) && online) {
       setProxyTried(true);
       setLoading(true);
-      void resolveImageUri(target, taskId, true, true, baseDir).then(res => {
+      void resolveImageUri(target, taskId, false, true, baseDir).then(res => {
         if (res) {
           setUri(res);
           setFailed(false);
@@ -157,17 +159,16 @@ export function InlinePreviewImage({
         {
           borderColor: theme.border,
           backgroundColor: theme.codeBlockBg,
-          opacity: pressed ? 0.9 : 1,
+          opacity: pressed ? 0.92 : 1,
         },
       ]}
     >
       {loading ? (
         <View style={[styles.imgPlaceholder, compact && { height: 110 }]}>
           <ActivityIndicator size="small" color={theme.accent} />
-          <Text style={{ color: theme.text3, fontSize: 12, marginTop: 6 }}>正在加载图片…</Text>
         </View>
       ) : renderAsSvg && uri && NativeSvgWebView ? (
-        <View pointerEvents="none" style={[styles.imgView, compact && { height: 156 }]}>
+        <View pointerEvents="none" style={[styles.imgView, compact && { height: 180 }]}>
           <NativeSvgWebView
             source={{ html: buildSvgPreviewHtml(uri, theme.bg) }}
             originWhitelist={['*']}
@@ -178,25 +179,34 @@ export function InlinePreviewImage({
       ) : uri && !failed ? (
         <Image
           source={{ uri }}
-          style={[styles.imgView, compact && { height: 156 }]}
+          style={
+            aspectRatio
+              ? {
+                  width: '100%',
+                  aspectRatio,
+                  maxHeight: compact ? 280 : 420,
+                  backgroundColor: 'rgba(0,0,0,0.06)',
+                }
+              : [styles.imgView, compact && { height: 180 }]
+          }
           resizeMode="contain"
+          onLoad={e => {
+            const w = e?.nativeEvent?.source?.width || 0;
+            const h = e?.nativeEvent?.source?.height || 0;
+            if (w > 0 && h > 0) {
+              setAspectRatio(Math.max(0.45, Math.min(3.2, w / h)));
+            }
+          }}
           onError={handleImgError}
         />
       ) : (
-        <View style={[styles.imgPlaceholder, compact && { height: 84 }]}>
-          <Ionicons name="image-outline" size={22} color={theme.text3} />
+        <View style={[styles.imgPlaceholder, compact && { height: 76 }]}>
+          <Ionicons name="image-outline" size={20} color={theme.text3} />
           <Text style={{ color: theme.text3, fontSize: 12, marginTop: 4 }} numberOfLines={1}>
-            {online ? '点击尝试打开原图' : '离线暂无法拉取图片'}
+            {online ? '图片加载失败' : '离线暂无法拉取图片'}
           </Text>
         </View>
       )}
-      <View style={[styles.imgBar, { borderTopColor: theme.border }]}>
-        <Ionicons name="image-outline" size={12.5} color={theme.accent} />
-        <Text style={[styles.imgCap, { color: theme.text2 }]} numberOfLines={1}>
-          {caption}
-        </Text>
-        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>查看大图</Text>
-      </View>
     </Pressable>
   );
 }
@@ -254,8 +264,30 @@ interface InlineRenderContext {
   taskId?: string;
   baseDir?: string;
   hasFilePills?: boolean;
+  hideInlineImageTokens?: boolean;
   openFilePreview: (path: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
   openImagePreview: (target: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
+}
+
+function hasVisibleNonImageContent(tokens: InlineToken[]): boolean {
+  for (const tk of tokens) {
+    if (tk.type === 'image') continue;
+    if (tk.type === 'file' && tk.isImage) continue;
+    if (tk.type === 'text') {
+      if (tk.text.trim().length > 0) return true;
+      continue;
+    }
+    if (tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') {
+      if (hasVisibleNonImageContent(tk.children)) return true;
+      continue;
+    }
+    if (tk.type === 'link') {
+      if (hasVisibleNonImageContent(tk.label)) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function renderTokens(
@@ -368,6 +400,9 @@ function renderTokens(
       }
 
       case 'file': {
+        if (ctx.hideInlineImageTokens && tk.isImage) {
+          return null;
+        }
         // When a dedicated native Pressable preview pill is rendered right below this line,
         // display the inline reference cleanly as subtle monospace text so we don't duplicate
         // fake button chips or mislead Android users into tapping nested Text spans.
@@ -418,6 +453,9 @@ function renderTokens(
       }
 
       case 'image':
+        if (ctx.hideInlineImageTokens) {
+          return null;
+        }
         return (
           <Text
             key={key}
@@ -488,13 +526,21 @@ function RichLineWithImages({
   collectActionableFiles(tokens, actionableFiles, new Set());
   const allowSelectable = !hasInteractiveToken(tokens) || Platform.OS === 'ios';
 
-  const lineCtx = actionableFiles.length > 0 ? { ...ctx, hasFilePills: true } : ctx;
+  const hideImagesInText = embeddedImgs.length > 0;
+  const lineCtx: InlineRenderContext = {
+    ...ctx,
+    ...(actionableFiles.length > 0 ? { hasFilePills: true } : {}),
+    ...(hideImagesInText ? { hideInlineImageTokens: true } : {}),
+  };
+  const showTextLine = !hideImagesInText || hasVisibleNonImageContent(tokens);
 
   return (
     <View style={{ flex: 1, gap: 6 }}>
-      <Text style={[baseStyle, textStyleExtra]} selectable={allowSelectable}>
-        {renderTokens(tokens, baseStyle, lineCtx, 'p')}
-      </Text>
+      {showTextLine && (
+        <Text style={[baseStyle, textStyleExtra]} selectable={allowSelectable}>
+          {renderTokens(tokens, baseStyle, lineCtx, 'p')}
+        </Text>
+      )}
       {actionableFiles.length > 0 && (
         <View style={styles.fileChipList}>
           {actionableFiles.map((f, fi) => (
