@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -128,6 +128,223 @@ function inspectListPublishState(rawItem: CodeReviewItem) {
   };
 }
 
+const codeReviewKeyExtractor = (it: CodeReviewItem) => it.id;
+
+interface CodeReviewRowItemProps {
+  item: CodeReviewItem;
+  theme: ThemePalette;
+  activeHostId?: string;
+  syncSpace?: MobileSyncSpaceInfo | null;
+  memberAliases?: Record<string, string> | null;
+  onSelect: (item: CodeReviewItem) => void;
+}
+
+const CodeReviewRowItem = React.memo(function CodeReviewRowItem({
+  item,
+  theme,
+  activeHostId,
+  syncSpace,
+  memberAliases,
+  onSelect,
+}: CodeReviewRowItemProps) {
+  const pub = inspectListPublishState(item);
+  const isAttention = item.status === 'awaiting_confirm' || item.status === 'draft_saved';
+  const isWorking = item.status === 'reviewing' || item.status === 'queued';
+  const isOk = item.status === 'passed' || item.status === 'commented' || item.status === 'submitted';
+  const isErr = item.status === 'failed' || item.status === 'rejected';
+  const stBg = isOk
+    ? theme.okSoft
+    : isAttention
+      ? theme.warnSoft
+      : isErr
+        ? theme.errSoft
+        : isWorking
+          ? theme.accentSoft
+          : theme.sub;
+  const stBorder = isOk
+    ? theme.okBorder
+    : isAttention
+      ? theme.warnBorder
+      : isErr
+        ? theme.errBorder
+        : isWorking
+          ? theme.accentBorder
+          : theme.border;
+  const stFg = isOk
+    ? theme.ok
+    : isAttention
+      ? theme.warn
+      : isErr
+        ? theme.err
+        : isWorking
+          ? theme.accent
+          : theme.text2;
+  const findingsList = item.findings || [];
+  const findingsCnt = findingsList.length;
+  const unpublishedCnt = findingsList.filter(f => !(Boolean(f.published) && !f.isDraft) && f.included !== false).length;
+  const blockerCnt = findingsList.filter(f => f.included !== false && f.severity === 'blocker').length;
+  const liveStage = isWorking ? (item.progressText || item.stage || '') : '';
+  const ts = relTime(item.updatedAt || item.lastReviewedAt);
+
+  // Show a distinct emerald "✓ 已发意见" pill whenever opinions were published and primary status isn't already "commented"
+  const showExtraPublishedBadge =
+    pub.hasPublishedOpinion &&
+    item.status !== 'commented' &&
+    item.status !== 'submitted' &&
+    !(item.status === 'passed' && pub.publishedFindings === 0 && pub.inlineCount === 0);
+
+  const statusLabel =
+    item.status === 'commented' || item.status === 'submitted'
+      ? pub.detailSuffix
+        ? `已发意见 · ${pub.detailSuffix}`
+        : '已发意见'
+      : CR_STATUS_LABEL[item.status] || item.status;
+
+  const reviewerHostId = String(item.reviewerHostId || '').trim();
+  const localHostId = String(activeHostId || '').trim();
+  const reviewerHostLabel =
+    reviewerHostId && (!localHostId || reviewerHostId.toLowerCase() !== localHostId.toLowerCase())
+      ? resolvePeerHostName(
+          reviewerHostId,
+          syncSpace?.peers,
+          undefined,
+          memberAliases || syncSpace?.memberAliases,
+        )
+      : '';
+
+  return (
+    <Pressable
+      onPress={() => {
+        Haptics.selectionAsync().catch(() => {});
+        onSelect(item);
+      }}
+      style={({ pressed }) => [{ opacity: pressed ? 0.88 : 1 }]}
+    >
+      <GlassSurface
+        theme={theme}
+        blur={false}
+        radius={RADIUS.lg}
+        style={pub.hasPublishedOpinion ? { borderColor: theme.okBorder } : undefined}
+      >
+        <View style={styles.cardInner}>
+          <View style={styles.cardTop}>
+            <View style={[styles.badge, { backgroundColor: stBg, borderColor: stBorder }]}>
+              {item.status === 'reviewing' ? (
+                <ActivityIndicator size={10} color={stFg} />
+              ) : isOk ? (
+                <Ionicons name="checkmark-circle" size={12} color={stFg} />
+              ) : item.status === 'draft_saved' ? (
+                <Ionicons name="document-text-outline" size={11.5} color={stFg} />
+              ) : null}
+              <Text style={{ color: stFg, fontSize: 11.5, fontWeight: '700' }}>
+                {statusLabel}
+              </Text>
+            </View>
+
+            {showExtraPublishedBadge && (
+              <View style={[styles.badge, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+                <Ionicons name="checkmark-circle" size={12} color={theme.ok} />
+                <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
+                  {pub.detailSuffix ? `已发意见 · ${pub.detailSuffix}` : '已发意见'}
+                </Text>
+              </View>
+            )}
+
+            <View style={[styles.repoChip, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
+                {item.repoName} #{item.localId}
+              </Text>
+            </View>
+
+            {reviewerHostLabel ? (
+              <View style={[styles.badge, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <Ionicons name="desktop-outline" size={11} color={theme.text2} />
+                <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                  {reviewerHostLabel}
+                </Text>
+              </View>
+            ) : null}
+
+            {item.highRisk && (
+              <View style={[styles.badge, { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder }]}>
+                <Ionicons name="warning-outline" size={11.5} color={theme.warn} />
+                <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>高风险</Text>
+              </View>
+            )}
+
+            {ts ? (
+              <Text style={{ color: theme.text3, fontSize: 11, marginLeft: 'auto' }}>{ts}</Text>
+            ) : null}
+          </View>
+
+          <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={2}>
+            {item.title || item.displayTitle}
+          </Text>
+
+          {(item.sourceBranch || item.targetBranch) && (
+            <View style={[styles.branchPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+              <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
+              <Text style={[styles.branchTxt, { color: theme.text3 }]} numberOfLines={1} ellipsizeMode="middle">
+                {item.sourceBranch || '?'}
+              </Text>
+              <Ionicons name="arrow-forward" size={10.5} color={theme.text3} />
+              <Text style={[styles.branchTxt, { color: theme.text2, fontWeight: '600' }]} numberOfLines={1}>
+                {item.targetBranch || '?'}
+              </Text>
+            </View>
+          )}
+
+          {liveStage ? (
+            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
+              {liveStage}
+            </Text>
+          ) : null}
+
+          {item.status === 'failed' && item.errorMsg ? (
+            <Text style={{ color: theme.err, fontSize: 12 }} numberOfLines={2}>
+              ⚠ {item.errorMsg}
+            </Text>
+          ) : null}
+
+          <View style={styles.cardMetaRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
+              <Text style={{ color: theme.text3, fontSize: 12 }} numberOfLines={1}>
+                {item.authorName ? `${item.authorName} · ` : ''}
+                {item.changedFiles || 0} 文件
+              </Text>
+              <View style={[styles.diffPill, { backgroundColor: theme.sub }]}>
+                <Text style={[styles.monoNum, { color: theme.ok }]}>+{item.addedLines || 0}</Text>
+                <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
+                <Text style={[styles.monoNum, { color: theme.err }]}>-{item.deletedLines || 0}</Text>
+              </View>
+            </View>
+
+            {pub.hasPublishedOpinion && unpublishedCnt === 0 && findingsCnt > 0 ? (
+              <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>
+                ✓ {findingsCnt} 条已发
+              </Text>
+            ) : blockerCnt > 0 ? (
+              <Text style={{ color: theme.err, fontSize: 12, fontWeight: '700' }}>
+                {blockerCnt} 需修改 / {findingsCnt} 条
+              </Text>
+            ) : findingsCnt > 0 ? (
+              <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '600' }}>
+                {findingsCnt} 条意见
+              </Text>
+            ) : null}
+          </View>
+
+          {item.summary && !liveStage ? (
+            <Text style={[styles.summary, { color: theme.text2 }]} numberOfLines={2}>
+              {stripMarkdownPreview(item.summary)}
+            </Text>
+          ) : null}
+        </View>
+      </GlassSurface>
+    </Pressable>
+  );
+});
+
 export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   theme,
   items,
@@ -188,6 +405,20 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
       setSubmitting(false);
     }
   };
+
+  const renderCodeReviewItem = useCallback(
+    ({ item }: { item: CodeReviewItem }) => (
+      <CodeReviewRowItem
+        item={item}
+        theme={theme}
+        activeHostId={activeHostId}
+        syncSpace={syncSpace}
+        memberAliases={memberAliases}
+        onSelect={onSelect}
+      />
+    ),
+    [theme, activeHostId, syncSpace, memberAliases, onSelect],
+  );
 
   const filterChips: ReadonlyArray<readonly [CRFilterKey, string]> = [
     ['all', '全部'],
@@ -287,9 +518,12 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
 
       <FlatList
         data={filtered}
-        keyExtractor={it => it.id}
+        keyExtractor={codeReviewKeyExtractor}
         contentContainerStyle={styles.list}
         showsVerticalScrollIndicator={false}
+        windowSize={7}
+        maxToRenderPerBatch={10}
+        initialNumToRender={10}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -311,204 +545,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
             </View>
           </GlassSurface>
         }
-        renderItem={({ item }) => {
-          const pub = inspectListPublishState(item);
-          const isAttention = item.status === 'awaiting_confirm' || item.status === 'draft_saved';
-          const isWorking = item.status === 'reviewing' || item.status === 'queued';
-          const isOk = item.status === 'passed' || item.status === 'commented' || item.status === 'submitted';
-          const isErr = item.status === 'failed' || item.status === 'rejected';
-          const stBg = isOk
-            ? theme.okSoft
-            : isAttention
-              ? theme.warnSoft
-              : isErr
-                ? theme.errSoft
-                : isWorking
-                  ? theme.accentSoft
-                  : theme.sub;
-          const stBorder = isOk
-            ? theme.okBorder
-            : isAttention
-              ? theme.warnBorder
-              : isErr
-                ? theme.errBorder
-                : isWorking
-                  ? theme.accentBorder
-                  : theme.border;
-          const stFg = isOk
-            ? theme.ok
-            : isAttention
-              ? theme.warn
-              : isErr
-                ? theme.err
-                : isWorking
-                  ? theme.accent
-                  : theme.text2;
-          const findingsList = item.findings || [];
-          const findingsCnt = findingsList.length;
-          const unpublishedCnt = findingsList.filter(f => !(Boolean(f.published) && !f.isDraft) && f.included !== false).length;
-          const blockerCnt = findingsList.filter(f => f.included !== false && f.severity === 'blocker').length;
-          const liveStage = isWorking ? (item.progressText || item.stage || '') : '';
-          const ts = relTime(item.updatedAt || item.lastReviewedAt);
-
-          // Show a distinct emerald "✓ 已发意见" pill whenever opinions were published and primary status isn't already "commented"
-          const showExtraPublishedBadge =
-            pub.hasPublishedOpinion &&
-            item.status !== 'commented' &&
-            item.status !== 'submitted' &&
-            !(item.status === 'passed' && pub.publishedFindings === 0 && pub.inlineCount === 0);
-
-          const statusLabel =
-            item.status === 'commented' || item.status === 'submitted'
-              ? pub.detailSuffix
-                ? `已发意见 · ${pub.detailSuffix}`
-                : '已发意见'
-              : CR_STATUS_LABEL[item.status] || item.status;
-
-          const reviewerHostId = String(item.reviewerHostId || '').trim();
-          const localHostId = String(activeHostId || '').trim();
-          const reviewerHostLabel =
-            reviewerHostId && (!localHostId || reviewerHostId.toLowerCase() !== localHostId.toLowerCase())
-              ? resolvePeerHostName(
-                  reviewerHostId,
-                  syncSpace?.peers,
-                  undefined,
-                  memberAliases || syncSpace?.memberAliases,
-                )
-              : '';
-
-          return (
-            <Pressable
-              onPress={() => {
-                Haptics.selectionAsync().catch(() => {});
-                onSelect(item);
-              }}
-              style={({ pressed }) => [{ opacity: pressed ? 0.88 : 1 }]}
-            >
-              <GlassSurface
-                theme={theme}
-                blur={false}
-                radius={RADIUS.lg}
-                style={pub.hasPublishedOpinion ? { borderColor: theme.okBorder } : undefined}
-              >
-                <View style={styles.cardInner}>
-                  <View style={styles.cardTop}>
-                    <View style={[styles.badge, { backgroundColor: stBg, borderColor: stBorder }]}>
-                      {item.status === 'reviewing' ? (
-                        <ActivityIndicator size={10} color={stFg} />
-                      ) : isOk ? (
-                        <Ionicons name="checkmark-circle" size={12} color={stFg} />
-                      ) : item.status === 'draft_saved' ? (
-                        <Ionicons name="document-text-outline" size={11.5} color={stFg} />
-                      ) : null}
-                      <Text style={{ color: stFg, fontSize: 11.5, fontWeight: '700' }}>
-                        {statusLabel}
-                      </Text>
-                    </View>
-
-                    {showExtraPublishedBadge && (
-                      <View style={[styles.badge, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
-                        <Ionicons name="checkmark-circle" size={12} color={theme.ok} />
-                        <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
-                          {pub.detailSuffix ? `已发意见 · ${pub.detailSuffix}` : '已发意见'}
-                        </Text>
-                      </View>
-                    )}
-
-                    <View style={[styles.repoChip, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                      <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
-                        {item.repoName} #{item.localId}
-                      </Text>
-                    </View>
-
-                    {reviewerHostLabel ? (
-                      <View style={[styles.badge, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                        <Ionicons name="desktop-outline" size={11} color={theme.text2} />
-                        <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
-                          {reviewerHostLabel}
-                        </Text>
-                      </View>
-                    ) : null}
-
-                    {item.highRisk && (
-                      <View style={[styles.badge, { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder }]}>
-                        <Ionicons name="warning-outline" size={11.5} color={theme.warn} />
-                        <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>高风险</Text>
-                      </View>
-                    )}
-
-                    {ts ? (
-                      <Text style={{ color: theme.text3, fontSize: 11, marginLeft: 'auto' }}>{ts}</Text>
-                    ) : null}
-                  </View>
-
-                  <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={2}>
-                    {item.title || item.displayTitle}
-                  </Text>
-
-                  {(item.sourceBranch || item.targetBranch) && (
-                    <View style={[styles.branchPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                      <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
-                      <Text style={[styles.branchTxt, { color: theme.text3 }]} numberOfLines={1} ellipsizeMode="middle">
-                        {item.sourceBranch || '?'}
-                      </Text>
-                      <Ionicons name="arrow-forward" size={10.5} color={theme.text3} />
-                      <Text style={[styles.branchTxt, { color: theme.text2, fontWeight: '600' }]} numberOfLines={1}>
-                        {item.targetBranch || '?'}
-                      </Text>
-                    </View>
-                  )}
-
-                  {liveStage ? (
-                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
-                      {liveStage}
-                    </Text>
-                  ) : null}
-
-                  {item.status === 'failed' && item.errorMsg ? (
-                    <Text style={{ color: theme.err, fontSize: 12 }} numberOfLines={2}>
-                      ⚠ {item.errorMsg}
-                    </Text>
-                  ) : null}
-
-                  <View style={styles.cardMetaRow}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
-                      <Text style={{ color: theme.text3, fontSize: 12 }} numberOfLines={1}>
-                        {item.authorName ? `${item.authorName} · ` : ''}
-                        {item.changedFiles || 0} 文件
-                      </Text>
-                      <View style={[styles.diffPill, { backgroundColor: theme.sub }]}>
-                        <Text style={[styles.monoNum, { color: theme.ok }]}>+{item.addedLines || 0}</Text>
-                        <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
-                        <Text style={[styles.monoNum, { color: theme.err }]}>-{item.deletedLines || 0}</Text>
-                      </View>
-                    </View>
-
-                    {pub.hasPublishedOpinion && unpublishedCnt === 0 && findingsCnt > 0 ? (
-                      <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>
-                        ✓ {findingsCnt} 条已发
-                      </Text>
-                    ) : blockerCnt > 0 ? (
-                      <Text style={{ color: theme.err, fontSize: 12, fontWeight: '700' }}>
-                        {blockerCnt} 需修改 / {findingsCnt} 条
-                      </Text>
-                    ) : findingsCnt > 0 ? (
-                      <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '600' }}>
-                        {findingsCnt} 条意见
-                      </Text>
-                    ) : null}
-                  </View>
-
-                  {item.summary && !liveStage ? (
-                    <Text style={[styles.summary, { color: theme.text2 }]} numberOfLines={2}>
-                      {stripMarkdownPreview(item.summary)}
-                    </Text>
-                  ) : null}
-                </View>
-              </GlassSurface>
-            </Pressable>
-          );
-        }}
+        renderItem={renderCodeReviewItem}
       />
 
       <BottomSheet

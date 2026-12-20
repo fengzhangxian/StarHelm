@@ -361,7 +361,6 @@ a.sm-badge-pill:hover {
   backdrop-filter: var(--modal-blur, none);
   color: var(--text-1);
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 0 var(--accent-top-line, var(--line-hi));
-  overflow: hidden;
   --app-region: no-drag;
 }
 
@@ -373,7 +372,7 @@ a.sm-badge-pill:hover {
 #activityPop.open,
 .activity-pop.open {
   display: flex;
-  animation: menuPopIn 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: menuPopIn 0.14s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 body.has-open-modal #activityPop,
@@ -388,6 +387,7 @@ body.has-open-modal .activity-pop {
   justify-content: space-between;
   gap: 8px;
   padding: 10px 13px;
+  border-radius: 11px 11px 0 0;
   border-bottom: 1px solid var(--line);
   background: var(--surf-sub);
 }
@@ -416,6 +416,7 @@ body.has-open-modal .activity-pop {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  border-radius: 0 0 11px 11px;
   padding: 9px 11px;
   display: flex;
   flex-direction: column;
@@ -3361,7 +3362,7 @@ body.has-open-modal .activity-pop {
   transition: all 0.13s ease;
 }
 .sm-rel-row-btn:hover:not(:disabled) { border-color: var(--line-hi); color: var(--text-1); background: var(--hover-rgba, rgba(255, 255, 255, 0.06)); }
-.sm-rel-row-btn.is-ok:hover:not(:disabled) { color: #22c55e; border-color: rgba(34, 197, 94, 0.4); background: rgba(34, 197, 94, 0.12); }
+.sm-rel-row-btn.is-ok:hover:not(:disabled) { color: var(--ok); border-color: rgba(34, 197, 94, 0.4); background: rgba(34, 197, 94, 0.12); }
 .sm-rel-row-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
 .sm-rel-card-details {
@@ -3396,7 +3397,7 @@ body.has-open-modal .activity-pop {
   margin-left: 4px;
   border-radius: 4px;
   background: rgba(239, 68, 68, 0.16);
-  color: #f87171;
+  color: var(--danger);
 }
 .sm-rel-ov-files { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .sm-rel-ov-files code {
@@ -3424,7 +3425,7 @@ body.has-open-modal .activity-pop {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  animation: shSelPopUp 0.12s ease-out both;
+  animation: shSelPopUp 0.12s ease-out backwards;
 }
 .sm-rel-float-menu.is-wide { min-width: 236px; }
 .sm-rel-menu-item {
@@ -3686,13 +3687,13 @@ body.has-open-modal .activity-pop {
 }
 
 .sm-rel-icon-btn.is-ok:hover:not(:disabled) {
-  color: #22c55e;
+  color: var(--ok);
   border-color: rgba(34, 197, 94, 0.35);
   background: rgba(34, 197, 94, 0.1);
 }
 
 .sm-rel-icon-btn.is-danger:hover:not(:disabled) {
-  color: #ef4444;
+  color: var(--danger);
   border-color: rgba(239, 68, 68, 0.35);
   background: rgba(239, 68, 68, 0.1);
 }
@@ -4409,7 +4410,7 @@ body.has-open-modal .activity-pop {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) backwards;
   transform-origin: top left;
 }
 [data-mode="light"] .sm-rel-extract-pop {
@@ -4902,7 +4903,7 @@ body.has-open-modal .activity-pop {
   cursor: pointer;
 }
 .sm-rel-promote-item:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--hover-rgba);
 }
 .sm-rel-promote-idx {
   color: var(--text-3);
@@ -4925,7 +4926,7 @@ body.has-open-modal .activity-pop {
   color: var(--text-1);
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surf-sub);
   font-variant-numeric: tabular-nums;
 }
 .sm-rel-eta-badge {
@@ -5255,8 +5256,7 @@ body.has-open-modal .activity-pop {
   display: flex;
   flex-direction: column;
   max-height: 62vh;
-  overflow: hidden;
-  animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) backwards;
   transform-origin: top left;
 }
 [data-mode="light"] .sm-rel-pipe-pop {
@@ -5269,6 +5269,7 @@ body.has-open-modal .activity-pop {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px 8px 12px;
+  border-radius: 11px 11px 0 0;
   border-bottom: 1px solid var(--line);
 }
 .sm-rel-pop-tabs {
@@ -5299,6 +5300,7 @@ body.has-open-modal .activity-pop {
 .sm-rel-pop-body {
   padding: 10px 12px;
   overflow-y: auto;
+  border-radius: 0 0 11px 11px;
 }
 .sm-rel-pipe-pop .sm-rel-step-grid {
   margin-top: 0;

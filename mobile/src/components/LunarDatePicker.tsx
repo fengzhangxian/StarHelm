@@ -104,7 +104,7 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
   const hasRange = Boolean(enableRange && startYmd && dueYmd && startYmd < dueYmd);
 
   const lunarColorForKind = (kind: string, selected: boolean) => {
-    if (selected) return 'rgba(255,255,255,0.92)';
+    if (selected) return theme.accentFg;
     if (kind === 'holiday') return theme.err;
     if (kind === 'festival') return theme.accent;
     if (kind === 'term') return theme.ok;
@@ -326,8 +326,8 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
                       style={[
                         styles.restTag,
                         {
-                          color: isEndpoint ? 'rgba(255,255,255,0.92)' : restColor,
-                          opacity: cell.inMonth || isEndpoint ? 1 : 0.45,
+                          color: isEndpoint ? theme.accentFg : restColor,
+                          opacity: isEndpoint ? 0.88 : cell.inMonth ? 1 : 0.45,
                         },
                       ]}
                     >
@@ -357,7 +357,7 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
                         styles.lunarTxt,
                         {
                           color: lunarColorForKind(cell.meta.kind, isEndpoint),
-                          opacity: cell.inMonth || isEndpoint ? 1 : 0.4,
+                          opacity: isEndpoint ? 0.88 : cell.inMonth ? 1 : 0.4,
                           fontWeight:
                             cell.meta.kind === 'holiday' || cell.meta.kind === 'festival'
                               ? '600'

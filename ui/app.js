@@ -2409,21 +2409,21 @@
     'paper-warm':       { bgRgb:'248,242,232', railRgb:'239,230,216', panelRgb:'244,237,225', elevRgb:'253,249,242', accent:'#b45309', accentRgb:'180,83,9',    accentFg:'#ffffff', glow:'0.11', t1:'#291e14', t2:'#5b4836', t3:'#66513e', line:'rgba(120,74,30,0.14)',   lineHi:'rgba(120,74,30,0.24)',   hover:'rgba(120,74,30,0.055)',  sel:'rgba(180,83,9,0.13)' },
     'silver-mono':      { bgRgb:'241,243,246', railRgb:'230,233,239', panelRgb:'236,238,243', elevRgb:'250,251,253', accent:'#1f242d', accentRgb:'31,36,45',    accentFg:'#ffffff', glow:'0.05', t1:'#16191f', t2:'#454c59', t3:'#5c6473', line:'rgba(24,28,36,0.12)',    lineHi:'rgba(24,28,36,0.22)',    hover:'rgba(24,28,36,0.05)',    sel:'rgba(31,36,45,0.10)' },
     'sage-light':       { bgRgb:'236,245,240', railRgb:'223,237,229', panelRgb:'230,241,235', elevRgb:'247,252,249', accent:'#0f766e', accentRgb:'15,118,110',  accentFg:'#ffffff', glow:'0.11', t1:'#102620', t2:'#36594e', t3:'#4d7267', line:'rgba(15,94,76,0.13)',    lineHi:'rgba(15,94,76,0.23)',    hover:'rgba(15,94,76,0.055)',   sel:'rgba(15,118,110,0.13)' },
-    'catppuccin-latte': { bgRgb:'239,241,245', railRgb:'230,233,239', panelRgb:'235,238,243', elevRgb:'250,251,253', accent:'#1e66f5', accentRgb:'30,102,245',  accentFg:'#ffffff', glow:'0.09', t1:'#26293d', t2:'#4c4f69', t3:'#5c5f77', line:'rgba(76,79,105,0.13)',   lineHi:'rgba(76,79,105,0.23)',   hover:'rgba(76,79,105,0.055)',  sel:'rgba(30,102,245,0.12)' },
+    'catppuccin-latte': { bgRgb:'239,241,245', railRgb:'230,233,239', panelRgb:'235,238,243', elevRgb:'250,251,253', accent:'#1e66f5', accentText:'#1851c2', accentRgb:'30,102,245',  accentFg:'#ffffff', glow:'0.09', t1:'#26293d', t2:'#4c4f69', t3:'#5c5f77', line:'rgba(76,79,105,0.13)',   lineHi:'rgba(76,79,105,0.23)',   hover:'rgba(76,79,105,0.055)',  sel:'rgba(30,102,245,0.12)' },
     'solarized-cream':  { bgRgb:'253,246,227', railRgb:'243,235,212', panelRgb:'248,241,220', elevRgb:'255,250,237', accent:'#0e7490', accentRgb:'14,116,144',  accentFg:'#ffffff', glow:'0.10', t1:'#1f2d30', t2:'#495c60', t3:'#5a6d72', line:'rgba(88,110,117,0.15)',  lineHi:'rgba(88,110,117,0.25)',  hover:'rgba(88,110,117,0.06)',  sel:'rgba(14,116,144,0.12)' },
     'rose-dawn':        { bgRgb:'250,244,245', railRgb:'242,232,234', panelRgb:'246,238,240', elevRgb:'255,250,251', accent:'#be123c', accentRgb:'190,18,60',   accentFg:'#ffffff', glow:'0.10', t1:'#2b171d', t2:'#5f3e48', t3:'#6e4d57', line:'rgba(136,19,55,0.13)',   lineHi:'rgba(136,19,55,0.23)',   hover:'rgba(136,19,55,0.055)',  sel:'rgba(190,18,60,0.12)' },
     'lavender-mist':    { bgRgb:'244,242,252', railRgb:'234,230,247', panelRgb:'239,236,250', elevRgb:'251,250,255', accent:'#6d28d9', accentRgb:'109,40,217',  accentFg:'#ffffff', glow:'0.10', t1:'#1f1633', t2:'#4c3d6b', t3:'#5e4f7d', line:'rgba(91,33,182,0.13)',   lineHi:'rgba(91,33,182,0.23)',   hover:'rgba(91,33,182,0.055)',  sel:'rgba(109,40,217,0.12)' },
     'matcha-milk':      { bgRgb:'242,247,240', railRgb:'230,239,227', panelRgb:'236,243,234', elevRgb:'249,252,248', accent:'#15803d', accentRgb:'21,128,61',   accentFg:'#ffffff', glow:'0.10', t1:'#16261a', t2:'#3c5943', t3:'#4d6b54', line:'rgba(21,100,48,0.13)',   lineHi:'rgba(21,100,48,0.23)',   hover:'rgba(21,100,48,0.055)',  sel:'rgba(21,128,61,0.12)' },
     'nord-snow':        { bgRgb:'238,242,248', railRgb:'226,232,242', panelRgb:'232,237,245', elevRgb:'248,250,253', accent:'#2b5b9e', accentRgb:'43,91,158',   accentFg:'#ffffff', glow:'0.09', t1:'#182232', t2:'#3e4f68', t3:'#51637e', line:'rgba(46,66,98,0.13)',    lineHi:'rgba(46,66,98,0.23)',    hover:'rgba(46,66,98,0.055)',   sel:'rgba(43,91,158,0.12)' },
-    'sandstone-light':  { bgRgb:'244,240,234', railRgb:'234,228,219', panelRgb:'239,234,227', elevRgb:'251,249,245', accent:'#c2410c', accentRgb:'194,65,12',   accentFg:'#ffffff', glow:'0.10', t1:'#291d16', t2:'#5c473b', t3:'#6b5649', line:'rgba(124,62,32,0.14)',   lineHi:'rgba(124,62,32,0.24)',   hover:'rgba(124,62,32,0.055)',  sel:'rgba(194,65,12,0.12)' },
-    'oat-linen':        { bgRgb:'244,241,234', railRgb:'234,229,220', panelRgb:'239,235,227', elevRgb:'250,248,244', accent:'#7c6d5c', accentRgb:'124,109,92',  accentFg:'#ffffff', glow:'0.07', t1:'#26221d', t2:'#544c42', t3:'#665d52', line:'rgba(92,80,66,0.12)',    lineHi:'rgba(92,80,66,0.21)',    hover:'rgba(92,80,66,0.05)',    sel:'rgba(124,109,92,0.12)' },
-    'mist-celadon':     { bgRgb:'239,243,241', railRgb:'228,235,232', panelRgb:'234,239,236', elevRgb:'248,250,249', accent:'#4f776c', accentRgb:'79,119,108',  accentFg:'#ffffff', glow:'0.07', t1:'#1b2623', t2:'#425650', t3:'#546962', line:'rgba(58,86,78,0.12)',    lineHi:'rgba(58,86,78,0.21)',    hover:'rgba(58,86,78,0.05)',    sel:'rgba(79,119,108,0.12)' },
+    'sandstone-light':  { bgRgb:'244,240,234', railRgb:'234,228,219', panelRgb:'239,234,227', elevRgb:'251,249,245', accent:'#c2410c', accentText:'#993309', accentRgb:'194,65,12',   accentFg:'#ffffff', glow:'0.10', t1:'#291d16', t2:'#5c473b', t3:'#6b5649', line:'rgba(124,62,32,0.14)',   lineHi:'rgba(124,62,32,0.24)',   hover:'rgba(124,62,32,0.055)',  sel:'rgba(194,65,12,0.12)' },
+    'oat-linen':        { bgRgb:'244,241,234', railRgb:'234,229,220', panelRgb:'239,235,227', elevRgb:'250,248,244', accent:'#7c6d5c', accentText:'#625649', accentRgb:'124,109,92',  accentFg:'#ffffff', glow:'0.07', t1:'#26221d', t2:'#544c42', t3:'#665d52', line:'rgba(92,80,66,0.12)',    lineHi:'rgba(92,80,66,0.21)',    hover:'rgba(92,80,66,0.05)',    sel:'rgba(124,109,92,0.12)' },
+    'mist-celadon':     { bgRgb:'239,243,241', railRgb:'228,235,232', panelRgb:'234,239,236', elevRgb:'248,250,249', accent:'#4f776c', accentText:'#406057', accentRgb:'79,119,108',  accentFg:'#ffffff', glow:'0.07', t1:'#1b2623', t2:'#425650', t3:'#546962', line:'rgba(58,86,78,0.12)',    lineHi:'rgba(58,86,78,0.21)',    hover:'rgba(58,86,78,0.05)',    sel:'rgba(79,119,108,0.12)' },
     'cloud-slate':      { bgRgb:'239,242,246', railRgb:'228,233,240', panelRgb:'234,238,243', elevRgb:'248,250,252', accent:'#526d8a', accentRgb:'82,109,138',  accentFg:'#ffffff', glow:'0.07', t1:'#1c242e', t2:'#435161', t3:'#566475', line:'rgba(60,78,98,0.12)',    lineHi:'rgba(60,78,98,0.21)',    hover:'rgba(60,78,98,0.05)',    sel:'rgba(82,109,138,0.12)' },
-    'ash-rose':         { bgRgb:'245,240,240', railRgb:'235,227,228', panelRgb:'240,233,234', elevRgb:'250,247,247', accent:'#8f626a', accentRgb:'143,98,106',  accentFg:'#ffffff', glow:'0.07', t1:'#2a1f21', t2:'#594649', t3:'#6b565a', line:'rgba(104,72,78,0.12)',   lineHi:'rgba(104,72,78,0.21)',   hover:'rgba(104,72,78,0.05)',   sel:'rgba(143,98,106,0.12)' },
+    'ash-rose':         { bgRgb:'245,240,240', railRgb:'235,227,228', panelRgb:'240,233,234', elevRgb:'250,247,247', accent:'#8f626a', accentText:'#724e55', accentRgb:'143,98,106',  accentFg:'#ffffff', glow:'0.07', t1:'#2a1f21', t2:'#594649', t3:'#6b565a', line:'rgba(104,72,78,0.12)',   lineHi:'rgba(104,72,78,0.21)',   hover:'rgba(104,72,78,0.05)',   sel:'rgba(143,98,106,0.12)' },
     'stone-alabaster':  { bgRgb:'243,243,241', railRgb:'232,232,229', panelRgb:'237,237,235', elevRgb:'250,250,249', accent:'#575d66', accentRgb:'87,93,102',   accentFg:'#ffffff', glow:'0.05', t1:'#1e2022', t2:'#4a4e54', t3:'#5d6168', line:'rgba(64,68,74,0.11)',    lineHi:'rgba(64,68,74,0.20)',    hover:'rgba(64,68,74,0.048)',   sel:'rgba(87,93,102,0.11)' },
     'wisteria-fog':     { bgRgb:'243,241,246', railRgb:'233,229,238', panelRgb:'238,235,242', elevRgb:'250,249,252', accent:'#6e6287', accentRgb:'110,98,135',  accentFg:'#ffffff', glow:'0.07', t1:'#221e2b', t2:'#4e475e', t3:'#605873', line:'rgba(82,72,102,0.12)',   lineHi:'rgba(82,72,102,0.21)',   hover:'rgba(82,72,102,0.05)',   sel:'rgba(110,98,135,0.12)' },
-    'reed-sage':        { bgRgb:'241,244,238', railRgb:'230,235,225', panelRgb:'235,240,231', elevRgb:'249,251,247', accent:'#5f7554', accentRgb:'95,117,84',   accentFg:'#ffffff', glow:'0.07', t1:'#1e261c', t2:'#475443', t3:'#596654', line:'rgba(72,88,64,0.12)',    lineHi:'rgba(72,88,64,0.21)',    hover:'rgba(72,88,64,0.05)',    sel:'rgba(95,117,84,0.12)' },
-    'parchment-clay':   { bgRgb:'245,239,233', railRgb:'235,226,218', panelRgb:'240,232,225', elevRgb:'251,248,245', accent:'#8c6352', accentRgb:'140,99,82',   accentFg:'#ffffff', glow:'0.07', t1:'#29201c', t2:'#594941', t3:'#6b5950', line:'rgba(104,76,64,0.12)',   lineHi:'rgba(104,76,64,0.21)',   hover:'rgba(104,76,64,0.05)',   sel:'rgba(140,99,82,0.12)' },
+    'reed-sage':        { bgRgb:'241,244,238', railRgb:'230,235,225', panelRgb:'235,240,231', elevRgb:'249,251,247', accent:'#5f7554', accentText:'#4d5f44', accentRgb:'95,117,84',   accentFg:'#ffffff', glow:'0.07', t1:'#1e261c', t2:'#475443', t3:'#596654', line:'rgba(72,88,64,0.12)',    lineHi:'rgba(72,88,64,0.21)',    hover:'rgba(72,88,64,0.05)',    sel:'rgba(95,117,84,0.12)' },
+    'parchment-clay':   { bgRgb:'245,239,233', railRgb:'235,226,218', panelRgb:'240,232,225', elevRgb:'251,248,245', accent:'#8c6352', accentText:'#704f42', accentRgb:'140,99,82',   accentFg:'#ffffff', glow:'0.07', t1:'#29201c', t2:'#594941', t3:'#6b5950', line:'rgba(104,76,64,0.12)',   lineHi:'rgba(104,76,64,0.21)',   hover:'rgba(104,76,64,0.05)',   sel:'rgba(140,99,82,0.12)' },
   };
 
   const FONT_PRESETS = {
@@ -2665,7 +2665,7 @@
     const inputOp = glassEnabled ? (op === 0 ? 0.08 : Math.min(0.82, pChrome * (isLight ? 0.44 : 0.60) + (isLight ? 0.06 : 0.12))) : 0.94;
     const modalGlassActive = Boolean(glassEnabled && rawOp < 96);
     const modalOp = modalGlassActive
-      ? (isLight ? Math.max(0.68, Math.min(0.92, op * 0.62 + 0.34)) : Math.max(0.58, Math.min(0.88, op * 0.62 + 0.28)))
+      ? (isLight ? Math.max(0.76, Math.min(0.93, op * 0.50 + 0.44)) : Math.max(0.70, Math.min(0.90, op * 0.52 + 0.38)))
       : 1;
     // .session-bar sits inside .main-stage, so keep it a subtle tint when glass is enabled (no double-stacking!).
     const barOp = glassEnabled ? (op === 0 ? 0.04 : Math.min(0.32, pChrome * 0.24 + 0.04)) : 0.96;
@@ -2811,8 +2811,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 .term-table-block { background: ${surfTermSub}; }
 .term-tui-panel, .t3-code-wrap { background: ${surfTermPanel}; }
 .action-card { background: ${surfCard}; }
-.modal-box, .md-hover-tip, .term-slash-menu, .inline-pop, .mention-popover { background: ${surfModal}; backdrop-filter: none; }
-.dock-sheet, .toast, .incoming-toast, .scroll-bottom-btn, .df-card { background: rgb(${tk.elevRgb}); backdrop-filter: none; }
+.modal-box, .dock-sheet, .term-slash-menu, .inline-pop, .mention-popover, .activity-pop, .sb-more-menu, .ctx-menu, .sh-sel-pop, .sh-combo-pop { background: ${surfModal}; -webkit-backdrop-filter: ${modalBlurCss}; backdrop-filter: ${modalBlurCss}; }
+.md-hover-tip, .toast, .incoming-toast, .scroll-bottom-btn, .df-card { background: rgb(${tk.elevRgb}); backdrop-filter: none; }
 .settings-nav { background: ${surfNav}; }
 .modal-ft, .it-ft { background: ${surfModalFt}; }
 .step-tool, .kv-table, .raw-log, .ws-bay, .qbay-card, .comment-card, .prov-pill, .cp-opt-item, .staged-chip, .media-img-card, .media-file-card, .dash-kpi-card, .dash-card, .about-hero, .about-upd-card { background: ${surfCard}; }
@@ -30880,6 +30880,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const smClose = topModal.querySelector('[data-sm-close-modal="splitMembersModal"]');
           if (smClose) smClose.click();
           else closeModalLayer(topModal);
+          return;
+        }
+        if (topModal.id === 'quitModal') {
+          e.preventDefault();
+          const qCancel = $('#qCancel');
+          if (qCancel) qCancel.click();
+          else closeModalLayer(topModal);
+          return;
+        }
+        if (topModal.id === 'onboardingModal') {
+          e.preventDefault();
+          const obClose = topModal.querySelector('[data-sm-close-modal="onboardingModal"]');
+          if (obClose) obClose.click();
+          else if (ui.snap?.settings?.onboardingCompleted) closeModalLayer(topModal);
           return;
         }
         if (

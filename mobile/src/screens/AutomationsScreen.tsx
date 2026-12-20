@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -66,6 +66,327 @@ export interface AutomationsScreenProps {
 }
 
 type AutoTab = 'rules' | 'runs';
+
+const automationRuleKeyExtractor = (r: AutomationRule) => r.id;
+const automationRunKeyExtractor = (r: AutomationRun) => r.id;
+
+interface AutomationRuleRowItemProps {
+  rule: AutomationRule;
+  theme: ThemePalette;
+  stationNameMap: Map<string, string>;
+  spacePeers: MobileSpacePeer[];
+  memberAliases: Record<string, string> | null;
+  online: boolean;
+  unsupportedByHost: boolean;
+  isBusy: boolean;
+  onEdit: (rule: AutomationRule) => void;
+  onToggle: (rule: AutomationRule, nextEnabled: boolean) => void;
+  onRunNow: (rule: AutomationRule) => void;
+}
+
+const AutomationRuleRowItem = React.memo(function AutomationRuleRowItem({
+  rule,
+  theme,
+  stationNameMap,
+  spacePeers,
+  memberAliases,
+  online,
+  unsupportedByHost,
+  isBusy,
+  onEdit,
+  onToggle,
+  onRunNow,
+}: AutomationRuleRowItemProps) {
+  const isRunning = rule.lastStatus === 'running';
+  const isFailed = rule.lastStatus === 'failed';
+  const dotColor = isRunning
+    ? theme.accent
+    : isFailed
+      ? theme.err
+      : rule.enabled
+        ? theme.ok
+        : theme.text3;
+  const stLabel = formatStationLabel(rule.stationId, stationNameMap);
+  const runHostLabel = rule.runOnHostId
+    ? resolvePeerHostName(rule.runOnHostId, spacePeers, undefined, memberAliases)
+    : '';
+  const cbCount = (rule.callbacks || []).filter(c => c.enabled !== false).length;
+
+  return (
+    <Pressable
+      onPress={() => onEdit(rule)}
+      style={({ pressed }) => [{ opacity: pressed ? 0.88 : 1 }]}
+    >
+      <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+        <View style={styles.cardInner}>
+          {/* Row 1: Status dot + Name + GlassSwitch */}
+          <View style={styles.cardTop}>
+            <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+            <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={1}>
+              {rule.name}
+            </Text>
+            <GlassSwitch
+              theme={theme}
+              value={Boolean(rule.enabled)}
+              disabled={!online || isBusy || unsupportedByHost}
+              onValueChange={next => onToggle(rule, next)}
+            />
+          </View>
+
+          {/* Row 2: Trigger & Station Metadata Chips */}
+          <View style={styles.chipRow}>
+            <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
+              <Ionicons name="time-outline" size={11.5} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                {formatAutoTriggerSummary(rule.trigger)}
+              </Text>
+            </View>
+            <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+              <Ionicons name="hardware-chip-outline" size={11.5} color={theme.text3} />
+              <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '500' }} numberOfLines={1}>
+                {stLabel}
+                {rule.model ? ` · ${rule.model}` : ''}
+              </Text>
+            </View>
+            {runHostLabel ? (
+              <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                <Ionicons name="desktop-outline" size={11} color={theme.text3} />
+                <Text
+                  style={{ color: theme.text2, fontSize: 11, fontWeight: '500', maxWidth: 110 }}
+                  numberOfLines={1}
+                >
+                  {runHostLabel}
+                </Text>
+              </View>
+            ) : null}
+            {cbCount > 0 && (
+              <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                <Ionicons name="notifications-outline" size={11} color={theme.text3} />
+                <Text style={{ color: theme.text3, fontSize: 11 }}>{cbCount} 回调</Text>
+              </View>
+            )}
+          </View>
+
+          {/* Row 3: Description or plain Prompt excerpt */}
+          {(rule.description || rule.prompt) ? (
+            <Text style={[styles.excerpt, { color: theme.text2 }]} numberOfLines={2}>
+              {rule.description ||
+                rule.prompt
+                  .replace(/^#+\s*/gm, '')
+                  .replace(/[*_`~]/g, '')
+                  .replace(/\s+/g, ' ')
+                  .trim()}
+            </Text>
+          ) : null}
+
+          {/* Row 4: Next schedule / Run stats + 1-tap Run Now */}
+          <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
+            <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
+              {isRunning
+                ? '正在执行中…'
+                : rule.nextRunAt
+                  ? `下次：${formatAutoTime(rule.nextRunAt)}`
+                  : rule.runCount
+                    ? `已运行 ${rule.runCount} 次`
+                    : '等待手动或事件触发'}
+            </Text>
+
+            <Pressable
+              disabled={!online || isBusy || unsupportedByHost}
+              onPress={e => {
+                e.stopPropagation();
+                onRunNow(rule);
+              }}
+              style={[
+                styles.runPill,
+                {
+                  backgroundColor: theme.accentSoft,
+                  borderColor: theme.accentBorder,
+                  opacity: online && !isBusy ? 1 : 0.45,
+                },
+              ]}
+              hitSlop={6}
+            >
+              {isBusy ? (
+                <GlassSpinner theme={theme} size={13} />
+              ) : (
+                <Ionicons name="play" size={11.5} color={theme.accent} />
+              )}
+              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                {isBusy ? '启动中' : '立即运行'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </GlassSurface>
+    </Pressable>
+  );
+});
+
+interface AutomationRunRowItemProps {
+  run: AutomationRun;
+  theme: ThemePalette;
+  spacePeers: MobileSpacePeer[];
+  memberAliases: Record<string, string> | null;
+  online: boolean;
+  onDeleteRun?: (id: string) => Promise<void>;
+  onJumpToTask: (taskId: string) => void;
+}
+
+const AutomationRunRowItem = React.memo(function AutomationRunRowItem({
+  run,
+  theme,
+  spacePeers,
+  memberAliases,
+  online,
+  onDeleteRun,
+  onJumpToTask,
+}: AutomationRunRowItemProps) {
+  const isOk = run.status === 'completed';
+  const isErr = run.status === 'failed';
+  const isRun = run.status === 'running';
+  const stBg = isOk ? theme.okSoft : isErr ? theme.errSoft : theme.accentSoft;
+  const stFg = isOk ? theme.ok : isErr ? theme.err : theme.accent;
+  const stLbl = isOk ? '已完成' : isErr ? '失败' : '执行中';
+  const runHostLabel = run.hostId
+    ? resolvePeerHostName(run.hostId, spacePeers, undefined, memberAliases)
+    : '';
+  const cbs = run.callbackResults || [];
+
+  return (
+    <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+      <View style={styles.cardInner}>
+        <View style={styles.cardTop}>
+          <View style={[styles.badge, { backgroundColor: stBg }]}>
+            {isRun && <GlassSpinner theme={theme} size={11} />}
+            <Text style={{ color: stFg, fontSize: 11.5, fontWeight: '700' }}>{stLbl}</Text>
+          </View>
+          <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={1}>
+            {run.automationName || run.automationId}
+          </Text>
+          {online && onDeleteRun && !isRun && (
+            <Pressable
+              accessibilityLabel="删除记录"
+              hitSlop={8}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                Alert.alert('删除执行记录', '确定删除这条自动化执行记录吗？', [
+                  { text: '取消', style: 'cancel' },
+                  {
+                    text: '删除',
+                    style: 'destructive',
+                    onPress: () => {
+                      void onDeleteRun(run.id).catch(e => {
+                        Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
+                      });
+                    },
+                  },
+                ]);
+              }}
+            >
+              <Ionicons name="trash-outline" size={16} color={theme.text3} />
+            </Pressable>
+          )}
+        </View>
+
+        <View style={styles.chipRow}>
+          <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+            <Text style={{ color: theme.text2, fontSize: 11 }}>
+              {TRIGGER_REASON_LABEL[run.triggerReason] || run.triggerReason || '手动触发'}
+            </Text>
+          </View>
+          {runHostLabel ? (
+            <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+              <Ionicons name="desktop-outline" size={10.5} color={theme.text3} />
+              <Text
+                style={{ color: theme.text2, fontSize: 11, maxWidth: 110 }}
+                numberOfLines={1}
+              >
+                {runHostLabel}
+              </Text>
+            </View>
+          ) : null}
+          <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+            {formatAutoTime(run.startedAt)}
+            {run.durationSec ? ` · 耗时 ${run.durationSec}s` : ''}
+          </Text>
+        </View>
+
+        {run.summary ? (
+          <View style={[styles.runSummaryBox, { borderTopColor: theme.border }]}>
+            <MarkdownView theme={theme} content={run.summary} compact taskId={run.taskId} />
+          </View>
+        ) : null}
+
+        {run.error ? (
+          <View style={[styles.errBox, { backgroundColor: theme.errSoft, borderColor: theme.errBorder }]}>
+            <Text style={{ color: theme.err, fontSize: 12, lineHeight: 17 }}>
+              错误：{run.error}
+            </Text>
+          </View>
+        ) : null}
+
+        {cbs.length > 0 && (
+          <View style={styles.chipRow}>
+            {cbs.map((cr, idx) => (
+              <View
+                key={`${cr.callbackId}_${idx}`}
+                style={[
+                  styles.metaChip,
+                  {
+                    backgroundColor: cr.success ? theme.okSoft : theme.errSoft,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: cr.success ? theme.ok : theme.err,
+                    fontSize: 11,
+                    fontWeight: '600',
+                  }}
+                  numberOfLines={1}
+                >
+                  {cr.success ? '✓' : '✗'} {CALLBACK_KIND_LABEL[cr.kind] || cr.kind}
+                  {cr.statusCode ? ` ${cr.statusCode}` : ''}
+                  {cr.detail ? ` · ${cr.detail.slice(0, 28)}` : ''}
+                </Text>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {run.taskId ? (
+          <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
+            <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }}>
+              关联任务：{run.taskId}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                onJumpToTask(run.taskId!);
+              }}
+              style={({ pressed }) => [
+                styles.runPill,
+                {
+                  backgroundColor: theme.sub,
+                  borderColor: theme.border,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              <Ionicons name="terminal-outline" size={12.5} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                查看任务终端
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+    </GlassSurface>
+  );
+});
 
 export const AutomationsScreen = React.memo(function AutomationsScreen({
   theme,
@@ -167,39 +488,95 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
     setEditorOpen(true);
   };
 
-  const handleOpenEdit = (rule: AutomationRule) => {
+  const busyRuleIdRef = useRef(busyRuleId);
+  busyRuleIdRef.current = busyRuleId;
+
+  const handleOpenEdit = useCallback((rule: AutomationRule) => {
     Haptics.selectionAsync().catch(() => {});
     setEditingRule(rule);
     setEditorAISeed('');
     setEditorOpen(true);
-  };
+  }, []);
 
-  const handleToggle = async (rule: AutomationRule, nextEnabled: boolean) => {
-    if (!online || busyRuleId) return;
-    setBusyRuleId(rule.id);
-    try {
-      await onToggleRule(rule.id, nextEnabled);
-    } catch (e) {
-      Alert.alert('切换状态失败', e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusyRuleId(null);
-    }
-  };
+  const handleToggle = useCallback(
+    (rule: AutomationRule, nextEnabled: boolean) => {
+      if (!online || busyRuleIdRef.current) return;
+      setBusyRuleId(rule.id);
+      void onToggleRule(rule.id, nextEnabled)
+        .catch(e => {
+          Alert.alert('切换状态失败', e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          setBusyRuleId(null);
+        });
+    },
+    [online, onToggleRule],
+  );
 
-  const handleRunNow = async (rule: AutomationRule) => {
-    if (!online || busyRuleId) return;
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-    setBusyRuleId(rule.id);
-    try {
-      await onRunRuleNow(rule.id);
-      setRunsRuleFilter(rule.id);
-      setSubTab('runs');
-    } catch (e) {
-      Alert.alert('立即运行失败', e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusyRuleId(null);
-    }
-  };
+  const handleRunNow = useCallback(
+    (rule: AutomationRule) => {
+      if (!online || busyRuleIdRef.current) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      setBusyRuleId(rule.id);
+      void onRunRuleNow(rule.id)
+        .then(() => {
+          setRunsRuleFilter(rule.id);
+          setSubTab('runs');
+        })
+        .catch(e => {
+          Alert.alert('立即运行失败', e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          setBusyRuleId(null);
+        });
+    },
+    [online, onRunRuleNow],
+  );
+
+  const renderRuleItem = useCallback(
+    ({ item: rule }: { item: AutomationRule }) => (
+      <AutomationRuleRowItem
+        rule={rule}
+        theme={theme}
+        stationNameMap={stationNameMap}
+        spacePeers={spacePeers}
+        memberAliases={memberAliases}
+        online={online}
+        unsupportedByHost={unsupportedByHost}
+        isBusy={busyRuleId === rule.id}
+        onEdit={handleOpenEdit}
+        onToggle={handleToggle}
+        onRunNow={handleRunNow}
+      />
+    ),
+    [
+      theme,
+      stationNameMap,
+      spacePeers,
+      memberAliases,
+      online,
+      unsupportedByHost,
+      busyRuleId,
+      handleOpenEdit,
+      handleToggle,
+      handleRunNow,
+    ],
+  );
+
+  const renderRunItem = useCallback(
+    ({ item: run }: { item: AutomationRun }) => (
+      <AutomationRunRowItem
+        run={run}
+        theme={theme}
+        spacePeers={spacePeers}
+        memberAliases={memberAliases}
+        online={online}
+        onDeleteRun={onDeleteRun}
+        onJumpToTask={onJumpToTask}
+      />
+    ),
+    [theme, spacePeers, memberAliases, online, onDeleteRun, onJumpToTask],
+  );
 
   const handleEnableTemplate = async (tpl: AutomationTemplate) => {
     if (!online || enablingTplId) return;
@@ -330,7 +707,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
         <FlatList
           ref={rulesListRef}
           data={rules}
-          keyExtractor={r => r.id}
+          keyExtractor={automationRuleKeyExtractor}
           contentContainerStyle={styles.list}
           showsVerticalScrollIndicator={false}
           initialNumToRender={10}
@@ -402,133 +779,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
               </View>
             </GlassSurface>
           }
-          renderItem={({ item: rule }) => {
-            const isRunning = rule.lastStatus === 'running';
-            const isFailed = rule.lastStatus === 'failed';
-            const dotColor = isRunning
-              ? theme.accent
-              : isFailed
-                ? theme.err
-                : rule.enabled
-                  ? theme.ok
-                  : theme.text3;
-            const stLabel = formatStationLabel(rule.stationId, stationNameMap);
-            const runHostLabel = rule.runOnHostId
-              ? resolvePeerHostName(rule.runOnHostId, spacePeers, undefined, memberAliases)
-              : '';
-            const cbCount = (rule.callbacks || []).filter(c => c.enabled !== false).length;
-            const isBusy = busyRuleId === rule.id;
-
-            return (
-              <Pressable
-                onPress={() => handleOpenEdit(rule)}
-                style={({ pressed }) => [{ opacity: pressed ? 0.88 : 1 }]}
-              >
-                <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
-                  <View style={styles.cardInner}>
-                    {/* Row 1: Status dot + Name + GlassSwitch */}
-                    <View style={styles.cardTop}>
-                      <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
-                      <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={1}>
-                        {rule.name}
-                      </Text>
-                      <GlassSwitch
-                        theme={theme}
-                        value={Boolean(rule.enabled)}
-                        disabled={!online || isBusy || unsupportedByHost}
-                        onValueChange={next => void handleToggle(rule, next)}
-                      />
-                    </View>
-
-                    {/* Row 2: Trigger & Station Metadata Chips */}
-                    <View style={styles.chipRow}>
-                      <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
-                        <Ionicons name="time-outline" size={11.5} color={theme.accent} />
-                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
-                          {formatAutoTriggerSummary(rule.trigger)}
-                        </Text>
-                      </View>
-                      <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
-                        <Ionicons name="hardware-chip-outline" size={11.5} color={theme.text3} />
-                        <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '500' }} numberOfLines={1}>
-                          {stLabel}
-                          {rule.model ? ` · ${rule.model}` : ''}
-                        </Text>
-                      </View>
-                      {runHostLabel ? (
-                        <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
-                          <Ionicons name="desktop-outline" size={11} color={theme.text3} />
-                          <Text
-                            style={{ color: theme.text2, fontSize: 11, fontWeight: '500', maxWidth: 110 }}
-                            numberOfLines={1}
-                          >
-                            {runHostLabel}
-                          </Text>
-                        </View>
-                      ) : null}
-                      {cbCount > 0 && (
-                        <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
-                          <Ionicons name="notifications-outline" size={11} color={theme.text3} />
-                          <Text style={{ color: theme.text3, fontSize: 11 }}>{cbCount} 回调</Text>
-                        </View>
-                      )}
-                    </View>
-
-                    {/* Row 3: Description or plain Prompt excerpt */}
-                    {(rule.description || rule.prompt) ? (
-                      <Text style={[styles.excerpt, { color: theme.text2 }]} numberOfLines={2}>
-                        {rule.description ||
-                          rule.prompt
-                            .replace(/^#+\s*/gm, '')
-                            .replace(/[*_`~]/g, '')
-                            .replace(/\s+/g, ' ')
-                            .trim()}
-                      </Text>
-                    ) : null}
-
-                    {/* Row 4: Next schedule / Run stats + 1-tap Run Now */}
-                    <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
-                      <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
-                        {isRunning
-                          ? '正在执行中…'
-                          : rule.nextRunAt
-                            ? `下次：${formatAutoTime(rule.nextRunAt)}`
-                            : rule.runCount
-                              ? `已运行 ${rule.runCount} 次`
-                              : '等待手动或事件触发'}
-                      </Text>
-
-                      <Pressable
-                        disabled={!online || isBusy || unsupportedByHost}
-                        onPress={e => {
-                          e.stopPropagation();
-                          void handleRunNow(rule);
-                        }}
-                        style={[
-                          styles.runPill,
-                          {
-                            backgroundColor: theme.accentSoft,
-                            borderColor: theme.accentBorder,
-                            opacity: online && !isBusy ? 1 : 0.45,
-                          },
-                        ]}
-                        hitSlop={6}
-                      >
-                        {isBusy ? (
-                          <GlassSpinner theme={theme} size={13} />
-                        ) : (
-                          <Ionicons name="play" size={11.5} color={theme.accent} />
-                        )}
-                        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
-                          {isBusy ? '启动中' : '立即运行'}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                </GlassSurface>
-              </Pressable>
-            );
-          }}
+          renderItem={renderRuleItem}
         />
       ) : (
         /* TAB 2: Execution Runs */
@@ -644,7 +895,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
           <FlatList
             ref={runsListRef}
             data={filteredRuns}
-            keyExtractor={r => r.id}
+            keyExtractor={automationRunKeyExtractor}
             contentContainerStyle={styles.list}
             showsVerticalScrollIndicator={false}
             initialNumToRender={10}
@@ -711,152 +962,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                 </View>
               </GlassSurface>
             }
-            renderItem={({ item: run }) => {
-              const isOk = run.status === 'completed';
-              const isErr = run.status === 'failed';
-              const isRun = run.status === 'running';
-              const stBg = isOk ? theme.okSoft : isErr ? theme.errSoft : theme.accentSoft;
-              const stFg = isOk ? theme.ok : isErr ? theme.err : theme.accent;
-              const stLbl = isOk ? '已完成' : isErr ? '失败' : '执行中';
-              const runHostLabel = run.hostId
-                ? resolvePeerHostName(run.hostId, spacePeers, undefined, memberAliases)
-                : '';
-              const cbs = run.callbackResults || [];
-
-              return (
-                <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
-                  <View style={styles.cardInner}>
-                    <View style={styles.cardTop}>
-                      <View style={[styles.badge, { backgroundColor: stBg }]}>
-                        {isRun && <GlassSpinner theme={theme} size={11} />}
-                        <Text style={{ color: stFg, fontSize: 11.5, fontWeight: '700' }}>{stLbl}</Text>
-                      </View>
-                      <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={1}>
-                        {run.automationName || run.automationId}
-                      </Text>
-                      {online && onDeleteRun && !isRun && (
-                        <Pressable
-                          accessibilityLabel="删除记录"
-                          hitSlop={8}
-                          onPress={() => {
-                            Haptics.selectionAsync().catch(() => {});
-                            Alert.alert('删除执行记录', '确定删除这条自动化执行记录吗？', [
-                              { text: '取消', style: 'cancel' },
-                              {
-                                text: '删除',
-                                style: 'destructive',
-                                onPress: () => {
-                                  void onDeleteRun(run.id).catch(e => {
-                                    Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
-                                  });
-                                },
-                              },
-                            ]);
-                          }}
-                        >
-                          <Ionicons name="trash-outline" size={16} color={theme.text3} />
-                        </Pressable>
-                      )}
-                    </View>
-
-                    <View style={styles.chipRow}>
-                      <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
-                        <Text style={{ color: theme.text2, fontSize: 11 }}>
-                          {TRIGGER_REASON_LABEL[run.triggerReason] || run.triggerReason || '手动触发'}
-                        </Text>
-                      </View>
-                      {runHostLabel ? (
-                        <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
-                          <Ionicons name="desktop-outline" size={10.5} color={theme.text3} />
-                          <Text
-                            style={{ color: theme.text2, fontSize: 11, maxWidth: 110 }}
-                            numberOfLines={1}
-                          >
-                            {runHostLabel}
-                          </Text>
-                        </View>
-                      ) : null}
-                      <Text style={{ color: theme.text3, fontSize: 11.5 }}>
-                        {formatAutoTime(run.startedAt)}
-                        {run.durationSec ? ` · 耗时 ${run.durationSec}s` : ''}
-                      </Text>
-                    </View>
-
-                    {run.summary ? (
-                      <View style={[styles.runSummaryBox, { borderTopColor: theme.border }]}>
-                        <MarkdownView theme={theme} content={run.summary} compact taskId={run.taskId} />
-                      </View>
-                    ) : null}
-
-                    {run.error ? (
-                      <View style={[styles.errBox, { backgroundColor: theme.errSoft, borderColor: theme.errBorder }]}>
-                        <Text style={{ color: theme.err, fontSize: 12, lineHeight: 17 }}>
-                          错误：{run.error}
-                        </Text>
-                      </View>
-                    ) : null}
-
-                    {cbs.length > 0 && (
-                      <View style={styles.chipRow}>
-                        {cbs.map((cr, idx) => (
-                          <View
-                            key={`${cr.callbackId}_${idx}`}
-                            style={[
-                              styles.metaChip,
-                              {
-                                backgroundColor: cr.success ? theme.okSoft : theme.errSoft,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={{
-                                color: cr.success ? theme.ok : theme.err,
-                                fontSize: 11,
-                                fontWeight: '600',
-                              }}
-                              numberOfLines={1}
-                            >
-                              {cr.success ? '✓' : '✗'} {CALLBACK_KIND_LABEL[cr.kind] || cr.kind}
-                              {cr.statusCode ? ` ${cr.statusCode}` : ''}
-                              {cr.detail ? ` · ${cr.detail.slice(0, 28)}` : ''}
-                            </Text>
-                          </View>
-                        ))}
-                      </View>
-                    )}
-
-                    {run.taskId ? (
-                      <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
-                        <Text style={{ color: theme.text3, fontSize: 11.5, flex: 1 }}>
-                          关联任务：{run.taskId}
-                        </Text>
-                        <Pressable
-                          accessibilityRole="button"
-                          hitSlop={8}
-                          onPress={() => {
-                            Haptics.selectionAsync().catch(() => {});
-                            onJumpToTask(run.taskId!);
-                          }}
-                          style={({ pressed }) => [
-                            styles.runPill,
-                            {
-                              backgroundColor: theme.sub,
-                              borderColor: theme.border,
-                              opacity: pressed ? 0.72 : 1,
-                            },
-                          ]}
-                        >
-                          <Ionicons name="terminal-outline" size={12.5} color={theme.accent} />
-                          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
-                            查看任务终端
-                          </Text>
-                        </Pressable>
-                      </View>
-                    ) : null}
-                  </View>
-                </GlassSurface>
-              );
-            }}
+            renderItem={renderRunItem}
           />
         </View>
       )}

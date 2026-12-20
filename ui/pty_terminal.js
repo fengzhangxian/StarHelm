@@ -20,12 +20,21 @@
   function currentXtermTheme() {
     const isLight = document.documentElement.dataset.mode === 'light';
     if (isLight) {
+      let accent = '#2563eb';
+      let accentRgb = '37, 99, 235';
+      try {
+        const cs = getComputedStyle(document.documentElement);
+        const a = cs.getPropertyValue('--accent').trim();
+        const rgb = cs.getPropertyValue('--accent-rgb').trim();
+        if (a) accent = a;
+        if (rgb) accentRgb = rgb;
+      } catch {}
       return {
         background: '#00000000',
         foreground: '#1e293b',
-        cursor: '#2563eb',
+        cursor: accent,
         cursorAccent: '#ffffff',
-        selectionBackground: 'rgba(37, 99, 235, 0.20)',
+        selectionBackground: `rgba(${accentRgb}, 0.20)`,
         black: '#1e293b',
         red: '#dc2626',
         green: '#059669',
@@ -34,7 +43,7 @@
         magenta: '#7c3aed',
         cyan: '#0284c7',
         white: '#475569',
-        brightBlack: '#64748b',
+        brightBlack: '#475569',
         brightRed: '#b91c1c',
         brightGreen: '#047857',
         brightYellow: '#92400e',

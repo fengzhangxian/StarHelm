@@ -111,12 +111,50 @@ type relGitHeadCacheEntry struct {
 	fetchedAt time.Time
 }
 
-const relGitHeadCacheTTL = 8 * time.Second
+const (
+	relGitHeadCacheTTL        = 8 * time.Second
+	relGitHeadCacheMaxEntries = 256
+)
 
 var (
 	relGitHeadCacheMu sync.RWMutex
 	relGitHeadCache   = map[string]relGitHeadCacheEntry{}
 )
+
+func putRelGitHeadCache(cacheKey string, ent relGitHeadCacheEntry) {
+	if cacheKey == "" {
+		return
+	}
+	writeNow := ent.fetchedAt
+	if writeNow.IsZero() {
+		writeNow = time.Now()
+		ent.fetchedAt = writeNow
+	}
+	relGitHeadCacheMu.Lock()
+	for k, e := range relGitHeadCache {
+		if writeNow.Sub(e.fetchedAt) >= relGitHeadCacheTTL {
+			delete(relGitHeadCache, k)
+		}
+	}
+	if _, exists := relGitHeadCache[cacheKey]; !exists {
+		for len(relGitHeadCache) >= relGitHeadCacheMaxEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, e := range relGitHeadCache {
+				if oldestKey == "" || e.fetchedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = e.fetchedAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(relGitHeadCache, oldestKey)
+		}
+	}
+	relGitHeadCache[cacheKey] = ent
+	relGitHeadCacheMu.Unlock()
+}
 
 func relInvalidateGitHeadCache(dirs ...string) {
 	relGitHeadCacheMu.Lock()
@@ -236,15 +274,7 @@ func relGitBranchAndHead(ctx context.Context, dir string) (string, string, bool)
 		}
 	}
 
-	relGitHeadCacheMu.Lock()
-	if len(relGitHeadCache) > 256 {
-		for k, e := range relGitHeadCache {
-			if now.Sub(e.fetchedAt) >= relGitHeadCacheTTL {
-				delete(relGitHeadCache, k)
-			}
-		}
-	}
-	relGitHeadCache[cacheKey] = relGitHeadCacheEntry{
+	putRelGitHeadCache(cacheKey, relGitHeadCacheEntry{
 		branch:    branch,
 		head:      head,
 		ok:        ok,
@@ -253,8 +283,7 @@ func relGitBranchAndHead(ctx context.Context, dir string) (string, string, bool)
 		refPath:   absRef,
 		refMod:    refMod,
 		fetchedAt: time.Now(),
-	}
-	relGitHeadCacheMu.Unlock()
+	})
 	return branch, head, ok
 }
 

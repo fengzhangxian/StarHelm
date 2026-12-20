@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"sort"
@@ -32,10 +33,9 @@ var (
 		}
 		return &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 16, IdleConnTimeout: 25 * time.Second}
 	}()
-	mcpSessionCacheMu  sync.Mutex
-	mcpSessionCache    = map[string]cachedMCPSession{}
-	mcpSessionInitMu   sync.Mutex
-	mcpSessionInitLock = map[string]*sync.Mutex{}
+	mcpSessionCacheMu     sync.Mutex
+	mcpSessionCache       = map[string]cachedMCPSession{}
+	mcpSessionInitStripes [32]sync.Mutex
 )
 
 // CloseIdleMCPConnections flushes pooled keep-alive MCP sockets (e.g. after OS sleep/hibernate wake).
@@ -49,17 +49,16 @@ type cachedMCPSession struct {
 	updatedAt time.Time
 }
 
-const mcpSessionCacheTTL = 12 * time.Minute
+const (
+	mcpSessionCacheTTL        = 12 * time.Minute
+	mcpSessionCacheMaxEntries = 64
+)
 
-func getMCPSessionInitMutex(key string) *sync.Mutex {
-	mcpSessionInitMu.Lock()
-	defer mcpSessionInitMu.Unlock()
-	m := mcpSessionInitLock[key]
-	if m == nil {
-		m = &sync.Mutex{}
-		mcpSessionInitLock[key] = m
-	}
-	return m
+func mcpSessionInitStripe(endpoint string) *sync.Mutex {
+	norm := strings.ToLower(strings.TrimRight(strings.TrimSpace(endpoint), "/"))
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(norm))
+	return &mcpSessionInitStripes[h.Sum32()%uint32(len(mcpSessionInitStripes))]
 }
 
 func mcpSessionCacheKey(endpoint, bearer string, headers map[string]string) string {
@@ -103,8 +102,30 @@ func saveCachedMCPSession(endpoint, bearer string, headers map[string]string, si
 		return
 	}
 	key := mcpSessionCacheKey(endpoint, bearer, headers)
+	now := time.Now()
 	mcpSessionCacheMu.Lock()
-	mcpSessionCache[key] = cachedMCPSession{id: sid, stateless: stateless, updatedAt: time.Now()}
+	mcpSessionCache[key] = cachedMCPSession{id: sid, stateless: stateless, updatedAt: now}
+	if len(mcpSessionCache) > mcpSessionCacheMaxEntries {
+		for k, ent := range mcpSessionCache {
+			if now.Sub(ent.updatedAt) > mcpSessionCacheTTL {
+				delete(mcpSessionCache, k)
+			}
+		}
+		for len(mcpSessionCache) > mcpSessionCacheMaxEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, ent := range mcpSessionCache {
+				if oldestKey == "" || ent.updatedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = ent.updatedAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(mcpSessionCache, oldestKey)
+		}
+	}
 	mcpSessionCacheMu.Unlock()
 }
 
@@ -420,8 +441,8 @@ func (c *MCPClient) ensureSession(ctx context.Context) error {
 	if ready {
 		return nil
 	}
-	// Serialize initialize handshakes per endpoint/credential tuple across ephemeral clients (eliminates thundering herd).
-	epMu := getMCPSessionInitMutex(mcpSessionCacheKey(c.endpoint, c.bearer, c.headers))
+	// Serialize initialize handshakes per normalized endpoint stripe across ephemeral clients (eliminates thundering herd without leaking bearer keys).
+	epMu := mcpSessionInitStripe(c.endpoint)
 	epMu.Lock()
 	defer epMu.Unlock()
 	c.mu.Lock()

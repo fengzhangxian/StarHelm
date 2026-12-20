@@ -28,6 +28,82 @@ import { getGlobalTypography } from '../typography';
 
 export { stripMarkdownPreview };
 
+export const DIFF_INITIAL_LINE_CAP = 160;
+
+const DiffCodeBlock = React.memo(function DiffCodeBlock({
+  code,
+  theme,
+}: {
+  code: string;
+  theme: ThemePalette;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const lines = React.useMemo(() => code.split('\n'), [code]);
+  const hiddenCount =
+    !expanded && lines.length > DIFF_INITIAL_LINE_CAP
+      ? lines.length - DIFF_INITIAL_LINE_CAP
+      : 0;
+  const visibleLines =
+    hiddenCount > 0 ? lines.slice(0, DIFF_INITIAL_LINE_CAP) : lines;
+
+  return (
+    <>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+        <View style={styles.codeBody}>
+          {visibleLines.map((ln, li) => {
+            const isAdd = ln.startsWith('+') && !ln.startsWith('+++');
+            const isDel = ln.startsWith('-') && !ln.startsWith('---');
+            const isHunk = ln.startsWith('@@');
+            return (
+              <Text
+                key={li}
+                style={[
+                  styles.codeTxt,
+                  {
+                    color: isAdd
+                      ? theme.ok
+                      : isDel
+                        ? theme.err
+                        : isHunk
+                          ? theme.accent
+                          : theme.text2,
+                    backgroundColor: isAdd
+                      ? theme.okSoft
+                      : isDel
+                        ? theme.errSoft
+                        : 'transparent',
+                  },
+                ]}
+                selectable
+              >
+                {ln || ' '}
+              </Text>
+            );
+          })}
+        </View>
+      </ScrollView>
+      {hiddenCount > 0 && (
+        <Pressable
+          onPress={() => setExpanded(true)}
+          style={({ pressed }) => [
+            styles.diffExpandBtn,
+            {
+              borderTopColor: theme.border,
+              backgroundColor: theme.sub,
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+        >
+          <Ionicons name="chevron-down-outline" size={13} color={theme.accent} />
+          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+            展开剩余 {hiddenCount} 行
+          </Text>
+        </Pressable>
+      )}
+    </>
+  );
+});
+
 interface MarkdownViewProps {
   theme: ThemePalette;
   content?: string | null;
@@ -759,40 +835,11 @@ function renderBlockList(
               )}
             </View>
           )}
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            <View style={styles.codeBody}>
-              {isDiff ? (
-                b.code.split('\n').map((ln, li) => {
-                  const isAdd = ln.startsWith('+') && !ln.startsWith('+++');
-                  const isDel = ln.startsWith('-') && !ln.startsWith('---');
-                  const isHunk = ln.startsWith('@@');
-                  return (
-                    <Text
-                      key={li}
-                      style={[
-                        styles.codeTxt,
-                        {
-                          color: isAdd
-                            ? theme.ok
-                            : isDel
-                              ? theme.err
-                              : isHunk
-                                ? theme.accent
-                                : theme.text2,
-                          backgroundColor: isAdd
-                            ? theme.okSoft
-                            : isDel
-                              ? theme.errSoft
-                              : 'transparent',
-                        },
-                      ]}
-                      selectable
-                    >
-                      {ln || ' '}
-                    </Text>
-                  );
-                })
-              ) : (
+          {isDiff ? (
+            <DiffCodeBlock code={b.code} theme={theme} />
+          ) : (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+              <View style={styles.codeBody}>
                 <Text
                   style={[
                     styles.codeTxt,
@@ -802,9 +849,9 @@ function renderBlockList(
                 >
                   {b.code}
                 </Text>
-              )}
-            </View>
-          </ScrollView>
+              </View>
+            </ScrollView>
+          )}
         </View>
       );
     }
@@ -1022,6 +1069,15 @@ const styles = StyleSheet.create({
     fontFamily: MONO,
     fontSize: 12,
     lineHeight: 18,
+  },
+  diffExpandBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   quoteBox: {
     borderLeftWidth: 3,

@@ -30,6 +30,7 @@ import {
 import { InlinePreviewImage, MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot } from '../utils/media';
 import { resolvePeerHostName } from '../utils/dispatchHelpers';
+import { useChatStream } from '../utils/liveStreamStore';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   ChatMessage,
@@ -84,7 +85,6 @@ export interface ChatModalProps {
   memberAliases?: Record<string, string> | null;
   contextRefSuggestion?: ChatReference | null;
   eventTick: number;
-  streamState?: { sessionId: string; text: string; engine?: string } | null;
   onClose: () => void;
   onListSessions: () => Promise<ChatSession[]>;
   onGetSession: (id: string) => Promise<ChatSessionDetail>;
@@ -268,6 +268,175 @@ const ChatMessageRow = memo(function ChatMessageRow({
   );
 });
 
+function isMarkdownFenceClose(trimmed: string, ch: string, minLen: number): boolean {
+  if (trimmed.length < minLen) return false;
+  let count = 0;
+  while (count < trimmed.length && trimmed[count] === ch) count++;
+  return count >= minLen && count === trimmed.length;
+}
+
+export function splitFinalizedMarkdownBlocks(
+  text: string,
+): { finalized: string[]; active: string } {
+  const normalized = String(text || '').replace(/\r\n/g, '\n');
+  if (!normalized) return { finalized: [], active: '' };
+  const lines = normalized.split('\n');
+  const finalized: string[] = [];
+  let buf: string[] = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    const tr = ln.trim();
+    if (!fenceChar) {
+      const fm = tr.match(/^(`{3,}|~{3,})/);
+      if (fm && !(fm[1][0] === '`' && tr.slice(fm[1].length).includes('`'))) {
+        fenceChar = fm[1][0];
+        fenceLen = fm[1].length;
+        buf.push(ln);
+        continue;
+      }
+      if (tr === '') {
+        if (buf.length > 0 && i < lines.length - 1) {
+          finalized.push(buf.join('\n'));
+          buf = [];
+        }
+        continue;
+      }
+      buf.push(ln);
+    } else {
+      buf.push(ln);
+      if (isMarkdownFenceClose(tr, fenceChar, fenceLen)) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    }
+  }
+
+  return { finalized, active: buf.join('\n') };
+}
+
+const FinalizedMarkdownBlock = memo(function FinalizedMarkdownBlock({
+  content,
+  theme,
+  baseDir,
+}: {
+  content: string;
+  theme: ThemePalette;
+  baseDir?: string;
+}) {
+  return <MarkdownView content={content} theme={theme} baseDir={baseDir} />;
+});
+
+interface ChatStreamFooterProps {
+  activeId: string;
+  isRunning: boolean;
+  isLocalRunning: boolean;
+  isRemoteRunning: boolean;
+  remoteHostLabel: string;
+  sending: boolean;
+  fallbackText: string;
+  fallbackEngine: string;
+  repoPath?: string;
+  theme: ThemePalette;
+}
+
+const ChatStreamFooter = memo(function ChatStreamFooter({
+  activeId,
+  isRunning,
+  isLocalRunning,
+  isRemoteRunning,
+  remoteHostLabel,
+  sending,
+  fallbackText,
+  fallbackEngine,
+  repoPath,
+  theme,
+}: ChatStreamFooterProps) {
+  const streamState = useChatStream();
+  const matchedStream =
+    streamState && activeId && streamState.sessionId === activeId ? streamState : null;
+  const liveStreamText = matchedStream?.text || fallbackText || '';
+  const liveStreamEngine = matchedStream?.engine || fallbackEngine || '';
+
+  const { finalized, active } = useMemo(
+    () => splitFinalizedMarkdownBlocks(liveStreamText),
+    [liveStreamText],
+  );
+
+  if (!isRunning && !sending && !matchedStream?.text) {
+    return null;
+  }
+
+  const baseDir = repoPath || undefined;
+  const hasStreamBody = finalized.length > 0 || Boolean(active.trim());
+
+  return (
+    <View style={{ gap: 8 }}>
+      {hasStreamBody && (
+        <View
+          style={[
+            styles.bubble,
+            styles.assistantBubble,
+            { backgroundColor: theme.card, borderColor: theme.border },
+          ]}
+        >
+          <View style={styles.streamMdStack}>
+            {finalized.map((blk, i) => (
+              <FinalizedMarkdownBlock
+                key={i}
+                content={blk}
+                theme={theme}
+                baseDir={baseDir}
+              />
+            ))}
+            {Boolean(active.trim()) && (
+              <MarkdownView content={active} theme={theme} baseDir={baseDir} />
+            )}
+          </View>
+        </View>
+      )}
+      <View
+        style={[
+          styles.thinkingBox,
+          {
+            backgroundColor: theme.card,
+            borderColor: isRemoteRunning && !isLocalRunning ? theme.accentBorder : theme.border,
+          },
+        ]}
+      >
+        <ActivityIndicator size="small" color={theme.accent} />
+        {isRemoteRunning && !isLocalRunning && remoteHostLabel ? (
+          <View
+            style={[
+              styles.remoteHostPill,
+              { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+            ]}
+          >
+            <Ionicons name="desktop-outline" size={11} color={theme.accent} />
+            <Text
+              style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}
+              numberOfLines={1}
+            >
+              {remoteHostLabel}
+            </Text>
+          </View>
+        ) : null}
+        <Text style={{ color: theme.text2, fontSize: 12.5, flexShrink: 1 }}>
+          {sending
+            ? '正在发送…'
+            : isRemoteRunning && !isLocalRunning
+              ? '远端主机正在生成回复…'
+              : liveStreamText
+                ? `${liveStreamEngine ? liveStreamEngine + ' · ' : ''}正在输出…`
+                : `${liveStreamEngine ? liveStreamEngine + ' ' : ''}正在思考…`}
+        </Text>
+      </View>
+    </View>
+  );
+});
+
 export function ChatModal(props: ChatModalProps) {
   if (!props.visible) return null;
   return <ChatModalInner {...props} />;
@@ -283,7 +452,6 @@ function ChatModalInner({
   memberAliases,
   contextRefSuggestion,
   eventTick,
-  streamState,
   onClose,
   onListSessions,
   onGetSession,
@@ -846,18 +1014,39 @@ function ChatModalInner({
     ],
   );
 
-  const liveStreamText =
-    streamState && streamState.sessionId === activeId && streamState.text
-      ? streamState.text
-      : detail?.session?.id === activeId
-        ? detail.streamingText || ''
-        : '';
-  const liveStreamEngine =
-    streamState && streamState.sessionId === activeId && streamState.engine
-      ? streamState.engine
-      : detail?.session?.id === activeId
-        ? detail.streamingEngine || ''
-        : '';
+  const fallbackStreamingText =
+    detail?.session?.id === activeId ? detail.streamingText || '' : '';
+  const fallbackStreamingEngine =
+    detail?.session?.id === activeId ? detail.streamingEngine || '' : '';
+
+  const listFooterComponent = useMemo(
+    () => (
+      <ChatStreamFooter
+        activeId={activeId}
+        isRunning={isRunning}
+        isLocalRunning={isLocalRunning}
+        isRemoteRunning={isRemoteRunning}
+        remoteHostLabel={remoteHostLabel}
+        sending={sending}
+        fallbackText={fallbackStreamingText}
+        fallbackEngine={fallbackStreamingEngine}
+        repoPath={currentMeta.repoPath}
+        theme={theme}
+      />
+    ),
+    [
+      activeId,
+      isRunning,
+      isLocalRunning,
+      isRemoteRunning,
+      remoteHostLabel,
+      sending,
+      fallbackStreamingText,
+      fallbackStreamingEngine,
+      currentMeta.repoPath,
+      theme,
+    ],
+  );
 
   const headerBg =
     Platform.OS === 'android'
@@ -1068,53 +1257,7 @@ function ChatModalInner({
                   </View>
                 ) : null
               }
-              ListFooterComponent={
-                isRunning || sending ? (
-                  <View style={{ gap: 8 }}>
-                    {Boolean(liveStreamText) && (
-                      <View style={[styles.bubble, styles.assistantBubble, { backgroundColor: theme.card, borderColor: theme.border }]}>
-                        <MarkdownView content={liveStreamText} theme={theme} baseDir={currentMeta.repoPath || undefined} />
-                      </View>
-                    )}
-                    <View
-                      style={[
-                        styles.thinkingBox,
-                        {
-                          backgroundColor: theme.card,
-                          borderColor: isRemoteRunning && !isLocalRunning ? theme.accentBorder : theme.border,
-                        },
-                      ]}
-                    >
-                      <ActivityIndicator size="small" color={theme.accent} />
-                      {isRemoteRunning && !isLocalRunning && remoteHostLabel ? (
-                        <View
-                          style={[
-                            styles.remoteHostPill,
-                            { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
-                          ]}
-                        >
-                          <Ionicons name="desktop-outline" size={11} color={theme.accent} />
-                          <Text
-                            style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}
-                            numberOfLines={1}
-                          >
-                            {remoteHostLabel}
-                          </Text>
-                        </View>
-                      ) : null}
-                      <Text style={{ color: theme.text2, fontSize: 12.5, flexShrink: 1 }}>
-                        {sending
-                          ? '正在发送…'
-                          : isRemoteRunning && !isLocalRunning
-                            ? '远端主机正在生成回复…'
-                            : liveStreamText
-                              ? `${liveStreamEngine ? liveStreamEngine + ' · ' : ''}正在输出…`
-                              : `${liveStreamEngine ? liveStreamEngine + ' ' : ''}正在思考…`}
-                      </Text>
-                    </View>
-                  </View>
-                ) : null
-              }
+              ListFooterComponent={listFooterComponent}
             />
 
             {/* Composer */}
@@ -1790,6 +1933,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: RADIUS.pill,
+  },
+  streamMdStack: {
+    gap: 11,
   },
   composerWrap: {
     borderTopWidth: StyleSheet.hairlineWidth,

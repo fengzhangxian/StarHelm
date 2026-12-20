@@ -1133,10 +1133,51 @@ type dtConvOwnerCacheEntry struct {
 	ByClean   map[string]dtResourceOwnerHit
 }
 
+const (
+	dtMediaOwnerCacheTTL        = 10 * time.Minute
+	dtMediaOwnerCacheMaxEntries = 64
+)
+
 var (
 	dtMediaOwnerCacheMu sync.Mutex
 	dtMediaOwnerCache   = map[string]dtConvOwnerCacheEntry{}
 )
+
+func pruneDTMediaOwnerCacheLocked(now time.Time) {
+	for k, ent := range dtMediaOwnerCache {
+		if now.Sub(ent.FetchedAt) >= dtMediaOwnerCacheTTL {
+			delete(dtMediaOwnerCache, k)
+		}
+	}
+	for len(dtMediaOwnerCache) > dtMediaOwnerCacheMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, ent := range dtMediaOwnerCache {
+			if oldestKey == "" || ent.FetchedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ent.FetchedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(dtMediaOwnerCache, oldestKey)
+	}
+}
+
+func putDTMediaOwnerCache(cid string, ent dtConvOwnerCacheEntry) {
+	if cid == "" {
+		return
+	}
+	now := time.Now()
+	if ent.FetchedAt.IsZero() {
+		ent.FetchedAt = now
+	}
+	dtMediaOwnerCacheMu.Lock()
+	dtMediaOwnerCache[cid] = ent
+	pruneDTMediaOwnerCacheLocked(now)
+	dtMediaOwnerCacheMu.Unlock()
+}
 
 func indexDingTalkOwnerMessages(objs []map[string]any, exact map[string]dtResourceOwnerHit, clean map[string]dtResourceOwnerHit) {
 	put := func(rid, mid, outerMID, rType string) {
@@ -1287,9 +1328,7 @@ func resolveDingTalkResourceOwnerFromHistory(ctx context.Context, dwsBin, cid, r
 	}
 	ent := dtConvOwnerCacheEntry{FetchedAt: time.Now(), ByExact: exact, ByClean: clean}
 	if h, ok := lookup(ent); ok {
-		dtMediaOwnerCacheMu.Lock()
-		dtMediaOwnerCache[cid] = ent
-		dtMediaOwnerCacheMu.Unlock()
+		putDTMediaOwnerCache(cid, ent)
 		return h
 	}
 
@@ -1297,16 +1336,12 @@ func resolveDingTalkResourceOwnerFromHistory(ctx context.Context, dwsBin, cid, r
 	if startStr, endStr, ok := dingTalkTimeWindow(task.SourceCreatedAt); ok {
 		indexDingTalkOwnerMessages(fetchBatch("--start", startStr, "--end", endStr), exact, clean)
 		ent.FetchedAt = time.Now()
-		dtMediaOwnerCacheMu.Lock()
-		dtMediaOwnerCache[cid] = ent
-		dtMediaOwnerCacheMu.Unlock()
+		putDTMediaOwnerCache(cid, ent)
 		if h, hit := lookup(ent); hit {
 			return h
 		}
 	}
-	dtMediaOwnerCacheMu.Lock()
-	dtMediaOwnerCache[cid] = ent
-	dtMediaOwnerCacheMu.Unlock()
+	putDTMediaOwnerCache(cid, ent)
 	return dtResourceOwnerHit{}
 }
 

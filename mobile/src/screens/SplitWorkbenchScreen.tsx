@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -57,6 +57,324 @@ interface SplitWorkbenchScreenProps {
 function isRunningStatus(st?: SplitJobStatus): boolean {
   return st === 'queued' || st === 'preparing' || st === 'analyzing' || st === 'applying';
 }
+
+interface SplitRowEntry {
+  id: string;
+  task?: MobileTaskSummary;
+  job?: SplitJobSummary;
+}
+
+const splitRowKeyExtractor = (item: SplitRowEntry) => item.id;
+
+function renderSplitStatusPill(
+  theme: ThemePalette,
+  job?: SplitJobSummary,
+  task?: MobileTaskSummary,
+) {
+  if (job) {
+    if (job.status === 'queued') {
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.sub }]}>
+          <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>排队中</Text>
+        </View>
+      );
+    }
+    if (job.status === 'preparing' || job.status === 'analyzing' || job.status === 'applying') {
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+          <ElapsedText
+            startedAt={job.startedAt || job.createdAt}
+            prefix={`${job.stage || '拆解中'} · `}
+            style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}
+            numberOfLines={1}
+          />
+        </View>
+      );
+    }
+    if (job.status === 'ready') {
+      if (job.error) {
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.errSoft }]}>
+            <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
+              {job.stage || '建单失败'}
+            </Text>
+          </View>
+        );
+      }
+      if (job.draftHeld) {
+        const cnt = Number(job.blockingClarificationCount || job.clarificationCount || 0);
+        return (
+          <View style={[styles.badge, { backgroundColor: theme.warnSoft }]}>
+            <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
+              待澄清{cnt > 0 ? ` · ${cnt} 项` : ''}
+            </Text>
+          </View>
+        );
+      }
+      const clarCnt = Number(job.clarificationCount || 0);
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
+          <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
+            待审 · {job.itemCount || 0} 条{clarCnt > 0 ? ` · ${clarCnt} 待澄清` : ''}
+          </Text>
+        </View>
+      );
+    }
+    if (job.status === 'failed') {
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.errSoft }]}>
+          <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }}>拆单失败</Text>
+        </View>
+      );
+    }
+    if (job.status === 'done') {
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
+          <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600' }}>
+            {job.stage || '已完成'}
+          </Text>
+        </View>
+      );
+    }
+    if (job.status === 'cancelled') {
+      return (
+        <View style={[styles.badge, { backgroundColor: theme.sub }]}>
+          <Text style={{ color: theme.text3, fontSize: 11 }}>已取消</Text>
+        </View>
+      );
+    }
+  }
+  if (task?.splitCount && task.splitCount > 0) {
+    return (
+      <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
+        <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600' }}>
+          已拆 {task.splitCount} 条
+        </Text>
+      </View>
+    );
+  }
+  if (task?.splitReviewed) {
+    return (
+      <View style={[styles.badge, { backgroundColor: theme.sub }]}>
+        <Text style={{ color: theme.text3, fontSize: 11 }}>已标不拆</Text>
+      </View>
+    );
+  }
+  return null;
+}
+
+interface SplitWorkbenchRowItemProps {
+  item: SplitRowEntry;
+  tab: SplitTab;
+  theme: ThemePalette;
+  checked: boolean;
+  isOpening: boolean;
+  anyOpening: boolean;
+  isBusyAction: boolean;
+  online: boolean;
+  mergedParent?: SplitJobSummary;
+  activeHostId?: string;
+  syncSpace?: MobileSyncSpaceInfo | null;
+  memberAliases?: Record<string, string> | null;
+  onToggleSelect: (id: string) => void;
+  onOpenTaskSplit: (taskId: string) => void;
+  onCancelRowJob: (id: string) => void;
+  onRetryRowJob: (id: string) => void;
+  onDismissRowJob: (id: string) => void;
+}
+
+const SplitWorkbenchRowItem = React.memo(function SplitWorkbenchRowItem({
+  item,
+  tab,
+  theme,
+  checked,
+  isOpening,
+  anyOpening,
+  isBusyAction,
+  online,
+  mergedParent,
+  activeHostId,
+  syncSpace,
+  memberAliases,
+  onToggleSelect,
+  onOpenTaskSplit,
+  onCancelRowJob,
+  onRetryRowJob,
+  onDismissRowJob,
+}: SplitWorkbenchRowItemProps) {
+  const { id, task, job } = item;
+  const busy = isRunningStatus(job?.status);
+  const mergedChildCnt = Array.isArray(job?.mergedTasks) ? job!.mergedTasks!.length : 0;
+  const title = task?.title || job?.taskTitle || id;
+  const meta = [task?.sourceLabel || job?.sourceLabel, job?.sourceProject || task?.repoName]
+    .filter(Boolean)
+    .join(' · ');
+  const jobOwnerHostId = String(job?.ownerHostId || '').trim();
+  const localHostId = String(activeHostId || '').trim();
+  const peerHostLabel =
+    busy &&
+    jobOwnerHostId &&
+    (!localHostId || jobOwnerHostId.toLowerCase() !== localHostId.toLowerCase())
+      ? resolvePeerHostName(
+          jobOwnerHostId,
+          syncSpace?.peers,
+          undefined,
+          memberAliases || syncSpace?.memberAliases,
+        )
+      : '';
+
+  return (
+    <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={{ marginBottom: 8 }}>
+      <View style={styles.cardRow}>
+        {tab === 'unsplit' && (
+          <Pressable
+            disabled={busy || Boolean(mergedParent)}
+            accessibilityRole="checkbox"
+            accessibilityLabel={`选择 ${title}`}
+            accessibilityState={{ checked }}
+            onPress={() => onToggleSelect(id)}
+            style={({ pressed }) => [
+              styles.chkTouchZone,
+              { opacity: busy || mergedParent ? 0.3 : pressed ? 0.65 : 1 },
+            ]}
+          >
+            <Ionicons
+              name={checked ? 'checkbox' : 'square-outline'}
+              size={21}
+              color={checked ? theme.accent : theme.text3}
+            />
+          </Pressable>
+        )}
+
+        <Pressable
+          disabled={!online || anyOpening}
+          onPress={() => onOpenTaskSplit(mergedParent ? mergedParent.taskId : id)}
+          style={({ pressed }) => [
+            styles.cardBodyTouch,
+            tab === 'unsplit' && { paddingLeft: 2 },
+            (!online || (anyOpening && !isOpening)) && { opacity: 0.6 },
+            pressed && { opacity: 0.82 },
+          ]}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={2}>
+              {title}
+            </Text>
+            {meta ? (
+              <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                {meta}
+              </Text>
+            ) : null}
+            {job?.error ? (
+              <Text style={{ color: theme.err, fontSize: 11.5, lineHeight: 16 }} numberOfLines={2}>
+                {job.error}
+              </Text>
+            ) : null}
+
+            <View style={styles.cardFoot}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap', flex: 1 }}>
+                {renderSplitStatusPill(theme, job, task)}
+                {peerHostLabel ? (
+                  <View
+                    style={[
+                      styles.badge,
+                      {
+                        backgroundColor: theme.sub,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: theme.border,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 3,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="desktop-outline" size={11} color={theme.text2} />
+                    <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                      {peerHostLabel}
+                    </Text>
+                  </View>
+                ) : null}
+                {mergedChildCnt > 0 && (
+                  <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+                    <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
+                      合并 {mergedChildCnt + 1} 条
+                    </Text>
+                  </View>
+                )}
+                {mergedParent && (
+                  <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+                    <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                      已合并入主单
+                    </Text>
+                  </View>
+                )}
+              </View>
+              <View style={styles.cardActs}>
+                {busy && job?.status !== 'applying' && (
+                  <Pressable
+                    hitSlop={6}
+                    disabled={!online || isBusyAction}
+                    onPress={() => onCancelRowJob(id)}
+                    style={[
+                      styles.miniBtn,
+                      {
+                        borderColor: theme.border,
+                        backgroundColor: theme.sub,
+                        opacity: !online || isBusyAction ? 0.45 : 1,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>停止</Text>
+                  </Pressable>
+                )}
+                {job && (job.status === 'failed' || job.status === 'cancelled') && (
+                  <Pressable
+                    hitSlop={6}
+                    disabled={!online || isBusyAction}
+                    onPress={() => onRetryRowJob(id)}
+                    style={[
+                      styles.miniBtn,
+                      {
+                        borderColor: theme.accentBorder,
+                        backgroundColor: theme.accentSoft,
+                        opacity: !online || isBusyAction ? 0.45 : 1,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>重试</Text>
+                  </Pressable>
+                )}
+                {tab === 'queue' && job && !busy && (
+                  <Pressable
+                    hitSlop={6}
+                    disabled={!online || isBusyAction}
+                    onPress={() => onDismissRowJob(id)}
+                    style={[
+                      styles.miniBtn,
+                      {
+                        borderColor: theme.border,
+                        backgroundColor: theme.sub,
+                        opacity: !online || isBusyAction ? 0.45 : 1,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.text3, fontSize: 11.5 }}>移除</Text>
+                  </Pressable>
+                )}
+              </View>
+            </View>
+          </View>
+
+          {isOpening ? (
+            <ActivityIndicator size="small" color={theme.accent} style={{ alignSelf: 'center', marginLeft: 4 }} />
+          ) : (
+            <Ionicons name="chevron-forward" size={16} color={theme.text3} style={{ alignSelf: 'center', marginLeft: 4 }} />
+          )}
+        </Pressable>
+      </View>
+    </GlassSurface>
+  );
+});
 
 export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   theme,
@@ -147,7 +465,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
 
   const q = query.trim().toLowerCase();
 
-  const rows = useMemo<Array<{ id: string; task?: MobileTaskSummary; job?: SplitJobSummary }>>(() => {
+  const rows = useMemo<SplitRowEntry[]>(() => {
     if (tab === 'queue') {
       return splitJobs
         .filter(j => {
@@ -202,8 +520,11 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   const allSelected =
     selectableUnsplitIds.length > 0 && visibleSelectedIds.length === selectableUnsplitIds.length;
 
-  const runJobAction = async (taskId: string, label: string, fn: () => Promise<void>) => {
-    if (!online || busyJobIds[taskId]) return;
+  const busyJobIdsRef = useRef(busyJobIds);
+  busyJobIdsRef.current = busyJobIds;
+
+  const runJobAction = useCallback(async (taskId: string, label: string, fn: () => Promise<void>) => {
+    if (!online || busyJobIdsRef.current[taskId]) return;
     setBusyJobIds(prev => ({ ...prev, [taskId]: true }));
     try {
       await fn();
@@ -217,7 +538,28 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
         return next;
       });
     }
-  };
+  }, [online]);
+
+  const handleCancelRowJob = useCallback(
+    (id: string) => {
+      void runJobAction(id, '停止拆单', () => onCancelJob(id));
+    },
+    [runJobAction, onCancelJob],
+  );
+
+  const handleRetryRowJob = useCallback(
+    (id: string) => {
+      void runJobAction(id, '重试拆单', () => onRetryJob(id));
+    },
+    [runJobAction, onRetryJob],
+  );
+
+  const handleDismissRowJob = useCallback(
+    (id: string) => {
+      void runJobAction(id, '移除记录', () => onDismissJob(id));
+    },
+    [runJobAction, onDismissJob],
+  );
 
   const handleClearFinished = async () => {
     if (!online || clearingFinished) return;
@@ -231,10 +573,10 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
     }
   };
 
-  const toggleSelect = (id: string) => {
+  const toggleSelect = useCallback((id: string) => {
     Haptics.selectionAsync().catch(() => {});
     setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
-  };
+  }, []);
 
   const toggleSelectAll = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -293,98 +635,46 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
     }
   };
 
-  const renderStatusPill = (job?: SplitJobSummary, task?: MobileTaskSummary) => {
-    if (job) {
-      if (job.status === 'queued') {
-        return (
-          <View style={[styles.badge, { backgroundColor: theme.sub }]}>
-            <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>排队中</Text>
-          </View>
-        );
-      }
-      if (job.status === 'preparing' || job.status === 'analyzing' || job.status === 'applying') {
-        return (
-          <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
-            <ElapsedText
-              startedAt={job.startedAt || job.createdAt}
-              prefix={`${job.stage || '拆解中'} · `}
-              style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}
-              numberOfLines={1}
-            />
-          </View>
-        );
-      }
-      if (job.status === 'ready') {
-        if (job.error) {
-          return (
-            <View style={[styles.badge, { backgroundColor: theme.errSoft }]}>
-              <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
-                {job.stage || '建单失败'}
-              </Text>
-            </View>
-          );
-        }
-        if (job.draftHeld) {
-          const cnt = Number(job.blockingClarificationCount || job.clarificationCount || 0);
-          return (
-            <View style={[styles.badge, { backgroundColor: theme.warnSoft }]}>
-              <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
-                待澄清{cnt > 0 ? ` · ${cnt} 项` : ''}
-              </Text>
-            </View>
-          );
-        }
-        const clarCnt = Number(job.clarificationCount || 0);
-        return (
-          <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
-            <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
-              待审 · {job.itemCount || 0} 条{clarCnt > 0 ? ` · ${clarCnt} 待澄清` : ''}
-            </Text>
-          </View>
-        );
-      }
-      if (job.status === 'failed') {
-        return (
-          <View style={[styles.badge, { backgroundColor: theme.errSoft }]}>
-            <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }}>拆单失败</Text>
-          </View>
-        );
-      }
-      if (job.status === 'done') {
-        return (
-          <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
-            <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600' }}>
-              {job.stage || '已完成'}
-            </Text>
-          </View>
-        );
-      }
-      if (job.status === 'cancelled') {
-        return (
-          <View style={[styles.badge, { backgroundColor: theme.sub }]}>
-            <Text style={{ color: theme.text3, fontSize: 11 }}>已取消</Text>
-          </View>
-        );
-      }
-    }
-    if (task?.splitCount && task.splitCount > 0) {
-      return (
-        <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
-          <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600' }}>
-            已拆 {task.splitCount} 条
-          </Text>
-        </View>
-      );
-    }
-    if (task?.splitReviewed) {
-      return (
-        <View style={[styles.badge, { backgroundColor: theme.sub }]}>
-          <Text style={{ color: theme.text3, fontSize: 11 }}>已标不拆</Text>
-        </View>
-      );
-    }
-    return null;
-  };
+  const renderSplitRow = useCallback(
+    ({ item }: { item: SplitRowEntry }) => (
+      <SplitWorkbenchRowItem
+        item={item}
+        tab={tab}
+        theme={theme}
+        checked={selectedSet.has(item.id)}
+        isOpening={openingTaskId === item.id}
+        anyOpening={Boolean(openingTaskId)}
+        isBusyAction={Boolean(busyJobIds[item.id])}
+        online={online}
+        mergedParent={mergedIntoJobByTaskId.get(item.id)}
+        activeHostId={activeHostId}
+        syncSpace={syncSpace}
+        memberAliases={memberAliases}
+        onToggleSelect={toggleSelect}
+        onOpenTaskSplit={onOpenTaskSplit}
+        onCancelRowJob={handleCancelRowJob}
+        onRetryRowJob={handleRetryRowJob}
+        onDismissRowJob={handleDismissRowJob}
+      />
+    ),
+    [
+      tab,
+      theme,
+      selectedSet,
+      openingTaskId,
+      busyJobIds,
+      online,
+      mergedIntoJobByTaskId,
+      activeHostId,
+      syncSpace,
+      memberAliases,
+      toggleSelect,
+      onOpenTaskSplit,
+      handleCancelRowJob,
+      handleRetryRowJob,
+      handleDismissRowJob,
+    ],
+  );
 
   return (
     <View style={styles.root}>
@@ -573,10 +863,13 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
       {/* List */}
       <FlatList
         data={rows}
-        keyExtractor={item => item.id}
+        keyExtractor={splitRowKeyExtractor}
         contentContainerStyle={styles.listContent}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
+        windowSize={7}
+        maxToRenderPerBatch={10}
+        initialNumToRender={10}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -602,183 +895,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
             </View>
           </GlassSurface>
         }
-        renderItem={({ item }) => {
-          const { id, task, job } = item;
-          const busy = isRunningStatus(job?.status);
-          const mergedParent = mergedIntoJobByTaskId.get(id);
-          const mergedChildCnt = Array.isArray(job?.mergedTasks) ? job!.mergedTasks!.length : 0;
-          const checked = selectedSet.has(id);
-          const isOpening = openingTaskId === id;
-          const title = task?.title || job?.taskTitle || id;
-          const meta = [task?.sourceLabel || job?.sourceLabel, job?.sourceProject || task?.repoName]
-            .filter(Boolean)
-            .join(' · ');
-          const jobOwnerHostId = String(job?.ownerHostId || '').trim();
-          const localHostId = String(activeHostId || '').trim();
-          const peerHostLabel =
-            busy &&
-            jobOwnerHostId &&
-            (!localHostId || jobOwnerHostId.toLowerCase() !== localHostId.toLowerCase())
-              ? resolvePeerHostName(
-                  jobOwnerHostId,
-                  syncSpace?.peers,
-                  undefined,
-                  memberAliases || syncSpace?.memberAliases,
-                )
-              : '';
-
-          return (
-            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={{ marginBottom: 8 }}>
-              <View style={styles.cardRow}>
-                {tab === 'unsplit' && (
-                  <Pressable
-                    disabled={busy || Boolean(mergedParent)}
-                    accessibilityRole="checkbox"
-                    accessibilityLabel={`选择 ${title}`}
-                    accessibilityState={{ checked }}
-                    onPress={() => toggleSelect(id)}
-                    style={({ pressed }) => [
-                      styles.chkTouchZone,
-                      { opacity: busy || mergedParent ? 0.3 : pressed ? 0.65 : 1 },
-                    ]}
-                  >
-                    <Ionicons
-                      name={checked ? 'checkbox' : 'square-outline'}
-                      size={21}
-                      color={checked ? theme.accent : theme.text3}
-                    />
-                  </Pressable>
-                )}
-
-                <Pressable
-                  disabled={!online || Boolean(openingTaskId)}
-                  onPress={() => onOpenTaskSplit(mergedParent ? mergedParent.taskId : id)}
-                  style={({ pressed }) => [
-                    styles.cardBodyTouch,
-                    tab === 'unsplit' && { paddingLeft: 2 },
-                    (!online || (openingTaskId && !isOpening)) && { opacity: 0.6 },
-                    pressed && { opacity: 0.82 },
-                  ]}
-                >
-                  <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                    <Text style={[styles.cardTitle, { color: theme.text1 }]} numberOfLines={2}>
-                      {title}
-                    </Text>
-                    {meta ? (
-                      <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
-                        {meta}
-                      </Text>
-                    ) : null}
-                    {job?.error ? (
-                      <Text style={{ color: theme.err, fontSize: 11.5, lineHeight: 16 }} numberOfLines={2}>
-                        {job.error}
-                      </Text>
-                    ) : null}
-
-                    <View style={styles.cardFoot}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap', flex: 1 }}>
-                        {renderStatusPill(job, task)}
-                        {peerHostLabel ? (
-                          <View
-                            style={[
-                              styles.badge,
-                              {
-                                backgroundColor: theme.sub,
-                                borderWidth: StyleSheet.hairlineWidth,
-                                borderColor: theme.border,
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                gap: 3,
-                              },
-                            ]}
-                          >
-                            <Ionicons name="desktop-outline" size={11} color={theme.text2} />
-                            <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
-                              {peerHostLabel}
-                            </Text>
-                          </View>
-                        ) : null}
-                        {mergedChildCnt > 0 && (
-                          <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
-                            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
-                              合并 {mergedChildCnt + 1} 条
-                            </Text>
-                          </View>
-                        )}
-                        {mergedParent && (
-                          <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
-                            <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
-                              已合并入主单
-                            </Text>
-                          </View>
-                        )}
-                      </View>
-                      <View style={styles.cardActs}>
-                        {busy && job?.status !== 'applying' && (
-                          <Pressable
-                            hitSlop={6}
-                            disabled={!online || Boolean(busyJobIds[id])}
-                            onPress={() => void runJobAction(id, '停止拆单', () => onCancelJob(id))}
-                            style={[
-                              styles.miniBtn,
-                              {
-                                borderColor: theme.border,
-                                backgroundColor: theme.sub,
-                                opacity: !online || busyJobIds[id] ? 0.45 : 1,
-                              },
-                            ]}
-                          >
-                            <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>停止</Text>
-                          </Pressable>
-                        )}
-                        {job && (job.status === 'failed' || job.status === 'cancelled') && (
-                          <Pressable
-                            hitSlop={6}
-                            disabled={!online || Boolean(busyJobIds[id])}
-                            onPress={() => void runJobAction(id, '重试拆单', () => onRetryJob(id))}
-                            style={[
-                              styles.miniBtn,
-                              {
-                                borderColor: theme.accentBorder,
-                                backgroundColor: theme.accentSoft,
-                                opacity: !online || busyJobIds[id] ? 0.45 : 1,
-                              },
-                            ]}
-                          >
-                            <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>重试</Text>
-                          </Pressable>
-                        )}
-                        {tab === 'queue' && job && !busy && (
-                          <Pressable
-                            hitSlop={6}
-                            disabled={!online || Boolean(busyJobIds[id])}
-                            onPress={() => void runJobAction(id, '移除记录', () => onDismissJob(id))}
-                            style={[
-                              styles.miniBtn,
-                              {
-                                borderColor: theme.border,
-                                backgroundColor: theme.sub,
-                                opacity: !online || busyJobIds[id] ? 0.45 : 1,
-                              },
-                            ]}
-                          >
-                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>移除</Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    </View>
-                  </View>
-
-                  {isOpening ? (
-                    <ActivityIndicator size="small" color={theme.accent} style={{ alignSelf: 'center', marginLeft: 4 }} />
-                  ) : (
-                    <Ionicons name="chevron-forward" size={16} color={theme.text3} style={{ alignSelf: 'center', marginLeft: 4 }} />
-                  )}
-                </Pressable>
-              </View>
-            </GlassSurface>
-          );
-        }}
+        renderItem={renderSplitRow}
       />
     </View>
   );

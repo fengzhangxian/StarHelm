@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"net/url"
@@ -1941,10 +1942,38 @@ type yxFetchProjCacheEntry struct {
 	fetchedAt time.Time
 }
 
+const yxCacheMaxEntries = 128
+
+func pruneYXCacheMap[V any](m map[string]V, fetchedAt func(V) time.Time, ttl time.Duration, now time.Time) {
+	if len(m) == 0 {
+		return
+	}
+	for k, v := range m {
+		if ttl > 0 && now.Sub(fetchedAt(v)) >= ttl {
+			delete(m, k)
+		}
+	}
+	for len(m) > yxCacheMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range m {
+			at := fetchedAt(v)
+			if oldestKey == "" || at.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = at
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(m, oldestKey)
+	}
+}
+
 type YunxiaoAdapter struct {
 	memberMu         sync.Mutex
 	memberCache      map[string]yxMemberCacheEntry
-	memberFetchMu    map[string]*sync.Mutex
+	memberFetchMu    [32]sync.Mutex
 	splitTypeCache   map[string]yxSplitTypeCacheEntry
 	splitMetaCache   map[string]yxSplitMetaCacheEntry
 	projListCache    map[string]yxProjectListCacheEntry
@@ -1958,6 +1987,14 @@ type YunxiaoAdapter struct {
 	curUserID        string
 	curUserName      string
 	curUserAt        time.Time
+}
+
+func (y *YunxiaoAdapter) memberFetchStripe(orgID, projectID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(strings.TrimSpace(orgID)))
+	_, _ = h.Write([]byte{'|'})
+	_, _ = h.Write([]byte(strings.TrimSpace(projectID)))
+	return &y.memberFetchMu[h.Sum32()%uint32(len(y.memberFetchMu))]
 }
 
 func (y *YunxiaoAdapter) cachedCurrentUser() (string, string) {
@@ -2095,14 +2132,16 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 			}
 		}
 		if !projectsIncomplete && len(parsed) > 0 {
+			now := time.Now()
 			y.memberMu.Lock()
 			if y.fetchProjCache == nil {
 				y.fetchProjCache = map[string]yxFetchProjCacheEntry{}
 			}
 			y.fetchProjCache[projCacheKey] = yxFetchProjCacheEntry{
 				projects:  append([]yxProject(nil), parsed...),
-				fetchedAt: time.Now(),
+				fetchedAt: now,
 			}
+			pruneYXCacheMap(y.fetchProjCache, func(v yxFetchProjCacheEntry) time.Time { return v.fetchedAt }, 5*time.Minute, now)
 			y.memberMu.Unlock()
 		}
 		projects = parsed
@@ -2571,14 +2610,16 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 				}
 			}
 			if len(cachedProjs) > 0 {
+				now := time.Now()
 				y.memberMu.Lock()
 				if y.projListCache == nil {
 					y.projListCache = map[string]yxProjectListCacheEntry{}
 				}
 				y.projListCache[orgID] = yxProjectListCacheEntry{
 					projects:  append([]domain.YunxiaoProjectOption(nil), cachedProjs...),
-					fetchedAt: time.Now(),
+					fetchedAt: now,
 				}
+				pruneYXCacheMap(y.projListCache, func(v yxProjectListCacheEntry) time.Time { return v.fetchedAt }, 15*time.Minute, now)
 				y.memberMu.Unlock()
 			}
 		}
@@ -2847,6 +2888,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		out.Versions = versions
 		// Never poison the 10m cache with empty results on transient RPC failures.
 		if len(sprints) > 0 || len(versions) > 0 {
+			now := time.Now()
 			y.memberMu.Lock()
 			if y.splitMetaCache == nil {
 				y.splitMetaCache = map[string]yxSplitMetaCacheEntry{}
@@ -2854,8 +2896,9 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 			y.splitMetaCache[metaCacheKey] = yxSplitMetaCacheEntry{
 				sprints:   append([]domain.YunxiaoSprintOption(nil), sprints...),
 				versions:  append([]domain.YunxiaoVersionOption(nil), versions...),
-				fetchedAt: time.Now(),
+				fetchedAt: now,
 			}
+			pruneYXCacheMap(y.splitMetaCache, func(v yxSplitMetaCacheEntry) time.Time { return v.fetchedAt }, 10*time.Minute, now)
 			y.memberMu.Unlock()
 		}
 	}
@@ -2911,6 +2954,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		addType(opt)
 	}
 	if len(out.WorkitemTypes) > 0 {
+		now := time.Now()
 		y.memberMu.Lock()
 		if y.splitTypeCache == nil {
 			y.splitTypeCache = map[string]yxSplitTypeCacheEntry{}
@@ -2920,8 +2964,9 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 			defaultTaskTypeID: out.DefaultTaskTypeID,
 			defaultReqTypeID:  out.DefaultReqTypeID,
 			defaultBugTypeID:  out.DefaultBugTypeID,
-			fetchedAt:         time.Now(),
+			fetchedAt:         now,
 		}
+		pruneYXCacheMap(y.splitTypeCache, func(v yxSplitTypeCacheEntry) time.Time { return v.fetchedAt }, 15*time.Minute, now)
 		y.memberMu.Unlock()
 	}
 	return out
@@ -3465,14 +3510,16 @@ func (y *YunxiaoAdapter) fetchWorkitemTypeFieldConfigs(ctx context.Context, clie
 	}
 	fields := parseYunxiaoFieldConfigs(raw)
 	if len(fields) > 0 {
+		now := time.Now()
 		y.memberMu.Lock()
 		if y.fieldConfigCache == nil {
 			y.fieldConfigCache = make(map[string]yxFieldConfigCacheEntry)
 		}
 		y.fieldConfigCache[cacheKey] = yxFieldConfigCacheEntry{
 			fields:    fields,
-			fetchedAt: time.Now(),
+			fetchedAt: now,
 		}
+		pruneYXCacheMap(y.fieldConfigCache, func(v yxFieldConfigCacheEntry) time.Time { return v.fetchedAt }, 10*time.Minute, now)
 		y.memberMu.Unlock()
 	}
 	return fields
@@ -4469,17 +4516,10 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 		y.memberMu.Unlock()
 		return out
 	}
-	if y.memberFetchMu == nil {
-		y.memberFetchMu = map[string]*sync.Mutex{}
-	}
-	keyMu := y.memberFetchMu[cacheKey]
-	if keyMu == nil {
-		keyMu = &sync.Mutex{}
-		y.memberFetchMu[cacheKey] = keyMu
-	}
 	y.memberMu.Unlock()
 
-	// Serialize concurrent cold-cache member fetches for the same org:project (eliminates 2x thundering herd).
+	// Serialize concurrent cold-cache member fetches per org|project stripe (eliminates 2x thundering herd without unbounded mutex map).
+	keyMu := y.memberFetchStripe(orgID, projectID)
 	keyMu.Lock()
 	defer keyMu.Unlock()
 
@@ -4544,8 +4584,13 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 	merged := MergeMemberOptions(byCreate, byModified, orgMembers, prevCached)
 	sort.Slice(merged, func(i, j int) bool { return merged[i].Name < merged[j].Name })
 	if len(merged) > 0 {
+		now := time.Now()
 		y.memberMu.Lock()
-		y.memberCache[cacheKey] = yxMemberCacheEntry{members: merged, fetchedAt: time.Now()}
+		if y.memberCache == nil {
+			y.memberCache = map[string]yxMemberCacheEntry{}
+		}
+		y.memberCache[cacheKey] = yxMemberCacheEntry{members: merged, fetchedAt: now}
+		pruneYXCacheMap(y.memberCache, func(v yxMemberCacheEntry) time.Time { return v.fetchedAt }, 10*time.Minute, now)
 		y.memberMu.Unlock()
 	}
 	return merged

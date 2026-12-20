@@ -645,7 +645,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return map[string]any{"task": tk}, nil
 
 	case "syncSources":
-		sts := s.sched.SyncSources(ctx)
+		sCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		sts := s.sched.SyncSources(sCtx)
 		snap, err := s.sched.Snapshot(ctx)
 		if err != nil {
 			return sts, nil
@@ -653,7 +655,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return snap, nil
 
 	case "refreshProbes":
-		s.sched.RefreshProbes(ctx)
+		pCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		s.sched.RefreshProbes(pCtx)
 		return s.sched.Snapshot(ctx)
 
 	case "checkStationUpdates":
@@ -1089,11 +1093,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		cfg, err := s.store.LoadSettings(ctx)
+		tCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		cfg, err := s.store.LoadSettings(tCtx)
 		if err != nil {
 			return nil, err
 		}
-		srcs, _ := probe.New().ProbeSources(ctx, cfg)
+		srcs, _ := probe.New().ProbeSources(tCtx, cfg)
 		for _, src := range srcs {
 			if src.ID == p.SourceID || (p.SourceID == "dingtalk" && src.ID == "dingtalk_t3") {
 				return src, nil
@@ -2682,7 +2688,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.sched.FetchTaskMeta(ctx, p.TaskID, p.Force)
+		mCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		defer cancel()
+		return s.sched.FetchTaskMeta(mCtx, p.TaskID, p.Force)
 
 	case "previewSourceMedia":
 		var p struct {
@@ -5395,7 +5403,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		children, updatedCount, err := s.sched.RefreshSplitChildren(ctx, p.TaskID)
+		rCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		defer cancel()
+		children, updatedCount, err := s.sched.RefreshSplitChildren(rCtx, p.TaskID)
 		if err != nil {
 			return nil, err
 		}

@@ -19,16 +19,18 @@ import (
 
 // CopyTextToClipboard writes UTF-8 text to the macOS (pbcopy) or Linux clipboard.
 func CopyTextToClipboard(text string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("pbcopy")
+		cmd = exec.CommandContext(ctx, "pbcopy")
 		cmd.Env = append(os.Environ(), "LC_CTYPE=UTF-8", "LANG=en_US.UTF-8")
 	} else if _, err := exec.LookPath("wl-copy"); err == nil {
-		cmd = exec.Command("wl-copy")
+		cmd = exec.CommandContext(ctx, "wl-copy")
 	} else if _, err := exec.LookPath("xclip"); err == nil {
-		cmd = exec.Command("xclip", "-selection", "clipboard")
+		cmd = exec.CommandContext(ctx, "xclip", "-selection", "clipboard")
 	} else if _, err := exec.LookPath("xsel"); err == nil {
-		cmd = exec.Command("xsel", "--clipboard", "--input")
+		cmd = exec.CommandContext(ctx, "xsel", "--clipboard", "--input")
 	} else {
 		return errors.New("未找到系统剪贴板工具")
 	}
@@ -38,16 +40,18 @@ func CopyTextToClipboard(text string) error {
 
 // ReadClipboardText reads UTF-8 plain text from the macOS (pbpaste) or Linux clipboard.
 func ReadClipboardText() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("pbpaste")
+		cmd = exec.CommandContext(ctx, "pbpaste")
 		cmd.Env = append(os.Environ(), "LC_CTYPE=UTF-8", "LANG=en_US.UTF-8")
 	} else if _, err := exec.LookPath("wl-paste"); err == nil {
-		cmd = exec.Command("wl-paste", "--no-newline")
+		cmd = exec.CommandContext(ctx, "wl-paste", "--no-newline")
 	} else if _, err := exec.LookPath("xclip"); err == nil {
-		cmd = exec.Command("xclip", "-selection", "clipboard", "-o")
+		cmd = exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-o")
 	} else if _, err := exec.LookPath("xsel"); err == nil {
-		cmd = exec.Command("xsel", "--clipboard", "--output")
+		cmd = exec.CommandContext(ctx, "xsel", "--clipboard", "--output")
 	} else {
 		return "", errors.New("未找到系统剪贴板工具")
 	}

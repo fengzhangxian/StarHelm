@@ -124,7 +124,6 @@ import {
   pushTaskScreenPacket,
   setTaskScreenFull,
   setTaskScreenIfEmpty,
-  useChatStream,
 } from './src/utils/liveStreamStore';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
 import {
@@ -558,10 +557,9 @@ function PreviewDeepLinkRelay({
 }
 
 const ConnectedChatModal = React.memo(function ConnectedChatModal(
-  props: Omit<React.ComponentProps<typeof ChatModal>, 'streamState'>,
+  props: React.ComponentProps<typeof ChatModal>,
 ) {
-  const streamState = useChatStream();
-  return <ChatModal {...props} streamState={streamState} />;
+  return <ChatModal {...props} />;
 });
 
 export default function App() {
