@@ -2,7 +2,9 @@ package connect
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -724,6 +726,41 @@ func (m *Manager) BroadcastMobilePushToPeers(ctx context.Context, dev domain.Pai
 	wg.Wait()
 }
 
+var errUnauthorizedMobilePush = errors.New("mobile device is not locally paired or an active sync space mobile_client member")
+
+func (m *Manager) findVerifiedSyncSpaceMobileMember(ctx context.Context, pub, recSpaceID string) (*domain.SyncGroupMember, string, bool) {
+	coord := m.getSyncCoordinator()
+	if coord == nil || !coord.IsEnabled() {
+		return nil, "", false
+	}
+	localSpace := strings.TrimSpace(coord.SpaceID())
+	if localSpace == "" {
+		return nil, "", false
+	}
+	recSpace := strings.TrimSpace(recSpaceID)
+	if recSpace == "" || !strings.EqualFold(localSpace, recSpace) {
+		return nil, "", false
+	}
+	st := coord.Status(ctx)
+	if st == nil || !st.Enabled {
+		return nil, "", false
+	}
+	if stSpace := strings.TrimSpace(st.SpaceID); stSpace != "" && !strings.EqualFold(stSpace, localSpace) {
+		return nil, "", false
+	}
+	for i := range st.Members {
+		mem := st.Members[i]
+		if !strings.EqualFold(strings.TrimSpace(mem.Role), domain.SyncRoleMobileClient) {
+			continue
+		}
+		if strings.TrimSpace(mem.PubKey) == pub {
+			cp := mem
+			return &cp, localSpace, true
+		}
+	}
+	return nil, "", false
+}
+
 func (m *Manager) upsertSyncedMobilePush(ctx context.Context, rec PeerMobilePushRecord) error {
 	if m == nil || m.store == nil {
 		return nil
@@ -742,33 +779,50 @@ func (m *Manager) upsertSyncedMobilePush(ctx context.Context, rec PeerMobilePush
 	}
 	var dev domain.PairedMobileDevice
 	if existing != nil {
+		recSpace := strings.TrimSpace(rec.SpaceID)
+		if strings.TrimSpace(existing.SpaceID) != "" && recSpace != "" && !strings.EqualFold(strings.TrimSpace(existing.SpaceID), recSpace) {
+			return errUnauthorizedMobilePush
+		}
 		dev = *existing
 	} else {
+		mem, verifiedSpace, ok := m.findVerifiedSyncSpaceMobileMember(ctx, pub, rec.SpaceID)
+		if !ok || mem == nil {
+			return errUnauthorizedMobilePush
+		}
+		mobID := ""
+		memHostID := strings.TrimSpace(mem.HostID)
+		if memHostID != "" {
+			if strings.HasPrefix(memHostID, "mob_") {
+				mobID = memHostID
+			} else {
+				mobID = "mob_" + memHostID
+			}
+		} else {
+			mobID = "mob_" + connectproto.DeriveHostID([]byte(pub))
+		}
+		fp := strings.TrimSpace(rec.Fingerprint)
+		if pubBytes, err := connectproto.DecodeB64(pub); err == nil && len(pubBytes) > 0 {
+			fp = connectproto.PubKeyFingerprint(ed25519.PublicKey(pubBytes))
+		}
+		pairedAt := mem.AddedAt
+		if pairedAt.IsZero() {
+			pairedAt = now
+		}
 		dev = domain.PairedMobileDevice{
-			ID:           strings.TrimSpace(rec.ID),
+			ID:           mobID,
 			DevicePubKey: pub,
-			Fingerprint:  strings.TrimSpace(rec.Fingerprint),
-			Name:         fallbackName(rec.Name, "Mobile"),
-			Platform:     strings.TrimSpace(rec.Platform),
+			Fingerprint:  fp,
+			Name:         fallbackName(mem.HostName, fallbackName(rec.Name, "Mobile")),
+			Platform:     fallbackName(rec.Platform, "mobile"),
 			Role:         PeerRoleMobile,
-			PairedAt:     now,
+			SpaceID:      verifiedSpace,
+			HostID:       memHostID,
+			AccountID:    strings.TrimSpace(mem.AccountID),
+			PairedAt:     pairedAt,
 		}
-		if dev.ID == "" {
-			dev.ID = "mob_" + connectproto.DeriveHostID([]byte(pub))
-		}
-	}
-	dev.Role = PeerRoleMobile
-	if strings.TrimSpace(rec.SpaceID) != "" {
-		dev.SpaceID = strings.TrimSpace(rec.SpaceID)
-	}
-	if strings.TrimSpace(rec.Name) != "" {
-		dev.Name = strings.TrimSpace(rec.Name)
 	}
 	if strings.TrimSpace(rec.Platform) != "" {
 		dev.Platform = strings.TrimSpace(rec.Platform)
-	}
-	if strings.TrimSpace(rec.Fingerprint) != "" {
-		dev.Fingerprint = strings.TrimSpace(rec.Fingerprint)
 	}
 	if strings.TrimSpace(rec.PushToken) != "" {
 		dev.PushToken = strings.TrimSpace(rec.PushToken)
@@ -809,6 +863,9 @@ func (m *Manager) handlePeerSyncMobilePush(ctx context.Context, raw json.RawMess
 		}
 	}
 	if err := m.upsertSyncedMobilePush(ctx, rec); err != nil {
+		if errors.Is(err, errUnauthorizedMobilePush) {
+			return connectproto.MobileRPCResponse{OK: false, Code: "forbidden_device", Error: err.Error()}
+		}
 		return connectproto.MobileRPCResponse{OK: false, Code: "store_error", Error: err.Error()}
 	}
 	return connectproto.MobileRPCResponse{OK: true, Data: map[string]any{"ok": true}}

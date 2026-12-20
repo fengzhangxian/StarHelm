@@ -429,7 +429,9 @@ func (s *Scheduler) DeleteChatSession(ctx context.Context, sessionID string) err
 	mu.Lock()
 	defer mu.Unlock()
 
-	s.StopChatTurn(sessionID)
+	if s.stopChatTurnLocked(sessionID) {
+		s.emit("chat:changed", map[string]any{"sessionId": sessionID, "kind": "stopped"})
+	}
 	if err := s.store.DeleteChatSession(ctx, sessionID); err != nil {
 		return err
 	}
@@ -439,20 +441,31 @@ func (s *Scheduler) DeleteChatSession(ctx context.Context, sessionID string) err
 	return nil
 }
 
+// stopChatTurnLocked cancels an in-flight AI reply while the caller holds chatSessionLock(sessionID).
+func (s *Scheduler) stopChatTurnLocked(sessionID string) bool {
+	if v, ok := s.chatActive.LoadAndDelete(sessionID); ok {
+		if st, ok2 := v.(*chatRunState); ok2 && st != nil && st.cancel != nil {
+			st.cancel()
+		}
+		return true
+	}
+	return false
+}
+
 // StopChatTurn cancels an in-flight AI reply for sessionID immediately.
 func (s *Scheduler) StopChatTurn(sessionID string) bool {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return false
 	}
-	if v, ok := s.chatActive.LoadAndDelete(sessionID); ok {
-		if st, ok2 := v.(*chatRunState); ok2 && st != nil && st.cancel != nil {
-			st.cancel()
-		}
+	mu := s.chatSessionLock(sessionID)
+	mu.Lock()
+	stopped := s.stopChatTurnLocked(sessionID)
+	mu.Unlock()
+	if stopped {
 		s.emit("chat:changed", map[string]any{"sessionId": sessionID, "kind": "stopped"})
-		return true
 	}
-	return false
+	return stopped
 }
 
 // SendChatMessage persists the user's message immediately and launches the AI reply asynchronously,
@@ -1192,9 +1205,18 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 
 func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState, sess domain.ChatSession, userMsg domain.ChatMessage) {
 	defer func() {
+		mu := s.chatSessionLock(sess.ID)
+		mu.Lock()
+		defer mu.Unlock()
 		s.chatActive.CompareAndDelete(sess.ID, runState)
-		runState.cancel()
-		runState.releaseLeaseOnce()
+		if runState.cancel != nil {
+			runState.cancel()
+		}
+		if _, hasNewer := s.chatActive.Load(sess.ID); !hasNewer {
+			runState.releaseLeaseOnce()
+		} else {
+			_ = runState.takeLeaseRelease()
+		}
 	}()
 
 	s.resolveChatSessionRepo(ctx, &sess)

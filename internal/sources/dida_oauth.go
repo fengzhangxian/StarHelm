@@ -224,7 +224,7 @@ func AuthorizeDidaOAuthWithHooks(ctx context.Context, mcpEndpoint string, openBr
 	if clientSecret != "" {
 		form.Set("client_secret", clientSecret)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, meta.TokenEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(flowCtx, http.MethodPost, meta.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return OAuthResult{}, err
 	}
@@ -232,6 +232,9 @@ func AuthorizeDidaOAuthWithHooks(ctx context.Context, mcpEndpoint string, openBr
 	req.Header.Set("Accept", "application/json")
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if userCancelled.Load() {
+			return OAuthResult{}, ErrDidaOAuthCancelled
+		}
 		return OAuthResult{}, fmt.Errorf("换取滴答访问令牌失败: %w", err)
 	}
 	defer resp.Body.Close()
@@ -272,7 +275,7 @@ func fetchOAuthMetadata(ctx context.Context, client *http.Client, origin string)
 		return oauthMeta{}, fmt.Errorf("滴答 OAuth 配置端点返回 HTTP %d", resp.StatusCode)
 	}
 	var m oauthMeta
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&m); err != nil {
 		return oauthMeta{}, err
 	}
 	if m.AuthorizationEndpoint == "" || m.TokenEndpoint == "" || m.RegistrationEndpoint == "" {

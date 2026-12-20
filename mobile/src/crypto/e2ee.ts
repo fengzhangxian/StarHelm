@@ -367,16 +367,42 @@ export function parseQRPairingURI(raw: string): QRPairingPayload {
   const s = raw.trim();
   let jsonStr = s;
   if (s.startsWith('starhelm://')) {
-    const idx = s.indexOf('d=');
-    if (idx < 0) throw new Error('无效的星舵配对二维码');
-    let encoded = s.slice(idx + 2);
-    const amp = encoded.indexOf('&');
-    if (amp >= 0) encoded = encoded.slice(0, amp);
-    jsonStr = bytesToUtf8(decodeB64Url(decodeURIComponent(encoded)));
+    const qIdx = s.indexOf('?');
+    if (qIdx < 0) throw new Error('无效的星舵配对二维码');
+    const hashIdx = s.indexOf('#', qIdx);
+    const qs = hashIdx >= 0 ? s.slice(qIdx + 1, hashIdx) : s.slice(qIdx + 1);
+    const m = qs.match(/(?:^|[?&])d=([^&#]+)/);
+    if (!m) throw new Error('无效的星舵配对二维码');
+    jsonStr = bytesToUtf8(decodeB64Url(decodeURIComponent(m[1])));
   }
   const parsed = JSON.parse(jsonStr) as QRPairingPayload;
-  if (!parsed?.hostId || !parsed?.hostPubKey || !parsed?.pairCode || !parsed?.pairX25519Pub) {
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    typeof parsed.hostId !== 'string' ||
+    !parsed.hostId.trim() ||
+    typeof parsed.hostPubKey !== 'string' ||
+    !parsed.hostPubKey.trim() ||
+    typeof parsed.pairCode !== 'string' ||
+    !parsed.pairCode.trim() ||
+    typeof parsed.pairX25519Pub !== 'string' ||
+    !parsed.pairX25519Pub.trim()
+  ) {
     throw new Error('配对二维码缺少关键字段');
+  }
+  let hostPubBytes: Uint8Array;
+  let pairX25519PubBytes: Uint8Array;
+  try {
+    hostPubBytes = decodeB64Url(parsed.hostPubKey);
+    pairX25519PubBytes = decodeB64Url(parsed.pairX25519Pub);
+  } catch {
+    throw new Error('配对二维码公钥格式无效');
+  }
+  if (hostPubBytes.length !== 32 || pairX25519PubBytes.length !== 32) {
+    throw new Error('配对二维码公钥长度无效');
+  }
+  if (deriveHostId(hostPubBytes) !== parsed.hostId) {
+    throw new Error('配对二维码主机标识与公钥不匹配');
   }
   return parsed;
 }

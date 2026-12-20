@@ -2396,6 +2396,7 @@ export async function fetchWithTimeout<T = Response>(
     }
     return out;
   })();
+  workPromise.catch(() => {});
   try {
     const result = await Promise.race([workPromise, timeoutPromise]);
     settled = true;
@@ -2678,9 +2679,11 @@ export class OfflineMailboxClient {
         res.status === 301 ||
         res.status === 405
       ) {
+        res.body?.cancel?.().catch(() => {});
         this.ensuredWebdavDirs.add(cur);
         continue;
       }
+      res.body?.cancel?.().catch(() => {});
       throw new Error(`sync: webdav MKCOL "${cur}" failed (${res.status})`);
     }
   }
@@ -3096,9 +3099,12 @@ export class OfflineMailboxClient {
             this.metadataTimeoutMs,
           );
     if (!res.ok) {
+      res.body?.cancel?.().catch(() => {});
       throw new Error(`sync: put mobile op "${safeKey}" failed (${res.status})`);
     }
-    return (res.headers.get('etag') || '').replace(/^"|"$/g, '');
+    const etag = (res.headers.get('etag') || '').replace(/^"|"$/g, '');
+    res.body?.cancel?.().catch(() => {});
+    return etag;
   }
 
   /**

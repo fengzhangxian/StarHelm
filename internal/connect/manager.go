@@ -42,6 +42,8 @@ const (
 	SessionTTL                 = time.Hour
 	PairSlotTTL                = 3 * time.Minute
 	IdempotencyTTL             = 5 * time.Minute
+	MaxIdempotencyEntries      = 1024
+	MaxIdempotencyRespBytes    = 256 * 1024
 	EventRingCapacity          = 500
 	TerminalCoalesceInterval   = 100 * time.Millisecond
 )
@@ -94,6 +96,7 @@ type mobileSession struct {
 	s2cKey       []byte
 	rxAEAD       cipher.AEAD
 	txAEAD       cipher.AEAD
+	bindReqNonce bool
 	expiresAt    time.Time
 
 	mu        sync.Mutex
@@ -108,6 +111,8 @@ type mobileSession struct {
 
 type idempotencyEntry struct {
 	resp      connectproto.MobileRPCResponse
+	createdAt time.Time
+	seq       uint64
 	expiresAt time.Time
 }
 
@@ -173,6 +178,7 @@ type Manager struct {
 
 	sessions    map[string]*mobileSession // sessionID -> session
 	idemp       map[string]idempotencyEntry
+	idempSeq    uint64
 
 	evMu            sync.Mutex
 	evSeq           uint64
@@ -2156,6 +2162,7 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 		s2cKey:       s2cKey,
 		rxAEAD:       rxAEAD,
 		txAEAD:       txAEAD,
+		bindReqNonce: req.BindReqNonce,
 		expiresAt:    exp,
 	}
 
@@ -2229,6 +2236,7 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 		HostSigB64:   connectproto.EncodeB64(hostSig),
 		ExpiresAtMs:  exp.UnixMilli(),
 		ServerTimeMs: m.nowMs(),
+		BindReqNonce: req.BindReqNonce,
 	})
 }
 
@@ -2328,10 +2336,23 @@ func (m *Manager) handleBridgeRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rpcResp := m.executePeerRPC(r.Context(), sess.devicePubKey, sess.role, rpcReq)
-	respBytes, _ := json.Marshal(rpcResp)
-	respNonce, _ := connectproto.RandomNonce96()
+	respBytes, err := json.Marshal(rpcResp)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	respNonce, err := connectproto.RandomNonce96()
+	if err != nil {
+		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	respTs := m.nowMs()
-	respAAD := []byte(fmt.Sprintf("%s|%d", env.SessionID, respTs))
+	var respAAD []byte
+	if sess.bindReqNonce {
+		respAAD = []byte(fmt.Sprintf("%s|%d|%s", env.SessionID, respTs, env.NonceB64))
+	} else {
+		respAAD = []byte(fmt.Sprintf("%s|%d", env.SessionID, respTs))
+	}
 	var respCT []byte
 	if sess.txAEAD != nil {
 		respCT, err = connectproto.EncryptWithAEAD(sess.txAEAD, respNonce, respBytes, respAAD)
@@ -2410,6 +2431,66 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 	sendCh := make(chan connectproto.MobileWSEvent, 128)
 	wsDone := make(chan struct{})
 
+	// Replay missed events from 500-event ring buffer BEFORE publishing sess.wsSendCh,
+	// while sendCh is exclusively owned and guaranteed empty. This preserves strict replay-before-live
+	// ordering and prevents concurrent publishEvent() bursts from filling sendCh and deadlocking
+	// before the writer goroutine starts.
+	if lastSeq > 0 {
+		missed, gap := m.missedEventsSince(lastSeq)
+		enqueueResync := func() bool {
+			for draining := true; draining; {
+				select {
+				case <-sendCh:
+				default:
+					draining = false
+				}
+			}
+			if len(sendCh) >= cap(sendCh) {
+				return false
+			}
+			select {
+			case sendCh <- connectproto.MobileWSEvent{Type: "resync_required", TsMs: m.nowMs()}:
+				return true
+			case <-wsCtx.Done():
+				return false
+			}
+		}
+		if gap || len(missed) > cap(sendCh) {
+			if !enqueueResync() {
+				wsCancel()
+				_ = wsConn.CloseNow()
+				return
+			}
+		} else {
+			overflow := false
+			for _, ev := range missed {
+				if len(sendCh) >= cap(sendCh) {
+					overflow = true
+					break
+				}
+				select {
+				case sendCh <- ev:
+				case <-wsCtx.Done():
+					wsCancel()
+					_ = wsConn.CloseNow()
+					return
+				default:
+					overflow = true
+				}
+				if overflow {
+					break
+				}
+			}
+			if overflow {
+				if !enqueueResync() {
+					wsCancel()
+					_ = wsConn.CloseNow()
+					return
+				}
+			}
+		}
+	}
+
 	sess.mu.Lock()
 	sess.wsCancel = wsCancel
 	sess.wsSendCh = sendCh
@@ -2436,38 +2517,6 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 		_ = wsConn.CloseNow()
 		m.emitChanged()
 	}()
-
-	// Replay missed events from 500-event ring buffer when client reconnects with lastSeq > 0.
-	// If missed events exceed sendCh capacity (or any enqueue overflows), drain and request a clean resync
-	// instead of silently dropping events.
-	if lastSeq > 0 {
-		missed, gap := m.missedEventsSince(lastSeq)
-		if gap || len(missed) > cap(sendCh) {
-			sendCh <- connectproto.MobileWSEvent{Type: "resync_required", TsMs: m.nowMs()}
-		} else {
-			overflow := false
-			for _, ev := range missed {
-				select {
-				case sendCh <- ev:
-				default:
-					overflow = true
-				}
-				if overflow {
-					break
-				}
-			}
-			if overflow {
-				for draining := true; draining; {
-					select {
-					case <-sendCh:
-					default:
-						draining = false
-					}
-				}
-				sendCh <- connectproto.MobileWSEvent{Type: "resync_required", TsMs: m.nowMs()}
-			}
-		}
-	}
 
 	// Writer goroutine (encrypts every outbound event with strict monotonic S2C counter nonce + 20s ping)
 	go func() {
@@ -3653,8 +3702,8 @@ func (m *Manager) SendTestNotification(ctx context.Context, title, body string) 
 	}, nil
 }
 
-func (m *Manager) getIdempotentResp(devicePubKey, reqID string) (connectproto.MobileRPCResponse, bool) {
-	key := devicePubKey + "|" + reqID
+func (m *Manager) getIdempotentResp(devicePubKey, action, reqID string) (connectproto.MobileRPCResponse, bool) {
+	key := devicePubKey + "|" + action + "|" + reqID
 	now := m.nowFn()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -3666,19 +3715,45 @@ func (m *Manager) getIdempotentResp(devicePubKey, reqID string) (connectproto.Mo
 	return ent.resp, true
 }
 
-func (m *Manager) putIdempotentResp(devicePubKey, reqID string, resp connectproto.MobileRPCResponse) {
-	key := devicePubKey + "|" + reqID
+func (m *Manager) putIdempotentResp(devicePubKey, action, reqID string, resp connectproto.MobileRPCResponse) {
+	raw, err := json.Marshal(resp)
+	if err != nil || len(raw) > MaxIdempotencyRespBytes {
+		return
+	}
+	key := devicePubKey + "|" + action + "|" + reqID
 	now := m.nowFn()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.idemp) > 1024 {
+	if _, exists := m.idemp[key]; !exists && len(m.idemp) >= MaxIdempotencyEntries {
 		for k, v := range m.idemp {
 			if now.After(v.expiresAt) {
 				delete(m.idemp, k)
 			}
 		}
+		for len(m.idemp) >= MaxIdempotencyEntries {
+			var oldestKey string
+			var oldestEnt idempotencyEntry
+			first := true
+			for k, v := range m.idemp {
+				if first || v.createdAt.Before(oldestEnt.createdAt) || (v.createdAt.Equal(oldestEnt.createdAt) && v.seq < oldestEnt.seq) {
+					oldestKey = k
+					oldestEnt = v
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(m.idemp, oldestKey)
+		}
 	}
-	m.idemp[key] = idempotencyEntry{resp: resp, expiresAt: now.Add(IdempotencyTTL)}
+	m.idempSeq++
+	m.idemp[key] = idempotencyEntry{
+		resp:      resp,
+		createdAt: now,
+		seq:       m.idempSeq,
+		expiresAt: now.Add(IdempotencyTTL),
+	}
 }
 
 func fallbackName(v, def string) string {

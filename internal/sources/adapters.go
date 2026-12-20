@@ -704,6 +704,8 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 			"client_timezone": "Asia/Shanghai",
 		}); cErr == nil {
 			rawTaskMaps = append(rawTaskMaps, decodeJSONObjects(rawComp, "tasks", "items", "data")...)
+		} else {
+			d.recordRateLimit(credKey, cErr)
 		}
 	}
 

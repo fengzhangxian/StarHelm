@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +29,29 @@ var (
 	dwsProbeAt     time.Time
 	dwsProbeTTL    time.Duration
 	dwsProbePath   string
+
+	// Shared HTTP client for OpenAI-compatible chat completions: clones http.DefaultTransport
+	// (preserving ProxyFromEnvironment, 30s DialContext, 10s TLSHandshakeTimeout) while bounding
+	// response-header stalls and idle keep-alive sockets. Client.Timeout stays 0 so valid long
+	// streaming/reasoning requests honor caller ctx cancellation/deadlines.
+	openAICompatHTTPClient = func() *http.Client {
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:   30 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout: 10 * time.Second,
+			}
+		}
+		tr.ResponseHeaderTimeout = 90 * time.Second
+		tr.IdleConnTimeout = 30 * time.Second
+		return &http.Client{Transport: tr}
+	}()
 )
 
 // DingTalkGroupCandidate represents a group returned by `dws chat +chat-search`.
@@ -1963,9 +1987,9 @@ func callOpenAICompatChat(ctx context.Context, cfg domain.AppSettings, systemPro
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	// Honor caller ctx deadline/cancellation directly so NoTimeout split runs are not cut off at 45s/50s.
-	cli := &http.Client{}
-	resp, err := cli.Do(httpReq)
+	// Honor caller ctx deadline/cancellation directly so NoTimeout split runs are not cut off at 45s/50s,
+	// while openAICompatHTTPClient's ResponseHeaderTimeout bounds hung upstreams.
+	resp, err := openAICompatHTTPClient.Do(httpReq)
 	if err != nil {
 		return "", model, err
 	}

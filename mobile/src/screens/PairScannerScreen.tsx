@@ -51,11 +51,20 @@ export function PairScannerScreen({
 
   const scanLockRef = useRef(false);
   const abortCancelRef = useRef(false);
+  const pairGenRef = useRef(0);
   const scanLineAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    return () => {
+      pairGenRef.current += 1;
+      abortCancelRef.current = true;
+    };
+  }, []);
 
   // Always allow Android hardware Back button to exit scanner cleanly
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      pairGenRef.current += 1;
       abortCancelRef.current = true;
       onCancel();
       return true;
@@ -77,6 +86,7 @@ export function PairScannerScreen({
   }, [pasteMode, busy, code6, scanLineAnim]);
 
   const resetScanner = () => {
+    pairGenRef.current += 1;
     abortCancelRef.current = false;
     scanLockRef.current = false;
     setBusy(false);
@@ -90,6 +100,7 @@ export function PairScannerScreen({
     const trimmed = String(text || '').trim();
     if (!trimmed) return;
 
+    const myGen = ++pairGenRef.current;
     scanLockRef.current = true;
     abortCancelRef.current = false;
     setErr('');
@@ -107,7 +118,9 @@ export function PairScannerScreen({
             : '配对链接格式无效',
       );
       setTimeout(() => {
-        scanLockRef.current = false;
+        if (pairGenRef.current === myGen) {
+          scanLockRef.current = false;
+        }
       }, 1500);
       return;
     }
@@ -115,26 +128,29 @@ export function PairScannerScreen({
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     setBusy(true);
     setStatusText(`已识别「${qr.hostName || '星舵电脑'}」· 正在加密配对…`);
-    if (qr.requireCode6) {
-      setCode6(confirmCode6(decodeB64Url(qr.hostPubKey), devicePub, qr.pairCode));
-    }
 
     try {
-      await onPair(qr);
-      if (!abortCancelRef.current) {
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      if (qr.requireCode6) {
+        setCode6(confirmCode6(decodeB64Url(qr.hostPubKey), devicePub, qr.pairCode));
       }
+      await onPair(qr);
+      if (pairGenRef.current !== myGen || abortCancelRef.current) return;
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } catch (e) {
-      if (abortCancelRef.current) return;
+      if (pairGenRef.current !== myGen || abortCancelRef.current) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
       setCode6('');
       setStatusText('');
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
-      setTimeout(() => {
-        scanLockRef.current = false;
-      }, 800);
+      if (pairGenRef.current === myGen) {
+        setBusy(false);
+        setTimeout(() => {
+          if (pairGenRef.current === myGen) {
+            scanLockRef.current = false;
+          }
+        }, 800);
+      }
     }
   };
 
@@ -219,6 +235,7 @@ export function PairScannerScreen({
       <View style={[styles.topNav, { paddingTop: Math.max(insets.top, 12) + 6 }]}>
         <Pressable
           onPress={() => {
+            pairGenRef.current += 1;
             abortCancelRef.current = true;
             onCancel();
           }}

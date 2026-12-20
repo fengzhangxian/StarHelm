@@ -390,9 +390,9 @@ func (m *Manager) executePeerRPC(ctx context.Context, devicePubKey, role string,
 		ctx = WithIncomingPeerRPC(ctx)
 	}
 
-	// 5-minute write idempotency deduplication keyed by (devicePubKey, clientRequestId)
+	// 5-minute write idempotency deduplication keyed by (devicePubKey, action, clientRequestId)
 	if reqID := strings.TrimSpace(req.ClientRequestID); reqID != "" {
-		if cached, hit := m.getIdempotentResp(devicePubKey, reqID); hit {
+		if cached, hit := m.getIdempotentResp(devicePubKey, action, reqID); hit {
 			return cached
 		}
 		payload := req.Payload
@@ -401,7 +401,7 @@ func (m *Manager) executePeerRPC(ctx context.Context, devicePubKey, role string,
 		}
 		resp := m.dispatchMobileAction(ctx, devicePubKey, action, payload)
 		if resp.OK {
-			m.putIdempotentResp(devicePubKey, reqID, resp)
+			m.putIdempotentResp(devicePubKey, action, reqID, resp)
 		}
 		return resp
 	}
@@ -1817,8 +1817,42 @@ func (m *Manager) rewritePayloadTaskIDBySyncKey(ctx context.Context, raw json.Ra
 	return encoded
 }
 
-// rewritePayloadChatSessionIDBySyncKey resolves a cross-host chat sessionId to this host's local
-// ChatSession ID via sessionSyncKey/syncKey when present.
+func (m *Manager) resolveChatSessionIDFromPayload(ctx context.Context, sessionID, syncKey string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	syncKey = strings.TrimSpace(syncKey)
+	if syncKey == "" || m.store == nil {
+		return sessionID
+	}
+	type chatSessionSyncKeyResolver interface {
+		ResolveChatSessionIDBySyncKey(ctx context.Context, syncKey string) (string, error)
+	}
+	if resolver, ok := any(m.store).(chatSessionSyncKeyResolver); ok {
+		if id, err := resolver.ResolveChatSessionIDBySyncKey(ctx, syncKey); err == nil && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
+		}
+	}
+	if sessions, err := m.store.ListChatSessions(ctx); err == nil {
+		for _, cs := range sessions {
+			if strings.EqualFold(strings.TrimSpace(cs.SyncKey), syncKey) && strings.TrimSpace(cs.ID) != "" {
+				return strings.TrimSpace(cs.ID)
+			}
+		}
+	}
+	if sessionID != "" {
+		if cs, err := m.store.GetChatSession(ctx, sessionID); err == nil && cs != nil {
+			if strings.TrimSpace(cs.SyncKey) != "" && !strings.EqualFold(strings.TrimSpace(cs.SyncKey), syncKey) {
+				// Reject ID collision when the local chat session belongs to a different syncKey.
+				return ""
+			}
+			return sessionID
+		}
+	}
+	return sessionID
+}
+
+// rewritePayloadChatSessionIDBySyncKey resolves a cross-host chat id / sessionId to this host's local
+// ChatSession ID via sessionSyncKey/syncKey when present, clearing colliding foreign IDs that belong
+// to an unrelated local chat session.
 func (m *Manager) rewritePayloadChatSessionIDBySyncKey(ctx context.Context, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 || m.store == nil {
 		return raw
@@ -1827,7 +1861,6 @@ func (m *Manager) rewritePayloadChatSessionIDBySyncKey(ctx context.Context, raw 
 	if err := json.Unmarshal(raw, &mp); err != nil || mp == nil {
 		return raw
 	}
-	sid, _ := mp["sessionId"].(string)
 	sk, _ := mp["sessionSyncKey"].(string)
 	if strings.TrimSpace(sk) == "" {
 		sk, _ = mp["syncKey"].(string)
@@ -1836,39 +1869,39 @@ func (m *Manager) rewritePayloadChatSessionIDBySyncKey(ctx context.Context, raw 
 	if sk == "" {
 		return raw
 	}
-	type chatSessionSyncKeyResolver interface {
-		ResolveChatSessionIDBySyncKey(ctx context.Context, syncKey string) (string, error)
-	}
-	if resolver, ok := any(m.store).(chatSessionSyncKeyResolver); ok {
-		if id, err := resolver.ResolveChatSessionIDBySyncKey(ctx, sk); err == nil {
-			resolved := strings.TrimSpace(id)
-			if resolved != "" {
-				if resolved == strings.TrimSpace(sid) {
-					return raw
-				}
-				mp["sessionId"] = resolved
-				if encoded, mErr := json.Marshal(mp); mErr == nil {
-					return encoded
-				}
-			}
-			return raw
+	changed := false
+	_, hasID := mp["id"]
+	_, hasSessionID := mp["sessionId"]
+	if hasID {
+		rawID, _ := mp["id"].(string)
+		resolved := m.resolveChatSessionIDFromPayload(ctx, rawID, sk)
+		if resolved != rawID {
+			mp["id"] = resolved
+			changed = true
 		}
 	}
-	if sessions, err := m.store.ListChatSessions(ctx); err == nil {
-		for _, cs := range sessions {
-			if strings.EqualFold(strings.TrimSpace(cs.SyncKey), sk) && strings.TrimSpace(cs.ID) != "" {
-				if strings.TrimSpace(cs.ID) == strings.TrimSpace(sid) {
-					return raw
-				}
-				mp["sessionId"] = strings.TrimSpace(cs.ID)
-				if encoded, mErr := json.Marshal(mp); mErr == nil {
-					return encoded
-				}
-				return raw
-			}
+	if hasSessionID {
+		rawSID, _ := mp["sessionId"].(string)
+		resolved := m.resolveChatSessionIDFromPayload(ctx, rawSID, sk)
+		if resolved != rawSID {
+			mp["sessionId"] = resolved
+			changed = true
 		}
 	}
-	return raw
+	if !hasID && !hasSessionID {
+		if resolved := m.resolveChatSessionIDFromPayload(ctx, "", sk); resolved != "" {
+			mp["sessionId"] = resolved
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(mp)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
 
 func (m *Manager) resolveAutomationIDFromPayload(ctx context.Context, ruleID, syncKey string) string {

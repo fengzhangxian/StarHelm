@@ -9,6 +9,7 @@ import {
   counterNonce,
   decodeB64Url,
   decryptAesGcm,
+  deriveHostId,
   deriveSessionKeys,
   DIR_CLIENT_TO_SERVER,
   DIR_SERVER_TO_CLIENT,
@@ -43,6 +44,7 @@ export interface ActiveSession {
   expiresAtMs: number;
   baseUrl: string;
   routeKind: RouteKind;
+  bindReqNonce: boolean;
 }
 
 export interface WSEventMessage {
@@ -134,6 +136,7 @@ export async function fetchWithTimeout<T = Response>(
     }
     return out;
   })();
+  workPromise.catch(() => {});
   try {
     const out = await Promise.race([workPromise, timeoutPromise]);
     settled = true;
@@ -168,8 +171,27 @@ export async function pairWithDesktopQR(params: {
 }): Promise<PairResult> {
   const fetchFn = params.fetchImpl || fetch;
   const { qr, devicePriv, devicePubB64 } = params;
+  if (
+    !qr ||
+    typeof qr.hostId !== 'string' ||
+    !qr.hostId.trim() ||
+    typeof qr.hostPubKey !== 'string' ||
+    !qr.hostPubKey.trim() ||
+    typeof qr.pairX25519Pub !== 'string' ||
+    !qr.pairX25519Pub.trim() ||
+    typeof qr.pairCode !== 'string' ||
+    !qr.pairCode.trim()
+  ) {
+    throw new Error('配对信息缺少关键字段');
+  }
   const hostPubBytes = decodeB64Url(qr.hostPubKey);
   const hostPairXPub = decodeB64Url(qr.pairX25519Pub);
+  if (hostPubBytes.length !== 32 || hostPairXPub.length !== 32) {
+    throw new Error('配对公钥长度无效');
+  }
+  if (deriveHostId(hostPubBytes) !== qr.hostId) {
+    throw new Error('配对主机标识与公钥不匹配');
+  }
   const pHash = pairCodeHash(qr.pairCode);
 
   const candidates = [...(qr.routes || [])].sort(
@@ -737,6 +759,7 @@ export class ConnectClient {
             tsMs,
             nonce,
             signature: sig,
+            bindReqNonce: true,
           }),
         },
         8000,
@@ -748,6 +771,7 @@ export class ConnectClient {
             hostSignature?: string;
             expiresAtMs?: number;
             serverTimeMs?: number;
+            bindReqNonce?: boolean;
             code?: string;
             error?: string;
           };
@@ -789,6 +813,7 @@ export class ConnectClient {
         expiresAtMs: data.expiresAtMs || Date.now() + 3600_000,
         baseUrl: route.baseUrl.replace(/\/+$/, ''),
         routeKind: route.kind,
+        bindReqNonce: Boolean(data.bindReqNonce),
       };
     }
     throw new Error('握手超时');
@@ -819,6 +844,7 @@ export class ConnectClient {
       }
       const tsMs = this.nowMs();
       const nonce = randomBytes(12);
+      const reqNonceB64 = encodeB64Url(nonce);
       const aad = utf8ToBytes(`${sess.sessionId}|${tsMs}`);
       const plain = utf8ToBytes(
         JSON.stringify({
@@ -842,7 +868,7 @@ export class ConnectClient {
           body: JSON.stringify({
             sessionId: sess.sessionId,
             tsMs,
-            nonce: encodeB64Url(nonce),
+            nonce: reqNonceB64,
             ciphertext: encodeB64Url(ct),
           }),
         },
@@ -885,7 +911,14 @@ export class ConnectClient {
       if (!env.ciphertext || !env.nonce || typeof env.tsMs !== 'number') {
         throw new Error(env.error || `请求失败 (HTTP ${status})`);
       }
-      const respAAD = utf8ToBytes(`${sess.sessionId}|${env.tsMs}`);
+      if (env.sessionId !== sess.sessionId) {
+        throw new Error('响应会话标识不匹配');
+      }
+      const respAAD = utf8ToBytes(
+        sess.bindReqNonce
+          ? `${env.sessionId}|${env.tsMs}|${reqNonceB64}`
+          : `${env.sessionId}|${env.tsMs}`,
+      );
       const respPlain = decryptAesGcm(
         sess.s2cKey,
         decodeB64Url(env.nonce),

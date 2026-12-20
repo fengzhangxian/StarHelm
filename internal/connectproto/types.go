@@ -123,6 +123,7 @@ type HandshakeRequest struct {
 	TsMs          int64  `json:"tsMs"`
 	Nonce         string `json:"nonce"`
 	SignatureB64  string `json:"signature"` // Ed25519(hostId|devicePubKey|clientXPub|tsMs|nonce)
+	BindReqNonce  bool   `json:"bindReqNonce,omitempty"`
 }
 
 // HandshakeResponse completes X25519 key agreement and issues a DPoP-bound 1-hour session token.
@@ -133,6 +134,7 @@ type HandshakeResponse struct {
 	HostSigB64    string `json:"hostSignature"` // Ed25519(transcriptHash)
 	ExpiresAtMs   int64  `json:"expiresAtMs"`
 	ServerTimeMs  int64  `json:"serverTimeMs"`
+	BindReqNonce  bool   `json:"bindReqNonce,omitempty"`
 }
 
 // EncryptedHTTPEnvelope wraps an AES-256-GCM encrypted HTTP RPC request or response.

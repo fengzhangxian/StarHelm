@@ -29,14 +29,15 @@ type PeerTarget struct {
 }
 
 type peerCachedSession struct {
-	baseURL   string
-	sessionID string
-	token     string
-	c2sKey    []byte
-	s2cKey    []byte
-	txAEAD    cipher.AEAD
-	rxAEAD    cipher.AEAD
-	expiresAt time.Time
+	baseURL      string
+	sessionID    string
+	token        string
+	c2sKey       []byte
+	s2cKey       []byte
+	txAEAD       cipher.AEAD
+	rxAEAD       cipher.AEAD
+	bindReqNonce bool
+	expiresAt    time.Time
 }
 
 type routeBackoffState struct {
@@ -319,6 +320,7 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 			TsMs:          tsMs,
 			Nonce:         nonce,
 			SignatureB64:  connectproto.EncodeB64(sig),
+			BindReqNonce:  true,
 		})
 		if err != nil {
 			return nil, err
@@ -410,14 +412,15 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 			exp = localNow.Add(SessionTTL)
 		}
 		return &peerCachedSession{
-			baseURL:   baseURL,
-			sessionID: hsResp.SessionID,
-			token:     hsResp.Token,
-			c2sKey:    c2sKey,
-			s2cKey:    s2cKey,
-			txAEAD:    txAEAD,
-			rxAEAD:    rxAEAD,
-			expiresAt: exp,
+			baseURL:      baseURL,
+			sessionID:    hsResp.SessionID,
+			token:        hsResp.Token,
+			c2sKey:       c2sKey,
+			s2cKey:       s2cKey,
+			txAEAD:       txAEAD,
+			rxAEAD:       rxAEAD,
+			bindReqNonce: hsResp.BindReqNonce,
+			expiresAt:    exp,
 		}, nil
 	}
 	return nil, errors.New("peer handshake failed after clock skew retry")
@@ -641,10 +644,11 @@ func (c *PeerClient) sendEncryptedRPC(
 		if err != nil {
 			return connectproto.MobileRPCResponse{}, 0, false, err
 		}
+		reqNonceB64 := connectproto.EncodeB64(nonce)
 		envBytes, err := json.Marshal(connectproto.EncryptedHTTPEnvelope{
 			SessionID:     sess.sessionID,
 			TsMs:          tsMs,
-			NonceB64:      connectproto.EncodeB64(nonce),
+			NonceB64:      reqNonceB64,
 			CiphertextB64: connectproto.EncodeB64(ct),
 		})
 		if err != nil {
@@ -693,6 +697,9 @@ func (c *PeerClient) sendEncryptedRPC(
 			}
 			return connectproto.MobileRPCResponse{}, resp.StatusCode, retry, respErr
 		}
+		if outEnv.SessionID != sess.sessionID {
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, errors.New("peer rpc response session mismatch")
+		}
 		respNonce, err := connectproto.DecodeB64(outEnv.NonceB64)
 		if err != nil || len(respNonce) != 12 {
 			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, connectproto.ErrInvalidNonce
@@ -701,7 +708,12 @@ func (c *PeerClient) sendEncryptedRPC(
 		if err != nil {
 			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
 		}
-		respAAD := []byte(fmt.Sprintf("%s|%d", outEnv.SessionID, outEnv.TsMs))
+		var respAAD []byte
+		if sess.bindReqNonce {
+			respAAD = []byte(fmt.Sprintf("%s|%d|%s", sess.sessionID, outEnv.TsMs, reqNonceB64))
+		} else {
+			respAAD = []byte(fmt.Sprintf("%s|%d", sess.sessionID, outEnv.TsMs))
+		}
 		var pt []byte
 		if sess.rxAEAD != nil {
 			pt, err = connectproto.DecryptWithAEAD(sess.rxAEAD, respNonce, respCT, respAAD)
