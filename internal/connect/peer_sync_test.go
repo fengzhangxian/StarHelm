@@ -2631,3 +2631,146 @@ func TestTrackF3_Relay502BackoffHandoffQueuedAndAutomationRewrite(t *testing.T) 
 		t.Fatalf("expected automationId rewritten to auto_local_9, got %+v", runsResp.Data)
 	}
 }
+
+func TestWave6_MobileSyncSpaceSelfAliasAndRenameSyncMember(t *testing.T) {
+	ctx := context.Background()
+
+	var coord *stubSyncCoord
+	_, mgr, _ := mustOpenConnectManager(t, "Raw-OS-HostName", "", func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+		if action != "renameSyncMember" {
+			return map[string]any{"ok": true}, nil
+		}
+		var p struct {
+			HostID     string `json:"hostId"`
+			CustomName string `json:"customName"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		coord.mu.Lock()
+		if coord.status.MemberAliases == nil {
+			coord.status.MemberAliases = map[string]string{}
+		}
+		if strings.TrimSpace(p.CustomName) == "" {
+			delete(coord.status.MemberAliases, p.HostID)
+		} else {
+			coord.status.MemberAliases[p.HostID] = strings.TrimSpace(p.CustomName)
+		}
+		if p.HostID == coord.selfHostID {
+			if strings.TrimSpace(p.CustomName) != "" {
+				coord.status.HostName = strings.TrimSpace(p.CustomName)
+				coord.selfHostName = strings.TrimSpace(p.CustomName)
+			} else {
+				coord.status.HostName = "Raw-OS-HostName"
+				coord.selfHostName = "Raw-OS-HostName"
+			}
+		}
+		for i := range coord.status.Members {
+			if coord.status.Members[i].HostID == p.HostID {
+				coord.status.Members[i].CustomName = strings.TrimSpace(p.CustomName)
+			}
+		}
+		stCopy := *coord.status
+		coord.mu.Unlock()
+		return map[string]any{
+			"ok":         true,
+			"status":     &stCopy,
+			"syncStatus": &stCopy,
+			"snapshot":   domain.Snapshot{StateVersion: 99},
+		}, nil
+	}, nil)
+
+	selfID, selfPub, _ := mgr.HostIdentity()
+	selfPubB64 := connectproto.EncodeB64(selfPub)
+	peerPub, _, _ := connectproto.GenerateEd25519Keypair()
+	peerPubB64 := connectproto.EncodeB64(peerPub)
+	peerID := connectproto.DeriveHostID(peerPub)
+
+	coord = &stubSyncCoord{
+		enabled:      true,
+		selfHostID:   selfID,
+		selfHostName: "家里主力台式机",
+		spaceID:      "space_w6",
+		status: &domain.SyncStatus{
+			Enabled:     true,
+			SpaceID:     "space_w6",
+			HostID:      selfID,
+			HostName:    "家里主力台式机",
+			GroupEpoch:  2,
+			MailboxKind: domain.SyncMailboxRelay,
+			Members: []domain.SyncGroupMember{
+				{HostID: selfID, HostName: "Raw-OS-HostName", CustomName: "家里主力台式机", Role: domain.SyncRoleDesktopAdmin, PubKey: selfPubB64},
+				{HostID: peerID, HostName: "Office-PC", Role: domain.SyncRoleDesktopAdmin, PubKey: peerPubB64},
+			},
+			MemberAliases: map[string]string{
+				selfID: "家里主力台式机",
+			},
+		},
+	}
+	mgr.SetSyncCoordinator(coord)
+
+	// 1. buildMobileSyncSpaceWithSelfStations must preserve self's custom alias over raw m.hostName.
+	space := mgr.buildMobileSyncSpaceWithSelfStations(ctx, nil)
+	if space == nil {
+		t.Fatal("expected non-nil MobileSyncSpaceInfo")
+	}
+	var selfPeer *MobileSyncPeerInfo
+	for i := range space.Peers {
+		if space.Peers[i].HostID == selfID {
+			selfPeer = &space.Peers[i]
+			break
+		}
+	}
+	if selfPeer == nil {
+		t.Fatalf("missing self peer %s in %+v", selfID, space.Peers)
+	}
+	if selfPeer.HostName != "家里主力台式机" {
+		t.Fatalf("expected self peer HostName to preserve custom alias 家里主力台式机 (not m.hostName Raw-OS-HostName), got %q", selfPeer.HostName)
+	}
+	if selfPeer.HostPubKey != selfPubB64 || len(selfPeer.Routes) == 0 {
+		t.Fatalf("expected self peer hostPubKey and routes populated, got %+v", selfPeer)
+	}
+
+	// 2. mobile.renameSyncMember must be allowed for mobile, strip snapshot, and return enriched syncSpace!
+	if !IsMobileActionAllowed("mobile.renameSyncMember") {
+		t.Fatal("expected mobile.renameSyncMember to be in mobileAllowedActions")
+	}
+	renamePayload, _ := json.Marshal(map[string]any{
+		"hostId":     selfID,
+		"customName": "书房工作站",
+	})
+	resp := mgr.executePeerRPC(ctx, "mob_pub", PeerRoleMobile, connectproto.MobileRPCRequest{
+		Action:  "mobile.renameSyncMember",
+		Payload: renamePayload,
+	})
+	if !resp.OK {
+		t.Fatalf("mobile.renameSyncMember failed: %+v", resp)
+	}
+	mp, ok := resp.Data.(map[string]any)
+	if !ok || mp == nil {
+		t.Fatalf("expected map response data, got %#v", resp.Data)
+	}
+	if _, hasSnap := mp["snapshot"]; hasSnap {
+		t.Fatalf("expected snapshot stripped from mobile.renameSyncMember response, got %+v", mp)
+	}
+	syncSpace, ok := mp["syncSpace"].(*MobileSyncSpaceInfo)
+	if !ok || syncSpace == nil {
+		t.Fatalf("expected *MobileSyncSpaceInfo in resp.Data[\"syncSpace\"], got %#v", mp["syncSpace"])
+	}
+	if syncSpace.MemberAliases[selfID] != "书房工作站" {
+		t.Fatalf("expected updated memberAliases[%s]=书房工作站, got %+v", selfID, syncSpace.MemberAliases)
+	}
+	if len(syncSpace.Members) != 2 {
+		t.Fatalf("expected 2 members in syncSpace, got %+v", syncSpace.Members)
+	}
+	var updatedSelf *MobileSyncPeerInfo
+	for i := range syncSpace.Peers {
+		if syncSpace.Peers[i].HostID == selfID {
+			updatedSelf = &syncSpace.Peers[i]
+			break
+		}
+	}
+	if updatedSelf == nil || updatedSelf.HostName != "书房工作站" || updatedSelf.HostPubKey != selfPubB64 || len(updatedSelf.Routes) == 0 {
+		t.Fatalf("expected updated self peer with new alias, hostPubKey, and routes, got %+v", updatedSelf)
+	}
+}

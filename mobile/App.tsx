@@ -122,7 +122,13 @@ import {
   usePreview,
 } from './src/context/PreviewContext';
 import { isProxyImageUrl } from './src/utils/fileRef';
-import { pickValidStationIdForPeer, resolveEffectiveStationsForPeer } from './src/utils/dispatchHelpers';
+import {
+  applyRenameSyncMemberToBootstrap,
+  applyRenameSyncMemberToHosts,
+  pickValidStationIdForPeer,
+  resolveEffectiveStationsForPeer,
+  type RenameSyncMemberResponse,
+} from './src/utils/dispatchHelpers';
 import { OverlayPortalHost, OverlayPortalProvider } from './src/context/OverlayPortalContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
@@ -5406,78 +5412,20 @@ export default function App() {
           onReconnect={handleManualReconnect}
           onRenameMember={async (hostId, customName) => {
             if (!clientRef.current) throw new Error('尚未连接到桌面端');
-            const res = await clientRef.current.call<{
-              ok?: boolean;
-              syncStatus?: {
-                hostId?: string;
-                hostName?: string;
-                memberAliases?: Record<string, string>;
-                peers?: MobileSpacePeer[];
-                members?: Array<{
-                  hostId: string;
-                  hostName: string;
-                  customName?: string;
-                  role?: string;
-                  online?: boolean;
-                }>;
-              };
-            }>('mobile.renameSyncMember', { hostId, customName }, { idempotent: true });
-            const cleanName = customName.trim();
-            const targetLower = hostId.trim().toLowerCase();
-            setBootstrap(prev => {
-              if (!prev) return prev;
-              const nextAliases: Record<string, string> = {
-                ...(res?.syncStatus?.memberAliases || prev.syncSpace?.memberAliases || prev.memberAliases || {}),
-              };
-              if (!res?.syncStatus?.memberAliases) {
-                for (const k of Object.keys(nextAliases)) {
-                  if (k.toLowerCase() === targetLower) delete nextAliases[k];
-                }
-                if (cleanName) nextAliases[hostId] = cleanName;
-              }
-              const nextPeers = Array.isArray(res?.syncStatus?.peers)
-                ? res.syncStatus.peers
-                : (prev.syncSpace?.peers || []).map(p =>
-                    p.hostId.toLowerCase() === targetLower
-                      ? { ...p, hostName: cleanName || p.hostName, customName: cleanName || undefined }
-                      : p,
-                  );
-              const nextMembers = Array.isArray(res?.syncStatus?.members)
-                ? res.syncStatus.members
-                : prev.syncSpace?.members?.map(m =>
-                    m.hostId.toLowerCase() === targetLower
-                      ? { ...m, customName: cleanName || undefined }
-                      : m,
-                  );
-              return {
-                ...prev,
-                ...(prev.hostId.toLowerCase() === targetLower && (res?.syncStatus?.hostName || cleanName)
-                  ? { hostName: res?.syncStatus?.hostName || cleanName }
-                  : {}),
-                memberAliases: nextAliases,
-                ...(prev.syncSpace
-                  ? {
-                      syncSpace: {
-                        ...prev.syncSpace,
-                        peers: nextPeers,
-                        ...(nextMembers ? { members: nextMembers } : {}),
-                        memberAliases: nextAliases,
-                      },
-                    }
-                  : {}),
-              };
-            });
-            const nextHosts = hostsRef.current.map(h => {
-              if (h.hostId.toLowerCase() !== targetLower) return h;
-              const matchedMem = res?.syncStatus?.members?.find(m => m.hostId.toLowerCase() === targetLower);
-              const matchedPeer = res?.syncStatus?.peers?.find(p => p.hostId.toLowerCase() === targetLower);
-              const updatedName =
-                cleanName ||
-                matchedPeer?.hostName ||
-                matchedMem?.hostName ||
-                h.hostName;
-              return { ...h, hostName: updatedName };
-            });
+            const res = await clientRef.current.call<RenameSyncMemberResponse>(
+              'mobile.renameSyncMember',
+              { hostId, customName },
+              { idempotent: true },
+            );
+            const prevSyncSpace = bootstrap?.syncSpace ?? null;
+            setBootstrap(prev => applyRenameSyncMemberToBootstrap(prev, hostId, customName, res));
+            const nextHosts = applyRenameSyncMemberToHosts(
+              hostsRef.current,
+              hostId,
+              customName,
+              res,
+              prevSyncSpace,
+            );
             hostsRef.current = nextHosts;
             setHosts(nextHosts);
             void savePairedHosts(nextHosts).catch(() => {});

@@ -204,10 +204,14 @@
     dwsStatus: null,
     taskMetaCache: {},
     taskMetaLoading: new Set(),
-    hydratedTaskDetails: Object.create(null), // archived taskId -> { steps, attachments, liveScreen, activeCheckpoint }
+    hydratedTaskDetails: Object.create(null), // non-active taskId -> hydrated detail fields
     hydratedTaskDetailOrder: [],
     taskDetailLoading: new Set(),
     taskDetailAttempted: new Set(),
+    _detailHydratePromises: Object.create(null),
+    _parentHydrateWatch: new Set(),
+    _editModalOpenSeq: 0,
+    _pfNoteHydrateSeq: 0,
     editingComment: null, // { taskId, commentId, content }
     editingQM: null, // { taskId, msgId, text }
     replyingComment: null, // { taskId, commentId, author, snippet }
@@ -3323,6 +3327,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if ((!Array.isArray(t.sourceEvents) || t.sourceEvents.length === 0) && Array.isArray(cached.sourceEvents) && cached.sourceEvents.length > 0) t.sourceEvents = cached.sourceEvents;
         if (!t.extraNotes && cached.extraNotes) t.extraNotes = cached.extraNotes;
         if ((!Array.isArray(t.files) || t.files.length === 0) && Array.isArray(cached.files) && cached.files.length > 0) t.files = cached.files;
+        if ((!Array.isArray(t.splitChildren) || t.splitChildren.length === 0) && Array.isArray(cached.splitChildren) && cached.splitChildren.length > 0) t.splitChildren = cached.splitChildren;
         t._detailHydrated = true;
       } else {
         delete ui.hydratedTaskDetails[t.id];
@@ -12293,15 +12298,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return true;
   }
 
-  function ensureArchivedTaskDetail(t) {
-    if (!taskNeedsLazyDetail(t)) return;
-    const tid = t.id;
-    if (!tid || ui.taskDetailLoading.has(tid) || ui.taskDetailAttempted.has(tid)) return;
-    ui.taskDetailLoading.add(tid);
-    ui.taskDetailAttempted.add(tid);
-    callBackend('getTaskDetail', { taskId: tid }).then(res => {
-      const full = res?.task;
-      if (full) {
+  async function ensureTaskDetailHydrated(taskId, opts = {}) {
+    const tid = String(taskId || '').trim();
+    if (!tid) return null;
+    const t = getTaskById(tid);
+    if (!t) return null;
+    if (!taskNeedsLazyDetail(t)) return t;
+    if (!ui._detailHydratePromises) ui._detailHydratePromises = Object.create(null);
+    let p = ui._detailHydratePromises[tid];
+    if (!p) {
+      ui.taskDetailLoading.add(tid);
+      const fallbackUpdatedAt = String(t.updatedAt || '');
+      p = (async () => {
+        const res = await callBackend('getTaskDetail', { taskId: tid });
+        const full = res?.task;
+        if (!full) {
+          throw new Error('任务详情为空');
+        }
         const entry = {
           steps: Array.isArray(full.steps) ? full.steps : [],
           attachments: Array.isArray(full.attachments) ? full.attachments : [],
@@ -12315,16 +12328,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           sourceEvents: Array.isArray(full.sourceEvents) ? full.sourceEvents : [],
           extraNotes: String(full.extraNotes || ''),
           files: Array.isArray(full.files) ? full.files : [],
-          updatedAt: String(full.updatedAt || t.updatedAt || ''),
+          splitChildren: Array.isArray(full.splitChildren) ? full.splitChildren : [],
+          updatedAt: String(full.updatedAt || fallbackUpdatedAt || ''),
         };
         ui.hydratedTaskDetails[tid] = entry;
         ui.hydratedTaskDetailOrder = ui.hydratedTaskDetailOrder.filter(x => x !== tid);
         ui.hydratedTaskDetailOrder.push(tid);
         while (ui.hydratedTaskDetailOrder.length > 20) {
           const oldest = ui.hydratedTaskDetailOrder.shift();
-          if (oldest && oldest !== ui.selectedId) delete ui.hydratedTaskDetails[oldest];
+          if (oldest && oldest !== ui.selectedId) {
+            delete ui.hydratedTaskDetails[oldest];
+            ui.taskDetailAttempted.delete(oldest);
+          }
         }
-        const cur = (ui.snap?.tasks || []).find(x => x.id === tid);
+        const cur = getTaskById(tid);
         if (cur && cur.st !== 'running' && cur.st !== 'needs_me' && cur.st !== 'review' && cur.st !== 'paused' && cur.st !== 'queued') {
           cur.steps = entry.steps;
           cur.attachments = entry.attachments;
@@ -12338,13 +12355,31 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (entry.sourceEvents.length) cur.sourceEvents = entry.sourceEvents;
           if (entry.extraNotes) cur.extraNotes = entry.extraNotes;
           if (entry.files.length) cur.files = entry.files;
+          if (entry.splitChildren.length) cur.splitChildren = entry.splitChildren;
           cur._detailHydrated = true;
         }
-      }
-    }).catch(() => {
-      // Fall back quietly to the task's summary & requirement detail view
-    }).finally(() => {
-      ui.taskDetailLoading.delete(tid);
+        return cur || full;
+      })();
+      ui._detailHydratePromises[tid] = p;
+      p.catch(() => {}).finally(() => {
+        delete ui._detailHydratePromises[tid];
+        ui.taskDetailLoading.delete(tid);
+      });
+    }
+    try {
+      return await p;
+    } catch (err) {
+      if (opts.throwOnError) throw err;
+      return null;
+    }
+  }
+
+  function ensureArchivedTaskDetail(t) {
+    if (!taskNeedsLazyDetail(t)) return;
+    const tid = t.id;
+    if (!tid || ui.taskDetailLoading.has(tid) || ui.taskDetailAttempted.has(tid)) return;
+    ui.taskDetailAttempted.add(tid);
+    ensureTaskDetailHydrated(tid).finally(() => {
       if (ui.selectedId === tid) {
         ui.lastFocusSig = '';
         renderFocus();
@@ -12368,6 +12403,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const cleanSummary = String(t.summary || '').trim();
     const cleanWb = cleanLegacyWritebackText(t.wb || '').trim();
+    if (!cleanSummary && !cleanWb && parentBatch && !String(parentBatch.summary || '').trim() && taskNeedsLazyDetail(parentBatch)) {
+      const parentId = parentBatch.id;
+      const childId = t.id;
+      const inFlight = Boolean(ui._detailHydratePromises?.[parentId]);
+      const watchKey = `${childId}:${parentId}`;
+      if (!ui._parentHydrateWatch) ui._parentHydrateWatch = new Set();
+      if ((inFlight || !ui.taskDetailAttempted.has(parentId)) && !ui._parentHydrateWatch.has(watchKey)) {
+        ui.taskDetailAttempted.add(parentId);
+        ui._parentHydrateWatch.add(watchKey);
+        ensureTaskDetailHydrated(parentId).finally(() => {
+          ui._parentHydrateWatch?.delete(watchKey);
+          if (ui.selectedId === childId || ui.selectedId === parentId) {
+            ui.lastFocusSig = '';
+            renderFocus();
+            if (typeof renderInspector === 'function') renderInspector();
+          }
+        });
+      }
+    }
     const parentSummary = !cleanSummary && !cleanWb && parentBatch ? String(parentBatch.summary || '').trim() : '';
 
     let hintText = '';
@@ -13736,12 +13790,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const ae = document.activeElement;
       if (ae && layer.contains(ae) && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) return;
     }
-    const fresh = (ui.snap?.tasks || []).find(x => x.id === tid);
-    if (fresh) renderTaskReqModalBody(layer, fresh);
+    const fresh = getTaskById(tid);
+    if (!fresh) return;
+    if (ui.taskDetailLoading?.has(tid) && taskNeedsLazyDetail(fresh)) return;
+    renderTaskReqModalBody(layer, fresh);
   }
 
   function openTaskReqModal(taskId) {
-    const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const t = getTaskById(taskId);
     if (!t) return;
     let layer = document.getElementById('taskReqModal');
     if (!layer) {
@@ -13772,12 +13828,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       document.body.appendChild(layer);
     }
     layer.dataset.reqTaskId = t.id;
-    renderTaskReqModalBody(layer, t);
-    openModalLayer(layer);
+    const needsHydrate = taskNeedsLazyDetail(t);
+    if (needsHydrate) {
+      const badgeEl = layer.querySelector('#taskReqModalBadge');
+      const titleEl = layer.querySelector('#taskReqModalTitle');
+      const bodyEl = layer.querySelector('#taskReqModalBody');
+      const stText = (t.st === 'archived' && t.parentBatchId) ? '已并入当前会话' : (ST_LBL[t.st] || t.st);
+      if (badgeEl) badgeEl.textContent = `${t.srcLbl || '任务'} · ${stText}`;
+      if (titleEl) titleEl.textContent = t.title || '待办需求详情';
+      if (bodyEl) bodyEl.innerHTML = `<div style="padding:20px;font-size:12.5px;color:var(--text-3)">正在加载任务完整内容…</div>`;
+      openModalLayer(layer);
+      ensureTaskDetailHydrated(t.id).finally(() => {
+        if (layer.classList.contains('open') && layer.dataset.reqTaskId === t.id) {
+          const fresh = getTaskById(t.id) || t;
+          renderTaskReqModalBody(layer, fresh);
+        }
+      });
+    } else {
+      renderTaskReqModalBody(layer, t);
+      openModalLayer(layer);
+    }
     if (t.source === 'yunxiao' && !ui.taskMetaCache[t.id] && typeof ensureTaskMeta === 'function') {
       Promise.resolve(ensureTaskMeta(t.id, false)).then(() => {
-        if (layer.classList.contains('open') && layer.dataset.reqTaskId === t.id) {
-          const fresh = (ui.snap?.tasks || []).find(x => x.id === t.id) || t;
+        if (layer.classList.contains('open') && layer.dataset.reqTaskId === t.id && !ui.taskDetailLoading?.has(t.id)) {
+          const fresh = getTaskById(t.id) || t;
           renderTaskReqModalBody(layer, fresh);
         }
       }).catch(() => {});
@@ -16798,6 +16872,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.pfBay = readyStation ? readyStation.id : fallbackBay;
     if (presetStrategy === 'merge' || presetStrategy === 'split') ui.pfStrategy = presetStrategy;
     const pfNoteEl = $('#pfNote');
+    const pfHydrateSeq = (ui._pfNoteHydrateSeq = (ui._pfNoteHydrateSeq || 0) + 1);
     const canPrefillNotes = valid.length === 1 && Boolean(firstTask) && (
       firstTask.st === 'failed' || firstTask.st === 'cancelled' ||
       ((firstTask.st === 'inbox' || firstTask.st === 'paused') && !String(firstTask.sessionId || '').trim())
@@ -16806,6 +16881,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.pfPrefilledExtraNotes = canPrefillNotes && initialNote !== '';
     if (pfNoteEl) {
       pfNoteEl.value = initialNote;
+    }
+    if (canPrefillNotes && !initialNote && firstTask && taskNeedsLazyDetail(firstTask)) {
+      const targetTaskId = firstTask.id;
+      ensureTaskDetailHydrated(targetTaskId).then(hydrated => {
+        if (pfHydrateSeq !== ui._pfNoteHydrateSeq) return;
+        if (!$('#dispatchModal')?.classList.contains('open')) return;
+        if (!Array.isArray(ui.pfOrder) || ui.pfOrder.length !== 1 || ui.pfOrder[0] !== targetTaskId) return;
+        const noteEl = $('#pfNote');
+        if (!noteEl || noteEl.value.trim() !== '') return;
+        const note = String((hydrated || getTaskById(targetTaskId))?.extraNotes || '').trim();
+        if (!note) return;
+        noteEl.value = note;
+        ui.pfPrefilledExtraNotes = true;
+        autoGrowTextarea(noteEl);
+      });
     }
     if ($('#pfAddTplRow')) $('#pfAddTplRow').style.display = 'none';
     // Reset repo & runtime params on each fresh open so previous task's choices never leak across stations!
@@ -26508,8 +26598,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // Rich Modals & Multimodal Helpers (Edit, DingTalk Reply, Checkpoint, Incoming Toast)
   // =========================================================================
   async function openEditTaskModal(taskId) {
-    const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const openSeq = (ui._editModalOpenSeq = (ui._editModalOpenSeq || 0) + 1);
+    let t = getTaskById(taskId);
     if (!t) return;
+    if (taskNeedsLazyDetail(t)) {
+      toast('正在加载任务完整内容…');
+      try {
+        const hydrated = await ensureTaskDetailHydrated(t.id, { throwOnError: true });
+        if (openSeq !== ui._editModalOpenSeq) return;
+        t = hydrated || getTaskById(taskId);
+        if (!t) return;
+      } catch (_) {
+        if (openSeq === ui._editModalOpenSeq) {
+          toast('加载任务完整内容失败，请重试');
+        }
+        return;
+      }
+    }
     ui.editTaskId = t.id;
     ui.editTaskMeta = ui.taskMetaCache[t.id] || null;
     const cleanSrcLbl = displayTaskSrcLabel(t) || '本地任务';
@@ -27122,10 +27227,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } catch {}
   }
 
-  function openDingTalkReplyModal(taskId) {
+  async function openDingTalkReplyModal(taskId) {
     loadDtReplyDraftsFromSession();
     const ctxSeq = ++ui.dtCtxSeq;
-    const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    let t = getTaskById(taskId);
+    if (t && taskNeedsLazyDetail(t)) {
+      const hydrated = await ensureTaskDetailHydrated(t.id);
+      if (ctxSeq !== ui.dtCtxSeq) return;
+      t = hydrated || getTaskById(taskId) || t;
+    }
     const key = dtDraftKey(taskId || '');
     const saved = ui.dtReplyDrafts[key] || null;
     ui.dtReplyTaskId = taskId || '';
@@ -38627,6 +38737,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
+    ensureTaskDetailHydrated, taskNeedsLazyDetail,
     saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, loadLocalSkills, getPromptTemplates, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
     isTaskOverdue, computePostponedDue, postponeOverdueTasks,
     getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,

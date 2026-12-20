@@ -207,3 +207,65 @@ func TestIncomingToastOnlyAfterInitialSyncAndRichAttachments(t *testing.T) {
 		t.Fatalf("expected Snapshot().StateVersion to advance after state:changed, got v1=%d v2=%d", snap1.StateVersion, snap2.StateVersion)
 	}
 }
+
+func TestSnapshotKeepsExtraNotesAndFilesOnUnfocusedTerminalTasks(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sc := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(string, any) {})
+
+	for _, tk := range []domain.Task{
+		{
+			ID:                 "done_unfocused",
+			Source:             domain.SourceLocal,
+			Title:              "Done Task",
+			Status:             domain.StatusDone,
+			Description:        "heavy description body",
+			Summary:            "heavy summary body",
+			LiveScreen:         "huge terminal output",
+			ExtraNotes:         "re-dispatch note",
+			Files:              []domain.FileChange{{Path: "a.go", Add: "+10", Del: "-2"}, {Path: "b.go", Add: "+5", Del: "-0"}},
+			DismissedSourceSig: "sig_1",
+		},
+		{
+			ID:          "cancelled_unfocused",
+			Source:      domain.SourceLocal,
+			Title:       "Cancelled Task",
+			Status:      domain.StatusCancelled,
+			Description: "cancelled description",
+			Summary:     "cancelled summary",
+			ExtraNotes:  "keep me for redispatch",
+			Files:       []domain.FileChange{{Path: "c.go", Add: "+3", Del: "-1"}},
+		},
+	} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	snap, err := sc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	byID := map[string]domain.Task{}
+	for _, tk := range snap.Tasks {
+		byID[tk.ID] = tk
+	}
+	doneTk := byID["done_unfocused"]
+	if doneTk.ExtraNotes != "re-dispatch note" || len(doneTk.Files) != 2 {
+		t.Fatalf("expected ExtraNotes and Files preserved on unfocused done task, got notes=%q files=%v", doneTk.ExtraNotes, doneTk.Files)
+	}
+	if doneTk.Description != "" || doneTk.Summary != "" || doneTk.LiveScreen != "" || doneTk.DismissedSourceSig != "" {
+		t.Fatalf("expected heavy fields still stripped on unfocused done task, got %+v", doneTk)
+	}
+	cancelTk := byID["cancelled_unfocused"]
+	if cancelTk.ExtraNotes != "keep me for redispatch" || len(cancelTk.Files) != 1 {
+		t.Fatalf("expected ExtraNotes and Files preserved on unfocused cancelled task, got notes=%q files=%v", cancelTk.ExtraNotes, cancelTk.Files)
+	}
+	if cancelTk.Description != "" || cancelTk.Summary != "" {
+		t.Fatalf("expected heavy fields still stripped on unfocused cancelled task, got %+v", cancelTk)
+	}
+}

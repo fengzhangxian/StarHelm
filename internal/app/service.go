@@ -74,6 +74,8 @@ type Service struct {
 	holidaysCache        map[string]string
 	holidaysLoaded       bool
 	holidaysVersion      atomic.Uint64
+	remoteDiscoverMissMu sync.Mutex
+	remoteDiscoverMiss   map[string]time.Time
 }
 
 func widgetPeerDigest(syncStatus *domain.SyncStatus, selfHostID, selfHostName string, peers []domain.SyncPeerProfile) string {
@@ -1495,7 +1497,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, errors.New("taskId 不能为空")
 		}
 		tid := strings.TrimSpace(p.TaskID)
-		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, tid); ok {
+		remote, ok, probedPeers := s.resolveOrDiscoverRemoteTaskOwnerDetailed(ctx, tid)
+		if ok {
 			return s.getRemoteTaskScreen(ctx, remote), nil
 		}
 		var scr string
@@ -1516,13 +1519,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 			}
 		}
-		if strings.TrimSpace(scr) == "" && !isIncomingRPC && tk != nil {
-			hasExecHistory := strings.TrimSpace(string(tk.StationID)) != "" ||
+		if strings.TrimSpace(scr) == "" && !isIncomingRPC && !probedPeers && tk != nil {
+			hasExecHistory := taskHasExecutionIndicator(tk) ||
 				tk.Status == domain.StatusReview ||
 				tk.Status == domain.StatusRunning ||
 				tk.Status == domain.StatusNeedsMe ||
 				tk.Status == domain.StatusPaused ||
-				tk.Status == domain.StatusDone ||
 				tk.Status == domain.StatusFailed
 			if hasExecHistory {
 				if peerRes, ok := s.fetchScreenFromOnlinePeers(ctx, tid, tk); ok {
@@ -2387,7 +2389,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				"remoteHostName": remote.OwnerName,
 			}, nil
 		}
-		if existingAtt, skipped, dErr := s.dedupeOrMaterializeLocalAttachment(ctx, p.TaskID, p.Name, p.MimeType, p.DataBase64, p.BlobSHA256, p.DeliverNow); dErr == nil && skipped {
+		existingAtt, skipped, dErr := s.dedupeOrMaterializeLocalAttachment(ctx, p.TaskID, p.Name, p.MimeType, p.DataBase64, p.BlobSHA256, p.DeliverNow)
+		if dErr != nil {
+			return nil, dErr
+		}
+		if skipped {
 			if p.Lean {
 				return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": existingAtt}), nil
 			}

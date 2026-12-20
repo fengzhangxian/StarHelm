@@ -95,7 +95,8 @@ func TestEngineStatusAndSetMemberAlias(t *testing.T) {
 		t.Fatalf("missing hostB in Members (%v) or Peers (%v)", foundMemberB, foundPeerB)
 	}
 
-	// Rename self (hostA) on engA -> st.HostName, Members[hostA].CustomName, and profile.enc all update!
+	// Rename self (hostA) on engA -> st.HostName and Members[hostA].CustomName update,
+	// while profile.enc ALWAYS keeps the real OS hostname (never polluted with custom alias).
 	st, err = engA.SetMemberAlias(ctx, hostA, "家里主力台式机")
 	if err != nil {
 		t.Fatalf("SetMemberAlias self: %v", err)
@@ -114,18 +115,18 @@ func TestEngineStatusAndSetMemberAlias(t *testing.T) {
 		}
 	}
 
-	// Verify profile.enc on mailbox gets updated with self custom alias (async goroutine + deterministic wait).
-	readProfileName := func() string {
+	// Verify profile.enc on mailbox keeps real OS hostname (never overwritten by custom alias).
+	readProfileName := func(targetHostID string) string {
 		engA.mu.RLock()
 		meta := *engA.meta
 		sub := engA.subkeys
 		engA.mu.RUnlock()
-		objKey := fmt.Sprintf("hosts/%s/profile.enc", hostA)
+		objKey := fmt.Sprintf("hosts/%s/profile.enc", targetHostID)
 		ct, _, gErr := mb.Get(ctx, objKey)
 		if gErr != nil {
 			return ""
 		}
-		raw, dErr := DecryptObject(sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostA, objKey, ct)
+		raw, dErr := DecryptObject(sub.OpsKey, meta.SpaceID, meta.GroupEpoch, targetHostID, objKey, ct)
 		if dErr != nil {
 			return ""
 		}
@@ -136,15 +137,11 @@ func TestEngineStatusAndSetMemberAlias(t *testing.T) {
 		return prof.HostName
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if readProfileName() == "家里主力台式机" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	if err := engA.publishProfileThrottled(ctx, true); err != nil {
+		t.Fatalf("engA publishProfileThrottled after self alias: %v", err)
 	}
-	if got := readProfileName(); got != "家里主力台式机" {
-		t.Fatalf("expected profile.enc HostName=家里主力台式机, got %q", got)
+	if got := readProfileName(hostA); got != origNameA {
+		t.Fatalf("expected profile.enc HostName to stay real OS hostname %q, got %q", origNameA, got)
 	}
 
 	// Verify sync:status events were emitted.
@@ -175,7 +172,59 @@ func TestEngineStatusAndSetMemberAlias(t *testing.T) {
 		}
 	}
 
-	// Clearing self alias on engA restores original HostName in Status and profile.enc.
+	// Simulate an older peer hostB that previously published a stale aliased profile.enc into mailbox.
+	engA.mu.RLock()
+	metaSnap := *engA.meta
+	subSnap := engA.subkeys
+	engA.mu.RUnlock()
+	staleProf := domain.SyncPeerProfile{
+		HostID:        hostB,
+		HostName:      "旧版本污染的别名",
+		Role:          domain.SyncRoleDesktopAdmin,
+		Online:        true,
+		LastHeartbeat: time.Now().UTC(),
+	}
+	staleRaw, _ := json.Marshal(staleProf)
+	staleObjKey := fmt.Sprintf("hosts/%s/profile.enc", hostB)
+	staleCT, err := EncryptObject(subSnap.OpsKey, metaSnap.SpaceID, metaSnap.GroupEpoch, hostB, staleObjKey, staleRaw)
+	if err != nil {
+		t.Fatalf("EncryptObject stale profile: %v", err)
+	}
+	if _, err := mb.Put(ctx, staleObjKey, staleCT); err != nil {
+		t.Fatalf("mb.Put stale profile: %v", err)
+	}
+	if err := engA.SyncOnce(ctx); err != nil {
+		t.Fatalf("engA SyncOnce stale profile: %v", err)
+	}
+
+	// Clearing hostB alias on engA must immediately revert Peers[hostB].HostName to origMemberNameB
+	// even though hostB's profile.enc contained a stale alias!
+	stClearPeer, err := engA.SetMemberAlias(ctx, hostB, "")
+	if err != nil {
+		t.Fatalf("SetMemberAlias clear hostB: %v", err)
+	}
+	if _, exists := stClearPeer.MemberAliases[hostB]; exists {
+		t.Fatalf("expected hostB removed from MemberAliases, got %+v", stClearPeer.MemberAliases)
+	}
+	for _, m := range stClearPeer.Members {
+		if m.HostID == hostB && m.CustomName != "" {
+			t.Fatalf("expected cleared Members[hostB].CustomName empty, got %q", m.CustomName)
+		}
+	}
+	var peerBChecked bool
+	for _, p := range stClearPeer.Peers {
+		if p.HostID == hostB {
+			peerBChecked = true
+			if p.HostName != origMemberNameB {
+				t.Fatalf("expected cleared Peers[hostB].HostName reverted to %q (not stale profile.enc), got %q", origMemberNameB, p.HostName)
+			}
+		}
+	}
+	if !peerBChecked {
+		t.Fatalf("missing hostB in Peers after clearing alias")
+	}
+
+	// Clearing self alias as well (so len(aliases) == 0) must keep both self and peer reverted to original OS hostnames!
 	stCleared, err := engA.SetMemberAlias(ctx, hostA, "")
 	if err != nil {
 		t.Fatalf("SetMemberAlias clear self: %v", err)
@@ -188,14 +237,12 @@ func TestEngineStatusAndSetMemberAlias(t *testing.T) {
 			t.Fatalf("expected cleared Members[hostA].CustomName empty, got %q", m.CustomName)
 		}
 	}
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if readProfileName() == origNameA {
-			break
+	for _, p := range stCleared.Peers {
+		if p.HostID == hostB && p.HostName != origMemberNameB {
+			t.Fatalf("expected Peers[hostB].HostName still reverted to %q when all aliases cleared, got %q", origMemberNameB, p.HostName)
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
-	if got := readProfileName(); got != origNameA {
-		t.Fatalf("expected profile.enc HostName reverted to %q, got %q", origNameA, got)
+	if got := readProfileName(hostA); got != origNameA {
+		t.Fatalf("expected profile.enc HostName still %q, got %q", origNameA, got)
 	}
 }

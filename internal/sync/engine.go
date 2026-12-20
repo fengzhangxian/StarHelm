@@ -4729,9 +4729,7 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	updateUpdatedAt := e.selfUpdateUpdatedAt
 	e.mu.RUnlock()
 
-	if alias := resolveMemberAlias(e.effectiveMemberAliases(ctx), hostID); alias != "" {
-		hostName = alias
-	}
+	// Always publish the real OS hostname in profile.enc so clearing aliases never leaves stale aliased names behind.
 
 	activeRuns := 0
 	if runs, err := e.store.ListActiveTaskRuns(ctx, 90*time.Second); err == nil {
@@ -6192,6 +6190,15 @@ func (e *Engine) Status(ctx context.Context) *domain.SyncStatus {
 	}
 	e.mu.RUnlock()
 
+	memberOrigName := make(map[string]string, len(st.Members))
+	for _, m := range st.Members {
+		if hid := strings.ToLower(strings.TrimSpace(m.HostID)); hid != "" {
+			if orig := strings.TrimSpace(m.HostName); orig != "" {
+				memberOrigName[hid] = orig
+			}
+		}
+	}
+
 	if e.store != nil {
 		aliases := e.effectiveMemberAliases(ctx)
 		if len(aliases) > 0 {
@@ -6199,18 +6206,22 @@ func (e *Engine) Status(ctx context.Context) *domain.SyncStatus {
 			for k, v := range aliases {
 				st.MemberAliases[k] = v
 			}
-			if alias := resolveMemberAlias(aliases, st.HostID); alias != "" {
-				st.HostName = alias
+		}
+		if alias := resolveMemberAlias(aliases, st.HostID); alias != "" {
+			st.HostName = alias
+		}
+		for i := range st.Members {
+			if alias := resolveMemberAlias(aliases, st.Members[i].HostID); alias != "" {
+				st.Members[i].CustomName = alias
+			} else {
+				st.Members[i].CustomName = ""
 			}
-			for i := range st.Members {
-				if alias := resolveMemberAlias(aliases, st.Members[i].HostID); alias != "" {
-					st.Members[i].CustomName = alias
-				}
-			}
-			for i := range st.Peers {
-				if alias := resolveMemberAlias(aliases, st.Peers[i].HostID); alias != "" {
-					st.Peers[i].HostName = alias
-				}
+		}
+		for i := range st.Peers {
+			if alias := resolveMemberAlias(aliases, st.Peers[i].HostID); alias != "" {
+				st.Peers[i].HostName = alias
+			} else if orig := memberOrigName[strings.ToLower(strings.TrimSpace(st.Peers[i].HostID))]; orig != "" && st.Peers[i].HostName != orig {
+				st.Peers[i].HostName = orig
 			}
 		}
 

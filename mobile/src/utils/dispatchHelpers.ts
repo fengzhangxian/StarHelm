@@ -1,8 +1,12 @@
 import type {
+  MobileBootstrapData,
   MobilePeerRepoEntry,
+  MobileSpaceMember,
   MobileSpacePeer,
   MobileStationOption,
   MobileStationSubAgent,
+  MobileSyncSpaceInfo,
+  PairedHostRecord,
 } from '../types';
 
 export type EffectiveStationOption = MobileStationOption & {
@@ -217,4 +221,178 @@ export function resolvePeerHostName(
 
   // 4) Raw hostId
   return id;
+}
+
+export interface RenameSyncMemberResponse {
+  ok?: boolean;
+  syncSpace?: MobileSyncSpaceInfo;
+  syncStatus?: {
+    hostId?: string;
+    hostName?: string;
+    memberAliases?: Record<string, string>;
+    peers?: Array<{
+      hostId: string;
+      hostName?: string;
+      customName?: string;
+      role?: string;
+      online?: boolean;
+    }>;
+    members?: MobileSpaceMember[];
+  };
+}
+
+/**
+ * Merges a `mobile.renameSyncMember` RPC response into `MobileBootstrapData` safely:
+ * - Prefers typed `res.syncSpace` (returned by modern desktop `handleMobileRenameSyncMember`) when present.
+ * - Falls back safely for older desktops returning only `res.syncStatus`: NEVER overwrites
+ *   `prev.syncSpace.peers` with `res.syncStatus.peers` (which lacks self host, `routes`, `hostPubKey`,
+ *   `readyStations`, and `repoEntries`); patches `hostName` & `customName` in place instead.
+ * - When clearing an alias (`customName === ''`), cleanly reverts `hostName` to the member's
+ *   original OS `hostName` and deletes the alias entry (even when Go `omitempty` omits empty maps).
+ */
+export function applyRenameSyncMemberToBootstrap(
+  prev: MobileBootstrapData | null,
+  hostId: string,
+  customName: string,
+  res?: RenameSyncMemberResponse | null,
+): MobileBootstrapData | null {
+  if (!prev) return prev;
+  const cleanHostId = String(hostId || '').trim();
+  const cleanName = String(customName || '').trim();
+  const targetLower = cleanHostId.toLowerCase();
+  if (!targetLower) return prev;
+
+  const serverAliases = res?.syncSpace?.memberAliases ?? res?.syncStatus?.memberAliases;
+  const nextAliases: Record<string, string> = serverAliases
+    ? { ...serverAliases }
+    : { ...(prev.syncSpace?.memberAliases || prev.memberAliases || {}) };
+  if (!serverAliases) {
+    for (const k of Object.keys(nextAliases)) {
+      if (k.trim().toLowerCase() === targetLower) delete nextAliases[k];
+    }
+    if (cleanName) nextAliases[cleanHostId] = cleanName;
+  }
+
+  let nextSyncSpace: MobileSyncSpaceInfo | undefined = prev.syncSpace;
+  let resolvedSelfHostName = '';
+
+  if (res?.syncSpace) {
+    nextSyncSpace = {
+      ...(prev.syncSpace || {}),
+      ...res.syncSpace,
+      memberAliases: nextAliases,
+    };
+    if (prev.hostId.trim().toLowerCase() === targetLower) {
+      const selfPeer = (nextSyncSpace.peers || []).find(
+        p => p.hostId.trim().toLowerCase() === targetLower,
+      );
+      const selfMember = (nextSyncSpace.members || []).find(
+        m => m.hostId.trim().toLowerCase() === targetLower,
+      );
+      resolvedSelfHostName =
+        cleanName ||
+        String(selfPeer?.hostName || res?.syncStatus?.hostName || selfMember?.hostName || '').trim();
+    }
+  } else if (prev.syncSpace) {
+    const nextMembers: MobileSpaceMember[] | undefined = Array.isArray(res?.syncStatus?.members)
+      ? res.syncStatus.members
+      : prev.syncSpace.members?.map(m =>
+          m.hostId.trim().toLowerCase() === targetLower
+            ? { ...m, customName: cleanName || undefined }
+            : m,
+        );
+    const matchedMember = nextMembers?.find(
+      m => m.hostId.trim().toLowerCase() === targetLower,
+    );
+    const matchedStatusPeer = res?.syncStatus?.peers?.find(
+      p => p.hostId.trim().toLowerCase() === targetLower,
+    );
+    const isSelfTarget = prev.hostId.trim().toLowerCase() === targetLower;
+    const selfStatusName = isSelfTarget ? String(res?.syncStatus?.hostName || '').trim() : '';
+    const revertedOsHostName = String(
+      matchedMember?.hostName || selfStatusName || matchedStatusPeer?.hostName || '',
+    ).trim();
+
+    const nextPeers: MobileSpacePeer[] = (prev.syncSpace.peers || []).map(p => {
+      if (p.hostId.trim().toLowerCase() !== targetLower) return p;
+      return {
+        ...p,
+        hostName: cleanName || revertedOsHostName || p.hostName,
+        customName: cleanName || undefined,
+      };
+    });
+
+    nextSyncSpace = {
+      ...prev.syncSpace,
+      peers: nextPeers,
+      ...(nextMembers ? { members: nextMembers } : {}),
+      memberAliases: nextAliases,
+    };
+
+    if (isSelfTarget) {
+      resolvedSelfHostName = cleanName || revertedOsHostName;
+    }
+  } else if (prev.hostId.trim().toLowerCase() === targetLower) {
+    const matchedMember = res?.syncStatus?.members?.find(
+      m => m.hostId.trim().toLowerCase() === targetLower,
+    );
+    resolvedSelfHostName =
+      cleanName || String(res?.syncStatus?.hostName || matchedMember?.hostName || '').trim();
+  }
+
+  return {
+    ...prev,
+    ...(prev.hostId.trim().toLowerCase() === targetLower && resolvedSelfHostName
+      ? { hostName: resolvedSelfHostName }
+      : {}),
+    memberAliases: nextAliases,
+    ...(nextSyncSpace ? { syncSpace: nextSyncSpace } : {}),
+  };
+}
+
+/**
+ * Updates cached `PairedHostRecord[]` host display names after a member rename/alias clear.
+ */
+export function applyRenameSyncMemberToHosts(
+  hosts: ReadonlyArray<PairedHostRecord>,
+  hostId: string,
+  customName: string,
+  res?: RenameSyncMemberResponse | null,
+  prevSyncSpace?: MobileSyncSpaceInfo | null,
+): PairedHostRecord[] {
+  const cleanName = String(customName || '').trim();
+  const targetLower = String(hostId || '').trim().toLowerCase();
+  if (!targetLower) return [...hosts];
+
+  const matchedSpacePeer = res?.syncSpace?.peers?.find(
+    p => p.hostId.trim().toLowerCase() === targetLower,
+  );
+  const matchedSpaceMem = res?.syncSpace?.members?.find(
+    m => m.hostId.trim().toLowerCase() === targetLower,
+  );
+  const matchedStatusMem = res?.syncStatus?.members?.find(
+    m => m.hostId.trim().toLowerCase() === targetLower,
+  );
+  const matchedStatusPeer = res?.syncStatus?.peers?.find(
+    p => p.hostId.trim().toLowerCase() === targetLower,
+  );
+  const matchedPrevMem = prevSyncSpace?.members?.find(
+    m => m.hostId.trim().toLowerCase() === targetLower,
+  );
+
+  return hosts.map(h => {
+    if (h.hostId.trim().toLowerCase() !== targetLower) return h;
+    const updatedName =
+      cleanName ||
+      String(
+        matchedSpacePeer?.hostName ||
+          matchedSpaceMem?.hostName ||
+          matchedStatusMem?.hostName ||
+          matchedStatusPeer?.hostName ||
+          matchedPrevMem?.hostName ||
+          h.hostName,
+      ).trim() ||
+      h.hostName;
+    return { ...h, hostName: updatedName };
+  });
 }

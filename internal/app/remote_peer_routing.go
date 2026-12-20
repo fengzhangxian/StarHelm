@@ -297,14 +297,21 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 		return
 	}
 	const maxDirectPushAttachmentBytes = 20 * 1024 * 1024
+	const totalAttachmentPushTimeout = 12 * time.Second
+	attCtx, attCancel := context.WithTimeout(ctx, totalAttachmentPushTimeout)
+	defer attCancel()
+
 	seenTask := make(map[string]bool, len(taskIDs))
 	for i, rawID := range taskIDs {
+		if attCtx.Err() != nil {
+			return
+		}
 		tid := strings.TrimSpace(rawID)
 		if tid == "" || seenTask[tid] {
 			continue
 		}
 		seenTask[tid] = true
-		atts, err := s.store.ListAttachments(ctx, tid)
+		atts, err := s.store.ListAttachments(attCtx, tid)
 		if err != nil || len(atts) == 0 {
 			continue
 		}
@@ -313,9 +320,12 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 			sk = strings.TrimSpace(syncKeys[i])
 		}
 		if sk == "" {
-			sk = s.resolveTaskSyncKey(ctx, tid, nil)
+			sk = s.resolveTaskSyncKey(attCtx, tid, nil)
 		}
 		for _, att := range atts {
+			if attCtx.Err() != nil {
+				return
+			}
 			p := strings.TrimSpace(att.StoredPath)
 			if p == "" {
 				continue
@@ -333,7 +343,7 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 				sum := sha256.Sum256(data)
 				blobSHA = hex.EncodeToString(sum[:])
 			}
-			_, _ = s.callRemoteOwnerAction(ctx, targetHostID, "peer.attachBytes", map[string]any{
+			resp, callErr := s.callRemoteOwnerAction(attCtx, targetHostID, "peer.attachBytes", map[string]any{
 				"taskId":     tid,
 				"syncKey":    sk,
 				"name":       att.Name,
@@ -341,7 +351,14 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 				"dataBase64": base64.StdEncoding.EncodeToString(data),
 				"blobSha256": blobSHA,
 				"deliverNow": false,
-			}, 25*time.Second)
+			}, totalAttachmentPushTimeout)
+			if callErr != nil {
+				// Abort remaining attachment pushes to this peer immediately on the first
+				// transport/timeout failure so multiple attachments cannot stack past dispatch timeout.
+				if attCtx.Err() != nil || (resp.Code == "" && resp.Error == "") {
+					return
+				}
+			}
 		}
 	}
 }
@@ -381,8 +398,9 @@ func (s *Service) dedupeOrMaterializeLocalAttachment(
 	}
 	cleanName := strings.TrimSpace(name)
 	for _, ex := range existing {
-		shaMatch := reqSHA != "" && strings.TrimSpace(ex.BlobSHA256) != "" && strings.EqualFold(strings.TrimSpace(ex.BlobSHA256), reqSHA)
-		nameSizeMatch := cleanName != "" && strings.EqualFold(strings.TrimSpace(ex.Name), cleanName) && rawSize > 0 && ex.SizeBytes == rawSize
+		exSHA := strings.TrimSpace(ex.BlobSHA256)
+		shaMatch := reqSHA != "" && exSHA != "" && strings.EqualFold(exSHA, reqSHA)
+		nameSizeMatch := (reqSHA == "" || exSHA == "") && cleanName != "" && strings.EqualFold(strings.TrimSpace(ex.Name), cleanName) && rawSize > 0 && ex.SizeBytes == rawSize
 		if !shaMatch && !nameSizeMatch {
 			continue
 		}
@@ -393,9 +411,10 @@ func (s *Service) dedupeOrMaterializeLocalAttachment(
 		}
 		if len(decoded) > 0 && s.sched != nil {
 			mat, mErr := s.sched.MaterializeAttachmentBytes(ctx, ex, decoded)
-			if mErr == nil {
-				return mat, true, nil
+			if mErr != nil {
+				return domain.Attachment{}, false, mErr
 			}
+			return mat, true, nil
 		}
 		return ex, true, nil
 	}
@@ -707,33 +726,108 @@ func (s *Service) resolveRemoteTaskOwner(ctx context.Context, taskID string) (*r
 	}, true
 }
 
+const (
+	remoteDiscoverMissTTL        = 5 * time.Minute
+	remoteDiscoverMissMaxEntries = 512
+)
+
+func taskHasExecutionIndicator(task *domain.Task) bool {
+	if task == nil {
+		return false
+	}
+	return strings.TrimSpace(string(task.StationID)) != "" ||
+		task.ElapsedSec > 0 ||
+		strings.TrimSpace(task.ScreenBlobSHA256) != "" ||
+		task.StartedAt != nil
+}
+
+func remoteDiscoverMissKey(taskID string, updatedAt time.Time) string {
+	return taskID + "|" + updatedAt.UTC().Format(time.RFC3339Nano)
+}
+
+func (s *Service) isRemoteDiscoverMissed(key string, now time.Time) bool {
+	s.remoteDiscoverMissMu.Lock()
+	defer s.remoteDiscoverMissMu.Unlock()
+	if len(s.remoteDiscoverMiss) == 0 {
+		return false
+	}
+	exp, ok := s.remoteDiscoverMiss[key]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(s.remoteDiscoverMiss, key)
+		return false
+	}
+	return true
+}
+
+func (s *Service) recordRemoteDiscoverMiss(key string, now time.Time) {
+	s.remoteDiscoverMissMu.Lock()
+	defer s.remoteDiscoverMissMu.Unlock()
+	if s.remoteDiscoverMiss == nil {
+		s.remoteDiscoverMiss = make(map[string]time.Time, 32)
+	}
+	if len(s.remoteDiscoverMiss) >= remoteDiscoverMissMaxEntries {
+		for k, exp := range s.remoteDiscoverMiss {
+			if now.After(exp) {
+				delete(s.remoteDiscoverMiss, k)
+			}
+		}
+		for len(s.remoteDiscoverMiss) >= remoteDiscoverMissMaxEntries {
+			var oldestK string
+			var oldestExp time.Time
+			for k, exp := range s.remoteDiscoverMiss {
+				if oldestK == "" || exp.Before(oldestExp) {
+					oldestK = k
+					oldestExp = exp
+				}
+			}
+			if oldestK == "" {
+				break
+			}
+			delete(s.remoteDiscoverMiss, oldestK)
+		}
+	}
+	s.remoteDiscoverMiss[key] = now.Add(remoteDiscoverMissTTL)
+}
+
 // resolveOrDiscoverRemoteTaskOwner resolves the remote owner host for taskID.
 // If task.OwnerHostID is empty on a legacy non-inbox task with no local execution artifacts or
 // screen on this machine, it probes online same-space desktop peers (2.5s timeout) via
 // mobile.getTaskScreen; on hit (non-empty screen or live==true), it persists OwnerHostID/OwnerHostName
 // via UpdateTaskQuiet, caches the screen locally, emits state:changed, and returns the discovered owner.
 func (s *Service) resolveOrDiscoverRemoteTaskOwner(ctx context.Context, taskID string) (*remoteTaskOwner, bool) {
+	owner, ok, _ := s.resolveOrDiscoverRemoteTaskOwnerDetailed(ctx, taskID)
+	return owner, ok
+}
+
+// resolveOrDiscoverRemoteTaskOwnerDetailed additionally reports probedPeers=true when online peers
+// were probed (or a recent negative-cache miss prevented redundant re-probing), so callers like
+// getTaskScreen never trigger a second sequential peer probe in the same request.
+func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, taskID string) (owner *remoteTaskOwner, foundRemote bool, probedPeers bool) {
 	if remote, ok := s.resolveRemoteTaskOwner(ctx, taskID); ok {
-		return remote, true
+		return remote, true, false
 	}
 	if connect.IsIncomingPeerRPC(ctx) || connect.IsIncomingConnectRPC(ctx) {
-		return nil, false
+		return nil, false, false
 	}
 	connMgr := s.currentConnectManager()
 	if connMgr == nil || s.store == nil {
-		return nil, false
+		return nil, false, false
 	}
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
-		return nil, false
+		return nil, false, false
 	}
 	task, err := s.store.GetTaskMeta(ctx, taskID)
 	if err != nil || task == nil {
-		return nil, false
+		return nil, false, false
 	}
 	if strings.TrimSpace(task.OwnerHostID) != "" {
-		return nil, false
+		return nil, false, false
 	}
+	hasExec := taskHasExecutionIndicator(task)
 	eligible := strings.TrimSpace(string(task.StationID)) != "" ||
 		task.Status == domain.StatusRunning ||
 		task.Status == domain.StatusNeedsMe ||
@@ -741,24 +835,27 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwner(ctx context.Context, taskID s
 		task.Status == domain.StatusPaused ||
 		task.Status == domain.StatusFailed ||
 		task.Status == domain.StatusShelved ||
-		task.Status == domain.StatusDone ||
-		task.Status == domain.StatusCancelled
+		((task.Status == domain.StatusDone || task.Status == domain.StatusCancelled) && hasExec)
 	if !eligible {
-		return nil, false
+		return nil, false, false
 	}
 	if strings.TrimSpace(task.SessionID) != "" ||
 		strings.TrimSpace(task.OrcaSessionID) != "" ||
 		strings.TrimSpace(task.OrcaPaneKey) != "" ||
 		strings.TrimSpace(task.WorkspacePath) != "" {
-		return nil, false
+		return nil, false, false
 	}
 	if scr, sErr := s.store.GetTaskScreen(ctx, taskID); sErr == nil && strings.TrimSpace(scr) != "" {
-		return nil, false
+		return nil, false, false
 	}
 
 	peerIDs := s.onlineDesktopPeerHostIDs(ctx)
 	if len(peerIDs) == 0 {
-		return nil, false
+		return nil, false, false
+	}
+	missKey := remoteDiscoverMissKey(taskID, task.UpdatedAt)
+	if s.isRemoteDiscoverMissed(missKey, time.Now().UTC()) {
+		return nil, false, true
 	}
 	syncKey := s.resolveTaskSyncKey(ctx, taskID, task)
 	payload := map[string]any{
@@ -826,7 +923,10 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwner(ctx context.Context, taskID s
 		}
 	}
 	if !found {
-		return nil, false
+		if ctx.Err() == nil {
+			s.recordRemoteDiscoverMiss(missKey, time.Now().UTC())
+		}
+		return nil, false, true
 	}
 
 	ownerName := strings.TrimSpace(connMgr.PeerHostName(ctx, hit.hostID))
@@ -855,7 +955,7 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwner(ctx context.Context, taskID s
 		OwnerHostID: hit.hostID,
 		OwnerName:   ownerName,
 		Task:        &taskCopy,
-	}, true
+	}, true, true
 }
 
 // callRemoteOwnerAction forwards an RPC action to the remote owner host over E2EE Connect PeerClient

@@ -3944,7 +3944,23 @@
 
   function ensureSplitTaskDetailHydrated(t) {
     if (!t || !t.id || S.splitDetailFetching[t.id]) return;
-    if (t._splitDetailHydrated || (t.description && t.st !== 'archived')) return;
+    if (t._detailHydrated || t._splitDetailHydrated) return;
+    const core = window.StarHelmCore;
+    if (typeof core?.ensureTaskDetailHydrated === 'function') {
+      if (typeof core.taskNeedsLazyDetail === 'function' && !core.taskNeedsLazyDetail(t)) return;
+      S.splitDetailFetching[t.id] = true;
+      core.ensureTaskDetailHydrated(t.id).then(hydrated => {
+        const cur = hydrated || getTaskById(t.id);
+        if (cur) cur._splitDetailHydrated = true;
+      }).catch(() => {}).finally(() => {
+        delete S.splitDetailFetching[t.id];
+        if (C()?.ui?.activePanel === 'split' && S.splitTaskId === t.id) {
+          renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
+        }
+      });
+      return;
+    }
+    if (t.description && t.st !== 'archived') return;
     S.splitDetailFetching[t.id] = true;
     callBackend('getTaskDetail', { taskId: t.id }).then(res => {
       const full = res?.task;

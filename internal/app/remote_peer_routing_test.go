@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -2910,5 +2912,260 @@ func TestTrackF3_ShelvedDiscoveryRemoteMergeMirrorAndOfflineReviewAccept(t *test
 	accTk, _ := stB.GetTaskMeta(ctx, "review_offline_B")
 	if accTk == nil || accTk.Status != domain.StatusDone || accTk.OwnerHostID != "" {
 		t.Fatalf("expected offline reviewAccept to mark task done & clear OwnerHostID, got %+v", accTk)
+	}
+}
+
+func TestWave6_LocalDoneNoProbeNegativeCacheSingleProbeAndAttachmentDedupe(t *testing.T) {
+	ctx := context.Background()
+
+	// Boot Desktop A (online peer returning empty screen for probe requests).
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	defer stA.Close()
+	portA := reserveFreeLocalPort(t)
+	_, _ = stA.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-A"
+		cc.AllowRelay = false
+		cc.PreferredPort = portA
+		s.Connect = &cc
+		return nil
+	})
+	var peerScreenProbes atomic.Int32
+	var peerAttachPushes atomic.Int32
+	mgrA := connect.NewManager(connect.Options{
+		Store: stA,
+		RPCFn: func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+			if action == "getTaskScreen" {
+				peerScreenProbes.Add(1)
+				return map[string]any{"taskId": "x", "screen": "", "dockScreen": "", "seq": 0, "live": false}, nil
+			}
+			if action == "attachBytes" {
+				peerAttachPushes.Add(1)
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return map[string]any{"ok": true}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		},
+	})
+	defer mgrA.Close()
+	mgrA.OnSettingsChanged(ctx)
+
+	// Boot Desktop B (local host).
+	dataDirB := t.TempDir()
+	stB, err := store.Open(dataDirB)
+	if err != nil {
+		t.Fatalf("store.Open B: %v", err)
+	}
+	defer stB.Close()
+	portB := reserveFreeLocalPort(t)
+	_, _ = stB.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-B"
+		cc.AllowRelay = false
+		cc.PreferredPort = portB
+		s.Connect = &cc
+		return nil
+	})
+	schedB := scheduler.New(stB, probe.New(), sources.NewSyncer(stB), agents.NewRegistry(), nil, func(string, any) {})
+	svcB := NewService(stB, schedB, nil, nil, true)
+	mgrB := connect.NewManager(connect.Options{Store: stB, RPCFn: svcB.Call, SnapFn: schedB.Snapshot})
+	defer mgrB.Close()
+	mgrB.OnSettingsChanged(ctx)
+	svcB.SetConnectManager(mgrB)
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, _ := mgrB.HostIdentity()
+	connOn := true
+	now := time.Now().UTC().Truncate(time.Second)
+	members := []domain.SyncGroupMember{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+	}
+	coordA := &stubAppSyncCoord{enabled: true, selfHostID: hostAID, selfHostName: "Desktop-A", spaceID: "space_w6"}
+	coordB := &stubAppSyncCoord{
+		enabled: true, selfHostID: hostBID, selfHostName: "Desktop-B", spaceID: "space_w6",
+		status: &domain.SyncStatus{
+			Enabled: true, SpaceID: "space_w6", HostID: hostBID, HostName: "Desktop-B", GroupEpoch: 1, MailboxKind: domain.SyncMailboxRelay,
+			Members: members,
+			Peers: []domain.SyncPeerProfile{
+				{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrA.LocalBridgeURL()}, LastHeartbeat: now},
+			},
+		},
+	}
+	mgrA.SetSyncCoordinator(coordA)
+	mgrB.SetSyncCoordinator(coordB)
+	grp := domain.SyncSpaceGroup{SpaceID: "space_w6", Epoch: 1, Members: members}
+	mgrA.SyncSpaceMembers(ctx, grp)
+	mgrB.SyncSpaceMembers(ctx, grp)
+
+	// Seed tasks on Desktop B:
+	// 1. done_from_inbox: closed straight from inbox (zero execution history).
+	// 2. cancelled_from_inbox: cancelled straight from inbox (zero execution history).
+	// 3. done_executed: done task WITH execution indicator (StationID set), no local screen.
+	// 4. att_task: task for attachment dedupe & materialization error tests.
+	for _, tk := range []domain.Task{
+		{ID: "done_from_inbox", SyncKey: "local:w6-done-inbox", Source: domain.SourceLocal, Title: "Done From Inbox", Status: domain.StatusDone, CreatedAt: now, UpdatedAt: now},
+		{ID: "cancelled_from_inbox", SyncKey: "local:w6-cancel-inbox", Source: domain.SourceLocal, Title: "Cancelled From Inbox", Status: domain.StatusCancelled, CreatedAt: now, UpdatedAt: now},
+		{ID: "done_executed", SyncKey: "local:w6-done-exec", Source: domain.SourceLocal, Title: "Done Executed", Status: domain.StatusDone, StationID: domain.StationClaude, CreatedAt: now, UpdatedAt: now},
+		{ID: "att_task", SyncKey: "local:w6-att", Source: domain.SourceLocal, Title: "Attachment Task", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := stB.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask %s: %v", tk.ID, err)
+		}
+	}
+
+	// P1-1a: Closed-from-inbox done & cancelled tasks must make ZERO peer probes!
+	if _, err := svcB.Call(ctx, "getTaskScreen", json.RawMessage(`{"taskId":"done_from_inbox"}`)); err != nil {
+		t.Fatalf("getTaskScreen done_from_inbox: %v", err)
+	}
+	if _, err := svcB.Call(ctx, "getTaskScreen", json.RawMessage(`{"taskId":"cancelled_from_inbox"}`)); err != nil {
+		t.Fatalf("getTaskScreen cancelled_from_inbox: %v", err)
+	}
+	if got := peerScreenProbes.Load(); got != 0 {
+		t.Fatalf("expected 0 peer probes for closed-from-inbox tasks, got %d", got)
+	}
+
+	// P1-1b: Executed done task with empty local screen probes online peers AT MOST ONCE
+	// (never a second time via fetchScreenFromOnlinePeers!), and negative cache prevents repeat probes!
+	if _, err := svcB.Call(ctx, "getTaskScreen", json.RawMessage(`{"taskId":"done_executed"}`)); err != nil {
+		t.Fatalf("getTaskScreen done_executed #1: %v", err)
+	}
+	if got := peerScreenProbes.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 peer probe on first getTaskScreen (no double probe), got %d", got)
+	}
+	// Second call with identical UpdatedAt must hit negative cache -> 0 additional probes!
+	if _, err := svcB.Call(ctx, "getTaskScreen", json.RawMessage(`{"taskId":"done_executed"}`)); err != nil {
+		t.Fatalf("getTaskScreen done_executed #2: %v", err)
+	}
+	if got := peerScreenProbes.Load(); got != 1 {
+		t.Fatalf("expected negative cache to suppress repeat peer probe, got total %d probes", got)
+	}
+	// Bumping UpdatedAt invalidates the miss key -> probes once again.
+	if _, err := stB.UpdateTaskQuiet(ctx, "done_executed", func(cur *domain.Task) (bool, error) {
+		cur.UpdatedAt = now.Add(2 * time.Second)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("UpdateTaskQuiet bump UpdatedAt: %v", err)
+	}
+	if _, err := svcB.Call(ctx, "getTaskScreen", json.RawMessage(`{"taskId":"done_executed"}`)); err != nil {
+		t.Fatalf("getTaskScreen done_executed #3: %v", err)
+	}
+	if got := peerScreenProbes.Load(); got != 2 {
+		t.Fatalf("expected 1 new probe after UpdatedAt changed (total 2), got %d", got)
+	}
+
+	// P2-1a: dedupeOrMaterializeLocalAttachment must NOT collapse two distinct files
+	// with the same Name and same SizeBytes when their non-empty BlobSHA256 differs!
+	dataA := []byte("aaaaa")
+	dataB := []byte("bbbbb")
+	sumA := sha256.Sum256(dataA)
+	sumB := sha256.Sum256(dataB)
+	shaA := hex.EncodeToString(sumA[:])
+	shaB := hex.EncodeToString(sumB[:])
+
+	attA, err := schedB.AttachBytes(ctx, "att_task", domain.AttachmentInput{
+		Name:       "same.txt",
+		MimeType:   "text/plain",
+		DataBase64: base64.StdEncoding.EncodeToString(dataA),
+	}, false)
+	if err != nil {
+		t.Fatalf("AttachBytes A: %v", err)
+	}
+	if attA.BlobSHA256 == "" {
+		// Ensure DB row carries BlobSHA256 explicitly if store did not auto-fill.
+		attA.BlobSHA256 = shaA
+		if err := stB.SaveAttachment(ctx, attA); err != nil {
+			t.Fatalf("SaveAttachment A sha: %v", err)
+		}
+	}
+	// Different content, same name & size, different non-empty BlobSHA256 -> must NOT dedupe!
+	_, skipped, dErr := svcB.dedupeOrMaterializeLocalAttachment(
+		ctx,
+		"att_task",
+		"same.txt",
+		"text/plain",
+		base64.StdEncoding.EncodeToString(dataB),
+		shaB,
+		false,
+	)
+	if dErr != nil {
+		t.Fatalf("unexpected error for distinct BlobSHA256: %v", dErr)
+	}
+	if skipped {
+		t.Fatal("expected distinct BlobSHA256 files with same name+size NOT to be collapsed")
+	}
+
+	// P2-1b: When an existing synced attachment record has a missing local file and
+	// MaterializeAttachmentBytes fails, dedupeOrMaterializeLocalAttachment must return (zero, false, err)!
+	missingTask := domain.Task{
+		ID: "att_mat_fail", SyncKey: "local:w6-mat-fail", Source: domain.SourceLocal,
+		Title: "Materialize Fail Task", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := stB.SaveTask(ctx, missingTask); err != nil {
+		t.Fatalf("SaveTask att_mat_fail: %v", err)
+	}
+	if err := stB.SaveAttachment(ctx, domain.Attachment{
+		ID:         "att_missing_1",
+		TaskID:     "att_mat_fail",
+		Name:       "missing.txt",
+		MimeType:   "text/plain",
+		SizeBytes:  int64(len(dataA)),
+		BlobSHA256: shaA,
+		StoredPath: filepath.Join(dataDirB, "does-not-exist", "missing.txt"),
+	}); err != nil {
+		t.Fatalf("SaveAttachment missing: %v", err)
+	}
+	// Block MaterializeAttachmentBytes by placing a regular file where AttachDir("att_mat_fail") wants a directory.
+	blockingDir := filepath.Join(dataDirB, "tasks", "att_mat_fail")
+	if err := os.MkdirAll(blockingDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll blockingDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(blockingDir, "attachments"), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatalf("WriteFile blocking attachments file: %v", err)
+	}
+	_, skippedFail, matErr := svcB.dedupeOrMaterializeLocalAttachment(
+		ctx,
+		"att_mat_fail",
+		"missing.txt",
+		"text/plain",
+		base64.StdEncoding.EncodeToString(dataA),
+		shaA,
+		false,
+	)
+	if matErr == nil || skippedFail {
+		t.Fatalf("expected materialization error and skipped=false, got skipped=%v err=%v", skippedFail, matErr)
+	}
+
+	// P2-3: ensureTasksAndAttachmentsSyncedToPeer aborts remaining attachment pushes on first timeout/transport error!
+	if err := stB.SaveTask(ctx, domain.Task{
+		ID: "att_push_abort", SyncKey: "local:w6-push-abort", Source: domain.SourceLocal,
+		Title: "Push Abort Task", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveTask att_push_abort: %v", err)
+	}
+	for i, name := range []string{"f1.txt", "f2.txt", "f3.txt"} {
+		if _, err := schedB.AttachBytes(ctx, "att_push_abort", domain.AttachmentInput{
+			Name:       name,
+			MimeType:   "text/plain",
+			DataBase64: base64.StdEncoding.EncodeToString([]byte{byte('a' + i), 'b', 'c'}),
+		}, false); err != nil {
+			t.Fatalf("AttachBytes %s: %v", name, err)
+		}
+	}
+	// Warm handshake with mgrA already established from earlier probe; bound push with 150ms so 1st slow attach times out.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer shortCancel()
+	svcB.ensureTasksAndAttachmentsSyncedToPeer(shortCtx, hostAID, []string{"att_push_abort"}, []string{"local:w6-push-abort"})
+	if got := peerAttachPushes.Load(); got > 1 {
+		t.Fatalf("expected ensureTasksAndAttachmentsSyncedToPeer to abort remaining pushes on timeout, got %d pushes", got)
 	}
 }

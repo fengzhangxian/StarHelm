@@ -185,6 +185,7 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.testNotification":         true,
 	"mobile.handoffTask":              true,
 	"mobile.getSyncSpace":             true,
+	"mobile.renameSyncMember":         true,
 }
 
 // desktopPeerExtraActions defines additional RPC actions permitted ONLY for authorized same-space
@@ -503,7 +504,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 	case "mobile.getSyncSpace":
 		return m.handleMobileGetSyncSpace(ctx)
 	case "mobile.renameSyncMember":
-		return m.forwardDesktopRPC(ctx, "renameSyncMember", raw, true)
+		return m.handleMobileRenameSyncMember(ctx, raw)
 	case "mobile.handoffTask":
 		return m.handleMobileHandoffTask(ctx, raw)
 	case "peer.pushHotOps":
@@ -1441,7 +1442,7 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 
 	m.mu.RLock()
 	selfHostID := strings.TrimSpace(m.hostID)
-	selfHostName := strings.TrimSpace(m.hostName)
+	fallbackSelfHostName := strings.TrimSpace(m.hostName)
 	var selfPubB64 string
 	if len(m.hostPub) > 0 {
 		selfPubB64 = connectproto.EncodeB64(m.hostPub)
@@ -1453,8 +1454,12 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 	if selfHostID == "" {
 		selfHostID = strings.TrimSpace(coord.SelfHostID())
 	}
+	selfHostName := strings.TrimSpace(st.HostName)
 	if selfHostName == "" {
 		selfHostName = strings.TrimSpace(coord.SelfHostName())
+	}
+	if selfHostName == "" {
+		selfHostName = fallbackSelfHostName
 	}
 	var loadedCfg domain.AppSettings
 	hasCfg := false
@@ -1653,6 +1658,31 @@ func (m *Manager) handleMobileGetSyncSpace(ctx context.Context) connectproto.Mob
 			"serverTimeMs": m.nowMs(),
 		},
 	}
+}
+
+func (m *Manager) handleMobileRenameSyncMember(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	resp := m.forwardDesktopRPC(ctx, "renameSyncMember", raw, true)
+	if !resp.OK {
+		return resp
+	}
+	mp, ok := resp.Data.(map[string]any)
+	if !ok || mp == nil {
+		mp = map[string]any{"ok": true}
+	} else {
+		cp := make(map[string]any, len(mp)+2)
+		for k, v := range mp {
+			if k == "snapshot" {
+				continue
+			}
+			cp[k] = v
+		}
+		mp = cp
+	}
+	delete(mp, "snapshot")
+	mp["ok"] = true
+	mp["syncSpace"] = m.buildMobileSyncSpace(ctx)
+	resp.Data = mp
+	return resp
 }
 
 func (m *Manager) resolveTaskIDFromPayload(ctx context.Context, taskID, syncKey string) string {

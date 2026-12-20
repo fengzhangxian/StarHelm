@@ -1998,6 +1998,7 @@
       const target = e.target;
       if (!(target instanceof HTMLElement)) return;
       if (!target.matches('[data-sync-rename-input]')) return;
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();

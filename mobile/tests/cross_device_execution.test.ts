@@ -18,9 +18,11 @@ import {
 } from '../src/transport/mailboxSync.ts';
 import { drainPendingOutbox, recommendDispatchHost } from '../src/transport/spaceRouter.ts';
 import type {
+  MobileBootstrapData,
   MobileSpacePeer,
   MobileStationOption,
   MobileTaskSummary,
+  PairedHostRecord,
   PendingOutboxItem,
 } from '../src/types.ts';
 import {
@@ -29,6 +31,8 @@ import {
   normalizeRuleForCompare,
 } from '../src/utils/automationHelpers.ts';
 import {
+  applyRenameSyncMemberToBootstrap,
+  applyRenameSyncMemberToHosts,
   formatPeerLoadLabel,
   pickValidStationIdForPeer,
   resolveEffectiveStationsForPeer,
@@ -875,5 +879,135 @@ describe('Custom Space Member Names: alias priority & mailbox replay', () => {
       snap.memberAliases,
     );
     assert.equal(projected[0]?.ownerHostName, '办公室主机');
+  });
+
+  it('onRenameMember fallback preserves self host, routes, hostPubKey, readyStations, repoEntries and reverts hostName on alias clear', () => {
+    const baseBootstrap: MobileBootstrapData = {
+      hostId: 'host-self',
+      hostName: 'WIN-SELF-OS',
+      codeReviewEnabled: true,
+      repos: [],
+      stations: [],
+      serverTimeMs: 1700000000000,
+      memberAliases: { 'host-remote': '旧别名' },
+      syncSpace: {
+        spaceId: 'sp-1',
+        groupEpoch: 3,
+        mailboxKind: 'relay',
+        relayUrl: 'https://relay.example.com',
+        memberAliases: { 'host-remote': '旧别名' },
+        members: [
+          { hostId: 'host-self', hostName: 'WIN-SELF-OS', role: 'owner', online: true },
+          { hostId: 'host-remote', hostName: 'MAC-MINI-OS', customName: '旧别名', role: 'member', online: true },
+        ],
+        peers: [
+          {
+            hostId: 'host-self',
+            hostName: 'WIN-SELF-OS',
+            hostPubKey: 'pub-self',
+            online: true,
+            activeRuns: 1,
+            maxConcurrency: 4,
+            readyStations: [{ id: 'claude', name: 'Claude', ready: true }],
+            repoEntries: [{ canonicalId: 'git:starhelm', name: 'StarHelm' }],
+            routes: [{ kind: 'lan', baseUrl: 'http://192.168.1.10:39081' }],
+          },
+          {
+            hostId: 'host-remote',
+            hostName: '旧别名',
+            customName: '旧别名',
+            hostPubKey: 'pub-remote',
+            online: true,
+            activeRuns: 2,
+            maxConcurrency: 8,
+            readyStations: [{ id: 'codex', name: 'Codex', ready: true }],
+            repoEntries: [{ canonicalId: 'git:envdock', name: 'EnvDock' }],
+            routes: [{ kind: 'relay', baseUrl: 'https://relay.example.com/h/host-remote' }],
+          },
+        ],
+      },
+    };
+
+    // 1) Legacy desktop response with syncStatus.peers (stripped schema, missing self host/routes/hostPubKey/readyStations/repoEntries)
+    const renamed = applyRenameSyncMemberToBootstrap(baseBootstrap, 'host-remote', '客厅工作站', {
+      ok: true,
+      syncStatus: {
+        hostId: 'host-self',
+        hostName: 'WIN-SELF-OS',
+        memberAliases: { 'host-remote': '客厅工作站' },
+        peers: [{ hostId: 'host-remote', hostName: 'MAC-MINI-OS', online: true }],
+        members: [
+          { hostId: 'host-self', hostName: 'WIN-SELF-OS', role: 'owner', online: true },
+          { hostId: 'host-remote', hostName: 'MAC-MINI-OS', customName: '客厅工作站', role: 'member', online: true },
+        ],
+      },
+    });
+    assert.ok(renamed?.syncSpace);
+    assert.equal(renamed.syncSpace.peers.length, 2, 'must preserve self host peer');
+    const selfPeer = renamed.syncSpace.peers.find(p => p.hostId === 'host-self');
+    const remotePeer = renamed.syncSpace.peers.find(p => p.hostId === 'host-remote');
+    assert.ok(selfPeer && remotePeer);
+    assert.equal(selfPeer.hostPubKey, 'pub-self');
+    assert.deepEqual(selfPeer.routes, [{ kind: 'lan', baseUrl: 'http://192.168.1.10:39081' }]);
+    assert.equal(remotePeer.hostName, '客厅工作站');
+    assert.equal(remotePeer.customName, '客厅工作站');
+    assert.equal(remotePeer.hostPubKey, 'pub-remote');
+    assert.deepEqual(remotePeer.routes, [{ kind: 'relay', baseUrl: 'https://relay.example.com/h/host-remote' }]);
+    assert.deepEqual(remotePeer.readyStations, [{ id: 'codex', name: 'Codex', ready: true }]);
+    assert.deepEqual(remotePeer.repoEntries, [{ canonicalId: 'git:envdock', name: 'EnvDock' }]);
+
+    // 2) Clearing alias (`customName === ''`) with Go omitempty omitting memberAliases reverts peer.hostName to member.hostName
+    const cleared = applyRenameSyncMemberToBootstrap(renamed, 'host-remote', '', {
+      ok: true,
+      syncStatus: {
+        hostId: 'host-self',
+        hostName: 'WIN-SELF-OS',
+        peers: [{ hostId: 'host-remote', hostName: 'MAC-MINI-OS', online: true }],
+        members: [
+          { hostId: 'host-self', hostName: 'WIN-SELF-OS', role: 'owner', online: true },
+          { hostId: 'host-remote', hostName: 'MAC-MINI-OS', role: 'member', online: true },
+        ],
+      },
+    });
+    assert.ok(cleared?.syncSpace);
+    assert.deepEqual(cleared.memberAliases, {});
+    assert.deepEqual(cleared.syncSpace.memberAliases, {});
+    const clearedRemote = cleared.syncSpace.peers.find(p => p.hostId === 'host-remote');
+    assert.ok(clearedRemote);
+    assert.equal(clearedRemote.hostName, 'MAC-MINI-OS');
+    assert.equal(clearedRemote.customName, undefined);
+    assert.equal(clearedRemote.hostPubKey, 'pub-remote');
+    assert.deepEqual(clearedRemote.routes, [{ kind: 'relay', baseUrl: 'https://relay.example.com/h/host-remote' }]);
+    assert.deepEqual(clearedRemote.readyStations, [{ id: 'codex', name: 'Codex', ready: true }]);
+    assert.deepEqual(clearedRemote.repoEntries, [{ canonicalId: 'git:envdock', name: 'EnvDock' }]);
+
+    // PairedHostRecord also reverts cleanly to member.hostName when alias is cleared
+    const hosts: PairedHostRecord[] = [
+      {
+        hostId: 'host-remote',
+        hostName: '客厅工作站',
+        hostPubKey: 'pub-remote',
+        deviceId: 'dev-1',
+        relayUrl: 'https://relay.example.com',
+        lastRoutes: [],
+      },
+    ];
+    const revertedHosts = applyRenameSyncMemberToHosts(hosts, 'host-remote', '', { ok: true }, renamed.syncSpace);
+    assert.equal(revertedHosts[0].hostName, 'MAC-MINI-OS');
+
+    // 3) Modern desktop returning typed `res.syncSpace` updates `prev.syncSpace` directly
+    const modern = applyRenameSyncMemberToBootstrap(baseBootstrap, 'host-self', '主力开发机', {
+      ok: true,
+      syncSpace: {
+        ...baseBootstrap.syncSpace!,
+        memberAliases: { 'host-self': '主力开发机', 'host-remote': '旧别名' },
+        peers: baseBootstrap.syncSpace!.peers.map(p =>
+          p.hostId === 'host-self' ? { ...p, hostName: '主力开发机', customName: '主力开发机' } : p,
+        ),
+      },
+    });
+    assert.equal(modern?.hostName, '主力开发机');
+    assert.equal(modern?.syncSpace?.peers.find(p => p.hostId === 'host-self')?.hostName, '主力开发机');
+    assert.equal(modern?.syncSpace?.peers.find(p => p.hostId === 'host-self')?.hostPubKey, 'pub-self');
   });
 });
