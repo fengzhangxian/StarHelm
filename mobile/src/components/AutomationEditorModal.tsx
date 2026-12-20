@@ -48,7 +48,7 @@ import type {
   MobileStationOption,
   RepoEntry,
 } from '../types';
-import { formatPeerLoadLabel } from '../utils/dispatchHelpers';
+import { formatPeerLoadLabel, resolvePeerHostName } from '../utils/dispatchHelpers';
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -59,6 +59,7 @@ export interface AutomationEditorModalProps {
   stations: MobileStationOption[];
   repos: RepoEntry[];
   spacePeers?: MobileSpacePeer[];
+  memberAliases?: Record<string, string> | null;
   dingTalkSuggestions: string[];
   online: boolean;
   onClose: () => void;
@@ -83,6 +84,7 @@ function AutomationEditorModalInner({
   stations,
   repos,
   spacePeers = [],
+  memberAliases = null,
   dingTalkSuggestions,
   online,
   onClose,
@@ -1342,7 +1344,7 @@ function AutomationEditorModalInner({
                                 }}
                                 numberOfLines={1}
                               >
-                                {peer.hostName}
+                                {resolvePeerHostName(peer.hostId, spacePeers, peer.hostName, memberAliases)}
                               </Text>
                               <Text
                                 style={{

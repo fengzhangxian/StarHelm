@@ -726,6 +726,7 @@ type AppSettings struct {
 	CodeReview          *CodeReviewConfig    `json:"codeReview,omitempty"`
 	Connect             *ConnectConfig       `json:"connect,omitempty"`
 	Sync                *SyncConfig          `json:"sync,omitempty"`
+	SyncMemberAliases   map[string]string    `json:"syncMemberAliases,omitempty"`
 	DesktopWidget       *DesktopWidgetConfig `json:"desktopWidget,omitempty"`
 	OnboardingCompleted bool                 `json:"onboardingCompleted"`
 	CloudAIProtocol     string        `json:"cloudAiProtocol,omitempty"` // openai | anthropic

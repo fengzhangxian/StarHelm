@@ -2675,11 +2675,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  function setBoundedPlainCache(map, key, val, maxEntries, keepKey = '') {
+    if (!map || !key) return;
+    if (Object.prototype.hasOwnProperty.call(map, key)) delete map[key];
+    map[key] = val;
+    const keys = Object.keys(map);
+    while (keys.length > maxEntries) {
+      const oldest = keys.shift();
+      if (!oldest) break;
+      if (keepKey && oldest === keepKey) {
+        if (keys.length >= maxEntries) {
+          const nextOld = keys.shift();
+          if (nextOld) delete map[nextOld];
+        } else break;
+      } else {
+        delete map[oldest];
+      }
+    }
+  }
+
   function saveDrafts() {
     const steer = $('#steerInput');
     if (steer && ui.selectedId) ui.drafts['steer:' + ui.selectedId] = steer.value;
     const inboxQ = $('#inboxQuickInput');
-    if (inboxQ && ui.selectedId) ui.drafts['inbox:' + ui.selectedId] = inboxQ.value;
+    if (inboxQ && ui.selectedId) ui.drafts['inq:' + ui.selectedId] = inboxQ.value;
     const termInp = $('#termCmdInput');
     const termTid = $('#termShell')?.dataset?.termTask || ui.selectedId;
     if (termInp && termTid) ui.drafts['term:' + termTid] = termInp.value;
@@ -2836,13 +2855,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const termShell = $('#termShell');
     if (termShell && termShell.dataset.termTask === t.id) {
       const isRun = t.st === 'running';
+      const remoteOwner = getRemoteTaskOwnerInfo(t);
+      const remoteState = remoteOwner
+        ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) })
+        : null;
+      const isRemoteOffline = Boolean(remoteState && !remoteState.reachable);
+      const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
+      const canInteract = canInteractUnifiedTerm(t);
       const liveBadge = termShell.querySelector('.term-live-badge');
       if (liveBadge) {
-        liveBadge.classList.toggle('is-idle', !isRun);
-        liveBadge.textContent = isRun ? '● 实时同步' : '待续接';
+        liveBadge.classList.toggle('is-idle', !isRun || isRemoteOffline || isTerminalSt);
+        liveBadge.textContent = remoteState
+          ? (isRemoteOffline
+              ? `○ 离线快照 (${remoteState.hostName})`
+              : (isTerminalSt
+                  ? `远程快照 (${remoteState.hostName})`
+                  : (isRun ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `远程快照 (${remoteState.hostName})`))))
+          : (isRun ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格'));
       }
       const kbdTxt = termShell.querySelector('.term-kbd-badge span');
-      if (kbdTxt) kbdTxt.textContent = isRun ? '已就绪' : '可续接';
+      if (kbdTxt) {
+        kbdTxt.textContent = remoteState
+          ? (isRemoteOffline ? '离线' : (isRun ? '远程实时' : '远程可续接'))
+          : (isRun ? '已就绪' : '可续接');
+      }
       const stopBtn = termShell.querySelector('#btnTermCancelTurn');
       if (!isRun) {
         stopBtn?.remove();
@@ -2914,13 +2950,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function applyTaskDelta(taskObj, stateVersion, opts = {}) {
     if (!taskObj || !taskObj.id || !ui.snap?.tasks) return false;
     const sv = Number(stateVersion || 0);
-    if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
-    ui.snapSeq++;
     const prev = getTaskById(taskObj.id);
-    if (!prev) return false;
+    if (!prev) {
+      if (sv > (ui.appliedStateVersion || 0)) refreshSnapshot();
+      return false;
+    }
     let idx = ui.snap.tasks.indexOf(prev);
     if (idx === -1) idx = ui.snap.tasks.findIndex(x => x.id === taskObj.id);
-    if (idx === -1) return false;
+    if (idx === -1) {
+      if (sv > (ui.appliedStateVersion || 0)) refreshSnapshot();
+      return false;
+    }
+    if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+    ui.snapSeq++;
     const nextSt = taskObj.st !== undefined ? taskObj.st : prev.st;
     const clearedCP = nextSt !== 'needs_me' && nextSt !== 'paused';
     let merged;
@@ -2969,6 +3011,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (prev.st === 'running' || merged.st === 'running') {
       rebuildRunningTasks(ui.snap.tasks);
     }
+    const sourceChangedDiff = Boolean(prev.sourceChanged) !== Boolean(merged.sourceChanged)
+      || String(prev.sourceUpdateMsg || '') !== String(merged.sourceUpdateMsg || '');
+    const releaseChanged = (prev.release?.stage || '') !== (merged.release?.stage || '')
+      || Boolean(prev.release?.blocked) !== Boolean(merged.release?.blocked)
+      || String(prev.release?.note || '') !== String(merged.release?.note || '')
+      || String(prev.release?.releasedAt || '') !== String(merged.release?.releasedAt || '');
+    const metaChanged = sourceChangedDiff || releaseChanged
+      || String(prev.title || '') !== String(merged.title || '')
+      || String(prev.due || '') !== String(merged.due || '')
+      || Number(prev.priority || 0) !== Number(merged.priority || 0)
+      || Boolean(prev.pinned) !== Boolean(merged.pinned)
+      || String(prev.phase || '') !== String(merged.phase || '')
+      || String(prev.ownerHostId || '') !== String(merged.ownerHostId || '')
+      || String(prev.ownerHostName || '') !== String(merged.ownerHostName || '')
+      || String(prev.targetHostId || '') !== String(merged.targetHostId || '')
+      || getTaskSplitChildCount(prev) !== getTaskSplitChildCount(merged);
     if (statusChanged) {
       let used = 0;
       let attn = 0;
@@ -2982,6 +3040,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       renderNavRail();
       window.StarHelmSmart?.updateActivityBellBadge?.();
       window.StarHelmSmart?.onSnapshotUpdated?.(ui.snap);
+    } else {
+      if (sourceChangedDiff) window.StarHelmSmart?.updateActivityBellBadge?.();
+      if (releaseChanged) renderNavRail();
     }
     invalidateSplitOriginCache();
     if (!tryPatchSidebarSingleRow(prev, merged)) {
@@ -3010,10 +3071,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.lastFocusTaskSt = merged.st;
         restoreFocusState(fs);
       }
-    } else if (curPanel.id === 'matrix' && statusChanged) {
+    } else if (curPanel.id === 'matrix' && (statusChanged || metaChanged)) {
       ui.lastMatrixSig = '';
       renderMatrix();
-    } else if (statusChanged && curPanel.id !== 'tasks' && curPanel.id !== 'matrix' && curPanel.id !== 'codereview' && typeof curPanel.render === 'function') {
+    } else if (
+      (statusChanged || (metaChanged && (curPanel.id === 'swimlane' || curPanel.id === 'releases' || curPanel.id === 'split')))
+      && curPanel.id !== 'tasks' && curPanel.id !== 'matrix' && curPanel.id !== 'codereview'
+      && typeof curPanel.render === 'function'
+    ) {
       const stage = $('#mainStage');
       if (stage) {
         try { curPanel.render(stage, ui.snap, true); } catch (_) {}
@@ -3032,10 +3097,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function removeTaskDelta(deletedTaskId, stateVersion) {
     if (!deletedTaskId || !ui.snap?.tasks) return false;
     const sv = Number(stateVersion || 0);
-    if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
-    ui.snapSeq++;
     const idx = ui.snap.tasks.findIndex(x => x.id === deletedTaskId);
     if (idx === -1) return false;
+    if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+    ui.snapSeq++;
     const removed = ui.snap.tasks[idx];
     ui.snap.tasks.splice(idx, 1);
     if (ui.taskByIdMap instanceof Map) ui.taskByIdMap.delete(deletedTaskId);
@@ -3346,17 +3411,52 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const prefix = k.slice(0, sep);
         const tid = k.slice(sep + 1);
         const tk = taskById.get(tid);
+        const isTerminal = !tk || tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled';
         if (!tk) {
           delete ui.drafts[k];
         } else if (prefix === 'wb' && tk.st !== 'review' && tk.st !== 'done') {
           delete ui.drafts[k];
-        } else if ((prefix === 'rwst' || prefix === 'rvst') && tk.st !== 'review') {
+        } else if ((prefix === 'rwst' || prefix === 'rvst' || prefix === 'rvrel') && tk.st !== 'review') {
           delete ui.drafts[k];
-        } else if (prefix === 'livecfg' && (tk.st === 'inbox' || tk.st === 'review' || tk.st === 'failed' || tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled')) {
+        } else if (prefix === 'livecfg' && (tk.st === 'inbox' || tk.st === 'review' || tk.st === 'failed' || isTerminal)) {
           delete ui.drafts[k];
-        } else if ((prefix === 'steer' || prefix === 'cp' || prefix === 'cpmodal' || prefix === 'rw' || prefix === 'term' || prefix === 'mterm' || prefix === 'mchat') && (tk.st === 'inbox' || tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled')) {
+        } else if ((prefix === 'inq' || prefix === 'inbox') && tk.st !== 'inbox') {
+          delete ui.drafts[k];
+        } else if ((prefix === 'close' || prefix === 'cmt') && (tk.st === 'archived' || tk.st === 'cancelled')) {
+          delete ui.drafts[k];
+        } else if (prefix === 'close' && tk.st === 'done' && tid !== ui.closeTaskId) {
+          delete ui.drafts[k];
+        } else if ((prefix === 'steer' || prefix === 'cp' || prefix === 'cpmodal' || prefix === 'rw' || prefix === 'term' || prefix === 'mterm' || prefix === 'mchat') && (tk.st === 'inbox' || isTerminal)) {
           delete ui.drafts[k];
         }
+      }
+    }
+    const dtModalOpen = Boolean($('#dtReplyModal')?.classList.contains('open'));
+    const activeDtKey = dtModalOpen ? dtDraftKey(ui.dtReplyTaskId) : '';
+    if (ui.dtReplyDrafts && typeof ui.dtReplyDrafts === 'object') {
+      let dtPruned = false;
+      for (const k of Object.keys(ui.dtReplyDrafts)) {
+        if (k === '__standalone__' || k === activeDtKey) continue;
+        const tk = taskById.get(k);
+        if (!tk || tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled') {
+          delete ui.dtReplyDrafts[k];
+          dtPruned = true;
+        }
+      }
+      if (dtPruned) persistDtReplyDraftsToSession();
+    }
+    if (ui.dtStagedByTask && typeof ui.dtStagedByTask === 'object') {
+      for (const k of Object.keys(ui.dtStagedByTask)) {
+        if (k === '__standalone__' || k === activeDtKey) continue;
+        const tk = taskById.get(k);
+        if (!tk || tk.st === 'done' || tk.st === 'archived' || tk.st === 'cancelled') {
+          delete ui.dtStagedByTask[k];
+        }
+      }
+    }
+    if (ui._lastTermRenderedLines && hasDeletedTasks) {
+      for (const tid of Object.keys(ui._lastTermRenderedLines)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui._lastTermRenderedLines[tid];
       }
     }
     for (const tid of [...ui.cpDismissed]) {
@@ -3759,7 +3859,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const remoteSig = [
       remoteInfo ? `${remoteInfo.hostId}:${remoteInfo.hostName}:${remoteInfo.peerOnline ? 1 : 0}:${remoteInfo.connectEnabled ? 1 : 0}` : '',
       remoteBadgeInfo ? `${remoteBadgeInfo.kind}:${remoteBadgeInfo.hostId}:${remoteBadgeInfo.hostName}:${remoteBadgeInfo.online ? 1 : 0}:${remoteBadgeInfo.reachable ? 1 : 0}` : '',
-      t.st === 'inbox' ? `${(window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || []).map(h => `${h.hostId}:${h.reachable ? 1 : 0}:${h.loadText}`).join(',')}|${getQuickDispatchTargetHost()}` : '',
+      t.st === 'inbox' ? `${(window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || []).map(h => `${h.hostId}:${h.hostName}:${h.reachable ? 1 : 0}:${h.loadText}`).join(',')}|${getQuickDispatchTargetHost()}` : '',
     ].join('|');
     // Omit liveScreen content (and step/running-summary churn in live terminal view) from structural Focus sig
     // so streaming frames and background milestone steps patch #termScreenBody in-place without tearing down #mainStage!
@@ -4525,7 +4625,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function computeDispatchModalSig() {
     const hostsSig = (window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [])
-      .map(h => `${h.hostId}:${h.online ? 1 : 0}:${h.reachable ? 1 : 0}:${h.loadText}:${(h.readyStations || []).length}:${(h.repoEntries || []).length}`)
+      .map(h => `${h.hostId}:${h.hostName}:${h.online ? 1 : 0}:${h.reachable ? 1 : 0}:${h.loadText}:${(h.readyStations || []).length}:${(h.repoEntries || []).length}`)
       .join(',');
     return [
       ui.pfBay, ui.pfStrategy, ui.pfTargetHostId || '', hostsSig, (ui.pfOrder || []).join(','), ui.snap?.settings?.defaultWorkspace || '',
@@ -6112,9 +6212,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!nextEl) return false;
     existingEl.replaceWith(nextEl);
     ui._lastSidebarSnapSeq = ui.snapSeq;
-    const patchTag = `|p:${ui.snapSeq}`;
-    ui.lastSidebarStructSig = (ui.lastSidebarStructSig || 'patched') + patchTag;
-    ui.lastSidebarSig = `${ui.canvasMode}|${ui.selectedId}|${ui.lastSidebarStructSig}`;
+    if (ui.lastSidebarStructSig) {
+      ui.lastSidebarSig = `${ui.canvasMode}|${ui.selectedId}|${ui.lastSidebarStructSig}`;
+    }
     ui.lastSidebarCoreSig = '';
     return true;
   }
@@ -11145,7 +11245,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const parts = applyLiveDockOverride(t, renderNativeTerminalPartsForTask(t, isRunning, 0, '', false, hideInterceptedQuestion));
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
-    ui._lastTermRenderedLines[t.id] = parts.lines;
+    setBoundedPlainCache(ui._lastTermRenderedLines, t.id, parts.lines, 12, ui.selectedId);
     const titleLabel = `${t.bayName || t.bay || '终端'} 终端${t.repo ? ' · ' + t.repo : ''}`;
     const remoteOwner = getRemoteTaskOwnerInfo(t);
     const remoteState = remoteOwner ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) }) : null;
@@ -13963,7 +14063,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     if (t.st === 'inbox') {
       window.StarHelmSync?.syncRemoteScreenPolling?.(null, ui.snap);
-      const stations = ui.snap.stations || [];
+      const qTargetHosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+      const curQuickHostId = getQuickDispatchTargetHost();
+      const curQuickHost = curQuickHostId ? qTargetHosts.find(h => !h.isSelf && h.hostId === curQuickHostId && h.reachable) : null;
+      const { stations } = resolveStationsForTargetHost(curQuickHost);
       const readyStations = stations.filter(s => s.ready);
       const lastBay = localStorage.getItem('starhelm_last_bay') || '';
       const defBay = readyStations.find(s => s.id === lastBay)
@@ -13974,9 +14077,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         || null;
       const quickTpls = getQuickBarPromptTemplates(6);
       const inboxDraftNote = ui.drafts['inq:' + t.id] || '';
-      const qTargetHosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
-      const curQuickHostId = getQuickDispatchTargetHost();
-      const curQuickHost = curQuickHostId ? qTargetHosts.find(h => !h.isSelf && h.hostId === curQuickHostId && h.reachable) : null;
       const quickHostHint = curQuickHost ? `派发到「${curQuickHost.hostName}」· ${defBay?.name || 'AI'}` : `交给 ${defBay?.name || 'AI'}`;
       const quickComposerHtml = defBay ? `
         <div class="inbox-quick-composer">
@@ -14782,7 +14882,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             const stateTxt = !rInfo.online ? '离线' : (rInfo.reachable ? '在线' : '未开直连');
             return `<div class="insp-kv"><span>执行主机</span><strong class="insp-host-val"><span class="insp-host-chip is-${!rInfo.online ? 'offline' : (rInfo.reachable ? 'online' : 'amber')}" title="${esc(rInfo.title)}"><i class="rhb-dot" aria-hidden="true"></i>${esc(rInfo.hostName)} (${stateTxt})</span>${rInfo.kind === 'owner' ? `<button type="button" class="sb-mini-act" data-sync-handoff-task="${esc(t.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>` : ''}</strong></div>`;
           }
-          const selfName = String(ui.snap?.syncStatus?.hostName || '本机').trim();
+          const selfName = window.StarHelmSync?.resolveCustomHostName?.(ui.snap?.syncStatus?.hostId, ui.snap, ui.snap?.syncStatus?.hostName || '本机') || String(ui.snap?.syncStatus?.hostName || '本机').trim();
           return `<div class="insp-kv"><span>执行主机</span><strong>本机 (${esc(selfName)})</strong></div>`;
         })()}
         <div class="insp-kv"><span>${devMode ? '智能体' : 'AI 助手'}</span><strong>${esc(t.bayName || '-')}</strong></div>
@@ -14793,7 +14893,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="insp-kv"><span>终端沙箱</span><strong>${esc(isDesktopBay ? '由桌面端原生管理' : (SANDBOX_LBL[t.sandbox || ''] || t.sandbox || '跟随模式'))}</strong></div>
         <div class="insp-kv"><span>工作区</span><strong title="${esc(t.workspacePath || '')}">${esc(t.repo || '-')}</strong></div>` : ''}
         ${t.source !== 'local' ? `<div class="insp-kv"><span>回写状态</span><strong>${esc(WB_LBL[t.writebackStatus] || t.writebackStatus || '未回写')}</strong></div>` : ''}
-        ${showCodeAttr && t.workspacePath ? `<button class="btn" data-open-dir="${esc(t.workspacePath)}" style="height:26px;font-size:11.5px;margin-top:4px;justify-content:center">${ICONS.folder}打开工作目录</button>` : ''}
+        ${showCodeAttr && t.workspacePath && !getRemoteTaskOwnerInfo(t) ? `<button class="btn" data-open-dir="${esc(t.workspacePath)}" style="height:26px;font-size:11.5px;margin-top:4px;justify-content:center">${ICONS.folder}打开工作目录</button>` : ''}
         ${t.sourceUrl ? `<button class="btn" data-open-url="${esc(t.sourceUrl)}" style="height:26px;font-size:11.5px;margin-top:4px;justify-content:center">${ICONS.ext}打开原任务链接</button>` : ''}
       </div>
       ${showFilesSec ? `
@@ -15174,7 +15274,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const stickBottom = termBody.dataset.stickBottom === '1' ? true : isScrollStickyBottom(termBody);
     const parts = renderNativeTerminalPartsForTask(t, t.st === 'running', 0, termBody.dataset.mainSig || '', true, hideInterceptedQuestion);
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
-    ui._lastTermRenderedLines[t.id] = parts.lines;
+    setBoundedPlainCache(ui._lastTermRenderedLines, t.id, parts.lines, 12, ui.selectedId);
     const echoState = reconcilePendingTermEchoes(t.id, parts.lines);
     const isRunning = t.st === 'running';
     let dockChanged = false;
@@ -16351,10 +16451,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
-  function applyStationDefaultsToDispatch(stationId, taskFallback) {
+  function applyStationDefaultsToDispatch(stationId, taskFallback, targetHost = null, { clearIncompatible = false } = {}) {
     const ov = (ui.snap?.settings?.stationOverrides || {})[stationId] || {};
     const ca = getCustomAgentByStationId(stationId);
-    const st = (ui.snap?.stations || []).find(s => s.id === stationId) || { id: stationId };
+    const { stations: resolvedStations } = resolveStationsForTargetHost(targetHost);
+    const st = resolvedStations.find(s => s.id === stationId)
+      || (ui.snap?.stations || []).find(s => s.id === stationId)
+      || { id: stationId };
     const subWrap = $('#pfSubAgentWrap');
     const subSel = $('#pfSubAgent');
     const subLbl = $('#pfSubAgentLabel');
@@ -16367,7 +16470,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         subSel.value = defAgent;
         delete subSel.dataset.userPicked;
       }
-      syncSubAgentDispatchModelControls(st, defAgent);
+      syncSubAgentDispatchModelControls(st, defAgent, { clearIncompatible });
     } else {
       if (subWrap) subWrap.style.display = 'none';
       if (subSel) delete subSel.dataset.userPicked;
@@ -16682,9 +16785,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if ($('#pfAddTplRow')) $('#pfAddTplRow').style.display = 'none';
     // Reset repo & runtime params on each fresh open so previous task's choices never leak across stations!
+    ui.pfLastLocalRepo = presetRepo || firstTask?.repoPath || '';
+    ui.pfLastRemoteRepoByHost = Object.create(null);
     const repoSel = $('#pfRepo');
-    if (repoSel) repoSel.value = '';
-    applyStationDefaultsToDispatch(ui.pfBay, firstTask?.bay === ui.pfBay ? firstTask : null);
+    if (repoSel) {
+      repoSel.value = '';
+      delete repoSel.dataset.repoScope;
+    }
+    applyStationDefaultsToDispatch(ui.pfBay, firstTask?.bay === ui.pfBay ? firstTask : null, initTargetHost);
     renderPromptTemplateChips();
     renderDispatchModal(presetRepo || firstTask?.repoPath || '');
     openModalLayer($('#dispatchModal'));
@@ -16754,7 +16862,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       || { id: 'claude', name: 'Claude Code', ready: false };
     if (st.id && st.id !== ui.pfBay) {
       ui.pfBay = st.id;
-      applyStationDefaultsToDispatch(ui.pfBay, null);
+      applyStationDefaultsToDispatch(ui.pfBay, null, selectedHost, { clearIncompatible: true });
     }
     const isDesktopBay = st.id === 'orca' || st.id === 't3code';
     const subWrap = $('#pfSubAgentWrap');
@@ -16840,19 +16948,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (btnDefRepo) btnDefRepo.style.display = 'none';
       if (btnAddRepo) btnAddRepo.style.display = 'none';
       const remoteRepos = Array.isArray(selectedHost?.repoEntries) ? selectedHost.repoEntries : [];
-      const prevRemoteVal = repoSel.dataset.repoScope === `remote:${selectedHost.hostId}` ? repoSel.value : '';
-      const matchedCid = resolveRemoteRepoCanonicalId(firstTask, forceRepoVal || firstTask?.repoPath || '', selectedHost);
+      const savedRemoteVal = (ui.pfLastRemoteRepoByHost && ui.pfLastRemoteRepoByHost[selectedHost.hostId]) || '';
+      const prevRemoteVal = repoSel.dataset.repoScope === `remote:${selectedHost.hostId}`
+        ? (showCodeEnv ? repoSel.value : savedRemoteVal)
+        : savedRemoteVal;
+      const matchedCid = resolveRemoteRepoCanonicalId(firstTask, forceRepoVal || ui.pfLastLocalRepo || firstTask?.repoPath || '', selectedHost);
       repoSel.dataset.repoScope = `remote:${selectedHost.hostId}`;
       repoSel.innerHTML = [
         `<option value="" data-git="1">自动匹配「${esc(selectedHost.hostName)}」对应仓库</option>`,
         ...remoteRepos.map(r => `<option value="${esc(r.canonicalId)}" data-git="1">${esc(r.name)} (${esc(r.canonicalId)})</option>`),
         `<option value="__noncode__" data-git="0">非代码任务 · 目标主机自动创建工作目录</option>`,
       ].join('');
-      if (!showCodeEnv) repoSel.value = '__noncode__';
-      else if (prevRemoteVal && [...repoSel.options].some(o => o.value === prevRemoteVal)) repoSel.value = prevRemoteVal;
-      else if (matchedCid && [...repoSel.options].some(o => o.value === matchedCid)) repoSel.value = matchedCid;
-      else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') repoSel.value = '__noncode__';
-      else repoSel.value = '';
+      if (showCodeEnv) {
+        if (prevRemoteVal && [...repoSel.options].some(o => o.value === prevRemoteVal)) repoSel.value = prevRemoteVal;
+        else if (matchedCid && [...repoSel.options].some(o => o.value === matchedCid)) repoSel.value = matchedCid;
+        else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') repoSel.value = '__noncode__';
+        else repoSel.value = '';
+        if (!ui.pfLastRemoteRepoByHost) ui.pfLastRemoteRepoByHost = Object.create(null);
+        ui.pfLastRemoteRepoByHost[selectedHost.hostId] = repoSel.value;
+      } else if (savedRemoteVal && [...repoSel.options].some(o => o.value === savedRemoteVal)) {
+        repoSel.value = savedRemoteVal;
+      }
     } else {
       if (btnDefRepo) btnDefRepo.style.display = '';
       if (btnAddRepo) btnAddRepo.style.display = '';
@@ -16871,7 +16987,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const bMatch = hintStr && (hintStr.includes(b.name.toLowerCase()) || b.name.toLowerCase().includes(hintStr.trim())) ? 1 : 0;
         return bMatch - aMatch;
       });
-      const prevVal = forceRepoVal || (repoSel.dataset.repoScope === 'local' ? repoSel.value : '');
+      const prevVal = forceRepoVal
+        || (repoSel.dataset.repoScope === 'local' ? (showCodeEnv ? repoSel.value : (ui.pfLastLocalRepo || '')) : '')
+        || ui.pfLastLocalRepo
+        || firstTask?.repoPath
+        || defWs;
       repoSel.dataset.repoScope = 'local';
       repoSel.innerHTML = [
         ...repos.map(r => {
@@ -16880,14 +17000,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }),
         `<option value="__noncode__" data-git="0">${defWs === '__noncode__' ? '★ 默认 · ' : ''}非代码任务 · 自动创建独立任务工作目录</option>`
       ].join('');
-      if (!showCodeEnv) repoSel.value = '__noncode__';
-      else if (prevVal && [...repoSel.options].some(o => samePath(o.value, prevVal) || o.value === prevVal)) {
-        const hitPrev = [...repoSel.options].find(o => samePath(o.value, prevVal) || o.value === prevVal);
-        if (hitPrev) repoSel.value = hitPrev.value;
-      } else if (defWs && [...repoSel.options].some(o => samePath(o.value, defWs))) {
-        const hit = [...repoSel.options].find(o => samePath(o.value, defWs));
-        if (hit) repoSel.value = hit.value;
-      } else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') repoSel.value = '__noncode__';
+      if (showCodeEnv) {
+        if (prevVal && [...repoSel.options].some(o => samePath(o.value, prevVal) || o.value === prevVal)) {
+          const hitPrev = [...repoSel.options].find(o => samePath(o.value, prevVal) || o.value === prevVal);
+          if (hitPrev) repoSel.value = hitPrev.value;
+        } else if (defWs && [...repoSel.options].some(o => samePath(o.value, defWs))) {
+          const hit = [...repoSel.options].find(o => samePath(o.value, defWs));
+          if (hit) repoSel.value = hit.value;
+        } else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') {
+          repoSel.value = '__noncode__';
+        }
+        ui.pfLastLocalRepo = repoSel.value;
+      } else if (ui.pfLastLocalRepo && [...repoSel.options].some(o => samePath(o.value, ui.pfLastLocalRepo) || o.value === ui.pfLastLocalRepo)) {
+        const hitSaved = [...repoSel.options].find(o => samePath(o.value, ui.pfLastLocalRepo) || o.value === ui.pfLastLocalRepo);
+        if (hitSaved) repoSel.value = hitSaved.value;
+      }
       syncPfDefaultRepoBtn();
     }
 
@@ -16960,7 +17087,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       callBackend('readAttachmentPreview', { taskId: tid, attachmentId: attId }).then(res => {
         const u = safeImgSrc(res?.dataUrl || '');
         if (!u) return;
-        ui.attThumbCache[attId] = u;
+        setBoundedPlainCache(ui.attThumbCache, attId, u, 40);
         if (img.isConnected) {
           img.src = u;
           img.dataset.lbSrc = u;
@@ -16996,12 +17123,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const { stations } = resolveStationsForTargetHost(targetHost);
     const st = stations.find(s => s.id === ui.pfBay);
     if (!st || !st.ready) { toast(isRemote ? `「${targetHost.hostName}」上所选工位未就绪，无法派发` : '所选智能体工位当前未就绪，无法派发'); return null; }
+    const isCloudStation = st.id === 'cloud_ai';
+    const allowCodeEnv = canFeature('codeWorkspace') && !isCloudStation;
     const repoSel = $('#pfRepo');
-    const repoVal = repoSel.value;
-    const selOpt = repoSel.options[repoSel.selectedIndex];
-    const isCode = repoVal !== '__noncode__' && selOpt?.dataset.git !== '0';
+    const repoVal = allowCodeEnv ? repoSel.value : '__noncode__';
+    const selOpt = allowCodeEnv ? repoSel.options[repoSel.selectedIndex] : null;
+    const isCode = allowCodeEnv && repoVal !== '__noncode__' && selOpt?.dataset.git !== '0';
     const dispatchedIds = [...ui.pfOrder];
-    const repoCanonicalId = isRemote && repoVal && repoVal !== '__noncode__' ? repoVal : '';
+    const repoCanonicalId = allowCodeEnv && isRemote && repoVal && repoVal !== '__noncode__' ? repoVal : '';
     return {
       station: st,
       targetHost,
@@ -19274,7 +19403,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     return {
       hostId,
-      hostName: String(p?.hostName || hostId || (isSelf ? '本机' : '未知主机')),
+      hostName: window.StarHelmSync?.resolveCustomHostName?.(hostId, ui.snap, p?.hostName) || String(p?.hostName || hostId || (isSelf ? '本机' : '未知主机')),
       isSelf,
       online,
       connectEnabled,
@@ -23319,8 +23448,40 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       setTimeout(() => $('#atContent').focus(), 40); return;
     }
 
-    const pfh = e.target.closest('[data-pf-host]'); if (pfh && !pfh.disabled) { ui.pfTargetHostId = pfh.dataset.pfHost || ''; renderDispatchModal(); return; }
-    const pfb = e.target.closest('[data-pf-bay]'); if (pfb) { ui.pfBay = pfb.dataset.pfBay; applyStationDefaultsToDispatch(ui.pfBay, null); renderDispatchModal(); return; }
+    const pfh = e.target.closest('[data-pf-host]');
+    if (pfh && !pfh.disabled) {
+      const repoSel = $('#pfRepo');
+      if (repoSel && repoSel.dataset.repoScope === 'local' && ui.pfBay !== 'cloud_ai' && canFeature('codeWorkspace')) {
+        ui.pfLastLocalRepo = repoSel.value;
+      } else if (repoSel && String(repoSel.dataset.repoScope || '').startsWith('remote:') && ui.pfBay !== 'cloud_ai' && canFeature('codeWorkspace')) {
+        const prevHid = String(repoSel.dataset.repoScope).slice(7);
+        if (prevHid) {
+          if (!ui.pfLastRemoteRepoByHost) ui.pfLastRemoteRepoByHost = Object.create(null);
+          ui.pfLastRemoteRepoByHost[prevHid] = repoSel.value;
+        }
+      }
+      ui.pfTargetHostId = pfh.dataset.pfHost || '';
+      const hosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+      const selectedHost = ui.pfTargetHostId
+        ? (hosts.find(h => !h.isSelf && h.hostId === ui.pfTargetHostId && h.reachable) || null)
+        : null;
+      const subSel = $('#pfSubAgent');
+      if (subSel) delete subSel.dataset.userPicked;
+      applyStationDefaultsToDispatch(ui.pfBay, null, selectedHost, { clearIncompatible: true });
+      renderDispatchModal();
+      return;
+    }
+    const pfb = e.target.closest('[data-pf-bay]');
+    if (pfb) {
+      ui.pfBay = pfb.dataset.pfBay;
+      const hosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+      const selectedHost = ui.pfTargetHostId
+        ? (hosts.find(h => !h.isSelf && h.hostId === ui.pfTargetHostId && h.reachable) || null)
+        : null;
+      applyStationDefaultsToDispatch(ui.pfBay, null, selectedHost, { clearIncompatible: true });
+      renderDispatchModal();
+      return;
+    }
     const bs = e.target.closest('[data-bstrat]'); if (bs) { ui.pfStrategy = bs.dataset.bstrat; renderDispatchModal(); return; }
     const ou = e.target.closest('[data-ou]'); if (ou) { const i = +ou.dataset.ou; if (i > 0) { [ui.pfOrder[i-1], ui.pfOrder[i]] = [ui.pfOrder[i], ui.pfOrder[i-1]]; renderDispatchModal(); } return; }
     const od = e.target.closest('[data-od]'); if (od) { const i = +od.dataset.od; if (i < ui.pfOrder.length - 1) { [ui.pfOrder[i+1], ui.pfOrder[i]] = [ui.pfOrder[i], ui.pfOrder[i+1]]; renderDispatchModal(); } return; }
@@ -25800,7 +25961,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (e.target.id === 'sbPrioFilter') { ui.prioFilter = e.target.value; renderSidebar(); }
     if (e.target.id === 'sbReqFilter') { ui.reqFilter = e.target.value; renderSidebar(); }
     if (e.target.id === 'sbSplitFilter') { ui.splitFilter = e.target.value; renderSidebar(); }
-    if (e.target.id === 'pfRepo') { syncPfDefaultRepoBtn(); }
+    if (e.target.id === 'pfRepo') {
+      const scope = String(e.target.dataset.repoScope || '');
+      if (scope === 'local') ui.pfLastLocalRepo = e.target.value;
+      else if (scope.startsWith('remote:')) {
+        const hid = scope.slice(7);
+        if (hid) {
+          if (!ui.pfLastRemoteRepoByHost) ui.pfLastRemoteRepoByHost = Object.create(null);
+          ui.pfLastRemoteRepoByHost[hid] = e.target.value;
+        }
+      }
+      syncPfDefaultRepoBtn();
+    }
     if (e.target.id === 'inboxQuickHostSel') {
       setQuickDispatchTargetHost(e.target.value || '');
       if (ui.canvasMode === 'focus' && ui.selectedId) renderFocus();
@@ -28006,7 +28178,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           deliverNow: false,
           lean: true,
         });
-        if (r?.attachment?.id && st.previewUrl) ui.attThumbCache[r.attachment.id] = st.previewUrl;
+        if (r?.attachment?.id && st.previewUrl) setBoundedPlainCache(ui.attThumbCache, r.attachment.id, st.previewUrl, 40);
         applyLeanOrSnapshot(r);
         added++;
       } catch (err) {
@@ -31897,7 +32069,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             items.push(`<button type="button" class="ctx-item" data-gctx="open_req"><span>查看完整需求内容</span></button>`);
           }
           items.push(`<button type="button" class="ctx-item" data-gctx="dt_reply"><span>回复钉钉</span></button>`);
-          if (canFeature('codeWorkspace') && curTask.workspacePath && curTask.bay !== 'cloud_ai') {
+          if (canFeature('codeWorkspace') && curTask.workspacePath && curTask.bay !== 'cloud_ai' && !getRemoteTaskOwnerInfo(curTask)) {
             items.push(`<button type="button" class="ctx-item" data-gctx="open_dir"><span>打开工作目录</span></button>`);
           }
           items.push(`<button type="button" class="ctx-item" data-gctx="toggle_insp"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span></button>`);
@@ -32122,10 +32294,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${appendTargetsSingle.map(at => `<button type="button" class="ctx-item" data-ctx-append-single="${esc(at.id)}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">→ ${esc(at.title)}</span><small>${esc(at.bayName || ST_LBL[at.st] || at.st)}</small></button>`).join('')}
       <div class="ctx-sep"></div>` : '';
 
+    const remoteOwner = getRemoteTaskOwnerInfo(t);
+    const remoteBadgeHtml = window.StarHelmSync?.renderRemoteHostBadge?.(t, ui.snap, { compact: true }) || '';
+    const qHostId = t.st === 'inbox' ? getQuickDispatchTargetHost() : '';
+    const qHost = qHostId
+      ? ((window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || []).find(h => !h.isSelf && h.hostId === qHostId && h.reachable) || null)
+      : null;
+
     m.innerHTML = `
       <div class="ctx-hd">
         <div class="ctx-hd-title" title="${esc(t.title)}">${esc(t.title)}</div>
-        <div class="ctx-hd-sub"><span>${esc(t.srcLbl || '本地任务')}</span><span>当前：${esc(isArchived ? '已归档' : formatSourceStatus(t.sourceStatus, t))}</span></div>
+        <div class="ctx-hd-sub"><span>${esc(t.srcLbl || '本地任务')}</span>${remoteBadgeHtml}<span>当前：${esc(isArchived ? '已归档' : formatSourceStatus(t.sourceStatus, t))}</span></div>
       </div>
       ${isArchived ? `
         <button type="button" class="ctx-item" data-ctx-act="unarchive-inbox"><span>恢复到待派发</span></button>
@@ -32138,7 +32317,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div id="ctxStatusHost">${renderTaskCtxStatusChips(t, cachedMeta)}</div>
         <div class="ctx-sep"></div>
         <button type="button" class="ctx-item" data-ctx-act="pin"><span>${t.pinned ? '取消置顶' : '置顶到最前'}</span><small>★</small></button>
-        ${t.st === 'inbox' ? `<button type="button" class="ctx-item" data-ctx-act="quick-run"><span>一键按默认配置直跑</span><small>▶</small></button>` : ''}
+        ${remoteOwner ? `<button type="button" class="ctx-item" data-ctx-act="handoff-local"><span>接管到本机</span><small>🖥</small></button>` : ''}
+        ${t.st === 'inbox' ? `<button type="button" class="ctx-item" data-ctx-act="quick-run"><span>${qHost ? `一键直跑 → ${esc(qHost.hostName)}` : '一键按默认配置直跑'}</span><small>▶</small></button>` : ''}
         ${canDispatch ? `<button type="button" class="ctx-item" data-ctx-act="dispatch"><span>${t.st === 'inbox' ? '派发给智能体…' : '立即换工位重跑…'}</span></button>` : ''}
         ${(t.st === 'inbox' || t.st === 'paused' || t.st === 'failed' || t.st === 'cancelled') ? `<button type="button" class="ctx-item" data-ctx-act="schedule-dispatch"><span>${t.scheduledDispatchAt ? '修改预约开工时间…' : '预约开工…'}</span><small>${t.scheduledDispatchAt ? esc(fmtCompactScheduleTime(t.scheduledDispatchAt)) : '⏱'}</small></button>` : ''}
         ${appendSingleSection}
@@ -32382,6 +32562,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           toast('置顶失败：' + (err?.message || err));
         }
       });
+    } else if (act === 'handoff-local') {
+      await window.StarHelmSync?.handoffTaskToLocal?.(tid);
     } else if (act === 'quick-run') {
       await quickDispatchWithDefaults(tid);
     } else if (act === 'dispatch') {
@@ -32618,23 +32800,75 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (event === 'sync:status') {
+      const computeSyncPeerUiSig = ss => {
+        if (!ss || typeof ss !== 'object') return '';
+        const peers = Array.isArray(ss.peers) ? ss.peers : [];
+        const peerSigs = peers
+          .map(p => {
+            if (!p) return '';
+            const stSig = (Array.isArray(p.readyStations) ? p.readyStations : [])
+              .map(s => `${s?.id || ''}:${s?.ready === false ? 0 : 1}`)
+              .sort()
+              .join(',');
+            const repoSig = (Array.isArray(p.repoEntries) ? p.repoEntries : [])
+              .map(r => String(r?.canonicalId || ''))
+              .sort()
+              .join(',');
+            return [
+              String(p.hostId || ''),
+              String(p.hostName || ''),
+              String(p.role || ''),
+              p.online ? 1 : 0,
+              p.connectEnabled !== false ? 1 : 0,
+              Number(p.activeRuns || 0),
+              Number(p.maxConcurrency || 0),
+              stSig,
+              repoSig,
+            ].join('|');
+          })
+          .filter(Boolean)
+          .sort()
+          .join(';');
+        const aliasSig = (ss.memberAliases && typeof ss.memberAliases === 'object')
+          ? Object.entries(ss.memberAliases)
+              .map(([k, v]) => `${String(k || '').trim()}=${String(v || '').trim()}`)
+              .filter(Boolean)
+              .sort()
+              .join(',')
+          : '';
+        const memCustomSig = (Array.isArray(ss.members) ? ss.members : [])
+          .map(m => `${String(m?.hostId || '')}:${String(m?.customName || '')}`)
+          .filter(Boolean)
+          .sort()
+          .join(',');
+        return `${ss.enabled ? 1 : 0}|${String(ss.hostId || '')}|${String(ss.hostName || '')}|${aliasSig}|${memCustomSig}|${peerSigs}`;
+      };
+      const prevPeerSig = computeSyncPeerUiSig(ui.snap?.syncStatus);
       if (ui.snap && payload && typeof payload === 'object') {
         ui.snap.syncStatus = payload;
-        ui.snapSeq = (ui.snapSeq || 0) + 1;
       }
+      const nextPeerSig = computeSyncPeerUiSig(ui.snap?.syncStatus);
       window.StarHelmSync?.onBackendEvent?.(payload);
-      if (ui.snap) {
-        renderSidebar();
-        if (ui.activePanel === 'tasks' && ui.canvasMode === 'focus') renderFocus();
-        else if (ui.activePanel === 'matrix' && ui.canvasMode === 'matrix') renderMatrix();
-        else if (ui.activePanel === 'automations') renderAutomationsPanel($('#mainStage'));
-        else if (ui.activePanel === 'swimlane') window.StarHelmSmart?.renderSwimlanePanel?.($('#mainStage'));
-        if ($('#dispatchModal')?.classList.contains('open')) renderDispatchModal();
+      if (ui.snap && nextPeerSig !== prevPeerSig) {
+        if (document.hidden || document.documentElement.dataset.winHidden === 'true') {
+          ui.deferredRenderAll = true;
+          return;
+        }
+        ui._lastSidebarSnapSeq = -1;
+        renderAll(true);
+        const dispModal = $('#dispatchModal');
+        if (dispModal?.classList.contains('open')) {
+          const ae = document.activeElement;
+          const isSelectInDispatch = Boolean(ae && dispModal.contains(ae) && ae.tagName === 'SELECT');
+          if (!isInlineTextEditing() && !isSelectInDispatch) {
+            renderDispatchModal();
+          }
+        }
       }
       return;
     }
     if (event === 'sync:conflict') {
-      const winner = payload?.winnerHostName || '其他主机';
+      const winner = (payload?.winnerHostId && window.StarHelmSync?.resolveCustomHostName?.(payload.winnerHostId, ui.snap, payload?.winnerHostName)) || payload?.winnerHostName || '其他主机';
       const tid = payload?.taskId || '';
       const phaseMsg = payload?.phase || `检测到多端并发执行冲突（${winner} 持有租约），本机已安全暂停执行`;
       if (tid) {
@@ -36148,9 +36382,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const promptMode = ui.autoPromptMode;
 
-    const stations = ui.snap?.stations || [];
-    const customAgents = (ui.snap?.settings?.customAgents || []).filter(a => a.enabled);
-    const repos = ui.snap?.settings?.repos || [];
+    const autoHostsAll = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+    const curRunHostId = String(d.runOnHostId || '').trim();
+    const selfAutoHostId = String(ui.snap?.syncStatus?.hostId || '').trim();
+    const autoTargetHost = curRunHostId && (!selfAutoHostId || curRunHostId.toLowerCase() !== selfAutoHostId.toLowerCase())
+      ? (autoHostsAll.find(h => !h.isSelf && String(h.hostId || '').toLowerCase() === curRunHostId.toLowerCase()) || null)
+      : null;
+    const isAutoRemoteHost = Boolean(autoTargetHost && !autoTargetHost.isSelf);
+    const { stations } = resolveStationsForTargetHost(autoTargetHost);
+    const customAgents = isAutoRemoteHost ? [] : (ui.snap?.settings?.customAgents || []).filter(a => a.enabled);
+    const repos = isAutoRemoteHost
+      ? (Array.isArray(autoTargetHost.repoEntries) ? autoTargetHost.repoEntries : []).map(r => ({
+          name: r.name || r.canonicalId,
+          path: r.canonicalId,
+        }))
+      : (ui.snap?.settings?.repos || []);
     const curStation = stations.find(s => s.id === d.stationId);
     const subAgents = curStation?.subAgents || [];
 
@@ -36286,12 +36532,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const autoHosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
           const curRunHost = String(d.runOnHostId || '').trim();
           const selfHId = String(ui.snap?.syncStatus?.hostId || '').trim();
-          const selfHName = String(ui.snap?.syncStatus?.hostName || '本机').trim() || '本机';
+          const selfHName = window.StarHelmSync?.resolveCustomHostName?.(selfHId, ui.snap, ui.snap?.syncStatus?.hostName || '本机') || String(ui.snap?.syncStatus?.hostName || '本机').trim() || '本机';
           const showHostField = autoHosts.length >= 2 || Boolean(curRunHost) || Boolean(ui.snap?.syncStatus?.enabled && selfHId);
           if (!showHostField) return '';
           const peerOpts = autoHosts.length >= 2
             ? autoHosts.filter(h => !h.isSelf)
-            : (Array.isArray(ui.snap?.syncStatus?.peers) ? ui.snap.syncStatus.peers.filter(p => p?.hostId && String(p.role || '').toLowerCase() !== 'mobile' && (!selfHId || p.hostId.toLowerCase() !== selfHId.toLowerCase())).map(p => ({ hostId: p.hostId, hostName: p.hostName || p.hostId, loadText: p.online ? (p.connectEnabled !== false ? '在线' : '未开直连') : '离线' })) : []);
+            : (Array.isArray(ui.snap?.syncStatus?.peers) ? ui.snap.syncStatus.peers.filter(p => {
+                if (!p?.hostId) return false;
+                const role = String(p.role || '').trim().toLowerCase();
+                if (role === 'mobile' || role === 'mobile_client') return false;
+                return !selfHId || p.hostId.toLowerCase() !== selfHId.toLowerCase();
+              }).map(p => ({ hostId: p.hostId, hostName: window.StarHelmSync?.resolveCustomHostName?.(p.hostId, ui.snap, p.hostName) || p.hostName || p.hostId, loadText: p.online ? (p.connectEnabled !== false ? '在线' : '未开直连') : '离线' })) : []);
           const knownIds = new Set([selfHId.toLowerCase(), ...peerOpts.map(p => String(p.hostId || '').toLowerCase())].filter(Boolean));
           const orphanOpt = curRunHost && !knownIds.has(curRunHost.toLowerCase())
             ? `<option value="${esc(curRunHost)}" selected>${esc(window.StarHelmSync?.resolveHostNameById?.(curRunHost, ui.snap) || curRunHost)}（历史主机）</option>`
@@ -37354,9 +37605,39 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ui.autoAI) ui.autoAI.preferredEngine = e.target.value || '';
       return;
     }
+    if (e.target.id === 'autoRunOnHost') {
+      syncAutomationDraftFromDOM();
+      const nextHostId = String(ui.autoDraft.runOnHostId || '').trim();
+      const selfHId = String(ui.snap?.syncStatus?.hostId || '').trim().toLowerCase();
+      const allAutoHosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+      const targetHost = nextHostId && (!selfHId || nextHostId.toLowerCase() !== selfHId)
+        ? (allAutoHosts.find(h => !h.isSelf && String(h.hostId || '').toLowerCase() === nextHostId.toLowerCase()) || null)
+        : null;
+      const { stations: effAutoStations } = resolveStationsForTargetHost(targetHost);
+      const curSt = effAutoStations.find(s => s.id === ui.autoDraft.stationId);
+      if (!curSt || (targetHost && !curSt.ready)) {
+        const nextReady = effAutoStations.find(s => s.ready) || effAutoStations[0];
+        if (nextReady?.id) ui.autoDraft.stationId = nextReady.id;
+        ui.autoDraft.subAgent = '';
+      } else {
+        const validSubs = (curSt.subAgents || []).map(sa => sa.id);
+        if (validSubs.length && ui.autoDraft.subAgent && !validSubs.includes(ui.autoDraft.subAgent)) {
+          ui.autoDraft.subAgent = '';
+        }
+      }
+      renderAutomationsPanel($('#mainStage'));
+      return;
+    }
     if (e.target.id === 'autoStation') {
       syncAutomationDraftFromDOM();
-      const stObj = (ui.snap?.stations || []).find(s => s.id === ui.autoDraft.stationId);
+      const curHostId = String(ui.autoDraft.runOnHostId || '').trim();
+      const selfHId = String(ui.snap?.syncStatus?.hostId || '').trim().toLowerCase();
+      const allAutoHosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+      const targetHost = curHostId && (!selfHId || curHostId.toLowerCase() !== selfHId)
+        ? (allAutoHosts.find(h => !h.isSelf && String(h.hostId || '').toLowerCase() === curHostId.toLowerCase()) || null)
+        : null;
+      const { stations: effAutoStations } = resolveStationsForTargetHost(targetHost);
+      const stObj = effAutoStations.find(s => s.id === ui.autoDraft.stationId);
       const validSubs = (stObj?.subAgents || []).map(sa => sa.id);
       if (validSubs.length && ui.autoDraft.subAgent && !validSubs.includes(ui.autoDraft.subAgent)) {
         ui.autoDraft.subAgent = '';
@@ -37643,6 +37924,46 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (defWs && defWs !== '__noncode__') return defWs;
       return '';
     };
+    const revalidateScheduledHostPayload = (req, tk, oh) => {
+      const { stations: hostStations } = resolveStationsForTargetHost(oh);
+      const curSt = hostStations.find(s => s.id === req.stationId && s.ready);
+      if (!curSt) {
+        const nextSt = hostStations.find(s => s.ready && s.showInDock !== false)
+          || hostStations.find(s => s.ready);
+        if (nextSt) {
+          req.stationId = nextSt.id;
+          stationName = nextSt.name || nextSt.id;
+          if (!isHostSubAgentStation(nextSt.id)) req.subAgent = '';
+        }
+      } else {
+        stationName = curSt.name || curSt.id;
+      }
+      if (oh) {
+        req.targetHostId = oh.hostId;
+        const remoteEntries = Array.isArray(oh.repoEntries) ? oh.repoEntries : [];
+        const remoteCidSet = new Set(remoteEntries.map(r => String(r?.canonicalId || '').trim().toLowerCase()).filter(Boolean));
+        const existingCid = String(req.repoCanonicalId || '').trim();
+        let nextCid = existingCid;
+        if (existingCid && remoteCidSet.size > 0 && !remoteCidSet.has(existingCid.toLowerCase())) {
+          nextCid = '';
+        }
+        if (!nextCid && req.isCodeTask) {
+          nextCid = resolveRemoteRepoCanonicalId(tk, req.repoPath || tk?.repoPath || '', oh);
+        }
+        if (nextCid) req.repoCanonicalId = nextCid;
+        else delete req.repoCanonicalId;
+        req.repoPath = '';
+        chosenHostName = oh.hostName;
+      } else {
+        delete req.targetHostId;
+        const prevCid = req.repoCanonicalId;
+        delete req.repoCanonicalId;
+        if (req.isCodeTask && !String(req.repoPath || '').trim()) {
+          const localRepo = resolveLocalRepoFallback(tk, prevCid);
+          if (localRepo) req.repoPath = localRepo;
+        }
+      }
+    };
     let stationName = '';
     let dispatchReq = null;
     let chosenHostName = '';
@@ -37654,19 +37975,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (overrideHostId !== undefined) {
         const tk = (ui.snap?.tasks || []).find(x => x.id === taskId);
         const oh = resolveHostObj(overrideHostId);
-        if (oh) {
-          dispatchReq.targetHostId = oh.hostId;
-          const cid = dispatchReq.repoCanonicalId || resolveRemoteRepoCanonicalId(tk, dispatchReq.repoPath || tk?.repoPath || '', oh);
-          if (cid) dispatchReq.repoCanonicalId = cid;
-          dispatchReq.repoPath = '';
-          chosenHostName = oh.hostName;
-        } else {
-          delete dispatchReq.targetHostId;
-          if (dispatchReq.isCodeTask && !String(dispatchReq.repoPath || '').trim()) {
-            const localRepo = resolveLocalRepoFallback(tk, dispatchReq.repoCanonicalId);
-            if (localRepo) dispatchReq.repoPath = localRepo;
-          }
-        }
+        revalidateScheduledHostPayload(dispatchReq, tk, oh);
       } else if (built.targetHost && !built.targetHost.isSelf) {
         chosenHostName = built.targetHost.hostName;
       }
@@ -37678,19 +37987,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         stationName = stObj?.name || tk.bayName || dispatchReq.stationId;
         if (overrideHostId !== undefined) {
           const oh = resolveHostObj(overrideHostId);
-          if (oh) {
-            dispatchReq.targetHostId = oh.hostId;
-            const cid = dispatchReq.repoCanonicalId || resolveRemoteRepoCanonicalId(tk, dispatchReq.repoPath || tk?.repoPath || '', oh);
-            if (cid) dispatchReq.repoCanonicalId = cid;
-            dispatchReq.repoPath = '';
-            chosenHostName = oh.hostName;
-          } else {
-            delete dispatchReq.targetHostId;
-            if (dispatchReq.isCodeTask && !String(dispatchReq.repoPath || '').trim()) {
-              const localRepo = resolveLocalRepoFallback(tk, dispatchReq.repoCanonicalId);
-              if (localRepo) dispatchReq.repoPath = localRepo;
-            }
-          }
+          revalidateScheduledHostPayload(dispatchReq, tk, oh);
         } else if (dispatchReq.targetHostId) {
           chosenHostName = resolveHostObj(dispatchReq.targetHostId)?.hostName || window.StarHelmSync?.resolveHostNameById?.(dispatchReq.targetHostId, ui.snap) || '';
         }
@@ -37811,11 +38108,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const curLbl = tk?.scheduledDispatchAt ? fmtCompactScheduleTime(tk.scheduledDispatchAt) : '';
     const hosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
     const preHostId = String(
-      opts.targetHostId
-      || tk?.scheduledDispatch?.targetHostId
-      || tk?.targetHostId
-      || (opts.mode === 'modal' ? ui.pfTargetHostId : getQuickDispatchTargetHost())
-      || ''
+      opts.targetHostId !== undefined
+        ? opts.targetHostId
+        : (opts.mode === 'modal'
+            ? (ui.pfTargetHostId || '')
+            : (tk?.scheduledDispatch?.targetHostId || tk?.targetHostId || getQuickDispatchTargetHost() || ''))
     ).trim();
     const hostRowHtml = hosts.length >= 2 ? `
       <div class="sh-qp-host-row" data-qp-stop="1">

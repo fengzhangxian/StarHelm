@@ -33,6 +33,7 @@ const (
 	RoutesRateLimitPerMin       = 30
 	AdminAuthFailLimitPerMin    = 10
 	rateLimiterSweepIntervalMs  = 30_000
+	rateLimiterMaxBuckets       = 65536
 )
 
 // ServerConfig configures the StarHelm Connect relay server and optional blind mailbox / admin console.
@@ -127,30 +128,76 @@ type rateLimiter struct {
 	mu          sync.Mutex
 	limit       int
 	window      time.Duration
+	maxBuckets  int
 	buckets     map[string][]int64
 	lastSweepMs int64
 }
 
-func (rl *rateLimiter) maybeSweepLocked(nowMs, cutoff int64) {
-	if len(rl.buckets) <= 4096 {
-		return
+func (rl *rateLimiter) maybeSweepLocked(nowMs, cutoff int64, preserveKey string) {
+	capLimit := rl.maxBuckets
+	if capLimit <= 0 {
+		capLimit = rateLimiterMaxBuckets
 	}
-	if rl.lastSweepMs > 0 && nowMs-rl.lastSweepMs < rateLimiterSweepIntervalMs {
-		return
+	overCap := len(rl.buckets) > capLimit
+	if !overCap {
+		if len(rl.buckets) <= 4096 {
+			return
+		}
+		if rl.lastSweepMs > 0 && nowMs-rl.lastSweepMs < rateLimiterSweepIntervalMs {
+			return
+		}
 	}
 	rl.lastSweepMs = nowMs
 	for k, v := range rl.buckets {
+		if k == preserveKey {
+			continue
+		}
 		if len(v) == 0 || v[len(v)-1] < cutoff {
 			delete(rl.buckets, k)
 		}
+	}
+	if len(rl.buckets) <= capLimit {
+		return
+	}
+	type bucketAge struct {
+		key    string
+		lastTs int64
+	}
+	candidates := make([]bucketAge, 0, len(rl.buckets))
+	for k, v := range rl.buckets {
+		if k == preserveKey {
+			continue
+		}
+		var last int64
+		if len(v) > 0 {
+			last = v[len(v)-1]
+		}
+		candidates = append(candidates, bucketAge{key: k, lastTs: last})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].lastTs < candidates[j].lastTs
+	})
+	target := capLimit - capLimit/10
+	if target >= capLimit {
+		target = capLimit - 1
+	}
+	if target < 1 {
+		target = 1
+	}
+	for _, c := range candidates {
+		if len(rl.buckets) <= target {
+			break
+		}
+		delete(rl.buckets, c.key)
 	}
 }
 
 func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 	return &rateLimiter{
-		limit:   limit,
-		window:  window,
-		buckets: make(map[string][]int64),
+		limit:      limit,
+		window:     window,
+		maxBuckets: rateLimiterMaxBuckets,
+		buckets:    make(map[string][]int64),
 	}
 }
 
@@ -186,7 +233,7 @@ func (rl *rateLimiter) Record(key string, nowMs int64) {
 	}
 	kept = append(kept, nowMs)
 	rl.buckets[key] = kept
-	rl.maybeSweepLocked(nowMs, cutoff)
+	rl.maybeSweepLocked(nowMs, cutoff, key)
 }
 
 func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
@@ -206,7 +253,7 @@ func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
 	}
 	kept = append(kept, nowMs)
 	rl.buckets[key] = kept
-	rl.maybeSweepLocked(nowMs, cutoff)
+	rl.maybeSweepLocked(nowMs, cutoff, key)
 	return true
 }
 
@@ -392,10 +439,24 @@ func (h *hostSession) adminSummary(now time.Time, nowMs int64) AdminHostSummary 
 	}
 }
 
-// Close stops optional background workers (such as the blind mailbox lease sweeper)
-// and flushes/closes persistent WAL handles cleanly.
+// Close stops optional background workers (such as the blind mailbox lease sweeper),
+// closes all active host yamux sessions, and flushes/closes persistent WAL handles cleanly.
 func (s *Server) Close() error {
 	var firstErr error
+	s.mu.Lock()
+	activeHosts := make([]*hostSession, 0, len(s.hosts))
+	for id, hs := range s.hosts {
+		if hs != nil {
+			activeHosts = append(activeHosts, hs)
+		}
+		delete(s.hosts, id)
+	}
+	s.mu.Unlock()
+	for _, hs := range activeHosts {
+		if hs.session != nil {
+			_ = hs.session.Close()
+		}
+	}
 	if s.adminAuth != nil {
 		if err := s.adminAuth.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -673,8 +734,9 @@ func (s *Server) registerHost(hs *hostSession) {
 		_ = old.session.Close()
 	}
 	if s.runtimeEvents != nil {
+		hostName, _ := hs.snapshotState()
 		s.runtimeEvents.Record("info", "host", hs.hostID, "host_connected",
-			fmt.Sprintf("Desktop host %s (%s) connected", hs.hostName, hs.hostID))
+			fmt.Sprintf("Desktop host %s (%s) connected", hostName, hs.hostID))
 	}
 }
 
@@ -688,8 +750,9 @@ func (s *Server) unregisterHost(hs *hostSession) {
 	s.mu.Unlock()
 	_ = hs.session.Close()
 	if removed && s.runtimeEvents != nil {
+		hostName, _ := hs.snapshotState()
 		s.runtimeEvents.Record("info", "host", hs.hostID, "host_disconnected",
-			fmt.Sprintf("Desktop host %s (%s) disconnected", hs.hostName, hs.hostID))
+			fmt.Sprintf("Desktop host %s (%s) disconnected", hostName, hs.hostID))
 	}
 }
 
@@ -1025,19 +1088,53 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 	})
 }
 
+func isTrustedProxyIP(ip net.IP) bool {
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+}
+
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = strings.TrimSpace(r.RemoteAddr)
 	}
-	// Only trust X-Forwarded-For when the direct peer is loopback or a private-network reverse proxy.
-	if remoteIP := net.ParseIP(host); remoteIP != nil && (remoteIP.IsLoopback() || remoteIP.IsPrivate()) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if idx := strings.IndexByte(xff, ','); idx > 0 {
-				return strings.TrimSpace(xff[:idx])
+	// Only trust forwarding headers when the direct peer is loopback or a private-network reverse proxy.
+	remoteIP := net.ParseIP(host)
+	if !isTrustedProxyIP(remoteIP) {
+		return host
+	}
+
+	// Parse X-Forwarded-For from right to left, skipping trusted loopback/private proxy hops so
+	// attacker-prepended leftmost IPs or malformed headers can never spoof rate-limit buckets.
+	var trustedFallback string
+	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+		joined := strings.Join(xffVals, ",")
+		parts := strings.Split(joined, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if cand == "" {
+				break
 			}
-			return xff
+			ip := net.ParseIP(cand)
+			if ip == nil {
+				break
+			}
+			if !isTrustedProxyIP(ip) {
+				return ip.String()
+			}
+			if trustedFallback == "" || (!ip.IsLoopback() && net.ParseIP(trustedFallback).IsLoopback()) {
+				trustedFallback = ip.String()
+			}
 		}
+	}
+
+	// Fallback to X-Real-IP (validated with net.ParseIP), then trusted private hop, then direct peer.
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if ip := net.ParseIP(xri); ip != nil {
+			return ip.String()
+		}
+	}
+	if trustedFallback != "" {
+		return trustedFallback
 	}
 	return host
 }

@@ -3,8 +3,11 @@
 package sysutil
 
 import (
+	"context"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestWithNoBgUpdaterEnv(t *testing.T) {
@@ -29,5 +32,31 @@ func TestWithNoBgUpdaterEnv(t *testing.T) {
 	}
 	if !slices.Contains(custom, "FOO=bar") {
 		t.Fatalf("expected custom env preserved, got: %v", custom)
+	}
+}
+
+func TestHiddenStreamProcessConcurrentKillWait(t *testing.T) {
+	for i := 0; i < 6; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		hp, err := StartHiddenProcess(ctx, "cmd.exe", []string{"/c", "exit 0"}, "", nil)
+		if err != nil {
+			cancel()
+			t.Fatalf("StartHiddenProcess iter %d: %v", i, err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = hp.Kill()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = hp.Wait()
+		}()
+		wg.Wait()
+		// Subsequent Kill/Wait calls after handles are closed and zeroed must remain safe no-ops.
+		_ = hp.Kill()
+		_ = hp.Wait()
+		cancel()
 	}
 }

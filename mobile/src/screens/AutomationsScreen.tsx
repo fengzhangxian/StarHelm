@@ -45,6 +45,7 @@ export interface AutomationsScreenProps {
   stations: MobileStationOption[];
   repos: RepoEntry[];
   spacePeers?: MobileSpacePeer[];
+  memberAliases?: Record<string, string> | null;
   dingTalkSuggestions: string[];
   online: boolean;
   refreshing: boolean;
@@ -74,6 +75,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
   stations,
   repos,
   spacePeers = [],
+  memberAliases = null,
   dingTalkSuggestions,
   online,
   refreshing,
@@ -370,7 +372,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                   : theme.text3;
             const stLabel = formatStationLabel(rule.stationId, stationNameMap);
             const runHostLabel = rule.runOnHostId
-              ? resolvePeerHostName(rule.runOnHostId, spacePeers)
+              ? resolvePeerHostName(rule.runOnHostId, spacePeers, undefined, memberAliases)
               : '';
             const cbCount = (rule.callbacks || []).filter(c => c.enabled !== false).length;
             const isBusy = busyRuleId === rule.id;
@@ -632,7 +634,9 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
               const stBg = isOk ? theme.okSoft : isErr ? theme.errSoft : theme.accentSoft;
               const stFg = isOk ? theme.ok : isErr ? theme.err : theme.accent;
               const stLbl = isOk ? '已完成' : isErr ? '失败' : '执行中';
-              const runHostLabel = run.hostId ? resolvePeerHostName(run.hostId, spacePeers) : '';
+              const runHostLabel = run.hostId
+                ? resolvePeerHostName(run.hostId, spacePeers, undefined, memberAliases)
+                : '';
               const cbs = run.callbackResults || [];
 
               return (
@@ -868,6 +872,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
         stations={stations}
         repos={repos}
         spacePeers={spacePeers}
+        memberAliases={memberAliases}
         dingTalkSuggestions={dingTalkSuggestions}
         online={online}
         onClose={() => {

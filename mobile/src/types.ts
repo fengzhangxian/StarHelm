@@ -52,6 +52,8 @@ export interface MobilePeerRepoEntry {
 export interface MobileSpacePeer {
   hostId: string;
   hostName: string;
+  customName?: string;
+  role?: string;
   hostPubKey: string;
   online: boolean;
   connectEnabled?: boolean;
@@ -62,6 +64,15 @@ export interface MobileSpacePeer {
   mappedRepos?: string[];
   routes: RouteCandidateInput[];
   lastHeartbeat?: string;
+}
+
+export interface MobileSpaceMember {
+  hostId: string;
+  hostName: string;
+  customName?: string;
+  role?: string;
+  online?: boolean;
+  joinedAt?: string;
 }
 
 export type SyncPeerProfile = MobileSpacePeer;
@@ -82,6 +93,8 @@ export interface MobileSyncSpaceInfo {
   mailboxKind: string;
   relayUrl?: string;
   peers: MobileSpacePeer[];
+  members?: MobileSpaceMember[];
+  memberAliases?: Record<string, string>;
 }
 
 export interface PendingOutboxItem {
@@ -196,6 +209,7 @@ export interface MobileBootstrapData {
   dwsReady?: boolean;
   dwsReason?: string;
   syncSpace?: MobileSyncSpaceInfo;
+  memberAliases?: Record<string, string>;
   calendarHolidays?: Record<string, 'off' | 'work'>;
   serverTimeMs: number;
 }
@@ -257,6 +271,8 @@ export interface MobileTaskSummary {
   ownerHostName?: string;
   targetHostId?: string;
   scheduledDispatchAt?: string;
+  screenBlobSha256?: string;
+  stepsBlobSha256?: string;
   updatedAt: string;
   createdAt: string;
 }
@@ -748,6 +764,8 @@ export interface MobileTaskDetail {
   ownerHostName?: string;
   targetHostId?: string;
   scheduledDispatchAt?: string;
+  screenBlobSha256?: string;
+  stepsBlobSha256?: string;
   description?: string;
   extraNotes?: string;
   st: TaskStatus;

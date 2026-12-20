@@ -1010,6 +1010,17 @@ func (s *Scheduler) isAutomationCurrentlyRunning(ctx context.Context, rule domai
 // onTaskTerminalForAutomation closes the automation execution loop when a task finishes (completed/failed):
 // updates the AutomationRun, fires configured callbacks (Webhook/DingTalk/Notify/Follow-up task),
 // and triggers any event-based automations subscribed to task_completed / task_failed.
+// SetRemoteAutomationTriggerFn registers a callback to forward event-triggered automations
+// pinned to a remote host (rule.RunOnHostID) via peer.runAutomationNow.
+func (s *Scheduler) SetRemoteAutomationTriggerFn(fn func(ctx context.Context, targetHostID, ruleID, syncKey, reason string) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.remoteAutomationTriggerFn = fn
+	s.mu.Unlock()
+}
+
 func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, finalStatus, summary, errMsg string) {
 	if strings.TrimSpace(taskID) == "" || s.quitting.Load() {
 		return
@@ -1094,10 +1105,32 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 			if !strings.EqualFold(strings.TrimSpace(rule.Trigger.EventKind), eventName) {
 				continue
 			}
-			if coord != nil {
-				if s.isTargetedToOtherHost(rule.RunOnHostID) {
+			if coord != nil && s.isTargetedToOtherHost(rule.RunOnHostID) {
+				s.mu.Lock()
+				remoteFn := s.remoteAutomationTriggerFn
+				s.mu.Unlock()
+				if remoteFn == nil {
 					continue
 				}
+				ruleSyncKey := store.ComputeAutomationSyncKey(rule)
+				wbKey := fmt.Sprintf("auto_event:%s:%s:%s", ruleSyncKey, taskKey, eventName)
+				if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+					continue
+				}
+				releaseEv, won := s.acquireShortSyncLease(bgCtx, "auto_ev:"+ruleSyncKey+":"+taskKey+":"+eventName, 30*time.Second)
+				if !won {
+					continue
+				}
+				if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+					releaseEv()
+					continue
+				}
+				evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)
+				if rErr := remoteFn(bgCtx, strings.TrimSpace(rule.RunOnHostID), rule.ID, ruleSyncKey, "event:"+eventName+"\n"+evCtx); rErr == nil {
+					_ = s.store.RecordWritebackSuccess(bgCtx, wbKey, taskID, domain.SourceLocal, rule.ID, eventName)
+				}
+				releaseEv()
+				continue
 			}
 			if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(bgCtx, rule) {
 				continue

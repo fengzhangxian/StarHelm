@@ -188,6 +188,7 @@ type Manager struct {
 	OnMobileDevicePaired func(ctx context.Context, dev domain.PairedMobileDevice)
 	peerClientMu         sync.Mutex
 	peerClient           *PeerClient
+	flushTaskBlobsFn     func(ctx context.Context, taskID string)
 
 	wakeTunnelCh chan struct{}
 	closed       atomic.Bool
@@ -251,6 +252,14 @@ func (m *Manager) SetBootstrapMetaProvider(fn BootstrapMetaProvider) {
 func (m *Manager) SetOnMobileDevicePaired(fn func(ctx context.Context, dev domain.PairedMobileDevice)) {
 	m.mu.Lock()
 	m.OnMobileDevicePaired = fn
+	m.mu.Unlock()
+}
+
+// SetFlushTaskBlobsFn registers an optional synchronous callback invoked during peer.handoffPrepare
+// to flush the task's latest terminal screen and steps blobs before handing off to another host.
+func (m *Manager) SetFlushTaskBlobsFn(fn func(ctx context.Context, taskID string)) {
+	m.mu.Lock()
+	m.flushTaskBlobsFn = fn
 	m.mu.Unlock()
 }
 

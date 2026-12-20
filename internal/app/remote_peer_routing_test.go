@@ -945,19 +945,26 @@ func TestServiceRemoteWorkspaceReviewFallbacksLifecycleAndAutomation(t *testing.
 	callsMu.Unlock()
 
 	abortedTargets := map[string]bool{}
+	shelvedTargets := map[string]bool{}
 	foundAutoOnA := false
 	for _, c := range recorded {
 		if c.Action == "abortTask" {
 			abortedTargets[c.TaskID] = true
 		}
+		if c.Action == "shelveTask" {
+			shelvedTargets[c.TaskID] = true
+		}
 		if c.Action == "runAutomationNow" && c.ID == "auto_on_A" {
 			foundAutoOnA = true
 		}
 	}
-	for _, wantAborted := range []string{"run_close_A", "run_shelve_A", "run_archive_A", "run_delete_A", "run_bclose_A"} {
+	for _, wantAborted := range []string{"run_close_A", "run_archive_A", "run_delete_A", "run_bclose_A"} {
 		if !abortedTargets[wantAborted] {
 			t.Fatalf("expected lifecycle action to send abortTask for %s, got aborted=%+v", wantAborted, abortedTargets)
 		}
+	}
+	if !shelvedTargets["run_shelve_A"] {
+		t.Fatalf("expected shelveTask to forward peer.shelveTask for run_shelve_A, got shelved=%+v", shelvedTargets)
 	}
 	if abortedTargets["rev_close_A"] {
 		t.Fatalf("expected non-active review task NOT to send abortTask, got %+v", abortedTargets)
@@ -2657,5 +2664,251 @@ func TestServiceWidgetCrossHostAndRemoteReleaseFixes(t *testing.T) {
 	}
 	if !mirrorInSnap {
 		t.Fatalf("Defect #4: verify_local_B missing from returned snapshot.tasks")
+	}
+}
+
+func TestTrackF3_ShelvedDiscoveryRemoteMergeMirrorAndOfflineReviewAccept(t *testing.T) {
+	ctx := context.Background()
+
+	// Boot Desktop A (remote execution host).
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	defer stA.Close()
+	portA := reserveFreeLocalPort(t)
+	_, _ = stA.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-A"
+		cc.AllowRelay = false
+		cc.PreferredPort = portA
+		s.Connect = &cc
+		return nil
+	})
+	schedA := scheduler.New(stA, probe.New(), sources.NewSyncer(stA), agents.NewRegistry(), nil, func(string, any) {})
+	var mgrA *connect.Manager
+	mgrA = connect.NewManager(connect.Options{
+		Store:  stA,
+		SnapFn: schedA.Snapshot,
+		ScreenFn: func(_ context.Context, taskID string) (string, uint64) {
+			if taskID == "shelved_on_A" {
+				return "shelved terminal output from Desktop-A", 7
+			}
+			return "", 0
+		},
+		RPCFn: func(_ context.Context, action string, raw json.RawMessage) (any, error) {
+			switch action {
+			case "dispatch":
+				var req domain.DispatchRequest
+				_ = json.Unmarshal(raw, &req)
+				if req.Strategy == "merge" && len(req.TaskIDs) == 2 {
+					return map[string]any{
+						"task": &domain.Task{
+							ID:            "batch_on_A",
+							SyncKey:       "batch:merge_f3_1",
+							Source:        domain.SourceLocal,
+							Title:         "合并批次（2项）",
+							Status:        domain.StatusRunning,
+							StationID:     req.StationID,
+							RepoPath:      `D:\remote-pc-a\repo`,
+							WorkspacePath: `D:\remote-pc-a\wt\batch`,
+							SessionID:     "sess_remote_a",
+							ActiveRunID:   "run_remote_a",
+							Subtasks: []domain.BatchSubtask{
+								{TaskID: "merge_sub_1_A", Title: "Merge Sub 1"},
+								{TaskID: "merge_sub_2_A", Title: "Merge Sub 2"},
+							},
+						},
+					}, nil
+				}
+				return map[string]any{
+					"task": map[string]any{
+						"id":        req.TaskIDs[0],
+						"status":    string(domain.StatusRunning),
+						"phase":     "执行中",
+						"stationId": string(req.StationID),
+					},
+				}, nil
+			case "getTaskScreen":
+				var p struct {
+					TaskID string `json:"taskId"`
+				}
+				_ = json.Unmarshal(raw, &p)
+				if p.TaskID == "shelved_on_A" {
+					return map[string]any{"taskId": p.TaskID, "screen": "shelved terminal output from Desktop-A", "seq": 7, "live": false}, nil
+				}
+				return map[string]any{"taskId": p.TaskID, "screen": "", "seq": 0, "live": false}, nil
+			case "attachBytes":
+				return map[string]any{"attachment": domain.Attachment{ID: "att_remote_1", Name: "spec.txt"}}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		},
+	})
+	defer mgrA.Close()
+	mgrA.OnSettingsChanged(ctx)
+
+	now := time.Now().UTC()
+	for _, tk := range []domain.Task{
+		{ID: "shelved_on_A", SyncKey: "local:f3-shelved", Source: domain.SourceLocal, Title: "Shelved Task", Status: domain.StatusShelved, CreatedAt: now, UpdatedAt: now},
+		{ID: "merge_sub_1_A", SyncKey: "local:f3-merge-1", Source: domain.SourceLocal, Title: "Merge Sub 1", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "merge_sub_2_A", SyncKey: "local:f3-merge-2", Source: domain.SourceLocal, Title: "Merge Sub 2", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "split_1_A", SyncKey: "local:f3-split-1", Source: domain.SourceLocal, Title: "Split 1", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "split_2_A", SyncKey: "local:f3-split-2", Source: domain.SourceLocal, Title: "Split 2", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := stA.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("seed Host A task %s: %v", tk.ID, err)
+		}
+	}
+
+	// Boot Desktop B (viewer/controller).
+	stB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open B: %v", err)
+	}
+	defer stB.Close()
+	portB := reserveFreeLocalPort(t)
+	_, _ = stB.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-B"
+		cc.AllowRelay = false
+		cc.PreferredPort = portB
+		s.Connect = &cc
+		return nil
+	})
+	schedB := scheduler.New(stB, probe.New(), sources.NewSyncer(stB), agents.NewRegistry(), nil, func(string, any) {})
+	svcB := NewService(stB, schedB, nil, nil, true)
+	mgrB := connect.NewManager(connect.Options{Store: stB, RPCFn: svcB.Call, SnapFn: schedB.Snapshot})
+	defer mgrB.Close()
+	mgrB.OnSettingsChanged(ctx)
+	svcB.SetConnectManager(mgrB)
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, _ := mgrB.HostIdentity()
+	connOn := true
+	members := []domain.SyncGroupMember{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+	}
+	coordA := &stubAppSyncCoord{enabled: true, selfHostID: hostAID, selfHostName: "Desktop-A", spaceID: "space_f3"}
+	coordB := &stubAppSyncCoord{
+		enabled: true, selfHostID: hostBID, selfHostName: "Desktop-B", spaceID: "space_f3",
+		status: &domain.SyncStatus{
+			Enabled: true, SpaceID: "space_f3", HostID: hostBID, HostName: "Desktop-B", GroupEpoch: 1, MailboxKind: domain.SyncMailboxRelay,
+			Members: members,
+			Peers: []domain.SyncPeerProfile{
+				{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connOn, ConnectRoutes: []string{mgrA.LocalBridgeURL()}, LastHeartbeat: now},
+			},
+		},
+	}
+	mgrA.SetSyncCoordinator(coordA)
+	mgrB.SetSyncCoordinator(coordB)
+	grp := domain.SyncSpaceGroup{SpaceID: "space_f3", Epoch: 1, Members: members}
+	mgrA.SyncSpaceMembers(ctx, grp)
+	mgrB.SyncSpaceMembers(ctx, grp)
+
+	for _, tk := range []domain.Task{
+		{ID: "shelved_on_B", SyncKey: "local:f3-shelved", Source: domain.SourceLocal, Title: "Shelved Task", Status: domain.StatusShelved, CreatedAt: now, UpdatedAt: now},
+		{ID: "merge_sub_1_B", SyncKey: "local:f3-merge-1", Source: domain.SourceLocal, Title: "Merge Sub 1", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "merge_sub_2_B", SyncKey: "local:f3-merge-2", Source: domain.SourceLocal, Title: "Merge Sub 2", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "split_1_B", SyncKey: "local:f3-split-1", Source: domain.SourceLocal, Title: "Split 1", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "split_2_B", SyncKey: "local:f3-split-2", Source: domain.SourceLocal, Title: "Split 2", Status: domain.StatusInbox, CreatedAt: now, UpdatedAt: now},
+		{ID: "review_offline_B", SyncKey: "local:f3-review-off", Source: domain.SourceLocal, Title: "Finished On A", Status: domain.StatusReview, OwnerHostID: hostAID, OwnerHostName: "Desktop-A", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := stB.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("seed Host B task %s: %v", tk.ID, err)
+		}
+	}
+
+	// 1. Live Bug C: resolveOrDiscoverRemoteTaskOwner discovers shelved task owned by Host A even with empty OwnerHostID & StationID!
+	discovered, ok := svcB.resolveOrDiscoverRemoteTaskOwner(ctx, "shelved_on_B")
+	if !ok || discovered == nil || discovered.OwnerHostID != hostAID {
+		t.Fatalf("expected resolveOrDiscoverRemoteTaskOwner to discover shelved task on Desktop-A, got ok=%v owner=%+v", ok, discovered)
+	}
+	if cachedScr, _ := stB.GetTaskScreen(ctx, "shelved_on_B"); cachedScr != "shelved terminal output from Desktop-A" {
+		t.Fatalf("expected discovered shelved task screen cached locally, got %q", cachedScr)
+	}
+
+	// 2. Auditor 1 P0-3: Remote merge dispatch mirrors batch locally, strips PC A paths/session, remaps subtasks, and archives PC B subtasks!
+	mergePayload, _ := json.Marshal(domain.DispatchRequest{
+		TaskIDs:      []string{"merge_sub_1_B", "merge_sub_2_B"},
+		StationID:    domain.StationClaude,
+		Strategy:     "merge",
+		TargetHostID: hostAID,
+	})
+	mergeRes, err := svcB.Call(ctx, "dispatch", mergePayload)
+	if err != nil {
+		t.Fatalf("remote merge dispatch failed: %v", err)
+	}
+	mergeMap := mergeRes.(map[string]any)
+	mirroredBatch, ok := mergeMap["task"].(*domain.Task)
+	if !ok || mirroredBatch == nil || mirroredBatch.ID != "batch_on_A" {
+		t.Fatalf("expected mirrored *domain.Task id=batch_on_A, got %#v", mergeMap["task"])
+	}
+	if mirroredBatch.RepoPath != "" || mirroredBatch.WorkspacePath != "" || mirroredBatch.SessionID != "" || mirroredBatch.ActiveRunID != "" {
+		t.Fatalf("expected remote machine-specific paths/sessions stripped, got %+v", mirroredBatch)
+	}
+	if mirroredBatch.OwnerHostID != hostAID || mirroredBatch.TargetHostID != hostAID {
+		t.Fatalf("expected batch owned/targeted to Desktop-A, got owner=%q target=%q", mirroredBatch.OwnerHostID, mirroredBatch.TargetHostID)
+	}
+	if len(mirroredBatch.Subtasks) != 2 || mirroredBatch.Subtasks[0].TaskID != "merge_sub_1_B" || mirroredBatch.Subtasks[1].TaskID != "merge_sub_2_B" {
+		t.Fatalf("expected subtasks remapped to local IDs, got %+v", mirroredBatch.Subtasks)
+	}
+	for _, subID := range []string{"merge_sub_1_B", "merge_sub_2_B"} {
+		subTk, _ := stB.GetTaskMeta(ctx, subID)
+		if subTk == nil || subTk.Status != domain.StatusArchived || subTk.ParentBatchID != "batch_on_A" {
+			t.Fatalf("expected local subtask %s archived under batch_on_A, got %+v", subID, subTk)
+		}
+	}
+
+	// 3. Auditor 1 P2-1: Remote split dispatch stamps taskIDs[0] as running and taskIDs[1] as queued!
+	splitPayload, _ := json.Marshal(domain.DispatchRequest{
+		TaskIDs:      []string{"split_1_B", "split_2_B"},
+		StationID:    domain.StationClaude,
+		Strategy:     "split",
+		TargetHostID: hostAID,
+	})
+	if _, err := svcB.Call(ctx, "dispatch", splitPayload); err != nil {
+		t.Fatalf("remote split dispatch failed: %v", err)
+	}
+	sp1, _ := stB.GetTaskMeta(ctx, "split_1_B")
+	sp2, _ := stB.GetTaskMeta(ctx, "split_2_B")
+	if sp1 == nil || sp1.Status != domain.StatusRunning || sp2 == nil || sp2.Status != domain.StatusQueued {
+		t.Fatalf("expected split_1_B=running and split_2_B=queued, got sp1=%+v sp2=%+v", sp1, sp2)
+	}
+
+	// 4. Auditor 1 P0-1: attachBytes deduplicates identical attachment on second call!
+	attReq := json.RawMessage(`{"taskId":"split_1_B","name":"dup.txt","mimeType":"text/plain","dataBase64":"aGVsbG8td29ybGQ=","deliverNow":false}`)
+	// Force local by using incoming peer RPC context.
+	att1Res, err := svcB.Call(connect.WithIncomingPeerRPC(ctx), "attachBytes", attReq)
+	if err != nil {
+		t.Fatalf("attachBytes #1 failed: %v", err)
+	}
+	att2Res, err := svcB.Call(connect.WithIncomingPeerRPC(ctx), "attachBytes", attReq)
+	if err != nil {
+		t.Fatalf("attachBytes #2 failed: %v", err)
+	}
+	a1 := att1Res.(map[string]any)["attachment"].(domain.Attachment)
+	a2 := att2Res.(map[string]any)["attachment"].(domain.Attachment)
+	if a1.ID != a2.ID {
+		t.Fatalf("expected attachBytes deduplication to return same attachment ID, got %q vs %q", a1.ID, a2.ID)
+	}
+	if atts, _ := stB.ListAttachments(ctx, "split_1_B"); len(atts) != 1 {
+		t.Fatalf("expected 1 attachment row after duplicate attachBytes, got %d", len(atts))
+	}
+
+	// 5. Auditor 1 P1-1: Offline reviewAccept falls back to local ReviewAcceptWithSubtaskStatuses & clears OwnerHostID!
+	coordB.mu.Lock()
+	coordB.status.Peers[0].Online = false
+	coordB.mu.Unlock()
+
+	if _, err := svcB.Call(ctx, "reviewAccept", json.RawMessage(`{"taskId":"review_offline_B","writeback":false,"note":"offline accept ok"}`)); err != nil {
+		t.Fatalf("offline reviewAccept fallback failed: %v", err)
+	}
+	accTk, _ := stB.GetTaskMeta(ctx, "review_offline_B")
+	if accTk == nil || accTk.Status != domain.StatusDone || accTk.OwnerHostID != "" {
+		t.Fatalf("expected offline reviewAccept to mark task done & clear OwnerHostID, got %+v", accTk)
 	}
 }

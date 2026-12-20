@@ -56,7 +56,11 @@ type Scheduler struct {
 	promotePending        atomic.Bool // coalesces concurrent PromoteQueue triggers so AbortTask never deadlocks on promoteMu
 	writebackMu           sync.Mutex     // serializes ReviewAccept remote writebacks against double-click races
 	remoteWBWG            sync.WaitGroup // tracks in-flight async UpdateRemoteTask goroutines for clean shutdown flush
-	mediaLocks            sync.Map    // "taskID:mediaID" -> *sync.Mutex (deduplicates concurrent downloads)
+	mediaLocks            [64]sync.Mutex // FNV-32a striped locks for media/blob download deduplication
+	blobHydrateMu         sync.Mutex
+	hydratedScreenSHA     map[string]string
+	hydratedStepsSHA      map[string]string
+	blobFailUntil         map[string]time.Time
 	screenEmitLocks       sync.Map    // taskID -> *sync.Mutex (serializes per-task screen delta & seq emission)
 	splitRetryInFlight    sync.Map    // "parentID:childID" -> struct{} (prevents concurrent double-retry on Yunxiao)
 	autoDraftCancels      sync.Map    // requestID -> *draftCancelEntry (explicit cancellation for AI automation draft generation)
@@ -107,7 +111,8 @@ type Scheduler struct {
 	privilegeNoticeFn     func() *domain.DesktopPrivilegeNotice
 	codeReviewStatsFn     func(context.Context) *domain.CodeReviewSummaryStats
 	connectStatusFn       func(context.Context) *domain.ConnectStatus
-	onWidgetRefreshHint   func(reason string)
+	onWidgetRefreshHint       func(reason string)
+	remoteAutomationTriggerFn func(ctx context.Context, targetHostID, ruleID, syncKey, reason string) error
 	syncCoord             domain.SyncCoordinator
 	taskLeases            map[string]*domain.SyncLeaseToken
 	taskLeaseCancels      map[string]context.CancelFunc
@@ -1468,13 +1473,14 @@ func (s *Scheduler) GetLiveOrStoredScreenWithSeq(ctx context.Context, taskID str
 	if scr == "" {
 		scr = s.liveScreens[taskID]
 	}
+	hasLiveMem := scr != ""
 	s.mu.Unlock()
 	if scr == "" && s.store != nil {
 		if dbScr, err := s.store.GetTaskScreen(ctx, taskID); err == nil {
 			scr = dbScr
 		}
 	}
-	if scr == "" {
+	if !hasLiveMem {
 		if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, taskID); ok && hydrated != "" {
 			scr = hydrated
 		}
@@ -1503,6 +1509,7 @@ func (s *Scheduler) GetLiveOrStoredScreenReadOnly(ctx context.Context, taskID st
 	if scr == "" {
 		scr = s.liveScreens[taskID]
 	}
+	hasLiveMem := scr != ""
 	seq := s.lastSentSeq[taskID]
 	s.mu.Unlock()
 	if scr == "" && s.store != nil {
@@ -1510,7 +1517,7 @@ func (s *Scheduler) GetLiveOrStoredScreenReadOnly(ctx context.Context, taskID st
 			scr = dbScr
 		}
 	}
-	if scr == "" {
+	if !hasLiveMem {
 		if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, taskID); ok && hydrated != "" {
 			scr = hydrated
 		}
@@ -2620,8 +2627,7 @@ func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []d
 
 // EnsureSourceMediaLocal ensures a remote Yunxiao/Dida/DingTalk image or file attachment is downloaded to local disk cache.
 func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID string) (domain.SourceMedia, error) {
-	lockVal, _ := s.mediaLocks.LoadOrStore(taskID+":"+mediaID, &sync.Mutex{})
-	ml := lockVal.(*sync.Mutex)
+	ml := s.mediaLockFor(taskID + ":" + mediaID)
 	ml.Lock()
 	defer ml.Unlock()
 
@@ -7314,13 +7320,17 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 				if scr != "" {
 					_ = s.store.SaveTaskScreen(ctx, t.ID, scr)
 				}
+				keepDetached := h != nil && h.Detachable() && h.SessionID() != "" && (pausedStation == domain.StationOrca || pausedStation == domain.StationT3Code)
 				if h != nil {
 					// Keep Orca & T3 Code desktop sessions alive on auto-pause; abort direct CLI child processes while preserving sessionID on disk.
-					if h.Detachable() && h.SessionID() != "" && (pausedStation == domain.StationOrca || pausedStation == domain.StationT3Code) {
+					if keepDetached {
 						_ = h.Detach()
 					} else {
 						_ = h.Abort()
 					}
+				}
+				if !keepDetached {
+					s.closeManagedPTY(ctx, t.ID)
 				}
 				if isAutoTask {
 					_, _ = s.store.AppendStep(ctx, domain.StepEvent{
@@ -7375,14 +7385,17 @@ func (s *Scheduler) TaskDetail(ctx context.Context, taskID string) (*domain.Task
 		t.LiveScreen = pScr
 	} else if lScr != "" {
 		t.LiveScreen = agents.CleanOrcaStartupPreamble(lScr)
-	} else if t.LiveScreen != "" {
-		t.LiveScreen = agents.CleanOrcaStartupPreamble(t.LiveScreen)
-	} else if strings.TrimSpace(t.ScreenBlobSHA256) != "" {
-		if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, t.ID); ok && hydrated != "" {
-			t.LiveScreen = agents.CleanOrcaStartupPreamble(hydrated)
+	} else {
+		if strings.TrimSpace(t.ScreenBlobSHA256) != "" {
+			if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, t.ID); ok && hydrated != "" {
+				t.LiveScreen = hydrated
+			}
+		}
+		if t.LiveScreen != "" {
+			t.LiveScreen = agents.CleanOrcaStartupPreamble(t.LiveScreen)
 		}
 	}
-	if len(t.Steps) == 0 && strings.TrimSpace(t.StepsBlobSHA256) != "" {
+	if strings.TrimSpace(t.StepsBlobSHA256) != "" && (len(t.Steps) == 0 || s.isOwnedByOtherHost(t.OwnerHostID) || s.hasHydratedStepsSHA(t.ID)) {
 		if hydratedSteps, ok := s.HydrateTaskStepsFromBlob(ctx, t.ID); ok && len(hydratedSteps) > 0 {
 			t.Steps = hydratedSteps
 		}
@@ -8465,7 +8478,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 			}
 		}
 		for _, att := range atts {
-			if strings.TrimSpace(att.StoredPath) != "" {
+			if strings.TrimSpace(att.StoredPath) != "" || strings.TrimSpace(att.BlobSHA256) != "" {
 				_, _, _ = s.workspace.CopyAttachment(ctx, batch.ID, att)
 			}
 		}
@@ -12279,13 +12292,7 @@ func (s *Scheduler) archiveTaskQuiet(ctx context.Context, taskID string) error {
 		delete(s.termBurstSID, taskID)
 		delete(s.termSendMu, taskID)
 	}
-	mediaPrefix := taskID + ":"
-	s.mediaLocks.Range(func(k, _ any) bool {
-		if ks, ok := k.(string); ok && (ks == taskID || strings.HasPrefix(ks, mediaPrefix)) {
-			s.mediaLocks.Delete(k)
-		}
-		return true
-	})
+	s.clearTaskBlobHydrationState(taskID)
 	s.mu.Unlock()
 	s.closeDesktopSessionForTask(ctx, *updated)
 	// Batch subtask handling on archive:
@@ -12746,13 +12753,7 @@ func (s *Scheduler) deleteTaskCore(ctx context.Context, taskID string) (*domain.
 		delete(s.termBurstSID, taskID)
 		delete(s.termSendMu, taskID)
 	}
-	mediaPrefix := taskID + ":"
-	s.mediaLocks.Range(func(k, _ any) bool {
-		if ks, ok := k.(string); ok && (ks == taskID || strings.HasPrefix(ks, mediaPrefix)) {
-			s.mediaLocks.Delete(k)
-		}
-		return true
-	})
+	s.clearTaskBlobHydrationState(taskID)
 	s.mu.Unlock()
 
 	s.closeDesktopSessionForTask(ctx, *deleted)

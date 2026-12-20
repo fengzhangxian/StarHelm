@@ -1471,10 +1471,10 @@ func (s *Store) commitTxWith(tx *sql.Tx, postCommit func()) error {
 		s.commitOrderMu.Unlock()
 		return err
 	}
-	s.bumpMutation()
 	if postCommit != nil {
 		postCommit()
 	}
+	s.bumpMutation()
 	s.commitOrderMu.Unlock()
 	if pending {
 		s.syncMu.RLock()
@@ -1584,7 +1584,7 @@ func (s *Store) MarkSyncOpsUploaded(ctx context.Context, opIDs []string) error {
 			}
 		}
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 // CountPendingSyncOps returns the number of locally queued sync_ops waiting for upload.
@@ -1640,7 +1640,8 @@ func isKnownSyncOpSchema(entityType, entityKey, field string) bool {
 		return field == "session" || strings.HasPrefix(field, "msg:")
 	case "setting":
 		if entityKey == "app_settings" {
-			return field == "credentials" || sharedAppSettingsKeySet[field]
+			_, isAlias := parseSyncMemberAliasField(field)
+			return field == "credentials" || sharedAppSettingsKeySet[field] || isAlias
 		}
 		if strings.HasPrefix(entityKey, "kv:") {
 			kvKey := strings.TrimSpace(strings.TrimPrefix(entityKey, "kv:"))
@@ -2110,12 +2111,18 @@ ON CONFLICT(repo_canonical_id) DO UPDATE SET
 	wip_branch_mode = excluded.wip_branch_mode,
 	updated_at = excluded.updated_at
 `, m.RepoCanonicalID, m.RepoName, m.LocalPath, m.WIPBranchMode, m.UpdatedAt.UTC().Format(time.RFC3339Nano))
+	if err == nil {
+		s.bumpMutation()
+	}
 	return err
 }
 
 // DeleteLocalRepoMapping deletes a local repository mapping by its canonical ID.
 func (s *Store) DeleteLocalRepoMapping(ctx context.Context, repoCanonicalID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM local_repo_mappings WHERE repo_canonical_id = ?`, strings.TrimSpace(repoCanonicalID))
+	if err == nil {
+		s.bumpMutation()
+	}
 	return err
 }
 
@@ -2259,6 +2266,56 @@ var sharedAppSettingsKeySet = func() map[string]bool {
 	}
 	return m
 }()
+
+const (
+	syncMemberAliasFieldPrefix = "sync_member_alias:"
+	syncMemberAliasMaxRunes    = 32
+)
+
+func parseSyncMemberAliasField(field string) (string, bool) {
+	if !strings.HasPrefix(field, syncMemberAliasFieldPrefix) {
+		return "", false
+	}
+	hid := strings.TrimSpace(strings.TrimPrefix(field, syncMemberAliasFieldPrefix))
+	if hid == "" {
+		return "", false
+	}
+	return hid, true
+}
+
+func normalizeSyncMemberAlias(customName string) string {
+	cleaned := strings.Join(strings.Fields(customName), " ")
+	if cleaned == "" {
+		return ""
+	}
+	runes := []rune(cleaned)
+	if len(runes) > syncMemberAliasMaxRunes {
+		cleaned = strings.TrimSpace(string(runes[:syncMemberAliasMaxRunes]))
+	}
+	return cleaned
+}
+
+func canonicalizeSyncMemberAliases(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		hk := strings.TrimSpace(k)
+		if hk == "" {
+			continue
+		}
+		hv := normalizeSyncMemberAlias(v)
+		if hv == "" {
+			continue
+		}
+		out[hk] = hv
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 type syncedCredentialsBundle struct {
 	DidaToken          string            `json:"didaToken,omitempty"`
@@ -3544,6 +3601,7 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 	}
 	var prevShared map[string]string
 	var prevCreds syncedCredentialsBundle
+	var prevAliases map[string]string
 	prevSyncCreds := false
 	hasPrev := strings.TrimSpace(prevRaw) != ""
 	if hasPrev {
@@ -3551,6 +3609,7 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 			prevShared = extractSharedSettingsMap(prevCfg)
 			prevCreds = extractCredentialsBundle(prevCfg)
 			prevSyncCreds = prevCfg.EffectiveSyncConfig().SyncCredentials
+			prevAliases = canonicalizeSyncMemberAliases(prevCfg.SyncMemberAliases)
 		}
 	}
 	curShared := extractSharedSettingsMap(cfg)
@@ -3603,6 +3662,58 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 				Field:      depKey,
 				OpKind:     "set",
 				ValueJSON:  val,
+				CreatedAt:  now,
+			})
+		}
+	}
+	// Per-member LWW CRDT sync for custom space member names (sync_member_alias:<hostId>).
+	curAliases := canonicalizeSyncMemberAliases(cfg.SyncMemberAliases)
+	if len(prevAliases) > 0 || len(curAliases) > 0 {
+		aliasKeys := make([]string, 0, len(prevAliases)+len(curAliases))
+		seen := make(map[string]bool, len(prevAliases)+len(curAliases))
+		for hid := range prevAliases {
+			if !seen[hid] {
+				seen[hid] = true
+				aliasKeys = append(aliasKeys, hid)
+			}
+		}
+		for hid := range curAliases {
+			if !seen[hid] {
+				seen[hid] = true
+				aliasKeys = append(aliasKeys, hid)
+			}
+		}
+		sort.Strings(aliasKeys)
+		hasCaseInsensitiveAliasKey := func(m map[string]string, target string) bool {
+			for k := range m {
+				if strings.EqualFold(k, target) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, hid := range aliasKeys {
+			prevVal := prevAliases[hid]
+			curVal := curAliases[hid]
+			if hasPrev && prevVal == curVal {
+				continue
+			}
+			if !hasPrev && curVal == "" {
+				continue
+			}
+			if curVal == "" && hasCaseInsensitiveAliasKey(curAliases, hid) {
+				continue
+			}
+			hlc := nextHLC()
+			ops = append(ops, domain.SyncOp{
+				OpID:       s.nextOpID(hlc, hostID),
+				HLC:        hlc,
+				HostID:     hostID,
+				EntityType: "setting",
+				EntityKey:  "app_settings",
+				Field:      syncMemberAliasFieldPrefix + hid,
+				OpKind:     "set",
+				ValueJSON:  marshalJSONString(curVal),
 				CreatedAt:  now,
 			})
 		}
@@ -6782,6 +6893,17 @@ ON CONFLICT(id) DO UPDATE SET task_id = excluded.task_id, run_id = excluded.run_
 		if t.ScheduledDispatch != nil {
 			effect.hasPendingScheduleOrShelve = true
 		}
+	case "owner_host_id":
+		if hadExisting {
+			s.syncMu.RLock()
+			localHostID := strings.TrimSpace(s.syncHostID)
+			s.syncMu.RUnlock()
+			newOwner := strings.TrimSpace(t.OwnerHostID)
+			isActive := t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusQueued
+			if isActive && newOwner != "" && !strings.EqualFold(newOwner, localHostID) {
+				effect.terminatedTaskID = t.ID
+			}
+		}
 	case "lifecycle_bundle":
 		if (t.Status == domain.StatusShelved && t.ShelvedUntil != nil && !t.ShelvedUntil.IsZero()) ||
 			(t.ScheduledDispatchAt != nil && !t.ScheduledDispatchAt.IsZero()) {
@@ -7045,7 +7167,11 @@ func (s *Store) applyRemoteAutomationOpTx(ctx context.Context, tx *sql.Tx, syncK
 			rule.ID = existingID
 			var prev domain.AutomationRule
 			if json.Unmarshal([]byte(existingRaw), &prev) == nil {
-				rule.RepoPath = prev.RepoPath
+				if rule.IsCodeTask && strings.EqualFold(strings.TrimSpace(rule.RepoCanonicalID), strings.TrimSpace(prev.RepoCanonicalID)) {
+					rule.RepoPath = prev.RepoPath
+				} else {
+					rule.RepoPath = ""
+				}
 			}
 		}
 		if rule.ID == "" {
@@ -7806,6 +7932,58 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 					cache.appSettings.lastNowStr = nowStr
 					return true, false, true, nil
 				}
+			}
+			_, err = tx.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+`, string(b), nowStr)
+			return err == nil, false, err == nil, err
+		}
+
+		if aliasHostID, isAlias := parseSyncMemberAliasField(op.Field); isAlias {
+			var aliasVal string
+			trimmedJSON := strings.TrimSpace(op.ValueJSON)
+			if trimmedJSON != "" && trimmedJSON != "null" {
+				if uErr := json.Unmarshal([]byte(trimmedJSON), &aliasVal); uErr != nil {
+					return false, false, false, uErr
+				}
+			}
+			aliasVal = normalizeSyncMemberAlias(aliasVal)
+
+			m := loadCachedAppSettingsMapTx(ctx, tx, cache)
+			aliases := map[string]string{}
+			if prevRaw, ok := m["syncMemberAliases"]; ok && len(prevRaw) > 0 && strings.TrimSpace(string(prevRaw)) != "null" {
+				_ = json.Unmarshal(prevRaw, &aliases)
+			}
+			if aliases == nil {
+				aliases = map[string]string{}
+			}
+			for k := range aliases {
+				if strings.EqualFold(strings.TrimSpace(k), aliasHostID) {
+					delete(aliases, k)
+				}
+			}
+			if aliasVal != "" {
+				aliases[aliasHostID] = aliasVal
+			}
+			if len(aliases) == 0 {
+				delete(m, "syncMemberAliases")
+			} else {
+				b, mErr := json.Marshal(aliases)
+				if mErr != nil {
+					return false, false, false, mErr
+				}
+				m["syncMemberAliases"] = b
+			}
+			if cache != nil && cache.appSettings != nil {
+				cache.appSettings.rawMap = m
+				cache.appSettings.dirty = true
+				cache.appSettings.lastNowStr = nowStr
+				return true, false, true, nil
+			}
+			b, mErr := json.Marshal(m)
+			if mErr != nil {
+				return false, false, false, mErr
 			}
 			_, err = tx.ExecContext(ctx, `
 INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
@@ -8741,6 +8919,34 @@ ORDER BY updated_at DESC, run_id DESC`)
 						ValueJSON:  val,
 						CreatedAt:  opTS,
 					})
+				}
+				if aliases := canonicalizeSyncMemberAliases(cfg.SyncMemberAliases); len(aliases) > 0 {
+					aliasHostIDs := make([]string, 0, len(aliases))
+					for hid := range aliases {
+						aliasHostIDs = append(aliasHostIDs, hid)
+					}
+					sort.Strings(aliasHostIDs)
+					for _, hid := range aliasHostIDs {
+						field := syncMemberAliasFieldPrefix + hid
+						opTS := ts
+						hlc := recordedFieldHLC("setting", "app_settings", field)
+						if hlc == "" {
+							hlc = nextHistorical(ts)()
+						} else {
+							opTS = parseHLCTimeOrFallback(hlc, ts)
+						}
+						out = append(out, domain.SyncOp{
+							OpID:       s.nextOpID(hlc, hostID),
+							HLC:        hlc,
+							HostID:     hostID,
+							EntityType: "setting",
+							EntityKey:  "app_settings",
+							Field:      field,
+							OpKind:     "set",
+							ValueJSON:  marshalJSONString(aliases[hid]),
+							CreatedAt:  opTS,
+						})
+					}
 				}
 				if s.isSyncCredentialsEnabledTx(ctx, tx, &cfg) {
 					opTS := ts

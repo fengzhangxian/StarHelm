@@ -17,6 +17,7 @@ import {
   formatPeerLoadLabel,
   pickValidStationIdForPeer,
   resolveEffectiveStationsForPeer,
+  resolvePeerHostName,
   resolvePeerRepoEntries,
 } from '../utils/dispatchHelpers';
 import type { MobileBootstrapData, MobileSpacePeer, MobileTaskSummary } from '../types';
@@ -70,6 +71,7 @@ export function DispatchSheet({
     () => bootstrap?.syncSpace?.peers || [],
     [bootstrap?.syncSpace?.peers],
   );
+  const memberAliases = bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null;
   const primaryTask = tasks[0] || null;
   const isBatch = tasks.length > 1;
   const taskKey = tasks.map(t => t.id).join(',');
@@ -309,7 +311,7 @@ export function DispatchSheet({
                       ]}
                       numberOfLines={1}
                     >
-                      {peer.hostName}
+                      {resolvePeerHostName(peer.hostId, spacePeers, peer.hostName, memberAliases)}
                     </Text>
                     <Text
                       style={{

@@ -8,7 +8,7 @@ import { usePreviewActions } from '../context/PreviewContext';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { formatLocalYMD, parseLocalQuickInput } from '../widget/widgetSync';
 import { recommendDispatchHost } from '../transport/spaceRouter';
-import { formatPeerLoadLabel } from '../utils/dispatchHelpers';
+import { formatPeerLoadLabel, resolvePeerHostName } from '../utils/dispatchHelpers';
 import type { MobileSpacePeer } from '../types';
 import type { ThemePalette } from '../theme';
 
@@ -39,6 +39,7 @@ interface QuickCreateSheetProps {
   connected?: boolean;
   canDispatch?: boolean;
   spacePeers?: MobileSpacePeer[];
+  memberAliases?: Record<string, string> | null;
   presetDue?: string;
   onClose: () => void;
   onCreate: (payload: QuickCreatePayload) => Promise<void>;
@@ -65,6 +66,7 @@ export function QuickCreateSheet({
   connected = true,
   canDispatch = false,
   spacePeers = [],
+  memberAliases = null,
   presetDue = '',
   onClose,
   onCreate,
@@ -616,7 +618,7 @@ export function QuickCreateSheet({
                     }}
                     numberOfLines={1}
                   >
-                    {peer.hostName}
+                    {resolvePeerHostName(peer.hostId, spacePeers, peer.hostName, memberAliases)}
                   </Text>
                   <Text
                     style={{

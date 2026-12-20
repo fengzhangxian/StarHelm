@@ -254,12 +254,291 @@ func (s *Service) resolveLocalRepoPathByCanonicalID(ctx context.Context, canonic
 	return ""
 }
 
+// pushHotOpsToPeer best-effort flushes pending local SyncOps directly to targetHostID
+// so freshly created tasks or schedule mutations arrive on the peer before follow-up RPCs.
+func (s *Service) pushHotOpsToPeer(ctx context.Context, targetHostID string) {
+	if s == nil || s.store == nil || strings.TrimSpace(targetHostID) == "" {
+		return
+	}
+	connMgr := s.currentConnectManager()
+	if connMgr == nil {
+		return
+	}
+	pending, err := s.store.ListPendingSyncOps(ctx, 500)
+	if err != nil || len(pending) == 0 {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, _ = connMgr.PushHotOpsToPeer(pCtx, targetHostID, pending)
+}
+
+// ensureTasksAndAttachmentsSyncedToPeer synchronously flushes pending local sync ops to targetHostID
+// and pushes any locally staged attachments (up to 20MB each) via peer.attachBytes before remote dispatch.
+func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, targetHostID string, taskIDs, syncKeys []string) {
+	if s == nil || strings.TrimSpace(targetHostID) == "" {
+		return
+	}
+	s.pushHotOpsToPeer(ctx, targetHostID)
+	if s.store == nil || len(taskIDs) == 0 {
+		return
+	}
+	const maxDirectPushAttachmentBytes = 20 * 1024 * 1024
+	seenTask := make(map[string]bool, len(taskIDs))
+	for i, rawID := range taskIDs {
+		tid := strings.TrimSpace(rawID)
+		if tid == "" || seenTask[tid] {
+			continue
+		}
+		seenTask[tid] = true
+		atts, err := s.store.ListAttachments(ctx, tid)
+		if err != nil || len(atts) == 0 {
+			continue
+		}
+		sk := ""
+		if i < len(syncKeys) {
+			sk = strings.TrimSpace(syncKeys[i])
+		}
+		if sk == "" {
+			sk = s.resolveTaskSyncKey(ctx, tid, nil)
+		}
+		for _, att := range atts {
+			p := strings.TrimSpace(att.StoredPath)
+			if p == "" {
+				continue
+			}
+			info, stErr := os.Stat(p)
+			if stErr != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxDirectPushAttachmentBytes {
+				continue
+			}
+			data, rErr := os.ReadFile(p)
+			if rErr != nil || len(data) == 0 || int64(len(data)) > maxDirectPushAttachmentBytes {
+				continue
+			}
+			blobSHA := strings.TrimSpace(att.BlobSHA256)
+			if blobSHA == "" {
+				sum := sha256.Sum256(data)
+				blobSHA = hex.EncodeToString(sum[:])
+			}
+			_, _ = s.callRemoteOwnerAction(ctx, targetHostID, "peer.attachBytes", map[string]any{
+				"taskId":     tid,
+				"syncKey":    sk,
+				"name":       att.Name,
+				"mimeType":   att.MimeType,
+				"dataBase64": base64.StdEncoding.EncodeToString(data),
+				"blobSha256": blobSHA,
+				"deliverNow": false,
+			}, 25*time.Second)
+		}
+	}
+}
+
+// dedupeOrMaterializeLocalAttachment checks whether taskID already has a matching attachment
+// (by non-empty BlobSHA256 or Name+SizeBytes) so peer.attachBytes / attachBytes never creates duplicates.
+// If the DB record exists from CRDT sync but its local file is missing, it materializes the bytes onto disk.
+func (s *Service) dedupeOrMaterializeLocalAttachment(
+	ctx context.Context,
+	taskID, name, mimeType, dataBase64, blobSHA string,
+	deliverNow bool,
+) (domain.Attachment, bool, error) {
+	if s == nil || s.store == nil || deliverNow || strings.TrimSpace(taskID) == "" {
+		return domain.Attachment{}, false, nil
+	}
+	existing, err := s.store.ListAttachments(ctx, taskID)
+	if err != nil || len(existing) == 0 {
+		return domain.Attachment{}, false, nil
+	}
+	cleanB64 := strings.TrimSpace(dataBase64)
+	if idx := strings.Index(cleanB64, ";base64,"); idx >= 0 {
+		cleanB64 = cleanB64[idx+len(";base64,"):]
+	}
+	var decoded []byte
+	if cleanB64 != "" {
+		if b, dErr := base64.StdEncoding.DecodeString(cleanB64); dErr == nil {
+			decoded = b
+		} else if b2, dErr2 := base64.RawStdEncoding.DecodeString(cleanB64); dErr2 == nil {
+			decoded = b2
+		}
+	}
+	rawSize := int64(len(decoded))
+	reqSHA := strings.ToLower(strings.TrimSpace(blobSHA))
+	if reqSHA == "" && len(decoded) > 0 {
+		sum := sha256.Sum256(decoded)
+		reqSHA = hex.EncodeToString(sum[:])
+	}
+	cleanName := strings.TrimSpace(name)
+	for _, ex := range existing {
+		shaMatch := reqSHA != "" && strings.TrimSpace(ex.BlobSHA256) != "" && strings.EqualFold(strings.TrimSpace(ex.BlobSHA256), reqSHA)
+		nameSizeMatch := cleanName != "" && strings.EqualFold(strings.TrimSpace(ex.Name), cleanName) && rawSize > 0 && ex.SizeBytes == rawSize
+		if !shaMatch && !nameSizeMatch {
+			continue
+		}
+		if p := strings.TrimSpace(ex.StoredPath); p != "" {
+			if info, stErr := os.Stat(p); stErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				return ex, true, nil
+			}
+		}
+		if len(decoded) > 0 && s.sched != nil {
+			mat, mErr := s.sched.MaterializeAttachmentBytes(ctx, ex, decoded)
+			if mErr == nil {
+				return mat, true, nil
+			}
+		}
+		return ex, true, nil
+	}
+	return domain.Attachment{}, false, nil
+}
+
+// mirrorRemoteMergedBatchLocally saves a remote peer's newly merged batch task into this host's store
+// under OriginRemoteSync (clearing remote machine-specific paths/sessions and remapping subtasks to local IDs)
+// and quietly archives this host's merged source tasks so the UI reflects the batch immediately.
+func (s *Service) mirrorRemoteMergedBatchLocally(
+	ctx context.Context,
+	rawTask any,
+	localTaskIDs, syncKeys []string,
+	targetHostID, targetHostName string,
+) (*domain.Task, bool) {
+	if s == nil || s.store == nil || rawTask == nil || strings.TrimSpace(targetHostID) == "" {
+		return nil, false
+	}
+	var batch domain.Task
+	switch v := rawTask.(type) {
+	case *domain.Task:
+		if v == nil {
+			return nil, false
+		}
+		batch = *v
+	case domain.Task:
+		batch = v
+	default:
+		b, err := json.Marshal(rawTask)
+		if err != nil {
+			return nil, false
+		}
+		if err := json.Unmarshal(b, &batch); err != nil {
+			return nil, false
+		}
+	}
+	batch.ID = strings.TrimSpace(batch.ID)
+	if batch.ID == "" {
+		return nil, false
+	}
+	if sk := strings.TrimSpace(batch.SyncKey); sk != "" {
+		if existingID, err := s.store.ResolveTaskIDBySyncKey(ctx, sk); err == nil && strings.TrimSpace(existingID) != "" {
+			batch.ID = strings.TrimSpace(existingID)
+		}
+	}
+	// Strip remote machine-specific execution paths and session identifiers.
+	batch.RepoPath = ""
+	batch.WorkspacePath = ""
+	batch.SessionID = ""
+	batch.ActiveRunID = ""
+	batch.OrcaSessionID = ""
+	batch.OrcaPaneKey = ""
+	batch.OwnerHostID = targetHostID
+	batch.OwnerHostName = fallbackNonEmpty(targetHostName, targetHostID)
+	batch.TargetHostID = targetHostID
+	if batch.Source == "" {
+		batch.Source = domain.SourceLocal
+	}
+	now := time.Now().UTC()
+	if batch.CreatedAt.IsZero() {
+		batch.CreatedAt = now
+	}
+	if batch.UpdatedAt.IsZero() {
+		batch.UpdatedAt = now
+	}
+
+	// Build lookup tables for remapping remote subtask IDs to local task IDs.
+	localSet := make(map[string]bool, len(localTaskIDs))
+	localTitles := make(map[string]string, len(localTaskIDs))
+	cleanLocalIDs := make([]string, 0, len(localTaskIDs))
+	for _, rawID := range localTaskIDs {
+		tid := strings.TrimSpace(rawID)
+		if tid == "" || localSet[tid] {
+			continue
+		}
+		localSet[tid] = true
+		cleanLocalIDs = append(cleanLocalIDs, tid)
+		if meta, err := s.store.GetTaskMeta(ctx, tid); err == nil && meta != nil {
+			localTitles[tid] = strings.TrimSpace(meta.Title)
+		}
+	}
+	usedLocal := make(map[string]bool, len(cleanLocalIDs))
+	for i := range batch.Subtasks {
+		subID := strings.TrimSpace(batch.Subtasks[i].TaskID)
+		if localSet[subID] {
+			usedLocal[subID] = true
+			continue
+		}
+		if subID != "" {
+			if resolved, err := s.store.ResolveTaskIDBySyncKey(ctx, subID); err == nil && strings.TrimSpace(resolved) != "" {
+				batch.Subtasks[i].TaskID = strings.TrimSpace(resolved)
+				usedLocal[batch.Subtasks[i].TaskID] = true
+				continue
+			}
+		}
+		if i < len(syncKeys) && strings.TrimSpace(syncKeys[i]) != "" {
+			if resolved, err := s.store.ResolveTaskIDBySyncKey(ctx, strings.TrimSpace(syncKeys[i])); err == nil && strings.TrimSpace(resolved) != "" && !usedLocal[strings.TrimSpace(resolved)] {
+				batch.Subtasks[i].TaskID = strings.TrimSpace(resolved)
+				usedLocal[batch.Subtasks[i].TaskID] = true
+				continue
+			}
+		}
+		subTitle := strings.TrimSpace(batch.Subtasks[i].Title)
+		matched := false
+		if subTitle != "" {
+			for _, lid := range cleanLocalIDs {
+				if !usedLocal[lid] && localTitles[lid] == subTitle {
+					batch.Subtasks[i].TaskID = lid
+					usedLocal[lid] = true
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched && i < len(cleanLocalIDs) && !usedLocal[cleanLocalIDs[i]] {
+			batch.Subtasks[i].TaskID = cleanLocalIDs[i]
+			usedLocal[cleanLocalIDs[i]] = true
+		}
+	}
+
+	rCtx := store.WithWriteOrigin(ctx, store.OriginRemoteSync)
+	if err := s.store.SaveTask(rCtx, batch); err != nil {
+		return nil, false
+	}
+	for _, tid := range cleanLocalIDs {
+		if tid == batch.ID {
+			continue
+		}
+		_, _ = s.store.UpdateTaskQuiet(rCtx, tid, func(cur *domain.Task) (bool, error) {
+			changed := false
+			if cur.Status != domain.StatusArchived {
+				cur.Status = domain.StatusArchived
+				changed = true
+			}
+			if cur.ParentBatchID != batch.ID {
+				cur.ParentBatchID = batch.ID
+				changed = true
+			}
+			return changed, nil
+		})
+	}
+	s.triggerFastPeerSyncPull()
+	s.emitStateChanged()
+	if saved, err := s.store.GetTaskMeta(ctx, batch.ID); err == nil && saved != nil {
+		return saved, true
+	}
+	return &batch, true
+}
+
 // stampLocalTasksAfterRemoteDispatch immediately updates local task ownership & dispatch status
 // via UpdateTaskQuiet after a remote peer accepts dispatch, so the UI immediately renders the
 // remote host badge & live terminal without waiting for the next sync cycle.
 func (s *Service) stampLocalTasksAfterRemoteDispatch(
 	ctx context.Context,
 	taskIDs []string,
+	strategy string,
 	targetHostID, targetHostName string,
 	stationID domain.StationID,
 	respData any,
@@ -298,14 +577,16 @@ func (s *Service) stampLocalTasksAfterRemoteDispatch(
 		effStation = remoteStation
 	}
 	effName := fallbackNonEmpty(targetHostName, targetHostID)
+	isMultiSplit := strings.EqualFold(strings.TrimSpace(strategy), "split") && len(taskIDs) > 1
 	seen := make(map[string]bool, len(taskIDs))
 	anyChanged := false
-	for _, rawID := range taskIDs {
+	for idx, rawID := range taskIDs {
 		tid := strings.TrimSpace(rawID)
 		if tid == "" || seen[tid] {
 			continue
 		}
 		seen[tid] = true
+		useRemoteStatus := !isMultiSplit || idx == 0
 		_, _ = s.store.UpdateTaskQuiet(ctx, tid, func(cur *domain.Task) (bool, error) {
 			changed := false
 			if cur.OwnerHostID != targetHostID {
@@ -324,7 +605,12 @@ func (s *Service) stampLocalTasksAfterRemoteDispatch(
 				cur.StationID = effStation
 				changed = true
 			}
-			if remoteStatus == domain.StatusRunning || remoteStatus == domain.StatusQueued {
+			if !useRemoteStatus {
+				if cur.Status != domain.StatusQueued {
+					cur.Status = domain.StatusQueued
+					changed = true
+				}
+			} else if remoteStatus == domain.StatusRunning || remoteStatus == domain.StatusQueued {
 				if cur.Status != remoteStatus {
 					cur.Status = remoteStatus
 					changed = true
@@ -337,7 +623,7 @@ func (s *Service) stampLocalTasksAfterRemoteDispatch(
 				cur.Status = domain.StatusQueued
 				changed = true
 			}
-			if remotePhase != "" && cur.Phase != remotePhase {
+			if useRemoteStatus && remotePhase != "" && cur.Phase != remotePhase {
 				cur.Phase = remotePhase
 				changed = true
 			}
@@ -440,7 +726,10 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwner(ctx context.Context, taskID s
 		task.Status == domain.StatusNeedsMe ||
 		task.Status == domain.StatusReview ||
 		task.Status == domain.StatusPaused ||
-		task.Status == domain.StatusFailed
+		task.Status == domain.StatusFailed ||
+		task.Status == domain.StatusShelved ||
+		task.Status == domain.StatusDone ||
+		task.Status == domain.StatusCancelled
 	if !eligible {
 		return nil, false
 	}
@@ -1792,6 +2081,7 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 	if sk := strings.TrimSpace(rule.SyncKey); sk != "" {
 		payload["syncKey"] = sk
 	}
+	s.pushHotOpsToPeer(ctx, targetHostID)
 	resp, callErr := s.callRemoteOwnerAction(ctx, targetHostID, "peer.runAutomationNow", payload, 35*time.Second)
 	if callErr != nil {
 		if errors.Is(callErr, connect.ErrPeerTargetIsSelf) {
@@ -1807,6 +2097,42 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 		return nil, true, callErr
 	}
 	return resp.Data, true, nil
+}
+
+// triggerRemoteAutomation forwards an event-triggered automation pinned to a remote host
+// via peer.runAutomationNow, flushing hot ops first so rule edits and triggering task state are visible.
+func (s *Service) triggerRemoteAutomation(ctx context.Context, rawTargetHost, ruleID, syncKey, reason string) error {
+	if s == nil || connect.IsIncomingPeerRPC(ctx) || strings.TrimSpace(rawTargetHost) == "" {
+		return errors.New("remote automation target unavailable")
+	}
+	targetHostID, _, isSelf := s.resolveTargetHostIdentity(ctx, rawTargetHost)
+	if isSelf || targetHostID == "" {
+		return errors.New("remote automation target resolved to self or empty")
+	}
+	if s.currentConnectManager() == nil {
+		return errors.New("connect manager unavailable")
+	}
+	triggerReason := strings.TrimSpace(reason)
+	eventContext := ""
+	if idx := strings.IndexByte(triggerReason, '\n'); idx >= 0 {
+		eventContext = strings.TrimSpace(triggerReason[idx+1:])
+		triggerReason = strings.TrimSpace(triggerReason[:idx])
+	}
+	payload := map[string]any{
+		"id": strings.TrimSpace(ruleID),
+	}
+	if sk := strings.TrimSpace(syncKey); sk != "" {
+		payload["syncKey"] = sk
+	}
+	if triggerReason != "" {
+		payload["triggerReason"] = triggerReason
+	}
+	if eventContext != "" {
+		payload["eventContext"] = eventContext
+	}
+	s.pushHotOpsToPeer(ctx, targetHostID)
+	_, err := s.callRemoteOwnerAction(ctx, targetHostID, "peer.runAutomationNow", payload, 35*time.Second)
+	return err
 }
 
 func isRemoteTaskActiveOrDeliver(remote *remoteTaskOwner, deliverNow bool) bool {

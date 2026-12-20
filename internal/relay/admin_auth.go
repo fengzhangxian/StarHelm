@@ -564,6 +564,12 @@ func (st *adminAuthStore) loadFromDisk() error {
 		}
 	}
 	if walRaw, err := os.ReadFile(st.auditWALPath()); err == nil && len(walRaw) > 0 {
+		seenIDs := make(map[string]struct{}, len(st.audit))
+		for _, existing := range st.audit {
+			if existing.ID != "" {
+				seenIDs[existing.ID] = struct{}{}
+			}
+		}
 		walCount := 0
 		for _, rawLine := range bytes.Split(walRaw, []byte{'\n'}) {
 			line := bytes.TrimSpace(rawLine)
@@ -575,8 +581,14 @@ func (st *adminAuthStore) loadFromDisk() error {
 				// Ignore truncated/corrupt trailing WAL line cleanly.
 				continue
 			}
-			st.audit = append(st.audit, entry)
 			walCount++
+			if entry.ID != "" {
+				if _, dup := seenIDs[entry.ID]; dup {
+					continue
+				}
+				seenIDs[entry.ID] = struct{}{}
+			}
+			st.audit = append(st.audit, entry)
 		}
 		if len(st.audit) > AdminAuditMaxEntries {
 			st.audit = append([]AdminAuditEntry(nil), st.audit[len(st.audit)-AdminAuditMaxEntries:]...)

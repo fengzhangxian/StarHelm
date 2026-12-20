@@ -512,11 +512,34 @@
     return data;
   }
 
-  function handleSessionExpired() {
+  function resetSessionState() {
     stopAutoRefresh();
+    const autoToggle = $('autoRefreshToggle');
+    if (autoToggle) autoToggle.checked = false;
+    state.loadSeq = (state.loadSeq || 0) + 1;
+    state.user = null;
+    state.lastCreatedInvite = null;
+    state.overview = null;
+    state.counts = { spaces: null, hosts: null };
+    state.spaces = [];
+    state.hosts = [];
+    state.invites = [];
+    state.pushStatus = null;
+    state.auditEntries = [];
+    state.auditTotal = 0;
+    state.runtimeEvents = [];
+    state.users = [];
+    state.roles = [];
+    state.permissionDefs = [];
+    state.systemInfo = null;
+    const vc = $('viewContainer');
+    if (vc) vc.innerHTML = '';
     closeDrawer();
     closeModal(true);
-    state.user = null;
+  }
+
+  function handleSessionExpired() {
+    resetSessionState();
     showLogin('会话已失效或已被管理员吊销，请重新登录。');
   }
 
@@ -541,6 +564,10 @@
 
   // ==================== Modal & Drawer Helpers ====================
   function openModal({ title, bodyHTML, footerHTML, large = false, locked = false, onOpen }) {
+    if (state.modalAbortController) {
+      try { state.modalAbortController.abort(); } catch (_) {}
+    }
+    state.modalAbortController = new AbortController();
     state.modalLocked = Boolean(locked);
     const dlg = $('modalDialog');
     dlg.className = 'modal-dialog' + (large ? ' modal-lg' : '');
@@ -549,11 +576,15 @@
     $('modalFooter').innerHTML = footerHTML || '';
     $('modalCloseBtn').classList.toggle('hidden', state.modalLocked);
     $('modalOverlay').classList.remove('hidden');
-    if (typeof onOpen === 'function') onOpen($('modalBody'), $('modalFooter'));
+    if (typeof onOpen === 'function') onOpen($('modalBody'), $('modalFooter'), state.modalAbortController.signal);
   }
 
   function closeModal(force = false) {
     if (state.modalLocked && !force) return;
+    if (state.modalAbortController) {
+      try { state.modalAbortController.abort(); } catch (_) {}
+      state.modalAbortController = null;
+    }
     state.modalLocked = false;
     $('modalOverlay').classList.add('hidden');
     $('modalBody').innerHTML = '';
@@ -788,7 +819,7 @@
     state.syncEnabled = Boolean(ov.syncEnabled);
     state.registrationMode = ov.registrationMode || 'invite_only';
     renderSidebar();
-    if (opts.silent && isEditingInViewContainer()) return;
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
     renderOverview();
   }
 
@@ -1000,7 +1031,7 @@
     state.spaces = res.spaces || [];
     state.counts.spaces = state.spaces.length;
     renderSidebar();
-    if (opts.silent && isEditingInViewContainer()) {
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) {
       if ($('spacesListMount')) renderSpacesListOnly();
       return;
     }
@@ -1360,7 +1391,7 @@
           const r = await api('spaces/' + encodeURIComponent(d.spaceId) + '/sweep-leases', { method: 'POST' });
           toast(`已清理 ${r.removed || 0} 个过期租约`, 'ok');
           openSpaceDetailDrawer(d.spaceId);
-          loadSpaces();
+          loadActiveSection({ silent: true, forceRender: true });
         } catch (err) {
           toast('清理失败：' + err.message, 'danger');
           sweepBtn.disabled = false;
@@ -1395,13 +1426,16 @@
         <button type="button" id="saveSpaceBtn" class="btn btn-primary">保存修改</button>
       `,
       onOpen: () => {
-        $('saveSpaceBtn').addEventListener('click', async () => {
+        const btn = $('saveSpaceBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const remark = $('editSpaceRemark').value.trim();
           const mb = parseInt($('editSpaceQuotaMB').value, 10);
           if (!Number.isFinite(mb) || mb <= 0) {
             toast('请输入有效的正整数配额 (MB)', 'warn');
             return;
           }
+          btn.disabled = true;
           try {
             await api('spaces/' + encodeURIComponent(sp.spaceId), {
               method: 'PATCH',
@@ -1409,9 +1443,11 @@
             });
             closeModal();
             toast('空间配置已更新', 'ok');
-            loadSpaces();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('更新失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -1431,15 +1467,20 @@
         <button type="button" id="confirmFreezeBtn" class="btn ${currentlyFrozen ? 'btn-primary' : 'btn-danger'}">确认${actionText}</button>
       `,
       onOpen: () => {
-        $('confirmFreezeBtn').addEventListener('click', async () => {
+        const btn = $('confirmFreezeBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             const ep = currentlyFrozen ? 'unfreeze' : 'freeze';
             await api(`spaces/${encodeURIComponent(spaceID)}/${ep}`, { method: 'POST' });
             closeModal();
             toast(`空间已${actionText}`, 'ok');
-            loadSpaces();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast(`${actionText}失败：` + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -1467,15 +1508,17 @@
           btn.disabled = inp.value.trim() !== spaceID;
         });
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           btn.disabled = true;
           try {
             await api('spaces/' + encodeURIComponent(spaceID), { method: 'DELETE' });
             closeModal();
             toast('同步空间已永久删除', 'ok');
-            loadSpaces();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('删除失败：' + err.message, 'danger');
-            btn.disabled = false;
+          } finally {
+            btn.disabled = inp.value.trim() !== spaceID;
           }
         });
       }
@@ -1489,7 +1532,7 @@
     state.hosts = res.hosts || [];
     state.counts.hosts = state.hosts.length;
     renderSidebar();
-    if (opts.silent && isEditingInViewContainer()) return;
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
     renderHosts();
   }
 
@@ -1656,14 +1699,19 @@
         <button type="button" id="confirmDisconnectHostBtn" class="btn btn-danger">确认断开</button>
       `,
       onOpen: () => {
-        $('confirmDisconnectHostBtn').addEventListener('click', async () => {
+        const btn = $('confirmDisconnectHostBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await api('hosts/' + encodeURIComponent(hostID) + '/disconnect', { method: 'POST' });
             closeModal();
             toast('已强制断开主机连接', 'ok');
-            loadHosts();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('断开失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -1679,7 +1727,7 @@
       state.registrationMode = ov.registrationMode || 'invite_only';
     }
     if (!state.syncEnabled) {
-      if (opts.silent && isEditingInViewContainer()) return;
+      if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
       renderInvites();
       return;
     }
@@ -1687,7 +1735,7 @@
     if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.registrationMode = cfg.registrationMode || 'invite_only';
     state.invites = invRes.invites || [];
-    if (opts.silent && isEditingInViewContainer()) {
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) {
       if ($('invitesListMount')) renderInvitesListOnly();
       return;
     }
@@ -1927,9 +1975,10 @@
           const inv = await api('invites', { method: 'POST', body });
           state.lastCreatedInvite = inv;
           await copyText(inv.token, '邀请码已签发并复制到剪贴板', '邀请码已签发，但复制失败，请手动复制');
-          await loadInvites();
+          await loadActiveSection({ silent: true, forceRender: true });
         } catch (err) {
           toast('创建邀请码失败：' + err.message, 'danger');
+        } finally {
           btn.disabled = false;
         }
       });
@@ -1970,9 +2019,16 @@
         <button type="button" id="confirmRegModeBtn" class="btn ${isOpen ? 'btn-primary' : 'btn-danger'}">确认切换</button>
       `,
       onOpen: () => {
-        $('confirmRegModeBtn').addEventListener('click', async () => {
-          closeModal();
-          await applyMode();
+        const btn = $('confirmRegModeBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
+          try {
+            closeModal();
+            await applyMode();
+          } finally {
+            btn.disabled = false;
+          }
         });
       }
     });
@@ -1987,14 +2043,19 @@
         <button type="button" id="confirmRevokeInvBtn" class="btn btn-danger">确认吊销</button>
       `,
       onOpen: () => {
-        $('confirmRevokeInvBtn').addEventListener('click', async () => {
+        const btn = $('confirmRevokeInvBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await api('invites/' + encodeURIComponent(token), { method: 'DELETE' });
             closeModal();
             toast('邀请码已吊销', 'ok');
-            loadInvites();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('吊销失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -2006,7 +2067,7 @@
     const ps = await api('push/status');
     if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.pushStatus = ps;
-    if (opts.silent && isEditingInViewContainer()) return;
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
     renderPush();
   }
 
@@ -2152,7 +2213,7 @@
     state.auditEntries = auditRes.entries || [];
     state.auditTotal = auditRes.total || 0;
     state.runtimeEvents = eventsRes.events || [];
-    if (opts.silent && isEditingInViewContainer()) return;
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
     renderAuditSection();
   }
 
@@ -2288,7 +2349,7 @@
       const go = () => {
         state.auditQuery = $('auditSearchInput').value;
         state.auditResultFilter = $('auditResultSel').value;
-        loadAuditSection();
+        loadActiveSection({ silent: true, forceRender: true });
       };
       $('auditFilterGo').addEventListener('click', go);
       $('auditResultSel').addEventListener('change', go);
@@ -2302,7 +2363,7 @@
         state.auditQuery = '';
         state.auditCategoryFilter = '';
         state.auditResultFilter = '';
-        loadAuditSection();
+        loadActiveSection({ silent: true, forceRender: true });
       });
       $('exportAuditBtn').addEventListener('click', () => {
         downloadJSON(`starhelm-audit-${Date.now()}.json`, getFilteredAuditEntries());
@@ -2311,7 +2372,7 @@
       const go = () => {
         state.eventQuery = $('eventSearchInput').value;
         state.eventSeverityFilter = $('eventSevSel').value;
-        loadAuditSection();
+        loadActiveSection({ silent: true, forceRender: true });
       };
       $('eventFilterGo').addEventListener('click', go);
       $('eventSevSel').addEventListener('change', go);
@@ -2320,7 +2381,7 @@
       $('eventFilterReset').addEventListener('click', () => {
         state.eventQuery = '';
         state.eventSeverityFilter = '';
-        loadAuditSection();
+        loadActiveSection({ silent: true, forceRender: true });
       });
       $('exportEventsBtn').addEventListener('click', () => {
         downloadJSON(`starhelm-events-${Date.now()}.json`, state.runtimeEvents);
@@ -2409,7 +2470,7 @@
     if (nextUsers !== null) state.users = nextUsers;
     if (nextRoles !== null) state.roles = nextRoles;
     if (nextPerms !== null) state.permissionDefs = nextPerms;
-    if (opts.silent && isEditingInViewContainer()) {
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) {
       if (state.rbacSubTab === 'users' && $('usersListMount')) renderUsersListOnly();
       return;
     }
@@ -2614,7 +2675,9 @@
         <button type="button" id="submitCreateUserBtn" class="btn btn-primary">创建用户</button>
       `,
       onOpen: () => {
-        $('submitCreateUserBtn').addEventListener('click', async () => {
+        const btn = $('submitCreateUserBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const username = $('newUserUsername').value.trim();
           const displayName = $('newUserDisplay').value.trim();
           const roleId = $('newUserRole').value;
@@ -2624,13 +2687,16 @@
             toast('请填写用户名及至少 8 位初始密码', 'warn');
             return;
           }
+          btn.disabled = true;
           try {
             await api('users', { method: 'POST', body: { username, displayName, roleId, password, mustChangePassword } });
             closeModal();
             toast('用户已创建', 'ok');
-            loadRBACSection();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('创建失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -2659,16 +2725,21 @@
         <button type="button" id="submitEditUserBtn" class="btn btn-primary">保存修改</button>
       `,
       onOpen: () => {
-        $('submitEditUserBtn').addEventListener('click', async () => {
+        const btn = $('submitEditUserBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const displayName = $('editUserDisplay').value.trim();
           const roleId = $('editUserRole').value;
+          btn.disabled = true;
           try {
             await api('users/' + encodeURIComponent(u.id), { method: 'PATCH', body: { displayName, roleId } });
             closeModal();
             toast('用户信息已更新', 'ok');
-            loadRBACSection();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('更新失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -2692,8 +2763,11 @@
         <button type="button" id="confirmResetPwBtn" class="btn btn-primary">确认重置</button>
       `,
       onOpen: () => {
-        $('confirmResetPwBtn').addEventListener('click', async () => {
+        const btn = $('confirmResetPwBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const password = $('resetPwCustom').value.trim();
+          btn.disabled = true;
           try {
             const res = await api(`users/${encodeURIComponent(u.id)}/reset-password`, {
               method: 'POST',
@@ -2716,9 +2790,11 @@
                 $('copyTempPwBtn').addEventListener('click', () => copyText(res.temporaryPassword, '临时密码已复制'));
               }
             });
-            loadRBACSection();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('重置失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -2736,14 +2812,19 @@
         <button type="button" id="confirmDelUserBtn" class="btn btn-danger">确认删除</button>
       `,
       onOpen: () => {
-        $('confirmDelUserBtn').addEventListener('click', async () => {
+        const btn = $('confirmDelUserBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await api('users/' + encodeURIComponent(u.id), { method: 'DELETE' });
             closeModal();
             toast('用户已删除', 'ok');
-            loadRBACSection();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('删除失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -2811,13 +2892,18 @@
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
         <button type="button" id="saveRoleBtn" class="btn btn-primary">${isEdit ? '保存权限' : '创建角色'}</button>
       `,
-      onOpen: (bodyEl) => {
+      onOpen: (bodyEl, _footerEl, signal) => {
+        const root = document.createElement('div');
+        root.className = 'role-editor-root';
+        while (bodyEl.firstChild) root.appendChild(bodyEl.firstChild);
+        bodyEl.appendChild(root);
+
         const updateCounter = () => {
-          const all = bodyEl.querySelectorAll('input[name="rolePerm"]');
-          const checked = bodyEl.querySelectorAll('input[name="rolePerm"]:checked');
+          const all = root.querySelectorAll('input[name="rolePerm"]');
+          const checked = root.querySelectorAll('input[name="rolePerm"]:checked');
           const cEl = $('rolePermCounter');
           if (cEl) cEl.textContent = `已选 ${checked.length} / ${all.length} 项权限`;
-          bodyEl.querySelectorAll('[data-perm-group]').forEach((grpEl) => {
+          root.querySelectorAll('[data-perm-group]').forEach((grpEl) => {
             const gInputs = grpEl.querySelectorAll('input[name="rolePerm"]');
             const gChecked = grpEl.querySelectorAll('input[name="rolePerm"]:checked');
             const toggleBtn = grpEl.querySelector('[data-toggle-group]');
@@ -2826,29 +2912,32 @@
         };
         updateCounter();
 
-        bodyEl.addEventListener('change', (e) => {
+        root.addEventListener('change', (e) => {
           if (e.target.name === 'rolePerm') updateCounter();
-        });
-        bodyEl.addEventListener('click', (e) => {
+        }, { signal });
+        root.addEventListener('click', (e) => {
           const btn = e.target.closest('[data-toggle-group]');
           if (!btn) return;
-          const grpEl = bodyEl.querySelector(`[data-perm-group="${btn.getAttribute('data-toggle-group')}"]`);
+          const grpEl = root.querySelector(`[data-perm-group="${btn.getAttribute('data-toggle-group')}"]`);
           if (!grpEl) return;
           const inputs = Array.from(grpEl.querySelectorAll('input[name="rolePerm"]'));
           const allChecked = inputs.every((i) => i.checked);
           inputs.forEach((i) => { i.checked = !allChecked; });
           updateCounter();
-        });
+        }, { signal });
 
-        $('saveRoleBtn').addEventListener('click', async () => {
+        const saveBtn = $('saveRoleBtn');
+        saveBtn.addEventListener('click', async () => {
+          if (saveBtn.disabled) return;
           const id = $('roleIdInput').value.trim();
           const name = $('roleNameInput').value.trim();
           const description = $('roleDescInput').value.trim();
-          const permissions = Array.from(bodyEl.querySelectorAll('input[name="rolePerm"]:checked')).map((el) => el.value);
+          const permissions = Array.from(root.querySelectorAll('input[name="rolePerm"]:checked')).map((el) => el.value);
           if (!name) {
             toast('请填写角色名称', 'warn');
             return;
           }
+          saveBtn.disabled = true;
           try {
             if (isEdit) {
               await api('roles/' + encodeURIComponent(roleObj.id), { method: 'PATCH', body: { name, description, permissions } });
@@ -2858,9 +2947,11 @@
               toast('自定义角色已创建', 'ok');
             }
             closeModal();
-            loadRBACSection();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('保存失败：' + err.message, 'danger');
+          } finally {
+            saveBtn.disabled = false;
           }
         });
       }
@@ -2878,14 +2969,19 @@
         <button type="button" id="confirmDelRoleBtn" class="btn btn-danger">确认删除</button>
       `,
       onOpen: () => {
-        $('confirmDelRoleBtn').addEventListener('click', async () => {
+        const btn = $('confirmDelRoleBtn');
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await api('roles/' + encodeURIComponent(r.id), { method: 'DELETE' });
             closeModal();
             toast('角色已删除', 'ok');
-            loadRBACSection();
+            loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('删除失败：' + err.message, 'danger');
+          } finally {
+            btn.disabled = false;
           }
         });
       }
@@ -2897,7 +2993,7 @@
     const info = await api('system');
     if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.systemInfo = info;
-    if (opts.silent && isEditingInViewContainer()) return;
+    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
     renderSystem();
   }
 
@@ -3113,7 +3209,9 @@
         const logoutBtn = $('cpLogoutBtn');
         if (logoutBtn) logoutBtn.addEventListener('click', doLogout);
 
-        $('cpSubmitBtn').addEventListener('click', async () => {
+        const cpBtn = $('cpSubmitBtn');
+        cpBtn.addEventListener('click', async () => {
+          if (cpBtn.disabled) return;
           const cur = $('cpCurrent').value;
           const nw = $('cpNew').value;
           const cf = $('cpConfirm').value;
@@ -3129,6 +3227,7 @@
             errEl.classList.remove('hidden');
             return;
           }
+          cpBtn.disabled = true;
           try {
             const res = await api('auth/change-password', {
               method: 'POST',
@@ -3144,6 +3243,8 @@
           } catch (err) {
             errEl.textContent = err.message || '修改密码失败';
             errEl.classList.remove('hidden');
+          } finally {
+            cpBtn.disabled = false;
           }
         });
       }
@@ -3159,9 +3260,7 @@
   async function doLogout() {
     stopAutoRefresh();
     try { await api('auth/logout', { method: 'POST' }); } catch (_) {}
-    state.user = null;
-    closeDrawer();
-    closeModal(true);
+    resetSessionState();
     showLogin();
   }
 
@@ -3291,8 +3390,8 @@
           inp.value = '';
           inp.focus();
           inp.dispatchEvent(new Event('input', { bubbles: true }));
-          if (targetId === 'auditSearchInput') { state.auditQuery = ''; loadAuditSection(); }
-          if (targetId === 'eventSearchInput') { state.eventQuery = ''; loadAuditSection(); }
+          if (targetId === 'auditSearchInput') { state.auditQuery = ''; loadActiveSection({ silent: true, forceRender: true }); }
+          if (targetId === 'eventSearchInput') { state.eventQuery = ''; loadActiveSection({ silent: true, forceRender: true }); }
         }
         return;
       }
@@ -3434,12 +3533,15 @@
       if (uToggle && !uToggle.disabled) {
         const id = uToggle.getAttribute('data-user-toggle');
         const nextEnabled = uToggle.getAttribute('data-enabled') !== '1';
+        uToggle.disabled = true;
         try {
           await api('users/' + encodeURIComponent(id), { method: 'PATCH', body: { enabled: nextEnabled } });
           toast(nextEnabled ? '账号已启用' : '账号已禁用并注销其活跃会话', 'ok');
-          loadRBACSection();
+          loadActiveSection({ silent: true, forceRender: true });
         } catch (err) {
           toast('操作失败：' + err.message, 'danger');
+        } finally {
+          uToggle.disabled = false;
         }
         return;
       }

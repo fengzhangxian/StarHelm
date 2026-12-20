@@ -37,6 +37,9 @@
     busy: false,
     busyAction: '', // create | preview | join | recover | sync | scan | approve | pair | migrate | revoke | clone
     revokingHostId: '',
+    renamingHostId: '',
+    renamingDraft: '',
+    renamingSaving: false,
     migrateOpen: false,
     draftMailboxKind: null,
     multiUpdate: null,
@@ -169,13 +172,14 @@
     const peerByID = new Map(peers.map(p => [p.hostId, p]));
     const onlineNames = [];
     const seenIds = new Set();
+    const statusSnap = { syncStatus: cur };
     for (const m of members) {
       if (!m || !m.hostId) continue;
       seenIds.add(m.hostId);
       const peer = peerByID.get(m.hostId);
       const isSelf = Boolean(cur.hostId && m.hostId === cur.hostId);
       if (isSelf || Boolean(peer?.online)) {
-        const name = m.hostName || peer?.hostName || m.hostId;
+        const name = resolveCustomHostName(m.hostId, statusSnap, m.hostName || peer?.hostName) || m.hostId;
         onlineNames.push(isSelf ? `${name}（本机）` : name);
       }
     }
@@ -184,7 +188,7 @@
       if (p.online || (cur.hostId && p.hostId === cur.hostId)) {
         seenIds.add(p.hostId);
         const isSelf = Boolean(cur.hostId && p.hostId === cur.hostId);
-        const name = p.hostName || p.hostId;
+        const name = resolveCustomHostName(p.hostId, statusSnap, p.hostName) || p.hostId;
         onlineNames.push(isSelf ? `${name}（本机）` : name);
       }
     }
@@ -728,6 +732,9 @@
     S.drafts.webdavUrl = null;
     S.drafts.webdavUsername = null;
     S.drafts.webdavPassword = '';
+    S.renamingHostId = '';
+    S.renamingDraft = '';
+    S.renamingSaving = false;
   }
 
   function onStatusRefreshed() {
@@ -969,7 +976,7 @@
               <div class="sync-upd-confirm-bar">
                 <div class="sync-upd-confirm-txt">
                   <strong>部分电脑正在执行任务</strong>
-                  <span>${esc(busyPeers.map(p => `${p.hostName || p.hostId}（${p.activeRuns} 个运行中）`).join('、'))} 正在跑任务，重启会暂存可续接会话。请选择更新策略：</span>
+                  <span>${esc(busyPeers.map(p => `${resolveCustomHostName(p.hostId, { syncStatus: st }, p.hostName) || p.hostId}（${p.activeRuns} 个运行中）`).join('、'))} 正在跑任务，重启会暂存可续接会话。请选择更新策略：</span>
                 </div>
                 <div class="sync-btn-row">
                   ${idleCount > 0 ? `<button type="button" class="btn primary" data-sync-update-all-confirm="idle"${S.multiUpdateTriggering ? ' disabled' : ''}>仅更新空闲电脑 (${idleCount}台)</button>` : ''}
@@ -1042,9 +1049,14 @@
               const isSelf = m.hostId === st.hostId;
               const online = isSelf || Boolean(peer?.online);
               const isRevoking = S.busy && S.busyAction === 'revoke' && S.revokingHostId === m.hostId;
+              const effectiveCustomName = String(m.customName || lookupAlias(st.memberAliases, String(m.hostId || '').trim().toLowerCase()) || '').trim();
+              const displayName = String(effectiveCustomName || peer?.hostName || m.hostName || m.hostId).trim();
+              const origHostName = String(m.hostName || '').trim();
+              const origHint = (effectiveCustomName && origHostName && effectiveCustomName !== origHostName) ? `原名 ${origHostName} · ` : '';
+              const isRenaming = Boolean(S.renamingHostId && String(S.renamingHostId).trim().toLowerCase() === String(m.hostId || '').trim().toLowerCase());
               const uView = resolveMemberUpdateView(m, peer, isSelf, S.multiUpdate);
               const isHostTriggering = S.multiUpdateHostBusyId === m.hostId;
-              const showUpdBtn = uView.isDesktop && uView.supportsRemoteUpdate && !uView.isUpgrading && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
+              const showUpdBtn = !isRenaming && uView.isDesktop && uView.supportsRemoteUpdate && !uView.isUpgrading && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
               const forceMode = uView.state === 'busy' || (!isSelf && uView.activeRuns > 0);
               const updBtnLabel = isHostTriggering
                 ? '下发中…'
@@ -1054,24 +1066,36 @@
                 : (uView.appVer ? `<span class="cr-mono-chip">${esc(uView.appVer)}</span>` : '');
               const progWidth = uView.state === 'downloading' ? Math.max(4, Math.min(100, uView.progress || 0)) : 100;
               return `
-                <div class="sync-member-row${uView.isProgressing ? ' has-prog' : ''}">
+                <div class="sync-member-row${uView.isProgressing ? ' has-prog' : ''}${isRenaming ? ' is-renaming' : ''}">
                   <div class="sync-member-l">
                     <i class="s-dot ${online ? 'ok' : 'muted'}"></i>
                     <div class="sync-member-info">
-                      <div class="sync-member-name">
-                        <strong title="${esc(m.hostName || peer?.hostName || m.hostId)}">${esc(m.hostName || peer?.hostName || m.hostId)}</strong>
-                        ${isSelf ? '<span class="cr-mono-chip">本机</span>' : ''}
-                        <span class="cr-mono-chip">${m.role === 'mobile_client' ? '移动端' : '桌面端'}</span>
-                        ${verDiffChip}
-                        ${peer?.activeRuns > 0 ? `<span class="cr-mono-chip">运行 ${peer.activeRuns}</span>` : ''}
-                        ${renderMemberUpdatePill(uView)}
-                      </div>
-                      <div class="sync-member-sub" title="${esc(m.hostId)}">${esc(m.hostId)}${peer?.lastHeartbeat ? ` · 活跃于 ${esc(relTime(peer.lastHeartbeat))}` : ''}${uView.state === 'unsupported_version' ? ` · ${esc(uView.remoteUpdateHint || '请先手动升至 v0.1.223+')}` : (uView.state === 'failed' && uView.errMsg ? ` · ${esc(uView.errMsg)}` : '')}</div>
+                      ${isRenaming ? `
+                        <div class="sync-member-rename-row">
+                          <input type="text" id="syncMemberRenameInput" class="native-input sync-member-rename-input" data-sync-rename-input="${esc(m.hostId)}" maxlength="32" value="${esc(S.renamingDraft)}" placeholder="输入自定义名称（留空恢复默认）"${S.renamingSaving ? ' disabled' : ''} />
+                        </div>
+                      ` : `
+                        <div class="sync-member-name">
+                          <strong title="${esc(displayName)}">${esc(displayName)}</strong>
+                          ${isSelf ? '<span class="cr-mono-chip">本机</span>' : ''}
+                          <span class="cr-mono-chip">${m.role === 'mobile_client' ? '移动端' : '桌面端'}</span>
+                          ${verDiffChip}
+                          ${peer?.activeRuns > 0 ? `<span class="cr-mono-chip">运行 ${peer.activeRuns}</span>` : ''}
+                          ${renderMemberUpdatePill(uView)}
+                        </div>
+                      `}
+                      <div class="sync-member-sub" title="${esc(origHint + m.hostId)}">${origHint ? `<span class="sync-member-orig">${esc(origHint)}</span>` : ''}${esc(m.hostId)}${peer?.lastHeartbeat ? ` · 活跃于 ${esc(relTime(peer.lastHeartbeat))}` : ''}${uView.state === 'unsupported_version' ? ` · ${esc(uView.remoteUpdateHint || '请先手动升至 v0.1.223+')}` : (uView.state === 'failed' && uView.errMsg ? ` · ${esc(uView.errMsg)}` : '')}</div>
                     </div>
                   </div>
                   <div class="sync-member-acts">
-                    ${showUpdBtn ? `<button type="button" class="btn${forceMode ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${forceMode ? '1' : '0'}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
-                    ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
+                    ${isRenaming ? `
+                      <button type="button" class="btn primary" data-sync-rename-save="${esc(m.hostId)}"${S.renamingSaving ? ' disabled' : ''}>${S.renamingSaving ? '保存中…' : '保存'}</button>
+                      <button type="button" class="btn" data-sync-rename-cancel="1"${S.renamingSaving ? ' disabled' : ''}>取消</button>
+                    ` : `
+                      <button type="button" class="btn" data-sync-rename="${esc(m.hostId)}"${S.busy || S.renamingSaving ? ' disabled' : ''}>改名</button>
+                      ${showUpdBtn ? `<button type="button" class="btn${forceMode ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${forceMode ? '1' : '0'}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
+                      ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
+                    `}
                   </div>
                   ${uView.isProgressing ? `<div class="multi-row-prog"><div class="multi-row-prog-fill${uView.state !== 'downloading' ? ' is-indeterminate' : ''}" style="width:${progWidth}%"></div></div>` : ''}
                 </div>`;
@@ -1255,22 +1279,66 @@
     return hit ? String(hit.repoCanonicalId || '').trim() : '';
   }
 
+  function lookupAlias(aliases, hidLower) {
+    if (!aliases || typeof aliases !== 'object' || !hidLower) return '';
+    for (const [k, v] of Object.entries(aliases)) {
+      if (String(k || '').trim().toLowerCase() === hidLower) {
+        const clean = String(v || '').trim();
+        if (clean) return clean;
+      }
+    }
+    return '';
+  }
+
+  function resolveCustomHostName(hostId, snap, fallbackName = '') {
+    const hid = String(hostId || '').trim();
+    const fb = String(fallbackName || '').trim();
+    if (!hid) return fb;
+    const hidLower = hid.toLowerCase();
+    const s = snap || C()?.ui?.snap;
+    const ss = getSyncStatusFrom(s);
+
+    // 1) ss.memberAliases[hostId]
+    const alias = lookupAlias(ss?.memberAliases, hidLower);
+    if (alias) return alias;
+
+    // 2) member.customName in ss.members
+    const members = Array.isArray(ss?.members) ? ss.members : [];
+    const mem = members.find(m => String(m?.hostId || '').trim().toLowerCase() === hidLower) || null;
+    const memCustom = String(mem?.customName || '').trim();
+    if (memCustom) return memCustom;
+
+    // 3) peer.hostName in ss.peers
+    const peers = Array.isArray(ss?.peers) ? ss.peers : [];
+    const peer = peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hidLower) || null;
+    const peerName = String(peer?.hostName || '').trim();
+    if (peerName) return peerName;
+
+    // 4) if hostId === ss.hostId, ss.hostName
+    const selfHost = getSelfHostIdFrom(s);
+    if (selfHost && hidLower === selfHost.toLowerCase()) {
+      const selfName = String(ss?.hostName || s?.connectStatus?.hostName || '').trim();
+      if (selfName) return selfName;
+    }
+
+    // 5) fallbackName (e.g. task.ownerHostName)
+    if (fb) return fb;
+
+    // 6) member.hostName
+    const memName = String(mem?.hostName || '').trim();
+    if (memName) return memName;
+
+    // 7) hostId
+    return hid;
+  }
+
   function resolveHostNameById(hostId, snap) {
     const hid = String(hostId || '').trim();
     if (!hid) return '';
     const s = snap || C()?.ui?.snap;
-    const ss = getSyncStatusFrom(s);
     const selfHost = getSelfHostIdFrom(s);
-    if (selfHost && hid.toLowerCase() === selfHost.toLowerCase()) {
-      return String(ss?.hostName || s?.connectStatus?.hostName || '本机').trim();
-    }
-    const peers = Array.isArray(ss?.peers) ? ss.peers : [];
-    const peer = peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
-    if (peer?.hostName) return String(peer.hostName).trim();
-    const members = Array.isArray(ss?.members) ? ss.members : [];
-    const mem = members.find(m => String(m?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
-    if (mem?.hostName) return String(mem.hostName).trim();
-    return hid;
+    const fb = (selfHost && hid.toLowerCase() === selfHost.toLowerCase()) ? '本机' : '';
+    return resolveCustomHostName(hid, s, fb);
   }
 
   function getDispatchTargetHosts(snap) {
@@ -1278,7 +1346,7 @@
     const ss = getSyncStatusFrom(s);
     if (!ss || !ss.enabled) return [];
     const selfHostId = getSelfHostIdFrom(s);
-    const selfHostName = String(ss.hostName || s?.connectStatus?.hostName || '本机').trim() || '本机';
+    const selfHostName = resolveCustomHostName(selfHostId, s, ss.hostName || s?.connectStatus?.hostName || '本机') || '本机';
     const rawPeers = Array.isArray(ss.peers) ? ss.peers : [];
     const remoteDesktopPeers = rawPeers.filter(p => {
       if (!p || !p.hostId) return false;
@@ -1286,7 +1354,7 @@
       if (!pid) return false;
       if (selfHostId && pid.toLowerCase() === selfHostId.toLowerCase()) return false;
       const role = String(p.role || '').trim().toLowerCase();
-      if (role === 'mobile') return false;
+      if (role === 'mobile' || role === 'mobile_client') return false;
       return true;
     });
     if (remoteDesktopPeers.length === 0) return [];
@@ -1361,7 +1429,7 @@
           });
       return {
         hostId: String(p.hostId).trim(),
-        hostName: String(p.hostName || p.hostId).trim(),
+        hostName: resolveCustomHostName(p.hostId, s, p.hostName) || String(p.hostName || p.hostId).trim(),
         role: String(p.role || 'desktop_admin').trim(),
         isSelf: false,
         online,
@@ -1401,7 +1469,7 @@
     const ownerHostId = String(task.ownerHostId || '').trim();
     if (ownerHostId && (selfHost ? ownerHostId.toLowerCase() !== selfHost.toLowerCase() : Boolean(ss?.enabled))) {
       const peer = findPeer(ownerHostId);
-      const hostName = String(task.ownerHostName || peer?.hostName || resolveHostNameById(ownerHostId, s) || ownerHostId).trim();
+      const hostName = resolveCustomHostName(ownerHostId, s, task.ownerHostName);
       const online = peer ? Boolean(peer.online) : true;
       const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
       const reachable = Boolean(online && connectEnabled);
@@ -1421,7 +1489,7 @@
     const targetHostId = String(task.targetHostId || task.scheduledDispatch?.targetHostId || '').trim();
     if (targetHostId && task.st === 'inbox' && (selfHost ? targetHostId.toLowerCase() !== selfHost.toLowerCase() : Boolean(ss?.enabled))) {
       const peer = findPeer(targetHostId);
-      const hostName = String(peer?.hostName || resolveHostNameById(targetHostId, s) || targetHostId).trim();
+      const hostName = resolveCustomHostName(targetHostId, s, peer?.hostName);
       const online = peer ? Boolean(peer.online) : true;
       const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
       const reachable = Boolean(online && connectEnabled);
@@ -1472,9 +1540,11 @@
     if (isSelf && !opts.includeSelf) return '';
     const peers = Array.isArray(ss?.peers) ? ss.peers : [];
     const peer = isSelf ? null : (peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hid.toLowerCase()) || null);
-    const hostName = isSelf
-      ? (String(ss?.hostName || s?.connectStatus?.hostName || '本机').trim() || '本机')
-      : String(peer?.hostName || resolveHostNameById(hid, s) || hid).trim();
+    const hostName = resolveCustomHostName(
+      hid,
+      s,
+      isSelf ? (ss?.hostName || s?.connectStatus?.hostName || '本机') : peer?.hostName
+    ) || (isSelf ? '本机' : hid);
     const online = isSelf ? true : (peer ? Boolean(peer.online) : true);
     const connectEnabled = isSelf ? true : (peer ? (peer.connectEnabled !== false) : true);
     const reachable = Boolean(online && connectEnabled);
@@ -1503,7 +1573,7 @@
       ? s.syncStatus.peers
       : (Array.isArray(S.status?.peers) ? S.status.peers : []);
     const peer = peers.find(p => String(p?.hostId || '').trim().toLowerCase() === ownerHostId.toLowerCase()) || null;
-    const hostName = String(task?.ownerHostName || peer?.hostName || ownerHostId).trim();
+    const hostName = resolveCustomHostName(ownerHostId, s, task?.ownerHostName);
     const peerOnline = peer ? Boolean(peer.online) : true;
     const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
     return {
@@ -1522,7 +1592,7 @@
     const reachable = (probe && typeof probe.reachable === 'boolean')
       ? probe.reachable
       : Boolean(info.peerOnline && info.connectEnabled);
-    const hostName = String(probe?.hostName || info.hostName || info.hostId).trim();
+    const hostName = resolveCustomHostName(info.hostId, snap, probe?.hostName || info.hostName);
     const error = String(probe?.error || '').trim();
     const isActive = task.st === 'running' || task.st === 'queued' || task.st === 'needs_me' || task.st === 'paused' || task.st === 'review';
     return {
@@ -1683,18 +1753,18 @@
       const screen = typeof res?.screen === 'string' ? res.screen : '';
       const dockScreen = typeof res?.dockScreen === 'string' ? res.dockScreen : '';
       const seq = Number(res?.seq || 0);
-      S.remoteScreenByTask[taskId] = {
+      setBoundedRemoteEntry(S.remoteScreenByTask, taskId, {
         reachable,
         error: errStr,
         hostName,
         live: Boolean(res?.live),
         updatedAt: Date.now(),
-      };
+      }, 16);
       patchRemoteBannerInPlace(taskId);
       const prevScreen = S.remoteLastScreenText[taskId];
       const displayedScreen = String(curTask.liveScreen || '');
       if (screen && (screen !== prevScreen || screen !== displayedScreen || manual)) {
-        S.remoteLastScreenText[taskId] = screen;
+        setBoundedRemoteEntry(S.remoteLastScreenText, taskId, screen, 16);
         window.__starhelmEvent?.('task:screen', { taskId, screen, seq });
         if (dockScreen) {
           window.__starhelmEvent?.('task:screen', { taskId, dockOnly: true, dockScreen });
@@ -1858,7 +1928,45 @@
       case 'setSyncWebdavUrl': S.drafts.webdavUrl = target.value; break;
       case 'setSyncWebdavUser': S.drafts.webdavUsername = target.value; break;
       case 'setSyncWebdavPass': S.drafts.webdavPassword = target.value; break;
+      case 'syncMemberRenameInput': S.renamingDraft = target.value; break;
       default: break;
+    }
+  }
+
+  async function saveMemberRename(core, hostId) {
+    const hid = String(hostId || S.renamingHostId || '').trim();
+    if (!hid || !core?.callBackend || S.renamingSaving) return;
+    const inp = document.getElementById('syncMemberRenameInput');
+    const rawDraft = (inp && inp instanceof HTMLInputElement) ? inp.value : S.renamingDraft;
+    const customName = String(rawDraft || '').trim().slice(0, 32);
+    S.renamingSaving = true;
+    rerender(true);
+    try {
+      const res = await core.callBackend('renameSyncMember', { hostId: hid, customName });
+      const nextSyncStatus = res?.syncStatus || res?.status || res?.snapshot?.syncStatus || null;
+      if (nextSyncStatus) {
+        S.status = nextSyncStatus;
+      }
+      if (res?.snapshot && core.setSnapshot) {
+        core.setSnapshot(res.snapshot);
+      } else if (nextSyncStatus && core.ui?.snap) {
+        core.ui.snap.syncStatus = nextSyncStatus;
+      }
+      S.renamingHostId = '';
+      S.renamingDraft = '';
+      renderStatusBar(S.status || core.ui?.snap?.syncStatus);
+      if (core.ui) core.ui._lastSidebarSnapSeq = -1;
+      core.renderAll?.(true);
+      const dispModal = document.getElementById('dispatchModal');
+      if (dispModal?.classList.contains('open')) {
+        core.renderDispatchModal?.();
+      }
+      core.toast?.(customName ? '已更新成员名称' : '已恢复默认主机名', 'ok');
+    } catch (err) {
+      core.toast?.('修改成员名称失败：' + (err?.message || err), 'warn');
+    } finally {
+      S.renamingSaving = false;
+      rerender(true);
     }
   }
 
@@ -1886,11 +1994,67 @@
       captureDraftInput(e.target);
     });
 
+    document.addEventListener('keydown', e => {
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (!target.matches('[data-sync-rename-input]')) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        const hid = target.getAttribute('data-sync-rename-input') || S.renamingHostId;
+        void saveMemberRename(C(), hid);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        S.renamingHostId = '';
+        S.renamingDraft = '';
+        S.renamingSaving = false;
+        rerender(true);
+      }
+    }, true);
+
     document.addEventListener('click', async e => {
       const target = e.target;
       if (!(target instanceof HTMLElement)) return;
       const core = C();
       if (!core?.callBackend) return;
+
+      const renameBtn = target.closest('[data-sync-rename]');
+      if (renameBtn) {
+        const hid = String(renameBtn.getAttribute('data-sync-rename') || '').trim();
+        if (!hid) return;
+        const st = S.status || core.ui?.snap?.syncStatus || null;
+        const members = Array.isArray(st?.members) ? st.members : [];
+        const mem = members.find(m => String(m?.hostId || '').trim().toLowerCase() === hid.toLowerCase()) || null;
+        const curCustom = String(mem?.customName || lookupAlias(st?.memberAliases, hid.toLowerCase()) || '').trim();
+        S.renamingHostId = hid;
+        S.renamingDraft = curCustom;
+        S.renamingSaving = false;
+        rerender(true);
+        setTimeout(() => {
+          const inp = document.getElementById('syncMemberRenameInput');
+          if (inp && inp instanceof HTMLInputElement) {
+            inp.focus();
+            inp.select();
+          }
+        }, 0);
+        return;
+      }
+
+      const renameSaveBtn = target.closest('[data-sync-rename-save]');
+      if (renameSaveBtn) {
+        const hid = String(renameSaveBtn.getAttribute('data-sync-rename-save') || S.renamingHostId || '').trim();
+        await saveMemberRename(core, hid);
+        return;
+      }
+
+      if (target.closest('[data-sync-rename-cancel]')) {
+        S.renamingHostId = '';
+        S.renamingDraft = '';
+        S.renamingSaving = false;
+        rerender(true);
+        return;
+      }
 
       if (target.closest('[data-sync-toggle-enabled]')) {
         const box = document.getElementById('setSyncEnabled');
@@ -2382,22 +2546,7 @@
         handoffBtn.disabled = true;
         handoffBtn.textContent = '接管中…';
         try {
-          const res = await core.callBackend('handoffTaskToLocal', { taskId });
-          if (res?.status) S.status = res.status;
-          delete S.remoteScreenByTask[taskId];
-          delete S.remoteLastScreenText[taskId];
-          if (S.remotePollTaskId === taskId) stopRemoteScreenPolling();
-          if (core.ui) core.ui.lastFocusSig = '';
-          await core.refreshSnapshot?.();
-          if (core.ui?.canvasMode === 'focus' && core.ui?.selectedId === taskId) {
-            core.renderFocus?.();
-          }
-          const wtMsg = res?.worktreePath
-            ? `已接管到本机独立 Worktree：${res.worktreePath}`
-            : '已接管任务到本机';
-          core.toast?.(wtMsg, 'ok');
-        } catch (err) {
-          core.toast?.('接管失败：' + (err?.message || err), 'warn');
+          await handoffTaskToLocal(taskId);
         } finally {
           if (handoffBtn.isConnected) {
             handoffBtn.disabled = false;
@@ -2485,10 +2634,68 @@
     renderStatusBar(S.status || C()?.ui?.snap?.syncStatus);
   }
 
+  function setBoundedRemoteEntry(map, key, value, maxEntries = 16) {
+    if (!map || !key) return;
+    if (Object.prototype.hasOwnProperty.call(map, key)) delete map[key];
+    map[key] = value;
+    const keys = Object.keys(map);
+    while (keys.length > maxEntries) {
+      const oldest = keys.shift();
+      if (oldest && oldest !== S.remotePollTaskId) delete map[oldest];
+      else if (keys.length >= maxEntries) {
+        const nextOld = keys.shift();
+        if (nextOld) delete map[nextOld];
+      } else break;
+    }
+  }
+
+  function pruneRemoteScreenCaches(snap) {
+    const tasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
+    const aliveActive = new Set();
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      if (!t?.id) continue;
+      if (t.st === 'done' || t.st === 'cancelled' || t.st === 'archived') continue;
+      aliveActive.add(t.id);
+    }
+    for (const tid of Object.keys(S.remoteScreenByTask)) {
+      if (!aliveActive.has(tid) && tid !== S.remotePollTaskId) delete S.remoteScreenByTask[tid];
+    }
+    for (const tid of Object.keys(S.remoteLastScreenText)) {
+      if (!aliveActive.has(tid) && tid !== S.remotePollTaskId) delete S.remoteLastScreenText[tid];
+    }
+  }
+
+  async function handoffTaskToLocal(taskId) {
+    const core = C();
+    if (!core || !taskId) return false;
+    try {
+      const res = await core.callBackend('handoffTaskToLocal', { taskId });
+      if (res?.status) S.status = res.status;
+      delete S.remoteScreenByTask[taskId];
+      delete S.remoteLastScreenText[taskId];
+      if (S.remotePollTaskId === taskId) stopRemoteScreenPolling();
+      if (core.ui) core.ui.lastFocusSig = '';
+      await core.refreshSnapshot?.();
+      if (core.ui?.canvasMode === 'focus' && core.ui?.selectedId === taskId) {
+        core.renderFocus?.();
+      }
+      const wtMsg = res?.worktreePath
+        ? `已接管到本机独立 Worktree：${res.worktreePath}`
+        : '已接管任务到本机';
+      core.toast?.(wtMsg, 'ok');
+      return true;
+    } catch (err) {
+      core.toast?.('接管失败：' + (err?.message || err), 'warn');
+      return false;
+    }
+  }
+
   function onSnapshotUpdated(snap) {
     if (snap?.syncStatus && typeof snap.syncStatus === 'object') {
       S.status = snap.syncStatus;
     }
+    pruneRemoteScreenCaches(snap);
     renderStatusBar(snap?.syncStatus || S.status);
   }
 
@@ -2522,6 +2729,7 @@
     getDispatchTargetHosts,
     getRemoteHostBadgeInfo,
     renderRemoteHostBadge,
+    resolveCustomHostName,
     resolveHostNameById,
     renderHostBadgeById,
     getCanonicalIdForLocalRepo,
@@ -2532,6 +2740,7 @@
     syncRemoteScreenPolling,
     onWindowVisibilityChange,
     nudgeRemoteScreenRefresh,
+    handoffTaskToLocal,
     onBackendEvent,
   };
 

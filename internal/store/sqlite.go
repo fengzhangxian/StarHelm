@@ -674,6 +674,7 @@ func cloneAppSettings(src domain.AppSettings) domain.AppSettings {
 		sy := *src.Sync
 		dst.Sync = &sy
 	}
+	dst.SyncMemberAliases = cloneStringMap(src.SyncMemberAliases)
 	if src.DesktopWidget != nil {
 		dw := *src.DesktopWidget
 		dst.DesktopWidget = &dw
@@ -957,6 +958,7 @@ func (s *Store) saveSettingsLocked(ctx context.Context, cfg *domain.AppSettings)
 	} else if cfg.DingTalkVoiceLearnIntervalHours > 720 {
 		cfg.DingTalkVoiceLearnIntervalHours = 720
 	}
+	cfg.SyncMemberAliases = canonicalizeSyncMemberAliases(cfg.SyncMemberAliases)
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("store: encode settings: %w", err)
@@ -988,29 +990,30 @@ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=exclud
 	if err := s.recordSharedSettingsOpsTx(ctx, tx, prevRaw, *cfg); err != nil {
 		return fmt.Errorf("store: record settings sync ops: %w", err)
 	}
-	if err := s.commitTx(tx); err != nil {
-		return fmt.Errorf("store: commit save settings: %w", err)
-	}
-	if cfg.Sync != nil {
-		s.syncMu.Lock()
-		s.syncCreds = cfg.Sync.SyncCredentials
-		s.syncMu.Unlock()
-	}
 	rawStr := string(b)
 	decoded, decErr := decodeAppSettings(true, rawStr)
-	s.settingsCacheMu.Lock()
-	if decErr == nil {
-		s.settingsCached = true
-		s.settingsHasRow = true
-		s.settingsRaw = rawStr
-		s.settingsDecoded = decoded
-	} else {
-		s.settingsCached = false
-		s.settingsHasRow = false
-		s.settingsRaw = ""
-		s.settingsDecoded = domain.AppSettings{}
+	if err := s.commitTxWith(tx, func() {
+		if cfg.Sync != nil {
+			s.syncMu.Lock()
+			s.syncCreds = cfg.Sync.SyncCredentials
+			s.syncMu.Unlock()
+		}
+		s.settingsCacheMu.Lock()
+		if decErr == nil {
+			s.settingsCached = true
+			s.settingsHasRow = true
+			s.settingsRaw = rawStr
+			s.settingsDecoded = decoded
+		} else {
+			s.settingsCached = false
+			s.settingsHasRow = false
+			s.settingsRaw = ""
+			s.settingsDecoded = domain.AppSettings{}
+		}
+		s.settingsCacheMu.Unlock()
+	}); err != nil {
+		return fmt.Errorf("store: commit save settings: %w", err)
 	}
-	s.settingsCacheMu.Unlock()
 	return nil
 }
 
@@ -1029,6 +1032,42 @@ func (s *Store) UpdateSettings(ctx context.Context, mutate func(*domain.AppSetti
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// SetSyncMemberAlias atomically sets or clears a custom display name for a Sync Space member
+// in AppSettings.SyncMemberAliases and records a per-member LWW CRDT op (sync_member_alias:<hostId>).
+func (s *Store) SetSyncMemberAlias(ctx context.Context, hostID, customName string) (map[string]string, error) {
+	hid := strings.TrimSpace(hostID)
+	if hid == "" {
+		return nil, errors.New("store: hostID is required")
+	}
+	alias := normalizeSyncMemberAlias(customName)
+
+	updated, err := s.UpdateSettings(ctx, func(cfg *domain.AppSettings) error {
+		next := make(map[string]string, len(cfg.SyncMemberAliases)+1)
+		for k, v := range cfg.SyncMemberAliases {
+			hk := strings.TrimSpace(k)
+			if hk == "" || strings.EqualFold(hk, hid) {
+				continue
+			}
+			if hv := normalizeSyncMemberAlias(v); hv != "" {
+				next[hk] = hv
+			}
+		}
+		if alias != "" {
+			next[hid] = alias
+		}
+		if len(next) == 0 {
+			cfg.SyncMemberAliases = nil
+		} else {
+			cfg.SyncMemberAliases = next
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cloneStringMap(updated.SyncMemberAliases), nil
 }
 
 // SaveTask upserts a Task record (excluding hydrated slices which live in child tables).
@@ -2577,6 +2616,17 @@ func (s *Store) ClearTaskSteps(ctx context.Context, taskID string) error {
 // ReplaceTaskStepsFromSync inserts synced execution steps when local task_steps is empty for taskID,
 // updating taskCache and mutationSeq cleanly without re-emitting sync ops.
 func (s *Store) ReplaceTaskStepsFromSync(ctx context.Context, taskID string, steps []domain.StepEvent) error {
+	return s.replaceTaskStepsFromSync(ctx, taskID, steps, false)
+}
+
+// ForceReplaceTaskStepsFromSync atomically replaces task_steps (and updates FTS5 via SQLite triggers,
+// in-memory taskCache, and MutationSeq) even when existing steps > 0, so synced steps refresh whenever
+// StepsBlobSHA256 changes.
+func (s *Store) ForceReplaceTaskStepsFromSync(ctx context.Context, taskID string, steps []domain.StepEvent) error {
+	return s.replaceTaskStepsFromSync(ctx, taskID, steps, true)
+}
+
+func (s *Store) replaceTaskStepsFromSync(ctx context.Context, taskID string, steps []domain.StepEvent, force bool) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" || len(steps) == 0 {
 		return nil
@@ -2587,12 +2637,18 @@ func (s *Store) ReplaceTaskStepsFromSync(ctx context.Context, taskID string, ste
 	}
 	defer s.rollbackTx(tx)
 
-	var existing int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_steps WHERE task_id = ?`, taskID).Scan(&existing); err != nil {
-		return fmt.Errorf("store: count existing task steps: %w", err)
-	}
-	if existing > 0 {
-		return nil
+	if force {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_steps WHERE task_id = ?`, taskID); err != nil {
+			return fmt.Errorf("store: delete existing task steps: %w", err)
+		}
+	} else {
+		var existing int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_steps WHERE task_id = ?`, taskID).Scan(&existing); err != nil {
+			return fmt.Errorf("store: count existing task steps: %w", err)
+		}
+		if existing > 0 {
+			return nil
+		}
 	}
 
 	stmt, err := tx.PrepareContext(ctx, `
@@ -3150,11 +3206,12 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 	if err := s.recordSharedKVOpTx(ctx, tx, key, val); err != nil {
 		return err
 	}
-	if err := s.commitTx(tx); err != nil {
-		return err
-	}
+	var postCommit func()
 	if key == "app_settings" {
-		s.invalidateSettingsCache()
+		postCommit = s.invalidateSettingsCache
+	}
+	if err := s.commitTxWith(tx, postCommit); err != nil {
+		return err
 	}
 	return nil
 }

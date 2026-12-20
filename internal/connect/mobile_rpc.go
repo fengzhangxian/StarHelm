@@ -227,6 +227,11 @@ var desktopPeerExtraActions = map[string]bool{
 	"peer.syncDesktopSession":      true,
 	"peer.triggerSelfUpdate":       true,
 	"peer.getSelfUpdateStatus":     true,
+	"peer.syncSourceUpdate":        true,
+	"peer.removeAttachment":        true,
+	"peer.loadTerminalHistory":     true,
+	"peer.resetTaskToInbox":        true,
+	"peer.shelveTask":              true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
@@ -327,11 +332,13 @@ type MobileSyncPeerInfo struct {
 
 // MobileSyncSpaceInfo describes the distributed Sync Space exposed to paired mobile clients.
 type MobileSyncSpaceInfo struct {
-	SpaceID     string               `json:"spaceId"`
-	GroupEpoch  int                  `json:"groupEpoch"`
-	MailboxKind string               `json:"mailboxKind"`
-	RelayURL    string               `json:"relayUrl,omitempty"`
-	Peers       []MobileSyncPeerInfo `json:"peers"`
+	SpaceID       string                   `json:"spaceId"`
+	GroupEpoch    int                      `json:"groupEpoch"`
+	MailboxKind   string                   `json:"mailboxKind"`
+	RelayURL      string                   `json:"relayUrl,omitempty"`
+	Peers         []MobileSyncPeerInfo     `json:"peers"`
+	Members       []domain.SyncGroupMember `json:"members,omitempty"`
+	MemberAliases map[string]string        `json:"memberAliases,omitempty"`
 }
 
 // MobileBootstrapData gives the mobile app everything needed for fast cold-start rendering & dispatch defaults.
@@ -465,9 +472,12 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.clearFinishedSplitJobs", "mobile.updateSplitJobDraft", "mobile.applySplitJob":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
-	case "mobile.listAutomations", "mobile.listAutomationTemplates", "mobile.saveAutomation",
-		"mobile.deleteAutomation", "mobile.toggleAutomation", "mobile.runAutomationNow",
-		"mobile.listAutomationRuns", "mobile.deleteAutomationRun", "mobile.clearAutomationRuns",
+	case "mobile.saveAutomation", "mobile.deleteAutomation", "mobile.toggleAutomation",
+		"mobile.runAutomationNow", "mobile.listAutomationRuns", "mobile.clearAutomationRuns":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadAutomationIDBySyncKey(ctx, raw), false)
+	case "mobile.listAutomations", "mobile.listAutomationTemplates",
+		"mobile.deleteAutomationRun",
 		"mobile.testAutomationCallback", "mobile.generateAutomationDraft", "mobile.cancelAutomationDraft",
 		"mobile.listChatSessions", "mobile.createChatSession", "mobile.searchChatRefs":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
@@ -492,6 +502,8 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.forwardDesktopRPC(ctx, "testConnectNotification", raw, false)
 	case "mobile.getSyncSpace":
 		return m.handleMobileGetSyncSpace(ctx)
+	case "mobile.renameSyncMember":
+		return m.forwardDesktopRPC(ctx, "renameSyncMember", raw, true)
 	case "mobile.handoffTask":
 		return m.handleMobileHandoffTask(ctx, raw)
 	case "peer.pushHotOps":
@@ -506,15 +518,17 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.handlePeerSyncMobilePush(ctx, raw)
 	case "peer.listMobilePush":
 		return m.handlePeerListMobilePush(ctx, raw)
-	case "peer.getTaskFileDiff", "peer.previewAgentRollback", "peer.generateReviewChecklist", "peer.stopCodeReview":
+	case "peer.getTaskFileDiff", "peer.previewAgentRollback", "peer.generateReviewChecklist",
+		"peer.stopCodeReview", "peer.loadTerminalHistory":
 		desktopAct := strings.TrimPrefix(action, "peer.")
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
 	case "peer.refreshTaskGitChanges", "peer.rollbackAgentChanges", "peer.runCrossReview",
 		"peer.sendLineReviewFeedback", "peer.getTaskDevOpsStatus", "peer.stageTaskRelease",
 		"peer.sendQueuedMessageNow", "peer.removeQueuedMessage", "peer.updateQueuedMessage",
-		"peer.reorderQueuedMessages", "peer.attachBytes", "peer.updateTaskRunConfig",
-		"peer.appendSubtasks", "peer.removeSubtask", "peer.runReleaseAutoRegression",
-		"peer.createReleaseDeployTask", "peer.syncDesktopSession":
+		"peer.reorderQueuedMessages", "peer.attachBytes", "peer.removeAttachment",
+		"peer.updateTaskRunConfig", "peer.appendSubtasks", "peer.removeSubtask",
+		"peer.runReleaseAutoRegression", "peer.createReleaseDeployTask", "peer.syncDesktopSession",
+		"peer.syncSourceUpdate", "peer.resetTaskToInbox", "peer.shelveTask":
 		desktopAct := strings.TrimPrefix(action, "peer.")
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), true)
 	case "peer.stopChatTurn":
@@ -1229,6 +1243,16 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 
 	calHolidays := m.cachedCalendarHolidays(ctx)
 
+	syncSpace := m.buildMobileSyncSpaceWithSelfStations(ctx, selfPeerStations)
+	if syncSpace != nil && len(syncSpace.MemberAliases) > 0 {
+		for k, v := range syncSpace.MemberAliases {
+			if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(hostID)) && strings.TrimSpace(v) != "" {
+				hostName = strings.TrimSpace(v)
+				break
+			}
+		}
+	}
+
 	return connectproto.MobileRPCResponse{
 		OK: true,
 		Data: MobileBootstrapData{
@@ -1248,7 +1272,7 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			YunxiaoUserName:      yunxiaoUserName,
 			DWSReady:             dwsReady,
 			DWSReason:            dwsReason,
-			SyncSpace:            m.buildMobileSyncSpaceWithSelfStations(ctx, selfPeerStations),
+			SyncSpace:            syncSpace,
 			CalendarHolidays:     calHolidays,
 			ServerTimeMs:         m.nowMs(),
 		},
@@ -1459,7 +1483,7 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 		}
 		peerMap[hid] = &MobileSyncPeerInfo{
 			HostID:     hid,
-			HostName:   fallbackName(mem.HostName, hid),
+			HostName:   fallbackName(mem.CustomName, fallbackName(mem.HostName, hid)),
 			HostPubKey: strings.TrimSpace(mem.PubKey),
 		}
 	}
@@ -1498,7 +1522,9 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 			ent = &MobileSyncPeerInfo{HostID: selfHostID}
 			peerMap[selfHostID] = ent
 		}
-		if ent.HostName == "" {
+		if strings.TrimSpace(selfHostName) != "" {
+			ent.HostName = strings.TrimSpace(selfHostName)
+		} else if ent.HostName == "" {
 			ent.HostName = fallbackName(selfHostName, selfHostID)
 		}
 		if ent.HostPubKey == "" {
@@ -1594,12 +1620,26 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 	}
 	sort.Slice(peers, func(i, j int) bool { return peers[i].HostID < peers[j].HostID })
 
+	var aliasesCopy map[string]string
+	if len(st.MemberAliases) > 0 {
+		aliasesCopy = make(map[string]string, len(st.MemberAliases))
+		for k, v := range st.MemberAliases {
+			aliasesCopy[k] = v
+		}
+	}
+	var membersCopy []domain.SyncGroupMember
+	if len(st.Members) > 0 {
+		membersCopy = append([]domain.SyncGroupMember(nil), st.Members...)
+	}
+
 	return &MobileSyncSpaceInfo{
-		SpaceID:     strings.TrimSpace(st.SpaceID),
-		GroupEpoch:  st.GroupEpoch,
-		MailboxKind: strings.TrimSpace(st.MailboxKind),
-		RelayURL:    relayURL,
-		Peers:       peers,
+		SpaceID:       strings.TrimSpace(st.SpaceID),
+		GroupEpoch:    st.GroupEpoch,
+		MailboxKind:   strings.TrimSpace(st.MailboxKind),
+		RelayURL:      relayURL,
+		Peers:         peers,
+		Members:       membersCopy,
+		MemberAliases: aliasesCopy,
 	}
 }
 
@@ -1826,9 +1866,9 @@ func (m *Manager) resolveAutomationIDFromPayload(ctx context.Context, ruleID, sy
 	return ruleID
 }
 
-// rewritePayloadAutomationIDBySyncKey resolves a cross-host automation payload's id to the local
-// host's automation rule ID via syncKey when present, rejecting colliding IDs that belong to a
-// different syncKey.
+// rewritePayloadAutomationIDBySyncKey resolves a cross-host automation payload's id / automationId
+// to the local host's automation rule ID via syncKey when present, rejecting colliding IDs that
+// belong to a different syncKey.
 func (m *Manager) rewritePayloadAutomationIDBySyncKey(ctx context.Context, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 || m.store == nil {
 		return raw
@@ -1837,16 +1877,34 @@ func (m *Manager) rewritePayloadAutomationIDBySyncKey(ctx context.Context, raw j
 	if err := json.Unmarshal(raw, &mp); err != nil || mp == nil {
 		return raw
 	}
-	ruleID, _ := mp["id"].(string)
 	syncKey, _ := mp["syncKey"].(string)
-	if strings.TrimSpace(syncKey) == "" && strings.TrimSpace(ruleID) == "" {
+	if strings.TrimSpace(syncKey) == "" {
+		syncKey, _ = mp["automationSyncKey"].(string)
+	}
+	changed := false
+	if _, hasID := mp["id"]; hasID || (strings.TrimSpace(syncKey) != "" && mp["automationId"] == nil) {
+		ruleID, _ := mp["id"].(string)
+		if strings.TrimSpace(syncKey) != "" || strings.TrimSpace(ruleID) != "" {
+			resolved := m.resolveAutomationIDFromPayload(ctx, ruleID, syncKey)
+			if resolved != strings.TrimSpace(ruleID) {
+				mp["id"] = resolved
+				changed = true
+			}
+		}
+	}
+	if _, hasAutoID := mp["automationId"]; hasAutoID {
+		autoID, _ := mp["automationId"].(string)
+		if strings.TrimSpace(syncKey) != "" || strings.TrimSpace(autoID) != "" {
+			resolved := m.resolveAutomationIDFromPayload(ctx, autoID, syncKey)
+			if resolved != strings.TrimSpace(autoID) {
+				mp["automationId"] = resolved
+				changed = true
+			}
+		}
+	}
+	if !changed {
 		return raw
 	}
-	resolved := m.resolveAutomationIDFromPayload(ctx, ruleID, syncKey)
-	if resolved == strings.TrimSpace(ruleID) {
-		return raw
-	}
-	mp["id"] = resolved
 	encoded, err := json.Marshal(mp)
 	if err != nil {
 		return raw
@@ -1859,16 +1917,40 @@ func (m *Manager) handleMobileHandoffTask(ctx context.Context, raw json.RawMessa
 	if coord == nil || !coord.IsEnabled() {
 		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "多端同步未启用"}
 	}
+	rewritten := m.rewritePayloadTaskIDBySyncKey(ctx, raw)
 	var p struct {
 		TaskID  string `json:"taskId"`
 		SyncKey string `json:"syncKey"`
 	}
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := json.Unmarshal(rewritten, &p); err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
 	}
 	taskID := m.resolveTaskIDFromPayload(ctx, p.TaskID, p.SyncKey)
 	if taskID == "" {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: "缺少 taskId 或 syncKey"}
+	}
+	// Route through desktop RPC handoffTaskToLocal so mobile handoffs also execute bestEffortPeerHandoffPrepare.
+	if m.rpcFn != nil {
+		resp := m.forwardDesktopRPC(ctx, "handoffTaskToLocal", rewritten, false)
+		if !resp.OK {
+			return resp
+		}
+		out := map[string]any{
+			"ok":            true,
+			"taskId":        taskID,
+			"ownerHostId":   coord.SelfHostID(),
+			"ownerHostName": coord.SelfHostName(),
+		}
+		if mp, ok := resp.Data.(map[string]any); ok {
+			for k, v := range mp {
+				if k == "status" {
+					continue
+				}
+				out[k] = v
+			}
+		}
+		resp.Data = out
+		return resp
 	}
 	worktreePath, handoffContext, err := coord.HandoffTaskToLocal(ctx, taskID)
 	if err != nil {
@@ -1969,11 +2051,14 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 		}
 	}
 
-	// Best-effort pause if the task is actively running on this host, then wait (bounded 4s)
+	// Best-effort pause/withdraw if the task is active or queued on this host, then wait (bounded 4s)
 	// for the local run to stop and release task:<syncKey> lease before snapshotting workspace delta.
-	wasActive := task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe ||
+	wasActive := task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe || task.Status == domain.StatusQueued ||
 		(syncKey != "" && coord.IsLeaseHeldBySelf("task:"+syncKey))
-	if (task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe) && m.rpcFn != nil {
+	if task.Status == domain.StatusQueued && m.rpcFn != nil {
+		wdReq, _ := json.Marshal(map[string]any{"taskId": taskID})
+		_, _ = m.rpcFn(ctx, "withdrawQueued", wdReq)
+	} else if (task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe) && m.rpcFn != nil {
 		pauseReq, _ := json.Marshal(map[string]any{"taskId": taskID})
 		_, _ = m.rpcFn(ctx, "cancelCurrentTurn", pauseReq)
 	}
@@ -1982,7 +2067,7 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 		for time.Now().Before(deadline) {
 			leaseHeld := syncKey != "" && coord.IsLeaseHeldBySelf("task:"+syncKey)
 			curTask, _ := m.store.GetTaskMeta(ctx, taskID)
-			stillRunning := curTask != nil && (curTask.Status == domain.StatusRunning || curTask.Status == domain.StatusNeedsMe)
+			stillRunning := curTask != nil && (curTask.Status == domain.StatusRunning || curTask.Status == domain.StatusNeedsMe || curTask.Status == domain.StatusQueued)
 			if !leaseHeld && !stillRunning {
 				if curTask != nil {
 					task = curTask
@@ -2051,6 +2136,15 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 			HeartbeatAt:     m.nowFn().UTC(),
 			UpdatedAt:       m.nowFn().UTC(),
 		})
+	}
+
+	m.mu.RLock()
+	flushBlobs := m.flushTaskBlobsFn
+	m.mu.RUnlock()
+	if flushBlobs != nil {
+		flushCtx, flushCancel := context.WithTimeout(ctx, 4*time.Second)
+		flushBlobs(flushCtx, taskID)
+		flushCancel()
 	}
 
 	return connectproto.MobileRPCResponse{

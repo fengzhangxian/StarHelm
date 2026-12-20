@@ -200,6 +200,7 @@
     const hasRunning = isPanelActive() && S.items.some(x => x.status === 'reviewing');
     if (hasRunning && !S.elapsedTimer) {
       S.elapsedTimer = setInterval(() => {
+        if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
         if (!isPanelActive()) {
           clearInterval(S.elapsedTimer);
           S.elapsedTimer = null;

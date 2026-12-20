@@ -96,12 +96,17 @@ func (s *Scheduler) shelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 			alreadyShelved = true
 			sameWake := (cur.ShelvedUntil == nil && wakeUTC == nil) ||
 				(cur.ShelvedUntil != nil && wakeUTC != nil && cur.ShelvedUntil.Equal(*wakeUTC))
-			if sameWake {
+			clearRemoteOwner := strings.TrimSpace(cur.OwnerHostID) != "" && s.isOwnedByOtherHost(cur.OwnerHostID)
+			if sameWake && !clearRemoteOwner {
 				return false, nil
 			}
 			cur.ShelvedUntil = wakeUTC
 			cur.ScheduledDispatchAt = nil
 			cur.ScheduledDispatch = nil
+			if clearRemoteOwner {
+				cur.OwnerHostID = ""
+				cur.OwnerHostName = ""
+			}
 			changed = true
 			return true, nil
 		}
@@ -123,6 +128,8 @@ func (s *Scheduler) shelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 		cur.ActiveCheckpoint = nil
 		cur.QueueOrder = 0
 		cur.ActiveRunID = ""
+		cur.OwnerHostID = ""
+		cur.OwnerHostName = ""
 		freezeElapsed(cur, now)
 		if cur.StationID == domain.StationOrca || cur.StationID == domain.StationT3Code {
 			cur.SessionID = ""
@@ -152,6 +159,7 @@ func (s *Scheduler) shelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 	if liveScr != "" {
 		_ = s.store.SaveTaskScreen(ctx, taskID, liveScr)
 	}
+	s.uploadTaskScreenAndStepsAsync(taskID)
 	if prevStatus == domain.StatusNeedsMe || prevStatus == domain.StatusPaused || prevStatus == domain.StatusRunning {
 		_ = s.store.ResolveAllCheckpoints(ctx, taskID, "任务已搁置（可随时恢复继续）")
 	}
@@ -367,6 +375,7 @@ func (s *Scheduler) CancelScheduledDispatch(ctx context.Context, taskID string) 
 		}
 		cur.ScheduledDispatchAt = nil
 		cur.ScheduledDispatch = nil
+		cur.TargetHostID = ""
 		if cur.Status == domain.StatusInbox && cur.Phase == "已预约开工" {
 			cur.Phase = "待派发"
 		}
@@ -482,7 +491,7 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				}
 				if s.isTargetedToOtherHost(targetHost) {
 					remainingPending = true
-					mustRescan = true
+					noteFuture(nowUTC.Add(60 * time.Second))
 					continue
 				}
 				// Avoid firing prematurely during cold boot before initial station probe completes.

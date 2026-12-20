@@ -348,7 +348,7 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 			}
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("peer handshake %s failed (%d): %s", baseURL, resp.StatusCode, strings.TrimSpace(string(rawBody)))
+			return nil, fmt.Errorf("peer handshake %s failed (%d): %s", baseURL, resp.StatusCode, truncatePeerErrorBody(rawBody, 512))
 		}
 
 		var hsResp connectproto.HandshakeResponse
@@ -421,21 +421,64 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 	return nil, errors.New("peer handshake failed after clock skew retry")
 }
 
+func truncatePeerErrorBody(raw []byte, maxBytes int) string {
+	s := strings.TrimSpace(string(raw))
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return s[:maxBytes]
+	}
+	return s[:maxBytes-3] + "..."
+}
+
+func isRelayBackoffError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "failed (503)") ||
+		strings.Contains(msg, "failed (502)") ||
+		strings.Contains(msg, "failed (504)") ||
+		strings.Contains(msg, "failed (404)") ||
+		strings.Contains(msg, "response (503)") ||
+		strings.Contains(msg, "response (502)") ||
+		strings.Contains(msg, "response (504)") ||
+		strings.Contains(msg, "response (404)") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "EOF")
+}
+
 func (c *PeerClient) markRouteFailed(rt string, err error) {
 	now := time.Now()
 	if c.nowFn != nil {
 		now = c.nowFn()
 	}
 	cand, _ := classifyRouteCandidate(rt)
-	isRelayUnavailable := err != nil && (strings.Contains(err.Error(), "failed (503)") || strings.Contains(err.Error(), "failed (404)"))
 	if cand.Kind == connectproto.RouteLAN || cand.Kind == connectproto.RouteTailscale {
 		// Failed direct LAN/Tailscale IPs back off for 30s so immediate failover to Relay stays fast.
 		c.mu.Lock()
 		bo := c.routeBackoff[rt]
 		c.routeBackoff[rt] = routeBackoffState{until: now.Add(30 * time.Second), failures: bo.failures + 1}
 		c.mu.Unlock()
-	} else if isRelayUnavailable {
-		// Relay 503/404 uses bounded 5s -> 30s exponential backoff (never 3 minutes!).
+	} else if isRelayBackoffError(err) {
+		// Relay 502/503/504/404, dial/transport errors, and timeouts use bounded 5s -> 30s exponential backoff (never 3 minutes!).
 		c.mu.Lock()
 		bo := c.routeBackoff[rt]
 		failures := bo.failures + 1
@@ -606,11 +649,15 @@ func (c *PeerClient) sendEncryptedRPC(
 			c.markRouteFailed(sess.baseURL, err)
 			return connectproto.MobileRPCResponse{}, 0, true, err
 		}
-		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, connectproto.MaxHTTPBodyBytes))
+		const maxPeerRPCResponseBytes = 2 * connectproto.MaxHTTPBodyBytes
+		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPeerRPCResponseBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
 			c.markRouteFailed(sess.baseURL, readErr)
 			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, readErr
+		}
+		if int64(len(rawBody)) > maxPeerRPCResponseBytes {
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, fmt.Errorf("peer rpc response exceeds %d bytes limit", maxPeerRPCResponseBytes)
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized {
@@ -619,12 +666,17 @@ func (c *PeerClient) sendEncryptedRPC(
 				c.setClockOffset(targetHostID, skew.ServerTimeMs)
 				continue
 			}
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, fmt.Errorf("peer session unauthorized (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, fmt.Errorf("peer session unauthorized (%d): %s", resp.StatusCode, truncatePeerErrorBody(rawBody, 512))
 		}
 
 		var outEnv connectproto.EncryptedHTTPEnvelope
 		if err := json.Unmarshal(rawBody, &outEnv); err != nil || outEnv.CiphertextB64 == "" {
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, fmt.Errorf("unexpected peer rpc response (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+			respErr := fmt.Errorf("unexpected peer rpc response (%d): %s", resp.StatusCode, truncatePeerErrorBody(rawBody, 512))
+			retry := resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode == http.StatusNotFound
+			if retry {
+				c.markRouteFailed(sess.baseURL, respErr)
+			}
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, retry, respErr
 		}
 		respNonce, err := connectproto.DecodeB64(outEnv.NonceB64)
 		if err != nil || len(respNonce) != 12 {
@@ -1240,6 +1292,25 @@ func (m *Manager) OnlineDesktopPeerHostIDs(ctx context.Context) []string {
 		out[i] = c.hostID
 	}
 	return out
+}
+
+// PushHotOpsToPeer pushes freshly written SyncOps directly to a single target same-space desktop peer
+// over Connect E2EE channels (preferring LAN > Tailscale > Relay).
+func (m *Manager) PushHotOpsToPeer(ctx context.Context, targetHostID string, ops []domain.SyncOp) (int, error) {
+	if m == nil || len(ops) == 0 || strings.TrimSpace(targetHostID) == "" {
+		return 0, nil
+	}
+	target, _, err := m.resolvePeerTarget(ctx, targetHostID)
+	if err != nil {
+		return 0, err
+	}
+	client := m.getOrCreatePeerClient(ctx)
+	if client == nil {
+		return 0, &PeerUnreachableError{HostID: target.HostID, HostName: target.HostID, Reason: "no_identity"}
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return client.PushHotOps(pCtx, target, ops)
 }
 
 // PushHotOpsToPeers pushes freshly written SyncOps best-effort to known online same-space desktop peers

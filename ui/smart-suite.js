@@ -737,9 +737,14 @@
     }
 
     if (S.cmdTab === 'all' || S.cmdTab === 'task') {
+      const snap = C()?.ui?.snap;
       const tasks = getTasks().filter(t => t.st !== 'archived').filter(t => {
         if (!ql) return true;
-        const hay = `${t.title || ''} ${t.sourceProject || ''} ${t.srcLbl || ''} ${t.externalId || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
+        const remoteHost = window.StarHelmSync?.getRemoteHostBadgeInfo?.(t, snap)?.hostName || '';
+        const resolvedOwnerHost = t.ownerHostId
+          ? (window.StarHelmSync?.resolveCustomHostName?.(t.ownerHostId, snap, t.ownerHostName) || t.ownerHostName || '')
+          : (t.ownerHostName || '');
+        const hay = `${t.title || ''} ${t.sourceProject || ''} ${t.srcLbl || ''} ${t.externalId || ''} ${t.ownerHostName || ''} ${resolvedOwnerHost} ${remoteHost} ${(t.tags || []).join(' ')}`.toLowerCase();
         return hay.includes(ql);
       }).slice(0, S.cmdTab === 'task' ? 40 : 12);
       tasks.forEach(t => items.push({
@@ -747,6 +752,7 @@
         _tid: t.id,
         badge: statusLabel(t.st),
         badgeCls: t.st === 'needs_me' ? 'warn' : (t.st === 'done' ? 'ok' : ''),
+        remoteBadgeHtml: window.StarHelmSync?.renderRemoteHostBadge?.(t, snap, { compact: true }) || '',
         titleHtml: highlightEsc(t.title, q),
         snippetHtml: esc([t.srcLbl, t.sourceProject, t.externalId].filter(Boolean).join(' · ')),
         run: () => jumpToTask(t.id),
@@ -794,6 +800,7 @@
       <button type="button" class="sm-cmd-item${idx === S.cmdActiveIdx ? ' active' : ''}" data-sm-cmd-idx="${idx}">
         <div class="sm-cmd-row-top">
           <span class="sm-badge-pill ${it.badgeCls || ''}">${esc(it.badge)}</span>
+          ${it.remoteBadgeHtml || ''}
           <span class="sm-cmd-lbl">${it.titleHtml}</span>
           ${idx === S.cmdActiveIdx ? '<span class="sm-cmd-enter">↵</span>' : ''}
         </div>
@@ -2324,6 +2331,7 @@
     const hasActive = getSplitJobList().some(j => isSplitJobActiveStatus(j.status));
     if (hasActive && !S.splitTickTimer) {
       S.splitTickTimer = setInterval(() => {
+        if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
         const activeNow = getSplitJobList().some(j => isSplitJobActiveStatus(j.status));
         if (!activeNow) {
           clearInterval(S.splitTickTimer);

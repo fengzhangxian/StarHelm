@@ -162,22 +162,59 @@ export function resolvePeerRepoEntries(targetPeer?: MobileSpacePeer | null): Mob
   return out;
 }
 
+function lookupMemberAlias(
+  memberAliases: Record<string, string> | null | undefined,
+  idLower: string,
+): string {
+  if (!memberAliases || typeof memberAliases !== 'object' || !idLower) return '';
+  for (const [k, v] of Object.entries(memberAliases)) {
+    if (String(k || '').trim().toLowerCase() === idLower) {
+      const clean = String(v || '').trim();
+      if (clean) return clean;
+    }
+  }
+  return '';
+}
+
 /**
- * Resolves a human-friendly host name for a `hostId` from `spacePeers` or fallback host record.
+ * Resolves a human-friendly host name for a `hostId` with strict custom-name priority:
+ * 1) live `memberAliases[hostId]` (case-insensitive)
+ * 2) live `peer.customName` / `peer.hostName` in `peers`
+ * 3) fallback name string (e.g. stale `task.ownerHostName`) or fallback host record
+ * 4) `hostId`
  */
 export function resolvePeerHostName(
   hostId: string | undefined,
-  peers?: ReadonlyArray<Pick<MobileSpacePeer, 'hostId' | 'hostName'>> | null,
-  fallbackHost?: { hostId?: string; hostName?: string } | null,
+  peers?: ReadonlyArray<Pick<MobileSpacePeer, 'hostId' | 'hostName'> & { customName?: string }> | null,
+  fallback?: string | { hostId?: string; hostName?: string } | null,
+  memberAliases?: Record<string, string> | null,
 ): string {
   const id = String(hostId || '').trim();
-  if (!id) return '';
+  const fallbackStr = typeof fallback === 'string' ? fallback.trim() : '';
+  if (!id) return fallbackStr;
+  const idLower = id.toLowerCase();
+
+  // 1) Live custom alias map ALWAYS takes highest priority
+  const alias = lookupMemberAlias(memberAliases, idLower);
+  if (alias) return alias;
+
+  // 2) Live peer profile (customName -> hostName) beats stale task.ownerHostName
   if (Array.isArray(peers)) {
-    const hit = peers.find(p => p && p.hostId === id);
-    if (hit?.hostName) return hit.hostName;
+    const hit = peers.find(p => p && String(p.hostId || '').trim().toLowerCase() === idLower);
+    const peerCustom = String(hit?.customName || '').trim();
+    if (peerCustom) return peerCustom;
+    const peerName = String(hit?.hostName || '').trim();
+    if (peerName) return peerName;
   }
-  if (fallbackHost?.hostId === id && fallbackHost.hostName) {
-    return fallbackHost.hostName;
+
+  // 3) Fallback name string or host record
+  if (fallbackStr) return fallbackStr;
+  if (fallback && typeof fallback === 'object') {
+    const fbId = String(fallback.hostId || '').trim().toLowerCase();
+    const fbName = String(fallback.hostName || '').trim();
+    if (fbId && fbId === idLower && fbName) return fbName;
   }
+
+  // 4) Raw hostId
   return id;
 }

@@ -719,20 +719,70 @@
     return String(overrideSelfId || state.selfHostId || state.syncStatus?.hostId || '').trim();
   }
 
-  function getWidgetSelfHostName(overrideSelfName) {
-    return String(overrideSelfName || state.selfHostName || state.syncStatus?.hostName || '本机').trim() || '本机';
+  function resolveWidgetHostName(hostId, fallbackName = '') {
+    const hid = String(hostId || '').trim();
+    const fb = String(fallbackName || '').trim();
+    if (!hid) return fb;
+    const hidLower = hid.toLowerCase();
+    const ss = state.syncStatus;
+
+    // 1) state.syncStatus?.memberAliases
+    const aliases = ss?.memberAliases;
+    if (aliases && typeof aliases === 'object') {
+      for (const [k, v] of Object.entries(aliases)) {
+        if (String(k || '').trim().toLowerCase() === hidLower) {
+          const clean = String(v || '').trim();
+          if (clean) return clean;
+        }
+      }
+    }
+
+    // 2) state.syncStatus?.members (customName)
+    const members = Array.isArray(ss?.members) ? ss.members : [];
+    const mem = members.find(m => String(m?.hostId || '').trim().toLowerCase() === hidLower) || null;
+    const memCustom = String(mem?.customName || '').trim();
+    if (memCustom) return memCustom;
+
+    // 3) state.peers / state.syncStatus?.peers (hostName)
+    const peers = getWidgetPeersList();
+    const peer = peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hidLower) || null;
+    const peerName = String(peer?.hostName || '').trim();
+    if (peerName) return peerName;
+
+    // 4) self hostName
+    const selfId = getWidgetSelfHostId('');
+    if (selfId && hidLower === selfId.toLowerCase()) {
+      const selfName = String(ss?.hostName || state.selfHostName || '').trim();
+      if (selfName) return selfName;
+    }
+
+    // 5) fallbackName (e.g. t.ownerHostName)
+    if (fb) return fb;
+
+    // 6) member.hostName
+    const memName = String(mem?.hostName || '').trim();
+    if (memName) return memName;
+
+    return hid;
+  }
+
+  function getWidgetSelfHostName(overrideSelfName, overrideSelfId) {
+    const selfId = getWidgetSelfHostId(overrideSelfId);
+    const fb = String(overrideSelfName || state.selfHostName || state.syncStatus?.hostName || '本机').trim() || '本机';
+    return (selfId ? resolveWidgetHostName(selfId, fb) : fb) || '本机';
   }
 
   function getWidgetDispatchHosts(overridePeers, overrideSelfId, overrideSelfName) {
     const selfId = getWidgetSelfHostId(overrideSelfId);
-    const selfName = getWidgetSelfHostName(overrideSelfName);
+    const selfName = getWidgetSelfHostName(overrideSelfName, selfId);
     const rawPeers = getWidgetPeersList(overridePeers);
     const remoteDesktop = rawPeers.filter(p => {
       if (!p || !p.hostId) return false;
       const pid = String(p.hostId).trim();
       if (!pid) return false;
       if (selfId && pid.toLowerCase() === selfId.toLowerCase()) return false;
-      if (String(p.role || '').trim().toLowerCase() === 'mobile') return false;
+      const role = String(p.role || '').trim().toLowerCase();
+      if (role === 'mobile' || role === 'mobile_client') return false;
       return true;
     });
     if (!remoteDesktop.length) return [];
@@ -768,7 +818,7 @@
         : rawMapped.filter(Boolean).map(cid => ({ canonicalId: String(cid).trim(), name: String(cid).split('/').pop() || String(cid) }));
       return {
         hostId: String(p.hostId).trim(),
-        hostName: String(p.hostName || p.hostId).trim(),
+        hostName: resolveWidgetHostName(p.hostId, p.hostName) || String(p.hostName || p.hostId).trim(),
         isSelf: false,
         online,
         connectEnabled,
@@ -799,7 +849,7 @@
     const ownerId = String(t.ownerHostId || '').trim();
     if (ownerId && (!selfId || ownerId.toLowerCase() !== selfId.toLowerCase())) {
       const peer = findPeer(ownerId);
-      const hostName = String(t.ownerHostName || peer?.hostName || ownerId).trim();
+      const hostName = resolveWidgetHostName(ownerId, t.ownerHostName);
       const online = peer ? Boolean(peer.online) : true;
       const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
       const reachable = Boolean(online && connectEnabled);
@@ -817,7 +867,7 @@
     const targetId = String(t.targetHostId || t.scheduledDispatch?.targetHostId || '').trim();
     if (targetId && t.st === 'inbox' && (!selfId || targetId.toLowerCase() !== selfId.toLowerCase())) {
       const peer = findPeer(targetId);
-      const hostName = String(peer?.hostName || targetId).trim();
+      const hostName = resolveWidgetHostName(targetId, peer?.hostName);
       const online = peer ? Boolean(peer.online) : true;
       const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
       const reachable = Boolean(online && connectEnabled);
@@ -1504,6 +1554,7 @@
         const done = isDoneTask(t);
         const justDropped = state.calJustDroppedTaskId && state.calJustDroppedTaskId === t.id;
         const isMultiSel = state.selectedTaskIds.has(t.id);
+        const rh = getWidgetRemoteHostBadgeInfo(t);
         const cls = [
           'w-cal-bar',
           prioClass(t.priority),
@@ -1513,13 +1564,17 @@
           done ? 'is-done' : '',
           justDropped ? 'is-just-dropped' : '',
           isMultiSel ? 'is-multi-selected' : '',
+          rh ? 'is-remote-host' : '',
         ].filter(Boolean).join(' ');
+        const rhTip = rh ? ` · ${rh.title}` : '';
         const tip = seg.span.isMultiDay
-          ? `${t.title}（${seg.span.startYmd} ~ ${seg.span.endYmd}，拖动可平移日期，拖左右边可调跨度）`
-          : `${t.title}（拖动可换日期，拖左右边可拉成跨多天）`;
+          ? `${t.title}${rhTip}（${seg.span.startYmd} ~ ${seg.span.endYmd}，拖动可平移日期，拖左右边可调跨度）`
+          : `${t.title}${rhTip}（拖动可换日期，拖左右边可拉成跨多天）`;
+        const rhDotCls = rh ? (!rh.online ? 'is-offline' : (rh.reachable ? 'is-online' : 'is-amber')) : '';
+        const rhHtml = rh ? `<span class="w-cal-bar-host ${rhDotCls}" aria-hidden="true">${W_MONITOR_SVG}</span>` : '';
         const leftHandle = !seg.startsBefore ? '<span class="w-cal-bar-handle is-left" data-cal-resize="start" title="拖动调整开始日期"></span>' : '';
         const rightHandle = !seg.endsAfter ? '<span class="w-cal-bar-handle is-right" data-cal-resize="end" title="拖动调整结束日期"></span>' : '';
-        return `<button type="button" class="${cls}" style="grid-column:${seg.cStart + 1} / span ${seg.colSpan};grid-row:${seg.laneIdx + 1}" data-cal-task-id="${esc(t.id)}" data-cal-bar-ymd="${wk.ymds[seg.cStart]}" data-cal-start="${seg.span.startYmd}" data-cal-end="${seg.span.endYmd}" data-cal-multi="${seg.span.isMultiDay ? '1' : '0'}" data-cal-lane="${seg.laneIdx}" data-cal-wk="${wk.startYmd}" title="${esc(tip)}">${leftHandle}${seg.startsBefore ? '<span class="w-cal-bar-cont">‹</span>' : ''}<span class="w-cal-bar-txt">${esc(t.title)}</span>${seg.endsAfter ? '<span class="w-cal-bar-cont">›</span>' : ''}${rightHandle}</button>`;
+        return `<button type="button" class="${cls}" style="grid-column:${seg.cStart + 1} / span ${seg.colSpan};grid-row:${seg.laneIdx + 1}" data-cal-task-id="${esc(t.id)}" data-cal-bar-ymd="${wk.ymds[seg.cStart]}" data-cal-start="${seg.span.startYmd}" data-cal-end="${seg.span.endYmd}" data-cal-multi="${seg.span.isMultiDay ? '1' : '0'}" data-cal-lane="${seg.laneIdx}" data-cal-wk="${wk.startYmd}" title="${esc(tip)}">${leftHandle}${seg.startsBefore ? '<span class="w-cal-bar-cont">‹</span>' : ''}${rhHtml}<span class="w-cal-bar-txt">${esc(t.title)}</span>${seg.endsAfter ? '<span class="w-cal-bar-cont">›</span>' : ''}${rightHandle}</button>`;
       }).join('');
 
       const usedLanes = placed.reduce((acc, s) => Math.max(acc, s.laneIdx + 1), 0);
@@ -2009,6 +2064,9 @@
     const isSwitch = state.selectedTaskId === taskId;
     state.selectedTaskId = taskId;
     state.detailSide = side === 'left' ? 'left' : 'right';
+    if (!isSwitch) {
+      state.detailTargetHostId = '';
+    }
     const isSilentReload = !animate && isSwitch && state.detailTask?.id === taskId;
     if (!isSilentReload) {
       state.detailEditingDesc = false;
@@ -2031,6 +2089,14 @@
       if (state.selectedTaskId !== taskId) return;
       if (res?.task) {
         state.detailTask = res.task;
+        if (!isSwitch) {
+          const selfId = getWidgetSelfHostId('').toLowerCase();
+          const candHostId = String(res.task.targetHostId || res.task.scheduledDispatch?.targetHostId || '').trim();
+          const reachableRemote = candHostId && (!selfId || candHostId.toLowerCase() !== selfId)
+            ? getWidgetDispatchHosts().find(h => !h.isSelf && h.hostId.toLowerCase() === candHostId.toLowerCase() && h.reachable)
+            : null;
+          state.detailTargetHostId = reachableRemote ? reachableRemote.hostId : '';
+        }
         prefetchDetailMedia(res.task);
       }
     } catch (_) {
@@ -2117,12 +2183,12 @@
     const atts = Array.isArray(t.attachments) ? t.attachments : [];
     const sourceMedia = Array.isArray(t.sourceMedia) ? t.sourceMedia : [];
 
-    const attReadySig = atts.map(a => `${a.id}:${state.attPreviewCache[`${t.id}:${a.id}`]?.dataUrl ? 1 : 0}`).join(',');
+    const attReadySig = atts.map(a => `${a.id}:${Boolean(state.attPreviewCache[`${t.id}:${a.id}`]) ? 1 : 0}`).join(',');
     const smReadySig = sourceMedia.map(m => `${m.id}:${state.sourceMediaCache[`${t.id}:${m.id}`]?.dataUrl ? 1 : 0}`).join(',');
     const detailRh = getWidgetRemoteHostBadgeInfo(t);
     const detailRhSig = detailRh ? `${detailRh.kind}:${detailRh.hostId}:${detailRh.hostName}:${detailRh.online ? 1 : 0}:${detailRh.reachable ? 1 : 0}` : '';
     const detailHosts = getWidgetDispatchHosts();
-    const detailHostsSig = detailHosts.map(h => `${h.hostId}:${h.reachable ? 1 : 0}:${h.loadText}`).join(',');
+    const detailHostsSig = detailHosts.map(h => `${h.hostId}:${h.hostName}:${h.reachable ? 1 : 0}:${h.loadText}`).join(',');
     const detailSig = [
       t.id, t.st, t.title || '', descRaw, summaryRaw, t.due || '', t.startAt || t.start || '',
       t.priority || 0, t.pinned ? 1 : 0, t.source || '', t.srcLbl || '', tags.join(','), t.updatedAt || '',
@@ -2308,19 +2374,28 @@
       ` : ''}
     `;
 
-    const canDispatch = !done && t.st === 'inbox' && state.defaultStationId;
     const onlineRemoteHosts = detailHosts.filter(h => !h.isSelf && h.reachable);
     let curDetailHostId = String(state.detailTargetHostId || '').trim();
     if (curDetailHostId && !onlineRemoteHosts.some(h => h.hostId === curDetailHostId)) {
       curDetailHostId = '';
       state.detailTargetHostId = '';
     }
+    const remoteHostHasStation = h => !Array.isArray(h?.readyStations) || h.readyStations.length === 0 || h.readyStations.some(s => s && s.ready !== false);
+    if (!curDetailHostId && !state.defaultStationId) {
+      const firstReadyRemote = onlineRemoteHosts.find(remoteHostHasStation);
+      if (firstReadyRemote) {
+        curDetailHostId = firstReadyRemote.hostId;
+        state.detailTargetHostId = firstReadyRemote.hostId;
+      }
+    }
+    const curRemoteHostObj = curDetailHostId ? onlineRemoteHosts.find(h => h.hostId === curDetailHostId) : null;
+    const canDispatch = !done && t.st === 'inbox' && Boolean(curRemoteHostObj ? remoteHostHasStation(curRemoteHostObj) : (state.defaultStationId || onlineRemoteHosts.some(remoteHostHasStation)));
     const detailHostSelHtml = (canDispatch && onlineRemoteHosts.length > 0) ? `
       <select id="wDetailHostSel" class="w-detail-host-sel" title="选择派发执行主机" aria-label="选择执行主机">
         ${detailHosts.map(h => {
           const val = h.isSelf ? '' : h.hostId;
           const isSel = h.isSelf ? !curDetailHostId : (curDetailHostId === h.hostId);
-          const lbl = h.isSelf ? `本机` : `${h.hostName} (${h.loadText})`;
+          const lbl = h.isSelf ? (h.hostName && h.hostName !== '本机' ? `本机 (${h.hostName})` : '本机') : `${h.hostName} (${h.loadText})`;
           return `<option value="${esc(val)}"${isSel ? ' selected' : ''}${!h.reachable ? ' disabled' : ''}>${esc(lbl)}</option>`;
         }).join('')}
       </select>` : '';
@@ -3218,14 +3293,26 @@
   }
 
   async function dispatchTaskToDefault(taskId, targetHostId = '') {
-    if (!state.defaultStationId) {
+    const cleanHost = String(targetHostId || '').trim();
+    let stationId = state.defaultStationId;
+    if (cleanHost) {
+      const hosts = getWidgetDispatchHosts();
+      const targetHost = hosts.find(h => !h.isSelf && h.hostId === cleanHost && h.reachable) || null;
+      const rStations = Array.isArray(targetHost?.readyStations)
+        ? targetHost.readyStations.filter(s => s && s.id && s.ready !== false)
+        : [];
+      if (rStations.length > 0) {
+        const matched = stationId ? rStations.find(s => s.id === stationId) : null;
+        stationId = matched ? matched.id : rStations[0].id;
+      }
+    }
+    if (!stationId) {
       showToast('当前没有在线的 AI 工位，请在星舵主界面配置');
       return null;
     }
-    const cleanHost = String(targetHostId || '').trim();
     const res = await callBackend('dispatch', {
       taskIds: [taskId],
-      stationId: state.defaultStationId,
+      stationId,
       strategy: 'single',
       mode: 'editable',
       ...(cleanHost ? { targetHostId: cleanHost } : {}),
@@ -4929,9 +5016,10 @@
       || visibleStations.find(s => s.id === pf.stationId)
       || visibleStations[0]
       || { id: pf.stationId || 'claude', name: 'AI 工位', ready: false };
-    if (st.id && st.id !== pf.stationId) {
+    if (st.id && (st.id !== pf.stationId || pf._reapplyDefaultsOnHostSwitch)) {
       pf.stationId = st.id;
-      applyPreflightStationDefaults(pf, st, pf.tasks[0] || null);
+      pf._reapplyDefaultsOnHostSwitch = false;
+      applyPreflightStationDefaults(pf, st, null);
     }
 
     const isMulti = pf.tasks.length >= 2;
@@ -5329,7 +5417,15 @@
     $('#wPfHostRow')?.addEventListener('click', e => {
       const btn = e.target.closest('[data-pf-host]');
       if (!btn || btn.disabled || !state.preflightState) return;
-      state.preflightState.targetHostId = btn.dataset.pfHost || '';
+      const pf = state.preflightState;
+      const nextHostId = btn.dataset.pfHost || '';
+      if (pf.targetHostId === nextHostId) return;
+      pf.targetHostId = nextHostId;
+      pf.model = '';
+      pf.subAgent = '';
+      pf.effort = '';
+      pf.sandbox = '';
+      pf._reapplyDefaultsOnHostSwitch = true;
       renderDispatchPreflight();
     });
     $('#wPfStationPills')?.addEventListener('click', e => {
@@ -7723,7 +7819,7 @@
       if ($('#wPfHostRow')) { $('#wPfHostRow').innerHTML = ''; $('#wPfHostRow').hidden = true; }
       if ($('#wPfRemoteStrip')) { $('#wPfRemoteStrip').textContent = ''; $('#wPfRemoteStrip').hidden = true; }
       if ($('#wPfStationPills')) $('#wPfStationPills').innerHTML = '';
-      if ($('#wPfRepo')) $('#wPfRepo').innerHTML = '';
+      if ($('#wPfRepo')) { $('#wPfRepo').innerHTML = ''; delete $('#wPfRepo').dataset.repoScope; }
       if ($('#wPfModelList')) $('#wPfModelList').innerHTML = '';
       if ($('#wPfNote')) $('#wPfNote').value = '';
       if ($('#wPfTplText')) $('#wPfTplText').value = '';
@@ -7797,6 +7893,7 @@
         closePopovers();
         state.selectedTaskId = '';
         state.detailTask = null;
+        state.detailTargetHostId = '';
         state.detailEditingDesc = false;
         state.detailEditPreview = false;
         state.detailDraftDesc = '';
@@ -7810,6 +7907,35 @@
       } else if (state.selectedTaskId) {
         state.selectedTaskId = '';
         renderMainContent();
+      }
+      return;
+    }
+    if (event === 'sync:status') {
+      if (payload && typeof payload === 'object') {
+        state.syncStatus = payload;
+        if (payload.hostId) state.selfHostId = String(payload.hostId).trim();
+        if (payload.hostName) state.selfHostName = String(payload.hostName).trim();
+        if (Array.isArray(payload.peers)) state.peers = payload.peers;
+      }
+      if (IS_DETAIL_WINDOW) {
+        if (state.selectedTaskId && state.detailTask) {
+          renderDetailPane();
+        }
+      } else if (IS_DISPATCH_WINDOW) {
+        if (state.preflightState && payload && typeof payload === 'object') {
+          if (Array.isArray(payload.peers)) state.preflightState.peers = payload.peers;
+          if (payload.hostId) state.preflightState.selfHostId = String(payload.hostId).trim();
+          if (payload.hostName) state.preflightState.selfHostName = String(payload.hostName).trim();
+          const ae = document.activeElement;
+          const isEditingPf = Boolean(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT'));
+          if (!isEditingPf) renderDispatchPreflight();
+        }
+      } else if (!IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) {
+        if (!state.calDragging) {
+          renderMainContent();
+        } else {
+          state.pendingRefreshAfterDrag = true;
+        }
       }
       return;
     }

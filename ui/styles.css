@@ -11664,6 +11664,25 @@ body.is-cr-resizing, body.is-cr-resizing * {
   gap: 6px;
   flex-shrink: 0;
 }
+.sync-member-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.sync-member-rename-input {
+  flex: 1;
+  min-width: 140px;
+  max-width: 280px;
+  height: 26px !important;
+  padding: 2px 8px !important;
+  font-size: calc(12px * var(--font-scale, 1)) !important;
+}
+.sync-member-orig {
+  color: var(--text-3);
+  font-family: var(--font-ui, inherit);
+}
 .sync-upd-pill {
   display: inline-flex;
   align-items: center;

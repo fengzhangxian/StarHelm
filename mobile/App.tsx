@@ -62,8 +62,13 @@ import {
   type DeviceIdentity,
 } from './src/storage/store';
 import { ConnectClient, pairWithDesktopQR } from './src/transport/client';
-import { OfflineMailboxClient, type MobileOfflineOpInput } from './src/transport/mailboxSync';
 import {
+  OfflineMailboxClient,
+  hydrateTaskBlobsFromMailbox,
+  type MobileOfflineOpInput,
+} from './src/transport/mailboxSync';
+import {
+  SpaceFailoverCoordinator,
   SpaceRouter,
   TargetPeerUnreachableError,
   alignTaskDetailToLocalId,
@@ -74,6 +79,7 @@ import {
   isMatchingTaskDetail,
   type SpaceRouteContext,
 } from './src/transport/spaceRouter';
+import { buildAutomationRpcPayload } from './src/utils/automationHelpers';
 import { computePostponedDue } from './src/utils/agentSteps';
 import { enrichHostsConnectEnabled, resolveHostConnectStatus } from './src/utils/taskAttributes';
 import {
@@ -854,31 +860,41 @@ export default function App() {
     return () => clearTimeout(t);
   }, [bootReady, updatePrefs.autoCheck, updatePrefs.ignoredVersion, runUpdateCheck]);
 
-  const refreshAutomationsFromHost = useCallback(async (client: ConnectClient) => {
-    try {
-      const [rulesRes, runsRes, tplsRes] = await Promise.all([
-        client.call<AutomationRule[]>('mobile.listAutomations', {}),
-        client.call<AutomationRun[]>('mobile.listAutomationRuns', { limit: 80 }),
-        client
-          .call<AutomationTemplate[]>('mobile.listAutomationTemplates', {})
-          .catch(() => [] as AutomationTemplate[]),
-      ]);
-      const nextRules = Array.isArray(rulesRes) ? rulesRes : [];
-      const nextRuns = Array.isArray(runsRes) ? runsRes : [];
-      const nextTpls = Array.isArray(tplsRes) ? tplsRes : [];
-      setAutomations(nextRules);
-      setAutomationRuns(nextRuns);
-      if (nextTpls.length > 0) setAutomationTemplates(nextTpls);
-      setAutomationsUnsupported(false);
-      return { rules: nextRules, runs: nextRuns };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/forbidden_rpc|未向移动端开放|未授权/i.test(msg)) {
-        setAutomationsUnsupported(true);
+  const refreshAutomationsFromHost = useCallback(
+    async (client: ConnectClient, filterRule?: Pick<AutomationRule, 'id' | 'syncKey'> | null) => {
+      try {
+        const [rulesRes, runsRes, tplsRes] = await Promise.all([
+          client.call<AutomationRule[]>('mobile.listAutomations', {}),
+          client.call<AutomationRun[]>(
+            'mobile.listAutomationRuns',
+            buildAutomationRpcPayload(
+              'mobile.listAutomationRuns',
+              { limit: 80, ...(filterRule?.id ? { automationId: filterRule.id } : {}) },
+              filterRule,
+            ),
+          ),
+          client
+            .call<AutomationTemplate[]>('mobile.listAutomationTemplates', {})
+            .catch(() => [] as AutomationTemplate[]),
+        ]);
+        const nextRules = Array.isArray(rulesRes) ? rulesRes : [];
+        const nextRuns = Array.isArray(runsRes) ? runsRes : [];
+        const nextTpls = Array.isArray(tplsRes) ? tplsRes : [];
+        setAutomations(nextRules);
+        setAutomationRuns(nextRuns);
+        if (nextTpls.length > 0) setAutomationTemplates(nextTpls);
+        setAutomationsUnsupported(false);
+        return { rules: nextRules, runs: nextRuns };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/forbidden_rpc|未向移动端开放|未授权/i.test(msg)) {
+          setAutomationsUnsupported(true);
+        }
+        return null;
       }
-      return null;
-    }
-  }, []);
+    },
+    [],
+  );
 
   const touchPeerClientIdleTimer = useCallback((hostId: string) => {
     const prev = peerClientIdleTimersRef.current.get(hostId);
@@ -1024,6 +1040,43 @@ export default function App() {
     },
     [activeHostId, getOrConnectPeerClient, touchPeerClientIdleTimer],
   );
+  const callSpaceRoutedRef = useRef(callSpaceRouted);
+  callSpaceRoutedRef.current = callSpaceRouted;
+  const getOrConnectPeerClientRef = useRef(getOrConnectPeerClient);
+  getOrConnectPeerClientRef.current = getOrConnectPeerClient;
+  const failoverCoordRef = useRef(new SpaceFailoverCoordinator({ cooldownMs: 12_000 }));
+
+  const probeDesktopPeerForFailover = useCallback(
+    async (peerHost: PairedHostRecord): Promise<boolean> => {
+      if (!identity) return false;
+      const probe = new ConnectClient({
+        host: peerHost,
+        devicePub: identity.pub,
+        devicePriv: identity.priv,
+        devicePubB64: identity.pubB64,
+      });
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          probe.connect({ silent: true }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('failover probe timeout')), 5000);
+          }),
+        ]);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        if (timer) clearTimeout(timer);
+        try {
+          probe.stop();
+        } catch {}
+      }
+    },
+    [identity],
+  );
+  const probeDesktopPeerForFailoverRef = useRef(probeDesktopPeerForFailover);
+  probeDesktopPeerForFailoverRef.current = probeDesktopPeerForFailover;
 
   useEffect(() => {
     return () => {
@@ -1110,6 +1163,24 @@ export default function App() {
             },
           });
           setOfflineMailboxMode(true);
+          if (snap.memberAliases && Object.keys(snap.memberAliases).length > 0) {
+            const nextAliases = snap.memberAliases;
+            setBootstrap(prev => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                memberAliases: { ...(prev.memberAliases || {}), ...nextAliases },
+                ...(prev.syncSpace
+                  ? {
+                      syncSpace: {
+                        ...prev.syncSpace,
+                        memberAliases: { ...(prev.syncSpace.memberAliases || {}), ...nextAliases },
+                      },
+                    }
+                  : {}),
+              };
+            });
+          }
           if (snap.tasks.length > 0 || !tasksHydratedRef.current) {
             tasksHydratedRef.current = true;
             setTasks(snap.tasks);
@@ -1324,7 +1395,10 @@ export default function App() {
         if (clientRef.current !== client) return;
         void Promise.all([
           client.call<AutomationRule[]>('mobile.listAutomations', {}),
-          client.call<AutomationRun[]>('mobile.listAutomationRuns', { limit: 80 }),
+          client.call<AutomationRun[]>(
+            'mobile.listAutomationRuns',
+            buildAutomationRpcPayload('mobile.listAutomationRuns', { limit: 80 }),
+          ),
         ])
           .then(([rulesRes, runsRes]) => {
             if (clientRef.current !== client) return;
@@ -1408,11 +1482,19 @@ export default function App() {
             detailRefreshTimerRef.current = null;
             if (cancelled || selectedTaskIdRef.current !== tid) return;
             const curSel = selectedTaskRef.current;
-            void client
-              .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', {
-                taskId: tid,
-                ...(curSel?.syncKey ? { syncKey: curSel.syncKey } : {}),
-              })
+            const ownerHostId = selectedTaskOwnerHostIdRef.current || curSel?.ownerHostId || undefined;
+            void callSpaceRoutedRef
+              .current<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+                'mobile.getTaskDetail',
+                {
+                  taskId: tid,
+                  ...(curSel?.syncKey ? { syncKey: curSel.syncKey } : {}),
+                },
+                {
+                  task: curSel,
+                  ownerHostId,
+                },
+              )
               .then(res => {
                 if (cancelled || selectedTaskIdRef.current !== tid) return;
                 const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
@@ -1492,6 +1574,11 @@ export default function App() {
               }, 120);
             }
           }
+          return;
+        }
+
+        if (ev.event === 'sync:status') {
+          scheduleRefreshAllFromHost(client, activeHost.hostId, 250);
           return;
         }
 
@@ -1861,12 +1948,33 @@ export default function App() {
         // Drain any offline widget completions / quick-adds & pendingOutbox BEFORE fetching fresh tasks so state never reverts.
         const defSt = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
         await Promise.all([
-          drainWidgetAndOfflineQueues(client, defSt).catch(() => {}),
+          drainWidgetAndOfflineQueues(client, defSt, undefined, undefined, {
+            activeHostId: activeHost.hostId,
+            getOrConnectPeerClient: getOrConnectPeerClientRef.current,
+            onDispatchError: async ({ taskId, syncKey, stationId, targetHostId, clientRequestId }) => {
+              await enqueuePendingOutbox({
+                clientRequestId,
+                action: 'mobile.dispatchTask',
+                syncKey: syncKey || undefined,
+                payload: {
+                  ...(taskId ? { taskId } : {}),
+                  ...(syncKey ? { syncKey } : {}),
+                  stationId,
+                  ...(targetHostId ? { targetHostId } : {}),
+                },
+                spaceId: activeHost.spaceId,
+                createdAt: Date.now(),
+              });
+            },
+          }).catch(() => {}),
           drainPendingOutbox(client, {
             load: loadPendingOutbox,
             remove: removePendingOutbox,
+            enqueue: enqueuePendingOutbox,
             spaceId: activeHost.spaceId,
             defaultStationId: defSt,
+            activeHostId: activeHost.hostId,
+            getOrConnectPeerClient: getOrConnectPeerClientRef.current,
           }).catch(() => {}),
         ]);
         void refreshPendingOutboxCount();
@@ -1876,12 +1984,29 @@ export default function App() {
       })
       .catch(async () => {
         if (!cancelled) {
-          const mailboxOk = await refreshTasksFromOfflineMailbox().catch(() => false);
-          finishBoot(
-            mailboxOk
-              ? '已切入离线盲信箱只读快照'
-              : '电脑暂未在线，已加载本地缓存',
-          );
+          let mailboxOk = false;
+          const failoverRes = await failoverCoordRef.current
+            .handleOffline({
+              hosts: hostsRef.current,
+              activeHostId: activeHost.hostId,
+              probeHost: probeDesktopPeerForFailoverRef.current,
+              onSwitchHost: switchedHostId => {
+                setActiveHostId(switchedHostId);
+                void saveActiveHostId(switchedHostId);
+              },
+              onAllOffline: async () => {
+                mailboxOk = await refreshTasksFromOfflineMailbox().catch(() => false);
+              },
+              isCancelled: () => cancelled,
+            })
+            .catch(() => null);
+          if (!cancelled && !failoverRes?.switchedToHostId) {
+            finishBoot(
+              mailboxOk
+                ? '已切入离线盲信箱只读快照'
+                : '电脑暂未在线，已加载本地缓存',
+            );
+          }
         }
       });
 
@@ -1934,12 +2059,33 @@ export default function App() {
         if (clientRef.current && conn.state === 'connected') {
           const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
           void Promise.all([
-            drainWidgetAndOfflineQueues(clientRef.current, defStation),
+            drainWidgetAndOfflineQueues(clientRef.current, defStation, undefined, undefined, {
+              activeHostId: activeHost?.hostId,
+              getOrConnectPeerClient: getOrConnectPeerClientRef.current,
+              onDispatchError: async ({ taskId, syncKey, stationId, targetHostId, clientRequestId }) => {
+                await enqueuePendingOutbox({
+                  clientRequestId,
+                  action: 'mobile.dispatchTask',
+                  syncKey: syncKey || undefined,
+                  payload: {
+                    ...(taskId ? { taskId } : {}),
+                    ...(syncKey ? { syncKey } : {}),
+                    stationId,
+                    ...(targetHostId ? { targetHostId } : {}),
+                  },
+                  spaceId: activeHost?.spaceId,
+                  createdAt: Date.now(),
+                });
+              },
+            }),
             drainPendingOutbox(clientRef.current, {
               load: loadPendingOutbox,
               remove: removePendingOutbox,
+              enqueue: enqueuePendingOutbox,
               spaceId: activeHost?.spaceId,
               defaultStationId: defStation,
+              activeHostId: activeHost?.hostId,
+              getOrConnectPeerClient: getOrConnectPeerClientRef.current,
             }),
           ]).then(([res, outboxRes]) => {
             setPendingOutboxCount(outboxRes.remaining);
@@ -2010,10 +2156,20 @@ export default function App() {
         callPreviewRpc,
         holidays: bootstrap?.calendarHolidays || getDynamicStatutoryDays(),
         peers: bootstrap?.syncSpace?.peers,
+        memberAliases: bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases,
       });
     }, 250);
     return () => clearTimeout(t);
-  }, [tasks, bootstrap?.stations, bootstrap?.calendarHolidays, bootstrap?.syncSpace?.peers, conn.state, callPreviewRpc]);
+  }, [
+    tasks,
+    bootstrap?.stations,
+    bootstrap?.calendarHolidays,
+    bootstrap?.syncSpace?.peers,
+    bootstrap?.syncSpace?.memberAliases,
+    bootstrap?.memberAliases,
+    conn.state,
+    callPreviewRpc,
+  ]);
 
   // Keep local due-date reminders synchronized (debounced 1000ms) and immediately resolve pending deep links
   useEffect(() => {
@@ -2046,12 +2202,33 @@ export default function App() {
     const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
     let cancelled = false;
     void Promise.all([
-      drainWidgetAndOfflineQueues(client, defStation),
+      drainWidgetAndOfflineQueues(client, defStation, undefined, undefined, {
+        activeHostId: hostId,
+        getOrConnectPeerClient: getOrConnectPeerClientRef.current,
+        onDispatchError: async ({ taskId, syncKey, stationId, targetHostId, clientRequestId }) => {
+          await enqueuePendingOutbox({
+            clientRequestId,
+            action: 'mobile.dispatchTask',
+            syncKey: syncKey || undefined,
+            payload: {
+              ...(taskId ? { taskId } : {}),
+              ...(syncKey ? { syncKey } : {}),
+              stationId,
+              ...(targetHostId ? { targetHostId } : {}),
+            },
+            spaceId: activeHost.spaceId,
+            createdAt: Date.now(),
+          });
+        },
+      }),
       drainPendingOutbox(client, {
         load: loadPendingOutbox,
         remove: removePendingOutbox,
+        enqueue: enqueuePendingOutbox,
         spaceId: activeHost.spaceId,
         defaultStationId: defStation,
+        activeHostId: hostId,
+        getOrConnectPeerClient: getOrConnectPeerClientRef.current,
       }),
     ]).then(([res, outboxRes]) => {
       if (cancelled) return;
@@ -2094,27 +2271,52 @@ export default function App() {
     };
   }, [conn.state, activeHost, scheduleRefreshAllFromHost]);
 
-  // When all desktop hosts in the space are offline and opt-in blind mailbox is configured,
-  // automatically fall back to OfflineMailboxClient for read-only snapshot viewing.
+  // When activeHost goes offline in a multi-host Sync Space, auto-failover to another reachable
+  // same-space desktop peer (in `buildSpaceFailoverOrder` order, cooldown-guarded). If ALL desktop
+  // hosts fail to connect (or none are reachable), ALWAYS allow OfflineMailboxClient fallback
+  // regardless of stale cached `bootstrap.syncSpace.peers`.
   useEffect(() => {
     if (conn.state === 'connected') {
       setOfflineMailboxMode(false);
+      failoverCoordRef.current.reset();
       return;
     }
     if (conn.state !== 'offline' && conn.state !== 'disconnected') return;
-    if (!offlineMailboxConfig?.enabled || !identity) return;
-    const peers = bootstrap?.syncSpace?.peers || [];
-    const anyOtherOnline = peers.some(
-      p => p.hostId !== activeHostId && Boolean(p.online) && p.connectEnabled !== false,
-    );
-    if (anyOtherOnline) return;
-    void refreshTasksFromOfflineMailbox(offlineMailboxConfig);
+    if (!identity) return;
+    if (conn.state === 'disconnected' && !bootDoneRef.current) return;
+
+    let cancelled = false;
+    if (conn.state === 'offline' && activeHostId) {
+      void failoverCoordRef.current.handleOffline({
+        hosts: hostsRef.current,
+        activeHostId,
+        probeHost: probeDesktopPeerForFailover,
+        onSwitchHost: switchedHostId => {
+          if (cancelled) return;
+          setActiveHostId(switchedHostId);
+          void saveActiveHostId(switchedHostId);
+        },
+        onAllOffline: async () => {
+          if (cancelled) return;
+          const mbCfg = offlineMailboxConfigRef.current || offlineMailboxConfig;
+          if (mbCfg?.enabled) {
+            await refreshTasksFromOfflineMailbox(mbCfg);
+          }
+        },
+        isCancelled: () => cancelled,
+      });
+    } else if (offlineMailboxConfig?.enabled) {
+      void refreshTasksFromOfflineMailbox(offlineMailboxConfig);
+    }
+    return () => {
+      cancelled = true;
+    };
   }, [
     conn.state,
     offlineMailboxConfig,
     identity,
-    bootstrap?.syncSpace,
     activeHostId,
+    probeDesktopPeerForFailover,
     refreshTasksFromOfflineMailbox,
   ]);
 
@@ -2505,6 +2707,9 @@ export default function App() {
         ownerHostId: task.ownerHostId,
         ownerHostName: task.ownerHostName,
         targetHostId: task.targetHostId,
+        scheduledDispatchAt: task.scheduledDispatchAt,
+        screenBlobSha256: task.screenBlobSha256,
+        stepsBlobSha256: task.stepsBlobSha256,
         title: task.title,
         description: task.description || '',
         st: task.status,
@@ -2529,7 +2734,49 @@ export default function App() {
       setLastScreenUpdatedAt(undefined);
       setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
-      if (!clientRef.current || connStateRef.current !== 'connected') return;
+      if (!clientRef.current || connStateRef.current !== 'connected') {
+        if ((task.screenBlobSha256 || task.stepsBlobSha256) && identity) {
+          try {
+            const mbCfg =
+              offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
+            if (mbCfg?.enabled && mbCfg.epochKeyB64) {
+              const effectiveCfg: OfflineMailboxConfig = {
+                ...mbCfg,
+                mobileDeviceId: deriveHostId(identity.pub),
+              };
+              const mailbox = new OfflineMailboxClient({
+                config: effectiveCfg,
+                devicePriv: identity.priv,
+                devicePub: identity.pub,
+                devicePubB64: identity.pubB64,
+              });
+              const hydrated = await hydrateTaskBlobsFromMailbox(mailbox, {
+                screenBlobSha256: task.screenBlobSha256,
+                stepsBlobSha256: task.stepsBlobSha256,
+              });
+              if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
+              if (hydrated.liveScreen) {
+                setTaskScreenText(prev => (prev ? prev : hydrated.liveScreen!));
+                setLastScreenUpdatedAt(Date.now());
+              }
+              if (hydrated.liveScreen || (hydrated.steps && hydrated.steps.length > 0)) {
+                setSelectedTask(prev => {
+                  if (!prev || prev.id !== reqTaskId) return prev;
+                  const nextLiveScreen = prev.liveScreen || hydrated.liveScreen;
+                  const nextSteps =
+                    Array.isArray(prev.steps) && prev.steps.length > 0 ? prev.steps : hydrated.steps;
+                  return {
+                    ...prev,
+                    ...(nextLiveScreen ? { liveScreen: nextLiveScreen } : {}),
+                    ...(nextSteps && nextSteps.length > 0 ? { steps: nextSteps } : {}),
+                  };
+                });
+              }
+            }
+          } catch {}
+        }
+        return;
+      }
       try {
         const res = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
@@ -2566,7 +2813,7 @@ export default function App() {
         }
       } catch {}
     },
-    [callSpaceRouted, applyTaskScreenResponse],
+    [callSpaceRouted, applyTaskScreenResponse, identity],
   );
   openTaskDetailRef.current = openTaskDetail;
 
@@ -4367,6 +4614,7 @@ export default function App() {
             }}
             handoffAvailable={handoffAvailable}
             spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
+            memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
             onHandoffTask={handleHandoffTask}
             onOpenDispatch={() => {
               setDispatchStationId(undefined);
@@ -4808,6 +5056,7 @@ export default function App() {
                   stations={bootstrap?.stations || EMPTY_STATIONS}
                   repos={bootstrap?.repos || EMPTY_REPOS}
                   spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
+                  memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
                   dingTalkSuggestions={Array.from(
                     new Set([
                       ...(bootstrap?.dingTalkWatchGroups || []),
@@ -4831,7 +5080,12 @@ export default function App() {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
                     const saved = await clientRef.current.call<AutomationRule>(
                       'mobile.saveAutomation',
-                      rule as unknown as Record<string, unknown>,
+                      buildAutomationRpcPayload(
+                        'mobile.saveAutomation',
+                        rule as unknown as Record<string, unknown>,
+                        rule,
+                        automations,
+                      ),
                       { idempotent: true },
                     );
                     await refreshAutomationsFromHost(clientRef.current);
@@ -4839,19 +5093,28 @@ export default function App() {
                   }}
                   onDeleteRule={async id => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
-                    await clientRef.current.call('mobile.deleteAutomation', { id });
+                    const rule = automations.find(r => r.id === id);
+                    await clientRef.current.call(
+                      'mobile.deleteAutomation',
+                      buildAutomationRpcPayload('mobile.deleteAutomation', { id }, rule, automations),
+                    );
                     await refreshAutomationsFromHost(clientRef.current);
                   }}
                   onToggleRule={async (id, enabled) => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
-                    await clientRef.current.call('mobile.toggleAutomation', { id, enabled });
+                    const rule = automations.find(r => r.id === id);
+                    await clientRef.current.call(
+                      'mobile.toggleAutomation',
+                      buildAutomationRpcPayload('mobile.toggleAutomation', { id, enabled }, rule, automations),
+                    );
                     await refreshAutomationsFromHost(clientRef.current);
                   }}
                   onRunRuleNow={async id => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    const rule = automations.find(r => r.id === id);
                     await clientRef.current.call(
                       'mobile.runAutomationNow',
-                      { id },
+                      buildAutomationRpcPayload('mobile.runAutomationNow', { id }, rule, automations),
                       { idempotent: true },
                     );
                     await refreshAutomationsFromHost(clientRef.current);
@@ -4866,9 +5129,16 @@ export default function App() {
                   }}
                   onClearRuns={async automationId => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
-                    const res = await clientRef.current.call<{ deleted?: number }>('mobile.clearAutomationRuns', {
-                      automationId,
-                    });
+                    const rule = automationId ? automations.find(r => r.id === automationId) : undefined;
+                    const res = await clientRef.current.call<{ deleted?: number }>(
+                      'mobile.clearAutomationRuns',
+                      buildAutomationRpcPayload(
+                        'mobile.clearAutomationRuns',
+                        { automationId },
+                        rule,
+                        automations,
+                      ),
+                    );
                     await refreshAutomationsFromHost(clientRef.current);
                     return Number(res?.deleted || 0);
                   }}
@@ -5134,6 +5404,87 @@ export default function App() {
             setPairOpen(true);
           }}
           onReconnect={handleManualReconnect}
+          onRenameMember={async (hostId, customName) => {
+            if (!clientRef.current) throw new Error('尚未连接到桌面端');
+            const res = await clientRef.current.call<{
+              ok?: boolean;
+              syncStatus?: {
+                hostId?: string;
+                hostName?: string;
+                memberAliases?: Record<string, string>;
+                peers?: MobileSpacePeer[];
+                members?: Array<{
+                  hostId: string;
+                  hostName: string;
+                  customName?: string;
+                  role?: string;
+                  online?: boolean;
+                }>;
+              };
+            }>('mobile.renameSyncMember', { hostId, customName }, { idempotent: true });
+            const cleanName = customName.trim();
+            const targetLower = hostId.trim().toLowerCase();
+            setBootstrap(prev => {
+              if (!prev) return prev;
+              const nextAliases: Record<string, string> = {
+                ...(res?.syncStatus?.memberAliases || prev.syncSpace?.memberAliases || prev.memberAliases || {}),
+              };
+              if (!res?.syncStatus?.memberAliases) {
+                for (const k of Object.keys(nextAliases)) {
+                  if (k.toLowerCase() === targetLower) delete nextAliases[k];
+                }
+                if (cleanName) nextAliases[hostId] = cleanName;
+              }
+              const nextPeers = Array.isArray(res?.syncStatus?.peers)
+                ? res.syncStatus.peers
+                : (prev.syncSpace?.peers || []).map(p =>
+                    p.hostId.toLowerCase() === targetLower
+                      ? { ...p, hostName: cleanName || p.hostName, customName: cleanName || undefined }
+                      : p,
+                  );
+              const nextMembers = Array.isArray(res?.syncStatus?.members)
+                ? res.syncStatus.members
+                : prev.syncSpace?.members?.map(m =>
+                    m.hostId.toLowerCase() === targetLower
+                      ? { ...m, customName: cleanName || undefined }
+                      : m,
+                  );
+              return {
+                ...prev,
+                ...(prev.hostId.toLowerCase() === targetLower && (res?.syncStatus?.hostName || cleanName)
+                  ? { hostName: res?.syncStatus?.hostName || cleanName }
+                  : {}),
+                memberAliases: nextAliases,
+                ...(prev.syncSpace
+                  ? {
+                      syncSpace: {
+                        ...prev.syncSpace,
+                        peers: nextPeers,
+                        ...(nextMembers ? { members: nextMembers } : {}),
+                        memberAliases: nextAliases,
+                      },
+                    }
+                  : {}),
+              };
+            });
+            const nextHosts = hostsRef.current.map(h => {
+              if (h.hostId.toLowerCase() !== targetLower) return h;
+              const matchedMem = res?.syncStatus?.members?.find(m => m.hostId.toLowerCase() === targetLower);
+              const matchedPeer = res?.syncStatus?.peers?.find(p => p.hostId.toLowerCase() === targetLower);
+              const updatedName =
+                cleanName ||
+                matchedPeer?.hostName ||
+                matchedMem?.hostName ||
+                h.hostName;
+              return { ...h, hostName: updatedName };
+            });
+            hostsRef.current = nextHosts;
+            setHosts(nextHosts);
+            void savePairedHosts(nextHosts).catch(() => {});
+            if (activeHost?.hostId && clientRef.current) {
+              scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
+            }
+          }}
         />
 
         <DispatchSheet
@@ -5189,6 +5540,7 @@ export default function App() {
             connected={conn.state === 'connected'}
             canDispatch={Boolean(bootstrap?.stations?.some(s => s.ready))}
             spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
+            memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
             presetDue={quickCreatePresetDue}
             onClose={() => {
               setQuickCreateOpen(false);

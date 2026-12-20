@@ -110,6 +110,124 @@ export function buildSpaceFailoverOrder(
   return [primary, ...others];
 }
 
+export interface SpaceFailoverResult {
+  switchedToHostId: string | null;
+  probedHostIds: string[];
+  allPeersUnreachable: boolean;
+  skippedByCooldown?: boolean;
+}
+
+/**
+ * Probes same-space desktop peers in `buildSpaceFailoverOrder` order (excluding `activeHostId`
+ * and peers with `connectEnabled === false`) and returns the first reachable peer ID.
+ */
+export async function attemptSpaceHostFailover(params: {
+  hosts: PairedHostRecord[];
+  activeHostId: string;
+  probeHost: (host: PairedHostRecord) => Promise<boolean>;
+  isCancelled?: () => boolean;
+}): Promise<SpaceFailoverResult> {
+  const order = buildSpaceFailoverOrder(params.hosts, params.activeHostId);
+  const cleanActiveId = String(params.activeHostId || '').trim().toLowerCase();
+  const candidates = order.filter(
+    h =>
+      Boolean(h && h.hostId) &&
+      h.hostId.trim().toLowerCase() !== cleanActiveId &&
+      h.connectEnabled !== false,
+  );
+  if (candidates.length === 0) {
+    return { switchedToHostId: null, probedHostIds: [], allPeersUnreachable: true };
+  }
+  const probedHostIds: string[] = [];
+  for (const candidate of candidates) {
+    if (params.isCancelled?.()) {
+      return { switchedToHostId: null, probedHostIds, allPeersUnreachable: false };
+    }
+    probedHostIds.push(candidate.hostId);
+    const reachable = await params.probeHost(candidate).catch(() => false);
+    if (params.isCancelled?.()) {
+      return { switchedToHostId: null, probedHostIds, allPeersUnreachable: false };
+    }
+    if (reachable) {
+      return { switchedToHostId: candidate.hostId, probedHostIds, allPeersUnreachable: false };
+    }
+  }
+  return { switchedToHostId: null, probedHostIds, allPeersUnreachable: true };
+}
+
+/**
+ * Single-flight + cooldown-guarded failover controller for multi-host Sync Spaces:
+ * - Prevents concurrent failover storms when `conn.state` transitions to `'offline'`.
+ * - Probes other same-space desktop peers in `buildSpaceFailoverOrder` order and invokes
+ *   `onSwitchHost(hostId)` as soon as a peer connects.
+ * - If all peers fail (or none exist / cooldown skips probing while still offline), ALWAYS invokes
+ *   `onAllOffline()` so the blind offline mailbox fallback is never deadlocked by stale `peers`.
+ */
+export class SpaceFailoverCoordinator {
+  private readonly cooldownMs: number;
+  private readonly nowFn: () => number;
+  private inFlight: Promise<SpaceFailoverResult> | null = null;
+  private lastAttemptAt = 0;
+
+  constructor(opts?: { cooldownMs?: number; now?: () => number }) {
+    this.cooldownMs = Math.max(0, opts?.cooldownMs ?? 12_000);
+    this.nowFn = opts?.now ?? (() => Date.now());
+  }
+
+  public reset(): void {
+    this.lastAttemptAt = 0;
+  }
+
+  public async handleOffline(params: {
+    hosts: PairedHostRecord[];
+    activeHostId: string;
+    probeHost: (host: PairedHostRecord) => Promise<boolean>;
+    onSwitchHost: (hostId: string) => void | Promise<void>;
+    onAllOffline?: () => void | Promise<void>;
+    isCancelled?: () => boolean;
+  }): Promise<SpaceFailoverResult> {
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+    const now = this.nowFn();
+    if (this.lastAttemptAt > 0 && now - this.lastAttemptAt < this.cooldownMs) {
+      if (!params.isCancelled?.() && params.onAllOffline) {
+        await params.onAllOffline();
+      }
+      return {
+        switchedToHostId: null,
+        probedHostIds: [],
+        allPeersUnreachable: true,
+        skippedByCooldown: true,
+      };
+    }
+
+    this.lastAttemptAt = now;
+    const job = (async (): Promise<SpaceFailoverResult> => {
+      const res = await attemptSpaceHostFailover({
+        hosts: params.hosts,
+        activeHostId: params.activeHostId,
+        probeHost: params.probeHost,
+        isCancelled: params.isCancelled,
+      });
+      if (params.isCancelled?.()) return res;
+      if (res.switchedToHostId) {
+        await params.onSwitchHost(res.switchedToHostId);
+      } else if (res.allPeersUnreachable && params.onAllOffline) {
+        await params.onAllOffline();
+      }
+      return res;
+    })().finally(() => {
+      if (this.inFlight === job) {
+        this.inFlight = null;
+      }
+    });
+
+    this.inFlight = job;
+    return job;
+  }
+}
+
 export interface SpaceRouteContext {
   task?: Partial<
     Pick<MobileTaskSummary | MobileTaskDetail, 'id' | 'syncKey' | 'ownerHostId' | 'ownerHostName' | 'targetHostId'>
@@ -239,8 +357,11 @@ export interface OutboxRpcClient {
 export interface OutboxDrainOptions {
   load: () => Promise<PendingOutboxItem[]>;
   remove: (idOrClientRequestId: string) => Promise<unknown>;
+  enqueue?: (item: Omit<PendingOutboxItem, 'id'>) => Promise<unknown>;
   spaceId?: string;
   defaultStationId?: string;
+  activeHostId?: string;
+  getOrConnectPeerClient?: (targetHostId: string) => Promise<OutboxRpcClient | null>;
 }
 
 export interface OutboxDrainResult {
@@ -279,11 +400,18 @@ export async function drainPendingOutbox(
         item.action === 'mobile.createTask' && typeof rawPayload.targetHostId === 'string'
           ? rawPayload.targetHostId.trim()
           : '';
+      const createStationId =
+        item.action === 'mobile.createTask' && typeof rawPayload.stationId === 'string'
+          ? rawPayload.stationId.trim()
+          : '';
       if ('dispatchAfter' in rawPayload) {
         delete rawPayload.dispatchAfter;
       }
       if (item.action === 'mobile.createTask' && 'targetHostId' in rawPayload) {
         delete rawPayload.targetHostId;
+      }
+      if (item.action === 'mobile.createTask' && 'stationId' in rawPayload) {
+        delete rawPayload.stationId;
       }
       const itemSyncKey = String(
         item.syncKey ||
@@ -312,8 +440,34 @@ export async function drainPendingOutbox(
           continue;
         }
       }
+      const cleanActiveHostId = String(opts.activeHostId || '').trim();
+      const dispatchTargetHostId =
+        item.action === 'mobile.dispatchTask' && typeof rawPayload.targetHostId === 'string'
+          ? rawPayload.targetHostId.trim()
+          : '';
+      const targetPeerHostId =
+        item.action === 'mobile.createTask' && dispatchAfter && createTargetHostId
+          ? createTargetHostId
+          : dispatchTargetHostId;
+      const shouldRouteToPeer = Boolean(
+        targetPeerHostId &&
+          opts.getOrConnectPeerClient &&
+          (!cleanActiveHostId || targetPeerHostId.toLowerCase() !== cleanActiveHostId.toLowerCase()),
+      );
+
       try {
-        const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
+        let effectiveClient: OutboxRpcClient = client;
+        if (shouldRouteToPeer) {
+          const peerClient = await opts.getOrConnectPeerClient!(targetPeerHostId);
+          if (!peerClient) {
+            throw new TargetPeerUnreachableError(
+              targetPeerHostId,
+              `目标电脑「${targetPeerHostId}」当前离线，已保留在待同步队列`,
+            );
+          }
+          effectiveClient = peerClient;
+        }
+        const res = await effectiveClient.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
           item.action,
           rawPayload,
           {
@@ -328,23 +482,38 @@ export async function drainPendingOutbox(
           if (tid && createdSk) {
             createdTaskIdBySyncKey.set(createdSk, tid);
           }
-          if (dispatchAfter && (tid || createdSk) && opts.defaultStationId) {
-            await client
-              .call(
-                'mobile.dispatchTask',
-                {
-                  ...(tid ? { taskId: tid } : {}),
-                  ...(createdSk ? { syncKey: createdSk } : {}),
-                  stationId: opts.defaultStationId,
-                  ...(createTargetHostId ? { targetHostId: createTargetHostId } : {}),
-                },
-                {
-                  idempotent: true,
+          const dispatchStationId = createStationId || opts.defaultStationId || '';
+          if (dispatchAfter && (tid || createdSk) && dispatchStationId) {
+            const dispatchPayload: Record<string, unknown> = {
+              ...(tid ? { taskId: tid } : {}),
+              ...(createdSk ? { syncKey: createdSk } : {}),
+              stationId: dispatchStationId,
+              ...(createTargetHostId ? { targetHostId: createTargetHostId } : {}),
+            };
+            try {
+              await effectiveClient.call('mobile.dispatchTask', dispatchPayload, {
+                idempotent: true,
+                clientRequestId: `${item.clientRequestId}:dispatch`,
+                timeoutMs: 12_000,
+              });
+            } catch (dispatchErr) {
+              // Do NOT silently swallow dispatch errors: either persist a dedicated retryable
+              // dispatch follow-up item (removing the completed create) or rethrow so the item stays retryable.
+              if (opts.enqueue) {
+                await opts.enqueue({
                   clientRequestId: `${item.clientRequestId}:dispatch`,
-                  timeoutMs: 12_000,
-                },
-              )
-              .catch(() => {});
+                  action: 'mobile.dispatchTask',
+                  syncKey: createdSk || undefined,
+                  payload: dispatchPayload,
+                  spaceId: item.spaceId || opts.spaceId,
+                  createdAt: Date.now(),
+                });
+                await opts.remove(item.clientRequestId);
+                failed++;
+                continue;
+              }
+              throw dispatchErr;
+            }
           }
         }
         await opts.remove(item.clientRequestId);

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -39,21 +38,16 @@ var ignoredPathSegments = map[string]bool{
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
-	sysutil.HideCmdWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
+	stdout, stderr, err := sysutil.RunHiddenProcess(ctx, "git", args, dir, env, "")
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
 		if msg == "" {
 			msg = err.Error()
 		}
-		return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+		return string(stdout), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
 	}
-	return stdout.String(), nil
+	return string(stdout), nil
 }
 
 // DetectGitRepoIdentity returns (repoCanonicalID, repoName, branchName, error) for a local git directory.
@@ -291,11 +285,12 @@ func ApplyWorkspaceDeltaInWorktree(ctx context.Context, repoDir, worktreeDir str
 	if err := os.MkdirAll(filepath.Dir(worktreeDir), 0o755); err != nil {
 		return err
 	}
-	// Remove stale worktree directory if re-running handoff into the same path.
+	// Remove stale or empty worktree directory and prune git worktree metadata before recreating.
 	if _, statErr := os.Stat(worktreeDir); statErr == nil {
 		_, _ = runGit(ctx, repoDir, "worktree", "remove", "--force", worktreeDir)
 		_ = os.RemoveAll(worktreeDir)
 	}
+	_, _ = runGit(ctx, repoDir, "worktree", "prune")
 	if _, err := runGit(ctx, repoDir, "worktree", "add", "--detach", "--", worktreeDir, strings.TrimSpace(bundle.BaseCommitSHA)); err != nil {
 		return fmt.Errorf("sync: create isolated handoff worktree: %w", err)
 	}
@@ -361,28 +356,22 @@ func ensureNoSymlinkInRelativePath(rootDir, posixRel string) error {
 
 func applyGitDiffBytes(ctx context.Context, worktreeDir string, diff []byte) error {
 	// First try clean apply; if line-ending mismatch occurs across OSes, retry with --ignore-space-change.
+	diffStr := string(diff)
 	for _, args := range [][]string{
 		{"apply", "--whitespace=nowarn"},
 		{"apply", "--whitespace=nowarn", "--ignore-space-change"},
 	} {
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = worktreeDir
-		sysutil.HideCmdWindow(cmd)
-		cmd.Stdin = bytes.NewReader(diff)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err == nil {
+		if _, _, err := sysutil.RunHiddenProcess(ctx, "git", args, worktreeDir, nil, diffStr); err == nil {
 			return nil
 		}
 	}
-	cmd := exec.CommandContext(ctx, "git", "apply", "--3way", "--whitespace=nowarn")
-	cmd.Dir = worktreeDir
-	sysutil.HideCmdWindow(cmd)
-	cmd.Stdin = bytes.NewReader(diff)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s", strings.TrimSpace(stderr.String()))
+	_, stderr, err := sysutil.RunHiddenProcess(ctx, "git", []string{"apply", "--3way", "--whitespace=nowarn"}, worktreeDir, nil, diffStr)
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("%s", msg)
 	}
 	return nil
 }

@@ -27,6 +27,7 @@ import type {
   OfflineMailboxConfig,
   RouteCandidateInput,
   TaskStatus,
+  TaskStep,
 } from '../types.ts';
 
 export interface SyncEpochSubkeys {
@@ -103,6 +104,7 @@ export interface MailboxSnapshotCursorCache {
   appliedOpKeys: string[];
   ops: MobileOfflineOpRecord[];
   legacyTasks?: MobileTaskSummary[];
+  legacyMemberAliases?: Record<string, string>;
   updatedAt: number;
 }
 
@@ -115,6 +117,7 @@ export interface FetchSnapshotTasksOptions {
 
 export interface OfflineMailboxSnapshotResult {
   tasks: MobileTaskSummary[];
+  memberAliases?: Record<string, string>;
   snapshotKeys: string[];
   appliedOpKeys?: string[];
   skippedPreSnapshotOps?: number;
@@ -218,6 +221,47 @@ export function decryptSyncObject(
   const body = ciphertext.subarray(12);
   const aad = buildSyncObjectAAD(spaceId, epoch, hostId, objectKey);
   return gcm(key, nonce, aad).decrypt(body);
+}
+
+/**
+ * Encrypts a content-addressed blob matching Go `internal/sync/engine.go#UploadBlob`:
+ * AES-256-GCM `[12-byte nonce][ciphertext + 16-byte tag]` with `AAD = ${spaceId}|blob|${sha256Hex}`.
+ */
+export function encryptSyncBlob(
+  blobKey: Uint8Array,
+  spaceId: string,
+  sha256Hex: string,
+  plaintext: Uint8Array,
+  nonceOverride?: Uint8Array,
+): Uint8Array {
+  const cleanSha = String(sha256Hex || '').trim().toLowerCase();
+  const nonce = nonceOverride ? new Uint8Array(nonceOverride) : randomBytes(12);
+  if (nonce.length !== 12) {
+    throw new Error(`sync: AES-GCM nonce must be 12 bytes, got ${nonce.length}`);
+  }
+  const aad = utf8ToBytes(`${spaceId}|blob|${cleanSha}`);
+  const sealed = gcm(blobKey, nonce, aad).encrypt(plaintext);
+  return concatBytes(nonce, sealed);
+}
+
+/**
+ * Decrypts a content-addressed blob matching Go `internal/sync/engine.go#DownloadBlob`:
+ * AES-256-GCM `[12-byte nonce][ciphertext + 16-byte tag]` with `AAD = ${spaceId}|blob|${sha256Hex}`.
+ */
+export function decryptSyncBlob(
+  blobKey: Uint8Array,
+  spaceId: string,
+  sha256Hex: string,
+  ciphertext: Uint8Array,
+): Uint8Array {
+  if (ciphertext.length < 12 + 16) {
+    throw new Error('sync: ciphertext too short');
+  }
+  const cleanSha = String(sha256Hex || '').trim().toLowerCase();
+  const nonce = ciphertext.subarray(0, 12);
+  const body = ciphertext.subarray(12);
+  const aad = utf8ToBytes(`${spaceId}|blob|${cleanSha}`);
+  return gcm(blobKey, nonce, aad).decrypt(body);
 }
 
 /**
@@ -428,23 +472,24 @@ function getFixedTables(): { lit: HuffmanTable; dist: HuffmanTable } {
  * Pure-JS RFC 1952 (GZIP) + RFC 1951 (DEFLATE) decompressor with zero external dependencies.
  * Guarantees Go gzipped snapshots and op chunks decode cleanly on Hermes / React Native.
  */
-export function gunzipPure(data: Uint8Array): Uint8Array {
+export function gunzipPure(data: Uint8Array, maxBytes = MAX_INFLATE_BYTES): Uint8Array {
   if (data.length < 18 || data[0] !== 0x1f || data[1] !== 0x8b) {
     throw new Error('sync: invalid gzip magic bytes');
   }
+  const limit = Math.max(1, Math.min(MAX_INFLATE_BYTES, Math.floor(maxBytes)));
 
-  let out = new Uint8Array(Math.min(MAX_INFLATE_BYTES, Math.max(256, data.length * 4)));
+  let out = new Uint8Array(Math.min(limit, Math.max(256, data.length * 4)));
   let outLen = 0;
 
   const ensureCapacity = (extra: number) => {
     const needed = outLen + extra;
-    if (needed > MAX_INFLATE_BYTES) {
+    if (needed > limit) {
       throw new Error('sync: gzip payload exceeds maximum allowed size');
     }
     if (needed <= out.length) return;
     let nextCap = out.length;
     while (nextCap < needed) {
-      nextCap = Math.min(MAX_INFLATE_BYTES, nextCap * 2);
+      nextCap = Math.min(limit, nextCap * 2);
     }
     const grown = new Uint8Array(nextCap);
     grown.set(out.subarray(0, outLen));
@@ -720,25 +765,38 @@ export function gunzipPure(data: Uint8Array): Uint8Array {
  * 2) compact pure-JS RFC 1952/1951 `gunzipPure` fallback for Hermes / React Native.
  * Passes uncompressed JSON bytes through unchanged.
  */
-export async function maybeGunzip(data: Uint8Array): Promise<Uint8Array> {
+export async function maybeGunzip(data: Uint8Array, maxBytes = MAX_INFLATE_BYTES): Promise<Uint8Array> {
   if (data.length < 2 || data[0] !== 0x1f || data[1] !== 0x8b) {
     return data;
   }
+  const limit = Math.max(1, Math.min(MAX_INFLATE_BYTES, Math.floor(maxBytes)));
   const g = globalThis as unknown as {
     DecompressionStream?: new (fmt: string) => TransformStream<Uint8Array, Uint8Array>;
     Blob?: typeof Blob;
     Response?: typeof Response;
   };
-  if (typeof g.DecompressionStream === 'function' && typeof g.Blob === 'function' && typeof g.Response === 'function') {
+  if (
+    limit >= MAX_INFLATE_BYTES &&
+    typeof g.DecompressionStream === 'function' &&
+    typeof g.Blob === 'function' &&
+    typeof g.Response === 'function'
+  ) {
     try {
       const stream = new g.Blob([data as BlobPart]).stream().pipeThrough(new g.DecompressionStream('gzip'));
       const buf = await new g.Response(stream).arrayBuffer();
-      return new Uint8Array(buf);
-    } catch {
+      const out = new Uint8Array(buf);
+      if (out.length > limit) {
+        throw new Error('sync: gzip payload exceeds maximum allowed size');
+      }
+      return out;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('exceeds maximum allowed size')) {
+        throw err;
+      }
       // Fall through to pure-JS inflate
     }
   }
-  return gunzipPure(data);
+  return gunzipPure(data, limit);
 }
 
 /**
@@ -1068,6 +1126,8 @@ function normalizeSnapshotTasks(rawObj: unknown): MobileTaskSummary[] {
       ownerHostName: typeof t.ownerHostName === 'string' ? t.ownerHostName : undefined,
       targetHostId: typeof t.targetHostId === 'string' ? t.targetHostId : undefined,
       scheduledDispatchAt: typeof t.scheduledDispatchAt === 'string' ? t.scheduledDispatchAt : undefined,
+      screenBlobSha256: typeof t.screenBlobSha256 === 'string' ? t.screenBlobSha256 : undefined,
+      stepsBlobSha256: typeof t.stepsBlobSha256 === 'string' ? t.stepsBlobSha256 : undefined,
       updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : nowIso,
       createdAt: typeof t.createdAt === 'string' ? t.createdAt : nowIso,
     });
@@ -1128,6 +1188,8 @@ interface TaskReplayState {
   ownerHostName?: string;
   targetHostId?: string;
   scheduledDispatchAt?: string;
+  screenBlobSha256?: string;
+  stepsBlobSha256?: string;
   createdAt: string;
   createdAtExplicit: boolean;
   updatedAt: string;
@@ -1218,6 +1280,7 @@ export function compactSyncOps(ops: MobileOfflineOpRecord[]): MobileOfflineOpRec
 
   const winningTaskOps = new Map<string, { op: MobileOfflineOpRecord; hlc: string; idx: number }>();
   const winningBlobOps = new Map<string, { op: MobileOfflineOpRecord; hlc: string; idx: number }>();
+  const winningSettingsOps = new Map<string, { op: MobileOfflineOpRecord; hlc: string; idx: number }>();
 
   for (let idx = 0; idx < ops.length; idx++) {
     const op = ops[idx];
@@ -1241,6 +1304,12 @@ export function compactSyncOps(ops: MobileOfflineOpRecord[]): MobileOfflineOpRec
       if (!prev || opHlc > prev.hlc || (opHlc === prev.hlc && idx > prev.idx)) {
         winningBlobOps.set(ck, { op, hlc: opHlc, idx });
       }
+    } else if (op.entityType === 'setting' || op.entityType === 'settings') {
+      const ck = `${op.entityKey}\0${op.field}`;
+      const prev = winningSettingsOps.get(ck);
+      if (!prev || opHlc > prev.hlc || (opHlc === prev.hlc && idx > prev.idx)) {
+        winningSettingsOps.set(ck, { op, hlc: opHlc, idx });
+      }
     }
   }
 
@@ -1248,8 +1317,151 @@ export function compactSyncOps(ops: MobileOfflineOpRecord[]): MobileOfflineOpRec
   for (const op of tombstoneWinner.values()) out.push(op);
   for (const entry of winningTaskOps.values()) out.push(entry.op);
   for (const entry of winningBlobOps.values()) out.push(entry.op);
+  for (const entry of winningSettingsOps.values()) out.push(entry.op);
   alreadyCompactedOps.add(out);
   return out;
+}
+
+const SYNC_MEMBER_ALIAS_PREFIX = 'sync_member_alias:';
+
+function setAliasCaseInsensitive(map: Record<string, string>, hostId: string, customName: string): void {
+  const hid = String(hostId || '').trim();
+  if (!hid) return;
+  const hidLower = hid.toLowerCase();
+  for (const existingKey of Object.keys(map)) {
+    if (existingKey.toLowerCase() === hidLower) {
+      delete map[existingKey];
+    }
+  }
+  const cleanName = String(customName || '').trim();
+  if (cleanName) {
+    map[hid] = cleanName;
+  }
+}
+
+function parseMemberAliasMap(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string') {
+      setAliasCaseInsensitive(out, k, v);
+    }
+  }
+  return out;
+}
+
+function extractSnapshotMemberAliases(parsed: unknown): Record<string, string> {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const obj = parsed as Record<string, unknown>;
+  const settingsObj =
+    obj.settings && typeof obj.settings === 'object' && !Array.isArray(obj.settings)
+      ? (obj.settings as Record<string, unknown>)
+      : null;
+  const merged: Record<string, string> = {};
+  for (const cand of [
+    settingsObj?.syncMemberAliases,
+    settingsObj?.memberAliases,
+    obj.syncMemberAliases,
+    obj.memberAliases,
+  ]) {
+    const parsedMap = parseMemberAliasMap(cand);
+    for (const [k, v] of Object.entries(parsedMap)) {
+      setAliasCaseInsensitive(merged, k, v);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Replays `entityType === 'settings'` ops where `field.startsWith('sync_member_alias:')`
+ * (or full-map `syncMemberAliases` / `sync_member_aliases`) using HLC LWW ordering
+ * into a `hostId -> customName` alias map. Empty values or `opKind === 'remove'` clear the alias.
+ */
+export function replaySyncMemberAliases(
+  ops: ReadonlyArray<MobileOfflineOpRecord>,
+  baseAliases?: Record<string, string> | null,
+): Record<string, string> {
+  const out = parseMemberAliasMap(baseAliases);
+  const aliasOps: Array<{ op: MobileOfflineOpRecord; hlc: string; idx: number }> = [];
+
+  for (let idx = 0; idx < ops.length; idx++) {
+    const op = ops[idx];
+    if (!op || typeof op !== 'object' || (op.entityType !== 'setting' && op.entityType !== 'settings')) continue;
+    const field = String(op.field || '');
+    if (
+      field.startsWith(SYNC_MEMBER_ALIAS_PREFIX) ||
+      field === 'syncMemberAliases' ||
+      field === 'sync_member_aliases'
+    ) {
+      aliasOps.push({ op, hlc: String(op.hlc || ''), idx });
+    }
+  }
+
+  aliasOps.sort((a, b) => {
+    if (a.hlc !== b.hlc) return a.hlc < b.hlc ? -1 : 1;
+    return a.idx - b.idx;
+  });
+
+  for (const { op } of aliasOps) {
+    const field = String(op.field || '');
+    const parsedVal = safeParseJson(op.valueJson);
+    if (field === 'syncMemberAliases' || field === 'sync_member_aliases') {
+      if (op.opKind === 'remove' || parsedVal === null) {
+        for (const k of Object.keys(out)) delete out[k];
+      } else {
+        const nextMap = parseMemberAliasMap(parsedVal);
+        for (const [k, v] of Object.entries(nextMap)) {
+          setAliasCaseInsensitive(out, k, v);
+        }
+      }
+      continue;
+    }
+    const targetHostId = field.slice(SYNC_MEMBER_ALIAS_PREFIX.length).trim();
+    if (!targetHostId) continue;
+    if (op.opKind === 'remove' || parsedVal === null || parsedVal === undefined) {
+      setAliasCaseInsensitive(out, targetHostId, '');
+      continue;
+    }
+    let nextName = '';
+    if (typeof parsedVal === 'string') {
+      nextName = parsedVal.trim();
+    } else if (typeof parsedVal === 'object' && !Array.isArray(parsedVal)) {
+      const rec = parsedVal as Record<string, unknown>;
+      const rawName = rec.customName ?? rec.name ?? rec.alias ?? '';
+      nextName = typeof rawName === 'string' ? rawName.trim() : '';
+    }
+    setAliasCaseInsensitive(out, targetHostId, nextName);
+  }
+
+  return out;
+}
+
+/**
+ * Applies `memberAliases` (`hostId -> customName`) onto a peer list (case-insensitive match),
+ * overriding `hostName` and annotating `customName` whenever an alias is set.
+ */
+export function applyMemberAliasesToPeers<
+  T extends Pick<MobileSpacePeer, 'hostId' | 'hostName'> & { customName?: string },
+>(peers: ReadonlyArray<T>, memberAliases?: Record<string, string> | null): T[] {
+  if (!Array.isArray(peers) || peers.length === 0) return [];
+  if (!memberAliases || typeof memberAliases !== 'object') return [...peers];
+  const aliasByLower = new Map<string, string>();
+  for (const [k, v] of Object.entries(memberAliases)) {
+    const kl = String(k || '').trim().toLowerCase();
+    const clean = String(v || '').trim();
+    if (kl && clean) aliasByLower.set(kl, clean);
+  }
+  if (aliasByLower.size === 0) return [...peers];
+  return peers.map(p => {
+    if (!p?.hostId) return p;
+    const alias = aliasByLower.get(String(p.hostId).trim().toLowerCase());
+    if (!alias) return p;
+    return {
+      ...p,
+      hostName: alias,
+      customName: alias,
+    };
+  });
 }
 
 /**
@@ -1377,6 +1589,8 @@ export function replaySyncOpsToTasks(
       ownerHostName: t.ownerHostName,
       targetHostId: t.targetHostId,
       scheduledDispatchAt: t.scheduledDispatchAt,
+      screenBlobSha256: t.screenBlobSha256,
+      stepsBlobSha256: t.stepsBlobSha256,
       createdAt: cIso,
       createdAtExplicit: Boolean(t.createdAt),
       updatedAt: uIso,
@@ -1757,6 +1971,22 @@ export function replaySyncOpsToTasks(
           st.scheduledDispatchAt = undefined;
         }
         break;
+      case 'screen_blob_sha256':
+      case 'screenBlobSha256':
+        if (typeof val === 'string') {
+          st.screenBlobSha256 = val.trim() || undefined;
+        } else if (val === null) {
+          st.screenBlobSha256 = undefined;
+        }
+        break;
+      case 'steps_blob_sha256':
+      case 'stepsBlobSha256':
+        if (typeof val === 'string') {
+          st.stepsBlobSha256 = val.trim() || undefined;
+        } else if (val === null) {
+          st.stepsBlobSha256 = undefined;
+        }
+        break;
       case 'created_at':
       case 'createdAt':
         if (typeof val === 'string' && val) {
@@ -1849,6 +2079,8 @@ export function replaySyncOpsToTasks(
       ownerHostName: st.ownerHostName,
       targetHostId: st.targetHostId,
       ...(st.scheduledDispatchAt ? { scheduledDispatchAt: st.scheduledDispatchAt } : {}),
+      ...(st.screenBlobSha256 ? { screenBlobSha256: st.screenBlobSha256 } : {}),
+      ...(st.stepsBlobSha256 ? { stepsBlobSha256: st.stepsBlobSha256 } : {}),
       updatedAt: st.maxHlcMs > 0 ? new Date(st.maxHlcMs).toISOString() : st.updatedAt || nowIsoFallback,
       createdAt: st.createdAtExplicit
         ? st.createdAt
@@ -1875,7 +2107,9 @@ export function parseSyncPeerProfile(rawObj: unknown, fallbackHostId = ''): Mobi
   const obj = rawObj as Record<string, unknown>;
   const hostId = String(obj.hostId || fallbackHostId || '').trim();
   if (!hostId) return null;
-  const hostName = String(obj.hostName || hostId).trim() || hostId;
+  const customName = typeof obj.customName === 'string' ? obj.customName.trim() : '';
+  const hostName = customName || String(obj.hostName || hostId).trim() || hostId;
+  const role = typeof obj.role === 'string' && obj.role.trim() ? obj.role.trim() : undefined;
   const hostPubKey = typeof obj.hostPubKey === 'string' ? obj.hostPubKey.trim() : '';
   const activeRuns =
     typeof obj.activeRuns === 'number' && Number.isFinite(obj.activeRuns) && obj.activeRuns >= 0
@@ -1938,6 +2172,8 @@ export function parseSyncPeerProfile(rawObj: unknown, fallbackHostId = ''): Mobi
   return {
     hostId,
     hostName,
+    ...(customName ? { customName } : {}),
+    ...(role ? { role } : {}),
     hostPubKey,
     online: Boolean(obj.online),
     ...(typeof obj.connectEnabled === 'boolean' ? { connectEnabled: obj.connectEnabled } : {}),
@@ -2101,10 +2337,12 @@ export class OfflineMailboxClient {
   private readonly masterKey: Uint8Array;
   private readonly subkeys: SyncEpochSubkeys;
   private readonly fallbackOpsKeys = new Map<number, Uint8Array>();
+  private readonly fallbackBlobKeys = new Map<number, Uint8Array>();
   private readonly ensuredWebdavDirs = new Set<string>();
   private clockOffsetMs = 0;
   private hlcCounter = 0;
   private lastHlcMs = 0;
+  private lastMemberAliases: Record<string, string> = {};
 
   constructor(opts: OfflineMailboxClientOptions) {
     if (!opts.config?.enabled) {
@@ -2543,6 +2781,101 @@ export class OfflineMailboxClient {
       : new Error(`sync: decrypt host object "${objectKey}" failed at epoch ${this.config.epoch}`);
   }
 
+  private decryptBlobCiphertext(sha256Hex: string, objectKey: string, ciphertext: Uint8Array): Uint8Array {
+    let primaryErr: unknown;
+    try {
+      return decryptSyncBlob(this.subkeys.blobKey, this.config.spaceId, sha256Hex, ciphertext);
+    } catch (err) {
+      primaryErr = err;
+    }
+    try {
+      return decryptSyncObject(
+        this.subkeys.blobKey,
+        this.config.spaceId,
+        this.config.epoch,
+        'blob',
+        objectKey,
+        ciphertext,
+      );
+    } catch {
+      // Fall through to epoch lookback
+    }
+    if (this.masterKey.length === 32 && this.config.epoch > 1) {
+      const minEpoch = Math.max(1, this.config.epoch - 8);
+      for (let ep = this.config.epoch - 1; ep >= minEpoch; ep--) {
+        let blobKey = this.fallbackBlobKeys.get(ep);
+        if (!blobKey) {
+          blobKey = deriveEpochSubkeys(this.masterKey, this.config.spaceId, ep).blobKey;
+          this.fallbackBlobKeys.set(ep, blobKey);
+        }
+        try {
+          return decryptSyncBlob(blobKey, this.config.spaceId, sha256Hex, ciphertext);
+        } catch {
+          // Try EncryptObject AAD format for same epoch
+        }
+        try {
+          return decryptSyncObject(blobKey, this.config.spaceId, ep, 'blob', objectKey, ciphertext);
+        } catch {
+          // Try earlier same-key epoch
+        }
+      }
+    }
+    throw primaryErr instanceof Error
+      ? primaryErr
+      : new Error(`sync: decrypt blob "${sha256Hex}" failed at epoch ${this.config.epoch}`);
+  }
+
+  /**
+   * Downloads and decrypts a content-addressed blob (`blobs/<sha256>.enc`) using `subkeys.blobKey`,
+   * verifies its SHA-256 digest before decompression, and transparently gunzips when gzip magic
+   * (`0x1f 0x8b`) is present (unless `opts.gunzip === false`). Returns `null` for invalid hashes or 404.
+   */
+  public async downloadBlob(
+    sha256Hex: string,
+    opts?: { gunzip?: boolean; maxBytes?: number },
+  ): Promise<Uint8Array | null> {
+    const cleanSha = String(sha256Hex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanSha)) {
+      return null;
+    }
+    const objectKey = `blobs/${cleanSha}.enc`;
+    let ciphertext: Uint8Array;
+    try {
+      const res = await this.getObject(objectKey);
+      ciphertext = res.data;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/\(404\)/.test(msg)) {
+        return null;
+      }
+      throw err;
+    }
+    if (!ciphertext || ciphertext.length < 28) {
+      return null;
+    }
+    const decrypted = this.decryptBlobCiphertext(cleanSha, objectKey, ciphertext);
+    const actualSha = bytesToHex(sha256(decrypted));
+    if (actualSha !== cleanSha) {
+      throw new Error(`sync: decrypted blob sha256 mismatch: want ${cleanSha} got ${actualSha}`);
+    }
+    const maxBytes =
+      typeof opts?.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+        ? Math.floor(opts.maxBytes)
+        : MAX_INFLATE_BYTES;
+    const shouldGunzip = opts?.gunzip !== false;
+    if (shouldGunzip && decrypted.length >= 2 && decrypted[0] === 0x1f && decrypted[1] === 0x8b) {
+      const inflated = await maybeGunzip(decrypted, maxBytes);
+      if (inflated.length > maxBytes) {
+        throw new Error('sync: blob exceeds maxBytes limit');
+      }
+      return inflated;
+    }
+    if (decrypted.length > maxBytes) {
+      throw new Error('sync: blob exceeds maxBytes limit');
+    }
+    return decrypted;
+  }
+
   /**
    * Low-level upload strictly restricted to `hosts/<mobileDeviceId>/ops/*.enc`.
    * Rejects `group.json`, `leases/`, or any foreign host prefix before issuing any network request.
@@ -2627,6 +2960,7 @@ export class OfflineMailboxClient {
       cachedSnapKeysSorted!.every((k, i) => k === expectedSnapKeysSorted[i]);
 
     const legacyMerged = new Map<string, MobileTaskSummary>();
+    const legacyAliases: Record<string, string> = {};
     const collectedOps: MobileOfflineOpRecord[] = [];
     const snapshotKeys: string[] = [];
     const appliedSnapMsByHost = new Map<string, number>();
@@ -2640,6 +2974,11 @@ export class OfflineMailboxClient {
       for (const t of opts.cache.legacyTasks || []) {
         const mergeKey = t.syncKey || t.id;
         legacyMerged.set(mergeKey, t);
+      }
+      if (opts.cache.legacyMemberAliases) {
+        for (const [k, v] of Object.entries(parseMemberAliasMap(opts.cache.legacyMemberAliases))) {
+          setAliasCaseInsensitive(legacyAliases, k, v);
+        }
       }
       for (const item of latestSnapTasks) {
         snapshotKeys.push(item.snapKey);
@@ -2677,6 +3016,10 @@ export class OfflineMailboxClient {
             }
           }
         } else {
+          const snapAliases = extractSnapshotMemberAliases(parsed);
+          for (const [k, v] of Object.entries(snapAliases)) {
+            setAliasCaseInsensitive(legacyAliases, k, v);
+          }
           const tasks = normalizeSnapshotTasks(parsed);
           snapshotKeys.push(item.snapKey);
           for (const t of tasks) {
@@ -2739,6 +3082,8 @@ export class OfflineMailboxClient {
 
     const fetchedAt = Date.now();
     const tasks = replaySyncOpsToTasks(collectedOps, Array.from(legacyMerged.values()));
+    const memberAliases = replaySyncMemberAliases(collectedOps, legacyAliases);
+    this.lastMemberAliases = memberAliases;
     const appliedOpKeys = Array.from(appliedOpKeysSet).sort();
 
     if (opts?.onCacheUpdate && !(canReuseCache && opDownloads.length === 0)) {
@@ -2747,12 +3092,14 @@ export class OfflineMailboxClient {
         appliedOpKeys,
         ops: compactSyncOps(collectedOps),
         legacyTasks: legacyMerged.size > 0 ? Array.from(legacyMerged.values()) : undefined,
+        legacyMemberAliases: Object.keys(legacyAliases).length > 0 ? legacyAliases : undefined,
         updatedAt: fetchedAt,
       });
     }
 
     return {
       tasks,
+      ...(Object.keys(memberAliases).length > 0 ? { memberAliases } : {}),
       snapshotKeys,
       appliedOpKeys,
       skippedPreSnapshotOps,
@@ -2762,9 +3109,13 @@ export class OfflineMailboxClient {
 
   /**
    * Decrypts `hosts/<hostId>/profile.enc` entries from the mailbox into normalized `MobileSpacePeer[]`
-   * preserving `maxConcurrency`, `readyStations`, `repoEntries`, and `mappedRepos`.
+   * preserving `maxConcurrency`, `readyStations`, `repoEntries`, and `mappedRepos`,
+   * and applies known `memberAliases` (`opts.memberAliases` or latest replayed aliases) onto `hostName`.
    */
-  public async fetchPeerProfiles(opts?: { concurrency?: number }): Promise<MobileSpacePeer[]> {
+  public async fetchPeerProfiles(opts?: {
+    concurrency?: number;
+    memberAliases?: Record<string, string> | null;
+  }): Promise<MobileSpacePeer[]> {
     const concurrency = Math.max(1, Math.min(16, opts?.concurrency ?? DEFAULT_MAILBOX_FETCH_CONCURRENCY));
     const entries = await this.listObjects('hosts/');
     const profileTargets: Array<{ hostId: string; key: string }> = [];
@@ -2786,7 +3137,9 @@ export class OfflineMailboxClient {
         return null;
       }
     });
-    return results.filter((p): p is MobileSpacePeer => Boolean(p));
+    const peers = results.filter((p): p is MobileSpacePeer => Boolean(p));
+    const aliases = opts?.memberAliases !== undefined ? opts.memberAliases : this.lastMemberAliases;
+    return applyMemberAliasesToPeers(peers, aliases);
   }
 
   /**
@@ -2991,4 +3344,41 @@ export class OfflineMailboxClient {
       envelope: res.envelope,
     };
   }
+}
+
+/**
+ * Hydrates a task's terminal screen (`screenBlobSha256`) and execution steps (`stepsBlobSha256`)
+ * directly from the E2EE blind mailbox so users can inspect task outputs when all desktop PCs are offline.
+ */
+export async function hydrateTaskBlobsFromMailbox(
+  mailbox: Pick<OfflineMailboxClient, 'downloadBlob'>,
+  refs: { screenBlobSha256?: string; stepsBlobSha256?: string },
+  opts?: { maxBytes?: number },
+): Promise<{ liveScreen?: string; steps?: TaskStep[] }> {
+  const screenSha = String(refs.screenBlobSha256 || '').trim().toLowerCase();
+  const stepsSha = String(refs.stepsBlobSha256 || '').trim().toLowerCase();
+  const maxBytes = opts?.maxBytes ?? 4 * 1024 * 1024;
+  if (!screenSha && !stepsSha) return {};
+
+  const [screenBytes, stepsBytes] = await Promise.all([
+    screenSha ? mailbox.downloadBlob(screenSha, { gunzip: true, maxBytes }).catch(() => null) : Promise.resolve(null),
+    stepsSha ? mailbox.downloadBlob(stepsSha, { gunzip: true, maxBytes }).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  const out: { liveScreen?: string; steps?: TaskStep[] } = {};
+  if (screenBytes && screenBytes.length > 0) {
+    const text = bytesToUtf8(screenBytes);
+    if (text) out.liveScreen = text;
+  }
+  if (stepsBytes && stepsBytes.length > 0) {
+    try {
+      const parsed = JSON.parse(bytesToUtf8(stepsBytes)) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        out.steps = parsed as TaskStep[];
+      }
+    } catch {
+      // Ignore malformed steps JSON
+    }
+  }
+  return out;
 }

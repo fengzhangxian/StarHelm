@@ -1293,6 +1293,7 @@ func (st *syncStore) tryLoadSpaceIndexLocked(e *syncSpaceEntry, nowMs int64) boo
 
 	walCount := 0
 	walPutKeys := make(map[string]struct{})
+	walDeleteKeys := make(map[string]struct{})
 	walRaw, walErr := os.ReadFile(st.spaceIndexWALPath(e.spaceID))
 	if walErr == nil {
 		for _, rawLine := range bytes.Split(walRaw, []byte{'\n'}) {
@@ -1323,10 +1324,12 @@ func (st *syncStore) tryLoadSpaceIndexLocked(e *syncSpaceEntry, nowMs int64) boo
 					ModTime: modTime,
 				}
 				walPutKeys[we.Key] = struct{}{}
+				delete(walDeleteKeys, we.Key)
 				walCount++
 			case "-":
 				delete(objects, we.Key)
 				delete(walPutKeys, we.Key)
+				walDeleteKeys[we.Key] = struct{}{}
 				walCount++
 			default:
 				return false
@@ -1353,6 +1356,17 @@ func (st *syncStore) tryLoadSpaceIndexLocked(e *syncSpaceEntry, nowMs int64) boo
 			}
 			diskETag, hErr := sha256FileHex(fullPath)
 			if hErr != nil || diskETag != meta.ETag {
+				return false
+			}
+		}
+		// Verify final WAL-deleted objects are absent on disk
+		// (handles SIGKILL between pre-remove WAL and os.Remove by falling back to a full disk walk).
+		for key := range walDeleteKeys {
+			fullPath, pErr := st.objectFullPath(e.spaceID, key)
+			if pErr != nil {
+				return false
+			}
+			if _, sErr := os.Stat(fullPath); sErr == nil || !errors.Is(sErr, os.ErrNotExist) {
 				return false
 			}
 		}
@@ -1584,36 +1598,61 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 	if len(e.meta.LeaseExpiries) == 0 {
 		return 0
 	}
-	removed := 0
-	var sweptKeys []string
+	var expiredKeys []string
 	for key, expMs := range e.meta.LeaseExpiries {
 		if expMs > 0 && nowMs >= expMs {
-			if full, err := st.objectFullPath(e.spaceID, key); err == nil {
-				if err := os.Remove(full); err == nil || errors.Is(err, os.ErrNotExist) {
-					removed++
-				}
-			}
-			if e.objectsLoaded {
-				e.indexDeleteLocked(key)
-			} else {
-				e.bumpKeyVersionLocked(key)
-			}
-			delete(e.meta.LeaseExpiries, key)
-			sweptKeys = append(sweptKeys, key)
+			expiredKeys = append(expiredKeys, key)
 		}
 	}
-	if len(sweptKeys) > 0 {
-		now := st.nowFn().UTC()
+	if len(expiredKeys) == 0 {
+		return 0
+	}
+	now := st.nowFn().UTC()
+	removed := 0
+	needCompact := false
+	for _, key := range expiredKeys {
+		preLoggedWAL := false
 		if e.objectsLoaded {
-			for _, key := range sweptKeys {
-				_ = st.recordIndexDeleteLocked(e, key, now)
+			if _, exists := e.objects[key]; exists {
+				if wErr := st.appendIndexWALLocked(e, syncIndexWALEntry{
+					Op:  "-",
+					Key: key,
+				}); wErr == nil {
+					preLoggedWAL = true
+				} else {
+					needCompact = true
+				}
 			}
 		}
-		e.syncLastActiveFromAtomicLocked()
-		if err := st.saveSpaceMetaLocked(e.meta); err == nil {
-			e.lastMetaFlushNs.Store(now.UnixNano())
-			e.leaseMetaDirty = false
+		if full, err := st.objectFullPath(e.spaceID, key); err == nil {
+			if err := os.Remove(full); err == nil || errors.Is(err, os.ErrNotExist) {
+				removed++
+			} else if preLoggedWAL {
+				needCompact = true
+			}
 		}
+		if e.objectsLoaded {
+			if e.indexDeleteLocked(key) && preLoggedWAL {
+				if e.walOps == 0 {
+					e.walFirstWrite = now
+				}
+				e.walOps++
+				if e.walOps >= syncIndexWALCompactOps || (!e.walFirstWrite.IsZero() && now.Sub(e.walFirstWrite) >= syncIndexWALCompactMaxAge) {
+					needCompact = true
+				}
+			}
+		} else {
+			e.bumpKeyVersionLocked(key)
+		}
+		delete(e.meta.LeaseExpiries, key)
+	}
+	if e.objectsLoaded && needCompact {
+		_ = st.compactSpaceIndexLocked(e)
+	}
+	e.syncLastActiveFromAtomicLocked()
+	if err := st.saveSpaceMetaLocked(e.meta); err == nil {
+		e.lastMetaFlushNs.Store(now.UnixNano())
+		e.leaseMetaDirty = false
 	}
 	return removed
 }
@@ -3605,14 +3644,38 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
+	// Write-ahead "-" journal entry before os.Remove so SIGKILL after remove never leaves ghost index entries.
+	_, hadIndexed := entry.objects[key]
+	preLoggedWAL := false
+	if entry.objectsLoaded && hadIndexed {
+		if wErr := s.syncStore.appendIndexWALLocked(entry, syncIndexWALEntry{
+			Op:  "-",
+			Key: key,
+		}); wErr == nil {
+			preLoggedWAL = true
+		}
+	}
 	if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if preLoggedWAL {
+			_ = s.syncStore.compactSpaceIndexLocked(entry)
+		}
 		unlock()
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 		return
 	}
 	if entry.indexDeleteLocked(key) {
-		_ = s.syncStore.recordIndexDeleteLocked(entry, key, now)
+		if preLoggedWAL {
+			if entry.walOps == 0 {
+				entry.walFirstWrite = now
+			}
+			entry.walOps++
+			if entry.walOps >= syncIndexWALCompactOps || (!entry.walFirstWrite.IsZero() && now.Sub(entry.walFirstWrite) >= syncIndexWALCompactMaxAge) {
+				_ = s.syncStore.compactSpaceIndexLocked(entry)
+			}
+		} else {
+			_ = s.syncStore.recordIndexDeleteLocked(entry, key, now)
+		}
 	}
 	isLease := strings.HasPrefix(key, "leases/")
 	leaseMetaChanged := false

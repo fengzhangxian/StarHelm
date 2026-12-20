@@ -1,13 +1,15 @@
-import React, { useMemo } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { resolveHostConnectStatus } from '../utils/taskAttributes';
 import type { ThemePalette } from '../theme';
 import type {
   ConnectionSnapshot,
+  MobileSpaceMember,
   MobileSpacePeer,
   MobileSyncSpaceInfo,
   PairedHostRecord,
@@ -24,6 +26,7 @@ interface HostSwitcherSheetProps {
   onSelectHost: (hostId: string) => void;
   onAddHost: () => void;
   onReconnect: () => void;
+  onRenameMember?: (hostId: string, customName: string) => Promise<void>;
 }
 
 const ROUTE_LABEL: Record<string, string> = {
@@ -43,7 +46,20 @@ export function HostSwitcherSheet({
   onSelectHost,
   onAddHost,
   onReconnect,
+  onRenameMember,
 }: HostSwitcherSheetProps) {
+  const [renamingHostId, setRenamingHostId] = useState('');
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameSaving, setRenameSaving] = useState(false);
+
+  useEffect(() => {
+    if (!visible) {
+      setRenamingHostId('');
+      setRenameDraft('');
+      setRenameSaving(false);
+    }
+  }, [visible]);
+
   const peerById = useMemo(() => {
     const map = new Map<string, MobileSpacePeer>();
     for (const p of syncSpace?.peers || []) {
@@ -51,6 +67,40 @@ export function HostSwitcherSheet({
     }
     return map;
   }, [syncSpace]);
+
+  const memberById = useMemo(() => {
+    const map = new Map<string, MobileSpaceMember>();
+    for (const m of syncSpace?.members || []) {
+      if (m?.hostId) map.set(m.hostId.toLowerCase(), m);
+    }
+    return map;
+  }, [syncSpace]);
+
+  const lookupAlias = (hostId: string): string => {
+    const aliases = syncSpace?.memberAliases;
+    if (!aliases || !hostId) return '';
+    const low = hostId.toLowerCase();
+    for (const [k, v] of Object.entries(aliases)) {
+      if (k.toLowerCase() === low && v.trim()) return v.trim();
+    }
+    return '';
+  };
+
+  const handleSaveRename = async (hostId: string) => {
+    if (!onRenameMember || renameSaving) return;
+    const nextName = renameDraft.trim().slice(0, 32);
+    setRenameSaving(true);
+    try {
+      await onRenameMember(hostId, nextName);
+      setRenamingHostId('');
+      setRenameDraft('');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '请稍后重试');
+      Alert.alert('修改名称失败', msg);
+    } finally {
+      setRenameSaving(false);
+    }
+  };
 
   const { spaceGroups, standaloneHosts } = useMemo(() => {
     const bySpace = new Map<string, PairedHostRecord[]>();
@@ -84,6 +134,15 @@ export function HostSwitcherSheet({
     const status = getHostStatus(h);
     const activeRuns = typeof h.activeRuns === 'number' ? h.activeRuns : 0;
     const runsBadge = activeRuns > 0 ? `${activeRuns} 运行中` : '空闲';
+    const member = memberById.get(h.hostId.toLowerCase());
+    const customAlias = member?.customName?.trim() || lookupAlias(h.hostId);
+    const displayName =
+      resolvePeerHostName(h.hostId, syncSpace?.peers, h.hostName, syncSpace?.memberAliases) || h.hostName;
+    const origHostName = member?.hostName?.trim() || '';
+    const origPrefix =
+      customAlias && origHostName && customAlias !== origHostName ? `原名 ${origHostName} · ` : '';
+    const isRenaming = renamingHostId === h.hostId;
+    const canRename = Boolean(inSpace && onRenameMember && conn.state === 'connected');
 
     let subText = `ID: ${h.hostId}`;
     if (isCur) {
@@ -104,12 +163,74 @@ export function HostSwitcherSheet({
         subText = status.connectEnabled === false ? '离线 · 未开直连' : '离线';
       }
     }
+    if (origPrefix) {
+      subText = `${origPrefix}${subText}`;
+    }
 
     const dotBg = status.connectReachable
       ? theme.ok
       : status.syncOnlyOnline || isCur
         ? theme.warn
         : theme.text3;
+
+    if (isRenaming) {
+      return (
+        <View
+          key={h.hostId}
+          style={[
+            styles.renameCard,
+            {
+              backgroundColor: theme.sub,
+              borderColor: theme.accent,
+            },
+          ]}
+        >
+          <TextInput
+            style={[
+              styles.renameInput,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+                color: theme.text1,
+              },
+            ]}
+            value={renameDraft}
+            onChangeText={setRenameDraft}
+            maxLength={32}
+            placeholder="输入自定义名称（留空恢复默认）"
+            placeholderTextColor={theme.text3}
+            editable={!renameSaving}
+            autoFocus
+            returnKeyType="done"
+            onSubmitEditing={() => void handleSaveRename(h.hostId)}
+          />
+          <View style={styles.renameActs}>
+            <Pressable
+              disabled={renameSaving}
+              onPress={() => {
+                setRenamingHostId('');
+                setRenameDraft('');
+              }}
+              style={[styles.renameBtn, { borderColor: theme.border, backgroundColor: theme.card }]}
+            >
+              <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>取消</Text>
+            </Pressable>
+            <Pressable
+              disabled={renameSaving}
+              onPress={() => void handleSaveRename(h.hostId)}
+              style={[
+                styles.renameBtn,
+                { borderColor: theme.accent, backgroundColor: theme.accent, opacity: renameSaving ? 0.6 : 1 },
+              ]}
+            >
+              <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+                {renameSaving ? '保存中…' : '保存'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
 
     return (
       <Pressable
@@ -130,7 +251,7 @@ export function HostSwitcherSheet({
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
             Alert.alert(
               '该电脑未开启移动直连',
-              `「${h.hostName}」当前仅通过多端同步在线，尚未开启星舵移动直连（StarHelm Connect）。\n\n请先在该电脑的星舵设置中开启「移动端连接」，再切换直连控制。`,
+              `「${displayName}」当前仅通过多端同步在线，尚未开启星舵移动直连（StarHelm Connect）。\n\n请先在该电脑的星舵设置中开启「移动端连接」，再切换直连控制。`,
               [{ text: '知道了' }],
             );
             return;
@@ -143,7 +264,7 @@ export function HostSwitcherSheet({
         <View style={[styles.dot, { backgroundColor: dotBg }]} />
         <View style={styles.info}>
           <Text style={[styles.name, { color: theme.text1 }]} numberOfLines={1}>
-            {h.hostName}
+            {displayName}
           </Text>
           <Text
             style={[styles.sub, { color: status.syncOnlyOnline ? theme.warn : theme.text3 }]}
@@ -152,6 +273,24 @@ export function HostSwitcherSheet({
             {subText}
           </Text>
         </View>
+        {canRename ? (
+          <Pressable
+            hitSlop={8}
+            accessibilityLabel="改名"
+            onPress={e => {
+              e.stopPropagation?.();
+              Haptics.selectionAsync().catch(() => {});
+              setRenamingHostId(h.hostId);
+              setRenameDraft(customAlias);
+            }}
+            style={[
+              styles.renameTrigger,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}
+          >
+            <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>改名</Text>
+          </Pressable>
+        ) : null}
         {isCur ? (
           <Text style={[styles.tag, { color: theme.accent }]}>当前</Text>
         ) : status.syncOnlyOnline ? (
@@ -311,5 +450,36 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   syncOnlyBadgeText: { fontSize: 10.5, fontWeight: '700' },
+  renameTrigger: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  renameCard: {
+    padding: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 8,
+  },
+  renameInput: {
+    height: 36,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    fontSize: 13.5,
+  },
+  renameActs: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+  renameBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
   actions: { marginTop: 14, gap: 8 },
 });

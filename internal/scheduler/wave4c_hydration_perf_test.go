@@ -552,3 +552,190 @@ func TestReleaseOverlapInvertedIndexAndGitHeadCache(t *testing.T) {
 		}
 	}
 }
+
+func TestTrackF3_ShelveBlobUploadDynamicRehydrationNegativeCacheAndCancelTarget(t *testing.T) {
+	sched, st := newWave4CTestScheduler(t)
+	ctx := context.Background()
+	sched.SetSyncCoordinator(&stubRestartSyncCoord{enabled: true, selfHostID: "host_self"})
+
+	var mu sync.Mutex
+	blobs := map[string][]byte{}
+	var uploadCalls atomic.Int32
+	var downloadCalls atomic.Int32
+	sched.SetBlobTransfer(
+		func(_ context.Context, sha string, plain []byte) error {
+			uploadCalls.Add(1)
+			mu.Lock()
+			blobs[sha] = append([]byte(nil), plain...)
+			mu.Unlock()
+			return nil
+		},
+		func(_ context.Context, sha string) ([]byte, error) {
+			downloadCalls.Add(1)
+			mu.Lock()
+			b, ok := blobs[sha]
+			mu.Unlock()
+			if !ok {
+				return nil, errors.New("blob missing")
+			}
+			return append([]byte(nil), b...), nil
+		},
+	)
+
+	now := time.Now().UTC()
+
+	// 1. Live Bug C: ShelveTaskUntil clears OwnerHostID and uploads screen & steps blobs even when liveScreens is empty!
+	shelveTask := domain.Task{
+		ID:            "tsk_shelve_upload_1",
+		Source:        domain.SourceLocal,
+		Title:         "Task To Shelve",
+		Status:        domain.StatusPaused,
+		OwnerHostID:   "host_self",
+		OwnerHostName: "Self-host_self",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := st.SaveTask(ctx, shelveTask); err != nil {
+		t.Fatalf("SaveTask shelveTask: %v", err)
+	}
+	if err := st.SaveTaskScreen(ctx, shelveTask.ID, "persisted screen before shelve"); err != nil {
+		t.Fatalf("SaveTaskScreen: %v", err)
+	}
+	if _, err := st.AppendStep(ctx, domain.StepEvent{
+		TaskID: shelveTask.ID, RunID: "r1", Kind: "CMD", Title: "step before shelve", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("AppendStep: %v", err)
+	}
+	shelved, err := sched.ShelveTaskUntil(ctx, shelveTask.ID, nil)
+	if err != nil {
+		t.Fatalf("ShelveTaskUntil: %v", err)
+	}
+	if shelved.Status != domain.StatusShelved || shelved.OwnerHostID != "" || shelved.OwnerHostName != "" {
+		t.Fatalf("expected shelved task to clear OwnerHostID/OwnerHostName, got %+v", shelved)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tk, _ := st.GetTaskMeta(ctx, shelveTask.ID)
+		if tk != nil && tk.ScreenBlobSHA256 != "" && tk.StepsBlobSHA256 != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	shelvedAfter, _ := st.GetTaskMeta(ctx, shelveTask.ID)
+	if shelvedAfter == nil || shelvedAfter.ScreenBlobSHA256 == "" || shelvedAfter.StepsBlobSHA256 == "" {
+		t.Fatalf("expected ShelveTaskUntil to upload screen & steps blobs, got screen=%q steps=%q uploads=%d",
+			shelvedAfter.ScreenBlobSHA256, shelvedAfter.StepsBlobSHA256, uploadCalls.Load())
+	}
+
+	// 2. Dynamic screen & steps blob re-hydration for remote-owned task when SHA advances!
+	putBlob := func(plain []byte) string {
+		gz, err := gzipDeterministic(plain)
+		if err != nil {
+			t.Fatalf("gzip: %v", err)
+		}
+		sha := sha256HexBytes(gz)
+		mu.Lock()
+		blobs[sha] = gz
+		mu.Unlock()
+		return sha
+	}
+	scrV1SHA := putBlob([]byte("screen v1"))
+	scrV2SHA := putBlob([]byte("screen v2 updated"))
+	stepsV1Bytes, _ := json.Marshal([]domain.StepEvent{{TaskID: "remote_dyn_1", RunID: "r1", Kind: "CMD", Title: "v1 step", CreatedAt: now}})
+	stepsV2Bytes, _ := json.Marshal([]domain.StepEvent{
+		{TaskID: "remote_dyn_1", RunID: "r1", Kind: "CMD", Title: "v1 step", CreatedAt: now},
+		{TaskID: "remote_dyn_1", RunID: "r2", Kind: "CMD", Title: "v2 step", CreatedAt: now.Add(time.Second)},
+	})
+	stepsV1SHA := putBlob(stepsV1Bytes)
+	stepsV2SHA := putBlob(stepsV2Bytes)
+
+	remoteDyn := domain.Task{
+		ID:               "remote_dyn_1",
+		Source:           domain.SourceLocal,
+		Title:            "Remote Dynamic Task",
+		Status:           domain.StatusRunning,
+		OwnerHostID:      "host_other",
+		OwnerHostName:    "Remote-PC",
+		ScreenBlobSHA256: scrV1SHA,
+		StepsBlobSHA256:  stepsV1SHA,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := st.SaveTask(ctx, remoteDyn); err != nil {
+		t.Fatalf("SaveTask remoteDyn: %v", err)
+	}
+	det1, err := sched.TaskDetail(ctx, remoteDyn.ID)
+	if err != nil || det1.LiveScreen != "screen v1" || len(det1.Steps) != 1 {
+		t.Fatalf("initial hydration mismatch: err=%v scr=%q steps=%+v", err, det1.LiveScreen, det1.Steps)
+	}
+	dlAfterV1 := downloadCalls.Load()
+	// Repeated poll with unchanged SHA must NOT re-download!
+	if _, err := sched.TaskDetail(ctx, remoteDyn.ID); err != nil {
+		t.Fatalf("repeat TaskDetail: %v", err)
+	}
+	if downloadCalls.Load() != dlAfterV1 {
+		t.Fatalf("expected unchanged SHA to skip download, calls=%d -> %d", dlAfterV1, downloadCalls.Load())
+	}
+
+	// Advance both SHAs on the remote-owned task -> must dynamically re-hydrate!
+	_, err = st.UpdateTaskQuiet(ctx, remoteDyn.ID, func(cur *domain.Task) (bool, error) {
+		cur.ScreenBlobSHA256 = scrV2SHA
+		cur.StepsBlobSHA256 = stepsV2SHA
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateTaskQuiet v2 SHAs: %v", err)
+	}
+	det2, err := sched.TaskDetail(ctx, remoteDyn.ID)
+	if err != nil || det2.LiveScreen != "screen v2 updated" || len(det2.Steps) != 2 || det2.Steps[1].Title != "v2 step" {
+		t.Fatalf("dynamic re-hydration mismatch: err=%v scr=%q steps=%+v", err, det2.LiveScreen, det2.Steps)
+	}
+
+	// 3. Negative blob failure cooldown prevents repeated download calls for missing blobs!
+	missingSHA := sha256HexBytes([]byte("definitely-not-in-blob-store"))
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:               "remote_missing_blob",
+		Source:           domain.SourceLocal,
+		Title:            "Missing Blob Task",
+		Status:           domain.StatusReview,
+		OwnerHostID:      "host_other",
+		ScreenBlobSHA256: missingSHA,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatalf("SaveTask missing: %v", err)
+	}
+	dlBeforeMissing := downloadCalls.Load()
+	_, ok1 := sched.HydrateTaskScreenFromBlob(ctx, "remote_missing_blob")
+	_, ok2 := sched.HydrateTaskScreenFromBlob(ctx, "remote_missing_blob")
+	if ok1 || ok2 {
+		t.Fatalf("expected missing blob hydration to return false")
+	}
+	if got := downloadCalls.Load() - dlBeforeMissing; got != 1 {
+		t.Fatalf("expected negative cooldown to allow exactly 1 download attempt, got %d", got)
+	}
+
+	// 4. CancelScheduledDispatch clears TargetHostID!
+	futureAt := now.Add(2 * time.Hour)
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:                  "tsk_sched_cancel_1",
+		Source:              domain.SourceLocal,
+		Title:               "Scheduled Remote Task",
+		Status:              domain.StatusInbox,
+		Phase:               "已预约开工",
+		TargetHostID:        "host_other",
+		ScheduledDispatchAt: &futureAt,
+		ScheduledDispatch:   &domain.DispatchRequest{StationID: domain.StationClaude, TargetHostID: "host_other"},
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}); err != nil {
+		t.Fatalf("SaveTask sched: %v", err)
+	}
+	cancelled, err := sched.CancelScheduledDispatch(ctx, "tsk_sched_cancel_1")
+	if err != nil {
+		t.Fatalf("CancelScheduledDispatch: %v", err)
+	}
+	if cancelled.TargetHostID != "" || cancelled.ScheduledDispatchAt != nil || cancelled.ScheduledDispatch != nil {
+		t.Fatalf("expected CancelScheduledDispatch to clear TargetHostID and schedule, got %+v", cancelled)
+	}
+}

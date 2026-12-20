@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"mime"
 	"os"
@@ -23,14 +24,153 @@ import (
 
 const (
 	maxHydratedBlobUncompressedBytes = 8 * 1024 * 1024
+	maxTaskBlobUploadBytes           = 10 * 1024 * 1024
 	maxSourceMediaUploadBytes        = 32 * 1024 * 1024
 	screenBlobPeriodicMinInterval    = 30 * time.Second
 	screenBlobPeriodicMinChars       = 256
 	screenBlobMaxSteps               = 120
+	blobFailCooldown                 = 60 * time.Second
+	maxBlobTrackerEntries            = 512
 )
 
 type taskStepsSyncReplacer interface {
 	ReplaceTaskStepsFromSync(ctx context.Context, taskID string, steps []domain.StepEvent) error
+}
+
+type taskStepsForceSyncReplacer interface {
+	ForceReplaceTaskStepsFromSync(ctx context.Context, taskID string, steps []domain.StepEvent) error
+}
+
+func (s *Scheduler) mediaLockFor(key string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &s.mediaLocks[h.Sum32()%uint32(len(s.mediaLocks))]
+}
+
+func (s *Scheduler) isBlobInFailCooldown(blobSHA string) bool {
+	if s == nil || blobSHA == "" {
+		return false
+	}
+	now := time.Now()
+	s.blobHydrateMu.Lock()
+	until, ok := s.blobFailUntil[blobSHA]
+	if ok && !now.Before(until) {
+		delete(s.blobFailUntil, blobSHA)
+		ok = false
+	}
+	s.blobHydrateMu.Unlock()
+	return ok
+}
+
+func (s *Scheduler) markBlobFailed(blobSHA string) {
+	if s == nil || blobSHA == "" {
+		return
+	}
+	now := time.Now()
+	s.blobHydrateMu.Lock()
+	if s.blobFailUntil == nil {
+		s.blobFailUntil = make(map[string]time.Time)
+	}
+	if len(s.blobFailUntil) >= maxBlobTrackerEntries {
+		for k, exp := range s.blobFailUntil {
+			if !now.Before(exp) {
+				delete(s.blobFailUntil, k)
+			}
+		}
+		if len(s.blobFailUntil) >= maxBlobTrackerEntries {
+			// Evict oldest entry to keep bounded memory.
+			var oldestKey string
+			var oldestTime time.Time
+			for k, exp := range s.blobFailUntil {
+				if oldestKey == "" || exp.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = exp
+				}
+			}
+			if oldestKey != "" {
+				delete(s.blobFailUntil, oldestKey)
+			}
+		}
+	}
+	s.blobFailUntil[blobSHA] = now.Add(blobFailCooldown)
+	s.blobHydrateMu.Unlock()
+}
+
+func (s *Scheduler) clearBlobFailed(blobSHA string) {
+	if s == nil || blobSHA == "" {
+		return
+	}
+	s.blobHydrateMu.Lock()
+	delete(s.blobFailUntil, blobSHA)
+	s.blobHydrateMu.Unlock()
+}
+
+func (s *Scheduler) getHydratedScreenSHA(taskID string) string {
+	s.blobHydrateMu.Lock()
+	sha := s.hydratedScreenSHA[taskID]
+	s.blobHydrateMu.Unlock()
+	return sha
+}
+
+func (s *Scheduler) setHydratedScreenSHA(taskID, sha string) {
+	if s == nil || taskID == "" || sha == "" {
+		return
+	}
+	s.blobHydrateMu.Lock()
+	if s.hydratedScreenSHA == nil {
+		s.hydratedScreenSHA = make(map[string]string)
+	}
+	if len(s.hydratedScreenSHA) >= maxBlobTrackerEntries {
+		if _, exists := s.hydratedScreenSHA[taskID]; !exists {
+			for k := range s.hydratedScreenSHA {
+				delete(s.hydratedScreenSHA, k)
+				break
+			}
+		}
+	}
+	s.hydratedScreenSHA[taskID] = sha
+	s.blobHydrateMu.Unlock()
+}
+
+func (s *Scheduler) getHydratedStepsSHA(taskID string) string {
+	s.blobHydrateMu.Lock()
+	sha := s.hydratedStepsSHA[taskID]
+	s.blobHydrateMu.Unlock()
+	return sha
+}
+
+func (s *Scheduler) hasHydratedStepsSHA(taskID string) bool {
+	return s.getHydratedStepsSHA(taskID) != ""
+}
+
+func (s *Scheduler) setHydratedStepsSHA(taskID, sha string) {
+	if s == nil || taskID == "" || sha == "" {
+		return
+	}
+	s.blobHydrateMu.Lock()
+	if s.hydratedStepsSHA == nil {
+		s.hydratedStepsSHA = make(map[string]string)
+	}
+	if len(s.hydratedStepsSHA) >= maxBlobTrackerEntries {
+		if _, exists := s.hydratedStepsSHA[taskID]; !exists {
+			for k := range s.hydratedStepsSHA {
+				delete(s.hydratedStepsSHA, k)
+				break
+			}
+		}
+	}
+	s.hydratedStepsSHA[taskID] = sha
+	s.blobHydrateMu.Unlock()
+}
+
+func (s *Scheduler) clearTaskBlobHydrationState(taskID string) {
+	if s == nil || taskID == "" {
+		return
+	}
+	s.blobHydrateMu.Lock()
+	delete(s.hydratedScreenSHA, taskID)
+	delete(s.hydratedStepsSHA, taskID)
+	s.blobHydrateMu.Unlock()
 }
 
 func sha256HexBytes(b []byte) string {
@@ -223,6 +363,11 @@ func (s *Scheduler) maybeUploadTaskScreenPeriodic(taskID, scr string) {
 	s.uploadTaskScreenAndStepsAsync(id)
 }
 
+// UploadTaskScreenAndStepsNow synchronously uploads the task's latest terminal screen and steps blobs.
+func (s *Scheduler) UploadTaskScreenAndStepsNow(parentCtx context.Context, taskID string) {
+	s.uploadTaskScreenAndStepsNow(parentCtx, taskID)
+}
+
 func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskID string) {
 	if s == nil || s.store == nil || strings.TrimSpace(taskID) == "" {
 		return
@@ -255,7 +400,7 @@ func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskI
 		}
 	}
 	if strings.TrimSpace(scr) != "" {
-		if gz, gErr := gzipDeterministic([]byte(scr)); gErr == nil && len(gz) > 0 {
+		if gz, gErr := gzipDeterministic([]byte(scr)); gErr == nil && len(gz) > 0 && len(gz) <= maxTaskBlobUploadBytes {
 			sha := sha256HexBytes(gz)
 			if sha != strings.ToLower(strings.TrimSpace(t.ScreenBlobSHA256)) {
 				if uErr := uploadFn(ctx, sha, gz); uErr == nil {
@@ -268,7 +413,7 @@ func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskI
 	var newStepsSHA string
 	if steps, lErr := s.store.ListSteps(ctx, taskID, screenBlobMaxSteps); lErr == nil && len(steps) > 0 {
 		if rawJSON, mErr := json.Marshal(steps); mErr == nil && len(rawJSON) > 0 {
-			if gz, gErr := gzipDeterministic(rawJSON); gErr == nil && len(gz) > 0 {
+			if gz, gErr := gzipDeterministic(rawJSON); gErr == nil && len(gz) > 0 && len(gz) <= maxTaskBlobUploadBytes {
 				sha := sha256HexBytes(gz)
 				if sha != strings.ToLower(strings.TrimSpace(t.StepsBlobSHA256)) {
 					if uErr := uploadFn(ctx, sha, gz); uErr == nil {
@@ -281,6 +426,12 @@ func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskI
 
 	if newScreenSHA == "" && newStepsSHA == "" {
 		return
+	}
+	if newScreenSHA != "" {
+		s.setHydratedScreenSHA(taskID, newScreenSHA)
+	}
+	if newStepsSHA != "" {
+		s.setHydratedStepsSHA(taskID, newStepsSHA)
 	}
 	_, _ = s.store.UpdateTaskQuiet(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		changed := false
@@ -297,7 +448,8 @@ func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskI
 }
 
 // HydrateTaskScreenFromBlob downloads and gunzips a remote host's persisted terminal screen blob into local
-// SQLite task_screens when local task_screens is empty and Task.ScreenBlobSHA256 is set.
+// SQLite task_screens when local task_screens is empty OR when a remote-owned / previously-hydrated task's
+// ScreenBlobSHA256 has advanced to a newer blob.
 func (s *Scheduler) HydrateTaskScreenFromBlob(ctx context.Context, taskID string) (string, bool) {
 	id := strings.TrimSpace(taskID)
 	if s == nil || s.store == nil || id == "" {
@@ -310,24 +462,44 @@ func (s *Scheduler) HydrateTaskScreenFromBlob(ctx context.Context, taskID string
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if dbScr, err := s.store.GetTaskScreen(ctx, id); err == nil && dbScr != "" {
-		return dbScr, false
-	}
 	t, err := s.store.GetTaskMeta(ctx, id)
 	if err != nil || t == nil {
 		return "", false
 	}
 	blobSHA := strings.ToLower(strings.TrimSpace(t.ScreenBlobSHA256))
+	dbScr, _ := s.store.GetTaskScreen(ctx, id)
 	if blobSHA == "" {
-		return "", false
+		return dbScr, false
+	}
+	remoteOwned := s.isOwnedByOtherHost(t.OwnerHostID)
+	lastHydrated := s.getHydratedScreenSHA(id)
+	if dbScr != "" {
+		if lastHydrated == blobSHA {
+			return dbScr, false
+		}
+		if !remoteOwned && lastHydrated == "" {
+			return dbScr, false
+		}
+	}
+	if s.isBlobInFailCooldown(blobSHA) {
+		return dbScr, false
 	}
 
-	lockVal, _ := s.mediaLocks.LoadOrStore("screen_blob:"+id, &sync.Mutex{})
-	ml := lockVal.(*sync.Mutex)
+	ml := s.mediaLockFor("screen_blob:" + id)
 	ml.Lock()
 	defer ml.Unlock()
 
-	if dbScr, err := s.store.GetTaskScreen(ctx, id); err == nil && dbScr != "" {
+	dbScr, _ = s.store.GetTaskScreen(ctx, id)
+	lastHydrated = s.getHydratedScreenSHA(id)
+	if dbScr != "" {
+		if lastHydrated == blobSHA {
+			return dbScr, false
+		}
+		if !remoteOwned && lastHydrated == "" {
+			return dbScr, false
+		}
+	}
+	if s.isBlobInFailCooldown(blobSHA) {
 		return dbScr, false
 	}
 
@@ -339,22 +511,28 @@ func (s *Scheduler) HydrateTaskScreenFromBlob(ctx context.Context, taskID string
 	}
 	raw, err := downloadFn(dlCtx, blobSHA)
 	if err != nil || len(raw) == 0 {
-		return "", false
+		s.markBlobFailed(blobSHA)
+		return dbScr, false
 	}
 	if sha256HexBytes(raw) != blobSHA {
-		return "", false
+		s.markBlobFailed(blobSHA)
+		return dbScr, false
 	}
 	plain, err := gunzipBounded(raw, maxHydratedBlobUncompressedBytes)
 	if err != nil || len(plain) == 0 {
-		return "", false
+		s.markBlobFailed(blobSHA)
+		return dbScr, false
 	}
+	s.clearBlobFailed(blobSHA)
 	text := string(plain)
 	_ = s.store.SaveTaskScreen(ctx, id, text)
+	s.setHydratedScreenSHA(id, blobSHA)
 	return text, true
 }
 
 // HydrateTaskStepsFromBlob downloads and gunzips a remote host's persisted execution steps blob into local
-// SQLite task_steps when local task_steps is empty and Task.StepsBlobSHA256 is set.
+// SQLite task_steps when local task_steps is empty OR when a remote-owned / previously-hydrated task's
+// StepsBlobSHA256 has advanced to a newer blob.
 func (s *Scheduler) HydrateTaskStepsFromBlob(ctx context.Context, taskID string) ([]domain.StepEvent, bool) {
 	id := strings.TrimSpace(taskID)
 	if s == nil || s.store == nil || id == "" {
@@ -367,9 +545,6 @@ func (s *Scheduler) HydrateTaskStepsFromBlob(ctx context.Context, taskID string)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if existing, err := s.store.ListSteps(ctx, id, 1); err == nil && len(existing) > 0 {
-		return nil, false
-	}
 	t, err := s.store.GetTaskMeta(ctx, id)
 	if err != nil || t == nil {
 		return nil, false
@@ -378,13 +553,36 @@ func (s *Scheduler) HydrateTaskStepsFromBlob(ctx context.Context, taskID string)
 	if blobSHA == "" {
 		return nil, false
 	}
+	remoteOwned := s.isOwnedByOtherHost(t.OwnerHostID)
+	lastHydrated := s.getHydratedStepsSHA(id)
+	existing, _ := s.store.ListSteps(ctx, id, 1)
+	if len(existing) > 0 {
+		if lastHydrated == blobSHA {
+			return nil, false
+		}
+		if !remoteOwned && lastHydrated == "" {
+			return nil, false
+		}
+	}
+	if s.isBlobInFailCooldown(blobSHA) {
+		return nil, false
+	}
 
-	lockVal, _ := s.mediaLocks.LoadOrStore("steps_blob:"+id, &sync.Mutex{})
-	ml := lockVal.(*sync.Mutex)
+	ml := s.mediaLockFor("steps_blob:" + id)
 	ml.Lock()
 	defer ml.Unlock()
 
-	if existing, err := s.store.ListSteps(ctx, id, 1); err == nil && len(existing) > 0 {
+	lastHydrated = s.getHydratedStepsSHA(id)
+	existing, _ = s.store.ListSteps(ctx, id, 1)
+	if len(existing) > 0 {
+		if lastHydrated == blobSHA {
+			return nil, false
+		}
+		if !remoteOwned && lastHydrated == "" {
+			return nil, false
+		}
+	}
+	if s.isBlobInFailCooldown(blobSHA) {
 		return nil, false
 	}
 
@@ -396,29 +594,37 @@ func (s *Scheduler) HydrateTaskStepsFromBlob(ctx context.Context, taskID string)
 	}
 	raw, err := downloadFn(dlCtx, blobSHA)
 	if err != nil || len(raw) == 0 {
+		s.markBlobFailed(blobSHA)
 		return nil, false
 	}
 	if sha256HexBytes(raw) != blobSHA {
+		s.markBlobFailed(blobSHA)
 		return nil, false
 	}
 	plain, err := gunzipBounded(raw, maxHydratedBlobUncompressedBytes)
 	if err != nil || len(plain) == 0 {
+		s.markBlobFailed(blobSHA)
 		return nil, false
 	}
 	var steps []domain.StepEvent
 	if err := json.Unmarshal(plain, &steps); err != nil || len(steps) == 0 {
+		s.markBlobFailed(blobSHA)
 		return nil, false
 	}
+	s.clearBlobFailed(blobSHA)
 	for i := range steps {
 		steps[i].TaskID = id
 	}
-	if rep, ok := any(s.store).(taskStepsSyncReplacer); ok {
+	if rep, ok := any(s.store).(taskStepsForceSyncReplacer); ok {
+		_ = rep.ForceReplaceTaskStepsFromSync(ctx, id, steps)
+	} else if rep, ok := any(s.store).(taskStepsSyncReplacer); ok {
 		_ = rep.ReplaceTaskStepsFromSync(ctx, id, steps)
 	} else {
 		for _, st := range steps {
 			_, _ = s.store.AppendStep(ctx, st)
 		}
 	}
+	s.setHydratedStepsSHA(id, blobSHA)
 	return steps, true
 }
 
@@ -436,8 +642,7 @@ func (s *Scheduler) uploadSourceMediaBlobAsync(taskID string, m domain.SourceMed
 	}
 	go func() {
 		lockKey := "sm_blob_up:" + id + ":" + firstNonEmpty(m.ID, m.RemoteID, localPath)
-		lockVal, _ := s.mediaLocks.LoadOrStore(lockKey, &sync.Mutex{})
-		ml := lockVal.(*sync.Mutex)
+		ml := s.mediaLockFor(lockKey)
 		ml.Lock()
 		defer ml.Unlock()
 
@@ -507,6 +712,9 @@ func (s *Scheduler) hydrateSourceMediaFromBlob(ctx context.Context, taskID strin
 		}
 	}
 
+	if s.isBlobInFailCooldown(blobSHA) {
+		return m, false
+	}
 	dlCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -515,11 +723,14 @@ func (s *Scheduler) hydrateSourceMediaFromBlob(ctx context.Context, taskID strin
 	}
 	plain, err := downloadFn(dlCtx, blobSHA)
 	if err != nil || len(plain) == 0 {
+		s.markBlobFailed(blobSHA)
 		return m, false
 	}
 	if sha256HexBytes(plain) != blobSHA {
+		s.markBlobFailed(blobSHA)
 		return m, false
 	}
+	s.clearBlobFailed(blobSHA)
 	if err := writeBytesAtomically(mediaDir, destPath, plain); err != nil {
 		return m, false
 	}

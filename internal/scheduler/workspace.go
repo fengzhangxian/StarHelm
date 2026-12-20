@@ -400,16 +400,19 @@ func (s *Scheduler) resolveLocalRepoByCanonicalIDWithSettings(ctx context.Contex
 	return ""
 }
 
-// resolveLocalRepoPath returns repoPath if it exists locally as a directory; otherwise tries local_repo_mappings via canonicalID.
+// resolveLocalRepoPath resolves canonicalID via local_repo_mappings first when provided;
+// otherwise returns repoPath if it exists locally as a directory.
 func (s *Scheduler) resolveLocalRepoPath(ctx context.Context, repoPath, canonicalID string) string {
+	if strings.TrimSpace(canonicalID) != "" {
+		if mapped := s.resolveLocalRepoByCanonicalID(ctx, canonicalID); mapped != "" {
+			return mapped
+		}
+	}
 	rp := strings.TrimSpace(repoPath)
 	if rp != "" {
 		if info, err := os.Stat(rp); err == nil && info.IsDir() {
 			return rp
 		}
-	}
-	if mapped := s.resolveLocalRepoByCanonicalID(ctx, canonicalID); mapped != "" {
-		return mapped
 	}
 	return rp
 }
@@ -599,7 +602,13 @@ func (w *WorkspaceManager) PrepareWorkspace(ctx context.Context, taskID, repoPat
 	if w.store != nil && strings.TrimSpace(taskID) != "" {
 		if atts, aErr := w.store.ListAttachments(ctx, taskID); aErr == nil && len(atts) > 0 {
 			for _, att := range atts {
-				_, _ = w.EnsureAttachmentAvailable(ctx, att)
+				if _, hErr := w.EnsureAttachmentAvailable(ctx, att); hErr != nil {
+					_, _ = w.store.AppendStep(ctx, domain.StepEvent{
+						TaskID: taskID,
+						Kind:   "SYSTEM",
+						Title:  fmt.Sprintf("附件同步拉取失败（%s）：%v", firstNonEmpty(att.Name, att.ID), hErr),
+					})
+				}
 			}
 		}
 	}
@@ -980,6 +989,49 @@ func (w *WorkspaceManager) AddTextAttachment(ctx context.Context, taskID, name, 
 		_ = os.Chmod(dst, 0o644)
 		_ = os.Remove(dst)
 		return domain.Attachment{}, err
+	}
+	return att, nil
+}
+
+// MaterializeAttachmentBytes writes raw attachment bytes into the task's local AttachDir for an existing
+// synced attachment record whose StoredPath does not yet exist on this host, updating StoredPath in SQLite.
+func (s *Scheduler) MaterializeAttachmentBytes(ctx context.Context, att domain.Attachment, data []byte) (domain.Attachment, error) {
+	if s == nil || s.workspace == nil {
+		return domain.Attachment{}, errors.New("workspace manager unavailable")
+	}
+	return s.workspace.MaterializeAttachmentBytes(ctx, att, data)
+}
+
+func (w *WorkspaceManager) MaterializeAttachmentBytes(ctx context.Context, att domain.Attachment, data []byte) (domain.Attachment, error) {
+	if len(data) == 0 {
+		return domain.Attachment{}, errors.New("附件内容为空")
+	}
+	if int64(len(data)) > MaxAttachmentBytes {
+		return domain.Attachment{}, fmt.Errorf("单文件大小超过 50MB 上限（当前 %.1f MB）", float64(len(data))/(1024*1024))
+	}
+	dir := w.AttachDir(att.TaskID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return domain.Attachment{}, err
+	}
+	cleanName := sanitizeFilename(strings.TrimSpace(att.Name))
+	if cleanName == "" || cleanName == "attachment" {
+		cleanName = "attachment.bin"
+	}
+	prefix := sanitizeName(strings.TrimSpace(att.ID))
+	if prefix == "" || prefix == "task" {
+		prefix = "att_" + uuid.NewString()[:8]
+	}
+	dst := filepath.Join(dir, prefix+"_"+cleanName)
+	_ = os.Chmod(dst, 0o644)
+	if err := os.WriteFile(dst, data, 0o444); err != nil {
+		return domain.Attachment{}, err
+	}
+	att.StoredPath = dst
+	if att.SizeBytes <= 0 {
+		att.SizeBytes = int64(len(data))
+	}
+	if w.store != nil && strings.TrimSpace(att.ID) != "" {
+		_ = w.store.UpdateAttachmentStoredPath(ctx, att.ID, dst)
 	}
 	return att, nil
 }

@@ -117,6 +117,7 @@ type SyncJoinIdentity struct {
 type SyncGroupMember struct {
 	HostID           string    `json:"hostId"`
 	HostName         string    `json:"hostName,omitempty"`
+	CustomName       string    `json:"customName,omitempty"`
 	Role             string    `json:"role"` // desktop_admin | mobile_client
 	PubKey           string    `json:"pubKey"`
 	X25519PubKey     string    `json:"x25519PubKey,omitempty"` // for key-wrapping epoch master key
@@ -336,6 +337,7 @@ type SyncStatus struct {
 	UsedBytes           int64               `json:"usedBytes,omitempty"`
 	QuotaBytes          int64               `json:"quotaBytes,omitempty"`
 	Members             []SyncGroupMember   `json:"members,omitempty"`
+	MemberAliases       map[string]string   `json:"memberAliases,omitempty"`
 	Peers               []SyncPeerProfile   `json:"peers,omitempty"`
 	RepoMappings        []LocalRepoMapping  `json:"repoMappings,omitempty"`
 	CloneNotice         *MachineCloneNotice `json:"cloneNotice,omitempty"`

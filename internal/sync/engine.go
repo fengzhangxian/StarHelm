@@ -57,6 +57,7 @@ const (
 	maxAttachmentBlobUploadBytes  = 20 * 1024 * 1024
 	maxSourceMediaBlobUploadBytes = 20 * 1024 * 1024
 	maxTaskBlobUploadBytes        = 10 * 1024 * 1024
+	backfillOversizedCooldown     = 1 * time.Hour
 	maxUploadedBlobsCache         = 4096
 	blobUploadWorkers             = 4
 	taskBlobBackfillWorkers       = 4
@@ -264,6 +265,12 @@ type Engine struct {
 	uploadedBlobs          map[string]bool
 	uploadedBlobsSeeded    bool
 	uploadedBlobRetryAfter map[string]time.Time
+	backfillOversizedSkip  map[string]time.Time
+	statusCacheMu           sync.Mutex
+	statusCacheValid        bool
+	statusCacheMutationSeq  uint64
+	statusCachePendingOps   int
+	statusCacheRepoMappings []domain.LocalRepoMapping
 	lastHotPushedOpID      string
 	blobUploadInFlight       atomic.Bool
 	taskBlobBackfillInFlight atomic.Bool
@@ -344,6 +351,7 @@ func NewEngine(opts EngineOptions) *Engine {
 		remoteLeaseHolders:     make(map[string]cachedRemoteLease),
 		uploadedBlobs:          make(map[string]bool),
 		uploadedBlobRetryAfter: make(map[string]time.Time),
+		backfillOversizedSkip:  make(map[string]time.Time),
 		wakeUploadCh:       make(chan struct{}, 1),
 		wakeSyncCh:        make(chan struct{}, 1),
 		restartWakeCh:     make(chan struct{}, 1),
@@ -4714,6 +4722,10 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	updateUpdatedAt := e.selfUpdateUpdatedAt
 	e.mu.RUnlock()
 
+	if alias := resolveMemberAlias(e.effectiveMemberAliases(ctx), hostID); alias != "" {
+		hostName = alias
+	}
+
 	activeRuns := 0
 	if runs, err := e.store.ListActiveTaskRuns(ctx, 90*time.Second); err == nil {
 		for _, r := range runs {
@@ -5508,11 +5520,40 @@ func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
 func isBackfillEligibleTaskStatus(st domain.TaskStatus) bool {
 	switch st {
 	case domain.StatusRunning, domain.StatusNeedsMe, domain.StatusReview,
-		domain.StatusPaused, domain.StatusDone, domain.StatusFailed:
+		domain.StatusPaused, domain.StatusShelved, domain.StatusDone,
+		domain.StatusFailed, domain.StatusCancelled:
 		return true
 	default:
 		return false
 	}
+}
+
+func (e *Engine) shouldSkipOversizedBackfill(key string) bool {
+	e.mu.RLock()
+	exp, ok := e.backfillOversizedSkip[key]
+	e.mu.RUnlock()
+	return ok && e.nowFn().Before(exp)
+}
+
+func (e *Engine) markOversizedBackfillSkip(key string) {
+	now := e.nowFn()
+	until := now.Add(backfillOversizedCooldown)
+	e.mu.Lock()
+	if e.backfillOversizedSkip == nil {
+		e.backfillOversizedSkip = make(map[string]time.Time)
+	}
+	if len(e.backfillOversizedSkip) >= maxUploadedBlobsCache {
+		for k, exp := range e.backfillOversizedSkip {
+			if !now.Before(exp) {
+				delete(e.backfillOversizedSkip, k)
+			}
+		}
+		if len(e.backfillOversizedSkip) >= maxUploadedBlobsCache {
+			e.backfillOversizedSkip = make(map[string]time.Time, 64)
+		}
+	}
+	e.backfillOversizedSkip[key] = until
+	e.mu.Unlock()
 }
 
 func (e *Engine) triggerAsyncTaskBlobBackfill(ctx context.Context) {
@@ -5588,8 +5629,8 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 			}
 		}
 		eligible := isBackfillEligibleTaskStatus(t.Status)
-		needScreen := eligible && strings.TrimSpace(t.ScreenBlobSHA256) == ""
-		needSteps := eligible && strings.TrimSpace(t.StepsBlobSHA256) == ""
+		needScreen := eligible && strings.TrimSpace(t.ScreenBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("screen:"+t.ID)
+		needSteps := eligible && strings.TrimSpace(t.StepsBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("steps:"+t.ID)
 		checkOwner := eligible && strings.TrimSpace(t.OwnerHostID) == "" && selfHostID != ""
 		if !needMedia && !needScreen && !needSteps && !checkOwner {
 			continue
@@ -5704,18 +5745,22 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 
 				var screenSHA string
 				if job.needScreen && job.cachedScr != "" {
-					if gz, gErr := gzipCompressBytes([]byte(job.cachedScr)); gErr == nil && len(gz) > 0 && len(gz) <= maxTaskBlobUploadBytes {
-						sum := sha256.Sum256(gz)
-						shaHex := hex.EncodeToString(sum[:])
-						if e.isBlobAlreadyUploaded(shaHex) {
-							screenSHA = shaHex
-						} else if !e.shouldSkipBlobUpload(shaHex) {
-							if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+					if gz, gErr := gzipCompressBytes([]byte(job.cachedScr)); gErr == nil && len(gz) > 0 {
+						if len(gz) > maxTaskBlobUploadBytes {
+							e.markOversizedBackfillSkip("screen:" + job.taskID)
+						} else {
+							sum := sha256.Sum256(gz)
+							shaHex := hex.EncodeToString(sum[:])
+							if e.isBlobAlreadyUploaded(shaHex) {
 								screenSHA = shaHex
-							} else {
-								e.mu.Lock()
-								e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
-								e.mu.Unlock()
+							} else if !e.shouldSkipBlobUpload(shaHex) {
+								if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+									screenSHA = shaHex
+								} else {
+									e.mu.Lock()
+									e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
+									e.mu.Unlock()
+								}
 							}
 						}
 					}
@@ -5725,18 +5770,22 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 				if job.needSteps {
 					if steps, stErr := e.store.ListSteps(ctx, job.taskID, 120); stErr == nil && len(steps) > 0 {
 						if rawSteps, mErr := json.Marshal(steps); mErr == nil && len(rawSteps) > 0 {
-							if gz, gErr := gzipCompressBytes(rawSteps); gErr == nil && len(gz) > 0 && len(gz) <= maxTaskBlobUploadBytes {
-								sum := sha256.Sum256(gz)
-								shaHex := hex.EncodeToString(sum[:])
-								if e.isBlobAlreadyUploaded(shaHex) {
-									stepsSHA = shaHex
-								} else if !e.shouldSkipBlobUpload(shaHex) {
-									if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+							if gz, gErr := gzipCompressBytes(rawSteps); gErr == nil && len(gz) > 0 {
+								if len(gz) > maxTaskBlobUploadBytes {
+									e.markOversizedBackfillSkip("steps:" + job.taskID)
+								} else {
+									sum := sha256.Sum256(gz)
+									shaHex := hex.EncodeToString(sum[:])
+									if e.isBlobAlreadyUploaded(shaHex) {
 										stepsSHA = shaHex
-									} else {
-										e.mu.Lock()
-										e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
-										e.mu.Unlock()
+									} else if !e.shouldSkipBlobUpload(shaHex) {
+										if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+											stepsSHA = shaHex
+										} else {
+											e.mu.Lock()
+											e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
+											e.mu.Unlock()
+										}
 									}
 								}
 							}
@@ -5883,6 +5932,7 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 	}
 
 	var worktreePath string
+	var restoredRepoPath string
 	if latestRun != nil {
 		if latestRun.HandoffContext != "" {
 			handoffCtx = latestRun.HandoffContext
@@ -5903,11 +5953,12 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 			if bErr != nil {
 				return "", handoffCtx, fmt.Errorf("下载加密工作区增量包失败: %w", bErr)
 			}
-			wtDir := filepath.Join(e.store.RootDir(), "handoff_worktrees", t.ID)
+			wtDir := filepath.Join(e.store.RootDir(), "tasks", sanitizeTaskDirName(t.ID), "worktree")
 			if err := ApplyWorkspaceDeltaInWorktree(ctx, localRepoPath, wtDir, bundle); err != nil {
 				return "", handoffCtx, err
 			}
 			worktreePath = wtDir
+			restoredRepoPath = localRepoPath
 			_ = e.store.SaveTaskLocalRuntime(ctx, domain.TaskLocalRuntime{
 				TaskID:        t.ID,
 				RepoPath:      localRepoPath,
@@ -5933,6 +5984,8 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 		}
 		if worktreePath != "" {
 			cur.WorkspacePath = worktreePath
+			cur.RepoPath = restoredRepoPath
+			cur.UseWorktree = true
 		}
 		return true, nil
 	}); uErr != nil {
@@ -5940,6 +5993,24 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 	}
 	e.NotifyLocalWrite()
 	return worktreePath, handoffCtx, nil
+}
+
+// sanitizeTaskDirName mirrors scheduler.WorkspaceManager.TaskRoot's directory sanitization so
+// handoff worktrees land at the exact canonical path tasks/<id>/worktree that PrepareWorkspace reuses.
+func sanitizeTaskDirName(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	out := strings.Trim(sb.String(), "._ ")
+	if out == "" || out == "." || out == ".." {
+		return "task"
+	}
+	return out
 }
 
 // ScanLocalRepoMappings scans configured repos in AppSettings and records canonical Git remote mappings.
@@ -6020,6 +6091,9 @@ func (e *Engine) notifyRemoteChanges(ctx context.Context, summary store.RemoteSy
 	if e.emitFn != nil {
 		if summary.TasksChanged || summary.SettingsChanged || summary.SplitJobsChanged {
 			e.emitFn("state:changed", nil)
+		}
+		if summary.SettingsChanged {
+			e.emitStatus(ctx)
 		}
 		if summary.AutomationsChanged {
 			e.emitFn("automation:changed", nil)
@@ -6111,11 +6185,60 @@ func (e *Engine) Status(ctx context.Context) *domain.SyncStatus {
 	}
 	e.mu.RUnlock()
 
-	if pending, err := e.store.CountPendingSyncOps(ctx); err == nil {
-		st.PendingOps = pending
-	}
-	if mappings, err := e.store.ListLocalRepoMappings(ctx); err == nil {
-		st.RepoMappings = mappings
+	if e.store != nil {
+		aliases := e.effectiveMemberAliases(ctx)
+		if len(aliases) > 0 {
+			st.MemberAliases = make(map[string]string, len(aliases))
+			for k, v := range aliases {
+				st.MemberAliases[k] = v
+			}
+			if alias := resolveMemberAlias(aliases, st.HostID); alias != "" {
+				st.HostName = alias
+			}
+			for i := range st.Members {
+				if alias := resolveMemberAlias(aliases, st.Members[i].HostID); alias != "" {
+					st.Members[i].CustomName = alias
+				}
+			}
+			for i := range st.Peers {
+				if alias := resolveMemberAlias(aliases, st.Peers[i].HostID); alias != "" {
+					st.Peers[i].HostName = alias
+				}
+			}
+		}
+
+		seqBefore := e.store.MutationSeq()
+		e.statusCacheMu.Lock()
+		hit := e.statusCacheValid && e.statusCacheMutationSeq == seqBefore
+		if hit {
+			st.PendingOps = e.statusCachePendingOps
+			if len(e.statusCacheRepoMappings) > 0 {
+				st.RepoMappings = append([]domain.LocalRepoMapping(nil), e.statusCacheRepoMappings...)
+			}
+		}
+		e.statusCacheMu.Unlock()
+		if !hit {
+			pending, pErr := e.store.CountPendingSyncOps(ctx)
+			mappings, mErr := e.store.ListLocalRepoMappings(ctx)
+			if pErr == nil {
+				st.PendingOps = pending
+			}
+			if mErr == nil {
+				st.RepoMappings = mappings
+			}
+			if pErr == nil && mErr == nil && e.store.MutationSeq() == seqBefore {
+				e.statusCacheMu.Lock()
+				e.statusCacheValid = true
+				e.statusCacheMutationSeq = seqBefore
+				e.statusCachePendingOps = pending
+				if len(mappings) > 0 {
+					e.statusCacheRepoMappings = append([]domain.LocalRepoMapping(nil), mappings...)
+				} else {
+					e.statusCacheRepoMappings = nil
+				}
+				e.statusCacheMu.Unlock()
+			}
+		}
 	}
 	sort.Slice(st.Peers, func(i, j int) bool { return st.Peers[i].HostID < st.Peers[j].HostID })
 	return st
@@ -6135,4 +6258,112 @@ func (e *Engine) emitMembersChanged(ctx context.Context) {
 	if fn != nil && grp != nil {
 		fn(ctx, *grp)
 	}
+}
+
+func (e *Engine) effectiveMemberAliases(ctx context.Context) map[string]string {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg, err := e.store.LoadSettings(ctx)
+	if err != nil || len(cfg.SyncMemberAliases) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(cfg.SyncMemberAliases))
+	for k, v := range cfg.SyncMemberAliases {
+		hk := strings.TrimSpace(k)
+		hv := strings.TrimSpace(v)
+		if hk != "" && hv != "" {
+			out[hk] = hv
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resolveMemberAlias(aliases map[string]string, hostID string) string {
+	if len(aliases) == 0 {
+		return ""
+	}
+	hid := strings.TrimSpace(hostID)
+	if hid == "" {
+		return ""
+	}
+	if v, ok := aliases[hid]; ok {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	for k, v := range aliases {
+		if strings.EqualFold(strings.TrimSpace(k), hid) {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// SetMemberAlias sets or clears a custom display name for a Sync Space member (or self),
+// persists it via per-member CRDT sync, refreshes self profile.enc when renaming self,
+// wakes async sync, and returns the updated SyncStatus.
+func (e *Engine) SetMemberAlias(ctx context.Context, targetHostID, customName string) (*domain.SyncStatus, error) {
+	if e == nil || e.store == nil {
+		return nil, errors.New("sync engine not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target := strings.TrimSpace(targetHostID)
+	if target == "" {
+		return nil, errors.New("target hostId is required")
+	}
+
+	e.mu.RLock()
+	var canonHostID string
+	if e.group != nil {
+		for _, m := range e.group.Members {
+			if strings.EqualFold(strings.TrimSpace(m.HostID), target) {
+				canonHostID = strings.TrimSpace(m.HostID)
+				break
+			}
+		}
+	}
+	if canonHostID == "" && e.hostID != "" && strings.EqualFold(strings.TrimSpace(e.hostID), target) {
+		canonHostID = strings.TrimSpace(e.hostID)
+	}
+	e.mu.RUnlock()
+
+	if canonHostID == "" {
+		return nil, fmt.Errorf("sync member %q not found in space", target)
+	}
+
+	if _, err := e.store.SetSyncMemberAlias(ctx, canonHostID, customName); err != nil {
+		return nil, err
+	}
+
+	if strings.EqualFold(canonHostID, e.SelfHostID()) && !e.closed.Load() {
+		go func() {
+			if e.closed.Load() {
+				return
+			}
+			pubCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 10*time.Second)
+			defer cancel()
+			_ = e.publishProfileThrottled(pubCtx, true)
+		}()
+	}
+
+	e.NotifyLocalWrite()
+	if e.IsEnabled() {
+		select {
+		case e.wakeSyncCh <- struct{}{}:
+		default:
+		}
+	}
+	e.emitStatus(ctx)
+	return e.Status(ctx), nil
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -467,6 +468,8 @@ func TestSeparateConcurrencyQuotasDesktopPeersNeverStarveMobile(t *testing.T) {
 func TestTieredRPCAllowlistAndSyncEnrichedMobileRPCs(t *testing.T) {
 	ctx := context.Background()
 	var capturedDispatch domain.DispatchRequest
+	var coord *stubSyncCoord
+	var handoffRoutedViaRPC bool
 
 	st, mgr, _ := mustOpenConnectManager(t, "Desktop-Host", "", func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
 		if action == "dispatch" {
@@ -475,6 +478,18 @@ func TestTieredRPCAllowlistAndSyncEnrichedMobileRPCs(t *testing.T) {
 		}
 		if action == "cancelCurrentTurn" {
 			return map[string]any{"ok": true}, nil
+		}
+		if action == "handoffTaskToLocal" {
+			handoffRoutedViaRPC = true
+			var p struct {
+				TaskID string `json:"taskId"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			wt, hc, err := coord.HandoffTaskToLocal(ctx, p.TaskID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"worktreePath": wt, "handoffContext": hc}, nil
 		}
 		return map[string]any{"ok": true, "action": action}, nil
 	}, func(ctx context.Context) (domain.Snapshot, error) {
@@ -513,7 +528,7 @@ func TestTieredRPCAllowlistAndSyncEnrichedMobileRPCs(t *testing.T) {
 		t.Fatalf("UpsertTask: %v", err)
 	}
 
-	coord := &stubSyncCoord{
+	coord = &stubSyncCoord{
 		enabled:           true,
 		selfHostID:        hostID,
 		selfHostName:      "Desktop-Host",
@@ -662,8 +677,8 @@ func TestTieredRPCAllowlistAndSyncEnrichedMobileRPCs(t *testing.T) {
 	if code != http.StatusOK || !hoResp.OK {
 		t.Fatalf("mobile.handoffTask failed: %d %+v", code, hoResp)
 	}
-	if len(coord.handoffCalledTasks) != 1 || coord.handoffCalledTasks[0] != "t_local_1" {
-		t.Fatalf("expected HandoffTaskToLocal called for t_local_1, got %+v", coord.handoffCalledTasks)
+	if !handoffRoutedViaRPC || len(coord.handoffCalledTasks) != 1 || coord.handoffCalledTasks[0] != "t_local_1" {
+		t.Fatalf("expected mobile.handoffTask to route via handoffTaskToLocal RPC for t_local_1, routed=%v called=%+v", handoffRoutedViaRPC, coord.handoffCalledTasks)
 	}
 }
 
@@ -2485,5 +2500,134 @@ func TestMobileBootstrapSyncSpaceCapabilitiesAndDispatchRepoCanonicalID(t *testi
 	}
 	if relMap, ok := relResp.Data.(map[string]any); !ok || relMap["snapshot"] != nil {
 		t.Fatalf("expected bulky snapshot stripped from peer.createReleaseDeployTask response, got %+v", relResp.Data)
+	}
+}
+
+func TestTrackF3_Relay502BackoffHandoffQueuedAndAutomationRewrite(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. RouteRelay 502, transport error, and timeout apply bounded 5s -> 30s exponential backoff; context.Canceled does not.
+	pub, priv, _ := connectproto.GenerateEd25519Keypair()
+	pc := NewPeerClient(pub, priv, nil)
+	baseNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	pc.nowFn = func() time.Time { return baseNow }
+
+	relayRoute := "https://relay.example.com/h/host_b"
+	pc.markRouteFailed(relayRoute, errors.New("peer handshake https://relay.example.com/h/host_b failed (502): bad gateway"))
+	pc.mu.Lock()
+	bo1 := pc.routeBackoff[relayRoute]
+	pc.mu.Unlock()
+	if bo1.failures != 1 || bo1.until.Sub(baseNow) != 5*time.Second {
+		t.Fatalf("expected 5s backoff on first relay 502, got %+v", bo1)
+	}
+
+	pc.markRouteFailed(relayRoute, context.DeadlineExceeded)
+	pc.mu.Lock()
+	bo2 := pc.routeBackoff[relayRoute]
+	pc.mu.Unlock()
+	if bo2.failures != 2 || bo2.until.Sub(baseNow) != 10*time.Second {
+		t.Fatalf("expected 10s backoff on second relay timeout, got %+v", bo2)
+	}
+
+	pc.markRouteFailed(relayRoute, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")})
+	pc.mu.Lock()
+	bo3 := pc.routeBackoff[relayRoute]
+	pc.mu.Unlock()
+	if bo3.failures != 3 || bo3.until.Sub(baseNow) != 20*time.Second {
+		t.Fatalf("expected 20s backoff on third relay dial error, got %+v", bo3)
+	}
+
+	// Fourth failure must cap at 30s.
+	pc.markRouteFailed(relayRoute, errors.New("unexpected peer rpc response (502): upstream down"))
+	pc.mu.Lock()
+	bo4 := pc.routeBackoff[relayRoute]
+	pc.mu.Unlock()
+	if bo4.failures != 4 || bo4.until.Sub(baseNow) != 30*time.Second {
+		t.Fatalf("expected 30s capped backoff on fourth relay 502, got %+v", bo4)
+	}
+
+	// context.Canceled must NOT advance backoff.
+	pc.markRouteFailed(relayRoute, context.Canceled)
+	pc.mu.Lock()
+	bo5 := pc.routeBackoff[relayRoute]
+	pc.mu.Unlock()
+	if bo5.failures != 4 {
+		t.Fatalf("expected context.Canceled not to advance backoff, got %+v", bo5)
+	}
+
+	// 2. truncatePeerErrorBody strictly caps error body strings to <= 512 bytes.
+	hugeBody := bytes.Repeat([]byte("A"), 2048)
+	trunc := truncatePeerErrorBody(hugeBody, 512)
+	if len(trunc) > 512 || !strings.HasSuffix(trunc, "...") {
+		t.Fatalf("expected truncated error body <= 512 bytes ending with '...', got len=%d", len(trunc))
+	}
+
+	// 3. handlePeerHandoffPrepare withdraws StatusQueued tasks and flushes task blobs synchronously.
+	var withdrewTaskID string
+	var flushedTaskID string
+	var st *store.Store
+	var mgr *Manager
+	st, mgr, _ = mustOpenConnectManager(t, "Desktop-Handoff", "", func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+		if action == "withdrawQueued" {
+			var p struct {
+				TaskID string `json:"taskId"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			withdrewTaskID = p.TaskID
+			_, _ = st.UpdateTaskQuiet(ctx, p.TaskID, func(cur *domain.Task) (bool, error) {
+				cur.Status = domain.StatusInbox
+				return true, nil
+			})
+			return map[string]any{"ok": true}, nil
+		}
+		if action == "listAutomationRuns" || action == "saveAutomation" {
+			var mp map[string]any
+			_ = json.Unmarshal(raw, &mp)
+			return mp, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}, nil)
+	mgr.SetFlushTaskBlobsFn(func(_ context.Context, taskID string) {
+		flushedTaskID = taskID
+	})
+	hostID, _, _ := mgr.HostIdentity()
+	mgr.SetSyncCoordinator(&stubSyncCoord{enabled: true, selfHostID: hostID, selfHostName: "Desktop-Handoff", spaceID: "space_f3"})
+	now := time.Now().UTC()
+	if err := st.SaveTask(ctx, domain.Task{
+		ID: "queued_handoff_1", SyncKey: "local:q_handoff_1", Source: domain.SourceLocal,
+		Title: "Queued Handoff", Status: domain.StatusQueued, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	hpResp := mgr.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action:  "peer.handoffPrepare",
+		Payload: json.RawMessage(`{"taskId":"foreign_q_id","syncKey":"local:q_handoff_1"}`),
+	})
+	if !hpResp.OK {
+		t.Fatalf("peer.handoffPrepare failed: %+v", hpResp)
+	}
+	if withdrewTaskID != "queued_handoff_1" {
+		t.Fatalf("expected peer.handoffPrepare to withdraw queued_handoff_1, got %q", withdrewTaskID)
+	}
+	if flushedTaskID != "queued_handoff_1" {
+		t.Fatalf("expected peer.handoffPrepare to synchronously flush blobs for queued_handoff_1, got %q", flushedTaskID)
+	}
+
+	// 4. mobile.saveAutomation & mobile.listAutomationRuns rewrite id / automationId via syncKey!
+	if err := st.SaveAutomation(ctx, domain.AutomationRule{
+		ID: "auto_local_9", SyncKey: "auto:shared-rule-9", Name: "Rule 9", Enabled: true,
+		Prompt: "run", StationID: domain.StationClaude, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveAutomation: %v", err)
+	}
+	runsResp := mgr.executePeerRPC(ctx, "mob_pub", PeerRoleMobile, connectproto.MobileRPCRequest{
+		Action:  "mobile.listAutomationRuns",
+		Payload: json.RawMessage(`{"automationId":"foreign_auto_id","syncKey":"auto:shared-rule-9","limit":10}`),
+	})
+	if !runsResp.OK {
+		t.Fatalf("mobile.listAutomationRuns failed: %+v", runsResp)
+	}
+	if mp, ok := runsResp.Data.(map[string]any); !ok || mp["automationId"] != "auto_local_9" {
+		t.Fatalf("expected automationId rewritten to auto_local_9, got %+v", runsResp.Data)
 	}
 }

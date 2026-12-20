@@ -258,10 +258,21 @@ export function reconcileSpacePeers(
       const relayUrl = derivePeerRelayUrl(matchedPeer, spaceInfo, existing.relayUrl || sharedRelayUrl);
       const lastRoutes = mergePeerRoutes(matchedPeer, existing.lastRoutes, relayUrl);
       const hbMs = parseHeartbeatMs(matchedPeer.lastHeartbeat);
+      const aliasName = (() => {
+        const aliases = spaceInfo.memberAliases;
+        if (!aliases || typeof aliases !== 'object') return '';
+        const targetLower = matchedPeer.hostId.trim().toLowerCase();
+        for (const [k, v] of Object.entries(aliases)) {
+          if (String(k || '').trim().toLowerCase() === targetLower && String(v || '').trim()) {
+            return String(v).trim();
+          }
+        }
+        return '';
+      })();
       next.push({
         ...existing,
         hostId: matchedPeer.hostId,
-        hostName: matchedPeer.hostName || existing.hostName,
+        hostName: aliasName || matchedPeer.customName || matchedPeer.hostName || existing.hostName,
         hostPubKey: matchedPeer.hostPubKey || existing.hostPubKey,
         deviceId: existing.deviceId || sharedDeviceId,
         relayUrl,

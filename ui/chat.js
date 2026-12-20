@@ -1044,7 +1044,7 @@
     const running = isRunningForActive();
     const hasQueue = getActiveQueuedMessages().length > 0;
     const canSend = Boolean(String(S.input || '').trim() || S.pendingAttachments.length > 0);
-    const sig = `${running ? 1 : 0}|${hasQueue ? 1 : 0}|${canSend ? 1 : 0}`;
+    const sig = `${running ? 1 : 0}|${hasQueue ? 1 : 0}|${canSend ? 1 : 0}|${S.queueRpcBusy ? 1 : 0}|${S.stopPending ? 1 : 0}`;
     let html = null;
     let hintText = null;
     for (const { root } of getVisibleSurfaces()) {
@@ -1166,15 +1166,16 @@
 
   function closeDrawer() {
     if (!S.drawerOpen) return;
-    S.drawerOpen = false;
     S.refPopOpen = false;
+    S.slashPopOpen = false;
+    updateRefPopoverInPlace();
+    S.drawerOpen = false;
     syncDrawerTriggerState();
     const layer = document.getElementById('chatDrawerLayer');
     if (layer) {
       layer.classList.remove('open');
       layer.setAttribute('aria-hidden', 'true');
     }
-    updateRefPopoverInPlace();
   }
 
   function toggleDrawer() {
@@ -2084,12 +2085,34 @@
         const msg = (S.detail?.messages || []).find(m => m.id === mid);
         if (msg?.content) {
           await C()?.copyTextSafe?.(msg.content);
+          const prevMid = S.copiedMsgId;
+          if (prevMid && prevMid !== mid) {
+            for (const { root } of getVisibleSurfaces()) {
+              const prevBtn = root.querySelector(`[data-chat-copy="${CSS.escape(prevMid)}"]`);
+              if (prevBtn) {
+                prevBtn.classList.remove('is-copied');
+                prevBtn.innerHTML = `${ICONS.copy}<span>复制</span>`;
+              }
+            }
+          }
           S.copiedMsgId = mid;
           if (S.copiedTimer) clearTimeout(S.copiedTimer);
-          updateMessagesInPlace();
+          copyBtn.classList.add('is-copied');
+          copyBtn.innerHTML = `${ICONS.check}<span>已复制</span>`;
           S.copiedTimer = setTimeout(() => {
-            S.copiedMsgId = '';
-            updateMessagesInPlace();
+            if (S.copiedMsgId === mid) S.copiedMsgId = '';
+            const resetBtn = btn => {
+              if (!btn) return;
+              btn.classList.remove('is-copied');
+              btn.innerHTML = `${ICONS.copy}<span>复制</span>`;
+            };
+            if (copyBtn.isConnected) {
+              resetBtn(copyBtn);
+            } else {
+              for (const { root } of getVisibleSurfaces()) {
+                resetBtn(root.querySelector(`[data-chat-copy="${CSS.escape(mid)}"]`));
+              }
+            }
           }, 1500);
         }
         return;

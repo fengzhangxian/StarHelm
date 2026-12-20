@@ -6,12 +6,14 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { encodeB64Url, generateEd25519Keypair, utf8ToBytes } from '../src/crypto/e2ee.ts';
 import {
+  compactSyncOps,
   deriveEpochSubkeys,
   encryptSyncObject,
   normalizeAutomationRule,
   normalizeAutomationRun,
   OfflineMailboxClient,
   parseSyncPeerProfile,
+  replaySyncMemberAliases,
   replaySyncOpsToTasks,
 } from '../src/transport/mailboxSync.ts';
 import { drainPendingOutbox, recommendDispatchHost } from '../src/transport/spaceRouter.ts';
@@ -652,5 +654,226 @@ describe('Cross-Device Execution: Android Native Widget Kotlin codegen invariant
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Custom Space Member Names: alias priority & mailbox replay', () => {
+  it('resolvePeerHostName prioritizes memberAliases > peer.customName/hostName > stale fallback > hostId', () => {
+    const peers: MobileSpacePeer[] = [
+      {
+        hostId: 'PC-Office',
+        hostName: 'DESKTOP-RAW01',
+        hostPubKey: 'pk1',
+        online: true,
+        activeRuns: 0,
+        routes: [],
+      },
+      {
+        hostId: 'pc-mac',
+        hostName: 'MacBook-Pro.local',
+        customName: '出差主力机',
+        hostPubKey: 'pk2',
+        online: true,
+        activeRuns: 0,
+        routes: [],
+      },
+    ];
+    const aliases = { 'pc-office': '公司主力台式' };
+
+    // 1) Live memberAliases (case-insensitive) beats peer.hostName AND stale task.ownerHostName
+    assert.equal(resolvePeerHostName('PC-Office', peers, 'OLD-STALE-NAME', aliases), '公司主力台式');
+    // 2) peer.customName beats peer.hostName AND stale task.ownerHostName
+    assert.equal(resolvePeerHostName('pc-mac', peers, 'OLD-MAC-NAME', aliases), '出差主力机');
+    // 3) peer.hostName beats stale task.ownerHostName when no alias/customName is set
+    assert.equal(resolvePeerHostName('PC-Office', peers, 'OLD-STALE-NAME', {}), 'DESKTOP-RAW01');
+    // 4) Unknown peer falls back to task.ownerHostName string before raw hostId
+    assert.equal(resolvePeerHostName('pc-retired', peers, '旧电脑快照名', aliases), '旧电脑快照名');
+    assert.equal(resolvePeerHostName('pc-retired', peers, '', aliases), 'pc-retired');
+    // 5) Missing hostId falls back to non-empty fallbackName string
+    assert.equal(resolvePeerHostName(undefined, peers, '仅名称任务', aliases), '仅名称任务');
+  });
+
+  it('replaySyncMemberAliases and compactSyncOps handle set, LWW overwrite, and clear via sync_member_alias:* ops', () => {
+    const ops = [
+      {
+        opId: 'op-1',
+        hlc: '2026-12-20T10:00:00.000Z#0001#pc-a',
+        hostId: 'pc-a',
+        entityType: 'settings',
+        entityKey: 'global',
+        field: 'sync_member_alias:pc-a',
+        opKind: 'set',
+        valueJson: JSON.stringify('初版名称'),
+        createdAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        opId: 'op-2',
+        hlc: '2026-12-20T10:05:00.000Z#0001#pc-b',
+        hostId: 'pc-b',
+        entityType: 'settings',
+        entityKey: 'global',
+        field: 'sync_member_alias:pc-a',
+        opKind: 'set',
+        valueJson: JSON.stringify('主力开发机'),
+        createdAt: '2026-12-20T10:05:00Z',
+      },
+      {
+        opId: 'op-3',
+        hlc: '2026-12-20T10:01:00.000Z#0001#pc-b',
+        hostId: 'pc-b',
+        entityType: 'settings',
+        entityKey: 'global',
+        field: 'sync_member_alias:pc-b',
+        opKind: 'set',
+        valueJson: JSON.stringify('临时名称'),
+        createdAt: '2026-12-20T10:01:00Z',
+      },
+      {
+        opId: 'op-4',
+        hlc: '2026-12-20T10:06:00.000Z#0001#pc-b',
+        hostId: 'pc-b',
+        entityType: 'settings',
+        entityKey: 'global',
+        field: 'sync_member_alias:pc-b',
+        opKind: 'set',
+        valueJson: JSON.stringify(''),
+        createdAt: '2026-12-20T10:06:00Z',
+      },
+    ];
+
+    const compacted = compactSyncOps(ops);
+    const aliases = replaySyncMemberAliases(compacted, { 'pc-c': '家中台式' });
+    assert.deepEqual(aliases, {
+      'pc-c': '家中台式',
+      'pc-a': '主力开发机',
+    });
+  });
+
+  it('OfflineMailboxClient replays sync_member_alias:* ops and applies aliases onto fetchPeerProfiles() & projectWidgetItems()', async () => {
+    const id = generateEd25519Keypair();
+    const epochKey = new Uint8Array(32).fill(9);
+    const spaceId = 'sp-alias-test';
+    const epoch = 1;
+    const subkeys = deriveEpochSubkeys(epochKey, spaceId, epoch);
+
+    const profileKey = 'hosts/host-win/profile.enc';
+    const profileEnc = encryptSyncObject(
+      subkeys.opsKey,
+      spaceId,
+      epoch,
+      'host-win',
+      profileKey,
+      utf8ToBytes(
+        JSON.stringify({
+          hostId: 'host-win',
+          hostName: 'WIN-DESKTOP-9X8K',
+          online: true,
+          activeRuns: 1,
+          maxConcurrency: 4,
+          routes: [],
+        }),
+      ),
+    );
+
+    const opKey = 'hosts/host-win/ops/op_20261220_120000_0001.enc';
+    const opEnc = encryptSyncObject(
+      subkeys.opsKey,
+      spaceId,
+      epoch,
+      'host-win',
+      opKey,
+      utf8ToBytes(
+        JSON.stringify({
+          protocolMajor: 1,
+          protocolMinor: 0,
+          kind: 'ops',
+          spaceId,
+          epoch,
+          hostId: 'host-win',
+          createdAt: '2026-12-20T12:00:00Z',
+          ops: [
+            {
+              opId: 'op-alias-1',
+              hlc: '2026-12-20T12:00:00.000Z#0001#host-win',
+              hostId: 'host-win',
+              entityType: 'settings',
+              entityKey: 'global',
+              field: 'sync_member_alias:host-win',
+              opKind: 'set',
+              valueJson: JSON.stringify('办公室主机'),
+              createdAt: '2026-12-20T12:00:00Z',
+            },
+          ],
+        }),
+      ),
+    );
+
+    const objects: Record<string, Uint8Array> = {
+      [profileKey]: profileEnc,
+      [opKey]: opEnc,
+    };
+
+    const fetchImpl: typeof fetch = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/objects?prefix=') || url.endsWith('/objects')) {
+        return new Response(
+          JSON.stringify({
+            objects: Object.entries(objects).map(([k, v]) => ({ key: k, size: v.byteLength, etag: k })),
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      for (const [k, v] of Object.entries(objects)) {
+        if (url.endsWith(`/objects/${k}`) || url.includes(encodeURIComponent(k))) {
+          return new Response(v, { status: 200, headers: { etag: k } });
+        }
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const client = new OfflineMailboxClient({
+      config: {
+        enabled: true,
+        spaceId,
+        epoch,
+        mailboxKind: 'relay',
+        baseUrl: 'https://relay.test',
+        epochKeyB64: encodeB64Url(epochKey),
+        mobileDeviceId: 'mob-alias',
+      },
+      devicePriv: id.priv,
+      devicePub: id.pub,
+      devicePubB64: encodeB64Url(id.pub),
+      fetchImpl,
+    });
+
+    const snap = await client.fetchSnapshotTasks();
+    assert.deepEqual(snap.memberAliases, { 'host-win': '办公室主机' });
+
+    const peers = await client.fetchPeerProfiles();
+    assert.equal(peers.length, 1);
+    assert.equal(peers[0].hostName, '办公室主机');
+    assert.equal(peers[0].customName, '办公室主机');
+
+    // Stale task.ownerHostName on Android widget must be overridden by live peer / memberAliases
+    const projected = projectWidgetItems(
+      [
+        {
+          id: 't-stale',
+          title: '检查自定义名',
+          status: 'running',
+          source: 'local',
+          priority: 2,
+          ownerHostId: 'host-win',
+          ownerHostName: 'WIN-DESKTOP-9X8K',
+          updatedAt: '2026-12-20T12:01:00Z',
+          createdAt: '2026-12-20T12:00:00Z',
+        },
+      ],
+      new Date('2026-12-20T12:05:00Z'),
+      peers,
+      snap.memberAliases,
+    );
+    assert.equal(projected[0]?.ownerHostName, '办公室主机');
   });
 });

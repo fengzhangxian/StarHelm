@@ -198,17 +198,15 @@ func (p *HiddenStreamProcess) Kill() error {
 	}
 	p.mu.Lock()
 	p.killed = true
-	job := p.job
-	proc := p.proc
+	if p.job != 0 {
+		_ = windows.TerminateJobObject(p.job, 1)
+	}
+	if p.proc != 0 {
+		_ = windows.TerminateProcess(p.proc, 1)
+	}
 	fb := p.fallback
 	p.mu.Unlock()
 
-	if job != 0 {
-		_ = windows.TerminateJobObject(job, 1)
-	}
-	if proc != 0 {
-		_ = windows.TerminateProcess(proc, 1)
-	}
 	if fb != nil && fb.Process != nil {
 		_ = fb.Process.Kill()
 	}
@@ -228,18 +226,16 @@ func (p *HiddenStreamProcess) Wait() error {
 		}
 		<-p.waitDone
 		p.mu.Lock()
-		job := p.job
-		p.job = 0
-		proc := p.proc
-		p.proc = 0
+		if p.job != 0 {
+			_ = windows.TerminateJobObject(p.job, 0)
+			_ = windows.CloseHandle(p.job)
+			p.job = 0
+		}
+		if p.proc != 0 {
+			_ = windows.CloseHandle(p.proc)
+			p.proc = 0
+		}
 		p.mu.Unlock()
-		if job != 0 {
-			_ = windows.TerminateJobObject(job, 0)
-			_ = windows.CloseHandle(job)
-		}
-		if proc != 0 {
-			_ = windows.CloseHandle(proc)
-		}
 		if p.Stdin != nil {
 			_ = p.Stdin.Close()
 		}
@@ -450,11 +446,10 @@ func StartHiddenProcess(ctx context.Context, exe string, args []string, dir stri
 		hp.mu.Lock()
 		hp.exitCode = code
 		ctxErr := ctx.Err()
-		j := hp.job
-		hp.mu.Unlock()
-		if j != 0 {
-			_ = windows.TerminateJobObject(j, 0)
+		if hp.job != 0 {
+			_ = windows.TerminateJobObject(hp.job, 0)
 		}
+		hp.mu.Unlock()
 		if ctxErr != nil {
 			hp.waitErr = ctxErr
 		} else if code != 0 {

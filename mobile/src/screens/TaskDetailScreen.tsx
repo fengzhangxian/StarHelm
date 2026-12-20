@@ -78,6 +78,7 @@ interface TaskDetailScreenProps {
   busy: boolean;
   handoffAvailable?: boolean;
   spacePeers?: MobileSpacePeer[];
+  memberAliases?: Record<string, string> | null;
   onHandoffTask?: () => Promise<MobileHandoffTaskResult | null | void>;
   onBack: () => void;
   onLoadScreen: () => void;
@@ -152,6 +153,7 @@ export function TaskDetailScreen({
   busy,
   handoffAvailable = false,
   spacePeers = [],
+  memberAliases = null,
   onHandoffTask,
   onBack,
   onLoadScreen,
@@ -217,15 +219,19 @@ export function TaskDetailScreen({
     try {
       const res = await onHandoffTask();
       if (res && res.ok !== false) {
+        const resolvedHandoffName =
+          resolvePeerHostName(res.ownerHostId, spacePeers, res.ownerHostName, memberAliases) ||
+          res.ownerHostName ||
+          '在线电脑';
         setHandoffBanner({
-          hostName: res.ownerHostName || '在线电脑',
+          hostName: resolvedHandoffName,
           worktreePath: res.worktreePath,
         });
       }
     } finally {
       setHandingOff(false);
     }
-  }, [onHandoffTask, handingOff, busy]);
+  }, [onHandoffTask, handingOff, busy, spacePeers, memberAliases]);
 
   // Attribute editor / More sheet & DingTalk reply sheet
   const [attrSheetMode, setAttrSheetMode] = useState<AttributeSheetMode | null>(null);
@@ -1187,53 +1193,71 @@ export function TaskDetailScreen({
                         </Text>
                       </View>
                     ) : null}
-                    {task.ownerHostName ? (
-                      <View
-                        style={[
-                          styles.chip,
-                          { backgroundColor: handoffAvailable ? theme.warnSoft : theme.sub },
-                        ]}
-                      >
-                        <Ionicons
-                          name="desktop-outline"
-                          size={11.5}
-                          color={handoffAvailable ? theme.warn : theme.text3}
-                        />
-                        <Text
-                          style={{
-                            color: handoffAvailable ? theme.warn : theme.text2,
-                            fontSize: 11.5,
-                            fontWeight: handoffAvailable ? '600' : '400',
-                          }}
-                        >
-                          {handoffAvailable ? `${task.ownerHostName} 离线` : task.ownerHostName}
-                        </Text>
-                      </View>
-                    ) : task.targetHostId ? (
-                      <View
-                        style={[
-                          styles.chip,
-                          { backgroundColor: task.scheduledDispatchAt ? theme.accentSoft : theme.sub },
-                        ]}
-                      >
-                        <Ionicons
-                          name={task.scheduledDispatchAt ? 'time-outline' : 'desktop-outline'}
-                          size={11.5}
-                          color={task.scheduledDispatchAt ? theme.accent : theme.text3}
-                        />
-                        <Text
-                          style={{
-                            color: task.scheduledDispatchAt ? theme.accent : theme.text2,
-                            fontSize: 11.5,
-                            fontWeight: task.scheduledDispatchAt ? '600' : '400',
-                          }}
-                        >
-                          {task.scheduledDispatchAt
-                            ? `定时派发 → ${resolvePeerHostName(task.targetHostId, spacePeers)}`
-                            : `目标电脑：${resolvePeerHostName(task.targetHostId, spacePeers)}`}
-                        </Text>
-                      </View>
-                    ) : null}
+                    {(() => {
+                      const ownerHostLabel =
+                        task.ownerHostId || task.ownerHostName
+                          ? resolvePeerHostName(task.ownerHostId, spacePeers, task.ownerHostName, memberAliases)
+                          : '';
+                      if (ownerHostLabel) {
+                        return (
+                          <View
+                            style={[
+                              styles.chip,
+                              { backgroundColor: handoffAvailable ? theme.warnSoft : theme.sub },
+                            ]}
+                          >
+                            <Ionicons
+                              name="desktop-outline"
+                              size={11.5}
+                              color={handoffAvailable ? theme.warn : theme.text3}
+                            />
+                            <Text
+                              style={{
+                                color: handoffAvailable ? theme.warn : theme.text2,
+                                fontSize: 11.5,
+                                fontWeight: handoffAvailable ? '600' : '400',
+                              }}
+                            >
+                              {handoffAvailable ? `${ownerHostLabel} 离线` : ownerHostLabel}
+                            </Text>
+                          </View>
+                        );
+                      }
+                      if (task.targetHostId) {
+                        const targetHostLabel = resolvePeerHostName(
+                          task.targetHostId,
+                          spacePeers,
+                          undefined,
+                          memberAliases,
+                        );
+                        return (
+                          <View
+                            style={[
+                              styles.chip,
+                              { backgroundColor: task.scheduledDispatchAt ? theme.accentSoft : theme.sub },
+                            ]}
+                          >
+                            <Ionicons
+                              name={task.scheduledDispatchAt ? 'time-outline' : 'desktop-outline'}
+                              size={11.5}
+                              color={task.scheduledDispatchAt ? theme.accent : theme.text3}
+                            />
+                            <Text
+                              style={{
+                                color: task.scheduledDispatchAt ? theme.accent : theme.text2,
+                                fontSize: 11.5,
+                                fontWeight: task.scheduledDispatchAt ? '600' : '400',
+                              }}
+                            >
+                              {task.scheduledDispatchAt
+                                ? `定时派发 → ${targetHostLabel}`
+                                : `目标电脑：${targetHostLabel}`}
+                            </Text>
+                          </View>
+                        );
+                      }
+                      return null;
+                    })()}
                     {handoffAvailable && onHandoffTask ? (
                       <Pressable
                         disabled={handingOff || busy}

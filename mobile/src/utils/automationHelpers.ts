@@ -586,3 +586,45 @@ export function normalizeRuleForCompare(rule: AutomationRule | null): string {
     })),
   });
 }
+
+export type AutomationSyncKeyAction =
+  | 'mobile.saveAutomation'
+  | 'mobile.deleteAutomation'
+  | 'mobile.toggleAutomation'
+  | 'mobile.runAutomationNow'
+  | 'mobile.listAutomationRuns'
+  | 'mobile.clearAutomationRuns';
+
+/**
+ * Enriches mobile automation RPC payloads with `syncKey: rule?.syncKey || undefined`
+ * so cross-host automation edits, toggles, runs, and run queries resolve reliably even when
+ * local SQLite automation IDs differ across PCs in a Sync Space.
+ */
+export function buildAutomationRpcPayload(
+  action: AutomationSyncKeyAction,
+  payload: Record<string, unknown>,
+  rule?: Pick<AutomationRule, 'id' | 'syncKey'> | null,
+  rules?: ReadonlyArray<Pick<AutomationRule, 'id' | 'syncKey'>>,
+): Record<string, unknown> {
+  const directSyncKey =
+    (typeof payload.syncKey === 'string' && payload.syncKey.trim()) ||
+    (rule?.syncKey ? String(rule.syncKey).trim() : '');
+  let resolvedSyncKey = directSyncKey;
+  if (!resolvedSyncKey && Array.isArray(rules)) {
+    const lookupId = String(
+      rule?.id ||
+        (action === 'mobile.clearAutomationRuns' || action === 'mobile.listAutomationRuns'
+          ? payload.automationId
+          : payload.id) ||
+        '',
+    ).trim();
+    if (lookupId) {
+      const matched = rules.find(r => r && r.id === lookupId && r.syncKey);
+      if (matched?.syncKey) resolvedSyncKey = String(matched.syncKey).trim();
+    }
+  }
+  return {
+    ...payload,
+    syncKey: resolvedSyncKey || undefined,
+  };
+}

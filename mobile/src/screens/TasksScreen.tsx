@@ -800,7 +800,10 @@ export const TasksScreen = React.memo(function TasksScreen({
     [hitTestStation, onDispatchTasks, exitSelectMode],
   );
 
-  const headerHostName = host?.hostName || '未配对电脑';
+  const headerHostName =
+    (host?.hostId
+      ? resolvePeerHostName(host.hostId, syncSpace?.peers, host.hostName, syncSpace?.memberAliases)
+      : host?.hostName) || '未配对电脑';
   const headerSpaceCount = useMemo(() => {
     const spaceId = (syncSpace?.spaceId || host?.spaceId || '').trim();
     if (!spaceId) return null;
@@ -1485,13 +1488,17 @@ export const TasksScreen = React.memo(function TasksScreen({
               }
             }
 
+            const ownerHostLabel =
+              item.ownerHostId || item.ownerHostName
+                ? resolvePeerHostName(item.ownerHostId, syncSpace?.peers, item.ownerHostName, syncSpace?.memberAliases)
+                : '';
             const scheduledTargetHostName =
-              !item.ownerHostName && item.scheduledDispatchAt && item.targetHostId
-                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host)
+              !ownerHostLabel && item.scheduledDispatchAt && item.targetHostId
+                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
                 : '';
             const pendingTargetHostName =
-              !item.ownerHostName && !scheduledTargetHostName && item.targetHostId
-                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host)
+              !ownerHostLabel && !scheduledTargetHostName && item.targetHostId
+                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
                 : '';
 
             return (
@@ -1568,7 +1575,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                       {/* Row 2: Single non-wrapping quiet meta line + owner host / target host / due / split pills */}
                       {(metaParts ||
                         dateChip ||
-                        item.ownerHostName ||
+                        ownerHostLabel ||
                         scheduledTargetHostName ||
                         pendingTargetHostName ||
                         (item.splitCount && item.splitCount > 0)) && (
@@ -1582,14 +1589,14 @@ export const TasksScreen = React.memo(function TasksScreen({
                             </Text>
                           </View>
                           <View style={styles.metaPillsRight}>
-                            {item.ownerHostName ? (
+                            {ownerHostLabel ? (
                               <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
                                 <Ionicons name="desktop-outline" size={10} color={theme.text3} />
                                 <Text
                                   style={[styles.metaChipTxt, { color: theme.text2, maxWidth: 86 }]}
                                   numberOfLines={1}
                                 >
-                                  {item.ownerHostName}
+                                  {ownerHostLabel}
                                 </Text>
                               </View>
                             ) : scheduledTargetHostName ? (

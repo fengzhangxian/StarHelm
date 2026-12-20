@@ -1,6 +1,7 @@
 import type { ConnectClient } from '../transport/client.ts';
 import type { MobileOfflineOpInput, OfflineMailboxClient } from '../transport/mailboxSync.ts';
 import type { MobileTaskDetail, MobileTaskSummary, MobileWidgetAttachment, TaskStatus } from '../types.ts';
+import { resolvePeerHostName } from '../utils/dispatchHelpers.ts';
 import { getDynamicStatutoryDays } from '../utils/lunar.ts';
 
 function getAsyncStorage(): { getItem(k: string): Promise<string | null>; setItem(k: string, v: string): Promise<void> } | null {
@@ -29,6 +30,30 @@ export interface WidgetPeerOption {
   maxConcurrency?: number;
 }
 
+/**
+ * Merges fresh `mailbox.fetchPeerProfiles()` results with cached peers and marks every peer
+ * `online: false` when all desktop Connect hosts failed to dial, preventing stale `online: true`
+ * badges on Android home-screen widgets.
+ */
+export function resolveOfflineWidgetPeers<T extends WidgetPeerOption>(
+  freshPeers?: ReadonlyArray<T> | null,
+  cachedPeers?: ReadonlyArray<T> | null,
+): T[] {
+  const byId = new Map<string, T>();
+  for (const p of cachedPeers || []) {
+    if (p?.hostId) {
+      byId.set(p.hostId, { ...p, online: false });
+    }
+  }
+  for (const p of freshPeers || []) {
+    if (p?.hostId) {
+      const prev = byId.get(p.hostId);
+      byId.set(p.hostId, { ...(prev || {}), ...p, online: false });
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export interface StarHelmWidgetBridgeAPI {
   updateTasks(tasksJson: string): Promise<boolean>;
   updateImageCache?(imageCacheJson: string): Promise<boolean>;
@@ -52,7 +77,9 @@ export interface SyncWidgetOptions {
   callPreviewRpc?: WidgetPreviewRPCCall | null;
   holidays?: Record<string, 'off' | 'work'>;
   peers?: WidgetPeerOption[] | null;
+  memberAliases?: Record<string, string> | null;
   force?: boolean;
+  awaitThumbnails?: boolean;
   bridgeOverride?: StarHelmWidgetBridgeAPI | null;
 }
 
@@ -322,7 +349,8 @@ function getNativeBridge(): StarHelmWidgetBridgeAPI | null {
 export function projectWidgetItems(
   tasks: MobileTaskSummary[],
   now = new Date(),
-  peers?: ReadonlyArray<Pick<WidgetPeerOption, 'hostId' | 'hostName'>> | null,
+  peers?: ReadonlyArray<Pick<WidgetPeerOption, 'hostId' | 'hostName'> & { customName?: string }> | null,
+  memberAliases?: Record<string, string> | null,
 ): WidgetTaskItem[] {
   const todayYmd = formatLocalYMD(now);
   const tomDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12, 0, 0, 0);
@@ -372,9 +400,22 @@ export function projectWidgetItems(
       }
     }
     const cleanSrcLbl = String(t.sourceLabel || '').replace(/钉钉→滴答/g, '钉钉');
+    const resolvedOwnerHostName =
+      t.ownerHostId || t.ownerHostName
+        ? resolvePeerHostName(t.ownerHostId, peers, t.ownerHostName, memberAliases)
+        : '';
+    const resolvedTargetCandidate = t.targetHostId
+      ? resolvePeerHostName(t.targetHostId, peers, '', memberAliases)
+      : '';
+    const hasKnownTargetName = Boolean(
+      t.targetHostId && resolvedTargetCandidate && resolvedTargetCandidate !== t.targetHostId,
+    );
     const resolvedTargetHostName = t.targetHostId
-      ? peers?.find(p => p && p.hostId === t.targetHostId)?.hostName ||
-        (t.scheduledDispatchAt ? t.targetHostId : '')
+      ? hasKnownTargetName
+        ? resolvedTargetCandidate
+        : t.scheduledDispatchAt
+          ? t.targetHostId
+          : ''
       : '';
     return {
       id: t.id,
@@ -401,7 +442,7 @@ export function projectWidgetItems(
       repoName: String(t.repoName || ''),
       stationId: String(t.stationId || ''),
       model: String(t.model || ''),
-      ownerHostName: String(t.ownerHostName || ''),
+      ownerHostName: String(resolvedOwnerHostName || ''),
       targetHostName: String(resolvedTargetHostName || ''),
       checkpointTitle: String(t.checkpointTitle || ''),
       splitCount: Number(t.splitCount || 0),
@@ -902,7 +943,7 @@ export async function syncTasksToHomeWidget(
       draftSummaries.reverse();
       merged = draftSummaries.length > 0 ? [...draftSummaries, ...tasks] : tasks;
     }
-    const payload = projectWidgetItems(merged, new Date(), opts?.peers);
+    const payload = projectWidgetItems(merged, new Date(), opts?.peers, opts?.memberAliases);
     const refs = extractWidgetImageRefs(payload);
     const effectiveHolidays =
       opts?.holidays && Object.keys(opts.holidays).length > 0 ? opts.holidays : getDynamicStatutoryDays();
@@ -937,7 +978,7 @@ export async function syncTasksToHomeWidget(
         .filter(p => p && p.hostId)
         .map(p => ({
           hostId: String(p.hostId),
-          hostName: String(p.hostName || p.hostId),
+          hostName: resolvePeerHostName(p.hostId, opts.peers, p.hostName, opts?.memberAliases) || String(p.hostName || p.hostId),
           online: Boolean(p.online),
           activeRuns: Math.max(0, Number(p.activeRuns) || 0),
           ...(typeof p.maxConcurrency === 'number' && p.maxConcurrency > 0
@@ -962,7 +1003,7 @@ export async function syncTasksToHomeWidget(
         return failUntil <= now;
       });
       if (eligible.length > 0) {
-        void (async () => {
+        const thumbJob = (async () => {
           const updatedCache: Record<string, string> = { ...initialCache };
           let newlyCached = 0;
           let cursor = 0;
@@ -1010,6 +1051,11 @@ export async function syncTasksToHomeWidget(
             }
           }
         })();
+        if (opts?.awaitThumbnails) {
+          await thumbJob;
+        } else {
+          void thumbJob;
+        }
       }
     }
   } catch (e) {
@@ -1138,6 +1184,20 @@ function withWidgetQueueLock<T>(fn: () => Promise<T>): Promise<T> {
 let drainInFlight: Promise<{ syncedCompletions: number; syncedCreates: number; syncedActions: number }> | null = null;
 let drainDirty = false;
 
+export interface DrainWidgetQueuesOptions {
+  activeHostId?: string;
+  getOrConnectPeerClient?: (targetHostId: string) => Promise<Pick<ConnectClient, 'call'> | null>;
+  onDispatchError?: (params: {
+    draftId: string;
+    taskId?: string;
+    syncKey?: string;
+    stationId: string;
+    targetHostId?: string;
+    clientRequestId: string;
+    error: unknown;
+  }) => void | Promise<void>;
+}
+
 export async function drainWidgetAndOfflineQueues(
   client: Pick<ConnectClient, 'call'>,
   defaultStationId?: string,
@@ -1146,6 +1206,7 @@ export async function drainWidgetAndOfflineQueues(
     load: () => Promise<OfflineTaskDraft[]>;
     save: (next: OfflineTaskDraft[]) => Promise<void>;
   },
+  drainOpts?: DrainWidgetQueuesOptions,
 ): Promise<{ syncedCompletions: number; syncedCreates: number; syncedActions: number }> {
   if (drainInFlight) {
     drainDirty = true;
@@ -1265,13 +1326,27 @@ export async function drainWidgetAndOfflineQueues(
                       // Wait until bootstrap provides a ready stationId
                       break;
                     }
-                    await client.call(
+                    const cleanTargetHostId = String(act.targetHostId || '').trim();
+                    const cleanActiveHostId = String(drainOpts?.activeHostId || '').trim();
+                    let dispatchClient: Pick<ConnectClient, 'call'> = client;
+                    if (
+                      cleanTargetHostId &&
+                      drainOpts?.getOrConnectPeerClient &&
+                      (!cleanActiveHostId || cleanTargetHostId.toLowerCase() !== cleanActiveHostId.toLowerCase())
+                    ) {
+                      const peerClient = await drainOpts.getOrConnectPeerClient(cleanTargetHostId);
+                      if (!peerClient) {
+                        throw new Error(`target host ${cleanTargetHostId} is unreachable`);
+                      }
+                      dispatchClient = peerClient;
+                    }
+                    await dispatchClient.call(
                       'mobile.dispatchTask',
                       {
                         taskId: act.taskId,
                         ...syncKeyPart,
                         stationId: targetStation,
-                        ...(act.targetHostId ? { targetHostId: act.targetHostId } : {}),
+                        ...(cleanTargetHostId ? { targetHostId: cleanTargetHostId } : {}),
                       },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 12000 },
                     );
@@ -1344,7 +1419,23 @@ export async function drainWidgetAndOfflineQueues(
         }
         const effective = applyDraftFoldPatch(item, draftFoldMap.get(item.id));
         const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
-        const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
+        const cleanTargetHostId = String(effective.targetHostId || '').trim();
+        const cleanActiveHostId = String(drainOpts?.activeHostId || '').trim();
+        const isCrossHostCreate = Boolean(
+          effective.dispatchAfter &&
+            cleanTargetHostId &&
+            drainOpts?.getOrConnectPeerClient &&
+            (!cleanActiveHostId || cleanTargetHostId.toLowerCase() !== cleanActiveHostId.toLowerCase()),
+        );
+        let targetClient: Pick<ConnectClient, 'call'> = client;
+        if (isCrossHostCreate) {
+          const peerClient = await drainOpts!.getOrConnectPeerClient!(cleanTargetHostId);
+          if (!peerClient) {
+            throw new Error(`target host ${cleanTargetHostId} is unreachable`);
+          }
+          targetClient = peerClient;
+        }
+        const res = await targetClient.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
           'mobile.createTask',
           {
             title: effective.title,
@@ -1359,7 +1450,7 @@ export async function drainWidgetAndOfflineQueues(
         const tid = res?.task?.id || res?.id;
         const resolvedSyncKey = String(res?.task?.syncKey || deterministicSyncKey).trim();
         if (effective.pinned && (tid || resolvedSyncKey)) {
-          await client
+          await targetClient
             .call(
               'mobile.togglePinTask',
               {
@@ -1372,18 +1463,34 @@ export async function drainWidgetAndOfflineQueues(
         }
         const dispatchSt = effective.stationId || defaultStationId;
         if (effective.dispatchAfter && (tid || resolvedSyncKey) && dispatchSt) {
-          await client
-            .call(
+          try {
+            await targetClient.call(
               'mobile.dispatchTask',
               {
                 ...(tid ? { taskId: tid } : {}),
                 ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
                 stationId: dispatchSt,
-                ...(effective.targetHostId ? { targetHostId: effective.targetHostId } : {}),
+                ...(cleanTargetHostId ? { targetHostId: cleanTargetHostId } : {}),
               },
               { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
-            )
-            .catch(() => {});
+            );
+          } catch (dispatchErr) {
+            // Do NOT silently swallow dispatch errors: either hand off to caller's retryable outbox
+            // handler, or rethrow so this draft remains queued for idempotent retry.
+            if (drainOpts?.onDispatchError) {
+              await drainOpts.onDispatchError({
+                draftId: item.id,
+                taskId: tid,
+                syncKey: resolvedSyncKey,
+                stationId: dispatchSt,
+                targetHostId: cleanTargetHostId || undefined,
+                clientRequestId: `${item.id}:dispatch`,
+                error: dispatchErr,
+              });
+            } else {
+              throw dispatchErr;
+            }
+          }
         }
         resolvedDraftIds.add(item.id);
         totalCreates++;
@@ -1473,6 +1580,10 @@ export async function drainWidgetAndOfflineQueues(
 
 export interface DrainToOfflineMailboxOptions {
   bridgeOverride?: StarHelmWidgetBridgeAPI | null;
+  offlineQueueOverride?: {
+    load: () => Promise<OfflineTaskDraft[]>;
+    save: (next: OfflineTaskDraft[]) => Promise<void>;
+  };
   cachedTasks?: ReadonlyArray<
     Pick<MobileTaskSummary, 'id' | 'syncKey' | 'pinned'> & Partial<Pick<MobileTaskSummary, 'dueAt' | 'status'>>
   > | null;
@@ -1486,9 +1597,10 @@ export interface DrainToOfflineMailboxOptions {
 }
 
 /**
- * Drains native widget pending creates & actions directly into the blind OfflineMailboxClient
- * when ALL desktop hosts in the Sync Space are offline, clearing drained items cleanly
- * BEFORE pulling fresh snapshots. Shares a single-flight lock with `drainWidgetAndOfflineQueues`.
+ * Drains native widget pending creates/actions AND AsyncStorage app offline drafts (`offline_*`)
+ * directly into the blind OfflineMailboxClient when ALL desktop hosts in the Sync Space are offline,
+ * clearing drained items cleanly BEFORE pulling fresh snapshots. Shares a single-flight lock with
+ * `drainWidgetAndOfflineQueues`.
  */
 export async function drainWidgetQueuesToOfflineMailbox(
   mailbox: Pick<OfflineMailboxClient, 'quickCreateTaskOffline' | 'appendMobileOps'>,
@@ -1496,22 +1608,30 @@ export async function drainWidgetQueuesToOfflineMailbox(
 ): Promise<{ uploadedCreates: number; uploadedActions: number }> {
   return withWidgetQueueLock(async () => {
     const bridge = opts?.bridgeOverride !== undefined ? opts.bridgeOverride : getNativeBridge();
-    if (!bridge) return { uploadedCreates: 0, uploadedActions: 0 };
+    const loadQueue = opts?.offlineQueueOverride ? opts.offlineQueueOverride.load : loadOfflineTaskQueue;
+    const saveQueue = opts?.offlineQueueOverride
+      ? opts.offlineQueueOverride.save
+      : async (next: OfflineTaskDraft[]) => {
+          const storage = getAsyncStorage();
+          if (storage) await storage.setItem(KEY_OFFLINE_CREATES, JSON.stringify(next));
+        };
 
     let uploadedCreates = 0;
     let uploadedActions = 0;
 
     let actions: PendingWidgetAction[] = [];
-    try {
-      const raw = await bridge.getPendingActions();
-      const parsed = JSON.parse(raw || '[]');
-      if (Array.isArray(parsed)) actions = parsed;
-    } catch {
-      actions = [];
+    if (bridge) {
+      try {
+        const raw = await bridge.getPendingActions();
+        const parsed = JSON.parse(raw || '[]');
+        if (Array.isArray(parsed)) actions = parsed;
+      } catch {
+        actions = [];
+      }
     }
 
     let nativeCreates: OfflineTaskDraft[] = [];
-    if (typeof bridge.getPendingCreates === 'function') {
+    if (bridge && typeof bridge.getPendingCreates === 'function') {
       try {
         const rawCreates = await bridge.getPendingCreates();
         const parsedCreates = JSON.parse(rawCreates || '[]');
@@ -1543,53 +1663,80 @@ export async function drainWidgetQueuesToOfflineMailbox(
       }
     }
 
-    // 1. Drain native widget quick-add drafts to mailbox
+    // 1. Drain native widget quick-add drafts AND AsyncStorage app offline drafts (`offline_*`) to mailbox
     const knownDraftIds = new Set<string>();
     const resolvedDraftIds = new Set<string>();
-    const doneCreateIds: string[] = [];
 
-    for (const item of nativeCreates) {
-      if (!item?.id || !item?.title) continue;
+    const uploadDraftToMailbox = async (item: OfflineTaskDraft): Promise<boolean> => {
       knownDraftIds.add(item.id);
       if (cancelledOfflineIds.has(item.id)) {
         resolvedDraftIds.add(item.id);
-        doneCreateIds.push(item.id);
-        continue;
+        return true;
       }
+      const effective = applyDraftFoldPatch(item, draftFoldMap.get(item.id));
+      const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
+      await mailbox.quickCreateTaskOffline({
+        title: effective.title,
+        description: effective.description,
+        startAt: effective.startAt || undefined,
+        dueAt: effective.due || undefined,
+        priority: effective.priority,
+        pinned: effective.pinned ? true : undefined,
+        entityKey: deterministicSyncKey,
+        clientRequestId: item.id,
+        sourceLabel: '离线信箱',
+      });
+      if (effective.dispatchAfter && opts?.onDispatchFollowup) {
+        await opts
+          .onDispatchFollowup({
+            syncKey: deterministicSyncKey,
+            stationId: effective.stationId || opts.defaultStationId,
+            targetHostId: effective.targetHostId || undefined,
+            clientRequestId: `${item.id}:dispatch`,
+          })
+          .catch(() => {});
+      }
+      resolvedDraftIds.add(item.id);
+      uploadedCreates++;
+      return true;
+    };
+
+    const doneCreateIds: string[] = [];
+    for (const item of nativeCreates) {
+      if (!item?.id || !item?.title) continue;
       try {
-        const effective = applyDraftFoldPatch(item, draftFoldMap.get(item.id));
-        const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
-        await mailbox.quickCreateTaskOffline({
-          title: effective.title,
-          description: effective.description,
-          startAt: effective.startAt || undefined,
-          dueAt: effective.due || undefined,
-          priority: effective.priority,
-          pinned: effective.pinned ? true : undefined,
-          entityKey: deterministicSyncKey,
-          clientRequestId: item.id,
-          sourceLabel: '离线信箱',
-        });
-        if (effective.dispatchAfter && opts?.onDispatchFollowup) {
-          await opts
-            .onDispatchFollowup({
-              syncKey: deterministicSyncKey,
-              stationId: effective.stationId || opts.defaultStationId,
-              targetHostId: effective.targetHostId || undefined,
-              clientRequestId: `${item.id}:dispatch`,
-            })
-            .catch(() => {});
+        if (await uploadDraftToMailbox(item)) {
+          doneCreateIds.push(item.id);
         }
-        resolvedDraftIds.add(item.id);
-        doneCreateIds.push(item.id);
-        uploadedCreates++;
       } catch {
         // Keep item for retry
       }
     }
 
-    if (doneCreateIds.length > 0 && typeof bridge.removePendingCreates === 'function') {
+    if (bridge && doneCreateIds.length > 0 && typeof bridge.removePendingCreates === 'function') {
       await bridge.removePendingCreates(JSON.stringify(doneCreateIds)).catch(() => {});
+    }
+
+    // 1b. Drain AsyncStorage app-created offline drafts (`offline_*`)
+    const appOfflineDrafts = await loadQueue().catch(() => [] as OfflineTaskDraft[]);
+    if (appOfflineDrafts.length > 0) {
+      const processedOfflineIds = new Set<string>(cancelledOfflineIds);
+      for (const item of appOfflineDrafts) {
+        if (!item?.id || !item?.title) continue;
+        try {
+          if (await uploadDraftToMailbox(item)) {
+            processedOfflineIds.add(item.id);
+          }
+        } catch {
+          // Keep failed draft for next sync
+        }
+      }
+      if (processedOfflineIds.size > 0) {
+        // Re-read latest queue before filtering so drafts added mid-drain are never overwritten
+        const latest = await loadQueue().catch(() => appOfflineDrafts);
+        const remaining = latest.filter(x => !processedOfflineIds.has(x.id));
+        await saveQueue(remaining).catch(() => {});
+      }
     }
 
     // 2. Drain ledger widget actions (complete, reopen, shelve, toggle_pin, edit_task, postpone_overdue, dispatch)
@@ -1775,7 +1922,7 @@ export async function drainWidgetQueuesToOfflineMailbox(
       }
     }
 
-    if (doneActionKeys.length > 0) {
+    if (bridge && doneActionKeys.length > 0) {
       try {
         if (typeof bridge.removePendingActions === 'function') {
           await bridge.removePendingActions(JSON.stringify(doneActionKeys));
