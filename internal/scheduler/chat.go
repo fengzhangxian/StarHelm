@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
@@ -548,7 +549,7 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 
 	_, isCurrentlyRunning := s.chatActive.Load(sess.ID)
 	wantQueue := strings.EqualFold(strings.TrimSpace(req.QueueMode), "queue")
-	willQueueOnly := wantQueue && (isCurrentlyRunning || len(sess.QueuedMessages) > 0)
+	willQueueOnly := wantQueue && isCurrentlyRunning
 
 	var releaseLease func()
 	if !willQueueOnly {
@@ -609,14 +610,41 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		}, nil
 	}
 
-	userMsg := domain.ChatMessage{
-		ID:          "cmsg_" + uuid.NewString()[:8],
-		SessionID:   sess.ID,
-		Role:        "user",
-		Content:     text,
-		Attachments: savedAtts,
-		Refs:        req.Refs,
-		CreatedAt:   now,
+	var userMsg domain.ChatMessage
+	drainIdleQueue := !isCurrentlyRunning && wantQueue && len(sess.QueuedMessages) > 0
+	var nextQueue []domain.ChatQueuedMessage
+	if drainIdleQueue {
+		newQueued := domain.ChatQueuedMessage{
+			ID:          "cqm_" + uuid.NewString()[:8],
+			Content:     text,
+			Attachments: savedAtts,
+			Refs:        req.Refs,
+			CreatedAt:   now,
+		}
+		popped := sess.QueuedMessages[0]
+		nextQueue = make([]domain.ChatQueuedMessage, 0, len(sess.QueuedMessages))
+		nextQueue = append(nextQueue, sess.QueuedMessages[1:]...)
+		nextQueue = append(nextQueue, newQueued)
+		execAtts := s.hydrateChatAttachmentList(ctx, sess.ID, popped.Attachments)
+		userMsg = domain.ChatMessage{
+			ID:          "cmsg_" + uuid.NewString()[:8],
+			SessionID:   sess.ID,
+			Role:        "user",
+			Content:     popped.Content,
+			Attachments: execAtts,
+			Refs:        popped.Refs,
+			CreatedAt:   now,
+		}
+	} else {
+		userMsg = domain.ChatMessage{
+			ID:          "cmsg_" + uuid.NewString()[:8],
+			SessionID:   sess.ID,
+			Role:        "user",
+			Content:     text,
+			Attachments: savedAtts,
+			Refs:        req.Refs,
+			CreatedAt:   now,
+		}
 	}
 	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
 		cleanupSavedAtts()
@@ -625,11 +653,14 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		return nil, err
 	}
 
+	if drainIdleQueue {
+		sess.QueuedMessages = nextQueue
+	}
 	if selfID := s.syncSelfHostID(); selfID != "" {
 		sess.ActiveHostID = selfID
 	}
 	sess.MessageCount++
-	sess.LastPreview = truncateChatPreview(text, savedAtts)
+	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = now
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
 		cleanupSavedAtts()
@@ -1036,7 +1067,11 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 	if selfID := s.syncSelfHostID(); selfID != "" {
 		sess.ActiveHostID = selfID
 	}
-	sess.MessageCount = userIdx + 1
+	nextCount := sess.MessageCount - len(delIDs)
+	if nextCount < userIdx+1 {
+		nextCount = userIdx + 1
+	}
+	sess.MessageCount = nextCount
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = time.Now().UTC()
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
@@ -1162,7 +1197,11 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	if selfID := s.syncSelfHostID(); selfID != "" {
 		sess.ActiveHostID = selfID
 	}
-	sess.MessageCount = targetIdx + 1
+	nextCount := sess.MessageCount - len(delIDs)
+	if nextCount < targetIdx+1 {
+		nextCount = targetIdx + 1
+	}
+	sess.MessageCount = nextCount
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = time.Now().UTC()
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
@@ -1266,10 +1305,7 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		}
 		emitMu.Unlock()
 		// Cap WS stream frame payload cleanly so long replies never exceed transport limits.
-		wireText := partial
-		if len(wireText) > 48*1024 {
-			wireText = wireText[:48*1024]
-		}
+		wireText := truncateUTF8Bytes(partial, 48*1024)
 		s.emit("chat:stream", map[string]any{
 			"sessionId": sess.ID,
 			"text":      wireText,
@@ -2158,6 +2194,21 @@ func truncateRunes(s string, max int) string {
 		return string(r)
 	}
 	return string(r[:max]) + "…"
+}
+
+// truncateUTF8Bytes slices s to at most maxBytes bytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func sanitizeChatToken(s string) string {

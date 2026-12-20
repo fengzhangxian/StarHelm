@@ -13815,15 +13815,24 @@
       closeReleasePipePopover();
     };
     const onKey = ev => {
-      if (ev.key === 'Escape') closeReleasePipePopover();
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeReleasePipePopover();
+      }
     };
     const onResize = () => closeReleasePipePopover();
-    setTimeout(() => {
+    let disposed = false;
+    const attachTimer = setTimeout(() => {
+      if (disposed) return;
       document.addEventListener('mousedown', onDown, true);
       document.addEventListener('keydown', onKey, true);
       window.addEventListener('resize', onResize, { passive: true });
     }, 0);
     S.relPipePopCleanup = () => {
+      disposed = true;
+      clearTimeout(attachTimer);
       document.removeEventListener('mousedown', onDown, true);
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);

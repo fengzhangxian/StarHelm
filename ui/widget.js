@@ -123,6 +123,7 @@
     detailTask: null,
     detailLoading: false,
     detailEditingDesc: false,
+    detailSavingDesc: false,
     detailEditPreview: false,
     detailDraftDesc: '',
     detailHiddenAnchors: '',
@@ -2212,9 +2213,9 @@
       const detailSms = (state.detailTask?.id === taskId && Array.isArray(state.detailTask.sourceMedia)) ? state.detailTask.sourceMedia : [];
       media = detailSms.find(m => m && m.id === mediaId) || null;
       if (!media) {
-        const snapTask = (state.snapshot?.tasks || []).find(t => t && t.id === taskId);
-        const snapSms = Array.isArray(snapTask?.sourceMedia) ? snapTask.sourceMedia : [];
-        media = snapSms.find(m => m && m.id === mediaId) || null;
+        const listTask = (Array.isArray(state.tasks) ? state.tasks : []).find(t => t && t.id === taskId);
+        const listSms = Array.isArray(listTask?.sourceMedia) ? listTask.sourceMedia : [];
+        media = listSms.find(m => m && m.id === mediaId) || null;
       }
     }
     return {
@@ -2349,7 +2350,7 @@
             <span class="w-de-hint" title="支持 Ctrl+V 粘贴图片或文件，Ctrl+Enter 快捷保存">Ctrl+V 贴图 · Ctrl+Enter 保存</span>
             <div class="w-detail-edit-acts">
               <button type="button" class="w-btn-ghost w-btn-sm" id="wDetailDescCancel">取消</button>
-              <button type="button" class="w-btn-primary w-btn-sm" id="wDetailDescSave">保存</button>
+              <button type="button" class="w-btn-primary w-btn-sm" id="wDetailDescSave"${state.detailSavingDesc ? ' disabled' : ''}>${state.detailSavingDesc ? '保存中…' : '保存'}</button>
             </div>
           </div>
         </div>
@@ -6266,20 +6267,44 @@
       }
     });
 
+    async function commitDetailDescSave(saveBtn) {
+      if (state.detailSavingDesc) return;
+      const btn = saveBtn || $('#wDetailDescSave');
+      const rawDraft = String($('#wDetailDescInput')?.value ?? state.detailDraftDesc);
+      state.detailDraftDesc = rawDraft;
+      const cleanVal = rawDraft.trim();
+      const finalDesc = state.detailHiddenAnchors
+        ? (cleanVal ? `${cleanVal}\n\n${state.detailHiddenAnchors}` : state.detailHiddenAnchors)
+        : cleanVal;
+      state.detailSavingDesc = true;
+      const prevTxt = (btn && btn.textContent && btn.textContent !== '保存中…') ? btn.textContent : '保存';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '保存中…';
+      }
+      try {
+        const res = await saveDetailEdit({ description: finalDesc }, { skipRender: true });
+        state.detailEditingDesc = false;
+        state.detailEditPreview = false;
+        renderDetailPane();
+        if (!res?.syncError) showToast('已更新任务描述');
+      } catch (err) {
+        showToast('保存描述失败：' + humanizeWidgetError(err));
+      } finally {
+        state.detailSavingDesc = false;
+        const activeBtn = btn?.isConnected ? btn : $('#wDetailDescSave');
+        if (activeBtn && activeBtn.isConnected) {
+          activeBtn.disabled = false;
+          activeBtn.textContent = prevTxt;
+        }
+      }
+    }
+
     $('#wDetailBody').addEventListener('keydown', e => {
       if (e.target.id === 'wDetailDescInput' && !e.isComposing && e.keyCode !== 229) {
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
-          const cleanVal = String(e.target.value || '').trim();
-          const finalDesc = state.detailHiddenAnchors
-            ? (cleanVal ? `${cleanVal}\n\n${state.detailHiddenAnchors}` : state.detailHiddenAnchors)
-            : cleanVal;
-          saveDetailEdit({ description: finalDesc }, { skipRender: true }).then(res => {
-            state.detailEditingDesc = false;
-            state.detailEditPreview = false;
-            renderDetailPane();
-            if (!res?.syncError) showToast('已保存任务描述');
-          }).catch(err => showToast('保存失败：' + (err?.message || err)));
+          commitDetailDescSave($('#wDetailDescSave'));
         }
       }
     });
@@ -6379,32 +6404,7 @@
       }
       const saveDescBtn = e.target.closest('#wDetailDescSave');
       if (saveDescBtn) {
-        if (state.detailSavingDesc) return;
-        const rawDraft = String($('#wDetailDescInput')?.value ?? state.detailDraftDesc);
-        state.detailDraftDesc = rawDraft;
-        const cleanVal = rawDraft.trim();
-        const finalDesc = state.detailHiddenAnchors
-          ? (cleanVal ? `${cleanVal}\n\n${state.detailHiddenAnchors}` : state.detailHiddenAnchors)
-          : cleanVal;
-        state.detailSavingDesc = true;
-        saveDescBtn.disabled = true;
-        const prevTxt = saveDescBtn.textContent;
-        saveDescBtn.textContent = '保存中…';
-        try {
-          const res = await saveDetailEdit({ description: finalDesc }, { skipRender: true });
-          state.detailEditingDesc = false;
-          state.detailEditPreview = false;
-          renderDetailPane();
-          if (!res?.syncError) showToast('已更新任务描述');
-        } catch (err) {
-          showToast('保存描述失败：' + humanizeWidgetError(err));
-        } finally {
-          state.detailSavingDesc = false;
-          if (saveDescBtn.isConnected) {
-            saveDescBtn.disabled = false;
-            saveDescBtn.textContent = prevTxt;
-          }
-        }
+        await commitDetailDescSave(saveDescBtn);
       }
     });
 

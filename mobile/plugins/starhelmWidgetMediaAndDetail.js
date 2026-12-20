@@ -37,6 +37,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -198,6 +201,68 @@ object StarHelmMarkdownRenderer {
         return BitmapFactory.decodeFile(path, decOpts)
     }
 
+    private fun isBlockedIpv4(b0: Int, b1: Int): Boolean {
+        if (b0 == 0) return true
+        if (b0 == 10) return true
+        if (b0 == 100 && (b1 and 0xC0) == 64) return true
+        if (b0 == 127) return true
+        if (b0 == 169 && b1 == 254) return true
+        if (b0 == 172 && (b1 and 0xF0) == 16) return true
+        if (b0 == 192 && b1 == 168) return true
+        if (b0 >= 224) return true
+        return false
+    }
+
+    private fun isSafeRemoteImageUrl(rawUrl: String): Boolean {
+        return try {
+            val url = URL(rawUrl.trim())
+            if (!url.protocol.equals("https", ignoreCase = true)) return false
+            val host = url.host?.trim()?.removePrefix("[")?.removeSuffix("]").orEmpty()
+            if (host.isEmpty()) return false
+            val addrs = InetAddress.getAllByName(host)
+            if (addrs.isEmpty()) return false
+            for (addr in addrs) {
+                if (addr.isAnyLocalAddress ||
+                    addr.isLoopbackAddress ||
+                    addr.isLinkLocalAddress ||
+                    addr.isSiteLocalAddress ||
+                    addr.isMulticastAddress
+                ) {
+                    return false
+                }
+                val raw = addr.address
+                when (addr) {
+                    is Inet4Address -> {
+                        if (raw.size < 4) return false
+                        val b0 = raw[0].toInt() and 0xFF
+                        val b1 = raw[1].toInt() and 0xFF
+                        if (isBlockedIpv4(b0, b1)) return false
+                    }
+                    is Inet6Address -> {
+                        if (raw.size < 16) return false
+                        val b0 = raw[0].toInt() and 0xFF
+                        if ((b0 and 0xFE) == 0xFC) return false
+                        var isV4Mapped = true
+                        for (i in 0..9) {
+                            if (raw[i].toInt() != 0) {
+                                isV4Mapped = false
+                                break
+                            }
+                        }
+                        if (isV4Mapped && (raw[10].toInt() and 0xFF) == 0xFF && (raw[11].toInt() and 0xFF) == 0xFF) {
+                            val v4b0 = raw[12].toInt() and 0xFF
+                            val v4b1 = raw[13].toInt() and 0xFF
+                            if (isBlockedIpv4(v4b0, v4b1)) return false
+                        }
+                    }
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun decodeBitmap(context: Context, src: String): Bitmap? {
         return try {
             val clean = src.trim()
@@ -206,7 +271,9 @@ object StarHelmMarkdownRenderer {
                 val comma = clean.indexOf(',')
                 if (comma < 0) return null
                 val b64 = clean.substring(comma + 1)
+                if (b64.length > MAX_IMAGE_DOWNLOAD_BYTES * 4 / 3 + 128) return null
                 val bytes = Base64.decode(b64, Base64.DEFAULT)
+                if (bytes.size > MAX_IMAGE_DOWNLOAD_BYTES) return null
                 return decodeSampled(bytes)
             }
             val localPath = normalizeLocalFilePath(context, clean)
@@ -214,6 +281,8 @@ object StarHelmMarkdownRenderer {
                 return decodeSampledFile(localPath)
             }
             if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+                if (isAuthGatedOrProxyRequired(clean)) return null
+                if (!isSafeRemoteImageUrl(clean)) return null
                 var currentUrl = clean
                 for (hop in 0..MAX_IMAGE_REDIRECTS) {
                     if (isAuthGatedOrProxyRequired(currentUrl)) return null
@@ -234,6 +303,7 @@ object StarHelmMarkdownRenderer {
                             if (!resolved.protocol.equals("https", ignoreCase = true)) return null
                             val candidate = resolved.toString()
                             if (isAuthGatedOrProxyRequired(candidate)) return null
+                            if (!isSafeRemoteImageUrl(candidate)) return null
                             nextUrl = candidate
                         } else if (code in 200..299) {
                             return conn.inputStream.use { stream ->

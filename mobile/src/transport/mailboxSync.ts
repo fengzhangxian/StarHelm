@@ -2440,6 +2440,7 @@ export class OfflineMailboxClient {
   private clockOffsetMs = 0;
   private hlcCounter = 0;
   private lastHlcMs = 0;
+  private lastChunkMs = 0;
   private lastMemberAliases: Record<string, string> = {};
 
   constructor(opts: OfflineMailboxClientOptions) {
@@ -3406,7 +3407,10 @@ export class OfflineMailboxClient {
       ops,
     };
 
-    const tsPad = String(Math.max(0, Math.floor(baseNowMs))).padStart(16, '0');
+    const safeBaseMs = Number.isFinite(baseNowMs) ? Math.floor(baseNowMs) : 0;
+    const chunkMs = Math.max(safeBaseMs, this.lastChunkMs + 1);
+    this.lastChunkMs = chunkMs;
+    const tsPad = String(chunkMs).padStart(16, '0');
     const objectKey = assertMobileWritableKey(
       this.config.mobileDeviceId,
       `hosts/${this.config.mobileDeviceId}/ops/${tsPad}_${randomToken(4)}.enc`,

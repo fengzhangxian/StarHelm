@@ -1800,6 +1800,15 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 		return e.Status(ctx), nil
 	}
 
+	// Pull surviving peers' latest unpulled ops and blob references into local SQLite
+	// BEFORE snapshotting old objects, gathering liveBlobRefs, rotating group.json, or deleting any mailbox objects.
+	e.mu.Lock()
+	e.resetHostListCachesLocked()
+	e.mu.Unlock()
+	if _, pErr := e.pullRemoteHosts(ctx); pErr != nil {
+		return nil, fmt.Errorf("吊销成员前拉取远端最新数据失败，已中止以防数据丢失: %w", pErr)
+	}
+
 	// List all old objects & blobs BEFORE rotating so we can re-encrypt live blobs and purge old-epoch data.
 	oldObjs, _ := mb.List(ctx, "hosts/")
 	oldBlobs, blobListErr := mb.List(ctx, "blobs/")
@@ -1820,6 +1829,8 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 				liveBlobRefs[nh] = true
 			}
 		}
+	} else if liveRefsErr == nil {
+		liveRefsErr = rErr
 	}
 
 	newEpoch := cur.Epoch + 1
@@ -2642,6 +2653,30 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 	}
 }
 
+// SyncNow triggers a user-initiated synchronization cycle. Unlike background SyncOnce,
+// it forces a fresh server probe even when halted in frozen / quota_exceeded / error state,
+// and restarts the Relay WS wake loop upon recovering to a healthy state.
+func (e *Engine) SyncNow(ctx context.Context) error {
+	e.mu.Lock()
+	wasHalted := e.state == "frozen" || e.state == "error" || e.state == "quota_exceeded"
+	e.groupCheckNeeded = true
+	if wasHalted {
+		e.groupETag = ""
+	}
+	e.mu.Unlock()
+
+	err := e.SyncOnce(ctx)
+	if err == nil && wasHalted {
+		e.mu.RLock()
+		recovered := e.state != "frozen" && e.state != "error" && e.state != "quota_exceeded" && e.state != "clone_conflict" && e.state != "upgrade_required"
+		e.mu.RUnlock()
+		if recovered {
+			e.notifyRestartWake()
+		}
+	}
+	return err
+}
+
 // SyncOnce runs one full bidirectional synchronization cycle (group refresh, upload pending ops,
 // pull remote snapshots & chunks, check dual-run conflicts, periodic compaction & orphan GC).
 func (e *Engine) SyncOnce(ctx context.Context) error {
@@ -3145,17 +3180,24 @@ func extractSnapshotTimeMs(snapKey string) (int64, bool) {
 }
 
 func extractOpChunkTimeMs(opKey string) (int64, bool) {
+	const (
+		minEpochMs uint64 = 946684800000  // 2000-01-01T00:00:00Z
+		maxEpochMs uint64 = 4102444800000 // 2100-01-01T00:00:00Z
+	)
 	base := filepath.Base(opKey)
 	base = strings.TrimSuffix(base, ".enc")
 	parts := strings.SplitN(base, "_", 2)
 	if len(parts) == 0 || len(parts[0]) == 0 {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(parts[0], 16, 64)
-	if err != nil || v == 0 {
-		return 0, false
+	token := parts[0]
+	if v, err := strconv.ParseUint(token, 16, 64); err == nil && v >= minEpochMs && v <= maxEpochMs {
+		return int64(v), true
 	}
-	return int64(v), true
+	if v, err := strconv.ParseUint(token, 10, 64); err == nil && v >= minEpochMs && v <= maxEpochMs {
+		return int64(v), true
+	}
+	return 0, false
 }
 
 func (e *Engine) resetHostListCachesLocked() {
@@ -5376,12 +5418,15 @@ func (e *Engine) handleMailboxError(ctx context.Context, err error) {
 	case errors.Is(err, mailbox.ErrSpaceFrozen):
 		e.state = "frozen"
 		e.lastError = "同步空间已被管理员冻结，已暂停后台自动重试"
+		e.groupCheckNeeded = false
 	case errors.Is(err, mailbox.ErrQuotaExceeded):
 		e.state = "quota_exceeded"
 		e.lastError = "同步空间配额已满，清理旧数据或扩容后可继续同步"
+		e.groupCheckNeeded = false
 	case errors.Is(err, mailbox.ErrForbidden):
 		e.state = "error"
 		e.lastError = "设备同步权限已失效或已被移出空间，请重新配对或使用 24 词恢复口令"
+		e.groupCheckNeeded = false
 	default:
 		e.state = "offline"
 		e.lastError = err.Error()

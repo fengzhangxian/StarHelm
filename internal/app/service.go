@@ -8028,7 +8028,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "triggerSyncNow":
 		eng := s.ensureSyncEngine()
-		if err := eng.SyncOnce(ctx); err != nil {
+		if err := eng.SyncNow(ctx); err != nil {
 			return nil, err
 		}
 		s.InvalidateCalendarHolidaysCache()

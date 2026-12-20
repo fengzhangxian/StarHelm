@@ -461,10 +461,12 @@ export async function drainPendingOutbox(
       }
       if (item.action === 'mobile.dispatchTask') {
         const curStation = typeof rawPayload.stationId === 'string' ? rawPayload.stationId.trim() : '';
-        if (!curStation && opts.defaultStationId) {
-          rawPayload.stationId = opts.defaultStationId;
-        }
-        if (!rawPayload.stationId) {
+        const defaultStation = typeof opts.defaultStationId === 'string' ? opts.defaultStationId.trim() : '';
+        if (curStation) {
+          rawPayload.stationId = curStation;
+        } else if (defaultStation) {
+          rawPayload.stationId = defaultStation;
+        } else {
           for (const k of entityKeysForItem) {
             failedEntityKeys.add(k);
           }
@@ -514,7 +516,7 @@ export async function drainPendingOutbox(
           if (tid && createdSk) {
             createdTaskIdBySyncKey.set(createdSk, tid);
           }
-          const dispatchStationId = createStationId || opts.defaultStationId || '';
+          const dispatchStationId = createStationId || String(opts.defaultStationId || '').trim();
           if (dispatchAfter && (tid || createdSk) && dispatchStationId) {
             const dispatchPayload: Record<string, unknown> = {
               ...(tid ? { taskId: tid } : {}),
@@ -549,6 +551,34 @@ export async function drainPendingOutbox(
               }
               throw dispatchErr;
             }
+          } else if (dispatchAfter && (tid || createdSk) && !dispatchStationId) {
+            // Preserve the user's AI dispatch request when no default station is ready yet:
+            // persist a retryable mobile.dispatchTask follow-up (omitting empty stationId)
+            // and remove the completed createTask so createTask is not replayed.
+            if (opts.enqueue) {
+              const deferredDispatchPayload: Record<string, unknown> = {
+                ...(tid ? { taskId: tid } : {}),
+                ...(createdSk ? { syncKey: createdSk } : {}),
+                ...(createTargetHostId ? { targetHostId: createTargetHostId } : {}),
+              };
+              await opts.enqueue({
+                clientRequestId: `${item.clientRequestId}:dispatch`,
+                action: 'mobile.dispatchTask',
+                syncKey: createdSk || undefined,
+                payload: deferredDispatchPayload,
+                spaceId: item.spaceId || opts.spaceId,
+                createdAt: item.createdAt || Date.now(),
+              });
+              await opts.remove(item.clientRequestId);
+              for (const k of entityKeysForItem) {
+                failedEntityKeys.add(k);
+              }
+              if (tid) failedEntityKeys.add(tid);
+              if (createdSk) failedEntityKeys.add(createdSk);
+              failed++;
+              continue;
+            }
+            throw new Error('mobile.dispatchTask deferred: no default station ready yet');
           }
         }
         await opts.remove(item.clientRequestId);
