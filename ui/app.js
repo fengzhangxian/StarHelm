@@ -3444,7 +3444,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
-    const dtModalOpen = Boolean($('#dtReplyModal')?.classList.contains('open'));
+    const dtModalOpen = Boolean($('#dingTalkReplyModal')?.classList.contains('open'));
     const activeDtKey = dtModalOpen ? dtDraftKey(ui.dtReplyTaskId) : '';
     if (ui.dtReplyDrafts && typeof ui.dtReplyDrafts === 'object') {
       let dtPruned = false;

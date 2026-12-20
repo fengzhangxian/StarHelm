@@ -11,8 +11,10 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"starhelm/internal/buildinfo"
@@ -296,7 +298,10 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 	if s.store == nil || len(taskIDs) == 0 {
 		return
 	}
-	const maxDirectPushAttachmentBytes = 20 * 1024 * 1024
+	// Keep direct peer.attachBytes pushes safely below connectproto.MaxHTTPBodyBytes (4MB)
+	// after double base64 wrapping (dataBase64 + EncryptedHTTPEnvelope.CiphertextB64 ≈ 1.78x).
+	// Larger attachments are covered by Sync Space content-addressed blob sync.
+	const maxDirectPushAttachmentBytes = 2 * 1024 * 1024
 	const totalAttachmentPushTimeout = 12 * time.Second
 	attCtx, attCancel := context.WithTimeout(ctx, totalAttachmentPushTimeout)
 	defer attCancel()
@@ -343,7 +348,7 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 				sum := sha256.Sum256(data)
 				blobSHA = hex.EncodeToString(sum[:])
 			}
-			resp, callErr := s.callRemoteOwnerAction(attCtx, targetHostID, "peer.attachBytes", map[string]any{
+			_, callErr := s.callRemoteOwnerAction(attCtx, targetHostID, "peer.attachBytes", map[string]any{
 				"taskId":     tid,
 				"syncKey":    sk,
 				"name":       att.Name,
@@ -353,9 +358,9 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 				"deliverNow": false,
 			}, totalAttachmentPushTimeout)
 			if callErr != nil {
-				// Abort remaining attachment pushes to this peer immediately on the first
-				// transport/timeout failure so multiple attachments cannot stack past dispatch timeout.
-				if attCtx.Err() != nil || (resp.Code == "" && resp.Error == "") {
+				// Abort remaining attachment pushes to this peer only on genuine timeout/unreachable
+				// transport errors (never abort small follow-up attachments on a per-file 4xx rejection).
+				if attCtx.Err() != nil || isPeerUnreachable(callErr) || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) {
 					return
 				}
 			}
@@ -741,8 +746,15 @@ func taskHasExecutionIndicator(task *domain.Task) bool {
 		task.StartedAt != nil
 }
 
-func remoteDiscoverMissKey(taskID string, updatedAt time.Time) string {
-	return taskID + "|" + updatedAt.UTC().Format(time.RFC3339Nano)
+func remoteDiscoverMissKey(taskID string, updatedAt time.Time, peerIDs []string) string {
+	norm := make([]string, 0, len(peerIDs))
+	for _, id := range peerIDs {
+		if s := strings.ToLower(strings.TrimSpace(id)); s != "" {
+			norm = append(norm, s)
+		}
+	}
+	sort.Strings(norm)
+	return taskID + "|" + updatedAt.UTC().Format(time.RFC3339Nano) + "|" + strings.Join(norm, ",")
 }
 
 func (s *Service) isRemoteDiscoverMissed(key string, now time.Time) bool {
@@ -853,7 +865,7 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, 
 	if len(peerIDs) == 0 {
 		return nil, false, false
 	}
-	missKey := remoteDiscoverMissKey(taskID, task.UpdatedAt)
+	missKey := remoteDiscoverMissKey(taskID, task.UpdatedAt, peerIDs)
 	if s.isRemoteDiscoverMissed(missKey, time.Now().UTC()) {
 		return nil, false, true
 	}
@@ -873,6 +885,7 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, 
 	defer pCancel()
 
 	hitCh := make(chan discoverHit, 1)
+	var probeErrs atomic.Int32
 	var wg sync.WaitGroup
 	for _, hid := range peerIDs {
 		wg.Add(1)
@@ -880,6 +893,7 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, 
 			defer wg.Done()
 			resp, callErr := connMgr.CallPeerAction(pCtx, targetHostID, "mobile.getTaskScreen", payload, "")
 			if callErr != nil || !resp.OK {
+				probeErrs.Add(1)
 				return
 			}
 			mp, ok := resp.Data.(map[string]any)
@@ -923,7 +937,9 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, 
 		}
 	}
 	if !found {
-		if ctx.Err() == nil {
+		// Only record a negative cache entry when EVERY online peer answered cleanly without
+		// error/timeout, so transient disconnects or 2.5s timeouts never poison the cache.
+		if ctx.Err() == nil && pCtx.Err() == nil && probeErrs.Load() == 0 {
 			s.recordRemoteDiscoverMiss(missKey, time.Now().UTC())
 		}
 		return nil, false, true
