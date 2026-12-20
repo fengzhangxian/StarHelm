@@ -6136,6 +6136,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"ok": true}, nil
 
+	case "toggleDesktopWidgetDispatchMax":
+		maximized := false
+		if s.ctrl != nil {
+			maximized = s.ctrl.ToggleWidgetDispatchMaximize()
+		}
+		return map[string]any{"ok": true, "maximized": maximized}, nil
+
 	case "setDesktopWidgetDispatchCards":
 		var p struct {
 			Cards   []desktop.WidgetDispatchCardRect `json:"cards"`
@@ -9351,12 +9358,17 @@ func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) 
 		Width:           cfg.Width,
 		Height:          cfg.Height,
 		HasBounds:       cfg.HasBounds,
-		CreateX:         cfg.CreateX,
-		CreateY:         cfg.CreateY,
-		CreateWidth:     cfg.CreateWidth,
-		CreateHeight:    cfg.CreateHeight,
-		HasCreateBounds: cfg.HasCreateBounds,
-		ColorMode:       colorMode,
+		CreateX:           cfg.CreateX,
+		CreateY:           cfg.CreateY,
+		CreateWidth:       cfg.CreateWidth,
+		CreateHeight:      cfg.CreateHeight,
+		HasCreateBounds:   cfg.HasCreateBounds,
+		DispatchX:         cfg.DispatchX,
+		DispatchY:         cfg.DispatchY,
+		DispatchWidth:     cfg.DispatchWidth,
+		DispatchHeight:    cfg.DispatchHeight,
+		HasDispatchBounds: cfg.HasDispatchBounds,
+		ColorMode:         colorMode,
 	}
 }
 

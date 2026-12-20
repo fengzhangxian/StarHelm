@@ -77,10 +77,11 @@ type Options struct {
 	OnSyncTray         func()
 	OnToggleDND        func()
 	OnToggleWidget       func()
-	OnWidgetBounds       func(x, y, w, h int)
-	OnWidgetDetailWidth  func(width int)
-	OnWidgetCreateBounds func(x, y, w, h int)
-	OnWidgetClosed       func()
+	OnWidgetBounds         func(x, y, w, h int)
+	OnWidgetDetailWidth    func(width int)
+	OnWidgetCreateBounds   func(x, y, w, h int)
+	OnWidgetDispatchBounds func(x, y, w, h int)
+	OnWidgetClosed         func()
 	OnBeforeExit       func() bool // lock-free check; returns true if quit can proceed immediately
 	OnSessionEnding    func()      // optional bounded synchronous flush invoked on OS shutdown/reboot/logoff (WM_ENDSESSION)
 }
@@ -123,9 +124,10 @@ type Controller struct {
 
 	widgetMu              sync.Mutex
 	widgetCfg             WidgetOptions
-	widgetBoundTmr        *time.Timer
-	widgetDetailBoundTmr  *time.Timer
-	widgetCreateBoundTmr  *time.Timer
+	widgetBoundTmr         *time.Timer
+	widgetDetailBoundTmr   *time.Timer
+	widgetCreateBoundTmr   *time.Timer
+	widgetDispatchBoundTmr *time.Timer
 	widgetDetailOpen      bool
 	widgetDetailReady     bool
 	widgetDetailSide      string
@@ -151,6 +153,13 @@ type Controller struct {
 	widgetDispatchReady     bool
 	widgetDispatchNoAct     bool
 	widgetDispatchPreflight bool
+	widgetDispatchMax       bool
+	widgetDispatchRestore   mygo.Rectangle
+	widgetDispatchUserX     int
+	widgetDispatchUserY     int
+	widgetDispatchUserW     int
+	widgetDispatchUserH     int
+	widgetDispatchHasPos    bool
 	widgetDispatchGen       uint64
 	widgetDispatchSeq       uint64
 	widgetDispatchTaskIDs   []string
@@ -170,11 +179,12 @@ type Controller struct {
 	widgetModalExtraH   int
 	widgetModalSide     string
 	widgetSuppressUntil time.Time
-	onToggleWidget       func()
-	onWidgetBounds       func(x, y, w, h int)
-	onWidgetDetailWidth  func(width int)
-	onWidgetCreateBounds func(x, y, w, h int)
-	onWidgetClosed       func()
+	onToggleWidget         func()
+	onWidgetBounds         func(x, y, w, h int)
+	onWidgetDetailWidth    func(width int)
+	onWidgetCreateBounds   func(x, y, w, h int)
+	onWidgetDispatchBounds func(x, y, w, h int)
+	onWidgetClosed         func()
 
 	evalMu           sync.Mutex
 	evalNotify       chan struct{}
@@ -407,6 +417,7 @@ func (c *Controller) ForceQuit() {
 	c.widgetDispatchOpen = false
 	c.widgetDispatchReady = false
 	c.widgetDispatchPreflight = false
+	c.widgetDispatchMax = false
 	c.widgetDispatchNoAct = false
 	c.widgetDispatchSeq = 0
 	c.widgetDispatchTaskIDs = nil
@@ -433,6 +444,10 @@ func (c *Controller) ForceQuit() {
 	if c.widgetCreateBoundTmr != nil {
 		c.widgetCreateBoundTmr.Stop()
 		c.widgetCreateBoundTmr = nil
+	}
+	if c.widgetDispatchBoundTmr != nil {
+		c.widgetDispatchBoundTmr.Stop()
+		c.widgetDispatchBoundTmr = nil
 	}
 	if c.widgetDetailTmr != nil {
 		c.widgetDetailTmr.Stop()
@@ -1195,7 +1210,7 @@ func (c *Controller) PickFolder(ctx context.Context, title string) (string, erro
 			closeGen := c.widgetDispatchGen
 			c.widgetMu.Unlock()
 			if stillClosed {
-				c.hideWidgetDispatchOnMain(closeGen)
+				c.hideWidgetDispatchOnMain(closeGen, false)
 			}
 		}
 		c.dialogBusy.Store(false)
@@ -1269,10 +1284,22 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		c.widgetCreateUserY = opts.Widget.CreateY
 		c.widgetCreateHasPos = true
 	}
+	if opts.Widget.DispatchWidth >= 560 {
+		c.widgetDispatchUserW = opts.Widget.DispatchWidth
+	}
+	if opts.Widget.DispatchHeight >= 460 {
+		c.widgetDispatchUserH = opts.Widget.DispatchHeight
+	}
+	if opts.Widget.HasDispatchBounds {
+		c.widgetDispatchUserX = opts.Widget.DispatchX
+		c.widgetDispatchUserY = opts.Widget.DispatchY
+		c.widgetDispatchHasPos = true
+	}
 	c.onToggleWidget = opts.OnToggleWidget
 	c.onWidgetBounds = opts.OnWidgetBounds
 	c.onWidgetDetailWidth = opts.OnWidgetDetailWidth
 	c.onWidgetCreateBounds = opts.OnWidgetCreateBounds
+	c.onWidgetDispatchBounds = opts.OnWidgetDispatchBounds
 	c.onWidgetClosed = opts.OnWidgetClosed
 	c.widgetMu.Unlock()
 

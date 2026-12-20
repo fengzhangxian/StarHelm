@@ -675,7 +675,7 @@
       if (!topModal || !box) return;
       cachedTopBox = box;
       let dir = '';
-      if (!ev.target?.closest?.(MODAL_POPOVER_SEL)) {
+      if (!box.classList.contains('is-maximized') && !ev.target?.closest?.(MODAL_POPOVER_SEL) && !ev.target?.closest?.('.modal-rz-handle')) {
         dir = detectModalResizeDir(box, ev.clientX, ev.clientY, ev.target);
       }
       const cur = modalDirCursor(dir);
@@ -699,6 +699,7 @@
     const box = topModal.querySelector(':scope > .modal-box');
     if (!box) return;
     cachedTopBox = box;
+    if (box.classList.contains('is-maximized') || e.target?.closest?.('.modal-rz-handle')) return;
 
     const dir = detectModalResizeDir(box, e.clientX, e.clientY, e.target);
     if (dir) {
@@ -837,10 +838,17 @@
     if (e.target?.closest?.('button, a, input, select, textarea, label, [role="button"], [contenteditable="true"], .no-modal-drag')) return;
     const layer = (hd || cmdBox).closest('.modal-layer.open');
     if (!layer || layer !== getTopOpenModal()) return;
+    if (layer.id === 'dispatchModal') return;
     resetModalGeometry(layer);
   });
   function syncAllOpenModalsToViewport() {
     if ((window.innerWidth || 0) < 320 || (window.innerHeight || 0) < 240) return;
+    const dispLayer = $('#dispatchModal');
+    const dispBox = dispLayer?.classList.contains('open') ? dispLayer.querySelector(':scope > .dispatch-modal-box') : null;
+    if (dispBox && dispBox.classList.contains('is-custom-sized') && !dispBox.classList.contains('is-maximized') && !dispBox.classList.contains('is-modal-positioned')) {
+      const savedDisp = loadDispatchModalSize();
+      if (savedDisp) applyDispatchModalSize(savedDisp);
+    }
     document.querySelectorAll('.modal-layer.open > .modal-box.is-modal-positioned').forEach(box => {
       if (activeModalOp && activeModalOp.box === box) return;
       const layer = box.closest('.modal-layer');
@@ -6167,7 +6175,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const html = `
       <div class="row-item ${sel} ${checked ? 'is-checked' : ''} ${t.pinned ? 'is-pinned' : ''} ${isUrgentCp ? 'is-urgent-cp' : ''} ${t.st === 'shelved' ? 'is-shelved' : ''} ${t.st === 'archived' ? 'is-archived' : ''} ${isFresh ? 'is-fresh' : ''}" role="button" tabindex="0"${delayStyle} ${canDragRow ? `data-drag="${esc(t.id)}"` : ''} ${canAppendTo ? `data-append-target="${esc(t.id)}"` : ''} data-select="${esc(t.id)}">
         <div class="ri-top">
-          <div class="ri-left">${canDragRow ? '<span class="ri-grip" aria-hidden="true" title="按住拖拽可派发、合并或搁置">⋮⋮</span>' : ''}${lead}<span class="ri-title" title="${esc(t.title)}">${t.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(t.title)}</span>${isSampleTask(t) ? '<span class="sample-badge">示例</span>' : ''}${subCnt > 0 ? `<span class="ri-sub-cnt" title="当前执行清单含 ${subCnt} 项">×${subCnt}</span>` : ''}</div>
+          <div class="ri-left">${canDragRow ? '<span class="ri-grip" aria-hidden="true" title="按住拖拽可派发、合并或搁置">⋮⋮</span>' : ''}${lead}<span class="ri-title" title="${esc(t.title || '(无标题)')}">${t.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(String(t.title || '').trim() || '(无标题)')}</span>${isSampleTask(t) ? '<span class="sample-badge">示例</span>' : ''}${subCnt > 0 ? `<span class="ri-sub-cnt" title="当前执行清单含 ${subCnt} 项">×${subCnt}</span>` : ''}</div>
           ${topRightHtml}
         </div>
         ${hoverActs}
@@ -10250,6 +10258,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function autoGrowTextarea(el) {
     if (!el || el.tagName !== 'TEXTAREA') return;
+    if (el.id === 'pfNote') {
+      const box = el.closest('.dispatch-modal-box');
+      if (box && (box.classList.contains('is-custom-sized') || box.classList.contains('is-maximized') || box.classList.contains('is-modal-positioned'))) {
+        if (el.style.height) el.style.height = '';
+        return;
+      }
+    }
     const val = el.value || '';
     const maxH = el.classList.contains('m-chat-input') ? 132 : 168;
     // Fast-path for genuinely short single-line input (accounting for double-width CJK characters):
@@ -16985,6 +17000,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     renderPromptTemplateChips();
     renderDispatchModal(presetRepo || firstTask?.repoPath || '');
     openModalLayer($('#dispatchModal'));
+    setDispatchModalMaximized(false, { keepSaved: true });
     if (pfNoteEl) autoGrowTextarea(pfNoteEl);
     setTimeout(() => $('#pfNote')?.focus(), 50);
   }
@@ -26738,6 +26754,231 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   $('#btnSettingsSaveClose').onclick = () => handleSaveSettingsClick(true);
   $('#btnSettingsDiscardClose').onclick = () => closeSettingsModal();
   $('#btnSettingsKeepEdit').onclick = () => { const bar = $('#settingsUnsavedBar'); if (bar) bar.style.display = 'none'; };
+  const DISPATCH_MODAL_SIZE_KEY = 'starhelm_pref_dispatch_modal_size_v1';
+  function loadDispatchModalSize() {
+    try {
+      const raw = localStorage.getItem(DISPATCH_MODAL_SIZE_KEY);
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      const w = Number(p?.w), h = Number(p?.h);
+      if (Number.isFinite(w) && Number.isFinite(h) && w >= 400 && h >= 300) {
+        return { w: Math.round(w), h: Math.round(h) };
+      }
+    } catch (_) {}
+    return null;
+  }
+  function saveDispatchModalSize(w, h) {
+    try {
+      const vw = Math.round(window.innerWidth || 0);
+      const vh = Math.round(window.innerHeight || 0);
+      if (vw < 320 || vh < 240) return;
+      localStorage.setItem(DISPATCH_MODAL_SIZE_KEY, JSON.stringify({ w: Math.round(w), h: Math.round(h) }));
+    } catch (_) {}
+  }
+  function clearDispatchModalSize() {
+    try { localStorage.removeItem(DISPATCH_MODAL_SIZE_KEY); } catch (_) {}
+  }
+  function clampDispatchModalSize(w, h) {
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const maxW = Math.max(360, vw - 32);
+    const maxH = Math.max(320, vh - 56);
+    const minW = Math.min(600, maxW);
+    const minH = Math.min(460, maxH);
+    return {
+      w: Math.round(Math.min(maxW, Math.max(minW, w))),
+      h: Math.round(Math.min(maxH, Math.max(minH, h))),
+    };
+  }
+  function syncDispatchMaxIcon(isMax) {
+    const svg = $('#dispatchMaxSvg');
+    if (svg) {
+      svg.innerHTML = isMax
+        ? '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>'
+        : '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>';
+    }
+    const btn = $('#toggleDispatchMax');
+    if (btn) {
+      const lbl = isMax ? '还原窗口' : '最大化窗口';
+      btn.title = `${lbl}（双击标题栏也可切换）`;
+      btn.setAttribute('aria-label', lbl);
+    }
+  }
+  function applyDispatchModalSize(size) {
+    const layer = $('#dispatchModal');
+    const box = layer?.querySelector(':scope > .dispatch-modal-box');
+    if (!layer || !box) return;
+    if (size && !box.classList.contains('is-maximized')) {
+      const c = clampDispatchModalSize(size.w, size.h);
+      if (!box.classList.contains('is-modal-positioned')) {
+        box.style.width = `${c.w}px`;
+        box.style.height = `${c.h}px`;
+      }
+      box.classList.add('is-custom-sized');
+      layer.classList.add('is-dispatch-custom-sized');
+      const noteEl = $('#pfNote');
+      if (noteEl && noteEl.style.height) noteEl.style.height = '';
+    } else if (!size) {
+      box.classList.remove('is-custom-sized');
+      layer.classList.remove('is-dispatch-custom-sized');
+      if (!box.classList.contains('is-modal-positioned') && !box.classList.contains('is-maximized')) {
+        box.style.width = '';
+        box.style.height = '';
+      }
+    }
+  }
+  function setDispatchModalMaximized(nextMax, opts) {
+    const layer = $('#dispatchModal');
+    const box = layer?.querySelector(':scope > .dispatch-modal-box');
+    if (!layer || !box) return;
+    const isMax = Boolean(nextMax);
+    box.classList.toggle('is-maximized', isMax);
+    layer.classList.toggle('is-dispatch-maximized', isMax);
+    syncDispatchMaxIcon(isMax);
+    const noteEl = $('#pfNote');
+    if (isMax) {
+      if (noteEl && noteEl.style.height) noteEl.style.height = '';
+    } else {
+      const saved = loadDispatchModalSize();
+      if (saved) {
+        applyDispatchModalSize(saved);
+      } else if (!opts?.keepSaved || !box.classList.contains('is-modal-positioned')) {
+        applyDispatchModalSize(null);
+      }
+      if (noteEl) autoGrowTextarea(noteEl);
+    }
+  }
+  function resetDispatchModalSize() {
+    const layer = $('#dispatchModal');
+    const box = layer?.querySelector(':scope > .dispatch-modal-box');
+    if (!layer || !box) return;
+    clearDispatchModalSize();
+    resetModalGeometry(layer);
+    box.classList.remove('is-maximized', 'is-custom-sized', 'is-resizing');
+    layer.classList.remove('is-dispatch-maximized', 'is-dispatch-custom-sized');
+    box.style.width = '';
+    box.style.height = '';
+    syncDispatchMaxIcon(false);
+    const noteEl = $('#pfNote');
+    if (noteEl) {
+      noteEl.style.height = '';
+      autoGrowTextarea(noteEl);
+    }
+  }
+  (() => {
+    const layer = $('#dispatchModal');
+    const box = layer?.querySelector(':scope > .dispatch-modal-box');
+    if (!layer || !box) return;
+    $('#toggleDispatchMax')?.addEventListener('click', () => {
+      setDispatchModalMaximized(!box.classList.contains('is-maximized'));
+    });
+    box.querySelector('.modal-hd')?.addEventListener('dblclick', e => {
+      if (e.target.closest('button, a, input, select, textarea, [role="button"]')) return;
+      e.stopPropagation();
+      setDispatchModalMaximized(!box.classList.contains('is-maximized'));
+    });
+    box.querySelector('.modal-rz-se')?.addEventListener('dblclick', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      resetDispatchModalSize();
+    });
+    box.querySelectorAll('.modal-rz-handle[data-modal-rz]').forEach(handle => {
+      handle.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || box.classList.contains('is-maximized')) return;
+        const dir = handle.dataset.modalRz || '';
+        if (!dir) return;
+        e.preventDefault();
+        e.stopPropagation();
+        closeFloatingPopovers();
+        try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+        const isPositioned = box.classList.contains('is-modal-positioned');
+        const startRect = captureCleanModalRect(box);
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const curCss = modalDirCursor(dir);
+        let lastW = startRect.width;
+        let lastH = startRect.height;
+        let lastGeom = null;
+        let raf = 0;
+        let pendingEv = null;
+        box.classList.add('is-resizing', 'is-custom-sized');
+        layer.classList.add('is-dispatch-custom-sized');
+        document.body.classList.add('is-modal-resizing');
+        document.body.style.setProperty('--modal-resize-cursor', curCss);
+        const noteEl = $('#pfNote');
+        if (noteEl && noteEl.style.height) noteEl.style.height = '';
+
+        const applyFrame = () => {
+          raf = 0;
+          const ev = pendingEv;
+          if (!ev) return;
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          if (!isPositioned) {
+            let nextW = startRect.width;
+            let nextH = startRect.height;
+            if (dir.includes('e')) nextW = startRect.width + dx * 2;
+            if (dir.includes('w')) nextW = startRect.width - dx * 2;
+            if (dir.includes('s')) nextH = startRect.height + dy * 2;
+            if (dir.includes('n')) nextH = startRect.height - dy * 2;
+            const c = clampDispatchModalSize(nextW, nextH);
+            lastW = c.w;
+            lastH = c.h;
+            box.style.width = `${c.w}px`;
+            box.style.height = `${c.h}px`;
+          } else {
+            const { maxW, maxH, vw, vh } = modalMinSize();
+            const minW = Math.min(600, maxW);
+            const minH = Math.min(460, maxH);
+            let left = startRect.left;
+            let top = startRect.top;
+            let width = startRect.width;
+            let height = startRect.height;
+            if (dir.includes('e')) width = Math.min(maxW, Math.max(minW, Math.min(vw - 8 - left, startRect.width + dx)));
+            if (dir.includes('s')) height = Math.min(maxH, Math.max(minH, Math.min(vh - 8 - top, startRect.height + dy)));
+            if (dir.includes('w')) {
+              const rightEdge = startRect.left + startRect.width;
+              width = Math.min(Math.min(maxW, Math.max(minW, rightEdge - 8)), Math.max(minW, startRect.width - dx));
+              left = rightEdge - width;
+            }
+            if (dir.includes('n')) {
+              const bottomEdge = startRect.top + startRect.height;
+              height = Math.min(Math.min(maxH, Math.max(minH, bottomEdge - 8)), Math.max(minH, startRect.height - dy));
+              top = bottomEdge - height;
+            }
+            lastGeom = applyModalGeom(box, { left, top, width, height });
+            if (lastGeom) {
+              lastW = lastGeom.width;
+              lastH = lastGeom.height;
+            }
+          }
+        };
+
+        const onMove = ev => {
+          pendingEv = ev;
+          if (!raf) raf = requestAnimationFrame(applyFrame);
+        };
+        const finish = ev => {
+          if (raf) { cancelAnimationFrame(raf); raf = 0; }
+          if (pendingEv) applyFrame();
+          handle.removeEventListener('pointermove', onMove);
+          handle.removeEventListener('pointerup', finish);
+          handle.removeEventListener('pointercancel', finish);
+          try { if (handle.hasPointerCapture(ev.pointerId)) handle.releasePointerCapture(ev.pointerId); } catch (_) {}
+          box.classList.remove('is-resizing');
+          document.body.classList.remove('is-modal-resizing');
+          document.body.style.removeProperty('--modal-resize-cursor');
+          if (lastW >= 400 && lastH >= 300) {
+            saveDispatchModalSize(lastW, lastH);
+            if (isPositioned && lastGeom) saveModalGeom('dispatchModal', lastGeom);
+          }
+        };
+        handle.addEventListener('pointermove', onMove);
+        handle.addEventListener('pointerup', finish);
+        handle.addEventListener('pointercancel', finish);
+      });
+    });
+  })();
   $('#closeDispatchModal').onclick = $('#cancelDispatch').onclick = () => { closeTermSlashMenu(); closeModalLayer($('#dispatchModal')); };
   $('#confirmDispatch').onclick = submitDispatch;
   $('#dispatchModal').onclick = e => { if (e.target === $('#dispatchModal')) closeTermSlashMenu(); };

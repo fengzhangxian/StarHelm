@@ -81,6 +81,7 @@
     selectedTaskIds: new Set(),
     dispatchState: { taskIds: [], titles: [], stations: [], mode: 'drag', hoveredStationId: '', busy: false },
     preflightState: null,
+    preflightExpanded: false,
     dispatchSeq: 0,
     configPatchSeq: 0,
     configPatchInFlight: 0,
@@ -4552,6 +4553,8 @@
     if (state.preflightState?.stagedAttachments) revokeStagedPreviews(state.preflightState.stagedAttachments);
     state.dispatchState = { taskIds, titles, stations, mode, hoveredStationId: '', busy: false };
     state.preflightState = null;
+    state.preflightExpanded = false;
+    syncPreflightMaxIcon();
 
     if ($('#wDispatchCard')) $('#wDispatchCard').hidden = false;
     if ($('#wDispatchPreflight')) $('#wDispatchPreflight').hidden = true;
@@ -5312,6 +5315,31 @@
     }
   }
 
+  function syncPreflightMaxIcon() {
+    const svg = $('#wPfMaxSvg');
+    if (svg) {
+      svg.innerHTML = state.preflightExpanded
+        ? '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>'
+        : '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>';
+    }
+    const btn = $('#wPfMaxBtn');
+    if (btn) {
+      const lbl = state.preflightExpanded ? '还原窗口' : '最大化窗口';
+      btn.title = `${lbl}（双击标题栏也可切换）`;
+      btn.setAttribute('aria-label', lbl);
+    }
+  }
+
+  async function toggleDispatchPreflightMax() {
+    try {
+      const res = await callBackend('toggleDesktopWidgetDispatchMax');
+      state.preflightExpanded = Boolean(res?.maximized);
+    } catch (_) {
+      state.preflightExpanded = !state.preflightExpanded;
+    }
+    syncPreflightMaxIcon();
+  }
+
   function openDispatchPreflightView(payload) {
     const p = payload || {};
     const tasks = Array.isArray(p.tasks) ? p.tasks : [];
@@ -5319,6 +5347,8 @@
       callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {});
       return;
     }
+    state.preflightExpanded = false;
+    syncPreflightMaxIcon();
     closePfSlashMenu();
     if (state.preflightState?.stagedAttachments) revokeStagedPreviews(state.preflightState.stagedAttachments);
     if ($('#wPfAddTplRow')) $('#wPfAddTplRow').hidden = true;
@@ -5493,6 +5523,11 @@
     });
 
     // Wire Preflight Confirmation Dialog Controls
+    $('#wPfMaxBtn')?.addEventListener('click', () => toggleDispatchPreflightMax());
+    $('#wDispatchPreflight .w-pf-hd')?.addEventListener('dblclick', e => {
+      if (e.target.closest('button, a, input, select, textarea, [role="button"]')) return;
+      toggleDispatchPreflightMax();
+    });
     $('#wPfCloseBtn')?.addEventListener('click', () => callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {}));
     $('#wPfCancelBtn')?.addEventListener('click', () => callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {}));
     $('#wPfSubmitBtn')?.addEventListener('click', () => submitDispatchPreflight());
@@ -7897,6 +7932,8 @@
       state.resetPfDragDrop?.();
       state.dispatchState = { taskIds: [], titles: [], stations: [], mode: 'drag', hoveredStationId: '', busy: false };
       state.preflightState = null;
+      state.preflightExpanded = false;
+      syncPreflightMaxIcon();
       document.body.classList.remove('is-drag-overlay');
       if ($('#wDispatchResultOverlay')) $('#wDispatchResultOverlay').hidden = true;
       if ($('#wPfResultOverlay')) $('#wPfResultOverlay').hidden = true;

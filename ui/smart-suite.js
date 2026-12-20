@@ -1669,9 +1669,11 @@
                 <label style="display:flex;align-items:flex-start;gap:7px;font-size:11.5px;color:var(--text-2);cursor:pointer;padding:4px 6px;border-radius:6px;background:var(--surf-card);border:1px solid var(--line)">
                   <input type="checkbox" data-sm-pf-ref="${esc(m.taskId)}"${checked ? ' checked' : ''} style="margin-top:2px" />
                   <span style="flex:1;min-width:0">
-                    <strong style="color:var(--text-1)">${esc(m.title)}</strong>
-                    <span class="sm-badge-pill" style="margin-left:5px">匹配 ${pct}%</span>
-                    ${m.summary ? `<div class="sm-muted" style="margin-top:2px">${esc(mdPlain(m.summary).slice(0, 90))}</div>` : ''}
+                    <span style="display:flex;align-items:center;gap:6px;min-width:0">
+                      <strong style="color:var(--text-1);min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(m.title)}">${esc(m.title)}</strong>
+                      <span class="sm-badge-pill" style="flex-shrink:0">匹配 ${pct}%</span>
+                    </span>
+                    ${m.summary ? `<div class="sm-muted" style="margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(mdPlain(m.summary).slice(0, 90))}</div>` : ''}
                   </span>
                 </label>`;
             }).join('')}

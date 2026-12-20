@@ -2429,6 +2429,7 @@ html[data-mode="light"] .w-pf-card {
 }
 .w-pf-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; -webkit-app-region: drag; }
 .w-pf-hd button { -webkit-app-region: no-drag; }
+.w-pf-hd-acts { display: flex; align-items: center; gap: 4px; flex-shrink: 0; -webkit-app-region: no-drag; }
 .w-pf-hd .w-dispatch-spark,
 html[data-mode="light"] .w-pf-hd .w-dispatch-spark {
   width: 32px;
@@ -2532,7 +2533,7 @@ html[data-mode="light"] .w-pf-bay.active {
   font-size: var(--w-t-xs);
   color: var(--w-text-2);
   line-height: 1.5;
-  max-height: 92px;
+  max-height: clamp(92px, 22vh, 260px);
   overflow-y: auto;
   word-break: break-word;
 }
@@ -2605,7 +2606,7 @@ html[data-mode="light"] .w-pf-card.is-drop-over {
 }
 .w-pf-task-acts button:hover:not(:disabled) { background: var(--w-bg-card-hover); color: var(--w-text-1); }
 .w-pf-task-acts button:disabled { opacity: 0.32; cursor: not-allowed; }
-.w-pf-note-sec { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.w-pf-note-sec { flex: 1; min-height: 150px; display: flex; flex-direction: column; gap: 6px; }
 .w-pf-note-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .w-pf-note-hd label { font-size: var(--w-t-sm); font-weight: 600; color: var(--w-text-1); }
 .w-pf-tpls { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
@@ -2789,7 +2790,7 @@ html[data-mode="light"] .w-pf-sched-menu {
 .w-pf-sched-custom input { flex: 1; min-width: 0; height: 26px !important; font-size: 11px !important; padding: 0 6px !important; }
 .w-pf-ta {
   flex: 1;
-  min-height: 92px;
+  min-height: 88px;
   resize: none;
   border-radius: 9px;
   border: 1px solid var(--w-border);
@@ -2882,6 +2883,39 @@ html[data-mode="light"] .w-pf-sel option { background: #ffffff; color: #111827; 
 }
 .w-pf-ft-hint { font-size: var(--w-t-xs); color: var(--w-text-3); }
 .w-pf-ft-acts { display: flex; align-items: center; gap: 8px; }
+.w-pf-resize-grip {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+  opacity: 0.42;
+  border-radius: 1px;
+  z-index: 6;
+  background: linear-gradient(
+    135deg,
+    transparent 0 40%,
+    rgba(226, 232, 240, 0.72) 40% 51%,
+    transparent 51% 67%,
+    rgba(226, 232, 240, 0.72) 67% 78%,
+    transparent 78%
+  );
+  transition: opacity 0.14s ease;
+}
+.w-pf-card:hover .w-pf-resize-grip { opacity: 0.68; }
+html[data-mode="light"] .w-pf-resize-grip {
+  opacity: 0.46;
+  background: linear-gradient(
+    135deg,
+    transparent 0 40%,
+    rgba(71, 85, 105, 0.72) 40% 51%,
+    transparent 51% 67%,
+    rgba(71, 85, 105, 0.72) 67% 78%,
+    transparent 78%
+  );
+}
+html[data-mode="light"] .w-pf-card:hover .w-pf-resize-grip { opacity: 0.74; }
 
 /* Cross-Device Execution: Widget Remote Host Badges & Pickers */
 .w-remote-host-badge {

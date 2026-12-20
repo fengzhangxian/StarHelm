@@ -762,6 +762,11 @@ type DesktopWidgetConfig struct {
 	CreateWidth        int    `json:"createWidth,omitempty"`
 	CreateHeight       int    `json:"createHeight,omitempty"`
 	HasCreateBounds    bool   `json:"hasCreateBounds,omitempty"`
+	DispatchX          int    `json:"dispatchX,omitempty"`
+	DispatchY          int    `json:"dispatchY,omitempty"`
+	DispatchWidth      int    `json:"dispatchWidth,omitempty"`
+	DispatchHeight     int    `json:"dispatchHeight,omitempty"`
+	HasDispatchBounds  bool   `json:"hasDispatchBounds,omitempty"`
 	DueReminderEnabled bool   `json:"dueReminderEnabled"`
 }
 
@@ -866,6 +871,20 @@ func NormalizeDesktopWidgetConfig(in *DesktopWidgetConfig) DesktopWidgetConfig {
 			out.CreateHeight = 420
 		} else if out.CreateHeight > 1600 {
 			out.CreateHeight = 1600
+		}
+	}
+	if out.DispatchWidth > 0 {
+		if out.DispatchWidth < 560 {
+			out.DispatchWidth = 560
+		} else if out.DispatchWidth > 2400 {
+			out.DispatchWidth = 2400
+		}
+	}
+	if out.DispatchHeight > 0 {
+		if out.DispatchHeight < 460 {
+			out.DispatchHeight = 460
+		} else if out.DispatchHeight > 1600 {
+			out.DispatchHeight = 1600
 		}
 	}
 	return out

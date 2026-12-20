@@ -56,12 +56,17 @@ type WidgetOptions struct {
 	Width           int    `json:"width"`
 	Height          int    `json:"height"`
 	HasBounds       bool   `json:"hasBounds,omitempty"`
-	CreateX         int    `json:"createX,omitempty"`
-	CreateY         int    `json:"createY,omitempty"`
-	CreateWidth     int    `json:"createWidth,omitempty"`
-	CreateHeight    int    `json:"createHeight,omitempty"`
-	HasCreateBounds bool   `json:"hasCreateBounds,omitempty"`
-	BoundsExplicit  bool   `json:"-"`
+	CreateX           int    `json:"createX,omitempty"`
+	CreateY           int    `json:"createY,omitempty"`
+	CreateWidth       int    `json:"createWidth,omitempty"`
+	CreateHeight      int    `json:"createHeight,omitempty"`
+	HasCreateBounds   bool   `json:"hasCreateBounds,omitempty"`
+	DispatchX         int    `json:"dispatchX,omitempty"`
+	DispatchY         int    `json:"dispatchY,omitempty"`
+	DispatchWidth     int    `json:"dispatchWidth,omitempty"`
+	DispatchHeight    int    `json:"dispatchHeight,omitempty"`
+	HasDispatchBounds bool   `json:"hasDispatchBounds,omitempty"`
+	BoundsExplicit    bool   `json:"-"`
 	ColorMode       string `json:"colorMode,omitempty"`
 }
 
@@ -234,6 +239,9 @@ func (c *Controller) flushWidgetGeometryMain(syncSave bool) {
 		hasCreate         bool
 		cx, cy, cw, ch    int
 		createCB          func(x, y, w, h int)
+		hasDispatch       bool
+		dx, dy, dw, dh    int
+		dispatchCB        func(x, y, w, h int)
 	)
 
 	c.widgetMu.Lock()
@@ -249,16 +257,24 @@ func (c *Controller) flushWidgetGeometryMain(syncSave bool) {
 		c.widgetCreateBoundTmr.Stop()
 		c.widgetCreateBoundTmr = nil
 	}
+	if c.widgetDispatchBoundTmr != nil {
+		c.widgetDispatchBoundTmr.Stop()
+		c.widgetDispatchBoundTmr = nil
+	}
 	modalExtraW := c.widgetModalExtraW
 	modalExtraH := c.widgetModalExtraH
 	modalSide := c.widgetModalSide
 	detailOpen := c.widgetDetailOpen
 	createOpen := c.widgetCreateOpen
 	createMax := c.widgetCreateMax
+	dispatchOpen := c.widgetDispatchOpen
+	dispatchPreflight := c.widgetDispatchPreflight
+	dispatchMax := c.widgetDispatchMax
 	suppressActive := time.Now().Before(c.widgetSuppressUntil)
 	mainCB = c.onWidgetBounds
 	detailCB = c.onWidgetDetailWidth
 	createCB = c.onWidgetCreateBounds
+	dispatchCB = c.onWidgetDispatchBounds
 	c.widgetMu.Unlock()
 
 	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && !suppressActive {
@@ -309,6 +325,25 @@ func (c *Controller) flushWidgetGeometryMain(syncSave bool) {
 			c.widgetMu.Unlock()
 		}
 	}
+	if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() && dispatchOpen && dispatchPreflight && !dispatchMax {
+		b := wdp.Bounds()
+		if b.Width >= 560 && b.Height >= 460 {
+			dx, dy, dw, dh = b.X, b.Y, b.Width, b.Height
+			hasDispatch = true
+			c.widgetMu.Lock()
+			c.widgetDispatchUserX = dx
+			c.widgetDispatchUserY = dy
+			c.widgetDispatchUserW = dw
+			c.widgetDispatchUserH = dh
+			c.widgetDispatchHasPos = true
+			c.widgetCfg.DispatchX = dx
+			c.widgetCfg.DispatchY = dy
+			c.widgetCfg.DispatchWidth = dw
+			c.widgetCfg.DispatchHeight = dh
+			c.widgetCfg.HasDispatchBounds = true
+			c.widgetMu.Unlock()
+		}
+	}
 
 	if hasMain && mainCB != nil {
 		if syncSave {
@@ -329,6 +364,13 @@ func (c *Controller) flushWidgetGeometryMain(syncSave bool) {
 			createCB(cx, cy, cw, ch)
 		} else {
 			go createCB(cx, cy, cw, ch)
+		}
+	}
+	if hasDispatch && dispatchCB != nil {
+		if syncSave {
+			dispatchCB(dx, dy, dw, dh)
+		} else {
+			go dispatchCB(dx, dy, dw, dh)
 		}
 	}
 }
@@ -1301,12 +1343,14 @@ func (c *Controller) ensureWidgetDispatchWindowMain(bounds mygo.Rectangle) *mygo
 		Y:                 bounds.Y,
 		Width:             bounds.Width,
 		Height:            bounds.Height,
+		MinWidth:          560,
+		MinHeight:         460,
 		Frameless:         true,
 		Transparent:       true,
 		DisableShadow:     true,
 		SkipTaskbar:       true,
 		DisableMinimize:   true,
-		DisableMaximize:   true,
+		DisableMaximize:   false,
 		DisableFullScreen: true,
 		AlwaysOnTop:       true,
 		Hidden:            true,
@@ -1320,7 +1364,10 @@ func (c *Controller) ensureWidgetDispatchWindowMain(bounds mygo.Rectangle) *mygo
 		return nil
 	}
 	wdp.SetSkipTaskbar(true)
-	wdp.SetResizable(false)
+	c.widgetMu.Lock()
+	isPreflight := c.widgetDispatchPreflight
+	c.widgetMu.Unlock()
+	wdp.SetResizable(isPreflight)
 	wdp.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
 		if !isFrontendURL(e.URL) {
 			e.PreventDefault()
@@ -1337,6 +1384,42 @@ func (c *Controller) ensureWidgetDispatchWindowMain(bounds mygo.Rectangle) *mygo
 		}
 		c.CloseWidgetDispatch(0)
 	})
+
+	saveDispatchGeometry := func() {
+		if c.quitting.Load() || wdp.IsDestroyed() {
+			return
+		}
+		c.widgetMu.Lock()
+		if c.widgetDispatchOpen && c.widgetDispatchPreflight && !c.widgetDispatchMax && time.Now().After(c.widgetSuppressUntil) {
+			b := wdp.Bounds()
+			if b.Width >= 560 && b.Height >= 460 {
+				c.widgetDispatchUserX = b.X
+				c.widgetDispatchUserY = b.Y
+				c.widgetDispatchUserW = b.Width
+				c.widgetDispatchUserH = b.Height
+				c.widgetDispatchHasPos = true
+				c.widgetCfg.DispatchX = b.X
+				c.widgetCfg.DispatchY = b.Y
+				c.widgetCfg.DispatchWidth = b.Width
+				c.widgetCfg.DispatchHeight = b.Height
+				c.widgetCfg.HasDispatchBounds = true
+				if c.widgetDispatchBoundTmr != nil {
+					c.widgetDispatchBoundTmr.Stop()
+				}
+				cb := c.onWidgetDispatchBounds
+				bx, by, bw, bh := b.X, b.Y, b.Width, b.Height
+				c.widgetDispatchBoundTmr = time.AfterFunc(220*time.Millisecond, func() {
+					if c.quitting.Load() || cb == nil {
+						return
+					}
+					cb(bx, by, bw, bh)
+				})
+			}
+		}
+		c.widgetMu.Unlock()
+	}
+	wdp.OnMove(saveDispatchGeometry)
+	wdp.OnResize(saveDispatchGeometry)
 
 	// In click-to-pick mode (noActivate=false, preflight=false), clicking outside automatically dismisses the dock.
 	// In preflight confirmation mode, keep open on blur so user can copy-paste text from other windows!
@@ -1409,12 +1492,17 @@ func (c *Controller) ensureWidgetDispatchWindowMain(bounds mygo.Rectangle) *mygo
 		c.widgetDispatchReady = false
 		c.widgetDispatchNoAct = false
 		c.widgetDispatchPreflight = false
+		c.widgetDispatchMax = false
 		c.widgetDispatchTaskIDs = nil
 		c.widgetDispatchPayload = nil
 		c.widgetDispatchCards = nil
 		c.widgetDispatchPhysValid = false
 		c.widgetDispatchLastHover = ""
 		c.widgetDispatchOnDrop = nil
+		if c.widgetDispatchBoundTmr != nil {
+			c.widgetDispatchBoundTmr.Stop()
+			c.widgetDispatchBoundTmr = nil
+		}
 		if c.widgetDispatchHideTmr != nil {
 			c.widgetDispatchHideTmr.Stop()
 			c.widgetDispatchHideTmr = nil
@@ -1587,6 +1675,7 @@ func (c *Controller) OpenWidgetDispatch(seq uint64, payload map[string]any, stat
 	c.widgetDispatchOpenFlag.Store(true)
 	c.widgetDispatchNoAct = noActivate
 	c.widgetDispatchPreflight = false
+	c.widgetDispatchMax = false
 	if noActivate && supportsNativeDispatchTracker() {
 		c.widgetDispatchDragGen.Store(gen)
 	} else {
@@ -1636,6 +1725,7 @@ func (c *Controller) OpenWidgetDispatch(seq uint64, payload map[string]any, stat
 			c.widgetMu.Unlock()
 			return
 		}
+		wdp.SetResizable(false)
 		wdp.SetBounds(bounds)
 		c.widgetMu.Lock()
 		ready = c.widgetDispatchReady
@@ -1672,9 +1762,10 @@ func (c *Controller) CloseWidgetDispatch(seq uint64) {
 	if seq > c.widgetDispatchSeq {
 		c.widgetDispatchSeq = seq
 	}
+	wasPreflight := c.widgetDispatchOpen && c.widgetDispatchPreflight && !c.widgetDispatchMax
 	closeGen := c.closeWidgetDispatchLocked()
 	c.widgetMu.Unlock()
-	c.hideWidgetDispatchOnMain(closeGen)
+	c.hideWidgetDispatchOnMain(closeGen, wasPreflight)
 }
 
 func (c *Controller) closeWidgetDispatchLocked() uint64 {
@@ -1693,6 +1784,7 @@ func (c *Controller) closeWidgetDispatchLocked() uint64 {
 	c.widgetDispatchDragGen.Store(0)
 	c.widgetDispatchNoAct = false
 	c.widgetDispatchPreflight = false
+	c.widgetDispatchMax = false
 	c.widgetDispatchTaskIDs = nil
 	c.widgetDispatchPayload = nil
 	c.widgetDispatchCards = nil
@@ -1703,7 +1795,7 @@ func (c *Controller) closeWidgetDispatchLocked() uint64 {
 	return closeGen
 }
 
-func (c *Controller) hideWidgetDispatchOnMain(closeGen uint64) {
+func (c *Controller) hideWidgetDispatchOnMain(closeGen uint64, wasPreflight bool) {
 	mygo.RunOnMain(func() {
 		c.widgetMu.Lock()
 		stillClosed := !c.widgetDispatchOpen && c.widgetDispatchGen == closeGen
@@ -1714,6 +1806,31 @@ func (c *Controller) hideWidgetDispatchOnMain(closeGen uint64) {
 		if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() {
 			if c.widgetDispatchDialogOpen.Load() {
 				return
+			}
+			if wasPreflight {
+				b := wdp.Bounds()
+				if b.Width >= 560 && b.Height >= 460 {
+					c.widgetMu.Lock()
+					c.widgetDispatchUserX = b.X
+					c.widgetDispatchUserY = b.Y
+					c.widgetDispatchUserW = b.Width
+					c.widgetDispatchUserH = b.Height
+					c.widgetDispatchHasPos = true
+					c.widgetCfg.DispatchX = b.X
+					c.widgetCfg.DispatchY = b.Y
+					c.widgetCfg.DispatchWidth = b.Width
+					c.widgetCfg.DispatchHeight = b.Height
+					c.widgetCfg.HasDispatchBounds = true
+					if c.widgetDispatchBoundTmr != nil {
+						c.widgetDispatchBoundTmr.Stop()
+						c.widgetDispatchBoundTmr = nil
+					}
+					cb := c.onWidgetDispatchBounds
+					c.widgetMu.Unlock()
+					if cb != nil {
+						go cb(b.X, b.Y, b.Width, b.Height)
+					}
+				}
 			}
 			if c.widgetDispatchTrusted.Load() {
 				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-closed", Payload: nil})
@@ -1785,27 +1902,65 @@ func (c *Controller) ClaimWidgetDispatchDrop() (claimed bool, inside bool, stati
 	return true, hitCard, stID, stName, stReady
 }
 
-// computeDispatchPreflightBounds centers a generous interactive Dispatch Preflight modal on the active screen.
-func (c *Controller) computeDispatchPreflightBounds() mygo.Rectangle {
-	var ref mygo.Rectangle
-	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() {
-		ref = ww.Bounds()
+func computeDispatchPreflightBoundsAgainstDisplays(wa mygo.Rectangle, ux, uy, uw, uh int, hasPos bool, displays []mygo.Display) (mygo.Rectangle, mygo.Rectangle) {
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
 	}
-	wa := findWidgetDisplayWorkArea(ref)
 	w := 880
 	h := 630
+	if uw >= 560 && uw <= 2400 {
+		w = uw
+	}
+	if uh >= 460 && uh <= 1600 {
+		h = uh
+	}
+	if hasPos {
+		for _, d := range displays {
+			a := d.WorkArea
+			if a.Width <= 0 || a.Height <= 0 {
+				a = d.Bounds
+			}
+			ix1 := maxInt(ux, a.X)
+			iy1 := maxInt(uy, a.Y)
+			ix2 := minInt(ux+w, a.X+a.Width)
+			iy2 := minInt(uy+h, a.Y+a.Height)
+			if ix2-ix1 >= 100 && iy2-iy1 >= 80 {
+				cx, cy, cw, ch := clampRectToDisplayWorkArea(ux, uy, w, h, a)
+				return mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch}, a
+			}
+		}
+	}
 	if w > wa.Width-40 {
 		w = maxInt(560, wa.Width-40)
 	}
 	if h > wa.Height-40 {
 		h = maxInt(460, wa.Height-40)
 	}
-	return mygo.Rectangle{
-		X:      wa.X + (wa.Width-w)/2,
-		Y:      wa.Y + (wa.Height-h)/2,
-		Width:  w,
-		Height: h,
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + (wa.Height-h)/2
+	x, y, w, h = clampRectToDisplayWorkArea(x, y, w, h, wa)
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, wa
+}
+
+// computeDispatchPreflightBounds restores user-positioned/resized Dispatch Preflight window geometry across opens and restarts,
+// or centers a generous interactive Dispatch Preflight modal on the active screen when unset or off-screen.
+func (c *Controller) computeDispatchPreflightBounds() (mygo.Rectangle, mygo.Rectangle) {
+	var ref mygo.Rectangle
+	if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() {
+		ref = ww.Bounds()
 	}
+	wa := findWidgetDisplayWorkArea(ref)
+	c.widgetMu.Lock()
+	ux, uy := c.widgetDispatchUserX, c.widgetDispatchUserY
+	uw, uh := c.widgetDispatchUserW, c.widgetDispatchUserH
+	hasPos := c.widgetDispatchHasPos
+	c.widgetMu.Unlock()
+
+	var displays []mygo.Display
+	if hasPos {
+		displays = mygo.Screen.Displays()
+	}
+	return computeDispatchPreflightBoundsAgainstDisplays(wa, ux, uy, uw, uh, hasPos, displays)
 }
 
 // TransitionWidgetDispatchToPreflight switches the centered Floating Station Dock into the interactive
@@ -1833,6 +1988,7 @@ func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any)
 	c.widgetDispatchDragGen.Store(0)
 	c.widgetDispatchNoAct = false
 	c.widgetDispatchPreflight = true
+	c.widgetDispatchMax = false
 	c.widgetDispatchTaskIDs = nil
 	c.widgetDispatchPayload = payload
 	c.widgetDispatchCards = nil
@@ -1845,13 +2001,12 @@ func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any)
 	mygo.RunOnMain(func() {
 		c.widgetMu.Lock()
 		stillValid := c.widgetDispatchOpen && c.widgetDispatchGen == gen
-		ready := c.widgetDispatchReady
 		cfgSnap := c.widgetCfg
 		c.widgetMu.Unlock()
 		if !stillValid {
 			return
 		}
-		bounds := c.computeDispatchPreflightBounds()
+		bounds, _ := c.computeDispatchPreflightBounds()
 		wdp := c.ensureWidgetDispatchWindowMain(bounds)
 		if wdp == nil || wdp.IsDestroyed() {
 			c.widgetMu.Lock()
@@ -1859,12 +2014,19 @@ func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any)
 				c.widgetDispatchOpen = false
 				c.widgetDispatchOpenFlag.Store(false)
 				c.widgetDispatchPreflight = false
+				c.widgetDispatchMax = false
 				c.widgetDispatchPayload = nil
 				c.widgetDispatchTaskIDs = nil
 			}
 			c.widgetMu.Unlock()
 			return
 		}
+		c.widgetMu.Lock()
+		c.widgetDispatchRestore = bounds
+		c.widgetSuppressUntil = time.Now().Add(220 * time.Millisecond)
+		ready := c.widgetDispatchReady
+		c.widgetMu.Unlock()
+		wdp.SetResizable(true)
 		wdp.SetBounds(bounds)
 		if ready {
 			c.widgetMu.Lock()
@@ -1877,6 +2039,63 @@ func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any)
 			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-preflight", Payload: payload})
 		}
 	})
+}
+
+// ToggleWidgetDispatchMaximize switches the Dispatch Preflight window between generous 88% screen size and restored bounds.
+func (c *Controller) ToggleWidgetDispatchMaximize() bool {
+	if c == nil || c.quitting.Load() {
+		return false
+	}
+	done := make(chan bool, 1)
+	mygo.RunOnMain(func() {
+		wdp := c.widgetDispatchWin.Load()
+		if wdp == nil || wdp.IsDestroyed() {
+			done <- false
+			return
+		}
+		c.widgetMu.Lock()
+		if !c.widgetDispatchOpen || !c.widgetDispatchPreflight {
+			c.widgetMu.Unlock()
+			done <- false
+			return
+		}
+		isMax := c.widgetDispatchMax
+		restore := c.widgetDispatchRestore
+		c.widgetMu.Unlock()
+		if !isMax {
+			cur := wdp.Bounds()
+			wa := findWidgetDisplayWorkArea(cur)
+			maxRect := mygo.Rectangle{
+				X:      wa.X + int(float64(wa.Width)*0.06),
+				Y:      wa.Y + int(float64(wa.Height)*0.06),
+				Width:  maxInt(640, int(float64(wa.Width)*0.88)),
+				Height: maxInt(520, int(float64(wa.Height)*0.88)),
+			}
+			c.widgetMu.Lock()
+			c.widgetDispatchRestore = cur
+			c.widgetDispatchMax = true
+			c.widgetSuppressUntil = time.Now().Add(220 * time.Millisecond)
+			c.widgetMu.Unlock()
+			wdp.SetBounds(maxRect)
+			done <- true
+		} else {
+			if restore.Width < 560 || restore.Height < 460 {
+				restore, _ = c.computeDispatchPreflightBounds()
+			}
+			c.widgetMu.Lock()
+			c.widgetDispatchMax = false
+			c.widgetSuppressUntil = time.Now().Add(220 * time.Millisecond)
+			c.widgetMu.Unlock()
+			wdp.SetBounds(restore)
+			done <- false
+		}
+	})
+	select {
+	case v := <-done:
+		return v
+	case <-time.After(3 * time.Second):
+		return false
+	}
 }
 
 // FlashWidgetDispatchResultAndClose displays a crisp dispatch confirmation pulse inside the Dock, then hides it cleanly (generation-guarded!).
@@ -1904,9 +2123,10 @@ func (c *Controller) FlashWidgetDispatchResultAndClose(payload map[string]any, d
 			c.widgetMu.Unlock()
 			return
 		}
+		wasPreflight := c.widgetDispatchOpen && c.widgetDispatchPreflight && !c.widgetDispatchMax
 		closeGen := c.closeWidgetDispatchLocked()
 		c.widgetMu.Unlock()
-		c.hideWidgetDispatchOnMain(closeGen)
+		c.hideWidgetDispatchOnMain(closeGen, wasPreflight)
 	})
 	c.widgetMu.Unlock()
 
@@ -2096,6 +2316,17 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 		c.widgetCreateUserX = opts.CreateX
 		c.widgetCreateUserY = opts.CreateY
 		c.widgetCreateHasPos = true
+	}
+	if opts.DispatchWidth >= 560 {
+		c.widgetDispatchUserW = opts.DispatchWidth
+	}
+	if opts.DispatchHeight >= 460 {
+		c.widgetDispatchUserH = opts.DispatchHeight
+	}
+	if opts.HasDispatchBounds {
+		c.widgetDispatchUserX = opts.DispatchX
+		c.widgetDispatchUserY = opts.DispatchY
+		c.widgetDispatchHasPos = true
 	}
 	c.widgetSuppressUntil = time.Now().Add(700 * time.Millisecond)
 	c.widgetMu.Unlock()
@@ -2333,6 +2564,10 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 				c.widgetCreateBoundTmr.Stop()
 				c.widgetCreateBoundTmr = nil
 			}
+			if c.widgetDispatchBoundTmr != nil {
+				c.widgetDispatchBoundTmr.Stop()
+				c.widgetDispatchBoundTmr = nil
+			}
 			if c.widgetDetailTmr != nil {
 				c.widgetDetailTmr.Stop()
 				c.widgetDetailTmr = nil
@@ -2425,6 +2660,7 @@ func (c *Controller) CloseWidget() {
 		c.widgetDispatchReady = false
 		c.widgetDispatchNoAct = false
 		c.widgetDispatchPreflight = false
+		c.widgetDispatchMax = false
 		c.widgetDispatchSeq = 0
 		c.widgetDispatchGen++
 		c.widgetDispatchTaskIDs = nil
@@ -2456,6 +2692,10 @@ func (c *Controller) CloseWidget() {
 		if c.widgetCreateBoundTmr != nil {
 			c.widgetCreateBoundTmr.Stop()
 			c.widgetCreateBoundTmr = nil
+		}
+		if c.widgetDispatchBoundTmr != nil {
+			c.widgetDispatchBoundTmr.Stop()
+			c.widgetDispatchBoundTmr = nil
 		}
 		if c.widgetDetailTmr != nil {
 			c.widgetDetailTmr.Stop()
@@ -2544,6 +2784,20 @@ func mergeWidgetOptions(prev, opts WidgetOptions, liveDetailW int) WidgetOptions
 		opts.Width = prev.Width
 		opts.Height = prev.Height
 		opts.HasBounds = true
+	}
+	if !opts.HasCreateBounds && prev.HasCreateBounds {
+		opts.CreateX = prev.CreateX
+		opts.CreateY = prev.CreateY
+		opts.CreateWidth = prev.CreateWidth
+		opts.CreateHeight = prev.CreateHeight
+		opts.HasCreateBounds = true
+	}
+	if !opts.HasDispatchBounds && prev.HasDispatchBounds {
+		opts.DispatchX = prev.DispatchX
+		opts.DispatchY = prev.DispatchY
+		opts.DispatchWidth = prev.DispatchWidth
+		opts.DispatchHeight = prev.DispatchHeight
+		opts.HasDispatchBounds = true
 	}
 	if liveDetailW >= 280 && opts.DrawerWidth == prev.DrawerWidth {
 		opts.DrawerWidth = liveDetailW

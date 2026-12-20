@@ -499,6 +499,21 @@ func run(args []string) error {
 				return nil
 			})
 		},
+		OnWidgetDispatchBounds: func(x, y, w, h int) {
+			wCtx, wCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			defer wCancel()
+			_, _ = st.UpdateSettings(wCtx, func(c *domain.AppSettings) error {
+				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
+				n.DispatchX = x
+				n.DispatchY = y
+				n.DispatchWidth = w
+				n.DispatchHeight = h
+				n.HasDispatchBounds = true
+				n = domain.NormalizeDesktopWidgetConfig(&n)
+				c.DesktopWidget = &n
+				return nil
+			})
+		},
 		OnWidgetClosed: func() {
 			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
 				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)

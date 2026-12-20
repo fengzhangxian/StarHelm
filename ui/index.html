@@ -360,7 +360,10 @@
             <p id="pfSub"></p>
           </div>
         </div>
-        <button class="icon-btn" id="closeDispatchModal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <div class="pf-hd-acts">
+          <button type="button" class="icon-btn" id="toggleDispatchMax" title="最大化 / 还原窗口" aria-label="最大化 / 还原窗口"><svg class="ico" id="dispatchMaxSvg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg></button>
+          <button class="icon-btn" id="closeDispatchModal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
       </div>
 
       <div class="modal-body modal-split-body is-dispatch-split">
@@ -485,6 +488,15 @@
           </div>
         </div>
       </div>
+
+      <div class="modal-rz-handle modal-rz-n" data-modal-rz="n" aria-hidden="true"></div>
+      <div class="modal-rz-handle modal-rz-s" data-modal-rz="s" aria-hidden="true"></div>
+      <div class="modal-rz-handle modal-rz-e" data-modal-rz="e" aria-hidden="true"></div>
+      <div class="modal-rz-handle modal-rz-w" data-modal-rz="w" aria-hidden="true"></div>
+      <div class="modal-rz-handle modal-rz-ne" data-modal-rz="ne" aria-hidden="true"></div>
+      <div class="modal-rz-handle modal-rz-nw" data-modal-rz="nw" aria-hidden="true"></div>
+      <div class="modal-rz-handle modal-rz-sw" data-modal-rz="sw" aria-hidden="true"></div>
+      <div class="modal-rz-handle modal-rz-se" data-modal-rz="se" title="拖拽缩放窗口 · 双击恢复默认大小" aria-hidden="true"></div>
     </div>
   </div>
 
