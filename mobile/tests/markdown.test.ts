@@ -258,10 +258,10 @@ test('bare Yunxiao workitem and DingTalk Alidocs links remain clickable links, N
   assert.ok(toks.some(t => t.type === 'image' && t.target === yxImg), 'expected Yunxiao fileIdentifier URL to be image');
 });
 
-test('deep theme system resolves all 8 themes + legacy prefs with complete Mermaid & code tokens', () => {
-  assert.equal(ALL_THEME_IDS.length, 8);
-  assert.equal(DARK_THEME_LIST.length, 5);
-  assert.equal(LIGHT_THEME_LIST.length, 3);
+test('deep theme system resolves all 24 themes + legacy prefs with complete Mermaid & code tokens', () => {
+  assert.equal(ALL_THEME_IDS.length, 24);
+  assert.equal(DARK_THEME_LIST.length, 13);
+  assert.equal(LIGHT_THEME_LIST.length, 11);
 
   for (const id of ALL_THEME_IDS) {
     assert.equal(isValidThemePreference(id), true, `expected ${id} to be valid`);
@@ -282,7 +282,7 @@ test('deep theme system resolves all 8 themes + legacy prefs with complete Merma
   assert.equal(resolveTheme('dark', 'light').id, 'obsidian');
   assert.equal(resolveTheme('light', 'dark').id, 'frost_glass');
   assert.equal(isValidThemePreference('invalid_theme'), false);
-  assert.equal(Object.keys(THEMES).length, 8);
+  assert.equal(Object.keys(THEMES).length, 24);
 });
 
 test('AI split helpers match desktop Yunxiao description, cycle detection, and apply normalization', () => {

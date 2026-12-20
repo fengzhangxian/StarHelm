@@ -12,8 +12,10 @@ import {
   View,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { confirmCode6, decodeB64Url, parseQRPairingURI } from '../crypto/e2ee';
 import { GlassButton, GlassSurface } from '../components/LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
@@ -36,6 +38,7 @@ export function PairScannerScreen({
   onCancel,
   onPair,
 }: PairScannerScreenProps) {
+  const insets = useSafeAreaInsets();
   const [perm, requestPerm] = useCameraPermissions();
   const [pasteMode, setPasteMode] = useState(Platform.OS === 'web' || initialMode === 'paste');
   const [torch, setTorch] = useState(false);
@@ -141,12 +144,30 @@ export function PairScannerScreen({
   });
 
   const isCameraActive = !pasteMode && !code6 && Boolean(perm?.granted);
+  const hudTheme: ThemePalette = isCameraActive
+    ? {
+        ...theme,
+        mode: 'dark',
+        blurTint: 'dark',
+        glassBg: 'rgba(12, 16, 24, 0.56)',
+        glassBgStrong: 'rgba(12, 16, 24, 0.70)',
+        glassBorder: 'rgba(255, 255, 255, 0.16)',
+        glassHighlight: 'rgba(255, 255, 255, 0.20)',
+        border: 'rgba(255, 255, 255, 0.14)',
+        text1: '#F8FAFC',
+        text2: '#CBD5E1',
+        text3: '#94A3B8',
+        accentSoft: 'rgba(255, 255, 255, 0.16)',
+      }
+    : theme;
+  const hudAccent = isCameraActive && theme.mode === 'light' ? '#93C5FD' : theme.accent;
 
   return (
     <KeyboardAvoidingView
       style={styles.root}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
+      <StatusBar style={isCameraActive || theme.mode === 'dark' ? 'light' : 'dark'} />
       {/* Full-bleed camera background when scanning */}
       {isCameraActive && (
         <View style={StyleSheet.absoluteFill}>
@@ -195,7 +216,7 @@ export function PairScannerScreen({
       )}
 
       {/* Always-accessible floating Liquid Glass top navigation */}
-      <View style={styles.topNav}>
+      <View style={[styles.topNav, { paddingTop: Math.max(insets.top, 12) + 6 }]}>
         <Pressable
           onPress={() => {
             abortCancelRef.current = true;
@@ -203,10 +224,10 @@ export function PairScannerScreen({
           }}
           hitSlop={12}
         >
-          <GlassSurface theme={theme} strong radius={RADIUS.pill} style={styles.navPill}>
+          <GlassSurface theme={hudTheme} strong radius={RADIUS.pill} style={styles.navPill}>
             <View style={styles.navPillInner}>
-              <Ionicons name="chevron-back" size={17} color={theme.text1} />
-              <Text style={[styles.navPillTxt, { color: theme.text1 }]}>返回</Text>
+              <Ionicons name="chevron-back" size={17} color={hudTheme.text1} />
+              <Text style={[styles.navPillTxt, { color: hudTheme.text1 }]}>返回</Text>
             </View>
           </GlassSurface>
         </Pressable>
@@ -227,14 +248,14 @@ export function PairScannerScreen({
           }}
           hitSlop={12}
         >
-          <GlassSurface theme={theme} strong radius={RADIUS.pill} style={styles.navPill}>
+          <GlassSurface theme={hudTheme} strong radius={RADIUS.pill} style={styles.navPill}>
             <View style={styles.navPillInner}>
               <Ionicons
                 name={pasteMode ? 'qr-code-outline' : 'link-outline'}
                 size={15}
-                color={theme.accent}
+                color={hudAccent}
               />
-              <Text style={[styles.navPillTxt, { color: theme.accent }]}>
+              <Text style={[styles.navPillTxt, { color: hudAccent }]}>
                 {pasteMode ? '扫码' : '粘贴'}
               </Text>
             </View>
@@ -332,22 +353,27 @@ export function PairScannerScreen({
           /* Camera active HUD overlays */
           <View style={styles.cameraHud} pointerEvents="box-none">
             {busy && (
-              <GlassSurface theme={theme} strong radius={RADIUS.lg} style={styles.busyBanner}>
+              <GlassSurface theme={hudTheme} strong radius={RADIUS.lg} style={styles.busyBanner}>
                 <View style={styles.busyInner}>
-                  <ActivityIndicator size="small" color={theme.accent} />
-                  <Text style={[styles.busyText, { color: theme.text1 }]} numberOfLines={2}>
+                  <ActivityIndicator size="small" color={hudAccent} />
+                  <Text style={[styles.busyText, { color: hudTheme.text1 }]} numberOfLines={2}>
                     {statusText || '正在加密配对…'}
                   </Text>
                 </View>
               </GlassSurface>
             )}
 
-            <View style={styles.camBottomDock}>
+            <View
+              style={[
+                styles.camBottomDock,
+                { paddingBottom: Math.max(insets.bottom, 16) + 12 },
+              ]}
+            >
               <Text style={styles.camHint}>对准电脑端「设置 → 移动连接」二维码</Text>
-              <GlassSurface theme={theme} strong radius={RADIUS.pill} style={styles.camToolBar}>
+              <GlassSurface theme={hudTheme} strong radius={RADIUS.pill} style={styles.camToolBar}>
                 <View style={styles.camToolInner}>
                   <Pressable
-                    style={[styles.camToolBtn, torch && { backgroundColor: theme.accentSoft }]}
+                    style={[styles.camToolBtn, torch && { backgroundColor: hudTheme.accentSoft }]}
                     onPress={() => {
                       Haptics.selectionAsync().catch(() => {});
                       setTorch(v => !v);
@@ -356,15 +382,15 @@ export function PairScannerScreen({
                     <Ionicons
                       name={torch ? 'flashlight' : 'flashlight-outline'}
                       size={18}
-                      color={torch ? theme.accent : theme.text1}
+                      color={torch ? hudAccent : hudTheme.text1}
                     />
-                    <Text style={[styles.camToolTxt, { color: torch ? theme.accent : theme.text1 }]}>
+                    <Text style={[styles.camToolTxt, { color: torch ? hudAccent : hudTheme.text1 }]}>
                       {torch ? '关闭手电' : '手电筒'}
                     </Text>
                   </Pressable>
-                  <View style={[styles.camToolDiv, { backgroundColor: theme.border }]} />
+                  <View style={[styles.camToolDiv, { backgroundColor: hudTheme.border }]} />
                   <Pressable
-                    style={[styles.camToolBtn, zoom > 0 && { backgroundColor: theme.accentSoft }]}
+                    style={[styles.camToolBtn, zoom > 0 && { backgroundColor: hudTheme.accentSoft }]}
                     onPress={() => {
                       Haptics.selectionAsync().catch(() => {});
                       setZoom(v => (v > 0 ? 0 : 0.2));
@@ -373,13 +399,13 @@ export function PairScannerScreen({
                     <Ionicons
                       name="search-outline"
                       size={17}
-                      color={zoom > 0 ? theme.accent : theme.text1}
+                      color={zoom > 0 ? hudAccent : hudTheme.text1}
                     />
-                    <Text style={[styles.camToolTxt, { color: zoom > 0 ? theme.accent : theme.text1 }]}>
+                    <Text style={[styles.camToolTxt, { color: zoom > 0 ? hudAccent : hudTheme.text1 }]}>
                       {zoom > 0 ? '1.5×' : '1×'}
                     </Text>
                   </Pressable>
-                  <View style={[styles.camToolDiv, { backgroundColor: theme.border }]} />
+                  <View style={[styles.camToolDiv, { backgroundColor: hudTheme.border }]} />
                   <Pressable
                     style={styles.camToolBtn}
                     onPress={() => {
@@ -387,8 +413,8 @@ export function PairScannerScreen({
                       setPasteMode(true);
                     }}
                   >
-                    <Ionicons name="clipboard-outline" size={18} color={theme.text1} />
-                    <Text style={[styles.camToolTxt, { color: theme.text1 }]}>粘贴链接</Text>
+                    <Ionicons name="clipboard-outline" size={18} color={hudTheme.text1} />
+                    <Text style={[styles.camToolTxt, { color: hudTheme.text1 }]}>粘贴链接</Text>
                   </Pressable>
                 </View>
               </GlassSurface>
@@ -398,7 +424,7 @@ export function PairScannerScreen({
 
         {err ? (
           <GlassSurface
-            theme={theme}
+            theme={hudTheme}
             strong
             radius={RADIUS.md}
             style={[styles.errBox, { borderColor: theme.errBorder }]}
@@ -407,7 +433,7 @@ export function PairScannerScreen({
               <Ionicons name="alert-circle" size={18} color={theme.err} />
               <Text style={[styles.errTxt, { color: theme.err }]}>{err}</Text>
               <Pressable onPress={resetScanner} hitSlop={8}>
-                <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>重试</Text>
+                <Text style={{ color: hudTheme.text1, fontSize: 12.5, fontWeight: '600' }}>重试</Text>
               </Pressable>
             </View>
           </GlassSurface>
@@ -483,7 +509,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   input: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     padding: 14,
     minHeight: 104,
@@ -531,8 +557,8 @@ const styles = StyleSheet.create({
   frameBox: {
     width: FRAME_SIZE,
     height: FRAME_SIZE,
-    borderRadius: 24,
-    borderWidth: 1,
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255, 255, 255, 0.16)',
     overflow: 'hidden',
   },
@@ -601,8 +627,8 @@ const styles = StyleSheet.create({
   camToolBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 16,
+    gap: 6,
+    paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: RADIUS.pill,
   },

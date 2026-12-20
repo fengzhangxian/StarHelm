@@ -129,6 +129,42 @@ func (cfg AppSettings) EffectiveFeatures() FeatureFlags {
 	return f
 }
 
+// NormalizeStreamViewMode coerces unknown strings to "auto".
+func NormalizeStreamViewMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "term":
+		return "term"
+	case "steps":
+		return "steps"
+	case "raw":
+		return "raw"
+	default:
+		return "auto"
+	}
+}
+
+// DefaultStreamViewForRole returns the recommended initial stream view for a role profile.
+func DefaultStreamViewForRole(role RoleProfile) string {
+	switch NormalizeRoleProfile(string(role)) {
+	case RoleQA, RolePM, RoleOps:
+		return "steps"
+	default: // RoleDev & RoleCustom fallback
+		return "term"
+	}
+}
+
+// EffectiveDefaultStreamView resolves the default output stream view ("term" | "steps" | "raw").
+func (cfg AppSettings) EffectiveDefaultStreamView() string {
+	mode := NormalizeStreamViewMode(cfg.DefaultStreamView)
+	if mode == "term" || mode == "steps" || mode == "raw" {
+		return mode
+	}
+	if cfg.EffectiveFeatures().TerminalView {
+		return "term"
+	}
+	return "steps"
+}
+
 // DefaultPromptTemplatesForRole provides starter quick-action prompt chips tailored to each role.
 func DefaultPromptTemplatesForRole(role RoleProfile) []PromptTemplate {
 	switch NormalizeRoleProfile(string(role)) {
@@ -238,6 +274,7 @@ type TeamPreset struct {
 	ExportedAt             string           `json:"exportedAt"`
 	DefaultRole            RoleProfile      `json:"defaultRole,omitempty"`
 	Features               *FeatureFlags    `json:"features,omitempty"`
+	DefaultStreamView      string           `json:"defaultStreamView,omitempty"`
 	CloudAIProtocol        string           `json:"cloudAiProtocol,omitempty"`
 	CloudAIBaseURL         string           `json:"cloudAiBaseUrl,omitempty"`
 	CloudAIModel           string           `json:"cloudAiModel,omitempty"`
@@ -277,6 +314,7 @@ func BuildSanitizedTeamPreset(cfg AppSettings, presetName string, defaultRole Ro
 		ExportedAt:             time.Now().UTC().Format(time.RFC3339),
 		DefaultRole:            role,
 		Features:               &feats,
+		DefaultStreamView:      NormalizeStreamViewMode(cfg.DefaultStreamView),
 		CloudAIProtocol:        ca.Protocol,
 		CloudAIBaseURL:         ca.BaseURL,
 		CloudAIModel:           ca.Model,
@@ -333,6 +371,9 @@ func ApplyTeamPreset(cur *AppSettings, p TeamPreset, roleOverride RoleProfile) {
 	}
 	if !cur.EffectiveFeatures().CodeWorkspace && strings.TrimSpace(cur.DefaultWorkspace) == "" {
 		cur.DefaultWorkspace = "__noncode__"
+	}
+	if strings.TrimSpace(p.DefaultStreamView) != "" {
+		cur.DefaultStreamView = NormalizeStreamViewMode(p.DefaultStreamView)
 	}
 	if proto := strings.ToLower(strings.TrimSpace(p.CloudAIProtocol)); proto == "openai" || proto == "anthropic" {
 		cur.CloudAIProtocol = proto

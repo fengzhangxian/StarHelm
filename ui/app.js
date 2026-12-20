@@ -1,39 +1,57 @@
 (() => {
   const THEMES = [
-    // 深色系 (20 套)
-    { id: 'carbon-slate',     name: '碳灰靛蓝', mode: 'dark',  bg: '#12141a', rail: '#181b23', c: '#4466ee' },
+    // 深色系 (28 套 · 含 14 套低饱和护眼)
+    { id: 'carbon-slate',     name: '碳灰靛蓝', mode: 'dark',  muted: true, bg: '#12141a', rail: '#181b23', c: '#4466ee' },
     { id: 'graphite-ice',     name: '石墨晴蓝', mode: 'dark',  bg: '#0d1622', rail: '#121e2e', c: '#38bdf8' },
-    { id: 'obsidian-mono',    name: '黑曜单色', mode: 'dark',  bg: '#0a0a0c', rail: '#101013', c: '#e2e5ec' },
+    { id: 'obsidian-mono',    name: '黑曜单色', mode: 'dark',  muted: true, bg: '#0a0a0c', rail: '#101013', c: '#e2e5ec' },
     { id: 'charcoal-amber',   name: '炭黑琥珀', mode: 'dark',  bg: '#1a1410', rail: '#231b15', c: '#f0a33a' },
-    { id: 'nord-steel',       name: '北欧冷钢', mode: 'dark',  bg: '#1e2533', rail: '#252e40', c: '#7cc4fa' },
+    { id: 'nord-steel',       name: '北欧冷钢', mode: 'dark',  muted: true, bg: '#1e2533', rail: '#252e40', c: '#7cc4fa' },
     { id: 'pine-dark',        name: '深松墨绿', mode: 'dark',  bg: '#0d1c17', rail: '#12261f', c: '#34d399' },
     { id: 'plum-carbon',      name: '烟紫深灰', mode: 'dark',  bg: '#1a1426', rail: '#231b33', c: '#a78bfa' },
     { id: 'tokyo-night',      name: '东京夜蓝', mode: 'dark',  bg: '#141724', rail: '#1a1e30', c: '#7aa2f7' },
     { id: 'catppuccin-mocha', name: '摩卡可可', mode: 'dark',  bg: '#181825', rail: '#1e1e2e', c: '#b4befe' },
     { id: 'dracula-velvet',   name: '德古拉紫', mode: 'dark',  bg: '#1b1c28', rail: '#232536', c: '#bd93f9' },
     { id: 'gruvbox-warm',     name: '复古陶褐', mode: 'dark',  bg: '#1d1a17', rail: '#26221e', c: '#fabd2f' },
-    { id: 'rose-pine',        name: '玫瑰暮松', mode: 'dark',  bg: '#191724', rail: '#211e30', c: '#ebbcba' },
+    { id: 'rose-pine',        name: '玫瑰暮松', mode: 'dark',  muted: true, bg: '#191724', rail: '#211e30', c: '#ebbcba' },
     { id: 'monokai-pro',      name: '摩登青柠', mode: 'dark',  bg: '#1c1b1f', rail: '#25232a', c: '#a9dc76' },
-    { id: 'kanagawa-wave',    name: '浮世海浪', mode: 'dark',  bg: '#16161d', rail: '#1f1f2a', c: '#7fb4ca' },
+    { id: 'kanagawa-wave',    name: '浮世海浪', mode: 'dark',  muted: true, bg: '#16161d', rail: '#1f1f2a', c: '#7fb4ca' },
     { id: 'midnight-ocean',   name: '午夜深海', mode: 'dark',  bg: '#0b1623', rail: '#102033', c: '#22d3ee' },
     { id: 'crimson-ink',      name: '绯红墨韵', mode: 'dark',  bg: '#1c1216', rail: '#271920', c: '#fb7185' },
     { id: 'copper-forge',     name: '熔铜古韵', mode: 'dark',  bg: '#1c1512', rail: '#261d18', c: '#fb923c' },
-    { id: 'everforest-dark',  name: '常青苔藓', mode: 'dark',  bg: '#1b221e', rail: '#232c27', c: '#a7c080' },
+    { id: 'everforest-dark',  name: '常青苔藓', mode: 'dark',  muted: true, bg: '#1b221e', rail: '#232c27', c: '#a7c080' },
     { id: 'cyber-teal',       name: '赛博青影', mode: 'dark',  bg: '#0c171b', rail: '#112127', c: '#2dd4bf' },
     { id: 'slate-sakura',     name: '暮樱青灰', mode: 'dark',  bg: '#181820', rail: '#21212c', c: '#f472b6' },
-    // 浅色系 (12 套)
+    // 低饱和护眼 · 深色系 (新增 8 套)
+    { id: 'morandi-mist',     name: '莫兰迪雾蓝', mode: 'dark',  muted: true, curated: true, bg: '#15181e', rail: '#1b1f27', c: '#7a90a8' },
+    { id: 'cedar-ash',        name: '雪松烟灰',   mode: 'dark',  muted: true, curated: true, bg: '#161a18', rail: '#1d2220', c: '#7d9b8c' },
+    { id: 'warm-taupe',       name: '暖褐灰岩',   mode: 'dark',  muted: true, curated: true, bg: '#1a1816', rail: '#221f1c', c: '#a8937e' },
+    { id: 'smoky-lavender',   name: '烟岚暮紫',   mode: 'dark',  muted: true, curated: true, bg: '#18171e', rail: '#201e27', c: '#958ba8' },
+    { id: 'ink-pewter',       name: '松烟锡灰',   mode: 'dark',  muted: true, curated: true, bg: '#141619', rail: '#1b1d21', c: '#8c98a6' },
+    { id: 'clay-umber',       name: '赤陶沉灰',   mode: 'dark',  muted: true, curated: true, bg: '#1b1716', rail: '#241e1d', c: '#ad8378' },
+    { id: 'olive-slate',      name: '橄榄青石',   mode: 'dark',  muted: true, curated: true, bg: '#171a16', rail: '#1f231d', c: '#8e9c78' },
+    { id: 'deep-fjord',       name: '峡湾静蓝',   mode: 'dark',  muted: true, curated: true, bg: '#13191e', rail: '#192128', c: '#6f96a6' },
+    // 浅色系 (20 套 · 含 12 套低饱和护眼)
     { id: 'porcelain',        name: '极简瓷白', mode: 'light', bg: '#ffffff', rail: '#f2f5fa', c: '#2563eb' },
     { id: 'mica-cool',        name: '云母浅蓝', mode: 'light', bg: '#ecf4fc', rail: '#e0ecf8', c: '#0374b5' },
-    { id: 'paper-warm',       name: '暖纸米白', mode: 'light', bg: '#f8f2e8', rail: '#efe6d8', c: '#b45309' },
-    { id: 'silver-mono',      name: '银灰纯素', mode: 'light', bg: '#f1f3f6', rail: '#e6e9ef', c: '#1f242d' },
-    { id: 'sage-light',       name: '青灰薄雾', mode: 'light', bg: '#ecf5f0', rail: '#dfede5', c: '#0f766e' },
+    { id: 'paper-warm',       name: '暖纸米白', mode: 'light', muted: true, bg: '#f8f2e8', rail: '#efe6d8', c: '#b45309' },
+    { id: 'silver-mono',      name: '银灰纯素', mode: 'light', muted: true, bg: '#f1f3f6', rail: '#e6e9ef', c: '#1f242d' },
+    { id: 'sage-light',       name: '青灰薄雾', mode: 'light', muted: true, bg: '#ecf5f0', rail: '#dfede5', c: '#0f766e' },
     { id: 'catppuccin-latte', name: '拿铁柔光', mode: 'light', bg: '#eff1f5', rail: '#e6e9ef', c: '#1e66f5' },
     { id: 'solarized-cream',  name: '晨曦羊皮', mode: 'light', bg: '#fdf6e3', rail: '#f3ebd4', c: '#0e7490' },
     { id: 'rose-dawn',        name: '玫瑰晨曦', mode: 'light', bg: '#faf4f5', rail: '#f2e8ea', c: '#be123c' },
     { id: 'lavender-mist',    name: '薰衣浅雾', mode: 'light', bg: '#f4f2fc', rail: '#eae6f7', c: '#6d28d9' },
     { id: 'matcha-milk',      name: '抹茶奶绿', mode: 'light', bg: '#f2f7f0', rail: '#e6efe3', c: '#15803d' },
-    { id: 'nord-snow',        name: '北欧雪岚', mode: 'light', bg: '#eef2f8', rail: '#e2e8f2', c: '#2b5b9e' },
+    { id: 'nord-snow',        name: '北欧雪岚', mode: 'light', muted: true, bg: '#eef2f8', rail: '#e2e8f2', c: '#2b5b9e' },
     { id: 'sandstone-light',  name: '砂岩暖灰', mode: 'light', bg: '#f4f0ea', rail: '#eae4db', c: '#c2410c' },
+    // 低饱和护眼 · 浅色系 (新增 8 套)
+    { id: 'oat-linen',        name: '燕麦亚麻', mode: 'light', muted: true, curated: true, bg: '#f4f1ea', rail: '#eae5dc', c: '#7c6d5c' },
+    { id: 'mist-celadon',     name: '青瓷烟雨', mode: 'light', muted: true, curated: true, bg: '#eff3f1', rail: '#e4ebe8', c: '#4f776c' },
+    { id: 'cloud-slate',      name: '云雾灰蓝', mode: 'light', muted: true, curated: true, bg: '#eff2f6', rail: '#e4e9f0', c: '#526d8a' },
+    { id: 'ash-rose',         name: '干枯玫瑰', mode: 'light', muted: true, curated: true, bg: '#f5f0f0', rail: '#ebe3e4', c: '#8f626a' },
+    { id: 'stone-alabaster',  name: '石灰雪石', mode: 'light', muted: true, curated: true, bg: '#f3f3f1', rail: '#e8e8e5', c: '#575d66' },
+    { id: 'wisteria-fog',     name: '紫藤薄雾', mode: 'light', muted: true, curated: true, bg: '#f3f1f6', rail: '#e9e5ee', c: '#6e6287' },
+    { id: 'reed-sage',        name: '芦苇浅绿', mode: 'light', muted: true, curated: true, bg: '#f1f4ee', rail: '#e6ebe1', c: '#5f7554' },
+    { id: 'parchment-clay',   name: '陶土宣纸', mode: 'light', muted: true, curated: true, bg: '#f5efe9', rail: '#ebe2da', c: '#8c6352' },
   ];
 
   const ui = {
@@ -161,6 +179,7 @@
     editTaskMeta: null,
     closeTaskId: '',
     showHomeSanctuary: false,
+    settingsThemeFilter: 'all', // 'all' | 'muted' | 'dark' | 'light'
     lastDarkTheme: 'carbon-slate',
     lastLightTheme: 'porcelain',
     freshIds: new Set(),
@@ -266,6 +285,7 @@
     topModalZ: 94,
   };
   const shSelectState = { sel: null, pop: null, items: [], activeIdx: -1, typeBuf: '', typeTimer: 0 };
+  const shComboState = { inp: null, pop: null, items: [], activeIdx: -1, pointerDownInside: false, suppressFocusOpen: false, suppressInputOpen: false };
   function saveUiPref(key, val) {
     try { localStorage.setItem(key, typeof val === 'boolean' ? (val ? '1' : '0') : String(val)); } catch (_) {}
   }
@@ -279,6 +299,7 @@
   }
   function closeFloatingPopovers() {
     try { closeShSelect(); } catch {}
+    try { closeShCombo(); } catch {}
     try { closeInlinePop(); } catch {}
     try { closeTaskCtxMenu(); } catch {}
     try { closeMentionMenu(); } catch {}
@@ -341,6 +362,7 @@
     if (!el) return;
     if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp(false);
     try { closeShSelect(); } catch {}
+    try { closeShCombo(); } catch {}
     try { closeShQuickPop(); } catch {}
     try { hideSelActPop(); } catch {}
     if (typeof closeDateTimePicker === 'function') closeDateTimePicker();
@@ -430,7 +452,7 @@
     modalGeomCache.delete(id);
     persistModalGeomCache();
   }
-  const MODAL_POPOVER_SEL = '#shSelectPop, #smRelExtractPopover, #dtPickerPop, #inlineEditPop, #pathActPop, .activity-pop, .mention-popover, .term-slash-menu, .md-hover-tip, .ctx-menu';
+  const MODAL_POPOVER_SEL = '#shSelectPop, #shComboPop, #smRelExtractPopover, #dtPickerPop, #inlineEditPop, #pathActPop, .activity-pop, .mention-popover, .term-slash-menu, .md-hover-tip, .ctx-menu';
   let modalDragSuppressClickUntil = 0;
   let activeModalOp = null;
   let cachedTopModal = null;
@@ -899,6 +921,7 @@
   window.addEventListener('blur', clearImeAndFlush);
   const isInlineTextEditing = () => {
     if (shSelectState?.sel) return true;
+    if (shComboState?.inp) return true;
     if (ui.imeComposing) {
       const ae = document.activeElement;
       if (!ae || ae === document.body) ui.imeComposing = false;
@@ -2264,6 +2287,14 @@
     'everforest-dark':  { bgRgb:'27,34,30',    railRgb:'35,44,39',    panelRgb:'31,39,34',    elevRgb:'43,54,48',    accent:'#a7c080', accentRgb:'167,192,128', accentFg:'#11180b', glow:'0.12', t1:'#ebe6d6', t2:'#b6b9a8', t3:'#929886', line:'rgba(186,214,158,0.12)', lineHi:'rgba(186,214,158,0.22)', hover:'rgba(186,214,158,0.06)', sel:'rgba(167,192,128,0.17)' },
     'cyber-teal':       { bgRgb:'12,23,27',    railRgb:'17,33,39',    panelRgb:'15,28,33',    elevRgb:'22,41,49',    accent:'#2dd4bf', accentRgb:'45,212,191',  accentFg:'#041b17', glow:'0.14', t1:'#e6faf7', t2:'#95c7c0', t3:'#73a69f', line:'rgba(94,234,212,0.12)',  lineHi:'rgba(94,234,212,0.23)',  hover:'rgba(94,234,212,0.06)',  sel:'rgba(45,212,191,0.17)' },
     'slate-sakura':     { bgRgb:'24,24,32',    railRgb:'33,33,44',    panelRgb:'29,29,38',    elevRgb:'42,42,56',    accent:'#f472b6', accentRgb:'244,114,182', accentFg:'#210815', glow:'0.13', t1:'#f5eef5', t2:'#bfb2c6', t3:'#9c8da5', line:'rgba(249,168,212,0.12)', lineHi:'rgba(249,168,212,0.23)', hover:'rgba(249,168,212,0.06)', sel:'rgba(244,114,182,0.17)' },
+    'morandi-mist':     { bgRgb:'21,24,30',    railRgb:'27,31,39',    panelRgb:'24,28,35',    elevRgb:'35,40,51',    accent:'#7a90a8', accentRgb:'122,144,168', accentFg:'#0e1217', glow:'0.08', t1:'#e4e8ee', t2:'#adb6c4', t3:'#8692a3', line:'rgba(180,196,214,0.10)', lineHi:'rgba(180,196,214,0.19)', hover:'rgba(180,196,214,0.05)', sel:'rgba(122,144,168,0.16)' },
+    'cedar-ash':        { bgRgb:'22,26,24',    railRgb:'29,34,32',    panelRgb:'26,30,28',    elevRgb:'37,44,41',    accent:'#7d9b8c', accentRgb:'125,155,140', accentFg:'#0e1411', glow:'0.08', t1:'#e4eae6', t2:'#adbab3', t3:'#85968d', line:'rgba(180,204,192,0.10)', lineHi:'rgba(180,204,192,0.19)', hover:'rgba(180,204,192,0.05)', sel:'rgba(125,155,140,0.16)' },
+    'warm-taupe':       { bgRgb:'26,24,22',    railRgb:'34,31,28',    panelRgb:'30,28,25',    elevRgb:'44,40,36',    accent:'#a8937e', accentRgb:'168,147,126', accentFg:'#14110e', glow:'0.08', t1:'#ebe7e2', t2:'#bdb5ac', t3:'#999086', line:'rgba(212,198,182,0.10)', lineHi:'rgba(212,198,182,0.19)', hover:'rgba(212,198,182,0.05)', sel:'rgba(168,147,126,0.16)' },
+    'smoky-lavender':   { bgRgb:'24,23,30',    railRgb:'32,30,39',    panelRgb:'28,27,35',    elevRgb:'41,38,50',    accent:'#958ba8', accentRgb:'149,139,168', accentFg:'#121017', glow:'0.08', t1:'#e8e6ee', t2:'#b6b1c2', t3:'#938da3', line:'rgba(196,188,214,0.10)', lineHi:'rgba(196,188,214,0.19)', hover:'rgba(196,188,214,0.05)', sel:'rgba(149,139,168,0.16)' },
+    'ink-pewter':       { bgRgb:'20,22,25',    railRgb:'27,29,33',    panelRgb:'24,26,29',    elevRgb:'36,39,44',    accent:'#8c98a6', accentRgb:'140,152,166', accentFg:'#0e1013', glow:'0.06', t1:'#e5e8ec', t2:'#afb5bd', t3:'#88909b', line:'rgba(192,200,210,0.10)', lineHi:'rgba(192,200,210,0.19)', hover:'rgba(192,200,210,0.05)', sel:'rgba(140,152,166,0.15)' },
+    'clay-umber':       { bgRgb:'27,23,22',    railRgb:'36,30,29',    panelRgb:'32,27,26',    elevRgb:'46,38,37',    accent:'#ad8378', accentRgb:'173,131,120', accentFg:'#17100e', glow:'0.08', t1:'#ece6e4', t2:'#bfb3af', t3:'#998c87', line:'rgba(216,188,180,0.10)', lineHi:'rgba(216,188,180,0.19)', hover:'rgba(216,188,180,0.05)', sel:'rgba(173,131,120,0.16)' },
+    'olive-slate':      { bgRgb:'23,26,22',    railRgb:'31,35,29',    panelRgb:'27,31,26',    elevRgb:'40,45,38',    accent:'#8e9c78', accentRgb:'142,156,120', accentFg:'#10140d', glow:'0.08', t1:'#e7eae4', t2:'#b4baad', t3:'#909788', line:'rgba(192,204,176,0.10)', lineHi:'rgba(192,204,176,0.19)', hover:'rgba(192,204,176,0.05)', sel:'rgba(142,156,120,0.16)' },
+    'deep-fjord':       { bgRgb:'19,25,30',    railRgb:'25,33,40',    panelRgb:'22,29,35',    elevRgb:'33,43,52',    accent:'#6f96a6', accentRgb:'111,150,166', accentFg:'#0b1217', glow:'0.08', t1:'#e2eaef', t2:'#a6b8c2', t3:'#8196a3', line:'rgba(168,198,212,0.10)', lineHi:'rgba(168,198,212,0.19)', hover:'rgba(168,198,212,0.05)', sel:'rgba(111,150,166,0.16)' },
     'porcelain':        { bgRgb:'255,255,255', railRgb:'242,245,250', panelRgb:'248,250,253', elevRgb:'255,255,255', accent:'#2563eb', accentRgb:'37,99,235',   accentFg:'#ffffff', glow:'0.08', t1:'#0f172a', t2:'#334155', t3:'#4a5568', line:'rgba(15,23,42,0.12)',    lineHi:'rgba(15,23,42,0.22)',    hover:'rgba(15,23,42,0.05)',    sel:'rgba(37,99,235,0.11)' },
     'mica-cool':        { bgRgb:'236,244,252', railRgb:'224,236,248', panelRgb:'231,240,250', elevRgb:'247,251,255', accent:'#0374b5', accentRgb:'3,116,181',   accentFg:'#ffffff', glow:'0.11', t1:'#102033', t2:'#39536e', t3:'#526e8a', line:'rgba(14,74,126,0.13)',   lineHi:'rgba(14,74,126,0.23)',   hover:'rgba(14,74,126,0.055)',  sel:'rgba(3,116,181,0.13)' },
     'paper-warm':       { bgRgb:'248,242,232', railRgb:'239,230,216', panelRgb:'244,237,225', elevRgb:'253,249,242', accent:'#b45309', accentRgb:'180,83,9',    accentFg:'#ffffff', glow:'0.11', t1:'#291e14', t2:'#5b4836', t3:'#66513e', line:'rgba(120,74,30,0.14)',   lineHi:'rgba(120,74,30,0.24)',   hover:'rgba(120,74,30,0.055)',  sel:'rgba(180,83,9,0.13)' },
@@ -2276,6 +2307,14 @@
     'matcha-milk':      { bgRgb:'242,247,240', railRgb:'230,239,227', panelRgb:'236,243,234', elevRgb:'249,252,248', accent:'#15803d', accentRgb:'21,128,61',   accentFg:'#ffffff', glow:'0.10', t1:'#16261a', t2:'#3c5943', t3:'#4d6b54', line:'rgba(21,100,48,0.13)',   lineHi:'rgba(21,100,48,0.23)',   hover:'rgba(21,100,48,0.055)',  sel:'rgba(21,128,61,0.12)' },
     'nord-snow':        { bgRgb:'238,242,248', railRgb:'226,232,242', panelRgb:'232,237,245', elevRgb:'248,250,253', accent:'#2b5b9e', accentRgb:'43,91,158',   accentFg:'#ffffff', glow:'0.09', t1:'#182232', t2:'#3e4f68', t3:'#51637e', line:'rgba(46,66,98,0.13)',    lineHi:'rgba(46,66,98,0.23)',    hover:'rgba(46,66,98,0.055)',   sel:'rgba(43,91,158,0.12)' },
     'sandstone-light':  { bgRgb:'244,240,234', railRgb:'234,228,219', panelRgb:'239,234,227', elevRgb:'251,249,245', accent:'#c2410c', accentRgb:'194,65,12',   accentFg:'#ffffff', glow:'0.10', t1:'#291d16', t2:'#5c473b', t3:'#6b5649', line:'rgba(124,62,32,0.14)',   lineHi:'rgba(124,62,32,0.24)',   hover:'rgba(124,62,32,0.055)',  sel:'rgba(194,65,12,0.12)' },
+    'oat-linen':        { bgRgb:'244,241,234', railRgb:'234,229,220', panelRgb:'239,235,227', elevRgb:'250,248,244', accent:'#7c6d5c', accentRgb:'124,109,92',  accentFg:'#ffffff', glow:'0.07', t1:'#26221d', t2:'#544c42', t3:'#665d52', line:'rgba(92,80,66,0.12)',    lineHi:'rgba(92,80,66,0.21)',    hover:'rgba(92,80,66,0.05)',    sel:'rgba(124,109,92,0.12)' },
+    'mist-celadon':     { bgRgb:'239,243,241', railRgb:'228,235,232', panelRgb:'234,239,236', elevRgb:'248,250,249', accent:'#4f776c', accentRgb:'79,119,108',  accentFg:'#ffffff', glow:'0.07', t1:'#1b2623', t2:'#425650', t3:'#546962', line:'rgba(58,86,78,0.12)',    lineHi:'rgba(58,86,78,0.21)',    hover:'rgba(58,86,78,0.05)',    sel:'rgba(79,119,108,0.12)' },
+    'cloud-slate':      { bgRgb:'239,242,246', railRgb:'228,233,240', panelRgb:'234,238,243', elevRgb:'248,250,252', accent:'#526d8a', accentRgb:'82,109,138',  accentFg:'#ffffff', glow:'0.07', t1:'#1c242e', t2:'#435161', t3:'#566475', line:'rgba(60,78,98,0.12)',    lineHi:'rgba(60,78,98,0.21)',    hover:'rgba(60,78,98,0.05)',    sel:'rgba(82,109,138,0.12)' },
+    'ash-rose':         { bgRgb:'245,240,240', railRgb:'235,227,228', panelRgb:'240,233,234', elevRgb:'250,247,247', accent:'#8f626a', accentRgb:'143,98,106',  accentFg:'#ffffff', glow:'0.07', t1:'#2a1f21', t2:'#594649', t3:'#6b565a', line:'rgba(104,72,78,0.12)',   lineHi:'rgba(104,72,78,0.21)',   hover:'rgba(104,72,78,0.05)',   sel:'rgba(143,98,106,0.12)' },
+    'stone-alabaster':  { bgRgb:'243,243,241', railRgb:'232,232,229', panelRgb:'237,237,235', elevRgb:'250,250,249', accent:'#575d66', accentRgb:'87,93,102',   accentFg:'#ffffff', glow:'0.05', t1:'#1e2022', t2:'#4a4e54', t3:'#5d6168', line:'rgba(64,68,74,0.11)',    lineHi:'rgba(64,68,74,0.20)',    hover:'rgba(64,68,74,0.048)',   sel:'rgba(87,93,102,0.11)' },
+    'wisteria-fog':     { bgRgb:'243,241,246', railRgb:'233,229,238', panelRgb:'238,235,242', elevRgb:'250,249,252', accent:'#6e6287', accentRgb:'110,98,135',  accentFg:'#ffffff', glow:'0.07', t1:'#221e2b', t2:'#4e475e', t3:'#605873', line:'rgba(82,72,102,0.12)',   lineHi:'rgba(82,72,102,0.21)',   hover:'rgba(82,72,102,0.05)',   sel:'rgba(110,98,135,0.12)' },
+    'reed-sage':        { bgRgb:'241,244,238', railRgb:'230,235,225', panelRgb:'235,240,231', elevRgb:'249,251,247', accent:'#5f7554', accentRgb:'95,117,84',   accentFg:'#ffffff', glow:'0.07', t1:'#1e261c', t2:'#475443', t3:'#596654', line:'rgba(72,88,64,0.12)',    lineHi:'rgba(72,88,64,0.21)',    hover:'rgba(72,88,64,0.05)',    sel:'rgba(95,117,84,0.12)' },
+    'parchment-clay':   { bgRgb:'245,239,233', railRgb:'235,226,218', panelRgb:'240,232,225', elevRgb:'251,248,245', accent:'#8c6352', accentRgb:'140,99,82',   accentFg:'#ffffff', glow:'0.07', t1:'#29201c', t2:'#594941', t3:'#6b5950', line:'rgba(104,76,64,0.12)',   lineHi:'rgba(104,76,64,0.21)',   hover:'rgba(104,76,64,0.05)',   sel:'rgba(140,99,82,0.12)' },
   };
 
   const FONT_PRESETS = {
@@ -2368,6 +2407,12 @@
     const f = getEffectiveFeatures(cfg);
     if (OPT_IN_FEATURES.has(key)) return f[key] === true;
     return f[key] !== false;
+  }
+  function resolveDefaultStreamView(cfg) {
+    const s = cfg || ui.snap?.settings;
+    const raw = String(s?.defaultStreamView || 'auto').trim().toLowerCase();
+    if (raw === 'term' || raw === 'steps' || raw === 'raw') return raw;
+    return canFeature('terminalView', s) ? 'term' : 'steps';
   }
   function isDevProfile(cfg) {
     return canFeature('codeWorkspace', cfg) || canFeature('gitWorkbench', cfg) || canFeature('cliStations', cfg);
@@ -4159,6 +4204,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (panel && !isPanelVisible(panel)) panel = PANEL_REGISTRY[0];
     if (!panel) return;
     closeShSelect();
+    closeShCombo();
     closeMentionMenu();
     closeInlinePop();
     closeDateTimePicker();
@@ -7032,7 +7078,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function hasNativeTermScreen(t) {
-    if (!t || !canFeature('terminalView')) return false;
+    if (!t) return false;
+    const termAllowed = canFeature('terminalView') || String(ui.snap?.settings?.defaultStreamView || '').trim().toLowerCase() === 'term';
+    if (!termAllowed) return false;
     const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
     if (!isTerminalSt) {
       if (getRemoteTaskOwnerInfo(t) && t.st !== 'inbox') return true;
@@ -7080,8 +7128,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return override;
     }
     if (ui.rawView) return 'raw';
-    if (hasNativeTermScreen(t)) return 'term';
-    return 'steps';
+    const defView = resolveDefaultStreamView(ui.snap?.settings);
+    if (defView === 'steps') return 'steps';
+    if (defView === 'raw') return 'raw';
+    return hasNativeTermScreen(t) ? 'term' : 'steps';
   }
 
   const TERM_SLASH_COMMANDS = [
@@ -17623,6 +17673,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       d.stationOverrides = Object.keys(cleanOv).length ? cleanOv : undefined;
     }
+    const rawDsv = String(d.defaultStreamView || 'auto').trim().toLowerCase();
+    d.defaultStreamView = (rawDsv === 'term' || rawDsv === 'steps' || rawDsv === 'raw') ? rawDsv : 'auto';
     return JSON.stringify(stripZeroValues(d) || {});
   }
 
@@ -18091,6 +18143,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span style="font-size:11.5px;color:var(--text-3)">切换模式后记得点击右下角「保存并生效」；也可以直接一键套用该岗位的快捷指令模板。</span>
           <button type="button" class="btn" id="btnApplyRoleTemplates" style="height:26px;font-size:11.5px">套用当前岗位快捷模板</button>
         </div>
+
+        ${(() => {
+          const rawStreamMode = String(cfg.defaultStreamView || 'auto').trim().toLowerCase();
+          const curStreamMode = (rawStreamMode === 'term' || rawStreamMode === 'steps' || rawStreamMode === 'raw') ? rawStreamMode : 'auto';
+          const roleTitle = ROLE_META.find(r => r.id === curRole)?.title || '自定义模式';
+          const autoTargetLbl = canFeature('terminalView', cfg) ? '实时终端' : '步骤 / 对话流';
+          const forcedLbl = { term: '实时终端', steps: '步骤 / 对话流', raw: '原始日志' }[curStreamMode] || autoTargetLbl;
+          const descText = curStreamMode === 'auto'
+            ? `当前岗位「${roleTitle}」默认进入「${autoTargetLbl}」（切换岗位会自动联动；执行中仍可在任务顶部随时手动切换）`
+            : `已强制默认使用「${forcedLbl}」，不再受岗位模式影响（无原生终端的纯云端任务将自动回退步骤流；点击「跟随岗位模式」可恢复联动）`;
+          const opts = [
+            ['auto', '跟随岗位模式（推荐）'],
+            ['term', '实时终端'],
+            ['steps', '步骤 / 对话流'],
+            ['raw', '原始日志'],
+          ];
+          return `
+        <div class="s-card" style="margin-top:12px">
+          <div class="s-pane-hd" style="margin-bottom:8px">
+            <div>
+              <h4 style="font-size:13px">智能体默认输出视图</h4>
+            </div>
+          </div>
+          <div class="seg-native" role="radiogroup" aria-label="智能体默认输出视图" style="flex-wrap:wrap">
+            ${opts.map(([k, lbl]) => `<button type="button" class="${curStreamMode === k ? 'active' : ''}" data-set-default-stream-view="${k}" aria-pressed="${curStreamMode === k ? 'true' : 'false'}">${lbl}</button>`).join('')}
+          </div>
+          <div style="font-size:11.5px;color:var(--text-3);margin-top:8px;line-height:1.5">${esc(descText)}</div>
+        </div>`;
+        })()}
 
         <div class="s-card" style="margin-top:12px">
           <div class="s-pane-hd" style="margin-bottom:6px">
@@ -19116,14 +19197,45 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>`;
     } else if (ui.settingsTab === 'appearance') {
       const activeTh = resolveTheme(cfg);
+      const thFilter = ['all', 'muted', 'dark', 'light'].includes(ui.settingsThemeFilter) ? ui.settingsThemeFilter : 'all';
       const darkThemes = THEMES.filter(t => t.mode === 'dark');
       const lightThemes = THEMES.filter(t => t.mode === 'light');
-      const swHTML = t => `<button class="t-sw ${t.id === activeTh.id ? 'active' : ''}" data-set-th="${t.id}" title="${t.name}"><div class="t-sw-box"><span style="width:32%;background:${t.rail};border-right:1px solid rgba(128,128,128,0.22)"></span><span style="flex:1;background:${t.bg};position:relative"><i style="position:absolute;right:3px;bottom:3px;width:7px;height:7px;border-radius:2px;background:${t.c}"></i></span></div><span>${t.name}</span></button>`;
+      const mutedThemes = THEMES.filter(t => t.muted);
+      const orderMuted = list => [
+        ...list.filter(t => t.muted && t.curated),
+        ...list.filter(t => t.muted && !t.curated),
+      ];
+      const darkMuted = orderMuted(darkThemes);
+      const darkClassic = darkThemes.filter(t => !t.muted);
+      const lightMuted = orderMuted(lightThemes);
+      const lightClassic = lightThemes.filter(t => !t.muted);
+      const themeGroups = thFilter === 'muted'
+        ? [
+            { lbl: '低饱和 · 深色', items: darkMuted, light: false },
+            { lbl: '低饱和 · 浅色', items: lightMuted, light: true },
+          ]
+        : thFilter === 'dark'
+          ? [
+              { lbl: '低饱和 · 深色', items: darkMuted, light: false },
+              { lbl: '深色', items: darkClassic, light: false },
+            ]
+          : thFilter === 'light'
+            ? [
+                { lbl: '低饱和 · 浅色', items: lightMuted, light: true },
+                { lbl: '浅色', items: lightClassic, light: true },
+              ]
+            : [
+                { lbl: '低饱和 · 深色', items: darkMuted, light: false },
+                { lbl: '深色', items: darkClassic, light: false },
+                { lbl: '低饱和 · 浅色', items: lightMuted, light: true },
+                { lbl: '浅色', items: lightClassic, light: true },
+              ];
+      const swHTML = t => `<button type="button" class="t-sw ${t.id === activeTh.id ? 'active' : ''}${t.muted ? ' is-muted' : ''}" data-set-th="${t.id}" title="${t.name}${t.muted ? ' · 低饱和护眼' : ''}"><div class="t-sw-box"><span style="width:32%;background:${t.rail};border-right:1px solid rgba(128,128,128,0.22)"></span><span style="flex:1;background:${t.bg};position:relative"><i style="position:absolute;right:3px;bottom:3px;width:7px;height:7px;border-radius:2px;background:${t.c}"></i></span></div><span>${t.name}</span></button>`;
       pane = `
         <div class="s-pane-hd">
           <div>
             <h4>外观、毛玻璃与字体排版</h4>
-            <p>当前全局：<strong>${esc(activeTh.name)}</strong>（${activeTh.mode === 'light' ? '浅色' : '深色'}）· 低透明度自动护眼保对比，不丢草稿。</p>
+            <p>当前全局：<strong>${esc(activeTh.name)}</strong>（${activeTh.mode === 'light' ? '浅色' : '深色'}${activeTh.muted ? ' · 低饱和护眼' : ''}）· 低透明度自动护眼保对比，不丢草稿。</p>
           </div>
           <div class="seg-native">${[['dark','深色'],['light','浅色'],['system','跟随系统']].map(([k,l]) => `<button class="${cfg.colorMode===k?'active':''}" data-set-cm="${k}">${l}</button>`).join('')}</div>
         </div>
@@ -19144,10 +19256,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         <div class="s-sec">
           <h4><span>精选主题（共 ${THEMES.length} 套 · 深色 ${darkThemes.length} / 浅色 ${lightThemes.length}）</span><div style="display:flex;gap:6px;align-items:center"><span style="font-size:11px;font-weight:400;color:var(--text-3)">强调色</span><input type="color" id="setAccentPick" value="${esc(cfg.customAccent || activeTh.c)}" style="width:26px;height:20px;border:none;background:none;cursor:pointer" /><button class="sb-mini-act" id="btnResetAccent">还原默认</button></div></h4>
-          <div class="theme-group-lbl">深色系 · ${darkThemes.length} 套</div>
-          <div class="theme-grid">${darkThemes.map(swHTML).join('')}</div>
-          <div class="theme-group-lbl" style="margin-top:6px">浅色系 · ${lightThemes.length} 套</div>
-          <div class="theme-grid light-row">${lightThemes.map(swHTML).join('')}</div>
+          <div class="theme-filter-bar">
+            <div class="seg-native theme-filter-seg" role="tablist" aria-label="主题筛选">
+              ${[
+                ['all', `全部 (${THEMES.length})`],
+                ['muted', `低饱和护眼 (${mutedThemes.length})`],
+                ['dark', `深色 (${darkThemes.length})`],
+                ['light', `浅色 (${lightThemes.length})`],
+              ].map(([k, l]) => `<button type="button" class="${thFilter === k ? 'active' : ''}" data-set-th-filter="${k}">${l}</button>`).join('')}
+            </div>
+          </div>
+          ${themeGroups.filter(g => g.items.length).map((g, idx) => `
+            <div class="theme-group-lbl"${idx > 0 ? ' style="margin-top:6px"' : ''}>${g.lbl} · ${g.items.length} 套</div>
+            <div class="theme-grid${g.light ? ' light-row' : ''}">${g.items.map(swHTML).join('')}</div>
+          `).join('')}
         </div>
         <div class="s-sec">
           <h4>字体与排版（全局统一，中英数字一体）</h4>
@@ -20037,6 +20159,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   async function saveCurrentSettings(mutate) {
     if (!ui.snap?.settings) return false;
     const seq = ++ui.saveSeq;
+    const prevStreamView = String(ui.snap.settings.defaultStreamView || 'auto').trim().toLowerCase() || 'auto';
+    const prevEffectiveStreamView = resolveDefaultStreamView(ui.snap.settings);
     const modalOpen = $('#settingsModal').classList.contains('open');
     const prevDraft = (modalOpen && ui.settingsDraft) ? JSON.parse(JSON.stringify(ui.settingsDraft)) : null;
     const next = (modalOpen && ui.settingsDraft)
@@ -20051,6 +20175,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     try {
       const snap = await callBackend('saveSettings', next);
       if (seq !== ui.saveSeq) return false;
+      const nextStreamView = String(snap?.settings?.defaultStreamView || 'auto').trim().toLowerCase() || 'auto';
+      const nextEffectiveStreamView = resolveDefaultStreamView(snap?.settings);
+      if (nextStreamView !== prevStreamView || nextEffectiveStreamView !== prevEffectiveStreamView) {
+        ui.streamViewByTask = {};
+        ui.rawView = false;
+        ui.lastFocusSig = '';
+      }
       if ($('#settingsModal').classList.contains('open')) {
         const ae = document.activeElement;
         const typingInSettings = ae && ae.closest?.('#settingsPane') && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA');
@@ -21054,7 +21185,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         w.querySelector('.rv-rel-trigger')?.setAttribute('aria-expanded', 'false');
       });
     }
-    if ((ui.sortPanelOpen || ui.filterPanelOpen) && !e.target.closest('.sb-filter-bar, #shSelectPop')) {
+    if ((ui.sortPanelOpen || ui.filterPanelOpen) && !e.target.closest('.sb-filter-bar, #shSelectPop, #shComboPop')) {
       closeSidebarPopovers();
     }
     const id = e.target.id;
@@ -25361,13 +25492,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       renderSettingsModal();
       return;
     }
+    const streamViewBtn = e.target.closest('[data-set-default-stream-view]');
+    if (streamViewBtn) {
+      captureActiveSettingsTab();
+      const rawMode = String(streamViewBtn.dataset.setDefaultStreamView || 'auto').trim().toLowerCase();
+      ui.settingsDraft.defaultStreamView = (rawMode === 'term' || rawMode === 'steps' || rawMode === 'raw') ? rawMode : 'auto';
+      renderSettingsModal();
+      return;
+    }
     if (id === 'btnApplyRoleTemplates') {
       captureActiveSettingsTab();
       const role = getRoleProfile(ui.settingsDraft);
+      const prevStreamView = String(ui.snap?.settings?.defaultStreamView || 'auto').trim().toLowerCase() || 'auto';
+      const prevEffectiveStreamView = resolveDefaultStreamView(ui.snap?.settings);
       try {
         const snap = await callBackend('applyRoleProfile', {
           roleProfile: role,
           features: ui.settingsDraft.features || getEffectiveFeatures(ui.settingsDraft),
+          defaultStreamView: ui.settingsDraft.defaultStreamView || 'auto',
           applyPromptTemplates: true,
           completeOnboarding: true,
           cloudAiProtocol: ui.settingsDraft.cloudAiProtocol || 'openai',
@@ -25377,6 +25519,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           cloudAiSystemPrompt: ui.settingsDraft.cloudAiSystemPrompt || '',
         });
         if (snap) {
+          const nextStreamView = String(snap?.settings?.defaultStreamView || 'auto').trim().toLowerCase() || 'auto';
+          const nextEffectiveStreamView = resolveDefaultStreamView(snap?.settings);
+          if (nextStreamView !== prevStreamView || nextEffectiveStreamView !== prevEffectiveStreamView) {
+            ui.streamViewByTask = {};
+            ui.rawView = false;
+            ui.lastFocusSig = '';
+          }
           setSnapshot(snap);
           ui.settingsDraft = JSON.parse(JSON.stringify(snap.settings));
           renderSettingsModal();
@@ -25802,6 +25951,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
 
+    const setThFilter = e.target.closest('[data-set-th-filter]');
+    if (setThFilter) {
+      const nextFilter = setThFilter.dataset.setThFilter;
+      if (['all', 'muted', 'dark', 'light'].includes(nextFilter) && ui.settingsThemeFilter !== nextFilter) {
+        ui.settingsThemeFilter = nextFilter;
+        renderSettingsModal();
+      }
+      return;
+    }
     const setTh = e.target.closest('[data-set-th]');
     if (setTh) {
       const t = THEMES.find(x => x.id === setTh.dataset.setTh);
@@ -34653,7 +34811,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeInlinePop();
     }
     const dtpPop = document.getElementById('dtPickerPop');
-    if (dtpPop?.classList.contains('open') && !e.target?.closest?.('#dtPickerPop, #shSelectPop, #shQuickPop, .dtp-input-wrap, [data-quick-due-btn], [data-inline-pop="due"], #btnBatchDue')) {
+    if (dtpPop?.classList.contains('open') && !e.target?.closest?.('#dtPickerPop, #shSelectPop, #shComboPop, #shQuickPop, .dtp-input-wrap, [data-quick-due-btn], [data-inline-pop="due"], #btnBatchDue')) {
       closeDateTimePicker();
     }
     const quickPop = document.getElementById('shQuickPop');
@@ -34889,6 +35047,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     closeShSelect(false);
+    try { closeShCombo(false); } catch {}
 
     const items = [];
     const htmlParts = [];
@@ -35112,6 +35271,441 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }, true);
   window.addEventListener('resize', () => { if (shSelectState.sel) closeShSelect(false); }, { passive: true });
   window.addEventListener('blur', () => { if (shSelectState.sel) closeShSelect(false); });
+
+  // =========================================================================
+  // Unified Global Custom Combobox Portal (#shComboPop) for ALL <input list="...">
+  // =========================================================================
+  function upgradeShComboInput(inp) {
+    if (!inp || inp.tagName !== 'INPUT') return '';
+    const rawList = inp.getAttribute('list');
+    if (rawList) {
+      inp.dataset.shList = rawList;
+      inp.removeAttribute('list');
+    }
+    const listId = String(inp.dataset.shList || '').trim();
+    if (!listId) return '';
+    if (!inp.classList.contains('sh-combo-inp')) {
+      inp.classList.add('sh-combo-inp');
+      inp.setAttribute('autocomplete', 'off');
+      inp.setAttribute('role', 'combobox');
+      inp.setAttribute('aria-autocomplete', 'list');
+      if (!inp.hasAttribute('aria-expanded')) inp.setAttribute('aria-expanded', 'false');
+    }
+    return listId;
+  }
+
+  function upgradeShComboInputs(root) {
+    (root || document).querySelectorAll('input[list], input[data-sh-list]').forEach(upgradeShComboInput);
+  }
+
+  function isShComboTrigger(el) {
+    return Boolean(
+      el &&
+      el.tagName === 'INPUT' &&
+      (el.hasAttribute('list') || el.hasAttribute('data-sh-list') || el.classList.contains('sh-combo-inp'))
+    );
+  }
+
+  function readShComboOptions(inp) {
+    const listId = upgradeShComboInput(inp);
+    if (!listId) return [];
+    const dl = document.getElementById(listId);
+    if (!dl) return [];
+    const seen = new Set();
+    const opts = [];
+    dl.querySelectorAll('option').forEach((opt, idx) => {
+      const value = String(opt.value || '').trim();
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      const rawLabel = String(opt.getAttribute('label') || opt.textContent || '').trim();
+      const sub = rawLabel && rawLabel !== value ? rawLabel : '';
+      opts.push({
+        value,
+        sub,
+        disabled: Boolean(opt.disabled),
+        order: idx,
+      });
+    });
+    return opts;
+  }
+
+  function ensureShComboPop() {
+    if (shComboState.pop && shComboState.pop.isConnected) return shComboState.pop;
+    const pop = document.createElement('div');
+    pop.id = 'shComboPop';
+    pop.className = 'sh-sel-pop sh-combo-pop';
+    pop.setAttribute('role', 'listbox');
+    pop.setAttribute('aria-hidden', 'true');
+    pop.addEventListener('mousedown', e => {
+      shComboState.pointerDownInside = true;
+      const btn = e.target.closest?.('.sh-sel-opt');
+      if (!btn) {
+        // Allow native scrollbar thumb dragging without blocking default.
+        e.stopPropagation();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (btn.disabled) return;
+      const idx = Number(btn.dataset.shComboIdx);
+      if (Number.isInteger(idx) && idx >= 0) commitShComboOption(idx);
+    });
+    pop.addEventListener('click', e => {
+      e.stopPropagation();
+      if (e.target.closest?.('.sh-sel-opt')) e.preventDefault();
+    });
+    pop.addEventListener('mousemove', e => {
+      const btn = e.target.closest?.('.sh-sel-opt');
+      if (!btn || btn.disabled) return;
+      const idx = Number(btn.dataset.shComboIdx);
+      if (Number.isInteger(idx) && idx !== shComboState.activeIdx) setShComboActive(idx, false);
+    });
+    document.body.appendChild(pop);
+    shComboState.pop = pop;
+    return pop;
+  }
+
+  function setShComboActive(idx, scrollIntoView = true) {
+    const pop = shComboState.pop;
+    if (!pop) return;
+    const btns = [...pop.querySelectorAll('.sh-sel-opt')];
+    btns.forEach(b => {
+      b.classList.remove('is-active', 'active');
+    });
+    shComboState.activeIdx = idx;
+    if (idx < 0) return;
+    const target = btns.find(b => Number(b.dataset.shComboIdx) === idx);
+    if (target) {
+      target.classList.add('is-active', 'active');
+      if (scrollIntoView) target.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function moveShComboActive(delta) {
+    const items = shComboState.items;
+    if (!items.length) return;
+    const enabledIds = items.filter(it => !it.disabled).map(it => it.idx);
+    if (!enabledIds.length) return;
+    const curPos = enabledIds.indexOf(shComboState.activeIdx);
+    const nextPos = curPos < 0
+      ? (delta > 0 ? 0 : enabledIds.length - 1)
+      : (curPos + delta + enabledIds.length) % enabledIds.length;
+    setShComboActive(enabledIds[nextPos], true);
+  }
+
+  function closeShCombo(refocus = false) {
+    const prevInp = shComboState.inp;
+    if (prevInp) {
+      prevInp.classList.remove('sh-combo-open');
+      prevInp.setAttribute('aria-expanded', 'false');
+    }
+    shComboState.inp = null;
+    shComboState.items = [];
+    shComboState.activeIdx = -1;
+    const pop = shComboState.pop;
+    if (pop) {
+      pop.classList.remove('open', 'is-up', 'is-compact', 'is-mono');
+      pop.setAttribute('aria-hidden', 'true');
+    }
+    if (refocus && prevInp && prevInp.isConnected && !prevInp.disabled) {
+      shComboState.suppressFocusOpen = true;
+      try { prevInp.focus({ preventScroll: true }); } catch {}
+      setTimeout(() => { shComboState.suppressFocusOpen = false; }, 0);
+    }
+    if (prevInp) {
+      setTimeout(() => flushDeferredRenderIfIdle(), 0);
+    }
+  }
+
+  function commitShComboOption(idx) {
+    const inp = shComboState.inp;
+    const entry = shComboState.items[idx];
+    if (!inp || !inp.isConnected || !entry || entry.disabled) {
+      closeShCombo(false);
+      return;
+    }
+    const val = entry.value;
+    inp.value = val;
+    closeShCombo(false);
+    shComboState.suppressInputOpen = true;
+    try {
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    } finally {
+      shComboState.suppressInputOpen = false;
+    }
+    if (inp.isConnected && !inp.disabled) {
+      shComboState.suppressFocusOpen = true;
+      try { inp.focus({ preventScroll: true }); } catch {}
+      try { inp.setSelectionRange(val.length, val.length); } catch {}
+      setTimeout(() => { shComboState.suppressFocusOpen = false; }, 0);
+    }
+  }
+
+  function openShCombo(inp, isTyping = false) {
+    if (!inp || inp.tagName !== 'INPUT' || inp.disabled || inp.readOnly || !inp.isConnected) return;
+    const listId = upgradeShComboInput(inp);
+    if (!listId) return;
+    const rect = inp.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      closeShCombo(false);
+      return;
+    }
+    const allOpts = readShComboOptions(inp);
+    if (!allOpts.length) {
+      closeShCombo(false);
+      return;
+    }
+
+    if (shSelectState.sel) closeShSelect(false);
+    if (shComboState.inp && shComboState.inp !== inp) {
+      shComboState.inp.classList.remove('sh-combo-open');
+      shComboState.inp.setAttribute('aria-expanded', 'false');
+    }
+
+    const curVal = String(inp.value || '').trim();
+    const curLower = curVal.toLowerCase();
+    const exactMatch = curVal !== '' && allOpts.some(o => o.value.toLowerCase() === curLower);
+
+    let matched = allOpts;
+    if (curVal && (isTyping || !exactMatch)) {
+      const scored = allOpts
+        .map(o => {
+          const exactBoost = o.value.toLowerCase() === curLower ? 5 : 0;
+          const s1 = shSelectFuzzyMatch(curVal, o.value, o.sub);
+          const s2 = o.sub ? shSelectFuzzyMatch(curVal, o.sub, o.value) : 0;
+          const score = Math.max(exactBoost, s1, s2);
+          return { ...o, score };
+        })
+        .filter(o => o.score > 0)
+        .sort((a, b) => (b.score - a.score) || (a.order - b.order));
+      if (scored.length) {
+        matched = scored;
+      } else if (isTyping) {
+        closeShCombo(false);
+        return;
+      }
+    }
+
+    const pop = ensureShComboPop();
+    const items = [];
+    const htmlParts = [];
+    for (const o of matched) {
+      const idx = items.length;
+      const isSelected = curLower !== '' && o.value.toLowerCase() === curLower;
+      items.push({ idx, value: o.value, sub: o.sub, disabled: o.disabled, selected: isSelected });
+      const subHtml = o.sub ? `<span class="sh-sel-sub">${esc(o.sub)}</span>` : '';
+      const titleText = o.sub ? `${o.value} — ${o.sub}` : o.value;
+      htmlParts.push(
+        `<button type="button" class="sh-sel-opt${isSelected ? ' is-selected' : ''}" role="option" aria-selected="${isSelected ? 'true' : 'false'}" data-sh-combo-idx="${idx}" title="${esc(titleText)}"${o.disabled ? ' disabled' : ''}>` +
+        `<span class="sh-sel-opt-main"><span class="sh-sel-lbl">${esc(o.value)}</span>${subHtml}</span>${SH_SEL_CHK_SVG}</button>`
+      );
+    }
+    if (!items.length) {
+      closeShCombo(false);
+      return;
+    }
+
+    const isCompact = inp.classList.contains('live-param-ctl') || rect.height <= 27;
+    let isMono = inp.id === 'pfModel' || inp.id === 'liveModel' || inp.id === 'autoModel' || inp.id === 'setCrModel' ||
+      inp.hasAttribute('data-ov-model') || inp.hasAttribute('data-sm-split-model');
+    if (!isMono) {
+      try {
+        isMono = /mono|consolas|courier|cascadia|jetbrains|fira/i.test(getComputedStyle(inp).fontFamily || '');
+      } catch {}
+    }
+
+    pop.classList.toggle('is-compact', isCompact);
+    pop.classList.toggle('is-mono', isMono);
+    pop.innerHTML = htmlParts.join('');
+
+    const minW = Math.max(Math.round(rect.width), isCompact ? 148 : 180);
+    const maxW = Math.min(480, window.innerWidth - 16);
+    pop.style.minWidth = `${minW}px`;
+    pop.style.maxWidth = `${maxW}px`;
+    pop.style.width = '';
+    pop.style.maxHeight = 'none';
+    pop.style.visibility = 'hidden';
+    pop.classList.add('open');
+
+    const popW = Math.min(Math.max(pop.offsetWidth, minW), maxW);
+    pop.style.width = `${Math.round(popW)}px`;
+    const naturalH = pop.scrollHeight + 2;
+    const spaceBelow = window.innerHeight - rect.bottom - 10;
+    const spaceAbove = rect.top - 10;
+    const openUp = spaceBelow < Math.min(naturalH, 180) && spaceAbove > spaceBelow;
+    const maxAvailH = Math.max(96, Math.min(240, Math.floor((openUp ? spaceAbove : spaceBelow) - 4)));
+    pop.style.maxHeight = `${maxAvailH}px`;
+    const finalH = Math.min(naturalH, maxAvailH);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8));
+    const top = openUp ? Math.max(8, rect.top - finalH - 6) : Math.min(window.innerHeight - finalH - 8, rect.bottom + 6);
+
+    pop.classList.toggle('is-up', openUp);
+    pop.style.left = `${Math.round(left)}px`;
+    if (openUp) {
+      pop.style.top = 'auto';
+      pop.style.bottom = `${Math.max(8, Math.round(window.innerHeight - rect.top + 6))}px`;
+    } else {
+      pop.style.bottom = '';
+      pop.style.top = `${Math.round(top)}px`;
+    }
+    pop.style.visibility = '';
+    pop.setAttribute('aria-hidden', 'false');
+
+    shComboState.inp = inp;
+    shComboState.items = items;
+    inp.classList.add('sh-combo-open');
+    inp.setAttribute('aria-expanded', 'true');
+
+    const selIdx = items.findIndex(it => it.selected && !it.disabled);
+    if (isTyping && curVal) {
+      const firstIdx = items.findIndex(it => !it.disabled);
+      setShComboActive(firstIdx, false);
+      pop.scrollTop = 0;
+    } else if (selIdx >= 0) {
+      setShComboActive(selIdx, false);
+      const selBtn = pop.querySelector(`.sh-sel-opt[data-sh-combo-idx="${selIdx}"]`);
+      if (selBtn) selBtn.scrollIntoView({ block: 'center' });
+    } else {
+      setShComboActive(-1, false);
+      pop.scrollTop = 0;
+    }
+  }
+
+  // Upgrade any existing <input list="..."> on boot so native datalist popup/caret never appears
+  upgradeShComboInputs(document);
+
+  document.addEventListener('mousedown', e => {
+    const target = e.target;
+    if (shComboState.pop && shComboState.pop.classList.contains('open') && target && shComboState.pop.contains(target)) {
+      return;
+    }
+    const comboInp = target?.closest?.('input[list], input[data-sh-list], input.sh-combo-inp');
+    if (comboInp && !comboInp.disabled && !comboInp.readOnly) {
+      upgradeShComboInput(comboInp);
+      if (e.button === 0) {
+        const isAlreadyOpen = shComboState.inp === comboInp && shComboState.pop?.classList.contains('open');
+        if (isAlreadyOpen) {
+          const rect = comboInp.getBoundingClientRect();
+          const caretZone = comboInp.classList.contains('live-param-ctl') ? 22 : 28;
+          if (rect.right - e.clientX <= caretZone) {
+            e.preventDefault();
+            closeShCombo(false);
+          }
+        } else {
+          openShCombo(comboInp, false);
+        }
+      }
+      return;
+    }
+    if (shComboState.inp) {
+      closeShCombo(false);
+    }
+  }, true);
+
+  window.addEventListener('mouseup', () => {
+    if (shComboState.pointerDownInside) {
+      setTimeout(() => { shComboState.pointerDownInside = false; }, 0);
+    }
+  });
+
+  document.addEventListener('focusin', e => {
+    const target = e.target;
+    if (!isShComboTrigger(target)) return;
+    upgradeShComboInput(target);
+    if (shComboState.suppressFocusOpen) return;
+    if (shComboState.inp === target && shComboState.pop?.classList.contains('open')) return;
+    openShCombo(target, false);
+  });
+
+  document.addEventListener('focusout', e => {
+    if (!shComboState.inp || e.target !== shComboState.inp) return;
+    if (shComboState.pointerDownInside) return;
+    const next = e.relatedTarget;
+    if (next && shComboState.pop && shComboState.pop.contains(next)) return;
+    closeShCombo(false);
+  });
+
+  document.addEventListener('input', e => {
+    if (shComboState.suppressInputOpen || e.isComposing) return;
+    const target = e.target;
+    if (!isShComboTrigger(target)) return;
+    upgradeShComboInput(target);
+    if (document.activeElement !== target) return;
+    openShCombo(target, true);
+  });
+
+  document.addEventListener('compositionend', e => {
+    const target = e.target;
+    if (!isShComboTrigger(target)) return;
+    upgradeShComboInput(target);
+    if (document.activeElement !== target) return;
+    openShCombo(target, true);
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (shComboState.inp && shComboState.pop?.classList.contains('open')) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        closeShCombo(false);
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveShComboActive(1);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveShComboActive(-1);
+        return;
+      }
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const active = shComboState.activeIdx >= 0 ? shComboState.items[shComboState.activeIdx] : null;
+        if (active && !active.disabled) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          commitShComboOption(shComboState.activeIdx);
+        } else {
+          closeShCombo(false);
+        }
+        return;
+      }
+      if (e.key === 'Tab') {
+        closeShCombo(false);
+        return;
+      }
+      return;
+    }
+    const target = e.target;
+    if (isShComboTrigger(target) && !target.disabled && !target.readOnly) {
+      upgradeShComboInput(target);
+      if (!e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        e.stopPropagation();
+        openShCombo(target, false);
+        if (shComboState.items.length && shComboState.activeIdx < 0) {
+          moveShComboActive(e.key === 'ArrowDown' ? 1 : -1);
+        }
+      }
+    }
+  }, true);
+
+  document.addEventListener('scroll', e => {
+    if (!shComboState.inp) return;
+    if (e.target === shComboState.pop || shComboState.pop?.contains?.(e.target)) return;
+    if (e.target === document || e.target === document.documentElement || e.target?.contains?.(shComboState.inp)) {
+      closeShCombo(false);
+    }
+  }, true);
+  window.addEventListener('resize', () => { if (shComboState.inp) closeShCombo(false); }, { passive: true });
+  window.addEventListener('blur', () => { if (shComboState.inp) closeShCombo(false); });
 
   // Floating File Path Quick-Action Bar (#4: Open / Reveal in Explorer / Copy Path)
   const pathActState = { showTimer: 0, hideTimer: 0, targetEl: null, rawPath: '', taskId: '' };
@@ -39225,7 +39819,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ensureTaskDetailHydrated, taskNeedsLazyDetail,
     saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, loadLocalSkills, getPromptTemplates, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
     isTaskOverdue, computePostponedDue, postponeOverdueTasks,
-    getRoleProfile, getEffectiveFeatures, canFeature, isDevProfile, tLbl,
+    getRoleProfile, getEffectiveFeatures, canFeature, resolveDefaultStreamView, isDevProfile, tLbl,
     ROLE_META, FEATURE_META, DEFAULT_FEATURES_BY_ROLE,
   };
   if (window.StarHelmSmart?.init) window.StarHelmSmart.init();

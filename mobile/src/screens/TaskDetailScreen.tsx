@@ -918,6 +918,7 @@ export function TaskDetailScreen({
                     />
                     <Pressable
                       disabled={!canMutate || busy}
+                      hitSlop={6}
                       accessibilityLabel="标记完成"
                       onPress={() => {
                         Haptics.selectionAsync().catch(() => {});
@@ -994,6 +995,7 @@ export function TaskDetailScreen({
               <Pressable
                 key={t.key}
                 style={{ flex: 1 }}
+                hitSlop={6}
                 onPress={() => switchTab(t.key)}
               >
                 <View
@@ -1081,6 +1083,7 @@ export function TaskDetailScreen({
                     </View>
                     <Pressable
                       disabled={!online || busy}
+                      hitSlop={6}
                       onPress={onOpenCheckpoint}
                       style={[
                         styles.splitMiniBtn,
@@ -1638,6 +1641,7 @@ export function TaskDetailScreen({
                             {yxCount > 0 && (
                               <Pressable
                                 disabled={!online || refreshingSplit}
+                                hitSlop={6}
                                 onPress={onRefreshSplitChildren}
                                 style={[styles.splitMiniBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
                               >
@@ -1650,6 +1654,7 @@ export function TaskDetailScreen({
                             {aiSplitEnabled && (
                               <Pressable
                                 disabled={!online}
+                                hitSlop={6}
                                 onPress={onOpenSplit}
                                 style={[styles.splitMiniBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
                               >
@@ -1724,6 +1729,7 @@ export function TaskDetailScreen({
                                     </Text>
                                     <Pressable
                                       disabled={!online || busy}
+                                      hitSlop={6}
                                       onPress={() => onRetrySplitChild(ch.id)}
                                       style={[styles.splitMiniBtn, { backgroundColor: theme.card, borderColor: theme.errBorder }]}
                                     >
@@ -1952,6 +1958,7 @@ export function TaskDetailScreen({
                   {online && onFetchTaskMeta ? (
                     <Pressable
                       disabled={loadingMeta}
+                      hitSlop={6}
                       onPress={() => void onFetchTaskMeta(task.id, true)}
                       style={[styles.splitMiniBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
                     >
@@ -2375,7 +2382,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingTop: 8,
     paddingBottom: 8,
     gap: 8,
@@ -2398,8 +2405,8 @@ const styles = StyleSheet.create({
   },
   quickCompleteIconBtn: {
     width: 40,
-    height: 36,
-    borderRadius: RADIUS.md,
+    height: 35,
+    borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2427,7 +2434,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
     maxWidth: '100%',
   },
   attrKey: { fontSize: 11, fontWeight: '600' },
@@ -2446,7 +2452,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 3.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   subMetaRow: {
     flexDirection: 'row',
@@ -2480,7 +2485,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   commentTextInput: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 11,
     paddingVertical: 8,
@@ -2519,7 +2524,7 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   pinnedActionsWrap: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingBottom: 9,
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 8,
@@ -2528,8 +2533,8 @@ const styles = StyleSheet.create({
     flex: 1,
     position: 'relative',
   },
-  body: { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 64, gap: 12 },
-  readingCanvas: { paddingHorizontal: 6, paddingTop: 2, gap: 10 },
+  body: { paddingHorizontal: 14, paddingTop: 8, paddingBottom: 64, gap: 12 },
+  readingCanvas: { paddingHorizontal: 2, paddingTop: 2, gap: 10 },
   canvasBodyDivider: {
     marginTop: 4,
     paddingTop: 10,
@@ -2557,7 +2562,7 @@ const styles = StyleSheet.create({
   reworkBox: { flexDirection: 'row', gap: 8, alignItems: 'center' },
   reworkInput: {
     flex: 1,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     height: 36,
@@ -2640,11 +2645,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   commentItem: { gap: 2 },
   tabBarWrap: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingTop: 6,
     paddingBottom: 6,
   },
@@ -2662,7 +2667,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 4.5,
     paddingHorizontal: 6,
-    paddingVertical: 6.5,
+    paddingVertical: 7.5,
     borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
   },
@@ -2687,13 +2692,12 @@ const styles = StyleSheet.create({
     width: 38,
     height: 38,
     borderRadius: 19,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
   input: {
     flex: 1,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 18,
     paddingHorizontal: 14,
     paddingVertical: 9,
@@ -2715,6 +2719,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 9,
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });

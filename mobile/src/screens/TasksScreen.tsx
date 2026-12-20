@@ -70,21 +70,49 @@ const SOURCE_FILTER_OPTIONS: ReadonlyArray<{ id: SourceFilter; label: string }> 
   { id: 'dida365', label: '滴答' },
 ];
 
-const PRIORITY_FILTER_OPTIONS: ReadonlyArray<{ val: number | null; label: string; color?: string }> = [
+type PriorityTone = 'err' | 'high' | 'warn' | 'accent' | 'muted';
+
+const PRIORITY_FILTER_OPTIONS: ReadonlyArray<{
+  val: number | null;
+  label: string;
+  tone?: PriorityTone;
+}> = [
   { val: null, label: '全部' },
-  { val: 5, label: '紧急 (5)', color: '#E5534B' },
-  { val: 4, label: '高 (4)', color: '#F97316' },
-  { val: 3, label: '中 (3)', color: '#E3A018' },
-  { val: 1, label: '低 (1)', color: '#4C8DFF' },
+  { val: 5, label: '紧急 (5)', tone: 'err' },
+  { val: 4, label: '高 (4)', tone: 'high' },
+  { val: 3, label: '中 (3)', tone: 'warn' },
+  { val: 1, label: '低 (1)', tone: 'accent' },
 ];
 
-const BATCH_PRIORITY_OPTIONS: ReadonlyArray<{ val: number; label: string; color: string }> = [
-  { val: 5, label: '紧急 (5)', color: '#E5534B' },
-  { val: 4, label: '高优先级 (4)', color: '#F97316' },
-  { val: 3, label: '中优先级 (3)', color: '#E3A018' },
-  { val: 1, label: '低优先级 (1)', color: '#4C8DFF' },
-  { val: 0, label: '无优先级 (0)', color: '#8E95A4' },
+const BATCH_PRIORITY_OPTIONS: ReadonlyArray<{
+  val: number;
+  label: string;
+  tone: PriorityTone;
+}> = [
+  { val: 5, label: '紧急 (5)', tone: 'err' },
+  { val: 4, label: '高优先级 (4)', tone: 'high' },
+  { val: 3, label: '中优先级 (3)', tone: 'warn' },
+  { val: 1, label: '低优先级 (1)', tone: 'accent' },
+  { val: 0, label: '无优先级 (0)', tone: 'muted' },
 ];
+
+function resolvePriorityPalette(
+  tone: PriorityTone | undefined,
+  theme: ThemePalette,
+): { color: string; softBg: string; border: string } | null {
+  if (!tone) return null;
+  if (tone === 'err') return { color: theme.err, softBg: theme.errSoft, border: theme.errBorder };
+  if (tone === 'high') {
+    return {
+      color: theme.mode === 'dark' ? '#FB923C' : '#C2410C',
+      softBg: theme.warnSoft,
+      border: theme.warnBorder,
+    };
+  }
+  if (tone === 'warn') return { color: theme.warn, softBg: theme.warnSoft, border: theme.warnBorder };
+  if (tone === 'accent') return { color: theme.accent, softBg: theme.accentSoft, border: theme.accentBorder };
+  return { color: theme.text3, softBg: theme.sub, border: theme.border };
+}
 
 interface TasksScreenProps {
   theme: ThemePalette;
@@ -233,8 +261,7 @@ function TaskDragGrip({
       style={[
         subtle ? styles.dragGripSubtle : styles.dragGrip,
         {
-          backgroundColor: subtle ? 'transparent' : theme.sub,
-          borderColor: subtle ? theme.border : theme.border,
+          backgroundColor: theme.sub,
           opacity: disabled ? 0.35 : subtle ? 0.72 : 1,
         },
       ]}
@@ -427,7 +454,6 @@ const SwipeableTaskRow = React.memo(function SwipeableTaskRow({
                 styles.swipeActionBtn,
                 {
                   backgroundColor: act.bg,
-                  borderColor: act.border,
                 },
               ]}
             >
@@ -622,8 +648,8 @@ export const TasksScreen = React.memo(function TasksScreen({
 
   const showBatchActionBar = (selectMode || selectedIds.size > 0) && selectedTaskList.length > 0 && !dragTasks;
   const listBottomPadding = showBatchActionBar
-    ? baseDockBottom + 148
-    : baseDockBottom + 86;
+    ? Math.max(baseDockBottom + 148, 192 + Math.max(insets.bottom, 0))
+    : 124 + Math.max(insets.bottom, 0);
 
   const toggleSectionCollapse = useCallback((sectionId: string) => {
     Haptics.selectionAsync().catch(() => {});
@@ -876,6 +902,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       {/* Header Row (All controls neatly aligned in 1 single row) */}
       <View style={styles.header}>
         <Pressable
+          hitSlop={6}
           onPress={() => {
             Haptics.selectionAsync().catch(() => {});
             onOpenHostSwitcher();
@@ -908,8 +935,6 @@ export const TasksScreen = React.memo(function TasksScreen({
                       {
                         backgroundColor:
                           headerSpaceCount.onlineCount > 0 ? theme.accentSoft : theme.sub,
-                        borderColor:
-                          headerSpaceCount.onlineCount > 0 ? theme.accentBorder : theme.border,
                       },
                     ]}
                   >
@@ -938,6 +963,7 @@ export const TasksScreen = React.memo(function TasksScreen({
         <View style={styles.hdActions}>
           <Pressable
             accessibilityLabel="搜索任务"
+            hitSlop={6}
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
               if (searchOpen && !query) {
@@ -954,8 +980,13 @@ export const TasksScreen = React.memo(function TasksScreen({
             <GlassSurface
               theme={theme}
               blur={false}
+              bordered={Boolean(searchOpen || query)}
               radius={RADIUS.pill}
-              style={searchOpen || query ? { borderColor: theme.accent, backgroundColor: theme.accentSoft } : undefined}
+              style={
+                searchOpen || query
+                  ? { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft }
+                  : { backgroundColor: theme.sub }
+              }
             >
               <View style={styles.iconPillInner}>
                 <Ionicons
@@ -969,6 +1000,7 @@ export const TasksScreen = React.memo(function TasksScreen({
 
           <Pressable
             disabled={!canMutate}
+            hitSlop={6}
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
               if (selectMode) exitSelectMode();
@@ -979,8 +1011,13 @@ export const TasksScreen = React.memo(function TasksScreen({
             <GlassSurface
               theme={theme}
               blur={false}
+              bordered={selectMode}
               radius={RADIUS.pill}
-              style={selectMode ? { borderColor: theme.accent } : undefined}
+              style={
+                selectMode
+                  ? { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft }
+                  : { backgroundColor: theme.sub }
+              }
             >
               <View style={styles.syncPillInner}>
                 <Ionicons
@@ -998,6 +1035,7 @@ export const TasksScreen = React.memo(function TasksScreen({
           <Pressable
             accessibilityLabel="同步来源"
             disabled={!online || syncingSources}
+            hitSlop={6}
             onPress={() => {
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
               onSyncSources();
@@ -1007,8 +1045,13 @@ export const TasksScreen = React.memo(function TasksScreen({
             <GlassSurface
               theme={theme}
               blur={false}
+              bordered={syncingSources}
               radius={RADIUS.pill}
-              style={syncingSources ? { borderColor: theme.accent } : undefined}
+              style={
+                syncingSources
+                  ? { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft }
+                  : { backgroundColor: theme.sub }
+              }
             >
               <View style={styles.iconPillInner}>
                 <Ionicons
@@ -1022,6 +1065,7 @@ export const TasksScreen = React.memo(function TasksScreen({
 
           <Pressable
             disabled={!canQuickCreate}
+            hitSlop={6}
             onPress={() => {
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
               onOpenQuickCreate();
@@ -1032,7 +1076,7 @@ export const TasksScreen = React.memo(function TasksScreen({
               colors={[theme.accent, theme.accent2]}
               start={{ x: 0, y: 0 }}
               end={{ x: 1, y: 1 }}
-              style={[StyleSheet.absoluteFill, { borderRadius: 18 }]}
+              style={[StyleSheet.absoluteFill, { borderRadius: 17 }]}
             />
             <Ionicons name="add" size={20} color={theme.accentFg} />
           </Pressable>
@@ -1046,7 +1090,7 @@ export const TasksScreen = React.memo(function TasksScreen({
             <View
               style={[
                 styles.offlineModeBadge,
-                { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                { backgroundColor: theme.accentSoft },
               ]}
             >
               <Ionicons name="mail-unread-outline" size={13} color={theme.accent} />
@@ -1062,7 +1106,7 @@ export const TasksScreen = React.memo(function TasksScreen({
             <View
               style={[
                 styles.outboxBadge,
-                { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+                { backgroundColor: theme.warnSoft },
               ]}
             >
               <Ionicons name="cloud-upload-outline" size={12.5} color={theme.warn} />
@@ -1113,6 +1157,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       <View style={styles.controlBar}>
         <Pressable
           accessibilityLabel="切换时间范围"
+          hitSlop={6}
           onPress={() => {
             Haptics.selectionAsync().catch(() => {});
             setScopeSheetOpen(true);
@@ -1121,7 +1166,8 @@ export const TasksScreen = React.memo(function TasksScreen({
             styles.scopeDropPill,
             {
               backgroundColor: timeScope !== 'all' ? theme.accentSoft : theme.sub,
-              borderColor: timeScope !== 'all' ? theme.accentBorder : theme.glassBorder,
+              borderWidth: timeScope !== 'all' ? StyleSheet.hairlineWidth : 0,
+              borderColor: timeScope !== 'all' ? theme.accentBorder : 'transparent',
             },
           ]}
         >
@@ -1163,6 +1209,7 @@ export const TasksScreen = React.memo(function TasksScreen({
             return (
               <Pressable
                 key={st.id}
+                hitSlop={6}
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
                   if (filter === st.id) {
@@ -1176,7 +1223,8 @@ export const TasksScreen = React.memo(function TasksScreen({
                   styles.statusPill,
                   {
                     backgroundColor: active ? theme.accentSoft : theme.sub,
-                    borderColor: active ? theme.accentBorder : theme.glassBorder,
+                    borderWidth: active ? StyleSheet.hairlineWidth : 0,
+                    borderColor: active ? theme.accentBorder : 'transparent',
                   },
                 ]}
               >
@@ -1206,6 +1254,7 @@ export const TasksScreen = React.memo(function TasksScreen({
 
         <Pressable
           accessibilityLabel="筛选与排序"
+          hitSlop={6}
           onPress={() => {
             Haptics.selectionAsync().catch(() => {});
             setFilterSheetOpen(true);
@@ -1214,7 +1263,8 @@ export const TasksScreen = React.memo(function TasksScreen({
             styles.filterBtn,
             {
               backgroundColor: activeFilterCount > 0 ? theme.accentSoft : theme.sub,
-              borderColor: activeFilterCount > 0 ? theme.accentBorder : theme.glassBorder,
+              borderWidth: activeFilterCount > 0 ? StyleSheet.hairlineWidth : 0,
+              borderColor: activeFilterCount > 0 ? theme.accentBorder : 'transparent',
             },
           ]}
         >
@@ -1403,7 +1453,6 @@ export const TasksScreen = React.memo(function TasksScreen({
                           styles.bucketPostponeBtn,
                           {
                             backgroundColor: theme.errSoft,
-                            borderColor: theme.errBorder,
                             opacity: postponingBatch ? 0.6 : 1,
                           },
                         ]}
@@ -1694,7 +1743,6 @@ export const TasksScreen = React.memo(function TasksScreen({
                                   styles.postponeChip,
                                   {
                                     backgroundColor: theme.errSoft,
-                                    borderColor: theme.errBorder,
                                   },
                                 ]}
                               >
@@ -1768,6 +1816,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                             {!isMultiMode && isDispatchable && (
                               <Pressable
                                 disabled={!online}
+                                hitSlop={6}
                                 style={[
                                   styles.dispatchPill,
                                   { backgroundColor: theme.accentSoft, opacity: online ? 1 : 0.4 },
@@ -2145,7 +2194,8 @@ export const TasksScreen = React.memo(function TasksScreen({
                   styles.sheetOptRow,
                   {
                     backgroundColor: active ? theme.accentSoft : theme.sub,
-                    borderColor: active ? theme.accentBorder : theme.border,
+                    borderWidth: active ? StyleSheet.hairlineWidth : 0,
+                    borderColor: active ? theme.accentBorder : 'transparent',
                   },
                 ]}
               >
@@ -2200,7 +2250,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                   }}
                   style={[
                     styles.sortDirPill,
-                    { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                    { backgroundColor: theme.accentSoft },
                   ]}
                 >
                   <Ionicons
@@ -2234,7 +2284,8 @@ export const TasksScreen = React.memo(function TasksScreen({
                         styles.sheetChip,
                         {
                           backgroundColor: active ? theme.accentSoft : theme.sub,
-                          borderColor: active ? theme.accentBorder : theme.border,
+                          borderWidth: active ? StyleSheet.hairlineWidth : 0,
+                          borderColor: active ? theme.accentBorder : 'transparent',
                         },
                       ]}
                     >
@@ -2273,7 +2324,8 @@ export const TasksScreen = React.memo(function TasksScreen({
                         styles.sheetChip,
                         {
                           backgroundColor: active ? theme.accentSoft : theme.sub,
-                          borderColor: active ? theme.accentBorder : theme.border,
+                          borderWidth: active ? StyleSheet.hairlineWidth : 0,
+                          borderColor: active ? theme.accentBorder : 'transparent',
                         },
                       ]}
                     >
@@ -2298,6 +2350,7 @@ export const TasksScreen = React.memo(function TasksScreen({
               <View style={styles.sheetChipGrid}>
                 {PRIORITY_FILTER_OPTIONS.map(opt => {
                   const active = filterState.priority === opt.val;
+                  const pal = resolvePriorityPalette(opt.tone, theme);
                   return (
                     <Pressable
                       key={String(opt.val)}
@@ -2308,17 +2361,18 @@ export const TasksScreen = React.memo(function TasksScreen({
                       style={[
                         styles.sheetChip,
                         {
-                          backgroundColor: active ? (opt.color ? `${opt.color}22` : theme.accentSoft) : theme.sub,
-                          borderColor: active ? (opt.color || theme.accentBorder) : theme.border,
+                          backgroundColor: active ? (pal ? pal.softBg : theme.accentSoft) : theme.sub,
+                          borderWidth: active ? StyleSheet.hairlineWidth : 0,
+                          borderColor: active ? (pal ? pal.border : theme.accentBorder) : 'transparent',
                         },
                       ]}
                     >
-                      {opt.color ? (
-                        <View style={[styles.prioMiniDot, { backgroundColor: opt.color }]} />
+                      {pal ? (
+                        <View style={[styles.prioMiniDot, { backgroundColor: pal.color }]} />
                       ) : null}
                       <Text
                         style={{
-                          color: active ? (opt.color || theme.accent) : theme.text2,
+                          color: active ? (pal ? pal.color : theme.accent) : theme.text2,
                           fontSize: 12.5,
                           fontWeight: active ? '700' : '500',
                         }}
@@ -2344,7 +2398,8 @@ export const TasksScreen = React.memo(function TasksScreen({
                     styles.sheetChip,
                     {
                       backgroundColor: filterState.pinnedOnly ? theme.accentSoft : theme.sub,
-                      borderColor: filterState.pinnedOnly ? theme.accentBorder : theme.border,
+                      borderWidth: filterState.pinnedOnly ? StyleSheet.hairlineWidth : 0,
+                      borderColor: filterState.pinnedOnly ? theme.accentBorder : 'transparent',
                     },
                   ]}
                 >
@@ -2373,7 +2428,8 @@ export const TasksScreen = React.memo(function TasksScreen({
                     styles.sheetChip,
                     {
                       backgroundColor: filterState.overdueOnly ? theme.errSoft : theme.sub,
-                      borderColor: filterState.overdueOnly ? theme.errBorder : theme.border,
+                      borderWidth: filterState.overdueOnly ? StyleSheet.hairlineWidth : 0,
+                      borderColor: filterState.overdueOnly ? theme.errBorder : 'transparent',
                     },
                   ]}
                 >
@@ -2403,7 +2459,7 @@ export const TasksScreen = React.memo(function TasksScreen({
               Haptics.selectionAsync().catch(() => {});
               setFilterState({ ...DEFAULT_TASK_FILTER_STATE });
             }}
-            style={[styles.sheetFootReset, { backgroundColor: theme.sub, borderColor: theme.border }]}
+            style={[styles.sheetFootReset, { backgroundColor: theme.sub }]}
           >
             <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>重置筛选</Text>
           </Pressable>
@@ -2424,37 +2480,40 @@ export const TasksScreen = React.memo(function TasksScreen({
         onClose={() => setBatchPrioSheetOpen(false)}
       >
         <View style={{ gap: 8, paddingBottom: 8 }}>
-          {BATCH_PRIORITY_OPTIONS.map(opt => (
-            <Pressable
-              key={opt.val}
-              disabled={batchBusy}
-              onPress={async () => {
-                if (!onBatchSetPriority || batchBusy) return;
-                setBatchPrioSheetOpen(false);
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                setBatchBusy(true);
-                try {
-                  await onBatchSetPriority(
-                    selectedTaskList.map(t => t.id),
-                    opt.val,
-                  );
-                  exitSelectMode();
-                } finally {
-                  setBatchBusy(false);
-                }
-              }}
-              style={[
-                styles.sheetOptRow,
-                { backgroundColor: theme.sub, borderColor: theme.border },
-              ]}
-            >
-              <View style={[styles.prioMiniDot, { backgroundColor: opt.color, width: 10, height: 10, borderRadius: 5 }]} />
-              <Text style={{ flex: 1, color: theme.text1, fontSize: 14, fontWeight: '600' }}>
-                {opt.label}
-              </Text>
-              <Ionicons name="chevron-forward" size={15} color={theme.text3} />
-            </Pressable>
-          ))}
+          {BATCH_PRIORITY_OPTIONS.map(opt => {
+            const pal = resolvePriorityPalette(opt.tone, theme)!;
+            return (
+              <Pressable
+                key={opt.val}
+                disabled={batchBusy}
+                onPress={async () => {
+                  if (!onBatchSetPriority || batchBusy) return;
+                  setBatchPrioSheetOpen(false);
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                  setBatchBusy(true);
+                  try {
+                    await onBatchSetPriority(
+                      selectedTaskList.map(t => t.id),
+                      opt.val,
+                    );
+                    exitSelectMode();
+                  } finally {
+                    setBatchBusy(false);
+                  }
+                }}
+                style={[
+                  styles.sheetOptRow,
+                  { backgroundColor: theme.sub },
+                ]}
+              >
+                <View style={[styles.prioMiniDot, { backgroundColor: pal.color, width: 10, height: 10, borderRadius: 5 }]} />
+                <Text style={{ flex: 1, color: theme.text1, fontSize: 14, fontWeight: '600' }}>
+                  {opt.label}
+                </Text>
+                <Ionicons name="chevron-forward" size={15} color={theme.text3} />
+              </Pressable>
+            );
+          })}
         </View>
       </BottomSheet>
 
@@ -2506,7 +2565,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingTop: 10,
+    paddingTop: 12,
     paddingBottom: 10,
     gap: 8,
   },
@@ -2548,7 +2607,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 5,
     paddingVertical: 1.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   spaceCountText: {
     fontSize: 10.5,
@@ -2720,7 +2778,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     flexWrap: 'wrap',
     gap: 6,
-    paddingHorizontal: 14,
+    paddingHorizontal: 16,
     paddingBottom: 6,
   },
   offlineModeBadge: {
@@ -2730,7 +2788,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
     flexShrink: 1,
   },
   outboxBadge: {
@@ -2740,13 +2797,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   postponeChip: {
     paddingHorizontal: 7,
     paddingVertical: 2.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   overdueBar: {
     flexDirection: 'row',
@@ -2790,7 +2845,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   dragGripSubtle: {
     width: 28,
@@ -2798,7 +2852,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   dispatchPill: {
     flexDirection: 'row',
@@ -2820,9 +2873,9 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.24,
+    shadowOpacity: Platform.OS === 'ios' ? 0.24 : 0,
     shadowRadius: 12,
-    elevation: 8,
+    elevation: 0,
   },
   stationRailInner: {
     paddingHorizontal: 8,
@@ -2846,7 +2899,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 8,
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     minHeight: 42,
     justifyContent: 'center',
   },
@@ -2868,7 +2921,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 13,
     paddingVertical: 9,
     borderRadius: RADIUS.pill,
-    borderWidth: 1.5,
+    borderWidth: StyleSheet.hairlineWidth,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.25,
@@ -2895,7 +2948,6 @@ const styles = StyleSheet.create({
   swipeActionBtn: {
     width: 58,
     borderRadius: RADIUS.md,
-    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
@@ -2903,7 +2955,7 @@ const styles = StyleSheet.create({
   controlBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
+    paddingHorizontal: 16,
     paddingBottom: 8,
     gap: 6,
     height: 40,
@@ -2915,7 +2967,6 @@ const styles = StyleSheet.create({
     height: 31,
     paddingHorizontal: 10,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
     flexShrink: 0,
   },
   statusScrollFlex: {
@@ -2935,7 +2986,6 @@ const styles = StyleSheet.create({
     height: 31,
     paddingHorizontal: 10,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   filterBtn: {
     position: 'relative',
@@ -2945,7 +2995,6 @@ const styles = StyleSheet.create({
     width: 32,
     height: 31,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
     flexShrink: 0,
   },
   filterBadgeDot: {
@@ -2991,7 +3040,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8.5,
     paddingVertical: 3.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   emptyResetBtn: {
     paddingHorizontal: 14,
@@ -3029,7 +3077,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    borderWidth: 1,
     borderRadius: RADIUS.md,
     paddingHorizontal: 13,
     paddingVertical: 12,
@@ -3050,7 +3097,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   sheetChipGrid: {
     flexDirection: 'row',
@@ -3064,7 +3110,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: RADIUS.pill,
-    borderWidth: 1,
   },
   prioMiniDot: {
     width: 8,
@@ -3083,7 +3128,6 @@ const styles = StyleSheet.create({
     flex: 1,
     height: 42,
     borderRadius: RADIUS.md,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },

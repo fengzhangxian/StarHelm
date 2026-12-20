@@ -160,7 +160,80 @@ func TestSyncPeerProfileBackwardCompatibleJSON(t *testing.T) {
 		t.Fatalf("marshal profile: %v", err)
 	}
 	s := string(raw)
-	if strings.Contains(s, "maxConcurrency") || strings.Contains(s, "readyStations") || strings.Contains(s, "repoEntries") {
+	if strings.Contains(s, "maxConcurrency") || strings.Contains(s, "readyStations") || strings.Contains(s, "repoEntries") || strings.Contains(s, "mobileConnectEnabled") {
 		t.Fatalf("expected omitempty on zero/empty capability fields, got: %s", s)
+	}
+}
+
+func TestMobileConnectEnabledProfilePublish(t *testing.T) {
+	ctx := context.Background()
+	_, engA, _, engB, _ := setupTwoEnginesWithSharedMemoryMailbox(t, nil)
+
+	var flagMu sync.Mutex
+	connectOn := true
+	mobileConnectOn := false // peerRelayOnly mode: desktop-peer tunnel ON, Mobile Connect OFF
+
+	engA.SetConnectEnabledProvider(func() bool {
+		flagMu.Lock()
+		defer flagMu.Unlock()
+		return connectOn
+	})
+	engA.SetMobileConnectEnabledProvider(func() bool {
+		flagMu.Lock()
+		defer flagMu.Unlock()
+		return mobileConnectOn
+	})
+
+	if err := engA.publishProfileThrottled(ctx, false); err != nil {
+		t.Fatalf("publishProfileThrottled peerRelayOnly: %v", err)
+	}
+	if err := engB.SyncOnce(ctx); err != nil {
+		t.Fatalf("engB.SyncOnce #1: %v", err)
+	}
+
+	findPeerA := func() *domain.SyncPeerProfile {
+		st := engB.Status(ctx)
+		for i := range st.Peers {
+			if st.Peers[i].HostID == engA.SelfHostID() {
+				cp := st.Peers[i]
+				return &cp
+			}
+		}
+		return nil
+	}
+
+	peerA := findPeerA()
+	if peerA == nil {
+		t.Fatal("expected Host B to see Host A peer profile")
+	}
+	if peerA.ConnectEnabled == nil || !*peerA.ConnectEnabled {
+		t.Fatalf("expected peerRelayOnly host to publish ConnectEnabled=true, got %v", peerA.ConnectEnabled)
+	}
+	if peerA.MobileConnectEnabled == nil || *peerA.MobileConnectEnabled {
+		t.Fatalf("expected peerRelayOnly host to publish MobileConnectEnabled=false, got %v", peerA.MobileConnectEnabled)
+	}
+
+	// Enabling full Mobile Connect must change profile signature and republish MobileConnectEnabled=true
+	// even while ConnectEnabled remains true.
+	flagMu.Lock()
+	mobileConnectOn = true
+	flagMu.Unlock()
+
+	if err := engA.publishProfileThrottled(ctx, false); err != nil {
+		t.Fatalf("publishProfileThrottled fullConnect: %v", err)
+	}
+	if err := engB.SyncOnce(ctx); err != nil {
+		t.Fatalf("engB.SyncOnce #2: %v", err)
+	}
+
+	peerA = findPeerA()
+	if peerA == nil {
+		t.Fatal("expected Host B to see updated Host A peer profile")
+	}
+	if peerA.ConnectEnabled == nil || !*peerA.ConnectEnabled {
+		t.Fatalf("expected full-Connect host to publish ConnectEnabled=true, got %v", peerA.ConnectEnabled)
+	}
+	if peerA.MobileConnectEnabled == nil || !*peerA.MobileConnectEnabled {
+		t.Fatalf("expected full-Connect host to publish MobileConnectEnabled=true, got %v", peerA.MobileConnectEnabled)
 	}
 }

@@ -2177,6 +2177,9 @@ export function parseSyncPeerProfile(rawObj: unknown, fallbackHostId = ''): Mobi
     hostPubKey,
     online: Boolean(obj.online),
     ...(typeof obj.connectEnabled === 'boolean' ? { connectEnabled: obj.connectEnabled } : {}),
+    ...(typeof obj.mobileConnectEnabled === 'boolean'
+      ? { mobileConnectEnabled: obj.mobileConnectEnabled }
+      : {}),
     activeRuns,
     ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
     ...(readyStations !== undefined ? { readyStations } : {}),

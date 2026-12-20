@@ -138,8 +138,10 @@ func TestWave10AutoPeerRelayTunnelAndProfilePublishOnCreateSyncSpace(t *testing.
 		t.Fatalf("engB.JoinSpace: %v", err)
 	}
 
-	// Poll Host B briefly until it sees Host A's republished profile.enc with ConnectEnabled == true.
+	// Poll Host B briefly until it sees Host A's republished profile.enc with ConnectEnabled == true
+	// AND MobileConnectEnabled == false (peerRelayOnly mode).
 	var sawConnectEnabled bool
+	var sawMobileConnectDisabled bool
 	var sawRelayRoute bool
 	deadline = time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
@@ -150,6 +152,9 @@ func TestWave10AutoPeerRelayTunnelAndProfilePublishOnCreateSyncSpace(t *testing.
 				if p.ConnectEnabled != nil && *p.ConnectEnabled {
 					sawConnectEnabled = true
 				}
+				if p.MobileConnectEnabled != nil && !*p.MobileConnectEnabled {
+					sawMobileConnectDisabled = true
+				}
 				for _, rt := range p.ConnectRoutes {
 					if strings.HasPrefix(rt, relayHTTP.URL+"/h/") {
 						sawRelayRoute = true
@@ -157,14 +162,60 @@ func TestWave10AutoPeerRelayTunnelAndProfilePublishOnCreateSyncSpace(t *testing.
 				}
 			}
 		}
-		if sawConnectEnabled && sawRelayRoute {
+		if sawConnectEnabled && sawMobileConnectDisabled && sawRelayRoute {
 			break
 		}
 		time.Sleep(80 * time.Millisecond)
 	}
-	if !sawConnectEnabled || !sawRelayRoute {
-		t.Fatalf("expected Host B to see Host A ConnectEnabled=true & Relay route via profile.enc (sawConnect=%v sawRoute=%v)",
-			sawConnectEnabled, sawRelayRoute)
+	if !sawConnectEnabled || !sawMobileConnectDisabled || !sawRelayRoute {
+		t.Fatalf("expected Host B to see Host A ConnectEnabled=true, MobileConnectEnabled=false & Relay route via profile.enc (sawConnect=%v sawMobileOff=%v sawRoute=%v)",
+			sawConnectEnabled, sawMobileConnectDisabled, sawRelayRoute)
+	}
+
+	// Enabling full Mobile Connect via saveSettings must republish profile.enc with MobileConnectEnabled == true.
+	cfgEnableMobile, err := stA.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings A (enable mobile): %v", err)
+	}
+	cc := cfgEnableMobile.EffectiveConnectConfig()
+	cc.Enabled = true
+	cfgEnableMobile.Connect = &cc
+	enableRaw, _ := json.Marshal(cfgEnableMobile)
+	if _, err := svcA.Call(ctx, "saveSettings", enableRaw); err != nil {
+		t.Fatalf("saveSettings enable mobile connect: %v", err)
+	}
+	var sawMobileConnectEnabled bool
+	deadline = time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		engB.RefreshPeerProfiles(ctx)
+		stSyncB := engB.Status(ctx)
+		for _, p := range stSyncB.Peers {
+			if strings.EqualFold(p.HostID, engA.SelfHostID()) {
+				if p.ConnectEnabled != nil && *p.ConnectEnabled && p.MobileConnectEnabled != nil && *p.MobileConnectEnabled {
+					sawMobileConnectEnabled = true
+				}
+			}
+		}
+		if sawMobileConnectEnabled {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !sawMobileConnectEnabled {
+		t.Fatalf("expected Host B to see Host A ConnectEnabled=true & MobileConnectEnabled=true after enabling Mobile Connect")
+	}
+
+	// Disable Mobile Connect again before testing sync teardown.
+	cfgDisableMobile, err := stA.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings A (disable mobile): %v", err)
+	}
+	ccOff := cfgDisableMobile.EffectiveConnectConfig()
+	ccOff.Enabled = false
+	cfgDisableMobile.Connect = &ccOff
+	disableMobileRaw, _ := json.Marshal(cfgDisableMobile)
+	if _, err := svcA.Call(ctx, "saveSettings", disableMobileRaw); err != nil {
+		t.Fatalf("saveSettings disable mobile connect: %v", err)
 	}
 
 	// Disabling Sync via saveSettings must tear down peerRelayOnly tunnel cleanly.

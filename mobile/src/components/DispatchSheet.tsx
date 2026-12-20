@@ -406,18 +406,36 @@ export function DispatchSheet({
         />
 
         <Pressable style={styles.advToggle} onPress={() => setShowAdvanced(v => !v)} hitSlop={6}>
-          <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>
+          <Text
+            style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600', flexShrink: 1 }}
+            numberOfLines={1}
+          >
             {showAdvanced ? '收起更多选项' : '切换子体 / 模型 / 项目 / Worktree'}
           </Text>
           {!showAdvanced && (
-            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
-              · Worktree {useWorktree ? '开' : '关'}
-            </Text>
+            <View
+              style={[
+                styles.advBadge,
+                { backgroundColor: useWorktree ? theme.accentSoft : theme.sub },
+              ]}
+            >
+              <Text
+                style={{
+                  color: useWorktree ? theme.accent : theme.text3,
+                  fontSize: 10.5,
+                  fontWeight: '600',
+                }}
+                numberOfLines={1}
+              >
+                Worktree {useWorktree ? '开' : '关'}
+              </Text>
+            </View>
           )}
           <Ionicons
             name={showAdvanced ? 'chevron-up' : 'chevron-down'}
             size={14}
             color={theme.accent}
+            style={{ flexShrink: 0 }}
           />
         </Pressable>
 
@@ -662,7 +680,7 @@ const styles = StyleSheet.create({
   },
   lbl: { fontSize: 12, fontWeight: '600', marginBottom: 6, marginTop: 6 },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 10 },
-  chip: { paddingHorizontal: 11, paddingVertical: 6.5, borderRadius: RADIUS.pill, borderWidth: 1 },
+  chip: { paddingHorizontal: 11, paddingVertical: 7.5, borderRadius: RADIUS.pill, borderWidth: StyleSheet.hairlineWidth },
   stationChip: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   hostChip: { flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' },
   hostDot: { width: 6, height: 6, borderRadius: 3 },
@@ -678,7 +696,7 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   input: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
@@ -690,9 +708,16 @@ const styles = StyleSheet.create({
   advToggle: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 6,
     paddingVertical: 10,
     alignSelf: 'flex-start',
+    maxWidth: '100%',
+  },
+  advBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADIUS.pill,
+    flexShrink: 0,
   },
   advBox: { paddingBottom: 8 },
   swRow: {

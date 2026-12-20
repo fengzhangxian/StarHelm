@@ -218,21 +218,15 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
         </View>
 
         <View style={styles.acts}>
-          <Pressable
+          <GlassButton
+            theme={theme}
+            variant="glass"
+            size="sm"
+            icon="sparkles-outline"
+            label="模板"
             disabled={!online || unsupportedByHost}
-            onPress={() => {
-              Haptics.selectionAsync().catch(() => {});
-              setTemplatesOpen(true);
-            }}
-            style={{ opacity: online && !unsupportedByHost ? 1 : 0.45 }}
-          >
-            <GlassSurface theme={theme} radius={RADIUS.pill}>
-              <View style={styles.pillInner}>
-                <Ionicons name="sparkles-outline" size={14} color={theme.accent} />
-                <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>模板</Text>
-              </View>
-            </GlassSurface>
-          </Pressable>
+            onPress={() => setTemplatesOpen(true)}
+          />
 
           <GlassButton
             theme={theme}
@@ -248,7 +242,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
 
       {/* Graceful notice when connected desktop host predates mobile automation RPCs */}
       {unsupportedByHost && (
-        <View style={{ paddingHorizontal: 14, marginBottom: 10 }}>
+        <View style={{ paddingHorizontal: 16, marginBottom: 10 }}>
           <GlassSurface theme={theme} radius={RADIUS.lg} style={{ borderColor: theme.warnBorder }}>
             <View style={styles.warnBanner}>
               <Ionicons name="information-circle-outline" size={18} color={theme.warn} />
@@ -495,7 +489,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
             const clearableRuns = filteredRuns.filter(r => r.status !== 'running');
             if (rules.length === 0 && clearableRuns.length === 0) return null;
             return (
-              <View style={[styles.filterBar, { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 18 }]}>
+              <View style={[styles.filterBar, { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 16 }]}>
                 <ScrollView
                   horizontal
                   showsHorizontalScrollIndicator={false}
@@ -503,6 +497,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                   style={{ flex: 1 }}
                 >
                   <Pressable
+                    hitSlop={6}
                     onPress={() => {
                       Haptics.selectionAsync().catch(() => {});
                       setRunsRuleFilter('all');
@@ -530,6 +525,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                     return (
                       <Pressable
                         key={r.id}
+                        hitSlop={6}
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => {});
                           setRunsRuleFilter(r.id);
@@ -558,6 +554,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                 </ScrollView>
                 {online && onClearRuns && clearableRuns.length > 0 && (
                   <Pressable
+                    hitSlop={6}
                     onPress={() => {
                       Haptics.selectionAsync().catch(() => {});
                       const targetId = runsRuleFilter === 'all' ? '' : runsRuleFilter;
@@ -902,26 +899,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
-    paddingTop: 14,
+    paddingHorizontal: 16,
+    paddingTop: 12,
     paddingBottom: 10,
     gap: 8,
   },
-  title: { fontSize: 22, fontWeight: '800', letterSpacing: -0.3 },
+  title: { fontSize: 22, fontWeight: '700', letterSpacing: -0.4 },
   countPill: {
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   acts: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  pillInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-  },
   warnBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -929,7 +918,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 13,
     paddingVertical: 11,
   },
-  segWrap: { paddingHorizontal: 14, paddingBottom: 10 },
+  segWrap: { paddingHorizontal: 16, paddingBottom: 10 },
   segTrack: {
     flexDirection: 'row',
     borderRadius: RADIUS.pill,
@@ -947,7 +936,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   filterBar: { paddingBottom: 8 },
-  filterScroll: { paddingHorizontal: 14, gap: 6 },
+  filterScroll: { paddingLeft: 16, paddingRight: 8, gap: 6 },
   filterChip: {
     paddingHorizontal: 11,
     paddingVertical: 6,
@@ -955,7 +944,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     maxWidth: 180,
   },
-  list: { paddingHorizontal: 14, paddingBottom: 112, gap: 11 },
+  list: { paddingHorizontal: 16, paddingBottom: 136, gap: 11 },
   cardInner: { padding: 14, gap: 9 },
   cardTop: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   statusDot: { width: 8, height: 8, borderRadius: 4 },

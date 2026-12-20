@@ -119,7 +119,8 @@ export interface SpaceFailoverResult {
 
 /**
  * Probes same-space desktop peers in `buildSpaceFailoverOrder` order (excluding `activeHostId`
- * and peers with `connectEnabled === false`) and returns the first reachable peer ID.
+ * and peers with `mobileConnectEnabled === false` or `connectEnabled === false`) and returns
+ * the first reachable peer ID.
  */
 export async function attemptSpaceHostFailover(params: {
   hosts: PairedHostRecord[];
@@ -133,6 +134,7 @@ export async function attemptSpaceHostFailover(params: {
     h =>
       Boolean(h && h.hostId) &&
       h.hostId.trim().toLowerCase() !== cleanActiveId &&
+      h.mobileConnectEnabled !== false &&
       h.connectEnabled !== false,
   );
   if (candidates.length === 0) {

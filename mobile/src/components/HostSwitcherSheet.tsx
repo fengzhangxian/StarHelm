@@ -6,7 +6,7 @@ import { BottomSheet } from './BottomSheet';
 import { GlassButton } from './LiquidGlass';
 import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { resolveHostConnectStatus } from '../utils/taskAttributes';
-import type { ThemePalette } from '../theme';
+import { RADIUS, type ThemePalette } from '../theme';
 import type {
   ConnectionSnapshot,
   MobileSpaceMember,
@@ -156,11 +156,11 @@ export function HostSwitcherSheet({
       }
     } else if (inSpace) {
       if (status.syncOnlyOnline) {
-        subText = '仅同步在线 · 未开直连';
+        subText = '同步在线 · 未开手机互联';
       } else if (status.connectReachable) {
         subText = `在线 · ${runsBadge}`;
       } else {
-        subText = status.connectEnabled === false ? '离线 · 未开直连' : '离线';
+        subText = status.mobileConnectEnabled === false ? '离线 · 未开手机互联' : '离线';
       }
     }
     if (origPrefix) {
@@ -223,7 +223,7 @@ export function HostSwitcherSheet({
                 { borderColor: theme.accent, backgroundColor: theme.accent, opacity: renameSaving ? 0.6 : 1 },
               ]}
             >
-              <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+              <Text style={{ color: theme.accentFg, fontSize: 12, fontWeight: '600' }}>
                 {renameSaving ? '保存中…' : '保存'}
               </Text>
             </Pressable>
@@ -285,7 +285,7 @@ export function HostSwitcherSheet({
             }}
             style={[
               styles.renameTrigger,
-              { backgroundColor: theme.card, borderColor: theme.border },
+              { backgroundColor: theme.card },
             ]}
           >
             <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>改名</Text>
@@ -297,7 +297,7 @@ export function HostSwitcherSheet({
           <View
             style={[
               styles.syncOnlyBadge,
-              { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+              { backgroundColor: theme.warnSoft },
             ]}
           >
             <Text style={[styles.syncOnlyBadgeText, { color: theme.warn }]}>仅同步</Text>
@@ -413,7 +413,7 @@ const styles = StyleSheet.create({
     paddingVertical: 24,
     paddingHorizontal: 16,
     borderRadius: 12,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     gap: 6,
   },
   emptyTitle: { fontSize: 14, fontWeight: '600' },
@@ -434,7 +434,7 @@ const styles = StyleSheet.create({
     gap: 10,
     padding: 12,
     borderRadius: 12,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   dot: { width: 8, height: 8, borderRadius: 4 },
   info: { flex: 1 },
@@ -443,30 +443,30 @@ const styles = StyleSheet.create({
   tag: { fontSize: 12, fontWeight: '600' },
   loadTag: { fontSize: 11.5, fontWeight: '600' },
   syncOnlyBadge: {
-    paddingHorizontal: 7,
-    paddingVertical: 2.5,
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    borderWidth: 0,
     flexShrink: 0,
   },
   syncOnlyBadgeText: { fontSize: 10.5, fontWeight: '700' },
   renameTrigger: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: 0,
     flexShrink: 0,
   },
   renameCard: {
     padding: 10,
     borderRadius: 12,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
   renameInput: {
     height: 36,
     borderRadius: 8,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,
     fontSize: 13.5,
   },
@@ -476,10 +476,13 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   renameBtn: {
-    paddingHorizontal: 12,
+    minHeight: 34,
+    paddingHorizontal: 14,
     paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: 1,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   actions: { marginTop: 14, gap: 8 },
 });

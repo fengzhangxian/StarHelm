@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Animated, Easing, Platform, StyleSheet, Text, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { LiquidBackdrop } from './LiquidGlass';
@@ -42,6 +42,7 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
 
   const mountedAtRef = useRef(Date.now());
   const dismissedRef = useRef(false);
+  const [exiting, setExiting] = useState(false);
   const onFinishRef = useRef(onFinish);
   onFinishRef.current = onFinish;
 
@@ -154,6 +155,7 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }).start(() => {
+        setExiting(true);
         Animated.timing(exitAnim, {
           toValue: 1,
           duration: 360,
@@ -187,10 +189,11 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
   const rootScale = exitAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 1.045] });
 
   const monoFont = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
+  const cometTip = theme.mode === 'dark' ? '#FFFFFF' : theme.accent;
 
   return (
     <Animated.View
-      pointerEvents={ready ? 'none' : 'auto'}
+      pointerEvents={exiting ? 'none' : 'auto'}
       style={[
         styles.overlay,
         {
@@ -324,7 +327,7 @@ export function BootSplash({ theme, ready, statusText, onFinish }: BootSplashPro
             {!ready ? (
               <Animated.View style={[styles.progBarGlide, { transform: [{ translateX: glideX }] }]}>
                 <LinearGradient
-                  colors={[theme.accentSoft, theme.accent, theme.accentFg]}
+                  colors={[theme.accentSoft, theme.accent, cometTip]}
                   start={{ x: 0, y: 0.5 }}
                   end={{ x: 1, y: 0.5 }}
                   style={StyleSheet.absoluteFill}

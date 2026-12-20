@@ -2086,9 +2086,7 @@ function TaskSplitModalInner({
                               paddingHorizontal: 8,
                               paddingVertical: 3,
                               borderRadius: 999,
-                              backgroundColor: theme.card,
-                              borderWidth: 1,
-                              borderColor: theme.border,
+                              backgroundColor: theme.sub,
                               maxWidth: '100%',
                             }}
                           >
@@ -5160,7 +5158,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5.5,
     borderRadius: RADIUS.pill,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   miniTag: {
     flexDirection: 'row',
@@ -5169,7 +5167,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   collapseRow: {
     flexDirection: 'row',
@@ -5241,7 +5238,6 @@ const styles = StyleSheet.create({
     width: 34,
     height: 34,
     borderRadius: 17,
-    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -5313,7 +5309,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingTop: 10,
     paddingBottom: Platform.OS === 'ios' ? 14 : 10,
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   footerBtns: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   pickRow: {

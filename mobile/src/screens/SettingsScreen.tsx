@@ -16,6 +16,7 @@ import {
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { GlassButton, GlassSurface, GlassSwitch, StarHelmLogo } from '../components/LiquidGlass';
 import { triggerLocalAlertNotification } from '../push/notifications';
 import {
@@ -47,6 +48,7 @@ import type {
 } from '../types';
 
 type SettingsSubpage = 'connection' | 'notifications' | 'features' | 'theme' | 'typography' | 'about';
+type ThemeFilterMode = 'muted' | 'dark' | 'light' | 'all';
 
 interface SettingsScreenProps {
   theme: ThemePalette;
@@ -241,8 +243,8 @@ function ThemeSwatchCard({
         styles.themeCard,
         {
           backgroundColor: currentTheme.sub,
-          borderColor: selected ? item.accent : currentTheme.border,
-          borderWidth: selected ? 1.5 : 1,
+          borderColor: selected ? currentTheme.accent : currentTheme.border,
+          borderWidth: selected ? 1.2 : StyleSheet.hairlineWidth,
           opacity: pressed ? 0.88 : 1,
         },
       ]}
@@ -308,9 +310,24 @@ function ThemeSwatchCard({
             <View style={[styles.themeAccentDot, { backgroundColor: item.accent }]} />
           )}
         </View>
-        <Text style={[styles.themeTagline, { color: currentTheme.text3 }]} numberOfLines={1}>
-          {item.tagline}
-        </Text>
+        <View style={styles.themeTaglineRow}>
+          <Text style={[styles.themeTagline, { color: currentTheme.text3 }]} numberOfLines={1}>
+            {item.tagline}
+          </Text>
+          {item.muted ? (
+            <View
+              style={[
+                styles.mutedPill,
+                {
+                  backgroundColor: currentTheme.sub,
+                  borderColor: currentTheme.border,
+                },
+              ]}
+            >
+              <Text style={[styles.mutedPillTxt, { color: currentTheme.text3 }]}>低饱和</Text>
+            </View>
+          ) : null}
+        </View>
       </View>
     </Pressable>
   );
@@ -424,7 +441,9 @@ export function SettingsScreen({
   onReconnect,
   onSubpageChange,
 }: SettingsScreenProps) {
+  const insets = useSafeAreaInsets();
   const [activeSubpage, setActiveSubpage] = useState<SettingsSubpage | null>(null);
+  const [themeFilter, setThemeFilter] = useState<ThemeFilterMode>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [relayDraft, setRelayDraft] = useState(activeHost?.relayUrl || '');
   const subAnim = useRef(new Animated.Value(0)).current;
@@ -636,6 +655,24 @@ export function SettingsScreen({
 
   const themeSummary = themePref === 'system' ? `跟随系统 · ${theme.name}` : theme.name;
 
+  const mutedDarkThemes = useMemo(() => DARK_THEME_LIST.filter(t => t.muted), []);
+  const mutedLightThemes = useMemo(() => LIGHT_THEME_LIST.filter(t => t.muted), []);
+  const mutedThemeCount = mutedDarkThemes.length + mutedLightThemes.length;
+  const totalThemeCount = DARK_THEME_LIST.length + LIGHT_THEME_LIST.length;
+
+  const visibleDarkThemes =
+    themeFilter === 'light'
+      ? []
+      : themeFilter === 'muted'
+        ? mutedDarkThemes
+        : DARK_THEME_LIST;
+  const visibleLightThemes =
+    themeFilter === 'dark'
+      ? []
+      : themeFilter === 'muted'
+        ? mutedLightThemes
+        : LIGHT_THEME_LIST;
+
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
@@ -673,6 +710,7 @@ export function SettingsScreen({
         {/* Subpage Top Navigation Bar */}
         <View style={styles.subHeader}>
           <Pressable
+            hitSlop={8}
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
               setActiveSubpage(null);
@@ -715,7 +753,10 @@ export function SettingsScreen({
           </View>
         </View>
 
-        <ScrollView contentContainerStyle={[styles.body, { paddingBottom: 32 }]} showsVerticalScrollIndicator={false}>
+        <ScrollView
+          contentContainerStyle={[styles.body, { paddingBottom: 32 + insets.bottom }]}
+          showsVerticalScrollIndicator={false}
+        >
           {activeSubpage === 'connection' && (
             <>
               <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
@@ -1231,6 +1272,7 @@ export function SettingsScreen({
                     </View>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                       <Pressable
+                        hitSlop={8}
                         disabled={conn.state !== 'connected' || splitMaxConcurrency <= 1}
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => {});
@@ -1262,6 +1304,7 @@ export function SettingsScreen({
                         {splitMaxConcurrency}
                       </Text>
                       <Pressable
+                        hitSlop={8}
                         disabled={conn.state !== 'connected' || splitMaxConcurrency >= 12}
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => {});
@@ -1415,53 +1458,104 @@ export function SettingsScreen({
                   />
                 </Pressable>
 
-                <View style={styles.themeGroup}>
-                  <View style={styles.themeGroupHead}>
-                    <Ionicons name="moon-outline" size={12.5} color={theme.text3} />
-                    <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
-                      深色主题（{DARK_THEME_LIST.length}）
-                    </Text>
-                  </View>
-                  <View style={styles.themeGrid}>
-                    {DARK_THEME_LIST.map(item => {
-                      const selected =
-                        themePref === item.id || (themePref === 'dark' && item.id === 'obsidian');
-                      return (
-                        <ThemeSwatchCard
-                          key={item.id}
-                          item={item}
-                          currentTheme={theme}
-                          selected={selected}
-                          onSelect={() => onChangeTheme(item.id)}
-                        />
-                      );
-                    })}
-                  </View>
+                <View
+                  style={[
+                    styles.segTrack,
+                    { backgroundColor: theme.sub, borderColor: theme.border },
+                  ]}
+                >
+                  {(
+                    [
+                      ['muted', `低饱和 (${mutedThemeCount})`],
+                      ['dark', `深色 (${DARK_THEME_LIST.length})`],
+                      ['light', `浅色 (${LIGHT_THEME_LIST.length})`],
+                      ['all', `全部 (${totalThemeCount})`],
+                    ] as const
+                  ).map(([modeKey, label]) => {
+                    const active = themeFilter === modeKey;
+                    return (
+                      <Pressable
+                        key={modeKey}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setThemeFilter(modeKey);
+                        }}
+                        style={[
+                          styles.segPill,
+                          {
+                            backgroundColor: active ? theme.accentSoft : 'transparent',
+                            borderColor: active ? theme.accentBorder : 'transparent',
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? theme.accent : theme.text2,
+                            fontSize: 11.5,
+                            fontWeight: active ? '700' : '500',
+                          }}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.8}
+                        >
+                          {label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 </View>
 
-                <View style={styles.themeGroup}>
-                  <View style={styles.themeGroupHead}>
-                    <Ionicons name="sunny-outline" size={13} color={theme.text3} />
-                    <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
-                      浅色主题（{LIGHT_THEME_LIST.length}）
-                    </Text>
+                {visibleDarkThemes.length > 0 && (
+                  <View style={styles.themeGroup}>
+                    <View style={styles.themeGroupHead}>
+                      <Ionicons name="moon-outline" size={12.5} color={theme.text3} />
+                      <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
+                        深色主题（{visibleDarkThemes.length}）
+                      </Text>
+                    </View>
+                    <View style={styles.themeGrid}>
+                      {visibleDarkThemes.map(item => {
+                        const selected =
+                          themePref === item.id || (themePref === 'dark' && item.id === 'obsidian');
+                        return (
+                          <ThemeSwatchCard
+                            key={item.id}
+                            item={item}
+                            currentTheme={theme}
+                            selected={selected}
+                            onSelect={() => onChangeTheme(item.id)}
+                          />
+                        );
+                      })}
+                    </View>
                   </View>
-                  <View style={styles.themeGrid}>
-                    {LIGHT_THEME_LIST.map(item => {
-                      const selected =
-                        themePref === item.id || (themePref === 'light' && item.id === 'frost_glass');
-                      return (
-                        <ThemeSwatchCard
-                          key={item.id}
-                          item={item}
-                          currentTheme={theme}
-                          selected={selected}
-                          onSelect={() => onChangeTheme(item.id)}
-                        />
-                      );
-                    })}
+                )}
+
+                {visibleLightThemes.length > 0 && (
+                  <View style={styles.themeGroup}>
+                    <View style={styles.themeGroupHead}>
+                      <Ionicons name="sunny-outline" size={13} color={theme.text3} />
+                      <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
+                        浅色主题（{visibleLightThemes.length}）
+                      </Text>
+                    </View>
+                    <View style={styles.themeGrid}>
+                      {visibleLightThemes.map(item => {
+                        const selected =
+                          themePref === item.id || (themePref === 'light' && item.id === 'frost_glass');
+                        return (
+                          <ThemeSwatchCard
+                            key={item.id}
+                            item={item}
+                            currentTheme={theme}
+                            selected={selected}
+                            onSelect={() => onChangeTheme(item.id)}
+                          />
+                        );
+                      })}
+                    </View>
                   </View>
-                </View>
+                )}
               </View>
             </GlassSurface>
           )}
@@ -1486,7 +1580,7 @@ export function SettingsScreen({
                           {
                             backgroundColor: active ? theme.accentSoft : theme.sub,
                             borderColor: active ? theme.accent : theme.border,
-                            borderWidth: active ? 1.5 : 1,
+                            borderWidth: active ? 1.2 : StyleSheet.hairlineWidth,
                             opacity: pressed ? 0.88 : 1,
                           },
                         ]}
@@ -1710,7 +1804,10 @@ export function SettingsScreen({
         </GlassSurface>
       </View>
 
-      <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={[styles.body, { paddingBottom: 136 + insets.bottom }]}
+        showsVerticalScrollIndicator={false}
+      >
         {searchQuery.trim().length > 0 ? (
           searchResults.length > 0 ? (
             <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
@@ -1913,10 +2010,10 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingTop: 12,
-    paddingBottom: 12,
-    minHeight: 59,
+    paddingBottom: 10,
+    minHeight: 56,
   },
   title: { fontSize: 22, fontWeight: '700', letterSpacing: -0.4 },
   searchWrap: {
@@ -2070,7 +2167,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   sysRow: {
     flexDirection: 'row',
@@ -2079,7 +2175,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   themeGroup: { gap: 8, marginTop: 2 },
   themeGroupHead: { flexDirection: 'row', alignItems: 'center', gap: 5 },
@@ -2158,7 +2254,21 @@ const styles = StyleSheet.create({
   },
   themeName: { fontSize: 13, fontWeight: '700', flex: 1 },
   themeAccentDot: { width: 8, height: 8, borderRadius: 4 },
-  themeTagline: { fontSize: 10.5 },
+  themeTaglineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  themeTagline: { fontSize: 10.5, flex: 1 },
+  mutedPill: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  mutedPillTxt: { fontSize: 9, fontWeight: '600' },
   row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   statusDot: { width: 7, height: 7, borderRadius: 4 },
   itemTitle: { fontSize: 15.5, fontWeight: '700' },
@@ -2166,7 +2276,7 @@ const styles = StyleSheet.create({
   relayRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
   input: {
     flex: 1,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     height: 38,
@@ -2191,7 +2301,7 @@ const styles = StyleSheet.create({
   dndRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   dndInput: {
     flex: 1,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 10,
     height: 38,
@@ -2201,7 +2311,7 @@ const styles = StyleSheet.create({
   segTrack: {
     flexDirection: 'row',
     borderRadius: RADIUS.pill,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: 4,
     gap: 4,
   },
@@ -2264,7 +2374,7 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   mailboxInput: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 9,

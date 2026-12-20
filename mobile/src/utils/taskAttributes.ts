@@ -60,14 +60,15 @@ export function priorityToneKey(priority?: number): PriorityToneKey {
 export interface HostConnectStatus {
   syncOnline: boolean;
   connectEnabled: boolean | undefined;
+  mobileConnectEnabled: boolean | undefined;
   connectReachable: boolean;
   syncOnlyOnline: boolean;
   shouldBlockSwitch: boolean;
 }
 
 export function resolveHostConnectStatus(params: {
-  host: Pick<PairedHostRecord, 'hostId' | 'online' | 'connectEnabled'>;
-  peer?: Pick<MobileSpacePeer, 'online' | 'connectEnabled'> | null;
+  host: Pick<PairedHostRecord, 'hostId' | 'online' | 'connectEnabled' | 'mobileConnectEnabled'>;
+  peer?: Pick<MobileSpacePeer, 'online' | 'connectEnabled' | 'mobileConnectEnabled'> | null;
   isActive: boolean;
   connState: ConnectionSnapshot['state'];
 }): HostConnectStatus {
@@ -80,13 +81,23 @@ export function resolveHostConnectStatus(params: {
       : Boolean(host.online);
   const rawConnectEnabled =
     typeof peer?.connectEnabled === 'boolean' ? peer.connectEnabled : host.connectEnabled;
+  const effectiveMobileConnect =
+    typeof peer?.mobileConnectEnabled === 'boolean'
+      ? peer.mobileConnectEnabled
+      : typeof peer?.connectEnabled === 'boolean'
+        ? peer.connectEnabled
+        : typeof host.mobileConnectEnabled === 'boolean'
+          ? host.mobileConnectEnabled
+          : host.connectEnabled;
   const connectEnabled = isActive && activeConnected ? true : rawConnectEnabled;
-  const connectReachable = isActive ? activeConnected : syncOnline && connectEnabled !== false;
-  const syncOnlyOnline = !isActive && syncOnline && connectEnabled === false;
-  const shouldBlockSwitch = !isActive && connectEnabled === false && activeConnected;
+  const mobileConnectEnabled = isActive && activeConnected ? true : effectiveMobileConnect;
+  const connectReachable = isActive ? activeConnected : syncOnline && mobileConnectEnabled !== false;
+  const syncOnlyOnline = !isActive && syncOnline && mobileConnectEnabled === false;
+  const shouldBlockSwitch = !isActive && mobileConnectEnabled === false && activeConnected;
   return {
     syncOnline,
     connectEnabled,
+    mobileConnectEnabled,
     connectReachable,
     syncOnlyOnline,
     shouldBlockSwitch,
@@ -113,22 +124,34 @@ export function enrichHostsConnectEnabled(
       peerById.get(h.hostId) ||
       (h.hostPubKey ? peerByPub.get(h.hostPubKey.trim()) : undefined);
     if (!matched) {
-      if (activeHostId && h.hostId === activeHostId && h.connectEnabled === false) {
-        const { connectEnabled: _drop, ...rest } = h;
+      if (
+        activeHostId &&
+        h.hostId === activeHostId &&
+        (h.connectEnabled === false || h.mobileConnectEnabled === false)
+      ) {
+        const { connectEnabled: _drop, mobileConnectEnabled: _dropMobile, ...rest } = h;
         return rest;
       }
       return h;
     }
-    if (typeof matched.connectEnabled === 'boolean') {
-      return h.connectEnabled === matched.connectEnabled
-        ? h
-        : { ...h, connectEnabled: matched.connectEnabled };
+    const nextConnect = typeof matched.connectEnabled === 'boolean' ? matched.connectEnabled : undefined;
+    const nextMobileConnect =
+      typeof matched.mobileConnectEnabled === 'boolean' ? matched.mobileConnectEnabled : undefined;
+    if (h.connectEnabled === nextConnect && h.mobileConnectEnabled === nextMobileConnect) {
+      return h;
     }
-    if (h.connectEnabled !== undefined) {
-      const { connectEnabled: _drop, ...rest } = h;
-      return rest;
+    const next: PairedHostRecord = { ...h };
+    if (nextConnect !== undefined) {
+      next.connectEnabled = nextConnect;
+    } else {
+      delete next.connectEnabled;
     }
-    return h;
+    if (nextMobileConnect !== undefined) {
+      next.mobileConnectEnabled = nextMobileConnect;
+    } else {
+      delete next.mobileConnectEnabled;
+    }
+    return next;
   });
 }
 

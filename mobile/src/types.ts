@@ -34,6 +34,7 @@ export interface PairedHostRecord {
   activeRuns?: number;
   online?: boolean;
   connectEnabled?: boolean;
+  mobileConnectEnabled?: boolean;
 }
 
 export interface MobilePeerStationInfo {
@@ -57,6 +58,7 @@ export interface MobileSpacePeer {
   hostPubKey: string;
   online: boolean;
   connectEnabled?: boolean;
+  mobileConnectEnabled?: boolean;
   activeRuns: number;
   maxConcurrency?: number;
   readyStations?: MobilePeerStationInfo[];
@@ -922,9 +924,25 @@ export type ThemeId =
   | 'amber_noir'
   | 'tokyo_dusk'
   | 'graphite_mono'
+  | 'morandi_mist'
+  | 'cedar_ash'
+  | 'warm_taupe'
+  | 'smoky_lavender'
+  | 'ink_pewter'
+  | 'clay_umber'
+  | 'olive_slate'
+  | 'deep_fjord'
   | 'frost_glass'
   | 'warm_paper'
-  | 'sage_mist';
+  | 'sage_mist'
+  | 'oat_linen'
+  | 'mist_celadon'
+  | 'cloud_slate'
+  | 'ash_rose'
+  | 'stone_alabaster'
+  | 'wisteria_fog'
+  | 'reed_sage'
+  | 'parchment_clay';
 
 export type ThemePreference = 'system' | ThemeId | 'dark' | 'light';
 

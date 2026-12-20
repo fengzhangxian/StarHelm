@@ -992,7 +992,7 @@ const styles = StyleSheet.create({
   heading: { fontWeight: '700', letterSpacing: -0.2 },
   codeCard: {
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   codeHead: {
@@ -1036,7 +1036,7 @@ const styles = StyleSheet.create({
   bulletDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 9.5 },
   subBulletDot: { width: 3.5, height: 3.5, borderRadius: 2, marginTop: 10 },
   listNum: { fontSize: 12.5, fontWeight: '700', minWidth: 14, marginTop: 1, fontVariant: ['tabular-nums'] },
-  tableScroll: { borderRadius: RADIUS.md, borderWidth: 1, overflow: 'hidden' },
+  tableScroll: { borderRadius: RADIUS.md, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden' },
   tableRow: { flexDirection: 'row', alignItems: 'stretch' },
   tableCell: {
     flexShrink: 0,
@@ -1047,7 +1047,7 @@ const styles = StyleSheet.create({
   },
   imgCard: {
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   imgView: {
@@ -1086,7 +1086,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
     maxWidth: '100%',
   },
 });

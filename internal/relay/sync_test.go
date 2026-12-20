@@ -1709,6 +1709,23 @@ func TestSyncWSWakeSkipsProfileAndLeases(t *testing.T) {
 	}
 	defer wsConn.CloseNow()
 
+	// Wait until the server finishes registering the WS subscriber before emitting PUTs.
+	regDeadline := time.Now().Add(2 * time.Second)
+	for {
+		rOv, rawOv := env.adminReq(http.MethodGet, "/admin/api/overview", nil, "adm")
+		var ov AdminOverviewResponse
+		if rOv.StatusCode == http.StatusOK {
+			_ = json.Unmarshal(rawOv, &ov)
+			if ov.OnlineDesktop >= 1 {
+				break
+			}
+		}
+		if time.Now().After(regDeadline) {
+			t.Fatalf("expected desktop WS subscriber registered before PUTs, got %+v", ov)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	// PUT profile.enc and leases/* -> neither should emit a SyncWakeEvent (prevents infinite ping-pong storm).
 	profileKey := "hosts/" + desk.hostID + "/profile.enc"
 	leaseKey := "leases/task-lock.lease.enc"

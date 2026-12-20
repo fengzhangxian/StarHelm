@@ -724,6 +724,7 @@ type AppSettings struct {
 	// Role Profile, Capability Flags, Onboarding & Zero-Dependency Cloud AI Assistant
 	RoleProfile         RoleProfile          `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom
 	Features            *FeatureFlags        `json:"features,omitempty"`
+	DefaultStreamView   string               `json:"defaultStreamView,omitempty"` // auto | term | steps | raw
 	DidaFeatureMigrated bool                 `json:"didaFeatureMigrated,omitempty"`
 	CodeReview          *CodeReviewConfig    `json:"codeReview,omitempty"`
 	Connect             *ConnectConfig       `json:"connect,omitempty"`

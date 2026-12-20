@@ -65,7 +65,7 @@ export function WelcomeScreen({ theme, onStartScan, onStartPaste }: WelcomeScree
         {/* Compact 3-chip Liquid Glass capability strip */}
         <View style={styles.chips}>
           {HIGHLIGHTS.map(h => (
-            <GlassSurface key={h.label} theme={theme} radius={RADIUS.pill} style={styles.chipWrap}>
+            <GlassSurface key={h.label} theme={theme} blur={false} radius={RADIUS.pill} style={styles.chipWrap}>
               <View style={styles.chipInner}>
                 <Ionicons name={h.icon} size={14} color={theme.accent} />
                 <Text style={[styles.chipText, { color: theme.text2 }]}>{h.label}</Text>
@@ -105,6 +105,10 @@ export function WelcomeScreen({ theme, onStartScan, onStartPaste }: WelcomeScree
               label="粘贴配对链接"
               onPress={onStartPaste}
             />
+
+            <Text style={[styles.dockHint, { color: theme.text3 }]} numberOfLines={1}>
+              打开电脑端「设置 → 移动连接」扫码即可
+            </Text>
           </View>
         </GlassSurface>
       </Animated.View>
@@ -116,7 +120,7 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     paddingHorizontal: 22,
-    paddingTop: 48,
+    paddingTop: 28,
     paddingBottom: 28,
     justifyContent: 'space-between',
   },
@@ -167,22 +171,9 @@ const styles = StyleSheet.create({
     padding: 20,
     gap: 12,
   },
-  stepRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    marginBottom: 4,
-  },
-  stepDot: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  stepText: {
-    flex: 1,
-    fontSize: 13,
-    lineHeight: 19,
+  dockHint: {
+    fontSize: 12,
+    textAlign: 'center',
+    marginTop: 2,
   },
 });

@@ -322,9 +322,10 @@ type MobileSyncPeerInfo struct {
 	HostID         string                        `json:"hostId"`
 	HostName       string                        `json:"hostName"`
 	HostPubKey     string                        `json:"hostPubKey,omitempty"`
-	Online         bool                          `json:"online"`
-	ConnectEnabled *bool                         `json:"connectEnabled,omitempty"`
-	ActiveRuns     int                           `json:"activeRuns"`
+	Online               bool                          `json:"online"`
+	ConnectEnabled       *bool                         `json:"connectEnabled,omitempty"`
+	MobileConnectEnabled *bool                         `json:"mobileConnectEnabled,omitempty"`
+	ActiveRuns           int                           `json:"activeRuns"`
 	MaxConcurrency int                           `json:"maxConcurrency,omitempty"`
 	ReadyStations  []domain.SyncPeerStation      `json:"readyStations,omitempty"`
 	RepoEntries    []domain.SyncPeerRepo         `json:"repoEntries,omitempty"`
@@ -1510,6 +1511,7 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 		}
 		ent.Online = p.Online
 		ent.ConnectEnabled = p.ConnectEnabled
+		ent.MobileConnectEnabled = p.MobileConnectEnabled
 		ent.ActiveRuns = p.ActiveRuns
 		ent.MaxConcurrency = p.MaxConcurrency
 		if len(p.ReadyStations) > 0 {
@@ -1541,6 +1543,7 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 		ent.Online = true
 		selfConnOn := true
 		ent.ConnectEnabled = &selfConnOn
+		ent.MobileConnectEnabled = &selfConnOn
 		if ent.MaxConcurrency <= 0 {
 			if hasCfg && loadedCfg.MaxConcurrency > 0 {
 				ent.MaxConcurrency = loadedCfg.MaxConcurrency
@@ -1607,7 +1610,8 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 
 	peers := make([]MobileSyncPeerInfo, 0, len(peerMap))
 	for _, ent := range peerMap {
-		connectAllowed := ent.ConnectEnabled == nil || *ent.ConnectEnabled
+		connectAllowed := (ent.MobileConnectEnabled == nil || *ent.MobileConnectEnabled) &&
+			(ent.ConnectEnabled == nil || *ent.ConnectEnabled)
 		if relayURL != "" && ent.HostID != "" && connectAllowed {
 			hasRelay := false
 			for _, rt := range ent.Routes {

@@ -203,6 +203,19 @@ describe('Track F4 Item 2: scheduleDetailRefresh routing, offline failover & cro
         activeRuns: 0,
         connectEnabled: false,
       },
+      {
+        hostId: 'host-E-peer-relay-only',
+        hostName: '仅桌面互联',
+        hostPubKey: 'pub-E',
+        deviceId: 'dev-1',
+        relayUrl: 'https://relay.test',
+        lastRoutes: [],
+        spaceId: 'sp-1',
+        online: true,
+        activeRuns: 0,
+        connectEnabled: true,
+        mobileConnectEnabled: false,
+      },
     ];
 
     let now = 100_000;
@@ -261,13 +274,14 @@ describe('Track F4 Item 2: scheduleDetailRefresh routing, offline failover & cro
     assert.equal(r3.allPeersUnreachable, true);
     assert.equal(allOfflineCount, 2);
 
-    // Standalone / direct attemptSpaceHostFailover skips connectEnabled === false
+    // Standalone / direct attemptSpaceHostFailover skips connectEnabled === false AND mobileConnectEnabled === false
     const direct = await attemptSpaceHostFailover({
       hosts,
       activeHostId: 'host-A',
       probeHost: async () => false,
     });
     assert.equal(direct.probedHostIds.includes('host-D-disabled'), false);
+    assert.equal(direct.probedHostIds.includes('host-E-peer-relay-only'), false);
   });
 
   it('drainPendingOutbox creates & dispatches directly on targetHostId peer and preserves failed dispatches for retry', async () => {

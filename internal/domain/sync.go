@@ -272,6 +272,7 @@ type SyncPeerProfile struct {
 	Role                string            `json:"role"`
 	Online              bool              `json:"online,omitempty"`
 	ConnectEnabled      *bool             `json:"connectEnabled,omitempty"`
+	MobileConnectEnabled *bool            `json:"mobileConnectEnabled,omitempty"`
 	ActiveRuns          int               `json:"activeRuns,omitempty"`
 	MaxConcurrency      int               `json:"maxConcurrency,omitempty"`
 	LastHeartbeat       time.Time         `json:"lastHeartbeat"`

@@ -786,6 +786,7 @@ export function CodeReviewDetailScreen({
     item.status !== 'manual_taken';
 
   const checkIconContrast = theme.mode === 'dark' ? '#062016' : '#FFFFFF';
+  const draftIconContrast = theme.mode === 'dark' ? '#1A1208' : '#FFFFFF';
   const showResidualWritebackNote = Boolean(
     item.writebackNote && item.writebackNote.trim() && !publishInfo.consumesWritebackNote,
   );
@@ -819,31 +820,31 @@ export function CodeReviewDetailScreen({
         label: '更新意见',
         variant: 'glass' as const,
         icon: 'create-outline' as keyof typeof Ionicons.glyphMap,
-        flex: 1.05,
+        flex: 1.15,
       };
     }
     if (publishInfo.isPublished && pendingPublishCnt > 0) {
       const onlyRepublish = republishSelectedCnt > 0 && unpublishedSelectedCnt === 0;
       return {
-        label: onlyRepublish ? `重发 (${republishSelectedCnt})` : `补充发布 (${pendingPublishCnt})`,
+        label: onlyRepublish ? `重发 (${republishSelectedCnt})` : `补充 (${pendingPublishCnt})`,
         variant: 'primary' as const,
         icon: 'send-outline' as keyof typeof Ionicons.glyphMap,
-        flex: 1.25,
+        flex: 1.2,
       };
     }
     if (pendingPublishCnt > 0) {
       return {
-        label: `发布意见 (${pendingPublishCnt})`,
+        label: `发布 (${pendingPublishCnt})`,
         variant: 'primary' as const,
         icon: 'send-outline' as keyof typeof Ionicons.glyphMap,
-        flex: 1.25,
+        flex: 1.2,
       };
     }
     return {
       label: '发布意见',
       variant: 'glass' as const,
       icon: 'send-outline' as keyof typeof Ionicons.glyphMap,
-      flex: 1.05,
+      flex: 1.15,
     };
   }, [submitting, publishInfo.isPublished, pendingPublishCnt, republishSelectedCnt, unpublishedSelectedCnt]);
 
@@ -859,20 +860,26 @@ export function CodeReviewDetailScreen({
     >
       {/* Floating Liquid Glass Nav */}
       <View style={styles.nav}>
-        <Pressable onPress={onBack} hitSlop={10}>
-          <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
-            <View style={styles.navPill}>
-              <Ionicons name="chevron-back" size={16} color={theme.text1} />
-              <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '600' }}>返回</Text>
-            </View>
-          </GlassSurface>
-        </Pressable>
+        <View style={styles.navLeft}>
+          <Pressable onPress={onBack} hitSlop={10}>
+            <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
+              <View style={styles.navPill}>
+                <Ionicons name="chevron-back" size={16} color={theme.text1} />
+                <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '600' }}>返回</Text>
+              </View>
+            </GlassSurface>
+          </Pressable>
+        </View>
 
-        <Text style={[styles.navTitle, { color: theme.text1 }]} numberOfLines={1}>
+        <Text
+          style={[styles.navTitle, { color: theme.text1 }]}
+          numberOfLines={1}
+          ellipsizeMode="middle"
+        >
           {item.repoName} #{item.localId}
         </Text>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        <View style={styles.navRight}>
           {isWorking ? (
             <Pressable disabled={!online || submitting} onPress={() => void onStop()} hitSlop={8}>
               <GlassSurface theme={theme} blur={false} radius={RADIUS.pill}>
@@ -901,7 +908,7 @@ export function CodeReviewDetailScreen({
           )}
           <Pressable disabled={!online} onPress={() => setMoreSheetOpen(true)} hitSlop={8}>
             <GlassSurface theme={theme} blur={false} radius={RADIUS.pill}>
-              <View style={[styles.navPill, { paddingHorizontal: 9 }]}>
+              <View style={[styles.navPill, { paddingHorizontal: 8.5 }]}>
                 <Ionicons name="ellipsis-horizontal" size={15} color={theme.text2} />
               </View>
             </GlassSurface>
@@ -1139,7 +1146,7 @@ export function CodeReviewDetailScreen({
             ]}
           >
             <View style={[styles.publishIconCircle, { backgroundColor: theme.warn }]}>
-              <Ionicons name="document-text-outline" size={14} color={checkIconContrast} />
+              <Ionicons name="document-text-outline" size={14} color={draftIconContrast} />
             </View>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={[styles.publishBannerTitle, { color: theme.warn }]}>
@@ -1590,6 +1597,7 @@ export function CodeReviewDetailScreen({
                     <Text style={{ color: theme.text3, fontSize: 12, fontWeight: '600' }}>发布方式</Text>
                     <View style={[styles.miniSegTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                       <Pressable
+                        hitSlop={6}
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => {});
                           setCommentFormat('inline_and_summary');
@@ -1614,6 +1622,7 @@ export function CodeReviewDetailScreen({
                         </Text>
                       </Pressable>
                       <Pressable
+                        hitSlop={6}
                         onPress={() => {
                           Haptics.selectionAsync().catch(() => {});
                           setCommentFormat('global_only');
@@ -1964,16 +1973,7 @@ export function CodeReviewDetailScreen({
 
       {/* Bottom Action Bar */}
       {canEditOpinion && (
-        <View
-          style={[
-            styles.footWrap,
-            {
-              borderTopColor: theme.border,
-              backgroundColor: 'transparent',
-              paddingBottom: Math.max(insets.bottom, Platform.OS === 'ios' ? 14 : 10),
-            },
-          ]}
-        >
+        <View style={styles.footWrap}>
           <GlassSurface theme={theme} strong radius={RADIUS.xl}>
             {canSubmit ? (
               <View style={styles.footCol}>
@@ -2011,10 +2011,10 @@ export function CodeReviewDetailScreen({
                     variant={emphasizePassBtn ? 'success' : 'glass'}
                     size="sm"
                     icon="checkmark"
-                    label={emphasizePassBtn ? '通过' : '直接通过'}
+                    label="通过"
                     disabled={submitting}
                     onPress={() => confirmAndSubmit('PASS', false)}
-                    style={{ flex: emphasizePassBtn ? 1.05 : 1 }}
+                    style={{ flex: 0.95 }}
                   />
                 </View>
 
@@ -2252,15 +2252,27 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
     gap: 8,
   },
+  navLeft: {
+    flexShrink: 0,
+    alignItems: 'flex-start',
+  },
+  navRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    flexShrink: 0,
+    gap: 5,
+  },
   navPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 11,
+    paddingHorizontal: 10,
     paddingVertical: 7,
   },
   navTitle: {
     flex: 1,
+    minWidth: 0,
     textAlign: 'center',
     fontSize: 15,
     fontWeight: '700',
@@ -2299,7 +2311,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8.5,
     paddingVertical: 3.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   yunxiaoLinkPill: {
     flexDirection: 'row',
@@ -2308,7 +2319,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   title: {
     fontSize: 16.5,
@@ -2335,7 +2345,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: RADIUS.sm,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   monoDiffStat: {
     fontSize: 11.5,
@@ -2349,7 +2358,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5.5,
     borderRadius: RADIUS.sm,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   branchFlowText: {
     fontSize: 11.5,
@@ -2363,7 +2371,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6.5,
     borderRadius: RADIUS.sm,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   riskStripText: {
     fontSize: 12,
@@ -2380,7 +2387,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 13,
     paddingVertical: 11,
     borderRadius: RADIUS.lg,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   publishIconCircle: {
     width: 26,
@@ -2411,7 +2418,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2.5,
     borderRadius: RADIUS.sm,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   descPreviewText: {
     flex: 1,
@@ -2448,7 +2454,7 @@ const styles = StyleSheet.create({
   },
   secLbl: { fontSize: 13, fontWeight: '700', letterSpacing: -0.1 },
   ta: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
@@ -2548,7 +2554,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7.5,
     paddingVertical: 2.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   fTitle: {
     fontSize: 15,
@@ -2578,7 +2583,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 1.5,
     borderRadius: 6,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   lineNumText: {
     fontSize: 11,
@@ -2598,7 +2602,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: RADIUS.sm,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   suggestionCallout: {
     borderWidth: StyleSheet.hairlineWidth,
@@ -2676,9 +2679,9 @@ const styles = StyleSheet.create({
   footWrap: {
     paddingHorizontal: 14,
     paddingTop: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingBottom: 10,
   },
-  footCol: { padding: 10, gap: 9 },
+  footCol: { paddingHorizontal: 9, paddingVertical: 9, gap: 8 },
   footPublishedHint: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2686,7 +2689,7 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 4,
   },
-  foot: { flexDirection: 'row', gap: 8 },
+  foot: { flexDirection: 'row', gap: 6 },
   draftLinkPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2701,7 +2704,7 @@ const styles = StyleSheet.create({
 
   // BottomSheet Inputs
   sheetInput: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     minHeight: 42,
@@ -2716,6 +2719,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 9,
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });

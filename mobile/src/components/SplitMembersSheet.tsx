@@ -616,7 +616,7 @@ const styles = StyleSheet.create({
     gap: 6,
     minHeight: 38,
     borderRadius: RADIUS.sm,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 9,
   },
   searchInput: {
@@ -635,7 +635,7 @@ const styles = StyleSheet.create({
     height: 34,
     paddingHorizontal: 10,
     borderRadius: RADIUS.sm,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   quickChip: {
     flexDirection: 'row',
@@ -644,7 +644,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   filterChip: {
     flexDirection: 'row',
@@ -653,11 +653,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   card: {
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: 10,
   },
   summaryTop: {
@@ -669,7 +669,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 38,
     borderRadius: RADIUS.sm,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,
     paddingVertical: 0,
     fontSize: 13.5,
@@ -682,7 +682,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 5,
-    borderWidth: 1,
   },
   miniRolePill: {
     flexDirection: 'row',
@@ -691,7 +690,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 5,
     paddingVertical: 2,
     borderRadius: 999,
-    borderWidth: 1,
   },
   chipWrap: {
     flexDirection: 'row',
@@ -705,11 +703,11 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     paddingHorizontal: 8,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   respInput: {
     borderRadius: RADIUS.sm,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,
     paddingVertical: 8,
     minHeight: 62,

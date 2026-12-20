@@ -236,6 +236,27 @@ function ChatFabButton({
   );
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '').trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map(c => c + c)
+          .join('')
+      : clean;
+  if (full.length !== 6) {
+    return `rgba(0, 0, 0, ${alpha})`;
+  }
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
+    return `rgba(0, 0, 0, ${alpha})`;
+  }
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 function FloatingTabDock({
   theme,
   tab,
@@ -257,12 +278,9 @@ function FloatingTabDock({
   onSelectTab: (next: RootTab) => void;
   onOpenChat?: () => void;
 }) {
-  const insets = useSafeAreaInsets();
-  const bottomOffset =
-    Platform.OS === 'ios'
-      ? Math.max(insets.bottom, 12) + 6
-      : Math.max(insets.bottom, 14) + 12;
-  const fadeHeight = bottomOffset + 86;
+  // Root SafeAreaView already applies edges={['top', 'bottom']}, so avoid double-counting insets.bottom.
+  const bottomOffset = 12;
+  const fadeHeight = bottomOffset + 84;
 
   const tabEntries = [
     ['tasks', '任务', 'layers-outline', 'layers'],
@@ -284,8 +302,8 @@ function FloatingTabDock({
     <>
       <LinearGradient
         colors={[
-          'transparent',
-          theme.mode === 'dark' ? 'rgba(6, 8, 14, 0.36)' : 'rgba(244, 246, 250, 0.42)',
+          hexToRgba(theme.bg, 0),
+          hexToRgba(theme.bg, theme.mode === 'dark' ? 0.42 : 0.55),
         ]}
         locations={[0, 1]}
         pointerEvents="none"
@@ -325,7 +343,7 @@ function FloatingTabDock({
                       <View
                         style={[
                           styles.updateTabDot,
-                          { backgroundColor: theme.accent, borderColor: theme.glassBgStrong },
+                          { backgroundColor: theme.accent, borderColor: theme.bg },
                         ]}
                       />
                     )}
@@ -333,7 +351,7 @@ function FloatingTabDock({
                       <View
                         style={[
                           styles.updateTabDot,
-                          { backgroundColor: theme.warn, borderColor: theme.glassBgStrong },
+                          { backgroundColor: theme.warn, borderColor: theme.bg },
                         ]}
                       />
                     )}
@@ -341,7 +359,7 @@ function FloatingTabDock({
                       <View
                         style={[
                           styles.updateTabDot,
-                          { backgroundColor: theme.err, borderColor: theme.glassBgStrong },
+                          { backgroundColor: theme.err, borderColor: theme.bg },
                         ]}
                       />
                     )}
@@ -4596,9 +4614,7 @@ export default function App() {
         defaultTaskId={selectedTask?.id || ''}
       >
         <LiquidBackdrop theme={theme}>
-          <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
           <StatusBar style={resolvedDark ? 'light' : 'dark'} />
-
           {showScanner && identity ? (
             <PairScannerScreen
               theme={theme}
@@ -4607,7 +4623,10 @@ export default function App() {
               onCancel={() => setPairOpen(false)}
               onPair={handlePair}
             />
-          ) : showWelcome ? (
+          ) : (
+          <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+
+          {showWelcome ? (
             <WelcomeScreen
               theme={theme}
               onStartScan={() => {
@@ -5800,6 +5819,7 @@ export default function App() {
             }}
           />
           </SafeAreaView>
+          )}
           <OverlayPortalHost />
           {bootVisible && (
             <BootSplash
@@ -5866,10 +5886,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: StyleSheet.hairlineWidth,
-    shadowOpacity: 0.32,
+    shadowOpacity: Platform.OS === 'ios' ? 0.32 : 0,
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 4 },
-    elevation: 8,
+    elevation: 0,
   },
   updateTabDot: {
     position: 'absolute',

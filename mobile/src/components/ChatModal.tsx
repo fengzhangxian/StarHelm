@@ -20,7 +20,13 @@ import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
 import { usePreviewActions } from '../context/PreviewContext';
 import { BottomSheet } from './BottomSheet';
-import { GlassBlurLayer, GlassButton, GlassTopSheen, LiquidBackdrop } from './LiquidGlass';
+import {
+  GlassBlurLayer,
+  GlassButton,
+  GlassTopSheen,
+  LiquidBackdrop,
+  resolveAndroidBlurSurfaceBg,
+} from './LiquidGlass';
 import { InlinePreviewImage, MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot } from '../utils/media';
 import { resolvePeerHostName } from '../utils/dispatchHelpers';
@@ -214,7 +220,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
       </View>
       {!isUser && (
         <View style={styles.msgFoot}>
-          <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
+          <Text style={{ color: theme.text3, fontSize: 11, flexShrink: 1 }} numberOfLines={1}>
             {footMeta}
           </Text>
           <View style={styles.msgActs}>
@@ -853,6 +859,17 @@ function ChatModalInner({
         ? detail.streamingEngine || ''
         : '';
 
+  const headerBg =
+    Platform.OS === 'android'
+      ? resolveAndroidBlurSurfaceBg(theme.railBg, theme.mode, false)
+      : theme.railBg;
+  const composerBg =
+    Platform.OS === 'android'
+      ? resolveAndroidBlurSurfaceBg(theme.glassBgStrong, theme.mode, true)
+      : theme.glassBgStrong;
+  const hasDraft = Boolean(input.trim() || pendingImgs.length > 0);
+  const showComposerActBar = hasDraft && (isRunning || queuedMessages.length > 0);
+
   return (
     <OverlayPortal visible={visible} zIndex={155} onRequestClose={onClose}>
       <LiquidBackdrop theme={theme}>
@@ -868,7 +885,7 @@ function ChatModalInner({
                 styles.header,
                 {
                   borderBottomColor: theme.glassBorder,
-                  backgroundColor: theme.railBg,
+                  backgroundColor: headerBg,
                   overflow: 'hidden',
                 },
               ]}
@@ -1106,7 +1123,7 @@ function ChatModalInner({
                 styles.composerWrap,
                 {
                   borderTopColor: theme.glassBorder,
-                  backgroundColor: theme.glassBgStrong,
+                  backgroundColor: composerBg,
                   paddingBottom: Math.max(insets.bottom, 10) + 4,
                   overflow: 'hidden',
                 },
@@ -1140,10 +1157,18 @@ function ChatModalInner({
                                 returnKeyType="done"
                                 onSubmitEditing={() => void handleSaveQueuedEdit(qm.id)}
                               />
-                              <Pressable onPress={() => void handleSaveQueuedEdit(qm.id)} style={[styles.queueBtn, { backgroundColor: theme.accent }]}>
-                                <Text style={{ color: '#fff', fontSize: 11, fontWeight: '600' }}>存</Text>
+                              <Pressable
+                                hitSlop={6}
+                                onPress={() => void handleSaveQueuedEdit(qm.id)}
+                                style={[styles.queueBtn, { backgroundColor: theme.accent }]}
+                              >
+                                <Text style={{ color: theme.accentFg, fontSize: 11, fontWeight: '600' }}>存</Text>
                               </Pressable>
-                              <Pressable onPress={() => { setEditingQueuedId(''); setEditingQueuedText(''); }} style={[styles.queueBtn, { borderColor: theme.border, borderWidth: StyleSheet.hairlineWidth }]}>
+                              <Pressable
+                                hitSlop={6}
+                                onPress={() => { setEditingQueuedId(''); setEditingQueuedText(''); }}
+                                style={[styles.queueBtn, { borderColor: theme.border, borderWidth: StyleSheet.hairlineWidth }]}
+                              >
                                 <Text style={{ color: theme.text3, fontSize: 11 }}>取消</Text>
                               </Pressable>
                             </>
@@ -1177,6 +1202,7 @@ function ChatModalInner({
                               {queuedMessages.length > 1 && (
                                 <>
                                   <Pressable
+                                    hitSlop={6}
                                     disabled={qIdx === 0}
                                     onPress={() => void handleMoveQueued(qm.id, -1)}
                                     style={[styles.queueMiniIco, { opacity: qIdx === 0 ? 0.3 : 1 }]}
@@ -1184,6 +1210,7 @@ function ChatModalInner({
                                     <Ionicons name="chevron-up" size={14} color={theme.text2} />
                                   </Pressable>
                                   <Pressable
+                                    hitSlop={6}
                                     disabled={qIdx === queuedMessages.length - 1}
                                     onPress={() => void handleMoveQueued(qm.id, 1)}
                                     style={[styles.queueMiniIco, { opacity: qIdx === queuedMessages.length - 1 ? 0.3 : 1 }]}
@@ -1193,12 +1220,17 @@ function ChatModalInner({
                                 </>
                               )}
                               <Pressable
+                                hitSlop={6}
                                 onPress={() => void handleSendQueuedNow(qm.id)}
                                 style={[styles.queueBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder, borderWidth: StyleSheet.hairlineWidth }]}
                               >
                                 <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>立即发</Text>
                               </Pressable>
-                              <Pressable onPress={() => void handleRemoveQueued(qm.id)} style={styles.queueMiniIco}>
+                              <Pressable
+                                hitSlop={6}
+                                onPress={() => void handleRemoveQueued(qm.id)}
+                                style={styles.queueMiniIco}
+                              >
                                 <Ionicons name="close" size={14} color={theme.text3} />
                               </Pressable>
                             </>
@@ -1261,61 +1293,22 @@ function ChatModalInner({
                 </ScrollView>
               )}
 
-              <View style={[styles.inputRow, { backgroundColor: theme.card, borderColor: theme.border }]}>
-                <Pressable onPress={openRefPicker} style={styles.toolIcon}>
-                  <Ionicons name="at-outline" size={20} color={theme.text2} />
-                </Pressable>
-                <Pressable onPress={() => void handlePickImage()} style={styles.toolIcon}>
-                  <Ionicons name="image-outline" size={19} color={theme.text2} />
-                </Pressable>
-                <TextInput
-                  style={[styles.textInput, { color: theme.text1 }]}
-                  value={input}
-                  onChangeText={setInput}
-                  placeholder={
-                    !online
-                      ? '未连接到桌面端'
-                      : isRunning
-                        ? '可继续输入加入排队，或点右侧停止…'
-                        : '输入问题，或点 @ 引用任务/评审…'
-                  }
-                  placeholderTextColor={theme.text3}
-                  editable={online && !sending}
-                  multiline
-                />
-                {isRunning ? (
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                    {Boolean(input.trim() || pendingImgs.length > 0) && (
-                      <>
-                        <GlassButton
-                          theme={theme}
-                          variant="primary"
-                          size="sm"
-                          label="排队"
-                          disabled={!online || sending}
-                          onPress={() => void handleSend(undefined, 'queue')}
-                        />
-                        <GlassButton
-                          theme={theme}
-                          variant="glass"
-                          size="sm"
-                          label="立即发"
-                          disabled={!online || sending}
-                          onPress={() => void handleSend(undefined, 'now')}
-                        />
-                      </>
-                    )}
-                    <GlassButton
-                      theme={theme}
-                      variant="danger"
-                      size="sm"
-                      label={stopping ? '停止中…' : '停止'}
-                      disabled={stopping}
-                      onPress={() => void handleStop()}
+              {showComposerActBar && (
+                <View style={[styles.composerActBar, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                  <View style={styles.composerActMeta}>
+                    <Ionicons
+                      name={isRunning ? 'sparkles-outline' : 'layers-outline'}
+                      size={13}
+                      color={theme.accent}
                     />
+                    <Text
+                      style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600', flexShrink: 1 }}
+                      numberOfLines={1}
+                    >
+                      {isRunning ? '回复中' : '待发队列'}
+                    </Text>
                   </View>
-                ) : queuedMessages.length > 0 && Boolean(input.trim() || pendingImgs.length > 0) ? (
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                  <View style={styles.composerActBtns}>
                     <GlassButton
                       theme={theme}
                       variant="primary"
@@ -1332,14 +1325,58 @@ function ChatModalInner({
                       disabled={!online || sending}
                       onPress={() => void handleSend(undefined, 'now')}
                     />
+                    {isRunning && (
+                      <GlassButton
+                        theme={theme}
+                        variant="danger"
+                        size="sm"
+                        label={stopping ? '停止中…' : '停止'}
+                        disabled={stopping}
+                        onPress={() => void handleStop()}
+                      />
+                    )}
                   </View>
+                </View>
+              )}
+
+              <View style={[styles.inputRow, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                <Pressable onPress={openRefPicker} style={styles.toolIcon}>
+                  <Ionicons name="at-outline" size={20} color={theme.text2} />
+                </Pressable>
+                <Pressable onPress={() => void handlePickImage()} style={styles.toolIcon}>
+                  <Ionicons name="image-outline" size={19} color={theme.text2} />
+                </Pressable>
+                <TextInput
+                  style={[styles.textInput, { color: theme.text1 }]}
+                  value={input}
+                  onChangeText={setInput}
+                  placeholder={
+                    !online
+                      ? '未连接到桌面端'
+                      : isRunning
+                        ? '可继续输入加入排队，或点停止…'
+                        : '输入问题，或点 @ 引用任务/评审…'
+                  }
+                  placeholderTextColor={theme.text3}
+                  editable={online && !sending}
+                  multiline
+                />
+                {showComposerActBar ? null : isRunning ? (
+                  <GlassButton
+                    theme={theme}
+                    variant="danger"
+                    size="sm"
+                    label={stopping ? '停止中…' : '停止'}
+                    disabled={stopping}
+                    onPress={() => void handleStop()}
+                  />
                 ) : (
                   <GlassButton
                     theme={theme}
                     variant="primary"
                     size="sm"
                     label={sending ? '发送中…' : '发送'}
-                    disabled={!online || sending || (!input.trim() && pendingImgs.length === 0)}
+                    disabled={!online || sending || !hasDraft}
                     onPress={() => void handleSend(undefined, 'now')}
                   />
                 )}
@@ -1609,7 +1646,6 @@ const styles = StyleSheet.create({
     width: 38,
     height: 38,
     borderRadius: 19,
-    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1629,7 +1665,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     minHeight: 34,
     borderRadius: RADIUS.pill,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   msgList: {
     paddingHorizontal: 14,
@@ -1649,7 +1685,7 @@ const styles = StyleSheet.create({
     width: 52,
     height: 52,
     borderRadius: 16,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1665,7 +1701,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 9,
     borderRadius: RADIUS.pill,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   msgRow: { gap: 6 },
   msgUser: { alignItems: 'flex-end' },
@@ -1674,7 +1710,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 13,
     paddingVertical: 10,
     borderRadius: RADIUS.lg,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   userBubble: {
     maxWidth: '86%',
@@ -1703,7 +1739,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 5,
     paddingVertical: 1,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   refPill: {
     flexDirection: 'row',
@@ -1712,23 +1747,29 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     minHeight: 28,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   msgFoot: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
     width: '100%',
     paddingHorizontal: 2,
-    gap: 8,
+    rowGap: 6,
+    columnGap: 8,
   },
-  msgActs: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  msgActs: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    flexShrink: 1,
+  },
   miniAct: {
     paddingHorizontal: 10,
     minHeight: 30,
     justifyContent: 'center',
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   thinkingBox: {
     flexDirection: 'row',
@@ -1749,7 +1790,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   composerWrap: {
     borderTopWidth: StyleSheet.hairlineWidth,
@@ -1772,7 +1812,7 @@ const styles = StyleSheet.create({
   queueItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
     paddingHorizontal: 8,
     paddingVertical: 5,
     borderRadius: RADIUS.sm,
@@ -1781,7 +1821,7 @@ const styles = StyleSheet.create({
   queueEditInp: {
     flex: 1,
     minHeight: 28,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 5,
     paddingHorizontal: 7,
     paddingVertical: 3,
@@ -1799,11 +1839,36 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   pendingStrip: { gap: 6, alignItems: 'center', paddingBottom: 2 },
+  composerActBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    rowGap: 6,
+    columnGap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  composerActMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  composerActBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
   inputRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
     gap: 4,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.lg,
     paddingHorizontal: 6,
     paddingVertical: 6,
@@ -1843,13 +1908,13 @@ const styles = StyleSheet.create({
   renameInput: {
     flex: 1,
     height: 36,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.sm,
     paddingHorizontal: 10,
     fontSize: 13,
   },
   sheetSearch: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     height: 40,

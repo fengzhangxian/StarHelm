@@ -1998,12 +1998,15 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         bindCurrentTask()
     }
 
+    private fun hairlinePx(): Int =
+        (0.5f * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+
     private fun makeBadge(text: String, txtColor: Int, bgColor: Int, strokeColor: Int = 0): TextView = TextView(this).apply {
         this.text = text
         setTextColor(txtColor)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.DEFAULT_BOLD
-        background = roundBg(bgColor, 10, strokeColor, if (strokeColor != 0) 1 else 0)
+        background = roundBg(bgColor, 10, 0, 0)
         setPadding(dp(10), dp(4), dp(10), dp(4))
         isSingleLine = true
         layoutParams = LinearLayout.LayoutParams(
@@ -2016,7 +2019,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         setTextColor(txtColor)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.DEFAULT_BOLD
-        background = roundBg(bgColor, 9, strokeColor, if (strokeColor != 0) 1 else 0)
+        background = roundBg(bgColor, 9, 0, 0)
         setPadding(dp(10), dp(6), dp(10), dp(6))
         isSingleLine = true
         layoutParams = LinearLayout.LayoutParams(
@@ -2033,12 +2036,12 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
     ): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        background = roundBg(
-            if (isActive) Color.parseColor("#306366F1") else Color.parseColor("#12FFFFFF"),
-            10,
-            if (isActive) Color.parseColor("#70818CF8") else Color.parseColor("#1EFFFFFF"),
-            1
-        )
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            setColor(if (isActive) Color.parseColor("#306366F1") else Color.parseColor("#12FFFFFF"))
+            if (isActive) setStroke(hairlinePx(), Color.parseColor("#52818CF8"))
+        }
         setPadding(dp(10), dp(6), dp(11), dp(6))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2067,7 +2070,12 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
-        background = roundBg(bgColor, 12, strokeColor, 1)
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(12).toFloat()
+            setColor(bgColor)
+            if (strokeColor != 0) setStroke(hairlinePx(), strokeColor)
+        }
         setPadding(dp(8), dp(9), dp(8), dp(9))
         isSingleLine = true
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -2077,9 +2085,9 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
     }
 
     private fun makeHairlineDivider(vPadDp: Int = 0): View = View(this).apply {
-        setBackgroundColor(Color.parseColor("#10FFFFFF"))
+        setBackgroundColor(Color.parseColor("#0DFFFFFF"))
         layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+            LinearLayout.LayoutParams.MATCH_PARENT, hairlinePx()
         ).apply {
             if (vPadDp > 0) {
                 topMargin = dp(vPadDp)
@@ -3532,6 +3540,9 @@ object StarHelmWidgetGlass {
         return GlassWindowResult(blurActive = blurActive, scrimColor = scrimColor)
     }
 
+    private fun hairlinePx(context: Context): Int =
+        (0.5f * context.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+
     fun buildGlassCardBackground(
         context: Context,
         blurActive: Boolean,
@@ -3539,31 +3550,31 @@ object StarHelmWidgetGlass {
         cornerRadiusDp: Int = 26,
     ): Drawable {
         val radiusPx = dp(context, cornerRadiusDp).toFloat()
-        val strokePx = dp(context, 1).coerceAtLeast(1)
+        val strokePx = hairlinePx(context)
         val palette = when {
             isLight && blurActive -> GlassCardPalette(
-                Color.parseColor("#CCF6F8FF"),
-                Color.parseColor("#D6F1F5FE"),
-                Color.parseColor("#E0EBF0FB"),
-                Color.parseColor("#55FFFFFF"),
+                Color.parseColor("#E4F6F8FF"),
+                Color.parseColor("#ECF2F5FE"),
+                Color.parseColor("#F2EDF1FA"),
+                Color.parseColor("#28FFFFFF"),
             )
             isLight -> GlassCardPalette(
-                Color.parseColor("#F0F6F8FF"),
-                Color.parseColor("#F5F2F5FC"),
-                Color.parseColor("#F8EDF1FA"),
-                Color.parseColor("#331E293B"),
+                Color.parseColor("#F2F6F8FF"),
+                Color.parseColor("#F6F2F5FC"),
+                Color.parseColor("#FAEDF1FA"),
+                Color.parseColor("#181E293B"),
             )
             blurActive -> GlassCardPalette(
-                Color.parseColor("#BA131728"),
-                Color.parseColor("#C4101423"),
-                Color.parseColor("#CE0B0E1A"),
-                Color.parseColor("#3894A3FF"),
+                Color.parseColor("#E2121624"),
+                Color.parseColor("#EA0F1320"),
+                Color.parseColor("#F00C0F1A"),
+                Color.parseColor("#18FFFFFF"),
             )
             else -> GlassCardPalette(
-                Color.parseColor("#E4111524"),
-                Color.parseColor("#E90E1220"),
-                Color.parseColor("#EE0A0D18"),
-                Color.parseColor("#2E94A3FF"),
+                Color.parseColor("#EC111524"),
+                Color.parseColor("#F20E1220"),
+                Color.parseColor("#F60A0D18"),
+                Color.parseColor("#16FFFFFF"),
             )
         }
 
@@ -3576,8 +3587,8 @@ object StarHelmWidgetGlass {
             setStroke(strokePx, palette.stroke)
         }
 
-        val sheenTop = if (isLight) Color.parseColor("#38FFFFFF") else Color.parseColor("#18A5B4FC")
-        val sheenMid = if (isLight) Color.parseColor("#0AFFFFFF") else Color.parseColor("#04FFFFFF")
+        val sheenTop = if (isLight) Color.parseColor("#26FFFFFF") else Color.parseColor("#11A5B4FC")
+        val sheenMid = if (isLight) Color.parseColor("#06FFFFFF") else Color.parseColor("#03FFFFFF")
         val sheen = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(sheenTop, sheenMid, Color.TRANSPARENT)
@@ -3604,16 +3615,16 @@ object StarHelmWidgetGlass {
             else -> Color.parseColor("#12FFFFFF")
         }
         val stroke = when {
-            isLight && indigoTinted -> Color.parseColor("#336366F1")
-            isLight -> Color.parseColor("#16161B26")
-            indigoTinted -> Color.parseColor("#3D818CF8")
-            else -> Color.parseColor("#1AFFFFFF")
+            isLight && indigoTinted -> Color.parseColor("#226366F1")
+            isLight -> Color.parseColor("#0F161B26")
+            indigoTinted -> Color.parseColor("#24818CF8")
+            else -> Color.parseColor("#11FFFFFF")
         }
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(context, cornerRadiusDp).toFloat()
             setColor(fill)
-            setStroke(dp(context, 1).coerceAtLeast(1), stroke)
+            setStroke(hairlinePx(context), stroke)
         }
     }
 }

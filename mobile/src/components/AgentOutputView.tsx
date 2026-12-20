@@ -1061,7 +1061,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   accBox: {
     borderRadius: RADIUS.md,
@@ -1138,7 +1137,7 @@ const styles = StyleSheet.create({
   },
   diffWrap: {
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   diffInner: { paddingVertical: 8, minWidth: '100%' },
@@ -1155,7 +1154,7 @@ const styles = StyleSheet.create({
   },
   termWrap: {
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   termBar: {

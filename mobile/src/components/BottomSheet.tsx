@@ -67,7 +67,7 @@ export function BottomSheet({ visible, title, theme, onClose, zIndex = 100, chil
             <Pressable
               onPress={onClose}
               hitSlop={12}
-              style={[styles.closeBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
+              style={[styles.closeBtn, { backgroundColor: theme.sub }]}
             >
               <Ionicons name="close" size={16} color={theme.text2} />
             </Pressable>
@@ -85,7 +85,7 @@ const styles = StyleSheet.create({
   sheet: {
     borderTopLeftRadius: RADIUS.xl,
     borderTopRightRadius: RADIUS.xl,
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
     borderLeftWidth: 0,
     borderRightWidth: 0,
     borderBottomWidth: 0,
@@ -96,7 +96,7 @@ const styles = StyleSheet.create({
     width: 38,
     height: 4,
     borderRadius: 2,
-    opacity: 0.42,
+    opacity: 0.52,
     alignSelf: 'center',
     marginTop: 10,
   },
@@ -110,10 +110,9 @@ const styles = StyleSheet.create({
   },
   title: { fontSize: 17, fontWeight: '700', letterSpacing: -0.2 },
   closeBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    borderWidth: StyleSheet.hairlineWidth,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },

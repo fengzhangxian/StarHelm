@@ -317,7 +317,7 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
                     styles.cell,
                     isInRange && { backgroundColor: theme.accentSoft, borderRadius: 4 },
                     isEndpoint && { backgroundColor: theme.accent, borderRadius: 8 },
-                    !isEndpoint && isToday && { borderWidth: 1, borderColor: theme.accent, borderRadius: 8 },
+                    !isEndpoint && isToday && { borderWidth: StyleSheet.hairlineWidth, borderColor: theme.accent, borderRadius: 8 },
                   ]}
                   onPress={() => handlePickDay(cell.ymd)}
                 >
@@ -413,7 +413,7 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
 
 const styles = StyleSheet.create({
   card: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     padding: 10,
   },
@@ -431,7 +431,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 6,
     borderRadius: 8,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   hd: {
     flexDirection: 'row',

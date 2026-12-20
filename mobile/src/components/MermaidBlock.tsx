@@ -320,7 +320,7 @@ export function MermaidBlock({
 const styles = StyleSheet.create({
   card: {
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   head: {

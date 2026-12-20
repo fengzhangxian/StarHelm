@@ -202,23 +202,15 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
       <View style={styles.header}>
         <Text style={[styles.title, { color: theme.text1 }]}>代码评审</Text>
         <View style={styles.acts}>
-          <Pressable
+          <GlassButton
+            theme={theme}
+            variant="glass"
+            size="sm"
+            icon="sync-outline"
+            label={refreshing ? '同步中' : '同步'}
             disabled={!online || refreshing}
-            onPress={() => {
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-              onSync();
-            }}
-            style={{ opacity: online ? 1 : 0.45 }}
-          >
-            <GlassSurface theme={theme} radius={RADIUS.pill}>
-              <View style={styles.pillInner}>
-                <Ionicons name="sync-outline" size={14} color={theme.text2} />
-                <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '600' }}>
-                  {refreshing ? '同步中' : '同步'}
-                </Text>
-              </View>
-            </GlassSurface>
-          </Pressable>
+            onPress={onSync}
+          />
 
           <GlassButton
             theme={theme}
@@ -234,22 +226,24 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
 
       {/* Search + Status Filter Chips */}
       <View style={styles.ctrlWrap}>
-        <View style={[styles.searchBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-          <Ionicons name="search-outline" size={15} color={theme.text3} />
-          <TextInput
-            style={[styles.searchInput, { color: theme.text1 }]}
-            value={search}
-            onChangeText={setSearch}
-            placeholder="搜索仓库 / #编号 / 标题 / 提交人"
-            placeholderTextColor={theme.text3}
-            returnKeyType="search"
-          />
-          {search.length > 0 && (
-            <Pressable onPress={() => setSearch('')} hitSlop={8}>
-              <Ionicons name="close-circle" size={15} color={theme.text3} />
-            </Pressable>
-          )}
-        </View>
+        <GlassSurface theme={theme} blur={false} radius={RADIUS.md}>
+          <View style={styles.searchBox}>
+            <Ionicons name="search-outline" size={15} color={theme.text3} />
+            <TextInput
+              style={[styles.searchInput, { color: theme.text1 }]}
+              value={search}
+              onChangeText={setSearch}
+              placeholder="搜索仓库 / #编号 / 标题 / 提交人"
+              placeholderTextColor={theme.text3}
+              returnKeyType="search"
+            />
+            {search.length > 0 && (
+              <Pressable onPress={() => setSearch('')} hitSlop={8}>
+                <Ionicons name="close-circle" size={15} color={theme.text3} />
+              </Pressable>
+            )}
+          </View>
+        </GlassSurface>
 
         <ScrollView
           horizontal
@@ -262,6 +256,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
             return (
               <Pressable
                 key={key}
+                hitSlop={6}
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
                   setFilter(key);
@@ -301,7 +296,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
             onRefresh={onSync}
             tintColor={theme.accent}
             colors={[theme.accent]}
-            progressBackgroundColor={theme.bg}
+            progressBackgroundColor={theme.glassBgStrong}
           />
         }
         ListEmptyComponent={
@@ -544,6 +539,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
               {repos.slice(0, 8).map(r => (
                 <Pressable
                   key={r.name}
+                  hitSlop={6}
                   onPress={() => {
                     Haptics.selectionAsync().catch(() => {});
                     setMrInput(`${r.name} #`);
@@ -576,26 +572,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingTop: 12,
-    paddingBottom: 8,
+    paddingBottom: 10,
   },
   title: { fontSize: 22, fontWeight: '700', letterSpacing: -0.4 },
   acts: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  pillInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  ctrlWrap: { paddingHorizontal: 18, paddingBottom: 10, gap: 8 },
+  ctrlWrap: { paddingHorizontal: 16, paddingBottom: 10, gap: 8 },
   searchBox: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    borderWidth: 1,
-    borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     minHeight: 38,
   },
@@ -614,7 +601,7 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  list: { paddingHorizontal: 18, paddingTop: 2, paddingBottom: 156, gap: 12 },
+  list: { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 136, gap: 12 },
   emptyCard: { marginTop: 24 },
   emptyInner: { paddingVertical: 42, alignItems: 'center', gap: 12 },
   emptyIcon: { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center' },
@@ -627,13 +614,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8.5,
     paddingVertical: 3,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   repoChip: {
     paddingHorizontal: 8.5,
     paddingVertical: 3,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   cardTitle: { fontSize: 15.5, fontWeight: '700', lineHeight: 22, letterSpacing: -0.2 },
   branchPill: {
@@ -645,7 +630,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: RADIUS.sm,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   branchTxt: {
     fontSize: 11,
@@ -668,7 +652,7 @@ const styles = StyleSheet.create({
   },
   summary: { fontSize: 13.2, lineHeight: 19.5 },
   input: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 14,
     minHeight: 44,

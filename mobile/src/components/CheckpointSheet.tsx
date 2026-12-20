@@ -141,7 +141,7 @@ export function CheckpointSheet({
       theme={theme}
       onClose={onClose}
     >
-      <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+      <ScrollView style={styles.scrollBody} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {/* Kind & Risk Strip + AI Advisor trigger */}
         <View style={styles.topStrip}>
           <View
@@ -165,6 +165,7 @@ export function CheckpointSheet({
             <Pressable
               disabled={loadingAdvice}
               onPress={() => void askAdvisor()}
+              hitSlop={8}
               style={[
                 styles.adviseBtn,
                 { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
@@ -191,6 +192,7 @@ export function CheckpointSheet({
               </Text>
               {advice.recommendedOption ? (
                 <Pressable
+                  hitSlop={8}
                   onPress={() => {
                     Haptics.selectionAsync().catch(() => {});
                     const rec = advice.recommendedOption!;
@@ -371,6 +373,9 @@ export function CheckpointSheet({
 }
 
 const styles = StyleSheet.create({
+  scrollBody: {
+    flexShrink: 1,
+  },
   topStrip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -385,7 +390,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   adviseBtn: {
     flexDirection: 'row',
@@ -394,7 +398,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 4.5,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   adviceCard: {
     padding: 10,
@@ -413,9 +416,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: RADIUS.pill,
-    borderWidth: StyleSheet.hairlineWidth,
   },
-  cmdBox: { padding: 10, borderRadius: 8, borderWidth: 1, marginBottom: 12 },
+  cmdBox: { padding: 10, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, marginBottom: 12 },
   cmdTxt: {
     fontSize: 12,
     fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
@@ -428,7 +430,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     paddingHorizontal: 12,
     borderRadius: 11,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   imgRow: {
     flexDirection: 'row',
@@ -442,13 +444,12 @@ const styles = StyleSheet.create({
     width: 42,
     height: 42,
     borderRadius: 10,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
   input: {
     flex: 1,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 10,
     paddingHorizontal: 12,
     height: 42,

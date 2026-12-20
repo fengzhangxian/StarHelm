@@ -244,6 +244,21 @@ func (s *Service) connectEnabledForSync() bool {
 	return false
 }
 
+func (s *Service) mobileConnectEnabledForSync() bool {
+	if s == nil {
+		return false
+	}
+	if s.store != nil {
+		if cfg, err := s.store.LoadSettings(context.Background()); err == nil {
+			return cfg.EffectiveConnectConfig().Enabled
+		}
+	}
+	if conn := s.currentConnectManager(); conn != nil && conn.IsEnabled() {
+		return true
+	}
+	return false
+}
+
 func (s *Service) localConnectRoutesForSync() []string {
 	if s == nil {
 		return nil
@@ -492,6 +507,7 @@ func (s *Service) SetSyncEngine(e *synceng.Engine) {
 	if e != nil {
 		e.SetHostCapabilitiesProvider(s.hostCapabilitiesSnapshot)
 		e.SetConnectEnabledProvider(s.connectEnabledForSync)
+		e.SetMobileConnectEnabledProvider(s.mobileConnectEnabledForSync)
 	}
 }
 
@@ -503,10 +519,11 @@ func (s *Service) ensureSyncEngine() *synceng.Engine {
 		return eng
 	}
 	eng := synceng.NewEngine(synceng.EngineOptions{
-		Store:                    s.store,
-		HostCapabilitiesProvider: s.hostCapabilitiesSnapshot,
-		ConnectEnabledProvider:   s.connectEnabledForSync,
-		LocalRoutesProvider:      s.localConnectRoutesForSync,
+		Store:                        s.store,
+		HostCapabilitiesProvider:     s.hostCapabilitiesSnapshot,
+		ConnectEnabledProvider:       s.connectEnabledForSync,
+		MobileConnectEnabledProvider: s.mobileConnectEnabledForSync,
+		LocalRoutesProvider:          s.localConnectRoutesForSync,
 		OnMembersChanged: func(mCtx context.Context, grp domain.SyncSpaceGroup) {
 			if conn := s.currentConnectManager(); conn != nil {
 				conn.SyncSpaceMembers(mCtx, grp)
@@ -728,6 +745,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			} else if cur.RoleProfile != "" {
 				next.RoleProfile = cur.RoleProfile
 			}
+			if rawKeys != nil {
+				if _, ok := rawKeys["defaultStreamView"]; !ok && strings.TrimSpace(cur.DefaultStreamView) != "" {
+					next.DefaultStreamView = cur.DefaultStreamView
+				}
+			}
+			next.DefaultStreamView = domain.NormalizeStreamViewMode(next.DefaultStreamView)
 			if next.Features == nil {
 				f := next.EffectiveFeatures()
 				next.Features = &f
@@ -7327,6 +7350,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			RoleProfile          string               `json:"roleProfile"`
 			Features             *domain.FeatureFlags `json:"features"`
+			DefaultStreamView    string               `json:"defaultStreamView"`
 			ApplyPromptTemplates bool                 `json:"applyPromptTemplates"`
 			CompleteOnboarding   bool                 `json:"completeOnboarding"`
 			CloudAIProtocol      string               `json:"cloudAiProtocol"`
@@ -7367,6 +7391,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				f.MatrixView = prevF.MatrixView
 				f.SwimlaneView = prevF.SwimlaneView
 				cur.Features = &f
+			}
+			if strings.TrimSpace(p.DefaultStreamView) != "" {
+				cur.DefaultStreamView = domain.NormalizeStreamViewMode(p.DefaultStreamView)
 			}
 			if p.CompleteOnboarding {
 				cur.OnboardingCompleted = true

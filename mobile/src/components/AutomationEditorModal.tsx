@@ -2088,7 +2088,6 @@ const styles = StyleSheet.create({
     width: 34,
     height: 34,
     borderRadius: 17,
-    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2105,10 +2104,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: RADIUS.pill,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   aiInput: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 11,
     paddingVertical: 9,
@@ -2132,7 +2131,7 @@ const styles = StyleSheet.create({
   field: { gap: 6 },
   lbl: { fontSize: 11.5, fontWeight: '600' },
   input: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     height: 42,
@@ -2146,7 +2145,7 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
   },
   promptInput: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
@@ -2188,7 +2187,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 6.5,
     borderRadius: RADIUS.pill,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   hostChip: {
     flexDirection: 'row',

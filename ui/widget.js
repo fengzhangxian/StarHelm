@@ -4986,6 +4986,8 @@
     if (dl) dl.innerHTML = availModels.map(m => `<option value="${esc(m)}"></option>`).join('');
     const modelInp = $('#wPfModel');
     if (modelInp) {
+      upgradeDatalistInput(modelInp);
+      if (ddState.comboEl === modelInp) closeComboPop(false);
       modelInp.value = pf.model || '';
       modelInp.placeholder = pfModelPlaceholderFor(st, pf.subAgent);
     }
@@ -5328,6 +5330,7 @@
       btn.title = `${lbl}（双击标题栏也可切换）`;
       btn.setAttribute('aria-label', lbl);
     }
+    $('#wDispatchPreflight')?.classList.toggle('is-maximized', Boolean(state.preflightExpanded));
   }
 
   async function toggleDispatchPreflightMax() {
@@ -7752,13 +7755,817 @@
     } catch (err) { showToast('撤销失败：' + (err?.message || err)); }
   });
 
+  // =========================================================================
+  // Custom Frosted-Glass Dropdown Portals (#wSelectPop & #wComboPop)
+  // Replaces ALL native WebView2 <select> and <input list="..."> popups
+  // =========================================================================
+  const DD_CHECK_SVG = '<svg class="w-dd-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+  const DD_SEARCH_SVG = '<svg class="w-dd-search-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+
+  const ddState = {
+    selectEl: null,
+    selectPop: null,
+    selectSearchWrap: null,
+    selectSearchEl: null,
+    selectListEl: null,
+    selectItems: [],
+    selectActiveIdx: -1,
+    selectQuery: '',
+    selectHasSearch: false,
+
+    comboEl: null,
+    comboPop: null,
+    comboListEl: null,
+    comboItems: [],
+    comboActiveIdx: -1,
+    comboFilterActive: false,
+    comboSuppressFocusOpen: false,
+    comboPointerDownInside: false,
+  };
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected || el.hidden) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function isCustomDropdownOpen() {
+    return Boolean(
+      (ddState.selectPop && !ddState.selectPop.hidden)
+      || (ddState.comboPop && !ddState.comboPop.hidden)
+    );
+  }
+
+  function ddFuzzyScore(query, text) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return 1;
+    const t = String(text || '').toLowerCase();
+    if (!t) return 0;
+    if (t === q) return 100;
+    if (t.startsWith(q)) return 80;
+    if (t.includes(q)) return 60;
+    const parts = q.split(/\s+/).filter(Boolean);
+    if (parts.length > 1 && parts.every(p => t.includes(p))) return 45;
+    let qi = 0;
+    for (let i = 0; i < t.length && qi < q.length; i++) {
+      if (t[i] === q[qi]) qi++;
+    }
+    return qi === q.length ? 20 : 0;
+  }
+
+  function positionDropdownPortal(popEl, listEl, triggerEl, maxListHeight, hasSearch, keepDirection) {
+    if (!popEl || !listEl || !triggerEl || !isElementVisible(triggerEl)) return false;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) return false;
+
+    const pad = 8;
+    const gap = 5;
+    const trigW = Math.round(rect.width);
+    const maxW = Math.min(Math.max(trigW, 240), vw - pad * 2);
+    popEl.style.minWidth = `${Math.min(trigW, vw - pad * 2)}px`;
+    popEl.style.width = trigW >= 150 ? `${Math.min(trigW, vw - pad * 2)}px` : 'max-content';
+    popEl.style.maxWidth = `${maxW}px`;
+    listEl.style.maxHeight = `${maxListHeight}px`;
+
+    const wasHidden = popEl.hidden;
+    if (wasHidden) {
+      popEl.style.visibility = 'hidden';
+      popEl.hidden = false;
+    }
+
+    const searchH = hasSearch && ddState.selectSearchWrap && !ddState.selectSearchWrap.hidden
+      ? (ddState.selectSearchWrap.offsetHeight || 39)
+      : 0;
+    const naturalH = popEl.offsetHeight;
+    const spaceBelow = vh - rect.bottom - gap - pad;
+    const spaceAbove = rect.top - gap - pad;
+
+    let placeAbove;
+    if (keepDirection) {
+      placeAbove = popEl.classList.contains('is-above');
+    } else {
+      placeAbove = (spaceBelow < naturalH) && (spaceAbove > spaceBelow);
+    }
+
+    const avail = Math.max(72, placeAbove ? spaceAbove : spaceBelow);
+    const clampedListMax = Math.max(56, Math.min(maxListHeight, avail - searchH - 12));
+    listEl.style.maxHeight = `${clampedListMax}px`;
+
+    const actualW = popEl.offsetWidth;
+    const actualH = popEl.offsetHeight;
+    const left = Math.max(pad, Math.min(Math.round(rect.left), vw - actualW - pad));
+    const top = placeAbove
+      ? Math.max(pad, Math.round(rect.top - gap - actualH))
+      : Math.min(vh - pad - actualH, Math.round(rect.bottom + gap));
+
+    popEl.style.left = `${left}px`;
+    popEl.style.top = `${top}px`;
+    popEl.classList.toggle('is-above', placeAbove);
+    if (wasHidden) popEl.style.visibility = '';
+    return true;
+  }
+
+  // ---- Custom <select> Portal (#wSelectPop) ----
+  function ensureSelectPop() {
+    if (ddState.selectPop && ddState.selectPop.isConnected) return ddState.selectPop;
+    const pop = document.createElement('div');
+    pop.id = 'wSelectPop';
+    pop.className = 'w-dd-pop w-sel-pop';
+    pop.setAttribute('role', 'listbox');
+    pop.hidden = true;
+    pop.innerHTML = `
+      <div class="w-dd-search-wrap" hidden>
+        ${DD_SEARCH_SVG}
+        <input type="text" class="w-dd-search" placeholder="筛选选项…" autocomplete="off" spellcheck="false" aria-label="筛选选项" />
+      </div>
+      <div class="w-dd-list"></div>
+    `;
+    document.body.appendChild(pop);
+    ddState.selectPop = pop;
+    ddState.selectSearchWrap = pop.querySelector('.w-dd-search-wrap');
+    ddState.selectSearchEl = pop.querySelector('.w-dd-search');
+    ddState.selectListEl = pop.querySelector('.w-dd-list');
+
+    ddState.selectSearchEl.addEventListener('input', e => {
+      ddState.selectQuery = String(e.target.value || '');
+      renderSelectPopList();
+      if (ddState.selectEl) {
+        positionDropdownPortal(ddState.selectPop, ddState.selectListEl, ddState.selectEl, 220, ddState.selectHasSearch, true);
+      }
+    });
+
+    ddState.selectListEl.addEventListener('mousedown', e => {
+      const btn = e.target.closest('.w-dd-opt');
+      if (!btn || btn.classList.contains('is-disabled')) return;
+      e.preventDefault();
+      const idx = Number(btn.dataset.optIdx);
+      if (Number.isInteger(idx)) commitSelectOption(idx);
+    });
+
+    ddState.selectListEl.addEventListener('mousemove', e => {
+      const btn = e.target.closest('.w-dd-opt');
+      if (!btn || btn.classList.contains('is-disabled')) return;
+      const itemIdx = ddState.selectItems.findIndex(it => it.el === btn);
+      if (itemIdx >= 0 && itemIdx !== ddState.selectActiveIdx) {
+        setSelectActive(itemIdx, false);
+      }
+    });
+
+    return pop;
+  }
+
+  function setSelectActive(idx, scrollIntoView) {
+    const items = ddState.selectItems;
+    if (!items.length) {
+      ddState.selectActiveIdx = -1;
+      return;
+    }
+    const clamped = ((idx % items.length) + items.length) % items.length;
+    if (ddState.selectActiveIdx >= 0 && items[ddState.selectActiveIdx]?.el) {
+      items[ddState.selectActiveIdx].el.classList.remove('is-active');
+    }
+    ddState.selectActiveIdx = clamped;
+    const cur = items[clamped];
+    if (cur?.el) {
+      cur.el.classList.add('is-active');
+      if (scrollIntoView) cur.el.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function moveSelectActive(delta) {
+    if (!ddState.selectItems.length) return;
+    if (ddState.selectActiveIdx < 0) {
+      setSelectActive(delta > 0 ? 0 : ddState.selectItems.length - 1, true);
+    } else {
+      setSelectActive(ddState.selectActiveIdx + delta, true);
+    }
+  }
+
+  function renderSelectPopList() {
+    const sel = ddState.selectEl;
+    const listEl = ddState.selectListEl;
+    if (!sel || !listEl) return;
+
+    const q = ddState.selectQuery.trim();
+    const selIdx = sel.selectedIndex;
+    const htmlParts = [];
+    const entries = [];
+
+    const pushOption = (opt, groupDisabled, groupLabel) => {
+      const label = String(opt.textContent || opt.label || opt.value || '').trim();
+      const val = String(opt.value || '');
+      if (q) {
+        const hay = groupLabel ? `${groupLabel} ${label} ${val}` : `${label} ${val}`;
+        if (ddFuzzyScore(q, hay) <= 0) return false;
+      }
+      const disabled = Boolean(opt.disabled || groupDisabled);
+      const selected = opt.index === selIdx;
+      const entryIdx = entries.length;
+      if (!disabled) entries.push({ optIndex: opt.index, selected, el: null });
+      htmlParts.push(
+        `<button type="button" class="w-dd-opt${selected ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}" role="option" aria-selected="${selected ? 'true' : 'false'}" aria-disabled="${disabled ? 'true' : 'false'}" data-opt-idx="${opt.index}" data-entry-idx="${disabled ? -1 : entryIdx}" title="${esc(label)}">` +
+          `<span class="w-dd-opt-lbl">${esc(label)}</span>` +
+          `${selected ? DD_CHECK_SVG : ''}` +
+        `</button>`
+      );
+      return true;
+    };
+
+    for (const child of sel.children) {
+      if (child.tagName === 'OPTGROUP') {
+        const groupLabel = String(child.label || '').trim();
+        const groupDisabled = Boolean(child.disabled);
+        const startLen = htmlParts.length;
+        const headerIdx = startLen;
+        htmlParts.push('');
+        let added = 0;
+        for (const opt of child.children) {
+          if (opt.tagName === 'OPTION' && pushOption(opt, groupDisabled, groupLabel)) added++;
+        }
+        if (added > 0) {
+          htmlParts[headerIdx] = `<div class="w-dd-group" title="${esc(groupLabel)}">${esc(groupLabel)}</div>`;
+        } else {
+          htmlParts.splice(headerIdx, 1);
+        }
+      } else if (child.tagName === 'OPTION') {
+        pushOption(child, false, '');
+      }
+    }
+
+    if (htmlParts.length === 0) {
+      listEl.innerHTML = '<div class="w-dd-empty">无匹配选项</div>';
+      ddState.selectItems = [];
+      ddState.selectActiveIdx = -1;
+      return;
+    }
+
+    listEl.innerHTML = htmlParts.join('');
+    listEl.querySelectorAll('.w-dd-opt[data-entry-idx]').forEach(btn => {
+      const ei = Number(btn.dataset.entryIdx);
+      if (ei >= 0 && entries[ei]) entries[ei].el = btn;
+    });
+    ddState.selectItems = entries;
+    ddState.selectActiveIdx = -1;
+
+    const selEntryIdx = entries.findIndex(it => it.selected);
+    if (selEntryIdx >= 0) setSelectActive(selEntryIdx, false);
+    else if (entries.length > 0) setSelectActive(0, false);
+  }
+
+  function openSelectPop(sel) {
+    if (!sel || sel.tagName !== 'SELECT' || sel.disabled || sel.multiple || (sel.size && sel.size > 1)) return;
+    if (!isElementVisible(sel)) return;
+
+    closeComboPop(false);
+    if (ddState.selectEl && ddState.selectEl !== sel) {
+      ddState.selectEl.classList.remove('is-w-pop-open');
+      ddState.selectEl.setAttribute('aria-expanded', 'false');
+    }
+
+    const pop = ensureSelectPop();
+    ddState.selectEl = sel;
+    ddState.selectQuery = '';
+    ddState.selectHasSearch = sel.options.length >= 8;
+
+    sel.classList.add('is-w-pop-open');
+    sel.setAttribute('aria-expanded', 'true');
+
+    const isMono = /mono|consolas|courier/i.test(getComputedStyle(sel).fontFamily || '');
+    pop.classList.toggle('is-mono', isMono);
+    ddState.selectSearchWrap.hidden = !ddState.selectHasSearch;
+    ddState.selectSearchEl.value = '';
+
+    renderSelectPopList();
+    if (!positionDropdownPortal(pop, ddState.selectListEl, sel, 220, ddState.selectHasSearch, false)) {
+      closeSelectPop(false);
+      return;
+    }
+
+    if (ddState.selectActiveIdx >= 0 && ddState.selectItems[ddState.selectActiveIdx]?.el) {
+      ddState.selectItems[ddState.selectActiveIdx].el.scrollIntoView({ block: 'nearest' });
+    }
+
+    if (ddState.selectHasSearch) {
+      ddState.selectSearchEl.focus({ preventScroll: true });
+    } else {
+      sel.focus({ preventScroll: true });
+    }
+  }
+
+  function closeSelectPop(restoreFocus) {
+    const sel = ddState.selectEl;
+    if (ddState.selectPop) {
+      ddState.selectPop.hidden = true;
+      ddState.selectPop.classList.remove('is-above');
+    }
+    if (sel) {
+      sel.classList.remove('is-w-pop-open');
+      sel.setAttribute('aria-expanded', 'false');
+    }
+    ddState.selectEl = null;
+    ddState.selectItems = [];
+    ddState.selectActiveIdx = -1;
+    ddState.selectQuery = '';
+    ddState.selectHasSearch = false;
+    if (restoreFocus && sel && sel.isConnected && !sel.disabled) {
+      sel.focus({ preventScroll: true });
+    }
+  }
+
+  function commitSelectOption(optIndex) {
+    const sel = ddState.selectEl;
+    if (!sel) return;
+    const opt = sel.options[optIndex];
+    if (!opt || opt.disabled || opt.parentElement?.disabled) return;
+    sel.selectedIndex = optIndex;
+    sel.value = opt.value;
+    closeSelectPop(true);
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  // ---- Custom <input list="..."> Combobox Portal (#wComboPop) ----
+  function upgradeDatalistInput(inp) {
+    if (!inp || inp.tagName !== 'INPUT') return null;
+    const rawList = inp.getAttribute('list');
+    if (rawList) {
+      inp.setAttribute('data-w-list', rawList);
+      inp.removeAttribute('list');
+    }
+    const listId = inp.getAttribute('data-w-list');
+    if (!listId) return null;
+    if (!inp.classList.contains('w-combo-inp')) {
+      inp.classList.add('w-combo-inp');
+      inp.setAttribute('autocomplete', 'off');
+      inp.setAttribute('role', 'combobox');
+      inp.setAttribute('aria-autocomplete', 'list');
+      inp.setAttribute('aria-expanded', 'false');
+    }
+    return listId;
+  }
+
+  function upgradeDatalistInputs(root) {
+    (root || document).querySelectorAll('input[list], input[data-w-list]').forEach(upgradeDatalistInput);
+  }
+
+  function ensureComboPop() {
+    if (ddState.comboPop && ddState.comboPop.isConnected) return ddState.comboPop;
+    const pop = document.createElement('div');
+    pop.id = 'wComboPop';
+    pop.className = 'w-dd-pop w-combo-pop';
+    pop.setAttribute('role', 'listbox');
+    pop.hidden = true;
+    pop.innerHTML = '<div class="w-dd-list"></div>';
+    document.body.appendChild(pop);
+    ddState.comboPop = pop;
+    ddState.comboListEl = pop.querySelector('.w-dd-list');
+
+    pop.addEventListener('mousedown', e => {
+      ddState.comboPointerDownInside = true;
+      const btn = e.target.closest('.w-dd-opt');
+      if (!btn || btn.classList.contains('is-disabled')) return;
+      e.preventDefault();
+      const idx = Number(btn.dataset.comboIdx);
+      if (Number.isInteger(idx) && ddState.comboItems[idx]) {
+        commitComboOption(ddState.comboItems[idx].value);
+      }
+    });
+
+    ddState.comboListEl.addEventListener('mousemove', e => {
+      const btn = e.target.closest('.w-dd-opt');
+      if (!btn || btn.classList.contains('is-disabled')) return;
+      const idx = Number(btn.dataset.comboIdx);
+      if (Number.isInteger(idx) && idx !== ddState.comboActiveIdx) {
+        setComboActive(idx, false);
+      }
+    });
+
+    return pop;
+  }
+
+  function readDatalistOptions(inp) {
+    const listId = upgradeDatalistInput(inp);
+    if (!listId) return [];
+    const dl = document.getElementById(listId);
+    if (!dl) return [];
+    const seen = new Set();
+    const opts = [];
+    dl.querySelectorAll('option').forEach((opt, idx) => {
+      const value = String(opt.value || '').trim();
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      const rawLabel = String(opt.getAttribute('label') || opt.textContent || '').trim();
+      const subLabel = rawLabel && rawLabel !== value ? rawLabel : '';
+      opts.push({
+        value,
+        subLabel,
+        disabled: Boolean(opt.disabled),
+        order: idx,
+      });
+    });
+    return opts;
+  }
+
+  function setComboActive(idx, scrollIntoView) {
+    const items = ddState.comboItems;
+    if (!items.length) {
+      ddState.comboActiveIdx = -1;
+      return;
+    }
+    const clamped = ((idx % items.length) + items.length) % items.length;
+    if (ddState.comboActiveIdx >= 0 && items[ddState.comboActiveIdx]?.el) {
+      items[ddState.comboActiveIdx].el.classList.remove('is-active');
+    }
+    ddState.comboActiveIdx = clamped;
+    const cur = items[clamped];
+    if (cur?.el) {
+      cur.el.classList.add('is-active');
+      if (scrollIntoView) cur.el.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function moveComboActive(delta) {
+    if (!ddState.comboItems.length) return;
+    if (ddState.comboActiveIdx < 0) {
+      setComboActive(delta > 0 ? 0 : ddState.comboItems.length - 1, true);
+    } else {
+      setComboActive(ddState.comboActiveIdx + delta, true);
+    }
+  }
+
+  function openComboPop(inp, filterActive) {
+    if (!inp || inp.tagName !== 'INPUT' || inp.disabled || inp.readOnly) return;
+    const listId = upgradeDatalistInput(inp);
+    if (!listId || !isElementVisible(inp)) return;
+
+    const allOpts = readDatalistOptions(inp);
+    if (!allOpts.length) {
+      closeComboPop(false);
+      return;
+    }
+
+    closeSelectPop(false);
+    if (ddState.comboEl && ddState.comboEl !== inp) {
+      ddState.comboEl.classList.remove('is-w-pop-open');
+      ddState.comboEl.setAttribute('aria-expanded', 'false');
+    }
+
+    const curVal = String(inp.value || '').trim();
+    const curLower = curVal.toLowerCase();
+    const exactMatch = curVal !== '' && allOpts.some(o => o.value.toLowerCase() === curLower);
+
+    let matched = allOpts;
+    if (filterActive && curVal && !exactMatch) {
+      matched = allOpts
+        .map(o => ({
+          ...o,
+          score: Math.max(ddFuzzyScore(curVal, o.value), o.subLabel ? ddFuzzyScore(curVal, o.subLabel) : 0),
+        }))
+        .filter(o => o.score > 0)
+        .sort((a, b) => (b.score - a.score) || (a.order - b.order));
+    } else if (filterActive && curVal && exactMatch) {
+      // Exact match while typing: still filter to matching options (includes exact match + any longer variants)
+      matched = allOpts
+        .map(o => ({
+          ...o,
+          score: Math.max(ddFuzzyScore(curVal, o.value), o.subLabel ? ddFuzzyScore(curVal, o.subLabel) : 0),
+        }))
+        .filter(o => o.score > 0)
+        .sort((a, b) => (b.score - a.score) || (a.order - b.order));
+    }
+
+    if (!matched.length) {
+      closeComboPop(false);
+      return;
+    }
+
+    const pop = ensureComboPop();
+    const listEl = ddState.comboListEl;
+    ddState.comboEl = inp;
+    ddState.comboFilterActive = Boolean(filterActive);
+
+    inp.classList.add('is-w-pop-open');
+    inp.setAttribute('aria-expanded', 'true');
+
+    const isMono = inp.id === 'wPfModel' || /mono|consolas|courier/i.test(getComputedStyle(inp).fontFamily || '');
+    pop.classList.toggle('is-mono', isMono);
+
+    const enabledEntries = [];
+    const htmlParts = matched.map(o => {
+      const selected = curLower !== '' && o.value.toLowerCase() === curLower;
+      const entryIdx = enabledEntries.length;
+      if (!o.disabled) enabledEntries.push({ value: o.value, selected, el: null });
+      const titleText = o.subLabel ? `${o.value} — ${o.subLabel}` : o.value;
+      return (
+        `<button type="button" class="w-dd-opt${selected ? ' is-selected' : ''}${o.disabled ? ' is-disabled' : ''}" role="option" aria-selected="${selected ? 'true' : 'false'}" aria-disabled="${o.disabled ? 'true' : 'false'}" data-combo-idx="${o.disabled ? -1 : entryIdx}" title="${esc(titleText)}">` +
+          `<span class="w-dd-opt-lbl">${esc(o.value)}</span>` +
+          `${o.subLabel ? `<span class="w-dd-opt-sub">${esc(o.subLabel)}</span>` : ''}` +
+          `${selected ? DD_CHECK_SVG : ''}` +
+        `</button>`
+      );
+    });
+
+    listEl.innerHTML = htmlParts.join('');
+    listEl.querySelectorAll('.w-dd-opt[data-combo-idx]').forEach(btn => {
+      const ci = Number(btn.dataset.comboIdx);
+      if (ci >= 0 && enabledEntries[ci]) enabledEntries[ci].el = btn;
+    });
+    ddState.comboItems = enabledEntries;
+    ddState.comboActiveIdx = -1;
+
+    const selIdx = enabledEntries.findIndex(it => it.selected);
+    if (selIdx >= 0) setComboActive(selIdx, false);
+    else if (filterActive && curVal && enabledEntries.length > 0) setComboActive(0, false);
+
+    if (!positionDropdownPortal(pop, listEl, inp, 220, false, false)) {
+      closeComboPop(false);
+      return;
+    }
+
+    if (ddState.comboActiveIdx >= 0 && ddState.comboItems[ddState.comboActiveIdx]?.el) {
+      ddState.comboItems[ddState.comboActiveIdx].el.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function closeComboPop(restoreFocus) {
+    const inp = ddState.comboEl;
+    if (ddState.comboPop) {
+      ddState.comboPop.hidden = true;
+      ddState.comboPop.classList.remove('is-above');
+    }
+    if (inp) {
+      inp.classList.remove('is-w-pop-open');
+      inp.setAttribute('aria-expanded', 'false');
+    }
+    ddState.comboEl = null;
+    ddState.comboItems = [];
+    ddState.comboActiveIdx = -1;
+    ddState.comboFilterActive = false;
+    if (restoreFocus && inp && inp.isConnected && !inp.disabled) {
+      ddState.comboSuppressFocusOpen = true;
+      inp.focus({ preventScroll: true });
+      setTimeout(() => { ddState.comboSuppressFocusOpen = false; }, 0);
+    }
+  }
+
+  function commitComboOption(val) {
+    const inp = ddState.comboEl;
+    if (!inp) return;
+    inp.value = val;
+    closeComboPop(false);
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new Event('change', { bubbles: true }));
+    if (inp.isConnected && !inp.disabled) {
+      ddState.comboSuppressFocusOpen = true;
+      inp.focus({ preventScroll: true });
+      try { inp.setSelectionRange(val.length, val.length); } catch {}
+      setTimeout(() => { ddState.comboSuppressFocusOpen = false; }, 0);
+    }
+  }
+
+  function closeCustomDropdowns(opts) {
+    const restore = Boolean(opts?.restoreFocus);
+    if (ddState.selectPop && !ddState.selectPop.hidden) closeSelectPop(restore);
+    if (ddState.comboPop && !ddState.comboPop.hidden) closeComboPop(restore);
+  }
+
+  // Upgrade any existing <input list="..."> on boot so native datalist popup/caret never appears
+  upgradeDatalistInputs(document);
+
+  // Capture-phase mousedown: intercept <select>, handle <input list>, and close on outside clicks
+  document.addEventListener('mousedown', e => {
+    const target = e.target;
+    if (!target || target.nodeType !== 1) {
+      closeCustomDropdowns();
+      return;
+    }
+
+    // Clicking inside #wSelectPop or #wComboPop stays open
+    if (ddState.selectPop && !ddState.selectPop.hidden && ddState.selectPop.contains(target)) {
+      return;
+    }
+    if (ddState.comboPop && !ddState.comboPop.hidden && ddState.comboPop.contains(target)) {
+      return;
+    }
+
+    // Intercept <select> triggers
+    const sel = target.closest('select');
+    if (sel && !sel.disabled && !sel.multiple && !(sel.size > 1) && isElementVisible(sel)) {
+      if (e.button === 0) {
+        e.preventDefault();
+        if (ddState.selectEl === sel && ddState.selectPop && !ddState.selectPop.hidden) {
+          closeSelectPop(true);
+        } else {
+          openSelectPop(sel);
+        }
+      }
+      return;
+    }
+
+    // Intercept <input list="..."> / <input data-w-list="..."> triggers
+    const comboInp = target.closest('input[list], input[data-w-list]');
+    if (comboInp && !comboInp.disabled && !comboInp.readOnly && isElementVisible(comboInp)) {
+      upgradeDatalistInput(comboInp);
+      if (e.button === 0) {
+        const isAlreadyOpen = ddState.comboEl === comboInp && ddState.comboPop && !ddState.comboPop.hidden;
+        if (isAlreadyOpen) {
+          const rect = comboInp.getBoundingClientRect();
+          if (rect.right - e.clientX <= 26) {
+            e.preventDefault();
+            closeComboPop(false);
+          }
+        } else {
+          openComboPop(comboInp, false);
+        }
+      }
+      return;
+    }
+
+    // Outside click closes whichever custom portal is open
+    closeCustomDropdowns();
+  }, true);
+
+  window.addEventListener('mouseup', () => {
+    if (ddState.comboPointerDownInside) {
+      setTimeout(() => { ddState.comboPointerDownInside = false; }, 0);
+    }
+  });
+
+  // Focusin / focusout / input for <input list="..."> comboboxes
+  document.addEventListener('focusin', e => {
+    const target = e.target;
+    if (!target || target.tagName !== 'INPUT') return;
+    if (!target.hasAttribute('list') && !target.hasAttribute('data-w-list')) return;
+    upgradeDatalistInput(target);
+    if (ddState.comboSuppressFocusOpen) return;
+    if (ddState.comboEl === target && ddState.comboPop && !ddState.comboPop.hidden) return;
+    openComboPop(target, false);
+  });
+
+  document.addEventListener('focusout', e => {
+    if (!ddState.comboEl || e.target !== ddState.comboEl) return;
+    if (ddState.comboPointerDownInside) return;
+    const next = e.relatedTarget;
+    if (next && ddState.comboPop && ddState.comboPop.contains(next)) return;
+    closeComboPop(false);
+  });
+
+  document.addEventListener('input', e => {
+    const target = e.target;
+    if (!target || target.tagName !== 'INPUT') return;
+    if (!target.hasAttribute('list') && !target.hasAttribute('data-w-list')) return;
+    upgradeDatalistInput(target);
+    if (document.activeElement !== target) return;
+    openComboPop(target, true);
+  });
+
+  // Capture-phase keydown: guarantees Escape ONLY closes dropdown and never closes #wDispatchPreflight
+  document.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
+
+    // 1) Active #wSelectPop keyboard navigation
+    if (ddState.selectPop && !ddState.selectPop.hidden) {
+      const inSearch = document.activeElement === ddState.selectSearchEl;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        closeSelectPop(true);
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveSelectActive(1);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveSelectActive(-1);
+        return;
+      }
+      if (!inSearch && e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectActive(0, true);
+        return;
+      }
+      if (!inSearch && e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectActive(ddState.selectItems.length - 1, true);
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'Enter' || (!inSearch && e.key === ' '))) {
+        e.preventDefault();
+        e.stopPropagation();
+        const active = ddState.selectItems[ddState.selectActiveIdx];
+        if (active) commitSelectOption(active.optIndex);
+        else closeSelectPop(true);
+        return;
+      }
+      if (e.key === 'Tab') {
+        closeSelectPop(inSearch);
+        return;
+      }
+      return;
+    }
+
+    // 2) Active #wComboPop keyboard navigation
+    if (ddState.comboPop && !ddState.comboPop.hidden) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        closeComboPop(false);
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveComboActive(1);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveComboActive(-1);
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Enter') {
+        const active = ddState.comboItems[ddState.comboActiveIdx];
+        if (active) {
+          e.preventDefault();
+          e.stopPropagation();
+          commitComboOption(active.value);
+        } else {
+          closeComboPop(false);
+        }
+        return;
+      }
+      if (e.key === 'Tab') {
+        closeComboPop(false);
+        return;
+      }
+      return;
+    }
+
+    // 3) Closed <select> keyboard open trigger (Space / Enter / ArrowDown / ArrowUp)
+    const target = e.target;
+    if (target && target.tagName === 'SELECT' && !target.disabled && !target.multiple && !(target.size > 1) && isElementVisible(target)) {
+      if (!e.ctrlKey && !e.metaKey && (e.key === ' ' || e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        if (!e.altKey || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          openSelectPop(target);
+        }
+      }
+      return;
+    }
+
+    // 4) Closed <input list="..."> / <input data-w-list="..."> ArrowDown / ArrowUp open trigger
+    if (target && target.tagName === 'INPUT' && (target.hasAttribute('list') || target.hasAttribute('data-w-list')) && !target.disabled && !target.readOnly) {
+      upgradeDatalistInput(target);
+      if (!e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        e.stopPropagation();
+        openComboPop(target, false);
+        if (ddState.comboItems.length && ddState.comboActiveIdx < 0) {
+          setComboActive(e.key === 'ArrowDown' ? 0 : ddState.comboItems.length - 1, true);
+        }
+      }
+    }
+  }, true);
+
+  window.addEventListener('resize', () => closeCustomDropdowns());
+  document.addEventListener('scroll', e => {
+    if (!isCustomDropdownOpen()) return;
+    if (ddState.selectPop && !ddState.selectPop.hidden) {
+      if (e.target && (e.target === ddState.selectPop || ddState.selectPop.contains(e.target))) return;
+      if (!positionDropdownPortal(ddState.selectPop, ddState.selectListEl, ddState.selectEl, 220, ddState.selectHasSearch, false)) {
+        closeSelectPop(false);
+      }
+    }
+    if (ddState.comboPop && !ddState.comboPop.hidden) {
+      if (e.target && (e.target === ddState.comboPop || ddState.comboPop.contains(e.target))) return;
+      if (!positionDropdownPortal(ddState.comboPop, ddState.comboListEl, ddState.comboEl, 220, false, false)) {
+        closeComboPop(false);
+      }
+    }
+  }, true);
+
   document.addEventListener('pointerdown', e => {
     const insidePopover = e.target.closest('.w-popover');
     const insideTrigger = e.target.closest('#wViewBtn, #wMoreBtn, #wCalMonthBtn, #wQuickDatePickBtn, #wQuickStartPickBtn, #wDetailDatePickBtn, #wDetailStartPickBtn');
     if (!insidePopover && !insideTrigger) closePopovers();
   }, true);
 
-  window.addEventListener('blur', () => closePopovers());
+  window.addEventListener('blur', () => {
+    closePopovers();
+    closeCustomDropdowns();
+  });
 
   document.addEventListener('keydown', e => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -7776,6 +8583,10 @@
       if (IS_LIGHTBOX_WINDOW) return;
     }
     if (e.key === 'Escape') {
+      if (isCustomDropdownOpen()) {
+        closeCustomDropdowns({ restoreFocus: Boolean(ddState.selectPop && !ddState.selectPop.hidden) });
+        return;
+      }
       if (!$('#wDatePopover').hidden || !$('#wYmPopover').hidden || !$('#wViewMenu').hidden || !$('#wMoreMenu').hidden || !$('#wCtxMenu').hidden) {
         closePopovers();
         return;
@@ -7927,6 +8738,7 @@
       return;
     }
     if (event === 'widget:dispatch-closed' && IS_DISPATCH_WINDOW) {
+      closeCustomDropdowns();
       closePfSlashMenu();
       if (state.preflightState?.stagedAttachments) revokeStagedPreviews(state.preflightState.stagedAttachments);
       state.resetPfDragDrop?.();
@@ -8023,6 +8835,7 @@
         clearTimeout(state.refreshTimer);
         state.refreshTimer = null;
         closePopovers();
+        closeCustomDropdowns();
         state.selectedTaskId = '';
         state.detailTask = null;
         state.detailTargetHostId = '';
@@ -8050,7 +8863,7 @@
         if (Array.isArray(payload.peers)) state.peers = payload.peers;
       }
       if (IS_DETAIL_WINDOW) {
-        if (state.selectedTaskId && state.detailTask) {
+        if (state.selectedTaskId && state.detailTask && !isCustomDropdownOpen()) {
           renderDetailPane();
         }
       } else if (IS_DISPATCH_WINDOW) {
@@ -8059,7 +8872,7 @@
           if (payload.hostId) state.preflightState.selfHostId = String(payload.hostId).trim();
           if (payload.hostName) state.preflightState.selfHostName = String(payload.hostName).trim();
           const ae = document.activeElement;
-          const isEditingPf = Boolean(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT'));
+          const isEditingPf = isCustomDropdownOpen() || Boolean(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT'));
           if (!isEditingPf) renderDispatchPreflight();
         }
       } else if (!IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW) {

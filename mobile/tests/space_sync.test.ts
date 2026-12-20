@@ -41,6 +41,7 @@ import {
   formatHLC,
   gunzipPure,
   maybeGunzip,
+  parseSyncPeerProfile,
   replaySyncOpsToTasks,
   snapshotGenerationKey,
   type OpChunkEnvelope,
@@ -2228,5 +2229,125 @@ describe('Sync-Online vs Connect-Reachable host classification (connectEnabled)'
     assert.equal(enriched.find(h => h.hostId === 'pc-a')?.connectEnabled, true);
     assert.equal(enriched.find(h => h.hostId === 'pc-b')?.connectEnabled, false);
     assert.equal(enriched.find(h => h.hostId === 'pc-legacy')?.connectEnabled, undefined);
+  });
+
+  it('treats peerRelayOnly host (connectEnabled=true, mobileConnectEnabled=false) as syncOnlyOnline and propagates mobileConnectEnabled', () => {
+    const parsedPeerRelayOnly = parseSyncPeerProfile(
+      {
+        hostId: 'pc-peer-relay',
+        hostName: 'OFFICE-RELAY-ONLY',
+        hostPubKey: 'pub-pr',
+        online: true,
+        connectEnabled: true,
+        mobileConnectEnabled: false,
+        activeRuns: 0,
+        connectRoutes: ['https://relay.example.com/h/pc-peer-relay'],
+      },
+      'pc-peer-relay',
+    );
+    assert.ok(parsedPeerRelayOnly);
+    assert.equal(parsedPeerRelayOnly.connectEnabled, true);
+    assert.equal(parsedPeerRelayOnly.mobileConnectEnabled, false);
+
+    const parsedFullConnect = parseSyncPeerProfile(
+      {
+        hostId: 'pc-full',
+        hostName: 'HOME-FULL',
+        hostPubKey: 'pub-full',
+        online: true,
+        connectEnabled: true,
+        mobileConnectEnabled: true,
+        activeRuns: 0,
+      },
+      'pc-full',
+    );
+    assert.ok(parsedFullConnect);
+    assert.equal(parsedFullConnect.mobileConnectEnabled, true);
+
+    const hostPeerRelayOnly: PairedHostRecord = {
+      hostId: 'pc-peer-relay',
+      hostName: 'OFFICE-RELAY-ONLY',
+      hostPubKey: 'pub-pr',
+      deviceId: 'dev-1',
+      relayUrl: 'https://relay.example.com',
+      lastRoutes: [],
+      spaceId: 'sp-live',
+      online: true,
+      connectEnabled: true,
+      mobileConnectEnabled: false,
+    };
+
+    // With peer profile present
+    const stConnected = resolveHostConnectStatus({
+      host: hostPeerRelayOnly,
+      peer: parsedPeerRelayOnly,
+      isActive: false,
+      connState: 'connected',
+    });
+    assert.equal(stConnected.syncOnline, true);
+    assert.equal(stConnected.connectEnabled, true);
+    assert.equal(stConnected.mobileConnectEnabled, false);
+    assert.equal(stConnected.connectReachable, false);
+    assert.equal(stConnected.syncOnlyOnline, true);
+    assert.equal(stConnected.shouldBlockSwitch, true);
+
+    // Without peer profile (falls back to host.mobileConnectEnabled before host.connectEnabled)
+    const stFromHostOnly = resolveHostConnectStatus({
+      host: hostPeerRelayOnly,
+      peer: null,
+      isActive: false,
+      connState: 'connected',
+    });
+    assert.equal(stFromHostOnly.mobileConnectEnabled, false);
+    assert.equal(stFromHostOnly.syncOnlyOnline, true);
+    assert.equal(stFromHostOnly.connectReachable, false);
+    assert.equal(stFromHostOnly.shouldBlockSwitch, true);
+
+    // enrichHostsConnectEnabled copies mobileConnectEnabled and clears stale false when absent
+    const hosts: PairedHostRecord[] = [
+      {
+        hostId: 'pc-peer-relay',
+        hostName: 'OFFICE-RELAY-ONLY',
+        hostPubKey: 'pub-pr',
+        deviceId: 'dev-1',
+        relayUrl: '',
+        lastRoutes: [],
+        spaceId: 'sp-live',
+        online: true,
+      },
+      {
+        hostId: 'pc-legacy',
+        hostName: 'OLD-PC',
+        hostPubKey: 'pub-old',
+        deviceId: 'dev-1',
+        relayUrl: '',
+        lastRoutes: [],
+        spaceId: 'sp-live',
+        online: true,
+        mobileConnectEnabled: false, // stale
+      },
+    ];
+    const space: MobileSyncSpaceInfo = {
+      spaceId: 'sp-live',
+      groupEpoch: 2,
+      mailboxKind: 'relay',
+      peers: [
+        parsedPeerRelayOnly,
+        {
+          hostId: 'pc-legacy',
+          hostName: 'OLD-PC',
+          hostPubKey: 'pub-old',
+          online: true,
+          connectEnabled: true,
+          activeRuns: 0,
+          routes: [],
+        },
+      ],
+    };
+    const enriched = enrichHostsConnectEnabled(hosts, space, 'pc-full');
+    assert.equal(enriched.find(h => h.hostId === 'pc-peer-relay')?.connectEnabled, true);
+    assert.equal(enriched.find(h => h.hostId === 'pc-peer-relay')?.mobileConnectEnabled, false);
+    assert.equal(enriched.find(h => h.hostId === 'pc-legacy')?.connectEnabled, true);
+    assert.equal(enriched.find(h => h.hostId === 'pc-legacy')?.mobileConnectEnabled, undefined);
   });
 });

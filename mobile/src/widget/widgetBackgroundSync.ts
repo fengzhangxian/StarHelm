@@ -225,6 +225,12 @@ async function runSyncOnce(reason: string): Promise<void> {
   const HOST_FAILOVER_CONNECT_BUDGET_MS = 18_000;
   const failoverStartedAt = Date.now();
   for (const host of candidates) {
+    if (
+      host.hostId !== primary.hostId &&
+      (host.mobileConnectEnabled === false || host.connectEnabled === false)
+    ) {
+      continue;
+    }
     const remaining = HOST_FAILOVER_CONNECT_BUDGET_MS - (Date.now() - failoverStartedAt);
     if (remaining < 2500) break;
     const ok = await syncFromSingleHost(host, primary.hostId, candidates, identity, reason, Math.min(8000, remaining));

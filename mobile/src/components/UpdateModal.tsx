@@ -107,7 +107,16 @@ export function UpdateModal({
       }}
     >
       <View style={[styles.backdrop, { backgroundColor: theme.backdropOverlay }]}>
-        <View style={[styles.cardBacking, { borderRadius: RADIUS.xl }]}>
+        <View
+          style={[
+            styles.cardBacking,
+            {
+              borderRadius: RADIUS.xl,
+              shadowColor: theme.shadowColor,
+              shadowOpacity: Platform.OS === 'ios' ? (theme.mode === 'dark' ? 0.34 : 0.14) : 0,
+            },
+          ]}
+        >
           <GlassSurface theme={theme} strong radius={RADIUS.xl} style={{ borderColor: theme.accentBorder }}>
             <View style={styles.inner}>
               {/* Header */}
@@ -129,8 +138,20 @@ export function UpdateModal({
                   </Text>
                 </View>
                 {!isBusy && (
-                  <Pressable onPress={onClose} hitSlop={10}>
-                    <Ionicons name="close" size={20} color={theme.text3} />
+                  <Pressable
+                    onPress={onClose}
+                    hitSlop={8}
+                    accessibilityLabel="关闭"
+                    style={({ pressed }) => [
+                      styles.closePill,
+                      {
+                        backgroundColor: theme.sub,
+                        borderColor: theme.border,
+                        opacity: pressed ? 0.72 : 1,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="close" size={17} color={theme.text2} />
                   </Pressable>
                 )}
               </View>
@@ -224,6 +245,7 @@ export function UpdateModal({
                         onClose();
                       }}
                       hitSlop={8}
+                      style={styles.subActBtn}
                     >
                       <Text style={{ color: theme.text3, fontSize: 12.5 }}>忽略此版本</Text>
                     </Pressable>
@@ -232,12 +254,13 @@ export function UpdateModal({
                         void Linking.openURL(info.releaseUrl || RELEASES_PAGE_URL);
                       }}
                       hitSlop={8}
+                      style={styles.subActBtn}
                     >
                       <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>
                         浏览器打开
                       </Text>
                     </Pressable>
-                    <Pressable onPress={onClose} hitSlop={8}>
+                    <Pressable onPress={onClose} hitSlop={8} style={styles.subActBtn}>
                       <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '600' }}>
                         稍后提醒
                       </Text>
@@ -260,11 +283,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
   },
   cardBacking: {
-    shadowColor: '#000',
     shadowOffset: { width: 0, height: 12 },
-    shadowOpacity: 0.34,
     shadowRadius: 24,
-    elevation: 16,
+    elevation: 0,
+  },
+  closePill: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   inner: {
     padding: 18,
@@ -330,5 +359,9 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 6,
     paddingTop: 2,
+  },
+  subActBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 4,
   },
 });

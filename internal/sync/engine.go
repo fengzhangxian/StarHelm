@@ -89,9 +89,10 @@ type EngineOptions struct {
 	OnDualRunConflict      func(ctx context.Context, res DualRunResolution)
 	OnRemoteChanges        func(ctx context.Context, summary store.RemoteSyncChangeSummary)
 	OnRemoteUpdateCommand  func(ctx context.Context, cmd domain.RemoteUpdateCommand)
-	LocalRoutesProvider      func() []string
-	ConnectEnabledProvider   func() bool
-	HostCapabilitiesProvider func() (maxConcurrency int, stations []domain.SyncPeerStation)
+	LocalRoutesProvider          func() []string
+	ConnectEnabledProvider       func() bool
+	MobileConnectEnabledProvider func() bool
+	HostCapabilitiesProvider     func() (maxConcurrency int, stations []domain.SyncPeerStation)
 	MailboxFactory           func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
 	NowFunc                func() time.Time
 }
@@ -226,9 +227,10 @@ type Engine struct {
 	onDualRunConflict      func(ctx context.Context, res DualRunResolution)
 	onRemoteChanges        func(ctx context.Context, summary store.RemoteSyncChangeSummary)
 	onRemoteUpdateCommand  func(ctx context.Context, cmd domain.RemoteUpdateCommand)
-	localRoutesProvider      func() []string
-	connectEnabledProvider   func() bool
-	hostCapabilitiesProvider func() (maxConcurrency int, stations []domain.SyncPeerStation)
+	localRoutesProvider          func() []string
+	connectEnabledProvider       func() bool
+	mobileConnectEnabledProvider func() bool
+	hostCapabilitiesProvider     func() (maxConcurrency int, stations []domain.SyncPeerStation)
 	mailboxFactory           func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
 	nowFn             func() time.Time
 
@@ -340,9 +342,10 @@ func NewEngine(opts EngineOptions) *Engine {
 		onDualRunConflict:      opts.OnDualRunConflict,
 		onRemoteChanges:        opts.OnRemoteChanges,
 		onRemoteUpdateCommand:  opts.OnRemoteUpdateCommand,
-		localRoutesProvider:      opts.LocalRoutesProvider,
-		connectEnabledProvider:   opts.ConnectEnabledProvider,
-		hostCapabilitiesProvider: opts.HostCapabilitiesProvider,
+		localRoutesProvider:          opts.LocalRoutesProvider,
+		connectEnabledProvider:       opts.ConnectEnabledProvider,
+		mobileConnectEnabledProvider: opts.MobileConnectEnabledProvider,
+		hostCapabilitiesProvider:     opts.HostCapabilitiesProvider,
 		mailboxFactory:           opts.MailboxFactory,
 		nowFn:                  nowFn,
 		state:                  "disabled",
@@ -416,6 +419,14 @@ func (e *Engine) SetHostCapabilitiesProvider(fn func() (int, []domain.SyncPeerSt
 func (e *Engine) SetConnectEnabledProvider(fn func() bool) {
 	e.mu.Lock()
 	e.connectEnabledProvider = fn
+	e.mu.Unlock()
+}
+
+// SetMobileConnectEnabledProvider configures a callback reporting whether this host accepts
+// direct mobile app Connect sessions (true only when full Mobile Connect is enabled, false in peerRelayOnly mode).
+func (e *Engine) SetMobileConnectEnabledProvider(fn func() bool) {
+	e.mu.Lock()
+	e.mobileConnectEnabledProvider = fn
 	e.mu.Unlock()
 }
 
@@ -5108,8 +5119,11 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	}
 	var connectEnabledPtr *bool
 	connSig := "nil"
+	var mobileConnectEnabledPtr *bool
+	mobileConnSig := "nil"
 	e.mu.RLock()
 	connEnabledFn := e.connectEnabledProvider
+	mobileConnEnabledFn := e.mobileConnectEnabledProvider
 	e.mu.RUnlock()
 	if connEnabledFn != nil {
 		v := connEnabledFn()
@@ -5120,8 +5134,17 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 			connSig = "0"
 		}
 	}
-	sig := fmt.Sprintf("%s|%d|%d|%s|%s|%s|%s|%s|%s|%d|%s|%s",
-		hostName, activeRuns, maxConcurrency, connSig,
+	if mobileConnEnabledFn != nil {
+		v := mobileConnEnabledFn()
+		mobileConnectEnabledPtr = &v
+		if v {
+			mobileConnSig = "1"
+		} else {
+			mobileConnSig = "0"
+		}
+	}
+	sig := fmt.Sprintf("%s|%d|%d|%s|%s|%s|%s|%s|%s|%s|%d|%s|%s",
+		hostName, activeRuns, maxConcurrency, connSig, mobileConnSig,
 		strings.Join(mappedRepos, ","), strings.Join(repoSigs, ","),
 		strings.Join(stationSigs, ","), strings.Join(connectRoutes, ","),
 		updateState, updateProgress, updateTargetVer, updateErr)
@@ -5130,11 +5153,12 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 		return nil
 	}
 	prof := domain.SyncPeerProfile{
-		HostID:              hostID,
-		HostName:            hostName,
-		Role:                domain.SyncRoleDesktopAdmin,
-		Online:              true,
-		ConnectEnabled:      connectEnabledPtr,
+		HostID:               hostID,
+		HostName:             hostName,
+		Role:                 domain.SyncRoleDesktopAdmin,
+		Online:               true,
+		ConnectEnabled:       connectEnabledPtr,
+		MobileConnectEnabled: mobileConnectEnabledPtr,
 		ActiveRuns:          activeRuns,
 		MaxConcurrency:      maxConcurrency,
 		LastHeartbeat:       now,

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
+import { GlassButton } from './LiquidGlass';
 import { LunarDatePicker } from './LunarDatePicker';
 import { MarkdownView } from './MarkdownView';
 import { usePreviewActions } from '../context/PreviewContext';
@@ -10,7 +11,7 @@ import { formatLocalYMD, parseLocalQuickInput } from '../widget/widgetSync';
 import { recommendDispatchHost } from '../transport/spaceRouter';
 import { formatPeerLoadLabel, resolvePeerHostName } from '../utils/dispatchHelpers';
 import type { MobileSpacePeer } from '../types';
-import type { ThemePalette } from '../theme';
+import { RADIUS, type ThemePalette } from '../theme';
 
 export interface QuickCreatePayload {
   title: string;
@@ -47,10 +48,10 @@ interface QuickCreateSheetProps {
 }
 
 const PRIO_ITEMS = [
-  { val: 0, label: '无', color: '#8E95A4' },
-  { val: 1, label: '低', color: '#4C8DFF' },
-  { val: 3, label: '中', color: '#E3A018' },
-  { val: 5, label: '高', color: '#E5534B' },
+  { val: 0, label: '无', tone: 'muted' as const },
+  { val: 1, label: '低', tone: 'accent' as const },
+  { val: 3, label: '中', tone: 'warn' as const },
+  { val: 5, label: '高', tone: 'err' as const },
 ] as const;
 
 function addDaysLocal(d: Date, delta: number): Date {
@@ -333,22 +334,23 @@ export function QuickCreateSheet({
             <View style={styles.mdToolsRight}>
               {!mdPreview && (
                 <>
-                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('h2')}>
+                  <Pressable style={styles.mdToolBtn} hitSlop={6} onPress={() => insertMdSnippet('h2')}>
                     <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>H</Text>
                   </Pressable>
-                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('bold')}>
+                  <Pressable style={styles.mdToolBtn} hitSlop={6} onPress={() => insertMdSnippet('bold')}>
                     <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '800' }}>B</Text>
                   </Pressable>
-                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('code')}>
+                  <Pressable style={styles.mdToolBtn} hitSlop={6} onPress={() => insertMdSnippet('code')}>
                     <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>{'</>'}</Text>
                   </Pressable>
-                  <Pressable style={styles.mdToolBtn} onPress={() => insertMdSnippet('check')}>
+                  <Pressable style={styles.mdToolBtn} hitSlop={6} onPress={() => insertMdSnippet('check')}>
                     <Ionicons name="checkbox-outline" size={14} color={theme.text2} />
                   </Pressable>
                 </>
               )}
               <Pressable
                 style={styles.mdToolBtn}
+                hitSlop={6}
                 onPress={() => setExpanded(v => !v)}
                 accessibilityLabel={expanded ? '收起编辑框' : '放大编辑框'}
               >
@@ -396,11 +398,12 @@ export function QuickCreateSheet({
               return (
                 <Pressable
                   key={key}
+                  hitSlop={6}
                   style={[
                     styles.chip,
                     {
-                      backgroundColor: active ? theme.accent + '22' : theme.sub,
-                      borderColor: active ? theme.accent + '66' : theme.border,
+                      backgroundColor: active ? theme.accentSoft : theme.sub,
+                      borderColor: active ? theme.accentBorder : theme.border,
                     },
                   ]}
                   onPress={() => {
@@ -417,11 +420,12 @@ export function QuickCreateSheet({
               );
             })}
             <Pressable
+              hitSlop={6}
               style={[
                 styles.chip,
                 {
-                  backgroundColor: datePickerOpen || customDue || customStartAt ? theme.accent + '22' : theme.sub,
-                  borderColor: datePickerOpen || customDue || customStartAt ? theme.accent + '66' : theme.border,
+                  backgroundColor: datePickerOpen || customDue || customStartAt ? theme.accentSoft : theme.sub,
+                  borderColor: datePickerOpen || customDue || customStartAt ? theme.accentBorder : theme.border,
                 },
               ]}
               onPress={() => {
@@ -508,14 +512,33 @@ export function QuickCreateSheet({
           <View style={styles.chipRow}>
             {PRIO_ITEMS.map(item => {
               const active = priority === item.val;
+              const toneColor =
+                item.tone === 'err'
+                  ? theme.err
+                  : item.tone === 'warn'
+                    ? theme.warn
+                    : item.tone === 'accent'
+                      ? theme.accent
+                      : theme.text3;
+              const toneSoft =
+                item.tone === 'err'
+                  ? theme.errSoft
+                  : item.tone === 'warn'
+                    ? theme.warnSoft
+                    : item.tone === 'accent'
+                      ? theme.accentSoft
+                      : theme.mode === 'dark'
+                        ? 'rgba(255, 255, 255, 0.11)'
+                        : 'rgba(15, 23, 42, 0.08)';
               return (
                 <Pressable
                   key={item.val}
+                  hitSlop={6}
                   style={[
                     styles.prioPill,
                     {
-                      backgroundColor: active ? item.color + '24' : theme.sub,
-                      borderColor: active ? item.color : theme.border,
+                      backgroundColor: active ? toneSoft : theme.sub,
+                      borderColor: active ? toneColor : theme.border,
                     },
                   ]}
                   onPress={() => {
@@ -526,10 +549,10 @@ export function QuickCreateSheet({
                   <View
                     style={[
                       styles.prioDot,
-                      { borderColor: item.color, backgroundColor: active ? item.color : 'transparent' },
+                      { borderColor: toneColor, backgroundColor: active ? toneColor : 'transparent' },
                     ]}
                   />
-                  <Text style={{ color: active ? item.color : theme.text2, fontSize: 12, fontWeight: active ? '600' : '400' }}>
+                  <Text style={{ color: active ? toneColor : theme.text2, fontSize: 12, fontWeight: active ? '600' : '400' }}>
                     {item.label}
                   </Text>
                 </Pressable>
@@ -648,38 +671,26 @@ export function QuickCreateSheet({
         ]}
       >
         {canDispatch ? (
-          <Pressable
-            style={[
-              styles.dispatchBtn,
-              {
-                backgroundColor: canSubmit ? theme.accent + '1E' : theme.sub,
-                borderColor: canSubmit ? theme.accent + '55' : theme.border,
-              },
-            ]}
+          <GlassButton
+            theme={theme}
+            variant="glass"
+            size="md"
+            icon="flash-outline"
+            label="保存并派给 AI"
             disabled={!canSubmit}
             onPress={() => void handleSave(true)}
-          >
-            <Ionicons name="flash-outline" size={15} color={canSubmit ? theme.accent : theme.text3} />
-            <Text style={{ color: canSubmit ? theme.accent : theme.text3, fontSize: 14, fontWeight: '600' }}>
-              保存并派给 AI
-            </Text>
-          </Pressable>
+            style={{ flex: 1 }}
+          />
         ) : null}
-        <Pressable
-          style={[
-            styles.submitBtn,
-            {
-              backgroundColor: canSubmit ? theme.accent : theme.sub,
-              borderColor: canSubmit ? 'transparent' : theme.border,
-            },
-          ]}
+        <GlassButton
+          theme={theme}
+          variant="primary"
+          size="md"
+          label={submitting ? '保存中…' : connected ? '保存待办' : '离线暂存'}
           disabled={!canSubmit}
           onPress={() => void handleSave(false)}
-        >
-          <Text style={{ color: canSubmit ? theme.accentFg : theme.text3, fontSize: 14.5, fontWeight: '600' }}>
-            {submitting ? '保存中…' : connected ? '保存待办' : '离线暂存'}
-          </Text>
-        </Pressable>
+          style={{ flex: 1 }}
+        />
       </View>
     </BottomSheet>
   );
@@ -693,7 +704,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 9,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     marginBottom: 10,
   },
   titleRow: {
@@ -704,7 +715,7 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 10,
     paddingHorizontal: 12,
     height: 44,
@@ -717,10 +728,10 @@ const styles = StyleSheet.create({
     height: 44,
     paddingHorizontal: 11,
     borderRadius: 10,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   mdEditorCard: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 10,
     overflow: 'hidden',
     marginBottom: 10,
@@ -771,13 +782,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 10,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   dpTimeInput: {
     flex: 1,
     height: 30,
     borderRadius: 7,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 8,
     fontSize: 12,
     paddingVertical: 0,
@@ -787,16 +798,10 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderRadius: 7,
   },
-  mdTabRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 6,
-  },
   mdTabs: {
     flexDirection: 'row',
     borderRadius: 8,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: 2,
     gap: 2,
   },
@@ -804,26 +809,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: 6,
-  },
-  ta: {
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    minHeight: 96,
-    maxHeight: 170,
-    fontSize: 13.5,
-    lineHeight: 20,
-    marginBottom: 10,
-    textAlignVertical: 'top',
-  },
-  mdPreviewBox: {
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    minHeight: 96,
-    marginBottom: 10,
   },
   fieldRow: {
     flexDirection: 'row',
@@ -846,72 +831,25 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 7,
-    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   prioPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 7,
-    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   prioDot: {
     width: 8,
     height: 8,
-    borderRadius: 2.5,
+    borderRadius: 4,
     borderWidth: 1.8,
-  },
-  dpCard: {
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
-    marginBottom: 10,
-  },
-  dpHd: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  dpNavGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderRadius: 7,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 2,
-  },
-  dpNavBtn: {
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-  },
-  dpTodayBtn: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  dpWeekRow: {
-    flexDirection: 'row',
-    marginBottom: 4,
-  },
-  dpWeekTxt: {
-    flex: 1,
-    textAlign: 'center',
-    fontSize: 11,
-  },
-  dpGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-  },
-  dpCell: {
-    width: '14.285%',
-    height: 32,
-    borderRadius: 7,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   mediaRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 },
   imgBtn: {
@@ -921,7 +859,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: 9,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   thumbWrap: { position: 'relative' },
   thumb: { width: 38, height: 38, borderRadius: 6 },
@@ -952,7 +890,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: 999,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   hostDot: {
     width: 6,
@@ -964,23 +902,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     marginBottom: 8,
-  },
-  dispatchBtn: {
-    flex: 1,
-    height: 45,
-    borderRadius: 12,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-  },
-  submitBtn: {
-    flex: 1,
-    height: 45,
-    borderRadius: 12,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });

@@ -353,7 +353,7 @@ export function TaskAttributeSheet({
                   <GlassButton
                     theme={theme}
                     variant="primary"
-                    size="sm"
+                    size="md"
                     icon="person-add-outline"
                     label={`指定为「${search.trim()}」`}
                     disabled={!online || saving}
@@ -697,7 +697,7 @@ export function TaskAttributeSheet({
               <GlassButton
                 theme={theme}
                 variant="glass"
-                size="sm"
+                size="md"
                 label="清除日期"
                 disabled={!canEdit || saving}
                 onPress={async () => {
@@ -709,7 +709,7 @@ export function TaskAttributeSheet({
               <GlassButton
                 theme={theme}
                 variant="primary"
-                size="sm"
+                size="md"
                 label={saving ? '保存中…' : '保存'}
                 disabled={!canEdit || saving}
                 onPress={async () => {
@@ -768,7 +768,7 @@ export function TaskAttributeSheet({
               <GlassButton
                 theme={theme}
                 variant="glass"
-                size="sm"
+                size="md"
                 label="-10%"
                 onPress={() => setProgressDraft(v => Math.max(0, v - 10))}
                 style={{ flex: 1 }}
@@ -776,7 +776,7 @@ export function TaskAttributeSheet({
               <GlassButton
                 theme={theme}
                 variant="glass"
-                size="sm"
+                size="md"
                 label="+10%"
                 onPress={() => setProgressDraft(v => Math.min(100, v + 10))}
                 style={{ flex: 1 }}
@@ -784,7 +784,7 @@ export function TaskAttributeSheet({
               <GlassButton
                 theme={theme}
                 variant="primary"
-                size="sm"
+                size="md"
                 label={saving ? '保存中…' : '确定'}
                 disabled={!canEdit || saving}
                 onPress={async () => {
@@ -874,7 +874,7 @@ export function TaskAttributeSheet({
             <GlassButton
               theme={theme}
               variant="primary"
-              size="sm"
+              size="md"
               label={saving ? '保存中…' : '保存标签'}
               disabled={!canEdit || saving}
               onPress={() => void commitTags()}
@@ -918,16 +918,16 @@ export function TaskAttributeSheet({
                   </View>
                   {!editDescPreview && (
                     <View style={styles.mdTools}>
-                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('h2')}>
+                      <Pressable style={styles.mdToolBtn} hitSlop={8} onPress={() => insertDescMd('h2')}>
                         <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '700' }}>H</Text>
                       </Pressable>
-                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('bold')}>
+                      <Pressable style={styles.mdToolBtn} hitSlop={8} onPress={() => insertDescMd('bold')}>
                         <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '800' }}>B</Text>
                       </Pressable>
-                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('code')}>
+                      <Pressable style={styles.mdToolBtn} hitSlop={8} onPress={() => insertDescMd('code')}>
                         <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>{'</>'}</Text>
                       </Pressable>
-                      <Pressable style={styles.mdToolBtn} onPress={() => insertDescMd('check')}>
+                      <Pressable style={styles.mdToolBtn} hitSlop={8} onPress={() => insertDescMd('check')}>
                         <Ionicons name="checkbox-outline" size={14} color={theme.text2} />
                       </Pressable>
                     </View>
@@ -982,7 +982,7 @@ export function TaskAttributeSheet({
             <GlassButton
               theme={theme}
               variant="primary"
-              size="sm"
+              size="md"
               label={saving ? '保存中…' : '保存修改'}
               disabled={!canEdit || saving || !editTitle.trim()}
               onPress={async () => {
@@ -1176,7 +1176,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 11,
     height: 40,
@@ -1188,7 +1188,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 11,
@@ -1206,7 +1206,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.pill,
     paddingHorizontal: 12,
     paddingVertical: 7,
@@ -1215,7 +1215,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    borderWidth: 1,
     borderRadius: RADIUS.pill,
     paddingHorizontal: 11,
     paddingVertical: 6,
@@ -1223,22 +1222,14 @@ const styles = StyleSheet.create({
   tagInputRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   fieldLbl: { fontSize: 12.5, fontWeight: '600' },
   textInput: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     height: 40,
     fontSize: 13.5,
   },
-  textArea: {
-    borderWidth: 1,
-    borderRadius: RADIUS.md,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    minHeight: 110,
-    fontSize: 13.5,
-  },
   textAreaSm: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,
     paddingHorizontal: 12,
     paddingVertical: 10,
@@ -1249,7 +1240,7 @@ const styles = StyleSheet.create({
   progressHead: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between' },
   progressTrack: { height: 8, borderRadius: 4, overflow: 'hidden' },
   progressFill: { height: '100%', borderRadius: 4 },
-  mdEditorCard: { borderWidth: 1, borderRadius: RADIUS.md, overflow: 'hidden' },
+  mdEditorCard: { borderWidth: StyleSheet.hairlineWidth, borderRadius: RADIUS.md, overflow: 'hidden' },
   mdToolbar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1258,21 +1249,10 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  mdTabs: { flexDirection: 'row', borderWidth: 1, borderRadius: 7, padding: 2, gap: 2 },
+  mdTabs: { flexDirection: 'row', borderWidth: StyleSheet.hairlineWidth, borderRadius: 7, padding: 2, gap: 2 },
   mdTab: { paddingHorizontal: 9, paddingVertical: 3, borderRadius: 5 },
   mdTools: { flexDirection: 'row', alignItems: 'center', gap: 2 },
   mdToolBtn: { minWidth: 26, height: 26, paddingHorizontal: 5, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
   mdTextArea: { paddingHorizontal: 12, paddingVertical: 10, minHeight: 140, maxHeight: 240, fontSize: 13.5, lineHeight: 20 },
   mdPreviewBox: { paddingHorizontal: 12, paddingVertical: 10, minHeight: 140 },
-  dpCard: { borderWidth: 1, borderRadius: RADIUS.md, padding: 10 },
-  dpHd: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 },
-  dpNavGroup: { flexDirection: 'row', alignItems: 'center', borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, padding: 2 },
-  dpNavBtn: { paddingHorizontal: 5, paddingVertical: 2 },
-  dpTodayBtn: { paddingHorizontal: 7, paddingVertical: 2 },
-  dpWeekRow: { flexDirection: 'row', marginBottom: 4 },
-  dpWeekTxt: { flex: 1, textAlign: 'center', fontSize: 11, fontWeight: '600' },
-  dpGrid: { flexDirection: 'row', flexWrap: 'wrap' },
-  dpCell: { width: '14.285%', height: 32, borderRadius: 7, alignItems: 'center', justifyContent: 'center' },
-  dpMonthGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  dpMonthCell: { width: '23%', height: 30, borderRadius: 7, alignItems: 'center', justifyContent: 'center' },
 });

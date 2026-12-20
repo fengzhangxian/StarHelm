@@ -118,3 +118,87 @@ func TestSanitizedTeamPresetStripsPersonalSecretsAndAppliesCleanly(t *testing.T)
 		}
 	}
 }
+
+func TestRoleDefaultStreamView(t *testing.T) {
+	// NormalizeStreamViewMode
+	cases := map[string]string{
+		"":        "auto",
+		"  ":      "auto",
+		"auto":    "auto",
+		"AUTO":    "auto",
+		"unknown": "auto",
+		"term":    "term",
+		" TERM ":  "term",
+		"steps":   "steps",
+		"Steps":   "steps",
+		"raw":     "raw",
+		" RAW ":   "raw",
+	}
+	for in, want := range cases {
+		if got := NormalizeStreamViewMode(in); got != want {
+			t.Fatalf("NormalizeStreamViewMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// DefaultStreamViewForRole
+	if got := DefaultStreamViewForRole(RoleDev); got != "term" {
+		t.Fatalf("DefaultStreamViewForRole(RoleDev) = %q, want term", got)
+	}
+	for _, r := range []RoleProfile{RoleQA, RolePM, RoleOps} {
+		if got := DefaultStreamViewForRole(r); got != "steps" {
+			t.Fatalf("DefaultStreamViewForRole(%s) = %q, want steps", r, got)
+		}
+	}
+	if got := DefaultStreamViewForRole(RoleCustom); got != "term" {
+		t.Fatalf("DefaultStreamViewForRole(RoleCustom) = %q, want term", got)
+	}
+
+	// EffectiveDefaultStreamView in auto mode follows role/features
+	devCfg := DefaultSettings()
+	devCfg.RoleProfile = RoleDev
+	if got := devCfg.EffectiveDefaultStreamView(); got != "term" {
+		t.Fatalf("auto RoleDev EffectiveDefaultStreamView = %q, want term", got)
+	}
+	for _, r := range []RoleProfile{RolePM, RoleQA, RoleOps} {
+		c := DefaultSettings()
+		c.RoleProfile = r
+		c.DefaultStreamView = "auto"
+		if got := c.EffectiveDefaultStreamView(); got != "steps" {
+			t.Fatalf("auto %s EffectiveDefaultStreamView = %q, want steps", r, got)
+		}
+	}
+
+	// Forced overrides win over role profile
+	devCfg.DefaultStreamView = "steps"
+	if got := devCfg.EffectiveDefaultStreamView(); got != "steps" {
+		t.Fatalf("forced steps on RoleDev = %q, want steps", got)
+	}
+
+	pmCfg := DefaultSettings()
+	pmCfg.RoleProfile = RolePM
+	pmCfg.DefaultStreamView = "term"
+	if got := pmCfg.EffectiveDefaultStreamView(); got != "term" {
+		t.Fatalf("forced term on RolePM = %q, want term", got)
+	}
+
+	pmCfg.DefaultStreamView = "raw"
+	if got := pmCfg.EffectiveDefaultStreamView(); got != "raw" {
+		t.Fatalf("forced raw on RolePM = %q, want raw", got)
+	}
+
+	// TeamPreset preserves DefaultStreamView across export & apply
+	src := DefaultSettings()
+	src.RoleProfile = RoleDev
+	src.DefaultStreamView = "steps"
+	preset := BuildSanitizedTeamPreset(src, "默认对话流预设", RoleDev, false)
+	if preset.DefaultStreamView != "steps" {
+		t.Fatalf("expected preset DefaultStreamView=steps, got %q", preset.DefaultStreamView)
+	}
+
+	mate := DefaultSettings()
+	mate.RoleProfile = RoleDev
+	ApplyTeamPreset(&mate, preset, "")
+	if mate.DefaultStreamView != "steps" || mate.EffectiveDefaultStreamView() != "steps" {
+		t.Fatalf("ApplyTeamPreset did not preserve DefaultStreamView: raw=%q eff=%q", mate.DefaultStreamView, mate.EffectiveDefaultStreamView())
+	}
+}

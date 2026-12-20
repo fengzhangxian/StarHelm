@@ -465,7 +465,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
         </GlassSurface>
 
         {tab === 'unsplit' && (
-          <View style={[styles.subBar, { paddingLeft: 13.5 }]}>
+          <View style={[styles.subBar, styles.subBarUnsplit]}>
             <Pressable onPress={toggleSelectAll} style={styles.selectAllBtn} hitSlop={8}>
               <Ionicons
                 name={allSelected ? 'checkbox' : 'square-outline'}
@@ -578,19 +578,36 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={theme.accent}
+            colors={[theme.accent]}
+            progressBackgroundColor={theme.glassBgStrong}
+          />
         }
         ListEmptyComponent={
-          <View style={styles.emptyWrap}>
-            <Ionicons name="sparkles-outline" size={28} color={theme.text3} />
-            <Text style={{ color: theme.text3, fontSize: 13, marginTop: 8 }}>
-              {tab === 'queue'
-                ? '暂无进行中或待审的拆单任务'
-                : tab === 'done'
-                  ? '暂无已拆或已标不拆的需求'
-                  : '暂无未拆分需求'}
-            </Text>
-          </View>
+          <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={styles.emptyCard}>
+            <View style={styles.emptyInner}>
+              <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                <Ionicons name="sparkles-outline" size={24} color={theme.text3} />
+              </View>
+              <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>
+                {tab === 'queue'
+                  ? '暂无进行中或待审的拆单任务'
+                  : tab === 'done'
+                    ? '暂无已拆或已标不拆的需求'
+                    : '暂无未拆分需求'}
+              </Text>
+              <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
+                {tab === 'queue'
+                  ? '在「未拆」中勾选需求即可批量或合并启动 AI 拆单'
+                  : tab === 'done'
+                    ? '完成拆单或标记不拆的需求会归档展示在这里'
+                    : '同步来源或新建需求后，即可在此快速拆分为子任务'}
+              </Text>
+            </View>
+          </GlassSurface>
         }
         renderItem={({ item }) => {
           const { id, task, job } = item;
@@ -780,7 +797,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingTop: 12,
     paddingBottom: 10,
     minHeight: 54,
@@ -791,7 +808,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 3,
     borderRadius: 999,
-    borderWidth: 1,
   },
   controlsWrap: {
     paddingHorizontal: 16,
@@ -802,7 +818,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     padding: 3,
     borderRadius: RADIUS.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     gap: 3,
   },
   segPill: {
@@ -811,7 +827,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingVertical: 6,
     borderRadius: RADIUS.sm,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'transparent',
   },
   searchRow: {
@@ -827,6 +843,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 2,
+  },
+  subBarUnsplit: {
+    paddingLeft: 12,
   },
   selectAllBtn: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   batchBar: { padding: 12, gap: 10 },
@@ -848,7 +867,6 @@ const styles = StyleSheet.create({
     width: 44,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingLeft: 4,
   },
   cardBodyTouch: {
     flex: 1,
@@ -878,14 +896,25 @@ const styles = StyleSheet.create({
     minHeight: 32,
     paddingHorizontal: 11,
     paddingVertical: 5,
-    borderRadius: 7,
-    borderWidth: 1,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  emptyWrap: {
+  emptyCard: {
+    marginTop: 20,
+  },
+  emptyInner: {
+    paddingVertical: 38,
+    paddingHorizontal: 20,
+    alignItems: 'center',
+    gap: 10,
+  },
+  emptyIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 64,
   },
 });

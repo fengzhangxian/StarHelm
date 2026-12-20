@@ -20,8 +20,8 @@ import { RADIUS, type ThemePalette } from '../theme';
 const LOGO_ASSET = require('../../assets/splash-icon.png');
 
 /**
- * Ambient luminous canvas using smooth radial-diffused light mesh so Liquid Glass surfaces
- * refract genuine atmospheric depth with zero hard geometric edges.
+ * Clean, Desktop-grade ambient canvas: crisp base gradient + a single restrained top-left
+ * atmospheric whisper (zero stacked multi-orb smog so dark & light cards stay razor-sharp).
  */
 export function LiquidBackdrop({
   theme,
@@ -38,26 +38,12 @@ export function LiquidBackdrop({
         end={{ x: 1, y: 1 }}
         style={StyleSheet.absoluteFill}
       />
-      {/* Theme-native directional atmospheric refraction (adapts to emerald, amber, violet, warm paper, celadon...) */}
+      {/* Single restrained top-left ambient tint matching Desktop StarHelm's ~8–10% glow */}
       <LinearGradient
         colors={[theme.orb1, 'transparent']}
-        start={{ x: 0.05, y: 0 }}
-        end={{ x: 0.82, y: 0.52 }}
-        style={StyleSheet.absoluteFill}
-        pointerEvents="none"
-      />
-      <LinearGradient
-        colors={['transparent', theme.orb2]}
-        start={{ x: 0.18, y: 0.42 }}
-        end={{ x: 1, y: 0.96 }}
-        style={StyleSheet.absoluteFill}
-        pointerEvents="none"
-      />
-      <LinearGradient
-        colors={[theme.orb3, 'transparent']}
-        start={{ x: 0, y: 0.95 }}
-        end={{ x: 0.72, y: 0.42 }}
-        style={StyleSheet.absoluteFill}
+        start={{ x: 0.06, y: 0 }}
+        end={{ x: 0.70, y: 0.38 }}
+        style={[StyleSheet.absoluteFill, { opacity: theme.mode === 'dark' ? 0.36 : 0.42 }]}
         pointerEvents="none"
       />
       {children}
@@ -66,32 +52,34 @@ export function LiquidBackdrop({
 }
 
 /**
- * On Android with `dimezisBlurView` active, `BlurView` already composites a ~30% tint overlay.
- * Lowering the container surface alpha avoids double-tinting so frosted glass stays crystal-clear
- * and translucent rather than washed-out opaque.
+ * Calibrates frosted surface opacity for crisp, Desktop-grade legibility on Android
+ * (avoiding muddy low-alpha grey-on-grey soup or 1/4-res blur haze while preserving
+ * subtle atmospheric tinting).
  */
 export function resolveAndroidBlurSurfaceBg(
   color: string,
   mode: 'dark' | 'light',
   strong = false,
 ): string {
-  const targetAlpha = mode === 'dark' ? (strong ? 0.42 : 0.34) : strong ? 0.56 : 0.50;
+  const targetAlpha = mode === 'dark' ? (strong ? 0.95 : 0.90) : strong ? 0.96 : 0.92;
   const m = color.match(/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i);
   if (m) {
     const existingAlpha = Number(m[4]);
     const finalAlpha = Number.isFinite(existingAlpha)
-      ? Math.min(existingAlpha, targetAlpha)
+      ? Math.max(existingAlpha, targetAlpha)
       : targetAlpha;
     return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${finalAlpha})`;
   }
   return mode === 'dark'
-    ? `rgba(18, 22, 34, ${targetAlpha})`
+    ? `rgba(20, 23, 33, ${targetAlpha})`
     : `rgba(255, 255, 255, ${targetAlpha})`;
 }
 
 /**
- * Shared real backdrop blur layer for both iOS (UIBlurEffect) and Android (dimezisBlurView).
- * Keep inside an `overflow: 'hidden'` container so native blur clips strictly to borderRadius.
+ * Shared glass surface finish:
+ * - iOS: genuine native hardware UIBlurEffect via BlurView.
+ * - Android: crisp satin glass vertical sheen without 1/4-res dimezisBlurView milky haze,
+ *   keeping typography and borders razor-sharp like Desktop StarHelm.
  */
 export function GlassBlurLayer({
   theme,
@@ -100,26 +88,39 @@ export function GlassBlurLayer({
   theme: ThemePalette;
   strong?: boolean;
 }) {
-  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return null;
-  const intensity =
-    Platform.OS === 'android'
-      ? strong
-        ? Math.min(48, theme.blurIntensity + 14)
-        : theme.blurIntensity
-      : strong
-        ? Math.min(54, theme.blurIntensity + 14)
-        : theme.blurIntensity;
-
-  return (
-    <BlurView
-      pointerEvents="none"
-      intensity={intensity}
-      tint={theme.blurTint}
-      experimentalBlurMethod={Platform.OS === 'android' ? 'dimezisBlurView' : undefined}
-      blurReductionFactor={Platform.OS === 'android' ? 4 : undefined}
-      style={StyleSheet.absoluteFill}
-    />
-  );
+  if (Platform.OS === 'ios') {
+    const intensity = strong
+      ? Math.min(46, theme.blurIntensity + 10)
+      : Math.min(34, theme.blurIntensity);
+    return (
+      <BlurView
+        pointerEvents="none"
+        intensity={intensity}
+        tint={theme.blurTint}
+        style={StyleSheet.absoluteFill}
+      />
+    );
+  }
+  if (Platform.OS === 'android') {
+    const topGlaze =
+      theme.mode === 'dark'
+        ? strong
+          ? 'rgba(255, 255, 255, 0.042)'
+          : 'rgba(255, 255, 255, 0.032)'
+        : strong
+          ? 'rgba(255, 255, 255, 0.44)'
+          : 'rgba(255, 255, 255, 0.34)';
+    return (
+      <LinearGradient
+        pointerEvents="none"
+        colors={[topGlaze, 'transparent']}
+        start={{ x: 0.5, y: 0 }}
+        end={{ x: 0.5, y: 0.55 }}
+        style={StyleSheet.absoluteFill}
+      />
+    );
+  }
+  return null;
 }
 
 /**
@@ -156,6 +157,7 @@ export function GlassSurface({
   contentStyle,
   strong = false,
   blur = true,
+  bordered = true,
   radius = RADIUS.lg,
   children,
 }: {
@@ -164,6 +166,7 @@ export function GlassSurface({
   contentStyle?: StyleProp<ViewStyle>;
   strong?: boolean;
   blur?: boolean;
+  bordered?: boolean;
   radius?: number;
   children: React.ReactNode;
 }) {
@@ -181,7 +184,7 @@ export function GlassSurface({
       ? theme.glassBg
       : theme.card;
   const surfaceBg =
-    Platform.OS === 'android' && blur
+    Platform.OS === 'android'
       ? resolveAndroidBlurSurfaceBg(rawSurfaceBg, theme.mode, strong)
       : rawSurfaceBg;
 
@@ -191,7 +194,8 @@ export function GlassSurface({
         styles.glassOuter,
         {
           borderRadius: radius,
-          borderColor: theme.glassBorder,
+          borderWidth: bordered ? StyleSheet.hairlineWidth : 0,
+          borderColor: bordered ? theme.glassBorder : 'transparent',
           backgroundColor: surfaceBg,
           shadowColor: theme.shadowColor,
           shadowOpacity: theme.mode === 'dark' ? 0.32 : 0.11,
@@ -201,7 +205,7 @@ export function GlassSurface({
       ]}
     >
       {blur && <GlassBlurLayer theme={theme} strong={strong} />}
-      <GlassTopSheen theme={theme} />
+      {bordered && <GlassTopSheen theme={theme} />}
       <View style={contentStyle}>{children}</View>
     </View>
   );
@@ -223,7 +227,7 @@ export function GlassButton({
   theme: ThemePalette;
   label: string;
   icon?: keyof typeof Ionicons.glyphMap;
-  variant?: 'primary' | 'glass' | 'danger' | 'success' | 'warn';
+  variant?: 'primary' | 'glass' | 'ghost' | 'danger' | 'success' | 'warn';
   size?: 'sm' | 'md' | 'lg';
   disabled?: boolean;
   onPress: () => void;
@@ -252,6 +256,8 @@ export function GlassButton({
     onPress();
   };
 
+  const isQuiet = variant === 'glass' || variant === 'ghost';
+
   const textColor =
     variant === 'primary'
       ? theme.accentFg
@@ -261,7 +267,9 @@ export function GlassButton({
           ? theme.ok
           : variant === 'warn'
             ? theme.warn
-            : theme.text1;
+            : variant === 'ghost'
+              ? theme.text2
+              : theme.text1;
 
   const bgColor =
     variant === 'danger'
@@ -270,7 +278,11 @@ export function GlassButton({
         ? theme.okSoft
         : variant === 'warn'
           ? theme.warnSoft
-          : theme.glassBg;
+          : variant === 'ghost'
+            ? 'transparent'
+            : theme.mode === 'dark'
+              ? 'rgba(255, 255, 255, 0.088)'
+              : 'rgba(15, 23, 42, 0.062)';
 
   const borderColor =
     variant === 'danger'
@@ -279,7 +291,7 @@ export function GlassButton({
         ? theme.okBorder
         : variant === 'warn'
           ? theme.warnBorder
-          : theme.glassBorder;
+          : 'transparent';
 
   return (
     <Animated.View style={[{ transform: [{ scale }], opacity: disabled ? 0.45 : 1 }, style]}>
@@ -299,11 +311,16 @@ export function GlassButton({
                 shadowOffset: { width: 0, height: 6 },
                 elevation: 0,
               }
-            : {
-                backgroundColor: bgColor,
-                borderWidth: 1,
-                borderColor,
-              },
+            : isQuiet
+              ? {
+                  backgroundColor: bgColor,
+                  borderWidth: 0,
+                }
+              : {
+                  backgroundColor: bgColor,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor,
+                },
         ]}
       >
         {variant === 'primary' && (
@@ -389,7 +406,12 @@ export function GlassSwitch({
         style={[
           styles.switchThumb,
           {
-            backgroundColor: value ? theme.accentFg : theme.text2,
+            backgroundColor: value
+              ? theme.accentFg
+              : theme.mode === 'light'
+                ? '#FFFFFF'
+                : theme.text2,
+            shadowOpacity: theme.mode === 'light' ? 0.18 : 0.25,
             transform: [{ translateX: thumbTranslate }],
           },
         ]}
@@ -490,32 +512,8 @@ const styles = StyleSheet.create({
     flex: 1,
     overflow: 'hidden',
   },
-  orbTopLeft: {
-    position: 'absolute',
-    top: -110,
-    left: -80,
-    width: 310,
-    height: 310,
-    borderRadius: 155,
-  },
-  orbMidRight: {
-    position: 'absolute',
-    top: '30%',
-    right: -110,
-    width: 280,
-    height: 280,
-    borderRadius: 140,
-  },
-  orbBottomLeft: {
-    position: 'absolute',
-    bottom: -90,
-    left: -60,
-    width: 260,
-    height: 260,
-    borderRadius: 130,
-  },
   glassOuter: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
     shadowRadius: 18,
     shadowOffset: { width: 0, height: 8 },
@@ -526,16 +524,16 @@ const styles = StyleSheet.create({
     top: 0,
     left: 14,
     right: 14,
-    height: 1,
-    opacity: 0.85,
+    height: StyleSheet.hairlineWidth,
+    opacity: 0.72,
   },
   btnTopRim: {
     position: 'absolute',
     top: 0,
     left: 12,
     right: 12,
-    height: 1,
-    backgroundColor: 'rgba(255, 255, 255, 0.36)',
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255, 255, 255, 0.26)',
   },
   btnBase: {
     overflow: 'hidden',
@@ -553,19 +551,11 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: 0.1,
   },
-  logoWrap: {
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  logoHalo: {
-    position: 'absolute',
-    opacity: 0.35,
-  },
   switchTrack: {
     width: 46,
     height: 26,
     borderRadius: 13,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     justifyContent: 'center',
   },
   switchThumb: {
