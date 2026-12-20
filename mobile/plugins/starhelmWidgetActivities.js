@@ -607,6 +607,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
     private var selectedPriority: Int = 0
     private var userPickedDate: Boolean = false
     private var userPickedPriority: Boolean = false
+    private var isSaving = false
     private var readyStations: List<WidgetStationItem> = emptyList()
     private var selectedStationIdx: Int = 0
     private var onlinePeers: List<WidgetPeerItem> = emptyList()
@@ -1099,51 +1100,9 @@ class StarHelmWidgetQuickAddActivity : Activity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
             setOnClickListener { finish() }
         }
-        val doSaveTask: (Boolean) -> Unit = { dispatchAfter ->
-            val raw = titleInput.text.toString().trim()
-            if (raw.isEmpty()) {
-                Toast.makeText(this@StarHelmWidgetQuickAddActivity, "请先输入待办内容", Toast.LENGTH_SHORT).show()
-            } else {
-                val parsed = parseLocalQuickInput(raw)
-                val stationId = if (dispatchAfter) readyStations.getOrNull(selectedStationIdx)?.id.orEmpty() else ""
-                val targetPeer = if (dispatchAfter) onlinePeers.getOrNull(selectedPeerIdx) else null
-                val targetHostId = targetPeer?.hostId.orEmpty()
-                StarHelmWidgetStore.addTaskOffline(
-                    this@StarHelmWidgetQuickAddActivity,
-                    parsed.title,
-                    descInput.text.toString().trim(),
-                    parsed.dueRaw,
-                    parsed.priority,
-                    selectedStartYmd,
-                    dispatchAfter,
-                    stationId,
-                    targetHostId,
-                )
-                StarHelmWidgetStore.updateAllWidgetTypes(this@StarHelmWidgetQuickAddActivity)
-                StarHelmWidgetSyncScheduler.triggerImmediate(
-                    this@StarHelmWidgetQuickAddActivity,
-                    if (dispatchAfter) "widget_quick_add_dispatch" else "widget_quick_add",
-                    force = true
-                )
-                val stName = readyStations.getOrNull(selectedStationIdx)?.name.orEmpty()
-                val peerName = targetPeer?.hostName.orEmpty()
-                val msg = if (dispatchAfter) {
-                    when {
-                        peerName.isNotBlank() && stName.isNotBlank() -> "已保存并派发至 \$peerName · \$stName"
-                        peerName.isNotBlank() -> "已保存并派发至 \$peerName"
-                        stName.isNotBlank() -> "已保存并派发至 \$stName"
-                        else -> "已保存并排队派发给 AI"
-                    }
-                } else {
-                    "已添加到星舵待办"
-                }
-                Toast.makeText(this@StarHelmWidgetQuickAddActivity, msg, Toast.LENGTH_SHORT).show()
-                finish()
-            }
-        }
-        foot.addView(cancelBtn)
+        var dispatchBtn: TextView? = null
         if (readyStations.isNotEmpty()) {
-            val dispatchBtn = TextView(this).apply {
+            dispatchBtn = TextView(this).apply {
                 text = "保存并派发"
                 setTextColor(Color.parseColor("#C7D2FE"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
@@ -1153,9 +1112,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = dp(8) }
-                setOnClickListener { doSaveTask(true) }
             }
-            foot.addView(dispatchBtn)
         }
         val saveBtn = TextView(this).apply {
             text = "保存任务"
@@ -1171,8 +1128,57 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                 setStroke(dp(1), Color.parseColor("#38FFFFFF"))
             }
             setPadding(dp(18), dp(10), dp(18), dp(10))
-            setOnClickListener { doSaveTask(false) }
         }
+        fun doSaveTask(dispatchAfter: Boolean) {
+            if (isSaving) return
+            val raw = titleInput.text.toString().trim()
+            if (raw.isEmpty()) {
+                Toast.makeText(this@StarHelmWidgetQuickAddActivity, "请先输入待办内容", Toast.LENGTH_SHORT).show()
+                return
+            }
+            isSaving = true
+            saveBtn.isEnabled = false
+            dispatchBtn?.isEnabled = false
+            val parsed = parseLocalQuickInput(raw)
+            val stationId = if (dispatchAfter) readyStations.getOrNull(selectedStationIdx)?.id.orEmpty() else ""
+            val targetPeer = if (dispatchAfter) onlinePeers.getOrNull(selectedPeerIdx) else null
+            val targetHostId = targetPeer?.hostId.orEmpty()
+            StarHelmWidgetStore.addTaskOffline(
+                this@StarHelmWidgetQuickAddActivity,
+                parsed.title,
+                descInput.text.toString().trim(),
+                parsed.dueRaw,
+                parsed.priority,
+                selectedStartYmd,
+                dispatchAfter,
+                stationId,
+                targetHostId,
+            )
+            StarHelmWidgetStore.updateAllWidgetTypes(this@StarHelmWidgetQuickAddActivity)
+            StarHelmWidgetSyncScheduler.triggerImmediate(
+                this@StarHelmWidgetQuickAddActivity,
+                if (dispatchAfter) "widget_quick_add_dispatch" else "widget_quick_add",
+                force = true
+            )
+            val stName = readyStations.getOrNull(selectedStationIdx)?.name.orEmpty()
+            val peerName = targetPeer?.hostName.orEmpty()
+            val msg = if (dispatchAfter) {
+                when {
+                    peerName.isNotBlank() && stName.isNotBlank() -> "已保存并派发至 \$peerName · \$stName"
+                    peerName.isNotBlank() -> "已保存并派发至 \$peerName"
+                    stName.isNotBlank() -> "已保存并派发至 \$stName"
+                    else -> "已保存并排队派发给 AI"
+                }
+            } else {
+                "已添加到星舵待办"
+            }
+            Toast.makeText(this@StarHelmWidgetQuickAddActivity, msg, Toast.LENGTH_SHORT).show()
+            finish()
+        }
+        dispatchBtn?.setOnClickListener { doSaveTask(true) }
+        saveBtn.setOnClickListener { doSaveTask(false) }
+        foot.addView(cancelBtn)
+        dispatchBtn?.let { foot.addView(it) }
         foot.addView(saveBtn)
         card.addView(foot)
 

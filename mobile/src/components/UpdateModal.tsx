@@ -17,7 +17,7 @@ import { RADIUS, type ThemePalette } from '../theme';
 import {
   downloadAndInstallApk,
   formatBytes,
-  RELEASES_PAGE_URL,
+  resolveSafeUpdateReleaseUrl,
   type DownloadHandle,
 } from '../utils/updater';
 import type { UpdateCheckResult, UpdateDownloadProgress } from '../types';
@@ -41,12 +41,41 @@ export function UpdateModal({
   const [errorMsg, setErrorMsg] = useState('');
   const handleRef = useRef<DownloadHandle | null>(null);
   const cancelledRef = useRef(false);
+  const mountedRef = useRef(true);
+  const installingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelledRef.current = true;
+      installingRef.current = false;
+      const activeHandle = handleRef.current;
+      handleRef.current = null;
+      if (activeHandle) {
+        const cancelTask = activeHandle.cancelAsync
+          ? activeHandle.cancelAsync()
+          : activeHandle.cancel();
+        void Promise.resolve(cancelTask).catch(() => {});
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!visible) {
+      if (handleRef.current) {
+        cancelledRef.current = true;
+        const activeHandle = handleRef.current;
+        handleRef.current = null;
+        const cancelTask = activeHandle.cancelAsync
+          ? activeHandle.cancelAsync()
+          : activeHandle.cancel();
+        void Promise.resolve(cancelTask).catch(() => {});
+      }
+      installingRef.current = false;
       setProgress(null);
       setErrorMsg('');
-      handleRef.current = null;
+    } else if (!installingRef.current) {
       cancelledRef.current = false;
     }
   }, [visible, info?.latestVersion]);
@@ -59,7 +88,8 @@ export function UpdateModal({
     progress?.stage === 'installing';
 
   const startInstall = async () => {
-    if (isBusy) return;
+    if (installingRef.current || isBusy) return;
+    installingRef.current = true;
     setErrorMsg('');
     cancelledRef.current = false;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
@@ -67,14 +97,22 @@ export function UpdateModal({
       await downloadAndInstallApk(
         info,
         p => {
-          if (!cancelledRef.current) setProgress(p);
+          if (mountedRef.current && !cancelledRef.current) setProgress(p);
         },
         h => {
+          if (!mountedRef.current || cancelledRef.current) {
+            const cancelTask = h.cancelAsync ? h.cancelAsync() : h.cancel();
+            void Promise.resolve(cancelTask).catch(() => {});
+            return;
+          }
           handleRef.current = h;
         },
       );
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      if (mountedRef.current && !cancelledRef.current) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
     } catch (err) {
+      if (!mountedRef.current) return;
       if (cancelledRef.current) {
         setProgress(null);
         return;
@@ -84,16 +122,23 @@ export function UpdateModal({
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
     } finally {
       handleRef.current = null;
+      installingRef.current = false;
     }
   };
 
   const cancelDownload = async () => {
     cancelledRef.current = true;
-    try {
-      await handleRef.current?.cancel();
-    } catch {}
+    const activeHandle = handleRef.current;
     handleRef.current = null;
-    setProgress(null);
+    installingRef.current = false;
+    try {
+      if (activeHandle) {
+        await (activeHandle.cancelAsync ? activeHandle.cancelAsync() : activeHandle.cancel());
+      }
+    } catch {}
+    if (mountedRef.current) {
+      setProgress(null);
+    }
   };
 
   const dateShort = info.publishedAt ? info.publishedAt.slice(0, 10) : '';
@@ -251,7 +296,7 @@ export function UpdateModal({
                     </Pressable>
                     <Pressable
                       onPress={() => {
-                        void Linking.openURL(info.releaseUrl || RELEASES_PAGE_URL);
+                        void Linking.openURL(resolveSafeUpdateReleaseUrl(info.releaseUrl)).catch(() => {});
                       }}
                       hitSlop={8}
                       style={styles.subActBtn}

@@ -1041,6 +1041,12 @@
   };
   document.addEventListener('compositionend', clearImeAndFlush, true);
   window.addEventListener('blur', clearImeAndFlush);
+  function isImeGuardBlocked(e) {
+    if (!e) return false;
+    if (e.isComposing || ui.imeComposing || e.keyCode === 229) return true;
+    if (e.key === 'Enter' && (performance.now() - (ui.lastCompositionEndAt || 0)) < 60) return true;
+    return false;
+  }
   const isInlineTextEditing = () => {
     if (shSelectState?.sel) return true;
     if (shComboState?.inp) return true;
@@ -30482,7 +30488,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key === ',')) { e.preventDefault(); return; }
       return;
     }
-    if (e.isComposing || e.keyCode === 229) return;
+    if (isImeGuardBlocked(e)) return;
     // Command Palette ArrowUp/ArrowDown/Enter keyboard navigation
     if (topModal?.id === 'cmdModal') {
       const acts = $('#cmdList')?._acts || [];
@@ -36112,7 +36118,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   });
 
   document.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (isImeGuardBlocked(e)) return;
     if (shComboState.inp && shComboState.pop?.classList.contains('open')) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -37336,7 +37342,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
   $('#rsNote')?.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
+    if (isImeGuardBlocked(e)) return;
+    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       e.stopPropagation();
       submitRemoveSubtaskModal();
@@ -40241,7 +40248,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }, { capture: true, passive: true });
 
   document.addEventListener('keydown', e => {
-    if (e.target?.id === 'sbPinFilterName' && !e.isComposing && e.keyCode !== 229) {
+    if (isImeGuardBlocked(e)) return;
+    if (e.target?.id === 'sbPinFilterName') {
       if (e.key === 'Enter') { e.preventDefault(); commitSaveCurrentFilter(); return; }
       if (e.key === 'Escape') {
         e.preventDefault(); e.stopPropagation();
@@ -40250,7 +40258,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
     }
-    if (e.target?.id === 'inboxQuickInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !e.defaultPrevented) {
+    if (e.target?.id === 'inboxQuickInput' && e.key === 'Enter' && !e.shiftKey && !e.defaultPrevented) {
       e.preventDefault();
       $('#btnInboxQuickRun')?.click();
     }

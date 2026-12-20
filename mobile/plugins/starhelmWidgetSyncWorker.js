@@ -43,6 +43,7 @@ object StarHelmWidgetSyncScheduler {
     internal const val KEY_SYNC_AGAIN_REQUIRE_NET = "bg_sync_again_require_net"
     private const val PERIODIC_WORK_NAME = "starhelm_widget_periodic_sync"
     private const val IMMEDIATE_WORK_NAME = "starhelm_widget_sync_now"
+    private const val IMMEDIATE_LOCAL_WORK_NAME = "starhelm_widget_sync_now_local"
     private const val PASSIVE_COOLDOWN_MS = 20_000L
 
     internal val syncLock = Any()
@@ -101,6 +102,7 @@ object StarHelmWidgetSyncScheduler {
                 if (isWorkerRunning.get()) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE
             }
 
+            val workName = if (requireNetwork) IMMEDIATE_WORK_NAME else IMMEDIATE_LOCAL_WORK_NAME
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (requireNetwork) NetworkType.CONNECTED else NetworkType.NOT_REQUIRED)
                 .build()
@@ -109,7 +111,7 @@ object StarHelmWidgetSyncScheduler {
                 .setInputData(Data.Builder().putString("reason", reason).build())
                 .build()
             WorkManager.getInstance(appCtx).enqueueUniqueWork(
-                IMMEDIATE_WORK_NAME,
+                workName,
                 policy,
                 req
             )
@@ -121,6 +123,12 @@ object StarHelmWidgetSyncScheduler {
     internal fun enqueueFollowup(context: Context, reason: String, requireNetwork: Boolean = true) {
         try {
             val appCtx = context.applicationContext
+            val workName = if (requireNetwork) IMMEDIATE_WORK_NAME else IMMEDIATE_LOCAL_WORK_NAME
+            val policy = if (!requireNetwork && isWorkerRunning.get()) {
+                ExistingWorkPolicy.KEEP
+            } else {
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            }
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (requireNetwork) NetworkType.CONNECTED else NetworkType.NOT_REQUIRED)
                 .build()
@@ -129,8 +137,8 @@ object StarHelmWidgetSyncScheduler {
                 .setInputData(Data.Builder().putString("reason", reason).build())
                 .build()
             WorkManager.getInstance(appCtx).enqueueUniqueWork(
-                IMMEDIATE_WORK_NAME,
-                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                workName,
+                policy,
                 req
             )
         } catch (e: Exception) {

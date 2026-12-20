@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -61,6 +62,10 @@ var (
 	}
 	dwsURLRe           = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	dwsANSIRe          = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+	// Overridable in unit tests.
+	maxDWSArchiveBytes int64 = 160 << 20
+	dwsRenameFile            = os.Rename
 )
 
 // ErrDWSLoginCancelled indicates the user cancelled an in-progress DingTalk dws QR login wait.
@@ -287,9 +292,20 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 	}
 	tmpArchive := zf.Name()
 	defer os.Remove(tmpArchive)
-	if _, err := io.Copy(zf, io.LimitReader(resp.Body, 160<<20)); err != nil {
+	limit := maxDWSArchiveBytes
+	if limit <= 0 {
+		limit = 160 << 20
+	}
+	n, err := io.Copy(zf, io.LimitReader(resp.Body, limit+1))
+	if err != nil {
 		zf.Close()
+		_ = os.Remove(tmpArchive)
 		return DWSInstallResult{}, fmt.Errorf("写入下载包失败: %w", err)
+	}
+	if n > limit {
+		zf.Close()
+		_ = os.Remove(tmpArchive)
+		return DWSInstallResult{}, fmt.Errorf("dws 安装包体积超出安全上限 (%d 字节)", limit)
 	}
 	if err := zf.Close(); err != nil {
 		return DWSInstallResult{}, err
@@ -358,10 +374,25 @@ func writeDWSBinaryAtomically(rc io.Reader, targetExe, wantBin string) error {
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(tmpExe, 0o755)
 	}
-	_ = os.Remove(targetExe)
-	if err := os.Rename(tmpExe, targetExe); err != nil {
-		_ = os.Remove(tmpExe)
-		return fmt.Errorf("替换 %s 失败: %w", wantBin, err)
+	if err := dwsRenameFile(tmpExe, targetExe); err != nil {
+		if _, statErr := os.Stat(targetExe); statErr != nil {
+			_ = os.Remove(tmpExe)
+			return fmt.Errorf("替换 %s 失败: %w", wantBin, err)
+		}
+		bakPath := targetExe + ".bak"
+		_ = os.Remove(bakPath)
+		if bakErr := dwsRenameFile(targetExe, bakPath); bakErr != nil {
+			_ = os.Remove(tmpExe)
+			return fmt.Errorf("替换 %s 失败（备份旧版本失败）: %w", wantBin, bakErr)
+		}
+		if retryErr := dwsRenameFile(tmpExe, targetExe); retryErr != nil {
+			_ = os.Remove(tmpExe)
+			if restoreErr := dwsRenameFile(bakPath, targetExe); restoreErr != nil {
+				return fmt.Errorf("替换 %s 失败: %w（且回滚旧版本失败: %v）", wantBin, retryErr, restoreErr)
+			}
+			return fmt.Errorf("替换 %s 失败: %w", wantBin, retryErr)
+		}
+		_ = os.Remove(bakPath)
 	}
 	return nil
 }
@@ -433,14 +464,41 @@ func extractDWSFromZip(zipPath, targetExe string) error {
 	return writeDWSBinaryAtomically(rc, targetExe, wantBin)
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func hasLoopbackDWSReleaseAPI() bool {
+	for _, src := range dwsReleaseAPIs {
+		u, err := url.Parse(strings.TrimSpace(src.url))
+		if err != nil {
+			continue
+		}
+		if isLoopbackHost(u.Hostname()) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateDWSDownloadURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return fmt.Errorf("无效 dws 下载地址: %w", err)
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "127.0.0.1" || host == "localhost" {
-		return nil
+	if isLoopbackHost(host) {
+		if (u.Scheme == "http" || u.Scheme == "https") && hasLoopbackDWSReleaseAPI() {
+			return nil
+		}
+		return fmt.Errorf("安全限制：拒绝本地回环地址下载 dws (%s)", host)
 	}
 	if u.Scheme != "https" {
 		return errors.New("安全限制：仅允许 HTTPS 下载 dws 组件")

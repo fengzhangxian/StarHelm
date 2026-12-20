@@ -414,6 +414,7 @@ type didaInspectCacheEntry struct {
 type DidaAdapter struct {
 	mu               sync.Mutex
 	projCache        didaProjectCacheEntry
+	commentCacheKey  string
 	commentCache     map[string]didaCommentCacheEntry
 	inspectCache     map[string]didaInspectCacheEntry
 	rateLimitKey     string
@@ -429,13 +430,15 @@ func (d *DidaAdapter) now() time.Time {
 	return time.Now()
 }
 
-// InvalidateCache clears cached project lists, inspection snapshots, and rate-limit cooldown.
+// InvalidateCache clears cached project lists, comments, inspection snapshots, and rate-limit cooldown.
 func (d *DidaAdapter) InvalidateCache() {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
 	d.projCache = didaProjectCacheEntry{}
+	d.commentCacheKey = ""
+	d.commentCache = nil
 	d.inspectCache = nil
 	d.rateLimitKey = ""
 	d.rateLimitedUntil = time.Time{}
@@ -837,7 +840,10 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 	var toFetch []commentFetchCandidate
 	nowFetch := d.now()
 	d.mu.Lock()
-	if d.commentCache == nil {
+	if d.commentCacheKey != credKey {
+		d.commentCache = map[string]didaCommentCacheEntry{}
+		d.commentCacheKey = credKey
+	} else if d.commentCache == nil {
 		d.commentCache = map[string]didaCommentCacheEntry{}
 	}
 	for _, it := range items {
@@ -849,7 +855,7 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 		if !prelim.IsDingTalk || it.ProjectID == "" {
 			continue
 		}
-		ce, hasCached := d.commentCache[it.ID]
+		ce, hasCached := d.commentCache[credKey+"\x00"+it.ID]
 		if hasCached && len(ce.comments) > 0 {
 			commentsByTask[it.ID] = ce.comments
 		}
@@ -916,13 +922,15 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 			texts := extractDidaComments(rawC)
 			fetchedAt := d.now()
 			d.mu.Lock()
-			if d.commentCache == nil {
-				d.commentCache = map[string]didaCommentCacheEntry{}
-			}
-			d.commentCache[c.taskID] = didaCommentCacheEntry{
-				comments:     texts,
-				modifiedTime: c.modifiedTime,
-				fetchedAt:    fetchedAt,
+			if d.commentCacheKey == credKey {
+				if d.commentCache == nil {
+					d.commentCache = map[string]didaCommentCacheEntry{}
+				}
+				d.commentCache[credKey+"\x00"+c.taskID] = didaCommentCacheEntry{
+					comments:     texts,
+					modifiedTime: c.modifiedTime,
+					fetchedAt:    fetchedAt,
+				}
 			}
 			d.mu.Unlock()
 			cmu.Lock()
@@ -938,10 +946,14 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 
 	// Prune commentCache entries for tasks no longer returned in a complete open sync so memory stays bounded.
 	if fErr == nil {
+		prefix := credKey + "\x00"
 		d.mu.Lock()
-		for tid := range d.commentCache {
-			if !seenID[tid] {
-				delete(d.commentCache, tid)
+		if d.commentCacheKey == credKey {
+			for ck := range d.commentCache {
+				tid, ok := strings.CutPrefix(ck, prefix)
+				if !ok || !seenID[tid] {
+					delete(d.commentCache, ck)
+				}
 			}
 		}
 		d.mu.Unlock()
@@ -1984,8 +1996,10 @@ type YunxiaoAdapter struct {
 	orgCacheKey      string
 	orgIDCache       string
 	orgIDCacheAt     time.Time
+	statusCacheKey   string
 	statusCache      []domain.TaskStatusOption
 	statusCacheAt    time.Time
+	curUserKey       string
 	curUserID        string
 	curUserName      string
 	curUserAt        time.Time
@@ -2005,16 +2019,34 @@ func (y *YunxiaoAdapter) cachedCurrentUser() (string, string) {
 	return y.curUserID, y.curUserName
 }
 
-func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings) (string, string) {
+func (y *YunxiaoAdapter) cachedCurrentUserFor(cfg domain.AppSettings) (string, string) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	userKey := ep + "\x00" + strings.TrimSpace(cfg.YunxiaoToken)
 	y.memberMu.Lock()
-	if y.curUserID != "" && time.Since(y.curUserAt) < 30*time.Minute {
+	defer y.memberMu.Unlock()
+	if y.curUserKey != userKey || time.Since(y.curUserAt) >= 30*time.Minute {
+		return "", ""
+	}
+	return y.curUserID, y.curUserName
+}
+
+func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings) (string, string) {
+	ep := resolveYunxiaoEndpoint(cfg)
+	userKey := ep + "\x00" + strings.TrimSpace(cfg.YunxiaoToken)
+	y.memberMu.Lock()
+	if y.curUserKey == userKey && y.curUserID != "" && time.Since(y.curUserAt) < 30*time.Minute {
 		id, name := y.curUserID, y.curUserName
 		y.memberMu.Unlock()
 		return id, name
 	}
+	if y.curUserKey != "" && y.curUserKey != userKey {
+		y.curUserKey = ""
+		y.curUserID = ""
+		y.curUserName = ""
+		y.curUserAt = time.Time{}
+	}
 	y.memberMu.Unlock()
 
-	ep := resolveYunxiaoEndpoint(cfg)
 	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
 	raw, err := client.CallTool(ctx, "yunxiao__get_current_user", map[string]any{})
 	if err != nil {
@@ -2033,6 +2065,7 @@ func (y *YunxiaoAdapter) currentUser(ctx context.Context, cfg domain.AppSettings
 	}
 	if id != "" || name != "" {
 		y.memberMu.Lock()
+		y.curUserKey = userKey
 		y.curUserID = id
 		y.curUserName = name
 		y.curUserAt = time.Now()
@@ -4157,7 +4190,7 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 	)
 
 	// 0. Warm cached current Yunxiao user in parallel when cold so assignee handoff & reclaim work at 0ms.
-	if cid, cname := y.cachedCurrentUser(); cid == "" && cname == "" {
+	if cid, cname := y.cachedCurrentUserFor(cfg); cid == "" && cname == "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -5513,20 +5546,47 @@ func defaultYunxiaoStatuses() []domain.TaskStatusOption {
 	}
 }
 
+func normalizeYunxiaoIncludedProjectsKey(projects []string) string {
+	if len(projects) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(projects))
+	norm := make([]string, 0, len(projects))
+	for _, p := range projects {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		norm = append(norm, p)
+	}
+	sort.Strings(norm)
+	return strings.Join(norm, "\x1f")
+}
+
 // FetchWorkflowStatuses fetches and merges all real Yunxiao workflow statuses across Bug/Req/Task for Settings multi-select.
 func (y *YunxiaoAdapter) FetchWorkflowStatuses(ctx context.Context, cfg domain.AppSettings, force bool) []domain.TaskStatusOption {
+	ep := resolveYunxiaoEndpoint(cfg)
+	statusKey := ep + "\x00" + strings.TrimSpace(cfg.YunxiaoToken) + "\x00" + strings.TrimSpace(cfg.YunxiaoOrgID) + "\x00" + normalizeYunxiaoIncludedProjectsKey(cfg.IncludedYXProjects)
 	y.memberMu.Lock()
-	if !force && len(y.statusCache) > 0 && time.Since(y.statusCacheAt) < 10*time.Minute {
+	if !force && y.statusCacheKey == statusKey && len(y.statusCache) > 0 && time.Since(y.statusCacheAt) < 10*time.Minute {
 		out := append([]domain.TaskStatusOption(nil), y.statusCache...)
 		y.memberMu.Unlock()
 		return out
+	}
+	if y.statusCacheKey != "" && y.statusCacheKey != statusKey {
+		y.statusCacheKey = ""
+		y.statusCache = nil
+		y.statusCacheAt = time.Time{}
 	}
 	y.memberMu.Unlock()
 
 	if !IsSourceConfigured(cfg, "yunxiao") {
 		return defaultYunxiaoStatuses()
 	}
-	ep := resolveYunxiaoEndpoint(cfg)
 	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 	orgID := strings.TrimSpace(cfg.YunxiaoOrgID)
 	if orgID == "" {
@@ -5653,6 +5713,7 @@ func (y *YunxiaoAdapter) FetchWorkflowStatuses(ctx context.Context, cfg domain.A
 	}
 	result := append(openList, finalList...)
 	y.memberMu.Lock()
+	y.statusCacheKey = statusKey
 	y.statusCache = result
 	y.statusCacheAt = time.Now()
 	y.memberMu.Unlock()

@@ -3524,11 +3524,18 @@
       const finalTitle = parsed.title || createdTask?.title || '附件任务';
       let toastMsg = `已添加：「${finalTitle}」`;
       if (dispatchAfter) {
-        if (!state.defaultStationId) toastMsg = `已添加「${finalTitle}」，但暂无在线 AI 工位可派发`;
-        else if (createdTask?.id) {
-          await dispatchTaskToDefault(createdTask.id);
-          toastMsg = `已创建并派给 AI：「${finalTitle}」`;
-        } else toastMsg = `已添加「${finalTitle}」，请在主界面派发`;
+        if (createdTask?.id) {
+          try {
+            const dispatched = await dispatchTaskToDefault(createdTask.id);
+            toastMsg = dispatched
+              ? `已创建并派给 AI：「${finalTitle}」`
+              : `已添加「${finalTitle}」，但暂无在线 AI 工位可派发`;
+          } catch (dispatchErr) {
+            toastMsg = `已添加「${finalTitle}」，但自动派发失败：${dispatchErr?.message || dispatchErr}`;
+          }
+        } else {
+          toastMsg = `已添加「${finalTitle}」，请在主界面派发`;
+        }
       }
 
       if (IS_CREATE_WINDOW) {
@@ -3538,7 +3545,7 @@
       } else {
         await closeCreateModal(true);
         showToast(toastMsg);
-        await refreshState(false);
+        await refreshState(false).catch(() => {});
       }
     } catch (err) {
       showToast('创建失败：' + (err?.message || err));

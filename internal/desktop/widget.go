@@ -474,6 +474,26 @@ func (c *Controller) commitWidgetLightboxOpen(gen uint64, onHide func(), onCommi
 	return true
 }
 
+func (c *Controller) markWidgetLightboxReady() (open bool, gen uint64) {
+	c.widgetMu.Lock()
+	c.widgetLightboxReady = true
+	open = c.widgetLightboxOpen
+	gen = c.widgetLightboxGenLocked()
+	c.widgetMu.Unlock()
+	return open, gen
+}
+
+func (c *Controller) consumeWidgetLightboxPayload(gen uint64) (payload map[string]any, shouldHide bool) {
+	c.widgetMu.Lock()
+	defer c.widgetMu.Unlock()
+	if !c.widgetLightboxOpen || c.widgetLightboxGenLocked() != gen {
+		return nil, !c.widgetLightboxOpen
+	}
+	payload = c.widgetLightboxPayload
+	c.widgetLightboxPayload = nil
+	return payload, false
+}
+
 func (c *Controller) rollbackWidgetLightboxOpen(gen uint64) {
 	c.widgetMu.Lock()
 	if c.widgetLightboxGenLocked() == gen {
@@ -1584,21 +1604,14 @@ func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo
 	})
 
 	wl.OnReadyToShow(func() {
-		c.widgetMu.Lock()
-		c.widgetLightboxReady = true
-		open := c.widgetLightboxOpen
-		gen := c.widgetLightboxGenLocked()
-		c.widgetMu.Unlock()
+		open, gen := c.markWidgetLightboxReady()
 		if open && !wl.IsDestroyed() {
 			mygo.RunOnMain(func() {
 				if wl.IsDestroyed() || c.quitting.Load() {
 					return
 				}
-				c.widgetMu.Lock()
-				stillOpen := c.widgetLightboxOpen && c.widgetLightboxGenLocked() == gen
-				payload := c.widgetLightboxPayload
-				c.widgetMu.Unlock()
-				if !stillOpen || payload == nil {
+				payload, _ := c.consumeWidgetLightboxPayload(gen)
+				if payload == nil {
 					return
 				}
 				wl.Show()
@@ -1670,10 +1683,17 @@ func (c *Controller) OpenWidgetLightbox(payload map[string]any) {
 				wl.SetBounds(bounds)
 			}
 			if ready || wasOpen {
+				openPayload, shouldHide := c.consumeWidgetLightboxPayload(gen)
+				if openPayload == nil {
+					if shouldHide {
+						wl.Hide()
+					}
+					return
+				}
 				wl.Show()
 				wl.Focus()
 				applyWidgetNativeStyle(wl, "topmost")
-				_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-open", Payload: payload})
+				_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-open", Payload: openPayload})
 			}
 		})
 	})

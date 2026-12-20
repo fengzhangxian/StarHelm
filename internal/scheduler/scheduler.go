@@ -8888,9 +8888,35 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 	// Single task OR split multi-task
 	if len(targets) == 1 || req.Strategy == "split" {
 		// Pre-acquire distributed task:<syncKey> leases before mutating local SQLite so double-dispatch is blocked immediately.
-		var preAcquired []struct {
+		type preAcquiredLease struct {
 			taskID string
 			tok    *domain.SyncLeaseToken
+		}
+		var preAcquired []preAcquiredLease
+		releasePreAcquired := func(pa preAcquiredLease, releaseIfDisplaced bool) {
+			var cancel context.CancelFunc
+			var tokToRelease *domain.SyncLeaseToken
+			s.mu.Lock()
+			if s.taskLeases[pa.taskID] == pa.tok {
+				cancel = s.taskLeaseCancels[pa.taskID]
+				delete(s.taskLeaseCancels, pa.taskID)
+				delete(s.taskLeases, pa.taskID)
+				delete(s.syncTaskRunLastPub, pa.taskID)
+				delete(s.syncTaskRunLastSig, pa.taskID)
+				tokToRelease = pa.tok
+			} else if releaseIfDisplaced {
+				tokToRelease = pa.tok
+			}
+			activeCoord := s.syncCoord
+			s.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			if tokToRelease != nil && activeCoord != nil && activeCoord.IsEnabled() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rCancel()
+				_ = activeCoord.ReleaseLease(rCtx, tokToRelease)
+			}
 		}
 		if coord := s.activeSyncCoord(); coord != nil {
 			depIDCheck := strings.TrimSpace(req.DependsOnTaskID)
@@ -8909,20 +8935,12 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				tok, won, lErr := coord.AcquireLease(ctx, "task:"+syncKey, "dispatch_"+targets[i].ID, 90*time.Second)
 				if !won {
 					for _, pa := range preAcquired {
-						_ = coord.ReleaseLease(ctx, pa.tok)
-						s.mu.Lock()
-						if s.taskLeases[pa.taskID] == pa.tok {
-							delete(s.taskLeases, pa.taskID)
-						}
-						s.mu.Unlock()
+						releasePreAcquired(pa, true)
 					}
 					return nil, formatTaskLeaseHeldErr(targets[i].Title, tok, &targets[i], lErr)
 				}
 				if tok != nil {
-					preAcquired = append(preAcquired, struct {
-						taskID string
-						tok    *domain.SyncLeaseToken
-					}{taskID: targets[i].ID, tok: tok})
+					preAcquired = append(preAcquired, preAcquiredLease{taskID: targets[i].ID, tok: tok})
 					s.mu.Lock()
 					s.taskLeases[targets[i].ID] = tok
 					s.mu.Unlock()
@@ -8930,6 +8948,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 			}
 		}
 		var first *domain.Task
+		committed := make(map[string]bool, len(targets))
 		maxOrd := s.nextQueueOrder(ctx)
 		for i := range targets {
 			tid := targets[i].ID
@@ -9037,19 +9056,41 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 				cur.Stalled = false
 				return true, nil
 			})
-			if uErr == nil {
-				s.resetAutoReopenBackoff(tid)
-				s.clearReattachBackoff(tid)
-			}
-			if uErr != nil {
-				for _, pa := range preAcquired {
-					s.releaseTaskLease(ctx, pa.taskID)
+			if uErr != nil || updatedTask == nil {
+				retErr := uErr
+				if retErr == nil {
+					retErr = fmt.Errorf("任务不存在：%s", tid)
 				}
-				return nil, uErr
+				for _, pa := range preAcquired {
+					if !committed[pa.taskID] {
+						releasePreAcquired(pa, true)
+					}
+				}
+				if len(committed) > 0 {
+					unlockDispatch()
+					s.PromoteQueue(ctx)
+					cleanCtx := ctx
+					var cleanCancel context.CancelFunc
+					if cleanCtx == nil || cleanCtx.Err() != nil {
+						cleanCtx, cleanCancel = context.WithTimeout(context.Background(), 5*time.Second)
+						defer cleanCancel()
+					}
+					for _, pa := range preAcquired {
+						if !committed[pa.taskID] {
+							continue
+						}
+						if curMeta, mErr := s.store.GetTaskMeta(cleanCtx, pa.taskID); mErr == nil && (curMeta == nil || !curMeta.Status.OccupiesSlot()) {
+							releasePreAcquired(pa, false)
+						}
+					}
+					s.refreshTrayBadge(cleanCtx)
+					s.emit("state:changed", nil)
+				}
+				return nil, retErr
 			}
-			if updatedTask == nil {
-				return nil, fmt.Errorf("任务不存在：%s", tid)
-			}
+			committed[tid] = true
+			s.resetAutoReopenBackoff(tid)
+			s.clearReattachBackoff(tid)
 			t := *updatedTask
 			if clearedSess && (preDispSnap.SessionID != "" || preDispSnap.OrcaPaneKey != "" || preDispSnap.OrcaSessionID != "") {
 				s.closeDesktopSessionForTask(ctx, preDispSnap)
@@ -9109,12 +9150,18 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		s.PromoteQueue(ctx)
 		// If a pre-acquired task stayed StatusQueued (slots full or targeted to another host), release the pre-flight lease
 		// so we do not hold a running lease while queued; startTaskRun will acquire a fresh lease upon promotion.
+		cleanCtx := ctx
+		var cleanCancel context.CancelFunc
+		if cleanCtx == nil || cleanCtx.Err() != nil {
+			cleanCtx, cleanCancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanCancel()
+		}
 		for _, pa := range preAcquired {
-			if curMeta, mErr := s.store.GetTaskMeta(ctx, pa.taskID); mErr == nil && curMeta != nil && curMeta.Status == domain.StatusQueued {
-				s.releaseTaskLease(ctx, pa.taskID)
+			if curMeta, mErr := s.store.GetTaskMeta(cleanCtx, pa.taskID); mErr == nil && (curMeta == nil || !curMeta.Status.OccupiesSlot()) {
+				releasePreAcquired(pa, false)
 			}
 		}
-		s.refreshTrayBadge(ctx)
+		s.refreshTrayBadge(cleanCtx)
 		s.emit("state:changed", nil)
 		if first != nil {
 			if refreshed, err := s.store.GetTask(ctx, first.ID); err == nil && refreshed != nil {
