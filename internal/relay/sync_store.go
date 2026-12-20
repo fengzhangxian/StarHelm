@@ -1664,7 +1664,17 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 	now := st.nowFn().UTC()
 	removed := 0
 	needCompact := false
+	hasDiskIndex := false
+	if !e.objectsLoaded {
+		if _, statErr := os.Stat(st.spaceIndexPath(e.spaceID)); statErr == nil {
+			hasDiskIndex = true
+		}
+	}
 	for _, key := range expiredKeys {
+		full, pathErr := st.objectFullPath(e.spaceID, key)
+		if pathErr != nil {
+			continue
+		}
 		preLoggedWAL := false
 		if e.objectsLoaded {
 			if _, exists := e.objects[key]; exists {
@@ -1677,14 +1687,26 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 					needCompact = true
 				}
 			}
-		}
-		if full, err := st.objectFullPath(e.spaceID, key); err == nil {
-			if err := os.Remove(full); err == nil || errors.Is(err, os.ErrNotExist) {
-				removed++
-			} else if preLoggedWAL {
-				needCompact = true
+		} else if hasDiskIndex {
+			if wErr := st.appendIndexWALLocked(e, syncIndexWALEntry{
+				Op:  "-",
+				Key: key,
+			}); wErr != nil {
+				// Avoid leaving a stale _index.json that would resurrect the swept lease on lazy load.
+				e.closeWALFileLocked()
+				_ = os.Remove(st.spaceIndexPath(e.spaceID))
+				hasDiskIndex = false
 			}
 		}
+		rmErr := os.Remove(full)
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			// Preserve LeaseExpiries and in-memory index state so a later sweep retries cleanly.
+			if e.objectsLoaded && preLoggedWAL {
+				needCompact = true
+			}
+			continue
+		}
+		removed++
 		if e.objectsLoaded {
 			if e.indexDeleteLocked(key) && preLoggedWAL {
 				if e.walOps == 0 {
@@ -1700,13 +1722,19 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 		}
 		delete(e.meta.LeaseExpiries, key)
 	}
-	if e.objectsLoaded && needCompact {
-		_ = st.compactSpaceIndexLocked(e)
+	if e.objectsLoaded {
+		if needCompact {
+			_ = st.compactSpaceIndexLocked(e)
+		}
+	} else {
+		e.closeWALFileLocked()
 	}
-	e.syncLastActiveFromAtomicLocked()
-	if err := st.saveSpaceMetaLocked(e.meta); err == nil {
-		e.lastMetaFlushNs.Store(now.UnixNano())
-		e.leaseMetaDirty = false
+	if removed > 0 {
+		e.syncLastActiveFromAtomicLocked()
+		if err := st.saveSpaceMetaLocked(e.meta); err == nil {
+			e.lastMetaFlushNs.Store(now.UnixNano())
+			e.leaseMetaDirty = false
+		}
 	}
 	return removed
 }
@@ -1820,13 +1848,14 @@ func (st *syncStore) ensureObjectsLoadedLocked(e *syncSpaceEntry, nowMs int64) e
 // acquireSpaceRLockReady ensures e.objects is lazily loaded and expired leases are swept,
 // returning with e.mu.RLock() held on success.
 func (st *syncStore) acquireSpaceRLockReady(e *syncSpaceEntry, nowMs int64) error {
+	sweptOnce := false
 	for {
 		e.mu.RLock()
 		if e.deleted {
 			e.mu.RUnlock()
 			return errSyncSpaceNotFound
 		}
-		if e.objectsLoaded && !hasExpiredLeasesRLocked(e, nowMs) {
+		if e.objectsLoaded && (sweptOnce || !hasExpiredLeasesRLocked(e, nowMs)) {
 			return nil
 		}
 		e.mu.RUnlock()
@@ -1841,8 +1870,10 @@ func (st *syncStore) acquireSpaceRLockReady(e *syncSpaceEntry, nowMs int64) erro
 				e.mu.Unlock()
 				return err
 			}
-		} else if hasExpiredLeasesRLocked(e, nowMs) {
+			sweptOnce = true
+		} else if !sweptOnce && hasExpiredLeasesRLocked(e, nowMs) {
 			st.sweepSpaceLeasesLocked(e, nowMs)
+			sweptOnce = true
 		}
 		e.mu.Unlock()
 	}

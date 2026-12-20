@@ -344,6 +344,7 @@ func TestDownloadMediaFileConcurrentAndChatsEnvelope(t *testing.T) {
 	}
 
 	// 2. Concurrent DownloadMediaFile into the same targetDir must never collide on .part temp files
+	enablePrivateMediaDownloadsForTest(t)
 	payload := []byte("\x89PNG\r\n\x1a\nconcurrent-media-payload")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")

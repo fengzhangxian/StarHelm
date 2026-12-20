@@ -299,7 +299,25 @@ jobs:
           test -f android/app/src/main/assets/mermaid.min.js
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --build-cache -PreactNativeArchitectures=arm64-v8a || (echo "Gradle failed (possibly transient Maven 429), retrying in 15s..." && sleep 15 && ./gradlew assembleRelease --no-daemon --build-cache -PreactNativeArchitectures=arm64-v8a)
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+              }
+          }
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                  }
+              }
+              repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+              }
+          }
+          EOF
+          ./gradlew assembleRelease --no-daemon --build-cache -PreactNativeArchitectures=arm64-v8a || (echo "Gradle failed (possibly transient Maven 429), retrying in 20s..." && sleep 20 && ./gradlew assembleRelease --no-daemon --build-cache -PreactNativeArchitectures=arm64-v8a) || (echo "Gradle second attempt failed, final retry in 45s..." && sleep 45 && ./gradlew assembleRelease --no-daemon --build-cache -PreactNativeArchitectures=arm64-v8a)
           mkdir -p ../../dist/mobile-out
           cp app/build/outputs/apk/release/app-release.apk "../../dist/mobile-out/StarHelm-v${STARHELM_MOBILE_VERSION}-android.apk"
           ls -lh ../../dist/mobile-out

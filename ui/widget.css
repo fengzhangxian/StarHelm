@@ -1313,6 +1313,14 @@ html[data-mode="light"] .w-cal-drag-ghost.is-lifted-bar {
   color: rgba(255, 255, 255, 0.94);
   font-variant-numeric: tabular-nums;
 }
+html[data-mode="light"] .w-cal-bar-dur {
+  background: rgba(15, 23, 42, 0.10);
+  color: var(--w-text-1);
+}
+html[data-mode="light"] .w-cal-bar.is-drag-preview .w-cal-bar-dur {
+  background: rgba(0, 0, 0, 0.24);
+  color: rgba(255, 255, 255, 0.94);
+}
 @keyframes wBarSettle {
   0%   { box-shadow: 0 0 0 2px var(--w-accent), 0 4px 14px rgba(76, 141, 255, 0.35); transform: scale(1.02); }
   100% { box-shadow: 0 0 0 0 rgba(76, 141, 255, 0); transform: scale(1); }

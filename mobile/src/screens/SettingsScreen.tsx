@@ -35,6 +35,7 @@ import { formatBytes, getInstalledAppVersion, RELEASES_PAGE_URL } from '../utils
 import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { loadOfflineMailboxConfig, saveOfflineMailboxConfig } from '../storage/store';
 import { parseSyncJoinUriToOfflineConfig } from '../storage/spaceStore';
+import { decodeB64Url } from '../crypto/e2ee';
 import type {
   ConnectionSnapshot,
   MobileFeaturePrefs,
@@ -49,6 +50,33 @@ import type {
 } from '../types';
 
 type SettingsSubpage = 'connection' | 'notifications' | 'features' | 'theme' | 'typography' | 'about';
+
+export function isValidHttpUrl(raw: string): boolean {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || /\s/.test(trimmed) || !/^https?:\/\/[^/\s]+/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidEpochKeyB64(raw: string): boolean {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(trimmed)) return false;
+  if (trimmed.includes('=') && trimmed.length % 4 !== 0) return false;
+  try {
+    return decodeB64Url(trimmed).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSafeReleaseUrl(releaseUrl?: string | null): string {
+  const trimmed = typeof releaseUrl === 'string' ? releaseUrl.trim() : '';
+  return /^https?:\/\//i.test(trimmed) && isValidHttpUrl(trimmed) ? trimmed : RELEASES_PAGE_URL;
+}
 
 interface SettingsScreenProps {
   theme: ThemePalette;
@@ -446,6 +474,7 @@ export function SettingsScreen({
   const [mbWebdavUser, setMbWebdavUser] = useState('');
   const [mbWebdavPass, setMbWebdavPass] = useState('');
   const [mbSaving, setMbSaving] = useState(false);
+  const mbSavingRef = useRef(false);
   const [mbFeedback, setMbFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   const resolvedMobileDeviceId =
@@ -486,7 +515,8 @@ export function SettingsScreen({
   }, [activeSubpage === 'connection']);
 
   const handleSavePairUri = async () => {
-    if (mbSaving) return;
+    if (mbSavingRef.current || mbSaving) return;
+    mbSavingRef.current = true;
     setMbSaving(true);
     setMbFeedback(null);
     try {
@@ -505,20 +535,36 @@ export function SettingsScreen({
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      mbSavingRef.current = false;
       setMbSaving(false);
     }
   };
 
   const handleSaveManualMailbox = async () => {
-    if (mbSaving) return;
+    if (mbSavingRef.current || mbSaving) return;
     const spaceId = mbSpaceId.trim();
     const baseUrl = mbBaseUrl.trim().replace(/\/+$/, '');
     const epochKeyB64 = mbEpochKey.trim();
     const epochNum = Math.max(1, Math.floor(Number(mbEpoch) || 1));
     if (!spaceId || !baseUrl || !epochKeyB64) {
-      setMbFeedback({ tone: 'err', text: '请完整填写空间 ID、服务地址与空间密钥' });
+      const msg = '请完整填写空间 ID、服务地址与空间密钥';
+      setMbFeedback({ tone: 'err', text: msg });
+      Alert.alert('配置不完整', msg);
       return;
     }
+    if (!isValidHttpUrl(baseUrl)) {
+      const msg = '服务地址格式无效，请输入以 http:// 或 https:// 开头的完整地址';
+      setMbFeedback({ tone: 'err', text: msg });
+      Alert.alert('服务地址无效', msg);
+      return;
+    }
+    if (!isValidEpochKeyB64(epochKeyB64)) {
+      const msg = '空间加密密钥无效，必须是 32 字节的 Base64/Base64Url 密钥';
+      setMbFeedback({ tone: 'err', text: msg });
+      Alert.alert('空间密钥无效', msg);
+      return;
+    }
+    mbSavingRef.current = true;
     setMbSaving(true);
     setMbFeedback(null);
     try {
@@ -543,12 +589,14 @@ export function SettingsScreen({
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      mbSavingRef.current = false;
       setMbSaving(false);
     }
   };
 
   const handleClearMailbox = async () => {
-    if (mbSaving) return;
+    if (mbSavingRef.current || mbSaving) return;
+    mbSavingRef.current = true;
     setMbSaving(true);
     setMbFeedback(null);
     try {
@@ -563,8 +611,19 @@ export function SettingsScreen({
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      mbSavingRef.current = false;
       setMbSaving(false);
     }
+  };
+
+  const handleApplyRelayUrl = () => {
+    if (!activeHost) return;
+    const cleaned = relayDraft.trim();
+    if (cleaned && !isValidHttpUrl(cleaned)) {
+      Alert.alert('中继地址无效', '请输入以 http:// 或 https:// 开头的完整中继地址，或留空清除自定义中继。');
+      return;
+    }
+    onUpdateRelayUrl(activeHost.hostId, cleaned);
   };
 
   const installed = getInstalledAppVersion();
@@ -771,7 +830,7 @@ export function SettingsScreen({
                           variant="primary"
                           size="sm"
                           label="应用"
-                          onPress={() => onUpdateRelayUrl(activeHost.hostId, relayDraft.trim())}
+                          onPress={handleApplyRelayUrl}
                         />
                       </View>
                     </>
@@ -1677,7 +1736,7 @@ export function SettingsScreen({
                       if (updateInfo?.hasUpdate) {
                         onCheckUpdate();
                       } else {
-                        void Linking.openURL(updateInfo?.releaseUrl || RELEASES_PAGE_URL);
+                        void Linking.openURL(resolveSafeReleaseUrl(updateInfo?.releaseUrl)).catch(() => {});
                       }
                     }}
                   />

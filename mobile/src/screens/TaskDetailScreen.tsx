@@ -143,6 +143,13 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   shelved: '已搁置',
 };
 
+export function openSafeExternalUrl(raw?: string): boolean {
+  const url = typeof raw === 'string' ? raw.trim() : '';
+  if (!/^https?:\/\//i.test(url)) return false;
+  void Linking.openURL(url).catch(() => {});
+  return true;
+}
+
 export function TaskDetailScreen({
   theme,
   task,
@@ -213,9 +220,15 @@ export function TaskDetailScreen({
   const [handingOff, setHandingOff] = useState(false);
   const [handoffBanner, setHandoffBanner] = useState<{ hostName: string; worktreePath?: string } | null>(null);
   const lastTaskIdRef = useRef(task.id);
+  const sendingRef = useRef(false);
+  const handoffRef = useRef(false);
+  const commentSubmitRef = useRef(false);
+  const commentEditRef = useRef(false);
 
   const handleHandoffPress = useCallback(async () => {
-    if (!onHandoffTask || handingOff || busy) return;
+    const lock = typeof handoffRef !== 'undefined' ? handoffRef : null;
+    if (!onHandoffTask || lock?.current || handingOff || busy) return;
+    if (lock) lock.current = true;
     const startedTaskId = task.id;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     setHandingOff(true);
@@ -232,8 +245,14 @@ export function TaskDetailScreen({
           worktreePath: res.worktreePath,
         });
       }
+    } catch (err) {
+      if (lastTaskIdRef.current !== startedTaskId) return;
+      if (typeof Alert !== 'undefined') {
+        Alert.alert('接管失败', err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (lastTaskIdRef.current !== startedTaskId) return;
+      if (lock) lock.current = false;
       setHandingOff(false);
     }
   }, [task.id, onHandoffTask, handingOff, busy, spacePeers, memberAliases]);
@@ -265,6 +284,10 @@ export function TaskDetailScreen({
   useEffect(() => {
     return () => {
       lastTaskIdRef.current = '';
+      sendingRef.current = false;
+      handoffRef.current = false;
+      commentSubmitRef.current = false;
+      commentEditRef.current = false;
       for (const t of uiTimersRef.current) clearTimeout(t);
       uiTimersRef.current.clear();
     };
@@ -407,6 +430,10 @@ export function TaskDetailScreen({
   useEffect(() => {
     if (lastTaskIdRef.current !== task.id) {
       lastTaskIdRef.current = task.id;
+      sendingRef.current = false;
+      handoffRef.current = false;
+      commentSubmitRef.current = false;
+      commentEditRef.current = false;
       for (const t of uiTimersRef.current) clearTimeout(t);
       uiTimersRef.current.clear();
       setInput('');
@@ -561,10 +588,21 @@ export function TaskDetailScreen({
   }, [task.steps?.length, activeTab, isRunning]);
 
   const handleSend = async () => {
-    if ((!input.trim() && !image) || !online || busy) return;
+    const lock = typeof sendingRef !== 'undefined' ? sendingRef : null;
+    if (lock?.current || (!input.trim() && !image) || !online || busy) return;
+    if (lock) lock.current = true;
     const startedTaskId = task.id;
     const text = input.trim();
     const img = image;
+    const restoreDraft = () => {
+      if (text) {
+        setInput(prev => (prev.trim() ? prev : text));
+      }
+      if (img) {
+        setImage(prev => prev ?? img);
+      }
+      stickBottomAfterSendRef.current = false;
+    };
     setInput('');
     setImage(null);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -578,18 +616,28 @@ export function TaskDetailScreen({
       if (lastTaskIdRef.current !== startedTaskId) return;
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 90);
-    const ok = await onSendMessage(text, isRunning ? sendMode : 'steer', img);
-    if (lastTaskIdRef.current !== startedTaskId) return;
-    if (ok === false) {
-      setInput(text);
-      if (img) setImage(img);
-      stickBottomAfterSendRef.current = false;
-      return;
-    }
-    scheduleUiTimer(() => {
+    try {
+      const ok = await onSendMessage(text, isRunning ? sendMode : 'steer', img);
       if (lastTaskIdRef.current !== startedTaskId) return;
-      scrollRef.current?.scrollToEnd({ animated: true });
-    }, 120);
+      if (ok === false) {
+        restoreDraft();
+        return;
+      }
+      scheduleUiTimer(() => {
+        if (lastTaskIdRef.current !== startedTaskId) return;
+        scrollRef.current?.scrollToEnd({ animated: true });
+      }, 120);
+    } catch (err) {
+      if (lastTaskIdRef.current !== startedTaskId) return;
+      restoreDraft();
+      if (typeof Alert !== 'undefined') {
+        Alert.alert('发送失败', err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (lock && lastTaskIdRef.current === startedTaskId) {
+        lock.current = false;
+      }
+    }
   };
 
   const handlePickImage = async () => {
@@ -614,8 +662,10 @@ export function TaskDetailScreen({
   };
 
   const handleSubmitComment = async () => {
+    const lock = typeof commentSubmitRef !== 'undefined' ? commentSubmitRef : null;
     const text = commentInput.trim();
-    if (!text || !online || commentSubmitting || !onAddComment) return;
+    if (lock?.current || !text || !online || commentSubmitting || !onAddComment) return;
+    if (lock) lock.current = true;
     const startedTaskId = task.id;
     Keyboard.dismiss();
     commentInputRef.current?.blur();
@@ -635,12 +685,23 @@ export function TaskDetailScreen({
       /* Alert already shown by parent; preserve draft input */
     } finally {
       if (lastTaskIdRef.current !== startedTaskId) return;
+      if (lock) lock.current = false;
       setCommentSubmitting(false);
     }
   };
 
   const handleSaveCommentEdit = async () => {
-    if (!editingCommentId || !editingCommentText.trim() || !onEditComment || savingCommentEdit) return;
+    const lock = typeof commentEditRef !== 'undefined' ? commentEditRef : null;
+    if (
+      lock?.current ||
+      !editingCommentId ||
+      !editingCommentText.trim() ||
+      !onEditComment ||
+      savingCommentEdit
+    ) {
+      return;
+    }
+    if (lock) lock.current = true;
     const startedTaskId = task.id;
     Keyboard.dismiss();
     setSavingCommentEdit(true);
@@ -654,6 +715,7 @@ export function TaskDetailScreen({
       /* Alert already shown by parent; preserve draft input */
     } finally {
       if (lastTaskIdRef.current !== startedTaskId) return;
+      if (lock) lock.current = false;
       setSavingCommentEdit(false);
     }
   };
@@ -1325,7 +1387,7 @@ export function TaskDetailScreen({
                     ) : null}
                     {task.sourceUrl ? (
                       <Pressable
-                        onPress={() => void Linking.openURL(task.sourceUrl!).catch(() => {})}
+                        onPress={() => void openSafeExternalUrl(task.sourceUrl)}
                         style={[styles.chip, { backgroundColor: theme.accentSoft }]}
                       >
                         <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>原单 ↗</Text>
@@ -1737,7 +1799,7 @@ export function TaskDetailScreen({
                                   {ch.yunxiaoId ? (
                                     <Pressable
                                       onPress={() => {
-                                        if (ch.yunxiaoUrl) void Linking.openURL(ch.yunxiaoUrl).catch(() => {});
+                                        if (ch.yunxiaoUrl) openSafeExternalUrl(ch.yunxiaoUrl);
                                       }}
                                     >
                                       <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
@@ -2183,7 +2245,7 @@ export function TaskDetailScreen({
                                   )}
                                   {isYunxiaoCmt && cm.isMine && task.sourceUrl ? (
                                     <Pressable
-                                      onPress={() => void Linking.openURL(task.sourceUrl!).catch(() => {})}
+                                      onPress={() => void openSafeExternalUrl(task.sourceUrl)}
                                       hitSlop={6}
                                     >
                                       <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>

@@ -3229,21 +3229,21 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 [data-mode="light"] .t-prompt-att.is-img,
 [data-mode="light"] .t-prompt-inline-att.is-img,
 [data-mode="light"] .task-qm-att.is-img {
-  background: rgba(16, 185, 129, 0.09); border-color: rgba(5, 150, 105, 0.28); color: #065f46;
+  background: rgba(16, 185, 129, 0.09); border-color: rgba(5, 150, 105, 0.28); color: #047857;
 }
 [data-mode="light"] .t-prompt-att.is-img:hover,
 [data-mode="light"] .t-prompt-inline-att.is-img:hover,
 [data-mode="light"] .task-qm-att.is-img:hover {
-  background: rgba(16, 185, 129, 0.16); border-color: rgba(5, 150, 105, 0.52);
+  background: rgba(16, 185, 129, 0.15); border-color: rgba(5, 150, 105, 0.48);
 }
 [data-mode="light"] .t-prompt-att.is-img .t-prompt-att-ext { color: #047857; }
 [data-mode="light"] .t-prompt-att-thumb,
 [data-mode="light"] .t-prompt-inline-thumb,
-[data-mode="light"] .task-qm-att-thumb { background: rgba(15, 23, 42, 0.06); border-color: rgba(15, 23, 42, 0.12); color: #059669; }
+[data-mode="light"] .task-qm-att-thumb { background: rgba(15, 23, 42, 0.06); border-color: rgba(15, 23, 42, 0.12); color: #047857; }
 [data-mode="light"] .t-prompt-att.is-file,
 [data-mode="light"] .t-prompt-inline-att.is-file,
 [data-mode="light"] .task-qm-att.is-file {
-  background: rgba(37, 99, 235, 0.08); border-color: rgba(37, 99, 235, 0.24); color: #1e293b;
+  background: rgba(37, 99, 235, 0.08); border-color: rgba(37, 99, 235, 0.24); color: #1d4ed8;
 }
 [data-mode="light"] .t-prompt-att.is-file:hover,
 [data-mode="light"] .t-prompt-inline-att.is-file:hover,
@@ -3255,18 +3255,22 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 [data-mode="light"] .t-prompt-inline-att.is-file .t-prompt-att-ext { background: rgba(37, 99, 235, 0.12); color: #1d4ed8; }
 [data-mode="light"] .t-prompt-inline-ficon,
 [data-mode="light"] .task-qm-att-ico { color: #1d4ed8; }
-[data-mode="light"] .t-prompt-att.is-file.is-pdf, [data-mode="light"] .t-prompt-inline-att.is-file.is-pdf, [data-mode="light"] .task-qm-att.is-file.is-pdf { background: rgba(220, 38, 38, 0.08); border-color: rgba(220, 38, 38, 0.24); color: #991b1b; }
+[data-mode="light"] .t-prompt-att.is-file.is-pdf, [data-mode="light"] .t-prompt-inline-att.is-file.is-pdf, [data-mode="light"] .task-qm-att.is-file.is-pdf { background: rgba(220, 38, 38, 0.08); border-color: rgba(220, 38, 38, 0.26); color: #b91c1c; }
+[data-mode="light"] .t-prompt-att.is-file.is-pdf:hover, [data-mode="light"] .t-prompt-inline-att.is-file.is-pdf:hover, [data-mode="light"] .task-qm-att.is-file.is-pdf:hover { background: rgba(220, 38, 38, 0.14); border-color: rgba(220, 38, 38, 0.44); }
 [data-mode="light"] .t-prompt-att.is-file.is-pdf .t-prompt-att-ficon, [data-mode="light"] .t-prompt-att.is-file.is-pdf .t-prompt-att-ext, [data-mode="light"] .t-prompt-inline-att.is-file.is-pdf .t-prompt-att-ext { background: rgba(220, 38, 38, 0.12); color: #b91c1c; }
 [data-mode="light"] .task-qm-att.is-file.is-pdf .task-qm-att-ico, [data-mode="light"] .t-prompt-inline-att.is-file.is-pdf .t-prompt-inline-ficon { color: #b91c1c; }
-[data-mode="light"] .t-prompt-att.is-file.is-sheet, [data-mode="light"] .t-prompt-inline-att.is-file.is-sheet, [data-mode="light"] .task-qm-att.is-file.is-sheet { background: rgba(5, 150, 105, 0.08); border-color: rgba(5, 150, 105, 0.24); color: #065f46; }
+[data-mode="light"] .t-prompt-att.is-file.is-sheet, [data-mode="light"] .t-prompt-inline-att.is-file.is-sheet, [data-mode="light"] .task-qm-att.is-file.is-sheet { background: rgba(5, 150, 105, 0.08); border-color: rgba(5, 150, 105, 0.26); color: #047857; }
+[data-mode="light"] .t-prompt-att.is-file.is-sheet:hover, [data-mode="light"] .t-prompt-inline-att.is-file.is-sheet:hover, [data-mode="light"] .task-qm-att.is-file.is-sheet:hover { background: rgba(5, 150, 105, 0.14); border-color: rgba(5, 150, 105, 0.44); }
 [data-mode="light"] .t-prompt-att.is-file.is-sheet .t-prompt-att-ficon, [data-mode="light"] .t-prompt-att.is-file.is-sheet .t-prompt-att-ext, [data-mode="light"] .t-prompt-inline-att.is-file.is-sheet .t-prompt-att-ext { background: rgba(5, 150, 105, 0.12); color: #047857; }
 [data-mode="light"] .task-qm-att.is-file.is-sheet .task-qm-att-ico, [data-mode="light"] .t-prompt-inline-att.is-file.is-sheet .t-prompt-inline-ficon { color: #047857; }
-[data-mode="light"] .t-prompt-att.is-file.is-arch, [data-mode="light"] .t-prompt-inline-att.is-file.is-arch, [data-mode="light"] .task-qm-att.is-file.is-arch { background: rgba(124, 58, 237, 0.08); border-color: rgba(124, 58, 237, 0.24); color: #5b21b6; }
-[data-mode="light"] .t-prompt-att.is-file.is-arch .t-prompt-att-ficon, [data-mode="light"] .t-prompt-att.is-file.is-arch .t-prompt-att-ext, [data-mode="light"] .t-prompt-inline-att.is-file.is-arch .t-prompt-att-ext { background: rgba(124, 58, 237, 0.12); color: #6d28d9; }
+[data-mode="light"] .t-prompt-att.is-file.is-arch, [data-mode="light"] .t-prompt-inline-att.is-file.is-arch, [data-mode="light"] .task-qm-att.is-file.is-arch { background: rgba(109, 40, 217, 0.08); border-color: rgba(109, 40, 217, 0.26); color: #6d28d9; }
+[data-mode="light"] .t-prompt-att.is-file.is-arch:hover, [data-mode="light"] .t-prompt-inline-att.is-file.is-arch:hover, [data-mode="light"] .task-qm-att.is-file.is-arch:hover { background: rgba(109, 40, 217, 0.14); border-color: rgba(109, 40, 217, 0.44); }
+[data-mode="light"] .t-prompt-att.is-file.is-arch .t-prompt-att-ficon, [data-mode="light"] .t-prompt-att.is-file.is-arch .t-prompt-att-ext, [data-mode="light"] .t-prompt-inline-att.is-file.is-arch .t-prompt-att-ext { background: rgba(109, 40, 217, 0.12); color: #6d28d9; }
 [data-mode="light"] .task-qm-att.is-file.is-arch .task-qm-att-ico, [data-mode="light"] .t-prompt-inline-att.is-file.is-arch .t-prompt-inline-ficon { color: #6d28d9; }
-[data-mode="light"] .t-prompt-att.is-file.is-code, [data-mode="light"] .t-prompt-inline-att.is-file.is-code, [data-mode="light"] .task-qm-att.is-file.is-code { background: rgba(180, 83, 9, 0.08); border-color: rgba(180, 83, 9, 0.24); color: #92400e; }
-[data-mode="light"] .t-prompt-att.is-file.is-code .t-prompt-att-ficon, [data-mode="light"] .t-prompt-att.is-file.is-code .t-prompt-att-ext, [data-mode="light"] .t-prompt-inline-att.is-file.is-code .t-prompt-att-ext { background: rgba(180, 83, 9, 0.12); color: #b45309; }
-[data-mode="light"] .task-qm-att.is-file.is-code .task-qm-att-ico, [data-mode="light"] .t-prompt-inline-att.is-file.is-code .t-prompt-inline-ficon { color: #b45309; }
+[data-mode="light"] .t-prompt-att.is-file.is-code, [data-mode="light"] .t-prompt-inline-att.is-file.is-code, [data-mode="light"] .task-qm-att.is-file.is-code { background: rgba(180, 83, 9, 0.08); border-color: rgba(180, 83, 9, 0.26); color: #92400e; }
+[data-mode="light"] .t-prompt-att.is-file.is-code:hover, [data-mode="light"] .t-prompt-inline-att.is-file.is-code:hover, [data-mode="light"] .task-qm-att.is-file.is-code:hover { background: rgba(180, 83, 9, 0.14); border-color: rgba(180, 83, 9, 0.44); }
+[data-mode="light"] .t-prompt-att.is-file.is-code .t-prompt-att-ficon, [data-mode="light"] .t-prompt-att.is-file.is-code .t-prompt-att-ext, [data-mode="light"] .t-prompt-inline-att.is-file.is-code .t-prompt-att-ext { background: rgba(180, 83, 9, 0.12); color: #92400e; }
+[data-mode="light"] .task-qm-att.is-file.is-code .task-qm-att-ico, [data-mode="light"] .t-prompt-inline-att.is-file.is-code .t-prompt-inline-ficon { color: #92400e; }
 [data-mode="light"] .term-line.t-thought-toggle { color: var(--text-3); }
 [data-mode="light"] .t-thought-arrow { color: #6d28d9; }
 [data-mode="light"] .term-line.t-subnote,
@@ -3354,30 +3358,55 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 [data-mode="light"] .term-act-line.is-agent { color: var(--text-2); }
 [data-mode="light"] .term-act-dot { color: var(--accent); }
 [data-mode="light"] .term-stop-btn,
-[data-mode="light"] .term-stop-ico-btn { border-color: rgba(220, 38, 38, 0.28); background: rgba(239, 68, 68, 0.07); color: #dc2626; }
-[data-mode="light"] .term-stop-ico-btn:hover { background: #dc2626; border-color: #dc2626; color: #fff; }
-[data-mode="light"] .term-stop-pill { border-color: rgba(220, 38, 38, 0.34); background: rgba(239, 68, 68, 0.08); color: #dc2626; }
+[data-mode="light"] .term-stop-ico-btn,
+[data-mode="light"] .term-stop-pill {
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.09);
+  border-color: rgba(220, 38, 38, 0.28);
+}
 [data-mode="light"] .term-stop-btn:hover,
-[data-mode="light"] .term-stop-pill:hover { background: #dc2626; border-color: #dc2626; color: #fff; }
-[data-mode="light"] .term-queue-btn { border-color: var(--line-hi); background: var(--surf-card); color: var(--text-2); }
-[data-mode="light"] .term-queue-btn:hover { background: var(--hover-rgba); border-color: var(--accent-border); color: var(--text-1); }
-[data-mode="light"] .term-prompt-box.is-queue-default .term-queue-btn {
-  background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
+[data-mode="light"] .term-stop-ico-btn:hover,
+[data-mode="light"] .term-stop-pill:hover {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
 }
+[data-mode="light"] .term-queue-btn,
 [data-mode="light"] .term-prompt-box.is-queue-default .term-send-btn {
-  background: var(--surf-card); border-color: var(--line-hi); color: var(--text-2);
+  background: var(--surf-input);
+  color: var(--text-1);
+  border-color: var(--line-hi);
 }
+[data-mode="light"] .term-queue-btn:hover,
 [data-mode="light"] .term-prompt-box.is-queue-default .term-send-btn:hover {
-  background: var(--hover-rgba); border-color: var(--accent-border); color: var(--text-1);
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line-hi));
+}
+[data-mode="light"] .term-prompt-box.is-queue-default .term-queue-btn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+[data-mode="light"] .term-prompt-box.is-queue-default .term-queue-btn:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  filter: brightness(1.06);
 }
 [data-mode="light"] .task-queue-tray { background: var(--surf-sub); border-color: var(--line); }
 [data-mode="light"] .task-qm-hd-l strong { color: var(--accent-text, var(--accent)); }
 [data-mode="light"] .task-qm-item { background: var(--surf-card); border-color: var(--line); }
 [data-mode="light"] .task-qm-item:hover { background: var(--surf-card); border-color: var(--line-hi); }
 [data-mode="light"] .task-qm-idx { color: var(--accent-text, var(--accent)); background: var(--accent-soft); border-color: var(--accent-border); }
-[data-mode="light"] .task-qm-edit-inp { background: var(--surf-input); color: var(--text-1); }
+[data-mode="light"] .task-qm-edit,
+[data-mode="light"] .task-qm-edit-inp { background: var(--surf-input); color: var(--text-1); border-color: var(--line-hi); }
+[data-mode="light"] .task-qm-edit:focus,
+[data-mode="light"] .task-qm-edit-inp:focus { border-color: var(--accent-border); }
 [data-mode="light"] .task-qm-btn.is-edit { border-color: transparent; color: var(--text-2); }
 [data-mode="light"] .task-qm-btn.is-edit:hover { background: var(--hover-rgba); border-color: var(--line-hi); color: var(--text-1); }
+[data-mode="light"] .task-qm-btn.is-cancel { border-color: var(--line-hi); background: transparent; color: var(--text-2); }
+[data-mode="light"] .task-qm-btn.is-cancel:hover { color: #b91c1c; background: rgba(220, 38, 38, 0.09); border-color: rgba(220, 38, 38, 0.28); }
 [data-mode="light"] .task-qm-btn.is-send { color: var(--accent-text, var(--accent)); background: var(--accent-soft); border-color: var(--accent-border); }
 [data-mode="light"] .task-qm-btn.is-send:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 [data-mode="light"] .term-prompt-box {
@@ -3395,7 +3424,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 [data-mode="light"] .term-sending-tag { color: var(--accent-text, var(--accent)); }
 [data-mode="light"] .term-att-btn { color: var(--text-3); }
 [data-mode="light"] .term-att-btn:hover {
-  background: rgba(15, 23, 42, 0.06); border-color: var(--line-hi); color: var(--text-1);
+  background: var(--hover-rgba); border-color: var(--line-hi); color: var(--text-1);
 }
 [data-mode="light"] .term-send-btn {
   background: var(--surf-input); color: var(--text-1); border-color: var(--line-hi);

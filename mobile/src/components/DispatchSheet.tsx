@@ -45,7 +45,7 @@ interface DispatchSheetProps {
   bootstrap: MobileBootstrapData | null;
   submitting: boolean;
   onClose: () => void;
-  onSubmit: (payload: DispatchPayload) => void;
+  onSubmit: (payload: DispatchPayload) => void | Promise<unknown>;
 }
 
 const EFFORTS = [
@@ -129,9 +129,21 @@ export function DispatchSheet({
   targetHostIdRef.current = targetHostId;
   const stationIdRef = useRef(stationId);
   stationIdRef.current = stationId;
+  const repoCanonicalIdRef = useRef(repoCanonicalId);
+  repoCanonicalIdRef.current = repoCanonicalId;
+  const stationsRef = useRef(stations);
+  stationsRef.current = stations;
+  const bootstrapHostIdRef = useRef(bootstrap?.hostId);
+  bootstrapHostIdRef.current = bootstrap?.hostId;
+  const submittingRef = useRef(false);
+  const prevSubmittingRef = useRef(submitting);
+  if (!visible || (prevSubmittingRef.current && !submitting)) {
+    submittingRef.current = false;
+  }
+  prevSubmittingRef.current = submitting;
 
   const applyPeerSelection = (peer: MobileSpacePeer | null, currentStationId: string) => {
-    const nextStations = resolveEffectiveStationsForPeer(stations, peer);
+    const nextStations = resolveEffectiveStationsForPeer(stationsRef.current, peer);
     const nextStId = pickValidStationIdForPeer(currentStationId, nextStations);
     if (nextStId !== currentStationId) {
       const stObj = nextStations.find(s => s.id === nextStId) || nextStations[0];
@@ -143,7 +155,9 @@ export function DispatchSheet({
       setModel(defSub?.defaultModel || stObj?.defaultModel || '');
     }
     const nextPeerRepos = resolvePeerRepoEntries(peer);
-    if (repoCanonicalId && !nextPeerRepos.some(r => r.canonicalId === repoCanonicalId)) {
+    const curRepoCanonicalId = repoCanonicalIdRef.current;
+    if (curRepoCanonicalId && !nextPeerRepos.some(r => r.canonicalId === curRepoCanonicalId)) {
+      repoCanonicalIdRef.current = '';
       setRepoCanonicalId('');
     }
   };
@@ -151,6 +165,7 @@ export function DispatchSheet({
   useEffect(() => {
     if (!visible) {
       initKeyRef.current = '';
+      submittingRef.current = false;
       return;
     }
     if (tasks.length === 0) return;
@@ -189,6 +204,7 @@ export function DispatchSheet({
     setModel(defSub?.defaultModel || primaryTask?.model || stObj?.defaultModel || '');
     setEffort('');
     setRepoPath(primaryTask?.repoPath || bootstrap?.defaultWorkspace || repos[0]?.path || '');
+    repoCanonicalIdRef.current = '';
     setRepoCanonicalId('');
     setUseWorktree(true);
     setExtraNotes('');
@@ -200,7 +216,7 @@ export function DispatchSheet({
     const fallback = resolveDispatchPeerFallback(
       spacePeers,
       targetHostIdRef.current,
-      bootstrap?.hostId,
+      bootstrapHostIdRef.current,
     );
     if (!fallback.changed) return;
     targetHostIdRef.current = fallback.nextHostId;
@@ -237,23 +253,33 @@ export function DispatchSheet({
     : curStation?.availableModels || [];
 
   const handleDispatch = () => {
-    if (tasks.length === 0 || !stationId || submitting) return;
+    if (tasks.length === 0 || !stationId || submittingRef.current || submitting) return;
     if (spacePeers.length > 0 && !targetHostId) return;
+    submittingRef.current = true;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-    onSubmit({
-      taskIds: tasks.map(t => t.id),
-      syncKeys: tasks.map(t => t.syncKey || ''),
-      stationId,
-      strategy: isBatch ? strategy : 'single',
-      targetHostId: targetHostId || undefined,
-      subAgent: subAgent || undefined,
-      model: model || undefined,
-      effort: effort || undefined,
-      repoPath: isCrossHost ? '' : repoPath || undefined,
-      repoCanonicalId: isCrossHost && repoCanonicalId ? repoCanonicalId : undefined,
-      useWorktree,
-      extraNotes: extraNotes.trim() || undefined,
-    });
+    try {
+      const res = onSubmit({
+        taskIds: tasks.map(t => t.id),
+        syncKeys: tasks.map(t => t.syncKey || ''),
+        stationId,
+        strategy: isBatch ? strategy : 'single',
+        targetHostId: targetHostId || undefined,
+        subAgent: subAgent || undefined,
+        model: model || undefined,
+        effort: effort || undefined,
+        repoPath: isCrossHost ? '' : repoPath || undefined,
+        repoCanonicalId: isCrossHost && repoCanonicalId ? repoCanonicalId : undefined,
+        useWorktree,
+        extraNotes: extraNotes.trim() || undefined,
+      }) as unknown;
+      if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(res).catch(() => {
+          submittingRef.current = false;
+        });
+      }
+    } catch {
+      submittingRef.current = false;
+    }
   };
 
   return (
@@ -364,7 +390,7 @@ export function DispatchSheet({
                       Haptics.selectionAsync().catch(() => {});
                       targetHostIdRef.current = peer.hostId;
                       setTargetHostId(peer.hostId);
-                      applyPeerSelection(peer, stationId);
+                      applyPeerSelection(peer, stationIdRef.current);
                     }}
                   >
                     <View
@@ -615,6 +641,7 @@ export function DispatchSheet({
                       ]}
                       onPress={() => {
                         Haptics.selectionAsync().catch(() => {});
+                        repoCanonicalIdRef.current = '';
                         setRepoCanonicalId('');
                       }}
                     >
@@ -636,6 +663,7 @@ export function DispatchSheet({
                           ]}
                           onPress={() => {
                             Haptics.selectionAsync().catch(() => {});
+                            repoCanonicalIdRef.current = r.canonicalId;
                             setRepoCanonicalId(r.canonicalId);
                           }}
                         >

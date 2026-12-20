@@ -1196,6 +1196,31 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 	}
 }
 
+// sleepCtx waits up to d unless s.ctx is cancelled (or session is stopped),
+// returning false immediately when aborted/quit so background prompt delivery exits promptly.
+func (s *ptySession) sleepCtx(d time.Duration) bool {
+	if s.isStopped() {
+		return false
+	}
+	if s.ctx == nil {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		<-timer.C
+		return !s.isStopped()
+	}
+	if s.ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-s.ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 	// Wait until CLI prints its initial prompt/banner and goes quiet before pasting initialPrompt.
 	bootStart := time.Now()
@@ -1224,7 +1249,9 @@ func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 			trustAccepts++
 			if workspaceTrustNeedsDownArrow(tail) {
 				_ = s.WriteRaw([]byte("\x1b[B"))
-				time.Sleep(180 * time.Millisecond)
+				if !s.sleepCtx(180 * time.Millisecond) {
+					return
+				}
 			}
 			_ = s.WriteRaw([]byte("\r"))
 			s.mu.Lock()
@@ -1232,7 +1259,9 @@ func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 			s.mu.Unlock()
 			sawOutput = false
 			bootStart = time.Now()
-			time.Sleep(500 * time.Millisecond)
+			if !s.sleepCtx(500 * time.Millisecond) {
+				return
+			}
 			continue
 		}
 		minReadyQuiet := 350 * time.Millisecond
@@ -1245,7 +1274,9 @@ func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 		if sawOutput && !looksLikeWorkspaceTrustPrompt(tail) && quietFor >= 1600*time.Millisecond && time.Since(bootStart) >= 1800*time.Millisecond {
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
+		if !s.sleepCtx(150 * time.Millisecond) {
+			return
+		}
 	}
 	if s.isStopped() || !s.IsAlive() {
 		return
@@ -1273,7 +1304,9 @@ func (s *ptySession) deliverInitialPrompt(prompt string, isResume bool) {
 	// if stdin isn't bound yet. If the screen still shows an idle placeholder prompt with almost no output after sending, retry up to twice.
 	if !isResume {
 		for _, retryWait := range []time.Duration{2400 * time.Millisecond, 3200 * time.Millisecond} {
-			time.Sleep(retryWait)
+			if !s.sleepCtx(retryWait) {
+				return
+			}
 			if s.isStopped() || !s.IsAlive() {
 				return
 			}

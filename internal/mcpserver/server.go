@@ -1751,6 +1751,9 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		}
 		rule.Name = strings.TrimSpace(rule.Name)
 		rule.Prompt = strings.TrimSpace(rule.Prompt)
+		if rule.Prompt == "" {
+			return nil, errors.New("rule.prompt 不能为空，请提供执行提示词")
+		}
 		rule.ID = strings.TrimSpace(rule.ID)
 		if rule.ID == "" {
 			rule.ID = "auto_" + uuid.NewString()[:8]
@@ -1766,6 +1769,8 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 				rule.RepoCanonicalID = existing.RepoCanonicalID
 			}
 		}
+		rule.RunOnHostID = strings.TrimSpace(rule.RunOnHostID)
+		rule.RepoCanonicalID = strings.TrimSpace(rule.RepoCanonicalID)
 		if strings.TrimSpace(rule.Trigger.Kind) == "" {
 			rule.Trigger.Kind = "cron"
 		}

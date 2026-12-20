@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +20,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"starhelm/internal/domain"
@@ -48,13 +52,24 @@ var (
 		".mp3": true, ".wav": true, ".m4a": true, ".amr": true, ".ogg": true, ".aac": true, ".flac": true,
 		".apk": true, ".ipa": true, ".dmg": true,
 	}
+	mediaThisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	mediaCGNATPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+
+	errBlockedMediaTarget = errors.New("附件目标地址被安全策略拦截（禁止访问本机回环、私网、链路本地、云元数据、组播或未指定地址）")
+
+	// allowPrivateMediaDownloadsForTest allows package-internal tests using httptest.NewServer
+	// to opt in cleanly via t.Cleanup while production defaults remain fail-closed.
+	allowPrivateMediaDownloadsForTest atomic.Bool
+
 	mediaHTTPClient = &http.Client{
 		Timeout: 25 * time.Second,
 		Transport: &http.Transport{
+			DialContext:         mediaSafeDialContext,
 			MaxIdleConns:        32,
 			MaxIdleConnsPerHost: 16,
 			IdleConnTimeout:     60 * time.Second,
 		},
+		CheckRedirect: mediaCheckRedirect,
 	}
 
 	mediaPruneMu      sync.Mutex
@@ -1569,11 +1584,154 @@ func scanLocalMediaDir(mediaDir, source string) []domain.SourceMedia {
 	return out
 }
 
+// isBlockedMediaIP reports whether addr is a non-public destination blocked for SSRF protection.
+// Note: 198.18.0.0/15 (fake-IP TUN proxy range used by Clash/Mihomo/FlClash) is intentionally NOT blocked.
+func isBlockedMediaIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if addr.Is4() && (mediaThisNetworkPrefix.Contains(addr) || mediaCGNATPrefix.Contains(addr)) {
+		return true
+	}
+	return false
+}
+
+func isBlockedMediaHostName(host string) bool {
+	lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return lowHost == "localhost" ||
+		strings.HasSuffix(lowHost, ".localhost") ||
+		strings.HasSuffix(lowHost, ".local") ||
+		strings.HasSuffix(lowHost, ".internal")
+}
+
+func validateMediaDownloadURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("仅支持下载 http/https 来源附件")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return errors.New("仅支持下载 http/https 来源附件")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if strings.TrimSpace(u.Host) == "" || host == "" {
+		return errors.New("附件地址缺少主机名")
+	}
+	if allowPrivateMediaDownloadsForTest.Load() {
+		return nil
+	}
+	if isBlockedMediaHostName(host) {
+		return errBlockedMediaTarget
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && isBlockedMediaIP(addr) {
+		return errBlockedMediaTarget
+	}
+	return nil
+}
+
+func mediaSafeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if allowPrivateMediaDownloadsForTest.Load() {
+		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		return dialer.DialContext(ctx, network, address)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, addr string, _ syscall.RawConn) error {
+			h, _, sErr := net.SplitHostPort(addr)
+			if sErr != nil {
+				return sErr
+			}
+			parsed, pErr := netip.ParseAddr(h)
+			if pErr != nil || isBlockedMediaIP(parsed) {
+				return errBlockedMediaTarget
+			}
+			return nil
+		},
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isBlockedMediaIP(ip) {
+			return nil, errBlockedMediaTarget
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+	if isBlockedMediaHostName(host) {
+		return nil, errBlockedMediaTarget
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("无法解析附件主机地址：%s", host)
+	}
+	for _, ipAddr := range ips {
+		addr, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok || isBlockedMediaIP(addr) {
+			return nil, errBlockedMediaTarget
+		}
+	}
+	var lastErr error
+	for _, ipAddr := range ips {
+		targetHost := ipAddr.IP.String()
+		if ipAddr.Zone != "" {
+			targetHost += "%" + ipAddr.Zone
+		}
+		conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(targetHost, port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, lastErr
+}
+
+func sameMediaRedirectOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func mediaCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 5 {
+		return errors.New("远端附件重定向次数过多")
+	}
+	if err := validateMediaDownloadURL(req.URL); err != nil {
+		return err
+	}
+	if len(via) > 0 {
+		prev := via[len(via)-1].URL
+		orig := via[0].URL
+		if !sameMediaRedirectOrigin(req.URL, prev) || !sameMediaRedirectOrigin(req.URL, orig) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+		}
+	}
+	return nil
+}
+
 // DownloadMediaFile downloads a remote HTTP/HTTPS attachment into targetDir atomically (50MB max) using keep-alive pooling.
 func DownloadMediaFile(ctx context.Context, rawURL, fileName, bearerToken, targetDir string) (localPath string, sizeBytes int64, mimeType string, err error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil {
 		return "", 0, "", errors.New("仅支持下载 http/https 来源附件")
+	}
+	if err := validateMediaDownloadURL(u); err != nil {
+		return "", 0, "", err
 	}
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return "", 0, "", err

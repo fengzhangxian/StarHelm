@@ -1,16 +1,35 @@
 package sources
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"starhelm/internal/domain"
 )
+
+func enablePrivateMediaDownloadsForTest(t *testing.T) {
+	t.Helper()
+	prev := allowPrivateMediaDownloadsForTest.Swap(true)
+	t.Cleanup(func() {
+		allowPrivateMediaDownloadsForTest.Store(prev)
+	})
+}
+
+type mediaRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f mediaRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 func TestExtractEmbeddedMediaAndDownload(t *testing.T) {
 	// 1. Yunxiao HTML JSON description with embedded screenshot and file ID
@@ -40,6 +59,7 @@ func TestExtractEmbeddedMediaAndDownload(t *testing.T) {
 	}
 
 	// 4. DownloadMediaFile atomic download
+	enablePrivateMediaDownloadsForTest(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4})
@@ -142,5 +162,178 @@ func TestForwardedChatMediaOuterMsgIDAndTruncatedTokenCleanup(t *testing.T) {
 	cleaned := CleanDingTalkTextLinks(raw)
 	if cleaned != "[图片消息](mediaId=$iwEcAqNqcGcDAQTRDAAF0RAABrC1S6rXuX_full_id)" {
 		t.Fatalf("expected dangling truncated mediaId token removed, got %q", cleaned)
+	}
+}
+
+func TestDownloadMediaFileSSRFAndRedirectGuard(t *testing.T) {
+	// Ensure default fail-closed SSRF mode for this test.
+	prevAllow := allowPrivateMediaDownloadsForTest.Swap(false)
+	t.Cleanup(func() { allowPrivateMediaDownloadsForTest.Store(prevAllow) })
+
+	// 1. Direct loopback (127.0.0.1) and cloud metadata (169.254.169.254) are blocked without writing any file.
+	var loopbackHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loopbackHits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	}))
+	defer srv.Close()
+
+	blockedURLs := []string{
+		srv.URL + "/shot.png",
+		"http://127.0.0.1:8080/internal.png",
+		"http://[::1]:8080/internal.png",
+		"http://localhost:8080/internal.png",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/secret.png",
+		"http://172.16.0.1/secret.png",
+		"http://192.168.1.1/secret.png",
+		"http://100.64.0.1/cgnat.png",
+		"http://0.1.2.3/unspecified.png",
+		"http://[fc00::1]/ula.png",
+		"file:///etc/passwd",
+	}
+	for _, rawURL := range blockedURLs {
+		dir := t.TempDir()
+		if _, _, _, err := DownloadMediaFile(context.Background(), rawURL, "blocked.png", "", dir); err == nil {
+			t.Fatalf("expected DownloadMediaFile(%q) to be blocked, got nil error", rawURL)
+		}
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			t.Fatalf("ReadDir(%s): %v", dir, readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("blocked DownloadMediaFile(%q) must not write any files, found %d", rawURL, len(entries))
+		}
+	}
+	if loopbackHits.Load() != 0 {
+		t.Fatalf("expected loopback server never to be contacted, got %d hits", loopbackHits.Load())
+	}
+
+	// 2. Public/redirecting URL -> loopback 302 redirect (and metadata / >5 hops) is blocked without writing any file.
+	origTransport := mediaHTTPClient.Transport
+	t.Cleanup(func() { mediaHTTPClient.Transport = origTransport })
+
+	var redirectTargetHits atomic.Int32
+	mediaHTTPClient.Transport = mediaRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "cdn.example.com" {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{srv.URL + "/secret.png"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}
+		redirectTargetHits.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"image/png"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte{0x89, 'P', 'N', 'G'})),
+			Request:    req,
+		}, nil
+	})
+	redirDir := t.TempDir()
+	if _, _, _, err := DownloadMediaFile(context.Background(), "https://cdn.example.com/start.png", "start.png", "", redirDir); err == nil {
+		t.Fatalf("expected 302 redirect to loopback to be blocked")
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Fatalf("redirect target must never be contacted, got %d hits", redirectTargetHits.Load())
+	}
+	if entries, _ := os.ReadDir(redirDir); len(entries) != 0 {
+		t.Fatalf("blocked redirect must not write any file, found %d", len(entries))
+	}
+
+	// 3. Authorization & Cookie headers are stripped on cross-host (or scheme-change) redirects.
+	var receivedAuth, receivedCookie string
+	mediaHTTPClient.Transport = mediaRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "api.dida365.com":
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://files.othercdn.example/payload.png"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		case "files.othercdn.example":
+			receivedAuth = req.Header.Get("Authorization")
+			receivedCookie = req.Header.Get("Cookie")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/png"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})),
+				Request:    req,
+			}, nil
+		default:
+			t.Fatalf("unexpected host: %s", req.URL.Host)
+			return nil, nil
+		}
+	})
+	authDir := t.TempDir()
+	if _, _, _, err := DownloadMediaFile(context.Background(), "https://api.dida365.com/att/1", "att.png", "secret-token-123", authDir); err != nil {
+		t.Fatalf("expected valid public cross-host redirect to succeed, got %v", err)
+	}
+	if receivedAuth != "" {
+		t.Fatalf("expected Authorization header stripped on cross-host redirect, got %q", receivedAuth)
+	}
+	if receivedCookie != "" {
+		t.Fatalf("expected Cookie header stripped on cross-host redirect, got %q", receivedCookie)
+	}
+
+	// Direct mediaCheckRedirect check for Cookie stripping on cross-host & scheme downgrade, and preservation on same-origin.
+	origURL, _ := url.Parse("https://api.dida365.com/a")
+	crossHostURL, _ := url.Parse("https://sub.dida365.com/b")
+	downgradeURL, _ := url.Parse("http://api.dida365.com/a")
+	sameOriginURL, _ := url.Parse("https://api.dida365.com/b")
+
+	for _, tc := range []struct {
+		name       string
+		target     *url.URL
+		wantStripped bool
+	}{
+		{"cross-host", crossHostURL, true},
+		{"scheme-downgrade", downgradeURL, true},
+		{"same-origin", sameOriginURL, false},
+	} {
+		req := &http.Request{
+			URL: tc.target,
+			Header: http.Header{
+				"Authorization": []string{"Bearer tok"},
+				"Cookie":        []string{"sid=xyz"},
+			},
+		}
+		via := []*http.Request{{URL: origURL}}
+		if err := mediaCheckRedirect(req, via); err != nil {
+			t.Fatalf("mediaCheckRedirect(%s) unexpected error: %v", tc.name, err)
+		}
+		if tc.wantStripped {
+			if req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" {
+				t.Fatalf("%s: expected Authorization & Cookie stripped, got auth=%q cookie=%q", tc.name, req.Header.Get("Authorization"), req.Header.Get("Cookie"))
+			}
+		} else {
+			if req.Header.Get("Authorization") != "Bearer tok" || req.Header.Get("Cookie") != "sid=xyz" {
+				t.Fatalf("%s: expected headers preserved on same-origin redirect", tc.name)
+			}
+		}
+	}
+
+	// 4. 198.18.0.1 fake-IP (Clash/Mihomo/FlClash TUN range) MUST NOT be classified as blocked.
+	for _, allowed := range []string{"198.18.0.1", "198.19.255.254", "8.8.8.8", "2606:4700:4700::1111"} {
+		addr := netip.MustParseAddr(allowed)
+		if isBlockedMediaIP(addr) {
+			t.Fatalf("expected %s NOT to be blocked by isBlockedMediaIP", allowed)
+		}
+	}
+	for _, blocked := range []string{
+		"127.0.0.1", "::1", "0.0.0.0", "0.1.2.3", "::",
+		"169.254.169.254", "fe80::1",
+		"10.0.0.1", "172.16.0.1", "192.168.1.1",
+		"fc00::1", "fd12:3456::1",
+		"100.64.0.1", "224.0.0.1", "ff02::1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254",
+	} {
+		addr := netip.MustParseAddr(blocked)
+		if !isBlockedMediaIP(addr) {
+			t.Fatalf("expected %s to be blocked by isBlockedMediaIP", blocked)
+		}
 	}
 }

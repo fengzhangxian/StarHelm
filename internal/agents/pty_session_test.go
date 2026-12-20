@@ -828,3 +828,92 @@ func TestSplitOrcaScreenFooterStripsTruncatedTokenMeterAndCursorResidue(t *testi
 		t.Fatalf("Chinese prose sentence must NOT be misclassified as TUI footer chrome")
 	}
 }
+
+func TestDeliverInitialPromptFastAbortCancellation(t *testing.T) {
+	t.Run("abort_during_boot_wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fp := &fakePTYProcess{}
+		sess := &ptySession{
+			spec:         RunSpec{TaskID: "t_abort_boot", StationID: domain.StationClaude},
+			emit:         func(AgentEvent) {},
+			proc:         fp,
+			vt:           pty.NewVTScreen(120, 36, 100),
+			alive:        true,
+			ctx:          ctx,
+			cancel:       cancel,
+			screenNotify: make(chan struct{}, 1),
+			ctrlEvCh:     make(chan AgentEvent, 16),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.deliverInitialPrompt("执行回归检查", false)
+		}()
+		time.Sleep(20 * time.Millisecond)
+		start := time.Now()
+		if err := sess.Abort(); err != nil {
+			t.Fatalf("Abort failed: %v", err)
+		}
+		select {
+		case <-done:
+			if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+				t.Fatalf("deliverInitialPrompt took too long to exit after Abort: %v", elapsed)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("deliverInitialPrompt did not exit promptly after Abort during boot wait")
+		}
+		if got := fp.Written(); got != "" {
+			t.Fatalf("expected no prompt written after abort during boot wait, got %q", got)
+		}
+	})
+
+	t.Run("abort_during_post_send_retry_wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fp := &fakePTYProcess{}
+		vt := pty.NewVTScreen(120, 36, 100)
+		vt.Write([]byte("Claude Code\r\n> \r\n"))
+		sess := &ptySession{
+			spec:            RunSpec{TaskID: "t_abort_retry", StationID: domain.StationClaude},
+			emit:            func(AgentEvent) {},
+			proc:            fp,
+			vt:              vt,
+			alive:           true,
+			turnOutputBytes: 32,
+			lastOutputAt:    time.Now().Add(-2 * time.Second),
+			ctx:             ctx,
+			cancel:          cancel,
+			screenNotify:    make(chan struct{}, 1),
+			ctrlEvCh:        make(chan AgentEvent, 16),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sess.deliverInitialPrompt("执行快速中断测试", false)
+		}()
+		// Wait for initial prompt send so deliverInitialPrompt enters the 2400ms retryWait sleep.
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			if fp.Written() != "" {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if fp.Written() == "" {
+			t.Fatal("expected initial prompt to be written before testing retry-wait cancellation")
+		}
+		start := time.Now()
+		if err := sess.GracefulQuit(); err != nil {
+			t.Fatalf("GracefulQuit failed: %v", err)
+		}
+		select {
+		case <-done:
+			if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+				t.Fatalf("deliverInitialPrompt took too long to exit during 2400ms retryWait: %v", elapsed)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("deliverInitialPrompt blocked on retryWait instead of cancelling immediately")
+		}
+	})
+}

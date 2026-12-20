@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestRingBufferWrapAndSeq(t *testing.T) {
@@ -29,6 +30,49 @@ func TestRingBufferWrapAndSeq(t *testing.T) {
 	snap, seq = rb.Snapshot()
 	if string(snap) != "23456789ABCDEFXY" || seq != 23 {
 		t.Fatalf("partial wrap snapshot = %q seq=%d", string(snap), seq)
+	}
+}
+
+func TestRingBufferWrapUTF8Boundary(t *testing.T) {
+	// 1. Wrap cutting 1 byte into a 3-byte CJK rune -> 2 orphaned continuation bytes must be skipped.
+	// "中文测试" = 12 bytes (4 runes * 3 bytes); cap = 11 -> drops 1st byte of '中', leaving 2 continuation bytes + "文测试".
+	rb := NewRingBuffer(11)
+	rb.Write([]byte("中文测试"))
+	snap, seq := rb.Snapshot()
+	if seq != 12 {
+		t.Fatalf("expected seq=12, got %d", seq)
+	}
+	if !utf8.Valid(snap) || strings.ContainsRune(string(snap), '\uFFFD') {
+		t.Fatalf("wrapped CJK snapshot contains invalid UTF-8: %x (%q)", snap, string(snap))
+	}
+	if string(snap) != "文测试" {
+		t.Fatalf("expected %q after skipping 2 continuation bytes, got %q", "文测试", string(snap))
+	}
+
+	// 2. Wrap cutting 2 bytes into a 3-byte CJK rune -> 1 orphaned continuation byte must be skipped.
+	// cap = 10 -> drops 2 bytes of '中', leaving 1 continuation byte + "文测试".
+	rb2 := NewRingBuffer(10)
+	rb2.Write([]byte("中文测试"))
+	snap2, _ := rb2.Snapshot()
+	if !utf8.Valid(snap2) || strings.ContainsRune(string(snap2), '\uFFFD') {
+		t.Fatalf("wrapped CJK snapshot (1 orphan) contains invalid UTF-8: %x (%q)", snap2, string(snap2))
+	}
+	if string(snap2) != "文测试" {
+		t.Fatalf("expected %q after skipping 1 continuation byte, got %q", "文测试", string(snap2))
+	}
+
+	// 3. Incremental wrap cutting 1 byte into a 4-byte UTF-8 rune (emoji) -> 3 orphaned continuation bytes must be skipped.
+	// "🚀星舵" = 4 + 3 + 3 = 10 bytes; write "AA" (2 bytes) then "🚀星舵" (10 bytes) into cap = 9 ->
+	// buffer keeps last 9 bytes = last 3 continuation bytes of 🚀 + "星舵".
+	rb3 := NewRingBuffer(9)
+	rb3.Write([]byte("AA"))
+	rb3.Write([]byte("🚀星舵"))
+	snap3, _ := rb3.Snapshot()
+	if !utf8.Valid(snap3) || strings.ContainsRune(string(snap3), '\uFFFD') {
+		t.Fatalf("wrapped 4-byte UTF-8 snapshot contains invalid UTF-8: %x (%q)", snap3, string(snap3))
+	}
+	if string(snap3) != "星舵" {
+		t.Fatalf("expected %q after skipping 3 continuation bytes, got %q", "星舵", string(snap3))
 	}
 }
 

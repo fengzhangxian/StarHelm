@@ -108,6 +108,15 @@ func (r *RingBuffer) Snapshot() ([]byte, uint64) {
 	out := make([]byte, r.cap)
 	n := copy(out, r.buf[r.head:])
 	copy(out[n:], r.buf[:r.head])
+	// Advance past up to 3 leading UTF-8 continuation bytes so wrapped CJK/UTF-8
+	// snapshots never begin with orphaned continuation bytes (\uFFFD).
+	skip := 0
+	for skip < len(out) && skip < 3 && out[skip]&0xC0 == 0x80 {
+		skip++
+	}
+	if skip > 0 {
+		out = out[skip:]
+	}
 	return out, r.seq
 }
 

@@ -1691,6 +1691,15 @@ func (st *syncStore) UpdateSpaceAdmin(spaceID string, remark *string, quotaBytes
 	if err == nil {
 		e.lastMetaFlushNs.Store(now.UnixNano())
 		if quotaChanged {
+			if e.listVersion < e.baseVersion {
+				e.listVersion = e.baseVersion
+			}
+			if e.listVersion == 0 {
+				e.listVersion = 1
+			}
+			e.listVersion++
+			e.baseVersion = e.listVersion
+			e.resetPrefixVersionsLocked()
 			e.clearListCacheLocked()
 		}
 	} else {

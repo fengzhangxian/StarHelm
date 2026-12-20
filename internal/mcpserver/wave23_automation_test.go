@@ -141,3 +141,76 @@ func TestOfflineSaveAndToggleAutomationComputesNextRunAtAndSyncKey(t *testing.T)
 		t.Fatal("expected offline save_automation to reject invalid cron expression even when disabled")
 	}
 }
+
+func TestOfflineSaveAutomationRejectsEmptyPromptAndTrimsFields(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	srv := NewServer(dir, st, nil)
+
+	// 1. Empty prompt rejected.
+	if _, err := srv.callTool(ctx, "save_automation", json.RawMessage(`{
+		"rule": {
+			"name": "空提示词规则",
+			"enabled": false,
+			"prompt": "",
+			"trigger": {"kind": "interval", "intervalMinutes": 15}
+		}
+	}`)); err == nil {
+		t.Fatal("expected offline save_automation to reject empty prompt")
+	}
+
+	// 2. Whitespace-only prompt rejected.
+	if _, err := srv.callTool(ctx, "save_automation", json.RawMessage(`{
+		"rule": {
+			"name": "空白提示词规则",
+			"enabled": false,
+			"prompt": "   \t\n  ",
+			"trigger": {"kind": "interval", "intervalMinutes": 15}
+		}
+	}`)); err == nil {
+		t.Fatal("expected offline save_automation to reject whitespace-only prompt")
+	}
+
+	// 3. RunOnHostID, RepoCanonicalID, Name, and Prompt are trimmed before saving.
+	res, err := srv.callTool(ctx, "save_automation", json.RawMessage(`{
+		"rule": {
+			"name": "  定时清理规则  ",
+			"enabled": false,
+			"prompt": "  检查磁盘空间  ",
+			"runOnHostId": "  host_win_01 \t",
+			"repoCanonicalId": "\n github.com/acme/demo  ",
+			"trigger": {"kind": "interval", "intervalMinutes": 30}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("offline save_automation failed: %v", err)
+	}
+	saved, ok := res.(domain.AutomationRule)
+	if !ok {
+		t.Fatalf("expected domain.AutomationRule, got %T", res)
+	}
+	if saved.Name != "定时清理规则" || saved.Prompt != "检查磁盘空间" {
+		t.Fatalf("expected Name/Prompt trimmed, got name=%q prompt=%q", saved.Name, saved.Prompt)
+	}
+	if saved.RunOnHostID != "host_win_01" {
+		t.Fatalf("expected RunOnHostID trimmed to %q, got %q", "host_win_01", saved.RunOnHostID)
+	}
+	if saved.RepoCanonicalID != "github.com/acme/demo" {
+		t.Fatalf("expected RepoCanonicalID trimmed to %q, got %q", "github.com/acme/demo", saved.RepoCanonicalID)
+	}
+
+	persisted, err := st.GetAutomation(ctx, saved.ID)
+	if err != nil || persisted == nil {
+		t.Fatalf("GetAutomation failed: rule=%v err=%v", persisted, err)
+	}
+	if persisted.RunOnHostID != "host_win_01" || persisted.RepoCanonicalID != "github.com/acme/demo" || persisted.Prompt != "检查磁盘空间" {
+		t.Fatalf("expected persisted fields trimmed, got runOnHostId=%q repoCanonicalId=%q prompt=%q",
+			persisted.RunOnHostID, persisted.RepoCanonicalID, persisted.Prompt)
+	}
+}
