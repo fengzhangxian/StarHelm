@@ -356,17 +356,18 @@ a.sm-badge-pill:hover {
   flex-direction: column;
   border-radius: 12px;
   border: 1px solid var(--line-hi);
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
   color: var(--text-1);
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 0 var(--accent-top-line, var(--line-hi));
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.50), 0 2px 10px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --app-region: no-drag;
 }
 
 [data-mode="light"] #activityPop,
 [data-mode="light"] .activity-pop {
-  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 
 #activityPop.open,
@@ -3418,14 +3419,18 @@ body.has-open-modal .activity-pop {
   padding: 5px;
   border-radius: 9px;
   border: 1px solid var(--line-hi);
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: flex;
   flex-direction: column;
   gap: 2px;
   animation: shSelPopUp 0.12s ease-out backwards;
+}
+[data-mode="light"] .sm-rel-float-menu {
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .sm-rel-float-menu.is-wide { min-width: 236px; }
 .sm-rel-menu-item {
@@ -4402,10 +4407,10 @@ body.has-open-modal .activity-pop {
   max-width: calc(100vw - 24px);
   border-radius: 12px;
   border: 1px solid var(--line-hi, var(--line));
-  background: var(--surf-modal, var(--surf-elev-solid, #1e222c));
+  background: var(--surf-pop, var(--surf-modal, var(--surf-elev-solid, #1e222c)));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.50), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.50), 0 2px 10px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -4414,8 +4419,9 @@ body.has-open-modal .activity-pop {
   transform-origin: top left;
 }
 [data-mode="light"] .sm-rel-extract-pop {
-  background: var(--surf-modal, var(--surf-elev-solid, #ffffff));
-  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.06) inset;
+  border-color: rgba(15, 23, 42, 0.12);
+  background: var(--surf-pop, var(--surf-modal, var(--surf-elev-solid, #ffffff)));
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .sm-rel-ep-hd {
   display: flex;
@@ -5249,10 +5255,10 @@ body.has-open-modal .activity-pop {
   z-index: 960;
   border-radius: 12px;
   border: 1px solid var(--line-hi, rgba(255, 255, 255, 0.16));
-  background: var(--surf-modal, var(--surf-elev-solid, #1e222c));
+  background: var(--surf-pop, var(--surf-modal, var(--surf-elev-solid, #1e222c)));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.54), 0 2px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: flex;
   flex-direction: column;
   max-height: 62vh;
@@ -5260,8 +5266,9 @@ body.has-open-modal .activity-pop {
   transform-origin: top left;
 }
 [data-mode="light"] .sm-rel-pipe-pop {
-  background: var(--surf-modal, var(--surf-elev-solid, #ffffff));
-  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.06) inset;
+  border-color: rgba(15, 23, 42, 0.12);
+  background: var(--surf-pop, var(--surf-modal, var(--surf-elev-solid, #ffffff)));
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .sm-rel-pop-hd {
   display: flex;

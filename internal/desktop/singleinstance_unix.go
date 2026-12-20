@@ -45,11 +45,74 @@ func (s *SingleInstance) SetRPCHandler(fn RPCHandlerFunc) {
 	s.rpcMu.Unlock()
 }
 
+type wakeResult int
+
+const (
+	wakeFailed wakeResult = iota
+	wakeOK
+	wakeShuttingDown
+)
+
+func wakeLoopbackInstance(portFile string, timeout time.Duration) wakeResult {
+	b, readErr := os.ReadFile(portFile)
+	if readErr != nil {
+		return wakeFailed
+	}
+	addr := strings.TrimSpace(string(b))
+	if !strings.HasPrefix(addr, "127.0.0.1:") {
+		return wakeFailed
+	}
+	tr := &http.Transport{Proxy: nil}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: tr}
+	resp, reqErr := client.Post("http://"+addr+"/wake", "text/plain", nil)
+	if reqErr != nil || resp == nil {
+		return wakeFailed
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return wakeOK
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return wakeShuttingDown
+	}
+	return wakeFailed
+}
+
+func waitForFlockRelease(lockPath string, maxWait time.Duration) (*os.File, error) {
+	deadline := time.Now().Add(maxWait)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+			return f, nil
+		}
+		_ = f.Close()
+		if time.Now().After(deadline) {
+			return nil, nil
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
 func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, bool, error) {
 	return AcquireSingleInstanceWithOptions(dataRoot, onWake, false)
 }
 
 func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly bool) (*SingleInstance, bool, error) {
+	var wakeFn func() bool
+	if onWake != nil {
+		wakeFn = func() bool {
+			onWake()
+			return true
+		}
+	}
+	return AcquireSingleInstanceWithWake(dataRoot, wakeFn, waitOnly)
+}
+
+func AcquireSingleInstanceWithWake(dataRoot string, onWake func() bool, waitOnly bool) (*SingleInstance, bool, error) {
 	if err := os.MkdirAll(dataRoot, 0o755); err != nil {
 		return nil, false, err
 	}
@@ -64,22 +127,41 @@ func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly b
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
+		f = nil
 		if waitOnly {
 			return nil, true, nil
 		}
-		if b, readErr := os.ReadFile(portFile); readErr == nil {
-			addr := strings.TrimSpace(string(b))
-			if strings.HasPrefix(addr, "127.0.0.1:") {
-				tr := &http.Transport{Proxy: nil}
-				defer tr.CloseIdleConnections()
-				client := &http.Client{Timeout: 1500 * time.Millisecond, Transport: tr}
-				resp, reqErr := client.Post("http://"+addr+"/wake", "text/plain", nil)
-				if reqErr == nil && resp != nil {
-					_ = resp.Body.Close()
+		wakeRes := wakeLoopbackInstance(portFile, 1500*time.Millisecond)
+		if wakeRes == wakeOK {
+			return nil, true, nil
+		}
+		if wakeRes == wakeFailed {
+			time.Sleep(400 * time.Millisecond)
+			wakeRes = wakeLoopbackInstance(portFile, 1500*time.Millisecond)
+			if wakeRes == wakeOK {
+				return nil, true, nil
+			}
+		}
+		if wakeRes == wakeShuttingDown {
+			// Existing instance is shutting down (503): wait for flock release instead of exiting early.
+			f2, err2 := waitForFlockRelease(lockPath, 12*time.Second)
+			if err2 != nil {
+				return nil, false, err2
+			}
+			f = f2
+		} else {
+			// Re-check once in case the previous instance finished exiting while /wake failed.
+			if f2, err2 := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600); err2 == nil {
+				if err3 := syscall.Flock(int(f2.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err3 == nil {
+					f = f2
+				} else {
+					_ = f2.Close()
 				}
 			}
 		}
-		return nil, true, nil
+		if f == nil {
+			return nil, true, nil
+		}
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -111,8 +193,9 @@ func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly b
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if onWake != nil {
-			onWake()
+		if onWake != nil && !onWake() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
 		w.WriteHeader(http.StatusOK)
 	})

@@ -24,6 +24,7 @@
   --surf-panel-tint: rgba(21, 24, 31, 0.180);
   --surf-bar: rgba(21, 24, 31, 0.320);
   --surf-modal: rgba(30, 34, 44, 0.915);
+  --surf-pop: rgba(30, 34, 44, 0.920);
   --surf-nav: rgba(24, 27, 35, 0.915);
   --surf-modal-ft: rgba(21, 24, 31, 0.915);
   --surf-card: rgba(21, 24, 31, 0.714);
@@ -210,6 +211,7 @@ body.has-open-dock :is(.inline-pop, .mention-popover, .md-hover-tip, .ctx-menu:n
   --surf-panel-tint: rgba(var(--panel-rgb, 248, 250, 253), 0.18);
   --surf-bar: rgba(var(--panel-rgb, 248, 250, 253), 0.92);
   --surf-modal: rgba(var(--elev-rgb, 255, 255, 255), 0.96);
+  --surf-pop: rgba(var(--elev-rgb, 255, 255, 255), 0.96);
   --surf-nav: rgba(var(--rail-rgb, 242, 245, 250), 0.96);
   --surf-modal-ft: rgba(var(--panel-rgb, 248, 250, 253), 0.94);
   --surf-card: rgba(var(--elev-rgb, 255, 255, 255), 0.96);
@@ -2680,9 +2682,9 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   display: none; position: fixed; z-index: 180;
   max-height: 268px; overflow: hidden;
   border-radius: 8px; border: 1px solid var(--line-hi);
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.54), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.50), 0 2px 10px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   padding: 5px 5px 7px;
 }
 .term-slash-menu.open { display: flex; flex-direction: column; animation: shSelPopUp 0.14s cubic-bezier(0.22, 1, 0.36, 1) backwards; transform-origin: bottom left; }
@@ -3624,13 +3626,14 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .rv-rel-menu {
   position: fixed; z-index: 84;
   min-width: 148px; padding: 4px; border-radius: 10px;
-  border: 1px solid var(--line-hi); background: var(--surf-modal);
+  border: 1px solid var(--line-hi); background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: none; flex-direction: column; gap: 2px;
 }
 [data-mode="light"] .rv-rel-menu {
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .rv-rel-wrap.is-open .rv-rel-menu { display: flex; animation: shSelPopUp 0.15s cubic-bezier(0.22, 1, 0.36, 1) backwards; transform-origin: bottom right; }
 .rv-rel-opt {
@@ -3651,13 +3654,14 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .rv-more-menu {
   position: fixed; z-index: 84;
   min-width: 196px; padding: 5px; border-radius: 10px;
-  border: 1px solid var(--line-hi); background: var(--surf-modal);
+  border: 1px solid var(--line-hi); background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: none; flex-direction: column; gap: 2px;
 }
 [data-mode="light"] .rv-more-menu {
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .rv-more-menu.open { display: flex; animation: shSelPopUp 0.15s cubic-bezier(0.22, 1, 0.36, 1) backwards; transform-origin: bottom right; }
 .rv-more-item {
@@ -5134,9 +5138,9 @@ body.is-modal-resizing * {
   position: fixed; z-index: 260; display: none; flex-direction: column; gap: 2px;
   padding: 5px; border-radius: 10px;
   border: 1px solid var(--line-hi);
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   max-height: min(304px, calc(100vh - 20px));
   overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
   -webkit-user-select: none; user-select: none;
@@ -5277,7 +5281,7 @@ body.is-modal-resizing * {
 .sh-sel-opt:disabled { opacity: 0.42; cursor: not-allowed; }
 [data-mode="light"] .sh-sel-pop {
   border-color: rgba(15, 23, 42, 0.12);
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 [data-mode="light"] .sh-sel-search-wrap {
   background: var(--surf-bar);
@@ -5327,9 +5331,10 @@ input[data-sh-list].sh-combo-open {
   max-height: min(240px, calc(100vh - 20px));
   padding: 4px;
   gap: 1px;
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 #shComboPop::-webkit-scrollbar,
 .sh-combo-pop::-webkit-scrollbar {
@@ -5373,7 +5378,7 @@ input[data-sh-list].sh-combo-open {
 [data-mode="light"] #shComboPop,
 [data-mode="light"] .sh-combo-pop {
   border-color: rgba(15, 23, 42, 0.12);
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 [data-mode="light"] .sh-combo-pop .sh-sel-opt.is-selected.active,
 [data-mode="light"] .sh-combo-pop .sh-sel-opt.is-selected.is-active,
@@ -5640,14 +5645,14 @@ input[data-sh-list].sh-combo-open {
   position: fixed; z-index: 230; display: none; flex-direction: column; gap: 10px;
   width: 280px; max-width: calc(100vw - 20px); padding: 12px;
   border-radius: 11px; border: 1px solid var(--line-hi);
-  background: var(--surf-modal); color: var(--text-1);
+  background: var(--surf-pop, var(--surf-modal)); color: var(--text-1);
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.48), inset 0 1px 0 var(--accent-top-line);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.48), 0 2px 10px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   -webkit-user-select: none; user-select: none;
 }
 [data-mode="light"] .accent-pop {
   border-color: rgba(15, 23, 42, 0.12);
-  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16), 0 2px 10px rgba(15, 23, 42, 0.07);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16), 0 2px 10px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .accent-pop.open { display: flex; animation: menuPopIn 0.13s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 .accent-pop-hd {
@@ -5797,9 +5802,9 @@ input.sh-combo-inp.auto-time-inp.sh-combo-open {
 .path-act-pop {
   position: fixed; z-index: 215; display: none; align-items: center; gap: 4px;
   padding: 4px 5px; border-radius: 8px;
-  background: var(--surf-modal); border: 1px solid var(--line-hi);
+  background: var(--surf-pop, var(--surf-modal)); border: 1px solid var(--line-hi);
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   max-width: min(460px, calc(100vw - 24px));
 }
 .path-act-pop.open { display: inline-flex; animation: toastDropIn 0.11s ease both; }
@@ -5843,7 +5848,8 @@ body.is-native-file-dragging * {
 .sel-act-pop.open { animation: menuPopIn 0.12s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 [data-mode="light"] .path-act-pop,
 [data-mode="light"] .sel-act-pop {
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .sel-act-pop .path-act-btn .ico { width: 12px; height: 12px; flex-shrink: 0; }
 .sel-act-sep { width: 1px; height: 14px; background: var(--line); margin: 0 1px; }
@@ -5855,13 +5861,14 @@ body.has-open-dock .sel-act-pop { display: none !important; }
   position: fixed; z-index: 218; display: none; flex-direction: column; gap: 2px;
   min-width: 208px; max-width: 256px; padding: 6px;
   border-radius: 10px; border: 1px solid var(--line-hi);
-  background: var(--surf-modal); color: var(--text-1);
+  background: var(--surf-pop, var(--surf-modal)); color: var(--text-1);
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 24px 58px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.07), inset 0 1px 0 var(--accent-top-line);
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.54), 0 2px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   -webkit-user-select: none; user-select: none;
 }
 [data-mode="light"] .sh-quick-pop {
-  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.15), 0 2px 8px rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .sh-quick-pop.open { display: flex; animation: menuPopIn 0.13s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 .sh-qp-hd {
@@ -6000,9 +6007,9 @@ body.has-open-dock .sel-act-pop { display: none !important; }
   position: fixed; z-index: 160; display: none; flex-direction: column; gap: 6px;
   min-width: 196px; max-width: 280px; max-height: 290px; padding: 8px;
   border-radius: 8px; border: 1px solid var(--line-hi);
-  background: var(--surf-modal); color: var(--text-1);
+  background: var(--surf-pop, var(--surf-modal)); color: var(--text-1);
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), inset 0 1px 0 var(--accent-top-line);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 /* Unified Theme-Aware DateTime Picker Input & Popover (works above modals & sidebar!) */
@@ -6035,12 +6042,15 @@ body.has-open-dock .sel-act-pop { display: none !important; }
   position: fixed; z-index: 220; display: none; flex-direction: column; gap: 10px;
   width: 344px; max-width: calc(100vw - 20px); padding: 12px;
   border-radius: 10px; border: 1px solid var(--line-hi);
-  background: var(--surf-modal); color: var(--text-1);
+  background: var(--surf-pop, var(--surf-modal)); color: var(--text-1);
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.52), inset 0 1px 0 var(--accent-top-line);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   -webkit-user-select: none; user-select: none;
 }
-[data-mode="light"] .dtp-pop { box-shadow: 0 18px 46px rgba(15, 23, 42, 0.18), 0 2px 10px rgba(15, 23, 42, 0.08); }
+[data-mode="light"] .dtp-pop {
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 18px 46px rgba(15, 23, 42, 0.18), 0 2px 10px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
 .dtp-pop.open { display: flex; animation: menuPopIn 0.13s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 .dtp-hd {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -6281,8 +6291,8 @@ body.has-open-dock .sel-act-pop { display: none !important; }
   display: none; position: fixed;
   width: min(420px, calc(100vw - 24px)); max-height: 256px; overflow: hidden;
   flex-direction: column; border-radius: 9px;
-  border: 1px solid var(--line-hi); background: var(--surf-modal);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42); z-index: 170;
+  border: 1px solid var(--line-hi); background: var(--surf-pop, var(--surf-modal));
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08); z-index: 170;
 }
 .mention-popover.open { display: flex; animation: shSelPopUp 0.14s cubic-bezier(0.22, 1, 0.36, 1) backwards; transform-origin: bottom left; }
 .mention-hd {
@@ -7065,11 +7075,19 @@ body.has-open-dock .incoming-toast {
 [data-mode="light"] .cp-modal-box { box-shadow: 0 20px 54px rgba(15, 23, 42, 0.20), 0 0 0 1px rgba(var(--warn-rgb), 0.30); }
 [data-mode="light"] .modal-box.is-modal-dragging,
 [data-mode="light"] .modal-box.is-modal-resizing { box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24), 0 0 0 1px var(--accent-border); }
-[data-mode="light"] .md-hover-tip,
 [data-mode="light"] .term-slash-menu,
 [data-mode="light"] .mention-popover,
 [data-mode="light"] .inline-pop,
+[data-mode="light"] #inlineEditPop.inline-pop,
+[data-mode="light"] #taskCtxMenu,
+[data-mode="light"] #globalCtxMenu,
 [data-mode="light"] .ctx-menu,
+[data-mode="light"] #sbMorePortal,
+[data-mode="light"] .sb-more-menu {
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+[data-mode="light"] .md-hover-tip,
 [data-mode="light"] .toast,
 [data-mode="light"] .df-card,
 [data-mode="light"] .incoming-toast { box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16), 0 1px 4px rgba(15, 23, 42, 0.06); }
@@ -7884,12 +7902,19 @@ body.has-open-dock .incoming-toast {
   padding: 6px;
   border-radius: 10px;
   border: 1px solid var(--line-hi);
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   flex-direction: column;
   gap: 2px;
+}
+#taskCtxMenu,
+#globalCtxMenu {
+  background: var(--surf-pop, var(--surf-modal));
+  -webkit-backdrop-filter: var(--modal-blur, none);
+  backdrop-filter: var(--modal-blur, none);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 .ctx-menu.open { display: flex; animation: menuPopIn 0.13s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 .ctx-menu.is-global-ctx { z-index: 260; min-width: 196px; max-width: 260px; }
@@ -8305,15 +8330,15 @@ button.sm-split-origin-chip.is-link:hover { background: rgba(167, 139, 250, 0.24
   gap: 8px;
   padding: 11px 12px;
   border-radius: 11px;
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
   border: 1px solid rgba(255, 255, 255, 0.15);
-  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 [data-mode="light"] .sm-split-handoff-pop {
-  border-color: var(--line-hi);
-  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .sm-split-handoff-sec-lbl {
   font-size: 10.5px;
@@ -9475,19 +9500,29 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   padding: 5px;
   border-radius: 10px;
   border: 1px solid var(--line-hi);
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none);
   backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: none;
   flex-direction: column;
   gap: 2px;
   z-index: 120;
   will-change: auto;
 }
+#sbMorePortal,
 .sb-more-menu.is-portal {
   position: fixed;
   z-index: 260;
+  background: var(--surf-pop, var(--surf-modal));
+  -webkit-backdrop-filter: var(--modal-blur, none);
+  backdrop-filter: var(--modal-blur, none);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+[data-mode="light"] #sbMorePortal,
+[data-mode="light"] .sb-more-menu {
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .sb-more-menu.open { display: flex; animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) backwards; transform-origin: top right; }
 .sb-more-item {
@@ -10946,9 +10981,13 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .cr-more-menu {
   position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; min-width: 172px;
   padding: 5px; border-radius: 8px; border: 1px solid var(--line-hi);
-  background: var(--surf-modal);
+  background: var(--surf-pop, var(--surf-modal));
   -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28); display: flex; flex-direction: column; gap: 2px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08); display: flex; flex-direction: column; gap: 2px;
+}
+[data-mode="light"] .cr-more-menu {
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
 }
 .cr-more-menu button {
   border: none; background: transparent; text-align: left; padding: 6px 10px;

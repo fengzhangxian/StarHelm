@@ -49,6 +49,7 @@ import java.util.concurrent.Executors
 object StarHelmMarkdownRenderer {
 
     private const val MAX_IMAGE_DOWNLOAD_BYTES = 12 * 1024 * 1024
+    private const val MAX_IMAGE_REDIRECTS = 3
     private val imgExecutor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val memCache = object : LruCache<String, Bitmap>(16 * 1024) {
@@ -110,8 +111,8 @@ object StarHelmMarkdownRenderer {
         val alt: String,
     )
 
-    fun normalizeLocalFilePath(src: String): String? =
-        StarHelmWidgetStore.normalizeLocalFilePath(src)
+    fun normalizeLocalFilePath(context: Context, src: String): String? =
+        StarHelmWidgetStore.normalizeLocalFilePath(context, src)
 
     fun isAuthGatedOrProxyRequired(src: String): Boolean {
         val s = src.trim().lowercase()
@@ -135,12 +136,12 @@ object StarHelmMarkdownRenderer {
             s.contains("alidocs.dingtalk")
     }
 
-    fun isDirectImageSource(url: String, explicitImageSlot: Boolean = false): Boolean {
+    fun isDirectImageSource(context: Context, url: String, explicitImageSlot: Boolean = false): Boolean {
         val clean = url.trim()
         if (clean.isEmpty()) return false
         val s = clean.lowercase()
         if (s.startsWith("data:image/")) return true
-        if (normalizeLocalFilePath(clean) != null) return true
+        if (normalizeLocalFilePath(context, clean) != null) return true
         if (s.startsWith("http://") || s.startsWith("https://")) {
             if (isAuthGatedOrProxyRequired(clean)) return false
             if (explicitImageSlot) return true
@@ -157,7 +158,8 @@ object StarHelmMarkdownRenderer {
         return false
     }
 
-    fun loadBitmapAsync(source: String, onLoaded: (Bitmap?) -> Unit) {
+    fun loadBitmapAsync(context: Context, source: String, onLoaded: (Bitmap?) -> Unit) {
+        val appContext = context.applicationContext ?: context
         val raw = source.trim()
         if (raw.isEmpty()) {
             onLoaded(null)
@@ -168,14 +170,14 @@ object StarHelmMarkdownRenderer {
             return
         }
         imgExecutor.execute {
-            val key = normalizeLocalFilePath(raw) ?: raw
+            val key = normalizeLocalFilePath(appContext, raw) ?: raw
             val cached = memCache.get(key)
             if (cached != null) {
                 memCache.put(raw, cached)
                 mainHandler.post { onLoaded(cached) }
                 return@execute
             }
-            val bmp = decodeBitmap(key)
+            val bmp = decodeBitmap(appContext, key)
             if (bmp != null) {
                 memCache.put(key, bmp)
                 if (raw != key) memCache.put(raw, bmp)
@@ -196,7 +198,7 @@ object StarHelmMarkdownRenderer {
         return BitmapFactory.decodeFile(path, decOpts)
     }
 
-    private fun decodeBitmap(src: String): Bitmap? {
+    private fun decodeBitmap(context: Context, src: String): Bitmap? {
         return try {
             val clean = src.trim()
             if (clean.isEmpty()) return null
@@ -207,34 +209,49 @@ object StarHelmMarkdownRenderer {
                 val bytes = Base64.decode(b64, Base64.DEFAULT)
                 return decodeSampled(bytes)
             }
-            val localPath = normalizeLocalFilePath(clean)
+            val localPath = normalizeLocalFilePath(context, clean)
             if (localPath != null) {
                 return decodeSampledFile(localPath)
             }
             if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
-                if (isAuthGatedOrProxyRequired(clean)) return null
-                val conn = (URL(clean).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 7000
-                    readTimeout = 9000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "StarHelm-Mobile")
-                }
-                return try {
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        null
-                    } else {
-                        conn.inputStream.use { stream ->
-                            val bytes = readStreamBounded(stream, MAX_IMAGE_DOWNLOAD_BYTES) ?: return@use null
-                            decodeSampled(bytes)
-                        }
+                var currentUrl = clean
+                for (hop in 0..MAX_IMAGE_REDIRECTS) {
+                    if (isAuthGatedOrProxyRequired(currentUrl)) return null
+                    val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 7000
+                        readTimeout = 9000
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "StarHelm-Mobile")
                     }
-                } finally {
-                    try { conn.disconnect() } catch (_: Exception) {}
+                    var nextUrl: String? = null
+                    try {
+                        val code = conn.responseCode
+                        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                            if (hop >= MAX_IMAGE_REDIRECTS) return null
+                            val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                            if (location.isEmpty()) return null
+                            val resolved = URL(URL(currentUrl), location)
+                            if (!resolved.protocol.equals("https", ignoreCase = true)) return null
+                            val candidate = resolved.toString()
+                            if (isAuthGatedOrProxyRequired(candidate)) return null
+                            nextUrl = candidate
+                        } else if (code in 200..299) {
+                            return conn.inputStream.use { stream ->
+                                val bytes = readStreamBounded(stream, MAX_IMAGE_DOWNLOAD_BYTES) ?: return@use null
+                                decodeSampled(bytes)
+                            }
+                        } else {
+                            return null
+                        }
+                    } finally {
+                        try { conn.disconnect() } catch (_: Throwable) {}
+                    }
+                    currentUrl = nextUrl ?: return null
                 }
+                return null
             }
             null
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -287,8 +304,8 @@ object StarHelmMarkdownRenderer {
         if (clean.isEmpty() && originalTarget.isEmpty()) return
         val displayTitle = title.ifBlank { if (kind == "image") "图片预览" else "文件预览" }
         if (kind == "image") {
-            val localCached = StarHelmWidgetStore.resolveLocalImagePath(clean, imageCache)
-                ?: StarHelmWidgetStore.resolveLocalImagePath(originalTarget, imageCache)
+            val localCached = StarHelmWidgetStore.resolveLocalImagePath(context, clean, imageCache)
+                ?: StarHelmWidgetStore.resolveLocalImagePath(context, originalTarget, imageCache)
             if (localCached != null) {
                 val i = Intent(context, StarHelmWidgetImageViewerActivity::class.java).apply {
                     putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_SRC, localCached)
@@ -300,7 +317,7 @@ object StarHelmMarkdownRenderer {
                 try { context.startActivity(i) } catch (_: Exception) {}
                 return
             }
-            if (isDirectImageSource(clean, explicitImageSlot = true)) {
+            if (isDirectImageSource(context, clean, explicitImageSlot = true)) {
                 val i = Intent(context, StarHelmWidgetImageViewerActivity::class.java).apply {
                     putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_SRC, clean)
                     putExtra(StarHelmWidgetImageViewerActivity.EXTRA_IMAGE_RAW_TARGET, originalTarget)
@@ -751,10 +768,10 @@ object StarHelmMarkdownRenderer {
         val cleanSrc = src.trim()
         val fallbackTarget = rawTarget.trim().ifBlank { cleanSrc }
         val label = alt.ifBlank { "图片" }
-        val localPath = StarHelmWidgetStore.resolveLocalImagePath(cleanSrc, imageCache)
-            ?: StarHelmWidgetStore.resolveLocalImagePath(fallbackTarget, imageCache)
+        val localPath = StarHelmWidgetStore.resolveLocalImagePath(context, cleanSrc, imageCache)
+            ?: StarHelmWidgetStore.resolveLocalImagePath(context, fallbackTarget, imageCache)
         val cachedOrSrc = localPath ?: imageCache[cleanSrc]?.trim()?.ifBlank { null } ?: cleanSrc
-        val canLoadDirectly = localPath != null || isDirectImageSource(cachedOrSrc, explicitImageSlot = true)
+        val canLoadDirectly = localPath != null || isDirectImageSource(context, cachedOrSrc, explicitImageSlot = true)
 
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -786,7 +803,7 @@ object StarHelmMarkdownRenderer {
             })
             box.addView(iv)
             box.addView(fallbackRow)
-            loadBitmapAsync(cachedOrSrc) { bmp ->
+            loadBitmapAsync(context, cachedOrSrc) { bmp ->
                 val hostActivity = context as? android.app.Activity
                 if (hostActivity != null && (hostActivity.isFinishing || hostActivity.isDestroyed)) return@loadBitmapAsync
                 if (viewDetached || (!iv.isAttachedToWindow && box.windowToken != null)) return@loadBitmapAsync
@@ -887,7 +904,7 @@ object StarHelmMarkdownRenderer {
                     } else {
                         sb.append(label)
                     }
-                    val isImg = StarHelmWidgetStore.resolveLocalImagePath(url, imageCache) != null || isDirectImageSource(url)
+                    val isImg = StarHelmWidgetStore.resolveLocalImagePath(context, url, imageCache) != null || isDirectImageSource(context, url)
                     sb.setSpan(object : ClickableSpan() {
                         override fun onClick(widget: View) {
                             openMediaTarget(context, taskId, url, label, if (isImg) "image" else "file", imageCache)
@@ -946,7 +963,7 @@ object StarHelmMarkdownRenderer {
                 m.groups[14] != null -> {
                     val url = m.groupValues[14]
                     sb.append(url)
-                    val isImg = StarHelmWidgetStore.resolveLocalImagePath(url, imageCache) != null || isDirectImageSource(url)
+                    val isImg = StarHelmWidgetStore.resolveLocalImagePath(context, url, imageCache) != null || isDirectImageSource(context, url)
                     sb.setSpan(object : ClickableSpan() {
                         override fun onClick(widget: View) {
                             openMediaTarget(context, taskId, url, url, if (isImg) "image" else "file", imageCache)
@@ -1058,8 +1075,8 @@ class StarHelmWidgetImageViewerActivity : Activity() {
             return
         }
         val imageCache = StarHelmWidgetStore.loadImageCache(this)
-        val resolvedSrc = StarHelmWidgetStore.resolveLocalImagePath(rawSrc, imageCache)
-            ?: StarHelmWidgetStore.resolveLocalImagePath(rawTarget, imageCache)
+        val resolvedSrc = StarHelmWidgetStore.resolveLocalImagePath(this, rawSrc, imageCache)
+            ?: StarHelmWidgetStore.resolveLocalImagePath(this, rawTarget, imageCache)
             ?: rawSrc
 
         val root = FrameLayout(this).apply {
@@ -1237,7 +1254,7 @@ class StarHelmWidgetImageViewerActivity : Activity() {
 
         setContentView(root)
 
-        StarHelmMarkdownRenderer.loadBitmapAsync(resolvedSrc) { bmp ->
+        StarHelmMarkdownRenderer.loadBitmapAsync(this, resolvedSrc) { bmp ->
             if (isFinishing || isDestroyed) return@loadBitmapAsync
             loader.visibility = View.GONE
             if (bmp != null) {
@@ -2753,8 +2770,8 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                 val isImg = att.kind == "image" || att.mimeType.startsWith("image/", true)
                 if (isImg) {
                     val rawImgTarget = att.target.ifBlank { att.previewUrl }
-                    val effectiveSrc = StarHelmWidgetStore.resolveLocalImagePath(att.previewUrl, imageCache)
-                        ?: StarHelmWidgetStore.resolveLocalImagePath(att.target, imageCache)
+                    val effectiveSrc = StarHelmWidgetStore.resolveLocalImagePath(this, att.previewUrl, imageCache)
+                        ?: StarHelmWidgetStore.resolveLocalImagePath(this, att.target, imageCache)
                         ?: imageCache[att.previewUrl]?.trim()?.ifBlank { null }
                         ?: imageCache[att.target]?.trim()?.ifBlank { null }
                         ?: att.previewUrl.ifBlank { att.target }

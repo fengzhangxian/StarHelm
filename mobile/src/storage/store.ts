@@ -48,6 +48,45 @@ const KEY_MAILBOX_CURSOR_PREFIX = 'starhelm_mailbox_cursor_v1_';
 
 const mailboxCursorMem = new Map<string, MailboxSnapshotCursorCache>();
 const mailboxCursorSerializedMem = new Map<string, string>();
+let cachedDeviceIdentity: DeviceIdentity | null = null;
+let identityInFlight: Promise<DeviceIdentity> | null = null;
+
+function getPlatformOS(): string {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const rn = require('react-native') as { Platform?: { OS?: string } };
+    return rn?.Platform?.OS || 'web';
+  } catch {
+    return 'web';
+  }
+}
+
+function tryDecodeDeviceIdentity(
+  privB64: string | null | undefined,
+  pubB64: string | null | undefined,
+): DeviceIdentity | null {
+  if (!privB64 || !pubB64) return null;
+  try {
+    const priv = decodeB64Url(privB64);
+    const pub = decodeB64Url(pubB64);
+    if (priv.length === 32 && pub.length === 32) {
+      return { priv, pub, pubB64 };
+    }
+  } catch {
+    // Ignore malformed base64url payloads
+  }
+  return null;
+}
+
+export function resetDeviceIdentityCache(): void {
+  cachedDeviceIdentity = null;
+  identityInFlight = null;
+}
+
+export function resetMailboxCursorCache(): void {
+  mailboxCursorMem.clear();
+  mailboxCursorSerializedMem.clear();
+}
 
 const asyncKVAdapter: SimpleKVStorage = {
   getItem: key => AsyncStorage.getItem(key),
@@ -72,55 +111,104 @@ export interface DeviceIdentity {
   pubB64: string;
 }
 
-export async function getOrCreateDeviceIdentity(): Promise<DeviceIdentity> {
-  try {
-    const [privB64, pubB64] = await Promise.all([
-      SecureStore.getItemAsync(KEY_DEVICE_PRIV),
-      SecureStore.getItemAsync(KEY_DEVICE_PUB),
-    ]);
-    if (privB64 && pubB64) {
-      return {
-        priv: decodeB64Url(privB64),
-        pub: decodeB64Url(pubB64),
-        pubB64,
-      };
-    }
-  } catch {
-    // Web / test fallback: read from AsyncStorage before minting a new keypair
-    try {
-      const [privB64, pubB64] = await Promise.all([
-        AsyncStorage.getItem(KEY_DEVICE_PRIV),
-        AsyncStorage.getItem(KEY_DEVICE_PUB),
-      ]);
-      if (privB64 && pubB64) {
-        return {
-          priv: decodeB64Url(privB64),
-          pub: decodeB64Url(pubB64),
-          pubB64,
-        };
-      }
-    } catch {
-      // Fall through to mint new identity
-    }
+export function getOrCreateDeviceIdentity(): Promise<DeviceIdentity> {
+  if (cachedDeviceIdentity) {
+    return Promise.resolve(cachedDeviceIdentity);
+  }
+  if (identityInFlight) {
+    return identityInFlight;
   }
 
-  const kp = generateEd25519Keypair();
-  const privB64 = encodeB64Url(kp.priv);
-  const pubB64 = encodeB64Url(kp.pub);
-  try {
-    await Promise.all([
-      SecureStore.setItemAsync(KEY_DEVICE_PRIV, privB64, {
-        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-      }),
-      SecureStore.setItemAsync(KEY_DEVICE_PUB, pubB64, {
-        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-      }),
-    ]);
-  } catch {
-    await AsyncStorage.setItem(KEY_DEVICE_PRIV, privB64);
-    await AsyncStorage.setItem(KEY_DEVICE_PUB, pubB64);
-  }
-  return { priv: kp.priv, pub: kp.pub, pubB64 };
+  let job: Promise<DeviceIdentity> | null = null;
+  job = (async () => {
+    try {
+      return await withStorageKeyLock(KEY_DEVICE_PRIV, async () => {
+        if (cachedDeviceIdentity) {
+          return cachedDeviceIdentity;
+        }
+
+        const isNative = getPlatformOS() !== 'web';
+        let existing: DeviceIdentity | null = null;
+
+        if (isNative) {
+          // On native Android/iOS, propagate transient SecureStore errors instead of
+          // falling through to AsyncStorage and minting a new keypair (which silently unpairs).
+          const [privB64, pubB64] = await Promise.all([
+            SecureStore.getItemAsync(KEY_DEVICE_PRIV),
+            SecureStore.getItemAsync(KEY_DEVICE_PUB),
+          ]);
+          existing = tryDecodeDeviceIdentity(privB64, pubB64);
+        } else {
+          try {
+            const [privB64, pubB64] = await Promise.all([
+              SecureStore.getItemAsync(KEY_DEVICE_PRIV),
+              SecureStore.getItemAsync(KEY_DEVICE_PUB),
+            ]);
+            existing = tryDecodeDeviceIdentity(privB64, pubB64);
+          } catch {
+            // SecureStore unavailable on web / non-native
+          }
+          if (!existing) {
+            try {
+              const [privB64, pubB64] = await Promise.all([
+                AsyncStorage.getItem(KEY_DEVICE_PRIV),
+                AsyncStorage.getItem(KEY_DEVICE_PUB),
+              ]);
+              existing = tryDecodeDeviceIdentity(privB64, pubB64);
+            } catch {
+              // Fall through to mint new identity
+            }
+          }
+        }
+
+        if (existing) {
+          cachedDeviceIdentity = existing;
+          return existing;
+        }
+
+        const kp = generateEd25519Keypair();
+        const privB64 = encodeB64Url(kp.priv);
+        const pubB64 = encodeB64Url(kp.pub);
+        if (isNative) {
+          await Promise.all([
+            SecureStore.setItemAsync(KEY_DEVICE_PRIV, privB64, {
+              keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+            }),
+            SecureStore.setItemAsync(KEY_DEVICE_PUB, pubB64, {
+              keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+            }),
+          ]);
+        } else {
+          try {
+            await Promise.all([
+              SecureStore.setItemAsync(KEY_DEVICE_PRIV, privB64, {
+                keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+              }),
+              SecureStore.setItemAsync(KEY_DEVICE_PUB, pubB64, {
+                keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+              }),
+            ]);
+          } catch {
+            await Promise.all([
+              AsyncStorage.setItem(KEY_DEVICE_PRIV, privB64),
+              AsyncStorage.setItem(KEY_DEVICE_PUB, pubB64),
+            ]);
+          }
+        }
+
+        const created: DeviceIdentity = { priv: kp.priv, pub: kp.pub, pubB64 };
+        cachedDeviceIdentity = created;
+        return created;
+      });
+    } finally {
+      if (identityInFlight === job) {
+        identityInFlight = null;
+      }
+    }
+  })();
+
+  identityInFlight = job;
+  return job;
 }
 
 export async function loadPairedHosts(): Promise<PairedHostRecord[]> {
@@ -312,8 +400,8 @@ export async function saveMailboxCursorCache(spaceKey: string, cache: MailboxSna
   if (mailboxCursorSerializedMem.get(k) === coreSerialized) {
     return;
   }
-  mailboxCursorSerializedMem.set(k, coreSerialized);
   await AsyncStorage.setItem(k, JSON.stringify(compacted));
+  mailboxCursorSerializedMem.set(k, coreSerialized);
 }
 
 const secureSecretAdapter: SecretKVStorage = {

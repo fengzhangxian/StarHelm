@@ -331,7 +331,7 @@ func (s *Store) PruneAutomationRuns(ctx context.Context, automationID string, ma
 		cutoff = now.UTC().Add(-time.Duration(maxDays) * 24 * time.Hour)
 	}
 	rows, err := s.rdb().QueryContext(ctx,
-		`SELECT id, task_id, started_at FROM automation_runs WHERE automation_id = ? AND status != 'running' ORDER BY started_at DESC`,
+		`SELECT id, task_id, started_at FROM automation_runs WHERE automation_id = ? AND status != 'running' ORDER BY started_at DESC, id DESC`,
 		automationID,
 	)
 	if err != nil {
@@ -359,6 +359,10 @@ func (s *Store) PruneAutomationRuns(ctx context.Context, automationID string, ma
 			}
 		}
 		idx++
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, nil, err
 	}
 	rows.Close()
 	if len(toDeleteIDs) == 0 {

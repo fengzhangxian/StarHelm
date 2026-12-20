@@ -311,13 +311,13 @@ func (c *Controller) notifyVisibilityRestored() {
 	}
 }
 
-func (c *Controller) ShowAndFocus() {
-	if c.quitting.Load() {
-		return
+func (c *Controller) ShowAndFocus() bool {
+	if c == nil || c.quitting.Load() {
+		return false
 	}
 	if c.window.Load() == nil {
 		c.pendingShow.Store(true)
-		return
+		return true
 	}
 	c.winVisible.Store(true)
 	c.notifyVisibilityRestored()
@@ -336,6 +336,7 @@ func (c *Controller) ShowAndFocus() {
 		win.Show()
 		win.Focus()
 	})
+	return true
 }
 
 func (c *Controller) HideToTray() {
@@ -589,7 +590,7 @@ func (c *Controller) startTrayWorker() {
 // UpdateTray refreshes the system tray tooltip (separate running / needsMe / review counts) and badge icon (§5.1).
 // Coalesced onto a background worker so callers never block waiting on the Win32 main UI thread during modal loops.
 func (c *Controller) UpdateTray(running, needsMe, review int) {
-	if c == nil || c.quitting.Load() || c.tray.Load() == nil {
+	if c == nil || c.quitting.Load() {
 		return
 	}
 	hasAttn := (needsMe + review) > 0
@@ -603,12 +604,15 @@ func (c *Controller) UpdateTray(running, needsMe, review int) {
 	if unchanged {
 		return
 	}
-	c.startTrayWorker()
 	c.trayMu.Lock()
 	c.trayPendingTip = tip
 	c.trayPendingAttn = hasAttn
 	c.trayPendingDirty = true
 	c.trayMu.Unlock()
+	if c.tray.Load() == nil {
+		return
+	}
+	c.startTrayWorker()
 	select {
 	case c.trayNotify <- struct{}{}:
 	default:
@@ -1597,6 +1601,16 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		} else {
 			tr.OnClick(func() { c.ShowAndFocus() })
 			c.tray.Store(tr)
+			c.trayMu.Lock()
+			hasPendingTray := c.trayPendingDirty
+			c.trayMu.Unlock()
+			if hasPendingTray {
+				c.startTrayWorker()
+				select {
+				case c.trayNotify <- struct{}{}:
+				default:
+				}
+			}
 		}
 		if hkSpec := strings.TrimSpace(opts.QuickCaptureHotkey); hkSpec != "" {
 			c.SetQuickCaptureHotkey(hkSpec)

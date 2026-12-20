@@ -10,11 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"starhelm/internal/domain"
@@ -116,7 +120,13 @@ func NextCronTime(expr string, after time.Time) (time.Time, error) {
 	dowWild := fields[4] == "*"
 
 	loc := after.Location()
-	cur := after.In(loc).Truncate(time.Minute).Add(time.Minute)
+	afterLocal := after.In(loc)
+	cur := afterLocal.Truncate(time.Minute).Add(time.Minute)
+	if _, prevOff := afterLocal.Zone(); true {
+		if _, nextOff := cur.Zone(); nextOff < prevOff {
+			cur = cur.Add(time.Duration(prevOff-nextOff) * time.Second)
+		}
+	}
 	limit := cur.AddDate(8, 0, 0)
 
 	for cur.Before(limit) {
@@ -148,7 +158,14 @@ func NextCronTime(expr string, after time.Time) (time.Time, error) {
 			continue
 		}
 		if !mins[cur.Minute()] {
+			prev := cur
 			cur = cur.Add(time.Minute)
+			_, prevOff := prev.Zone()
+			_, nextOff := cur.Zone()
+			if nextOff < prevOff {
+				// Skip repeated wall-clock hour on DST fall-back so daily crons never double-fire.
+				cur = cur.Add(time.Duration(prevOff-nextOff) * time.Second)
+			}
 			continue
 		}
 		return cur.UTC(), nil
@@ -260,11 +277,22 @@ func (s *Scheduler) cleanupPrunedAutoTasks(ctx context.Context, taskIDs []string
 	return removedAny
 }
 
+const (
+	defaultMaxAutomationRetainRuns = 200
+	defaultMaxAutomationRetainDays = 90
+)
+
 func (s *Scheduler) pruneAutomationRunsForRule(ctx context.Context, rule domain.AutomationRule) int {
-	if rule.ID == "" || (rule.MaxRetainRuns <= 0 && rule.MaxRetainDays <= 0) {
+	if rule.ID == "" {
 		return 0
 	}
-	deleted, taskIDs, err := s.store.PruneAutomationRuns(ctx, rule.ID, rule.MaxRetainRuns, rule.MaxRetainDays, time.Now().UTC())
+	maxRuns := rule.MaxRetainRuns
+	maxDays := rule.MaxRetainDays
+	if maxRuns <= 0 && maxDays <= 0 {
+		maxRuns = defaultMaxAutomationRetainRuns
+		maxDays = defaultMaxAutomationRetainDays
+	}
+	deleted, taskIDs, err := s.store.PruneAutomationRuns(ctx, rule.ID, maxRuns, maxDays, time.Now().UTC())
 	if err != nil || deleted == 0 {
 		return 0
 	}
@@ -844,15 +872,13 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		}
 		return
 	}
-	// Periodically enforce time-based retention (every 30 minutes) even for idle rules
+	// Periodically enforce retention (every 30 minutes) even for idle rules
 	prevSweep := s.lastAutoRetentionSweepUnix.Load()
 	if nowUnix-prevSweep >= 1800 && s.lastAutoRetentionSweepUnix.CompareAndSwap(prevSweep, nowUnix) {
 		prunedAny := false
 		for _, r := range rules {
-			if r.MaxRetainRuns > 0 || r.MaxRetainDays > 0 {
-				if s.pruneAutomationRunsForRule(ctx, r) > 0 {
-					prunedAny = true
-				}
+			if s.pruneAutomationRunsForRule(ctx, r) > 0 {
+				prunedAny = true
 			}
 		}
 		if prunedAny {
@@ -860,12 +886,9 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		}
 	}
 	var earliestNext int64
-	hasRetention := false
+	hasRetention := len(rules) > 0
 	hadDeferredDueRule := false
 	for _, rule := range rules {
-		if rule.MaxRetainRuns > 0 || rule.MaxRetainDays > 0 {
-			hasRetention = true
-		}
 		if !rule.Enabled || rule.NextRunAt == nil || rule.NextRunAt.IsZero() {
 			continue
 		}
@@ -880,21 +903,41 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		slotWBKey := "auto_slot:" + ruleSyncKey + ":" + slotKey
 		// Check synced writeback ledger BEFORE acquiring lease so a host waking from sleep >2min later never re-runs an old slot.
 		if has, _ := s.store.HasWritebackKey(ctx, slotWBKey); has {
-			if nextRun, nErr := ComputeNextAutomationRun(rule, nowUTC); nErr == nil {
-				rule.NextRunAt = nextRun
-				if s.store.SaveAutomation(ctx, rule) == nil {
+			ruleMu := getAutoRuleMutex(strings.TrimSpace(rule.ID))
+			ruleMu.Lock()
+			fresh, fErr := s.store.GetAutomation(ctx, rule.ID)
+			if fErr != nil {
+				ruleMu.Unlock()
+				hadDeferredDueRule = true
+				continue
+			}
+			if fresh == nil || !fresh.Enabled || fresh.NextRunAt == nil || fresh.NextRunAt.IsZero() {
+				ruleMu.Unlock()
+				continue
+			}
+			if nowUTC.Before(*fresh.NextRunAt) {
+				if ts := fresh.NextRunAt.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
+					earliestNext = ts
+				}
+				ruleMu.Unlock()
+				continue
+			}
+			if nextRun, nErr := ComputeNextAutomationRun(*fresh, nowUTC); nErr == nil {
+				fresh.NextRunAt = nextRun
+				if s.store.SaveAutomation(ctx, *fresh) == nil {
 					expectedStoreGen++
+					if nextRun != nil && !nextRun.IsZero() {
+						if ts := nextRun.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
+							earliestNext = ts
+						}
+					}
 				} else {
 					hadDeferredDueRule = true
-				}
-				if nextRun != nil && !nextRun.IsZero() {
-					if ts := nextRun.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
-						earliestNext = ts
-					}
 				}
 			} else {
 				hadDeferredDueRule = true
 			}
+			ruleMu.Unlock()
 			continue
 		}
 		if coord := s.activeSyncCoord(); coord != nil {
@@ -908,28 +951,57 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 				continue
 			}
 		}
-		// Advance NextRunAt immediately before async launch so the 5s ticker never double-fires!
-		nextRun, nErr := ComputeNextAutomationRun(rule, nowUTC)
-		if nErr != nil {
+		// Advance NextRunAt under per-rule mutex on a fresh copy before async launch so concurrent edits
+		// are never clobbered and unpersisted updates never fall through to launch RunAutomationNow.
+		ruleMu := getAutoRuleMutex(strings.TrimSpace(rule.ID))
+		ruleMu.Lock()
+		fresh, fErr := s.store.GetAutomation(ctx, rule.ID)
+		if fErr != nil {
+			ruleMu.Unlock()
 			hadDeferredDueRule = true
 			continue
 		}
-		rule.NextRunAt = nextRun
-		if s.store.SaveAutomation(ctx, rule) == nil {
-			expectedStoreGen++
-		} else {
-			hadDeferredDueRule = true
+		if fresh == nil || !fresh.Enabled || fresh.NextRunAt == nil || fresh.NextRunAt.IsZero() {
+			ruleMu.Unlock()
+			continue
 		}
+		if nowUTC.Before(*fresh.NextRunAt) {
+			if ts := fresh.NextRunAt.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
+				earliestNext = ts
+			}
+			ruleMu.Unlock()
+			continue
+		}
+		if s.activeSyncCoord() != nil && s.isTargetedToOtherHost(fresh.RunOnHostID) {
+			ruleMu.Unlock()
+			continue
+		}
+		nextRun, nErr := ComputeNextAutomationRun(*fresh, nowUTC)
+		if nErr != nil {
+			ruleMu.Unlock()
+			hadDeferredDueRule = true
+			continue
+		}
+		fresh.NextRunAt = nextRun
+		if err := s.store.SaveAutomation(ctx, *fresh); err != nil {
+			ruleMu.Unlock()
+			hadDeferredDueRule = true
+			continue
+		}
+		expectedStoreGen++
 		if nextRun != nil && !nextRun.IsZero() {
 			if ts := nextRun.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
 				earliestNext = ts
 			}
 		}
-		if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(ctx, rule) {
+		skipRunning := fresh.SkipIfRunning && s.isAutomationCurrentlyRunning(ctx, *fresh)
+		rCopy := *fresh
+		ruleMu.Unlock()
+
+		if skipRunning {
 			continue
 		}
-		_ = s.store.RecordWritebackSuccess(ctx, slotWBKey, rule.ID, domain.SourceLocal, rule.ID, slotKey)
-		rCopy := rule
+		_ = s.store.RecordWritebackSuccess(ctx, slotWBKey, rCopy.ID, domain.SourceLocal, rCopy.ID, slotKey)
 		go func() {
 			rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer rCancel()
@@ -1355,10 +1427,107 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 	return results
 }
 
+var errBlockedWebhookTarget = errors.New("Webhook 目标地址被安全策略拦截（禁止访问链路本地、云元数据、组播或未指定地址）")
+
+func isBlockedWebhookAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast()
+}
+
+func isBlockedWebhookIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isBlockedWebhookAddr(addr)
+}
+
+func validateWebhookURL(raw string) (*url.URL, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return nil, errors.New("Webhook URL 必须以 http:// 或 https:// 开头")
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed == nil {
+		return nil, fmt.Errorf("Webhook URL 格式无效：%w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return nil, errors.New("Webhook URL 必须以 http:// 或 https:// 开头")
+	}
+	host := strings.TrimSpace(parsed.Hostname())
+	if strings.TrimSpace(parsed.Host) == "" || host == "" {
+		return nil, errors.New("Webhook URL 缺少有效主机地址")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && isBlockedWebhookAddr(addr) {
+		return nil, errBlockedWebhookTarget
+	}
+	return parsed, nil
+}
+
+func webhookSafeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, addr string, _ syscall.RawConn) error {
+			h, _, sErr := net.SplitHostPort(addr)
+			if sErr != nil {
+				return sErr
+			}
+			parsed, pErr := netip.ParseAddr(h)
+			if pErr != nil || isBlockedWebhookAddr(parsed) {
+				return errBlockedWebhookTarget
+			}
+			return nil
+		},
+	}
+	if addr, pErr := netip.ParseAddr(host); pErr == nil {
+		if isBlockedWebhookAddr(addr) {
+			return nil, errBlockedWebhookTarget
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("无法解析 Webhook 主机地址：%s", host)
+	}
+	for _, ipAddr := range ips {
+		if isBlockedWebhookIP(ipAddr.IP) {
+			return nil, errBlockedWebhookTarget
+		}
+	}
+	var lastErr error
+	for _, ipAddr := range ips {
+		targetHost := ipAddr.IP.String()
+		if ipAddr.Zone != "" {
+			targetHost += "%" + ipAddr.Zone
+		}
+		conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(targetHost, port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, lastErr
+}
+
 func fireAutomationWebhook(ctx context.Context, cb domain.AutomationCallback, rule domain.AutomationRule, run domain.AutomationRun) (int, string, error) {
-	u := strings.TrimSpace(cb.URL)
-	if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) {
-		return 0, "", errors.New("Webhook URL 必须以 http:// 或 https:// 开头")
+	parsedURL, err := validateWebhookURL(cb.URL)
+	if err != nil {
+		return 0, "", err
 	}
 	payload := map[string]any{
 		"event":          "starhelm.automation." + run.Status,
@@ -1376,7 +1545,7 @@ func fireAutomationWebhook(ctx context.Context, cb domain.AutomationCallback, ru
 	rawBody, _ := json.Marshal(payload)
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(rawBody))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, parsedURL.String(), bytes.NewReader(rawBody))
 	if err != nil {
 		return 0, "", err
 	}
@@ -1392,7 +1561,22 @@ func fireAutomationWebhook(ctx context.Context, cb domain.AutomationCallback, ru
 		mac.Write(rawBody)
 		req.Header.Set("X-StarHelm-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.DialContext = webhookSafeDialContext
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err
@@ -1400,6 +1584,9 @@ func fireAutomationWebhook(ctx context.Context, cb domain.AutomationCallback, ru
 	defer resp.Body.Close()
 	respSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 	snippet := strings.TrimSpace(string(respSnippet))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return resp.StatusCode, snippet, fmt.Errorf("Webhook 拒绝跟随重定向 (HTTP %d)", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp.StatusCode, snippet, fmt.Errorf("HTTP %d %s", resp.StatusCode, snippet)
 	}

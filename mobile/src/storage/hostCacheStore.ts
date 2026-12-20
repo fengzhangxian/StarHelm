@@ -34,6 +34,7 @@ export function createHostCacheStore(kv: SimpleKVStorage): HostCacheStore {
   const hostCacheHydrated = new Set<string>();
   const hostCacheInFlight = new Map<string, Promise<HostLocalCache | null>>();
   const hostSliceSerializedMem = new Map<string, string>();
+  const hostSlicePersistedRef = new Map<string, unknown>();
 
   function getRemovalKeys(hostId: string): string[] {
     return [
@@ -55,12 +56,16 @@ export function createHostCacheStore(kv: SimpleKVStorage): HostCacheStore {
       for (const key of Array.from(hostSliceSerializedMem.keys())) {
         if (key.startsWith(prefix)) hostSliceSerializedMem.delete(key);
       }
+      for (const key of Array.from(hostSlicePersistedRef.keys())) {
+        if (key.startsWith(prefix)) hostSlicePersistedRef.delete(key);
+      }
       return;
     }
     hostCacheMem.clear();
     hostCacheHydrated.clear();
     hostCacheInFlight.clear();
     hostSliceSerializedMem.clear();
+    hostSlicePersistedRef.clear();
   }
 
   async function loadHostCache(hostId: string): Promise<HostLocalCache | null> {
@@ -99,7 +104,11 @@ export function createHostCacheStore(kv: SimpleKVStorage): HostCacheStore {
             hostSliceSerializedMem.set(pairs[i + 1][0], raw);
           }
           try {
-            (out as unknown as Record<string, unknown>)[slice] = JSON.parse(raw);
+            const parsedSlice = JSON.parse(raw);
+            (out as unknown as Record<string, unknown>)[slice] = parsedSlice;
+            if (!hostSlicePersistedRef.has(pairs[i + 1][0])) {
+              hostSlicePersistedRef.set(pairs[i + 1][0], parsedSlice);
+            }
           } catch {}
         }
 
@@ -147,6 +156,7 @@ export function createHostCacheStore(kv: SimpleKVStorage): HostCacheStore {
   async function saveHostCache(hostId: string, patch: Partial<HostLocalCache>): Promise<void> {
     if (!hostId || !patch || typeof patch !== 'object') return;
     const now = Date.now();
+    const startClearGen = clearGen;
     const prevMem = hostCacheMem.get(hostId);
     const nextMem: HostLocalCache = { ...(prevMem || { savedAt: now }), ...patch, savedAt: now };
     hostCacheMem.set(hostId, nextMem);
@@ -156,16 +166,23 @@ export function createHostCacheStore(kv: SimpleKVStorage): HostCacheStore {
       if (!(slice in patch)) continue;
       const val = (patch as Record<HostCacheSliceKey, unknown>)[slice];
       if (val === undefined) continue;
-      if (prevMem && (prevMem as unknown as Record<HostCacheSliceKey, unknown>)[slice] === val) {
+      const storageKey = `${KEY_CACHE_SLICE_PREFIX}${hostId}_${slice}`;
+      if (hostSlicePersistedRef.get(storageKey) === val && hostSliceSerializedMem.has(storageKey)) {
         continue;
       }
-      const storageKey = `${KEY_CACHE_SLICE_PREFIX}${hostId}_${slice}`;
       const serialized = JSON.stringify(val);
       if (hostSliceSerializedMem.get(storageKey) === serialized) {
+        hostSlicePersistedRef.set(storageKey, val);
         continue;
       }
-      hostSliceSerializedMem.set(storageKey, serialized);
-      writes.push(kv.setItem(storageKey, serialized));
+      writes.push(
+        kv.setItem(storageKey, serialized).then(() => {
+          if (clearGen === startClearGen) {
+            hostSliceSerializedMem.set(storageKey, serialized);
+            hostSlicePersistedRef.set(storageKey, val);
+          }
+        }),
+      );
     }
 
     if (writes.length > 0) {

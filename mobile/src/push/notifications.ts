@@ -234,16 +234,32 @@ export async function triggerLocalAlertNotification(params: {
   }
 }
 
+export type PushChannel = 'fcm' | 'apns' | 'expo' | 'none';
+
+export interface RegisterPushDeps {
+  platformOS?: string;
+  notifications?: Pick<
+    typeof ExpoNotifications,
+    'getPermissionsAsync' | 'requestPermissionsAsync' | 'getDevicePushTokenAsync' | 'getExpoPushTokenAsync'
+  > | null;
+  ensureChannels?: () => Promise<void>;
+}
+
 export async function registerPushTokenWithHost(
-  client: ConnectClient,
+  client: Pick<ConnectClient, 'call'>,
   prefs: NotificationPrefs,
-): Promise<{ token: string; channel: string }> {
-  const platformOS = getPlatformOS();
-  const Notifications = getNotificationsModule();
+  depsOverride?: RegisterPushDeps,
+): Promise<{ token: string; channel: PushChannel }> {
+  const platformOS = depsOverride?.platformOS ?? getPlatformOS();
+  const Notifications =
+    depsOverride && 'notifications' in depsOverride
+      ? depsOverride.notifications
+      : getNotificationsModule();
+  const ensureChannels = depsOverride?.ensureChannels ?? ensureNotificationChannels;
   let token = '';
-  let channel = platformOS === 'ios' ? 'apns' : platformOS === 'android' ? 'fcm' : 'none';
+  let channel: PushChannel = 'none';
   if (platformOS !== 'web' && Notifications) {
-    await ensureNotificationChannels();
+    await ensureChannels();
     try {
       const perm = await Notifications.getPermissionsAsync();
       let status = perm.status;
@@ -254,32 +270,45 @@ export async function registerPushTokenWithHost(
       if (status === 'granted') {
         if (platformOS === 'android') {
           const devTok = await Notifications.getDevicePushTokenAsync().catch(() => null);
-          if (devTok?.data) {
-            token = String(devTok.data);
+          const rawDev = devTok?.data ? String(devTok.data).trim() : '';
+          if (rawDev) {
+            token = rawDev;
             channel = 'fcm';
           } else {
             const expTok = await Notifications.getExpoPushTokenAsync().catch(() => null);
-            if (expTok?.data) token = expTok.data;
+            const rawExp = expTok?.data ? String(expTok.data).trim() : '';
+            if (rawExp) {
+              token = rawExp;
+              channel = 'expo';
+            }
           }
         } else {
           const expTok = await Notifications.getExpoPushTokenAsync().catch(() => null);
-          if (expTok?.data) {
-            token = expTok.data;
+          const rawExp = expTok?.data ? String(expTok.data).trim() : '';
+          if (rawExp) {
+            token = rawExp;
+            channel = 'expo';
           } else {
             const devTok = await Notifications.getDevicePushTokenAsync().catch(() => null);
-            if (devTok?.data) token = String(devTok.data);
+            const rawDev = devTok?.data ? String(devTok.data).trim() : '';
+            if (rawDev) {
+              token = rawDev;
+              channel = platformOS === 'ios' ? 'apns' : 'fcm';
+            }
           }
         }
       }
     } catch {
+      token = '';
       channel = 'none';
     }
   }
 
+  const effectiveChannel: PushChannel = token ? channel : 'none';
   await client.call('mobile.registerPush', {
     pushToken: token,
     platform: platformOS === 'ios' ? 'ios' : platformOS === 'android' ? 'android' : 'web',
-    pushChannel: token ? channel : 'none',
+    pushChannel: effectiveChannel,
     notifyCheckpoint: prefs.notifyCheckpoint,
     notifyDone: prefs.notifyDone,
     notifyCodeReview: prefs.notifyCodeReview,
@@ -287,7 +316,7 @@ export async function registerPushTokenWithHost(
     dndEnd: prefs.dndEnd,
   });
 
-  return { token, channel };
+  return { token, channel: effectiveChannel };
 }
 
 export function subscribeNotificationReceived(

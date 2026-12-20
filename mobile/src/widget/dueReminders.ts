@@ -127,6 +127,7 @@ async function runSyncLocalDueReminders(
   const desired: Array<{
     id: string;
     taskId: string;
+    syncKey: string;
     title: string;
     body: string;
     triggerAt: Date;
@@ -153,6 +154,7 @@ async function runSyncLocalDueReminders(
     desired.push({
       id: `${DUE_PREFIX}${t.id}`,
       taskId: t.id,
+      syncKey: String(t.syncKey || '').trim(),
       title: t.title,
       body: `${t.title}${meta.label ? `（${meta.label}）` : ''}`,
       triggerAt,
@@ -166,7 +168,7 @@ async function runSyncLocalDueReminders(
   const sig =
     normHostId +
     '|' +
-    top.map(x => `${x.id}@${x.triggerMinute}:${x.body}`).join('|');
+    top.map(x => `${x.id}@${x.triggerMinute}:${x.syncKey}:${x.body}`).join('|');
   if (sig === lastScheduledSig) return;
 
   try {
@@ -196,7 +198,13 @@ async function runSyncLocalDueReminders(
         const prevMin = extractScheduledTriggerMinute(prev);
         const prevBody = String(prev.content?.body || '');
         const prevHostId = String(prev.content?.data?.hostId || '');
-        if (prevMin === entry.triggerMinute && prevBody === entry.body && prevHostId === normHostId) {
+        const prevSyncKey = String(prev.content?.data?.syncKey || '');
+        if (
+          prevMin === entry.triggerMinute &&
+          prevBody === entry.body &&
+          prevHostId === normHostId &&
+          prevSyncKey === entry.syncKey
+        ) {
           // Exact match already scheduled — skip cancel + re-schedule IPC completely!
           continue;
         }
@@ -211,9 +219,15 @@ async function runSyncLocalDueReminders(
       }
     }
 
+    let allOk = true;
+
     if (toCancel.length > 0) {
       await Promise.all(
-        toCancel.map(id => notif.cancelScheduledNotificationAsync(id).catch(() => {})),
+        toCancel.map(id =>
+          notif.cancelScheduledNotificationAsync(id).catch(() => {
+            allOk = false;
+          }),
+        ),
       );
     }
 
@@ -233,6 +247,7 @@ async function runSyncLocalDueReminders(
                   hostId: normHostId,
                   targetType: 'task',
                   targetId: entry.taskId,
+                  syncKey: entry.syncKey,
                   triggerMinute: entry.triggerMinute,
                 },
               },
@@ -242,12 +257,16 @@ async function runSyncLocalDueReminders(
                 ...(platformOS === 'android' ? { channelId } : {}),
               },
             })
-            .catch(() => {}),
+            .catch(() => {
+              allOk = false;
+            }),
         ),
       );
     }
 
-    lastScheduledSig = sig;
+    if (allOk) {
+      lastScheduledSig = sig;
+    }
   } catch {
     // Best-effort local notification scheduling
   }

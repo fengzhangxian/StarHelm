@@ -108,18 +108,14 @@ func run(args []string) error {
 	if waitRelaunch {
 		deadline := time.Now().Add(15 * time.Second)
 		for {
-			single, alreadyRunning, err = desktop.AcquireSingleInstanceWithOptions(root, func() {
-				ctrl.ShowAndFocus()
-			}, true)
+			single, alreadyRunning, err = desktop.AcquireSingleInstanceWithWake(root, ctrl.ShowAndFocus, true)
 			if err != nil || !alreadyRunning || time.Now().After(deadline) {
 				break
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
 	} else {
-		single, alreadyRunning, err = desktop.AcquireSingleInstance(root, func() {
-			ctrl.ShowAndFocus()
-		})
+		single, alreadyRunning, err = desktop.AcquireSingleInstanceWithWake(root, ctrl.ShowAndFocus, false)
 	}
 	if err != nil {
 		return err
@@ -439,12 +435,17 @@ func run(args []string) error {
 			Width:           wCfg.Width,
 			Height:          wCfg.Height,
 			HasBounds:       wCfg.HasBounds,
-			CreateX:         wCfg.CreateX,
-			CreateY:         wCfg.CreateY,
-			CreateWidth:     wCfg.CreateWidth,
-			CreateHeight:    wCfg.CreateHeight,
-			HasCreateBounds: wCfg.HasCreateBounds,
-			ColorMode:       cfg.ColorMode,
+			CreateX:           wCfg.CreateX,
+			CreateY:           wCfg.CreateY,
+			CreateWidth:       wCfg.CreateWidth,
+			CreateHeight:      wCfg.CreateHeight,
+			HasCreateBounds:   wCfg.HasCreateBounds,
+			DispatchX:         wCfg.DispatchX,
+			DispatchY:         wCfg.DispatchY,
+			DispatchWidth:     wCfg.DispatchWidth,
+			DispatchHeight:    wCfg.DispatchHeight,
+			HasDispatchBounds: wCfg.HasDispatchBounds,
+			ColorMode:         cfg.ColorMode,
 		},
 		OnSyncTray: func() { sched.SyncSources(ctx) },
 		OnToggleDND: func() {

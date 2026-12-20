@@ -657,7 +657,7 @@ func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult,
 		if err != nil {
 			return ApplyResult{}, err
 		}
-		exePath = filepath.Clean(exePath)
+		exePath = resolvePortableExePath(exePath)
 		newExePath := exePath + ".new"
 		if err := extractSingleExeFromZip(dstPath, newExePath); err != nil {
 			return ApplyResult{}, err
@@ -749,13 +749,38 @@ func escapeCmdPercent(s string) string {
 	return strings.ReplaceAll(s, "%", "%%")
 }
 
+func resolvePortableExePath(exePath string) string {
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && strings.TrimSpace(resolved) != "" {
+		exePath = resolved
+	}
+	return filepath.Clean(exePath)
+}
+
+func sanitizePortableDataDir(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = filepath.Clean(s)
+	// Trim trailing backslashes on non-root Windows paths so closing quotes are never escaped in CRT argv parsing.
+	for len(s) > 1 && strings.HasSuffix(s, `\`) {
+		if len(s) == 3 && s[1] == ':' {
+			break
+		}
+		s = strings.TrimSuffix(s, `\`)
+	}
+	return s
+}
+
 func extractPortableRelaunchArgs(args []string) []string {
 	var out []string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--data-dir":
-			if i+1 < len(args) && strings.TrimSpace(args[i+1]) != "" {
-				out = append(out, "--data-dir", args[i+1])
+			if i+1 < len(args) {
+				if cleanDir := sanitizePortableDataDir(args[i+1]); cleanDir != "" {
+					out = append(out, "--data-dir", cleanDir)
+				}
 				i++
 			}
 		case "--no-autostart-sync":
@@ -774,7 +799,31 @@ func formatCmdLaunchArgs(args []string) string {
 		if strings.TrimSpace(a) == "" {
 			continue
 		}
-		safe := escapeCmdPercent(strings.ReplaceAll(a, `"`, `\"`))
+		var arg strings.Builder
+		slashes := 0
+		for i := 0; i < len(a); i++ {
+			switch a[i] {
+			case '\\':
+				slashes++
+			case '"':
+				for j := 0; j < slashes*2+1; j++ {
+					arg.WriteByte('\\')
+				}
+				arg.WriteByte('"')
+				slashes = 0
+			default:
+				for j := 0; j < slashes; j++ {
+					arg.WriteByte('\\')
+				}
+				slashes = 0
+				arg.WriteByte(a[i])
+			}
+		}
+		// Double trailing backslashes (e.g. drive root C:\ -> C:\\) so Windows CRT argv parsing never escapes the closing quote.
+		for j := 0; j < slashes*2; j++ {
+			arg.WriteByte('\\')
+		}
+		safe := escapeCmdPercent(arg.String())
 		b.WriteByte(' ')
 		b.WriteByte('"')
 		b.WriteString(safe)
@@ -814,6 +863,7 @@ ping -n 2 127.0.0.1 >nul
 goto swaploop
 :rollback
 if not exist "%s" if exist "%s" move /y "%s" "%s" >nul 2>&1
+if exist "%s" del /f /q "%s" >nul 2>&1
 goto finish
 :swapped
 if exist "%s" if exist "%s" del /f /q "%s" >nul 2>&1
@@ -828,6 +878,7 @@ del /f /q "%%~f0" >nul 2>&1
 		newEsc, newEsc, exeEsc,
 		newEsc, exeEsc,
 		exeEsc, oldExePath, oldExePath, exeEsc,
+		newEsc, newEsc,
 		exeEsc, oldExePath, oldExePath,
 		exeEsc, exeEsc, extraArgs,
 	)

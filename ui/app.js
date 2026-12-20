@@ -2667,6 +2667,9 @@
     const modalOp = modalGlassActive
       ? (isLight ? Math.max(0.76, Math.min(0.93, op * 0.50 + 0.44)) : Math.max(0.70, Math.min(0.90, op * 0.52 + 0.38)))
       : 1;
+    const popOp = modalGlassActive
+      ? (isLight ? Math.max(0.92, Math.min(0.97, op * 0.10 + 0.86)) : Math.max(0.89, Math.min(0.96, op * 0.14 + 0.80)))
+      : 1;
     // .session-bar sits inside .main-stage, so keep it a subtle tint when glass is enabled (no double-stacking!).
     const barOp = glassEnabled ? (op === 0 ? 0.04 : Math.min(0.32, pChrome * 0.24 + 0.04)) : 0.96;
     // Live Terminal adapts naturally to both Dark and Light themes without stacking an opaque sheet over .main-stage!
@@ -2720,6 +2723,7 @@
     const surfPanelTint = `rgba(${tk.panelRgb}, ${panelTintOp.toFixed(3)})`;
     const surfBar = `rgba(${tk.panelRgb}, ${barOp.toFixed(3)})`;
     const surfModal = modalGlassActive ? `rgba(${tk.elevRgb}, ${modalOp.toFixed(3)})` : `rgb(${tk.elevRgb})`;
+    const surfPop = modalGlassActive ? `rgba(${tk.elevRgb}, ${popOp.toFixed(3)})` : `rgb(${tk.elevRgb})`;
     const surfNav = modalGlassActive ? `rgba(${tk.railRgb}, ${Math.min(0.95, modalOp * 0.90).toFixed(3)})` : `rgb(${tk.railRgb})`;
     const surfModalFt = modalGlassActive ? `rgba(${tk.panelRgb}, ${Math.min(0.92, modalOp * 0.72).toFixed(3)})` : `rgb(${tk.panelRgb})`;
     const surfCard = `rgba(${tk.panelRgb}, ${cardOp.toFixed(3)})`;
@@ -2776,6 +2780,7 @@
   --surf-panel-tint: ${surfPanelTint};
   --surf-bar: ${surfBar};
   --surf-modal: ${surfModal};
+  --surf-pop: ${surfPop};
   --surf-nav: ${surfNav};
   --surf-modal-ft: ${surfModalFt};
   --surf-card: ${surfCard};
@@ -2811,7 +2816,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 .term-table-block { background: ${surfTermSub}; }
 .term-tui-panel, .t3-code-wrap { background: ${surfTermPanel}; }
 .action-card { background: ${surfCard}; }
-.modal-box, .dock-sheet, .term-slash-menu, .inline-pop, .mention-popover, #activityPop, .activity-pop, #sbMorePortal, .sb-more-menu, #taskCtxMenu, #globalCtxMenu, .ctx-menu, .sh-sel-pop, .sh-combo-pop { background: ${surfModal}; -webkit-backdrop-filter: ${modalBlurCss}; backdrop-filter: ${modalBlurCss}; }
+.modal-box, .dock-sheet { background: ${surfModal}; -webkit-backdrop-filter: ${modalBlurCss}; backdrop-filter: ${modalBlurCss}; }
+.term-slash-menu, .inline-pop, .mention-popover, #activityPop, .activity-pop, #sbMorePortal, .sb-more-menu, #taskCtxMenu, #globalCtxMenu, .ctx-menu, .sh-sel-pop, .sh-combo-pop, .dtp-pop, .sh-quick-pop, .accent-pop, .sm-rel-float-menu, .sm-rel-extract-pop, .sm-rel-pipe-pop { background: ${surfPop}; -webkit-backdrop-filter: ${modalBlurCss}; backdrop-filter: ${modalBlurCss}; }
 .md-hover-tip, .toast, .incoming-toast, .scroll-bottom-btn, .df-card { background: rgb(${tk.elevRgb}); backdrop-filter: none; }
 .settings-nav { background: ${surfNav}; }
 .modal-ft, .it-ft { background: ${surfModalFt}; }

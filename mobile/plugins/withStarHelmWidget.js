@@ -2661,7 +2661,28 @@ object StarHelmWidgetStore {
         return emptyMap()
     }
 
-    fun normalizeLocalFilePath(src: String): String? {
+    private fun isInsideAllowedLocalDir(context: Context, canonicalPath: String): Boolean {
+        val allowedRoots = ArrayList<String>(2)
+        try {
+            val cacheRoot = context.cacheDir?.canonicalPath
+            if (!cacheRoot.isNullOrBlank()) allowedRoots.add(cacheRoot)
+        } catch (_: Exception) {
+        }
+        try {
+            val filesRoot = context.filesDir?.canonicalPath
+            if (!filesRoot.isNullOrBlank()) allowedRoots.add(filesRoot)
+        } catch (_: Exception) {
+        }
+        for (root in allowedRoots) {
+            val prefix = if (root.endsWith(File.separator)) root else root + File.separator
+            if (canonicalPath.startsWith(prefix)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun normalizeLocalFilePath(context: Context, src: String): String? {
         val raw = src.trim()
         if (raw.isEmpty()) return null
         val candidates = ArrayList<String>(3)
@@ -2699,29 +2720,31 @@ object StarHelmWidgetStore {
             val cleanPath = cand.trim()
             if (cleanPath.isEmpty()) continue
             val f = File(cleanPath)
-            if (f.exists() && f.isFile && f.length() > 0L) return f.absolutePath
+            val canonical = try { f.canonicalPath } catch (_: Exception) { continue }
+            if (!isInsideAllowedLocalDir(context, canonical)) continue
+            if (f.exists() && f.isFile && f.length() > 0L) return canonical
         }
         return null
     }
 
-    fun resolveLocalImagePath(src: String, imageCache: Map<String, String> = emptyMap()): String? {
+    fun resolveLocalImagePath(context: Context, src: String, imageCache: Map<String, String> = emptyMap()): String? {
         val key = src.trim()
         if (key.isEmpty()) return null
         imageCache[key]?.let { cached ->
-            normalizeLocalFilePath(cached)?.let { return it }
+            normalizeLocalFilePath(context, cached)?.let { return it }
         }
         if (key.startsWith("dingtalk-media://", ignoreCase = true)) {
             val mediaId = key.substring("dingtalk-media://".length).trim()
             if (mediaId.isNotEmpty()) {
                 imageCache[mediaId]?.let { cached ->
-                    normalizeLocalFilePath(cached)?.let { return it }
+                    normalizeLocalFilePath(context, cached)?.let { return it }
                 }
                 imageCache["mediaId=\$mediaId"]?.let { cached ->
-                    normalizeLocalFilePath(cached)?.let { return it }
+                    normalizeLocalFilePath(context, cached)?.let { return it }
                 }
             }
         }
-        normalizeLocalFilePath(key)?.let { return it }
+        normalizeLocalFilePath(context, key)?.let { return it }
         return null
     }
 

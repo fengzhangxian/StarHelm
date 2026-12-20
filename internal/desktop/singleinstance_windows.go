@@ -48,24 +48,58 @@ func (s *SingleInstance) SetRPCHandler(fn RPCHandlerFunc) {
 	s.rpcMu.Unlock()
 }
 
-func wakeLoopbackInstance(portFile string, timeout time.Duration) bool {
+type wakeResult int
+
+const (
+	wakeFailed wakeResult = iota
+	wakeOK
+	wakeShuttingDown
+)
+
+func wakeLoopbackInstance(portFile string, timeout time.Duration) wakeResult {
 	b, readErr := os.ReadFile(portFile)
 	if readErr != nil {
-		return false
+		return wakeFailed
 	}
 	addr := strings.TrimSpace(string(b))
 	if !strings.HasPrefix(addr, "127.0.0.1:") {
-		return false
+		return wakeFailed
 	}
 	tr := &http.Transport{Proxy: nil}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Timeout: timeout, Transport: tr}
 	resp, reqErr := client.Post("http://"+addr+"/wake", "text/plain", nil)
 	if reqErr != nil || resp == nil {
-		return false
+		return wakeFailed
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return wakeOK
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return wakeShuttingDown
+	}
+	return wakeFailed
+}
+
+func waitForMutexRelease(mutexName *uint16, maxWait time.Duration) (windows.Handle, error) {
+	deadline := time.Now().Add(maxWait)
+	for {
+		h, err := windows.CreateMutex(nil, false, mutexName)
+		if err == nil && h != 0 {
+			return h, nil
+		}
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return 0, err
+		}
+		if time.Now().After(deadline) {
+			return 0, nil
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
 }
 
 // terminateHungStarHelmByPIDFile terminates a confirmed unresponsive StarHelm.exe zombie process
@@ -111,6 +145,19 @@ func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, boo
 // AcquireSingleInstanceWithOptions acquires the named Windows mutex. When waitOnly is true (used by --wait-relaunch),
 // an existing mutex holder is never poked with /wake or terminated, allowing the exiting instance to finish graceful shutdown.
 func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly bool) (*SingleInstance, bool, error) {
+	var wakeFn func() bool
+	if onWake != nil {
+		wakeFn = func() bool {
+			onWake()
+			return true
+		}
+	}
+	return AcquireSingleInstanceWithWake(dataRoot, wakeFn, waitOnly)
+}
+
+// AcquireSingleInstanceWithWake acquires the named Windows mutex. onWake returns false if the instance is already shutting down,
+// causing /wake to respond 503 Service Unavailable so a newly launched instance waits for lock release instead of exiting into a black hole.
+func AcquireSingleInstanceWithWake(dataRoot string, onWake func() bool, waitOnly bool) (*SingleInstance, bool, error) {
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(dataRoot))))
 	tag := hex.EncodeToString(sum[:8])
 	mutexName, err := windows.UTF16PtrFromString(`Local\StarHelm-SingleInstance-` + tag)
@@ -130,27 +177,51 @@ func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly b
 			return nil, true, nil
 		}
 		// Wake existing instance over direct loopback (no HTTP proxy!)
-		if wakeLoopbackInstance(portFile, 2500*time.Millisecond) {
+		wakeRes := wakeLoopbackInstance(portFile, 2500*time.Millisecond)
+		if wakeRes == wakeOK {
 			return nil, true, nil
 		}
-		// Retry once after brief settle in case existing instance was mid-startup or busy frame
-		time.Sleep(600 * time.Millisecond)
-		if wakeLoopbackInstance(portFile, 2000*time.Millisecond) {
-			return nil, true, nil
+		if wakeRes == wakeFailed {
+			// Retry once after brief settle in case existing instance was mid-startup or busy frame
+			time.Sleep(600 * time.Millisecond)
+			wakeRes = wakeLoopbackInstance(portFile, 2000*time.Millisecond)
+			if wakeRes == wakeOK {
+				return nil, true, nil
+			}
 		}
-		// Existing instance is a confirmed hung/headless zombie: terminate it and reclaim the mutex!
-		if terminateHungStarHelmByPIDFile(pidFile) {
-			for retry := 0; retry < 12; retry++ {
-				h2, err2 := windows.CreateMutex(nil, false, mutexName)
-				if err2 == nil && h2 != 0 {
-					h = h2
-					err = nil
-					break
-				}
+		if wakeRes == wakeShuttingDown {
+			// Existing instance is shutting down (503): wait for graceful mutex release instead of exiting or force-terminating.
+			h2, err2 := waitForMutexRelease(mutexName, 12*time.Second)
+			if err2 != nil {
+				return nil, false, err2
+			}
+			if h2 != 0 {
+				h = h2
+				err = nil
+			}
+		} else {
+			// Check if the previous instance finished releasing the mutex while /wake failed; otherwise terminate hung zombie.
+			if h2, err2 := windows.CreateMutex(nil, false, mutexName); err2 == nil && h2 != 0 {
+				h = h2
+				err = nil
+			} else {
 				if h2 != 0 {
 					_ = windows.CloseHandle(h2)
 				}
-				time.Sleep(200 * time.Millisecond)
+				if terminateHungStarHelmByPIDFile(pidFile) {
+					for retry := 0; retry < 12; retry++ {
+						h2, err2 := windows.CreateMutex(nil, false, mutexName)
+						if err2 == nil && h2 != 0 {
+							h = h2
+							err = nil
+							break
+						}
+						if h2 != 0 {
+							_ = windows.CloseHandle(h2)
+						}
+						time.Sleep(200 * time.Millisecond)
+					}
+				}
 			}
 		}
 		if h == 0 {
@@ -191,8 +262,9 @@ func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly b
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if onWake != nil {
-			onWake()
+		if onWake != nil && !onWake() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
 		w.WriteHeader(http.StatusOK)
 	})
