@@ -780,6 +780,17 @@ func TestBroadcastLiveScreenDeltaMaterializesFullScreenAndSplitAllowlist(t *test
 	})
 	mgr.running = true
 
+	// Attach an active mock mobile WS session to receive streamed task:screen frames.
+	sendCh := make(chan connectproto.MobileWSEvent, 8)
+	mgr.mu.Lock()
+	mgr.sessions["s_screen_test"] = &mobileSession{
+		sessionID: "s_screen_test",
+		role:      PeerRoleMobile,
+		connected: true,
+		wsSendCh:  sendCh,
+	}
+	mgr.mu.Unlock()
+
 	// Simulate desktop emitting a line-delta frame (no "screen" key) -> mobile MUST receive full materialized screen!
 	mgr.BroadcastDesktopEvent("task:screen", map[string]any{
 		"taskId":    "t_live",
@@ -790,13 +801,20 @@ func TestBroadcastLiveScreenDeltaMaterializesFullScreenAndSplitAllowlist(t *test
 	})
 	mgr.flushCoalescedTerminalEvents()
 
-	mgr.evMu.Lock()
-	if len(mgr.evRing) != 1 {
-		mgr.evMu.Unlock()
-		t.Fatalf("expected 1 coalesced event in evRing, got %d", len(mgr.evRing))
+	var ev connectproto.MobileWSEvent
+	select {
+	case ev = <-sendCh:
+	default:
+		t.Fatal("expected materialized task:screen event streamed to active mobile session")
 	}
-	ev := mgr.evRing[0].event
+
+	// Verify task:screen does NOT pollute evRing.
+	mgr.evMu.Lock()
+	ringLen := len(mgr.evRing)
 	mgr.evMu.Unlock()
+	if ringLen != 0 {
+		t.Fatalf("expected evRing to stay empty for ephemeral task:screen frames, got %d", ringLen)
+	}
 
 	mp, ok := ev.Payload.(map[string]any)
 	if !ok {
@@ -813,9 +831,12 @@ func TestBroadcastLiveScreenDeltaMaterializesFullScreenAndSplitAllowlist(t *test
 	})
 	mgr.flushCoalescedTerminalEvents()
 
-	mgr.evMu.Lock()
-	ev2 := mgr.evRing[len(mgr.evRing)-1].event
-	mgr.evMu.Unlock()
+	var ev2 connectproto.MobileWSEvent
+	select {
+	case ev2 = <-sendCh:
+	default:
+		t.Fatal("expected normalized burst task:screen event streamed to active mobile session")
+	}
 	mp2, ok := ev2.Payload.(map[string]any)
 	if !ok || mp2["screen"] != "burst-screen-content" || mp2["taskId"] != "t_burst" {
 		t.Fatalf("expected normalized map[string]string screen event, got %#v", ev2.Payload)

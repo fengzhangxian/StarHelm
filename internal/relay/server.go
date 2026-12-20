@@ -26,10 +26,13 @@ import (
 )
 
 const (
-	MaxConcurrentStreamsPerHost = 32
+	MaxConcurrentStreamsPerHost        = 32
+	MaxConcurrentControlStreamsPerHost = 64
+	MaxConcurrentPushDispatches        = 32
 	PairRateLimitPerMin         = 5
 	RoutesRateLimitPerMin       = 30
 	AdminAuthFailLimitPerMin    = 10
+	rateLimiterSweepIntervalMs  = 30_000
 )
 
 // ServerConfig configures the StarHelm Connect relay server and optional blind mailbox / admin console.
@@ -76,6 +79,7 @@ type hostSession struct {
 	session    *yamux.Session
 	proxy      *httputil.ReverseProxy
 	sem        chan struct{}
+	ctrlSem    chan struct{}
 
 	mu              sync.RWMutex
 	hostName        string
@@ -120,10 +124,26 @@ func (h *hostSession) verifyPairWindow(nowMs int64, devicePubB64 string, tsMs in
 }
 
 type rateLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	buckets map[string][]int64
+	mu          sync.Mutex
+	limit       int
+	window      time.Duration
+	buckets     map[string][]int64
+	lastSweepMs int64
+}
+
+func (rl *rateLimiter) maybeSweepLocked(nowMs, cutoff int64) {
+	if len(rl.buckets) <= 4096 {
+		return
+	}
+	if rl.lastSweepMs > 0 && nowMs-rl.lastSweepMs < rateLimiterSweepIntervalMs {
+		return
+	}
+	rl.lastSweepMs = nowMs
+	for k, v := range rl.buckets {
+		if len(v) == 0 || v[len(v)-1] < cutoff {
+			delete(rl.buckets, k)
+		}
+	}
 }
 
 func newRateLimiter(limit int, window time.Duration) *rateLimiter {
@@ -166,13 +186,7 @@ func (rl *rateLimiter) Record(key string, nowMs int64) {
 	}
 	kept = append(kept, nowMs)
 	rl.buckets[key] = kept
-	if len(rl.buckets) > 4096 {
-		for k, v := range rl.buckets {
-			if len(v) == 0 || v[len(v)-1] < cutoff {
-				delete(rl.buckets, k)
-			}
-		}
-	}
+	rl.maybeSweepLocked(nowMs, cutoff)
 }
 
 func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
@@ -192,13 +206,7 @@ func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
 	}
 	kept = append(kept, nowMs)
 	rl.buckets[key] = kept
-	if len(rl.buckets) > 4096 {
-		for k, v := range rl.buckets {
-			if len(v) == 0 || v[len(v)-1] < cutoff {
-				delete(rl.buckets, k)
-			}
-		}
-	}
+	rl.maybeSweepLocked(nowMs, cutoff)
 	return true
 }
 
@@ -208,6 +216,7 @@ type Server struct {
 	cfg           ServerConfig
 	startedAt     time.Time
 	push          *PushDispatcher
+	pushSem       chan struct{}
 	replay        *connectproto.ReplayGuard
 	pairRL        *rateLimiter
 	routesRL      *rateLimiter
@@ -271,6 +280,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg:           cfg,
 		startedAt:     nowFn(),
 		push:          pd,
+		pushSem:       make(chan struct{}, MaxConcurrentPushDispatches),
 		replay:        connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
 		pairRL:        newRateLimiter(PairRateLimitPerMin, time.Minute),
 		routesRL:      newRateLimiter(RoutesRateLimitPerMin, time.Minute),
@@ -382,12 +392,21 @@ func (h *hostSession) adminSummary(now time.Time, nowMs int64) AdminHostSummary 
 	}
 }
 
-// Close stops optional background workers (such as the blind mailbox lease sweeper).
+// Close stops optional background workers (such as the blind mailbox lease sweeper)
+// and flushes/closes persistent WAL handles cleanly.
 func (s *Server) Close() error {
-	if s.syncStore != nil {
-		return s.syncStore.Close()
+	var firstErr error
+	if s.adminAuth != nil {
+		if err := s.adminAuth.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if s.syncStore != nil {
+		if err := s.syncStore.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // SetPushObserver registers an optional callback (used in integration tests).
@@ -574,13 +593,22 @@ func (s *Server) handleHostConnect(w http.ResponseWriter, r *http.Request) {
 	s.registerHost(hs)
 	defer s.unregisterHost(hs)
 
-	// 3) Accept control stream(s) opened by Desktop (sync_state, push_dispatch, ping).
+	// 3) Accept control stream(s) opened by Desktop (sync_state, push_dispatch, ping),
+	// capped per host session to prevent unbounded goroutine fan-out.
 	for {
 		stream, err := ySess.AcceptStream()
 		if err != nil {
 			return
 		}
-		go s.serveHostControlStream(hs, stream)
+		select {
+		case hs.ctrlSem <- struct{}{}:
+			go func(st *yamux.Stream) {
+				defer func() { <-hs.ctrlSem }()
+				s.serveHostControlStream(hs, st)
+			}(stream)
+		default:
+			_ = stream.Close()
+		}
 	}
 }
 
@@ -630,6 +658,7 @@ func (s *Server) newHostSession(hostID string, pub ed25519.PublicKey, hostName s
 		session:        ySess,
 		proxy:          rp,
 		sem:            make(chan struct{}, MaxConcurrentStreamsPerHost),
+		ctrlSem:        make(chan struct{}, MaxConcurrentControlStreamsPerHost),
 		authorizedPubs: make(map[string]struct{}),
 		connectedAt:    s.nowFn(),
 	}
@@ -719,19 +748,27 @@ func (s *Server) serveHostControlStream(hs *hostSession, stream net.Conn) {
 			if fnPtr := s.onPushFn.Load(); fnPtr != nil && *fnPtr != nil {
 				(*fnPtr)(pReq)
 			}
-			go func(req connectproto.RelayPushDispatchRequest) {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				if err := s.push.Dispatch(ctx, req); err != nil {
-					s.connectErrors.Inc(s.nowFn())
-					ch := req.PushChannel
-					if ch == "" {
-						ch = "push"
+			select {
+			case s.pushSem <- struct{}{}:
+				go func(req connectproto.RelayPushDispatchRequest) {
+					defer func() { <-s.pushSem }()
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					if err := s.push.Dispatch(ctx, req); err != nil {
+						s.connectErrors.Inc(s.nowFn())
+						ch := req.PushChannel
+						if ch == "" {
+							ch = "push"
+						}
+						s.runtimeEvents.Record("error", "push", ch, "push_failed",
+							fmt.Sprintf("Push dispatch failed for host %s: %v", req.HostID, err))
 					}
-					s.runtimeEvents.Record("error", "push", ch, "push_failed",
-						fmt.Sprintf("Push dispatch failed for host %s: %v", req.HostID, err))
-				}
-			}(pReq)
+				}(pReq)
+			default:
+				s.connectErrors.Inc(s.nowFn())
+				s.runtimeEvents.Record("warn", "push", "push", "push_saturated",
+					fmt.Sprintf("Push dispatch dropped for host %s: concurrency limit (%d) reached", pReq.HostID, MaxConcurrentPushDispatches))
+			}
 		}
 	}
 }
@@ -908,11 +945,15 @@ func (s *Server) verifyPairEdgeHeaders(r *http.Request, hostID string, hs *hostS
 	if err != nil || devPub == "" || proof == "" {
 		return errors.New("missing pair edge headers")
 	}
-	if err := s.replay.CheckAt(s.nowMs(), tsMs, "pair:"+hostID+":"+nonce); err != nil {
+	nowMs := s.nowMs()
+	if err := s.replay.ValidateClock(nowMs, tsMs); err != nil {
 		return err
 	}
-	if !hs.verifyPairWindow(s.nowMs(), devPub, tsMs, nonce, proof) {
+	if !hs.verifyPairWindow(nowMs, devPub, tsMs, nonce, proof) {
 		return errors.New("invalid or expired pair proof")
+	}
+	if err := s.replay.CheckAt(nowMs, tsMs, "pair:"+hostID+":"+nonce); err != nil {
+		return err
 	}
 	return nil
 }
@@ -934,7 +975,8 @@ func (s *Server) verifyEdgeAuthHeaders(r *http.Request, hostID string, hs *hostS
 	if err != nil || devPub == "" || sig == "" {
 		return "", errors.New("missing edge auth headers")
 	}
-	if err := s.replay.CheckAt(s.nowMs(), tsMs, "edge:"+hostID+":"+nonce); err != nil {
+	nowMs := s.nowMs()
+	if err := s.replay.ValidateClock(nowMs, tsMs); err != nil {
 		return "", err
 	}
 	pubBytes, err := connectproto.DecodeB64(devPub)
@@ -946,6 +988,9 @@ func (s *Server) verifyEdgeAuthHeaders(r *http.Request, hostID string, hs *hostS
 	}
 	if hs != nil && !hs.isDeviceAuthorized(devPub) {
 		return "", errors.New("device not authorized for host")
+	}
+	if err := s.replay.CheckAt(nowMs, tsMs, "edge:"+hostID+":"+nonce); err != nil {
+		return "", err
 	}
 	return devPub, nil
 }

@@ -51,17 +51,20 @@ type mcpClient interface {
 
 type stdioMCPClient struct {
 	cfg     domain.MCPServerConfig
+	ctx     context.Context
+	cancel  context.CancelFunc
 	proc    *sysutil.HiddenStreamProcess
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   map[string]chan mcpRPCFrame
-	closed    atomic.Bool
-	procMu    sync.Mutex
-	procDone  bool
-	closeOnce sync.Once
+	pendingMu       sync.Mutex
+	pending         map[string]chan mcpRPCFrame
+	closed          atomic.Bool
+	procMu          sync.Mutex
+	procWaitStarted bool
+	procDone        bool
+	closeOnce       sync.Once
 }
 
 func newStdioMCPClient(cfg domain.MCPServerConfig) (*stdioMCPClient, error) {
@@ -75,8 +78,10 @@ func newStdioMCPClient(cfg domain.MCPServerConfig) (*stdioMCPClient, error) {
 			env = append(env, k+"="+v)
 		}
 	}
-	proc, err := sysutil.StartHiddenProcess(context.Background(), cfg.Command, cfg.Args, "", env)
+	ctx, cancel := context.WithCancel(context.Background())
+	proc, err := sysutil.StartHiddenProcess(ctx, cfg.Command, cfg.Args, "", env)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("启动 MCP(%s) 失败: %w", cfg.Name, err)
 	}
 	if proc.Stderr != nil {
@@ -86,6 +91,8 @@ func newStdioMCPClient(cfg domain.MCPServerConfig) (*stdioMCPClient, error) {
 	}
 	c := &stdioMCPClient{
 		cfg:     cfg,
+		ctx:     ctx,
+		cancel:  cancel,
 		proc:    proc,
 		stdin:   proc.Stdin,
 		pending: make(map[string]chan mcpRPCFrame),
@@ -103,8 +110,12 @@ func (c *stdioMCPClient) readLoop(r io.Reader) {
 			delete(c.pending, k)
 		}
 		c.pendingMu.Unlock()
-		if c.proc != nil {
-			_ = c.proc.Wait()
+		c.procMu.Lock()
+		c.procWaitStarted = true
+		proc := c.proc
+		c.procMu.Unlock()
+		if proc != nil {
+			_ = proc.Wait()
 		}
 		c.procMu.Lock()
 		c.procDone = true
@@ -120,21 +131,30 @@ func (c *stdioMCPClient) readLoop(r io.Reader) {
 		if err := json.Unmarshal([]byte(line), &frame); err != nil {
 			return
 		}
-		// Only route client-request responses (Method == "" && non-empty ID); reply -32601 to server requests.
+		// Only route client-request responses (Method == "" && non-empty ID); reply -32601 asynchronously
+		// so readLoop never blocks on c.stdin.Write (which can deadlock when pipe buffers fill).
 		if frame.Method != "" {
 			if len(frame.ID) > 0 {
-				if payload, err := json.Marshal(mcpRPCFrame{
-					JSONRPC: "2.0",
-					ID:      frame.ID,
-					Error:   &acpRPCError{Code: -32601, Message: "method not supported by StarHelm MCP client"},
-				}); err == nil {
+				idCopy := append(json.RawMessage(nil), frame.ID...)
+				go func(id json.RawMessage) {
+					if c.closed.Load() {
+						return
+					}
+					payload, err := json.Marshal(mcpRPCFrame{
+						JSONRPC: "2.0",
+						ID:      id,
+						Error:   &acpRPCError{Code: -32601, Message: "method not supported by StarHelm MCP client"},
+					})
+					if err != nil {
+						return
+					}
 					payload = append(payload, '\n')
 					c.writeMu.Lock()
-					if c.stdin != nil {
+					if !c.closed.Load() && c.stdin != nil {
 						_, _ = c.stdin.Write(payload)
 					}
 					c.writeMu.Unlock()
-				}
+				}(idCopy)
 			}
 			return
 		}
@@ -262,13 +282,15 @@ func (c *stdioMCPClient) CallTool(ctx context.Context, name string, args map[str
 func (c *stdioMCPClient) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		// Terminate child process FIRST so any blocked stdin.Write holding c.writeMu unblocks with EPIPE.
+		if c.cancel != nil {
+			c.cancel()
+		}
+		// Serialize proc.Kill() under c.procMu so Kill() never races with proc.Wait().
 		c.procMu.Lock()
-		done := c.procDone
-		c.procMu.Unlock()
-		if !done && c.proc != nil {
+		if !c.procDone && !c.procWaitStarted && c.proc != nil {
 			_ = c.proc.Kill()
 		}
+		c.procMu.Unlock()
 		c.writeMu.Lock()
 		if c.stdin != nil {
 			_ = c.stdin.Close()

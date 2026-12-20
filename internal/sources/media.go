@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +56,106 @@ var (
 			IdleConnTimeout:     60 * time.Second,
 		},
 	}
+
+	mediaPruneMu      sync.Mutex
+	mediaPruneLastRun = map[string]time.Time{}
 )
+
+const (
+	mediaPruneInterval = 30 * time.Minute
+	mediaPruneMaxBytes = 500 * 1024 * 1024 // 500 MB cap
+	mediaPruneMaxAge   = 30 * 24 * time.Hour
+)
+
+// pruneMediaDirLazy runs bounded eviction on mediaDir at most once every 30 minutes
+// so downloaded media storage cannot grow unboundedly over long uptime.
+func pruneMediaDirLazy(mediaDir string) {
+	dir := filepath.Clean(strings.TrimSpace(mediaDir))
+	if dir == "" || dir == "." {
+		return
+	}
+	now := time.Now()
+	mediaPruneMu.Lock()
+	if last, ok := mediaPruneLastRun[dir]; ok && now.Sub(last) < mediaPruneInterval {
+		mediaPruneMu.Unlock()
+		return
+	}
+	if len(mediaPruneLastRun) > 512 {
+		clear(mediaPruneLastRun)
+	}
+	mediaPruneLastRun[dir] = now
+	mediaPruneMu.Unlock()
+	_ = pruneMediaDir(dir, mediaPruneMaxBytes, mediaPruneMaxAge, now)
+}
+
+func pruneMediaDir(mediaDir string, maxBytes int64, maxAge time.Duration, now time.Time) int {
+	type mediaFile struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var files []mediaFile
+	var totalBytes int64
+	cutoff := now.Add(-maxAge)
+	recentGuard := now.Add(-time.Minute)
+
+	_ = filepath.WalkDir(mediaDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		low := strings.ToLower(d.Name())
+		if strings.HasPrefix(d.Name(), ".") || strings.HasSuffix(low, ".tmp") || strings.HasSuffix(low, ".part") {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil || info.IsDir() {
+			return nil
+		}
+		files = append(files, mediaFile{
+			path:    p,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+		totalBytes += info.Size()
+		return nil
+	})
+
+	if len(files) == 0 {
+		return 0
+	}
+	removed := 0
+	kept := files[:0]
+	// Pass 1: evict files older than maxAge.
+	for _, f := range files {
+		if maxAge > 0 && f.modTime.Before(cutoff) {
+			if os.Remove(f.path) == nil {
+				totalBytes -= f.size
+				removed++
+				continue
+			}
+		}
+		kept = append(kept, f)
+	}
+	// Pass 2: if still above maxBytes, evict oldest files first (preserving files modified in last minute).
+	if maxBytes > 0 && totalBytes > maxBytes {
+		sort.Slice(kept, func(i, j int) bool {
+			return kept[i].modTime.Before(kept[j].modTime)
+		})
+		for _, f := range kept {
+			if totalBytes <= maxBytes {
+				break
+			}
+			if !f.modTime.Before(recentGuard) {
+				continue
+			}
+			if os.Remove(f.path) == nil {
+				totalBytes -= f.size
+				removed++
+			}
+		}
+	}
+	return removed
+}
 
 // ExtractYunxiaoFileID extracts a Yunxiao fileIdentifier / fileId / attachmentId from an embedded URL.
 func ExtractYunxiaoFileID(rawURL string) string {
@@ -1378,6 +1478,7 @@ func FetchDingTalkTaskMedia(ctx context.Context, cfg domain.AppSettings, task do
 	dCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	_, _ = sysutil.RunHiddenCombinedOutput(dCtx, st.Path, args, mediaDir, nil)
+	pruneMediaDirLazy(mediaDir)
 
 	return enrichCached(scanLocalMediaDir(mediaDir, "dingtalk")), nil
 }
@@ -1512,6 +1613,7 @@ func DownloadMediaFile(ctx context.Context, rawURL, fileName, bearerToken, targe
 	if ct == "" {
 		ct = mime.TypeByExtension(strings.ToLower(filepath.Ext(dst)))
 	}
+	pruneMediaDirLazy(targetDir)
 	return dst, n, ct, nil
 }
 

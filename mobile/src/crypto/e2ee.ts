@@ -43,25 +43,39 @@ export function utf8ToBytes(s: string): Uint8Array {
   return new Uint8Array(out);
 }
 
-export function bytesToUtf8(b: Uint8Array): string {
-  if (nativeDecoder) return nativeDecoder.decode(b);
-  let out = '';
+export function bytesToUtf8Pure(b: Uint8Array): string {
+  const CHUNK = 8190;
+  const parts: string[] = [];
+  const buf: number[] = [];
   let i = 0;
-  while (i < b.length) {
+  const len = b.length;
+  while (i < len) {
     const c = b[i++];
     if (c < 0x80) {
-      out += String.fromCharCode(c);
-    } else if ((c & 0xe0) === 0xc0 && i < b.length) {
-      out += String.fromCharCode(((c & 0x1f) << 6) | (b[i++] & 0x3f));
-    } else if ((c & 0xf0) === 0xe0 && i + 1 < b.length) {
-      out += String.fromCharCode(((c & 0x0f) << 12) | ((b[i++] & 0x3f) << 6) | (b[i++] & 0x3f));
-    } else if ((c & 0xf8) === 0xf0 && i + 2 < b.length) {
+      buf.push(c);
+    } else if ((c & 0xe0) === 0xc0 && i < len) {
+      buf.push(((c & 0x1f) << 6) | (b[i++] & 0x3f));
+    } else if ((c & 0xf0) === 0xe0 && i + 1 < len) {
+      buf.push(((c & 0x0f) << 12) | ((b[i++] & 0x3f) << 6) | (b[i++] & 0x3f));
+    } else if ((c & 0xf8) === 0xf0 && i + 2 < len) {
       const cp = ((c & 0x07) << 18) | ((b[i++] & 0x3f) << 12) | ((b[i++] & 0x3f) << 6) | (b[i++] & 0x3f);
       const u = cp - 0x10000;
-      out += String.fromCharCode(0xd800 + (u >> 10), 0xdc00 + (u & 0x3ff));
+      buf.push(0xd800 + (u >> 10), 0xdc00 + (u & 0x3ff));
+    }
+    if (buf.length >= CHUNK) {
+      parts.push(String.fromCharCode.apply(null, buf));
+      buf.length = 0;
     }
   }
-  return out;
+  if (buf.length > 0) {
+    parts.push(String.fromCharCode.apply(null, buf));
+  }
+  return parts.length === 1 ? parts[0] : parts.join('');
+}
+
+export function bytesToUtf8(b: Uint8Array): string {
+  if (nativeDecoder) return nativeDecoder.decode(b);
+  return bytesToUtf8Pure(b);
 }
 
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -23,11 +24,13 @@ import (
 )
 
 const (
-	AdminSessionCookieName = "starhelm_admin_session"
-	AdminSessionTTL        = 24 * time.Hour
-	AdminAuditMaxEntries   = 2000
-	RuntimeEventMaxEntries = 500
-	MinAdminPasswordLen    = 8
+	AdminSessionCookieName  = "starhelm_admin_session"
+	AdminSessionTTL         = 24 * time.Hour
+	AdminAuditMaxEntries    = 2000
+	adminAuditWALCompactOps = 256
+	adminSessionPruneGap    = 5 * time.Minute
+	RuntimeEventMaxEntries  = 500
+	MinAdminPasswordLen     = 8
 
 	RoleSuperAdmin = "super_admin"
 	RoleOperator   = "operator"
@@ -319,6 +322,16 @@ func hashAdminPassword(password string) (string, error) {
 	), nil
 }
 
+var dummyPBKDF2Salt = []byte("starhelm-dummy-s")
+
+func dummyVerifyAdminPassword(password string) {
+	iters := adminPBKDF2Iterations
+	if iters < 10000 {
+		iters = 10000
+	}
+	_, _ = pbkdf2.Key(sha256.New, password, dummyPBKDF2Salt, iters, 32)
+}
+
 func verifyAdminPassword(encoded, password string) bool {
 	if encoded == "" || password == "" {
 		return false
@@ -397,11 +410,14 @@ type adminAuthStore struct {
 	dataDir string // optional SyncDataDir; empty => in-memory only
 	nowFn   func() time.Time
 
-	mu       sync.RWMutex
-	roles    map[string]*AdminRole
-	users    map[string]*AdminUser
-	sessions map[string]*adminSession
-	audit    []AdminAuditEntry
+	mu               sync.RWMutex
+	roles            map[string]*AdminRole
+	users            map[string]*AdminUser
+	sessions         map[string]*adminSession
+	lastSessionPrune time.Time
+	audit            []AdminAuditEntry
+	auditWALFile     *os.File
+	auditWALOps      int
 
 	initialUsername  string
 	initialPassword  string
@@ -495,6 +511,30 @@ func (st *adminAuthStore) auditPath() string {
 	return filepath.Join(st.dataDir, "admin", "audit.json")
 }
 
+func (st *adminAuthStore) auditWALPath() string {
+	return filepath.Join(st.dataDir, "admin", "audit.wal")
+}
+
+func (st *adminAuthStore) closeAuditWALFileLocked() {
+	if st.auditWALFile != nil {
+		_ = st.auditWALFile.Close()
+		st.auditWALFile = nil
+	}
+}
+
+func (st *adminAuthStore) Close() error {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.dataDir != "" && st.auditWALOps > 0 {
+		return st.compactAuditLocked()
+	}
+	st.closeAuditWALFileLocked()
+	return nil
+}
+
 func (st *adminAuthStore) loadFromDisk() error {
 	if st.dataDir == "" {
 		return nil
@@ -522,6 +562,26 @@ func (st *adminAuthStore) loadFromDisk() error {
 			}
 			st.audit = af.Entries
 		}
+	}
+	if walRaw, err := os.ReadFile(st.auditWALPath()); err == nil && len(walRaw) > 0 {
+		walCount := 0
+		for _, rawLine := range bytes.Split(walRaw, []byte{'\n'}) {
+			line := bytes.TrimSpace(rawLine)
+			if len(line) == 0 {
+				continue
+			}
+			var entry AdminAuditEntry
+			if err := json.Unmarshal(line, &entry); err != nil || entry.Action == "" {
+				// Ignore truncated/corrupt trailing WAL line cleanly.
+				continue
+			}
+			st.audit = append(st.audit, entry)
+			walCount++
+		}
+		if len(st.audit) > AdminAuditMaxEntries {
+			st.audit = append([]AdminAuditEntry(nil), st.audit[len(st.audit)-AdminAuditMaxEntries:]...)
+		}
+		st.auditWALOps = walCount
 	}
 	return nil
 }
@@ -579,14 +639,58 @@ func (st *adminAuthStore) saveAuditLocked() error {
 	if st.dataDir == "" {
 		return nil
 	}
+	entries := st.audit
+	if len(entries) > AdminAuditMaxEntries {
+		entries = entries[len(entries)-AdminAuditMaxEntries:]
+	}
 	raw, err := json.MarshalIndent(adminAuditPersistFile{
 		Version: 1,
-		Entries: st.audit,
+		Entries: entries,
 	}, "", "  ")
 	if err != nil {
 		return err
 	}
 	return atomicWriteFile(st.auditPath(), raw, 0o600)
+}
+
+func (st *adminAuthStore) compactAuditLocked() error {
+	if st.dataDir == "" {
+		return nil
+	}
+	if err := st.saveAuditLocked(); err != nil {
+		return err
+	}
+	st.closeAuditWALFileLocked()
+	_ = os.Remove(st.auditWALPath())
+	st.auditWALOps = 0
+	return nil
+}
+
+func (st *adminAuthStore) appendAuditWALLocked(entry AdminAuditEntry) error {
+	if st.dataDir == "" {
+		return nil
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	if st.auditWALFile == nil {
+		f, err := os.OpenFile(st.auditWALPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		st.auditWALFile = f
+	}
+	if _, err := st.auditWALFile.Write(line); err != nil {
+		st.closeAuditWALFileLocked()
+		return err
+	}
+	st.auditWALOps++
+	if st.auditWALOps >= adminAuditWALCompactOps {
+		return st.compactAuditLocked()
+	}
+	return nil
 }
 
 func (st *adminAuthStore) InitialCredentials() (username, password string, generated bool) {
@@ -672,19 +776,33 @@ func (st *adminAuthStore) AuthenticateLogin(username, password, ip string) (*adm
 	username = strings.TrimSpace(username)
 	now := st.nowFn().UTC()
 
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
+	st.mu.RLock()
 	u := st.findUserByUsernameLocked(username)
-	if u == nil || !u.Enabled || !verifyAdminPassword(u.PasswordHash, password) {
+	if u == nil || !u.Enabled {
+		st.mu.RUnlock()
+		dummyVerifyAdminPassword(password)
 		return nil, "", errors.New("invalid username or password")
 	}
+	userID := u.ID
+	storedHash := u.PasswordHash
+	st.mu.RUnlock()
 
-	st.pruneExpiredSessionsLocked(now)
+	if !verifyAdminPassword(storedHash, password) {
+		return nil, "", errors.New("invalid username or password")
+	}
 	token, err := connectproto.RandomToken(32)
 	if err != nil {
 		return nil, "", err
 	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	u = st.users[userID]
+	if u == nil || !u.Enabled || u.PasswordHash != storedHash {
+		return nil, "", errors.New("invalid username or password")
+	}
+	st.pruneExpiredSessionsLocked(now)
 	st.sessions[token] = &adminSession{
 		Token:     token,
 		UserID:    u.ID,
@@ -707,10 +825,30 @@ func (st *adminAuthStore) ValidateSession(token string) *adminPrincipal {
 	}
 	now := st.nowFn().UTC()
 
+	// Fast path under RLock when session is valid, sliding TTL does not need advancement,
+	// and periodic expired-session pruning is not yet due.
+	st.mu.RLock()
+	sess, ok := st.sessions[token]
+	if ok && sess != nil && now.Before(sess.ExpiresAt) {
+		u := st.users[sess.UserID]
+		needSlide := sess.ExpiresAt.Sub(now) < AdminSessionTTL-time.Hour
+		needPrune := len(st.sessions) > 1 && (st.lastSessionPrune.IsZero() || now.Sub(st.lastSessionPrune) >= adminSessionPruneGap)
+		if u != nil && u.Enabled && !needSlide && !needPrune {
+			principal := st.buildPrincipalLocked(u, token)
+			st.mu.RUnlock()
+			return principal
+		}
+	}
+	st.mu.RUnlock()
+
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	sess, ok := st.sessions[token]
+	if st.lastSessionPrune.IsZero() || now.Sub(st.lastSessionPrune) >= adminSessionPruneGap {
+		st.pruneExpiredSessionsLocked(now)
+		st.lastSessionPrune = now
+	}
+	sess, ok = st.sessions[token]
 	if !ok || sess == nil {
 		return nil
 	}
@@ -746,24 +884,43 @@ func (st *adminAuthStore) ChangePassword(userID, currentPassword, newPassword, k
 	}
 	now := st.nowFn().UTC()
 
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
+	st.mu.RLock()
 	u := st.users[userID]
 	if u == nil {
+		st.mu.RUnlock()
 		return nil, 0, errAdminUserNotFound
 	}
-	if !verifyAdminPassword(u.PasswordHash, currentPassword) {
+	storedHash := u.PasswordHash
+	st.mu.RUnlock()
+
+	if !verifyAdminPassword(storedHash, currentPassword) {
 		return nil, 0, errAdminInvalidPassword
 	}
 	newHash, err := hashAdminPassword(newPassword)
 	if err != nil {
 		return nil, 0, err
 	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	u = st.users[userID]
+	if u == nil {
+		return nil, 0, errAdminUserNotFound
+	}
+	if u.PasswordHash != storedHash {
+		return nil, 0, errAdminInvalidPassword
+	}
+	prevHash := u.PasswordHash
+	prevMust := u.MustChangePassword
+	prevUpdated := u.UpdatedAt
 	u.PasswordHash = newHash
 	u.MustChangePassword = false
 	u.UpdatedAt = now
 	if err := st.saveAuthLocked(); err != nil {
+		u.PasswordHash = prevHash
+		u.MustChangePassword = prevMust
+		u.UpdatedAt = prevUpdated
 		return nil, 0, err
 	}
 	revoked := st.revokeUserSessionsLocked(userID, keepSessionToken)
@@ -836,6 +993,26 @@ func (st *adminAuthStore) CreateUser(username, displayName, password, roleID str
 	}
 	now := st.nowFn().UTC()
 
+	st.mu.RLock()
+	if st.findUserByUsernameLocked(username) != nil {
+		st.mu.RUnlock()
+		return AdminUserView{}, errAdminUserExists
+	}
+	if _, ok := st.roles[roleID]; !ok {
+		st.mu.RUnlock()
+		return AdminUserView{}, errAdminRoleNotFound
+	}
+	st.mu.RUnlock()
+
+	hash, err := hashAdminPassword(password)
+	if err != nil {
+		return AdminUserView{}, err
+	}
+	uid, err := connectproto.RandomToken(12)
+	if err != nil {
+		return AdminUserView{}, err
+	}
+
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -844,14 +1021,6 @@ func (st *adminAuthStore) CreateUser(username, displayName, password, roleID str
 	}
 	if _, ok := st.roles[roleID]; !ok {
 		return AdminUserView{}, errAdminRoleNotFound
-	}
-	hash, err := hashAdminPassword(password)
-	if err != nil {
-		return AdminUserView{}, err
-	}
-	uid, err := connectproto.RandomToken(12)
-	if err != nil {
-		return AdminUserView{}, err
 	}
 	u := &AdminUser{
 		ID:                 "usr_" + uid,
@@ -944,16 +1113,24 @@ func (st *adminAuthStore) ResetUserPassword(userID, customPassword string) (Admi
 	}
 	now := st.nowFn().UTC()
 
+	st.mu.RLock()
+	if st.users[userID] == nil {
+		st.mu.RUnlock()
+		return AdminUserView{}, "", errAdminUserNotFound
+	}
+	st.mu.RUnlock()
+
+	hash, err := hashAdminPassword(pw)
+	if err != nil {
+		return AdminUserView{}, "", err
+	}
+
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
 	u := st.users[userID]
 	if u == nil {
 		return AdminUserView{}, "", errAdminUserNotFound
-	}
-	hash, err := hashAdminPassword(pw)
-	if err != nil {
-		return AdminUserView{}, "", err
 	}
 	prevHash := u.PasswordHash
 	prevMust := u.MustChangePassword
@@ -1185,10 +1362,15 @@ func (st *adminAuthStore) AppendAudit(actor, actorRole, action, target, ip, resu
 	}
 	st.mu.Lock()
 	st.audit = append(st.audit, entry)
-	if len(st.audit) > AdminAuditMaxEntries {
-		st.audit = append([]AdminAuditEntry(nil), st.audit[len(st.audit)-AdminAuditMaxEntries:]...)
+	if len(st.audit) >= AdminAuditMaxEntries+adminAuditWALCompactOps {
+		// Trim once per compaction window instead of copying 2,000 structs on every append.
+		copy(st.audit, st.audit[len(st.audit)-AdminAuditMaxEntries:])
+		clear(st.audit[AdminAuditMaxEntries:])
+		st.audit = st.audit[:AdminAuditMaxEntries]
 	}
-	_ = st.saveAuditLocked()
+	if err := st.appendAuditWALLocked(entry); err != nil {
+		_ = st.compactAuditLocked()
+	}
 	st.mu.Unlock()
 }
 
@@ -1198,6 +1380,9 @@ func (st *adminAuthStore) AuditCount() int {
 	}
 	st.mu.RLock()
 	defer st.mu.RUnlock()
+	if len(st.audit) > AdminAuditMaxEntries {
+		return AdminAuditMaxEntries
+	}
 	return len(st.audit)
 }
 

@@ -32,7 +32,7 @@ function parseYmdDate(ymd: string): Date | null {
   return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0, 0);
 }
 
-export function LunarDatePicker({
+export const LunarDatePicker = React.memo(function LunarDatePicker({
   theme,
   startYmd: startYmdProp,
   dueYmd: dueYmdProp,
@@ -409,7 +409,7 @@ export function LunarDatePicker({
       ) : null}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: {

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,17 +25,61 @@ type Store struct {
 	db              *sql.DB
 	readDB          *sql.DB
 	rootDir         string
+	commitOrderMu   sync.Mutex // strict lock order: s.db (max 1 conn) -> commitOrderMu -> *CacheMu
 	settingsMu      sync.Mutex
 	settingsCacheMu sync.RWMutex
 	settingsCached  bool
 	settingsHasRow  bool
 	settingsRaw     string
+	settingsDecoded domain.AppSettings
+	taskCacheMu     sync.RWMutex
+	taskCacheGen    atomic.Uint64
+	taskCache       taskCacheState
+	crCacheMu       sync.RWMutex
+	crCacheGen      atomic.Uint64
+	crCache         codeReviewCacheState
+	autoCacheMu     sync.RWMutex
+	autoCacheGen    atomic.Uint64
+	autoCache       automationCacheState
+	chatCacheMu     sync.RWMutex
+	chatCacheGen    atomic.Uint64
+	chatCache       chatSessionCacheState
+	peerCacheMu     sync.RWMutex
+	peerCacheGen    atomic.Uint64
+	peerCache       pairedDeviceCacheState
 	syncMu          sync.RWMutex
 	syncHostID      string
 	syncNextHLC     func() string
 	syncWriteNotify func()
 	syncSeq         atomic.Uint64
+	mutationSeq     atomic.Uint64
 	syncCreds       bool
+	syncPendingTxs  map[*sql.Tx]bool
+	// deletedExtTombstonesPlus1 caches COUNT(*) of deleted_task_tombstones:
+	// 0 = unknown/uninitialized, 1 = known empty (0 rows), >1 = count + 1.
+	deletedExtTombstonesPlus1 atomic.Int64
+}
+
+// MutationSeq returns a monotonic counter bumped on every local or synced store write.
+func (s *Store) MutationSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.mutationSeq.Load()
+}
+
+// AutomationCacheGen returns a monotonic counter bumped whenever the automations table is mutated.
+func (s *Store) AutomationCacheGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.autoCacheGen.Load()
+}
+
+func (s *Store) bumpMutation() {
+	if s != nil {
+		s.mutationSeq.Add(1)
+	}
 }
 
 func (s *Store) rdb() *sql.DB {
@@ -111,6 +156,7 @@ func (s *Store) Close() error {
 		errR = s.readDB.Close()
 	}
 	if s.db != nil {
+		_, _ = s.db.Exec("PRAGMA optimize")
 		errW = s.db.Close()
 	}
 	return errors.Join(errR, errW)
@@ -144,6 +190,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 	UNIQUE(source, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, queue_order);
+CREATE INDEX IF NOT EXISTS idx_tasks_list_order ON tasks(queue_order ASC, updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_upd ON tasks(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_pending_wb ON tasks(writeback_status) WHERE status = 'done' AND writeback_status IN ('pending', 'failed');
 
 CREATE TABLE IF NOT EXISTS task_steps (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -224,6 +273,7 @@ CREATE TABLE IF NOT EXISTS automation_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_automation_runs_auto ON automation_runs(automation_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_automation_runs_task ON automation_runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_started ON automation_runs(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS deleted_task_tombstones (
 	source TEXT NOT NULL,
@@ -243,6 +293,7 @@ CREATE TABLE IF NOT EXISTS code_review_items (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_code_reviews_mr ON code_review_items(repo_key, local_id);
 CREATE INDEX IF NOT EXISTS idx_code_reviews_status_upd ON code_review_items(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_code_reviews_upd ON code_review_items(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS connect_host_identity (
 	id TEXT PRIMARY KEY,
@@ -274,6 +325,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 	payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_connect_devices_upd ON connect_paired_devices(updated_at DESC);
 `
 	_, err := s.db.ExecContext(ctx, ddl)
@@ -370,16 +422,186 @@ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=exclud
 `, flagKey, time.Now().UTC().Format(time.RFC3339Nano))
 }
 
-// LoadSettings returns persisted AppSettings merged with defaults (using in-memory raw JSON cache).
+func (s *Store) invalidateSettingsCache() {
+	s.settingsCacheMu.Lock()
+	s.settingsCached = false
+	s.settingsHasRow = false
+	s.settingsRaw = ""
+	s.settingsDecoded = domain.AppSettings{}
+	s.settingsCacheMu.Unlock()
+}
+
+func cloneStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneIntSlice(in []int) []int {
+	if in == nil {
+		return nil
+	}
+	if len(in) == 0 {
+		return []int{}
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneAppSettings(src domain.AppSettings) domain.AppSettings {
+	dst := src
+	dst.DidaIncludeLists = cloneStringSlice(src.DidaIncludeLists)
+	dst.ExcludedDidaLists = cloneStringSlice(src.ExcludedDidaLists)
+	dst.DidaKinds = cloneStringSlice(src.DidaKinds)
+	dst.DidaPriorities = cloneIntSlice(src.DidaPriorities)
+	dst.DidaTags = cloneStringSlice(src.DidaTags)
+	dst.DidaStatuses = cloneStringSlice(src.DidaStatuses)
+
+	dst.IncludedYXProjects = cloneStringSlice(src.IncludedYXProjects)
+	dst.YunxiaoCategories = cloneStringSlice(src.YunxiaoCategories)
+	dst.YunxiaoPriorities = cloneStringSlice(src.YunxiaoPriorities)
+	dst.YunxiaoSelectedStatuses = cloneStringSlice(src.YunxiaoSelectedStatuses)
+
+	if src.SplitRoles != nil {
+		if len(src.SplitRoles) == 0 {
+			dst.SplitRoles = []domain.SplitRoleConfig{}
+		} else {
+			dst.SplitRoles = make([]domain.SplitRoleConfig, len(src.SplitRoles))
+			copy(dst.SplitRoles, src.SplitRoles)
+		}
+	}
+	if src.SplitMemberProfiles != nil {
+		if len(src.SplitMemberProfiles) == 0 {
+			dst.SplitMemberProfiles = []domain.SplitMemberProfile{}
+		} else {
+			dst.SplitMemberProfiles = make([]domain.SplitMemberProfile, len(src.SplitMemberProfiles))
+			for i, p := range src.SplitMemberProfiles {
+				p.Roles = cloneStringSlice(p.Roles)
+				dst.SplitMemberProfiles[i] = p
+			}
+		}
+	}
+	if src.SplitRoleAssignees != nil {
+		dst.SplitRoleAssignees = make(map[string]domain.SplitRoleAssignee, len(src.SplitRoleAssignees))
+		for k, v := range src.SplitRoleAssignees {
+			dst.SplitRoleAssignees[k] = v
+		}
+	}
+	dst.SplitProjectRules = cloneStringMap(src.SplitProjectRules)
+
+	dst.DingTalkActiveDays = cloneIntSlice(src.DingTalkActiveDays)
+	dst.DingTalkWatchGroups = cloneStringSlice(src.DingTalkWatchGroups)
+	dst.DingTalkIgnoreGroups = cloneStringSlice(src.DingTalkIgnoreGroups)
+	dst.DingTalkIgnoreUsers = cloneStringSlice(src.DingTalkIgnoreUsers)
+	dst.DingTalkIgnoreKeywords = cloneStringSlice(src.DingTalkIgnoreKeywords)
+	dst.DingTalkSelfAliases = cloneStringSlice(src.DingTalkSelfAliases)
+
+	if src.PromptTemplates != nil {
+		if len(src.PromptTemplates) == 0 {
+			dst.PromptTemplates = []domain.PromptTemplate{}
+		} else {
+			dst.PromptTemplates = make([]domain.PromptTemplate, len(src.PromptTemplates))
+			copy(dst.PromptTemplates, src.PromptTemplates)
+		}
+	}
+	if src.Repos != nil {
+		if len(src.Repos) == 0 {
+			dst.Repos = []domain.RepoEntry{}
+		} else {
+			dst.Repos = make([]domain.RepoEntry, len(src.Repos))
+			copy(dst.Repos, src.Repos)
+		}
+	}
+	if src.StationOverrides != nil {
+		dst.StationOverrides = make(map[domain.StationID]domain.StationOverride, len(src.StationOverrides))
+		for k, v := range src.StationOverrides {
+			dst.StationOverrides[k] = v
+		}
+	}
+	if src.CustomAgents != nil {
+		if len(src.CustomAgents) == 0 {
+			dst.CustomAgents = []domain.CustomAgentConfig{}
+		} else {
+			dst.CustomAgents = make([]domain.CustomAgentConfig, len(src.CustomAgents))
+			for i, ca := range src.CustomAgents {
+				if ca.Temperature != nil {
+					tv := *ca.Temperature
+					ca.Temperature = &tv
+				}
+				ca.EnabledTools = cloneStringSlice(ca.EnabledTools)
+				ca.MCPServerIDs = cloneStringSlice(ca.MCPServerIDs)
+				dst.CustomAgents[i] = ca
+			}
+		}
+	}
+	if src.MCPServers != nil {
+		if len(src.MCPServers) == 0 {
+			dst.MCPServers = []domain.MCPServerConfig{}
+		} else {
+			dst.MCPServers = make([]domain.MCPServerConfig, len(src.MCPServers))
+			for i, srv := range src.MCPServers {
+				srv.Args = cloneStringSlice(srv.Args)
+				srv.Env = cloneStringMap(srv.Env)
+				srv.Headers = cloneStringMap(srv.Headers)
+				dst.MCPServers[i] = srv
+			}
+		}
+	}
+	if src.Features != nil {
+		f := *src.Features
+		dst.Features = &f
+	}
+	if src.CodeReview != nil {
+		cr := *src.CodeReview
+		cr.ProtectedBranches = cloneStringSlice(cr.ProtectedBranches)
+		cr.SensitivePathKeywords = cloneStringSlice(cr.SensitivePathKeywords)
+		cr.IncludeRepos = cloneStringSlice(cr.IncludeRepos)
+		cr.ExcludeRepos = cloneStringSlice(cr.ExcludeRepos)
+		cr.RepoRules = cloneStringMap(cr.RepoRules)
+		dst.CodeReview = &cr
+	}
+	if src.Connect != nil {
+		c := *src.Connect
+		dst.Connect = &c
+	}
+	if src.Sync != nil {
+		sy := *src.Sync
+		dst.Sync = &sy
+	}
+	if src.DesktopWidget != nil {
+		dw := *src.DesktopWidget
+		dst.DesktopWidget = &dw
+	}
+	return dst
+}
+
+// LoadSettings returns persisted AppSettings merged with defaults (using in-memory decoded cache).
 func (s *Store) LoadSettings(ctx context.Context) (domain.AppSettings, error) {
 	s.settingsCacheMu.RLock()
-	cached := s.settingsCached
-	hasRow := s.settingsHasRow
-	raw := s.settingsRaw
-	s.settingsCacheMu.RUnlock()
-	if cached {
-		return decodeAppSettings(hasRow, raw)
+	if s.settingsCached {
+		cloned := cloneAppSettings(s.settingsDecoded)
+		s.settingsCacheMu.RUnlock()
+		return cloned, nil
 	}
+	s.settingsCacheMu.RUnlock()
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	return s.loadSettingsLocked(ctx)
@@ -387,31 +609,39 @@ func (s *Store) LoadSettings(ctx context.Context) (domain.AppSettings, error) {
 
 func (s *Store) loadSettingsLocked(ctx context.Context) (domain.AppSettings, error) {
 	s.settingsCacheMu.RLock()
-	cached := s.settingsCached
-	hasRow := s.settingsHasRow
-	raw := s.settingsRaw
+	if s.settingsCached {
+		cloned := cloneAppSettings(s.settingsDecoded)
+		s.settingsCacheMu.RUnlock()
+		return cloned, nil
+	}
 	s.settingsCacheMu.RUnlock()
-	if !cached {
-		err := s.rdb().QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			s.settingsCacheMu.Lock()
-			s.settingsCached = true
-			s.settingsHasRow = false
-			s.settingsRaw = ""
-			s.settingsCacheMu.Unlock()
-			return domain.DefaultSettings(), nil
-		}
-		if err != nil {
-			return domain.DefaultSettings(), fmt.Errorf("store: load settings: %w", err)
-		}
+
+	var raw string
+	err := s.rdb().QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		def := domain.DefaultSettings()
 		s.settingsCacheMu.Lock()
 		s.settingsCached = true
-		s.settingsHasRow = true
-		s.settingsRaw = raw
+		s.settingsHasRow = false
+		s.settingsRaw = ""
+		s.settingsDecoded = cloneAppSettings(def)
 		s.settingsCacheMu.Unlock()
-		hasRow = true
+		return def, nil
 	}
-	return decodeAppSettings(hasRow, raw)
+	if err != nil {
+		return domain.DefaultSettings(), fmt.Errorf("store: load settings: %w", err)
+	}
+	decoded, decErr := decodeAppSettings(true, raw)
+	if decErr != nil {
+		return decoded, decErr
+	}
+	s.settingsCacheMu.Lock()
+	s.settingsCached = true
+	s.settingsHasRow = true
+	s.settingsRaw = raw
+	s.settingsDecoded = cloneAppSettings(decoded)
+	s.settingsCacheMu.Unlock()
+	return decoded, nil
 }
 
 func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
@@ -648,7 +878,7 @@ func (s *Store) saveSettingsLocked(ctx context.Context, cfg *domain.AppSettings)
 	if err != nil {
 		return fmt.Errorf("store: begin save settings: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	var prevRaw string
 	_ = tx.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&prevRaw)
 	_, err = tx.ExecContext(ctx, `
@@ -658,16 +888,40 @@ ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=exclud
 	if err != nil {
 		return fmt.Errorf("store: save settings: %w", err)
 	}
+	if cfg.Sync != nil {
+		sc := 0
+		if cfg.Sync.SyncCredentials {
+			sc = 1
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_space_meta SET sync_credentials = ? WHERE id = 'self'`, sc); err != nil {
+			return fmt.Errorf("store: sync_space_meta sync_credentials: %w", err)
+		}
+	}
 	if err := s.recordSharedSettingsOpsTx(ctx, tx, prevRaw, *cfg); err != nil {
 		return fmt.Errorf("store: record settings sync ops: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTx(tx); err != nil {
 		return fmt.Errorf("store: commit save settings: %w", err)
 	}
+	if cfg.Sync != nil {
+		s.syncMu.Lock()
+		s.syncCreds = cfg.Sync.SyncCredentials
+		s.syncMu.Unlock()
+	}
+	rawStr := string(b)
+	decoded, decErr := decodeAppSettings(true, rawStr)
 	s.settingsCacheMu.Lock()
-	s.settingsCached = true
-	s.settingsHasRow = true
-	s.settingsRaw = string(b)
+	if decErr == nil {
+		s.settingsCached = true
+		s.settingsHasRow = true
+		s.settingsRaw = rawStr
+		s.settingsDecoded = decoded
+	} else {
+		s.settingsCached = false
+		s.settingsHasRow = false
+		s.settingsRaw = ""
+		s.settingsDecoded = domain.AppSettings{}
+	}
 	s.settingsCacheMu.Unlock()
 	return nil
 }
@@ -706,20 +960,28 @@ func (s *Store) SaveTask(ctx context.Context, t domain.Task) error {
 	if err != nil {
 		return fmt.Errorf("store: begin save task %s: %w", t.ID, err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
+	origin := WriteOriginFromContext(ctx)
 	var existing *domain.Task
-	var prevRaw string
-	if qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, t.ID).Scan(&prevRaw); qErr == nil {
-		var prev domain.Task
-		if json.Unmarshal([]byte(prevRaw), &prev) == nil {
-			existing = &prev
+	needExisting := origin == OriginRemoteSync
+	if !needExisting && origin == OriginLocal {
+		_, _, needExisting = s.syncRecorder(ctx)
+	}
+	if needExisting {
+		var prevRaw string
+		if qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, t.ID).Scan(&prevRaw); qErr == nil {
+			var prev domain.Task
+			if json.Unmarshal([]byte(prevRaw), &prev) == nil {
+				existing = &prev
+			}
 		}
 	}
-	if WriteOriginFromContext(ctx) == OriginRemoteSync {
+	if origin == OriginRemoteSync {
 		preserveLocalRuntimeFields(&t, existing)
 	}
-	if _, err := ensureUniqueTaskSyncKeyTx(ctx, tx, &t); err != nil {
+	_, aliasedTo, aliasHLC, err := s.ensureUniqueTaskSyncKeyTx(ctx, tx, &t)
+	if err != nil {
 		return fmt.Errorf("store: ensure task sync_key %s: %w", t.ID, err)
 	}
 	// Strip hydrated child slices and large LiveScreen blob from tasks.payload_json to keep hot task rows lean.
@@ -750,7 +1012,7 @@ ON CONFLICT(id) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("store: save task %s: %w", t.ID, err)
 	}
-	if WriteOriginFromContext(ctx) == OriginLocal {
+	if origin == OriginLocal {
 		if err := upsertTaskLocalRuntimeTx(ctx, tx, t); err != nil {
 			return fmt.Errorf("store: save task local runtime %s: %w", t.ID, err)
 		}
@@ -766,7 +1028,20 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 			return fmt.Errorf("store: save task screen %s: %w", t.ID, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTxWith(tx, func() {
+		s.taskCacheMu.Lock()
+		s.taskCacheGen.Add(1)
+		if s.taskCache.loaded {
+			s.cachePutTaskLocked(stored)
+			if t.LiveScreen != "" {
+				s.cachePutScreenLocked(t.ID, t.LiveScreen)
+			}
+			if aliasedTo != "" {
+				s.cachePutAliasLocked(t.SyncKey, aliasedTo, aliasHLC)
+			}
+		}
+		s.taskCacheMu.Unlock()
+	}); err != nil {
 		return fmt.Errorf("store: commit save task %s: %w", t.ID, err)
 	}
 	return nil
@@ -778,25 +1053,40 @@ func (s *Store) SaveTaskScreen(ctx context.Context, taskID, screen string) error
 	if taskID == "" {
 		return nil
 	}
-	if screen == "" {
-		_, err := s.db.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, taskID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `
+	defer s.rollbackTx(tx)
+	if screen == "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, taskID); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
 ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
-`, taskID, screen, time.Now().UTC().Format(time.RFC3339Nano))
-	return err
+`, taskID, screen, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+	}
+	return s.commitTxWith(tx, func() {
+		s.cachePutScreen(taskID, screen)
+	})
 }
 
 // GetTaskScreen loads a single task's persisted terminal screen buffer.
 func (s *Store) GetTaskScreen(ctx context.Context, taskID string) (string, error) {
-	var scr string
-	err := s.rdb().QueryRowContext(ctx, `SELECT screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&scr)
-	if errors.Is(err, sql.ErrNoRows) {
+	if taskID == "" {
 		return "", nil
 	}
-	return scr, err
+	var scr string
+	if err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		scr = st.screensByTask[taskID]
+	}); err != nil {
+		return "", err
+	}
+	return scr, nil
 }
 
 // UpdateTask atomically reads, mutates, and persists a task row inside a single SQLite transaction,
@@ -817,7 +1107,7 @@ func (s *Store) updateTask(ctx context.Context, id string, touchUpdatedAt bool, 
 	if err != nil {
 		return nil, fmt.Errorf("store: begin tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	var raw string
 	err = tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw)
@@ -831,8 +1121,6 @@ func (s *Store) updateTask(ctx context.Context, id string, touchUpdatedAt bool, 
 	if err := json.Unmarshal([]byte(raw), &t); err != nil {
 		return nil, fmt.Errorf("store: decode task %s: %w", id, err)
 	}
-	var oldTask domain.Task
-	_ = json.Unmarshal([]byte(raw), &oldTask)
 	legacyScreen := t.LiveScreen
 	save, err := mutate(&t)
 	if err != nil {
@@ -847,10 +1135,23 @@ func (s *Store) updateTask(ctx context.Context, id string, touchUpdatedAt bool, 
 	if t.WritebackStatus == "" {
 		t.WritebackStatus = domain.WritebackNone
 	}
-	if WriteOriginFromContext(ctx) == OriginRemoteSync {
-		preserveLocalRuntimeFields(&t, &oldTask)
+	origin := WriteOriginFromContext(ctx)
+	var oldTask *domain.Task
+	needOldTask := origin == OriginRemoteSync
+	if !needOldTask && origin == OriginLocal {
+		_, _, needOldTask = s.syncRecorder(ctx)
 	}
-	if _, err := ensureUniqueTaskSyncKeyTx(ctx, tx, &t); err != nil {
+	if needOldTask {
+		var prev domain.Task
+		if json.Unmarshal([]byte(raw), &prev) == nil {
+			oldTask = &prev
+		}
+	}
+	if origin == OriginRemoteSync {
+		preserveLocalRuntimeFields(&t, oldTask)
+	}
+	_, aliasedTo, aliasHLC, err := s.ensureUniqueTaskSyncKeyTx(ctx, tx, &t)
+	if err != nil {
 		return nil, fmt.Errorf("store: ensure task sync_key %s: %w", t.ID, err)
 	}
 	stored := t
@@ -867,15 +1168,19 @@ UPDATE tasks SET source=?, external_id=?, sync_key=?, payload_json=?, status=?, 
 `, string(t.Source), t.ExternalID, t.SyncKey, string(b), string(t.Status), t.QueueOrder, string(t.WritebackStatus), t.UpdatedAt.Format(time.RFC3339Nano), t.ID); err != nil {
 		return nil, fmt.Errorf("store: update task %s: %w", t.ID, err)
 	}
-	if WriteOriginFromContext(ctx) == OriginLocal {
+	if origin == OriginLocal {
 		if err := upsertTaskLocalRuntimeTx(ctx, tx, t); err != nil {
 			return nil, fmt.Errorf("store: update task local runtime %s: %w", t.ID, err)
 		}
-		if err := s.recordTaskOpsTx(ctx, tx, &oldTask, t); err != nil {
-			return nil, fmt.Errorf("store: record task sync ops %s: %w", t.ID, err)
+		if oldTask != nil {
+			if err := s.recordTaskOpsTx(ctx, tx, oldTask, t); err != nil {
+				return nil, fmt.Errorf("store: record task sync ops %s: %w", t.ID, err)
+			}
 		}
 	}
 	// Persist LiveScreen into task_screens only when set by mutate or lazily migrating a legacy payload_json blob.
+	screenUpdated := false
+	newScreen := ""
 	if t.LiveScreen != "" {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
@@ -883,32 +1188,48 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 `, t.ID, t.LiveScreen, t.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
 			return nil, fmt.Errorf("store: save task screen %s: %w", t.ID, err)
 		}
+		screenUpdated = true
+		newScreen = t.LiveScreen
 	} else if legacyScreen != "" {
 		// Legacy row explicitly cleared LiveScreen during mutate
 		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, t.ID)
+		screenUpdated = true
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTxWith(tx, func() {
+		s.taskCacheMu.Lock()
+		s.taskCacheGen.Add(1)
+		if s.taskCache.loaded {
+			s.cachePutTaskLocked(stored)
+			if screenUpdated {
+				s.cachePutScreenLocked(t.ID, newScreen)
+			}
+			if aliasedTo != "" {
+				s.cachePutAliasLocked(t.SyncKey, aliasedTo, aliasHLC)
+			}
+		}
+		s.taskCacheMu.Unlock()
+	}); err != nil {
 		return nil, fmt.Errorf("store: commit task %s: %w", t.ID, err)
 	}
 	return &t, nil
 }
 
-// GetTaskMeta loads a task's core metadata in a single SQLite query without hydrating steps/attachments/checkpoints.
+// GetTaskMeta loads a task's core metadata in O(1) from the write-through task cache without hydrating steps/attachments/checkpoints.
 // Used on latency-sensitive hot paths like SendTerminalInput and allowedLocalRoots.
 func (s *Store) GetTaskMeta(ctx context.Context, id string) (*domain.Task, error) {
-	var raw string
-	err := s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	if id == "" {
 		return nil, nil
 	}
-	if err != nil {
+	var out *domain.Task
+	if err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		if t, ok := st.byID[id]; ok {
+			cp := cloneTaskBase(t)
+			out = &cp
+		}
+	}); err != nil {
 		return nil, fmt.Errorf("store: get task meta %s: %w", id, err)
 	}
-	var t domain.Task
-	if err := json.Unmarshal([]byte(raw), &t); err != nil {
-		return nil, fmt.Errorf("store: decode task %s: %w", id, err)
-	}
-	return &t, nil
+	return out, nil
 }
 
 // GetTask loads a single task with its hydrated steps, attachments, and active checkpoint.
@@ -925,35 +1246,49 @@ func (s *Store) GetTask(ctx context.Context, id string) (*domain.Task, error) {
 
 // FindByExternalID returns an existing task matching (source, externalId) for idempotent sync (§4.2).
 func (s *Store) FindByExternalID(ctx context.Context, src domain.SourceKind, extID string) (*domain.Task, error) {
-	var raw string
-	err := s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE source = ? AND external_id = ?`, string(src), extID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	if extID == "" {
+		return nil, nil
+	}
+	var out *domain.Task
+	if err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		if id, ok := st.byExt[extTaskKey{Source: src, ExternalID: extID}]; ok {
+			if t, ok2 := st.byID[id]; ok2 {
+				cp := cloneTaskBase(t)
+				out = &cp
+				return
+			}
+		}
 		// Also check DingTalk-via-Dida when Dida syncer probes by external_id
 		if src == domain.SourceDida || src == domain.SourceDingTalkDida {
 			alt := domain.SourceDingTalkDida
 			if src == domain.SourceDingTalkDida {
 				alt = domain.SourceDida
 			}
-			err = s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE source = ? AND external_id = ?`, string(alt), extID).Scan(&raw)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, nil
+			if id, ok := st.byExt[extTaskKey{Source: alt, ExternalID: extID}]; ok {
+				if t, ok2 := st.byID[id]; ok2 {
+					cp := cloneTaskBase(t)
+					out = &cp
+				}
 			}
-		} else {
-			return nil, nil
 		}
-	}
-	if err != nil {
+	}); err != nil {
 		return nil, fmt.Errorf("store: find external %s/%s: %w", src, extID, err)
 	}
-	var t domain.Task
-	if err := json.Unmarshal([]byte(raw), &t); err != nil {
-		return nil, err
-	}
-	return &t, nil
+	return out, nil
 }
 
-// CountTaskBadge returns running, needs_me, and review task counts in a single indexed SQL aggregate (zero JSON decode).
+// CountTaskBadge returns running, needs_me, and review task counts in O(1) from cache (or indexed SQL aggregate on cold start).
 func (s *Store) CountTaskBadge(ctx context.Context) (running, needsMe, review int, err error) {
+	s.taskCacheMu.RLock()
+	if s.taskCache.loaded {
+		running = s.taskCache.runningCount
+		needsMe = s.taskCache.needsMeCount
+		review = s.taskCache.reviewCount
+		s.taskCacheMu.RUnlock()
+		return running, needsMe, review, nil
+	}
+	s.taskCacheMu.RUnlock()
+
 	err = s.rdb().QueryRowContext(ctx, `
 SELECT
 	COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
@@ -964,8 +1299,27 @@ FROM tasks
 	return running, needsMe, review, err
 }
 
-// QueueOrderBounds returns the max queue_order across all tasks and min queue_order among queued tasks in O(1) SQL.
+// QueueOrderBounds returns the max queue_order across all tasks and min queue_order among queued tasks.
 func (s *Store) QueueOrderBounds(ctx context.Context) (maxAll int, minQueued int, hasQueued bool, err error) {
+	s.taskCacheMu.RLock()
+	if s.taskCache.loaded {
+		minQueued = 1
+		for _, t := range s.taskCache.byID {
+			if t.QueueOrder > maxAll {
+				maxAll = t.QueueOrder
+			}
+			if t.Status == domain.StatusQueued {
+				if !hasQueued || t.QueueOrder < minQueued {
+					minQueued = t.QueueOrder
+				}
+				hasQueued = true
+			}
+		}
+		s.taskCacheMu.RUnlock()
+		return maxAll, minQueued, hasQueued, nil
+	}
+	s.taskCacheMu.RUnlock()
+
 	var queuedCnt int
 	err = s.rdb().QueryRowContext(ctx, `
 SELECT
@@ -980,14 +1334,7 @@ FROM tasks
 	return maxAll, minQueued, queuedCnt > 0, err
 }
 
-// ListTasksLight returns all tasks ordered by queue_order / updated_at desc / id asc WITHOUT child hydration (1 query).
-func (s *Store) ListTasksLight(ctx context.Context) ([]domain.Task, error) {
-	rows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM tasks ORDER BY queue_order ASC, updated_at DESC, id ASC`)
-	if err != nil {
-		return nil, fmt.Errorf("store: list tasks: %w", err)
-	}
-	defer rows.Close()
-
+func scanTaskRows(rows *sql.Rows) ([]domain.Task, error) {
 	var out []domain.Task
 	for rows.Next() {
 		var raw string
@@ -1003,69 +1350,419 @@ func (s *Store) ListTasksLight(ctx context.Context) ([]domain.Task, error) {
 	return out, rows.Err()
 }
 
-// ListTasks returns all tasks with batch-hydrated steps, attachments, and active checkpoints (4 queries total, zero N+1).
-func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
-	out, err := s.ListTasksLight(ctx)
-	if err != nil || len(out) == 0 {
-		return out, err
-	}
-	idxByID := make(map[string]int, len(out))
-	for i := range out {
-		idxByID[out[i].ID] = i
-	}
-
-	// 1. Batch-load attachments for non-archived tasks only
-	attRows, err := s.rdb().QueryContext(ctx, `
-SELECT a.id, a.task_id, a.name, a.stored_path, a.size_bytes, a.mime_type, a.delivered, a.blob_sha256, a.created_at
-FROM task_attachments a
-INNER JOIN tasks t ON t.id = a.task_id
-WHERE t.status != 'archived'
-ORDER BY a.created_at ASC`)
+// ListTasksLight returns all tasks ordered by queue_order / updated_at desc / id asc WITHOUT child hydration.
+func (s *Store) ListTasksLight(ctx context.Context) ([]domain.Task, error) {
+	var out []domain.Task
+	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
+		out = cloneOrderedTasksBatch(st)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("store: list attachments: %w", err)
+		return nil, fmt.Errorf("store: list tasks: %w", err)
 	}
-	for attRows.Next() {
-		var a domain.Attachment
-		var deliv int
-		var tsStr string
-		if scanErr := attRows.Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &a.BlobSHA256, &tsStr); scanErr == nil {
-			a.Delivered = deliv != 0
-			a.CreatedAt, _ = time.Parse(time.RFC3339Nano, tsStr)
-			if idx, ok := idxByID[a.TaskID]; ok {
-				out[idx].Attachments = append(out[idx].Attachments, a)
+	return out, nil
+}
+
+// ListTasksByStatuses returns lightweight tasks matching any of the given statuses.
+func (s *Store) ListTasksByStatuses(ctx context.Context, statuses ...domain.TaskStatus) ([]domain.Task, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	var out []domain.Task
+	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
+		if len(statuses) == 1 {
+			want := statuses[0]
+			for i := range st.orderedTasks {
+				if st.orderedTasks[i].Status == want {
+					out = append(out, cloneTaskBase(st.orderedTasks[i]))
+				}
 			}
+			return
 		}
-	}
-	attErr := attRows.Err()
-	_ = attRows.Close()
-	if attErr != nil {
-		return nil, fmt.Errorf("store: scan attachments: %w", attErr)
-	}
-
-	// 2. Batch-load oldest unresolved checkpoint per task (FIFO)
-	cpRows, err := s.rdb().QueryContext(ctx, `
-SELECT task_id, payload_json FROM task_checkpoints WHERE resolved = 0 ORDER BY created_at ASC`)
-	if err != nil {
-		return nil, fmt.Errorf("store: list checkpoints: %w", err)
-	}
-	for cpRows.Next() {
-		var tid, raw string
-		if scanErr := cpRows.Scan(&tid, &raw); scanErr == nil {
-			if idx, ok := idxByID[tid]; ok && out[idx].ActiveCheckpoint == nil {
-				var cp domain.Checkpoint
-				if json.Unmarshal([]byte(raw), &cp) == nil {
-					out[idx].ActiveCheckpoint = &cp
+		for i := range st.orderedTasks {
+			cur := st.orderedTasks[i].Status
+			for _, want := range statuses {
+				if cur == want {
+					out = append(out, cloneTaskBase(st.orderedTasks[i]))
+					break
 				}
 			}
 		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: list tasks by statuses: %w", err)
 	}
-	cpErr := cpRows.Err()
-	_ = cpRows.Close()
-	if cpErr != nil {
-		return nil, fmt.Errorf("store: scan checkpoints: %w", cpErr)
+	return out, nil
+}
+
+// ListOpenTasksBySource returns lightweight non-terminal tasks belonging to a single source.
+func (s *Store) ListOpenTasksBySource(ctx context.Context, source domain.SourceKind) ([]domain.Task, error) {
+	var out []domain.Task
+	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
+		for i := range st.orderedTasks {
+			t := &st.orderedTasks[i]
+			if t.Source == source && t.Status != domain.StatusArchived && t.Status != domain.StatusCancelled && t.Status != domain.StatusDone {
+				out = append(out, cloneTaskBase(*t))
+			}
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: list open tasks by source: %w", err)
+	}
+	return out, nil
+}
+
+// ListStaleTerminalTasks returns lightweight terminal tasks (done/failed/cancelled) whose terminal completion/end
+// timestamp (falling back to updated_at) is strictly before cutoff.
+func (s *Store) ListStaleTerminalTasks(ctx context.Context, cutoff time.Time) ([]domain.Task, error) {
+	cutoffUTC := cutoff.UTC()
+	var out []domain.Task
+	err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		for _, t := range st.byID {
+			if t.Status != domain.StatusDone && t.Status != domain.StatusFailed && t.Status != domain.StatusCancelled {
+				continue
+			}
+			ref := t.UpdatedAt
+			if t.CompletedAt != nil && !t.CompletedAt.IsZero() {
+				ref = *t.CompletedAt
+			} else if t.EndedAt != nil && !t.EndedAt.IsZero() {
+				ref = *t.EndedAt
+			}
+			if ref.Before(cutoffUTC) {
+				out = append(out, cloneTaskBase(t))
+			}
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: list stale terminal tasks: %w", err)
+	}
+	slices.SortFunc(out, func(a, b domain.Task) int {
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			if a.UpdatedAt.Before(b.UpdatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+// ListTasksForWidget returns all open tasks (status NOT IN archived/cancelled/done) plus up to doneLimit most recently updated done tasks.
+func (s *Store) ListTasksForWidget(ctx context.Context, doneLimit int) ([]domain.Task, error) {
+	var out []domain.Task
+	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
+		if doneLimit <= 0 {
+			for i := range st.orderedTasks {
+				stt := st.orderedTasks[i].Status
+				if stt != domain.StatusArchived && stt != domain.StatusCancelled && stt != domain.StatusDone {
+					out = append(out, cloneTaskBase(st.orderedTasks[i]))
+				}
+			}
+			return
+		}
+		// Pick top doneLimit done tasks ordered by updated_at DESC, id ASC.
+		var doneIndices []int
+		for i := range st.orderedTasks {
+			if st.orderedTasks[i].Status == domain.StatusDone {
+				doneIndices = append(doneIndices, i)
+			}
+		}
+		var keepDone map[int]bool
+		if len(doneIndices) > doneLimit {
+			slices.SortFunc(doneIndices, func(i, j int) int {
+				a, b := &st.orderedTasks[i], &st.orderedTasks[j]
+				if !a.UpdatedAt.Equal(b.UpdatedAt) {
+					if a.UpdatedAt.After(b.UpdatedAt) {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a.ID, b.ID)
+			})
+			keepDone = make(map[int]bool, doneLimit)
+			for _, idx := range doneIndices[:doneLimit] {
+				keepDone[idx] = true
+			}
+		}
+		for i := range st.orderedTasks {
+			stt := st.orderedTasks[i].Status
+			if stt == domain.StatusArchived || stt == domain.StatusCancelled {
+				continue
+			}
+			if stt == domain.StatusDone && keepDone != nil && !keepDone[i] {
+				continue
+			}
+			out = append(out, cloneTaskBase(st.orderedTasks[i]))
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: list tasks for widget: %w", err)
+	}
+	return out, nil
+}
+
+// ListTasksForMobile returns all non-archived tasks hydrated ONLY with attachments and unresolved checkpoints (no steps, no screens, no archived decode).
+func (s *Store) ListTasksForMobile(ctx context.Context) ([]domain.Task, error) {
+	var out []domain.Task
+	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
+		for i := range st.orderedTasks {
+			if st.orderedTasks[i].Status == domain.StatusArchived {
+				continue
+			}
+			t := cloneTaskBase(st.orderedTasks[i])
+			if atts := st.attachmentsByTask[t.ID]; len(atts) > 0 {
+				t.Attachments = cloneAttachments(atts)
+			}
+			if cps := st.unresolvedCPs[t.ID]; len(cps) > 0 {
+				t.ActiveCheckpoint = cloneCheckpointPtr(cps[0])
+			}
+			out = append(out, t)
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: list tasks for mobile: %w", err)
+	}
+	return out, nil
+}
+
+// ListTasksForSnapshot returns all tasks in standard order, hydrating task_steps, task_attachments,
+// and task_screens ONLY for active statuses (running/needs_me/review/paused/queued) plus focusedTaskID,
+// serving base tasks, checkpoints, attachments, screens (and hot active steps) directly from memory.
+func (s *Store) ListTasksForSnapshot(ctx context.Context, focusedTaskID string) ([]domain.Task, error) {
+	focusedTaskID = strings.TrimSpace(focusedTaskID)
+	var (
+		out        []domain.Task
+		idxByID    map[string]int
+		missingIDs []string
+		cacheGen   uint64
+	)
+	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
+		cacheGen = s.taskCacheGen.Load()
+		out = cloneOrderedTasksBatch(st)
+		if len(out) == 0 {
+			return
+		}
+		hasCP := len(st.unresolvedCPs) > 0
+		hasAtt := len(st.attachmentsByTask) > 0
+		hasScr := len(st.screensByTask) > 0
+		for i := range out {
+			base := &out[i]
+			id := base.ID
+			if hasCP {
+				if cps := st.unresolvedCPs[id]; len(cps) > 0 {
+					base.ActiveCheckpoint = cloneCheckpointPtr(cps[0])
+				}
+			}
+			stt := base.Status
+			isActiveOrFocused := stt == domain.StatusRunning || stt == domain.StatusNeedsMe ||
+				stt == domain.StatusReview || stt == domain.StatusPaused ||
+				stt == domain.StatusQueued || (focusedTaskID != "" && id == focusedTaskID)
+			if isActiveOrFocused {
+				if hasAtt {
+					if atts := st.attachmentsByTask[id]; len(atts) > 0 {
+						base.Attachments = cloneAttachments(atts)
+					}
+				}
+				if hasScr {
+					if scr := st.screensByTask[id]; scr != "" {
+						base.LiveScreen = scr
+					}
+				}
+				if cachedSteps, ok := st.stepsByTask[id]; ok {
+					if len(cachedSteps) > 0 {
+						base.Steps = cloneSteps(cachedSteps)
+					}
+				} else {
+					if idxByID == nil {
+						idxByID = make(map[string]int, 8)
+					}
+					idxByID[id] = i
+					missingIDs = append(missingIDs, id)
+				}
+			} else if hasAtt && (stt == domain.StatusInbox || stt == domain.StatusShelved) {
+				if atts := st.attachmentsByTask[id]; len(atts) > 0 {
+					base.Attachments = cloneAttachments(atts)
+				}
+			}
+		}
+	})
+	if err != nil || len(out) == 0 || len(missingIDs) == 0 {
+		return out, err
 	}
 
-	// 3. Batch-load bounded latest steps per non-archived task: up to 120 for active tasks, 15 for historical
+	const maxInChunk = 400
+	loadedSteps := make(map[string][]domain.StepEvent, len(missingIDs))
+	for _, id := range missingIDs {
+		loadedSteps[id] = nil
+	}
+	for start := 0; start < len(missingIDs); start += maxInChunk {
+		end := start + maxInChunk
+		if end > len(missingIDs) {
+			end = len(missingIDs)
+		}
+		chunk := missingIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+
+		stRows, qErr := s.rdb().QueryContext(ctx,
+			`SELECT id, task_id, run_id, ts, kind,
+       SUBSTR(title, 1, 8192),
+       SUBSTR(diff, 1, 4096),
+       SUBSTR(raw, 1, 2048),
+       created_at
+FROM (
+	SELECT id, task_id, run_id, ts, kind, title, diff, raw, created_at,
+	       ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn
+	FROM task_steps
+	WHERE task_id IN (`+placeholders+`)
+) WHERE rn <= 120
+ORDER BY task_id ASC, id ASC`, args...)
+		if qErr != nil {
+			return nil, fmt.Errorf("store: snapshot steps: %w", qErr)
+		}
+		for stRows.Next() {
+			var step domain.StepEvent
+			var tsStr string
+			if sErr := stRows.Scan(&step.ID, &step.TaskID, &step.RunID, &step.Timestamp, &step.Kind, &step.Title, &step.Diff, &step.Raw, &tsStr); sErr == nil {
+				step.CreatedAt, _ = time.Parse(time.RFC3339Nano, tsStr)
+				loadedSteps[step.TaskID] = append(loadedSteps[step.TaskID], step)
+				if idx, ok := idxByID[step.TaskID]; ok {
+					out[idx].Steps = append(out[idx].Steps, step)
+				}
+			}
+		}
+		stErr := stRows.Err()
+		_ = stRows.Close()
+		if stErr != nil {
+			return nil, fmt.Errorf("store: scan snapshot steps: %w", stErr)
+		}
+	}
+
+	cachedCopy := make(map[string][]domain.StepEvent, len(loadedSteps))
+	for tid, steps := range loadedSteps {
+		if len(steps) > 0 {
+			cachedCopy[tid] = cloneSteps(steps)
+		} else {
+			cachedCopy[tid] = []domain.StepEvent{}
+		}
+	}
+	s.cachePutSnapshotSteps(cacheGen, cachedCopy)
+	return out, nil
+}
+
+// HasQueuedTasks performs an O(1) existence probe for queued tasks.
+func (s *Store) HasQueuedTasks(ctx context.Context) (bool, error) {
+	s.taskCacheMu.RLock()
+	if s.taskCache.loaded {
+		has := s.taskCache.queuedCount > 0
+		s.taskCacheMu.RUnlock()
+		return has, nil
+	}
+	s.taskCacheMu.RUnlock()
+
+	var one int
+	err := s.rdb().QueryRowContext(ctx, `SELECT 1 FROM tasks WHERE status = 'queued' LIMIT 1`).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// HasAnyTask reports in O(1) whether at least one task exists in the store.
+func (s *Store) HasAnyTask(ctx context.Context) (bool, error) {
+	s.taskCacheMu.RLock()
+	if s.taskCache.loaded {
+		has := len(s.taskCache.byID) > 0
+		s.taskCacheMu.RUnlock()
+		return has, nil
+	}
+	s.taskCacheMu.RUnlock()
+
+	var one int
+	err := s.rdb().QueryRowContext(ctx, `SELECT 1 FROM tasks LIMIT 1`).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ResolveChatSessionIDBySyncKey returns the local chat_sessions.id matching syncKey (or "", nil if absent).
+func (s *Store) ResolveChatSessionIDBySyncKey(ctx context.Context, syncKey string) (string, error) {
+	syncKey = strings.TrimSpace(syncKey)
+	if syncKey == "" {
+		return "", nil
+	}
+	var id string
+	err := s.withChatSessionCache(ctx, func(st *chatSessionCacheState) {
+		id = st.bySyncKey[syncKey]
+	})
+	return id, err
+}
+
+// ResolveAutomationIDBySyncKey returns the local automations.id matching syncKey (or "", nil if absent).
+func (s *Store) ResolveAutomationIDBySyncKey(ctx context.Context, syncKey string) (string, error) {
+	syncKey = strings.TrimSpace(syncKey)
+	if syncKey == "" {
+		return "", nil
+	}
+	var id string
+	err := s.withAutomationCache(ctx, func(st *automationCacheState) {
+		id = st.bySyncKey[syncKey]
+	})
+	return id, err
+}
+
+// ListTasks returns all tasks with batch-hydrated steps, attachments, and active checkpoints.
+func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
+	var (
+		out     []domain.Task
+		idxByID map[string]int
+	)
+	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
+		n := len(st.orderedTasks)
+		if n == 0 {
+			return
+		}
+		out = make([]domain.Task, n)
+		idxByID = make(map[string]int, n)
+		for i := range st.orderedTasks {
+			t := cloneTaskBase(st.orderedTasks[i])
+			id := t.ID
+			idxByID[id] = i
+			if cps := st.unresolvedCPs[id]; len(cps) > 0 {
+				t.ActiveCheckpoint = cloneCheckpointPtr(cps[0])
+			}
+			if t.Status != domain.StatusArchived {
+				if atts := st.attachmentsByTask[id]; len(atts) > 0 {
+					t.Attachments = cloneAttachments(atts)
+				}
+				if scr := st.screensByTask[id]; scr != "" {
+					if t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe ||
+						t.Status == domain.StatusReview || t.Status == domain.StatusPaused {
+						t.LiveScreen = scr
+					} else {
+						t.LiveScreen = tailRunes(scr, 4096)
+					}
+				}
+			}
+			out[i] = t
+		}
+	})
+	if err != nil || len(out) == 0 {
+		return out, err
+	}
+
+	// Batch-load bounded latest steps per non-archived task: up to 120 for active tasks, 15 for historical
 	// (done/cancelled/failed/inbox) tasks, with field caps so Snapshot stays compact and fast to serialize.
 	stRows, err := s.rdb().QueryContext(ctx, `
 SELECT id, task_id, run_id, ts, kind,
@@ -1099,27 +1796,6 @@ ORDER BY task_id ASC, id ASC`)
 	_ = stRows.Close()
 	if stErr != nil {
 		return nil, fmt.Errorf("store: scan steps: %w", stErr)
-	}
-	// 4. Batch-load persisted terminal screens: full blob for interactive tasks, bounded 4KB tail preview for completed/failed/cancelled tasks!
-	scrRows, err := s.rdb().QueryContext(ctx, `
-SELECT sc.task_id,
-       CASE WHEN t.status IN ('running', 'needs_me', 'review', 'paused')
-            THEN sc.screen
-            ELSE SUBSTR(sc.screen, -4096)
-       END AS scr
-FROM task_screens sc
-INNER JOIN tasks t ON t.id = sc.task_id
-WHERE t.status != 'archived'`)
-	if err == nil {
-		for scrRows.Next() {
-			var tid, scr string
-			if scanErr := scrRows.Scan(&tid, &scr); scanErr == nil && scr != "" {
-				if idx, ok := idxByID[tid]; ok {
-					out[idx].LiveScreen = scr
-				}
-			}
-		}
-		_ = scrRows.Close()
 	}
 	return out, nil
 }
@@ -1163,7 +1839,12 @@ func (s *Store) AppendStep(ctx context.Context, step domain.StepEvent) (int64, e
 			step.Raw = string(r[:4096]) + "…"
 		}
 	}
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("store: begin append step: %w", err)
+	}
+	defer s.rollbackTx(tx)
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO task_steps(task_id, run_id, ts, kind, title, diff, raw, created_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 `, step.TaskID, step.RunID, step.Timestamp, step.Kind, step.Title, step.Diff, step.Raw, step.CreatedAt.Format(time.RFC3339Nano))
@@ -1171,12 +1852,18 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 		return 0, fmt.Errorf("store: append step: %w", err)
 	}
 	id, _ := res.LastInsertId()
+	step.ID = id
 	// Bound per-task step history every 100 inserts so long-running agents never bloat SQLite unboundedly.
 	if id > 0 && id%100 == 0 {
-		_, _ = s.db.ExecContext(ctx, `
+		_, _ = tx.ExecContext(ctx, `
 DELETE FROM task_steps WHERE task_id = ? AND id NOT IN (
 	SELECT id FROM task_steps WHERE task_id = ? ORDER BY id DESC LIMIT 500
 )`, step.TaskID, step.TaskID)
+	}
+	if err := s.commitTxWith(tx, func() {
+		s.cacheAppendStep(step)
+	}); err != nil {
+		return 0, fmt.Errorf("store: commit append step: %w", err)
 	}
 	return id, nil
 }
@@ -1234,11 +1921,13 @@ func (s *Store) ResolveAllCheckpoints(ctx context.Context, taskID, resolution st
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	if err := s.resolveAllCheckpointsTx(ctx, tx, taskID, resolution, time.Now().UTC()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, func() {
+		s.cacheResolveAllCheckpoints(taskID)
+	})
 }
 
 // SaveBatchMerge atomically persists a merged batch task and archives its source subtasks in a single transaction,
@@ -1248,8 +1937,10 @@ func (s *Store) SaveBatchMerge(ctx context.Context, batch domain.Task, archivedS
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	now := time.Now().UTC()
+	type aliasRec struct{ ak, ck, hlc string }
+	var addedAliases []aliasRec
 	saveOne := func(t *domain.Task) error {
 		if t.CreatedAt.IsZero() {
 			t.CreatedAt = now
@@ -1258,8 +1949,12 @@ func (s *Store) SaveBatchMerge(ctx context.Context, batch domain.Task, archivedS
 		if t.WritebackStatus == "" {
 			t.WritebackStatus = domain.WritebackNone
 		}
-		if _, err := ensureUniqueTaskSyncKeyTx(ctx, tx, t); err != nil {
+		_, aliasedTo, aliasHLC, err := s.ensureUniqueTaskSyncKeyTx(ctx, tx, t)
+		if err != nil {
 			return err
+		}
+		if aliasedTo != "" {
+			addedAliases = append(addedAliases, aliasRec{ak: t.SyncKey, ck: aliasedTo, hlc: aliasHLC})
 		}
 		stored := *t
 		stored.Steps = nil
@@ -1340,14 +2035,33 @@ ON CONFLICT(id) DO UPDATE SET
 			return err
 		}
 		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, pairs[i].after.ID)
+	}
+	// Emit batch task ops BEFORE archived subtasks so remote peers always see the batch task
+	// before subtasks reference its sync_key via parent_batch_id.
+	if err := s.recordTaskOpsTx(ctx, tx, nil, batch); err != nil {
+		return err
+	}
+	for i := range pairs {
 		if err := s.recordTaskOpsTx(ctx, tx, &pairs[i].before, pairs[i].after); err != nil {
 			return err
 		}
 	}
-	if err := s.recordTaskOpsTx(ctx, tx, nil, batch); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.commitTxWith(tx, func() {
+		s.taskCacheMu.Lock()
+		s.taskCacheGen.Add(1)
+		if s.taskCache.loaded {
+			s.cachePutTaskLocked(batch)
+			for i := range pairs {
+				s.cachePutTaskLocked(pairs[i].after)
+				s.cacheResolveAllCheckpointsLocked(pairs[i].after.ID)
+				s.cachePutScreenLocked(pairs[i].after.ID, "")
+			}
+			for _, al := range addedAliases {
+				s.cachePutAliasLocked(al.ak, al.ck, al.hlc)
+			}
+		}
+		s.taskCacheMu.Unlock()
+	})
 }
 
 // AppendSubtasksTx atomically appends pending inbox tasks into an active/queued/paused/review target task,
@@ -1362,8 +2076,11 @@ func (s *Store) AppendSubtasksTx(
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	now := time.Now().UTC()
+	origin := WriteOriginFromContext(ctx)
+	type aliasRec struct{ ak, ck, hlc string }
+	var addedAliases []aliasRec
 
 	readOne := func(id string) (*domain.Task, error) {
 		var raw string
@@ -1380,15 +2097,22 @@ func (s *Store) AppendSubtasksTx(
 		}
 		return &t, nil
 	}
-	saveOne := func(t domain.Task, prev *domain.Task) error {
+	saveOne := func(t *domain.Task, prev *domain.Task) error {
 		if t.CreatedAt.IsZero() {
 			t.CreatedAt = now
 		}
 		t.UpdatedAt = now
-		if _, err := ensureUniqueTaskSyncKeyTx(ctx, tx, &t); err != nil {
+		if t.WritebackStatus == "" {
+			t.WritebackStatus = domain.WritebackNone
+		}
+		_, aliasedTo, aliasHLC, err := s.ensureUniqueTaskSyncKeyTx(ctx, tx, t)
+		if err != nil {
 			return err
 		}
-		stored := t
+		if aliasedTo != "" {
+			addedAliases = append(addedAliases, aliasRec{ak: t.SyncKey, ck: aliasedTo, hlc: aliasHLC})
+		}
+		stored := *t
 		stored.Steps = nil
 		stored.Attachments = nil
 		stored.ActiveCheckpoint = nil
@@ -1413,7 +2137,13 @@ ON CONFLICT(id) DO UPDATE SET
 		if eErr != nil {
 			return eErr
 		}
-		return s.recordTaskOpsTx(ctx, tx, prev, t)
+		if origin == OriginLocal {
+			if err := upsertTaskLocalRuntimeTx(ctx, tx, *t); err != nil {
+				return err
+			}
+			return s.recordTaskOpsTx(ctx, tx, prev, *t)
+		}
+		return nil
 	}
 
 	target, err := readOne(targetID)
@@ -1439,6 +2169,7 @@ ON CONFLICT(id) DO UPDATE SET
 	}
 
 	added := make([]domain.Task, 0, len(addIDs))
+	savedSubs := make([]domain.Task, 0, len(addIDs))
 	seenAdd := map[string]bool{}
 	for _, rawID := range addIDs {
 		id := strings.TrimSpace(rawID)
@@ -1473,13 +2204,14 @@ ON CONFLICT(id) DO UPDATE SET
 		sub.Status = domain.StatusArchived
 		sub.QueueOrder = 0
 		sub.Pinned = false
-		if err := saveOne(*sub, &subSnap); err != nil {
+		if err := saveOne(sub, &subSnap); err != nil {
 			return nil, nil, err
 		}
 		if err := s.resolveAllCheckpointsTx(ctx, tx, sub.ID, "appended_into_batch", now); err != nil {
 			return nil, nil, err
 		}
 		_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, sub.ID)
+		savedSubs = append(savedSubs, *sub)
 		added = append(added, subSnap)
 		existing[id] = true
 	}
@@ -1502,10 +2234,25 @@ ON CONFLICT(id) DO UPDATE SET
 			return nil, nil, err
 		}
 	}
-	if err := saveOne(*target, &targetBefore); err != nil {
+	if err := saveOne(target, &targetBefore); err != nil {
 		return nil, nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTxWith(tx, func() {
+		s.taskCacheMu.Lock()
+		s.taskCacheGen.Add(1)
+		if s.taskCache.loaded {
+			s.cachePutTaskLocked(*target)
+			for i := range savedSubs {
+				s.cachePutTaskLocked(savedSubs[i])
+				s.cacheResolveAllCheckpointsLocked(savedSubs[i].ID)
+				s.cachePutScreenLocked(savedSubs[i].ID, "")
+			}
+			for _, al := range addedAliases {
+				s.cachePutAliasLocked(al.ak, al.ck, al.hlc)
+			}
+		}
+		s.taskCacheMu.Unlock()
+	}); err != nil {
 		return nil, nil, err
 	}
 	return target, added, nil
@@ -1523,8 +2270,11 @@ func (s *Store) RemoveSubtaskTx(
 	if err != nil {
 		return nil, domain.BatchSubtask{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	now := time.Now().UTC()
+	origin := WriteOriginFromContext(ctx)
+	type aliasRec struct{ ak, ck, hlc string }
+	var addedAliases []aliasRec
 
 	readOne := func(id string) (*domain.Task, error) {
 		var raw string
@@ -1541,15 +2291,22 @@ func (s *Store) RemoveSubtaskTx(
 		}
 		return &t, nil
 	}
-	saveOne := func(t domain.Task, prev *domain.Task) error {
+	saveOne := func(t *domain.Task, prev *domain.Task) error {
 		if t.CreatedAt.IsZero() {
 			t.CreatedAt = now
 		}
 		t.UpdatedAt = now
-		if _, err := ensureUniqueTaskSyncKeyTx(ctx, tx, &t); err != nil {
+		if t.WritebackStatus == "" {
+			t.WritebackStatus = domain.WritebackNone
+		}
+		_, aliasedTo, aliasHLC, err := s.ensureUniqueTaskSyncKeyTx(ctx, tx, t)
+		if err != nil {
 			return err
 		}
-		stored := t
+		if aliasedTo != "" {
+			addedAliases = append(addedAliases, aliasRec{ak: t.SyncKey, ck: aliasedTo, hlc: aliasHLC})
+		}
+		stored := *t
 		stored.Steps = nil
 		stored.Attachments = nil
 		stored.ActiveCheckpoint = nil
@@ -1574,7 +2331,13 @@ ON CONFLICT(id) DO UPDATE SET
 		if eErr != nil {
 			return eErr
 		}
-		return s.recordTaskOpsTx(ctx, tx, prev, t)
+		if origin == OriginLocal {
+			if err := upsertTaskLocalRuntimeTx(ctx, tx, *t); err != nil {
+				return err
+			}
+			return s.recordTaskOpsTx(ctx, tx, prev, *t)
+		}
+		return nil
 	}
 
 	target, err := readOne(targetID)
@@ -1618,6 +2381,7 @@ ON CONFLICT(id) DO UPDATE SET
 	if rErr != nil {
 		return nil, domain.BatchSubtask{}, rErr
 	}
+	var restoredChild *domain.Task
 	if child != nil && child.ParentBatchID == target.ID {
 		childBefore := *child
 		child.Status = domain.StatusInbox
@@ -1627,9 +2391,10 @@ ON CONFLICT(id) DO UPDATE SET
 		child.QueueOrder = 0
 		child.Pinned = false
 		child.ManuallyArchived = false
-		if err := saveOne(*child, &childBefore); err != nil {
+		if err := saveOne(child, &childBefore); err != nil {
 			return nil, domain.BatchSubtask{}, err
 		}
+		restoredChild = child
 	}
 
 	remainingRefs := make([]domain.BatchSubtask, 0, len(target.Subtasks)-1)
@@ -1652,10 +2417,23 @@ ON CONFLICT(id) DO UPDATE SET
 			return nil, domain.BatchSubtask{}, err
 		}
 	}
-	if err := saveOne(*target, &targetBefore); err != nil {
+	if err := saveOne(target, &targetBefore); err != nil {
 		return nil, domain.BatchSubtask{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTxWith(tx, func() {
+		s.taskCacheMu.Lock()
+		s.taskCacheGen.Add(1)
+		if s.taskCache.loaded {
+			s.cachePutTaskLocked(*target)
+			if restoredChild != nil {
+				s.cachePutTaskLocked(*restoredChild)
+			}
+			for _, al := range addedAliases {
+				s.cachePutAliasLocked(al.ak, al.ck, al.hlc)
+			}
+		}
+		s.taskCacheMu.Unlock()
+	}); err != nil {
 		return nil, domain.BatchSubtask{}, err
 	}
 	return target, removed, nil
@@ -1695,8 +2473,17 @@ func (s *Store) ClearTaskSteps(ctx context.Context, taskID string) error {
 	if taskID == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM task_steps WHERE task_id = ?`, taskID)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer s.rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_steps WHERE task_id = ?`, taskID); err != nil {
+		return err
+	}
+	return s.commitTxWith(tx, func() {
+		s.cacheClearSteps(taskID)
+	})
 }
 
 // SaveCheckpoint inserts or updates a human-in-the-loop checkpoint.
@@ -1716,7 +2503,7 @@ func (s *Store) SaveCheckpoint(ctx context.Context, cp domain.Checkpoint) error 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_checkpoints(id, task_id, run_id, payload_json, resolved, created_at)
 VALUES(?, ?, ?, ?, ?, ?)
@@ -1727,26 +2514,25 @@ ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json, resolved=exclu
 	if err := s.recordCheckpointOpTx(ctx, tx, cp.TaskID, &cp, resolved != 0, cp.Resolution, cp.ResolvedAt); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, func() {
+		s.cachePutCheckpoint(cp)
+	})
 }
 
 // ActiveCheckpoint returns the oldest unresolved checkpoint for a task (FIFO serial queue per §4.5).
 func (s *Store) ActiveCheckpoint(ctx context.Context, taskID string) (*domain.Checkpoint, error) {
-	var raw string
-	err := s.rdb().QueryRowContext(ctx, `
-SELECT payload_json FROM task_checkpoints WHERE task_id = ? AND resolved = 0 ORDER BY created_at ASC LIMIT 1
-`, taskID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	if taskID == "" {
 		return nil, nil
 	}
-	if err != nil {
+	var out *domain.Checkpoint
+	if err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		if cps := st.unresolvedCPs[taskID]; len(cps) > 0 {
+			out = cloneCheckpointPtr(cps[0])
+		}
+	}); err != nil {
 		return nil, err
 	}
-	var cp domain.Checkpoint
-	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
-		return nil, err
-	}
-	return &cp, nil
+	return out, nil
 }
 
 // SaveAttachment persists a task attachment record.
@@ -1776,7 +2562,7 @@ func (s *Store) SaveAttachment(ctx context.Context, att domain.Attachment) error
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_attachments(id, task_id, name, stored_path, size_bytes, mime_type, delivered, blob_sha256, created_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1790,33 +2576,25 @@ ON CONFLICT(id) DO UPDATE SET
 	if err := s.recordAttachmentBlobRefOpTx(ctx, tx, att, blobSHA, "set"); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, func() {
+		s.cachePutAttachment(att)
+	})
 }
 
 // ListAttachments returns all attachments associated with a task.
 func (s *Store) ListAttachments(ctx context.Context, taskID string) ([]domain.Attachment, error) {
-	rows, err := s.rdb().QueryContext(ctx, `
-SELECT id, task_id, name, stored_path, size_bytes, mime_type, delivered, blob_sha256, created_at
-FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC
-`, taskID)
-	if err != nil {
+	if taskID == "" {
+		return nil, nil
+	}
+	var out []domain.Attachment
+	if err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		if atts := st.attachmentsByTask[taskID]; len(atts) > 0 {
+			out = cloneAttachments(atts)
+		}
+	}); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []domain.Attachment
-	for rows.Next() {
-		var a domain.Attachment
-		var deliv int
-		var ts string
-		if err := rows.Scan(&a.ID, &a.TaskID, &a.Name, &a.StoredPath, &a.SizeBytes, &a.MimeType, &deliv, &a.BlobSHA256, &ts); err != nil {
-			return nil, err
-		}
-		a.Delivered = deliv != 0
-		a.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // DeleteAttachment removes an attachment record from SQLite and returns the removed metadata.
@@ -1825,7 +2603,7 @@ func (s *Store) DeleteAttachment(ctx context.Context, taskID, attachmentID strin
 	if err != nil {
 		return domain.Attachment{}, false, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	var a domain.Attachment
 	var deliv int
@@ -1848,7 +2626,9 @@ FROM task_attachments WHERE task_id = ? AND id = ?
 	if err := s.recordAttachmentBlobRefOpTx(ctx, tx, a, a.BlobSHA256, "remove"); err != nil {
 		return domain.Attachment{}, false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTxWith(tx, func() {
+		s.cacheDeleteAttachment(taskID, attachmentID)
+	}); err != nil {
 		return domain.Attachment{}, false, err
 	}
 	return a, true, nil
@@ -1861,8 +2641,17 @@ func (s *Store) UpdateAttachmentStoredPath(ctx context.Context, attachmentID, st
 	if attachmentID == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE task_attachments SET stored_path = ? WHERE id = ?`, storedPath, attachmentID)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer s.rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `UPDATE task_attachments SET stored_path = ? WHERE id = ?`, storedPath, attachmentID); err != nil {
+		return err
+	}
+	return s.commitTxWith(tx, func() {
+		s.cacheUpdateAttachmentStoredPath(attachmentID, storedPath)
+	})
 }
 
 // ListUploadableAttachments returns recent non-archived local attachments eligible for encrypted blob upload.
@@ -1952,7 +2741,7 @@ func (s *Store) RecordWritebackSuccess(ctx context.Context, key, taskID string, 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	_, err = tx.ExecContext(ctx, `
 INSERT OR REPLACE INTO writeback_ledger(idempotency_key, task_id, source, external_id, content, created_at)
 VALUES(?, ?, ?, ?, ?, ?)
@@ -1963,7 +2752,7 @@ VALUES(?, ?, ?, ?, ?, ?)
 	if err := s.recordWritebackOpTx(ctx, tx, key, taskID, src, extID, content, now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 // DeleteWritebackKeysForTask clears recorded writeback idempotency keys for a task (used when resetting to inbox or reopening).
@@ -1975,7 +2764,7 @@ func (s *Store) DeleteWritebackKeysForTask(ctx context.Context, taskID string) e
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	var deletedKeys []string
 	if rows, qErr := tx.QueryContext(ctx, `SELECT idempotency_key FROM writeback_ledger WHERE task_id = ?`, taskID); qErr == nil {
 		for rows.Next() {
@@ -1992,7 +2781,7 @@ func (s *Store) DeleteWritebackKeysForTask(ctx context.Context, taskID string) e
 	if err := s.recordWritebackDeleteOpsTx(ctx, tx, taskID, deletedKeys); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 // DeleteTask permanently deletes a task and its cascaded child rows (steps, checkpoints, attachments, screens)
@@ -2010,7 +2799,7 @@ func (s *Store) DeleteTask(ctx context.Context, taskID string, recordTombstone b
 	if err != nil {
 		return nil, nil, fmt.Errorf("store: begin delete task %s: %w", taskID, err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	var raw string
 	err = tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, taskID).Scan(&raw)
@@ -2050,7 +2839,13 @@ func (s *Store) DeleteTask(ctx context.Context, taskID string, recordTombstone b
 			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE sync_key = ? AND id != ?`, taskSyncKey, taskID).Scan(&otherSameCanonical)
 		}
 		if otherSameCanonical == 0 && strings.TrimSpace(task.DingTalkAnchor) != "" {
-			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE id != ? AND json_extract(payload_json, '$.dingTalkAnchor') = ?`, taskID, strings.TrimSpace(task.DingTalkAnchor)).Scan(&otherSameCanonical)
+			anchorKey := strings.TrimSpace(task.DingTalkAnchor)
+			if !strings.HasPrefix(anchorKey, "dingtalk:") {
+				anchorKey = "dingtalk:" + anchorKey
+			}
+			if anchorKey != taskSyncKey {
+				_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE sync_key = ? AND id != ?`, anchorKey, taskID).Scan(&otherSameCanonical)
+			}
 		}
 		if task.Source != domain.SourceLocal && strings.TrimSpace(task.ExternalID) != "" {
 			if _, err := tx.ExecContext(ctx, `
@@ -2059,6 +2854,7 @@ ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 `, string(task.Source), strings.TrimSpace(task.ExternalID), now.Format(time.RFC3339Nano)); err != nil {
 				return nil, nil, fmt.Errorf("store: record deleted tombstone %s: %w", taskID, err)
 			}
+			s.deletedExtTombstonesPlus1.Store(0)
 		}
 		// Never emit a global sync tombstone when another surviving task row still owns the exact same sync_key
 		// or DingTalkAnchor (e.g. local duplicate cleanup), otherwise peers would delete their canonical surviving copy!
@@ -2090,7 +2886,9 @@ ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, taskID); err != nil {
 		return nil, nil, fmt.Errorf("store: delete task %s: %w", taskID, err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTxWith(tx, func() {
+		s.cacheDeleteTask(taskID)
+	}); err != nil {
 		return nil, nil, fmt.Errorf("store: commit delete task %s: %w", taskID, err)
 	}
 	return &task, attPaths, nil
@@ -2108,6 +2906,10 @@ func (s *Store) RecordLocalExternalDeleteTombstone(ctx context.Context, source d
 INSERT INTO deleted_task_tombstones(source, external_id, deleted_at) VALUES(?, ?, ?)
 ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 `, string(source), externalID, time.Now().UTC().Format(time.RFC3339Nano))
+	if err == nil {
+		s.deletedExtTombstonesPlus1.Store(0)
+		s.bumpMutation()
+	}
 	return err
 }
 
@@ -2117,6 +2919,9 @@ ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 func (s *Store) IsExternalTaskDeleted(ctx context.Context, source domain.SourceKind, externalID string) (bool, error) {
 	ext := strings.TrimSpace(externalID)
 	if source == domain.SourceLocal || ext == "" {
+		return false, nil
+	}
+	if s.deletedExtTombstonesPlus1.Load() == 1 {
 		return false, nil
 	}
 	var cnt int
@@ -2135,6 +2940,19 @@ SELECT COUNT(*) FROM deleted_task_tombstones WHERE source = ? AND external_id = 
 
 // HasPendingOrFailedWritebacks reports whether any completed task has pending/failed writeback (§4.8).
 func (s *Store) HasPendingOrFailedWritebacks(ctx context.Context) (bool, error) {
+	s.taskCacheMu.RLock()
+	if s.taskCache.loaded {
+		for _, t := range s.taskCache.byID {
+			if t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed) {
+				s.taskCacheMu.RUnlock()
+				return true, nil
+			}
+		}
+		s.taskCacheMu.RUnlock()
+		return false, nil
+	}
+	s.taskCacheMu.RUnlock()
+
 	var cnt int
 	err := s.rdb().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM tasks WHERE status = 'done' AND writeback_status IN ('pending', 'failed')
@@ -2160,11 +2978,21 @@ func (s *Store) SetKV(ctx context.Context, key, val string) error {
 	if strings.TrimSpace(key) == "" {
 		return nil
 	}
+	if key == "app_settings" {
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
+	var prevVal string
+	if qErr := tx.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = ?`, key).Scan(&prevVal); qErr == nil && prevVal == val {
+		return nil
+	} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		return qErr
+	}
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO kv_settings(key, value_json, updated_at) VALUES(?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
@@ -2175,7 +3003,13 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 	if err := s.recordSharedKVOpTx(ctx, tx, key, val); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := s.commitTx(tx); err != nil {
+		return err
+	}
+	if key == "app_settings" {
+		s.invalidateSettingsCache()
+	}
+	return nil
 }
 
 // SearchTaskLogs performs a fast, bounded SQLite LIKE pre-filter across task_steps and task_screens
@@ -2213,15 +3047,11 @@ ORDER BY id DESC LIMIT ?
 				parts = append(parts, t)
 			}
 			if r := strings.TrimSpace(raw); r != "" {
-				if len(r) > 1200 {
-					r = r[:1200]
-				}
+				r = truncateUTF8(r, 1200)
 				parts = append(parts, r)
 			}
 			if d := strings.TrimSpace(diff); d != "" && len(parts) < 2 {
-				if len(d) > 800 {
-					d = d[:800]
-				}
+				d = truncateUTF8(d, 800)
 				parts = append(parts, d)
 			}
 			if len(parts) > 0 {
@@ -2258,25 +3088,15 @@ LIMIT ?
 const chatSortTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
 func (s *Store) ListChatSessions(ctx context.Context) ([]domain.ChatSession, error) {
-	rows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_sessions ORDER BY pinned DESC, updated_at DESC`)
+	var out []domain.ChatSession
+	err := s.withChatSessionCache(ctx, func(st *chatSessionCacheState) {
+		out = make([]domain.ChatSession, len(st.ordered))
+		for i := range st.ordered {
+			out[i] = cloneChatSession(st.ordered[i])
+		}
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-	out := make([]domain.ChatSession, 0)
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			continue
-		}
-		var sess domain.ChatSession
-		if err := json.Unmarshal([]byte(raw), &sess); err == nil && sess.ID != "" {
-			sess.Running = false
-			out = append(out, sess)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return out, err
 	}
 	return out, nil
 }
@@ -2286,20 +3106,17 @@ func (s *Store) GetChatSession(ctx context.Context, id string) (*domain.ChatSess
 	if id == "" {
 		return nil, nil
 	}
-	var raw string
-	err := s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM chat_sessions WHERE id=?`, id).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+	var out *domain.ChatSession
+	err := s.withChatSessionCache(ctx, func(st *chatSessionCacheState) {
+		if idx, ok := st.byID[id]; ok {
+			cp := cloneChatSession(st.ordered[idx])
+			out = &cp
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	var sess domain.ChatSession
-	if err := json.Unmarshal([]byte(raw), &sess); err != nil {
-		return nil, err
-	}
-	sess.Running = false
-	return &sess, nil
+	return out, nil
 }
 
 func (s *Store) SaveChatSession(ctx context.Context, sess domain.ChatSession) error {
@@ -2324,7 +3141,7 @@ func (s *Store) SaveChatSession(ctx context.Context, sess domain.ChatSession) er
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO chat_sessions(id, pinned, updated_at, sync_key, payload_json)
 VALUES(?,?,?,?,?)
@@ -2340,7 +3157,7 @@ ON CONFLICT(id) DO UPDATE SET
 	if err := s.recordChatSessionOpTx(ctx, tx, sess); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateChatSessionsCache)
 }
 
 // UpdateChatSessionIfExists updates an existing chat session without ever resurrecting a deleted one.
@@ -2362,7 +3179,7 @@ func (s *Store) UpdateChatSessionIfExists(ctx context.Context, sess domain.ChatS
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	res, err := tx.ExecContext(ctx, `
 UPDATE chat_sessions
 SET pinned=?, updated_at=?, sync_key=?, payload_json=?
@@ -2376,11 +3193,15 @@ WHERE id=?
 		if err := s.recordChatSessionOpTx(ctx, tx, sess); err != nil {
 			return false, err
 		}
+		if err := s.commitTxWith(tx, s.invalidateChatSessionsCache); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTx(tx); err != nil {
 		return false, err
 	}
-	return n > 0, nil
+	return false, nil
 }
 
 func (s *Store) DeleteChatSession(ctx context.Context, id string) error {
@@ -2392,22 +3213,32 @@ func (s *Store) DeleteChatSession(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	var syncKey string
-	_ = tx.QueryRowContext(ctx, `SELECT sync_key FROM chat_sessions WHERE id=?`, id).Scan(&syncKey)
+	err = tx.QueryRowContext(ctx, `SELECT sync_key FROM chat_sessions WHERE id=?`, id).Scan(&syncKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(syncKey) == "" {
 		syncKey = "chat:" + id
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM chat_messages WHERE session_id=?`, id); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM chat_sessions WHERE id=?`, id); err != nil {
+	res, err := tx.ExecContext(ctx, `DELETE FROM chat_sessions WHERE id=?`, id)
+	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
 	}
 	if err := s.recordTombstoneAndOpTx(ctx, tx, "chat", syncKey, time.Now().UTC()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateChatSessionsCache)
 }
 
 func (s *Store) ListChatMessages(ctx context.Context, sessionID string, limit int) ([]domain.ChatMessage, error) {
@@ -2459,7 +3290,7 @@ func (s *Store) SaveChatMessage(ctx context.Context, msg domain.ChatMessage) err
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO chat_messages(id, session_id, created_at, payload_json)
 VALUES(?,?,?,?)
@@ -2472,7 +3303,7 @@ ON CONFLICT(id) DO UPDATE SET
 	if err := s.recordChatMessageOpTx(ctx, tx, msg); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 func (s *Store) ClearChatMessages(ctx context.Context, sessionID string) error {
@@ -2484,7 +3315,7 @@ func (s *Store) ClearChatMessages(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM chat_messages WHERE session_id=?`, sessionID)
 	if err != nil {
 		return err
@@ -2509,7 +3340,7 @@ func (s *Store) ClearChatMessages(ctx context.Context, sessionID string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 func (s *Store) DeleteChatMessagesByIDs(ctx context.Context, sessionID string, ids []string) error {
@@ -2521,7 +3352,7 @@ func (s *Store) DeleteChatMessagesByIDs(ctx context.Context, sessionID string, i
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer s.rollbackTx(tx)
 	stmt, err := tx.PrepareContext(ctx, `DELETE FROM chat_messages WHERE session_id=? AND id=?`)
 	if err != nil {
 		return err
@@ -2537,5 +3368,5 @@ func (s *Store) DeleteChatMessagesByIDs(ctx context.Context, sessionID string, i
 	if err := s.recordChatMessageDeleteOpsTx(ctx, tx, sessionID, ids); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }

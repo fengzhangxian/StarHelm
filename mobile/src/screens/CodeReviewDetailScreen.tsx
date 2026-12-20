@@ -20,7 +20,7 @@ import { BottomSheet } from '../components/BottomSheet';
 import { GlassButton, GlassSurface } from '../components/LiquidGlass';
 import { InlineMarkdownText, MarkdownView } from '../components/MarkdownView';
 import { DiffCodeView } from '../components/AgentOutputView';
-import { usePreview } from '../context/PreviewContext';
+import { usePreviewActions } from '../context/PreviewContext';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { CodeReviewFinding, CodeReviewItem, RepoEntry } from '../types';
 
@@ -356,7 +356,15 @@ export function CodeReviewDetailScreen({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastItemIdRef = useRef(item.id);
   const insets = useSafeAreaInsets();
-  const { openFilePreview } = usePreview();
+  const { openFilePreview } = usePreviewActions();
+  const mountedRef = useRef(true);
+  const fileDiffSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const matchedRepoPath = useMemo(() => {
     const direct = String(item.repoPath || '').trim();
@@ -515,21 +523,41 @@ export function CodeReviewDetailScreen({
   const loadSingleFile = async (fp: string) => {
     if (!fp) return;
     setSelectedFile(fp);
+    const reqSeq = ++fileDiffSeqRef.current;
     if (Object.prototype.hasOwnProperty.call(fileDiffCache, fp)) {
       setFileDiffErr('');
+      setFileDiffLoading(false);
       return;
     }
     setFileDiffLoading(true);
     setFileDiffErr('');
     try {
       const diff = await onLoadFileDiff(fp);
+      if (!mountedRef.current || fileDiffSeqRef.current !== reqSeq) return;
       setFileDiffCache(prev => ({ ...prev, [fp]: diff }));
     } catch (e) {
+      if (!mountedRef.current || fileDiffSeqRef.current !== reqSeq) return;
       setFileDiffErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setFileDiffLoading(false);
+      if (mountedRef.current && fileDiffSeqRef.current === reqSeq) {
+        setFileDiffLoading(false);
+      }
     }
   };
+
+  const findingsByFile = useMemo(() => {
+    const map = new Map<string, CodeReviewFinding[]>();
+    if (files.length === 0 || findings.length === 0) return map;
+    for (const f of files) {
+      const matches = findings.filter(
+        x =>
+          x.filePath &&
+          (x.filePath === f.path || f.path.endsWith('/' + x.filePath) || x.filePath.endsWith('/' + f.path)),
+      );
+      if (matches.length > 0) map.set(f.path, matches);
+    }
+    return map;
+  }, [files, findings]);
 
   const openDiff = () => {
     Haptics.selectionAsync().catch(() => {});
@@ -1177,11 +1205,7 @@ export function CodeReviewDetailScreen({
                 {files.map(f => {
                   const active = activeDiffFile === f.path;
                   const base = f.path.split('/').pop() || f.path;
-                  const fMatches = findings.filter(
-                    x =>
-                      x.filePath &&
-                      (x.filePath === f.path || f.path.endsWith('/' + x.filePath) || x.filePath.endsWith('/' + f.path)),
-                  );
+                  const fMatches = findingsByFile.get(f.path) || [];
                   const hasBlocker = fMatches.some(x => x.severity === 'blocker');
                   return (
                     <Pressable

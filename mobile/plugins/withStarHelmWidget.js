@@ -22,6 +22,7 @@ const {
 } = require('./starhelmWidgetMediaAndDetail');
 const {
   WIDGET_SYNC_WORKER_KT,
+  PUSH_SYNC_RECEIVER_KT,
 } = require('./starhelmWidgetSyncWorker');
 
 // ---------------------------------------------------------------------------
@@ -299,6 +300,22 @@ const makeSearchIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
 </vector>
 `;
 
+const makeRefreshIcon = strokeColor => `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="18dp"
+    android:height="18dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M21,12 A9,9 0 1,1 18.36,5.64 L21,8 M21,3 L21,8 L16,8"
+        android:strokeColor="${strokeColor}"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.1" />
+</vector>
+`;
+
 const ICON_CHEVRON_XML = makeChevronIcon('#A8B3C7');
 const ICON_CHEVRON_LIGHT_XML = makeChevronIcon('#475569');
 const ICON_PREV_XML = makePrevIcon('#E2E8F0');
@@ -313,6 +330,8 @@ const ICON_SETTINGS_XML = makeSettingsIcon('#E2E8F0');
 const ICON_SETTINGS_LIGHT_XML = makeSettingsIcon('#1F2937');
 const ICON_SEARCH_XML = makeSearchIcon('#E2E8F0');
 const ICON_SEARCH_LIGHT_XML = makeSearchIcon('#1F2937');
+const ICON_REFRESH_XML = makeRefreshIcon('#E2E8F0');
+const ICON_REFRESH_LIGHT_XML = makeRefreshIcon('#1F2937');
 
 const ICON_MORE_XML = `<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1002,6 +1021,17 @@ const WIDGET_CALENDAR_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
             </LinearLayout>
 
             <ImageView
+                android:id="@+id/cal_btn_refresh"
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/widget_pill_bg"
+                android:contentDescription="刷新日程"
+                android:padding="4dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_widget_refresh" />
+
+            <ImageView
                 android:id="@+id/cal_btn_add"
                 android:layout_width="26dp"
                 android:layout_height="26dp"
@@ -1565,12 +1595,11 @@ const WIDGET_QUICKADD_PREVIEW_XML = `<?xml version="1.0" encoding="utf-8"?>
 const WIDGET_LUNAR_KT = `package dev.starhelm.mobile.widget
 
 import android.content.Context
-import android.icu.util.ChineseCalendar
-import android.os.Build
 import org.json.JSONObject
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.roundToInt
 
 data class LunarDayInfo(
     val subLabel: String,
@@ -1754,23 +1783,99 @@ object StarHelmLunar {
         return ym[String.format(Locale.US, "%02d-%02d", month1, day)] ?: ""
     }
 
-    private fun readLunarParts(year: Int, month1: Int, day: Int): Triple<String, Int, Boolean>? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
-        return try {
-            val gcal = Calendar.getInstance().apply {
-                set(year, month1 - 1, day, 12, 0, 0)
-                set(Calendar.MILLISECOND, 0)
+    // 1900-2100 Chinese Lunar bitmask table (zero ICU/ChineseCalendar dependency — 100x-1000x faster!)
+    // Exact parity with mobile/src/utils/lunar.ts:
+    // Bits 0..3: leap month (1..12, 0 if none); bit 16: leap month has 30 days;
+    // bits 15..4: normal months 1..12 length (1=30 days, 0=29 days; month 1 = bit 15).
+    private fun daysFromCivil(y: Int, m: Int, d: Int): Int {
+        val yr = if (m <= 2) y - 1 else y
+        val era = (if (yr >= 0) yr else yr - 399) / 400
+        val yoe = yr - era * 400
+        val mp = if (m > 2) m - 3 else m + 9
+        val doy = (153 * mp + 2) / 5 + d - 1
+        val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146097 + doe - 719468
+    }
+
+    private val LUNAR_START_CIVIL_DAY: Int = daysFromCivil(1900, 1, 31)
+    private val LUNAR_INFO = intArrayOf(
+        0x04bd8, 0x04ae0, 0x0a570, 0x054d5, 0x0d260, 0x0d950, 0x16554, 0x056a0, 0x09ad0, 0x055d2,
+        0x04ae0, 0x0a5b6, 0x0a4d0, 0x0d250, 0x1d255, 0x0b540, 0x0d6a0, 0x18da3, 0x095b0, 0x14977,
+        0x04970, 0x0a4b0, 0x1b0b6, 0x06a50, 0x06d40, 0x1ab54, 0x02b60, 0x09570, 0x052f2, 0x04970,
+        0x06566, 0x0d4a0, 0x0ea50, 0x16a95, 0x05ad0, 0x02b60, 0x186e3, 0x092e0, 0x1c8d7, 0x0c950,
+        0x0d4a0, 0x1d8a6, 0x0b550, 0x056a0, 0x1a5b4, 0x025d0, 0x092d0, 0x0d2b2, 0x0a950, 0x0b557,
+        0x06ca0, 0x0b550, 0x15355, 0x04db0, 0x025b0, 0x18573, 0x052b0, 0x0a9a8, 0x0e950, 0x06aa0,
+        0x0aea6, 0x0ab50, 0x04b60, 0x0aae4, 0x0a570, 0x05260, 0x0f263, 0x0d950, 0x05b57, 0x056a0,
+        0x096d0, 0x04dd5, 0x04ad0, 0x0a4d0, 0x0d4d4, 0x0d250, 0x0d558, 0x0b540, 0x0b6a0, 0x195a6,
+        0x095b0, 0x049b0, 0x0a974, 0x0a4b0, 0x0b27a, 0x06a50, 0x06d40, 0x1ad47, 0x0ab60, 0x09570,
+        0x04af5, 0x04970, 0x064b0, 0x074a3, 0x0ea50, 0x06b58, 0x05ac0, 0x0ab60, 0x096e5, 0x092e0,
+        0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5,
+        0x0a950, 0x0b4a0, 0x0bca4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x05270, 0x0a930,
+        0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, 0x0d260, 0x0ea65, 0x0d520,
+        0x0daa0, 0x076a3, 0x096d0, 0x04afb, 0x04ad0, 0x0a4d0, 0x1d0b6, 0x0d250, 0x0d520, 0x0dd45,
+        0x0b5a0, 0x056d0, 0x055b2, 0x049b0, 0x0a577, 0x0a4b0, 0x0aa50, 0x1b255, 0x06d20, 0x0ada0,
+        0x14b63, 0x09370, 0x049f8, 0x04970, 0x064b0, 0x168a6, 0x0ea50, 0x06b20, 0x1a6c4, 0x0aae0,
+        0x092e0, 0x0d2e3, 0x0c960, 0x0d557, 0x0d4a0, 0x0da50, 0x05d55, 0x056a0, 0x0a6d0, 0x055d4,
+        0x092d0, 0x0a9b8, 0x0a950, 0x0b4a0, 0x0b6a6, 0x0ad50, 0x055a0, 0x0aba4, 0x0a5b0, 0x052b0,
+        0x0b273, 0x06930, 0x07337, 0x06aa0, 0x0ad50, 0x14b55, 0x04b60, 0x0a570, 0x054e4, 0x0d160,
+        0x0e968, 0x0d520, 0x0daa0, 0x16aa6, 0x056d0, 0x04ae0, 0x0a9d4, 0x0a2d0, 0x0d150, 0x0f252,
+        0x0d520,
+    )
+    private val LUNAR_YEAR_DAYS: IntArray by lazy {
+        IntArray(LUNAR_INFO.size) { idx ->
+            val info = LUNAR_INFO[idx]
+            var sum = 348
+            var bit = 0x8000
+            while (bit > 0x8) {
+                if ((info and bit) != 0) sum += 1
+                bit = bit shr 1
             }
-            val cc = ChineseCalendar()
-            cc.timeInMillis = gcal.timeInMillis
-            val mIdx = (cc.get(ChineseCalendar.MONTH) + 1).coerceIn(1, 12)
-            val isLeap = cc.get(ChineseCalendar.IS_LEAP_MONTH) == 1
-            val lDay = cc.get(ChineseCalendar.DAY_OF_MONTH).coerceIn(1, 30)
-            val mName = (if (isLeap) "闰" else "") + LUNAR_MONTH_CN[mIdx]
-            Triple(mName, lDay, isLeap)
-        } catch (_: Throwable) {
-            null
+            val leap = info and 0xf
+            if (leap != 0) sum += if ((info and 0x10000) != 0) 30 else 29
+            sum
         }
+    }
+    private val LUNAR_YEAR_CUMULATIVE: IntArray by lazy {
+        val arr = IntArray(LUNAR_INFO.size + 1)
+        for (i in LUNAR_INFO.indices) {
+            arr[i + 1] = arr[i] + LUNAR_YEAR_DAYS[i]
+        }
+        arr
+    }
+
+    private fun readLunarPartsFromOffset(dayOffset: Int): Triple<String, Int, Boolean>? {
+        val cum = LUNAR_YEAR_CUMULATIVE
+        if (dayOffset < 0 || dayOffset >= cum[LUNAR_INFO.size]) return null
+        val maxIdx = LUNAR_INFO.size - 1
+        var idx = (dayOffset / 365.2422).toInt().coerceIn(0, maxIdx)
+        while (idx < maxIdx && dayOffset >= cum[idx + 1]) idx++
+        while (idx > 0 && dayOffset < cum[idx]) idx--
+        var offset = dayOffset - cum[idx]
+        val info = LUNAR_INFO[idx]
+        val leap = info and 0xf
+        var isLeap = false
+        var lm = 1
+        while (lm <= 12) {
+            val md = if ((info and (0x8000 shr (lm - 1))) != 0) 30 else 29
+            if (offset < md) break
+            offset -= md
+            if (leap == lm) {
+                val lmd = if ((info and 0x10000) != 0) 30 else 29
+                if (offset < lmd) {
+                    isLeap = true
+                    break
+                }
+                offset -= lmd
+            }
+            lm++
+        }
+        val baseMonth = if (lm in 1..12) LUNAR_MONTH_CN[lm] else "\${lm}月"
+        val mName = if (isLeap) "闰\$baseMonth" else baseMonth
+        return Triple(mName, offset + 1, isLeap)
+    }
+
+    private fun readLunarParts(year: Int, month1: Int, day: Int): Triple<String, Int, Boolean>? {
+        return readLunarPartsFromOffset(daysFromCivil(year, month1, day) - LUNAR_START_CIVIL_DAY)
     }
 
     @Synchronized
@@ -1781,7 +1886,8 @@ object StarHelmLunar {
         val md = String.format(Locale.US, "%02d-%02d", month1, day)
         val statutory = getStatutoryRestType(ymd)
         val solarTerm = getSolarTerm(year, month1, day)
-        val lunar = readLunarParts(year, month1, day)
+        val dayOffset = daysFromCivil(year, month1, day) - LUNAR_START_CIVIL_DAY
+        val lunar = readLunarPartsFromOffset(dayOffset)
 
         var lunarMonthDisplay = ""
         var lunarDayCn = ""
@@ -1801,15 +1907,7 @@ object StarHelmLunar {
             if (!isLeap) {
                 lunarKey = "\$mName-\$lDay"
                 if (mName == "腊月" && lDay >= 29) {
-                    val tomCal = Calendar.getInstance().apply {
-                        set(year, month1 - 1, day, 12, 0, 0)
-                        add(Calendar.DAY_OF_MONTH, 1)
-                    }
-                    val tom = readLunarParts(
-                        tomCal.get(Calendar.YEAR),
-                        tomCal.get(Calendar.MONTH) + 1,
-                        tomCal.get(Calendar.DAY_OF_MONTH)
-                    )
+                    val tom = readLunarPartsFromOffset(dayOffset + 1)
                     if (tom != null && !tom.third && tom.first == "正月" && tom.second == 1) {
                         isEve = true
                     }
@@ -1961,6 +2059,7 @@ data class WidgetAppearanceConfig(
     fun iconCalendar(): Int = if (isLight()) R.drawable.ic_widget_calendar_light else R.drawable.ic_widget_calendar
     fun iconAdd(): Int = if (isLight()) R.drawable.ic_widget_add_light else R.drawable.ic_widget_add
     fun iconSettings(): Int = if (isLight()) R.drawable.ic_widget_settings_light else R.drawable.ic_widget_settings
+    fun iconRefresh(): Int = if (isLight()) R.drawable.ic_widget_refresh_light else R.drawable.ic_widget_refresh
     fun iconSearch(): Int = if (isLight()) R.drawable.ic_widget_search_light else R.drawable.ic_widget_search
     fun iconPrev(): Int = if (isLight()) R.drawable.ic_widget_prev_light else R.drawable.ic_widget_prev
     fun iconNext(): Int = if (isLight()) R.drawable.ic_widget_next_light else R.drawable.ic_widget_next
@@ -2054,8 +2153,28 @@ object StarHelmWidgetStore {
     private const val KEY_CFG_SHOW_STATUS = "cfg_show_status_bar"
     private const val KEY_CFG_SHOW_DUE = "cfg_show_due_date"
     private const val KEY_CFG_SHOW_OVERDUE = "cfg_show_overdue"
+    private const val KEY_SNAPSHOT_TODAY_YMD = "snapshot_today_ymd"
 
     private val OTHER_STATUSES = setOf("queued", "needs_me", "paused", "failed")
+    private val YMD_PREFIX_RE = Regex("^(\\\\d{4}-\\\\d{2}-\\\\d{2})")
+    private val CLOCK_TIME_RE = Regex("(?:T|\\\\s+)(\\\\d{1,2}:\\\\d{2})")
+
+    private data class ParsedWidgetSnapshot(
+        val rawTasksJson: String,
+        val rawPendingJson: String,
+        val snapshotTodayYmd: String,
+        val activeItems: List<WidgetTaskItem>,
+        val shelvedItems: List<WidgetTaskItem>,
+        val byDateMap: HashMap<String, MutableList<WidgetTaskItem>>,
+        val longSpanItems: List<WidgetTaskItem>,
+    )
+
+    @Volatile
+    private var cachedSnapshot: ParsedWidgetSnapshot? = null
+
+    private fun invalidateSnapshotCache() {
+        cachedSnapshot = null
+    }
 
     fun updateAllWidgetTypes(context: Context) {
         StarHelmLunar.ensureHolidaysLoaded(context)
@@ -2126,12 +2245,12 @@ object StarHelmWidgetStore {
     }
 
     fun extractYmd(raw: String): String {
-        val m = Regex("^(\\\\d{4}-\\\\d{2}-\\\\d{2})").find(raw.trim())
+        val m = YMD_PREFIX_RE.find(raw.trim())
         return m?.groupValues?.getOrNull(1) ?: ""
     }
 
     fun extractClockTime(raw: String): String {
-        val m = Regex("(?:T|\\\\s+)(\\\\d{1,2}:\\\\d{2})").find(raw.trim())
+        val m = CLOCK_TIME_RE.find(raw.trim())
         val t = m?.groupValues?.getOrNull(1) ?: return ""
         val parts = t.split(":")
         val hh = parts.getOrNull(0)?.toIntOrNull() ?: return ""
@@ -2243,6 +2362,51 @@ object StarHelmWidgetStore {
         return out
     }
 
+    private fun computePendingFieldOverridesLocked(context: Context): Pair<Map<String, JSONObject>, Set<String>> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING, "[]") ?: "[]"
+        val edits = HashMap<String, JSONObject>()
+        val pinToggled = HashSet<String>()
+        val editKeys = arrayOf("title", "description", "startAt", "due", "priority")
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val tid = obj.optString("taskId").trim()
+                val sk = obj.optString("syncKey").trim()
+                if (tid.isBlank() && sk.isBlank()) continue
+                when (obj.optString("action")) {
+                    "edit_task" -> {
+                        val p = obj.optJSONObject("payload") ?: continue
+                        val targets = ArrayList<String>(2)
+                        if (tid.isNotBlank()) targets.add(tid)
+                        if (sk.isNotBlank()) targets.add("sk:\$sk")
+                        for (k in targets) {
+                            val merged = edits[k] ?: JSONObject()
+                            for (field in editKeys) {
+                                if (p.has(field) && !p.isNull(field)) {
+                                    merged.put(field, p.get(field))
+                                }
+                            }
+                            edits[k] = merged
+                        }
+                    }
+                    "toggle_pin" -> {
+                        if (tid.isNotBlank()) {
+                            if (!pinToggled.add(tid)) pinToggled.remove(tid)
+                        }
+                        if (sk.isNotBlank()) {
+                            val skKey = "sk:\$sk"
+                            if (!pinToggled.add(skKey)) pinToggled.remove(skKey)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return Pair(edits, pinToggled)
+    }
+
     private fun loadRecentCompletedKeysLocked(context: Context): Set<String> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_RECENT_COMPLETED, "{}") ?: "{}"
@@ -2264,17 +2428,16 @@ object StarHelmWidgetStore {
                 }
             }
             if (dirty) {
-                prefs.edit().putString(KEY_RECENT_COMPLETED, pruned.toString()).commit()
+                prefs.edit().putString(KEY_RECENT_COMPLETED, pruned.toString()).apply()
             }
         } catch (_: Exception) {
         }
         return active
     }
 
-    private fun recordRecentCompletedLocked(context: Context, taskId: String, syncKey: String) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private fun buildRecentCompletedJsonLocked(prefs: android.content.SharedPreferences, taskId: String, syncKey: String): String {
         val now = System.currentTimeMillis()
-        try {
+        return try {
             val obj = try { JSONObject(prefs.getString(KEY_RECENT_COMPLETED, "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
             val next = JSONObject()
             val iter = obj.keys()
@@ -2287,14 +2450,14 @@ object StarHelmWidgetStore {
             }
             if (taskId.isNotBlank()) next.put(taskId.trim(), now)
             if (syncKey.isNotBlank()) next.put("sk:\${syncKey.trim()}", now)
-            prefs.edit().putString(KEY_RECENT_COMPLETED, next.toString()).commit()
+            next.toString()
         } catch (_: Exception) {
+            "{}"
         }
     }
 
-    private fun clearRecentCompletedLocked(context: Context, taskId: String, syncKey: String) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        try {
+    private fun buildClearedRecentCompletedJsonLocked(prefs: android.content.SharedPreferences, taskId: String, syncKey: String): String? {
+        return try {
             val obj = JSONObject(prefs.getString(KEY_RECENT_COMPLETED, "{}") ?: "{}")
             var changed = false
             if (taskId.isNotBlank() && obj.has(taskId.trim())) {
@@ -2305,10 +2468,22 @@ object StarHelmWidgetStore {
                 obj.remove("sk:\${syncKey.trim()}")
                 changed = true
             }
-            if (changed) {
-                prefs.edit().putString(KEY_RECENT_COMPLETED, obj.toString()).commit()
-            }
+            if (changed) obj.toString() else null
         } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun recordRecentCompletedLocked(context: Context, taskId: String, syncKey: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_RECENT_COMPLETED, buildRecentCompletedJsonLocked(prefs, taskId, syncKey)).apply()
+    }
+
+    private fun clearRecentCompletedLocked(context: Context, taskId: String, syncKey: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val next = buildClearedRecentCompletedJsonLocked(prefs, taskId, syncKey)
+        if (next != null) {
+            prefs.edit().putString(KEY_RECENT_COMPLETED, next).apply()
         }
     }
 
@@ -2542,6 +2717,7 @@ object StarHelmWidgetStore {
     fun saveTasksJson(context: Context, json: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val statusOverrides = computePendingStatusOverridesLocked(context)
+        val (editOverrides, pinToggledKeys) = computePendingFieldOverridesLocked(context)
         val recentCompleted = loadRecentCompletedKeysLocked(context)
         val pendingCreatesRaw = prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]"
         var nextImageCacheJson: String? = null
@@ -2567,25 +2743,38 @@ object StarHelmWidgetStore {
             }
             val next = JSONArray()
             val seen = HashSet<String>()
+            val seenSyncKeys = HashSet<String>()
             // Prepend unsynced native widget quick-add drafts so a JS refresh never drops them before drain!
             val creates = JSONArray(pendingCreatesRaw)
             for (i in 0 until creates.length()) {
                 val c = creates.optJSONObject(i) ?: continue
-                val cid = c.optString("id")
+                val cid = c.optString("id").trim()
+                val csk = c.optString("syncKey", "").trim()
                 if (cid.isBlank() || statusOverrides[cid] == "done" || seen.contains(cid)) continue
+                if (csk.isNotBlank() && seenSyncKeys.contains(csk)) continue
                 seen.add(cid)
+                if (csk.isNotBlank()) seenSyncKeys.add(csk)
+                val draftPatch = editOverrides[cid] ?: (if (csk.isNotBlank()) editOverrides["sk:\$csk"] else null)
+                val draftPinned = pinToggledKeys.contains(cid) || (csk.isNotBlank() && pinToggledKeys.contains("sk:\$csk"))
+                val draftTitle = if (draftPatch != null && draftPatch.has("title")) draftPatch.optString("title", c.optString("title", "")) else c.optString("title", "")
+                val draftDesc = if (draftPatch != null && draftPatch.has("description")) draftPatch.optString("description", c.optString("description", "")) else c.optString("description", "")
+                val draftDue = if (draftPatch != null && draftPatch.has("due")) draftPatch.optString("due", c.optString("due", "")) else c.optString("due", "")
+                val draftPrio = if (draftPatch != null && draftPatch.has("priority")) draftPatch.optInt("priority", c.optInt("priority", 0)) else c.optInt("priority", 0)
+                val draftStart = if (draftPatch != null && draftPatch.has("startAt")) draftPatch.optString("startAt", c.optString("startAt", "")) else c.optString("startAt", "")
+                val draftStatus = statusOverrides[cid]
+                    ?: (if (c.optBoolean("dispatchAfter", false)) "queued" else "inbox")
                 next.put(
                     buildTaskJsonObject(
                         cid,
-                        c.optString("title", ""),
-                        c.optString("description", ""),
-                        c.optString("due", ""),
-                        c.optInt("priority", 0),
-                        c.optString("startAt", ""),
-                        false,
-                        if (c.optBoolean("dispatchAfter", false)) "queued" else "inbox",
+                        draftTitle,
+                        draftDesc,
+                        draftDue,
+                        draftPrio,
+                        draftStart,
+                        draftPinned,
+                        draftStatus,
                         c.optString("stationId", ""),
-                        c.optString("syncKey", ""),
+                        csk,
                     )
                 )
             }
@@ -2594,6 +2783,7 @@ object StarHelmWidgetStore {
                 val tid = obj.optString("id").trim()
                 val sk = obj.optString("syncKey").trim()
                 if (tid.isNotBlank() && seen.contains(tid)) continue
+                if (sk.isNotBlank() && seenSyncKeys.contains(sk)) continue
                 val overrideSt = statusOverrides[tid] ?: (if (sk.isNotBlank()) statusOverrides["sk:\$sk"] else null)
                 if (overrideSt != null) {
                     obj.put("status", overrideSt)
@@ -2601,21 +2791,42 @@ object StarHelmWidgetStore {
                     // Grace-period tombstone prevents stale multi-host/background snapshots from resurrecting a just-completed task.
                     obj.put("status", "done")
                 }
+                val editPatch = editOverrides[tid] ?: (if (sk.isNotBlank()) editOverrides["sk:\$sk"] else null)
+                if (editPatch != null) {
+                    if (editPatch.has("title")) obj.put("title", editPatch.optString("title", obj.optString("title", "")))
+                    if (editPatch.has("description")) obj.put("description", editPatch.optString("description", obj.optString("description", "")))
+                    if (editPatch.has("priority")) obj.put("priority", editPatch.optInt("priority", obj.optInt("priority", 0)))
+                    if (editPatch.has("startAt") || editPatch.has("due")) {
+                        val nextStart = if (editPatch.has("startAt")) editPatch.optString("startAt", "") else obj.optString("startAt", "")
+                        val nextDue = if (editPatch.has("due")) editPatch.optString("due", "") else obj.optString("dueAt", obj.optString("dueYmd", ""))
+                        applyScheduleFields(obj, nextStart, nextDue)
+                    }
+                }
+                val pinToggled = (tid.isNotBlank() && pinToggledKeys.contains(tid)) || (sk.isNotBlank() && pinToggledKeys.contains("sk:\$sk"))
+                if (pinToggled) {
+                    obj.put("pinned", !obj.optBoolean("pinned", false))
+                }
                 if (tid.isNotBlank()) seen.add(tid)
+                if (sk.isNotBlank()) seenSyncKeys.add(sk)
                 next.put(obj)
             }
             next.toString()
         } catch (_: Exception) {
-            json
+            try { extractTasksArray(json).toString() } catch (_: Exception) { "[]" }
         }
-        val editor = prefs.edit().putString(KEY_TASKS, finalJson)
+        invalidateSnapshotCache()
+        val nowCal = Calendar.getInstance()
+        val savedTodayYmd = formatYmd(nowCal.get(Calendar.YEAR), nowCal.get(Calendar.MONTH), nowCal.get(Calendar.DAY_OF_MONTH))
+        val editor = prefs.edit()
+            .putString(KEY_TASKS, finalJson)
+            .putString(KEY_SNAPSHOT_TODAY_YMD, savedTodayYmd)
         if (nextImageCacheJson != null) {
             editor.putString(KEY_IMAGE_CACHE, nextImageCacheJson)
         }
         if (nextHolidaysJson != null) {
             editor.putString(KEY_HOLIDAYS, nextHolidaysJson)
         }
-        editor.commit()
+        editor.apply()
         if (nextHolidaysObj != null) {
             StarHelmLunar.updateDynamicHolidays(nextHolidaysObj)
         }
@@ -2647,14 +2858,15 @@ object StarHelmWidgetStore {
             stationId,
             syncKey,
         )
+        val editor = prefs.edit()
         try {
-            val cur = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val cur = extractTasksArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             next.put(taskObj)
             for (i in 0 until cur.length()) {
                 next.put(cur.get(i))
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            editor.putString(KEY_TASKS, next.toString())
         } catch (_: Exception) {
         }
         try {
@@ -2672,9 +2884,11 @@ object StarHelmWidgetStore {
                 put("createdAt", System.currentTimeMillis())
             }
             creates.put(draft)
-            prefs.edit().putString(KEY_PENDING_CREATES, creates.toString()).apply()
+            editor.putString(KEY_PENDING_CREATES, creates.toString())
         } catch (_: Exception) {
         }
+        invalidateSnapshotCache()
+        editor.apply()
         return id
     }
 
@@ -2843,7 +3057,13 @@ object StarHelmWidgetStore {
         }
     }
 
-    private fun parseTaskObject(obj: JSONObject): WidgetTaskItem? {
+    private fun parseTaskObject(
+        obj: JSONObject,
+        todayYmd: String = "",
+        tomYmd: String = "",
+        plus7Ymd: String = "",
+        recomputeDateFlags: Boolean = false,
+    ): WidgetTaskItem? {
         val tid = obj.optString("id", "")
         if (tid.isBlank()) return null
         val status = obj.optString("status", "inbox")
@@ -2876,6 +3096,32 @@ object StarHelmWidgetStore {
                 )
             }
         }
+        val dueYmd = obj.optString("dueYmd", "")
+        val startYmd = obj.optString("startYmd", "")
+        var effOverdue = obj.optBoolean("overdue", false)
+        var effIsToday = obj.optBoolean("isToday", false)
+        var effIsTomorrow = obj.optBoolean("isTomorrow", false)
+        var effInNext7 = obj.optBoolean("inNext7Days", false)
+        if (recomputeDateFlags && todayYmd.isNotBlank()) {
+            val hasSpan = startYmd.isNotBlank() && dueYmd.isNotBlank() && startYmd <= dueYmd
+            val singleYmd = dueYmd.ifBlank { startYmd }
+            effOverdue = dueYmd.isNotBlank() && dueYmd < todayYmd
+            effIsToday = if (hasSpan) {
+                todayYmd >= startYmd && todayYmd <= dueYmd
+            } else {
+                singleYmd == todayYmd
+            }
+            effIsTomorrow = if (hasSpan) {
+                tomYmd.isNotBlank() && tomYmd >= startYmd && tomYmd <= dueYmd
+            } else {
+                tomYmd.isNotBlank() && singleYmd == tomYmd
+            }
+            effInNext7 = if (hasSpan) {
+                plus7Ymd.isNotBlank() && startYmd <= plus7Ymd && dueYmd >= todayYmd
+            } else {
+                plus7Ymd.isNotBlank() && singleYmd.isNotBlank() && singleYmd >= todayYmd && singleYmd <= plus7Ymd
+            }
+        }
         return WidgetTaskItem(
             id = tid,
             title = obj.optString("title", ""),
@@ -2897,14 +3143,14 @@ object StarHelmWidgetStore {
             status = status,
             priority = obj.optInt("priority", 0),
             dueAt = obj.optString("dueAt", ""),
-            dueYmd = obj.optString("dueYmd", ""),
+            dueYmd = dueYmd,
             dueLabel = obj.optString("dueLabel", ""),
-            overdue = obj.optBoolean("overdue", false),
-            isToday = obj.optBoolean("isToday", false),
-            isTomorrow = obj.optBoolean("isTomorrow", false),
-            inNext7Days = obj.optBoolean("inNext7Days", false),
+            overdue = effOverdue,
+            isToday = effIsToday,
+            isTomorrow = effIsTomorrow,
+            inNext7Days = effInNext7,
             startAt = obj.optString("startAt", ""),
-            startYmd = obj.optString("startYmd", ""),
+            startYmd = startYmd,
             spanLabel = obj.optString("spanLabel", ""),
             pinned = obj.optBoolean("pinned", false),
             syncKey = obj.optString("syncKey", ""),
@@ -2921,23 +3167,52 @@ object StarHelmWidgetStore {
         return false
     }
 
-    fun loadAllActiveItems(context: Context): List<WidgetTaskItem> {
-        val out = ArrayList<WidgetTaskItem>()
-        val raw = loadTasksJson(context)
-        val pendingDone = getPendingCompletedIds(context)
+    @Synchronized
+    private fun getParsedSnapshotLocked(context: Context): ParsedWidgetSnapshot {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawTasks = prefs.getString(KEY_TASKS, "[]") ?: "[]"
+        val rawPending = prefs.getString(KEY_PENDING, "[]") ?: "[]"
+        val nowCal = Calendar.getInstance()
+        val todayYmd = formatYmd(nowCal.get(Calendar.YEAR), nowCal.get(Calendar.MONTH), nowCal.get(Calendar.DAY_OF_MONTH))
+        val existing = cachedSnapshot
+        if (
+            existing != null &&
+            existing.rawTasksJson == rawTasks &&
+            existing.rawPendingJson == rawPending &&
+            existing.snapshotTodayYmd == todayYmd
+        ) {
+            return existing
+        }
+
+        val savedSnapshotYmd = prefs.getString(KEY_SNAPSHOT_TODAY_YMD, "") ?: ""
+        val recomputeDateFlags = savedSnapshotYmd != todayYmd
+        val tomCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, 1) }
+        val tomYmd = formatYmd(tomCal.get(Calendar.YEAR), tomCal.get(Calendar.MONTH), tomCal.get(Calendar.DAY_OF_MONTH))
+        val weekCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, 7) }
+        val plus7Ymd = formatYmd(weekCal.get(Calendar.YEAR), weekCal.get(Calendar.MONTH), weekCal.get(Calendar.DAY_OF_MONTH))
+
+        val pendingDone = pendingCompletedIdsLocked(context)
+        val active = ArrayList<WidgetTaskItem>()
+        val shelved = ArrayList<WidgetTaskItem>()
         try {
-            val arr = extractTasksArray(raw)
+            val arr = extractTasksArray(rawTasks)
             for (i in 0 until arr.length()) {
                 val obj: JSONObject = arr.optJSONObject(i) ?: continue
                 val tid = obj.optString("id", "")
+                val sk = obj.optString("syncKey", "").trim()
+                if (tid.isBlank() || pendingDone.contains(tid) || (sk.isNotBlank() && pendingDone.contains("sk:\$sk"))) continue
                 val status = obj.optString("status", "inbox")
-                if (tid.isBlank() || pendingDone.contains(tid)) continue
-                if (status == "done" || status == "cancelled" || status == "archived" || status == "shelved") {
+                if (status == "done" || status == "cancelled" || status == "archived") {
                     continue
                 }
-                parseTaskObject(obj)?.let { out.add(it) }
+                val item = parseTaskObject(obj, todayYmd, tomYmd, plus7Ymd, recomputeDateFlags) ?: continue
+                if (status == "shelved") {
+                    shelved.add(item)
+                } else {
+                    active.add(item)
+                }
             }
-            out.sortWith(
+            active.sortWith(
                 compareByDescending<WidgetTaskItem> { it.pinned }
                     .thenByDescending { it.overdue }
                     .thenByDescending { it.priority }
@@ -2945,30 +3220,67 @@ object StarHelmWidgetStore {
             )
         } catch (_: Exception) {
         }
-        return out
+
+        val byDate = HashMap<String, MutableList<WidgetTaskItem>>()
+        val longSpans = ArrayList<WidgetTaskItem>()
+        val spanCal = Calendar.getInstance()
+        for (item in active) {
+            if (item.startYmd.length == 10 && item.dueYmd.length == 10 && item.startYmd < item.dueYmd) {
+                val sp = item.startYmd.split("-")
+                val sy = sp.getOrNull(0)?.toIntOrNull()
+                val sm = sp.getOrNull(1)?.toIntOrNull()
+                val sd = sp.getOrNull(2)?.toIntOrNull()
+                if (sy != null && sm != null && sd != null && sm in 1..12 && sd in 1..31) {
+                    spanCal.set(sy, sm - 1, sd, 12, 0, 0)
+                    var days = 0
+                    var exceeded = false
+                    while (true) {
+                        val ymd = formatYmd(spanCal.get(Calendar.YEAR), spanCal.get(Calendar.MONTH), spanCal.get(Calendar.DAY_OF_MONTH))
+                        if (ymd > item.dueYmd) break
+                        byDate.getOrPut(ymd) { ArrayList() }.add(item)
+                        days++
+                        if (days > 62) {
+                            exceeded = true
+                            break
+                        }
+                        spanCal.add(Calendar.DAY_OF_MONTH, 1)
+                    }
+                    if (exceeded) longSpans.add(item)
+                } else {
+                    longSpans.add(item)
+                }
+            } else {
+                val singleYmd = item.dueYmd.ifBlank { item.startYmd }
+                if (singleYmd.isNotBlank()) {
+                    byDate.getOrPut(singleYmd) { ArrayList() }.add(item)
+                }
+            }
+        }
+
+        val snap = ParsedWidgetSnapshot(
+            rawTasksJson = rawTasks,
+            rawPendingJson = rawPending,
+            snapshotTodayYmd = todayYmd,
+            activeItems = active,
+            shelvedItems = shelved,
+            byDateMap = byDate,
+            longSpanItems = longSpans,
+        )
+        cachedSnapshot = snap
+        return snap
+    }
+
+    fun loadAllActiveItems(context: Context): List<WidgetTaskItem> {
+        return getParsedSnapshotLocked(context).activeItems
     }
 
     fun loadShelvedItems(context: Context): List<WidgetTaskItem> {
-        val out = ArrayList<WidgetTaskItem>()
-        val raw = loadTasksJson(context)
-        val pendingDone = getPendingCompletedIds(context)
-        try {
-            val arr = extractTasksArray(raw)
-            for (i in 0 until arr.length()) {
-                val obj: JSONObject = arr.optJSONObject(i) ?: continue
-                val tid = obj.optString("id", "")
-                if (tid.isBlank() || pendingDone.contains(tid)) continue
-                if (obj.optString("status", "") != "shelved") continue
-                parseTaskObject(obj)?.let { out.add(it) }
-            }
-        } catch (_: Exception) {
-        }
-        return out
+        return getParsedSnapshotLocked(context).shelvedItems
     }
 
     fun loadAllCachedItems(context: Context, includeShelved: Boolean = false): List<WidgetTaskItem> {
-        val active = loadAllActiveItems(context)
-        return if (includeShelved) active + loadShelvedItems(context) else active
+        val snap = getParsedSnapshotLocked(context)
+        return if (includeShelved) snap.activeItems + snap.shelvedItems else snap.activeItems
     }
 
     fun countByStatusForView(context: Context, view: String = getCurrentView(context)): Map<String, Int> {
@@ -3040,7 +3352,14 @@ object StarHelmWidgetStore {
     }
 
     fun loadItemsForDate(context: Context, ymd: String): List<WidgetTaskItem> {
-        return loadAllActiveItems(context).filter { taskMatchesDate(it, ymd) }
+        if (ymd.isBlank()) return emptyList()
+        val snap = getParsedSnapshotLocked(context)
+        val base = snap.byDateMap[ymd]
+        if (snap.longSpanItems.isEmpty()) {
+            return base ?: emptyList()
+        }
+        val extra = snap.longSpanItems.filter { taskMatchesDate(it, ymd) && (base == null || base.none { b -> b.id == it.id }) }
+        return if (extra.isEmpty()) (base ?: emptyList()) else (base.orEmpty() + extra)
     }
 
     fun buildDisplayRows(items: List<WidgetTaskItem>, view: String): List<WidgetListRow> {
@@ -3088,8 +3407,8 @@ object StarHelmWidgetStore {
         title: String,
         isOverdue: Boolean,
         scaleComp: Float = 1f,
+        cfg: WidgetConfig = getConfig(context),
     ): RemoteViews {
-        val cfg = getConfig(context)
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_section)
         rv.setTextViewText(R.id.widget_section_title, title)
         rv.setTextViewTextSize(R.id.widget_section_title, TypedValue.COMPLEX_UNIT_SP, (cfg.dueSp() - 1.5f).coerceAtLeast(10.5f) * scaleComp)
@@ -3114,8 +3433,8 @@ object StarHelmWidgetStore {
         item: WidgetTaskItem,
         view: String = "today",
         scaleComp: Float = 1f,
+        cfg: WidgetConfig = getConfig(context),
     ): RemoteViews {
-        val cfg = getConfig(context)
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         val displayTitle = if (item.pinned) "★ \${item.title}" else item.title
         rv.setTextViewText(R.id.widget_item_title, displayTitle)
@@ -3172,8 +3491,9 @@ object StarHelmWidgetStore {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_TASKS, "[]") ?: "[]"
         var taskSyncKey = ""
+        var nextTasksJson: String? = null
         try {
-            val arr = JSONArray(raw)
+            val arr = extractTasksArray(raw)
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -3183,12 +3503,13 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).commit()
+            nextTasksJson = next.toString()
         } catch (_: Exception) {
         }
-        recordRecentCompletedLocked(context, taskId, taskSyncKey)
+        val nextRecentJson = buildRecentCompletedJsonLocked(prefs, taskId, taskSyncKey)
 
         val pendRaw = prefs.getString(KEY_PENDING, "[]") ?: "[]"
+        var nextPendingJson: String? = null
         try {
             val pend = JSONArray(pendRaw)
             val nextPend = JSONArray()
@@ -3212,9 +3533,16 @@ object StarHelmWidgetStore {
                 act.put("at", System.currentTimeMillis())
                 nextPend.put(act)
             }
-            prefs.edit().putString(KEY_PENDING, nextPend.toString()).commit()
+            nextPendingJson = nextPend.toString()
         } catch (_: Exception) {
         }
+
+        // Coalesce KEY_TASKS, KEY_RECENT_COMPLETED, and KEY_PENDING into 1 async apply() instead of 3 sync fsyncs!
+        invalidateSnapshotCache()
+        val editor = prefs.edit().putString(KEY_RECENT_COMPLETED, nextRecentJson)
+        if (nextTasksJson != null) editor.putString(KEY_TASKS, nextTasksJson)
+        if (nextPendingJson != null) editor.putString(KEY_PENDING, nextPendingJson)
+        editor.apply()
     }
 
     @Synchronized
@@ -3222,8 +3550,9 @@ object StarHelmWidgetStore {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var taskSyncKey = ""
+        var nextTasksJson: String? = null
         try {
-            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val arr = extractTasksArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -3233,10 +3562,11 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).commit()
+            nextTasksJson = next.toString()
         } catch (_: Exception) {
         }
-        clearRecentCompletedLocked(context, taskId, taskSyncKey)
+        val clearedRecentJson = buildClearedRecentCompletedJsonLocked(prefs, taskId, taskSyncKey)
+        var nextPendingJson: String? = null
         try {
             val pend = JSONArray(prefs.getString(KEY_PENDING, "[]") ?: "[]")
             val kept = JSONArray()
@@ -3258,9 +3588,15 @@ object StarHelmWidgetStore {
                 act.put("at", System.currentTimeMillis())
                 kept.put(act)
             }
-            prefs.edit().putString(KEY_PENDING, kept.toString()).commit()
+            nextPendingJson = kept.toString()
         } catch (_: Exception) {
         }
+        invalidateSnapshotCache()
+        val editor = prefs.edit()
+        if (nextTasksJson != null) editor.putString(KEY_TASKS, nextTasksJson)
+        if (clearedRecentJson != null) editor.putString(KEY_RECENT_COMPLETED, clearedRecentJson)
+        if (nextPendingJson != null) editor.putString(KEY_PENDING, nextPendingJson)
+        editor.apply()
     }
 
     @Synchronized
@@ -3269,8 +3605,9 @@ object StarHelmWidgetStore {
         val now = Calendar.getInstance()
         val todayYmd = formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
         var moved = 0
+        val editor = prefs.edit()
         try {
-            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val arr = extractTasksArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -3286,7 +3623,7 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            editor.putString(KEY_TASKS, next.toString())
         } catch (_: Exception) {
         }
         if (moved > 0) {
@@ -3307,11 +3644,13 @@ object StarHelmWidgetStore {
                     act.put("action", "postpone_overdue")
                     act.put("at", System.currentTimeMillis())
                     pend.put(act)
-                    prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+                    editor.putString(KEY_PENDING, pend.toString())
                 }
             } catch (_: Exception) {
             }
         }
+        invalidateSnapshotCache()
+        editor.apply()
         return moved
     }
 
@@ -3329,8 +3668,9 @@ object StarHelmWidgetStore {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var updatedItem: WidgetTaskItem? = null
         var taskSyncKey = ""
+        val editor = prefs.edit()
         try {
-            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val arr = extractTasksArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -3348,7 +3688,7 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            editor.putString(KEY_TASKS, next.toString())
         } catch (_: Exception) {
         }
 
@@ -3366,9 +3706,11 @@ object StarHelmWidgetStore {
                         break
                     }
                 }
-                prefs.edit().putString(KEY_PENDING_CREATES, creates.toString()).apply()
+                editor.putString(KEY_PENDING_CREATES, creates.toString())
             } catch (_: Exception) {
             }
+            invalidateSnapshotCache()
+            editor.apply()
             return updatedItem
         }
 
@@ -3406,9 +3748,11 @@ object StarHelmWidgetStore {
                 act.put("payload", p)
                 pend.put(act)
             }
-            prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+            editor.putString(KEY_PENDING, pend.toString())
         } catch (_: Exception) {
         }
+        invalidateSnapshotCache()
+        editor.apply()
         return updatedItem
     }
 
@@ -3418,8 +3762,9 @@ object StarHelmWidgetStore {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var nextPinned = false
         var taskSyncKey = ""
+        val editor = prefs.edit()
         try {
-            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val arr = extractTasksArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -3430,7 +3775,7 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            editor.putString(KEY_TASKS, next.toString())
         } catch (_: Exception) {
         }
         try {
@@ -3454,9 +3799,11 @@ object StarHelmWidgetStore {
                 act.put("at", System.currentTimeMillis())
                 kept.put(act)
             }
-            prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
+            editor.putString(KEY_PENDING, kept.toString())
         } catch (_: Exception) {
         }
+        invalidateSnapshotCache()
+        editor.apply()
         return nextPinned
     }
 
@@ -3465,8 +3812,9 @@ object StarHelmWidgetStore {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var taskSyncKey = ""
+        val editor = prefs.edit()
         try {
-            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val arr = extractTasksArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -3476,7 +3824,7 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            editor.putString(KEY_TASKS, next.toString())
         } catch (_: Exception) {
         }
         try {
@@ -3489,9 +3837,11 @@ object StarHelmWidgetStore {
             act.put("at", System.currentTimeMillis())
             act.put("payload", JSONObject().put("reason", reason))
             pend.put(act)
-            prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+            editor.putString(KEY_PENDING, pend.toString())
         } catch (_: Exception) {
         }
+        invalidateSnapshotCache()
+        editor.apply()
     }
 
     @Synchronized
@@ -3499,8 +3849,9 @@ object StarHelmWidgetStore {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var taskSyncKey = ""
+        val editor = prefs.edit()
         try {
-            val arr = JSONArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
+            val arr = extractTasksArray(prefs.getString(KEY_TASKS, "[]") ?: "[]")
             val next = JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -3511,7 +3862,7 @@ object StarHelmWidgetStore {
                 }
                 next.put(obj)
             }
-            prefs.edit().putString(KEY_TASKS, next.toString()).apply()
+            editor.putString(KEY_TASKS, next.toString())
         } catch (_: Exception) {
         }
         if (taskId.startsWith("widget_")) {
@@ -3525,9 +3876,11 @@ object StarHelmWidgetStore {
                         break
                     }
                 }
-                prefs.edit().putString(KEY_PENDING_CREATES, creates.toString()).apply()
+                editor.putString(KEY_PENDING_CREATES, creates.toString())
             } catch (_: Exception) {
             }
+            invalidateSnapshotCache()
+            editor.apply()
             return
         }
         try {
@@ -3540,9 +3893,11 @@ object StarHelmWidgetStore {
             if (stationId.isNotBlank()) act.put("stationId", stationId)
             act.put("at", System.currentTimeMillis())
             pend.put(act)
-            prefs.edit().putString(KEY_PENDING, pend.toString()).apply()
+            editor.putString(KEY_PENDING, pend.toString())
         } catch (_: Exception) {
         }
+        invalidateSnapshotCache()
+        editor.apply()
     }
 
     @Synchronized
@@ -3566,22 +3921,27 @@ object StarHelmWidgetStore {
             val kept = JSONArray()
             for (i in 0 until pendArr.length()) {
                 val obj = pendArr.optJSONObject(i) ?: continue
-                val entryId = obj.optString("id", "")
-                val tid = obj.optString("taskId", "")
-                if ((entryId.isNotBlank() && removeSet.contains(entryId)) ||
-                    (tid.isNotBlank() && removeSet.contains(tid))
-                ) {
+                val entryId = obj.optString("id", "").trim()
+                val tid = obj.optString("taskId", "").trim()
+                val matched = if (entryId.isNotBlank()) {
+                    removeSet.contains(entryId)
+                } else {
+                    tid.isNotBlank() && removeSet.contains(tid)
+                }
+                if (matched) {
                     continue
                 }
                 kept.put(obj)
             }
-            prefs.edit().putString(KEY_PENDING, kept.toString()).commit()
+            invalidateSnapshotCache()
+            prefs.edit().putString(KEY_PENDING, kept.toString()).apply()
         } catch (_: Exception) {
         }
     }
 
     @Synchronized
     fun clearPendingActions(context: Context) {
+        invalidateSnapshotCache()
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_PENDING, "[]")
@@ -3597,12 +3957,17 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import java.util.concurrent.Executors
 
 /**
  * Transparent no-history trampoline Activity launched directly from AppWidget PendingIntent.getActivity
  * so Android 14/15/16 Background Activity Launch (BAL) hardening never blocks widget item taps.
  */
 class StarHelmWidgetActionActivity : Activity() {
+    companion object {
+        private val actionExecutor = Executors.newSingleThreadExecutor()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val itemAction = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_ITEM_ACTION) ?: "open"
@@ -3610,9 +3975,7 @@ class StarHelmWidgetActionActivity : Activity() {
         val listSource = intent?.getStringExtra(StarHelmWidgetProvider.EXTRA_LIST_SOURCE) ?: "widget"
         Log.i("StarHelmWidget", "ActionActivity action=$itemAction taskId=$taskId src=$listSource")
         if (itemAction == "toggle" && taskId.isNotBlank()) {
-            StarHelmWidgetStore.markTaskCompletedOffline(applicationContext, taskId)
-            StarHelmWidgetStore.updateAllWidgetTypes(applicationContext)
-            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_complete", force = true)
+            val appCtx = applicationContext
             val bounds = intent?.sourceBounds
             val celebrateIntent = Intent(this, StarHelmWidgetCelebrateActivity::class.java).apply {
                 if (bounds != null && !bounds.isEmpty) {
@@ -3630,10 +3993,22 @@ class StarHelmWidgetActionActivity : Activity() {
                 overridePendingTransition(0, 0)
             } catch (e: Exception) {
                 Log.w("StarHelmWidget", "Failed to launch celebration overlay", e)
-                StarHelmCelebrationFx.playSuccessFeedback(applicationContext)
+                StarHelmCelebrationFx.playSuccessFeedback(appCtx)
             }
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+            actionExecutor.execute {
+                try {
+                    StarHelmWidgetStore.markTaskCompletedOffline(appCtx, taskId)
+                    StarHelmWidgetStore.updateAllWidgetTypes(appCtx)
+                    StarHelmWidgetSyncScheduler.triggerImmediate(appCtx, "widget_complete", force = true)
+                } catch (e: Exception) {
+                    Log.w("StarHelmWidget", "Background widget toggle failed for $taskId", e)
+                }
+            }
+            return
         } else if (taskId.isNotBlank()) {
-            StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_open_detail", force = false)
             // TickTick-aligned: show rich swipeable floating Task Detail overlay over Home Screen (NO jump to MainActivity!)
             val peekIntent = Intent(this, StarHelmWidgetTaskDetailActivity::class.java).apply {
                 putExtra(StarHelmWidgetProvider.EXTRA_TASK_ID, taskId)
@@ -3916,12 +4291,12 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                         if (row.isSection) {
                             builder.addItem(
                                 "sec_\${row.sectionTitle}_\$styleKey".hashCode().toLong(),
-                                StarHelmWidgetStore.buildSectionRemoteViews(context, row.sectionTitle, row.isOverdueSection, comp)
+                                StarHelmWidgetStore.buildSectionRemoteViews(context, row.sectionTitle, row.isOverdueSection, comp, cfg)
                             )
                         } else if (row.task != null) {
                             builder.addItem(
                                 "\${row.task.id}_\$styleKey".hashCode().toLong(),
-                                StarHelmWidgetStore.buildItemRemoteViews(context, row.task, curView, comp)
+                                StarHelmWidgetStore.buildItemRemoteViews(context, row.task, curView, comp, cfg)
                             )
                         }
                     }
@@ -3971,13 +4346,11 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
             ACTION_SWITCH_VIEW -> {
                 StarHelmWidgetStore.cycleView(context)
                 updateAllWidgets(context)
-                StarHelmWidgetSyncScheduler.triggerImmediate(context, "list_switch_view", force = false)
             }
             ACTION_SET_STATUS -> {
                 val st = intent.getStringExtra(EXTRA_STATUS) ?: "all"
                 StarHelmWidgetStore.setStatusFilter(context, st)
                 updateAllWidgets(context)
-                StarHelmWidgetSyncScheduler.triggerImmediate(context, "list_set_status", force = false)
             }
             ACTION_POSTPONE_OVERDUE -> {
                 val moved = StarHelmWidgetStore.postponeOverdueOffline(context)
@@ -4010,6 +4383,7 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
+import android.widget.Toast
 import dev.starhelm.mobile.R
 import java.util.Calendar
 
@@ -4022,6 +4396,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
         const val ACTION_CAL_TODAY = "dev.starhelm.mobile.widget.ACTION_CAL_TODAY"
         const val ACTION_CAL_SELECT_DAY = "dev.starhelm.mobile.widget.ACTION_CAL_SELECT_DAY"
         const val ACTION_CAL_TOGGLE_WEEK = "dev.starhelm.mobile.widget.ACTION_CAL_TOGGLE_WEEK"
+        const val ACTION_CAL_REFRESH = "dev.starhelm.mobile.widget.ACTION_CAL_REFRESH"
         const val EXTRA_YMD = "selected_ymd"
 
         private val WK_IDS = intArrayOf(
@@ -4103,6 +4478,8 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 views.setTextViewTextSize(R.id.cal_btn_today, TypedValue.COMPLEX_UNIT_SP, cfg.calMetaSp() * gridComp)
                 views.setImageViewResource(R.id.cal_btn_prev, cfg.iconPrev())
                 views.setImageViewResource(R.id.cal_btn_next, cfg.iconNext())
+                views.setImageViewResource(R.id.cal_btn_refresh, cfg.iconRefresh())
+                views.setInt(R.id.cal_btn_refresh, "setBackgroundResource", cfg.pillInactiveBg())
                 views.setImageViewResource(R.id.cal_btn_add, cfg.iconAdd())
                 views.setImageViewResource(R.id.cal_btn_settings, cfg.iconSettings())
                 for (wkId in WK_IDS) {
@@ -4174,6 +4551,15 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                         StarHelmWidgetProvider.immutableFlags()
                     )
                 )
+                views.setOnClickPendingIntent(
+                    R.id.cal_btn_refresh,
+                    PendingIntent.getBroadcast(
+                        context,
+                        209,
+                        Intent(context, StarHelmCalendarWidgetProvider::class.java).apply { action = ACTION_CAL_REFRESH },
+                        StarHelmWidgetProvider.immutableFlags()
+                    )
+                )
 
                 val addForDayPi = PendingIntent.getActivity(
                     context,
@@ -4185,8 +4571,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 views.setOnClickPendingIntent(R.id.cal_agenda_add, addForDayPi)
                 views.setOnClickPendingIntent(R.id.cal_agenda_empty, addForDayPi)
 
-                val allTasks = StarHelmWidgetStore.loadAllActiveItems(context)
-
+                // O(1) snapshot date lookup per calendar cell instead of 42xN linear filter loops
                 val firstCal = Calendar.getInstance().apply { set(year, month, 1) }
                 val startWd = (firstCal.get(Calendar.DAY_OF_WEEK) + 5) % 7 // Mon=0 .. Sun=6
                 val daysInMonth = firstCal.getActualMaximum(Calendar.DAY_OF_MONTH)
@@ -4248,8 +4633,8 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                     views.setTextColor(LUNAR_IDS[i], lunarColor)
                     views.setTextViewTextSize(LUNAR_IDS[i], TypedValue.COMPLEX_UNIT_SP, (9f * gridComp).coerceIn(8.5f, 11f))
 
-                    // Multi-day span aware task matching
-                    val dayItems = allTasks.filter { StarHelmWidgetStore.taskMatchesDate(it, cellYmd) }
+                    // O(1) multi-day span aware lookup from ParsedWidgetSnapshot.byDateMap
+                    val dayItems = StarHelmWidgetStore.loadItemsForDate(context, cellYmd)
                     if (dayItems.isNotEmpty()) {
                         val top = dayItems[0]
                         val isSpan = top.spanLabel.isNotBlank()
@@ -4344,7 +4729,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                     for (item in selItems) {
                         builder.addItem(
                             "\${item.id}_\$styleKey".hashCode().toLong(),
-                            StarHelmWidgetStore.buildItemRemoteViews(context, item, "calendar", comp)
+                            StarHelmWidgetStore.buildItemRemoteViews(context, item, "calendar", comp, cfg)
                         )
                     }
                     views.setRemoteAdapter(R.id.cal_agenda_list, builder.build())
@@ -4391,6 +4776,10 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         for (id in appWidgetIds) updateAppWidget(context, appWidgetManager, id)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            @Suppress("DEPRECATION")
+            appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.cal_agenda_list)
+        }
         StarHelmWidgetSyncScheduler.schedulePeriodic(context)
         StarHelmWidgetSyncScheduler.triggerImmediate(context, "cal_on_update", force = false)
     }
@@ -4414,6 +4803,17 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
             ACTION_CAL_TODAY -> {
                 StarHelmWidgetStore.resetCalendarToToday(context)
                 updateAllWidgets(context)
+                StarHelmWidgetSyncScheduler.triggerImmediate(context, "cal_today", force = false)
+            }
+            ACTION_CAL_REFRESH -> {
+                updateAllWidgets(context)
+                StarHelmWidgetSyncScheduler.triggerImmediate(
+                    context,
+                    "cal_manual_refresh",
+                    force = true,
+                    requireNetwork = false
+                )
+                Toast.makeText(context, "正在刷新日程…", Toast.LENGTH_SHORT).show()
             }
             ACTION_CAL_TOGGLE_WEEK -> {
                 StarHelmWidgetStore.toggleCalendarWeekCollapsed(context)
@@ -4426,10 +4826,14 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                     val isDouble = StarHelmWidgetStore.recordCalendarTapAndCheckDouble(context, ymd)
                     StarHelmWidgetStore.selectCalendarDay(context, ymd)
                     updateAllWidgets(context)
+                    // Selected cells already bind a direct PendingIntent.getActivity (100% BAL-safe on Android 10-16).
+                    // Guard legacy/double-tap broadcast launches cleanly so BAL never throws.
                     if (ymd == prevSel || isDouble) {
                         try {
-                            context.startActivity(StarHelmWidgetProvider.quickAddIntent(context, ymd))
-                        } catch (_: Exception) {
+                            val qa = StarHelmWidgetProvider.quickAddIntent(context, ymd)
+                            context.startActivity(qa)
+                        } catch (_: SecurityException) {
+                        } catch (_: Throwable) {
                         }
                     }
                 }
@@ -4735,11 +5139,17 @@ class StarHelmWidgetService : RemoteViewsService() {
 private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
     @Volatile
     private var rows: List<WidgetListRow> = emptyList()
+    @Volatile
+    private var cachedCfg: WidgetConfig = WidgetConfig()
+    @Volatile
+    private var cachedView: String = "today"
 
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
+        cachedCfg = StarHelmWidgetStore.getConfig(context)
         val curView = StarHelmWidgetStore.getCurrentView(context)
+        cachedView = curView
         val items = StarHelmWidgetStore.loadFilteredItems(
             context,
             curView,
@@ -4761,11 +5171,12 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
             return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         }
         val row = snap[position]
+        val cfg = cachedCfg
         return if (row.isSection) {
-            StarHelmWidgetStore.buildSectionRemoteViews(context, row.sectionTitle, row.isOverdueSection)
+            StarHelmWidgetStore.buildSectionRemoteViews(context, row.sectionTitle, row.isOverdueSection, 1f, cfg)
         } else {
             val task = row.task ?: return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
-            StarHelmWidgetStore.buildItemRemoteViews(context, task, StarHelmWidgetStore.getCurrentView(context))
+            StarHelmWidgetStore.buildItemRemoteViews(context, task, cachedView, 1f, cfg)
         }
     }
 
@@ -4787,10 +5198,13 @@ class StarHelmCalendarWidgetService : RemoteViewsService() {
 private class StarHelmCalendarWidgetFactory(private val context: Context) : RemoteViewsService.RemoteViewsFactory {
     @Volatile
     private var items: List<WidgetTaskItem> = emptyList()
+    @Volatile
+    private var cachedCfg: WidgetConfig = WidgetConfig()
 
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
+        cachedCfg = StarHelmWidgetStore.getConfig(context)
         val (_, _, selectedYmd) = StarHelmWidgetStore.getCalendarState(context)
         items = StarHelmWidgetStore.loadItemsForDate(context, selectedYmd)
     }
@@ -4806,7 +5220,7 @@ private class StarHelmCalendarWidgetFactory(private val context: Context) : Remo
         if (position < 0 || position >= snap.size) {
             return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         }
-        return StarHelmWidgetStore.buildItemRemoteViews(context, snap[position], "calendar")
+        return StarHelmWidgetStore.buildItemRemoteViews(context, snap[position], "calendar", 1f, cachedCfg)
     }
 
     override fun getLoadingView(): RemoteViews? = null
@@ -4990,6 +5404,8 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_settings_light.xml'), ICON_SETTINGS_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_search.xml'), ICON_SEARCH_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_search_light.xml'), ICON_SEARCH_LIGHT_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_refresh.xml'), ICON_REFRESH_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'ic_widget_refresh_light.xml'), ICON_REFRESH_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p5.xml'), makeCheckboxDrawable('#E5534B'), 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p3.xml'), makeCheckboxDrawable('#F0B43C'), 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_cb_p1.xml'), makeCheckboxDrawable('#4C8DFF'), 'utf8');
@@ -5032,6 +5448,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(ktDir, 'StarHelmQuickAddWidgetProvider.kt'), WIDGET_QUICKADD_PROVIDER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetService.kt'), WIDGET_SERVICE_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetSyncWorker.kt'), WIDGET_SYNC_WORKER_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmPushSyncReceiver.kt'), PUSH_SYNC_RECEIVER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetBridgeModule.kt'), WIDGET_BRIDGE_MODULE_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetBridgePackage.kt'), WIDGET_BRIDGE_PACKAGE_KT, 'utf8');
 }
@@ -5192,6 +5609,23 @@ function withStarHelmWidget(config) {
     ensureWidgetReceiver(app, '.widget.StarHelmCalendarWidgetProvider', '星舵月历视图', '@xml/widget_calendar_info');
     ensureWidgetReceiver(app, '.widget.StarHelmCompactWidgetProvider', '星舵今日速览', '@xml/widget_compact_info');
     ensureWidgetReceiver(app, '.widget.StarHelmQuickAddWidgetProvider', '星舵快速添加', '@xml/widget_quickadd_info');
+
+    // 1b. Passive FCM BroadcastReceiver for instant widget sync when app is killed/backgrounded
+    app.receiver = app.receiver || [];
+    if (!app.receiver.some(r => r?.$?.['android:name'] === '.widget.StarHelmPushSyncReceiver')) {
+      app.receiver.push({
+        $: {
+          'android:name': '.widget.StarHelmPushSyncReceiver',
+          'android:exported': 'true',
+          'android:permission': 'com.google.android.c2dm.permission.SEND',
+        },
+        'intent-filter': [
+          {
+            action: [{ $: { 'android:name': 'com.google.android.c2dm.intent.RECEIVE' } }],
+          },
+        ],
+      });
+    }
 
     // 2. Widget trampoline + TickTick-aligned Settings & Translucent Floating Overlay Activities
     app.activity = app.activity || [];

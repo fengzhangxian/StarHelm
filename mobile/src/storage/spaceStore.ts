@@ -15,6 +15,28 @@ export const KEY_OFFLINE_MAILBOX_META = 'starhelm_offline_mailbox_meta_v1';
 export const KEY_OFFLINE_MAILBOX_EPOCH_KEY = 'starhelm_offline_mailbox_epoch_key_v1';
 export const KEY_OFFLINE_MAILBOX_WEBDAV_PWD = 'starhelm_offline_mailbox_webdav_pwd_v1';
 
+const storageKeyLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * Serializes read-modify-write operations on the same AsyncStorage/KV key
+ * so concurrent callers cannot clobber each other's updates.
+ */
+export function withStorageKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = storageKeyLocks.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(() => fn());
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  storageKeyLocks.set(key, tail);
+  tail.finally(() => {
+    if (storageKeyLocks.get(key) === tail) {
+      storageKeyLocks.delete(key);
+    }
+  });
+  return run;
+}
+
 export interface SimpleKVStorage {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
@@ -330,46 +352,50 @@ export async function enqueuePendingOutboxToKV(
   kv: SimpleKVStorage,
   input: EnqueuePendingOutboxInput,
 ): Promise<PendingOutboxItem> {
-  const list = await loadPendingOutboxFromKV(kv);
-  const clientRequestId = (input.clientRequestId || '').trim() || `outbox_${randomToken(10)}`;
-  const existing = list.find(item => item.clientRequestId === clientRequestId);
-  if (existing) {
-    return existing;
-  }
-  const createdAt = typeof input.createdAt === 'number' ? input.createdAt : Date.now();
-  const id = (input.id || '').trim() || `outbox_${createdAt}_${randomToken(4)}`;
-  const rawPayload = { ...(input.payload || {}) };
-  const resolvedSyncKey =
-    String(input.syncKey || (typeof rawPayload.syncKey === 'string' ? rawPayload.syncKey : '')).trim() ||
-    (input.action === 'mobile.createTask' ? `local:mob_${clientRequestId}` : '');
-  if (resolvedSyncKey && !rawPayload.syncKey) {
-    rawPayload.syncKey = resolvedSyncKey;
-  }
-  const entry: PendingOutboxItem = {
-    id,
-    clientRequestId,
-    action: input.action,
-    payload: rawPayload,
-    ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
-    ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-    createdAt,
-  };
-  await kv.setItem(KEY_PENDING_OUTBOX, JSON.stringify([...list, entry]));
-  return entry;
+  return withStorageKeyLock(KEY_PENDING_OUTBOX, async () => {
+    const list = await loadPendingOutboxFromKV(kv);
+    const clientRequestId = (input.clientRequestId || '').trim() || `outbox_${randomToken(10)}`;
+    const existing = list.find(item => item.clientRequestId === clientRequestId);
+    if (existing) {
+      return existing;
+    }
+    const createdAt = typeof input.createdAt === 'number' ? input.createdAt : Date.now();
+    const id = (input.id || '').trim() || `outbox_${createdAt}_${randomToken(4)}`;
+    const rawPayload = { ...(input.payload || {}) };
+    const resolvedSyncKey =
+      String(input.syncKey || (typeof rawPayload.syncKey === 'string' ? rawPayload.syncKey : '')).trim() ||
+      (input.action === 'mobile.createTask' ? `local:mob_${clientRequestId}` : '');
+    if (resolvedSyncKey && !rawPayload.syncKey) {
+      rawPayload.syncKey = resolvedSyncKey;
+    }
+    const entry: PendingOutboxItem = {
+      id,
+      clientRequestId,
+      action: input.action,
+      payload: rawPayload,
+      ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
+      ...(input.spaceId ? { spaceId: input.spaceId } : {}),
+      createdAt,
+    };
+    await kv.setItem(KEY_PENDING_OUTBOX, JSON.stringify([...list, entry]));
+    return entry;
+  });
 }
 
 export async function removePendingOutboxFromKV(
   kv: SimpleKVStorage,
   idOrClientRequestId: string,
 ): Promise<PendingOutboxItem[]> {
-  const key = String(idOrClientRequestId || '').trim();
-  const list = await loadPendingOutboxFromKV(kv);
-  if (!key) return list;
-  const remaining = list.filter(item => item.id !== key && item.clientRequestId !== key);
-  if (remaining.length !== list.length) {
-    await kv.setItem(KEY_PENDING_OUTBOX, JSON.stringify(remaining));
-  }
-  return remaining;
+  return withStorageKeyLock(KEY_PENDING_OUTBOX, async () => {
+    const key = String(idOrClientRequestId || '').trim();
+    const list = await loadPendingOutboxFromKV(kv);
+    if (!key) return list;
+    const remaining = list.filter(item => item.id !== key && item.clientRequestId !== key);
+    if (remaining.length !== list.length) {
+      await kv.setItem(KEY_PENDING_OUTBOX, JSON.stringify(remaining));
+    }
+    return remaining;
+  });
 }
 
 interface StoredMailboxMeta {

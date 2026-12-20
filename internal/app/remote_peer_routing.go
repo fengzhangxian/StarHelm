@@ -1215,7 +1215,7 @@ func (s *Service) countLocalActiveRuns(ctx context.Context) int {
 	if s.store == nil {
 		return 0
 	}
-	tasks, err := s.store.ListTasksLight(ctx)
+	tasks, err := listTasksByStatusesFast(ctx, s.store, domain.StatusRunning, domain.StatusNeedsMe)
 	if err != nil {
 		return 0
 	}

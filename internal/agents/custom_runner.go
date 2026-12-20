@@ -1087,6 +1087,9 @@ func executeBuiltinTool(ctx context.Context, workDir, attachDir, name string, ar
 		var items []string
 		skipDirs := map[string]bool{".git": true, "node_modules": true, "target": true, "dist": true, ".venv": true, "__pycache__": true}
 		_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, wErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if wErr != nil || p == target {
 				return nil
 			}
@@ -1123,6 +1126,9 @@ func executeBuiltinTool(ctx context.Context, workDir, attachDir, name string, ar
 		skipDirs := map[string]bool{".git": true, "node_modules": true, "target": true, "dist": true, ".venv": true, "__pycache__": true}
 		var hits []string
 		_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, wErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if wErr != nil {
 				return nil
 			}

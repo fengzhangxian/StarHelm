@@ -26,6 +26,7 @@ import (
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sysutil"
+	"starhelm/internal/updater"
 )
 
 // dwsReleaseAPIs lists official DingTalk Workspace CLI release endpoints (Gitee China mirror first, then GitHub).
@@ -43,6 +44,21 @@ var (
 	dwsLoginMu         sync.Mutex
 	dwsLoginCancel     context.CancelFunc
 	dwsInstallInFlight atomic.Bool
+
+	dwsMetaHTTPClient = &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: updater.NewProxyTransport(),
+	}
+	dwsDownloadHTTPClient = &http.Client{
+		Timeout:   180 * time.Second,
+		Transport: updater.NewProxyTransport(),
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("下载 dws 重定向次数过多")
+			}
+			return validateDWSDownloadURL(r.URL.String())
+		},
+	}
 	dwsURLRe           = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	dwsANSIRe          = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
@@ -189,7 +205,6 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 
 	var dlURL, matchedName, tag, srcName string
 	var lastErr error
-	metaCli := &http.Client{Timeout: 15 * time.Second}
 	for _, src := range dwsReleaseAPIs {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.url, nil)
 		if err != nil {
@@ -198,7 +213,7 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 		}
 		req.Header.Set("User-Agent", "StarHelm-Desktop/1.0")
 		req.Header.Set("Accept", "application/json")
-		resp, err := metaCli.Do(req)
+		resp, err := dwsMetaHTTPClient.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -253,16 +268,7 @@ func InstallDWS(ctx context.Context, dataRoot string) (DWSInstallResult, error) 
 		return DWSInstallResult{}, err
 	}
 	req.Header.Set("User-Agent", "StarHelm-Desktop/1.0")
-	dlCli := &http.Client{
-		Timeout: 180 * time.Second,
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("下载 dws 重定向次数过多")
-			}
-			return validateDWSDownloadURL(r.URL.String())
-		},
-	}
-	resp, err := dlCli.Do(req)
+	resp, err := dwsDownloadHTTPClient.Do(req)
 	if err != nil {
 		return DWSInstallResult{}, fmt.Errorf("下载 dws 失败: %w", err)
 	}

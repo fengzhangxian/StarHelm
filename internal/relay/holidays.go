@@ -134,7 +134,7 @@ func (c *relayHolidayCache) get(ctx context.Context, year int) (holidays.YearEnt
 	if dp := c.diskPath(year); dp != "" {
 		if b, mErr := json.Marshal(entry); mErr == nil {
 			_ = os.MkdirAll(filepath.Dir(dp), 0o755)
-			_ = os.WriteFile(dp, b, 0o644)
+			_ = atomicWriteFile(dp, b, 0o644)
 		}
 	}
 	return entry, false, nil

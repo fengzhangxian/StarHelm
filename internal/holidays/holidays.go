@@ -189,6 +189,11 @@ func DefaultSources(relayURL string) []SourceSpec {
 // YearEntry with ErrNotPublishedYet so callers can cache a negative hit cleanly.
 var ErrNotPublishedYet = errors.New("holiday schedule not published yet")
 
+var holidayHTTPClient = &http.Client{
+	Timeout:   8 * time.Second,
+	Transport: updater.NewProxyTransport(),
+}
+
 func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, error) {
 	if year < 2007 || year > 2100 {
 		return YearEntry{}, fmt.Errorf("invalid holiday year: %d", year)
@@ -199,10 +204,7 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			Timeout:   8 * time.Second,
-			Transport: updater.NewProxyTransport(),
-		}
+		client = holidayHTTPClient
 	}
 
 	var lastErr error

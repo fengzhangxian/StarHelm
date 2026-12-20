@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -44,7 +45,70 @@ const (
 	RegistrationModeInviteOnly = "invite_only"
 	RegistrationModeOpen       = "open"
 	RegistrationModeClosed     = "closed"
+
+	syncSpaceIndexFilename     = "_index.json"
+	syncSpaceIndexWALFilename  = "_index.wal"
+	syncSpaceIndexVersion      = 1
+	syncIndexWALCompactOps     = 256
+	syncIndexWALCompactMaxAge  = 30 * time.Second
+	syncLeaseMetaFlushInterval = 5 * time.Second
+	syncListCacheMaxEntries    = 16
+	emptyBodySHA256Hex         = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
+
+var syncListGzipPool = sync.Pool{
+	New: func() any {
+		gw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gw
+	},
+}
+
+var syncListBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 4096))
+	},
+}
+
+func isReservedSpaceIndexFile(key string) bool {
+	return key == syncSpaceIndexFilename || key == syncSpaceIndexWALFilename
+}
+
+func acceptsGzip(headerVal string) bool {
+	if headerVal == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		coding := part
+		params := ""
+		if semi := strings.IndexByte(part, ';'); semi >= 0 {
+			coding = strings.TrimSpace(part[:semi])
+			params = strings.TrimSpace(part[semi+1:])
+		}
+		if !strings.EqualFold(coding, "gzip") {
+			continue
+		}
+		if params == "" {
+			return true
+		}
+		rejected := false
+		for _, p := range strings.Split(params, ";") {
+			p = strings.TrimSpace(p)
+			if len(p) >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=' {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(p[2:]), 64); err == nil && q <= 0 {
+					rejected = true
+				}
+			}
+		}
+		if !rejected {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	syncB32NoPad = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -128,7 +192,22 @@ func CanonicalSyncRequestURI(requestURI string) string {
 
 // SyncAuthMessage formats the canonical Ed25519 signing message for blind mailbox edge authentication.
 func SyncAuthMessage(method, requestURI string, body []byte, tsMs int64, nonce string) []byte {
-	return []byte(fmt.Sprintf("starhelm-sync-v1|%s|%s|%s|%d|%s", method, CanonicalSyncRequestURI(requestURI), sha256Hex(body), tsMs, nonce))
+	return syncAuthMessageWithBodyHash(method, CanonicalSyncRequestURI(requestURI), sha256Hex(body), tsMs, nonce)
+}
+
+func syncAuthMessageWithBodyHash(method, canonicalURI, bodyHash string, tsMs int64, nonce string) []byte {
+	buf := make([]byte, 0, 16+len(method)+len(canonicalURI)+len(bodyHash)+24+len(nonce))
+	buf = append(buf, "starhelm-sync-v1|"...)
+	buf = append(buf, method...)
+	buf = append(buf, '|')
+	buf = append(buf, canonicalURI...)
+	buf = append(buf, '|')
+	buf = append(buf, bodyHash...)
+	buf = append(buf, '|')
+	buf = strconv.AppendInt(buf, tsMs, 10)
+	buf = append(buf, '|')
+	buf = append(buf, nonce...)
+	return buf
 }
 
 // SignSyncRequest signs a blind mailbox HTTP/WS request using an Ed25519 private key.
@@ -138,8 +217,24 @@ func SignSyncRequest(priv ed25519.PrivateKey, method, requestURI string, body []
 }
 
 func sha256Hex(data []byte) string {
+	if len(data) == 0 {
+		return emptyBodySHA256Hex
+	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func sha256FileHex(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func isValidSpaceID(id string) bool {
@@ -157,6 +252,7 @@ func isValidSpaceID(id string) bool {
 
 func normalizeETag(etag string) string {
 	s := strings.TrimSpace(etag)
+	s = strings.Trim(s, "\"")
 	s = strings.TrimPrefix(s, "W/")
 	s = strings.TrimPrefix(s, "w/")
 	s = strings.Trim(s, "\"")
@@ -218,7 +314,7 @@ func sanitizeObjectKey(raw string) (string, error) {
 		}
 	}
 	cleaned := path.Clean(trimmed)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+	if cleaned == "." || cleaned == ".." || isReservedSpaceIndexFile(cleaned) || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
 		return "", errors.New("path traversal rejected")
 	}
 	return cleaned, nil
@@ -398,10 +494,28 @@ func (c *rolling24hCounter) Sum(now time.Time) int64 {
 }
 
 type syncObjectMeta struct {
-	Key     string
-	Size    int64
-	ETag    string
-	ModTime time.Time
+	Key     string    `json:"key"`
+	Size    int64     `json:"size"`
+	ETag    string    `json:"etag"`
+	ModTime time.Time `json:"modTime"`
+}
+
+type syncSpaceIndexFile struct {
+	Version     int              `json:"version"`
+	SpaceID     string           `json:"spaceId"`
+	GroupEpoch  int              `json:"groupEpoch"`
+	GroupETag   string           `json:"groupEtag"`
+	GroupSize   int64            `json:"groupSize"`
+	ListVersion uint64           `json:"listVersion"`
+	Objects     []syncObjectMeta `json:"objects"`
+}
+
+type syncIndexWALEntry struct {
+	Op      string `json:"op"`
+	Key     string `json:"k"`
+	Size    int64  `json:"s,omitempty"`
+	ETag    string `json:"e,omitempty"`
+	ModUnix int64  `json:"u,omitempty"`
 }
 
 func classifyObjectCategory(key string, b *SyncObjectBreakdown, delta int) {
@@ -430,23 +544,146 @@ type syncWSSubscriber struct {
 	close  func(code websocket.StatusCode, reason string)
 }
 
+type syncListCacheKey struct {
+	prefix     string
+	after      string
+	ver        uint64
+	usedBytes  int64
+	quotaBytes int64
+}
+
+type syncCachedListResp struct {
+	rawJSON  []byte
+	gzipJSON []byte
+}
+
 type syncSpaceEntry struct {
 	mu      sync.RWMutex
 	spaceID string
+	deleted bool
 	group   domain.SyncSpaceGroup
 	meta    syncSpaceAdminMeta
 	reqs24h rolling24hCounter
 
-	objectsLoaded bool
-	objects       map[string]syncObjectMeta
-	usedBytes     int64
-	breakdown     SyncObjectBreakdown
+	memberByPub map[string]*syncCaller // raw 32-byte pubkey string -> cached immutable syncCaller
+	knownDirs   map[string]struct{}
+	walFile     *os.File
+
+	listCacheMu sync.Mutex
+	listCache   map[syncListCacheKey]*syncCachedListResp
+	listOrder   []syncListCacheKey
+
+	objectsLoaded      bool
+	objects            map[string]syncObjectMeta
+	sortedKeys         []string
+	sortedDirty        bool
+	usedBytes          int64
+	breakdown          SyncObjectBreakdown
+	activeLeaseCount   int
+	activeLeaseBytes   int64
+	baseVersion        uint64
+	listVersion        uint64
+	hostsVersion       uint64
+	perHostVersion     map[string]uint64
+	perHostOpsVersion  map[string]uint64
+	perHostSnapVersion map[string]uint64
+	blobsVersion       uint64
+	leasesVersion      uint64
+	walOps             int
+	walFirstWrite      time.Time
+	leaseMetaDirty     bool
+	bootGroupETag      string
+	bootGroupSize      int64
 
 	lastActiveUnixNs atomic.Int64
 	lastMetaFlushNs  atomic.Int64
 
 	subMu sync.RWMutex
 	subs  map[*syncWSSubscriber]struct{}
+}
+
+func (e *syncSpaceEntry) closeWALFileLocked() {
+	if e.walFile != nil {
+		_ = e.walFile.Close()
+		e.walFile = nil
+	}
+}
+
+func (e *syncSpaceEntry) clearListCacheLocked() {
+	e.listCacheMu.Lock()
+	e.listCache = nil
+	e.listOrder = nil
+	e.listCacheMu.Unlock()
+}
+
+func (e *syncSpaceEntry) rebuildMemberIndexLocked() {
+	idx := make(map[string]*syncCaller, len(e.group.Members)+1)
+	var rootPubBytes []byte
+	if b, err := connectproto.DecodeB64(e.group.SpacePubKey); err == nil && len(b) == ed25519.PublicKeySize {
+		rootPubBytes = b
+	}
+	for i := range e.group.Members {
+		m := e.group.Members[i]
+		mBytes, err := connectproto.DecodeB64(m.PubKey)
+		if err != nil || len(mBytes) != ed25519.PublicKeySize {
+			continue
+		}
+		pub := ed25519.PublicKey(mBytes)
+		mc := m
+		isRoot := len(rootPubBytes) == ed25519.PublicKeySize && bytes.Equal(rootPubBytes, mBytes)
+		idx[string(mBytes)] = &syncCaller{
+			pub:    pub,
+			pubB64: strings.TrimSpace(m.PubKey),
+			hostID: connectproto.DeriveHostID(pub),
+			role:   m.Role,
+			isRoot: isRoot,
+			member: &mc,
+		}
+	}
+	if len(rootPubBytes) == ed25519.PublicKeySize {
+		if _, exists := idx[string(rootPubBytes)]; !exists {
+			idx[string(rootPubBytes)] = &syncCaller{
+				pub:    ed25519.PublicKey(rootPubBytes),
+				pubB64: strings.TrimSpace(e.group.SpacePubKey),
+				hostID: "root",
+				role:   "root",
+				isRoot: true,
+			}
+		}
+	}
+	e.memberByPub = idx
+}
+
+func (e *syncSpaceEntry) resolveCallerRLocked(pub ed25519.PublicKey, pubB64 string) (*syncCaller, error) {
+	if e.memberByPub != nil {
+		c, ok := e.memberByPub[string(pub)]
+		if !ok || c == nil {
+			return nil, errSyncForbidden
+		}
+		if c.pubB64 == pubB64 {
+			return c, nil
+		}
+		cp := *c
+		cp.pubB64 = pubB64
+		return &cp, nil
+	}
+	return resolveCallerInGroup(e.group, pub, pubB64)
+}
+
+func (e *syncSpaceEntry) ensureDirLocked(dir string) error {
+	if e.knownDirs != nil {
+		if _, ok := e.knownDirs[dir]; ok {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if e.knownDirs == nil {
+		e.knownDirs = make(map[string]struct{}, 16)
+	}
+	e.knownDirs[dir] = struct{}{}
+	return nil
 }
 
 func (e *syncSpaceEntry) touchActivity(now time.Time) {
@@ -482,6 +719,91 @@ func (e *syncSpaceEntry) syncLastActiveFromAtomicLocked() {
 	}
 }
 
+func (e *syncSpaceEntry) resetPrefixVersionsLocked() {
+	e.hostsVersion = 0
+	e.perHostVersion = nil
+	e.perHostOpsVersion = nil
+	e.perHostSnapVersion = nil
+	e.blobsVersion = 0
+	e.leasesVersion = 0
+}
+
+func (e *syncSpaceEntry) bumpKeyVersionLocked(key string) {
+	e.listVersion++
+	switch {
+	case strings.HasPrefix(key, "leases/"):
+		e.leasesVersion++
+	case strings.HasPrefix(key, "blobs/"):
+		e.blobsVersion++
+	case strings.HasPrefix(key, "hosts/"):
+		e.hostsVersion++
+		rest := strings.TrimPrefix(key, "hosts/")
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			hid := rest[:slash]
+			sub := rest[slash+1:]
+			if e.perHostVersion == nil {
+				e.perHostVersion = make(map[string]uint64)
+			}
+			e.perHostVersion[hid]++
+			switch {
+			case strings.HasPrefix(sub, "ops/"):
+				if e.perHostOpsVersion == nil {
+					e.perHostOpsVersion = make(map[string]uint64)
+				}
+				e.perHostOpsVersion[hid]++
+			case strings.HasPrefix(sub, "snapshots/"):
+				if e.perHostSnapVersion == nil {
+					e.perHostSnapVersion = make(map[string]uint64)
+				}
+				e.perHostSnapVersion[hid]++
+			}
+		}
+	}
+}
+
+func (e *syncSpaceEntry) versionForPrefixRLocked(prefix string) uint64 {
+	base := e.baseVersion
+	if base == 0 {
+		base = 1
+	}
+	switch {
+	case strings.HasPrefix(prefix, "leases/"):
+		return base + e.leasesVersion
+	case strings.HasPrefix(prefix, "blobs/"):
+		return base + e.blobsVersion
+	case strings.HasPrefix(prefix, "hosts/"):
+		rest := strings.TrimPrefix(prefix, "hosts/")
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			hid := rest[:slash]
+			sub := rest[slash+1:]
+			switch {
+			case strings.HasPrefix(sub, "ops/"):
+				return base + e.perHostOpsVersion[hid]
+			case strings.HasPrefix(sub, "snapshots/"):
+				return base + e.perHostSnapVersion[hid]
+			default:
+				return base + e.perHostVersion[hid]
+			}
+		}
+		return base + e.hostsVersion
+	default:
+		if e.listVersion == 0 {
+			return base
+		}
+		return e.listVersion
+	}
+}
+
+func (e *syncSpaceEntry) rebuildSortedKeysLocked() {
+	keys := make([]string, 0, len(e.objects))
+	for k := range e.objects {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	e.sortedKeys = keys
+	e.sortedDirty = false
+}
+
 func (e *syncSpaceEntry) indexPutLocked(meta syncObjectMeta) {
 	if !e.objectsLoaded {
 		return
@@ -489,24 +811,50 @@ func (e *syncSpaceEntry) indexPutLocked(meta syncObjectMeta) {
 	if e.objects == nil {
 		e.objects = make(map[string]syncObjectMeta)
 	}
+	isLease := strings.HasPrefix(meta.Key, "leases/")
 	if old, exists := e.objects[meta.Key]; exists {
 		e.usedBytes -= old.Size
+		if isLease {
+			e.activeLeaseBytes -= old.Size
+		}
 	} else {
 		classifyObjectCategory(meta.Key, &e.breakdown, 1)
+		if isLease {
+			e.activeLeaseCount++
+		}
+		e.sortedDirty = true
 	}
 	e.objects[meta.Key] = meta
 	e.usedBytes += meta.Size
+	if isLease {
+		e.activeLeaseBytes += meta.Size
+	}
+	e.bumpKeyVersionLocked(meta.Key)
 }
 
-func (e *syncSpaceEntry) indexDeleteLocked(key string) {
+func (e *syncSpaceEntry) indexDeleteLocked(key string) bool {
 	if !e.objectsLoaded {
-		return
+		return false
 	}
 	if old, exists := e.objects[key]; exists {
 		e.usedBytes -= old.Size
 		classifyObjectCategory(key, &e.breakdown, -1)
+		if strings.HasPrefix(key, "leases/") {
+			e.activeLeaseCount--
+			e.activeLeaseBytes -= old.Size
+			if e.activeLeaseCount < 0 {
+				e.activeLeaseCount = 0
+			}
+			if e.activeLeaseBytes < 0 {
+				e.activeLeaseBytes = 0
+			}
+		}
 		delete(e.objects, key)
+		e.sortedDirty = true
+		e.bumpKeyVersionLocked(key)
+		return true
 	}
+	return false
 }
 
 func (e *syncSpaceEntry) addSubscriber(sub *syncWSSubscriber) {
@@ -625,16 +973,20 @@ type syncStore struct {
 	dataDir       string
 	nowFn         func() time.Time
 	sweepInterval time.Duration
+	syncReplay    *connectproto.ReplayGuard
 
 	mu               sync.RWMutex
 	registrationMode string
 	invites          map[string]*SyncInviteToken
 	spaces           map[string]*syncSpaceEntry
 
-	globalReqs       rolling24hCounter
-	globalRateLimits rolling24hCounter
-	globalErrors     rolling24hCounter
-	diskScanCount    atomic.Int64
+	globalReqs        rolling24hCounter
+	globalRateLimits  rolling24hCounter
+	globalErrors      rolling24hCounter
+	diskScanCount          atomic.Int64
+	diskFullWalkCount      atomic.Int64
+	indexManifestHits      atomic.Int64
+	putFastPathRejectCount atomic.Int64
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -662,6 +1014,7 @@ func newSyncStore(dataDir string, nowFn func() time.Time, sweepInterval time.Dur
 		dataDir:          dataDir,
 		nowFn:            nowFn,
 		sweepInterval:    sweepInterval,
+		syncReplay:       connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
 		registrationMode: RegistrationModeInviteOnly,
 		invites:          make(map[string]*SyncInviteToken),
 		spaces:           make(map[string]*syncSpaceEntry),
@@ -691,16 +1044,45 @@ func (st *syncStore) Close() error {
 	st.mu.RUnlock()
 	for _, e := range entries {
 		e.mu.Lock()
-		if e.lastActiveUnixNs.Load() > e.lastMetaFlushNs.Load() {
-			e.syncLastActiveFromAtomicLocked()
-			if err := st.saveSpaceMetaLocked(e.meta); err == nil {
-				e.lastMetaFlushNs.Store(e.meta.LastActiveAt.UnixNano())
+		if !e.deleted {
+			if e.objectsLoaded && e.walOps > 0 {
+				_ = st.compactSpaceIndexLocked(e)
+			} else {
+				e.closeWALFileLocked()
 			}
+			if e.leaseMetaDirty || e.lastActiveUnixNs.Load() > e.lastMetaFlushNs.Load() {
+				e.syncLastActiveFromAtomicLocked()
+				if err := st.saveSpaceMetaLocked(e.meta); err == nil {
+					e.lastMetaFlushNs.Store(e.meta.LastActiveAt.UnixNano())
+					e.leaseMetaDirty = false
+				}
+			}
+		} else {
+			e.closeWALFileLocked()
 		}
 		e.mu.Unlock()
 		e.closeAllSubscribers()
 	}
 	return nil
+}
+
+// closeWALFilesWithoutCompaction closes open WAL file descriptors without compacting _index.json,
+// faithfully simulating OS FD cleanup after SIGKILL in crash-recovery tests on Windows.
+func (st *syncStore) closeWALFilesWithoutCompaction() {
+	if st == nil {
+		return
+	}
+	st.mu.RLock()
+	entries := make([]*syncSpaceEntry, 0, len(st.spaces))
+	for _, e := range st.spaces {
+		entries = append(entries, e)
+	}
+	st.mu.RUnlock()
+	for _, e := range entries {
+		e.mu.Lock()
+		e.closeWALFileLocked()
+		e.mu.Unlock()
+	}
 }
 
 func (st *syncStore) leaseSweepLoop() {
@@ -727,6 +1109,307 @@ func (st *syncStore) spaceAdminMetaPath(spaceID string) string {
 
 func (st *syncStore) spaceDir(spaceID string) string {
 	return filepath.Join(st.dataDir, "spaces", spaceID)
+}
+
+func (st *syncStore) spaceIndexPath(spaceID string) string {
+	return filepath.Join(st.spaceDir(spaceID), syncSpaceIndexFilename)
+}
+
+func (st *syncStore) spaceIndexWALPath(spaceID string) string {
+	return filepath.Join(st.spaceDir(spaceID), syncSpaceIndexWALFilename)
+}
+
+func (st *syncStore) appendIndexWALLocked(e *syncSpaceEntry, entry syncIndexWALEntry) error {
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	if e.walFile == nil {
+		walPath := st.spaceIndexWALPath(e.spaceID)
+		f, err := os.OpenFile(walPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		e.walFile = f
+	}
+	if _, wErr := e.walFile.Write(line); wErr != nil {
+		e.closeWALFileLocked()
+		return wErr
+	}
+	return nil
+}
+
+func (st *syncStore) compactSpaceIndexLocked(e *syncSpaceEntry) error {
+	if !e.objectsLoaded {
+		e.closeWALFileLocked()
+		return nil
+	}
+	if err := st.saveSpaceIndexLocked(e); err != nil {
+		return err
+	}
+	e.closeWALFileLocked()
+	_ = os.Remove(st.spaceIndexWALPath(e.spaceID))
+	e.walOps = 0
+	e.walFirstWrite = time.Time{}
+	return nil
+}
+
+func (st *syncStore) recordIndexPutLocked(e *syncSpaceEntry, meta syncObjectMeta, now time.Time, forceCompact bool) error {
+	if !e.objectsLoaded {
+		return nil
+	}
+	if forceCompact {
+		return st.compactSpaceIndexLocked(e)
+	}
+	err := st.appendIndexWALLocked(e, syncIndexWALEntry{
+		Op:      "+",
+		Key:     meta.Key,
+		Size:    meta.Size,
+		ETag:    meta.ETag,
+		ModUnix: meta.ModTime.UTC().UnixNano(),
+	})
+	if err != nil {
+		return st.compactSpaceIndexLocked(e)
+	}
+	if e.walOps == 0 {
+		e.walFirstWrite = now
+	}
+	e.walOps++
+	if e.walOps >= syncIndexWALCompactOps || (!e.walFirstWrite.IsZero() && now.Sub(e.walFirstWrite) >= syncIndexWALCompactMaxAge) {
+		return st.compactSpaceIndexLocked(e)
+	}
+	return nil
+}
+
+func (st *syncStore) recordIndexDeleteLocked(e *syncSpaceEntry, key string, now time.Time) error {
+	if !e.objectsLoaded {
+		return nil
+	}
+	err := st.appendIndexWALLocked(e, syncIndexWALEntry{
+		Op:  "-",
+		Key: key,
+	})
+	if err != nil {
+		return st.compactSpaceIndexLocked(e)
+	}
+	if e.walOps == 0 {
+		e.walFirstWrite = now
+	}
+	e.walOps++
+	if e.walOps >= syncIndexWALCompactOps || (!e.walFirstWrite.IsZero() && now.Sub(e.walFirstWrite) >= syncIndexWALCompactMaxAge) {
+		return st.compactSpaceIndexLocked(e)
+	}
+	return nil
+}
+
+func writeTempFileInDir(dir string, data []byte) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".starhelm-tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return tmpName, nil
+}
+
+func writeNewFileExcl(fullPath string, data []byte) error {
+	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, wErr := f.Write(data); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(fullPath)
+		return wErr
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = os.Remove(fullPath)
+		return cErr
+	}
+	return nil
+}
+
+func (st *syncStore) saveSpaceIndexLocked(e *syncSpaceEntry) error {
+	if !e.objectsLoaded {
+		return nil
+	}
+	objs := make([]syncObjectMeta, 0, len(e.objects))
+	for _, meta := range e.objects {
+		objs = append(objs, meta)
+	}
+	groupMeta := e.objects["group.json"]
+	idx := syncSpaceIndexFile{
+		Version:     syncSpaceIndexVersion,
+		SpaceID:     e.spaceID,
+		GroupEpoch:  e.group.Epoch,
+		GroupETag:   groupMeta.ETag,
+		GroupSize:   groupMeta.Size,
+		ListVersion: e.listVersion,
+		Objects:     objs,
+	}
+	raw, err := json.Marshal(idx)
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(st.spaceIndexPath(e.spaceID), raw, 0o600)
+}
+
+func (st *syncStore) tryLoadSpaceIndexLocked(e *syncSpaceEntry, nowMs int64) bool {
+	raw, err := os.ReadFile(st.spaceIndexPath(e.spaceID))
+	if err != nil {
+		return false
+	}
+	var idx syncSpaceIndexFile
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return false
+	}
+	if idx.Version != syncSpaceIndexVersion || idx.SpaceID != e.spaceID || idx.GroupEpoch != e.group.Epoch {
+		return false
+	}
+	objects := make(map[string]syncObjectMeta, len(idx.Objects))
+	for _, meta := range idx.Objects {
+		if meta.Key == "" || isReservedSpaceIndexFile(meta.Key) || meta.ETag == "" || meta.Size < 0 {
+			return false
+		}
+		if _, dup := objects[meta.Key]; dup {
+			return false
+		}
+		objects[meta.Key] = meta
+	}
+
+	walCount := 0
+	walPutKeys := make(map[string]struct{})
+	walRaw, walErr := os.ReadFile(st.spaceIndexWALPath(e.spaceID))
+	if walErr == nil {
+		for _, rawLine := range bytes.Split(walRaw, []byte{'\n'}) {
+			line := bytes.TrimSpace(rawLine)
+			if len(line) == 0 {
+				continue
+			}
+			var we syncIndexWALEntry
+			if err := json.Unmarshal(line, &we); err != nil {
+				return false
+			}
+			if we.Key == "" || isReservedSpaceIndexFile(we.Key) {
+				return false
+			}
+			switch we.Op {
+			case "+":
+				if we.ETag == "" || we.Size < 0 {
+					return false
+				}
+				var modTime time.Time
+				if we.ModUnix > 0 {
+					modTime = time.Unix(0, we.ModUnix).UTC()
+				}
+				objects[we.Key] = syncObjectMeta{
+					Key:     we.Key,
+					Size:    we.Size,
+					ETag:    we.ETag,
+					ModTime: modTime,
+				}
+				walPutKeys[we.Key] = struct{}{}
+				walCount++
+			case "-":
+				delete(objects, we.Key)
+				delete(walPutKeys, we.Key)
+				walCount++
+			default:
+				return false
+			}
+		}
+		// Verify final WAL-added objects exist on disk with matching sizes AND SHA-256 ETags
+		// (handles SIGKILL between pre-rename WAL and os.Rename, including same-size overwrites).
+		for key := range walPutKeys {
+			meta := objects[key]
+			fullPath, pErr := st.objectFullPath(e.spaceID, key)
+			if pErr != nil {
+				return false
+			}
+			fi, sErr := os.Stat(fullPath)
+			if sErr != nil {
+				if errors.Is(sErr, os.ErrNotExist) {
+					delete(objects, key)
+					continue
+				}
+				return false
+			}
+			if fi.Size() != meta.Size {
+				return false
+			}
+			diskETag, hErr := sha256FileHex(fullPath)
+			if hErr != nil || diskETag != meta.ETag {
+				return false
+			}
+		}
+	} else if !errors.Is(walErr, os.ErrNotExist) {
+		return false
+	}
+
+	groupMeta, hasGroup := objects["group.json"]
+	if !hasGroup {
+		return false
+	}
+	if e.bootGroupETag != "" {
+		if groupMeta.ETag != e.bootGroupETag || groupMeta.Size != e.bootGroupSize {
+			return false
+		}
+	} else if idx.GroupETag != "" && (groupMeta.ETag != idx.GroupETag || groupMeta.Size != idx.GroupSize) {
+		return false
+	}
+
+	var totalBytes int64
+	var breakdown SyncObjectBreakdown
+	activeLeaseCount := 0
+	var activeLeaseBytes int64
+	for _, meta := range objects {
+		totalBytes += meta.Size
+		classifyObjectCategory(meta.Key, &breakdown, 1)
+		if strings.HasPrefix(meta.Key, "leases/") {
+			activeLeaseCount++
+			activeLeaseBytes += meta.Size
+		}
+	}
+
+	e.objects = objects
+	e.sortedKeys = nil
+	e.sortedDirty = true
+	e.usedBytes = totalBytes
+	e.breakdown = breakdown
+	e.activeLeaseCount = activeLeaseCount
+	e.activeLeaseBytes = activeLeaseBytes
+	e.walOps = walCount
+	if walCount > 0 {
+		e.walFirstWrite = st.nowFn().UTC()
+	} else {
+		e.walFirstWrite = time.Time{}
+	}
+	nextVer := idx.ListVersion + uint64(walCount)
+	if nextVer == 0 {
+		nextVer = 1
+	}
+	nextVer++
+	e.baseVersion = nextVer
+	e.listVersion = nextVer
+	e.resetPrefixVersionsLocked()
+	e.objectsLoaded = true
+	st.sweepSpaceLeasesLocked(e, nowMs)
+	st.indexManifestHits.Add(1)
+	return true
 }
 
 func (st *syncStore) objectFullPath(spaceID, key string) (string, error) {
@@ -841,11 +1524,16 @@ func (st *syncStore) loadFromDisk() error {
 			}
 		}
 		entry := &syncSpaceEntry{
-			spaceID: spaceID,
-			group:   grp,
-			meta:    meta,
-			subs:    make(map[*syncWSSubscriber]struct{}),
+			spaceID:       spaceID,
+			group:         grp,
+			meta:          meta,
+			baseVersion:   1,
+			listVersion:   1,
+			bootGroupETag: sha256Hex(groupBytes),
+			bootGroupSize: int64(len(groupBytes)),
+			subs:          make(map[*syncWSSubscriber]struct{}),
 		}
+		entry.rebuildMemberIndexLocked()
 		entry.lastActiveUnixNs.Store(meta.LastActiveAt.UnixNano())
 		entry.lastMetaFlushNs.Store(meta.LastActiveAt.UnixNano())
 		st.spaces[spaceID] = entry
@@ -884,7 +1572,9 @@ func (st *syncStore) SweepExpiredLeases() int {
 	removed := 0
 	for _, e := range entries {
 		e.mu.Lock()
-		removed += st.sweepSpaceLeasesLocked(e, nowMs)
+		if !e.deleted {
+			removed += st.sweepSpaceLeasesLocked(e, nowMs)
+		}
 		e.mu.Unlock()
 	}
 	return removed
@@ -895,7 +1585,7 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 		return 0
 	}
 	removed := 0
-	dirty := false
+	var sweptKeys []string
 	for key, expMs := range e.meta.LeaseExpiries {
 		if expMs > 0 && nowMs >= expMs {
 			if full, err := st.objectFullPath(e.spaceID, key); err == nil {
@@ -903,15 +1593,26 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 					removed++
 				}
 			}
-			e.indexDeleteLocked(key)
+			if e.objectsLoaded {
+				e.indexDeleteLocked(key)
+			} else {
+				e.bumpKeyVersionLocked(key)
+			}
 			delete(e.meta.LeaseExpiries, key)
-			dirty = true
+			sweptKeys = append(sweptKeys, key)
 		}
 	}
-	if dirty {
+	if len(sweptKeys) > 0 {
+		now := st.nowFn().UTC()
+		if e.objectsLoaded {
+			for _, key := range sweptKeys {
+				_ = st.recordIndexDeleteLocked(e, key, now)
+			}
+		}
 		e.syncLastActiveFromAtomicLocked()
 		if err := st.saveSpaceMetaLocked(e.meta); err == nil {
-			e.lastMetaFlushNs.Store(st.nowFn().UTC().UnixNano())
+			e.lastMetaFlushNs.Store(now.UnixNano())
+			e.leaseMetaDirty = false
 		}
 	}
 	return removed
@@ -928,12 +1629,18 @@ func hasExpiredLeasesRLocked(e *syncSpaceEntry, nowMs int64) bool {
 
 func (st *syncStore) loadSpaceObjectsLocked(e *syncSpaceEntry, nowMs int64) error {
 	st.diskScanCount.Add(1)
+	if st.tryLoadSpaceIndexLocked(e, nowMs) {
+		return nil
+	}
+	st.diskFullWalkCount.Add(1)
 	st.sweepSpaceLeasesLocked(e, nowMs)
 
 	base := st.spaceDir(e.spaceID)
 	objects := make(map[string]syncObjectMeta)
 	var totalBytes int64
 	var breakdown SyncObjectBreakdown
+	activeLeaseCount := 0
+	var activeLeaseBytes int64
 
 	err := filepath.WalkDir(base, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -954,6 +1661,9 @@ func (st *syncStore) loadSpaceObjectsLocked(e *syncSpaceEntry, nowMs int64) erro
 			return nil
 		}
 		key := filepath.ToSlash(rel)
+		if isReservedSpaceIndexFile(key) {
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return nil
@@ -973,6 +1683,10 @@ func (st *syncStore) loadSpaceObjectsLocked(e *syncSpaceEntry, nowMs int64) erro
 		}
 		totalBytes += size
 		classifyObjectCategory(key, &breakdown, 1)
+		if strings.HasPrefix(key, "leases/") {
+			activeLeaseCount++
+			activeLeaseBytes += size
+		}
 		objects[key] = syncObjectMeta{
 			Key:     key,
 			Size:    size,
@@ -985,9 +1699,21 @@ func (st *syncStore) loadSpaceObjectsLocked(e *syncSpaceEntry, nowMs int64) erro
 		return err
 	}
 	e.objects = objects
+	e.sortedKeys = nil
+	e.sortedDirty = true
 	e.usedBytes = totalBytes
 	e.breakdown = breakdown
+	e.activeLeaseCount = activeLeaseCount
+	e.activeLeaseBytes = activeLeaseBytes
+	if e.listVersion == 0 {
+		e.listVersion = 1
+	} else {
+		e.listVersion++
+	}
+	e.baseVersion = e.listVersion
+	e.resetPrefixVersionsLocked()
 	e.objectsLoaded = true
+	_ = st.compactSpaceIndexLocked(e)
 	return nil
 }
 
@@ -1003,12 +1729,20 @@ func (st *syncStore) ensureObjectsLoadedLocked(e *syncSpaceEntry, nowMs int64) e
 func (st *syncStore) acquireSpaceRLockReady(e *syncSpaceEntry, nowMs int64) error {
 	for {
 		e.mu.RLock()
+		if e.deleted {
+			e.mu.RUnlock()
+			return errSyncSpaceNotFound
+		}
 		if e.objectsLoaded && !hasExpiredLeasesRLocked(e, nowMs) {
 			return nil
 		}
 		e.mu.RUnlock()
 
 		e.mu.Lock()
+		if e.deleted {
+			e.mu.Unlock()
+			return errSyncSpaceNotFound
+		}
 		if !e.objectsLoaded {
 			if err := st.loadSpaceObjectsLocked(e, nowMs); err != nil {
 				e.mu.Unlock()
@@ -1021,42 +1755,304 @@ func (st *syncStore) acquireSpaceRLockReady(e *syncSpaceEntry, nowMs int64) erro
 	}
 }
 
-func (st *syncStore) listSpaceObjects(e *syncSpaceEntry, prefix string, now time.Time) ([]SyncObjectInfo, int64, int64, error) {
-	if err := st.acquireSpaceRLockReady(e, now.UnixMilli()); err != nil {
-		return nil, 0, 0, err
-	}
-	objects := make([]SyncObjectInfo, 0, len(e.objects))
-	for _, meta := range e.objects {
-		if prefix == "" || strings.HasPrefix(meta.Key, prefix) {
-			objects = append(objects, SyncObjectInfo{
-				Key:     meta.Key,
-				Size:    meta.Size,
-				ETag:    meta.ETag,
-				ModTime: meta.ModTime,
-			})
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+			continue
 		}
+		if i > start {
+			dst = append(dst, s[start:i]...)
+		}
+		switch c {
+		case '"':
+			dst = append(dst, `\"`...)
+		case '\\':
+			dst = append(dst, `\\`...)
+		case '\n':
+			dst = append(dst, `\n`...)
+		case '\r':
+			dst = append(dst, `\r`...)
+		case '\t':
+			dst = append(dst, `\t`...)
+		default:
+			const hexChars = "0123456789abcdef"
+			dst = append(dst, `\u00`...)
+			dst = append(dst, hexChars[c>>4], hexChars[c&0x0f])
+		}
+		start = i + 1
 	}
-	usedBytes := e.usedBytes
-	quotaBytes := e.meta.QuotaBytes
-	e.mu.RUnlock()
-
-	if quotaBytes <= 0 {
-		quotaBytes = domain.DefaultSyncQuotaBytes
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
 	}
-	sort.Slice(objects, func(i, j int) bool {
-		return objects[i].Key < objects[j].Key
-	})
-	return objects, usedBytes, quotaBytes, nil
+	dst = append(dst, '"')
+	return dst
 }
 
-func (st *syncStore) maybeFlushSpaceMetaLocked(e *syncSpaceEntry, now time.Time) {
+func encodeListResponseJSON(e *syncSpaceEntry, prefix, after string, usedBytes, quotaBytes int64) []byte {
+	keys := e.sortedKeys
+	startKey := prefix
+	if after > startKey {
+		startKey = after
+	}
+	startIdx := 0
+	if startKey != "" {
+		startIdx = sort.SearchStrings(keys, startKey)
+	}
+
+	buf := syncListBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	b := buf.AvailableBuffer()
+	b = append(b, `{"objects":[`...)
+	first := true
+	for i := startIdx; i < len(keys); i++ {
+		k := keys[i]
+		if prefix != "" && !strings.HasPrefix(k, prefix) {
+			break
+		}
+		if after != "" && k <= after {
+			continue
+		}
+		meta, ok := e.objects[k]
+		if !ok {
+			continue
+		}
+		if !first {
+			b = append(b, ',')
+		}
+		first = false
+		b = append(b, `{"key":`...)
+		b = appendJSONString(b, meta.Key)
+		b = append(b, `,"size":`...)
+		b = strconv.AppendInt(b, meta.Size, 10)
+		b = append(b, `,"etag":`...)
+		b = appendJSONString(b, meta.ETag)
+		b = append(b, `,"modTime":"`...)
+		b = meta.ModTime.AppendFormat(b, time.RFC3339Nano)
+		b = append(b, `"}`...)
+	}
+	b = append(b, `],"usedBytes":`...)
+	b = strconv.AppendInt(b, usedBytes, 10)
+	b = append(b, `,"quotaBytes":`...)
+	b = strconv.AppendInt(b, quotaBytes, 10)
+	b = append(b, '}')
+
+	out := make([]byte, len(b))
+	copy(out, b)
+	buf.Reset()
+	syncListBufPool.Put(buf)
+	return out
+}
+
+func gzipBytesPooled(raw []byte) ([]byte, bool) {
+	buf := syncListBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	gw := syncListGzipPool.Get().(*gzip.Writer)
+	gw.Reset(buf)
+	_, wErr := gw.Write(raw)
+	cErr := gw.Close()
+	gw.Reset(io.Discard)
+	syncListGzipPool.Put(gw)
+	if wErr != nil || cErr != nil {
+		buf.Reset()
+		syncListBufPool.Put(buf)
+		return nil, false
+	}
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	buf.Reset()
+	syncListBufPool.Put(buf)
+	return out, true
+}
+
+func (st *syncStore) listSpaceObjectsEncoded(e *syncSpaceEntry, prefix, after, ifNoneMatch string, wantGzip bool, now time.Time) (payload []byte, isGzip bool, listETag string, notModified bool, err error) {
+	nowMs := now.UnixMilli()
+	for {
+		if err := st.acquireSpaceRLockReady(e, nowMs); err != nil {
+			return nil, false, "", false, err
+		}
+		ver := e.versionForPrefixRLocked(prefix)
+		etag := fmt.Sprintf(`W/"v%d:%s:%s"`, ver, prefix, after)
+		if ifNoneMatch != "" && (strings.TrimSpace(ifNoneMatch) == etag || etagMatchesHeader(ifNoneMatch, etag)) {
+			e.mu.RUnlock()
+			return nil, false, etag, true, nil
+		}
+		if e.sortedDirty {
+			e.mu.RUnlock()
+			e.mu.Lock()
+			if e.deleted {
+				e.mu.Unlock()
+				return nil, false, "", false, errSyncSpaceNotFound
+			}
+			if e.objectsLoaded && e.sortedDirty {
+				e.rebuildSortedKeysLocked()
+			}
+			e.mu.Unlock()
+			continue
+		}
+
+		usedBytes := e.usedBytes
+		quotaBytes := e.meta.QuotaBytes
+		if quotaBytes <= 0 {
+			quotaBytes = domain.DefaultSyncQuotaBytes
+		}
+		ck := syncListCacheKey{
+			prefix:     prefix,
+			after:      after,
+			ver:        ver,
+			usedBytes:  usedBytes,
+			quotaBytes: quotaBytes,
+		}
+
+		e.listCacheMu.Lock()
+		cached := e.listCache[ck]
+		var rawJSON, gzJSON []byte
+		if cached != nil {
+			rawJSON = cached.rawJSON
+			gzJSON = cached.gzipJSON
+		}
+		e.listCacheMu.Unlock()
+
+		if rawJSON == nil {
+			rawJSON = encodeListResponseJSON(e, prefix, after, usedBytes, quotaBytes)
+		}
+		e.mu.RUnlock()
+
+		if wantGzip && len(rawJSON) > 1024 {
+			if gzJSON == nil {
+				if gz, ok := gzipBytesPooled(rawJSON); ok {
+					gzJSON = gz
+				}
+			}
+		}
+
+		e.listCacheMu.Lock()
+		if e.listCache == nil {
+			e.listCache = make(map[syncListCacheKey]*syncCachedListResp, syncListCacheMaxEntries)
+		}
+		if existing := e.listCache[ck]; existing != nil {
+			if existing.gzipJSON == nil && gzJSON != nil {
+				existing.gzipJSON = gzJSON
+			}
+		} else {
+			if len(e.listCache) >= syncListCacheMaxEntries && len(e.listOrder) > 0 {
+				oldest := e.listOrder[0]
+				e.listOrder = e.listOrder[1:]
+				delete(e.listCache, oldest)
+			}
+			e.listCache[ck] = &syncCachedListResp{
+				rawJSON:  rawJSON,
+				gzipJSON: gzJSON,
+			}
+			e.listOrder = append(e.listOrder, ck)
+		}
+		e.listCacheMu.Unlock()
+
+		if wantGzip && gzJSON != nil {
+			return gzJSON, true, etag, false, nil
+		}
+		return rawJSON, false, etag, false, nil
+	}
+}
+
+func (st *syncStore) listSpaceObjects(e *syncSpaceEntry, prefix, after, ifNoneMatch string, now time.Time) ([]SyncObjectInfo, int64, int64, string, bool, error) {
+	nowMs := now.UnixMilli()
+	for {
+		if err := st.acquireSpaceRLockReady(e, nowMs); err != nil {
+			return nil, 0, 0, "", false, err
+		}
+		ver := e.versionForPrefixRLocked(prefix)
+		etag := fmt.Sprintf(`W/"v%d:%s:%s"`, ver, prefix, after)
+		if ifNoneMatch != "" && (strings.TrimSpace(ifNoneMatch) == etag || etagMatchesHeader(ifNoneMatch, etag)) {
+			e.mu.RUnlock()
+			return nil, 0, 0, etag, true, nil
+		}
+		if e.sortedDirty {
+			e.mu.RUnlock()
+			e.mu.Lock()
+			if e.objectsLoaded && e.sortedDirty {
+				e.rebuildSortedKeysLocked()
+			}
+			e.mu.Unlock()
+			continue
+		}
+
+		keys := e.sortedKeys
+		startKey := prefix
+		if after > startKey {
+			startKey = after
+		}
+		startIdx := 0
+		if startKey != "" {
+			startIdx = sort.SearchStrings(keys, startKey)
+		}
+
+		initCap := 16
+		if prefix == "" && len(keys)-startIdx > initCap {
+			initCap = len(keys) - startIdx
+		}
+		objects := make([]SyncObjectInfo, 0, initCap)
+		for i := startIdx; i < len(keys); i++ {
+			k := keys[i]
+			if prefix != "" && !strings.HasPrefix(k, prefix) {
+				break
+			}
+			if after != "" && k <= after {
+				continue
+			}
+			if meta, ok := e.objects[k]; ok {
+				objects = append(objects, SyncObjectInfo{
+					Key:     meta.Key,
+					Size:    meta.Size,
+					ETag:    meta.ETag,
+					ModTime: meta.ModTime,
+				})
+			}
+		}
+		usedBytes := e.usedBytes
+		quotaBytes := e.meta.QuotaBytes
+		e.mu.RUnlock()
+
+		if quotaBytes <= 0 {
+			quotaBytes = domain.DefaultSyncQuotaBytes
+		}
+		return objects, usedBytes, quotaBytes, etag, false, nil
+	}
+}
+
+func (st *syncStore) maybeFlushLeaseMetaLocked(e *syncSpaceEntry, now time.Time) {
+	if e.deleted {
+		return
+	}
 	lastNs := e.lastMetaFlushNs.Load()
-	if lastNs > 0 && now.Sub(time.Unix(0, lastNs)) < DefaultMetaFlushInterval {
+	if lastNs > 0 && now.Sub(time.Unix(0, lastNs)) < syncLeaseMetaFlushInterval {
 		return
 	}
 	e.syncLastActiveFromAtomicLocked()
 	if err := st.saveSpaceMetaLocked(e.meta); err == nil {
 		e.lastMetaFlushNs.Store(now.UTC().UnixNano())
+		e.leaseMetaDirty = false
+	}
+}
+
+func (st *syncStore) maybeFlushSpaceMetaLocked(e *syncSpaceEntry, now time.Time) {
+	if e.deleted {
+		return
+	}
+	interval := DefaultMetaFlushInterval
+	if e.leaseMetaDirty {
+		interval = syncLeaseMetaFlushInterval
+	}
+	lastNs := e.lastMetaFlushNs.Load()
+	if lastNs > 0 && now.Sub(time.Unix(0, lastNs)) < interval {
+		return
+	}
+	e.syncLastActiveFromAtomicLocked()
+	if err := st.saveSpaceMetaLocked(e.meta); err == nil {
+		e.lastMetaFlushNs.Store(now.UTC().UnixNano())
+		e.leaseMetaDirty = false
 	}
 }
 
@@ -1183,6 +2179,11 @@ func (st *syncStore) InitSpace(spaceID string, req SyncSpaceInitRequest) (SyncSp
 	}
 	if err := st.saveSpaceMetaLocked(meta); err != nil {
 		_ = os.RemoveAll(st.spaceDir(spaceID))
+		if usedInvite != nil {
+			usedInvite.UsedAt = nil
+			usedInvite.UsedBySpaceID = ""
+			_ = st.saveAdminStateLocked()
+		}
 		return SyncSpaceInitResponse{}, err
 	}
 
@@ -1200,10 +2201,18 @@ func (st *syncStore) InitSpace(spaceID string, req SyncSpaceInitRequest) (SyncSp
 				ModTime: now,
 			},
 		},
-		usedBytes: groupSize,
-		breakdown: SyncObjectBreakdown{Other: 1, Total: 1},
-		subs:      make(map[*syncWSSubscriber]struct{}),
+		sortedKeys:    []string{"group.json"},
+		sortedDirty:   false,
+		usedBytes:     groupSize,
+		breakdown:     SyncObjectBreakdown{Other: 1, Total: 1},
+		baseVersion:   1,
+		listVersion:   1,
+		bootGroupETag: etag,
+		bootGroupSize: groupSize,
+		subs:          make(map[*syncWSSubscriber]struct{}),
 	}
+	entry.rebuildMemberIndexLocked()
+	_ = st.compactSpaceIndexLocked(entry)
 	entry.lastActiveUnixNs.Store(now.UnixNano())
 	entry.lastMetaFlushNs.Store(now.UnixNano())
 	entry.reqs24h.Inc(now)
@@ -1377,10 +2386,22 @@ func (s *Server) handleSyncSpaceInit(w http.ResponseWriter, r *http.Request, spa
 	writeJSON(w, http.StatusCreated, res)
 }
 
+type syncParsedAuth struct {
+	entry     *syncSpaceEntry
+	caller    *syncCaller
+	pub       ed25519.PublicKey
+	pubB64    string
+	sigBytes  []byte
+	tsMs      int64
+	nonce     string
+	signedURI string
+}
+
 // precheckSyncPutAuth validates required headers, clock skew, key/signature format,
 // space existence, and group membership before reading potentially large PUT bodies into RAM.
+// It returns parsed auth metadata so handleSyncPutObject never parses headers or decodes keys twice.
 // It does not consume replay nonces; full Ed25519 signature + replay verification still runs after reading the body.
-func (s *Server) precheckSyncPutAuth(r *http.Request, spaceID string) (int, map[string]any) {
+func (s *Server) precheckSyncPutAuth(r *http.Request, spaceID string) (*syncParsedAuth, int, map[string]any) {
 	pubB64 := strings.TrimSpace(r.Header.Get("X-StarHelm-Pub"))
 	tsStr := strings.TrimSpace(r.Header.Get("X-StarHelm-Ts"))
 	nonce := strings.TrimSpace(r.Header.Get("X-StarHelm-Nonce"))
@@ -1388,15 +2409,15 @@ func (s *Server) precheckSyncPutAuth(r *http.Request, spaceID string) (int, map[
 
 	tsMs, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil || pubB64 == "" || nonce == "" || sigB64 == "" {
-		return http.StatusUnauthorized, map[string]any{
+		return nil, http.StatusUnauthorized, map[string]any{
 			"error": "missing sync auth headers",
 			"code":  "unauthorized",
 		}
 	}
 
 	nowMs := s.nowMs()
-	if abs64(nowMs-tsMs) > connectproto.MaxClockSkewMs {
-		return http.StatusUnauthorized, map[string]any{
+	if err := s.syncStore.syncReplay.ValidateClock(nowMs, tsMs); err != nil {
+		return nil, http.StatusUnauthorized, map[string]any{
 			"error":        "clock_skew",
 			"code":         "clock_skew",
 			"serverTimeMs": nowMs,
@@ -1405,14 +2426,14 @@ func (s *Server) precheckSyncPutAuth(r *http.Request, spaceID string) (int, map[
 
 	pubBytes, err := connectproto.DecodeB64(pubB64)
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-		return http.StatusForbidden, map[string]any{
+		return nil, http.StatusForbidden, map[string]any{
 			"error": "invalid public key",
 			"code":  "invalid_signature",
 		}
 	}
 	sigBytes, err := connectproto.DecodeB64(sigB64)
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return http.StatusForbidden, map[string]any{
+		return nil, http.StatusForbidden, map[string]any{
 			"error": "invalid signature",
 			"code":  "invalid_signature",
 		}
@@ -1420,20 +2441,77 @@ func (s *Server) precheckSyncPutAuth(r *http.Request, spaceID string) (int, map[
 
 	entry := s.syncStore.getSpace(spaceID)
 	if entry == nil {
-		return http.StatusNotFound, map[string]any{
+		return nil, http.StatusNotFound, map[string]any{
 			"error": "space not found",
 			"code":  "space_not_found",
 		}
 	}
 
+	pub := ed25519.PublicKey(pubBytes)
 	entry.mu.RLock()
-	grp := entry.group
+	if entry.deleted {
+		entry.mu.RUnlock()
+		return nil, http.StatusNotFound, map[string]any{
+			"error": "space not found",
+			"code":  "space_not_found",
+		}
+	}
+	caller, memberErr := entry.resolveCallerRLocked(pub, pubB64)
 	entry.mu.RUnlock()
-
-	if _, err := resolveCallerInGroup(grp, ed25519.PublicKey(pubBytes), pubB64); err != nil {
-		return http.StatusForbidden, map[string]any{
+	if memberErr != nil {
+		return nil, http.StatusForbidden, map[string]any{
 			"error": "not a member of space",
 			"code":  "forbidden",
+		}
+	}
+	return &syncParsedAuth{
+		entry:     entry,
+		caller:    caller,
+		pub:       pub,
+		pubB64:    pubB64,
+		sigBytes:  sigBytes,
+		tsMs:      tsMs,
+		nonce:     nonce,
+		signedURI: CanonicalSyncRequestURI(r.URL.RequestURI()),
+	}, 0, nil
+}
+
+func (s *Server) completeSyncPutAuth(r *http.Request, spaceID string, parsed *syncParsedAuth, bodyHash string) (int, map[string]any) {
+	nowMs := s.nowMs()
+	if err := s.syncStore.syncReplay.ValidateClock(nowMs, parsed.tsMs); err != nil {
+		s.runtimeEvents.Record("warn", "replay", clientIP(r), "clock_skew", fmt.Sprintf("Sync auth clock skew on space %s", spaceID))
+		return http.StatusUnauthorized, map[string]any{
+			"error":        "clock_skew",
+			"code":         "clock_skew",
+			"serverTimeMs": nowMs,
+		}
+	}
+	msg := syncAuthMessageWithBodyHash(r.Method, parsed.signedURI, bodyHash, parsed.tsMs, parsed.nonce)
+	if !ed25519.Verify(parsed.pub, msg, parsed.sigBytes) {
+		s.runtimeEvents.Record("warn", "auth", clientIP(r), "invalid_signature", fmt.Sprintf("Sync signature verification failed on space %s", spaceID))
+		return http.StatusForbidden, map[string]any{
+			"error": "signature verification failed",
+			"code":  "invalid_signature",
+		}
+	}
+	// Record replay nonce strictly AFTER membership + Ed25519 signature verification succeed.
+	replayKey := "sync:" + spaceID + ":" + parsed.nonce
+	if len(replayKey) > 128 {
+		replayKey = "sync:" + sha256Hex([]byte(spaceID+":"+parsed.nonce))
+	}
+	if err := s.syncStore.syncReplay.CheckAt(nowMs, parsed.tsMs, replayKey); err != nil {
+		if errors.Is(err, connectproto.ErrClockSkew) {
+			s.runtimeEvents.Record("warn", "replay", clientIP(r), "clock_skew", fmt.Sprintf("Sync replay guard clock skew on space %s", spaceID))
+			return http.StatusUnauthorized, map[string]any{
+				"error":        "clock_skew",
+				"code":         "clock_skew",
+				"serverTimeMs": nowMs,
+			}
+		}
+		s.runtimeEvents.Record("warn", "replay", clientIP(r), "replay_detected", fmt.Sprintf("Sync replay detected on space %s", spaceID))
+		return http.StatusForbidden, map[string]any{
+			"error": err.Error(),
+			"code":  "replay_detected",
 		}
 	}
 	return 0, nil
@@ -1472,7 +2550,7 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 	}
 
 	nowMs := s.nowMs()
-	if abs64(nowMs-tsMs) > connectproto.MaxClockSkewMs {
+	if err := s.syncStore.syncReplay.ValidateClock(nowMs, tsMs); err != nil {
 		s.runtimeEvents.Record("warn", "replay", clientIP(r), "clock_skew", fmt.Sprintf("Sync auth clock skew on space %s", spaceID))
 		return nil, nil, http.StatusUnauthorized, map[string]any{
 			"error":        "clock_skew",
@@ -1497,8 +2575,34 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 			"code":  "invalid_signature",
 		}
 	}
+
+	entry := s.syncStore.getSpace(spaceID)
+	if entry == nil {
+		return nil, nil, http.StatusNotFound, map[string]any{
+			"error": "space not found",
+			"code":  "space_not_found",
+		}
+	}
+
 	pub := ed25519.PublicKey(pubBytes)
-	msg := SyncAuthMessage(r.Method, signedURI, body, tsMs, nonce)
+	entry.mu.RLock()
+	if entry.deleted {
+		entry.mu.RUnlock()
+		return nil, nil, http.StatusNotFound, map[string]any{
+			"error": "space not found",
+			"code":  "space_not_found",
+		}
+	}
+	caller, memberErr := entry.resolveCallerRLocked(pub, pubB64)
+	entry.mu.RUnlock()
+	if memberErr != nil {
+		return nil, nil, http.StatusForbidden, map[string]any{
+			"error": "not a member of space",
+			"code":  "forbidden",
+		}
+	}
+
+	msg := syncAuthMessageWithBodyHash(r.Method, signedURI, sha256Hex(body), tsMs, nonce)
 	if !ed25519.Verify(pub, msg, sigBytes) {
 		s.runtimeEvents.Record("warn", "auth", clientIP(r), "invalid_signature", fmt.Sprintf("Sync signature verification failed on space %s", spaceID))
 		return nil, nil, http.StatusForbidden, map[string]any{
@@ -1507,11 +2611,12 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 		}
 	}
 
+	// Record replay nonce strictly AFTER space lookup + membership + Ed25519 signature verification succeed.
 	replayKey := "sync:" + spaceID + ":" + nonce
 	if len(replayKey) > 128 {
-		replayKey = "sync:" + sha256Hex([]byte(spaceID + ":" + nonce))
+		replayKey = "sync:" + sha256Hex([]byte(spaceID+":"+nonce))
 	}
-	if err := s.replay.CheckAt(nowMs, tsMs, replayKey); err != nil {
+	if err := s.syncStore.syncReplay.CheckAt(nowMs, tsMs, replayKey); err != nil {
 		if errors.Is(err, connectproto.ErrClockSkew) {
 			s.runtimeEvents.Record("warn", "replay", clientIP(r), "clock_skew", fmt.Sprintf("Sync replay guard clock skew on space %s", spaceID))
 			return nil, nil, http.StatusUnauthorized, map[string]any{
@@ -1524,26 +2629,6 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 		return nil, nil, http.StatusForbidden, map[string]any{
 			"error": err.Error(),
 			"code":  "replay_detected",
-		}
-	}
-
-	entry := s.syncStore.getSpace(spaceID)
-	if entry == nil {
-		return nil, nil, http.StatusNotFound, map[string]any{
-			"error": "space not found",
-			"code":  "space_not_found",
-		}
-	}
-
-	entry.mu.RLock()
-	grp := entry.group
-	entry.mu.RUnlock()
-
-	caller, err := resolveCallerInGroup(grp, pub, pubB64)
-	if err != nil {
-		return nil, nil, http.StatusForbidden, map[string]any{
-			"error": "not a member of space",
-			"code":  "forbidden",
 		}
 	}
 	return entry, caller, 0, nil
@@ -1570,10 +2655,21 @@ func (s *Server) handleSyncListObjects(w http.ResponseWriter, r *http.Request, s
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "code": "invalid_prefix"})
 		return
 	}
+	after, err := sanitizePrefix(r.URL.Query().Get("after"))
+	if err != nil {
+		s.syncStore.globalErrors.Inc(s.nowFn())
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "code": "invalid_after"})
+		return
+	}
 
 	now := s.nowFn().UTC()
-	objects, usedBytes, quotaBytes, err := s.syncStore.listSpaceObjects(entry, prefix, now)
+	wantGzip := acceptsGzip(r.Header.Get("Accept-Encoding"))
+	payload, isGzip, listETag, notModified, err := s.syncStore.listSpaceObjectsEncoded(entry, prefix, after, r.Header.Get("If-None-Match"), wantGzip, now)
 	if err != nil {
+		if errors.Is(err, errSyncSpaceNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "space not found", "code": "space_not_found"})
+			return
+		}
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 		return
@@ -1584,11 +2680,20 @@ func (s *Server) handleSyncListObjects(w http.ResponseWriter, r *http.Request, s
 	entry.touchActivity(now)
 	s.syncStore.maybeFlushSpaceMeta(entry, now)
 
-	writeJSON(w, http.StatusOK, SyncObjectsListResponse{
-		Objects:    objects,
-		UsedBytes:  usedBytes,
-		QuotaBytes: quotaBytes,
-	})
+	w.Header().Set("ETag", listETag)
+	if notModified {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if isGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
 }
 
 func (s *Server) handleSyncGetObject(w http.ResponseWriter, r *http.Request, spaceID, rawKey string) {
@@ -1608,6 +2713,10 @@ func (s *Server) handleSyncGetObject(w http.ResponseWriter, r *http.Request, spa
 	now := s.nowFn().UTC()
 	nowMs := now.UnixMilli()
 	if err := s.syncStore.acquireSpaceRLockReady(entry, nowMs); err != nil {
+		if errors.Is(err, errSyncSpaceNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "space not found", "code": "space_not_found"})
+			return
+		}
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 		return
@@ -1674,13 +2783,211 @@ func (s *Server) handleSyncGetObject(w http.ResponseWriter, r *http.Request, spa
 	_, _ = io.Copy(w, f)
 }
 
+func checkSyncPutPermission(caller *syncCaller, key string, bodySize int64) (int, map[string]any) {
+	switch {
+	case key == "group.json":
+		if caller.role == domain.SyncRoleMobileClient {
+			return http.StatusForbidden, map[string]any{
+				"error": "forbidden for mobile_client",
+				"code":  "forbidden_role",
+			}
+		}
+		if caller.role != domain.SyncRoleDesktopAdmin && !caller.isRoot {
+			return http.StatusForbidden, map[string]any{
+				"error": "forbidden role",
+				"code":  "forbidden_role",
+			}
+		}
+	case strings.HasPrefix(key, "leases/"):
+		if caller.role == domain.SyncRoleMobileClient {
+			return http.StatusForbidden, map[string]any{
+				"error": "forbidden for mobile_client",
+				"code":  "forbidden_role",
+			}
+		}
+		if caller.role != domain.SyncRoleDesktopAdmin {
+			return http.StatusForbidden, map[string]any{
+				"error": "forbidden role",
+				"code":  "forbidden_role",
+			}
+		}
+		if bodySize > MaxLeaseObjectBytes {
+			return http.StatusRequestEntityTooLarge, map[string]any{
+				"error": "lease object exceeds maximum size",
+				"code":  "body_too_large",
+			}
+		}
+	case strings.HasPrefix(key, "hosts/"):
+		if caller.member == nil {
+			return http.StatusForbidden, map[string]any{
+				"error": "forbidden for non-member root key",
+				"code":  "forbidden_role",
+			}
+		}
+		rest := strings.TrimPrefix(key, "hosts/")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 || slash == len(rest)-1 {
+			return http.StatusBadRequest, map[string]any{
+				"error": "invalid host object key",
+				"code":  "invalid_key",
+			}
+		}
+		targetHostID := rest[:slash]
+		if caller.hostID != targetHostID {
+			return http.StatusForbidden, map[string]any{
+				"error": "cannot write to another host directory",
+				"code":  "forbidden_host",
+			}
+		}
+	default:
+		if caller.member == nil {
+			return http.StatusForbidden, map[string]any{
+				"error": "forbidden for non-member root key",
+				"code":  "forbidden_role",
+			}
+		}
+		if caller.role == domain.SyncRoleMobileClient && !strings.HasPrefix(key, "blobs/") {
+			return http.StatusForbidden, map[string]any{
+				"error": "forbidden for mobile_client",
+				"code":  "forbidden_role",
+			}
+		}
+	}
+	return 0, nil
+}
+
+// precheckSyncPutRLocked performs a fast-path read-locked rejection check before staging any
+// temp file on disk so frozen spaces, unauthorized writes, deduped If-None-Match: * blobs,
+// and obvious quota overflows fail with zero disk I/O. The authoritative check still runs
+// under entry.mu.Lock().
+func (s *Server) precheckSyncPutRLocked(
+	entry *syncSpaceEntry,
+	caller *syncCaller,
+	key string,
+	targetDir string,
+	bodySize int64,
+	ifMatch, ifNoneMatch string,
+	compaction bool,
+	leaseTTLSec int64,
+	nowMs int64,
+) (status int, errBody map[string]any, incError bool, recordFrozen bool, dirKnown bool, canDirectWrite bool) {
+	entry.mu.RLock()
+	defer entry.mu.RUnlock()
+
+	if entry.deleted {
+		return http.StatusNotFound, map[string]any{
+			"error": "space not found",
+			"code":  "space_not_found",
+		}, true, false, false, false
+	}
+
+	freshCaller, authErr := entry.resolveCallerRLocked(caller.pub, caller.pubB64)
+	if authErr != nil {
+		return http.StatusForbidden, map[string]any{
+			"error": "forbidden",
+			"code":  "forbidden",
+		}, true, false, false, false
+	}
+	if entry.meta.Frozen {
+		return http.StatusForbidden, map[string]any{
+			"error": "space frozen",
+			"code":  "space_frozen",
+		}, true, true, false, false
+	}
+	if st, body := checkSyncPutPermission(freshCaller, key, bodySize); st != 0 {
+		return st, body, true, false, false, false
+	}
+
+	if entry.knownDirs != nil {
+		_, dirKnown = entry.knownDirs[targetDir]
+	}
+
+	if !entry.objectsLoaded {
+		return 0, nil, false, false, dirKnown, false
+	}
+
+	existingMeta, exists := entry.objects[key]
+	isLeaseKey := strings.HasPrefix(key, "leases/")
+	keyLeaseExpired := false
+	if isLeaseKey && exists && entry.meta.LeaseExpiries != nil {
+		if expMs := entry.meta.LeaseExpiries[key]; expMs > 0 && nowMs >= expMs {
+			keyLeaseExpired = true
+		}
+	}
+	effectiveExists := exists && !keyLeaseExpired
+
+	if key != "group.json" {
+		if ifNoneMatch != "" && effectiveExists {
+			if ifNoneMatch == "*" {
+				return http.StatusPreconditionFailed, map[string]any{
+					"error": "object already exists",
+					"code":  "precondition_failed",
+				}, false, false, dirKnown, false
+			}
+			if normalizeETag(ifNoneMatch) == existingMeta.ETag {
+				return http.StatusPreconditionFailed, map[string]any{
+					"error": "etag already matches",
+					"code":  "precondition_failed",
+				}, false, false, dirKnown, false
+			}
+		}
+		if ifMatch != "" && (!effectiveExists || normalizeETag(ifMatch) != existingMeta.ETag) {
+			return http.StatusPreconditionFailed, map[string]any{
+				"error": "etag mismatch",
+				"code":  "precondition_failed",
+			}, false, false, dirKnown, false
+		}
+	}
+
+	if bodySize > 0 && !hasExpiredLeasesRLocked(entry, nowMs) {
+		quotaBytes := entry.meta.QuotaBytes
+		if quotaBytes <= 0 {
+			quotaBytes = domain.DefaultSyncQuotaBytes
+		}
+		var existingSize int64
+		if effectiveExists {
+			existingSize = existingMeta.Size
+		}
+		leaseQuotaExempt := isLeaseKey && leaseTTLSec > 0 && leaseTTLSec <= MaxLeaseTTLSec
+		if leaseQuotaExempt {
+			newLeaseCount := entry.activeLeaseCount
+			if !effectiveExists {
+				newLeaseCount++
+			}
+			newLeaseBytes := entry.activeLeaseBytes - existingSize + bodySize
+			if newLeaseCount > MaxActiveLeasesPerSpace || newLeaseBytes > MaxExemptLeaseTotalBytes {
+				leaseQuotaExempt = false
+			}
+		}
+		if !leaseQuotaExempt {
+			effectiveQuota := quotaBytes
+			if compaction {
+				effectiveQuota = quotaBytes * 110 / 100
+			}
+			projected := entry.usedBytes - existingSize + bodySize
+			if projected > effectiveQuota {
+				return http.StatusInsufficientStorage, map[string]any{
+					"error":      "quota exceeded",
+					"code":       "quota_exceeded",
+					"usedBytes":  entry.usedBytes,
+					"quotaBytes": quotaBytes,
+				}, true, false, dirKnown, false
+			}
+		}
+	}
+
+	canDirectWrite = ifNoneMatch == "*" && !effectiveExists && strings.HasPrefix(key, "hosts/") && strings.Contains(key, "/ops/")
+	return 0, nil, false, false, dirKnown, canDirectWrite
+}
+
 func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spaceID, rawKey string) {
 	if r.ContentLength > MaxSyncObjectBytes {
 		s.syncStore.globalErrors.Inc(s.nowFn())
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "object exceeds maximum size", "code": "body_too_large"})
 		return
 	}
-	if errStatus, errBody := s.precheckSyncPutAuth(r, spaceID); errStatus != 0 {
+	parsedAuth, errStatus, errBody := s.precheckSyncPutAuth(r, spaceID)
+	if errStatus != 0 {
 		s.syncStore.globalErrors.Inc(s.nowFn())
 		writeJSON(w, errStatus, errBody)
 		return
@@ -1704,12 +3011,15 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		return
 	}
 
-	entry, caller, errStatus, errBody := s.authenticateSyncRequest(r, spaceID, body, false)
-	if errStatus != 0 {
+	// Compute SHA-256 once and reuse for both Ed25519 signature verification and object ETag.
+	newETag := sha256Hex(body)
+	if errStatus, errBody := s.completeSyncPutAuth(r, spaceID, parsedAuth, newETag); errStatus != 0 {
 		s.syncStore.globalErrors.Inc(s.nowFn())
 		writeJSON(w, errStatus, errBody)
 		return
 	}
+	entry := parsedAuth.entry
+	caller := parsedAuth.caller
 
 	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
 	ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
@@ -1724,13 +3034,87 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	now := s.nowFn().UTC()
 	nowMs := now.UnixMilli()
 
+	// Fast-path RLock pre-check BEFORE staging any temp file to disk.
+	fullPath, err := s.syncStore.objectFullPath(spaceID, key)
+	if err != nil {
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "code": "invalid_key"})
+		return
+	}
+	targetDir := filepath.Dir(fullPath)
+	preStatus, preBody, incErr, recordFrozen, dirKnown, canDirectWrite := s.precheckSyncPutRLocked(
+		entry, caller, key, targetDir, int64(len(body)), ifMatch, ifNoneMatch, compaction, leaseTTLSec, nowMs,
+	)
+	if preStatus != 0 {
+		s.syncStore.putFastPathRejectCount.Add(1)
+		if incErr {
+			s.syncStore.globalErrors.Inc(now)
+		}
+		if recordFrozen {
+			s.runtimeEvents.Record("warn", "sync", spaceID, "space_frozen", fmt.Sprintf("Write rejected on frozen space %s by %s", spaceID, caller.hostID))
+		}
+		writeJSON(w, preStatus, preBody)
+		return
+	}
+
+	// Stage body into targetDir BEFORE acquiring entry.mu.Lock() only when targetDir is already known
+	// (never call os.MkdirAll outside entry.mu.Lock() so a racing DeleteSpaceAdmin can never have its directory resurrected).
+	var tmpPath string
+	cleanupTmp := false
+	if !canDirectWrite && dirKnown {
+		if staged, sErr := writeTempFileInDir(targetDir, body); sErr == nil {
+			tmpPath = staged
+			cleanupTmp = true
+		}
+		// If staging failed (e.g. dir not yet created or space concurrently deleted),
+		// defer directory creation & staging until after entry.mu.Lock() + entry.deleted check.
+	}
+	defer func() {
+		if cleanupTmp && tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			entry.mu.Unlock()
+		}
+	}
+	defer unlock()
+
+	// Reject immediately if space was deleted while waiting for entry.mu.Lock().
+	if entry.deleted {
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "space not found",
+			"code":  "space_not_found",
+		})
+		return
+	}
+
+	// 0) Re-verify membership under entry.mu.Lock() to close TOCTOU revocation race.
+	freshCaller, authErr := entry.resolveCallerRLocked(caller.pub, caller.pubB64)
+	if authErr != nil {
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "forbidden",
+			"code":  "forbidden",
+		})
+		return
+	}
+	caller = freshCaller
 
 	// 1) Frozen check
 	if entry.meta.Frozen {
+		callerHostID := caller.hostID
+		unlock()
 		s.syncStore.globalErrors.Inc(now)
-		s.runtimeEvents.Record("warn", "sync", spaceID, "space_frozen", fmt.Sprintf("Write rejected on frozen space %s by %s", spaceID, caller.hostID))
+		s.runtimeEvents.Record("warn", "sync", spaceID, "space_frozen", fmt.Sprintf("Write rejected on frozen space %s by %s", spaceID, callerHostID))
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "space frozen",
 			"code":  "space_frozen",
@@ -1739,32 +3123,23 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	}
 
 	// 2) Role & path isolation checks
+	if permStatus, permBody := checkSyncPutPermission(caller, key, int64(len(body))); permStatus != 0 {
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, permStatus, permBody)
+		return
+	}
 	var updatedGroup *domain.SyncSpaceGroup
-	switch {
-	case key == "group.json":
-		if caller.role == domain.SyncRoleMobileClient {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "forbidden for mobile_client",
-				"code":  "forbidden_role",
-			})
-			return
-		}
-		if caller.role != domain.SyncRoleDesktopAdmin && !caller.isRoot {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "forbidden role",
-				"code":  "forbidden_role",
-			})
-			return
-		}
+	if key == "group.json" {
 		var newGrp domain.SyncSpaceGroup
 		if err := json.Unmarshal(body, &newGrp); err != nil {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid group.json", "code": "invalid_group"})
 			return
 		}
 		if newGrp.SpaceID != spaceID {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "spaceId mismatch", "code": "invalid_group"})
 			return
@@ -1772,16 +3147,19 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		curRootBytes, _ := connectproto.DecodeB64(entry.group.SpacePubKey)
 		newRootBytes, err := connectproto.DecodeB64(newGrp.SpacePubKey)
 		if err != nil || !bytes.Equal(curRootBytes, newRootBytes) {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "spacePubKey cannot change", "code": "invalid_group"})
 			return
 		}
 		if newGrp.RecoveryXPub != entry.group.RecoveryXPub {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "recoveryXPub cannot change", "code": "invalid_group"})
 			return
 		}
 		if newGrp.Epoch <= entry.group.Epoch {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error": "group epoch must strictly increase",
@@ -1790,115 +3168,43 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 			return
 		}
 		if strings.TrimSpace(newGrp.SignerPubKey) == "" {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "signerPubKey is required", "code": "invalid_group"})
 			return
 		}
 		signerBytes, err := connectproto.DecodeB64(newGrp.SignerPubKey)
 		if err != nil || !bytes.Equal(signerBytes, caller.pub) {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "signerPubKey mismatch", "code": "invalid_signature"})
 			return
 		}
 		sigBytes, err := connectproto.DecodeB64(newGrp.Signature)
 		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid group signature", "code": "invalid_signature"})
 			return
 		}
 		payload, err := CanonicalGroupSignPayload(newGrp)
 		if err != nil || !ed25519.Verify(caller.pub, payload, sigBytes) {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "group signature verification failed", "code": "invalid_signature"})
 			return
 		}
 		updatedGroup = &newGrp
-
-	case strings.HasPrefix(key, "leases/"):
-		if caller.role == domain.SyncRoleMobileClient {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "forbidden for mobile_client",
-				"code":  "forbidden_role",
-			})
-			return
-		}
-		if caller.role != domain.SyncRoleDesktopAdmin {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "forbidden role",
-				"code":  "forbidden_role",
-			})
-			return
-		}
-		if int64(len(body)) > MaxLeaseObjectBytes {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
-				"error": "lease object exceeds maximum size",
-				"code":  "body_too_large",
-			})
-			return
-		}
-
-	case strings.HasPrefix(key, "hosts/"):
-		if caller.member == nil {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "forbidden for non-member root key",
-				"code":  "forbidden_role",
-			})
-			return
-		}
-		rest := strings.TrimPrefix(key, "hosts/")
-		slash := strings.IndexByte(rest, '/')
-		if slash <= 0 || slash == len(rest)-1 {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid host object key", "code": "invalid_key"})
-			return
-		}
-		targetHostID := rest[:slash]
-		if connectproto.DeriveHostID(caller.pub) != targetHostID {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "cannot write to another host directory",
-				"code":  "forbidden_host",
-			})
-			return
-		}
-
-	default:
-		if caller.member == nil {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "forbidden for non-member root key",
-				"code":  "forbidden_role",
-			})
-			return
-		}
-		if caller.role == domain.SyncRoleMobileClient && !strings.HasPrefix(key, "blobs/") {
-			s.syncStore.globalErrors.Inc(now)
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "forbidden for mobile_client",
-				"code":  "forbidden_role",
-			})
-			return
-		}
 	}
 
 	// 3) Ensure object index loaded & sweep expired leases before CAS/quota check
 	if err := s.syncStore.ensureObjectsLoadedLocked(entry, nowMs); err != nil {
+		unlock()
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 		return
 	}
 	s.syncStore.sweepSpaceLeasesLocked(entry, nowMs)
-
-	fullPath, err := s.syncStore.objectFullPath(spaceID, key)
-	if err != nil {
-		s.syncStore.globalErrors.Inc(now)
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "code": "invalid_key"})
-		return
-	}
 
 	var existingSize int64
 	var existingETag string
@@ -1909,8 +3215,18 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	}
 
 	// 4) CAS preconditions
+	if key == "group.json" && exists && ifMatch == "" {
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusPreconditionFailed, map[string]any{
+			"error": "If-Match header is required when updating group.json",
+			"code":  "precondition_failed",
+		})
+		return
+	}
 	if ifNoneMatch != "" {
 		if ifNoneMatch == "*" && exists {
+			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "object already exists",
 				"code":  "precondition_failed",
@@ -1918,6 +3234,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 			return
 		}
 		if ifNoneMatch != "*" && exists && normalizeETag(ifNoneMatch) == existingETag {
+			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "etag already matches",
 				"code":  "precondition_failed",
@@ -1927,6 +3244,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	}
 	if ifMatch != "" {
 		if !exists || normalizeETag(ifMatch) != existingETag {
+			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "etag mismatch",
 				"code":  "precondition_failed",
@@ -1942,19 +3260,11 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	}
 	leaseQuotaExempt := strings.HasPrefix(key, "leases/") && leaseTTLSec > 0 && leaseTTLSec <= MaxLeaseTTLSec
 	if leaseQuotaExempt {
-		activeLeaseCount := 0
-		activeLeaseBytes := int64(0)
-		for k, obj := range entry.objects {
-			if strings.HasPrefix(k, "leases/") {
-				activeLeaseCount++
-				activeLeaseBytes += obj.Size
-			}
-		}
-		newLeaseCount := activeLeaseCount
+		newLeaseCount := entry.activeLeaseCount
 		if !exists {
 			newLeaseCount++
 		}
-		newLeaseBytes := activeLeaseBytes - existingSize + int64(len(body))
+		newLeaseBytes := entry.activeLeaseBytes - existingSize + int64(len(body))
 		if newLeaseCount > MaxActiveLeasesPerSpace || newLeaseBytes > MaxExemptLeaseTotalBytes {
 			leaseQuotaExempt = false
 		}
@@ -1967,6 +3277,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		}
 		projected := usedBytes - existingSize + int64(len(body))
 		if projected > effectiveQuota {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusInsufficientStorage, map[string]any{
 				"error":      "quota exceeded",
@@ -1978,26 +3289,108 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		}
 	}
 
-	// 6) Atomic write
-	if err := atomicWriteFile(fullPath, body, 0o600); err != nil {
-		s.syncStore.globalErrors.Inc(now)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
-		return
-	}
-
-	newETag := sha256Hex(body)
-	entry.indexPutLocked(syncObjectMeta{
+	// 6) Write-ahead index journal before atomic rename so SIGKILL after rename never drops the object.
+	putMeta := syncObjectMeta{
 		Key:     key,
 		Size:    int64(len(body)),
 		ETag:    newETag,
 		ModTime: now,
-	})
+	}
+	preLoggedWAL := false
+	if updatedGroup == nil && key != "group.json" && entry.objectsLoaded {
+		if wErr := s.syncStore.appendIndexWALLocked(entry, syncIndexWALEntry{
+			Op:      "+",
+			Key:     putMeta.Key,
+			Size:    putMeta.Size,
+			ETag:    putMeta.ETag,
+			ModUnix: putMeta.ModTime.UTC().UnixNano(),
+		}); wErr == nil {
+			preLoggedWAL = true
+		}
+	}
+	if err := entry.ensureDirLocked(targetDir); err != nil {
+		if preLoggedWAL {
+			_ = s.syncStore.compactSpaceIndexLocked(entry)
+		}
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
+		return
+	}
+	if canDirectWrite && !exists && tmpPath == "" {
+		if wErr := writeNewFileExcl(fullPath, body); wErr != nil {
+			if errors.Is(wErr, os.ErrExist) {
+				// Fallback to atomic temp-rename if an untracked stale file exists on disk.
+				if staged, sErr := writeTempFileInDir(targetDir, body); sErr == nil {
+					if rErr := os.Rename(staged, fullPath); rErr != nil {
+						_ = os.Remove(staged)
+						wErr = rErr
+					} else {
+						wErr = nil
+					}
+				} else {
+					wErr = sErr
+				}
+			}
+			if wErr != nil {
+				if preLoggedWAL {
+					_ = s.syncStore.compactSpaceIndexLocked(entry)
+				}
+				unlock()
+				s.syncStore.globalErrors.Inc(now)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": wErr.Error(), "code": "internal_error"})
+				return
+			}
+		}
+	} else {
+		if tmpPath == "" {
+			var sErr error
+			tmpPath, sErr = writeTempFileInDir(targetDir, body)
+			if sErr != nil {
+				if preLoggedWAL {
+					_ = s.syncStore.compactSpaceIndexLocked(entry)
+				}
+				unlock()
+				s.syncStore.globalErrors.Inc(now)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": sErr.Error(), "code": "internal_error"})
+				return
+			}
+			cleanupTmp = true
+		}
+		if err := os.Rename(tmpPath, fullPath); err != nil {
+			if preLoggedWAL {
+				_ = s.syncStore.compactSpaceIndexLocked(entry)
+			}
+			unlock()
+			s.syncStore.globalErrors.Inc(now)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
+			return
+		}
+		cleanupTmp = false
+	}
+
+	entry.indexPutLocked(putMeta)
 
 	if updatedGroup != nil {
 		entry.group = *updatedGroup
+		entry.rebuildMemberIndexLocked()
+		entry.bootGroupETag = newETag
+		entry.bootGroupSize = int64(len(body))
 		entry.closeRevokedSubscribers(*updatedGroup)
 	}
-	if strings.HasPrefix(key, "leases/") {
+	if preLoggedWAL {
+		if entry.walOps == 0 {
+			entry.walFirstWrite = now
+		}
+		entry.walOps++
+		if entry.walOps >= syncIndexWALCompactOps || (!entry.walFirstWrite.IsZero() && now.Sub(entry.walFirstWrite) >= syncIndexWALCompactMaxAge) {
+			_ = s.syncStore.compactSpaceIndexLocked(entry)
+		}
+	} else {
+		_ = s.syncStore.recordIndexPutLocked(entry, putMeta, now, updatedGroup != nil || key == "group.json")
+	}
+	isLease := strings.HasPrefix(key, "leases/")
+	if isLease {
 		if leaseTTLSec > 0 {
 			if entry.meta.LeaseExpiries == nil {
 				entry.meta.LeaseExpiries = make(map[string]int64)
@@ -2006,16 +3399,23 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		} else if entry.meta.LeaseExpiries != nil {
 			delete(entry.meta.LeaseExpiries, key)
 		}
+		entry.leaseMetaDirty = true
 	}
 	entry.touchActivity(now)
-	if strings.HasPrefix(key, "leases/") || key == "group.json" {
+	if key == "group.json" {
 		entry.syncLastActiveFromAtomicLocked()
 		if err := s.syncStore.saveSpaceMetaLocked(entry.meta); err == nil {
 			entry.lastMetaFlushNs.Store(now.UnixNano())
+			entry.leaseMetaDirty = false
 		}
+	} else if isLease {
+		s.syncStore.maybeFlushLeaseMetaLocked(entry, now)
 	} else {
 		s.syncStore.maybeFlushSpaceMetaLocked(entry, now)
 	}
+
+	callerHostID := caller.hostID
+	unlock()
 
 	s.syncStore.globalReqs.Inc(now)
 	entry.reqs24h.Inc(now)
@@ -2025,7 +3425,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 			Type:    "wake",
 			SpaceID: spaceID,
 			Key:     key,
-			HostID:  caller.hostID,
+			HostID:  callerHostID,
 			TsMs:    nowMs,
 		})
 		entry.broadcast(wakePayload)
@@ -2058,11 +3458,55 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
 
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			entry.mu.Unlock()
+		}
+	}
+	defer unlock()
+
+	// Reject immediately if space was deleted while waiting for entry.mu.Lock().
+	if entry.deleted {
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "space not found",
+			"code":  "space_not_found",
+		})
+		return
+	}
+
+	// Re-verify membership under entry.mu.Lock() to close TOCTOU revocation race.
+	freshCaller, authErr := entry.resolveCallerRLocked(caller.pub, caller.pubB64)
+	if authErr != nil {
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "forbidden",
+			"code":  "forbidden",
+		})
+		return
+	}
+	caller = freshCaller
+
+	if entry.meta.Frozen {
+		callerHostID := caller.hostID
+		unlock()
+		s.syncStore.globalErrors.Inc(now)
+		s.runtimeEvents.Record("warn", "sync", spaceID, "space_frozen", fmt.Sprintf("Delete rejected on frozen space %s by %s", spaceID, callerHostID))
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "space frozen",
+			"code":  "space_frozen",
+		})
+		return
+	}
 
 	// DELETE is always exempt from quota!
 	switch {
 	case key == "group.json":
+		unlock()
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "cannot delete group.json",
@@ -2072,6 +3516,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 
 	case strings.HasPrefix(key, "leases/"):
 		if caller.role == domain.SyncRoleMobileClient {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error": "forbidden for mobile_client",
@@ -2080,6 +3525,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		if caller.role != domain.SyncRoleDesktopAdmin {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error": "forbidden role",
@@ -2090,6 +3536,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 
 	case strings.HasPrefix(key, "hosts/"):
 		if caller.member == nil {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error": "forbidden for non-member root key",
@@ -2100,13 +3547,15 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 		rest := strings.TrimPrefix(key, "hosts/")
 		slash := strings.IndexByte(rest, '/')
 		if slash <= 0 || slash == len(rest)-1 {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid host object key", "code": "invalid_key"})
 			return
 		}
 		targetHostID := rest[:slash]
 		// hosts/{targetHostId}/* deletable by targetHostId OR by any desktop_admin
-		if connectproto.DeriveHostID(caller.pub) != targetHostID && caller.role != domain.SyncRoleDesktopAdmin {
+		if caller.hostID != targetHostID && caller.role != domain.SyncRoleDesktopAdmin {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error": "cannot delete another host directory",
@@ -2117,6 +3566,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 
 	default:
 		if caller.role != domain.SyncRoleDesktopAdmin {
+			unlock()
 			s.syncStore.globalErrors.Inc(now)
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error": "forbidden role",
@@ -2128,6 +3578,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 
 	nowMs := now.UnixMilli()
 	if err := s.syncStore.ensureObjectsLoadedLocked(entry, nowMs); err != nil {
+		unlock()
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 		return
@@ -2136,6 +3587,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 
 	fullPath, err := s.syncStore.objectFullPath(spaceID, key)
 	if err != nil {
+		unlock()
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "code": "invalid_key"})
 		return
@@ -2144,6 +3596,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 	if ifMatch != "" {
 		existingMeta, exists := entry.objects[key]
 		if !exists || normalizeETag(ifMatch) != existingMeta.ETag {
+			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "etag mismatch",
 				"code":  "precondition_failed",
@@ -2153,11 +3606,15 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		unlock()
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "internal_error"})
 		return
 	}
-	entry.indexDeleteLocked(key)
+	if entry.indexDeleteLocked(key) {
+		_ = s.syncStore.recordIndexDeleteLocked(entry, key, now)
+	}
+	isLease := strings.HasPrefix(key, "leases/")
 	leaseMetaChanged := false
 	if entry.meta.LeaseExpiries != nil {
 		if _, hadLease := entry.meta.LeaseExpiries[key]; hadLease {
@@ -2165,15 +3622,23 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 			leaseMetaChanged = true
 		}
 	}
+	if leaseMetaChanged || isLease {
+		entry.leaseMetaDirty = true
+	}
 	entry.touchActivity(now)
-	if leaseMetaChanged || strings.HasPrefix(key, "leases/") || key == "group.json" {
+	if key == "group.json" {
 		entry.syncLastActiveFromAtomicLocked()
 		if err := s.syncStore.saveSpaceMetaLocked(entry.meta); err == nil {
 			entry.lastMetaFlushNs.Store(now.UnixNano())
+			entry.leaseMetaDirty = false
 		}
+	} else if leaseMetaChanged || isLease {
+		s.syncStore.maybeFlushLeaseMetaLocked(entry, now)
 	} else {
 		s.syncStore.maybeFlushSpaceMetaLocked(entry, now)
 	}
+
+	unlock()
 
 	s.syncStore.globalReqs.Inc(now)
 	entry.reqs24h.Inc(now)
@@ -2189,6 +3654,29 @@ func (s *Server) handleSyncSpaceWS(w http.ResponseWriter, r *http.Request, space
 	if errStatus != 0 {
 		s.syncStore.globalErrors.Inc(s.nowFn())
 		writeJSON(w, errStatus, errBody)
+		return
+	}
+
+	now := s.nowFn().UTC()
+	entry.mu.Lock()
+	deleted := entry.deleted
+	frozen := entry.meta.Frozen
+	entry.mu.Unlock()
+	if deleted {
+		s.syncStore.globalErrors.Inc(now)
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": "space not found",
+			"code":  "space_not_found",
+		})
+		return
+	}
+	if frozen {
+		s.syncStore.globalErrors.Inc(now)
+		s.runtimeEvents.Record("warn", "sync", spaceID, "space_frozen", fmt.Sprintf("WebSocket rejected on frozen space %s by %s", spaceID, caller.hostID))
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "space frozen",
+			"code":  "space_frozen",
+		})
 		return
 	}
 
@@ -2221,13 +3709,23 @@ func (s *Server) handleSyncSpaceWS(w http.ResponseWriter, r *http.Request, space
 		},
 	}
 
-	// Re-verify membership right before registering subscriber to close handshake race with revocation.
-	entry.mu.RLock()
-	_, stillMemberErr := resolveCallerInGroup(entry.group, caller.pub, caller.pubB64)
-	if stillMemberErr == nil {
+	// Re-verify membership, deleted & frozen state right before registering subscriber to close handshake race with deletion/revocation/freeze.
+	entry.mu.Lock()
+	deletedAfter := entry.deleted
+	frozenAfter := entry.meta.Frozen
+	_, stillMemberErr := entry.resolveCallerRLocked(caller.pub, caller.pubB64)
+	if !deletedAfter && !frozenAfter && stillMemberErr == nil {
 		entry.addSubscriber(sub)
 	}
-	entry.mu.RUnlock()
+	entry.mu.Unlock()
+	if deletedAfter {
+		_ = wsConn.Close(websocket.StatusGoingAway, "space deleted")
+		return
+	}
+	if frozenAfter {
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "space frozen")
+		return
+	}
 	if stillMemberErr != nil {
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "member revoked")
 		return

@@ -49,6 +49,9 @@ const (
 
 // CopyTextToClipboard writes UTF-16 text directly into the Windows system clipboard without spawning any subprocess.
 func CopyTextToClipboard(text string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	clipboardMu.Lock()
 	defer clipboardMu.Unlock()
 
@@ -94,6 +97,9 @@ func CopyTextToClipboard(text string) error {
 
 // ReadClipboardText reads UTF-16 plain text directly from the Windows system clipboard.
 func ReadClipboardText() (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	clipboardMu.Lock()
 	defer clipboardMu.Unlock()
 
@@ -173,10 +179,32 @@ const (
 
 var relaunchDidNotElevate atomic.Bool
 
+const privilegeNoticeCacheTTL = 30 * time.Second
+
+type privilegeNoticeCacheEntry struct {
+	checkedAt time.Time
+	notice    *domain.DesktopPrivilegeNotice
+}
+
+var privilegeNoticeCache atomic.Pointer[privilegeNoticeCacheEntry]
+
+func clonePrivilegeNotice(n *domain.DesktopPrivilegeNotice) *domain.DesktopPrivilegeNotice {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	return &cp
+}
+
+func invalidatePrivilegeNoticeCache() {
+	privilegeNoticeCache.Store(nil)
+}
+
 // MarkRelaunchDidNotElevate records that a `--wait-relaunch` restart did not change integrity level
 // (e.g. UAC EnableLUA=0), so UI switches from a relaunch loop to one-click Quit-and-Reopen guidance.
 func MarkRelaunchDidNotElevate() {
 	relaunchDidNotElevate.Store(true)
+	invalidatePrivilegeNoticeCache()
 }
 
 func isWindowsUACEnabled() bool {
@@ -429,6 +457,18 @@ func OpenExternalURL(rawURL string) error {
 // than explorer.exe (Shell_TrayWnd) or the running default browser, which causes Windows UIPI to block
 // both the system tray icon and browser link handoff.
 func CheckDesktopPrivilegeNotice() *domain.DesktopPrivilegeNotice {
+	if cached := privilegeNoticeCache.Load(); cached != nil && time.Since(cached.checkedAt) < privilegeNoticeCacheTTL {
+		return clonePrivilegeNotice(cached.notice)
+	}
+	notice := computeDesktopPrivilegeNotice()
+	privilegeNoticeCache.Store(&privilegeNoticeCacheEntry{
+		checkedAt: time.Now(),
+		notice:    clonePrivilegeNotice(notice),
+	})
+	return notice
+}
+
+func computeDesktopPrivilegeNotice() *domain.DesktopPrivilegeNotice {
 	selfIL, ok := getCurrentProcessIntegrityLevel()
 	if !ok || selfIL >= ilHigh {
 		return nil

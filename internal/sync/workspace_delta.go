@@ -250,9 +250,13 @@ func DecodeWorkspaceDelta(compressed []byte) (*domain.WorkspaceDeltaBundle, erro
 		return nil, err
 	}
 	defer gr.Close()
-	raw, err := io.ReadAll(io.LimitReader(gr, 32*1024*1024))
+	const maxDecompressedDeltaBytes = 32 * 1024 * 1024
+	raw, err := io.ReadAll(io.LimitReader(gr, maxDecompressedDeltaBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxDecompressedDeltaBytes {
+		return nil, fmt.Errorf("sync: workspace delta exceeds maximum decompressed size (%d bytes)", maxDecompressedDeltaBytes)
 	}
 	var out domain.WorkspaceDeltaBundle
 	if err := json.Unmarshal(raw, &out); err != nil {

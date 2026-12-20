@@ -727,6 +727,8 @@ body.has-open-modal .activity-pop {
   flex-direction: column;
   gap: 7px;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 92px;
   transition: border-color 0.15s ease, transform 0.13s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 
@@ -2258,6 +2260,8 @@ body.has-open-modal .activity-pop {
 /* Default / Dark Mode Diff Colors — crisp pastel highlights */
 .sm-diff-row {
   color: var(--text-2);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 22px;
   transition: background 0.08s ease;
 }
 

@@ -57,7 +57,7 @@ func (s *Scheduler) FindSimilarTasks(ctx context.Context, taskID string, limit i
 	if target == nil {
 		return nil, errors.New("任务不存在")
 	}
-	allTasks, err := s.store.ListTasks(ctx)
+	allTasks, err := listTasksByStatusesFast(ctx, s.store, domain.StatusDone, domain.StatusArchived, domain.StatusReview)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +193,8 @@ func intelFindSimilarFromList(target domain.Task, allTasks []domain.Task, limit 
 
 // DetectWorkspaceConflicts inspects active tasks for overlapping files, shared repo/branch without isolation, or concurrent repo edits (#3).
 func (s *Scheduler) DetectWorkspaceConflicts(ctx context.Context, taskID, repoPath, branchName string) ([]domain.ConflictWarning, error) {
-	allTasks, err := s.store.ListTasks(ctx)
+	allTasks, err := listTasksByStatusesFast(ctx, s.store,
+		domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusQueued, domain.StatusReview)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +390,7 @@ func (s *Scheduler) AnalyzeTaskPreflight(ctx context.Context, taskID, repoPath s
 	}
 
 	cfg, _ := s.store.LoadSettings(ctx)
-	allTasks, _ := s.store.ListTasks(ctx)
+	allTasks, _ := s.store.ListTasksLight(ctx)
 
 	score, level, issues := intelEvaluateClarity(*task)
 	followUp := ""

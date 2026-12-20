@@ -1,15 +1,14 @@
-import { Platform, Vibration } from 'react-native';
-import * as Notifications from 'expo-notifications';
-import * as Haptics from 'expo-haptics';
-import type { ConnectClient } from '../transport/client';
-import type { NotificationPrefs } from '../types';
+import type * as ExpoNotifications from 'expo-notifications';
+import type * as ExpoHaptics from 'expo-haptics';
+import type { ConnectClient } from '../transport/client.ts';
+import type { NotificationPrefs } from '../types.ts';
 import {
   findTaskForDeepLink,
   resolvePushTargetHost,
   type DeepLinkTaskCandidate,
   type PushDeepLinkTarget,
   type PushHostResolution,
-} from './routing';
+} from './routing.ts';
 
 export {
   findTaskForDeepLink,
@@ -24,16 +23,101 @@ export const CHANNEL_SILENT = 'starhelm_silent_v1';
 
 let channelsReady = false;
 
-if (Platform.OS !== 'web') {
-  Notifications.setNotificationHandler({
-    handleNotification: async () => ({
-      shouldShowAlert: true,
-      shouldShowBanner: true,
-      shouldShowList: true,
-      shouldPlaySound: true,
-      shouldSetBadge: true,
-    }),
-  });
+interface RNCompat {
+  Platform?: { OS?: string };
+  Vibration?: { vibrate: (pattern: number | number[]) => void };
+}
+
+function getReactNative(): RNCompat | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('react-native') as RNCompat;
+  } catch {
+    return null;
+  }
+}
+
+function getPlatformOS(): string {
+  return getReactNative()?.Platform?.OS || 'web';
+}
+
+function getNotificationsModule(): typeof ExpoNotifications | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('expo-notifications') as typeof ExpoNotifications;
+  } catch {
+    return null;
+  }
+}
+
+function getHapticsModule(): typeof ExpoHaptics | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('expo-haptics') as typeof ExpoHaptics;
+  } catch {
+    return null;
+  }
+}
+
+export interface NotificationBehaviorDecision {
+  shouldShowAlert: boolean;
+  shouldShowBanner: boolean;
+  shouldShowList: boolean;
+  shouldPlaySound: boolean;
+  shouldSetBadge: boolean;
+}
+
+export function isSilentWidgetSyncData(data: Record<string, unknown> | null | undefined): boolean {
+  if (!data || typeof data !== 'object') return false;
+  const silent = data.silent;
+  const eventType = typeof data.eventType === 'string' ? data.eventType.trim() : '';
+  return (
+    silent === true ||
+    silent === 'true' ||
+    silent === '1' ||
+    silent === 1 ||
+    eventType === 'widget_sync'
+  );
+}
+
+export function resolveNotificationBehavior(notification?: {
+  request?: { content?: { data?: Record<string, unknown> | null } | null } | null;
+} | null): NotificationBehaviorDecision {
+  const data = notification?.request?.content?.data;
+  if (isSilentWidgetSyncData(data)) {
+    return {
+      shouldShowAlert: false,
+      shouldShowBanner: false,
+      shouldShowList: false,
+      shouldPlaySound: false,
+      shouldSetBadge: false,
+    };
+  }
+  return {
+    shouldShowAlert: true,
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: true,
+    shouldSetBadge: true,
+  };
+}
+
+export function createNotificationHandler(): ExpoNotifications.NotificationHandler {
+  return {
+    handleNotification: async notification =>
+      resolveNotificationBehavior(
+        notification as {
+          request?: { content?: { data?: Record<string, unknown> | null } | null } | null;
+        },
+      ),
+  };
+}
+
+{
+  const Notifications = getNotificationsModule();
+  if (getPlatformOS() !== 'web' && Notifications?.setNotificationHandler) {
+    Notifications.setNotificationHandler(createNotificationHandler());
+  }
 }
 
 /**
@@ -41,7 +125,8 @@ if (Platform.OS !== 'web') {
  * so local & remote notifications pop up as heads-up banners and play audible alerts immediately.
  */
 export async function ensureNotificationChannels(): Promise<void> {
-  if (Platform.OS !== 'android' || channelsReady) return;
+  const Notifications = getNotificationsModule();
+  if (getPlatformOS() !== 'android' || channelsReady || !Notifications) return;
   try {
     await Notifications.setNotificationChannelAsync(CHANNEL_ALERTS, {
       name: '星舵任务与审批提醒',
@@ -95,7 +180,9 @@ export async function triggerLocalAlertNotification(params: {
   urgent?: boolean;
   ignoreDnd?: boolean;
 }): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
+  const platformOS = getPlatformOS();
+  const Notifications = getNotificationsModule();
+  if (platformOS === 'web' || !Notifications) return false;
   const { title, body, prefs, data, urgent = false, ignoreDnd = false } = params;
   if (!ignoreDnd && isInDndWindow(prefs.dndStart, prefs.dndEnd)) {
     return false;
@@ -105,12 +192,13 @@ export async function triggerLocalAlertNotification(params: {
   const playVibe = prefs.vibrateEnabled !== false;
 
   if (playVibe) {
-    Haptics.notificationAsync(
+    const Haptics = getHapticsModule();
+    Haptics?.notificationAsync(
       urgent ? Haptics.NotificationFeedbackType.Warning : Haptics.NotificationFeedbackType.Success,
     ).catch(() => {});
-    if (Platform.OS === 'android') {
+    if (platformOS === 'android') {
       try {
-        Vibration.vibrate(urgent ? [0, 140, 80, 180] : 110);
+        getReactNative()?.Vibration?.vibrate(urgent ? [0, 140, 80, 180] : 110);
       } catch {}
     }
   }
@@ -136,7 +224,7 @@ export async function triggerLocalAlertNotification(params: {
         data: data ? ({ ...data } as Record<string, unknown>) : undefined,
       },
       trigger:
-        Platform.OS === 'android'
+        platformOS === 'android'
           ? { channelId: playSound ? CHANNEL_ALERTS : CHANNEL_SILENT }
           : null,
     });
@@ -150,9 +238,11 @@ export async function registerPushTokenWithHost(
   client: ConnectClient,
   prefs: NotificationPrefs,
 ): Promise<{ token: string; channel: string }> {
+  const platformOS = getPlatformOS();
+  const Notifications = getNotificationsModule();
   let token = '';
-  let channel = Platform.OS === 'ios' ? 'apns' : Platform.OS === 'android' ? 'fcm' : 'none';
-  if (Platform.OS !== 'web') {
+  let channel = platformOS === 'ios' ? 'apns' : platformOS === 'android' ? 'fcm' : 'none';
+  if (platformOS !== 'web' && Notifications) {
     await ensureNotificationChannels();
     try {
       const perm = await Notifications.getPermissionsAsync();
@@ -162,7 +252,7 @@ export async function registerPushTokenWithHost(
         status = req.status;
       }
       if (status === 'granted') {
-        if (Platform.OS === 'android') {
+        if (platformOS === 'android') {
           const devTok = await Notifications.getDevicePushTokenAsync().catch(() => null);
           if (devTok?.data) {
             token = String(devTok.data);
@@ -188,7 +278,7 @@ export async function registerPushTokenWithHost(
 
   await client.call('mobile.registerPush', {
     pushToken: token,
-    platform: Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'web',
+    platform: platformOS === 'ios' ? 'ios' : platformOS === 'android' ? 'android' : 'web',
     pushChannel: token ? channel : 'none',
     notifyCheckpoint: prefs.notifyCheckpoint,
     notifyDone: prefs.notifyDone,
@@ -200,12 +290,25 @@ export async function registerPushTokenWithHost(
   return { token, channel };
 }
 
+export function subscribeNotificationReceived(
+  onReceived: (data: Record<string, unknown>, silent: boolean) => void,
+): () => void {
+  const Notifications = getNotificationsModule();
+  if (getPlatformOS() === 'web' || !Notifications?.addNotificationReceivedListener) return () => {};
+  const sub = Notifications.addNotificationReceivedListener(notification => {
+    const data = (notification?.request?.content?.data || {}) as Record<string, unknown>;
+    onReceived(data, isSilentWidgetSyncData(data));
+  });
+  return () => sub.remove();
+}
+
 export function subscribePushDeepLinks(
   onTarget: (target: PushDeepLinkTarget) => void,
 ): () => void {
-  if (Platform.OS === 'web') return () => {};
+  const Notifications = getNotificationsModule();
+  if (getPlatformOS() === 'web' || !Notifications) return () => {};
   let lastHandledId = '';
-  const handleResp = (resp: Notifications.NotificationResponse | null | undefined) => {
+  const handleResp = (resp: ExpoNotifications.NotificationResponse | null | undefined) => {
     if (!resp) return;
     const id = String(resp.notification.request.identifier || '');
     if (id && id === lastHandledId) return;

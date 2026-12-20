@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,18 @@ const maxAdminJSONBodyBytes = 1 << 20 // 1 MiB limit for admin JSON payloads
 //go:embed admin_ui/*
 var adminUIFS embed.FS
 
+func isLoopbackHost(hostPort string) bool {
+	h := strings.TrimSpace(hostPort)
+	if h == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.ToLower(strings.Trim(h, "[]"))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 func isAllowedAdminOrigin(origin, reqHost string) bool {
 	u, err := url.Parse(strings.TrimSpace(origin))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -33,8 +46,8 @@ func isAllowedAdminOrigin(origin, reqHost string) bool {
 	if reqHost != "" && strings.EqualFold(u.Host, reqHost) {
 		return true
 	}
-	hostname := strings.ToLower(u.Hostname())
-	return hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1"
+	// Only permit cross-port loopback origins (e.g. Vite dev server) when the server itself is served on loopback.
+	return isLoopbackHost(reqHost) && isLoopbackHost(u.Hostname())
 }
 
 // applyAdminCORS sets restricted CORS headers for same-host or loopback origins only.
@@ -1524,24 +1537,43 @@ func (st *syncStore) UpdateSpaceAdmin(spaceID string, remark *string, quotaBytes
 		return SyncSpaceAdminSummary{}, errSyncSpaceNotFound
 	}
 	e.mu.Lock()
+	if e.deleted {
+		e.mu.Unlock()
+		return SyncSpaceAdminSummary{}, errSyncSpaceNotFound
+	}
+	prevMeta := e.meta
+	wasFrozen := e.meta.Frozen
+	quotaChanged := false
 	if remark != nil {
 		e.meta.Remark = strings.TrimSpace(*remark)
 	}
 	if quotaBytes != nil && *quotaBytes > 0 {
+		if e.meta.QuotaBytes != *quotaBytes {
+			quotaChanged = true
+		}
 		e.meta.QuotaBytes = *quotaBytes
 	}
 	if frozen != nil {
 		e.meta.Frozen = *frozen
 	}
+	becameFrozen := !wasFrozen && e.meta.Frozen
 	e.syncLastActiveFromAtomicLocked()
 	now := st.nowFn().UTC()
 	err := st.saveSpaceMetaLocked(e.meta)
 	if err == nil {
 		e.lastMetaFlushNs.Store(now.UnixNano())
+		if quotaChanged {
+			e.clearListCacheLocked()
+		}
+	} else {
+		e.meta = prevMeta
 	}
 	e.mu.Unlock()
 	if err != nil {
 		return SyncSpaceAdminSummary{}, err
+	}
+	if becameFrozen {
+		e.closeAllSubscribers()
 	}
 	return st.summarizeSpace(e, now), nil
 }
@@ -1560,6 +1592,10 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.deleted = true
+	e.closeWALFileLocked()
+	e.clearListCacheLocked()
+	e.knownDirs = nil
 	if err := os.RemoveAll(st.spaceDir(spaceID)); err != nil {
 		return err
 	}

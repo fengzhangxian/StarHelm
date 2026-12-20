@@ -2041,21 +2041,60 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 
 	projCacheKey := ep + "\x00" + strings.TrimSpace(cfg.YunxiaoToken) + "\x00" + orgID
 	var projects []yxProject
+	projectsIncomplete := false
 	y.memberMu.Lock()
 	if ent, ok := y.fetchProjCache[projCacheKey]; ok && time.Since(ent.fetchedAt) < 5*time.Minute {
 		projects = append([]yxProject(nil), ent.projects...)
 	}
 	y.memberMu.Unlock()
 	if projects == nil {
-		projRaw, err := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{
-			"organizationId": orgID,
-			"perPage":        30,
-		})
-		if err != nil {
-			return FetchResult{}, fmt.Errorf("获取云效项目列表失败: %w", err)
+		const (
+			projPerPage  = 30
+			maxProjPages = 20
+		)
+		var parsed []yxProject
+		seenProj := map[string]bool{}
+		for page := 1; page <= maxProjPages; page++ {
+			projRaw, err := client.CallTool(ctx, "yunxiao__search_projects", map[string]any{
+				"organizationId": orgID,
+				"perPage":        projPerPage,
+				"page":           page,
+			})
+			if err != nil {
+				if page == 1 {
+					return FetchResult{}, fmt.Errorf("获取云效项目列表失败: %w", err)
+				}
+				projectsIncomplete = true
+				break
+			}
+			batch := parseYunxiaoProjects(projRaw)
+			addedInPage := 0
+			for _, p := range batch {
+				key := p.ID
+				if key == "" {
+					key = p.Name
+				}
+				if key != "" && seenProj[key] {
+					continue
+				}
+				if key != "" {
+					seenProj[key] = true
+				}
+				parsed = append(parsed, p)
+				addedInPage++
+			}
+			if len(batch) < projPerPage {
+				break
+			}
+			if page > 1 && addedInPage == 0 {
+				projectsIncomplete = true
+				break
+			}
+			if page == maxProjPages {
+				projectsIncomplete = true
+			}
 		}
-		parsed := parseYunxiaoProjects(projRaw)
-		if len(parsed) > 0 {
+		if !projectsIncomplete && len(parsed) > 0 {
 			y.memberMu.Lock()
 			if y.fetchProjCache == nil {
 				y.fetchProjCache = map[string]yxFetchProjCacheEntry{}
@@ -2097,7 +2136,7 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 		statusScope = "open"
 	}
 
-	res := FetchResult{FetchedProjects: map[string]bool{}, Complete: true}
+	res := FetchResult{FetchedProjects: map[string]bool{}, Complete: !projectsIncomplete}
 	now := time.Now().UTC()
 	var rmu sync.Mutex
 	sem := make(chan struct{}, 5)
@@ -2109,7 +2148,7 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			buildArgs := func(scopeMode string) map[string]any {
+			buildArgs := func(scopeMode string, page int) map[string]any {
 				a := map[string]any{
 					"organizationId": orgID,
 					"spaceId":        p.ID,
@@ -2117,6 +2156,7 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 					"category":       cats,
 					"includeDetails": true,
 					"perPage":        perPage,
+					"page":           page,
 					"orderBy":        orderBy,
 					"sort":           "desc",
 				}
@@ -2148,12 +2188,51 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 				return a
 			}
 
-			var rawList []string
+			fetchScopePages := func(scopeMode string) ([]yxWorkitem, bool, error) {
+				const maxWorkitemPages = 20
+				var items []yxWorkitem
+				seenPageIDs := map[string]bool{}
+				complete := true
+				for page := 1; page <= maxWorkitemPages; page++ {
+					raw, err := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs(scopeMode, page))
+					if err != nil {
+						if page == 1 {
+							return nil, false, err
+						}
+						return items, false, nil
+					}
+					batch := parseYunxiaoWorkitems(raw)
+					addedInPage := 0
+					for _, wi := range batch {
+						if wi.ID != "" && seenPageIDs[wi.ID] {
+							continue
+						}
+						if wi.ID != "" {
+							seenPageIDs[wi.ID] = true
+						}
+						items = append(items, wi)
+						addedInPage++
+					}
+					if len(batch) < perPage {
+						break
+					}
+					if page > 1 && addedInPage == 0 {
+						complete = false
+						break
+					}
+					if page == maxWorkitemPages {
+						complete = false
+					}
+				}
+				return items, complete, nil
+			}
+
+			var workitems []yxWorkitem
 			partialProject := false
 			if cfg.YunxiaoScope == "both" {
-				r1, e1 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs("assigned_self"))
-				r2, e2 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs("created_self"))
-				if e1 != nil || e2 != nil {
+				w1, c1, e1 := fetchScopePages("assigned_self")
+				w2, c2, e2 := fetchScopePages("created_self")
+				if e1 != nil || e2 != nil || !c1 || !c2 {
 					partialProject = true
 					rmu.Lock()
 					res.Complete = false
@@ -2163,101 +2242,105 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 					}
 				}
 				if e1 == nil {
-					rawList = append(rawList, r1)
+					workitems = append(workitems, w1...)
 				}
 				if e2 == nil {
-					rawList = append(rawList, r2)
+					workitems = append(workitems, w2...)
 				}
 			} else {
-				r1, e1 := client.CallTool(ctx, "yunxiao__search_workitems", buildArgs(cfg.YunxiaoScope))
+				w1, c1, e1 := fetchScopePages(cfg.YunxiaoScope)
 				if e1 != nil {
 					rmu.Lock()
 					res.Complete = false
 					rmu.Unlock()
 					return
 				}
-				rawList = append(rawList, r1)
+				if !c1 {
+					partialProject = true
+					rmu.Lock()
+					res.Complete = false
+					rmu.Unlock()
+				}
+				workitems = append(workitems, w1...)
 			}
 
 			seenLocal := map[string]bool{}
 			var localTasks []domain.Task
-			for _, rawItems := range rawList {
-				for _, wi := range parseYunxiaoWorkitems(rawItems) {
-					if seenLocal[wi.ID] {
-						continue
-					}
-					seenLocal[wi.ID] = true
-					isClosed := isYunxiaoClosedStatus(wi.StatusName)
-					if !matchesYunxiaoStatusFilter(statusScope, cfg.YunxiaoSelectedStatuses, cfg.YunxiaoCustomStatus, wi.StatusName, wi.StatusID) {
-						continue
-					}
-					synced := now
-					fields := []domain.TaskField{
-						{Key: "来源项目", Value: p.Name},
-						{Key: "来源状态", Value: wi.StatusName},
-					}
-					if wi.CategoryName != "" {
-						fields = append(fields, domain.TaskField{Key: "工作项类型", Value: wi.CategoryName})
-					}
-					if wi.Creator != "" {
-						fields = append(fields, domain.TaskField{Key: "提出人", Value: wi.Creator})
-					}
-					if wi.Assignee != "" {
-						fields = append(fields, domain.TaskField{Key: "处理人", Value: wi.Assignee})
-					}
-					if wi.SprintName != "" {
-						fields = append(fields, domain.TaskField{Key: "所属迭代", Value: wi.SprintName})
-					}
-					if wi.CreatedAt != "" {
-						fields = append(fields, domain.TaskField{Key: "提出时间", Value: wi.CreatedAt})
-					}
-					if wi.Description != "" {
-						fields = append(fields, domain.TaskField{Key: "描述", Value: truncate(wi.Description, 4000)})
-					}
-					codeLbl := wi.SerialNumber
-					if codeLbl == "" {
-						codeLbl = p.Name
-					}
-					srcChannel := p.Name
-					if wi.SprintName != "" {
-						srcChannel = p.Name + " · " + wi.SprintName
-					}
-					tStatus := domain.StatusInbox
-					var completedAt *time.Time
-					if isClosed {
-						tStatus = domain.StatusDone
-						c := synced
-						completedAt = &c
-					}
-					localTasks = append(localTasks, domain.Task{
-						Source:               domain.SourceYunxiao,
-						ExternalID:           wi.ID,
-						SourceOrgID:          orgID,
-						SourceProjectID:      p.ID,
-						SourceProject:        p.Name,
-						SourceLabel:          fmt.Sprintf("云效 · %s", codeLbl),
-						SourceURL:            fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", p.ID, wi.ID),
-						SourceStatus:         wi.StatusName,
-						SourceStatusID:       wi.StatusID,
-						SourceWorkItemTypeID: wi.WorkItemTypeID,
-						SourceRequester:      wi.Creator,
-						SourceChannel:        srcChannel,
-						SourceAssignee:       wi.Assignee,
-						SourceAssigneeID:     wi.AssigneeID,
-						SourceCreatedAt:      wi.CreatedAt,
-						SourceCategory:       wi.CategoryName,
-						Title:                wi.Subject,
-						Description:          wi.Description,
-						IsCodeTask:           true,
-						Fields:               fields,
-						SourceMedia:          wi.Media,
-						Status:               tStatus,
-						WritebackStatus:      domain.WritebackNone,
-						CompletedAt:          completedAt,
-						UpdatedAt:            wi.GmtModified,
-						LastSyncedAt:         &synced,
-					})
+			for _, wi := range workitems {
+				if seenLocal[wi.ID] {
+					continue
 				}
+				seenLocal[wi.ID] = true
+				isClosed := isYunxiaoClosedStatus(wi.StatusName)
+				if !matchesYunxiaoStatusFilter(statusScope, cfg.YunxiaoSelectedStatuses, cfg.YunxiaoCustomStatus, wi.StatusName, wi.StatusID) {
+					continue
+				}
+				synced := now
+				fields := []domain.TaskField{
+					{Key: "来源项目", Value: p.Name},
+					{Key: "来源状态", Value: wi.StatusName},
+				}
+				if wi.CategoryName != "" {
+					fields = append(fields, domain.TaskField{Key: "工作项类型", Value: wi.CategoryName})
+				}
+				if wi.Creator != "" {
+					fields = append(fields, domain.TaskField{Key: "提出人", Value: wi.Creator})
+				}
+				if wi.Assignee != "" {
+					fields = append(fields, domain.TaskField{Key: "处理人", Value: wi.Assignee})
+				}
+				if wi.SprintName != "" {
+					fields = append(fields, domain.TaskField{Key: "所属迭代", Value: wi.SprintName})
+				}
+				if wi.CreatedAt != "" {
+					fields = append(fields, domain.TaskField{Key: "提出时间", Value: wi.CreatedAt})
+				}
+				if wi.Description != "" {
+					fields = append(fields, domain.TaskField{Key: "描述", Value: truncate(wi.Description, 4000)})
+				}
+				codeLbl := wi.SerialNumber
+				if codeLbl == "" {
+					codeLbl = p.Name
+				}
+				srcChannel := p.Name
+				if wi.SprintName != "" {
+					srcChannel = p.Name + " · " + wi.SprintName
+				}
+				tStatus := domain.StatusInbox
+				var completedAt *time.Time
+				if isClosed {
+					tStatus = domain.StatusDone
+					c := synced
+					completedAt = &c
+				}
+				localTasks = append(localTasks, domain.Task{
+					Source:               domain.SourceYunxiao,
+					ExternalID:           wi.ID,
+					SourceOrgID:          orgID,
+					SourceProjectID:      p.ID,
+					SourceProject:        p.Name,
+					SourceLabel:          fmt.Sprintf("云效 · %s", codeLbl),
+					SourceURL:            fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", p.ID, wi.ID),
+					SourceStatus:         wi.StatusName,
+					SourceStatusID:       wi.StatusID,
+					SourceWorkItemTypeID: wi.WorkItemTypeID,
+					SourceRequester:      wi.Creator,
+					SourceChannel:        srcChannel,
+					SourceAssignee:       wi.Assignee,
+					SourceAssigneeID:     wi.AssigneeID,
+					SourceCreatedAt:      wi.CreatedAt,
+					SourceCategory:       wi.CategoryName,
+					Title:                wi.Subject,
+					Description:          wi.Description,
+					IsCodeTask:           true,
+					Fields:               fields,
+					SourceMedia:          wi.Media,
+					Status:               tStatus,
+					WritebackStatus:      domain.WritebackNone,
+					CompletedAt:          completedAt,
+					UpdatedAt:            wi.GmtModified,
+					LastSyncedAt:         &synced,
+				})
 			}
 			rmu.Lock()
 			if !partialProject {
@@ -3834,16 +3917,45 @@ func (y *YunxiaoAdapter) FetchComments(ctx context.Context, cfg domain.AppSettin
 	ep := resolveYunxiaoEndpoint(cfg)
 	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
 	curID, curName := y.currentUser(ctx, cfg)
-	raw, err := client.CallTool(ctx, "yunxiao__list_work_item_comments", map[string]any{
-		"organizationId": task.SourceOrgID,
-		"workItemId":     task.ExternalID,
-		"page":           1,
-		"perPage":        50,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("获取云效评论历史失败: %w", err)
+	const (
+		commentPerPage  = 50
+		maxCommentPages = 20
+	)
+	var objs []map[string]any
+	seenCmtKey := map[string]bool{}
+	for page := 1; page <= maxCommentPages; page++ {
+		raw, err := client.CallTool(ctx, "yunxiao__list_work_item_comments", map[string]any{
+			"organizationId": task.SourceOrgID,
+			"workItemId":     task.ExternalID,
+			"page":           page,
+			"perPage":        commentPerPage,
+		})
+		if err != nil {
+			if page == 1 {
+				return nil, fmt.Errorf("获取云效评论历史失败: %w", err)
+			}
+			break
+		}
+		batch := decodeJSONObjects(raw, "comments", "items", "data", "result")
+		addedInPage := 0
+		for _, m := range batch {
+			key := strAny(m["id"])
+			if key == "" {
+				key = strAny(m["createTime"], m["gmtCreate"], m["createdAt"]) + "|" + strAny(m["content"], m["body"], m["text"])
+			}
+			if key != "" && seenCmtKey[key] {
+				continue
+			}
+			if key != "" {
+				seenCmtKey[key] = true
+			}
+			objs = append(objs, m)
+			addedInPage++
+		}
+		if len(batch) < commentPerPage || (page > 1 && addedInPage == 0) {
+			break
+		}
 	}
-	objs := decodeJSONObjects(raw, "comments", "items", "data", "result")
 	type stampedCmt struct {
 		c  domain.TaskComment
 		ts int64

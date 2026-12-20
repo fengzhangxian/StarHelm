@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -211,13 +212,45 @@ func RandomNonce96() ([]byte, error) {
 	return n, nil
 }
 
-// EncryptAESGCM encrypts plaintext with AES-256-GCM and optional AAD.
-func EncryptAESGCM(key, nonce, plaintext, aad []byte) ([]byte, error) {
+// NewAESGCMAEAD builds a reusable AES-GCM cipher.AEAD so hot paths avoid re-expanding
+// the AES key schedule and GCM H-table on every frame or chunk.
+func NewAESGCMAEAD(key []byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
+	return cipher.NewGCM(block)
+}
+
+// EncryptWithAEAD encrypts plaintext with a pre-built cipher.AEAD and optional AAD.
+func EncryptWithAEAD(aead cipher.AEAD, nonce, plaintext, aad []byte) ([]byte, error) {
+	if aead == nil {
+		return nil, errors.New("nil aead")
+	}
+	if len(nonce) != aead.NonceSize() {
+		return nil, ErrInvalidNonce
+	}
+	return aead.Seal(nil, nonce, plaintext, aad), nil
+}
+
+// DecryptWithAEAD decrypts ciphertext with a pre-built cipher.AEAD and optional AAD.
+func DecryptWithAEAD(aead cipher.AEAD, nonce, ciphertext, aad []byte) ([]byte, error) {
+	if aead == nil {
+		return nil, ErrDecryptFailed
+	}
+	if len(nonce) != aead.NonceSize() {
+		return nil, ErrInvalidNonce
+	}
+	pt, err := aead.Open(nil, nonce, ciphertext, aad)
+	if err != nil {
+		return nil, ErrDecryptFailed
+	}
+	return pt, nil
+}
+
+// EncryptAESGCM encrypts plaintext with AES-256-GCM and optional AAD.
+func EncryptAESGCM(key, nonce, plaintext, aad []byte) ([]byte, error) {
+	gcm, err := NewAESGCMAEAD(key)
 	if err != nil {
 		return nil, err
 	}
@@ -226,11 +259,7 @@ func EncryptAESGCM(key, nonce, plaintext, aad []byte) ([]byte, error) {
 
 // DecryptAESGCM decrypts AES-256-GCM ciphertext with optional AAD.
 func DecryptAESGCM(key, nonce, ciphertext, aad []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := NewAESGCMAEAD(key)
 	if err != nil {
 		return nil, err
 	}
@@ -325,14 +354,24 @@ func NewReplayGuard(windowMs int64) *ReplayGuard {
 	}
 }
 
+// ValidateClock checks timestamp skew statelessly WITHOUT inserting into g.seen.
+// Call this before authentication/signature checks so unauthenticated callers cannot
+// fill the replay table.
+func (g *ReplayGuard) ValidateClock(nowMs, tsMs int64) error {
+	if math.Abs(float64(nowMs-tsMs)) > float64(g.windowMs) {
+		return ErrClockSkew
+	}
+	return nil
+}
+
 // Check validates timestamp skew and ensures nonce has not been seen inside the replay window.
 func (g *ReplayGuard) Check(tsMs int64, nonce string) error {
 	return g.CheckAt(time.Now().UnixMilli(), tsMs, nonce)
 }
 
 func (g *ReplayGuard) CheckAt(nowMs, tsMs int64, nonce string) error {
-	if math.Abs(float64(nowMs-tsMs)) > float64(g.windowMs) {
-		return ErrClockSkew
+	if err := g.ValidateClock(nowMs, tsMs); err != nil {
+		return err
 	}
 	nonce = strings.TrimSpace(nonce)
 	if len(nonce) < 8 || len(nonce) > 128 {
@@ -358,7 +397,25 @@ func (g *ReplayGuard) CheckAt(nowMs, tsMs int64, nonce string) error {
 		return ErrReplayDetected
 	}
 	if len(g.seen) >= maxReplayGuardEntries {
-		return ErrReplayDetected
+		// Evict oldest ~10% entries by timestamp so legitimate traffic is never globally locked out.
+		type seenItem struct {
+			k  string
+			ts int64
+		}
+		items := make([]seenItem, 0, len(g.seen))
+		for k, ts := range g.seen {
+			items = append(items, seenItem{k: k, ts: ts})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			return items[i].ts < items[j].ts
+		})
+		evictCount := len(items) / 10
+		if evictCount < 1 {
+			evictCount = 1
+		}
+		for i := 0; i < evictCount; i++ {
+			delete(g.seen, items[i].k)
+		}
 	}
 	g.seen[nonce] = tsMs
 	return nil

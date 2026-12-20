@@ -11,8 +11,47 @@ import (
 
 // GetDashboardStats computes real-time task throughput, backlog, overdue count, source/station
 // distribution, and daily trend points directly from SQLite in the host's local timezone.
+// Results are cached by (stateVersion, days, localDate) so repeat dashboard opens do 0 SQLite queries.
 func (s *Scheduler) GetDashboardStats(ctx context.Context, days int) (domain.DashboardStats, error) {
-	return s.getDashboardStatsAt(ctx, days, time.Now())
+	normDays := days
+	if normDays <= 0 {
+		normDays = 7
+	} else if normDays > 90 {
+		normDays = 90
+	}
+	now := time.Now()
+	localDate := now.Format("2006-01-02")
+	ver := s.stateVersion.Load()
+	storeSeq := s.store.MutationSeq()
+	cacheGen := s.snapCacheGen.Load()
+	if ver > 0 || storeSeq > 0 {
+		s.dashCacheMu.Lock()
+		c := s.dashCache
+		s.dashCacheMu.Unlock()
+		if c != nil && c.stateVersion == ver && c.storeSeq == storeSeq && c.cacheGen == cacheGen && c.days == normDays && c.localDate == localDate {
+			if c.stats.RunningCount == 0 || now.Sub(c.cachedAt) < 15*time.Second {
+				return c.stats, nil
+			}
+		}
+	}
+	stats, err := s.getDashboardStatsAt(ctx, normDays, now)
+	if err != nil {
+		return stats, err
+	}
+	if (ver > 0 || storeSeq > 0) && s.stateVersion.Load() == ver && s.store.MutationSeq() == storeSeq && s.snapCacheGen.Load() == cacheGen {
+		s.dashCacheMu.Lock()
+		s.dashCache = &dashboardCacheEntry{
+			stateVersion: ver,
+			storeSeq:     storeSeq,
+			cacheGen:     cacheGen,
+			days:         normDays,
+			localDate:    localDate,
+			cachedAt:     now,
+			stats:        stats,
+		}
+		s.dashCacheMu.Unlock()
+	}
+	return stats, nil
 }
 
 func (s *Scheduler) getDashboardStatsAt(ctx context.Context, days int, now time.Time) (domain.DashboardStats, error) {

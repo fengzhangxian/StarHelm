@@ -70,15 +70,25 @@ type dingTalkWorker struct {
 	batchFireAt       time.Time                        // earliest scheduled fireAt across active cidTimers
 	cidLocks          sync.Map                         // cid -> *sync.Mutex (serialize triage per-CID, parallel across CIDs!)
 	triageSem         chan struct{}                    // bounded concurrency across distinct CIDs (cap 3)
-	persistMu         sync.Mutex                       // serialize KV read-modify-write for persisted processed msgIDs
-	fallbackMu          sync.Mutex // serialize fallback poll runs across startup/periodic/wake/manual triggers
-	reconnectPollMu     sync.Mutex
-	lastReconnectPoll   time.Time
-	lastSelfHealRestart time.Time
-	bootAt              time.Time // startup timestamp used to skip pre-boot messages when offline catch-up is disabled
-	intakeLeaseMu       sync.Mutex
-	intakeLeaseTok      *domain.SyncLeaseToken
-	intakeYieldDelay    time.Duration
+	persistMu               sync.Mutex                       // serialize KV read-modify-write for persisted processed msgIDs
+	pendingProcessedPrios   map[string]int                   // buffered processed msgIDs awaiting debounced KV flush
+	pendingProcessedOrder   []string                         // arrival order for buffered processed msgIDs
+	pendingProcessedDirty   bool
+	pendingProcessedTimer   *time.Timer
+	pendingProcessedFirstAt time.Time
+	persistFlushDelay       time.Duration                    // defaults to 8s (overridable in tests)
+	fallbackMu              sync.Mutex                       // serialize fallback poll runs across startup/periodic/wake/manual triggers
+	lastCursorSyncAt        time.Time                        // last time fallback cursor KVs were persisted (throttles idle uploads)
+	reconnectPollMu         sync.Mutex
+	lastReconnectPoll       time.Time
+	lastSelfHealRestart     time.Time
+	bootAt                  time.Time // startup timestamp used to skip pre-boot messages when offline catch-up is disabled
+	intakeLeaseMu           sync.Mutex
+	intakeLeaseTok          *domain.SyncLeaseToken
+	intakeYieldDelay        time.Duration
+	knownRemoteIntakeUntil  time.Time // cached expiry when a peer is known to hold worker:dingtalk_intake (skips 2s yield)
+	fetchAtMeFn             func(ctx context.Context, cfg domain.AppSettings, days int) ([]sources.DingTalkEventMeta, error)
+	fetchRecentConvsFn      func(ctx context.Context, cfg domain.AppSettings, since time.Time) ([]sources.DingTalkConversationSummary, error)
 }
 
 func newDingTalkWorker(s *Scheduler) *dingTalkWorker {
@@ -371,12 +381,19 @@ func (w *dingTalkWorker) acquireOrRenewIntakeLease(ctx context.Context) bool {
 		w.intakeLeaseTok = nil
 	}
 	yieldDelay := w.intakeYieldDelay
+	knownRemoteHolder := !w.knownRemoteIntakeUntil.IsZero() && time.Now().Before(w.knownRemoteIntakeUntil)
 	w.intakeLeaseMu.Unlock()
 
-	// If sync is enabled and this host is not preferred for intake, yield briefly before
-	// acquiring the single-leader intake lease so PreferIntakeHost peers win consistently.
-	shouldYield := true
-	if w.sched.store != nil {
+	if !knownRemoteHolder {
+		if checker, ok := any(coord).(interface{ IsLeaseHeldByOther(string) bool }); ok && checker.IsLeaseHeldByOther("worker:dingtalk_intake") {
+			knownRemoteHolder = true
+		}
+	}
+
+	// If sync is enabled and this host is not preferred for intake, yield briefly ONLY on genuine cold startup
+	// when no remote holder is already known so standby PCs never stall 2s on every reconcile tick.
+	shouldYield := !knownRemoteHolder
+	if shouldYield && w.sched.store != nil {
 		if cfg, err := w.sched.store.LoadSettings(ctx); err == nil && cfg.EffectiveSyncConfig().PreferIntakeHost {
 			shouldYield = false
 		}
@@ -401,8 +418,19 @@ func (w *dingTalkWorker) acquireOrRenewIntakeLease(ctx context.Context) bool {
 	}
 	tok, won, err := coord.AcquireLease(ctx, "worker:dingtalk_intake", "dingtalk_worker", 120*time.Second)
 	if !won || err != nil {
+		if !won {
+			now := time.Now()
+			until := now.Add(45 * time.Second)
+			if tok != nil && tok.ExpiresAtMs > 0 {
+				if exp := time.UnixMilli(tok.ExpiresAtMs); exp.After(now) && exp.Before(until) {
+					until = exp
+				}
+			}
+			w.knownRemoteIntakeUntil = until
+		}
 		return false
 	}
+	w.knownRemoteIntakeUntil = time.Time{}
 	w.intakeLeaseTok = tok
 	return true
 }
@@ -680,6 +708,7 @@ func (w *dingTalkWorker) Stop() {
 	w.streamWG = nil
 	w.mu.Unlock()
 	w.clearBatchTimer()
+	w.flushPersistedProcessedMsgIDs(context.Background())
 	w.releaseIntakeLease(context.Background())
 	if wg == nil {
 		return
@@ -1576,26 +1605,33 @@ func (w *dingTalkWorker) loadPersistedProcessedMsgIDsLocked(ctx context.Context)
 	out := map[string]int{}
 	raw, _ := w.sched.store.GetKV(ctx, dtProcessedMsgIDsKVKey)
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return out
-	}
-	var st dtPersistedProcessedState
-	if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &st) == nil && len(st.Prios) > 0 {
-		for id, p := range st.Prios {
-			if id != "" {
-				out[id] = p
+	if raw != "" {
+		var st dtPersistedProcessedState
+		if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &st) == nil && len(st.Prios) > 0 {
+			for id, p := range st.Prios {
+				if id != "" {
+					out[id] = p
+				}
+			}
+		} else {
+			// Backwards-compatible read of legacy []string format: default to priority 2 (direct/self-reply)
+			// so historical group skips never permanently block a fresh higher-priority at-me (prio 3).
+			var ids []string
+			if json.Unmarshal([]byte(raw), &ids) == nil {
+				for _, id := range ids {
+					if id != "" {
+						out[id] = 2
+					}
+				}
 			}
 		}
-		return out
 	}
-	// Backwards-compatible read of legacy []string format: default to priority 2 (direct/self-reply)
-	// so historical group skips never permanently block a fresh higher-priority at-me (prio 3).
-	var ids []string
-	if json.Unmarshal([]byte(raw), &ids) == nil {
-		for _, id := range ids {
-			if id != "" {
-				out[id] = 2
-			}
+	for id, p := range w.pendingProcessedPrios {
+		if id == "" {
+			continue
+		}
+		if prev, ok := out[id]; !ok || p > prev {
+			out[id] = p
 		}
 	}
 	return out
@@ -1614,6 +1650,63 @@ func (w *dingTalkWorker) persistProcessedMsgIDs(ctx context.Context, kind string
 	}
 	w.persistMu.Lock()
 	defer w.persistMu.Unlock()
+
+	if w.pendingProcessedPrios == nil {
+		w.pendingProcessedPrios = map[string]int{}
+	}
+	changed := false
+	for _, mid := range clean {
+		if prev, exists := w.pendingProcessedPrios[mid]; exists {
+			if prio > prev {
+				w.pendingProcessedPrios[mid] = prio
+				changed = true
+			}
+			continue
+		}
+		w.pendingProcessedOrder = append(w.pendingProcessedOrder, mid)
+		w.pendingProcessedPrios[mid] = prio
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	w.pendingProcessedDirty = true
+	delay := w.persistFlushDelay
+	if delay <= 0 {
+		delay = 8 * time.Second
+	}
+	if w.pendingProcessedTimer == nil {
+		w.pendingProcessedFirstAt = time.Now()
+		w.pendingProcessedTimer = time.AfterFunc(delay, func() {
+			w.flushPersistedProcessedMsgIDs(context.Background())
+		})
+	} else if time.Since(w.pendingProcessedFirstAt) < 30*time.Second {
+		w.pendingProcessedTimer.Reset(delay)
+	}
+}
+
+func (w *dingTalkWorker) flushPersistedProcessedMsgIDs(ctx context.Context) {
+	w.persistMu.Lock()
+	defer w.persistMu.Unlock()
+
+	if w.pendingProcessedTimer != nil {
+		w.pendingProcessedTimer.Stop()
+		w.pendingProcessedTimer = nil
+	}
+	w.pendingProcessedFirstAt = time.Time{}
+	if !w.pendingProcessedDirty || len(w.pendingProcessedPrios) == 0 {
+		w.pendingProcessedDirty = false
+		return
+	}
+	if w.sched == nil || w.sched.store == nil {
+		w.pendingProcessedPrios = nil
+		w.pendingProcessedOrder = nil
+		w.pendingProcessedDirty = false
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		ctx = context.Background()
+	}
 
 	raw, _ := w.sched.store.GetKV(ctx, dtProcessedMsgIDsKVKey)
 	raw = strings.TrimSpace(raw)
@@ -1636,7 +1729,8 @@ func (w *dingTalkWorker) persistProcessedMsgIDs(ctx context.Context, kind string
 	}
 
 	changed := false
-	for _, mid := range clean {
+	for _, mid := range w.pendingProcessedOrder {
+		prio := w.pendingProcessedPrios[mid]
 		if prev, exists := st.Prios[mid]; exists {
 			if prio > prev {
 				st.Prios[mid] = prio
@@ -1649,6 +1743,9 @@ func (w *dingTalkWorker) persistProcessedMsgIDs(ctx context.Context, kind string
 		changed = true
 	}
 	if !changed {
+		w.pendingProcessedPrios = nil
+		w.pendingProcessedOrder = nil
+		w.pendingProcessedDirty = false
 		return
 	}
 	const maxPersisted = 3000
@@ -1660,7 +1757,11 @@ func (w *dingTalkWorker) persistProcessedMsgIDs(ctx context.Context, kind string
 		}
 	}
 	if b, err := json.Marshal(st); err == nil {
-		_ = w.sched.store.SetKV(ctx, dtProcessedMsgIDsKVKey, string(b))
+		if err := w.sched.store.SetKV(ctx, dtProcessedMsgIDsKVKey, string(b)); err == nil {
+			w.pendingProcessedPrios = nil
+			w.pendingProcessedOrder = nil
+			w.pendingProcessedDirty = false
+		}
 	}
 }
 
@@ -1722,6 +1823,18 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 	}
 	sinceAtMe := w.computeFallbackSinceForKey(ctx, dtFallbackCursorAtMeKVKey, now, manual)
 	sinceConv := w.computeFallbackSinceForKey(ctx, dtFallbackCursorConvKVKey, now, manual)
+	if w.lastCursorSyncAt.IsZero() {
+		for _, k := range []string{dtFallbackCursorKVKey, dtFallbackCursorAtMeKVKey, dtFallbackCursorConvKVKey} {
+			if raw, _ := w.sched.store.GetKV(ctx, k); strings.TrimSpace(raw) != "" {
+				if parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(raw)); pErr == nil && !parsed.IsZero() && !parsed.After(now) {
+					if parsed.After(w.lastCursorSyncAt) {
+						w.lastCursorSyncAt = parsed
+					}
+				}
+			}
+		}
+	}
+	defer w.flushPersistedProcessedMsgIDs(ctx)
 
 	atMeDays := int(math.Ceil(now.Sub(sinceAtMe).Hours() / 24.0))
 	if atMeDays < 1 {
@@ -1730,7 +1843,11 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 		atMeDays = 30
 	}
 
-	msgs, err := sources.FetchDingTalkAtMeRecent(ctx, cfg, atMeDays)
+	fetchAtMe := w.fetchAtMeFn
+	if fetchAtMe == nil {
+		fetchAtMe = sources.FetchDingTalkAtMeRecent
+	}
+	msgs, err := fetchAtMe(ctx, cfg, atMeDays)
 	w.mu.Lock()
 	w.lastSyncAt = now.Local().Format("15:04:05")
 	w.mu.Unlock()
@@ -1790,6 +1907,7 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 	}
 
 	created := 0
+	handledCount := 0
 	rescuedFreshLive := false
 	isFreshLiveRescue := func(ts string) bool {
 		parsed, ok := sources.ParseDingTalkTime(ts)
@@ -1823,6 +1941,7 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 		if m.MsgID != "" && (isAlreadyInSnapshot(m.MsgID, "at-me") || w.isAlreadyCommitted(m.MsgID, "at-me")) {
 			continue
 		}
+		handledCount++
 		createdNow, retryLater := w.processEventWithAgentOutcome(ctx, "at-me", m, nil)
 		if createdNow {
 			created++
@@ -1834,16 +1953,19 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 			atMeRetryNeeded = true
 		}
 	}
-	// Advance @me cursor independently ONLY when 2A finished without cancellation or degraded timeout skips.
-	if ctx.Err() == nil && !atMeRetryNeeded {
-		_ = w.sched.store.SetKV(ctx, dtFallbackCursorAtMeKVKey, now.Format(time.RFC3339))
-	}
+	// Record whether 2A finished cleanly; cursor KVs are coalesced once at poll end to prevent idle upload storms.
+	canAdvanceAtMe := ctx.Err() == nil && !atMeRetryNeeded
+	canAdvanceConv := false
 
 	// Channels 2B & 2C: ONLY run when manual or inside active hours; fetch conversations in parallel and
 	// advance conv cursor ONLY when every active-conversation fetch succeeded without cancellation!
 	if ctx.Err() == nil && (manual || inActive) && (cfg.DingTalkWatchDirect || cfg.DingTalkWatchGroup) {
 		convFetchErr := false
-		recentConvs, cErr := sources.FetchDingTalkRecentConversations(ctx, cfg, sinceConv)
+		fetchRecentConvs := w.fetchRecentConvsFn
+		if fetchRecentConvs == nil {
+			fetchRecentConvs = sources.FetchDingTalkRecentConversations
+		}
+		recentConvs, cErr := fetchRecentConvs(ctx, cfg, sinceConv)
 		if cErr != nil {
 			convFetchErr = true
 			w.recordRuntimeError(cErr.Error(), manual)
@@ -2036,6 +2158,7 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 					break
 				}
 				// Reuse already-fetched conversation messages directly (sliced to <= ev.meta.CreatedAt inside worker).
+				handledCount++
 				createdNow, retryLater := w.processEventWithAgentOutcome(ctx, ev.kind, ev.meta, res.msgs, ev.extraMsgIDs...)
 				if createdNow {
 					createdMu.Lock()
@@ -2051,11 +2174,23 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 			}
 		}
 
-		// Advance conv cursor ONLY when every active-CID fetch succeeded without cancellation or degraded timeout skips.
-		if ctx.Err() == nil && !convFetchErr && !convRetryNeeded {
-			_ = w.sched.store.SetKV(ctx, dtFallbackCursorConvKVKey, now.Format(time.RFC3339))
-			_ = w.sched.store.SetKV(ctx, dtFallbackCursorKVKey, now.Format(time.RFC3339))
+		// Record whether 2B/2C finished cleanly without cancellation or degraded timeout skips.
+		canAdvanceConv = ctx.Err() == nil && !convFetchErr && !convRetryNeeded
+	}
+
+	// Flush debounced processed msgIDs and coalesce all 3 cursor KV writes at poll end ONLY when
+	// messages were actually handled or >=30m elapsed since the last cursor sync.
+	w.flushPersistedProcessedMsgIDs(ctx)
+	if (canAdvanceAtMe || canAdvanceConv) && (handledCount > 0 || w.lastCursorSyncAt.IsZero() || now.Sub(w.lastCursorSyncAt) >= 30*time.Minute) {
+		cursorTS := now.Format(time.RFC3339)
+		if canAdvanceAtMe {
+			_ = w.sched.store.SetKV(ctx, dtFallbackCursorAtMeKVKey, cursorTS)
 		}
+		if canAdvanceConv {
+			_ = w.sched.store.SetKV(ctx, dtFallbackCursorConvKVKey, cursorTS)
+			_ = w.sched.store.SetKV(ctx, dtFallbackCursorKVKey, cursorTS)
+		}
+		w.lastCursorSyncAt = now
 	}
 
 	// Self-heal silent WebSocket stalls: if periodic fallback rescued a fresh live-eligible message while streams

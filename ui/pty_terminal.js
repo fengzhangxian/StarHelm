@@ -500,6 +500,13 @@
             if (tr.length > maxRule && /^[-─━═]+$/.test(tr)) return tr[0].repeat(maxRule);
             return ln;
           }).join('\r\n');
+          if (normalized.length > 24 * 1024 && typeof TextEncoder === 'function') {
+            const bytes = new TextEncoder().encode(normalized);
+            writeBytesChunked(entry, bytes, gen, () => {
+              notifyStatusIfActive(entry, entry.live, info);
+            });
+            return;
+          }
           entry.term.write(normalized);
         }
         notifyStatusIfActive(entry, entry.live, info);
@@ -547,13 +554,15 @@
       entry.mountedIn = containerEl;
     }
 
+    const curMode = document.documentElement.dataset.mode || 'dark';
+    const curThId = document.documentElement.dataset.theme || '';
     if (!entry.opened) {
       entry.term.open(entry.hostEl);
       entry.opened = true;
-      entry.appliedThemeSig = `${document.documentElement.dataset.mode || 'dark'}|${resolveMonoFont(false)}`;
+      entry.appliedThemeSig = `${curMode}|${curThId}|${resolveMonoFont(false)}`;
     } else {
       const font = resolveMonoFont(false);
-      const themeSig = `${document.documentElement.dataset.mode || 'dark'}|${font}`;
+      const themeSig = `${curMode}|${curThId}|${font}`;
       if (entry.appliedThemeSig !== themeSig) {
         entry.term.options.theme = currentXtermTheme();
         entry.term.options.fontFamily = font;

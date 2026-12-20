@@ -13,21 +13,15 @@ import (
 
 // ListAutomations returns all automation rules ordered by created_at DESC.
 func (s *Store) ListAutomations(ctx context.Context) ([]domain.AutomationRule, error) {
-	rows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM automations ORDER BY created_at DESC`)
+	var out []domain.AutomationRule
+	err := s.withAutomationCache(ctx, func(st *automationCacheState) {
+		out = make([]domain.AutomationRule, len(st.ordered))
+		for i := range st.ordered {
+			out[i] = cloneAutomationRule(st.ordered[i])
+		}
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-	out := make([]domain.AutomationRule, 0, 16)
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			continue
-		}
-		var r domain.AutomationRule
-		if json.Unmarshal([]byte(raw), &r) == nil && r.ID != "" {
-			out = append(out, r)
-		}
 	}
 	return out, nil
 }
@@ -38,19 +32,17 @@ func (s *Store) GetAutomation(ctx context.Context, id string) (*domain.Automatio
 	if id == "" {
 		return nil, nil
 	}
-	var raw string
-	err := s.rdb().QueryRowContext(ctx, `SELECT payload_json FROM automations WHERE id = ?`, id).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+	var out *domain.AutomationRule
+	err := s.withAutomationCache(ctx, func(st *automationCacheState) {
+		if idx, ok := st.byID[id]; ok {
+			cp := cloneAutomationRule(st.ordered[idx])
+			out = &cp
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	var r domain.AutomationRule
-	if err := json.Unmarshal([]byte(raw), &r); err != nil {
-		return nil, err
-	}
-	return &r, nil
+	return out, nil
 }
 
 // SaveAutomation upserts an AutomationRule.
@@ -77,7 +69,7 @@ func (s *Store) SaveAutomation(ctx context.Context, rule domain.AutomationRule) 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO automations(id, name, enabled, next_run_at, sync_key, payload_json, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -95,7 +87,7 @@ func (s *Store) SaveAutomation(ctx context.Context, rule domain.AutomationRule) 
 	if err := s.recordAutomationOpTx(ctx, tx, rule); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateAutomationsCache)
 }
 
 // DeleteAutomation removes an AutomationRule and its run history, returning linked task IDs for cleanup.
@@ -108,9 +100,15 @@ func (s *Store) DeleteAutomation(ctx context.Context, id string) ([]string, erro
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	var syncKey string
-	_ = tx.QueryRowContext(ctx, `SELECT sync_key FROM automations WHERE id = ?`, id).Scan(&syncKey)
+	err = tx.QueryRowContext(ctx, `SELECT sync_key FROM automations WHERE id = ?`, id).Scan(&syncKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(syncKey) == "" {
 		syncKey = "auto:" + id
 	}
@@ -125,13 +123,17 @@ func (s *Store) DeleteAutomation(ctx context.Context, id string) ([]string, erro
 		_ = rows.Close()
 	}
 	_, _ = tx.ExecContext(ctx, `DELETE FROM automation_runs WHERE automation_id = ?`, id)
-	if _, err := tx.ExecContext(ctx, `DELETE FROM automations WHERE id = ?`, id); err != nil {
+	res, err := tx.ExecContext(ctx, `DELETE FROM automations WHERE id = ?`, id)
+	if err != nil {
 		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return taskIDs, nil
 	}
 	if err := s.recordTombstoneAndOpTx(ctx, tx, "automation", syncKey, time.Now().UTC()); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTxWith(tx, s.invalidateAutomationsCache); err != nil {
 		return nil, err
 	}
 	return taskIDs, nil
@@ -150,7 +152,7 @@ func (s *Store) SaveAutomationRun(ctx context.Context, run domain.AutomationRun)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO automation_runs(id, automation_id, task_id, status, started_at, payload_json)
 		VALUES(?, ?, ?, ?, ?, ?)
@@ -165,7 +167,7 @@ func (s *Store) SaveAutomationRun(ctx context.Context, run domain.AutomationRun)
 	if err := s.recordAutomationRunOpTx(ctx, tx, run); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 // ListAutomationRuns returns recent execution runs (optionally filtered by automationID), ordered newest first.
@@ -201,6 +203,9 @@ func (s *Store) ListAutomationRuns(ctx context.Context, automationID string, lim
 			out = append(out, run)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -235,7 +240,7 @@ func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, 
 	if err != nil {
 		return "", "", err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	var autoID, taskID, status string
 	err = tx.QueryRowContext(ctx, `SELECT automation_id, task_id, status FROM automation_runs WHERE id = ?`, runID).Scan(&autoID, &taskID, &status)
@@ -254,7 +259,7 @@ func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, 
 	if err := s.recordAutomationRunDeleteOpsTx(ctx, tx, []automationRunDeleteRef{{RunID: runID, AutomationID: autoID}}); err != nil {
 		return "", "", err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTx(tx); err != nil {
 		return "", "", err
 	}
 	return strings.TrimSpace(autoID), strings.TrimSpace(taskID), nil
@@ -268,7 +273,7 @@ func (s *Store) ClearAutomationRuns(ctx context.Context, automationID string) (i
 	if err != nil {
 		return 0, nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	var rows *sql.Rows
 	if automationID != "" {
@@ -305,7 +310,7 @@ func (s *Store) ClearAutomationRuns(ctx context.Context, automationID string) (i
 	if err := s.recordAutomationRunDeleteOpsTx(ctx, tx, refs); err != nil {
 		return 0, nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTx(tx); err != nil {
 		return 0, nil, err
 	}
 	return len(refs), taskIDs, nil
@@ -363,26 +368,24 @@ func (s *Store) PruneAutomationRuns(ctx context.Context, automationID string, ma
 	if err != nil {
 		return 0, nil, err
 	}
+	defer s.rollbackTx(tx)
 	stmt, err := tx.PrepareContext(ctx, `DELETE FROM automation_runs WHERE id = ?`)
 	if err != nil {
-		_ = tx.Rollback()
 		return 0, nil, err
 	}
 	refs := make([]automationRunDeleteRef, 0, len(toDeleteIDs))
 	for _, rid := range toDeleteIDs {
 		if _, err := stmt.ExecContext(ctx, rid); err != nil {
 			_ = stmt.Close()
-			_ = tx.Rollback()
 			return 0, nil, err
 		}
 		refs = append(refs, automationRunDeleteRef{RunID: rid, AutomationID: automationID})
 	}
 	_ = stmt.Close()
 	if err := s.recordAutomationRunDeleteOpsTx(ctx, tx, refs); err != nil {
-		_ = tx.Rollback()
 		return 0, nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitTx(tx); err != nil {
 		return 0, nil, err
 	}
 	return len(toDeleteIDs), toDeleteTasks, nil

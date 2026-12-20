@@ -244,9 +244,44 @@ func (s *Scheduler) hydrateChatAttachmentList(ctx context.Context, sessionID str
 	return out
 }
 
-func (s *Scheduler) chatSessionLock(sessionID string) *sync.Mutex {
-	v, _ := s.chatSessionLocks.LoadOrStore(sessionID, &sync.Mutex{})
-	return v.(*sync.Mutex)
+type chatSessionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type chatSessionLockHandle struct {
+	s         *Scheduler
+	sessionID string
+	ent       *chatSessionLockEntry
+}
+
+func (h *chatSessionLockHandle) Lock() {
+	h.ent.mu.Lock()
+}
+
+func (h *chatSessionLockHandle) Unlock() {
+	h.ent.mu.Unlock()
+	h.s.chatLockMu.Lock()
+	h.ent.refs--
+	if h.ent.refs == 0 && h.s.chatLockEntries[h.sessionID] == h.ent {
+		delete(h.s.chatLockEntries, h.sessionID)
+	}
+	h.s.chatLockMu.Unlock()
+}
+
+func (s *Scheduler) chatSessionLock(sessionID string) *chatSessionLockHandle {
+	s.chatLockMu.Lock()
+	if s.chatLockEntries == nil {
+		s.chatLockEntries = make(map[string]*chatSessionLockEntry)
+	}
+	ent, ok := s.chatLockEntries[sessionID]
+	if !ok {
+		ent = &chatSessionLockEntry{}
+		s.chatLockEntries[sessionID] = ent
+	}
+	ent.refs++
+	s.chatLockMu.Unlock()
+	return &chatSessionLockHandle{s: s, sessionID: sessionID, ent: ent}
 }
 
 func resolveAllowedChatRepoPath(cand string, cfg domain.AppSettings) string {
@@ -386,7 +421,6 @@ func (s *Scheduler) DeleteChatSession(ctx context.Context, sessionID string) err
 	}
 	attDir := filepath.Join(s.store.RootDir(), "chat-attachments", sanitizeChatToken(sessionID))
 	_ = os.RemoveAll(attDir)
-	s.chatSessionLocks.Delete(sessionID)
 	s.emit("chat:changed", map[string]any{"sessionId": sessionID, "kind": "deleted"})
 	return nil
 }

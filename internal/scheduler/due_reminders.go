@@ -243,7 +243,15 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 	if !wCfg.DueReminderEnabled {
 		return 0
 	}
-	tasks, err := s.store.ListTasksLight(ctx)
+	tasks, err := listTasksByStatusesFast(ctx, s.store,
+		domain.StatusInbox,
+		domain.StatusQueued,
+		domain.StatusRunning,
+		domain.StatusNeedsMe,
+		domain.StatusPaused,
+		domain.StatusReview,
+		domain.StatusFailed,
+	)
 	if err != nil {
 		return 0
 	}
@@ -268,6 +276,7 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		task      domain.Task
 		dueText   string
 		triggerAt time.Time
+		key       string
 	}
 	var hits []dueHit
 	for _, t := range tasks {
@@ -295,26 +304,71 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		key := t.ID + "|" + strings.TrimSpace(t.DueAt)
 		s.mu.Lock()
 		_, already := s.notifiedDueReminders[key]
-		if !already {
-			s.notifiedDueReminders[key] = now
-		}
 		s.mu.Unlock()
 		if already {
 			continue
 		}
-		hits = append(hits, dueHit{task: t, dueText: triggerAt.Format("15:04"), triggerAt: triggerAt})
+		hits = append(hits, dueHit{task: t, dueText: triggerAt.Format("15:04"), triggerAt: triggerAt, key: key})
 	}
 	if len(hits) == 0 {
 		return 0
 	}
 
+	fireHits := hits
+	var recordWritebacks []dueHit
+	coord := s.activeSyncCoord()
+	if coord != nil {
+		// Acquire a window-scoped lease and let it expire naturally (90s TTL) instead of releasing
+		// immediately before CRDT sync propagates writeback keys, preventing multi-PC duplicate reminders.
+		leaseName := fmt.Sprintf("worker:reminders:%d", now.Unix()/60)
+		_, won, lErr := coord.AcquireLease(ctx, leaseName, "due_reminders", 90*time.Second)
+		if !won || lErr != nil {
+			return 0
+		}
+		fireHits = make([]dueHit, 0, len(hits))
+		for _, h := range hits {
+			dueWindow := h.triggerAt.UTC().Format("200601021504")
+			wbKey := fmt.Sprintf("due_remind:%s:%s", store.ComputeTaskSyncKey(h.task), dueWindow)
+			if has, _ := s.store.HasWritebackKey(ctx, wbKey); has {
+				continue
+			}
+			fireHits = append(fireHits, h)
+		}
+		if len(fireHits) == 0 {
+			return 0
+		}
+	}
+
+	// Mark notified keys only after lease acquisition and writeback deduplication succeed
+	// so transient lease failures never suppress reminders for 48h.
+	s.mu.Lock()
+	if s.notifiedDueReminders == nil {
+		s.notifiedDueReminders = map[string]time.Time{}
+	}
+	committedHits := make([]dueHit, 0, len(fireHits))
+	for _, h := range fireHits {
+		if _, already := s.notifiedDueReminders[h.key]; already {
+			continue
+		}
+		s.notifiedDueReminders[h.key] = now
+		committedHits = append(committedHits, h)
+	}
+	s.mu.Unlock()
+	fireHits = committedHits
+	if len(fireHits) == 0 {
+		return 0
+	}
+	if coord != nil {
+		recordWritebacks = fireHits
+	}
+
 	// Aggregate simultaneous due reminders into one clean desktop toast + single sound (zero DND violation, zero double-beep).
 	if s.notifier != nil && !inDnd {
 		var body string
-		if len(hits) == 1 {
-			body = fmt.Sprintf("%s（截止 %s）", hits[0].task.Title, hits[0].dueText)
+		if len(fireHits) == 1 {
+			body = fmt.Sprintf("%s（截止 %s）", fireHits[0].task.Title, fireHits[0].dueText)
 		} else {
-			body = fmt.Sprintf("%s 等 %d 项待办已到期", hits[0].task.Title, len(hits))
+			body = fmt.Sprintf("%s 等 %d 项待办已到期", fireHits[0].task.Title, len(fireHits))
 		}
 		preset := strings.TrimSpace(cfg.SoundAttention)
 		if preset == "" {
@@ -328,35 +382,7 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 			s.notifier.PlaySound(preset, cfg.SoundVolume)
 		}
 	}
-	if coord := s.activeSyncCoord(); coord != nil {
-		tok, won, lErr := coord.AcquireLease(ctx, "worker:reminders", "due_reminders", 60*time.Second)
-		if !won || lErr != nil {
-			return len(hits)
-		}
-		if tok != nil {
-			defer func() {
-				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer rCancel()
-				_ = coord.ReleaseLease(rCtx, tok)
-			}()
-		}
-		for _, h := range hits {
-			dueWindow := h.triggerAt.UTC().Format("200601021504")
-			wbKey := fmt.Sprintf("due_remind:%s:%s", store.ComputeTaskSyncKey(h.task), dueWindow)
-			if has, _ := s.store.HasWritebackKey(ctx, wbKey); has {
-				continue
-			}
-			s.emit("task:due-reminder", map[string]any{
-				"taskId":   h.task.ID,
-				"title":    h.task.Title,
-				"due":      h.task.DueAt,
-				"priority": h.task.Priority,
-			})
-			_ = s.store.RecordWritebackSuccess(ctx, wbKey, h.task.ID, h.task.Source, h.task.ExternalID, dueWindow)
-		}
-		return len(hits)
-	}
-	for _, h := range hits {
+	for _, h := range fireHits {
 		s.emit("task:due-reminder", map[string]any{
 			"taskId":   h.task.ID,
 			"title":    h.task.Title,
@@ -364,7 +390,12 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 			"priority": h.task.Priority,
 		})
 	}
-	return len(hits)
+	for _, h := range recordWritebacks {
+		dueWindow := h.triggerAt.UTC().Format("200601021504")
+		wbKey := fmt.Sprintf("due_remind:%s:%s", store.ComputeTaskSyncKey(h.task), dueWindow)
+		_ = s.store.RecordWritebackSuccess(ctx, wbKey, h.task.ID, h.task.Source, h.task.ExternalID, dueWindow)
+	}
+	return len(fireHits)
 }
 
 // PostponeOverdueTasks shifts all active overdue tasks to today (or tomorrow if already >=23:55) in one click,

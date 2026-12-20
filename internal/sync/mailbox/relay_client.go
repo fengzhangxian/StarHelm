@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -34,19 +35,45 @@ type RelayMailbox struct {
 	quotaBytes    atomic.Int64
 }
 
+var (
+	_ SyncMailbox       = (*RelayMailbox)(nil)
+	_ ExtendedMailbox   = (*RelayMailbox)(nil)
+	_ IncrementalLister = (*RelayMailbox)(nil)
+	_ ConditionalGetter = (*RelayMailbox)(nil)
+)
+
 // NewRelayMailbox constructs a RelayMailbox authenticated by signerPriv (member key or root SpaceSignPriv for recovery).
 func NewRelayMailbox(baseURL, spaceID string, signerPriv ed25519.PrivateKey) *RelayMailbox {
 	pub := signerPriv.Public().(ed25519.PublicKey)
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr := dt.Clone()
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 16
+		transport = tr
+	}
 	return &RelayMailbox{
 		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		spaceID:      strings.TrimSpace(spaceID),
 		signerPriv:   signerPriv,
 		signerPubB64: connectproto.EncodeB64(pub),
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{
+			Timeout:   30 * time.Second,
+			Transport: transport,
+		},
 	}
 }
 
 func (r *RelayMailbox) SupportsCAS() bool { return true }
+
+// Close releases idle HTTP keep-alive connections held by this RelayMailbox transport.
+func (r *RelayMailbox) Close() error {
+	if r == nil || r.httpClient == nil {
+		return nil
+	}
+	r.httpClient.CloseIdleConnections()
+	return nil
+}
 
 func (r *RelayMailbox) LastQuota() QuotaInfo {
 	return QuotaInfo{
@@ -152,6 +179,21 @@ func (r *RelayMailbox) doSigned(ctx context.Context, method, fullURL string, bod
 		if len(raw) > maxRelayResponseBytes {
 			return nil, nil, fmt.Errorf("relay response body exceeds %d byte limit", maxRelayResponseBytes)
 		}
+		if len(raw) > 0 && strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+			gzr, gErr := gzip.NewReader(bytes.NewReader(raw))
+			if gErr != nil {
+				return nil, nil, gErr
+			}
+			unpacked, uErr := io.ReadAll(io.LimitReader(gzr, maxRelayResponseBytes+1))
+			_ = gzr.Close()
+			if uErr != nil {
+				return nil, nil, uErr
+			}
+			if len(unpacked) > maxRelayResponseBytes {
+				return nil, nil, fmt.Errorf("relay response body exceeds %d byte limit", maxRelayResponseBytes)
+			}
+			raw = unpacked
+		}
 
 		// Handle automatic bounded clock-skew self-correction once.
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
@@ -214,16 +256,65 @@ func (r *RelayMailbox) objectURL(key string) string {
 }
 
 func (r *RelayMailbox) List(ctx context.Context, prefix string) ([]MailboxObject, error) {
-	u := fmt.Sprintf("%s/v1/sync/spaces/%s/objects", r.baseURL, url.PathEscape(r.spaceID))
-	if p := strings.TrimLeft(strings.TrimSpace(prefix), "/"); p != "" {
-		u += "?prefix=" + url.QueryEscape(p)
+	objs, _, _, err := r.ListWithOptions(ctx, prefix, "", "")
+	return objs, err
+}
+
+// ListWithOptions lists objects under prefix with optional after cursor and If-None-Match ETag check.
+func normalizeRelayETag(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
-	resp, raw, err := r.doSigned(ctx, http.MethodGet, u, nil, nil)
+	if strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+		inner := strings.Trim(strings.TrimSpace(s[2:]), `"`)
+		if inner == "" {
+			return ""
+		}
+		return `W/"` + inner + `"`
+	}
+	return strings.Trim(s, `"`)
+}
+
+func formatRelayIfNoneMatch(etag string) string {
+	s := strings.TrimSpace(etag)
+	if s == "" {
+		return ""
+	}
+	if s == "*" || strings.HasPrefix(s, `W/"`) || strings.HasPrefix(s, `w/"`) {
+		return s
+	}
+	return `"` + strings.Trim(s, `"`) + `"`
+}
+
+func (r *RelayMailbox) ListWithOptions(ctx context.Context, prefix, after, ifNoneMatch string) ([]MailboxObject, string, bool, error) {
+	u := fmt.Sprintf("%s/v1/sync/spaces/%s/objects", r.baseURL, url.PathEscape(r.spaceID))
+	q := url.Values{}
+	if p := strings.TrimLeft(strings.TrimSpace(prefix), "/"); p != "" {
+		q.Set("prefix", p)
+	}
+	if a := strings.TrimLeft(strings.TrimSpace(after), "/"); a != "" {
+		q.Set("after", a)
+	}
+	if enc := q.Encode(); enc != "" {
+		u += "?" + enc
+	}
+	hdrs := map[string]string{
+		"Accept-Encoding": "gzip",
+	}
+	if inm := formatRelayIfNoneMatch(ifNoneMatch); inm != "" {
+		hdrs["If-None-Match"] = inm
+	}
+	resp, raw, err := r.doSigned(ctx, http.MethodGet, u, nil, hdrs)
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
+	}
+	etag := normalizeRelayETag(resp.Header.Get("ETag"))
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, etag, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, r.mapError(resp.StatusCode, raw)
+		return nil, "", false, r.mapError(resp.StatusCode, raw)
 	}
 	var out struct {
 		Objects    []MailboxObject `json:"objects"`
@@ -231,34 +322,36 @@ func (r *RelayMailbox) List(ctx context.Context, prefix string) ([]MailboxObject
 		QuotaBytes int64           `json:"quotaBytes"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	r.usedBytes.Store(out.UsedBytes)
 	r.quotaBytes.Store(out.QuotaBytes)
-	return out.Objects, nil
+	return out.Objects, etag, false, nil
 }
 
 func (r *RelayMailbox) Get(ctx context.Context, key string) ([]byte, string, error) {
-	return r.GetIfModified(ctx, key, "")
+	data, etag, _, err := r.GetIfModified(ctx, key, "")
+	return data, etag, err
 }
 
-// GetIfModified fetches an object only when its ETag differs from ifNoneMatch; returns ErrNotModified on HTTP 304.
-func (r *RelayMailbox) GetIfModified(ctx context.Context, key, ifNoneMatch string) ([]byte, string, error) {
+// GetIfModified fetches an object only when its ETag differs from ifNoneMatch; returns notModified=true on HTTP 304.
+func (r *RelayMailbox) GetIfModified(ctx context.Context, key, ifNoneMatch string) ([]byte, string, bool, error) {
 	var hdrs map[string]string
-	if tag := strings.Trim(strings.TrimSpace(ifNoneMatch), `"`); tag != "" {
-		hdrs = map[string]string{"If-None-Match": `"` + tag + `"`}
+	if inm := formatRelayIfNoneMatch(ifNoneMatch); inm != "" {
+		hdrs = map[string]string{"If-None-Match": inm}
 	}
 	resp, raw, err := r.doSigned(ctx, http.MethodGet, r.objectURL(key), nil, hdrs)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
+	etag := normalizeRelayETag(resp.Header.Get("ETag"))
 	if resp.StatusCode == http.StatusNotModified {
-		return nil, strings.Trim(resp.Header.Get("ETag"), `"`), ErrNotModified
+		return nil, etag, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", r.mapError(resp.StatusCode, raw)
+		return nil, "", false, r.mapError(resp.StatusCode, raw)
 	}
-	return raw, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return raw, etag, false, nil
 }
 
 func (r *RelayMailbox) Put(ctx context.Context, key string, data []byte) (string, error) {
@@ -320,6 +413,8 @@ func (r *RelayMailbox) WatchWake(ctx context.Context, onWake func(WakeEvent)) er
 
 // WatchWakeWithStatus opens an authenticated WebSocket to /v1/sync/spaces/{spaceId}/ws,
 // invoking onConnected(true/false) on link state transitions and onWake on incoming notifications.
+// Automatically adjusts clockOffsetMs on HTTP 401 clock_skew responses and sends 25s client-side
+// pings (10s timeout) to promptly detect half-open NAT/VPN sockets.
 func (r *RelayMailbox) WatchWakeWithStatus(ctx context.Context, onConnected func(bool), onWake func(WakeEvent)) error {
 	wsBase := r.baseURL
 	if strings.HasPrefix(wsBase, "https://") {
@@ -327,31 +422,77 @@ func (r *RelayMailbox) WatchWakeWithStatus(ctx context.Context, onConnected func
 	} else if strings.HasPrefix(wsBase, "http://") {
 		wsBase = "ws://" + strings.TrimPrefix(wsBase, "http://")
 	}
-	tsMs := r.nowMs()
-	nonce, err := connectproto.RandomToken(12)
-	if err != nil {
-		return err
-	}
 	wsPath := fmt.Sprintf("/v1/sync/spaces/%s/ws", url.PathEscape(r.spaceID))
-	sig := signRelaySyncRequest(r.signerPriv, http.MethodGet, wsPath, nil, tsMs, nonce)
-	hdr := http.Header{}
-	hdr.Set("X-StarHelm-Pub", r.signerPubB64)
-	hdr.Set("X-StarHelm-Ts", strconv.FormatInt(tsMs, 10))
-	hdr.Set("X-StarHelm-Nonce", nonce)
-	hdr.Set("X-StarHelm-Sig", sig)
 
-	conn, _, err := websocket.Dial(ctx, wsBase+wsPath, &websocket.DialOptions{HTTPHeader: hdr})
-	if err != nil {
+	var conn *websocket.Conn
+	for attempt := 0; attempt < 2; attempt++ {
+		tsMs := r.nowMs()
+		nonce, err := connectproto.RandomToken(12)
+		if err != nil {
+			return err
+		}
+		sig := signRelaySyncRequest(r.signerPriv, http.MethodGet, wsPath, nil, tsMs, nonce)
+		hdr := http.Header{}
+		hdr.Set("X-StarHelm-Pub", r.signerPubB64)
+		hdr.Set("X-StarHelm-Ts", strconv.FormatInt(tsMs, 10))
+		hdr.Set("X-StarHelm-Nonce", nonce)
+		hdr.Set("X-StarHelm-Sig", sig)
+
+		var httpResp *http.Response
+		conn, httpResp, err = websocket.Dial(ctx, wsBase+wsPath, &websocket.DialOptions{HTTPHeader: hdr})
+		if err == nil {
+			break
+		}
+		if httpResp != nil {
+			var raw []byte
+			if httpResp.Body != nil {
+				raw, _ = io.ReadAll(io.LimitReader(httpResp.Body, 64*1024))
+				_ = httpResp.Body.Close()
+			}
+			if httpResp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+				var skew connectproto.ClockSkewErrorBody
+				if json.Unmarshal(raw, &skew) == nil && skew.Code == "clock_skew" && skew.ServerTimeMs > 0 {
+					r.clockOffsetMs.Store(skew.ServerTimeMs - time.Now().UnixMilli())
+					continue
+				}
+			}
+		}
 		return err
 	}
+	if conn == nil {
+		return ErrClockSkew
+	}
+
 	if onConnected != nil {
 		onConnected(true)
 		defer onConnected(false)
 	}
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer wsCancel()
+	go func() {
+		tk := time.NewTicker(25 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-wsCtx.Done():
+				return
+			case <-tk.C:
+				pCtx, pCancel := context.WithTimeout(wsCtx, 10*time.Second)
+				pErr := conn.Ping(pCtx)
+				pCancel()
+				if pErr != nil {
+					_ = conn.CloseNow()
+					wsCancel()
+					return
+				}
+			}
+		}
+	}()
+
 	for {
-		_, msg, err := conn.Read(ctx)
+		_, msg, err := conn.Read(wsCtx)
 		if err != nil {
 			return err
 		}

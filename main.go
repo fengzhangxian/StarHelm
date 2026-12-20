@@ -202,6 +202,10 @@ func run(args []string) error {
 	syncEng = synceng.NewEngine(synceng.EngineOptions{
 		Store: st,
 		EmitFn: func(ev string, payload any) {
+			if ev == "state:changed" {
+				sched.EmitStateChanged()
+				return
+			}
 			emitAll(ev, payload)
 		},
 		OnMembersChanged: func(mCtx context.Context, grp domain.SyncSpaceGroup) {
@@ -221,6 +225,7 @@ func run(args []string) error {
 			}
 		},
 		OnRemoteChanges: func(rCtx context.Context, summary store.RemoteSyncChangeSummary) {
+			sched.InvalidateAutomationsCache()
 			if summary.SplitJobsChanged {
 				sched.ReloadSplitJobsFromStore(rCtx)
 			}
@@ -231,6 +236,7 @@ func run(args []string) error {
 				sched.InvalidateDingTalkVoiceCache()
 			}
 			if summary.SettingsChanged {
+				svc.InvalidateCalendarHolidaysCache()
 				sched.RefreshCustomStationsFast(rCtx)
 				sched.ReconcileDingTalk(rCtx)
 			}
@@ -373,6 +379,7 @@ func run(args []string) error {
 			flushCtx, flushCancel := context.WithTimeout(context.Background(), flushBudget)
 			_ = syncEng.FlushPendingOps(flushCtx)
 			flushCancel()
+			syncEng.Close()
 			connMgr.Close()
 			cancel()
 		})

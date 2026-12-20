@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"starhelm/internal/buildinfo"
@@ -884,9 +885,13 @@ func objSchema(props map[string]any, required []string) map[string]any {
 // Server serves JSON-RPC 2.0 MCP requests over stdio, proxying live actions to the running StarHelm GUI
 // via authenticated loopback HTTP and falling back gracefully to WAL SQLite for offline CRUD/reads.
 type Server struct {
-	dataRoot string
-	store    *store.Store
-	rpcCall  func(ctx context.Context, action string, raw json.RawMessage) (any, bool, error)
+	dataRoot  string
+	store     *store.Store
+	rpcCall   func(ctx context.Context, action string, raw json.RawMessage) (any, bool, error)
+	wakeMu    sync.Mutex
+	wakeAddr  string
+	wakeToken string
+	guiClient *http.Client
 }
 
 // NewServer constructs an MCP server bound to dataRoot (optionally with an injected store or live RPC handler for tests).
@@ -894,6 +899,15 @@ func NewServer(dataRoot string, st *store.Store, liveRPC func(ctx context.Contex
 	s := &Server{
 		dataRoot: dataRoot,
 		store:    st,
+		guiClient: &http.Client{
+			Timeout: 90 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
 	}
 	if liveRPC != nil {
 		s.rpcCall = func(ctx context.Context, action string, raw json.RawMessage) (any, bool, error) {
@@ -1089,21 +1103,68 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) any {
 	}
 }
 
-func (s *Server) callRunningGUI(ctx context.Context, action string, raw json.RawMessage) (any, bool, error) {
+func (s *Server) loadWakeCredentials(forceReload bool) (string, string, bool) {
 	if s.dataRoot == "" {
-		return nil, false, nil
+		return "", "", false
+	}
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if !forceReload && s.wakeAddr != "" && s.wakeToken != "" {
+		return s.wakeAddr, s.wakeToken, true
 	}
 	addrBytes, err := os.ReadFile(filepath.Join(s.dataRoot, "wake.addr"))
 	if err != nil {
-		return nil, false, nil
+		s.wakeAddr = ""
+		s.wakeToken = ""
+		return "", "", false
 	}
 	tokBytes, err := os.ReadFile(filepath.Join(s.dataRoot, "wake.token"))
 	if err != nil {
-		return nil, false, nil
+		s.wakeAddr = ""
+		s.wakeToken = ""
+		return "", "", false
 	}
 	addr := strings.TrimSpace(string(addrBytes))
 	token := strings.TrimSpace(string(tokBytes))
 	if !strings.HasPrefix(addr, "127.0.0.1:") || token == "" {
+		s.wakeAddr = ""
+		s.wakeToken = ""
+		return "", "", false
+	}
+	s.wakeAddr = addr
+	s.wakeToken = token
+	return addr, token, true
+}
+
+func (s *Server) invalidateWakeCredentials() {
+	s.wakeMu.Lock()
+	s.wakeAddr = ""
+	s.wakeToken = ""
+	s.wakeMu.Unlock()
+}
+
+func (s *Server) getGUIClient() *http.Client {
+	s.wakeMu.Lock()
+	cli := s.guiClient
+	if cli == nil {
+		cli = &http.Client{
+			Timeout: 90 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		}
+		s.guiClient = cli
+	}
+	s.wakeMu.Unlock()
+	return cli
+}
+
+func (s *Server) callRunningGUI(ctx context.Context, action string, raw json.RawMessage) (any, bool, error) {
+	addr, token, ok := s.loadWakeCredentials(false)
+	if !ok {
 		return nil, false, nil
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
@@ -1113,21 +1174,46 @@ func (s *Server) callRunningGUI(ctx context.Context, action string, raw json.Raw
 		"action":  action,
 		"payload": raw,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/rpc", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, false, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	tr := &http.Transport{Proxy: nil}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Timeout: 90 * time.Second, Transport: tr}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, false, nil
+	client := s.getGUIClient()
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/rpc", bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, false, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		var doErr error
+		resp, doErr = client.Do(req)
+		if doErr != nil {
+			s.invalidateWakeCredentials()
+			if attempt == 0 {
+				newAddr, newTok, ok2 := s.loadWakeCredentials(true)
+				if ok2 && (newAddr != addr || newTok != token) {
+					addr, token = newAddr, newTok
+					continue
+				}
+			}
+			return nil, false, nil
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			s.invalidateWakeCredentials()
+			if attempt == 0 {
+				newAddr, newTok, ok2 := s.loadWakeCredentials(true)
+				if ok2 && (newAddr != addr || newTok != token) {
+					addr, token = newAddr, newTok
+					continue
+				}
+			}
+			return nil, false, nil
+		}
+		break
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusServiceUnavailable {
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusServiceUnavailable {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, false, nil
 	}
 	var rpcResp struct {
@@ -1260,7 +1346,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		if s.store == nil {
 			return nil, errors.New("store unavailable")
 		}
-		allTasks, err := s.store.ListTasks(ctx)
+		allTasks, err := s.store.ListTasksLight(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1779,13 +1865,21 @@ func (s *Server) listTasksFallback(ctx context.Context, status, source, search s
 	if limit > 200 {
 		limit = 200
 	}
-	all, err := s.store.ListTasks(ctx)
-	if err != nil {
-		return nil, err
-	}
 	stFilter := strings.ToLower(strings.TrimSpace(status))
 	srcFilter := strings.ToLower(strings.TrimSpace(source))
 	q := strings.ToLower(strings.TrimSpace(search))
+	var (
+		all []domain.Task
+		err error
+	)
+	if stFilter != "" {
+		all, err = s.store.ListTasksByStatuses(ctx, domain.TaskStatus(stFilter))
+	} else {
+		all, err = s.store.ListTasksLight(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
 	out := make([]domain.Task, 0, min(len(all), limit))
 	for _, t := range all {
 		if stFilter == "" {

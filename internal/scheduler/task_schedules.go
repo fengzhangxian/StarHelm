@@ -46,22 +46,38 @@ func (s *Scheduler) MarkPendingTaskSchedules() {
 	if s == nil {
 		return
 	}
+	s.scheduleGen.Add(1)
 	s.hasPendingTaskSchedules.Store(true)
+	s.nextScheduleUnix.Store(0)
+}
+
+// InvalidateScheduleCache forces the next tickTaskSchedules pass to rescan schedule timestamps.
+func (s *Scheduler) InvalidateScheduleCache() {
+	if s == nil {
+		return
+	}
+	s.scheduleGen.Add(1)
+	s.nextScheduleUnix.Store(0)
 }
 
 // ShelveTaskUntil moves a non-terminal task into StatusShelved with an optional auto-wake timestamp (Snooze).
 // If the task is already shelved, it updates or clears ShelvedUntil in place.
 func (s *Scheduler) ShelveTaskUntil(ctx context.Context, taskID string, wakeAt *time.Time) (*domain.Task, error) {
+	updated, _, _, err := s.shelveTaskUntil(ctx, taskID, wakeAt, false)
+	return updated, err
+}
+
+func (s *Scheduler) shelveTaskUntil(ctx context.Context, taskID string, wakeAt *time.Time, deferSideEffects bool) (*domain.Task, bool, bool, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
-		return nil, errors.New("任务 ID 不能为空")
+		return nil, false, false, errors.New("任务 ID 不能为空")
 	}
 	now := time.Now().UTC()
 	var wakeUTC *time.Time
 	if wakeAt != nil && !wakeAt.IsZero() {
 		w := wakeAt.UTC()
 		if w.Before(now.Add(-30 * time.Second)) {
-			return nil, errors.New("定时唤醒时间必须晚于当前时间")
+			return nil, false, false, errors.New("定时唤醒时间必须晚于当前时间")
 		}
 		wakeUTC = &w
 	}
@@ -117,19 +133,20 @@ func (s *Scheduler) ShelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 		return true, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, false, err
 	}
 	if updated == nil {
-		return nil, errors.New("任务不存在")
+		return nil, false, false, errors.New("任务不存在")
 	}
 	if wakeUTC != nil {
 		s.hasPendingTaskSchedules.Store(true)
+		s.nextScheduleUnix.Store(0)
 	}
 	if alreadyShelved {
-		if changed {
+		if changed && !deferSideEffects {
 			s.emit("state:changed", nil)
 		}
-		return updated, nil
+		return updated, false, changed, nil
 	}
 	if liveScr != "" {
 		_ = s.store.SaveTaskScreen(ctx, taskID, liveScr)
@@ -140,17 +157,22 @@ func (s *Scheduler) ShelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 	s.releaseTaskLease(ctx, taskID)
 	s.publishTaskRunProjection(ctx, *updated, "", "")
 	s.closeDesktopSessionForTask(ctx, preSnap)
-	if prevStatus.OccupiesSlot() {
-		s.PromoteQueue(ctx)
+	needPromote := prevStatus.OccupiesSlot()
+	if !deferSideEffects {
+		if needPromote {
+			s.PromoteQueue(ctx)
+		}
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
 	}
-	s.refreshTrayBadge(ctx)
-	s.emit("state:changed", nil)
-	return updated, nil
+	return updated, needPromote, true, nil
 }
 
 // ShelveTasksUntil shelves one or more tasks in a single batch with an optional shared auto-wake timestamp.
 func (s *Scheduler) ShelveTasksUntil(ctx context.Context, taskIDs []string, wakeAt *time.Time) (int, error) {
 	count := 0
+	anyPromote := false
+	anyChanged := false
 	var lastErr error
 	seen := map[string]bool{}
 	for _, rawID := range taskIDs {
@@ -159,11 +181,25 @@ func (s *Scheduler) ShelveTasksUntil(ctx context.Context, taskIDs []string, wake
 			continue
 		}
 		seen[id] = true
-		if _, err := s.ShelveTaskUntil(ctx, id, wakeAt); err != nil {
+		_, needPromote, didChange, err := s.shelveTaskUntil(ctx, id, wakeAt, true)
+		if err != nil {
 			lastErr = err
 			continue
 		}
+		if needPromote {
+			anyPromote = true
+		}
+		if didChange {
+			anyChanged = true
+		}
 		count++
+	}
+	if anyPromote {
+		s.PromoteQueue(ctx)
+	}
+	if anyChanged {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
 	}
 	if count == 0 && lastErr != nil {
 		return 0, lastErr
@@ -257,6 +293,7 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 		return nil, errors.New("任务不存在")
 	}
 	s.hasPendingTaskSchedules.Store(true)
+	s.nextScheduleUnix.Store(0)
 	s.emit("state:changed", nil)
 	return updated, nil
 }
@@ -287,6 +324,7 @@ func (s *Scheduler) CancelScheduledDispatch(ctx context.Context, taskID string) 
 		return nil, errors.New("任务不存在")
 	}
 	if changed {
+		s.nextScheduleUnix.Store(0)
 		s.emit("state:changed", nil)
 	}
 	return updated, nil
@@ -298,17 +336,29 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 	if s.quitting.Load() || !s.hasPendingTaskSchedules.Load() {
 		return
 	}
+	if next := s.nextScheduleUnix.Load(); next > 0 && now.Unix() < next {
+		return
+	}
 	if !s.taskSchedTickInFlight.CompareAndSwap(false, true) {
 		return
 	}
 	defer s.taskSchedTickInFlight.Store(false)
 
+	gen := s.scheduleGen.Load()
 	tasks, err := s.store.ListTasksLight(ctx)
 	if err != nil {
 		return
 	}
 	nowUTC := now.UTC()
 	remainingPending := false
+	mustRescan := false
+	var earliestNext int64
+	noteFuture := func(ts time.Time) {
+		u := ts.UTC().Unix()
+		if u > 0 && (earliestNext == 0 || u < earliestNext) {
+			earliestNext = u
+		}
+	}
 
 	for _, t := range tasks {
 		// 1. Snooze auto-wake for shelved tasks
@@ -326,18 +376,20 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 			}
 			if !nowUTC.Before(t.ShelvedUntil.UTC()) {
 				taskKey := taskCanonicalSyncKey(t)
-				releaseWake, won := s.acquireShortSyncLease(ctx, "wake:"+taskKey, 60*time.Second)
-				if !won {
+				wakeAt := t.ShelvedUntil.UTC()
+				// Acquire a wake-scoped lease with 90s TTL and let it expire naturally so peer PCs
+				// do not fire duplicate wakes before CRDT sync propagates the unshelve mutation.
+				wakeLeaseKey := fmt.Sprintf("wake:%s:%d", taskKey, wakeAt.Unix())
+				if !s.tryAcquireSyncLease(ctx, wakeLeaseKey, 90*time.Second) {
 					remainingPending = true
+					mustRescan = true
 					continue
 				}
 				fresh, fErr := s.store.GetTaskMeta(ctx, t.ID)
 				if fErr != nil || fresh == nil || fresh.Status != domain.StatusShelved || fresh.ShelvedUntil == nil || nowUTC.Before(fresh.ShelvedUntil.UTC()) {
-					releaseWake()
 					continue
 				}
 				woken, uErr := s.UnshelveTask(ctx, t.ID, "")
-				releaseWake()
 				if uErr == nil && woken != nil {
 					s.notifyWithSound(ctx, "定时唤醒", fmt.Sprintf("搁置任务「%s」已自动恢复", woken.Title), "incoming")
 					s.emit("task:woken", map[string]any{
@@ -348,6 +400,7 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				}
 			} else {
 				remainingPending = true
+				noteFuture(*t.ShelvedUntil)
 			}
 		}
 
@@ -373,6 +426,7 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				}
 				if s.isTargetedToOtherHost(targetHost) {
 					remainingPending = true
+					mustRescan = true
 					continue
 				}
 				// Avoid firing prematurely during cold boot before initial station probe completes.
@@ -381,6 +435,7 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				s.mu.Unlock()
 				if !stationsReady {
 					remainingPending = true
+					mustRescan = true
 					continue
 				}
 				taskKey := taskCanonicalSyncKey(t)
@@ -407,6 +462,7 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				if !won {
 					// Another host is claiming/dispatching this scheduled task; skip silently without marking failure.
 					remainingPending = true
+					mustRescan = true
 					continue
 				}
 				func() {
@@ -497,11 +553,22 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 				}()
 			} else {
 				remainingPending = true
+				noteFuture(*t.ScheduledDispatchAt)
 			}
 		}
 	}
 
+	if s.scheduleGen.Load() != gen {
+		// Another goroutine scheduled/shelved/updated a task mid-scan; keep pending & force rescan next tick.
+		s.nextScheduleUnix.Store(0)
+		return
+	}
 	if !remainingPending {
 		s.hasPendingTaskSchedules.Store(false)
+		s.nextScheduleUnix.Store(0)
+	} else if mustRescan || earliestNext <= 0 {
+		s.nextScheduleUnix.Store(0)
+	} else {
+		s.nextScheduleUnix.Store(earliestNext)
 	}
 }

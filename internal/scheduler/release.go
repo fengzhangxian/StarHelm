@@ -2827,7 +2827,43 @@ func (s *Scheduler) tryUnblockParentBatchReleases(ctx context.Context, childTask
 	if s == nil || s.store == nil || strings.TrimSpace(childTaskID) == "" {
 		return
 	}
-	all, err := s.store.ListTasks(ctx)
+	now := time.Now().UTC()
+	// Fast O(1) path: look up child metadata first; if ParentBatchID is set, fetch ONLY that single parent + its subtasks!
+	if child, cErr := s.store.GetTaskMeta(ctx, childTaskID); cErr == nil && child != nil {
+		if parentID := strings.TrimSpace(child.ParentBatchID); parentID != "" {
+			par, pErr := s.store.GetTask(ctx, parentID)
+			if pErr != nil || par == nil || par.Release == nil || par.Release.Stage != domain.ReleaseStagePendingProd || !par.Release.Blocked {
+				return
+			}
+			containsChild := false
+			byID := make(map[string]domain.Task, len(par.Subtasks)+1)
+			byID[child.ID] = *child
+			for _, sub := range par.Subtasks {
+				if sub.TaskID == childTaskID {
+					containsChild = true
+					continue
+				}
+				if sub.TaskID != "" {
+					if st, sErr := s.store.GetTaskMeta(ctx, sub.TaskID); sErr == nil && st != nil {
+						byID[st.ID] = *st
+					}
+				}
+			}
+			if containsChild && releaseItemActiveBlockReason(*par, byID) == "" {
+				_, _ = s.store.UpdateTask(ctx, par.ID, func(cur *domain.Task) (bool, error) {
+					if cur.Release == nil || cur.Release.Stage != domain.ReleaseStagePendingProd || !cur.Release.Blocked {
+						return false, nil
+					}
+					cur.Release.Blocked = false
+					cur.Release.BlockedReason = ""
+					cur.Release.UpdatedAt = now
+					return true, nil
+				})
+			}
+			return
+		}
+	}
+	all, err := s.store.ListTasksLight(ctx)
 	if err != nil {
 		return
 	}
@@ -2835,7 +2871,6 @@ func (s *Scheduler) tryUnblockParentBatchReleases(ctx context.Context, childTask
 	for _, t := range all {
 		byID[t.ID] = t
 	}
-	now := time.Now().UTC()
 	for _, par := range all {
 		if par.Release == nil || par.Release.Stage != domain.ReleaseStagePendingProd || !par.Release.Blocked {
 			continue

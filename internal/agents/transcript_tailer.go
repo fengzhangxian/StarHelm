@@ -2,14 +2,17 @@ package agents
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"starhelm/internal/domain"
@@ -32,23 +35,28 @@ type transcriptDelta struct {
 // localTranscriptTailer incrementally tails native CLI JSONL transcripts (Tier-1 dual-view channel)
 // to power the structured "对话流" view and accurate turn completion without screen-scraping noise.
 type localTranscriptTailer struct {
-	mu              sync.RWMutex
-	station         domain.StationID
-	taskID          string
-	workDir         string
-	sessionID       string
-	launchedAt      time.Time
-	filePath        string
-	offset          int64
-	lineSeq         int
-	lastReply       string
-	seenPreload   bool
-	activeBgIDs   map[string]bool // tracked active background tasks/shells/subagents across Claude/Codex/Antigravity
-	bgSeq         int
-	preExisting   map[string]bool // files already present on disk before pty.Start (excluded from new-session discovery)
-	claudeRoot    string          // optional override for tests
-	codexRoot     string          // optional override for tests
-	agyRoot       string          // optional override for tests
+	mu                sync.RWMutex
+	station           domain.StationID
+	taskID            string
+	workDir           string
+	sessionID         string
+	launchedAt        time.Time
+	filePath          string
+	offset            int64
+	offsetAtomic      atomic.Int64
+	lineSeq           int
+	lastReply         string
+	seenPreload       bool
+	activeBgIDs       map[string]bool // tracked active background tasks/shells/subagents across Claude/Codex/Antigravity
+	bgSeq             int
+	preExisting       map[string]bool // files already present on disk before pty.Start (excluded from new-session discovery)
+	discoverMisses    int
+	nextDiscoverTryAt time.Time
+	readBuf           []byte
+	linePending       []byte
+	claudeRoot        string // optional override for tests
+	codexRoot         string // optional override for tests
+	agyRoot           string // optional override for tests
 }
 
 func newLocalTranscriptTailer(station domain.StationID, taskID, workDir, sessionID string, launchedAt time.Time) *localTranscriptTailer {
@@ -131,19 +139,21 @@ func (t *localTranscriptTailer) PrepareBeforeStart(resumeExisting bool) {
 	if !SupportsTier1Transcript(t.station) {
 		return
 	}
-	if resumeExisting && t.sessionID != "" {
-		if p, _ := t.discoverFile(); p != "" {
+	sid := t.getSessionID()
+	if resumeExisting && sid != "" {
+		if p, _ := t.discoverFile(true); p != "" {
 			t.mu.Lock()
 			t.filePath = p
 			t.mu.Unlock()
 			if fi, err := os.Stat(p); err == nil {
 				t.offset = fi.Size()
+				t.offsetAtomic.Store(t.offset)
 			}
 			t.seenPreload = true
 		}
 		return
 	}
-	if t.sessionID == "" {
+	if sid == "" {
 		for _, p := range t.listCurrentTranscriptFiles() {
 			t.preExisting[normWinPath(p)] = true
 		}
@@ -202,11 +212,40 @@ func SupportsTier1Transcript(station domain.StationID) bool {
 	return station == domain.StationClaude || station == domain.StationCodex || station == domain.StationAgy
 }
 
-func (t *localTranscriptTailer) SetSessionID(sid string) {
+func (t *localTranscriptTailer) getSessionID() string {
+	t.mu.RLock()
+	sid := t.sessionID
+	t.mu.RUnlock()
+	return sid
+}
+
+func (t *localTranscriptTailer) setSessionIDIfEmpty(sid string) bool {
 	sid = strings.TrimSpace(sid)
-	if sid != "" && t.sessionID == "" {
-		t.sessionID = sid
+	if sid == "" {
+		return false
 	}
+	t.mu.Lock()
+	if t.sessionID != "" {
+		t.mu.Unlock()
+		return false
+	}
+	t.sessionID = sid
+	t.discoverMisses = 0
+	t.nextDiscoverTryAt = time.Time{}
+	t.mu.Unlock()
+	return true
+}
+
+func (t *localTranscriptTailer) SetSessionID(sid string) {
+	t.setSessionIDIfEmpty(sid)
+}
+
+// Offset returns the last consumed transcript byte offset (lock-free).
+func (t *localTranscriptTailer) Offset() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.offsetAtomic.Load()
 }
 
 // FilePath returns the bound local JSONL transcript path once discovered (empty before discovery).
@@ -229,22 +268,40 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 	}
 	fp := t.FilePath()
 	if fp == "" {
-		foundPath, foundSID := t.discoverFile()
+		t.mu.RLock()
+		nextTry := t.nextDiscoverTryAt
+		t.mu.RUnlock()
+		if !nextTry.IsZero() && time.Now().Before(nextTry) {
+			return out
+		}
+		foundPath, foundSID := t.discoverFile(resumeExisting)
 		if foundPath == "" {
+			t.mu.Lock()
+			t.discoverMisses++
+			backoff := 250 * time.Millisecond
+			if t.discoverMisses == 2 {
+				backoff = 500 * time.Millisecond
+			} else if t.discoverMisses >= 3 {
+				backoff = time.Second
+			}
+			t.nextDiscoverTryAt = time.Now().Add(backoff)
+			t.mu.Unlock()
 			return out
 		}
 		t.mu.Lock()
 		t.filePath = foundPath
+		t.discoverMisses = 0
+		t.nextDiscoverTryAt = time.Time{}
 		t.mu.Unlock()
 		fp = foundPath
-		if foundSID != "" && t.sessionID == "" {
-			t.sessionID = foundSID
-			out.SessionID = foundSID
+		if t.setSessionIDIfEmpty(foundSID) {
+			out.SessionID = strings.TrimSpace(foundSID)
 		}
 		// Only fast-forward if PrepareBeforeStart could not find the file pre-launch AND file wasn't modified after launch.
 		if resumeExisting && !t.seenPreload {
 			if fi, err := os.Stat(fp); err == nil && fi.ModTime().Before(t.launchedAt) {
 				t.offset = fi.Size()
+				t.offsetAtomic.Store(t.offset)
 			}
 			t.seenPreload = true
 			if t.offset > 0 {
@@ -254,16 +311,19 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 		t.seenPreload = true
 	}
 
-	fi, err := os.Stat(fp)
-	if err != nil {
-		return out
-	}
-	if fi.Size() < t.offset {
-		// File truncated/rewritten -> restart from 0
-		t.offset = 0
-	}
-	if fi.Size() == t.offset {
-		return out
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(fp)
+		if err != nil {
+			return out
+		}
+		if fi.Size() < t.offset {
+			// File truncated/rewritten -> restart from 0
+			t.offset = 0
+			t.offsetAtomic.Store(0)
+		}
+		if fi.Size() == t.offset {
+			return out
+		}
 	}
 
 	f, err := os.Open(fp)
@@ -271,6 +331,73 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 		return out
 	}
 	defer f.Close()
+
+	if runtime.GOOS == "windows" {
+		// On Windows NTFS, os.Stat().Size() can lag behind active appends on an open writer handle.
+		// Seek to t.offset and attempt a zero-alloc Read into a reusable buffer instead!
+		if _, err := f.Seek(t.offset, io.SeekStart); err != nil {
+			return out
+		}
+		if cap(t.readBuf) < 32*1024 {
+			t.readBuf = make([]byte, 32*1024)
+		} else {
+			t.readBuf = t.readBuf[:cap(t.readBuf)]
+		}
+		n, rErr := f.Read(t.readBuf)
+		if n == 0 {
+			// Detect genuine file truncation (e.g. rewritten file shorter than offset) via SeekEnd.
+			if endPos, sErr := f.Seek(0, io.SeekEnd); sErr == nil && endPos < t.offset {
+				t.offset = 0
+				t.offsetAtomic.Store(0)
+			}
+			return out
+		}
+		t.linePending = t.linePending[:0]
+		var consumed int64
+		for {
+			if n > 0 {
+				chunk := t.readBuf[:n]
+				pos := 0
+				for pos < len(chunk) {
+					nl := bytes.IndexByte(chunk[pos:], '\n')
+					if nl < 0 {
+						if len(t.linePending)+len(chunk)-pos <= 4*1024*1024 {
+							t.linePending = append(t.linePending, chunk[pos:]...)
+						}
+						break
+					}
+					seg := chunk[pos : pos+nl+1]
+					pos += nl + 1
+					if len(t.linePending) > 0 {
+						t.linePending = append(t.linePending, seg...)
+						consumed += int64(len(t.linePending))
+						trimmed := strings.TrimSpace(string(t.linePending))
+						t.linePending = t.linePending[:0]
+						if trimmed != "" {
+							t.lineSeq++
+							t.parseLine(trimmed, runID, &out)
+						}
+					} else {
+						consumed += int64(len(seg))
+						trimmed := strings.TrimSpace(string(seg))
+						if trimmed != "" {
+							t.lineSeq++
+							t.parseLine(trimmed, runID, &out)
+						}
+					}
+				}
+			}
+			if rErr != nil {
+				break
+			}
+			n, rErr = f.Read(t.readBuf)
+		}
+		t.linePending = t.linePending[:0]
+		t.offset += consumed
+		t.offsetAtomic.Store(t.offset)
+		return out
+	}
+
 	if _, err := f.Seek(t.offset, io.SeekStart); err != nil {
 		return out
 	}
@@ -296,10 +423,31 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 		}
 	}
 	t.offset += consumed
+	t.offsetAtomic.Store(t.offset)
 	return out
 }
 
-func (t *localTranscriptTailer) discoverFile() (string, string) {
+func claudeProjectDirSlug(workDir string) string {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" {
+		return ""
+	}
+	wd = filepath.Clean(wd)
+	var sb strings.Builder
+	sb.Grow(len(wd))
+	for _, r := range wd {
+		switch r {
+		case '\\', '/', ':', ' ', '_', '.':
+			sb.WriteByte('-')
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+func (t *localTranscriptTailer) discoverFile(resumeExisting bool) (string, string) {
+	sid := t.getSessionID()
 	switch t.station {
 	case domain.StationClaude:
 		root := t.claudeRoot
@@ -311,12 +459,31 @@ func (t *localTranscriptTailer) discoverFile() (string, string) {
 		if root == "" {
 			return "", ""
 		}
-		if t.sessionID != "" {
+		slugDir := ""
+		if slug := claudeProjectDirSlug(t.workDir); slug != "" {
+			candDir := filepath.Join(root, slug)
+			if fi, err := os.Stat(candDir); err == nil && fi.IsDir() {
+				slugDir = candDir
+			}
+		}
+		if sid != "" {
+			// Fast O(1) check in Claude's deterministic project-slug directory first!
+			if slugDir != "" {
+				direct := filepath.Join(slugDir, sid+".jsonl")
+				if _, err := os.Stat(direct); err == nil {
+					return direct, sid
+				}
+			}
 			// NEVER fall back to findNewestJSONLFile when sessionID is known — wait until our own file is created!
-			if p := findFileExactName(root, t.sessionID+".jsonl"); p != "" {
-				return p, t.sessionID
+			if p := findFileExactName(root, sid+".jsonl"); p != "" {
+				return p, sid
 			}
 			return "", ""
+		}
+		if slugDir != "" {
+			if p, base := findNewestJSONLFile(slugDir, t.launchedAt.Add(-2*time.Second), "", ".jsonl", t.preExisting); p != "" {
+				return p, base
+			}
 		}
 		return findNewestJSONLFile(root, t.launchedAt.Add(-2*time.Second), "", ".jsonl", t.preExisting)
 
@@ -330,13 +497,13 @@ func (t *localTranscriptTailer) discoverFile() (string, string) {
 		if root == "" {
 			return "", ""
 		}
-		if t.sessionID != "" {
-			if p := findFileMatchingSuffixOrContains(root, t.sessionID, ".jsonl"); p != "" {
-				return p, t.sessionID
+		if sid != "" {
+			if p := findFileMatchingSuffixOrContains(root, sid, ".jsonl"); p != "" {
+				return p, sid
 			}
 			return "", ""
 		}
-		return findNewestCodexRolloutForCwd(root, t.workDir, t.launchedAt.Add(-2*time.Second), t.preExisting)
+		return findNewestCodexRolloutForCwd(root, t.workDir, t.launchedAt.Add(-2*time.Second), t.preExisting, !resumeExisting)
 
 	case domain.StationAgy:
 		root := t.agyRoot
@@ -348,14 +515,14 @@ func (t *localTranscriptTailer) discoverFile() (string, string) {
 		if root == "" {
 			return "", ""
 		}
-		if t.sessionID != "" {
-			cand := filepath.Join(root, t.sessionID, ".system_generated", "logs", "transcript.jsonl")
+		if sid != "" {
+			cand := filepath.Join(root, sid, ".system_generated", "logs", "transcript.jsonl")
 			if _, err := os.Stat(cand); err == nil {
-				return cand, t.sessionID
+				return cand, sid
 			}
-			cand2 := filepath.Join(root, t.sessionID, "transcript.jsonl")
+			cand2 := filepath.Join(root, sid, "transcript.jsonl")
 			if _, err := os.Stat(cand2); err == nil {
-				return cand2, t.sessionID
+				return cand2, sid
 			}
 			return "", ""
 		}
@@ -398,13 +565,15 @@ func findNewestJSONLFile(root string, since time.Time, prefix, suffix string, ex
 	return bestPath, base
 }
 
-func findNewestCodexRolloutForCwd(root, workDir string, since time.Time, exclude map[string]bool) (string, string) {
+func findNewestCodexRolloutForCwd(root, workDir string, since time.Time, exclude map[string]bool, skipFullRootFallback bool) (string, string) {
 	wantCwd := normWinPath(workDir)
 	now := time.Now()
 	searchDirs := []string{
 		filepath.Join(root, now.Format("2006"), now.Format("01"), now.Format("02")),
 		filepath.Join(root, now.AddDate(0, 0, -1).Format("2006"), now.AddDate(0, 0, -1).Format("01"), now.AddDate(0, 0, -1).Format("02")),
-		root,
+	}
+	if !skipFullRootFallback {
+		searchDirs = append(searchDirs, root)
 	}
 	var bestPath, bestSID string
 	var bestMod time.Time
@@ -549,8 +718,7 @@ func (t *localTranscriptTailer) parseClaudeLine(line, runID string, out *transcr
 	if json.Unmarshal([]byte(line), &row) != nil {
 		return
 	}
-	if sid := strings.TrimSpace(row.SessionID); sid != "" && t.sessionID == "" {
-		t.sessionID = sid
+	if sid := strings.TrimSpace(row.SessionID); t.setSessionIDIfEmpty(sid) {
 		out.SessionID = sid
 	}
 	if row.IsMeta {
@@ -753,9 +921,10 @@ func (t *localTranscriptTailer) parseCodexLine(line, runID string, out *transcri
 		var meta struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(row.Payload, &meta) == nil && strings.TrimSpace(meta.ID) != "" && t.sessionID == "" {
-			t.sessionID = strings.TrimSpace(meta.ID)
-			out.SessionID = t.sessionID
+		if json.Unmarshal(row.Payload, &meta) == nil {
+			if sid := strings.TrimSpace(meta.ID); t.setSessionIDIfEmpty(sid) {
+				out.SessionID = sid
+			}
 		}
 	case "event_msg":
 		var ev struct {

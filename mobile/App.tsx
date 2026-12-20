@@ -38,6 +38,7 @@ import {
   loadActiveHostId,
   loadFeaturePrefs,
   loadHostCache,
+  loadMailboxCursorCache,
   loadNotifPrefs,
   loadOfflineMailboxConfig,
   loadPairedHosts,
@@ -51,6 +52,7 @@ import {
   saveActiveHostId,
   saveFeaturePrefs,
   saveHostCache,
+  saveMailboxCursorCache,
   saveNotifPrefs,
   savePairedHosts,
   saveThemePref,
@@ -60,7 +62,7 @@ import {
   type DeviceIdentity,
 } from './src/storage/store';
 import { ConnectClient, pairWithDesktopQR } from './src/transport/client';
-import { OfflineMailboxClient } from './src/transport/mailboxSync';
+import { OfflineMailboxClient, type MobileOfflineOpInput } from './src/transport/mailboxSync';
 import {
   SpaceRouter,
   alignTaskDetailToLocalId,
@@ -76,6 +78,7 @@ import {
   findTaskForDeepLink,
   registerPushTokenWithHost,
   resolvePushTargetHost,
+  subscribeNotificationReceived,
   subscribePushDeepLinks,
   triggerLocalAlertNotification,
   type PushDeepLinkTarget,
@@ -138,6 +141,7 @@ import type {
   MobileBootstrapData,
   MobileFeaturePrefs,
   MobileHandoffTaskResult,
+  MobileStationOption,
   MobileTaskDetail,
   MobileTaskSummary,
   NotificationPrefs,
@@ -146,6 +150,7 @@ import type {
   PolishReplyRequest,
   PolishReplyResult,
   QRPairingPayload,
+  RepoEntry,
   SplitJobSummary,
   TaskCommentItem,
   TaskEditPatch,
@@ -158,6 +163,9 @@ import type {
 } from './src/types';
 
 installGlobalTypographyPatch();
+
+const EMPTY_REPOS: RepoEntry[] = [];
+const EMPTY_STATIONS: MobileStationOption[] = [];
 
 type RootTab = 'tasks' | 'split' | 'automations' | 'codereview' | 'settings';
 
@@ -541,6 +549,9 @@ export default function App() {
   const [activeHostId, setActiveHostId] = useState('');
   const spaceRouterRef = useRef<SpaceRouter>(new SpaceRouter());
   const peerClientsRef = useRef<Map<string, ConnectClient>>(new Map());
+  const peerClientIdleTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const offlineMailboxInFlightRef = useRef<Promise<boolean> | null>(null);
+  const coldStartHydratedHostRef = useRef<string>('');
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>({
     notifyCheckpoint: true,
     notifyDone: true,
@@ -634,7 +645,18 @@ export default function App() {
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshPendingRef = useRef(false);
   const refreshDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tasksRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const tasksRefreshPendingRef = useRef(false);
+  const tasksRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const crRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cacheSavePendingMapRef = useRef<Map<string, Parameters<typeof saveHostCache>[1]>>(new Map());
+  const chatStreamPendingRef = useRef<{ sessionId: string; text: string; engine?: string } | null>(null);
+  const chatStreamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastChatStreamFlushAtRef = useRef(0);
+  const detailReqSeqRef = useRef(0);
+  const previewSignalSeqRef = useRef(1);
   const openingSplitTaskRef = useRef(false);
   const activeModalOpenRef = useRef(false);
   activeModalOpenRef.current = Boolean(
@@ -762,6 +784,7 @@ export default function App() {
         setActiveHostId(chosen);
         if (chosen) {
           const cache = await loadHostCache(chosen).catch(() => null);
+          coldStartHydratedHostRef.current = chosen;
           if (cache) {
             if (cache.bootstrap) {
               setBootstrap(cache.bootstrap);
@@ -852,6 +875,22 @@ export default function App() {
     }
   }, []);
 
+  const touchPeerClientIdleTimer = useCallback((hostId: string) => {
+    const prev = peerClientIdleTimersRef.current.get(hostId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      peerClientIdleTimersRef.current.delete(hostId);
+      const client = peerClientsRef.current.get(hostId);
+      if (client) {
+        peerClientsRef.current.delete(hostId);
+        try {
+          client.stop();
+        } catch {}
+      }
+    }, 45_000);
+    peerClientIdleTimersRef.current.set(hostId, timer);
+  }, []);
+
   const getOrConnectPeerClient = useCallback(
     async (targetHostId: string): Promise<ConnectClient | null> => {
       const cleanId = String(targetHostId || '').trim();
@@ -875,12 +914,22 @@ export default function App() {
       }
       try {
         await peerClient.connect({ silent: true });
+        touchPeerClientIdleTimer(cleanId);
         return peerClient;
       } catch {
+        try {
+          peerClient.stop();
+        } catch {}
+        peerClientsRef.current.delete(cleanId);
+        const t = peerClientIdleTimersRef.current.get(cleanId);
+        if (t) {
+          clearTimeout(t);
+          peerClientIdleTimersRef.current.delete(cleanId);
+        }
         return null;
       }
     },
-    [activeHostId, identity],
+    [activeHostId, identity, touchPeerClientIdleTimer],
   );
 
   const refreshPendingOutboxCount = useCallback(async () => {
@@ -950,10 +999,11 @@ export default function App() {
       if (
         decision.hostId &&
         decision.hostId !== activeHostId &&
-        (decision.routedToOwner || decision.kind === 'dispatch')
+        (decision.routedToOwner || decision.fallbackUsed || decision.kind === 'dispatch')
       ) {
         const peerClient = await getOrConnectPeerClient(decision.hostId);
         if (peerClient) {
+          touchPeerClientIdleTimer(decision.hostId);
           return peerClient.call<T>(action, enrichedPayload, opts);
         }
       }
@@ -962,11 +1012,15 @@ export default function App() {
       }
       return clientRef.current.call<T>(action, enrichedPayload, opts);
     },
-    [activeHostId, getOrConnectPeerClient],
+    [activeHostId, getOrConnectPeerClient, touchPeerClientIdleTimer],
   );
 
   useEffect(() => {
     return () => {
+      for (const timer of peerClientIdleTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      peerClientIdleTimersRef.current.clear();
       for (const c of peerClientsRef.current.values()) {
         try {
           c.stop();
@@ -976,56 +1030,99 @@ export default function App() {
     };
   }, [identity]);
 
+  const flushPendingHostCaches = useCallback(() => {
+    if (cacheSaveTimerRef.current) {
+      clearTimeout(cacheSaveTimerRef.current);
+      cacheSaveTimerRef.current = null;
+    }
+    if (cacheSavePendingMapRef.current.size === 0) return;
+    const entries = Array.from(cacheSavePendingMapRef.current.entries());
+    cacheSavePendingMapRef.current.clear();
+    for (const [hid, patch] of entries) {
+      void saveHostCache(hid, patch).catch(() => {});
+    }
+  }, []);
+
   const scheduleSaveHostCache = useCallback(
     (hostId: string, data: Parameters<typeof saveHostCache>[1]) => {
+      if (!hostId) return;
+      const prevPatch = cacheSavePendingMapRef.current.get(hostId);
+      cacheSavePendingMapRef.current.set(hostId, prevPatch ? { ...prevPatch, ...data } : { ...data });
       if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current);
       cacheSaveTimerRef.current = setTimeout(() => {
-        cacheSaveTimerRef.current = null;
-        void saveHostCache(hostId, data).catch(() => {});
+        flushPendingHostCaches();
       }, 1500);
     },
-    [],
+    [flushPendingHostCaches],
   );
 
   const refreshTasksFromOfflineMailbox = useCallback(
     async (cfgOverride?: OfflineMailboxConfig | null): Promise<boolean> => {
       if (!identity) return false;
-      const mbCfg =
-        cfgOverride !== undefined
-          ? cfgOverride
-          : offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
-      if (!mbCfg?.enabled || !mbCfg.epochKeyB64) {
-        setOfflineMailboxMode(false);
-        return false;
+      if (cfgOverride === undefined && offlineMailboxInFlightRef.current) {
+        return offlineMailboxInFlightRef.current;
       }
-      if (mbCfg !== offlineMailboxConfigRef.current) {
-        setOfflineMailboxConfig(mbCfg);
-      }
-      try {
-        const effectiveCfg: OfflineMailboxConfig = {
-          ...mbCfg,
-          mobileDeviceId: identity ? deriveHostId(identity.pub) : mbCfg.mobileDeviceId,
-        };
-        const mailbox = new OfflineMailboxClient({
-          config: effectiveCfg,
-          devicePriv: identity.priv,
-          devicePub: identity.pub,
-          devicePubB64: identity.pubB64,
+
+      const run = (async (): Promise<boolean> => {
+        const mbCfg =
+          cfgOverride !== undefined
+            ? cfgOverride
+            : offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
+        const curActiveHost = hostsRef.current.find(h => h.hostId === activeHostId);
+        if (
+          !mbCfg?.enabled ||
+          !mbCfg.epochKeyB64 ||
+          (curActiveHost?.spaceId && mbCfg.spaceId && mbCfg.spaceId !== curActiveHost.spaceId)
+        ) {
+          setOfflineMailboxMode(false);
+          return false;
+        }
+        if (mbCfg !== offlineMailboxConfigRef.current) {
+          setOfflineMailboxConfig(mbCfg);
+        }
+        try {
+          const effectiveCfg: OfflineMailboxConfig = {
+            ...mbCfg,
+            mobileDeviceId: identity ? deriveHostId(identity.pub) : mbCfg.mobileDeviceId,
+          };
+          const mailbox = new OfflineMailboxClient({
+            config: effectiveCfg,
+            devicePriv: identity.priv,
+            devicePub: identity.pub,
+            devicePubB64: identity.pubB64,
+          });
+          const cursorKey = `${effectiveCfg.spaceId || curActiveHost?.spaceId || activeHostId || 'default'}:${effectiveCfg.epoch}:${effectiveCfg.mailboxKind}`;
+          const cursorCache = await loadMailboxCursorCache(cursorKey).catch(() => null);
+          const snap = await mailbox.fetchSnapshotTasks({
+            cache: cursorCache,
+            onCacheUpdate: async nextCache => {
+              await saveMailboxCursorCache(cursorKey, nextCache).catch(() => {});
+            },
+          });
+          setOfflineMailboxMode(true);
+          if (snap.tasks.length > 0 || !tasksHydratedRef.current) {
+            tasksHydratedRef.current = true;
+            setTasks(snap.tasks);
+          }
+          setCachedAt(Date.now());
+          if (activeHostId && snap.tasks.length > 0) {
+            scheduleSaveHostCache(activeHostId, { tasks: snap.tasks });
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+
+      if (cfgOverride === undefined) {
+        offlineMailboxInFlightRef.current = run;
+        run.finally(() => {
+          if (offlineMailboxInFlightRef.current === run) {
+            offlineMailboxInFlightRef.current = null;
+          }
         });
-        const snap = await mailbox.fetchSnapshotTasks();
-        setOfflineMailboxMode(true);
-        if (snap.tasks.length > 0 || !tasksHydratedRef.current) {
-          tasksHydratedRef.current = true;
-          setTasks(snap.tasks);
-        }
-        setCachedAt(Date.now());
-        if (activeHostId && snap.tasks.length > 0) {
-          scheduleSaveHostCache(activeHostId, { tasks: snap.tasks });
-        }
-        return true;
-      } catch {
-        return false;
       }
+      return run;
     },
     [identity, activeHostId, scheduleSaveHostCache],
   );
@@ -1124,6 +1221,121 @@ export default function App() {
     [refreshAllFromHost],
   );
 
+  // Scoped lightweight WS refreshers (reserve full mobile.bootstrap for connect / reconnect / resync)
+  const refreshTasksFromHost = useCallback(
+    async (client: ConnectClient, hostId: string) => {
+      if (tasksRefreshInFlightRef.current) {
+        tasksRefreshPendingRef.current = true;
+        return tasksRefreshInFlightRef.current;
+      }
+      const run = (async () => {
+        try {
+          const taskRes = await client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {});
+          const nextTasks = taskRes.tasks || [];
+          tasksHydratedRef.current = true;
+          setTasks(nextTasks);
+          setCachedAt(Date.now());
+          scheduleSaveHostCache(hostId, { tasks: nextTasks });
+          if (featurePrefsRef.current.aiSplitEnabled) {
+            void client
+              .call<{ jobs?: SplitJobSummary[] | null }>('mobile.listSplitJobs', {})
+              .then(res => {
+                if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
+              })
+              .catch(() => {});
+          }
+        } catch {
+          // Keep current state intact on transient RPC error
+        } finally {
+          tasksRefreshInFlightRef.current = null;
+          if (tasksRefreshPendingRef.current) {
+            tasksRefreshPendingRef.current = false;
+            if (clientRef.current === client) {
+              if (tasksRefreshTimerRef.current) clearTimeout(tasksRefreshTimerRef.current);
+              tasksRefreshTimerRef.current = setTimeout(() => {
+                tasksRefreshTimerRef.current = null;
+                if (clientRef.current === client) {
+                  void refreshTasksFromHost(client, hostId);
+                }
+              }, 400);
+            }
+          }
+        }
+      })();
+      tasksRefreshInFlightRef.current = run;
+      return run;
+    },
+    [applySplitJobs, scheduleSaveHostCache],
+  );
+
+  const scheduleRefreshTasksFromHost = useCallback(
+    (client: ConnectClient, hostId: string, delayMs = 450) => {
+      if (tasksRefreshInFlightRef.current) {
+        tasksRefreshPendingRef.current = true;
+        return;
+      }
+      if (tasksRefreshTimerRef.current) clearTimeout(tasksRefreshTimerRef.current);
+      tasksRefreshTimerRef.current = setTimeout(() => {
+        tasksRefreshTimerRef.current = null;
+        if (clientRef.current === client) {
+          void refreshTasksFromHost(client, hostId);
+        }
+      }, delayMs);
+    },
+    [refreshTasksFromHost],
+  );
+
+  const scheduleRefreshCodeReviewsFromHost = useCallback(
+    (client: ConnectClient, hostId: string, delayMs = 450) => {
+      if (crRefreshTimerRef.current) clearTimeout(crRefreshTimerRef.current);
+      crRefreshTimerRef.current = setTimeout(() => {
+        crRefreshTimerRef.current = null;
+        if (clientRef.current !== client) return;
+        if (bootstrapRef.current?.codeReviewEnabled === false) return;
+        void client
+          .call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', {})
+          .then(crRes => {
+            if (clientRef.current !== client) return;
+            const crList = crRes.items || [];
+            setCodeReviews(crList);
+            scheduleSaveHostCache(hostId, { codeReviews: crList });
+          })
+          .catch(() => {});
+      }, delayMs);
+    },
+    [scheduleSaveHostCache],
+  );
+
+  const scheduleRefreshAutomationsFromHost = useCallback(
+    (client: ConnectClient, hostId: string, delayMs = 450) => {
+      if (autoRefreshTimerRef.current) clearTimeout(autoRefreshTimerRef.current);
+      autoRefreshTimerRef.current = setTimeout(() => {
+        autoRefreshTimerRef.current = null;
+        if (clientRef.current !== client) return;
+        void Promise.all([
+          client.call<AutomationRule[]>('mobile.listAutomations', {}),
+          client.call<AutomationRun[]>('mobile.listAutomationRuns', { limit: 80 }),
+        ])
+          .then(([rulesRes, runsRes]) => {
+            if (clientRef.current !== client) return;
+            const nextRules = Array.isArray(rulesRes) ? rulesRes : [];
+            const nextRuns = Array.isArray(runsRes) ? runsRes : [];
+            setAutomations(nextRules);
+            setAutomationRuns(nextRuns);
+            setAutomationsUnsupported(false);
+            scheduleSaveHostCache(hostId, { automations: nextRules, automationRuns: nextRuns });
+          })
+          .catch(err => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/forbidden_rpc|未向移动端开放|未授权/i.test(msg)) {
+              setAutomationsUnsupported(true);
+            }
+          });
+      }, delayMs);
+    },
+    [scheduleSaveHostCache],
+  );
+
   // Connect / reconnect when activeHost or identity changes
   useEffect(() => {
     if (!identity || !activeHost) {
@@ -1134,23 +1346,27 @@ export default function App() {
 
     let cancelled = false;
     setAutomationsUnsupported(false);
-    loadHostCache(activeHost.hostId).then(cache => {
-      if (cancelled || !cache) return;
-      if (cache.bootstrap) {
-        setBootstrap(cache.bootstrap);
-        if (cache.bootstrap.calendarHolidays) {
-          setDynamicStatutoryDays(cache.bootstrap.calendarHolidays);
+    if (coldStartHydratedHostRef.current === activeHost.hostId) {
+      coldStartHydratedHostRef.current = '';
+    } else {
+      loadHostCache(activeHost.hostId).then(cache => {
+        if (cancelled || !cache) return;
+        if (cache.bootstrap) {
+          setBootstrap(cache.bootstrap);
+          if (cache.bootstrap.calendarHolidays) {
+            setDynamicStatutoryDays(cache.bootstrap.calendarHolidays);
+          }
         }
-      }
-      if (cache.tasks) {
-        if (cache.tasks.length > 0) tasksHydratedRef.current = true;
-        setTasks(cache.tasks);
-      }
-      if (cache.codeReviews) setCodeReviews(cache.codeReviews);
-      if (cache.automations) setAutomations(cache.automations);
-      if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
-      setCachedAt(cache.savedAt);
-    });
+        if (cache.tasks) {
+          if (cache.tasks.length > 0) tasksHydratedRef.current = true;
+          setTasks(cache.tasks);
+        }
+        if (cache.codeReviews) setCodeReviews(cache.codeReviews);
+        if (cache.automations) setAutomations(cache.automations);
+        if (cache.automationRuns) setAutomationRuns(cache.automationRuns);
+        setCachedAt(cache.savedAt);
+      });
+    }
 
     const client = new ConnectClient({
       host: activeHost,
@@ -1161,14 +1377,17 @@ export default function App() {
         if (!cancelled) setConn(s);
       },
       onRoutesUpdated: routes => {
-        void upsertPairedHost({ ...activeHost, lastRoutes: routes, lastConnectedAt: Date.now() }).then(setHosts);
+        const latestHost = hostsRef.current.find(h => h.hostId === activeHost.hostId) || activeHost;
+        void upsertPairedHost({ ...latestHost, lastRoutes: routes, lastConnectedAt: Date.now() }).then(setHosts);
       },
       onRevoked: () => {
         if (cancelled) return;
         Alert.alert('设备授权已吊销', `电脑「${activeHost.hostName}」已移除本机授权，请重新扫码配对。`);
         void removePairedHost(activeHost.hostId).then(next => {
+          const nextId = next[0]?.hostId || '';
           setHosts(next);
-          setActiveHostId(next[0]?.hostId || '');
+          setActiveHostId(nextId);
+          void saveActiveHostId(nextId);
         });
       },
       onEvent: ev => {
@@ -1226,6 +1445,12 @@ export default function App() {
         }
 
         if (ev.event === 'chat:changed') {
+          if (chatStreamTimerRef.current) {
+            clearTimeout(chatStreamTimerRef.current);
+            chatStreamTimerRef.current = null;
+          }
+          chatStreamPendingRef.current = null;
+          lastChatStreamFlushAtRef.current = 0;
           setChatStream(null);
           setChatEventTick(t => t + 1);
           return;
@@ -1233,7 +1458,29 @@ export default function App() {
         if (ev.event === 'chat:stream') {
           const p = (ev.payload || {}) as { sessionId?: string; text?: string; engine?: string };
           if (p.sessionId) {
-            setChatStream({ sessionId: p.sessionId, text: String(p.text || ''), engine: p.engine });
+            const nextFrame = { sessionId: p.sessionId, text: String(p.text || ''), engine: p.engine };
+            chatStreamPendingRef.current = nextFrame;
+            const now = Date.now();
+            if (now - lastChatStreamFlushAtRef.current >= 120) {
+              if (chatStreamTimerRef.current) {
+                clearTimeout(chatStreamTimerRef.current);
+                chatStreamTimerRef.current = null;
+              }
+              lastChatStreamFlushAtRef.current = now;
+              chatStreamPendingRef.current = null;
+              setChatStream(nextFrame);
+            } else if (!chatStreamTimerRef.current) {
+              chatStreamTimerRef.current = setTimeout(() => {
+                chatStreamTimerRef.current = null;
+                if (cancelled) return;
+                const pending = chatStreamPendingRef.current;
+                chatStreamPendingRef.current = null;
+                if (pending) {
+                  lastChatStreamFlushAtRef.current = Date.now();
+                  setChatStream(pending);
+                }
+              }, 120);
+            }
           }
           return;
         }
@@ -1248,13 +1495,20 @@ export default function App() {
           ev.event === 'task:failed' ||
           ev.event === 'tasks:incoming'
         ) {
-          scheduleRefreshAllFromHost(
-            client,
-            activeHost.hostId,
-            ev.type === 'resync_required' ? 200 : 650,
-          );
-          if (selectedTaskIdRef.current) {
-            scheduleDetailRefresh(selectedTaskIdRef.current);
+          if (ev.type === 'resync_required') {
+            scheduleRefreshAllFromHost(client, activeHost.hostId, 200);
+            if (selectedTaskIdRef.current) {
+              scheduleDetailRefresh(selectedTaskIdRef.current);
+            }
+          } else if (ev.event === 'codereview:changed') {
+            scheduleRefreshCodeReviewsFromHost(client, activeHost.hostId, 450);
+          } else if (ev.event === 'automation:changed') {
+            scheduleRefreshAutomationsFromHost(client, activeHost.hostId, 450);
+          } else {
+            scheduleRefreshTasksFromHost(client, activeHost.hostId, 450);
+            if (selectedTaskIdRef.current) {
+              scheduleDetailRefresh(selectedTaskIdRef.current);
+            }
           }
           // Fire immediate native local notification with rich scenario title & body (respects user prefs & DND)
           const np = notifPrefsRef.current;
@@ -1608,7 +1862,7 @@ export default function App() {
         void refreshPendingOutboxCount();
         await refreshAllFromHost(client, activeHost.hostId);
         finishBoot('星舵已就绪');
-        await registerPushTokenWithHost(client, notifPrefs).catch(() => {});
+        await registerPushTokenWithHost(client, notifPrefsRef.current).catch(() => {});
       })
       .catch(async () => {
         if (!cancelled) {
@@ -1632,21 +1886,39 @@ export default function App() {
         clearTimeout(refreshDebounceTimerRef.current);
         refreshDebounceTimerRef.current = null;
       }
+      if (tasksRefreshTimerRef.current) {
+        clearTimeout(tasksRefreshTimerRef.current);
+        tasksRefreshTimerRef.current = null;
+      }
+      if (crRefreshTimerRef.current) {
+        clearTimeout(crRefreshTimerRef.current);
+        crRefreshTimerRef.current = null;
+      }
+      if (autoRefreshTimerRef.current) {
+        clearTimeout(autoRefreshTimerRef.current);
+        autoRefreshTimerRef.current = null;
+      }
       if (screenFlushTimerRef.current) {
         clearTimeout(screenFlushTimerRef.current);
         screenFlushTimerRef.current = null;
       }
-      if (cacheSaveTimerRef.current) {
-        clearTimeout(cacheSaveTimerRef.current);
-        cacheSaveTimerRef.current = null;
+      if (chatStreamTimerRef.current) {
+        clearTimeout(chatStreamTimerRef.current);
+        chatStreamTimerRef.current = null;
       }
+      chatStreamPendingRef.current = null;
+      flushPendingHostCaches();
       client.stop();
     };
-  }, [identity, activeHost?.hostId, activeHost?.relayUrl]);
+  }, [identity, activeHost?.hostId, activeHost?.relayUrl, flushPendingHostCaches]);
 
   // Foreground resume -> instant 1.5s probe & flush any Android widget offline actions
   useEffect(() => {
     const sub = AppState.addEventListener('change', state => {
+      if (state === 'background' || state === 'inactive') {
+        flushPendingHostCaches();
+        return;
+      }
       if (state === 'active') {
         clientRef.current?.onForegroundResume();
         if (clientRef.current && conn.state === 'connected') {
@@ -1673,7 +1945,7 @@ export default function App() {
       }
     });
     return () => sub.remove();
-  }, [conn.state, activeHost, scheduleRefreshAllFromHost]);
+  }, [conn.state, activeHost, scheduleRefreshAllFromHost, flushPendingHostCaches]);
 
   const tasksRef = useRef<MobileTaskSummary[]>([]);
   tasksRef.current = tasks;
@@ -1719,20 +1991,22 @@ export default function App() {
     [callSpaceRouted, resolveTaskById],
   );
 
-  // Keep Android home screen widget synchronized (including background thumbnail pre-caching when online)
+  // Keep Android home screen widget synchronized (debounced 250ms to coalesce rapid mutations)
   useEffect(() => {
     if (!tasksHydratedRef.current && tasks.length === 0) return;
-    void syncTasksToHomeWidget(tasks, bootstrap?.stations, {
-      online: conn.state === 'connected',
-      callPreviewRpc,
-      holidays: bootstrap?.calendarHolidays || getDynamicStatutoryDays(),
-    });
+    const t = setTimeout(() => {
+      void syncTasksToHomeWidget(tasks, bootstrap?.stations, {
+        online: conn.state === 'connected',
+        callPreviewRpc,
+        holidays: bootstrap?.calendarHolidays || getDynamicStatutoryDays(),
+      });
+    }, 250);
+    return () => clearTimeout(t);
   }, [tasks, bootstrap?.stations, bootstrap?.calendarHolidays, conn.state, callPreviewRpc]);
 
-  // Keep local due-date reminders continuously synchronized and resolve pending task deep links
+  // Keep local due-date reminders synchronized (debounced 1000ms) and immediately resolve pending deep links
   useEffect(() => {
     if (!tasksHydratedRef.current && tasks.length === 0) return;
-    void syncLocalDueReminders(tasks, activeHostId);
     // Resolve cold-start or deferred push deep link (targetId first, then cross-host syncKey)
     const pendingId = pendingDeepLinkTaskIdRef.current;
     const pendingSyncKey = pendingDeepLinkSyncKeyRef.current;
@@ -1744,6 +2018,10 @@ export default function App() {
         void openTaskDetailRef.current(hit);
       }
     }
+    const t = setTimeout(() => {
+      void syncLocalDueReminders(tasks, activeHostId);
+    }, 1000);
+    return () => clearTimeout(t);
   }, [tasks, activeHostId]);
 
   // Drain offline widget completions & offline quick-adds whenever desktop host connects
@@ -1789,11 +2067,12 @@ export default function App() {
         void client
           .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: pendingId })
           .then(res => {
+            if (cancelled) return;
             const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
             if (det?.id && (!pendingSyncKey || !det.syncKey || det.syncKey === pendingSyncKey)) {
               pendingDeepLinkTaskIdRef.current = '';
               pendingDeepLinkSyncKeyRef.current = '';
-              setSelectedTask(det);
+              openFetchedRemoteTaskDetailRef.current(det);
             }
           })
           .catch(() => {});
@@ -1866,7 +2145,7 @@ export default function App() {
           })
           .catch(() => {});
       }
-      if (tick % 2 === 0) {
+      if (tick % 2 === 0 && sinceWs > 8000) {
         const curSel = selectedTaskRef.current;
         void callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
@@ -1894,6 +2173,28 @@ export default function App() {
       clearInterval(timer);
     };
   }, [selectedTask?.id, selectedTask?.st, conn.state, callSpaceRouted, applyTaskScreenResponse]);
+
+  // Instant widget & task list refresh on incoming silent `widget_sync` or alert push notifications
+  useEffect(() => {
+    return subscribeNotificationReceived((data, silent) => {
+      const eventType = typeof data?.eventType === 'string' ? data.eventType.trim() : '';
+      if (!silent && !eventType && !data?.hostId && !data?.syncKey) return;
+      if (clientRef.current && connStateRef.current === 'connected' && activeHostId) {
+        if (eventType === 'code_review') {
+          scheduleRefreshCodeReviewsFromHost(clientRef.current, activeHostId, 120);
+        } else {
+          scheduleRefreshTasksFromHost(clientRef.current, activeHostId, 120);
+        }
+      } else {
+        void refreshTasksFromOfflineMailbox();
+      }
+    });
+  }, [
+    activeHostId,
+    scheduleRefreshTasksFromHost,
+    scheduleRefreshCodeReviewsFromHost,
+    refreshTasksFromOfflineMailbox,
+  ]);
 
   // Multi-host & Sync Space push notification deep-link routing (with offline peer fallback)
   useEffect(() => {
@@ -1972,7 +2273,7 @@ export default function App() {
                 if (det?.id && (!syncKey || !det.syncKey || det.syncKey === syncKey)) {
                   pendingDeepLinkTaskIdRef.current = '';
                   pendingDeepLinkSyncKeyRef.current = '';
-                  setSelectedTask(det);
+                  openFetchedRemoteTaskDetailRef.current(det);
                 }
               })
               .catch(() => {});
@@ -2042,7 +2343,7 @@ export default function App() {
           const kind = pick('kind') === 'image' ? 'image' : 'file';
           if (target) {
             Keyboard.dismiss();
-            setPreviewLinkSignal({ seq: Date.now(), kind, target, title, taskId });
+            setPreviewLinkSignal({ seq: previewSignalSeqRef.current++, kind, target, title, taskId });
           }
         }
         return;
@@ -2062,9 +2363,19 @@ export default function App() {
               .call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', { taskId: rawId })
               .then(res => {
                 const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-                if (det?.id) setSelectedTask(det);
+                if (det?.id) {
+                  pendingDeepLinkTaskIdRef.current = '';
+                  pendingDeepLinkSyncKeyRef.current = '';
+                  openFetchedRemoteTaskDetailRef.current(det);
+                } else {
+                  pendingDeepLinkTaskIdRef.current = rawId;
+                  pendingDeepLinkSyncKeyRef.current = '';
+                }
               })
-              .catch(() => {});
+              .catch(() => {
+                pendingDeepLinkTaskIdRef.current = rawId;
+                pendingDeepLinkSyncKeyRef.current = '';
+              });
           } else {
             pendingDeepLinkTaskIdRef.current = rawId;
             pendingDeepLinkSyncKeyRef.current = '';
@@ -2101,108 +2412,151 @@ export default function App() {
     return () => sub.remove();
   }, [identity, handlePair]);
 
-  const openTaskDetail = async (task: MobileTaskSummary) => {
-    pendingDeepLinkTaskIdRef.current = '';
-    pendingDeepLinkSyncKeyRef.current = '';
-    const initialAttachments: NonNullable<MobileTaskDetail['attachments']> = [];
-    const initialSourceMedia: NonNullable<MobileTaskDetail['sourceMedia']> = [];
-    for (let idx = 0; idx < (task.attachments?.length || 0); idx++) {
-      const a = task.attachments![idx];
-      if (!a) continue;
-      const target = String(a.target || '').trim();
-      const previewUrl = String(a.previewUrl || '').trim();
-      const isRemoteTarget = /^(?:source-media:|https?:\/\/|dingtalk-media:\/\/|dingtalk-file:\/\/)/i.test(target);
-      if (isRemoteTarget || previewUrl) {
-        const smId = target.startsWith('source-media:')
-          ? target.slice('source-media:'.length)
-          : a.id || `sm_${idx}`;
-        initialSourceMedia.push({
-          id: smId,
-          name: a.name,
-          kind: a.kind,
-          mimeType: a.mimeType,
-          sizeBytes: a.sizeBytes,
-          localPath: target && !isRemoteTarget ? target : undefined,
-          remoteUrl: /^(?:https?:\/\/|dingtalk-media:\/\/|dingtalk-file:\/\/)/i.test(target) ? target : undefined,
-          previewUrl: previewUrl || undefined,
-          inline: false,
-        });
-      } else if (target) {
-        initialAttachments.push({
-          id: a.id,
-          name: a.name,
-          storedPath: target,
-          path: target,
-          sizeBytes: a.sizeBytes,
-          mimeType: a.mimeType,
-        });
+  const openFetchedRemoteTaskDetail = useCallback(
+    (det: MobileTaskDetail) => {
+      if (!det?.id) return;
+      const reqSeq = ++detailReqSeqRef.current;
+      const reqTaskId = det.id;
+      selectedTaskIdRef.current = reqTaskId;
+      setSelectedTask(det);
+      setTaskScreenText(det.liveScreen || '');
+      setLastScreenUpdatedAt(det.liveScreen ? Date.now() : undefined);
+      setTaskScreenRemoteNotice(null);
+      lastWsScreenAtRef.current = 0;
+      if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
+        void callSpaceRouted<{
+          screen?: string;
+          remoteReachable?: boolean;
+          remoteError?: string;
+          remoteHostName?: string;
+        }>(
+          'mobile.getTaskScreen',
+          { taskId: reqTaskId },
+          { task: det },
+          { timeoutMs: 8000 },
+        )
+          .then(sr => {
+            if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
+            applyTaskScreenResponse(reqTaskId, sr);
+          })
+          .catch(() => {});
       }
-    }
-    setSelectedTask({
-      id: task.id,
-      syncKey: task.syncKey,
-      ownerHostId: task.ownerHostId,
-      ownerHostName: task.ownerHostName,
-      targetHostId: task.targetHostId,
-      title: task.title,
-      description: task.description || '',
-      st: task.status,
-      source: task.source,
-      srcLbl: task.sourceLabel,
-      sourceStatus: task.sourceStatus,
-      sourceAssignee: task.sourceAssignee,
-      tags: task.tags,
-      startAt: task.startAt,
-      due: task.dueAt,
-      priority: task.priority,
-      pinned: task.pinned,
-      repo: task.repoName,
-      repoPath: task.repoPath,
-      bay: task.stationId,
-      model: task.model,
-      summary: task.latestSummary,
-      ...(initialAttachments.length > 0 ? { attachments: initialAttachments } : {}),
-      ...(initialSourceMedia.length > 0 ? { sourceMedia: initialSourceMedia } : {}),
-    });
-    setTaskScreenText('');
-    setLastScreenUpdatedAt(undefined);
-    setTaskScreenRemoteNotice(null);
-    lastWsScreenAtRef.current = 0;
-    if (!clientRef.current || connStateRef.current !== 'connected') return;
-    try {
-      const res = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
-        'mobile.getTaskDetail',
-        { taskId: task.id },
-        { task },
-      );
-      const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
-      if (isMatchingTaskDetail(det, { id: task.id, syncKey: task.syncKey })) {
-        const aligned = alignTaskDetailToLocalId(det, task.id, task.syncKey);
-        setSelectedTask(aligned);
-        if (aligned.liveScreen) {
-          setTaskScreenText(aligned.liveScreen);
-          setLastScreenUpdatedAt(Date.now());
-        }
-        if (aligned.st === 'running' || aligned.st === 'needs_me' || aligned.st === 'queued') {
-          void callSpaceRouted<{
-            screen?: string;
-            remoteReachable?: boolean;
-            remoteError?: string;
-            remoteHostName?: string;
-          }>(
-            'mobile.getTaskScreen',
-            { taskId: aligned.id },
-            { task: aligned },
-            { timeoutMs: 8000 },
-          )
-            .then(sr => {
-              applyTaskScreenResponse(aligned.id, sr);
-            })
-            .catch(() => {});
+    },
+    [callSpaceRouted, applyTaskScreenResponse],
+  );
+  const openFetchedRemoteTaskDetailRef = useRef(openFetchedRemoteTaskDetail);
+  openFetchedRemoteTaskDetailRef.current = openFetchedRemoteTaskDetail;
+
+  const openTaskDetail = useCallback(
+    async (task: MobileTaskSummary) => {
+      pendingDeepLinkTaskIdRef.current = '';
+      pendingDeepLinkSyncKeyRef.current = '';
+      const reqSeq = ++detailReqSeqRef.current;
+      const reqTaskId = task.id;
+      selectedTaskIdRef.current = reqTaskId;
+      const initialAttachments: NonNullable<MobileTaskDetail['attachments']> = [];
+      const initialSourceMedia: NonNullable<MobileTaskDetail['sourceMedia']> = [];
+      for (let idx = 0; idx < (task.attachments?.length || 0); idx++) {
+        const a = task.attachments![idx];
+        if (!a) continue;
+        const target = String(a.target || '').trim();
+        const previewUrl = String(a.previewUrl || '').trim();
+        const isRemoteTarget = /^(?:source-media:|https?:\/\/|dingtalk-media:\/\/|dingtalk-file:\/\/)/i.test(target);
+        if (isRemoteTarget || previewUrl) {
+          const smId = target.startsWith('source-media:')
+            ? target.slice('source-media:'.length)
+            : a.id || `sm_${idx}`;
+          initialSourceMedia.push({
+            id: smId,
+            name: a.name,
+            kind: a.kind,
+            mimeType: a.mimeType,
+            sizeBytes: a.sizeBytes,
+            localPath: target && !isRemoteTarget ? target : undefined,
+            remoteUrl: /^(?:https?:\/\/|dingtalk-media:\/\/|dingtalk-file:\/\/)/i.test(target) ? target : undefined,
+            previewUrl: previewUrl || undefined,
+            inline: false,
+          });
+        } else if (target) {
+          initialAttachments.push({
+            id: a.id,
+            name: a.name,
+            storedPath: target,
+            path: target,
+            sizeBytes: a.sizeBytes,
+            mimeType: a.mimeType,
+          });
         }
       }
-    } catch {}
-  };
+      setSelectedTask({
+        id: task.id,
+        syncKey: task.syncKey,
+        ownerHostId: task.ownerHostId,
+        ownerHostName: task.ownerHostName,
+        targetHostId: task.targetHostId,
+        title: task.title,
+        description: task.description || '',
+        st: task.status,
+        source: task.source,
+        srcLbl: task.sourceLabel,
+        sourceStatus: task.sourceStatus,
+        sourceAssignee: task.sourceAssignee,
+        tags: task.tags,
+        startAt: task.startAt,
+        due: task.dueAt,
+        priority: task.priority,
+        pinned: task.pinned,
+        repo: task.repoName,
+        repoPath: task.repoPath,
+        bay: task.stationId,
+        model: task.model,
+        summary: task.latestSummary,
+        ...(initialAttachments.length > 0 ? { attachments: initialAttachments } : {}),
+        ...(initialSourceMedia.length > 0 ? { sourceMedia: initialSourceMedia } : {}),
+      });
+      setTaskScreenText('');
+      setLastScreenUpdatedAt(undefined);
+      setTaskScreenRemoteNotice(null);
+      lastWsScreenAtRef.current = 0;
+      if (!clientRef.current || connStateRef.current !== 'connected') return;
+      try {
+        const res = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          'mobile.getTaskDetail',
+          { taskId: reqTaskId },
+          { task },
+        );
+        if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
+        const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
+        if (isMatchingTaskDetail(det, { id: reqTaskId, syncKey: task.syncKey })) {
+          const aligned = alignTaskDetailToLocalId(det, reqTaskId, task.syncKey);
+          setSelectedTask(aligned);
+          if (aligned.liveScreen) {
+            setTaskScreenText(aligned.liveScreen);
+            setLastScreenUpdatedAt(Date.now());
+          }
+          if (aligned.st === 'running' || aligned.st === 'needs_me' || aligned.st === 'queued') {
+            void callSpaceRouted<{
+              screen?: string;
+              remoteReachable?: boolean;
+              remoteError?: string;
+              remoteHostName?: string;
+            }>(
+              'mobile.getTaskScreen',
+              { taskId: aligned.id },
+              { task: aligned },
+              { timeoutMs: 8000 },
+            )
+              .then(sr => {
+                if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
+                applyTaskScreenResponse(aligned.id, sr);
+              })
+              .catch(() => {});
+          }
+        }
+      } catch {}
+    },
+    [callSpaceRouted, applyTaskScreenResponse],
+  );
   openTaskDetailRef.current = openTaskDetail;
 
   const handleDispatchSubmit = async (p: DispatchPayload) => {
@@ -2263,7 +2617,12 @@ export default function App() {
     if (!clientRef.current || conn.state !== 'connected') {
       const mbCfg =
         offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
-      if (mbCfg?.enabled && mbCfg.epochKeyB64 && identity) {
+      if (
+        mbCfg?.enabled &&
+        mbCfg.epochKeyB64 &&
+        identity &&
+        (!activeHost?.spaceId || !mbCfg.spaceId || mbCfg.spaceId === activeHost.spaceId)
+      ) {
         setBusy(true);
         try {
           const effectiveCfg: OfflineMailboxConfig = {
@@ -2338,8 +2697,7 @@ export default function App() {
             updatedAt: nowIso,
             createdAt: nowIso,
           };
-          tasksHydratedRef.current = true;
-          setTasks(prev => [optimistic, ...prev]);
+          applyOptimisticTaskUpdate(prev => [optimistic, ...prev]);
           return;
         } catch {
           // Network or mailbox write failed — fall back to local outbox queue
@@ -2407,8 +2765,7 @@ export default function App() {
         updatedAt: new Date(queued.createdAt).toISOString(),
         createdAt: new Date(queued.createdAt).toISOString(),
       };
-      tasksHydratedRef.current = true;
-      setTasks(prev => [optimistic, ...prev]);
+      applyOptimisticTaskUpdate(prev => [optimistic, ...prev]);
       return;
     }
     setBusy(true);
@@ -2543,37 +2900,203 @@ export default function App() {
     }
   };
 
+  const applyOptimisticTaskUpdate = useCallback(
+    (
+      updater: (list: MobileTaskSummary[]) => MobileTaskSummary[],
+      detailUpdater?: (prev: MobileTaskDetail | null) => MobileTaskDetail | null,
+    ) => {
+      const nextTasks = updater(tasksRef.current);
+      tasksHydratedRef.current = true;
+      setTasks(nextTasks);
+      if (detailUpdater) {
+        setSelectedTask(prev => detailUpdater(prev));
+      }
+      if (activeHostId) {
+        scheduleSaveHostCache(activeHostId, { tasks: nextTasks });
+      }
+    },
+    [activeHostId, scheduleSaveHostCache],
+  );
+
+  const submitOfflineLedgerMutation = useCallback(
+    async (params: {
+      action: string;
+      payload: Record<string, unknown>;
+      syncKey?: string;
+      ops?: MobileOfflineOpInput[];
+      outboxItems?: Array<{ action: string; payload: Record<string, unknown>; syncKey?: string }>;
+      forceOutboxFollowup?: boolean;
+      optimisticTasks?: (list: MobileTaskSummary[]) => MobileTaskSummary[];
+      optimisticDetail?: (prev: MobileTaskDetail | null) => MobileTaskDetail | null;
+    }): Promise<'mailbox' | 'outbox'> => {
+      if (params.optimisticTasks) {
+        applyOptimisticTaskUpdate(params.optimisticTasks, params.optimisticDetail);
+      } else if (params.optimisticDetail) {
+        setSelectedTask(prev => params.optimisticDetail!(prev));
+      }
+
+      const mbCfg =
+        offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
+      let mailboxSucceeded = false;
+      if (
+        params.ops &&
+        params.ops.length > 0 &&
+        mbCfg?.enabled &&
+        mbCfg.epochKeyB64 &&
+        identity &&
+        (!activeHost?.spaceId || !mbCfg.spaceId || mbCfg.spaceId === activeHost.spaceId)
+      ) {
+        try {
+          const effectiveCfg: OfflineMailboxConfig = {
+            ...mbCfg,
+            mobileDeviceId: deriveHostId(identity.pub),
+          };
+          const mailbox = new OfflineMailboxClient({
+            config: effectiveCfg,
+            devicePriv: identity.priv,
+            devicePub: identity.pub,
+            devicePubB64: identity.pubB64,
+          });
+          await mailbox.appendMobileOps(params.ops);
+          setOfflineMailboxMode(true);
+          mailboxSucceeded = true;
+          if (!params.forceOutboxFollowup) {
+            return 'mailbox';
+          }
+        } catch {
+          // Network or mailbox write failed — fall back to local pendingOutbox queue
+        }
+      }
+
+      const itemsToEnqueue =
+        Array.isArray(params.outboxItems) && params.outboxItems.length > 0
+          ? params.outboxItems
+          : [{ action: params.action, payload: params.payload, syncKey: params.syncKey }];
+      const baseTs = Date.now();
+      for (let i = 0; i < itemsToEnqueue.length; i++) {
+        const item = itemsToEnqueue[i];
+        await enqueuePendingOutbox({
+          action: item.action,
+          syncKey: item.syncKey,
+          payload: {
+            ...item.payload,
+            ...(item.syncKey && !item.payload.syncKey ? { syncKey: item.syncKey } : {}),
+          },
+          spaceId: activeHost?.spaceId,
+          createdAt: baseTs + i,
+        });
+      }
+      void refreshPendingOutboxCount();
+      return mailboxSucceeded ? 'mailbox' : 'outbox';
+    },
+    [activeHost?.spaceId, applyOptimisticTaskUpdate, identity, refreshPendingOutboxCount],
+  );
+
   const handleTaskAction = async (action: string, payload: Record<string, unknown>) => {
-    if (!clientRef.current || !selectedTask) return;
+    if (!selectedTask) return;
     const tid = selectedTask.id;
-    const syncKey = selectedTask.syncKey;
+    const syncKey = String(selectedTask.syncKey || '').trim();
     const taskSnapshot = selectedTask;
+
+    const offlineLedgerActions = new Set([
+      'mobile.closeTask',
+      'mobile.reopenTask',
+      'mobile.shelveTask',
+      'mobile.unshelveTask',
+      'mobile.togglePinTask',
+    ]);
+
+    if (!clientRef.current || conn.state !== 'connected') {
+      if (!offlineLedgerActions.has(action)) {
+        Alert.alert('当前离线', '实时执行控制需要电脑端在线，请稍后重试。');
+        return;
+      }
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const ops: MobileOfflineOpInput[] = [];
+      let nextStatus: MobileTaskSummary['status'] | undefined;
+      let nextPinned: boolean | undefined;
+
+      if (action === 'mobile.closeTask') {
+        nextStatus = 'done';
+        if (syncKey) {
+          ops.push({ entityType: 'task', entityKey: syncKey, field: 'lifecycle_bundle', opKind: 'set', value: { st: 'done' }, nowMs });
+        }
+      } else if (action === 'mobile.reopenTask' || action === 'mobile.unshelveTask') {
+        nextStatus = 'inbox';
+        if (syncKey) {
+          ops.push({ entityType: 'task', entityKey: syncKey, field: 'lifecycle_bundle', opKind: 'set', value: { st: 'inbox' }, nowMs });
+        }
+      } else if (action === 'mobile.shelveTask') {
+        nextStatus = 'shelved';
+        if (syncKey) {
+          ops.push({
+            entityType: 'task',
+            entityKey: syncKey,
+            field: 'lifecycle_bundle',
+            opKind: 'set',
+            value: { st: 'shelved', shelveReason: String(payload.reason || '') },
+            nowMs,
+          });
+        }
+      } else if (action === 'mobile.togglePinTask') {
+        nextPinned = !Boolean(taskSnapshot.pinned);
+        if (syncKey) {
+          ops.push({ entityType: 'task', entityKey: syncKey, field: 'pinned', opKind: 'set', value: nextPinned, nowMs });
+        }
+      }
+
+      setBusy(true);
+      try {
+        await submitOfflineLedgerMutation({
+          action,
+          payload: { ...payload, taskId: tid, ...(syncKey ? { syncKey } : {}) },
+          syncKey: syncKey || undefined,
+          ops,
+          optimisticTasks: list =>
+            list.map(t =>
+              t.id === tid
+                ? {
+                    ...t,
+                    ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+                    ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
+                    updatedAt: nowIso,
+                  }
+                : t,
+            ),
+          optimisticDetail: prev =>
+            prev && prev.id === tid
+              ? {
+                  ...prev,
+                  ...(nextStatus !== undefined ? { st: nextStatus } : {}),
+                  ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
+                }
+              : prev,
+        });
+      } catch (e) {
+        Alert.alert('离线保存失败', e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     setBusy(true);
     try {
-      if (isLiveControlAction(action)) {
-        await callSpaceRouted(action, payload, { task: taskSnapshot }, { idempotent: true });
-      } else {
-        await clientRef.current.call(action, payload, { idempotent: true });
-      }
+      await callSpaceRouted(action, payload, { task: taskSnapshot }, { idempotent: true });
     } catch (e) {
       Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
       return;
     } finally {
       setBusy(false);
     }
-    if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
+    if (activeHost && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 150);
     if (clientRef.current) {
-      const detailPromise = isLiveControlAction(action)
-        ? callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
-            'mobile.getTaskDetail',
-            { taskId: tid },
-            { task: taskSnapshot },
-          )
-        : clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>('mobile.getTaskDetail', {
-            taskId: tid,
-            ...(syncKey ? { syncKey } : {}),
-          });
-      void detailPromise
+      void callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        'mobile.getTaskDetail',
+        { taskId: tid },
+        { task: taskSnapshot },
+      )
         .then(res => {
           const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
           if (selectedTaskIdRef.current === tid && isMatchingTaskDetail(det, { id: tid, syncKey })) {
@@ -2590,9 +3113,11 @@ export default function App() {
       if (!force && taskMetaCacheRef.current[taskId]) return taskMetaCacheRef.current[taskId];
       setLoadingTaskMeta(true);
       try {
-        const meta = await clientRef.current.call<TaskRemoteMeta>(
+        const matched = resolveTaskById(taskId);
+        const meta = await callSpaceRouted<TaskRemoteMeta>(
           'mobile.fetchTaskMeta',
           { taskId, force },
+          matched ? { task: matched } : undefined,
           { timeoutMs: 25_000 },
         );
         if (meta && meta.taskId) {
@@ -2622,22 +3147,31 @@ export default function App() {
         setLoadingTaskMeta(false);
       }
     },
-    [conn.state],
+    [conn.state, callSpaceRouted, resolveTaskById],
   );
 
   const handleEditTask = useCallback(
     async (patch: TaskEditPatch) => {
-      if (!clientRef.current || !selectedTask) return;
+      if (!selectedTask) return;
       const cur = selectedTask;
+      const syncKey = String(cur.syncKey || '').trim();
+      const nextTitle = patch.title !== undefined ? patch.title : cur.title || '';
+      const nextDesc = patch.description !== undefined ? patch.description : cur.description || '';
+      const nextExtraNotes = patch.extraNotes !== undefined ? patch.extraNotes : cur.extraNotes || '';
+      const nextStartAt = patch.startAt !== undefined ? patch.startAt : cur.startAt || '';
+      const nextDue = patch.due !== undefined ? patch.due : cur.due || '';
+      const nextPriority = patch.priority !== undefined ? patch.priority : cur.priority || 0;
+      const nextTags = patch.tags !== undefined ? patch.tags : cur.tags || [];
       const req = {
         taskId: cur.id,
-        title: patch.title !== undefined ? patch.title : cur.title || '',
-        description: patch.description !== undefined ? patch.description : cur.description || '',
-        extraNotes: patch.extraNotes !== undefined ? patch.extraNotes : cur.extraNotes || '',
-        startAt: patch.startAt !== undefined ? patch.startAt : cur.startAt || '',
-        due: patch.due !== undefined ? patch.due : cur.due || '',
-        priority: patch.priority !== undefined ? patch.priority : cur.priority || 0,
-        tags: patch.tags !== undefined ? patch.tags : cur.tags || [],
+        ...(syncKey ? { syncKey } : {}),
+        title: nextTitle,
+        description: nextDesc,
+        extraNotes: nextExtraNotes,
+        startAt: nextStartAt,
+        due: nextDue,
+        priority: nextPriority,
+        tags: nextTags,
         assignee: patch.assignee !== undefined ? patch.assignee : cur.sourceAssignee || '',
         assigneeId: patch.assigneeId !== undefined ? patch.assigneeId : cur.sourceAssigneeId || '',
         reclaimToSelf: Boolean(patch.reclaimToSelf),
@@ -2646,23 +3180,111 @@ export default function App() {
         progress: patch.progress !== undefined ? patch.progress : cur.progress || 0,
         hasProgress: Boolean(patch.hasProgress),
       };
+
+      if (!clientRef.current || conn.state !== 'connected') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const ops: MobileOfflineOpInput[] = [];
+        if (syncKey) {
+          if (patch.title !== undefined) ops.push({ entityType: 'task', entityKey: syncKey, field: 'title', opKind: 'set', value: nextTitle, nowMs });
+          if (patch.description !== undefined) ops.push({ entityType: 'task', entityKey: syncKey, field: 'description', opKind: 'set', value: nextDesc, nowMs });
+          if (patch.extraNotes !== undefined) ops.push({ entityType: 'task', entityKey: syncKey, field: 'extra_notes', opKind: 'set', value: nextExtraNotes, nowMs });
+          if (patch.startAt !== undefined) ops.push({ entityType: 'task', entityKey: syncKey, field: 'start_at', opKind: 'set', value: nextStartAt, nowMs });
+          if (patch.due !== undefined) ops.push({ entityType: 'task', entityKey: syncKey, field: 'due_at', opKind: 'set', value: nextDue, nowMs });
+          if (patch.priority !== undefined) ops.push({ entityType: 'task', entityKey: syncKey, field: 'priority', opKind: 'set', value: nextPriority, nowMs });
+          if (patch.assignee !== undefined) ops.push({ entityType: 'task', entityKey: syncKey, field: 'source_assignee', opKind: 'set', value: req.assignee, nowMs });
+          if (patch.hasProgress || patch.progress !== undefined) {
+            ops.push({ entityType: 'task', entityKey: syncKey, field: 'progress', opKind: 'set', value: req.progress, nowMs });
+          }
+          if (patch.tags !== undefined) {
+            const oldSet = new Set(cur.tags || []);
+            const newSet = new Set(nextTags);
+            for (const tag of newSet) {
+              if (tag && !oldSet.has(tag)) {
+                ops.push({ entityType: 'task', entityKey: syncKey, field: `tags:item:${tag}`, opKind: 'add', value: tag, nowMs });
+              }
+            }
+            for (const tag of oldSet) {
+              if (tag && !newSet.has(tag)) {
+                ops.push({ entityType: 'task', entityKey: syncKey, field: `tags:item:${tag}`, opKind: 'remove', value: tag, nowMs });
+              }
+            }
+          }
+        }
+        const hasNonOpFields = Boolean(
+          patch.assigneeId !== undefined ||
+            patch.reclaimToSelf ||
+            patch.statusId ||
+            patch.statusName ||
+            patch.extraNotes !== undefined ||
+            patch.hasProgress,
+        );
+        try {
+          await submitOfflineLedgerMutation({
+            action: 'mobile.editTask',
+            payload: req,
+            syncKey: syncKey || undefined,
+            ops,
+            forceOutboxFollowup: hasNonOpFields,
+            optimisticTasks: list =>
+              list.map(t =>
+                t.id === cur.id
+                  ? {
+                      ...t,
+                      title: nextTitle,
+                      description: nextDesc || undefined,
+                      startAt: nextStartAt || undefined,
+                      dueAt: nextDue || undefined,
+                      priority: nextPriority,
+                      tags: nextTags,
+                      sourceAssignee: req.assignee || t.sourceAssignee,
+                      updatedAt: nowIso,
+                    }
+                  : t,
+              ),
+            optimisticDetail: prev =>
+              prev && prev.id === cur.id
+                ? {
+                    ...prev,
+                    title: nextTitle,
+                    description: nextDesc,
+                    extraNotes: nextExtraNotes,
+                    startAt: nextStartAt,
+                    due: nextDue,
+                    priority: nextPriority,
+                    tags: nextTags,
+                    sourceAssignee: req.assignee,
+                    progress: req.progress,
+                  }
+                : prev,
+          });
+        } catch (e) {
+          Alert.alert('离线保存失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+
       try {
-        const res = await clientRef.current.call<{ task?: MobileTaskDetail; syncError?: string }>(
+        const res = await callSpaceRouted<{ task?: MobileTaskDetail; syncError?: string }>(
           'mobile.editTask',
           req,
+          { task: cur },
           { idempotent: true, timeoutMs: 25_000 },
         );
         if (res?.task?.id) {
-          setSelectedTask(res.task);
+          setSelectedTask(alignTaskDetailToLocalId(res.task, cur.id, syncKey));
         } else {
-          const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+          const detRes = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
             'mobile.getTaskDetail',
             { taskId: cur.id },
+            { task: cur },
           );
           const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
-          if (det?.id) setSelectedTask(det);
+          if (det?.id) setSelectedTask(alignTaskDetailToLocalId(det, cur.id, syncKey));
         }
-        if (activeHost) void refreshAllFromHost(clientRef.current, activeHost.hostId);
+        if (activeHost && clientRef.current) {
+          void refreshTasksFromHost(clientRef.current, activeHost.hostId);
+        }
         if (res?.syncError) {
           Alert.alert('本地已保存', `远端同步提示：${res.syncError}`);
         }
@@ -2670,92 +3292,220 @@ export default function App() {
         Alert.alert('保存失败', e instanceof Error ? e.message : String(e));
       }
     },
-    [selectedTask, activeHost, refreshAllFromHost],
+    [selectedTask, activeHost, conn.state, callSpaceRouted, refreshTasksFromHost, submitOfflineLedgerMutation],
   );
 
   const handlePostponeTasks = useCallback(
     async (taskIds: string[], _scopeLabel?: string) => {
       const cleanIds = [...new Set(taskIds.filter(Boolean))];
-      if (!clientRef.current || cleanIds.length === 0) return;
+      if (cleanIds.length === 0) return;
       const idSet = new Set(cleanIds);
-      const prevTasks = tasks;
-      const prevSel = selectedTask;
+      const syncKeys = cleanIds.map(id => resolveTaskById(id)?.syncKey || '');
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      if (!clientRef.current || conn.state !== 'connected') {
+        const ops: MobileOfflineOpInput[] = [];
+        for (let i = 0; i < cleanIds.length; i++) {
+          const tid = cleanIds[i];
+          const sk = syncKeys[i];
+          const t = resolveTaskById(tid);
+          const curDue = t ? ('dueAt' in t ? t.dueAt : 'due' in t ? t.due : undefined) : undefined;
+          const nextDue = computePostponedDue(curDue, nowMs);
+          if (sk) {
+            ops.push({ entityType: 'task', entityKey: sk, field: 'due_at', opKind: 'set', value: nextDue, nowMs });
+          }
+        }
+        try {
+          await submitOfflineLedgerMutation({
+            action: 'mobile.postponeTasks',
+            payload: { taskIds: cleanIds, syncKeys },
+            syncKey: syncKeys.find(Boolean) || undefined,
+            ops,
+            optimisticTasks: list =>
+              list.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt, nowMs), updatedAt: nowIso } : t)),
+            optimisticDetail: prev =>
+              prev && idSet.has(prev.id) ? { ...prev, due: computePostponedDue(prev.due, nowMs) } : prev,
+          });
+        } catch (e) {
+          Alert.alert('离线顺延失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+
+      const prevDueById = new Map<string, string | undefined>();
+      for (const t of tasksRef.current) {
+        if (idSet.has(t.id)) prevDueById.set(t.id, t.dueAt);
+      }
+      const prevSelDue = selectedTask && idSet.has(selectedTask.id) ? selectedTask.due : undefined;
+      const prevSelId = selectedTask?.id;
 
       setTasks(prev =>
-        prev.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt) } : t)),
+        prev.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt, nowMs) } : t)),
       );
-      if (selectedTask && idSet.has(selectedTask.id)) {
+      if (prevSelId && idSet.has(prevSelId)) {
         setSelectedTask(prev =>
-          prev ? { ...prev, due: computePostponedDue(prev.due) } : prev,
+          prev && prev.id === prevSelId ? { ...prev, due: computePostponedDue(prev.due, nowMs) } : prev,
         );
       }
 
       try {
-        await clientRef.current.call<{ count?: number }>(
+        await callSpaceRouted<{ count?: number }>(
           'mobile.postponeTasks',
-          { taskIds: cleanIds },
+          { taskIds: cleanIds, syncKeys },
+          undefined,
           { idempotent: true, timeoutMs: 20_000 },
         );
-        if (activeHost) void refreshAllFromHost(clientRef.current, activeHost.hostId);
+        if (activeHost && clientRef.current) {
+          void refreshTasksFromHost(clientRef.current, activeHost.hostId);
+        }
       } catch (e) {
-        setTasks(prevTasks);
-        if (prevSel && idSet.has(prevSel.id)) setSelectedTask(prevSel);
+        setTasks(cur => cur.map(t => (prevDueById.has(t.id) ? { ...t, dueAt: prevDueById.get(t.id) } : t)));
+        if (prevSelId && idSet.has(prevSelId)) {
+          setSelectedTask(cur => (cur && cur.id === prevSelId ? { ...cur, due: prevSelDue } : cur));
+        }
         Alert.alert('顺延失败', e instanceof Error ? e.message : String(e));
       }
     },
-    [tasks, selectedTask, activeHost, refreshAllFromHost],
+    [selectedTask, activeHost, conn.state, callSpaceRouted, refreshTasksFromHost, resolveTaskById, submitOfflineLedgerMutation],
   );
 
   const handleBatchSetDue = useCallback(
     async (taskIds: string[], targetDate: string) => {
       const cleanIds = [...new Set(taskIds.filter(Boolean))];
-      if (!clientRef.current || cleanIds.length === 0 || !targetDate) return;
+      if (cleanIds.length === 0 || !targetDate) return;
       const idSet = new Set(cleanIds);
-      const prevTasks = tasks;
+      const syncKeys = cleanIds.map(id => resolveTaskById(id)?.syncKey || '');
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      if (!clientRef.current || conn.state !== 'connected') {
+        const ops: MobileOfflineOpInput[] = [];
+        for (let i = 0; i < cleanIds.length; i++) {
+          const tid = cleanIds[i];
+          const sk = syncKeys[i];
+          const t = resolveTaskById(tid);
+          const curDue = t ? ('dueAt' in t ? t.dueAt : 'due' in t ? t.due : undefined) : undefined;
+          const nextDue = computePostponedDue(curDue, nowMs, targetDate);
+          if (sk) {
+            ops.push({ entityType: 'task', entityKey: sk, field: 'due_at', opKind: 'set', value: nextDue, nowMs });
+          }
+        }
+        try {
+          await submitOfflineLedgerMutation({
+            action: 'mobile.postponeTasks',
+            payload: { taskIds: cleanIds, syncKeys, targetDate },
+            syncKey: syncKeys.find(Boolean) || undefined,
+            ops,
+            optimisticTasks: list =>
+              list.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt, nowMs, targetDate), updatedAt: nowIso } : t)),
+          });
+        } catch (e) {
+          Alert.alert('批量修改日期失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+
+      const prevDueById = new Map<string, string | undefined>();
+      for (const t of tasksRef.current) {
+        if (idSet.has(t.id)) prevDueById.set(t.id, t.dueAt);
+      }
       setTasks(prev =>
-        prev.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt, Date.now(), targetDate) } : t)),
+        prev.map(t => (idSet.has(t.id) ? { ...t, dueAt: computePostponedDue(t.dueAt, nowMs, targetDate) } : t)),
       );
       try {
-        await clientRef.current.call<{ count?: number }>(
+        await callSpaceRouted<{ count?: number }>(
           'mobile.postponeTasks',
-          { taskIds: cleanIds, targetDate },
+          { taskIds: cleanIds, syncKeys, targetDate },
+          undefined,
           { idempotent: true, timeoutMs: 25_000 },
         );
         if (activeHost && clientRef.current) {
-          scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+          scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
         }
       } catch (e) {
-        setTasks(prevTasks);
+        setTasks(cur => cur.map(t => (prevDueById.has(t.id) ? { ...t, dueAt: prevDueById.get(t.id) } : t)));
         Alert.alert('批量修改日期失败', e instanceof Error ? e.message : String(e));
       }
     },
-    [tasks, activeHost, scheduleRefreshAllFromHost],
+    [activeHost, conn.state, callSpaceRouted, resolveTaskById, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
   );
 
   const handleBatchSetPriority = useCallback(
     async (taskIds: string[], priority: number) => {
       const cleanIds = [...new Set(taskIds.filter(Boolean))];
-      const client = clientRef.current;
-      if (!client || cleanIds.length === 0) return;
+      if (cleanIds.length === 0) return;
       const idSet = new Set(cleanIds);
-      const prevTasks = tasks;
+      if (!clientRef.current || conn.state !== 'connected') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const ops: MobileOfflineOpInput[] = [];
+        const outboxItems: Array<{ action: string; payload: Record<string, unknown>; syncKey?: string }> = [];
+        for (const tid of cleanIds) {
+          const matched = resolveTaskById(tid);
+          const sk = String(matched?.syncKey || '').trim() || undefined;
+          if (sk) {
+            ops.push({ entityType: 'task', entityKey: sk, field: 'priority', opKind: 'set', value: priority, nowMs });
+          }
+          const matchedDue = matched ? ('dueAt' in matched ? matched.dueAt : 'due' in matched ? matched.due : '') : '';
+          outboxItems.push({
+            action: 'mobile.editTask',
+            syncKey: sk,
+            payload: {
+              taskId: tid,
+              ...(sk ? { syncKey: sk } : {}),
+              title: matched?.title || '',
+              description: matched?.description || '',
+              extraNotes: matched && 'extraNotes' in matched ? matched.extraNotes || '' : '',
+              startAt: matched?.startAt || '',
+              due: matchedDue || '',
+              priority,
+              tags: matched?.tags || [],
+              assignee: matched?.sourceAssignee || '',
+              assigneeId: matched && 'sourceAssigneeId' in matched ? matched.sourceAssigneeId || '' : '',
+              progress: matched && 'progress' in matched ? matched.progress || 0 : 0,
+              lean: true,
+            },
+          });
+        }
+        await submitOfflineLedgerMutation({
+          action: 'mobile.editTask',
+          payload: outboxItems[0].payload,
+          syncKey: outboxItems[0].syncKey,
+          ops,
+          outboxItems,
+          optimisticTasks: list =>
+            list.map(t => (idSet.has(t.id) ? { ...t, priority, updatedAt: nowIso } : t)),
+          optimisticDetail: prev => (prev && idSet.has(prev.id) ? { ...prev, priority } : prev),
+        }).catch(() => {});
+        return;
+      }
+      const prevPrioById = new Map<string, number>();
+      for (const t of tasksRef.current) {
+        if (idSet.has(t.id)) prevPrioById.set(t.id, t.priority);
+      }
       setTasks(prev => prev.map(t => (idSet.has(t.id) ? { ...t, priority } : t)));
       const failures: string[] = [];
+      const failedIds = new Set<string>();
       const CONCURRENCY = 4;
       for (let i = 0; i < cleanIds.length; i += CONCURRENCY) {
         const chunk = cleanIds.slice(i, i + CONCURRENCY);
         const results = await Promise.allSettled(
           chunk.map(async tid => {
-            const detRes = await client.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+            const matched = resolveTaskById(tid);
+            const detRes = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
               'mobile.getTaskDetail',
               { taskId: tid },
+              matched ? { task: matched } : undefined,
             );
             const full = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
             if (!full?.id) throw new Error('无法读取任务详情');
-            await client.call(
+            const editSyncKey = String(full.syncKey || matched?.syncKey || '').trim();
+            await callSpaceRouted(
               'mobile.editTask',
               {
                 taskId: full.id,
+                ...(editSyncKey ? { syncKey: editSyncKey } : {}),
                 title: full.title || '',
                 description: full.description || '',
                 extraNotes: full.extraNotes || '',
@@ -2768,7 +3518,80 @@ export default function App() {
                 progress: full.progress || 0,
                 lean: true,
               },
+              { task: full },
               { idempotent: true, timeoutMs: 25_000 },
+            );
+          }),
+        );
+        results.forEach((r, idx) => {
+          if (r.status === 'rejected') {
+            failedIds.add(chunk[idx]);
+            failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+          }
+        });
+      }
+      if (failedIds.size > 0) {
+        setTasks(cur =>
+          cur.map(t => (failedIds.has(t.id) && prevPrioById.has(t.id) ? { ...t, priority: prevPrioById.get(t.id)! } : t)),
+        );
+      }
+      if (activeHost && clientRef.current) {
+        scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
+      }
+      if (failures.length > 0) {
+        Alert.alert(
+          '部分任务优先级修改失败',
+          `失败 ${failures.length}/${cleanIds.length} 项：${failures[0]}`,
+        );
+      }
+    },
+    [activeHost, conn.state, callSpaceRouted, resolveTaskById, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
+  );
+
+  const handleBatchCompleteTasks = useCallback(
+    async (taskIds: string[]) => {
+      const cleanIds = [...new Set(taskIds.filter(Boolean))];
+      if (cleanIds.length === 0) return;
+      if (!clientRef.current || conn.state !== 'connected') {
+        const idSet = new Set(cleanIds);
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const ops: MobileOfflineOpInput[] = [];
+        const outboxItems: Array<{ action: string; payload: Record<string, unknown>; syncKey?: string }> = [];
+        for (const tid of cleanIds) {
+          const sk = String(resolveTaskById(tid)?.syncKey || '').trim() || undefined;
+          if (sk) {
+            ops.push({ entityType: 'task', entityKey: sk, field: 'lifecycle_bundle', opKind: 'set', value: { st: 'done' }, nowMs });
+          }
+          outboxItems.push({
+            action: 'mobile.closeTask',
+            syncKey: sk,
+            payload: { taskId: tid, ...(sk ? { syncKey: sk } : {}) },
+          });
+        }
+        await submitOfflineLedgerMutation({
+          action: 'mobile.closeTask',
+          payload: outboxItems[0].payload,
+          syncKey: outboxItems[0].syncKey,
+          ops,
+          outboxItems,
+          optimisticTasks: list =>
+            list.map(t => (idSet.has(t.id) ? { ...t, status: 'done' as const, updatedAt: nowIso } : t)),
+        }).catch(() => {});
+        return;
+      }
+      const failures: string[] = [];
+      const CONCURRENCY = 4;
+      for (let i = 0; i < cleanIds.length; i += CONCURRENCY) {
+        const chunk = cleanIds.slice(i, i + CONCURRENCY);
+        const results = await Promise.allSettled(
+          chunk.map(tid => {
+            const matched = resolveTaskById(tid);
+            return callSpaceRouted(
+              'mobile.closeTask',
+              { taskId: tid },
+              matched ? { task: matched } : undefined,
+              { idempotent: true, timeoutMs: 20_000 },
             );
           }),
         );
@@ -2778,44 +3601,8 @@ export default function App() {
           }
         }
       }
-      if (failures.length === cleanIds.length) {
-        setTasks(prevTasks);
-      }
       if (activeHost && clientRef.current) {
-        scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
-      }
-      if (failures.length > 0) {
-        Alert.alert(
-          '部分任务优先级修改失败',
-          `失败 ${failures.length}/${cleanIds.length} 项：${failures[0]}`,
-        );
-      }
-    },
-    [tasks, activeHost, scheduleRefreshAllFromHost],
-  );
-
-  const handleBatchCompleteTasks = useCallback(
-    async (taskIds: string[]) => {
-      const cleanIds = [...new Set(taskIds.filter(Boolean))];
-      const client = clientRef.current;
-      if (!client || cleanIds.length === 0) return;
-      const failures: string[] = [];
-      const CONCURRENCY = 4;
-      for (let i = 0; i < cleanIds.length; i += CONCURRENCY) {
-        const chunk = cleanIds.slice(i, i + CONCURRENCY);
-        const results = await Promise.allSettled(
-          chunk.map(tid =>
-            client.call('mobile.closeTask', { taskId: tid }, { idempotent: true, timeoutMs: 20_000 }),
-          ),
-        );
-        for (const r of results) {
-          if (r.status === 'rejected') {
-            failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
-          }
-        }
-      }
-      if (activeHost && clientRef.current) {
-        scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+        scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
       }
       if (failures.length > 0) {
         Alert.alert(
@@ -2824,31 +3611,34 @@ export default function App() {
         );
       }
     },
-    [activeHost, scheduleRefreshAllFromHost],
+    [activeHost, conn.state, callSpaceRouted, resolveTaskById, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
   );
 
   const handleAddTaskComment = useCallback(
     async (content: string, replyTo?: { id?: string; author?: string; snippet?: string }) => {
       if (!clientRef.current || !selectedTask) return;
+      const cur = selectedTask;
       try {
-        const res = await clientRef.current.call<{ comment?: TaskCommentItem }>(
+        const res = await callSpaceRouted<{ comment?: TaskCommentItem }>(
           'mobile.addTaskComment',
           {
-            taskId: selectedTask.id,
+            taskId: cur.id,
             content,
             replyToId: replyTo?.id || '',
             replyToAuthor: replyTo?.author || '',
             replyToSnippet: replyTo?.snippet || '',
           },
+          { task: cur },
           { idempotent: true, timeoutMs: 25_000 },
         );
-        const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        const detRes = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
-          { taskId: selectedTask.id },
+          { taskId: cur.id },
+          { task: cur },
         );
         const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
         if (det?.id) {
-          setSelectedTask(det);
+          setSelectedTask(alignTaskDetailToLocalId(det, cur.id, cur.syncKey));
         } else if (res?.comment) {
           setSelectedTask(prev =>
             prev ? { ...prev, comments: [...(prev.comments || []), res.comment!] } : prev,
@@ -2859,54 +3649,60 @@ export default function App() {
         throw e;
       }
     },
-    [selectedTask],
+    [selectedTask, callSpaceRouted],
   );
 
   const handleEditTaskComment = useCallback(
     async (commentId: string, content: string) => {
       if (!clientRef.current || !selectedTask) return;
+      const cur = selectedTask;
       try {
-        const res = await clientRef.current.call<{ comment?: TaskCommentItem; notice?: string }>(
+        const res = await callSpaceRouted<{ comment?: TaskCommentItem; notice?: string }>(
           'mobile.editTaskComment',
-          { taskId: selectedTask.id, commentId, content },
+          { taskId: cur.id, commentId, content },
+          { task: cur },
           { idempotent: true, timeoutMs: 25_000 },
         );
-        const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        const detRes = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
-          { taskId: selectedTask.id },
+          { taskId: cur.id },
+          { task: cur },
         );
         const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
-        if (det?.id) setSelectedTask(det);
+        if (det?.id) setSelectedTask(alignTaskDetailToLocalId(det, cur.id, cur.syncKey));
         if (res?.notice) Alert.alert('提示', res.notice);
       } catch (e) {
         Alert.alert('修改评论失败', e instanceof Error ? e.message : String(e));
         throw e;
       }
     },
-    [selectedTask],
+    [selectedTask, callSpaceRouted],
   );
 
   const handleDeleteTaskComment = useCallback(
     async (commentId: string) => {
       if (!clientRef.current || !selectedTask) return;
+      const cur = selectedTask;
       try {
-        const res = await clientRef.current.call<{ notice?: string }>(
+        const res = await callSpaceRouted<{ notice?: string }>(
           'mobile.deleteTaskComment',
-          { taskId: selectedTask.id, commentId },
+          { taskId: cur.id, commentId },
+          { task: cur },
           { idempotent: true, timeoutMs: 25_000 },
         );
-        const detRes = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
+        const detRes = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
-          { taskId: selectedTask.id },
+          { taskId: cur.id },
+          { task: cur },
         );
         const det = (detRes as { task?: MobileTaskDetail })?.task || (detRes as MobileTaskDetail);
-        if (det?.id) setSelectedTask(det);
+        if (det?.id) setSelectedTask(alignTaskDetailToLocalId(det, cur.id, cur.syncKey));
         if (res?.notice) Alert.alert('提示', res.notice);
       } catch (e) {
         Alert.alert('删除评论失败', e instanceof Error ? e.message : String(e));
       }
     },
-    [selectedTask],
+    [selectedTask, callSpaceRouted],
   );
 
   const handleLoadDingTalkContext = useCallback(async (taskId: string) => {
@@ -3011,6 +3807,176 @@ export default function App() {
     }
   };
 
+  const handleOpenHostSwitcher = useCallback(() => setHostSheetOpen(true), []);
+
+  const handleOpenQuickCreate = useCallback((presetDue?: string) => {
+    setQuickCreatePresetDue(presetDue || '');
+    setQuickCreateOpen(true);
+  }, []);
+
+  const handleRefreshTasksScreen = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const hostId = activeHost?.hostId || '';
+      if (clientRef.current && hostId && connStateRef.current === 'connected') {
+        await refreshAllFromHost(clientRef.current, hostId);
+      } else {
+        await refreshTasksFromOfflineMailbox();
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }, [activeHost?.hostId, refreshAllFromHost, refreshTasksFromOfflineMailbox]);
+
+  const handleSyncSourcesScreen = useCallback(async () => {
+    const hostId = activeHost?.hostId || '';
+    if (!clientRef.current || !hostId) return;
+    setSyncingSources(true);
+    try {
+      await clientRef.current.call('mobile.syncSources', {});
+      await refreshAllFromHost(clientRef.current, hostId);
+    } finally {
+      setSyncingSources(false);
+    }
+  }, [activeHost?.hostId, refreshAllFromHost]);
+
+  const handleDispatchTasksFromList = useCallback((list: MobileTaskSummary[], stId?: string) => {
+    setDispatchStationId(stId);
+    setDispatchTargets(list);
+  }, []);
+
+  const handleQuickCloseTask = useCallback(
+    async (taskItem: MobileTaskSummary) => {
+      const sk = String(taskItem.syncKey || '').trim();
+      if (!clientRef.current || connStateRef.current !== 'connected') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        try {
+          await submitOfflineLedgerMutation({
+            action: 'mobile.closeTask',
+            payload: { taskId: taskItem.id, ...(sk ? { syncKey: sk } : {}) },
+            syncKey: sk || undefined,
+            ops: sk
+              ? [{ entityType: 'task', entityKey: sk, field: 'lifecycle_bundle', opKind: 'set', value: { st: 'done' }, nowMs }]
+              : undefined,
+            optimisticTasks: list =>
+              list.map(t => (t.id === taskItem.id ? { ...t, status: 'done' as const, updatedAt: nowIso } : t)),
+          });
+        } catch (e) {
+          Alert.alert('离线标记完成失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+      try {
+        await callSpaceRouted('mobile.closeTask', { taskId: taskItem.id }, { task: taskItem }, { idempotent: true });
+        if (activeHost?.hostId && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
+      } catch (e) {
+        Alert.alert('标记完成失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [activeHost?.hostId, callSpaceRouted, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
+  );
+
+  const handleQuickToggleShelve = useCallback(
+    async (taskItem: MobileTaskSummary) => {
+      const sk = String(taskItem.syncKey || '').trim();
+      const isShelved = taskItem.status === 'shelved';
+      const act = isShelved ? 'mobile.unshelveTask' : 'mobile.shelveTask';
+      if (!clientRef.current || connStateRef.current !== 'connected') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const nextSt = isShelved ? 'inbox' : 'shelved';
+        try {
+          await submitOfflineLedgerMutation({
+            action: act,
+            payload: { taskId: taskItem.id, ...(sk ? { syncKey: sk } : {}) },
+            syncKey: sk || undefined,
+            ops: sk
+              ? [{ entityType: 'task', entityKey: sk, field: 'lifecycle_bundle', opKind: 'set', value: { st: nextSt }, nowMs }]
+              : undefined,
+            optimisticTasks: list =>
+              list.map(t => (t.id === taskItem.id ? { ...t, status: nextSt, updatedAt: nowIso } : t)),
+          });
+        } catch (e) {
+          Alert.alert('离线操作失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+      try {
+        await callSpaceRouted(act, { taskId: taskItem.id }, { task: taskItem }, { idempotent: true });
+        if (activeHost?.hostId && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
+      } catch (e) {
+        Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [activeHost?.hostId, callSpaceRouted, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
+  );
+
+  const handleQuickTogglePin = useCallback(
+    async (taskItem: MobileTaskSummary) => {
+      const sk = String(taskItem.syncKey || '').trim();
+      if (!clientRef.current || connStateRef.current !== 'connected') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const nextPinned = !Boolean(taskItem.pinned);
+        try {
+          await submitOfflineLedgerMutation({
+            action: 'mobile.togglePinTask',
+            payload: { taskId: taskItem.id, ...(sk ? { syncKey: sk } : {}) },
+            syncKey: sk || undefined,
+            ops: sk
+              ? [{ entityType: 'task', entityKey: sk, field: 'pinned', opKind: 'set', value: nextPinned, nowMs }]
+              : undefined,
+            optimisticTasks: list =>
+              list.map(t => (t.id === taskItem.id ? { ...t, pinned: nextPinned, updatedAt: nowIso } : t)),
+          });
+        } catch (e) {
+          Alert.alert('离线置顶失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+      try {
+        await callSpaceRouted('mobile.togglePinTask', { taskId: taskItem.id }, { task: taskItem }, { idempotent: true });
+        if (activeHost?.hostId && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
+      } catch (e) {
+        Alert.alert('置顶失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [activeHost?.hostId, callSpaceRouted, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
+  );
+
+  const handleQuickReopenTask = useCallback(
+    async (taskItem: MobileTaskSummary) => {
+      const sk = String(taskItem.syncKey || '').trim();
+      if (!clientRef.current || connStateRef.current !== 'connected') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        try {
+          await submitOfflineLedgerMutation({
+            action: 'mobile.reopenTask',
+            payload: { taskId: taskItem.id, ...(sk ? { syncKey: sk } : {}) },
+            syncKey: sk || undefined,
+            ops: sk
+              ? [{ entityType: 'task', entityKey: sk, field: 'lifecycle_bundle', opKind: 'set', value: { st: 'inbox' }, nowMs }]
+              : undefined,
+            optimisticTasks: list =>
+              list.map(t => (t.id === taskItem.id ? { ...t, status: 'inbox' as const, updatedAt: nowIso } : t)),
+          });
+        } catch (e) {
+          Alert.alert('离线重新打开失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+      try {
+        await callSpaceRouted('mobile.reopenTask', { taskId: taskItem.id }, { task: taskItem }, { idempotent: true });
+        if (activeHost?.hostId && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
+      } catch (e) {
+        Alert.alert('重新打开失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [activeHost?.hostId, callSpaceRouted, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
+  );
+
   const devicePubFp = identity ? pubKeyFingerprint(identity.pub) : '';
   const showWelcome = Boolean(identity) && !pairOpen && hosts.length === 0;
   const showScanner = Boolean(identity) && pairOpen;
@@ -3018,15 +3984,18 @@ export default function App() {
   const openTaskById = useCallback(
     async (taskId: string, fallbackTitle?: string) => {
       if (!taskId) return;
-      const hit = tasks.find(x => x.id === taskId);
+      const hit = tasksRef.current.find(x => x.id === taskId);
       if (hit) {
         await openTaskDetail(hit);
         return;
       }
-      if (!clientRef.current || conn.state !== 'connected') {
+      if (!clientRef.current || connStateRef.current !== 'connected') {
         Alert.alert('暂无法打开任务', '桌面端未在线，无法拉取该任务详情。');
         return;
       }
+      const reqSeq = ++detailReqSeqRef.current;
+      const reqTaskId = taskId;
+      selectedTaskIdRef.current = reqTaskId;
       setSelectedTask({
         id: taskId,
         title: fallbackTitle || '正在加载任务详情…',
@@ -3041,6 +4010,7 @@ export default function App() {
           'mobile.getTaskDetail',
           { taskId },
         );
+        if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
         const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
         if (det?.id) {
           setSelectedTask(det);
@@ -3061,6 +4031,7 @@ export default function App() {
               { timeoutMs: 8000 },
             )
               .then(sr => {
+                if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
                 applyTaskScreenResponse(det.id, sr);
               })
               .catch(() => {});
@@ -3070,11 +4041,12 @@ export default function App() {
           Alert.alert('未找到关联任务', '该执行记录对应的任务可能已被删除或归档。');
         }
       } catch (err) {
+        if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
         setSelectedTask(null);
         Alert.alert('打开任务失败', err instanceof Error ? err.message : String(err));
       }
     },
-    [tasks, conn.state],
+    [openTaskDetail, callSpaceRouted, applyTaskScreenResponse],
   );
 
   const reloadSelectedTaskDetail = useCallback(
@@ -3497,7 +4469,7 @@ export default function App() {
           <CodeReviewDetailScreen
             theme={theme}
             item={selectedCR}
-            repos={bootstrap?.repos || []}
+            repos={bootstrap?.repos || EMPTY_REPOS}
             online={conn.state === 'connected'}
             diffText={crDiffText}
             diffError={crDiffError}
@@ -3636,86 +4608,27 @@ export default function App() {
                   syncSpace={bootstrap?.syncSpace || null}
                   conn={conn}
                   tasks={tasks}
-                  stations={bootstrap?.stations || []}
+                  stations={bootstrap?.stations || EMPTY_STATIONS}
                   cachedAt={cachedAt}
                   pendingOutboxCount={pendingOutboxCount}
                   offlineMailboxMode={offlineMailboxMode}
                   refreshing={refreshing}
                   syncingSources={syncingSources}
-                  onOpenHostSwitcher={() => setHostSheetOpen(true)}
+                  onOpenHostSwitcher={handleOpenHostSwitcher}
                   navSignal={tasksNavSignal}
-                  onOpenQuickCreate={presetDue => {
-                    setQuickCreatePresetDue(presetDue || '');
-                    setQuickCreateOpen(true);
-                  }}
-                  onRefresh={async () => {
-                    setRefreshing(true);
-                    try {
-                      if (clientRef.current && activeHost && conn.state === 'connected') {
-                        await refreshAllFromHost(clientRef.current, activeHost.hostId);
-                      } else {
-                        await refreshTasksFromOfflineMailbox();
-                      }
-                    } finally {
-                      setRefreshing(false);
-                    }
-                  }}
-                  onSyncSources={async () => {
-                    if (!clientRef.current || !activeHost) return;
-                    setSyncingSources(true);
-                    try {
-                      await clientRef.current.call('mobile.syncSources', {});
-                      await refreshAllFromHost(clientRef.current, activeHost.hostId);
-                    } finally {
-                      setSyncingSources(false);
-                    }
-                  }}
+                  onOpenQuickCreate={handleOpenQuickCreate}
+                  onRefresh={handleRefreshTasksScreen}
+                  onSyncSources={handleSyncSourcesScreen}
                   onSelectTask={openTaskDetail}
-                  onDispatchTasks={(list, stId) => {
-                    setDispatchStationId(stId);
-                    setDispatchTargets(list);
-                  }}
+                  onDispatchTasks={handleDispatchTasksFromList}
                   onPostponeTasks={handlePostponeTasks}
                   onBatchSetDue={handleBatchSetDue}
                   onBatchSetPriority={handleBatchSetPriority}
                   onBatchCompleteTasks={handleBatchCompleteTasks}
-                  onQuickCloseTask={async taskItem => {
-                    if (!clientRef.current) return;
-                    try {
-                      await clientRef.current.call('mobile.closeTask', { taskId: taskItem.id }, { idempotent: true });
-                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
-                    } catch (e) {
-                      Alert.alert('标记完成失败', e instanceof Error ? e.message : String(e));
-                    }
-                  }}
-                  onQuickToggleShelve={async taskItem => {
-                    if (!clientRef.current) return;
-                    try {
-                      const act = taskItem.status === 'shelved' ? 'mobile.unshelveTask' : 'mobile.shelveTask';
-                      await clientRef.current.call(act, { taskId: taskItem.id }, { idempotent: true });
-                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
-                    } catch (e) {
-                      Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
-                    }
-                  }}
-                  onQuickTogglePin={async taskItem => {
-                    if (!clientRef.current) return;
-                    try {
-                      await clientRef.current.call('mobile.togglePinTask', { taskId: taskItem.id }, { idempotent: true });
-                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
-                    } catch (e) {
-                      Alert.alert('置顶失败', e instanceof Error ? e.message : String(e));
-                    }
-                  }}
-                  onQuickReopenTask={async taskItem => {
-                    if (!clientRef.current) return;
-                    try {
-                      await clientRef.current.call('mobile.reopenTask', { taskId: taskItem.id }, { idempotent: true });
-                      if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
-                    } catch (e) {
-                      Alert.alert('重新打开失败', e instanceof Error ? e.message : String(e));
-                    }
-                  }}
+                  onQuickCloseTask={handleQuickCloseTask}
+                  onQuickToggleShelve={handleQuickToggleShelve}
+                  onQuickTogglePin={handleQuickTogglePin}
+                  onQuickReopenTask={handleQuickReopenTask}
                   onReconnect={handleManualReconnect}
                 />
               )}
@@ -3727,7 +4640,7 @@ export default function App() {
                   splitJobs={splitJobs}
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
-                  hasRepos={Boolean((bootstrap?.repos || []).length > 0 || bootstrap?.defaultWorkspace)}
+                  hasRepos={Boolean((bootstrap?.repos || EMPTY_REPOS).length > 0 || bootstrap?.defaultWorkspace)}
                   openingTaskId={openingSplitTaskId}
                   onRefresh={async () => {
                     if (!clientRef.current || !activeHost) return;
@@ -3834,8 +4747,8 @@ export default function App() {
                   rules={automations}
                   runs={automationRuns}
                   templates={automationTemplates}
-                  stations={bootstrap?.stations || []}
-                  repos={bootstrap?.repos || []}
+                  stations={bootstrap?.stations || EMPTY_STATIONS}
+                  repos={bootstrap?.repos || EMPTY_REPOS}
                   dingTalkSuggestions={Array.from(
                     new Set([
                       ...(bootstrap?.dingTalkWatchGroups || []),
@@ -3934,7 +4847,7 @@ export default function App() {
                 <CodeReviewScreen
                   theme={theme}
                   items={codeReviews}
-                  repos={bootstrap?.repos || []}
+                  repos={bootstrap?.repos || EMPTY_REPOS}
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
                   onSync={async () => {
@@ -4228,8 +5141,8 @@ export default function App() {
             visible={splitModalOpen && (splitTargetTask || selectedTask) !== null}
             theme={theme}
             task={splitTargetTask || selectedTask}
-            stations={bootstrap?.stations || []}
-            repos={bootstrap?.repos || []}
+            stations={bootstrap?.stations || EMPTY_STATIONS}
+            repos={bootstrap?.repos || EMPTY_REPOS}
             splitRoles={bootstrap?.splitRoles}
             onSplitRolesUpdated={roles =>
               setBootstrap(prev => (prev ? { ...prev, splitRoles: roles } : prev))
@@ -4345,8 +5258,8 @@ export default function App() {
             visible={chatOpen}
             theme={theme}
             online={conn.state === 'connected'}
-            stations={bootstrap?.stations || []}
-            repos={bootstrap?.repos || []}
+            stations={bootstrap?.stations || EMPTY_STATIONS}
+            repos={bootstrap?.repos || EMPTY_REPOS}
             contextRefSuggestion={
               selectedTask
                 ? {

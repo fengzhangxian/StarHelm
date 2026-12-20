@@ -1,13 +1,16 @@
 import { deriveHostId } from '../crypto/e2ee';
 import {
+  enqueuePendingOutbox,
   getOrCreateDeviceIdentity,
   loadActiveHostId,
   loadHostCache,
+  loadMailboxCursorCache,
   loadOfflineMailboxConfig,
   loadPairedHosts,
   loadPendingOutbox,
   removePendingOutbox,
   saveHostCache,
+  saveMailboxCursorCache,
   upsertPairedHost,
 } from '../storage/store';
 import { ConnectClient } from '../transport/client';
@@ -15,7 +18,11 @@ import { OfflineMailboxClient } from '../transport/mailboxSync';
 import { buildSpaceFailoverOrder, drainPendingOutbox } from '../transport/spaceRouter';
 import type { MobileTaskSummary, PairedHostRecord, RouteCandidate } from '../types';
 import { setDynamicStatutoryDays } from '../utils/lunar';
-import { drainWidgetAndOfflineQueues, syncTasksToHomeWidget } from './widgetSync';
+import {
+  drainWidgetAndOfflineQueues,
+  drainWidgetQueuesToOfflineMailbox,
+  syncTasksToHomeWidget,
+} from './widgetSync';
 
 export const WIDGET_SYNC_HEADLESS_TASK = 'StarHelmWidgetSyncTask';
 
@@ -42,6 +49,7 @@ async function syncFromSingleHost(
   primaryHostId: string,
   identity: Awaited<ReturnType<typeof getOrCreateDeviceIdentity>>,
   reason: string,
+  connectTimeoutMs = 8000,
 ): Promise<boolean> {
   const client = new ConnectClient({
     host,
@@ -54,7 +62,7 @@ async function syncFromSingleHost(
   });
 
   try {
-    await withTimeout(client.connect({ silent: true }), 9000, `widget-sync-connect(${reason}:${host.hostId})`);
+    await withTimeout(client.connect({ silent: true }), connectTimeoutMs, `widget-sync-connect(${reason}:${host.hostId})`);
     const cached = await loadHostCache(host.hostId).catch(() => null);
     const cachedStations = cached?.bootstrap?.stations;
     const cachedHolidays = cached?.bootstrap?.calendarHolidays;
@@ -115,13 +123,20 @@ async function runSyncOnce(reason: string): Promise<void> {
   const primary = candidates[0];
   const identity = await getOrCreateDeviceIdentity();
 
-  // Multi-host failover: try primary host first, then automatically fall back to remaining space peers
+  // Multi-host failover: cap combined offline-host connect attempts to 18s so the blind mailbox
+  // fallback always retains a full 45s+ budget inside the 65s WorkManager HeadlessJS timeout.
+  const HOST_FAILOVER_CONNECT_BUDGET_MS = 18_000;
+  const failoverStartedAt = Date.now();
   for (const host of candidates) {
-    const ok = await syncFromSingleHost(host, primary.hostId, identity, reason);
+    const remaining = HOST_FAILOVER_CONNECT_BUDGET_MS - (Date.now() - failoverStartedAt);
+    if (remaining < 2500) break;
+    const ok = await syncFromSingleHost(host, primary.hostId, identity, reason, Math.min(8000, remaining));
     if (ok) return;
   }
 
-  // P3 opt-in fallback when ALL desktop hosts in the space are offline: read latest snapshot directly from blind mailbox
+  // P3 opt-in fallback when ALL desktop hosts in the space are offline:
+  // 1) Drain native widget creates & actions into blind OfflineMailboxClient FIRST
+  // 2) Pull latest snapshot + incremental ops from blind mailbox with persisted cursor cache
   try {
     const mbCfg = await loadOfflineMailboxConfig();
     if (mbCfg?.enabled && mbCfg.epochKeyB64 && (!primary.spaceId || mbCfg.spaceId === primary.spaceId)) {
@@ -135,13 +150,46 @@ async function runSyncOnce(reason: string): Promise<void> {
         devicePub: identity.pub,
         devicePubB64: identity.pubB64,
       });
+      const primaryCache = await loadHostCache(primary.hostId).catch(() => null);
+      const primaryStations = primaryCache?.bootstrap?.stations;
+      const defaultStationId = primaryStations?.find(s => s.ready)?.id;
+
+      await withTimeout(
+        drainWidgetQueuesToOfflineMailbox(mailbox, {
+          cachedTasks: primaryCache?.tasks,
+          defaultStationId,
+          onDispatchFollowup: async ({ syncKey, stationId, clientRequestId }) => {
+            await enqueuePendingOutbox({
+              clientRequestId,
+              action: 'mobile.dispatchTask',
+              syncKey,
+              payload: {
+                taskId: syncKey,
+                syncKey,
+                ...(stationId ? { stationId } : {}),
+              },
+              spaceId: primary.spaceId,
+              createdAt: Date.now(),
+            });
+          },
+        }),
+        15_000,
+        'widget-sync-mailbox-drain',
+      ).catch(() => {});
+
+      const cursorKey = `${effectiveCfg.spaceId || primary.spaceId || primary.hostId}:${effectiveCfg.epoch}:${effectiveCfg.mailboxKind}`;
+      const cursorCache = await loadMailboxCursorCache(cursorKey).catch(() => null);
       const snap = await withTimeout(
-        mailbox.fetchLatestTasksFromSnapshots(),
-        10_000,
+        mailbox.fetchSnapshotTasks({
+          cache: cursorCache,
+          onCacheUpdate: async nextCache => {
+            await saveMailboxCursorCache(cursorKey, nextCache).catch(() => {});
+          },
+        }),
+        25_000,
         'widget-sync-mailbox',
       );
       if (snap.tasks.length > 0) {
-        const primaryCache = await loadHostCache(primary.hostId).catch(() => null);
         const primaryHolidays = primaryCache?.bootstrap?.calendarHolidays;
         if (primaryHolidays) {
           setDynamicStatutoryDays(primaryHolidays);
@@ -149,7 +197,7 @@ async function runSyncOnce(reason: string): Promise<void> {
         await Promise.all([
           syncTasksToHomeWidget(
             snap.tasks,
-            primaryCache?.bootstrap?.stations,
+            primaryStations,
             primaryHolidays ? { holidays: primaryHolidays } : undefined,
           ),
           saveHostCache(primary.hostId, { tasks: snap.tasks }).catch(() => {}),
@@ -161,12 +209,23 @@ async function runSyncOnce(reason: string): Promise<void> {
   }
 }
 
+let pendingResyncReason: string | null = null;
+
 export async function runWidgetBackgroundSync(taskData?: { reason?: string }): Promise<void> {
   const reason = String(taskData?.reason || 'background');
   if (inFlightSync) {
+    // Remember the latest mid-flight trigger (e.g. a widget_action tap) so it runs once right after.
+    pendingResyncReason = reason;
     return inFlightSync;
   }
-  const job = runSyncOnce(reason).finally(() => {
+  const job = (async () => {
+    await runSyncOnce(reason);
+    if (pendingResyncReason) {
+      const followUp = pendingResyncReason;
+      pendingResyncReason = null;
+      await runSyncOnce(followUp);
+    }
+  })().finally(() => {
     if (inFlightSync === job) {
       inFlightSync = null;
     }

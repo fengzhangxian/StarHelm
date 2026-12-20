@@ -1639,6 +1639,9 @@ func TestCrossPCMobileAlertRelayWhenOriginConnectOffAndSingleFallbackPush(t *tes
 	// Boot Desktop B and Desktop C with Connect ON + webhook push configured.
 	stB, mgrB, _ := mustOpenConnectManager(t, "Desktop-B", "", nil, nil)
 	stC, mgrC, _ := mustOpenConnectManager(t, "Desktop-C", "", nil, nil)
+	testWH, _ := relay.NewPushDispatcher(relay.PushConfig{AllowPrivateWebhooks: true})
+	mgrB.webhook = testWH
+	mgrC.webhook = testWH
 	for _, st := range []*store.Store{stB, stC} {
 		_, _ = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
 			cc := s.EffectiveConnectConfig()

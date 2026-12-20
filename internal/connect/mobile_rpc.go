@@ -49,6 +49,21 @@ type RPCDispatcher func(ctx context.Context, action string, raw json.RawMessage)
 // SnapshotProvider returns the latest lightweight desktop snapshot for mobile adaptation.
 type SnapshotProvider func(ctx context.Context) (domain.Snapshot, error)
 
+// BootstrapMeta holds lightweight desktop metadata needed by mobile.bootstrap and
+// mobile.listTasks without hydrating full task snapshots.
+type BootstrapMeta struct {
+	Settings        domain.AppSettings
+	HasSettings     bool
+	Stations        []domain.StationProbe
+	CodeReviewStats *domain.CodeReviewSummaryStats
+	YunxiaoUserID   string
+	YunxiaoUserName string
+	DWSStatus       *domain.DWSStatus
+}
+
+// BootstrapMetaProvider returns lightweight metadata without invoking full Snapshot().
+type BootstrapMetaProvider func(ctx context.Context) (BootstrapMeta, error)
+
 // mobileAllowedActions defines the strict positive allowlist of RPC actions mobile clients may invoke.
 // High-risk desktop-only actions (saveSettings, confirmQuit, relaunchElevated, installOrUpdateStation,
 // deleteTasks, openFolder, etc.) are intentionally excluded and rejected with 403 forbidden_rpc.
@@ -422,7 +437,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		resp := m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 		// Guard against oversized >2.8MB dataUrl responses on previewInlineImage/previewSourceMedia (auto-retry thumb=true)
 		if resp.OK && (desktopAct == "previewInlineImage" || desktopAct == "previewSourceMedia") {
-			if encoded, err := json.Marshal(resp.Data); err == nil && len(encoded) > 2_800_000 {
+			if isPreviewPayloadOversized(resp.Data, 2_800_000) {
 				var mp map[string]any
 				if json.Unmarshal(raw, &mp) == nil && mp != nil && mp["thumb"] != true {
 					mp["thumb"] = true
@@ -449,14 +464,15 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.deleteAutomation", "mobile.toggleAutomation", "mobile.runAutomationNow",
 		"mobile.listAutomationRuns", "mobile.deleteAutomationRun", "mobile.clearAutomationRuns",
 		"mobile.testAutomationCallback", "mobile.generateAutomationDraft", "mobile.cancelAutomationDraft",
-		"mobile.listChatSessions", "mobile.getChatSession", "mobile.createChatSession",
-		"mobile.updateChatSession", "mobile.deleteChatSession",
-		"mobile.stopChatTurn", "mobile.regenerateChatMessage", "mobile.editAndResendChatMessage",
-		"mobile.updateChatQueuedMessage", "mobile.removeChatQueuedMessage", "mobile.reorderChatQueuedMessages",
-		"mobile.clearChatQueuedMessages", "mobile.sendChatQueuedMessageNow",
-		"mobile.searchChatRefs", "mobile.convertChatToTask":
+		"mobile.listChatSessions", "mobile.createChatSession", "mobile.searchChatRefs":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+	case "mobile.getChatSession", "mobile.updateChatSession", "mobile.deleteChatSession",
+		"mobile.stopChatTurn", "mobile.regenerateChatMessage", "mobile.editAndResendChatMessage",
+		"mobile.updateChatQueuedMessage", "mobile.removeChatQueuedMessage", "mobile.reorderChatQueuedMessages",
+		"mobile.clearChatQueuedMessages", "mobile.sendChatQueuedMessageNow", "mobile.convertChatToTask":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadChatSessionIDBySyncKey(ctx, raw), false)
 	case "mobile.sendChatMessage":
 		return m.handleMobileSendChatMessage(ctx, raw)
 	case "mobile.fetchTaskMeta", "mobile.parseQuickCapture",
@@ -506,7 +522,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		rewritten := m.rewritePayloadTaskIDBySyncKey(ctx, raw)
 		resp := m.forwardDesktopRPC(ctx, "previewSourceMedia", rewritten, false)
 		if resp.OK {
-			if encoded, err := json.Marshal(resp.Data); err == nil && len(encoded) > 2_800_000 {
+			if isPreviewPayloadOversized(resp.Data, 2_800_000) {
 				var mp map[string]any
 				if json.Unmarshal(rewritten, &mp) == nil && mp != nil && mp["thumb"] != true {
 					mp["thumb"] = true
@@ -568,6 +584,46 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 	return m.forwardDesktopRPC(ctx, target, m.rewritePayloadTaskIDBySyncKey(ctx, raw), true)
 }
 
+// isPreviewPayloadOversized avoids double json.Marshal on multi-MB base64 dataUrl preview responses
+// by inspecting string payload lengths directly when the response is a map.
+func isPreviewPayloadOversized(data any, maxBytes int) bool {
+	if data == nil {
+		return false
+	}
+	switch v := data.(type) {
+	case map[string]any:
+		totalStrings := 0
+		hasDataURL := false
+		for k, val := range v {
+			if s, ok := val.(string); ok {
+				if k == "dataUrl" {
+					hasDataURL = true
+				}
+				totalStrings += len(s)
+				if totalStrings > maxBytes {
+					return true
+				}
+			}
+		}
+		if hasDataURL && totalStrings <= maxBytes-16384 {
+			return false
+		}
+	case map[string]string:
+		totalStrings := 0
+		for _, s := range v {
+			totalStrings += len(s)
+			if totalStrings > maxBytes {
+				return true
+			}
+		}
+		if totalStrings <= maxBytes-16384 {
+			return false
+		}
+	}
+	encoded, err := json.Marshal(data)
+	return err == nil && len(encoded) > maxBytes
+}
+
 func injectCreateTaskSyncKeyFromReqID(raw json.RawMessage, reqID string) json.RawMessage {
 	reqID = strings.TrimSpace(reqID)
 	if reqID == "" {
@@ -621,11 +677,20 @@ func (m *Manager) handleMobileCreateTask(ctx context.Context, raw json.RawMessag
 		}
 	}
 	var beforeIDs map[string]bool
-	if m.snapFn != nil {
-		if snap0, err := m.snapFn(ctx); err == nil {
-			beforeIDs = make(map[string]bool, len(snap0.Tasks))
-			for _, tk := range snap0.Tasks {
-				beforeIDs[tk.ID] = true
+	if syncKey == "" {
+		if m.store != nil {
+			if lightTasks, lErr := m.store.ListTasksLight(ctx); lErr == nil {
+				beforeIDs = make(map[string]bool, len(lightTasks))
+				for _, tk := range lightTasks {
+					beforeIDs[tk.ID] = true
+				}
+			}
+		} else if m.snapFn != nil {
+			if snap0, err := m.snapFn(ctx); err == nil {
+				beforeIDs = make(map[string]bool, len(snap0.Tasks))
+				for _, tk := range snap0.Tasks {
+					beforeIDs[tk.ID] = true
+				}
 			}
 		}
 	}
@@ -659,8 +724,10 @@ func (m *Manager) handleMobileCreateTask(ctx context.Context, raw json.RawMessag
 				}
 			}
 		} else if mp, ok := res.(map[string]any); ok {
-			if id, ok := mp["id"].(string); ok {
-				createdID = id
+			if id, ok := mp["id"].(string); ok && strings.TrimSpace(id) != "" {
+				createdID = strings.TrimSpace(id)
+			} else if id, ok := mp["taskId"].(string); ok && strings.TrimSpace(id) != "" {
+				createdID = strings.TrimSpace(id)
 			}
 		}
 	}
@@ -831,6 +898,7 @@ func (m *Manager) handleMobileSendDingTalkReply(ctx context.Context, raw json.Ra
 }
 
 func (m *Manager) handleMobileAttachImage(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	raw = m.rewritePayloadTaskIDBySyncKey(ctx, raw)
 	var p struct {
 		TaskID   string `json:"taskId"`
 		Name     string `json:"name"`
@@ -850,6 +918,7 @@ func (m *Manager) handleMobileAttachImage(ctx context.Context, raw json.RawMessa
 }
 
 func (m *Manager) handleMobileSendChatMessage(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	raw = m.rewritePayloadChatSessionIDBySyncKey(ctx, raw)
 	var p domain.SendChatMessageRequest
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
@@ -993,8 +1062,11 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		if previewURL == "" && strings.HasPrefix(strings.ToLower(sm.RemoteURL), "http") && kind == "image" && !isAuthGatedPreviewURL(sm.RemoteURL) {
 			previewURL = strings.TrimSpace(sm.RemoteURL)
 		}
-		// Keep summary payload lean: skip huge inline base64 previews over 180KB
-		if len(previewURL) > 180000 {
+		// Keep list summary payload lean: omit large inline data: base64 previews (>16KB);
+		// mobile fetches full media on demand via mobile.previewSourceMedia.
+		if strings.HasPrefix(strings.ToLower(previewURL), "data:") && len(previewURL) > 16*1024 {
+			previewURL = ""
+		} else if len(previewURL) > 180000 {
 			previewURL = ""
 		}
 		widgetAtts = append(widgetAtts, MobileWidgetAttachment{
@@ -1074,20 +1146,62 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 }
 
 func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.MobileRPCResponse {
-	if m.snapFn == nil {
-		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面快照服务未就绪"}
+	m.mu.RLock()
+	metaFn := m.bootstrapMetaFn
+	hostID := m.hostID
+	hostName := m.hostName
+	m.mu.RUnlock()
+
+	var (
+		settings        domain.AppSettings
+		rawStations     []domain.StationProbe
+		codeReviewStats *domain.CodeReviewSummaryStats
+		yunxiaoUserID   string
+		yunxiaoUserName string
+		dwsStatus       *domain.DWSStatus
+	)
+	if metaFn != nil {
+		meta, err := metaFn(ctx)
+		if err != nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+		}
+		if meta.HasSettings {
+			settings = meta.Settings
+		} else if m.store != nil {
+			loaded, sErr := m.store.LoadSettings(ctx)
+			if sErr != nil {
+				return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: sErr.Error()}
+			}
+			settings = loaded
+		}
+		rawStations = meta.Stations
+		codeReviewStats = meta.CodeReviewStats
+		yunxiaoUserID = meta.YunxiaoUserID
+		yunxiaoUserName = meta.YunxiaoUserName
+		dwsStatus = meta.DWSStatus
+	} else {
+		if m.snapFn == nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面快照服务未就绪"}
+		}
+		snap, err := m.snapFn(ctx)
+		if err != nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+		}
+		settings = snap.Settings
+		rawStations = snap.Stations
+		codeReviewStats = snap.CodeReviewStats
+		yunxiaoUserID = snap.YunxiaoUserID
+		yunxiaoUserName = snap.YunxiaoUserName
+		dwsStatus = snap.DWSStatus
 	}
-	snap, err := m.snapFn(ctx)
-	if err != nil {
-		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
-	}
-	stations := make([]MobileStationOption, 0, len(snap.Stations))
-	for _, st := range snap.Stations {
+
+	stations := make([]MobileStationOption, 0, len(rawStations))
+	for _, st := range rawStations {
 		if !st.Ready {
 			continue
 		}
 		defModel := ""
-		if ov, ok := snap.Settings.StationOverrides[st.ID]; ok {
+		if ov, ok := settings.StationOverrides[st.ID]; ok {
 			defModel = ov.DefaultModel
 		}
 		stations = append(stations, MobileStationOption{
@@ -1099,66 +1213,105 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			SubAgents:       st.SubAgents,
 		})
 	}
-	m.mu.RLock()
-	hostID := m.hostID
-	hostName := m.hostName
-	m.mu.RUnlock()
 
 	dwsReady := false
 	dwsReason := ""
-	if snap.DWSStatus != nil {
-		dwsReady = snap.DWSStatus.Ready
-		dwsReason = snap.DWSStatus.Reason
+	if dwsStatus != nil {
+		dwsReady = dwsStatus.Ready
+		dwsReason = dwsStatus.Reason
 	}
 
-	var calHolidays map[string]string
-	if m.store != nil {
-		if rawHol, hErr := m.store.GetKV(ctx, holidays.KVKey); hErr == nil && strings.TrimSpace(rawHol) != "" {
-			doc := holidays.ParseCacheDocument(rawHol)
-			calHolidays = holidays.EffectiveDays(&doc)
-		}
-	}
-	if len(calHolidays) == 0 {
-		calHolidays = holidays.BuiltinStatutoryDays()
-	}
+	calHolidays := m.cachedCalendarHolidays(ctx)
 
 	return connectproto.MobileRPCResponse{
 		OK: true,
 		Data: MobileBootstrapData{
-			HostID:              hostID,
-			HostName:            hostName,
-			CodeReviewEnabled:   snap.Settings.EffectiveFeatures().CodeReview,
-			CodeReviewStats:     snap.CodeReviewStats,
-			DefaultWorkspace:    snap.Settings.DefaultWorkspace,
-			Repos:               snap.Settings.Repos,
-			Stations:            stations,
-			SplitRoles:          snap.Settings.EffectiveSplitRoles(),
-			SplitMemberProfiles: snap.Settings.EffectiveSplitMemberProfiles(),
-			SplitMaxConcurrency:  snap.Settings.SplitMaxConcurrency,
-			SplitAmbiguityPolicy: snap.Settings.SplitAmbiguityPolicy,
-			DingTalkWatchGroups: snap.Settings.DingTalkWatchGroups,
-			YunxiaoUserID:       snap.YunxiaoUserID,
-			YunxiaoUserName:     snap.YunxiaoUserName,
-			DWSReady:            dwsReady,
-			DWSReason:           dwsReason,
-			SyncSpace:           m.buildMobileSyncSpace(ctx),
-			CalendarHolidays:    calHolidays,
-			ServerTimeMs:        m.nowMs(),
+			HostID:               hostID,
+			HostName:             hostName,
+			CodeReviewEnabled:    settings.EffectiveFeatures().CodeReview,
+			CodeReviewStats:      codeReviewStats,
+			DefaultWorkspace:     settings.DefaultWorkspace,
+			Repos:                settings.Repos,
+			Stations:             stations,
+			SplitRoles:           settings.EffectiveSplitRoles(),
+			SplitMemberProfiles:  settings.EffectiveSplitMemberProfiles(),
+			SplitMaxConcurrency:  settings.SplitMaxConcurrency,
+			SplitAmbiguityPolicy: settings.SplitAmbiguityPolicy,
+			DingTalkWatchGroups:  settings.DingTalkWatchGroups,
+			YunxiaoUserID:        yunxiaoUserID,
+			YunxiaoUserName:      yunxiaoUserName,
+			DWSReady:             dwsReady,
+			DWSReason:            dwsReason,
+			SyncSpace:            m.buildMobileSyncSpace(ctx),
+			CalendarHolidays:     calHolidays,
+			ServerTimeMs:         m.nowMs(),
 		},
 	}
 }
 
+func (m *Manager) cachedCalendarHolidays(ctx context.Context) map[string]string {
+	if m.store != nil {
+		if rawHol, hErr := m.store.GetKV(ctx, holidays.KVKey); hErr == nil && strings.TrimSpace(rawHol) != "" {
+			m.holidaysCacheMu.RLock()
+			if m.holidaysRawKV == rawHol && len(m.holidaysParsed) > 0 {
+				cached := m.holidaysParsed
+				m.holidaysCacheMu.RUnlock()
+				return cached
+			}
+			m.holidaysCacheMu.RUnlock()
+
+			doc := holidays.ParseCacheDocument(rawHol)
+			parsed := holidays.EffectiveDays(&doc)
+			if len(parsed) > 0 {
+				m.holidaysCacheMu.Lock()
+				m.holidaysRawKV = rawHol
+				m.holidaysParsed = parsed
+				m.holidaysCacheMu.Unlock()
+				return parsed
+			}
+		}
+	}
+	return holidays.BuiltinStatutoryDays()
+}
+
 func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.MobileRPCResponse {
-	if m.snapFn == nil {
-		return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面快照服务未就绪"}
+	type mobileTaskLister interface {
+		ListTasksForMobile(ctx context.Context) ([]domain.Task, error)
 	}
-	snap, err := m.snapFn(ctx)
-	if err != nil {
-		return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+	m.mu.RLock()
+	metaFn := m.bootstrapMetaFn
+	m.mu.RUnlock()
+
+	var (
+		tasks           []domain.Task
+		codeReviewStats *domain.CodeReviewSummaryStats
+		err             error
+	)
+	if lister, ok := any(m.store).(mobileTaskLister); ok && m.store != nil && (metaFn != nil || m.snapFn == nil) {
+		tasks, err = lister.ListTasksForMobile(ctx)
+		if err != nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+		}
+		if metaFn != nil {
+			if meta, mErr := metaFn(ctx); mErr == nil {
+				codeReviewStats = meta.CodeReviewStats
+			}
+		}
+	} else {
+		if m.snapFn == nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "桌面快照服务未就绪"}
+		}
+		snap, sErr := m.snapFn(ctx)
+		if sErr != nil {
+			return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: sErr.Error()}
+		}
+		tasks = snap.Tasks
+		codeReviewStats = snap.CodeReviewStats
 	}
+
 	splitChildLocalIDs := make(map[string]bool)
 	splitChildYxIDs := make(map[string]bool)
-	for _, t := range snap.Tasks {
+	for _, t := range tasks {
 		for _, ch := range t.SplitChildren {
 			if id := strings.TrimSpace(ch.LocalTaskID); id != "" {
 				splitChildLocalIDs[id] = true
@@ -1168,8 +1321,8 @@ func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.Mobile
 			}
 		}
 	}
-	items := make([]MobileTaskSummary, 0, len(snap.Tasks))
-	for _, t := range snap.Tasks {
+	items := make([]MobileTaskSummary, 0, len(tasks))
+	for _, t := range tasks {
 		if t.ManuallyArchived {
 			continue
 		}
@@ -1201,7 +1354,7 @@ func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.Mobile
 		OK: true,
 		Data: map[string]any{
 			"tasks":           items,
-			"codeReviewStats": snap.CodeReviewStats,
+			"codeReviewStats": codeReviewStats,
 			"serverTimeMs":    m.nowMs(),
 		},
 	}
@@ -1387,30 +1540,24 @@ func (m *Manager) handleMobileGetSyncSpace(ctx context.Context) connectproto.Mob
 func (m *Manager) resolveTaskIDFromPayload(ctx context.Context, taskID, syncKey string) string {
 	taskID = strings.TrimSpace(taskID)
 	syncKey = strings.TrimSpace(syncKey)
-	if syncKey != "" && m.store != nil {
-		if id, err := m.store.ResolveTaskIDBySyncKey(ctx, syncKey); err == nil && strings.TrimSpace(id) != "" {
-			return strings.TrimSpace(id)
+	if syncKey == "" || m.store == nil {
+		return taskID
+	}
+	var localSK string
+	if taskID != "" {
+		if sk, err := m.store.ResolveSyncKeyByTaskID(ctx, taskID); err == nil {
+			localSK = strings.TrimSpace(sk)
+			if localSK != "" && strings.EqualFold(localSK, syncKey) {
+				return taskID
+			}
 		}
 	}
-	if taskID != "" {
-		if m.store == nil {
-			return taskID
-		}
-		if t, err := m.store.GetTask(ctx, taskID); err == nil && t != nil {
-			if syncKey != "" {
-				localSK := strings.TrimSpace(t.SyncKey)
-				if localSK == "" {
-					if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, taskID); sErr == nil {
-						localSK = strings.TrimSpace(sk)
-					}
-				}
-				if localSK != "" && !strings.EqualFold(localSK, syncKey) {
-					// Reject ID collision when the local task explicitly belongs to a different syncKey.
-					return ""
-				}
-			}
-			return taskID
-		}
+	if id, err := m.store.ResolveTaskIDBySyncKey(ctx, syncKey); err == nil && strings.TrimSpace(id) != "" {
+		return strings.TrimSpace(id)
+	}
+	if taskID != "" && localSK != "" && !strings.EqualFold(localSK, syncKey) {
+		// Reject ID collision when the local task explicitly belongs to a different syncKey.
+		return ""
 	}
 	return taskID
 }
@@ -1532,6 +1679,24 @@ func (m *Manager) rewritePayloadChatSessionIDBySyncKey(ctx context.Context, raw 
 	if sk == "" {
 		return raw
 	}
+	type chatSessionSyncKeyResolver interface {
+		ResolveChatSessionIDBySyncKey(ctx context.Context, syncKey string) (string, error)
+	}
+	if resolver, ok := any(m.store).(chatSessionSyncKeyResolver); ok {
+		if id, err := resolver.ResolveChatSessionIDBySyncKey(ctx, sk); err == nil {
+			resolved := strings.TrimSpace(id)
+			if resolved != "" {
+				if resolved == strings.TrimSpace(sid) {
+					return raw
+				}
+				mp["sessionId"] = resolved
+				if encoded, mErr := json.Marshal(mp); mErr == nil {
+					return encoded
+				}
+			}
+			return raw
+		}
+	}
 	if sessions, err := m.store.ListChatSessions(ctx); err == nil {
 		for _, cs := range sessions {
 			if strings.EqualFold(strings.TrimSpace(cs.SyncKey), sk) && strings.TrimSpace(cs.ID) != "" {
@@ -1552,21 +1717,26 @@ func (m *Manager) rewritePayloadChatSessionIDBySyncKey(ctx context.Context, raw 
 func (m *Manager) resolveAutomationIDFromPayload(ctx context.Context, ruleID, syncKey string) string {
 	ruleID = strings.TrimSpace(ruleID)
 	syncKey = strings.TrimSpace(syncKey)
-	if m.store == nil {
+	if syncKey == "" || m.store == nil {
 		return ruleID
 	}
-	if syncKey != "" {
-		if rules, err := m.store.ListAutomations(ctx); err == nil {
-			for _, r := range rules {
-				if strings.EqualFold(strings.TrimSpace(r.SyncKey), syncKey) && strings.TrimSpace(r.ID) != "" {
-					return strings.TrimSpace(r.ID)
-				}
+	type automationSyncKeyResolver interface {
+		ResolveAutomationIDBySyncKey(ctx context.Context, syncKey string) (string, error)
+	}
+	if resolver, ok := any(m.store).(automationSyncKeyResolver); ok {
+		if id, err := resolver.ResolveAutomationIDBySyncKey(ctx, syncKey); err == nil && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
+		}
+	} else if rules, err := m.store.ListAutomations(ctx); err == nil {
+		for _, r := range rules {
+			if strings.EqualFold(strings.TrimSpace(r.SyncKey), syncKey) && strings.TrimSpace(r.ID) != "" {
+				return strings.TrimSpace(r.ID)
 			}
 		}
 	}
 	if ruleID != "" {
 		if r, err := m.store.GetAutomation(ctx, ruleID); err == nil && r != nil {
-			if syncKey != "" && strings.TrimSpace(r.SyncKey) != "" && !strings.EqualFold(strings.TrimSpace(r.SyncKey), syncKey) {
+			if strings.TrimSpace(r.SyncKey) != "" && !strings.EqualFold(strings.TrimSpace(r.SyncKey), syncKey) {
 				// Reject ID collision when the local automation rule explicitly belongs to a different syncKey.
 				return ""
 			}
@@ -1712,16 +1882,46 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 		return connectproto.MobileRPCResponse{OK: false, Code: "not_found", Error: "任务不存在"}
 	}
 
-	// Best-effort pause if the task is actively running on this host.
-	if (task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe) && m.rpcFn != nil {
-		pauseReq, _ := json.Marshal(map[string]any{"taskId": taskID})
-		_, _ = m.rpcFn(ctx, "cancelCurrentTurn", pauseReq)
-	}
-
 	syncKey := strings.TrimSpace(task.SyncKey)
 	if syncKey == "" {
 		if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, taskID); sErr == nil {
 			syncKey = strings.TrimSpace(sk)
+		}
+	}
+
+	// Best-effort pause if the task is actively running on this host, then wait (bounded 4s)
+	// for the local run to stop and release task:<syncKey> lease before snapshotting workspace delta.
+	wasActive := task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe ||
+		(syncKey != "" && coord.IsLeaseHeldBySelf("task:"+syncKey))
+	if (task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe) && m.rpcFn != nil {
+		pauseReq, _ := json.Marshal(map[string]any{"taskId": taskID})
+		_, _ = m.rpcFn(ctx, "cancelCurrentTurn", pauseReq)
+	}
+	if wasActive {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			leaseHeld := syncKey != "" && coord.IsLeaseHeldBySelf("task:"+syncKey)
+			curTask, _ := m.store.GetTaskMeta(ctx, taskID)
+			stillRunning := curTask != nil && (curTask.Status == domain.StatusRunning || curTask.Status == domain.StatusNeedsMe)
+			if !leaseHeld && !stillRunning {
+				if curTask != nil {
+					task = curTask
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		if curTask, gErr := m.store.GetTaskMeta(ctx, taskID); gErr == nil && curTask != nil {
+			task = curTask
+		}
+		if syncKey != "" && coord.IsLeaseHeldBySelf("task:"+syncKey) {
+			_ = coord.ReleaseLease(ctx, &domain.SyncLeaseToken{LogicalName: "task:" + syncKey})
 		}
 	}
 

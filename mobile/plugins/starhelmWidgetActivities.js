@@ -591,6 +591,14 @@ class StarHelmWidgetQuickAddActivity : Activity() {
 
     companion object {
         const val EXTRA_PRESET_DUE = "preset_due"
+        private val URGENT_PRIO_RE = Regex("!!|！{2}|紧急")
+        private val URGENT_PRIO_STRIP_RE = Regex("!!|！{2}")
+        private val HIGH_PRIO_RE = Regex("!高|！高|高优")
+        private val HIGH_PRIO_STRIP_RE = Regex("!高|！高")
+        private val BANG_PREFIX_RE = Regex("^!+")
+        private val TIME_TOKEN_RE = Regex("(今天|今日|明天|明日|后天)?\\\\s*(\\\\d{1,2}):(\\\\d{2})")
+        private val MULTI_WS_RE = Regex("\\\\s+")
+        private val YMD_EXACT_RE = Regex("^\\\\d{4}-\\\\d{2}-\\\\d{2}$")
     }
 
     private var selectedStartYmd: String = ""
@@ -638,17 +646,17 @@ class StarHelmWidgetQuickAddActivity : Activity() {
 
         if (!userPickedPriority) {
             when {
-                Regex("!!|！{2}|紧急").containsMatchIn(title) -> {
+                URGENT_PRIO_RE.containsMatchIn(title) -> {
                     prio = maxOf(prio, 5)
-                    title = title.replace(Regex("!!|！{2}"), "").trim()
+                    title = title.replace(URGENT_PRIO_STRIP_RE, "").trim()
                 }
-                Regex("!高|！高|高优").containsMatchIn(title) -> {
+                HIGH_PRIO_RE.containsMatchIn(title) -> {
                     prio = maxOf(prio, 4)
-                    title = title.replace(Regex("!高|！高"), "").trim()
+                    title = title.replace(HIGH_PRIO_STRIP_RE, "").trim()
                 }
-                Regex("^!+").containsMatchIn(title) -> {
+                BANG_PREFIX_RE.containsMatchIn(title) -> {
                     prio = maxOf(prio, 3)
-                    title = title.replaceFirst(Regex("^!+"), "").trim()
+                    title = title.replaceFirst(BANG_PREFIX_RE, "").trim()
                 }
             }
         }
@@ -660,7 +668,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         val afterCal = Calendar.getInstance().apply { add(Calendar.DAY_OF_MONTH, 2) }
         val afterYmd = StarHelmWidgetStore.formatYmd(afterCal.get(Calendar.YEAR), afterCal.get(Calendar.MONTH), afterCal.get(Calendar.DAY_OF_MONTH))
 
-        val tmMatch = Regex("(今天|今日|明天|明日|后天)?\\\\s*(\\\\d{1,2}):(\\\\d{2})").find(title)
+        val tmMatch = TIME_TOKEN_RE.find(title)
         if (tmMatch != null && dueTime.isBlank()) {
             val hh = tmMatch.groupValues[2].toIntOrNull() ?: -1
             val mm = tmMatch.groupValues[3].toIntOrNull() ?: -1
@@ -676,7 +684,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                         else -> dueYmd
                     }
                 }
-                title = title.replace(tmMatch.value, " ").replace(Regex("\\\\s+"), " ").trim()
+                title = title.replace(tmMatch.value, " ").replace(MULTI_WS_RE, " ").trim()
             }
         } else if (!userPickedDate) {
             when {
@@ -705,7 +713,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         val now = Calendar.getInstance()
         val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
         val preset = intent?.getStringExtra(EXTRA_PRESET_DUE)?.trim().orEmpty()
-        if (preset.matches(Regex("^\\\\d{4}-\\\\d{2}-\\\\d{2}$"))) {
+        if (YMD_EXACT_RE.matches(preset)) {
             selectedDueYmd = preset
             userPickedDate = true
         } else {
@@ -1216,6 +1224,12 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
 
     private var lastTapYmd = ""
     private var lastTapMs = 0L
+    private var didInitialRender = false
+    private var skipNextOnResumeRender = false
+    private var lastRenderedCalKey = ""
+    private val cellViewsByYmd = HashMap<String, Triple<FrameLayout, TextView, Boolean>>()
+    private var cachedTasksByDate: Map<String, List<WidgetTaskItem>> = emptyMap()
+    private var cachedTodayYmd: String = ""
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingUndoTaskId = ""
@@ -1516,10 +1530,16 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         scrim.addView(confettiOverlay)
         setContentView(scrim)
         renderCalendar()
+        didInitialRender = true
+        skipNextOnResumeRender = true
     }
 
     override fun onResume() {
         super.onResume()
+        if (skipNextOnResumeRender) {
+            skipNextOnResumeRender = false
+            return
+        }
         renderCalendar()
     }
 
@@ -1838,6 +1858,19 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         quickMenuOverlay = overlay
     }
 
+    private fun updateSelectedDayInPlace(prevYmd: String, nextYmd: String): Boolean {
+        if (weekCollapsed) return false
+        val nextCell = cellViewsByYmd[nextYmd] ?: return false
+        cellViewsByYmd[prevYmd]?.let { (oldFrame, oldNumTv, oldIsToday) ->
+            oldFrame.background = null
+            oldNumTv.typeface = if (oldIsToday) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        nextCell.first.background = roundBg(Color.parseColor("#264C8DFF"), 8, Color.parseColor("#994C8DFF"), 1)
+        nextCell.second.typeface = Typeface.DEFAULT_BOLD
+        renderAgendaOnly()
+        return true
+    }
+
     private fun renderCalendar() {
         val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#ECEFF5")
         val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8891A3")
@@ -1846,9 +1879,12 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         monthTitleTv.text = "\${calYear}年\${calMonth + 1}月 \${if (showYmPicker) "▴" else "▾"}"
         weekToggleBtn.text = if (weekCollapsed) "展开月历" else "收起月历"
         gridBox.removeAllViews()
+        cellViewsByYmd.clear()
 
         val now = Calendar.getInstance()
         val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+        cachedTodayYmd = todayYmd
+        lastRenderedCalKey = "\$calYear-\$calMonth-\$weekCollapsed-\$todayYmd"
         val allTasks = StarHelmWidgetStore.loadAllActiveItems(this)
 
         val first = Calendar.getInstance().apply { set(calYear, calMonth, 1) }
@@ -1860,6 +1896,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         // Pre-compute cells so we know which row holds selectedYmd when collapsed!
         data class CellData(val y: Int, val m0: Int, val d: Int, val ymd: String)
         val gridCells = ArrayList<CellData>(totalRows * 7)
+        val visibleYmdSet = HashSet<String>(totalRows * 7 + 2)
         var selectedRowIdx = 0
         for (idx in 0 until totalRows * 7) {
             val cy = cursor.get(Calendar.YEAR)
@@ -1867,9 +1904,29 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
             val cd = cursor.get(Calendar.DAY_OF_MONTH)
             val ymd = StarHelmWidgetStore.formatYmd(cy, cm, cd)
             if (ymd == selectedYmd) selectedRowIdx = idx / 7
+            visibleYmdSet.add(ymd)
             gridCells.add(CellData(cy, cm, cd, ymd))
             cursor.add(Calendar.DAY_OF_MONTH, 1)
         }
+        visibleYmdSet.add(selectedYmd)
+
+        // Pre-bucket calendar tasks by date ONCE instead of 42x allTasks.filter(...)
+        val tasksByDate = HashMap<String, MutableList<WidgetTaskItem>>()
+        for (task in allTasks) {
+            if (task.startYmd.isNotBlank() && task.dueYmd.isNotBlank() && task.startYmd < task.dueYmd) {
+                for (ymd in visibleYmdSet) {
+                    if (ymd >= task.startYmd && ymd <= task.dueYmd) {
+                        tasksByDate.getOrPut(ymd) { ArrayList() }.add(task)
+                    }
+                }
+            } else {
+                val singleYmd = task.dueYmd.ifBlank { task.startYmd }
+                if (singleYmd.isNotBlank() && visibleYmdSet.contains(singleYmd)) {
+                    tasksByDate.getOrPut(singleYmd) { ArrayList() }.add(task)
+                }
+            }
+        }
+        cachedTasksByDate = tasksByDate
 
         for (r in 0 until totalRows) {
             if (weekCollapsed && r != selectedRowIdx) continue
@@ -1885,7 +1942,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                 val inMonth = cellData.m0 == calMonth
                 val isToday = ymd == todayYmd
                 val isSel = ymd == selectedYmd
-                val dayItems = allTasks.filter { StarHelmWidgetStore.taskMatchesDate(it, ymd) }
+                val dayItems = tasksByDate[ymd] ?: emptyList()
                 val hasSpan = dayItems.any { it.spanLabel.isNotBlank() }
                 val lInfo = StarHelmLunar.getDayInfo(cellData.y, cellData.m0 + 1, cellData.d)
 
@@ -1917,6 +1974,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                     layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
                 }
                 cellInner.addView(numTv)
+                cellViewsByYmd[ymd] = Triple(cellFrame, numTv, isToday)
 
                 // Lunar / Festival / Solar Term sub-label
                 if (lInfo.subLabel.isNotBlank()) {
@@ -2006,10 +2064,13 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                         }
                         lastTapYmd = ymd
                         lastTapMs = nowMs
+                        val prevYmd = selectedYmd
                         selectedYmd = ymd
                         StarHelmWidgetStore.selectCalendarDay(this@StarHelmWidgetCalendarPopupActivity, ymd)
                         StarHelmCalendarWidgetProvider.updateAllWidgets(this@StarHelmWidgetCalendarPopupActivity)
-                        renderCalendar()
+                        if (!updateSelectedDayInPlace(prevYmd, ymd)) {
+                            renderCalendar()
+                        }
                         return true
                     }
                 })
@@ -2020,8 +2081,19 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
             gridBox.addView(rowView)
         }
 
-        // Render Day Agenda (multi-day span aware)
-        val selItems = allTasks.filter { StarHelmWidgetStore.taskMatchesDate(it, selectedYmd) }
+        renderAgendaOnly()
+    }
+
+    private fun renderAgendaOnly() {
+        val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#ECEFF5")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8891A3")
+        val todayYmd = cachedTodayYmd.ifBlank {
+            val now = Calendar.getInstance()
+            StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
+        }
+        // Render Day Agenda (multi-day span aware) from pre-bucketed map
+        val selItems = cachedTasksByDate[selectedYmd]
+            ?: StarHelmWidgetStore.loadItemsForDate(this, selectedYmd)
         val parts = selectedYmd.split("-")
         val headerTxt = if (parts.size == 3) {
             val y = parts[0].toIntOrNull() ?: calYear
@@ -2163,6 +2235,9 @@ import kotlin.math.abs
  * - Supports vertical swipe UP/DOWN (and ▲ / ▼ buttons) to switch between tasks seamlessly!
  */
 class StarHelmWidgetTaskDetailActivity : Activity() {
+    companion object {
+        private val MD_HEADING_PREFIX_RE = Regex("^#{1,3}\\\\s+")
+    }
 
     private var taskList: MutableList<WidgetTaskItem> = mutableListOf()
     private var currentIdx: Int = 0
@@ -2528,7 +2603,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             val trimmed = line.trimStart()
             when {
                 trimmed.startsWith("### ") || trimmed.startsWith("## ") || trimmed.startsWith("# ") -> {
-                    val clean = trimmed.replaceFirst(Regex("^#{1,3}\\\\s+"), "")
+                    val clean = trimmed.replaceFirst(MD_HEADING_PREFIX_RE, "")
                     sb.append(clean)
                     sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(ForegroundColorSpan(Color.parseColor("#F5F7FA")), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -2912,6 +2987,9 @@ class StarHelmWidgetSearchActivity : Activity() {
     private var queryText: String = ""
     private var includeShelved: Boolean = false
     private var isLightTheme: Boolean = false
+    private var cachedTasks: List<WidgetTaskItem> = emptyList()
+    private var cachedSearchHaystacks: List<String> = emptyList()
+    private var searchDebounceRunnable: Runnable? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingUndoTaskId = ""
@@ -3007,7 +3085,13 @@ class StarHelmWidgetSearchActivity : Activity() {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                     queryText = s?.toString()?.trim().orEmpty()
-                    renderResults()
+                    searchDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val run = Runnable {
+                        searchDebounceRunnable = null
+                        if (!isFinishing && !isDestroyed) renderResults(reloadTasks = false)
+                    }
+                    searchDebounceRunnable = run
+                    mainHandler.postDelayed(run, 80L)
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
@@ -3125,6 +3209,8 @@ class StarHelmWidgetSearchActivity : Activity() {
     }
 
     override fun onDestroy() {
+        searchDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        searchDebounceRunnable = null
         undoHideRunnable?.let { mainHandler.removeCallbacks(it) }
         val pendingSync = syncDelayRunnable
         if (pendingSync != null) {
@@ -3226,7 +3312,7 @@ class StarHelmWidgetSearchActivity : Activity() {
         renderResults()
     }
 
-    private fun renderResults() {
+    private fun renderResults(reloadTasks: Boolean = true) {
         val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F2F4F8")
         val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8C95A8")
         val accentTxt = if (isLightTheme) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
@@ -3240,18 +3326,41 @@ class StarHelmWidgetSearchActivity : Activity() {
         )
         shelvedToggleTv.setTextColor(if (includeShelved) accentTxt else mutedTxt)
 
-        val all = StarHelmWidgetStore.loadAllCachedItems(this, includeShelved)
+        if (reloadTasks || cachedTasks.isEmpty() || cachedSearchHaystacks.size != cachedTasks.size) {
+            cachedTasks = StarHelmWidgetStore.loadAllCachedItems(this, includeShelved)
+            cachedSearchHaystacks = cachedTasks.map { item ->
+                buildString {
+                    append(item.title)
+                    append('\\n')
+                    append(item.sourceLabel)
+                    append('\\n')
+                    append(item.repoName)
+                    append('\\n')
+                    for (t in item.tags) {
+                        append('#')
+                        append(t)
+                        append(' ')
+                        append(t)
+                        append('\\n')
+                    }
+                    append(item.description)
+                }.lowercase()
+            }
+        }
+        val all = cachedTasks
+        val haystacks = cachedSearchHaystacks
         val q = queryText.lowercase()
         val matched = if (q.isEmpty()) {
             all.take(30)
         } else {
-            all.filter { item ->
-                item.title.lowercase().contains(q) ||
-                    item.sourceLabel.lowercase().contains(q) ||
-                    item.repoName.lowercase().contains(q) ||
-                    item.tags.any { it.lowercase().contains(q.removePrefix("#")) } ||
-                    item.description.lowercase().contains(q)
-            }.take(40)
+            val out = ArrayList<WidgetTaskItem>(40)
+            for (i in all.indices) {
+                if (haystacks[i].contains(q)) {
+                    out.add(all[i])
+                    if (out.size >= 40) break
+                }
+            }
+            out
         }
         countTv.text = if (q.isEmpty()) "共 \${all.size} 条待办（输入关键词实时筛选）" else "匹配 \${matched.size} 条待办"
 

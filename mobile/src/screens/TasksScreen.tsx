@@ -27,6 +27,7 @@ import { stripMarkdownPreview } from '../components/MarkdownView';
 import {
   addDaysLocalDate,
   buildTaskBucketRows,
+  buildTaskMetaIndex,
   computeStatusCounts,
   computeTimeScopeCounts,
   countActiveFilters,
@@ -257,7 +258,7 @@ interface SwipeActionItem {
  * Lightweight zero-dependency horizontal swipe-left action wrapper that cleanly yields
  * to vertical FlatList scrolling and existing TaskDragGrip gestures.
  */
-function SwipeableTaskRow({
+const SwipeableTaskRow = React.memo(function SwipeableTaskRow({
   open,
   disabled,
   actions,
@@ -278,6 +279,8 @@ function SwipeableTaskRow({
   const animSeqRef = useRef(0);
   const draggingRef = useRef(false);
   const [trayMounted, setTrayMounted] = useState(Boolean(open && !disabled && actions.length > 0));
+  const trayMountedRef = useRef(trayMounted);
+  trayMountedRef.current = trayMounted;
   const metaRef = useRef({ open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 });
   metaRef.current = { open, disabled, trayWidth, onOpen, onClose, hasActions: actions.length > 0 };
 
@@ -294,6 +297,9 @@ function SwipeableTaskRow({
     if (draggingRef.current) return;
     const shouldBeOpen = Boolean(open && !disabled);
     const target = shouldBeOpen ? -trayWidth : 0;
+    if (target === curOffsetRef.current && !trayMountedRef.current) {
+      return;
+    }
     const seq = ++animSeqRef.current;
     curOffsetRef.current = target;
     if (shouldBeOpen) {
@@ -437,9 +443,9 @@ function SwipeableTaskRow({
       </Animated.View>
     </View>
   );
-}
+});
 
-export function TasksScreen({
+export const TasksScreen = React.memo(function TasksScreen({
   theme,
   host,
   spaceHosts,
@@ -488,11 +494,11 @@ export function TasksScreen({
   const searchInputRef = useRef<TextInput | null>(null);
   const listRef = useRef<FlatList<TaskListRow> | null>(null);
   const [selectMode, setSelectMode] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
 
   // Active touch drag state (ghost badge + magnetic vertical left station drop rail)
   const [dragTasks, setDragTasks] = useState<MobileTaskSummary[] | null>(null);
-  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
+  const dragXY = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
   const [hoverStationId, setHoverStationId] = useState<string | null>(null);
   const rootOriginRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const rootRef = useRef<View | null>(null);
@@ -500,6 +506,22 @@ export function TasksScreen({
   const stationRectsRef = useRef<Record<string, DropRect>>({});
   const hoverStationRef = useRef<string | null>(null);
   const railAnim = useRef(new Animated.Value(0)).current;
+  const uiTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  const scheduleUiTimer = useCallback((fn: () => void, ms: number) => {
+    const id = setTimeout(() => {
+      uiTimersRef.current.delete(id);
+      fn();
+    }, ms);
+    uiTimersRef.current.add(id);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const t of uiTimersRef.current) clearTimeout(t);
+      uiTimersRef.current.clear();
+    };
+  }, []);
 
   // Handle deep-link navigation from Android Home Screen Widgets (e.g. Today / Week / All)
   useEffect(() => {
@@ -541,14 +563,16 @@ export function TasksScreen({
     return () => loop.stop();
   }, [conn.state, dotPulse]);
 
+  const taskMeta = useMemo(() => buildTaskMetaIndex(tasks), [tasks]);
+
   const counts = useMemo(
-    () => computeStatusCounts(tasks, timeScope, filterState, query),
-    [tasks, timeScope, filterState, query],
+    () => computeStatusCounts(tasks, timeScope, filterState, query, taskMeta.now, taskMeta),
+    [tasks, timeScope, filterState, query, taskMeta],
   );
 
   const timeCounts = useMemo(
-    () => computeTimeScopeCounts(tasks, filter, filterState, query),
-    [tasks, filter, filterState, query],
+    () => computeTimeScopeCounts(tasks, filter, filterState, query, taskMeta.now, taskMeta),
+    [tasks, filter, filterState, query, taskMeta],
   );
 
   const visibleStatusPills = useMemo(
@@ -573,8 +597,10 @@ export function TasksScreen({
         query,
         collapsedSections,
         doneExpanded,
+        now: taskMeta.now,
+        metaIndex: taskMeta,
       }),
-    [tasks, timeScope, filter, filterState, query, collapsedSections, doneExpanded],
+    [tasks, timeScope, filter, filterState, query, collapsedSections, doneExpanded, taskMeta],
   );
 
   const filtered = bucketed.visibleTasks;
@@ -589,12 +615,11 @@ export function TasksScreen({
   const [postponingBatch, setPostponingBatch] = useState(false);
 
   const selectedTaskList = useMemo(() => {
-    if (selectedIds.length === 0) return [];
-    const byId = new Map(tasks.map(t => [t.id, t]));
-    return selectedIds.map(id => byId.get(id)).filter((t): t is MobileTaskSummary => Boolean(t));
+    if (selectedIds.size === 0) return [];
+    return tasks.filter(t => selectedIds.has(t.id));
   }, [selectedIds, tasks]);
 
-  const showBatchActionBar = (selectMode || selectedIds.length > 0) && selectedTaskList.length > 0 && !dragTasks;
+  const showBatchActionBar = (selectMode || selectedIds.size > 0) && selectedTaskList.length > 0 && !dragTasks;
   const listBottomPadding = showBatchActionBar
     ? baseDockBottom + 148
     : baseDockBottom + 86;
@@ -682,31 +707,49 @@ export function TasksScreen({
 
   const toggleSelect = useCallback((id: string) => {
     Haptics.selectionAsync().catch(() => {});
-    setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   }, []);
 
   const exitSelectMode = useCallback(() => {
     setSelectMode(false);
-    setSelectedIds([]);
+    setSelectedIds(new Set());
   }, []);
+
+  const updateDragGhostXY = useCallback(
+    (pageX: number, pageY: number) => {
+      const relX = pageX - rootOriginRef.current.x;
+      const relY = pageY - rootOriginRef.current.y;
+      const ghostLeft =
+        relX < 185
+          ? Math.min(screenWidth - 186, Math.max(138, relX + 18))
+          : Math.min(screenWidth - 186, Math.max(16, relX - 84));
+      dragXY.setValue({ x: ghostLeft, y: Math.max(16, relY - 38) });
+    },
+    [dragXY, screenWidth],
+  );
 
   const startDrag = useCallback(
     (payloadTasks: MobileTaskSummary[], pageX: number, pageY: number) => {
       if (!online || payloadTasks.length === 0) return;
+      updateDragGhostXY(pageX, pageY);
       setDragTasks(payloadTasks);
-      setDragPos({ x: pageX, y: pageY });
       setHoverStationId(null);
       hoverStationRef.current = null;
       // Measure station drop dock right after it mounts/settles
-      setTimeout(measureDropTargets, 60);
-      setTimeout(measureDropTargets, 180);
+      scheduleUiTimer(measureDropTargets, 60);
+      scheduleUiTimer(measureDropTargets, 180);
     },
-    [online, measureDropTargets],
+    [online, measureDropTargets, updateDragGhostXY, scheduleUiTimer],
   );
 
   const moveDrag = useCallback(
     (pageX: number, pageY: number) => {
-      setDragPos({ x: pageX, y: pageY });
+      updateDragGhostXY(pageX, pageY);
       const hit = hitTestStation(pageX, pageY);
       if (hit !== hoverStationRef.current) {
         hoverStationRef.current = hit;
@@ -716,12 +759,11 @@ export function TasksScreen({
         }
       }
     },
-    [hitTestStation],
+    [hitTestStation, updateDragGhostXY],
   );
 
   const cancelDrag = useCallback(() => {
     setDragTasks(null);
-    setDragPos(null);
     setHoverStationId(null);
     hoverStationRef.current = null;
   }, []);
@@ -746,7 +788,6 @@ export function TasksScreen({
     (pageX: number, pageY: number, payloadTasks: MobileTaskSummary[]) => {
       const hit = hitTestStation(pageX, pageY) || hoverStationRef.current;
       setDragTasks(null);
-      setDragPos(null);
       setHoverStationId(null);
       hoverStationRef.current = null;
       if (hit && payloadTasks.length > 0) {
@@ -900,7 +941,7 @@ export function TasksScreen({
                 setSearchOpen(false);
               } else {
                 setSearchOpen(true);
-                setTimeout(() => searchInputRef.current?.focus(), 60);
+                scheduleUiTimer(() => searchInputRef.current?.focus(), 60);
               }
             }}
           >
@@ -1184,7 +1225,7 @@ export function TasksScreen({
       </View>
 
       {/* Multi-Select Action Strip (1 crisp row) */}
-      {(selectMode || selectedIds.length > 0) && (
+      {(selectMode || selectedIds.size > 0) && (
         <View style={styles.selBarWrap}>
           <GlassSurface theme={theme} strong radius={RADIUS.md} style={{ borderColor: theme.accent }}>
             <View style={styles.selBar}>
@@ -1199,13 +1240,14 @@ export function TasksScreen({
                 <Pressable
                   onPress={() => {
                     Haptics.selectionAsync().catch(() => {});
-                    const allIds = filtered.map(t => t.id);
-                    setSelectedIds(prev => (prev.length === allIds.length ? [] : allIds));
+                    setSelectedIds(prev =>
+                      prev.size === filtered.length ? new Set() : new Set(filtered.map(t => t.id)),
+                    );
                   }}
                   hitSlop={6}
                 >
                   <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                    {selectedIds.length === filtered.length && filtered.length > 0 ? '清空' : '全选'}
+                    {selectedIds.size === filtered.length && filtered.length > 0 ? '清空' : '全选'}
                   </Text>
                 </Pressable>
                 {selectedTaskList.length > 0 && (
@@ -1334,7 +1376,7 @@ export function TasksScreen({
                     online &&
                     onPostponeTasks &&
                     !selectMode &&
-                    selectedIds.length === 0 && (
+                    selectedIds.size === 0 && (
                       <Pressable
                         disabled={postponingBatch}
                         onPress={async () => {
@@ -1370,13 +1412,13 @@ export function TasksScreen({
             const item = row.task;
             const st = STATUS_BADGE[item.status] || { label: item.status, tone: 'muted' as const };
             const c = badgeColors(st.tone);
-            const isMultiMode = selectMode || selectedIds.length > 0;
+            const isMultiMode = selectMode || selectedIds.size > 0;
             const isDispatchable = item.status === 'inbox' || item.status === 'failed';
             const canQuickDispatch = online && isDispatchable;
-            const isSelected = selectedIds.includes(item.id);
+            const isSelected = selectedIds.has(item.id);
             const dragPayload =
               isSelected && selectedTaskList.length > 1 ? selectedTaskList : [item];
-            const dateChip = formatTaskDateChip(item);
+            const dateChip = taskMeta.byId.get(item.id)?.dateChip ?? formatTaskDateChip(item, taskMeta.now);
             const updatedAgo = fmtIsoAgo(item.updatedAt);
             const rawMetaParts = [item.repoName, item.sourceLabel].filter(Boolean);
             const metaParts = isSplitSelect
@@ -1457,7 +1499,7 @@ export function TasksScreen({
                       return;
                     }
                     Haptics.selectionAsync().catch(() => {});
-                    if (selectMode || selectedIds.length > 0) {
+                    if (selectMode || selectedIds.size > 0) {
                       toggleSelect(item.id);
                     } else {
                       onSelectTask(item);
@@ -1467,7 +1509,12 @@ export function TasksScreen({
                     if (!online) return;
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
                     setSelectMode(true);
-                    setSelectedIds(prev => (prev.includes(item.id) ? prev : [...prev, item.id]));
+                    setSelectedIds(prev => {
+                      if (prev.has(item.id)) return prev;
+                      const next = new Set(prev);
+                      next.add(item.id);
+                      return next;
+                    });
                   }}
                   delayLongPress={450}
                   style={({ pressed }) => [{ opacity: pressed ? 0.9 : 1 }]}
@@ -1483,7 +1530,7 @@ export function TasksScreen({
                     <View style={styles.cardInner}>
                       {/* Row 1: Title-first hierarchy + compact status pill */}
                       <View style={styles.cardTitleRow}>
-                        {(selectMode || selectedIds.length > 0) && (
+                        {(selectMode || selectedIds.size > 0) && (
                           <Ionicons
                             name={isSelected ? 'checkmark-circle' : 'ellipse-outline'}
                             size={19}
@@ -1736,7 +1783,7 @@ export function TasksScreen({
               },
             ]}
             onLayout={() => {
-              setTimeout(measureDropTargets, 40);
+              scheduleUiTimer(measureDropTargets, 40);
             }}
           >
             <View
@@ -1775,8 +1822,8 @@ export function TasksScreen({
                   <ScrollView
                     showsVerticalScrollIndicator={false}
                     scrollEnabled={!dragTasks}
-                    onScrollEndDrag={() => setTimeout(measureDropTargets, 40)}
-                    onMomentumScrollEnd={() => setTimeout(measureDropTargets, 40)}
+                    onScrollEndDrag={() => scheduleUiTimer(measureDropTargets, 40)}
+                    onMomentumScrollEnd={() => scheduleUiTimer(measureDropTargets, 40)}
                     contentContainerStyle={styles.stationRailCol}
                   >
                     {readyStations.map(st => {
@@ -1791,7 +1838,7 @@ export function TasksScreen({
                           }}
                           collapsable={false}
                           onLayout={() => {
-                            setTimeout(measureDropTargets, 30);
+                            scheduleUiTimer(measureDropTargets, 30);
                           }}
                         >
                           <Pressable
@@ -2365,25 +2412,20 @@ export function TasksScreen({
         </View>
       </BottomSheet>
 
-      {/* Floating Drag Ghost Badge — shifts right of the left station rail so labels stay 100% legible */}
-      {dragTasks && dragPos && (() => {
-        const relX = dragPos.x - rootOriginRef.current.x;
-        const relY = dragPos.y - rootOriginRef.current.y;
-        const ghostLeft =
-          relX < 185
-            ? Math.min(screenWidth - 186, Math.max(138, relX + 18))
-            : Math.min(screenWidth - 186, Math.max(16, relX - 84));
+      {/* Floating Drag Ghost Badge — driven by Animated.ValueXY for zero React re-renders during drag */}
+      {dragTasks && (() => {
         const hoverStation = hoverStationId
           ? readyStations.find(s => s.id === hoverStationId)
           : null;
         return (
-          <View
+          <Animated.View
             pointerEvents="none"
             style={[
               styles.dragGhost,
               {
-                left: ghostLeft,
-                top: Math.max(16, relY - 38),
+                left: 0,
+                top: 0,
+                transform: dragXY.getTranslateTransform(),
                 backgroundColor: theme.bg,
                 borderColor: hoverStation ? theme.ok : theme.accent,
               },
@@ -2404,12 +2446,12 @@ export function TasksScreen({
                   ? `派发 ${dragTasks.length} 个任务`
                   : dragTasks[0].title}
             </Text>
-          </View>
+          </Animated.View>
         );
       })()}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   root: { flex: 1 },

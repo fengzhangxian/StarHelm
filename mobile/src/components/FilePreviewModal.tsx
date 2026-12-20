@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
+  FlatList,
   type GestureResponderEvent,
   Image,
   Platform,
@@ -295,7 +296,6 @@ function InteractiveImageCanvas({
         scaleAnim.setValue(next.scale);
         txAnim.setValue(next.tx);
         tyAnim.setValue(next.ty);
-        onScaleChange?.(next.scale);
         notifyDirty(Math.abs(next.scale - 1) > 0.04 || Math.abs(next.tx) > 4 || Math.abs(next.ty) > 4);
       } else if (touches.length === 1) {
         const t = touches[0];
@@ -374,11 +374,14 @@ function InteractiveImageCanvas({
           springTo(1, 0, 0);
         } else {
           notifyDirty(false);
+          onScaleChange?.(1);
         }
       } else {
         const settled = clampImagePan(st.tx, st.ty, st.scale, w, h, 0);
         if (Math.abs(settled.tx - st.tx) > 1 || Math.abs(settled.ty - st.ty) > 1) {
           springTo(st.scale, settled.tx, settled.ty);
+        } else {
+          onScaleChange?.(st.scale);
         }
       }
 
@@ -400,7 +403,7 @@ function InteractiveImageCanvas({
         }
       }
     },
-    [springTo, notifyDirty],
+    [springTo, notifyDirty, onScaleChange],
   );
 
   const rotateStr = rotAnim.interpolate({
@@ -463,6 +466,16 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   const [imgDirty, setImgDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setViewMode('render');
@@ -476,10 +489,32 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
       setToastMsg(cur => (cur === msg ? '' : cur));
     }, 2600);
   };
+
+  const payloadContent = activePreview?.payload?.content || '';
+  const codeLinesInfo = useMemo(() => {
+    const allLines = payloadContent.split('\n');
+    const lineTruncated = allLines.length > 1200;
+    const visibleLines = lineTruncated ? allLines.slice(0, 1200) : allLines;
+    return { total: allLines.length, lineTruncated, visibleLines };
+  }, [payloadContent]);
+
+  const renderCodeLine = useCallback(
+    ({ item, index }: { item: string; index: number }) => (
+      <View style={styles.codeRow}>
+        <Text style={[styles.lnNum, { color: theme.text3 }]}>{index + 1}</Text>
+        <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
+          {item || ' '}
+        </Text>
+      </View>
+    ),
+    [theme.text3, theme.codeBlockText],
+  );
 
   if (!activePreview) return null;
 
@@ -743,26 +778,47 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
               </Text>
             </View>
           ) : (() => {
-            const allLines = (payload.content || '').split('\n');
-            const lineTruncated = allLines.length > 1200;
-            const visibleLines = lineTruncated ? allLines.slice(0, 1200) : allLines;
+            const { total, lineTruncated, visibleLines } = codeLinesInfo;
+            const headerEl =
+              payload.truncated || lineTruncated ? (
+                <View>
+                  {payload.truncated && (
+                    <View style={[styles.truncBar, { backgroundColor: theme.warnSoft }]}>
+                      <Text style={{ color: theme.warn, fontSize: 12 }}>文件较大，仅展示前 512 KB</Text>
+                    </View>
+                  )}
+                  {lineTruncated && (
+                    <View style={[styles.truncBar, { backgroundColor: theme.warnSoft }]}>
+                      <Text style={{ color: theme.warn, fontSize: 12 }}>
+                        共 {total} 行，仅展示前 1200 行，可通过下方「保存本地」或「分享」查看完整内容
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              ) : null;
+            if (visibleLines.length > 80) {
+              return (
+                <FlatList
+                  style={[styles.flex1, { backgroundColor: theme.codeBlockBg }]}
+                  data={visibleLines}
+                  keyExtractor={(_, idx) => String(idx)}
+                  renderItem={renderCodeLine}
+                  getItemLayout={(_, index) => ({ length: 19, offset: 19 * index, index })}
+                  initialNumToRender={40}
+                  windowSize={5}
+                  maxToRenderPerBatch={40}
+                  showsVerticalScrollIndicator
+                  ListHeaderComponent={headerEl}
+                  contentContainerStyle={styles.codeWrap}
+                />
+              );
+            }
             return (
               <ScrollView
                 style={[styles.flex1, { backgroundColor: theme.codeBlockBg }]}
                 showsVerticalScrollIndicator
               >
-                {payload.truncated && (
-                  <View style={[styles.truncBar, { backgroundColor: theme.warnSoft }]}>
-                    <Text style={{ color: theme.warn, fontSize: 12 }}>文件较大，仅展示前 512 KB</Text>
-                  </View>
-                )}
-                {lineTruncated && (
-                  <View style={[styles.truncBar, { backgroundColor: theme.warnSoft }]}>
-                    <Text style={{ color: theme.warn, fontSize: 12 }}>
-                      共 {allLines.length} 行，仅展示前 1200 行，可通过下方「保存本地」或「分享」查看完整内容
-                    </Text>
-                  </View>
-                )}
+                {headerEl}
                 <View style={styles.codeWrap}>
                   {visibleLines.map((ln, idx) => (
                     <View key={idx} style={styles.codeRow}>

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -38,6 +37,7 @@ import (
 const (
 	compactionOpThreshold   = 500
 	compactionMaxAge        = 7 * 24 * time.Hour
+	opChunkRetentionAge     = 7 * 24 * time.Hour
 	chunkRetentionAge       = 30 * 24 * time.Hour
 	orphanBlobGCInterval    = 7 * 24 * time.Hour
 	uploadDebounceWindow    = 1200 * time.Millisecond
@@ -50,11 +50,26 @@ const (
 	profilePublishMinGap    = 90 * time.Second
 	peerOnlineWindow        = 4 * time.Minute
 	groupRefreshMinGap      = 60 * time.Second
-	migrationCheckMinGap    = 10 * time.Minute
+	migrationCheckMinGap         = 10 * time.Minute
+	fullHostDiscoverInterval     = 90 * time.Second
 	maxOpsPerSnapshotPart        = 1500
 	sameKeyEpochLookback         = 32
 	maxAttachmentBlobUploadBytes = 20 * 1024 * 1024
+	pullChunkWorkers             = 6
+	snapshotUploadWorkers        = 4
+	mailboxDeleteWorkers         = 6
+	coalescedApplyBatchLimit     = 2000
 )
+
+var chunkGzipWriterPool = sync.Pool{
+	New: func() any {
+		w, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			return gzip.NewWriter(io.Discard)
+		}
+		return w
+	},
+}
 
 // EngineOptions injects desktop dependencies into the distributed Sync Engine.
 type EngineOptions struct {
@@ -226,12 +241,26 @@ type Engine struct {
 	leases     *LeaseManager
 	clock      *Clock
 	cfg        domain.SyncConfig
-	peers              map[string]domain.SyncPeerProfile
-	peerProfileETags   map[string]string
-	heldLeases         map[string]*LeaseHandle
-	remoteLeaseHolders map[string]cachedRemoteLease
-	uploadedBlobs      map[string]bool
-	blobUploadInFlight atomic.Bool
+	peers                  map[string]domain.SyncPeerProfile
+	peerProfileETags       map[string]string
+	peerProfileHTTPETags   map[string]string
+	hostsListETag          string
+	peerOpsETag            map[string]string
+	peerSnapETag           map[string]string
+	lastFullHostDiscover   time.Time
+	groupJustChanged       bool
+	heldLeases             map[string]*LeaseHandle
+	remoteLeaseHolders     map[string]cachedRemoteLease
+	uploadedBlobs          map[string]bool
+	uploadedBlobsSeeded    bool
+	uploadedBlobRetryAfter map[string]time.Time
+	lastHotPushedOpID      string
+	blobUploadInFlight     atomic.Bool
+	blobGCInFlight         atomic.Bool
+	uploadRunning          atomic.Bool
+	uploadDirty            atomic.Bool
+	syncRunning            atomic.Bool
+	syncDirty              atomic.Bool
 
 	lastSyncAt           *time.Time
 	lastCompactionAt     time.Time
@@ -265,6 +294,8 @@ type Engine struct {
 	wakeUploadCh  chan struct{}
 	wakeSyncCh    chan struct{}
 	restartWakeCh chan struct{}
+	lifeCtx       context.Context
+	lifeCancel    context.CancelFunc
 	wsCancel      context.CancelFunc
 	closed        atomic.Bool
 }
@@ -277,6 +308,7 @@ func NewEngine(opts EngineOptions) *Engine {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	e := &Engine{
 		store:             opts.Store,
 		emitFn:            opts.EmitFn,
@@ -293,12 +325,18 @@ func NewEngine(opts EngineOptions) *Engine {
 		activityMode:           "active",
 		peers:                  make(map[string]domain.SyncPeerProfile),
 		peerProfileETags:       make(map[string]string),
+		peerProfileHTTPETags:   make(map[string]string),
+		peerOpsETag:            make(map[string]string),
+		peerSnapETag:           make(map[string]string),
 		heldLeases:             make(map[string]*LeaseHandle),
 		remoteLeaseHolders:     make(map[string]cachedRemoteLease),
 		uploadedBlobs:          make(map[string]bool),
+		uploadedBlobRetryAfter: make(map[string]time.Time),
 		wakeUploadCh:       make(chan struct{}, 1),
 		wakeSyncCh:        make(chan struct{}, 1),
 		restartWakeCh:     make(chan struct{}, 1),
+		lifeCtx:           lifeCtx,
+		lifeCancel:        lifeCancel,
 	}
 	if e.mailboxFactory == nil {
 		e.mailboxFactory = defaultMailboxFactory
@@ -435,12 +473,69 @@ func (e *Engine) ensureHostIdentity(ctx context.Context) error {
 	return nil
 }
 
+func (e *Engine) newLeaseManager(mb mailbox.SyncMailbox, spaceID string, epoch int, hostID, hostName string, sub *EpochSubkeys, clk *Clock) *LeaseManager {
+	lm := NewLeaseManager(mb, spaceID, epoch, hostID, hostName, sub, clk)
+	if e != nil && e.nowFn != nil {
+		lm.SetNowFunc(e.nowFn)
+	}
+	return lm
+}
+
+func (e *Engine) lifecycleCtx() context.Context {
+	if e == nil {
+		return context.Background()
+	}
+	e.mu.RLock()
+	ctx := e.lifeCtx
+	e.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	if e.closed.Load() {
+		c, cancel := context.WithCancel(context.Background())
+		cancel()
+		return c
+	}
+	return context.Background()
+}
+
+// Close stops background sync workers, cancels lifecycle contexts, closes mailbox transport idle conns,
+// and cancels any active Wake WebSocket.
+func (e *Engine) Close() {
+	if e == nil {
+		return
+	}
+	e.closed.Store(true)
+	e.mu.Lock()
+	wsCancel := e.wsCancel
+	e.wsCancel = nil
+	lifeCancel := e.lifeCancel
+	mb := e.mb
+	e.mu.Unlock()
+	if wsCancel != nil {
+		wsCancel()
+	}
+	if lifeCancel != nil {
+		lifeCancel()
+	}
+	if closer, ok := mb.(io.Closer); ok && closer != nil {
+		_ = closer.Close()
+	}
+}
+
 // Init loads persisted sync space metadata, checks for portable-directory machine clones,
 // and activates the store OpLog recorder if sync is enabled.
 func (e *Engine) Init(ctx context.Context) error {
 	e.syncOpMu.Lock()
 	defer e.syncOpMu.Unlock()
+	e.syncRunMu.Lock()
+	defer e.syncRunMu.Unlock()
+	e.uploadMu.Lock()
+	defer e.uploadMu.Unlock()
+	return e.initLocked(ctx)
+}
 
+func (e *Engine) initLocked(ctx context.Context) error {
 	if err := e.ensureHostIdentity(ctx); err != nil {
 		return err
 	}
@@ -457,6 +552,11 @@ func (e *Engine) Init(ctx context.Context) error {
 	e.mu.Lock()
 	e.cfg = sc
 	e.meta = meta
+	e.resetHostListCachesLocked()
+	e.peerProfileHTTPETags = make(map[string]string)
+	e.uploadedBlobsSeeded = false
+	e.uploadedBlobRetryAfter = make(map[string]time.Time)
+	e.lastHotPushedOpID = ""
 	e.enabled = sc.Enabled && meta != nil && meta.SpaceID != ""
 	if !e.enabled {
 		e.state = "disabled"
@@ -516,8 +616,12 @@ func (e *Engine) Init(ctx context.Context) error {
 	}
 	if meta.LastCompactionAt != nil && !meta.LastCompactionAt.IsZero() {
 		e.lastCompactionAt = *meta.LastCompactionAt
+	} else if !meta.UpdatedAt.IsZero() {
+		e.lastCompactionAt = meta.UpdatedAt.UTC()
+	} else {
+		e.lastCompactionAt = e.nowFn().UTC()
 	}
-	e.leases = NewLeaseManager(mb, meta.SpaceID, meta.GroupEpoch, e.hostID, e.hostName, sub, e.clock)
+	e.leases = e.newLeaseManager(mb, meta.SpaceID, meta.GroupEpoch, e.hostID, e.hostName, sub, e.clock)
 	e.state = "idle"
 	hostID := e.hostID
 	clk := e.clock
@@ -545,12 +649,17 @@ func (e *Engine) ReloadOptions(ctx context.Context) error {
 		prev.WebDAVURL != sc.WebDAVURL ||
 		prev.WebDAVUsername != sc.WebDAVUsername ||
 		prev.WebDAVPassword != sc.WebDAVPassword
+	var metaToSave *domain.SyncSpaceMeta
 	if e.meta != nil && e.meta.SyncCredentials != sc.SyncCredentials {
 		e.meta.SyncCredentials = sc.SyncCredentials
 		e.meta.UpdatedAt = e.nowFn().UTC()
-		_ = e.store.SaveSyncSpaceMeta(ctx, *e.meta)
+		cp := *e.meta
+		metaToSave = &cp
 	}
 	e.mu.Unlock()
+	if metaToSave != nil {
+		_ = e.store.SaveSyncSpaceMeta(ctx, *metaToSave)
+	}
 	e.store.SetSyncCredentialsEnabled(sc.SyncCredentials)
 	if needReinit {
 		return e.Init(ctx)
@@ -630,6 +739,13 @@ func ParseSyncJoinRequest(code string) (domain.SyncGroupMember, error) {
 // mode == "reinstall" keeps existing hostId and updates machineGuidHash;
 // mode == "new_host" mints a fresh hostId/Ed25519 identity and clears space binding so user can rejoin cleanly.
 func (e *Engine) ResolveMachineClone(ctx context.Context, mode string) (*domain.SyncStatus, error) {
+	e.syncOpMu.Lock()
+	defer e.syncOpMu.Unlock()
+	e.syncRunMu.Lock()
+	defer e.syncRunMu.Unlock()
+	e.uploadMu.Lock()
+	defer e.uploadMu.Unlock()
+
 	meta, err := e.store.GetSyncSpaceMeta(ctx)
 	if err != nil || meta == nil {
 		return e.Status(ctx), errors.New("未找到空间绑定信息")
@@ -641,7 +757,7 @@ func (e *Engine) ResolveMachineClone(ctx context.Context, mode string) (*domain.
 		if err := e.store.SaveSyncSpaceMeta(ctx, *meta); err != nil {
 			return nil, err
 		}
-		if err := e.Init(ctx); err != nil {
+		if err := e.initLocked(ctx); err != nil {
 			return nil, err
 		}
 	case "new_host":
@@ -687,6 +803,13 @@ func (e *Engine) ResolveMachineClone(ctx context.Context, mode string) (*domain.
 // CreateSpace initializes a brand-new Sync Space, uploads the signed group.json & historical baseline snapshot,
 // and returns the 24-word disaster recovery phrase (never persisted on disk).
 func (e *Engine) CreateSpace(ctx context.Context, req CreateSpaceRequest) (recoveryPhrase string, st *domain.SyncStatus, err error) {
+	e.syncOpMu.Lock()
+	defer e.syncOpMu.Unlock()
+	e.syncRunMu.Lock()
+	defer e.syncRunMu.Unlock()
+	e.uploadMu.Lock()
+	defer e.uploadMu.Unlock()
+
 	if err := e.ensureHostIdentity(ctx); err != nil {
 		return "", nil, err
 	}
@@ -798,19 +921,22 @@ func (e *Engine) CreateSpace(ctx context.Context, req CreateSpaceRequest) (recov
 		return "", nil, err
 	}
 
+	now := e.nowFn().UTC()
+	lastCompact := now
 	meta := domain.SyncSpaceMeta{
-		SpaceID:         root.SpaceID,
-		SpacePubKey:     group.SpacePubKey,
-		RecoveryXPub:    group.RecoveryXPub,
-		GroupEpoch:      1,
-		MailboxKind:     sc.MailboxKind,
-		SyncCredentials: sc.SyncCredentials,
-		MachineGUIDHash: MachineGUIDHash(),
-		HostID:          hostID,
-		HostName:        hostName,
-		EpochKeyB64:     connectproto.EncodeB64(epochKey),
-		LastGroup:       cloneGroupPtr(&group),
-		UpdatedAt:       e.nowFn().UTC(),
+		SpaceID:          root.SpaceID,
+		SpacePubKey:      group.SpacePubKey,
+		RecoveryXPub:     group.RecoveryXPub,
+		GroupEpoch:       1,
+		MailboxKind:      sc.MailboxKind,
+		SyncCredentials:  sc.SyncCredentials,
+		MachineGUIDHash:  MachineGUIDHash(),
+		HostID:           hostID,
+		HostName:         hostName,
+		EpochKeyB64:      connectproto.EncodeB64(epochKey),
+		LastGroup:        cloneGroupPtr(&group),
+		LastCompactionAt: &lastCompact,
+		UpdatedAt:        now,
 	}
 	if err := e.store.SaveSyncSpaceMeta(ctx, meta); err != nil {
 		return "", nil, err
@@ -824,7 +950,14 @@ func (e *Engine) CreateSpace(ctx context.Context, req CreateSpaceRequest) (recov
 	e.epochKey = epochKey
 	e.subkeys = sub
 	e.mb = mb
-	e.leases = NewLeaseManager(mb, root.SpaceID, 1, hostID, hostName, sub, e.clock)
+	e.leases = e.newLeaseManager(mb, root.SpaceID, 1, hostID, hostName, sub, e.clock)
+	e.lastCompactionAt = now
+	e.resetHostListCachesLocked()
+	e.peerProfileHTTPETags = make(map[string]string)
+	e.uploadedBlobs = make(map[string]bool)
+	e.uploadedBlobsSeeded = false
+	e.uploadedBlobRetryAfter = make(map[string]time.Time)
+	e.lastHotPushedOpID = ""
 	e.enabled = true
 	e.state = "idle"
 	e.lastError = ""
@@ -973,17 +1106,27 @@ func (e *Engine) ApproveJoinMember(ctx context.Context, member domain.SyncGroupM
 	// Re-wrap all keys under next.Epoch for clean epoch-bound key wrapping.
 	for _, m := range next.Members {
 		if m.X25519PubKey != "" {
-			if xPub, dErr := connectproto.DecodeB64(m.X25519PubKey); dErr == nil {
-				if w, wErr := WrapEpochKey(epochKey, xPub, spaceID, next.Epoch); wErr == nil {
-					next.WrappedEpochKeys[m.HostID] = w
-				}
+			xPub, dErr := connectproto.DecodeB64(m.X25519PubKey)
+			if dErr != nil {
+				return nil, fmt.Errorf("sync: invalid member %s x25519 key: %w", m.HostID, dErr)
 			}
+			w, wErr := WrapEpochKey(epochKey, xPub, spaceID, next.Epoch)
+			if wErr != nil {
+				return nil, fmt.Errorf("sync: wrap epoch key for member %s: %w", m.HostID, wErr)
+			}
+			next.WrappedEpochKeys[m.HostID] = w
 		}
 	}
-	if recPub, dErr := connectproto.DecodeB64(next.RecoveryXPub); dErr == nil {
-		if w, wErr := WrapEpochKey(epochKey, recPub, spaceID, next.Epoch); wErr == nil {
-			next.WrappedEpochKeys["recovery"] = w
+	if next.RecoveryXPub != "" {
+		recPub, dErr := connectproto.DecodeB64(next.RecoveryXPub)
+		if dErr != nil {
+			return nil, fmt.Errorf("sync: invalid recovery x25519 key: %w", dErr)
 		}
+		w, wErr := WrapEpochKey(epochKey, recPub, spaceID, next.Epoch)
+		if wErr != nil {
+			return nil, fmt.Errorf("sync: wrap epoch key for recovery: %w", wErr)
+		}
+		next.WrappedEpochKeys["recovery"] = w
 	}
 	if err := SignGroup(&next, hostID, hostPriv); err != nil {
 		return nil, err
@@ -999,18 +1142,27 @@ func (e *Engine) ApproveJoinMember(ctx context.Context, member domain.SyncGroupM
 	if err != nil {
 		return nil, err
 	}
+	var metaToSave *domain.SyncSpaceMeta
 	e.mu.Lock()
 	e.group = &next
 	e.groupETag = newETag
 	e.subkeys = sub
+	e.resetHostListCachesLocked()
 	if e.meta != nil {
 		e.meta.GroupEpoch = next.Epoch
 		e.meta.LastGroup = cloneGroupPtr(&next)
 		e.meta.UpdatedAt = e.nowFn().UTC()
-		_ = e.store.SaveSyncSpaceMeta(ctx, *e.meta)
+		cp := *e.meta
+		metaToSave = &cp
 	}
-	e.leases = NewLeaseManager(mb, spaceID, next.Epoch, e.hostID, e.hostName, sub, e.clock)
+	newLM := e.newLeaseManager(mb, spaceID, next.Epoch, e.hostID, e.hostName, sub, e.clock)
+	e.leases = newLM
 	e.mu.Unlock()
+	if metaToSave != nil {
+		_ = e.store.SaveSyncSpaceMeta(ctx, *metaToSave)
+	}
+	// Preserve active leases seamlessly across same-key epoch bump (LeasePathKey is epoch-independent).
+	e.migrateHeldLeases(ctx, newLM, false, mb)
 
 	// Publish a fresh snapshot under next.Epoch so joining desktops and P3 mobile clients can immediately read at currentEpoch.
 	if snapOps, sErr := e.store.ExportBaselineOps(ctx, hostID, attachDays); sErr == nil && len(snapOps) > 0 {
@@ -1072,6 +1224,20 @@ func (e *Engine) PreviewJoinSpace(ctx context.Context, pairURI string) (domain.S
 // JoinSpace joins an existing Sync Space after creating a pre-join SQLite backup.
 // strategy: "merge" (default, keeps both hosts' data using historical HLC) or "reset" (overwrites local tasks with space state).
 func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*domain.SyncStatus, error) {
+	e.syncOpMu.Lock()
+	defer e.syncOpMu.Unlock()
+	e.syncRunMu.Lock()
+	e.uploadMu.Lock()
+	runLocked := true
+	unlockRunAndUpload := func() {
+		if runLocked {
+			runLocked = false
+			e.uploadMu.Unlock()
+			e.syncRunMu.Unlock()
+		}
+	}
+	defer unlockRunAndUpload()
+
 	if err := e.ensureHostIdentity(ctx); err != nil {
 		return nil, err
 	}
@@ -1176,19 +1342,22 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 		}
 	}
 
+	now := e.nowFn().UTC()
+	lastCompact := now
 	meta := domain.SyncSpaceMeta{
-		SpaceID:         p.SpaceID,
-		SpacePubKey:     p.SpacePubKey,
-		RecoveryXPub:    p.RecoveryXPub,
-		GroupEpoch:      epoch,
-		MailboxKind:     sc.MailboxKind,
-		SyncCredentials: sc.SyncCredentials,
-		MachineGUIDHash: MachineGUIDHash(),
-		HostID:          hostID,
-		HostName:        hostName,
-		EpochKeyB64:     connectproto.EncodeB64(ek),
-		LastGroup:       cloneGroupPtr(grp),
-		UpdatedAt:       e.nowFn().UTC(),
+		SpaceID:          p.SpaceID,
+		SpacePubKey:      p.SpacePubKey,
+		RecoveryXPub:     p.RecoveryXPub,
+		GroupEpoch:       epoch,
+		MailboxKind:      sc.MailboxKind,
+		SyncCredentials:  sc.SyncCredentials,
+		MachineGUIDHash:  MachineGUIDHash(),
+		HostID:           hostID,
+		HostName:         hostName,
+		EpochKeyB64:      connectproto.EncodeB64(ek),
+		LastGroup:        cloneGroupPtr(grp),
+		LastCompactionAt: &lastCompact,
+		UpdatedAt:        now,
 	}
 	if err := e.store.SaveSyncSpaceMeta(ctx, meta); err != nil {
 		return nil, err
@@ -1202,7 +1371,14 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 	e.epochKey = ek
 	e.subkeys = sub
 	e.mb = mb
-	e.leases = NewLeaseManager(mb, p.SpaceID, epoch, hostID, hostName, sub, e.clock)
+	e.leases = e.newLeaseManager(mb, p.SpaceID, epoch, hostID, hostName, sub, e.clock)
+	e.lastCompactionAt = now
+	e.resetHostListCachesLocked()
+	e.peerProfileHTTPETags = make(map[string]string)
+	e.uploadedBlobs = make(map[string]bool)
+	e.uploadedBlobsSeeded = false
+	e.uploadedBlobRetryAfter = make(map[string]time.Time)
+	e.lastHotPushedOpID = ""
 	e.enabled = true
 	e.state = "idle"
 	e.lastError = ""
@@ -1210,6 +1386,8 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 
 	e.store.SetSyncCredentialsEnabled(sc.SyncCredentials)
 	e.store.SetSyncRecorder(hostID, e.clock.Next)
+	// Release syncRunMu & uploadMu (while keeping syncOpMu) before calling SyncOnce (which locks syncRunMu -> uploadMu).
+	unlockRunAndUpload()
 
 	// 1) Pull & apply all existing remote snapshots and op chunks first.
 	if err := e.SyncOnce(ctx); err != nil {
@@ -1233,6 +1411,20 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 // RecoverSpaceWithMnemonic performs complete 24-word disaster recovery across any number of prior key rotations (§4.2).
 // Exempt from inviteToken because the root SpaceSignPriv signs the new group epoch directly.
 func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, req CreateSpaceRequest) (*domain.SyncStatus, error) {
+	e.syncOpMu.Lock()
+	defer e.syncOpMu.Unlock()
+	e.syncRunMu.Lock()
+	e.uploadMu.Lock()
+	runLocked := true
+	unlockRunAndUpload := func() {
+		if runLocked {
+			runLocked = false
+			e.uploadMu.Unlock()
+			e.syncRunMu.Unlock()
+		}
+	}
+	defer unlockRunAndUpload()
+
 	if err := e.ensureHostIdentity(ctx); err != nil {
 		return nil, err
 	}
@@ -1371,19 +1563,22 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 	if err != nil {
 		return nil, err
 	}
+	now := e.nowFn().UTC()
+	lastCompact := now
 	meta := domain.SyncSpaceMeta{
-		SpaceID:         root.SpaceID,
-		SpacePubKey:     nextGroup.SpacePubKey,
-		RecoveryXPub:    nextGroup.RecoveryXPub,
-		GroupEpoch:      nextGroup.Epoch,
-		MailboxKind:     sc.MailboxKind,
-		SyncCredentials: sc.SyncCredentials,
-		MachineGUIDHash: MachineGUIDHash(),
-		HostID:          hostID,
-		HostName:        hostName,
-		EpochKeyB64:     connectproto.EncodeB64(epochKey),
-		LastGroup:       cloneGroupPtr(&nextGroup),
-		UpdatedAt:       e.nowFn().UTC(),
+		SpaceID:          root.SpaceID,
+		SpacePubKey:      nextGroup.SpacePubKey,
+		RecoveryXPub:     nextGroup.RecoveryXPub,
+		GroupEpoch:       nextGroup.Epoch,
+		MailboxKind:      sc.MailboxKind,
+		SyncCredentials:  sc.SyncCredentials,
+		MachineGUIDHash:  MachineGUIDHash(),
+		HostID:           hostID,
+		HostName:         hostName,
+		EpochKeyB64:      connectproto.EncodeB64(epochKey),
+		LastGroup:        cloneGroupPtr(&nextGroup),
+		LastCompactionAt: &lastCompact,
+		UpdatedAt:        now,
 	}
 	if err := e.store.SaveSyncSpaceMeta(ctx, meta); err != nil {
 		return nil, err
@@ -1397,7 +1592,14 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 	e.epochKey = epochKey
 	e.subkeys = sub
 	e.mb = mb
-	e.leases = NewLeaseManager(mb, root.SpaceID, nextGroup.Epoch, hostID, hostName, sub, e.clock)
+	e.leases = e.newLeaseManager(mb, root.SpaceID, nextGroup.Epoch, hostID, hostName, sub, e.clock)
+	e.lastCompactionAt = now
+	e.resetHostListCachesLocked()
+	e.peerProfileHTTPETags = make(map[string]string)
+	e.uploadedBlobs = make(map[string]bool)
+	e.uploadedBlobsSeeded = false
+	e.uploadedBlobRetryAfter = make(map[string]time.Time)
+	e.lastHotPushedOpID = ""
 	e.enabled = true
 	e.state = "idle"
 	e.lastError = ""
@@ -1405,6 +1607,7 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 
 	e.store.SetSyncCredentialsEnabled(sc.SyncCredentials)
 	e.store.SetSyncRecorder(hostID, e.clock.Next)
+	unlockRunAndUpload()
 
 	// Decrypt & apply history from curGroup.Epoch (previous epoch objects) and current epoch.
 	if prevOps, pErr := e.collectAllRemoteOps(ctx, mb, root.SpaceID, curGroup.Epoch, epochKey); pErr == nil && len(prevOps) > 0 {
@@ -1415,7 +1618,9 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 			}
 			validPrev = append(validPrev, op)
 		}
-		_, _ = e.store.ApplyRemoteSyncOpsBatch(ctx, validPrev)
+		if summary, aErr := e.store.ApplyRemoteSyncOpsBatchDetailed(ctx, validPrev); aErr == nil && summary.Applied > 0 {
+			e.notifyRemoteChanges(ctx, summary)
+		}
 	}
 	_ = e.SyncOnce(ctx)
 	e.emitMembersChanged(ctx)
@@ -1448,6 +1653,8 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 	localGrp := cloneGroupPtr(e.group)
 	spaceID := metaCopy.SpaceID
 	attachDays := e.cfg.AttachmentMaxAgeDay
+	oldEpochKey := append([]byte(nil), e.epochKey...)
+	oldSub := e.subkeys
 	e.mu.RUnlock()
 
 	if targetHostID == "" || targetHostID == selfHostID {
@@ -1474,8 +1681,27 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 		return e.Status(ctx), nil
 	}
 
-	// List all old objects BEFORE rotating so we can physically purge old-epoch chunks/snapshots afterward.
+	// List all old objects & blobs BEFORE rotating so we can re-encrypt live blobs and purge old-epoch data.
 	oldObjs, _ := mb.List(ctx, "hosts/")
+	oldBlobs, blobListErr := mb.List(ctx, "blobs/")
+	liveBlobRefs := make(map[string]bool)
+	liveRefsErr := error(nil)
+	if storeRefs, rErr := e.store.ListReferencedBlobHashes(ctx); rErr == nil {
+		for h := range storeRefs {
+			if nh := strings.ToLower(strings.TrimSpace(h)); nh != "" {
+				liveBlobRefs[nh] = true
+			}
+		}
+	} else {
+		liveRefsErr = rErr
+	}
+	if runs, rErr := e.store.ListActiveTaskRuns(ctx, 30*24*time.Hour); rErr == nil {
+		for _, r := range runs {
+			if nh := strings.ToLower(strings.TrimSpace(r.DeltaBlobSHA256)); nh != "" {
+				liveBlobRefs[nh] = true
+			}
+		}
+	}
 
 	newEpoch := cur.Epoch + 1
 	newEpochKey, err := GenerateEpochMasterKey()
@@ -1525,6 +1751,46 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 		return nil, err
 	}
 
+	// Before switching e.epochKey to newEpochKey, re-encrypt all live blobs under newSub.BlobKey
+	// and delete unreferenced/stale blobs so the revoked member cannot read orphaned blobs.
+	reencryptedBlobs := make(map[string]bool)
+	if blobListErr == nil && len(oldBlobs) > 0 {
+		oldEpoch := cur.Epoch
+		if oldEpoch < 1 {
+			oldEpoch = metaCopy.GroupEpoch
+		}
+		for _, b := range oldBlobs {
+			hash := strings.ToLower(strings.TrimSuffix(filepath.Base(b.Key), ".enc"))
+			if liveBlobRefs[hash] {
+				ct, _, gErr := mb.Get(ctx, b.Key)
+				if gErr != nil {
+					continue
+				}
+				plain, isRawBlob, decOK := decryptBlobWithOldEpochKey(oldEpochKey, oldSub, spaceID, oldEpoch, hash, b.Key, ct)
+				if !decOK {
+					continue
+				}
+				var newCT []byte
+				var encErr error
+				if isRawBlob {
+					aad := []byte(spaceID + "|blob|" + hash)
+					newCT, encErr = encryptRawAESGCMWithAEAD(newSub.BlobAEAD, newSub.BlobKey, aad, plain)
+				} else if newSub.BlobAEAD != nil {
+					newCT, encErr = EncryptObjectWithAEAD(newSub.BlobAEAD, spaceID, newEpoch, "blob", b.Key, plain)
+				} else {
+					newCT, encErr = EncryptObject(newSub.BlobKey, spaceID, newEpoch, "blob", b.Key, plain)
+				}
+				if encErr == nil {
+					if _, pErr := mb.Put(ctx, b.Key, newCT); pErr == nil {
+						reencryptedBlobs[hash] = true
+					}
+				}
+			} else if liveRefsErr == nil {
+				_ = mb.Delete(ctx, b.Key, "")
+			}
+		}
+	}
+
 	e.mu.Lock()
 	e.group = &nextGroup
 	e.groupETag = newETag
@@ -1535,9 +1801,17 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 	e.meta.LastGroup = cloneGroupPtr(&nextGroup)
 	e.meta.UpdatedAt = e.nowFn().UTC()
 	metaCopy = *e.meta
-	e.leases = NewLeaseManager(mb, spaceID, newEpoch, e.hostID, e.hostName, newSub, e.clock)
+	e.uploadedBlobs = reencryptedBlobs
+	e.uploadedBlobsSeeded = true
+	e.uploadedBlobRetryAfter = make(map[string]time.Time)
+	e.resetHostListCachesLocked()
+	newLM := e.newLeaseManager(mb, spaceID, newEpoch, e.hostID, e.hostName, newSub, e.clock)
+	e.leases = newLM
 	e.mu.Unlock()
 	_ = e.store.SaveSyncSpaceMeta(ctx, metaCopy)
+
+	// Re-acquire active held leases under the rotated LeasePathKey/LeaseKey.
+	e.migrateHeldLeases(ctx, newLM, true, mb)
 
 	// Re-encrypt full merged snapshot under the new epoch key BEFORE deleting any old objects.
 	snapOps, sErr := e.store.ExportBaselineOps(ctx, selfHostID, attachDays)
@@ -1553,10 +1827,106 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 			_ = mb.Delete(ctx, obj.Key, "")
 		}
 	}
+	// Re-publish self profile.enc under newSub.OpsKey so surviving peers can read it immediately.
+	_ = e.publishProfile(ctx)
 
 	e.emitMembersChanged(ctx)
 	e.emitStatus(ctx)
 	return e.Status(ctx), nil
+}
+
+// decryptBlobWithOldEpochKey tries both attachment blob AAD (spaceID|blob|hash) and workspace-delta
+// EncryptObject AAD across oldEpoch down to sameKeyEpochLookback.
+func decryptBlobWithOldEpochKey(oldEpochKey []byte, oldSub *EpochSubkeys, spaceID string, oldEpoch int, hash, objKey string, ct []byte) (plain []byte, isRawBlob bool, ok bool) {
+	rawAAD := []byte(spaceID + "|blob|" + hash)
+	trySub := func(sub *EpochSubkeys, ep int) ([]byte, bool, bool) {
+		if sub == nil || len(sub.BlobKey) != 32 {
+			return nil, false, false
+		}
+		if pt, err := decryptRawAESGCMWithAEAD(sub.BlobAEAD, sub.BlobKey, rawAAD, ct); err == nil {
+			return pt, true, true
+		}
+		if sub.BlobAEAD != nil {
+			if pt, err := DecryptObjectWithAEAD(sub.BlobAEAD, spaceID, ep, "blob", objKey, ct); err == nil {
+				return pt, false, true
+			}
+		} else if pt, err := DecryptObject(sub.BlobKey, spaceID, ep, "blob", objKey, ct); err == nil {
+			return pt, false, true
+		}
+		return nil, false, false
+	}
+	if pt, raw, hit := trySub(oldSub, oldEpoch); hit {
+		return pt, raw, true
+	}
+	if len(oldEpochKey) != 32 {
+		return nil, false, false
+	}
+	minEpoch := oldEpoch - sameKeyEpochLookback
+	if minEpoch < 1 {
+		minEpoch = 1
+	}
+	for ep := oldEpoch; ep >= minEpoch; ep-- {
+		sub, err := DeriveEpochSubkeys(oldEpochKey, spaceID, ep)
+		if err != nil {
+			continue
+		}
+		if pt, raw, hit := trySub(sub, ep); hit {
+			return pt, raw, true
+		}
+	}
+	return nil, false, false
+}
+
+// migrateHeldLeases preserves active held leases across same-key epoch increments (renewing under
+// the new epoch on the identical epoch-independent path) or re-acquires them under rotated keys.
+func (e *Engine) migrateHeldLeases(ctx context.Context, newLM *LeaseManager, keyRotated bool, oldMB mailbox.SyncMailbox) {
+	if newLM == nil {
+		return
+	}
+	now := e.nowFn().UTC()
+	nowMs := now.UnixMilli()
+	e.mu.RLock()
+	active := make([]LeaseHandle, 0, len(e.heldLeases))
+	for _, h := range e.heldLeases {
+		if h != nil && h.Payload.ExpiresAtMs > nowMs {
+			active = append(active, *h)
+		}
+	}
+	e.mu.RUnlock()
+	if len(active) == 0 {
+		return
+	}
+	for _, h := range active {
+		rem := time.Duration(h.Payload.ExpiresAtMs-nowMs) * time.Millisecond
+		if rem < 15*time.Second {
+			rem = 15 * time.Second
+		}
+		if !keyRotated {
+			// Same epochKey -> LeasePathKey & ObjectKey are unchanged; re-encrypt lease at new epoch.
+			hCopy := h
+			if err := newLM.Renew(ctx, &hCopy, rem); err == nil {
+				e.mu.Lock()
+				if cur, ok := e.heldLeases[h.LogicalName]; ok && cur != nil && cur.Payload.ClaimID == h.Payload.ClaimID {
+					updated := hCopy
+					e.heldLeases[h.LogicalName] = &updated
+				}
+				e.mu.Unlock()
+			}
+			continue
+		}
+		// Key rotated -> LeasePathKey changed; acquire under new key and best-effort clean old key.
+		newH, err := newLM.Acquire(ctx, h.LogicalName, h.Payload.RunID, rem)
+		if err == nil && newH != nil {
+			e.mu.Lock()
+			if cur, ok := e.heldLeases[h.LogicalName]; ok && cur != nil && cur.Payload.ClaimID == h.Payload.ClaimID {
+				e.heldLeases[h.LogicalName] = newH
+			}
+			e.mu.Unlock()
+			if oldMB != nil && h.ObjectKey != "" && h.ObjectKey != newH.ObjectKey {
+				_ = oldMB.Delete(ctx, h.ObjectKey, "")
+			}
+		}
+	}
 }
 
 // MigrateMailbox smoothly migrates an existing Sync Space from one mailbox backend to another (e.g. WebDAV <-> Relay)
@@ -1564,6 +1934,10 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*domain.SyncStatus, error) {
 	e.syncOpMu.Lock()
 	defer e.syncOpMu.Unlock()
+	e.syncRunMu.Lock()
+	defer e.syncRunMu.Unlock()
+	e.uploadMu.Lock()
+	defer e.uploadMu.Unlock()
 
 	e.mu.RLock()
 	if !e.enabled || e.meta == nil || e.group == nil || len(e.epochKey) != 32 {
@@ -1594,9 +1968,13 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 	}
 	if rm, ok := newMB.(*mailbox.RelayMailbox); ok {
 		if _, _, err := rm.InitSpace(ctx, group, req.InviteToken); err != nil {
-			// If space already initialized on target relay, proceed with PutIfMatch.
+			// If space already initialized on target relay, fetch current group ETag and update via PutIfMatch.
 			gRaw, _ := json.Marshal(group)
-			if _, pErr := newMB.Put(ctx, "group.json", gRaw); pErr != nil {
+			_, curETag, gErr := newMB.Get(ctx, "group.json")
+			if gErr != nil || strings.TrimSpace(curETag) == "" {
+				return nil, err
+			}
+			if _, pErr := newMB.PutIfMatch(ctx, "group.json", gRaw, curETag); pErr != nil {
 				return nil, err
 			}
 		}
@@ -1623,7 +2001,12 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 			e.cfg.WebDAVPassword = newCfg.WebDAVPassword
 		}
 	}
-	e.leases = NewLeaseManager(newMB, meta.SpaceID, meta.GroupEpoch, e.hostID, e.hostName, e.subkeys, e.clock)
+	e.leases = e.newLeaseManager(newMB, meta.SpaceID, meta.GroupEpoch, e.hostID, e.hostName, e.subkeys, e.clock)
+	e.resetHostListCachesLocked()
+	e.peerProfileHTTPETags = make(map[string]string)
+	e.uploadedBlobs = make(map[string]bool)
+	e.uploadedBlobsSeeded = false
+	e.uploadedBlobRetryAfter = make(map[string]time.Time)
 	e.mu.Unlock()
 
 	if baseOps, bErr := e.store.ExportBaselineOps(ctx, hostID, attachDays); bErr == nil {
@@ -1701,6 +2084,7 @@ func isWakeRelevantKey(key string) bool {
 // RunLoop executes the background debounced uploader, adaptive poller, Relay WS wake listener,
 // periodic compaction, and 7-day orphan blob GC until ctx is canceled.
 func (e *Engine) RunLoop(ctx context.Context) {
+	defer e.Close()
 	if e.SelfHostID() == "" {
 		_ = e.Init(ctx)
 	}
@@ -1708,6 +2092,62 @@ func (e *Engine) RunLoop(ctx context.Context) {
 	var debounceC <-chan time.Time
 	var wakeSyncTimer *time.Timer
 	var wakeSyncC <-chan time.Time
+
+	var triggerUploadAsync func()
+	triggerUploadAsync = func() {
+		if !e.IsEnabled() || e.closed.Load() {
+			return
+		}
+		e.uploadDirty.Store(true)
+		if !e.uploadRunning.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			for e.uploadDirty.Swap(false) {
+				if ctx.Err() != nil || e.closed.Load() || !e.IsEnabled() {
+					e.uploadRunning.Store(false)
+					return
+				}
+				_ = e.FlushPendingOps(ctx)
+			}
+			e.uploadRunning.Store(false)
+			if e.uploadDirty.Load() && ctx.Err() == nil && !e.closed.Load() && e.IsEnabled() {
+				triggerUploadAsync()
+			}
+		}()
+	}
+
+	var triggerSyncAsync func()
+	triggerSyncAsync = func() {
+		if !e.IsEnabled() || e.closed.Load() {
+			return
+		}
+		e.syncDirty.Store(true)
+		if !e.syncRunning.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			for e.syncDirty.Swap(false) {
+				if ctx.Err() != nil || e.closed.Load() || !e.IsEnabled() {
+					e.syncRunning.Store(false)
+					return
+				}
+				e.mu.RLock()
+				curState := e.state
+				groupDirty := e.groupCheckNeeded
+				e.mu.RUnlock()
+				if !groupDirty && (curState == "frozen" || curState == "clone_conflict" || curState == "upgrade_required" || curState == "error" || curState == "quota_exceeded") {
+					e.syncRunning.Store(false)
+					return
+				}
+				_ = e.SyncOnce(ctx)
+			}
+			e.syncRunning.Store(false)
+			if e.syncDirty.Load() && ctx.Err() == nil && !e.closed.Load() && e.IsEnabled() {
+				triggerSyncAsync()
+			}
+		}()
+	}
 
 	startWSIfRelay := func() {
 		e.mu.Lock()
@@ -1750,6 +2190,12 @@ func (e *Engine) RunLoop(ctx context.Context) {
 						e.groupCheckNeeded = true
 					}
 					e.mu.Unlock()
+					if up {
+						select {
+						case e.wakeSyncCh <- struct{}{}:
+						default:
+						}
+					}
 				}, func(ev mailbox.WakeEvent) {
 					if ev.Key == "group.json" {
 						e.mu.Lock()
@@ -1785,7 +2231,7 @@ func (e *Engine) RunLoop(ctx context.Context) {
 
 	startWSIfRelay()
 	if e.IsEnabled() {
-		go func() { _ = e.SyncOnce(ctx) }()
+		triggerSyncAsync()
 	}
 
 	pollTimer := time.NewTimer(e.currentPollInterval())
@@ -1812,9 +2258,7 @@ func (e *Engine) RunLoop(ctx context.Context) {
 		case <-debounceC:
 			debounceTimer = nil
 			debounceC = nil
-			if e.IsEnabled() {
-				_ = e.FlushPendingOps(ctx)
-			}
+			triggerUploadAsync()
 
 		case <-e.wakeSyncCh:
 			if wakeSyncTimer == nil {
@@ -1827,9 +2271,7 @@ func (e *Engine) RunLoop(ctx context.Context) {
 		case <-wakeSyncC:
 			wakeSyncTimer = nil
 			wakeSyncC = nil
-			if e.IsEnabled() {
-				_ = e.SyncOnce(ctx)
-			}
+			triggerSyncAsync()
 
 		case <-e.restartWakeCh:
 			startWSIfRelay()
@@ -1841,7 +2283,7 @@ func (e *Engine) RunLoop(ctx context.Context) {
 				e.mu.RUnlock()
 				// Respect frozen / clone_conflict / upgrade_required / quota_exceeded / revoked error halt (§4.5, §7.1).
 				if curState != "frozen" && curState != "clone_conflict" && curState != "upgrade_required" && curState != "error" && curState != "quota_exceeded" {
-					_ = e.SyncOnce(ctx)
+					triggerSyncAsync()
 				}
 			}
 			pollTimer.Reset(e.currentPollInterval())
@@ -1909,7 +2351,7 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 			return ctx.Err()
 		}
 		e.mu.RLock()
-		if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil || e.state == "frozen" || e.state == "clone_conflict" || e.state == "upgrade_required" || e.state == "error" {
+		if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil || e.state == "frozen" || e.state == "clone_conflict" || e.state == "upgrade_required" || e.state == "error" || e.state == "quota_exceeded" {
 			e.mu.RUnlock()
 			return nil
 		}
@@ -1919,6 +2361,7 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 		hostID := e.hostID
 		hotPush := e.onHotOpsPush
 		lanHot := e.cfg.EnableLANHotSync
+		lastHotID := e.lastHotPushedOpID
 		e.mu.RUnlock()
 
 		pending, err := e.store.ListPendingSyncOps(ctx, 200)
@@ -1927,8 +2370,32 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 		}
 
 		// Fast-path LAN direct hot-op push to connected same-space desktop peers.
+		// Track lastHotPushedOpID so failed mailbox PUT retries do not re-push identical ops.
 		if lanHot && hotPush != nil {
-			go hotPush(context.Background(), pending)
+			toPush := pending
+			if lastHotID != "" {
+				lastIdx := -1
+				for i := len(pending) - 1; i >= 0; i-- {
+					if pending[i].OpID == lastHotID {
+						lastIdx = i
+						break
+					}
+				}
+				if lastIdx >= 0 {
+					toPush = pending[lastIdx+1:]
+				}
+			}
+			if len(toPush) > 0 && !e.closed.Load() {
+				e.mu.Lock()
+				e.lastHotPushedOpID = toPush[len(toPush)-1].OpID
+				e.mu.Unlock()
+				pushBatch := append([]domain.SyncOp(nil), toPush...)
+				go func(batch []domain.SyncOp) {
+					pCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 10*time.Second)
+					defer cancel()
+					hotPush(pCtx, batch)
+				}(pushBatch)
+			}
 		}
 
 		var clockPhysMs uint64
@@ -1982,7 +2449,7 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 			CreatedAt:     e.nowFn().UTC(),
 			Ops:           pending,
 		}
-		ct, err := e.encryptChunk(sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostID, objKey, env)
+		ct, err := e.encryptChunkWithAEAD(sub.OpsAEAD, sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostID, objKey, env)
 		if err != nil {
 			return err
 		}
@@ -1993,7 +2460,7 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 			canEmergency := e.lastCompactionAt.IsZero() || e.nowFn().Sub(e.lastCompactionAt) >= 10*time.Minute
 			e.mu.RUnlock()
 			if canEmergency {
-				_ = e.CompactNow(ctx, true)
+				_ = e.compactWithPolicy(ctx, true, true)
 				_ = e.RunOrphanBlobGC(ctx)
 				if _, retryErr := mb.Put(ctx, objKey, ct); retryErr == nil {
 					err = nil
@@ -2048,12 +2515,31 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		e.mu.RUnlock()
 		return nil
 	}
+	haltedState := e.state
+	haltedErr := e.lastError
+	groupDirty := e.groupCheckNeeded
 	mb := e.mb
 	lastMigCheck := e.lastMigrationCheckAt
 	e.mu.RUnlock()
 
+	if (haltedState == "frozen" || haltedState == "error" || haltedState == "quota_exceeded") && !groupDirty {
+		switch haltedState {
+		case "frozen":
+			return mailbox.ErrSpaceFrozen
+		case "quota_exceeded":
+			return mailbox.ErrQuotaExceeded
+		default:
+			if haltedErr != "" {
+				return fmt.Errorf("%w: %s", mailbox.ErrForbidden, haltedErr)
+			}
+			return mailbox.ErrForbidden
+		}
+	}
+
 	e.mu.Lock()
-	e.state = "syncing"
+	if haltedState != "frozen" && haltedState != "error" && haltedState != "quota_exceeded" {
+		e.state = "syncing"
+	}
 	e.evictExpiredLeasesLocked()
 	e.mu.Unlock()
 
@@ -2072,6 +2558,11 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 			e.handleMailboxError(ctx, err)
 			return err
 		}
+	}
+	if haltedState == "frozen" || haltedState == "error" || haltedState == "quota_exceeded" {
+		e.mu.Lock()
+		e.state = "syncing"
+		e.mu.Unlock()
 	}
 
 	// 2. Check for signed mailbox migration pointer (throttled to startup + every 10m to avoid 5s 404 churn).
@@ -2116,15 +2607,30 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	e.checkDualRunConflicts(ctx)
 
 	// 6. Periodic compaction & 7-day orphan blob GC.
-	e.mu.RLock()
-	needCompact := e.opsSinceCompact >= compactionOpThreshold || (!e.lastCompactionAt.IsZero() && e.nowFn().Sub(e.lastCompactionAt) >= compactionMaxAge)
-	needGC := e.lastGCAt.IsZero() || e.nowFn().Sub(e.lastGCAt) >= orphanBlobGCInterval
-	e.mu.RUnlock()
+	nowCheck := e.nowFn().UTC()
+	e.mu.Lock()
+	if e.lastCompactionAt.IsZero() {
+		if e.meta != nil && e.meta.LastCompactionAt != nil && !e.meta.LastCompactionAt.IsZero() {
+			e.lastCompactionAt = e.meta.LastCompactionAt.UTC()
+		} else if e.meta != nil && !e.meta.UpdatedAt.IsZero() {
+			e.lastCompactionAt = e.meta.UpdatedAt.UTC()
+		} else {
+			e.lastCompactionAt = nowCheck
+		}
+	}
+	needCompact := e.opsSinceCompact >= compactionOpThreshold || nowCheck.Sub(e.lastCompactionAt) >= compactionMaxAge
+	needGC := e.lastGCAt.IsZero() || nowCheck.Sub(e.lastGCAt) >= orphanBlobGCInterval
+	e.mu.Unlock()
 	if needCompact {
 		_ = e.CompactNow(ctx, true)
 	}
-	if needGC {
-		_ = e.RunOrphanBlobGC(ctx)
+	if needGC && !e.closed.Load() && !e.blobGCInFlight.Load() {
+		go func() {
+			if e.closed.Load() {
+				return
+			}
+			_ = e.RunOrphanBlobGC(e.lifecycleCtx())
+		}()
 	}
 
 	now := e.nowFn().UTC()
@@ -2179,17 +2685,17 @@ func (e *Engine) refreshGroup(ctx context.Context) error {
 	meta := *e.meta
 	e.mu.RUnlock()
 
-	if rm, ok := mb.(*mailbox.RelayMailbox); ok && cur != nil && curETag != "" {
-		raw, etag, err := rm.GetIfModified(ctx, "group.json", curETag)
-		if errors.Is(err, mailbox.ErrNotModified) {
+	if cg, ok := mb.(mailbox.ConditionalGetter); ok && cur != nil && curETag != "" {
+		raw, etag, notModified, err := cg.GetIfModified(ctx, "group.json", curETag)
+		if err != nil {
+			return err
+		}
+		if notModified {
 			e.mu.Lock()
 			e.lastGroupCheckAt = e.nowFn()
 			e.groupCheckNeeded = false
 			e.mu.Unlock()
 			return nil
-		}
-		if err != nil {
-			return err
 		}
 		var g domain.SyncSpaceGroup
 		if err := json.Unmarshal(raw, &g); err != nil {
@@ -2210,6 +2716,11 @@ func (e *Engine) applyFetchedGroup(ctx context.Context, mb mailbox.SyncMailbox, 
 	e.lastGroupCheckAt = e.nowFn()
 	e.groupCheckNeeded = false
 	e.mu.Unlock()
+
+	// Always verify signature/authority BEFORE any same-epoch shortcut (P1-7).
+	if err := validateFetchedGroupAgainstLocal(meta, cur, *grp); err != nil {
+		return err
+	}
 	if cur != nil && grp.Epoch == cur.Epoch {
 		stillMember := false
 		for _, m := range grp.Members {
@@ -2234,9 +2745,6 @@ func (e *Engine) applyFetchedGroup(ctx context.Context, mb mailbox.SyncMailbox, 
 			e.mu.Unlock()
 		}
 		return nil
-	}
-	if err := validateFetchedGroupAgainstLocal(meta, cur, *grp); err != nil {
-		return err
 	}
 	if grp.ProtocolMajor > domain.SyncProtocolMajor {
 		errMsg := fmt.Sprintf("空间协议版本 v%d 高于当前客户端支持版本，请升级 StarHelm", grp.ProtocolMajor)
@@ -2267,30 +2775,70 @@ func (e *Engine) applyFetchedGroup(ctx context.Context, mb mailbox.SyncMailbox, 
 		return fmt.Errorf("%w: %s", mailbox.ErrForbidden, errMsg)
 	}
 
-	// Unwrap new epoch key if available for this host, and persist verified LastGroup for restart trust continuity.
-	e.mu.Lock()
-	metaDirty := e.meta.LastGroup == nil || grp.Epoch > e.meta.GroupEpoch
+	// If epoch advanced, UnwrapEpochKey MUST succeed before mutating e.group / e.meta (P1-7).
+	var newEK []byte
+	var newSub *EpochSubkeys
+	epochAdvanced := grp.Epoch > meta.GroupEpoch
 	if w, ok := grp.WrappedEpochKeys[hostID]; ok && hostXPriv != nil {
-		if newEK, uErr := UnwrapEpochKey(w, hostXPriv, meta.SpaceID, grp.Epoch); uErr == nil && len(newEK) == 32 {
-			if newSub, sErr := DeriveEpochSubkeys(newEK, meta.SpaceID, grp.Epoch); sErr == nil {
-				e.epochKey = newEK
-				e.subkeys = newSub
-				e.meta.GroupEpoch = grp.Epoch
-				e.meta.EpochKeyB64 = connectproto.EncodeB64(newEK)
-				e.leases = NewLeaseManager(mb, meta.SpaceID, grp.Epoch, e.hostID, e.hostName, newSub, e.clock)
-				metaDirty = true
+		ek, uErr := UnwrapEpochKey(w, hostXPriv, meta.SpaceID, grp.Epoch)
+		if uErr != nil || len(ek) != 32 {
+			if epochAdvanced {
+				if uErr != nil {
+					return fmt.Errorf("sync: unwrap epoch %d key failed: %w", grp.Epoch, uErr)
+				}
+				return fmt.Errorf("sync: unwrapped epoch %d key has invalid length %d", grp.Epoch, len(ek))
+			}
+		} else {
+			sub, sErr := DeriveEpochSubkeys(ek, meta.SpaceID, grp.Epoch)
+			if sErr != nil {
+				if epochAdvanced {
+					return fmt.Errorf("sync: derive epoch %d subkeys failed: %w", grp.Epoch, sErr)
+				}
+			} else {
+				newEK = ek
+				newSub = sub
 			}
 		}
+	} else if epochAdvanced {
+		return fmt.Errorf("sync: missing wrapped epoch %d key for host %s", grp.Epoch, hostID)
+	}
+
+	// Commit verified state atomically and persist meta copy AFTER releasing e.mu.
+	var metaToSave *domain.SyncSpaceMeta
+	var newLM *LeaseManager
+	keyRotated := false
+	e.mu.Lock()
+	metaDirty := e.meta != nil && (e.meta.LastGroup == nil || grp.Epoch > e.meta.GroupEpoch)
+	if len(newEK) == 32 && newSub != nil {
+		keyRotated = len(e.epochKey) == 32 && !bytes.Equal(e.epochKey, newEK)
+		e.epochKey = newEK
+		e.subkeys = newSub
+		if e.meta != nil {
+			e.meta.GroupEpoch = grp.Epoch
+			e.meta.EpochKeyB64 = connectproto.EncodeB64(newEK)
+		}
+		newLM = e.newLeaseManager(mb, meta.SpaceID, grp.Epoch, e.hostID, e.hostName, newSub, e.clock)
+		e.leases = newLM
+		metaDirty = true
 	}
 	e.group = grp
 	e.groupETag = etag
+	e.resetHostListCachesLocked()
 	if metaDirty && e.meta != nil {
 		e.meta.GroupEpoch = grp.Epoch
 		e.meta.LastGroup = cloneGroupPtr(grp)
 		e.meta.UpdatedAt = e.nowFn().UTC()
-		_ = e.store.SaveSyncSpaceMeta(ctx, *e.meta)
+		cp := *e.meta
+		metaToSave = &cp
 	}
 	e.mu.Unlock()
+
+	if metaToSave != nil {
+		_ = e.store.SaveSyncSpaceMeta(ctx, *metaToSave)
+	}
+	if newLM != nil {
+		e.migrateHeldLeases(ctx, newLM, keyRotated, mb)
+	}
 	e.emitMembersChanged(ctx)
 	return nil
 }
@@ -2325,6 +2873,334 @@ func snapshotGenerationKey(objKey string) string {
 	return base
 }
 
+func extractSnapshotTimeMs(snapKey string) (int64, bool) {
+	base := filepath.Base(snapKey)
+	base = strings.TrimSuffix(base, ".enc")
+	if !strings.HasPrefix(base, "snap_") {
+		return 0, false
+	}
+	hlcStr := strings.TrimPrefix(base, "snap_")
+	if idx := strings.LastIndex(hlcStr, "_p"); idx > 0 {
+		hlcStr = hlcStr[:idx]
+	}
+	parsed, err := ParseHLC(hlcStr)
+	if err != nil || parsed.PhysicalMs <= 0 {
+		return 0, false
+	}
+	return parsed.PhysicalMs, true
+}
+
+func extractOpChunkTimeMs(opKey string) (int64, bool) {
+	base := filepath.Base(opKey)
+	base = strings.TrimSuffix(base, ".enc")
+	parts := strings.SplitN(base, "_", 2)
+	if len(parts) == 0 || len(parts[0]) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(parts[0], 16, 64)
+	if err != nil || v == 0 {
+		return 0, false
+	}
+	return int64(v), true
+}
+
+func (e *Engine) resetHostListCachesLocked() {
+	e.hostsListETag = ""
+	e.peerOpsETag = make(map[string]string)
+	e.peerSnapETag = make(map[string]string)
+	e.lastFullHostDiscover = time.Time{}
+	e.groupJustChanged = true
+}
+
+type chunkFetchResult struct {
+	env *OpChunkEnvelope
+	err error
+}
+
+func (e *Engine) fetchAndDecryptChunk(ctx context.Context, mb mailbox.SyncMailbox, spaceID string, epoch int, hostID, objKey string, opsKey []byte) (*OpChunkEnvelope, error) {
+	raw, _, err := mb.Get(ctx, objKey)
+	if err != nil {
+		if errors.Is(err, mailbox.ErrNotFound) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", errTransientMailbox, err)
+	}
+	env, err := e.decryptChunkAnySameKeyEpoch(opsKey, spaceID, epoch, hostID, objKey, raw)
+	if err != nil {
+		return nil, err
+	}
+	if env.ProtocolMajor > domain.SyncProtocolMajor {
+		e.mu.Lock()
+		e.state = "upgrade_required"
+		e.lastError = fmt.Sprintf("收到主机 %s 的 v%d 同步分片，请升级 StarHelm", hostID, env.ProtocolMajor)
+		e.mu.Unlock()
+		return nil, errors.New("upgrade_required")
+	}
+	return env, nil
+}
+
+func (e *Engine) fetchChunksParallel(ctx context.Context, mb mailbox.SyncMailbox, spaceID string, epoch int, hostID string, keys []string, opsKey []byte, maxWorkers int) []chunkFetchResult {
+	n := len(keys)
+	results := make([]chunkFetchResult, n)
+	if n == 0 {
+		return results
+	}
+	if n == 1 || maxWorkers <= 1 {
+		for i, k := range keys {
+			env, err := e.fetchAndDecryptChunk(ctx, mb, spaceID, epoch, hostID, k, opsKey)
+			results[i] = chunkFetchResult{env: env, err: err}
+		}
+		return results
+	}
+	workers := maxWorkers
+	if workers > n {
+		workers = n
+	}
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= n {
+					return
+				}
+				env, err := e.fetchAndDecryptChunk(ctx, mb, spaceID, epoch, hostID, keys[idx], opsKey)
+				results[idx] = chunkFetchResult{env: env, err: err}
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func (e *Engine) applyFetchedChunksInOrder(
+	ctx context.Context,
+	hid string,
+	keys []string,
+	results []chunkFetchResult,
+	isSnapshot bool,
+	lastChunkPtr *string,
+) (store.RemoteSyncChangeSummary, bool, error) {
+	var totalSummary store.RemoteSyncChangeSummary
+	const maxRecoverableForwardDriftMs = int64(24 * time.Hour / time.Millisecond)
+	wallMs := e.nowFn().UTC().UnixMilli()
+
+	var batchOps []domain.SyncOp
+	batchLastKey := ""
+	hasBatch := false
+
+	flushBatch := func() bool {
+		if !hasBatch {
+			return true
+		}
+		if len(batchOps) > 0 {
+			summary, aErr := e.store.ApplyRemoteSyncOpsBatchDetailed(ctx, batchOps)
+			totalSummary.Merge(summary)
+			if aErr != nil {
+				return false
+			}
+		}
+		if !isSnapshot && lastChunkPtr != nil && batchLastKey != "" {
+			*lastChunkPtr = batchLastKey
+		}
+		batchOps = batchOps[:0]
+		batchLastKey = ""
+		hasBatch = false
+		return true
+	}
+
+	allOK := true
+	for i, objKey := range keys {
+		res := results[i]
+		if res.err != nil {
+			if !flushBatch() {
+				allOK = false
+				break
+			}
+			if strings.Contains(res.err.Error(), "upgrade_required") {
+				return totalSummary, false, res.err
+			}
+			if !isSnapshot && errors.Is(res.err, mailbox.ErrNotFound) {
+				// Chunk was GC'd between List and Get; skip only missing objects.
+				continue
+			}
+			if !isSnapshot && !errors.Is(res.err, errTransientMailbox) {
+				// Non-transient chunk error (e.g. decrypt failure before epoch rotation): force group refresh on next sync.
+				e.mu.Lock()
+				e.groupCheckNeeded = true
+				e.mu.Unlock()
+			}
+			allOK = false
+			// Stop advancing cursor on transient transport, decrypt, or snapshot failures so this chunk is retried next sync.
+			break
+		}
+
+		validOps := make([]domain.SyncOp, 0, len(res.env.Ops))
+		driftedCount := 0
+		for _, op := range res.env.Ops {
+			drift, hErr := e.clock.Receive(op.HLC)
+			if hErr != nil {
+				continue
+			}
+			if drift {
+				if parsed, pErr := ParseHLC(op.HLC); pErr == nil && parsed.PhysicalMs-wallMs > maxRecoverableForwardDriftMs {
+					log.Printf("sync: quarantine corrupt far-future op %s from host %s in %s (hlc=%s, ahead_ms=%d)", op.OpID, hid, objKey, op.HLC, parsed.PhysicalMs-wallMs)
+					continue
+				}
+				driftedCount++
+				continue
+			}
+			validOps = append(validOps, op)
+		}
+
+		if driftedCount > 0 {
+			// Flush preceding clean chunks first so their cursor advancement is preserved,
+			// then apply this chunk's non-drifted ops without advancing cursor past objKey.
+			if !flushBatch() {
+				allOK = false
+				break
+			}
+			if len(validOps) > 0 {
+				summary, _ := e.store.ApplyRemoteSyncOpsBatchDetailed(ctx, validOps)
+				totalSummary.Merge(summary)
+			}
+			allOK = false
+			break
+		}
+
+		batchOps = append(batchOps, validOps...)
+		batchLastKey = objKey
+		hasBatch = true
+		if len(batchOps) >= coalescedApplyBatchLimit {
+			if !flushBatch() {
+				allOK = false
+				break
+			}
+		}
+	}
+
+	if allOK && !flushBatch() {
+		allOK = false
+	}
+	return totalSummary, allOK, nil
+}
+
+func (e *Engine) applyPeerHostChunks(
+	ctx context.Context,
+	mb mailbox.SyncMailbox,
+	spaceID string,
+	epoch int,
+	hid string,
+	opsKey []byte,
+	cursor *domain.SyncCursor,
+	snapKeys []string,
+	opKeys []string,
+) (store.RemoteSyncChangeSummary, bool, bool, error) {
+	var totalSummary store.RemoteSyncChangeSummary
+	snapOK := true
+	opsOK := true
+
+	// Apply ALL parts of the latest snapshot generation if newer than cursor.LastSnapshot.
+	freshJoin := cursor.LastChunk == ""
+	sort.Strings(snapKeys)
+	if len(snapKeys) > 0 {
+		latestSnap := snapKeys[len(snapKeys)-1]
+		latestGen := snapshotGenerationKey(latestSnap)
+		if latestSnap > cursor.LastSnapshot {
+			var latestGenParts []string
+			for _, sk := range snapKeys {
+				if snapshotGenerationKey(sk) == latestGen {
+					latestGenParts = append(latestGenParts, sk)
+				}
+			}
+			snapResults := e.fetchChunksParallel(ctx, mb, spaceID, epoch, hid, latestGenParts, opsKey, pullChunkWorkers)
+			chunkSummary, ok, fatalErr := e.applyFetchedChunksInOrder(ctx, hid, latestGenParts, snapResults, true, nil)
+			totalSummary.Merge(chunkSummary)
+			if fatalErr != nil {
+				return totalSummary, false, false, fatalErr
+			}
+			if ok {
+				cursor.LastSnapshot = latestSnap
+			} else {
+				snapOK = false
+			}
+		}
+	}
+
+	// On fresh join (cursor.LastChunk == ""), skip op chunks whose timestamp prefix predates
+	// the applied snapshot minus 5 minutes of clock skew margin (P2-19).
+	var freshSnapCutoffMs int64
+	if freshJoin && cursor.LastSnapshot != "" {
+		if snapMs, ok := extractSnapshotTimeMs(cursor.LastSnapshot); ok {
+			freshSnapCutoffMs = snapMs - int64(5*time.Minute/time.Millisecond)
+		}
+	}
+
+	// Apply incremental op chunks strictly after cursor.LastChunk.
+	sort.Strings(opKeys)
+	var pendingOpKeys []string
+	for _, opKey := range opKeys {
+		if opKey <= cursor.LastChunk {
+			continue
+		}
+		if freshSnapCutoffMs > 0 {
+			if opMs, ok := extractOpChunkTimeMs(opKey); ok && opMs < freshSnapCutoffMs {
+				cursor.LastChunk = opKey
+				continue
+			}
+		}
+		pendingOpKeys = append(pendingOpKeys, opKey)
+	}
+	if len(pendingOpKeys) > 0 {
+		opResults := e.fetchChunksParallel(ctx, mb, spaceID, epoch, hid, pendingOpKeys, opsKey, pullChunkWorkers)
+		chunkSummary, ok, fatalErr := e.applyFetchedChunksInOrder(ctx, hid, pendingOpKeys, opResults, false, &cursor.LastChunk)
+		totalSummary.Merge(chunkSummary)
+		if fatalErr != nil {
+			return totalSummary, snapOK, false, fatalErr
+		}
+		if !ok {
+			opsOK = false
+		}
+	}
+	return totalSummary, snapOK, opsOK, nil
+}
+
+func deleteKeysParallel(ctx context.Context, mb mailbox.SyncMailbox, keys []string, maxWorkers int) {
+	n := len(keys)
+	if n == 0 {
+		return
+	}
+	if n == 1 || maxWorkers <= 1 {
+		for _, k := range keys {
+			_ = mb.Delete(ctx, k, "")
+		}
+		return
+	}
+	workers := maxWorkers
+	if workers > n {
+		workers = n
+	}
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= n {
+					return
+				}
+				_ = mb.Delete(ctx, keys[idx], "")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSummary, error) {
 	var totalSummary store.RemoteSyncChangeSummary
 	e.mu.RLock()
@@ -2332,12 +3208,228 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 	meta := *e.meta
 	sub := e.subkeys
 	selfHostID := e.hostID
-	e.mu.RUnlock()
-
-	objs, err := mb.List(ctx, "hosts/")
-	if err != nil {
-		return totalSummary, err
+	prevListETag := e.hostsListETag
+	lastFullDiscover := e.lastFullHostDiscover
+	groupJustChanged := e.groupJustChanged
+	var knownPeers []string
+	peerIsMobile := map[string]bool{}
+	seenPeer := map[string]bool{}
+	if e.group != nil {
+		for _, m := range e.group.Members {
+			hid := strings.TrimSpace(m.HostID)
+			if hid == "" || hid == selfHostID || seenPeer[hid] {
+				continue
+			}
+			seenPeer[hid] = true
+			knownPeers = append(knownPeers, hid)
+			if m.Role == domain.SyncRoleMobileClient {
+				peerIsMobile[hid] = true
+			}
+		}
 	}
+	for hid := range e.peers {
+		if hid != "" && hid != selfHostID && !seenPeer[hid] {
+			seenPeer[hid] = true
+			knownPeers = append(knownPeers, hid)
+		}
+	}
+	e.mu.RUnlock()
+	sort.Strings(knownPeers)
+
+	il, hasIL := mb.(mailbox.IncrementalLister)
+	now := e.nowFn()
+	if hasIL && len(knownPeers) > 0 && !lastFullDiscover.IsZero() && now.Sub(lastFullDiscover) < fullHostDiscoverInterval && !groupJustChanged {
+		type peerListTaskResult struct {
+			hid           string
+			cursor        *domain.SyncCursor
+			origLastChunk string
+			opsObjs       []mailbox.MailboxObject
+			newOpsETag    string
+			opsNotMod     bool
+			snapObjs      []mailbox.MailboxObject
+			newSnapETag   string
+			snapNotMod    bool
+			err           error
+		}
+		peerResults := make([]peerListTaskResult, len(knownPeers))
+		const maxPeerListWorkers = 6
+		workers := len(knownPeers)
+		if workers > maxPeerListWorkers {
+			workers = maxPeerListWorkers
+		}
+		listCtx, listCancel := context.WithCancel(ctx)
+		defer listCancel()
+
+		runPeerList := func(idx int) {
+			hid := knownPeers[idx]
+			res := peerListTaskResult{hid: hid, snapNotMod: true}
+			cursor, _ := e.store.GetSyncCursor(listCtx, hid)
+			if cursor == nil {
+				cursor = &domain.SyncCursor{HostID: hid}
+			}
+			res.cursor = cursor
+			res.origLastChunk = cursor.LastChunk
+
+			nowPeer := e.nowFn()
+			e.mu.Lock()
+			prevOpsETag := e.peerOpsETag[hid]
+			prevSnapETag := e.peerSnapETag[hid]
+			if curPeer, ok := e.peers[hid]; ok {
+				curPeer.Online = nowPeer.Sub(curPeer.LastHeartbeat) <= peerOnlineWindow
+				e.peers[hid] = curPeer
+			}
+			e.mu.Unlock()
+
+			opsPrefix := fmt.Sprintf("hosts/%s/ops/", hid)
+			opsObjs, newOpsETag, opsNotMod, lErr := il.ListWithOptions(listCtx, opsPrefix, cursor.LastChunk, prevOpsETag)
+			if lErr != nil {
+				res.err = lErr
+				peerResults[idx] = res
+				listCancel()
+				return
+			}
+			res.opsObjs = opsObjs
+			res.newOpsETag = newOpsETag
+			res.opsNotMod = opsNotMod
+
+			if !peerIsMobile[hid] {
+				snapPrefix := fmt.Sprintf("hosts/%s/snapshots/", hid)
+				snapObjs, newSnapETag, snapNotMod, sErr := il.ListWithOptions(listCtx, snapPrefix, "", prevSnapETag)
+				if sErr != nil {
+					res.err = sErr
+					peerResults[idx] = res
+					listCancel()
+					return
+				}
+				res.snapObjs = snapObjs
+				res.newSnapETag = newSnapETag
+				res.snapNotMod = snapNotMod
+			}
+			peerResults[idx] = res
+		}
+
+		if workers <= 1 {
+			for i := range knownPeers {
+				runPeerList(i)
+				if peerResults[i].err != nil {
+					break
+				}
+			}
+		} else {
+			jobs := make(chan int, len(knownPeers))
+			for i := range knownPeers {
+				jobs <- i
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						if listCtx.Err() != nil {
+							return
+						}
+						runPeerList(idx)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+
+		// Apply fetched peer listings in deterministic sorted peer order.
+		for i := range peerResults {
+			pr := &peerResults[i]
+			if pr.err != nil {
+				return totalSummary, pr.err
+			}
+			if pr.cursor == nil {
+				continue
+			}
+			if pr.opsNotMod && pr.snapNotMod {
+				// Both per-host listings returned 304 Not Modified: skip in O(1) / 0 bytes.
+				continue
+			}
+			hid := pr.hid
+			opsPrefix := fmt.Sprintf("hosts/%s/ops/", hid)
+			snapPrefix := fmt.Sprintf("hosts/%s/snapshots/", hid)
+
+			var snapKeys []string
+			if !pr.snapNotMod {
+				for _, o := range pr.snapObjs {
+					if strings.HasPrefix(o.Key, snapPrefix) && len(o.Key) > len(snapPrefix) {
+						snapKeys = append(snapKeys, o.Key)
+					}
+				}
+			}
+			var opKeys []string
+			if !pr.opsNotMod {
+				for _, o := range pr.opsObjs {
+					if strings.HasPrefix(o.Key, opsPrefix) && len(o.Key) > len(opsPrefix) {
+						opKeys = append(opKeys, o.Key)
+					}
+				}
+			}
+
+			hostSummary, snapOK, opsOK, fatalErr := e.applyPeerHostChunks(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, sub.OpsKey, pr.cursor, snapKeys, opKeys)
+			totalSummary.Merge(hostSummary)
+			if fatalErr != nil {
+				return totalSummary, fatalErr
+			}
+
+			e.mu.Lock()
+			if e.peerSnapETag == nil {
+				e.peerSnapETag = make(map[string]string)
+			}
+			if e.peerOpsETag == nil {
+				e.peerOpsETag = make(map[string]string)
+			}
+			if !pr.snapNotMod {
+				if snapOK {
+					e.peerSnapETag[hid] = pr.newSnapETag
+				} else {
+					e.peerSnapETag[hid] = ""
+				}
+			}
+			if !pr.opsNotMod {
+				if opsOK && pr.cursor.LastChunk == pr.origLastChunk {
+					e.peerOpsETag[hid] = pr.newOpsETag
+				} else {
+					// Either chunk application failed or cursor.LastChunk advanced (changing the ?after= query).
+					e.peerOpsETag[hid] = ""
+				}
+			}
+			e.mu.Unlock()
+
+			pr.cursor.LastSeenAt = e.nowFn().UTC()
+			_ = e.store.SaveSyncCursor(ctx, *pr.cursor)
+		}
+		return totalSummary, nil
+	}
+
+	var objs []mailbox.MailboxObject
+	var err error
+	var newListETag string
+	if hasIL {
+		var notModified bool
+		objs, newListETag, notModified, err = il.ListWithOptions(ctx, "hosts/", "", prevListETag)
+		if err != nil {
+			return totalSummary, err
+		}
+		if notModified {
+			e.mu.Lock()
+			e.lastFullHostDiscover = e.nowFn()
+			e.groupJustChanged = false
+			e.mu.Unlock()
+			return totalSummary, nil
+		}
+	} else {
+		objs, err = mb.List(ctx, "hosts/")
+		if err != nil {
+			return totalSummary, err
+		}
+	}
+	allHostsComplete := true
 
 	// Partition objects by hostId.
 	type hostFiles struct {
@@ -2372,11 +3464,18 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 		}
 	}
 
-	for hid, hf := range byHost {
+	hostIDs := make([]string, 0, len(byHost))
+	for hid := range byHost {
+		hostIDs = append(hostIDs, hid)
+	}
+	sort.Strings(hostIDs)
+
+	for _, hid := range hostIDs {
+		hf := byHost[hid]
 		if hf.profile != "" {
 			e.mu.RLock()
 			prevStamp := e.peerProfileETags[hid]
-			existingPeer, hasPeer := e.peers[hid]
+			_, hasPeer := e.peers[hid]
 			e.mu.RUnlock()
 			if prevStamp != hf.profileStamp || !hasPeer {
 				if raw, _, gErr := mb.Get(ctx, hf.profile); gErr == nil {
@@ -2392,10 +3491,13 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 					}
 				}
 			} else {
-				// Refresh online freshness without redundant network GET.
-				existingPeer.Online = e.nowFn().Sub(existingPeer.LastHeartbeat) <= peerOnlineWindow
+				// Refresh online freshness inside a single lock section so concurrent RefreshPeerProfiles updates are never clobbered.
+				nowPeer := e.nowFn()
 				e.mu.Lock()
-				e.peers[hid] = existingPeer
+				if curPeer, ok := e.peers[hid]; ok {
+					curPeer.Online = nowPeer.Sub(curPeer.LastHeartbeat) <= peerOnlineWindow
+					e.peers[hid] = curPeer
+				}
 				e.mu.Unlock()
 			}
 		}
@@ -2405,86 +3507,37 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			cursor = &domain.SyncCursor{HostID: hid}
 		}
 
-		// Apply ALL parts of the latest snapshot generation if newer than cursor.LastSnapshot.
-		sort.Strings(hf.snapshots)
-		if len(hf.snapshots) > 0 {
-			latestSnap := hf.snapshots[len(hf.snapshots)-1]
-			latestGen := snapshotGenerationKey(latestSnap)
-			if latestSnap > cursor.LastSnapshot {
-				snapOK := true
-				for _, sk := range hf.snapshots {
-					if snapshotGenerationKey(sk) != latestGen {
-						continue
-					}
-					chunkSummary, sErr := e.downloadAndApplyChunk(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, sk, sub.OpsKey)
-					totalSummary.Merge(chunkSummary)
-					if sErr != nil {
-						if strings.Contains(sErr.Error(), "upgrade_required") {
-							return totalSummary, sErr
-						}
-						snapOK = false
-						break
-					}
-				}
-				if snapOK {
-					cursor.LastSnapshot = latestSnap
-				}
-			}
+		hostSummary, snapOK, opsOK, fatalErr := e.applyPeerHostChunks(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, sub.OpsKey, cursor, hf.snapshots, hf.ops)
+		totalSummary.Merge(hostSummary)
+		if fatalErr != nil {
+			return totalSummary, fatalErr
 		}
-
-		// Apply incremental op chunks strictly after cursor.LastChunk.
-		sort.Strings(hf.ops)
-		for _, opKey := range hf.ops {
-			if opKey <= cursor.LastChunk {
-				continue
-			}
-			chunkSummary, err := e.downloadAndApplyChunk(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, opKey, sub.OpsKey)
-			totalSummary.Merge(chunkSummary)
-			if err != nil {
-				if strings.Contains(err.Error(), "upgrade_required") {
-					return totalSummary, err
-				}
-				if errors.Is(err, mailbox.ErrNotFound) {
-					// Chunk was GC'd between List and Get; skip only missing objects.
-					continue
-				}
-				if !errors.Is(err, errTransientMailbox) {
-					// Non-transient chunk error (e.g. decrypt failure before epoch rotation): force group refresh on next sync.
-					e.mu.Lock()
-					e.groupCheckNeeded = true
-					e.mu.Unlock()
-				}
-				// Stop advancing cursor on transient transport, decrypt, or clock-drift failures so this chunk is retried next sync.
-				break
-			}
-			cursor.LastChunk = opKey
+		if !snapOK || !opsOK {
+			allHostsComplete = false
 		}
 
 		cursor.LastSeenAt = e.nowFn().UTC()
 		_ = e.store.SaveSyncCursor(ctx, *cursor)
 	}
+	e.mu.Lock()
+	if allHostsComplete {
+		if newListETag != "" {
+			e.hostsListETag = newListETag
+		}
+		e.lastFullHostDiscover = e.nowFn()
+		e.groupJustChanged = false
+	} else {
+		e.hostsListETag = ""
+	}
+	e.mu.Unlock()
 	return totalSummary, nil
 }
 
 func (e *Engine) downloadAndApplyChunk(ctx context.Context, mb mailbox.SyncMailbox, spaceID string, epoch int, hostID, objKey string, opsKey []byte) (store.RemoteSyncChangeSummary, error) {
 	var empty store.RemoteSyncChangeSummary
-	raw, _, err := mb.Get(ctx, objKey)
-	if err != nil {
-		if errors.Is(err, mailbox.ErrNotFound) {
-			return empty, err
-		}
-		return empty, fmt.Errorf("%w: %v", errTransientMailbox, err)
-	}
-	env, err := e.decryptChunkAnySameKeyEpoch(opsKey, spaceID, epoch, hostID, objKey, raw)
+	env, err := e.fetchAndDecryptChunk(ctx, mb, spaceID, epoch, hostID, objKey, opsKey)
 	if err != nil {
 		return empty, err
-	}
-	if env.ProtocolMajor > domain.SyncProtocolMajor {
-		e.mu.Lock()
-		e.state = "upgrade_required"
-		e.lastError = fmt.Sprintf("收到主机 %s 的 v%d 同步分片，请升级 StarHelm", hostID, env.ProtocolMajor)
-		e.mu.Unlock()
-		return empty, errors.New("upgrade_required")
 	}
 	const maxRecoverableForwardDriftMs = int64(24 * time.Hour / time.Millisecond)
 	wallMs := e.nowFn().UTC().UnixMilli()
@@ -2565,7 +3618,7 @@ func (e *Engine) collectAllRemoteOps(ctx context.Context, mb mailbox.SyncMailbox
 			if gErr != nil {
 				continue
 			}
-			env, dErr := e.decryptChunkWithEpochKey(epochKey, sub.OpsKey, spaceID, epoch, hid, k, raw)
+			env, dErr := e.decryptChunkWithEpochKey(epochKey, sub.OpsAEAD, sub.OpsKey, spaceID, epoch, hid, k, raw)
 			if dErr != nil {
 				continue
 			}
@@ -2579,12 +3632,16 @@ func (e *Engine) collectAllRemoteOps(ctx context.Context, mb mailbox.SyncMailbox
 func (e *Engine) decryptChunkAnySameKeyEpoch(opsKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) (*OpChunkEnvelope, error) {
 	e.mu.RLock()
 	ek := e.epochKey
+	var curAEAD cipher.AEAD
+	if e.subkeys != nil && bytes.Equal(e.subkeys.OpsKey, opsKey) {
+		curAEAD = e.subkeys.OpsAEAD
+	}
 	e.mu.RUnlock()
-	return e.decryptChunkWithEpochKey(ek, opsKey, spaceID, epoch, hostID, objKey, ct)
+	return e.decryptChunkWithEpochKey(ek, curAEAD, opsKey, spaceID, epoch, hostID, objKey, ct)
 }
 
-func (e *Engine) decryptChunkWithEpochKey(epochKey, curOpsKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) (*OpChunkEnvelope, error) {
-	if env, err := e.decryptChunk(curOpsKey, spaceID, epoch, hostID, objKey, ct); err == nil {
+func (e *Engine) decryptChunkWithEpochKey(epochKey []byte, curAEAD cipher.AEAD, curOpsKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) (*OpChunkEnvelope, error) {
+	if env, err := e.decryptChunkWithAEAD(curAEAD, curOpsKey, spaceID, epoch, hostID, objKey, ct); err == nil {
 		return env, nil
 	}
 	if len(epochKey) != 32 {
@@ -2599,37 +3656,69 @@ func (e *Engine) decryptChunkWithEpochKey(epochKey, curOpsKey []byte, spaceID st
 		if err != nil {
 			continue
 		}
-		if env, err := e.decryptChunk(sub.OpsKey, spaceID, ep, hostID, objKey, ct); err == nil {
+		if env, err := e.decryptChunkWithAEAD(sub.OpsAEAD, sub.OpsKey, spaceID, ep, hostID, objKey, ct); err == nil {
 			return env, nil
 		}
 	}
 	return nil, fmt.Errorf("sync: decrypt chunk %s failed at epoch %d", objKey, epoch)
 }
 
-func (e *Engine) encryptChunk(opsKey []byte, spaceID string, epoch int, hostID, objKey string, env OpChunkEnvelope) ([]byte, error) {
+func (e *Engine) encryptChunkWithAEAD(aead cipher.AEAD, opsKey []byte, spaceID string, epoch int, hostID, objKey string, env OpChunkEnvelope) ([]byte, error) {
 	raw, err := json.Marshal(env)
 	if err != nil {
 		return nil, err
 	}
 	var gzBuf bytes.Buffer
-	gz := gzip.NewWriter(&gzBuf)
-	if _, err := gz.Write(raw); err != nil {
-		_ = gz.Close()
-		return nil, err
+	gz := chunkGzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(&gzBuf)
+	_, writeErr := gz.Write(raw)
+	closeErr := gz.Close()
+	gz.Reset(io.Discard)
+	chunkGzipWriterPool.Put(gz)
+	if writeErr != nil {
+		return nil, writeErr
 	}
-	if err := gz.Close(); err != nil {
-		return nil, err
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if aead != nil {
+		return EncryptObjectWithAEAD(aead, spaceID, epoch, hostID, objKey, gzBuf.Bytes())
 	}
 	return EncryptObject(opsKey, spaceID, epoch, hostID, objKey, gzBuf.Bytes())
 }
 
-func (e *Engine) decryptObjectAnySameKeyEpoch(keyKind string, curKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) ([]byte, error) {
-	if pt, err := DecryptObject(curKey, spaceID, epoch, hostID, objKey, ct); err == nil {
-		return pt, nil
+func (e *Engine) encryptChunk(opsKey []byte, spaceID string, epoch int, hostID, objKey string, env OpChunkEnvelope) ([]byte, error) {
+	var aead cipher.AEAD
+	if e != nil {
+		e.mu.RLock()
+		if e.subkeys != nil && bytes.Equal(e.subkeys.OpsKey, opsKey) {
+			aead = e.subkeys.OpsAEAD
+		}
+		e.mu.RUnlock()
 	}
+	return e.encryptChunkWithAEAD(aead, opsKey, spaceID, epoch, hostID, objKey, env)
+}
+
+func (e *Engine) decryptObjectAnySameKeyEpoch(keyKind string, curKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) ([]byte, error) {
 	e.mu.RLock()
 	epochKey := e.epochKey
+	var curAEAD cipher.AEAD
+	if e.subkeys != nil {
+		if keyKind == "blob" && bytes.Equal(e.subkeys.BlobKey, curKey) {
+			curAEAD = e.subkeys.BlobAEAD
+		} else if keyKind != "blob" && bytes.Equal(e.subkeys.OpsKey, curKey) {
+			curAEAD = e.subkeys.OpsAEAD
+		}
+	}
 	e.mu.RUnlock()
+
+	if curAEAD != nil {
+		if pt, err := DecryptObjectWithAEAD(curAEAD, spaceID, epoch, hostID, objKey, ct); err == nil {
+			return pt, nil
+		}
+	} else if pt, err := DecryptObject(curKey, spaceID, epoch, hostID, objKey, ct); err == nil {
+		return pt, nil
+	}
 	if len(epochKey) != 32 {
 		return nil, fmt.Errorf("sync: decrypt %s failed", objKey)
 	}
@@ -2642,19 +3731,33 @@ func (e *Engine) decryptObjectAnySameKeyEpoch(keyKind string, curKey []byte, spa
 		if err != nil {
 			continue
 		}
+		aead := sub.OpsAEAD
 		k := sub.OpsKey
 		if keyKind == "blob" {
+			aead = sub.BlobAEAD
 			k = sub.BlobKey
 		}
-		if pt, err := DecryptObject(k, spaceID, ep, hostID, objKey, ct); err == nil {
+		if aead != nil {
+			if pt, err := DecryptObjectWithAEAD(aead, spaceID, ep, hostID, objKey, ct); err == nil {
+				return pt, nil
+			}
+		} else if pt, err := DecryptObject(k, spaceID, ep, hostID, objKey, ct); err == nil {
 			return pt, nil
 		}
 	}
 	return nil, fmt.Errorf("sync: decrypt %s failed at epoch %d", objKey, epoch)
 }
 
-func (e *Engine) decryptChunk(opsKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) (*OpChunkEnvelope, error) {
-	pt, err := DecryptObject(opsKey, spaceID, epoch, hostID, objKey, ct)
+func (e *Engine) decryptChunkWithAEAD(aead cipher.AEAD, opsKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) (*OpChunkEnvelope, error) {
+	var (
+		pt  []byte
+		err error
+	)
+	if aead != nil {
+		pt, err = DecryptObjectWithAEAD(aead, spaceID, epoch, hostID, objKey, ct)
+	} else {
+		pt, err = DecryptObject(opsKey, spaceID, epoch, hostID, objKey, ct)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2679,16 +3782,25 @@ func (e *Engine) decryptChunk(opsKey []byte, spaceID string, epoch int, hostID, 
 	return &env, nil
 }
 
+func (e *Engine) decryptChunk(opsKey []byte, spaceID string, epoch int, hostID, objKey string, ct []byte) (*OpChunkEnvelope, error) {
+	return e.decryptChunkWithAEAD(nil, opsKey, spaceID, epoch, hostID, objKey, ct)
+}
+
 func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isCompaction bool) error {
 	e.mu.RLock()
 	mb := e.mb
+	if mb == nil || e.meta == nil || e.subkeys == nil || e.clock == nil {
+		e.mu.RUnlock()
+		return errors.New("sync: engine not initialized")
+	}
 	meta := *e.meta
 	sub := e.subkeys
 	hostID := e.hostID
+	clk := e.clock
 	e.mu.RUnlock()
 
-	hlc := e.clock.Next()
-	putPart := func(objKey string, partOps []domain.SyncOp) error {
+	hlc := clk.Next()
+	putPart := func(pCtx context.Context, objKey string, partOps []domain.SyncOp) error {
 		env := OpChunkEnvelope{
 			ProtocolMajor: domain.SyncProtocolMajor,
 			ProtocolMinor: domain.SyncProtocolMinor,
@@ -2699,38 +3811,75 @@ func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isComp
 			CreatedAt:     e.nowFn().UTC(),
 			Ops:           partOps,
 		}
-		ct, err := e.encryptChunk(sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostID, objKey, env)
+		ct, err := e.encryptChunkWithAEAD(sub.OpsAEAD, sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostID, objKey, env)
 		if err != nil {
 			return err
 		}
 		if ext, ok := mb.(mailbox.ExtendedMailbox); ok {
-			_, err = ext.PutWithOptions(ctx, objKey, ct, "", false, mailbox.PutOptions{IsCompaction: isCompaction})
+			_, err = ext.PutWithOptions(pCtx, objKey, ct, "", false, mailbox.PutOptions{IsCompaction: isCompaction})
 		} else {
-			_, err = mb.Put(ctx, objKey, ct)
+			_, err = mb.Put(pCtx, objKey, ct)
 		}
 		return err
 	}
 
 	if len(ops) <= maxOpsPerSnapshotPart {
-		return putPart(fmt.Sprintf("hosts/%s/snapshots/snap_%s.enc", hostID, hlc), ops)
+		return putPart(ctx, fmt.Sprintf("hosts/%s/snapshots/snap_%s.enc", hostID, hlc), ops)
 	}
-	partIdx := 0
-	for start := 0; start < len(ops); start += maxOpsPerSnapshotPart {
+	type snapPart struct {
+		objKey string
+		ops    []domain.SyncOp
+	}
+	var parts []snapPart
+	for start, partIdx := 0, 0; start < len(ops); start, partIdx = start+maxOpsPerSnapshotPart, partIdx+1 {
 		end := start + maxOpsPerSnapshotPart
 		if end > len(ops) {
 			end = len(ops)
 		}
-		objKey := fmt.Sprintf("hosts/%s/snapshots/snap_%s_p%03d.enc", hostID, hlc, partIdx)
-		if err := putPart(objKey, ops[start:end]); err != nil {
-			return err
-		}
-		partIdx++
+		parts = append(parts, snapPart{
+			objKey: fmt.Sprintf("hosts/%s/snapshots/snap_%s_p%03d.enc", hostID, hlc, partIdx),
+			ops:    ops[start:end],
+		})
 	}
-	return nil
+	wCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := snapshotUploadWorkers
+	if workers > len(parts) {
+		workers = len(parts)
+	}
+	var nextIdx atomic.Int64
+	var errOnce sync.Once
+	var firstErr error
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(parts) || wCtx.Err() != nil {
+					return
+				}
+				if err := putPart(wCtx, parts[idx].objKey, parts[idx].ops); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
-// CompactNow generates a fresh encrypted snapshot of local state and prunes covered chunks older than 30 days (§5.5).
+// CompactNow generates a fresh encrypted snapshot of local state and prunes covered self op chunks older than 7 days (§5.5).
 func (e *Engine) CompactNow(ctx context.Context, pruneOld bool) error {
+	return e.compactWithPolicy(ctx, pruneOld, false)
+}
+
+func (e *Engine) compactWithPolicy(ctx context.Context, pruneOld bool, emergency bool) error {
 	e.mu.RLock()
 	if !e.enabled || e.mb == nil || e.meta == nil {
 		e.mu.RUnlock()
@@ -2750,13 +3899,31 @@ func (e *Engine) CompactNow(ctx context.Context, pruneOld bool) error {
 	}
 
 	now := e.nowFn().UTC()
-	cutoff := now.Add(-chunkRetentionAge)
+	opCutoff := now.Add(-opChunkRetentionAge)
+	snapCutoff := now.Add(-chunkRetentionAge)
+	retainGenerations := 2
+	if emergency {
+		// On 507 ErrQuotaExceeded, aggressively prune self op chunks covered by the newly uploaded
+		// snapshot (older than 1h) and keep only the latest snapshot generation.
+		opCutoff = now.Add(-1 * time.Hour)
+		snapCutoff = now
+		retainGenerations = 1
+	}
 	if pruneOld {
 		if objs, lErr := mb.List(ctx, fmt.Sprintf("hosts/%s/", hostID)); lErr == nil {
 			var snaps []mailbox.MailboxObject
+			var keysToDelete []string
 			for _, o := range objs {
-				if strings.Contains(o.Key, "/ops/") && !o.ModTime.IsZero() && o.ModTime.Before(cutoff) {
-					_ = mb.Delete(ctx, o.Key, "")
+				if strings.Contains(o.Key, "/ops/") {
+					isOld := !o.ModTime.IsZero() && o.ModTime.Before(opCutoff)
+					if !isOld && emergency {
+						if opMs, ok := extractOpChunkTimeMs(o.Key); ok && opMs < opCutoff.UnixMilli() {
+							isOld = true
+						}
+					}
+					if isOld {
+						keysToDelete = append(keysToDelete, o.Key)
+					}
 				} else if strings.Contains(o.Key, "/snapshots/") {
 					snaps = append(snaps, o)
 				}
@@ -2772,152 +3939,349 @@ func (e *Engine) CompactNow(ctx context.Context, pruneOld bool) error {
 				byGen[gk] = append(byGen[gk], s)
 			}
 			sort.Strings(genKeys)
-			for i := 0; i < len(genKeys)-2; i++ {
+			for i := 0; i < len(genKeys)-retainGenerations; i++ {
 				parts := byGen[genKeys[i]]
 				allOld := len(parts) > 0
-				for _, p := range parts {
-					if p.ModTime.IsZero() || !p.ModTime.Before(cutoff) {
-						allOld = false
-						break
+				if !emergency {
+					for _, p := range parts {
+						if p.ModTime.IsZero() || !p.ModTime.Before(snapCutoff) {
+							allOld = false
+							break
+						}
 					}
 				}
 				if allOld {
 					for _, p := range parts {
-						_ = mb.Delete(ctx, p.Key, "")
+						keysToDelete = append(keysToDelete, p.Key)
 					}
 				}
 			}
+			deleteKeysParallel(ctx, mb, keysToDelete, mailboxDeleteWorkers)
 		}
-		_, _ = e.store.PruneUploadedSyncOpsBefore(ctx, cutoff)
+		_, _ = e.store.PruneUploadedSyncOpsBefore(ctx, opCutoff)
+		if pruner, ok := any(e.store).(interface {
+			PruneStaleSyncMetadata(context.Context, time.Duration) error
+		}); ok {
+			_ = pruner.PruneStaleSyncMetadata(ctx, chunkRetentionAge)
+		}
 	}
 
+	var metaToSave *domain.SyncSpaceMeta
 	e.mu.Lock()
 	e.opsSinceCompact = 0
 	e.lastCompactionAt = now
+	if e.state == "quota_exceeded" {
+		e.state = "idle"
+		e.lastError = ""
+	}
 	if e.meta != nil {
 		ts := now
 		e.meta.LastCompactionAt = &ts
 		e.meta.UpdatedAt = now
-		_ = e.store.SaveSyncSpaceMeta(ctx, *e.meta)
+		cp := *e.meta
+		metaToSave = &cp
 	}
 	e.mu.Unlock()
+	if metaToSave != nil {
+		_ = e.store.SaveSyncSpaceMeta(ctx, *metaToSave)
+	}
 	return nil
 }
 
-// RunOrphanBlobGC runs mark-and-sweep GC under a distributed lease, removing >30d unreferenced blobs (§5.5).
+func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
+	for _, op := range ops {
+		if op.ValueJSON == "" {
+			continue
+		}
+		if op.EntityType != "blob_ref" && op.EntityType != "run" && op.EntityType != "chat" &&
+			!strings.Contains(op.ValueJSON, "Sha256") && !strings.Contains(op.ValueJSON, "blobHash") {
+			continue
+		}
+		var ref struct {
+			DeltaBlobSHA256 string `json:"deltaBlobSha256"`
+			BlobSHA256      string `json:"blobSha256"`
+			BlobHash        string `json:"blobHash"`
+			Attachments     []struct {
+				BlobSHA256 string `json:"blobSha256"`
+			} `json:"attachments"`
+		}
+		if json.Unmarshal([]byte(op.ValueJSON), &ref) == nil {
+			if h := strings.ToLower(strings.TrimSpace(ref.DeltaBlobSHA256)); h != "" {
+				referenced[h] = true
+			}
+			if h := strings.ToLower(strings.TrimSpace(ref.BlobSHA256)); h != "" {
+				referenced[h] = true
+			}
+			if h := strings.ToLower(strings.TrimSpace(ref.BlobHash)); h != "" {
+				referenced[h] = true
+			}
+			for _, att := range ref.Attachments {
+				if h := strings.ToLower(strings.TrimSpace(att.BlobSHA256)); h != "" {
+					referenced[h] = true
+				}
+			}
+		}
+	}
+}
+
+// RunOrphanBlobGC runs fail-closed mark-and-sweep GC under a distributed lease, removing >30d unreferenced blobs (§5.5).
+// Any failure listing/fetching/decrypting local refs, host objects, snapshots, or uncompacted ops aborts BEFORE deleting any blob.
+// Chunk fetches run with bounded parallelism and the GC lease is automatically renewed if GC runs >60s.
 func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
+	if !e.blobGCInFlight.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer e.blobGCInFlight.Store(false)
+
 	tok, ok, err := e.AcquireLease(ctx, "worker:blob_gc", "", 2*time.Minute)
 	if err != nil || !ok {
 		return err
 	}
-	defer func() { _ = e.ReleaseLease(ctx, tok) }()
+	gcCtx, gcCancel := context.WithCancel(ctx)
+	renewStop := make(chan struct{})
+	var renewWG sync.WaitGroup
+	var leaseMu sync.Mutex
+	lastRenew := e.nowFn()
+	maybeRenewLease := func() {
+		leaseMu.Lock()
+		if e.nowFn().Sub(lastRenew) > 60*time.Second {
+			if rErr := e.RenewLease(gcCtx, tok, 2*time.Minute); rErr == nil {
+				lastRenew = e.nowFn()
+			}
+		}
+		leaseMu.Unlock()
+	}
+	renewWG.Add(1)
+	go func() {
+		defer renewWG.Done()
+		tk := time.NewTicker(60 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-renewStop:
+				return
+			case <-gcCtx.Done():
+				return
+			case <-tk.C:
+				leaseMu.Lock()
+				if rErr := e.RenewLease(gcCtx, tok, 2*time.Minute); rErr == nil {
+					lastRenew = e.nowFn()
+				}
+				leaseMu.Unlock()
+			}
+		}
+	}()
+	defer func() {
+		gcCancel()
+		close(renewStop)
+		renewWG.Wait()
+		_ = e.ReleaseLease(ctx, tok)
+	}()
 
 	e.mu.RLock()
 	mb := e.mb
+	metaCopy := e.meta
+	subCopy := e.subkeys
 	e.mu.RUnlock()
 	if mb == nil {
 		return nil
 	}
 
-	blobs, err := mb.List(ctx, "blobs/")
+	blobs, err := mb.List(gcCtx, "blobs/")
 	if err != nil {
 		return err
 	}
-	// Collect referenced blob hashes from store (task_runs, attachments, blob_ref ops) and active task_runs.
+	// Collect referenced blob hashes from store (task_runs, attachments, blob_ref ops) — fail closed on error.
 	referenced := map[string]bool{}
-	if storeRefs, sErr := e.store.ListReferencedBlobHashes(ctx); sErr == nil {
-		for h := range storeRefs {
-			referenced[h] = true
+	storeRefs, sErr := e.store.ListReferencedBlobHashes(gcCtx)
+	if sErr != nil {
+		return fmt.Errorf("sync: orphan blob gc list store refs: %w", sErr)
+	}
+	for h := range storeRefs {
+		if nh := strings.ToLower(strings.TrimSpace(h)); nh != "" {
+			referenced[nh] = true
 		}
 	}
-	if runs, rErr := e.store.ListActiveTaskRuns(ctx, 30*24*time.Hour); rErr == nil {
-		for _, r := range runs {
-			if r.DeltaBlobSHA256 != "" {
-				referenced[r.DeltaBlobSHA256] = true
-			}
+	runs, rErr := e.store.ListActiveTaskRuns(gcCtx, 30*24*time.Hour)
+	if rErr != nil {
+		return fmt.Errorf("sync: orphan blob gc list active runs: %w", rErr)
+	}
+	for _, r := range runs {
+		if nh := strings.ToLower(strings.TrimSpace(r.DeltaBlobSHA256)); nh != "" {
+			referenced[nh] = true
 		}
 	}
-	// Also scan latest snapshots from all hosts for blob references so remote-only references are preserved.
-	e.mu.RLock()
-	metaCopy := e.meta
-	subCopy := e.subkeys
-	e.mu.RUnlock()
-	if metaCopy != nil && subCopy != nil {
-		if hostObjs, hErr := mb.List(ctx, "hosts/"); hErr == nil {
-			snapsByHost := map[string][]string{}
-			for _, o := range hostObjs {
-				parts := strings.Split(o.Key, "/")
-				if len(parts) >= 4 && parts[0] == "hosts" && parts[2] == "snapshots" {
-					snapsByHost[parts[1]] = append(snapsByHost[parts[1]], o.Key)
-				}
+	// Fail-closed scan of all hosts' latest snapshots AND uncompacted ops newer than each host's latest snapshot.
+	if metaCopy == nil || subCopy == nil {
+		return errors.New("sync: orphan blob gc missing space metadata or subkeys")
+	}
+	hostObjs, hErr := mb.List(gcCtx, "hosts/")
+	if hErr != nil {
+		return fmt.Errorf("sync: orphan blob gc list hosts: %w", hErr)
+	}
+	snapsByHost := map[string][]string{}
+	opsByHost := map[string][]string{}
+	for _, o := range hostObjs {
+		parts := strings.Split(o.Key, "/")
+		if len(parts) < 4 || parts[0] != "hosts" {
+			continue
+		}
+		switch parts[2] {
+		case "snapshots":
+			snapsByHost[parts[1]] = append(snapsByHost[parts[1]], o.Key)
+		case "ops":
+			opsByHost[parts[1]] = append(opsByHost[parts[1]], o.Key)
+		}
+	}
+	allHosts := map[string]bool{}
+	for hid := range snapsByHost {
+		allHosts[hid] = true
+	}
+	for hid := range opsByHost {
+		allHosts[hid] = true
+	}
+
+	type gcFetchItem struct {
+		hostID string
+		key    string
+		isSnap bool
+	}
+	var fetchItems []gcFetchItem
+	for hid := range allHosts {
+		sKeys := snapsByHost[hid]
+		sort.Strings(sKeys)
+		var latestSnapMs int64
+		if len(sKeys) > 0 {
+			latestSnap := sKeys[len(sKeys)-1]
+			latestGen := snapshotGenerationKey(latestSnap)
+			if ms, ok := extractSnapshotTimeMs(latestSnap); ok {
+				latestSnapMs = ms
 			}
-			for hid, sKeys := range snapsByHost {
-				sort.Strings(sKeys)
-				if len(sKeys) == 0 {
+			for _, snapKey := range sKeys {
+				if snapshotGenerationKey(snapKey) != latestGen {
 					continue
 				}
-				latestGen := snapshotGenerationKey(sKeys[len(sKeys)-1])
-				for _, snapKey := range sKeys {
-					if snapshotGenerationKey(snapKey) != latestGen {
-						continue
-					}
-					if raw, _, gErr := mb.Get(ctx, snapKey); gErr == nil {
-						if env, dErr := e.decryptChunkAnySameKeyEpoch(subCopy.OpsKey, metaCopy.SpaceID, metaCopy.GroupEpoch, hid, snapKey, raw); dErr == nil {
-							for _, op := range env.Ops {
-								if op.ValueJSON == "" {
-									continue
-								}
-								var ref struct {
-									DeltaBlobSHA256 string `json:"deltaBlobSha256"`
-									BlobSHA256      string `json:"blobSha256"`
-									BlobHash        string `json:"blobHash"`
-									Attachments     []struct {
-										BlobSHA256 string `json:"blobSha256"`
-									} `json:"attachments"`
-								}
-								if json.Unmarshal([]byte(op.ValueJSON), &ref) == nil {
-									if ref.DeltaBlobSHA256 != "" {
-										referenced[ref.DeltaBlobSHA256] = true
-									}
-									if ref.BlobSHA256 != "" {
-										referenced[ref.BlobSHA256] = true
-									}
-									if ref.BlobHash != "" {
-										referenced[ref.BlobHash] = true
-									}
-									for _, att := range ref.Attachments {
-										if h := strings.ToLower(strings.TrimSpace(att.BlobSHA256)); h != "" {
-											referenced[h] = true
-										}
-									}
-								}
-							}
-						}
-					}
-				}
+				fetchItems = append(fetchItems, gcFetchItem{hostID: hid, key: snapKey, isSnap: true})
 			}
 		}
+		// Scan uncompacted ops chunks newer than (latestSnapMs - 5m skew) so freshly referenced blobs are preserved.
+		opKeys := opsByHost[hid]
+		sort.Strings(opKeys)
+		skewCutoffMs := latestSnapMs - int64(5*time.Minute/time.Millisecond)
+		for _, opKey := range opKeys {
+			if latestSnapMs > 0 {
+				if opMs, ok := extractOpChunkTimeMs(opKey); ok && opMs < skewCutoffMs {
+					continue
+				}
+			}
+			fetchItems = append(fetchItems, gcFetchItem{hostID: hid, key: opKey, isSnap: false})
+		}
 	}
+
+	if len(fetchItems) > 0 {
+		const orphanBlobGCWorkers = 6
+		workers := len(fetchItems)
+		if workers > orphanBlobGCWorkers {
+			workers = orphanBlobGCWorkers
+		}
+		fetchCtx, fetchCancel := context.WithCancel(gcCtx)
+		defer fetchCancel()
+
+		jobs := make(chan gcFetchItem, len(fetchItems))
+		for _, item := range fetchItems {
+			jobs <- item
+		}
+		close(jobs)
+
+		var refMu sync.Mutex
+		var errMu sync.Mutex
+		var firstErr error
+		setErr := func(err error) {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+				fetchCancel()
+			}
+			errMu.Unlock()
+		}
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				localRefs := make(map[string]bool)
+				for item := range jobs {
+					if fetchCtx.Err() != nil {
+						return
+					}
+					maybeRenewLease()
+					raw, _, gErr := mb.Get(fetchCtx, item.key)
+					if !item.isSnap && errors.Is(gErr, mailbox.ErrNotFound) {
+						continue
+					}
+					if gErr != nil {
+						if item.isSnap {
+							setErr(fmt.Errorf("sync: orphan blob gc get snapshot %s: %w", item.key, gErr))
+						} else {
+							setErr(fmt.Errorf("sync: orphan blob gc get op chunk %s: %w", item.key, gErr))
+						}
+						return
+					}
+					env, dErr := e.decryptChunkAnySameKeyEpoch(subCopy.OpsKey, metaCopy.SpaceID, metaCopy.GroupEpoch, item.hostID, item.key, raw)
+					if dErr != nil {
+						if item.isSnap {
+							setErr(fmt.Errorf("sync: orphan blob gc decrypt snapshot %s: %w", item.key, dErr))
+						} else {
+							setErr(fmt.Errorf("sync: orphan blob gc decrypt op chunk %s: %w", item.key, dErr))
+						}
+						return
+					}
+					collectBlobRefsFromOps(env.Ops, localRefs)
+				}
+				if len(localRefs) > 0 {
+					refMu.Lock()
+					for h := range localRefs {
+						referenced[h] = true
+					}
+					refMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+
+	maybeRenewLease()
 	cutoff := e.nowFn().UTC().Add(-chunkRetentionAge)
+	var keysToDelete []string
 	for _, b := range blobs {
 		if b.ModTime.IsZero() || !b.ModTime.Before(cutoff) {
 			continue
 		}
-		name := strings.TrimSuffix(filepath.Base(b.Key), ".enc")
+		name := strings.ToLower(strings.TrimSuffix(filepath.Base(b.Key), ".enc"))
 		if !referenced[name] {
-			_ = mb.Delete(ctx, b.Key, "")
+			keysToDelete = append(keysToDelete, b.Key)
 		}
 	}
+	deleteKeysParallel(gcCtx, mb, keysToDelete, mailboxDeleteWorkers)
 	nowGC := e.nowFn().UTC()
+	var metaToSave *domain.SyncSpaceMeta
 	e.mu.Lock()
 	e.lastGCAt = nowGC
 	if e.meta != nil {
 		ts := nowGC
 		e.meta.LastGCAt = &ts
 		e.meta.UpdatedAt = nowGC
-		_ = e.store.SaveSyncSpaceMeta(ctx, *e.meta)
+		cp := *e.meta
+		metaToSave = &cp
 	}
 	e.mu.Unlock()
+	if metaToSave != nil {
+		_ = e.store.SaveSyncSpaceMeta(gcCtx, *metaToSave)
+	}
 	return nil
 }
 
@@ -2961,7 +4325,7 @@ func (e *Engine) SetSelfUpdateProgress(state, targetVersion, errMsg string, prog
 		if e.closed.Load() {
 			return
 		}
-		pubCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		pubCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 10*time.Second)
 		defer cancel()
 		_ = e.publishProfileThrottled(pubCtx, true)
 	}()
@@ -2988,7 +4352,71 @@ func (e *Engine) RefreshPeerProfiles(ctx context.Context) {
 	meta := *e.meta
 	sub := e.subkeys
 	selfHostID := e.hostID
+	var peerHostIDs []string
+	seenPeer := map[string]bool{}
+	if e.group != nil {
+		for _, m := range e.group.Members {
+			hid := strings.TrimSpace(m.HostID)
+			if hid == "" || hid == selfHostID || seenPeer[hid] {
+				continue
+			}
+			if m.Role != "" && m.Role != domain.SyncRoleDesktopAdmin {
+				continue
+			}
+			seenPeer[hid] = true
+			peerHostIDs = append(peerHostIDs, hid)
+		}
+	}
+	for hid := range e.peers {
+		if hid != "" && hid != selfHostID && !seenPeer[hid] {
+			seenPeer[hid] = true
+			peerHostIDs = append(peerHostIDs, hid)
+		}
+	}
 	e.mu.Unlock()
+
+	// Prefer direct conditional GET per known peer (If-None-Match) to avoid List("hosts/") on every 1.5s poll.
+	if cg, ok := mb.(mailbox.ConditionalGetter); ok && len(peerHostIDs) > 0 {
+		for _, hid := range peerHostIDs {
+			objKey := fmt.Sprintf("hosts/%s/profile.enc", hid)
+			e.mu.RLock()
+			prevETag := e.peerProfileHTTPETags[hid]
+			e.mu.RUnlock()
+			raw, newETag, notModified, gErr := cg.GetIfModified(ctx, objKey, prevETag)
+			if gErr != nil {
+				continue
+			}
+			if notModified {
+				nowPeer := e.nowFn()
+				e.mu.Lock()
+				if curPeer, ok := e.peers[hid]; ok {
+					curPeer.Online = nowPeer.Sub(curPeer.LastHeartbeat) <= peerOnlineWindow
+					e.peers[hid] = curPeer
+				}
+				e.mu.Unlock()
+				continue
+			}
+			pt, dErr := e.decryptObjectAnySameKeyEpoch("ops", sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hid, objKey, raw)
+			if dErr != nil {
+				continue
+			}
+			var prof domain.SyncPeerProfile
+			if json.Unmarshal(pt, &prof) != nil {
+				continue
+			}
+			prof.Online = e.nowFn().Sub(prof.LastHeartbeat) <= peerOnlineWindow
+			e.mu.Lock()
+			e.peers[hid] = prof
+			if newETag != "" {
+				if e.peerProfileHTTPETags == nil {
+					e.peerProfileHTTPETags = make(map[string]string)
+				}
+				e.peerProfileHTTPETags[hid] = newETag
+			}
+			e.mu.Unlock()
+		}
+		return
+	}
 
 	objs, err := mb.List(ctx, "hosts/")
 	if err != nil {
@@ -3184,7 +4612,15 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	}
 	raw, _ := json.Marshal(prof)
 	objKey := fmt.Sprintf("hosts/%s/profile.enc", hostID)
-	ct, err := EncryptObject(sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostID, objKey, raw)
+	var (
+		ct  []byte
+		err error
+	)
+	if sub.OpsAEAD != nil {
+		ct, err = EncryptObjectWithAEAD(sub.OpsAEAD, meta.SpaceID, meta.GroupEpoch, hostID, objKey, raw)
+	} else {
+		ct, err = EncryptObject(sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostID, objKey, raw)
+	}
 	if err != nil {
 		return err
 	}
@@ -3384,7 +4820,7 @@ func (e *Engine) PublishTaskRun(ctx context.Context, run domain.TaskRunProjectio
 	}
 	run.OwnerHostID = e.hostID
 	run.OwnerHostName = e.hostName
-	if run.HLC == "" {
+	if run.HLC == "" && e.clock != nil {
 		run.HLC = e.clock.Next()
 	}
 	e.mu.RUnlock()
@@ -3420,7 +4856,12 @@ func (e *Engine) UploadWorkspaceDelta(ctx context.Context, repoDir string) (blob
 	sum := sha256.Sum256(encoded)
 	blobHash := hex.EncodeToString(sum[:])
 	objKey := "blobs/" + blobHash + ".enc"
-	ct, err := EncryptObject(sub.BlobKey, meta.SpaceID, meta.GroupEpoch, "blob", objKey, encoded)
+	var ct []byte
+	if sub.BlobAEAD != nil {
+		ct, err = EncryptObjectWithAEAD(sub.BlobAEAD, meta.SpaceID, meta.GroupEpoch, "blob", objKey, encoded)
+	} else {
+		ct, err = EncryptObject(sub.BlobKey, meta.SpaceID, meta.GroupEpoch, "blob", objKey, encoded)
+	}
 	if err != nil {
 		return "", "", "", err
 	}
@@ -3478,14 +4919,13 @@ func isValidHex64(s string) bool {
 	return true
 }
 
-func encryptRawAESGCM(key, aad, plaintext []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
+func encryptRawAESGCMWithAEAD(gcm cipher.AEAD, key, aad, plaintext []byte) ([]byte, error) {
+	if gcm == nil {
+		var err error
+		gcm, err = connectproto.NewAESGCMAEAD(key)
+		if err != nil {
+			return nil, err
+		}
 	}
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
@@ -3496,14 +4936,17 @@ func encryptRawAESGCM(key, aad, plaintext []byte) ([]byte, error) {
 	return gcm.Seal(out, nonce, plaintext, aad), nil
 }
 
-func decryptRawAESGCM(key, aad, ct []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
+func encryptRawAESGCM(key, aad, plaintext []byte) ([]byte, error) {
+	return encryptRawAESGCMWithAEAD(nil, key, aad, plaintext)
+}
+
+func decryptRawAESGCMWithAEAD(gcm cipher.AEAD, key, aad, ct []byte) ([]byte, error) {
+	if gcm == nil {
+		var err error
+		gcm, err = connectproto.NewAESGCMAEAD(key)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(ct) < gcm.NonceSize()+gcm.Overhead() {
 		return nil, errors.New("sync: ciphertext too short")
@@ -3511,6 +4954,10 @@ func decryptRawAESGCM(key, aad, ct []byte) ([]byte, error) {
 	nonce := ct[:gcm.NonceSize()]
 	body := ct[gcm.NonceSize():]
 	return gcm.Open(nil, nonce, body, aad)
+}
+
+func decryptRawAESGCM(key, aad, ct []byte) ([]byte, error) {
+	return decryptRawAESGCMWithAEAD(nil, key, aad, ct)
 }
 
 // UploadBlob encrypts plaintext bytes with subkeys.BlobKey (AES-256-GCM, AAD = spaceID|blob|sha256Hex)
@@ -3532,22 +4979,30 @@ func (e *Engine) UploadBlob(ctx context.Context, sha256Hex string, plain []byte)
 	mb := e.mb
 	meta := *e.meta
 	blobKey := append([]byte(nil), e.subkeys.BlobKey...)
+	blobAEAD := e.subkeys.BlobAEAD
 	e.mu.RUnlock()
 
 	aad := []byte(meta.SpaceID + "|blob|" + sha256Hex)
-	ct, err := encryptRawAESGCM(blobKey, aad, plain)
+	ct, err := encryptRawAESGCMWithAEAD(blobAEAD, blobKey, aad, plain)
 	if err != nil {
 		return err
 	}
 	objKey := "blobs/" + sha256Hex + ".enc"
-	if _, err := mb.Put(ctx, objKey, ct); err != nil {
-		return err
+	if mb.SupportsCAS() {
+		if _, err := mb.PutIfMatch(ctx, objKey, ct, ""); err != nil && !errors.Is(err, mailbox.ErrPreconditionFailed) {
+			return err
+		}
+	} else {
+		if _, err := mb.Put(ctx, objKey, ct); err != nil {
+			return err
+		}
 	}
 	e.mu.Lock()
 	if e.uploadedBlobs == nil {
 		e.uploadedBlobs = make(map[string]bool)
 	}
 	e.uploadedBlobs[sha256Hex] = true
+	delete(e.uploadedBlobRetryAfter, sha256Hex)
 	e.mu.Unlock()
 	return nil
 }
@@ -3567,6 +5022,7 @@ func (e *Engine) DownloadBlob(ctx context.Context, sha256Hex string) ([]byte, er
 	mb := e.mb
 	meta := *e.meta
 	blobKey := append([]byte(nil), e.subkeys.BlobKey...)
+	blobAEAD := e.subkeys.BlobAEAD
 	epochKey := append([]byte(nil), e.epochKey...)
 	e.mu.RUnlock()
 
@@ -3576,7 +5032,7 @@ func (e *Engine) DownloadBlob(ctx context.Context, sha256Hex string) ([]byte, er
 		return nil, err
 	}
 	aad := []byte(meta.SpaceID + "|blob|" + sha256Hex)
-	plain, dErr := decryptRawAESGCM(blobKey, aad, ct)
+	plain, dErr := decryptRawAESGCMWithAEAD(blobAEAD, blobKey, aad, ct)
 	if dErr != nil && len(epochKey) == 32 {
 		minEpoch := meta.GroupEpoch - sameKeyEpochLookback
 		if minEpoch < 1 {
@@ -3587,7 +5043,7 @@ func (e *Engine) DownloadBlob(ctx context.Context, sha256Hex string) ([]byte, er
 			if sErr != nil {
 				continue
 			}
-			if pt, okErr := decryptRawAESGCM(epSub.BlobKey, aad, ct); okErr == nil {
+			if pt, okErr := decryptRawAESGCMWithAEAD(epSub.BlobAEAD, epSub.BlobKey, aad, ct); okErr == nil {
 				plain = pt
 				dErr = nil
 				break
@@ -3698,7 +5154,9 @@ func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
 	}
 	e.mu.RLock()
 	enabled := e.enabled && e.mb != nil && e.meta != nil && e.subkeys != nil
+	mb := e.mb
 	maxAgeDays := e.cfg.AttachmentMaxAgeDay
+	seeded := e.uploadedBlobsSeeded
 	e.mu.RUnlock()
 	if !enabled {
 		e.blobUploadInFlight.Store(false)
@@ -3712,12 +5170,16 @@ func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
 		e.blobUploadInFlight.Store(false)
 		return
 	}
+	now := e.nowFn()
 	var pending []domain.Attachment
 	seenHash := make(map[string]bool, len(atts))
 	e.mu.RLock()
 	for _, att := range atts {
 		h := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
 		if !isValidHex64(h) || seenHash[h] || e.uploadedBlobs[h] {
+			continue
+		}
+		if retryAt, ok := e.uploadedBlobRetryAfter[h]; ok && now.Before(retryAt) {
 			continue
 		}
 		seenHash[h] = true
@@ -3728,10 +5190,26 @@ func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
 		e.blobUploadInFlight.Store(false)
 		return
 	}
-	go func(items []domain.Attachment) {
+	go func(items []domain.Attachment, needSeed bool) {
 		defer e.blobUploadInFlight.Store(false)
-		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		bgCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 2*time.Minute)
 		defer cancel()
+		if needSeed && mb != nil {
+			if existing, lErr := mb.List(bgCtx, "blobs/"); lErr == nil {
+				e.mu.Lock()
+				if e.uploadedBlobs == nil {
+					e.uploadedBlobs = make(map[string]bool)
+				}
+				for _, b := range existing {
+					bh := strings.ToLower(strings.TrimSuffix(filepath.Base(b.Key), ".enc"))
+					if isValidHex64(bh) {
+						e.uploadedBlobs[bh] = true
+					}
+				}
+				e.uploadedBlobsSeeded = true
+				e.mu.Unlock()
+			}
+		}
 		for _, att := range items {
 			if e.closed.Load() {
 				return
@@ -3751,10 +5229,17 @@ func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
 			if rErr != nil || int64(len(plain)) > maxAttachmentBlobUploadBytes {
 				continue
 			}
-			// Best-effort upload; errors never interrupt OpLog sync.
-			_ = e.UploadBlob(bgCtx, h, plain)
+			// Best-effort upload; errors back off per hash for 5m so failed blobs never hammer the mailbox.
+			if uErr := e.UploadBlob(bgCtx, h, plain); uErr != nil {
+				e.mu.Lock()
+				if e.uploadedBlobRetryAfter == nil {
+					e.uploadedBlobRetryAfter = make(map[string]time.Time)
+				}
+				e.uploadedBlobRetryAfter[h] = e.nowFn().Add(5 * time.Minute)
+				e.mu.Unlock()
+			}
 		}
-	}(pending)
+	}(pending, !seeded)
 }
 
 // pullRemoteQuick performs a best-effort bounded remote pull without blocking on a busy SyncOnce.
@@ -3891,6 +5376,13 @@ func (e *Engine) ScanLocalRepoMappings(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	existingMappings, _ := e.store.ListLocalRepoMappings(ctx)
+	wipByCID := make(map[string]string, len(existingMappings))
+	for _, ex := range existingMappings {
+		if ex.RepoCanonicalID != "" && ex.WIPBranchMode != "" {
+			wipByCID[ex.RepoCanonicalID] = ex.WIPBranchMode
+		}
+	}
 	count := 0
 	for _, r := range cfg.Repos {
 		if strings.TrimSpace(r.Path) == "" {
@@ -3904,12 +5396,8 @@ func (e *Engine) ScanLocalRepoMappings(ctx context.Context) (int, error) {
 			name = r.Name
 		}
 		wipMode := domain.WIPModeOff
-		if existing, _ := e.store.ListLocalRepoMappings(ctx); len(existing) > 0 {
-			for _, ex := range existing {
-				if ex.RepoCanonicalID == cid && ex.WIPBranchMode != "" {
-					wipMode = ex.WIPBranchMode
-				}
-			}
+		if existingMode := wipByCID[cid]; existingMode != "" {
+			wipMode = existingMode
 		}
 		if err := e.store.UpsertLocalRepoMapping(ctx, domain.LocalRepoMapping{
 			RepoCanonicalID: cid,
@@ -3926,13 +5414,19 @@ func (e *Engine) ScanLocalRepoMappings(ctx context.Context) (int, error) {
 
 // IngestHotOps applies ops pushed directly over LAN/Tailscale Connect peers (fast-path).
 func (e *Engine) IngestHotOps(ctx context.Context, ops []domain.SyncOp) (int, error) {
-	selfID := e.SelfHostID()
+	e.mu.RLock()
+	selfID := e.hostID
+	clk := e.clock
+	e.mu.RUnlock()
+	if clk == nil {
+		return 0, errors.New("sync: clock not initialized")
+	}
 	validOps := make([]domain.SyncOp, 0, len(ops))
 	for _, op := range ops {
 		if op.HostID == selfID {
 			continue
 		}
-		if drift, hErr := e.clock.Receive(op.HLC); hErr != nil || drift {
+		if drift, hErr := clk.Receive(op.HLC); hErr != nil || drift {
 			continue
 		}
 		validOps = append(validOps, op)
@@ -3952,7 +5446,9 @@ func (e *Engine) notifyRemoteChanges(ctx context.Context, summary store.RemoteSy
 		return
 	}
 	if e.emitFn != nil {
-		e.emitFn("state:changed", nil)
+		if summary.TasksChanged || summary.SettingsChanged || summary.SplitJobsChanged {
+			e.emitFn("state:changed", nil)
+		}
 		if summary.AutomationsChanged {
 			e.emitFn("automation:changed", nil)
 		}

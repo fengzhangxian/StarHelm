@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -653,7 +654,7 @@ func TestWave2_TaskSchedulesWakeLeaseMarkPendingAndRepoMapping(t *testing.T) {
 		t.Fatalf("expected MarkPendingTaskSchedules to set hasPendingTaskSchedules=true")
 	}
 
-	// 2. ShelvedUntil auto-wake acquires & releases wake:<taskSyncKey> lease.
+	// 2. ShelvedUntil auto-wake acquires wake-scoped wake:<taskSyncKey>:<wakeUnix> lease and lets it expire naturally (no immediate release).
 	now := time.Now().UTC()
 	pastWake := now.Add(-1 * time.Minute)
 	shelvedTask := domain.Task{
@@ -672,7 +673,7 @@ func TestWave2_TaskSchedulesWakeLeaseMarkPendingAndRepoMapping(t *testing.T) {
 		t.Fatalf("SaveTask shelvedTask: %v", err)
 	}
 
-	wakeLeaseKey := "wake:" + shelvedTask.SyncKey
+	wakeLeaseKey := fmt.Sprintf("wake:%s:%d", shelvedTask.SyncKey, pastWake.UTC().Unix())
 	coordB.HoldRemoteLease(wakeLeaseKey, "host-A")
 	sched.MarkPendingTaskSchedules()
 	sched.tickTaskSchedules(ctx, now)
@@ -682,7 +683,7 @@ func TestWave2_TaskSchedulesWakeLeaseMarkPendingAndRepoMapping(t *testing.T) {
 		t.Fatalf("task must remain shelved when remote host holds %s, got %+v", wakeLeaseKey, stillShelved)
 	}
 
-	// Release remote lease -> Host B wins wake lease, unshelves task, and releases lease.
+	// Release remote lease -> Host B wins wake-scoped lease, unshelves task, and retains lease until natural TTL expiry.
 	coordB.ClearLease(wakeLeaseKey)
 	sched.MarkPendingTaskSchedules()
 	sched.tickTaskSchedules(ctx, now)
@@ -705,8 +706,8 @@ func TestWave2_TaskSchedulesWakeLeaseMarkPendingAndRepoMapping(t *testing.T) {
 		}
 	}
 	coordB.mu.Unlock()
-	if !acquiredWake || !releasedWake {
-		t.Fatalf("expected %s acquired=%v and released=%v", wakeLeaseKey, acquiredWake, releasedWake)
+	if !acquiredWake || releasedWake {
+		t.Fatalf("expected %s acquired=true and released=false (natural TTL expiry), got acquired=%v released=%v", wakeLeaseKey, acquiredWake, releasedWake)
 	}
 	notif.mu.Lock()
 	wakeNotifs := len(notif.notifs)

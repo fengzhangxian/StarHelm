@@ -124,7 +124,7 @@ function inspectListPublishState(rawItem: CodeReviewItem) {
   };
 }
 
-export function CodeReviewScreen({
+export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   theme,
   items,
   repos = [],
@@ -539,7 +539,7 @@ export function CodeReviewScreen({
       </BottomSheet>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   root: { flex: 1 },

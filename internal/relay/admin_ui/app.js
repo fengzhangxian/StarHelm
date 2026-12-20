@@ -412,7 +412,7 @@
     }, 3200);
   }
 
-  async function copyText(text, label = '已复制到剪贴板') {
+  async function copyText(text, label = '已复制到剪贴板', failLabel = '复制失败，请手动选中复制') {
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
@@ -427,8 +427,10 @@
         ta.remove();
       }
       toast(label, 'ok');
+      return true;
     } catch (_) {
-      toast('复制失败，请手动选中复制', 'warn');
+      toast(failLabel, 'warn');
+      return false;
     }
   }
 
@@ -566,6 +568,7 @@
   }
 
   function closeDrawer() {
+    state.drawerSeq = (state.drawerSeq || 0) + 1;
     $('drawerOverlay').classList.add('hidden');
     $('drawerBody').innerHTML = '';
   }
@@ -666,9 +669,23 @@
     loadActiveSection();
   }
 
+  function isEditingInViewContainer() {
+    const container = $('viewContainer');
+    if (!container) return false;
+    const ae = document.activeElement;
+    if (ae && container.contains(ae)) {
+      const tag = ae.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable) return true;
+    }
+    const invNote = $('invNote');
+    if (invNote && typeof invNote.value === 'string' && invNote.value.trim().length > 0) return true;
+    return false;
+  }
+
   function startAutoRefresh() {
     stopAutoRefresh();
     state.autoRefreshTimer = setInterval(() => {
+      if (document.hidden) return;
       if (state.user && !state.user.mustChangePassword) {
         loadActiveSection({ silent: true });
       }
@@ -728,40 +745,50 @@
 
   async function loadActiveSection(opts = {}) {
     if (!state.user || state.user.mustChangePassword) return;
+    const reqSeq = (state.loadSeq = (state.loadSeq || 0) + 1);
+    const silent = Boolean(opts.silent);
     const container = $('viewContainer');
     setRefreshLoading(true);
-    if (!opts.silent) {
+    if (!silent) {
       container.innerHTML = renderSkeleton(state.activeSection);
     }
     try {
       switch (state.activeSection) {
-        case 'overview': await loadOverview(); break;
-        case 'spaces': await loadSpaces(); break;
-        case 'hosts': await loadHosts(); break;
-        case 'invites': await loadInvites(); break;
-        case 'push': await loadPush(); break;
-        case 'audit': await loadAuditSection(); break;
-        case 'rbac': await loadRBACSection(); break;
-        case 'system': await loadSystem(); break;
+        case 'overview': await loadOverview(reqSeq, opts); break;
+        case 'spaces': await loadSpaces(reqSeq, opts); break;
+        case 'hosts': await loadHosts(reqSeq, opts); break;
+        case 'invites': await loadInvites(reqSeq, opts); break;
+        case 'push': await loadPush(reqSeq, opts); break;
+        case 'audit': await loadAuditSection(reqSeq, opts); break;
+        case 'rbac': await loadRBACSection(reqSeq, opts); break;
+        case 'system': await loadSystem(reqSeq, opts); break;
       }
+      if (reqSeq !== state.loadSeq) return;
       updateLastUpdatedUI();
     } catch (err) {
+      if (reqSeq !== state.loadSeq) return;
       if (err && err.status === 401) return;
-      container.innerHTML = `<div class="alert alert-danger">加载视图数据失败：${esc(err.message || err)}</div>`;
+      if (!silent) {
+        container.innerHTML = `<div class="alert alert-danger">加载视图数据失败：${esc(err.message || err)}</div>`;
+      }
     } finally {
-      setRefreshLoading(false);
+      if (reqSeq === state.loadSeq) {
+        setRefreshLoading(false);
+      }
     }
   }
 
   // ==================== 1. Overview ====================
-  async function loadOverview() {
+  async function loadOverview(reqSeq, opts = {}) {
     const ov = await api('overview');
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.overview = ov;
     state.counts.spaces = ov.totalSpaces;
     state.counts.hosts = ov.connectHostsOnline;
     state.syncEnabled = Boolean(ov.syncEnabled);
     state.registrationMode = ov.registrationMode || 'invite_only';
     renderSidebar();
+    if (opts.silent && isEditingInViewContainer()) return;
     renderOverview();
   }
 
@@ -967,11 +994,16 @@
   }
 
   // ==================== 2. Sync Spaces ====================
-  async function loadSpaces() {
+  async function loadSpaces(reqSeq, opts = {}) {
     const res = await api('spaces');
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.spaces = res.spaces || [];
     state.counts.spaces = state.spaces.length;
     renderSidebar();
+    if (opts.silent && isEditingInViewContainer()) {
+      if ($('spacesListMount')) renderSpacesListOnly();
+      return;
+    }
     renderSpaces();
   }
 
@@ -1162,11 +1194,14 @@
   }
 
   async function openSpaceDetailDrawer(spaceID) {
+    const reqSeq = (state.drawerSeq = (state.drawerSeq || 0) + 1);
     openDrawer('同步空间详情', `<span>${esc(spaceID)}</span>${renderCopyBtn(spaceID, '复制 Space ID')}`, '<div class="empty-state">加载空间元数据...</div>');
     try {
       const d = await api('spaces/' + encodeURIComponent(spaceID) + '/detail');
+      if (reqSeq !== state.drawerSeq) return;
       renderSpaceDetailDrawer(d);
     } catch (err) {
+      if (reqSeq !== state.drawerSeq) return;
       $('drawerBody').innerHTML = `<div class="alert alert-danger">加载空间详情失败：${esc(err.message)}</div>`;
     }
   }
@@ -1448,11 +1483,13 @@
   }
 
   // ==================== 3. Online Connect Hosts ====================
-  async function loadHosts() {
+  async function loadHosts(reqSeq, opts = {}) {
     const res = await api('hosts');
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.hosts = res.hosts || [];
     state.counts.hosts = state.hosts.length;
     renderSidebar();
+    if (opts.silent && isEditingInViewContainer()) return;
     renderHosts();
   }
 
@@ -1634,19 +1671,26 @@
   }
 
   // ==================== 4. Invites & Registration ====================
-  async function loadInvites() {
+  async function loadInvites(reqSeq, opts = {}) {
     const ov = state.overview || (hasPerm('overview:read') ? await api('overview') : null);
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
     if (ov) {
       state.syncEnabled = Boolean(ov.syncEnabled);
       state.registrationMode = ov.registrationMode || 'invite_only';
     }
     if (!state.syncEnabled) {
+      if (opts.silent && isEditingInViewContainer()) return;
       renderInvites();
       return;
     }
     const [cfg, invRes] = await Promise.all([api('config'), api('invites')]);
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.registrationMode = cfg.registrationMode || 'invite_only';
     state.invites = invRes.invites || [];
+    if (opts.silent && isEditingInViewContainer()) {
+      if ($('invitesListMount')) renderInvitesListOnly();
+      return;
+    }
     renderInvites();
   }
 
@@ -1882,8 +1926,7 @@
         try {
           const inv = await api('invites', { method: 'POST', body });
           state.lastCreatedInvite = inv;
-          toast('邀请码已签发并复制到剪贴板', 'ok');
-          copyText(inv.token, '新邀请码已复制到剪贴板');
+          await copyText(inv.token, '邀请码已签发并复制到剪贴板', '邀请码已签发，但复制失败，请手动复制');
           await loadInvites();
         } catch (err) {
           toast('创建邀请码失败：' + err.message, 'danger');
@@ -1959,8 +2002,11 @@
   }
 
   // ==================== 5. Push Hub ====================
-  async function loadPush() {
-    state.pushStatus = await api('push/status');
+  async function loadPush(reqSeq, opts = {}) {
+    const ps = await api('push/status');
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
+    state.pushStatus = ps;
+    if (opts.silent && isEditingInViewContainer()) return;
     renderPush();
   }
 
@@ -2089,7 +2135,7 @@
   }
 
   // ==================== 6. Audit & Runtime Events ====================
-  async function loadAuditSection() {
+  async function loadAuditSection(reqSeq, opts = {}) {
     const aqs = new URLSearchParams({ limit: '150' });
     if (state.auditResultFilter) aqs.set('result', state.auditResultFilter);
     if (state.auditQuery.trim()) aqs.set('q', state.auditQuery.trim());
@@ -2102,9 +2148,11 @@
       api('audit?' + aqs.toString()),
       api('events?' + eqs.toString())
     ]);
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.auditEntries = auditRes.entries || [];
     state.auditTotal = auditRes.total || 0;
     state.runtimeEvents = eventsRes.events || [];
+    if (opts.silent && isEditingInViewContainer()) return;
     renderAuditSection();
   }
 
@@ -2341,19 +2389,30 @@
   }
 
   // ==================== 7. Users & RBAC Roles ====================
-  async function loadRBACSection() {
+  async function loadRBACSection(reqSeq, opts = {}) {
     if (!hasPerm('users:read') && hasPerm('roles:read')) state.rbacSubTab = 'roles';
     if (!hasPerm('roles:read') && hasPerm('users:read')) state.rbacSubTab = 'users';
 
     const promises = [];
-    if (hasPerm('users:read')) promises.push(api('users').then((r) => { state.users = r.users || []; }));
+    let nextUsers = null;
+    let nextRoles = null;
+    let nextPerms = null;
+    if (hasPerm('users:read')) promises.push(api('users').then((r) => { nextUsers = r.users || []; }));
     if (hasAnyPerm(['roles:read', 'users:read'])) {
       promises.push(api('roles').then((r) => {
-        state.roles = r.roles || [];
-        state.permissionDefs = r.permissions || [];
+        nextRoles = r.roles || [];
+        nextPerms = r.permissions || [];
       }));
     }
     await Promise.all(promises);
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
+    if (nextUsers !== null) state.users = nextUsers;
+    if (nextRoles !== null) state.roles = nextRoles;
+    if (nextPerms !== null) state.permissionDefs = nextPerms;
+    if (opts.silent && isEditingInViewContainer()) {
+      if (state.rbacSubTab === 'users' && $('usersListMount')) renderUsersListOnly();
+      return;
+    }
     renderRBACSection();
   }
 
@@ -2834,8 +2893,11 @@
   }
 
   // ==================== 8. System Health & Config ====================
-  async function loadSystem() {
-    state.systemInfo = await api('system');
+  async function loadSystem(reqSeq, opts = {}) {
+    const info = await api('system');
+    if (reqSeq != null && reqSeq !== state.loadSeq) return;
+    state.systemInfo = info;
+    if (opts.silent && isEditingInViewContainer()) return;
     renderSystem();
   }
 

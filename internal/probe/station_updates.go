@@ -19,6 +19,7 @@ import (
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sysutil"
+	"starhelm/internal/updater"
 )
 
 type stationUpdateMeta struct {
@@ -42,14 +43,64 @@ type StationActionResult struct {
 var (
 	stationUpdMu    sync.RWMutex
 	stationUpdCache = map[domain.StationID]stationUpdateMeta{}
+
+	hasNpmMu        sync.RWMutex
+	hasNpmCached    bool
+	hasNpmCheckedAt time.Time
+
+	probeRegistryHTTPClient = &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: updater.NewProxyTransport(),
+	}
+	probeInstallerHTTPClient = &http.Client{
+		Timeout:   180 * time.Second,
+		Transport: updater.NewProxyTransport(),
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			if !strings.EqualFold(r.URL.Scheme, "https") || r.URL.Host == "" {
+				return errors.New("redirect target must use https")
+			}
+			return nil
+		},
+	}
 )
 
-const stationUpdateCacheTTL = 15 * time.Minute
+const (
+	stationUpdateCacheTTL = 15 * time.Minute
+	hasNpmCacheTTL        = 60 * time.Second
+)
+
+func getHasNpmCached(force bool) bool {
+	if !force {
+		hasNpmMu.RLock()
+		if !hasNpmCheckedAt.IsZero() && time.Since(hasNpmCheckedAt) < hasNpmCacheTTL {
+			val := hasNpmCached
+			hasNpmMu.RUnlock()
+			return val
+		}
+		hasNpmMu.RUnlock()
+	}
+	val := resolveExecutable([]string{"npm.cmd", "npm.exe", "npm"}) != ""
+	hasNpmMu.Lock()
+	hasNpmCached = val
+	hasNpmCheckedAt = time.Now()
+	hasNpmMu.Unlock()
+	return val
+}
+
+// InvalidateHasNpmCache clears the 60s cached npm availability check (e.g. on explicit reprobe).
+func InvalidateHasNpmCache() {
+	hasNpmMu.Lock()
+	hasNpmCheckedAt = time.Time{}
+	hasNpmMu.Unlock()
+}
 
 // ApplyCachedUpdates overlays any cached latest-version / install-capability metadata onto probed stations
 // without performing any network calls (keeping startup fast and offline-safe).
 func (p *Prober) ApplyCachedUpdates(stations []domain.StationProbe) []domain.StationProbe {
-	hasNpm := resolveExecutable([]string{"npm.cmd", "npm.exe", "npm"}) != ""
+	hasNpm := getHasNpmCached(false)
 	stationUpdMu.RLock()
 	defer stationUpdMu.RUnlock()
 
@@ -122,7 +173,7 @@ func applyStaticStationCapabilities(s domain.StationProbe, hasNpm bool) domain.S
 
 // CheckStationUpdates concurrently queries official registries/releases for all 4 stations (cached 15m unless force=true).
 func (p *Prober) CheckStationUpdates(ctx context.Context, stations []domain.StationProbe, force bool) []domain.StationProbe {
-	hasNpm := resolveExecutable([]string{"npm.cmd", "npm.exe", "npm"}) != ""
+	hasNpm := getHasNpmCached(force)
 	now := time.Now()
 	var wg sync.WaitGroup
 	for _, s := range stations {
@@ -253,7 +304,7 @@ func fetchNPMRegistryLatest(ctx context.Context, pkg string) (string, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "StarHelm-StationProbe")
-	resp, err := (&http.Client{Timeout: 6 * time.Second}).Do(req)
+	resp, err := probeRegistryHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -284,7 +335,7 @@ func fetchGitHubLatestRelease(ctx context.Context, owner, repo string) (ghReleas
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "StarHelm-StationProbe")
-	resp, err := (&http.Client{Timeout: 6 * time.Second}).Do(req)
+	resp, err := probeRegistryHTTPClient.Do(req)
 	if err != nil {
 		return ghReleaseInfo{}, err
 	}
@@ -592,19 +643,7 @@ func downloadStationInstaller(ctx context.Context, assetURL, fileName string) (s
 		return "", err
 	}
 	req.Header.Set("User-Agent", "StarHelm-StationInstaller")
-	client := &http.Client{
-		Timeout: 180 * time.Second,
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("too many redirects")
-			}
-			if !strings.EqualFold(r.URL.Scheme, "https") || r.URL.Host == "" {
-				return errors.New("redirect target must use https")
-			}
-			return nil
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := probeInstallerHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}

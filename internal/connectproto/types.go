@@ -195,12 +195,13 @@ type RelayPushDispatchRequest struct {
 	PushChannel   string `json:"pushChannel"` // apns | fcm | webhook
 	PushToken     string `json:"pushToken"`
 	WebhookURL    string `json:"webhookUrl,omitempty"`
-	EventType     string `json:"eventType"`   // checkpoint | task_done | task_failed | code_review | task_incoming
+	EventType     string `json:"eventType"`   // checkpoint | task_done | task_failed | code_review | task_incoming | widget_sync
 	TargetType    string `json:"targetType"`  // task | codereview
 	TargetID      string `json:"targetId"`
 	SyncKey       string `json:"syncKey,omitempty"`
 	Title         string `json:"title"`
 	Body          string `json:"body"`
+	Silent        bool   `json:"silent,omitempty"`
 }
 
 // ClockSkewErrorBody is returned with HTTP 401 when client/server clocks drift > 60s.

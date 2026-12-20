@@ -3,6 +3,7 @@ package connect
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,14 @@ type peerCachedSession struct {
 	token     string
 	c2sKey    []byte
 	s2cKey    []byte
+	txAEAD    cipher.AEAD
+	rxAEAD    cipher.AEAD
 	expiresAt time.Time
+}
+
+type routeBackoffState struct {
+	until    time.Time
+	failures int
 }
 
 // PeerClient is a lightweight pure-Go StarHelm Connect E2EE client enabling a desktop host
@@ -49,7 +57,9 @@ type PeerClient struct {
 
 	mu           sync.Mutex
 	sessions     map[string]*peerCachedSession // targetHostID -> active E2EE session
-	routeBackoff map[string]time.Time          // baseURL -> skip until after 503/404
+	routeBackoff map[string]routeBackoffState  // baseURL -> skip until after failure
+	clockOffsets map[string]int64              // targetHostID -> serverTimeMs - localNowMs
+	hsMu         map[string]*sync.Mutex        // targetHostID -> singleflight handshake mutex
 }
 
 // NewPeerClient constructs a pure-Go Connect client authenticated by the local desktop's Ed25519 keypair.
@@ -67,14 +77,59 @@ func NewPeerClient(selfPub ed25519.PublicKey, selfPriv ed25519.PrivateKey, httpC
 		httpClient:   httpClient,
 		nowFn:        time.Now,
 		sessions:     make(map[string]*peerCachedSession),
-		routeBackoff: make(map[string]time.Time),
+		routeBackoff: make(map[string]routeBackoffState),
+		clockOffsets: make(map[string]int64),
+		hsMu:         make(map[string]*sync.Mutex),
 	}
 }
 
 // InvalidateSession drops any cached E2EE session for targetHostID.
 func (c *PeerClient) InvalidateSession(targetHostID string) {
+	c.invalidateSessionIfMatch(targetHostID, "")
+}
+
+func (c *PeerClient) invalidateSessionIfMatch(targetHostID, sessionID string) {
+	key := strings.ToLower(strings.TrimSpace(targetHostID))
 	c.mu.Lock()
-	delete(c.sessions, strings.ToLower(strings.TrimSpace(targetHostID)))
+	if cur := c.sessions[key]; cur != nil && (sessionID == "" || cur.sessionID == sessionID) {
+		delete(c.sessions, key)
+	}
+	c.mu.Unlock()
+}
+
+func (c *PeerClient) targetHandshakeLock(targetHostID string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(targetHostID))
+	c.mu.Lock()
+	if c.hsMu == nil {
+		c.hsMu = make(map[string]*sync.Mutex)
+	}
+	mu := c.hsMu[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		c.hsMu[key] = mu
+	}
+	c.mu.Unlock()
+	return mu
+}
+
+func (c *PeerClient) nowMsForTarget(targetHostID string) int64 {
+	key := strings.ToLower(strings.TrimSpace(targetHostID))
+	c.mu.Lock()
+	off := c.clockOffsets[key]
+	c.mu.Unlock()
+	return c.nowMs() + off
+}
+
+func (c *PeerClient) setClockOffset(targetHostID string, serverTimeMs int64) {
+	if serverTimeMs <= 0 {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(targetHostID))
+	c.mu.Lock()
+	if c.clockOffsets == nil {
+		c.clockOffsets = make(map[string]int64)
+	}
+	c.clockOffsets[key] = serverTimeMs - c.nowMs()
 	c.mu.Unlock()
 }
 
@@ -240,7 +295,7 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 		return nil, errors.New("local peer Ed25519 identity not initialized")
 	}
 
-	tsMs := c.nowMs()
+	tsMs := c.nowMsForTarget(targetHostID)
 	for attempt := 0; attempt < 2; attempt++ {
 		cXPriv, err := connectproto.GenerateX25519Keypair()
 		if err != nil {
@@ -287,6 +342,7 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			var skew connectproto.ClockSkewErrorBody
 			if json.Unmarshal(rawBody, &skew) == nil && skew.Code == "clock_skew" && skew.ServerTimeMs > 0 {
+				c.setClockOffset(targetHostID, skew.ServerTimeMs)
 				tsMs = skew.ServerTimeMs
 				continue
 			}
@@ -301,6 +357,9 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 		}
 		if hsResp.SessionID == "" || hsResp.Token == "" {
 			return nil, errors.New("incomplete handshake response")
+		}
+		if hsResp.ServerTimeMs > 0 {
+			c.setClockOffset(targetHostID, hsResp.ServerTimeMs)
 		}
 
 		hXBytes, err := connectproto.DecodeB64(hsResp.HostXPubB64)
@@ -327,9 +386,26 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 		if err != nil {
 			return nil, err
 		}
-		exp := time.UnixMilli(hsResp.ExpiresAtMs)
+		txAEAD, err := connectproto.NewAESGCMAEAD(c2sKey)
+		if err != nil {
+			return nil, err
+		}
+		rxAEAD, err := connectproto.NewAESGCMAEAD(s2cKey)
+		if err != nil {
+			return nil, err
+		}
+		localNow := time.Now()
+		if c.nowFn != nil {
+			localNow = c.nowFn()
+		}
+		var exp time.Time
+		if hsResp.ExpiresAtMs > 0 && hsResp.ServerTimeMs > 0 && hsResp.ExpiresAtMs > hsResp.ServerTimeMs {
+			exp = localNow.Add(time.Duration(hsResp.ExpiresAtMs-hsResp.ServerTimeMs) * time.Millisecond)
+		} else if hsResp.ExpiresAtMs > 0 {
+			exp = time.UnixMilli(hsResp.ExpiresAtMs)
+		}
 		if exp.IsZero() {
-			exp = time.Now().Add(SessionTTL)
+			exp = localNow.Add(SessionTTL)
 		}
 		return &peerCachedSession{
 			baseURL:   baseURL,
@@ -337,10 +413,42 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 			token:     hsResp.Token,
 			c2sKey:    c2sKey,
 			s2cKey:    s2cKey,
+			txAEAD:    txAEAD,
+			rxAEAD:    rxAEAD,
 			expiresAt: exp,
 		}, nil
 	}
 	return nil, errors.New("peer handshake failed after clock skew retry")
+}
+
+func (c *PeerClient) markRouteFailed(rt string, err error) {
+	now := time.Now()
+	if c.nowFn != nil {
+		now = c.nowFn()
+	}
+	cand, _ := classifyRouteCandidate(rt)
+	isRelayUnavailable := err != nil && (strings.Contains(err.Error(), "failed (503)") || strings.Contains(err.Error(), "failed (404)"))
+	if cand.Kind == connectproto.RouteLAN || cand.Kind == connectproto.RouteTailscale {
+		// Failed direct LAN/Tailscale IPs back off for 30s so immediate failover to Relay stays fast.
+		c.mu.Lock()
+		bo := c.routeBackoff[rt]
+		c.routeBackoff[rt] = routeBackoffState{until: now.Add(30 * time.Second), failures: bo.failures + 1}
+		c.mu.Unlock()
+	} else if isRelayUnavailable {
+		// Relay 503/404 uses bounded 5s -> 30s exponential backoff (never 3 minutes!).
+		c.mu.Lock()
+		bo := c.routeBackoff[rt]
+		failures := bo.failures + 1
+		delay := 5 * time.Second
+		for i := 1; i < failures && delay < 30*time.Second; i++ {
+			delay *= 2
+		}
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		c.routeBackoff[rt] = routeBackoffState{until: now.Add(delay), failures: failures}
+		c.mu.Unlock()
+	}
 }
 
 func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarget) (string, *peerCachedSession, error) {
@@ -364,13 +472,30 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 	}
 	c.mu.Unlock()
 
+	// Singleflight per-target handshake so concurrent RPCs don't race and evict each other's sessions.
+	hsLock := c.targetHandshakeLock(targetHostID)
+	hsLock.Lock()
+	defer hsLock.Unlock()
+
+	if c.nowFn != nil {
+		now = c.nowFn()
+	} else {
+		now = time.Now()
+	}
+	c.mu.Lock()
+	if cached := c.sessions[targetHostID]; cached != nil && now.Add(30*time.Second).Before(cached.expiresAt) {
+		c.mu.Unlock()
+		return targetHostID, cached, nil
+	}
+	c.mu.Unlock()
+
 	var lastErr error
 	for _, rt := range routes {
 		c.mu.Lock()
-		until := c.routeBackoff[rt]
+		bo := c.routeBackoff[rt]
 		c.mu.Unlock()
-		if !until.IsZero() && now.Before(until) {
-			lastErr = fmt.Errorf("peer route %s in backoff until %s", rt, until.Format(time.RFC3339))
+		if !bo.until.IsZero() && now.Before(bo.until) {
+			lastErr = fmt.Errorf("peer route %s in backoff until %s", rt, bo.until.Format(time.RFC3339))
 			continue
 		}
 		hsCtx := ctx
@@ -389,11 +514,7 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 			c.mu.Unlock()
 			return targetHostID, sess, nil
 		}
-		if strings.Contains(hsErr.Error(), "failed (503)") || strings.Contains(hsErr.Error(), "failed (404)") {
-			c.mu.Lock()
-			c.routeBackoff[rt] = now.Add(3 * time.Minute)
-			c.mu.Unlock()
-		}
+		c.markRouteFailed(rt, hsErr)
 		lastErr = hsErr
 	}
 	if lastErr == nil {
@@ -421,7 +542,7 @@ func (c *PeerClient) CallRPC(ctx context.Context, target PeerTarget, action stri
 		}
 		rpcResp, statusCode, retrySession, err := c.sendEncryptedRPC(ctx, targetHostID, sess, action, rawPayload, clientRequestID)
 		if retrySession && attempt == 0 {
-			c.InvalidateSession(targetHostID)
+			c.invalidateSessionIfMatch(targetHostID, sess.sessionID)
 			continue
 		}
 		return rpcResp, statusCode, err
@@ -445,70 +566,91 @@ func (c *PeerClient) sendEncryptedRPC(
 	if err != nil {
 		return connectproto.MobileRPCResponse{}, 0, false, err
 	}
-	nonce, err := connectproto.RandomNonce96()
-	if err != nil {
-		return connectproto.MobileRPCResponse{}, 0, false, err
-	}
-	tsMs := c.nowMs()
-	aad := []byte(fmt.Sprintf("%s|%d", sess.sessionID, tsMs))
-	ct, err := connectproto.EncryptAESGCM(sess.c2sKey, nonce, plain, aad)
-	if err != nil {
-		return connectproto.MobileRPCResponse{}, 0, false, err
-	}
-	envBytes, err := json.Marshal(connectproto.EncryptedHTTPEnvelope{
-		SessionID:     sess.sessionID,
-		TsMs:          tsMs,
-		NonceB64:      connectproto.EncodeB64(nonce),
-		CiphertextB64: connectproto.EncodeB64(ct),
-	})
-	if err != nil {
-		return connectproto.MobileRPCResponse{}, 0, false, err
-	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sess.baseURL+"/api/rpc", bytes.NewReader(envBytes))
-	if err != nil {
-		return connectproto.MobileRPCResponse{}, 0, false, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+sess.token)
-	c.signEdgeHeaders(req, targetHostID, tsMs)
+	for skewAttempt := 0; skewAttempt < 2; skewAttempt++ {
+		nonce, err := connectproto.RandomNonce96()
+		if err != nil {
+			return connectproto.MobileRPCResponse{}, 0, false, err
+		}
+		tsMs := c.nowMsForTarget(targetHostID)
+		aad := []byte(fmt.Sprintf("%s|%d", sess.sessionID, tsMs))
+		var ct []byte
+		if sess.txAEAD != nil {
+			ct, err = connectproto.EncryptWithAEAD(sess.txAEAD, nonce, plain, aad)
+		} else {
+			ct, err = connectproto.EncryptAESGCM(sess.c2sKey, nonce, plain, aad)
+		}
+		if err != nil {
+			return connectproto.MobileRPCResponse{}, 0, false, err
+		}
+		envBytes, err := json.Marshal(connectproto.EncryptedHTTPEnvelope{
+			SessionID:     sess.sessionID,
+			TsMs:          tsMs,
+			NonceB64:      connectproto.EncodeB64(nonce),
+			CiphertextB64: connectproto.EncodeB64(ct),
+		})
+		if err != nil {
+			return connectproto.MobileRPCResponse{}, 0, false, err
+		}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return connectproto.MobileRPCResponse{}, 0, true, err
-	}
-	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, connectproto.MaxHTTPBodyBytes))
-	resp.Body.Close()
-	if readErr != nil {
-		return connectproto.MobileRPCResponse{}, resp.StatusCode, true, readErr
-	}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, sess.baseURL+"/api/rpc", bytes.NewReader(envBytes))
+		if err != nil {
+			return connectproto.MobileRPCResponse{}, 0, false, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+sess.token)
+		c.signEdgeHeaders(req, targetHostID, tsMs)
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return connectproto.MobileRPCResponse{}, resp.StatusCode, true, fmt.Errorf("peer session unauthorized (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
-	}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			c.markRouteFailed(sess.baseURL, err)
+			return connectproto.MobileRPCResponse{}, 0, true, err
+		}
+		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, connectproto.MaxHTTPBodyBytes))
+		resp.Body.Close()
+		if readErr != nil {
+			c.markRouteFailed(sess.baseURL, readErr)
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, readErr
+		}
 
-	var outEnv connectproto.EncryptedHTTPEnvelope
-	if err := json.Unmarshal(rawBody, &outEnv); err != nil || outEnv.CiphertextB64 == "" {
-		return connectproto.MobileRPCResponse{}, resp.StatusCode, false, fmt.Errorf("unexpected peer rpc response (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+		if resp.StatusCode == http.StatusUnauthorized {
+			var skew connectproto.ClockSkewErrorBody
+			if skewAttempt == 0 && json.Unmarshal(rawBody, &skew) == nil && skew.Code == "clock_skew" && skew.ServerTimeMs > 0 {
+				c.setClockOffset(targetHostID, skew.ServerTimeMs)
+				continue
+			}
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, fmt.Errorf("peer session unauthorized (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+		}
+
+		var outEnv connectproto.EncryptedHTTPEnvelope
+		if err := json.Unmarshal(rawBody, &outEnv); err != nil || outEnv.CiphertextB64 == "" {
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, fmt.Errorf("unexpected peer rpc response (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+		}
+		respNonce, err := connectproto.DecodeB64(outEnv.NonceB64)
+		if err != nil || len(respNonce) != 12 {
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, connectproto.ErrInvalidNonce
+		}
+		respCT, err := connectproto.DecodeB64(outEnv.CiphertextB64)
+		if err != nil {
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
+		}
+		respAAD := []byte(fmt.Sprintf("%s|%d", outEnv.SessionID, outEnv.TsMs))
+		var pt []byte
+		if sess.rxAEAD != nil {
+			pt, err = connectproto.DecryptWithAEAD(sess.rxAEAD, respNonce, respCT, respAAD)
+		} else {
+			pt, err = connectproto.DecryptAESGCM(sess.s2cKey, respNonce, respCT, respAAD)
+		}
+		if err != nil {
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
+		}
+		var rpcResp connectproto.MobileRPCResponse
+		if err := json.Unmarshal(pt, &rpcResp); err != nil {
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
+		}
+		return rpcResp, resp.StatusCode, false, nil
 	}
-	respNonce, err := connectproto.DecodeB64(outEnv.NonceB64)
-	if err != nil || len(respNonce) != 12 {
-		return connectproto.MobileRPCResponse{}, resp.StatusCode, false, connectproto.ErrInvalidNonce
-	}
-	respCT, err := connectproto.DecodeB64(outEnv.CiphertextB64)
-	if err != nil {
-		return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
-	}
-	respAAD := []byte(fmt.Sprintf("%s|%d", outEnv.SessionID, outEnv.TsMs))
-	pt, err := connectproto.DecryptAESGCM(sess.s2cKey, respNonce, respCT, respAAD)
-	if err != nil {
-		return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
-	}
-	var rpcResp connectproto.MobileRPCResponse
-	if err := json.Unmarshal(pt, &rpcResp); err != nil {
-		return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
-	}
-	return rpcResp, resp.StatusCode, false, nil
+	return connectproto.MobileRPCResponse{}, http.StatusUnauthorized, true, errors.New("peer rpc failed after clock skew retry")
 }
 
 // PushHotOps sends a batch of causal SyncOps directly to an online same-space desktop peer.

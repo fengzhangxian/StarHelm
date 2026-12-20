@@ -87,11 +87,33 @@ export interface OpChunkEnvelope {
   ops: MobileOfflineOpRecord[];
 }
 
+export interface MailboxSnapshotCursorCache {
+  snapshotKeys: string[];
+  appliedOpKeys: string[];
+  ops: MobileOfflineOpRecord[];
+  legacyTasks?: MobileTaskSummary[];
+  updatedAt: number;
+}
+
+export interface FetchSnapshotTasksOptions {
+  concurrency?: number;
+  skewMarginMs?: number;
+  cache?: MailboxSnapshotCursorCache | null;
+  onCacheUpdate?: (nextCache: MailboxSnapshotCursorCache) => void | Promise<void>;
+}
+
 export interface OfflineMailboxSnapshotResult {
   tasks: MobileTaskSummary[];
   snapshotKeys: string[];
+  appliedOpKeys?: string[];
+  skippedPreSnapshotOps?: number;
   fetchedAt: number;
 }
+
+const DEFAULT_MAILBOX_FETCH_CONCURRENCY = 6;
+const DEFAULT_SNAPSHOT_OP_SKEW_MARGIN_MS = 5 * 60 * 1000;
+const EPOCH_MS_MIN = 946_684_800_000; // 2000-01-01T00:00:00Z
+const EPOCH_MS_MAX = 4_102_444_800_000; // 2100-01-01T00:00:00Z
 
 const MAX_INFLATE_BYTES = 32 * 1024 * 1024;
 const WEBDAV_PROPFIND_BODY =
@@ -305,7 +327,12 @@ function encodeBasicAuth(user: string, pass: string): string {
 interface HuffmanTable {
   counts: Int32Array;
   symbols: Int32Array;
+  fast: Int32Array; // 9-bit primary lookup table: (sym << 5) | len, 0 => length > 9
 }
+
+const HUFF_FAST_BITS = 9;
+const HUFF_FAST_SIZE = 1 << HUFF_FAST_BITS; // 512
+const HUFF_FAST_MASK = HUFF_FAST_SIZE - 1;
 
 const CL_ORDER = new Uint8Array([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
 const LEN_BASE = new Uint16Array([
@@ -334,19 +361,38 @@ function buildHuffman(lengths: Uint8Array, numSymbols: number): HuffmanTable {
     }
   }
   const offsets = new Int32Array(16);
+  const nextCode = new Int32Array(16);
   let total = 0;
+  let code = 0;
   for (let len = 1; len <= 15; len++) {
     offsets[len] = total;
     total += counts[len];
+    code = (code + counts[len - 1]) << 1;
+    nextCode[len] = code;
   }
   const symbols = new Int32Array(total);
+  const fast = new Int32Array(HUFF_FAST_SIZE);
   for (let sym = 0; sym < numSymbols; sym++) {
     const len = lengths[sym];
     if (len > 0) {
       symbols[offsets[len]++] = sym;
+      const c = nextCode[len]++;
+      if (len <= HUFF_FAST_BITS) {
+        let rev = 0;
+        let tmp = c;
+        for (let b = 0; b < len; b++) {
+          rev = (rev << 1) | (tmp & 1);
+          tmp >>>= 1;
+        }
+        const entry = (sym << 5) | len;
+        const step = 1 << len;
+        for (let idx = rev; idx < HUFF_FAST_SIZE; idx += step) {
+          fast[idx] = entry;
+        }
+      }
     }
   }
-  return { counts, symbols };
+  return { counts, symbols, fast };
 }
 
 let cachedFixedLitTable: HuffmanTable | null = null;
@@ -451,11 +497,34 @@ export function gunzipPure(data: Uint8Array): Uint8Array {
     };
 
     const decodeSym = (table: HuffmanTable): number => {
+      while (bitCnt <= 16 && bytePos < data.length) {
+        bitBuf |= data[bytePos++] << bitCnt;
+        bitCnt += 8;
+      }
+      const entry = table.fast[bitBuf & HUFF_FAST_MASK];
+      if (entry !== 0) {
+        const len = entry & 31;
+        if (bitCnt < len) {
+          throw new Error('sync: unexpected EOF in deflate stream');
+        }
+        bitBuf >>>= len;
+        bitCnt -= len;
+        return entry >>> 5;
+      }
       let code = 0;
       let first = 0;
       let index = 0;
       for (let len = 1; len <= 15; len++) {
-        code |= readBits(1);
+        if (bitCnt === 0) {
+          if (bytePos >= data.length) {
+            throw new Error('sync: unexpected EOF in deflate stream');
+          }
+          bitBuf = data[bytePos++];
+          bitCnt = 8;
+        }
+        code |= bitBuf & 1;
+        bitBuf >>>= 1;
+        bitCnt--;
         const count = table.counts[len];
         if (code - count < first) {
           return table.symbols[index + (code - first)];
@@ -534,28 +603,76 @@ export function gunzipPure(data: Uint8Array): Uint8Array {
           distTable = buildHuffman(lengths.subarray(hlit), hdist);
         }
 
+        const litFast = litTable.fast;
+        const distFast = distTable.fast;
+        const dataLen = data.length;
         for (;;) {
-          const sym = decodeSym(litTable);
+          while (bitCnt <= 16 && bytePos < dataLen) {
+            bitBuf |= data[bytePos++] << bitCnt;
+            bitCnt += 8;
+          }
+          const litEntry = litFast[bitBuf & HUFF_FAST_MASK];
+          let sym: number;
+          if (litEntry !== 0) {
+            const len = litEntry & 31;
+            if (bitCnt < len) {
+              throw new Error('sync: unexpected EOF in deflate stream');
+            }
+            bitBuf >>>= len;
+            bitCnt -= len;
+            sym = litEntry >>> 5;
+          } else {
+            sym = decodeSym(litTable);
+          }
+
           if (sym < 256) {
-            ensureCapacity(1);
+            if (outLen >= out.length) ensureCapacity(1);
             out[outLen++] = sym;
           } else if (sym === 256) {
             break;
           } else if (sym <= 285) {
             const lenIdx = sym - 257;
-            const length = LEN_BASE[lenIdx] + (LEN_EXTRA[lenIdx] ? readBits(LEN_EXTRA[lenIdx]) : 0);
-            const distSym = decodeSym(distTable);
+            const lenExtra = LEN_EXTRA[lenIdx];
+            const length = LEN_BASE[lenIdx] + (lenExtra ? readBits(lenExtra) : 0);
+
+            while (bitCnt <= 16 && bytePos < dataLen) {
+              bitBuf |= data[bytePos++] << bitCnt;
+              bitCnt += 8;
+            }
+            const distEntry = distFast[bitBuf & HUFF_FAST_MASK];
+            let distSym: number;
+            if (distEntry !== 0) {
+              const dlen = distEntry & 31;
+              if (bitCnt < dlen) {
+                throw new Error('sync: unexpected EOF in deflate stream');
+              }
+              bitBuf >>>= dlen;
+              bitCnt -= dlen;
+              distSym = distEntry >>> 5;
+            } else {
+              distSym = decodeSym(distTable);
+            }
             if (distSym > 29) {
               throw new Error(`sync: invalid deflate distance symbol ${distSym}`);
             }
-            const dist = DIST_BASE[distSym] + (DIST_EXTRA[distSym] ? readBits(DIST_EXTRA[distSym]) : 0);
+            const distExtra = DIST_EXTRA[distSym];
+            const dist = DIST_BASE[distSym] + (distExtra ? readBits(distExtra) : 0);
             if (dist > outLen) {
               throw new Error('sync: invalid deflate back-reference distance');
             }
-            ensureCapacity(length);
-            for (let i = 0; i < length; i++) {
-              out[outLen] = out[outLen - dist];
-              outLen++;
+            if (outLen + length > out.length) ensureCapacity(length);
+            if (dist >= length) {
+              out.copyWithin(outLen, outLen - dist, outLen - dist + length);
+              outLen += length;
+            } else if (dist === 1) {
+              out.fill(out[outLen - 1], outLen, outLen + length);
+              outLen += length;
+            } else {
+              let src = outLen - dist;
+              const end = outLen + length;
+              while (outLen < end) {
+                out[outLen++] = out[src++];
+              }
             }
           } else {
             throw new Error(`sync: invalid deflate literal/length symbol ${sym}`);
@@ -661,6 +778,68 @@ export function snapshotGenerationKey(key: string): string {
   return base;
 }
 
+function parseEpochMsToken(token: string): number | null {
+  const clean = token.trim();
+  if (!clean) return null;
+  if (/^[0-9]+$/.test(clean)) {
+    const dec = Number.parseInt(clean, 10);
+    if (Number.isFinite(dec) && dec >= EPOCH_MS_MIN && dec <= EPOCH_MS_MAX) {
+      return dec;
+    }
+  }
+  if (/^[0-9a-fA-F]+$/.test(clean)) {
+    const hex = Number.parseInt(clean, 16);
+    if (Number.isFinite(hex) && hex >= EPOCH_MS_MIN && hex <= EPOCH_MS_MAX) {
+      return hex;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts the millisecond timestamp prefix from a host snapshot key
+ * (`hosts/<hostId>/snapshots/snap_<hlc|ms>[_pNNN].enc`) or op chunk key
+ * (`hosts/<hostId>/ops/<hexMs|decMs>_<rest>.enc`). Returns `null` when unrecognized.
+ */
+export function extractMailboxObjectTimestampMs(objectKey: string): number | null {
+  const clean = String(objectKey || '').replace(/^\/+/, '');
+  const snapIdx = clean.indexOf('/snapshots/snap_');
+  if (snapIdx >= 0) {
+    const gen = snapshotGenerationKey(clean.slice(snapIdx + '/snapshots/snap_'.length));
+    const sepIdx = gen.search(/[-_.]/);
+    const token = sepIdx > 0 ? gen.slice(0, sepIdx) : gen;
+    return parseEpochMsToken(token);
+  }
+  const opsIdx = clean.indexOf('/ops/');
+  if (opsIdx >= 0) {
+    const rest = clean.slice(opsIdx + '/ops/'.length).replace(/\.enc$/, '');
+    const sepIdx = rest.search(/[-_.]/);
+    const token = sepIdx > 0 ? rest.slice(0, sepIdx) : rest;
+    return parseEpochMsToken(token);
+  }
+  return null;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await worker(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
 function inferSourceFromSyncKey(syncKey: string): string {
   if (syncKey.startsWith('yunxiao:')) return 'yunxiao';
   if (syncKey.startsWith('dida365:')) return 'dida365';
@@ -668,15 +847,26 @@ function inferSourceFromSyncKey(syncKey: string): string {
   return 'local';
 }
 
-function parseHlcTimeIso(hlc: string | undefined): string | undefined {
-  if (!hlc) return undefined;
+function parseHlcMs(hlc: string | undefined): number {
+  if (!hlc) return 0;
   const dash = hlc.indexOf('-');
-  if (dash <= 0) return undefined;
-  const hex = hlc.slice(0, dash);
-  if (!/^[0-9a-fA-F]+$/.test(hex)) return undefined;
-  const ms = Number.parseInt(hex, 16);
-  if (!Number.isFinite(ms) || ms <= 0) return undefined;
-  return new Date(ms).toISOString();
+  if (dash <= 0) return 0;
+  let ms = 0;
+  for (let i = 0; i < dash; i++) {
+    const c = hlc.charCodeAt(i);
+    let d: number;
+    if (c >= 48 && c <= 57) d = c - 48;
+    else if (c >= 97 && c <= 102) d = c - 87;
+    else if (c >= 65 && c <= 70) d = c - 55;
+    else return 0;
+    ms = ms * 16 + d;
+  }
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+function parseHlcTimeIso(hlc: string | undefined): string | undefined {
+  const ms = parseHlcMs(hlc);
+  return ms > 0 ? new Date(ms).toISOString() : undefined;
 }
 
 function safeParseJson(raw: string | undefined): unknown {
@@ -816,7 +1006,125 @@ interface TaskReplayState {
   createdAt: string;
   createdAtExplicit: boolean;
   updatedAt: string;
+  minHlcMs: number;
+  maxHlcMs: number;
   maxHlc: string;
+}
+
+/**
+ * Compacts raw SyncOp arrays by LWW deduplicating per `(entityType, resolvedEntityKey, field)`
+ * and pruning ops superseded by a newer tombstone, keeping persisted cursor caches tiny.
+ */
+const alreadyCompactedOps = new WeakSet<readonly MobileOfflineOpRecord[]>();
+
+export function compactSyncOps(ops: MobileOfflineOpRecord[]): MobileOfflineOpRecord[] {
+  if (!Array.isArray(ops) || ops.length <= 1) return Array.isArray(ops) ? ops : [];
+  if (alreadyCompactedOps.has(ops)) return ops;
+  const aliases = new Map<string, string>();
+  const aliasOps: MobileOfflineOpRecord[] = [];
+  for (const op of ops) {
+    if (!op || typeof op !== 'object') continue;
+    if (op.entityType === 'alias') {
+      aliasOps.push(op);
+      const val = safeParseJson(op.valueJson) as { aliasKey?: string; canonicalKey?: string } | undefined;
+      if (val?.aliasKey && val?.canonicalKey) {
+        aliases.set(val.aliasKey.trim(), val.canonicalKey.trim());
+      }
+    }
+  }
+  const resolveKey = (rawKey: string): string => {
+    let cur = String(rawKey || '').trim();
+    if (aliases.size === 0) return cur;
+    for (let hop = 0; hop < 8; hop++) {
+      const next = aliases.get(cur);
+      if (!next || next === cur) break;
+      cur = next;
+    }
+    return cur;
+  };
+
+  const tombstones = new Map<string, string>();
+  const tombstoneWinner = new Map<string, MobileOfflineOpRecord>();
+  const recordTombstone = (syncKey: string, hlc: string, op: MobileOfflineOpRecord) => {
+    const key = resolveKey(syncKey);
+    if (!key) return;
+    const prev = tombstones.get(key);
+    if (prev === undefined || (hlc && (!prev || hlc >= prev))) {
+      tombstones.set(key, hlc);
+      tombstoneWinner.set(key, op);
+    }
+  };
+
+  for (const op of ops) {
+    if (!op || typeof op !== 'object') continue;
+    if (op.entityType === 'tombstone') {
+      const val = safeParseJson(op.valueJson) as
+        | { entityType?: string; syncKey?: string; deletedHlc?: string }
+        | undefined;
+      let tbEntityType = val?.entityType || '';
+      let tbSyncKey = val?.syncKey || '';
+      if (!tbEntityType || !tbSyncKey) {
+        const keyStr = String(op.entityKey || '');
+        const sep = keyStr.indexOf(':');
+        if (sep > 0) {
+          tbEntityType = tbEntityType || keyStr.slice(0, sep);
+          tbSyncKey = tbSyncKey || keyStr.slice(sep + 1);
+        }
+      }
+      if (tbEntityType === 'task' && tbSyncKey) {
+        recordTombstone(tbSyncKey, String(val?.deletedHlc || op.hlc || ''), op);
+      }
+    } else if (op.entityType === 'task' && (op.field === 'deleted' || op.field === 'tombstone')) {
+      const val = safeParseJson(op.valueJson);
+      const isDeleted =
+        val === true ||
+        (val !== null &&
+          typeof val === 'object' &&
+          (val as Record<string, unknown>).deleted !== false);
+      if (isDeleted) {
+        const delHlc =
+          val && typeof val === 'object' && typeof (val as Record<string, unknown>).deletedHlc === 'string'
+            ? String((val as Record<string, unknown>).deletedHlc)
+            : String(op.hlc || '');
+        recordTombstone(op.entityKey, delHlc, op);
+      }
+    }
+  }
+
+  const winningTaskOps = new Map<string, { op: MobileOfflineOpRecord; hlc: string; idx: number }>();
+  const winningBlobOps = new Map<string, { op: MobileOfflineOpRecord; hlc: string; idx: number }>();
+
+  for (let idx = 0; idx < ops.length; idx++) {
+    const op = ops[idx];
+    if (!op || typeof op !== 'object' || !op.entityKey) continue;
+    const opHlc = String(op.hlc || '');
+    if (op.entityType === 'task') {
+      if (op.field === 'deleted' || op.field === 'tombstone') continue;
+      const syncKey = resolveKey(op.entityKey);
+      if (!syncKey) continue;
+      const tbHlc = tombstones.get(syncKey);
+      if (tbHlc !== undefined && (!tbHlc || !opHlc || tbHlc >= opHlc)) continue;
+      const ck = `${syncKey}\0${op.field}`;
+      const prev = winningTaskOps.get(ck);
+      if (!prev || opHlc > prev.hlc || (opHlc === prev.hlc && idx > prev.idx)) {
+        winningTaskOps.set(ck, { op, hlc: opHlc, idx });
+      }
+    } else if (op.entityType === 'blob_ref') {
+      const syncKey = resolveKey(op.entityKey);
+      const ck = `${syncKey}\0${op.field}`;
+      const prev = winningBlobOps.get(ck);
+      if (!prev || opHlc > prev.hlc || (opHlc === prev.hlc && idx > prev.idx)) {
+        winningBlobOps.set(ck, { op, hlc: opHlc, idx });
+      }
+    }
+  }
+
+  const out: MobileOfflineOpRecord[] = [...aliasOps];
+  for (const op of tombstoneWinner.values()) out.push(op);
+  for (const entry of winningTaskOps.values()) out.push(entry.op);
+  for (const entry of winningBlobOps.values()) out.push(entry.op);
+  alreadyCompactedOps.add(out);
+  return out;
 }
 
 /**
@@ -830,7 +1138,8 @@ export function replaySyncOpsToTasks(
   const aliases = new Map<string, string>();
   const tombstones = new Map<string, string>(); // syncKey -> max deletedHlc ('' if unversioned)
 
-  for (const op of ops) {
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
     if (!op || typeof op !== 'object') continue;
     if (op.entityType === 'alias') {
       const val = safeParseJson(op.valueJson) as { aliasKey?: string; canonicalKey?: string } | undefined;
@@ -840,8 +1149,10 @@ export function replaySyncOpsToTasks(
     }
   }
 
+  const hasAliases = aliases.size > 0;
   const resolveKey = (rawKey: string): string => {
     let cur = String(rawKey || '').trim();
+    if (!hasAliases) return cur;
     for (let hop = 0; hop < 8; hop++) {
       const next = aliases.get(cur);
       if (!next || next === cur) break;
@@ -860,7 +1171,8 @@ export function replaySyncOpsToTasks(
   };
 
   // Pass 1: collect all task tombstones (both entityType="tombstone" and task field="deleted"|"tombstone")
-  for (const op of ops) {
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
     if (!op || typeof op !== 'object') continue;
     if (op.entityType === 'tombstone') {
       const val = safeParseJson(op.valueJson) as
@@ -896,11 +1208,16 @@ export function replaySyncOpsToTasks(
     }
   }
 
+  const nowIsoFallback = new Date().toISOString();
   // Seed state from any direct-fixture base tasks (fallback compatibility)
   const states = new Map<string, TaskReplayState>();
   for (const t of baseTasks) {
     const key = resolveKey(t.syncKey || t.id);
     if (!key) continue;
+    const cIso = t.createdAt || t.updatedAt || nowIsoFallback;
+    const uIso = t.updatedAt || t.createdAt || nowIsoFallback;
+    const cMs = Date.parse(cIso);
+    const uMs = Date.parse(uIso);
     states.set(key, {
       id: t.id || key,
       syncKey: t.syncKey || key,
@@ -934,48 +1251,94 @@ export function replaySyncOpsToTasks(
       ownerHostId: t.ownerHostId,
       ownerHostName: t.ownerHostName,
       targetHostId: t.targetHostId,
-      createdAt: t.createdAt || t.updatedAt || new Date().toISOString(),
+      createdAt: cIso,
       createdAtExplicit: Boolean(t.createdAt),
-      updatedAt: t.updatedAt || t.createdAt || new Date().toISOString(),
+      updatedAt: uIso,
+      minHlcMs: Number.isFinite(cMs) && cMs > 0 ? cMs : 0,
+      maxHlcMs: Number.isFinite(uMs) && uMs > 0 ? uMs : 0,
       maxHlc: '',
     });
   }
 
-  // Sort task & blob_ref ops deterministically by HLC ascending (preserving original index as tie-breaker)
-  const indexedOps = ops
-    .map((op, idx) => ({ op, idx }))
-    .filter(
-      item =>
-        item.op &&
-        (item.op.entityType === 'task' || item.op.entityType === 'blob_ref') &&
-        item.op.entityKey,
-    );
+  // Pass 2: pre-filter dead/tombstoned & LWW-superseded task ops BEFORE calling safeParseJson,
+  // while tracking integer minHlcMs/maxHlcMs per task so ISO formatting runs only O(T) times!
+  const winningTaskOps = new Map<string, { op: MobileOfflineOpRecord; syncKey: string; hlc: string; idx: number }>();
+  const taskBounds = new Map<string, { minMs: number; maxMs: number; maxHlc: string; fallbackIso: string }>();
+  const blobOps: Array<{ op: MobileOfflineOpRecord; hlc: string; idx: number }> = [];
 
-  indexedOps.sort((a, b) => {
-    const ha = String(a.op.hlc || '');
-    const hb = String(b.op.hlc || '');
-    if (ha !== hb) return ha < hb ? -1 : 1;
+  for (let idx = 0; idx < ops.length; idx++) {
+    const op = ops[idx];
+    if (!op || !op.entityKey) continue;
+    const et = op.entityType;
+    if (et === 'task') {
+      if (op.field === 'deleted' || op.field === 'tombstone') continue;
+      const syncKey = resolveKey(op.entityKey);
+      if (!syncKey) continue;
+      const opHlc = String(op.hlc || '');
+      const tbHlc = tombstones.get(syncKey);
+      if (tbHlc !== undefined && (!tbHlc || !opHlc || tbHlc >= opHlc)) {
+        continue;
+      }
+      // Track min/max timestamp across all live ops for this task
+      let ms = parseHlcMs(opHlc);
+      if (ms === 0 && typeof op.createdAt === 'string' && op.createdAt) {
+        const parsedMs = Date.parse(op.createdAt);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) ms = parsedMs;
+      }
+      let b = taskBounds.get(syncKey);
+      if (!b) {
+        b = {
+          minMs: ms,
+          maxMs: ms,
+          maxHlc: opHlc,
+          fallbackIso: typeof op.createdAt === 'string' && op.createdAt ? op.createdAt : '',
+        };
+        taskBounds.set(syncKey, b);
+      } else {
+        if (ms > 0) {
+          if (b.minMs === 0 || ms < b.minMs) b.minMs = ms;
+          if (ms > b.maxMs) b.maxMs = ms;
+        }
+        if (opHlc && (!b.maxHlc || opHlc > b.maxHlc)) {
+          b.maxHlc = opHlc;
+        }
+      }
+
+      const clockKey = `${syncKey}\0${op.field}`;
+      const prev = winningTaskOps.get(clockKey);
+      if (!prev || opHlc > prev.hlc || (opHlc === prev.hlc && idx > prev.idx)) {
+        winningTaskOps.set(clockKey, { op, syncKey, hlc: opHlc, idx });
+      }
+    } else if (et === 'blob_ref') {
+      blobOps.push({ op, hlc: String(op.hlc || ''), idx });
+    }
+  }
+
+  // Sort ONLY winning ops deterministically by HLC ascending (preserves tags vs tags:item:* and status vs lifecycle_bundle ordering)
+  const winners = Array.from(winningTaskOps.values());
+  winners.sort((a, b) => {
+    if (a.hlc !== b.hlc) return a.hlc < b.hlc ? -1 : 1;
     return a.idx - b.idx;
   });
 
-  const fieldClocks = new Map<string, string>();
   const blobAttachmentsByTask = new Map<string, Map<string, MobileWidgetAttachment>>();
-
-  for (const { op } of indexedOps) {
-    const opHlc = String(op.hlc || '');
-    const val = safeParseJson(op.valueJson);
-
-    if (op.entityType === 'blob_ref') {
+  if (blobOps.length > 0) {
+    blobOps.sort((a, b) => {
+      if (a.hlc !== b.hlc) return a.hlc < b.hlc ? -1 : 1;
+      return a.idx - b.idx;
+    });
+    const blobClocks = new Map<string, string>();
+    for (let i = 0; i < blobOps.length; i++) {
+      const { op, hlc: opHlc } = blobOps[i];
+      const val = safeParseJson(op.valueJson);
       const rec = val && typeof val === 'object' ? (val as Record<string, unknown>) : null;
       const rawTaskKey =
         (rec && typeof rec.taskSyncKey === 'string' && rec.taskSyncKey.trim()) || op.entityKey;
       const taskSyncKey = resolveKey(rawTaskKey);
       if (!taskSyncKey) continue;
-      if (tombstones.has(taskSyncKey)) {
-        const tbHlc = tombstones.get(taskSyncKey)!;
-        if (!tbHlc || !opHlc || tbHlc >= opHlc) {
-          continue;
-        }
+      const tbHlc = tombstones.get(taskSyncKey);
+      if (tbHlc !== undefined && (!tbHlc || !opHlc || tbHlc >= opHlc)) {
+        continue;
       }
       const field = String(op.field || '');
       const attId = String(
@@ -984,13 +1347,13 @@ export function replaySyncOpsToTasks(
       ).trim();
       if (!attId) continue;
 
-      const blobClockKey = `blob_ref\0${taskSyncKey}\0${attId}`;
-      const prevBlobClock = fieldClocks.get(blobClockKey);
+      const blobClockKey = `${taskSyncKey}\0${attId}`;
+      const prevBlobClock = blobClocks.get(blobClockKey);
       if (prevBlobClock && opHlc && opHlc < prevBlobClock) {
         continue;
       }
       if (opHlc) {
-        fieldClocks.set(blobClockKey, opHlc);
+        blobClocks.set(blobClockKey, opHlc);
       }
 
       let attMap = blobAttachmentsByTask.get(taskSyncKey);
@@ -1015,33 +1378,15 @@ export function replaySyncOpsToTasks(
           ...(sizeBytes !== undefined ? { sizeBytes } : {}),
         });
       }
-      continue;
     }
+  }
 
-    const syncKey = resolveKey(op.entityKey);
-    if (!syncKey) continue;
-    if (op.field === 'deleted' || op.field === 'tombstone') continue;
-
-    if (tombstones.has(syncKey)) {
-      const tbHlc = tombstones.get(syncKey)!;
-      if (!tbHlc || !opHlc || tbHlc >= opHlc) {
-        continue;
-      }
-    }
-
-    const clockKey = `${syncKey}\0${op.field}`;
-    const prevClock = fieldClocks.get(clockKey);
-    if (prevClock && opHlc && opHlc < prevClock) {
-      continue;
-    }
-    if (opHlc) {
-      fieldClocks.set(clockKey, opHlc);
-    }
-
-    const opIso = parseHlcTimeIso(opHlc) || (typeof op.createdAt === 'string' && op.createdAt ? op.createdAt : new Date().toISOString());
+  for (let i = 0; i < winners.length; i++) {
+    const { op, syncKey } = winners[i];
 
     let st = states.get(syncKey);
     if (!st) {
+      const b = taskBounds.get(syncKey);
       st = {
         id: syncKey,
         syncKey,
@@ -1053,22 +1398,27 @@ export function replaySyncOpsToTasks(
         priority: 0,
         pinned: false,
         hasCheckpoint: false,
-        createdAt: opIso,
+        createdAt: b?.fallbackIso || '',
         createdAtExplicit: false,
-        updatedAt: opIso,
-        maxHlc: opHlc,
+        updatedAt: b?.fallbackIso || '',
+        minHlcMs: b?.minMs || 0,
+        maxHlcMs: b?.maxMs || 0,
+        maxHlc: b?.maxHlc || '',
       };
       states.set(syncKey, st);
-    }
-
-    if (opHlc && (!st.maxHlc || opHlc > st.maxHlc)) {
-      st.maxHlc = opHlc;
-    }
-    if (opIso > st.updatedAt) {
-      st.updatedAt = opIso;
-    }
-    if (!st.createdAtExplicit && opIso < st.createdAt) {
-      st.createdAt = opIso;
+    } else {
+      const b = taskBounds.get(syncKey);
+      if (b) {
+        if (b.maxHlc && (!st.maxHlc || b.maxHlc > st.maxHlc)) {
+          st.maxHlc = b.maxHlc;
+        }
+        if (b.maxMs > st.maxHlcMs) {
+          st.maxHlcMs = b.maxMs;
+        }
+        if (!st.createdAtExplicit && b.minMs > 0 && (st.minHlcMs === 0 || b.minMs < st.minHlcMs)) {
+          st.minHlcMs = b.minMs;
+        }
+      }
     }
 
     const field = String(op.field || '');
@@ -1084,6 +1434,8 @@ export function replaySyncOpsToTasks(
       }
       continue;
     }
+
+    const val = safeParseJson(op.valueJson);
 
     switch (field) {
       case 'title':
@@ -1362,12 +1714,20 @@ export function replaySyncOpsToTasks(
       ownerHostId: st.ownerHostId,
       ownerHostName: st.ownerHostName,
       targetHostId: st.targetHostId,
-      updatedAt: st.updatedAt,
-      createdAt: st.createdAt,
+      updatedAt: st.maxHlcMs > 0 ? new Date(st.maxHlcMs).toISOString() : st.updatedAt || nowIsoFallback,
+      createdAt: st.createdAtExplicit
+        ? st.createdAt
+        : st.minHlcMs > 0
+          ? new Date(st.minHlcMs).toISOString()
+          : st.createdAt || nowIsoFallback,
     });
   }
 
-  out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  out.sort((a, b) => {
+    const ua = a.updatedAt || '';
+    const ub = b.updatedAt || '';
+    return ub < ua ? -1 : ub > ua ? 1 : 0;
+  });
   return out;
 }
 
@@ -1895,10 +2255,15 @@ export class OfflineMailboxClient {
 
   /**
    * Reads latest encrypted host snapshots (`OpChunkEnvelope{kind: "snapshot"}` or legacy `{tasks: [...]}`)
-   * and tails incremental `ops/*.enc` chunks across ALL hosts in the space, replaying task ops and tombstones
-   * into up-to-date `MobileTaskSummary[]` offline.
+   * and tails incremental `ops/*.enc` chunks across ALL hosts in the space, skipping pre-snapshot chunks
+   * (with a 5-minute skew margin), fetching with bounded concurrency (default 6), and supporting optional
+   * cursor caching so offline widget/app refreshes finish quickly.
    */
-  public async fetchSnapshotTasks(): Promise<OfflineMailboxSnapshotResult> {
+  public async fetchSnapshotTasks(
+    opts?: FetchSnapshotTasksOptions,
+  ): Promise<OfflineMailboxSnapshotResult> {
+    const concurrency = Math.max(1, Math.min(16, opts?.concurrency ?? DEFAULT_MAILBOX_FETCH_CONCURRENCY));
+    const skewMarginMs = Math.max(0, opts?.skewMarginMs ?? DEFAULT_SNAPSHOT_OP_SKEW_MARGIN_MS);
     const entries = await this.listObjects('hosts/');
     const snapshotsByHost = new Map<string, string[]>();
     const opsByHost = new Map<string, string[]>();
@@ -1922,10 +2287,7 @@ export class OfflineMailboxClient {
       }
     }
 
-    const legacyMerged = new Map<string, MobileTaskSummary>();
-    const collectedOps: MobileOfflineOpRecord[] = [];
-    const snapshotKeys: string[] = [];
-
+    const latestSnapTasks: Array<{ hostId: string; snapKey: string; genMs: number | null }> = [];
     for (const [hostId, snapKeys] of snapshotsByHost.entries()) {
       if (snapKeys.length === 0) continue;
       snapKeys.sort();
@@ -1934,59 +2296,164 @@ export class OfflineMailboxClient {
         if (snapshotGenerationKey(snapKey) !== latestGen) {
           continue;
         }
-        try {
-          const { data } = await this.getObject(snapKey);
-          const plainBytes = await maybeGunzip(this.decryptHostObject(hostId, snapKey, data));
-          const parsed = JSON.parse(bytesToUtf8(plainBytes)) as unknown;
-          if (isOpChunkEnvelope(parsed)) {
-            collectedOps.push(...parsed.ops);
-            snapshotKeys.push(snapKey);
-          } else {
-            const tasks = normalizeSnapshotTasks(parsed);
-            snapshotKeys.push(snapKey);
-            for (const t of tasks) {
-              const mergeKey = t.syncKey || t.id;
-              const prev = legacyMerged.get(mergeKey);
-              if (!prev || String(t.updatedAt || '') >= String(prev.updatedAt || '')) {
-                legacyMerged.set(mergeKey, t);
-              }
-            }
+        latestSnapTasks.push({
+          hostId,
+          snapKey,
+          genMs: extractMailboxObjectTimestampMs(snapKey),
+        });
+      }
+    }
+
+    const expectedSnapKeysSorted = latestSnapTasks.map(t => t.snapKey).sort();
+    const cachedSnapKeysSorted = Array.isArray(opts?.cache?.snapshotKeys)
+      ? [...opts.cache.snapshotKeys].sort()
+      : null;
+    const canReuseCache =
+      Boolean(opts?.cache && cachedSnapKeysSorted) &&
+      cachedSnapKeysSorted!.length === expectedSnapKeysSorted.length &&
+      cachedSnapKeysSorted!.every((k, i) => k === expectedSnapKeysSorted[i]);
+
+    const legacyMerged = new Map<string, MobileTaskSummary>();
+    const collectedOps: MobileOfflineOpRecord[] = [];
+    const snapshotKeys: string[] = [];
+    const appliedSnapMsByHost = new Map<string, number>();
+    const appliedOpKeysSet = new Set<string>();
+
+    if (canReuseCache && opts?.cache) {
+      collectedOps.push(...(opts.cache.ops || []));
+      for (const k of opts.cache.appliedOpKeys || []) {
+        appliedOpKeysSet.add(k);
+      }
+      for (const t of opts.cache.legacyTasks || []) {
+        const mergeKey = t.syncKey || t.id;
+        legacyMerged.set(mergeKey, t);
+      }
+      for (const item of latestSnapTasks) {
+        snapshotKeys.push(item.snapKey);
+        if (item.genMs !== null) {
+          const prev = appliedSnapMsByHost.get(item.hostId);
+          if (prev === undefined || item.genMs > prev) {
+            appliedSnapMsByHost.set(item.hostId, item.genMs);
           }
+        }
+      }
+    } else {
+      const snapResults = await mapWithConcurrency(latestSnapTasks, concurrency, async item => {
+        try {
+          const { data } = await this.getObject(item.snapKey);
+          const plainBytes = await maybeGunzip(this.decryptHostObject(item.hostId, item.snapKey, data));
+          const parsed = JSON.parse(bytesToUtf8(plainBytes)) as unknown;
+          return { item, parsed };
         } catch {
           // Ignore unreadable or mismatched-epoch snapshot from another host
+          return null;
+        }
+      });
+
+      for (const res of snapResults) {
+        if (!res) continue;
+        const { item, parsed } = res;
+        let effectiveSnapMs = item.genMs;
+        if (isOpChunkEnvelope(parsed)) {
+          collectedOps.push(...parsed.ops);
+          snapshotKeys.push(item.snapKey);
+          if (effectiveSnapMs === null && parsed.createdAt) {
+            const parsedMs = Date.parse(parsed.createdAt);
+            if (Number.isFinite(parsedMs) && parsedMs >= EPOCH_MS_MIN) {
+              effectiveSnapMs = parsedMs;
+            }
+          }
+        } else {
+          const tasks = normalizeSnapshotTasks(parsed);
+          snapshotKeys.push(item.snapKey);
+          for (const t of tasks) {
+            const mergeKey = t.syncKey || t.id;
+            const prev = legacyMerged.get(mergeKey);
+            if (!prev || String(t.updatedAt || '') >= String(prev.updatedAt || '')) {
+              legacyMerged.set(mergeKey, t);
+            }
+          }
+        }
+        if (effectiveSnapMs !== null) {
+          const prev = appliedSnapMsByHost.get(item.hostId);
+          if (prev === undefined || effectiveSnapMs > prev) {
+            appliedSnapMsByHost.set(item.hostId, effectiveSnapMs);
+          }
         }
       }
     }
+
+    const opDownloads: Array<{ hostId: string; opKey: string }> = [];
+    let skippedPreSnapshotOps = 0;
 
     for (const [hostId, opKeys] of opsByHost.entries()) {
       opKeys.sort();
+      const hostSnapMs = appliedSnapMsByHost.get(hostId);
       for (const opKey of opKeys) {
-        try {
-          const { data } = await this.getObject(opKey);
-          const plainBytes = await maybeGunzip(this.decryptHostObject(hostId, opKey, data));
-          const ops = parseChunkOps(bytesToUtf8(plainBytes));
-          if (ops.length > 0) {
-            collectedOps.push(...ops);
-          }
-        } catch {
-          // Ignore unreadable or mismatched-epoch op chunk
+        if (appliedOpKeysSet.has(opKey)) {
+          continue;
         }
+        if (typeof hostSnapMs === 'number') {
+          const opMs = extractMailboxObjectTimestampMs(opKey);
+          if (opMs !== null && opMs < hostSnapMs - skewMarginMs) {
+            skippedPreSnapshotOps++;
+            continue;
+          }
+        }
+        opDownloads.push({ hostId, opKey });
       }
     }
 
+    const opResults = await mapWithConcurrency(opDownloads, concurrency, async item => {
+      try {
+        const { data } = await this.getObject(item.opKey);
+        const plainBytes = await maybeGunzip(this.decryptHostObject(item.hostId, item.opKey, data));
+        const ops = parseChunkOps(bytesToUtf8(plainBytes));
+        return { opKey: item.opKey, ops };
+      } catch {
+        // Ignore unreadable or mismatched-epoch op chunk
+        return null;
+      }
+    });
+
+    for (const res of opResults) {
+      if (!res) continue;
+      appliedOpKeysSet.add(res.opKey);
+      if (res.ops.length > 0) {
+        collectedOps.push(...res.ops);
+      }
+    }
+
+    const fetchedAt = Date.now();
     const tasks = replaySyncOpsToTasks(collectedOps, Array.from(legacyMerged.values()));
+    const appliedOpKeys = Array.from(appliedOpKeysSet).sort();
+
+    if (opts?.onCacheUpdate && !(canReuseCache && opDownloads.length === 0)) {
+      await opts.onCacheUpdate({
+        snapshotKeys: [...snapshotKeys].sort(),
+        appliedOpKeys,
+        ops: compactSyncOps(collectedOps),
+        legacyTasks: legacyMerged.size > 0 ? Array.from(legacyMerged.values()) : undefined,
+        updatedAt: fetchedAt,
+      });
+    }
+
     return {
       tasks,
       snapshotKeys,
-      fetchedAt: Date.now(),
+      appliedOpKeys,
+      skippedPreSnapshotOps,
+      fetchedAt,
     };
   }
 
   /**
    * Backwards-compatible alias for `fetchSnapshotTasks()`.
    */
-  public async fetchLatestTasksFromSnapshots(): Promise<OfflineMailboxSnapshotResult> {
-    return this.fetchSnapshotTasks();
+  public async fetchLatestTasksFromSnapshots(
+    opts?: FetchSnapshotTasksOptions,
+  ): Promise<OfflineMailboxSnapshotResult> {
+    return this.fetchSnapshotTasks(opts);
   }
 
   /**

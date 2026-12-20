@@ -44,13 +44,14 @@ type acpSession struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	proc        *sysutil.HiddenStreamProcess
-	stdin       io.WriteCloser
-	writeMu     sync.Mutex
-	stderrWg    sync.WaitGroup
-	procMu      sync.Mutex
-	procDone    bool
-	cleanupOnce sync.Once
+	proc            *sysutil.HiddenStreamProcess
+	stdin           io.WriteCloser
+	writeMu         sync.Mutex
+	stderrWg        sync.WaitGroup
+	procMu          sync.Mutex
+	procWaitStarted bool
+	procDone        bool
+	cleanupOnce     sync.Once
 
 	nextID atomic.Int64
 
@@ -182,15 +183,14 @@ func (s *acpSession) DrainPendingPrompts() []string {
 
 func (s *acpSession) cleanupProcess() {
 	s.cleanupOnce.Do(func() {
-		// Kill child & cancel context FIRST so any goroutine blocked in s.stdin.Write()
-		// holding s.writeMu unblocks immediately with EPIPE instead of deadlocking Abort/Detach!
+		// Cancel context FIRST (also signals StartHiddenProcess's ctx watcher if Wait() is already running),
+		// then serialize proc.Kill() under s.procMu so Kill() never races with proc.Wait().
+		s.cancel()
 		s.procMu.Lock()
-		done := s.procDone
-		s.procMu.Unlock()
-		if !done && s.proc != nil {
+		if !s.procDone && !s.procWaitStarted && s.proc != nil {
 			_ = s.proc.Kill()
 		}
-		s.cancel()
+		s.procMu.Unlock()
 		s.writeMu.Lock()
 		if s.stdin != nil {
 			_ = s.stdin.Close()
@@ -580,8 +580,12 @@ func (s *acpSession) readLoop(r io.Reader) {
 		}
 		s.pendingMu.Unlock()
 		s.stderrWg.Wait()
-		if s.proc != nil {
-			_ = s.proc.Wait()
+		s.procMu.Lock()
+		s.procWaitStarted = true
+		proc := s.proc
+		s.procMu.Unlock()
+		if proc != nil {
+			_ = proc.Wait()
 		}
 		s.procMu.Lock()
 		s.procDone = true

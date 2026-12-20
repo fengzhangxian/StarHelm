@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -23,53 +22,37 @@ func (s *Store) ListCodeReviews(ctx context.Context, limit int) ([]domain.CodeRe
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT payload_json FROM code_review_items
-		ORDER BY updated_at DESC
-		LIMIT ?`, limit)
+	var out []domain.CodeReviewItem
+	err := s.withCodeReviewCache(ctx, func(st *codeReviewCacheState) {
+		n := len(st.ordered)
+		if n > limit {
+			n = limit
+		}
+		out = make([]domain.CodeReviewItem, n)
+		for i := 0; i < n; i++ {
+			out[i] = cloneCodeReviewItem(st.ordered[i])
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := make([]domain.CodeReviewItem, 0, 32)
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			continue
-		}
-		var item domain.CodeReviewItem
-		if err := json.Unmarshal([]byte(raw), &item); err != nil {
-			continue
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ListActiveCodeReviews returns all rows currently in reviewing or queued status regardless of table size.
 func (s *Store) ListActiveCodeReviews(ctx context.Context) ([]domain.CodeReviewItem, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT payload_json FROM code_review_items
-		WHERE status IN (?, ?)
-		ORDER BY updated_at DESC`, string(domain.CRStatusReviewing), string(domain.CRStatusQueued))
+	var out []domain.CodeReviewItem
+	err := s.withCodeReviewCache(ctx, func(st *codeReviewCacheState) {
+		for i := range st.ordered {
+			if st.ordered[i].Status == domain.CRStatusReviewing || st.ordered[i].Status == domain.CRStatusQueued {
+				out = append(out, cloneCodeReviewItem(st.ordered[i]))
+			}
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []domain.CodeReviewItem
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			continue
-		}
-		var item domain.CodeReviewItem
-		if err := json.Unmarshal([]byte(raw), &item); err != nil {
-			continue
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // GetCodeReview loads one CodeReviewItem by ID (returns nil, nil if not found).
@@ -78,19 +61,17 @@ func (s *Store) GetCodeReview(ctx context.Context, id string) (*domain.CodeRevie
 	if id == "" {
 		return nil, nil
 	}
-	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM code_review_items WHERE id = ?`, id).Scan(&raw)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+	var out *domain.CodeReviewItem
+	err := s.withCodeReviewCache(ctx, func(st *codeReviewCacheState) {
+		if idx, ok := st.byID[id]; ok {
+			cp := cloneCodeReviewItem(st.ordered[idx])
+			out = &cp
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	var item domain.CodeReviewItem
-	if err := json.Unmarshal([]byte(raw), &item); err != nil {
-		return nil, err
-	}
-	return &item, nil
+	return out, nil
 }
 
 // GetCodeReviewByMR looks up an existing CodeReviewItem by repository key (repoID or repoName) and MR localId.
@@ -99,29 +80,30 @@ func (s *Store) GetCodeReviewByMR(ctx context.Context, repoID, repoName, localID
 	if localID == "" {
 		return nil, nil
 	}
-	keys := []string{}
+	keys := make([]string, 0, 2)
 	if k1 := strings.ToLower(strings.TrimSpace(repoID)); k1 != "" {
 		keys = append(keys, k1)
 	}
 	if k2 := strings.ToLower(strings.TrimSpace(repoName)); k2 != "" && (len(keys) == 0 || keys[0] != k2) {
 		keys = append(keys, k2)
 	}
-	for _, k := range keys {
-		var raw string
-		err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM code_review_items WHERE repo_key = ? AND local_id = ?`, k, localID).Scan(&raw)
-		if err == sql.ErrNoRows {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		var item domain.CodeReviewItem
-		if err := json.Unmarshal([]byte(raw), &item); err != nil {
-			return nil, err
-		}
-		return &item, nil
+	if len(keys) == 0 {
+		return nil, nil
 	}
-	return nil, nil
+	var out *domain.CodeReviewItem
+	err := s.withCodeReviewCache(ctx, func(st *codeReviewCacheState) {
+		for _, k := range keys {
+			if idx, ok := st.byMR[crMRKey{RepoKey: k, LocalID: localID}]; ok {
+				cp := cloneCodeReviewItem(st.ordered[idx])
+				out = &cp
+				return
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // UpsertCodeReview persists a CodeReviewItem atomically (deduped by id and repo_key+local_id).
@@ -143,7 +125,7 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	// Avoid UNIQUE(repo_key, local_id) collision when concurrent sync/manual trigger generated a second ID for the same MR.
 	var prevRaw string
 	if rk != "" && localID != "" {
@@ -184,7 +166,7 @@ func (s *Store) UpsertCodeReview(ctx context.Context, item domain.CodeReviewItem
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateCodeReviewsCache)
 }
 
 func codeReviewSemanticallyEqual(prevRaw string, next domain.CodeReviewItem) bool {
@@ -202,6 +184,11 @@ func codeReviewSemanticallyEqual(prevRaw string, next domain.CodeReviewItem) boo
 		x.RepoPath = ""
 		x.InspectedLocalRepo = ""
 		x.SyncKey = ""
+		x.DiffPreview = ""
+		x.Stage = ""
+		x.ProgressText = ""
+		x.CompletedBatches = 0
+		x.TotalBatches = 0
 		b, _ := json.Marshal(x)
 		return string(b)
 	}
@@ -218,7 +205,7 @@ func (s *Store) DeleteCodeReview(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	var syncKey string
 	_ = tx.QueryRowContext(ctx, `SELECT sync_key FROM code_review_items WHERE id = ?`, id).Scan(&syncKey)
 	if _, err := tx.ExecContext(ctx, `DELETE FROM code_review_items WHERE id = ?`, id); err != nil {
@@ -229,35 +216,18 @@ func (s *Store) DeleteCodeReview(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateCodeReviewsCache)
 }
 
-// CountCodeReviewStats computes fast summary counts directly from SQLite.
+// CountCodeReviewStats computes fast summary counts directly from the write-through cache.
 func (s *Store) CountCodeReviewStats(ctx context.Context) (total, pending, passed, issues, running, queued int, err error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM code_review_items GROUP BY status`)
-	if err != nil {
-		return 0, 0, 0, 0, 0, 0, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var st string
-		var cnt int
-		if err := rows.Scan(&st, &cnt); err != nil {
-			continue
-		}
-		total += cnt
-		switch domain.CodeReviewStatus(st) {
-		case domain.CRStatusQueued:
-			queued += cnt
-		case domain.CRStatusReviewing:
-			running += cnt
-		case domain.CRStatusAwaitingConfirm, domain.CRStatusDraftSaved, domain.CRStatusFailed:
-			pending += cnt
-		case domain.CRStatusPassed:
-			passed += cnt
-		case domain.CRStatusCommented, domain.CRStatusRejected:
-			issues += cnt
-		}
-	}
-	return total, pending, passed, issues, running, queued, rows.Err()
+	err = s.withCodeReviewCache(ctx, func(st *codeReviewCacheState) {
+		total = st.total
+		pending = st.pending
+		passed = st.passed
+		issues = st.issues
+		running = st.running
+		queued = st.queued
+	})
+	return total, pending, passed, issues, running, queued, err
 }

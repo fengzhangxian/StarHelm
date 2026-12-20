@@ -49,6 +49,7 @@ export function normalizeFlattenedMarkdown(raw: string): string {
 }
 
 function normalizeInlineHtml(src: string): string {
+  if (!src.includes('<')) return src;
   return src
     .replace(/<img\b([^>]*?)\/?>/gi, (full, attrs) => {
       const srcM = String(attrs || '').match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
@@ -137,8 +138,42 @@ function parseListItemText(raw: string): MarkdownListItem {
   return { text: raw };
 }
 
+const MAX_PARSER_CACHE_INPUT_LEN = 32768;
+const MD_BLOCKS_CACHE_CAP = 256;
+const INLINE_TOKENS_CACHE_CAP = 512;
+const STRIP_PREVIEW_CACHE_CAP = 512;
+const TERM_SEGMENTS_CACHE_CAP = 256;
+
+const mdBlocksCache = new Map<string, MarkdownBlock[]>();
+const inlineTokensCache = new Map<string, InlineToken[]>();
+const stripPreviewCache = new Map<string, string>();
+const termSegmentsCache = new Map<string, TerminalSegment[]>();
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
 export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
-  const normalized = normalizeFlattenedMarkdown(raw).replace(
+  const cacheKey = String(raw || '');
+  if (cacheKey.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    const cached = lruGet(mdBlocksCache, cacheKey);
+    if (cached) return cached;
+  }
+  const normalized = normalizeFlattenedMarkdown(cacheKey).replace(
     /\[([^\]]*)\]\s*\n\s*\(\s*((?:mediaId|fileId)\s*=\s*[^)\s]+)\s*\)/gi,
     '[$1]($2)',
   );
@@ -342,6 +377,9 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
     blocks.push({ type: 'paragraph', text: pLines.join('\n') });
   }
 
+  if (cacheKey.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    lruSet(mdBlocksCache, cacheKey, blocks, MD_BLOCKS_CACHE_CAP);
+  }
   return blocks;
 }
 
@@ -391,12 +429,30 @@ function matchBracketLabel(src: string, startIdx: number): number {
   return -1;
 }
 
-const BARE_URL_RE = /^https?:\/\/[^\s<>)"'\]，。；！？、（）【】《》\u4e00-\u9fa5]+/;
-const BARE_WIN_PATH_RE = /^[A-Za-z]:[\\/][^\s<>`"'()[\]{},;，；。！？]+/;
-const BARE_UNIX_PATH_RE = /^\/(?:Users|home|tmp|var|opt|Volumes|workspace)\/[^\s<>`"'()[\]{},;，；。！？]+/;
-const BARE_REL_PATH_RE = /^(?:\.\.?[\\/])?(?:[A-Za-z0-9_\u4e00-\u9fa5.-]+[\\/])+[A-Za-z0-9_\u4e00-\u9fa5.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?/;
-const DINGTALK_PLAIN_FILE_RE = /^\[(?:文件|附件)\][ \t]+([^\r\n\s](?:[^\r\n]{0,160}?[^\r\n\s])?)[ \t]+fileId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
-const DINGTALK_PLAIN_MEDIA_RE = /^\[(图片|视频|语音)(?:消息)?\][ \t]*(?:([^\r\n\s](?:[^\r\n]{0,100}?[^\r\n\s])?)[ \t]+)?mediaId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/;
+const BARE_URL_STICKY_RE = /https?:\/\/[^\s<>)"'\]，。；！？、（）【】《》\u4e00-\u9fa5]+/y;
+const BARE_WIN_PATH_STICKY_RE = /[A-Za-z]:[\\/][^\s<>`"'()[\]{},;，；。！？]+/y;
+const BARE_UNIX_PATH_STICKY_RE = /\/(?:Users|home|tmp|var|opt|Volumes|workspace)\/[^\s<>`"'()[\]{},;，；。！？]+/y;
+const BARE_REL_PATH_STICKY_RE = /(?:\.\.?[\\/])?(?:[A-Za-z0-9_\u4e00-\u9fa5.-]+[\\/])+[A-Za-z0-9_\u4e00-\u9fa5.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?/y;
+const DINGTALK_PLAIN_FILE_STICKY_RE = /\[(?:文件|附件)\][ \t]+([^\r\n\s](?:[^\r\n]{0,160}?[^\r\n\s])?)[ \t]+fileId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/y;
+const DINGTALK_PLAIN_MEDIA_STICKY_RE = /\[(图片|视频|语音)(?:消息)?\][ \t]*(?:([^\r\n\s](?:[^\r\n]{0,100}?[^\r\n\s])?)[ \t]+)?mediaId[:：=][ \t]*([A-Za-z0-9@$_=+/\-.]+)/y;
+const MENTION_STICKY_RE = /@[\u4e00-\u9fa5A-Za-z0-9_.-]{1,24}/y;
+
+function execStickyAt(re: RegExp, text: string, idx: number): RegExpExecArray | null {
+  re.lastIndex = idx;
+  return re.exec(text);
+}
+
+function hasPathSepBeforeBreak(text: string, start: number): boolean {
+  const limit = Math.min(text.length, start + 128);
+  for (let k = start; k < limit; k++) {
+    const c = text.charCodeAt(k);
+    if (c === 47 || c === 92) return true; // '/' or '\\'
+    if (c <= 32 || c === 40 || c === 41 || c === 91 || c === 93 || c === 60 || c === 62 || c === 96 || c === 34 || c === 39) {
+      return false;
+    }
+  }
+  return false;
+}
 
 /**
  * Full recursive inline Markdown tokenizer.
@@ -405,7 +461,13 @@ const DINGTALK_PLAIN_MEDIA_RE = /^\[(图片|视频|语音)(?:消息)?\][ \t]*(?:
  * and clickable local file/HTML/image paths.
  */
 export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
-  const text = depth === 0 ? normalizeInlineHtml(String(raw || '')) : String(raw || '');
+  const rawStr = String(raw || '');
+  if (depth === 0 && rawStr.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    const cached = lruGet(inlineTokensCache, rawStr);
+    if (cached) return cached;
+  }
+  const text = depth === 0 ? normalizeInlineHtml(rawStr) : rawStr;
+  const hasPathSep = text.includes('/') || text.includes('\\');
   const tokens: InlineToken[] = [];
   let buf = '';
   let i = 0;
@@ -506,8 +568,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
 
     // Plain DingTalk file/media token `[文件] name fileId: xxx` or `[图片] mediaId: xxx`
     if (ch === '[') {
-      const rest = text.slice(i);
-      const fm = rest.match(DINGTALK_PLAIN_FILE_RE);
+      const fm = execStickyAt(DINGTALK_PLAIN_FILE_STICKY_RE, text, i);
       if (fm) {
         flushText();
         const fname = fm[1].trim();
@@ -523,7 +584,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
         i += fm[0].length;
         continue;
       }
-      const mm = rest.match(DINGTALK_PLAIN_MEDIA_RE);
+      const mm = execStickyAt(DINGTALK_PLAIN_MEDIA_STICKY_RE, text, i);
       if (mm) {
         flushText();
         const kindLbl = mm[1];
@@ -688,8 +749,8 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
     }
 
     // Bare https:// URL (ONLY convert to image when URL is genuinely an image resource!)
-    if ((ch === 'h' || ch === 'H') && (i === 0 || /[\s(>：:，,（]/.test(text[i - 1]))) {
-      const um = text.slice(i).match(BARE_URL_RE);
+    if ((ch === 'h' || ch === 'H') && text[i + 1] === 't' && (i === 0 || /[\s(>：:，,（]/.test(text[i - 1]))) {
+      const um = execStickyAt(BARE_URL_STICKY_RE, text, i);
       if (um) {
         let url = um[0].replace(/[.,;。，；）)]+$/, '');
         if (url.length > 8) {
@@ -711,12 +772,13 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
     }
 
     // Bare local file path (D:\...\report.html, /Users/.../shot.png, docs/plan.md, internal/app/service.go:42)
-    if (i === 0 || /[\s(>：:，,（"']/.test(text[i - 1])) {
-      const rest = text.slice(i);
+    if (hasPathSep && (i === 0 || /[\s(>：:，,（"']/.test(text[i - 1]))) {
       const pm =
-        (/[A-Za-z]/.test(ch) && text[i + 1] === ':' ? rest.match(BARE_WIN_PATH_RE) : null) ||
-        (ch === '/' ? rest.match(BARE_UNIX_PATH_RE) : null) ||
-        (/[A-Za-z0-9_.]/.test(ch) ? rest.match(BARE_REL_PATH_RE) : null);
+        (/[A-Za-z]/.test(ch) && text[i + 1] === ':' ? execStickyAt(BARE_WIN_PATH_STICKY_RE, text, i) : null) ||
+        (ch === '/' ? execStickyAt(BARE_UNIX_PATH_STICKY_RE, text, i) : null) ||
+        (/[A-Za-z0-9_.]/.test(ch) && hasPathSepBeforeBreak(text, i)
+          ? execStickyAt(BARE_REL_PATH_STICKY_RE, text, i)
+          : null);
       if (pm) {
         const cand = pm[0].replace(/[.,;。，；）)]+$/, '');
         if (isLikelyLocalFilePath(cand)) {
@@ -742,7 +804,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
 
     // @mention
     if (ch === '@' && (i === 0 || /[\s(>：:，,。；;（]/.test(text[i - 1]))) {
-      const mm = text.slice(i).match(/^@[\u4e00-\u9fa5A-Za-z0-9_.-]{1,24}/);
+      const mm = execStickyAt(MENTION_STICKY_RE, text, i);
       if (mm) {
         flushText();
         tokens.push({ type: 'mention', text: mm[0] });
@@ -756,6 +818,9 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
   }
 
   flushText();
+  if (depth === 0 && rawStr.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    lruSet(inlineTokensCache, rawStr, tokens, INLINE_TOKENS_CACHE_CAP);
+  }
   return tokens;
 }
 
@@ -814,6 +879,15 @@ function visualTextUnits(raw: string): number {
   return units;
 }
 
+interface TableWidthCacheEntry {
+  rows: string[][];
+  fontScale: number;
+  minTableWidth: number;
+  widths: number[];
+}
+
+const tableColWidthsCache = new WeakMap<string[], TableWidthCacheEntry[]>();
+
 /**
  * Computes deterministic, synchronized column widths (in dp) so every header cell and body cell
  * in column `ci` shares the exact same pixel width — preventing row-to-row column drift in React Native.
@@ -826,6 +900,15 @@ export function computeTableColumnWidths(
 ): number[] {
   const colCount = headers.length;
   if (colCount === 0) return [];
+  const entries = tableColWidthsCache.get(headers);
+  if (entries) {
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.rows === rows && e.fontScale === fontScale && e.minTableWidth === minTableWidth) {
+        return e.widths;
+      }
+    }
+  }
   const scale = Math.max(0.85, Math.min(1.3, (Number(fontScale) || 100) / 100));
 
   const rawWidths = headers.map((h, ci) => {
@@ -853,18 +936,28 @@ export function computeTableColumnWidths(
 
   // If the entire table is narrower than a typical phone card, distribute extra width proportionally
   const sum = rawWidths.reduce((a, b) => a + b, 0);
-  if (sum > 0 && sum < minTableWidth) {
-    const ratio = minTableWidth / sum;
-    return rawWidths.map(w => Math.round(w * ratio));
-  }
-  return rawWidths;
+  const result =
+    sum > 0 && sum < minTableWidth
+      ? rawWidths.map(w => Math.round(w * (minTableWidth / sum)))
+      : rawWidths;
+  const list = entries || [];
+  if (list.length >= 6) list.shift();
+  list.push({ rows, fontScale, minTableWidth, widths: result });
+  if (!entries) tableColWidthsCache.set(headers, list);
+  return result;
 }
 
 /**
  * Strips all Markdown syntax cleanly for compact 2-line preview snippets on list cards.
  */
 export function stripMarkdownPreview(raw?: string | null): string {
-  return String(raw || '')
+  const input = String(raw || '');
+  if (!input) return '';
+  if (input.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    const cached = lruGet(stripPreviewCache, input);
+    if (cached !== undefined) return cached;
+  }
+  const result = input
     .replace(/\r\n/g, '\n')
     .replace(/```[\s\S]*?```/g, '[代码]')
     .replace(/~~~[\s\S]*?~~~/g, '[代码]')
@@ -902,6 +995,10 @@ export function stripMarkdownPreview(raw?: string | null): string {
     .replace(/\s*\n+\s*/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
+  if (input.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    lruSet(stripPreviewCache, input, result, STRIP_PREVIEW_CACHE_CAP);
+  }
+  return result;
 }
 
 export interface TerminalChecklistItem {
@@ -955,7 +1052,12 @@ function isTerminalStatusFooterLine(tr: string): boolean {
  * on mobile with CLI box chrome and status-bar clutter stripped out.
  */
 export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
-  const rawLines = String(cleanText || '').replace(/\r\n/g, '\n').split('\n');
+  const input = String(cleanText || '');
+  if (input.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    const cached = lruGet(termSegmentsCache, input);
+    if (cached) return cached;
+  }
+  const rawLines = input.replace(/\r\n/g, '\n').split('\n');
   const lines = rawLines.slice(-260);
   const segs: TerminalSegment[] = [];
   let mdBuf: string[] = [];
@@ -1116,5 +1218,8 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
 
   flushDiff();
   flushMd();
+  if (input.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+    lruSet(termSegmentsCache, input, segs, TERM_SEGMENTS_CACHE_CAP);
+  }
   return segs;
 }

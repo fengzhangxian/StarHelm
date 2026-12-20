@@ -281,6 +281,12 @@ type ptySession struct {
 	lastCheckpointSig  string
 	activeCPID         string
 	waitingCheckpoint  bool
+	cpScanLastOutputAt time.Time
+	cpScanFilePath     string
+	cpScanTailerOffset int64
+	cpScanLastReply    string
+	cpScanWantQIdx     int
+	cpScanHasCache     bool
 	seenMilestones     map[string]bool
 	lastScreenSnapshot string
 	lastScreenMainHash string
@@ -1364,13 +1370,18 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		return
 	}
 	s.mu.Lock()
-	quietFor := time.Since(s.lastOutputAt)
+	lastOutputAt := s.lastOutputAt
+	quietFor := time.Since(lastOutputAt)
 	turnActive := s.turnActive
 	turnAge := time.Since(s.lastTurnStartedAt)
 	turnBytes := s.turnOutputBytes
 	lastReply := s.lastReply
 	wasWaitingCP := s.waitingCheckpoint
 	pendingBg := s.pendingBgDone
+	cpScanSkip := wasWaitingCP && s.cpScanHasCache && !lastOutputAt.IsZero() &&
+		lastOutputAt.Equal(s.cpScanLastOutputAt) && lastReply == s.cpScanLastReply
+	cpScanPrevPath := s.cpScanFilePath
+	cpScanPrevOff := s.cpScanTailerOffset
 	s.mu.Unlock()
 
 	// Settle a deferred background-task completion only after ALL live background indicators vanish
@@ -1432,100 +1443,119 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 		minQuietForCP = 350 * time.Millisecond
 	}
 	if turnActive && quietFor >= minQuietForCP {
-		pq := parseOrcaTerminalQuestion(tail, lastReply)
-		if pq.HasInteractiveMenu && len(pq.Options) >= 2 {
-			wantQIdx := parseQuestionIndexHint(pq.Title, pq.Prompt)
-			if tfp := s.tailer.FilePath(); tfp != "" {
-				if tq := extractTranscriptWaitingQuestionFromFile(tfp, wantQIdx); tq.Prompt != "" || tq.Context != "" || len(tq.Options) > 0 {
-					if len([]rune(tq.Context)) > len([]rune(pq.Context)) {
-						pq.Context = tq.Context
-					}
-					if !pq.IsApproval {
-						if tq.Prompt != "" && (pq.Prompt == "" || len([]rune(tq.Prompt)) >= len([]rune(pq.Prompt))-4) {
-							pq.Prompt = tq.Prompt
+		curTFP := ""
+		var curTailerOff int64
+		if s.tailer != nil {
+			curTFP = s.tailer.FilePath()
+			curTailerOff = s.tailer.Offset()
+		}
+		// Fast path: while already waiting on an unchanged checkpoint (0 new PTY bytes, 0 new transcript bytes),
+		// skip regex parsing and 512KB transcript tail re-reads completely (0 disk I/O, ~20 ns)!
+		if cpScanSkip && curTFP == cpScanPrevPath && curTailerOff == cpScanPrevOff {
+			// Nothing changed since the active checkpoint was emitted.
+		} else {
+			pq := parseOrcaTerminalQuestion(tail, lastReply)
+			if pq.HasInteractiveMenu && len(pq.Options) >= 2 {
+				wantQIdx := parseQuestionIndexHint(pq.Title, pq.Prompt)
+				if curTFP != "" {
+					if tq := extractTranscriptWaitingQuestionFromFile(curTFP, wantQIdx); tq.Prompt != "" || tq.Context != "" || len(tq.Options) > 0 {
+						if len([]rune(tq.Context)) > len([]rune(pq.Context)) {
+							pq.Context = tq.Context
 						}
-						if len(tq.Options) > 0 && (len(pq.Options) == 0 || len(tq.Options) >= len(pq.Options)) {
-							pq.Options = tq.Options
-						}
-						if tq.MultiSelect {
-							pq.MultiSelect = true
-						}
-						if tq.Title != "" && pq.Title == "" {
-							pq.Title = tq.Title
+						if !pq.IsApproval {
+							if tq.Prompt != "" && (pq.Prompt == "" || len([]rune(tq.Prompt)) >= len([]rune(pq.Prompt))-4) {
+								pq.Prompt = tq.Prompt
+							}
+							if len(tq.Options) > 0 && (len(pq.Options) == 0 || len(tq.Options) >= len(pq.Options)) {
+								pq.Options = tq.Options
+							}
+							if tq.MultiSelect {
+								pq.MultiSelect = true
+							}
+							if tq.Title != "" && pq.Title == "" {
+								pq.Title = tq.Title
+							}
 						}
 					}
 				}
-			}
-			stationLabel := ptyStationDisplayName(s.spec.StationID)
-			cpTitle := pq.Title
-			if strings.HasPrefix(cpTitle, "Orca ") {
-				cpTitle = stationLabel + strings.TrimPrefix(cpTitle, "Orca")
-			}
-			if cpTitle == "" {
+				stationLabel := ptyStationDisplayName(s.spec.StationID)
+				cpTitle := pq.Title
+				if strings.HasPrefix(cpTitle, "Orca ") {
+					cpTitle = stationLabel + strings.TrimPrefix(cpTitle, "Orca")
+				}
+				if cpTitle == "" {
+					if pq.IsApproval {
+						cpTitle = stationLabel + " 等待你确认授权"
+					} else {
+						cpTitle = stationLabel + " 等待你的确认"
+					}
+				}
+				cpPrompt := pq.Prompt
+				cpContext := strings.TrimSpace(pq.Context)
+				if cpContext == "" && strings.TrimSpace(lastReply) != "" {
+					cpContext = strings.TrimSpace(lastReply)
+				}
+				if cpContext == strings.TrimSpace(cpPrompt) {
+					cpContext = ""
+				}
+				cpKind := "question"
 				if pq.IsApproval {
-					cpTitle = stationLabel + " 等待你确认授权"
-				} else {
-					cpTitle = stationLabel + " 等待你的确认"
+					cpKind = "permission"
 				}
-			}
-			cpPrompt := pq.Prompt
-			cpContext := strings.TrimSpace(pq.Context)
-			if cpContext == "" && strings.TrimSpace(lastReply) != "" {
-				cpContext = strings.TrimSpace(lastReply)
-			}
-			if cpContext == strings.TrimSpace(cpPrompt) {
-				cpContext = ""
-			}
-			cpKind := "question"
-			if pq.IsApproval {
-				cpKind = "permission"
-			}
-			msFlag := "0"
-			if pq.MultiSelect {
-				msFlag = "1"
-			}
-			sig := cpKind + "|" + cpTitle + "|" + cpPrompt + "|" + cpContext + "|" + pq.Command + "|" + msFlag + "|" + strings.Join(pq.Options, "\x1f")
-			s.mu.Lock()
-			alreadySent := s.waitingCheckpoint && s.lastCheckpointSig == sig
-			if !alreadySent {
-				s.waitingCheckpoint = true
-				s.lastCheckpointSig = sig
-				if s.activeCPID == "" {
-					s.activeCPID = "cp_" + uuid.NewString()[:8]
+				msFlag := "0"
+				if pq.MultiSelect {
+					msFlag = "1"
 				}
-			}
-			cpID := s.activeCPID
-			s.mu.Unlock()
-			if !alreadySent {
-				s.emitEvent(AgentEvent{
-					Kind: EventCheckpoint,
-					Checkpoint: &domain.Checkpoint{
-						ID:          cpID,
-						TaskID:      s.spec.TaskID,
-						RunID:       runID,
-						Kind:        cpKind,
-						Title:       cpTitle,
-						Prompt:      cpPrompt,
-						Context:     cpContext,
-						Command:     pq.Command,
-						Options:     pq.Options,
-						MultiSelect: pq.MultiSelect,
-						CreatedAt:   time.Now().UTC(),
-					},
-				})
-				s.triggerScreenRefresh()
-			}
-		} else if wasWaitingCP {
-			// Interactive menu disappeared after answering/skipping -> clear checkpoint cleanly
-			s.mu.Lock()
-			hadCP := s.waitingCheckpoint
-			s.waitingCheckpoint = false
-			s.lastCheckpointSig = ""
-			s.activeCPID = ""
-			s.mu.Unlock()
-			if hadCP {
-				s.emitEvent(AgentEvent{Kind: EventCheckpointCleared})
-				s.triggerScreenRefresh()
+				sig := cpKind + "|" + cpTitle + "|" + cpPrompt + "|" + cpContext + "|" + pq.Command + "|" + msFlag + "|" + strings.Join(pq.Options, "\x1f")
+				s.mu.Lock()
+				alreadySent := s.waitingCheckpoint && s.lastCheckpointSig == sig
+				if !alreadySent {
+					s.waitingCheckpoint = true
+					s.lastCheckpointSig = sig
+					if s.activeCPID == "" {
+						s.activeCPID = "cp_" + uuid.NewString()[:8]
+					}
+				}
+				s.cpScanLastOutputAt = lastOutputAt
+				s.cpScanFilePath = curTFP
+				s.cpScanTailerOffset = curTailerOff
+				s.cpScanLastReply = lastReply
+				s.cpScanWantQIdx = wantQIdx
+				s.cpScanHasCache = true
+				cpID := s.activeCPID
+				s.mu.Unlock()
+				if !alreadySent {
+					s.emitEvent(AgentEvent{
+						Kind: EventCheckpoint,
+						Checkpoint: &domain.Checkpoint{
+							ID:          cpID,
+							TaskID:      s.spec.TaskID,
+							RunID:       runID,
+							Kind:        cpKind,
+							Title:       cpTitle,
+							Prompt:      cpPrompt,
+							Context:     cpContext,
+							Command:     pq.Command,
+							Options:     pq.Options,
+							MultiSelect: pq.MultiSelect,
+							CreatedAt:   time.Now().UTC(),
+						},
+					})
+					s.triggerScreenRefresh()
+				}
+			} else if wasWaitingCP {
+				// Interactive menu disappeared after answering/skipping -> clear checkpoint cleanly
+				s.mu.Lock()
+				hadCP := s.waitingCheckpoint
+				s.waitingCheckpoint = false
+				s.lastCheckpointSig = ""
+				s.activeCPID = ""
+				s.cpScanHasCache = false
+				s.mu.Unlock()
+				if hadCP {
+					s.emitEvent(AgentEvent{Kind: EventCheckpointCleared})
+					s.triggerScreenRefresh()
+				}
 			}
 		}
 	} else if wasWaitingCP && quietFor < 500*time.Millisecond {
@@ -1536,6 +1566,7 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 			s.waitingCheckpoint = false
 			s.lastCheckpointSig = ""
 			s.activeCPID = ""
+			s.cpScanHasCache = false
 			s.mu.Unlock()
 			if hadCP {
 				s.emitEvent(AgentEvent{Kind: EventCheckpointCleared})
@@ -1632,7 +1663,10 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				})
 			}
 		}
-		if turnActive && !s.waitingCheckpoint && turnBytes >= 64 && turnAge >= 5*time.Second && quietFor >= 4500*time.Millisecond &&
+		s.mu.Lock()
+		curWaitingCP := s.waitingCheckpoint
+		s.mu.Unlock()
+		if turnActive && !curWaitingCP && turnBytes >= 64 && turnAge >= 5*time.Second && quietFor >= 4500*time.Millisecond &&
 			looksLikeTier2IdlePrompt(tail) && !orcaScreenShowsLiveExecution(tail) {
 			summary := extractCleanTailSummary(tail)
 			s.mu.Lock()

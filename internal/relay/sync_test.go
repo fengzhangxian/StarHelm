@@ -1450,12 +1450,20 @@ func TestSyncAdminHardeningCORSBodyLimitAndAuthRateLimit(t *testing.T) {
 			t.Fatalf("%s evil OPTIONS expected 403 without ACAO, got %d ACAO=%q", name, recOpt.Code, recOpt.Header().Get("Access-Control-Allow-Origin"))
 		}
 
-		localReq := httptest.NewRequest(http.MethodOptions, "http://relay.example.com/admin/api/overview", nil)
+		localPublicReq := httptest.NewRequest(http.MethodOptions, "http://relay.example.com/admin/api/overview", nil)
+		localPublicReq.Header.Set("Origin", "http://127.0.0.1:8081")
+		recLocalPublic := httptest.NewRecorder()
+		h.ServeHTTP(recLocalPublic, localPublicReq)
+		if recLocalPublic.Code != http.StatusForbidden || recLocalPublic.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatalf("%s loopback Origin against public host expected 403 without ACAO, got %d ACAO=%q", name, recLocalPublic.Code, recLocalPublic.Header().Get("Access-Control-Allow-Origin"))
+		}
+
+		localReq := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:8080/admin/api/overview", nil)
 		localReq.Header.Set("Origin", "http://127.0.0.1:8081")
 		recLocal := httptest.NewRecorder()
 		h.ServeHTTP(recLocal, localReq)
 		if recLocal.Code != http.StatusNoContent || recLocal.Header().Get("Access-Control-Allow-Origin") != "http://127.0.0.1:8081" {
-			t.Fatalf("%s loopback OPTIONS expected 204 with ACAO, got %d ACAO=%q", name, recLocal.Code, recLocal.Header().Get("Access-Control-Allow-Origin"))
+			t.Fatalf("%s loopback OPTIONS against loopback host expected 204 with ACAO, got %d ACAO=%q", name, recLocal.Code, recLocal.Header().Get("Access-Control-Allow-Origin"))
 		}
 	}
 

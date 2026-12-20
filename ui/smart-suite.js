@@ -1251,15 +1251,21 @@
     ];
 
     const grouped = { inbox: [], active: [], gate: [], review: [], done: [] };
-    for (const t of filtered) {
+    for (let i = 0; i < filtered.length; i++) {
+      const t = filtered[i];
+      const rawTs = t.updatedAt || t.endedAt || t.completedAt || t.createdAt || '';
+      if (t._swimTsSrc !== rawTs) {
+        t._swimTsSrc = rawTs;
+        t._sortUpdatedMs = rawTs ? (Date.parse(rawTs) || 0) : 0;
+      }
       const c = swimlaneColForTask(t);
       if (c && grouped[c]) grouped[c].push(t);
     }
     const cmpByUpdatedDesc = (a, b) => {
       const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
       if (pinDiff !== 0) return pinDiff;
-      const ua = Date.parse(a.updatedAt || a.endedAt || a.completedAt || a.createdAt || '') || 0;
-      const ub = Date.parse(b.updatedAt || b.endedAt || b.completedAt || b.createdAt || '') || 0;
+      const ua = a._sortUpdatedMs || 0;
+      const ub = b._sortUpdatedMs || 0;
       if (ua !== ub) return ub - ua;
       return String(b.id || '').localeCompare(String(a.id || ''));
     };
@@ -1317,7 +1323,7 @@
               ${t.st === 'failed' ? '<span class="sm-badge-pill danger">执行失败</span>' : ''}
               ${showReq ? `<span class="sm-swim-req" title="提出人：${esc(reqStr)}">${esc(reqStr)}</span>` : ''}
               ${dueChip}
-              ${t.sec > 0 ? `<span style="display:inline-flex;align-items:center;gap:3px">${SM_ICONS.clock}${esc(fmtDur(t.sec))}</span>` : ''}
+              ${(t.sec > 0 || t.st === 'running') ? `<span data-sm-swim-sec="${esc(t.id)}" style="display:${t.sec > 0 ? 'inline-flex' : 'none'};align-items:center;gap:3px">${SM_ICONS.clock}<span data-sm-swim-sec-val="${esc(t.id)}">${t.sec > 0 ? esc(fmtDur(t.sec)) : ''}</span></span>` : ''}
               ${fileCnt > 0 ? `<span style="display:inline-flex;align-items:center;gap:3px">${SM_ICONS.edit}${fileCnt} 文件</span>` : ''}
               ${t.dependsOnTaskId ? `<span class="sm-badge-pill warn" title="依赖：${esc(dep?.title || t.dependsOnTaskId)}">${SM_ICONS.link}依赖前置</span>` : ''}
               ${t.reworkCount > 0 ? `<span class="sm-badge-pill warn">↺ 返工 ${t.reworkCount}</span>` : ''}
@@ -1364,13 +1370,26 @@
       ...(yxOn ? [{ id: 'yunxiao', lbl: '云效' }] : []),
       { id: 'local', lbl: '本地' },
     ];
+    const allTasks = getTasks();
+    const boardSig = `${S.swimSource}|${S.swimSearch}|${reviewCnt}|${allTasks.map(t => `${t.id}:${t.st}:${t.pinned ? 1 : 0}:${t.title || ''}:${t.due || ''}:${t.bayName || ''}:${t.updatedAt || ''}:${t.reworkCount || 0}:${t.sourceChanged ? 1 : 0}:${t.crossReviewStatus || ''}:${(t.files || []).length}:${(t.splitChildren || []).length}:${t.dependsOnTaskId || ''}`).join(',')}`;
     const existingBoard = $('#smSwimBoard', target);
     if (existingBoard && target.querySelector('#smSwimWrap')) {
-      const nextInner = renderSwimlaneBoardInner();
-      const boardSig = `${S.swimSource}|${S.swimSearch}|${nextInner.length}|${reviewCnt}|${getTasks().map(t => `${t.id}:${t.st}:${t.sec || 0}:${t.reworkCount || 0}:${t.sourceChanged ? 1 : 0}:${t.crossReviewStatus || ''}:${(t.files || []).length}`).join(',')}`;
       if (existingBoard.dataset.smSwimSig !== boardSig) {
         existingBoard.dataset.smSwimSig = boardSig;
-        existingBoard.innerHTML = nextInner;
+        existingBoard.innerHTML = renderSwimlaneBoardInner();
+      } else {
+        for (let i = 0; i < activeTasks.length; i++) {
+          const t = activeTasks[i];
+          if (!(t.sec > 0 || t.st === 'running')) continue;
+          const secEl = existingBoard.querySelector(`[data-sm-swim-sec="${CSS.escape(t.id)}"]`);
+          if (!secEl) continue;
+          if (t.sec > 0) {
+            if (secEl.style.display === 'none') secEl.style.display = 'inline-flex';
+            const valEl = secEl.querySelector('[data-sm-swim-sec-val]');
+            const nextTxt = fmtDur(t.sec);
+            if (valEl && valEl.textContent !== nextTxt) valEl.textContent = nextTxt;
+          }
+        }
       }
       $$('[data-sm-swim-src]', target).forEach(b => {
         const sid = b.dataset.smSwimSrc;
@@ -1399,7 +1418,7 @@
             <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">${SM_ICONS.clean}<span>工作区大扫除</span></button>
           </div>
         </div>
-        <div class="sm-swim-board" id="smSwimBoard">${renderSwimlaneBoardInner()}</div>
+        <div class="sm-swim-board" id="smSwimBoard" data-sm-swim-sig="${esc(boardSig)}">${renderSwimlaneBoardInner()}</div>
       </div>`;
   }
 
@@ -6365,18 +6384,55 @@
     return rows;
   }
 
+  function buildInlineDiffCommentRowHTML(row) {
+    return `
+      <tr class="sm-diff-comment-row">
+        <td colspan="3">
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <div class="sm-muted">对 <strong style="color:var(--text-1)">${esc(S.diffFilePath)}:${row.commentLine}</strong> 添加行级批注并打回修改（Ctrl+Enter 发送）：</div>
+            <textarea id="smDiffLineComment" class="native-ta" style="min-height:60px" placeholder="说明此处逻辑问题或期望改动…"></textarea>
+            <div style="display:flex;gap:6px;justify-content:flex-end">
+              <button type="button" class="btn sm-mini-btn" data-sm-diff-row="-1">取消</button>
+              <button type="button" class="btn primary sm-mini-btn" data-sm-diff-send="${row.commentLine}">打回修改</button>
+            </div>
+          </div>
+        </td>
+      </tr>`;
+  }
+
   function renderInlineDiffModal(preserveScroll = false) {
     const modal = $('#inlineDiffModal');
     const box = ensureModalBox(modal, 'sm-diff-modal-box');
     if (!box) return;
-    const prevWrap = preserveScroll ? box.querySelector('.sm-diff-wrap') : null;
-    const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
-    const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
 
     const t = getTaskById(S.diffTaskId);
     const isReadOnlyTask = Boolean(t && (t.st === 'done' || t.st === 'archived' || t.st === 'cancelled'));
     const files = t?.files || [];
     const d = S.diffData;
+    const diffMountKey = `${S.diffTaskId || ''}::${S.diffFilePath || ''}::${isReadOnlyTask ? 1 : 0}::${d?.diff ? d.diff.length : 0}`;
+
+    // O(1) surgical inline comment toggle: when the same diff table is already mounted,
+    // only remove/insert <tr class="sm-diff-comment-row"> instead of rebuilding 2,000 rows!
+    if (preserveScroll && !S.diffLoading && !S.diffError && d?.diff && !d?.isBinary) {
+      const mountedTbl = box.querySelector('table.sm-diff-tbl');
+      if (mountedTbl && mountedTbl.dataset.smDiffKey === diffMountKey) {
+        mountedTbl.querySelectorAll('tr.sm-diff-comment-row').forEach(el => el.remove());
+        if (!isReadOnlyTask && S.diffOpenRowIdx >= 0 && Array.isArray(S.diffParsedRows) && S.diffParsedRows[S.diffOpenRowIdx]) {
+          const row = S.diffParsedRows[S.diffOpenRowIdx];
+          if (row.commentLine > 0) {
+            const anchorTr = mountedTbl.querySelector(`tr[data-sm-diff-tr="${S.diffOpenRowIdx}"]`);
+            if (anchorTr) {
+              anchorTr.insertAdjacentHTML('afterend', buildInlineDiffCommentRowHTML(row));
+            }
+          }
+        }
+        return;
+      }
+    }
+
+    const prevWrap = preserveScroll ? box.querySelector('.sm-diff-wrap') : null;
+    const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
+    const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
     const hasCurrentInFiles = files.some(f => f.name === S.diffFilePath);
     const fileIdx = files.findIndex(f => f.name === S.diffFilePath);
 
@@ -6398,7 +6454,7 @@
       let targetMatched = false;
       bodyHtml = `
         <div class="sm-diff-wrap">
-          <table class="sm-diff-tbl">
+          <table class="sm-diff-tbl" data-sm-diff-key="${esc(diffMountKey)}">
             <tbody>
               ${rows.map((r, rowIdx) => {
                 const clickable = !isReadOnlyTask && r.commentLine > 0;
@@ -6409,25 +6465,13 @@
                   targetMatched = true;
                 }
                 const rowHtml = `
-                  <tr class="sm-diff-row is-${r.kind}${isTarget ? ' is-target-line' : ''}"${isTarget ? ' data-sm-diff-target="1"' : ''}>
+                  <tr class="sm-diff-row is-${r.kind}${isTarget ? ' is-target-line' : ''}" data-sm-diff-tr="${rowIdx}"${isTarget ? ' data-sm-diff-target="1"' : ''}>
                     <td class="sm-diff-ln"${clickable ? ` data-sm-diff-row="${rowIdx}" title="点击对该行添加批注并打回智能体"` : ''}>${r.oldLn || ''}</td>
                     <td class="sm-diff-ln"${clickable ? ` data-sm-diff-row="${rowIdx}" title="点击对该行添加批注并打回智能体"` : ''}>${r.newLn || ''}</td>
                     <td>${esc(r.text)}</td>
                   </tr>`;
                 if (!isCommentOpen) return rowHtml;
-                return rowHtml + `
-                  <tr class="sm-diff-comment-row">
-                    <td colspan="3">
-                      <div style="display:flex;flex-direction:column;gap:6px">
-                        <div class="sm-muted">对 <strong style="color:var(--text-1)">${esc(S.diffFilePath)}:${r.commentLine}</strong> 添加行级批注并打回修改（Ctrl+Enter 发送）：</div>
-                        <textarea id="smDiffLineComment" class="native-ta" style="min-height:60px" placeholder="说明此处逻辑问题或期望改动…"></textarea>
-                        <div style="display:flex;gap:6px;justify-content:flex-end">
-                          <button type="button" class="btn sm-mini-btn" data-sm-diff-row="-1">取消</button>
-                          <button type="button" class="btn primary sm-mini-btn" data-sm-diff-send="${r.commentLine}">打回修改</button>
-                        </div>
-                      </div>
-                    </td>
-                  </tr>`;
+                return rowHtml + buildInlineDiffCommentRowHTML(r);
               }).join('')}
             </tbody>
           </table>
@@ -13078,7 +13122,11 @@
       if (document.hidden) return;
       const etaEls = document.querySelectorAll('[data-sm-rel-eta-task]');
       const stepEls = document.querySelectorAll('[data-sm-rel-step-timer]');
-      if (!etaEls.length && !stepEls.length) return;
+      if (!etaEls.length && !stepEls.length) {
+        clearInterval(S.relEtaTimer);
+        S.relEtaTimer = 0;
+        return;
+      }
       const tasks = getTasks();
       const nowMs = Date.now();
       etaEls.forEach(el => {

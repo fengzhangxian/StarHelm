@@ -2,6 +2,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from '
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -17,7 +18,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
-import { usePreview } from '../context/PreviewContext';
+import { usePreviewActions } from '../context/PreviewContext';
 import { BottomSheet } from './BottomSheet';
 import { GlassButton, LiquidBackdrop } from './LiquidGlass';
 import { InlinePreviewImage, MarkdownView } from './MarkdownView';
@@ -115,10 +116,12 @@ interface ChatMessageRowProps {
   repoPath?: string;
   theme: ThemePalette;
   busy?: boolean;
-  onRegenerate?: (msgId: string) => void;
-  onConvertTask: (msgId: string) => void;
+  onRegenerate?: (msgId: string) => void | Promise<void>;
+  onConvertTask: (msgId: string) => void | Promise<void>;
   onConvertAuto: (seed: string) => void;
 }
+
+const chatMessageKeyExtractor = (item: ChatMessage) => item.id;
 
 const ChatMessageRow = memo(function ChatMessageRow({
   msg,
@@ -130,7 +133,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onConvertTask,
   onConvertAuto,
 }: ChatMessageRowProps) {
-  const { openFilePreview } = usePreview();
+  const { openFilePreview } = usePreviewActions();
   const isUser = msg.role === 'user';
   const durStr = fmtChatDuration(msg.durationMs);
   const footMeta = [msg.engine || 'AI 助手', durStr, msg.stopped ? '已停止' : ''].filter(Boolean).join(' · ');
@@ -288,8 +291,8 @@ function ChatModalInner({
   onJumpToTask,
 }: ChatModalProps) {
   const insets = useSafeAreaInsets();
-  const { openImagePreview } = usePreview();
-  const scrollRef = useRef<ScrollView | null>(null);
+  const { openImagePreview } = usePreviewActions();
+  const scrollRef = useRef<FlatList<ChatMessage> | null>(null);
   const nearBottomRef = useRef(true);
 
   const callbacksRef = useRef({
@@ -780,6 +783,50 @@ function ChatModalInner({
     return stations.find(s => s.id === sid)?.name || sid;
   }, [currentMeta.stationId, stations]);
 
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
+
+  const renderMessageItem = useCallback(
+    ({ item, index }: { item: ChatMessage; index: number }) => {
+      const prev = index > 0 ? messagesRef.current[index - 1] : undefined;
+      return (
+        <ChatMessageRow
+          msg={item}
+          prevUserText={prev?.role === 'user' ? prev.content : undefined}
+          repoPath={currentMeta.repoPath}
+          theme={theme}
+          busy={isRunning || sending}
+          onRegenerate={onRegenerateMessage ? handleRegenerate : undefined}
+          onConvertTask={handleConvertTask}
+          onConvertAuto={handleConvertAuto}
+        />
+      );
+    },
+    [
+      currentMeta.repoPath,
+      theme,
+      isRunning,
+      sending,
+      onRegenerateMessage,
+      handleRegenerate,
+      handleConvertTask,
+      handleConvertAuto,
+    ],
+  );
+
+  const liveStreamText =
+    streamState && streamState.sessionId === activeId && streamState.text
+      ? streamState.text
+      : detail?.session?.id === activeId
+        ? detail.streamingText || ''
+        : '';
+  const liveStreamEngine =
+    streamState && streamState.sessionId === activeId && streamState.engine
+      ? streamState.engine
+      : detail?.session?.id === activeId
+        ? detail.streamingEngine || ''
+        : '';
+
   return (
     <OverlayPortal visible={visible} zIndex={155} onRequestClose={onClose}>
       <LiquidBackdrop theme={theme}>
@@ -904,12 +951,18 @@ function ChatModalInner({
             </View>
 
             {/* Messages */}
-            <ScrollView
+            <FlatList
               ref={scrollRef}
+              data={messages}
+              keyExtractor={chatMessageKeyExtractor}
+              renderItem={renderMessageItem}
               style={styles.flex1}
               contentContainerStyle={styles.msgList}
               keyboardShouldPersistTaps="handled"
               scrollEventThrottle={120}
+              windowSize={7}
+              maxToRenderPerBatch={12}
+              initialNumToRender={16}
               onScroll={e => {
                 const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
                 nearBottomRef.current = layoutMeasurement.height + contentOffset.y >= contentSize.height - 80;
@@ -919,75 +972,52 @@ function ChatModalInner({
                   scrollRef.current?.scrollToEnd({ animated: true });
                 }
               }}
-            >
-              {messages.length === 0 && !isRunning && !sending ? (
-                <View style={styles.emptyWrap}>
-                  <View style={[styles.emptyIcon, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                    <Ionicons name="sparkles" size={24} color={theme.accent} />
+              ListEmptyComponent={
+                !isRunning && !sending ? (
+                  <View style={styles.emptyWrap}>
+                    <View style={[styles.emptyIcon, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                      <Ionicons name="sparkles" size={24} color={theme.accent} />
+                    </View>
+                    <Text style={[styles.emptyTitle, { color: theme.text1 }]}>{getMobileGreeting()}</Text>
+                    <View style={styles.startersWrap}>
+                      {STARTER_PROMPTS.map((st, idx) => (
+                        <Pressable
+                          key={idx}
+                          onPress={() => {
+                            if (st.autoSend) void handleSend(st.text);
+                            else setInput(st.text);
+                          }}
+                          style={[styles.starterChip, { backgroundColor: theme.card, borderColor: theme.border }]}
+                        >
+                          <Text style={{ color: theme.text1, fontSize: 12.5 }}>{st.label}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
                   </View>
-                  <Text style={[styles.emptyTitle, { color: theme.text1 }]}>{getMobileGreeting()}</Text>
-                  <View style={styles.startersWrap}>
-                    {STARTER_PROMPTS.map((st, idx) => (
-                      <Pressable
-                        key={idx}
-                        onPress={() => {
-                          if (st.autoSend) void handleSend(st.text);
-                          else setInput(st.text);
-                        }}
-                        style={[styles.starterChip, { backgroundColor: theme.card, borderColor: theme.border }]}
-                      >
-                        <Text style={{ color: theme.text1, fontSize: 12.5 }}>{st.label}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                </View>
-              ) : (
-                <>
-                  {messages.map((m, idx) => (
-                    <ChatMessageRow
-                      key={m.id}
-                      msg={m}
-                      prevUserText={idx > 0 && messages[idx - 1]?.role === 'user' ? messages[idx - 1].content : undefined}
-                      repoPath={currentMeta.repoPath}
-                      theme={theme}
-                      busy={isRunning || sending}
-                      onRegenerate={onRegenerateMessage ? id => void handleRegenerate(id) : undefined}
-                      onConvertTask={id => void handleConvertTask(id)}
-                      onConvertAuto={handleConvertAuto}
-                    />
-                  ))}
-                  {(isRunning || sending) && (() => {
-                    const liveText =
-                      (streamState && streamState.sessionId === activeId && streamState.text)
-                        ? streamState.text
-                        : (detail?.session?.id === activeId ? detail.streamingText || '' : '');
-                    const liveEng =
-                      (streamState && streamState.sessionId === activeId && streamState.engine)
-                        ? streamState.engine
-                        : (detail?.session?.id === activeId ? detail.streamingEngine || '' : '');
-                    return (
-                      <View style={{ gap: 8 }}>
-                        {Boolean(liveText) && (
-                          <View style={[styles.bubble, styles.assistantBubble, { backgroundColor: theme.card, borderColor: theme.border }]}>
-                            <MarkdownView content={liveText} theme={theme} baseDir={currentMeta.repoPath || undefined} />
-                          </View>
-                        )}
-                        <View style={[styles.thinkingBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
-                          <ActivityIndicator size="small" color={theme.accent} />
-                          <Text style={{ color: theme.text2, fontSize: 12.5 }}>
-                            {sending
-                              ? '正在发送…'
-                              : liveText
-                                ? `${liveEng ? liveEng + ' · ' : ''}正在输出…`
-                                : `${liveEng ? liveEng + ' ' : ''}正在思考…`}
-                          </Text>
-                        </View>
+                ) : null
+              }
+              ListFooterComponent={
+                isRunning || sending ? (
+                  <View style={{ gap: 8 }}>
+                    {Boolean(liveStreamText) && (
+                      <View style={[styles.bubble, styles.assistantBubble, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                        <MarkdownView content={liveStreamText} theme={theme} baseDir={currentMeta.repoPath || undefined} />
                       </View>
-                    );
-                  })()}
-                </>
-              )}
-            </ScrollView>
+                    )}
+                    <View style={[styles.thinkingBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                      <ActivityIndicator size="small" color={theme.accent} />
+                      <Text style={{ color: theme.text2, fontSize: 12.5 }}>
+                        {sending
+                          ? '正在发送…'
+                          : liveStreamText
+                            ? `${liveStreamEngine ? liveStreamEngine + ' · ' : ''}正在输出…`
+                            : `${liveStreamEngine ? liveStreamEngine + ' ' : ''}正在思考…`}
+                      </Text>
+                    </View>
+                  </View>
+                ) : null
+              }
+            />
 
             {/* Composer */}
             <View

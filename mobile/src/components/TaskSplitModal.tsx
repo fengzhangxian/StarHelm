@@ -24,7 +24,7 @@ import { MarkdownView } from './MarkdownView';
 import { SplitRolesSheet } from './SplitRolesSheet';
 import { SplitMembersSheet } from './SplitMembersSheet';
 import { OverlayPortal } from '../context/OverlayPortalContext';
-import { usePreview } from '../context/PreviewContext';
+import { usePreviewActions } from '../context/PreviewContext';
 import { pickCompressedScreenshot } from '../utils/media';
 import {
   SPLIT_ROLE_OPTIONS,
@@ -95,8 +95,19 @@ interface TaskSplitDraft {
   jobUpdatedAt?: string;
 }
 
-// Per-task in-memory draft cache (mirrors desktop S.splitDrafts)
+// Per-task in-memory draft cache (mirrors desktop S.splitDrafts), bounded to 30 entries (LRU)
+const MAX_SPLIT_DRAFTS = 30;
 const SPLIT_DRAFTS = new Map<string, TaskSplitDraft>();
+
+function putSplitDraft(taskId: string, draft: TaskSplitDraft): void {
+  if (SPLIT_DRAFTS.has(taskId)) {
+    SPLIT_DRAFTS.delete(taskId);
+  } else if (SPLIT_DRAFTS.size >= MAX_SPLIT_DRAFTS) {
+    const oldest = SPLIT_DRAFTS.keys().next().value;
+    if (oldest !== undefined) SPLIT_DRAFTS.delete(oldest);
+  }
+  SPLIT_DRAFTS.set(taskId, draft);
+}
 
 function mergeJobProposal(
   prev: SubtaskSplitProposal | null,
@@ -200,7 +211,7 @@ function TaskSplitModalInner({
   const [mode, setMode] = useState<'requirement' | 'steps'>('requirement');
   const [proposal, setProposal] = useState<SubtaskSplitProposal | null>(null);
   const insets = useSafeAreaInsets();
-  const { openImagePreview, openFilePreview } = usePreview();
+  const { openImagePreview, openFilePreview } = usePreviewActions();
   const [items, setItems] = useState<SubtaskSplitItem[]>([]);
   const [extraPrompt, setExtraPrompt] = useState('');
   const [lockedRoles, setLockedRoles] = useState<string[]>([]);
@@ -249,6 +260,7 @@ function TaskSplitModalInner({
   // Per-item Markdown preview/edit toggle for description & acceptance (defaults to preview when non-empty)
   const [fieldMdMode, setFieldMdMode] = useState<Record<string, 'preview' | 'edit'>>({});
   const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollViewRef = useRef<ScrollView | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [picker, setPicker] = useState<PickerState>(null);
@@ -266,6 +278,18 @@ function TaskSplitModalInner({
       draftSyncTimerRef.current = null;
     }
   };
+  useEffect(() => {
+    return () => {
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      if (scrollTimerRef.current) {
+        clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
+      }
+    };
+  }, []);
   useEffect(() => {
     const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
@@ -507,7 +531,7 @@ function TaskSplitModalInner({
 
   const saveCurrentDraft = () => {
     if (!task) return;
-    SPLIT_DRAFTS.set(task.id, {
+    putSplitDraft(task.id, {
       mode,
       proposal,
       items,
@@ -1642,7 +1666,11 @@ function TaskSplitModalInner({
       return next;
     });
     if (defSelf) Haptics.selectionAsync().catch(() => {});
-    setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: true }), 80);
+    if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      scrollTimerRef.current = null;
+      scrollViewRef.current?.scrollToEnd({ animated: true });
+    }, 80);
   };
 
   const repoQ = repoSearch.trim().toLowerCase();

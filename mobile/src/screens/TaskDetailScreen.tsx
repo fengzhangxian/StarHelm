@@ -30,7 +30,7 @@ import {
   type AttributeSheetMode,
 } from '../components/TaskAttributeSheet';
 import { DingTalkReplySheet } from '../components/DingTalkReplySheet';
-import { usePreview } from '../context/PreviewContext';
+import { usePreviewActions } from '../context/PreviewContext';
 import { formatDueBadge } from '../utils/agentSteps';
 import { formatTaskDateChip } from '../utils/taskBuckets';
 import { priorityToneKey } from '../utils/taskAttributes';
@@ -238,7 +238,21 @@ export function TaskDetailScreen({
   const commentInputRef = useRef<TextInput | null>(null);
 
   const insets = useSafeAreaInsets();
-  const { openFilePreview } = usePreview();
+  const { openFilePreview } = usePreviewActions();
+  const uiTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const scheduleUiTimer = (fn: () => void, ms: number) => {
+    const id = setTimeout(() => {
+      uiTimersRef.current.delete(id);
+      fn();
+    }, ms);
+    uiTimersRef.current.add(id);
+  };
+  useEffect(() => {
+    return () => {
+      for (const t of uiTimersRef.current) clearTimeout(t);
+      uiTimersRef.current.clear();
+    };
+  }, []);
   const dueBadge = formatDueBadge(task.due, task.st === 'done');
   const dateChip = formatTaskDateChip({ startAt: task.startAt, due: task.due, st: task.st });
   const splitRoleOptions = useMemo(() => normalizeSplitRoleOptions(splitRoles), [splitRoles]);
@@ -524,7 +538,7 @@ export function TaskDetailScreen({
     if (activeTab !== 'agent') {
       setActiveTab('agent');
     }
-    setTimeout(() => {
+    scheduleUiTimer(() => {
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 90);
     const ok = await onSendMessage(text, isRunning ? sendMode : 'steer', img);
@@ -534,7 +548,7 @@ export function TaskDetailScreen({
       stickBottomAfterSendRef.current = false;
       return;
     }
-    setTimeout(() => {
+    scheduleUiTimer(() => {
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 120);
   };
@@ -2042,7 +2056,7 @@ export function TaskDetailScreen({
                                           snippet: cm.content.replace(/\s+/g, ' ').slice(0, 40),
                                         });
                                         scrollRef.current?.scrollTo({ y: 0, animated: true });
-                                        setTimeout(() => commentInputRef.current?.focus(), 120);
+                                        scheduleUiTimer(() => commentInputRef.current?.focus(), 120);
                                       }}
                                       hitSlop={6}
                                     >

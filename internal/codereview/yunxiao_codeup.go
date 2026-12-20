@@ -2,6 +2,8 @@ package codereview
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"starhelm/internal/domain"
@@ -134,14 +137,40 @@ type CodeupClient interface {
 	SubmitReview(ctx context.Context, cfg domain.AppSettings, req CodeupReviewSubmitReq) error
 }
 
+const codeupIdentityCacheTTL = 10 * time.Minute
+
+type cachedCodeupIdentity struct {
+	ident     CodeupIdentity
+	fetchedAt time.Time
+}
+
 // YunxiaoCodeupClient is the production MCP-backed CodeupClient implementation.
-type YunxiaoCodeupClient struct{}
+type YunxiaoCodeupClient struct {
+	identMu    sync.RWMutex
+	identCache map[string]cachedCodeupIdentity
+}
 
 func NewYunxiaoCodeupClient() *YunxiaoCodeupClient {
-	return &YunxiaoCodeupClient{}
+	return &YunxiaoCodeupClient{
+		identCache: make(map[string]cachedCodeupIdentity),
+	}
+}
+
+func codeupIdentityCacheKey(cfg domain.AppSettings) string {
+	ep := strings.TrimSpace(cfg.YunxiaoEndpoint)
+	tokSum := sha256.Sum256([]byte(strings.TrimSpace(cfg.YunxiaoToken)))
+	return ep + "\x00" + hex.EncodeToString(tokSum[:]) + "\x00" + strings.TrimSpace(cfg.YunxiaoOrgID)
 }
 
 func (c *YunxiaoCodeupClient) ResolveIdentity(ctx context.Context, cfg domain.AppSettings) (CodeupIdentity, error) {
+	cacheKey := codeupIdentityCacheKey(cfg)
+	c.identMu.RLock()
+	if ent, ok := c.identCache[cacheKey]; ok && time.Since(ent.fetchedAt) < codeupIdentityCacheTTL {
+		c.identMu.RUnlock()
+		return ent.ident, nil
+	}
+	c.identMu.RUnlock()
+
 	cli, err := sources.NewYunxiaoMCPClientForSettings(cfg, 12*time.Second)
 	if err != nil {
 		return CodeupIdentity{}, err
@@ -171,6 +200,17 @@ func (c *YunxiaoCodeupClient) ResolveIdentity(ctx context.Context, cfg domain.Ap
 	}
 	if id.OrgID == "" {
 		return id, errors.New("无法解析云效组织 ID，请检查云效连接配置")
+	}
+	if id.UserID != "" {
+		c.identMu.Lock()
+		if c.identCache == nil || len(c.identCache) > 32 {
+			c.identCache = make(map[string]cachedCodeupIdentity)
+		}
+		c.identCache[cacheKey] = cachedCodeupIdentity{
+			ident:     id,
+			fetchedAt: time.Now(),
+		}
+		c.identMu.Unlock()
 	}
 	return id, nil
 }
@@ -330,38 +370,68 @@ func (c *YunxiaoCodeupClient) ListComments(ctx context.Context, cfg domain.AppSe
 	if err != nil {
 		return nil, err
 	}
+	type commentQuery struct {
+		commentType string
+		state       string
+	}
+	queries := [4]commentQuery{
+		{commentType: "GLOBAL_COMMENT", state: "OPENED"},
+		{commentType: "GLOBAL_COMMENT", state: "DRAFT"},
+		{commentType: "INLINE_COMMENT", state: "OPENED"},
+		{commentType: "INLINE_COMMENT", state: "DRAFT"},
+	}
+	type queryResult struct {
+		comments []CodeupComment
+		err      error
+	}
+	var results [4]queryResult
+	var wg sync.WaitGroup
+	trimOrg := strings.TrimSpace(orgID)
+	encRepo := encodeCodeupRepoID(repoID)
+	trimLocal := strings.TrimSpace(localID)
+	for i, q := range queries {
+		wg.Add(1)
+		go func(idx int, cq commentQuery) {
+			defer wg.Done()
+			raw, callErr := cli.CallTool(ctx, "yunxiao__list_change_request_comments", map[string]any{
+				"organizationId": trimOrg,
+				"repositoryId":   encRepo,
+				"localId":        trimLocal,
+				"commentType":    cq.commentType,
+				"state":          cq.state,
+				"resolved":       false,
+			})
+			if callErr != nil {
+				results[idx].err = callErr
+				return
+			}
+			results[idx].comments = ParseCodeupComments(raw)
+		}(i, q)
+	}
+	wg.Wait()
+
 	var all []CodeupComment
 	seen := map[string]bool{}
 	var firstErr error
 	anyOK := false
-	for _, ct := range []string{"GLOBAL_COMMENT", "INLINE_COMMENT"} {
-		for _, st := range []string{"OPENED", "DRAFT"} {
-			raw, err := cli.CallTool(ctx, "yunxiao__list_change_request_comments", map[string]any{
-				"organizationId": strings.TrimSpace(orgID),
-				"repositoryId":   encodeCodeupRepoID(repoID),
-				"localId":        strings.TrimSpace(localID),
-				"commentType":    ct,
-				"state":          st,
-				"resolved":       false,
-			})
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
+	for _, r := range results {
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			continue
+		}
+		anyOK = true
+		for _, cm := range r.comments {
+			key := cm.BizID
+			if key == "" {
+				key = cm.AuthorID + "|" + cm.FilePath + "|" + strconv.Itoa(cm.Line) + "|" + cm.Content
+			}
+			if seen[key] {
 				continue
 			}
-			anyOK = true
-			for _, cm := range ParseCodeupComments(raw) {
-				key := cm.BizID
-				if key == "" {
-					key = cm.AuthorID + "|" + cm.FilePath + "|" + strconv.Itoa(cm.Line) + "|" + cm.Content
-				}
-				if seen[key] {
-					continue
-				}
-				seen[key] = true
-				all = append(all, cm)
-			}
+			seen[key] = true
+			all = append(all, cm)
 		}
 	}
 	if !anyOK && firstErr != nil {

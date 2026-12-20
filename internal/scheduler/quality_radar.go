@@ -973,6 +973,96 @@ type qrSearchCandidate struct {
 	updatedAt        time.Time
 }
 
+type qrPreNormSegment struct {
+	field  string
+	weight int
+	text   string
+	lower  string
+}
+
+type qrIndexedTask struct {
+	taskID      string
+	title       string
+	status      string
+	sourceLabel string
+	updatedAt   time.Time
+	updatedStr  string
+	liveScreen  string
+	segments    []qrPreNormSegment
+}
+
+type qrSearchCorpusCache struct {
+	storeSeq uint64
+	tasks    []qrIndexedTask
+}
+
+func (s *Scheduler) getOrBuildSearchCorpus(ctx context.Context) ([]qrIndexedTask, error) {
+	storeSeq := s.store.MutationSeq()
+	s.qrSearchMu.RLock()
+	if s.qrSearchCache != nil && s.qrSearchCache.storeSeq == storeSeq {
+		corpus := s.qrSearchCache.tasks
+		s.qrSearchMu.RUnlock()
+		return corpus, nil
+	}
+	s.qrSearchMu.RUnlock()
+
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil {
+		return nil, err
+	}
+	indexed := make([]qrIndexedTask, 0, len(tasks))
+	for _, t := range tasks {
+		rawSegs := qrCollectSearchSegments(t, "")
+		preSegs := make([]qrPreNormSegment, 0, len(rawSegs))
+		for _, seg := range rawSegs {
+			if strings.TrimSpace(seg.text) == "" {
+				continue
+			}
+			cleanText := seg.text
+			if seg.field == "终端日志" {
+				cleanText = qrStripANSI(cleanText)
+			}
+			preSegs = append(preSegs, qrPreNormSegment{
+				field:  seg.field,
+				weight: seg.weight,
+				text:   cleanText,
+				lower:  strings.ToLower(cleanText),
+			})
+		}
+		updAt := t.UpdatedAt
+		if updAt.IsZero() {
+			updAt = t.CreatedAt
+		}
+		updStr := ""
+		if !updAt.IsZero() {
+			updStr = updAt.UTC().Format(time.RFC3339)
+		}
+		srcLabel := strings.TrimSpace(t.SourceLabel)
+		if srcLabel == "" {
+			srcLabel = string(t.Source)
+		}
+		indexed = append(indexed, qrIndexedTask{
+			taskID:      t.ID,
+			title:       t.Title,
+			status:      string(t.Status),
+			sourceLabel: srcLabel,
+			updatedAt:   updAt,
+			updatedStr:  updStr,
+			liveScreen:  t.LiveScreen,
+			segments:    preSegs,
+		})
+	}
+	if s.store.MutationSeq() == storeSeq {
+		s.qrSearchMu.Lock()
+		s.qrSearchCache = &qrSearchCorpusCache{
+			storeSeq: storeSeq,
+			tasks:    indexed,
+		}
+		s.qrSearchMu.Unlock()
+	}
+	return indexed, nil
+}
+
 // GlobalSearch performs case-insensitive full-text search across ALL tasks (including done & archived),
 // covering titles, external IDs, changed files, source notices, comments, descriptions/fields, and terminal logs.
 func (s *Scheduler) GlobalSearch(ctx context.Context, query string, limit int) ([]domain.GlobalSearchHit, error) {
@@ -996,35 +1086,63 @@ func (s *Scheduler) GlobalSearch(ctx context.Context, query string, limit int) (
 	}
 	fullQueryLower := strings.ToLower(trimmedQuery)
 
-	tasks, err := s.store.ListTasksLight(ctx)
+	corpus, err := s.getOrBuildSearchCorpus(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	// Targeted bounded SQLite LIKE search over task_steps & task_screens (including archived tasks)
-	// so GlobalSearch never hydrates all steps/attachments/checkpoints for hundreds of tasks on every keystroke!
-	logHitsByTask, _ := s.store.SearchTaskLogs(ctx, terms[0], 240)
+	// Targeted bounded SQLite LIKE search over task_steps & task_screens for up to 4 distinct terms
+	// so multi-term queries never miss hits when the first term is only in title/desc and another is in logs!
+	logHitsByTask := map[string][]string{}
+	maxLogTerms := min(len(terms), 4)
+	if maxLogTerms == 1 {
+		if m, sErr := s.store.SearchTaskLogs(ctx, terms[0], 240); sErr == nil && len(m) > 0 {
+			logHitsByTask = m
+		}
+	} else {
+		seenLogPerTask := map[string]map[string]struct{}{}
+		for i := 0; i < maxLogTerms; i++ {
+			hits, sErr := s.store.SearchTaskLogs(ctx, terms[i], 240)
+			if sErr != nil || len(hits) == 0 {
+				continue
+			}
+			for tid, txts := range hits {
+				seen := seenLogPerTask[tid]
+				if seen == nil {
+					seen = make(map[string]struct{}, len(txts))
+					seenLogPerTask[tid] = seen
+				}
+				for _, txt := range txts {
+					if _, dup := seen[txt]; dup {
+						continue
+					}
+					seen[txt] = struct{}{}
+					logHitsByTask[tid] = append(logHitsByTask[tid], txt)
+				}
+			}
+		}
+	}
 
 	// Snapshot live in-memory terminal screens so active runs are immediately searchable too
 	s.mu.Lock()
-	memScreens := make(map[string]string, len(s.liveScreens))
-	for k, v := range s.liveScreens {
-		if v != "" {
-			memScreens[k] = v
+	var memScreens map[string]string
+	if len(s.liveScreens) > 0 {
+		memScreens = make(map[string]string, len(s.liveScreens))
+		for k, v := range s.liveScreens {
+			if v != "" {
+				memScreens[k] = v
+			}
 		}
 	}
 	s.mu.Unlock()
 
 	fullMatches := make([]qrSearchCandidate, 0)
 	partialMatches := make([]qrSearchCandidate, 0)
+	termMatched := make([]bool, len(terms))
 
-	for _, t := range tasks {
-		segments := qrCollectSearchSegments(t, memScreens[t.ID])
-		for _, logTxt := range logHitsByTask[t.ID] {
-			segments = append(segments, qrSearchSegment{field: "终端日志", weight: 60, text: logTxt})
-		}
-
-		termMatched := make([]bool, len(terms))
+	for i := range corpus {
+		it := &corpus[i]
+		clear(termMatched)
 		bestWeight := -1
 		bestField := ""
 		bestSegText := ""
@@ -1032,16 +1150,7 @@ func (s *Scheduler) GlobalSearch(ctx context.Context, query string, limit int) (
 		bestSegTermHits := 0
 		exactPhraseMatched := false
 
-		for _, seg := range segments {
-			if strings.TrimSpace(seg.text) == "" {
-				continue
-			}
-			cleanText := seg.text
-			if seg.field == "终端日志" {
-				cleanText = qrStripANSI(cleanText)
-			}
-			lower := strings.ToLower(cleanText)
-
+		evalSegment := func(field string, weight int, cleanText, lower string) {
 			segHits := 0
 			firstTerm := ""
 			for idx, term := range terms {
@@ -1054,19 +1163,36 @@ func (s *Scheduler) GlobalSearch(ctx context.Context, query string, limit int) (
 				}
 			}
 			if segHits == 0 {
-				continue
+				return
 			}
 			if len(terms) > 1 && strings.Contains(lower, fullQueryLower) {
 				exactPhraseMatched = true
 			}
-
-			if seg.weight > bestWeight || (seg.weight == bestWeight && segHits > bestSegTermHits) {
-				bestWeight = seg.weight
-				bestField = seg.field
+			if weight > bestWeight || (weight == bestWeight && segHits > bestSegTermHits) {
+				bestWeight = weight
+				bestField = field
 				bestSegText = cleanText
 				bestSegMatchedTerm = firstTerm
 				bestSegTermHits = segHits
 			}
+		}
+
+		for j := range it.segments {
+			seg := &it.segments[j]
+			evalSegment(seg.field, seg.weight, seg.text, seg.lower)
+		}
+		if ms := memScreens[it.taskID]; ms != "" && ms != it.liveScreen {
+			clean := qrStripANSI(ms)
+			if strings.TrimSpace(clean) != "" {
+				evalSegment("终端日志", 60, clean, strings.ToLower(clean))
+			}
+		}
+		for _, logTxt := range logHitsByTask[it.taskID] {
+			if strings.TrimSpace(logTxt) == "" {
+				continue
+			}
+			clean := qrStripANSI(logTxt)
+			evalSegment("终端日志", 60, clean, strings.ToLower(clean))
 		}
 
 		matchedCount := 0
@@ -1101,31 +1227,18 @@ func (s *Scheduler) GlobalSearch(ctx context.Context, query string, limit int) (
 		}
 		snippet := qrExtractSnippet(bestSegText, snippetKeyword, 120)
 
-		updAt := t.UpdatedAt
-		if updAt.IsZero() {
-			updAt = t.CreatedAt
-		}
-		updStr := ""
-		if !updAt.IsZero() {
-			updStr = updAt.UTC().Format(time.RFC3339)
-		}
-		srcLabel := strings.TrimSpace(t.SourceLabel)
-		if srcLabel == "" {
-			srcLabel = string(t.Source)
-		}
-
 		cand := qrSearchCandidate{
 			matchedTermCount: matchedCount,
-			updatedAt:        updAt,
+			updatedAt:        it.updatedAt,
 			hit: domain.GlobalSearchHit{
-				TaskID:      t.ID,
-				Title:       t.Title,
-				Status:      string(t.Status),
-				SourceLabel: srcLabel,
+				TaskID:      it.taskID,
+				Title:       it.title,
+				Status:      it.status,
+				SourceLabel: it.sourceLabel,
 				MatchField:  bestField,
 				Snippet:     snippet,
 				Score:       score,
-				UpdatedAt:   updStr,
+				UpdatedAt:   it.updatedStr,
 			},
 		}
 		if matchedCount == len(terms) {

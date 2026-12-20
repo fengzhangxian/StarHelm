@@ -103,6 +103,9 @@
     showArchivedGrp: (() => { try { return localStorage.getItem('starhelm_pref_show_archived_grp') !== '0'; } catch (_) { return true; } })(),
     _sbForceCollapsed: new Set(),
     _lastSbForceFilterKey: '',
+    taskByIdMap: new Map(),
+    mediaCacheRev: 0,
+    _rowHtmlCache: new Map(),
     splitRefreshingAll: false,
     _splitAutoRefreshedAt: Object.create(null),
     dashDays: (() => { try { const n = Number(localStorage.getItem('starhelm_pref_dash_days')); return [7, 14, 30].includes(n) ? n : 7; } catch (_) { return 7; } })(),
@@ -935,6 +938,7 @@
       delete ui.mediaPreviewCache[oldKey];
     }
     ui.mediaPreviewCache[key] = val;
+    ui.mediaCacheRev = (ui.mediaCacheRev || 0) + 1;
   }
   const fmt = sec => `${String(Math.floor((sec||0)/60)).padStart(2,'0')}:${String((sec||0)%60).padStart(2,'0')}`;
   const fmtBytes = b => !b ? '' : b < 1024 ? `${b} B` : b < 1048576 ? `${(b/1024).toFixed(1)} KB` : `${(b/1048576).toFixed(1)} MB`;
@@ -1387,6 +1391,20 @@
       .replace(/\s+-\s+(?=[`*A-Za-z\u4e00-\u9fa5])/g, '\n- ');
   }
 
+  const HL_KW_SET = new Set([
+    'func','package','import','return','var','const','type','struct','interface','map','chan','go','defer','select','case','default',
+    'if','else','for','range','switch','break','continue','fallthrough','goto','nil','true','false','iota',
+    'function','let','class','extends','new','this','super','async','await','try','catch','finally','throw','export','from','as','of','in','typeof','instanceof','void','null','undefined',
+    'def','lambda','with','yield','pass','raise','except','elif','and','or','not','None','True','False','self','global','nonlocal',
+    'public','private','protected','static','final','abstract','implements','throws','synchronized','boolean','int','long','double','float','char','byte','short',
+    'fn','pub','mut','impl','trait','enum','match','use','mod','crate','where','loop','while','do',
+    'SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','AS','AND','OR','NOT','NULL','CREATE','TABLE','INDEX','ALTER','DROP',
+  ]);
+  const HL_TYP_SET = new Set([
+    'string','int','int8','int16','int32','int64','uint','uint8','uint16','uint32','uint64','uintptr','float32','float64','bool','byte','rune','error','any',
+    'String','Number','Boolean','Object','Array','Promise','Map','Set','Error','Date','RegExp','Buffer','Context','Client','Transport','Dialer','Duration','Request','Response','Handler','Server',
+  ]);
+
   function highlightCodeHTML(code, lang) {
     const raw = String(code ?? '');
     const l = String(lang || '').toLowerCase();
@@ -1399,19 +1417,6 @@
       }).join('\n');
     }
     if (!l || l === 'text' || l === 'txt' || l === 'plain') return esc(raw);
-    const kwSet = new Set([
-      'func','package','import','return','var','const','type','struct','interface','map','chan','go','defer','select','case','default',
-      'if','else','for','range','switch','break','continue','fallthrough','goto','nil','true','false','iota',
-      'function','let','class','extends','new','this','super','async','await','try','catch','finally','throw','export','from','as','of','in','typeof','instanceof','void','null','undefined',
-      'def','lambda','with','yield','pass','raise','except','elif','and','or','not','None','True','False','self','global','nonlocal',
-      'public','private','protected','static','final','abstract','implements','throws','synchronized','boolean','int','long','double','float','char','byte','short',
-      'fn','pub','mut','impl','trait','enum','match','use','mod','crate','where','loop','while','do',
-      'SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','AS','AND','OR','NOT','NULL','CREATE','TABLE','INDEX','ALTER','DROP',
-    ]);
-    const typSet = new Set([
-      'string','int','int8','int16','int32','int64','uint','uint8','uint16','uint32','uint64','uintptr','float32','float64','bool','byte','rune','error','any',
-      'String','Number','Boolean','Object','Array','Promise','Map','Set','Error','Date','RegExp','Buffer','Context','Client','Transport','Dialer','Duration','Request','Response','Handler','Server',
-    ]);
     const isHashLang = /^(?:py|python|sh|bash|zsh|shell|yml|yaml|toml|ruby|rb|perl|ps1|powershell)$/.test(l);
     const tokenRe = isHashLang
       ? /(#[^\n]*|"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
@@ -1429,9 +1434,9 @@
         out += `<span class="tok-str">${esc(tok)}</span>`;
       } else if (/^(?:0x[0-9a-fA-F]+|\d)/.test(tok)) {
         out += `<span class="tok-num">${esc(tok)}</span>`;
-      } else if (kwSet.has(tok) || (l === 'sql' && kwSet.has(tok.toUpperCase()))) {
+      } else if (HL_KW_SET.has(tok) || (l === 'sql' && HL_KW_SET.has(tok.toUpperCase()))) {
         out += `<span class="tok-kw">${esc(tok)}</span>`;
-      } else if (typSet.has(tok) || (/^[A-Z][A-Za-z0-9_]*$/.test(tok) && tok.length > 1 && l !== 'sql')) {
+      } else if (HL_TYP_SET.has(tok) || (/^[A-Z][A-Za-z0-9_]*$/.test(tok) && tok.length > 1 && l !== 'sql')) {
         out += `<span class="tok-typ">${esc(tok)}</span>`;
       } else if (raw[last] === '(') {
         out += `<span class="tok-fn">${esc(tok)}</span>`;
@@ -1685,10 +1690,34 @@
     return `<div class="md-mermaid-wrap"><div class="md-mermaid-hd"><span>mermaid · 流程图 (${esc(dir)})</span><span class="md-mermaid-acts"><button type="button" class="t3-code-copy" data-toggle-mermaid-src="1">源码</button><button type="button" class="t3-code-copy" data-copy-code="1">复制代码</button></span></div><div class="md-mermaid-canvas">${svgHtml}</div><pre class="md-pre md-mermaid-src" data-lang="mermaid"><code>${highlightCodeHTML(src, 'mermaid')}</code></pre></div>`;
   }
 
+  const _mdRenderCache = new Map();
+  const MD_RENDER_CACHE_CAP = 256;
+  const MD_INLINE_MEDIA_HINT_RE = /!\[|dingtalk-|mediaId|fileId|file:\/\/\/|\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)\b/i;
+
   function renderMarkdown(rawText, taskId, opts) {
-    const src = normalizeFlattenedMarkdown(stripInternalDingTalkAnchors(rawText));
-    if (!src.trim()) return '';
+    const rawStr = String(rawText ?? '');
+    if (!rawStr) return '';
     const isPlain = Boolean(opts?.plain);
+    const cacheable = rawStr.length <= 200000;
+    let cacheKey = '';
+    if (cacheable) {
+      const hasInlineMedia = MD_INLINE_MEDIA_HINT_RE.test(rawStr);
+      cacheKey = `${taskId || ''}\x00${isPlain ? 1 : 0}\x00${hasInlineMedia ? (ui.mediaCacheRev || 0) : 0}\x00${rawStr}`;
+      const hit = _mdRenderCache.get(cacheKey);
+      if (hit !== undefined) {
+        _mdRenderCache.delete(cacheKey);
+        _mdRenderCache.set(cacheKey, hit);
+        return hit;
+      }
+    }
+    const src = normalizeFlattenedMarkdown(stripInternalDingTalkAnchors(rawStr));
+    if (!src.trim()) {
+      if (cacheable) {
+        _mdRenderCache.set(cacheKey, '');
+        if (_mdRenderCache.size > MD_RENDER_CACHE_CAP) _mdRenderCache.delete(_mdRenderCache.keys().next().value);
+      }
+      return '';
+    }
     const inline = s => renderMdInline(s, taskId, opts);
     const lines = src.split('\n');
     const out = [];
@@ -1875,7 +1904,14 @@
       if (para.length) out.push(`<p>${para.join('<br />')}</p>`);
       else { out.push(`<p>${inline(trim)}</p>`); i++; }
     }
-    return `<div class="md-body">${out.join('')}</div>`;
+    const resultHtml = `<div class="md-body">${out.join('')}</div>`;
+    if (cacheable) {
+      _mdRenderCache.set(cacheKey, resultHtml);
+      if (_mdRenderCache.size > MD_RENDER_CACHE_CAP) {
+        _mdRenderCache.delete(_mdRenderCache.keys().next().value);
+      }
+    }
+    return resultHtml;
   }
 
   async function callBackend(action, payload) {
@@ -2849,15 +2885,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return false;
   }
 
+  function getTaskById(id) {
+    if (!id) return null;
+    if (ui.taskByIdMap instanceof Map) {
+      const hit = ui.taskByIdMap.get(id);
+      if (hit) return hit;
+    }
+    const list = ui.snap?.tasks;
+    if (!Array.isArray(list)) return null;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === id) return list[i];
+    }
+    return null;
+  }
+
+  function getSelectedTask() {
+    return getTaskById(ui.selectedId);
+  }
+
   // Ultra-fast single-task delta merge: avoids 2MB full Snapshot serialization + 5 SQLite queries + full DOM rebuild!
   function applyTaskDelta(taskObj, stateVersion, opts = {}) {
     if (!taskObj || !taskObj.id || !ui.snap?.tasks) return false;
     const sv = Number(stateVersion || 0);
     if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
     ui.snapSeq++;
-    const idx = ui.snap.tasks.findIndex(x => x.id === taskObj.id);
+    const prev = getTaskById(taskObj.id);
+    if (!prev) return false;
+    const idx = ui.snap.tasks.indexOf(prev);
     if (idx === -1) return false;
-    const prev = ui.snap.tasks[idx];
     const nextSt = taskObj.st !== undefined ? taskObj.st : prev.st;
     const clearedCP = nextSt !== 'needs_me' && nextSt !== 'paused';
     const merged = {
@@ -2871,7 +2926,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       liveScreen: taskObj.liveScreen !== undefined ? taskObj.liveScreen : prev.liveScreen,
     };
     const statusChanged = prev.st !== merged.st;
+    stampTaskSortTimes(merged);
     ui.snap.tasks[idx] = merged;
+    if (ui.taskByIdMap instanceof Map) ui.taskByIdMap.set(merged.id, merged);
+    if (prev.st === 'running' || merged.st === 'running') {
+      rebuildRunningTasks(ui.snap.tasks);
+    }
     if (statusChanged) {
       let used = 0;
       let attn = 0;
@@ -2887,7 +2947,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       window.StarHelmSmart?.onSnapshotUpdated?.(ui.snap);
     }
     invalidateSplitOriginCache();
-    renderSidebar();
+    if (!tryPatchSidebarSingleRow(prev, merged)) {
+      renderSidebar();
+    }
     const curPanel = getActivePanel();
     if (curPanel.id === 'tasks' && ui.canvasMode === 'focus' && ui.selectedId === merged.id) {
       const keepLiveTermInput = Boolean(
@@ -2935,7 +2997,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // 1.5–4.5s for external CLI round-trips, with automatic stale-snapshot protection and error rollback.
   function beginOptimisticTaskPromotion(taskId, opts = {}) {
     if (!taskId || !ui.snap?.tasks) return null;
-    const cur = ui.snap.tasks.find(x => x.id === taskId);
+    const cur = getTaskById(taskId);
     if (!cur) return null;
     const fromStatuses = opts.fromStatuses || ['review', 'paused', 'failed', 'needs_me'];
     if (!fromStatuses.includes(cur.st)) return null;
@@ -3005,8 +3067,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
-    const taskById = new Map((snap.tasks || []).map(t => [t.id, t]));
+    const taskById = new Map();
+    for (let i = 0; i < snap.tasks.length; i++) {
+      const t = snap.tasks[i];
+      stampTaskSortTimes(t);
+      taskById.set(t.id, t);
+    }
+    ui.taskByIdMap = taskById;
     ui.knownTaskIds = new Set(taskById.keys());
+    let hasDeletedTasks = false;
+    for (let i = 0; i < prevTasks.length; i++) {
+      if (!ui.knownTaskIds.has(prevTasks[i].id)) {
+        hasDeletedTasks = true;
+        break;
+      }
+    }
     // Preserve active 0ms optimistic promotions while external RPCs are still in flight so background
     // polling snapshots carrying the stale pre-send status never bounce the sidebar back to 「待验收」.
     if (ui.optimisticTaskStatus) {
@@ -3043,6 +3118,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         snap.attentionCnt = attn;
       }
     }
+    rebuildRunningTasks(snap.tasks);
     if (ui.pendingOptimisticQueue) {
       for (const tid of Object.keys(ui.pendingOptimisticQueue)) {
         const pend = ui.pendingOptimisticQueue[tid];
@@ -3055,15 +3131,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         tk.queuedMessages = [...existing, ...pend];
       }
     }
-    // Re-apply lazy-loaded detail cache onto archived tasks so periodic Snapshot refreshes
-    // never wipe freshly hydrated steps/attachments/liveScreen; drop cache once unarchived or deleted.
+    // Re-apply lazy-loaded detail cache onto non-active tasks (archived/done/failed/cancelled/shelved/reopened inbox)
+    // so periodic Snapshot refreshes never wipe freshly hydrated steps/attachments/liveScreen; drop cache once active or updated.
+    const activeDetailStatuses = new Set(['running', 'needs_me', 'review', 'paused', 'queued']);
     for (const t of (snap.tasks || [])) {
       const cached = ui.hydratedTaskDetails[t.id];
       if (!cached) continue;
-      if (t.st === 'archived') {
-        t.steps = cached.steps;
-        t.attachments = cached.attachments;
-        t.liveScreen = cached.liveScreen;
+      const curUpdated = String(t.updatedAt || '');
+      if (!activeDetailStatuses.has(t.st) && (!cached.updatedAt || !curUpdated || cached.updatedAt === curUpdated)) {
+        if (!Array.isArray(t.steps) || t.steps.length === 0) t.steps = cached.steps;
+        if (!Array.isArray(t.attachments) || t.attachments.length === 0) t.attachments = cached.attachments;
+        if (!t.liveScreen && cached.liveScreen) t.liveScreen = cached.liveScreen;
         if (cached.activeCheckpoint && !t.activeCheckpoint) t.activeCheckpoint = cached.activeCheckpoint;
         t._detailHydrated = true;
       } else {
@@ -3071,27 +3149,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.taskDetailAttempted.delete(t.id);
       }
     }
-    for (const tid of Object.keys(ui.hydratedTaskDetails)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.hydratedTaskDetails[tid];
-    }
-    ui.hydratedTaskDetailOrder = ui.hydratedTaskDetailOrder.filter(tid => tid in ui.hydratedTaskDetails);
-    for (const tid of [...ui.taskDetailAttempted]) {
-      if (!ui.knownTaskIds.has(tid)) ui.taskDetailAttempted.delete(tid);
-    }
-    for (const tid of [...ui.taskDetailLoading]) {
-      if (!ui.knownTaskIds.has(tid)) ui.taskDetailLoading.delete(tid);
-    }
-    // Prune stale per-task caches, cap taskMetaCache LRU to 40, and clean archived drafts
-    for (const tid of Object.keys(ui.taskMetaCache)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.taskMetaCache[tid];
+    if (hasDeletedTasks) {
+      for (const tid of Object.keys(ui.hydratedTaskDetails)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.hydratedTaskDetails[tid];
+      }
+      ui.hydratedTaskDetailOrder = ui.hydratedTaskDetailOrder.filter(tid => tid in ui.hydratedTaskDetails);
+      for (const tid of [...ui.taskDetailAttempted]) {
+        if (!ui.knownTaskIds.has(tid)) ui.taskDetailAttempted.delete(tid);
+      }
+      for (const tid of [...ui.taskDetailLoading]) {
+        if (!ui.knownTaskIds.has(tid)) ui.taskDetailLoading.delete(tid);
+      }
+      for (const tid of Object.keys(ui.taskMetaCache)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.taskMetaCache[tid];
+      }
+      for (const tid of Object.keys(ui.metaSeq)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.metaSeq[tid];
+      }
     }
     const metaKeys = Object.keys(ui.taskMetaCache);
     while (metaKeys.length > 40) {
       const oldest = metaKeys.shift();
       if (oldest && oldest !== ui.selectedId) delete ui.taskMetaCache[oldest];
-    }
-    for (const tid of Object.keys(ui.metaSeq)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.metaSeq[tid];
     }
     for (const tid of Object.keys(ui.composerStaged)) {
       const tk = taskById.get(tid);
@@ -3112,25 +3191,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         delete ui.cpSelectedByTask[tid];
       }
     }
-    for (const tid of Object.keys(ui.tuiKeySeq)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.tuiKeySeq[tid];
-    }
-    for (const tid of Object.keys(ui.termSendQueue)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.termSendQueue[tid];
-    }
-    for (const tid of Object.keys(ui.inlinePatchQueue)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.inlinePatchQueue[tid];
-    }
-    if (ui.scrollStickMap) {
-      for (const k of Object.keys(ui.scrollStickMap)) {
-        const parts = k.split(':');
-        const tid = parts[1] || '';
-        if (tid && !ui.knownTaskIds.has(tid)) delete ui.scrollStickMap[k];
+    if (hasDeletedTasks) {
+      for (const tid of Object.keys(ui.tuiKeySeq)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.tuiKeySeq[tid];
       }
-    }
-    if (ui.ptyQuickBarByTask) {
-      for (const tid of Object.keys(ui.ptyQuickBarByTask)) {
-        if (!ui.knownTaskIds.has(tid)) delete ui.ptyQuickBarByTask[tid];
+      for (const tid of Object.keys(ui.termSendQueue)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.termSendQueue[tid];
+      }
+      for (const tid of Object.keys(ui.inlinePatchQueue)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.inlinePatchQueue[tid];
+      }
+      if (ui.scrollStickMap) {
+        for (const k of Object.keys(ui.scrollStickMap)) {
+          const parts = k.split(':');
+          const tid = parts[1] || '';
+          if (tid && !ui.knownTaskIds.has(tid)) delete ui.scrollStickMap[k];
+        }
+      }
+      if (ui.ptyQuickBarByTask) {
+        for (const tid of Object.keys(ui.ptyQuickBarByTask)) {
+          if (!ui.knownTaskIds.has(tid)) delete ui.ptyQuickBarByTask[tid];
+        }
+      }
+      if (ui.termHistoryBySession) {
+        for (const k of Object.keys(ui.termHistoryBySession)) {
+          const sep = k.indexOf(':');
+          const tid = sep > 0 ? k.slice(0, sep) : k;
+          if (tid && !ui.knownTaskIds.has(tid)) {
+            delete ui.termHistoryBySession[k];
+          }
+        }
       }
     }
     if (ui.termStagedByTask) {
@@ -3138,15 +3228,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const tk = taskById.get(tid);
         if (!tk || tk.st === 'done' || tk.st === 'cancelled' || tk.st === 'archived') {
           delete ui.termStagedByTask[tid];
-        }
-      }
-    }
-    if (ui.termHistoryBySession) {
-      for (const k of Object.keys(ui.termHistoryBySession)) {
-        const sep = k.indexOf(':');
-        const tid = sep > 0 ? k.slice(0, sep) : k;
-        if (tid && !ui.knownTaskIds.has(tid)) {
-          delete ui.termHistoryBySession[k];
         }
       }
     }
@@ -3175,49 +3256,53 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tk = taskById.get(tid);
       if (!tk || (tk.st !== 'needs_me' && tk.st !== 'paused')) ui.cpDismissed.delete(tid);
     }
-    for (const k of [...ui.openWorklogs]) {
-      const tid = k.split(':')[0];
-      if (!ui.knownTaskIds.has(tid)) ui.openWorklogs.delete(k);
-    }
-    for (const key of [...ui.termHistAutoLoaded]) {
-      const sep = String(key).lastIndexOf(':');
-      const tid = sep > 0 ? String(key).slice(0, sep) : key;
-      if (!ui.knownTaskIds.has(tid)) ui.termHistAutoLoaded.delete(key);
-    }
-    for (const tid of [...ui.matrixKeysOpen]) {
-      if (!ui.knownTaskIds.has(tid)) ui.matrixKeysOpen.delete(tid);
-    }
-    for (const tid of Object.keys(ui.reviewDrawerPref)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.reviewDrawerPref[tid];
-    }
-    for (const tid of Object.keys(ui.extrasOpenByTask)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.extrasOpenByTask[tid];
-    }
-    for (const tid of Object.keys(ui.sourceNoticeHistOpenByTask)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.sourceNoticeHistOpenByTask[tid];
-    }
-    for (const tid of Object.keys(ui.streamViewByTask)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.streamViewByTask[tid];
-    }
-    for (const tid of Object.keys(ui.matrixViewByTask)) {
-      if (!ui.knownTaskIds.has(tid)) delete ui.matrixViewByTask[tid];
+    if (hasDeletedTasks) {
+      for (const k of [...ui.openWorklogs]) {
+        const tid = k.split(':')[0];
+        if (!ui.knownTaskIds.has(tid)) ui.openWorklogs.delete(k);
+      }
+      for (const key of [...ui.termHistAutoLoaded]) {
+        const sep = String(key).lastIndexOf(':');
+        const tid = sep > 0 ? String(key).slice(0, sep) : key;
+        if (!ui.knownTaskIds.has(tid)) ui.termHistAutoLoaded.delete(key);
+      }
+      for (const tid of [...ui.matrixKeysOpen]) {
+        if (!ui.knownTaskIds.has(tid)) ui.matrixKeysOpen.delete(tid);
+      }
+      for (const tid of Object.keys(ui.reviewDrawerPref)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.reviewDrawerPref[tid];
+      }
+      for (const tid of Object.keys(ui.extrasOpenByTask)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.extrasOpenByTask[tid];
+      }
+      for (const tid of Object.keys(ui.sourceNoticeHistOpenByTask)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.sourceNoticeHistOpenByTask[tid];
+      }
+      for (const tid of Object.keys(ui.streamViewByTask)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.streamViewByTask[tid];
+      }
+      for (const tid of Object.keys(ui.matrixViewByTask)) {
+        if (!ui.knownTaskIds.has(tid)) delete ui.matrixViewByTask[tid];
+      }
     }
     // When a task's sourceMedia updates (e.g. background DingTalk prefetch finishes), clear prior failed preview keys
     // so inline images and thumbnails automatically retry & hydrate without requiring a manual click!
-    const prevMediaSig = new Map();
-    for (const pt of prevTasks) {
-      prevMediaSig.set(pt.id, (pt.sourceMedia || []).map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(','));
-    }
-    for (const nt of (snap.tasks || [])) {
-      const curSig = (nt.sourceMedia || []).map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
-      if (prevMediaSig.get(nt.id) !== curSig) {
-        const prefix = `${nt.id}:`;
-        for (const fk of [...ui.mediaPreviewFailed]) {
-          if (fk.startsWith(prefix)) ui.mediaPreviewFailed.delete(fk);
+    if (ui.mediaPreviewFailed.size > 0) {
+      const prevMediaSig = new Map();
+      for (const pt of prevTasks) {
+        prevMediaSig.set(pt.id, (pt.sourceMedia || []).map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(','));
+      }
+      for (const nt of (snap.tasks || [])) {
+        const curSig = (nt.sourceMedia || []).map(m => `${m.id}:${m.localPath ? 1 : 0}:${m.remoteId || ''}`).join(',');
+        if (prevMediaSig.get(nt.id) !== curSig) {
+          const prefix = `${nt.id}:`;
+          for (const fk of [...ui.mediaPreviewFailed]) {
+            if (fk.startsWith(prefix)) ui.mediaPreviewFailed.delete(fk);
+          }
         }
       }
+      if (ui.mediaPreviewFailed.size > 200) ui.mediaPreviewFailed.clear();
     }
-    if (ui.mediaPreviewFailed.size > 200) ui.mediaPreviewFailed.clear();
     if (newlyArrivedInbox.length) {
       newlyArrivedInbox.forEach(id => ui.freshIds.add(id));
       setTimeout(() => {
@@ -4374,15 +4459,43 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return res;
   }
 
+  function stampTaskSortTimes(t) {
+    if (!t) return;
+    t._crtMs = parseTaskTimeMs(t.sourceCreatedAt, t.createdAt, false);
+    const rawUpd = t.updatedAt || t.endedAt || t.completedAt || t.handedOffAt || t.createdAt || '';
+    const updMs = rawUpd ? Date.parse(rawUpd) : NaN;
+    t._updMs = Number.isFinite(updMs) ? updMs : t._crtMs;
+    t._dueMs = parseTaskTimeMs(t.due, '', true);
+    const rawFin = t.endedAt || t.completedAt || t.updatedAt || t.createdAt || '';
+    const finMs = rawFin ? Date.parse(rawFin) : NaN;
+    t._finMs = Number.isFinite(finMs) ? finMs : 0;
+    const rawCrtTie = t.createdAt || '';
+    const crtTieMs = rawCrtTie ? Date.parse(rawCrtTie) : NaN;
+    t._crtRawMs = Number.isFinite(crtTieMs) ? crtTieMs : 0;
+  }
+
+  function rebuildRunningTasks(tasks) {
+    const list = [];
+    if (Array.isArray(tasks)) {
+      for (let i = 0; i < tasks.length; i++) {
+        if (tasks[i]?.st === 'running') list.push(tasks[i]);
+      }
+    }
+    ui.runningTasks = list;
+  }
+
   function taskCreatedMs(t) {
+    if (t && t._crtMs !== undefined) return t._crtMs;
     return parseTaskTimeMs(t.sourceCreatedAt, t.createdAt, false);
   }
   function taskUpdatedMs(t) {
+    if (t && t._updMs !== undefined) return t._updMs;
     const raw = t?.updatedAt || t?.endedAt || t?.completedAt || t?.handedOffAt || t?.createdAt || '';
     const ms = raw ? Date.parse(raw) : NaN;
     return Number.isFinite(ms) ? ms : taskCreatedMs(t);
   }
   function taskDueMs(t) {
+    if (t && t._dueMs !== undefined) return t._dueMs;
     return parseTaskTimeMs(t.due, '', true);
   }
   function taskCategoryText(t) {
@@ -5197,8 +5310,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function sortSidebarTasks(list) {
     const dir = ui.sortDir === 'asc' ? 1 : -1;
     const tieBreak = (a, b) => {
-      const ca = Date.parse(a.createdAt || '') || 0;
-      const cb = Date.parse(b.createdAt || '') || 0;
+      const ca = a._crtRawMs !== undefined ? a._crtRawMs : (Date.parse(a.createdAt || '') || 0);
+      const cb = b._crtRawMs !== undefined ? b._crtRawMs : (Date.parse(b.createdAt || '') || 0);
       if (ca !== cb) return (ca - cb) * dir;
       return String(a.id || '').localeCompare(String(b.id || ''));
     };
@@ -5307,6 +5420,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function invalidateSplitOriginCache() {
     ui._splitOriginCache = null;
     ui._splitOriginSeq = -1;
+    ui.snapSeq = (ui.snapSeq || 0) + 1;
   }
 
   function ensureSplitOriginCache() {
@@ -5616,17 +5730,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return Boolean(handedOffTargetName(t));
   }
 
-  function sidebarTaskDigest(t) {
+  function sidebarTaskDigest(t, digTodayStart, splitJobsMap) {
     // Omit rapidly churning step/phase text from structural digest so agent progress patches
     // [data-sub] in place instead of wiping and rebuilding #sbScroll.innerHTML on every update!
     const subSig = (t.subtasks || []).map(s => `${s.id}:${s.done ? 1 : 0}`).join(',');
     const origin = getTaskSplitOrigin(t);
     const sp = getTaskSplitProgress(t);
-    const activeJob = window.StarHelmSmart?.getSplitJobForTask?.(t.id) || (Array.isArray(ui.snap?.splitJobs) ? ui.snap.splitJobs.find(j => j.taskId === t.id) : null);
+    const activeJob = window.StarHelmSmart?.getSplitJobForTask?.(t.id)
+      || (splitJobsMap ? splitJobsMap.get(t.id) : (Array.isArray(ui.snap?.splitJobs) ? ui.snap.splitJobs.find(j => j.taskId === t.id) : null));
     const jobSig = activeJob ? `${activeJob.status}:${activeJob.itemCount || 0}` : '';
     const splitSig = `${origin ? (origin.parentSerial || origin.parentTaskId || '1') : ''}:${sp.done}/${sp.total}:${t.splitReviewed ? 1 : 0}:${jobSig}`;
-    const nowDig = new Date();
-    const digTodayStart = new Date(nowDig.getFullYear(), nowDig.getMonth(), nowDig.getDate()).getTime();
+    if (digTodayStart === undefined) {
+      const nowDig = new Date();
+      digTodayStart = new Date(nowDig.getFullYear(), nowDig.getMonth(), nowDig.getDate()).getTime();
+    }
     const overdueFlag = isTaskOverdue(t, digTodayStart) ? 1 : 0;
     return [
       t.id, t.st, t.pinned ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
@@ -5659,14 +5776,250 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function taskFinishedMs(t) {
+    if (t && t._finMs !== undefined) return t._finMs;
     const raw = t?.endedAt || t?.completedAt || t?.updatedAt || t?.createdAt || '';
     const ms = raw ? Date.parse(raw) : NaN;
     return Number.isFinite(ms) ? ms : 0;
   }
 
+  const ROW_HTML_CACHE_CAP = 1500;
+
+  function buildSidebarRowHTML(t, animDelayMs, ctx) {
+    const { nowDate, startOfToday, endOfToday, queuedIndexMap, queuedLen, digFn } = ctx;
+    const sel = t.id === ui.selectedId && ui.canvasMode === 'focus' ? 'selected' : '';
+    const chkIdx = ui.batchChecked.indexOf(t.id);
+    const checked = chkIdx !== -1;
+    const isFresh = ui.freshIds.has(t.id);
+    const qIdx = t.st === 'queued' ? (queuedIndexMap ? (queuedIndexMap.get(t.id) ?? -1) : -1) : -1;
+    const isHandedOff = isHandedOffTask(t);
+    const handoffTo = isHandedOff ? handedOffTargetName(t) : '';
+    const b = srcBadge(t);
+    const fallbackPhase = isHandedOff ? (t.sourceStatus || `已转交给 ${handoffTo}`) : (t.st === 'archived' ? '已归档' : (t.phase || ST_LBL[t.st] || t.st));
+    const rawStepTxt = String(cleanSidebarStepTitle(t.steps, fallbackPhase) || '').replace(/^[\s·•|｜\-—]+/, '').trim();
+    const subTxt = t.st === 'inbox' ? b.sub : (isHandedOff ? `${b.sub}${t.sourceStatus ? ' · ' + t.sourceStatus : ''}` : (rawStepTxt ? `${t.bayName || b.sub} · ${rawStepTxt}` : (t.bayName || b.sub)));
+
+    const rowCache = ui._rowHtmlCache instanceof Map ? ui._rowHtmlCache : (ui._rowHtmlCache = new Map());
+    const rowDigest = digFn ? digFn(t) : sidebarTaskDigest(t, startOfToday, null);
+    const cacheKey = `${rowDigest}\x00${sel}\x00${chkIdx}\x00${isFresh ? (animDelayMs || 0) : -1}\x00${qIdx}:${qIdx !== -1 ? queuedLen : 0}\x00${t.st === 'running' ? (t.sec || 0) : ''}\x00${subTxt}\x00${nowDate.getFullYear()}\x00${isDevProfile() ? 1 : 0}`;
+    const cachedHtml = rowCache.get(cacheKey);
+    if (cachedHtml !== undefined) {
+      rowCache.delete(cacheKey);
+      rowCache.set(cacheKey, cachedHtml);
+      return cachedHtml;
+    }
+
+    const dotCls = t.st === 'needs_me' ? 'warn pulse' : t.st === 'paused' ? 'warn' : t.st === 'review' ? 'review' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? (t.stalled ? 'warn pulse' : 'run pulse') : t.st === 'failed' ? 'err' : 'muted';
+    const isHistRow = t.st === 'done' || t.st === 'failed' || t.st === 'cancelled';
+    const finFmt = isHistRow ? fmtCompactFinishedTime(t, startOfToday, endOfToday) : { short: '', full: '' };
+    const histStLbl = t.st === 'failed' ? '失败' : t.st === 'cancelled' ? '已取消' : (t.writebackStatus === 'failed' ? '回写失败' : '完成');
+    const rightTxt = t.st === 'needs_me' ? (isDevProfile() ? '卡点' : '待补充') : t.st === 'paused' ? '已暂停' : t.st === 'review' ? tLbl('review') : t.st === 'shelved' ? '已搁置' : t.st === 'queued' ? '排队'
+      : t.st === 'running' ? (t.stalled ? '停滞' : fmt(t.sec))
+      : isHistRow ? (finFmt.short ? `${finFmt.short} ${histStLbl}` : histStLbl)
+      : isHandedOff ? `转给 ${handoffTo}`
+      : t.st === 'archived' ? '已归档'
+      : (t.due || t.sourceCreatedAt || '');
+    const rightTip = isHistRow && finFmt.full ? `${histStLbl}时间：${finFmt.full}` : (isHandedOff ? `已转交给 ${handoffTo}${t.handedOffAt ? ' · ' + fmtLocalDateTimeStr(new Date(t.handedOffAt)) : ''}（点击可改派或收回）` : rightTxt);
+    const dMs = taskDueMs(t);
+    const isOverdue = isTaskOverdue(t, startOfToday);
+    const isToday = t.st === 'inbox' && !isOverdue && (String(rightTxt).includes('今日') || (dMs >= startOfToday && dMs < endOfToday));
+    const lead = t.st === 'inbox'
+      ? `<button class="chk-box ${checked ? 'on' : ''}" data-chk="${esc(t.id)}" title="勾选批量派发（支持 Shift 连选 / Ctrl 多选）">${checked ? chkIdx + 1 : ''}</button>`
+      : `<i class="s-dot ${dotCls}"></i>`;
+    const qControls = qIdx !== -1 && queuedLen > 1
+      ? `<span style="display:inline-flex;gap:2px;margin-left:4px"><button class="sb-mini-act" data-qup="${esc(t.id)}" ${qIdx === 0 ? 'disabled' : ''} title="排队前移" style="padding:0 3px">↑</button><button class="sb-mini-act" data-qdn="${esc(t.id)}" ${qIdx === queuedLen - 1 ? 'disabled' : ''} title="排队后移" style="padding:0 3px">↓</button></span>`
+      : '';
+    const prioCls = t.priority >= 4 ? 'p-hi' : t.priority >= 2 ? 'p-md' : t.priority === 1 ? 'p-lo' : '';
+    const prioLbl = t.priority >= 4 ? '高优先级' : t.priority >= 2 ? '中优先级' : t.priority === 1 ? '低优先级' : '无优先级';
+    const prioDot = t.st !== 'archived'
+      ? `<button type="button" class="ri-prio-btn${prioCls ? '' : ' is-empty'}" data-quick-prio-btn="${esc(t.id)}" title="${prioLbl}（点击快捷修改优先级）"><i class="ri-prio-dot ${prioCls || 'p-none'}"></i></button>`
+      : (prioCls ? `<i class="ri-prio-dot ${prioCls}" title="${prioLbl}"></i>` : '');
+    const isUrgentCp = t.st === 'needs_me';
+    const hasDraft = hasUnsentDraft(t);
+    const delayStyle = isFresh && animDelayMs ? ` style="animation-delay:${animDelayMs}ms"` : '';
+    const reopenInfo = isHistRow && !t.parentBatchId ? getReopenTargetInfo(t) : null;
+    const hoverActs = t.st !== 'archived' ? `
+      <span class="ri-hover-acts">
+        ${reopenInfo ? `<button type="button" class="ri-hov-btn is-run" data-reopen-task="${esc(t.id)}" data-reopen-target="" title="${esc(reopenInfo.tip)}">↩</button>` : ''}
+        <button type="button" class="ri-hov-btn is-due" data-quick-due-btn="${esc(t.id)}" title="${t.due ? '快捷修改截止时间（当前：' + esc(t.due) + '）' : '快捷设置截止时间'}">${ICONS.calendar}</button>
+        <button type="button" class="ri-hov-btn${t.pinned ? ' is-on' : ''}" data-pin-task="${esc(t.id)}" title="${t.pinned ? '取消置顶' : '置顶到最前'}">★</button>
+        ${t.st === 'inbox' ? `<button type="button" class="ri-hov-btn is-run" data-quick-run="${esc(t.id)}" title="按默认工位与工作目录一键直跑 (Shift+Enter)">▶</button>` : ''}
+      </span>` : '';
+    const canAppendTo = isAppendableTask(t);
+    const canDragRow = t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived';
+    const subCnt = Array.isArray(t.subtasks) ? t.subtasks.length : 0;
+    const splitOrigin = getTaskSplitOrigin(t);
+    const splitProg = getTaskSplitProgress(t);
+    const splitBadgeHtml = splitOrigin && splitOrigin.isOwnSplit !== false
+      ? `<span class="ri-split-badge is-child" title="${esc(`拆自原需求${splitOrigin.parentSerial ? ` ${splitOrigin.parentSerial}` : ''}${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}（通常无需重复拆单）`)}">子单</span>`
+      : (splitProg.total > 0
+          ? `<span class="ri-split-badge is-parent${splitProg.allDone ? ' is-ready' : ''}" title="${esc(splitProg.allDone ? `全部 ${splitProg.total} 条拆分子单已完成，可核对后完结父需求` : `已从该需求拆出 ${splitProg.total} 条子单（已完成 ${splitProg.done}/${splitProg.total}）`)}">${splitProg.allDone ? `✓ ${splitProg.done}/${splitProg.total}` : `已拆 ${splitProg.done}/${splitProg.total}`}</span>`
+          : (t.splitReviewed
+              ? `<span class="ri-split-badge is-skip" title="${esc(t.splitReviewNote || '已标记不拆（仅本人开发 / 直接用原需求单）')}">不拆</span>`
+              : (splitOrigin
+                  ? `<span class="ri-split-badge is-child" title="${esc(`由 ${t.sourceRequester || '同事'} 拆自原需求${splitOrigin.parentSerial ? ` ${splitOrigin.parentSerial}` : ''}${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}，可在拆单台按本团队分工继续拆单`)}">协作子单</span>`
+                  : '')));
+    const schedTimeLabel = t.scheduledDispatchAt ? fmtCompactScheduleTime(t.scheduledDispatchAt) : '';
+    const wakeTimeLabel = t.st === 'shelved' && t.shelvedUntil ? fmtCompactScheduleTime(t.shelvedUntil) : '';
+    const curYearPrefix = `${nowDate.getFullYear()}-`;
+    const fmtCompactDueText = (raw, todayFlag) => {
+      let s = String(raw || '').trim();
+      if (!s) return '';
+      if (todayFlag) {
+        const hm = s.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || '';
+        return (!hm || hm === '23:59' || hm === '00:00') ? '今日' : `今日 ${hm}`;
+      }
+      s = s.replace(/^(?:今日|今天)\s+/, '');
+      if (s.startsWith(curYearPrefix)) s = s.slice(curYearPrefix.length);
+      s = s.replace(/\s+(?:23:59|00:00)(?::00)?$/, '');
+      return s;
+    };
+    const rightDisplayTxt = (t.st === 'inbox' && rightTxt) ? fmtCompactDueText(rightTxt, isToday) : rightTxt;
+    const postponeRowBtn = isOverdue
+      ? `<button type="button" class="ri-postpone-btn" data-postpone-task="${esc(t.id)}" title="一键顺延至今日">顺延</button>`
+      : '';
+    const rightTimeHtml = t.st === 'inbox' && schedTimeLabel
+      ? `<span class="ri-due-wrap">${postponeRowBtn}<button type="button" class="ri-time is-sched" data-sched-badge="${esc(t.id)}" title="已预约 ${esc(schedTimeLabel)} 自动派发（点击调整或取消）">${ICONS.clock}<span>${esc(schedTimeLabel)}</span></button></span>`
+      : t.st === 'shelved' && wakeTimeLabel
+        ? `<span class="ri-due-wrap">${postponeRowBtn}<button type="button" class="ri-time is-wake" data-shelve-wake="${esc(t.id)}" title="将于 ${esc(wakeTimeLabel)} 自动唤醒（点击调整或取消）">${ICONS.clock}<span>${esc(wakeTimeLabel)}</span></button></span>`
+        : t.st === 'shelved' && isOverdue
+          ? `<span class="ri-due-wrap"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(t.id)}" title="已逾期：${esc(t.due)}（点击快捷修改）">逾期 ${esc(fmtCompactDueText(t.due, false))}</button>${postponeRowBtn}</span>`
+          : t.st === 'inbox'
+            ? (rightTxt
+                ? (isOverdue
+                    ? `<span class="ri-due-wrap"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(t.id)}" title="已逾期：${esc(rightTxt)}（点击快捷修改）">逾期 ${esc(rightDisplayTxt)}</button>${postponeRowBtn}</span>`
+                    : `<button type="button" class="ri-time is-quick-due ${isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）'}">${esc(rightDisplayTxt)}</button>`)
+                : `<button type="button" class="ri-time is-quick-due is-empty-due" data-quick-due-btn="${esc(t.id)}" title="点击快捷设置截止时间">设截止</button>`)
+            : (rightTxt
+                ? `${isOverdue ? '<span class="ri-due-wrap">' + postponeRowBtn : ''}<span class="ri-time ${isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(t.due) : isToday ? '今日截止' : esc(rightTip)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--review-fg, #c084fc)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${esc(rightDisplayTxt)}${qControls}</span>${isOverdue ? '</span>' : ''}`
+                : (postponeRowBtn ? `<span class="ri-due-wrap">${postponeRowBtn}</span>` : ''));
+    const topRightHtml = (hasDraft || splitBadgeHtml)
+      ? `<span class="ri-top-r">${hasDraft ? '<span class="ri-draft-tag" title="有未发送的草稿">草稿</span>' : ''}${splitBadgeHtml}</span>`
+      : '';
+    const html = `
+      <div class="row-item ${sel} ${checked ? 'is-checked' : ''} ${t.pinned ? 'is-pinned' : ''} ${isUrgentCp ? 'is-urgent-cp' : ''} ${t.st === 'shelved' ? 'is-shelved' : ''} ${t.st === 'archived' ? 'is-archived' : ''} ${isFresh ? 'is-fresh' : ''}" role="button" tabindex="0"${delayStyle} ${canDragRow ? `data-drag="${esc(t.id)}"` : ''} ${canAppendTo ? `data-append-target="${esc(t.id)}"` : ''} data-select="${esc(t.id)}">
+        <div class="ri-top">
+          <div class="ri-left">${canDragRow ? '<span class="ri-grip" aria-hidden="true" title="按住拖拽可派发、合并或搁置">⋮⋮</span>' : ''}${lead}<span class="ri-title" title="${esc(t.title)}">${t.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(t.title)}</span>${isSampleTask(t) ? '<span class="sample-badge">示例</span>' : ''}${subCnt > 0 ? `<span class="ri-sub-cnt" title="当前执行清单含 ${subCnt} 项">×${subCnt}</span>` : ''}</div>
+          ${topRightHtml}
+        </div>
+        ${hoverActs}
+        <div class="ri-meta">
+          <span class="ri-meta-l">${prioDot}<span class="ri-src-pill ${b.cls}">${b.tag}</span><span class="ri-sub" data-sub="${esc(t.id)}">${esc(subTxt)}</span></span>
+          ${rightTimeHtml}
+        </div>
+        ${canAppendTo ? `<div class="ri-append-badge">＋ 松手追加到此会话</div>` : ''}
+      </div>`;
+    rowCache.set(cacheKey, html);
+    if (rowCache.size > ROW_HTML_CACHE_CAP) {
+      rowCache.delete(rowCache.keys().next().value);
+    }
+    return html;
+  }
+
+  function tryPatchSidebarSingleRow(prev, merged) {
+    if (!prev || !merged || !ui.snap || ui.srcFilter === 'smart') return false;
+    if (prev.st !== merged.st) return false;
+    if (Boolean(prev.pinned) !== Boolean(merged.pinned)) return false;
+    if (String(prev.due || '') !== String(merged.due || '')) return false;
+    if (Number(prev.priority || 0) !== Number(merged.priority || 0)) return false;
+    if (String(prev.source || '') !== String(merged.source || '')) return false;
+    if (String(prev.sourceProject || '') !== String(merged.sourceProject || '')) return false;
+    if (String(prev.sourceRequester || '') !== String(merged.sourceRequester || '')) return false;
+    if (String(prev.sourceCategory || '') !== String(merged.sourceCategory || '')) return false;
+    if (String(prev.dingTalkCat || '') !== String(merged.dingTalkCat || '')) return false;
+    if (String(prev.handedOffTo || '') !== String(merged.handedOffTo || '')) return false;
+    if (Number(prev.queueOrder || 0) !== Number(merged.queueOrder || 0)) return false;
+    if (getTaskSplitChildCount(prev) !== getTaskSplitChildCount(merged)) return false;
+    if (Boolean(prev.splitReviewed) !== Boolean(merged.splitReviewed)) return false;
+    if (String(prev.writebackStatus || '') !== String(merged.writebackStatus || '')) return false;
+    if (merged.st === 'queued') return false;
+    if (ui.searchQuery && ui.searchQuery.trim()) return false;
+    if (ui.sortBy === 'title' && String(prev.title || '') !== String(merged.title || '')) return false;
+    const sbScrollEl = $('#sbScroll');
+    if (!sbScrollEl) return false;
+    const existingEl = sbScrollEl.querySelector(`.row-item[data-select="${CSS.escape(merged.id)}"]`);
+    if (!existingEl) return false;
+    if (ui.sortBy === 'default') {
+      const prevU = taskUpdatedMs(prev);
+      const nextU = taskUpdatedMs(merged);
+      if (prevU !== nextU) {
+        const prevSib = existingEl.previousElementSibling;
+        const alreadyTopInGroup = !prevSib || !prevSib.classList.contains('row-item');
+        if (!(ui.sortDir !== 'asc' && nextU >= prevU && alreadyTopInGroup)) return false;
+      }
+    }
+    const nowDate = new Date();
+    const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+    const endOfToday = startOfToday + 86400000;
+    const html = buildSidebarRowHTML(merged, 0, { nowDate, startOfToday, endOfToday, queuedIndexMap: null, queuedLen: 0, digFn: null });
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html.trim();
+    const nextEl = tmp.firstElementChild;
+    if (!nextEl) return false;
+    existingEl.replaceWith(nextEl);
+    ui._lastSidebarSnapSeq = ui.snapSeq;
+    const patchTag = `|p:${ui.snapSeq}`;
+    ui.lastSidebarStructSig = (ui.lastSidebarStructSig || 'patched') + patchTag;
+    ui.lastSidebarSig = `${ui.canvasMode}|${ui.selectedId}|${ui.lastSidebarStructSig}`;
+    ui.lastSidebarCoreSig = '';
+    return true;
+  }
+
   function renderSidebar() {
     if (!ui.snap) return;
     const tasks = ui.snap.tasks || [];
+
+    // Early selection-only fast path (<0.1ms): when snapshot & structural UI filters haven't changed,
+    // skip all 500-task filtering/sorting/digests and surgically toggle .selected in place!
+    const smartStateSig = '';
+    const uiStructPart = [
+      ui.srcFilter, ui.catFilter, ui.timeFilter,
+      ui.prioFilter, ui.reqFilter, ui.splitFilter || 'all', ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0, ui.activeSavedFilterId || '',
+      ui.sortBy, ui.sortDir, ui.searchQuery,
+      ui.showHistory ? 1 : 0, ui.histAutoCollapsedSig || '', ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
+      ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showAutoTasks ? 1 : 0, ui.splitRefreshingAll ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
+      [...(ui._sbForceCollapsed || [])].sort().join(','),
+      ui.showArchived ? 1 : 0, ui.batchChecked.join(','), Object.keys(ui.drafts || {}).length,
+      ui.freshIds ? ui.freshIds.size : 0,
+      ui.dwsOnboardDismissed ? 1 : 0, ui.dwsInstalling ? 1 : 0, ui.dwsLoggingIn ? 1 : 0, ui.dwsLoginURL ? 1 : 0, ui.dwsLoginOpenErr ? 1 : 0,
+      smartStateSig
+    ].join('|');
+    if (
+      ui.srcFilter !== 'smart' &&
+      ui.snapSeq === ui._lastSidebarSnapSeq &&
+      uiStructPart === ui._lastSidebarUiStructPart &&
+      ui.lastSidebarStructSig
+    ) {
+      const sbWrapElEarly = $('#sbScroll');
+      if (sbWrapElEarly?.querySelector('.row-item[data-select]')) {
+        const wantSel = ui.canvasMode === 'focus' ? ui.selectedId : '';
+        if (wantSel !== ui._lastSidebarAppliedSel || ui.canvasMode !== ui._lastSidebarAppliedMode) {
+          sbWrapElEarly.querySelectorAll('.row-item.selected').forEach(el => {
+            if (el.dataset.select !== wantSel) el.classList.remove('selected');
+          });
+          if (wantSel) {
+            const selEl = sbWrapElEarly.querySelector(`.row-item[data-select="${CSS.escape(wantSel)}"]`);
+            if (selEl) {
+              selEl.classList.add('selected');
+              if (!drag.active && ui._lastScrolledSelId !== wantSel) {
+                ui._lastScrolledSelId = wantSel;
+                if (selEl.offsetTop + selEl.offsetHeight <= sbWrapElEarly.clientHeight - 8) {
+                  sbWrapElEarly.scrollTop = 0;
+                } else {
+                  selEl.scrollIntoView({ block: 'nearest' });
+                }
+                syncStickyGroupHeaders(sbWrapElEarly);
+              }
+            }
+          }
+          ui._lastSidebarAppliedSel = wantSel;
+          ui._lastSidebarAppliedMode = ui.canvasMode;
+          ui.lastSidebarSig = `${ui.canvasMode}|${ui.selectedId}|${ui.lastSidebarStructSig}`;
+          if (ui.canvasMode === 'matrix') scheduleMatrixLinks();
+        }
+        return;
+      }
+    }
+
     renderSidebarSourcePills();
     renderSidebarQuickPills();
 
@@ -5722,56 +6075,109 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       f: { ...currentSidebarFilterObj(), showArchived: true },
       ctxDates: { startOfToday: startOfTodayFrame, endOfToday: startOfTodayFrame + 86400000 },
     };
-    const autoTasksRaw = tasks.filter(t => isAutomationTask(t) && t.st !== 'archived' && !isHandedOffTask(t) && matchSidebarFilter(t));
-    const autoRunning = sortSidebarTasks(autoTasksRaw.filter(t => t.st === 'running' || t.st === 'queued'));
-    const autoAttention = sortSidebarTasks(autoTasksRaw.filter(t => t.st === 'needs_me' || t.st === 'paused' || t.st === 'review'));
-    const autoActive = [...autoRunning, ...autoAttention];
-    const autoDone = sortSidebarTasks(autoTasksRaw.filter(t => !(t.st === 'running' || t.st === 'queued' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'review')));
-    const autoTasks = [...autoActive, ...autoDone];
-    const attn    = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') && matchSidebarFilter(t)));
-    const active  = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && (t.st === 'running' || t.st === 'queued') && matchSidebarFilter(t)));
-    const inboxAll = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && t.st === 'inbox' && matchSidebarFilter(t)));
-    const inbox = inboxAll.filter(t => getTaskSplitChildCount(t) === 0);
-    const splitTrack = inboxAll.filter(t => getTaskSplitChildCount(t) > 0);
-    const shelved = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && t.st === 'shelved' && matchSidebarFilter(t)));
-    const history = sortSidebarTasks(tasks.filter(t => !isAutomationTask(t) && (t.st === 'done' || t.st === 'failed' || t.st === 'cancelled') && matchSidebarFilter(t)));
-    const handedOff = sortSidebarTasks(tasks.filter(t => isHandedOffTask(t) && matchSidebarFilter(t)));
+    const autoRunningRaw = [];
+    const autoAttentionRaw = [];
+    const autoDoneRaw = [];
+    const attnRaw = [];
+    const activeRaw = [];
+    const inboxAllRaw = [];
+    const shelvedRaw = [];
+    const historyRaw = [];
+    const handedOffRaw = [];
+    const archivedRaw = [];
     const showArchSection = ui.showArchived || ui.searchQuery.trim() !== '';
-    const archived = showArchSection ? sortSidebarTasks(tasks.filter(t => t.st === 'archived' && !isHandedOffTask(t) && matchSidebarFilter(t))) : [];
+    let nonArchTotal = 0;
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      if (t.st !== 'archived') nonArchTotal++;
+      if (!matchSidebarFilter(t)) continue;
+      if (isHandedOffTask(t)) {
+        handedOffRaw.push(t);
+        continue;
+      }
+      if (t.st === 'archived') {
+        if (showArchSection) archivedRaw.push(t);
+        continue;
+      }
+      if (isAutomationTask(t)) {
+        if (t.st === 'running' || t.st === 'queued') autoRunningRaw.push(t);
+        else if (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') autoAttentionRaw.push(t);
+        else autoDoneRaw.push(t);
+        continue;
+      }
+      switch (t.st) {
+        case 'needs_me':
+        case 'paused':
+        case 'review':
+          attnRaw.push(t);
+          break;
+        case 'running':
+        case 'queued':
+          activeRaw.push(t);
+          break;
+        case 'inbox':
+          inboxAllRaw.push(t);
+          break;
+        case 'shelved':
+          shelvedRaw.push(t);
+          break;
+        case 'done':
+        case 'failed':
+        case 'cancelled':
+          historyRaw.push(t);
+          break;
+      }
+    }
+    const autoTasks = [...sortSidebarTasks(autoRunningRaw), ...sortSidebarTasks(autoAttentionRaw), ...sortSidebarTasks(autoDoneRaw)];
+    const attn = sortSidebarTasks(attnRaw);
+    const active = sortSidebarTasks(activeRaw);
+    const inboxAll = sortSidebarTasks(inboxAllRaw);
+    const inbox = [];
+    const splitTrack = [];
+    for (let i = 0; i < inboxAll.length; i++) {
+      if (getTaskSplitChildCount(inboxAll[i]) > 0) splitTrack.push(inboxAll[i]);
+      else inbox.push(inboxAll[i]);
+    }
+    const shelved = sortSidebarTasks(shelvedRaw);
+    const history = sortSidebarTasks(historyRaw);
+    const handedOff = sortSidebarTasks(handedOffRaw);
+    const archived = showArchSection ? sortSidebarTasks(archivedRaw) : [];
     _sbFilterFrameCache = null;
-
-    const smartStateSig = '';
 
     // Fingerprint guard: if periodic sync returned identical visible sidebar data & UI state, skip ALL DOM mutations!
     // Exclude ui.canvasMode and ui.selectedId from uiStructPart so clicking tasks or switching Tasks <-> Matrix <-> Dashboard
     // reuses existing DOM nodes via zero-reflow surgical .selected toggling instead of wiping #sbScroll.innerHTML.
-    const uiStructPart = [
-      ui.srcFilter, ui.catFilter, ui.timeFilter,
-      ui.prioFilter, ui.reqFilter, ui.splitFilter || 'all', ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0, ui.activeSavedFilterId || '',
-      ui.sortBy, ui.sortDir, ui.searchQuery,
-      ui.showHistory ? 1 : 0, ui.histAutoCollapsedSig || '', ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
-      ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showAutoTasks ? 1 : 0, ui.splitRefreshingAll ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
-      [...(ui._sbForceCollapsed || [])].sort().join(','),
-      ui.showArchived ? 1 : 0, ui.batchChecked.join(','),
-      smartStateSig
-    ].join('|');
+    const splitJobsMap = new Map();
+    if (Array.isArray(ui.snap?.splitJobs)) {
+      for (let i = 0; i < ui.snap.splitJobs.length; i++) {
+        const j = ui.snap.splitJobs[i];
+        if (j && j.taskId && !splitJobsMap.has(j.taskId)) splitJobsMap.set(j.taskId, j);
+      }
+    }
+    const digFn = t => sidebarTaskDigest(t, startOfTodayFrame, splitJobsMap);
     const uiStatePart = `${ui.canvasMode}|${ui.selectedId}|${uiStructPart}`;
     const listsDigest = [
-      attn.map(sidebarTaskDigest).join('\n'),
-      active.map(sidebarTaskDigest).join('\n'),
-      splitTrack.map(sidebarTaskDigest).join('\n'),
-      autoTasks.map(sidebarTaskDigest).join('\n'),
-      shelved.map(sidebarTaskDigest).join('\n'),
-      history.map(sidebarTaskDigest).join('\n'),
-      handedOff.map(sidebarTaskDigest).join('\n'),
-      archived.map(sidebarTaskDigest).join('\n'),
+      attn.map(digFn).join('\n'),
+      active.map(digFn).join('\n'),
+      splitTrack.map(digFn).join('\n'),
+      autoTasks.map(digFn).join('\n'),
+      shelved.map(digFn).join('\n'),
+      history.map(digFn).join('\n'),
+      handedOff.map(digFn).join('\n'),
+      archived.map(digFn).join('\n'),
       `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.snap.dwsStatus?.ready ? 1 : 0}:${ui.snap.dwsStatus?.needsAuth ? 1 : 0}:${ui.snap.dwsStatus?.transientError ? 1 : 0}:${ui.snap.dwsStatus?.path ? 1 : 0}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => x.code).join(',')}:${ui.snap.privilegeNotice?.code || ''}:${ui.snap.privilegeNotice?.canRelaunch ? 1 : 0}`
     ].join('##');
-    const inboxDigest = inbox.map(sidebarTaskDigest).join('\n');
+    const inboxDigest = inbox.map(digFn).join('\n');
     const corePart = uiStatePart + '||' + listsDigest;
     const structSig = uiStructPart + '||' + listsDigest + '##' + inboxDigest;
     const fullSig = corePart + '##' + inboxDigest;
-    if (fullSig === ui.lastSidebarSig) return;
+    if (fullSig === ui.lastSidebarSig) {
+      ui._lastSidebarSnapSeq = ui.snapSeq;
+      ui._lastSidebarUiStructPart = uiStructPart;
+      ui._lastSidebarAppliedSel = ui.canvasMode === 'focus' ? ui.selectedId : '';
+      ui._lastSidebarAppliedMode = ui.canvasMode;
+      return;
+    }
 
     // Zero-reflow surgical update: when sidebar row structure is unchanged, toggle .selected and patch
     // [data-sub] subtitles in place without wiping #sbScroll.innerHTML (prevents hover loss & paint jank).
@@ -5808,11 +6214,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       ui.lastSidebarSig = fullSig;
       ui.lastSidebarCoreSig = corePart;
+      ui._lastSidebarSnapSeq = ui.snapSeq;
+      ui._lastSidebarUiStructPart = uiStructPart;
+      ui._lastSidebarAppliedSel = wantSel;
+      ui._lastSidebarAppliedMode = ui.canvasMode;
       if (ui.canvasMode === 'matrix') scheduleMatrixLinks();
       return;
     }
 
-    const nonArchTotal = tasks.filter(t => t.st !== 'archived').length;
     const totalMatched = attn.length + active.length + inbox.length + splitTrack.length + autoTasks.length + shelved.length + history.length;
     const sumEl = $('#sbFilterSummary');
     if (sumEl) {
@@ -5828,119 +6237,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const queuedList = active.filter(x => x.st === 'queued');
     const queuedIndexMap = new Map(queuedList.map((x, idx) => [x.id, idx]));
-    const rowHTML = (t, animDelayMs) => {
-      const sel = t.id === ui.selectedId && ui.canvasMode === 'focus' ? 'selected' : '';
-      const chkIdx = ui.batchChecked.indexOf(t.id);
-      const checked = chkIdx !== -1;
-      const dotCls = t.st === 'needs_me' ? 'warn pulse' : t.st === 'paused' ? 'warn' : t.st === 'review' ? 'review' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? (t.stalled ? 'warn pulse' : 'run pulse') : t.st === 'failed' ? 'err' : 'muted';
-      const isHistRow = t.st === 'done' || t.st === 'failed' || t.st === 'cancelled';
-      const finFmt = isHistRow ? fmtCompactFinishedTime(t, startOfToday, endOfToday) : { short: '', full: '' };
-      const histStLbl = t.st === 'failed' ? '失败' : t.st === 'cancelled' ? '已取消' : (t.writebackStatus === 'failed' ? '回写失败' : '完成');
-      const isHandedOff = isHandedOffTask(t);
-      const handoffTo = isHandedOff ? handedOffTargetName(t) : '';
-      const rightTxt = t.st === 'needs_me' ? (isDevProfile() ? '卡点' : '待补充') : t.st === 'paused' ? '已暂停' : t.st === 'review' ? tLbl('review') : t.st === 'shelved' ? '已搁置' : t.st === 'queued' ? '排队'
-        : t.st === 'running' ? (t.stalled ? '停滞' : fmt(t.sec))
-        : isHistRow ? (finFmt.short ? `${finFmt.short} ${histStLbl}` : histStLbl)
-        : isHandedOff ? `转给 ${handoffTo}`
-        : t.st === 'archived' ? '已归档'
-        : (t.due || t.sourceCreatedAt || '');
-      const rightTip = isHistRow && finFmt.full ? `${histStLbl}时间：${finFmt.full}` : (isHandedOff ? `已转交给 ${handoffTo}${t.handedOffAt ? ' · ' + fmtLocalDateTimeStr(new Date(t.handedOffAt)) : ''}（点击可改派或收回）` : rightTxt);
-      const b = srcBadge(t);
-      const fallbackPhase = isHandedOff ? (t.sourceStatus || `已转交给 ${handoffTo}`) : (t.st === 'archived' ? '已归档' : (t.phase || ST_LBL[t.st] || t.st));
-      const rawStepTxt = String(cleanSidebarStepTitle(t.steps, fallbackPhase) || '').replace(/^[\s·•|｜\-—]+/, '').trim();
-      const subTxt = t.st === 'inbox' ? b.sub : (isHandedOff ? `${b.sub}${t.sourceStatus ? ' · ' + t.sourceStatus : ''}` : (rawStepTxt ? `${t.bayName || b.sub} · ${rawStepTxt}` : (t.bayName || b.sub)));
-      const dMs = taskDueMs(t);
-      const isOverdue = isTaskOverdue(t, startOfToday);
-      const isToday = t.st === 'inbox' && !isOverdue && (String(rightTxt).includes('今日') || (dMs >= startOfToday && dMs < endOfToday));
-      const lead = t.st === 'inbox'
-        ? `<button class="chk-box ${checked ? 'on' : ''}" data-chk="${esc(t.id)}" title="勾选批量派发（支持 Shift 连选 / Ctrl 多选）">${checked ? chkIdx + 1 : ''}</button>`
-        : `<i class="s-dot ${dotCls}"></i>`;
-      const qIdx = t.st === 'queued' ? (queuedIndexMap.get(t.id) ?? -1) : -1;
-      const qControls = qIdx !== -1 && queuedList.length > 1
-        ? `<span style="display:inline-flex;gap:2px;margin-left:4px"><button class="sb-mini-act" data-qup="${esc(t.id)}" ${qIdx === 0 ? 'disabled' : ''} title="排队前移" style="padding:0 3px">↑</button><button class="sb-mini-act" data-qdn="${esc(t.id)}" ${qIdx === queuedList.length - 1 ? 'disabled' : ''} title="排队后移" style="padding:0 3px">↓</button></span>`
-        : '';
-      const prioCls = t.priority >= 4 ? 'p-hi' : t.priority >= 2 ? 'p-md' : t.priority === 1 ? 'p-lo' : '';
-      const prioLbl = t.priority >= 4 ? '高优先级' : t.priority >= 2 ? '中优先级' : t.priority === 1 ? '低优先级' : '无优先级';
-      const prioDot = t.st !== 'archived'
-        ? `<button type="button" class="ri-prio-btn${prioCls ? '' : ' is-empty'}" data-quick-prio-btn="${esc(t.id)}" title="${prioLbl}（点击快捷修改优先级）"><i class="ri-prio-dot ${prioCls || 'p-none'}"></i></button>`
-        : (prioCls ? `<i class="ri-prio-dot ${prioCls}" title="${prioLbl}"></i>` : '');
-      const isUrgentCp = t.st === 'needs_me';
-      const isFresh = ui.freshIds.has(t.id);
-      const hasDraft = hasUnsentDraft(t);
-      const delayStyle = isFresh && animDelayMs ? ` style="animation-delay:${animDelayMs}ms"` : '';
-      const reopenInfo = isHistRow && !t.parentBatchId ? getReopenTargetInfo(t) : null;
-      const hoverActs = t.st !== 'archived' ? `
-        <span class="ri-hover-acts">
-          ${reopenInfo ? `<button type="button" class="ri-hov-btn is-run" data-reopen-task="${esc(t.id)}" data-reopen-target="" title="${esc(reopenInfo.tip)}">↩</button>` : ''}
-          <button type="button" class="ri-hov-btn is-due" data-quick-due-btn="${esc(t.id)}" title="${t.due ? '快捷修改截止时间（当前：' + esc(t.due) + '）' : '快捷设置截止时间'}">${ICONS.calendar}</button>
-          <button type="button" class="ri-hov-btn${t.pinned ? ' is-on' : ''}" data-pin-task="${esc(t.id)}" title="${t.pinned ? '取消置顶' : '置顶到最前'}">★</button>
-          ${t.st === 'inbox' ? `<button type="button" class="ri-hov-btn is-run" data-quick-run="${esc(t.id)}" title="按默认工位与工作目录一键直跑 (Shift+Enter)">▶</button>` : ''}
-        </span>` : '';
-      const canAppendTo = isAppendableTask(t);
-      const canDragRow = t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived';
-      const subCnt = Array.isArray(t.subtasks) ? t.subtasks.length : 0;
-      const splitOrigin = getTaskSplitOrigin(t);
-      const splitProg = getTaskSplitProgress(t);
-      const splitBadgeHtml = splitOrigin && splitOrigin.isOwnSplit !== false
-        ? `<span class="ri-split-badge is-child" title="${esc(`拆自原需求${splitOrigin.parentSerial ? ` ${splitOrigin.parentSerial}` : ''}${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}（通常无需重复拆单）`)}">子单</span>`
-        : (splitProg.total > 0
-            ? `<span class="ri-split-badge is-parent${splitProg.allDone ? ' is-ready' : ''}" title="${esc(splitProg.allDone ? `全部 ${splitProg.total} 条拆分子单已完成，可核对后完结父需求` : `已从该需求拆出 ${splitProg.total} 条子单（已完成 ${splitProg.done}/${splitProg.total}）`)}">${splitProg.allDone ? `✓ ${splitProg.done}/${splitProg.total}` : `已拆 ${splitProg.done}/${splitProg.total}`}</span>`
-            : (t.splitReviewed
-                ? `<span class="ri-split-badge is-skip" title="${esc(t.splitReviewNote || '已标记不拆（仅本人开发 / 直接用原需求单）')}">不拆</span>`
-                : (splitOrigin
-                    ? `<span class="ri-split-badge is-child" title="${esc(`由 ${t.sourceRequester || '同事'} 拆自原需求${splitOrigin.parentSerial ? ` ${splitOrigin.parentSerial}` : ''}${splitOrigin.parentTitle ? `：${splitOrigin.parentTitle}` : ''}，可在拆单台按本团队分工继续拆单`)}">协作子单</span>`
-                    : '')));
-      const schedTimeLabel = t.scheduledDispatchAt ? fmtCompactScheduleTime(t.scheduledDispatchAt) : '';
-      const wakeTimeLabel = t.st === 'shelved' && t.shelvedUntil ? fmtCompactScheduleTime(t.shelvedUntil) : '';
-      const curYearPrefix = `${nowDate.getFullYear()}-`;
-      const fmtCompactDueText = (raw, todayFlag) => {
-        let s = String(raw || '').trim();
-        if (!s) return '';
-        if (todayFlag) {
-          const hm = s.match(/\b(\d{1,2}:\d{2})\b/)?.[1] || '';
-          return (!hm || hm === '23:59' || hm === '00:00') ? '今日' : `今日 ${hm}`;
-        }
-        s = s.replace(/^(?:今日|今天)\s+/, '');
-        if (s.startsWith(curYearPrefix)) s = s.slice(curYearPrefix.length);
-        s = s.replace(/\s+(?:23:59|00:00)(?::00)?$/, '');
-        return s;
-      };
-      const rightDisplayTxt = (t.st === 'inbox' && rightTxt) ? fmtCompactDueText(rightTxt, isToday) : rightTxt;
-      const postponeRowBtn = isOverdue
-        ? `<button type="button" class="ri-postpone-btn" data-postpone-task="${esc(t.id)}" title="一键顺延至今日">顺延</button>`
-        : '';
-      const rightTimeHtml = t.st === 'inbox' && schedTimeLabel
-        ? `<span class="ri-due-wrap">${postponeRowBtn}<button type="button" class="ri-time is-sched" data-sched-badge="${esc(t.id)}" title="已预约 ${esc(schedTimeLabel)} 自动派发（点击调整或取消）">${ICONS.clock}<span>${esc(schedTimeLabel)}</span></button></span>`
-        : t.st === 'shelved' && wakeTimeLabel
-          ? `<span class="ri-due-wrap">${postponeRowBtn}<button type="button" class="ri-time is-wake" data-shelve-wake="${esc(t.id)}" title="将于 ${esc(wakeTimeLabel)} 自动唤醒（点击调整或取消）">${ICONS.clock}<span>${esc(wakeTimeLabel)}</span></button></span>`
-          : t.st === 'shelved' && isOverdue
-            ? `<span class="ri-due-wrap"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(t.id)}" title="已逾期：${esc(t.due)}（点击快捷修改）">逾期 ${esc(fmtCompactDueText(t.due, false))}</button>${postponeRowBtn}</span>`
-            : t.st === 'inbox'
-              ? (rightTxt
-                  ? (isOverdue
-                      ? `<span class="ri-due-wrap"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(t.id)}" title="已逾期：${esc(rightTxt)}（点击快捷修改）">逾期 ${esc(rightDisplayTxt)}</button>${postponeRowBtn}</span>`
-                      : `<button type="button" class="ri-time is-quick-due ${isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）'}">${esc(rightDisplayTxt)}</button>`)
-                  : `<button type="button" class="ri-time is-quick-due is-empty-due" data-quick-due-btn="${esc(t.id)}" title="点击快捷设置截止时间">设截止</button>`)
-              : (rightTxt
-                  ? `${isOverdue ? '<span class="ri-due-wrap">' + postponeRowBtn : ''}<span class="ri-time ${isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(t.due) : isToday ? '今日截止' : esc(rightTip)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--review-fg, #c084fc)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${esc(rightDisplayTxt)}${qControls}</span>${isOverdue ? '</span>' : ''}`
-                  : (postponeRowBtn ? `<span class="ri-due-wrap">${postponeRowBtn}</span>` : ''));
-      const topRightHtml = (hasDraft || splitBadgeHtml)
-        ? `<span class="ri-top-r">${hasDraft ? '<span class="ri-draft-tag" title="有未发送的草稿">草稿</span>' : ''}${splitBadgeHtml}</span>`
-        : '';
-      return `
-        <div class="row-item ${sel} ${checked ? 'is-checked' : ''} ${t.pinned ? 'is-pinned' : ''} ${isUrgentCp ? 'is-urgent-cp' : ''} ${t.st === 'shelved' ? 'is-shelved' : ''} ${t.st === 'archived' ? 'is-archived' : ''} ${isFresh ? 'is-fresh' : ''}" role="button" tabindex="0"${delayStyle} ${canDragRow ? `data-drag="${esc(t.id)}"` : ''} ${canAppendTo ? `data-append-target="${esc(t.id)}"` : ''} data-select="${esc(t.id)}">
-          <div class="ri-top">
-            <div class="ri-left">${canDragRow ? '<span class="ri-grip" aria-hidden="true" title="按住拖拽可派发、合并或搁置">⋮⋮</span>' : ''}${lead}<span class="ri-title" title="${esc(t.title)}">${t.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(t.title)}</span>${isSampleTask(t) ? '<span class="sample-badge">示例</span>' : ''}${subCnt > 0 ? `<span class="ri-sub-cnt" title="当前执行清单含 ${subCnt} 项">×${subCnt}</span>` : ''}</div>
-            ${topRightHtml}
-          </div>
-          ${hoverActs}
-          <div class="ri-meta">
-            <span class="ri-meta-l">${prioDot}<span class="ri-src-pill ${b.cls}">${b.tag}</span><span class="ri-sub" data-sub="${esc(t.id)}">${esc(subTxt)}</span></span>
-            ${rightTimeHtml}
-          </div>
-          ${canAppendTo ? `<div class="ri-append-badge">＋ 松手追加到此会话</div>` : ''}
-        </div>`;
-    };
+    const rowCtx = { nowDate, startOfToday, endOfToday, queuedIndexMap, queuedLen: queuedList.length, digFn };
+    const rowHTML = (t, animDelayMs) => buildSidebarRowHTML(t, animDelayMs, rowCtx);
 
     // Surgical fly-in insertion: when ONLY new inbox tasks arrived (existing rows unchanged), insert ONLY the new nodes with FLIP slide + fly-in!
     const inboxGroup = $('#sbInboxGroup');
@@ -6017,6 +6315,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.lastSidebarStructSig = structSig;
         ui.lastSidebarCoreSig = corePart;
         ui.lastSidebarInboxIds = nextIds;
+        ui._lastSidebarSnapSeq = ui.snapSeq;
+        ui._lastSidebarUiStructPart = uiStructPart;
+        ui._lastSidebarAppliedSel = ui.canvasMode === 'focus' ? ui.selectedId : '';
+        ui._lastSidebarAppliedMode = ui.canvasMode;
         if (ui.canvasMode === 'matrix') scheduleMatrixLinks();
         return;
       }
@@ -6026,6 +6328,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.lastSidebarStructSig = structSig;
     ui.lastSidebarCoreSig = corePart;
     ui.lastSidebarInboxIds = nextIds;
+    ui._lastSidebarSnapSeq = ui.snapSeq;
+    ui._lastSidebarUiStructPart = uiStructPart;
+    ui._lastSidebarAppliedSel = ui.canvasMode === 'focus' ? ui.selectedId : '';
+    ui._lastSidebarAppliedMode = ui.canvasMode;
 
     const allChecked = inbox.length > 0 && inbox.every(t => ui.batchChecked.includes(t.id));
     $('#sbScroll').classList.toggle('has-batch', ui.batchChecked.length > 0);
@@ -6116,19 +6422,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const sbRect = sbScrollEl.getBoundingClientRect();
       const minY = sbRect.top - 180;
       const maxY = sbRect.bottom + 180;
-      sbScrollEl.querySelectorAll('.row-item[data-select]').forEach(el => {
+      const prevRowEls = sbScrollEl.querySelectorAll('.row-item[data-select]');
+      for (let i = 0; i < prevRowEls.length; i++) {
+        const el = prevRowEls[i];
         const r = el.getBoundingClientRect();
-        if (r.height > 0 && r.bottom >= minY && r.top <= maxY) {
+        if (r.height <= 0) continue;
+        if (r.top > maxY) break;
+        if (r.bottom >= minY) {
           const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
           flipPrevRows.set(el.dataset.select, { top: r.top, group: gKey });
         }
-      });
-      sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]').forEach(el => {
+      }
+      const prevHdEls = sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]');
+      for (let i = 0; i < prevHdEls.length; i++) {
+        const el = prevHdEls[i];
         const r = el.getBoundingClientRect();
-        if (r.height > 0 && r.bottom >= minY && r.top <= maxY) {
+        if (r.height <= 0) continue;
+        if (r.top > maxY) break;
+        if (r.bottom >= minY) {
           flipPrevHeaders.set(el.dataset.sbHd, { top: r.top });
         }
-      });
+      }
     }
 
     let freshStagger = 0;
@@ -6200,10 +6514,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `<div class="sb-group" id="sbSplitTrackGroup" data-sb-group="splitTrack">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: postSplitBtn + refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${autoTasks.length ? (() => {
-        const autoExpandAuto = !ui._sbForceCollapsed?.has('autoTasks') && (ui.showAutoTasks || autoActive.length > 0 || Boolean(ui.searchQuery.trim()));
+        const autoExpandAuto = !ui._sbForceCollapsed?.has('autoTasks') && (ui.showAutoTasks || (autoRunningRaw.length + autoAttentionRaw.length) > 0 || Boolean(ui.searchQuery.trim()));
         const autoStatusParts = [];
-        if (autoRunning.length > 0) autoStatusParts.push(`${autoRunning.length} 运行中`);
-        if (autoAttention.length > 0) autoStatusParts.push(`${autoAttention.length} 待处理`);
+        if (autoRunningRaw.length > 0) autoStatusParts.push(`${autoRunningRaw.length} 运行中`);
+        if (autoAttentionRaw.length > 0) autoStatusParts.push(`${autoAttentionRaw.length} 待处理`);
         const autoTitle = autoStatusParts.length > 0 ? `自动化任务 · ${autoStatusParts.join(' · ')}` : '自动化任务';
         return `<div class="sb-group" id="sbAutoTasksGroup" data-sb-group="autoTasks">${sbGroupHd({ id: 'btnToggleAutoTasks', key: 'autoTasks', title: autoTitle, count: autoTasks.length, expanded: autoExpandAuto, tone: 'auto' })}${autoExpandAuto ? autoTasks.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
@@ -6268,39 +6582,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const animItems = [];
       let sawCrossGroupMove = false;
       let appearCount = 0;
-      sbScrollEl.querySelectorAll('.row-item[data-select]').forEach(el => {
-        if (el.classList.contains('is-fresh') || el.classList.contains('is-flight-placeholder') || el.classList.contains('is-impact-land')) return;
+      const curRowEls = sbScrollEl.querySelectorAll('.row-item[data-select]');
+      for (let i = 0; i < curRowEls.length; i++) {
+        const el = curRowEls[i];
+        if (el.classList.contains('is-fresh') || el.classList.contains('is-flight-placeholder') || el.classList.contains('is-impact-land')) continue;
         const r = el.getBoundingClientRect();
-        if (r.height <= 0 || r.bottom < minY || r.top > maxY) return;
+        if (r.height <= 0) continue;
+        if (r.top > maxY) break;
+        if (r.bottom < minY) continue;
         const prev = flipPrevRows.get(el.dataset.select);
         if (!prev) {
           if (sameExpandState && appearCount < 8) {
             appearCount++;
             animItems.push({ el, dy: 0, crossGroup: false, isHeader: false, rowAppear: true });
           }
-          return;
+          continue;
         }
         const nextGroup = el.closest('.sb-group')?.dataset?.sbGroup || '';
         const crossGroup = Boolean(prev.group && nextGroup && prev.group !== nextGroup);
         const rawDy = prev.top - r.top;
-        if (!crossGroup && Math.abs(rawDy) < 2) return;
+        if (!crossGroup && Math.abs(rawDy) < 2) continue;
         const dy = Math.max(-420, Math.min(420, rawDy));
         if (crossGroup) sawCrossGroupMove = true;
         animItems.push({ el, dy, crossGroup, isHeader: false });
-      });
-      sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]').forEach(el => {
+      }
+      const curHdEls = sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]');
+      for (let i = 0; i < curHdEls.length; i++) {
+        const el = curHdEls[i];
         const r = el.getBoundingClientRect();
-        if (r.height <= 0 || r.bottom < minY || r.top > maxY) return;
+        if (r.height <= 0) continue;
+        if (r.top > maxY) break;
+        if (r.bottom < minY) continue;
         const prev = flipPrevHeaders.get(el.dataset.sbHd);
         if (!prev) {
           animItems.push({ el, dy: 0, crossGroup: false, isHeader: true, appear: true });
-          return;
+          continue;
         }
         const rawDy = prev.top - r.top;
         if (Math.abs(rawDy) >= 2) {
           animItems.push({ el, dy: Math.max(-360, Math.min(360, rawDy)), crossGroup: false, isHeader: true });
         }
-      });
+      }
       if (animItems.length > 0) {
         const toPlay = [];
         for (const item of animItems) {
@@ -11693,8 +12015,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return tasks.find(x => x && x.id !== t.id && Array.isArray(x.subtasks) && x.subtasks.some(s => s && (s.taskId === t.id || s.id === t.id))) || null;
   }
 
+  function taskNeedsLazyDetail(t) {
+    if (!t || t._detailHydrated) return false;
+    const st = t.st;
+    if (st === 'running' || st === 'needs_me' || st === 'review' || st === 'paused' || st === 'queued') return false;
+    if (st === 'inbox') {
+      const hasPrior = Boolean(t.bay || t.summary || t.sessionId || t.orcaSessionId || t.elapsedSec > 0);
+      if (!hasPrior) return false;
+    }
+    const hasHydratedHistory = (Array.isArray(t.steps) && t.steps.length > 0) || Boolean(t.liveScreen);
+    if (st === 'shelved' || st === 'inbox') {
+      return !hasHydratedHistory;
+    }
+    return true;
+  }
+
   function ensureArchivedTaskDetail(t) {
-    if (!t || t.st !== 'archived' || t._detailHydrated) return;
+    if (!taskNeedsLazyDetail(t)) return;
     const tid = t.id;
     if (!tid || ui.taskDetailLoading.has(tid) || ui.taskDetailAttempted.has(tid)) return;
     ui.taskDetailLoading.add(tid);
@@ -11707,6 +12044,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           attachments: Array.isArray(full.attachments) ? full.attachments : [],
           liveScreen: String(full.liveScreen || ''),
           activeCheckpoint: full.activeCheckpoint || null,
+          updatedAt: String(full.updatedAt || t.updatedAt || ''),
         };
         ui.hydratedTaskDetails[tid] = entry;
         ui.hydratedTaskDetailOrder = ui.hydratedTaskDetailOrder.filter(x => x !== tid);
@@ -11716,7 +12054,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (oldest && oldest !== ui.selectedId) delete ui.hydratedTaskDetails[oldest];
         }
         const cur = (ui.snap?.tasks || []).find(x => x.id === tid);
-        if (cur && cur.st === 'archived') {
+        if (cur && cur.st !== 'running' && cur.st !== 'needs_me' && cur.st !== 'review' && cur.st !== 'paused' && cur.st !== 'queued') {
           cur.steps = entry.steps;
           cur.attachments = entry.attachments;
           cur.liveScreen = entry.liveScreen;
@@ -13424,7 +13762,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function renderFocus() {
     const tasks = ui.snap.tasks || [];
-    const t = tasks.find(x => x.id === ui.selectedId);
+    const t = getSelectedTask();
     if (!t) {
       notifyBackendFocusTask('', false);
       window.StarHelmSync?.syncRemoteScreenPolling?.(null, ui.snap);
@@ -16125,7 +16463,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       $('#pfMultiHost').style.display = 'flex';
       $('#pfStratRow').querySelectorAll('.strat-opt').forEach(b => b.classList.toggle('selected', b.dataset.bstrat === ui.pfStrategy));
       $('#pfOrderList').innerHTML = ui.pfOrder.map((id, i) => {
-        const t = ui.snap.tasks.find(x => x.id === id);
+        const t = getTaskById(id);
         return `<div class="ord-item"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${i + 1}. ${esc(t?.title || id)}</span><div style="display:flex;gap:3px"><button data-ou="${i}" ${i === 0 ? 'disabled' : ''}>↑</button><button data-od="${i}" ${i === ui.pfOrder.length - 1 ? 'disabled' : ''}>↓</button><button data-or="${i}">×</button></div></div>`;
       }).join('');
       if (!ui.dispatchSubmitting) {
@@ -22528,7 +22866,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const sel = e.target.closest('[data-select]');
     if (sel) {
-      const tid = sel.dataset.select, item = ui.snap.tasks.find(x => x.id === tid);
+      const tid = sel.dataset.select, item = getTaskById(tid);
       if (ui.srcFilter !== 'smart' && item?.st === 'inbox' && e.shiftKey) {
         e.preventDefault();
         const anchor = ui.lastCheckedInboxId || ui.selectedId || tid;
@@ -29520,6 +29858,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           },
         });
       }
+      invalidateSplitOriginCache();
       renderSidebar();
       if (ui.canvasMode === 'focus' && ids.includes(ui.selectedId)) {
         const curSel = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
@@ -29548,12 +29887,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       };
       await Promise.all(Array.from({ length: Math.min(CONC, jobs.length) }, worker));
       if (maxSV > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = maxSV;
+      invalidateSplitOriginCache();
       renderSidebar();
       if (!ok) {
         prevItems.forEach(it => {
           const i = (ui.snap?.tasks || []).findIndex(x => x.id === it.id);
           if (i !== -1) ui.snap.tasks[i] = it.snap;
         });
+        invalidateSplitOriginCache();
         renderSidebar();
         toast('批量修改失败', 'warn');
         return;
@@ -31812,6 +32153,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (event === 'split:changed') {
       if (ui.snap) {
         ui.snap.splitJobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
+        ui.snapSeq++;
       }
       window.StarHelmSmart?.onSplitJobsEvent?.(payload);
       renderNavRail();
@@ -32120,7 +32462,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (event === 'task:screen' && payload && payload.taskId && ui.snap?.tasks) {
-      const t = ui.snap.tasks.find(x => x.id === payload.taskId);
+      const t = getTaskById(payload.taskId);
       if (t) {
         const wasStalled = Boolean(t.stalled);
         t.stalled = false;
@@ -32333,7 +32675,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   ui._pendingMatrixSync?.clear();
                   if (!ids.length || ui.canvasMode !== 'matrix' || !ui.snap?.tasks) return;
                   for (const mid of ids) {
-                    const mt = ui.snap.tasks.find(x => x.id === mid);
+                    const mt = getTaskById(mid);
                     if (mt) {
                       try { syncMatrixPaneInPlace(mt); } catch (_) {}
                     }
@@ -32352,7 +32694,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     if (event === 'task:step' && payload && payload.taskId && ui.snap?.tasks) {
-      const t = ui.snap.tasks.find(x => x.id === payload.taskId);
+      const t = getTaskById(payload.taskId);
       if (t) {
         const wasStalled = Boolean(t.stalled);
         t.stalled = false;
@@ -32502,27 +32844,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const clkEl = $('#sbClock');
       if (clkEl) clkEl.textContent = nowClock;
     }
-    const tasks = ui.snap?.tasks;
-    if (!tasks || !tasks.length) return;
-    let hasRunning = false;
+    const running = ui.runningTasks;
+    if (!running || !running.length) return;
     const sbRoot = $('#sbScroll');
     const mxRoot = ui.canvasMode === 'matrix' ? $('#matrixWrap') : null;
-    for (let i = 0; i < tasks.length; i++) {
-      const t = tasks[i];
-      if (t.st === 'running') {
-        hasRunning = true;
-        t.sec = (t.sec || 0) + 1;
-        if (!t.stalled) {
-          const sel = `[data-tm="${CSS.escape(t.id)}"]`;
-          const val = fmt(t.sec);
-          if (sbRoot) sbRoot.querySelectorAll(sel).forEach(el => { el.textContent = val; });
-          if (mxRoot) mxRoot.querySelectorAll(sel).forEach(el => { el.textContent = val; });
-        }
+    for (let i = 0; i < running.length; i++) {
+      const t = running[i];
+      t.sec = (t.sec || 0) + 1;
+      if (!t.stalled) {
+        const sel = `[data-tm="${CSS.escape(t.id)}"]`;
+        const val = fmt(t.sec);
+        if (sbRoot) sbRoot.querySelectorAll(sel).forEach(el => { el.textContent = val; });
+        if (mxRoot) mxRoot.querySelectorAll(sel).forEach(el => { el.textContent = val; });
       }
     }
     // Lightweight stall watchdog: if running tasks received zero live backend events for >12s while visible,
     // silently pull a fresh snapshot & wake focused task stream so the UI can never stay frozen!
-    if (hasRunning) {
+    {
       const nowMs = Date.now();
       const silentMs = nowMs - (ui._lastLiveEventAt || 0);
       if (silentMs > 12000 && nowMs - _lastLiveWatchdogAt > 12000) {

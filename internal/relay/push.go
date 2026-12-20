@@ -15,12 +15,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"starhelm/internal/connectproto"
 )
@@ -37,6 +40,7 @@ type PushConfig struct {
 	FCMServiceAccountPath string // path to Firebase Admin SDK service account JSON
 	FCMServiceAccountJSON string // optional raw service account JSON content
 	ExpoPushURL           string // optional Expo Push API (https://exp.host/--/api/v2/push/send)
+	AllowPrivateWebhooks  bool   // allow loopback/private/link-local webhook targets (for localhost tests only)
 	HTTPClient            *http.Client
 }
 
@@ -76,10 +80,17 @@ type PushStatusResponse struct {
 	TotalFailed       int64               `json:"totalFailed"`
 }
 
+type fcmTokenFlight struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
 // PushDispatcher delivers privacy-masked offline notifications without storing user business data.
 type PushDispatcher struct {
-	cfg        PushConfig
-	httpClient *http.Client
+	cfg           PushConfig
+	httpClient    *http.Client
+	webhookClient *http.Client
 
 	mu             sync.Mutex
 	apnsKey        *ecdsa.PrivateKey
@@ -88,6 +99,7 @@ type PushDispatcher struct {
 	fcmSA          *fcmServiceAccount
 	fcmAccessToken string
 	fcmTokenExpiry time.Time
+	fcmInFlight    *fcmTokenFlight
 
 	statsMu sync.RWMutex
 	stats   map[string]*pushChannelStats
@@ -102,8 +114,9 @@ func NewPushDispatcher(cfg PushConfig) (*PushDispatcher, error) {
 		cfg.ExpoPushURL = "https://exp.host/--/api/v2/push/send"
 	}
 	d := &PushDispatcher{
-		cfg:        cfg,
-		httpClient: hc,
+		cfg:           cfg,
+		httpClient:    hc,
+		webhookClient: buildWebhookHTTPClient(cfg, hc),
 		stats: map[string]*pushChannelStats{
 			"apns":    {},
 			"fcm":     {},
@@ -359,16 +372,31 @@ func (d *PushDispatcher) Status() PushStatusResponse {
 	return resp
 }
 
+func isSilentPushRequest(req connectproto.RelayPushDispatchRequest) bool {
+	return req.Silent || strings.EqualFold(strings.TrimSpace(req.EventType), "widget_sync")
+}
+
+func silentEventType(req connectproto.RelayPushDispatchRequest) string {
+	if ev := strings.TrimSpace(req.EventType); ev != "" {
+		return ev
+	}
+	return "widget_sync"
+}
+
 // Dispatch routes a push notification by channel: Expo Push token, native APNs, FCM, or Webhook (Bark/DingTalk/ntfy).
 func (d *PushDispatcher) Dispatch(ctx context.Context, req connectproto.RelayPushDispatchRequest) error {
+	silent := isSilentPushRequest(req)
 	if req.PushChannel == "webhook" && strings.TrimSpace(req.WebhookURL) != "" {
+		if silent {
+			return nil
+		}
 		err := d.sendWebhook(ctx, req)
 		d.recordOutcome("webhook", err)
 		return err
 	}
 	tok := strings.TrimSpace(req.PushToken)
 	if tok == "" {
-		if strings.TrimSpace(req.WebhookURL) != "" {
+		if !silent && strings.TrimSpace(req.WebhookURL) != "" {
 			err := d.sendWebhook(ctx, req)
 			d.recordOutcome("webhook", err)
 			return err
@@ -390,7 +418,7 @@ func (d *PushDispatcher) Dispatch(ctx context.Context, req connectproto.RelayPus
 		d.recordOutcome("fcm", err)
 		return err
 	default:
-		if strings.TrimSpace(req.WebhookURL) != "" {
+		if !silent && strings.TrimSpace(req.WebhookURL) != "" {
 			err := d.sendWebhook(ctx, req)
 			d.recordOutcome("webhook", err)
 			return err
@@ -400,17 +428,35 @@ func (d *PushDispatcher) Dispatch(ctx context.Context, req connectproto.RelayPus
 }
 
 func (d *PushDispatcher) sendExpoPush(ctx context.Context, req connectproto.RelayPushDispatchRequest) error {
-	body := map[string]any{
-		"to":    req.PushToken,
-		"title": req.Title,
-		"body":  req.Body,
-		"sound": "default",
-		"data": map[string]any{
-			"hostId":     req.HostID,
-			"targetType": req.TargetType,
-			"targetId":   req.TargetID,
-			"eventType":  req.EventType,
-		},
+	var body map[string]any
+	if isSilentPushRequest(req) {
+		body = map[string]any{
+			"to":                req.PushToken,
+			"priority":          "high",
+			"_contentAvailable": true,
+			"data": map[string]any{
+				"eventType":  silentEventType(req),
+				"silent":     true,
+				"spaceId":    req.SpaceID,
+				"hostId":     req.HostID,
+				"targetType": req.TargetType,
+				"targetId":   req.TargetID,
+				"syncKey":    req.SyncKey,
+			},
+		}
+	} else {
+		body = map[string]any{
+			"to":    req.PushToken,
+			"title": req.Title,
+			"body":  req.Body,
+			"sound": "default",
+			"data": map[string]any{
+				"hostId":     req.HostID,
+				"targetType": req.TargetType,
+				"targetId":   req.TargetID,
+				"eventType":  req.EventType,
+			},
+		}
 	}
 	raw, _ := json.Marshal(body)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ExpoPushURL, bytes.NewReader(raw))
@@ -444,18 +490,36 @@ func (d *PushDispatcher) sendAPNs(ctx context.Context, req connectproto.RelayPus
 		host = "https://api.sandbox.push.apple.com"
 	}
 	endpoint := fmt.Sprintf("%s/3/device/%s", host, url.PathEscape(req.PushToken))
-	payload := map[string]any{
-		"aps": map[string]any{
-			"alert": map[string]string{
-				"title": req.Title,
-				"body":  req.Body,
+	var payload map[string]any
+	pushType := "alert"
+	if isSilentPushRequest(req) {
+		pushType = "background"
+		payload = map[string]any{
+			"aps": map[string]any{
+				"content-available": 1,
 			},
-			"sound": "default",
-		},
-		"hostId":     req.HostID,
-		"targetType": req.TargetType,
-		"targetId":   req.TargetID,
-		"eventType":  req.EventType,
+			"eventType":  silentEventType(req),
+			"silent":     true,
+			"spaceId":    req.SpaceID,
+			"hostId":     req.HostID,
+			"targetType": req.TargetType,
+			"targetId":   req.TargetID,
+			"syncKey":    req.SyncKey,
+		}
+	} else {
+		payload = map[string]any{
+			"aps": map[string]any{
+				"alert": map[string]string{
+					"title": req.Title,
+					"body":  req.Body,
+				},
+				"sound": "default",
+			},
+			"hostId":     req.HostID,
+			"targetType": req.TargetType,
+			"targetId":   req.TargetID,
+			"eventType":  req.EventType,
+		}
 	}
 	raw, _ := json.Marshal(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
@@ -464,7 +528,10 @@ func (d *PushDispatcher) sendAPNs(ctx context.Context, req connectproto.RelayPus
 	}
 	httpReq.Header.Set("Authorization", "bearer "+jwtStr)
 	httpReq.Header.Set("apns-topic", d.cfg.APNsBundleID)
-	httpReq.Header.Set("apns-push-type", "alert")
+	httpReq.Header.Set("apns-push-type", pushType)
+	if pushType == "background" {
+		httpReq.Header.Set("apns-priority", "5")
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := d.httpClient.Do(httpReq)
 	if err != nil {
@@ -517,9 +584,43 @@ func (d *PushDispatcher) getFCMBearer(ctx context.Context) (string, error) {
 		d.mu.Unlock()
 		return tok, nil
 	}
+	if flight := d.fcmInFlight; flight != nil {
+		d.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.token, flight.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	flight := &fcmTokenFlight{done: make(chan struct{})}
+	d.fcmInFlight = flight
 	sa := d.fcmSA
 	d.mu.Unlock()
 
+	tok, err := d.refreshFCMBearer(ctx, sa)
+
+	d.mu.Lock()
+	if err == nil {
+		d.fcmAccessToken = tok.accessToken
+		d.fcmTokenExpiry = tok.expiry
+	}
+	flight.token = tok.accessToken
+	flight.err = err
+	if d.fcmInFlight == flight {
+		d.fcmInFlight = nil
+	}
+	close(flight.done)
+	d.mu.Unlock()
+	return flight.token, flight.err
+}
+
+type fcmRefreshResult struct {
+	accessToken string
+	expiry      time.Time
+}
+
+func (d *PushDispatcher) refreshFCMBearer(ctx context.Context, sa *fcmServiceAccount) (fcmRefreshResult, error) {
 	now := time.Now().UTC()
 	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
 	claims, _ := json.Marshal(map[string]any{
@@ -533,7 +634,7 @@ func (d *PushDispatcher) getFCMBearer(ctx context.Context) (string, error) {
 	sum := sha256.Sum256([]byte(signingInput))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, sa.PrivateKey, crypto.SHA256, sum[:])
 	if err != nil {
-		return "", fmt.Errorf("sign fcm jwt: %w", err)
+		return fcmRefreshResult{}, fmt.Errorf("sign fcm jwt: %w", err)
 	}
 	assertion := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 
@@ -542,34 +643,33 @@ func (d *PushDispatcher) getFCMBearer(ctx context.Context) (string, error) {
 	form.Set("assertion", assertion)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sa.TokenURI, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return fcmRefreshResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("fcm oauth request: %w", err)
+		return fcmRefreshResult{}, fmt.Errorf("fcm oauth request: %w", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("fcm oauth http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fcmRefreshResult{}, fmt.Errorf("fcm oauth http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var tokResp struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &tokResp); err != nil || strings.TrimSpace(tokResp.AccessToken) == "" {
-		return "", fmt.Errorf("fcm oauth invalid response")
+		return fcmRefreshResult{}, fmt.Errorf("fcm oauth invalid response")
 	}
 	ttl := time.Duration(tokResp.ExpiresIn) * time.Second
 	if ttl <= 0 {
 		ttl = 55 * time.Minute
 	}
-	d.mu.Lock()
-	d.fcmAccessToken = tokResp.AccessToken
-	d.fcmTokenExpiry = now.Add(ttl)
-	d.mu.Unlock()
-	return tokResp.AccessToken, nil
+	return fcmRefreshResult{
+		accessToken: tokResp.AccessToken,
+		expiry:      now.Add(ttl),
+	}, nil
 }
 
 func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPushDispatchRequest) error {
@@ -580,32 +680,54 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 	if err != nil {
 		return err
 	}
-	androidNotif := map[string]string{
-		"channel_id": "starhelm_alerts_v1",
-		"sound":      "default",
-	}
-	// Tag by eventType+targetID so duplicate updates for the SAME task replace in-place while distinct tasks remain separate.
-	if req.EventType != "" && req.EventType != "test" && strings.TrimSpace(req.TargetID) != "" {
-		androidNotif["tag"] = req.EventType + ":" + strings.TrimSpace(req.TargetID)
-	}
-	payload := map[string]any{
-		"message": map[string]any{
-			"token": req.PushToken,
-			"notification": map[string]string{
-				"title": req.Title,
-				"body":  req.Body,
+	var payload map[string]any
+	if isSilentPushRequest(req) {
+		payload = map[string]any{
+			"message": map[string]any{
+				"token": req.PushToken,
+				"data": map[string]string{
+					"eventType":  silentEventType(req),
+					"silent":     "true",
+					"spaceId":    req.SpaceID,
+					"hostId":     req.HostID,
+					"targetType": req.TargetType,
+					"targetId":   req.TargetID,
+					"syncKey":    req.SyncKey,
+				},
+				"android": map[string]any{
+					"priority":     "HIGH",
+					"collapse_key": "starhelm_widget_sync",
+				},
 			},
-			"data": map[string]string{
-				"hostId":     req.HostID,
-				"targetType": req.TargetType,
-				"targetId":   req.TargetID,
-				"eventType":  req.EventType,
+		}
+	} else {
+		androidNotif := map[string]string{
+			"channel_id": "starhelm_alerts_v1",
+			"sound":      "default",
+		}
+		// Tag by eventType+targetID so duplicate updates for the SAME task replace in-place while distinct tasks remain separate.
+		if req.EventType != "" && req.EventType != "test" && strings.TrimSpace(req.TargetID) != "" {
+			androidNotif["tag"] = req.EventType + ":" + strings.TrimSpace(req.TargetID)
+		}
+		payload = map[string]any{
+			"message": map[string]any{
+				"token": req.PushToken,
+				"notification": map[string]string{
+					"title": req.Title,
+					"body":  req.Body,
+				},
+				"data": map[string]string{
+					"hostId":     req.HostID,
+					"targetType": req.TargetType,
+					"targetId":   req.TargetID,
+					"eventType":  req.EventType,
+				},
+				"android": map[string]any{
+					"priority":     "HIGH",
+					"notification": androidNotif,
+				},
 			},
-			"android": map[string]any{
-				"priority":     "HIGH",
-				"notification": androidNotif,
-			},
-		},
+		}
 	}
 	raw, _ := json.Marshal(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.FCMServerURL, bytes.NewReader(raw))
@@ -622,8 +744,9 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 300 {
 		snip := strings.TrimSpace(string(respBody))
-		if len(snip) > 260 {
-			snip = snip[:260] + "..."
+		if utf8.RuneCountInString(snip) > 260 {
+			runes := []rune(snip)
+			snip = string(runes[:260]) + "..."
 		}
 		if snip != "" {
 			return fmt.Errorf("fcm http %d: %s", resp.StatusCode, snip)
@@ -633,23 +756,200 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 	return nil
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isBlockedWebhookIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if addr.Is4() && cgnatPrefix.Contains(addr) {
+		return true
+	}
+	return false
+}
+
+func validateWebhookURL(ctx context.Context, u *url.URL, allowPrivate bool) error {
+	if u == nil {
+		return errors.New("webhook url is empty")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("webhook url scheme %q not allowed", u.Scheme)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("webhook url missing host")
+	}
+	if allowPrivate {
+		return nil
+	}
+	lowHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if lowHost == "localhost" ||
+		strings.HasSuffix(lowHost, ".localhost") ||
+		strings.HasSuffix(lowHost, ".local") ||
+		strings.HasSuffix(lowHost, ".internal") {
+		return fmt.Errorf("webhook target host %q is blocked", host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedWebhookIP(addr) {
+			return fmt.Errorf("webhook target IP %s is blocked", addr)
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return fmt.Errorf("resolve webhook host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("webhook host %q resolved to no addresses", host)
+	}
+	for _, addr := range ips {
+		if isBlockedWebhookIP(addr) {
+			return fmt.Errorf("webhook host %q resolved to blocked IP %s", host, addr)
+		}
+	}
+	return nil
+}
+
+func makeSSRFSafeDialContext(baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if baseDial == nil {
+		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = dialer.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if isBlockedWebhookIP(ip) {
+				return nil, fmt.Errorf("webhook target IP %s is blocked", ip)
+			}
+			return baseDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		var firstErr error
+		for _, ip := range ips {
+			if isBlockedWebhookIP(ip) {
+				return nil, fmt.Errorf("webhook host %q resolved to blocked IP %s", host, ip)
+			}
+		}
+		for _, ip := range ips {
+			conn, dialErr := baseDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			if firstErr == nil {
+				firstErr = dialErr
+			}
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, fmt.Errorf("webhook host %q resolved to no addresses", host)
+	}
+}
+
+func buildWebhookHTTPClient(cfg PushConfig, baseClient *http.Client) *http.Client {
+	if cfg.AllowPrivateWebhooks {
+		return baseClient
+	}
+	if cfg.HTTPClient != nil {
+		cp := *baseClient
+		switch origTr := cp.Transport.(type) {
+		case nil:
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.DialContext = makeSSRFSafeDialContext(tr.DialContext)
+			cp.Transport = tr
+		case *http.Transport:
+			tr := origTr.Clone()
+			tr.DialContext = makeSSRFSafeDialContext(tr.DialContext)
+			cp.Transport = tr
+		}
+		origCheckRedirect := cp.CheckRedirect
+		cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := validateWebhookURL(req.Context(), req.URL, false); err != nil {
+				return err
+			}
+			if origCheckRedirect != nil {
+				return origCheckRedirect(req, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		return &cp
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = makeSSRFSafeDialContext(nil)
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if err := validateWebhookURL(req.Context(), req.URL, false); err != nil {
+				return err
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
+}
+
+func detectWebhookProvider(u *url.URL) string {
+	if u == nil {
+		return "generic"
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	switch {
+	case host == "oapi.dingtalk.com" || strings.HasSuffix(host, ".oapi.dingtalk.com"):
+		return "dingtalk"
+	case host == "ntfy.sh" || strings.HasSuffix(host, ".ntfy.sh") || strings.HasPrefix(host, "ntfy."):
+		return "ntfy"
+	default:
+		return "generic"
+	}
+}
+
 func (d *PushDispatcher) sendWebhook(ctx context.Context, req connectproto.RelayPushDispatchRequest) error {
 	target := strings.TrimSpace(req.WebhookURL)
 	if target == "" {
 		return nil
 	}
-	low := strings.ToLower(target)
+	parsedURL, err := url.Parse(target)
+	if err != nil {
+		return fmt.Errorf("invalid webhook url: %w", err)
+	}
+	if err := validateWebhookURL(ctx, parsedURL, d.cfg.AllowPrivateWebhooks); err != nil {
+		return err
+	}
+	provider := detectWebhookProvider(parsedURL)
 	var bodyBytes []byte
 	contentType := "application/json"
-	switch {
-	case strings.Contains(low, "oapi.dingtalk.com"):
+	switch provider {
+	case "dingtalk":
 		bodyBytes, _ = json.Marshal(map[string]any{
 			"msgtype": "text",
 			"text": map[string]string{
 				"content": fmt.Sprintf("[StarHelm] %s\n%s", req.Title, req.Body),
 			},
 		})
-	case strings.Contains(low, "ntfy."):
+	case "ntfy":
 		bodyBytes = []byte(req.Body)
 		contentType = "text/plain; charset=utf-8"
 	default:
@@ -668,10 +968,14 @@ func (d *PushDispatcher) sendWebhook(ctx context.Context, req connectproto.Relay
 		return err
 	}
 	httpReq.Header.Set("Content-Type", contentType)
-	if strings.Contains(low, "ntfy.") {
+	if provider == "ntfy" {
 		httpReq.Header.Set("Title", req.Title)
 	}
-	resp, err := d.httpClient.Do(httpReq)
+	client := d.webhookClient
+	if client == nil {
+		client = d.httpClient
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return err
 	}

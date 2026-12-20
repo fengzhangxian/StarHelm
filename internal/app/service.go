@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -69,6 +70,77 @@ type Service struct {
 	updDownloadInstallFn func(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
 	updQuitFn            func()
 	syncStatusFn         func(ctx context.Context) *domain.SyncStatus
+	holidaysMu           sync.RWMutex
+	holidaysCache        map[string]string
+	holidaysLoaded       bool
+	holidaysVersion      atomic.Uint64
+}
+
+func listTasksForWidgetFast(ctx context.Context, st *store.Store, doneLimit int) ([]domain.Task, error) {
+	if q, ok := any(st).(interface {
+		ListTasksForWidget(context.Context, int) ([]domain.Task, error)
+	}); ok {
+		return q.ListTasksForWidget(ctx, doneLimit)
+	}
+	return st.ListTasksLight(ctx)
+}
+
+func listTasksByStatusesFast(ctx context.Context, st *store.Store, statuses ...domain.TaskStatus) ([]domain.Task, error) {
+	if q, ok := any(st).(interface {
+		ListTasksByStatuses(context.Context, ...domain.TaskStatus) ([]domain.Task, error)
+	}); ok {
+		return q.ListTasksByStatuses(ctx, statuses...)
+	}
+	return st.ListTasksLight(ctx)
+}
+
+func hasAnyTaskFast(ctx context.Context, st *store.Store) (bool, error) {
+	if q, ok := any(st).(interface {
+		HasAnyTask(context.Context) (bool, error)
+	}); ok {
+		return q.HasAnyTask(ctx)
+	}
+	tasks, err := listTasksForWidgetFast(ctx, st, 1)
+	if err != nil {
+		return false, err
+	}
+	return len(tasks) > 0, nil
+}
+
+func (s *Service) leanTaskDelta(ctx context.Context, taskID string, extra map[string]any) map[string]any {
+	out := make(map[string]any, len(extra)+2)
+	for k, v := range extra {
+		out[k] = v
+	}
+	if tk, err := s.sched.TaskDetail(ctx, taskID); err == nil && tk != nil {
+		out["task"] = tk
+	} else if tk2, err2 := s.store.GetTask(ctx, taskID); err2 == nil && tk2 != nil {
+		out["task"] = tk2
+	}
+	out["stateVersion"] = s.sched.CurrentStateVersion()
+	return out
+}
+
+func (s *Service) emitStateChanged() {
+	if s != nil && s.sched != nil {
+		s.sched.EmitStateChanged()
+		return
+	}
+	if s != nil && s.ctrl != nil {
+		s.ctrl.PushEvent("state:changed", nil)
+	}
+}
+
+// InvalidateCalendarHolidaysCache clears the in-memory statutory holidays cache so subsequent reads reload from KV.
+func (s *Service) InvalidateCalendarHolidaysCache() {
+	if s == nil {
+		return
+	}
+	s.holidaysMu.Lock()
+	s.holidaysCache = nil
+	s.holidaysLoaded = false
+	s.holidaysMu.Unlock()
+	s.holidaysVersion.Add(1)
 }
 
 func (s *Service) SetCodeReviewManager(m *codereview.Manager) {
@@ -81,6 +153,191 @@ func (s *Service) SetConnectManager(m *connect.Manager) {
 	s.codeReviewMu.Lock()
 	s.connect = m
 	s.codeReviewMu.Unlock()
+	s.wireWidgetRefreshHint(m)
+	s.wireBootstrapMetaProvider(m)
+}
+
+func (s *Service) currentCodeReviewManager() *codereview.Manager {
+	s.codeReviewMu.Lock()
+	m := s.codeReview
+	s.codeReviewMu.Unlock()
+	return m
+}
+
+func (s *Service) wireWidgetRefreshHint(conn *connect.Manager) {
+	if s == nil || s.sched == nil {
+		return
+	}
+	if conn == nil {
+		s.sched.SetWidgetRefreshHint(nil)
+		return
+	}
+	s.sched.SetWidgetRefreshHint(func(reason string) {
+		if wn, ok := any(conn).(interface {
+			NotifyWidgetRefresh(context.Context, string)
+		}); ok {
+			go wn.NotifyWidgetRefresh(context.Background(), reason)
+		}
+	})
+}
+
+func (s *Service) wireBootstrapMetaProvider(conn *connect.Manager) {
+	if s == nil || conn == nil {
+		return
+	}
+	conn.SetBootstrapMetaProvider(func(ctx context.Context) (connect.BootstrapMeta, error) {
+		var meta connect.BootstrapMeta
+		var cfg domain.AppSettings
+		if s.store != nil {
+			if loaded, err := s.store.LoadSettings(ctx); err == nil {
+				cfg = loaded
+				meta.Settings = cfg
+				meta.HasSettings = true
+			}
+		}
+		if s.sched != nil {
+			meta.Stations = s.sched.StationsForSnapshot(cfg)
+			meta.YunxiaoUserID, meta.YunxiaoUserName = s.sched.CachedYunxiaoUser()
+			if meta.HasSettings {
+				dwsSt := s.sched.GetDWSStatusFast(cfg)
+				meta.DWSStatus = &dwsSt
+			}
+		} else if meta.HasSettings {
+			dwsSt, _ := sources.GetCachedDWSStatus(cfg)
+			meta.DWSStatus = &dwsSt
+		}
+		if cr := s.currentCodeReviewManager(); cr != nil {
+			if st := cr.SummaryStats(ctx); st != nil {
+				meta.CodeReviewStats = st
+			}
+		}
+		return meta, nil
+	})
+}
+
+func (s *Service) forceLocalAbortRemoteTask(ctx context.Context, taskID string, targetStatus domain.TaskStatus, phase string) bool {
+	if s.store == nil || strings.TrimSpace(taskID) == "" {
+		return false
+	}
+	changed := false
+	_, _ = s.store.UpdateTask(ctx, strings.TrimSpace(taskID), func(cur *domain.Task) (bool, error) {
+		switch cur.Status {
+		case domain.StatusRunning, domain.StatusNeedsMe, domain.StatusQueued:
+			cur.Status = targetStatus
+			cur.OwnerHostID = ""
+			cur.OwnerHostName = ""
+			cur.ActiveRunID = ""
+			cur.ActiveCheckpoint = nil
+			if targetStatus == domain.StatusInbox {
+				cur.QueueOrder = 0
+				cur.Phase = ""
+			} else if phase != "" {
+				cur.Phase = phase
+			}
+			cur.UpdatedAt = time.Now().UTC()
+			changed = true
+			return true, nil
+		default:
+			if strings.TrimSpace(cur.OwnerHostID) != "" {
+				cur.OwnerHostID = ""
+				cur.OwnerHostName = ""
+				cur.ActiveRunID = ""
+				cur.UpdatedAt = time.Now().UTC()
+				changed = true
+				return true, nil
+			}
+			return false, nil
+		}
+	})
+	if changed {
+		if eng := s.currentSyncEngine(); eng != nil && eng.IsEnabled() {
+			eng.NotifyLocalWrite()
+		}
+		s.emitStateChanged()
+	}
+	return changed
+}
+
+func (s *Service) triggerFastPeerSyncPull() {
+	if eng := s.currentSyncEngine(); eng != nil && eng.IsEnabled() {
+		go func() {
+			sCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_ = eng.SyncOnce(sCtx)
+		}()
+	}
+}
+
+func (s *Service) snapshotAfterRemoteOwnerAction(ctx context.Context, taskID string, respData any, optimisticStatus domain.TaskStatus, clearOwner bool) (domain.Snapshot, error) {
+	s.triggerFastPeerSyncPull()
+	snap, err := s.sched.Snapshot(ctx)
+	if err != nil {
+		return snap, err
+	}
+	var remoteStatus domain.TaskStatus
+	var remotePhase, remoteSummary string
+	if mp, ok := respData.(map[string]any); ok {
+		if tMap, ok := mp["task"].(map[string]any); ok && tMap != nil {
+			if st, ok := tMap["st"].(string); ok && strings.TrimSpace(st) != "" {
+				remoteStatus = domain.TaskStatus(strings.TrimSpace(st))
+			} else if st, ok := tMap["status"].(string); ok && strings.TrimSpace(st) != "" {
+				remoteStatus = domain.TaskStatus(strings.TrimSpace(st))
+			}
+			if ph, ok := tMap["phase"].(string); ok {
+				remotePhase = ph
+			}
+			if sm, ok := tMap["summary"].(string); ok {
+				remoteSummary = sm
+			}
+		}
+	}
+	targetStatus := remoteStatus
+	if targetStatus == "" {
+		targetStatus = optimisticStatus
+	}
+	if targetStatus == "" {
+		return snap, nil
+	}
+	patched := false
+	for i := range snap.Tasks {
+		if snap.Tasks[i].ID != taskID {
+			continue
+		}
+		if snap.Tasks[i].Status != targetStatus {
+			snap.Tasks[i].Status = targetStatus
+			patched = true
+		}
+		if remotePhase != "" {
+			snap.Tasks[i].Phase = remotePhase
+		}
+		if remoteSummary != "" {
+			snap.Tasks[i].Summary = remoteSummary
+		}
+		if targetStatus != domain.StatusNeedsMe {
+			snap.Tasks[i].ActiveCheckpoint = nil
+		}
+		if clearOwner {
+			snap.Tasks[i].OwnerHostID = ""
+			snap.Tasks[i].OwnerHostName = ""
+			snap.Tasks[i].ActiveRunID = ""
+		}
+		break
+	}
+	if patched {
+		att := 0
+		used := 0
+		for _, t := range snap.Tasks {
+			if t.Status.OccupiesSlot() {
+				used++
+			}
+			if t.Status == domain.StatusNeedsMe || t.Status == domain.StatusReview {
+				att++
+			}
+		}
+		snap.UsedSlots = used
+		snap.AttentionCnt = att
+	}
+	return snap, nil
 }
 
 func (s *Service) SetSyncEngine(e *synceng.Engine) {
@@ -98,6 +355,14 @@ func (s *Service) ensureSyncEngine() *synceng.Engine {
 	s.syncEngine = synceng.NewEngine(synceng.EngineOptions{
 		Store: s.store,
 		EmitFn: func(ev string, payload any) {
+			if ev == "state:changed" {
+				s.InvalidateCalendarHolidaysCache()
+				s.emitStateChanged()
+				return
+			}
+			if ev == "sync:status" {
+				s.InvalidateCalendarHolidaysCache()
+			}
 			if s.ctrl != nil {
 				s.ctrl.PushEvent(ev, payload)
 			}
@@ -128,7 +393,10 @@ func (s *Service) ensureConnectManager() *connect.Manager {
 			}
 		},
 	})
-	return s.connect
+	conn := s.connect
+	s.wireWidgetRefreshHint(conn)
+	s.wireBootstrapMetaProvider(conn)
+	return conn
 }
 
 func (s *Service) ensureCodeReviewManager() *codereview.Manager {
@@ -450,14 +718,25 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if s.sched != nil {
 			s.sched.SetSplitMaxConcurrency(cfg.SplitMaxConcurrency)
 		}
-		if s.codeReview != nil {
-			s.codeReview.OnSettingsChanged()
+		prevSyncCreds := prevCfg.EffectiveSyncConfig().SyncCredentials
+		nextSyncCreds := cfg.EffectiveSyncConfig().SyncCredentials
+		if nextSyncCreds != prevSyncCreds {
+			s.store.SetSyncCredentialsEnabled(nextSyncCreds)
+			if nextSyncCreds {
+				_ = s.store.EmitCredentialsSyncOp(ctx)
+			}
 		}
-		if s.connect != nil {
-			s.connect.OnSettingsChanged(ctx)
+		if cr := s.currentCodeReviewManager(); cr != nil {
+			cr.OnSettingsChanged()
 		}
-		if s.syncEngine != nil {
-			_ = s.syncEngine.ReloadOptions(ctx)
+		if conn := s.currentConnectManager(); conn != nil {
+			conn.OnSettingsChanged(ctx)
+		}
+		if eng := s.currentSyncEngine(); eng != nil {
+			_ = eng.ReloadOptions(ctx)
+			if nextSyncCreds && !prevSyncCreds {
+				eng.NotifyLocalWrite()
+			}
 		}
 		if s.ctrl != nil {
 			if cfg.MinimizeToTray != prevCfg.MinimizeToTray || cfg.CloseToTray != prevCfg.CloseToTray {
@@ -559,6 +838,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if cfg.MaxConcurrency > prevCfg.MaxConcurrency {
 			go s.sched.PromoteQueue(context.Background())
 		}
+		s.sched.InvalidateDWSBinaryCache()
+		s.sched.BumpStateVersion()
 		return s.sched.Snapshot(ctx)
 
 	case "startDidaOAuth":
@@ -772,6 +1053,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil
 		})
 		s.invalidateSkillsCache()
+		s.sched.BumpStateVersion()
 		return s.sched.Snapshot(ctx)
 
 	case "pickDefaultWorkspace":
@@ -798,6 +1080,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		s.invalidateSkillsCache()
+		s.sched.BumpStateVersion()
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"path": norm, "snapshot": snap}, nil
 
@@ -839,6 +1122,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, err
 			}
 		}
+		s.sched.BumpStateVersion()
 		return s.sched.Snapshot(ctx)
 
 	case "removeRepo":
@@ -866,6 +1150,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		s.invalidateSkillsCache()
+		s.sched.BumpStateVersion()
 		return s.sched.Snapshot(ctx)
 
 	case "updateRepoMeta":
@@ -896,6 +1181,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		s.sched.BumpStateVersion()
 		return s.sched.Snapshot(ctx)
 
 	case "savePromptTemplates":
@@ -960,6 +1246,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}); err != nil {
 			return nil, err
 		}
+		s.sched.BumpStateVersion()
 		return s.sched.Snapshot(ctx)
 
 	case "togglePinTask":
@@ -1054,27 +1341,45 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return true, nil
 			}); uErr == nil && updated != nil {
 				created = updated
+				s.sched.BumpStateVersion()
 			}
 		}
 		if created != nil && (len(p.Tags) > 0 || strings.TrimSpace(p.RepoPath) != "") {
 			_, _ = s.sched.UpdateTaskMetaExtras(ctx, created.ID, p.Tags, strings.TrimSpace(p.RepoPath))
 		}
+		var createdAttachments []domain.Attachment
 		if created != nil {
 			for _, att := range p.Attachments {
 				if strings.TrimSpace(att.DataBase64) == "" {
 					continue
 				}
-				if _, aErr := s.sched.AttachBytes(ctx, created.ID, att, false); aErr != nil {
+				savedAtt, aErr := s.sched.AttachBytes(ctx, created.ID, att, false)
+				if aErr != nil {
 					return nil, aErr
 				}
+				createdAttachments = append(createdAttachments, savedAtt)
 			}
 			for _, absPath := range resolvedPaths {
-				if _, aErr := s.sched.AttachFileWithMode(ctx, created.ID, absPath, false); aErr != nil {
+				savedAtt, aErr := s.sched.AttachFileWithMode(ctx, created.ID, absPath, false)
+				if aErr != nil {
 					return nil, aErr
+				}
+				createdAttachments = append(createdAttachments, savedAtt)
+			}
+		}
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return snap, err
+		}
+		if created != nil && len(createdAttachments) > 0 {
+			for i := range snap.Tasks {
+				if snap.Tasks[i].ID == created.ID && len(snap.Tasks[i].Attachments) == 0 {
+					snap.Tasks[i].Attachments = createdAttachments
+					break
 				}
 			}
 		}
-		return s.sched.Snapshot(ctx)
+		return snap, nil
 
 	case "getTaskScreen":
 		var p struct {
@@ -1476,6 +1781,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Options     []string                 `json:"options"`
 			Answer      string                   `json:"answer"`
 			Attachments []domain.AttachmentInput `json:"attachments"`
+			Lean        bool                     `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1488,10 +1794,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				"answer":      p.Answer,
 				"attachments": p.Attachments,
 			}
-			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.replyCheckpoint", payload, 20*time.Second); err != nil {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.replyCheckpoint", payload, 20*time.Second)
+			if err != nil {
 				return nil, err
 			}
-			return s.sched.Snapshot(ctx)
+			return s.snapshotAfterRemoteOwnerAction(ctx, p.TaskID, resp.Data, domain.StatusRunning, false)
 		}
 		if len(p.Options) > 0 || len(p.Attachments) > 0 {
 			if err := s.sched.ReplyCheckpointRich(ctx, p.TaskID, p.Options, p.Answer, p.Attachments); err != nil {
@@ -1502,6 +1809,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, err
 			}
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
+		}
 		return s.sched.Snapshot(ctx)
 
 	case "sendSteer":
@@ -1511,6 +1821,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Attachments  []domain.AttachmentInput `json:"attachments"`
 			Immediate    bool                     `json:"immediate"`
 			ReturnDetail bool                     `json:"returnDetail"`
+			Lean         bool                     `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1522,13 +1833,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				"text":         p.Text,
 				"attachments":  p.Attachments,
 				"immediate":    p.Immediate,
-				"returnDetail": p.ReturnDetail,
+				"returnDetail": p.ReturnDetail || p.Lean,
 			}
 			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.sendSteer", payload, 20*time.Second)
 			if err != nil {
 				return nil, err
 			}
-			if p.ReturnDetail {
+			if p.ReturnDetail || p.Lean {
 				var tk any
 				if mp, ok := resp.Data.(map[string]any); ok {
 					tk = mp["task"]
@@ -1541,6 +1852,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return map[string]any{
 					"ok":             true,
 					"task":           tk,
+					"stateVersion":   s.sched.CurrentStateVersion(),
 					"remoteHostId":   remote.OwnerHostID,
 					"remoteHostName": remote.OwnerName,
 				}, nil
@@ -1556,9 +1868,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, err
 			}
 		}
-		if p.ReturnDetail {
+		if p.ReturnDetail || p.Lean {
 			tk, _ := s.sched.TaskDetail(ctx, p.TaskID)
-			return map[string]any{"ok": true, "task": tk}, nil
+			return map[string]any{"ok": true, "task": tk, "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -1568,6 +1880,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Text         string                   `json:"text"`
 			Attachments  []domain.AttachmentInput `json:"attachments"`
 			ReturnDetail bool                     `json:"returnDetail"`
+			Lean         bool                     `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1578,13 +1891,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				"syncKey":      remote.SyncKey,
 				"text":         p.Text,
 				"attachments":  p.Attachments,
-				"returnDetail": p.ReturnDetail,
+				"returnDetail": p.ReturnDetail || p.Lean,
 			}
 			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.enqueueMessage", payload, 20*time.Second)
 			if err != nil {
 				return nil, err
 			}
-			if p.ReturnDetail {
+			if p.ReturnDetail || p.Lean {
 				var tk any
 				if mp, ok := resp.Data.(map[string]any); ok {
 					tk = mp["task"]
@@ -1597,6 +1910,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return map[string]any{
 					"ok":             true,
 					"task":           tk,
+					"stateVersion":   s.sched.CurrentStateVersion(),
 					"remoteHostId":   remote.OwnerHostID,
 					"remoteHostName": remote.OwnerName,
 				}, nil
@@ -1606,9 +1920,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if _, err := s.sched.EnqueueMessage(ctx, p.TaskID, p.Text, p.Attachments); err != nil {
 			return nil, err
 		}
-		if p.ReturnDetail {
+		if p.ReturnDetail || p.Lean {
 			tk, _ := s.sched.TaskDetail(ctx, p.TaskID)
-			return map[string]any{"ok": true, "task": tk}, nil
+			return map[string]any{"ok": true, "task": tk, "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -1616,6 +1930,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID string `json:"taskId"`
 			MsgID  string `json:"msgId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1633,12 +1948,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if _, err := s.sched.RemoveQueuedMessage(ctx, p.TaskID, p.MsgID); err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
+		}
 		return s.sched.Snapshot(ctx)
 
 	case "sendQueuedMessageNow":
 		var p struct {
 			TaskID string `json:"taskId"`
 			MsgID  string `json:"msgId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1658,6 +1977,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := s.sched.SendQueuedMessageNow(tCtx, p.TaskID, p.MsgID); err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
+		}
 		return s.sched.Snapshot(ctx)
 
 	case "updateQueuedMessage":
@@ -1665,6 +1987,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID string `json:"taskId"`
 			MsgID  string `json:"msgId"`
 			Text   string `json:"text"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1683,12 +2006,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if _, err := s.sched.UpdateQueuedMessage(ctx, p.TaskID, p.MsgID, p.Text); err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
+		}
 		return s.sched.Snapshot(ctx)
 
 	case "reorderQueuedMessages":
 		var p struct {
 			TaskID     string   `json:"taskId"`
 			OrderedIDs []string `json:"orderedIds"`
+			Lean       bool     `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1706,11 +2033,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if _, err := s.sched.ReorderQueuedMessages(ctx, p.TaskID, p.OrderedIDs); err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
+		}
 		return s.sched.Snapshot(ctx)
 
 	case "cancelCurrentTurn":
 		var p struct {
 			TaskID string `json:"taskId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1746,6 +2077,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"mode": mode}), nil
+		}
 		snap, sErr := s.sched.Snapshot(ctx)
 		if sErr != nil {
 			return nil, sErr
@@ -1759,6 +2093,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			MimeType   string `json:"mimeType"`
 			DataBase64 string `json:"dataBase64"`
 			DeliverNow bool   `json:"deliverNow"`
+			Lean       bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1795,6 +2130,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": att}), nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"attachment": att, "snapshot": snap}, nil
 
@@ -1802,6 +2140,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID       string `json:"taskId"`
 			AttachmentID string `json:"attachmentId"`
+			Lean         bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -1809,6 +2148,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		att, err := s.sched.RemoveAttachment(ctx, p.TaskID, p.AttachmentID)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"removed": att}), nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"removed": att, "snapshot": snap}, nil
@@ -2373,6 +2715,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			ReplyToID      string `json:"replyToId"`
 			ReplyToAuthor  string `json:"replyToAuthor"`
 			ReplyToSnippet string `json:"replyToSnippet"`
+			Lean           bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2380,6 +2723,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		c, err := s.sched.AddTaskCommentWithReply(ctx, p.TaskID, p.Content, p.ReplyToID, p.ReplyToAuthor, p.ReplyToSnippet)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"comment": c}), nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"comment": c, "snapshot": snap}, nil
@@ -2389,6 +2735,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID    string `json:"taskId"`
 			CommentID string `json:"commentId"`
 			Content   string `json:"content"`
+			Lean      bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2397,6 +2744,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"comment": c, "remoteSynced": synced, "notice": notice}), nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"comment": c, "remoteSynced": synced, "notice": notice, "snapshot": snap}, nil
 
@@ -2404,6 +2754,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID    string `json:"taskId"`
 			CommentID string `json:"commentId"`
+			Lean      bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2411,6 +2762,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		synced, notice, err := s.sched.DeleteTaskComment(ctx, p.TaskID, p.CommentID)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"ok": true, "remoteSynced": synced, "notice": notice}), nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"ok": true, "remoteSynced": synced, "notice": notice, "snapshot": snap}, nil
@@ -2429,6 +2783,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			ReleaseNotes          string                       `json:"releaseNotes,omitempty"`
 			DirectProd            bool                         `json:"directProd,omitempty"`
 			MarkSourceReleasedIDs []string                     `json:"markSourceReleasedIds,omitempty"`
+			Lean                  bool                         `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -2465,6 +2820,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					}
 				}
 			}
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -3118,6 +3476,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID  string `json:"taskId"`
 			Name    string `json:"name"`
 			Content string `json:"content"`
+			Lean    bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3154,6 +3513,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": att}), nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"attachment": att, "snapshot": snap}, nil
 
@@ -3171,6 +3533,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			ReleaseNotes          string                       `json:"releaseNotes,omitempty"`
 			DirectProd            bool                         `json:"directProd,omitempty"`
 			MarkSourceReleasedIDs []string                     `json:"markSourceReleasedIds,omitempty"`
+			Lean                  bool                         `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3228,7 +3591,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					markedReleasedCount = int(mv)
 				}
 			}
-			snap, _ := s.sched.Snapshot(ctx)
+			snap, _ := s.snapshotAfterRemoteOwnerAction(ctx, p.TaskID, resp.Data, domain.StatusDone, true)
 			return map[string]any{
 				"hint":                hint,
 				"release":             releaseRec,
@@ -3281,6 +3644,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 			}
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{
+				"hint":                hint,
+				"release":             releaseRec,
+				"markedReleasedCount": markedReleasedCount,
+			}), nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{
 			"hint":                hint,
@@ -3309,6 +3679,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID    string           `json:"taskId"`
 			Feedback  string           `json:"feedback"`
 			StationID domain.StationID `json:"stationId"`
+			Lean      bool             `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3320,34 +3691,47 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				"feedback":  p.Feedback,
 				"stationId": p.StationID,
 			}
-			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.reviewRework", payload, 20*time.Second); err != nil {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.reviewRework", payload, 20*time.Second)
+			if err != nil {
 				return nil, err
 			}
-			return s.sched.Snapshot(ctx)
+			return s.snapshotAfterRemoteOwnerAction(ctx, p.TaskID, resp.Data, domain.StatusRunning, false)
 		}
 		if err := s.sched.ReviewRework(ctx, p.TaskID, p.Feedback, p.StationID); err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
 		}
 		return s.sched.Snapshot(ctx)
 
 	case "abortTask":
 		var p struct {
 			TaskID string `json:"taskId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
-			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.abortTask", map[string]any{
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.abortTask", map[string]any{
 				"taskId":  remote.TaskID,
 				"syncKey": remote.SyncKey,
-			}, 15*time.Second); err != nil {
+			}, 15*time.Second)
+			if err != nil {
+				if isPeerUnreachable(err) {
+					s.forceLocalAbortRemoteTask(ctx, p.TaskID, domain.StatusPaused, "已中止（原执行主机离线）")
+					return s.sched.Snapshot(ctx)
+				}
 				return nil, err
 			}
-			return s.sched.Snapshot(ctx)
+			return s.snapshotAfterRemoteOwnerAction(ctx, p.TaskID, resp.Data, domain.StatusPaused, true)
 		}
 		if err := s.sched.AbortTask(ctx, p.TaskID); err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -3356,6 +3740,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID     string   `json:"taskId"`
 			AddTaskIDs []string `json:"addTaskIds"`
 			Note       string   `json:"note"`
+			Lean       bool     `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3391,6 +3776,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"result": res}), nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"result": res, "snapshot": snap}, nil
 
@@ -3400,6 +3788,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			SubtaskID     string `json:"subtaskId"`
 			Note          string `json:"note"`
 			RevertChanges bool   `json:"revertChanges"`
+			Lean          bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3432,12 +3821,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"result": res}), nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"result": res, "snapshot": snap}, nil
 
 	case "resetTaskToInbox":
 		var p struct {
 			TaskID string `json:"taskId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -3446,26 +3839,38 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := s.sched.ResetTaskToInbox(ctx, p.TaskID); err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
+		}
 		return s.sched.Snapshot(ctx)
 
 	case "withdrawQueued":
 		var p struct {
 			TaskID string `json:"taskId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
-			if _, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.withdrawQueued", map[string]any{
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.withdrawQueued", map[string]any{
 				"taskId":  remote.TaskID,
 				"syncKey": remote.SyncKey,
-			}, 15*time.Second); err != nil {
+			}, 15*time.Second)
+			if err != nil {
+				if isPeerUnreachable(err) {
+					s.forceLocalAbortRemoteTask(ctx, p.TaskID, domain.StatusInbox, "")
+					return s.sched.Snapshot(ctx)
+				}
 				return nil, err
 			}
-			return s.sched.Snapshot(ctx)
+			return s.snapshotAfterRemoteOwnerAction(ctx, p.TaskID, resp.Data, domain.StatusInbox, true)
 		}
 		if err := s.sched.WithdrawQueued(ctx, p.TaskID); err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -3484,15 +3889,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "archiveTask":
 		var p struct {
 			TaskID string `json:"taskId"`
+			Lean   bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID) {
-			s.markRemoteAbortedLocally(ctx, p.TaskID)
+		remoteArchive, isRemoteArchive := s.resolveRemoteTaskOwner(ctx, p.TaskID)
+		if s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID) ||
+			(isRemoteArchive && remoteArchive != nil && remoteArchive.Task != nil &&
+				(remoteArchive.Task.Status == domain.StatusRunning || remoteArchive.Task.Status == domain.StatusNeedsMe || remoteArchive.Task.Status == domain.StatusQueued)) {
+			s.forceLocalAbortRemoteTask(ctx, p.TaskID, domain.StatusCancelled, "")
 		}
 		if err := s.sched.ArchiveTask(ctx, p.TaskID); err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -3508,16 +3920,31 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID     string `json:"taskId"`
 			SyncRemote bool   `json:"syncRemote"`
+			Lean       bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID) {
-			s.markRemoteAbortedLocally(ctx, p.TaskID)
+		remoteDel, isRemoteDel := s.resolveRemoteTaskOwner(ctx, p.TaskID)
+		if s.bestEffortAbortRemoteActiveTask(ctx, p.TaskID) ||
+			(isRemoteDel && remoteDel != nil && remoteDel.Task != nil &&
+				(remoteDel.Task.Status == domain.StatusRunning || remoteDel.Task.Status == domain.StatusNeedsMe || remoteDel.Task.Status == domain.StatusQueued)) {
+			s.forceLocalAbortRemoteTask(ctx, p.TaskID, domain.StatusCancelled, "")
 		}
 		remoteSynced, remoteWarn, err := s.sched.DeleteTaskWithOptions(ctx, p.TaskID, p.SyncRemote)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			res := map[string]any{
+				"deletedTaskId": p.TaskID,
+				"stateVersion":  s.sched.CurrentStateVersion(),
+			}
+			if p.SyncRemote {
+				res["remoteSynced"] = remoteSynced
+				res["remoteWarning"] = remoteWarn
+			}
+			return res, nil
 		}
 		snap, err := s.sched.Snapshot(ctx)
 		if err != nil {
@@ -3536,8 +3963,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		abortedSet := make(map[string]bool)
 		for _, abortedID := range s.bestEffortAbortRemoteActiveTasks(ctx, p.TaskIDs) {
-			s.markRemoteAbortedLocally(ctx, abortedID)
+			abortedSet[abortedID] = true
+			s.forceLocalAbortRemoteTask(ctx, abortedID, domain.StatusCancelled, "")
+		}
+		for _, tid := range p.TaskIDs {
+			tid = strings.TrimSpace(tid)
+			if tid == "" || abortedSet[tid] {
+				continue
+			}
+			if rem, ok := s.resolveRemoteTaskOwner(ctx, tid); ok && rem != nil && rem.Task != nil &&
+				(rem.Task.Status == domain.StatusRunning || rem.Task.Status == domain.StatusNeedsMe || rem.Task.Status == domain.StatusQueued) {
+				s.forceLocalAbortRemoteTask(ctx, tid, domain.StatusCancelled, "")
+			}
 		}
 		deleted, remoteSynced, errs, err := s.sched.DeleteTasksWithOptions(ctx, p.TaskIDs, p.SyncRemote)
 		if err != nil {
@@ -3637,12 +4076,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			TaskID       string `json:"taskId"`
 			TargetStatus string `json:"targetStatus"`
+			Lean         bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		if err := s.sched.UnarchiveTask(ctx, p.TaskID, p.TargetStatus); err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -4487,8 +4930,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			} else {
 				s.ctrl.CloseWidget()
 			}
-			s.ctrl.PushEvent("state:changed", nil)
 		}
+		s.emitStateChanged()
 		return map[string]any{"enabled": enabled, "config": wCfg}, nil
 
 	case "previewDesktopWidgetOpacity":
@@ -4603,18 +5046,42 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			wOpts := desktopWidgetOptionsFrom(wCfg, cfg.ColorMode)
 			wOpts.BoundsExplicit = (patch.X != nil && patch.Y != nil) || (patch.Width != nil && *patch.Width > 0) || (patch.Height != nil && *patch.Height > 0)
 			s.ctrl.ApplyWidgetOptions(wOpts)
-			if mainRelevantChanged {
-				s.ctrl.PushEvent("state:changed", nil)
-			}
+		}
+		if mainRelevantChanged {
+			s.emitStateChanged()
+		} else if s.sched != nil {
+			s.sched.BumpStateVersion()
 		}
 		return map[string]any{"config": wCfg}, nil
 
 	case "getDesktopWidgetState":
+		var p struct {
+			SinceVersion         uint64 `json:"sinceVersion"`
+			SinceHolidaysVersion uint64 `json:"sinceHolidaysVersion"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		curVer := uint64(0)
+		if s.sched != nil {
+			curVer = s.sched.CurrentStateVersion()
+		}
+		if s.store != nil {
+			curVer += s.store.MutationSeq()
+		}
+		holVer := s.holidaysVersion.Load() + 1
+		if p.SinceVersion > 0 && curVer > 0 && p.SinceVersion == curVer && p.SinceHolidaysVersion == holVer {
+			return map[string]any{
+				"unchanged":       true,
+				"stateVersion":    curVer,
+				"holidaysVersion": holVer,
+			}, nil
+		}
 		cfg, err := s.store.LoadSettings(ctx)
 		if err != nil {
 			return nil, err
 		}
-		lightTasks, err := s.store.ListTasksLight(ctx)
+		lightTasks, err := listTasksForWidgetFast(ctx, s.store, 50)
 		if err != nil {
 			return nil, err
 		}
@@ -4700,6 +5167,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			"defaultStationId": defaultStation,
 			"calendarHolidays": s.CalendarHolidays(ctx),
 			"tasks":            widgetTasks,
+			"stateVersion":     curVer,
+			"holidaysVersion":  holVer,
 		}, nil
 
 	case "getCalendarHolidays":
@@ -4813,7 +5282,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 			}
 		}
-		lightTasks, _ := s.store.ListTasksLight(ctx)
+		lightTasks, _ := listTasksByStatusesFast(ctx, s.store, domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe)
 		runningByStation := map[string]int{}
 		for _, t := range lightTasks {
 			if t.Status == domain.StatusRunning || t.Status == domain.StatusQueued || t.Status == domain.StatusNeedsMe {
@@ -5364,12 +5833,16 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			TaskID       string `json:"taskId"`
 			DependsOnID  string `json:"dependsOnId"`
 			AutoDispatch bool   `json:"autoDispatch"`
+			Lean         bool   `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		if _, err := s.sched.SetTaskDependency(ctx, p.TaskID, p.DependsOnID, p.AutoDispatch); err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, nil), nil
 		}
 		return s.sched.Snapshot(ctx)
 
@@ -5527,6 +6000,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Batch      string              `json:"batch"`
 			Notes      string              `json:"notes"`
 			DirectProd bool                `json:"directProd"`
+			Lean       bool                `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -5561,17 +6035,26 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if p.Lean {
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"release": rec}), nil
+		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"release": rec, "snapshot": snap}, nil
 
 	case "saveReleaseManifest":
-		var req domain.SaveReleaseManifestRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
+		var p struct {
+			domain.SaveReleaseManifestRequest
+			Lean bool `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		task, err := s.sched.SaveReleaseManifest(ctx, req)
+		task, err := s.sched.SaveReleaseManifest(ctx, p.SaveReleaseManifestRequest)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": task, "snapshot": snap}, nil
@@ -5768,13 +6251,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return s.sched.CheckReleaseDrift(ctx, req)
 
 	case "updateReleaseStep":
-		var req domain.UpdateReleaseStepRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
+		var p struct {
+			domain.UpdateReleaseStepRequest
+			Lean bool `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		task, err := s.sched.UpdateReleaseStep(ctx, req)
+		task, err := s.sched.UpdateReleaseStep(ctx, p.UpdateReleaseStepRequest)
 		if err != nil {
 			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": task, "snapshot": snap}, nil
@@ -5980,7 +6469,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		// For brand-new teammates finishing onboarding with zero tasks (including archived), seed 1 friendly role sample task.
 		if p.CompleteOnboarding {
-			if existing, lErr := s.store.ListTasksLight(ctx); lErr == nil && len(existing) == 0 {
+			if hasAny, lErr := hasAnyTaskFast(ctx, s.store); lErr == nil && !hasAny {
 				_ = s.store.SaveTask(ctx, domain.SampleTaskForRole(cfg.EffectiveRoleProfile()))
 			}
 		}
@@ -5989,6 +6478,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if (cfg.EffectiveFeatures().CLIStations != prevCLI) || (cfg.EffectiveFeatures().YunxiaoSource != prevYx) {
 			go s.sched.RefreshProbes(context.Background())
 		}
+		s.sched.BumpStateVersion()
 		return s.sched.Snapshot(ctx)
 
 	case "testCloudAI":
@@ -6404,6 +6894,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		s.InvalidateCalendarHolidaysCache()
+		s.emitStateChanged()
 		return map[string]any{"status": st}, nil
 
 	case "triggerSyncNow":
@@ -6411,6 +6903,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := eng.SyncOnce(ctx); err != nil {
 			return nil, err
 		}
+		s.InvalidateCalendarHolidaysCache()
 		return map[string]any{"status": eng.Status(ctx)}, nil
 
 	case "revokeSyncMember":
@@ -6527,11 +7020,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				_ = s.store.EmitCredentialsSyncOp(ctx)
 			}
 		}
-		if s.syncEngine != nil {
-			_ = s.syncEngine.ReloadOptions(ctx)
+		if eng := s.currentSyncEngine(); eng != nil {
+			_ = eng.ReloadOptions(ctx)
 			if p.Key == "syncCredentials" && p.Value {
-				s.syncEngine.NotifyLocalWrite()
+				eng.NotifyLocalWrite()
 			}
+		}
+		if s.sched != nil {
+			s.sched.BumpStateVersion()
 		}
 		return map[string]any{"status": s.ensureSyncEngine().Status(ctx)}, nil
 
@@ -6599,13 +7095,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if p.CompleteOnboarding {
-			if existing, lErr := s.store.ListTasksLight(ctx); lErr == nil && len(existing) == 0 {
+			if hasAny, lErr := hasAnyTaskFast(ctx, s.store); lErr == nil && !hasAny {
 				_ = s.store.SaveTask(ctx, domain.SampleTaskForRole(cfgImp.EffectiveRoleProfile()))
 			}
 		}
 		s.sched.RefreshCustomStationsFast(ctx)
 		go s.sched.RefreshProbes(context.Background())
 		go s.sched.ReconcileDingTalk(context.Background())
+		s.sched.BumpStateVersion()
 		snap, err := s.sched.Snapshot(ctx)
 		if err != nil {
 			return nil, err
@@ -7302,7 +7799,7 @@ func (s *Service) discoverLocalSkills(ctx context.Context) []localSkillEntry {
 
 func (s *Service) openWidgetDispatchPreflight(ctx context.Context, taskIDs []string, stationID string) map[string]any {
 	cfg, _ := s.store.LoadSettings(ctx)
-	lightTasks, _ := s.store.ListTasksLight(ctx)
+	lightTasks, _ := listTasksByStatusesFast(ctx, s.store, domain.StatusRunning, domain.StatusQueued, domain.StatusNeedsMe)
 	runningByStation := map[string]int{}
 	for _, t := range lightTasks {
 		if t.Status == domain.StatusRunning || t.Status == domain.StatusQueued || t.Status == domain.StatusNeedsMe {
@@ -7552,12 +8049,27 @@ func (s *Service) CalendarHolidays(ctx context.Context) map[string]string {
 	if s == nil || s.store == nil {
 		return holidays.BuiltinStatutoryDays()
 	}
-	raw, err := s.store.GetKV(ctx, holidays.KVKey)
-	if err != nil || strings.TrimSpace(raw) == "" {
-		return holidays.BuiltinStatutoryDays()
+	s.holidaysMu.RLock()
+	if s.holidaysLoaded && s.holidaysCache != nil {
+		cached := s.holidaysCache
+		s.holidaysMu.RUnlock()
+		return cached
 	}
-	doc := holidays.ParseCacheDocument(raw)
-	return holidays.EffectiveDays(&doc)
+	s.holidaysMu.RUnlock()
+
+	raw, err := s.store.GetKV(ctx, holidays.KVKey)
+	var days map[string]string
+	if err != nil || strings.TrimSpace(raw) == "" {
+		days = holidays.BuiltinStatutoryDays()
+	} else {
+		doc := holidays.ParseCacheDocument(raw)
+		days = holidays.EffectiveDays(&doc)
+	}
+	s.holidaysMu.Lock()
+	s.holidaysCache = days
+	s.holidaysLoaded = true
+	s.holidaysMu.Unlock()
+	return days
 }
 
 // RefreshCalendarHolidays fetches missing/stale statutory holiday schedules for the current and next year
@@ -7584,9 +8096,8 @@ func (s *Service) RefreshCalendarHolidays(ctx context.Context, force bool) (map[
 	if changed {
 		if b, mErr := json.Marshal(nextDoc); mErr == nil {
 			_ = s.store.SetKV(ctx, holidays.KVKey, string(b))
-			if s.ctrl != nil {
-				s.ctrl.PushEvent("state:changed", nil)
-			}
+			s.InvalidateCalendarHolidaysCache()
+			s.emitStateChanged()
 		}
 	}
 	return holidays.EffectiveDays(&nextDoc), changed, err

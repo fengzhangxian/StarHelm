@@ -6708,6 +6708,17 @@ func extractTranscriptWaitingQuestion(resumeCmd, taskID string, wantQIdx int) or
 	return extractTranscriptWaitingQuestionFromFile(candPath, wantQIdx)
 }
 
+type transcriptWaitingQCacheEntry struct {
+	size    int64
+	modUnix int64
+	result  orcaParsedQuestion
+}
+
+var (
+	transcriptWaitingQCacheMu sync.RWMutex
+	transcriptWaitingQCache   = map[string]transcriptWaitingQCacheEntry{}
+)
+
 // extractTranscriptWaitingQuestionFromFile reads the tail of a known Antigravity or Claude Code JSONL
 // transcript file (0-2ms) to recover full AI Markdown analysis and untruncated ask_question prompt/options.
 func extractTranscriptWaitingQuestionFromFile(candPath string, wantQIdx int) orcaParsedQuestion {
@@ -6720,6 +6731,22 @@ func extractTranscriptWaitingQuestionFromFile(candPath string, wantQIdx int) orc
 	if wantQIdx < 0 {
 		wantQIdx = 0
 	}
+	cacheKey := candPath + "\x00" + strconv.Itoa(wantQIdx)
+	var statSz, statMod int64
+	if fi, sErr := os.Stat(candPath); sErr == nil && !fi.IsDir() {
+		statSz = fi.Size()
+		statMod = fi.ModTime().UnixNano()
+		transcriptWaitingQCacheMu.RLock()
+		if ent, ok := transcriptWaitingQCache[cacheKey]; ok && ent.size == statSz && ent.modUnix == statMod {
+			cached := ent.result
+			if len(cached.Options) > 0 {
+				cached.Options = append([]string(nil), cached.Options...)
+			}
+			transcriptWaitingQCacheMu.RUnlock()
+			return cached
+		}
+		transcriptWaitingQCacheMu.RUnlock()
+	}
 	f, err := os.Open(candPath)
 	if err != nil {
 		return res
@@ -6727,11 +6754,15 @@ func extractTranscriptWaitingQuestionFromFile(candPath string, wantQIdx int) orc
 	defer f.Close()
 	const tailWindow = 512 * 1024
 	var r io.Reader = f
-	if fi, sErr := f.Stat(); sErr == nil && fi.Size() > tailWindow {
-		if _, seekErr := f.Seek(-tailWindow, io.SeekEnd); seekErr == nil {
-			br := bufio.NewReaderSize(f, 32*1024)
-			_, _ = br.ReadBytes('\n')
-			r = br
+	if fi, sErr := f.Stat(); sErr == nil {
+		statSz = fi.Size()
+		statMod = fi.ModTime().UnixNano()
+		if fi.Size() > tailWindow {
+			if _, seekErr := f.Seek(-tailWindow, io.SeekEnd); seekErr == nil {
+				br := bufio.NewReaderSize(f, 32*1024)
+				_, _ = br.ReadBytes('\n')
+				r = br
+			}
 		}
 	}
 	var lastAssistantTexts []string
@@ -6926,6 +6957,22 @@ func extractTranscriptWaitingQuestionFromFile(candPath string, wantQIdx int) orc
 		}
 		res.Options = lastOptions
 		res.MultiSelect = lastMulti
+	}
+	if statSz > 0 {
+		stored := res
+		if len(stored.Options) > 0 {
+			stored.Options = append([]string(nil), stored.Options...)
+		}
+		transcriptWaitingQCacheMu.Lock()
+		if len(transcriptWaitingQCache) >= 32 {
+			clear(transcriptWaitingQCache)
+		}
+		transcriptWaitingQCache[cacheKey] = transcriptWaitingQCacheEntry{
+			size:    statSz,
+			modUnix: statMod,
+			result:  stored,
+		}
+		transcriptWaitingQCacheMu.Unlock()
 	}
 	return res
 }
@@ -11296,6 +11343,102 @@ func stripOrcaExitedResumeNoticeLines(lines []string) []string {
 	return lines[:end]
 }
 
+// hasDupStartupPromptInHead checks with zero allocations whether head (<=4KB) contains >=2 `> `
+// prompt lines BEFORE the first assistant output line (so normal multi-turn transcripts stay on the O(1) fast path).
+func hasDupStartupPromptInHead(head string) bool {
+	if strings.Count(head, "\n> ") < 2 && !(strings.HasPrefix(strings.TrimLeft(head, " \t"), "> ") && strings.Contains(head, "\n> ")) {
+		return false
+	}
+	promptsBeforeAssist := 0
+	s := head
+	for len(s) > 0 {
+		var ln string
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			ln = s[:nl]
+			s = s[nl+1:]
+		} else {
+			ln = s
+			s = ""
+		}
+		tr := ln
+		if strings.IndexByte(tr, 0x1b) >= 0 {
+			tr = orcaAnsiRe.ReplaceAllString(tr, "")
+		}
+		tr = strings.TrimSpace(tr)
+		if tr == "" {
+			continue
+		}
+		if strings.HasPrefix(tr, "● ") || strings.HasPrefix(tr, "○ Thought") || strings.HasPrefix(tr, "▸ Thought") ||
+			strings.HasPrefix(tr, "▾ Thought") || strings.HasPrefix(tr, "✓ ") || strings.HasPrefix(tr, "✔ ") ||
+			strings.HasPrefix(tr, "```") || strings.Contains(tr, "Thought for ") {
+			return false
+		}
+		if strings.HasPrefix(tr, "> ") {
+			promptsBeforeAssist++
+			if promptsBeforeAssist >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasAdjacentDuplicatePrompt performs a zero-allocation scan checking whether the exact same
+// `> ...` or `❯ ...` prompt line repeats consecutively (separated only by blank lines).
+// Unlike `strings.Count(screen, "\n> ") >= 2`, this does NOT false-trigger on clean multi-turn transcripts.
+func hasAdjacentDuplicatePrompt(screen string) bool {
+	checkFrom := func(lineStart int) bool {
+		n := len(screen)
+		nl := strings.IndexByte(screen[lineStart:], '\n')
+		if nl < 0 {
+			return false
+		}
+		tr := strings.TrimSpace(screen[lineStart : lineStart+nl])
+		if len(tr) < 3 {
+			return false
+		}
+		p2 := lineStart + nl + 1
+		for p2 < n {
+			nl2 := strings.IndexByte(screen[p2:], '\n')
+			var ln2 string
+			if nl2 >= 0 {
+				ln2 = screen[p2 : p2+nl2]
+				p2 += nl2 + 1
+			} else {
+				ln2 = screen[p2:]
+				p2 = n
+			}
+			tr2 := strings.TrimSpace(ln2)
+			if tr2 == "" {
+				continue
+			}
+			return tr2 == tr
+		}
+		return false
+	}
+
+	if strings.HasPrefix(screen, "> ") || strings.HasPrefix(screen, "❯ ") {
+		if checkFrom(0) {
+			return true
+		}
+	}
+	for _, needle := range []string{"\n> ", "\n❯ "} {
+		pos := 0
+		for pos < len(screen) {
+			idx := strings.Index(screen[pos:], needle)
+			if idx < 0 {
+				break
+			}
+			lineStart := pos + idx + 1
+			if checkFrom(lineStart) {
+				return true
+			}
+			pos = lineStart + len(needle) - 1
+		}
+	}
+	return false
+}
+
 // CleanOrcaStartupPreamble performs an O(1) startup-window check and removes PowerShell/oh-my-posh/PSReadLine
 // redraw noise, duplicated startup boot banners, and trailing CLI exit-resume prompts from stored or streamed screens.
 func CleanOrcaStartupPreamble(screen string) string {
@@ -11330,14 +11473,13 @@ func CleanOrcaStartupPreamble(screen string) string {
 		strings.Count(head, "Claude Code") >= 2 ||
 		strings.Count(head, "OpenAI Codex") >= 2 ||
 		strings.Contains(head, "]750") ||
-		strings.Count(head, "\n> ") >= 2
+		hasDupStartupPromptInHead(head)
 	hasDupChecklist := strings.Count(screen, "steps ·") >= 2 || (strings.Count(screen, "⎿") >= 2 && strings.Contains(screen, "剩余 │"))
 	hasDupBlinking := strings.Count(screen, "(ctrl+o to expand)") >= 2 ||
 		strings.Count(screen, "Scheduling 1 timer") >= 2 ||
 		strings.Contains(screen, "Running command") ||
 		strings.Contains(screen, "Running (") ||
-		strings.Count(screen, "\n> ") >= 2 ||
-		strings.Count(screen, "\n❯ ") >= 2 ||
+		hasAdjacentDuplicatePrompt(screen) ||
 		strings.Contains(screen, "⋮ ") ||
 		strings.Contains(screen, "Question ") ||
 		strings.Contains(screen, "↑/↓ Navigate") ||

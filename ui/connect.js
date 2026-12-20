@@ -350,6 +350,14 @@
     });
   }
 
+  function isEditingInSettingsPane() {
+    const ae = document.activeElement;
+    if (!ae || !(ae instanceof HTMLElement)) return false;
+    if (!ae.closest('#settingsPane')) return false;
+    const tag = ae.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable;
+  }
+
   let initialized = false;
   window.StarHelmConnect = {
     init() {
@@ -360,6 +368,7 @@
     onBackendEvent() {
       refreshStatus().then(() => {
         if (document.getElementById('settingsModal')?.classList.contains('open') && C()?.ui?.settingsTab === 'connect') {
+          if (isEditingInSettingsPane()) return;
           window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
         }
       });

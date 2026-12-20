@@ -57,10 +57,11 @@
     addingFinding: null, // { itemId, severity, filePath, line, title, detail, suggestion }
     draftSaveTimers: {},
     dirtyDrafts: {}, // id -> { summary, findings }
-    diffCache: {},   // cacheKey -> diffPreview string
+    diffCache: {},   // cacheKey -> diffPreview string (bounded LRU, cap 16)
     diffLoadingKey: '',
     diffExpanded: {}, // id -> true when showing > DIFF_INITIAL_LINES
-    diffFileCache: {}, // itemKey::filePath -> { filePath, oldPath, newFile, deleted, renamed, added, deletedLines, diff, validLines }
+    diffFileCache: {}, // itemKey::filePath -> { filePath, oldPath, newFile, deleted, renamed, added, deletedLines, diff, validLines } (bounded LRU, cap 40)
+    parsedDiffCache: {}, // fKey::len -> parsed diff line descriptors (bounded LRU, cap 40)
     diffFileLoadingKey: '',
     diffFileError: {}, // fileCacheKey -> string
     diffFileExpanded: {}, // fileCacheKey -> true
@@ -105,11 +106,32 @@
     return `${item.id}:${item.reviewRound || 0}:${item.reviewedPatchSetId || ''}:${item.headCommitSha || ''}`;
   }
 
+  const DIFF_CACHE_CAP = 16;
+  const DIFF_FILE_CACHE_CAP = 40;
+
+  function lruSet(obj, key, val, cap) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) delete obj[key];
+    obj[key] = val;
+    const keys = Object.keys(obj);
+    while (keys.length > cap) {
+      delete obj[keys.shift()];
+    }
+  }
+
+  function lruGet(obj, key) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) return undefined;
+    const v = obj[key];
+    delete obj[key];
+    obj[key] = v;
+    return v;
+  }
+
   function getCachedDiff(item) {
     if (!item) return null;
     if (item.diffPreview && String(item.diffPreview).trim()) return item.diffPreview;
     const key = diffCacheKey(item);
-    return Object.prototype.hasOwnProperty.call(S.diffCache, key) ? S.diffCache[key] : null;
+    const val = lruGet(S.diffCache, key);
+    return val !== undefined ? val : null;
   }
 
   function relTime(iso) {
@@ -360,14 +382,14 @@
     try {
       const res = await C()?.callBackend?.('getCodeReviewFileDiff', { id: item.id, filePath });
       if (res?.file) {
-        S.diffFileCache[key] = res.file;
+        lruSet(S.diffFileCache, key, res.file, DIFF_FILE_CACHE_CAP);
       } else {
         throw new Error('未返回文件 Diff 内容');
       }
     } catch (err) {
       const fallbackDiff = extractSingleFileFromPreview(getCachedDiff(item), filePath);
       if (fallbackDiff) {
-        S.diffFileCache[key] = { filePath, diff: fallbackDiff, validLines: [] };
+        lruSet(S.diffFileCache, key, { filePath, diff: fallbackDiff, validLines: [] }, DIFF_FILE_CACHE_CAP);
       } else {
         S.diffFileError[key] = err?.message || String(err);
       }
@@ -400,9 +422,9 @@
       const res = await C()?.callBackend?.('getCodeReview', { id: item.id });
       const full = res?.item;
       const text = typeof full?.diffPreview === 'string' ? full.diffPreview : '';
-      S.diffCache[key] = text;
+      lruSet(S.diffCache, key, text, DIFF_CACHE_CAP);
     } catch (_) {
-      S.diffCache[key] = '';
+      lruSet(S.diffCache, key, '', DIFF_CACHE_CAP);
     } finally {
       if (S.diffLoadingKey === key) S.diffLoadingKey = '';
       if (isPanelActive() && S.detailTab === 'diff' && S.selectedId === item.id) {
@@ -765,6 +787,54 @@
       </div>`;
   }
 
+  function getParsedDiffLines(fKey, diffText) {
+    const cacheKey = `${fKey}::${diffText.length}`;
+    const cached = lruGet(S.parsedDiffCache, cacheKey);
+    if (cached) return cached;
+    const rawLines = diffText.split('\n');
+    const parsed = [];
+    let oldLineNo = 0;
+    let newLineNo = 0;
+    for (let i = 0; i < rawLines.length; i++) {
+      const ln = rawLines[i];
+      if (ln.startsWith('=== FILE:')) continue;
+      if (ln.startsWith('@@')) {
+        const hm = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(ln);
+        oldLineNo = hm ? Number(hm[1]) : 0;
+        newLineNo = hm ? Number(hm[2]) : 0;
+        parsed.push({ kind: 'hunk', raw: ln });
+        continue;
+      }
+      const m = /^L(\d+):\s?(.*)$/.exec(ln);
+      if (m) {
+        const lineNo = Number(m[1]);
+        newLineNo = lineNo + 1;
+        const code = m[2];
+        const isAdd = code.startsWith('+');
+        const isDel = code.startsWith('-');
+        if (!isAdd && oldLineNo > 0) oldLineNo++;
+        const { sign, rest } = splitDiffCodeSign(code);
+        parsed.push({ kind: 'lnum', lineNo, cls: isAdd ? ' is-add' : (isDel ? ' is-del' : ''), sign, rest });
+      } else if (/^\s+-/.test(ln) || ln.startsWith('-')) {
+        const trimmed = ln.replace(/^\s{1,7}(?=-)/, '');
+        const { sign, rest } = splitDiffCodeSign(trimmed);
+        const delLn = oldLineNo > 0 ? oldLineNo++ : '';
+        parsed.push({ kind: 'del', delLn, sign, rest });
+      } else if (ln.startsWith('+')) {
+        const lineNo = newLineNo > 0 ? newLineNo++ : 0;
+        const { sign, rest } = splitDiffCodeSign(ln);
+        parsed.push({ kind: 'add', lineNo, sign, rest });
+      } else {
+        if (oldLineNo > 0) oldLineNo++;
+        const lineNo = newLineNo > 0 ? newLineNo++ : 0;
+        const { sign, rest } = splitDiffCodeSign(ln);
+        parsed.push({ kind: 'ctx', lineNo, sign, rest });
+      }
+    }
+    lruSet(S.parsedDiffCache, cacheKey, parsed, DIFF_FILE_CACHE_CAP);
+    return parsed;
+  }
+
   function renderSingleFileDiffHTML(item, filePath, fileDiffObj, isWorking) {
     const fKey = diffFileCacheKey(item, filePath);
     if (!fileDiffObj) {
@@ -802,87 +872,40 @@
       ? S.inlineCommentDraft
       : null;
 
-    const allLines = diffText.split('\n').filter(ln => !ln.startsWith('=== FILE:'));
+    const allLines = getParsedDiffLines(fKey, diffText);
     const expanded = Boolean(S.diffFileExpanded[fKey]);
     const cap = expanded ? allLines.length : Math.min(allLines.length, 1500);
     const out = [];
+    const escFilePath = esc(filePath);
 
     if (unanchoredFindings.length) {
       out.push(`<div class="cr-diff-file-notes">${unanchoredFindings.map(x => renderInlineFindingHTML(x.f, x.fIdx, isWorking)).join('')}</div>`);
     }
 
-    let oldLineNo = 0;
-    let newLineNo = 0;
     for (let i = 0; i < cap; i++) {
-      const ln = allLines[i];
-      if (ln.startsWith('@@')) {
-        const hm = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(ln);
-        oldLineNo = hm ? Number(hm[1]) : 0;
-        newLineNo = hm ? Number(hm[2]) : 0;
-        out.push(`<div class="cr-diff-line is-hunk">${esc(ln)}</div>`);
+      const desc = allLines[i];
+      if (desc.kind === 'hunk') {
+        out.push(`<div class="cr-diff-line is-hunk">${esc(desc.raw)}</div>`);
         continue;
       }
-      const m = /^L(\d+):\s?(.*)$/.exec(ln);
-      if (m) {
-        const lineNo = Number(m[1]);
-        newLineNo = lineNo + 1;
-        const code = m[2];
-        const isAdd = code.startsWith('+');
-        const isDel = code.startsWith('-');
-        const cls = isAdd ? ' is-add' : (isDel ? ' is-del' : '');
-        if (!isAdd && oldLineNo > 0) oldLineNo++;
-        const { sign, rest } = splitDiffCodeSign(code);
-        const hasF = findingsByLine.has(lineNo);
-        const addBtn = !isWorking
-          ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${esc(filePath)}" title="在第 ${lineNo} 行添加评审意见">+</button>`
-          : '';
-        out.push(`<div class="cr-diff-line${cls}${hasF ? ' has-finding' : ''}" data-cr-diff-line="${lineNo}" data-cr-diff-file="${esc(filePath)}"><span class="cr-diff-ln">${addBtn}<span>${lineNo}</span></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
-        if (hasF) {
-          for (const entry of findingsByLine.get(lineNo)) {
-            out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
-          }
+      if (desc.kind === 'del') {
+        out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln is-old">${desc.delLn}</span><span class="cr-diff-sign">${esc(desc.sign)}</span><span class="cr-diff-code">${esc(desc.rest)}</span></div>`);
+        continue;
+      }
+      const lineNo = desc.lineNo;
+      const cls = desc.kind === 'lnum' ? desc.cls : (desc.kind === 'add' ? ' is-add' : '');
+      const hasF = lineNo > 0 && findingsByLine.has(lineNo);
+      const addBtn = !isWorking && lineNo > 0
+        ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${escFilePath}" title="在第 ${lineNo} 行添加评审意见">+</button>`
+        : '';
+      out.push(`<div class="cr-diff-line${cls}${hasF ? ' has-finding' : ''}"${lineNo > 0 ? ` data-cr-diff-line="${lineNo}" data-cr-diff-file="${escFilePath}"` : ''}><span class="cr-diff-ln">${addBtn}<span>${lineNo || ''}</span></span><span class="cr-diff-sign">${esc(desc.sign)}</span><span class="cr-diff-code">${esc(desc.rest)}</span></div>`);
+      if (hasF) {
+        for (const entry of findingsByLine.get(lineNo)) {
+          out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
         }
-        if (draft && draft.line === lineNo) {
-          out.push(renderInlineComposerHTML(draft));
-        }
-      } else if (/^\s+-/.test(ln) || ln.startsWith('-')) {
-        const trimmed = ln.replace(/^\s{1,7}(?=-)/, '');
-        const { sign, rest } = splitDiffCodeSign(trimmed);
-        const delLn = oldLineNo > 0 ? oldLineNo++ : '';
-        out.push(`<div class="cr-diff-line is-del"><span class="cr-diff-ln is-old">${delLn}</span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
-      } else if (ln.startsWith('+')) {
-        const lineNo = newLineNo > 0 ? newLineNo++ : 0;
-        const { sign, rest } = splitDiffCodeSign(ln);
-        const hasF = lineNo > 0 && findingsByLine.has(lineNo);
-        const addBtn = !isWorking && lineNo > 0
-          ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${esc(filePath)}" title="在第 ${lineNo} 行添加评审意见">+</button>`
-          : '';
-        out.push(`<div class="cr-diff-line is-add${hasF ? ' has-finding' : ''}"${lineNo > 0 ? ` data-cr-diff-line="${lineNo}" data-cr-diff-file="${esc(filePath)}"` : ''}><span class="cr-diff-ln">${addBtn}<span>${lineNo || ''}</span></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
-        if (hasF) {
-          for (const entry of findingsByLine.get(lineNo)) {
-            out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
-          }
-        }
-        if (draft && lineNo > 0 && draft.line === lineNo) {
-          out.push(renderInlineComposerHTML(draft));
-        }
-      } else {
-        if (oldLineNo > 0) oldLineNo++;
-        const lineNo = newLineNo > 0 ? newLineNo++ : 0;
-        const { sign, rest } = splitDiffCodeSign(ln);
-        const hasF = lineNo > 0 && findingsByLine.has(lineNo);
-        const addBtn = !isWorking && lineNo > 0
-          ? `<button type="button" class="cr-diff-add-btn" data-cr-open-line-comment="${lineNo}" data-cr-comment-file="${esc(filePath)}" title="在第 ${lineNo} 行添加评审意见">+</button>`
-          : '';
-        out.push(`<div class="cr-diff-line${hasF ? ' has-finding' : ''}"${lineNo > 0 ? ` data-cr-diff-line="${lineNo}" data-cr-diff-file="${esc(filePath)}"` : ''}><span class="cr-diff-ln">${addBtn}<span>${lineNo || ''}</span></span><span class="cr-diff-sign">${esc(sign)}</span><span class="cr-diff-code">${esc(rest)}</span></div>`);
-        if (hasF) {
-          for (const entry of findingsByLine.get(lineNo)) {
-            out.push(renderInlineFindingHTML(entry.f, entry.fIdx, isWorking));
-          }
-        }
-        if (draft && lineNo > 0 && draft.line === lineNo) {
-          out.push(renderInlineComposerHTML(draft));
-        }
+      }
+      if (draft && lineNo > 0 && draft.line === lineNo) {
+        out.push(renderInlineComposerHTML(draft));
       }
     }
     if (allLines.length > cap) {
@@ -896,13 +919,27 @@
     const reviewedSet = getReviewedFilesSet(item);
     const findings = Array.isArray(item?.findings) ? item.findings : [];
     const findingCountByFile = new Map();
+    const exactByNorm = new Map();
+    const normFiles = new Array(files.length);
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const xn = normDiffPath(f.path).toLowerCase();
+      exactByNorm.set(xn, f);
+      normFiles[i] = { f, xn };
+    }
     findings.forEach(f => {
       if (f.included === false || !f.filePath) return;
       const fn = normDiffPath(f.filePath).toLowerCase();
-      const hit = files.find(x => {
-        const xn = normDiffPath(x.path).toLowerCase();
-        return xn === fn || xn.endsWith('/' + fn) || fn.endsWith('/' + xn);
-      });
+      let hit = exactByNorm.get(fn);
+      if (!hit) {
+        for (let i = 0; i < normFiles.length; i++) {
+          const xn = normFiles[i].xn;
+          if (xn.endsWith('/' + fn) || fn.endsWith('/' + xn)) {
+            hit = normFiles[i].f;
+            break;
+          }
+        }
+      }
       if (hit) {
         findingCountByFile.set(hit.path, (findingCountByFile.get(hit.path) || 0) + 1);
       }
@@ -1082,6 +1119,66 @@
     return `<div class="cr-diff-box">${out.join('')}</div>`;
   }
 
+  function renderDecisionButtonsHTML(item) {
+    const core = C();
+    const cfgCR = core?.ui?.snap?.settings?.codeReview || {};
+    const findings = Array.isArray(item.findings) ? item.findings : [];
+    const includedCnt = findings.filter(f => f.included !== false).length;
+    const blockerCnt = findings.filter(f => f.included !== false && f.severity === 'blocker').length;
+    const isWorking = item.status === 'queued' || item.status === 'reviewing';
+    const canSubmit = !isWorking && item.status !== 'closed' && item.status !== 'passed';
+    if (isWorking) {
+      const stageTxt = item.progressText || item.stage || (item.status === 'reviewing' ? 'AI 正在只读分析改动…' : '等待空闲评审槽位…');
+      const batchTxt = item.totalBatches > 1 && !String(stageTxt).includes('批次') ? ` · 批次 ${Math.min(item.totalBatches, (item.completedBatches || 0) + 1)}/${item.totalBatches}` : '';
+      const startedIso = item.startedAt || item.updatedAt || '';
+      const elapsedTxt = item.status === 'reviewing' ? fmtElapsedFromISO(startedIso) : '';
+      return `
+        <div class="cr-live-card">
+          <div class="cr-live-card-top">
+            <span class="cr-spin-dot"></span>
+            <span class="cr-live-card-txt">${esc(stageTxt)}${esc(batchTxt)}</span>
+            ${elapsedTxt ? `<span class="cr-elapsed" data-cr-started-at="${esc(startedIso)}">${esc(elapsedTxt)}</span>` : ''}
+          </div>
+        </div>
+        <button type="button" class="btn cr-btn-block cr-stop-btn" data-cr-stop-review="${esc(item.id)}"${S.stoppingId === item.id ? ' disabled' : ''}>${S.stoppingId === item.id ? '停止中…' : '停止评审'}</button>`;
+    }
+    if (!canSubmit) {
+      return `<button type="button" class="btn cr-btn-block" data-cr-toggle-rerun="1">重新评审</button>`;
+    }
+    const hasIssues = includedCnt > 0;
+    const preferNotPass = cfgCR.issueAction === 'not_pass' && blockerCnt > 0;
+    if (item.status === 'draft_saved') {
+      return `
+        <button type="button" class="btn primary cr-btn-block" data-cr-submit="${preferNotPass ? 'NOT_PASS' : (hasIssues ? 'COMMENT_ONLY' : 'PASS')}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (hasIssues ? '正式发布草稿' : '确认通过 (PASS)')}</button>
+        <div class="cr-decision-row">
+          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
+          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+        </div>`;
+    }
+    if (item.status === 'failed') {
+      return `
+        <button type="button" class="btn primary cr-btn-block" data-cr-confirm-rerun="${esc(item.id)}">立即重试</button>
+        <div class="cr-decision-row">
+          <button type="button" class="btn" data-cr-toggle-rerun="1">加重点重评</button>
+          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>手动通过</button>
+        </div>`;
+    }
+    if (!hasIssues) {
+      return `
+        <button type="button" class="btn primary cr-btn-block" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : '通过 (PASS)'}</button>
+        <div class="cr-decision-row">
+          <button type="button" class="btn" data-cr-submit="COMMENT_ONLY"${S.submitting ? ' disabled' : ''}>仅发评论</button>
+          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+        </div>`;
+    }
+    return `
+      <button type="button" class="btn primary cr-btn-block" data-cr-submit="${preferNotPass ? 'NOT_PASS' : 'COMMENT_ONLY'}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (preferNotPass ? `不通过 (${includedCnt})` : `发布意见 (${includedCnt})`)}</button>
+      <div class="cr-decision-row">
+        <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
+        <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+      </div>`;
+  }
+
   function renderDetailHTML(item) {
     const core = C();
     if (!item) {
@@ -1111,58 +1208,7 @@
     const isSumEditing = Boolean(S.summaryEditing[item.id]) || (!isPublished && !isWorking);
     const shortSha = item.headCommitSha ? String(item.headCommitSha).slice(0, 7) : '';
 
-    const decisionButtonsHtml = (() => {
-      if (isWorking) {
-        const stageTxt = item.progressText || item.stage || (item.status === 'reviewing' ? 'AI 正在只读分析改动…' : '等待空闲评审槽位…');
-        const batchTxt = item.totalBatches > 1 && !String(stageTxt).includes('批次') ? ` · 批次 ${Math.min(item.totalBatches, (item.completedBatches || 0) + 1)}/${item.totalBatches}` : '';
-        const startedIso = item.startedAt || item.updatedAt || '';
-        const elapsedTxt = item.status === 'reviewing' ? fmtElapsedFromISO(startedIso) : '';
-        return `
-          <div class="cr-live-card">
-            <div class="cr-live-card-top">
-              <span class="cr-spin-dot"></span>
-              <span class="cr-live-card-txt">${esc(stageTxt)}${esc(batchTxt)}</span>
-              ${elapsedTxt ? `<span class="cr-elapsed" data-cr-started-at="${esc(startedIso)}">${esc(elapsedTxt)}</span>` : ''}
-            </div>
-          </div>
-          <button type="button" class="btn cr-btn-block cr-stop-btn" data-cr-stop-review="${esc(item.id)}"${S.stoppingId === item.id ? ' disabled' : ''}>${S.stoppingId === item.id ? '停止中…' : '停止评审'}</button>`;
-      }
-      if (!canSubmit) {
-        return `<button type="button" class="btn cr-btn-block" data-cr-toggle-rerun="1">重新评审</button>`;
-      }
-      const hasIssues = includedCnt > 0;
-      const preferNotPass = cfgCR.issueAction === 'not_pass' && blockerCnt > 0;
-      if (item.status === 'draft_saved') {
-        return `
-          <button type="button" class="btn primary cr-btn-block" data-cr-submit="${preferNotPass ? 'NOT_PASS' : (hasIssues ? 'COMMENT_ONLY' : 'PASS')}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (hasIssues ? '正式发布草稿' : '确认通过 (PASS)')}</button>
-          <div class="cr-decision-row">
-            <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
-            <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
-          </div>`;
-      }
-      if (item.status === 'failed') {
-        return `
-          <button type="button" class="btn primary cr-btn-block" data-cr-confirm-rerun="${esc(item.id)}">立即重试</button>
-          <div class="cr-decision-row">
-            <button type="button" class="btn" data-cr-toggle-rerun="1">加重点重评</button>
-            <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>手动通过</button>
-          </div>`;
-      }
-      if (!hasIssues) {
-        return `
-          <button type="button" class="btn primary cr-btn-block" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : '通过 (PASS)'}</button>
-          <div class="cr-decision-row">
-            <button type="button" class="btn" data-cr-submit="COMMENT_ONLY"${S.submitting ? ' disabled' : ''}>仅发评论</button>
-            <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
-          </div>`;
-      }
-      return `
-        <button type="button" class="btn primary cr-btn-block" data-cr-submit="${preferNotPass ? 'NOT_PASS' : 'COMMENT_ONLY'}"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : (preferNotPass ? `不通过 (${includedCnt})` : `发布意见 (${includedCnt})`)}</button>
-        <div class="cr-decision-row">
-          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
-          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
-        </div>`;
-    })();
+    const decisionButtonsHtml = renderDecisionButtonsHTML(item);
 
     const moreMenuHtml = S.menuOpenId === item.id ? `
       <div class="cr-more-menu" role="menu">
@@ -1515,6 +1561,89 @@
     if (listScroll) listScroll.innerHTML = renderListCardsHTML(list, sel);
     const cntEl = stage.querySelector('[data-cr-list-count]');
     if (cntEl) cntEl.textContent = `${list.length} 项`;
+  }
+
+  function patchInlineComposerInDOM() {
+    const box = document.querySelector('.cr-diff-box');
+    if (!box) return false;
+    box.querySelectorAll('[data-cr-inline-composer]').forEach(el => el.remove());
+    const draft = S.inlineCommentDraft;
+    if (!draft) return true;
+    const normDraft = normDiffPath(draft.filePath).toLowerCase();
+    const candidates = box.querySelectorAll(`.cr-diff-line[data-cr-diff-line="${draft.line}"]`);
+    let targetLineEl = null;
+    for (const el of candidates) {
+      const ef = normDiffPath(el.dataset.crDiffFile || '').toLowerCase();
+      if (!ef || ef === normDraft) { targetLineEl = el; break; }
+    }
+    if (!targetLineEl) return false;
+    let anchor = targetLineEl;
+    while (anchor.nextElementSibling && anchor.nextElementSibling.classList.contains('cr-diff-inline-finding')) {
+      anchor = anchor.nextElementSibling;
+    }
+    anchor.insertAdjacentHTML('afterend', renderInlineComposerHTML(draft));
+    return true;
+  }
+
+  function patchFileReviewedInDOM(cur, fp, isRev) {
+    const wb = document.querySelector('.cr-diff-workbench');
+    if (!wb) return false;
+    const { files, reviewedSet, visibleFiles } = buildDiffTreeData(cur);
+    const reviewedCount = files.filter(f => reviewedSet.has(normDiffPath(f.path))).length;
+    const progEl = wb.querySelector('.cr-diff-progress-txt');
+    if (progEl) {
+      progEl.innerHTML = `已审 <strong>${reviewedCount}</strong> / ${files.length}${cur.changedFiles > files.length ? `（共 ${cur.changedFiles}）` : ''}`;
+    }
+    if (S.diffFileFilter === 'unreviewed') {
+      updateDiffTreeDOM();
+    } else {
+      const row = wb.querySelector(`.cr-diff-tree-row[data-cr-select-diff-file="${CSS.escape(fp)}"]`);
+      if (row) {
+        row.classList.toggle('is-reviewed', isRev);
+        const chk = row.querySelector('[data-cr-toggle-file-reviewed]');
+        if (chk) {
+          chk.checked = isRev;
+          chk.title = isRev ? '取消已审标记' : '标记此文件已审';
+        }
+      }
+    }
+    const selPath = resolveDiffFileForItem(cur, S.selectedDiffFile[cur.id]);
+    const markBtn = wb.querySelector('[data-cr-mark-file-next]');
+    if (markBtn && selPath) {
+      const selRev = reviewedSet.has(normDiffPath(selPath));
+      const navList = visibleFiles.some(f => f.path === selPath) ? visibleFiles : files;
+      const navIdx = navList.findIndex(f => f.path === selPath);
+      const nextFile = navIdx >= 0 && navIdx < navList.length - 1 ? navList[navIdx + 1].path : '';
+      const nextUnreviewed = navList.find((f, idx) => idx > navIdx && !reviewedSet.has(normDiffPath(f.path)))
+        || navList.find(f => f.path !== selPath && !reviewedSet.has(normDiffPath(f.path)))
+        || files.find(f => f.path !== selPath && !reviewedSet.has(normDiffPath(f.path)));
+      markBtn.classList.toggle('is-reviewed-btn', selRev);
+      markBtn.classList.toggle('cr-mark-rev-btn', !selRev);
+      markBtn.dataset.crNextFile = nextUnreviewed ? nextUnreviewed.path : nextFile;
+      markBtn.textContent = selRev ? '✓ 已审' : (nextUnreviewed ? '已审 · 下一个' : '标记已审');
+    }
+    return true;
+  }
+
+  function patchFindingIncludedInDOM(cur, idx, included) {
+    const detailCol = document.querySelector('.cr-detail-col');
+    if (!detailCol) return false;
+    detailCol.querySelectorAll(`[data-cr-toggle-finding="${idx}"]`).forEach(chk => {
+      chk.checked = included;
+      const card = chk.closest('.cr-finding-card, .cr-diff-inline-finding');
+      if (card) card.classList.toggle('is-excluded', !included);
+    });
+    const findings = Array.isArray(cur.findings) ? cur.findings : [];
+    const includedCnt = findings.filter(f => f.included !== false).length;
+    const secLbl = detailCol.querySelector('.cr-findings-sec-hd .cr-section-lbl');
+    if (secLbl) secLbl.textContent = `问题明细${findings.length ? ` (${includedCnt}/${findings.length})` : ''}`;
+    if (S.detailTab === 'diff') updateDiffTreeDOM();
+    // Refresh only the decision buttons in the right aside (O(1), zero diff rebuild)
+    const decStack = detailCol.querySelector('.cr-decision-stack');
+    if (decStack) {
+      decStack.innerHTML = renderDecisionButtonsHTML(cur);
+    }
+    return true;
   }
 
   function updateDetailDOM() {
@@ -2249,8 +2378,10 @@
         e.stopPropagation();
         const cur = getSelectedItem();
         if (cur) {
-          setFileReviewed(cur, toggleFileRev.dataset.crToggleFileReviewed, Boolean(toggleFileRev.checked));
-          updateDetailDOM();
+          const fp = toggleFileRev.dataset.crToggleFileReviewed;
+          const isRev = Boolean(toggleFileRev.checked);
+          setFileReviewed(cur, fp, isRev);
+          if (!patchFileReviewedInDOM(cur, fp, isRev)) updateDetailDOM();
         }
         return;
       }
@@ -2327,21 +2458,30 @@
             title: '',
             suggestion: '',
           };
-          updateDetailDOM();
+          if (!patchInlineComposerInDOM()) updateDetailDOM();
           document.getElementById('crLineCommentTitle')?.focus();
         }
         return;
       }
       const icSev = t.closest('[data-cr-ic-sev]');
       if (icSev && S.inlineCommentDraft) {
-        S.inlineCommentDraft.severity = icSev.dataset.crIcSev === 'suggestion' ? 'suggestion' : 'blocker';
-        updateDetailDOM();
+        const nextSev = icSev.dataset.crIcSev === 'suggestion' ? 'suggestion' : 'blocker';
+        S.inlineCommentDraft.severity = nextSev;
+        const comp = icSev.closest('[data-cr-inline-composer]');
+        if (comp) {
+          comp.querySelectorAll('[data-cr-ic-sev]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.crIcSev === nextSev);
+          });
+        } else {
+          updateDetailDOM();
+        }
         document.getElementById('crLineCommentTitle')?.focus();
         return;
       }
       if (t.closest('[data-cr-cancel-line-comment]')) {
         S.inlineCommentDraft = null;
-        updateDetailDOM();
+        if (!patchInlineComposerInDOM()) updateDetailDOM();
+        flushPendingRefreshIfIdle();
         return;
       }
       if (t.closest('[data-cr-save-line-comment]') && S.inlineCommentDraft) {
@@ -2640,9 +2780,10 @@
         const cur = getSelectedItem();
         const idx = Number(t.dataset.crToggleFinding);
         if (cur?.findings?.[idx]) {
-          cur.findings[idx].included = Boolean(t.checked);
+          const inc = Boolean(t.checked);
+          cur.findings[idx].included = inc;
           scheduleDraftSave(cur);
-          updateDetailDOM();
+          if (!patchFindingIncludedInDOM(cur, idx, inc)) updateDetailDOM();
         }
       }
     });
@@ -2794,7 +2935,7 @@
       }
       if (e.key === 'Escape') {
         if (S.pendingConfirm) { S.pendingConfirm = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
-        if (S.inlineCommentDraft) { S.inlineCommentDraft = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
+        if (S.inlineCommentDraft) { S.inlineCommentDraft = null; if (!patchInlineComposerInDOM()) updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
         if (S.addingFinding) { S.addingFinding = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
         if (S.triggerOpen) { S.triggerOpen = false; rerenderIfActive(true); return; }
         if (S.rerunOpen) { S.rerunOpen = false; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }

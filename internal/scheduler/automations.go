@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"starhelm/internal/domain"
@@ -592,6 +591,7 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 	if err := s.store.SaveAutomation(ctx, rule); err != nil {
 		return domain.AutomationRule{}, err
 	}
+	s.InvalidateAutomationsCache()
 	s.pruneAutomationRunsForRule(ctx, rule)
 	s.emit("automation:changed", nil)
 	return rule, nil
@@ -602,6 +602,7 @@ func (s *Scheduler) DeleteAutomation(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	s.InvalidateAutomationsCache()
 	if len(taskIDs) > 0 && s.cleanupPrunedAutoTasks(ctx, taskIDs) {
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
@@ -624,6 +625,7 @@ func (s *Scheduler) ToggleAutomation(ctx context.Context, id string, enabled boo
 	if err := s.store.SaveAutomation(ctx, *rule); err != nil {
 		return domain.AutomationRule{}, err
 	}
+	s.InvalidateAutomationsCache()
 	s.emit("automation:changed", nil)
 	return *rule, nil
 }
@@ -784,22 +786,47 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	return run, nil
 }
 
-var lastAutoRetentionSweepUnix atomic.Int64
+// InvalidateAutomationsCache forces the next tickAutomations pass to reload rules from SQLite.
+func (s *Scheduler) InvalidateAutomationsCache() {
+	if s == nil {
+		return
+	}
+	s.automationsGen.Add(1)
+	s.automationsDirty.Store(true)
+	s.nextAutomationUnix.Store(0)
+}
 
 // tickAutomations evaluates all enabled time-based automation rules every 5 seconds in RunBackgroundLoops.
 func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 	if s.quitting.Load() || ctx.Err() != nil {
 		return
 	}
+	nowUTC := now.UTC()
+	nowUnix := nowUTC.Unix()
+	storeGen := s.store.AutomationCacheGen()
+	if !s.automationsDirty.Load() && s.automationsStoreGen.Load() == storeGen {
+		next := s.nextAutomationUnix.Load()
+		if next == -1 || (next > 0 && nowUnix < next) {
+			return
+		}
+	}
+	gen := s.automationsGen.Load()
+	expectedStoreGen := storeGen
 	rules, err := s.store.ListAutomations(ctx)
-	if err != nil || len(rules) == 0 {
+	if err != nil {
 		return
 	}
-	nowUTC := now.UTC()
+	if len(rules) == 0 {
+		if s.automationsGen.Load() == gen && s.store.AutomationCacheGen() == expectedStoreGen {
+			s.automationsStoreGen.Store(expectedStoreGen)
+			s.nextAutomationUnix.Store(-1)
+			s.automationsDirty.Store(false)
+		}
+		return
+	}
 	// Periodically enforce time-based retention (every 30 minutes) even for idle rules
-	nowUnix := nowUTC.Unix()
-	prevSweep := lastAutoRetentionSweepUnix.Load()
-	if nowUnix-prevSweep >= 1800 && lastAutoRetentionSweepUnix.CompareAndSwap(prevSweep, nowUnix) {
+	prevSweep := s.lastAutoRetentionSweepUnix.Load()
+	if nowUnix-prevSweep >= 1800 && s.lastAutoRetentionSweepUnix.CompareAndSwap(prevSweep, nowUnix) {
 		prunedAny := false
 		for _, r := range rules {
 			if r.MaxRetainRuns > 0 || r.MaxRetainDays > 0 {
@@ -812,11 +839,20 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			s.emit("automation:changed", nil)
 		}
 	}
+	var earliestNext int64
+	hasRetention := false
+	hadDeferredDueRule := false
 	for _, rule := range rules {
+		if rule.MaxRetainRuns > 0 || rule.MaxRetainDays > 0 {
+			hasRetention = true
+		}
 		if !rule.Enabled || rule.NextRunAt == nil || rule.NextRunAt.IsZero() {
 			continue
 		}
 		if nowUTC.Before(*rule.NextRunAt) {
+			if ts := rule.NextRunAt.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
+				earliestNext = ts
+			}
 			continue
 		}
 		ruleSyncKey := store.ComputeAutomationSyncKey(rule)
@@ -826,7 +862,18 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		if has, _ := s.store.HasWritebackKey(ctx, slotWBKey); has {
 			if nextRun, nErr := ComputeNextAutomationRun(rule, nowUTC); nErr == nil {
 				rule.NextRunAt = nextRun
-				_ = s.store.SaveAutomation(ctx, rule)
+				if s.store.SaveAutomation(ctx, rule) == nil {
+					expectedStoreGen++
+				} else {
+					hadDeferredDueRule = true
+				}
+				if nextRun != nil && !nextRun.IsZero() {
+					if ts := nextRun.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
+						earliestNext = ts
+					}
+				}
+			} else {
+				hadDeferredDueRule = true
 			}
 			continue
 		}
@@ -838,16 +885,27 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			leaseName := fmt.Sprintf("auto:%s:%s", ruleSyncKey, slotKey)
 			_, won, lErr := coord.AcquireLease(ctx, leaseName, rule.ID, 2*time.Minute)
 			if !won || lErr != nil {
+				hadDeferredDueRule = true
 				continue
 			}
 		}
 		// Advance NextRunAt immediately before async launch so the 5s ticker never double-fires!
 		nextRun, nErr := ComputeNextAutomationRun(rule, nowUTC)
 		if nErr != nil {
+			hadDeferredDueRule = true
 			continue
 		}
 		rule.NextRunAt = nextRun
-		_ = s.store.SaveAutomation(ctx, rule)
+		if s.store.SaveAutomation(ctx, rule) == nil {
+			expectedStoreGen++
+		} else {
+			hadDeferredDueRule = true
+		}
+		if nextRun != nil && !nextRun.IsZero() {
+			if ts := nextRun.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
+				earliestNext = ts
+			}
+		}
 		if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(ctx, rule) {
 			continue
 		}
@@ -858,6 +916,26 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			defer rCancel()
 			_, _ = s.RunAutomationNow(rCtx, rCopy.ID, rCopy.Trigger.Kind, "")
 		}()
+	}
+	if !hadDeferredDueRule && s.automationsGen.Load() == gen && s.store.AutomationCacheGen() == expectedStoreGen {
+		if hasRetention {
+			nextSweepAt := s.lastAutoRetentionSweepUnix.Load() + 1800
+			if nextSweepAt <= nowUnix {
+				nextSweepAt = nowUnix + 1800
+			}
+			if earliestNext == 0 || nextSweepAt < earliestNext {
+				earliestNext = nextSweepAt
+			}
+		}
+		if earliestNext == 0 {
+			s.nextAutomationUnix.Store(-1)
+		} else {
+			s.nextAutomationUnix.Store(earliestNext)
+		}
+		s.automationsStoreGen.Store(expectedStoreGen)
+		s.automationsDirty.Store(false)
+	} else if hadDeferredDueRule {
+		s.nextAutomationUnix.Store(0)
 	}
 }
 

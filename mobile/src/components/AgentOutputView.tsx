@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useMemo, useState } from 'react';
+import { FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassSpinner } from './LiquidGlass';
@@ -26,10 +26,18 @@ export function stripAnsi(raw: string): string {
   return stripAnsiLite(raw);
 }
 
+const DIFF_LINE_HEIGHT = 18;
+const diffKeyExtractor = (_: string, idx: number) => String(idx);
+const diffGetItemLayout = (_: ArrayLike<string> | null | undefined, index: number) => ({
+  length: DIFF_LINE_HEIGHT,
+  offset: DIFF_LINE_HEIGHT * index,
+  index,
+});
+
 /**
  * Color-coded unified Diff renderer with clean file headers and line highlights.
  */
-export function DiffCodeView({
+export const DiffCodeView = React.memo(function DiffCodeView({
   theme,
   diff,
   maxLines = 220,
@@ -39,9 +47,59 @@ export function DiffCodeView({
   maxLines?: number;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const lines = stripAnsi(diff).split('\n');
+  const lines = useMemo(() => stripAnsi(diff).split('\n'), [diff]);
   const truncated = !expanded && lines.length > maxLines;
-  const shown = truncated ? lines.slice(0, maxLines) : lines;
+  const shown = useMemo(() => (truncated ? lines.slice(0, maxLines) : lines), [truncated, lines, maxLines]);
+
+  const renderDiffLine = useCallback(
+    (ln: string, idx: number) => {
+      const isFile =
+        ln.startsWith('=== FILE:') ||
+        ln.startsWith('diff --git') ||
+        ln.startsWith('+++ ') ||
+        ln.startsWith('--- ');
+      const isHunk = ln.startsWith('@@');
+      const isAdd = !isFile && (ln.startsWith('+') || /^L\d+:\s*\+/.test(ln));
+      const isDel = !isFile && (ln.startsWith('-') || /^L\d+:\s*-/.test(ln) || /^\s+-/.test(ln));
+
+      return (
+        <Text
+          key={idx}
+          style={[
+            styles.diffLine,
+            {
+              color: isFile
+                ? theme.text1
+                : isHunk
+                  ? theme.accent
+                  : isAdd
+                    ? theme.ok
+                    : isDel
+                      ? theme.err
+                      : theme.text2,
+              fontWeight: isFile ? '700' : '400',
+              backgroundColor: isFile
+                ? theme.sub
+                : isAdd
+                  ? theme.okSoft
+                  : isDel
+                    ? theme.errSoft
+                    : 'transparent',
+            },
+          ]}
+          selectable
+        >
+          {ln || ' '}
+        </Text>
+      );
+    },
+    [theme],
+  );
+
+  const renderFlatItem = useCallback(
+    ({ item, index }: { item: string; index: number }) => renderDiffLine(item, index),
+    [renderDiffLine],
+  );
 
   return (
     <View
@@ -58,49 +116,24 @@ export function DiffCodeView({
         showsHorizontalScrollIndicator
         contentContainerStyle={{ minWidth: '100%' }}
       >
-        <View style={styles.diffInner}>
-          {shown.map((ln, idx) => {
-            const isFile =
-              ln.startsWith('=== FILE:') ||
-              ln.startsWith('diff --git') ||
-              ln.startsWith('+++ ') ||
-              ln.startsWith('--- ');
-            const isHunk = ln.startsWith('@@');
-            const isAdd = !isFile && (ln.startsWith('+') || /^L\d+:\s*\+/.test(ln));
-            const isDel = !isFile && (ln.startsWith('-') || /^L\d+:\s*-/.test(ln) || /^\s+-/.test(ln));
-
-            return (
-              <Text
-                key={idx}
-                style={[
-                  styles.diffLine,
-                  {
-                    color: isFile
-                      ? theme.text1
-                      : isHunk
-                        ? theme.accent
-                        : isAdd
-                          ? theme.ok
-                          : isDel
-                            ? theme.err
-                            : theme.text2,
-                    fontWeight: isFile ? '700' : '400',
-                    backgroundColor: isFile
-                      ? theme.sub
-                      : isAdd
-                        ? theme.okSoft
-                        : isDel
-                          ? theme.errSoft
-                          : 'transparent',
-                  },
-                ]}
-                selectable
-              >
-                {ln || ' '}
-              </Text>
-            );
-          })}
-        </View>
+        {shown.length > 80 ? (
+          <FlatList
+            data={shown}
+            keyExtractor={diffKeyExtractor}
+            renderItem={renderFlatItem}
+            getItemLayout={diffGetItemLayout}
+            initialNumToRender={40}
+            windowSize={5}
+            maxToRenderPerBatch={40}
+            nestedScrollEnabled
+            scrollEnabled={false}
+            contentContainerStyle={styles.diffInner}
+          />
+        ) : (
+          <View style={styles.diffInner}>
+            {shown.map((ln, idx) => renderDiffLine(ln, idx))}
+          </View>
+        )}
       </ScrollView>
       {truncated && (
         <Pressable
@@ -114,7 +147,7 @@ export function DiffCodeView({
       )}
     </View>
   );
-}
+});
 
 function compactStepIcon(step: CleanedStep): keyof typeof Ionicons.glyphMap {
   const k = (step.rawKind || '').toLowerCase();

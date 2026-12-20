@@ -61,12 +61,21 @@ type Scheduler struct {
 	splitRetryInFlight    sync.Map    // "parentID:childID" -> struct{} (prevents concurrent double-retry on Yunxiao)
 	autoDraftCancels      sync.Map    // requestID -> *draftCancelEntry (explicit cancellation for AI automation draft generation)
 	chatActive            sync.Map    // sessionID -> *chatRunState (active non-task AI chat turn)
-	chatSessionLocks      sync.Map    // sessionID -> *sync.Mutex (serializes per-session metadata/message/delete mutations)
+	chatLockMu            sync.Mutex  // guards ref-counted per-session chat locks (race-free DeleteChatSession)
+	chatLockEntries       map[string]*chatSessionLockEntry
+	lastAutoRetentionSweepUnix atomic.Int64
+	nextAutomationUnix         atomic.Int64
+	automationsGen             atomic.Uint64
+	automationsStoreGen        atomic.Uint64
+	automationsDirty           atomic.Bool
+	qrSearchMu                 sync.RWMutex
+	qrSearchCache              *qrSearchCorpusCache
 	syncInFlight          atomic.Bool
 	yxCommentSyncInFlight atomic.Bool
 	yxCommentLastRun      atomic.Int64
 	dwsProbeInFlight      atomic.Bool
 	dwsInstalling         atomic.Bool
+	dtReconcileInFlight   atomic.Bool
 	dtVoiceMu              sync.Mutex
 	dtVoiceLoaded          bool
 	dtVoiceSamples         []domain.DingTalkVoiceSample
@@ -80,16 +89,30 @@ type Scheduler struct {
 	dtVoiceSkipHistoryScan bool
 	initialSyncDone         atomic.Bool
 	hasPendingTaskSchedules atomic.Bool
+	nextScheduleUnix        atomic.Int64
+	scheduleGen             atomic.Uint64
 	taskSchedTickInFlight   atomic.Bool
 	activeCount             atomic.Int32
 	retentionDue            atomic.Int32
+	snapCacheGen            atomic.Uint64
+	dtContextHealOnce       sync.Once
+	snapCacheMu             sync.Mutex
+	snapCache               *snapshotCacheEntry
+	dashCacheMu             sync.Mutex
+	dashCache               *dashboardCacheEntry
+	dwsBinCacheMu           sync.Mutex
+	dwsBinCacheInput        string
+	dwsBinCachePath         string
+	dwsBinCacheAt           time.Time
 	privilegeNoticeFn     func() *domain.DesktopPrivilegeNotice
 	codeReviewStatsFn     func(context.Context) *domain.CodeReviewSummaryStats
 	connectStatusFn       func(context.Context) *domain.ConnectStatus
+	onWidgetRefreshHint   func(reason string)
 	syncCoord             domain.SyncCoordinator
 	taskLeases            map[string]*domain.SyncLeaseToken
 	taskLeaseCancels      map[string]context.CancelFunc
 	syncTaskRunLastPub    map[string]time.Time
+	syncTaskRunLastSig    map[string]string
 
 	mu                  sync.Mutex
 	sessions            map[string]agents.SessionHandle // taskID -> active session
@@ -194,6 +217,143 @@ type pendingTermScreenEmit struct {
 	replaceScreen bool
 }
 
+type snapshotCacheEntry struct {
+	stateVersion  uint64
+	storeSeq      uint64
+	cacheGen      uint64
+	focusedTaskID string
+	crSig         string
+	liveScrSig    string
+	hasRunning    bool
+	builtAt       time.Time
+	snap          domain.Snapshot
+}
+
+type dashboardCacheEntry struct {
+	stateVersion uint64
+	storeSeq     uint64
+	cacheGen     uint64
+	days         int
+	localDate    string
+	cachedAt     time.Time
+	stats        domain.DashboardStats
+}
+
+func listTasksByStatusesFast(ctx context.Context, st *store.Store, statuses ...domain.TaskStatus) ([]domain.Task, error) {
+	if q, ok := any(st).(interface {
+		ListTasksByStatuses(context.Context, ...domain.TaskStatus) ([]domain.Task, error)
+	}); ok {
+		return q.ListTasksByStatuses(ctx, statuses...)
+	}
+	return st.ListTasksLight(ctx)
+}
+
+func listOpenTasksBySourceFast(ctx context.Context, st *store.Store, src domain.SourceKind) ([]domain.Task, error) {
+	if q, ok := any(st).(interface {
+		ListOpenTasksBySource(context.Context, domain.SourceKind) ([]domain.Task, error)
+	}); ok {
+		return q.ListOpenTasksBySource(ctx, src)
+	}
+	return st.ListTasksLight(ctx)
+}
+
+func listStaleTerminalTasksFast(ctx context.Context, st *store.Store, cutoff time.Time) ([]domain.Task, error) {
+	if q, ok := any(st).(interface {
+		ListStaleTerminalTasks(context.Context, time.Time) ([]domain.Task, error)
+	}); ok {
+		return q.ListStaleTerminalTasks(ctx, cutoff)
+	}
+	return st.ListTasksLight(ctx)
+}
+
+func listTasksForSnapshotFast(ctx context.Context, st *store.Store, focusedTaskID string) ([]domain.Task, error) {
+	if q, ok := any(st).(interface {
+		ListTasksForSnapshot(context.Context, string) ([]domain.Task, error)
+	}); ok {
+		return q.ListTasksForSnapshot(ctx, focusedTaskID)
+	}
+	return st.ListTasks(ctx)
+}
+
+func hasQueuedTasksFast(ctx context.Context, st *store.Store) (bool, bool, error) {
+	if q, ok := any(st).(interface {
+		HasQueuedTasks(context.Context) (bool, error)
+	}); ok {
+		has, err := q.HasQueuedTasks(ctx)
+		return has, true, err
+	}
+	return true, false, nil
+}
+
+func codeReviewCountSig(st *domain.CodeReviewSummaryStats) string {
+	if st == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v:%d:%d:%d:%d:%d:%d:%v:%s",
+		st.Enabled, st.RunningCount, st.QueuedCount, st.PendingCount, st.PassedCount, st.IssuesCount, st.TotalCount, st.RateLimited, st.LastPollError)
+}
+
+func (s *Scheduler) liveScreenSigLocked() string {
+	if len(s.liveScreens) == 0 && len(s.livePickerScreens) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(64)
+	if len(s.liveScreens) > 0 {
+		keys := make([]string, 0, len(s.liveScreens))
+		for k := range s.liveScreens {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "s:%s:%d:%d;", k, len(s.liveScreens[k]), s.liveScreenRev[k])
+		}
+	}
+	if len(s.livePickerScreens) > 0 {
+		keys := make([]string, 0, len(s.livePickerScreens))
+		for k := range s.livePickerScreens {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "p:%s:%d;", k, len(s.livePickerScreens[k]))
+		}
+	}
+	return b.String()
+}
+
+func (s *Scheduler) cachedFindDWSBinary(preferred string) string {
+	pref := strings.TrimSpace(preferred)
+	now := time.Now()
+	s.dwsBinCacheMu.Lock()
+	if !s.dwsBinCacheAt.IsZero() && s.dwsBinCacheInput == pref && now.Sub(s.dwsBinCacheAt) < 5*time.Minute {
+		p := s.dwsBinCachePath
+		s.dwsBinCacheMu.Unlock()
+		return p
+	}
+	s.dwsBinCacheMu.Unlock()
+
+	found := sources.FindDWSBinary(pref)
+	s.dwsBinCacheMu.Lock()
+	s.dwsBinCacheInput = pref
+	s.dwsBinCachePath = found
+	s.dwsBinCacheAt = now
+	s.dwsBinCacheMu.Unlock()
+	return found
+}
+
+// InvalidateDWSBinaryCache clears the in-memory FindDWSBinary lookup cache.
+func (s *Scheduler) InvalidateDWSBinaryCache() {
+	if s == nil {
+		return
+	}
+	s.dwsBinCacheMu.Lock()
+	s.dwsBinCacheAt = time.Time{}
+	s.dwsBinCachePath = ""
+	s.dwsBinCacheInput = ""
+	s.dwsBinCacheMu.Unlock()
+}
+
 func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Registry, notifier Notifier, onChange func(string, any)) *Scheduler {
 	s := &Scheduler{
 		store:               st,
@@ -254,10 +414,12 @@ func New(st *store.Store, pr *probe.Prober, sy *sources.Syncer, reg *agents.Regi
 		taskLeases:           map[string]*domain.SyncLeaseToken{},
 		taskLeaseCancels:     map[string]context.CancelFunc{},
 		syncTaskRunLastPub:   map[string]time.Time{},
+		syncTaskRunLastSig:   map[string]string{},
 		StallThreshold:       10 * time.Minute,
 		NeedsMeTimeout:       30 * time.Minute,
 	}
 	s.hasPendingTaskSchedules.Store(true)
+	s.automationsDirty.Store(true)
 	s.dtWorker = newDingTalkWorker(s)
 	s.splitQueue = newSplitJobManager(s)
 	return s
@@ -437,17 +599,19 @@ func (s *Scheduler) backfillTaskProvenance(ctx context.Context) {
 	}
 	// Also heal any pre-fix legacy DingTalk tasks whose `上下文` accidentally carried a sibling task's message or `@other` chatter.
 	if cfg, cErr := s.store.LoadSettings(ctx); cErr == nil {
-		if healedIdx := sources.HealDingTalkTasksContext(tasks, cfg.DingTalkSelfAliases); len(healedIdx) > 0 {
-			for _, idx := range healedIdx {
-				healed := tasks[idx]
-				_, _ = s.store.UpdateTaskQuiet(ctx, healed.ID, func(cur *domain.Task) (bool, error) {
-					cur.Fields = healed.Fields
-					cur.Description = healed.Description
-					cur.SourceMedia = healed.SourceMedia
-					return true, nil
-				})
+		s.dtContextHealOnce.Do(func() {
+			if healedIdx := sources.HealDingTalkTasksContext(tasks, cfg.DingTalkSelfAliases); len(healedIdx) > 0 {
+				for _, idx := range healedIdx {
+					healed := tasks[idx]
+					_, _ = s.store.UpdateTaskQuiet(ctx, healed.ID, func(cur *domain.Task) (bool, error) {
+						cur.Fields = healed.Fields
+						cur.Description = healed.Description
+						cur.SourceMedia = healed.SourceMedia
+						return true, nil
+					})
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -984,7 +1148,7 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 		return
 	}
 	s.yxCommentLastRun.Store(time.Now().Unix())
-	tasks, err := s.store.ListTasksLight(ctx)
+	tasks, err := listOpenTasksBySourceFast(ctx, s.store, domain.SourceYunxiao)
 	if err != nil {
 		return
 	}
@@ -1047,6 +1211,21 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 			wasSeeded := s.yxCommentSeeded[t.ID]
 			s.yxCommentSeeded[t.ID] = true
 			s.mu.Unlock()
+
+			// Fast read-only pre-diff before opening a SQLite write transaction.
+			var prevRemotePre []domain.TaskComment
+			for _, c := range t.Comments {
+				if c.Source != "dingtalk_reply" {
+					prevRemotePre = append(prevRemotePre, c)
+				}
+			}
+			if !wasSeeded && len(prevRemotePre) == 0 {
+				if len(remote) == 0 {
+					return
+				}
+			} else if preChanged, _, _, _ := sources.DiffRemoteComments(prevRemotePre, remote); !preChanged {
+				return
+			}
 
 			var (
 				didChange bool
@@ -4770,12 +4949,14 @@ func (s *Scheduler) ReconcileDesktopSessions(ctx context.Context) {
 	defer func() {
 		s.desktopStartupReady.Store(true)
 		s.desktopReconciling.Store(false)
+		s.InvalidateSnapshotCache()
 		s.emit("state:changed", nil)
 	}()
 
 	needRetry := s.reconcileDesktopPass(ctx, true)
 	// Signal boot splash immediately after the fast first pass (~0.5–1.2s) so the UI enters directly into recovered states!
 	s.desktopStartupReady.Store(true)
+	s.InvalidateSnapshotCache()
 	s.emit("state:changed", nil)
 	if !needRetry {
 		return
@@ -4849,7 +5030,13 @@ func (s *Scheduler) settleUnreachableStartupDesktopTasks(ctx context.Context) {
 }
 
 func (s *Scheduler) reconcileDesktopPass(ctx context.Context, fastStartup bool) bool {
-	tasks, err := s.store.ListTasksLight(ctx)
+	tasks, err := listTasksByStatusesFast(ctx, s.store,
+		domain.StatusRunning,
+		domain.StatusNeedsMe,
+		domain.StatusPaused,
+		domain.StatusReview,
+		domain.StatusFailed,
+	)
 	if err != nil {
 		return false
 	}
@@ -5944,6 +6131,14 @@ func (s *Scheduler) SetConnectStatusProvider(fn func(context.Context) *domain.Co
 
 var errRemoteLeaseHeld = errors.New("task lease held by another host")
 
+// SetWidgetRefreshHint registers a callback invoked on task-mutating state events (state:changed / tasks:incoming)
+// so connected mobile home screen widgets receive a debounced silent refresh push.
+func (s *Scheduler) SetWidgetRefreshHint(fn func(reason string)) {
+	s.mu.Lock()
+	s.onWidgetRefreshHint = fn
+	s.mu.Unlock()
+}
+
 // SetSyncCoordinator wires the distributed multi-host sync coordinator into Scheduler.
 // When coord is nil or disabled, all multi-host guards are transparent no-ops.
 func (s *Scheduler) SetSyncCoordinator(coord domain.SyncCoordinator) {
@@ -6241,8 +6436,10 @@ func (s *Scheduler) publishTaskRunProjection(ctx context.Context, t domain.Task,
 		return
 	}
 	proj := s.buildTaskRunProjection(t, checkpointID, checkpointSummary)
+	sig := string(t.Status) + "|" + t.Phase
 	s.mu.Lock()
 	s.syncTaskRunLastPub[t.ID] = time.Now()
+	s.syncTaskRunLastSig[t.ID] = sig
 	s.mu.Unlock()
 	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -6260,7 +6457,7 @@ func (s *Scheduler) maybePublishTaskRunHeartbeat(ctx context.Context, taskID, ru
 		s.mu.Unlock()
 		return
 	}
-	if last := s.syncTaskRunLastPub[taskID]; !last.IsZero() && now.Sub(last) < 25*time.Second {
+	if last := s.syncTaskRunLastPub[taskID]; !last.IsZero() && now.Sub(last) < 90*time.Second {
 		s.mu.Unlock()
 		return
 	}
@@ -6340,7 +6537,14 @@ func (s *Scheduler) startTaskLeaseRenewal(taskID, runID string, tok *domain.Sync
 					continue
 				}
 				if meta, err := s.store.GetTaskMeta(tCtx, taskID); err == nil && meta != nil && meta.ActiveRunID == runID {
-					s.publishTaskRunProjection(tCtx, *meta, "", "")
+					sig := string(meta.Status) + "|" + meta.Phase
+					s.mu.Lock()
+					lastPub := s.syncTaskRunLastPub[taskID]
+					lastSig := s.syncTaskRunLastSig[taskID]
+					s.mu.Unlock()
+					if lastPub.IsZero() || lastSig != sig || time.Since(lastPub) >= 90*time.Second {
+						s.publishTaskRunProjection(tCtx, *meta, "", "")
+					}
 				}
 				tCancel()
 			}
@@ -6355,6 +6559,7 @@ func (s *Scheduler) releaseTaskLease(ctx context.Context, taskID string) {
 	tok := s.taskLeases[taskID]
 	delete(s.taskLeases, taskID)
 	delete(s.syncTaskRunLastPub, taskID)
+	delete(s.syncTaskRunLastSig, taskID)
 	coord := s.syncCoord
 	s.mu.Unlock()
 	if cancel != nil {
@@ -6619,6 +6824,7 @@ func (s *Scheduler) InstallDWS(ctx context.Context) (sources.DWSInstallResult, d
 		cfg.DWSPath = res.Path
 	}
 	sources.InvalidateDWSProbeCache()
+	s.InvalidateDWSBinaryCache()
 	st := sources.ProbeDWS(ctx, cfg)
 	s.RefreshProbes(ctx)
 	return res, st, nil
@@ -6712,12 +6918,18 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			dtMode = cfg.DingTalkMode
 			didaConfigured = sources.IsSourceConfigured(cfg, "dida365")
 			yxConfigured = sources.IsSourceConfigured(cfg, "yunxiao")
-			dtConfigured = (dtMode == "" || dtMode == "native_dws") && sources.FindDWSBinary(cfg.DWSPath) != ""
+			dtConfigured = (dtMode == "" || dtMode == "native_dws") && s.cachedFindDWSBinary(cfg.DWSPath) != ""
 			if cfg.RetentionDays >= 1 {
 				retentionDays = cfg.RetentionDays
 			}
 			if !s.dwsInstalling.Load() && (dtConfigured || s.dtWorker.Status(cfg).Running) {
-				s.dtWorker.Reconcile(ctx, cfg)
+				if s.dtReconcileInFlight.CompareAndSwap(false, true) {
+					cfgCopy := cfg
+					go func() {
+						defer s.dtReconcileInFlight.Store(false)
+						s.dtWorker.Reconcile(ctx, cfgCopy)
+					}()
+				}
 			}
 		}
 	}
@@ -6974,7 +7186,7 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 	}
 	s.mu.Unlock()
 
-	tasks, err := s.store.ListTasksLight(ctx)
+	tasks, err := listTasksByStatusesFast(ctx, s.store, domain.StatusRunning, domain.StatusNeedsMe)
 	if err != nil {
 		return
 	}
@@ -7119,6 +7331,84 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	// Capture StateVersion BEFORE reading DB so any concurrent mutation that happens during
 	// Snapshot bumps StateVersion higher and will never be skipped by UI deduplication.
 	snapVer := s.stateVersion.Load()
+	cacheGen := s.snapCacheGen.Load()
+	storeSeq := s.store.MutationSeq()
+	s.mu.Lock()
+	focusedID := s.focusedTaskID
+	liveScrSig := s.liveScreenSigLocked()
+	privFn := s.privilegeNoticeFn
+	crStatsFn := s.codeReviewStatsFn
+	connStatusFn := s.connectStatusFn
+	syncCoordSnap := s.syncCoord
+	s.mu.Unlock()
+
+	var crStats *domain.CodeReviewSummaryStats
+	if crStatsFn != nil {
+		crStats = crStatsFn(ctx)
+	}
+	crSig := codeReviewCountSig(crStats)
+	if snapVer > 0 || storeSeq > 0 {
+		s.snapCacheMu.Lock()
+		cached := s.snapCache
+		s.snapCacheMu.Unlock()
+		if cached != nil &&
+			cached.stateVersion == snapVer &&
+			cached.storeSeq == storeSeq &&
+			cached.cacheGen == cacheGen &&
+			cached.focusedTaskID == focusedID &&
+			cached.crSig == crSig &&
+			cached.liveScrSig == liveScrSig &&
+			(!cached.hasRunning || time.Since(cached.builtAt) < time.Second) {
+			out := cached.snap
+			// Shallow-clone Tasks slice so callers (e.g. optimistic remote patching) never mutate the cached backing array.
+			out.Tasks = append([]domain.Task(nil), cached.snap.Tasks...)
+			// Refresh live in-memory runtime metadata (zero task-table SQLite I/O) so Snapshot never serves stale status.
+			out.Stations = s.StationsForSnapshot(out.Settings)
+			s.mu.Lock()
+			srcs := append([]domain.SourceStatus(nil), s.sourceStatus...)
+			jobs := append([]domain.DingTalkJobHealth(nil), s.dingTalkJobs...)
+			s.mu.Unlock()
+			if srcs == nil {
+				srcs = []domain.SourceStatus{}
+			}
+			if jobs == nil {
+				jobs = []domain.DingTalkJobHealth{}
+			}
+			dwsSt := s.GetDWSStatusFast(out.Settings)
+			dtRuntime := s.dtWorker.Status(out.Settings)
+			dtIssues := evaluateDingTalkHealthIssues(out.Settings, dwsSt, dtRuntime, out.Stations)
+			dtRuntime.Issues = dtIssues
+			out.Sources = syncDingTalkSourceStatus(srcs, out.Settings, dwsSt, dtRuntime, dtIssues)
+			out.DingTalkJobs = jobs
+			out.DingTalkRuntime = dtRuntime
+			out.DWSStatus = &dwsSt
+			dtVoiceProf := s.GetDingTalkVoiceProfile(ctx)
+			out.DingTalkVoiceProfile = &dtVoiceProf
+			if privFn != nil {
+				out.PrivilegeNotice = privFn()
+			} else {
+				out.PrivilegeNotice = nil
+			}
+			if connStatusFn != nil {
+				out.ConnectStatus = connStatusFn(ctx)
+			} else {
+				out.ConnectStatus = nil
+			}
+			if syncCoordSnap != nil {
+				out.SyncStatus = syncCoordSnap.Status(ctx)
+			} else {
+				out.SyncStatus = nil
+			}
+			out.YunxiaoUserID, out.YunxiaoUserName = s.CachedYunxiaoUser()
+			out.InDND = IsInDND(out.Settings, time.Now())
+			out.RetentionDue = int(s.retentionDue.Load())
+			out.StartupRecovering = !s.desktopStartupReady.Load() && s.hasPendingDesktopRecovery(out.Tasks)
+			out.CodeReviewStats = crStats
+			out.SplitJobs = s.ListSplitJobSummaries()
+			return out, nil
+		}
+	}
+
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil {
 		return domain.Snapshot{}, err
@@ -7179,7 +7469,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		cfg.MCPServers = maskedMCP
 	}
 
-	tasks, err := s.store.ListTasks(ctx)
+	tasks, err := listTasksForSnapshotFast(ctx, s.store, focusedID)
 	if err == nil && len(tasks) > 0 {
 		s.backfillActiveDeployTasks(ctx, tasks)
 	}
@@ -7188,6 +7478,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 	}
 	now := time.Now().UTC()
 	used, attn := 0, 0
+	hasRunning := false
 	s.mu.Lock()
 	// Preserve dockOnly & line-delta trackers across routine Snapshot() calls (frontend preserves _liveMainHash/_screenSeq
 	// on matching screens and auto-recovers via getTaskScreen on mismatch; window restore clears explicitly via ClearSentScreenHashes).
@@ -7200,7 +7491,21 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		pickerCopy[k] = v
 	}
 	s.mu.Unlock()
-	sources.HealDingTalkTasksContext(tasks, cfg.DingTalkSelfAliases)
+	// Run legacy DingTalk context healing at most once per process (normally already done in Bootstrap)
+	// and persist healed rows so routine Snapshot() calls do 0 O(M^2) context healing.
+	s.dtContextHealOnce.Do(func() {
+		if healedIdx := sources.HealDingTalkTasksContext(tasks, cfg.DingTalkSelfAliases); len(healedIdx) > 0 {
+			for _, idx := range healedIdx {
+				healed := tasks[idx]
+				_, _ = s.store.UpdateTaskQuiet(ctx, healed.ID, func(cur *domain.Task) (bool, error) {
+					cur.Fields = healed.Fields
+					cur.Description = healed.Description
+					cur.SourceMedia = healed.SourceMedia
+					return true, nil
+				})
+			}
+		}
+	})
 	for i := range tasks {
 		if tasks[i].Status == domain.StatusArchived {
 			tasks[i].LiveScreen = ""
@@ -7212,10 +7517,13 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		} else if tasks[i].LiveScreen != "" {
 			tasks[i].LiveScreen = agents.CleanOrcaStartupPreamble(tasks[i].LiveScreen)
 		}
-		if tasks[i].Status == domain.StatusRunning && tasks[i].StartedAt != nil {
-			delta := int(now.Sub(*tasks[i].StartedAt).Seconds())
-			if delta > 0 {
-				tasks[i].ElapsedSec += delta
+		if tasks[i].Status == domain.StatusRunning {
+			hasRunning = true
+			if tasks[i].StartedAt != nil {
+				delta := int(now.Sub(*tasks[i].StartedAt).Seconds())
+				if delta > 0 {
+					tasks[i].ElapsedSec += delta
+				}
 			}
 		}
 		if tasks[i].Status.OccupiesSlot() {
@@ -7226,11 +7534,103 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 		}
 	}
 	s.activeCount.Store(int32(used))
+	stations := s.StationsForSnapshot(cfg)
 	s.mu.Lock()
-	stations := append([]domain.StationProbe(nil), s.stations...)
 	srcs := append([]domain.SourceStatus(nil), s.sourceStatus...)
 	jobs := append([]domain.DingTalkJobHealth(nil), s.dingTalkJobs...)
 	s.mu.Unlock()
+
+	dwsSt := s.GetDWSStatusFast(cfg)
+	if tasks == nil {
+		tasks = []domain.Task{}
+	}
+	if stations == nil {
+		stations = []domain.StationProbe{}
+	}
+	if srcs == nil {
+		srcs = []domain.SourceStatus{}
+	}
+	if jobs == nil {
+		jobs = []domain.DingTalkJobHealth{}
+	}
+	dtRuntime := s.dtWorker.Status(cfg)
+	dtIssues := evaluateDingTalkHealthIssues(cfg, dwsSt, dtRuntime, stations)
+	dtRuntime.Issues = dtIssues
+	srcs = syncDingTalkSourceStatus(srcs, cfg, dwsSt, dtRuntime, dtIssues)
+
+	var privNotice *domain.DesktopPrivilegeNotice
+	if privFn != nil {
+		privNotice = privFn()
+	}
+	var connStatus *domain.ConnectStatus
+	if connStatusFn != nil {
+		connStatus = connStatusFn(ctx)
+	}
+
+	yxUID, yxUName := "", ""
+	if s.syncer != nil {
+		yxUID, yxUName = s.syncer.CachedYunxiaoUser()
+	}
+
+	var syncStatus *domain.SyncStatus
+	if syncCoordSnap != nil {
+		syncStatus = syncCoordSnap.Status(ctx)
+	}
+	dtVoiceProf := s.GetDingTalkVoiceProfile(ctx)
+	snap := domain.Snapshot{
+		Tasks:                tasks,
+		Stations:             stations,
+		Sources:              srcs,
+		DingTalkJobs:         jobs,
+		DingTalkRuntime:      dtRuntime,
+		DingTalkVoiceProfile: &dtVoiceProf,
+		DWSStatus:            &dwsSt,
+		PrivilegeNotice:      privNotice,
+		Settings:             cfg,
+		UsedSlots:            used,
+		MaxSlots:             cfg.MaxConcurrency,
+		AttentionCnt:         attn,
+		InDND:                IsInDND(cfg, time.Now()),
+		RetentionDue:         int(s.retentionDue.Load()),
+		StartupRecovering:    !s.desktopStartupReady.Load() && s.hasPendingDesktopRecovery(tasks),
+		YunxiaoUserID:        yxUID,
+		YunxiaoUserName:      yxUName,
+		CodeReviewStats:      crStats,
+		ConnectStatus:        connStatus,
+		SyncStatus:           syncStatus,
+		SplitJobs:            s.ListSplitJobSummaries(),
+		StateVersion:         snapVer,
+	}
+	if (snapVer > 0 || storeSeq > 0) && s.stateVersion.Load() == snapVer && s.store.MutationSeq() == storeSeq && s.snapCacheGen.Load() == cacheGen {
+		cachedSnap := snap
+		cachedSnap.Tasks = append([]domain.Task(nil), snap.Tasks...)
+		s.snapCacheMu.Lock()
+		s.snapCache = &snapshotCacheEntry{
+			stateVersion:  snapVer,
+			storeSeq:      storeSeq,
+			cacheGen:      cacheGen,
+			focusedTaskID: focusedID,
+			crSig:         crSig,
+			liveScrSig:    liveScrSig,
+			hasRunning:    hasRunning,
+			builtAt:       time.Now(),
+			snap:          cachedSnap,
+		}
+		s.snapCacheMu.Unlock()
+	}
+	return snap, nil
+}
+
+// StationsForSnapshot returns the station list with built-in placeholders and CloudAIStation fallback
+// matching Snapshot() semantics so mobile bootstrap and desktop snapshot stay identical.
+func (s *Scheduler) StationsForSnapshot(cfg domain.AppSettings) []domain.StationProbe {
+	if s == nil {
+		return []domain.StationProbe{}
+	}
+	s.mu.Lock()
+	stations := append([]domain.StationProbe(nil), s.stations...)
+	s.mu.Unlock()
+	effFeats := cfg.EffectiveFeatures()
 	hasBuiltIn := false
 	for _, st := range stations {
 		if !st.IsCustom {
@@ -7271,9 +7671,17 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 			}
 		}
 	}
+	if stations == nil {
+		stations = []domain.StationProbe{}
+	}
+	return stations
+}
 
+// GetDWSStatusFast returns the cached DWS status immediately (even when TTL expired) and
+// asynchronously triggers a single-flight background ProbeDWS refresh when stale.
+func (s *Scheduler) GetDWSStatusFast(cfg domain.AppSettings) domain.DWSStatus {
 	dwsSt, dwsFresh := sources.GetCachedDWSStatus(cfg)
-	if !dwsFresh && s.dwsProbeInFlight.CompareAndSwap(false, true) {
+	if !dwsFresh && s != nil && s.dwsProbeInFlight.CompareAndSwap(false, true) {
 		cfgCopy := cfg
 		go func() {
 			defer s.dwsProbeInFlight.Store(false)
@@ -7283,78 +7691,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 			s.emit("state:changed", nil)
 		}()
 	}
-	if tasks == nil {
-		tasks = []domain.Task{}
-	}
-	if stations == nil {
-		stations = []domain.StationProbe{}
-	}
-	if srcs == nil {
-		srcs = []domain.SourceStatus{}
-	}
-	if jobs == nil {
-		jobs = []domain.DingTalkJobHealth{}
-	}
-	dtRuntime := s.dtWorker.Status(cfg)
-	dtIssues := evaluateDingTalkHealthIssues(cfg, dwsSt, dtRuntime, stations)
-	dtRuntime.Issues = dtIssues
-	srcs = syncDingTalkSourceStatus(srcs, cfg, dwsSt, dtRuntime, dtIssues)
-
-	s.mu.Lock()
-	privFn := s.privilegeNoticeFn
-	crStatsFn := s.codeReviewStatsFn
-	connStatusFn := s.connectStatusFn
-	s.mu.Unlock()
-	var privNotice *domain.DesktopPrivilegeNotice
-	if privFn != nil {
-		privNotice = privFn()
-	}
-	var crStats *domain.CodeReviewSummaryStats
-	if crStatsFn != nil {
-		crStats = crStatsFn(ctx)
-	}
-	var connStatus *domain.ConnectStatus
-	if connStatusFn != nil {
-		connStatus = connStatusFn(ctx)
-	}
-
-	yxUID, yxUName := "", ""
-	if s.syncer != nil {
-		yxUID, yxUName = s.syncer.CachedYunxiaoUser()
-	}
-
-	var syncStatus *domain.SyncStatus
-	s.mu.Lock()
-	syncCoordSnap := s.syncCoord
-	s.mu.Unlock()
-	if syncCoordSnap != nil {
-		syncStatus = syncCoordSnap.Status(ctx)
-	}
-	dtVoiceProf := s.GetDingTalkVoiceProfile(ctx)
-	return domain.Snapshot{
-		Tasks:                tasks,
-		Stations:             stations,
-		Sources:              srcs,
-		DingTalkJobs:         jobs,
-		DingTalkRuntime:      dtRuntime,
-		DingTalkVoiceProfile: &dtVoiceProf,
-		DWSStatus:            &dwsSt,
-		PrivilegeNotice:   privNotice,
-		Settings:          cfg,
-		UsedSlots:         used,
-		MaxSlots:          cfg.MaxConcurrency,
-		AttentionCnt:      attn,
-		InDND:             IsInDND(cfg, time.Now()),
-		RetentionDue:      int(s.retentionDue.Load()),
-		StartupRecovering: !s.desktopStartupReady.Load() && s.hasPendingDesktopRecovery(tasks),
-		YunxiaoUserID:     yxUID,
-		YunxiaoUserName:   yxUName,
-		CodeReviewStats:   crStats,
-		ConnectStatus:     connStatus,
-		SyncStatus:        syncStatus,
-		SplitJobs:         s.ListSplitJobSummaries(),
-		StateVersion:      snapVer,
-	}, nil
+	return dwsSt
 }
 
 func hasUsableDingTalkAIEngine(cfg domain.AppSettings, stations []domain.StationProbe) bool {
@@ -8107,11 +8444,14 @@ func (s *Scheduler) PromoteQueue(ctx context.Context) {
 }
 
 func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
+	if hasQ, supported, err := hasQueuedTasksFast(ctx, s.store); err == nil && supported && !hasQ {
+		return
+	}
 	cfg, err := s.store.LoadSettings(ctx)
 	if err != nil {
 		return
 	}
-	tasks, err := s.store.ListTasksLight(ctx)
+	tasks, err := listTasksByStatusesFast(ctx, s.store, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusQueued)
 	if err != nil {
 		return
 	}
@@ -10437,13 +10777,14 @@ func (s *Scheduler) drainIdleQueuedTasks(ctx context.Context) {
 	if s.quitting.Load() || ctx.Err() != nil {
 		return
 	}
-	tasks, err := s.store.ListTasksLight(ctx)
+	tasks, err := listTasksByStatusesFast(ctx, s.store, domain.StatusReview)
 	if err != nil {
 		return
 	}
+	anyDrained := false
 	for _, t := range tasks {
 		if ctx.Err() != nil || s.quitting.Load() {
-			return
+			break
 		}
 		if s.isTargetedToOtherHost(t.TargetHostID) || s.isOwnedByOtherHost(t.OwnerHostID) {
 			continue
@@ -10452,9 +10793,12 @@ func (s *Scheduler) drainIdleQueuedTasks(ctx context.Context) {
 			continue
 		}
 		if s.tryTriggerAutoDrainQueued(ctx, t.ID, false) {
-			s.refreshTrayBadge(ctx)
-			s.emit("state:changed", nil)
+			anyDrained = true
 		}
+	}
+	if anyDrained {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
 	}
 }
 
@@ -12722,11 +13066,11 @@ func (s *Scheduler) AutoArchiveStaleHistory(ctx context.Context, now time.Time) 
 	if err != nil || cfg.AutoArchiveDays <= 0 {
 		return 0
 	}
-	tasks, err := s.store.ListTasksLight(ctx)
+	cutoff := now.Add(-time.Duration(cfg.AutoArchiveDays) * 24 * time.Hour)
+	tasks, err := listStaleTerminalTasksFast(ctx, s.store, cutoff)
 	if err != nil {
 		return 0
 	}
-	cutoff := now.Add(-time.Duration(cfg.AutoArchiveDays) * 24 * time.Hour)
 	archived := 0
 	for _, t := range tasks {
 		if t.Status != domain.StatusDone && t.Status != domain.StatusFailed && t.Status != domain.StatusCancelled {
@@ -13245,20 +13589,65 @@ func freezeElapsed(t *domain.Task, now time.Time) {
 	}
 }
 
+// CachedYunxiaoUser returns the cached Yunxiao user ID and display name without triggering network calls.
+func (s *Scheduler) CachedYunxiaoUser() (string, string) {
+	if s == nil || s.syncer == nil {
+		return "", ""
+	}
+	return s.syncer.CachedYunxiaoUser()
+}
+
 // CurrentStateVersion returns the current monotonic state version for lean delta deduplication.
 func (s *Scheduler) CurrentStateVersion() uint64 {
 	return s.stateVersion.Load()
 }
 
+// EmitStateChanged bumps stateVersion and broadcasts a versioned state:changed event.
+func (s *Scheduler) EmitStateChanged() {
+	if s == nil {
+		return
+	}
+	s.emit("state:changed", nil)
+}
+
+// BumpStateVersion advances stateVersion and invalidates Snapshot/Dashboard caches without emitting an event.
+func (s *Scheduler) BumpStateVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.snapCacheGen.Add(1)
+	s.scheduleGen.Add(1)
+	s.nextScheduleUnix.Store(0)
+	return s.stateVersion.Add(1)
+}
+
+// InvalidateSnapshotCache forces Snapshot and GetDashboardStats to rebuild on the next call.
+func (s *Scheduler) InvalidateSnapshotCache() {
+	if s == nil {
+		return
+	}
+	s.snapCacheGen.Add(1)
+}
+
 func (s *Scheduler) emit(ev string, payload any) {
 	if ev == "state:changed" {
 		v := s.stateVersion.Add(1)
+		s.scheduleGen.Add(1)
+		s.nextScheduleUnix.Store(0)
 		if payload == nil {
 			payload = map[string]uint64{"v": v}
 		}
 	}
 	if s.onChange != nil {
 		s.onChange(ev, payload)
+	}
+	if ev == "state:changed" || ev == "tasks:incoming" {
+		s.mu.Lock()
+		widgetHintFn := s.onWidgetRefreshHint
+		s.mu.Unlock()
+		if widgetHintFn != nil {
+			widgetHintFn(ev)
+		}
 	}
 }
 

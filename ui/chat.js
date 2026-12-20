@@ -875,7 +875,57 @@
     }
   }
 
+  let _streamRaf = 0;
+  let _streamTimer = 0;
+  let _streamPending = null;
+  let _lastStreamPaintAt = 0;
+
+  function cancelPendingStreamPaint() {
+    if (_streamRaf) { cancelAnimationFrame(_streamRaf); _streamRaf = 0; }
+    if (_streamTimer) { clearTimeout(_streamTimer); _streamTimer = 0; }
+    _streamPending = null;
+  }
+
+  function splitFinalizedMarkdownBlocks(src) {
+    const text = String(src || '').replace(/\r\n/g, '\n');
+    const lines = text.split('\n');
+    const finalizedBlocks = [];
+    let buf = [];
+    let fenceChar = '';
+    let fenceLen = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      const tr = ln.trim();
+      if (!fenceChar) {
+        const fm = tr.match(/^(`{3,}|~{3,})/);
+        if (fm) {
+          fenceChar = fm[1][0];
+          fenceLen = fm[1].length;
+          buf.push(ln);
+          continue;
+        }
+        if (tr === '') {
+          if (buf.length > 0 && i < lines.length - 1) {
+            finalizedBlocks.push(buf.join('\n'));
+            buf = [];
+          }
+          continue;
+        }
+        buf.push(ln);
+      } else {
+        buf.push(ln);
+        const closeRe = fenceChar === '`' ? new RegExp(`^\`{${fenceLen},}\\s*$`) : new RegExp(`^~{${fenceLen},}\\s*$`);
+        if (closeRe.test(tr)) {
+          fenceChar = '';
+          fenceLen = 0;
+        }
+      }
+    }
+    return { finalizedBlocks, tail: buf.join('\n') };
+  }
+
   function updateMessagesInPlace() {
+    cancelPendingStreamPaint();
     const html = buildMessagesInnerHTML();
     let consumedScroll = false;
     for (const { root, mode } of getVisibleSurfaces()) {
@@ -898,6 +948,8 @@
 
   function updateStreamBubbleInPlace(text, engine) {
     let anyUpdated = false;
+    const raw = String(text || '');
+    const split = raw ? splitFinalizedMarkdownBlocks(raw) : null;
     for (const { root, mode } of getVisibleSurfaces()) {
       const ms = root.querySelector(`[data-chat-scroll="${mode}"]`);
       if (!ms) continue;
@@ -906,15 +958,48 @@
       const wasNearBottom = (ms.scrollHeight - ms.scrollTop - ms.clientHeight) < 88;
       const bubble = row.querySelector('[data-chat-stream-bubble]');
       const status = row.querySelector('[data-chat-stream-status] span:last-child');
-      if (bubble && text) {
+      if (bubble && raw && split) {
         bubble.style.display = '';
         bubble.classList.add('is-streaming');
-        bubble.innerHTML = renderMdSafe(text);
+        const { finalizedBlocks, tail } = split;
+        let prevBlocks = Array.isArray(bubble._streamBlocks) ? bubble._streamBlocks : null;
+        let tailEl = bubble._streamTailEl && bubble.contains(bubble._streamTailEl) ? bubble._streamTailEl : null;
+        let compatible = Boolean(prevBlocks && tailEl && finalizedBlocks.length >= prevBlocks.length);
+        if (compatible) {
+          for (let i = 0; i < prevBlocks.length; i++) {
+            if (prevBlocks[i] !== finalizedBlocks[i]) { compatible = false; break; }
+          }
+        }
+        if (!compatible) {
+          bubble.innerHTML = '';
+          prevBlocks = [];
+          tailEl = document.createElement('div');
+          tailEl.className = 'chat-md-tail';
+          bubble.appendChild(tailEl);
+          bubble._streamBlocks = prevBlocks;
+          bubble._streamTailEl = tailEl;
+        }
+        if (finalizedBlocks.length > prevBlocks.length) {
+          const frag = document.createDocumentFragment();
+          for (let i = prevBlocks.length; i < finalizedBlocks.length; i++) {
+            const blkDiv = document.createElement('div');
+            blkDiv.className = 'chat-md-blk';
+            blkDiv.innerHTML = renderMdSafe(finalizedBlocks[i]);
+            frag.appendChild(blkDiv);
+            prevBlocks.push(finalizedBlocks[i]);
+          }
+          bubble.insertBefore(frag, tailEl);
+        }
+        if (tailEl._lastRaw !== tail) {
+          tailEl._lastRaw = tail;
+          tailEl.innerHTML = tail ? renderMdSafe(tail) : '';
+        }
       }
       if (status) {
-        status.textContent = text
+        const nextStatus = raw
           ? `${engine ? engine + ' · ' : ''}正在输出…`
           : `${engine ? engine + ' ' : ''}正在思考…`;
+        if (status.textContent !== nextStatus) status.textContent = nextStatus;
       }
       if (wasNearBottom) ms.scrollTop = ms.scrollHeight;
       syncScrollBottomBtn(ms);
@@ -959,15 +1044,24 @@
     const running = isRunningForActive();
     const hasQueue = getActiveQueuedMessages().length > 0;
     const canSend = Boolean(String(S.input || '').trim() || S.pendingAttachments.length > 0);
-    const html = buildSendButtonHTML();
-    const hintText = running
-      ? (canSend ? 'Enter 排队 · Ctrl+Enter 立即发 · Esc 停止' : '继续输入可排队 · Esc 停止生成')
-      : (hasQueue ? 'Enter 排队 · Ctrl+Enter 立即发' : 'Enter 发送 · Shift+Enter 换行');
+    const sig = `${running ? 1 : 0}|${hasQueue ? 1 : 0}|${canSend ? 1 : 0}`;
+    let html = null;
+    let hintText = null;
     for (const { root } of getVisibleSurfaces()) {
       const slot = root.querySelector('[data-chat-send-slot]');
-      if (slot) slot.innerHTML = html;
+      if (slot && slot.dataset.chatSendSig === sig) continue;
+      if (html === null) {
+        html = buildSendButtonHTML();
+        hintText = running
+          ? (canSend ? 'Enter 排队 · Ctrl+Enter 立即发 · Esc 停止' : '继续输入可排队 · Esc 停止生成')
+          : (hasQueue ? 'Enter 排队 · Ctrl+Enter 立即发' : 'Enter 发送 · Shift+Enter 换行');
+      }
+      if (slot) {
+        slot.innerHTML = html;
+        slot.dataset.chatSendSig = sig;
+      }
       const hint = root.querySelector('.chat-shortcut-hint');
-      if (hint) hint.textContent = hintText;
+      if (hint && hint.textContent !== hintText) hint.textContent = hintText;
     }
   }
 
@@ -1618,21 +1712,54 @@
     }
   }
 
+  function flushStreamBubble() {
+    _streamRaf = 0;
+    const p = _streamPending;
+    _streamPending = null;
+    if (!p || p.sid !== S.activeId) return;
+    _lastStreamPaintAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!updateStreamBubbleInPlace(p.text, p.engine)) {
+      updateMessagesInPlace();
+    }
+    updateSendButtonInPlace();
+  }
+
   function onStreamEvent(payload) {
     const sid = payload?.sessionId || '';
     if (!sid || sid !== S.activeId) return;
     if (C()?.ui?.activePanel !== 'chat' && !S.drawerOpen) return;
     const text = String(payload?.text || '');
     const engine = String(payload?.engine || '');
+    const isDone = Boolean(payload?.done || payload?.finished || payload?.ended);
     if (S.detail && S.detail.session?.id === sid) {
-      S.detail.running = true;
+      S.detail.running = !isDone;
       if (text) S.detail.streamingText = text;
       if (engine) S.detail.streamingEngine = engine;
     }
-    if (!updateStreamBubbleInPlace(S.detail?.streamingText || text, S.detail?.streamingEngine || engine)) {
-      updateMessagesInPlace();
+    _streamPending = {
+      sid,
+      text: S.detail?.streamingText || text,
+      engine: S.detail?.streamingEngine || engine,
+    };
+    if (isDone) {
+      if (_streamTimer) { clearTimeout(_streamTimer); _streamTimer = 0; }
+      if (_streamRaf) { cancelAnimationFrame(_streamRaf); _streamRaf = 0; }
+      flushStreamBubble();
+      return;
     }
-    updateSendButtonInPlace();
+    if (_streamRaf || _streamTimer) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const elapsed = now - _lastStreamPaintAt;
+    if (elapsed >= 60) {
+      _streamRaf = requestAnimationFrame(flushStreamBubble);
+    } else {
+      _streamTimer = setTimeout(() => {
+        _streamTimer = 0;
+        if (_streamPending && !_streamRaf) {
+          _streamRaf = requestAnimationFrame(flushStreamBubble);
+        }
+      }, Math.max(8, 60 - elapsed));
+    }
   }
 
   function onBackendEvent(payload) {

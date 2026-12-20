@@ -86,7 +86,7 @@ func (s *Scheduler) RecommendTaskBatches(ctx context.Context, forceRefresh bool,
 // RecommendTaskBatchesWithFilter analyzes eligible StatusInbox tasks (optionally restricted to explicit taskIDs)
 // while always excluding already-split parent requirements.
 func (s *Scheduler) RecommendTaskBatchesWithFilter(ctx context.Context, forceRefresh bool, preferredEngine string, taskIDs []string) (domain.SmartRecommendResult, error) {
-	allTasks, err := s.store.ListTasks(ctx)
+	allTasks, err := s.store.ListTasksLight(ctx)
 	if err != nil {
 		return domain.SmartRecommendResult{}, err
 	}

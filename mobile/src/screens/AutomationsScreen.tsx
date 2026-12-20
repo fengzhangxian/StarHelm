@@ -63,7 +63,7 @@ export interface AutomationsScreenProps {
 
 type AutoTab = 'rules' | 'runs';
 
-export function AutomationsScreen({
+export const AutomationsScreen = React.memo(function AutomationsScreen({
   theme,
   rules,
   runs,
@@ -857,7 +857,7 @@ export function AutomationsScreen({
       />
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   root: { flex: 1 },

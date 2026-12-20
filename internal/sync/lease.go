@@ -99,11 +99,22 @@ func (m *LeaseManager) encryptLease(objKey string, p LeasePayload) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
+	if m.subkeys.LeaseAEAD != nil {
+		return EncryptObjectWithAEAD(m.subkeys.LeaseAEAD, m.spaceID, m.epoch, "lease", objKey, raw)
+	}
 	return EncryptObject(m.subkeys.LeaseKey, m.spaceID, m.epoch, "lease", objKey, raw)
 }
 
 func (m *LeaseManager) decryptLease(objKey string, ct []byte) (LeasePayload, error) {
-	pt, err := DecryptObject(m.subkeys.LeaseKey, m.spaceID, m.epoch, "lease", objKey, ct)
+	var (
+		pt  []byte
+		err error
+	)
+	if m.subkeys.LeaseAEAD != nil {
+		pt, err = DecryptObjectWithAEAD(m.subkeys.LeaseAEAD, m.spaceID, m.epoch, "lease", objKey, ct)
+	} else {
+		pt, err = DecryptObject(m.subkeys.LeaseKey, m.spaceID, m.epoch, "lease", objKey, ct)
+	}
 	if err != nil {
 		return LeasePayload{}, err
 	}
@@ -243,9 +254,10 @@ func (m *LeaseManager) Renew(ctx context.Context, h *LeaseHandle, ttl time.Durat
 		ttl = 90 * time.Second
 	}
 	nowMs := m.nowFn().UTC().UnixMilli()
-	h.Payload.ExpiresAtMs = nowMs + ttl.Milliseconds()
-	h.Payload.HLC = m.clock.Next()
-	ct, err := m.encryptLease(h.ObjectKey, h.Payload)
+	updated := h.Payload
+	updated.ExpiresAtMs = nowMs + ttl.Milliseconds()
+	updated.HLC = m.clock.Next()
+	ct, err := m.encryptLease(h.ObjectKey, updated)
 	if err != nil {
 		return err
 	}
@@ -266,7 +278,7 @@ func (m *LeaseManager) Renew(ctx context.Context, h *LeaseHandle, ttl time.Durat
 		if iErr != nil {
 			return iErr
 		}
-		if ok && cur.ClaimID != h.Payload.ClaimID {
+		if ok && cur.ClaimID != updated.ClaimID {
 			return &LeaseHeldError{LogicalName: h.LogicalName, Holder: cur}
 		}
 		newETag, err = m.mb.Put(ctx, h.ObjectKey, ct)
@@ -274,6 +286,7 @@ func (m *LeaseManager) Renew(ctx context.Context, h *LeaseHandle, ttl time.Durat
 	if err != nil {
 		return err
 	}
+	h.Payload = updated
 	h.ETag = newETag
 	return nil
 }

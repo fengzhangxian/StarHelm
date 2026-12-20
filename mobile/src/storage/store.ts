@@ -25,12 +25,15 @@ import {
   reconcileSpacePeers,
   removePendingOutboxFromKV,
   saveOfflineMailboxConfigToKV,
+  withStorageKeyLock,
   type EnqueuePendingOutboxInput,
   type SecretKVStorage,
   type SimpleKVStorage,
 } from './spaceStore';
+import { createHostCacheStore, type HostLocalCache } from './hostCacheStore';
+import { compactSyncOps, type MailboxSnapshotCursorCache } from '../transport/mailboxSync';
 
-export { reconcileSpacePeers };
+export { reconcileSpacePeers, withStorageKeyLock, type HostLocalCache };
 
 const KEY_DEVICE_PRIV = 'starhelm_device_ed25519_priv_v1';
 const KEY_DEVICE_PUB = 'starhelm_device_ed25519_pub_v1';
@@ -41,7 +44,22 @@ const KEY_TYPOGRAPHY = 'starhelm_typography_v1';
 const KEY_UPDATE_PREFS = 'starhelm_update_prefs_v1';
 const KEY_NOTIF = 'starhelm_notif_prefs_v1';
 const KEY_FEATURE_PREFS = 'starhelm_feature_prefs_v1';
-const KEY_CACHE_PREFIX = 'starhelm_host_cache_v1_';
+const KEY_MAILBOX_CURSOR_PREFIX = 'starhelm_mailbox_cursor_v1_';
+
+const mailboxCursorMem = new Map<string, MailboxSnapshotCursorCache>();
+const mailboxCursorSerializedMem = new Map<string, string>();
+
+const asyncKVAdapter: SimpleKVStorage = {
+  getItem: key => AsyncStorage.getItem(key),
+  setItem: (key, value) => AsyncStorage.setItem(key, value),
+  removeItem: key => AsyncStorage.removeItem(key),
+};
+
+const defaultHostCache = createHostCacheStore(asyncKVAdapter);
+
+export function clearHostCache(hostId?: string): void {
+  defaultHostCache.clearHostCache(hostId);
+}
 
 export const DEFAULT_FEATURE_PREFS: MobileFeaturePrefs = {
   aiSplitEnabled: false,
@@ -52,15 +70,6 @@ export interface DeviceIdentity {
   pub: Uint8Array;
   priv: Uint8Array;
   pubB64: string;
-}
-
-export interface HostLocalCache {
-  bootstrap?: MobileBootstrapData;
-  tasks?: MobileTaskSummary[];
-  codeReviews?: CodeReviewItem[];
-  automations?: AutomationRule[];
-  automationRuns?: AutomationRun[];
-  savedAt: number;
 }
 
 export async function getOrCreateDeviceIdentity(): Promise<DeviceIdentity> {
@@ -130,22 +139,28 @@ export async function savePairedHosts(hosts: PairedHostRecord[]): Promise<void> 
 }
 
 export async function upsertPairedHost(host: PairedHostRecord): Promise<PairedHostRecord[]> {
-  const list = await loadPairedHosts();
-  const idx = list.findIndex(h => h.hostId === host.hostId);
-  if (idx >= 0) {
-    list[idx] = { ...list[idx], ...host };
-  } else {
-    list.unshift(host);
-  }
-  await savePairedHosts(list);
-  return list;
+  return withStorageKeyLock(KEY_HOSTS, async () => {
+    const list = await loadPairedHosts();
+    const idx = list.findIndex(h => h.hostId === host.hostId);
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], ...host };
+    } else {
+      list.unshift(host);
+    }
+    await savePairedHosts(list);
+    return list;
+  });
 }
 
 export async function removePairedHost(hostId: string): Promise<PairedHostRecord[]> {
-  const list = (await loadPairedHosts()).filter(h => h.hostId !== hostId);
-  await savePairedHosts(list);
-  await AsyncStorage.removeItem(KEY_CACHE_PREFIX + hostId);
-  return list;
+  return withStorageKeyLock(KEY_HOSTS, async () => {
+    const list = (await loadPairedHosts()).filter(h => h.hostId !== hostId);
+    await savePairedHosts(list);
+    clearHostCache(hostId);
+    const removeKeys = defaultHostCache.getRemovalKeys(hostId);
+    await Promise.all(removeKeys.map(k => AsyncStorage.removeItem(k).catch(() => {})));
+    return list;
+  });
 }
 
 export async function loadActiveHostId(): Promise<string> {
@@ -238,28 +253,68 @@ export async function saveFeaturePrefs(prefs: MobileFeaturePrefs): Promise<void>
   );
 }
 
-export async function loadHostCache(hostId: string): Promise<HostLocalCache | null> {
-  if (!hostId) return null;
+export function loadHostCache(hostId: string): Promise<HostLocalCache | null> {
+  return defaultHostCache.loadHostCache(hostId);
+}
+
+export function saveHostCache(hostId: string, patch: Partial<HostLocalCache>): Promise<void> {
+  return defaultHostCache.saveHostCache(hostId, patch);
+}
+
+function normalizeMailboxCursorKey(spaceKey: string): string {
+  return `${KEY_MAILBOX_CURSOR_PREFIX}${String(spaceKey || 'default').replace(/[^a-zA-Z0-9._:-]/g, '_')}`;
+}
+
+export async function loadMailboxCursorCache(spaceKey: string): Promise<MailboxSnapshotCursorCache | null> {
+  if (!spaceKey) return null;
+  const k = normalizeMailboxCursorKey(spaceKey);
+  const mem = mailboxCursorMem.get(k);
+  if (mem) return mem;
   try {
-    const raw = await AsyncStorage.getItem(KEY_CACHE_PREFIX + hostId);
-    return raw ? (JSON.parse(raw) as HostLocalCache) : null;
+    const raw = await AsyncStorage.getItem(k);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as MailboxSnapshotCursorCache;
+    if (!parsed || !Array.isArray(parsed.snapshotKeys) || !Array.isArray(parsed.appliedOpKeys) || !Array.isArray(parsed.ops)) {
+      return null;
+    }
+    mailboxCursorMem.set(k, parsed);
+    mailboxCursorSerializedMem.set(
+      k,
+      JSON.stringify({
+        snapshotKeys: parsed.snapshotKeys,
+        appliedOpKeys: parsed.appliedOpKeys,
+        ops: parsed.ops,
+        ...(Array.isArray(parsed.legacyTasks) && parsed.legacyTasks.length > 0 ? { legacyTasks: parsed.legacyTasks } : {}),
+      }),
+    );
+    return parsed;
   } catch {
     return null;
   }
 }
 
-export async function saveHostCache(hostId: string, patch: Partial<HostLocalCache>): Promise<void> {
-  if (!hostId) return;
-  const prev = (await loadHostCache(hostId)) || { savedAt: Date.now() };
-  const next: HostLocalCache = { ...prev, ...patch, savedAt: Date.now() };
-  await AsyncStorage.setItem(KEY_CACHE_PREFIX + hostId, JSON.stringify(next));
+export async function saveMailboxCursorCache(spaceKey: string, cache: MailboxSnapshotCursorCache): Promise<void> {
+  if (!spaceKey || !cache) return;
+  const k = normalizeMailboxCursorKey(spaceKey);
+  const compactedOps = compactSyncOps(Array.isArray(cache.ops) ? cache.ops : []);
+  const corePayload = {
+    snapshotKeys: Array.isArray(cache.snapshotKeys) ? cache.snapshotKeys : [],
+    appliedOpKeys: Array.isArray(cache.appliedOpKeys) ? cache.appliedOpKeys : [],
+    ops: compactedOps,
+    ...(Array.isArray(cache.legacyTasks) && cache.legacyTasks.length > 0 ? { legacyTasks: cache.legacyTasks } : {}),
+  };
+  const compacted: MailboxSnapshotCursorCache = {
+    ...corePayload,
+    updatedAt: typeof cache.updatedAt === 'number' ? cache.updatedAt : Date.now(),
+  };
+  mailboxCursorMem.set(k, compacted);
+  const coreSerialized = JSON.stringify(corePayload);
+  if (mailboxCursorSerializedMem.get(k) === coreSerialized) {
+    return;
+  }
+  mailboxCursorSerializedMem.set(k, coreSerialized);
+  await AsyncStorage.setItem(k, JSON.stringify(compacted));
 }
-
-const asyncKVAdapter: SimpleKVStorage = {
-  getItem: key => AsyncStorage.getItem(key),
-  setItem: (key, value) => AsyncStorage.setItem(key, value),
-  removeItem: key => AsyncStorage.removeItem(key),
-};
 
 const secureSecretAdapter: SecretKVStorage = {
   async getSecret(key: string): Promise<string | null> {

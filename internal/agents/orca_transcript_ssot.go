@@ -73,6 +73,7 @@ type transcriptIncrementalParser struct {
 	mainHash          string
 	mainRev           uint64
 	readBuf           []byte
+	linePending       []byte
 }
 
 func newTranscriptIncrementalParser() *transcriptIncrementalParser {
@@ -94,6 +95,7 @@ func (p *transcriptIncrementalParser) reset(filePath string) {
 	p.needFullFormat = true
 	p.mainStr = ""
 	p.mainHash = ""
+	p.linePending = p.linePending[:0]
 }
 
 func stripInlineTranscriptSystemTags(s string) string {
@@ -462,11 +464,21 @@ func (p *transcriptIncrementalParser) FeedFile(ctx context.Context, filePath str
 	defer f.Close()
 
 	fi, err := f.Stat()
-	if err != nil || fi.IsDir() || fi.Size() == 0 {
+	if err != nil || fi.IsDir() {
 		return "", "", 0, 0, false
 	}
 	sz := fi.Size()
 	mt := fi.ModTime().UnixNano()
+	if runtime.GOOS == "windows" {
+		// On Windows NTFS, GetFileInformationByHandle size can lag behind active appends;
+		// SeekEnd gives the true current length without allocating.
+		if endPos, sErr := f.Seek(0, io.SeekEnd); sErr == nil && endPos > sz {
+			sz = endPos
+		}
+	}
+	if sz == 0 {
+		return "", "", 0, 0, false
+	}
 
 	if p.filePath != filePath || sz < p.offset {
 		p.reset(filePath)
@@ -489,25 +501,35 @@ func (p *transcriptIncrementalParser) FeedFile(ctx context.Context, filePath str
 		if _, sErr := f.Seek(p.offset, io.SeekStart); sErr != nil {
 			return "", "", 0, 0, false
 		}
-		delta := sz - p.offset
-		if runtime.GOOS != "windows" && delta > 0 && delta <= 64*1024 {
-			if cap(p.readBuf) < int(delta) {
-				p.readBuf = make([]byte, delta)
-			} else {
-				p.readBuf = p.readBuf[:delta]
-			}
-			n, rErr := io.ReadFull(f, p.readBuf)
-			if n > 0 && (rErr == nil || rErr == io.EOF || rErr == io.ErrUnexpectedEOF) {
-				p.feedDeltaBytes(ctx, p.readBuf[:n], false)
-			}
+		if cap(p.readBuf) < 32*1024 {
+			p.readBuf = make([]byte, 32*1024)
 		} else {
-			br := bufio.NewReaderSize(f, 64*1024)
-			p.readFromReader(ctx, br, maxLineBytes, false)
+			p.readBuf = p.readBuf[:cap(p.readBuf)]
+		}
+		prevOffset := p.offset
+		n, rErr := f.Read(p.readBuf)
+		if n == 0 {
+			// Zero new bytes read (idle tick on Windows or Unix) -> 0 heap allocations & skip rebuildFormattedMain!
+			if p.mainStr == "" && (len(p.lines) > 0 || p.pendingToolTotal > 0) {
+				p.rebuildFormattedMain()
+			}
+			if p.offset > sz {
+				sz = p.offset
+			}
+			return p.mainStr, p.mainHash, sz, mt, p.mainStr != ""
+		}
+		if rErr == io.EOF {
+			// Common incremental append fits in a single reusable readBuf read (zero bufio.Reader alloc).
+			p.feedDeltaBytes(ctx, p.readBuf[:n], false)
+		} else {
+			p.feedChunksFromFile(ctx, f, p.readBuf[:n], rErr, maxLineBytes)
 		}
 		if ctx != nil && ctx.Err() != nil {
 			return "", "", 0, 0, false
 		}
-		p.rebuildFormattedMain()
+		if p.offset != prevOffset || p.mainStr == "" {
+			p.rebuildFormattedMain()
+		}
 	} else if p.mainStr == "" && (len(p.lines) > 0 || p.pendingToolTotal > 0) {
 		p.rebuildFormattedMain()
 	}
@@ -515,6 +537,77 @@ func (p *transcriptIncrementalParser) FeedFile(ctx context.Context, filePath str
 		sz = p.offset
 	}
 	return p.mainStr, p.mainHash, sz, mt, p.mainStr != ""
+}
+
+// feedChunksFromFile streams arbitrarily large appends through reusable p.readBuf + p.linePending
+// without allocating a 64KB bufio.Reader per tick.
+func (p *transcriptIncrementalParser) feedChunksFromFile(ctx context.Context, f *os.File, firstChunk []byte, firstErr error, maxLineBytes int) {
+	p.linePending = p.linePending[:0]
+	drainingOverLimit := false
+	var drainedBytes int64
+	chunk := firstChunk
+	rErr := firstErr
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			p.linePending = p.linePending[:0]
+			return
+		}
+		pos := 0
+		for pos < len(chunk) {
+			nl := bytes.IndexByte(chunk[pos:], '\n')
+			if nl < 0 {
+				rem := chunk[pos:]
+				if drainingOverLimit {
+					drainedBytes += int64(len(rem))
+				} else if len(p.linePending)+len(rem) <= maxLineBytes {
+					p.linePending = append(p.linePending, rem...)
+				} else {
+					drainedBytes = int64(len(p.linePending) + len(rem))
+					p.linePending = p.linePending[:0]
+					drainingOverLimit = true
+				}
+				break
+			}
+			seg := chunk[pos : pos+nl+1]
+			pos += nl + 1
+			if drainingOverLimit {
+				p.offset += drainedBytes + int64(len(seg))
+				drainedBytes = 0
+				drainingOverLimit = false
+				continue
+			}
+			if len(p.linePending) > 0 {
+				if len(p.linePending)+len(seg) <= maxLineBytes {
+					p.linePending = append(p.linePending, seg...)
+					p.offset += int64(len(p.linePending))
+					p.processJSONLine(p.linePending)
+				} else {
+					p.offset += int64(len(p.linePending) + len(seg))
+				}
+				p.linePending = p.linePending[:0]
+			} else {
+				p.offset += int64(len(seg))
+				p.processJSONLine(seg)
+			}
+		}
+		if rErr != nil {
+			break
+		}
+		n, err := f.Read(p.readBuf)
+		chunk = p.readBuf[:n]
+		rErr = err
+		if n == 0 && rErr != nil {
+			break
+		}
+	}
+	if !drainingOverLimit && len(p.linePending) > 0 {
+		trimmed := bytes.TrimSpace(p.linePending)
+		if len(trimmed) > 0 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed) {
+			p.offset += int64(len(p.linePending))
+			p.processJSONLine(p.linePending)
+		}
+	}
+	p.linePending = p.linePending[:0]
 }
 
 // readFromReader reads complete newline-terminated lines (and optionally trailing EOF line when
@@ -676,6 +769,8 @@ type orcaTranscriptCacheEntry struct {
 	mainIdx          *ssotMainIndex
 	parser           *transcriptIncrementalParser
 	lastUUIDTry      time.Time
+	lastLocalScanTry time.Time
+	localScanMisses  int
 	lastResolveTry   time.Time
 	lastRevalidateAt time.Time
 	lastAccess       time.Time
@@ -1240,17 +1335,21 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 		ent.mainHash = ""
 		ent.parser = nil
 		ent.lastUUIDTry = time.Time{}
+		ent.lastLocalScanTry = time.Time{}
+		ent.localScanMisses = 0
 		ent.lastResolveTry = time.Time{}
 	}
 	cachedPath := ent.filePath
 	lastUUIDTry := ent.lastUUIDTry
+	lastLocalScanTry := ent.lastLocalScanTry
+	localScanMisses := ent.localScanMisses
 	lastTry := ent.lastResolveTry
 
 	// Fast path 1: We already locked onto a transcript file -> stat-check + O(delta) byte-offset incremental parse under ent.mu!
 	if cachedPath != "" {
 		upgraded := upgradeToFullTranscriptPath(cachedPath)
 		if fi, err := os.Stat(upgraded); err == nil && !fi.IsDir() && fi.Size() > 0 {
-			if upgraded == cachedPath && fi.Size() == ent.fileSize && fi.ModTime().UnixNano() == ent.modTimeUnix && ent.mainStr != "" {
+			if runtime.GOOS != "windows" && upgraded == cachedPath && fi.Size() == ent.fileSize && fi.ModTime().UnixNano() == ent.modTimeUnix && ent.mainStr != "" {
 				cachedMain := ent.mainStr
 				cachedHash := ent.mainHash
 				cachedIdx := ent.setMainLocked(cachedMain, cachedHash)
@@ -1264,20 +1363,17 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 					ent.mu.Lock()
 					ent.lastRevalidateAt = time.Now()
 					ent.mu.Unlock()
-					if newerFP := findFreshestLocalTranscriptMatch(ctx, taskID, liveScreen, upgraded); newerFP != "" {
-						pNew := newTranscriptIncrementalParser()
-						if newMain, newHash, newSz, newMt, okNew := pNew.FeedFile(ctx, newerFP); (ctx == nil || ctx.Err() == nil) && okNew && newMain != "" && newSz > 0 {
-							ent.mu.Lock()
-							ent.filePath = newerFP
-							ent.fileSize = newSz
-							ent.modTimeUnix = newMt
-							ent.emptyParsed = false
-							newIdx := ent.setMainLocked(newMain, newHash)
-							ent.parser = pNew
-							ent.mu.Unlock()
-							full2, dock2, safe2, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(newMain, liveScreen, newIdx)
-							return full2, newHash, dock2, safe2, true
-						}
+					if newerFP, pNew, newSz, newMt := findFreshestLocalTranscriptMatchParser(ctx, taskID, liveScreen, upgraded); newerFP != "" && pNew != nil && pNew.mainStr != "" && newSz > 0 {
+						ent.mu.Lock()
+						ent.filePath = newerFP
+						ent.fileSize = newSz
+						ent.modTimeUnix = newMt
+						ent.emptyParsed = false
+						newIdx := ent.setMainLocked(pNew.mainStr, pNew.mainHash)
+						ent.parser = pNew
+						ent.mu.Unlock()
+						full2, dock2, safe2, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(pNew.mainStr, liveScreen, newIdx)
+						return full2, pNew.mainHash, dock2, safe2, true
 					}
 				}
 				return full, cachedHash, dockStr, safe, true
@@ -1285,6 +1381,7 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 			if ent.parser == nil || upgraded != cachedPath {
 				ent.parser = newTranscriptIncrementalParser()
 			}
+			prevHash := ent.mainHash
 			mainStr, mainHash, sz, mt, ok := ent.parser.FeedFile(ctx, upgraded)
 			if (ctx == nil || ctx.Err() == nil) && ok && mainStr != "" && sz > 0 {
 				ent.filePath = upgraded
@@ -1295,8 +1392,27 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 				ent.modTimeUnix = mt
 				ent.emptyParsed = false
 				mainIdx := ent.setMainLocked(mainStr, mainHash)
+				staleFile := mainHash == prevHash && time.Since(fi.ModTime()) >= 8*time.Second
+				canReval := staleFile && (ent.lastRevalidateAt.IsZero() || time.Since(ent.lastRevalidateAt) >= 4*time.Second)
 				ent.mu.Unlock()
-				full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen, mainIdx)
+				full, dockStr, safe, diverged := composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen, mainIdx)
+				if diverged && canReval {
+					ent.mu.Lock()
+					ent.lastRevalidateAt = time.Now()
+					ent.mu.Unlock()
+					if newerFP, pNew, newSz, newMt := findFreshestLocalTranscriptMatchParser(ctx, taskID, liveScreen, upgraded); newerFP != "" && pNew != nil && pNew.mainStr != "" && newSz > 0 {
+						ent.mu.Lock()
+						ent.filePath = newerFP
+						ent.fileSize = newSz
+						ent.modTimeUnix = newMt
+						ent.emptyParsed = false
+						newIdx := ent.setMainLocked(pNew.mainStr, pNew.mainHash)
+						ent.parser = pNew
+						ent.mu.Unlock()
+						full2, dock2, safe2, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(pNew.mainStr, liveScreen, newIdx)
+						return full2, pNew.mainHash, dock2, safe2, true
+					}
+				}
 				return full, mainHash, dockStr, safe, true
 			}
 		} else {
@@ -1309,6 +1425,8 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 			ent.mainHash = ""
 			ent.mainIdx = nil
 			ent.parser = nil
+			ent.lastLocalScanTry = time.Time{}
+			ent.localScanMisses = 0
 		}
 	}
 	ent.mu.Unlock()
@@ -1327,37 +1445,46 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 				ent.fileSize = sz
 				ent.modTimeUnix = mt
 				ent.emptyParsed = false
-				ent.mainStr = mainStr
-				ent.mainHash = mainHash
+				ent.localScanMisses = 0
+				mainIdx := ent.setMainLocked(mainStr, mainHash)
 				ent.parser = p
 				ent.mu.Unlock()
-				full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
+				full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen, mainIdx)
 				return full, mainHash, dockStr, safe, true
 			}
 		}
 	}
 
-	// Tier 0.5 (<2ms, zero subprocesses, throttled 2s): Direct local-disk scan of most recently modified JSONL transcripts!
-	if lastTry.IsZero() || time.Since(lastTry) >= 2*time.Second {
-		if fp := findFreshestLocalTranscriptMatch(ctx, taskID, liveScreen, ""); fp != "" {
-			p := newTranscriptIncrementalParser()
-			if mainStr, mainHash, sz, mt, ok := p.FeedFile(ctx, fp); (ctx == nil || ctx.Err() == nil) && ok && mainStr != "" && sz > 0 {
-				ent.mu.Lock()
-				ent.filePath = fp
-				if curUUID != "" {
-					ent.resumeUUID = curUUID
-				}
-				ent.fileSize = sz
-				ent.modTimeUnix = mt
-				ent.emptyParsed = false
-				ent.mainStr = mainStr
-				ent.mainHash = mainHash
-				ent.parser = p
-				ent.mu.Unlock()
-				full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
-				return full, mainHash, dockStr, safe, true
+	// Tier 0.5 (<2ms, zero subprocesses, progressive backoff 2s->4s->8s): Direct local-disk scan of most recently modified JSONL transcripts!
+	localScanCooldown := 2 * time.Second
+	if localScanMisses == 1 {
+		localScanCooldown = 4 * time.Second
+	} else if localScanMisses >= 2 {
+		localScanCooldown = 8 * time.Second
+	}
+	if lastLocalScanTry.IsZero() || time.Since(lastLocalScanTry) >= localScanCooldown {
+		ent.mu.Lock()
+		ent.lastLocalScanTry = time.Now()
+		ent.mu.Unlock()
+		if fp, p, sz, mt := findFreshestLocalTranscriptMatchParser(ctx, taskID, liveScreen, ""); fp != "" && p != nil && p.mainStr != "" && sz > 0 {
+			ent.mu.Lock()
+			ent.filePath = fp
+			if curUUID != "" {
+				ent.resumeUUID = curUUID
 			}
+			ent.fileSize = sz
+			ent.modTimeUnix = mt
+			ent.emptyParsed = false
+			ent.localScanMisses = 0
+			mainIdx := ent.setMainLocked(p.mainStr, p.mainHash)
+			ent.parser = p
+			ent.mu.Unlock()
+			full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(p.mainStr, liveScreen, mainIdx)
+			return full, p.mainHash, dockStr, safe, true
 		}
+		ent.mu.Lock()
+		ent.localScanMisses++
+		ent.mu.Unlock()
 	}
 
 	// Tier 1 (~6ms, throttled to once every 3s while unresolved): Discover via `orca search` / `orca worktree ps`
@@ -1385,11 +1512,11 @@ func ResolveOrcaTranscriptScreenParts(ctx context.Context, exePath, termID, task
 	ent.fileSize = sz
 	ent.modTimeUnix = mt
 	ent.emptyParsed = false
-	ent.mainStr = mainStr
-	ent.mainHash = mainHash
+	ent.localScanMisses = 0
+	mainIdx := ent.setMainLocked(mainStr, mainHash)
 	ent.parser = p
 	ent.mu.Unlock()
-	full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen)
+	full, dockStr, safe, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen, mainIdx)
 	return full, mainHash, dockStr, safe, true
 }
 
@@ -1426,7 +1553,7 @@ func PeekCachedOrcaTranscriptDelta(ctx context.Context, taskID, termID, resumeCm
 		ent.mu.Unlock()
 		return "", "", "", false, false
 	}
-	if upgraded == cachedPath && fi.Size() == ent.fileSize && fi.ModTime().UnixNano() == ent.modTimeUnix {
+	if runtime.GOOS != "windows" && upgraded == cachedPath && fi.Size() == ent.fileSize && fi.ModTime().UnixNano() == ent.modTimeUnix {
 		ent.mu.Unlock()
 		return "", "", "", false, false
 	}
@@ -1537,9 +1664,14 @@ func ResolveOrcaTranscriptScreenByPathParts(ctx context.Context, cacheKey, fileP
 // without spawning any external subprocesses (<2ms), preferring the newest transcript that matches both
 // `taskID` ownership (when set) and live-screen anchors. Automatically heals stale/forked UUID lock-in!
 func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, excludePath string) string {
+	fp, _, _, _ := findFreshestLocalTranscriptMatchParser(ctx, taskID, curScreen, excludePath)
+	return fp
+}
+
+func findFreshestLocalTranscriptMatchParser(ctx context.Context, taskID, curScreen, excludePath string) (string, *transcriptIncrementalParser, int64, int64) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return ""
+		return "", nil, 0, 0
 	}
 	screenAnchors := extractOrcaSearchAnchors(curScreen)
 	normAnchors := make([]string, 0, len(screenAnchors))
@@ -1549,7 +1681,7 @@ func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, ex
 		}
 	}
 	if taskID == "" && len(normAnchors) == 0 {
-		return ""
+		return "", nil, 0, 0
 	}
 
 	type fileCand struct {
@@ -1562,11 +1694,12 @@ func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, ex
 		excludeNorm = normWinPath(excludePath)
 	}
 	seenNorm := map[string]bool{}
-	addGlob := func(pattern string) {
+	addGlob := func(pattern string) int {
 		matches, gErr := filepath.Glob(pattern)
 		if gErr != nil {
-			return
+			return 0
 		}
+		added := 0
 		for _, m := range matches {
 			up := upgradeToFullTranscriptPath(m)
 			n := normWinPath(up)
@@ -1579,14 +1712,23 @@ func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, ex
 			}
 			seenNorm[n] = true
 			cands = append(cands, fileCand{path: up, modTime: fi.ModTime().UnixNano()})
+			added++
 		}
+		return added
 	}
 	addGlob(filepath.Join(home, ".gemini", "antigravity-cli", "brain", "*", ".system_generated", "logs", "transcript_full.jsonl"))
 	addGlob(filepath.Join(home, ".gemini", "antigravity-cli", "brain", "*", ".system_generated", "logs", "transcript.jsonl"))
 	addGlob(filepath.Join(home, ".claude", "projects", "*", "*.jsonl"))
-	addGlob(filepath.Join(home, ".codex", "sessions", "*", "*", "*", "*.jsonl"))
+	// Check today and yesterday Codex session dirs first before falling back to a full wildcard scan.
+	now := time.Now()
+	yesterday := now.AddDate(0, 0, -1)
+	codexAdded := addGlob(filepath.Join(home, ".codex", "sessions", now.Format("2006"), now.Format("01"), now.Format("02"), "*.jsonl"))
+	codexAdded += addGlob(filepath.Join(home, ".codex", "sessions", yesterday.Format("2006"), yesterday.Format("01"), yesterday.Format("02"), "*.jsonl"))
+	if codexAdded == 0 {
+		addGlob(filepath.Join(home, ".codex", "sessions", "*", "*", "*", "*.jsonl"))
+	}
 	if len(cands) == 0 {
-		return ""
+		return "", nil, 0, 0
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].modTime > cands[j].modTime })
 	if len(cands) > 16 {
@@ -1594,6 +1736,8 @@ func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, ex
 	}
 
 	var bestPath string
+	var bestParser *transcriptIncrementalParser
+	var bestSz, bestMt int64
 	bestScore := -1
 	for idx, c := range cands {
 		if ctx != nil && ctx.Err() != nil {
@@ -1606,13 +1750,14 @@ func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, ex
 		if taskID != "" && !exactTask {
 			continue
 		}
-		lines := parseAgentTranscriptLines(ctx, c.path)
-		if len(lines) == 0 {
+		p := newTranscriptIncrementalParser()
+		mainStr, _, sz, mt, ok := p.FeedFile(ctx, c.path)
+		if !ok || mainStr == "" || sz == 0 {
 			continue
 		}
 		anchorHits := 0
 		if len(normAnchors) > 0 {
-			joined := normalizeTranscriptMatchText(strings.Join(lines, "\n"))
+			joined := normalizeTranscriptMatchText(mainStr)
 			for _, na := range normAnchors {
 				if strings.Contains(joined, na) {
 					anchorHits++
@@ -1633,9 +1778,12 @@ func findFreshestLocalTranscriptMatch(ctx context.Context, taskID, curScreen, ex
 		if score > bestScore {
 			bestScore = score
 			bestPath = c.path
+			bestParser = p
+			bestSz = sz
+			bestMt = mt
 		}
 	}
-	return bestPath
+	return bestPath, bestParser, bestSz, bestMt
 }
 
 func resolveOrcaTranscriptByUUID(ctx context.Context, convUUID, taskID, curScreen string) (string, []string) {

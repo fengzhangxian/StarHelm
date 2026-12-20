@@ -36,10 +36,9 @@ export type PreviewRPCCall = <T = unknown>(
   payload?: Record<string, unknown>,
 ) => Promise<T>;
 
-interface PreviewContextValue {
+export interface PreviewActionsContextValue {
   online: boolean;
   defaultTaskId: string;
-  activePreview: ActivePreviewState | null;
   resolveImageUri: (
     target: string,
     taskId?: string,
@@ -64,10 +63,13 @@ interface PreviewContextValue {
   closePreview: () => void;
 }
 
-const PreviewContext = createContext<PreviewContextValue>({
+interface PreviewContextValue extends PreviewActionsContextValue {
+  activePreview: ActivePreviewState | null;
+}
+
+const DEFAULT_PREVIEW_ACTIONS: PreviewActionsContextValue = {
   online: false,
   defaultTaskId: '',
-  activePreview: null,
   resolveImageUri: async () => null,
   openFilePreview: () => {},
   openImagePreview: () => {},
@@ -77,7 +79,10 @@ const PreviewContext = createContext<PreviewContextValue>({
   retryActiveImageWithProxy: () => {},
   openHtmlPreview: () => {},
   closePreview: () => {},
-});
+};
+
+const PreviewActionsContext = createContext<PreviewActionsContextValue>(DEFAULT_PREVIEW_ACTIONS);
+const PreviewModalStateContext = createContext<ActivePreviewState | null>(null);
 
 const MAX_CACHE = 80;
 const MAX_CONCURRENT_IMG_RPCS = 3;
@@ -631,11 +636,10 @@ export function PreviewProvider({
     setPreviewState(null);
   }, [setPreviewState]);
 
-  const value = useMemo<PreviewContextValue>(
+  const actionsValue = useMemo<PreviewActionsContextValue>(
     () => ({
       online,
       defaultTaskId,
-      activePreview,
       resolveImageUri,
       openFilePreview,
       openImagePreview,
@@ -649,7 +653,6 @@ export function PreviewProvider({
     [
       online,
       defaultTaskId,
-      activePreview,
       resolveImageUri,
       openFilePreview,
       openImagePreview,
@@ -662,9 +665,25 @@ export function PreviewProvider({
     ],
   );
 
-  return <PreviewContext.Provider value={value}>{children}</PreviewContext.Provider>;
+  return (
+    <PreviewActionsContext.Provider value={actionsValue}>
+      <PreviewModalStateContext.Provider value={activePreview}>
+        {children}
+      </PreviewModalStateContext.Provider>
+    </PreviewActionsContext.Provider>
+  );
+}
+
+export function usePreviewActions(): PreviewActionsContextValue {
+  return useContext(PreviewActionsContext);
+}
+
+export function usePreviewModalState(): ActivePreviewState | null {
+  return useContext(PreviewModalStateContext);
 }
 
 export function usePreview(): PreviewContextValue {
-  return useContext(PreviewContext);
+  const actions = useContext(PreviewActionsContext);
+  const activePreview = useContext(PreviewModalStateContext);
+  return useMemo(() => ({ ...actions, activePreview }), [actions, activePreview]);
 }

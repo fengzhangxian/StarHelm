@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"starhelm/internal/connectproto"
@@ -35,12 +36,40 @@ type SpaceRootKeys struct {
 }
 
 // EpochSubkeys holds purpose-separated AES-256 / HMAC keys derived from EpochMasterKey + spaceId + epoch.
+// LeasePathKey (and MetaKey) is derived WITHOUT epoch so same-key epoch increments preserve lease paths.
 type EpochSubkeys struct {
-	OpsKey   []byte
-	BlobKey  []byte
-	LeaseKey []byte
-	MetaKey  []byte
-	CredKey  []byte
+	OpsKey       []byte
+	BlobKey      []byte
+	LeaseKey     []byte
+	MetaKey      []byte
+	LeasePathKey []byte
+	CredKey      []byte
+
+	OpsAEAD   cipher.AEAD
+	BlobAEAD  cipher.AEAD
+	LeaseAEAD cipher.AEAD
+}
+
+type subkeyCacheKey struct {
+	spaceID   string
+	epoch     int
+	keyDigest [32]byte
+}
+
+const maxSubkeyCacheEntries = 128
+
+var (
+	subkeyCacheMu sync.RWMutex
+	subkeyCache   = make(map[subkeyCacheKey]*EpochSubkeys, 32)
+)
+
+// DeriveLeasePathKey derives an epoch-independent HMAC key from (epochMasterKey, spaceID)
+// so same-key epoch bumps (e.g. ApproveJoinMember) never change lease object paths.
+func DeriveLeasePathKey(epochMasterKey []byte, spaceID string) ([]byte, error) {
+	if len(epochMasterKey) != 32 {
+		return nil, errors.New("sync: epoch master key must be 32 bytes")
+	}
+	return hkdf.Key(sha256.New, epochMasterKey, []byte("starhelm-sync-lease-path-v1|"+spaceID), "lease_path", 32)
 }
 
 // DeriveSpaceID derives the canonical 20-char lowercase base32 spaceId from SpacePubKey.
@@ -99,11 +128,24 @@ func GenerateEpochMasterKey() ([]byte, error) {
 	return key, nil
 }
 
-// DeriveEpochSubkeys derives purpose-separated subkeys bound to spaceId and epoch.
+// DeriveEpochSubkeys derives purpose-separated subkeys bound to spaceId and epoch
+// (with epoch-independent LeasePathKey / MetaKey and bounded memoization).
 func DeriveEpochSubkeys(epochMasterKey []byte, spaceID string, epoch int) (*EpochSubkeys, error) {
 	if len(epochMasterKey) != 32 {
 		return nil, errors.New("sync: epoch master key must be 32 bytes")
 	}
+	ck := subkeyCacheKey{
+		spaceID:   spaceID,
+		epoch:     epoch,
+		keyDigest: sha256.Sum256(epochMasterKey),
+	}
+	subkeyCacheMu.RLock()
+	if cached, ok := subkeyCache[ck]; ok {
+		subkeyCacheMu.RUnlock()
+		return cached, nil
+	}
+	subkeyCacheMu.RUnlock()
+
 	salt := []byte(fmt.Sprintf("starhelm-sync-epoch-v1|%s|%d", spaceID, epoch))
 	derive := func(purpose string) ([]byte, error) {
 		return hkdf.Key(sha256.New, epochMasterKey, salt, purpose, 32)
@@ -120,7 +162,7 @@ func DeriveEpochSubkeys(epochMasterKey []byte, spaceID string, epoch int) (*Epoc
 	if err != nil {
 		return nil, err
 	}
-	metaKey, err := derive("meta_key")
+	leasePathKey, err := DeriveLeasePathKey(epochMasterKey, spaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -128,13 +170,37 @@ func DeriveEpochSubkeys(epochMasterKey []byte, spaceID string, epoch int) (*Epoc
 	if err != nil {
 		return nil, err
 	}
-	return &EpochSubkeys{
-		OpsKey:   opsKey,
-		BlobKey:  blobKey,
-		LeaseKey: leaseKey,
-		MetaKey:  metaKey,
-		CredKey:  credKey,
-	}, nil
+	opsAEAD, err := connectproto.NewAESGCMAEAD(opsKey)
+	if err != nil {
+		return nil, err
+	}
+	blobAEAD, err := connectproto.NewAESGCMAEAD(blobKey)
+	if err != nil {
+		return nil, err
+	}
+	leaseAEAD, err := connectproto.NewAESGCMAEAD(leaseKey)
+	if err != nil {
+		return nil, err
+	}
+	sub := &EpochSubkeys{
+		OpsKey:       opsKey,
+		BlobKey:      blobKey,
+		LeaseKey:     leaseKey,
+		MetaKey:      leasePathKey,
+		LeasePathKey: leasePathKey,
+		CredKey:      credKey,
+		OpsAEAD:      opsAEAD,
+		BlobAEAD:     blobAEAD,
+		LeaseAEAD:    leaseAEAD,
+	}
+
+	subkeyCacheMu.Lock()
+	if len(subkeyCache) >= maxSubkeyCacheEntries {
+		clear(subkeyCache)
+	}
+	subkeyCache[ck] = sub
+	subkeyCacheMu.Unlock()
+	return sub, nil
 }
 
 // WrapEpochKey encrypts epochMasterKey to a recipient's X25519 public key (member or SpaceRecoveryX25519PubKey).
@@ -225,16 +291,11 @@ func objectAAD(spaceID string, epoch int, hostID, objectKey string) []byte {
 	return []byte(fmt.Sprintf("%s||%d||%s||%s", spaceID, epoch, hostID, strings.TrimLeft(objectKey, "/")))
 }
 
-// EncryptObject encrypts plaintext using AES-256-GCM bound to AAD = spaceId||epoch||hostId||objectKey.
+// EncryptObjectWithAEAD encrypts plaintext using a pre-built AES-256-GCM AEAD bound to AAD = spaceId||epoch||hostId||objectKey.
 // Wire format: [12-byte random nonce][ciphertext + 16-byte GCM tag].
-func EncryptObject(key []byte, spaceID string, epoch int, hostID, objectKey string, plaintext []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
+func EncryptObjectWithAEAD(gcm cipher.AEAD, spaceID string, epoch int, hostID, objectKey string, plaintext []byte) ([]byte, error) {
+	if gcm == nil {
+		return nil, errors.New("sync: nil aead")
 	}
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
@@ -247,15 +308,10 @@ func EncryptObject(key []byte, spaceID string, epoch int, hostID, objectKey stri
 	return out, nil
 }
 
-// DecryptObject decrypts an object encrypted by EncryptObject, enforcing exact AAD binding.
-func DecryptObject(key []byte, spaceID string, epoch int, hostID, objectKey string, ciphertext []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
+// DecryptObjectWithAEAD decrypts an object encrypted by EncryptObject/EncryptObjectWithAEAD using a pre-built AEAD.
+func DecryptObjectWithAEAD(gcm cipher.AEAD, spaceID string, epoch int, hostID, objectKey string, ciphertext []byte) ([]byte, error) {
+	if gcm == nil {
+		return nil, errors.New("sync: nil aead")
 	}
 	if len(ciphertext) < gcm.NonceSize()+gcm.Overhead() {
 		return nil, errors.New("sync: ciphertext too short")
@@ -270,10 +326,29 @@ func DecryptObject(key []byte, spaceID string, epoch int, hostID, objectKey stri
 	return pt, nil
 }
 
-// LeaseObjectKey hashes logicalLeaseName via HMAC-SHA256(metaKey, logicalLeaseName)[:24]
+// EncryptObject encrypts plaintext using AES-256-GCM bound to AAD = spaceId||epoch||hostId||objectKey.
+// Wire format: [12-byte random nonce][ciphertext + 16-byte GCM tag].
+func EncryptObject(key []byte, spaceID string, epoch int, hostID, objectKey string, plaintext []byte) ([]byte, error) {
+	gcm, err := connectproto.NewAESGCMAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	return EncryptObjectWithAEAD(gcm, spaceID, epoch, hostID, objectKey, plaintext)
+}
+
+// DecryptObject decrypts an object encrypted by EncryptObject, enforcing exact AAD binding.
+func DecryptObject(key []byte, spaceID string, epoch int, hostID, objectKey string, ciphertext []byte) ([]byte, error) {
+	gcm, err := connectproto.NewAESGCMAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	return DecryptObjectWithAEAD(gcm, spaceID, epoch, hostID, objectKey, ciphertext)
+}
+
+// LeaseObjectKey hashes logicalLeaseName via HMAC-SHA256(leasePathKey, logicalLeaseName)[:24]
 // into an opaque zero-knowledge path leases/<hmac24>.lease.enc.
-func LeaseObjectKey(metaKey []byte, logicalLeaseName string) string {
-	mac := hmac.New(sha256.New, metaKey)
+func LeaseObjectKey(leasePathKey []byte, logicalLeaseName string) string {
+	mac := hmac.New(sha256.New, leasePathKey)
 	mac.Write([]byte(strings.TrimSpace(logicalLeaseName)))
 	return "leases/" + hex.EncodeToString(mac.Sum(nil))[:24] + ".lease.enc"
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -12,7 +12,7 @@ import {
   type TextStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { usePreview } from '../context/PreviewContext';
+import { usePreviewActions } from '../context/PreviewContext';
 import { MermaidBlock } from './MermaidBlock';
 import {
   computeTableColumnWidths,
@@ -88,7 +88,7 @@ export function InlinePreviewImage({
   /** True for heuristic file-path mentions (not explicit `![alt](...)`); hides cleanly if file doesn't exist. */
   speculative?: boolean;
 }) {
-  const { resolveImageUri, openImagePreview, online } = usePreview();
+  const { resolveImageUri, openImagePreview, online } = usePreviewActions();
   const [uri, setUri] = useState<string | null>(
     /^data:image\//i.test(target) ? target : null,
   );
@@ -96,9 +96,19 @@ export function InlinePreviewImage({
   const [failed, setFailed] = useState(false);
   const [proxyTried, setProxyTried] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
+  const mountedRef = useRef(true);
+  const resolveSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
+    const reqSeq = ++resolveSeqRef.current;
     setFailed(false);
     setProxyTried(false);
     setAspectRatio(null);
@@ -109,7 +119,7 @@ export function InlinePreviewImage({
     }
     setLoading(true);
     void resolveImageUri(target, taskId, false, false, baseDir).then(res => {
-      if (!alive) return;
+      if (!alive || !mountedRef.current || resolveSeqRef.current !== reqSeq) return;
       if (res) {
         setUri(res);
         setFailed(false);
@@ -126,9 +136,11 @@ export function InlinePreviewImage({
 
   const handleImgError = () => {
     if (!proxyTried && /^https?:\/\//i.test(target) && online) {
+      const reqSeq = ++resolveSeqRef.current;
       setProxyTried(true);
       setLoading(true);
       void resolveImageUri(target, taskId, false, true, baseDir).then(res => {
+        if (!mountedRef.current || resolveSeqRef.current !== reqSeq) return;
         if (res) {
           setUri(res);
           setFailed(false);
@@ -494,7 +506,7 @@ export function InlineMarkdownText({
   numberOfLines?: number;
   selectable?: boolean;
 }) {
-  const { openFilePreview, openImagePreview } = usePreview();
+  const { openFilePreview, openImagePreview } = usePreviewActions();
   const src = String(content || '');
   if (!src) return null;
   const baseStyle: TextStyle = { color: theme.text1, fontSize: 14, lineHeight: 20, ...style };
@@ -951,7 +963,7 @@ export const MarkdownView = React.memo(function MarkdownView({
   taskId,
   baseDir,
 }: MarkdownViewProps) {
-  const { openFilePreview, openImagePreview, openHtmlPreview, defaultTaskId } = usePreview();
+  const { openFilePreview, openImagePreview, openHtmlPreview, defaultTaskId } = usePreviewActions();
   const src = String(content || '').trim();
   const blocks = React.useMemo(() => (src ? parseMarkdownBlocks(src) : []), [src]);
   if (!src) return null;

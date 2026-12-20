@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { usePreview } from '../context/PreviewContext';
+import { usePreviewActions } from '../context/PreviewContext';
 import { RADIUS, type ThemePalette } from '../theme';
 import { getGlobalTypography, resolveCssFontFamily } from '../typography';
 
@@ -202,10 +202,15 @@ export function MermaidBlock({
   code: string;
   compact?: boolean;
 }) {
-  const { openHtmlPreview } = usePreview();
+  const { openHtmlPreview } = usePreviewActions();
   const [showCode, setShowCode] = useState(false);
-  const [height, setHeight] = useState(compact ? 140 : 156);
+  const [height, setHeight] = useState(compact ? 140 : 180);
   const [renderErr, setRenderErr] = useState('');
+
+  useEffect(() => {
+    setRenderErr('');
+    setHeight(180);
+  }, [code, theme.mode]);
 
   const inlineHtml = useMemo(() => buildMermaidHtml(code, theme, false), [code, theme]);
   const fullHtml = useMemo(() => buildMermaidHtml(code, theme, true), [code, theme]);

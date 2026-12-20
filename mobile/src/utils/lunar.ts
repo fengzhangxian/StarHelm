@@ -143,7 +143,7 @@ const LUNAR_INFO: readonly number[] = [
   0x04af5, 0x04970, 0x064b0, 0x074a3, 0x0ea50, 0x06b58, 0x05ac0, 0x0ab60, 0x096e5, 0x092e0,
   0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5,
   0x0a950, 0x0b4a0, 0x0bca4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x05270, 0x0a930,
-  0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4f0, 0x05260, 0x0ea65, 0x0d520,
+  0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, 0x0d260, 0x0ea65, 0x0d520,
   0x0daa0, 0x076a3, 0x096d0, 0x04afb, 0x04ad0, 0x0a4d0, 0x1d0b6, 0x0d250, 0x0d520, 0x0dd45,
   0x0b5a0, 0x056d0, 0x055b2, 0x049b0, 0x0a577, 0x0a4b0, 0x0aa50, 0x1b255, 0x06d20, 0x0ada0,
   0x14b63, 0x09370, 0x049f8, 0x04970, 0x064b0, 0x168a6, 0x0ea50, 0x06b20, 0x1a6c4, 0x0aae0,
@@ -156,8 +156,22 @@ const LUNAR_INFO: readonly number[] = [
 
 const _solarTermYearCache = new Map<number, Record<string, string>>();
 const _calDayMetaCache = new Map<string, CalendarDayMeta>();
+const SOLAR_TERM_CACHE_CAP = 32;
+const CAL_DAY_META_CACHE_CAP = 512;
 const YMD_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 let dynamicStatutoryDays: Record<string, Exclude<CalendarRestType, ''>> = Object.create(null);
+
+function daysFromCivil(y: number, m: number, d: number): number {
+  const yr = m <= 2 ? y - 1 : y;
+  const era = Math.floor(yr >= 0 ? yr / 400 : (yr - 399) / 400);
+  const yoe = yr - era * 400;
+  const mp = m > 2 ? m - 3 : m + 9;
+  const doy = Math.floor((153 * mp + 2) / 5) + d - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+
+const LUNAR_START_CIVIL_DAY = daysFromCivil(1900, 1, 31);
 
 export function setDynamicStatutoryDays(map?: Record<string, string> | null): void {
   const next: Record<string, Exclude<CalendarRestType, ''>> = Object.create(null);
@@ -189,13 +203,26 @@ function lunarYearDays(idx: number): number {
   return sum;
 }
 
+// 202-entry prefix-sum table (cumulative days before lunar year 1900 + idx) for O(1) lookup
+const LUNAR_YEAR_CUMULATIVE = (() => {
+  const arr = new Int32Array(LUNAR_INFO.length + 1);
+  for (let i = 0; i < LUNAR_INFO.length; i++) {
+    arr[i + 1] = arr[i] + lunarYearDays(i);
+  }
+  return arr;
+})();
+const LUNAR_TOTAL_SPAN_DAYS = LUNAR_YEAR_CUMULATIVE[LUNAR_INFO.length];
+
 export function getStatutoryRestType(ymd: string): CalendarRestType {
   return dynamicStatutoryDays[ymd] || CN_STATUTORY_DAYS[ymd] || '';
 }
 
 export function getSolarTermForDay(year: number, month1: number, day: number): string {
   let yearMap = _solarTermYearCache.get(year);
-  if (!yearMap) {
+  if (yearMap) {
+    _solarTermYearCache.delete(year);
+    _solarTermYearCache.set(year, yearMap);
+  } else {
     yearMap = Object.create(null) as Record<string, string>;
     for (let i = 0; i < 24; i++) {
       const ms = 31556925974.7 * (year - 1900) + SOLAR_TERM_OFFSETS[i] * 60000 + Date.UTC(1900, 0, 6, 2, 5);
@@ -210,24 +237,24 @@ export function getSolarTermForDay(year: number, month1: number, day: number): s
         else delete yearMap[k];
       }
     }
-    if (_solarTermYearCache.size > 16) _solarTermYearCache.clear();
+    if (_solarTermYearCache.size >= SOLAR_TERM_CACHE_CAP) {
+      const oldest = _solarTermYearCache.keys().next().value;
+      if (oldest !== undefined) _solarTermYearCache.delete(oldest);
+    }
     _solarTermYearCache.set(year, yearMap);
   }
   return yearMap[`${pad2(month1)}-${pad2(day)}`] || '';
 }
 
-function getRawLunarParts(dateObj: Date): { month: string; dayNum: number } | null {
-  let offset = Math.round(
-    (Date.UTC(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate()) - LUNAR_START_UTC_MS) / 86400000,
-  );
-  if (offset < 0) return null;
-  let idx = 0;
-  for (; idx < LUNAR_INFO.length; idx++) {
-    const days = lunarYearDays(idx);
-    if (offset < days) break;
-    offset -= days;
-  }
-  if (idx >= LUNAR_INFO.length) return null;
+function getRawLunarPartsFromOffset(dayOffset: number): { month: string; dayNum: number } | null {
+  if (dayOffset < 0 || dayOffset >= LUNAR_TOTAL_SPAN_DAYS) return null;
+  const maxIdx = LUNAR_INFO.length - 1;
+  let idx = Math.floor(dayOffset / 365.2422);
+  if (idx < 0) idx = 0;
+  else if (idx > maxIdx) idx = maxIdx;
+  while (idx < maxIdx && dayOffset >= LUNAR_YEAR_CUMULATIVE[idx + 1]) idx++;
+  while (idx > 0 && dayOffset < LUNAR_YEAR_CUMULATIVE[idx]) idx--;
+  let offset = dayOffset - LUNAR_YEAR_CUMULATIVE[idx];
   const info = LUNAR_INFO[idx];
   const leap = info & 0xf;
   let isLeap = false;
@@ -253,7 +280,11 @@ function getRawLunarParts(dateObj: Date): { month: string; dayNum: number } | nu
 export function getCalendarDayMeta(dateObj: Date, ymd?: string): CalendarDayMeta {
   const key = ymd || formatYMD(dateObj);
   const cached = _calDayMetaCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    _calDayMetaCache.delete(key);
+    _calDayMetaCache.set(key, cached);
+    return cached;
+  }
 
   const y = dateObj.getFullYear();
   const m1 = dateObj.getMonth() + 1;
@@ -261,7 +292,8 @@ export function getCalendarDayMeta(dateObj: Date, ymd?: string): CalendarDayMeta
   const md = `${pad2(m1)}-${pad2(d)}`;
   const restType = getStatutoryRestType(key);
   const solarTerm = getSolarTermForDay(y, m1, d);
-  const lunar = getRawLunarParts(dateObj);
+  const dayOffset = daysFromCivil(y, m1, d) - LUNAR_START_CIVIL_DAY;
+  const lunar = getRawLunarPartsFromOffset(dayOffset);
 
   let lunarMonth = '';
   let lunarDay = '';
@@ -274,7 +306,7 @@ export function getCalendarDayMeta(dateObj: Date, ymd?: string): CalendarDayMeta
     lunarFull = `${lunar.month}${lunarDay}`;
     lunarKey = `${lunar.month}-${lunar.dayNum}`;
     if (lunar.month === '腊月' && lunar.dayNum >= 29) {
-      const tom = getRawLunarParts(addDays(dateObj, 1));
+      const tom = getRawLunarPartsFromOffset(dayOffset + 1);
       if (tom && tom.month === '正月' && tom.dayNum === 1) isEve = true;
     }
   }
@@ -311,7 +343,10 @@ export function getCalendarDayMeta(dateObj: Date, ymd?: string): CalendarDayMeta
   }
 
   const meta: CalendarDayMeta = { label, kind, restType, lunarFull, solarTerm };
-  if (_calDayMetaCache.size > 400) _calDayMetaCache.clear();
+  if (_calDayMetaCache.size >= CAL_DAY_META_CACHE_CAP) {
+    const oldest = _calDayMetaCache.keys().next().value;
+    if (oldest !== undefined) _calDayMetaCache.delete(oldest);
+  }
   _calDayMetaCache.set(key, meta);
   return meta;
 }

@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -30,13 +31,27 @@ import (
 	"starhelm/internal/sysutil"
 )
 
-const MaxAttachmentBytes int64 = 50 * 1024 * 1024 // 50MB single-file limit (§4.6)
+const (
+	MaxAttachmentBytes     int64 = 50 * 1024 * 1024 // 50MB single-file limit (§4.6)
+	previewCacheMaxBytes         = 32 * 1024 * 1024 // 32MB bounded LRU for image preview data URLs
+	previewCacheMaxItemCap       = 16 * 1024 * 1024 // never cache a single entry > 16MB
+)
+
+type previewLRUEntry struct {
+	key     string
+	dataURL string
+	bytes   int
+}
 
 // WorkspaceManager handles isolated git worktrees, non-code task directories, attachments, and 30-day retention (§4.3/§4.6/§4.8).
 type WorkspaceManager struct {
 	dataRoot           string
 	store              *store.Store
-	thumbLocks         sync.Map // thumbPath -> *sync.Mutex (prevents concurrent decode storms on large PNGs)
+	thumbLocks         [64]sync.Mutex // fixed FNV-32a striped locks (zero leak, zero alloc)
+	previewMu          sync.Mutex
+	previewMap         map[string]*list.Element
+	previewList        *list.List
+	previewBytes       int
 	blobMu             sync.RWMutex
 	attachmentHydrator func(ctx context.Context, att domain.Attachment, destPath string) (string, error)
 	blobUploadFn       func(ctx context.Context, sha256Hex string, plain []byte) error
@@ -45,6 +60,72 @@ type WorkspaceManager struct {
 
 func NewWorkspaceManager(dataRoot string, st *store.Store) *WorkspaceManager {
 	return &WorkspaceManager{dataRoot: dataRoot, store: st}
+}
+
+func fnv32aStripe(s string) uint32 {
+	const (
+		offset32 uint32 = 2166136261
+		prime32  uint32 = 16777619
+	)
+	h := offset32
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= prime32
+	}
+	return h & 63
+}
+
+func (w *WorkspaceManager) thumbLockFor(key string) *sync.Mutex {
+	return &w.thumbLocks[fnv32aStripe(key)]
+}
+
+func (w *WorkspaceManager) getCachedPreview(key string) (string, bool) {
+	w.previewMu.Lock()
+	defer w.previewMu.Unlock()
+	if w.previewMap == nil {
+		return "", false
+	}
+	if el, ok := w.previewMap[key]; ok {
+		w.previewList.MoveToFront(el)
+		return el.Value.(*previewLRUEntry).dataURL, true
+	}
+	return "", false
+}
+
+func (w *WorkspaceManager) putCachedPreview(key, dataURL string) {
+	sz := len(dataURL)
+	if sz == 0 || sz > previewCacheMaxItemCap {
+		return
+	}
+	w.previewMu.Lock()
+	defer w.previewMu.Unlock()
+	if w.previewMap == nil {
+		w.previewMap = make(map[string]*list.Element)
+		w.previewList = list.New()
+	}
+	if el, ok := w.previewMap[key]; ok {
+		ent := el.Value.(*previewLRUEntry)
+		w.previewBytes -= ent.bytes
+		ent.dataURL = dataURL
+		ent.bytes = sz
+		w.previewBytes += sz
+		w.previewList.MoveToFront(el)
+	} else {
+		ent := &previewLRUEntry{key: key, dataURL: dataURL, bytes: sz}
+		el := w.previewList.PushFront(ent)
+		w.previewMap[key] = el
+		w.previewBytes += sz
+	}
+	for w.previewBytes > previewCacheMaxBytes {
+		back := w.previewList.Back()
+		if back == nil {
+			break
+		}
+		w.previewList.Remove(back)
+		old := back.Value.(*previewLRUEntry)
+		delete(w.previewMap, old.key)
+		w.previewBytes -= old.bytes
+	}
 }
 
 // SetAttachmentHydrator registers the on-demand attachment download/decrypt callback (wired by sync engine).
@@ -335,11 +416,17 @@ func (w *WorkspaceManager) ReadImagePreviewFromPath(filePath, mimeHint string) (
 	if !strings.HasPrefix(mt, "image/") {
 		mt = "image/png"
 	}
+	cacheKey := fmt.Sprintf("%s|%d|%d|false|0|%s", filepath.Clean(filePath), info.Size(), info.ModTime().UnixNano(), mt)
+	if cached, ok := w.getCachedPreview(cacheKey); ok {
+		return cached, nil
+	}
 	b, err := os.ReadFile(filePath)
 	if err != nil {
 		return "", err
 	}
-	return "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(b), nil
+	dataURL := "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(b)
+	w.putCachedPreview(cacheKey, dataURL)
+	return dataURL, nil
 }
 
 // ReadImageThumbnailFromPath returns a cached 360px JPEG thumbnail data URL (~15KB) for fast WebView2 gallery display.
@@ -355,21 +442,29 @@ func (w *WorkspaceManager) ReadImageThumbnailFromPath(filePath, mimeHint string,
 	if maxWidth <= 0 {
 		maxWidth = 960
 	}
-	sum := sha1.Sum([]byte(fmt.Sprintf("%s:%d:%d:%d:v2", filepath.Clean(filePath), info.Size(), info.ModTime().UnixNano(), maxWidth)))
+	cleanPath := filepath.Clean(filePath)
+	cacheKey := fmt.Sprintf("%s|%d|%d|true|%d", cleanPath, info.Size(), info.ModTime().UnixNano(), maxWidth)
+	if cached, ok := w.getCachedPreview(cacheKey); ok {
+		return cached, nil
+	}
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s:%d:%d:%d:v2", cleanPath, info.Size(), info.ModTime().UnixNano(), maxWidth)))
 	// Always store thumbnails under StarHelm's own data directory so previewing repo images never pollutes user Git worktrees!
 	thumbDir := filepath.Join(w.dataRoot, "thumb-cache")
 	thumbPath := filepath.Join(thumbDir, hex.EncodeToString(sum[:8])+".jpg")
 	if tb, rErr := os.ReadFile(thumbPath); rErr == nil && len(tb) > 0 {
-		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(tb), nil
+		dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(tb)
+		w.putCachedPreview(cacheKey, dataURL)
+		return dataURL, nil
 	}
 
-	// Singleflight per thumbPath so concurrent UI requests never decode the same 15MB PNG in parallel!
-	muAny, _ := w.thumbLocks.LoadOrStore(thumbPath, &sync.Mutex{})
-	tMu := muAny.(*sync.Mutex)
+	// Striped FNV-32a lock per thumbPath so concurrent UI requests never decode the same 15MB PNG in parallel (zero leak).
+	tMu := w.thumbLockFor(thumbPath)
 	tMu.Lock()
 	defer tMu.Unlock()
 	if tb, rErr := os.ReadFile(thumbPath); rErr == nil && len(tb) > 0 {
-		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(tb), nil
+		dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(tb)
+		w.putCachedPreview(cacheKey, dataURL)
+		return dataURL, nil
 	}
 
 	// Guard against giant image files causing memory spikes during full decode
@@ -464,7 +559,9 @@ func (w *WorkspaceManager) ReadImageThumbnailFromPath(filePath, mimeHint string,
 			}
 		}
 	}
-	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+	dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	w.putCachedPreview(cacheKey, dataURL)
+	return dataURL, nil
 }
 
 // PrepareWorkspace sets up an isolated git worktree for code tasks or a clean sandbox dir for non-code tasks (§4.3 / B1-B2).
@@ -1133,7 +1230,6 @@ func (w *WorkspaceManager) pruneThumbCache(cutoff time.Time) {
 		}
 		if fi.ModTime().Before(cutoff) {
 			_ = os.Remove(p)
-			w.thumbLocks.Delete(p)
 			continue
 		}
 		totalBytes += fi.Size()
@@ -1146,7 +1242,6 @@ func (w *WorkspaceManager) pruneThumbCache(cutoff time.Time) {
 				break
 			}
 			if os.Remove(f.path) == nil {
-				w.thumbLocks.Delete(f.path)
 				totalBytes -= f.size
 			}
 		}

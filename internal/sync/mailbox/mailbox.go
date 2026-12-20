@@ -56,6 +56,16 @@ type ExtendedMailbox interface {
 	LastQuota() QuotaInfo
 }
 
+// IncrementalLister is optionally implemented by backends supporting ETag / cursor-based incremental listings.
+type IncrementalLister interface {
+	ListWithOptions(ctx context.Context, prefix, after, ifNoneMatch string) (entries []MailboxObject, etag string, notModified bool, err error)
+}
+
+// ConditionalGetter is optionally implemented by backends supporting conditional GET via If-None-Match.
+type ConditionalGetter interface {
+	GetIfModified(ctx context.Context, key, ifNoneMatch string) (data []byte, etag string, notModified bool, err error)
+}
+
 // WakeEvent is emitted by Relay WebSocket wake stream when another device updates an object in the space.
 type WakeEvent struct {
 	Type    string `json:"type"`

@@ -362,6 +362,23 @@ func DeterministicBatchSyncKey(subSyncKeys []string) string {
 	return "batch:" + hex.EncodeToString(sum[:16])
 }
 
+type lifecycleBundleWire struct {
+	domain.LifecycleBundle
+	NeedsMeSince *time.Time `json:"nms,omitempty"`
+}
+
+func lifecycleBundleWireFromTask(t domain.Task) lifecycleBundleWire {
+	return lifecycleBundleWire{
+		LifecycleBundle: LifecycleBundleFromTask(t),
+		NeedsMeSince:    t.NeedsMeSince,
+	}
+}
+
+func applyLifecycleBundleWire(t *domain.Task, lb lifecycleBundleWire) {
+	applyLifecycleBundle(t, lb.LifecycleBundle)
+	t.NeedsMeSince = lb.NeedsMeSince
+}
+
 // LifecycleBundleFromTask extracts the atomic 11-state lifecycle bundle from a Task.
 func LifecycleBundleFromTask(t domain.Task) domain.LifecycleBundle {
 	return domain.LifecycleBundle{
@@ -452,6 +469,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_task_runs_sync_key ON task_runs(sync_key, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_runs_status_upd ON task_runs(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_runs_delta ON task_runs(delta_blob_sha256) WHERE delta_blob_sha256 != '';
 
 CREATE TABLE IF NOT EXISTS sync_ops (
 	op_id TEXT PRIMARY KEY,
@@ -560,10 +578,11 @@ func (s *Store) backfillTasksSyncKeyAndRuntime(ctx context.Context) error {
 	defer func() { _ = tx.Rollback() }()
 
 	type rowItem struct {
-		id        string
-		syncKey   string
-		updatedAt string
-		task      domain.Task
+		id              string
+		syncKey         string
+		updatedAt       string
+		task            domain.Task
+		unmarshalFailed bool
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, sync_key, payload_json, updated_at FROM tasks`)
 	if err != nil {
@@ -576,13 +595,15 @@ func (s *Store) backfillTasksSyncKeyAndRuntime(ctx context.Context) error {
 			continue
 		}
 		var t domain.Task
+		unmarshalFailed := false
 		if json.Unmarshal([]byte(raw), &t) != nil {
+			unmarshalFailed = true
 			t.ID = id
 		}
 		if t.ID == "" {
 			t.ID = id
 		}
-		all = append(all, rowItem{id: id, syncKey: strings.TrimSpace(sk), updatedAt: upd, task: t})
+		all = append(all, rowItem{id: id, syncKey: strings.TrimSpace(sk), updatedAt: upd, task: t, unmarshalFailed: unmarshalFailed})
 	}
 	_ = rows.Close()
 
@@ -645,11 +666,16 @@ func (s *Store) backfillTasksSyncKeyAndRuntime(ctx context.Context) error {
 				// Duplicate row: allocate a unique alias key, record in task_aliases, and archive duplicate.
 				aliasKey := ""
 				if ext := strings.TrimSpace(item.task.ExternalID); ext != "" {
-					cand := "dida365:" + ext
-					if item.task.Source == domain.SourceYunxiao {
+					cand := ""
+					switch item.task.Source {
+					case domain.SourceDida, domain.SourceDingTalkDida:
+						if !strings.HasPrefix(ext, "dingtalk:") {
+							cand = "dida365:" + ext
+						}
+					case domain.SourceYunxiao:
 						cand = fmt.Sprintf("yunxiao:%s:%s:dup:%s", strings.TrimSpace(item.task.SourceOrgID), ext, item.id)
 					}
-					if !usedKeys[cand] {
+					if cand != "" && !usedKeys[cand] {
 						aliasKey = cand
 					}
 				}
@@ -698,6 +724,12 @@ ON CONFLICT(alias_key) DO UPDATE SET canonical_key = excluded.canonical_key, rea
 				return fmt.Errorf("store: insert migration alias %s: %w", u.finalKey, err)
 			}
 		}
+		if item.unmarshalFailed {
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET sync_key = ? WHERE id = ?`, u.finalKey, item.id); err != nil {
+				return fmt.Errorf("store: update task sync_key %s: %w", item.id, err)
+			}
+			continue
+		}
 		item.task.SyncKey = u.finalKey
 		b, mErr := json.Marshal(item.task)
 		if mErr != nil {
@@ -723,7 +755,7 @@ VALUES(?, ?, ?, ?, ?, ?, 0, ?)
 			return fmt.Errorf("store: backfill task_local_runtime %s: %w", item.id, err)
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.InvalidateTaskCache)
 }
 
 func (s *Store) backfillCodeReviewsSyncKey(ctx context.Context) error {
@@ -783,7 +815,7 @@ func (s *Store) backfillCodeReviewsSyncKey(ctx context.Context) error {
 			_, _ = tx.ExecContext(ctx, `UPDATE code_review_items SET sync_key = ? WHERE id = ?`, sk, r.id)
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateCodeReviewsCache)
 }
 
 func (s *Store) backfillAutomationsSyncKey(ctx context.Context) error {
@@ -823,7 +855,7 @@ func (s *Store) backfillAutomationsSyncKey(ctx context.Context) error {
 			_, _ = tx.ExecContext(ctx, `UPDATE automations SET sync_key = ? WHERE id = ?`, sk, r.id)
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateAutomationsCache)
 }
 
 func (s *Store) backfillChatSessionsSyncKey(ctx context.Context) error {
@@ -863,7 +895,7 @@ func (s *Store) backfillChatSessionsSyncKey(ctx context.Context) error {
 			_, _ = tx.ExecContext(ctx, `UPDATE chat_sessions SET sync_key = ? WHERE id = ?`, sk, r.id)
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, s.invalidateChatSessionsCache)
 }
 
 // =========================================================================
@@ -876,22 +908,17 @@ func (s *Store) ResolveTaskIDBySyncKey(ctx context.Context, syncKey string) (str
 	if syncKey == "" {
 		return "", nil
 	}
-	canonical, err := s.ResolveCanonicalSyncKey(ctx, syncKey)
-	if err != nil {
-		return "", err
-	}
 	var id string
-	err = s.rdb().QueryRowContext(ctx, `SELECT id FROM tasks WHERE sync_key = ?`, canonical).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		if canonical != syncKey {
-			err = s.rdb().QueryRowContext(ctx, `SELECT id FROM tasks WHERE sync_key = ?`, syncKey).Scan(&id)
-			if errors.Is(err, sql.ErrNoRows) {
-				return "", nil
-			}
-			return id, err
+	err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		canonical := resolveCanonicalFromMap(st.aliases, syncKey)
+		if tid, ok := st.bySyncKey[canonical]; ok {
+			id = tid
+			return
 		}
-		return "", nil
-	}
+		if canonical != syncKey {
+			id = st.bySyncKey[syncKey]
+		}
+	})
 	return id, err
 }
 
@@ -902,11 +929,33 @@ func (s *Store) ResolveSyncKeyByTaskID(ctx context.Context, taskID string) (stri
 		return "", nil
 	}
 	var sk string
-	err := s.rdb().QueryRowContext(ctx, `SELECT sync_key FROM tasks WHERE id = ?`, taskID).Scan(&sk)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		if t, ok := st.byID[taskID]; ok {
+			sk = t.SyncKey
+		}
+	})
 	return sk, err
+}
+
+func resolveCanonicalFromMap(aliases map[string]string, syncKey string) string {
+	cur := strings.TrimSpace(syncKey)
+	if cur == "" || len(aliases) == 0 {
+		return cur
+	}
+	next, ok := aliases[cur]
+	if !ok || next == "" || next == cur {
+		return cur
+	}
+	seen := map[string]bool{cur: true}
+	for i := 0; i < 8; i++ {
+		next, ok = aliases[cur]
+		if !ok || next == "" || seen[next] {
+			break
+		}
+		cur = next
+		seen[cur] = true
+	}
+	return cur
 }
 
 func resolveCanonicalSyncKeyTx(ctx context.Context, tx *sql.Tx, syncKey string) string {
@@ -973,36 +1022,71 @@ func resolveTaskIDBySyncKeyTx(ctx context.Context, tx *sql.Tx, syncKey string) s
 
 // ensureUniqueTaskSyncKeyTx ensures task t has a sync_key that does not collide with another task row's sync_key.
 // If another task already owns the desired sync_key (e.g. concurrent DingTalk duplicate), it records an alias
-// mapping the fallback key to the canonical key so the UNIQUE index never fails.
-func ensureUniqueTaskSyncKeyTx(ctx context.Context, tx *sql.Tx, t *domain.Task) (string, error) {
+// mapping the fallback key to the canonical key so the UNIQUE index never fails, and emits an alias SyncOp.
+func (s *Store) ensureUniqueTaskSyncKeyTx(ctx context.Context, tx *sql.Tx, t *domain.Task) (string, string, string, error) {
 	desired := ComputeTaskSyncKey(*t)
 	var ownerID string
 	err := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE sync_key = ?`, desired).Scan(&ownerID)
 	if err == nil && ownerID != "" && ownerID != t.ID {
 		aliasKey := ""
 		if ext := strings.TrimSpace(t.ExternalID); ext != "" {
-			cand := "dida365:" + ext
-			if t.Source == domain.SourceYunxiao {
+			cand := ""
+			switch t.Source {
+			case domain.SourceDida, domain.SourceDingTalkDida:
+				if !strings.HasPrefix(ext, "dingtalk:") {
+					cand = "dida365:" + ext
+				}
+			case domain.SourceYunxiao:
 				cand = fmt.Sprintf("yunxiao:%s:%s:dup:%s", strings.TrimSpace(t.SourceOrgID), ext, t.ID)
 			}
-			var tmp string
-			if qErr := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE sync_key = ?`, cand).Scan(&tmp); errors.Is(qErr, sql.ErrNoRows) || tmp == t.ID {
-				aliasKey = cand
+			if cand != "" {
+				var tmp string
+				if qErr := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE sync_key = ?`, cand).Scan(&tmp); errors.Is(qErr, sql.ErrNoRows) || tmp == t.ID {
+					aliasKey = cand
+				}
 			}
 		}
 		if aliasKey == "" {
 			aliasKey = "dup:" + t.ID
 		}
 		hlc := FormatHistoricalHLC(t.UpdatedAt, 0, "local")
-		_, _ = tx.ExecContext(ctx, `
+		hostID, nextHLC, recOK := s.syncRecorder(ctx)
+		if recOK {
+			hlc = nextHLC()
+		}
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_aliases(alias_key, canonical_key, reason, hlc) VALUES(?, ?, ?, ?)
 ON CONFLICT(alias_key) DO UPDATE SET canonical_key = excluded.canonical_key, reason = excluded.reason, hlc = excluded.hlc
-`, aliasKey, desired, "duplicate_sync_key", hlc)
+`, aliasKey, desired, "duplicate_sync_key", hlc); err != nil {
+			return "", "", "", err
+		}
+		if recOK {
+			alias := domain.TaskAlias{
+				AliasKey:     aliasKey,
+				CanonicalKey: desired,
+				Reason:       "duplicate_sync_key",
+				HLC:          hlc,
+			}
+			op := domain.SyncOp{
+				OpID:       s.nextOpID(hlc, hostID),
+				HLC:        hlc,
+				HostID:     hostID,
+				EntityType: "alias",
+				EntityKey:  aliasKey,
+				Field:      "canonical",
+				OpKind:     "set",
+				ValueJSON:  marshalJSONString(alias),
+				CreatedAt:  time.Now().UTC(),
+			}
+			if err := s.AppendSyncOpsTx(ctx, tx, []domain.SyncOp{op}); err != nil {
+				return "", "", "", err
+			}
+		}
 		t.SyncKey = aliasKey
-		return aliasKey, nil
+		return aliasKey, desired, hlc, nil
 	}
 	t.SyncKey = desired
-	return desired, nil
+	return desired, "", "", nil
 }
 
 func upsertTaskLocalRuntimeTx(ctx context.Context, tx *sql.Tx, t domain.Task) error {
@@ -1040,6 +1124,7 @@ func preserveLocalRuntimeFields(dst *domain.Task, existing *domain.Task) {
 	dst.ElapsedSec = existing.ElapsedSec
 	dst.LastOutputAt = existing.LastOutputAt
 	dst.CheckpointWaitSec = existing.CheckpointWaitSec
+	dst.Stalled = existing.Stalled
 }
 
 // =========================================================================
@@ -1181,7 +1266,7 @@ func (s *Store) UpsertTaskRun(ctx context.Context, run domain.TaskRunProjection)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	if err := upsertTaskRunTx(ctx, tx, run); err != nil {
 		return err
@@ -1211,7 +1296,7 @@ func (s *Store) UpsertTaskRun(ctx context.Context, run domain.TaskRunProjection)
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 func upsertTaskRunTx(ctx context.Context, tx *sql.Tx, run domain.TaskRunProjection) error {
@@ -1334,11 +1419,72 @@ func (s *Store) AppendSyncOps(ctx context.Context, ops []domain.SyncOp) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	if err := s.AppendSyncOpsTx(ctx, tx, ops); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
+}
+
+func (s *Store) markTxSyncPending(tx *sql.Tx) {
+	if tx == nil {
+		return
+	}
+	s.syncMu.Lock()
+	if s.syncPendingTxs == nil {
+		s.syncPendingTxs = make(map[*sql.Tx]bool, 4)
+	}
+	s.syncPendingTxs[tx] = true
+	s.syncMu.Unlock()
+}
+
+func (s *Store) clearTxSyncPending(tx *sql.Tx) bool {
+	if tx == nil {
+		return false
+	}
+	s.syncMu.Lock()
+	pending := s.syncPendingTxs[tx]
+	if pending {
+		delete(s.syncPendingTxs, tx)
+	}
+	s.syncMu.Unlock()
+	return pending
+}
+
+func (s *Store) rollbackTx(tx *sql.Tx) {
+	if tx == nil {
+		return
+	}
+	s.clearTxSyncPending(tx)
+	_ = tx.Rollback()
+}
+
+func (s *Store) commitTx(tx *sql.Tx) error {
+	return s.commitTxWith(tx, nil)
+}
+
+func (s *Store) commitTxWith(tx *sql.Tx, postCommit func()) error {
+	s.commitOrderMu.Lock()
+	err := tx.Commit()
+	pending := s.clearTxSyncPending(tx)
+	if err != nil {
+		s.commitOrderMu.Unlock()
+		return err
+	}
+	s.bumpMutation()
+	if postCommit != nil {
+		postCommit()
+	}
+	s.commitOrderMu.Unlock()
+	if pending {
+		s.syncMu.RLock()
+		notify := s.syncWriteNotify
+		s.syncMu.RUnlock()
+		if notify != nil {
+			notify()
+		}
+	}
+	return nil
 }
 
 // AppendSyncOpsTx appends ops to sync_ops and advances sync_field_clocks inside tx.
@@ -1370,12 +1516,7 @@ ON CONFLICT(op_id) DO NOTHING
 		}
 	}
 	if hasLocalUnuploaded {
-		s.syncMu.RLock()
-		notify := s.syncWriteNotify
-		s.syncMu.RUnlock()
-		if notify != nil {
-			notify()
-		}
+		s.markTxSyncPending(tx)
 	}
 	return nil
 }
@@ -1453,14 +1594,238 @@ func (s *Store) CountPendingSyncOps(ctx context.Context) (int, error) {
 	return cnt, err
 }
 
-// PruneUploadedSyncOpsBefore deletes already-uploaded sync_ops created strictly before cutoff.
+var knownTaskSyncFields = map[string]bool{
+	"lifecycle_bundle": true, "source": true, "external_id": true,
+	"source_project_id": true, "source_project": true, "source_org_id": true,
+	"source_label": true, "source_url": true, "source_status": true,
+	"source_status_id": true, "source_work_item_type_id": true,
+	"source_requester": true, "source_channel": true, "source_assignee": true,
+	"source_assignee_id": true, "source_created_at": true, "source_category": true,
+	"source_changed": true, "source_update_msg": true, "dismissed_source_sig": true,
+	"dingtalk_anchor": true, "dingtalk_cat": true, "dingtalk_conv_type": true,
+	"dingtalk_sender_id": true, "title": true, "description": true, "priority": true,
+	"start_at": true, "due_at": true, "progress": true, "fields": true,
+	"source_media": true, "latest_progress": true, "scheduled_dispatch_at": true,
+	"scheduled_dispatch": true, "pinned": true, "handed_off_to": true,
+	"handed_off_to_id": true, "handed_off_at": true, "queue_order": true,
+	"station_id": true, "station_name": true, "owner_host_id": true,
+	"owner_host_name": true, "target_host_id": true, "sub_agent": true,
+	"detachable": true, "repo_label": true, "branch_name": true, "is_code_task": true,
+	"permission_mode": true, "model": true, "effort": true, "sandbox": true,
+	"extra_notes": true, "phase": true, "started_at": true, "summary": true,
+	"verify_result": true, "caveats": true, "artifact_ref": true,
+	"writeback_draft": true, "writeback_status": true, "writeback_error": true,
+	"writeback_key": true, "last_error": true, "files": true, "parent_batch_id": true,
+	"depends_on_task_id": true, "subtasks": true, "split_children": true,
+	"auto_dispatch_on_dep": true, "handoff_context": true, "use_worktree": true,
+	"auto_cross_review": true, "cross_review_status": true, "review_findings": true,
+	"rework_count": true, "rework_history": true, "queued_messages": true,
+	"devops": true, "release": true, "active_checkpoint": true, "split_reviewed": true,
+	"split_review_note": true, "split_ready_prompted": true, "created_at": true,
+}
+
+func isKnownSyncOpSchema(entityType, entityKey, field string) bool {
+	switch entityType {
+	case "blob_ref":
+		return false // Always preserve blob_ref ops for deferred attachment materialization & GC refs
+	case "task":
+		return knownTaskSyncFields[field] ||
+			strings.HasPrefix(field, "tags:item:") ||
+			strings.HasPrefix(field, "comments:item:") ||
+			strings.HasPrefix(field, "source_events:item:")
+	case "automation":
+		return field == "rule" || strings.HasPrefix(field, "run:")
+	case "chat":
+		return field == "session" || strings.HasPrefix(field, "msg:")
+	case "setting":
+		if entityKey == "app_settings" {
+			return field == "credentials" || sharedAppSettingsKeySet[field]
+		}
+		if strings.HasPrefix(entityKey, "kv:") {
+			kvKey := strings.TrimSpace(strings.TrimPrefix(entityKey, "kv:"))
+			_, allowed := sharedKVWhitelist[kvKey]
+			return allowed
+		}
+		return false
+	case "run", "writeback", "tombstone", "alias", "code_review", "host_cmd":
+		return true
+	default:
+		return false
+	}
+}
+
+// PruneUploadedSyncOpsBefore deletes already-uploaded sync_ops created strictly before cutoff,
+// excluding preserved entity_type = 'blob_ref' ops and preserved unknown-schema ops.
 func (s *Store) PruneUploadedSyncOpsBefore(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM sync_ops WHERE uploaded = 1 AND created_at < ?`, cutoff.UTC().Format(time.RFC3339Nano))
+	cutoffStr := cutoff.UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT op_id, entity_type, entity_key, field
+FROM sync_ops
+WHERE uploaded = 1 AND created_at < ? AND entity_type != 'blob_ref'`, cutoffStr)
+	if err != nil {
+		return 0, err
+	}
+	var toDelete []string
+	for rows.Next() {
+		var opID, et, ek, field string
+		if rows.Scan(&opID, &et, &ek, &field) != nil {
+			continue
+		}
+		if isKnownSyncOpSchema(et, ek, field) {
+			toDelete = append(toDelete, opID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+	if len(toDelete) == 0 {
+		return 0, nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM sync_ops WHERE op_id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	var pruned int64
+	for _, opID := range toDelete {
+		res, dErr := stmt.ExecContext(ctx, opID)
+		if dErr != nil {
+			return 0, dErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			pruned += n
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return pruned, nil
+}
+
+// GetTaskFieldClocks returns all recorded per-field HLC clocks for a task sync_key in a single read query.
+func (s *Store) GetTaskFieldClocks(ctx context.Context, syncKey string) (map[string]string, error) {
+	syncKey = strings.TrimSpace(syncKey)
+	clocks := make(map[string]string)
+	if syncKey == "" {
+		return clocks, nil
+	}
+	rows, err := s.rdb().QueryContext(ctx, `SELECT field, hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ?`, syncKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var field, hlc string
+		if rows.Scan(&field, &hlc) == nil {
+			field = strings.TrimSpace(field)
+			hlc = strings.TrimSpace(hlc)
+			if field != "" && hlc != "" {
+				clocks[field] = hlc
+			}
+		}
+	}
+	return clocks, rows.Err()
+}
+
+// PruneStaleSyncMetadata cleans up aged sync tombstones (and their orphaned field clocks),
+// old finished task_runs (retaining at least the latest run per sync_key), and aged
+// writeback_ledger entries belonging to completed/archived/cancelled or deleted tasks.
+func (s *Store) PruneStaleSyncMetadata(ctx context.Context, retention time.Duration) error {
+	if retention <= 0 {
+		retention = 90 * 24 * time.Hour
+	}
+	now := time.Now().UTC()
+	tombstoneCutoff := now.Add(-retention).Format(time.RFC3339Nano)
+	runsCutoff := now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	wbCutoff := now.Add(-60 * 24 * time.Hour).Format(time.RFC3339Nano)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Collect and prune aged sync_tombstones along with their orphaned sync_field_clocks.
+	type tbKey struct {
+		entityType string
+		syncKey    string
+	}
+	var prunedTBs []tbKey
+	tbRows, err := tx.QueryContext(ctx, `SELECT entity_type, sync_key FROM sync_tombstones WHERE deleted_at < ?`, tombstoneCutoff)
+	if err != nil {
+		return fmt.Errorf("store: query stale sync_tombstones: %w", err)
+	}
+	for tbRows.Next() {
+		var k tbKey
+		if tbRows.Scan(&k.entityType, &k.syncKey) == nil {
+			prunedTBs = append(prunedTBs, k)
+		}
+	}
+	if err := tbRows.Err(); err != nil {
+		_ = tbRows.Close()
+		return err
+	}
+	_ = tbRows.Close()
+
+	if len(prunedTBs) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_tombstones WHERE deleted_at < ?`, tombstoneCutoff); err != nil {
+			return fmt.Errorf("store: prune sync_tombstones: %w", err)
+		}
+		fcStmt, err := tx.PrepareContext(ctx, `DELETE FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ?`)
+		if err != nil {
+			return err
+		}
+		for _, k := range prunedTBs {
+			if _, err := fcStmt.ExecContext(ctx, k.entityType, k.syncKey); err != nil {
+				_ = fcStmt.Close()
+				return fmt.Errorf("store: prune orphaned sync_field_clocks: %w", err)
+			}
+		}
+		_ = fcStmt.Close()
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM deleted_task_tombstones WHERE deleted_at < ?`, tombstoneCutoff); err != nil {
+		return fmt.Errorf("store: prune deleted_task_tombstones: %w", err)
+	}
+
+	// 2. Prune finished task_runs older than 30d while keeping at least the latest run per sync_key.
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM task_runs
+WHERE status NOT IN ('running', 'needs_me', 'queued')
+  AND updated_at < ?
+  AND run_id NOT IN (
+      SELECT run_id FROM (
+          SELECT run_id, ROW_NUMBER() OVER (PARTITION BY sync_key ORDER BY updated_at DESC, run_id DESC) AS rn
+          FROM task_runs
+      ) WHERE rn = 1
+  )`, runsCutoff); err != nil {
+		return fmt.Errorf("store: prune stale task_runs: %w", err)
+	}
+
+	// 3. Prune writeback_ledger entries older than 60d whose tasks are done/archived/cancelled or deleted.
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM writeback_ledger
+WHERE created_at < ?
+  AND (
+      NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = writeback_ledger.task_id)
+      OR EXISTS (SELECT 1 FROM tasks t WHERE t.id = writeback_ledger.task_id AND t.status IN ('done', 'archived', 'cancelled'))
+  )`, wbCutoff); err != nil {
+		return fmt.Errorf("store: prune stale writeback_ledger: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.deletedExtTombstonesPlus1.Store(0)
+	return nil
 }
 
 // GetFieldClock returns the highest recorded HLC for (entityType, entityKey, field), or "" if absent.
@@ -1571,7 +1936,7 @@ func (s *Store) UpsertTaskAlias(ctx context.Context, alias domain.TaskAlias) err
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO task_aliases(alias_key, canonical_key, reason, hlc)
 VALUES(?, ?, ?, ?)
@@ -1603,7 +1968,9 @@ WHERE excluded.hlc >= task_aliases.hlc
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, func() {
+		s.cachePutAlias(alias.AliasKey, alias.CanonicalKey, alias.HLC)
+	})
 }
 
 // ResolveCanonicalSyncKey follows task_aliases to the canonical sync_key (cycle-safe).
@@ -1612,24 +1979,14 @@ func (s *Store) ResolveCanonicalSyncKey(ctx context.Context, syncKey string) (st
 	if cur == "" {
 		return "", nil
 	}
-	seen := map[string]bool{cur: true}
-	for i := 0; i < 8; i++ {
-		var next string
-		err := s.rdb().QueryRowContext(ctx, `SELECT canonical_key FROM task_aliases WHERE alias_key = ?`, cur).Scan(&next)
-		if errors.Is(err, sql.ErrNoRows) {
-			return cur, nil
-		}
-		if err != nil {
-			return cur, err
-		}
-		next = strings.TrimSpace(next)
-		if next == "" || seen[next] {
-			return cur, nil
-		}
-		cur = next
-		seen[cur] = true
+	var out string
+	err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		out = resolveCanonicalFromMap(st.aliases, cur)
+	})
+	if err != nil {
+		return cur, err
 	}
-	return cur, nil
+	return out, nil
 }
 
 // ListTaskAliases returns all recorded sync_key alias mappings.
@@ -2003,8 +2360,8 @@ func extractCredentialsBundle(cfg domain.AppSettings) syncedCredentialsBundle {
 }
 
 func (s *Store) isSyncCredentialsEnabledTx(ctx context.Context, tx *sql.Tx, cfg *domain.AppSettings) bool {
-	if cfg != nil && cfg.EffectiveSyncConfig().SyncCredentials {
-		return true
+	if cfg != nil && cfg.Sync != nil {
+		return cfg.Sync.SyncCredentials
 	}
 	s.syncMu.RLock()
 	inMem := s.syncCreds
@@ -2034,6 +2391,64 @@ func marshalJSONString(v any) string {
 }
 
 func jsonEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	switch va := a.(type) {
+	case string:
+		if vb, ok := b.(string); ok {
+			return va == vb
+		}
+	case bool:
+		if vb, ok := b.(bool); ok {
+			return va == vb
+		}
+	case int:
+		if vb, ok := b.(int); ok {
+			return va == vb
+		}
+	case int64:
+		if vb, ok := b.(int64); ok {
+			return va == vb
+		}
+	case float64:
+		if vb, ok := b.(float64); ok {
+			return va == vb
+		}
+	case domain.SourceKind:
+		if vb, ok := b.(domain.SourceKind); ok {
+			return va == vb
+		}
+	case domain.TaskStatus:
+		if vb, ok := b.(domain.TaskStatus); ok {
+			return va == vb
+		}
+	case domain.WritebackStatus:
+		if vb, ok := b.(domain.WritebackStatus); ok {
+			return va == vb
+		}
+	case domain.StationID:
+		if vb, ok := b.(domain.StationID); ok {
+			return va == vb
+		}
+	case domain.PermissionMode:
+		if vb, ok := b.(domain.PermissionMode); ok {
+			return va == vb
+		}
+	case *time.Time:
+		if vb, ok := b.(*time.Time); ok {
+			if va == vb {
+				return true
+			}
+			if va == nil || vb == nil {
+				return false
+			}
+			return va.Equal(*vb)
+		}
+	}
 	ba, ea := json.Marshal(a)
 	bb, eb := json.Marshal(b)
 	if ea != nil || eb != nil {
@@ -2350,7 +2765,7 @@ func (s *Store) buildTaskFieldOps(
 	}
 
 	// 1. Atomic lifecycle_bundle
-	newLB := LifecycleBundleFromTask(newTask)
+	newLB := lifecycleBundleWireFromTask(newTask)
 	if isBaseline {
 		// Section 7.2 rule 4: historical stuck running/needs_me without an active run downgrades cleanly.
 		if newLB.Status == domain.StatusRunning {
@@ -2362,7 +2777,7 @@ func (s *Store) buildTaskFieldOps(
 	if oldTask == nil {
 		emit("lifecycle_bundle", "set", newLB)
 	} else {
-		oldLB := LifecycleBundleFromTask(*oldTask)
+		oldLB := lifecycleBundleWireFromTask(*oldTask)
 		if !jsonEqual(oldLB, newLB) {
 			emit("lifecycle_bundle", "set", newLB)
 		}
@@ -2895,6 +3310,7 @@ func (s *Store) recordCodeReviewOpTx(ctx context.Context, tx *sql.Tx, item domai
 	clean := item
 	clean.RepoPath = ""
 	clean.InspectedLocalRepo = ""
+	clean.DiffPreview = ""
 	hlc := nextHLC()
 	op := domain.SyncOp{
 		OpID:       s.nextOpID(hlc, hostID),
@@ -3083,11 +3499,13 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 	}
 	var prevShared map[string]string
 	var prevCreds syncedCredentialsBundle
+	prevSyncCreds := false
 	hasPrev := strings.TrimSpace(prevRaw) != ""
 	if hasPrev {
 		if prevCfg, err := decodeAppSettings(true, prevRaw); err == nil {
 			prevShared = extractSharedSettingsMap(prevCfg)
 			prevCreds = extractCredentialsBundle(prevCfg)
+			prevSyncCreds = prevCfg.EffectiveSyncConfig().SyncCredentials
 		}
 	}
 	curShared := extractSharedSettingsMap(cfg)
@@ -3150,7 +3568,8 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 		if hasPrev {
 			curCreds.ExplicitClear = computeClearedCredentialFields(prevCreds, curCreds)
 		}
-		if !hasPrev || !jsonEqual(prevCreds, curCreds) {
+		optedIn := hasPrev && !prevSyncCreds && cfg.EffectiveSyncConfig().SyncCredentials
+		if !hasPrev || optedIn || !jsonEqual(prevCreds, curCreds) {
 			hlc := nextHLC()
 			ops = append(ops, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
@@ -3182,7 +3601,7 @@ func (s *Store) EmitCredentialsSyncOp(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	var raw string
 	qErr := tx.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
@@ -3209,7 +3628,7 @@ func (s *Store) EmitCredentialsSyncOp(ctx context.Context) error {
 	if err := s.AppendSyncOpsTx(ctx, tx, []domain.SyncOp{op}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commitTx(tx)
 }
 
 func isAppSettingsSyncOp(op domain.SyncOp) bool {
@@ -3286,6 +3705,1151 @@ type remoteTaskOpEffect struct {
 	terminatedTaskID           string
 }
 
+type cachedTask struct {
+	syncKey     string
+	task        domain.Task
+	existing    *domain.Task
+	hadExisting bool
+	dirty       bool
+	wasNew      bool
+}
+
+type cachedAppSettings struct {
+	loaded     bool
+	dirty      bool
+	rawMap     map[string]json.RawMessage
+	lastNowStr string
+}
+
+type clockMapKey struct {
+	entityType string
+	entityKey  string
+	field      string
+}
+
+type entityPairKey struct {
+	entityType string
+	entityKey  string
+}
+
+type tombstoneMapKey struct {
+	entityType string
+	syncKey    string
+}
+
+type remoteChunkCache struct {
+	tasks       map[string]*cachedTask
+	taskIDs     map[string]string
+	dirtyKeys   map[string]bool
+	createdAny  bool
+	appSettings *cachedAppSettings
+
+	aliasesLoaded           bool
+	aliases                 map[string]string
+	aliasHLC                map[string]string
+	tombstonesLoaded        bool
+	tombstones              map[tombstoneMapKey]string
+	clocksLoaded            bool
+	loadedClockEnts         map[entityPairKey]bool
+	clocks                  map[clockMapKey]string
+	dirtyClocks             map[clockMapKey]string
+	preloadedTaskKeys       map[string]bool
+	checkedSeedIDs                 map[string]bool
+	takenSeedIDs                   map[string]bool
+	hasPendingBlobRefsKnown        bool
+	hasPendingBlobRefs             bool
+	needsFullTaskCacheInvalidation bool
+}
+
+func newRemoteChunkCache() *remoteChunkCache {
+	return &remoteChunkCache{
+		tasks:     make(map[string]*cachedTask, 16),
+		taskIDs:   make(map[string]string, 16),
+		dirtyKeys: make(map[string]bool, 16),
+	}
+}
+
+func (c *remoteChunkCache) preloadForChunkTx(ctx context.Context, s *Store, tx *sql.Tx, chunk []domain.SyncOp) error {
+	if c == nil || len(chunk) == 0 {
+		return nil
+	}
+
+	// 1. Preload task_aliases once per chunk (or seed directly from hot taskCache).
+	if s == nil || !s.seedRemoteAliasesFromTaskCache(c) {
+		c.aliases = make(map[string]string, 16)
+		c.aliasHLC = make(map[string]string, 16)
+		alRows, err := tx.QueryContext(ctx, `SELECT alias_key, canonical_key, hlc FROM task_aliases`)
+		if err != nil {
+			return err
+		}
+		for alRows.Next() {
+			var ak, ck, hlc string
+			if alRows.Scan(&ak, &ck, &hlc) == nil {
+				ak = strings.TrimSpace(ak)
+				ck = strings.TrimSpace(ck)
+				if ak != "" && ck != "" {
+					c.aliases[ak] = ck
+					c.aliasHLC[ak] = strings.TrimSpace(hlc)
+				}
+			}
+		}
+		if rErr := alRows.Err(); rErr != nil {
+			_ = alRows.Close()
+			return rErr
+		}
+		_ = alRows.Close()
+		c.aliasesLoaded = true
+	}
+
+	// 2. Preload sync_tombstones once per chunk.
+	c.tombstones = make(map[tombstoneMapKey]string, 16)
+	tbRows, err := tx.QueryContext(ctx, `SELECT entity_type, sync_key, deleted_hlc FROM sync_tombstones`)
+	if err != nil {
+		return err
+	}
+	for tbRows.Next() {
+		var et, sk, hlc string
+		if tbRows.Scan(&et, &sk, &hlc) == nil && et != "" && sk != "" {
+			c.tombstones[tombstoneMapKey{entityType: et, syncKey: sk}] = hlc
+		}
+	}
+	if rErr := tbRows.Err(); rErr != nil {
+		_ = tbRows.Close()
+		return rErr
+	}
+	_ = tbRows.Close()
+	c.tombstonesLoaded = true
+
+	// 3. Collect distinct (entity_type, entity_key) pairs referenced in the chunk.
+	keysByType := make(map[string][]string, 4)
+	seenPair := make(map[entityPairKey]bool, len(chunk))
+	addPair := func(et, ek string) {
+		if et == "" || ek == "" {
+			return
+		}
+		p := entityPairKey{entityType: et, entityKey: ek}
+		if seenPair[p] {
+			return
+		}
+		seenPair[p] = true
+		keysByType[et] = append(keysByType[et], ek)
+	}
+	for _, op := range chunk {
+		ek := strings.TrimSpace(op.EntityKey)
+		if op.EntityType == "task" {
+			ek = c.resolveCanonicalTx(ctx, tx, ek)
+		} else if op.EntityType == "blob_ref" {
+			addPair(op.EntityType, ek)
+			ek = c.resolveCanonicalTx(ctx, tx, ek)
+		}
+		addPair(op.EntityType, ek)
+	}
+
+	// 4. Batch-load sync_field_clocks in chunks of <=400 keys per entity_type.
+	c.loadedClockEnts = make(map[entityPairKey]bool, len(seenPair))
+	c.clocks = make(map[clockMapKey]string, len(chunk))
+	c.dirtyClocks = make(map[clockMapKey]string, len(chunk))
+	const maxInChunk = 400
+	for et, keys := range keysByType {
+		for start := 0; start < len(keys); start += maxInChunk {
+			end := start + maxInChunk
+			if end > len(keys) {
+				end = len(keys)
+			}
+			sub := keys[start:end]
+			placeholders := strings.Repeat("?,", len(sub))
+			placeholders = placeholders[:len(placeholders)-1]
+			args := make([]any, 0, len(sub)+1)
+			args = append(args, et)
+			for _, k := range sub {
+				c.loadedClockEnts[entityPairKey{entityType: et, entityKey: k}] = true
+				args = append(args, k)
+			}
+			fcRows, fcErr := tx.QueryContext(ctx,
+				`SELECT entity_key, field, hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key IN (`+placeholders+`)`,
+				args...)
+			if fcErr != nil {
+				return fcErr
+			}
+			for fcRows.Next() {
+				var ek, field, hlc string
+				if fcRows.Scan(&ek, &field, &hlc) == nil {
+					c.clocks[clockMapKey{entityType: et, entityKey: ek, field: field}] = hlc
+				}
+			}
+			if rErr := fcRows.Err(); rErr != nil {
+				_ = fcRows.Close()
+				return rErr
+			}
+			_ = fcRows.Close()
+		}
+	}
+	c.clocksLoaded = true
+
+	// 5. Batch-load existing tasks and candidate seed IDs for task ops in the chunk.
+	// When the in-memory taskCache is already warm, seed directly from RAM to avoid SQLite queries & JSON unmarshaling.
+	if taskKeys := keysByType["task"]; len(taskKeys) > 0 && (s == nil || !s.seedRemoteChunkFromTaskCache(taskKeys, c)) {
+		c.preloadedTaskKeys = make(map[string]bool, len(taskKeys))
+		for start := 0; start < len(taskKeys); start += maxInChunk {
+			end := start + maxInChunk
+			if end > len(taskKeys) {
+				end = len(taskKeys)
+			}
+			sub := taskKeys[start:end]
+			placeholders := strings.Repeat("?,", len(sub))
+			placeholders = placeholders[:len(placeholders)-1]
+			args := make([]any, len(sub))
+			for i, k := range sub {
+				c.preloadedTaskKeys[k] = true
+				args[i] = k
+			}
+			tRows, tErr := tx.QueryContext(ctx,
+				`SELECT sync_key, payload_json FROM tasks WHERE sync_key IN (`+placeholders+`)`,
+				args...)
+			if tErr != nil {
+				return tErr
+			}
+			for tRows.Next() {
+				var sk, raw string
+				if tRows.Scan(&sk, &raw) == nil {
+					var cur domain.Task
+					if json.Unmarshal([]byte(raw), &cur) == nil {
+						orig := cur
+						c.trackTask(&cachedTask{
+							syncKey:     sk,
+							task:        cur,
+							existing:    &orig,
+							hadExisting: true,
+						})
+					}
+				}
+			}
+			if rErr := tRows.Err(); rErr != nil {
+				_ = tRows.Close()
+				return rErr
+			}
+			_ = tRows.Close()
+		}
+
+		var missingSeedIDs []string
+		seenSeed := make(map[string]bool)
+		for _, sk := range taskKeys {
+			if c.tasks[sk] != nil {
+				continue
+			}
+			candID := seedTaskFromSyncKey(sk, time.Time{}).ID
+			if candID != "" && !seenSeed[candID] {
+				seenSeed[candID] = true
+				missingSeedIDs = append(missingSeedIDs, candID)
+			}
+		}
+		if len(missingSeedIDs) > 0 {
+			c.checkedSeedIDs = make(map[string]bool, len(missingSeedIDs))
+			c.takenSeedIDs = make(map[string]bool)
+			for start := 0; start < len(missingSeedIDs); start += maxInChunk {
+				end := start + maxInChunk
+				if end > len(missingSeedIDs) {
+					end = len(missingSeedIDs)
+				}
+				sub := missingSeedIDs[start:end]
+				placeholders := strings.Repeat("?,", len(sub))
+				placeholders = placeholders[:len(placeholders)-1]
+				args := make([]any, len(sub))
+				for i, id := range sub {
+					c.checkedSeedIDs[id] = true
+					args[i] = id
+				}
+				idRows, idErr := tx.QueryContext(ctx,
+					`SELECT id FROM tasks WHERE id IN (`+placeholders+`)`, args...)
+				if idErr != nil {
+					return idErr
+				}
+				for idRows.Next() {
+					var id string
+					if idRows.Scan(&id) == nil && id != "" {
+						c.takenSeedIDs[id] = true
+					}
+				}
+				_ = idRows.Close()
+			}
+		}
+	}
+
+	// 6. Probe once whether any pending blob_ref ops exist so new-task flushes skip N+1 queries when none exist.
+	var one int
+	if pErr := tx.QueryRowContext(ctx, `SELECT 1 FROM sync_ops WHERE entity_type = 'blob_ref' LIMIT 1`).Scan(&one); pErr == nil {
+		c.hasPendingBlobRefs = true
+	}
+	c.hasPendingBlobRefsKnown = true
+	return nil
+}
+
+func (c *remoteChunkCache) resolveCanonicalTx(ctx context.Context, tx *sql.Tx, syncKey string) string {
+	cur := strings.TrimSpace(syncKey)
+	if cur == "" {
+		return ""
+	}
+	if c == nil || !c.aliasesLoaded {
+		return resolveCanonicalSyncKeyTx(ctx, tx, cur)
+	}
+	if len(c.aliases) == 0 {
+		return cur
+	}
+	next, ok := c.aliases[cur]
+	if !ok || next == "" || next == cur {
+		return cur
+	}
+	seen := map[string]bool{cur: true}
+	for i := 0; i < 8; i++ {
+		next, ok = c.aliases[cur]
+		if !ok || next == "" || seen[next] {
+			break
+		}
+		cur = next
+		seen[cur] = true
+	}
+	return cur
+}
+
+func (c *remoteChunkCache) recordAlias(aliasKey, canonicalKey, hlc string) {
+	if c == nil || !c.aliasesLoaded {
+		return
+	}
+	ak := strings.TrimSpace(aliasKey)
+	ck := strings.TrimSpace(canonicalKey)
+	if ak == "" || ck == "" || ak == ck {
+		return
+	}
+	hlc = strings.TrimSpace(hlc)
+	if prevHLC, ok := c.aliasHLC[ak]; !ok || hlc >= prevHLC {
+		c.aliases[ak] = ck
+		c.aliasHLC[ak] = hlc
+	}
+}
+
+func (c *remoteChunkCache) getTombstoneHLCTx(ctx context.Context, tx *sql.Tx, entityType, syncKey string) string {
+	if c != nil && c.tombstonesLoaded {
+		return c.tombstones[tombstoneMapKey{entityType: entityType, syncKey: syncKey}]
+	}
+	var tbHLC string
+	if qErr := tx.QueryRowContext(ctx, `SELECT deleted_hlc FROM sync_tombstones WHERE entity_type = ? AND sync_key = ?`,
+		entityType, syncKey).Scan(&tbHLC); qErr == nil {
+		return tbHLC
+	}
+	return ""
+}
+
+func (c *remoteChunkCache) upsertTombstone(entityType, syncKey, deletedHLC string) {
+	if c == nil || !c.tombstonesLoaded || entityType == "" || syncKey == "" {
+		return
+	}
+	k := tombstoneMapKey{entityType: entityType, syncKey: syncKey}
+	if prev := c.tombstones[k]; prev == "" || deletedHLC > prev {
+		c.tombstones[k] = deletedHLC
+	}
+}
+
+func (c *remoteChunkCache) deleteTombstoneIfOlder(entityType, syncKey, opHLC string) {
+	if c == nil || !c.tombstonesLoaded || entityType == "" || syncKey == "" {
+		return
+	}
+	k := tombstoneMapKey{entityType: entityType, syncKey: syncKey}
+	if prev := c.tombstones[k]; prev != "" && prev < opHLC {
+		delete(c.tombstones, k)
+	}
+}
+
+func (c *remoteChunkCache) loadEntityClocksTx(ctx context.Context, tx *sql.Tx, entityType, entityKey string) error {
+	if c == nil || !c.clocksLoaded {
+		return nil
+	}
+	pair := entityPairKey{entityType: entityType, entityKey: entityKey}
+	if c.loadedClockEnts[pair] {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT field, hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ?`, entityType, entityKey)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var field, hlc string
+		if rows.Scan(&field, &hlc) == nil {
+			k := clockMapKey{entityType: entityType, entityKey: entityKey, field: field}
+			if hlc > c.clocks[k] {
+				c.clocks[k] = hlc
+			}
+		}
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
+		return rErr
+	}
+	c.loadedClockEnts[pair] = true
+	return nil
+}
+
+func (c *remoteChunkCache) getFieldClockTx(ctx context.Context, tx *sql.Tx, entityType, entityKey, field string) (string, error) {
+	if c != nil && c.clocksLoaded {
+		if !c.loadedClockEnts[entityPairKey{entityType: entityType, entityKey: entityKey}] {
+			if err := c.loadEntityClocksTx(ctx, tx, entityType, entityKey); err != nil {
+				return "", err
+			}
+		}
+		return c.clocks[clockMapKey{entityType: entityType, entityKey: entityKey, field: field}], nil
+	}
+	var localHLC string
+	err := tx.QueryRowContext(ctx, `
+SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND field = ?`,
+		entityType, entityKey, field).Scan(&localHLC)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	return localHLC, nil
+}
+
+func (c *remoteChunkCache) advanceFieldClockTx(ctx context.Context, tx *sql.Tx, entityType, entityKey, field, hlc string) error {
+	if c != nil && c.clocksLoaded {
+		if !c.loadedClockEnts[entityPairKey{entityType: entityType, entityKey: entityKey}] {
+			if err := c.loadEntityClocksTx(ctx, tx, entityType, entityKey); err != nil {
+				return err
+			}
+		}
+		k := clockMapKey{entityType: entityType, entityKey: entityKey, field: field}
+		if hlc > c.clocks[k] {
+			c.clocks[k] = hlc
+			c.dirtyClocks[k] = hlc
+		}
+		return nil
+	}
+	return advanceFieldClockTx(ctx, tx, entityType, entityKey, field, hlc)
+}
+
+var clockBatch100SQL = func() string {
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO sync_field_clocks(entity_type, entity_key, field, hlc) VALUES`)
+	for i := 0; i < 100; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`(?,?,?,?)`)
+	}
+	sb.WriteString(` ON CONFLICT(entity_type, entity_key, field) DO UPDATE SET hlc = excluded.hlc WHERE excluded.hlc > sync_field_clocks.hlc`)
+	return sb.String()
+}()
+
+func (s *Store) flushDirtyClocksTx(ctx context.Context, tx *sql.Tx, cache *remoteChunkCache) error {
+	if cache == nil || len(cache.dirtyClocks) == 0 {
+		return nil
+	}
+	type clockEntry struct {
+		k   clockMapKey
+		hlc string
+	}
+	entries := make([]clockEntry, 0, len(cache.dirtyClocks))
+	for k, hlc := range cache.dirtyClocks {
+		entries = append(entries, clockEntry{k: k, hlc: hlc})
+	}
+	const batchSize = 100
+	args := make([]any, 0, batchSize*4)
+	var fullStmt *sql.Stmt
+	if len(entries) >= batchSize*2 {
+		var err error
+		fullStmt, err = tx.PrepareContext(ctx, clockBatch100SQL)
+		if err != nil {
+			return err
+		}
+		defer fullStmt.Close()
+	}
+	var sb strings.Builder
+	for start := 0; start < len(entries); start += batchSize {
+		end := start + batchSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		sub := entries[start:end]
+		args = args[:0]
+		for _, e := range sub {
+			args = append(args, e.k.entityType, e.k.entityKey, e.k.field, e.hlc)
+		}
+		if len(sub) == batchSize {
+			if fullStmt != nil {
+				if _, err := fullStmt.ExecContext(ctx, args...); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, clockBatch100SQL, args...); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		sb.Reset()
+		sb.WriteString(`INSERT INTO sync_field_clocks(entity_type, entity_key, field, hlc) VALUES`)
+		for i := range sub {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`(?,?,?,?)`)
+		}
+		sb.WriteString(` ON CONFLICT(entity_type, entity_key, field) DO UPDATE SET hlc = excluded.hlc WHERE excluded.hlc > sync_field_clocks.hlc`)
+		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
+			return err
+		}
+	}
+	clear(cache.dirtyClocks)
+	return nil
+}
+
+func (c *remoteChunkCache) trackTask(ct *cachedTask) {
+	if c == nil || ct == nil {
+		return
+	}
+	c.tasks[ct.syncKey] = ct
+	if ct.task.ID != "" {
+		c.taskIDs[ct.task.ID] = ct.syncKey
+	}
+	if ct.dirty {
+		c.dirtyKeys[ct.syncKey] = true
+	}
+}
+
+func (c *remoteChunkCache) evictTask(syncKey string) {
+	if c == nil || syncKey == "" {
+		return
+	}
+	if ct, ok := c.tasks[syncKey]; ok {
+		if ct.task.ID != "" && c.taskIDs[ct.task.ID] == syncKey {
+			delete(c.taskIDs, ct.task.ID)
+		}
+		delete(c.tasks, syncKey)
+	}
+	if c.preloadedTaskKeys != nil {
+		delete(c.preloadedTaskKeys, syncKey)
+	}
+}
+
+func (c *remoteChunkCache) resolveTaskIDTx(ctx context.Context, tx *sql.Tx, syncKey string) string {
+	syncKey = strings.TrimSpace(syncKey)
+	if syncKey == "" {
+		return ""
+	}
+	canonical := c.resolveCanonicalTx(ctx, tx, syncKey)
+	if c != nil {
+		if ct, ok := c.tasks[canonical]; ok && ct.task.ID != "" {
+			return ct.task.ID
+		}
+		if canonical != syncKey {
+			if ct, ok := c.tasks[syncKey]; ok && ct.task.ID != "" {
+				return ct.task.ID
+			}
+		}
+	}
+	return resolveTaskIDBySyncKeyTx(ctx, tx, syncKey)
+}
+
+func (c *remoteChunkCache) findExternalCollisionTx(ctx context.Context, tx *sql.Tx, src domain.SourceKind, extID, excludeID string) (string, domain.Task, bool, error) {
+	extID = strings.TrimSpace(extID)
+	if src == "" || src == domain.SourceLocal || extID == "" {
+		return "", domain.Task{}, false, nil
+	}
+	if c != nil && len(c.tasks) > 0 {
+		isDidaCross := (src == domain.SourceDida || src == domain.SourceDingTalkDida) && !strings.HasPrefix(extID, "dingtalk:")
+		for sk, ct := range c.tasks {
+			if excludeID != "" && ct.task.ID == excludeID {
+				continue
+			}
+			if strings.TrimSpace(ct.task.ExternalID) != extID {
+				continue
+			}
+			if isDidaCross {
+				if ct.task.Source == domain.SourceDida || ct.task.Source == domain.SourceDingTalkDida {
+					return sk, ct.task, true, nil
+				}
+			} else if ct.task.Source == src {
+				return sk, ct.task, true, nil
+			}
+		}
+	}
+	otherSK, otherTask, found, err := findTaskByExternalCollisionTx(ctx, tx, src, extID, excludeID)
+	if err != nil || !found {
+		return otherSK, otherTask, found, err
+	}
+	if c != nil {
+		if ct, ok := c.tasks[otherSK]; ok {
+			isDidaCross := (src == domain.SourceDida || src == domain.SourceDingTalkDida) && !strings.HasPrefix(extID, "dingtalk:")
+			sameExt := strings.TrimSpace(ct.task.ExternalID) == extID
+			sameSrc := ct.task.Source == src || (isDidaCross && (ct.task.Source == domain.SourceDida || ct.task.Source == domain.SourceDingTalkDida))
+			if !sameExt || !sameSrc || (excludeID != "" && ct.task.ID == excludeID) {
+				return "", domain.Task{}, false, nil
+			}
+			return otherSK, ct.task, true, nil
+		}
+	}
+	return otherSK, otherTask, true, nil
+}
+
+const upsertTaskSyncSQL = `
+INSERT INTO tasks(id, source, external_id, sync_key, payload_json, status, queue_order, writeback_status, created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	source = excluded.source,
+	external_id = excluded.external_id,
+	sync_key = excluded.sync_key,
+	payload_json = excluded.payload_json,
+	status = excluded.status,
+	queue_order = excluded.queue_order,
+	writeback_status = excluded.writeback_status,
+	updated_at = excluded.updated_at
+`
+
+const insertTaskRuntimeSyncSQL = `
+INSERT OR IGNORE INTO task_local_runtime(task_id, repo_path, workspace_path, session_id, orca_pane_key, orca_worktree_id, local_worktree_dirty, updated_at)
+VALUES(?, '', '', '', '', '', 0, ?)
+`
+
+func (s *Store) flushCachedTaskTx(ctx context.Context, tx *sql.Tx, cache *remoteChunkCache, syncKey string) error {
+	return s.flushCachedTaskWithStmtsTx(ctx, tx, cache, syncKey, nil, nil)
+}
+
+func (s *Store) flushCachedTaskWithStmtsTx(ctx context.Context, tx *sql.Tx, cache *remoteChunkCache, syncKey string, upsertStmt, runtimeStmt *sql.Stmt) error {
+	if cache == nil || syncKey == "" {
+		return nil
+	}
+	ct, ok := cache.tasks[syncKey]
+	if !ok || !ct.dirty {
+		return nil
+	}
+	t := ct.task
+	stored := t
+	stored.Steps = nil
+	stored.Attachments = nil
+	stored.ActiveCheckpoint = nil
+	stored.LiveScreen = ""
+	b, mErr := json.Marshal(stored)
+	if mErr != nil {
+		return mErr
+	}
+	createdStr := t.CreatedAt.UTC().Format(time.RFC3339Nano)
+	updatedStr := t.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	if upsertStmt != nil {
+		if _, err := upsertStmt.ExecContext(ctx, t.ID, string(t.Source), t.ExternalID, t.SyncKey, string(b), string(t.Status), t.QueueOrder, string(t.WritebackStatus), createdStr, updatedStr); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, upsertTaskSyncSQL, t.ID, string(t.Source), t.ExternalID, t.SyncKey, string(b), string(t.Status), t.QueueOrder, string(t.WritebackStatus), createdStr, updatedStr); err != nil {
+			return err
+		}
+	}
+	wasNew := ct.wasNew
+	if wasNew {
+		if runtimeStmt != nil {
+			if _, err := runtimeStmt.ExecContext(ctx, t.ID, updatedStr); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, insertTaskRuntimeSyncSQL, t.ID, updatedStr); err != nil {
+				return err
+			}
+		}
+		cache.createdAny = true
+	}
+	if t.Source != domain.SourceLocal && strings.TrimSpace(t.ExternalID) != "" {
+		s.clearDeletedTaskTombstoneTx(ctx, tx, t.Source, t.ExternalID)
+	}
+	ct.dirty = false
+	ct.wasNew = false
+	ct.hadExisting = true
+	if wasNew {
+		if err := s.materializePendingBlobRefsTx(ctx, tx, t.SyncKey, t.ID, cache); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var upsertTaskBatch25SQL = func() string {
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO tasks(id, source, external_id, sync_key, payload_json, status, queue_order, writeback_status, created_at, updated_at) VALUES`)
+	for i := 0; i < 25; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`(?,?,?,?,?,?,?,?,?,?)`)
+	}
+	sb.WriteString(` ON CONFLICT(id) DO UPDATE SET source=excluded.source,external_id=excluded.external_id,sync_key=excluded.sync_key,payload_json=excluded.payload_json,status=excluded.status,queue_order=excluded.queue_order,writeback_status=excluded.writeback_status,updated_at=excluded.updated_at`)
+	return sb.String()
+}()
+
+func (s *Store) flushAllCachedTasksTx(ctx context.Context, tx *sql.Tx, cache *remoteChunkCache) error {
+	if cache == nil || len(cache.tasks) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(cache.tasks))
+	for k, ct := range cache.tasks {
+		if ct.dirty {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) == 1 {
+		return s.flushCachedTaskWithStmtsTx(ctx, tx, cache, keys[0], nil, nil)
+	}
+	sort.Strings(keys)
+
+	type preparedRow struct {
+		ct         *cachedTask
+		payload    string
+		createdStr string
+		updatedStr string
+		wasNew     bool
+	}
+	rows := make([]preparedRow, 0, len(keys))
+	var newRows []preparedRow
+	for _, k := range keys {
+		ct, ok := cache.tasks[k]
+		if !ok || !ct.dirty {
+			continue
+		}
+		stored := ct.task
+		stored.Steps = nil
+		stored.Attachments = nil
+		stored.ActiveCheckpoint = nil
+		stored.LiveScreen = ""
+		b, mErr := json.Marshal(stored)
+		if mErr != nil {
+			return mErr
+		}
+		pr := preparedRow{
+			ct:         ct,
+			payload:    string(b),
+			createdStr: stored.CreatedAt.UTC().Format(time.RFC3339Nano),
+			updatedStr: stored.UpdatedAt.UTC().Format(time.RFC3339Nano),
+			wasNew:     ct.wasNew,
+		}
+		rows = append(rows, pr)
+		if pr.wasNew {
+			newRows = append(newRows, pr)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+
+	const batchSize = 25
+	args := make([]any, 0, batchSize*10)
+	var fullStmt *sql.Stmt
+	if len(rows) >= batchSize*2 {
+		var err error
+		fullStmt, err = tx.PrepareContext(ctx, upsertTaskBatch25SQL)
+		if err != nil {
+			return err
+		}
+		defer fullStmt.Close()
+	}
+	var sb strings.Builder
+	for start := 0; start < len(rows); start += batchSize {
+		end := start + batchSize
+		if end > len(rows) {
+			end = len(rows)
+		}
+		sub := rows[start:end]
+		args = args[:0]
+		for _, r := range sub {
+			t := &r.ct.task
+			args = append(args, t.ID, string(t.Source), t.ExternalID, t.SyncKey, r.payload, string(t.Status), t.QueueOrder, string(t.WritebackStatus), r.createdStr, r.updatedStr)
+		}
+		if len(sub) == batchSize {
+			if fullStmt != nil {
+				if _, err := fullStmt.ExecContext(ctx, args...); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, upsertTaskBatch25SQL, args...); err != nil {
+					return err
+				}
+			}
+		} else {
+			sb.Reset()
+			sb.WriteString(`INSERT INTO tasks(id, source, external_id, sync_key, payload_json, status, queue_order, writeback_status, created_at, updated_at) VALUES`)
+			for i := range sub {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(`(?,?,?,?,?,?,?,?,?,?)`)
+			}
+			sb.WriteString(` ON CONFLICT(id) DO UPDATE SET source=excluded.source,external_id=excluded.external_id,sync_key=excluded.sync_key,payload_json=excluded.payload_json,status=excluded.status,queue_order=excluded.queue_order,writeback_status=excluded.writeback_status,updated_at=excluded.updated_at`)
+			if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
+				return err
+			}
+		}
+	}
+
+	if len(newRows) > 0 {
+		cache.createdAny = true
+		const rtBatch = 100
+		rtArgs := make([]any, 0, rtBatch*2)
+		for start := 0; start < len(newRows); start += rtBatch {
+			end := start + rtBatch
+			if end > len(newRows) {
+				end = len(newRows)
+			}
+			sub := newRows[start:end]
+			sb.Reset()
+			sb.WriteString(`INSERT OR IGNORE INTO task_local_runtime(task_id, repo_path, workspace_path, session_id, orca_pane_key, orca_worktree_id, local_worktree_dirty, updated_at) VALUES`)
+			rtArgs = rtArgs[:0]
+			for i, r := range sub {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(`(?,'','','','','',0,?)`)
+				rtArgs = append(rtArgs, r.ct.task.ID, r.updatedStr)
+			}
+			if _, err := tx.ExecContext(ctx, sb.String(), rtArgs...); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, r := range rows {
+		t := &r.ct.task
+		if t.Source != domain.SourceLocal && strings.TrimSpace(t.ExternalID) != "" {
+			s.clearDeletedTaskTombstoneTx(ctx, tx, t.Source, t.ExternalID)
+		}
+		r.ct.dirty = false
+		r.ct.wasNew = false
+		r.ct.hadExisting = true
+	}
+	for _, r := range newRows {
+		t := &r.ct.task
+		if err := s.materializePendingBlobRefsTx(ctx, tx, t.SyncKey, t.ID, cache); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) flushCachedAppSettingsTx(ctx context.Context, tx *sql.Tx, cache *remoteChunkCache) error {
+	if cache == nil || cache.appSettings == nil || !cache.appSettings.dirty {
+		return nil
+	}
+	b, mErr := json.Marshal(cache.appSettings.rawMap)
+	if mErr != nil {
+		return mErr
+	}
+	nowStr := cache.appSettings.lastNowStr
+	if nowStr == "" {
+		nowStr = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	_, err := tx.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+`, string(b), nowStr)
+	if err != nil {
+		return err
+	}
+	cache.appSettings.dirty = false
+	return nil
+}
+
+func resolveTaskForwardFKsTx(ctx context.Context, tx *sql.Tx, t *domain.Task) (changed bool, stillUnresolved bool) {
+	resolveField := func(val string) string {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" || !strings.Contains(trimmed, ":") {
+			return val
+		}
+		res := resolveTaskIDBySyncKeyTx(ctx, tx, trimmed)
+		if res != trimmed {
+			changed = true
+			return res
+		}
+		stillUnresolved = true
+		return val
+	}
+	if t.ParentBatchID != "" {
+		t.ParentBatchID = resolveField(t.ParentBatchID)
+	}
+	if t.DependsOnTaskID != "" {
+		t.DependsOnTaskID = resolveField(t.DependsOnTaskID)
+	}
+	for i := range t.Subtasks {
+		if t.Subtasks[i].TaskID != "" {
+			t.Subtasks[i].TaskID = resolveField(t.Subtasks[i].TaskID)
+		}
+	}
+	for i := range t.SplitChildren {
+		if t.SplitChildren[i].LocalTaskID != "" {
+			t.SplitChildren[i].LocalTaskID = resolveField(t.SplitChildren[i].LocalTaskID)
+		}
+	}
+	if t.Release != nil {
+		if t.Release.DeployTaskID != "" {
+			t.Release.DeployTaskID = resolveField(t.Release.DeployTaskID)
+		}
+		if t.Release.VerifyTaskID != "" {
+			t.Release.VerifyTaskID = resolveField(t.Release.VerifyTaskID)
+		}
+		if t.Release.RollbackTaskID != "" {
+			t.Release.RollbackTaskID = resolveField(t.Release.RollbackTaskID)
+		}
+		if t.Release.RollbackOfTaskID != "" {
+			t.Release.RollbackOfTaskID = resolveField(t.Release.RollbackOfTaskID)
+		}
+		for i := range t.Release.SourceTaskIDs {
+			if t.Release.SourceTaskIDs[i] != "" {
+				t.Release.SourceTaskIDs[i] = resolveField(t.Release.SourceTaskIDs[i])
+			}
+		}
+	}
+	if t.ScheduledDispatch != nil {
+		if t.ScheduledDispatch.DependsOnTaskID != "" {
+			t.ScheduledDispatch.DependsOnTaskID = resolveField(t.ScheduledDispatch.DependsOnTaskID)
+		}
+		for i := range t.ScheduledDispatch.ReferenceTaskIDs {
+			if t.ScheduledDispatch.ReferenceTaskIDs[i] != "" {
+				t.ScheduledDispatch.ReferenceTaskIDs[i] = resolveField(t.ScheduledDispatch.ReferenceTaskIDs[i])
+			}
+		}
+	}
+	return changed, stillUnresolved
+}
+
+func (s *Store) resolveChunkForwardFKsTx(ctx context.Context, tx *sql.Tx, cache *remoteChunkCache) ([]string, error) {
+	if cache == nil || len(cache.dirtyKeys) == 0 {
+		return nil, nil
+	}
+	var unresolvedIDs []string
+	for sk := range cache.dirtyKeys {
+		var t domain.Task
+		var hasTask bool
+		if ct, ok := cache.tasks[sk]; ok {
+			t = ct.task
+			hasTask = true
+		} else {
+			var raw string
+			if qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE sync_key = ?`, sk).Scan(&raw); qErr == nil {
+				if json.Unmarshal([]byte(raw), &t) == nil {
+					hasTask = true
+				}
+			}
+		}
+		if !hasTask {
+			continue
+		}
+		changed, stillUnresolved := resolveTaskForwardFKsTx(ctx, tx, &t)
+		if changed {
+			stored := t
+			stored.Steps = nil
+			stored.Attachments = nil
+			stored.ActiveCheckpoint = nil
+			stored.LiveScreen = ""
+			if b, mErr := json.Marshal(stored); mErr == nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET payload_json = ? WHERE id = ?`, string(b), t.ID); err != nil {
+					return nil, err
+				}
+				if ct, ok := cache.tasks[sk]; ok {
+					ct.task = t
+				}
+			}
+		}
+		if stillUnresolved && t.ID != "" {
+			unresolvedIDs = append(unresolvedIDs, t.ID)
+		}
+	}
+	return unresolvedIDs, nil
+}
+
+func (s *Store) resolvePendingForwardFKTaskIDs(ctx context.Context, taskIDs []string) error {
+	if len(taskIDs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer s.rollbackTx(tx)
+	var updatedTasks []domain.Task
+	seen := make(map[string]bool, len(taskIDs))
+	for _, id := range taskIDs {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		var raw string
+		if qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE id = ?`, id).Scan(&raw); qErr != nil {
+			continue
+		}
+		var t domain.Task
+		if json.Unmarshal([]byte(raw), &t) != nil {
+			continue
+		}
+		if changed, _ := resolveTaskForwardFKsTx(ctx, tx, &t); changed {
+			stored := t
+			stored.Steps = nil
+			stored.Attachments = nil
+			stored.ActiveCheckpoint = nil
+			stored.LiveScreen = ""
+			if b, mErr := json.Marshal(stored); mErr == nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET payload_json = ? WHERE id = ?`, string(b), t.ID); err != nil {
+					return err
+				}
+				updatedTasks = append(updatedTasks, stored)
+			}
+		}
+	}
+	if len(updatedTasks) == 0 {
+		return nil
+	}
+	return s.commitTxWith(tx, func() {
+		s.cacheApplyRemoteTasks(updatedTasks)
+	})
+}
+
+func (s *Store) clearDeletedTaskTombstoneTx(ctx context.Context, tx *sql.Tx, src domain.SourceKind, extID string) {
+	extID = strings.TrimSpace(extID)
+	if src == "" || src == domain.SourceLocal || extID == "" {
+		return
+	}
+	cached := s.deletedExtTombstonesPlus1.Load()
+	if cached == 1 {
+		// Known empty table (0 rows) — skip DELETE entirely.
+		return
+	}
+	if cached == 0 {
+		var cnt int64
+		if qErr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM deleted_task_tombstones`).Scan(&cnt); qErr == nil {
+			s.deletedExtTombstonesPlus1.Store(cnt + 1)
+			if cnt == 0 {
+				return
+			}
+		}
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if src == domain.SourceDida || src == domain.SourceDingTalkDida {
+		res, err = tx.ExecContext(ctx, `DELETE FROM deleted_task_tombstones WHERE source IN (?, ?) AND external_id = ?`,
+			string(domain.SourceDida), string(domain.SourceDingTalkDida), extID)
+	} else {
+		res, err = tx.ExecContext(ctx, `DELETE FROM deleted_task_tombstones WHERE source = ? AND external_id = ?`,
+			string(src), extID)
+	}
+	if err == nil && res != nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			s.deletedExtTombstonesPlus1.Store(0)
+		}
+	}
+}
+
+func reparentTaskChildrenTx(ctx context.Context, tx *sql.Tx, fromTaskID, toTaskID string) error {
+	fromTaskID = strings.TrimSpace(fromTaskID)
+	toTaskID = strings.TrimSpace(toTaskID)
+	if fromTaskID == "" || toTaskID == "" || fromTaskID == toTaskID {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE task_attachments SET task_id = ? WHERE task_id = ?`, toTaskID, fromTaskID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE task_checkpoints SET task_id = ? WHERE task_id = ?`, toTaskID, fromTaskID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE task_steps SET task_id = ? WHERE task_id = ?`, toTaskID, fromTaskID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO task_screens(task_id, screen, updated_at)
+SELECT ?, screen, updated_at FROM task_screens WHERE task_id = ?`, toTaskID, fromTaskID); err != nil {
+		return err
+	}
+	_, _ = tx.ExecContext(ctx, `DELETE FROM task_screens WHERE task_id = ?`, fromTaskID)
+	if _, err := tx.ExecContext(ctx, `UPDATE writeback_ledger SET task_id = ? WHERE task_id = ?`, toTaskID, fromTaskID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) materializePendingBlobRefsTx(ctx context.Context, tx *sql.Tx, taskSyncKey, localTaskID string, cache *remoteChunkCache) error {
+	taskSyncKey = strings.TrimSpace(taskSyncKey)
+	if taskSyncKey == "" || strings.TrimSpace(localTaskID) == "" {
+		return nil
+	}
+	if cache != nil && cache.hasPendingBlobRefsKnown && !cache.hasPendingBlobRefs {
+		return nil
+	}
+	lookupKeys := []string{taskSyncKey}
+	if cache != nil && cache.aliasesLoaded {
+		for ak, ck := range cache.aliases {
+			if ck == taskSyncKey && ak != taskSyncKey {
+				lookupKeys = append(lookupKeys, ak)
+			}
+		}
+	} else if alRows, aErr := tx.QueryContext(ctx, `SELECT alias_key FROM task_aliases WHERE canonical_key = ?`, taskSyncKey); aErr == nil {
+		for alRows.Next() {
+			var ak string
+			if alRows.Scan(&ak) == nil && strings.TrimSpace(ak) != "" && ak != taskSyncKey {
+				lookupKeys = append(lookupKeys, strings.TrimSpace(ak))
+			}
+		}
+		_ = alRows.Close()
+	}
+	var pending []domain.SyncOp
+	for _, lk := range lookupKeys {
+		rows, err := tx.QueryContext(ctx, `
+SELECT op_id, hlc, host_id, entity_key, field, op_kind, value_json, created_at
+FROM sync_ops
+WHERE entity_type = 'blob_ref' AND entity_key = ?
+ORDER BY hlc ASC, op_id ASC`, lk)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var op domain.SyncOp
+			var ts string
+			if rows.Scan(&op.OpID, &op.HLC, &op.HostID, &op.EntityKey, &op.Field, &op.OpKind, &op.ValueJSON, &ts) == nil {
+				op.EntityType = "blob_ref"
+				op.Uploaded = true
+				op.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+				pending = append(pending, op)
+			}
+		}
+		_ = rows.Close()
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if cache != nil {
+		cache.needsFullTaskCacheInvalidation = true
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].HLC != pending[j].HLC {
+			return pending[i].HLC < pending[j].HLC
+		}
+		return pending[i].OpID < pending[j].OpID
+	})
+	for _, op := range pending {
+		localHLC, _ := cache.getFieldClockTx(ctx, tx, "blob_ref", taskSyncKey, op.Field)
+		if localHLC != "" && op.HLC <= localHLC {
+			continue
+		}
+		_, deferClock, resolvedKey, err := s.applyRemoteBlobRefOpTx(ctx, tx, taskSyncKey, op, nil)
+		if err != nil {
+			return err
+		}
+		if !deferClock {
+			if resolvedKey == "" {
+				resolvedKey = taskSyncKey
+			}
+			if err := cache.advanceFieldClockTx(ctx, tx, "blob_ref", resolvedKey, op.Field, op.HLC); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // ApplyRemoteSyncOp compares op.HLC against sync_field_clocks and, if strictly newer,
 // applies the entity mutation inside a single SQLite transaction under OriginRemoteSync
 // without emitting any new sync_ops. Unknown entity_types or fields are preserved without
@@ -3302,28 +4866,66 @@ func (s *Store) ApplyRemoteSyncOp(ctx context.Context, op domain.SyncOp) (bool, 
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
+	cache := newRemoteChunkCache()
 	var summary RemoteSyncChangeSummary
-	applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op, &summary)
+	applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op, &summary, cache)
 	if err != nil {
 		return false, err
 	}
 	if !applied {
 		return false, nil
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.flushDirtyClocksTx(ctx, tx, cache); err != nil {
 		return false, err
 	}
-	if settingsDirty {
-		s.settingsCacheMu.Lock()
-		s.settingsCached = false
-		s.settingsCacheMu.Unlock()
+	if err := s.flushAllCachedTasksTx(ctx, tx, cache); err != nil {
+		return false, err
+	}
+	if err := s.flushDirtyClocksTx(ctx, tx, cache); err != nil {
+		return false, err
+	}
+	if err := s.flushCachedAppSettingsTx(ctx, tx, cache); err != nil {
+		return false, err
+	}
+	if _, err := s.resolveChunkForwardFKsTx(ctx, tx, cache); err != nil {
+		return false, err
+	}
+	var updatedTasks []domain.Task
+	if !cache.needsFullTaskCacheInvalidation && len(cache.dirtyKeys) > 0 {
+		updatedTasks = make([]domain.Task, 0, len(cache.dirtyKeys))
+		for sk := range cache.dirtyKeys {
+			if ct, ok := cache.tasks[sk]; ok && ct.task.ID != "" {
+				updatedTasks = append(updatedTasks, ct.task)
+			}
+		}
+	}
+	if err := s.commitTxWith(tx, func() {
+		if cache.needsFullTaskCacheInvalidation {
+			s.InvalidateTaskCache()
+		} else if len(updatedTasks) > 0 {
+			s.cacheApplyRemoteTasks(updatedTasks)
+		}
+		if summary.CodeReviewsChanged {
+			s.invalidateCodeReviewsCache()
+		}
+		if summary.AutomationsChanged {
+			s.invalidateAutomationsCache()
+		}
+		if summary.ChatsChanged {
+			s.invalidateChatSessionsCache()
+		}
+		if settingsDirty {
+			s.invalidateSettingsCache()
+		}
+	}); err != nil {
+		return false, err
 	}
 	return true, nil
 }
 
-// ApplyRemoteSyncOpsBatch applies remote SyncOps in transaction chunks of up to 250 ops
+// ApplyRemoteSyncOpsBatch applies remote SyncOps in transaction chunks of up to 500 ops
 // per BeginTx/Commit while preserving exact per-op semantics, lock ordering (settingsMu -> db tx -> settingsCacheMu),
 // and zero-echo OriginRemoteSync guarantees.
 func (s *Store) ApplyRemoteSyncOpsBatch(ctx context.Context, ops []domain.SyncOp) (int, error) {
@@ -3331,7 +4933,7 @@ func (s *Store) ApplyRemoteSyncOpsBatch(ctx context.Context, ops []domain.SyncOp
 	return summary.Applied, err
 }
 
-// ApplyRemoteSyncOpsBatchDetailed applies remote SyncOps in transaction chunks of up to 250 ops
+// ApplyRemoteSyncOpsBatchDetailed applies remote SyncOps in transaction chunks of up to 500 ops
 // and returns a structured summary of changed domains, schedule/shelve triggers, and terminated tasks.
 func (s *Store) ApplyRemoteSyncOpsBatchDetailed(ctx context.Context, ops []domain.SyncOp) (RemoteSyncChangeSummary, error) {
 	var total RemoteSyncChangeSummary
@@ -3339,7 +4941,11 @@ func (s *Store) ApplyRemoteSyncOpsBatchDetailed(ctx context.Context, ops []domai
 		return total, nil
 	}
 	ctx = WithWriteOrigin(ctx, OriginRemoteSync)
-	const maxChunkSize = 250
+	const maxChunkSize = 500
+
+	var unresolvedFKTaskIDs []string
+	createdLaterChunk := false
+	chunkIdx := 0
 
 	for i := 0; i < len(ops); {
 		if isAppSettingsSyncOp(ops[i]) {
@@ -3347,32 +4953,45 @@ func (s *Store) ApplyRemoteSyncOpsBatchDetailed(ctx context.Context, ops []domai
 			for end < len(ops) && end-i < maxChunkSize && isAppSettingsSyncOp(ops[end]) {
 				end++
 			}
-			chunkSummary, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], true)
+			chunkSummary, _, _, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], true)
 			total.Merge(chunkSummary)
 			if err != nil {
 				return total, err
 			}
 			i = end
+			chunkIdx++
 			continue
 		}
 		end := i + 1
 		for end < len(ops) && end-i < maxChunkSize && !isAppSettingsSyncOp(ops[end]) {
 			end++
 		}
-		chunkSummary, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], false)
+		chunkSummary, unresolved, createdAny, err := s.applyRemoteSyncOpsChunk(ctx, ops[i:end], false)
 		total.Merge(chunkSummary)
 		if err != nil {
 			return total, err
 		}
+		if chunkIdx > 0 && createdAny && len(unresolvedFKTaskIDs) > 0 {
+			createdLaterChunk = true
+		}
+		if len(unresolved) > 0 {
+			unresolvedFKTaskIDs = append(unresolvedFKTaskIDs, unresolved...)
+		}
 		i = end
+		chunkIdx++
+	}
+	if createdLaterChunk && len(unresolvedFKTaskIDs) > 0 {
+		if err := s.resolvePendingForwardFKTaskIDs(ctx, unresolvedFKTaskIDs); err != nil {
+			return total, err
+		}
 	}
 	return total, nil
 }
 
-func (s *Store) applyRemoteSyncOpsChunk(ctx context.Context, chunk []domain.SyncOp, lockSettings bool) (RemoteSyncChangeSummary, error) {
+func (s *Store) applyRemoteSyncOpsChunk(ctx context.Context, chunk []domain.SyncOp, lockSettings bool) (RemoteSyncChangeSummary, []string, bool, error) {
 	var summary RemoteSyncChangeSummary
 	if len(chunk) == 0 {
-		return summary, nil
+		return summary, nil, false, nil
 	}
 	if lockSettings {
 		s.settingsMu.Lock()
@@ -3380,15 +4999,19 @@ func (s *Store) applyRemoteSyncOpsChunk(ctx context.Context, chunk []domain.Sync
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return summary, err
+		return summary, nil, false, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
+	cache := newRemoteChunkCache()
+	if err := cache.preloadForChunkTx(ctx, s, tx, chunk); err != nil {
+		return RemoteSyncChangeSummary{}, nil, false, err
+	}
 	anySettingsDirty := false
 	for _, op := range chunk {
-		applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op, &summary)
+		applied, settingsDirty, err := s.applyRemoteSyncOpTx(ctx, tx, op, &summary, cache)
 		if err != nil {
-			return RemoteSyncChangeSummary{}, err
+			return RemoteSyncChangeSummary{}, nil, false, err
 		}
 		if applied {
 			summary.Applied++
@@ -3398,24 +5021,59 @@ func (s *Store) applyRemoteSyncOpsChunk(ctx context.Context, chunk []domain.Sync
 		}
 	}
 	if summary.Applied == 0 {
-		return RemoteSyncChangeSummary{}, nil
+		return RemoteSyncChangeSummary{}, nil, false, nil
 	}
-	if err := tx.Commit(); err != nil {
-		return RemoteSyncChangeSummary{}, err
+	if err := s.flushAllCachedTasksTx(ctx, tx, cache); err != nil {
+		return RemoteSyncChangeSummary{}, nil, false, err
 	}
-	if anySettingsDirty {
-		s.settingsCacheMu.Lock()
-		s.settingsCached = false
-		s.settingsCacheMu.Unlock()
+	if err := s.flushDirtyClocksTx(ctx, tx, cache); err != nil {
+		return RemoteSyncChangeSummary{}, nil, false, err
 	}
-	return summary, nil
+	if err := s.flushCachedAppSettingsTx(ctx, tx, cache); err != nil {
+		return RemoteSyncChangeSummary{}, nil, false, err
+	}
+	unresolvedFKs, err := s.resolveChunkForwardFKsTx(ctx, tx, cache)
+	if err != nil {
+		return RemoteSyncChangeSummary{}, nil, false, err
+	}
+	var updatedTasks []domain.Task
+	if !cache.needsFullTaskCacheInvalidation && len(cache.dirtyKeys) > 0 {
+		updatedTasks = make([]domain.Task, 0, len(cache.dirtyKeys))
+		for sk := range cache.dirtyKeys {
+			if ct, ok := cache.tasks[sk]; ok && ct.task.ID != "" {
+				updatedTasks = append(updatedTasks, ct.task)
+			}
+		}
+	}
+	if err := s.commitTxWith(tx, func() {
+		if cache.needsFullTaskCacheInvalidation {
+			s.InvalidateTaskCache()
+		} else if len(updatedTasks) > 0 {
+			s.cacheApplyRemoteTasks(updatedTasks)
+		}
+		if summary.CodeReviewsChanged {
+			s.invalidateCodeReviewsCache()
+		}
+		if summary.AutomationsChanged {
+			s.invalidateAutomationsCache()
+		}
+		if summary.ChatsChanged {
+			s.invalidateChatSessionsCache()
+		}
+		if anySettingsDirty {
+			s.invalidateSettingsCache()
+		}
+	}); err != nil {
+		return RemoteSyncChangeSummary{}, nil, false, err
+	}
+	return summary, unresolvedFKs, cache.createdAny, nil
 }
 
-func (s *Store) applyRemoteSyncOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp, summary *RemoteSyncChangeSummary) (applied bool, settingsDirty bool, err error) {
+func (s *Store) applyRemoteSyncOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp, summary *RemoteSyncChangeSummary, cache *remoteChunkCache) (applied bool, settingsDirty bool, err error) {
 	// Resolve canonical key for task entity ops.
 	effectiveKey := strings.TrimSpace(op.EntityKey)
 	if op.EntityType == "task" {
-		effectiveKey = resolveCanonicalSyncKeyTx(ctx, tx, effectiveKey)
+		effectiveKey = cache.resolveCanonicalTx(ctx, tx, effectiveKey)
 	}
 
 	// Gate opt-in remote credentials BEFORE advancing sync_field_clocks so opt-out never poisons
@@ -3429,11 +5087,8 @@ func (s *Store) applyRemoteSyncOpTx(ctx context.Context, tx *sql.Tx, op domain.S
 	// Check local field clock (strict HLC ordering).
 	// CRDT monotonic-max and union/set-merge KV keys never short-circuit on op.HLC <= localHLC:
 	// they always execute their commutative merge and advance sync_field_clocks only if op.HLC > localHLC.
-	var localHLC string
-	err = tx.QueryRowContext(ctx, `
-SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND field = ?`,
-		op.EntityType, effectiveKey, op.Field).Scan(&localHLC)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	localHLC, err := cache.getFieldClockTx(ctx, tx, op.EntityType, effectiveKey, op.Field)
+	if err != nil {
 		return false, false, err
 	}
 	isCRDTMerge := isCRDTMergeSettingOp(op)
@@ -3444,23 +5099,42 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 
 	// Check tombstones for non-tombstone entity mutations.
 	if op.EntityType == "task" || op.EntityType == "code_review" || op.EntityType == "automation" || op.EntityType == "chat" {
-		var tbHLC string
-		if qErr := tx.QueryRowContext(ctx, `SELECT deleted_hlc FROM sync_tombstones WHERE entity_type = ? AND sync_key = ?`,
-			op.EntityType, effectiveKey).Scan(&tbHLC); qErr == nil && tbHLC != "" {
+		if tbHLC := cache.getTombstoneHLCTx(ctx, tx, op.EntityType, effectiveKey); tbHLC != "" {
 			if tbHLC >= op.HLC {
 				return false, false, nil
 			}
-			// Strictly newer mutation resurrects the entity: clear the superseded tombstone so future
-			// source syncs no longer treat the resurrected entity as deleted.
-			_, _ = tx.ExecContext(ctx, `DELETE FROM sync_tombstones WHERE entity_type = ? AND sync_key = ? AND deleted_hlc < ?`,
-				op.EntityType, effectiveKey, op.HLC)
-			if op.EntityType == "task" {
-				_, _ = tx.ExecContext(ctx, `DELETE FROM deleted_task_tombstones WHERE external_id = ?`, effectiveKey)
+			// Only parent-defining fields may resurrect a deleted automation rule or chat session.
+			// Ignore trailing non-remove child ops (run:*, msg:*) while a parent tombstone exists.
+			if op.EntityType == "automation" && op.Field != "rule" {
+				if op.OpKind != "remove" {
+					return false, false, nil
+				}
+			} else if op.EntityType == "chat" && op.Field != "session" {
+				if op.OpKind != "remove" {
+					return false, false, nil
+				}
+			} else {
+				// Strictly newer parent mutation resurrects the entity: clear the superseded tombstone
+				// so future source syncs no longer treat the resurrected entity as deleted.
+				_, _ = tx.ExecContext(ctx, `DELETE FROM sync_tombstones WHERE entity_type = ? AND sync_key = ? AND deleted_hlc < ?`,
+					op.EntityType, effectiveKey, op.HLC)
+				cache.deleteTombstoneIfOlder(op.EntityType, effectiveKey, op.HLC)
+				if op.EntityType == "task" {
+					if src, extID, ok := parseExternalSourceFromSyncKey(effectiveKey); ok {
+						s.clearDeletedTaskTombstoneTx(ctx, tx, src, extID)
+					}
+					if origKey := strings.TrimSpace(op.EntityKey); origKey != "" && origKey != effectiveKey {
+						if src, extID, ok := parseExternalSourceFromSyncKey(origKey); ok {
+							s.clearDeletedTaskTombstoneTx(ctx, tx, src, extID)
+						}
+					}
+				}
 			}
 		}
 	}
 
 	preserveRawOp := false
+	deferFieldClock := false
 	mutated := true
 	var taskEffect remoteTaskOpEffect
 	var tombstoneEntityType string
@@ -3468,12 +5142,18 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 
 	switch op.EntityType {
 	case "task":
-		resolvedKey, unknownField, eff, aErr := s.applyRemoteTaskOpTx(ctx, tx, effectiveKey, op)
+		resolvedKey, unknownField, skipped, eff, aErr := s.applyRemoteTaskOpTx(ctx, tx, effectiveKey, op, cache)
 		if aErr != nil {
 			return false, false, aErr
 		}
+		if skipped {
+			return false, false, nil
+		}
 		if resolvedKey != "" {
 			effectiveKey = resolvedKey
+		}
+		if op.Field == "active_checkpoint" && cache != nil {
+			cache.needsFullTaskCacheInvalidation = true
 		}
 		preserveRawOp = unknownField
 		taskEffect = eff
@@ -3486,27 +5166,59 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = ? AND entity_key = ? AND f
 			if run.RunID == "" {
 				run.RunID = effectiveKey
 			}
+			if strings.TrimSpace(run.SyncKey) != "" {
+				run.SyncKey = cache.resolveCanonicalTx(ctx, tx, run.SyncKey)
+			}
 			if err := upsertTaskRunTx(ctx, tx, run); err != nil {
 				return false, false, err
 			}
 		}
 
 	case "writeback":
+		if err := s.flushAllCachedTasksTx(ctx, tx, cache); err != nil {
+			return false, false, err
+		}
 		if err := s.applyRemoteWritebackOpTx(ctx, tx, op); err != nil {
 			return false, false, err
 		}
 
 	case "tombstone":
-		tbType, delTaskID, tErr := s.applyRemoteTombstoneOpTx(ctx, tx, op)
+		if err := s.flushAllCachedTasksTx(ctx, tx, cache); err != nil {
+			return false, false, err
+		}
+		tbType, delTaskID, tErr := s.applyRemoteTombstoneOpTx(ctx, tx, op, cache)
 		if tErr != nil {
 			return false, false, tErr
+		}
+		if tbType == "task" && cache != nil {
+			cache.needsFullTaskCacheInvalidation = true
+			var tb domain.SyncTombstone
+			_ = json.Unmarshal([]byte(op.ValueJSON), &tb)
+			if tb.SyncKey != "" {
+				cache.evictTask(tb.SyncKey)
+				cache.evictTask(cache.resolveCanonicalTx(ctx, tx, tb.SyncKey))
+			}
+			if delTaskID != "" {
+				if sk, ok := cache.taskIDs[delTaskID]; ok {
+					cache.evictTask(sk)
+				}
+			}
 		}
 		tombstoneEntityType = tbType
 		tombstoneDeletedTaskID = delTaskID
 
 	case "alias":
+		if cache != nil {
+			cache.needsFullTaskCacheInvalidation = true
+		}
 		var alias domain.TaskAlias
 		if uErr := json.Unmarshal([]byte(op.ValueJSON), &alias); uErr == nil && alias.AliasKey != "" && alias.CanonicalKey != "" {
+			if err := s.flushAllCachedTasksTx(ctx, tx, cache); err != nil {
+				return false, false, err
+			}
+			if err := s.flushDirtyClocksTx(ctx, tx, cache); err != nil {
+				return false, false, err
+			}
 			if alias.HLC == "" {
 				alias.HLC = op.HLC
 			}
@@ -3518,6 +5230,41 @@ WHERE excluded.hlc >= task_aliases.hlc`,
 			if err != nil {
 				return false, false, err
 			}
+			cache.recordAlias(alias.AliasKey, alias.CanonicalKey, alias.HLC)
+			// If local tasks exist under both alias_key and canonical_key, merge and clean up the duplicate.
+			canonicalKey := cache.resolveCanonicalTx(ctx, tx, alias.CanonicalKey)
+			if canonicalKey != "" && canonicalKey != alias.AliasKey {
+				var aliasRaw, canonRaw string
+				aErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE sync_key = ?`, alias.AliasKey).Scan(&aliasRaw)
+				cErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE sync_key = ?`, canonicalKey).Scan(&canonRaw)
+				if aErr == nil && cErr == nil {
+					var aliasTask, canonTask domain.Task
+					if json.Unmarshal([]byte(aliasRaw), &aliasTask) == nil && json.Unmarshal([]byte(canonRaw), &canonTask) == nil && aliasTask.ID != canonTask.ID {
+						merged, mErr := mergeDuplicateTaskIntoCanonicalTx(ctx, tx, cache, alias.AliasKey, aliasTask, canonicalKey, canonTask, "", "")
+						if mErr != nil {
+							return false, false, mErr
+						}
+						merged.SyncKey = canonicalKey
+						stored := merged
+						stored.Steps = nil
+						stored.Attachments = nil
+						stored.ActiveCheckpoint = nil
+						stored.LiveScreen = ""
+						if b, jErr := json.Marshal(stored); jErr == nil {
+							if _, uErr := tx.ExecContext(ctx, `
+UPDATE tasks SET source=?, external_id=?, sync_key=?, payload_json=?, status=?, queue_order=?, writeback_status=?, updated_at=? WHERE id=?
+`, string(merged.Source), merged.ExternalID, merged.SyncKey, string(b), string(merged.Status), merged.QueueOrder, string(merged.WritebackStatus),
+								merged.UpdatedAt.UTC().Format(time.RFC3339Nano), merged.ID); uErr != nil {
+								return false, false, uErr
+							}
+						}
+						if cache != nil {
+							cache.evictTask(alias.AliasKey)
+							cache.evictTask(canonicalKey)
+						}
+					}
+				}
+			}
 		}
 
 	case "code_review":
@@ -3526,6 +5273,11 @@ WHERE excluded.hlc >= task_aliases.hlc`,
 		}
 
 	case "automation":
+		if strings.HasPrefix(op.Field, "run:") {
+			if err := s.flushAllCachedTasksTx(ctx, tx, cache); err != nil {
+				return false, false, err
+			}
+		}
 		unknownField, aErr := s.applyRemoteAutomationOpTx(ctx, tx, effectiveKey, op)
 		if aErr != nil {
 			return false, false, aErr
@@ -3540,7 +5292,7 @@ WHERE excluded.hlc >= task_aliases.hlc`,
 		preserveRawOp = unknownField
 
 	case "setting":
-		dirty, unknownField, changed, aErr := s.applyRemoteSettingOpTx(ctx, tx, op, hlcNewer)
+		dirty, unknownField, changed, aErr := s.applyRemoteSettingOpTx(ctx, tx, op, hlcNewer, cache)
 		if aErr != nil {
 			return false, false, aErr
 		}
@@ -3549,11 +5301,21 @@ WHERE excluded.hlc >= task_aliases.hlc`,
 		mutated = changed
 
 	case "blob_ref":
-		keepRaw, bErr := s.applyRemoteBlobRefOpTx(ctx, tx, effectiveKey, op)
+		if cache != nil {
+			cache.needsFullTaskCacheInvalidation = true
+		}
+		keepRaw, deferClock, blobKey, bErr := s.applyRemoteBlobRefOpTx(ctx, tx, effectiveKey, op, cache)
 		if bErr != nil {
 			return false, false, bErr
 		}
+		if blobKey != "" {
+			effectiveKey = blobKey
+		}
+		if deferClock && cache != nil {
+			cache.hasPendingBlobRefs = true
+		}
 		preserveRawOp = keepRaw
+		deferFieldClock = deferClock
 
 	case "host_cmd":
 		// Host control-plane commands (e.g. remote_update) are not written to business tables;
@@ -3588,8 +5350,10 @@ ON CONFLICT(op_id) DO NOTHING
 		}
 	}
 
-	if err := advanceFieldClockTx(ctx, tx, op.EntityType, effectiveKey, op.Field, op.HLC); err != nil {
-		return false, false, err
+	if !deferFieldClock {
+		if err := cache.advanceFieldClockTx(ctx, tx, op.EntityType, effectiveKey, op.Field, op.HLC); err != nil {
+			return false, false, err
+		}
 	}
 
 	if summary != nil {
@@ -3650,7 +5414,7 @@ ON CONFLICT(op_id) DO NOTHING
 	return true, settingsDirty, nil
 }
 
-func (s *Store) applyRemoteBlobRefOpTx(ctx context.Context, tx *sql.Tx, effectiveKey string, op domain.SyncOp) (preserveRawOp bool, err error) {
+func (s *Store) applyRemoteBlobRefOpTx(ctx context.Context, tx *sql.Tx, effectiveKey string, op domain.SyncOp, cache *remoteChunkCache) (preserveRawOp bool, deferFieldClock bool, resolvedEntityKey string, err error) {
 	var payload attachmentBlobRefPayload
 	_ = json.Unmarshal([]byte(op.ValueJSON), &payload)
 
@@ -3662,7 +5426,17 @@ func (s *Store) applyRemoteBlobRefOpTx(ctx context.Context, tx *sql.Tx, effectiv
 	if taskSyncKey == "" {
 		taskSyncKey = strings.TrimSpace(effectiveKey)
 	}
-	taskSyncKey = resolveCanonicalSyncKeyTx(ctx, tx, taskSyncKey)
+	taskSyncKey = cache.resolveCanonicalTx(ctx, tx, taskSyncKey)
+	resolvedEntityKey = taskSyncKey
+	if resolvedEntityKey == "" {
+		resolvedEntityKey = effectiveKey
+	}
+
+	if cache != nil && taskSyncKey != "" {
+		if fErr := s.flushCachedTaskTx(ctx, tx, cache, taskSyncKey); fErr != nil {
+			return true, false, resolvedEntityKey, fErr
+		}
+	}
 
 	var localTaskID string
 	if taskSyncKey != "" {
@@ -3680,12 +5454,21 @@ func (s *Store) applyRemoteBlobRefOpTx(ctx context.Context, tx *sql.Tx, effectiv
 				_, err = tx.ExecContext(ctx, `DELETE FROM task_attachments WHERE id = ?`, attID)
 			}
 			if err != nil {
-				return false, err
+				return false, false, resolvedEntityKey, err
 			}
 		}
 		// Clear previously preserved blob_ref sync_ops so orphan GC can reclaim deleted attachment blobs.
 		_, _ = tx.ExecContext(ctx, `DELETE FROM sync_ops WHERE entity_type = 'blob_ref' AND entity_key = ? AND field = ? AND uploaded = 1`, effectiveKey, op.Field)
-		return false, nil
+		if taskSyncKey != "" && taskSyncKey != effectiveKey {
+			_, _ = tx.ExecContext(ctx, `DELETE FROM sync_ops WHERE entity_type = 'blob_ref' AND entity_key = ? AND field = ? AND uploaded = 1`, taskSyncKey, op.Field)
+		}
+		return false, false, resolvedEntityKey, nil
+	}
+
+	if attID != "" && localTaskID == "" {
+		// Parent task has not arrived yet: preserve raw blob_ref op in sync_ops (uploaded = 1)
+		// and defer advancing sync_field_clocks until the parent task arrives and materializes it.
+		return true, true, resolvedEntityKey, nil
 	}
 
 	if attID != "" && localTaskID != "" {
@@ -3714,10 +5497,10 @@ ON CONFLICT(id) DO UPDATE SET
 	blob_sha256 = CASE WHEN excluded.blob_sha256 != '' THEN excluded.blob_sha256 ELSE task_attachments.blob_sha256 END
 `, attID, localTaskID, payload.Name, storedPath, payload.SizeBytes, payload.MimeType, blobSHA, createdAt)
 		if err != nil {
-			return true, err
+			return true, false, resolvedEntityKey, err
 		}
 	}
-	return true, nil
+	return true, false, resolvedEntityKey, nil
 }
 
 func seedTaskFromSyncKey(syncKey string, ts time.Time) domain.Task {
@@ -3846,18 +5629,548 @@ WHERE excluded.hlc >= task_aliases.hlc`,
 	return err
 }
 
-func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey string, op domain.SyncOp) (resolvedSyncKey string, unknownField bool, effect remoteTaskOpEffect, err error) {
-	resolvedSyncKey = syncKey
-	var raw string
-	var existing *domain.Task
-	qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE sync_key = ?`, syncKey).Scan(&raw)
-	if qErr == nil {
-		var cur domain.Task
-		if uErr := json.Unmarshal([]byte(raw), &cur); uErr == nil {
-			existing = &cur
+func mergeDuplicateTaskIntoCanonicalTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	cache *remoteChunkCache,
+	srcSyncKey string,
+	t domain.Task,
+	otherSyncKey string,
+	otherTask domain.Task,
+	currentOpField string,
+	currentOpHLC string,
+) (domain.Task, error) {
+	if cache != nil {
+		cache.needsFullTaskCacheInvalidation = true
+	}
+	srcClocks, scErr := loadTaskFieldClocksTx(ctx, tx, srcSyncKey)
+	if scErr != nil {
+		return domain.Task{}, scErr
+	}
+	otherClocks, ocErr := loadTaskFieldClocksTx(ctx, tx, otherSyncKey)
+	if ocErr != nil {
+		return domain.Task{}, ocErr
+	}
+	if currentOpField != "" && currentOpHLC != "" && currentOpHLC > srcClocks[currentOpField] {
+		srcClocks[currentOpField] = currentOpHLC
+	}
+
+	merged := otherTask
+	var winningClocks [][2]string
+	srcWins := func(field string) bool {
+		srcHLC := srcClocks[field]
+		if srcHLC == "" {
+			return false
 		}
-	} else if !errors.Is(qErr, sql.ErrNoRows) {
-		return resolvedSyncKey, false, effect, qErr
+		if otherHLC := otherClocks[field]; otherHLC != "" && srcHLC <= otherHLC {
+			return false
+		}
+		winningClocks = append(winningClocks, [2]string{field, srcHLC})
+		return true
+	}
+
+	if srcWins("lifecycle_bundle") {
+		applyLifecycleBundleWire(&merged, lifecycleBundleWireFromTask(t))
+	}
+	if srcWins("handed_off_to") {
+		merged.HandedOffTo = t.HandedOffTo
+	}
+	if srcWins("handed_off_to_id") {
+		merged.HandedOffToID = t.HandedOffToID
+	}
+	if srcWins("handed_off_at") {
+		merged.HandedOffAt = t.HandedOffAt
+	}
+	if srcWins("parent_batch_id") {
+		merged.ParentBatchID = t.ParentBatchID
+	}
+	if srcWins("due_at") {
+		merged.DueAt = t.DueAt
+	}
+	if srcWins("start_at") {
+		merged.StartAt = t.StartAt
+	}
+	if srcWins("title") {
+		merged.Title = t.Title
+	}
+	if srcWins("description") {
+		merged.Description = t.Description
+	}
+	if srcWins("source_status") {
+		merged.SourceStatus = t.SourceStatus
+	}
+	if srcWins("source_status_id") {
+		merged.SourceStatusID = t.SourceStatusID
+	}
+	if srcWins("writeback_status") {
+		merged.WritebackStatus = t.WritebackStatus
+	}
+	if srcWins("priority") {
+		merged.Priority = t.Priority
+	}
+	if srcWins("fields") {
+		merged.Fields = t.Fields
+	}
+	if srcWins("dingtalk_anchor") {
+		merged.DingTalkAnchor = t.DingTalkAnchor
+	}
+	if srcWins("summary") {
+		merged.Summary = t.Summary
+	}
+	if srcWins("extra_notes") {
+		merged.ExtraNotes = t.ExtraNotes
+	}
+	if srcWins("pinned") {
+		merged.Pinned = t.Pinned
+	}
+	if srcWins("source_url") {
+		merged.SourceURL = t.SourceURL
+	}
+	if srcWins("source_project") {
+		merged.SourceProject = t.SourceProject
+	}
+	if srcWins("source_project_id") {
+		merged.SourceProjectID = t.SourceProjectID
+	}
+	if srcWins("source_org_id") {
+		merged.SourceOrgID = t.SourceOrgID
+	}
+	if srcWins("source_assignee") {
+		merged.SourceAssignee = t.SourceAssignee
+	}
+	if srcWins("source_assignee_id") {
+		merged.SourceAssigneeID = t.SourceAssigneeID
+	}
+	if srcWins("dingtalk_cat") {
+		merged.DingTalkCat = t.DingTalkCat
+	}
+	if srcWins("dingtalk_conv_type") {
+		merged.DingTalkConvType = t.DingTalkConvType
+	}
+	if srcWins("dingtalk_sender_id") {
+		merged.DingTalkSenderID = t.DingTalkSenderID
+	}
+	if srcWins("progress") {
+		merged.Progress = t.Progress
+	}
+	if srcWins("latest_progress") {
+		merged.LatestProgress = t.LatestProgress
+	}
+	if srcWins("scheduled_dispatch_at") {
+		merged.ScheduledDispatchAt = t.ScheduledDispatchAt
+	}
+	if srcWins("scheduled_dispatch") {
+		merged.ScheduledDispatch = t.ScheduledDispatch
+	}
+	if srcWins("writeback_draft") {
+		merged.WritebackDraft = t.WritebackDraft
+	}
+	if srcWins("writeback_error") {
+		merged.WritebackError = t.WritebackError
+	}
+	if srcWins("writeback_key") {
+		merged.WritebackKey = t.WritebackKey
+	}
+	if srcWins("verify_result") {
+		merged.VerifyResult = t.VerifyResult
+	}
+	if srcWins("caveats") {
+		merged.Caveats = t.Caveats
+	}
+	if srcWins("artifact_ref") {
+		merged.ArtifactRef = t.ArtifactRef
+	}
+	if srcWins("source_label") {
+		merged.SourceLabel = t.SourceLabel
+	}
+	if srcWins("source_work_item_type_id") {
+		merged.SourceWorkItemTypeID = t.SourceWorkItemTypeID
+	}
+	if srcWins("source_requester") {
+		merged.SourceRequester = t.SourceRequester
+	}
+	if srcWins("source_channel") {
+		merged.SourceChannel = t.SourceChannel
+	}
+	if srcWins("source_created_at") {
+		merged.SourceCreatedAt = t.SourceCreatedAt
+	}
+	if srcWins("source_category") {
+		merged.SourceCategory = t.SourceCategory
+	}
+	if srcWins("source_changed") {
+		merged.SourceChanged = t.SourceChanged
+	}
+	if srcWins("source_update_msg") {
+		merged.SourceUpdateMsg = t.SourceUpdateMsg
+	}
+	if srcWins("dismissed_source_sig") {
+		merged.DismissedSourceSig = t.DismissedSourceSig
+	}
+	if srcWins("source_media") {
+		localPaths := make(map[string]string, len(merged.SourceMedia))
+		for _, em := range merged.SourceMedia {
+			if em.ID != "" && em.LocalPath != "" {
+				localPaths[em.ID] = em.LocalPath
+			}
+		}
+		media := append([]domain.SourceMedia(nil), t.SourceMedia...)
+		for i := range media {
+			if media[i].LocalPath == "" && media[i].ID != "" {
+				media[i].LocalPath = localPaths[media[i].ID]
+			}
+		}
+		merged.SourceMedia = media
+	}
+	if srcWins("queue_order") {
+		merged.QueueOrder = t.QueueOrder
+	}
+	if srcWins("station_id") {
+		merged.StationID = t.StationID
+	}
+	if srcWins("station_name") {
+		merged.StationName = t.StationName
+	}
+	if srcWins("owner_host_id") {
+		merged.OwnerHostID = t.OwnerHostID
+	}
+	if srcWins("owner_host_name") {
+		merged.OwnerHostName = t.OwnerHostName
+	}
+	if srcWins("target_host_id") {
+		merged.TargetHostID = t.TargetHostID
+	}
+	if srcWins("sub_agent") {
+		merged.SubAgent = t.SubAgent
+	}
+	if srcWins("detachable") {
+		merged.Detachable = t.Detachable
+	}
+	if srcWins("repo_label") {
+		merged.RepoLabel = t.RepoLabel
+	}
+	if srcWins("branch_name") {
+		merged.BranchName = t.BranchName
+	}
+	if srcWins("is_code_task") {
+		merged.IsCodeTask = t.IsCodeTask
+	}
+	if srcWins("permission_mode") {
+		merged.PermissionMode = t.PermissionMode
+	}
+	if srcWins("model") {
+		merged.Model = t.Model
+	}
+	if srcWins("effort") {
+		merged.Effort = t.Effort
+	}
+	if srcWins("sandbox") {
+		merged.Sandbox = t.Sandbox
+	}
+	if srcWins("phase") {
+		merged.Phase = t.Phase
+	}
+	if srcWins("started_at") {
+		merged.StartedAt = t.StartedAt
+	}
+	if srcWins("last_error") {
+		merged.LastError = t.LastError
+	}
+	if srcWins("files") {
+		merged.Files = t.Files
+	}
+	if srcWins("depends_on_task_id") {
+		merged.DependsOnTaskID = t.DependsOnTaskID
+	}
+	if srcWins("subtasks") {
+		merged.Subtasks = t.Subtasks
+	}
+	if srcWins("split_children") {
+		merged.SplitChildren = t.SplitChildren
+	}
+	if srcWins("auto_dispatch_on_dep") {
+		merged.AutoDispatchOnDep = t.AutoDispatchOnDep
+	}
+	if srcWins("handoff_context") {
+		merged.HandoffContext = t.HandoffContext
+	}
+	if srcWins("use_worktree") {
+		merged.UseWorktree = t.UseWorktree
+	}
+	if srcWins("auto_cross_review") {
+		merged.AutoCrossReview = t.AutoCrossReview
+	}
+	if srcWins("cross_review_status") {
+		merged.CrossReviewStatus = t.CrossReviewStatus
+	}
+	if srcWins("review_findings") {
+		merged.ReviewFindings = t.ReviewFindings
+	}
+	if srcWins("rework_count") {
+		merged.ReworkCount = t.ReworkCount
+	}
+	if srcWins("rework_history") {
+		merged.ReworkHistory = t.ReworkHistory
+	}
+	if srcWins("queued_messages") {
+		merged.QueuedMessages = t.QueuedMessages
+	}
+	if srcWins("devops") {
+		merged.DevOps = t.DevOps
+	}
+	if srcWins("release") {
+		if t.Release != nil {
+			relCopy := *t.Release
+			if len(t.Release.Repos) > 0 {
+				relCopy.Repos = append([]domain.ReleaseRepoEntry(nil), t.Release.Repos...)
+			}
+			if merged.Release != nil && len(merged.Release.Repos) > 0 && len(relCopy.Repos) > 0 {
+				dirByCanon := make(map[string]string, len(merged.Release.Repos))
+				dirByName := make(map[string]string, len(merged.Release.Repos))
+				for _, er := range merged.Release.Repos {
+					if strings.TrimSpace(er.Dir) == "" {
+						continue
+					}
+					if c := strings.TrimSpace(er.RepoCanonicalID); c != "" {
+						dirByCanon[c] = er.Dir
+					}
+					if n := strings.TrimSpace(er.Name); n != "" {
+						dirByName[n] = er.Dir
+					}
+				}
+				for i := range relCopy.Repos {
+					if strings.TrimSpace(relCopy.Repos[i].Dir) != "" {
+						continue
+					}
+					if c := strings.TrimSpace(relCopy.Repos[i].RepoCanonicalID); c != "" && dirByCanon[c] != "" {
+						relCopy.Repos[i].Dir = dirByCanon[c]
+					} else if n := strings.TrimSpace(relCopy.Repos[i].Name); n != "" && dirByName[n] != "" {
+						relCopy.Repos[i].Dir = dirByName[n]
+					}
+				}
+			}
+			merged.Release = &relCopy
+		} else {
+			merged.Release = nil
+		}
+	}
+	if srcWins("split_reviewed") {
+		merged.SplitReviewed = t.SplitReviewed
+	}
+	if srcWins("split_review_note") {
+		merged.SplitReviewNote = t.SplitReviewNote
+	}
+	if srcWins("split_ready_prompted") {
+		merged.SplitReadyPrompted = t.SplitReadyPrompted
+	}
+
+	// Set/list union merge with per-item HLC precedence and clock migration for tags, comments, and source_events.
+	mergedTagSet := make(map[string]bool, len(merged.Tags))
+	for _, existingTag := range merged.Tags {
+		if tg := strings.TrimSpace(existingTag); tg != "" {
+			mergedTagSet[tg] = true
+		}
+	}
+	srcTagSet := make(map[string]bool, len(t.Tags))
+	for _, rawTag := range t.Tags {
+		tg := strings.TrimSpace(rawTag)
+		if tg == "" {
+			continue
+		}
+		srcTagSet[tg] = true
+		f := "tags:item:" + tg
+		srcHLC := srcClocks[f]
+		otherHLC := otherClocks[f]
+		if mergedTagSet[tg] {
+			if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
+				winningClocks = append(winningClocks, [2]string{f, srcHLC})
+			}
+			continue
+		}
+		if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
+			continue
+		}
+		merged.Tags = append(merged.Tags, tg)
+		mergedTagSet[tg] = true
+		if srcHLC != "" {
+			winningClocks = append(winningClocks, [2]string{f, srcHLC})
+		}
+	}
+	for f := range srcClocks {
+		if !strings.HasPrefix(f, "tags:item:") {
+			continue
+		}
+		tg := strings.TrimPrefix(f, "tags:item:")
+		if !srcTagSet[tg] && srcWins(f) {
+			filtered := make([]string, 0, len(merged.Tags))
+			for _, existingTag := range merged.Tags {
+				if existingTag != tg {
+					filtered = append(filtered, existingTag)
+				}
+			}
+			merged.Tags = filtered
+			delete(mergedTagSet, tg)
+		}
+	}
+
+	mergedCommentIdx := make(map[string]int, len(merged.Comments))
+	for i, c := range merged.Comments {
+		if c.ID != "" {
+			mergedCommentIdx[c.ID] = i
+		}
+	}
+	srcCommentSet := make(map[string]bool, len(t.Comments))
+	for _, c := range t.Comments {
+		if c.ID == "" {
+			continue
+		}
+		srcCommentSet[c.ID] = true
+		f := "comments:item:" + c.ID
+		srcHLC := srcClocks[f]
+		otherHLC := otherClocks[f]
+		if idx, exists := mergedCommentIdx[c.ID]; exists {
+			if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
+				merged.Comments[idx] = c
+				winningClocks = append(winningClocks, [2]string{f, srcHLC})
+			}
+			continue
+		}
+		if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
+			continue
+		}
+		mergedCommentIdx[c.ID] = len(merged.Comments)
+		merged.Comments = append(merged.Comments, c)
+		if srcHLC != "" {
+			winningClocks = append(winningClocks, [2]string{f, srcHLC})
+		}
+	}
+	for f := range srcClocks {
+		if !strings.HasPrefix(f, "comments:item:") {
+			continue
+		}
+		cid := strings.TrimPrefix(f, "comments:item:")
+		if !srcCommentSet[cid] && srcWins(f) {
+			filtered := make([]domain.TaskComment, 0, len(merged.Comments))
+			for _, c := range merged.Comments {
+				if c.ID != cid {
+					filtered = append(filtered, c)
+				}
+			}
+			merged.Comments = filtered
+		}
+	}
+
+	mergedEventIdx := make(map[string]int, len(merged.SourceEvents))
+	for i, ev := range merged.SourceEvents {
+		if ev.ID != "" {
+			mergedEventIdx[ev.ID] = i
+		}
+	}
+	srcEventSet := make(map[string]bool, len(t.SourceEvents))
+	for _, ev := range t.SourceEvents {
+		if ev.ID == "" {
+			continue
+		}
+		srcEventSet[ev.ID] = true
+		f := "source_events:item:" + ev.ID
+		srcHLC := srcClocks[f]
+		otherHLC := otherClocks[f]
+		if idx, exists := mergedEventIdx[ev.ID]; exists {
+			if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
+				merged.SourceEvents[idx] = ev
+				winningClocks = append(winningClocks, [2]string{f, srcHLC})
+			}
+			continue
+		}
+		if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
+			continue
+		}
+		mergedEventIdx[ev.ID] = len(merged.SourceEvents)
+		merged.SourceEvents = append(merged.SourceEvents, ev)
+		if srcHLC != "" {
+			winningClocks = append(winningClocks, [2]string{f, srcHLC})
+		}
+	}
+	for f := range srcClocks {
+		if !strings.HasPrefix(f, "source_events:item:") {
+			continue
+		}
+		eid := strings.TrimPrefix(f, "source_events:item:")
+		if !srcEventSet[eid] && srcWins(f) {
+			filtered := make([]domain.SourceNoticeEvent, 0, len(merged.SourceEvents))
+			for _, ev := range merged.SourceEvents {
+				if ev.ID != eid {
+					filtered = append(filtered, ev)
+				}
+			}
+			merged.SourceEvents = filtered
+		}
+	}
+
+	// Unconditionally merge external_id and source via HLC precedence.
+	if strings.TrimSpace(t.ExternalID) != "" {
+		if srcWins("external_id") || strings.TrimSpace(merged.ExternalID) == "" {
+			merged.ExternalID = t.ExternalID
+		}
+	}
+	if t.Source != "" {
+		if srcWins("source") {
+			merged.Source = t.Source
+		}
+	}
+	if merged.DingTalkAnchor == "" && t.DingTalkAnchor != "" {
+		merged.DingTalkAnchor = t.DingTalkAnchor
+	}
+	if merged.Title == "" && t.Title != "" {
+		merged.Title = t.Title
+	}
+	if merged.Description == "" && t.Description != "" {
+		merged.Description = t.Description
+	}
+	if len(winningClocks) > 0 && t.UpdatedAt.After(merged.UpdatedAt) {
+		merged.UpdatedAt = t.UpdatedAt
+	}
+	for _, wc := range winningClocks {
+		if ckErr := cache.advanceFieldClockTx(ctx, tx, "task", otherSyncKey, wc[0], wc[1]); ckErr != nil {
+			return domain.Task{}, ckErr
+		}
+	}
+	preserveLocalRuntimeFields(&merged, &otherTask)
+	if t.ID != "" && t.ID != merged.ID {
+		if err := reparentTaskChildrenTx(ctx, tx, t.ID, merged.ID); err != nil {
+			return domain.Task{}, err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, t.ID)
+	}
+	return merged, nil
+}
+
+func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey string, op domain.SyncOp, cache *remoteChunkCache) (resolvedSyncKey string, unknownField bool, skipped bool, effect remoteTaskOpEffect, err error) {
+	resolvedSyncKey = syncKey
+	var ct *cachedTask
+	if cache != nil {
+		ct = cache.tasks[syncKey]
+	}
+	if ct == nil && (cache == nil || !cache.preloadedTaskKeys[syncKey]) {
+		var raw string
+		qErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM tasks WHERE sync_key = ?`, syncKey).Scan(&raw)
+		if qErr == nil {
+			var cur domain.Task
+			if uErr := json.Unmarshal([]byte(raw), &cur); uErr == nil {
+				orig := cur
+				ct = &cachedTask{
+					syncKey:     syncKey,
+					task:        cur,
+					existing:    &orig,
+					hadExisting: true,
+				}
+				if cache != nil {
+					cache.trackTask(ct)
+				}
+			}
+		} else if !errors.Is(qErr, sql.ErrNoRows) {
+			return resolvedSyncKey, false, false, effect, qErr
+		}
 	}
 
 	opTime := parseHLCTime(op.HLC)
@@ -3865,7 +6178,7 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 
 	// Guard against UNIQUE(source, external_id) collisions when the same external task already exists
 	// locally under another sync_key (e.g. dida365:<id> vs dingtalk:<anchor> or yunxiao org variance).
-	if existing == nil {
+	if ct == nil {
 		seed := seedTaskFromSyncKey(syncKey, opTime)
 		candSource := seed.Source
 		candExtID := seed.ExternalID
@@ -3874,36 +6187,57 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 		} else if op.Field == "external_id" {
 			_ = json.Unmarshal(rawVal, &candExtID)
 		}
-		if otherSyncKey, otherTask, found, cErr := findTaskByExternalCollisionTx(ctx, tx, candSource, candExtID, ""); cErr != nil {
-			return resolvedSyncKey, false, effect, cErr
+		if otherSyncKey, otherTask, found, cErr := cache.findExternalCollisionTx(ctx, tx, candSource, candExtID, ""); cErr != nil {
+			return resolvedSyncKey, false, false, effect, cErr
 		} else if found {
 			if aErr := recordTaskAliasCollisionTx(ctx, tx, syncKey, otherSyncKey, op.HLC); aErr != nil {
-				return resolvedSyncKey, false, effect, aErr
+				return resolvedSyncKey, false, false, effect, aErr
 			}
+			cache.recordAlias(syncKey, otherSyncKey, op.HLC)
 			resolvedSyncKey = otherSyncKey
 			// Respect existing canonical field clock so older colliding ops do not regress newer fields.
-			var canonHLC string
-			if ckErr := tx.QueryRowContext(ctx, `
-SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? AND field = ?`,
-				otherSyncKey, op.Field).Scan(&canonHLC); ckErr == nil && canonHLC != "" && op.HLC <= canonHLC {
-				return resolvedSyncKey, false, effect, nil
+			canonHLC, ckErr := cache.getFieldClockTx(ctx, tx, "task", otherSyncKey, op.Field)
+			if ckErr == nil && canonHLC != "" && op.HLC <= canonHLC {
+				return resolvedSyncKey, false, true, effect, nil
 			}
-			existing = &otherTask
+			if cache != nil && cache.tasks[otherSyncKey] != nil {
+				ct = cache.tasks[otherSyncKey]
+			} else {
+				orig := otherTask
+				ct = &cachedTask{
+					syncKey:     otherSyncKey,
+					task:        otherTask,
+					existing:    &orig,
+					hadExisting: true,
+				}
+				if cache != nil {
+					cache.trackTask(ct)
+				}
+			}
 			syncKey = otherSyncKey
 		}
 	}
 
 	var t domain.Task
 	var prevStatus domain.TaskStatus
-	hadExisting := existing != nil
-	if existing != nil {
-		t = *existing
-		prevStatus = existing.Status
+	var existing *domain.Task
+	hadExisting := ct != nil && ct.hadExisting
+	wasNew := ct == nil || ct.wasNew
+	if ct != nil {
+		t = ct.task
+		prevStatus = ct.task.Status
+		existing = ct.existing
 	} else {
 		t = seedTaskFromSyncKey(syncKey, opTime)
-		// Ensure generated local ID doesn't collide with an existing local task ID.
-		var tmp string
-		if cErr := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE id = ?`, t.ID).Scan(&tmp); cErr == nil {
+		// Ensure generated local ID doesn't collide with an existing local task ID or cached task ID.
+		idTaken := cache != nil && (cache.taskIDs[t.ID] != "" || cache.takenSeedIDs[t.ID])
+		if !idTaken && (cache == nil || !cache.checkedSeedIDs[t.ID]) {
+			var tmp string
+			if cErr := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE id = ?`, t.ID).Scan(&tmp); cErr == nil {
+				idTaken = true
+			}
+		}
+		if idTaken {
 			t.ID = "tsk_" + uuid.NewString()[:12]
 		}
 	}
@@ -3912,11 +6246,11 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 
 	switch {
 	case op.Field == "lifecycle_bundle":
-		var lb domain.LifecycleBundle
+		var lb lifecycleBundleWire
 		if uErr := json.Unmarshal(rawVal, &lb); uErr != nil {
-			return resolvedSyncKey, false, effect, uErr
+			return resolvedSyncKey, false, false, effect, uErr
 		}
-		applyLifecycleBundle(&t, lb)
+		applyLifecycleBundleWire(&t, lb)
 	case op.Field == "source":
 		_ = json.Unmarshal(rawVal, &t.Source)
 	case op.Field == "external_id":
@@ -4068,12 +6402,12 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 	case op.Field == "parent_batch_id":
 		var pk string
 		if json.Unmarshal(rawVal, &pk) == nil {
-			t.ParentBatchID = resolveTaskIDBySyncKeyTx(ctx, tx, pk)
+			t.ParentBatchID = cache.resolveTaskIDTx(ctx, tx, pk)
 		}
 	case op.Field == "depends_on_task_id":
 		var dk string
 		if json.Unmarshal(rawVal, &dk) == nil {
-			t.DependsOnTaskID = resolveTaskIDBySyncKeyTx(ctx, tx, dk)
+			t.DependsOnTaskID = cache.resolveTaskIDTx(ctx, tx, dk)
 		}
 	case op.Field == "subtasks":
 		var subs []domain.BatchSubtask
@@ -4243,7 +6577,7 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 		}
 	default:
 		// Unknown task field from a newer minor version: preserve raw op without error!
-		return resolvedSyncKey, true, effect, nil
+		return resolvedSyncKey, true, false, effect, nil
 	}
 
 	// Never overwrite local runtime fields during remote sync.
@@ -4256,515 +6590,50 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 		t.WritebackStatus = domain.WritebackNone
 	}
 
-	// Second collision guard: if a subsequent field mutation (e.g. external_id or source) would collide
-	// with another existing task row's UNIQUE(source, external_id), merge onto that existing row and alias.
-	if t.Source != domain.SourceLocal && strings.TrimSpace(t.ExternalID) != "" {
-		if otherSyncKey, otherTask, found, cErr := findTaskByExternalCollisionTx(ctx, tx, t.Source, t.ExternalID, t.ID); cErr != nil {
-			return resolvedSyncKey, false, effect, cErr
+	// Second collision guard: run ONLY on newly created remote tasks OR when source/external_id is mutated
+	// (avoids redundant collision SQL queries on every title/pinned/tags field op).
+	didCollisionMerge := false
+	if (!hadExisting || op.Field == "source" || op.Field == "external_id") && t.Source != domain.SourceLocal && strings.TrimSpace(t.ExternalID) != "" {
+		if otherSyncKey, otherTask, found, cErr := cache.findExternalCollisionTx(ctx, tx, t.Source, t.ExternalID, t.ID); cErr != nil {
+			return resolvedSyncKey, false, false, effect, cErr
 		} else if found {
 			if aErr := recordTaskAliasCollisionTx(ctx, tx, syncKey, otherSyncKey, op.HLC); aErr != nil {
-				return resolvedSyncKey, false, effect, aErr
+				return resolvedSyncKey, false, false, effect, aErr
 			}
-			srcClocks, scErr := loadTaskFieldClocksTx(ctx, tx, syncKey)
-			if scErr != nil {
-				return resolvedSyncKey, false, effect, scErr
-			}
-			otherClocks, ocErr := loadTaskFieldClocksTx(ctx, tx, otherSyncKey)
-			if ocErr != nil {
-				return resolvedSyncKey, false, effect, ocErr
-			}
-			// The current op has already been applied onto t, while sync_field_clocks is advanced
-			// only after applyRemoteTaskOpTx returns. Include op.Field/op.HLC in srcClocks so it
-			// participates in HLC comparison consistently.
-			if op.Field != "" && op.HLC != "" && op.HLC > srcClocks[op.Field] {
-				srcClocks[op.Field] = op.HLC
-			}
-
-			merged := otherTask
-			var winningClocks [][2]string
-			srcWins := func(field string) bool {
-				srcHLC := srcClocks[field]
-				if srcHLC == "" {
-					return false
+			cache.recordAlias(syncKey, otherSyncKey, op.HLC)
+			// If the colliding target task is dirty in cache, flush it first so FK reparenting sees it in SQLite.
+			if cache != nil {
+				if fErr := s.flushCachedTaskTx(ctx, tx, cache, otherSyncKey); fErr != nil {
+					return resolvedSyncKey, false, false, effect, fErr
 				}
-				if otherHLC := otherClocks[field]; otherHLC != "" && srcHLC <= otherHLC {
-					return false
-				}
-				winningClocks = append(winningClocks, [2]string{field, srcHLC})
-				return true
-			}
-
-			if srcWins("lifecycle_bundle") {
-				applyLifecycleBundle(&merged, LifecycleBundleFromTask(t))
-			}
-			if srcWins("handed_off_to") {
-				merged.HandedOffTo = t.HandedOffTo
-			}
-			if srcWins("handed_off_to_id") {
-				merged.HandedOffToID = t.HandedOffToID
-			}
-			if srcWins("handed_off_at") {
-				merged.HandedOffAt = t.HandedOffAt
-			}
-			if srcWins("parent_batch_id") {
-				merged.ParentBatchID = t.ParentBatchID
-			}
-			if srcWins("due_at") {
-				merged.DueAt = t.DueAt
-			}
-			if srcWins("start_at") {
-				merged.StartAt = t.StartAt
-			}
-			if srcWins("title") {
-				merged.Title = t.Title
-			}
-			if srcWins("description") {
-				merged.Description = t.Description
-			}
-			if srcWins("source_status") {
-				merged.SourceStatus = t.SourceStatus
-			}
-			if srcWins("source_status_id") {
-				merged.SourceStatusID = t.SourceStatusID
-			}
-			if srcWins("writeback_status") {
-				merged.WritebackStatus = t.WritebackStatus
-			}
-			if srcWins("priority") {
-				merged.Priority = t.Priority
-			}
-			if srcWins("fields") {
-				merged.Fields = t.Fields
-			}
-			if srcWins("dingtalk_anchor") {
-				merged.DingTalkAnchor = t.DingTalkAnchor
-			}
-			if srcWins("summary") {
-				merged.Summary = t.Summary
-			}
-			if srcWins("extra_notes") {
-				merged.ExtraNotes = t.ExtraNotes
-			}
-			if srcWins("pinned") {
-				merged.Pinned = t.Pinned
-			}
-			if srcWins("source_url") {
-				merged.SourceURL = t.SourceURL
-			}
-			if srcWins("source_project") {
-				merged.SourceProject = t.SourceProject
-			}
-			if srcWins("source_project_id") {
-				merged.SourceProjectID = t.SourceProjectID
-			}
-			if srcWins("source_org_id") {
-				merged.SourceOrgID = t.SourceOrgID
-			}
-			if srcWins("source_assignee") {
-				merged.SourceAssignee = t.SourceAssignee
-			}
-			if srcWins("source_assignee_id") {
-				merged.SourceAssigneeID = t.SourceAssigneeID
-			}
-			if srcWins("dingtalk_cat") {
-				merged.DingTalkCat = t.DingTalkCat
-			}
-			if srcWins("dingtalk_conv_type") {
-				merged.DingTalkConvType = t.DingTalkConvType
-			}
-			if srcWins("dingtalk_sender_id") {
-				merged.DingTalkSenderID = t.DingTalkSenderID
-			}
-			if srcWins("progress") {
-				merged.Progress = t.Progress
-			}
-			if srcWins("latest_progress") {
-				merged.LatestProgress = t.LatestProgress
-			}
-			if srcWins("scheduled_dispatch_at") {
-				merged.ScheduledDispatchAt = t.ScheduledDispatchAt
-			}
-			if srcWins("scheduled_dispatch") {
-				merged.ScheduledDispatch = t.ScheduledDispatch
-			}
-			if srcWins("writeback_draft") {
-				merged.WritebackDraft = t.WritebackDraft
-			}
-			if srcWins("writeback_error") {
-				merged.WritebackError = t.WritebackError
-			}
-			if srcWins("writeback_key") {
-				merged.WritebackKey = t.WritebackKey
-			}
-			if srcWins("verify_result") {
-				merged.VerifyResult = t.VerifyResult
-			}
-			if srcWins("caveats") {
-				merged.Caveats = t.Caveats
-			}
-			if srcWins("artifact_ref") {
-				merged.ArtifactRef = t.ArtifactRef
-			}
-			if srcWins("source_label") {
-				merged.SourceLabel = t.SourceLabel
-			}
-			if srcWins("source_work_item_type_id") {
-				merged.SourceWorkItemTypeID = t.SourceWorkItemTypeID
-			}
-			if srcWins("source_requester") {
-				merged.SourceRequester = t.SourceRequester
-			}
-			if srcWins("source_channel") {
-				merged.SourceChannel = t.SourceChannel
-			}
-			if srcWins("source_created_at") {
-				merged.SourceCreatedAt = t.SourceCreatedAt
-			}
-			if srcWins("source_category") {
-				merged.SourceCategory = t.SourceCategory
-			}
-			if srcWins("source_changed") {
-				merged.SourceChanged = t.SourceChanged
-			}
-			if srcWins("source_update_msg") {
-				merged.SourceUpdateMsg = t.SourceUpdateMsg
-			}
-			if srcWins("dismissed_source_sig") {
-				merged.DismissedSourceSig = t.DismissedSourceSig
-			}
-			if srcWins("source_media") {
-				localPaths := make(map[string]string, len(merged.SourceMedia))
-				for _, em := range merged.SourceMedia {
-					if em.ID != "" && em.LocalPath != "" {
-						localPaths[em.ID] = em.LocalPath
-					}
-				}
-				media := append([]domain.SourceMedia(nil), t.SourceMedia...)
-				for i := range media {
-					if media[i].LocalPath == "" && media[i].ID != "" {
-						media[i].LocalPath = localPaths[media[i].ID]
-					}
-				}
-				merged.SourceMedia = media
-			}
-			if srcWins("queue_order") {
-				merged.QueueOrder = t.QueueOrder
-			}
-			if srcWins("station_id") {
-				merged.StationID = t.StationID
-			}
-			if srcWins("station_name") {
-				merged.StationName = t.StationName
-			}
-			if srcWins("owner_host_id") {
-				merged.OwnerHostID = t.OwnerHostID
-			}
-			if srcWins("owner_host_name") {
-				merged.OwnerHostName = t.OwnerHostName
-			}
-			if srcWins("target_host_id") {
-				merged.TargetHostID = t.TargetHostID
-			}
-			if srcWins("sub_agent") {
-				merged.SubAgent = t.SubAgent
-			}
-			if srcWins("detachable") {
-				merged.Detachable = t.Detachable
-			}
-			if srcWins("repo_label") {
-				merged.RepoLabel = t.RepoLabel
-			}
-			if srcWins("branch_name") {
-				merged.BranchName = t.BranchName
-			}
-			if srcWins("is_code_task") {
-				merged.IsCodeTask = t.IsCodeTask
-			}
-			if srcWins("permission_mode") {
-				merged.PermissionMode = t.PermissionMode
-			}
-			if srcWins("model") {
-				merged.Model = t.Model
-			}
-			if srcWins("effort") {
-				merged.Effort = t.Effort
-			}
-			if srcWins("sandbox") {
-				merged.Sandbox = t.Sandbox
-			}
-			if srcWins("phase") {
-				merged.Phase = t.Phase
-			}
-			if srcWins("started_at") {
-				merged.StartedAt = t.StartedAt
-			}
-			if srcWins("last_error") {
-				merged.LastError = t.LastError
-			}
-			if srcWins("files") {
-				merged.Files = t.Files
-			}
-			if srcWins("depends_on_task_id") {
-				merged.DependsOnTaskID = t.DependsOnTaskID
-			}
-			if srcWins("subtasks") {
-				merged.Subtasks = t.Subtasks
-			}
-			if srcWins("split_children") {
-				merged.SplitChildren = t.SplitChildren
-			}
-			if srcWins("auto_dispatch_on_dep") {
-				merged.AutoDispatchOnDep = t.AutoDispatchOnDep
-			}
-			if srcWins("handoff_context") {
-				merged.HandoffContext = t.HandoffContext
-			}
-			if srcWins("use_worktree") {
-				merged.UseWorktree = t.UseWorktree
-			}
-			if srcWins("auto_cross_review") {
-				merged.AutoCrossReview = t.AutoCrossReview
-			}
-			if srcWins("cross_review_status") {
-				merged.CrossReviewStatus = t.CrossReviewStatus
-			}
-			if srcWins("review_findings") {
-				merged.ReviewFindings = t.ReviewFindings
-			}
-			if srcWins("rework_count") {
-				merged.ReworkCount = t.ReworkCount
-			}
-			if srcWins("rework_history") {
-				merged.ReworkHistory = t.ReworkHistory
-			}
-			if srcWins("queued_messages") {
-				merged.QueuedMessages = t.QueuedMessages
-			}
-			if srcWins("devops") {
-				merged.DevOps = t.DevOps
-			}
-			if srcWins("release") {
-				if t.Release != nil {
-					relCopy := *t.Release
-					if len(t.Release.Repos) > 0 {
-						relCopy.Repos = append([]domain.ReleaseRepoEntry(nil), t.Release.Repos...)
-					}
-					if merged.Release != nil && len(merged.Release.Repos) > 0 && len(relCopy.Repos) > 0 {
-						dirByCanon := make(map[string]string, len(merged.Release.Repos))
-						dirByName := make(map[string]string, len(merged.Release.Repos))
-						for _, er := range merged.Release.Repos {
-							if strings.TrimSpace(er.Dir) == "" {
-								continue
-							}
-							if c := strings.TrimSpace(er.RepoCanonicalID); c != "" {
-								dirByCanon[c] = er.Dir
-							}
-							if n := strings.TrimSpace(er.Name); n != "" {
-								dirByName[n] = er.Dir
-							}
-						}
-						for i := range relCopy.Repos {
-							if strings.TrimSpace(relCopy.Repos[i].Dir) != "" {
-								continue
-							}
-							if c := strings.TrimSpace(relCopy.Repos[i].RepoCanonicalID); c != "" && dirByCanon[c] != "" {
-								relCopy.Repos[i].Dir = dirByCanon[c]
-							} else if n := strings.TrimSpace(relCopy.Repos[i].Name); n != "" && dirByName[n] != "" {
-								relCopy.Repos[i].Dir = dirByName[n]
-							}
-						}
-					}
-					merged.Release = &relCopy
-				} else {
-					merged.Release = nil
+				if fErr := s.flushDirtyClocksTx(ctx, tx, cache); fErr != nil {
+					return resolvedSyncKey, false, false, effect, fErr
 				}
 			}
-			if srcWins("split_reviewed") {
-				merged.SplitReviewed = t.SplitReviewed
+			merged, mErr := mergeDuplicateTaskIntoCanonicalTx(ctx, tx, cache, syncKey, t, otherSyncKey, otherTask, op.Field, op.HLC)
+			if mErr != nil {
+				return resolvedSyncKey, false, false, effect, mErr
 			}
-			if srcWins("split_review_note") {
-				merged.SplitReviewNote = t.SplitReviewNote
-			}
-			if srcWins("split_ready_prompted") {
-				merged.SplitReadyPrompted = t.SplitReadyPrompted
-			}
-
-			// Set/list union merge with per-item HLC precedence and clock migration for tags, comments, and source_events.
-			mergedTagSet := make(map[string]bool, len(merged.Tags))
-			for _, existingTag := range merged.Tags {
-				if tg := strings.TrimSpace(existingTag); tg != "" {
-					mergedTagSet[tg] = true
-				}
-			}
-			srcTagSet := make(map[string]bool, len(t.Tags))
-			for _, rawTag := range t.Tags {
-				tg := strings.TrimSpace(rawTag)
-				if tg == "" {
-					continue
-				}
-				srcTagSet[tg] = true
-				f := "tags:item:" + tg
-				srcHLC := srcClocks[f]
-				otherHLC := otherClocks[f]
-				if mergedTagSet[tg] {
-					if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
-						winningClocks = append(winningClocks, [2]string{f, srcHLC})
-					}
-					continue
-				}
-				if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
-					continue
-				}
-				merged.Tags = append(merged.Tags, tg)
-				mergedTagSet[tg] = true
-				if srcHLC != "" {
-					winningClocks = append(winningClocks, [2]string{f, srcHLC})
-				}
-			}
-			for f := range srcClocks {
-				if !strings.HasPrefix(f, "tags:item:") {
-					continue
-				}
-				tg := strings.TrimPrefix(f, "tags:item:")
-				if !srcTagSet[tg] && srcWins(f) {
-					filtered := make([]string, 0, len(merged.Tags))
-					for _, existingTag := range merged.Tags {
-						if existingTag != tg {
-							filtered = append(filtered, existingTag)
-						}
-					}
-					merged.Tags = filtered
-					delete(mergedTagSet, tg)
-				}
-			}
-
-			mergedCommentIdx := make(map[string]int, len(merged.Comments))
-			for i, c := range merged.Comments {
-				if c.ID != "" {
-					mergedCommentIdx[c.ID] = i
-				}
-			}
-			srcCommentSet := make(map[string]bool, len(t.Comments))
-			for _, c := range t.Comments {
-				if c.ID == "" {
-					continue
-				}
-				srcCommentSet[c.ID] = true
-				f := "comments:item:" + c.ID
-				srcHLC := srcClocks[f]
-				otherHLC := otherClocks[f]
-				if idx, exists := mergedCommentIdx[c.ID]; exists {
-					if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
-						merged.Comments[idx] = c
-						winningClocks = append(winningClocks, [2]string{f, srcHLC})
-					}
-					continue
-				}
-				if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
-					continue
-				}
-				mergedCommentIdx[c.ID] = len(merged.Comments)
-				merged.Comments = append(merged.Comments, c)
-				if srcHLC != "" {
-					winningClocks = append(winningClocks, [2]string{f, srcHLC})
-				}
-			}
-			for f := range srcClocks {
-				if !strings.HasPrefix(f, "comments:item:") {
-					continue
-				}
-				cid := strings.TrimPrefix(f, "comments:item:")
-				if !srcCommentSet[cid] && srcWins(f) {
-					filtered := make([]domain.TaskComment, 0, len(merged.Comments))
-					for _, c := range merged.Comments {
-						if c.ID != cid {
-							filtered = append(filtered, c)
-						}
-					}
-					merged.Comments = filtered
-				}
-			}
-
-			mergedEventIdx := make(map[string]int, len(merged.SourceEvents))
-			for i, ev := range merged.SourceEvents {
-				if ev.ID != "" {
-					mergedEventIdx[ev.ID] = i
-				}
-			}
-			srcEventSet := make(map[string]bool, len(t.SourceEvents))
-			for _, ev := range t.SourceEvents {
-				if ev.ID == "" {
-					continue
-				}
-				srcEventSet[ev.ID] = true
-				f := "source_events:item:" + ev.ID
-				srcHLC := srcClocks[f]
-				otherHLC := otherClocks[f]
-				if idx, exists := mergedEventIdx[ev.ID]; exists {
-					if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
-						merged.SourceEvents[idx] = ev
-						winningClocks = append(winningClocks, [2]string{f, srcHLC})
-					}
-					continue
-				}
-				if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
-					continue
-				}
-				mergedEventIdx[ev.ID] = len(merged.SourceEvents)
-				merged.SourceEvents = append(merged.SourceEvents, ev)
-				if srcHLC != "" {
-					winningClocks = append(winningClocks, [2]string{f, srcHLC})
-				}
-			}
-			for f := range srcClocks {
-				if !strings.HasPrefix(f, "source_events:item:") {
-					continue
-				}
-				eid := strings.TrimPrefix(f, "source_events:item:")
-				if !srcEventSet[eid] && srcWins(f) {
-					filtered := make([]domain.SourceNoticeEvent, 0, len(merged.SourceEvents))
-					for _, ev := range merged.SourceEvents {
-						if ev.ID != eid {
-							filtered = append(filtered, ev)
-						}
-					}
-					merged.SourceEvents = filtered
-				}
-			}
-			if op.Field == "external_id" && strings.TrimSpace(t.ExternalID) != "" {
-				if srcWins("external_id") || strings.TrimSpace(merged.ExternalID) == "" {
-					merged.ExternalID = t.ExternalID
-				}
-			}
-			if op.Field == "source" && t.Source != "" {
-				if srcWins("source") {
-					merged.Source = t.Source
-				}
-			}
-			if merged.DingTalkAnchor == "" && t.DingTalkAnchor != "" {
-				merged.DingTalkAnchor = t.DingTalkAnchor
-			}
-			if merged.Title == "" && t.Title != "" {
-				merged.Title = t.Title
-			}
-			if merged.Description == "" && t.Description != "" {
-				merged.Description = t.Description
-			}
-			if len(winningClocks) > 0 && t.UpdatedAt.After(merged.UpdatedAt) {
-				merged.UpdatedAt = t.UpdatedAt
-			}
-			for _, wc := range winningClocks {
-				if ckErr := advanceFieldClockTx(ctx, tx, "task", otherSyncKey, wc[0], wc[1]); ckErr != nil {
-					return resolvedSyncKey, false, effect, ckErr
-				}
-			}
-			preserveLocalRuntimeFields(&merged, &otherTask)
-			if existing != nil && existing.ID != "" && existing.ID != merged.ID {
-				_, _ = tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, existing.ID)
+			if cache != nil {
+				cache.evictTask(syncKey)
 			}
 			t = merged
+			origOther := otherTask
+			existing = &origOther
 			syncKey = otherSyncKey
 			resolvedSyncKey = otherSyncKey
+			wasNew = false
+			didCollisionMerge = true
+			if cache != nil && cache.tasks[otherSyncKey] != nil {
+				ct = cache.tasks[otherSyncKey]
+			} else {
+				ct = &cachedTask{
+					syncKey:     otherSyncKey,
+					task:        merged,
+					existing:    &origOther,
+					hadExisting: true,
+				}
+			}
 		}
 	}
 
@@ -4776,37 +6645,41 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 		t.CreatedAt = t.UpdatedAt
 	}
 
-	stored := t
-	stored.Steps = nil
-	stored.Attachments = nil
-	stored.ActiveCheckpoint = nil
-	stored.LiveScreen = ""
-	b, mErr := json.Marshal(stored)
-	if mErr != nil {
-		return resolvedSyncKey, false, effect, mErr
+	if ct == nil {
+		ct = &cachedTask{
+			syncKey:     syncKey,
+			task:        t,
+			existing:    existing,
+			hadExisting: true,
+			dirty:       true,
+			wasNew:      wasNew,
+		}
+	} else {
+		ct.syncKey = syncKey
+		ct.task = t
+		ct.existing = existing
+		ct.hadExisting = true
+		ct.dirty = true
+		ct.wasNew = wasNew
 	}
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO tasks(id, source, external_id, sync_key, payload_json, status, queue_order, writeback_status, created_at, updated_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET
-	source = excluded.source,
-	external_id = excluded.external_id,
-	sync_key = excluded.sync_key,
-	payload_json = excluded.payload_json,
-	status = excluded.status,
-	queue_order = excluded.queue_order,
-	writeback_status = excluded.writeback_status,
-	updated_at = excluded.updated_at
-`, t.ID, string(t.Source), t.ExternalID, t.SyncKey, string(b), string(t.Status), t.QueueOrder, string(t.WritebackStatus),
-		t.CreatedAt.UTC().Format(time.RFC3339Nano), t.UpdatedAt.UTC().Format(time.RFC3339Nano))
-	if err != nil {
-		return resolvedSyncKey, false, effect, err
+	if cache != nil {
+		cache.trackTask(ct)
 	}
-	if _, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO task_local_runtime(task_id, repo_path, workspace_path, session_id, orca_pane_key, orca_worktree_id, local_worktree_dirty, updated_at)
-VALUES(?, '', '', '', '', '', 0, ?)
-`, t.ID, t.UpdatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
-		return resolvedSyncKey, false, effect, err
+
+	// Flush immediately if no chunk cache, if a collision merge occurred, or if we need to materialize
+	// active_checkpoint (which has FOREIGN KEY(task_id) REFERENCES tasks(id)).
+	if cache == nil || didCollisionMerge || cpSync != nil {
+		if cache == nil {
+			tmpCache := newRemoteChunkCache()
+			tmpCache.trackTask(ct)
+			if fErr := s.flushCachedTaskTx(ctx, tx, tmpCache, syncKey); fErr != nil {
+				return resolvedSyncKey, false, false, effect, fErr
+			}
+		} else {
+			if fErr := s.flushCachedTaskTx(ctx, tx, cache, syncKey); fErr != nil {
+				return resolvedSyncKey, false, false, effect, fErr
+			}
+		}
 	}
 
 	// Materialize synced active_checkpoint AFTER tasks row exists to satisfy FOREIGN KEY(task_id).
@@ -4835,12 +6708,12 @@ VALUES(?, ?, ?, ?, 1, ?)
 ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, resolved = 1
 `, cp.ID, t.ID, cp.RunID, string(cpBytes), cp.CreatedAt.UTC().Format(time.RFC3339Nano))
 					if err != nil {
-						return resolvedSyncKey, false, effect, err
+						return resolvedSyncKey, false, false, effect, err
 					}
 				}
 			}
 			if _, rErr := resolveAllCheckpointsLocalTx(ctx, tx, t.ID, cpSync.Resolution, resolvedAt); rErr != nil {
-				return resolvedSyncKey, false, effect, rErr
+				return resolvedSyncKey, false, false, effect, rErr
 			}
 		} else if cpSync.Checkpoint != nil && strings.TrimSpace(cpSync.Checkpoint.ID) != "" {
 			cp := *cpSync.Checkpoint
@@ -4853,7 +6726,7 @@ ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, resolved = 1
 			_, _ = tx.ExecContext(ctx, `UPDATE task_checkpoints SET resolved = 1 WHERE task_id = ? AND resolved = 0 AND id != ?`, t.ID, cp.ID)
 			cpBytes, cErr := json.Marshal(cp)
 			if cErr != nil {
-				return resolvedSyncKey, false, effect, cErr
+				return resolvedSyncKey, false, false, effect, cErr
 			}
 			_, err = tx.ExecContext(ctx, `
 INSERT INTO task_checkpoints(id, task_id, run_id, payload_json, resolved, created_at)
@@ -4861,7 +6734,7 @@ VALUES(?, ?, ?, ?, 0, ?)
 ON CONFLICT(id) DO UPDATE SET task_id = excluded.task_id, run_id = excluded.run_id, payload_json = excluded.payload_json, resolved = 0
 `, cp.ID, t.ID, cp.RunID, string(cpBytes), cp.CreatedAt.UTC().Format(time.RFC3339Nano))
 			if err != nil {
-				return resolvedSyncKey, false, effect, err
+				return resolvedSyncKey, false, false, effect, err
 			}
 		}
 	}
@@ -4891,7 +6764,7 @@ ON CONFLICT(id) DO UPDATE SET task_id = excluded.task_id, run_id = excluded.run_
 		}
 	}
 
-	return resolvedSyncKey, false, effect, nil
+	return resolvedSyncKey, false, false, effect, nil
 }
 
 func (s *Store) applyRemoteWritebackOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp) error {
@@ -4955,7 +6828,7 @@ func parseExternalSourceFromSyncKey(syncKey string) (domain.SourceKind, string, 
 	return "", "", false
 }
 
-func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp) (entityType string, deletedTaskID string, err error) {
+func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp, cache *remoteChunkCache) (entityType string, deletedTaskID string, err error) {
 	var tb domain.SyncTombstone
 	if json.Unmarshal([]byte(op.ValueJSON), &tb) != nil || tb.EntityType == "" || tb.SyncKey == "" {
 		parts := strings.SplitN(op.EntityKey, ":", 2)
@@ -4973,15 +6846,17 @@ func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op dom
 	if err := upsertSyncTombstoneTx(ctx, tx, tb); err != nil {
 		return tb.EntityType, "", err
 	}
+	cache.upsertTombstone(tb.EntityType, tb.SyncKey, tb.DeletedHLC)
 	switch tb.EntityType {
 	case "task":
-		canonical := resolveCanonicalSyncKeyTx(ctx, tx, tb.SyncKey)
+		canonical := cache.resolveCanonicalTx(ctx, tx, tb.SyncKey)
 		if canonical != "" && canonical != tb.SyncKey {
 			canonTB := tb
 			canonTB.SyncKey = canonical
 			if err := upsertSyncTombstoneTx(ctx, tx, canonTB); err != nil {
 				return tb.EntityType, "", err
 			}
+			cache.upsertTombstone(canonTB.EntityType, canonTB.SyncKey, canonTB.DeletedHLC)
 		}
 		deletedAtStr := tb.DeletedAt.UTC().Format(time.RFC3339Nano)
 		recordExternalTombstone := func(src, extID string) {
@@ -4994,6 +6869,7 @@ func (s *Store) applyRemoteTombstoneOpTx(ctx context.Context, tx *sql.Tx, op dom
 INSERT INTO deleted_task_tombstones(source, external_id, deleted_at) VALUES(?, ?, ?)
 ON CONFLICT(source, external_id) DO UPDATE SET deleted_at = excluded.deleted_at
 `, src, extID, deletedAtStr)
+			s.deletedExtTombstonesPlus1.Store(0)
 		}
 		// Always record external (source, external_id) tombstones derived from the sync_key
 		// even when no matching row currently exists in local tasks, preventing resurrection on poll.
@@ -5054,10 +6930,45 @@ func (s *Store) applyRemoteCodeReviewOpTx(ctx context.Context, tx *sql.Tx, syncK
 		if json.Unmarshal([]byte(existingRaw), &prev) == nil {
 			item.RepoPath = prev.RepoPath
 			item.InspectedLocalRepo = prev.InspectedLocalRepo
+			if item.DiffPreview == "" && prev.DiffPreview != "" {
+				item.DiffPreview = prev.DiffPreview
+			}
+		}
+	} else {
+		// Allocate a non-colliding local ID so an unrelated local row with the same ID is never clobbered.
+		if strings.TrimSpace(item.ID) == "" {
+			item.ID = "cr_" + shortHashKey(syncKey)
+		}
+		var takenID string
+		if qErr := tx.QueryRowContext(ctx, `SELECT id FROM code_review_items WHERE id = ?`, item.ID).Scan(&takenID); qErr == nil && takenID != "" {
+			cand := "cr_" + shortHashKey(syncKey)
+			var takenCand string
+			if cErr := tx.QueryRowContext(ctx, `SELECT id FROM code_review_items WHERE id = ?`, cand).Scan(&takenCand); cErr == nil && takenCand != "" {
+				cand = "cr_" + uuid.NewString()[:12]
+			}
+			item.ID = cand
 		}
 	}
-	if item.ID == "" {
-		item.ID = "cr_" + shortHashKey(syncKey)
+	// Reconcile any (repo_key, local_id) UNIQUE constraint conflict with another row cleanly before upsert.
+	if rk != "" && localID != "" {
+		var conflictID, conflictRaw string
+		if cErr := tx.QueryRowContext(ctx, `SELECT id, payload_json FROM code_review_items WHERE repo_key = ? AND local_id = ? AND id != ?`, rk, localID, item.ID).Scan(&conflictID, &conflictRaw); cErr == nil && conflictID != "" {
+			var prev domain.CodeReviewItem
+			if json.Unmarshal([]byte(conflictRaw), &prev) == nil {
+				if item.RepoPath == "" {
+					item.RepoPath = prev.RepoPath
+				}
+				if item.InspectedLocalRepo == "" {
+					item.InspectedLocalRepo = prev.InspectedLocalRepo
+				}
+				if item.DiffPreview == "" && prev.DiffPreview != "" {
+					item.DiffPreview = prev.DiffPreview
+				}
+			}
+			if _, dErr := tx.ExecContext(ctx, `DELETE FROM code_review_items WHERE id = ?`, conflictID); dErr != nil {
+				return dErr
+			}
+		}
 	}
 	if item.UpdatedAt.IsZero() {
 		item.UpdatedAt = parseHLCTime(op.HLC)
@@ -5289,25 +7200,30 @@ type dtProcessedStateJSON struct {
 	Prios map[string]int `json:"prios"`
 }
 
+type dtProcessedStateProbe struct {
+	Order *[]string       `json:"order"`
+	Prios *map[string]int `json:"prios"`
+}
+
 func parseDTProcessedStateObj(raw string) (dtProcessedStateJSON, bool) {
 	s := strings.TrimSpace(raw)
 	if !strings.HasPrefix(s, "{") {
 		return dtProcessedStateJSON{}, false
 	}
-	var probe map[string]json.RawMessage
+	var probe dtProcessedStateProbe
 	if json.Unmarshal([]byte(s), &probe) != nil {
 		return dtProcessedStateJSON{}, false
 	}
-	_, hasOrder := probe["order"]
-	_, hasPrios := probe["prios"]
-	if !hasOrder && !hasPrios {
+	if probe.Order == nil && probe.Prios == nil {
 		return dtProcessedStateJSON{}, false
 	}
-	var st dtProcessedStateJSON
-	if json.Unmarshal([]byte(s), &st) != nil {
-		return dtProcessedStateJSON{}, false
+	st := dtProcessedStateJSON{}
+	if probe.Order != nil {
+		st.Order = *probe.Order
 	}
-	if st.Prios == nil {
+	if probe.Prios != nil {
+		st.Prios = *probe.Prios
+	} else {
 		st.Prios = map[string]int{}
 	}
 	return st, true
@@ -5317,6 +7233,10 @@ func coerceToDTProcessedState(raw string) dtProcessedStateJSON {
 	if st, ok := parseDTProcessedStateObj(raw); ok {
 		return st
 	}
+	return coerceNonObjToDTProcessedState(raw)
+}
+
+func coerceNonObjToDTProcessedState(raw string) dtProcessedStateJSON {
 	out := dtProcessedStateJSON{Prios: map[string]int{}}
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -5362,11 +7282,16 @@ func mergeProcessedMsgIDsKV(curVal, remVal string, hlcNewer bool) (string, bool)
 		return remVal, true
 	}
 	// Format 1: DingTalk worker dtPersistedProcessedState {"order":[...],"prios":{...}}
-	_, curIsObj := parseDTProcessedStateObj(curTrim)
-	_, remIsObj := parseDTProcessedStateObj(remTrim)
+	// Parse each side ONCE and reuse the parsed structs (2 unmarshals total instead of 8).
+	cur, curIsObj := parseDTProcessedStateObj(curTrim)
+	rem, remIsObj := parseDTProcessedStateObj(remTrim)
 	if curIsObj || remIsObj {
-		cur := coerceToDTProcessedState(curTrim)
-		rem := coerceToDTProcessedState(remTrim)
+		if !curIsObj {
+			cur = coerceNonObjToDTProcessedState(curTrim)
+		}
+		if !remIsObj {
+			rem = coerceNonObjToDTProcessedState(remTrim)
+		}
 		changed := false
 		seenRem := make(map[string]bool, len(rem.Order))
 		for _, id := range rem.Order {
@@ -5660,7 +7585,27 @@ func mergeObjectSliceKVKeys(curVal, remVal string, keyFields []string, caseInsen
 	return string(b), true
 }
 
-func (s *Store) applyRemoteSettingOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp, hlcNewer bool) (settingsDirty bool, unknownField bool, changed bool, err error) {
+func loadCachedAppSettingsMapTx(ctx context.Context, tx *sql.Tx, cache *remoteChunkCache) map[string]json.RawMessage {
+	if cache != nil && cache.appSettings != nil && cache.appSettings.loaded {
+		return cache.appSettings.rawMap
+	}
+	var raw string
+	_ = tx.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
+	m := map[string]json.RawMessage{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &m)
+	}
+	if cache != nil {
+		if cache.appSettings == nil {
+			cache.appSettings = &cachedAppSettings{}
+		}
+		cache.appSettings.loaded = true
+		cache.appSettings.rawMap = m
+	}
+	return m
+}
+
+func (s *Store) applyRemoteSettingOpTx(ctx context.Context, tx *sql.Tx, op domain.SyncOp, hlcNewer bool, cache *remoteChunkCache) (settingsDirty bool, unknownField bool, changed bool, err error) {
 	nowStr := parseHLCTime(op.HLC).Format(time.RFC3339Nano)
 	if strings.HasPrefix(op.EntityKey, "kv:") {
 		kvKey := strings.TrimSpace(strings.TrimPrefix(op.EntityKey, "kv:"))
@@ -5732,8 +7677,13 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 			if uErr := json.Unmarshal([]byte(op.ValueJSON), &creds); uErr != nil {
 				return false, false, false, uErr
 			}
+			m := loadCachedAppSettingsMapTx(ctx, tx, cache)
 			var raw string
-			_ = tx.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
+			if len(m) > 0 {
+				if mb, mErr := json.Marshal(m); mErr == nil {
+					raw = string(mb)
+				}
+			}
 			cfg, _ := decodeAppSettings(strings.TrimSpace(raw) != "", raw)
 			for _, cleared := range creds.ExplicitClear {
 				switch cleared {
@@ -5815,6 +7765,15 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 			if mErr != nil {
 				return false, false, false, mErr
 			}
+			if cache != nil && cache.appSettings != nil {
+				updatedMap := map[string]json.RawMessage{}
+				if json.Unmarshal(b, &updatedMap) == nil {
+					cache.appSettings.rawMap = updatedMap
+					cache.appSettings.dirty = true
+					cache.appSettings.lastNowStr = nowStr
+					return true, false, true, nil
+				}
+			}
 			_, err = tx.ExecContext(ctx, `
 INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
@@ -5825,12 +7784,7 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 		if !sharedAppSettingsKeySet[op.Field] {
 			return false, true, false, nil
 		}
-		var raw string
-		_ = tx.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'app_settings'`).Scan(&raw)
-		m := map[string]json.RawMessage{}
-		if strings.TrimSpace(raw) != "" {
-			_ = json.Unmarshal([]byte(raw), &m)
-		}
+		m := loadCachedAppSettingsMapTx(ctx, tx, cache)
 		if op.Field == "customAgents" {
 			// Preserve existing local APIKeys on customAgents when merging definitions.
 			var existingAgents []domain.CustomAgentConfig
@@ -5852,10 +7806,84 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 					m["customAgents"] = b
 				}
 			}
+		} else if op.Field == "dingTalkAgentStation" || op.Field == "polishAgentStation" {
+			// Preserve host-local station override when explicitly set locally so workstation
+			// CLI station preferences never clobber laptops.
+			var localVal string
+			if prevRaw, ok := m[op.Field]; ok {
+				_ = json.Unmarshal(prevRaw, &localVal)
+			}
+			if strings.TrimSpace(localVal) != "" {
+				return false, false, false, nil
+			}
+			if strings.TrimSpace(op.ValueJSON) == "null" {
+				delete(m, op.Field)
+			} else {
+				m[op.Field] = json.RawMessage(op.ValueJSON)
+			}
+		} else if op.Field == "codeReview" {
+			// Preserve host-local execution overrides (station, subAgent, maxConcurrency) when set locally.
+			var localCR map[string]json.RawMessage
+			if prevRaw, ok := m["codeReview"]; ok {
+				_ = json.Unmarshal(prevRaw, &localCR)
+			}
+			if strings.TrimSpace(op.ValueJSON) == "null" {
+				if len(localCR) > 0 {
+					kept := map[string]json.RawMessage{}
+					var st, sa string
+					var mc int
+					if raw, ok := localCR["station"]; ok && json.Unmarshal(raw, &st) == nil && strings.TrimSpace(st) != "" {
+						kept["station"] = raw
+					}
+					if raw, ok := localCR["subAgent"]; ok && json.Unmarshal(raw, &sa) == nil && strings.TrimSpace(sa) != "" {
+						kept["subAgent"] = raw
+					}
+					if raw, ok := localCR["maxConcurrency"]; ok && json.Unmarshal(raw, &mc) == nil && mc > 0 {
+						kept["maxConcurrency"] = raw
+					}
+					if len(kept) > 0 {
+						if b, mErr := json.Marshal(kept); mErr == nil {
+							m["codeReview"] = b
+						}
+					} else {
+						delete(m, op.Field)
+					}
+				} else {
+					delete(m, op.Field)
+				}
+			} else {
+				var incomingCR map[string]json.RawMessage
+				if json.Unmarshal([]byte(op.ValueJSON), &incomingCR) == nil && incomingCR != nil {
+					if len(localCR) > 0 {
+						var st, sa string
+						var mc int
+						if raw, ok := localCR["station"]; ok && json.Unmarshal(raw, &st) == nil && strings.TrimSpace(st) != "" {
+							incomingCR["station"] = raw
+						}
+						if raw, ok := localCR["subAgent"]; ok && json.Unmarshal(raw, &sa) == nil && strings.TrimSpace(sa) != "" {
+							incomingCR["subAgent"] = raw
+						}
+						if raw, ok := localCR["maxConcurrency"]; ok && json.Unmarshal(raw, &mc) == nil && mc > 0 {
+							incomingCR["maxConcurrency"] = raw
+						}
+					}
+					if b, mErr := json.Marshal(incomingCR); mErr == nil {
+						m["codeReview"] = b
+					}
+				} else {
+					m[op.Field] = json.RawMessage(op.ValueJSON)
+				}
+			}
 		} else if strings.TrimSpace(op.ValueJSON) == "null" {
 			delete(m, op.Field)
 		} else {
 			m[op.Field] = json.RawMessage(op.ValueJSON)
+		}
+		if cache != nil && cache.appSettings != nil {
+			cache.appSettings.rawMap = m
+			cache.appSettings.dirty = true
+			cache.appSettings.lastNowStr = nowStr
+			return true, false, true, nil
 		}
 		b, mErr := json.Marshal(m)
 		if mErr != nil {
@@ -5887,6 +7915,31 @@ type attachmentBlobRefPayload struct {
 	EligibleForBlobUpload bool   `json:"eligibleForBlobUpload,omitempty"`
 }
 
+func newHistoricalHLCAllocator(hostID string) func(ts time.Time) func() string {
+	msCounters := make(map[int64]uint16, 64)
+	return func(ts time.Time) func() string {
+		baseMs := int64(0)
+		if !ts.IsZero() {
+			baseMs = ts.UTC().UnixMilli()
+			if baseMs < 0 {
+				baseMs = 0
+			}
+		}
+		curMs := baseMs
+		return func() string {
+			for {
+				c := msCounters[curMs]
+				if c < 0xFFFF {
+					c++
+					msCounters[curMs] = c
+					return FormatHistoricalHLC(time.UnixMilli(curMs).UTC(), c, hostID)
+				}
+				curMs++
+			}
+		}
+	}
+}
+
 // ExportBaselineOps exports all syncable local records as SyncOps whose HLC physicalMs
 // preserves each record's real historical updated_at / created_at timestamp so an older
 // host joining later never overwrites newer state on an existing host.
@@ -5906,13 +7959,7 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 	defer func() { _ = tx.Rollback() }()
 
 	var out []domain.SyncOp
-	var counter uint16
-	nextHistorical := func(ts time.Time) func() string {
-		return func() string {
-			counter++
-			return FormatHistoricalHLC(ts, counter, hostID)
-		}
-	}
+	nextHistorical := newHistoricalHLCAllocator(hostID)
 	now := time.Now().UTC()
 	attCutoff := now.Add(-time.Duration(attachmentMaxAgeDays) * 24 * time.Hour)
 
@@ -6009,9 +8056,9 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 	}
 
 	// 1b. Active (unresolved) task_checkpoints (oldest unresolved per task, matching ActiveCheckpoint/ListTasks FIFO)
+	exportedCPTasks := make(map[string]bool)
 	cpRows, err := tx.QueryContext(ctx, `SELECT task_id, payload_json, created_at FROM task_checkpoints WHERE resolved = 0 ORDER BY created_at ASC`)
 	if err == nil {
-		exportedCPTasks := make(map[string]bool)
 		for cpRows.Next() {
 			var tid, raw, createdStr string
 			if cpRows.Scan(&tid, &raw, &createdStr) != nil {
@@ -6059,6 +8106,70 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 			})
 		}
 		_ = cpRows.Close()
+	}
+	// Also emit resolved active_checkpoint ops when sync_field_clocks tracks active_checkpoint
+	// for a task that has no unresolved checkpoint, so peers with stale unresolved checkpoints clear them.
+	var tasksNeedingResolvedCP []taskEntry
+	for _, te := range tasks {
+		if exportedCPTasks[te.task.ID] {
+			continue
+		}
+		if recordedFieldHLC("task", te.syncKey, "active_checkpoint") == "" {
+			continue
+		}
+		tasksNeedingResolvedCP = append(tasksNeedingResolvedCP, te)
+	}
+	if len(tasksNeedingResolvedCP) > 0 {
+		resolvedCPByTask := make(map[string]string, len(tasksNeedingResolvedCP))
+		if rcpRows, rcpErr := tx.QueryContext(ctx, `
+SELECT task_id, payload_json
+FROM (
+	SELECT task_id, payload_json,
+	       ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC) AS rn
+	FROM task_checkpoints
+	WHERE resolved = 1
+) WHERE rn = 1`); rcpErr == nil {
+			for rcpRows.Next() {
+				var tid, raw string
+				if rcpRows.Scan(&tid, &raw) == nil && strings.TrimSpace(raw) != "" {
+					resolvedCPByTask[tid] = raw
+				}
+			}
+			_ = rcpRows.Close()
+		}
+		for _, te := range tasksNeedingResolvedCP {
+			recHLC := recordedFieldHLC("task", te.syncKey, "active_checkpoint")
+			cpTS := parseHLCTimeOrFallback(recHLC, te.ts)
+			payload := checkpointSyncPayload{
+				Resolved:   true,
+				Resolution: "resolved",
+				ResolvedAt: &cpTS,
+			}
+			if resolvedRaw := resolvedCPByTask[te.task.ID]; resolvedRaw != "" {
+				var rcp domain.Checkpoint
+				if json.Unmarshal([]byte(resolvedRaw), &rcp) == nil && strings.TrimSpace(rcp.ID) != "" {
+					rcp.TaskID = te.syncKey
+					payload.Checkpoint = &rcp
+					if rcp.Resolution != "" {
+						payload.Resolution = rcp.Resolution
+					}
+					if rcp.ResolvedAt != nil && !rcp.ResolvedAt.IsZero() {
+						payload.ResolvedAt = rcp.ResolvedAt
+					}
+				}
+			}
+			out = append(out, domain.SyncOp{
+				OpID:       s.nextOpID(recHLC, hostID),
+				HLC:        recHLC,
+				HostID:     hostID,
+				EntityType: "task",
+				EntityKey:  te.syncKey,
+				Field:      "active_checkpoint",
+				OpKind:     "set",
+				ValueJSON:  marshalJSONString(payload),
+				CreatedAt:  cpTS,
+			})
+		}
 	}
 
 	// 1c. task_runs: export active runs plus latest paused/review and latest delta-bearing
@@ -6306,6 +8417,7 @@ ORDER BY updated_at DESC, run_id DESC`)
 			}
 			item.RepoPath = ""
 			item.InspectedLocalRepo = ""
+			item.DiffPreview = ""
 			ts := item.UpdatedAt
 			if ts.IsZero() {
 				ts, _ = time.Parse(time.RFC3339Nano, updStr)
@@ -6796,7 +8908,7 @@ func (s *Store) ResetSyncableTablesForSpaceJoin(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("store: begin reset syncable tables: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.rollbackTx(tx)
 
 	tables := []string{
 		"task_steps",
@@ -6834,7 +8946,13 @@ func (s *Store) ResetSyncableTablesForSpaceJoin(ctx context.Context) error {
 			return fmt.Errorf("store: reset shared kv %s: %w", k, err)
 		}
 	}
-	return tx.Commit()
+	return s.commitTxWith(tx, func() {
+		s.InvalidateTaskCache()
+		s.invalidateCodeReviewsCache()
+		s.invalidateAutomationsCache()
+		s.invalidateChatSessionsCache()
+		s.deletedExtTombstonesPlus1.Store(1) // known empty (0 rows)
+	})
 }
 
 func isHex64(s string) bool {
@@ -6974,28 +9092,17 @@ func (s *Store) ListReferencedBlobHashes(ctx context.Context) (map[string]bool, 
 	}
 
 	// 2. task_attachments (read persisted blob_sha256 / token directly from SQLite; never open/hash disk files on startup)
-	hasBlobCol := s.hasColumn(ctx, "task_attachments", "blob_sha256")
-	attQuery := `SELECT id, stored_path FROM task_attachments`
-	if hasBlobCol {
-		attQuery = `SELECT id, stored_path, blob_sha256 FROM task_attachments`
-	}
-	attRows, err := s.rdb().QueryContext(ctx, attQuery)
+	attRows, err := s.rdb().QueryContext(ctx, `SELECT id, stored_path, blob_sha256 FROM task_attachments`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list task_attachments blob hashes: %w", err)
 	}
 	for attRows.Next() {
 		var id, storedPath, blobCol string
-		if hasBlobCol {
-			if sErr := attRows.Scan(&id, &storedPath, &blobCol); sErr != nil {
-				continue
-			}
-			if norm := normalizeExplicitBlobHash(blobCol); norm != "" {
-				refs[norm] = true
-			}
-		} else {
-			if sErr := attRows.Scan(&id, &storedPath); sErr != nil {
-				continue
-			}
+		if sErr := attRows.Scan(&id, &storedPath, &blobCol); sErr != nil {
+			continue
+		}
+		if norm := normalizeExplicitBlobHash(blobCol); norm != "" {
+			refs[norm] = true
 		}
 		if h := extractSHA256FromToken(id); h != "" {
 			refs[h] = true

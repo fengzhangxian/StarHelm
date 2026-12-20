@@ -72,9 +72,10 @@ test('getCalendarDayMeta returns holidays, festivals, solar terms, lunar dates, 
   assert.equal(jan1_2027.label, '元旦');
   assert.equal(jan1_2027.lunarFull, '十一月廿四');
 
-  const eve2027 = getCalendarDayMeta(new Date(2027, 1, 6), '2027-02-06');
+  // Official GB/T 33661-2017 (Purple Mountain Observatory): 2027 CNY is 2027-02-06 (2026 腊月小, no 大年三十)
+  const eve2027 = getCalendarDayMeta(new Date(2027, 1, 5), '2027-02-05');
   assert.equal(eve2027.label, '除夕');
-  const spring2027 = getCalendarDayMeta(new Date(2027, 1, 7), '2027-02-07');
+  const spring2027 = getCalendarDayMeta(new Date(2027, 1, 6), '2027-02-06');
   assert.equal(spring2027.label, '春节');
 });
 

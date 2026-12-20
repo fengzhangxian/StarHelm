@@ -26,8 +26,10 @@ type WebDAVMailbox struct {
 	password   string
 	httpClient *http.Client
 
-	casSupported atomic.Bool
-	casProbed    atomic.Bool
+	casSupported             atomic.Bool
+	casProbed                atomic.Bool
+	depthInfinityUnsupported atomic.Bool
+	probeMu                  sync.Mutex
 
 	mkcolMu   sync.Mutex
 	knownDirs map[string]bool
@@ -59,6 +61,11 @@ func (w *WebDAVMailbox) SupportsCAS() bool {
 
 // ProbeCAS tests whether the WebDAV server honors If-None-Match / If-Match conditional PUTs.
 func (w *WebDAVMailbox) ProbeCAS(ctx context.Context) bool {
+	if w.casProbed.Load() {
+		return w.casSupported.Load()
+	}
+	w.probeMu.Lock()
+	defer w.probeMu.Unlock()
 	if w.casProbed.Load() {
 		return w.casSupported.Load()
 	}
@@ -276,8 +283,9 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 				continue
 			}
 			relKey := strings.Trim(href[idx+len(basePath):], "/")
+			prefixMatch := p == "" || relKey == p || strings.HasPrefix(relKey, p+"/")
 			if isDir {
-				if relKey != "" && relKey != currentDir && (p == "" || strings.HasPrefix(relKey, p)) {
+				if relKey != "" && relKey != currentDir && prefixMatch {
 					subdirs = append(subdirs, relKey)
 				}
 				continue
@@ -285,7 +293,7 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 			if relKey == "" {
 				continue
 			}
-			if p != "" && !strings.HasPrefix(relKey, p) {
+			if !prefixMatch {
 				continue
 			}
 			files = append(files, MailboxObject{
@@ -298,19 +306,29 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 		return files, subdirs
 	}
 
-	ms, status, raw, err := w.propfindOnce(ctx, targetURL, "infinity")
-	if err != nil {
-		return nil, err
-	}
-	if status == http.StatusNotFound {
-		return nil, nil
+	var ms *davMultistatus
+	var status int
+	var raw []byte
+	useDepth1 := w.depthInfinityUnsupported.Load()
+	if !useDepth1 {
+		ms, status, raw, err = w.propfindOnce(ctx, targetURL, "infinity")
+		if err != nil {
+			return nil, err
+		}
+		if status == http.StatusNotFound {
+			return nil, nil
+		}
+		if ms == nil && (status == http.StatusForbidden || status == http.StatusBadRequest || status == http.StatusNotImplemented) {
+			w.depthInfinityUnsupported.Store(true)
+			useDepth1 = true
+		}
 	}
 
 	var out []MailboxObject
 	if ms != nil {
 		files, _ := parseResponses(ms, p)
 		out = files
-	} else if status == http.StatusForbidden || status == http.StatusBadRequest || status == http.StatusNotImplemented {
+	} else if useDepth1 {
 		// Fallback for WebDAV servers (e.g. Nextcloud/Nginx/Apache) that forbid Depth: infinity.
 		queue := []string{p}
 		visited := map[string]bool{p: true}

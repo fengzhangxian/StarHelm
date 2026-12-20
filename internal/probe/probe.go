@@ -73,6 +73,7 @@ var defaultDeepSeekHarnessModels = []string{
 
 // ProbeStations detects all built-in agent engines concurrently while strictly honoring manual overrides (§4.1 / J1-J2).
 func (p *Prober) ProbeStations(ctx context.Context, overrides map[domain.StationID]domain.StationOverride) []domain.StationProbe {
+	InvalidateHasNpmCache()
 	return p.probeStationsOpts(ctx, overrides, false)
 }
 
@@ -101,6 +102,7 @@ func (p *Prober) ProbeAllStations(ctx context.Context, cfg domain.AppSettings, f
 
 // ProbeSingleStation runs a targeted live probe for one station ID (used for on-demand self-healing before failing dispatch).
 func (p *Prober) ProbeSingleStation(ctx context.Context, cfg domain.AppSettings, id domain.StationID) (domain.StationProbe, bool) {
+	InvalidateHasNpmCache()
 	if id == domain.StationCloudAI {
 		return BuildCloudAIStationProbe(cfg), true
 	}

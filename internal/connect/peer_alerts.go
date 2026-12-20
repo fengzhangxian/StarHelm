@@ -131,21 +131,21 @@ func (m *Manager) countActiveMobileWSSessions() int {
 	return count
 }
 
-func (m *Manager) countLocalPushableMobiles(ctx context.Context) int {
+func (m *Manager) loadLocalPushableMobiles(ctx context.Context) (int, *domain.AppSettings, []domain.PairedMobileDevice) {
 	if m == nil || m.store == nil {
-		return 0
+		return 0, nil, nil
 	}
 	cfg, err := m.store.LoadSettings(ctx)
 	if err != nil {
-		return 0
+		return 0, nil, nil
 	}
 	cc := cfg.EffectiveConnectConfig()
 	if !cc.Enabled {
-		return 0
+		return 0, &cfg, nil
 	}
 	devices, err := m.store.ListPairedPeersByRole(ctx, PeerRoleMobile)
 	if err != nil || len(devices) == 0 {
-		return 0
+		return 0, &cfg, devices
 	}
 	hasWebhook := strings.TrimSpace(cc.WebhookPushURL) != "" && m.webhook != nil
 	count := 0
@@ -157,6 +157,11 @@ func (m *Manager) countLocalPushableMobiles(ctx context.Context) int {
 			count++
 		}
 	}
+	return count, &cfg, devices
+}
+
+func (m *Manager) countLocalPushableMobiles(ctx context.Context) int {
+	count, _, _ := m.loadLocalPushableMobiles(ctx)
 	return count
 }
 
@@ -182,6 +187,19 @@ func (m *Manager) selfHostName(ctx context.Context) string {
 	return m.SelfHostID(ctx)
 }
 
+func incomingSourceLeaseName(src domain.SourceKind) string {
+	switch src {
+	case domain.SourceDingTalkDida:
+		return "worker:dingtalk_intake"
+	case domain.SourceDida:
+		return "worker:dida365_poll"
+	case domain.SourceYunxiao:
+		return "worker:yunxiao_poll"
+	default:
+		return "worker:dingtalk_intake"
+	}
+}
+
 func (m *Manager) checkSingleSourceAlertOwnership(ctx context.Context, eventType, targetID, syncKey string, taskMeta *domain.Task) bool {
 	coord := m.getSyncCoordinator()
 	if coord == nil || !coord.IsEnabled() {
@@ -203,10 +221,17 @@ func (m *Manager) checkSingleSourceAlertOwnership(ctx context.Context, eventType
 			return false
 		}
 	case "task_incoming":
-		if !coord.IsLeaseHeldBySelf("worker:dingtalk_intake") {
-			localCreator := taskMeta != nil && taskMeta.Source == domain.SourceLocal &&
-				(strings.TrimSpace(taskMeta.OwnerHostID) == "" || strings.EqualFold(strings.TrimSpace(taskMeta.OwnerHostID), selfHostID))
+		if taskMeta != nil && taskMeta.Source == domain.SourceLocal {
+			localCreator := strings.TrimSpace(taskMeta.OwnerHostID) == "" || strings.EqualFold(strings.TrimSpace(taskMeta.OwnerHostID), selfHostID)
 			if !localCreator {
+				return false
+			}
+		} else {
+			leaseName := "worker:dingtalk_intake"
+			if taskMeta != nil && taskMeta.Source != "" {
+				leaseName = incomingSourceLeaseName(taskMeta.Source)
+			}
+			if !coord.IsLeaseHeldBySelf(leaseName) {
 				return false
 			}
 		}
@@ -304,13 +329,13 @@ func (m *Manager) NotifyMobileEvent(ctx context.Context, ev string, payload any)
 		req.Station = station
 		req.HighRisk = highRisk
 		if req.TargetID != "" && m.store != nil {
-			if sk, err := m.store.ResolveSyncKeyByTaskID(ctx, req.TargetID); err == nil {
-				req.SyncKey = strings.TrimSpace(sk)
-			}
 			if tk, err := m.store.GetTaskMeta(ctx, req.TargetID); err == nil && tk != nil {
 				taskMeta = tk
-				if req.SyncKey == "" {
-					req.SyncKey = strings.TrimSpace(tk.SyncKey)
+				req.SyncKey = strings.TrimSpace(tk.SyncKey)
+			}
+			if req.SyncKey == "" {
+				if sk, err := m.store.ResolveSyncKeyByTaskID(ctx, req.TargetID); err == nil {
+					req.SyncKey = strings.TrimSpace(sk)
 				}
 			}
 		}
@@ -392,7 +417,11 @@ func (m *Manager) NotifyMobileEvent(ctx context.Context, ev string, payload any)
 	}
 
 	localWSDelivered := m.countActiveMobileWSSessions() > 0
-	go m.relayMobileAlertAndDispatchPush(context.Background(), req, pushEventType, pushTitle, pushBody, localWSDelivered)
+	reqCopy := req
+	taskMetaCopy := taskMeta
+	m.spawnPushAsync(func() {
+		m.relayMobileAlertAndDispatchPush(context.Background(), reqCopy, pushEventType, pushTitle, pushBody, localWSDelivered, taskMetaCopy)
+	})
 }
 
 // NotifyCodeReviewAlert sends a code review notification to connected mobile WS sessions,
@@ -426,7 +455,7 @@ func (m *Manager) NotifyCodeReviewAlert(ctx context.Context, title, body string)
 		"message":        body,
 	})
 	localWSDelivered := m.countActiveMobileWSSessions() > 0
-	m.relayMobileAlertAndDispatchPush(ctx, req, "code_review", pTitle, pBody, localWSDelivered)
+	m.relayMobileAlertAndDispatchPush(ctx, req, "code_review", pTitle, pBody, localWSDelivered, nil)
 }
 
 func (m *Manager) relayMobileAlertAndDispatchPush(
@@ -434,6 +463,7 @@ func (m *Manager) relayMobileAlertAndDispatchPush(
 	req PeerMobileAlertRequest,
 	pushEventType, pushTitle, pushBody string,
 	localWSDelivered bool,
+	preloadedTaskMeta *domain.Task,
 ) {
 	// 1. Relay real-time WS alert to all online same-space desktop peers (works even if local Connect is OFF!).
 	type peerRelayOutcome struct {
@@ -491,21 +521,26 @@ func (m *Manager) relayMobileAlertAndDispatchPush(
 	}
 
 	// 2. Local offline push when local Connect is enabled and has pushable mobiles.
-	if pushTitle != "" && m.countLocalPushableMobiles(ctx) > 0 {
-		sent := m.dispatchPushEventInternal(ctx, pushDispatchParams{
-			EventType:      pushEventType,
-			TargetType:     req.TargetType,
-			TargetID:       req.TargetID,
-			SyncKey:        req.SyncKey,
-			SpaceID:        req.SpaceID,
-			OriginHostID:   req.OriginHostID,
-			OriginHostName: req.OriginHostName,
-			RawTitle:       pushTitle,
-			RawBody:        pushBody,
-			AlertID:        req.AlertID,
-		})
-		if sent > 0 {
-			return
+	if pushTitle != "" {
+		if pushCount, loadedCfg, loadedDevices := m.loadLocalPushableMobiles(ctx); pushCount > 0 {
+			sent := m.dispatchPushEventInternal(ctx, pushDispatchParams{
+				EventType:         pushEventType,
+				TargetType:        req.TargetType,
+				TargetID:          req.TargetID,
+				SyncKey:           req.SyncKey,
+				SpaceID:           req.SpaceID,
+				OriginHostID:      req.OriginHostID,
+				OriginHostName:    req.OriginHostName,
+				RawTitle:          pushTitle,
+				RawBody:           pushBody,
+				AlertID:           req.AlertID,
+				PreloadedSettings: loadedCfg,
+				PreloadedDevices:  loadedDevices,
+				PreloadedTaskMeta: preloadedTaskMeta,
+			})
+			if sent > 0 {
+				return
+			}
 		}
 	}
 
@@ -543,7 +578,7 @@ func (m *Manager) handlePeerRelayMobileAlert(ctx context.Context, raw json.RawMe
 			localTaskID = resolved
 		}
 	}
-	pushCount := m.countLocalPushableMobiles(ctx)
+	pushCount, loadedCfg, loadedDevices := m.loadLocalPushableMobiles(ctx)
 
 	if req.RelayOfflinePushOnly {
 		if m.markAlertSeen(req.AlertID, true) {
@@ -563,17 +598,19 @@ func (m *Manager) handlePeerRelayMobileAlert(ctx context.Context, raw json.RawMe
 		}
 		pTitle, pBody := formatRelayedAlertPush(req)
 		sent := m.dispatchPushEventInternal(ctx, pushDispatchParams{
-			EventType:      pushEventType,
-			TargetType:     req.TargetType,
-			TargetID:       localTaskID,
-			SyncKey:        req.SyncKey,
-			SpaceID:        req.SpaceID,
-			OriginHostID:   req.OriginHostID,
-			OriginHostName: req.OriginHostName,
-			RawTitle:       pTitle,
-			RawBody:        pBody,
-			AlertID:        req.AlertID,
-			SkipOwnerCheck: true,
+			EventType:         pushEventType,
+			TargetType:        req.TargetType,
+			TargetID:          localTaskID,
+			SyncKey:           req.SyncKey,
+			SpaceID:           req.SpaceID,
+			OriginHostID:      req.OriginHostID,
+			OriginHostName:    req.OriginHostName,
+			RawTitle:          pTitle,
+			RawBody:           pBody,
+			AlertID:           req.AlertID,
+			SkipOwnerCheck:    true,
+			PreloadedSettings: loadedCfg,
+			PreloadedDevices:  loadedDevices,
 		})
 		return connectproto.MobileRPCResponse{
 			OK: true,

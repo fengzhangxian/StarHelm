@@ -4,7 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from './BottomSheet';
 import { LunarDatePicker } from './LunarDatePicker';
 import { MarkdownView } from './MarkdownView';
-import { usePreview } from '../context/PreviewContext';
+import { usePreviewActions } from '../context/PreviewContext';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { formatLocalYMD, parseLocalQuickInput } from '../widget/widgetSync';
 import type { ThemePalette } from '../theme';
@@ -65,7 +65,7 @@ export function QuickCreateSheet({
   onAiParse,
 }: QuickCreateSheetProps) {
   const scrollRef = useRef<ScrollView | null>(null);
-  const { openImagePreview } = usePreview();
+  const { openImagePreview } = usePreviewActions();
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
   const [mdPreview, setMdPreview] = useState(false);

@@ -272,12 +272,18 @@ export function DingTalkReplySheet({
       setSearchedGroups([]);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
       void onSearchGroups(q)
-        .then(res => setSearchedGroups(Array.isArray(res) ? res : []))
+        .then(res => {
+          if (!cancelled) setSearchedGroups(Array.isArray(res) ? res : []);
+        })
         .catch(() => {});
     }, 260);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [visible, online, targetMode, targetName, targetPickerOpen, onSearchGroups]);
 
   const canQuoteNow = useMemo(() => {

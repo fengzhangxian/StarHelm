@@ -291,6 +291,8 @@ export class ConnectClient {
   private readonly onRoutesUpdated?: (routes: RouteCandidate[]) => void;
 
   private session: ActiveSession | null = null;
+  private closedSessionIds = new Set<string>();
+  private wsSessionId = '';
   private clockOffsetMs = 0;
   private ws: WebSocket | null = null;
   private c2sSeq = 0;
@@ -339,6 +341,16 @@ export class ConnectClient {
 
   private nowMs(): number {
     return Date.now() + this.clockOffsetMs;
+  }
+
+  private markSessionClosed(sessionId?: string | null): void {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return;
+    this.closedSessionIds.add(sid);
+    if (this.closedSessionIds.size > 32) {
+      const oldest = this.closedSessionIds.values().next().value;
+      if (oldest) this.closedSessionIds.delete(oldest);
+    }
   }
 
   private buildEdgeHeaders(routeKind: RouteKind): Record<string, string> {
@@ -425,30 +437,12 @@ export class ConnectClient {
   /**
    * Races candidate routes with a 400ms LAN priority head-start so local/Tailscale direct paths win
    * whenever reachable, while seamlessly falling back to Relay on 4G/5G or isolated Wi-Fi.
+   * Cached LAN routes in `host.lastRoutes` are probed immediately in parallel with `fetchRelayRoutes()`
+   * so offline LAN environments never stall waiting for an unreachable relay to time out.
    */
   public async selectBestRoute(): Promise<{ route: RouteCandidate; latencyMs: number }> {
-    const [relayRoutes] = await Promise.all([this.fetchRelayRoutes()]);
-    const merged: RouteCandidate[] = [];
-    const seen = new Set<string>();
-    const add = (r: RouteCandidate) => {
-      const key = `${r.kind}|${r.baseUrl.replace(/\/+$/, '')}`;
-      if (!r.baseUrl || seen.has(key)) return;
-      seen.add(key);
-      merged.push(r);
-    };
-    for (const r of relayRoutes) add(r);
-    for (const r of this.host.lastRoutes || []) add(r);
-    const effRelay = this.effectiveRelayUrl();
-    if (effRelay) {
-      add({
-        kind: 'relay',
-        baseUrl: `${effRelay}/h/${this.host.hostId}`,
-        priority: 3,
-      });
-    }
-
-    const lanRoutes = merged.filter(r => r.kind === 'lan');
-    const otherRoutes = merged.filter(r => r.kind !== 'lan');
+    const startedAt = Date.now();
+    const routeKey = (r: RouteCandidate) => `${r.kind}|${r.baseUrl.replace(/\/+$/, '')}`;
 
     const raceList = (list: RouteCandidate[]) =>
       new Promise<{ route: RouteCandidate; latencyMs: number }>((resolve, reject) => {
@@ -467,28 +461,105 @@ export class ConnectClient {
         }
       });
 
-    if (lanRoutes.length > 0 && otherRoutes.length > 0) {
-      // Give LAN a 400ms head-start; if LAN fails or exceeds 400ms, race all candidates together
-      const lanPromise = raceList(lanRoutes);
-      const delayedOthers = new Promise<{ route: RouteCandidate; latencyMs: number }>((resolve, reject) => {
-        let startedOthers = false;
-        const startOthers = () => {
-          if (startedOthers) return;
-          startedOthers = true;
-          raceList(otherRoutes).then(resolve).catch(reject);
-        };
-        const t = setTimeout(startOthers, 400);
-        lanPromise.then(
-          () => clearTimeout(t),
-          () => {
-            clearTimeout(t);
-            startOthers();
-          },
-        );
-      });
-      return await Promise.any([lanPromise, delayedOthers]);
+    // Probe cached LAN routes immediately in parallel with fetching relay routes
+    const cachedLanRoutes: RouteCandidate[] = [];
+    const cachedLanKeys = new Set<string>();
+    for (const r of this.host.lastRoutes || []) {
+      if (r.kind !== 'lan' || !r.baseUrl) continue;
+      const k = routeKey(r);
+      if (cachedLanKeys.has(k)) continue;
+      cachedLanKeys.add(k);
+      cachedLanRoutes.push(r);
     }
-    return await raceList(merged);
+
+    const relayRoutesPromise = this.fetchRelayRoutes();
+    const cachedLanPromise = cachedLanRoutes.length > 0 ? raceList(cachedLanRoutes) : null;
+    let cachedLanDone = cachedLanPromise === null;
+    if (cachedLanPromise) {
+      cachedLanPromise.then(
+        () => {
+          cachedLanDone = true;
+        },
+        () => {
+          cachedLanDone = true;
+        },
+      );
+    }
+
+    const discoveredPromise = (async (): Promise<{ route: RouteCandidate; latencyMs: number }> => {
+      const relayRoutes = await relayRoutesPromise;
+      const merged: RouteCandidate[] = [];
+      const seen = new Set<string>();
+      const add = (r: RouteCandidate) => {
+        const key = routeKey(r);
+        if (!r.baseUrl || seen.has(key)) return;
+        seen.add(key);
+        merged.push(r);
+      };
+      for (const r of relayRoutes) add(r);
+      for (const r of this.host.lastRoutes || []) add(r);
+      const effRelay = this.effectiveRelayUrl();
+      if (effRelay) {
+        add({
+          kind: 'relay',
+          baseUrl: `${effRelay}/h/${this.host.hostId}`,
+          priority: 3,
+        });
+      }
+
+      const extraLanRoutes = merged.filter(r => r.kind === 'lan' && !cachedLanKeys.has(routeKey(r)));
+      const otherRoutes = merged.filter(r => r.kind !== 'lan');
+      const hasAnyLan = cachedLanRoutes.length > 0 || extraLanRoutes.length > 0;
+
+      const extraLanPromise = extraLanRoutes.length > 0 ? raceList(extraLanRoutes) : null;
+
+      if (otherRoutes.length === 0) {
+        if (extraLanPromise) return await extraLanPromise;
+        throw new Error('no additional routes');
+      }
+
+      if (!hasAnyLan) {
+        return await raceList(otherRoutes);
+      }
+
+      // Give LAN routes a 400ms head-start from selectBestRoute() start; start non-LAN immediately if all LAN probes fail earlier
+      const waitForOtherStart = new Promise<void>(resolve => {
+        const remainingMs = Math.max(0, 400 - (Date.now() - startedAt));
+        if (remainingMs === 0 || (cachedLanDone && !extraLanPromise)) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(done, remainingMs);
+        const lanPending: Promise<unknown>[] = [];
+        if (cachedLanPromise) lanPending.push(cachedLanPromise);
+        if (extraLanPromise) lanPending.push(extraLanPromise);
+        if (lanPending.length > 0) {
+          Promise.allSettled(lanPending).then(results => {
+            if (results.every(r => r.status === 'rejected')) {
+              done();
+            }
+          });
+        }
+      });
+
+      const delayedOthers = waitForOtherStart.then(() => raceList(otherRoutes));
+      if (extraLanPromise) {
+        return await Promise.any([extraLanPromise, delayedOthers]);
+      }
+      return await delayedOthers;
+    })();
+
+    if (cachedLanPromise) {
+      return await Promise.any([cachedLanPromise, discoveredPromise]);
+    }
+    return await discoveredPromise;
   }
 
   public async connect(opts?: { silent?: boolean; force?: boolean }): Promise<ActiveSession> {
@@ -655,10 +726,16 @@ export class ConnectClient {
     const clientRequestId =
       opts?.clientRequestId || (opts?.idempotent ? `req_${randomToken(10)}` : undefined);
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let clockRetried = false;
+    let rekeyRetried = false;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
       let sess = this.session;
-      if (!sess || Date.now() >= sess.expiresAtMs - 15_000) {
-        sess = await this.connect();
+      if (!sess || Date.now() >= sess.expiresAtMs - 15_000 || this.closedSessionIds.has(sess.sessionId)) {
+        // Coalesce concurrent 401 rekeys onto this.connectingPromise when session is already null;
+        // only force a new connect when this.session still points to the stale/closed session object.
+        const needsForce = Boolean(sess && this.session?.sessionId === sess.sessionId);
+        sess = await this.connect(needsForce ? { force: true } : undefined);
       }
       const tsMs = this.nowMs();
       const nonce = randomBytes(12);
@@ -692,14 +769,30 @@ export class ConnectClient {
         opts?.timeoutMs || 25_000,
       );
 
-      if (res.status === 401 && attempt === 0) {
-        const errBody = (await res.json().catch(() => ({}))) as { code?: string; serverTimeMs?: number };
-        if (errBody.code === 'clock_skew' && typeof errBody.serverTimeMs === 'number') {
+      if (res.status === 401) {
+        const errBody = (await res.json().catch(() => ({}))) as {
+          code?: string;
+          serverTimeMs?: number;
+          error?: string;
+        };
+        if (errBody.code === 'clock_skew' && typeof errBody.serverTimeMs === 'number' && !clockRetried) {
           this.clockOffsetMs = errBody.serverTimeMs - Date.now();
-        } else {
-          this.session = null;
+          clockRetried = true;
+          continue;
         }
-        continue;
+        // On session_rekey_required / session_expired / any auth rejection:
+        // invalidate this sessionId permanently so neither /api/rpc nor /ws can ever reuse it,
+        // without clobbering a fresher session already established by a sibling RPC.
+        this.markSessionClosed(sess.sessionId);
+        if (this.session?.sessionId === sess.sessionId) {
+          this.session = null;
+          this.closeWebSocketOnly();
+        }
+        if (!rekeyRetried) {
+          rekeyRetried = true;
+          continue;
+        }
+        throw new Error(errBody.error || errBody.code || '会话续期失败，请重试');
       }
 
       const env = (await res.json().catch(() => ({}))) as {
@@ -734,9 +827,20 @@ export class ConnectClient {
   }
 
   private openWebSocket(sess: ActiveSession): void {
+    if (this.closedSessionIds.has(sess.sessionId)) {
+      if (this.session?.sessionId === sess.sessionId) {
+        this.session = null;
+      }
+      if (!this.stopped) {
+        this.setStatus({ ...this.status, state: 'offline' });
+        this.scheduleReconnect();
+      }
+      return;
+    }
     this.closeWebSocketOnly();
     this.c2sSeq = 0;
     this.lastS2CSeq = 0;
+    this.wsSessionId = sess.sessionId;
 
     let wsUrl = `${sess.baseUrl.replace(/^http/, 'ws')}/ws?sid=${encodeURIComponent(sess.sessionId)}&token=${encodeURIComponent(sess.token)}&lastSeq=${this.lastEventSeq}`;
     if (sess.routeKind === 'relay') {
@@ -750,6 +854,7 @@ export class ConnectClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.stopped || this.ws !== ws) return;
       this.reconnectAttempts = 0;
       this.startHeartbeat();
     };
@@ -799,8 +904,12 @@ export class ConnectClient {
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      this.markSessionClosed(sess.sessionId);
       this.ws = null;
-      this.session = null;
+      this.wsSessionId = '';
+      if (this.session?.sessionId === sess.sessionId) {
+        this.session = null;
+      }
       this.clearHeartbeat();
       if (!this.stopped) {
         this.setStatus({ ...this.status, state: 'offline' });
@@ -844,8 +953,10 @@ export class ConnectClient {
     if (this.pongTimeout) clearTimeout(this.pongTimeout);
     this.pongTimeout = setTimeout(() => {
       this.pongTimeout = null;
+      this.markSessionClosed(this.session?.sessionId || this.wsSessionId);
+      this.session = null;
       this.closeWebSocketOnly();
-      this.connect().catch(() => {});
+      this.connect({ force: true }).catch(() => {});
     }, timeoutMs);
   }
 
@@ -876,8 +987,15 @@ export class ConnectClient {
 
   private closeWebSocketOnly(): void {
     this.clearHeartbeat();
+    if (this.wsSessionId) {
+      this.markSessionClosed(this.wsSessionId);
+      this.wsSessionId = '';
+    }
     if (this.ws) {
       try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
         this.ws.onclose = null;
         this.ws.close();
       } catch {}

@@ -95,6 +95,32 @@ export const STATUS_FILTER_DEFS: ReadonlyArray<{ id: TaskFilter; label: string }
 
 const WEEKDAYS_SHORT = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
 const OTHER_STATUS_SET = new Set(['queued', 'needs_me', 'paused', 'failed']);
+const ZH_COLLATOR =
+  typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+    ? new Intl.Collator('zh-Hans-CN')
+    : null;
+
+export interface TaskComputedMeta {
+  span: TaskDateSpan | null;
+  dueMs: number | null;
+  updatedMs: number;
+  createdMs: number;
+  updatedYmd: string;
+  haystackLower: string;
+  dateChip: TaskDateChip | null;
+  overdue: boolean;
+  isActive: boolean;
+  isDone: boolean;
+  sourceLower: string;
+}
+
+export interface TaskMetaIndex {
+  now: Date;
+  todayYmd: string;
+  tomYmd: string;
+  weekEndYmd: string;
+  byId: Map<string, TaskComputedMeta>;
+}
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -238,17 +264,15 @@ export function getTaskDateSpan(
   };
 }
 
-export function formatTaskDateChip(
-  task: { startAt?: string | null; dueAt?: string | null; due?: string | null; status?: string; st?: string },
-  now = new Date(),
+function formatDateChipFromSpan(
+  span: TaskDateSpan | null,
+  status: string,
+  todayYmd: string,
 ): TaskDateChip | null {
-  const span = getTaskDateSpan(task, now);
   if (!span) return null;
-  const status = task.status ?? task.st ?? '';
   const isDone = status === 'done' || status === 'cancelled';
   const isShelved = status === 'shelved';
   const overdue = !isDone && !isShelved && span.dueInfo.overdue;
-  const todayYmd = formatYmdLocal(now);
 
   if (span.isMultiDay) {
     if (overdue) {
@@ -285,6 +309,127 @@ export function formatTaskDateChip(
     return { label: info.label, tone: 'muted', isMultiDay: false, overdue: false };
   }
   return { label: info.label, tone: 'muted', isMultiDay: false, overdue: false };
+}
+
+export function formatTaskDateChip(
+  task: { startAt?: string | null; dueAt?: string | null; due?: string | null; status?: string; st?: string },
+  now = new Date(),
+): TaskDateChip | null {
+  const span = getTaskDateSpan(task, now);
+  const status = task.status ?? task.st ?? '';
+  return formatDateChipFromSpan(span, status, formatYmdLocal(now));
+}
+
+export function buildTaskMetaIndex(tasks: MobileTaskSummary[], now = new Date()): TaskMetaIndex {
+  const todayYmd = formatYmdLocal(now);
+  const tomYmd = formatYmdLocal(addDaysLocalDate(now, 1));
+  const weekEndYmd = formatYmdLocal(addDaysLocalDate(now, 6));
+  const curYear = now.getFullYear();
+  const byId = new Map<string, TaskComputedMeta>();
+
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const startInfo = t.startAt ? parseTaskDate(t.startAt, now) : null;
+    const dueInfo = t.dueAt ? parseTaskDate(t.dueAt, now) : null;
+    let span: TaskDateSpan | null = null;
+    if (startInfo || dueInfo) {
+      if (startInfo && dueInfo && startInfo.ymd < dueInfo.ymd) {
+        span = {
+          startYmd: startInfo.ymd,
+          endYmd: dueInfo.ymd,
+          isMultiDay: true,
+          startInfo,
+          dueInfo,
+          spanLabel: `${shortDateDisplay(startInfo.ymd, curYear)} ~ ${shortDateDisplay(dueInfo.ymd, curYear)}`,
+        };
+      } else {
+        const single = dueInfo || startInfo!;
+        span = {
+          startYmd: single.ymd,
+          endYmd: single.ymd,
+          isMultiDay: false,
+          startInfo: startInfo || null,
+          dueInfo: single,
+          spanLabel: '',
+        };
+      }
+    }
+
+    const isActive = isActiveTaskStatus(t.status);
+    const isDone = isDoneTaskStatus(t.status);
+    const updatedMs = Date.parse(t.updatedAt || t.createdAt || '') || 0;
+    const createdMs = Date.parse(t.createdAt || t.updatedAt || '') || 0;
+    const updatedYmd = !span && isDone && updatedMs > 0 ? formatYmdLocal(new Date(updatedMs)) : '';
+    const tagsPart = Array.isArray(t.tags) && t.tags.length > 0 ? t.tags.join('\0') : '';
+    const haystackLower = `${t.title || ''}\0${t.repoName || ''}\0${t.sourceLabel || ''}\0${tagsPart}`.toLowerCase();
+
+    byId.set(t.id, {
+      span,
+      dueMs: dueInfo ? dueInfo.date.getTime() : null,
+      updatedMs,
+      createdMs,
+      updatedYmd,
+      haystackLower,
+      dateChip: formatDateChipFromSpan(span, t.status, todayYmd),
+      overdue: isActive && Boolean(dueInfo && dueInfo.overdue),
+      isActive,
+      isDone,
+      sourceLower: String(t.source || '').toLowerCase(),
+    });
+  }
+
+  return { now, todayYmd, tomYmd, weekEndYmd, byId };
+}
+
+function matchesTimeScopeWithMeta(
+  meta: TaskComputedMeta,
+  scope: TimeScope,
+  todayYmd: string,
+  tomYmd: string,
+  weekEndYmd: string,
+): boolean {
+  if (scope === 'all') return true;
+  const span = meta.span;
+  if (!span) {
+    if (meta.isDone && scope === 'today') {
+      return meta.updatedYmd === todayYmd;
+    }
+    return false;
+  }
+  const info = span.dueInfo;
+  if (scope === 'today') {
+    return info.overdue || info.isToday || (span.isMultiDay && span.startYmd <= todayYmd && span.endYmd >= todayYmd);
+  }
+  if (scope === 'tomorrow') {
+    return info.isTomorrow || (span.isMultiDay && span.startYmd <= tomYmd && span.endYmd >= tomYmd);
+  }
+  if (scope === 'week') {
+    return info.overdue || info.inNext7Days || (span.isMultiDay && span.startYmd <= weekEndYmd && span.endYmd >= todayYmd);
+  }
+  return true;
+}
+
+function matchesSourceLower(sourceLower: string, source: SourceFilter): boolean {
+  if (source === 'all') return true;
+  if (source === 'local') return sourceLower === 'local' || sourceLower === '';
+  if (source === 'yunxiao') return sourceLower === 'yunxiao';
+  if (source === 'dingtalk') return sourceLower === 'dingtalk' || sourceLower === 'dingtalk_dida';
+  if (source === 'dida365') return sourceLower === 'dida365' || sourceLower === 'dingtalk_dida';
+  return sourceLower === source;
+}
+
+function matchesAdvancedFiltersWithMeta(
+  task: MobileTaskSummary,
+  meta: TaskComputedMeta,
+  filters: TaskFilterState,
+  qLower: string,
+): boolean {
+  if (qLower && !meta.haystackLower.includes(qLower)) return false;
+  if (!matchesSourceLower(meta.sourceLower, filters.source)) return false;
+  if (!matchesPriorityFilter(task.priority, filters.priority)) return false;
+  if (filters.pinnedOnly && !task.pinned) return false;
+  if (filters.overdueOnly && !meta.overdue) return false;
+  return true;
 }
 
 export function isActiveTaskStatus(status: string): boolean {
@@ -403,7 +548,10 @@ export function computeStatusCounts(
   filters: TaskFilterState,
   query: string,
   now = new Date(),
+  metaIndex?: TaskMetaIndex,
 ): Record<TaskFilter, number> {
+  const idx = metaIndex || buildTaskMetaIndex(tasks, now);
+  const qLower = query.trim().toLowerCase();
   const c: Record<TaskFilter, number> = {
     all: 0,
     inbox: 0,
@@ -413,15 +561,18 @@ export function computeStatusCounts(
     done: 0,
     other: 0,
   };
-  for (const t of tasks) {
-    if (!matchesTimeScope(t, timeScope, now)) continue;
-    if (!matchesAdvancedFilters(t, filters, query, now)) continue;
-    if (isActiveTaskStatus(t.status)) c.all++;
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const meta = idx.byId.get(t.id);
+    if (!meta) continue;
+    if (!matchesTimeScopeWithMeta(meta, timeScope, idx.todayYmd, idx.tomYmd, idx.weekEndYmd)) continue;
+    if (!matchesAdvancedFiltersWithMeta(t, meta, filters, qLower)) continue;
+    if (meta.isActive) c.all++;
     if (t.status === 'inbox') c.inbox++;
     else if (t.status === 'running') c.running++;
     else if (t.status === 'review') c.review++;
     else if (t.status === 'shelved') c.shelved++;
-    else if (isDoneTaskStatus(t.status)) c.done++;
+    else if (meta.isDone) c.done++;
     if (OTHER_STATUS_SET.has(t.status) || Boolean(t.hasCheckpoint) || Boolean(t.waitingGateStepId)) {
       c.other++;
     }
@@ -435,15 +586,21 @@ export function computeTimeScopeCounts(
   filters: TaskFilterState,
   query: string,
   now = new Date(),
+  metaIndex?: TaskMetaIndex,
 ): Record<TimeScope, number> {
+  const idx = metaIndex || buildTaskMetaIndex(tasks, now);
+  const qLower = query.trim().toLowerCase();
   const out: Record<TimeScope, number> = { today: 0, tomorrow: 0, week: 0, all: 0 };
-  for (const t of tasks) {
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
     if (!matchesStatusFilter(t, statusFilter)) continue;
-    if (!matchesAdvancedFilters(t, filters, query, now)) continue;
+    const meta = idx.byId.get(t.id);
+    if (!meta) continue;
+    if (!matchesAdvancedFiltersWithMeta(t, meta, filters, qLower)) continue;
     out.all++;
-    if (matchesTimeScope(t, 'today', now)) out.today++;
-    if (matchesTimeScope(t, 'tomorrow', now)) out.tomorrow++;
-    if (matchesTimeScope(t, 'week', now)) out.week++;
+    if (matchesTimeScopeWithMeta(meta, 'today', idx.todayYmd, idx.tomYmd, idx.weekEndYmd)) out.today++;
+    if (matchesTimeScopeWithMeta(meta, 'tomorrow', idx.todayYmd, idx.tomYmd, idx.weekEndYmd)) out.tomorrow++;
+    if (matchesTimeScopeWithMeta(meta, 'week', idx.todayYmd, idx.tomYmd, idx.weekEndYmd)) out.week++;
   }
   return out;
 }
@@ -472,38 +629,52 @@ export function sortTaskList(
   sortBy: TaskSortField,
   sortOrder: SortOrder,
   now = new Date(),
+  metaIndex?: TaskMetaIndex,
 ): MobileTaskSummary[] {
+  if (list.length <= 1) return [...list];
   const dir = sortOrder === 'asc' ? 1 : -1;
+
+  // Precompute numeric sort keys once (O(N)) instead of parsing dates inside O(N log N) comparator!
+  const keys = new Map<string, { dueMs: number | null; createdMs: number; updatedMs: number }>();
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    const m = metaIndex?.byId.get(t.id);
+    if (m) {
+      keys.set(t.id, { dueMs: m.dueMs, createdMs: m.createdMs, updatedMs: m.updatedMs });
+    } else {
+      const dueMs = sortBy === 'due' ? (parseTaskDate(t.dueAt, now)?.date.getTime() ?? null) : null;
+      const updatedMs = Date.parse(t.updatedAt || t.createdAt || '') || 0;
+      const createdMs = sortBy === 'created' ? (Date.parse(t.createdAt || t.updatedAt || '') || 0) : 0;
+      keys.set(t.id, { dueMs, createdMs, updatedMs });
+    }
+  }
+
   return [...list].sort((a, b) => {
     // Pinned tasks ALWAYS stay first regardless of sort field or direction
     if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
 
+    const ka = keys.get(a.id)!;
+    const kb = keys.get(b.id)!;
     let cmp = 0;
     if (sortBy === 'due') {
-      const da = parseTaskDate(a.dueAt, now);
-      const db = parseTaskDate(b.dueAt, now);
-      if (da && !db) return -1;
-      if (!da && db) return 1;
-      if (da && db) cmp = (da.date.getTime() - db.date.getTime()) * dir;
+      const da = ka.dueMs;
+      const db = kb.dueMs;
+      if (da !== null && db === null) return -1;
+      if (da === null && db !== null) return 1;
+      if (da !== null && db !== null) cmp = (da - db) * dir;
     } else if (sortBy === 'priority') {
       cmp = (Number(a.priority || 0) - Number(b.priority || 0)) * dir;
     } else if (sortBy === 'created') {
-      const ca = Date.parse(a.createdAt || a.updatedAt || '') || 0;
-      const cb = Date.parse(b.createdAt || b.updatedAt || '') || 0;
-      cmp = (ca - cb) * dir;
+      cmp = (ka.createdMs - kb.createdMs) * dir;
     } else if (sortBy === 'title') {
-      cmp = a.title.localeCompare(b.title, 'zh-Hans-CN') * dir;
+      cmp = (ZH_COLLATOR ? ZH_COLLATOR.compare(a.title, b.title) : a.title.localeCompare(b.title, 'zh-Hans-CN')) * dir;
     } else {
-      const ua = Date.parse(a.updatedAt || a.createdAt || '') || 0;
-      const ub = Date.parse(b.updatedAt || b.createdAt || '') || 0;
-      cmp = (ua - ub) * dir;
+      cmp = (ka.updatedMs - kb.updatedMs) * dir;
     }
 
     if (cmp !== 0) return cmp;
     // Stable fallback tie-breaker: updatedAt desc
-    const fa = Date.parse(a.updatedAt || a.createdAt || '') || 0;
-    const fb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
-    return fb - fa;
+    return kb.updatedMs - ka.updatedMs;
   });
 }
 
@@ -525,6 +696,7 @@ export interface BuildBucketsOptions {
   collapsedSections: Record<string, boolean>;
   doneExpanded: boolean;
   now?: Date;
+  metaIndex?: TaskMetaIndex;
 }
 
 export interface BuildBucketsResult {
@@ -547,16 +719,30 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
     now = new Date(),
   } = opts;
 
-  const matched = tasks.filter(
-    t =>
-      matchesTimeScope(t, timeScope, now) &&
-      matchesStatusFilter(t, statusFilter) &&
-      matchesAdvancedFilters(t, filters, query, now),
-  );
+  const idx = opts.metaIndex || buildTaskMetaIndex(tasks, now);
+  const { todayYmd, tomYmd, weekEndYmd } = idx;
+  const qLower = query.trim().toLowerCase();
+
+  const matched: MobileTaskSummary[] = [];
+  const doneCandidates: MobileTaskSummary[] = [];
+  const collectDone = statusFilter === 'all' && !filters.overdueOnly;
+
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const meta = idx.byId.get(t.id);
+    if (!meta) continue;
+    if (!matchesTimeScopeWithMeta(meta, timeScope, todayYmd, tomYmd, weekEndYmd)) continue;
+    if (!matchesAdvancedFiltersWithMeta(t, meta, filters, qLower)) continue;
+    if (matchesStatusFilter(t, statusFilter)) {
+      matched.push(t);
+    } else if (collectDone && meta.isDone) {
+      doneCandidates.push(t);
+    }
+  }
 
   // Explicit Done or Shelved status filter -> clean flat sorted list
   if (statusFilter === 'done' || statusFilter === 'shelved') {
-    const sorted = sortTaskList(matched, filters.sortBy, filters.sortOrder, now);
+    const sorted = sortTaskList(matched, filters.sortBy, filters.sortOrder, idx.now, idx);
     const rows: TaskListRow[] = sorted.map(task => ({
       type: 'task',
       key: `task:${task.id}`,
@@ -576,8 +762,10 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
   const primaryRaw: MobileTaskSummary[] = [];
   const undatedRaw: MobileTaskSummary[] = [];
 
-  for (const t of matched) {
-    const span = getTaskDateSpan(t, now);
+  for (let i = 0; i < matched.length; i++) {
+    const t = matched[i];
+    const meta = idx.byId.get(t.id);
+    const span = meta ? meta.span : getTaskDateSpan(t, idx.now);
     if (!span) {
       undatedRaw.push(t);
     } else if (span.dueInfo.overdue && !isDoneTaskStatus(t.status) && t.status !== 'shelved') {
@@ -587,26 +775,16 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
     }
   }
 
-  const overdue = sortTaskList(overdueRaw, filters.sortBy, filters.sortOrder, now);
-  const primary = sortTaskList(primaryRaw, filters.sortBy, filters.sortOrder, now);
-  const undated = sortTaskList(undatedRaw, filters.sortBy, filters.sortOrder, now);
+  const overdue = sortTaskList(overdueRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+  const primary = sortTaskList(primaryRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+  const undated = sortTaskList(undatedRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
 
   // Collapsible Done section when viewing 'all' status (and not filtering overdueOnly)
-  let doneTasks: MobileTaskSummary[] = [];
-  if (statusFilter === 'all' && !filters.overdueOnly) {
-    const doneMatched = tasks.filter(
-      t =>
-        isDoneTaskStatus(t.status) &&
-        matchesTimeScope(t, timeScope, now) &&
-        matchesAdvancedFilters(t, filters, query, now),
-    );
-    doneTasks = sortTaskList(doneMatched, 'updated', 'desc', now).slice(0, 40);
-  }
+  const doneTasks =
+    doneCandidates.length > 0 ? sortTaskList(doneCandidates, 'updated', 'desc', idx.now, idx).slice(0, 40) : [];
 
   const rows: TaskListRow[] = [];
   const visibleTasks: MobileTaskSummary[] = [];
-  const todayYmd = formatYmdLocal(now);
-  const tomYmd = formatYmdLocal(addDaysLocalDate(now, 1));
 
   // 1. Overdue bucket
   if (overdue.length > 0) {
@@ -633,12 +811,12 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
   if (timeScope === 'week' && primary.length > 0) {
     const byDay = new Map<string, MobileTaskSummary[]>();
     for (const t of primary) {
-      const span = getTaskDateSpan(t, now);
+      const span = idx.byId.get(t.id)?.span ?? getTaskDateSpan(t, idx.now);
       let key = span?.dueInfo.ymd || 'other';
       // Multi-day task covering today surfaces under Today in 7-day view
       if (span?.isMultiDay && span.startYmd <= todayYmd && span.endYmd >= todayYmd) {
         key = todayYmd;
-      } else if (span?.isMultiDay && span.startYmd > todayYmd && span.startYmd <= formatYmdLocal(addDaysLocalDate(now, 6))) {
+      } else if (span?.isMultiDay && span.startYmd > todayYmd && span.startYmd <= weekEndYmd) {
         key = span.startYmd;
       }
       const arr = byDay.get(key);

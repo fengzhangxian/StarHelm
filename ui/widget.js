@@ -62,6 +62,15 @@
     colorMode: 'dark',
     didaEnabled: false,
     tasks: [],
+    stateVersion: 0,
+    holidaysVersion: 0,
+    lastRenderedClockKey: '',
+    lastStatusBarSig: '',
+    lastListSig: '',
+    lastCalSig: '',
+    lastDetailSig: '',
+    inlineImgCacheRev: 0,
+    holidaysSig: '',
     defaultStationId: '',
     selectedTaskIds: new Set(),
     dispatchState: { taskIds: [], titles: [], stations: [], mode: 'drag', hoveredStationId: '', busy: false },
@@ -333,7 +342,21 @@
     return `${m[2]}-${m[3]}`;
   }
 
-  function getTaskDateSpan(t) {
+  let _todayCtxCache = null;
+  let _todayCtxCacheAt = 0;
+  function getTodayDateCtx() {
+    const nowMs = Date.now();
+    if (_todayCtxCache && nowMs - _todayCtxCacheAt < 15000) return _todayCtxCache;
+    const now = new Date(nowMs);
+    const todayYMD = formatDateYMD(now);
+    const tomYMD = formatDateYMD(addDays(now, 1));
+    const weekEndYMD = formatDateYMD(addDays(now, 6));
+    _todayCtxCache = { todayYMD, tomYMD, weekEndYMD };
+    _todayCtxCacheAt = nowMs;
+    return _todayCtxCache;
+  }
+
+  function computeTaskDateSpan(t) {
     if (!t) return null;
     const startInfo = parseDueInfo(t.start || t.startAt);
     const dueInfo = parseDueInfo(t.due);
@@ -359,6 +382,40 @@
     };
   }
 
+  function ensureWidgetTaskTiming(t, todayYMD) {
+    if (!t) return null;
+    const dayKey = todayYMD || getTodayDateCtx().todayYMD;
+    const key = `${t.start || t.startAt || ''}\x00${t.due || ''}\x00${dayKey}`;
+    if (t._spanKey === key) return t._span;
+    const span = computeTaskDateSpan(t);
+    const dueInfo = span?.dueInfo || parseDueInfo(t.due);
+    t._span = span;
+    t._dueInfo = dueInfo;
+    t._dueMs = dueInfo ? dueInfo.date.getTime() : 0;
+    t._spanKey = key;
+    return span;
+  }
+
+  function hydrateWidgetTasks(tasks) {
+    if (!Array.isArray(tasks)) return [];
+    const { todayYMD } = getTodayDateCtx();
+    for (let i = 0; i < tasks.length; i++) {
+      ensureWidgetTaskTiming(tasks[i], todayYMD);
+    }
+    return tasks;
+  }
+
+  function getTaskDateSpan(t) {
+    if (!t) return null;
+    return ensureWidgetTaskTiming(t, getTodayDateCtx().todayYMD);
+  }
+
+  function getTaskDueMs(t) {
+    if (!t) return 0;
+    ensureWidgetTaskTiming(t, getTodayDateCtx().todayYMD);
+    return t._dueMs || 0;
+  }
+
   function matchesSearchQuery(t) {
     const q = String(state.searchQuery || '').trim().toLowerCase();
     if (!q) return true;
@@ -376,17 +433,16 @@
     return t.st === statusId;
   }
 
-  function matchesTimeScope(t, viewId) {
+  function matchesTimeScope(t, viewId, dateCtx) {
     if (viewId === 'all') return true;
-    const span = getTaskDateSpan(t);
+    const ctx = dateCtx || getTodayDateCtx();
+    const span = ensureWidgetTaskTiming(t, ctx.todayYMD);
     const info = span?.dueInfo || null;
     if (!info) {
       if (t.st === 'done' && viewId === 'today' && isLocalTodayIso(t.completedAt || t.updatedAt)) return true;
       return false;
     }
-    const todayYMD = formatDateYMD(new Date());
-    const tomYMD = formatDateYMD(addDays(new Date(), 1));
-    const weekEndYMD = formatDateYMD(addDays(new Date(), 6));
+    const { todayYMD, tomYMD, weekEndYMD } = ctx;
     if (viewId === 'today') {
       return info.isOverdue || info.isToday || (span.isMultiDay && span.startYmd <= todayYMD && span.endYmd >= todayYMD);
     }
@@ -405,9 +461,9 @@
       const pa = Number(a.priority || 0);
       const pb = Number(b.priority || 0);
       if (pb !== pa) return pb - pa;
-      const da = parseDueInfo(a.due);
-      const db = parseDueInfo(b.due);
-      if (da && db && da.date.getTime() !== db.date.getTime()) return da.date.getTime() - db.date.getTime();
+      const da = getTaskDueMs(a);
+      const db = getTaskDueMs(b);
+      if (da && db && da !== db) return da - db;
       if (da && !db) return -1;
       if (!da && db) return 1;
       return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
@@ -415,12 +471,14 @@
   }
 
   function getTimeBuckets(viewId, statusId) {
-    const matched = state.tasks.filter(t => matchesTimeScope(t, viewId) && matchesStatusFilter(t, statusId) && matchesSearchQuery(t));
+    const dateCtx = getTodayDateCtx();
+    const matched = state.tasks.filter(t => matchesTimeScope(t, viewId, dateCtx) && matchesStatusFilter(t, statusId) && matchesSearchQuery(t));
     const overdue = [];
     const primary = [];
     const undated = [];
     for (const t of matched) {
-      const info = parseDueInfo(t.due);
+      ensureWidgetTaskTiming(t, dateCtx.todayYMD);
+      const info = t._dueInfo || null;
       if (!info) undated.push(t);
       else if (info.isOverdue && !isDoneTask(t) && t.st !== 'shelved') overdue.push(t);
       else primary.push(t);
@@ -441,6 +499,7 @@
 
   function getStatusCountsForCurrentContext() {
     const mode = normalizeMode(state.config.mode);
+    const dateCtx = getTodayDateCtx();
     let scoped;
     if (mode === 'calendar') {
       const monthStart = `${state.calYear}-${pad2(state.calMonth + 1)}-01`;
@@ -448,12 +507,12 @@
       const monthEnd = `${state.calYear}-${pad2(state.calMonth + 1)}-${pad2(lastDay)}`;
       scoped = state.tasks.filter(t => {
         if (!matchesSearchQuery(t)) return false;
-        const span = getTaskDateSpan(t);
+        const span = ensureWidgetTaskTiming(t, dateCtx.todayYMD);
         return span && span.startYmd <= monthEnd && span.endYmd >= monthStart;
       });
     } else {
       const viewId = normalizeTimeView(state.config.view);
-      scoped = state.tasks.filter(t => matchesTimeScope(t, viewId) && matchesSearchQuery(t));
+      scoped = state.tasks.filter(t => matchesTimeScope(t, viewId, dateCtx) && matchesSearchQuery(t));
     }
     const counts = { all: 0, inbox: 0, running: 0, review: 0, shelved: 0, done: 0, other: 0 };
     for (const t of scoped) {
@@ -589,6 +648,9 @@
       if (st.id === 'all' || st.id === cur) return true;
       return (counts[st.id] || 0) > 0;
     });
+    const sig = `${cur}|${visibleFilters.map(st => `${st.id}:${counts[st.id] ?? 0}`).join(',')}`;
+    if (sig === state.lastStatusBarSig && bar.childElementCount > 0) return;
+    state.lastStatusBarSig = sig;
     bar.innerHTML = visibleFilters.map(st => `
       <button type="button" class="w-st-pill st-${st.id} ${st.id === cur ? 'active' : ''}" data-status="${st.id}" role="tab" aria-selected="${st.id === cur}">
         <span>${esc(st.label)}</span>
@@ -712,12 +774,17 @@
     else renderList();
   }
 
+  function widgetTaskRenderSig(t) {
+    return `${t.id}:${t.st}:${t.title || ''}:${t.priority || 0}:${t.pinned ? 1 : 0}:${t.due || ''}:${t.start || t.startAt || ''}:${t.srcLbl || ''}:${t.source || ''}:${t.updatedAt || ''}`;
+  }
+
   function renderList() {
     const viewId = normalizeTimeView(state.config.view);
     const statusId = normalizeStatusFilter(state.config.statusFilter);
     const viewDef = TIME_VIEWS.find(v => v.id === viewId) || TIME_VIEWS[0];
     const stDef = STATUS_FILTERS.find(s => s.id === statusId) || STATUS_FILTERS[0];
-    $('#wViewTitle').textContent = viewDef.label;
+    const titleEl = $('#wViewTitle');
+    if (titleEl && titleEl.textContent !== viewDef.label) titleEl.textContent = viewDef.label;
 
     const { overdue, primary, undated, done } = getTimeBuckets(viewId, statusId);
     const totalCount = overdue.length + primary.length + undated.length;
@@ -728,6 +795,22 @@
       if (hasQ) cntBadge.textContent = `${totalCount} 项`;
     }
     renderFooterStatus(`共 ${totalCount} 项`);
+
+    const listEl = $('#wList');
+    const dateCtx = getTodayDateCtx();
+    const collapsedSig = Object.keys(state.collapsed).filter(k => state.collapsed[k]).sort().join(',');
+    const multiSelSig = state.selectedTaskIds.size > 0 ? [...state.selectedTaskIds].sort().join(',') : '';
+    const listSig = [
+      viewId, statusId, dateCtx.todayYMD, state.searchQuery || '', collapsedSig,
+      state.selectedTaskId || '', multiSelSig, state.defaultStationId || '',
+      state.config.showCompleted ? 1 : 0, state.didaEnabled ? 1 : 0,
+      overdue.map(widgetTaskRenderSig).join(','),
+      primary.map(widgetTaskRenderSig).join(','),
+      undated.map(widgetTaskRenderSig).join(','),
+      (statusId !== 'done' && state.config.showCompleted) ? done.map(widgetTaskRenderSig).join(',') : '',
+    ].join('\u001f');
+    if (listSig === state.lastListSig && listEl && listEl.childElementCount > 0) return;
+    state.lastListSig = listSig;
 
     const chevSvg = '<svg class="w-sec-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
     const parts = [];
@@ -1071,6 +1154,7 @@
     const todayYMD = formatDateYMD(new Date());
 
     const byDate = new Map();
+    const spanByTaskId = new Map();
     const calEntries = [];
     let monthCount = 0;
 
@@ -1082,13 +1166,23 @@
       if (!matched) continue;
       const span = getTaskDateSpan(t);
       if (!span) continue;
+      spanByTaskId.set(t.id, span);
 
       if (span.startYmd <= monthEndYMD && span.endYmd >= monthStartYMD && (statusId === 'done' || isActiveTask(t) || statusId === 'shelved')) {
         monthCount++;
       }
 
       if (span.startYmd <= gridEndYMD && span.endYmd >= gridStartYMD) {
-        calEntries.push({ task: t, span });
+        const parsedDue = parseDueInfo(t.due);
+        calEntries.push({
+          task: t,
+          span,
+          dueMs: parsedDue ? parsedDue.date.getTime() : NaN,
+          isDone: isDoneTask(t),
+          pinned: Boolean(t.pinned),
+          prio: Number(t.priority || 0),
+          updatedKey: String(t.updatedAt || ''),
+        });
         const clampedStart = span.startYmd < gridStartYMD ? gridStart : (parseYMD(span.startYmd) || gridStart);
         const clampedEnd = span.endYmd > gridEndYMD ? gridEnd : (parseYMD(span.endYmd) || gridEnd);
         for (let cur = new Date(clampedStart.getTime()); cur <= clampedEnd; cur = addDays(cur, 1)) {
@@ -1103,9 +1197,19 @@
     }
 
     for (const [k, arr] of byDate.entries()) {
-      const spansFirst = arr.filter(x => !isDoneTask(x) && getTaskDateSpan(x)?.isMultiDay);
-      const singles = arr.filter(x => !isDoneTask(x) && !getTaskDateSpan(x)?.isMultiDay);
-      const dones = arr.filter(isDoneTask);
+      const spansFirst = [];
+      const singles = [];
+      const dones = [];
+      for (let i = 0; i < arr.length; i++) {
+        const x = arr[i];
+        if (isDoneTask(x)) {
+          dones.push(x);
+        } else if (spanByTaskId.get(x.id)?.isMultiDay) {
+          spansFirst.push(x);
+        } else {
+          singles.push(x);
+        }
+      }
       byDate.set(k, [...sortTasks(spansFirst), ...sortTasks(singles), ...dones]);
     }
 
@@ -1132,6 +1236,27 @@
 
     const maxLanes = state.calCollapsedWeek ? 4 : 3;
     const gridEl = $('#wCalGrid');
+    const multiSelSig = state.selectedTaskIds.size > 0 ? [...state.selectedTaskIds].sort().join(',') : '';
+    const calSig = [
+      year, month, statusId, todayYMD, state.calSelectedYMD || '', state.calCollapsedWeek ? 1 : 0,
+      state.config.showCompleted ? 1 : 0, state.searchQuery || '', state.selectedTaskId || '', multiSelSig,
+      state.didaEnabled ? 1 : 0, state.defaultStationId || '', document.documentElement.dataset.fs || '',
+      state.calJustDroppedTaskId || '', state.holidaysSig || '',
+      calEntries.map(e => widgetTaskRenderSig(e.task)).join(','),
+      (byDate.get(state.calSelectedYMD) || []).map(widgetTaskRenderSig).join(','),
+    ].join('\u001f');
+    if (calSig === state.lastCalSig && gridEl && gridEl.childElementCount > 0) {
+      state.calLastByDate = byDate;
+      const cntBadge = $('#wSearchCount');
+      if (cntBadge) {
+        const hasQ = Boolean(String(state.searchQuery || '').trim());
+        cntBadge.hidden = !hasQ;
+        if (hasQ) cntBadge.textContent = `${monthCount} 项`;
+      }
+      renderFooterStatus(`${year}年${month + 1}月 · 共 ${monthCount} 项`);
+      return;
+    }
+    state.lastCalSig = calSig;
     gridEl.classList.toggle('is-collapsed-week', Boolean(state.calCollapsedWeek));
     const colBtn = $('#wCalCollapseBtn');
     const colLbl = $('#wCalCollapseLbl');
@@ -1150,6 +1275,11 @@
         weekSegs.push({
           task,
           span,
+          dueMs: entry.dueMs,
+          isDone: entry.isDone,
+          pinned: entry.pinned,
+          prio: entry.prio,
+          updatedKey: entry.updatedKey,
           cStart,
           cEnd,
           colSpan: cEnd - cStart + 1,
@@ -1161,19 +1291,15 @@
       // Sort: multi-day spans first (earlier start, longer span, higher priority), then single-day matching agenda order!
       weekSegs.sort((a, b) => {
         if (a.span.isMultiDay !== b.span.isMultiDay) return a.span.isMultiDay ? -1 : 1;
-        if (isDoneTask(a.task) !== isDoneTask(b.task)) return isDoneTask(a.task) ? 1 : -1;
+        if (a.isDone !== b.isDone) return a.isDone ? 1 : -1;
         if (a.span.isMultiDay) {
           if (a.cStart !== b.cStart) return a.cStart - b.cStart;
           if (b.colSpan !== a.colSpan) return b.colSpan - a.colSpan;
         }
-        if (Boolean(b.task.pinned) !== Boolean(a.task.pinned)) return b.task.pinned ? 1 : -1;
-        const pa = Number(a.task.priority || 0);
-        const pb = Number(b.task.priority || 0);
-        if (pb !== pa) return pb - pa;
-        const da = parseDueInfo(a.task.due);
-        const db = parseDueInfo(b.task.due);
-        if (da && db && da.date.getTime() !== db.date.getTime()) return da.date.getTime() - db.date.getTime();
-        return String(b.task.updatedAt || '').localeCompare(String(a.task.updatedAt || ''));
+        if (b.pinned !== a.pinned) return b.pinned ? 1 : -1;
+        if (b.prio !== a.prio) return b.prio - a.prio;
+        if (Number.isFinite(a.dueMs) && Number.isFinite(b.dueMs) && a.dueMs !== b.dueMs) return a.dueMs - b.dueMs;
+        return b.updatedKey.localeCompare(a.updatedKey);
       });
 
       const lanes = Array.from({ length: maxLanes }, () => Array(7).fill(false));
@@ -1455,11 +1581,13 @@
             error: res?.dataUrl ? '' : '图片加载失败',
           };
           setBoundedCache(state.inlineImgCache, key, entry);
+          state.inlineImgCacheRev++;
           document.querySelectorAll(`[data-inline-img-url="${CSS.escape(url)}"]`).forEach(el => applyInlineImgCardState(el, entry));
         })
         .catch(() => {
           const entry = { dataUrl: '', localPath: '', error: '无法预览，点击尝试系统打开' };
           setBoundedCache(state.inlineImgCache, key, entry);
+          state.inlineImgCacheRev++;
           document.querySelectorAll(`[data-inline-img-url="${CSS.escape(url)}"]`).forEach(el => applyInlineImgCardState(el, entry));
         })
         .finally(() => {
@@ -1515,7 +1643,7 @@
     s = s.replace(/\[([^\]]*)\]\(\s*(mediaId|fileId)\s*=\s*([^)\s]+)\s*\)/g, (_, rawLbl, idType, rawResId) => {
       const lbl = String(rawLbl || '').trim();
       const resId = String(rawResId || '').trim();
-      if (!resId) return esc(lbl || '[附件]');
+      if (!resId) return lbl || '[附件]';
       const low = lbl.toLowerCase();
       const isImg = idType === 'mediaId' && (lbl.includes('图片') || low.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg|heic|avif)$/i.test(low));
       if (isImg) {
@@ -1544,7 +1672,12 @@
 
     // 5. Local file Markdown links [label](file:///...)
     s = s.replace(/\[([^\]]{1,240})\]\((file:\/\/\/[^\s)]+)\)/g, (_, lbl, href) => {
-      const localPath = decodeURIComponent(href.replace(/^file:\/\/\//i, '')).replace(/\//g, '\\');
+      const stripped = href.replace(/^file:\/\/\//i, '');
+      let decoded = stripped;
+      try {
+        decoded = decodeURIComponent(stripped);
+      } catch (_) {}
+      const localPath = decoded.replace(/\//g, '\\');
       return stash(`<button type="button" class="w-md-file-pill" data-open-local-file="${esc(localPath)}" data-lf-task="${esc(taskId)}" title="打开本地文件：${esc(localPath)}">📄 <span>${esc(lbl)}</span></button>`);
     });
 
@@ -1590,12 +1723,25 @@
       .trim();
   }
 
+  const _mdRichCache = new Map();
+  const MD_RICH_CACHE_MAX = 128;
+
   function renderMarkdownRich(md, taskId = '') {
     // Strip internal DingTalk anchor tokens (kept in DB only) & normalize multi-line [图片消息]\n(mediaId=...)
     const raw = stripInternalDingTalkAnchors(md)
       .replace(/\[([^\]]*)\]\s*\n\s*\(\s*((?:mediaId|fileId)\s*=\s*[^)\s]+)\s*\)/g, '[$1]($2)')
       .trim();
     if (!raw) return '';
+    const hasInlineMedia = raw.includes('![') || raw.includes('mediaId');
+    const cacheKey = hasInlineMedia
+      ? `${taskId}\x00${state.inlineImgCacheRev}\x00${raw}`
+      : `${taskId}\x00${raw}`;
+    if (_mdRichCache.has(cacheKey)) {
+      const hit = _mdRichCache.get(cacheKey);
+      _mdRichCache.delete(cacheKey);
+      _mdRichCache.set(cacheKey, hit);
+      return hit;
+    }
     const lines = raw.split('\n');
     const out = [];
     let i = 0;
@@ -1686,7 +1832,13 @@
       }
       out.push(`<p>${para.map(x => renderInlineMd(x, taskId)).join('<br />')}</p>`);
     }
-    return `<div class="w-md">${out.join('')}</div>`;
+    const html = `<div class="w-md">${out.join('')}</div>`;
+    if (_mdRichCache.size >= MD_RICH_CACHE_MAX) {
+      const oldestKey = _mdRichCache.keys().next().value;
+      if (oldestKey !== undefined) _mdRichCache.delete(oldestKey);
+    }
+    _mdRichCache.set(cacheKey, html);
+    return html;
   }
 
   // Main Window: open/toggle task in the independent Companion Detail Window (ZERO jitter on widgetWin!)
@@ -1798,6 +1950,9 @@
     if (pane) pane.hidden = false;
     const t = state.detailTask;
     if (!t) {
+      const emptySig = `empty:${state.detailLoading ? 1 : 0}`;
+      if (emptySig === state.lastDetailSig && $('#wDetailBody')?.childElementCount > 0) return;
+      state.lastDetailSig = emptySig;
       $('#wDetailBadges').innerHTML = '';
       $('#wDetailBody').innerHTML = `<div class="w-empty">${state.detailLoading ? '正在加载任务详情…' : '选择一条任务查看详情'}</div>`;
       $('#wDetailFoot').innerHTML = '';
@@ -1807,21 +1962,33 @@
     const done = isDoneTask(t);
     const info = parseDueInfo(t.due);
     const startInfo = parseDueInfo(t.startAt || t.start);
-    const todayYMD = formatDateYMD(new Date());
-    const tomYMD = formatDateYMD(addDays(new Date(), 1));
+    const { todayYMD, tomYMD } = getTodayDateCtx();
     const currentDueYMD = info ? info.ymd : '';
     const currentStartYMD = startInfo ? startInfo.ymd : '';
-
-    $('#wDetailBadges').innerHTML = `
-      ${statusBadgeHtml(t.st, true)}
-      <span class="w-src-badge">${esc(sourceLabelText(t))}</span>
-    `;
 
     const tags = Array.isArray(t.tags) ? t.tags.filter(Boolean) : [];
     const descRaw = stripInternalDingTalkAnchors(t.description || '');
     const summaryRaw = stripInternalDingTalkAnchors(t.summary || t.latestProgress || '');
     const atts = Array.isArray(t.attachments) ? t.attachments : [];
     const sourceMedia = Array.isArray(t.sourceMedia) ? t.sourceMedia : [];
+
+    const attReadySig = atts.map(a => `${a.id}:${state.attPreviewCache[`${t.id}:${a.id}`]?.dataUrl ? 1 : 0}`).join(',');
+    const smReadySig = sourceMedia.map(m => `${m.id}:${state.sourceMediaCache[`${t.id}:${m.id}`]?.dataUrl ? 1 : 0}`).join(',');
+    const detailSig = [
+      t.id, t.st, t.title || '', descRaw, summaryRaw, t.due || '', t.startAt || t.start || '',
+      t.priority || 0, t.pinned ? 1 : 0, t.source || '', t.srcLbl || '', tags.join(','), t.updatedAt || '',
+      state.detailLoading ? 1 : 0, state.detailEditingDesc ? 1 : 0, state.detailEditPreview ? 1 : 0,
+      state.detailEditingDesc ? (state.detailDraftDesc || '') : '',
+      state.defaultStationId || '', state.didaEnabled ? 1 : 0, todayYMD,
+      attReadySig, smReadySig, state.inlineImgCacheRev,
+    ].join('\u001f');
+    if (detailSig === state.lastDetailSig && $('#wDetailBody')?.childElementCount > 0) return;
+    state.lastDetailSig = detailSig;
+
+    $('#wDetailBadges').innerHTML = `
+      ${statusBadgeHtml(t.st, true)}
+      <span class="w-src-badge">${esc(sourceLabelText(t))}</span>
+    `;
 
     let descBlock = '';
     if (state.detailEditingDesc) {
@@ -2324,8 +2491,29 @@
     if (spin && syncBtn) syncBtn.classList.add('is-spinning');
     const patchSeqAtStart = state.configPatchSeq;
     try {
-      const res = await callBackend('getDesktopWidgetState');
+      const reqPayload = (!spin && !IS_DETAIL_WINDOW && state.stateVersion > 0)
+        ? { sinceVersion: state.stateVersion, sinceHolidaysVersion: state.holidaysVersion || 0 }
+        : { sinceVersion: 0, sinceHolidaysVersion: 0 };
+      const res = await callBackend('getDesktopWidgetState', reqPayload);
+      if (res && res.unchanged) {
+        if (typeof res.stateVersion === 'number' && res.stateVersion > 0) {
+          state.stateVersion = res.stateVersion;
+        }
+        if (typeof res.holidaysVersion === 'number' && res.holidaysVersion > 0) {
+          state.holidaysVersion = res.holidaysVersion;
+        }
+        if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW && !IS_DISPATCH_WINDOW && !state.calDragging) {
+          const nowClock = `${getTodayDateCtx().todayYMD}|${Math.floor(Date.now() / 60000)}`;
+          if (nowClock !== state.lastRenderedClockKey) {
+            state.lastRenderedClockKey = nowClock;
+            renderMainContent();
+          }
+        }
+        return;
+      }
       if (res) {
+        if (typeof res.stateVersion === 'number') state.stateVersion = res.stateVersion;
+        if (typeof res.holidaysVersion === 'number') state.holidaysVersion = res.holidaysVersion;
         if (res.config && state.configPatchInFlight === 0 && state.configPatchSeq === patchSeqAtStart) {
           state.config = {
             ...state.config,
@@ -2340,8 +2528,11 @@
         }
         if (res.colorMode) state.colorMode = res.colorMode;
         if (typeof res.didaEnabled === 'boolean') state.didaEnabled = res.didaEnabled;
-        if (res.calendarHolidays) applyDynamicHolidays(res.calendarHolidays);
-        if (!IS_DETAIL_WINDOW && Array.isArray(res.tasks)) state.tasks = res.tasks;
+        if (res.calendarHolidays) {
+          applyDynamicHolidays(res.calendarHolidays);
+          state.holidaysSig = `${state.holidaysVersion}:${JSON.stringify(res.calendarHolidays)}`;
+        }
+        if (!IS_DETAIL_WINDOW && Array.isArray(res.tasks)) state.tasks = hydrateWidgetTasks(res.tasks);
         state.defaultStationId = String(res.defaultStationId || '');
         if (state.selectedTaskIds.size > 0) {
           const validIds = new Set(state.tasks.map(t => t.id));
@@ -2361,6 +2552,7 @@
         if (state.calDragging) {
           state.pendingRefreshAfterDrag = true;
         } else {
+          state.lastRenderedClockKey = `${getTodayDateCtx().todayYMD}|${Math.floor(Date.now() / 60000)}`;
           renderMainContent();
         }
       }
@@ -7287,6 +7479,7 @@
         state.detailDraftDesc = '';
         state.detailHiddenAnchors = '';
         state.lastDetailRenderKey = '';
+        state.lastDetailSig = '';
         state.attPreviewCache = {};
         if ($('#wDetailBody')) $('#wDetailBody').innerHTML = '';
         if ($('#wDetailBadges')) $('#wDetailBadges').innerHTML = '';

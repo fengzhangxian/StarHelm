@@ -69,8 +69,10 @@ type Manager struct {
 	retryAfterAt   *time.Time
 	consecutiveErr int
 	wakeCh         chan struct{}
-	closed         bool
-	syncCoord      domain.SyncCoordinator
+	closed             bool
+	reconcileCursor    int
+	syncCoord          domain.SyncCoordinator
+	leaseRenewInterval time.Duration
 }
 
 // Options wires external host dependencies into Manager cleanly (future plugin host boundary).
@@ -201,7 +203,6 @@ func (m *Manager) emitChanged(payload any) {
 			"stats":  m.SummaryStats(context.Background()),
 		}
 		m.emitFn("codereview:changed", evPayload)
-		m.emitFn("state:changed", nil)
 	}
 }
 
@@ -691,6 +692,16 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 	seenOpenKeys := map[string]bool{}
 	changedAny := false
 
+	type syncMRWork struct {
+		mr            CodeupMR
+		existing      *domain.CodeReviewItem
+		manualOpinion string
+		needPatchSets bool
+		fromPS        CodeupPatchSet
+		toPS          CodeupPatchSet
+		psVerCount    int
+	}
+	works := make([]syncMRWork, 0, len(mrs))
 	for _, mr := range mrs {
 		if mr.LocalID == "" || (mr.RepoID == "" && mr.RepoName == "") {
 			continue
@@ -719,22 +730,69 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 				continue
 			}
 		}
-
-		// Check if user already manually approved/rejected in Yunxiao UI.
-		manualOpinion := currentUserReviewerOpinion(mr.Reviewers, ident.UserID)
-
-		// NOTE: Yunxiao Codeup does NOT reliably bump MR updateTime when the author pushes a new
-		// PatchSet (verified live: v2 pushed 45m later kept updateTime == createTime). Therefore we
-		// ALWAYS check ListPatchSets for open non-skipped MRs so author fix pushes automatically
-		// trigger incremental re-reviews within one poll interval!
 		if existing != nil && existing.Status == domain.CRStatusSkipped {
 			continue
 		}
 
-		// Fetch PatchSets so we can detect new commits accurately.
-		patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, ident.OrgID, fallbackStr(mr.RepoID, mr.RepoPath), mr.LocalID)
-		fromPS, toPS := resolveLatestPatchSetPair(patchSets)
-		psVerCount := countSourcePatchSetVersions(patchSets, toPS)
+		manualOpinion := currentUserReviewerOpinion(mr.Reviewers, ident.UserID)
+		// Skip ListPatchSets on non-manual polls when existing MR's UpdatedAt is unchanged and synced within 3m;
+		// always fetch on manual refresh, new MRs, rejected MRs awaiting author fix pushes (Yunxiao may not bump updateTime),
+		// changed UpdatedAt, or periodic 3m safety check.
+		needPS := manual ||
+			existing == nil ||
+			existing.Status == domain.CRStatusRejected ||
+			existing.ToPatchSetBizID == "" ||
+			mr.UpdatedAt.IsZero() ||
+			existing.MRUpdatedAt == nil ||
+			!mr.UpdatedAt.Equal(*existing.MRUpdatedAt) ||
+			existing.LastSyncedAt == nil ||
+			now.Sub(*existing.LastSyncedAt) >= 3*time.Minute
+
+		w := syncMRWork{
+			mr:            mr,
+			existing:      existing,
+			manualOpinion: manualOpinion,
+			needPatchSets: needPS,
+		}
+		if !needPS && existing != nil {
+			w.fromPS = CodeupPatchSet{BizID: existing.FromPatchSetBizID, CommitID: existing.BaseCommitSHA}
+			w.toPS = CodeupPatchSet{BizID: existing.ToPatchSetBizID, CommitID: existing.HeadCommitSHA}
+			w.psVerCount = existing.PatchSetCount
+		}
+		works = append(works, w)
+	}
+
+	// Fetch required PatchSets concurrently with a bounded 6-worker pool.
+	{
+		psSem := make(chan struct{}, 6)
+		var psWG sync.WaitGroup
+		for i := range works {
+			if !works[i].needPatchSets {
+				continue
+			}
+			psWG.Add(1)
+			go func(idx int) {
+				defer psWG.Done()
+				psSem <- struct{}{}
+				defer func() { <-psSem }()
+				mr := works[idx].mr
+				patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, ident.OrgID, fallbackStr(mr.RepoID, mr.RepoPath), mr.LocalID)
+				fromPS, toPS := resolveLatestPatchSetPair(patchSets)
+				works[idx].fromPS = fromPS
+				works[idx].toPS = toPS
+				works[idx].psVerCount = countSourcePatchSetVersions(patchSets, toPS)
+			}(i)
+		}
+		psWG.Wait()
+	}
+
+	for _, w := range works {
+		mr := w.mr
+		existing := w.existing
+		manualOpinion := w.manualOpinion
+		fromPS := w.fromPS
+		toPS := w.toPS
+		psVerCount := w.psVerCount
 
 		if existing != nil {
 			prevToPS := existing.ToPatchSetBizID
@@ -844,14 +902,11 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		}
 	}
 
-	// Reconcile existing open/queued/awaiting reviews that are no longer in the open assigned list (e.g. merged/closed).
-	// Cap per-poll reconciliation calls and skip already-merged/closed or manual-audit records to avoid N+1 API chatter.
-	allExisting, _ := m.store.ListCodeReviews(ctx, 100)
-	reconciled := 0
-	for _, ex := range allExisting {
-		if reconciled >= 8 {
-			break
-		}
+	// Reconcile existing open/queued/awaiting/rejected reviews that are no longer in the open assigned list (e.g. merged/closed).
+	// ListCodeReviews(500) hits Store's write-through cache (<15µs), paired with a persistent round-robin cursor so MRs #9+ never starve.
+	allActive, _ := m.store.ListCodeReviews(ctx, 500)
+	reconcileCands := make([]domain.CodeReviewItem, 0, len(allActive))
+	for _, ex := range allActive {
 		if ex.Status == domain.CRStatusClosed || ex.Status == domain.CRStatusPassed || ex.Status == domain.CRStatusSkipped || ex.Status == domain.CRStatusManualTaken {
 			continue
 		}
@@ -865,7 +920,30 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		if seenOpenKeys[k] {
 			continue
 		}
-		reconciled++
+		reconcileCands = append(reconcileCands, ex)
+	}
+	sort.Slice(reconcileCands, func(i, j int) bool { return reconcileCands[i].ID < reconcileCands[j].ID })
+	const maxReconcilePerPoll = 8
+	var batch []domain.CodeReviewItem
+	if len(reconcileCands) > 0 {
+		m.mu.Lock()
+		start := m.reconcileCursor
+		if start < 0 || start >= len(reconcileCands) {
+			start = 0
+		}
+		take := min(maxReconcilePerPoll, len(reconcileCands))
+		batch = make([]domain.CodeReviewItem, 0, take)
+		for i := 0; i < take; i++ {
+			batch = append(batch, reconcileCands[(start+i)%len(reconcileCands)])
+		}
+		m.reconcileCursor = (start + take) % len(reconcileCands)
+		m.mu.Unlock()
+	} else {
+		m.mu.Lock()
+		m.reconcileCursor = 0
+		m.mu.Unlock()
+	}
+	for _, ex := range batch {
 		org := fallbackStr(ex.OrgID, ident.OrgID)
 		repo := fallbackStr(ex.RepoID, ex.RepoPath)
 		det, dErr := m.codeup.GetMRDetail(ctx, cfg, org, repo, ex.LocalID)
@@ -1361,6 +1439,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		return
 	}
 	syncCoord := m.activeSyncCoord()
+	var crLeaseMu sync.Mutex
 	var activeCRLeaseTok *domain.SyncLeaseToken
 	currentCRLeaseName := ""
 	if syncCoord != nil {
@@ -1371,11 +1450,49 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 			return
 		}
 		activeCRLeaseTok = tok
+		leaseRenewCtx, stopLeaseRenew := context.WithCancel(ctx)
+		renewInterval := m.leaseRenewInterval
+		if renewInterval <= 0 {
+			renewInterval = 60 * time.Second
+		}
+		go func() {
+			ticker := time.NewTicker(renewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-leaseRenewCtx.Done():
+					return
+				case <-ticker.C:
+					crLeaseMu.Lock()
+					if activeCRLeaseTok == nil {
+						crLeaseMu.Unlock()
+						continue
+					}
+					tokCopy := *activeCRLeaseTok
+					crLeaseMu.Unlock()
+					rCtx, rCancel := context.WithTimeout(leaseRenewCtx, 10*time.Second)
+					rErr := syncCoord.RenewLease(rCtx, &tokCopy, 5*time.Minute)
+					rCancel()
+					if rErr == nil {
+						crLeaseMu.Lock()
+						if activeCRLeaseTok != nil && activeCRLeaseTok.LogicalName == tokCopy.LogicalName {
+							*activeCRLeaseTok = tokCopy
+						}
+						crLeaseMu.Unlock()
+					}
+				}
+			}
+		}()
 		defer func() {
-			if activeCRLeaseTok != nil {
+			stopLeaseRenew()
+			crLeaseMu.Lock()
+			tokToRelease := activeCRLeaseTok
+			activeCRLeaseTok = nil
+			crLeaseMu.Unlock()
+			if tokToRelease != nil {
 				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer rCancel()
-				_ = syncCoord.ReleaseLease(rCtx, activeCRLeaseTok)
+				_ = syncCoord.ReleaseLease(rCtx, tokToRelease)
 			}
 		}()
 	}
@@ -1497,13 +1614,16 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 			if !won2 || lErr2 != nil {
 				return
 			}
-			if activeCRLeaseTok != nil {
-				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = syncCoord.ReleaseLease(rCtx, activeCRLeaseTok)
-				rCancel()
-			}
+			crLeaseMu.Lock()
+			oldTok := activeCRLeaseTok
 			activeCRLeaseTok = tok2
 			currentCRLeaseName = nextLeaseName
+			crLeaseMu.Unlock()
+			if oldTok != nil {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = syncCoord.ReleaseLease(rCtx, oldTok)
+				rCancel()
+			}
 		}
 	}
 

@@ -53,7 +53,7 @@ function isRunningStatus(st?: SplitJobStatus): boolean {
   return st === 'queued' || st === 'preparing' || st === 'analyzing' || st === 'applying';
 }
 
-export function SplitWorkbenchScreen({
+export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   theme,
   tasks,
   splitJobs,
@@ -731,7 +731,7 @@ export function SplitWorkbenchScreen({
       />
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   root: { flex: 1 },

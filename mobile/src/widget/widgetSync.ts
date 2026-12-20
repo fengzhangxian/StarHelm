@@ -1,5 +1,6 @@
-import type { ConnectClient } from '../transport/client';
-import type { MobileTaskDetail, MobileTaskSummary, MobileWidgetAttachment, TaskStatus } from '../types';
+import type { ConnectClient } from '../transport/client.ts';
+import type { MobileOfflineOpInput, OfflineMailboxClient } from '../transport/mailboxSync.ts';
+import type { MobileTaskDetail, MobileTaskSummary, MobileWidgetAttachment, TaskStatus } from '../types.ts';
 import { getDynamicStatutoryDays } from '../utils/lunar.ts';
 
 function getAsyncStorage(): { getItem(k: string): Promise<string | null>; setItem(k: string, v: string): Promise<void> } | null {
@@ -41,6 +42,8 @@ export interface SyncWidgetOptions {
   online?: boolean;
   callPreviewRpc?: WidgetPreviewRPCCall | null;
   holidays?: Record<string, 'off' | 'work'>;
+  force?: boolean;
+  bridgeOverride?: StarHelmWidgetBridgeAPI | null;
 }
 
 export interface WidgetImageRef {
@@ -58,6 +61,7 @@ export interface OfflineTaskDraft {
   startAt?: string;
   due?: string;
   priority: number;
+  pinned?: boolean;
   dispatchAfter?: boolean;
   stationId?: string;
   createdAt: number;
@@ -593,17 +597,26 @@ export function applyImageCacheToWidgetItems(
   });
 }
 
+let memoizedThumbDir: string | null | undefined = undefined;
+let legacyThumbsCleaned = false;
+
 async function getWidgetThumbDir(fs: ExpoFSCompat): Promise<string | null> {
+  if (memoizedThumbDir !== undefined) return memoizedThumbDir;
   const base = fs.cacheDirectory;
-  if (!base || typeof fs.makeDirectoryAsync !== 'function') return null;
+  if (!base || typeof fs.makeDirectoryAsync !== 'function') {
+    memoizedThumbDir = null;
+    return null;
+  }
   const prefix = base.endsWith('/') ? base : `${base}/`;
   const dir = `${prefix}widget_imgs_hd/`;
   try {
     await fs.makeDirectoryAsync(dir, { intermediates: true });
-    // Clean up legacy 360px low-res thumbnail cache once in background
-    if (typeof fs.deleteAsync === 'function') {
+    // Clean up legacy 360px low-res thumbnail cache once per process in background
+    if (!legacyThumbsCleaned && typeof fs.deleteAsync === 'function') {
+      legacyThumbsCleaned = true;
       void fs.deleteAsync(`${prefix}widget_thumbs/`, { idempotent: true }).catch(() => {});
     }
+    memoizedThumbDir = dir;
     return dir;
   } catch {
     return null;
@@ -667,17 +680,50 @@ async function collectCachedWidgetThumbs(
 ): Promise<{ cache: Record<string, string>; missing: WidgetImageRef[] }> {
   const cache: Record<string, string> = {};
   const missing: WidgetImageRef[] = [];
+  const unresolved: Array<{ ref: WidgetImageRef; fileName: string; fileUri: string }> = [];
+
   for (const ref of refs) {
-    const fileUri = `${dir}${stableThumbHash(ref.src)}.jpg`;
-    let exists = false;
-    if (widgetThumbMemCache.get(ref.src) === fileUri && typeof fs.getInfoAsync === 'function') {
-      try {
-        const info = await fs.getInfoAsync(fileUri);
-        exists = Boolean(info?.exists && (info.size === undefined || info.size > 0));
-      } catch {
-        exists = false;
+    const fileName = `${stableThumbHash(ref.src)}.jpg`;
+    const fileUri = `${dir}${fileName}`;
+    if (widgetThumbMemCache.get(ref.src) === fileUri) {
+      for (const k of ref.keys) cache[k] = fileUri;
+    } else {
+      unresolved.push({ ref, fileName, fileUri });
+    }
+  }
+
+  if (unresolved.length === 0) {
+    return { cache, missing };
+  }
+
+  // Replace N serial getInfoAsync IPCs with 1 readDirectoryAsync -> Set lookup!
+  let dirFiles: Set<string> | null = null;
+  if (typeof fs.readDirectoryAsync === 'function') {
+    try {
+      const names = await fs.readDirectoryAsync(dir);
+      dirFiles = new Set(names);
+    } catch {
+      dirFiles = null;
+    }
+  }
+
+  if (dirFiles !== null) {
+    for (const { ref, fileName, fileUri } of unresolved) {
+      if (dirFiles.has(fileName)) {
+        widgetThumbMemCache.set(ref.src, fileUri);
+        for (const k of ref.keys) cache[k] = fileUri;
+      } else {
+        widgetThumbMemCache.delete(ref.src);
+        missing.push(ref);
       }
-    } else if (typeof fs.getInfoAsync === 'function') {
+    }
+    return { cache, missing };
+  }
+
+  // Fallback when readDirectoryAsync is unavailable
+  for (const { ref, fileUri } of unresolved) {
+    let exists = false;
+    if (typeof fs.getInfoAsync === 'function') {
       try {
         const info = await fs.getInfoAsync(fileUri);
         exists = Boolean(info?.exists && (info.size === undefined || info.size > 0));
@@ -727,20 +773,68 @@ async function fetchSingleWidgetThumb(
   return res?.dataUrl || '';
 }
 
+let lastPushedWidgetPayloadHash = '';
+let lastPushedStationsHash = '';
+
+export function resetWidgetSyncDedupCache(): void {
+  lastPushedWidgetPayloadHash = '';
+  lastPushedStationsHash = '';
+  memoizedThumbDir = undefined;
+  legacyThumbsCleaned = false;
+  widgetThumbMemCache.clear();
+}
+
+function canonicalizeRecord(rec: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!rec) return undefined;
+  const keys = Object.keys(rec);
+  if (keys.length === 0) return undefined;
+  keys.sort();
+  const out: Record<string, string> = {};
+  for (const k of keys) out[k] = rec[k];
+  return out;
+}
+
+function serializeWidgetPayloadWithHash(
+  tasks: WidgetTaskItem[],
+  imageCache: Record<string, string>,
+  holidays?: Record<string, 'off' | 'work'>,
+): { hash: string; json: string } {
+  const canonCache = canonicalizeRecord(imageCache) || {};
+  const canonHolidays = canonicalizeRecord(holidays);
+  const json = JSON.stringify({
+    tasks,
+    imageCache: canonCache,
+    ...(canonHolidays ? { holidays: canonHolidays } : {}),
+  });
+  return {
+    hash: `${json.length.toString(16)}_${stableThumbHash(json)}`,
+    json,
+  };
+}
+
+export function computeWidgetPayloadHash(
+  tasks: WidgetTaskItem[],
+  imageCache: Record<string, string>,
+  holidays?: Record<string, 'off' | 'work'>,
+): string {
+  return serializeWidgetPayloadWithHash(tasks, imageCache, holidays).hash;
+}
+
 async function pushWidgetTasksAndCache(
   bridge: StarHelmWidgetBridgeAPI,
   payload: WidgetTaskItem[],
   imageCache: Record<string, string>,
   holidays?: Record<string, 'off' | 'work'>,
-): Promise<void> {
+  force = false,
+): Promise<boolean> {
   const patched = applyImageCacheToWidgetItems(payload, imageCache);
-  await bridge.updateTasks(
-    JSON.stringify({
-      tasks: patched,
-      imageCache,
-      ...(holidays && Object.keys(holidays).length > 0 ? { holidays } : {}),
-    }),
-  );
+  const { hash: nextHash, json } = serializeWidgetPayloadWithHash(patched, imageCache, holidays);
+  if (!force && nextHash === lastPushedWidgetPayloadHash) {
+    return false;
+  }
+  await bridge.updateTasks(json);
+  lastPushedWidgetPayloadHash = nextHash;
+  return true;
 }
 
 export async function syncTasksToHomeWidget(
@@ -748,34 +842,47 @@ export async function syncTasksToHomeWidget(
   stations?: WidgetStationOption[],
   opts?: SyncWidgetOptions,
 ): Promise<void> {
-  const bridge = getNativeBridge();
+  const bridge = opts?.bridgeOverride !== undefined ? opts.bridgeOverride : getNativeBridge();
   if (!bridge) return;
   const syncSeq = ++widgetThumbPushSeq;
   try {
     const offlineDrafts = await loadOfflineTaskQueue();
-    const seenIds = new Set(tasks.map(t => t.id));
-    const merged: MobileTaskSummary[] = [...tasks];
-    for (const d of offlineDrafts) {
-      if (!d?.id || seenIds.has(d.id)) continue;
-      seenIds.add(d.id);
-      merged.unshift({
-        id: d.id,
-        syncKey: d.syncKey || `local:mob_${d.id}`,
-        title: d.title,
-        description: d.description || '',
-        status: 'inbox',
-        source: 'local',
-        sourceLabel: '离线暂存',
-        startAt: d.startAt || undefined,
-        dueAt: d.due || undefined,
-        priority: d.priority || 0,
-        updatedAt: new Date(d.createdAt || Date.now()).toISOString(),
-        createdAt: new Date(d.createdAt || Date.now()).toISOString(),
-      });
+    let merged: MobileTaskSummary[];
+    if (offlineDrafts.length === 0) {
+      merged = tasks;
+    } else {
+      const seenIds = new Set(tasks.map(t => t.id));
+      const draftSummaries: MobileTaskSummary[] = [];
+      for (const d of offlineDrafts) {
+        if (!d?.id || seenIds.has(d.id)) continue;
+        seenIds.add(d.id);
+        const createdIso = new Date(d.createdAt || Date.now()).toISOString();
+        draftSummaries.push({
+          id: d.id,
+          syncKey: d.syncKey || `local:mob_${d.id}`,
+          title: d.title,
+          description: d.description || '',
+          status: 'inbox',
+          source: 'local',
+          sourceLabel: '离线暂存',
+          startAt: d.startAt || undefined,
+          dueAt: d.due || undefined,
+          priority: d.priority || 0,
+          pinned: Boolean(d.pinned),
+          updatedAt: createdIso,
+          createdAt: createdIso,
+        });
+      }
+      draftSummaries.reverse();
+      merged = draftSummaries.length > 0 ? [...draftSummaries, ...tasks] : tasks;
     }
     const payload = projectWidgetItems(merged);
     const refs = extractWidgetImageRefs(payload);
-    const fs = getExpoFileSystem();
+    const effectiveHolidays =
+      opts?.holidays && Object.keys(opts.holidays).length > 0 ? opts.holidays : getDynamicStatutoryDays();
+
+    // Fast path: when there are no image refs, check hash & push without touching FileSystem at all
+    const fs = refs.length > 0 ? getExpoFileSystem() : null;
     const thumbDir = fs && refs.length > 0 ? await getWidgetThumbDir(fs) : null;
 
     let initialCache: Record<string, string> = {};
@@ -786,16 +893,18 @@ export async function syncTasksToHomeWidget(
       missingRefs = checked.missing;
     }
 
-    const effectiveHolidays =
-      opts?.holidays && Object.keys(opts.holidays).length > 0 ? opts.holidays : getDynamicStatutoryDays();
-
-    // Write immediate widget payload first (non-blocking)
-    await pushWidgetTasksAndCache(bridge, payload, initialCache, effectiveHolidays);
+    // Write immediate widget payload first (deduplicated by deterministic content hash unless forced)
+    await pushWidgetTasksAndCache(bridge, payload, initialCache, effectiveHolidays, Boolean(opts?.force));
     if (Array.isArray(stations) && typeof bridge.updateStations === 'function') {
       const compactStations = stations
         .filter(s => s && s.id)
         .map(s => ({ id: String(s.id), name: String(s.name || s.id), ready: Boolean(s.ready) }));
-      await bridge.updateStations(JSON.stringify(compactStations));
+      const stationsJson = JSON.stringify(compactStations);
+      const stationsHash = `${stationsJson.length.toString(16)}_${stableThumbHash(stationsJson)}`;
+      if (opts?.force || stationsHash !== lastPushedStationsHash) {
+        await bridge.updateStations(stationsJson);
+        lastPushedStationsHash = stationsHash;
+      }
     }
 
     // Background best-effort thumbnail pre-caching when online (or materializing large inline data URLs)
@@ -846,6 +955,13 @@ export async function syncTasksToHomeWidget(
             // because the user may have checked off a task on the home widget while thumbnails downloaded!
             if (typeof bridge.updateImageCache === 'function') {
               await bridge.updateImageCache(JSON.stringify(updatedCache)).catch(() => {});
+              if (syncSeq === widgetThumbPushSeq) {
+                lastPushedWidgetPayloadHash = computeWidgetPayloadHash(
+                  applyImageCacheToWidgetItems(payload, updatedCache),
+                  updatedCache,
+                  effectiveHolidays,
+                );
+              }
             }
           }
         })();
@@ -870,20 +986,106 @@ export async function loadOfflineTaskQueue(): Promise<OfflineTaskDraft[]> {
 }
 
 export async function enqueueOfflineTask(draft: Omit<OfflineTaskDraft, 'id' | 'createdAt'>): Promise<OfflineTaskDraft> {
-  const cur = await loadOfflineTaskQueue();
-  const id = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const entry: OfflineTaskDraft = {
-    ...draft,
-    id,
-    syncKey: String(draft.syncKey || '').trim() || `local:mob_${id}`,
-    createdAt: Date.now(),
+  return withWidgetQueueLock(async () => {
+    const cur = await loadOfflineTaskQueue();
+    const id = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const entry: OfflineTaskDraft = {
+      ...draft,
+      id,
+      syncKey: String(draft.syncKey || '').trim() || `local:mob_${id}`,
+      createdAt: Date.now(),
+    };
+    const storage = getAsyncStorage();
+    if (storage) await storage.setItem(KEY_OFFLINE_CREATES, JSON.stringify([...cur, entry]));
+    return entry;
+  });
+}
+
+interface LocalDraftFoldPatch {
+  title?: string;
+  description?: string;
+  startAt?: string;
+  due?: string;
+  priority?: number;
+  togglePinCount: number;
+  dispatchAfter?: boolean;
+  stationId?: string;
+}
+
+function foldActionOntoDraft(
+  act: PendingWidgetAction,
+  cancelledOfflineIds: Set<string>,
+  draftFoldMap: Map<string, LocalDraftFoldPatch>,
+): void {
+  const tid = act.taskId;
+  if (!tid) return;
+  if (act.action === 'complete' || act.action === 'shelve') {
+    cancelledOfflineIds.add(tid);
+    return;
+  }
+  if (act.action === 'reopen') {
+    cancelledOfflineIds.delete(tid);
+    return;
+  }
+  const cur: LocalDraftFoldPatch = draftFoldMap.get(tid) || { togglePinCount: 0 };
+  if (act.action === 'edit_task') {
+    const p = act.payload || {};
+    if (p.title !== undefined) cur.title = p.title;
+    if (p.description !== undefined) cur.description = p.description;
+    if (p.startAt !== undefined) cur.startAt = p.startAt;
+    if (p.due !== undefined) cur.due = p.due;
+    if (p.priority !== undefined) cur.priority = p.priority;
+    draftFoldMap.set(tid, cur);
+  } else if (act.action === 'toggle_pin') {
+    cur.togglePinCount += 1;
+    draftFoldMap.set(tid, cur);
+  } else if (act.action === 'dispatch') {
+    cur.dispatchAfter = true;
+    if (act.stationId) cur.stationId = act.stationId;
+    draftFoldMap.set(tid, cur);
+  }
+}
+
+function applyDraftFoldPatch(
+  item: OfflineTaskDraft,
+  fold?: LocalDraftFoldPatch,
+): {
+  title: string;
+  description: string;
+  startAt: string;
+  due: string;
+  priority: number;
+  pinned: boolean;
+  dispatchAfter: boolean;
+  stationId?: string;
+} {
+  const togglePin = Boolean(fold && fold.togglePinCount % 2 === 1);
+  return {
+    title: fold?.title !== undefined ? fold.title : item.title,
+    description: fold?.description !== undefined ? fold.description : item.description || '',
+    startAt: fold?.startAt !== undefined ? fold.startAt : item.startAt || '',
+    due: fold?.due !== undefined ? fold.due : item.due || '',
+    priority: fold?.priority !== undefined ? fold.priority : item.priority || 0,
+    pinned: Boolean(item.pinned) !== togglePin,
+    dispatchAfter: Boolean(item.dispatchAfter || fold?.dispatchAfter),
+    stationId: fold?.stationId || item.stationId,
   };
-  const storage = getAsyncStorage();
-  if (storage) await storage.setItem(KEY_OFFLINE_CREATES, JSON.stringify([...cur, entry]));
-  return entry;
 }
 
 // Single-flight + dirty-rerun lock prevents concurrent double-drains from creating duplicate desktop tasks.
+let widgetQueueLockTail: Promise<void> = Promise.resolve();
+function withWidgetQueueLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = widgetQueueLockTail;
+  let release!: () => void;
+  widgetQueueLockTail = new Promise<void>(r => {
+    release = r;
+  });
+  return prev
+    .catch(() => {})
+    .then(fn)
+    .finally(release);
+}
+
 let drainInFlight: Promise<{ syncedCompletions: number; syncedCreates: number; syncedActions: number }> | null = null;
 let drainDirty = false;
 
@@ -891,13 +1093,25 @@ export async function drainWidgetAndOfflineQueues(
   client: Pick<ConnectClient, 'call'>,
   defaultStationId?: string,
   bridgeOverride?: StarHelmWidgetBridgeAPI | null,
+  offlineQueueOverride?: {
+    load: () => Promise<OfflineTaskDraft[]>;
+    save: (next: OfflineTaskDraft[]) => Promise<void>;
+  },
 ): Promise<{ syncedCompletions: number; syncedCreates: number; syncedActions: number }> {
   if (drainInFlight) {
     drainDirty = true;
     return drainInFlight;
   }
 
-  const run = (async () => {
+  const loadQueue = offlineQueueOverride ? offlineQueueOverride.load : loadOfflineTaskQueue;
+  const saveQueue = offlineQueueOverride
+    ? offlineQueueOverride.save
+    : async (next: OfflineTaskDraft[]) => {
+        const storage = getAsyncStorage();
+        if (storage) await storage.setItem(KEY_OFFLINE_CREATES, JSON.stringify(next));
+      };
+
+  const run = withWidgetQueueLock(async () => {
     let totalCompletions = 0;
     let totalCreates = 0;
     let totalActions = 0;
@@ -905,6 +1119,10 @@ export async function drainWidgetAndOfflineQueues(
     do {
       drainDirty = false;
       const cancelledOfflineIds = new Set<string>();
+      const draftFoldMap = new Map<string, LocalDraftFoldPatch>();
+      const draftActionKeysByDraftId = new Map<string, string[]>();
+      let allLoadedActionsCount = 0;
+      const immediateDoneActionKeys: string[] = [];
 
       // 1. Drain offline widget actions recorded by the Android home screen widgets & floating popups
       const bridge = bridgeOverride !== undefined ? bridgeOverride : getNativeBridge();
@@ -913,8 +1131,8 @@ export async function drainWidgetAndOfflineQueues(
           const raw = await bridge.getPendingActions();
           const parsed = JSON.parse(raw || '[]');
           const actions: PendingWidgetAction[] = Array.isArray(parsed) ? parsed : [];
+          allLoadedActionsCount = actions.length;
           if (actions.length > 0) {
-            const doneKeys: string[] = [];
             for (const act of actions) {
               if (!act?.action) continue;
               const actionKey = act.id || act.taskId;
@@ -924,7 +1142,7 @@ export async function drainWidgetAndOfflineQueues(
               if (act.action === 'postpone_overdue') {
                 try {
                   await client.call('mobile.postponeOverdue', {}, { idempotent: true, timeoutMs: 12000 });
-                  if (actionKey) doneKeys.push(actionKey);
+                  if (actionKey) immediateDoneActionKeys.push(actionKey);
                   totalActions++;
                 } catch {
                   // Retry next sync
@@ -934,14 +1152,15 @@ export async function drainWidgetAndOfflineQueues(
 
               if (!act.taskId) continue;
 
-              // If user acted on a local offline_* or widget_* draft before it was synced:
+              // If user acted on a local offline_* or widget_* draft before it was synced,
+              // fold edit_task / toggle_pin / dispatch (and cancel/reopen) onto the queued draft!
               if (isLocalDraft) {
-                if (act.action === 'complete' || act.action === 'shelve') {
-                  cancelledOfflineIds.add(act.taskId);
-                } else if (act.action === 'reopen') {
-                  cancelledOfflineIds.delete(act.taskId);
+                foldActionOntoDraft(act, cancelledOfflineIds, draftFoldMap);
+                if (actionKey) {
+                  const list = draftActionKeysByDraftId.get(act.taskId) || [];
+                  list.push(actionKey);
+                  draftActionKeysByDraftId.set(act.taskId, list);
                 }
-                if (actionKey) doneKeys.push(actionKey);
                 continue;
               }
 
@@ -956,7 +1175,7 @@ export async function drainWidgetAndOfflineQueues(
                       { taskId: act.taskId, ...syncKeyPart, syncRemote: true },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 15000 },
                     );
-                    if (actionKey) doneKeys.push(actionKey);
+                    if (actionKey) immediateDoneActionKeys.push(actionKey);
                     totalCompletions++;
                     totalActions++;
                     break;
@@ -967,7 +1186,7 @@ export async function drainWidgetAndOfflineQueues(
                       { taskId: act.taskId, ...syncKeyPart },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
                     );
-                    if (actionKey) doneKeys.push(actionKey);
+                    if (actionKey) immediateDoneActionKeys.push(actionKey);
                     totalActions++;
                     break;
                   }
@@ -977,7 +1196,7 @@ export async function drainWidgetAndOfflineQueues(
                       { taskId: act.taskId, ...syncKeyPart },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
                     );
-                    if (actionKey) doneKeys.push(actionKey);
+                    if (actionKey) immediateDoneActionKeys.push(actionKey);
                     totalActions++;
                     break;
                   }
@@ -987,7 +1206,7 @@ export async function drainWidgetAndOfflineQueues(
                       { taskId: act.taskId, ...syncKeyPart, reason: act.payload?.reason || '小组件搁置' },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 10000 },
                     );
-                    if (actionKey) doneKeys.push(actionKey);
+                    if (actionKey) immediateDoneActionKeys.push(actionKey);
                     totalActions++;
                     break;
                   }
@@ -1002,7 +1221,7 @@ export async function drainWidgetAndOfflineQueues(
                       { taskId: act.taskId, ...syncKeyPart, stationId: targetStation },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 12000 },
                     );
-                    if (actionKey) doneKeys.push(actionKey);
+                    if (actionKey) immediateDoneActionKeys.push(actionKey);
                     totalActions++;
                     break;
                   }
@@ -1035,12 +1254,12 @@ export async function drainWidgetAndOfflineQueues(
                       },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 15000 },
                     );
-                    if (actionKey) doneKeys.push(actionKey);
+                    if (actionKey) immediateDoneActionKeys.push(actionKey);
                     totalActions++;
                     break;
                   }
                   default: {
-                    if (actionKey) doneKeys.push(actionKey);
+                    if (actionKey) immediateDoneActionKeys.push(actionKey);
                     break;
                   }
                 }
@@ -1050,15 +1269,8 @@ export async function drainWidgetAndOfflineQueues(
                 // Only discard "not found" after a 5-minute grace period so a temporary failover to a
                 // peer host that hasn't synced the task yet never silently drops a completion action.
                 if (/不存在|not found/i.test(msg) && ageMs > 5 * 60 * 1000) {
-                  if (actionKey) doneKeys.push(actionKey);
+                  if (actionKey) immediateDoneActionKeys.push(actionKey);
                 }
-              }
-            }
-            if (doneKeys.length > 0) {
-              if (typeof bridge.removePendingActions === 'function') {
-                await bridge.removePendingActions(JSON.stringify(doneKeys));
-              } else if (doneKeys.length === actions.length) {
-                await bridge.clearPendingActions();
               }
             }
           }
@@ -1066,6 +1278,62 @@ export async function drainWidgetAndOfflineQueues(
           // Ignore bridge read failures
         }
       }
+
+      const knownDraftIds = new Set<string>();
+      const resolvedDraftIds = new Set<string>();
+
+      const createDraftOnHost = async (item: OfflineTaskDraft): Promise<boolean> => {
+        knownDraftIds.add(item.id);
+        if (cancelledOfflineIds.has(item.id)) {
+          resolvedDraftIds.add(item.id);
+          return true;
+        }
+        const effective = applyDraftFoldPatch(item, draftFoldMap.get(item.id));
+        const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
+        const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
+          'mobile.createTask',
+          {
+            title: effective.title,
+            description: effective.description,
+            startAt: effective.startAt,
+            due: effective.due,
+            priority: effective.priority,
+            syncKey: deterministicSyncKey,
+          },
+          { idempotent: true, clientRequestId: item.id, timeoutMs: 12000 },
+        );
+        const tid = res?.task?.id || res?.id;
+        const resolvedSyncKey = String(res?.task?.syncKey || deterministicSyncKey).trim();
+        if (effective.pinned && (tid || resolvedSyncKey)) {
+          await client
+            .call(
+              'mobile.togglePinTask',
+              {
+                ...(tid ? { taskId: tid } : {}),
+                ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
+              },
+              { idempotent: true, clientRequestId: `${item.id}:pin`, timeoutMs: 10000 },
+            )
+            .catch(() => {});
+        }
+        const dispatchSt = effective.stationId || defaultStationId;
+        if (effective.dispatchAfter && (tid || resolvedSyncKey) && dispatchSt) {
+          await client
+            .call(
+              'mobile.dispatchTask',
+              {
+                ...(tid ? { taskId: tid } : {}),
+                ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
+                stationId: dispatchSt,
+              },
+              { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
+            )
+            .catch(() => {});
+        }
+        resolvedDraftIds.add(item.id);
+        totalCreates++;
+        return true;
+      };
 
       // 1b. Drain tasks created from the native Android floating home-screen Quick-Add overlay
       if (bridge && typeof bridge.getPendingCreates === 'function') {
@@ -1077,44 +1345,12 @@ export async function drainWidgetAndOfflineQueues(
             const doneCreateIds: string[] = [];
             for (const item of nativeCreates) {
               if (!item?.id || !item?.title) continue;
-              if (cancelledOfflineIds.has(item.id)) {
-                doneCreateIds.push(item.id);
-                continue;
-              }
               try {
-                const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
-                const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
-                  'mobile.createTask',
-                  {
-                    title: item.title,
-                    description: item.description || '',
-                    startAt: item.startAt || '',
-                    due: item.due || '',
-                    priority: item.priority || 0,
-                    syncKey: deterministicSyncKey,
-                  },
-                  { idempotent: true, clientRequestId: item.id, timeoutMs: 12000 },
-                );
-                const tid = res?.task?.id || res?.id;
-                const dispatchSyncKey = String(res?.task?.syncKey || deterministicSyncKey).trim();
-                const dispatchSt = item.stationId || defaultStationId;
-                if (item.dispatchAfter && (tid || dispatchSyncKey) && dispatchSt) {
-                  await client
-                    .call(
-                      'mobile.dispatchTask',
-                      {
-                        ...(tid ? { taskId: tid } : {}),
-                        ...(dispatchSyncKey ? { syncKey: dispatchSyncKey } : {}),
-                        stationId: dispatchSt,
-                      },
-                      { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
-                    )
-                    .catch(() => {});
+                if (await createDraftOnHost(item)) {
+                  doneCreateIds.push(item.id);
                 }
-                doneCreateIds.push(item.id);
-                totalCreates++;
               } catch {
-                // Keep failed item for next sync
+                // Keep failed item (and its folded actions) for next sync
               }
             }
             if (doneCreateIds.length > 0 && typeof bridge.removePendingCreates === 'function') {
@@ -1127,59 +1363,50 @@ export async function drainWidgetAndOfflineQueues(
       }
 
       // 2. Drain offline quick-add tasks saved while host PC was unreachable
-      const queued = await loadOfflineTaskQueue();
+      const queued = await loadQueue();
       if (queued.length > 0) {
         const processedIds = new Set<string>(cancelledOfflineIds);
         for (const item of queued) {
-          if (cancelledOfflineIds.has(item.id)) continue;
           try {
-            const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
-            const res = await client.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
-              'mobile.createTask',
-              {
-                title: item.title,
-                description: item.description,
-                startAt: item.startAt || '',
-                due: item.due || '',
-                priority: item.priority || 0,
-                syncKey: deterministicSyncKey,
-              },
-              { idempotent: true, clientRequestId: item.id, timeoutMs: 12000 },
-            );
-            const tid = res?.task?.id || res?.id;
-            const dispatchSyncKey = String(res?.task?.syncKey || deterministicSyncKey).trim();
-            const dispatchSt = item.stationId || defaultStationId;
-            if (item.dispatchAfter && (tid || dispatchSyncKey) && dispatchSt) {
-              await client
-                .call(
-                  'mobile.dispatchTask',
-                  {
-                    ...(tid ? { taskId: tid } : {}),
-                    ...(dispatchSyncKey ? { syncKey: dispatchSyncKey } : {}),
-                    stationId: dispatchSt,
-                  },
-                  { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
-                )
-                .catch(() => {});
+            if (await createDraftOnHost(item)) {
+              processedIds.add(item.id);
             }
-            processedIds.add(item.id);
-            totalCreates++;
           } catch {
-            // Keep failed item for next reconnect
+            // Keep failed item (and its folded actions) for next reconnect
           }
         }
         if (processedIds.size > 0) {
           // Re-read latest queue before filtering so tasks added mid-drain are NEVER overwritten!
-          const latest = await loadOfflineTaskQueue();
+          const latest = await loadQueue();
           const remaining = latest.filter(x => !processedIds.has(x.id));
-          const storage = getAsyncStorage();
-          if (storage) await storage.setItem(KEY_OFFLINE_CREATES, JSON.stringify(remaining));
+          await saveQueue(remaining);
+        }
+      }
+
+      // 3. Remove all completed non-draft actions + folded actions for resolved or already-gone drafts
+      if (bridge && allLoadedActionsCount > 0) {
+        const allDoneKeys = [...immediateDoneActionKeys];
+        for (const [draftId, keys] of draftActionKeysByDraftId.entries()) {
+          if (resolvedDraftIds.has(draftId) || !knownDraftIds.has(draftId)) {
+            allDoneKeys.push(...keys);
+          }
+        }
+        if (allDoneKeys.length > 0) {
+          try {
+            if (typeof bridge.removePendingActions === 'function') {
+              await bridge.removePendingActions(JSON.stringify(allDoneKeys));
+            } else if (allDoneKeys.length >= allLoadedActionsCount) {
+              await bridge.clearPendingActions();
+            }
+          } catch {
+            // Ignore cleanup errors
+          }
         }
       }
     } while (drainDirty);
 
     return { syncedCompletions: totalCompletions, syncedCreates: totalCreates, syncedActions: totalActions };
-  })();
+  });
 
   drainInFlight = run;
   try {
@@ -1187,4 +1414,317 @@ export async function drainWidgetAndOfflineQueues(
   } finally {
     drainInFlight = null;
   }
+}
+
+export interface DrainToOfflineMailboxOptions {
+  bridgeOverride?: StarHelmWidgetBridgeAPI | null;
+  cachedTasks?: ReadonlyArray<
+    Pick<MobileTaskSummary, 'id' | 'syncKey' | 'pinned'> & Partial<Pick<MobileTaskSummary, 'dueAt' | 'status'>>
+  > | null;
+  defaultStationId?: string;
+  onDispatchFollowup?: (params: { syncKey: string; stationId?: string; clientRequestId: string }) => Promise<void>;
+}
+
+/**
+ * Drains native widget pending creates & actions directly into the blind OfflineMailboxClient
+ * when ALL desktop hosts in the Sync Space are offline, clearing drained items cleanly
+ * BEFORE pulling fresh snapshots. Shares a single-flight lock with `drainWidgetAndOfflineQueues`.
+ */
+export async function drainWidgetQueuesToOfflineMailbox(
+  mailbox: Pick<OfflineMailboxClient, 'quickCreateTaskOffline' | 'appendMobileOps'>,
+  opts?: DrainToOfflineMailboxOptions,
+): Promise<{ uploadedCreates: number; uploadedActions: number }> {
+  return withWidgetQueueLock(async () => {
+    const bridge = opts?.bridgeOverride !== undefined ? opts.bridgeOverride : getNativeBridge();
+    if (!bridge) return { uploadedCreates: 0, uploadedActions: 0 };
+
+    let uploadedCreates = 0;
+    let uploadedActions = 0;
+
+    let actions: PendingWidgetAction[] = [];
+    try {
+      const raw = await bridge.getPendingActions();
+      const parsed = JSON.parse(raw || '[]');
+      if (Array.isArray(parsed)) actions = parsed;
+    } catch {
+      actions = [];
+    }
+
+    let nativeCreates: OfflineTaskDraft[] = [];
+    if (typeof bridge.getPendingCreates === 'function') {
+      try {
+        const rawCreates = await bridge.getPendingCreates();
+        const parsedCreates = JSON.parse(rawCreates || '[]');
+        if (Array.isArray(parsedCreates)) nativeCreates = parsedCreates;
+      } catch {
+        nativeCreates = [];
+      }
+    }
+
+    const cancelledOfflineIds = new Set<string>();
+    const draftFoldMap = new Map<string, LocalDraftFoldPatch>();
+    const draftActionKeysByDraftId = new Map<string, string[]>();
+    const nonDraftActions: PendingWidgetAction[] = [];
+
+    for (const act of actions) {
+      if (!act?.action) continue;
+      const actionKey = act.id || act.taskId;
+      const isLocalDraft =
+        Boolean(act.taskId) && (act.taskId.startsWith('offline_') || act.taskId.startsWith('widget_'));
+      if (isLocalDraft) {
+        foldActionOntoDraft(act, cancelledOfflineIds, draftFoldMap);
+        if (actionKey) {
+          const list = draftActionKeysByDraftId.get(act.taskId) || [];
+          list.push(actionKey);
+          draftActionKeysByDraftId.set(act.taskId, list);
+        }
+      } else {
+        nonDraftActions.push(act);
+      }
+    }
+
+    // 1. Drain native widget quick-add drafts to mailbox
+    const knownDraftIds = new Set<string>();
+    const resolvedDraftIds = new Set<string>();
+    const doneCreateIds: string[] = [];
+
+    for (const item of nativeCreates) {
+      if (!item?.id || !item?.title) continue;
+      knownDraftIds.add(item.id);
+      if (cancelledOfflineIds.has(item.id)) {
+        resolvedDraftIds.add(item.id);
+        doneCreateIds.push(item.id);
+        continue;
+      }
+      try {
+        const effective = applyDraftFoldPatch(item, draftFoldMap.get(item.id));
+        const deterministicSyncKey = String(item.syncKey || '').trim() || `local:mob_${item.id}`;
+        await mailbox.quickCreateTaskOffline({
+          title: effective.title,
+          description: effective.description,
+          startAt: effective.startAt || undefined,
+          dueAt: effective.due || undefined,
+          priority: effective.priority,
+          pinned: effective.pinned ? true : undefined,
+          entityKey: deterministicSyncKey,
+          clientRequestId: item.id,
+          sourceLabel: '离线信箱',
+        });
+        if (effective.dispatchAfter && opts?.onDispatchFollowup) {
+          await opts
+            .onDispatchFollowup({
+              syncKey: deterministicSyncKey,
+              stationId: effective.stationId || opts.defaultStationId,
+              clientRequestId: `${item.id}:dispatch`,
+            })
+            .catch(() => {});
+        }
+        resolvedDraftIds.add(item.id);
+        doneCreateIds.push(item.id);
+        uploadedCreates++;
+      } catch {
+        // Keep item for retry
+      }
+    }
+
+    if (doneCreateIds.length > 0 && typeof bridge.removePendingCreates === 'function') {
+      await bridge.removePendingCreates(JSON.stringify(doneCreateIds)).catch(() => {});
+    }
+
+    // 2. Drain ledger widget actions (complete, reopen, shelve, toggle_pin, edit_task, postpone_overdue, dispatch)
+    const cachedById = new Map<
+      string,
+      Pick<MobileTaskSummary, 'id' | 'syncKey' | 'pinned'> & Partial<Pick<MobileTaskSummary, 'dueAt' | 'status'>>
+    >();
+    const cachedBySyncKey = new Map<
+      string,
+      Pick<MobileTaskSummary, 'id' | 'syncKey' | 'pinned'> & Partial<Pick<MobileTaskSummary, 'dueAt' | 'status'>>
+    >();
+    for (const t of opts?.cachedTasks || []) {
+      if (t?.id) cachedById.set(t.id, t);
+      if (t?.syncKey) cachedBySyncKey.set(t.syncKey, t);
+    }
+    const pinnedState = new Map<string, boolean>();
+    const opsToUpload: MobileOfflineOpInput[] = [];
+    const uploadedActionKeys: string[] = [];
+    const doneActionKeys: string[] = [];
+
+    for (const act of nonDraftActions) {
+      const actionKey = act.id || act.taskId;
+      const nowMs = typeof act.at === 'number' && act.at > 0 ? act.at : Date.now();
+
+      if (act.action === 'postpone_overdue') {
+        if (!Array.isArray(opts?.cachedTasks)) {
+          continue;
+        }
+        const nowDate = new Date(nowMs);
+        const todayYmd = formatLocalYMD(nowDate);
+        let overdueCount = 0;
+        for (const t of opts.cachedTasks) {
+          const sk = String(t?.syncKey || '').trim();
+          if (!sk) continue;
+          const st = String(t.status || '');
+          if (st === 'done' || st === 'cancelled' || st === 'shelved' || st === 'archived') continue;
+          const meta = parseDueMeta(t.dueAt, nowDate);
+          if (!meta || !meta.overdue) continue;
+          const nextDue = meta.hasTime
+            ? `${todayYmd} ${pad2(meta.date.getHours())}:${pad2(meta.date.getMinutes())}`
+            : todayYmd;
+          opsToUpload.push({
+            entityType: 'task',
+            entityKey: sk,
+            field: 'due_at',
+            opKind: 'set',
+            value: nextDue,
+            nowMs,
+          });
+          overdueCount++;
+        }
+        if (overdueCount > 0 && actionKey) {
+          uploadedActionKeys.push(actionKey);
+        }
+        continue;
+      }
+
+      if (!act.taskId) continue;
+
+      const cached = cachedById.get(act.taskId) || (act.syncKey ? cachedBySyncKey.get(act.syncKey) : undefined);
+      const syncKey = String(act.syncKey || cached?.syncKey || '').trim();
+      if (!syncKey) continue;
+
+      if (act.action === 'dispatch') {
+        if (opts?.onDispatchFollowup) {
+          try {
+            await opts.onDispatchFollowup({
+              syncKey,
+              stationId: act.stationId || opts.defaultStationId,
+              clientRequestId: actionKey ? `widget:${actionKey}:dispatch` : `${syncKey}:dispatch`,
+            });
+            if (actionKey) doneActionKeys.push(actionKey);
+            uploadedActions++;
+          } catch {
+            // Keep dispatch action for retry
+          }
+        }
+        continue;
+      }
+
+      let emitted = false;
+
+      switch (act.action) {
+        case 'complete':
+          opsToUpload.push({
+            entityType: 'task',
+            entityKey: syncKey,
+            field: 'lifecycle_bundle',
+            opKind: 'set',
+            value: { st: 'done' },
+            nowMs,
+          });
+          emitted = true;
+          break;
+        case 'reopen':
+          opsToUpload.push({
+            entityType: 'task',
+            entityKey: syncKey,
+            field: 'lifecycle_bundle',
+            opKind: 'set',
+            value: { st: 'inbox' },
+            nowMs,
+          });
+          emitted = true;
+          break;
+        case 'shelve':
+          opsToUpload.push({
+            entityType: 'task',
+            entityKey: syncKey,
+            field: 'lifecycle_bundle',
+            opKind: 'set',
+            value: { st: 'shelved', shelveReason: act.payload?.reason || '小组件搁置' },
+            nowMs,
+          });
+          emitted = true;
+          break;
+        case 'toggle_pin': {
+          const curPinned = pinnedState.has(syncKey) ? pinnedState.get(syncKey)! : Boolean(cached?.pinned);
+          const nextPinned = !curPinned;
+          pinnedState.set(syncKey, nextPinned);
+          opsToUpload.push({
+            entityType: 'task',
+            entityKey: syncKey,
+            field: 'pinned',
+            opKind: 'set',
+            value: nextPinned,
+            nowMs,
+          });
+          emitted = true;
+          break;
+        }
+        case 'edit_task': {
+          const p = act.payload || {};
+          if (p.title !== undefined) {
+            opsToUpload.push({ entityType: 'task', entityKey: syncKey, field: 'title', opKind: 'set', value: p.title, nowMs });
+            emitted = true;
+          }
+          if (p.description !== undefined) {
+            opsToUpload.push({ entityType: 'task', entityKey: syncKey, field: 'description', opKind: 'set', value: p.description, nowMs });
+            emitted = true;
+          }
+          if (p.startAt !== undefined) {
+            opsToUpload.push({ entityType: 'task', entityKey: syncKey, field: 'start_at', opKind: 'set', value: p.startAt, nowMs });
+            emitted = true;
+          }
+          if (p.due !== undefined) {
+            opsToUpload.push({ entityType: 'task', entityKey: syncKey, field: 'due_at', opKind: 'set', value: p.due, nowMs });
+            emitted = true;
+          }
+          if (p.priority !== undefined) {
+            opsToUpload.push({ entityType: 'task', entityKey: syncKey, field: 'priority', opKind: 'set', value: p.priority, nowMs });
+            emitted = true;
+          }
+          break;
+        }
+      }
+      if (emitted && actionKey) {
+        uploadedActionKeys.push(actionKey);
+      }
+    }
+
+    if (opsToUpload.length > 0) {
+      try {
+        await mailbox.appendMobileOps(opsToUpload);
+        doneActionKeys.push(...uploadedActionKeys);
+        uploadedActions += uploadedActionKeys.length;
+      } catch {
+        // Keep actions for retry
+      }
+    }
+
+    for (const [draftId, keys] of draftActionKeysByDraftId.entries()) {
+      // Never wipe pending actions targeting JS-side `offline_*` drafts (stored in AsyncStorage, not bridge.getPendingCreates)
+      if (draftId.startsWith('offline_')) {
+        if (resolvedDraftIds.has(draftId)) {
+          doneActionKeys.push(...keys);
+        }
+        continue;
+      }
+      if (resolvedDraftIds.has(draftId) || !knownDraftIds.has(draftId)) {
+        doneActionKeys.push(...keys);
+      }
+    }
+
+    if (doneActionKeys.length > 0) {
+      try {
+        if (typeof bridge.removePendingActions === 'function') {
+          await bridge.removePendingActions(JSON.stringify(doneActionKeys));
+        } else if (doneActionKeys.length >= actions.length) {
+          await bridge.clearPendingActions();
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    return { uploadedCreates, uploadedActions };
+  });
 }
