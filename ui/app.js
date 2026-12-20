@@ -434,7 +434,7 @@
     bindSafeBackdropDismiss(layer, () => activeConfirmDialog?.settle(false));
     return layer;
   }
-  function openConfirmDialog({ title = '确认操作', body = '', confirmText = '确定', cancelText = '取消', danger = false } = {}) {
+  function openConfirmDialog({ title = '确认操作', body = '', message = '', confirmText = '确定', cancelText = '取消', danger = false, tone = '' } = {}) {
     if (activeConfirmDialog) {
       activeConfirmDialog.settle(false);
     }
@@ -444,12 +444,15 @@
     const cancelBtn = layer.querySelector('#shConfirmCancel');
     const okBtn = layer.querySelector('#shConfirmOk');
     const closeBtn = layer.querySelector('#shConfirmClose');
+    const resolvedBody = body || message || '';
+    const normTone = String(tone || '').trim().toLowerCase();
+    const isDanger = Boolean(danger || normTone === 'danger' || normTone === 'warn' || normTone === 'warning');
     if (titleEl) titleEl.textContent = String(title || '确认操作');
-    if (bodyEl) bodyEl.textContent = String(body || '');
+    if (bodyEl) bodyEl.textContent = String(resolvedBody);
     if (cancelBtn) cancelBtn.textContent = String(cancelText || '取消');
     if (okBtn) {
       okBtn.textContent = String(confirmText || '确定');
-      okBtn.className = danger ? 'btn danger' : 'btn primary';
+      okBtn.className = isDanger ? 'btn danger' : 'btn primary';
     }
     return new Promise(resolve => {
       let settled = false;

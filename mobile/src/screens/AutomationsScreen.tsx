@@ -488,8 +488,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
     setEditorOpen(true);
   };
 
-  const busyRuleIdRef = useRef(busyRuleId);
-  busyRuleIdRef.current = busyRuleId;
+  const busyRuleIdRef = useRef<string | null>(null);
 
   const handleOpenEdit = useCallback((rule: AutomationRule) => {
     Haptics.selectionAsync().catch(() => {});
@@ -501,12 +500,14 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
   const handleToggle = useCallback(
     (rule: AutomationRule, nextEnabled: boolean) => {
       if (!online || busyRuleIdRef.current) return;
+      busyRuleIdRef.current = rule.id;
       setBusyRuleId(rule.id);
       void onToggleRule(rule.id, nextEnabled)
         .catch(e => {
           Alert.alert('切换状态失败', e instanceof Error ? e.message : String(e));
         })
         .finally(() => {
+          busyRuleIdRef.current = null;
           setBusyRuleId(null);
         });
     },
@@ -516,6 +517,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
   const handleRunNow = useCallback(
     (rule: AutomationRule) => {
       if (!online || busyRuleIdRef.current) return;
+      busyRuleIdRef.current = rule.id;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       setBusyRuleId(rule.id);
       void onRunRuleNow(rule.id)
@@ -527,6 +529,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
           Alert.alert('立即运行失败', e instanceof Error ? e.message : String(e));
         })
         .finally(() => {
+          busyRuleIdRef.current = null;
           setBusyRuleId(null);
         });
     },

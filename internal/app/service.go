@@ -77,8 +77,13 @@ type Service struct {
 	holidaysCache        map[string]string
 	holidaysLoaded       bool
 	holidaysVersion      atomic.Uint64
-	remoteDiscoverMissMu sync.Mutex
-	remoteDiscoverMiss   map[string]time.Time
+	remoteDiscoverMissMu     sync.Mutex
+	remoteDiscoverMiss       map[string]time.Time
+	remoteScreenPersistMu    sync.Mutex
+	remoteScreenPersistState map[string]*remoteScreenPersistEntry
+	remoteScreenFetchCounter atomic.Uint64
+	remoteScreenPersistWG    sync.WaitGroup
+	shutdownCtx              context.Context
 }
 
 func widgetPeerDigest(syncStatus *domain.SyncStatus, selfHostID, selfHostName string, peers []domain.SyncPeerProfile) string {
@@ -2509,6 +2514,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			MimeType   string `json:"mimeType"`
 			DataBase64 string `json:"dataBase64"`
 			BlobSHA256 string `json:"blobSha256"`
+			SizeBytes  int64  `json:"sizeBytes"`
 			DeliverNow bool   `json:"deliverNow"`
 			Lean       bool   `json:"lean"`
 		}
@@ -2516,15 +2522,33 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok && isRemoteTaskActiveOrDeliver(remote, p.DeliverNow) {
-			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.attachBytes", map[string]any{
-				"taskId":     remote.TaskID,
-				"syncKey":    remote.SyncKey,
-				"name":       p.Name,
-				"mimeType":   p.MimeType,
-				"dataBase64": p.DataBase64,
-				"blobSha256": p.BlobSHA256,
-				"deliverNow": p.DeliverNow,
-			}, 30*time.Second)
+			var resp connectproto.MobileRPCResponse
+			var err error
+			if strings.TrimSpace(p.DataBase64) != "" {
+				rawBytes, dErr := decodeAttachmentBase64(p.DataBase64)
+				if dErr != nil {
+					return nil, fmt.Errorf("附件数据解码失败: %w", dErr)
+				}
+				resp, _, err = s.pushAttachmentBytesToRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, p.Name, p.MimeType, rawBytes, p.BlobSHA256, p.DeliverNow, 30*time.Second)
+			} else if cleanSHA := strings.ToLower(strings.TrimSpace(p.BlobSHA256)); cleanSHA != "" {
+				if !isValidSHA256Hex(cleanSHA) {
+					return nil, errors.New("附件 blobSha256 格式无效")
+				}
+				if p.SizeBytes > maxPeerBlobAttachBytes {
+					return nil, fmt.Errorf("文件「%s」（%.1f MB）超过跨机传输 20MB 上限，请先点击「接管到本机」或使用较小文件", fallbackNonEmpty(strings.TrimSpace(p.Name), "附件"), float64(p.SizeBytes)/(1024*1024))
+				}
+				resp, err = s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.attachBytes", map[string]any{
+					"taskId":     remote.TaskID,
+					"syncKey":    remote.SyncKey,
+					"name":       p.Name,
+					"mimeType":   p.MimeType,
+					"blobSha256": cleanSHA,
+					"sizeBytes":  p.SizeBytes,
+					"deliverNow": p.DeliverNow,
+				}, 30*time.Second)
+			} else {
+				return nil, errors.New("附件内容为空")
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -2542,24 +2566,56 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				"remoteHostName": remote.OwnerName,
 			}, nil
 		}
-		existingAtt, skipped, dErr := s.dedupeOrMaterializeLocalAttachment(ctx, p.TaskID, p.Name, p.MimeType, p.DataBase64, p.BlobSHA256, p.DeliverNow)
-		if dErr != nil {
-			return nil, dErr
-		}
-		if skipped {
-			if p.Lean {
-				return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath}), nil
+		resolvedDataB64 := p.DataBase64
+		resolvedBlobSHA := strings.ToLower(strings.TrimSpace(p.BlobSHA256))
+		if strings.TrimSpace(resolvedDataB64) == "" && resolvedBlobSHA != "" {
+			if existingAtt, skipped, dErr := s.dedupeOrMaterializeLocalAttachment(ctx, p.TaskID, p.Name, p.MimeType, "", resolvedBlobSHA, p.DeliverNow); dErr != nil {
+				return nil, dErr
+			} else if skipped {
+				if p.Lean {
+					return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath}), nil
+				}
+				snap, _ := s.sched.Snapshot(ctx)
+				return map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath, "snapshot": snap}, nil
 			}
-			snap, _ := s.sched.Snapshot(ctx)
-			return map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath, "snapshot": snap}, nil
+			blobData, dlErr := s.downloadVerifiedAttachmentBlob(ctx, resolvedBlobSHA, p.SizeBytes)
+			if dlErr != nil {
+				return nil, dlErr
+			}
+			if existingAtt, skipped, dErr := s.dedupeOrMaterializeLocalAttachmentBytes(ctx, p.TaskID, p.Name, p.MimeType, blobData, resolvedBlobSHA, p.DeliverNow); dErr != nil {
+				return nil, dErr
+			} else if skipped {
+				if p.Lean {
+					return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath}), nil
+				}
+				snap, _ := s.sched.Snapshot(ctx)
+				return map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath, "snapshot": snap}, nil
+			}
+			resolvedDataB64 = base64.StdEncoding.EncodeToString(blobData)
+		} else {
+			existingAtt, skipped, dErr := s.dedupeOrMaterializeLocalAttachment(ctx, p.TaskID, p.Name, p.MimeType, resolvedDataB64, resolvedBlobSHA, p.DeliverNow)
+			if dErr != nil {
+				return nil, dErr
+			}
+			if skipped {
+				if p.Lean {
+					return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath}), nil
+				}
+				snap, _ := s.sched.Snapshot(ctx)
+				return map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath, "snapshot": snap}, nil
+			}
 		}
 		att, err := s.sched.AttachBytes(ctx, p.TaskID, domain.AttachmentInput{
 			Name:       p.Name,
 			MimeType:   p.MimeType,
-			DataBase64: p.DataBase64,
+			DataBase64: resolvedDataB64,
 		}, p.DeliverNow)
 		if err != nil {
 			return nil, err
+		}
+		if resolvedBlobSHA != "" && !strings.EqualFold(strings.TrimSpace(att.BlobSHA256), resolvedBlobSHA) && s.store != nil {
+			att.BlobSHA256 = resolvedBlobSHA
+			_ = s.store.SaveAttachment(ctx, att)
 		}
 		if p.Lean {
 			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": att, "storedPath": att.StoredPath}), nil
@@ -4052,14 +4108,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if nm == "" {
 				nm = "note.txt"
 			}
-			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.attachBytes", map[string]any{
-				"taskId":     remote.TaskID,
-				"syncKey":    remote.SyncKey,
-				"name":       nm,
-				"mimeType":   "text/plain; charset=utf-8",
-				"dataBase64": base64.StdEncoding.EncodeToString([]byte(p.Content)),
-				"deliverNow": true,
-			}, 25*time.Second)
+			resp, _, err := s.pushAttachmentBytesToRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, nm, "text/plain; charset=utf-8", []byte(p.Content), "", true, 25*time.Second)
 			if err != nil {
 				return nil, err
 			}
@@ -6305,6 +6354,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		stationID := domain.StationID(strings.TrimSpace(p.StationID))
 		// Pre-validate attachments (count, size, base64 integrity) BEFORE any disk/DB mutation!
 		validAtts := make([]domain.AttachmentInput, 0, len(p.Attachments))
+		validAttBytes := make([][]byte, 0, len(p.Attachments))
 		const maxPreflightAttCount = 20
 		const maxPreflightAttSingle = 20 << 20
 		const maxPreflightAttTotal = 25 << 20
@@ -6317,13 +6367,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			if len(validAtts) >= maxPreflightAttCount {
 				return nil, fmt.Errorf("单次最多附加 %d 个参考文件或图片", maxPreflightAttCount)
 			}
-			if idx := strings.Index(b64, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(b64[:idx]), "data:") {
-				b64 = b64[idx+1:]
-			}
-			decoded, dErr := base64.StdEncoding.DecodeString(b64)
-			if dErr != nil {
-				decoded, dErr = base64.RawStdEncoding.DecodeString(b64)
-			}
+			decoded, dErr := decodeAttachmentBase64(b64)
 			if dErr != nil {
 				return nil, fmt.Errorf("附件「%s」解码失败：%w", att.Name, dErr)
 			}
@@ -6338,6 +6382,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, errors.New("本次参考附件总大小超过 25MB 上限")
 			}
 			validAtts = append(validAtts, att)
+			validAttBytes = append(validAttBytes, decoded)
 		}
 		req := domain.DispatchRequest{
 			TaskIDs:           cleanIDs,
@@ -6393,16 +6438,29 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 						attachTargets = cleanIDs
 						attachSKs = syncKeys
 					}
+					uploadedBlobSHAs := make([]string, len(validAtts))
 					for i, tid := range attachTargets {
-						for _, att := range validAtts {
-							if _, aErr := s.callRemoteOwnerAction(pfCtx, targetHostID, "peer.attachBytes", map[string]any{
-								"taskId":     tid,
-								"syncKey":    attachSKs[i],
-								"name":       att.Name,
-								"mimeType":   att.MimeType,
-								"dataBase64": att.DataBase64,
-								"deliverNow": false,
-							}, 30*time.Second); aErr != nil {
+						for attIdx, att := range validAtts {
+							rawBytes := validAttBytes[attIdx]
+							var aErr error
+							if uploadedBlobSHAs[attIdx] != "" {
+								_, aErr = s.callRemoteOwnerAction(pfCtx, targetHostID, "peer.attachBytes", map[string]any{
+									"taskId":     tid,
+									"syncKey":    attachSKs[i],
+									"name":       att.Name,
+									"mimeType":   att.MimeType,
+									"blobSha256": uploadedBlobSHAs[attIdx],
+									"sizeBytes":  int64(len(rawBytes)),
+									"deliverNow": false,
+								}, 30*time.Second)
+							} else {
+								var usedBlobSHA string
+								_, usedBlobSHA, aErr = s.pushAttachmentBytesToRemotePeer(pfCtx, targetHostID, tid, attachSKs[i], att.Name, att.MimeType, rawBytes, "", false, 30*time.Second)
+								if aErr == nil && usedBlobSHA != "" && int64(len(rawBytes)) > maxPeerDirectAttachBytes {
+									uploadedBlobSHAs[attIdx] = usedBlobSHA
+								}
+							}
+							if aErr != nil {
 								return nil, fmt.Errorf("附加参考文件「%s」到远端主机失败：%w", att.Name, aErr)
 							}
 						}

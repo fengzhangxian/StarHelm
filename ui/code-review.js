@@ -63,6 +63,7 @@
     dirtyDrafts: {}, // id -> { summary, findings }
     diffCache: {},   // cacheKey -> diffPreview string (bounded LRU, cap 16)
     diffLoadingKey: '',
+    diffError: {},   // cacheKey -> string
     diffExpanded: {}, // id -> true when showing > DIFF_INITIAL_LINES
     diffFileCache: {}, // itemKey::filePath -> { filePath, oldPath, newFile, deleted, renamed, added, deletedLines, diff, validLines } (bounded LRU, cap 40)
     parsedDiffCache: {}, // fKey::len -> parsed diff line descriptors (bounded LRU, cap 40)
@@ -428,14 +429,23 @@
     if (getCachedDiff(item) !== null) return;
     if (S.diffLoadingKey === key) return;
     S.diffLoadingKey = key;
+    delete S.diffError[key];
     updateDetailDOM();
     try {
       const res = await C()?.callBackend?.('getCodeReview', { id: item.id });
       const full = res?.item;
-      const text = typeof full?.diffPreview === 'string' ? full.diffPreview : '';
+      if (!full) {
+        throw new Error('未返回评审 Diff 数据');
+      }
+      const text = typeof full.diffPreview === 'string' ? full.diffPreview : '';
+      delete S.diffError[key];
       lruSet(S.diffCache, key, text, DIFF_CACHE_CAP);
-    } catch (_) {
-      lruSet(S.diffCache, key, '', DIFF_CACHE_CAP);
+    } catch (err) {
+      const humanize = window.StarHelmCore?.humanizeErrorText;
+      const msg = typeof humanize === 'function'
+        ? humanize(err)
+        : ((err && err.message) ? String(err.message) : '加载 Diff 失败');
+      S.diffError[key] = msg || '加载 Diff 失败';
     } finally {
       if (S.diffLoadingKey === key) S.diffLoadingKey = '';
       if (isPanelActive() && S.detailTab === 'diff' && S.selectedId === item.id) {
@@ -1108,6 +1118,11 @@
       if (S.diffLoadingKey === key) {
         return '<div class="cr-empty-sub">正在加载完整 Diff…</div>';
       }
+      if (S.diffError[key]) {
+        const humanize = window.StarHelmCore?.humanizeErrorText;
+        const errDisplay = typeof humanize === 'function' ? humanize(S.diffError[key]) : S.diffError[key];
+        return `<div class="cr-empty-sub">加载 Diff 失败：${esc(errDisplay)} <button type="button" class="btn sm-mini-btn" style="margin-left:8px" data-cr-retry-diff="1">重试</button></div>`;
+      }
       return '<div class="cr-empty-sub">正在准备 Diff…</div>';
     }
     if (!String(diffText).trim()) {
@@ -1769,7 +1784,7 @@
             ensureFileDiffLoaded(sel, fp);
           }
         }
-      } else if (getCachedDiff(sel) === null) {
+      } else if (getCachedDiff(sel) === null && !S.diffError[diffCacheKey(sel)]) {
         ensureDiffLoaded(sel);
       }
     }
@@ -1961,7 +1976,7 @@
             ensureFileDiffLoaded(sel, fp);
           }
         }
-      } else if (getCachedDiff(sel) === null) {
+      } else if (getCachedDiff(sel) === null && !S.diffError[diffCacheKey(sel)]) {
         ensureDiffLoaded(sel);
       }
     }
@@ -2527,6 +2542,17 @@
           delete S.diffFileCache[fk];
           delete S.diffFileError[fk];
           ensureFileDiffLoaded(cur, fp);
+        }
+        return;
+      }
+      const retryDiff = t.closest('[data-cr-retry-diff]');
+      if (retryDiff) {
+        const cur = getSelectedItem();
+        if (cur) {
+          const key = diffCacheKey(cur);
+          delete S.diffCache[key];
+          delete S.diffError[key];
+          ensureDiffLoaded(cur);
         }
         return;
       }

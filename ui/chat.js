@@ -86,6 +86,7 @@
   const S = {
     loaded: false,
     sessions: [],
+    sessionsReqSeq: 0,
     activeId: '',
     detail: null, // { session, messages, running, streamingText, streamingEngine }
     detailReqSeq: 0,
@@ -316,8 +317,10 @@
   }
 
   async function loadSessions(selectFirstIfEmpty) {
+    const reqSeq = ++S.sessionsReqSeq;
     try {
       const list = await C().callBackend('listChatSessions', null);
+      if (reqSeq !== S.sessionsReqSeq) return;
       S.sessions = Array.isArray(list) ? list : [];
       S.loaded = true;
       if (S.activeId && !S.sessions.some(s => s.id === S.activeId)) {
@@ -1272,6 +1275,7 @@
     try {
       const updated = await C().callBackend('updateChatSession', { id: S.activeId, ...patch });
       if (updated?.id) {
+        S.sessionsReqSeq++;
         S.sessions = sortSessions(S.sessions.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
         if (S.detail?.session?.id === updated.id) S.detail.session = { ...S.detail.session, ...updated };
       }
@@ -1293,6 +1297,7 @@
     try {
       const updated = await C().callBackend('updateChatSession', { id, title });
       if (updated?.id) {
+        S.sessionsReqSeq++;
         S.sessions = sortSessions(S.sessions.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
         if (S.detail?.session?.id === updated.id) S.detail.session = { ...S.detail.session, ...updated };
       }
@@ -1363,6 +1368,7 @@
 
       if (res?.queued && res?.session?.id) {
         const nextSess = res.session;
+        S.sessionsReqSeq++;
         S.sessions = sortSessions(S.sessions.some(s => s.id === nextSess.id)
           ? S.sessions.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s))
           : [nextSess, ...S.sessions]);
@@ -1377,6 +1383,7 @@
 
       if (res?.session?.id) {
         const newSess = { ...res.session, running: !wantStop };
+        S.sessionsReqSeq++;
         const exists = S.sessions.some(s => s.id === newSess.id);
         S.sessions = sortSessions(exists
           ? S.sessions.map(s => (s.id === newSess.id ? { ...s, ...newSess } : s))
@@ -1427,6 +1434,7 @@
 
   function applyUpdatedQueuedSession(updatedSess) {
     if (!updatedSess?.id) return;
+    S.sessionsReqSeq++;
     S.sessions = sortSessions(S.sessions.map(s => (s.id === updatedSess.id ? { ...s, ...updatedSess } : s)));
     if (S.detail?.session?.id === updatedSess.id) {
       S.detail.session = { ...S.detail.session, ...updatedSess };
@@ -1527,6 +1535,7 @@
           streamingText: '',
           streamingEngine: '',
         };
+        S.sessionsReqSeq++;
         S.sessions = sortSessions(S.sessions.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s)));
         updateAllRegions();
       }
@@ -1598,6 +1607,7 @@
           streamingText: '',
           streamingEngine: '',
         };
+        S.sessionsReqSeq++;
         S.sessions = sortSessions(S.sessions.map(s => (s.id === res.session.id ? { ...s, ...res.session, running: true } : s)));
         updateAllRegions();
       }
@@ -1634,6 +1644,7 @@
           streamingText: '',
           streamingEngine: '',
         };
+        S.sessionsReqSeq++;
         S.sessions = sortSessions(S.sessions.map(s => (s.id === res.session.id ? { ...s, ...res.session, running: true } : s)));
         updateAllRegions();
       }
@@ -1959,9 +1970,28 @@
         const id = renBtn.dataset.chatRename;
         const hit = S.sessions.find(s => s.id === id);
         if (hit) {
-          S.activeId = id;
+          const switching = Boolean(id && id !== S.activeId);
+          if (switching) {
+            saveCurrentSessionDraft();
+            S.activeId = id;
+            S.editingMsgId = '';
+            S.editingQueuedId = '';
+            S.editingQueuedText = '';
+            S.qmDrag = null;
+            S.refPopOpen = false;
+            S.slashPopOpen = false;
+            S.pendingRefs = [];
+            revokeAttachments(S.pendingAttachments);
+            S.pendingAttachments = [];
+            syncTextareaValue(S.draftBySession[getDraftKey(id)] || '');
+          }
           S.renamingId = id;
-          await loadSessionDetail(id, false);
+          if (switching) {
+            updateAllRegions();
+            await loadSessionDetail(id, false);
+          } else if (S.detail?.session?.id !== id) {
+            await loadSessionDetail(id, false);
+          }
           updateHeaderInPlace();
           setTimeout(() => document.querySelector(`[data-chat-rename-input="${CSS.escape(id)}"]`)?.select(), 20);
         }
@@ -1996,6 +2026,8 @@
         delBtns.forEach(btn => { btn.disabled = true; });
         try {
           await C().callBackend('deleteChatSession', { id });
+          S.sessionsReqSeq++;
+          S.sessions = S.sessions.filter(s => s.id !== id);
           delete S.draftBySession[id];
           if (S.activeId === id) {
             S.activeId = '';

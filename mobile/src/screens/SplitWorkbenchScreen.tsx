@@ -402,6 +402,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   const [batchInspectCode, setBatchInspectCode] = useState(hasRepos);
   const userToggledInspectRef = useRef(false);
   const [launchingBatch, setLaunchingBatch] = useState(false);
+  const launchingBatchRef = useRef(false);
   const [busyJobIds, setBusyJobIds] = useState<Record<string, boolean>>({});
   const [clearingFinished, setClearingFinished] = useState(false);
 
@@ -520,17 +521,20 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   const allSelected =
     selectableUnsplitIds.length > 0 && visibleSelectedIds.length === selectableUnsplitIds.length;
 
-  const busyJobIdsRef = useRef(busyJobIds);
-  busyJobIdsRef.current = busyJobIds;
+  const busyJobIdsRef = useRef<Record<string, boolean>>({});
 
   const runJobAction = useCallback(async (taskId: string, label: string, fn: () => Promise<void>) => {
     if (!online || busyJobIdsRef.current[taskId]) return;
+    busyJobIdsRef.current = { ...busyJobIdsRef.current, [taskId]: true };
     setBusyJobIds(prev => ({ ...prev, [taskId]: true }));
     try {
       await fn();
     } catch (e) {
       Alert.alert(`${label}失败`, e instanceof Error ? e.message : String(e));
     } finally {
+      const nextRef = { ...busyJobIdsRef.current };
+      delete nextRef[taskId];
+      busyJobIdsRef.current = nextRef;
       setBusyJobIds(prev => {
         if (!prev[taskId]) return prev;
         const next = { ...prev };
@@ -588,7 +592,8 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   };
 
   const handleBatchLaunch = async () => {
-    if (!visibleSelectedIds.length || !online) return;
+    if (!visibleSelectedIds.length || !online || launchingBatchRef.current) return;
+    launchingBatchRef.current = true;
     setLaunchingBatch(true);
     try {
       const res = await onBatchStart(visibleSelectedIds, {
@@ -610,12 +615,14 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
     } catch (e) {
       Alert.alert('批量拆单启动失败', e instanceof Error ? e.message : String(e));
     } finally {
+      launchingBatchRef.current = false;
       setLaunchingBatch(false);
     }
   };
 
   const handleMergeLaunch = async () => {
-    if (visibleSelectedIds.length < 2 || !online || !onMergeStart) return;
+    if (visibleSelectedIds.length < 2 || !online || !onMergeStart || launchingBatchRef.current) return;
+    launchingBatchRef.current = true;
     setLaunchingBatch(true);
     try {
       const byId = new Map(tasks.map(t => [t.id, t]));
@@ -631,6 +638,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
     } catch (e) {
       Alert.alert('合并拆单启动失败', e instanceof Error ? e.message : String(e));
     } finally {
+      launchingBatchRef.current = false;
       setLaunchingBatch(false);
     }
   };

@@ -1373,6 +1373,24 @@ func (m *Manager) isCurrentRun(id string, gen uint64) bool {
 	return !m.closed && m.activeGen[id] == gen && !m.pendingRequeue[id]
 }
 
+// persistReviewIfActive writes item only while (id, gen) is still the active run and the row still exists
+// in the store, preventing DeleteReview / StopReview / DismissReview races from resurrecting or overwriting state.
+func (m *Manager) persistReviewIfActive(ctx context.Context, id string, gen uint64, item domain.CodeReviewItem) bool {
+	if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+		return false
+	}
+	existing, err := m.store.GetCodeReview(ctx, id)
+	if err != nil || existing == nil {
+		return false
+	}
+	if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+		return false
+	}
+	_ = m.store.UpsertCodeReview(ctx, item)
+	m.emitChanged(item.ID)
+	return true
+}
+
 func (m *Manager) pumpQueue() {
 	cfg, _ := m.store.LoadSettings(m.baseCtx)
 	maxConc := cfg.EffectiveCodeReviewConfig().MaxConcurrency
@@ -1515,11 +1533,9 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	item.StartedAt = &now
 	item.ErrorMsg = ""
 	item.UpdatedAt = now
-	if !m.isCurrentRun(id, gen) {
+	if !m.persistReviewIfActive(ctx, id, gen, *item) {
 		return
 	}
-	_ = m.store.UpsertCodeReview(ctx, *item)
-	m.emitChanged(item.ID)
 
 	var progMu sync.Mutex
 	lastProgEmit := time.Time{}
@@ -1544,8 +1560,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 			item.CompletedBatches = doneBatches
 		}
 		item.UpdatedAt = time.Now().UTC()
-		_ = m.store.UpsertCodeReview(ctx, *item)
-		m.emitChanged(item.ID)
+		m.persistReviewIfActive(ctx, id, gen, *item)
 	}
 
 	startAt := time.Now()
@@ -1561,8 +1576,9 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		item.ErrorMsg = msg
 		item.DurationMs = time.Since(startAt).Milliseconds()
 		item.UpdatedAt = time.Now().UTC()
-		_ = m.store.UpsertCodeReview(ctx, *item)
-		m.emitChanged(item.ID)
+		if !m.persistReviewIfActive(ctx, id, gen, *item) {
+			return
+		}
 		if m.notifyFn != nil {
 			m.notifyFn("代码评审失败", item.DisplayTitle+"："+truncateRunes(msg, 80))
 		}
@@ -1582,23 +1598,27 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		return
 	}
 	if item.TriggerSource != "manual" && (mr.State == "merged" || mr.State == "closed") {
+		if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+			return
+		}
 		item.MRState = mr.State
 		item.Status = domain.CRStatusClosed
 		item.WritebackNote = "评审开始前该 MR 已" + map[string]string{"merged": "合并", "closed": "关闭"}[mr.State] + "。"
 		item.UpdatedAt = time.Now().UTC()
-		_ = m.store.UpsertCodeReview(ctx, *item)
-		m.emitChanged(item.ID)
+		m.persistReviewIfActive(ctx, id, gen, *item)
 		return
 	}
 
 	// Re-check manual takeover before spending AI tokens.
 	if item.TriggerSource == "auto" {
 		if op := currentUserReviewerOpinion(mr.Reviewers, ident.UserID); op != "" {
+			if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+				return
+			}
 			item.Status = domain.CRStatusManualTaken
 			item.WritebackNote = fmt.Sprintf("检测到你已在云效手动评审（%s），自动跳过。", op)
 			item.UpdatedAt = time.Now().UTC()
-			_ = m.store.UpsertCodeReview(ctx, *item)
-			m.emitChanged(item.ID)
+			m.persistReviewIfActive(ctx, id, gen, *item)
 			return
 		}
 	}
@@ -1991,11 +2011,9 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		}
 	}
 
-	if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+	if !m.persistReviewIfActive(ctx, id, gen, *item) {
 		return
 	}
-	_ = m.store.UpsertCodeReview(ctx, *item)
-	m.emitChanged(item.ID)
 	if selfRequeue {
 		m.enqueue(item.ID)
 	}

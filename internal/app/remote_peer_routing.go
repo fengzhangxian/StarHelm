@@ -28,6 +28,24 @@ import (
 	"starhelm/internal/updater"
 )
 
+const (
+	// Keep direct inline peer.attachBytes payloads safely below connectproto.MaxHTTPBodyBytes (4 MiB)
+	// after double base64 wrapping (dataBase64 + EncryptedHTTPEnvelope.CiphertextB64 ≈ 1.78x).
+	maxPeerDirectAttachBytes = 2 * 1024 * 1024
+	// Larger attachments (2..20 MiB) are offloaded via Sync Space content-addressed encrypted blobs.
+	maxPeerBlobAttachBytes = 20 * 1024 * 1024
+)
+
+type remoteScreenPersistEntry struct {
+	writeMu     sync.Mutex
+	lastSeq     uint64
+	lastToken   uint64
+	lastHash    [32]byte
+	hasHash     bool
+	lastIndexed bool
+	lastUsedAt  time.Time
+}
+
 // remoteTaskOwner describes a remote same-space desktop peer that owns/executes a task.
 type remoteTaskOwner struct {
 	TaskID      string
@@ -1024,8 +1042,16 @@ func (s *Service) stageDispatchInlinePromptPathsForRemotePeer(
 						req.ReplaceExtraNotes = true
 					}
 				} else {
-					tk.ExtraNotes = rewritten
-					if sErr := s.store.SaveTask(ctx, *tk); sErr == nil {
+					origNotes := tk.ExtraNotes
+					notesUpdated := false
+					if _, uErr := s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
+						if cur == nil || cur.ExtraNotes == rewritten || cur.ExtraNotes != origNotes {
+							return false, nil
+						}
+						cur.ExtraNotes = rewritten
+						notesUpdated = true
+						return true, nil
+					}); uErr == nil && notesUpdated {
 						needPushRewrittenNotes = true
 					}
 					if strings.EqualFold(strings.TrimSpace(req.Strategy), "merge") {
@@ -1049,6 +1075,72 @@ func (s *Service) stageDispatchInlinePromptPathsForRemotePeer(
 	}
 }
 
+func decodeAttachmentBase64(raw string) ([]byte, error) {
+	clean := strings.TrimSpace(raw)
+	if idx := strings.Index(clean, ";base64,"); idx >= 0 {
+		clean = clean[idx+len(";base64,"):]
+	} else if idx := strings.Index(clean, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(clean[:idx]), "data:") {
+		clean = clean[idx+1:]
+	}
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return nil, nil
+	}
+	b, err := base64.StdEncoding.DecodeString(clean)
+	if err != nil {
+		b, err = base64.RawStdEncoding.DecodeString(clean)
+	}
+	return b, err
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) downloadVerifiedAttachmentBlob(ctx context.Context, blobSHA string, expectedSize int64) ([]byte, error) {
+	cleanSHA := strings.ToLower(strings.TrimSpace(blobSHA))
+	if !isValidSHA256Hex(cleanSHA) {
+		return nil, errors.New("附件 blobSha256 格式无效")
+	}
+	if expectedSize > maxPeerBlobAttachBytes {
+		return nil, fmt.Errorf("附件大小超过跨机传输 20MB 上限（%.1f MB）", float64(expectedSize)/(1024*1024))
+	}
+	syncEng := s.currentSyncEngine()
+	if syncEng == nil || !syncEng.IsEnabled() {
+		return nil, errors.New("同步空间未启用，无法下载跨机中转大附件")
+	}
+	dlCtx, dlCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer dlCancel()
+	data, err := syncEng.DownloadBlob(dlCtx, cleanSHA)
+	if err != nil {
+		return nil, fmt.Errorf("从同步空间下载附件失败：%w", err)
+	}
+	if len(data) == 0 {
+		return nil, errors.New("从同步空间下载的附件内容为空")
+	}
+	if int64(len(data)) > maxPeerBlobAttachBytes {
+		return nil, fmt.Errorf("从同步空间下载的附件超过 20MB 上限（当前 %.1f MB）", float64(len(data))/(1024*1024))
+	}
+	if expectedSize > 0 && int64(len(data)) != expectedSize {
+		return nil, fmt.Errorf("附件大小校验失败：期望 %d 字节，实际 %d 字节", expectedSize, len(data))
+	}
+	sum := sha256.Sum256(data)
+	gotSHA := hex.EncodeToString(sum[:])
+	if !strings.EqualFold(gotSHA, cleanSHA) {
+		return nil, fmt.Errorf("附件 SHA-256 校验失败：期望 %s，实际 %s", cleanSHA, gotSHA)
+	}
+	return data, nil
+}
+
 // dedupeOrMaterializeLocalAttachment checks whether taskID already has a matching attachment
 // (by non-empty BlobSHA256 or Name+SizeBytes) so peer.attachBytes / attachBytes never creates duplicates.
 // If the DB record exists from CRDT sync but its local file is missing, it materializes the bytes onto disk.
@@ -1057,24 +1149,28 @@ func (s *Service) dedupeOrMaterializeLocalAttachment(
 	taskID, name, mimeType, dataBase64, blobSHA string,
 	deliverNow bool,
 ) (domain.Attachment, bool, error) {
+	var decoded []byte
+	if strings.TrimSpace(dataBase64) != "" {
+		if b, dErr := decodeAttachmentBase64(dataBase64); dErr == nil {
+			decoded = b
+		}
+	}
+	return s.dedupeOrMaterializeLocalAttachmentBytes(ctx, taskID, name, mimeType, decoded, blobSHA, deliverNow)
+}
+
+func (s *Service) dedupeOrMaterializeLocalAttachmentBytes(
+	ctx context.Context,
+	taskID, name, mimeType string,
+	decoded []byte,
+	blobSHA string,
+	deliverNow bool,
+) (domain.Attachment, bool, error) {
 	if s == nil || s.store == nil || deliverNow || strings.TrimSpace(taskID) == "" {
 		return domain.Attachment{}, false, nil
 	}
 	existing, err := s.store.ListAttachments(ctx, taskID)
 	if err != nil || len(existing) == 0 {
 		return domain.Attachment{}, false, nil
-	}
-	cleanB64 := strings.TrimSpace(dataBase64)
-	if idx := strings.Index(cleanB64, ";base64,"); idx >= 0 {
-		cleanB64 = cleanB64[idx+len(";base64,"):]
-	}
-	var decoded []byte
-	if cleanB64 != "" {
-		if b, dErr := base64.StdEncoding.DecodeString(cleanB64); dErr == nil {
-			decoded = b
-		} else if b2, dErr2 := base64.RawStdEncoding.DecodeString(cleanB64); dErr2 == nil {
-			decoded = b2
-		}
 	}
 	rawSize := int64(len(decoded))
 	reqSHA := strings.ToLower(strings.TrimSpace(blobSHA))
@@ -1101,6 +1197,11 @@ func (s *Service) dedupeOrMaterializeLocalAttachment(
 				return domain.Attachment{}, false, mErr
 			}
 			return mat, true, nil
+		}
+		if len(decoded) == 0 {
+			// Local file is missing and caller hasn't supplied bytes yet (e.g. blobSha256-only request);
+			// return false so caller downloads & verifies the blob first.
+			return domain.Attachment{}, false, nil
 		}
 		return ex, true, nil
 	}
@@ -1561,7 +1662,10 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, 
 	type discoverHit struct {
 		hostID string
 		screen string
+		seq    uint64
+		live   bool
 	}
+	fetchToken := s.remoteScreenFetchCounter.Add(1)
 	pCtx, pCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer pCancel()
 
@@ -1587,7 +1691,7 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, 
 				return
 			}
 			select {
-			case hitCh <- discoverHit{hostID: targetHostID, screen: scr}:
+			case hitCh <- discoverHit{hostID: targetHostID, screen: scr, seq: extractUint64Field(mp, "seq"), live: live}:
 				pCancel()
 			default:
 			}
@@ -1639,7 +1743,11 @@ func (s *Service) resolveOrDiscoverRemoteTaskOwnerDetailed(ctx context.Context, 
 		return true, nil
 	})
 	if strings.TrimSpace(hit.screen) != "" {
-		_ = s.store.SaveTaskScreen(context.Background(), taskID, hit.screen)
+		live := hit.live
+		if !live && task != nil && (task.Status == domain.StatusRunning || task.Status == domain.StatusNeedsMe) {
+			live = true
+		}
+		s.persistRemoteTaskScreen(taskID, hit.screen, hit.seq, fetchToken, live)
 	}
 	s.emitStateChanged()
 
@@ -1767,10 +1875,150 @@ func (s *Service) normalizeRemoteTaskForLocalUI(ctx context.Context, localTaskID
 
 // getRemoteTaskScreen fetches live terminal output from the remote owner host, falling back cleanly
 // to the local persisted screen snapshot with remoteReachable=false when the owner host is offline.
+func extractUint64Field(mp map[string]any, key string) uint64 {
+	if mp == nil {
+		return 0
+	}
+	switch v := mp[key].(type) {
+	case float64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case uint64:
+		return v
+	case int64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case int:
+		if v > 0 {
+			return uint64(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return uint64(n)
+		}
+	}
+	return 0
+}
+
+func (s *Service) getRemoteScreenPersistEntry(taskID string) *remoteScreenPersistEntry {
+	now := time.Now()
+	s.remoteScreenPersistMu.Lock()
+	defer s.remoteScreenPersistMu.Unlock()
+	if s.remoteScreenPersistState == nil {
+		s.remoteScreenPersistState = make(map[string]*remoteScreenPersistEntry)
+	}
+	if len(s.remoteScreenPersistState) > 512 {
+		cutoff := now.Add(-1 * time.Hour)
+		for k, e := range s.remoteScreenPersistState {
+			if k != taskID && e.lastUsedAt.Before(cutoff) {
+				delete(s.remoteScreenPersistState, k)
+			}
+		}
+	}
+	entry := s.remoteScreenPersistState[taskID]
+	if entry == nil {
+		entry = &remoteScreenPersistEntry{}
+		s.remoteScreenPersistState[taskID] = entry
+	}
+	entry.lastUsedAt = now
+	return entry
+}
+
+// persistRemoteTaskScreen persists a remote peer's screen snapshot monotonically per task so a
+// slower/older response with a smaller seq (or earlier fetch token) can never overwrite newer
+// persisted screen content, and indexes FTS when the task is no longer live.
+func (s *Service) persistRemoteTaskScreen(taskID, screen string, seq, fetchToken uint64, live bool) bool {
+	taskID = strings.TrimSpace(taskID)
+	if s == nil || s.store == nil || taskID == "" || strings.TrimSpace(screen) == "" {
+		return false
+	}
+	entry := s.getRemoteScreenPersistEntry(taskID)
+	entry.writeMu.Lock()
+	defer entry.writeMu.Unlock()
+
+	if seq > 0 && entry.lastSeq > 0 {
+		if seq < entry.lastSeq {
+			return false
+		}
+		if seq == entry.lastSeq && fetchToken > 0 && entry.lastToken > 0 && fetchToken < entry.lastToken {
+			return false
+		}
+	} else {
+		if fetchToken > 0 && entry.lastToken > 0 && fetchToken < entry.lastToken {
+			return false
+		}
+		if seq == 0 && entry.lastSeq > 0 && (fetchToken == 0 || fetchToken < entry.lastToken) {
+			return false
+		}
+	}
+
+	screenHash := sha256.Sum256([]byte(screen))
+	sameHash := entry.hasHash && entry.lastHash == screenHash
+	needFTS := !live
+	if sameHash && (!needFTS || entry.lastIndexed) {
+		if seq > entry.lastSeq {
+			entry.lastSeq = seq
+		}
+		if fetchToken > entry.lastToken {
+			entry.lastToken = fetchToken
+		}
+		return false
+	}
+
+	baseCtx := context.Background()
+	if s.shutdownCtx != nil {
+		baseCtx = s.shutdownCtx
+	}
+	if baseCtx.Err() != nil {
+		return false
+	}
+	pCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+	defer cancel()
+
+	if !sameHash {
+		if err := s.store.SaveTaskScreen(pCtx, taskID, screen); err != nil {
+			return false
+		}
+		entry.lastHash = screenHash
+		entry.hasHash = true
+		entry.lastIndexed = false
+	}
+	if seq > entry.lastSeq {
+		entry.lastSeq = seq
+	}
+	if fetchToken > entry.lastToken {
+		entry.lastToken = fetchToken
+	}
+	if needFTS && !entry.lastIndexed {
+		if err := s.store.IndexTaskScreenFTS(pCtx, taskID); err == nil {
+			entry.lastIndexed = true
+		}
+	}
+	return true
+}
+
+func (s *Service) persistRemoteTaskScreenAsync(taskID, screen string, seq, fetchToken uint64, live bool) {
+	taskID = strings.TrimSpace(taskID)
+	if s == nil || s.store == nil || taskID == "" || strings.TrimSpace(screen) == "" {
+		return
+	}
+	if s.shutdownCtx != nil && s.shutdownCtx.Err() != nil {
+		return
+	}
+	s.remoteScreenPersistWG.Add(1)
+	go func() {
+		defer s.remoteScreenPersistWG.Done()
+		s.persistRemoteTaskScreen(taskID, screen, seq, fetchToken, live)
+	}()
+}
+
 func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwner) map[string]any {
 	rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
+	fetchToken := s.remoteScreenFetchCounter.Add(1)
 	connMgr := s.currentConnectManager()
 	payload := map[string]any{
 		"taskId": remote.TaskID,
@@ -1792,9 +2040,7 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 			if dv, ok := mp["dockScreen"].(string); ok {
 				dockScreen = dv
 			}
-			if fv, ok := mp["seq"].(float64); ok && fv > 0 {
-				seq = uint64(fv)
-			}
+			seq = extractUint64Field(mp, "seq")
 			if lv, ok := mp["live"].(bool); ok {
 				live = lv
 			}
@@ -1803,9 +2049,7 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 			live = true
 		}
 		if s.store != nil && strings.TrimSpace(screen) != "" && strings.TrimSpace(remote.TaskID) != "" {
-			go func(tid, scr string) {
-				_ = s.store.SaveTaskScreen(context.Background(), tid, scr)
-			}(remote.TaskID, screen)
+			s.persistRemoteTaskScreenAsync(remote.TaskID, screen, seq, fetchToken, live)
 		}
 		return map[string]any{
 			"taskId":          remote.TaskID,
@@ -1991,6 +2235,7 @@ func (s *Service) fetchScreenFromOnlinePeers(ctx context.Context, tid string, tk
 	pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer pCancel()
 
+	fetchToken := s.remoteScreenFetchCounter.Add(1)
 	hitCh := make(chan peerScreenHit, 1)
 	var wg sync.WaitGroup
 	for _, hid := range peerIDs {
@@ -2010,10 +2255,7 @@ func (s *Service) fetchScreenFromOnlinePeers(ctx context.Context, tid string, tk
 				return
 			}
 			dockScr, _ := mp["dockScreen"].(string)
-			var seq uint64
-			if fv, ok := mp["seq"].(float64); ok && fv > 0 {
-				seq = uint64(fv)
-			}
+			seq := extractUint64Field(mp, "seq")
 			live, _ := mp["live"].(bool)
 			select {
 			case hitCh <- peerScreenHit{
@@ -2056,15 +2298,15 @@ func (s *Service) fetchScreenFromOnlinePeers(ctx context.Context, tid string, tk
 		return nil, false
 	}
 
-	if s.store != nil {
-		_ = s.store.SaveTaskScreen(context.Background(), tid, hit.screen)
-	}
 	hostName := strings.TrimSpace(connMgr.PeerHostName(ctx, hit.hostID))
 	if hostName == "" {
 		hostName = hit.hostID
 	}
 	if !hit.live && tk != nil && (tk.Status == domain.StatusRunning || tk.Status == domain.StatusNeedsMe) {
 		hit.live = true
+	}
+	if s.store != nil {
+		s.persistRemoteTaskScreen(tid, hit.screen, hit.seq, fetchToken, hit.live)
 	}
 	return map[string]any{
 		"taskId":          tid,
@@ -2983,6 +3225,75 @@ func (s *Service) currentSyncStatus(ctx context.Context) *domain.SyncStatus {
 	return nil
 }
 
+// pushAttachmentBytesToRemotePeer sends attachment bytes to a remote owner peer via peer.attachBytes.
+// Payloads <= 2 MiB are sent inline via dataBase64; payloads in (2 MiB, 20 MiB] are uploaded to
+// Sync Space encrypted blob storage first and referenced via blobSha256 + sizeBytes (omitting dataBase64).
+func (s *Service) pushAttachmentBytesToRemotePeer(
+	ctx context.Context,
+	targetHostID, taskID, syncKey, name, mimeType string,
+	data []byte,
+	blobSHA string,
+	deliverNow bool,
+	timeout time.Duration,
+) (connectproto.MobileRPCResponse, string, error) {
+	displayName := fallbackNonEmpty(strings.TrimSpace(name), "附件")
+	size := int64(len(data))
+	if size == 0 {
+		return connectproto.MobileRPCResponse{}, "", fmt.Errorf("文件「%s」内容为空", displayName)
+	}
+	if size > maxPeerBlobAttachBytes {
+		return connectproto.MobileRPCResponse{}, "", fmt.Errorf(
+			"文件「%s」（%.1f MB）超过跨机传输 20MB 上限，请先点击「接管到本机」或使用较小文件",
+			displayName, float64(size)/(1024*1024),
+		)
+	}
+	sum := sha256.Sum256(data)
+	computedSHA := hex.EncodeToString(sum[:])
+	if size <= maxPeerDirectAttachBytes {
+		resp, err := s.callRemoteOwnerAction(ctx, targetHostID, "peer.attachBytes", map[string]any{
+			"taskId":     taskID,
+			"syncKey":    syncKey,
+			"name":       name,
+			"mimeType":   mimeType,
+			"dataBase64": base64.StdEncoding.EncodeToString(data),
+			"blobSha256": computedSHA,
+			"sizeBytes":  size,
+			"deliverNow": deliverNow,
+		}, timeout)
+		return resp, computedSHA, err
+	}
+
+	syncEng := s.currentSyncEngine()
+	if syncEng == nil || !syncEng.IsEnabled() {
+		return connectproto.MobileRPCResponse{}, "", fmt.Errorf(
+			"文件「%s」（%.1f MB）超过跨机直传 2MB 上限；开启同步空间后支持最大 20MB 跨机传输，或先点击「接管到本机」后再附加",
+			displayName, float64(size)/(1024*1024),
+		)
+	}
+	uploadTimeout := timeout
+	if uploadTimeout < 30*time.Second {
+		uploadTimeout = 30 * time.Second
+	}
+	upCtx, upCancel := context.WithTimeout(ctx, uploadTimeout)
+	defer upCancel()
+	if uErr := syncEng.UploadBlob(upCtx, computedSHA, data); uErr != nil {
+		return connectproto.MobileRPCResponse{}, "", fmt.Errorf(
+			"文件「%s」（%.1f MB）超过跨机直传 2MB 上限，同步空间中转上传失败（同步空间支持最大 20MB）：%w",
+			displayName, float64(size)/(1024*1024), uErr,
+		)
+	}
+	resp, err := s.callRemoteOwnerAction(ctx, targetHostID, "peer.attachBytes", map[string]any{
+		"taskId":     taskID,
+		"syncKey":    syncKey,
+		"name":       name,
+		"mimeType":   mimeType,
+		"blobSha256": computedSHA,
+		"sizeBytes":  size,
+		"deliverNow": deliverNow,
+	}, timeout)
+	return resp, computedSHA, err
+}
+
 func (s *Service) forwardLocalFileToRemotePeer(ctx context.Context, remote *remoteTaskOwner, localPath string, deliverNow bool) (any, error) {
 	fi, err := os.Stat(localPath)
 	if err != nil {
@@ -2991,9 +3302,17 @@ func (s *Service) forwardLocalFileToRemotePeer(ctx context.Context, remote *remo
 	if fi.IsDir() {
 		return nil, errors.New("不能附加目录")
 	}
-	const maxPeerAttachBytes = 20 << 20
-	if fi.Size() > maxPeerAttachBytes {
-		return nil, fmt.Errorf("文件「%s」超过跨机直传 20MB 上限，请先点击「接管到本机」或使用较小文件", filepath.Base(localPath))
+	displayName := filepath.Base(localPath)
+	if fi.Size() <= 0 {
+		return nil, fmt.Errorf("文件「%s」内容为空", displayName)
+	}
+	if fi.Size() > maxPeerBlobAttachBytes {
+		return nil, fmt.Errorf("文件「%s」（%.1f MB）超过跨机传输 20MB 上限，请先点击「接管到本机」或使用较小文件", displayName, float64(fi.Size())/(1024*1024))
+	}
+	if fi.Size() > maxPeerDirectAttachBytes {
+		if syncEng := s.currentSyncEngine(); syncEng == nil || !syncEng.IsEnabled() {
+			return nil, fmt.Errorf("文件「%s」（%.1f MB）超过跨机直传 2MB 上限；开启同步空间后支持最大 20MB 跨机传输，或先点击「接管到本机」后再附加", displayName, float64(fi.Size())/(1024*1024))
+		}
 	}
 	data, err := os.ReadFile(localPath)
 	if err != nil {
@@ -3004,14 +3323,7 @@ func (s *Service) forwardLocalFileToRemotePeer(ctx context.Context, remote *remo
 	if mt == "" {
 		mt = "application/octet-stream"
 	}
-	resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.attachBytes", map[string]any{
-		"taskId":     remote.TaskID,
-		"syncKey":    remote.SyncKey,
-		"name":       filepath.Base(localPath),
-		"mimeType":   mt,
-		"dataBase64": base64.StdEncoding.EncodeToString(data),
-		"deliverNow": deliverNow,
-	}, 30*time.Second)
+	resp, _, err := s.pushAttachmentBytesToRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, displayName, mt, data, "", deliverNow, 30*time.Second)
 	if err != nil {
 		return nil, err
 	}

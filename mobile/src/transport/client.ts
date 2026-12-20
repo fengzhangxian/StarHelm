@@ -66,6 +66,19 @@ export function resetPinnedBindReqNonceForTests(): void {
 
 export const DEFAULT_CONNECT_RELAY_URL = 'https://www.fengzx.net/starhelm-relay';
 
+export function isReadOnlyRpcAction(action: string): boolean {
+  const trimmed = String(action || '').trim();
+  if (!trimmed) return false;
+  const method = trimmed.startsWith('mobile.') ? trimmed.slice('mobile.'.length) : trimmed;
+  return (
+    method === 'bootstrap' ||
+    method === 'ping' ||
+    method === 'health' ||
+    method === 'status' ||
+    /^(get|list|search|preview)(?:$|[A-Z0-9_.])/.test(method)
+  );
+}
+
 export interface ConnectClientOptions {
   host: PairedHostRecord;
   devicePub: Uint8Array;
@@ -839,20 +852,44 @@ export class ConnectClient {
 
   /**
    * Executes an E2EE-encrypted mobile RPC call. Automatically performs silent 1-RTT re-handshake
-   * on 401 session_expired and auto-attaches clientRequestId for write idempotency.
+   * on 401 session_expired, invalidates dead sessions with 1-shot route failover on transport/gateway
+   * failures for read-only or idempotent calls, and auto-attaches clientRequestId for write idempotency.
    */
   public async call<T = unknown>(
     action: string,
     payload: Record<string, unknown> = {},
-    opts?: { idempotent?: boolean; clientRequestId?: string; timeoutMs?: number },
+    opts?: {
+      idempotent?: boolean;
+      clientRequestId?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
   ): Promise<T> {
     const clientRequestId =
       opts?.clientRequestId || (opts?.idempotent ? `req_${randomToken(10)}` : undefined);
+    const canFailoverRetry =
+      Boolean(clientRequestId) || opts?.idempotent === true || isReadOnlyRpcAction(action);
 
     let clockRetried = false;
     let rekeyRetried = false;
 
+    const invalidateDeadSession = (deadSessionId: string): void => {
+      this.markSessionClosed(deadSessionId);
+      if (this.session?.sessionId === deadSessionId) {
+        this.session = null;
+        this.closeWebSocketOnly();
+      } else if (this.wsSessionId === deadSessionId) {
+        this.closeWebSocketOnly();
+      }
+    };
+
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (opts?.signal?.aborted) {
+        const reason = opts.signal.reason;
+        throw reason instanceof Error
+          ? reason
+          : Object.assign(new Error('请求已取消'), { name: 'AbortError' });
+      }
       let sess = this.session;
       if (!sess || Date.now() >= sess.expiresAtMs - 15_000 || this.closedSessionIds.has(sess.sessionId)) {
         // Coalesce concurrent 401 rekeys onto this.connectingPromise when session is already null;
@@ -873,37 +910,60 @@ export class ConnectClient {
       );
       const ct = encryptAesGcm(sess.c2sKey, nonce, plain, aad);
 
-      const { status, env } = await fetchWithTimeout(
-        this.fetchFn,
-        `${sess.baseUrl}/api/rpc`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sess.token}`,
-            ...this.buildEdgeHeaders(sess.routeKind),
+      let status: number;
+      let env: {
+        sessionId?: string;
+        tsMs?: number;
+        nonce?: string;
+        ciphertext?: string;
+        code?: string;
+        serverTimeMs?: number;
+        error?: string;
+      };
+      try {
+        ({ status, env } = await fetchWithTimeout(
+          this.fetchFn,
+          `${sess.baseUrl}/api/rpc`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sess.token}`,
+              ...this.buildEdgeHeaders(sess.routeKind),
+            },
+            body: JSON.stringify({
+              sessionId: sess.sessionId,
+              tsMs,
+              nonce: reqNonceB64,
+              ciphertext: encodeB64Url(ct),
+            }),
+            signal: opts?.signal,
           },
-          body: JSON.stringify({
-            sessionId: sess.sessionId,
-            tsMs,
-            nonce: reqNonceB64,
-            ciphertext: encodeB64Url(ct),
-          }),
-        },
-        opts?.timeoutMs || 25_000,
-        async res => {
-          const json = (await res.json().catch(() => ({}))) as {
-            sessionId?: string;
-            tsMs?: number;
-            nonce?: string;
-            ciphertext?: string;
-            code?: string;
-            serverTimeMs?: number;
-            error?: string;
-          };
-          return { status: res.status, env: json };
-        },
-      );
+          opts?.timeoutMs || 25_000,
+          async res => {
+            const json = (await res.json().catch(() => ({}))) as {
+              sessionId?: string;
+              tsMs?: number;
+              nonce?: string;
+              ciphertext?: string;
+              code?: string;
+              serverTimeMs?: number;
+              error?: string;
+            };
+            return { status: res.status, env: json };
+          },
+        ));
+      } catch (err) {
+        if (opts?.signal?.aborted) {
+          throw err;
+        }
+        invalidateDeadSession(sess.sessionId);
+        if (canFailoverRetry && !rekeyRetried) {
+          rekeyRetried = true;
+          continue;
+        }
+        throw err;
+      }
 
       if (status === 401) {
         if (env.code === 'clock_skew' && typeof env.serverTimeMs === 'number' && !clockRetried) {
@@ -914,11 +974,7 @@ export class ConnectClient {
         // On session_rekey_required / session_expired / any auth rejection:
         // invalidate this sessionId permanently so neither /api/rpc nor /ws can ever reuse it,
         // without clobbering a fresher session already established by a sibling RPC.
-        this.markSessionClosed(sess.sessionId);
-        if (this.session?.sessionId === sess.sessionId) {
-          this.session = null;
-          this.closeWebSocketOnly();
-        }
+        invalidateDeadSession(sess.sessionId);
         if (!rekeyRetried) {
           rekeyRetried = true;
           continue;
@@ -927,6 +983,13 @@ export class ConnectClient {
       }
 
       if (!env.ciphertext || !env.nonce || typeof env.tsMs !== 'number') {
+        if (status === 502 || status === 503 || status === 504) {
+          invalidateDeadSession(sess.sessionId);
+          if (canFailoverRetry && !rekeyRetried) {
+            rekeyRetried = true;
+            continue;
+          }
+        }
         throw new Error(env.error || `请求失败 (HTTP ${status})`);
       }
       if (env.sessionId !== sess.sessionId) {

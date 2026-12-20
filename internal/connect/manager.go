@@ -1849,6 +1849,11 @@ func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
 	var env connectproto.PairRequestEnvelope
 	if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "body_too_large", "code": "body_too_large"})
+			return
+		}
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid pair envelope"})
 		return
 	}
@@ -2053,6 +2058,11 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 	var req connectproto.HandshakeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "body_too_large", "code": "body_too_large"})
+			return
+		}
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid handshake request"})
 		return
 	}
@@ -2270,6 +2280,11 @@ func (m *Manager) handleBridgeRPC(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, connectproto.MaxHTTPBodyBytes)
 	var env connectproto.EncryptedHTTPEnvelope
 	if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "body_too_large", "code": "body_too_large"})
+			return
+		}
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid envelope"})
 		return
 	}

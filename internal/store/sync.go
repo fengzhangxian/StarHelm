@@ -9744,34 +9744,39 @@ func (s *Store) ListReferencedBlobHashes(ctx context.Context) (map[string]bool, 
 
 	// 4. chat_messages (attachments[].blobSha256)
 	chatRows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_messages WHERE payload_json LIKE '%blobSha256%'`)
-	if err == nil {
-		for chatRows.Next() {
-			var payloadJSON string
-			if sErr := chatRows.Scan(&payloadJSON); sErr != nil {
-				continue
-			}
-			var parsed any
-			if json.Unmarshal([]byte(payloadJSON), &parsed) == nil {
-				collectBlobHashesFromJSONValue(parsed, refs)
-			}
+	if err != nil {
+		return nil, fmt.Errorf("store: list referenced chat message blobs: %w", err)
+	}
+	for chatRows.Next() {
+		var payloadJSON string
+		if sErr := chatRows.Scan(&payloadJSON); sErr != nil {
+			_ = chatRows.Close()
+			return nil, fmt.Errorf("store: scan referenced chat message blobs: %w", sErr)
 		}
-		_ = chatRows.Close()
+		var parsed any
+		if json.Unmarshal([]byte(payloadJSON), &parsed) == nil {
+			collectBlobHashesFromJSONValue(parsed, refs)
+		}
+	}
+	_ = chatRows.Close()
+	if err := chatRows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate referenced chat message blobs: %w", err)
 	}
 
-	// 5. chat_sessions (queuedMessages[].attachments[].blobSha256)
-	chatSessRows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_sessions WHERE payload_json LIKE '%blobSha256%'`)
-	if err == nil {
-		for chatSessRows.Next() {
-			var payloadJSON string
-			if sErr := chatSessRows.Scan(&payloadJSON); sErr != nil {
-				continue
-			}
-			var parsed any
-			if json.Unmarshal([]byte(payloadJSON), &parsed) == nil {
-				collectBlobHashesFromJSONValue(parsed, refs)
+	// 5. chat_sessions (queuedMessages[].attachments[].blobSha256) — served directly from chatSessionCache
+	// to avoid full-table SQLite LIKE '%blobSha256%' scans and JSON unmarshaling.
+	if err := s.withChatSessionCache(ctx, func(st *chatSessionCacheState) {
+		for i := range st.ordered {
+			for j := range st.ordered[i].QueuedMessages {
+				for k := range st.ordered[i].QueuedMessages[j].Attachments {
+					if norm := normalizeExplicitBlobHash(st.ordered[i].QueuedMessages[j].Attachments[k].BlobSHA256); norm != "" {
+						refs[norm] = true
+					}
+				}
 			}
 		}
-		_ = chatSessRows.Close()
+	}); err != nil {
+		return nil, fmt.Errorf("store: list chat_sessions blob hashes: %w", err)
 	}
 
 	// 6. tasks (screenBlobSha256, stepsBlobSha256, sourceMedia[].blobSha256) — served directly from taskCache

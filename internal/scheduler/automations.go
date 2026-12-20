@@ -678,25 +678,78 @@ func (s *Scheduler) ToggleAutomation(ctx context.Context, id string, enabled boo
 	return *rule, nil
 }
 
-var autoRuleLaunchMu sync.Map
+type autoRuleLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	// autoRuleLaunchMu is retained solely for backward-compatible legacy test hooks (getAutoRuleMutex).
+	// Production locking uses the ref-counted autoRuleLocks table below, which never leaks entries,
+	// eliminates mutex deletion races, and isolates distinct Scheduler instances.
+	autoRuleLaunchMu sync.Map
+
+	autoRuleLocksMu sync.Mutex
+	autoRuleLocks   = make(map[string]*autoRuleLockEntry)
+)
 
 func getAutoRuleMutex(automationID string) *sync.Mutex {
-	v, _ := autoRuleLaunchMu.LoadOrStore(automationID, &sync.Mutex{})
+	v, _ := autoRuleLaunchMu.LoadOrStore(strings.TrimSpace(automationID), &sync.Mutex{})
 	return v.(*sync.Mutex)
+}
+
+func (s *Scheduler) autoRuleLockKey(automationID string) string {
+	id := strings.TrimSpace(automationID)
+	if s == nil {
+		return id
+	}
+	return fmt.Sprintf("%p:%s", s, id)
+}
+
+// acquireAutoRuleLock serializes launch/advance critical sections for a single (Scheduler, automationID)
+// using a reference-counted lock table so map entries are reclaimed automatically once refs reaches 0.
+func (s *Scheduler) acquireAutoRuleLock(automationID string) func() {
+	id := strings.TrimSpace(automationID)
+	var legacyMu *sync.Mutex
+	if v, ok := autoRuleLaunchMu.Load(id); ok {
+		if m, ok := v.(*sync.Mutex); ok {
+			legacyMu = m
+			legacyMu.Lock()
+		}
+	}
+
+	key := s.autoRuleLockKey(id)
+	autoRuleLocksMu.Lock()
+	entry := autoRuleLocks[key]
+	if entry == nil {
+		entry = &autoRuleLockEntry{}
+		autoRuleLocks[key] = entry
+	}
+	entry.refs++
+	autoRuleLocksMu.Unlock()
+
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			autoRuleLocksMu.Lock()
+			entry.refs--
+			if entry.refs == 0 && autoRuleLocks[key] == entry {
+				delete(autoRuleLocks, key)
+			}
+			autoRuleLocksMu.Unlock()
+			if legacyMu != nil {
+				legacyMu.Unlock()
+			}
+		})
+	}
 }
 
 // RunAutomationNow creates a real StarHelm task from the rule, dispatches it to the configured agent/model,
 // and records a live AutomationRun that automatically triggers callbacks once the task completes or fails.
 func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerReason, eventContext string) (domain.AutomationRun, error) {
-	ruleMu := getAutoRuleMutex(strings.TrimSpace(automationID))
-	ruleMu.Lock()
-	locked := true
-	unlock := func() {
-		if locked {
-			locked = false
-			ruleMu.Unlock()
-		}
-	}
+	unlock := s.acquireAutoRuleLock(automationID)
 	defer unlock()
 
 	rule, err := s.store.GetAutomation(ctx, automationID)
@@ -903,23 +956,22 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		slotWBKey := "auto_slot:" + ruleSyncKey + ":" + slotKey
 		// Check synced writeback ledger BEFORE acquiring lease so a host waking from sleep >2min later never re-runs an old slot.
 		if has, _ := s.store.HasWritebackKey(ctx, slotWBKey); has {
-			ruleMu := getAutoRuleMutex(strings.TrimSpace(rule.ID))
-			ruleMu.Lock()
+			unlockRule := s.acquireAutoRuleLock(rule.ID)
 			fresh, fErr := s.store.GetAutomation(ctx, rule.ID)
 			if fErr != nil {
-				ruleMu.Unlock()
+				unlockRule()
 				hadDeferredDueRule = true
 				continue
 			}
 			if fresh == nil || !fresh.Enabled || fresh.NextRunAt == nil || fresh.NextRunAt.IsZero() {
-				ruleMu.Unlock()
+				unlockRule()
 				continue
 			}
 			if nowUTC.Before(*fresh.NextRunAt) {
 				if ts := fresh.NextRunAt.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
 					earliestNext = ts
 				}
-				ruleMu.Unlock()
+				unlockRule()
 				continue
 			}
 			if nextRun, nErr := ComputeNextAutomationRun(*fresh, nowUTC); nErr == nil {
@@ -937,7 +989,7 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			} else {
 				hadDeferredDueRule = true
 			}
-			ruleMu.Unlock()
+			unlockRule()
 			continue
 		}
 		if coord := s.activeSyncCoord(); coord != nil {
@@ -953,38 +1005,37 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		}
 		// Advance NextRunAt under per-rule mutex on a fresh copy before async launch so concurrent edits
 		// are never clobbered and unpersisted updates never fall through to launch RunAutomationNow.
-		ruleMu := getAutoRuleMutex(strings.TrimSpace(rule.ID))
-		ruleMu.Lock()
+		unlockRule := s.acquireAutoRuleLock(rule.ID)
 		fresh, fErr := s.store.GetAutomation(ctx, rule.ID)
 		if fErr != nil {
-			ruleMu.Unlock()
+			unlockRule()
 			hadDeferredDueRule = true
 			continue
 		}
 		if fresh == nil || !fresh.Enabled || fresh.NextRunAt == nil || fresh.NextRunAt.IsZero() {
-			ruleMu.Unlock()
+			unlockRule()
 			continue
 		}
 		if nowUTC.Before(*fresh.NextRunAt) {
 			if ts := fresh.NextRunAt.UTC().Unix(); earliestNext == 0 || ts < earliestNext {
 				earliestNext = ts
 			}
-			ruleMu.Unlock()
+			unlockRule()
 			continue
 		}
 		if s.activeSyncCoord() != nil && s.isTargetedToOtherHost(fresh.RunOnHostID) {
-			ruleMu.Unlock()
+			unlockRule()
 			continue
 		}
 		nextRun, nErr := ComputeNextAutomationRun(*fresh, nowUTC)
 		if nErr != nil {
-			ruleMu.Unlock()
+			unlockRule()
 			hadDeferredDueRule = true
 			continue
 		}
 		fresh.NextRunAt = nextRun
 		if err := s.store.SaveAutomation(ctx, *fresh); err != nil {
-			ruleMu.Unlock()
+			unlockRule()
 			hadDeferredDueRule = true
 			continue
 		}
@@ -996,7 +1047,7 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 		}
 		skipRunning := fresh.SkipIfRunning && s.isAutomationCurrentlyRunning(ctx, *fresh)
 		rCopy := *fresh
-		ruleMu.Unlock()
+		unlockRule()
 
 		if skipRunning {
 			continue
