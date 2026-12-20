@@ -526,6 +526,7 @@ func (s *Scheduler) HydrateTaskScreenFromBlob(ctx context.Context, taskID string
 	s.clearBlobFailed(blobSHA)
 	text := string(plain)
 	_ = s.store.SaveTaskScreen(ctx, id, text)
+	_ = s.store.IndexTaskScreenFTS(ctx, id)
 	s.setHydratedScreenSHA(id, blobSHA)
 	return text, true
 }

@@ -1094,7 +1094,7 @@
 
     if (totalCount === 0) {
       const hint = statusId === 'all'
-        ? `「${viewDef.label}」暂无待办，点击上方「+ 新建任务…」快速添加`
+        ? '暂无待办'
         : `「${viewDef.label} · ${stDef.label}」暂无匹配任务`;
       parts.push(`<div class="w-empty">${esc(hint)}</div>`);
     }
@@ -1342,7 +1342,7 @@
 
     const agendaEl = $('#wCalAgendaList');
     if (selTasks.length === 0) {
-      agendaEl.innerHTML = `<div class="w-empty" style="padding:20px 12px">当日暂无匹配任务，点击上方输入框或双击日期快速创建</div>`;
+      agendaEl.innerHTML = `<div class="w-empty" style="padding:20px 12px">当日暂无任务</div>`;
     } else {
       agendaEl.innerHTML = selTasks.map(t => renderRow(t, isDoneTask(t), { hideDueYMD: state.calSelectedYMD })).join('');
     }
@@ -2683,7 +2683,7 @@
     }
   }
 
-  async function saveDetailEdit(patch) {
+  async function saveDetailEdit(patch, opts = null) {
     const t = state.detailTask;
     if (!t) return;
     const req = {
@@ -2700,7 +2700,7 @@
     const res = await callBackend('editTask', req);
     if (res?.task) state.detailTask = res.task;
     else state.detailTask = { ...t, ...req };
-    renderDetailPane();
+    if (!opts?.skipRender) renderDetailPane();
   }
 
   async function attachFilesToDetailTask(fileList) {
@@ -2747,10 +2747,33 @@
     }
   }
 
+  function humanizeWidgetError(err) {
+    const raw = String(err?.message || err || '').trim();
+    if (!raw) return '未知错误，请稍后重试';
+    const firstLine = raw.split(/\r?\n/)[0].trim().replace(/^(?:Error|TypeError|rpc error)\s*:\s*/i, '');
+    if (/failed to fetch|networkerror|load failed|network request failed/i.test(firstLine)) {
+      return '网络连接中断，请检查服务状态';
+    }
+    if (/\bunexpected eof\b|\beof\b|econnrefused|econnreset|connection reset|broken pipe|socket hang up/i.test(firstLine)) {
+      return '服务连接已断开，请稍后重试';
+    }
+    if (/timeout|timed out|deadline exceeded|etimedout/i.test(firstLine)) {
+      return '请求超时，请稍后重试';
+    }
+    return firstLine.length > 140 ? firstLine.slice(0, 140) + '…' : firstLine;
+  }
+
   function showToast(msg, undoTaskId = '') {
     clearTimeout(state.toastTimer);
     state.undoTaskId = undoTaskId;
-    $('#wToastMsg').textContent = msg;
+    let displayMsg = String(msg || '');
+    const sepIdx = displayMsg.indexOf('：');
+    if (sepIdx > 0 && /失败$/.test(displayMsg.slice(0, sepIdx))) {
+      displayMsg = displayMsg.slice(0, sepIdx + 1) + humanizeWidgetError(displayMsg.slice(sepIdx + 1));
+    } else if (/\n\s*at\s|failed to fetch|unexpected eof|rpc error:/i.test(displayMsg)) {
+      displayMsg = humanizeWidgetError(displayMsg);
+    }
+    $('#wToastMsg').textContent = displayMsg;
     const undoBtn = $('#wToastUndo');
     undoBtn.hidden = !undoTaskId;
     $('#wToast').hidden = false;
@@ -4125,14 +4148,21 @@
       return;
     }
 
-    if (e.target.closest('#wPostponeBtn')) {
+    const postponeBtn = e.target.closest('#wPostponeBtn');
+    if (postponeBtn) {
+      if (state.postponingOverdue) return;
+      state.postponingOverdue = true;
+      postponeBtn.disabled = true;
       try {
         const res = await callBackend('postponeOverdueTasks');
         const cnt = Number(res?.count || 0);
         showToast(cnt > 0 ? `已将 ${cnt} 条逾期任务顺延到今天` : '没有需要顺延的任务');
         await refreshState(false);
       } catch (err) {
-        showToast('顺延失败：' + (err?.message || err));
+        showToast('顺延失败：' + humanizeWidgetError(err));
+      } finally {
+        state.postponingOverdue = false;
+        if (postponeBtn.isConnected) postponeBtn.disabled = false;
       }
       return;
     }
@@ -4589,15 +4619,20 @@
     if (taskIds.length > 1) {
       if (titleEl) titleEl.textContent = `批量派发 · 共 ${taskIds.length} 项任务`;
       const previewTitles = titles.slice(0, 2).join('、') + (titles.length > 2 ? ` 等 ${titles.length} 项` : '');
-      if (subEl) subEl.textContent = previewTitles || '选择要执行的 AI 工位';
+      if (subEl) {
+        subEl.textContent = previewTitles || '';
+        subEl.hidden = !subEl.textContent;
+      }
     } else {
       if (titleEl) titleEl.textContent = titles[0] ? `派发：${titles[0]}` : '派发到 AI 工位';
-      if (subEl) subEl.textContent = mode === 'pick' ? '点击下方在线工位立即派发' : '松手即可直接派发，无需打开星舵主窗口';
+      if (subEl) {
+        subEl.textContent = '';
+        subEl.hidden = true;
+      }
     }
     if (footEl) {
-      footEl.textContent = mode === 'pick'
-        ? '点击任意在线工位卡片立即派发 · 按 Esc 取消'
-        : '拖到任意在线工位卡片上松手派发 · 拖回日历可取消';
+      footEl.textContent = '';
+      footEl.hidden = true;
     }
 
     if (stations.length === 0) {
@@ -4673,12 +4708,13 @@
         footEl.textContent = cnt > 1
           ? `松手立即将 ${cnt} 项任务派发给「${hoveredName}」`
           : `松手立即派发给「${hoveredName}」`;
+        footEl.hidden = false;
       } else if (hoveredName && !hoveredReady) {
         footEl.textContent = `「${hoveredName}」当前未就绪，请拖到其他在线工位`;
+        footEl.hidden = false;
       } else {
-        footEl.textContent = state.dispatchState.mode === 'pick'
-          ? '点击任意在线工位卡片立即派发 · 按 Esc 取消'
-          : '拖到任意在线工位卡片上松手派发 · 拖回日历可取消';
+        footEl.textContent = '';
+        footEl.hidden = true;
       }
     }
   }
@@ -5104,9 +5140,12 @@
     $('#wPfTitle').textContent = isMulti
       ? `批量派发 ${pf.tasks.length} 项任务 → ${st.name}`
       : `派发前补充信息 → ${st.name}`;
-    $('#wPfSub').textContent = showCodeEnv
-      ? '可补充说明、输入 / 呼出技能与模板、附加参考文件，或确认工作目录与执行参数后启动'
-      : '可补充背景说明、套用快捷模板或附加参考文件，确认后立即启动';
+    const pfSubEl = $('#wPfSub');
+    if (pfSubEl) {
+      pfSubEl.textContent = showCodeEnv
+        ? '可补充说明、输入 / 呼出技能与模板、附加参考文件，或确认工作目录与执行参数后启动'
+        : '可补充背景说明、套用快捷模板或附加参考文件，确认后立即启动';
+    }
 
     const hiddenUnreadyNoteHTML = hiddenUnreadyStations.length > 0
       ? `<span class="w-pf-bay-unready-note" style="font-size:11px;color:var(--w-text-3);padding:0 4px;white-space:nowrap;" title="${esc(hiddenUnreadyStations.map(s => `${s.name}${s.reason ? `（${s.reason}）` : ''}`).join('、'))}">+${hiddenUnreadyStations.length} 个工位未就绪</span>`
@@ -6176,17 +6215,34 @@
         renderDetailPane();
         return;
       }
-      if (e.target.closest('#wDetailDescSave')) {
-        const cleanVal = String($('#wDetailDescInput')?.value ?? state.detailDraftDesc).trim();
+      const saveDescBtn = e.target.closest('#wDetailDescSave');
+      if (saveDescBtn) {
+        if (state.detailSavingDesc) return;
+        const rawDraft = String($('#wDetailDescInput')?.value ?? state.detailDraftDesc);
+        state.detailDraftDesc = rawDraft;
+        const cleanVal = rawDraft.trim();
         const finalDesc = state.detailHiddenAnchors
           ? (cleanVal ? `${cleanVal}\n\n${state.detailHiddenAnchors}` : state.detailHiddenAnchors)
           : cleanVal;
+        state.detailSavingDesc = true;
+        saveDescBtn.disabled = true;
+        const prevTxt = saveDescBtn.textContent;
+        saveDescBtn.textContent = '保存中…';
         try {
+          await saveDetailEdit({ description: finalDesc }, { skipRender: true });
           state.detailEditingDesc = false;
           state.detailEditPreview = false;
-          await saveDetailEdit({ description: finalDesc });
+          renderDetailPane();
           showToast('已更新任务描述');
-        } catch (err) { showToast('保存描述失败：' + (err?.message || err)); }
+        } catch (err) {
+          showToast('保存描述失败：' + humanizeWidgetError(err));
+        } finally {
+          state.detailSavingDesc = false;
+          if (saveDescBtn.isConnected) {
+            saveDescBtn.disabled = false;
+            saveDescBtn.textContent = prevTxt;
+          }
+        }
       }
     });
 
@@ -6203,7 +6259,13 @@
         callBackend('focusMainTask', { taskId: t.id }).catch(() => {});
         return;
       }
-      if (e.target.closest('#wDetailDispatch')) {
+      const dispatchBtn = e.target.closest('#wDetailDispatch');
+      if (dispatchBtn) {
+        if (state.detailDispatching) return;
+        state.detailDispatching = true;
+        dispatchBtn.disabled = true;
+        const prevTxt = dispatchBtn.textContent;
+        dispatchBtn.textContent = '派发中…';
         try {
           const pickedHostId = String($('#wDetailHostSel')?.value || state.detailTargetHostId || '').trim();
           const res = await dispatchTaskToDefault(t.id, pickedHostId);
@@ -6211,7 +6273,14 @@
             showToast(res?.remoteHostName ? `已派发到「${res.remoteHostName}」执行` : '已派发给 AI 执行');
             await loadDetailTask(t.id, state.detailSide, false);
           }
-        } catch (err) { showToast('派发失败：' + (err?.message || err)); }
+        } catch (err) { showToast('派发失败：' + humanizeWidgetError(err)); }
+        finally {
+          state.detailDispatching = false;
+          if (dispatchBtn.isConnected) {
+            dispatchBtn.disabled = false;
+            dispatchBtn.textContent = prevTxt;
+          }
+        }
         return;
       }
       if (e.target.closest('#wDetailToggleDone')) {

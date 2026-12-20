@@ -92,6 +92,8 @@
     search: '',
     drawerOpen: false,
     input: '',
+    draftBySession: {}, // { [sessionId || '__draft__']: string }
+    deletingSessionIds: new Set(),
     pendingRefs: [],
     pendingAttachments: [], // [{ name, mimeType, dataBase64, isImage, previewUrl }]
     sendingSessionId: '', // '' | '__draft__' | sessionId
@@ -347,12 +349,24 @@
     } catch {}
   }
 
+  function getDraftKey(sessionId) {
+    return sessionId || '__draft__';
+  }
+
+  function saveCurrentSessionDraft() {
+    const key = getDraftKey(S.activeId);
+    const val = String(S.input || '');
+    if (val) S.draftBySession[key] = val;
+    else delete S.draftBySession[key];
+  }
+
   async function selectSession(id) {
     if (!id) {
       startNewDraftSession();
       return;
     }
     if (id === S.activeId && S.detail?.session?.id === id) return;
+    saveCurrentSessionDraft();
     S.activeId = id;
     S.renamingId = '';
     S.editingMsgId = '';
@@ -362,11 +376,15 @@
     S.refPopOpen = false;
     S.slashPopOpen = false;
     S.pendingRefs = [];
+    syncTextareaValue(S.draftBySession[getDraftKey(id)] || '');
     updateAllRegions();
     await loadSessionDetail(id, true);
   }
 
   function startNewDraftSession() {
+    if (S.activeId) {
+      saveCurrentSessionDraft();
+    }
     S.activeId = '';
     S.detail = null;
     S.pendingRefs = [];
@@ -379,7 +397,7 @@
     S.editingQueuedId = '';
     S.editingQueuedText = '';
     S.qmDrag = null;
-    syncTextareaValue('');
+    syncTextareaValue(S.draftBySession[getDraftKey('')] || '');
     updateAllRegions();
     setTimeout(() => focusActiveTextarea(), 20);
   }
@@ -394,6 +412,7 @@
 
   function syncTextareaValue(nextVal) {
     S.input = String(nextVal ?? '');
+    saveCurrentSessionDraft();
     for (const { root } of getVisibleSurfaces()) {
       const ta = root.querySelector('.chat-textarea');
       if (ta && ta.value !== S.input) {
@@ -567,8 +586,9 @@
       const durTxt = fmtDuration(m.durationMs);
       const metaParts = [m.engine || '', durTxt, m.createdAt ? fmtRelTime(m.createdAt) : ''].filter(Boolean);
       const metaText = metaParts.join(' · ');
+      const errText = m.error ? (C()?.humanizeErrorText ? C().humanizeErrorText(m.error) : m.error) : '';
       const bodyInner = m.error
-        ? `<div class="chat-err-box"><span>${esc(m.error)}</span>${!isRunning ? `<button type="button" class="sb-mini-act" data-chat-regen="${esc(m.id)}">重试</button>` : ''}</div>`
+        ? `<div class="chat-err-box"><span>${esc(errText)}</span>${!isRunning ? `<button type="button" class="sb-mini-act" data-chat-regen="${esc(m.id)}">重试</button>` : ''}</div>`
         : renderMdSafe(m.content);
 
       return `
@@ -663,7 +683,6 @@
         <div class="chat-ref-pop chat-slash-pop" data-chat-slash-pop="1">
           <div class="chat-pop-hd">
             <span>技能与指令模板</span>
-            <span class="chat-pop-hint">↑↓ 选择 · Enter / Tab 插入 · Esc 关闭</span>
           </div>
           ${S.slashItems.length ? S.slashItems.map((it, idx) => `
             <button type="button" class="chat-ref-item${idx === S.slashActiveIdx ? ' active' : ''}" data-chat-pick-slash="${idx}">
@@ -681,7 +700,6 @@
       <div class="chat-ref-pop" data-chat-ref-pop="1">
         <div class="chat-pop-hd">
           <span>引用任务或代码评审</span>
-          <span class="chat-pop-hint">↑↓ 选择 · Enter 引用 · Esc 关闭</span>
         </div>
         ${S.refItems.length ? S.refItems.map((it, idx) => `
           <button type="button" class="chat-ref-item${idx === S.refActiveIdx ? ' active' : ''}" data-chat-pick-ref="${idx}">
@@ -872,7 +890,7 @@
                   <input type="file" data-chat-file-input="1" multiple style="display:none" />
                 </div>
                 <div class="chat-composer-right">
-                  <span class="chat-shortcut-hint">Enter 发送 · Shift+Enter 换行</span>
+                  <span class="chat-shortcut-hint"${isRunningForActive() || getActiveQueuedMessages().length > 0 ? '' : ' hidden'}>${isRunningForActive() ? 'Enter 排队 · Esc 停止' : (getActiveQueuedMessages().length > 0 ? 'Enter 排队 · Ctrl+Enter 立即发' : '')}</span>
                   <div data-chat-send-slot="1">
                     ${buildSendButtonHTML()}
                   </div>
@@ -1104,15 +1122,18 @@
       if (html === null) {
         html = buildSendButtonHTML();
         hintText = running
-          ? (canSend ? 'Enter 排队 · Ctrl+Enter 立即发 · Esc 停止' : '继续输入可排队 · Esc 停止生成')
-          : (hasQueue ? 'Enter 排队 · Ctrl+Enter 立即发' : 'Enter 发送 · Shift+Enter 换行');
+          ? 'Enter 排队 · Esc 停止'
+          : (hasQueue ? 'Enter 排队 · Ctrl+Enter 立即发' : '');
       }
       if (slot) {
         slot.innerHTML = html;
         slot.dataset.chatSendSig = sig;
       }
       const hint = root.querySelector('.chat-shortcut-hint');
-      if (hint && hint.textContent !== hintText) hint.textContent = hintText;
+      if (hint) {
+        if (hint.textContent !== hintText) hint.textContent = hintText;
+        hint.hidden = !hintText;
+      }
     }
   }
 
@@ -1385,7 +1406,8 @@
       }
       S.pendingRefs = prevRefs;
       S.pendingAttachments = prevAtts;
-      syncTextareaValue(text);
+      if (text) S.draftBySession[targetKey] = text;
+      if (getDraftKey(S.activeId) === targetKey) syncTextareaValue(text);
       updatePendingStripInPlace();
       if (!isQueueIntent) updateMessagesInPlace();
       updateSendButtonInPlace();
@@ -1946,20 +1968,37 @@
       if (delBtn) {
         e.stopPropagation();
         const id = delBtn.dataset.chatDel;
+        if (!id || S.deletingSessionIds.has(id) || delBtn.disabled) return;
         const hit = S.sessions.find(s => s.id === id);
         if (hit && Number(hit.messageCount || 0) > 0) {
-          if (!window.confirm(`确定删除对话「${hit.title || '新对话'}」及其全部消息记录吗？`)) return;
+          const ok = await C()?.openConfirmDialog?.({
+            title: '删除对话',
+            body: `确定删除对话「${hit.title || '新对话'}」及其全部消息记录吗？此操作无法撤销。`,
+            confirmText: '确认删除',
+            cancelText: '取消',
+            danger: true,
+          });
+          if (!ok) return;
         }
+        if (S.deletingSessionIds.has(id)) return;
+        S.deletingSessionIds.add(id);
+        const delBtns = [...document.querySelectorAll(`[data-chat-del="${CSS.escape(id)}"]`)];
+        delBtns.forEach(btn => { btn.disabled = true; });
         try {
           await C().callBackend('deleteChatSession', { id });
+          delete S.draftBySession[id];
           if (S.activeId === id) {
             S.activeId = '';
             S.detail = null;
+            syncTextareaValue(S.draftBySession[getDraftKey('')] || '');
           }
           await loadSessions(true);
           C()?.toast?.('已删除对话');
         } catch (err) {
           C()?.toast?.('删除失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.deletingSessionIds.delete(id);
+          delBtns.forEach(btn => { if (btn.isConnected) btn.disabled = false; });
         }
         return;
       }
@@ -2249,6 +2288,7 @@
       if (target.matches('[data-chat-input]')) {
         const hadText = Boolean(String(S.input || '').trim());
         S.input = target.value || '';
+        saveCurrentSessionDraft();
         const hasText = Boolean(String(S.input || '').trim());
         if (hadText !== hasText) updateSendButtonInPlace();
         target.style.height = 'auto';

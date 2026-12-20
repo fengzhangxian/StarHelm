@@ -801,7 +801,7 @@ export function TaskAttributeSheet({
           <View style={{ gap: 12 }}>
             <View style={styles.chipGrid}>
               {tagsDraft.length === 0 ? (
-                <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无标签，可在下方添加</Text>
+                <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无标签</Text>
               ) : (
                 tagsDraft.map(tag => (
                   <Pressable
@@ -895,7 +895,7 @@ export function TaskAttributeSheet({
               />
             </View>
             <View style={{ gap: 5 }}>
-              <Text style={[styles.fieldLbl, { color: theme.text2 }]}>需求描述（支持 Markdown）</Text>
+              <Text style={[styles.fieldLbl, { color: theme.text2 }]}>需求描述</Text>
               <View style={[styles.mdEditorCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                 <View style={[styles.mdToolbar, { borderBottomColor: theme.border }]}>
                   <View style={[styles.mdTabs, { backgroundColor: theme.bg, borderColor: theme.border }]}>
@@ -955,7 +955,7 @@ export function TaskAttributeSheet({
               </View>
             </View>
             <View style={{ gap: 5 }}>
-              <Text style={[styles.fieldLbl, { color: theme.text2 }]}>补充备注（仅本地保留）</Text>
+              <Text style={[styles.fieldLbl, { color: theme.text2 }]}>补充备注</Text>
               <TextInput
                 style={[
                   styles.textAreaSm,

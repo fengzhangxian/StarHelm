@@ -3,108 +3,87 @@
 package desktop
 
 import (
-	"unsafe"
+	"sync"
+	"syscall"
 
 	"github.com/egoist/mygo"
 )
 
-var procSetWindowCompositionAttribute = user32Widget.NewProc("SetWindowCompositionAttribute")
-
 const (
-	wcaAccentPolicy          = 19
-	accentDisabled           = 0
-	accentEnableBlurBehind   = 3
-	accentEnableAcrylicBlur  = 4
-	dwmwaUseImmersiveDark    = 20
-	dwmwaSystemBackdropType  = 38
-	dwmsbtNone               = 1
-	dwmwcpRound              = 2
+	wmNCActivate              = 0x0086
+	vibrancySubclassID uintptr = 0x53485642 // "SHVB" (StarHelm Vibrancy Backdrop)
 )
 
-type accentPolicy struct {
-	AccentState   uint32
-	AccentFlags   uint32
-	GradientColor uint32
-	AnimationId   uint32
+var (
+	vibrancyHookOnce sync.Once
+	vibrancyHookCB   uintptr
+	vibrancyHookMu   sync.Mutex
+	vibrancyActive   = map[uintptr]bool{}
+)
+
+func initVibrancyHookCallback() {
+	vibrancyHookOnce.Do(func() {
+		vibrancyHookCB = syscall.NewCallback(func(hwnd, msg, wParam, lParam, idSubclass, refData uintptr) uintptr {
+			switch msg {
+			case wmNCActivate:
+				vibrancyHookMu.Lock()
+				keepActive := vibrancyActive[hwnd]
+				vibrancyHookMu.Unlock()
+				if keepActive && wParam == 0 {
+					// Keep Windows 11 DWMWA_SYSTEMBACKDROP_TYPE (Acrylic/Mica) rendered in its
+					// active frosted-glass state even when the window loses focus, while leaving
+					// WM_ACTIVATE / focus / keyboard / taskbar semantics completely untouched.
+					wParam = 1
+				}
+			case wmNCDestroy:
+				vibrancyHookMu.Lock()
+				delete(vibrancyActive, hwnd)
+				vibrancyHookMu.Unlock()
+				_, _, _ = procRemoveWindowSubclass.Call(hwnd, vibrancyHookCB, idSubclass)
+			}
+			ret, _, _ := procDefSubclassProc.Call(hwnd, msg, wParam, lParam)
+			return ret
+		})
+	})
 }
 
-type windowCompositionAttribData struct {
-	Attrib uint32
-	PvData unsafe.Pointer
-	CbData uintptr
-}
-
-// applyNativeVibrancy applies persistent Windows Acrylic/Blur-Behind via
-// SetWindowCompositionAttribute (WCA_ACCENT_POLICY) instead of DWMWA_SYSTEMBACKDROP_TYPE.
-// Unlike Windows 11 SystemBackdrop (Mica/Acrylic), WCA_ACCENT_POLICY remains active
-// even when the window loses focus, keeping frosted glass & translucency consistent.
-func applyNativeVibrancy(win *mygo.Window, glassEnabled bool, blurStrength, colorMode string) {
-	if win == nil || win.IsDestroyed() {
-		return
-	}
-	hwnd := win.NativeHandle()
+func setPersistentBackdropHook(hwnd uintptr, enabled bool) {
 	if hwnd == 0 {
 		return
 	}
-
-	// Keep native Windows 11 dark/light titlebar/shadow mood synced.
-	if procDwmSetAttr.Find() == nil {
-		var darkVal uint32
-		if colorMode != "light" {
-			darkVal = 1
-		}
-		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaUseImmersiveDark, uintptr(unsafe.Pointer(&darkVal)), unsafe.Sizeof(darkVal))
-
-		// Disable DWMWA_SYSTEMBACKDROP_TYPE (which Windows 11 turns opaque on window blur)
-		// so it never conflicts with persistent WCA_ACCENT_POLICY.
-		noneBackdrop := uint32(dwmsbtNone)
-		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaSystemBackdropType, uintptr(unsafe.Pointer(&noneBackdrop)), unsafe.Sizeof(noneBackdrop))
-
-		// Preserve crisp Windows 11 rounded corners.
-		roundCorner := uint32(dwmwcpRound)
-		_, _, _ = procDwmSetAttr.Call(hwnd, dwmwaWindowCornerPref, uintptr(unsafe.Pointer(&roundCorner)), unsafe.Sizeof(roundCorner))
-	}
-
-	if procDwmExtend.Find() == nil {
-		margins := dwmMargins{Left: -1, Right: -1, Top: -1, Bottom: -1}
-		_, _, _ = procDwmExtend.Call(hwnd, uintptr(unsafe.Pointer(&margins)))
-	}
-
-	if procSetWindowCompositionAttribute.Find() != nil {
-		// Rare fallback if SetWindowCompositionAttribute is unavailable.
-		win.SetVibrancy(vibrancyFor(glassEnabled, blurStrength))
+	if procSetWindowSubclass.Find() != nil || procDefSubclassProc.Find() != nil || procRemoveWindowSubclass.Find() != nil {
 		return
 	}
-
-	var policy accentPolicy
-	if !glassEnabled || blurStrength == "off" {
-		policy = accentPolicy{
-			AccentState: accentDisabled,
-		}
+	initVibrancyHookCallback()
+	vibrancyHookMu.Lock()
+	alreadyInstalled := vibrancyActive[hwnd]
+	if enabled {
+		vibrancyActive[hwnd] = true
 	} else {
-		// Use near-transparent tint (alpha=0x01) so CSS rgba(var(--bg-rgb), var(--stage-opacity))
-		// controls the exact theme tint & opacity without double-tinting, while Windows DWM
-		// renders live frosted Acrylic blur in both focused AND unfocused states.
-		// Format is 0xAABBGGRR.
-		grad := uint32(0x0110141C)
-		if colorMode == "light" {
-			grad = uint32(0x01F6F8FC)
-		}
-		state := uint32(accentEnableAcrylicBlur)
-		if blurStrength == "soft" {
-			state = uint32(accentEnableBlurBehind)
-		}
-		policy = accentPolicy{
-			AccentState:   state,
-			AccentFlags:   0,
-			GradientColor: grad,
-		}
+		delete(vibrancyActive, hwnd)
 	}
+	vibrancyHookMu.Unlock()
 
-	data := windowCompositionAttribData{
-		Attrib: wcaAccentPolicy,
-		PvData: unsafe.Pointer(&policy),
-		CbData: unsafe.Sizeof(policy),
+	if enabled && !alreadyInstalled {
+		ok, _, _ := procSetWindowSubclass.Call(hwnd, vibrancyHookCB, vibrancySubclassID, 0)
+		if ok == 0 {
+			vibrancyHookMu.Lock()
+			delete(vibrancyActive, hwnd)
+			vibrancyHookMu.Unlock()
+		}
+	} else if !enabled && alreadyInstalled {
+		_, _, _ = procRemoveWindowSubclass.Call(hwnd, vibrancyHookCB, vibrancySubclassID)
 	}
-	_, _, _ = procSetWindowCompositionAttribute.Call(hwnd, uintptr(unsafe.Pointer(&data)))
+}
+
+// applyNativeVibrancy applies Windows 11 hardware DWM Acrylic/Mica via mygo.SetVibrancy
+// (fully compatible with WS_EX_NOREDIRECTIONBITMAP + WebView2 opacity) and installs a
+// lightweight WM_NCACTIVATE subclass hook so DWM keeps frosted glass alive when unfocused.
+func applyNativeVibrancy(win *mygo.Window, glassEnabled bool, blurStrength, _ string) {
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	vib := vibrancyFor(glassEnabled, blurStrength)
+	win.SetVibrancy(vib)
+	setPersistentBackdropHook(win.NativeHandle(), vib != mygo.VibrancyNone)
 }

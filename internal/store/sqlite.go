@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"starhelm/internal/domain"
 
@@ -401,26 +402,6 @@ CREATE TRIGGER IF NOT EXISTS task_steps_fts_au AFTER UPDATE ON task_steps BEGIN
 	INSERT INTO task_steps_fts(rowid, title, raw, diff) VALUES (new.id, new.title, new.raw, new.diff);
 END;
 
-CREATE VIRTUAL TABLE IF NOT EXISTS task_screens_fts USING fts5(
-	screen,
-	content='task_screens',
-	content_rowid='rowid',
-	tokenize='trigram'
-);
-
-CREATE TRIGGER IF NOT EXISTS task_screens_fts_ai AFTER INSERT ON task_screens BEGIN
-	INSERT INTO task_screens_fts(rowid, screen) VALUES (new.rowid, new.screen);
-END;
-
-CREATE TRIGGER IF NOT EXISTS task_screens_fts_ad AFTER DELETE ON task_screens BEGIN
-	INSERT INTO task_screens_fts(task_screens_fts, rowid, screen) VALUES ('delete', old.rowid, old.screen);
-END;
-
-CREATE TRIGGER IF NOT EXISTS task_screens_fts_au AFTER UPDATE ON task_screens BEGIN
-	INSERT INTO task_screens_fts(task_screens_fts, rowid, screen) VALUES ('delete', old.rowid, old.screen);
-	INSERT INTO task_screens_fts(rowid, screen) VALUES (new.rowid, new.screen);
-END;
-
 CREATE TRIGGER IF NOT EXISTS tasks_fts_bd BEFORE DELETE ON tasks BEGIN
 	DELETE FROM task_steps WHERE task_id = old.id;
 	DELETE FROM task_screens WHERE task_id = old.id;
@@ -428,6 +409,75 @@ END;
 `
 	if _, err := s.db.ExecContext(ctx, ftsDDL); err != nil {
 		return fmt.Errorf("store: migrate task logs fts5: %w", err)
+	}
+
+	// Wave-16: Use a regular content-owning FTS5 table for task_screens_fts with AI + AD triggers ONLY
+	// (explicitly dropping task_screens_fts_au) so live streaming updates to task_screens incur zero
+	// synchronous FTS5 trigram write amplification, while deletes remain 100% consistent and
+	// IndexTaskScreenFTS cleanly indexes the final screen when a task leaves StatusRunning.
+	var screensV2 string
+	v2Err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = 'fts5_task_screens_v2'`).Scan(&screensV2)
+	if v2Err != nil && !errors.Is(v2Err, sql.ErrNoRows) {
+		return fmt.Errorf("store: check fts5_task_screens_v2: %w", v2Err)
+	}
+	if strings.TrimSpace(screensV2) == "" {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("store: begin fts5_task_screens_v2: %w", err)
+		}
+		defer s.rollbackTx(tx)
+		const screensV2DDL = `
+DROP TRIGGER IF EXISTS task_screens_fts_ai;
+DROP TRIGGER IF EXISTS task_screens_fts_ad;
+DROP TRIGGER IF EXISTS task_screens_fts_au;
+DROP TABLE IF EXISTS task_screens_fts;
+
+CREATE VIRTUAL TABLE task_screens_fts USING fts5(
+	screen,
+	tokenize='trigram'
+);
+
+CREATE TRIGGER task_screens_fts_ai AFTER INSERT ON task_screens BEGIN
+	DELETE FROM task_screens_fts WHERE rowid = new.rowid;
+	INSERT INTO task_screens_fts(rowid, screen) VALUES (new.rowid, new.screen);
+END;
+
+CREATE TRIGGER task_screens_fts_ad AFTER DELETE ON task_screens BEGIN
+	DELETE FROM task_screens_fts WHERE rowid = old.rowid;
+END;
+`
+		if _, err := tx.ExecContext(ctx, screensV2DDL); err != nil {
+			return fmt.Errorf("store: migrate task_screens_fts v2: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO task_screens_fts(rowid, screen)
+SELECT rowid, screen FROM task_screens WHERE screen != ''
+`); err != nil {
+			return fmt.Errorf("store: populate task_screens_fts v2: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('fts5_task_screens_v2', '"1"', ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("store: mark fts5_task_screens_v2: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("store: commit fts5_task_screens_v2: %w", err)
+		}
+	} else {
+		const ensureScreenFTSDDL = `
+DROP TRIGGER IF EXISTS task_screens_fts_au;
+CREATE TRIGGER IF NOT EXISTS task_screens_fts_ai AFTER INSERT ON task_screens BEGIN
+	DELETE FROM task_screens_fts WHERE rowid = new.rowid;
+	INSERT INTO task_screens_fts(rowid, screen) VALUES (new.rowid, new.screen);
+END;
+CREATE TRIGGER IF NOT EXISTS task_screens_fts_ad AFTER DELETE ON task_screens BEGIN
+	DELETE FROM task_screens_fts WHERE rowid = old.rowid;
+END;
+`
+		if _, err := s.db.ExecContext(ctx, ensureScreenFTSDDL); err != nil {
+			return fmt.Errorf("store: ensure task_screens_fts triggers: %w", err)
+		}
 	}
 
 	var done string
@@ -446,9 +496,6 @@ END;
 	defer s.rollbackTx(tx)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_steps_fts(task_steps_fts) VALUES('rebuild')`); err != nil {
 		return fmt.Errorf("store: rebuild task_steps_fts: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO task_screens_fts(task_screens_fts) VALUES('rebuild')`); err != nil {
-		return fmt.Errorf("store: rebuild task_screens_fts: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO kv_settings(key, value_json, updated_at) VALUES('fts5_task_logs_v1', '"1"', ?)
@@ -1179,6 +1226,7 @@ ON CONFLICT(id) DO UPDATE SET
 		}
 	}
 	if t.LiveScreen != "" {
+		t.LiveScreen = capTaskScreenBytes(t.LiveScreen, maxTaskScreenBytes)
 		if _, err = tx.ExecContext(ctx, `
 INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
 ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
@@ -1205,16 +1253,51 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 	return nil
 }
 
+const maxTaskScreenBytes = 2 * 1024 * 1024 // 2 MiB tail cap to prevent runaway logs bloating SQLite
+
+// capTaskScreenBytes caps a terminal screen buffer to at most maxBytes, preserving the UTF-8 tail cleanly.
+func capTaskScreenBytes(screen string, maxBytes int) string {
+	if maxBytes <= 0 || len(screen) <= maxBytes {
+		return screen
+	}
+	start := len(screen) - maxBytes
+	for start < len(screen) && !utf8.RuneStart(screen[start]) {
+		start++
+	}
+	return screen[start:]
+}
+
 // SaveTaskScreen persists a task's terminal screen buffer into the dedicated task_screens table
-// without touching or re-marshaling tasks.payload_json.
+// without touching or re-marshaling tasks.payload_json. Caps stored text to maxTaskScreenBytes (2 MiB UTF-8 tail).
 func (s *Store) SaveTaskScreen(ctx context.Context, taskID, screen string) error {
 	if taskID == "" {
 		return nil
 	}
+	screen = capTaskScreenBytes(screen, maxTaskScreenBytes)
 	s.taskCacheMu.RLock()
-	if s.taskCache.loaded && s.taskCache.screensByTask[taskID] == screen {
-		s.taskCacheMu.RUnlock()
-		return nil
+	if s.taskCache.loaded {
+		if screen != "" {
+			if cur, ok := s.taskCache.screensByTask[taskID]; ok && cur == screen {
+				s.taskCacheMu.RUnlock()
+				return nil
+			}
+			if cur, ok := s.taskCache.histScreens.peek(taskID); ok && cur == screen {
+				s.taskCacheMu.RUnlock()
+				return nil
+			}
+		} else {
+			if t, ok := s.taskCache.byID[taskID]; ok && isActiveScreenCacheStatus(t.Status) {
+				_, inActive := s.taskCache.screensByTask[taskID]
+				_, unloaded := s.taskCache.unloadedActiveScreens[taskID]
+				if !inActive && !unloaded {
+					s.taskCacheMu.RUnlock()
+					return nil
+				}
+			} else if cur, ok := s.taskCache.histScreens.peek(taskID); ok && cur == "" {
+				s.taskCacheMu.RUnlock()
+				return nil
+			}
+		}
 	}
 	s.taskCacheMu.RUnlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1239,18 +1322,190 @@ ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.u
 	})
 }
 
+// IndexTaskScreenFTS synchronizes a task's persisted task_screens row into task_screens_fts.
+// Invoke when a task leaves running (review/done/failed/paused/cancelled) or after screen hydration
+// so global FTS5 search stays accurate without live-streaming trigram write amplification.
+func (s *Store) IndexTaskScreenFTS(ctx context.Context, taskID string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer s.rollbackTx(tx)
+
+	var rowID int64
+	var screen string
+	err = tx.QueryRowContext(ctx, `SELECT rowid, screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&rowID, &screen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: index task screen fts lookup %s: %w", taskID, err)
+	}
+
+	var indexed string
+	idxErr := tx.QueryRowContext(ctx, `SELECT screen FROM task_screens_fts WHERE rowid = ?`, rowID).Scan(&indexed)
+	if idxErr == nil && indexed == screen {
+		return nil
+	}
+	if idxErr != nil && !errors.Is(idxErr, sql.ErrNoRows) {
+		return fmt.Errorf("store: index task screen fts read %s: %w", taskID, idxErr)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_screens_fts WHERE rowid = ?`, rowID); err != nil {
+		return fmt.Errorf("store: index task screen fts delete %s: %w", taskID, err)
+	}
+	if screen != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_screens_fts(rowid, screen) VALUES (?, ?)`, rowID, screen); err != nil {
+			return fmt.Errorf("store: index task screen fts insert %s: %w", taskID, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // GetTaskScreen loads a single task's persisted terminal screen buffer.
+// Active tasks are served directly from taskCache.screensByTask; historical tasks use a bounded LRU
+// backed by direct SQLite PK lookup so steady-state RAM does not retain all historical screens.
 func (s *Store) GetTaskScreen(ctx context.Context, taskID string) (string, error) {
 	if taskID == "" {
 		return "", nil
 	}
-	var scr string
+	var (
+		scr           string
+		hit           bool
+		histNeedTouch bool
+		isActive      bool
+		cacheGen      uint64
+	)
 	if err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
-		scr = st.screensByTask[taskID]
+		cacheGen = s.taskCacheGen.Load()
+		if v, ok := st.screensByTask[taskID]; ok {
+			scr = v
+			hit = true
+			return
+		}
+		if t, ok := st.byID[taskID]; ok && isActiveScreenCacheStatus(t.Status) {
+			isActive = true
+			if _, unloaded := st.unloadedActiveScreens[taskID]; !unloaded {
+				hit = true
+				return
+			}
+		}
+		if v, ok := st.histScreens.peek(taskID); ok {
+			scr = v
+			hit = true
+			histNeedTouch = !st.histScreens.isFront(taskID)
+			return
+		}
 	}); err != nil {
 		return "", err
 	}
+	if hit {
+		if histNeedTouch {
+			s.taskCacheMu.Lock()
+			if s.taskCache.loaded {
+				s.taskCache.histScreens.touch(taskID)
+			}
+			s.taskCacheMu.Unlock()
+		}
+		return scr, nil
+	}
+
+	err := s.rdb().QueryRowContext(ctx, `SELECT screen FROM task_screens WHERE task_id = ?`, taskID).Scan(&scr)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	s.taskCacheMu.Lock()
+	if s.taskCache.loaded && s.taskCacheGen.Load() == cacheGen {
+		if isActive {
+			delete(s.taskCache.unloadedActiveScreens, taskID)
+			if scr != "" {
+				s.taskCache.screensByTask[taskID] = scr
+			}
+		} else {
+			s.taskCache.histScreens.put(taskID, scr)
+		}
+	}
+	s.taskCacheMu.Unlock()
 	return scr, nil
+}
+
+// ListTaskIDsWithScreens returns the subset of taskIDs that have a non-empty persisted screen in task_screens.
+func (s *Store) ListTaskIDsWithScreens(ctx context.Context, taskIDs []string) (map[string]bool, error) {
+	return s.listTaskIDsMatchingChunked(ctx, taskIDs, func(placeholders string) string {
+		return `SELECT task_id FROM task_screens WHERE task_id IN (` + placeholders + `) AND TRIM(screen, ' ' || char(9) || char(10) || char(13)) != ''`
+	})
+}
+
+// ListTaskIDsWithSteps returns the subset of taskIDs that have at least one persisted step in task_steps.
+func (s *Store) ListTaskIDsWithSteps(ctx context.Context, taskIDs []string) (map[string]bool, error) {
+	return s.listTaskIDsMatchingChunked(ctx, taskIDs, func(placeholders string) string {
+		return `SELECT DISTINCT task_id FROM task_steps WHERE task_id IN (` + placeholders + `)`
+	})
+}
+
+// ListTaskIDsWithLocalRuntime returns the subset of taskIDs that have non-empty machine-local execution
+// artifacts (session_id, orca_pane_key, or workspace_path) in task_local_runtime.
+func (s *Store) ListTaskIDsWithLocalRuntime(ctx context.Context, taskIDs []string) (map[string]bool, error) {
+	return s.listTaskIDsMatchingChunked(ctx, taskIDs, func(placeholders string) string {
+		return `SELECT task_id FROM task_local_runtime WHERE task_id IN (` + placeholders + `) AND (TRIM(session_id, ' ' || char(9) || char(10) || char(13)) != '' OR TRIM(orca_pane_key, ' ' || char(9) || char(10) || char(13)) != '' OR TRIM(workspace_path, ' ' || char(9) || char(10) || char(13)) != '')`
+	})
+}
+
+func (s *Store) listTaskIDsMatchingChunked(ctx context.Context, taskIDs []string, buildQuery func(placeholders string) string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(taskIDs))
+	unique := make([]string, 0, len(taskIDs))
+	for _, raw := range taskIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const maxInChunk = 400
+	for start := 0; start < len(unique); start += maxInChunk {
+		end := start + maxInChunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.rdb().QueryContext(ctx, buildQuery(placeholders), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tid string
+			if sErr := rows.Scan(&tid); sErr == nil && tid != "" {
+				out[tid] = true
+			}
+		}
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			return nil, rErr
+		}
+	}
+	return out, nil
 }
 
 // UpdateTask atomically reads, mutates, and persists a task row inside a single SQLite transaction,
@@ -1346,6 +1601,7 @@ UPDATE tasks SET source=?, external_id=?, sync_key=?, payload_json=?, status=?, 
 	screenUpdated := false
 	newScreen := ""
 	if t.LiveScreen != "" {
+		t.LiveScreen = capTaskScreenBytes(t.LiveScreen, maxTaskScreenBytes)
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_screens(task_id, screen, updated_at) VALUES(?, ?, ?)
 ON CONFLICT(task_id) DO UPDATE SET screen=excluded.screen, updated_at=excluded.updated_at
@@ -1695,10 +1951,11 @@ func (s *Store) ListTasksForMobile(ctx context.Context) ([]domain.Task, error) {
 func (s *Store) ListTasksForSnapshot(ctx context.Context, focusedTaskID string) ([]domain.Task, error) {
 	focusedTaskID = strings.TrimSpace(focusedTaskID)
 	var (
-		out        []domain.Task
-		idxByID    map[string]int
-		missingIDs []string
-		cacheGen   uint64
+		out                  []domain.Task
+		idxByID              map[string]int
+		missingIDs           []string
+		missingScreenIdxByID map[string]int
+		cacheGen             uint64
 	)
 	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
 		cacheGen = s.taskCacheGen.Load()
@@ -1708,7 +1965,6 @@ func (s *Store) ListTasksForSnapshot(ctx context.Context, focusedTaskID string) 
 		}
 		hasCP := len(st.unresolvedCPs) > 0
 		hasAtt := len(st.attachmentsByTask) > 0
-		hasScr := len(st.screensByTask) > 0
 		for i := range out {
 			base := &out[i]
 			id := base.ID
@@ -1718,19 +1974,34 @@ func (s *Store) ListTasksForSnapshot(ctx context.Context, focusedTaskID string) 
 				}
 			}
 			stt := base.Status
-			isActiveOrFocused := stt == domain.StatusRunning || stt == domain.StatusNeedsMe ||
-				stt == domain.StatusReview || stt == domain.StatusPaused ||
-				stt == domain.StatusQueued || (focusedTaskID != "" && id == focusedTaskID)
+			isActive := isActiveScreenCacheStatus(stt)
+			isActiveOrFocused := isActive || (focusedTaskID != "" && id == focusedTaskID)
 			if isActiveOrFocused {
 				if hasAtt {
 					if atts := st.attachmentsByTask[id]; len(atts) > 0 {
 						base.Attachments = cloneAttachments(atts)
 					}
 				}
-				if hasScr {
-					if scr := st.screensByTask[id]; scr != "" {
+				if scr, ok := st.screensByTask[id]; ok {
+					if scr != "" {
 						base.LiveScreen = scr
 					}
+				} else if isActive {
+					if _, unloaded := st.unloadedActiveScreens[id]; unloaded {
+						if missingScreenIdxByID == nil {
+							missingScreenIdxByID = make(map[string]int, 2)
+						}
+						missingScreenIdxByID[id] = i
+					}
+				} else if scr, ok := st.histScreens.peek(id); ok {
+					if scr != "" {
+						base.LiveScreen = scr
+					}
+				} else {
+					if missingScreenIdxByID == nil {
+						missingScreenIdxByID = make(map[string]int, 2)
+					}
+					missingScreenIdxByID[id] = i
 				}
 				if cachedSteps, ok := st.stepsByTask[id]; ok {
 					if len(cachedSteps) > 0 {
@@ -1750,8 +2021,16 @@ func (s *Store) ListTasksForSnapshot(ctx context.Context, focusedTaskID string) 
 			}
 		}
 	})
-	if err != nil || len(out) == 0 || len(missingIDs) == 0 {
+	if err != nil || len(out) == 0 {
 		return out, err
+	}
+	for tid, idx := range missingScreenIdxByID {
+		if scr, sErr := s.GetTaskScreen(ctx, tid); sErr == nil && scr != "" {
+			out[idx].LiveScreen = scr
+		}
+	}
+	if len(missingIDs) == 0 {
+		return out, nil
 	}
 
 	const maxInChunk = 400
@@ -1924,6 +2203,24 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 	})
 	if err != nil || len(out) == 0 {
 		return out, err
+	}
+
+	// Hydrate screens for non-archived non-active tasks directly from SQLite (not held in active screensByTask).
+	if histScrRows, hErr := s.rdb().QueryContext(ctx, `
+SELECT s.task_id, s.screen
+FROM task_screens s
+INNER JOIN tasks t ON t.id = s.task_id
+WHERE t.status != 'archived'
+  AND t.status NOT IN ('running', 'needs_me', 'review', 'paused', 'queued')`); hErr == nil {
+		for histScrRows.Next() {
+			var tid, scr string
+			if sErr := histScrRows.Scan(&tid, &scr); sErr == nil && scr != "" {
+				if idx, ok := idxByID[tid]; ok && out[idx].LiveScreen == "" {
+					out[idx].LiveScreen = tailRunes(scr, 4096)
+				}
+			}
+		}
+		_ = histScrRows.Close()
 	}
 
 	// Batch-load bounded latest steps per non-archived task: up to 120 for active tasks, 15 for historical

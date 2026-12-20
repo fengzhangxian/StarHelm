@@ -38,6 +38,7 @@ import {
   TIME_SCOPE_OPTIONS,
   type SortOrder,
   type SourceFilter,
+  type TaskDateChip,
   type TaskFilter,
   type TaskFilterState,
   type TaskListRow,
@@ -472,6 +473,549 @@ const SwipeableTaskRow = React.memo(function SwipeableTaskRow({
   );
 });
 
+const taskRowKeyExtractor = (row: TaskListRow) => row.key;
+
+function resolveBadgeColors(
+  theme: ThemePalette,
+  tone: 'ok' | 'warn' | 'err' | 'accent' | 'muted',
+) {
+  switch (tone) {
+    case 'ok':
+      return { bg: theme.okSoft, fg: theme.ok };
+    case 'warn':
+      return { bg: theme.warnSoft, fg: theme.warn };
+    case 'err':
+      return { bg: theme.errSoft, fg: theme.err };
+    case 'accent':
+      return { bg: theme.accentSoft, fg: theme.accent };
+    default:
+      return { bg: theme.sub, fg: theme.text2 };
+  }
+}
+
+type TaskSectionRowData = Extract<TaskListRow, { type: 'section' }>;
+
+const TaskSectionHeaderRow = React.memo(function TaskSectionHeaderRow({
+  row,
+  theme,
+  showPostpone,
+  postponingBatch,
+  onToggleCollapse,
+  onPostponeOverdue,
+}: {
+  row: TaskSectionRowData;
+  theme: ThemePalette;
+  showPostpone: boolean;
+  postponingBatch: boolean;
+  onToggleCollapse: (sectionId: string) => void;
+  onPostponeOverdue: (overdueIds: string[]) => void;
+}) {
+  const secColor =
+    row.tone === 'err'
+      ? theme.err
+      : row.tone === 'accent'
+        ? theme.accent
+        : row.tone === 'done'
+          ? theme.ok
+          : theme.text2;
+  const secBg =
+    row.tone === 'err'
+      ? theme.errSoft
+      : row.tone === 'accent'
+        ? theme.accentSoft
+        : row.tone === 'done'
+          ? theme.okSoft
+          : theme.sub;
+
+  const handleToggle = useCallback(() => {
+    onToggleCollapse(row.sectionId);
+  }, [onToggleCollapse, row.sectionId]);
+
+  const handlePostpone = useCallback(() => {
+    if (!row.overdueIds?.length) return;
+    onPostponeOverdue(row.overdueIds);
+  }, [onPostponeOverdue, row.overdueIds]);
+
+  return (
+    <View style={styles.bucketHeaderRow}>
+      <Pressable onPress={handleToggle} style={styles.bucketHeaderLeft} hitSlop={6}>
+        <Ionicons
+          name={row.collapsed ? 'chevron-forward' : 'chevron-down'}
+          size={13.5}
+          color={secColor}
+        />
+        <Text style={[styles.bucketTitle, { color: secColor }]}>{row.title}</Text>
+        <View style={[styles.bucketCountPill, { backgroundColor: secBg }]}>
+          <Text
+            style={{
+              color: secColor,
+              fontSize: 11,
+              fontWeight: '700',
+              fontVariant: ['tabular-nums'],
+            }}
+          >
+            {row.count}
+          </Text>
+        </View>
+      </Pressable>
+      {showPostpone && (
+        <Pressable
+          disabled={postponingBatch}
+          onPress={handlePostpone}
+          hitSlop={6}
+          style={[
+            styles.bucketPostponeBtn,
+            {
+              backgroundColor: theme.errSoft,
+              opacity: postponingBatch ? 0.6 : 1,
+            },
+          ]}
+        >
+          <Ionicons name="arrow-forward-circle-outline" size={12.5} color={theme.err} />
+          <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }}>
+            {postponingBatch ? '顺延中…' : '一键顺延'}
+          </Text>
+        </Pressable>
+      )}
+    </View>
+  );
+});
+
+const TaskListRowItem = React.memo(function TaskListRowItem({
+  task,
+  theme,
+  isSelected,
+  isSwipedOpen,
+  isMultiMode,
+  isSplitSelect,
+  online,
+  canMutate,
+  isDragging,
+  showDragGrip,
+  multiDragCount,
+  dateChip,
+  ownerBadge,
+  hostLabel,
+  hostLabelScheduled,
+  onSwipeOpen,
+  onSwipeClose,
+  onPressTask,
+  onLongPressTask,
+  onQuickCloseTask,
+  onQuickReopenTask,
+  onQuickToggleShelve,
+  onQuickTogglePin,
+  onPostponeTask,
+  onDispatchTask,
+  onDragStartTask,
+  onDragMove,
+  onDragEndTask,
+  onDragCancel,
+}: {
+  task: MobileTaskSummary;
+  theme: ThemePalette;
+  isSelected: boolean;
+  isSwipedOpen: boolean;
+  isMultiMode: boolean;
+  isSplitSelect: boolean;
+  online: boolean;
+  canMutate: boolean;
+  isDragging: boolean;
+  showDragGrip: boolean;
+  multiDragCount: number;
+  dateChip: TaskDateChip | null;
+  ownerBadge: string;
+  hostLabel: string;
+  hostLabelScheduled: boolean;
+  onSwipeOpen: (taskId: string) => void;
+  onSwipeClose: (taskId: string) => void;
+  onPressTask: (task: MobileTaskSummary) => void;
+  onLongPressTask: (taskId: string) => void;
+  onQuickCloseTask?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickReopenTask?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickToggleShelve?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickTogglePin?: (task: MobileTaskSummary) => Promise<void>;
+  onPostponeTask?: (taskId: string) => void;
+  onDispatchTask: (task: MobileTaskSummary) => void;
+  onDragStartTask: (task: MobileTaskSummary, x: number, y: number) => void;
+  onDragMove: (x: number, y: number) => void;
+  onDragEndTask: (x: number, y: number, task: MobileTaskSummary) => void;
+  onDragCancel: () => void;
+}) {
+  const st = STATUS_BADGE[task.status] || { label: task.status, tone: 'muted' as const };
+  const c = resolveBadgeColors(theme, st.tone);
+  const isDispatchable = task.status === 'inbox' || task.status === 'failed';
+  const canQuickDispatch = online && isDispatchable;
+  const updatedAgo = fmtIsoAgo(task.updatedAt);
+  const rawMetaParts = [task.repoName, task.sourceLabel].filter(Boolean);
+  const metaParts = isSplitSelect
+    ? (rawMetaParts[0] || '').split(' · ')[0]
+    : rawMetaParts.join(' · ');
+  const isMultiDrag = multiDragCount > 1;
+  const showProminentDrag = isDispatchable || isMultiDrag;
+  const showFoot = Boolean(
+    task.stationId || updatedAgo || (!isMultiMode && isDispatchable) || showDragGrip,
+  );
+
+  const swipeActions = useMemo<SwipeActionItem[]>(() => {
+    const acts: SwipeActionItem[] = [];
+    if (!canMutate || isMultiMode) return acts;
+    if (task.status !== 'done' && task.status !== 'running' && onQuickCloseTask) {
+      acts.push({
+        key: 'done',
+        label: '完成',
+        icon: 'checkmark-done-outline',
+        bg: theme.okSoft,
+        border: theme.okBorder,
+        fg: theme.ok,
+        onPress: () => {
+          Alert.alert('确认标记完成', `将「${task.title}」移入已完成？`, [
+            { text: '取消', style: 'cancel' },
+            { text: '标记完成', onPress: () => void onQuickCloseTask(task) },
+          ]);
+        },
+      });
+    } else if ((task.status === 'done' || task.status === 'cancelled') && onQuickReopenTask) {
+      acts.push({
+        key: 'reopen',
+        label: '重开',
+        icon: 'refresh-circle-outline',
+        bg: theme.accentSoft,
+        border: theme.accentBorder,
+        fg: theme.accent,
+        onPress: () => void onQuickReopenTask(task),
+      });
+    }
+    if (task.status !== 'running' && onQuickToggleShelve) {
+      const isSh = task.status === 'shelved';
+      acts.push({
+        key: 'shelve',
+        label: isSh ? '恢复' : '搁置',
+        icon: isSh ? 'sunny-outline' : 'moon-outline',
+        bg: isSh ? theme.accentSoft : theme.warnSoft,
+        border: isSh ? theme.accentBorder : theme.warnBorder,
+        fg: isSh ? theme.accent : theme.warn,
+        onPress: () => void onQuickToggleShelve(task),
+      });
+    }
+    if (onQuickTogglePin) {
+      acts.push({
+        key: 'pin',
+        label: task.pinned ? '取消置顶' : '置顶',
+        icon: task.pinned ? 'pin' : 'pin-outline',
+        bg: task.pinned ? theme.accentSoft : theme.sub,
+        border: task.pinned ? theme.accentBorder : theme.border,
+        fg: task.pinned ? theme.accent : theme.text2,
+        onPress: () => void onQuickTogglePin(task),
+      });
+    }
+    return acts;
+  }, [
+    canMutate,
+    isMultiMode,
+    task,
+    theme,
+    onQuickCloseTask,
+    onQuickReopenTask,
+    onQuickToggleShelve,
+    onQuickTogglePin,
+  ]);
+
+  const handleSwipeOpen = useCallback(() => {
+    onSwipeOpen(task.id);
+  }, [onSwipeOpen, task.id]);
+
+  const handleSwipeClose = useCallback(() => {
+    onSwipeClose(task.id);
+  }, [onSwipeClose, task.id]);
+
+  const handlePress = useCallback(() => {
+    onPressTask(task);
+  }, [onPressTask, task]);
+
+  const handleLongPress = useCallback(() => {
+    onLongPressTask(task.id);
+  }, [onLongPressTask, task.id]);
+
+  const handleDragStart = useCallback(
+    (x: number, y: number) => {
+      onDragStartTask(task, x, y);
+    },
+    [onDragStartTask, task],
+  );
+
+  const handleDragEnd = useCallback(
+    (x: number, y: number) => {
+      onDragEndTask(x, y, task);
+    },
+    [onDragEndTask, task],
+  );
+
+  return (
+    <SwipeableTaskRow
+      open={isSwipedOpen}
+      disabled={!canMutate || isMultiMode || isDragging}
+      actions={swipeActions}
+      onOpen={handleSwipeOpen}
+      onClose={handleSwipeClose}
+    >
+      <Pressable
+        onPress={handlePress}
+        onLongPress={handleLongPress}
+        delayLongPress={450}
+        style={({ pressed }) => [{ opacity: pressed ? 0.9 : 1 }]}
+      >
+        <GlassSurface
+          theme={theme}
+          blur={false}
+          radius={RADIUS.lg}
+          style={[
+            isSelected ? { borderColor: theme.accent, backgroundColor: theme.accentSoft } : undefined,
+            task.status === 'done' ? { opacity: 0.72 } : undefined,
+          ]}
+        >
+          <View style={styles.cardInner}>
+            {/* Row 1: Title-first hierarchy + compact status pill */}
+            <View style={styles.cardTitleRow}>
+              {isMultiMode && (
+                <Ionicons
+                  name={isSelected ? 'checkmark-circle' : 'ellipse-outline'}
+                  size={19}
+                  color={isSelected ? theme.accent : theme.text3}
+                  style={{ marginTop: 1 }}
+                />
+              )}
+              <Text
+                style={[
+                  styles.cardTitle,
+                  { color: theme.text1 },
+                  task.status === 'done' && { textDecorationLine: 'line-through', color: theme.text3 },
+                ]}
+                numberOfLines={2}
+              >
+                {task.pinned ? '★ ' : ''}
+                {task.title}
+              </Text>
+              <View style={[styles.badge, { backgroundColor: c.bg }]}>
+                <View style={[styles.badgeDot, { backgroundColor: c.fg }]} />
+                <Text style={{ color: c.fg, fontSize: 11, fontWeight: '600' }}>{st.label}</Text>
+              </View>
+            </View>
+
+            {/* Row 2: Single non-wrapping quiet meta line + owner host / target host / due / split pills */}
+            {(metaParts ||
+              dateChip ||
+              ownerBadge ||
+              hostLabel ||
+              (task.splitCount && task.splitCount > 0)) && (
+              <View style={styles.cardMetaRow}>
+                <View style={styles.metaQuietWrap}>
+                  {task.repoName ? (
+                    <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
+                  ) : null}
+                  <Text style={[styles.metaQuietTxt, { color: theme.text3 }]} numberOfLines={1}>
+                    {metaParts}
+                  </Text>
+                </View>
+                <View style={styles.metaPillsRight}>
+                  {ownerBadge ? (
+                    <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                      <Ionicons name="desktop-outline" size={10} color={theme.text3} />
+                      <Text
+                        style={[styles.metaChipTxt, { color: theme.text2, maxWidth: 86 }]}
+                        numberOfLines={1}
+                      >
+                        {ownerBadge}
+                      </Text>
+                    </View>
+                  ) : hostLabel && hostLabelScheduled ? (
+                    <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
+                      <Text
+                        style={[styles.metaChipTxt, { color: theme.accent, fontWeight: '600', maxWidth: 108 }]}
+                        numberOfLines={1}
+                      >
+                        {`⏰ → ${hostLabel}`}
+                      </Text>
+                    </View>
+                  ) : hostLabel ? (
+                    <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                      <Ionicons name="desktop-outline" size={10} color={theme.text3} />
+                      <Text
+                        style={[styles.metaChipTxt, { color: theme.text2, maxWidth: 96 }]}
+                        numberOfLines={1}
+                      >
+                        {`→ ${hostLabel}`}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {task.splitCount && task.splitCount > 0 ? (
+                    <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
+                      <Ionicons name="layers-outline" size={10} color={theme.accent} />
+                      <Text style={[styles.metaChipTxt, { color: theme.accent, fontWeight: '600' }]}>
+                        已拆 {task.splitCount}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {dateChip ? (
+                    <View
+                      style={[
+                        styles.metaChip,
+                        {
+                          backgroundColor:
+                            dateChip.tone === 'err'
+                              ? theme.errSoft
+                              : dateChip.tone === 'warn'
+                                ? theme.warnSoft
+                                : dateChip.tone === 'accent'
+                                  ? theme.accentSoft
+                                  : theme.sub,
+                        },
+                      ]}
+                    >
+                      <Ionicons
+                        name={dateChip.isMultiDay ? 'calendar-number-outline' : 'calendar-outline'}
+                        size={10.5}
+                        color={
+                          dateChip.tone === 'err'
+                            ? theme.err
+                            : dateChip.tone === 'warn'
+                              ? theme.warn
+                              : dateChip.tone === 'accent'
+                                ? theme.accent
+                                : theme.text3
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.metaChipTxt,
+                          {
+                            color:
+                              dateChip.tone === 'err'
+                                ? theme.err
+                                : dateChip.tone === 'warn'
+                                  ? theme.warn
+                                  : dateChip.tone === 'accent'
+                                    ? theme.accent
+                                    : theme.text2,
+                            fontWeight: dateChip.tone === 'muted' ? '500' : '600',
+                          },
+                        ]}
+                      >
+                        {dateChip.label}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {dateChip?.overdue && canMutate && onPostponeTask && !isMultiMode ? (
+                    <Pressable
+                      onPress={e => {
+                        e.stopPropagation();
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                        onPostponeTask(task.id);
+                      }}
+                      hitSlop={6}
+                      style={[
+                        styles.postponeChip,
+                        {
+                          backgroundColor: theme.errSoft,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '700' }}>顺延</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            )}
+
+            {task.checkpointTitle ? (
+              <View style={[styles.cpAlert, { backgroundColor: theme.warnSoft }]}>
+                <Ionicons name="hand-left-outline" size={14} color={theme.warn} />
+                <Text style={{ color: theme.warn, fontSize: 12.5, flex: 1, lineHeight: 18 }} numberOfLines={2}>
+                  {stripMarkdownPreview(task.checkpointTitle)}
+                </Text>
+              </View>
+            ) : task.latestSummary ? (
+              <Text style={[styles.summary, { color: theme.text2 }]} numberOfLines={2}>
+                {stripMarkdownPreview(task.latestSummary)}
+              </Text>
+            ) : null}
+
+            {showFoot && (
+              <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
+                <View style={styles.stationRow}>
+                  {task.stationId ? (
+                    <>
+                      <Ionicons name="hardware-chip-outline" size={12.5} color={theme.text3} />
+                      <Text
+                        style={{ color: theme.text3, fontSize: 11.5, flexShrink: 1 }}
+                        numberOfLines={1}
+                      >
+                        {task.stationId}
+                        {task.model ? ` · ${task.model}` : ''}
+                      </Text>
+                    </>
+                  ) : !updatedAgo ? (
+                    <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                      拖到左侧工位或长按多选
+                    </Text>
+                  ) : null}
+                  {updatedAgo ? (
+                    <Text
+                      style={{ color: theme.text3, fontSize: 11.5, flexShrink: 0, opacity: 0.85 }}
+                      numberOfLines={1}
+                    >
+                      {task.stationId ? `· ${updatedAgo}` : updatedAgo}
+                    </Text>
+                  ) : null}
+                </View>
+                <View style={styles.cardFootActs}>
+                  {showDragGrip && (
+                    <TaskDragGrip
+                      theme={theme}
+                      subtle={!showProminentDrag}
+                      disabled={!online}
+                      label={
+                        isMultiDrag
+                          ? `拖 ${multiDragCount} 项`
+                          : isDispatchable
+                            ? '拖拽'
+                            : undefined
+                      }
+                      onDragStart={handleDragStart}
+                      onDragMove={onDragMove}
+                      onDragEnd={handleDragEnd}
+                      onDragCancel={onDragCancel}
+                    />
+                  )}
+                  {!isMultiMode && isDispatchable && (
+                    <Pressable
+                      disabled={!online}
+                      hitSlop={6}
+                      style={[
+                        styles.dispatchPill,
+                        { backgroundColor: theme.accentSoft, opacity: online ? 1 : 0.4 },
+                      ]}
+                      onPress={e => {
+                        e.stopPropagation();
+                        if (!canQuickDispatch) return;
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                        onDispatchTask(task);
+                      }}
+                    >
+                      <Ionicons name="paper-plane-outline" size={12} color={theme.accent} />
+                      <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>派发</Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            )}
+          </View>
+        </GlassSurface>
+      </Pressable>
+    </SwipeableTaskRow>
+  );
+});
+
 export const TasksScreen = React.memo(function TasksScreen({
   theme,
   host,
@@ -876,21 +1420,269 @@ export const TasksScreen = React.memo(function TasksScreen({
         : theme.text3;
   const canMutate = online || Boolean(offlineMailboxMode) || Boolean(host);
   const canQuickCreate = canMutate;
+  const isMultiMode = selectMode || selectedIds.size > 0;
+  const isDragging = Boolean(dragTasks);
+  const hasReadyStations = readyStations.length > 0;
+  const hasQuery = query.trim().length > 0;
 
-  const badgeColors = (tone: 'ok' | 'warn' | 'err' | 'accent' | 'muted') => {
-    switch (tone) {
-      case 'ok':
-        return { bg: theme.okSoft, fg: theme.ok };
-      case 'warn':
-        return { bg: theme.warnSoft, fg: theme.warn };
-      case 'err':
-        return { bg: theme.errSoft, fg: theme.err };
-      case 'accent':
-        return { bg: theme.accentSoft, fg: theme.accent };
-      default:
-        return { bg: theme.sub, fg: theme.text2 };
-    }
-  };
+  const swipedTaskIdRef = useRef(swipedTaskId);
+  swipedTaskIdRef.current = swipedTaskId;
+  const canMutateRef = useRef(canMutate);
+  canMutateRef.current = canMutate;
+  const isMultiModeRef = useRef(isMultiMode);
+  isMultiModeRef.current = isMultiMode;
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+  const selectedTaskListRef = useRef(selectedTaskList);
+  selectedTaskListRef.current = selectedTaskList;
+  const postponingBatchRef = useRef(postponingBatch);
+  postponingBatchRef.current = postponingBatch;
+
+  const handleScrollBeginDrag = useCallback(() => {
+    if (swipedTaskIdRef.current) setSwipedTaskId('');
+  }, []);
+
+  const handleSwipeOpen = useCallback((taskId: string) => {
+    setSwipedTaskId(taskId);
+  }, []);
+
+  const handleSwipeClose = useCallback((taskId: string) => {
+    setSwipedTaskId(prev => (prev === taskId ? '' : prev));
+  }, []);
+
+  const handleRowPress = useCallback(
+    (task: MobileTaskSummary) => {
+      if (swipedTaskIdRef.current) {
+        setSwipedTaskId('');
+        return;
+      }
+      Haptics.selectionAsync().catch(() => {});
+      if (isMultiModeRef.current) {
+        toggleSelect(task.id);
+      } else {
+        onSelectTask(task);
+      }
+    },
+    [toggleSelect, onSelectTask],
+  );
+
+  const handleRowLongPress = useCallback((taskId: string) => {
+    if (!canMutateRef.current) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    setSelectMode(true);
+    setSelectedIds(prev => {
+      if (prev.has(taskId)) return prev;
+      const next = new Set(prev);
+      next.add(taskId);
+      return next;
+    });
+  }, []);
+
+  const handlePostponeOverdue = useCallback(
+    (overdueIds: string[]) => {
+      if (!onPostponeTasks || postponingBatchRef.current || overdueIds.length === 0) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      setPostponingBatch(true);
+      void Promise.resolve(onPostponeTasks(overdueIds, '已逾期')).finally(() => {
+        setPostponingBatch(false);
+      });
+    },
+    [onPostponeTasks],
+  );
+
+  const handlePostponeSingle = useCallback(
+    (taskId: string) => {
+      if (!onPostponeTasks) return;
+      void onPostponeTasks([taskId]);
+    },
+    [onPostponeTasks],
+  );
+
+  const handleDispatchFromRow = useCallback(
+    (task: MobileTaskSummary) => {
+      const sel = selectedTaskListRef.current;
+      const payload = selectedIdsRef.current.has(task.id) && sel.length > 1 ? sel : [task];
+      onDispatchTasks(payload);
+    },
+    [onDispatchTasks],
+  );
+
+  const handleDragStartFromRow = useCallback(
+    (task: MobileTaskSummary, x: number, y: number) => {
+      const sel = selectedTaskListRef.current;
+      const payload = selectedIdsRef.current.has(task.id) && sel.length > 1 ? sel : [task];
+      startDrag(payload, x, y);
+    },
+    [startDrag],
+  );
+
+  const handleDragEndFromRow = useCallback(
+    (x: number, y: number, task: MobileTaskSummary) => {
+      const sel = selectedTaskListRef.current;
+      const payload = selectedIdsRef.current.has(task.id) && sel.length > 1 ? sel : [task];
+      endDrag(x, y, payload);
+    },
+    [endDrag],
+  );
+
+  const handleResetFilters = useCallback(() => {
+    setFilterState({ ...DEFAULT_TASK_FILTER_STATE });
+  }, []);
+
+  const listContentContainerStyle = useMemo(
+    () => [
+      styles.list,
+      { paddingBottom: listBottomPadding },
+      isSplitSelect && styles.listWithLeftRail,
+    ],
+    [listBottomPadding, isSplitSelect],
+  );
+
+  const listEmptyComponent = useMemo(
+    () => (
+      <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={styles.emptyCard}>
+        <View style={styles.emptyInner}>
+          <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+            <Ionicons name="checkmark-done-outline" size={24} color={theme.text3} />
+          </View>
+          <Text style={[styles.emptyTitle, { color: theme.text2 }]}>
+            {filter === 'done'
+              ? '暂无已完成记录'
+              : filter === 'shelved'
+                ? '暂无已搁置任务'
+                : activeFilterCount > 0 || hasQuery
+                  ? '当前筛选条件下暂无匹配任务'
+                  : '当前范围暂无任务'}
+          </Text>
+          {activeFilterCount > 0 && (
+            <Pressable
+              onPress={handleResetFilters}
+              style={[
+                styles.emptyResetBtn,
+                { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+              ]}
+            >
+              <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>重置筛选条件</Text>
+            </Pressable>
+          )}
+        </View>
+      </GlassSurface>
+    ),
+    [theme, filter, activeFilterCount, hasQuery, handleResetFilters],
+  );
+
+  const renderTaskRow = useCallback(
+    ({ item: row }: { item: TaskListRow }) => {
+      if (row.type === 'section') {
+        const showPostpone = Boolean(
+          row.sectionId === 'overdue' &&
+            row.overdueIds &&
+            row.overdueIds.length > 0 &&
+            canMutate &&
+            onPostponeTasks &&
+            !isMultiMode,
+        );
+        return (
+          <TaskSectionHeaderRow
+            row={row}
+            theme={theme}
+            showPostpone={showPostpone}
+            postponingBatch={postponingBatch}
+            onToggleCollapse={toggleSectionCollapse}
+            onPostponeOverdue={handlePostponeOverdue}
+          />
+        );
+      }
+
+      const item = row.task;
+      const isSelected = selectedIds.has(item.id);
+      const dateChip = taskMeta.byId.get(item.id)?.dateChip ?? formatTaskDateChip(item, taskMeta.now);
+      const ownerBadge =
+        item.ownerHostId || item.ownerHostName
+          ? resolvePeerHostName(item.ownerHostId, syncSpace?.peers, item.ownerHostName, syncSpace?.memberAliases)
+          : '';
+      const scheduledTargetHostName =
+        !ownerBadge && item.scheduledDispatchAt && item.targetHostId
+          ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
+          : '';
+      const pendingTargetHostName =
+        !ownerBadge && !scheduledTargetHostName && item.targetHostId
+          ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
+          : '';
+      const hostLabel = scheduledTargetHostName || pendingTargetHostName;
+      const hostLabelScheduled = Boolean(scheduledTargetHostName);
+      const showDragGrip = !isMultiMode && hasReadyStations && item.status !== 'done';
+      const multiDragCount = isSelected && selectedTaskList.length > 1 ? selectedTaskList.length : 0;
+
+      return (
+        <TaskListRowItem
+          task={item}
+          theme={theme}
+          isSelected={isSelected}
+          isSwipedOpen={swipedTaskId === item.id}
+          isMultiMode={isMultiMode}
+          isSplitSelect={isSplitSelect}
+          online={online}
+          canMutate={canMutate}
+          isDragging={isDragging}
+          showDragGrip={showDragGrip}
+          multiDragCount={multiDragCount}
+          dateChip={dateChip}
+          ownerBadge={ownerBadge}
+          hostLabel={hostLabel}
+          hostLabelScheduled={hostLabelScheduled}
+          onSwipeOpen={handleSwipeOpen}
+          onSwipeClose={handleSwipeClose}
+          onPressTask={handleRowPress}
+          onLongPressTask={handleRowLongPress}
+          onQuickCloseTask={onQuickCloseTask}
+          onQuickReopenTask={onQuickReopenTask}
+          onQuickToggleShelve={onQuickToggleShelve}
+          onQuickTogglePin={onQuickTogglePin}
+          onPostponeTask={onPostponeTasks ? handlePostponeSingle : undefined}
+          onDispatchTask={handleDispatchFromRow}
+          onDragStartTask={handleDragStartFromRow}
+          onDragMove={moveDrag}
+          onDragEndTask={handleDragEndFromRow}
+          onDragCancel={cancelDrag}
+        />
+      );
+    },
+    [
+      canMutate,
+      onPostponeTasks,
+      isMultiMode,
+      theme,
+      postponingBatch,
+      toggleSectionCollapse,
+      handlePostponeOverdue,
+      selectedIds,
+      taskMeta,
+      syncSpace?.peers,
+      syncSpace?.memberAliases,
+      host,
+      hasReadyStations,
+      selectedTaskList.length,
+      swipedTaskId,
+      isSplitSelect,
+      online,
+      isDragging,
+      handleSwipeOpen,
+      handleSwipeClose,
+      handleRowPress,
+      handleRowLongPress,
+      onQuickCloseTask,
+      onQuickReopenTask,
+      onQuickToggleShelve,
+      onQuickTogglePin,
+      handlePostponeSingle,
+      handleDispatchFromRow,
+      handleDragStartFromRow,
+      moveDrag,
+      handleDragEndFromRow,
+      cancelDrag,
+    ],
+  );
 
   return (
     <View
@@ -1332,19 +2124,14 @@ export const TasksScreen = React.memo(function TasksScreen({
         <FlatList
           ref={listRef}
           data={bucketed.rows}
-          keyExtractor={row => row.key}
+          keyExtractor={taskRowKeyExtractor}
           scrollEnabled={!dragTasks}
-          onScrollBeginDrag={() => {
-            if (swipedTaskId) setSwipedTaskId('');
-          }}
+          onScrollBeginDrag={handleScrollBeginDrag}
           initialNumToRender={14}
           maxToRenderPerBatch={12}
           windowSize={7}
-          contentContainerStyle={[
-            styles.list,
-            { paddingBottom: listBottomPadding },
-            isSplitSelect && styles.listWithLeftRail,
-          ]}
+          removeClippedSubviews={Platform.OS === 'android'}
+          contentContainerStyle={listContentContainerStyle}
           showsVerticalScrollIndicator={false}
           refreshControl={
             <RefreshControl
@@ -1356,491 +2143,8 @@ export const TasksScreen = React.memo(function TasksScreen({
               enabled={!dragTasks && !selectMode}
             />
           }
-          ListEmptyComponent={
-            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={styles.emptyCard}>
-              <View style={styles.emptyInner}>
-                <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
-                  <Ionicons name="checkmark-done-outline" size={24} color={theme.text3} />
-                </View>
-                <Text style={[styles.emptyTitle, { color: theme.text2 }]}>
-                  {filter === 'done'
-                    ? '暂无已完成记录'
-                    : filter === 'shelved'
-                      ? '暂无已搁置任务'
-                      : activeFilterCount > 0 || query.trim()
-                        ? '当前筛选条件下暂无匹配任务'
-                        : '当前范围暂无任务'}
-                </Text>
-                {activeFilterCount > 0 && (
-                  <Pressable
-                    onPress={() => setFilterState({ ...DEFAULT_TASK_FILTER_STATE })}
-                    style={[
-                      styles.emptyResetBtn,
-                      { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
-                    ]}
-                  >
-                    <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>重置筛选条件</Text>
-                  </Pressable>
-                )}
-              </View>
-            </GlassSurface>
-          }
-          renderItem={({ item: row }) => {
-            if (row.type === 'section') {
-              const secColor =
-                row.tone === 'err'
-                  ? theme.err
-                  : row.tone === 'accent'
-                    ? theme.accent
-                    : row.tone === 'done'
-                      ? theme.ok
-                      : theme.text2;
-              const secBg =
-                row.tone === 'err'
-                  ? theme.errSoft
-                  : row.tone === 'accent'
-                    ? theme.accentSoft
-                    : row.tone === 'done'
-                      ? theme.okSoft
-                      : theme.sub;
-              return (
-                <View style={styles.bucketHeaderRow}>
-                  <Pressable
-                    onPress={() => toggleSectionCollapse(row.sectionId)}
-                    style={styles.bucketHeaderLeft}
-                    hitSlop={6}
-                  >
-                    <Ionicons
-                      name={row.collapsed ? 'chevron-forward' : 'chevron-down'}
-                      size={13.5}
-                      color={secColor}
-                    />
-                    <Text style={[styles.bucketTitle, { color: secColor }]}>{row.title}</Text>
-                    <View style={[styles.bucketCountPill, { backgroundColor: secBg }]}>
-                      <Text
-                        style={{
-                          color: secColor,
-                          fontSize: 11,
-                          fontWeight: '700',
-                          fontVariant: ['tabular-nums'],
-                        }}
-                      >
-                        {row.count}
-                      </Text>
-                    </View>
-                  </Pressable>
-                  {row.sectionId === 'overdue' &&
-                    row.overdueIds &&
-                    row.overdueIds.length > 0 &&
-                    canMutate &&
-                    onPostponeTasks &&
-                    !selectMode &&
-                    selectedIds.size === 0 && (
-                      <Pressable
-                        disabled={postponingBatch}
-                        onPress={async () => {
-                          if (postponingBatch || !row.overdueIds?.length) return;
-                          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                          setPostponingBatch(true);
-                          try {
-                            await onPostponeTasks(row.overdueIds, '已逾期');
-                          } finally {
-                            setPostponingBatch(false);
-                          }
-                        }}
-                        hitSlop={6}
-                        style={[
-                          styles.bucketPostponeBtn,
-                          {
-                            backgroundColor: theme.errSoft,
-                            opacity: postponingBatch ? 0.6 : 1,
-                          },
-                        ]}
-                      >
-                        <Ionicons name="arrow-forward-circle-outline" size={12.5} color={theme.err} />
-                        <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }}>
-                          {postponingBatch ? '顺延中…' : '一键顺延'}
-                        </Text>
-                      </Pressable>
-                    )}
-                </View>
-              );
-            }
-
-            const item = row.task;
-            const st = STATUS_BADGE[item.status] || { label: item.status, tone: 'muted' as const };
-            const c = badgeColors(st.tone);
-            const isMultiMode = selectMode || selectedIds.size > 0;
-            const isDispatchable = item.status === 'inbox' || item.status === 'failed';
-            const canQuickDispatch = online && isDispatchable;
-            const isSelected = selectedIds.has(item.id);
-            const dragPayload =
-              isSelected && selectedTaskList.length > 1 ? selectedTaskList : [item];
-            const dateChip = taskMeta.byId.get(item.id)?.dateChip ?? formatTaskDateChip(item, taskMeta.now);
-            const updatedAgo = fmtIsoAgo(item.updatedAt);
-            const rawMetaParts = [item.repoName, item.sourceLabel].filter(Boolean);
-            const metaParts = isSplitSelect
-              ? (rawMetaParts[0] || '').split(' · ')[0]
-              : rawMetaParts.join(' · ');
-            const isMultiDrag = isSelected && selectedTaskList.length > 1;
-            const showProminentDrag = isDispatchable || isMultiDrag;
-            const hasDragGrip = !isMultiMode && readyStations.length > 0 && item.status !== 'done';
-            const showFoot = Boolean(
-              item.stationId || updatedAgo || (!isMultiMode && isDispatchable) || hasDragGrip,
-            );
-
-            const swipeActions: SwipeActionItem[] = [];
-            if (canMutate && !isMultiMode) {
-              if (item.status !== 'done' && item.status !== 'running' && onQuickCloseTask) {
-                swipeActions.push({
-                  key: 'done',
-                  label: '完成',
-                  icon: 'checkmark-done-outline',
-                  bg: theme.okSoft,
-                  border: theme.okBorder,
-                  fg: theme.ok,
-                  onPress: () => {
-                    Alert.alert('确认标记完成', `将「${item.title}」移入已完成？`, [
-                      { text: '取消', style: 'cancel' },
-                      { text: '标记完成', onPress: () => void onQuickCloseTask(item) },
-                    ]);
-                  },
-                });
-              } else if ((item.status === 'done' || item.status === 'cancelled') && onQuickReopenTask) {
-                swipeActions.push({
-                  key: 'reopen',
-                  label: '重开',
-                  icon: 'refresh-circle-outline',
-                  bg: theme.accentSoft,
-                  border: theme.accentBorder,
-                  fg: theme.accent,
-                  onPress: () => void onQuickReopenTask(item),
-                });
-              }
-              if (item.status !== 'running' && onQuickToggleShelve) {
-                const isSh = item.status === 'shelved';
-                swipeActions.push({
-                  key: 'shelve',
-                  label: isSh ? '恢复' : '搁置',
-                  icon: isSh ? 'sunny-outline' : 'moon-outline',
-                  bg: isSh ? theme.accentSoft : theme.warnSoft,
-                  border: isSh ? theme.accentBorder : theme.warnBorder,
-                  fg: isSh ? theme.accent : theme.warn,
-                  onPress: () => void onQuickToggleShelve(item),
-                });
-              }
-              if (onQuickTogglePin) {
-                swipeActions.push({
-                  key: 'pin',
-                  label: item.pinned ? '取消置顶' : '置顶',
-                  icon: item.pinned ? 'pin' : 'pin-outline',
-                  bg: item.pinned ? theme.accentSoft : theme.sub,
-                  border: item.pinned ? theme.accentBorder : theme.border,
-                  fg: item.pinned ? theme.accent : theme.text2,
-                  onPress: () => void onQuickTogglePin(item),
-                });
-              }
-            }
-
-            const ownerHostLabel =
-              item.ownerHostId || item.ownerHostName
-                ? resolvePeerHostName(item.ownerHostId, syncSpace?.peers, item.ownerHostName, syncSpace?.memberAliases)
-                : '';
-            const scheduledTargetHostName =
-              !ownerHostLabel && item.scheduledDispatchAt && item.targetHostId
-                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
-                : '';
-            const pendingTargetHostName =
-              !ownerHostLabel && !scheduledTargetHostName && item.targetHostId
-                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
-                : '';
-
-            return (
-              <SwipeableTaskRow
-                open={swipedTaskId === item.id}
-                disabled={!canMutate || isMultiMode || Boolean(dragTasks)}
-                actions={swipeActions}
-                onOpen={() => setSwipedTaskId(item.id)}
-                onClose={() => setSwipedTaskId(prev => (prev === item.id ? '' : prev))}
-              >
-                <Pressable
-                  onPress={() => {
-                    if (swipedTaskId) {
-                      setSwipedTaskId('');
-                      return;
-                    }
-                    Haptics.selectionAsync().catch(() => {});
-                    if (selectMode || selectedIds.size > 0) {
-                      toggleSelect(item.id);
-                    } else {
-                      onSelectTask(item);
-                    }
-                  }}
-                  onLongPress={() => {
-                    if (!canMutate) return;
-                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-                    setSelectMode(true);
-                    setSelectedIds(prev => {
-                      if (prev.has(item.id)) return prev;
-                      const next = new Set(prev);
-                      next.add(item.id);
-                      return next;
-                    });
-                  }}
-                  delayLongPress={450}
-                  style={({ pressed }) => [{ opacity: pressed ? 0.9 : 1 }]}
-                >
-                  <GlassSurface
-                    theme={theme}
-                    blur={false}
-                    radius={RADIUS.lg}
-                    style={[
-                      isSelected ? { borderColor: theme.accent, backgroundColor: theme.accentSoft } : undefined,
-                      item.status === 'done' ? { opacity: 0.72 } : undefined,
-                    ]}
-                  >
-                    <View style={styles.cardInner}>
-                      {/* Row 1: Title-first hierarchy + compact status pill */}
-                      <View style={styles.cardTitleRow}>
-                        {(selectMode || selectedIds.size > 0) && (
-                          <Ionicons
-                            name={isSelected ? 'checkmark-circle' : 'ellipse-outline'}
-                            size={19}
-                            color={isSelected ? theme.accent : theme.text3}
-                            style={{ marginTop: 1 }}
-                          />
-                        )}
-                        <Text
-                          style={[
-                            styles.cardTitle,
-                            { color: theme.text1 },
-                            item.status === 'done' && { textDecorationLine: 'line-through', color: theme.text3 },
-                          ]}
-                          numberOfLines={2}
-                        >
-                          {item.pinned ? '★ ' : ''}
-                          {item.title}
-                        </Text>
-                        <View style={[styles.badge, { backgroundColor: c.bg }]}>
-                          <View style={[styles.badgeDot, { backgroundColor: c.fg }]} />
-                          <Text style={{ color: c.fg, fontSize: 11, fontWeight: '600' }}>{st.label}</Text>
-                        </View>
-                      </View>
-
-                      {/* Row 2: Single non-wrapping quiet meta line + owner host / target host / due / split pills */}
-                      {(metaParts ||
-                        dateChip ||
-                        ownerHostLabel ||
-                        scheduledTargetHostName ||
-                        pendingTargetHostName ||
-                        (item.splitCount && item.splitCount > 0)) && (
-                        <View style={styles.cardMetaRow}>
-                          <View style={styles.metaQuietWrap}>
-                            {item.repoName ? (
-                              <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
-                            ) : null}
-                            <Text style={[styles.metaQuietTxt, { color: theme.text3 }]} numberOfLines={1}>
-                              {metaParts}
-                            </Text>
-                          </View>
-                          <View style={styles.metaPillsRight}>
-                            {ownerHostLabel ? (
-                              <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
-                                <Ionicons name="desktop-outline" size={10} color={theme.text3} />
-                                <Text
-                                  style={[styles.metaChipTxt, { color: theme.text2, maxWidth: 86 }]}
-                                  numberOfLines={1}
-                                >
-                                  {ownerHostLabel}
-                                </Text>
-                              </View>
-                            ) : scheduledTargetHostName ? (
-                              <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
-                                <Text
-                                  style={[styles.metaChipTxt, { color: theme.accent, fontWeight: '600', maxWidth: 108 }]}
-                                  numberOfLines={1}
-                                >
-                                  {`⏰ → ${scheduledTargetHostName}`}
-                                </Text>
-                              </View>
-                            ) : pendingTargetHostName ? (
-                              <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
-                                <Ionicons name="desktop-outline" size={10} color={theme.text3} />
-                                <Text
-                                  style={[styles.metaChipTxt, { color: theme.text2, maxWidth: 96 }]}
-                                  numberOfLines={1}
-                                >
-                                  {`→ ${pendingTargetHostName}`}
-                                </Text>
-                              </View>
-                            ) : null}
-                            {item.splitCount && item.splitCount > 0 ? (
-                              <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
-                                <Ionicons name="layers-outline" size={10} color={theme.accent} />
-                                <Text style={[styles.metaChipTxt, { color: theme.accent, fontWeight: '600' }]}>
-                                  已拆 {item.splitCount}
-                                </Text>
-                              </View>
-                            ) : null}
-                            {dateChip ? (
-                              <View
-                                style={[
-                                  styles.metaChip,
-                                  {
-                                    backgroundColor:
-                                      dateChip.tone === 'err'
-                                        ? theme.errSoft
-                                        : dateChip.tone === 'warn'
-                                          ? theme.warnSoft
-                                          : dateChip.tone === 'accent'
-                                            ? theme.accentSoft
-                                            : theme.sub,
-                                  },
-                                ]}
-                              >
-                                <Ionicons
-                                  name={dateChip.isMultiDay ? 'calendar-number-outline' : 'calendar-outline'}
-                                  size={10.5}
-                                  color={
-                                    dateChip.tone === 'err'
-                                      ? theme.err
-                                      : dateChip.tone === 'warn'
-                                        ? theme.warn
-                                        : dateChip.tone === 'accent'
-                                          ? theme.accent
-                                          : theme.text3
-                                  }
-                                />
-                                <Text
-                                  style={[
-                                    styles.metaChipTxt,
-                                    {
-                                      color:
-                                        dateChip.tone === 'err'
-                                          ? theme.err
-                                          : dateChip.tone === 'warn'
-                                            ? theme.warn
-                                            : dateChip.tone === 'accent'
-                                              ? theme.accent
-                                              : theme.text2,
-                                      fontWeight: dateChip.tone === 'muted' ? '500' : '600',
-                                    },
-                                  ]}
-                                >
-                                  {dateChip.label}
-                                </Text>
-                              </View>
-                            ) : null}
-                            {dateChip?.overdue && canMutate && onPostponeTasks && !isMultiMode ? (
-                              <Pressable
-                                onPress={e => {
-                                  e.stopPropagation();
-                                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                                  void onPostponeTasks([item.id]);
-                                }}
-                                hitSlop={6}
-                                style={[
-                                  styles.postponeChip,
-                                  {
-                                    backgroundColor: theme.errSoft,
-                                  },
-                                ]}
-                              >
-                                <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '700' }}>顺延</Text>
-                              </Pressable>
-                            ) : null}
-                          </View>
-                        </View>
-                      )}
-
-                      {item.checkpointTitle ? (
-                        <View style={[styles.cpAlert, { backgroundColor: theme.warnSoft }]}>
-                          <Ionicons name="hand-left-outline" size={14} color={theme.warn} />
-                          <Text style={{ color: theme.warn, fontSize: 12.5, flex: 1, lineHeight: 18 }} numberOfLines={2}>
-                            {stripMarkdownPreview(item.checkpointTitle)}
-                          </Text>
-                        </View>
-                      ) : item.latestSummary ? (
-                        <Text style={[styles.summary, { color: theme.text2 }]} numberOfLines={2}>
-                          {stripMarkdownPreview(item.latestSummary)}
-                        </Text>
-                      ) : null}
-
-                      {showFoot && (
-                        <View style={[styles.cardFoot, { borderTopColor: theme.border }]}>
-                          <View style={styles.stationRow}>
-                            {item.stationId ? (
-                              <>
-                                <Ionicons name="hardware-chip-outline" size={12.5} color={theme.text3} />
-                                <Text
-                                  style={{ color: theme.text3, fontSize: 11.5, flexShrink: 1 }}
-                                  numberOfLines={1}
-                                >
-                                  {item.stationId}
-                                  {item.model ? ` · ${item.model}` : ''}
-                                </Text>
-                              </>
-                            ) : !updatedAgo ? (
-                              <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
-                                拖到左侧工位或长按多选
-                              </Text>
-                            ) : null}
-                            {updatedAgo ? (
-                              <Text
-                                style={{ color: theme.text3, fontSize: 11.5, flexShrink: 0, opacity: 0.85 }}
-                                numberOfLines={1}
-                              >
-                                {item.stationId ? `· ${updatedAgo}` : updatedAgo}
-                              </Text>
-                            ) : null}
-                          </View>
-                          <View style={styles.cardFootActs}>
-                            {hasDragGrip && (
-                              <TaskDragGrip
-                                theme={theme}
-                                subtle={!showProminentDrag}
-                                disabled={!online}
-                                label={
-                                  isMultiDrag
-                                    ? `拖 ${selectedTaskList.length} 项`
-                                    : isDispatchable
-                                      ? '拖拽'
-                                      : undefined
-                                }
-                                onDragStart={(x, y) => startDrag(dragPayload, x, y)}
-                                onDragMove={moveDrag}
-                                onDragEnd={(x, y) => endDrag(x, y, dragPayload)}
-                                onDragCancel={cancelDrag}
-                              />
-                            )}
-                            {!isMultiMode && isDispatchable && (
-                              <Pressable
-                                disabled={!online}
-                                hitSlop={6}
-                                style={[
-                                  styles.dispatchPill,
-                                  { backgroundColor: theme.accentSoft, opacity: online ? 1 : 0.4 },
-                                ]}
-                                onPress={e => {
-                                  e.stopPropagation();
-                                  if (!canQuickDispatch) return;
-                                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                                  onDispatchTasks(dragPayload);
-                                }}
-                              >
-                                <Ionicons name="paper-plane-outline" size={12} color={theme.accent} />
-                                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>派发</Text>
-                              </Pressable>
-                            )}
-                          </View>
-                        </View>
-                      )}
-                    </View>
-                  </GlassSurface>
-                </Pressable>
-              </SwipeableTaskRow>
-            );
-          }}
+          ListEmptyComponent={listEmptyComponent}
+          renderItem={renderTaskRow}
         />
 
         {/* Subtle dim scrim while actively dragging; tapping it acts as an escape hatch if a gesture was dropped */}

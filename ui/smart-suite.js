@@ -635,13 +635,28 @@
       </div>`;
 
     const renderAutoCard = r => {
-      const ok = ['completed', 'succeeded', 'done', 'ok'].includes(r.status);
-      const bad = r.status === 'failed' || r.status === 'error';
+      const statusKey = String(r.status || '').trim().toLowerCase();
+      const ok = ['completed', 'succeeded', 'done', 'ok'].includes(statusKey);
+      const bad = statusKey === 'failed' || statusKey === 'error';
       const cls = ok ? 'ok' : (bad ? 'danger' : 'accent');
+      const statusLabelMap = {
+        completed: '已完成',
+        succeeded: '已完成',
+        done: '已完成',
+        ok: '已完成',
+        failed: '失败',
+        error: '失败',
+        running: '运行中',
+        queued: '排队中',
+        pending: '排队中',
+        cancelled: '已中止',
+        canceled: '已中止',
+      };
+      const statusLabel = statusLabelMap[statusKey] || (r.status ? String(r.status) : '运行中');
       return `
       <div class="sm-act-item">
         <div class="sm-act-item-top">
-          <span class="sm-badge-pill ${cls}">${esc(r.status || '运行中')}</span>
+          <span class="sm-badge-pill ${cls}">${esc(statusLabel)}</span>
           <span class="sm-act-title" title="${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}">${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}</span>
           <span class="sm-muted">${esc(fmtShortTime(r.finishedAt || r.startedAt || r.createdAt))}</span>
         </div>
@@ -932,7 +947,6 @@
       <div class="modal-hd">
         <div style="display:flex;align-items:center;gap:8px">
           <strong class="sm-modal-title" style="font-size:13.5px">${SM_ICONS.zap}<span>极速捕获</span></strong>
-          <span class="sm-muted">随手记入待办池</span>
         </div>
         <button type="button" class="icon-btn" data-sm-close-modal="quickCaptureModal" title="关闭 (Esc)" aria-label="关闭">${SM_ICONS.close}</button>
       </div>
@@ -948,11 +962,11 @@
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn sm-mini-btn" id="smQcAiBtn" data-sm-qc-parse="1">✦ AI 智能提炼</button>
-          <span id="smQcEngineLbl" class="sm-muted">AI 将自动提取标题、项目与优先级</span>
+          <span id="smQcEngineLbl" class="sm-muted"></span>
         </div>
         <div class="sm-qc-meta">
           <div style="display:flex;flex-direction:column;gap:4px">
-            <label class="sm-muted">任务标题（留空则自动取首行）</label>
+            <label class="sm-muted">任务标题</label>
             <input id="smQcTitle" class="native-input" placeholder="简明任务标题" />
           </div>
           <div style="display:grid;grid-template-columns:120px 1fr 1fr;gap:8px">
@@ -970,19 +984,19 @@
               <input id="smQcProject" class="native-input" placeholder="如：移动端 / 后端服务" />
             </div>
             <div style="display:flex;flex-direction:column;gap:4px">
-              <label class="sm-muted">标签（逗号分隔）</label>
+              <label class="sm-muted">标签</label>
               <input id="smQcTags" class="native-input" placeholder="bug, 紧急" />
             </div>
           </div>
           ${C()?.canFeature?.('codeWorkspace') !== false ? `
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
             <input type="checkbox" id="smQcIsCode" checked />
-            <span>标记为代码任务（派发时绑定 Git 仓库并展示分支预检）</span>
+            <span>代码任务（绑定 Git 仓库）</span>
           </label>` : '<input type="checkbox" id="smQcIsCode" style="display:none" />'}
         </div>
       </div>
       <div class="modal-ft" style="border-top:1px solid var(--line)">
-        <span class="sm-muted" style="display:inline-flex;align-items:center;gap:4px"><kbd style="padding:1px 5px;border-radius:4px;border:1px solid var(--line-hi);background:var(--surf-sub);font-size:10.5px;font-family:var(--font-mono)">Ctrl</kbd>+<kbd style="padding:1px 5px;border-radius:4px;border:1px solid var(--line-hi);background:var(--surf-sub);font-size:10.5px;font-family:var(--font-mono)">Enter</kbd> 极速入待派发</span>
+        <span class="sm-muted" style="display:inline-flex;align-items:center;gap:4px"><kbd style="padding:1px 5px;border-radius:4px;border:1px solid var(--line-hi);background:var(--surf-sub);font-size:10.5px;font-family:var(--font-mono)">Ctrl</kbd>+<kbd style="padding:1px 5px;border-radius:4px;border:1px solid var(--line-hi);background:var(--surf-sub);font-size:10.5px;font-family:var(--font-mono)">Enter</kbd> 提交</span>
         <div style="display:flex;gap:7px">
           <button type="button" class="btn" data-sm-close-modal="quickCaptureModal">取消</button>
           <button type="button" class="btn primary" id="smQcSubmitBtn" data-sm-qc-submit="1" disabled>立即入待派发</button>
@@ -2121,15 +2135,21 @@
     }
   }
 
+  let splitAiPrefsSaveTimer = 0;
+
   function saveSplitAiPrefs() {
-    try {
-      localStorage.setItem(SPLIT_AI_PREFS_KEY, JSON.stringify({
-        station: S.splitStation || '',
-        subAgent: S.splitSubAgent || '',
-        model: S.splitModel || '',
-        effort: S.splitEffort || '',
-      }));
-    } catch {}
+    clearTimeout(splitAiPrefsSaveTimer);
+    splitAiPrefsSaveTimer = setTimeout(() => {
+      splitAiPrefsSaveTimer = 0;
+      try {
+        localStorage.setItem(SPLIT_AI_PREFS_KEY, JSON.stringify({
+          station: S.splitStation || '',
+          subAgent: S.splitSubAgent || '',
+          model: S.splitModel || '',
+          effort: S.splitEffort || '',
+        }));
+      } catch {}
+    }, 220);
   }
 
   function isSplitHostStation(stationId) {
@@ -2433,9 +2453,32 @@
     });
   }
 
+  const SPLIT_DRAFTS_MAX = 20;
+
+  function pruneSplitDrafts(pinTaskId = S.splitTaskId) {
+    const drafts = S.splitDrafts;
+    if (!drafts) return;
+    const keys = Object.keys(drafts);
+    if (keys.length <= SPLIT_DRAFTS_MAX) return;
+    const evictable = keys
+      .filter(k => k !== pinTaskId)
+      .sort((a, b) => (drafts[a]?._touchedAt || 0) - (drafts[b]?._touchedAt || 0));
+    let excess = keys.length - SPLIT_DRAFTS_MAX;
+    for (let i = 0; i < evictable.length && excess > 0; i++) {
+      const k = evictable[i];
+      delete drafts[k];
+      if (S.splitDraftSyncTimers?.[k]) {
+        clearTimeout(S.splitDraftSyncTimers[k]);
+        delete S.splitDraftSyncTimers[k];
+      }
+      excess--;
+    }
+  }
+
   function saveSplitDraftForCurrentTask(syncRemote = false) {
     if (!S.splitTaskId) return;
     S.splitDrafts[S.splitTaskId] = {
+      _touchedAt: Date.now(),
       mode: S.splitMode,
       proposal: S.splitProposal,
       items: S.splitItems,
@@ -2459,6 +2502,7 @@
       mergedTaskIds: [...(S.splitMergedTaskIds || [])],
       jobUpdatedAt: S.splitFullJobsById[S.splitTaskId]?.updatedAt || S.splitDrafts[S.splitTaskId]?.jobUpdatedAt || '',
     };
+    pruneSplitDrafts(S.splitTaskId);
     if (syncRemote && S.splitJobsById[S.splitTaskId]?.status === 'ready') {
       const tid = S.splitTaskId;
       clearTimeout(S.splitDraftSyncTimers[tid]);
@@ -2760,27 +2804,33 @@
     return custom || buildDefaultYunxiaoSubtaskDesc(task, item);
   }
 
+  const splitYxPreviewTimers = Object.create(null);
+
   function syncSplitYunxiaoPreviewDom(idx) {
-    const it = S.splitItems[idx];
-    if (!it || !it._yxPreviewOpen) return;
-    const modal = getSplitRoot();
-    if (!modal) return;
-    const task = getTaskById(S.splitTaskId);
-    const md = getEffectiveYunxiaoSubtaskDesc(task, it);
-    const titleEl = modal.querySelector(`[data-sm-split-yx-title="${idx}"]`);
-    if (titleEl) titleEl.textContent = String(it.title || '').trim() || '未命名子任务';
-    const renderedEl = modal.querySelector(`[data-sm-split-yx-rendered="${idx}"]`);
-    if (renderedEl) renderedEl.innerHTML = md ? mdBlock(md, S.splitTaskId) : '<span class="sm-muted">（暂无描述内容）</span>';
-    const isCustom = Boolean(String(it.yunxiaoDescription || '').trim());
-    const yxTa = modal.querySelector(`textarea[data-sm-split-field="yunxiaoDescription"][data-sm-split-idx="${idx}"]`);
-    if (yxTa && !isCustom && document.activeElement !== yxTa) {
-      yxTa.value = md;
-      autoSizeSplitTextarea(yxTa);
-    }
-    const customBadge = modal.querySelector(`[data-sm-split-yx-badge="${idx}"]`);
-    const resetBtn = modal.querySelector(`[data-sm-split-yx-reset="${idx}"]`);
-    if (customBadge) customBadge.style.display = isCustom ? '' : 'none';
-    if (resetBtn) resetBtn.style.display = isCustom ? '' : 'none';
+    clearTimeout(splitYxPreviewTimers[idx]);
+    splitYxPreviewTimers[idx] = setTimeout(() => {
+      delete splitYxPreviewTimers[idx];
+      const it = S.splitItems[idx];
+      if (!it || !it._yxPreviewOpen) return;
+      const modal = getSplitRoot();
+      if (!modal) return;
+      const task = getTaskById(S.splitTaskId);
+      const md = getEffectiveYunxiaoSubtaskDesc(task, it);
+      const titleEl = modal.querySelector(`[data-sm-split-yx-title="${idx}"]`);
+      if (titleEl) titleEl.textContent = String(it.title || '').trim() || '未命名子任务';
+      const renderedEl = modal.querySelector(`[data-sm-split-yx-rendered="${idx}"]`);
+      if (renderedEl) renderedEl.innerHTML = md ? mdBlock(md, S.splitTaskId) : '<span class="sm-muted">（暂无描述内容）</span>';
+      const isCustom = Boolean(String(it.yunxiaoDescription || '').trim());
+      const yxTa = modal.querySelector(`textarea[data-sm-split-field="yunxiaoDescription"][data-sm-split-idx="${idx}"]`);
+      if (yxTa && !isCustom && document.activeElement !== yxTa) {
+        yxTa.value = md;
+        autoSizeSplitTextarea(yxTa);
+      }
+      const customBadge = modal.querySelector(`[data-sm-split-yx-badge="${idx}"]`);
+      const resetBtn = modal.querySelector(`[data-sm-split-yx-reset="${idx}"]`);
+      if (customBadge) customBadge.style.display = isCustom ? '' : 'none';
+      if (resetBtn) resetBtn.style.display = isCustom ? '' : 'none';
+    }, 220);
   }
 
   function buildSplitHandoffCandidates() {
@@ -2895,20 +2945,39 @@
       </div>`;
   }
 
+  const autoSizePendingEls = new Set();
+  let autoSizeRafId = 0;
+
+  function flushAutoSizeSplitTextareas() {
+    autoSizeRafId = 0;
+    const els = [...autoSizePendingEls].filter(el => el && el.isConnected && el.tagName === 'TEXTAREA');
+    autoSizePendingEls.clear();
+    if (!els.length) return;
+    const specs = els.map(el => {
+      const isPrompt = el.matches('[data-sm-split-extra-prompt]');
+      const isAcc = el.dataset.smSplitField === 'acceptance';
+      const isYxDesc = el.dataset.smSplitField === 'yunxiaoDescription';
+      const isInlinePrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-inline'));
+      const isCompactPrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-compact'));
+      const minH = isPrompt ? (isInlinePrompt ? 32 : (isCompactPrompt ? 44 : 62)) : (isAcc ? 46 : (isYxDesc ? 120 : 76));
+      const maxH = isPrompt ? (isInlinePrompt ? 140 : 220) : (isAcc ? 160 : (isYxDesc ? 360 : 240));
+      return { el, minH, maxH };
+    });
+    for (const s of specs) s.el.style.height = 'auto';
+    for (const s of specs) s.sh = s.el.scrollHeight || s.minH;
+    for (const s of specs) {
+      const nextH = Math.max(s.minH, Math.min(s.sh + 2, s.maxH));
+      s.el.style.height = nextH + 'px';
+      s.el.style.overflowY = s.sh > s.maxH ? 'auto' : 'hidden';
+    }
+  }
+
   function autoSizeSplitTextarea(el) {
     if (!el || el.tagName !== 'TEXTAREA') return;
-    const isPrompt = el.matches('[data-sm-split-extra-prompt]');
-    const isAcc = el.dataset.smSplitField === 'acceptance';
-    const isYxDesc = el.dataset.smSplitField === 'yunxiaoDescription';
-    const isInlinePrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-inline'));
-    const isCompactPrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-compact'));
-    const minH = isPrompt ? (isInlinePrompt ? 32 : (isCompactPrompt ? 44 : 62)) : (isAcc ? 46 : (isYxDesc ? 120 : 76));
-    const maxH = isPrompt ? (isInlinePrompt ? 140 : 220) : (isAcc ? 160 : (isYxDesc ? 360 : 240));
-    el.style.height = 'auto';
-    const sh = el.scrollHeight || minH;
-    const nextH = Math.max(minH, Math.min(sh + 2, maxH));
-    el.style.height = nextH + 'px';
-    el.style.overflowY = sh > maxH ? 'auto' : 'hidden';
+    autoSizePendingEls.add(el);
+    if (!autoSizeRafId) {
+      autoSizeRafId = requestAnimationFrame(flushAutoSizeSplitTextareas);
+    }
   }
 
   function autoSizeAllSplitTextareas(root) {
@@ -4176,6 +4245,7 @@
     const aiPrefs = loadSplitAiPrefs();
 
     if (draft) {
+      draft._touchedAt = Date.now();
       S.splitMode = draft.mode || 'requirement';
       S.splitProposal = draft.proposal || null;
       S.splitItems = Array.isArray(draft.items) ? draft.items : [];
@@ -5203,7 +5273,7 @@
     const nextCand = findNextSplitCandidate(S.splitTaskId);
     let rightPaneHtml = '';
     if (!curTask) {
-      rightPaneHtml = `<div class="sm-swb-right-empty"><div class="sm-empty">从左侧选择需求开始拆单，或勾选多条未拆分需求批量 AI 拆单</div></div>`;
+      rightPaneHtml = `<div class="sm-swb-right-empty"><div class="sm-empty">选择左侧需求开始拆单</div></div>`;
     } else {
       const { bodyHtml, stats, isReqMode, isJobBusy, totalSplitCnt, isSplitChild, curJob } = renderSplitEditorBodyHtml(curTask);
       rightPaneHtml = `
@@ -5414,20 +5484,30 @@
         handle.classList.add('is-dragging');
         handle.setPointerCapture?.(e.pointerId);
 
-        const onMove = ev => {
-          const dx = ev.clientX - startX;
+        let moveRaf = 0;
+        let pendingClientX = startX;
+        const applyResize = () => {
+          moveRaf = 0;
+          const dx = pendingClientX - startX;
           if (which === 'left') {
             const maxLeft = Math.max(240, Math.min(540, rootW - (hasMid ? Math.max(240, startMidW) + 380 : 420)));
             latestW = Math.round(Math.max(220, Math.min(maxLeft, startLeftW + dx)));
             wbRoot.style.setProperty('--swb-left-w', `${latestW}px`);
           } else if (which === 'mid') {
-            const curLeftW = leftBox ? leftBox.getBoundingClientRect().width : startLeftW;
-            const maxMid = Math.max(260, Math.min(780, rootW - curLeftW - 380));
+            const maxMid = Math.max(260, Math.min(780, rootW - startLeftW - 380));
             latestW = Math.round(Math.max(240, Math.min(maxMid, startMidW + dx)));
             wbRoot.style.setProperty('--swb-mid-w', `${latestW}px`);
           }
         };
+        const onMove = ev => {
+          pendingClientX = ev.clientX;
+          if (!moveRaf) moveRaf = requestAnimationFrame(applyResize);
+        };
         const onEnd = () => {
+          if (moveRaf) {
+            cancelAnimationFrame(moveRaf);
+            applyResize();
+          }
           handle.removeEventListener('pointermove', onMove);
           handle.removeEventListener('pointerup', onEnd);
           handle.removeEventListener('pointercancel', onEnd);
@@ -6372,8 +6452,7 @@
           <button type="button" class="icon-btn" data-sm-close-wb="1" title="关闭 (Esc)" aria-label="关闭">${SM_ICONS.close}</button>
         </div>
         <div class="sm-wb-modal-body">${m.bodyHtml}</div>
-        <div class="modal-ft">
-          <span style="font-size:11.5px;color:var(--text-3)">${m.files.length > 0 ? '点击任意文件芯片打开行级 Diff 并批注打回 · 按 Esc 关闭' : '当前为纯文本 / 非代码交付，核对对话输出后可直接验收或打回返工'}</span>
+        <div class="modal-ft" style="justify-content:flex-end">
           <div style="display:flex;gap:7px;align-items:center;flex-shrink:0">
             ${t.st === 'review' ? `<button type="button" class="btn" data-sm-close-wb="1" data-toggle-review-drawer="${esc(t.id)}">打回返工</button>` : ''}
             ${t.st === 'review' ? `<button type="button" class="btn primary is-cta-ok" data-sm-close-wb="1" data-open-close-task="${esc(t.id)}">✓ 验收完成</button>` : ''}
@@ -6608,7 +6687,7 @@
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;min-height:0;overflow:hidden">${bodyHtml}</div>
       <div class="modal-ft">
-        <span class="sm-muted">${isReadOnlyTask ? '该任务已完结，当前为只读 Diff 审阅模式' : '提示：点击左侧任意行号即可就地批注并打回智能体修复 · 支持 [ / ] 切换文件'}</span>
+        <span class="sm-muted">${isReadOnlyTask ? '该任务已完结，当前为只读 Diff 审阅模式' : '点击行号批注 · [ / ] 切文件'}</span>
         <button type="button" class="btn" data-sm-close-modal="inlineDiffModal">关闭</button>
       </div>`;
 
@@ -6802,8 +6881,7 @@
         </div>
       </div>
       <div class="modal-body" style="overflow-y:auto;display:flex;flex-direction:column;gap:8px">${rowsHtml}</div>
-      <div class="modal-ft">
-        <span class="sm-muted">支持按条自定义完结备注与是否回写${isDidaPluginEnabled() ? '云效 / 滴答' : '云效'}远端</span>
+      <div class="modal-ft" style="justify-content:flex-end">
         <div style="display:flex;gap:7px">
           <button type="button" class="btn" data-sm-close-modal="batchCloseModal">取消</button>
           <button type="button" class="btn primary" id="smBcSubmitBtn" data-sm-bc-submit="1"${!selectedIds.length ? ' disabled' : ''}>批量完结所选 (${selectedIds.length})</button>
@@ -7818,10 +7896,17 @@
       if (retryBtn) {
         const rid = retryBtn.dataset.smSwbRetry;
         if (rid) {
+          if (!S._splitRetrying) S._splitRetrying = Object.create(null);
+          if (S._splitRetrying[rid]) return;
+          S._splitRetrying[rid] = true;
+          retryBtn.disabled = true;
           callBackend('retrySplitJob', { taskId: rid }).then(r => {
             if (Array.isArray(r?.jobs)) onSplitJobsEvent({ taskId: rid, jobs: r.jobs });
             toast('已重新发起后台拆单');
-          }).catch(err => toast('重试失败：' + errMsg(err), 'warn'));
+          }).catch(err => toast('重试失败：' + errMsg(err), 'warn')).finally(() => {
+            if (S._splitRetrying) delete S._splitRetrying[rid];
+            if (retryBtn.isConnected) retryBtn.disabled = false;
+          });
         }
         return;
       }
@@ -7879,10 +7964,17 @@
     if (swbRetryInline) {
       const rid = swbRetryInline.dataset.smSwbRetry;
       if (rid) {
+        if (!S._splitRetrying) S._splitRetrying = Object.create(null);
+        if (S._splitRetrying[rid]) return;
+        S._splitRetrying[rid] = true;
+        swbRetryInline.disabled = true;
         callBackend('retrySplitJob', { taskId: rid }).then(r => {
           if (Array.isArray(r?.jobs)) onSplitJobsEvent({ taskId: rid, jobs: r.jobs });
           toast('已重新发起后台拆单');
-        }).catch(err => toast('重试失败：' + errMsg(err), 'warn'));
+        }).catch(err => toast('重试失败：' + errMsg(err), 'warn')).finally(() => {
+          if (S._splitRetrying) delete S._splitRetrying[rid];
+          if (swbRetryInline.isConnected) swbRetryInline.disabled = false;
+        });
       }
       return;
     }
@@ -8194,7 +8286,17 @@
     if (resetRolesBtn) {
       const curSig = JSON.stringify((S.splitRolesDraft || []).map(r => [r.id, r.label, r.ownerScope, r.tone]));
       const defSig = JSON.stringify(DEFAULT_SPLIT_ROLE_OPTIONS.map(r => [r.value, r.label, r.owner, r.tone]));
-      if (curSig !== defSig && !window.confirm('恢复为内置 6 个默认拆单端？')) return;
+      if (curSig !== defSig) {
+        const confirmed = window.StarHelmCore?.openConfirmDialog
+          ? await window.StarHelmCore.openConfirmDialog({
+            title: '恢复默认拆单端',
+            message: '恢复为内置 6 个默认拆单端？当前自定义的拆单端配置将被替换。',
+            confirmText: '确认恢复',
+            cancelText: '取消',
+          })
+          : window.confirm('恢复为内置 6 个默认拆单端？');
+        if (!confirmed) return;
+      }
       S.splitRolesDraft = DEFAULT_SPLIT_ROLE_OPTIONS.map(r => ({
         id: r.value,
         label: r.label,
@@ -8830,7 +8932,9 @@
       renderTaskSplitModal();
       return;
     }
-    if (target.closest('[data-sm-clarify-send-sync]') && S.splitTaskId) {
+    const clarifySyncBtn = target.closest('[data-sm-clarify-send-sync]');
+    if (clarifySyncBtn && S.splitTaskId) {
+      if (S.splitClarifySyncSending) return;
       const content = String(S.splitClarifySyncDraft || '').trim();
       if (!content) {
         toast('请输入要同步的澄清内容', 'warn');
@@ -8839,6 +8943,7 @@
       const items = Array.isArray(S.splitProposal?.clarification?.items) ? S.splitProposal.clarification.items : [];
       const itemIds = items.map(it => it?.id).filter(Boolean);
       S.splitClarifySyncSending = true;
+      clarifySyncBtn.disabled = true;
       renderTaskSplitModal();
       try {
         const res = await callBackend('syncSplitClarification', {
@@ -9887,14 +9992,22 @@
     if (t.matches('[data-sm-swim-search]')) {
       if (e.isComposing || S.imeComposing) return;
       S.swimSearch = t.value;
-      const board = $('#smSwimBoard');
-      if (board) board.innerHTML = renderSwimlaneBoardInner();
+      clearTimeout(S._swimSearchTimer);
+      S._swimSearchTimer = setTimeout(() => {
+        S._swimSearchTimer = 0;
+        const board = $('#smSwimBoard');
+        if (board) board.innerHTML = renderSwimlaneBoardInner();
+      }, 140);
       return;
     }
     if (t.matches('[data-sm-rel-search]')) {
       if (e.isComposing || S.imeComposing) return;
       S.relSearch = t.value;
-      rerenderReleaseCenterIfOpen();
+      clearTimeout(S._relSearchTimer);
+      S._relSearchTimer = setTimeout(() => {
+        S._relSearchTimer = 0;
+        rerenderReleaseCenterIfOpen();
+      }, 140);
       return;
     }
     if (t.matches('[data-sm-split-repo-search]')) {
@@ -9982,7 +10095,11 @@
     if (t.matches('[data-sm-swb-search]')) {
       if (e.isComposing || S.imeComposing) return;
       S.splitWbSearch = t.value;
-      renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left-list' });
+      clearTimeout(S._swbSearchTimer);
+      S._swbSearchTimer = setTimeout(() => {
+        S._swbSearchTimer = 0;
+        renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left-list' });
+      }, 140);
       return;
     }
     if (t.matches('[data-sm-clarify-ans]')) {
@@ -10731,6 +10848,9 @@
         || $('#dtPickerPop')?.classList.contains('open')
         || $('#inlineEditPop')?.classList.contains('open')
         || $('#shSelectPop')?.classList.contains('open')
+        || $('#shComboPop')?.classList.contains('open')
+        || $('#shQuickPop')?.classList.contains('open')
+        || $('#selActPop')?.classList.contains('open')
         || document.querySelector('.term-slash-menu.open, .sb-more-menu.open')) {
         return;
       }
@@ -10974,8 +11094,7 @@
     let bodyHtml = '';
     if (S.obStep === 1) {
       bodyHtml = `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-          <div class="sm-muted">星舵会根据岗位自动裁剪不需要的按钮与术语；也可以直接导入同事分享的团队配置模板。</div>
+        <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap">
           <div>
             <button type="button" class="btn" id="obImportPresetBtn" style="height:28px;font-size:12px">导入团队配置 (.json)</button>
             <input type="file" id="obImportPresetFile" accept=".json,application/json" style="display:none" />
@@ -11000,7 +11119,6 @@
         ? `<span style="color:var(--ok)">已登录${dwsSt.corpName ? ' · ' + esc(dwsSt.corpName) : ''}${dwsUserName ? ' · ' + esc(dwsUserName) : ''}</span>`
         : (dwsInstalled ? '<span style="color:var(--warn)">待扫码授权</span>' : '未安装 dws');
       bodyHtml = `
-        <div class="sm-muted">可直接在这里完成授权与关键项填写；所有来源也都可以先跳过，之后随时在设置页或底部状态栏补配。</div>
         <div class="ob-sub-box">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <div class="ob-src-info">
@@ -11023,12 +11141,11 @@
             <div class="s-field">
               <label><span>本人称呼别名（重要 · 防自回复误建待办）</span></label>
               <input class="native-input" id="obDtSelfAliases" style="height:28px" value="${esc(S.obDtSelfAliases || '')}" placeholder="${dwsUserName ? `已自动识别「${esc(dwsUserName)}」，可补花名如：老王, 小王` : '例如：张三, 小张（逗号分隔）'}" />
-              ${dwsUserName ? `<span style="font-size:10.5px;color:var(--ok)">已自动识别钉钉姓名「${esc(dwsUserName)}」兜底，可按需补充花名/简称</span>` : `<span style="font-size:10.5px;color:var(--text-3)">扫码后会自动读取钉钉姓名，也可提前填写常用称呼</span>`}
+              ${dwsUserName ? '' : `<span style="font-size:10.5px;color:var(--text-3)">扫码后会自动读取钉钉姓名，也可提前填写常用称呼</span>`}
             </div>
             <div class="s-field">
               <label><span>重点关注群（可选 · 不 @我 也会关注）</span></label>
               <input class="native-input" id="obDtWatchGroups" style="height:28px" value="${esc(S.obDtWatchGroups || '')}" placeholder="例如：研发沟通群, 线上告警群" />
-              <span style="font-size:10.5px;color:var(--text-3)">逗号分隔；留空则默认监听 @我、单聊和已有待办群</span>
             </div>
           </div>
         </div>
@@ -11083,7 +11200,7 @@
             </div>
             <div style="padding-top:6px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <span style="font-size:12px;font-weight:600;color:var(--text-1)">常用本地代码仓库（跨平台目录选择 · 派发任务默认工作区）</span>
+                <span style="font-size:12px;font-weight:600;color:var(--text-1)">本地代码仓库</span>
                 <button type="button" class="btn" id="obAddRepoBtn" style="height:25px;font-size:11.5px">+ 添加项目目录</button>
               </div>
               ${repos.length
@@ -11096,7 +11213,6 @@
         <div class="ob-sub-box">
           <div class="ob-src-info" style="margin-bottom:4px">
             <strong>云端 AI 助手（可选 · 免本地环境）</strong>
-            <span>配置任意 OpenAI / Anthropic 兼容接口，可用于润色回复、智能建待办或作为备用助手。</span>
           </div>
           <div class="s-grid-2">
             <div class="s-field">
@@ -11139,7 +11255,6 @@
       <div class="modal-hd">
         <div>
           <h3>欢迎使用星舵 StarHelm</h3>
-          <p>3 步定制你的个人工作台，随时可在「设置 → 模式与协作」修改</p>
         </div>
         ${S.obCanClose ? `<button type="button" class="icon-btn" data-sm-close-modal="onboardingModal" aria-label="关闭">${SM_ICONS.close}</button>` : ''}
       </div>
@@ -11162,23 +11277,37 @@
       </div>`;
   }
 
+  let swbStickyRaf = 0;
+  let swbStickyTargetEl = null;
+
   function syncSwbStickyHeaders(listEl) {
     if (!listEl) return;
-    const sTop = listEl.scrollTop;
-    const sRect = listEl.getBoundingClientRect();
-    const headers = listEl.querySelectorAll('.sb-group-hd');
-    for (let i = 0; i < headers.length; i++) {
-      const hd = headers[i];
-      if (sTop <= 0 || !hd.classList.contains('is-open')) {
-        hd.classList.remove('is-stuck');
-        continue;
+    swbStickyTargetEl = listEl;
+    if (swbStickyRaf) return;
+    swbStickyRaf = requestAnimationFrame(() => {
+      swbStickyRaf = 0;
+      const el = swbStickyTargetEl;
+      swbStickyTargetEl = null;
+      if (!el || !el.isConnected) return;
+      const sTop = el.scrollTop;
+      const sRect = el.getBoundingClientRect();
+      const headers = el.querySelectorAll('.sb-group-hd');
+      const nextStuck = new Array(headers.length);
+      for (let i = 0; i < headers.length; i++) {
+        const hd = headers[i];
+        if (sTop <= 0 || !hd.classList.contains('is-open')) {
+          nextStuck[i] = false;
+          continue;
+        }
+        const grp = hd.parentElement;
+        const hdRect = hd.getBoundingClientRect();
+        const grpRect = grp ? grp.getBoundingClientRect() : hdRect;
+        nextStuck[i] = hdRect.top <= sRect.top + 1.5 && grpRect.top < sRect.top - 1 && grpRect.bottom > sRect.top + hdRect.height + 2;
       }
-      const grp = hd.parentElement;
-      const hdRect = hd.getBoundingClientRect();
-      const grpRect = grp ? grp.getBoundingClientRect() : hdRect;
-      const stuck = hdRect.top <= sRect.top + 1.5 && grpRect.top < sRect.top - 1 && grpRect.bottom > sRect.top + hdRect.height + 2;
-      hd.classList.toggle('is-stuck', stuck);
-    }
+      for (let i = 0; i < headers.length; i++) {
+        headers[i].classList.toggle('is-stuck', nextStuck[i]);
+      }
+    });
   }
 
   function init() {
@@ -12373,11 +12502,11 @@
                 <input id="smRelManBatch" type="text" class="native-input" placeholder="例如：2026-12-05 或 v1.8.0" />
               </div>
               <div class="s-field" style="grid-column:1 / -1">
-                <label for="smRelManContributor">协同开发 / 提交人（同事托发时填写，可选）</label>
+                <label for="smRelManContributor">协同开发 / 提交人</label>
                 <input id="smRelManContributor" type="text" class="native-input" placeholder="例如：张三（留空表示本人任务）" />
               </div>
               <div class="s-field" style="grid-column:1 / -1">
-                <label for="smRelManRepos">关联代码工程（每行：工程名 | 分支 | Commit | MR 链接，字段可省略）</label>
+                <label for="smRelManRepos">关联代码工程</label>
                 <textarea id="smRelManRepos" class="native-ta sm-rel-ta" placeholder="web-app | main | a1b2c3d4 | https://..."></textarea>
               </div>
               <div class="s-field">
@@ -12390,7 +12519,7 @@
               </div>
               <div class="s-field" style="grid-column:1 / -1">
                 <div class="sm-rel-custom-hd">
-                  <label>扩展变更项（Kafka / ES / Redis / K8s / 任意自定义类型）</label>
+                  <label>扩展变更项</label>
                   <div class="sm-rel-custom-presets">
                     ${['Kafka', 'Elasticsearch', 'Redis', 'K8s/网关', '定时任务', '自定义'].map(p => `<button type="button" class="sm-rel-preset-chip" data-sm-rel-add-custom="${esc(p === '自定义' ? '' : p)}">+ ${esc(p)}</button>`).join('')}
                   </div>
@@ -12573,7 +12702,7 @@
           <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
             <div id="smRelPromoteDrift" class="sm-rel-drift-box" style="display:none"></div>
             <div class="s-field">
-              <label for="smRelPromoteConclusion">核对结论与最新修正（将同步带入生产发布任务）</label>
+              <label for="smRelPromoteConclusion">核对结论</label>
               <textarea id="smRelPromoteConclusion" class="native-ta" style="min-height:96px" placeholder="确认最终仓库/分支/Commit、配置与 SQL 变更结论…"></textarea>
             </div>
             <div class="sm-rel-promote-opts">

@@ -115,6 +115,17 @@ import { getDynamicStatutoryDays, setDynamicStatutoryDays } from './src/utils/lu
 import { syncLocalDueReminders } from './src/widget/dueReminders';
 import { TaskSplitModal } from './src/components/TaskSplitModal';
 import { ChatModal } from './src/components/ChatModal';
+import {
+  cancelChatStreamFlush,
+  cancelTaskScreenFlush,
+  clearChatStream,
+  clearTaskScreen,
+  pushChatStreamFrame,
+  pushTaskScreenPacket,
+  setTaskScreenFull,
+  setTaskScreenIfEmpty,
+  useChatStream,
+} from './src/utils/liveStreamStore';
 import { FilePreviewModal } from './src/components/FilePreviewModal';
 import {
   checkLocalPhoneFileExists,
@@ -546,6 +557,13 @@ function PreviewDeepLinkRelay({
   return null;
 }
 
+const ConnectedChatModal = React.memo(function ConnectedChatModal(
+  props: Omit<React.ComponentProps<typeof ChatModal>, 'streamState'>,
+) {
+  const streamState = useChatStream();
+  return <ChatModal {...props} streamState={streamState} />;
+});
+
 export default function App() {
   const sysScheme = useColorScheme();
   const [themePref, setThemePref] = useState<ThemePreference>('system');
@@ -625,8 +643,9 @@ export default function App() {
     scope?: 'today' | 'tomorrow' | 'week' | 'all';
   }>({ seq: 0 });
   const [chatOpen, setChatOpen] = useState(false);
+  const chatOpenRef = useRef(chatOpen);
+  chatOpenRef.current = chatOpen;
   const [chatEventTick, setChatEventTick] = useState(0);
-  const [chatStream, setChatStream] = useState<{ sessionId: string; text: string; engine?: string } | null>(null);
   const [autoSeedPrompt, setAutoSeedPrompt] = useState('');
 
   const [conn, setConn] = useState<ConnectionSnapshot>({ state: 'disconnected' });
@@ -654,13 +673,13 @@ export default function App() {
   const taskMetaCacheRef = useRef<Record<string, TaskRemoteMeta>>({});
   taskMetaCacheRef.current = taskMetaCache;
   const [loadingTaskMeta, setLoadingTaskMeta] = useState(false);
-  const [taskScreenText, setTaskScreenText] = useState('');
-  const [lastScreenUpdatedAt, setLastScreenUpdatedAt] = useState<number | undefined>(undefined);
   const [taskScreenRemoteNotice, setTaskScreenRemoteNotice] = useState<{
     remoteReachable: boolean;
     remoteError?: string;
     remoteHostName?: string;
   } | null>(null);
+  const taskScreenRemoteNoticeRef = useRef(taskScreenRemoteNotice);
+  taskScreenRemoteNoticeRef.current = taskScreenRemoteNotice;
   const [loadingScreen, setLoadingScreen] = useState(false);
   const [dispatchTargets, setDispatchTargets] = useState<MobileTaskSummary[]>([]);
   const [dispatchStationId, setDispatchStationId] = useState<string | undefined>(undefined);
@@ -675,10 +694,6 @@ export default function App() {
   const selectedTaskOwnerHostIdRef = useRef('');
   selectedTaskOwnerHostIdRef.current = selectedTask?.ownerHostId || '';
   const lastWsScreenAtRef = useRef(0);
-  const lastScreenFlushAtRef = useRef(0);
-  const taskScreenTextRef = useRef('');
-  taskScreenTextRef.current = taskScreenText;
-  const screenFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshPendingRef = useRef(false);
@@ -690,9 +705,6 @@ export default function App() {
   const autoRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheSavePendingMapRef = useRef<Map<string, Parameters<typeof saveHostCache>[1]>>(new Map());
-  const chatStreamPendingRef = useRef<{ sessionId: string; text: string; engine?: string } | null>(null);
-  const chatStreamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastChatStreamFlushAtRef = useRef(0);
   const detailReqSeqRef = useRef(0);
   const previewSignalSeqRef = useRef(1);
   const openingSplitTaskRef = useRef(false);
@@ -1019,17 +1031,23 @@ export default function App() {
     ) => {
       if (!tid || selectedTaskIdRef.current !== tid || !res) return;
       if (typeof res.screen === 'string' && (options?.allowEmptyScreen || res.screen.length > 0)) {
-        setTaskScreenText(res.screen);
-        setLastScreenUpdatedAt(Date.now());
+        setTaskScreenFull(tid, res.screen, Date.now());
       }
       if (res.remoteReachable === false || Boolean(res.remoteError)) {
-        setTaskScreenRemoteNotice({
-          remoteReachable: false,
-          remoteError: res.remoteError || '',
-          remoteHostName: res.remoteHostName || selectedTaskRef.current?.ownerHostName || '',
-        });
+        const nextErr = res.remoteError || '';
+        const nextHost = res.remoteHostName || selectedTaskRef.current?.ownerHostName || '';
+        const cur = taskScreenRemoteNoticeRef.current;
+        if (!cur || cur.remoteReachable !== false || cur.remoteError !== nextErr || cur.remoteHostName !== nextHost) {
+          setTaskScreenRemoteNotice({
+            remoteReachable: false,
+            remoteError: nextErr,
+            remoteHostName: nextHost,
+          });
+        }
       } else if (res.remoteReachable === true || typeof res.screen === 'string') {
-        setTaskScreenRemoteNotice(null);
+        if (taskScreenRemoteNoticeRef.current !== null) {
+          setTaskScreenRemoteNotice(null);
+        }
       }
     },
     [],
@@ -1575,42 +1593,20 @@ export default function App() {
         }
 
         if (ev.event === 'chat:changed') {
-          if (chatStreamTimerRef.current) {
-            clearTimeout(chatStreamTimerRef.current);
-            chatStreamTimerRef.current = null;
+          clearChatStream();
+          if (chatOpenRef.current) {
+            setChatEventTick(t => t + 1);
           }
-          chatStreamPendingRef.current = null;
-          lastChatStreamFlushAtRef.current = 0;
-          setChatStream(null);
-          setChatEventTick(t => t + 1);
           return;
         }
         if (ev.event === 'chat:stream') {
           const p = (ev.payload || {}) as { sessionId?: string; text?: string; engine?: string };
           if (p.sessionId) {
-            const nextFrame = { sessionId: p.sessionId, text: String(p.text || ''), engine: p.engine };
-            chatStreamPendingRef.current = nextFrame;
-            const now = Date.now();
-            if (now - lastChatStreamFlushAtRef.current >= 120) {
-              if (chatStreamTimerRef.current) {
-                clearTimeout(chatStreamTimerRef.current);
-                chatStreamTimerRef.current = null;
-              }
-              lastChatStreamFlushAtRef.current = now;
-              chatStreamPendingRef.current = null;
-              setChatStream(nextFrame);
-            } else if (!chatStreamTimerRef.current) {
-              chatStreamTimerRef.current = setTimeout(() => {
-                chatStreamTimerRef.current = null;
-                if (cancelled) return;
-                const pending = chatStreamPendingRef.current;
-                chatStreamPendingRef.current = null;
-                if (pending) {
-                  lastChatStreamFlushAtRef.current = Date.now();
-                  setChatStream(pending);
-                }
-              }, 120);
-            }
+            pushChatStreamFrame({
+              sessionId: p.sessionId,
+              text: String(p.text || ''),
+              engine: p.engine,
+            });
           }
           return;
         }
@@ -1925,44 +1921,11 @@ export default function App() {
           if (!curTid || p?.taskId !== curTid) return;
 
           const now = Date.now();
-          let nextText: string | null = null;
-          if (typeof p.screen === 'string' && p.screen.length > 0) {
-            nextText = p.screen;
-          } else if (p.delta && typeof p.tail === 'string' && typeof p.keepLines === 'number') {
-            const prev = taskScreenTextRef.current;
-            const prevLines = prev ? prev.split('\n') : [];
-            const prefix = prevLines.slice(0, Math.max(0, p.keepLines)).join('\n');
-            nextText = prefix ? `${prefix}\n${p.tail}` : p.tail;
-          } else if (p.dockOnly && typeof p.dockScreen === 'string' && p.dockScreen.length > 0) {
+          const accepted = pushTaskScreenPacket(curTid, p, { now });
+          if (accepted) {
             lastWsScreenAtRef.current = now;
-            if (now - lastScreenFlushAtRef.current >= 500) {
-              lastScreenFlushAtRef.current = now;
-              setLastScreenUpdatedAt(now);
-            }
-            return;
-          }
-
-          if (nextText !== null) {
-            lastWsScreenAtRef.current = now;
-            taskScreenTextRef.current = nextText;
-            const flush = () => {
-              if (cancelled || selectedTaskIdRef.current !== curTid) return;
-              lastScreenFlushAtRef.current = Date.now();
-              setTaskScreenText(taskScreenTextRef.current);
-              setLastScreenUpdatedAt(lastScreenFlushAtRef.current);
+            if (!p?.dockOnly && taskScreenRemoteNoticeRef.current !== null) {
               setTaskScreenRemoteNotice(null);
-            };
-            if (now - lastScreenFlushAtRef.current >= 300) {
-              if (screenFlushTimerRef.current) {
-                clearTimeout(screenFlushTimerRef.current);
-                screenFlushTimerRef.current = null;
-              }
-              flush();
-            } else if (!screenFlushTimerRef.current) {
-              screenFlushTimerRef.current = setTimeout(() => {
-                screenFlushTimerRef.current = null;
-                flush();
-              }, 300);
             }
           }
         }
@@ -2071,15 +2034,8 @@ export default function App() {
         clearTimeout(autoRefreshTimerRef.current);
         autoRefreshTimerRef.current = null;
       }
-      if (screenFlushTimerRef.current) {
-        clearTimeout(screenFlushTimerRef.current);
-        screenFlushTimerRef.current = null;
-      }
-      if (chatStreamTimerRef.current) {
-        clearTimeout(chatStreamTimerRef.current);
-        chatStreamTimerRef.current = null;
-      }
-      chatStreamPendingRef.current = null;
+      cancelTaskScreenFlush();
+      cancelChatStreamFlush();
       flushPendingHostCaches();
       client.stop();
     };
@@ -2675,9 +2631,12 @@ export default function App() {
       const reqTaskId = det.id;
       selectedTaskIdRef.current = reqTaskId;
       setSelectedTask(det);
-      setTaskScreenText(det.liveScreen || '');
-      setLastScreenUpdatedAt(det.liveScreen ? Date.now() : undefined);
-      setTaskScreenRemoteNotice(null);
+      if (det.liveScreen) {
+        setTaskScreenFull(reqTaskId, det.liveScreen, Date.now());
+      } else {
+        clearTaskScreen();
+      }
+      if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
       if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
         void callSpaceRouted<{
@@ -2773,9 +2732,8 @@ export default function App() {
         ...(initialAttachments.length > 0 ? { attachments: initialAttachments } : {}),
         ...(initialSourceMedia.length > 0 ? { sourceMedia: initialSourceMedia } : {}),
       });
-      setTaskScreenText('');
-      setLastScreenUpdatedAt(undefined);
-      setTaskScreenRemoteNotice(null);
+      clearTaskScreen();
+      if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
       if (!clientRef.current || connStateRef.current !== 'connected') {
         if ((task.screenBlobSha256 || task.stepsBlobSha256) && identity) {
@@ -2799,8 +2757,7 @@ export default function App() {
               });
               if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
               if (hydrated.liveScreen) {
-                setTaskScreenText(prev => (prev ? prev : hydrated.liveScreen!));
-                setLastScreenUpdatedAt(Date.now());
+                setTaskScreenIfEmpty(reqTaskId, hydrated.liveScreen, Date.now());
               }
               if (hydrated.liveScreen || (hydrated.steps && hydrated.steps.length > 0)) {
                 setSelectedTask(prev => {
@@ -2832,8 +2789,7 @@ export default function App() {
           const aligned = alignTaskDetailToLocalId(det, reqTaskId, task.syncKey);
           setSelectedTask(aligned);
           if (aligned.liveScreen) {
-            setTaskScreenText(aligned.liveScreen);
-            setLastScreenUpdatedAt(Date.now());
+            setTaskScreenFull(aligned.id, aligned.liveScreen, Date.now());
           }
           if (aligned.st === 'running' || aligned.st === 'needs_me' || aligned.st === 'queued') {
             void callSpaceRouted<{
@@ -4367,9 +4323,8 @@ export default function App() {
         title: fallbackTitle || '正在加载任务详情…',
         st: 'running',
       });
-      setTaskScreenText('');
-      setLastScreenUpdatedAt(undefined);
-      setTaskScreenRemoteNotice(null);
+      clearTaskScreen();
+      if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
       try {
         const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
@@ -4381,8 +4336,7 @@ export default function App() {
         if (det?.id) {
           setSelectedTask(det);
           if (det.liveScreen) {
-            setTaskScreenText(det.liveScreen);
-            setLastScreenUpdatedAt(Date.now());
+            setTaskScreenFull(det.id, det.liveScreen, Date.now());
           }
           if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
             void callSpaceRouted<{
@@ -4589,13 +4543,46 @@ export default function App() {
   ]);
 
   const handleCloseTaskDetail = useCallback(() => {
-    if (screenFlushTimerRef.current) {
-      clearTimeout(screenFlushTimerRef.current);
-      screenFlushTimerRef.current = null;
-    }
-    setTaskScreenRemoteNotice(null);
+    clearTaskScreen();
+    if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
     setSelectedTask(null);
   }, []);
+
+  const chatContextRefSuggestion = useMemo(() => {
+    if (selectedTask) {
+      return {
+        kind: 'task' as const,
+        id: selectedTask.id,
+        label:
+          selectedTask.externalId &&
+          /^[A-Z0-9]{2,10}-\d+$/.test(selectedTask.externalId.trim()) &&
+          !selectedTask.title.includes(selectedTask.externalId)
+            ? `${selectedTask.externalId} ${selectedTask.title}`.slice(0, 44)
+            : selectedTask.title.slice(0, 44),
+        sub: selectedTask.sourceProject || selectedTask.st || '',
+      };
+    }
+    if (selectedCR) {
+      return {
+        kind: 'codereview' as const,
+        id: selectedCR.id,
+        label: `${selectedCR.repoName} #${selectedCR.localId} ${selectedCR.title}`.slice(0, 44),
+        sub: selectedCR.authorName || '',
+      };
+    }
+    return null;
+  }, [
+    selectedTask?.id,
+    selectedTask?.externalId,
+    selectedTask?.title,
+    selectedTask?.sourceProject,
+    selectedTask?.st,
+    selectedCR?.id,
+    selectedCR?.repoName,
+    selectedCR?.localId,
+    selectedCR?.title,
+    selectedCR?.authorName,
+  ]);
 
   const handleCloseCRDetail = useCallback(() => {
     crDiffReqIdRef.current += 1;
@@ -4651,9 +4638,9 @@ export default function App() {
             online={conn.state === 'connected'}
             offlineMailboxMode={offlineMailboxMode}
             canOfflineMutate={Boolean(activeHost)}
-            screenText={taskScreenText}
+            screenText=""
             loadingScreen={loadingScreen}
-            lastScreenUpdatedAt={lastScreenUpdatedAt}
+            lastScreenUpdatedAt={undefined}
             remoteScreenOffline={taskScreenRemoteNotice?.remoteReachable === false}
             remoteScreenError={taskScreenRemoteNotice?.remoteError}
             busy={busy}
@@ -5449,6 +5436,7 @@ export default function App() {
           </>
         )}
 
+        {hostSheetOpen && (
         <HostSwitcherSheet
           visible={hostSheetOpen}
           theme={theme}
@@ -5508,9 +5496,11 @@ export default function App() {
             }
           }}
         />
+        )}
 
+        {dispatchTargets.length > 0 && (
         <DispatchSheet
-          visible={dispatchTargets.length > 0}
+          visible
           theme={theme}
           tasks={dispatchTargets}
           initialStationId={dispatchStationId}
@@ -5522,9 +5512,11 @@ export default function App() {
           }}
           onSubmit={handleDispatchSubmit}
         />
+        )}
 
+        {cpSheetOpen && (
         <CheckpointSheet
-          visible={cpSheetOpen}
+          visible
           theme={theme}
           checkpoint={selectedTask?.activeCheckpoint || null}
           submitting={busy}
@@ -5554,9 +5546,11 @@ export default function App() {
             });
           }}
         />
+        )}
 
+          {quickCreateOpen && (
           <QuickCreateSheet
-            visible={quickCreateOpen}
+            visible
             theme={theme}
             submitting={busy}
             connected={conn.state === 'connected'}
@@ -5571,8 +5565,10 @@ export default function App() {
             onCreate={handleQuickCreate}
             onAiParse={handleQuickAiParse}
           />
+          )}
+          {splitModalOpen && (splitTargetTask || selectedTask) !== null && (
           <TaskSplitModal
-            visible={splitModalOpen && (splitTargetTask || selectedTask) !== null}
+            visible
             theme={theme}
             task={splitTargetTask || selectedTask}
             stations={bootstrap?.stations || EMPTY_STATIONS}
@@ -5680,6 +5676,7 @@ export default function App() {
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
             }}
           />
+          )}
           {/* Allow launching contextual AI Chat from Task Detail; hide in Code Review Detail so bottom cards & action bar stay unobstructed */}
           {selectedTask && !selectedCR && !chatOpen && (
             <ChatFabButton
@@ -5688,36 +5685,17 @@ export default function App() {
               onPress={() => setChatOpen(true)}
             />
           )}
-          <ChatModal
-            visible={chatOpen}
+          {chatOpen && (
+          <ConnectedChatModal
+            visible
             theme={theme}
             online={conn.state === 'connected'}
             stations={bootstrap?.stations || EMPTY_STATIONS}
             repos={bootstrap?.repos || EMPTY_REPOS}
             syncSpace={bootstrap?.syncSpace || null}
             memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
-            contextRefSuggestion={
-              selectedTask
-                ? {
-                    kind: 'task',
-                    id: selectedTask.id,
-                    label:
-                      selectedTask.externalId && /^[A-Z0-9]{2,10}-\d+$/.test(selectedTask.externalId.trim()) && !selectedTask.title.includes(selectedTask.externalId)
-                        ? `${selectedTask.externalId} ${selectedTask.title}`.slice(0, 44)
-                        : selectedTask.title.slice(0, 44),
-                    sub: selectedTask.sourceProject || selectedTask.st || '',
-                  }
-                : selectedCR
-                  ? {
-                      kind: 'codereview',
-                      id: selectedCR.id,
-                      label: `${selectedCR.repoName} #${selectedCR.localId} ${selectedCR.title}`.slice(0, 44),
-                      sub: selectedCR.authorName || '',
-                    }
-                  : null
-            }
+            contextRefSuggestion={chatContextRefSuggestion}
             eventTick={chatEventTick}
-            streamState={chatStream}
             onClose={() => setChatOpen(false)}
             onListSessions={async () => {
               if (!clientRef.current) return [];
@@ -5802,13 +5780,15 @@ export default function App() {
               void openTaskById(tid);
             }}
           />
+          )}
           <PreviewDeepLinkRelay
             signal={previewLinkSignal}
             onConsumed={() => setPreviewLinkSignal(null)}
           />
           <FilePreviewModal theme={theme} />
+          {updateModalOpen && (
           <UpdateModal
-            visible={updateModalOpen}
+            visible
             theme={theme}
             info={updateInfo}
             onClose={() => setUpdateModalOpen(false)}
@@ -5818,6 +5798,7 @@ export default function App() {
               void saveUpdatePrefs(next);
             }}
           />
+          )}
           </SafeAreaView>
           )}
           <OverlayPortalHost />

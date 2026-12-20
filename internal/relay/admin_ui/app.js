@@ -110,6 +110,55 @@
     system: '系统运行'
   };
 
+  const INVITE_STATUS_LABELS = {
+    active: '可用',
+    used: '已使用',
+    expired: '已过期',
+    revoked: '已吊销',
+    disabled: '已禁用',
+    exhausted: '已用完',
+    pending: '待生效',
+    unknown: '未知状态'
+  };
+
+  const EVENT_SOURCE_LABELS = {
+    push: '离线推送',
+    bark: 'Bark 推送',
+    webhook: 'Webhook 推送',
+    ntfy: 'Ntfy 推送',
+    system: '系统内部',
+    relay: '中继服务',
+    admin: '管理后台',
+    builtin: '内置服务',
+    unknown: '未知来源'
+  };
+
+  function formatEventSource(src) {
+    const raw = String(src || '').trim();
+    if (!raw) return '系统内部';
+    return EVENT_SOURCE_LABELS[raw.toLowerCase()] || raw;
+  }
+
+  function humanizeAdminError(err) {
+    const raw = String(err?.message || err || '').trim();
+    if (!raw) return '操作失败，请稍后重试';
+    if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) {
+      return '网络连接中断，请检查服务状态';
+    }
+    if (/aborterror|aborted/i.test(raw)) {
+      return '请求已取消';
+    }
+    if (/timeout|timed out|deadline exceeded/i.test(raw)) {
+      return '请求超时，请稍后重试';
+    }
+    if (/^HTTP 502\b/i.test(raw)) return '网关暂不可用 (502)，请稍后重试';
+    if (/^HTTP 503\b/i.test(raw)) return '服务暂时不可用 (503)，请稍后重试';
+    if (/^HTTP 504\b/i.test(raw)) return '服务响应超时 (504)，请稍后重试';
+    if (/^HTTP 429\b/i.test(raw)) return '请求过于频繁，请稍后再试';
+    if (/^HTTP 403\b/i.test(raw)) return '无权限执行当前操作';
+    return raw;
+  }
+
   const PERM_LABELS = {
     'overview:read': '查看运行总览',
     'spaces:read': '查看同步空间',
@@ -488,7 +537,12 @@
       opts.body = JSON.stringify(options.body);
     }
     const t0 = performance.now();
-    const resp = await fetch(ADMIN_BASE + '/api/' + path, opts);
+    let resp;
+    try {
+      resp = await fetch(ADMIN_BASE + '/api/' + path, opts);
+    } catch (netErr) {
+      throw new Error(humanizeAdminError(netErr));
+    }
     const ms = Math.max(1, Math.round(performance.now() - t0));
     updateLatencyUI(ms);
 
@@ -505,7 +559,7 @@
         if (state.user) state.user.mustChangePassword = true;
         openChangePasswordModal(true);
       }
-      const err = new Error((data && data.error) || ('HTTP ' + resp.status));
+      const err = new Error(humanizeAdminError((data && data.error) || ('HTTP ' + resp.status)));
       err.status = resp.status;
       err.code = data && data.code;
       err.data = data;
@@ -566,6 +620,10 @@
 
   // ==================== Modal & Drawer Helpers ====================
   function openModal({ title, bodyHTML, footerHTML, large = false, locked = false, onOpen }) {
+    const overlay = $('modalOverlay');
+    if (overlay.classList.contains('hidden')) {
+      state.modalPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     if (state.modalAbortController) {
       try { state.modalAbortController.abort(); } catch (_) {}
     }
@@ -577,8 +635,14 @@
     $('modalBody').innerHTML = bodyHTML || '';
     $('modalFooter').innerHTML = footerHTML || '';
     $('modalCloseBtn').classList.toggle('hidden', state.modalLocked);
-    $('modalOverlay').classList.remove('hidden');
+    overlay.classList.remove('hidden');
     if (typeof onOpen === 'function') onOpen($('modalBody'), $('modalFooter'), state.modalAbortController.signal);
+    if (!dlg.contains(document.activeElement)) {
+      const firstFocusable = dlg.querySelector('input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]):not(.hidden)');
+      if (firstFocusable && typeof firstFocusable.focus === 'function') {
+        try { firstFocusable.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
   }
 
   function closeModal(force = false) {
@@ -591,19 +655,37 @@
     $('modalOverlay').classList.add('hidden');
     $('modalBody').innerHTML = '';
     $('modalFooter').innerHTML = '';
+    const prev = state.modalPrevFocus;
+    state.modalPrevFocus = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      try { prev.focus({ preventScroll: true }); } catch (_) {}
+    }
   }
 
   function openDrawer(title, subtitleHTML, bodyHTML) {
+    const overlay = $('drawerOverlay');
+    if (overlay.classList.contains('hidden')) {
+      state.drawerPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     $('drawerTitle').textContent = title || '';
     $('drawerSubtitle').innerHTML = subtitleHTML || '';
     $('drawerBody').innerHTML = bodyHTML || '';
-    $('drawerOverlay').classList.remove('hidden');
+    overlay.classList.remove('hidden');
+    const closeBtn = $('drawerCloseBtn');
+    if (closeBtn && !overlay.contains(document.activeElement)) {
+      try { closeBtn.focus({ preventScroll: true }); } catch (_) {}
+    }
   }
 
   function closeDrawer() {
     state.drawerSeq = (state.drawerSeq || 0) + 1;
     $('drawerOverlay').classList.add('hidden');
     $('drawerBody').innerHTML = '';
+    const prev = state.drawerPrevFocus;
+    state.drawerPrevFocus = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      try { prev.focus({ preventScroll: true }); } catch (_) {}
+    }
   }
 
   // ==================== Screen & Shell Chrome ====================
@@ -1757,12 +1839,12 @@
   }
 
   function inviteStatusBadge(inv) {
-    const st = inv.status || 'unknown';
+    const st = String(inv.status || 'unknown').trim().toLowerCase();
     if (st === 'active') return '<span class="badge badge-ok">可用</span>';
     if (st === 'used') return '<span class="badge badge-info">已使用</span>';
     if (st === 'expired') return '<span class="badge badge-warn">已过期</span>';
     if (st === 'revoked') return '<span class="badge badge-danger">已吊销</span>';
-    return `<span class="badge badge-neutral">${esc(inv.status)}</span>`;
+    return `<span class="badge badge-neutral">${INVITE_STATUS_LABELS[st] ? esc(INVITE_STATUS_LABELS[st]) : (esc(inv.status) || '未知状态')}</span>`;
   }
 
   function renderInvitesListOnly() {
@@ -2000,15 +2082,19 @@
   }
 
   function confirmRegModeChange(nextMode) {
-    if (nextMode === state.registrationMode) return;
+    if (state.savingRegMode || nextMode === state.registrationMode) return;
     const applyMode = async () => {
+      if (state.savingRegMode) return;
+      state.savingRegMode = true;
       try {
         await api('config', { method: 'PATCH', body: { registrationMode: nextMode } });
         state.registrationMode = nextMode;
         toast(`空间准入策略已切换为「${REG_MODE_LABELS[nextMode] || nextMode}」`, 'ok');
         renderInvites();
       } catch (err) {
-        toast('更新策略失败：' + err.message, 'danger');
+        toast('更新策略失败：' + humanizeAdminError(err), 'danger');
+      } finally {
+        state.savingRegMode = false;
       }
     };
 
@@ -2308,7 +2394,7 @@
         <td>${renderSeverityBadge(e.severity)}</td>
         <td><span class="badge badge-neutral">${esc(EVENT_CAT_LABELS[e.category] || e.category || '系统')}</span></td>
         <td class="mono" style="font-size:12px">${esc(e.code || '—')}</td>
-        <td class="mono muted" style="font-size:12px">${esc(e.source || '—')}</td>
+        <td class="mono muted" style="font-size:12px">${esc(formatEventSource(e.source))}</td>
         <td style="font-size:13px">${esc(e.message)}</td>
       </tr>`).join('');
 
@@ -2445,7 +2531,7 @@
           <div class="kv-row"><span class="kv-row-key">严重级别</span><span class="kv-row-val">${renderSeverityBadge(ev.severity)}</span></div>
           <div class="kv-row"><span class="kv-row-key">事件分类</span><span class="kv-row-val"><span class="badge badge-neutral">${esc(EVENT_CAT_LABELS[ev.category] || ev.category || '系统')}</span></span></div>
           <div class="kv-row"><span class="kv-row-key">事件码</span><span class="kv-row-val mono">${esc(ev.code || '—')}</span></div>
-          <div class="kv-row"><span class="kv-row-key">来源</span><span class="kv-row-val mono">${esc(ev.source || '—')}</span></div>
+          <div class="kv-row"><span class="kv-row-key">来源</span><span class="kv-row-val mono">${esc(formatEventSource(ev.source))}</span></div>
           <div class="kv-row"><span class="kv-row-key">描述信息</span><span class="kv-row-val">${esc(ev.message || '—')}</span></div>
         </div>
         <div class="field">
@@ -3389,6 +3475,13 @@
     });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        const userDd = $('userDropdown');
+        if (userDd && !userDd.classList.contains('hidden')) {
+          userDd.classList.add('hidden');
+          $('userMenuBtn')?.setAttribute('aria-expanded', 'false');
+          $('userMenuBtn')?.focus();
+          return;
+        }
         if (!$('modalOverlay').classList.contains('hidden')) closeModal(false);
         else if (!$('drawerOverlay').classList.contains('hidden')) closeDrawer();
       }

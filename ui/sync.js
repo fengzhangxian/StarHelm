@@ -1115,7 +1115,6 @@
       <div class="s-pane-hd">
         <div>
           <h4>多端同步</h4>
-          <p>本地优先、端到端加密的分布式任务与工作区同步，支持多台电脑无缝接力。</p>
         </div>
         <span id="syncPaneStatusBadge" class="s-nav-badge ${meta.cls}">
           <i class="s-dot ${meta.dot}"></i>
@@ -1147,7 +1146,7 @@
             <button type="button" class="sw ${sc.enabled ? 'on' : ''}" data-sync-toggle-enabled="1" role="switch" aria-checked="${sc.enabled ? 'true' : 'false'}" aria-label="开启多端同步"></button>
             <div class="conn-master-txt">
               <strong>开启分布式多端同步</strong>
-              <span>${hasSpace ? `上次同步：${esc(relTime(st.lastSyncAt))}` : '本地优先 · 端到端加密 · 零服务端明文'}</span>
+              ${hasSpace ? `<span>上次同步：${esc(relTime(st.lastSyncAt))}</span>` : ''}
             </div>
           </div>
           <div class="sync-chip-group">
@@ -1226,7 +1225,7 @@
           ${S.joinMode === 'create' ? `
             ${sc.mailboxKind === 'relay' ? `
               <div class="s-field">
-                <label for="syncInviteToken"><span>空间邀请码（若服务端开启 invite_only 时必填）</span></label>
+                <label for="syncInviteToken"><span>空间邀请码（可选）</span></label>
                 <input type="text" id="syncInviteToken" class="native-input" value="${esc(S.drafts.inviteToken)}" placeholder="留空表示开放注册模式" />
               </div>` : ''}
             <div class="sync-act-foot">
@@ -1238,7 +1237,6 @@
                 <span class="sync-step-num">1</span>
                 <div class="sync-step-title">
                   <strong>步骤 1：将本机入组身份码发送给已有电脑批准</strong>
-                  <span>在已有电脑的「多端同步 → 添加新电脑」中粘贴此身份码完成授权</span>
                 </div>
                 <button type="button" class="btn" data-sync-refresh-identity="1"${S.loadingJoinIdentity ? ' disabled' : ''}>${S.loadingJoinIdentity ? '获取中…' : '刷新'}</button>
               </div>
@@ -1260,11 +1258,10 @@
                 <span class="sync-step-num">2</span>
                 <div class="sync-step-title">
                   <strong>步骤 2：粘贴已有电脑生成的配对连接串</strong>
-                  <span>待已有电脑批准本机后，粘贴其提供的配对串并预览合并结果</span>
                 </div>
               </div>
               <div class="s-field">
-                <label for="syncJoinUri"><span>配对连接串（从已有电脑「添加新电脑」复制）</span></label>
+                <label for="syncJoinUri"><span>配对连接串</span></label>
                 <textarea id="syncJoinUri" class="native-ta sync-mono-ta" rows="3" placeholder="starhelm://sync-join?d=...">${esc(S.drafts.joinUri)}</textarea>
               </div>
               <div class="sync-act-foot">
@@ -1348,7 +1345,6 @@
                   <span class="sync-step-num">1</span>
                   <div class="sync-step-title">
                     <strong>步骤 1：批准新电脑身份码</strong>
-                    <span>粘贴新电脑「加入已有空间」中显示的入组身份码，批准后将加密授权空间主密钥</span>
                   </div>
                 </div>
                 <div class="s-field">
@@ -1365,7 +1361,6 @@
                   <span class="sync-step-num">2</span>
                   <div class="sync-step-title">
                     <strong>步骤 2：向新电脑提供配对码</strong>
-                    <span>将下方一次性配对连接串（或二维码）提供给新电脑完成入组</span>
                   </div>
                   ${S.pairing?.expiresAt ? `<span id="syncPairCountdown" class="sync-pair-countdown${pairExpired ? ' is-expired' : ''}">${pairExpired ? '配对码已过期，请重新生成' : `有效期 ${esc(pairRem)}`}</span>` : ''}
                 </div>
@@ -1511,7 +1506,7 @@
           </div>
           ${migKind === 'relay' ? `
             <div class="s-field">
-              <label for="syncMigInviteToken"><span>目标空间邀请码（若服务端开启 invite_only 时必填）</span></label>
+              <label for="syncMigInviteToken"><span>目标空间邀请码（可选）</span></label>
               <input type="text" id="syncMigInviteToken" class="native-input" value="${esc(S.drafts.migInviteToken)}" placeholder="留空表示开放注册模式" />
             </div>
           ` : `
@@ -1536,7 +1531,7 @@
           <span class="cr-section-lbl">本地仓库映射与交接策略</span>
           <button type="button" class="btn" data-sync-scan-repos="1"${S.busy ? ' disabled' : ''}>${S.busyAction === 'scan' ? '扫描中…' : '自动扫描本地仓库'}</button>
         </div>
-        ${mappings.length === 0 ? `<div class="conn-hint-muted">暂无仓库映射，点击「自动扫描本地仓库」按 Git Remote 自动匹配。</div>` : `
+        ${mappings.length === 0 ? `<div class="conn-hint-muted">暂无仓库映射</div>` : `
           <div class="sync-list">
             ${mappings.map(mp => `
               <div class="sync-repo-row">
@@ -1569,7 +1564,7 @@
             <input type="checkbox" data-sync-bool="enableLanHotSync"${sc.enableLanHotSync ? ' checked' : ''} />
           </label>
           <label class="sync-opt-row">
-            <span>随端到端加密同步第三方平台凭据（默认关闭）</span>
+            <span>同步第三方平台凭据</span>
             <input type="checkbox" data-sync-creds-toggle="1"${sc.syncCredentials ? ' checked' : ''} />
           </label>
         </div>
@@ -2552,7 +2547,13 @@
       if (confirmJoin && S.pendingJoinInput) {
         const strategy = confirmJoin.getAttribute('data-sync-confirm-join') || 'merge';
         if (strategy === 'reset') {
-          const ok = window.confirm('「以空间为准覆盖本机」将用远端同步空间数据覆盖本机存量任务记录（已自动生成本地备份）。确定继续覆盖？');
+          const ok = await core.openConfirmDialog({
+            title: '以空间为准覆盖本机',
+            body: '「以空间为准覆盖本机」将用远端同步空间数据覆盖本机存量任务记录（已自动生成本地备份）。确定继续覆盖？',
+            confirmText: '继续覆盖',
+            cancelText: '取消',
+            danger: true,
+          });
           if (!ok) return;
         }
         S.busy = true;
@@ -2883,7 +2884,15 @@
       const revokeBtn = target.closest('[data-sync-revoke]');
       if (revokeBtn) {
         const hostId = revokeBtn.getAttribute('data-sync-revoke') || '';
-        if (!hostId || !window.confirm(`确认吊销设备 ${hostId} 并轮换空间加密密钥？`)) return;
+        if (!hostId) return;
+        const ok = await core.openConfirmDialog({
+          title: '吊销设备并轮换密钥',
+          body: `确认吊销设备 ${hostId} 并轮换空间加密密钥？`,
+          confirmText: '确认吊销',
+          cancelText: '取消',
+          danger: true,
+        });
+        if (!ok) return;
         S.busy = true;
         S.busyAction = 'revoke';
         S.revokingHostId = hostId;
@@ -2978,7 +2987,14 @@
           return;
         }
         const kindLabel = kind === 'webdav' ? 'WebDAV' : 'StarHelm Relay';
-        if (!window.confirm(`确认将整个同步空间平滑迁移至新的 ${kindLabel} 信箱（${url}）？迁移完成后其他已配对电脑将收到迁移提示。`)) {
+        const ok = await core.openConfirmDialog({
+          title: '迁移同步信箱',
+          body: `确认将整个同步空间平滑迁移至新的 ${kindLabel} 信箱（${url}）？迁移完成后其他已配对电脑将收到迁移提示。`,
+          confirmText: '确认迁移',
+          cancelText: '取消',
+          danger: false,
+        });
+        if (!ok) {
           return;
         }
         S.busy = true;
@@ -3058,7 +3074,13 @@
         const input = target;
         const nextVal = Boolean(input.checked);
         if (nextVal) {
-          const ok = window.confirm('开启后，云效/滴答/AI 等第三方 API 密钥将经空间主密钥端到端加密后随同步组流转。确认开启？');
+          const ok = await core?.openConfirmDialog?.({
+            title: '开启第三方凭据同步',
+            body: '开启后，云效/滴答/AI 等第三方 API 密钥将经空间主密钥端到端加密后随同步组流转。确认开启？',
+            confirmText: '确认开启',
+            cancelText: '取消',
+            danger: false,
+          });
           if (!ok) {
             input.checked = false;
             return;

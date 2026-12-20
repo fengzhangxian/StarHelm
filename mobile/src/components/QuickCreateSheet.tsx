@@ -364,7 +364,7 @@ export function QuickCreateSheet({
               {desc.trim() ? (
                 <MarkdownView content={desc} theme={theme} compact />
               ) : (
-                <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无描述内容，切回「编辑」输入 Markdown</Text>
+                <Text style={{ color: theme.text3, fontSize: 12.5 }}>暂无内容</Text>
               )}
             </View>
           ) : (
@@ -483,7 +483,7 @@ export function QuickCreateSheet({
             />
             <View style={[styles.dpTimeRow, { backgroundColor: theme.sub, borderColor: theme.border }]}>
               <Ionicons name="time-outline" size={14} color={theme.text3} />
-              <Text style={{ color: theme.text3, fontSize: 11.5 }}>截止时间（可选）</Text>
+              <Text style={{ color: theme.text3, fontSize: 11.5 }}>截止时间</Text>
               <TextInput
                 style={[styles.dpTimeInput, { backgroundColor: theme.bg, borderColor: theme.border, color: theme.text1 }]}
                 value={dpTime}

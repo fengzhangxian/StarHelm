@@ -48,7 +48,6 @@ import type {
 } from '../types';
 
 type SettingsSubpage = 'connection' | 'notifications' | 'features' | 'theme' | 'typography' | 'about';
-type ThemeFilterMode = 'muted' | 'dark' | 'light' | 'all';
 
 interface SettingsScreenProps {
   theme: ThemePalette;
@@ -132,7 +131,7 @@ const SEARCHABLE_SETTINGS: SearchableSettingItem[] = [
     id: 'conn-offline-mailbox',
     subpage: 'connection',
     icon: 'mail-unread-outline',
-    title: '离线盲信箱直连（全电脑离线可用）',
+    title: '离线盲信箱直连',
     groupLabel: '连接与电脑管理',
     keywords: '离线 盲信箱 sync-join webdav relay 同步 配对串 全电脑离线',
   },
@@ -314,19 +313,6 @@ function ThemeSwatchCard({
           <Text style={[styles.themeTagline, { color: currentTheme.text3 }]} numberOfLines={1}>
             {item.tagline}
           </Text>
-          {item.muted ? (
-            <View
-              style={[
-                styles.mutedPill,
-                {
-                  backgroundColor: currentTheme.sub,
-                  borderColor: currentTheme.border,
-                },
-              ]}
-            >
-              <Text style={[styles.mutedPillTxt, { color: currentTheme.text3 }]}>低饱和</Text>
-            </View>
-          ) : null}
         </View>
       </View>
     </Pressable>
@@ -443,7 +429,6 @@ export function SettingsScreen({
 }: SettingsScreenProps) {
   const insets = useSafeAreaInsets();
   const [activeSubpage, setActiveSubpage] = useState<SettingsSubpage | null>(null);
-  const [themeFilter, setThemeFilter] = useState<ThemeFilterMode>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [relayDraft, setRelayDraft] = useState(activeHost?.relayUrl || '');
   const subAnim = useRef(new Animated.Value(0)).current;
@@ -655,24 +640,6 @@ export function SettingsScreen({
 
   const themeSummary = themePref === 'system' ? `跟随系统 · ${theme.name}` : theme.name;
 
-  const mutedDarkThemes = useMemo(() => DARK_THEME_LIST.filter(t => t.muted), []);
-  const mutedLightThemes = useMemo(() => LIGHT_THEME_LIST.filter(t => t.muted), []);
-  const mutedThemeCount = mutedDarkThemes.length + mutedLightThemes.length;
-  const totalThemeCount = DARK_THEME_LIST.length + LIGHT_THEME_LIST.length;
-
-  const visibleDarkThemes =
-    themeFilter === 'light'
-      ? []
-      : themeFilter === 'muted'
-        ? mutedDarkThemes
-        : DARK_THEME_LIST;
-  const visibleLightThemes =
-    themeFilter === 'dark'
-      ? []
-      : themeFilter === 'muted'
-        ? mutedLightThemes
-        : LIGHT_THEME_LIST;
-
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
@@ -782,7 +749,7 @@ export function SettingsScreen({
 
                       <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
 
-                      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>自定义中继地址（留空用默认托管中继）</Text>
+                      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>自定义中继地址</Text>
                       <View style={styles.relayRow}>
                         <TextInput
                           style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
@@ -830,7 +797,7 @@ export function SettingsScreen({
               </GlassSurface>
 
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>
-                离线盲信箱直连（全电脑离线可用）
+                离线盲信箱
               </Text>
               <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
@@ -840,7 +807,7 @@ export function SettingsScreen({
                         离线盲信箱直连
                       </Text>
                       <Text style={{ color: theme.text3, fontSize: 12, marginTop: 3 }}>
-                        所有桌面电脑离线时，手机仍可从端到端加密信箱读取任务快照并离线新建任务。
+                        桌面全部离线时读写加密信箱
                       </Text>
                     </View>
                     <View
@@ -886,7 +853,7 @@ export function SettingsScreen({
                   <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
 
                   <Text style={[styles.fieldLbl, { color: theme.text3 }]}>
-                    方式一：粘贴桌面端同步配对串（starhelm://sync-join?d=...）
+                    粘贴同步配对串
                   </Text>
                   <TextInput
                     style={[
@@ -916,7 +883,7 @@ export function SettingsScreen({
                     onPress={() => setShowManualMailbox(v => !v)}
                   >
                     <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>
-                      {showManualMailbox ? '收起手动配置' : '方式二：手动配置 Relay / WebDAV 参数'}
+                      {showManualMailbox ? '收起手动配置' : '手动配置参数'}
                     </Text>
                     <Ionicons
                       name={showManualMailbox ? 'chevron-up' : 'chevron-down'}
@@ -1185,7 +1152,7 @@ export function SettingsScreen({
 
                   <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
 
-                  <Text style={[styles.fieldLbl, { color: theme.text3 }]}>夜间免打扰时段（HH:MM，留空关闭）</Text>
+                  <Text style={[styles.fieldLbl, { color: theme.text3 }]}>夜间免打扰</Text>
                   <View style={styles.dndRow}>
                     <TextInput
                       style={[styles.dndInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
@@ -1246,9 +1213,6 @@ export function SettingsScreen({
                 <View style={styles.swRow}>
                   <View style={{ flex: 1, paddingRight: 12 }}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>AI 智能拆单</Text>
-                    <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
-                      开启后在底栏和任务详情显示拆单入口
-                    </Text>
                   </View>
                   <GlassSwitch
                     theme={theme}
@@ -1266,9 +1230,11 @@ export function SettingsScreen({
                   >
                     <View style={{ flex: 1, paddingRight: 12 }}>
                       <Text style={[styles.swLbl, { color: theme.text1 }]}>AI 拆单最大并发数</Text>
-                      <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
-                        {conn.state === 'connected' ? '范围 1~12，修改后立即同步到电脑端' : '连接电脑端后可调整'}
-                      </Text>
+                      {conn.state !== 'connected' && (
+                        <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
+                          离线不可调整
+                        </Text>
+                      )}
                     </View>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                       <Pressable
@@ -1344,9 +1310,11 @@ export function SettingsScreen({
                   >
                     <View>
                       <Text style={[styles.swLbl, { color: theme.text1 }]}>AI 拆单需求歧义策略</Text>
-                      <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
-                        {conn.state === 'connected' ? '遇到需求不明确时的默认处理方式' : '连接电脑端后可调整'}
-                      </Text>
+                      {conn.state !== 'connected' && (
+                        <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
+                          离线不可调整
+                        </Text>
+                      )}
                     </View>
                     <View style={{ flexDirection: 'row', gap: 8 }}>
                       {(
@@ -1403,11 +1371,6 @@ export function SettingsScreen({
                         </View>
                       )}
                     </View>
-                    <Text style={{ color: theme.text3, fontSize: 12, marginTop: 2 }}>
-                      {hostCodeReviewAvailable
-                        ? '开启后在底栏显示「评审」入口'
-                        : '开启后在底栏显示「评审」入口（需桌面端同步启用）'}
-                    </Text>
                   </View>
                   <GlassSwitch
                     theme={theme}
@@ -1450,7 +1413,6 @@ export function SettingsScreen({
                   >
                     跟随系统自动切换
                   </Text>
-                  <Text style={{ color: theme.text3, fontSize: 11.5 }}>星曜曜黑 / 晨雾琉璃</Text>
                   <Ionicons
                     name={themePref === 'system' ? 'checkmark-circle' : 'ellipse-outline'}
                     size={17}
@@ -1458,104 +1420,53 @@ export function SettingsScreen({
                   />
                 </Pressable>
 
-                <View
-                  style={[
-                    styles.segTrack,
-                    { backgroundColor: theme.sub, borderColor: theme.border },
-                  ]}
-                >
-                  {(
-                    [
-                      ['muted', `低饱和 (${mutedThemeCount})`],
-                      ['dark', `深色 (${DARK_THEME_LIST.length})`],
-                      ['light', `浅色 (${LIGHT_THEME_LIST.length})`],
-                      ['all', `全部 (${totalThemeCount})`],
-                    ] as const
-                  ).map(([modeKey, label]) => {
-                    const active = themeFilter === modeKey;
-                    return (
-                      <Pressable
-                        key={modeKey}
-                        onPress={() => {
-                          Haptics.selectionAsync().catch(() => {});
-                          setThemeFilter(modeKey);
-                        }}
-                        style={[
-                          styles.segPill,
-                          {
-                            backgroundColor: active ? theme.accentSoft : 'transparent',
-                            borderColor: active ? theme.accentBorder : 'transparent',
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            color: active ? theme.accent : theme.text2,
-                            fontSize: 11.5,
-                            fontWeight: active ? '700' : '500',
-                          }}
-                          numberOfLines={1}
-                          adjustsFontSizeToFit
-                          minimumFontScale={0.8}
-                        >
-                          {label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
+                <View style={styles.themeGroup}>
+                  <View style={styles.themeGroupHead}>
+                    <Ionicons name="moon-outline" size={12.5} color={theme.text3} />
+                    <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
+                      深色
+                    </Text>
+                  </View>
+                  <View style={styles.themeGrid}>
+                    {DARK_THEME_LIST.map(item => {
+                      const selected =
+                        themePref === item.id || (themePref === 'dark' && item.id === 'obsidian');
+                      return (
+                        <ThemeSwatchCard
+                          key={item.id}
+                          item={item}
+                          currentTheme={theme}
+                          selected={selected}
+                          onSelect={() => onChangeTheme(item.id)}
+                        />
+                      );
+                    })}
+                  </View>
                 </View>
 
-                {visibleDarkThemes.length > 0 && (
-                  <View style={styles.themeGroup}>
-                    <View style={styles.themeGroupHead}>
-                      <Ionicons name="moon-outline" size={12.5} color={theme.text3} />
-                      <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
-                        深色主题（{visibleDarkThemes.length}）
-                      </Text>
-                    </View>
-                    <View style={styles.themeGrid}>
-                      {visibleDarkThemes.map(item => {
-                        const selected =
-                          themePref === item.id || (themePref === 'dark' && item.id === 'obsidian');
-                        return (
-                          <ThemeSwatchCard
-                            key={item.id}
-                            item={item}
-                            currentTheme={theme}
-                            selected={selected}
-                            onSelect={() => onChangeTheme(item.id)}
-                          />
-                        );
-                      })}
-                    </View>
+                <View style={styles.themeGroup}>
+                  <View style={styles.themeGroupHead}>
+                    <Ionicons name="sunny-outline" size={13} color={theme.text3} />
+                    <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
+                      浅色
+                    </Text>
                   </View>
-                )}
-
-                {visibleLightThemes.length > 0 && (
-                  <View style={styles.themeGroup}>
-                    <View style={styles.themeGroupHead}>
-                      <Ionicons name="sunny-outline" size={13} color={theme.text3} />
-                      <Text style={[styles.themeGroupLbl, { color: theme.text3 }]}>
-                        浅色主题（{visibleLightThemes.length}）
-                      </Text>
-                    </View>
-                    <View style={styles.themeGrid}>
-                      {visibleLightThemes.map(item => {
-                        const selected =
-                          themePref === item.id || (themePref === 'light' && item.id === 'frost_glass');
-                        return (
-                          <ThemeSwatchCard
-                            key={item.id}
-                            item={item}
-                            currentTheme={theme}
-                            selected={selected}
-                            onSelect={() => onChangeTheme(item.id)}
-                          />
-                        );
-                      })}
-                    </View>
+                  <View style={styles.themeGrid}>
+                    {LIGHT_THEME_LIST.map(item => {
+                      const selected =
+                        themePref === item.id || (themePref === 'light' && item.id === 'frost_glass');
+                      return (
+                        <ThemeSwatchCard
+                          key={item.id}
+                          item={item}
+                          currentTheme={theme}
+                          selected={selected}
+                          onSelect={() => onChangeTheme(item.id)}
+                        />
+                      );
+                    })}
                   </View>
-                )}
+                </View>
               </View>
             </GlassSurface>
           )}
@@ -1791,7 +1702,7 @@ export function SettingsScreen({
               style={[styles.searchInput, { color: theme.text1 }]}
               value={searchQuery}
               onChangeText={setSearchQuery}
-              placeholder="搜索设置（连接、通知、主题、字体、更新…）"
+              placeholder="搜索设置…"
               placeholderTextColor={theme.text3}
               returnKeyType="search"
             />

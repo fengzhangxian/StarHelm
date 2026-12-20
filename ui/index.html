@@ -323,7 +323,6 @@
       <div class="modal-hd">
         <div>
           <h3>星舵系统设置</h3>
-          <p>管理外部来源与凭据、智能体工位、主题外观、桌面组件及调度策略</p>
         </div>
         <button class="icon-btn" id="closeSettings" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -340,7 +339,7 @@
         </div>
       </div>
       <div class="modal-ft">
-        <span id="settingsFootHint" style="font-size:11px;color:var(--text-3)">凭据仅保存在本机数据库，不回显明文、不写入日志</span>
+        <span id="settingsFootHint" style="font-size:11px;color:var(--text-3)"></span>
         <div style="display:flex;gap:8px">
           <button class="btn" id="cancelSettings">关闭</button>
           <button class="btn primary" id="btnSaveSettings" style="display:none">保存并生效</button>
@@ -357,7 +356,6 @@
           <span class="pf-hd-spark" aria-hidden="true">✦</span>
           <div class="pf-hd-txt">
             <h3 id="pfTitle">派发前补充信息</h3>
-            <p id="pfSub"></p>
           </div>
         </div>
         <div class="pf-hd-acts">
@@ -391,7 +389,7 @@
 
           <div class="pf-note-sec">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <label for="pfNote" style="font-size:12px;font-weight:600">补充说明 / 额外指令（可选）</label>
+              <label for="pfNote" style="font-size:12px;font-weight:600">补充说明</label>
               <div class="qchips" id="pfTemplateChips"></div>
             </div>
             <div class="pf-tpl-add-row" id="pfAddTplRow" style="display:none">
@@ -443,12 +441,12 @@
             </div>
           </div>
           <div id="pfSubAgentWrap" style="display:none;flex-direction:column;gap:4px">
-            <label for="pfSubAgent" style="font-size:11.5px;color:var(--text-2);font-weight:500"><span id="pfSubAgentLabel">内部智能体</span><span style="font-size:10.5px;color:var(--text-3);font-weight:400;margin-left:4px">（固定启动代理，不随桌面端默认漂移）</span></label>
+            <label for="pfSubAgent" style="font-size:11.5px;color:var(--text-2);font-weight:500"><span id="pfSubAgentLabel">内部智能体</span></label>
             <select class="native-sel" id="pfSubAgent"></select>
           </div>
           <div class="pf-grid-3">
             <div style="display:flex;flex-direction:column;gap:4px">
-              <label for="pfModel" style="font-size:11.5px;color:var(--text-2);font-weight:500">运行模型（留空跟随工位默认）</label>
+              <label for="pfModel" style="font-size:11.5px;color:var(--text-2);font-weight:500">运行模型</label>
               <input class="native-input" id="pfModel" list="pfModelList" style="font-family:var(--font-mono)" placeholder="如 opus / sonnet / gemini" />
               <datalist id="pfModelList"></datalist>
             </div>
@@ -467,7 +465,7 @@
               <label for="pfSandbox" style="font-size:11.5px;color:var(--text-2);font-weight:500">终端沙箱</label>
               <select class="native-sel" id="pfSandbox" title="跟随模式时，自主执行默认关闭沙箱">
                 <option value="">跟随模式</option>
-                <option value="off">关闭（更自由）</option>
+                <option value="off">关闭</option>
                 <option value="on">强制开启</option>
               </select>
             </div>
@@ -477,7 +475,7 @@
       </div>
 
       <div class="modal-ft">
-        <span style="font-size:11px;color:var(--text-3)">输入 / 呼出技能与模板 · Ctrl + Enter 快捷启动 · Esc 取消</span>
+        <span style="font-size:11px;color:var(--text-3)">Ctrl+Enter 启动</span>
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelDispatch">暂不启动</button>
           <div class="btn-split" id="dispatchSubmitGroup">
@@ -506,7 +504,6 @@
       <div class="modal-hd">
         <div>
           <h3>新建任务</h3>
-          <p>支持本地任务，或按需同步创建到已启用的外部来源</p>
         </div>
         <button class="icon-btn" id="closeNewLocal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -526,7 +523,7 @@
           </div>
         </div>
         <div class="s-field">
-          <label for="nlDesc"><span>任务背景与说明（可选）</span></label>
+          <label for="nlDesc"><span>任务说明</span></label>
           <div class="slash-field-wrap nl-desc-wrap">
             <textarea id="nlDesc" class="native-ta" placeholder="输入背景、验收口径，或按 / 选择指令模板与技能…"></textarea>
           </div>
@@ -541,7 +538,7 @@
         </div>
         <div class="s-grid-2">
           <div class="s-field">
-            <label for="nlDue"><span>截止时间（可选）</span></label>
+            <label for="nlDue"><span>截止时间</span></label>
             <div class="dtp-input-wrap">
               <input id="nlDue" type="text" class="native-input dtp-input" data-dtp-title="选择截止时间" placeholder="选择或输入 YYYY-MM-DD HH:mm" autocomplete="off" />
               <button type="button" class="dtp-clear-btn" data-dtp-clear="nlDue" title="清空时间" tabindex="-1">✕</button>
@@ -560,7 +557,7 @@
         </div>
         <label style="display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);cursor:pointer">
           <input type="checkbox" id="nlIsCode" checked />
-          <span>标记为代码任务（派发时绑定 Git 仓库并建独立 worktree）</span>
+          <span>代码任务（绑定 Git 仓库）</span>
         </label>
       </div>
       <div class="modal-ft">
@@ -579,7 +576,6 @@
       <div class="modal-hd">
         <div>
           <h3 id="etModalTitle">编辑任务详情</h3>
-          <p id="etHint"></p>
         </div>
         <button class="icon-btn" id="closeEditTask" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -594,7 +590,7 @@
             <textarea id="etDesc" class="native-ta" placeholder="任务描述、背景或验收要求..."></textarea>
           </div>
           <div class="s-field et-notes-field" id="etNotesField">
-            <label for="etExtraNotes"><span>本地补充备注（仅星舵可见，派发时自动附带给智能体）</span></label>
+            <label for="etExtraNotes"><span>本地补充备注</span></label>
             <textarea id="etExtraNotes" class="native-ta" placeholder="记录个人排查思路或给 AI 的额外约束..."></textarea>
           </div>
           <div class="s-field et-att-field" id="etAttField">
@@ -623,7 +619,7 @@
           </div>
           <div class="s-grid-2" id="etDateRow">
             <div class="s-field" id="etStartWrap">
-              <label for="etStart"><span>开始时间（可选）</span></label>
+              <label for="etStart"><span>开始时间</span></label>
               <div class="dtp-input-wrap">
                 <input id="etStart" type="text" class="native-input dtp-input" data-dtp-title="选择开始时间" placeholder="选择或输入 YYYY-MM-DD HH:mm" autocomplete="off" />
                 <button type="button" class="dtp-clear-btn" data-dtp-clear="etStart" title="清空开始时间" tabindex="-1">✕</button>
@@ -631,7 +627,7 @@
               </div>
             </div>
             <div class="s-field" id="etDueWrap">
-              <label for="etDue"><span>截止时间（可选）</span></label>
+              <label for="etDue"><span>截止时间</span></label>
               <div class="dtp-input-wrap">
                 <input id="etDue" type="text" class="native-input dtp-input" data-dtp-title="选择截止时间" placeholder="选择或输入 YYYY-MM-DD HH:mm" autocomplete="off" />
                 <button type="button" class="dtp-clear-btn" data-dtp-clear="etDue" title="清空截止时间" tabindex="-1">✕</button>
@@ -650,7 +646,7 @@
               </select>
             </div>
             <div class="s-field" id="etTagsWrap">
-              <label for="etTags"><span>标签（逗号分隔）</span></label>
+              <label for="etTags"><span>标签</span></label>
               <input id="etTags" type="text" class="native-input" placeholder="例如：P0, 线上问题" />
             </div>
             <div class="s-field" id="etProgWrap">
@@ -663,7 +659,6 @@
       <div class="modal-ft">
         <div style="display:flex;align-items:center;gap:8px">
           <button class="btn danger" id="btnEditDeleteTask" type="button" style="display:none">删除任务</button>
-          <span id="etCapHint" style="font-size:11px;color:var(--text-3)">字段随来源平台能力自动适配</span>
         </div>
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelEditTask">取消</button>
@@ -679,7 +674,6 @@
       <div class="modal-hd">
         <div>
           <h3 id="ctTitle">完成 / 流转任务状态</h3>
-          <p id="ctSubtitle"></p>
         </div>
         <button class="icon-btn" id="closeCloseTask" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -693,7 +687,7 @@
         </div>
         <div class="s-field" id="ctBatchSubsWrap" style="display:none">
           <label>
-            <span id="ctBatchSubsLbl">勾选已完成的子项（可逐个修改目标状态；未勾选将退回「待派发」）</span>
+            <span id="ctBatchSubsLbl">已完成子项（未勾选退回待派发）</span>
             <span style="display:flex;gap:6px">
               <button class="sb-mini-act" id="btnCtSubsAll" type="button">全选</button>
               <button class="sb-mini-act" id="btnCtSubsNone" type="button">全不选</button>
@@ -707,7 +701,7 @@
         </div>
         <div class="s-field ct-note-field">
           <label for="ctNote">
-            <span>备注 / 评论（可选，将自动追加到任务记录）</span>
+            <span>备注 / 评论</span>
             <span class="dt-ver-bar" id="ctVersionBar" style="display:none">
               <button type="button" class="sb-mini-act" id="btnCtUseOrig">原稿</button>
               <button type="button" class="sb-mini-act is-on" id="btnCtUseGen">AI 生成版</button>
@@ -745,7 +739,7 @@
         </div>
         <div class="s-field ct-release-source-wrap" id="ctReleaseSourceWrap" style="display:none">
           <label>
-            <span>勾选本次已实际发布到生产的关联待发项（未勾选项将留在待发布清单）</span>
+            <span>本次已发布的关联待发项</span>
           </label>
           <div id="ctReleaseSourceList" class="ct-batch-subs"></div>
         </div>
@@ -753,7 +747,7 @@
           <input type="checkbox" id="ctSyncRemote" checked /> <span id="ctSyncRemoteLbl">同步更新到原平台</span>
         </label>
         <label id="ctDingTalkReplyWrap" style="display:none;align-items:center;gap:7px;font-size:12px;color:var(--text-2);cursor:pointer">
-          <input type="checkbox" id="ctOpenDtReply" /> <span>完结后顺手打开钉钉回复框（自动带入上方备注）</span>
+          <input type="checkbox" id="ctOpenDtReply" /> <span>完结后打开钉钉回复</span>
         </label>
       </div>
       <div class="modal-ft" style="justify-content:flex-end;border-top:1px solid var(--line)">
@@ -844,7 +838,7 @@
           </div>
 
           <label style="display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--text-3);cursor:pointer">
-            <input type="checkbox" id="dtAiTag" /> 发送时附带钉钉 AI 发送角标（默认关闭，更自然）
+            <input type="checkbox" id="dtAiTag" /> 附带钉钉 AI 角标
           </label>
         </div>
 
@@ -860,7 +854,7 @@
             </div>
             <div class="s-field">
               <label>
-                <span id="dtTargetLbl">目标群聊（可搜索或直接选择）</span>
+                <span id="dtTargetLbl">目标群聊</span>
                 <span style="display:flex;gap:5px">
                   <button class="sb-mini-act" id="btnDtTogglePicker" type="button">选择列表</button>
                   <button class="sb-mini-act" id="btnDtSearchGroup" type="button">搜索群</button>
@@ -953,6 +947,7 @@
     <div class="modal-box lb-modal-box">
       <div class="modal-hd" style="align-items:center;gap:10px">
         <strong id="lbTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0">图片预览</strong>
+        <span id="lbDims" style="font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums;flex-shrink:0"></span>
         <div class="lb-tools no-modal-drag">
           <button class="btn lb-tbtn" id="lbZoomOut" title="缩小 (-)">−</button>
           <span class="lb-zoom-lbl" id="lbZoomLbl">100%</span>
@@ -969,10 +964,6 @@
       <div class="lb-viewport" id="lbViewport" title="滚轮缩放 · 按住拖动平移 · 双击放大/还原">
         <img id="lbImg" alt="图片预览" draggable="false" />
       </div>
-      <div class="modal-ft" style="padding:6px 22px 6px 14px">
-        <span style="font-size:11px;color:var(--text-3)">滚轮缩放 · 按住左键拖动平移 · 双击放大/还原 · 快捷键 +/- 缩放 · L/R 旋转 · 0 重置</span>
-        <span id="lbDims" style="font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums"></span>
-      </div>
     </div>
   </div>
 
@@ -985,16 +976,16 @@
       <div class="modal-hd"><strong>粘贴文本或链接作为只读附件</strong><button class="icon-btn" id="closeAttachText" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
       <div class="modal-body">
         <div style="display:flex;flex-direction:column;gap:4px">
-          <label style="font-size:11.5px;color:var(--text-2)">附件名称（可选，默认自动命名 .txt）</label>
+          <label style="font-size:11.5px;color:var(--text-2)">附件名称</label>
           <input class="native-input" id="atName" placeholder="例如：错误日志.txt 或 排查链接.md" />
         </div>
         <div class="s-field" style="flex:1;min-height:0">
-          <label style="font-size:11.5px;color:var(--text-2)"><span>文本内容或相关链接 <span style="color:var(--danger)" aria-hidden="true">*</span>（保存到任务独立只读附件目录）</span></label>
+          <label style="font-size:11.5px;color:var(--text-2)"><span>文本内容或链接 <span style="color:var(--danger)" aria-hidden="true">*</span></span></label>
           <textarea class="native-ta" id="atContent" style="flex:1;min-height:180px" placeholder="粘贴报错堆栈、接口 URL、文档链接或补充片段..."></textarea>
         </div>
       </div>
       <div class="modal-ft">
-        <span style="font-size:11px;color:var(--text-3)">仅只读挂载，不污染代码仓库 · Ctrl+Enter 保存</span>
+        <span style="font-size:11px;color:var(--text-3)">Ctrl+Enter 保存</span>
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelAttachText">取消</button>
           <button class="btn primary" id="confirmAttachText" disabled>保存为只读附件</button>
@@ -1045,7 +1036,6 @@
       <div class="modal-hd">
         <div>
           <h3>全局快捷键速查</h3>
-          <p>熟练组合键盘与右键菜单，无需频繁切换鼠标即可完成日常分拣与调度</p>
         </div>
         <button class="icon-btn" id="closeShortcuts" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -1097,7 +1087,6 @@
       <div class="modal-hd">
         <div>
           <h3 id="caModalTitle">新建自定义智能体</h3>
-          <p>接入 OpenAI 兼容或 Anthropic 兼容大模型，可选开启星舵内置文件/终端工具闭环并挂载 MCP 服务。</p>
         </div>
         <button class="icon-btn" id="closeCaModal" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -1105,7 +1094,7 @@
         <input type="hidden" id="caId" />
         <input type="hidden" id="caHasKey" />
         <div class="s-field">
-          <label><span>常用模型服务快捷预设（点击填充地址与默认模型）</span></label>
+          <label><span>快捷预设</span></label>
           <div class="chip-row" id="caPresetChips">
             <button type="button" class="qchip" data-ca-preset="deepseek">DeepSeek</button>
             <button type="button" class="qchip" data-ca-preset="qwen">阿里百炼 Qwen</button>
@@ -1129,7 +1118,7 @@
           </div>
         </div>
         <div class="s-field">
-          <label><span>角色定位说明（可选）</span></label>
+          <label><span>角色定位</span></label>
           <input class="native-input" id="caRole" placeholder="例如：低成本快速排查、代码评审与日常文档润色" />
         </div>
         <div class="s-grid-2">
@@ -1143,11 +1132,11 @@
           </div>
         </div>
         <div class="s-field">
-          <label><span>API Key（本地 Ollama 可留空）</span></label>
+          <label><span>API Key</span></label>
           <input class="native-input" id="caApiKey" type="password" placeholder="输入 API Key（不会输出到日志或界面明文）" />
         </div>
         <div class="s-field">
-          <label for="caSysPrompt"><span>系统提示词 System Prompt（可选）</span></label>
+          <label for="caSysPrompt"><span>System Prompt</span></label>
           <textarea class="native-ta" id="caSysPrompt" placeholder="定义该智能体的人设、代码规范或回复风格..."></textarea>
         </div>
         <div class="station-param-grid">
@@ -1174,7 +1163,7 @@
         </div>
         <div class="s-sec" style="padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--surf-sub)">
           <div class="s-row">
-            <span><strong>启用星舵内置 Agent 工具闭环</strong>（关闭则作为纯对话/文档/润色助手）</span>
+            <span><strong>启用内置 Agent 工具</strong></span>
             <button type="button" class="sw on" id="caToolsEnabled"></button>
           </div>
           <div id="caToolsGrid" class="ca-check-grid">
@@ -1188,7 +1177,7 @@
         </div>
         <div class="s-sec" style="padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--surf-sub)">
           <div class="s-row">
-            <span><strong>挂载 MCP 服务</strong>（按需勾选星舵 MCP 库中的服务）</span>
+            <span><strong>挂载 MCP 服务</strong></span>
             <span id="caMcpCountHint" style="font-size:11px;color:var(--text-3)"></span>
           </div>
           <div id="caMcpList" class="ca-check-grid"></div>
@@ -1215,7 +1204,6 @@
       <div class="modal-hd">
         <div>
           <h3 id="mcpEditTitle">添加 MCP 服务</h3>
-          <p>支持本地命令行（stdio）与远程 Streamable HTTP / SSE MCP 服务。</p>
         </div>
         <button class="icon-btn" id="closeMcpEdit" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -1275,7 +1263,7 @@
       <div class="modal-hd">
         <div>
           <h3>从本机已有工具一键导入 MCP</h3>
-          <p>只读扫描 Claude Code / Codex / Cursor / Antigravity 本地配置，凭据在服务端安全导入，不暴露明文。</p>
+          <p>只读扫描本机已配置工具</p>
         </div>
         <button class="icon-btn" id="closeMcpImport" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -1298,7 +1286,6 @@
       <div class="modal-hd">
         <div>
           <h3 id="asTitle">追加待办到当前会话</h3>
-          <p id="asSubtitle">将待办并入当前任务会话，保留上下文一并处理。</p>
         </div>
         <button class="icon-btn" id="closeAppendSubModal" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -1322,7 +1309,6 @@
         <div class="s-field dyn-note-field">
           <label for="asNote">
             <span>附言给智能体</span>
-            <span class="dyn-lbl-hint">支持 / 调用技能与模板 · Ctrl+Enter 提交</span>
           </label>
           <div class="slash-field-wrap">
             <textarea class="native-ta dyn-note-ta" id="asNote" rows="3" placeholder="输入附言或按 / 调用技能与指令模板；支持直接粘贴截图或拖入文件..."></textarea>
@@ -1340,8 +1326,7 @@
           <div id="asStagedHost" class="dt-staged-host"></div>
         </div>
       </div>
-      <div class="modal-ft">
-        <span id="asNotifyHint" style="font-size:11.5px;color:var(--text-3)">将自动通知智能体</span>
+      <div class="modal-ft" style="justify-content:flex-end">
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelAppendSub" type="button">取消</button>
           <button class="btn primary" id="confirmAppendSub" type="button">确认追加</button>
@@ -1356,7 +1341,6 @@
       <div class="modal-hd">
         <div>
           <h3 id="rsTitle">移出子任务并退回待办</h3>
-          <p id="rsSubtitle">移出的子任务会立刻回到左侧「待派发」，不再跟随本次任务完结回写。</p>
         </div>
         <button class="icon-btn" id="closeRemoveSubModal" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -1369,14 +1353,12 @@
         <div class="s-field dyn-note-field" id="rsNoteWrap">
           <label for="rsNote">
             <span>附言给智能体</span>
-            <span class="dyn-lbl-hint">可选</span>
           </label>
           <input type="text" class="native-input" id="rsNote" placeholder="例如：这项需求暂缓，先专注完成其余子任务即可" autocomplete="off" />
         </div>
         <div class="dyn-soft-note" id="rsStateNotice"></div>
       </div>
-      <div class="modal-ft">
-        <span style="font-size:11.5px;color:var(--text-3)">支持随时重新追加</span>
+      <div class="modal-ft" style="justify-content:flex-end">
         <div style="display:flex;gap:7px">
           <button class="btn" id="cancelRemoveSub" type="button">取消</button>
           <button class="btn danger" id="confirmRemoveSub" type="button">确认移出并退回待办</button>

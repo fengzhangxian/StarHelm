@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
@@ -17,6 +17,7 @@ import {
   type CleanedStep,
   type ConversationItem,
 } from '../utils/agentSteps';
+import { useTaskScreen } from '../utils/liveStreamStore';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { TaskStep } from '../types';
 
@@ -27,6 +28,9 @@ export function stripAnsi(raw: string): string {
 }
 
 const DIFF_LINE_HEIGHT = 18;
+const DIFF_PAGE_STEP = 150;
+const DIFF_EXPAND_ALL_MAX_REMAINING = 300;
+const LIVE_SNIPPET_TAIL_CHARS = 8192;
 const diffKeyExtractor = (_: string, idx: number) => String(idx);
 const diffGetItemLayout = (_: ArrayLike<string> | null | undefined, index: number) => ({
   length: DIFF_LINE_HEIGHT,
@@ -46,10 +50,19 @@ export const DiffCodeView = React.memo(function DiffCodeView({
   diff: string;
   maxLines?: number;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(maxLines);
+  useEffect(() => {
+    setVisibleLimit(maxLines);
+  }, [diff, maxLines]);
+
   const lines = useMemo(() => stripAnsi(diff).split('\n'), [diff]);
-  const truncated = !expanded && lines.length > maxLines;
-  const shown = useMemo(() => (truncated ? lines.slice(0, maxLines) : lines), [truncated, lines, maxLines]);
+  const remaining = Math.max(0, lines.length - visibleLimit);
+  const truncated = remaining > 0;
+  const shown = useMemo(
+    () => (truncated ? lines.slice(0, visibleLimit) : lines),
+    [truncated, lines, visibleLimit],
+  );
+  const nextBatchSize = Math.min(DIFF_PAGE_STEP, remaining);
 
   const renderDiffLine = useCallback(
     (ln: string, idx: number) => {
@@ -136,14 +149,28 @@ export const DiffCodeView = React.memo(function DiffCodeView({
         )}
       </ScrollView>
       {truncated && (
-        <Pressable
-          style={[styles.moreBar, { borderTopColor: theme.border }]}
-          onPress={() => setExpanded(true)}
-        >
-          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-            展开剩余 {lines.length - maxLines} 行
-          </Text>
-        </Pressable>
+        <View style={[styles.moreBarRow, { borderTopColor: theme.border }]}>
+          <Pressable
+            style={styles.moreBarBtn}
+            onPress={() => setVisibleLimit(prev => prev + DIFF_PAGE_STEP)}
+          >
+            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+              {remaining <= DIFF_PAGE_STEP
+                ? `展开剩余 ${remaining} 行`
+                : `继续加载 ${nextBatchSize} 行（剩余 ${remaining} 行）`}
+            </Text>
+          </Pressable>
+          {remaining <= DIFF_EXPAND_ALL_MAX_REMAINING && remaining > DIFF_PAGE_STEP && (
+            <Pressable
+              style={[styles.moreBarSecondaryBtn, { borderLeftColor: theme.border }]}
+              onPress={() => setVisibleLimit(lines.length)}
+            >
+              <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
+                展开全部
+              </Text>
+            </Pressable>
+          )}
+        </View>
       )}
     </View>
   );
@@ -289,7 +316,7 @@ function ProcessAccordion({
  * Combines「精简对话」(default — collapses noisy init/tool runs, highlights prompts & conclusions),
  * 「全部步骤」(compact vertical timeline), and「实时终端」(Markdown-rendered terminal) in one card.
  */
-export function AgentWorkbenchCard({
+export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
   theme,
   steps,
   screenText,
@@ -317,13 +344,24 @@ export function AgentWorkbenchCard({
   const [tab, setTab] = useState<'clean' | 'all' | 'term'>('clean');
   const [showEarlier, setShowEarlier] = useState(false);
 
+  const liveScreen = useTaskScreen();
+  const hasLiveMatch = Boolean(
+    taskId && liveScreen.taskId === taskId && liveScreen.updatedAt !== undefined,
+  );
+  const effectiveScreenText = hasLiveMatch ? liveScreen.text || screenText : screenText;
+  const effectiveLastUpdatedAt = hasLiveMatch ? liveScreen.updatedAt : lastScreenUpdatedAt;
+
   const convItems = useMemo(() => buildAgentConversationGroups(steps || []), [steps]);
   const allSteps = useMemo(() => (steps || []).map((st, idx) => classifyStep(st, idx)).filter(s => s.title || s.diff || s.raw), [steps]);
 
-  // Extract a clean live streaming snippet from screenText when running so 「精简对话」 shows real-time output too
+  // Extract a clean live streaming snippet from screenText only when viewing 「精简对话」 while running
   const liveStreamSnippet = useMemo(() => {
-    if (!isRunning || !screenText || !screenText.trim()) return '';
-    const cleaned = stripAnsi(screenText).trim();
+    if (tab !== 'clean' || !isRunning || !effectiveScreenText) return '';
+    const tailSlice =
+      effectiveScreenText.length > LIVE_SNIPPET_TAIL_CHARS
+        ? effectiveScreenText.slice(-LIVE_SNIPPET_TAIL_CHARS)
+        : effectiveScreenText;
+    const cleaned = stripAnsi(tailSlice).trim();
     if (!cleaned) return '';
     const segs = segmentTerminalOutput(cleaned);
     const tailParts: string[] = [];
@@ -345,7 +383,7 @@ export function AgentWorkbenchCard({
     const merged = tailParts.join('\n\n').trim();
     if (!merged) return '';
     return merged.length > 700 ? `…${merged.slice(-700)}` : merged;
-  }, [isRunning, screenText]);
+  }, [tab, isRunning, effectiveScreenText]);
 
   const RECENT_LIMIT = 8;
   const hiddenCount = !showEarlier && convItems.length > RECENT_LIMIT ? convItems.length - RECENT_LIMIT : 0;
@@ -423,10 +461,10 @@ export function AgentWorkbenchCard({
       {tab === 'term' ? (
         <AgentTerminalView
           theme={theme}
-          text={screenText}
+          text={effectiveScreenText}
           loading={loadingScreen}
           isRunning={isRunning}
-          lastUpdatedAt={lastScreenUpdatedAt}
+          lastUpdatedAt={effectiveLastUpdatedAt}
           remoteScreenOffline={remoteScreenOffline}
           remoteOwnerOnline={remoteOwnerOnline}
           onRefresh={onRequestTerminal}
@@ -580,7 +618,7 @@ export function AgentWorkbenchCard({
       )}
     </View>
   );
-}
+});
 
 type ActivitySeg = Extract<TerminalSegment, { type: 'activity' }>;
 
@@ -1151,6 +1189,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 9,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  moreBarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  moreBarBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+  },
+  moreBarSecondaryBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 9,
+    paddingHorizontal: 14,
+    borderLeftWidth: StyleSheet.hairlineWidth,
   },
   termWrap: {
     borderRadius: RADIUS.md,

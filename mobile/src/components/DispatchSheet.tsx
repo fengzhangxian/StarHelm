@@ -326,15 +326,11 @@ export function DispatchSheet({
                 );
               })}
             </View>
-            {isCrossHost && (
+            {isCrossHost && selectedPeerRepo && (
               <View style={[styles.crossHostHint, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                 <Ionicons name="git-network-outline" size={13} color={theme.accent} />
                 <Text style={{ color: theme.text2, fontSize: 11.5, flex: 1 }}>
-                  {selectedPeerRepo
-                    ? `目标主机项目：${selectedPeerRepo.name}`
-                    : peerRepos.length > 0
-                      ? '将自动匹配目标主机映射仓库（可在下方高级选项指定）'
-                      : '将使用目标主机本地仓库映射'}
+                  {`目标项目：${selectedPeerRepo.name}`}
                 </Text>
               </View>
             )}
@@ -532,60 +528,54 @@ export function DispatchSheet({
               })}
             </View>
 
-            {((!isCrossHost && repos.length > 0) || (isCrossHost && (peerRepos.length > 0 || repos.length > 0))) && (
+            {((!isCrossHost && repos.length > 0) || (isCrossHost && peerRepos.length > 0)) && (
               <>
                 <Text style={[styles.lbl, { color: theme.text3 }]}>
                   {isCrossHost ? '目标主机项目' : '目标项目'}
                 </Text>
                 {isCrossHost ? (
-                  peerRepos.length > 0 ? (
-                    <View style={styles.chipWrap}>
-                      <Pressable
-                        style={[
-                          styles.chip,
-                          {
-                            backgroundColor: !repoCanonicalId ? theme.accentSoft : theme.sub,
-                            borderColor: !repoCanonicalId ? theme.accent : theme.border,
-                          },
-                        ]}
-                        onPress={() => {
-                          Haptics.selectionAsync().catch(() => {});
-                          setRepoCanonicalId('');
-                        }}
-                      >
-                        <Text style={{ color: !repoCanonicalId ? theme.accent : theme.text2, fontSize: 12 }}>
-                          自动匹配 / 非代码任务
-                        </Text>
-                      </Pressable>
-                      {peerRepos.slice(0, 12).map(r => {
-                        const active = r.canonicalId === repoCanonicalId;
-                        return (
-                          <Pressable
-                            key={r.canonicalId}
-                            style={[
-                              styles.chip,
-                              {
-                                backgroundColor: active ? theme.accentSoft : theme.sub,
-                                borderColor: active ? theme.accent : theme.border,
-                              },
-                            ]}
-                            onPress={() => {
-                              Haptics.selectionAsync().catch(() => {});
-                              setRepoCanonicalId(r.canonicalId);
-                            }}
-                          >
-                            <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
-                              {r.name}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  ) : (
-                    <Text style={{ color: theme.text3, fontSize: 12, marginBottom: 10 }}>
-                      将使用目标主机本地仓库映射（不透传当前主机本地路径）
-                    </Text>
-                  )
+                  <View style={styles.chipWrap}>
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        {
+                          backgroundColor: !repoCanonicalId ? theme.accentSoft : theme.sub,
+                          borderColor: !repoCanonicalId ? theme.accent : theme.border,
+                        },
+                      ]}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setRepoCanonicalId('');
+                      }}
+                    >
+                      <Text style={{ color: !repoCanonicalId ? theme.accent : theme.text2, fontSize: 12 }}>
+                        自动匹配 / 非代码任务
+                      </Text>
+                    </Pressable>
+                    {peerRepos.slice(0, 12).map(r => {
+                      const active = r.canonicalId === repoCanonicalId;
+                      return (
+                        <Pressable
+                          key={r.canonicalId}
+                          style={[
+                            styles.chip,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.sub,
+                              borderColor: active ? theme.accent : theme.border,
+                            },
+                          ]}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            setRepoCanonicalId(r.canonicalId);
+                          }}
+                        >
+                          <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                            {r.name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                 ) : (
                   <View style={styles.chipWrap}>
                     {repos.slice(0, 10).map(r => {

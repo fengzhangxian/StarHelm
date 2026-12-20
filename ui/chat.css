@@ -1404,7 +1404,7 @@
 .chat-qm-btn.is-save {
   border-color: var(--accent-border, var(--accent));
   background: var(--accent);
-  color: #ffffff;
+  color: var(--accent-fg);
   font-weight: 500;
 }
 
@@ -1430,7 +1430,7 @@
 
 .chat-qm-btn.is-send:hover {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--accent-fg);
 }
 
 .chat-qm-btn.is-del {

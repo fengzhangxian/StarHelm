@@ -327,7 +327,7 @@ export function PairScannerScreen({
               </View>
               <Text style={[styles.cardTitle, { color: theme.text1 }]}>需要相机权限以扫码</Text>
               <Text style={[styles.permSub, { color: theme.text2 }]}>
-                用于扫描桌面端「设置 → 移动连接」中的一次性加密二维码
+                用于扫描电脑端配对二维码
               </Text>
               <GlassButton
                 theme={theme}

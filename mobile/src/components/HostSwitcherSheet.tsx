@@ -315,9 +315,6 @@ export function HostSwitcherSheet({
         <View style={[styles.emptyBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
           <Ionicons name="desktop-outline" size={26} color={theme.text3} />
           <Text style={[styles.emptyTitle, { color: theme.text2 }]}>暂未配对任何电脑</Text>
-          <Text style={[styles.emptySub, { color: theme.text3 }]}>
-            点击下方按钮扫码连接你的桌面端星舵
-          </Text>
         </View>
       ) : (
         <ScrollView

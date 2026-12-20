@@ -179,7 +179,6 @@
 
       <footer class="w-footer" id="wFooter">
         <span class="w-footer-left" id="wFooterLeft">已同步 · 共 0 项</span>
-        <span class="w-footer-hint">Ctrl+N 新建 · Ctrl+F 搜索</span>
       </footer>
     </div>
 
@@ -243,7 +242,6 @@
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
             <span>添加图片/文件</span>
           </button>
-          <span class="w-attach-hint">支持 Ctrl+V 粘贴截图/文件，或直接拖拽到此处</span>
           <input type="file" id="wAttachFileInput" multiple hidden />
         </div>
         <div class="w-attach-list" id="wCreateAttachList" hidden></div>
@@ -357,7 +355,7 @@
           <span class="w-dispatch-spark" aria-hidden="true">✦</span>
           <div class="w-dispatch-hd-txt">
             <div class="w-dispatch-title" id="wDispatchTitle">派发到 AI 工位</div>
-            <div class="w-dispatch-sub" id="wDispatchSub">松手即可派发给对应工位</div>
+            <div class="w-dispatch-sub" id="wDispatchSub" hidden></div>
           </div>
         </div>
         <button type="button" class="w-icon-btn w-dispatch-close" id="wDispatchCloseBtn" hidden title="关闭 (Esc)" aria-label="关闭">
@@ -365,7 +363,7 @@
         </button>
       </div>
       <div class="w-dispatch-grid" id="wDispatchGrid"></div>
-      <div class="w-dispatch-foot" id="wDispatchFoot">拖到任意在线工位卡片上松手派发 · 拖回日历可取消</div>
+      <div class="w-dispatch-foot" id="wDispatchFoot" hidden></div>
       <div class="w-dispatch-result-overlay" id="wDispatchResultOverlay" hidden>
         <div class="w-dispatch-result-card" id="wDispatchResultText"></div>
       </div>
@@ -378,7 +376,6 @@
           <span class="w-dispatch-spark" aria-hidden="true">✦</span>
           <div class="w-dispatch-hd-txt">
             <div class="w-pf-title" id="wPfTitle">派发前补充信息</div>
-            <div class="w-pf-sub" id="wPfSub">可补充说明、附加参考文件，或确认工作目录与执行参数后启动</div>
           </div>
         </div>
         <div class="w-pf-hd-acts">
@@ -415,7 +412,7 @@
 
           <div class="w-pf-note-sec">
             <div class="w-pf-note-hd">
-              <label for="wPfNote">补充说明 / 额外指令（可选）</label>
+              <label for="wPfNote">补充说明</label>
               <div class="w-pf-tpls" id="wPfTemplates"></div>
             </div>
             <div class="w-pf-inline-card" id="wPfAddTplRow" hidden>
@@ -480,7 +477,7 @@
             <select class="w-pf-sel" id="wPfSubAgent"></select>
           </div>
           <div class="w-pf-field">
-            <label for="wPfModel">运行模型（留空跟随工位默认）</label>
+            <label for="wPfModel">运行模型</label>
             <input type="text" class="w-pf-inp" id="wPfModel" list="wPfModelList" placeholder="例如：opus / sonnet / gpt-5.4" autocomplete="off" />
             <datalist id="wPfModelList"></datalist>
           </div>
@@ -500,7 +497,7 @@
               <label for="wPfSandbox">终端沙箱</label>
               <select class="w-pf-sel" id="wPfSandbox">
                 <option value="">跟随模式</option>
-                <option value="off">关闭（更自由）</option>
+                <option value="off">关闭</option>
                 <option value="on">强制开启</option>
               </select>
             </div>
@@ -519,7 +516,7 @@
       </div>
 
       <div class="w-pf-ft">
-        <span class="w-pf-ft-hint">输入 / 呼出技能与模板 · Ctrl + Enter 快捷启动 · Esc 取消</span>
+        <span class="w-pf-ft-hint">Ctrl+Enter 启动</span>
         <div class="w-pf-ft-acts">
           <button type="button" class="w-btn-ghost" id="wPfCancelBtn">暂不启动</button>
           <div class="w-pf-submit-split" id="wPfSubmitSplit">

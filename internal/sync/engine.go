@@ -270,6 +270,7 @@ type Engine struct {
 	uploadedBlobsSeeded    bool
 	uploadedBlobRetryAfter map[string]time.Time
 	backfillOversizedSkip  map[string]time.Time
+	backfillNegProbe       map[string]int64 // taskID -> updatedAtUnixNano memoized negative probe (nothing to backfill)
 	statusCacheMu           sync.Mutex
 	statusCacheValid        bool
 	statusCacheMutationSeq  uint64
@@ -360,6 +361,7 @@ func NewEngine(opts EngineOptions) *Engine {
 		uploadedBlobs:          make(map[string]bool),
 		uploadedBlobRetryAfter: make(map[string]time.Time),
 		backfillOversizedSkip:  make(map[string]time.Time),
+		backfillNegProbe:       make(map[string]int64),
 		profilePublishSem: make(chan struct{}, 1),
 		wakeUploadCh:      make(chan struct{}, 1),
 		wakeSyncCh:        make(chan struct{}, 1),
@@ -6053,24 +6055,121 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 		return 0
 	}
 
+	type backfillCand struct {
+		task               domain.Task
+		candMedia          bool
+		candScreen         bool
+		candSteps          bool
+		candOwner          bool
+		hasInlineArtifacts bool
+		skippedByCooldown  bool
+	}
 	type backfillJob struct {
 		taskID      string
 		needMedia   bool
 		needScreen  bool
 		needSteps   bool
 		needOwner   bool
-		cachedScr   string
 		sourceMedia []domain.SourceMedia
 	}
-	var jobs []backfillJob
+
+	e.mu.RLock()
+	negProbeSnap := make(map[string]int64, len(e.backfillNegProbe))
+	for k, v := range e.backfillNegProbe {
+		negProbeSnap[k] = v
+	}
+	e.mu.RUnlock()
+
+	var (
+		candidates      []backfillCand
+		screenProbeIDs  []string
+		stepsProbeIDs   []string
+		runtimeProbeIDs []string
+		newNegProbes    map[string]int64
+	)
+	recordNeg := func(t domain.Task) {
+		if t.Status == domain.StatusRunning {
+			return
+		}
+		if newNegProbes == nil {
+			newNegProbes = make(map[string]int64, 16)
+		}
+		newNegProbes[t.ID] = t.UpdatedAt.UnixNano()
+	}
+
 	nowBackfill := e.nowFn().UTC()
 	for _, t := range tasks {
+		if t.Status != domain.StatusRunning {
+			if prevUpd, ok := negProbeSnap[t.ID]; ok && prevUpd == t.UpdatedAt.UnixNano() {
+				continue
+			}
+		}
+		retainBlobs := isTaskBlobRetentionActive(t, nowBackfill)
+		candMedia := false
+		if retainBlobs {
+			for _, sm := range t.SourceMedia {
+				if strings.TrimSpace(sm.LocalPath) != "" && strings.TrimSpace(sm.BlobSHA256) == "" {
+					candMedia = true
+					break
+				}
+			}
+		}
+		eligible := isBackfillEligibleTaskStatus(t.Status)
+		screenCooldown := eligible && retainBlobs && strings.TrimSpace(t.ScreenBlobSHA256) == "" && e.shouldSkipOversizedBackfill("screen:"+t.ID)
+		stepsCooldown := eligible && retainBlobs && strings.TrimSpace(t.StepsBlobSHA256) == "" && e.shouldSkipOversizedBackfill("steps:"+t.ID)
+		skippedByCooldown := screenCooldown || stepsCooldown
+		candScreen := eligible && retainBlobs && strings.TrimSpace(t.ScreenBlobSHA256) == "" && !screenCooldown
+		candSteps := eligible && retainBlobs && strings.TrimSpace(t.StepsBlobSHA256) == "" && !stepsCooldown
+		candOwner := eligible && strings.TrimSpace(t.OwnerHostID) == "" && selfHostID != ""
+		if !candMedia && !candScreen && !candSteps && !candOwner {
+			if !skippedByCooldown {
+				recordNeg(t)
+			}
+			continue
+		}
+		hasInline := strings.TrimSpace(t.SessionID) != "" ||
+			strings.TrimSpace(t.OrcaSessionID) != "" ||
+			strings.TrimSpace(t.OrcaPaneKey) != "" ||
+			strings.TrimSpace(t.WorkspacePath) != ""
+		if candScreen || (candOwner && !hasInline) {
+			screenProbeIDs = append(screenProbeIDs, t.ID)
+		}
+		if candSteps {
+			stepsProbeIDs = append(stepsProbeIDs, t.ID)
+		}
+		if candOwner && !hasInline {
+			runtimeProbeIDs = append(runtimeProbeIDs, t.ID)
+		}
+		candidates = append(candidates, backfillCand{
+			task:               t,
+			candMedia:          candMedia,
+			candScreen:         candScreen,
+			candSteps:          candSteps,
+			candOwner:          candOwner,
+			hasInlineArtifacts: hasInline,
+			skippedByCooldown:  skippedByCooldown,
+		})
+	}
+
+	var hasScreenMap, hasStepsMap, hasRuntimeMap map[string]bool
+	if len(screenProbeIDs) > 0 {
+		hasScreenMap, _ = e.store.ListTaskIDsWithScreens(ctx, screenProbeIDs)
+	}
+	if len(stepsProbeIDs) > 0 {
+		hasStepsMap, _ = e.store.ListTaskIDsWithSteps(ctx, stepsProbeIDs)
+	}
+	if len(runtimeProbeIDs) > 0 {
+		hasRuntimeMap, _ = e.store.ListTaskIDsWithLocalRuntime(ctx, runtimeProbeIDs)
+	}
+
+	var jobs []backfillJob
+	for _, cand := range candidates {
 		if len(jobs) >= maxTaskBlobBackfillPerCycle {
 			break
 		}
-		retainBlobs := isTaskBlobRetentionActive(t, nowBackfill)
+		t := cand.task
 		needMedia := false
-		if retainBlobs {
+		if cand.candMedia {
 			for _, sm := range t.SourceMedia {
 				lp := strings.TrimSpace(sm.LocalPath)
 				if lp != "" && strings.TrimSpace(sm.BlobSHA256) == "" {
@@ -6081,49 +6180,16 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 				}
 			}
 		}
-		eligible := isBackfillEligibleTaskStatus(t.Status)
-		needScreen := eligible && retainBlobs && strings.TrimSpace(t.ScreenBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("screen:"+t.ID)
-		needSteps := eligible && retainBlobs && strings.TrimSpace(t.StepsBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("steps:"+t.ID)
-		checkOwner := eligible && strings.TrimSpace(t.OwnerHostID) == "" && selfHostID != ""
-		if !needMedia && !needScreen && !needSteps && !checkOwner {
-			continue
-		}
-
-		cachedScr := ""
-		if needScreen || checkOwner {
-			if scr, sErr := e.store.GetTaskScreen(ctx, t.ID); sErr == nil && strings.TrimSpace(scr) != "" {
-				cachedScr = scr
-			}
-		}
-		if needScreen && cachedScr == "" {
-			needScreen = false
-		}
-		if needSteps {
-			if probeSteps, stErr := e.store.ListSteps(ctx, t.ID, 1); stErr != nil || len(probeSteps) == 0 {
-				needSteps = false
-			}
-		}
-
+		needScreen := cand.candScreen && hasScreenMap[t.ID]
+		needSteps := cand.candSteps && hasStepsMap[t.ID]
 		needOwner := false
-		if checkOwner {
-			hasArtifacts := strings.TrimSpace(t.SessionID) != "" ||
-				strings.TrimSpace(t.OrcaSessionID) != "" ||
-				strings.TrimSpace(t.OrcaPaneKey) != "" ||
-				strings.TrimSpace(t.WorkspacePath) != "" ||
-				cachedScr != ""
-			if !hasArtifacts {
-				if rt, rtErr := e.store.GetTaskLocalRuntime(ctx, t.ID); rtErr == nil && rt != nil {
-					if strings.TrimSpace(rt.SessionID) != "" ||
-						strings.TrimSpace(rt.OrcaPaneKey) != "" ||
-						strings.TrimSpace(rt.WorkspacePath) != "" {
-						hasArtifacts = true
-					}
-				}
-			}
-			needOwner = hasArtifacts
+		if cand.candOwner {
+			needOwner = cand.hasInlineArtifacts || hasScreenMap[t.ID] || hasRuntimeMap[t.ID]
 		}
-
 		if !needMedia && !needScreen && !needSteps && !needOwner {
+			if !cand.skippedByCooldown {
+				recordNeg(t)
+			}
 			continue
 		}
 		jobs = append(jobs, backfillJob{
@@ -6132,10 +6198,24 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 			needScreen:  needScreen,
 			needSteps:   needSteps,
 			needOwner:   needOwner,
-			cachedScr:   cachedScr,
 			sourceMedia: t.SourceMedia,
 		})
 	}
+
+	if len(newNegProbes) > 0 {
+		e.mu.Lock()
+		if e.backfillNegProbe == nil {
+			e.backfillNegProbe = make(map[string]int64, len(newNegProbes))
+		}
+		if len(e.backfillNegProbe)+len(newNegProbes) > 8192 {
+			e.backfillNegProbe = make(map[string]int64, len(newNegProbes))
+		}
+		for k, v := range newNegProbes {
+			e.backfillNegProbe[k] = v
+		}
+		e.mu.Unlock()
+	}
+
 	if len(jobs) == 0 {
 		return 0
 	}
@@ -6197,22 +6277,24 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 				}
 
 				var screenSHA string
-				if job.needScreen && job.cachedScr != "" {
-					if gz, gErr := gzipCompressBytes([]byte(job.cachedScr)); gErr == nil && len(gz) > 0 {
-						if len(gz) > maxTaskBlobUploadBytes {
-							e.markOversizedBackfillSkip("screen:" + job.taskID)
-						} else {
-							sum := sha256.Sum256(gz)
-							shaHex := hex.EncodeToString(sum[:])
-							if e.isBlobAlreadyUploaded(shaHex) {
-								screenSHA = shaHex
-							} else if !e.shouldSkipBlobUpload(shaHex) {
-								if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+				if job.needScreen {
+					if scr, sErr := e.store.GetTaskScreen(ctx, job.taskID); sErr == nil && strings.TrimSpace(scr) != "" {
+						if gz, gErr := gzipCompressBytes([]byte(scr)); gErr == nil && len(gz) > 0 {
+							if len(gz) > maxTaskBlobUploadBytes {
+								e.markOversizedBackfillSkip("screen:" + job.taskID)
+							} else {
+								sum := sha256.Sum256(gz)
+								shaHex := hex.EncodeToString(sum[:])
+								if e.isBlobAlreadyUploaded(shaHex) {
 									screenSHA = shaHex
-								} else {
-									e.mu.Lock()
-									e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
-									e.mu.Unlock()
+								} else if !e.shouldSkipBlobUpload(shaHex) {
+									if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+										screenSHA = shaHex
+									} else {
+										e.mu.Lock()
+										e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
+										e.mu.Unlock()
+									}
 								}
 							}
 						}

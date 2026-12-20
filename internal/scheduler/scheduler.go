@@ -3611,6 +3611,7 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		}
 	}
 	if updated != nil && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
+		_ = s.store.IndexTaskScreenFTS(ctx, updated.ID)
 		s.DismissSplitJob(updated.ID)
 		s.tryUnblockParentBatchReleases(ctx, updated.ID)
 		go s.notifySplitParentsOnChildDone(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
@@ -4037,6 +4038,7 @@ func (s *Scheduler) detachActiveSession(ctx context.Context, taskID string) {
 	s.mu.Unlock()
 	if scr != "" {
 		_ = s.store.SaveTaskScreen(ctx, taskID, scr)
+		_ = s.store.IndexTaskScreenFTS(ctx, taskID)
 	}
 	_ = s.store.ResolveAllCheckpoints(ctx, taskID, "已关闭并在桌面端接管")
 	if h != nil {
@@ -4069,6 +4071,7 @@ func (s *Scheduler) abortActiveSessionWithPromote(ctx context.Context, taskID st
 	s.mu.Unlock()
 	if scr != "" {
 		_ = s.store.SaveTaskScreen(ctx, taskID, scr)
+		_ = s.store.IndexTaskScreenFTS(ctx, taskID)
 	}
 	_ = s.store.ResolveAllCheckpoints(ctx, taskID, "已中止/关闭")
 	if h != nil {
@@ -5185,8 +5188,11 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	}
 	if dbChanged && updated != nil && updated.Status != preUpdateStatus {
 		switch updated.Status {
-		case domain.StatusReview, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusDone, domain.StatusFailed:
-			s.uploadTaskScreenAndStepsAsync(taskID)
+		case domain.StatusReview, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusDone, domain.StatusFailed, domain.StatusCancelled:
+			_ = s.store.IndexTaskScreenFTS(persistCtx, taskID)
+			if updated.Status != domain.StatusCancelled {
+				s.uploadTaskScreenAndStepsAsync(taskID)
+			}
 		}
 	}
 	if info.Reopened && handleRebound {
@@ -6750,6 +6756,7 @@ func (s *Scheduler) AbortLocalRunIfActive(ctx context.Context, taskID string) {
 
 	if scr != "" && s.store != nil {
 		_ = s.store.SaveTaskScreen(ctx, taskID, scr)
+		_ = s.store.IndexTaskScreenFTS(ctx, taskID)
 	}
 	if s.store != nil {
 		_ = s.store.ResolveAllCheckpoints(ctx, taskID, "任务已由其他主机结束，本机残留运行已中止")
@@ -7097,6 +7104,7 @@ func (s *Scheduler) PauseTaskForSyncConflict(ctx context.Context, runID, winnerH
 
 	if scr != "" {
 		_ = s.store.SaveTaskScreen(ctx, targetID, scr)
+		_ = s.store.IndexTaskScreenFTS(ctx, targetID)
 	}
 	if h != nil {
 		_ = h.Abort()
@@ -7724,6 +7732,7 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 				if scr != "" {
 					_ = s.store.SaveTaskScreen(ctx, t.ID, scr)
 				}
+				_ = s.store.IndexTaskScreenFTS(ctx, t.ID)
 				keepDetached := h != nil && h.Detachable() && h.SessionID() != "" && (pausedStation == domain.StationOrca || pausedStation == domain.StationT3Code)
 				if h != nil {
 					// Keep Orca & T3 Code desktop sessions alive on auto-pause; abort direct CLI child processes while preserving sessionID on disk.
@@ -10311,8 +10320,11 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		})
 		// Always persist the final screen snapshot to task_screens on turn completion so throttled
 		// EventTermScreen ticks never leave multi-turn follow-up replies missing from persisted terminal views!
-		if transitioned && finalScreen != "" {
-			_ = s.store.SaveTaskScreen(ctx, taskID, finalScreen)
+		if transitioned {
+			if finalScreen != "" {
+				_ = s.store.SaveTaskScreen(ctx, taskID, finalScreen)
+			}
+			_ = s.store.IndexTaskScreenFTS(ctx, taskID)
 		}
 		// Always clean up watcher state for this exited runID even if transitioned==false (prevents zombie dead watcher leak!)
 		s.mu.Lock()
@@ -10459,6 +10471,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		s.releaseTaskLease(ctx, taskID)
 		s.closeManagedPTY(ctx, taskID)
 		if transitioned {
+			_ = s.store.IndexTaskScreenFTS(ctx, taskID)
 			if failedTask != nil {
 				s.publishTaskRunProjection(ctx, *failedTask, "", "")
 				s.uploadTaskScreenAndStepsAsync(taskID)
@@ -12343,6 +12356,7 @@ func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
 	if scr != "" {
 		_ = s.store.SaveTaskScreen(ctx, taskID, scr)
 	}
+	_ = s.store.IndexTaskScreenFTS(ctx, taskID)
 
 	// Persist StatusCancelled BEFORE h.Abort() so late runner events during abort shutdown never race.
 	_ = s.store.ResolveAllCheckpoints(ctx, taskID, "任务已中止")
@@ -13819,6 +13833,7 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 	}
 	for tid, scr := range allScreens {
 		_ = s.store.SaveTaskScreen(ctx, tid, scr)
+		_ = s.store.IndexTaskScreenFTS(ctx, tid)
 	}
 
 	handled := map[string]bool{}

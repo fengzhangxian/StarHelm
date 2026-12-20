@@ -103,7 +103,8 @@ html[data-mode="light"] {
 }
 
 [hidden] { display: none !important; }
-button:focus, button:focus-visible { outline: none; }
+button:focus:not(:focus-visible) { outline: none; }
+button:focus-visible { outline: 2px solid var(--w-accent); outline-offset: 1px; }
 
 html[data-fs="sm"] { --w-fs: 0.9; }
 html[data-fs="md"] { --w-fs: 1; }
@@ -3046,6 +3047,8 @@ html[data-mode="light"] .w-remote-host-badge.is-target.is-online {
   align-items: center;
   gap: 5px;
   height: 26px;
+  max-width: 180px;
+  min-width: 0;
   padding: 0 9px;
   border-radius: 7px;
   border: 1px solid var(--w-border);
@@ -3056,6 +3059,13 @@ html[data-mode="light"] .w-remote-host-badge.is-target.is-online {
   font-weight: 500;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.w-pf-host-pill span {
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .w-pf-host-pill:hover:not(:disabled) {
   background: var(--w-bg-card-hover);
@@ -3091,6 +3101,7 @@ html[data-mode="light"] .w-pf-host-pill.active {
   padding: 1px 4px;
   border-radius: 999px;
   background: var(--w-bg-inset);
+  flex-shrink: 0;
 }
 .w-pf-remote-strip {
   padding: 5px 9px;

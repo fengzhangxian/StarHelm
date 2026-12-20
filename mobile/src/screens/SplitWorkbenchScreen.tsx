@@ -599,13 +599,6 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
                     ? '暂无已拆或已标不拆的需求'
                     : '暂无未拆分需求'}
               </Text>
-              <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
-                {tab === 'queue'
-                  ? '在「未拆」中勾选需求即可批量或合并启动 AI 拆单'
-                  : tab === 'done'
-                    ? '完成拆单或标记不拆的需求会归档展示在这里'
-                    : '同步来源或新建需求后，即可在此快速拆分为子任务'}
-              </Text>
             </View>
           </GlassSurface>
         }

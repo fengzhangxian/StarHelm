@@ -714,7 +714,7 @@ function AutomationEditorModalInner({
                   </View>
 
                   <View style={styles.field}>
-                    <Text style={[styles.lbl, { color: theme.text3 }]}>规则说明（可选）</Text>
+                    <Text style={[styles.lbl, { color: theme.text3 }]}>规则说明</Text>
                     <TextInput
                       style={[
                         styles.input,
@@ -731,9 +731,6 @@ function AutomationEditorModalInner({
                     <View style={{ flex: 1, paddingRight: 10 }}>
                       <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>
                         完成后自动归档验收
-                      </Text>
-                      <Text style={{ color: theme.text3, fontSize: 11.5, marginTop: 2 }}>
-                        任务成功后自动移入已完成，不再停留待验收
                       </Text>
                     </View>
                     <GlassSwitch
@@ -1078,9 +1075,6 @@ function AutomationEditorModalInner({
                         <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>
                           上次未完成时跳过
                         </Text>
-                        <Text style={{ color: theme.text3, fontSize: 11.5, marginTop: 2 }}>
-                          防止前一次任务仍在执行时重复堆积
-                        </Text>
                       </View>
                       <GlassSwitch
                         theme={theme}
@@ -1094,7 +1088,7 @@ function AutomationEditorModalInner({
                   <View style={{ gap: 10, paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border }}>
                     <View style={styles.field}>
                       <Text style={[styles.lbl, { color: theme.text3 }]}>
-                        执行记录最多保留条数（0 = 不限）
+                        最多保留条数
                       </Text>
                       <View style={styles.chipWrap}>
                         {([
@@ -1451,7 +1445,7 @@ function AutomationEditorModalInner({
                       )}
 
                       <View style={styles.field}>
-                        <Text style={[styles.lbl, { color: theme.text3 }]}>模型（留空跟工位默认）</Text>
+                        <Text style={[styles.lbl, { color: theme.text3 }]}>模型</Text>
                         {modelOptions.length > 0 && (
                           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                             <View style={{ flexDirection: 'row', gap: 6, paddingBottom: 4 }}>
@@ -1492,7 +1486,7 @@ function AutomationEditorModalInner({
                       </View>
 
                       <View style={styles.field}>
-                        <Text style={[styles.lbl, { color: theme.text3 }]}>思考深度（Effort）</Text>
+                        <Text style={[styles.lbl, { color: theme.text3 }]}>思考深度</Text>
                         <View style={styles.chipWrap}>
                           {EFFORT_OPTIONS.map(ef => {
                             const active = (draft.effort || '') === ef.value;

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,29 +19,142 @@ type extTaskKey struct {
 	ExternalID string
 }
 
-const maxCachedStepTasks = 64
+const (
+	maxCachedStepTasks         = 64
+	maxHistoricalCachedScreens = 32
+)
+
+type historicalScreenEntry struct {
+	taskID string
+	screen string
+}
+
+type historicalScreenLRU struct {
+	cap   int
+	items map[string]*list.Element
+	order *list.List // front = MRU, back = LRU
+}
+
+func newHistoricalScreenLRU(capacity int) historicalScreenLRU {
+	if capacity <= 0 {
+		capacity = maxHistoricalCachedScreens
+	}
+	return historicalScreenLRU{
+		cap:   capacity,
+		items: make(map[string]*list.Element, capacity),
+		order: list.New(),
+	}
+}
+
+// peek reads without mutating LRU order (safe under RLock).
+func (l *historicalScreenLRU) peek(taskID string) (string, bool) {
+	if l == nil || l.items == nil {
+		return "", false
+	}
+	el, ok := l.items[taskID]
+	if !ok {
+		return "", false
+	}
+	return el.Value.(historicalScreenEntry).screen, true
+}
+
+func (l *historicalScreenLRU) isFront(taskID string) bool {
+	if l == nil || l.order == nil {
+		return false
+	}
+	front := l.order.Front()
+	return front != nil && front.Value.(historicalScreenEntry).taskID == taskID
+}
+
+func (l *historicalScreenLRU) touch(taskID string) {
+	if l == nil || l.items == nil || l.order == nil {
+		return
+	}
+	if el, ok := l.items[taskID]; ok {
+		l.order.MoveToFront(el)
+	}
+}
+
+func (l *historicalScreenLRU) get(taskID string) (string, bool) {
+	if l == nil || l.items == nil || l.order == nil {
+		return "", false
+	}
+	el, ok := l.items[taskID]
+	if !ok {
+		return "", false
+	}
+	l.order.MoveToFront(el)
+	return el.Value.(historicalScreenEntry).screen, true
+}
+
+func (l *historicalScreenLRU) put(taskID, screen string) {
+	if l == nil || taskID == "" {
+		return
+	}
+	if l.items == nil || l.order == nil {
+		*l = newHistoricalScreenLRU(maxHistoricalCachedScreens)
+	}
+	if el, ok := l.items[taskID]; ok {
+		el.Value = historicalScreenEntry{taskID: taskID, screen: screen}
+		l.order.MoveToFront(el)
+		return
+	}
+	el := l.order.PushFront(historicalScreenEntry{taskID: taskID, screen: screen})
+	l.items[taskID] = el
+	for l.order.Len() > l.cap {
+		back := l.order.Back()
+		if back == nil {
+			break
+		}
+		evicted := back.Value.(historicalScreenEntry)
+		l.order.Remove(back)
+		delete(l.items, evicted.taskID)
+	}
+}
+
+func (l *historicalScreenLRU) delete(taskID string) {
+	if l == nil || l.items == nil || l.order == nil {
+		return
+	}
+	if el, ok := l.items[taskID]; ok {
+		l.order.Remove(el)
+		delete(l.items, taskID)
+	}
+}
+
+func isActiveScreenCacheStatus(st domain.TaskStatus) bool {
+	return st == domain.StatusRunning || st == domain.StatusNeedsMe ||
+		st == domain.StatusReview || st == domain.StatusPaused ||
+		st == domain.StatusQueued
+}
+
+func isTerminalScreenStatus(st domain.TaskStatus) bool {
+	return st == domain.StatusDone || st == domain.StatusCancelled || st == domain.StatusArchived
+}
 
 type taskCacheState struct {
-	loaded            bool
-	byID              map[string]domain.Task
-	bySyncKey         map[string]string
-	byExt             map[extTaskKey]string
-	orderedIDs        []string
-	orderedTasks      []domain.Task
-	orderedHasExtra   []bool // true when orderedTasks[i] has any non-nil slice/map/pointer besides non-empty Tags
-	totalTags         int
-	orderDirty        bool
-	runningCount      int
-	needsMeCount      int
-	reviewCount       int
-	queuedCount       int
-	unresolvedCPs     map[string][]domain.Checkpoint
-	attachmentsByTask map[string][]domain.Attachment
-	attTaskByID       map[string]string
-	screensByTask     map[string]string
-	aliases           map[string]string
-	aliasHLC          map[string]string
-	stepsByTask       map[string][]domain.StepEvent // lazy bounded snapshot steps (latest <=120) for hot active/focused tasks
+	loaded                bool
+	byID                  map[string]domain.Task
+	bySyncKey             map[string]string
+	byExt                 map[extTaskKey]string
+	orderedIDs            []string
+	orderedTasks          []domain.Task
+	orderedHasExtra       []bool // true when orderedTasks[i] has any non-nil slice/map/pointer besides non-empty Tags
+	totalTags             int
+	orderDirty            bool
+	runningCount          int
+	needsMeCount          int
+	reviewCount           int
+	queuedCount           int
+	unresolvedCPs         map[string][]domain.Checkpoint
+	attachmentsByTask     map[string][]domain.Attachment
+	attTaskByID           map[string]string
+	screensByTask         map[string]string
+	unloadedActiveScreens map[string]struct{}
+	histScreens           historicalScreenLRU
+	aliases               map[string]string
+	aliasHLC              map[string]string
+	stepsByTask           map[string][]domain.StepEvent // lazy bounded snapshot steps (latest <=120) for hot active/focused tasks
 }
 
 // InvalidateTaskCache drops the in-memory decoded task cache so subsequent reads reload fresh state from SQLite.
@@ -161,20 +275,22 @@ func (s *Store) loadTaskCache(ctx context.Context) (taskCacheState, uint64, erro
 	gen := s.taskCacheGen.Load()
 
 	st := taskCacheState{
-		loaded:            true,
-		byID:              make(map[string]domain.Task, 64),
-		bySyncKey:         make(map[string]string, 64),
-		byExt:             make(map[extTaskKey]string, 64),
-		orderedIDs:        make([]string, 0, 64),
-		orderedTasks:      make([]domain.Task, 0, 64),
-		orderedHasExtra:   make([]bool, 0, 64),
-		unresolvedCPs:     make(map[string][]domain.Checkpoint, 4),
-		attachmentsByTask: make(map[string][]domain.Attachment, 16),
-		attTaskByID:       make(map[string]string, 16),
-		screensByTask:     make(map[string]string, 16),
-		aliases:           make(map[string]string, 8),
-		aliasHLC:          make(map[string]string, 8),
-		stepsByTask:       make(map[string][]domain.StepEvent, 8),
+		loaded:                true,
+		byID:                  make(map[string]domain.Task, 64),
+		bySyncKey:             make(map[string]string, 64),
+		byExt:                 make(map[extTaskKey]string, 64),
+		orderedIDs:            make([]string, 0, 64),
+		orderedTasks:          make([]domain.Task, 0, 64),
+		orderedHasExtra:       make([]bool, 0, 64),
+		unresolvedCPs:         make(map[string][]domain.Checkpoint, 4),
+		attachmentsByTask:     make(map[string][]domain.Attachment, 16),
+		attTaskByID:           make(map[string]string, 16),
+		screensByTask:         make(map[string]string, 16),
+		unloadedActiveScreens: make(map[string]struct{}),
+		histScreens:           newHistoricalScreenLRU(maxHistoricalCachedScreens),
+		aliases:               make(map[string]string, 8),
+		aliasHLC:              make(map[string]string, 8),
+		stepsByTask:           make(map[string][]domain.StepEvent, 8),
 	}
 
 	// 1. Load all tasks in canonical SQL order.
@@ -272,8 +388,14 @@ ORDER BY created_at ASC`)
 	}
 	_ = attRows.Close()
 
-	// 4. Load all screens.
-	scrRows, err := s.rdb().QueryContext(ctx, `SELECT task_id, screen FROM task_screens`)
+	// 4. Load screens ONLY for active/non-terminal tasks (running/needs_me/review/paused/queued);
+	// historical task screens are served on demand via a bounded LRU backed by SQLite PK lookup.
+	scrRows, err := s.rdb().QueryContext(ctx, `
+SELECT task_id, screen
+FROM task_screens
+WHERE task_id IN (
+	SELECT id FROM tasks WHERE status IN ('running', 'needs_me', 'review', 'paused', 'queued')
+)`)
 	if err != nil {
 		return taskCacheState{}, 0, fmt.Errorf("store: load screen cache: %w", err)
 	}
@@ -332,7 +454,11 @@ func (s *Store) cachePutTaskLocked(t domain.Task) {
 		return
 	}
 	clean := cloneTaskBase(t)
+	var oldStatus domain.TaskStatus
+	var hadOld bool
 	if old, ok := s.taskCache.byID[clean.ID]; ok {
+		oldStatus = old.Status
+		hadOld = true
 		adjustStatusCounts(&s.taskCache, old.Status, -1)
 		if old.SyncKey != "" && s.taskCache.bySyncKey[old.SyncKey] == old.ID {
 			delete(s.taskCache.bySyncKey, old.SyncKey)
@@ -349,6 +475,22 @@ func (s *Store) cachePutTaskLocked(t domain.Task) {
 	}
 	if clean.ExternalID != "" {
 		s.taskCache.byExt[extTaskKey{Source: clean.Source, ExternalID: clean.ExternalID}] = clean.ID
+	}
+	if isTerminalScreenStatus(clean.Status) || !isActiveScreenCacheStatus(clean.Status) {
+		delete(s.taskCache.screensByTask, clean.ID)
+		delete(s.taskCache.unloadedActiveScreens, clean.ID)
+	} else if hadOld && !isActiveScreenCacheStatus(oldStatus) {
+		if scr, ok := s.taskCache.histScreens.get(clean.ID); ok {
+			s.taskCache.histScreens.delete(clean.ID)
+			if scr != "" {
+				s.taskCache.screensByTask[clean.ID] = scr
+			}
+		} else if _, inActive := s.taskCache.screensByTask[clean.ID]; !inActive {
+			if s.taskCache.unloadedActiveScreens == nil {
+				s.taskCache.unloadedActiveScreens = make(map[string]struct{})
+			}
+			s.taskCache.unloadedActiveScreens[clean.ID] = struct{}{}
+		}
 	}
 	s.taskCache.orderDirty = true
 }
@@ -387,6 +529,8 @@ func (s *Store) cacheDeleteTask(taskID string) {
 			delete(s.taskCache.attachmentsByTask, taskID)
 		}
 		delete(s.taskCache.screensByTask, taskID)
+		delete(s.taskCache.unloadedActiveScreens, taskID)
+		s.taskCache.histScreens.delete(taskID)
 		delete(s.taskCache.stepsByTask, taskID)
 	}
 	s.taskCacheMu.Unlock()
@@ -396,11 +540,19 @@ func (s *Store) cachePutScreenLocked(taskID, screen string) {
 	if !s.taskCache.loaded || taskID == "" {
 		return
 	}
+	delete(s.taskCache.unloadedActiveScreens, taskID)
 	if screen == "" {
 		delete(s.taskCache.screensByTask, taskID)
-	} else {
-		s.taskCache.screensByTask[taskID] = screen
+		s.taskCache.histScreens.delete(taskID)
+		return
 	}
+	if t, ok := s.taskCache.byID[taskID]; ok && !isActiveScreenCacheStatus(t.Status) {
+		delete(s.taskCache.screensByTask, taskID)
+		s.taskCache.histScreens.put(taskID, screen)
+		return
+	}
+	s.taskCache.histScreens.delete(taskID)
+	s.taskCache.screensByTask[taskID] = screen
 }
 
 func (s *Store) cachePutScreen(taskID, screen string) {

@@ -502,6 +502,8 @@ CREATE TABLE IF NOT EXISTS task_aliases (
 	hlc TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_task_aliases_canonical ON task_aliases(canonical_key);
+
 CREATE TABLE IF NOT EXISTS sync_cursors (
 	host_id TEXT PRIMARY KEY,
 	host_name TEXT NOT NULL DEFAULT '',
@@ -9734,45 +9736,24 @@ func (s *Store) ListReferencedBlobHashes(ctx context.Context) (map[string]bool, 
 		_ = chatSessRows.Close()
 	}
 
-	// 6. tasks (screenBlobSha256, stepsBlobSha256, sourceMedia[].blobSha256)
-	taskBlobRows, err := s.rdb().QueryContext(ctx, `
-SELECT payload_json FROM tasks
-WHERE payload_json LIKE '%screenBlobSha256%'
-   OR payload_json LIKE '%stepsBlobSha256%'
-   OR payload_json LIKE '%blobSha256%'
-`)
-	if err != nil {
-		return nil, fmt.Errorf("store: list tasks blob hashes: %w", err)
-	}
-	for taskBlobRows.Next() {
-		var payloadJSON string
-		if sErr := taskBlobRows.Scan(&payloadJSON); sErr != nil {
-			continue
-		}
-		var tb struct {
-			ScreenBlobSHA256 string `json:"screenBlobSha256"`
-			StepsBlobSHA256  string `json:"stepsBlobSha256"`
-			SourceMedia      []struct {
-				BlobSHA256 string `json:"blobSha256"`
-			} `json:"sourceMedia"`
-		}
-		if json.Unmarshal([]byte(payloadJSON), &tb) == nil {
-			if norm := normalizeExplicitBlobHash(tb.ScreenBlobSHA256); norm != "" {
+	// 6. tasks (screenBlobSha256, stepsBlobSha256, sourceMedia[].blobSha256) — served directly from taskCache
+	// to avoid full-table SQLite LIKE '%blobSha256%' scans and JSON unmarshaling.
+	if err := s.withTaskCache(ctx, false, func(st *taskCacheState) {
+		for _, t := range st.byID {
+			if norm := normalizeExplicitBlobHash(t.ScreenBlobSHA256); norm != "" {
 				refs[norm] = true
 			}
-			if norm := normalizeExplicitBlobHash(tb.StepsBlobSHA256); norm != "" {
+			if norm := normalizeExplicitBlobHash(t.StepsBlobSHA256); norm != "" {
 				refs[norm] = true
 			}
-			for _, sm := range tb.SourceMedia {
+			for _, sm := range t.SourceMedia {
 				if norm := normalizeExplicitBlobHash(sm.BlobSHA256); norm != "" {
 					refs[norm] = true
 				}
 			}
 		}
-	}
-	_ = taskBlobRows.Close()
-	if err := taskBlobRows.Err(); err != nil {
-		return nil, err
+	}); err != nil {
+		return nil, fmt.Errorf("store: list tasks blob hashes: %w", err)
 	}
 
 	return refs, nil

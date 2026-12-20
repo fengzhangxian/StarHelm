@@ -1404,11 +1404,6 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	mygo.App.WhenReady(func() {
 		applyThemeSource(opts.ColorMode)
 		vib := vibrancyFor(opts.GlassEnabled, opts.BlurStrength)
-		if runtime.GOOS == "windows" {
-			// On Windows, apply persistent WCA_ACCENT_POLICY after window creation so frosted glass
-			// stays active even when the window loses focus (DWMWA_SYSTEMBACKDROP_TYPE turns opaque on blur).
-			vib = mygo.VibrancyNone
-		}
 		preload := bridgeScript
 		if opts.StartSilent {
 			preload = preload + "\n;(function(){try{document.documentElement.dataset.winHidden='true';}catch(e){}})();"
@@ -1444,7 +1439,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 		win.SetActiveAppearance(true)
 		if runtime.GOOS == "windows" {
-			applyNativeVibrancy(win, opts.GlassEnabled, opts.BlurStrength, opts.ColorMode)
+			setPersistentBackdropHook(win.NativeHandle(), vib != mygo.VibrancyNone)
 		}
 		win.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
 			if !isFrontendURL(e.URL) {

@@ -144,7 +144,7 @@
             <button type="button" class="sw ${isEnabled ? 'on' : ''}" id="btnConnToggleEnabled" data-conn-toggle-enabled="1" role="switch" aria-checked="${isEnabled ? 'true' : 'false'}" aria-label="开启 StarHelm 移动连接"></button>
             <div class="conn-master-txt">
               <strong>开启 StarHelm 移动连接</strong>
-              <span>默认关闭，关闭时零监听端口、零外连</span>
+              <span>关闭时零监听端口</span>
             </div>
           </div>
           ${st.hostId ? `<span class="cr-mono-chip" title="本机自证身份 ID">ID: ${esc(st.hostId)}</span>` : ''}
@@ -175,13 +175,13 @@
 
       <div class="s-card" style="margin-top:12px">
         <div class="conn-sec-hd">
-          <span class="cr-section-lbl">手机扫码配对（端到端加密 · 免账号）</span>
+          <span class="cr-section-lbl">手机扫码配对</span>
           <button type="button" class="btn primary" data-conn-gen-qr="1"${(!isLiveEnabled || S.loadingPair) ? ' disabled' : ''}>
             ${S.loadingPair ? '生成中…' : (pairingValid ? '刷新二维码' : '生成配对二维码')}
           </button>
         </div>
         ${!isLiveEnabled ? `
-          <div class="conn-hint-muted">请先打开上方「开启 StarHelm 移动连接」并点击右下角「保存并生效」，再生成配对二维码。</div>
+          <div class="conn-hint-muted">开启移动连接并保存后可生成二维码</div>
         ` : (pairingValid ? `
           <div class="conn-qr-stage">
             <div class="conn-qr-frame">
@@ -189,18 +189,18 @@
             </div>
             <div class="conn-qr-meta">
               <div class="conn-qr-status" id="connPairCountdown">有效期 ${esc(fmtRemaining(S.pairing.expiresAt))}</div>
-              <div class="conn-qr-note">打开 StarHelm Mobile 扫一扫即可完成公钥绑定；二维码仅一次有效。</div>
+              <div class="conn-qr-note">仅一次有效</div>
               <div class="conn-qr-btns">
                 <button type="button" class="btn" data-conn-copy-uri="1">复制配对链接</button>
               </div>
             </div>
           </div>
-        ` : `<div class="conn-hint-muted">点击右上角「生成配对二维码」，支持同局域网、Tailscale 及 5G 公网直接配对。</div>`)}
+        ` : '')}
       </div>
 
       <div class="s-card" style="margin-top:12px">
         <div class="conn-sec-hd">
-          <span class="cr-section-lbl">已授权移动设备（${devices.length} / 5 并发上限）</span>
+          <span class="cr-section-lbl">已授权设备 (${devices.length}/5)</span>
           <button type="button" class="btn" data-conn-test-notify="1"${(!isLiveEnabled || !devices.length || S.sendingTestNotify) ? ' disabled' : ''}>
             ${S.sendingTestNotify ? '发送中…' : '发送测试通知'}
           </button>
@@ -243,11 +243,11 @@
         </div>
         <div class="s-grid-2">
           <div class="s-field">
-            <label><span>托管中继地址（支持自建中继，留空恢复默认）</span></label>
+            <label><span>托管中继地址</span></label>
             <input type="text" class="native-input" id="setConnRelayUrl" value="${esc(cc.relayUrl || 'https://www.fengzx.net/starhelm-relay')}" placeholder="https://www.fengzx.net/starhelm-relay" />
           </div>
           <div class="s-field">
-            <label><span>国内兜底推送 Webhook（可选：Bark / 钉钉 / ntfy）</span></label>
+            <label><span>兜底推送 Webhook</span></label>
             <input type="text" class="native-input" id="setConnWebhook" value="${esc(cc.webhookPushUrl || '')}" placeholder="留空则仅走 APNs / FCM" />
           </div>
         </div>
@@ -260,7 +260,7 @@
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowTs"${cc.allowTailscale !== false ? ' checked' : ''} /><span>允许 Tailscale 直连</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setConnAllowRelay"${cc.allowRelay !== false ? ' checked' : ''} /><span>启用托管中继兜底</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setConnConfirm6"${cc.requireConfirmCode ? ' checked' : ''} /><span>新设备配对需 6 位确认码</span></label>
-          <label class="cr-sw-row"><input type="checkbox" id="setConnPrivacyPush"${cc.privacyPushMode === true ? ' checked' : ''} /><span>推送通知隐藏任务详情（隐私脱敏）</span></label>
+          <label class="cr-sw-row"><input type="checkbox" id="setConnPrivacyPush"${cc.privacyPushMode === true ? ' checked' : ''} /><span>推送隐藏任务详情</span></label>
         </div>
       </div>`;
   }

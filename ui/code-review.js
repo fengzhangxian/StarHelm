@@ -49,8 +49,10 @@
     mrDescExpanded: {}, // id -> bool
     triggerOpen: false,
     triggerInput: '',
+    triggering: false,
     rerunOpen: false,
     rerunHint: '',
+    rerunningId: '',
     pendingConfirm: null, // { itemId, action, title, note, tone }
     menuOpenId: '',
     editingFindingId: '',
@@ -73,6 +75,11 @@
     pendingDiffJump: null, // { filePath, line, retried? }
     pendingRefresh: false,
     eventDebounceTimer: null,
+    searchDebounceTimer: 0,
+    diffSearchDebounceTimer: 0,
+    escDiscardArmedKey: '',
+    escDiscardArmedAt: 0,
+    discardConfirming: false,
     elapsedTimer: null,
   };
 
@@ -392,7 +399,8 @@
       if (fallbackDiff) {
         lruSet(S.diffFileCache, key, { filePath, diff: fallbackDiff, validLines: [] }, DIFF_FILE_CACHE_CAP);
       } else {
-        S.diffFileError[key] = err?.message || String(err);
+        const humanize = window.StarHelmCore?.humanizeErrorText;
+        S.diffFileError[key] = typeof humanize === 'function' ? humanize(err) : (err?.message || String(err));
       }
     } finally {
       if (S.diffFileLoadingKey === key) S.diffFileLoadingKey = '';
@@ -542,10 +550,17 @@
 
   async function triggerManualMR() {
     const core = C();
+    if (S.triggering) return;
     const raw = String(S.triggerInput || '').trim();
     if (!raw) {
       core?.toast?.('请输入云效 MR 链接或「仓库名 #编号」（如 bffoona #245）', 'warn');
       return;
+    }
+    S.triggering = true;
+    const submitBtn = document.querySelector('[data-cr-submit-trigger]');
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = '提交中…';
     }
     try {
       const res = await core.callBackend('triggerCodeReview', { input: raw });
@@ -558,7 +573,15 @@
       core.toast?.(`已加入评审队列：${res?.item?.displayTitle || raw}`);
       rerenderIfActive(true);
     } catch (err) {
-      core?.toast?.('发起评审失败：' + (err?.message || err), 'warn');
+      const humanize = window.StarHelmCore?.humanizeErrorText;
+      const msg = typeof humanize === 'function' ? humanize(err) : (err?.message || err);
+      core?.toast?.('发起评审失败：' + msg, 'warn');
+    } finally {
+      S.triggering = false;
+      if (submitBtn && submitBtn.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '开始评审';
+      }
     }
   }
 
@@ -843,7 +866,9 @@
         return '<div class="cr-empty-sub">正在加载该文件完整 Diff…</div>';
       }
       if (S.diffFileError[fKey]) {
-        return `<div class="cr-empty-sub">加载 Diff 失败：${esc(S.diffFileError[fKey])} <button type="button" class="btn sm-mini-btn" style="margin-left:8px" data-cr-retry-file-diff="${esc(filePath)}">重试</button></div>`;
+        const humanize = window.StarHelmCore?.humanizeErrorText;
+        const errDisplay = typeof humanize === 'function' ? humanize(S.diffFileError[fKey]) : S.diffFileError[fKey];
+        return `<div class="cr-empty-sub">加载 Diff 失败：${esc(errDisplay)} <button type="button" class="btn sm-mini-btn" style="margin-left:8px" data-cr-retry-file-diff="${esc(filePath)}">重试</button></div>`;
       }
       return '<div class="cr-empty-sub">正在准备文件 Diff…</div>';
     }
@@ -1196,8 +1221,9 @@
         </div>`;
     }
     if (item.status === 'failed') {
+      const rerunning = S.rerunningId === item.id;
       return `
-        <button type="button" class="btn primary cr-btn-block" data-cr-confirm-rerun="${esc(item.id)}">立即重试</button>
+        <button type="button" class="btn primary cr-btn-block" data-cr-confirm-rerun="${esc(item.id)}"${rerunning ? ' disabled' : ''}>${rerunning ? '提交中…' : '立即重试'}</button>
         <div class="cr-decision-row">
           <button type="button" class="btn" data-cr-toggle-rerun="1">加重点重评</button>
           <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>手动通过</button>
@@ -1275,7 +1301,7 @@
       <div class="cr-rerun-bar">
         <input type="text" class="native-input" id="crRerunInput" value="${esc(S.rerunHint)}" placeholder="补充重评关注点（可选）" />
         <div class="cr-rerun-acts">
-          <button type="button" class="btn primary sm-mini-btn" data-cr-confirm-rerun="${esc(item.id)}">开始重评</button>
+          <button type="button" class="btn primary sm-mini-btn" data-cr-confirm-rerun="${esc(item.id)}"${S.rerunningId === item.id ? ' disabled' : ''}>${S.rerunningId === item.id ? '提交中…' : '开始重评'}</button>
           <button type="button" class="btn sm-mini-btn" data-cr-toggle-rerun="1">取消</button>
         </div>
       </div>` : '';
@@ -1822,7 +1848,7 @@
       <div class="cr-trigger-bar">
         <div class="cr-trigger-row">
           <input type="text" class="native-input" id="crTriggerInput" value="${esc(S.triggerInput)}" placeholder="粘贴云效 MR 链接，或输入 仓库名 #编号（如 bffoona #245）" />
-          <button type="button" class="btn primary" data-cr-submit-trigger="1">开始评审</button>
+          <button type="button" class="btn primary" data-cr-submit-trigger="1"${S.triggering ? ' disabled' : ''}>${S.triggering ? '提交中…' : '开始评审'}</button>
           <button type="button" class="btn" data-cr-open-trigger="0">取消</button>
         </div>
         ${localRepos.length ? `
@@ -2008,7 +2034,7 @@
     return `
       <div class="s-pane-hd">
         <div>
-          <h4>云效代码评审（可选插件）</h4>
+          <h4>云效代码评审</h4>
         </div>
         <span class="s-nav-badge is-ok">并发上限 ${Number(cr.maxConcurrency || 2)}</span>
       </div>
@@ -2030,7 +2056,7 @@
         </div>
         <div class="s-grid-2">
           <div class="s-field">
-            <label><span>独立评审并发数（1~8，不占用开发工位槽位）</span></label>
+            <label><span>评审并发数 (1~8)</span></label>
             <input type="number" class="native-input" id="setCrMaxConc" min="1" max="8" value="${Number(cr.maxConcurrency || 2)}" />
           </div>
           <div class="s-field">
@@ -2079,7 +2105,7 @@
             </select>
           </div>
           <div class="s-field">
-            <label><span>模型（留空跟工位默认）</span></label>
+            <label><span>模型</span></label>
             <input type="text" class="native-input" id="setCrModel" list="crModelDatalist" value="${esc(cr.model || '')}" placeholder="留空跟随默认，或下拉选择 / 手填" />
             <datalist id="crModelDatalist">
               ${suggestedModels.map(m => `<option value="${esc(m)}"></option>`).join('')}
@@ -2109,15 +2135,15 @@
         <div class="cr-guard-checks">
           <label class="cr-sw-row"><input type="checkbox" id="setCrSkipSelf"${cr.skipSelfAuthored !== false ? ' checked' : ''} /><span>跳过自己提的 MR</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setCrSkipWip"${Boolean(cr.skipDraftOrWip) ? ' checked' : ''} /><span>跳过 WIP / Draft 标题</span></label>
-          <label class="cr-sw-row"><input type="checkbox" id="setCrOnlyAfter"${cr.onlyAfterEnabled !== false ? ' checked' : ''} /><span>仅接启用后新更新的 MR（防扫陈年旧单）</span></label>
+          <label class="cr-sw-row"><input type="checkbox" id="setCrOnlyAfter"${cr.onlyAfterEnabled !== false ? ' checked' : ''} /><span>仅接启用后新更新的 MR</span></label>
         </div>
         <div class="s-grid-2" style="margin-top:8px">
           <div class="s-field">
-            <label><span>高风险保护分支（逗号分隔，半自动不直接 PASS）</span></label>
+            <label><span>高风险保护分支</span></label>
             <input type="text" class="native-input" id="setCrProtBranches" value="${esc((cr.protectedBranches || []).join(', '))}" placeholder="留空则不限制保护分支" />
           </div>
           <div class="s-field">
-            <label><span>高风险敏感路径关键词（逗号分隔）</span></label>
+            <label><span>高风险敏感路径关键词</span></label>
             <input type="text" class="native-input" id="setCrSensPaths" value="${esc((cr.sensitivePathKeywords || []).join(', '))}" placeholder="留空则不限制敏感路径" />
           </div>
         </div>
@@ -2133,11 +2159,11 @@
         </div>
         <div class="s-grid-2">
           <div class="s-field">
-            <label><span>仅评审仓库（留空=全部，逗号分隔）</span></label>
+            <label><span>仅评审仓库</span></label>
             <input type="text" class="native-input" id="setCrIncRepos" value="${esc((cr.includeRepos || []).join(', '))}" placeholder="例：bffoona, community" />
           </div>
           <div class="s-field">
-            <label><span>排除仓库（逗号分隔）</span></label>
+            <label><span>排除仓库</span></label>
             <input type="text" class="native-input" id="setCrExcRepos" value="${esc((cr.excludeRepos || []).join(', '))}" placeholder="例：legacy-demo" />
           </div>
         </div>
@@ -2664,7 +2690,10 @@
       const confirmRerun = t.closest('[data-cr-confirm-rerun]');
       if (confirmRerun) {
         const id = confirmRerun.dataset.crConfirmRerun;
+        if (!id || S.rerunningId === id) return;
         const hint = document.getElementById('crRerunInput')?.value || S.rerunHint || '';
+        S.rerunningId = id;
+        confirmRerun.disabled = true;
         S.rerunOpen = false;
         S.rerunHint = '';
         try {
@@ -2674,7 +2703,12 @@
           C()?.toast?.('已重新加入评审队列');
           rerenderIfActive(true);
         } catch (err) {
-          C()?.toast?.('重评失败：' + (err?.message || err), 'warn');
+          const humanize = window.StarHelmCore?.humanizeErrorText;
+          const msg = typeof humanize === 'function' ? humanize(err) : (err?.message || err);
+          C()?.toast?.('重评失败：' + msg, 'warn');
+        } finally {
+          if (S.rerunningId === id) S.rerunningId = '';
+          if (confirmRerun.isConnected) confirmRerun.disabled = false;
         }
         return;
       }
@@ -2745,11 +2779,15 @@
       if (e.target?.id === 'crSearchInput') {
         S.searchComposing = false;
         S.search = e.target.value;
+        clearTimeout(S.searchDebounceTimer);
+        S.searchDebounceTimer = 0;
         updateListDOM();
       }
       if (e.target?.id === 'crDiffFileSearch') {
         S.diffFileSearchComposing = false;
         S.diffFileSearch = e.target.value;
+        clearTimeout(S.diffSearchDebounceTimer);
+        S.diffSearchDebounceTimer = 0;
         updateDiffTreeDOM();
       }
     });
@@ -2760,14 +2798,22 @@
       if (t.id === 'crSearchInput') {
         S.search = t.value;
         if (!S.searchComposing) {
-          updateListDOM();
+          clearTimeout(S.searchDebounceTimer);
+          S.searchDebounceTimer = setTimeout(() => {
+            S.searchDebounceTimer = 0;
+            updateListDOM();
+          }, 140);
         }
         return;
       }
       if (t.id === 'crDiffFileSearch') {
         S.diffFileSearch = t.value;
         if (!S.diffFileSearchComposing) {
-          updateDiffTreeDOM();
+          clearTimeout(S.diffSearchDebounceTimer);
+          S.diffSearchDebounceTimer = setTimeout(() => {
+            S.diffSearchDebounceTimer = 0;
+            updateDiffTreeDOM();
+          }, 140);
         }
         return;
       }
@@ -2989,8 +3035,87 @@
       }
       if (e.key === 'Escape') {
         if (S.pendingConfirm) { S.pendingConfirm = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
-        if (S.inlineCommentDraft) { S.inlineCommentDraft = null; if (!patchInlineComposerInDOM()) updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
-        if (S.addingFinding) { S.addingFinding = null; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
+        if (S.inlineCommentDraft) {
+          const hasDraftText = Boolean(
+            String(S.inlineCommentDraft.title || '').trim() ||
+            String(S.inlineCommentDraft.suggestion || '').trim()
+          );
+          if (hasDraftText) {
+            e.preventDefault();
+            if (window.StarHelmCore?.openConfirmDialog) {
+              if (S.discardConfirming) return;
+              S.discardConfirming = true;
+              window.StarHelmCore.openConfirmDialog({
+                title: '放弃行内评论草稿？',
+                message: '当前行内评论已有未保存内容，关闭后内容将会丢失。',
+                confirmText: '放弃草稿',
+                cancelText: '继续编辑',
+                tone: 'warn',
+              }).then(ok => {
+                S.discardConfirming = false;
+                if (!ok) return;
+                S.inlineCommentDraft = null;
+                if (!patchInlineComposerInDOM()) updateDetailDOM();
+                flushPendingRefreshIfIdle();
+              }).catch(() => { S.discardConfirming = false; });
+              return;
+            }
+            const now = Date.now();
+            if (S.escDiscardArmedKey !== 'inline' || now - S.escDiscardArmedAt > 2500) {
+              S.escDiscardArmedKey = 'inline';
+              S.escDiscardArmedAt = now;
+              C()?.toast?.('行内评论尚未保存，再按一次 Esc 放弃草稿', 'warn');
+              return;
+            }
+          }
+          S.escDiscardArmedKey = '';
+          S.escDiscardArmedAt = 0;
+          S.inlineCommentDraft = null;
+          if (!patchInlineComposerInDOM()) updateDetailDOM();
+          flushPendingRefreshIfIdle();
+          return;
+        }
+        if (S.addingFinding) {
+          const hasFindingText = Boolean(
+            String(S.addingFinding.title || '').trim() ||
+            String(S.addingFinding.detail || '').trim() ||
+            String(S.addingFinding.suggestion || '').trim()
+          );
+          if (hasFindingText) {
+            e.preventDefault();
+            if (window.StarHelmCore?.openConfirmDialog) {
+              if (S.discardConfirming) return;
+              S.discardConfirming = true;
+              window.StarHelmCore.openConfirmDialog({
+                title: '放弃新建评审意见？',
+                message: '当前表单已有未保存内容，关闭后内容将会丢失。',
+                confirmText: '放弃草稿',
+                cancelText: '继续编辑',
+                tone: 'warn',
+              }).then(ok => {
+                S.discardConfirming = false;
+                if (!ok) return;
+                S.addingFinding = null;
+                updateDetailDOM();
+                flushPendingRefreshIfIdle();
+              }).catch(() => { S.discardConfirming = false; });
+              return;
+            }
+            const now = Date.now();
+            if (S.escDiscardArmedKey !== 'finding' || now - S.escDiscardArmedAt > 2500) {
+              S.escDiscardArmedKey = 'finding';
+              S.escDiscardArmedAt = now;
+              C()?.toast?.('新建意见尚未保存，再按一次 Esc 放弃草稿', 'warn');
+              return;
+            }
+          }
+          S.escDiscardArmedKey = '';
+          S.escDiscardArmedAt = 0;
+          S.addingFinding = null;
+          updateDetailDOM();
+          flushPendingRefreshIfIdle();
+          return;
+        }
         if (S.triggerOpen) { S.triggerOpen = false; rerenderIfActive(true); return; }
         if (S.rerunOpen) { S.rerunOpen = false; updateDetailDOM(); flushPendingRefreshIfIdle(); return; }
         if (S.menuOpenId) { S.menuOpenId = ''; document.querySelectorAll('.cr-more-menu').forEach(el => el.remove()); return; }

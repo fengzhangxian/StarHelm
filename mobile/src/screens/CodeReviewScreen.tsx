@@ -306,12 +306,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
                 <Ionicons name="git-pull-request-outline" size={24} color={theme.text3} />
               </View>
               <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>
-                {items.length > 0 ? '当前筛选下没有匹配的 MR' : '暂无代码评审记录'}
-              </Text>
-              <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19, paddingHorizontal: 18 }}>
-                {items.length > 0
-                  ? '切换状态筛选或清空搜索词即可查看全部记录'
-                  : '桌面端同步云效 MR 后会自动展示，也可以点击右上角「发起评审」手动触发 AI 审查'}
+                {items.length > 0 ? '无匹配 MR' : '暂无代码评审记录'}
               </Text>
             </View>
           </GlassSurface>

@@ -326,9 +326,6 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                 <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>
                   还没有自动化规则
                 </Text>
-                <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
-                  设定定时或事件触发，让智能体自动巡检、汇总周报并回调钉钉或 Webhook
-                </Text>
                 {!unsupportedByHost && (
                   <View style={styles.emptyBtns}>
                     <GlassButton
@@ -618,9 +615,6 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                     <Ionicons name="receipt-outline" size={24} color={theme.text3} />
                   </View>
                   <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>暂无执行记录</Text>
-                  <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 19 }}>
-                    点击规则上的「立即运行」或等待定时触发后，这里会展示执行摘要、任务终端入口和回调送达结果
-                  </Text>
                 </View>
               </GlassSurface>
             }
@@ -790,9 +784,6 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
             <View style={{ paddingVertical: 24, alignItems: 'center', gap: 6 }}>
               <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>
                 暂无可用预设模板
-              </Text>
-              <Text style={{ color: theme.text3, fontSize: 12 }}>
-                请确认桌面端在线，或直接点击右上角「新建」创建规则
               </Text>
             </View>
           ) : (

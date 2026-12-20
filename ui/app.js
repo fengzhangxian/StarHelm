@@ -319,23 +319,35 @@
     'batchCloseModal', 'worktreeCleanModal', 'onboardingModal', 'rollbackModal',
     'smRelManifestModal', 'smRelContextModal', 'smRelAnalysisModal', 'smRelMarkModal', 'smRelBatchVerModal', 'smRelArchiveModal',
   ]);
+  const modalPrevFocus = new WeakMap();
+  let activeConfirmDialog = null;
+
   function closeOtherPrimaryDialogs(exceptEl) {
+    const sm = document.getElementById('settingsModal');
+    if (sm && sm !== exceptEl && sm.classList.contains('open') && isSettingsDraftDirty()) {
+      requestCloseSettingsModal();
+      return false;
+    }
     for (const id of PRIMARY_DIALOG_IDS) {
       const m = document.getElementById(id);
       if (!m || m === exceptEl || !m.classList.contains('open')) continue;
       if (id === 'settingsModal') closeSettingsModal();
       else closeModalLayer(m);
     }
+    return true;
   }
   function openModalLayer(el) {
-    if (!el) return;
+    if (!el) return false;
     if (activeModalOp && activeModalOp.layer !== el) finishActiveModalOp(true);
-    closeFloatingPopovers();
     if (PRIMARY_DIALOG_IDS.has(el.id)) {
-      closeOtherPrimaryDialogs(el);
+      if (!closeOtherPrimaryDialogs(el)) return false;
       if (ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open')) closeDockOverlay();
     }
+    closeFloatingPopovers();
     const prevActive = document.activeElement;
+    if (!el.classList.contains('open') && prevActive && prevActive !== document.body && !el.contains(prevActive)) {
+      modalPrevFocus.set(el, prevActive);
+    }
     if (prevActive && prevActive !== document.body && !el.contains(prevActive)) {
       try { prevActive.blur(); } catch {}
     }
@@ -357,10 +369,13 @@
     document.body.classList.add('has-open-modal');
     refreshTopModalCache();
     syncModalGeometry(el);
+    return true;
   }
   function closeModalLayer(el) {
     if (!el) return;
     if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp(false);
+    const prevFocus = modalPrevFocus.get(el);
+    modalPrevFocus.delete(el);
     try { closeShSelect(); } catch {}
     try { closeShCombo(); } catch {}
     try { closeShQuickPop(); } catch {}
@@ -380,6 +395,99 @@
       ui.topModalZ = remaining.reduce((mx, m) => Math.max(mx, parseInt(m.style.zIndex || getComputedStyle(m).zIndex || '94', 10) || 94), 94);
     }
     refreshTopModalCache();
+    const curActive = document.activeElement;
+    const shouldRestore = !curActive || curActive === document.body || el.contains(curActive);
+    if (shouldRestore && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+      const hostModal = prevFocus.closest?.('.modal-layer');
+      if (!hostModal || hostModal.classList.contains('open')) {
+        try { prevFocus.focus({ preventScroll: true }); } catch { try { prevFocus.focus(); } catch {} }
+      }
+    }
+  }
+  function ensureConfirmDialogEl() {
+    let layer = document.getElementById('shConfirmModal');
+    if (layer) return layer;
+    layer = document.createElement('div');
+    layer.id = 'shConfirmModal';
+    layer.className = 'modal-layer sh-confirm-layer';
+    layer.setAttribute('role', 'alertdialog');
+    layer.setAttribute('aria-modal', 'true');
+    layer.setAttribute('aria-labelledby', 'shConfirmTitle');
+    layer.setAttribute('aria-describedby', 'shConfirmBody');
+    layer.innerHTML = `
+      <div class="modal-box sh-confirm-box">
+        <div class="modal-hd">
+          <strong id="shConfirmTitle">确认操作</strong>
+          <button type="button" class="icon-btn" id="shConfirmClose" aria-label="关闭">&times;</button>
+        </div>
+        <div class="modal-body sh-confirm-body" id="shConfirmBody"></div>
+        <div class="modal-ft sh-confirm-ft">
+          <button type="button" class="btn" id="shConfirmCancel">取消</button>
+          <button type="button" class="btn primary" id="shConfirmOk">确定</button>
+        </div>
+      </div>`;
+    document.body.appendChild(layer);
+    layer.querySelector('#shConfirmClose')?.addEventListener('click', () => activeConfirmDialog?.settle(false));
+    layer.querySelector('#shConfirmCancel')?.addEventListener('click', () => activeConfirmDialog?.settle(false));
+    layer.querySelector('#shConfirmOk')?.addEventListener('click', () => activeConfirmDialog?.settle(true));
+    bindSafeBackdropDismiss(layer, () => activeConfirmDialog?.settle(false));
+    return layer;
+  }
+  function openConfirmDialog({ title = '确认操作', body = '', confirmText = '确定', cancelText = '取消', danger = false } = {}) {
+    if (activeConfirmDialog) {
+      activeConfirmDialog.settle(false);
+    }
+    const layer = ensureConfirmDialogEl();
+    const titleEl = layer.querySelector('#shConfirmTitle');
+    const bodyEl = layer.querySelector('#shConfirmBody');
+    const cancelBtn = layer.querySelector('#shConfirmCancel');
+    const okBtn = layer.querySelector('#shConfirmOk');
+    const closeBtn = layer.querySelector('#shConfirmClose');
+    if (titleEl) titleEl.textContent = String(title || '确认操作');
+    if (bodyEl) bodyEl.textContent = String(body || '');
+    if (cancelBtn) cancelBtn.textContent = String(cancelText || '取消');
+    if (okBtn) {
+      okBtn.textContent = String(confirmText || '确定');
+      okBtn.className = danger ? 'btn danger' : 'btn primary';
+    }
+    return new Promise(resolve => {
+      let settled = false;
+      const onKeyDown = e => {
+        if (!layer.classList.contains('open')) return;
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          settle(false);
+          return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          const ae = document.activeElement;
+          if (ae === cancelBtn || ae === closeBtn) settle(false);
+          else settle(true);
+        }
+      };
+      const settle = result => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener('keydown', onKeyDown, true);
+        if (activeConfirmDialog && activeConfirmDialog.settle === settle) {
+          activeConfirmDialog = null;
+        }
+        closeModalLayer(layer);
+        resolve(Boolean(result));
+      };
+      activeConfirmDialog = { settle };
+      document.addEventListener('keydown', onKeyDown, true);
+      openModalLayer(layer);
+      setTimeout(() => {
+        if (!settled && layer.classList.contains('open')) {
+          try { okBtn?.focus({ preventScroll: true }); } catch { try { okBtn?.focus(); } catch {} }
+        }
+      }, 20);
+    });
   }
   function getTopOpenModal() {
     const open = [...document.querySelectorAll('.modal-layer.open')];
@@ -2381,17 +2489,17 @@
     ops: { cloudAiStation: true, cliStations: false, codeWorkspace: false, terminalView: false, gitWorkbench: false, yunxiaoSource: false, devopsPipeline: false, codeReview: false, dida365: false, matrixView: false, swimlaneView: false },
   };
   const FEATURE_META = [
-    { key: 'cloudAiStation', label: '云端 AI 助手（免环境）', desc: '直连大模型 API 处理文档、待办与回复，无需装任何本地 CLI' },
-    { key: 'cliStations',    label: '本地 CLI / 桌面智能体',  desc: '探测与调度 Orca、Claude Code、Codex、Cursor、AGY 与 MCP' },
-    { key: 'codeWorkspace',  label: '本地代码仓库目录',       desc: '派发时选择本地代码目录与项目列表（关闭后默认非代码模式）' },
-    { key: 'terminalView',   label: '实时终端视图',           desc: '展示黑框交互终端（关闭后默认直接看清爽对话流与成果卡）' },
-    { key: 'gitWorkbench',   label: 'Git Diff / 回滚 / 复审', desc: '行级代码 Diff、安全回滚、Worktree 清理与独立代码复审' },
-    { key: 'yunxiaoSource',  label: '云效任务与缺陷同步',     desc: '接入云效需求、任务、缺陷及状态流转回写' },
-    { key: 'devopsPipeline', label: '云效 MR & 流水线面板',   desc: '在验收工作台追踪 Codeup 合并请求与 Flow 流水线状态' },
-    { key: 'codeReview',     label: '代码评审（可选插件）',   desc: '默认关闭；开启后自动接管指派给我的云效 MR 并发评审与回写', plugin: true },
-    { key: 'dida365',        label: '滴答清单（可选同步源）', desc: '默认关闭；如需与滴答清单双向同步可按需开启，关闭后不影响已有本地待办', plugin: true },
-    { key: 'matrixView',     label: '盯盘视图（多屏实时巡航）', desc: '在左侧导航栏显示「盯盘」入口，并排查看多个运行中任务', plugin: true },
-    { key: 'swimlaneView',   label: '泳道视图（全局阶段看板）', desc: '在左侧导航栏显示「泳道」入口，按执行阶段纵览全部任务', plugin: true },
+    { key: 'cloudAiStation', label: '云端 AI 助手',       desc: '直连大模型 API，免装 CLI' },
+    { key: 'cliStations',    label: '本地 CLI / 桌面智能体', desc: '调度本机 CLI 与 MCP' },
+    { key: 'codeWorkspace',  label: '本地代码仓库目录',     desc: '派发时选择代码目录与项目' },
+    { key: 'terminalView',   label: '实时终端视图',         desc: '展示交互式终端窗口' },
+    { key: 'gitWorkbench',   label: 'Git Diff / 回滚 / 复审', desc: '代码变更对比、回滚与复审' },
+    { key: 'yunxiaoSource',  label: '云效任务与缺陷同步',   desc: '双向同步云效需求与缺陷' },
+    { key: 'devopsPipeline', label: '云效 MR & 流水线面板', desc: '追踪 MR 与流水线状态' },
+    { key: 'codeReview',     label: '代码评审',             desc: '自动评审指派给我的云效 MR', plugin: true },
+    { key: 'dida365',        label: '滴答清单',             desc: '与滴答清单双向同步待办', plugin: true },
+    { key: 'matrixView',     label: '盯盘视图',             desc: '多屏并排查看运行中任务', plugin: true },
+    { key: 'swimlaneView',   label: '泳道视图',             desc: '按执行阶段纵览全部任务', plugin: true },
   ];
   function getRoleProfile(cfg) {
     const s = cfg || ui.snap?.settings;
@@ -2554,7 +2662,10 @@
     const outOp = glassEnabled ? (op === 0 ? 0.14 : Math.min(0.88, pChrome * (isLight ? 0.48 : 0.64) + (isLight ? 0.10 : 0.14))) : 0.96;
     const subOp = glassEnabled ? (op === 0 ? 0.06 : Math.min(0.78, pChrome * (isLight ? 0.38 : 0.56) + (isLight ? 0.05 : 0.10))) : 0.88;
     const inputOp = glassEnabled ? (op === 0 ? 0.08 : Math.min(0.82, pChrome * (isLight ? 0.44 : 0.60) + (isLight ? 0.06 : 0.12))) : 0.94;
-    const modalOp = 1;
+    const modalGlassActive = Boolean(glassEnabled && rawOp < 96);
+    const modalOp = modalGlassActive
+      ? (isLight ? Math.max(0.68, Math.min(0.92, op * 0.62 + 0.34)) : Math.max(0.58, Math.min(0.88, op * 0.62 + 0.28)))
+      : 1;
     // .session-bar sits inside .main-stage, so keep it a subtle tint when glass is enabled (no double-stacking!).
     const barOp = glassEnabled ? (op === 0 ? 0.04 : Math.min(0.32, pChrome * 0.24 + 0.04)) : 0.96;
     // Live Terminal adapts naturally to both Dark and Light themes without stacking an opaque sheet over .main-stage!
@@ -2584,6 +2695,13 @@
         : blurStrength === 'soft'
           ? 'blur(10px)'
           : 'blur(18px) saturate(1.12)';
+    const modalBlurCss = !modalGlassActive
+      ? 'none'
+      : blurStrength === 'rich'
+        ? 'blur(32px) saturate(1.28)'
+        : blurStrength === 'soft'
+          ? 'blur(14px) saturate(1.12)'
+          : 'blur(24px) saturate(1.22)';
     const glowA = Number(tk.glow) || 0.11;
 
     // Crisp boosted contrast text & borders at low opacity (zero smudgy text-shadow!)
@@ -2600,9 +2718,9 @@
     const surfPanel = `rgba(${tk.panelRgb}, ${chromeOp.toFixed(3)})`;
     const surfPanelTint = `rgba(${tk.panelRgb}, ${panelTintOp.toFixed(3)})`;
     const surfBar = `rgba(${tk.panelRgb}, ${barOp.toFixed(3)})`;
-    const surfModal = `rgb(${tk.elevRgb})`;
-    const surfNav = `rgb(${tk.railRgb})`;
-    const surfModalFt = `rgb(${tk.panelRgb})`;
+    const surfModal = modalGlassActive ? `rgba(${tk.elevRgb}, ${modalOp.toFixed(3)})` : `rgb(${tk.elevRgb})`;
+    const surfNav = modalGlassActive ? `rgba(${tk.railRgb}, ${Math.min(0.95, modalOp * 0.90).toFixed(3)})` : `rgb(${tk.railRgb})`;
+    const surfModalFt = modalGlassActive ? `rgba(${tk.panelRgb}, ${Math.min(0.92, modalOp * 0.72).toFixed(3)})` : `rgb(${tk.panelRgb})`;
     const surfCard = `rgba(${tk.panelRgb}, ${cardOp.toFixed(3)})`;
     const surfOut = `rgba(${tk.elevRgb}, ${outOp.toFixed(3)})`;
     const surfSub = `rgba(${tk.bgRgb}, ${subOp.toFixed(3)})`;
@@ -2644,6 +2762,7 @@
   --glow-alpha: ${tk.glow};
   --glass-opacity: ${stageOp.toFixed(3)};
   --glass-blur: ${blurCss};
+  --modal-blur: ${modalBlurCss};
   --stage-opacity: ${stageOp.toFixed(3)};
   --chrome-opacity: ${chromeOp.toFixed(3)};
   --card-opacity: ${cardOp.toFixed(3)};
@@ -4203,6 +4322,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let panel = PANEL_REGISTRY.find(p => p.id === mapped) || PANEL_REGISTRY[0];
     if (panel && !isPanelVisible(panel)) panel = PANEL_REGISTRY[0];
     if (!panel) return;
+    if (!closeOtherPrimaryDialogs(null)) return;
     closeShSelect();
     closeShCombo();
     closeMentionMenu();
@@ -4210,7 +4330,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     closeDateTimePicker();
     closeTermSlashMenu();
     hideMdHoverTip();
-    closeOtherPrimaryDialogs(null);
     ['inlineDiffModal', 'attachTextModal', 'appendSubtaskModal', 'removeSubtaskModal', 'mcpEditModal', 'mcpImportModal', 'customAgentModal'].forEach(mid => {
       const mel = document.getElementById(mid);
       if (mel?.classList.contains('open')) closeModalLayer(mel);
@@ -17183,11 +17302,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (pfEffortCol) pfEffortCol.style.display = isCloudStation ? 'none' : 'flex';
     const pfSandboxCol = $('#pfSandbox')?.parentElement;
     if (pfSandboxCol) pfSandboxCol.style.display = showCodeEnv ? 'flex' : 'none';
-    if ($('#pfSub')) {
-      $('#pfSub').textContent = showCodeEnv
-        ? '可补充说明、附加参考文件，或确认工作目录与执行权限后启动'
-        : '可补充背景说明、套用快捷指令模板或附加参考文件，确认后立即交给 AI 处理';
-    }
     const isMulti = ui.pfOrder.length >= 2;
     $('#pfTitle').textContent = isMulti
       ? (showCodeEnv ? `批量派发 ${ui.pfOrder.length} 项任务 → ${st.name}` : `批量交给 ${st.name} 处理（${ui.pfOrder.length} 项）`)
@@ -17741,7 +17855,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         saveBtn.classList.remove('is-loading', 'is-saved');
         saveBtn.textContent = '保存并生效';
       }
-      hint.innerHTML = '<span style="color:var(--warn);font-weight:600">● 有未保存修改</span> · 点击「保存并生效」后生效';
+      hint.innerHTML = '<span style="color:var(--warn);font-weight:600">● 有未保存修改</span>';
     } else {
       const showSavedBtn = (ui.settingsSavedBtnUntil || 0) > nowMs;
       if (saveBtn) {
@@ -17761,16 +17875,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if ((ui.settingsSavedUntil || 0) > nowMs) {
         hint.innerHTML = '<span class="settings-saved-badge">✓ 设置已保存并立即生效</span>';
       } else {
-        const credTabs = new Set(['dida', 'yunxiao', 'dingtalk']);
-        hint.textContent = ui.settingsTab === 'about'
-          ? '星舵 StarHelm · 本机桌面客户端'
-          : ui.settingsTab === 'connect'
-            ? '配对公钥与会话密钥仅保存在本机，支持端到端加密'
-            : ui.settingsTab === 'sync'
-              ? '所有同步内容均在本机端到端加密，空间主密钥仅保存在已授权设备'
-              : credTabs.has(ui.settingsTab)
-                ? '凭据仅保存在本机数据库，不回显明文、不写入日志'
-                : '修改配置后可保存并立即生效';
+        hint.textContent = '';
       }
       const bar = $('#settingsUnsavedBar');
       if (bar) bar.style.display = 'none';
@@ -18078,7 +18183,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#settingsNav').innerHTML = `
       <div class="s-nav-group">工作模式</div>
       ${navItem('profile', '模式与协作', `<span class="s-nav-badge is-ok">${esc(roleShortLbl)}</span>`)}
-      <div class="s-nav-group">来源与凭据（可选）</div>
+      <div class="s-nav-group">来源与凭据</div>
       ${canFeature('dida365', cfg) ? navItem('dida', '滴答清单', statusBadge(didaSrc, '在线', isSrcAuthErr(didaSrc) ? '待授权' : '异常')) : ''}
       ${draftFeats.yunxiaoSource ? navItem('yunxiao', '云效', statusBadge(yxSrc, '在线', '异常')) : ''}
       ${navItem('dingtalk', '钉钉', dtNavBadge)}
@@ -18125,7 +18230,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-pane-hd">
           <div>
             <h4>岗位模式与功能裁剪</h4>
-            <p>按岗位一键切换合适的功能界面（随时可改，不影响已有任务数据），也支持自由组合下方 7 项能力开关。</p>
           </div>
           <button class="btn" id="btnReopenOnboarding" type="button">重新打开 3 步引导</button>
         </div>
@@ -18139,22 +18243,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <div class="role-card-desc">${esc(r.desc)}</div>
             </button>`).join('')}
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap">
-          <span style="font-size:11.5px;color:var(--text-3)">切换模式后记得点击右下角「保存并生效」；也可以直接一键套用该岗位的快捷指令模板。</span>
+        <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:8px;flex-wrap:wrap">
           <button type="button" class="btn" id="btnApplyRoleTemplates" style="height:26px;font-size:11.5px">套用当前岗位快捷模板</button>
         </div>
 
         ${(() => {
           const rawStreamMode = String(cfg.defaultStreamView || 'auto').trim().toLowerCase();
           const curStreamMode = (rawStreamMode === 'term' || rawStreamMode === 'steps' || rawStreamMode === 'raw') ? rawStreamMode : 'auto';
-          const roleTitle = ROLE_META.find(r => r.id === curRole)?.title || '自定义模式';
           const autoTargetLbl = canFeature('terminalView', cfg) ? '实时终端' : '步骤 / 对话流';
-          const forcedLbl = { term: '实时终端', steps: '步骤 / 对话流', raw: '原始日志' }[curStreamMode] || autoTargetLbl;
-          const descText = curStreamMode === 'auto'
-            ? `当前岗位「${roleTitle}」默认进入「${autoTargetLbl}」（切换岗位会自动联动；执行中仍可在任务顶部随时手动切换）`
-            : `已强制默认使用「${forcedLbl}」，不再受岗位模式影响（无原生终端的纯云端任务将自动回退步骤流；点击「跟随岗位模式」可恢复联动）`;
           const opts = [
-            ['auto', '跟随岗位模式（推荐）'],
+            ['auto', `跟随岗位（${autoTargetLbl}）`],
             ['term', '实时终端'],
             ['steps', '步骤 / 对话流'],
             ['raw', '原始日志'],
@@ -18169,14 +18267,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="seg-native" role="radiogroup" aria-label="智能体默认输出视图" style="flex-wrap:wrap">
             ${opts.map(([k, lbl]) => `<button type="button" class="${curStreamMode === k ? 'active' : ''}" data-set-default-stream-view="${k}" aria-pressed="${curStreamMode === k ? 'true' : 'false'}">${lbl}</button>`).join('')}
           </div>
-          <div style="font-size:11.5px;color:var(--text-3);margin-top:8px;line-height:1.5">${esc(descText)}</div>
         </div>`;
         })()}
 
         <div class="s-card" style="margin-top:12px">
           <div class="s-pane-hd" style="margin-bottom:6px">
             <div>
-              <h4 style="font-size:13px">可选插件与导航入口（按需开启，默认关闭）</h4>
+              <h4 style="font-size:13px">可选插件与导航入口</h4>
             </div>
             ${canFeature('codeReview', cfg) ? `<button type="button" class="btn" data-stab="codereview" style="height:26px;font-size:11.5px">配置评审策略</button>` : ''}
           </div>
@@ -18209,8 +18306,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-card" style="margin-top:14px">
           <div class="s-pane-hd" style="margin-bottom:8px">
             <div>
-              <h4 style="font-size:13px">云端 AI 助手（免环境 · 非开发主力工位）</h4>
-              <p>配置一个大模型接口（OpenAI 或 Anthropic 兼容），产品/测试/运营同事无需安装 Git、Node 或命令行工具即可直接让 AI 处理任务。</p>
+              <h4 style="font-size:13px">云端 AI 助手</h4>
             </div>
             <span class="s-nav-badge ${cloudSt?.ready ? 'is-ok' : (readyStCnt === 0 ? 'is-warn' : '')}"><i class="s-dot ${cloudSt?.ready ? 'ok' : (readyStCnt === 0 ? 'warn' : 'muted')}"></i>${cloudSt?.ready ? '已就绪' : '未配置'}</span>
           </div>
@@ -18238,7 +18334,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
           </div>
           <div class="s-field">
-            <label><span>角色系统提示词（可选，留空按所选岗位自动匹配）</span></label>
+            <label><span>角色系统提示词</span></label>
             <textarea class="native-ta" id="setCloudSysPrompt" rows="2" placeholder="留空将自动按产品/测试/运营/研发岗位使用内置专业提示词...">${esc(cfg.cloudAiSystemPrompt || '')}</textarea>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -18250,8 +18346,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-card" style="margin-top:12px">
           <div class="s-pane-hd" style="margin-bottom:8px">
             <div>
-              <h4 style="font-size:13px">团队配置分享（发给同事 3 分钟上手）</h4>
-              <p>导出的模板会自动剔除你的个人钉钉/滴答/云效令牌与本机路径，只保留公司通用 AI 地址、云效组织与岗位模板。</p>
+              <h4 style="font-size:13px">团队配置分享</h4>
+              <p>导出时自动剔除个人令牌与本机路径</p>
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -18263,7 +18359,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </select>
             <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-2);cursor:pointer">
               <input type="checkbox" id="setExportIncludeKey" />
-              <span>附带团队公共 AI 接口 Key（可选）</span>
+              <span>附带公共 AI Key</span>
             </label>
             <button type="button" class="btn" id="btnExportTeamPreset" style="height:28px;font-size:12px">导出团队模板 (.json)</button>
             <button type="button" class="btn" id="btnImportTeamPreset" style="height:28px;font-size:12px">导入团队模板…</button>
@@ -18279,8 +18375,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>滴答清单接入与双向同步（Dida365 MCP）</h4>
-            <p>支持浏览器 OAuth 一键登录、自定义清单/时间/状态/优先级范围，按下方同步频率自动拉取与双向写回。</p>
+            <h4>滴答清单</h4>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn" data-test-src="dida365">测试连接</button>
@@ -18331,14 +18426,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
           </div>
           ${dTime === 'custom' ? `<div class="s-grid-2"><div class="s-field"><label><span>开始日期</span></label><input type="date" id="setDidaStart" class="native-input" style="height:28px" value="${esc(cfg.didaStartDate||'')}" /></div><div class="s-field"><label><span>结束日期</span></label><input type="date" id="setDidaEnd" class="native-input" style="height:28px" value="${esc(cfg.didaEndDate||'')}" /></div></div>` : ''}
-          <div class="s-row"><span>开启双向同步（新建、编辑、验收完成自动回推滴答）</span><button class="sw ${cfg.didaTwoWaySync !== false ? 'on' : ''}" id="setDida2Way"></button></div>
-          <div class="s-row"><span>包含默认「收集箱 / Inbox」</span><button class="sw ${cfg.didaIncludeInbox !== false ? 'on' : ''}" id="setDidaInbox"></button></div>
+          <div class="s-row"><span>双向同步</span><button class="sw ${cfg.didaTwoWaySync !== false ? 'on' : ''}" id="setDida2Way"></button></div>
+          <div class="s-row"><span>包含收集箱 (Inbox)</span><button class="sw ${cfg.didaIncludeInbox !== false ? 'on' : ''}" id="setDidaInbox"></button></div>
         </div>
 
         <div class="s-sec">
           <h4>数据范围与状态筛选</h4>
           <div class="s-field">
-            <label><span>状态范围（可多选）</span></label>
+            <label><span>状态范围</span></label>
             <div class="chip-row">
               ${[['undone','未完成'],['completed','已完成'],['abandoned','已放弃']].map(([k,l]) => `<button class="chip-toggle ${dStats.includes(k)?'on':''}" data-dida-st="${k}">${l}</button>`).join('')}
             </div>
@@ -18351,7 +18446,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               </div>
             </div>
             <div class="s-field">
-              <label><span>优先级（不选=全部）</span></label>
+              <label><span>优先级</span></label>
               <div class="chip-row">
                 ${[[5,'高'],[3,'中'],[1,'低'],[0,'无']].map(([k,l]) => `<button class="chip-toggle ${dPrios.includes(k)?'on':''}" data-dida-prio="${k}">${l}</button>`).join('')}
               </div>
@@ -18359,16 +18454,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>限定同步清单（留空=全部）</span></label>
+              <label><span>限定同步清单</span></label>
               <input class="native-input" id="setInclDida" style="height:28px" value="${esc((cfg.didaIncludeLists || []).join(', '))}" placeholder="例如：问题排查, 任务, 需求分析" />
             </div>
             <div class="s-field">
-              <label><span>排除清单（逗号分隔）</span></label>
+              <label><span>排除清单</span></label>
               <input class="native-input" id="setExclDida" style="height:28px" value="${esc((cfg.excludedDidaLists || []).join(', '))}" placeholder="例如：生活, 娱乐, 漫展" />
             </div>
           </div>
           <div class="s-field">
-            <label><span>按标签筛选（逗号分隔，留空=全部）</span></label>
+            <label><span>标签筛选</span></label>
             <input class="native-input" id="setDidaTags" style="height:28px" value="${esc((cfg.didaTags || []).join(', '))}" placeholder="例如：钉钉待办, P0" />
           </div>
         </div>
@@ -18379,7 +18474,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           return `<details class="s-sec s-details" ${expandDidaAdv ? 'open' : ''}>
           <summary class="s-details-sum">
             <span class="s-details-title"><i class="s-details-caret" aria-hidden="true">▸</i>高级选项：自定义 MCP 端点与手动令牌</span>
-            <span style="font-size:11px;font-weight:400;color:var(--text-3)">${expandDidaAdv ? '已自定义' : '常规用户用上方一键登录即可'}</span>
+            ${expandDidaAdv ? '<span style="font-size:11px;font-weight:400;color:var(--text-3)">已自定义</span>' : ''}
           </summary>
           <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
             <div class="s-grid-2">
@@ -18410,8 +18505,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>云效工作项接入与双向同步</h4>
-            <p>直接粘贴阿里云效个人访问令牌即可接入，也兼容自建、专有云或本地 MCP 网关。</p>
+            <h4>云效</h4>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn" data-test-src="yunxiao">测试连接</button>
@@ -18446,29 +18540,31 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
           </div>
           ${isYxOfficial ? `
+            ${(!yxHasToken && !yxSrc.ready) ? `
             <div style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;background:var(--surf-sub);border:1px solid var(--line)">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
                 <strong style="font-size:12px;color:var(--text-1)">3 步快速接入云效（官方托管接口，无需本地插件）</strong>
-                <button type="button" class="btn${(yxSrc.ready || yxHasToken) ? '' : ' primary'}" id="btnOpenYxPatPage" style="height:26px;font-size:11.5px">打开浏览器获取云效令牌 ↗</button>
+                <button type="button" class="btn primary" id="btnOpenYxPatPage" style="height:26px;font-size:11.5px">打开浏览器获取云效令牌 ↗</button>
               </div>
               <div style="font-size:11.5px;color:var(--text-2);line-height:1.6">
                 1. 点击上方按钮在浏览器打开阿里云效「个人访问令牌」页面并登录<br/>
                 2. 点击「新建令牌」，权限勾选 <strong>组织管理（只读）</strong>、<strong>项目协作（读写）</strong>（如需查看 MR / 流水线状态可加选代码管理、流水线只读）<br/>
                 3. 复制生成的 <code style="font-family:var(--font-mono)">pt-...</code> 令牌粘贴到下方，点「保存并测试连接」即可
               </div>
-            </div>
+            </div>` : ''}
             <div class="s-grid-2">
               <div class="s-field">
                 <label><span>云效个人访问令牌（PAT）</span></label>
                 <input class="native-input" id="setYxTok" type="password" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoToken || '')}" placeholder="${cfg.hasYunxiaoToken ? '已保存令牌（留空保持不变）' : '粘贴 pt-... 开头的个人访问令牌'}" />
               </div>
               <div class="s-field">
-                <label><span>组织 ID（留空自动识别）</span></label>
+                <label><span>组织 ID</span></label>
                 <input class="native-input" id="setYxOrg" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoOrgId || '')}" placeholder="自动识别" />
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <button type="button" class="btn${(yxSrc.ready || yxHasToken) ? '' : ' primary'}" data-test-src="yunxiao" style="height:26px;font-size:11.5px">保存并测试连接</button>
+              ${(yxHasToken || yxSrc.ready) ? `<button type="button" class="btn" id="btnOpenYxPatPage" style="height:26px;font-size:11.5px">打开云效令牌页 ↗</button>` : ''}
               ${yxHasToken ? `<button type="button" class="btn danger" id="btnClearYxTok" style="height:26px;font-size:11.5px">清除已存令牌</button>` : ''}
               <span style="font-size:11px;color:var(--text-3)">端点：${esc(OFFICIAL_YUNXIAO_MCP_URL)}</span>
             </div>
@@ -18476,15 +18572,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="s-field">
               <label><span>云效 MCP 端点 URL</span></label>
               <input class="native-input" id="setYxEp" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoEndpoint || '')}" placeholder="如专有云 https://<org>.devops.aliyuncs.com/ai/mcp 或本地代理网关地址" />
-              <div style="font-size:11px;color:var(--text-3);margin-top:3px">兼容专有云 Region 端点、标准独立云效 MCP 服务及本地代理网关（如 Magpie，自动适配工具名前缀）。</div>
             </div>
             <div class="s-grid-2">
               <div class="s-field">
-                <label><span>云效访问令牌 / Token（本地代理网关可留空）</span></label>
+                <label><span>访问令牌 (Token)</span></label>
                 <input class="native-input" id="setYxTok" type="password" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoToken || '')}" placeholder="${cfg.hasYunxiaoToken ? '已保存令牌（留空保持不变）' : '使用免鉴权本地网关时可留空'}" />
               </div>
               <div class="s-field">
-                <label><span>组织 ID（留空自动识别）</span></label>
+                <label><span>组织 ID</span></label>
                 <input class="native-input" id="setYxOrg" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.yunxiaoOrgId || '')}" placeholder="自动识别" />
               </div>
             </div>
@@ -18511,14 +18606,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
           </div>
           ${yTime === 'custom' ? `<div class="s-grid-2"><div class="s-field"><label><span>起始日期</span></label><input type="date" id="setYxStart" class="native-input" style="height:28px" value="${esc(cfg.yunxiaoStartDate||'')}" /></div><div class="s-field"><label><span>截止日期</span></label><input type="date" id="setYxEnd" class="native-input" style="height:28px" value="${esc(cfg.yunxiaoEndDate||'')}" /></div></div>` : ''}
-          <div class="s-row"><span>开启双向同步（新建、编辑、验收评论与状态流转自动回推云效）</span><button class="sw ${cfg.yunxiaoTwoWaySync !== false ? 'on' : ''}" id="setYx2Way"></button></div>
+          <div class="s-row"><span>双向同步</span><button class="sw ${cfg.yunxiaoTwoWaySync !== false ? 'on' : ''}" id="setYx2Way"></button></div>
         </div>
 
         <div class="s-sec">
           <h4>数据范围、状态与排序参数</h4>
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>工作项类型（可多选）</span></label>
+              <label><span>工作项类型</span></label>
               <div class="chip-row">
                 ${[['Req','需求 Req'],['Task','任务 Task'],['Bug','缺陷 Bug']].map(([k,l]) => `<button class="chip-toggle ${yCats.includes(k)?'on':''}" data-yx-cat="${k}">${l}</button>`).join('')}
               </div>
@@ -18534,7 +18629,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="s-field">
               <label><span>状态筛选模式</span></label>
               <select class="native-sel" id="setYxStatus">
-                ${[['open','仅未完成（排除已修复/已完成/已关闭）'],['custom','按云效状态多选'],['all','全部状态']].map(([k,l]) => `<option value="${k}" ${ySt===k?'selected':''}>${l}</option>`).join('')}
+                ${[['open','仅未完成'],['custom','按云效状态多选'],['all','全部状态']].map(([k,l]) => `<option value="${k}" ${ySt===k?'selected':''}>${l}</option>`).join('')}
               </select>
             </div>
             <div class="s-field">
@@ -18600,11 +18695,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           })()}
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>限定同步项目（留空=全部）</span></label>
+              <label><span>限定同步项目</span></label>
               <input class="native-input" id="setInclYx" style="height:28px" value="${esc((cfg.includedYunxiaoProjects || []).join(', '))}" placeholder="项目名或 ID，逗号分隔" />
             </div>
             <div class="s-field">
-              <label><span>优先级 ID 过滤（可选）</span></label>
+              <label><span>优先级过滤</span></label>
               <input class="native-input" id="setYxPrio" style="height:28px" value="${esc((cfg.yunxiaoPriorities || []).join(', '))}" placeholder="逗号分隔，留空=全部" />
             </div>
           </div>
@@ -18655,8 +18750,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>钉钉消息直收与智能体待办引擎</h4>
-            <p>直接通过本机 dws 实时监听钉钉消息，调用本软件智能体判断语义并自动建待办、更新进展与闭环。</p>
+            <h4>钉钉</h4>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             ${isNative && dwsReady ? `<button class="btn" id="btnSyncDtNow" type="button">立即拉取巡检</button>` : ''}
@@ -18698,7 +18792,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <h4>收消息生效时间</h4>
           <div class="s-field">
             <label style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-              <span>生效星期（多选，点亮即在该天接收单聊与群聊消息）</span>
+              <span>生效星期</span>
               <span style="display:inline-flex;gap:6px">
                 <button class="btn" type="button" data-dt-days-preset="workdays" style="height:22px;padding:0 8px;font-size:11px">工作日</button>
                 <button class="btn" type="button" data-dt-days-preset="everyday" style="height:22px;padding:0 8px;font-size:11px">每天</button>
@@ -18726,24 +18820,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               </div>
             </div>`;
           })()}
-          <div class="s-row"><span>@我 消息全天候生效（周末及非生效时段仍立即判定）</span><button class="sw ${cfg.dingTalkAtMeAlways !== false ? 'on' : ''}" id="setDtAtMeAlways" type="button"></button></div>
+          <div class="s-row"><span>@我 全天候生效</span><button class="sw ${cfg.dingTalkAtMeAlways !== false ? 'on' : ''}" id="setDtAtMeAlways" type="button"></button></div>
         </div>
         <div class="s-sec">
           <h4>智能体判定、过滤与防抖规则</h4>
           <div class="s-row">
-            <span>钉钉消息研判 AI 智能体</span>
+            <span>消息研判智能体</span>
             <select class="native-sel" id="setDtAgent" style="height:28px;font-size:11.5px;width:280px">
               ${buildAIEngineOptionsHtml(cfg, stations, cfg.dingTalkAgentStation, '自动选择（优先自定义模型 / 本机 CLI）')}
             </select>
           </div>
           <div class="s-row">
-            <span>钉钉回复润色默认 AI 智能体</span>
+            <span>回复润色智能体</span>
             <select class="native-sel" id="setPolishAgent" style="height:28px;font-size:11.5px;width:280px">
               ${buildAIEngineOptionsHtml(cfg, stations, cfg.polishAgentStation, '跟随上方消息研判设置 / 自动选择')}
             </select>
           </div>
           <div class="s-row">
-            <span>定期自动学习「我的口吻」（用于钉钉回复模仿本人语气）</span>
+            <span>自动学习「我的口吻」</span>
             <button class="sw ${cfg.dingTalkVoiceLearnEnabled !== false ? 'on' : ''}" id="setDtVoiceLearnEnabled" type="button"></button>
           </div>
           ${cfg.dingTalkVoiceLearnEnabled !== false ? (() => {
@@ -18762,7 +18856,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           })() : ''}
           ${(cfg.dingTalkVoiceLearnEnabled !== false || ui.snap?.dingTalkVoiceProfile?.ready || (ui.snap?.dingTalkVoiceProfile?.sampleCount || 0) > 0) ? `<div class="dt-voice-card" id="settingsDtVoiceCard">${buildSettingsDtVoiceCardInnerHtml()}</div>` : ''}
           <div class="s-row">
-            <span>定时兜底巡检周期（防休眠/断网漏消息）</span>
+            <span>兜底巡检周期</span>
             <select class="native-sel" id="setDtFallbackMin" style="height:28px;font-size:11.5px;width:280px">
               ${[[5,'每 5 分钟（推荐）'],[15,'每 15 分钟'],[30,'每 30 分钟'],[0,'仅实时监听（不兜底）']].map(([m, l]) => `<option value="${m}" ${(cfg.dingTalkFallbackMin ?? 5) === m ? 'selected' : ''}>${l}</option>`).join('')}
             </select>
@@ -18789,47 +18883,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           })() : ''}
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>@我 / 自回复防抖合并（秒，默认 3）</span></label>
+              <label><span>@我 防抖（秒）</span></label>
               <input class="native-input" type="number" id="setDtAtMeDeb" min="0" max="120" style="height:28px" value="${cfg.dingTalkAtMeDebounceSec ?? 3}" />
             </div>
             <div class="s-field">
-              <label><span>单聊 / 群聊消息防抖合并（秒，默认 8）</span></label>
+              <label><span>消息防抖（秒）</span></label>
               <input class="native-input" type="number" id="setDtMsgDeb" min="0" max="180" style="height:28px" value="${cfg.dingTalkMsgDebounceSec ?? 8}" />
             </div>
           </div>
-          <div class="s-row"><span>监听单聊私信（自动过滤“在吗/你好”等开场白）</span><button class="sw ${cfg.dingTalkWatchDirect !== false ? 'on' : ''}" id="setDtWatchDirect" type="button"></button></div>
-          <div class="s-row"><span>监听群聊动态（覆盖已有待办的活跃群及下方重点关注群）</span><button class="sw ${cfg.dingTalkWatchGroup !== false ? 'on' : ''}" id="setDtWatchGroup" type="button"></button></div>
-          <div class="s-row"><span>监听本人回复（24小时生效，用于自动更新进展与闭环待办）</span><button class="sw ${cfg.dingTalkWatchSelfReply !== false ? 'on' : ''}" id="setDtWatchSelfReply" type="button"></button></div>
+          <div class="s-row"><span>监听单聊私信</span><button class="sw ${cfg.dingTalkWatchDirect !== false ? 'on' : ''}" id="setDtWatchDirect" type="button"></button></div>
+          <div class="s-row"><span>监听群聊动态</span><button class="sw ${cfg.dingTalkWatchGroup !== false ? 'on' : ''}" id="setDtWatchGroup" type="button"></button></div>
+          <div class="s-row"><span>监听本人回复</span><button class="sw ${cfg.dingTalkWatchSelfReply !== false ? 'on' : ''}" id="setDtWatchSelfReply" type="button"></button></div>
           <div class="s-row"><span>被忽略群或发送人的 @我 也一并屏蔽</span><button class="sw ${cfg.dingTalkBlockAtMeIgnored ? 'on' : ''}" id="setDtBlockAtMeIgnored" type="button"></button></div>
-          ${canFeature('dida365', cfg) ? `<div class="s-row"><span>新建钉钉待办同时写入滴答清单（可选）</span><button class="sw ${cfg.dingTalkSyncToDida ? 'on' : ''}" id="setDtSyncDida" type="button"></button></div>` : ''}
+          ${canFeature('dida365', cfg) ? `<div class="s-row"><span>同步写入滴答清单</span><button class="sw ${cfg.dingTalkSyncToDida ? 'on' : ''}" id="setDtSyncDida" type="button"></button></div>` : ''}
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>重点关注群（逗号分隔，不 @我 也会关注）</span></label>
+              <label><span>重点关注群</span></label>
               <input class="native-input" id="setDtWatchGroups" style="height:28px" value="${esc((cfg.dingTalkWatchGroups || []).join(', '))}" placeholder="例如：研发沟通群, 线上告警群" />
             </div>
             <div class="s-field">
-              <label><span>本人称呼别名（逗号分隔，帮智能体识别自回复）</span></label>
+              <label><span>本人称呼别名</span></label>
               <input class="native-input" id="setDtSelfAliases" style="height:28px" value="${esc((cfg.dingTalkSelfAliases || []).join(', '))}" placeholder="${dwsSt?.userName ? `已自动识别「${esc(dwsSt.userName)}」，可补花名如：老王, 小王` : '例如：张三, 小张（必填，避免自回复误建待办）'}" />
-              ${dwsSt?.userName ? `<span style="font-size:11px;color:var(--ok)">已从 dws 自动识别当前钉钉姓名「${esc(dwsSt.userName)}」作为本人兜底，可按需补充花名或简称。</span>` : `<span style="font-size:11px;color:var(--text-3)">未填且未自动识别时，自己发的消息可能被误判为他人发来的待办。</span>`}
+              ${dwsSt?.userName ? '' : `<span style="font-size:11px;color:var(--text-3)">未填且未自动识别时，自己发的消息可能被误判为他人发来的待办。</span>`}
             </div>
           </div>
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>忽略群名（逗号分隔）</span></label>
+              <label><span>忽略群名</span></label>
               <input class="native-input" id="setDtIgnoreGroups" style="height:28px" value="${esc((cfg.dingTalkIgnoreGroups || []).join(', '))}" placeholder="例如：全员通知群, 行政公告" />
             </div>
             <div class="s-field">
-              <label><span>忽略发送人（逗号分隔）</span></label>
+              <label><span>忽略发送人</span></label>
               <input class="native-input" id="setDtIgnoreUsers" style="height:28px" value="${esc((cfg.dingTalkIgnoreUsers || []).join(', '))}" placeholder="精准忽略某些发送人姓名" />
             </div>
           </div>
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>忽略发送人/群名关键词（逗号分隔）</span></label>
+              <label><span>忽略关键词</span></label>
               <input class="native-input" id="setDtIgnoreKws" style="height:28px" value="${esc(ignoreKws.join(', '))}" />
             </div>
             <div class="s-field">
-              <label><span>本人 openDingTalkId（可选，精准识别本人消息）</span></label>
+              <label><span>本人 openDingTalkId</span></label>
               <input class="native-input" id="setDtSelfOpenId" style="height:28px;font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.dingTalkSelfOpenId || '')}" placeholder="留空按上方称呼别名识别本人消息" />
             </div>
           </div>
@@ -18837,21 +18931,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-sec" style="padding-top:6px;border-top:1px solid var(--line)">
           <h4>dws CLI 通道与 AI 润色/判定引擎</h4>
           <div class="s-field">
-            <label><span>dws 可执行文件路径（留空自动探测本机 dws）</span></label>
+            <label><span>dws 可执行文件路径</span></label>
             <input class="native-input" id="setDwsPath" style="font-family:var(--font-mono);font-size:12px" value="${esc(cfg.dwsPath || '')}" placeholder="留空自动探测 ~/.local/bin/${getHostOS() === 'windows' ? 'dws.exe' : 'dws'} 或 PATH；用于收消息与直发回复" />
           </div>
           <div class="s-grid-2">
             <div class="s-field">
-              <label><span>自定义 API Base URL（可选）</span></label>
+              <label><span>自定义 API Base URL</span></label>
               <input class="native-input" id="setPolishBase" style="font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.polishBaseUrl || '')}" placeholder="留空自动复用云端 AI 助手 / 自定义智能体 / 本机 CLI" />
             </div>
             <div class="s-field">
-              <label><span>自定义模型名（可选）</span></label>
+              <label><span>自定义模型名</span></label>
               <input class="native-input" id="setPolishModel" style="font-family:var(--font-mono);font-size:11.5px" value="${esc(cfg.polishModel || '')}" placeholder="例如：gpt-4o-mini / qwen-plus" />
             </div>
           </div>
           <div class="s-field">
-            <label><span>自定义 API Key（可选，留空保持不变）</span></label>
+            <label><span>自定义 API Key</span></label>
             <input class="native-input" id="setPolishKey" type="password" value="${esc(cfg.polishApiKey || '')}" placeholder="${cfg.hasPolishApiKey ? '已保存 API Key（留空保持不变）' : '复用云端 AI 助手或本机 CLI 时免填'}" />
           </div>
         </div>
@@ -18909,8 +19003,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ${draftFeats.cliStations ? `
         <div class="s-pane-hd">
           <div>
-            <h4>内置本地 CLI 工位（${builtInStations.length} 个）</h4>
-            <p>支持 Claude Code、Codex、Cursor、DeepSeek Harness、Orca、Antigravity、T3 Code；可自由控制是否在「工位」面板显示。</p>
+            <h4>本地 CLI 工位 (${builtInStations.length})</h4>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn${ui.stationUpdatesChecking ? ' is-loading' : ''}" id="btnCheckStationUpdates" type="button" ${ui.stationUpdatesChecking ? 'disabled' : ''}>${ui.stationUpdatesChecking ? '<span class="btn-spin" aria-hidden="true"></span><span>检查更新中…</span>' : '检查更新'}</button>
@@ -18948,7 +19041,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <option value="pty" ${curLM !== 'stream' ? 'selected' : ''}>原生终端 + 对话流（PTY · 推荐）</option>
                 <option value="stream" ${curLM === 'stream' ? 'selected' : ''}>纯结构化对话流（Stream JSON）</option>
               </select>
-              <span class="st-pill-tag accent">✓ 原生支持实时终端与对话流双视图</span>
             </div>`;
           } else if (s.id === 'codex') {
             const curLM = ov.launchMode || s.launchMode || 'pty';
@@ -18980,7 +19072,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <select class="native-sel" style="height:26px;font-size:11.5px;width:250px" data-ov-sub-agent="${esc(s.id)}">
                 ${buildSubAgentSelectOptionsHtml(s, curSubAgent, 'first')}
               </select>
-              <span class="st-pill-tag accent">派发时可按任务单独切换智能体与模型</span>
             </div>`;
           } else if (s.id === 'deepseek_harness') {
             const curLM = ov.launchMode || s.launchMode || 'pty';
@@ -19016,7 +19107,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <input type="checkbox" data-ov-dock="${esc(s.id)}" ${showInDock ? 'checked' : ''} /> 工位坞显示
                 </label>
                 ${actionBtn}
-                ${s.overridden ? `<button class="sb-mini-act" type="button" data-reset-ov="${esc(s.id)}">恢复自动识别</button>` : `<span style="font-size:11px;color:var(--text-3)">自动识别</span>`}
+                ${s.overridden ? `<button class="sb-mini-act" type="button" data-reset-ov="${esc(s.id)}">恢复自动识别</button>` : ''}
               </div>
             </div>
             <div style="color:var(--text-3);font-size:11px">${esc(s.ready ? (s.capabilityNote || s.effectivePath) : (s.reason + (s.fixHint ? ' · ' + s.fixHint : '')))}</div>
@@ -19067,8 +19158,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
         <div class="st-sec-hd">
           <div>
-            <h4>自定义智能体（${customAgents.length} 个 · OpenAI / Anthropic 兼容）</h4>
-            <p>配置任意大模型 API 成为独立工位，支持星舵内置工具闭环、MCP 挂载，也可直接用于钉钉研判与回复润色。</p>
+            <h4>自定义智能体 (${customAgents.length})</h4>
           </div>
           <button class="btn primary" id="btnAddCustomAgent" type="button">+ 新建自定义智能体</button>
         </div>
@@ -19098,12 +19188,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <span>${ca.enabled ? '已启用' : '已停用'}</span>
             </div>
           </div>`;
-        }).join('') : `<div class="probe-card" style="color:var(--text-3);font-size:12px">尚未创建自定义智能体。点击右上角「+ 新建自定义智能体」即可接入 DeepSeek / Qwen / GLM / Kimi / Claude / Ollama 等模型。</div>`}
+        }).join('') : `<div class="probe-card" style="color:var(--text-3);font-size:12px">暂无自定义智能体</div>`}
 
         <div class="st-sec-hd">
           <div>
-            <h4>MCP 服务库（${mcpServers.length} 个 · 供自定义智能体按需挂载）</h4>
-            <p>支持从本机 Claude / Codex / Cursor / Antigravity 只读扫描一键导入，也支持手动添加 stdio 或 HTTP MCP。</p>
+            <h4>MCP 服务库 (${mcpServers.length})</h4>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn" id="btnImportLocalMCP" type="button">从本机导入 MCP</button>
@@ -19131,7 +19220,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
             <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(endpointDesc)}</div>
           </div>`;
-        }).join('') : `<div class="probe-card" style="color:var(--text-3);font-size:12px">暂无 MCP 服务。点击「从本机导入 MCP」可自动发现你电脑上已配好的 MCP 并勾选复用。</div>`}`;
+        }).join('') : `<div class="probe-card" style="color:var(--text-3);font-size:12px">暂无 MCP 服务</div>`}`;
     } else if (ui.settingsTab === 'mcp_server') {
       const mCfg = ui.starhelmMcpCfg;
       if (!mCfg && !ui.starhelmMcpLoading && !ui.starhelmMcpError) {
@@ -19156,8 +19245,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>星舵对外 MCP Server（支持外部智能体读写与全量操作）</h4>
-            <p>将星舵作为标准 stdio MCP Server 接入 Claude Code、Antigravity、Cursor、Codex 或 Magpie，让任意外部智能体直接查询待办、派发任务、流转状态、回复卡点与管理自动化。</p>
+            <h4>星舵 MCP Server</h4>
           </div>
           <button class="btn" type="button" data-copy-mcp-cfg="json" ${mcpReady ? '' : 'disabled'}>一键复制 JSON 配置</button>
         </div>
@@ -19166,7 +19254,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <strong><i class="s-dot ${mcpDot}" style="margin-right:6px"></i>${mcpStatusTxt}</strong>
             ${ui.starhelmMcpError
               ? `<button class="btn" type="button" id="btnRetryMcpCfg" style="height:24px;font-size:11.5px">重试</button>`
-              : `<span style="font-family:var(--font-mono);font-size:11px;color:var(--text-3)">桌面端运行时自动走本机认证环回实时联动</span>`}
+              : ''}
           </div>
           <div style="font-size:11.5px;color:var(--text-2);line-height:1.55">
             可执行程序：<code class="t-code">${esc(mCfg?.exePath || (ui.starhelmMcpError ? '未获取' : '读取中…'))}</code><br/>
@@ -19197,50 +19285,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>`;
     } else if (ui.settingsTab === 'appearance') {
       const activeTh = resolveTheme(cfg);
-      const thFilter = ['all', 'muted', 'dark', 'light'].includes(ui.settingsThemeFilter) ? ui.settingsThemeFilter : 'all';
-      const darkThemes = THEMES.filter(t => t.mode === 'dark');
-      const lightThemes = THEMES.filter(t => t.mode === 'light');
-      const mutedThemes = THEMES.filter(t => t.muted);
-      const orderMuted = list => [
+      const orderThemes = list => [
         ...list.filter(t => t.muted && t.curated),
         ...list.filter(t => t.muted && !t.curated),
+        ...list.filter(t => !t.muted),
       ];
-      const darkMuted = orderMuted(darkThemes);
-      const darkClassic = darkThemes.filter(t => !t.muted);
-      const lightMuted = orderMuted(lightThemes);
-      const lightClassic = lightThemes.filter(t => !t.muted);
-      const themeGroups = thFilter === 'muted'
-        ? [
-            { lbl: '低饱和 · 深色', items: darkMuted, light: false },
-            { lbl: '低饱和 · 浅色', items: lightMuted, light: true },
-          ]
-        : thFilter === 'dark'
-          ? [
-              { lbl: '低饱和 · 深色', items: darkMuted, light: false },
-              { lbl: '深色', items: darkClassic, light: false },
-            ]
-          : thFilter === 'light'
-            ? [
-                { lbl: '低饱和 · 浅色', items: lightMuted, light: true },
-                { lbl: '浅色', items: lightClassic, light: true },
-              ]
-            : [
-                { lbl: '低饱和 · 深色', items: darkMuted, light: false },
-                { lbl: '深色', items: darkClassic, light: false },
-                { lbl: '低饱和 · 浅色', items: lightMuted, light: true },
-                { lbl: '浅色', items: lightClassic, light: true },
-              ];
+      const darkThemes = orderThemes(THEMES.filter(t => t.mode === 'dark'));
+      const lightThemes = orderThemes(THEMES.filter(t => t.mode === 'light'));
+      const themeGroups = [
+        { lbl: '深色', items: darkThemes, light: false },
+        { lbl: '浅色', items: lightThemes, light: true },
+      ];
       const swHTML = t => `<button type="button" class="t-sw ${t.id === activeTh.id ? 'active' : ''}${t.muted ? ' is-muted' : ''}" data-set-th="${t.id}" title="${t.name}${t.muted ? ' · 低饱和护眼' : ''}"><div class="t-sw-box"><span style="width:32%;background:${t.rail};border-right:1px solid rgba(128,128,128,0.22)"></span><span style="flex:1;background:${t.bg};position:relative"><i style="position:absolute;right:3px;bottom:3px;width:7px;height:7px;border-radius:2px;background:${t.c}"></i></span></div><span>${t.name}</span></button>`;
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>外观、毛玻璃与字体排版</h4>
-            <p>当前全局：<strong>${esc(activeTh.name)}</strong>（${activeTh.mode === 'light' ? '浅色' : '深色'}${activeTh.muted ? ' · 低饱和护眼' : ''}）· 低透明度自动护眼保对比，不丢草稿。</p>
+            <h4>外观与主题</h4>
           </div>
           <div class="seg-native">${[['dark','深色'],['light','浅色'],['system','跟随系统']].map(([k,l]) => `<button class="${cfg.colorMode===k?'active':''}" data-set-cm="${k}">${l}</button>`).join('')}</div>
         </div>
         <div class="s-sec">
-          <h4>${isMacOS() ? 'macOS 毛玻璃与透明度（0%–100%）' : getHostOS() === 'windows' ? 'Windows 11 毛玻璃与透明度（0%–100%）' : '系统毛玻璃与透明度（0%–100%）'}</h4>
+          <h4>毛玻璃与透明度</h4>
           <div class="s-row"><span>${isMacOS() ? '系统毛玻璃（Vibrancy）' : '系统毛玻璃（Acrylic / Mica）'}</span>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end">
               <button class="sw ${cfg.glassEnabled ? 'on' : ''}" id="setGlass"></button>
@@ -19255,24 +19320,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>
         <div class="s-sec">
-          <h4><span>精选主题（共 ${THEMES.length} 套 · 深色 ${darkThemes.length} / 浅色 ${lightThemes.length}）</span><div style="display:flex;gap:6px;align-items:center"><span style="font-size:11px;font-weight:400;color:var(--text-3)">强调色</span><input type="color" id="setAccentPick" value="${esc(cfg.customAccent || activeTh.c)}" style="width:26px;height:20px;border:none;background:none;cursor:pointer" /><button class="sb-mini-act" id="btnResetAccent">还原默认</button></div></h4>
-          <div class="theme-filter-bar">
-            <div class="seg-native theme-filter-seg" role="tablist" aria-label="主题筛选">
-              ${[
-                ['all', `全部 (${THEMES.length})`],
-                ['muted', `低饱和护眼 (${mutedThemes.length})`],
-                ['dark', `深色 (${darkThemes.length})`],
-                ['light', `浅色 (${lightThemes.length})`],
-              ].map(([k, l]) => `<button type="button" class="${thFilter === k ? 'active' : ''}" data-set-th-filter="${k}">${l}</button>`).join('')}
-            </div>
-          </div>
+          <h4><span>精选主题</span><div style="display:flex;gap:6px;align-items:center"><span style="font-size:11px;font-weight:400;color:var(--text-3)">强调色</span><input type="color" id="setAccentPick" value="${esc(cfg.customAccent || activeTh.c)}" style="width:26px;height:20px;border:none;background:none;cursor:pointer" /><button class="sb-mini-act" id="btnResetAccent">还原默认</button></div></h4>
           ${themeGroups.filter(g => g.items.length).map((g, idx) => `
-            <div class="theme-group-lbl"${idx > 0 ? ' style="margin-top:6px"' : ''}>${g.lbl} · ${g.items.length} 套</div>
+            <div class="theme-group-lbl"${idx > 0 ? ' style="margin-top:6px"' : ''}>${g.lbl}</div>
             <div class="theme-grid${g.light ? ' light-row' : ''}">${g.items.map(swHTML).join('')}</div>
           `).join('')}
         </div>
         <div class="s-sec">
-          <h4>字体与排版（全局统一，中英数字一体）</h4>
+          <h4>字体与排版</h4>
           <div class="s-row"><span>全局字体</span>
             <div class="seg-native">${[['modern','思源黑体（推荐）'],['yahei', isMacOS() ? '系统苹方' : '微软雅黑'],['serif','思源宋体'],['mono','极客等宽']].map(([k,l]) => `<button class="${((cfg.fontPreset==='pure_mono'?'mono':cfg.fontPreset)||'modern')===k?'active':''}" data-set-font="${k}">${l}</button>`).join('')}</div>
           </div>
@@ -19288,7 +19343,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="s-pane-hd">
           <div>
             <h4>项目与工作目录</h4>
-            <p>配置默认工作目录并管理本地代码仓库与工作区清单。</p>
           </div>
           <button class="btn primary" id="btnAddRepoInSettings" type="button" style="flex-shrink:0">+ 添加项目目录</button>
         </div>
@@ -19300,7 +19354,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <button class="btn" id="btnPickDefaultWs" type="button" style="height:29px;font-size:11.5px">选择文件夹</button>
               ${defWs ? `<button class="btn" id="btnClearDefaultWs" type="button" style="height:29px;font-size:11.5px" title="恢复为按任务智能匹配">清除默认</button>` : ''}
             </div>
-            <div style="font-size:11px;color:var(--text-3);line-height:1.5">新派发任务或使用「一键直跑」时自动选中该目录（支持普通工作区和 Git 仓库，派发前仍可随时临时切换）。</div>
           </div>
         </div>
         <div class="s-sec">
@@ -19330,7 +19383,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   </div>
                 </div>`;
               }).join('')}
-            </div>` : `<div style="font-size:11.8px;color:var(--text-3);padding:16px 14px;border:1px dashed var(--line-hi);border-radius:8px;background:var(--surf-sub);text-align:center">尚未登记项目目录，点击右上角「+ 添加项目目录」或直接点上方「选择文件夹」即可。</div>`}
+            </div>` : `<div style="font-size:11.8px;color:var(--text-3);padding:16px 14px;border:1px dashed var(--line-hi);border-radius:8px;background:var(--surf-sub);text-align:center">暂无项目目录</div>`}
         </div>`;
     } else if (ui.settingsTab === 'templates') {
       const tplList = getPromptTemplates();
@@ -19446,8 +19499,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>调度策略、安全写隔离与托盘自启</h4>
-            <p>控制并发槽位上限、来源系统写权限隔离边界、自动归档、免打扰时段与系统托盘驻留行为。</p>
+            <h4>调度与系统</h4>
           </div>
           <button class="btn" id="btnCleanupWs" style="flex-shrink:0">清理过期工作目录</button>
         </div>
@@ -19480,11 +19532,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </select>
           </div>
           <div class="s-row">
-            <span>代码任务交付前默认开启「双视角自动复审」</span>
+            <span>交付前默认双视角复审</span>
             <button class="sw ${cfg.autoCrossReviewDefault ? 'on' : ''}" id="setAutoCrossReviewDefault" type="button" title="智能体提交待验收时自动以独立只读视角审查 Diff 与测试覆盖"></button>
           </div>
           <div class="s-row">
-            <span>系统全局极速捕获快捷键（任意应用呼出）</span>
+            <span>全局极速捕获快捷键</span>
             <input type="text" id="setQuickCaptureHotkey" value="${esc(cfg.quickCaptureHotkey || 'Alt+Shift+N')}" placeholder="${isMacOS() ? '如 Option+Shift+N 或 Cmd+Shift+N（填 off 关闭）' : '如 Alt+Shift+N（留空或填 off 关闭）'}" class="native-input" style="width:196px;height:28px;font-family:var(--font-mono);font-size:12px" />
           </div>
         </div>
@@ -19499,7 +19551,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="seg-native">${[['desktop','贴附桌面壁纸'],['topmost','始终置顶'],['normal','普通浮窗']].map(([k,l]) => `<button type="button" class="${(cfg.desktopWidget?.pinMode || 'desktop') === k ? 'active' : ''}" data-set-widget-pin="${k}">${l}</button>`).join('')}</div>
           </div>
           <div class="s-row">
-            <span>待办到期前自动提醒（桌面通知 + 音效）</span>
+            <span>待办到期提醒</span>
             <button class="sw ${cfg.desktopWidget?.dueReminderEnabled !== false ? 'on' : ''}" id="setDueReminderEnabled" type="button"></button>
           </div>
         </div>
@@ -19530,7 +19582,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             const vol = Math.max(10, Math.min(100, cfg.soundVolume ?? 80));
             const sndOn = cfg.soundEnabled !== false;
             return `
-              <div class="s-row"><span>开启声音通知（支持后台托盘响铃，夜间免打扰自动静音）</span><button class="sw ${sndOn ? 'on' : ''}" id="setSoundEnabled"></button></div>
+              <div class="s-row"><span>声音通知</span><button class="sw ${sndOn ? 'on' : ''}" id="setSoundEnabled"></button></div>
               <div class="s-row">
                 <span>提示音量</span>
                 <div style="display:flex;align-items:center;gap:8px;min-width:210px">
@@ -19546,7 +19598,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         <div class="s-sec">
           <h4>通知免打扰、新待办提示与托盘自启</h4>
-          <div class="s-row"><span>新待办右下角提示自动消失时长（秒，默认 5，0=手动关闭）</span><div style="display:flex;align-items:center;gap:6px"><input type="number" id="setIncomingToastSec" min="0" max="60" value="${cfg.incomingToastSec ?? 5}" class="native-input" style="width:84px;height:28px" /><button class="btn" type="button" id="btnPreviewIncomingFx" style="height:28px;padding:0 10px;font-size:11.5px">预览飞入动效</button></div></div>
+          <div class="s-row"><span>新待办提示时长（秒，0=手动关闭）</span><div style="display:flex;align-items:center;gap:6px"><input type="number" id="setIncomingToastSec" min="0" max="60" value="${cfg.incomingToastSec ?? 5}" class="native-input" style="width:84px;height:28px" /><button class="btn" type="button" id="btnPreviewIncomingFx" style="height:28px;padding:0 10px;font-size:11.5px">预览飞入动效</button></div></div>
           <div class="s-row"><span>夜间免打扰时段</span><div style="display:flex;align-items:center;gap:6px"><input class="native-input" id="setDndStart" style="width:72px;height:26px;font-size:11.5px;font-family:var(--font-mono)" value="${esc(cfg.dndStart || '22:00')}" /><span>–</span><input class="native-input" id="setDndEnd" style="width:72px;height:26px;font-size:11.5px;font-family:var(--font-mono)" value="${esc(cfg.dndEnd || '08:00')}" /><button class="sw ${cfg.dndEnabled ? 'on' : ''}" id="setDnd"></button></div></div>
           <div class="s-row"><span>${ui.appInfo?.portable ? '开机自启（免安装便携版不写入系统启动项）' : '开机自启'}</span><button class="sw ${(!ui.appInfo?.portable && cfg.autostartEnabled) ? 'on' : ''}" id="setAuto"${ui.appInfo?.portable ? ' disabled style="opacity:.45;cursor:not-allowed"' : ''}></button></div>
           <div class="s-row"><span>开机自启时静默最小化到系统托盘</span><button class="sw ${cfg.autostartSilent ? 'on' : ''}" id="setAutoSilent"${ui.appInfo?.portable ? ' disabled style="opacity:.45;cursor:not-allowed"' : ''}></button></div>
@@ -19577,8 +19629,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       pane = `
         <div class="s-pane-hd">
           <div>
-            <h4>关于星舵 StarHelm 与自动更新</h4>
-            <p>跨平台多智能体任务调度桌面端，开源托管于 GitHub，支持从 GitHub Releases 自动检查并安装更新。</p>
+            <h4>关于与更新</h4>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn" type="button" data-open-url="${esc(info.repoUrl)}">GitHub 仓库</button>
@@ -19600,7 +19651,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <span class="dash-pill">${esc(modeLbl)}</span>
               <span class="dash-pill">${esc(info.license || 'Apache-2.0')}</span>
             </div>
-            <div style="font-size:12px;color:var(--text-2)">汇聚${canFeature('dida365', cfg) ? '钉钉 / 滴答清单 / 云效待办' : '钉钉 / 云效 / 本地待办'}，驱动本地 Claude Code、Codex、Orca、Antigravity 与 T3 Code 协同交付。</div>
           </div>
         </div>
         <div class="about-kv-grid">
@@ -19636,7 +19686,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               匹配安装包：<code class="inline-code">${esc(upd.assetName || '需前往 Releases 手动选择')}</code>
               ${upd.assetSize ? ` · ${fmtBytes(upd.assetSize)}` : ''}
               ${upd.checksumUrl ? ' · 支持 SHA-256 完整性校验' : ''}
-            </div>` : (upd ? `<div style="font-size:11.5px;color:var(--text-3)">${isAheadOfRelease ? `当前运行预览/开发版 v${esc(upd.currentVersion)}，领先于 GitHub 最新正式版 v${esc(upd.latestVersion)}。` : `当前已是 GitHub 最新正式版 v${esc(upd.currentVersion)}。`}</div>` : `<div style="font-size:11.5px;color:var(--text-3)">支持自动匹配当前系统与运行模式（${esc(modeLbl)}），下载后自动校验 SHA-256 并升级。</div>`)}
+            </div>` : (upd ? `<div style="font-size:11.5px;color:var(--text-3)">${isAheadOfRelease ? `当前运行预览/开发版 v${esc(upd.currentVersion)}，领先于 GitHub 最新正式版 v${esc(upd.latestVersion)}。` : `当前已是 GitHub 最新正式版 v${esc(upd.currentVersion)}。`}</div>` : '')}
           ${(ui.updateInstalling || prog) ? `
             <div class="about-upd-prog">
               <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-2)">
@@ -21140,22 +21190,43 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     cacheDragSidebarTargets();
     if (drag.dockOpen) cacheDragDockGeometry();
   }, { passive: true });
-  function syncStickyGroupHeaders(scrollEl) {
-    if (!scrollEl) return;
+  let _stickyHdrRaf = 0;
+  let _stickyHdrTarget = null;
+  function _flushStickyGroupHeaders() {
+    _stickyHdrRaf = 0;
+    const scrollEl = _stickyHdrTarget;
+    _stickyHdrTarget = null;
+    if (!scrollEl || !scrollEl.isConnected) return;
     const sTop = scrollEl.scrollTop;
-    const sRect = scrollEl.getBoundingClientRect();
     const headers = scrollEl.querySelectorAll('.sb-group-hd');
+    if (!headers.length) return;
+    // Phase 1 (Read): measure all rects without mutating DOM
+    const sRect = sTop > 0 ? scrollEl.getBoundingClientRect() : null;
+    const updates = [];
     for (let i = 0; i < headers.length; i++) {
       const hd = headers[i];
-      if (sTop <= 0 || !hd.classList.contains('is-open')) {
-        hd.classList.remove('is-stuck');
-        continue;
+      const wasStuck = hd.classList.contains('is-stuck');
+      let nextStuck = false;
+      if (sTop > 0 && hd.classList.contains('is-open')) {
+        const grp = hd.parentElement;
+        const hdRect = hd.getBoundingClientRect();
+        const grpRect = grp ? grp.getBoundingClientRect() : hdRect;
+        nextStuck = hdRect.top <= sRect.top + 1.5 && grpRect.top < sRect.top - 1 && grpRect.bottom > sRect.top + hdRect.height + 2;
       }
-      const grp = hd.parentElement;
-      const hdRect = hd.getBoundingClientRect();
-      const grpRect = grp ? grp.getBoundingClientRect() : hdRect;
-      const stuck = hdRect.top <= sRect.top + 1.5 && grpRect.top < sRect.top - 1 && grpRect.bottom > sRect.top + hdRect.height + 2;
-      hd.classList.toggle('is-stuck', stuck);
+      if (nextStuck !== wasStuck) {
+        updates.push([hd, nextStuck]);
+      }
+    }
+    // Phase 2 (Write): only toggle nodes whose sticky state changed
+    for (let i = 0; i < updates.length; i++) {
+      updates[i][0].classList.toggle('is-stuck', updates[i][1]);
+    }
+  }
+  function syncStickyGroupHeaders(scrollEl) {
+    if (!scrollEl) return;
+    _stickyHdrTarget = scrollEl;
+    if (!_stickyHdrRaf) {
+      _stickyHdrRaf = requestAnimationFrame(_flushStickyGroupHeaders);
     }
   }
   $('#sbScroll')?.addEventListener('scroll', () => {
@@ -21349,7 +21420,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     if (id === 'btnPeekDock' || id === 'btnCockpitOpenDock' || e.target.closest('#btnRailDock')) {
-      closeOtherPrimaryDialogs(null);
+      if (!closeOtherPrimaryDialogs(null)) return;
       ui.dockPreviewOpen ? closeDockOverlay() : (ui.dockPreviewOpen = true, openDockOverlay([], true));
       return;
     }
@@ -25951,15 +26022,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
 
-    const setThFilter = e.target.closest('[data-set-th-filter]');
-    if (setThFilter) {
-      const nextFilter = setThFilter.dataset.setThFilter;
-      if (['all', 'muted', 'dark', 'light'].includes(nextFilter) && ui.settingsThemeFilter !== nextFilter) {
-        ui.settingsThemeFilter = nextFilter;
-        renderSettingsModal();
-      }
-      return;
-    }
     const setTh = e.target.closest('[data-set-th]');
     if (setTh) {
       const t = THEMES.find(x => x.id === setTh.dataset.setTh);
@@ -27201,10 +27263,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#etProgVal').textContent = `${t.progress || 0}%`;
     $('#etAssignee').value = t.sourceAssignee || '';
     $('#etExtraNotes').value = t.extraNotes || '';
-    const willSyncRemote = t.source === 'yunxiao' || isDidaSyncedTask(t);
-    $('#etHint').textContent = !willSyncRemote
-      ? '本地保存：修改后立即保存在星舵本机数据库'
-      : `脱离原平台直接编辑 · 保存后双向同步回 ${cleanSrcLbl}`;
     const applyMetaToEditForm = meta => {
       ui.editTaskMeta = meta;
       const stSel = $('#etStatus');
@@ -27228,13 +27286,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       $('#etTagsWrap').style.display = (meta?.supportsTags || t.source !== 'yunxiao') ? 'flex' : 'none';
       $('#etProgWrap').style.display = meta?.supportsProgress ? 'flex' : 'none';
       $('#etPrioWrap').style.display = (meta?.supportsPriority || t.source !== 'yunxiao') ? 'flex' : 'none';
-      const capParts = ['标题', '描述', '本地备注'];
-      if (statuses.length) capParts.push('状态流转');
-      if (meta?.supportsAssignee) capParts.push('处理人');
-      if (meta?.supportsStartDue) capParts.push('起止时间');
-      if (meta?.supportsTags) capParts.push('标签');
-      if (meta?.supportsProgress) capParts.push('进度');
-      $('#etCapHint').textContent = '当前平台支持直接修改：' + capParts.join(' / ');
     };
     applyMetaToEditForm(ui.editTaskMeta || {
       supportsStartDue: t.source !== 'yunxiao',
@@ -27884,7 +27935,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (engEl) {
       engEl.textContent = isPolishing ? 'AI 正在润色...' : (saved?.polishedEngine || '');
     }
-    $('#dtReplySub').textContent = t ? `针对「${t.title}」起草或润色钉钉回复，确认后再发送` : '起草并润色钉钉回复';
+    const dtSubEl = $('#dtReplySub');
+    if (dtSubEl) dtSubEl.textContent = t ? (t.title || '') : '';
     renderDtReplyControls();
     renderDtVersionBar();
     setDtReplyBodyMode(initialText.trim() ? 'preview' : 'edit', false);
@@ -28259,6 +28311,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     const recentWorkSteps = steps.filter(s => s && s.kind !== 'OUT').slice(-8);
+    const CP_STEP_KIND_ZH = {
+      think: '思考',
+      user: '追问',
+      tool: '工具',
+      cmd: '命令',
+      edit: '改动',
+      info: '状态',
+      system: '系统',
+      out: '输出',
+    };
+    const fmtCpStepKind = k => CP_STEP_KIND_ZH[String(k || '').toLowerCase()] || STEP_KIND_ZH[String(k || '').toUpperCase()] || k;
     const files = t.files || [];
     const opts = Array.isArray(cp.options) ? cp.options.map(o => String(o || '').trim()).filter(Boolean) : [];
     const isMulti = Boolean(cp.multiSelect);
@@ -28318,7 +28381,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${recentWorkSteps.length ? `
               <details class="cp-ctx-det">
                 <summary>最近执行轨迹（${recentWorkSteps.length} 条）</summary>
-                <div class="cp-ctx-steps">${recentWorkSteps.map(s => `<div><span class="cp-step-ts">[${esc(s.ts)}]</span><strong>${esc(s.kind)}</strong> ${(s.kind === 'THINK' || s.kind === 'USER') ? renderMdInline(s.title, t.id, { plain: true }) : esc(s.title)}</div>`).join('')}</div>
+                <div class="cp-ctx-steps">${recentWorkSteps.map(s => `<div><span class="cp-step-ts">[${esc(s.ts)}]</span><strong>${esc(fmtCpStepKind(s.kind))}</strong> ${(String(s.kind || '').toUpperCase() === 'THINK' || String(s.kind || '').toUpperCase() === 'USER') ? renderMdInline(s.title, t.id, { plain: true }) : esc(s.title)}</div>`).join('')}</div>
               </details>
             ` : ''}
             ${files.length ? `
@@ -30660,7 +30723,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (fn) { e.preventDefault(); fn(); return; }
       }
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#openCmd').click(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      const cmdEl = $('#cmdModal');
+      if (cmdEl?.classList.contains('open')) closeModalLayer(cmdEl);
+      else $('#openCmd')?.click();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key === ',') { e.preventDefault(); openSettingsModal(); return; }
     const inField = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable);
     const anyModal = document.querySelector('.modal-layer.open') || ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open');
@@ -30734,6 +30803,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (topModal) {
         e.stopImmediatePropagation();
         closeTermSlashMenu();
+        if (topModal.id === 'shConfirmModal') {
+          e.preventDefault();
+          activeConfirmDialog?.settle(false);
+          return;
+        }
         if (topModal.id === 'settingsModal') {
           e.preventDefault();
           if (ui.settingsTab === 'templates' && (ui.tplAdding || ui.editingTplIdx >= 0)) {
@@ -30746,13 +30820,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           return;
         }
         if (topModal.id === 'dingTalkReplyModal') {
-          if ($('#dtGroupResults')?.style.display !== 'none') renderDtTargetPicker(false);
-          if ($('#dtMentionPicker')?.style.display !== 'none') renderDtMentionPicker(false);
+          e.preventDefault();
+          let closedPicker = false;
+          if ($('#dtGroupResults')?.style.display !== 'none') { renderDtTargetPicker(false); closedPicker = true; }
+          if ($('#dtMentionPicker')?.style.display !== 'none') { renderDtMentionPicker(false); closedPicker = true; }
+          if (!closedPicker) closeDingTalkReplyModal();
+          return;
+        }
+        if (topModal.id === 'newLocalModal') {
+          e.preventDefault();
+          ui.newLocalStaged = [];
+          updateNewLocalStagedInPlace();
+          closeTermSlashMenu();
+          closeModalLayer(topModal);
+          return;
+        }
+        if (topModal.id === 'splitMembersModal') {
+          e.preventDefault();
+          const smClose = topModal.querySelector('[data-sm-close-modal="splitMembersModal"]');
+          if (smClose) smClose.click();
+          else closeModalLayer(topModal);
           return;
         }
         if (
           topModal.id === 'cmdModal' || topModal.id === 'imageLightboxModal' || topModal.id === 'shortcutsModal' ||
           topModal.id === 'outcomeReaderModal' || topModal.id === 'taskReqModal' || topModal.id === 'deleteTaskModal' ||
+          topModal.id === 'editTaskModal' || topModal.id === 'customAgentModal' ||
           topModal.id === 'dispatchModal' || topModal.id === 'closeTaskModal' ||
           topModal.id === 'reviewWorkbenchModal' || topModal.id === 'inlineDiffModal' || topModal.id === 'rollbackModal' ||
           topModal.id === 'batchCloseModal' || topModal.id === 'worktreeCleanModal' || topModal.id === 'taskSplitModal' ||
@@ -32545,15 +32638,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           : isPureDingTalk
             ? '完结钉钉消息任务'
             : '完成本地任务';
-    $('#ctSubtitle').textContent = isBatch
-      ? '每项已展示当前状态并支持逐个修改目标状态；取消勾选的子项将自动退回「待派发」'
-      : isYunxiao
-        ? `选择云效目标工作流状态（${t.srcLbl || '云效'} · 当前：${formatSourceStatus(t.sourceStatus, t)}），可由 AI 生成处理评论`
-        : isDidaBacked
-          ? `直接完结并可同步更新滴答清单（${t.srcLbl}）状态`
-          : isPureDingTalk
-            ? '将此钉钉直收任务标记为已完结，并可顺手回复原钉钉会话'
-            : `目标任务：「${String(t.title || '').slice(0, 48)}」· 直接标记为已完成`;
 
     $('#ctRemoteWrap').style.display = (isYunxiao || isDidaBacked || batchHasRemote) ? 'flex' : 'none';
     $('#ctSyncRemote').checked = (typeof opts.writeback === 'boolean') ? opts.writeback : (isYunxiao || isDidaBacked || batchHasRemote);
@@ -32625,9 +32709,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       if (!isBatch && subId === t.id) {
         if ($('#ctSingleCurStatus')) $('#ctSingleCurStatus').textContent = liveSt;
-        if ($('#ctSubtitle') && isYunxiao) {
-          $('#ctSubtitle').textContent = `选择云效目标工作流状态（${t.srcLbl || '云效'} · 当前：${liveSt}），可由 AI 生成处理评论`;
-        }
         return;
       }
       const subObj = subInfos.find(x => x.id === subId);
@@ -36309,13 +36390,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (mentionPortal?.classList.contains('open')) positionMentionMenu(mentionPortal);
     if (mdTipState.el?.classList.contains('open') || mdTipState.showTimer) hideMdHoverTip();
   });
-  document.addEventListener('scroll', e => {
-    const slashPortal = document.getElementById('termSlashPortal');
-    if (!slashPortal?.classList.contains('open')) return;
-    if (e.target === slashPortal || slashPortal.contains(e.target)) return;
-    if (ui.slashActiveInput?.isConnected) positionTermSlashMenu(slashPortal, ui.slashActiveInput);
-    else closeTermSlashMenu();
-  }, true);
   document.addEventListener('paste', e => {
     if (e.defaultPrevented || getTopOpenModal()) return;
     const tgt = e.target;
@@ -37694,7 +37768,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <input id="autoName" class="native-input" value="${esc(d.name || '')}" placeholder="例如：每日线上缺陷巡检与汇总" />
           </div>
           <div class="s-field">
-            <label><span>规则说明（可选）</span></label>
+            <label><span>规则说明</span></label>
             <input id="autoDesc" class="native-input" value="${esc(d.description || '')}" placeholder="简述该自动化的目标与产出" />
           </div>
         </div>
@@ -37759,7 +37833,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             : '';
           return `
         <div class="s-field">
-          <label for="autoRunOnHost"><span>执行主机</span><small style="color:var(--text-3);font-weight:400">多机同步时可指定固定设备，或自动抢占执行</small></label>
+          <label for="autoRunOnHost"><span>执行主机</span></label>
           <select id="autoRunOnHost" class="native-sel">
             <option value=""${!curRunHost ? ' selected' : ''}>任意在线主机（自动抢占）</option>
             ${selfHId ? `<option value="${esc(selfHId)}"${curRunHost && curRunHost.toLowerCase() === selfHId.toLowerCase() ? ' selected' : ''}>本机 (${esc(selfHName)})</option>` : ''}
@@ -37787,7 +37861,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <input id="autoSubAgent" class="native-input" value="${esc(d.subAgent || '')}" placeholder="可选（如 antigravity / claude / codex）" />`}
               </div>
               <div class="s-field">
-                <label><span>模型（留空使用工位默认）</span></label>
+                <label><span>模型</span></label>
                 <input id="autoModel" class="native-input" list="autoModelSuggestList" value="${esc(d.model || '')}" placeholder="下拉选择或手填模型 ID" />
                 <datalist id="autoModelSuggestList">${modelSuggests.map(m => `<option value="${esc(m)}"></option>`).join('')}</datalist>
               </div>
@@ -37898,9 +37972,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 <div class="auto-grid-2">
                   <input class="native-input" data-cb-field="followUpTitle" value="${esc(cb.followUpTitle || '')}" placeholder="后续待办标题" />
                   <input class="native-input" data-cb-field="followUpPrompt" value="${esc(cb.followUpPrompt || '')}" placeholder="附加给后续待办的处理说明" />
-                </div>` : `
-                <div style="font-size:11.5px;color:var(--text-3)">自动化执行结束时弹出 Windows 桌面通知并播放提示音。</div>`}
-            </div>`).join('') : `<div style="font-size:12px;color:var(--text-3)">尚未添加回调。可配置 Webhook、钉钉群通知、桌面提醒或创建后续待办。</div>`}
+                </div>` : ''}
+            </div>`).join('') : `<div style="font-size:12px;color:var(--text-3)">暂无回调</div>`}
         </div>
       </div>
 
@@ -37961,9 +38034,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const stLbl = run.status === 'completed' ? '已完成' : run.status === 'failed' ? '失败' : '执行中';
         const linkedTask = run.taskId ? (ui.snap?.tasks || []).find(tk => tk.id === run.taskId) : null;
         const livePhase = (run.status === 'running' && linkedTask?.phase) ? linkedTask.phase : '';
-        const cbPills = (run.callbackResults || []).map(cr =>
-          `<span class="auto-cb-pill ${cr.success ? 'is-ok' : 'is-err'}" title="${esc(cr.detail || '')}">${cr.success ? '✓' : '✗'} ${esc(cr.kind)}${cr.statusCode ? ' HTTP ' + cr.statusCode : ''}${cr.detail ? ' · ' + esc(cr.detail.slice(0, 48)) : ''}</span>`
-        ).join('');
+        const CB_KIND_ZH = { webhook: 'Webhook', dingtalk: '钉钉', feishu: '飞书', bark: 'Bark' };
+        const cbPills = (run.callbackResults || []).map(cr => {
+          const cbLbl = CB_KIND_ZH[String(cr.kind || '').toLowerCase()] || cr.kind;
+          return `<span class="auto-cb-pill ${cr.success ? 'is-ok' : 'is-err'}" title="${esc(cr.detail || '')}">${cr.success ? '✓' : '✗'} ${esc(cbLbl)}${cr.statusCode ? ' HTTP ' + cr.statusCode : ''}${cr.detail ? ' · ' + esc(cr.detail.slice(0, 48)) : ''}</span>`;
+        }).join('');
         const sumText = String(run.summary || '').trim();
         const isLongSum = Boolean(sumText && (sumText.length > 360 || sumText.split('\n').length > 7));
         const isExpanded = (run.id in ui.autoRunExpanded) ? Boolean(ui.autoRunExpanded[run.id]) : (runIdx === 0 || !isLongSum);
@@ -38066,7 +38141,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                     <button type="button" class="sb-mini-act" data-auto-run="${esc(r.id)}">▶ 运行</button>
                   </div>
                 </div>`;
-            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">${rules.length ? '没有匹配的自动化规则' : '还没有自动化规则。<br/>可直接用右侧「AI 智能创建」，<br/>或点击「+ 新建」手动配置。'}</div>`}
+            }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">${rules.length ? '没有匹配的自动化规则' : '暂无自动化规则'}</div>`}
           </div>
         </aside>
         <div class="auto-resizer" data-auto-resizer="1" title="拖动调节规则列表宽度（双击恢复默认）"></div>
@@ -39814,7 +39889,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, removeTaskDelta, applyLeanOrSnapshot, refreshSnapshot, updateCodeReviewStats, toast, handleTasksCompleted,
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
-    openModalLayer, closeModalLayer, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
+    openModalLayer, closeModalLayer, openConfirmDialog, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
     ensureTaskDetailHydrated, taskNeedsLazyDetail,
     saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, loadLocalSkills, getPromptTemplates, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
