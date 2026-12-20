@@ -275,6 +275,29 @@
   };
 
   // ==================== Application State ====================
+  const AUDIT_PAGE_STEP = 150;
+  const AUDIT_MAX_LIMIT = 500;
+  const EVENT_PAGE_STEP = 150;
+  const EVENT_MAX_LIMIT = 500;
+  const DEFAULT_FALLBACK_QUOTA_BYTES = 500 * 1024 * 1024;
+
+  let auditSearchTimer = null;
+  let eventSearchTimer = null;
+
+  function clearAuditSearchDebounce() {
+    if (auditSearchTimer) {
+      clearTimeout(auditSearchTimer);
+      auditSearchTimer = null;
+    }
+  }
+
+  function clearEventSearchDebounce() {
+    if (eventSearchTimer) {
+      clearTimeout(eventSearchTimer);
+      eventSearchTimer = null;
+    }
+  }
+
   const state = {
     user: null,
     activeSection: 'overview',
@@ -283,6 +306,8 @@
     modalLocked: false,
     lastLatencyMs: null,
     lastUpdatedAt: null,
+    activeDrawerSpaceId: null,
+    activeDrawerSpace: null,
 
     overview: null,
     spaces: [],
@@ -296,6 +321,7 @@
 
     registrationMode: 'invite_only',
     syncEnabled: true,
+    syncConfig: null,
     invites: [],
     inviteFilter: 'all',
     inviteQuery: '',
@@ -307,10 +333,13 @@
     auditSubTab: 'audit',
     auditEntries: [],
     auditTotal: 0,
+    auditLimit: AUDIT_PAGE_STEP,
     auditQuery: '',
     auditCategoryFilter: '',
     auditResultFilter: '',
     runtimeEvents: [],
+    eventTotal: null,
+    eventLimit: EVENT_PAGE_STEP,
     eventSeverityFilter: '',
     eventQuery: '',
 
@@ -393,6 +422,32 @@
     const i = Math.min(Math.floor(Math.log(v) / Math.log(1024)), units.length - 1);
     const val = v / Math.pow(1024, i);
     return (i === 0 ? val.toFixed(0) : val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)) + ' ' + units[i];
+  }
+
+  function getDefaultSpaceQuotaBytes() {
+    const candidates = [
+      state.overview && state.overview.defaultSyncQuotaBytes,
+      state.overview && state.overview.defaultQuotaBytes,
+      state.overview && state.overview.limits && state.overview.limits.defaultSyncQuotaBytes,
+      state.syncConfig && state.syncConfig.defaultSyncQuotaBytes,
+      state.syncConfig && state.syncConfig.defaultQuotaBytes,
+      state.systemInfo && state.systemInfo.limits && state.systemInfo.limits.defaultSyncQuotaBytes
+    ];
+    for (const v of candidates) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return DEFAULT_FALLBACK_QUOTA_BYTES;
+  }
+
+  function fmtQuotaLabel(bytes) {
+    const v = Number(bytes || 0);
+    if (!Number.isFinite(v) || v <= 0) return '500 MB';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(Math.floor(Math.log(v) / Math.log(1024)), units.length - 1);
+    const val = v / Math.pow(1024, i);
+    const raw = i === 0 ? val.toFixed(0) : val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2);
+    return raw.replace(/\.0+$/, '').replace(/(\.\d*[1-9])0+$/, '$1') + ' ' + units[i];
   }
 
   function fmtDuration(sec) {
@@ -570,6 +625,8 @@
 
   function resetSessionState() {
     stopAutoRefresh();
+    clearAuditSearchDebounce();
+    clearEventSearchDebounce();
     const autoToggle = $('autoRefreshToggle');
     if (autoToggle) autoToggle.checked = false;
     state.loadSeq = (state.loadSeq || 0) + 1;
@@ -579,15 +636,21 @@
     state.counts = { spaces: null, hosts: null };
     state.spaces = [];
     state.hosts = [];
+    state.syncConfig = null;
     state.invites = [];
     state.pushStatus = null;
     state.auditEntries = [];
     state.auditTotal = 0;
+    state.auditLimit = AUDIT_PAGE_STEP;
     state.runtimeEvents = [];
+    state.eventTotal = null;
+    state.eventLimit = EVENT_PAGE_STEP;
     state.users = [];
     state.roles = [];
     state.permissionDefs = [];
     state.systemInfo = null;
+    state.activeDrawerSpaceId = null;
+    state.activeDrawerSpace = null;
     const vc = $('viewContainer');
     if (vc) vc.innerHTML = '';
     closeDrawer();
@@ -662,25 +725,55 @@
     }
   }
 
-  function openDrawer(title, subtitleHTML, bodyHTML) {
+  function bindModalEnterSubmit(bodyEl, submitBtn, signal) {
+    if (!bodyEl || !submitBtn) return;
+    bodyEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+      if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+      const target = e.target;
+      if (!target || !(target instanceof HTMLElement)) return;
+      const tag = target.tagName;
+      if (tag !== 'INPUT') return;
+      const type = String(target.type || 'text').toLowerCase();
+      if (type === 'checkbox' || type === 'radio' || type === 'button' || type === 'submit') return;
+      e.preventDefault();
+      if (!submitBtn.disabled) submitBtn.click();
+    }, signal ? { signal } : undefined);
+  }
+
+  function openDrawer(title, subtitleHTML, bodyHTML, opts = {}) {
     const overlay = $('drawerOverlay');
-    if (overlay.classList.contains('hidden')) {
+    const wasHidden = overlay.classList.contains('hidden');
+    if (wasHidden) {
       state.drawerPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
+    const bodyEl = $('drawerBody');
+    const prevScrollTop = opts.preserveScroll && !wasHidden ? bodyEl.scrollTop : 0;
     $('drawerTitle').textContent = title || '';
     $('drawerSubtitle').innerHTML = subtitleHTML || '';
-    $('drawerBody').innerHTML = bodyHTML || '';
+    const actionsEl = $('drawerActions');
+    if (actionsEl) actionsEl.innerHTML = opts.actionsHTML || '';
+    bodyEl.innerHTML = bodyHTML || '';
     overlay.classList.remove('hidden');
-    const closeBtn = $('drawerCloseBtn');
-    if (closeBtn && !overlay.contains(document.activeElement)) {
-      try { closeBtn.focus({ preventScroll: true }); } catch (_) {}
+    if (opts.preserveScroll && !wasHidden) {
+      bodyEl.scrollTop = prevScrollTop;
+    } else {
+      bodyEl.scrollTop = 0;
+      const closeBtn = $('drawerCloseBtn');
+      if (closeBtn && !overlay.contains(document.activeElement)) {
+        try { closeBtn.focus({ preventScroll: true }); } catch (_) {}
+      }
     }
   }
 
   function closeDrawer() {
     state.drawerSeq = (state.drawerSeq || 0) + 1;
+    state.activeDrawerSpaceId = null;
+    state.activeDrawerSpace = null;
     $('drawerOverlay').classList.add('hidden');
     $('drawerBody').innerHTML = '';
+    const actionsEl = $('drawerActions');
+    if (actionsEl) actionsEl.innerHTML = '';
     const prev = state.drawerPrevFocus;
     state.drawerPrevFocus = null;
     if (prev && prev.isConnected && typeof prev.focus === 'function') {
@@ -775,8 +868,18 @@
   function switchSection(sectionId, opts = {}) {
     const visible = getVisibleNavItems();
     if (!visible.some((i) => i.id === sectionId)) return;
-    if (sectionId === 'audit' && opts.subTab) {
-      state.auditSubTab = opts.subTab;
+    clearAuditSearchDebounce();
+    clearEventSearchDebounce();
+    if (sectionId === 'audit') {
+      if (opts.subTab) state.auditSubTab = opts.subTab;
+      if (opts.eventSeverity !== undefined) {
+        state.eventSeverityFilter = opts.eventSeverity;
+        state.eventLimit = EVENT_PAGE_STEP;
+      }
+      if (opts.eventQuery !== undefined) {
+        state.eventQuery = opts.eventQuery;
+        state.eventLimit = EVENT_PAGE_STEP;
+      }
     }
     state.activeSection = sectionId;
     closeMobileSidebar();
@@ -815,6 +918,7 @@
   }
 
   async function refreshBadgeCounts() {
+    if (!state.user || state.user.mustChangePassword) return;
     try {
       if (hasPerm('overview:read')) {
         const ov = await api('overview');
@@ -885,6 +989,12 @@
       if (err && err.status === 401) return;
       if (!silent) {
         container.innerHTML = `<div class="alert alert-danger">加载视图数据失败：${esc(err.message || err)}</div>`;
+      } else if (opts.tableOnly) {
+        toast('加载列表数据失败：' + (err.message || err), 'danger');
+        if (state.activeSection === 'audit') {
+          if (state.auditSubTab === 'audit' && $('auditListMount')) renderAuditListOnly();
+          else if (state.auditSubTab === 'events' && $('eventsListMount')) renderEventsListOnly();
+        }
       }
     } finally {
       if (reqSeq === state.loadSeq) {
@@ -1053,8 +1163,8 @@
             <span class="kpi-unit">次请求</span>
           </div>
           <div class="kpi-sub">
-            <button type="button" class="badge badge-btn ${rlCount > 0 ? 'badge-warn' : 'badge-neutral'}" data-goto-events="1" data-stop="1" title="查看运行时限流与安全事件">限流 ${esc(rlCount)}</button>
-            <button type="button" class="badge badge-btn ${errCount > 0 ? 'badge-danger' : 'badge-neutral'}" data-goto-events="1" data-stop="1" title="查看运行时异常事件">异常 ${esc(errCount)}</button>
+            <button type="button" class="badge badge-btn ${rlCount > 0 ? 'badge-warn' : 'badge-neutral'}" data-goto-events="1" data-event-severity="warn" data-event-query="rate_limit" data-stop="1" title="查看运行时限流与安全事件">限流 ${esc(rlCount)}</button>
+            <button type="button" class="badge badge-btn ${errCount > 0 ? 'badge-danger' : 'badge-neutral'}" data-goto-events="1" data-event-severity="error" data-event-query="" data-stop="1" title="查看运行时异常事件">异常 ${esc(errCount)}</button>
           </div>
         </div>
 
@@ -1308,21 +1418,38 @@
     }
   }
 
-  async function openSpaceDetailDrawer(spaceID) {
+  async function openSpaceDetailDrawer(spaceID, opts = {}) {
+    const inPlace = Boolean(opts.inPlace) &&
+      state.activeDrawerSpaceId === spaceID &&
+      !$('drawerOverlay').classList.contains('hidden');
     const reqSeq = (state.drawerSeq = (state.drawerSeq || 0) + 1);
-    openDrawer('同步空间详情', `<span>${esc(spaceID)}</span>${renderCopyBtn(spaceID, '复制 Space ID')}`, '<div class="empty-state">加载空间元数据...</div>');
+    state.activeDrawerSpaceId = spaceID;
+    if (!inPlace) {
+      openDrawer('同步空间详情', `<span>${esc(spaceID)}</span>${renderCopyBtn(spaceID, '复制 Space ID')}`, '<div class="empty-state">加载空间元数据...</div>');
+    }
     try {
       const d = await api('spaces/' + encodeURIComponent(spaceID) + '/detail');
       if (reqSeq !== state.drawerSeq) return;
-      renderSpaceDetailDrawer(d);
+      state.activeDrawerSpace = d;
+      renderSpaceDetailDrawer(d, { preserveScroll: inPlace });
     } catch (err) {
       if (reqSeq !== state.drawerSeq) return;
-      $('drawerBody').innerHTML = `<div class="alert alert-danger">加载空间详情失败：${esc(err.message)}</div>`;
+      if (inPlace) {
+        toast('刷新空间详情失败：' + err.message, 'danger');
+      } else {
+        $('drawerBody').innerHTML = `<div class="alert alert-danger">加载空间详情失败：${esc(err.message)}</div>`;
+      }
     }
   }
 
-  function renderSpaceDetailDrawer(d) {
+  function renderSpaceDetailDrawer(d, opts = {}) {
     const canWrite = hasPerm('spaces:write');
+    const canDelete = hasPerm('spaces:delete');
+    const drawerActionsHTML = [
+      canWrite ? `<button type="button" class="btn btn-secondary btn-xs" data-drawer-space-edit="${esc(d.spaceId)}">编辑</button>` : '',
+      canWrite ? `<button type="button" class="btn ${d.frozen ? 'btn-secondary' : 'btn-warn-ghost'} btn-xs" data-drawer-space-freeze="${esc(d.spaceId)}" data-frozen="${d.frozen ? '1' : '0'}">${d.frozen ? '解冻' : '冻结'}</button>` : '',
+      canDelete ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-drawer-space-delete="${esc(d.spaceId)}">删除</button>` : ''
+    ].filter(Boolean).join('');
     const br = d.objectBreakdown || d.objects || {};
     const totalObj = br.total || ((br.ops || 0) + (br.snapshots || 0) + (br.blobs || 0) + (br.leases || 0) + (br.other || 0));
     const segments = [
@@ -1464,7 +1591,8 @@
             <tbody>${sampleRows}</tbody>
           </table></div>` : '<div class="muted" style="font-size:13px">当前空间暂无对象</div>'}
         </div>
-      `
+      `,
+      { actionsHTML: drawerActionsHTML, preserveScroll: Boolean(opts.preserveScroll) }
     );
 
     const sweepBtn = $('sweepLeasesBtn');
@@ -1474,7 +1602,7 @@
         try {
           const r = await api('spaces/' + encodeURIComponent(d.spaceId) + '/sweep-leases', { method: 'POST' });
           toast(`已清理 ${r.removed || 0} 个过期租约`, 'ok');
-          openSpaceDetailDrawer(d.spaceId);
+          await openSpaceDetailDrawer(d.spaceId, { inPlace: true });
           loadActiveSection({ silent: true, forceRender: true });
         } catch (err) {
           toast('清理失败：' + err.message, 'danger');
@@ -1484,8 +1612,8 @@
     }
   }
 
-  function openEditSpaceModal(spaceID) {
-    const sp = state.spaces.find((x) => x.spaceId === spaceID);
+  function openEditSpaceModal(spaceID, fallbackSpace = null) {
+    const sp = state.spaces.find((x) => x.spaceId === spaceID) || fallbackSpace;
     if (!sp) return;
     const quotaMB = Math.max(1, Math.round((sp.quotaBytes || 0) / (1024 * 1024)));
     openModal({
@@ -1509,8 +1637,9 @@
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
         <button type="button" id="saveSpaceBtn" class="btn btn-primary">保存修改</button>
       `,
-      onOpen: () => {
+      onOpen: (bodyEl, _footerEl, signal) => {
         const btn = $('saveSpaceBtn');
+        bindModalEnterSubmit(bodyEl, btn, signal);
         btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           const remark = $('editSpaceRemark').value.trim();
@@ -1527,6 +1656,9 @@
             });
             closeModal();
             toast('空间配置已更新', 'ok');
+            if (state.activeDrawerSpaceId === sp.spaceId && !$('drawerOverlay').classList.contains('hidden')) {
+              openSpaceDetailDrawer(sp.spaceId, { inPlace: true });
+            }
             loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast('更新失败：' + err.message, 'danger');
@@ -1560,6 +1692,9 @@
             await api(`spaces/${encodeURIComponent(spaceID)}/${ep}`, { method: 'POST' });
             closeModal();
             toast(`空间已${actionText}`, 'ok');
+            if (state.activeDrawerSpaceId === spaceID && !$('drawerOverlay').classList.contains('hidden')) {
+              openSpaceDetailDrawer(spaceID, { inPlace: true });
+            }
             loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
             toast(`${actionText}失败：` + err.message, 'danger');
@@ -1585,9 +1720,10 @@
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
         <button type="button" id="confirmDeleteSpaceBtn" class="btn btn-danger" disabled>永久删除空间</button>
       `,
-      onOpen: () => {
+      onOpen: (bodyEl, _footerEl, signal) => {
         const inp = $('deleteSpaceConfirmInput');
         const btn = $('confirmDeleteSpaceBtn');
+        bindModalEnterSubmit(bodyEl, btn, signal);
         inp.addEventListener('input', () => {
           btn.disabled = inp.value.trim() !== spaceID;
         });
@@ -1597,6 +1733,9 @@
           try {
             await api('spaces/' + encodeURIComponent(spaceID), { method: 'DELETE' });
             closeModal();
+            if (state.activeDrawerSpaceId === spaceID && !$('drawerOverlay').classList.contains('hidden')) {
+              closeDrawer();
+            }
             toast('同步空间已永久删除', 'ok');
             loadActiveSection({ silent: true, forceRender: true });
           } catch (err) {
@@ -1817,7 +1956,10 @@
     }
     let cfg, invRes;
     try {
-      [cfg, invRes] = await Promise.all([api('config'), api('invites')]);
+      const sysTask = (!state.systemInfo && hasPerm('system:read'))
+        ? api('system').then((sys) => { state.systemInfo = sys; }).catch(() => null)
+        : Promise.resolve(null);
+      [cfg, invRes] = await Promise.all([api('config'), api('invites'), sysTask]);
     } catch (err) {
       if (reqSeq != null && reqSeq !== state.loadSeq) return;
       if (err && err.code === 'sync_disabled') {
@@ -1829,6 +1971,7 @@
       throw err;
     }
     if (reqSeq != null && reqSeq !== state.loadSeq) return;
+    state.syncConfig = cfg || null;
     state.registrationMode = cfg.registrationMode || 'invite_only';
     state.invites = invRes.invites || [];
     if (opts.silent && !opts.forceRender && isEditingInViewContainer()) {
@@ -1990,7 +2133,7 @@
           <div class="preset-row">
             <div class="preset-chips">
               <span class="preset-label">快捷配额：</span>
-              <button type="button" class="chip ${state.inviteQuotaPreset === '0' ? 'active' : ''}" data-quota-preset="0">默认 500 MB</button>
+              <button type="button" class="chip ${state.inviteQuotaPreset === '0' ? 'active' : ''}" data-quota-preset="0">默认 ${esc(fmtQuotaLabel(getDefaultSpaceQuotaBytes()))}</button>
               <button type="button" class="chip ${state.inviteQuotaPreset === '1024' ? 'active' : ''}" data-quota-preset="1024">1 GB</button>
               <button type="button" class="chip ${state.inviteQuotaPreset === '2048' ? 'active' : ''}" data-quota-preset="2048">2 GB</button>
               <button type="button" class="chip ${state.inviteQuotaPreset === 'custom' ? 'active' : ''}" data-quota-preset="custom">自定义</button>
@@ -2297,11 +2440,13 @@
 
   // ==================== 6. Audit & Runtime Events ====================
   async function loadAuditSection(reqSeq, opts = {}) {
-    const aqs = new URLSearchParams({ limit: '150' });
+    const aLimit = Math.min(AUDIT_MAX_LIMIT, Math.max(1, state.auditLimit || AUDIT_PAGE_STEP));
+    const aqs = new URLSearchParams({ limit: String(aLimit) });
     if (state.auditResultFilter) aqs.set('result', state.auditResultFilter);
     if (state.auditQuery.trim()) aqs.set('q', state.auditQuery.trim());
 
-    const eqs = new URLSearchParams({ limit: '150' });
+    const eLimit = Math.min(EVENT_MAX_LIMIT, Math.max(1, state.eventLimit || EVENT_PAGE_STEP));
+    const eqs = new URLSearchParams({ limit: String(eLimit) });
     if (state.eventSeverityFilter) eqs.set('severity', state.eventSeverityFilter);
     if (state.eventQuery.trim()) eqs.set('q', state.eventQuery.trim());
 
@@ -2313,7 +2458,18 @@
     state.auditEntries = auditRes.entries || [];
     state.auditTotal = auditRes.total || 0;
     state.runtimeEvents = eventsRes.events || [];
-    if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
+    state.eventTotal = typeof eventsRes.total === 'number' ? eventsRes.total : null;
+    if (opts.tableOnly || (opts.silent && !opts.forceRender && isEditingInViewContainer())) {
+      if (state.auditSubTab === 'audit' && $('auditListMount')) {
+        renderAuditListOnly();
+        return;
+      }
+      if (state.auditSubTab === 'events' && $('eventsListMount')) {
+        renderEventsListOnly();
+        return;
+      }
+      if (!opts.forceRender && isEditingInViewContainer()) return;
+    }
     renderAuditSection();
   }
 
@@ -2334,31 +2490,111 @@
     return state.auditEntries.filter((a) => actionMeta(a.action).cat === state.auditCategoryFilter);
   }
 
+  function syncAuditTabBadges() {
+    const auditBadge = document.querySelector('[data-audit-tab="audit"] .seg-count');
+    if (auditBadge) auditBadge.textContent = String(state.auditTotal);
+    const eventsBadge = document.querySelector('[data-audit-tab="events"] .seg-count');
+    if (eventsBadge) eventsBadge.textContent = String(state.runtimeEvents.length);
+  }
+
+  function renderAuditListOnly() {
+    syncAuditTabBadges();
+    const mount = $('auditListMount');
+    if (!mount) return;
+    const list = getFilteredAuditEntries();
+    const sumEl = $('auditCountSummary');
+    if (sumEl) sumEl.textContent = `展示 ${list.length} / 总计 ${state.auditTotal} 条`;
+
+    const rows = list.map((a, idx) => {
+      const am = actionMeta(a.action);
+      return `<tr class="clickable" data-inspect-audit="${idx}">
+        <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(a.timestamp))}</td>
+        <td>
+          <div style="font-weight:600">${esc(a.actor || '—')}</div>
+          <div class="muted" style="font-size:11.5px">${esc(roleLabel(a.actorRole))}</div>
+        </td>
+        <td>
+          <span class="badge ${am.tone}">${esc(am.label)}</span>
+          <span class="muted" style="font-size:11.5px;margin-left:5px">${esc(am.catLabel)}</span>
+        </td>
+        <td class="mono" style="font-size:12px" title="${esc(a.target || '')}">${esc(shortID(a.target || '—', 16, 6))}</td>
+        <td class="mono muted" style="font-size:12px">${esc(a.ip || '—')}</td>
+        <td>${renderResultBadge(a.result)}</td>
+        <td class="secondary" style="font-size:12.5px;max-width:260px"><div class="truncate" title="${esc(a.detail || '')}">${esc(a.detail || '—')}</div></td>
+      </tr>`;
+    }).join('');
+
+    const loadedCount = state.auditEntries.length;
+    const hasMore = loadedCount < state.auditTotal && loadedCount >= state.auditLimit;
+    let footerHTML = '';
+    if (hasMore && state.auditLimit < AUDIT_MAX_LIMIT) {
+      footerHTML = `<div class="load-more-bar">
+        <button type="button" class="btn btn-secondary btn-sm" data-load-more="audit">加载更多（已加载 ${esc(loadedCount)} / ${esc(state.auditTotal)} 条）</button>
+      </div>`;
+    } else if (hasMore && state.auditLimit >= AUDIT_MAX_LIMIT) {
+      footerHTML = `<div class="load-more-bar"><span class="muted" style="font-size:12px">已达单次查询上限 ${esc(AUDIT_MAX_LIMIT)} 条，请通过搜索或筛选条件缩小范围</span></div>`;
+    }
+
+    mount.innerHTML = rows
+      ? `<div class="table-wrap"><table class="table">
+          <thead><tr><th>时间</th><th>操作人</th><th>管理动作</th><th>目标对象</th><th>来源 IP</th><th>结果</th><th>详情摘要</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>${footerHTML}`
+      : `<div class="empty-state" style="padding:36px 16px">
+          <div class="empty-title">暂无匹配的操作审计记录</div>
+          <div class="empty-desc">尝试清空搜索条件或放宽筛选范围。</div>
+        </div>`;
+  }
+
+  function renderEventsListOnly() {
+    syncAuditTabBadges();
+    const mount = $('eventsListMount');
+    if (!mount) return;
+    const count = state.runtimeEvents.length;
+    const sumEl = $('eventCountSummary');
+    if (sumEl) {
+      sumEl.textContent = state.eventTotal !== null
+        ? `展示 ${count} / 总计 ${state.eventTotal} 条`
+        : `已加载 ${count} 条 · 内存环形缓冲（最近 ${EVENT_MAX_LIMIT} 条）`;
+    }
+
+    const rows = state.runtimeEvents.map((e, idx) => `<tr class="clickable" data-inspect-event="${idx}">
+      <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(e.timestamp))}</td>
+      <td>${renderSeverityBadge(e.severity)}</td>
+      <td><span class="badge badge-neutral">${esc(EVENT_CAT_LABELS[e.category] || e.category || '系统')}</span></td>
+      <td class="mono" style="font-size:12px">${esc(e.code || '—')}</td>
+      <td class="mono muted" style="font-size:12px">${esc(formatEventSource(e.source))}</td>
+      <td style="font-size:13px">${esc(e.message)}</td>
+    </tr>`).join('');
+
+    const hasMore = state.eventTotal !== null
+      ? (count < state.eventTotal && count >= state.eventLimit)
+      : (count >= state.eventLimit);
+    let footerHTML = '';
+    if (hasMore && state.eventLimit < EVENT_MAX_LIMIT) {
+      footerHTML = `<div class="load-more-bar">
+        <button type="button" class="btn btn-secondary btn-sm" data-load-more="events">加载更多（已加载 ${esc(count)} 条）</button>
+      </div>`;
+    } else if (hasMore && state.eventLimit >= EVENT_MAX_LIMIT) {
+      footerHTML = `<div class="load-more-bar"><span class="muted" style="font-size:12px">已达单次查询上限 ${esc(EVENT_MAX_LIMIT)} 条，请通过搜索或级别筛选缩小范围</span></div>`;
+    }
+
+    mount.innerHTML = rows
+      ? `<div class="table-wrap"><table class="table">
+          <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>事件码</th><th>来源</th><th>事件描述</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>${footerHTML}`
+      : `<div class="empty-state" style="padding:36px 16px">
+          <div class="empty-title">暂无运行时安全或异常事件</div>
+          <div class="empty-desc">服务运行平稳，当前未记录告警或异常日志。</div>
+        </div>`;
+  }
+
   function renderAuditSection() {
     const isAudit = state.auditSubTab === 'audit';
     let bodyHTML = '';
 
     if (isAudit) {
-      const list = getFilteredAuditEntries();
-      const rows = list.map((a, idx) => {
-        const am = actionMeta(a.action);
-        return `<tr class="clickable" data-inspect-audit="${idx}">
-          <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(a.timestamp))}</td>
-          <td>
-            <div style="font-weight:600">${esc(a.actor || '—')}</div>
-            <div class="muted" style="font-size:11.5px">${esc(roleLabel(a.actorRole))}</div>
-          </td>
-          <td>
-            <span class="badge ${am.tone}">${esc(am.label)}</span>
-            <span class="muted" style="font-size:11.5px;margin-left:5px">${esc(am.catLabel)}</span>
-          </td>
-          <td class="mono" style="font-size:12px" title="${esc(a.target || '')}">${esc(shortID(a.target || '—', 16, 6))}</td>
-          <td class="mono muted" style="font-size:12px">${esc(a.ip || '—')}</td>
-          <td>${renderResultBadge(a.result)}</td>
-          <td class="secondary" style="font-size:12.5px;max-width:260px"><div class="truncate" title="${esc(a.detail || '')}">${esc(a.detail || '—')}</div></td>
-        </tr>`;
-      }).join('');
-
       bodyHTML = `
         <div class="toolbar" style="margin-bottom:14px">
           <div class="toolbar-group">
@@ -2376,28 +2612,13 @@
             <button type="button" id="auditFilterReset" class="btn btn-ghost btn-sm">重置</button>
           </div>
           <div class="toolbar-group">
-            <span class="muted" style="font-size:12px">展示 ${esc(list.length)} / 总计 ${esc(state.auditTotal)} 条</span>
+            <span id="auditCountSummary" class="muted" style="font-size:12px"></span>
             <button type="button" id="exportAuditBtn" class="btn btn-secondary btn-sm">${ICONS.download}<span>导出 JSON</span></button>
           </div>
         </div>
-        ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr><th>时间</th><th>操作人</th><th>管理动作</th><th>目标对象</th><th>来源 IP</th><th>结果</th><th>详情摘要</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>` : `<div class="empty-state" style="padding:36px 16px">
-          <div class="empty-title">暂无匹配的操作审计记录</div>
-          <div class="empty-desc">尝试清空搜索条件或放宽筛选范围。</div>
-        </div>`}
+        <div id="auditListMount"></div>
       `;
     } else {
-      const rows = state.runtimeEvents.map((e, idx) => `<tr class="clickable" data-inspect-event="${idx}">
-        <td class="mono muted" style="font-size:12px;white-space:nowrap">${esc(fmtTime(e.timestamp))}</td>
-        <td>${renderSeverityBadge(e.severity)}</td>
-        <td><span class="badge badge-neutral">${esc(EVENT_CAT_LABELS[e.category] || e.category || '系统')}</span></td>
-        <td class="mono" style="font-size:12px">${esc(e.code || '—')}</td>
-        <td class="mono muted" style="font-size:12px">${esc(formatEventSource(e.source))}</td>
-        <td style="font-size:13px">${esc(e.message)}</td>
-      </tr>`).join('');
-
       bodyHTML = `
         <div class="toolbar" style="margin-bottom:14px">
           <div class="toolbar-group">
@@ -2412,17 +2633,11 @@
             <button type="button" id="eventFilterReset" class="btn btn-ghost btn-sm">重置</button>
           </div>
           <div class="toolbar-group">
-            <span class="muted" style="font-size:12px">内存环形缓冲（最近 500 条）</span>
+            <span id="eventCountSummary" class="muted" style="font-size:12px"></span>
             <button type="button" id="exportEventsBtn" class="btn btn-secondary btn-sm">${ICONS.download}<span>导出 JSON</span></button>
           </div>
         </div>
-        ${rows ? `<div class="table-wrap"><table class="table">
-          <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>事件码</th><th>来源</th><th>事件描述</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>` : `<div class="empty-state" style="padding:36px 16px">
-          <div class="empty-title">暂无运行时安全或异常事件</div>
-          <div class="empty-desc">服务运行平稳，当前未记录告警或异常日志。</div>
-        </div>`}
+        <div id="eventsListMount"></div>
       `;
     }
 
@@ -2446,41 +2661,83 @@
     `;
 
     if (isAudit) {
+      renderAuditListOnly();
       const go = () => {
+        clearAuditSearchDebounce();
         state.auditQuery = $('auditSearchInput').value;
         state.auditResultFilter = $('auditResultSel').value;
-        loadActiveSection({ silent: true, forceRender: true });
+        state.auditLimit = AUDIT_PAGE_STEP;
+        loadActiveSection({ silent: true, tableOnly: true });
       };
       $('auditFilterGo').addEventListener('click', go);
       $('auditResultSel').addEventListener('change', go);
       $('auditCatSel').addEventListener('change', (e) => {
         state.auditCategoryFilter = e.target.value;
-        renderAuditSection();
+        renderAuditListOnly();
       });
-      $('auditSearchInput').addEventListener('input', (e) => syncClearBtn(e.target));
-      $('auditSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      $('auditSearchInput').addEventListener('input', (e) => {
+        state.auditQuery = e.target.value;
+        syncClearBtn(e.target);
+        clearAuditSearchDebounce();
+        auditSearchTimer = setTimeout(() => {
+          auditSearchTimer = null;
+          if (state.activeSection === 'audit' && state.auditSubTab === 'audit') {
+            state.auditLimit = AUDIT_PAGE_STEP;
+            loadActiveSection({ silent: true, tableOnly: true });
+          }
+        }, 280);
+      });
+      $('auditSearchInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          go();
+        }
+      });
       $('auditFilterReset').addEventListener('click', () => {
+        clearAuditSearchDebounce();
         state.auditQuery = '';
         state.auditCategoryFilter = '';
         state.auditResultFilter = '';
+        state.auditLimit = AUDIT_PAGE_STEP;
         loadActiveSection({ silent: true, forceRender: true });
       });
       $('exportAuditBtn').addEventListener('click', () => {
         downloadJSON(`starhelm-audit-${Date.now()}.json`, getFilteredAuditEntries());
       });
     } else {
+      renderEventsListOnly();
       const go = () => {
+        clearEventSearchDebounce();
         state.eventQuery = $('eventSearchInput').value;
         state.eventSeverityFilter = $('eventSevSel').value;
-        loadActiveSection({ silent: true, forceRender: true });
+        state.eventLimit = EVENT_PAGE_STEP;
+        loadActiveSection({ silent: true, tableOnly: true });
       };
       $('eventFilterGo').addEventListener('click', go);
       $('eventSevSel').addEventListener('change', go);
-      $('eventSearchInput').addEventListener('input', (e) => syncClearBtn(e.target));
-      $('eventSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      $('eventSearchInput').addEventListener('input', (e) => {
+        state.eventQuery = e.target.value;
+        syncClearBtn(e.target);
+        clearEventSearchDebounce();
+        eventSearchTimer = setTimeout(() => {
+          eventSearchTimer = null;
+          if (state.activeSection === 'audit' && state.auditSubTab === 'events') {
+            state.eventLimit = EVENT_PAGE_STEP;
+            loadActiveSection({ silent: true, tableOnly: true });
+          }
+        }, 280);
+      });
+      $('eventSearchInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          go();
+        }
+      });
       $('eventFilterReset').addEventListener('click', () => {
+        clearEventSearchDebounce();
         state.eventQuery = '';
         state.eventSeverityFilter = '';
+        state.eventLimit = EVENT_PAGE_STEP;
         loadActiveSection({ silent: true, forceRender: true });
       });
       $('exportEventsBtn').addEventListener('click', () => {
@@ -2774,8 +3031,9 @@
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
         <button type="button" id="submitCreateUserBtn" class="btn btn-primary">创建用户</button>
       `,
-      onOpen: () => {
+      onOpen: (bodyEl, _footerEl, signal) => {
         const btn = $('submitCreateUserBtn');
+        bindModalEnterSubmit(bodyEl, btn, signal);
         btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           const username = $('newUserUsername').value.trim();
@@ -2824,8 +3082,9 @@
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
         <button type="button" id="submitEditUserBtn" class="btn btn-primary">保存修改</button>
       `,
-      onOpen: () => {
+      onOpen: (bodyEl, _footerEl, signal) => {
         const btn = $('submitEditUserBtn');
+        bindModalEnterSubmit(bodyEl, btn, signal);
         btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           const displayName = $('editUserDisplay').value.trim();
@@ -2862,8 +3121,9 @@
         <button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>
         <button type="button" id="confirmResetPwBtn" class="btn btn-primary">确认重置</button>
       `,
-      onOpen: () => {
+      onOpen: (bodyEl, _footerEl, signal) => {
         const btn = $('confirmResetPwBtn');
+        bindModalEnterSubmit(bodyEl, btn, signal);
         btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           const password = $('resetPwCustom').value.trim();
@@ -3305,11 +3565,12 @@
         ${forced ? '<button type="button" id="cpLogoutBtn" class="btn btn-ghost">退出登录</button>' : '<button type="button" class="btn btn-secondary" data-modal-cancel>取消</button>'}
         <button type="button" id="cpSubmitBtn" class="btn btn-primary">确认修改密码</button>
       `,
-      onOpen: () => {
+      onOpen: (bodyEl, _footerEl, signal) => {
         const logoutBtn = $('cpLogoutBtn');
         if (logoutBtn) logoutBtn.addEventListener('click', doLogout);
 
         const cpBtn = $('cpSubmitBtn');
+        bindModalEnterSubmit(bodyEl, cpBtn, signal);
         cpBtn.addEventListener('click', async () => {
           if (cpBtn.disabled) return;
           const cur = $('cpCurrent').value;
@@ -3426,7 +3687,10 @@
     });
 
     // Header actions
-    $('refreshBtn').addEventListener('click', () => loadActiveSection());
+    $('refreshBtn').addEventListener('click', () => {
+      loadActiveSection();
+      if (state.activeSection !== 'overview') refreshBadgeCounts();
+    });
     $('themeToggleBtn').addEventListener('click', toggleTheme);
     $('loginThemeToggleBtn').addEventListener('click', toggleTheme);
     $('autoRefreshToggle').addEventListener('change', (e) => {
@@ -3457,6 +3721,26 @@
     $('drawerCloseBtn').addEventListener('click', closeDrawer);
     $('drawerOverlay').addEventListener('click', (e) => {
       if (e.target === $('drawerOverlay')) closeDrawer();
+      const dEdit = e.target.closest('[data-drawer-space-edit]');
+      if (dEdit) {
+        e.stopPropagation();
+        const sid = dEdit.getAttribute('data-drawer-space-edit');
+        const fallback = state.activeDrawerSpace && state.activeDrawerSpace.spaceId === sid ? state.activeDrawerSpace : null;
+        openEditSpaceModal(sid, fallback);
+        return;
+      }
+      const dFreeze = e.target.closest('[data-drawer-space-freeze]');
+      if (dFreeze) {
+        e.stopPropagation();
+        openFreezeSpaceModal(dFreeze.getAttribute('data-drawer-space-freeze'), dFreeze.getAttribute('data-frozen') === '1');
+        return;
+      }
+      const dDel = e.target.closest('[data-drawer-space-delete]');
+      if (dDel) {
+        e.stopPropagation();
+        openDeleteSpaceModal(dDel.getAttribute('data-drawer-space-delete'));
+        return;
+      }
       const copyBtn = e.target.closest('[data-copy]');
       if (copyBtn) {
         e.stopPropagation();
@@ -3497,9 +3781,33 @@
           inp.value = '';
           inp.focus();
           inp.dispatchEvent(new Event('input', { bubbles: true }));
-          if (targetId === 'auditSearchInput') { state.auditQuery = ''; loadActiveSection({ silent: true, forceRender: true }); }
-          if (targetId === 'eventSearchInput') { state.eventQuery = ''; loadActiveSection({ silent: true, forceRender: true }); }
+          if (targetId === 'auditSearchInput') {
+            clearAuditSearchDebounce();
+            state.auditQuery = '';
+            state.auditLimit = AUDIT_PAGE_STEP;
+            loadActiveSection({ silent: true, tableOnly: true });
+          }
+          if (targetId === 'eventSearchInput') {
+            clearEventSearchDebounce();
+            state.eventQuery = '';
+            state.eventLimit = EVENT_PAGE_STEP;
+            loadActiveSection({ silent: true, tableOnly: true });
+          }
         }
+        return;
+      }
+
+      const loadMoreBtn = e.target.closest('[data-load-more]');
+      if (loadMoreBtn && !loadMoreBtn.disabled) {
+        const kind = loadMoreBtn.getAttribute('data-load-more');
+        loadMoreBtn.disabled = true;
+        loadMoreBtn.textContent = '加载中...';
+        if (kind === 'audit') {
+          state.auditLimit = Math.min(AUDIT_MAX_LIMIT, (state.auditLimit || AUDIT_PAGE_STEP) + AUDIT_PAGE_STEP);
+        } else if (kind === 'events') {
+          state.eventLimit = Math.min(EVENT_MAX_LIMIT, (state.eventLimit || EVENT_PAGE_STEP) + EVENT_PAGE_STEP);
+        }
+        loadActiveSection({ silent: true, tableOnly: true });
         return;
       }
 
@@ -3513,7 +3821,14 @@
       const gotoEvents = e.target.closest('[data-goto-events]');
       if (gotoEvents) {
         e.stopPropagation();
-        switchSection('audit', { subTab: 'events' });
+        const opts = { subTab: 'events' };
+        if (gotoEvents.hasAttribute('data-event-severity')) {
+          opts.eventSeverity = gotoEvents.getAttribute('data-event-severity') || '';
+        }
+        if (gotoEvents.hasAttribute('data-event-query')) {
+          opts.eventQuery = gotoEvents.getAttribute('data-event-query') || '';
+        }
+        switchSection('audit', opts);
         return;
       }
 

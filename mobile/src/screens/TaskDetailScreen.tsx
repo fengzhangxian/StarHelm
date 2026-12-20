@@ -695,7 +695,7 @@ export function TaskDetailScreen({
     <KeyboardAvoidingView
       style={styles.root}
       behavior="padding"
-      keyboardVerticalOffset={insets.top}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
     >
       {/* Compact Top Navigation + Status Pill */}
       <View style={styles.nav}>

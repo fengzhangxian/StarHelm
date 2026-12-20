@@ -1722,11 +1722,14 @@ export function CodeReviewDetailScreen({
                   const sevColor = isBlocker ? theme.err : theme.warn;
                   const loc = f.filePath ? formatFileLocation(f.filePath, f.line) : null;
 
+                  const isDeemphasized = !fPublished && !isSelected;
                   const cardBorderColor = fPublished
                     ? isRepublishChecked
                       ? theme.accentBorder
                       : theme.okBorder
-                    : undefined;
+                    : isDeemphasized
+                      ? theme.border
+                      : undefined;
 
                   return (
                     <Pressable key={fKey} onPress={() => canEditOpinion && toggleFinding(idx)}>
@@ -1736,10 +1739,10 @@ export function CodeReviewDetailScreen({
                         radius={RADIUS.lg}
                         style={[
                           cardBorderColor ? { borderColor: cardBorderColor } : null,
-                          !fPublished && !isSelected ? { opacity: 0.56 } : null,
+                          isDeemphasized ? { backgroundColor: theme.sub } : null,
                         ]}
                       >
-                        <View style={styles.findingInner}>
+                        <View style={[styles.findingInner, isDeemphasized ? { opacity: 0.86 } : null]}>
                           {/* Layer 1: Checkbox + Severity + Publish Badge + Edit */}
                           <View style={styles.findingTopRow}>
                             <View style={styles.findingTopLeft}>
@@ -2145,7 +2148,11 @@ export function CodeReviewDetailScreen({
         onClose={() => setFindingEditor(null)}
       >
         {findingEditor && (
-          <View style={{ gap: 10, paddingBottom: 8 }}>
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={{ gap: 10, paddingBottom: 12 }}
+          >
             <View style={{ flexDirection: 'row', gap: 8 }}>
               {(['blocker', 'suggestion'] as const).map(sev => {
                 const active = findingEditor.severity === sev;
@@ -2234,7 +2241,7 @@ export function CodeReviewDetailScreen({
                 style={{ flex: 1 }}
               />
             </View>
-          </View>
+          </ScrollView>
         )}
       </BottomSheet>
     </KeyboardAvoidingView>

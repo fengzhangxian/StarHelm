@@ -63,6 +63,7 @@
   --card-opacity: 0.71;
   --modal-opacity: 0.92;
   --blur-px: 16px;
+  --modal-blur: blur(18px) saturate(1.16);
   --nav-rail-w: 56px;
   --rail-base: 304px;
   --rail-w: clamp(200px, calc(var(--rail-base) * var(--font-scale, 1)), min(560px, 34vw));
@@ -75,14 +76,15 @@
 }
 :root[data-blur="off"] {
   --blur-px: 0px;
+  --modal-blur: none;
   --stage-opacity: 1;
   --chrome-opacity: 1;
   --card-opacity: 0.94;
   --modal-opacity: 1;
 }
-:root[data-blur="soft"]     { --blur-px: 10px; }
-:root[data-blur="standard"] { --blur-px: 18px; }
-:root[data-blur="rich"]     { --blur-px: 28px; }
+:root[data-blur="soft"]     { --blur-px: 10px; --modal-blur: blur(12px) saturate(1.10); }
+:root[data-blur="standard"] { --blur-px: 18px; --modal-blur: blur(18px) saturate(1.16); }
+:root[data-blur="rich"]     { --blur-px: 28px; --modal-blur: blur(24px) saturate(1.22); }
 /* Note: Windows 11 DWM Acrylic/Mica blurs the desktop behind transparent regions natively.
    Only floating overlays/modals that sit over in-page text should apply CSS backdrop-filter;
    never put backdrop-filter on .term-shell or .m-pane because Chromium WebView2 rasterizes
@@ -93,8 +95,6 @@
 [data-blur="standard"] .mention-popover { -webkit-backdrop-filter: blur(var(--blur-px)) saturate(1.12); backdrop-filter: blur(var(--blur-px)) saturate(1.12); }
 [data-blur="soft"] .inline-pop,
 [data-blur="soft"] .mention-popover { -webkit-backdrop-filter: blur(var(--blur-px)); backdrop-filter: blur(var(--blur-px)); }
-.modal-box,
-.term-slash-menu,
 .md-hover-tip { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; background: var(--surf-elev-solid); }
 body.has-open-modal :is(.inline-pop, .md-hover-tip, .ctx-menu:not(.is-global-ctx), .sb-more-menu),
 body.has-open-dock :is(.inline-pop, .mention-popover, .md-hover-tip, .ctx-menu:not(.is-global-ctx), .sb-more-menu) { display: none !important; }
@@ -2678,7 +2678,9 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   display: none; position: fixed; z-index: 180;
   max-height: 268px; overflow: hidden;
   border-radius: 8px; border: 1px solid var(--line-hi);
-  background: var(--surf-modal); box-shadow: 0 18px 46px rgba(0, 0, 0, 0.54), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  background: var(--surf-modal);
+  -webkit-backdrop-filter: var(--modal-blur, none); backdrop-filter: var(--modal-blur, none);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.54), 0 0 0 1px rgba(255, 255, 255, 0.06);
   padding: 5px 5px 7px;
 }
 .term-slash-menu.open { display: flex; flex-direction: column; animation: shSelPopUp 0.14s cubic-bezier(0.22, 1, 0.36, 1) both; transform-origin: bottom left; }
@@ -9866,10 +9868,11 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10);
 }
 .sm-split-yx-bar {
-  display: flex; align-items: center; gap: 7px; padding: 4px 10px; min-height: 32px;
+  display: flex; align-items: center; gap: 6px 8px; padding: 6px 10px; min-height: 32px; height: auto;
+  flex-shrink: 0;
   border-radius: 7px; font-size: 11.5px; line-height: 1.3; color: var(--text-2);
   background: rgba(var(--ok-rgb), 0.08); border: 1px solid rgba(var(--ok-rgb), 0.28);
-  flex-wrap: nowrap; overflow: hidden;
+  flex-wrap: wrap; overflow: visible;
 }
 .sm-split-yx-bar.is-muted {
   background: var(--surf-sub); border-color: var(--line);

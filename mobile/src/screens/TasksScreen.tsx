@@ -20,7 +20,6 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BottomSheet } from '../components/BottomSheet';
 import { GlassSurface } from '../components/LiquidGlass';
 import { stripMarkdownPreview } from '../components/MarkdownView';
@@ -1045,11 +1044,8 @@ export const TasksScreen = React.memo(function TasksScreen({
   onQuickReopenTask,
 }: TasksScreenProps) {
   const { width: screenWidth } = useWindowDimensions();
-  const insets = useSafeAreaInsets();
-  const baseDockBottom =
-    Platform.OS === 'ios'
-      ? Math.max(insets.bottom, 12) + 6
-      : Math.max(insets.bottom, 14) + 12;
+  // Root SafeAreaView already applies edges={['top', 'bottom']}; align dock offset with FloatingTabDock without double-counting insets.bottom.
+  const baseDockBottom = 14;
   const [timeScope, setTimeScope] = useState<TimeScope>('all');
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [filterState, setFilterState] = useState<TaskFilterState>({ ...DEFAULT_TASK_FILTER_STATE });
@@ -1192,8 +1188,8 @@ export const TasksScreen = React.memo(function TasksScreen({
 
   const showBatchActionBar = (selectMode || selectedIds.size > 0) && selectedTaskList.length > 0 && !dragTasks;
   const listBottomPadding = showBatchActionBar
-    ? Math.max(baseDockBottom + 148, 192 + Math.max(insets.bottom, 0))
-    : 124 + Math.max(insets.bottom, 0);
+    ? baseDockBottom + 148
+    : 96;
 
   const toggleSectionCollapse = useCallback((sectionId: string) => {
     Haptics.selectionAsync().catch(() => {});
@@ -1529,6 +1525,10 @@ export const TasksScreen = React.memo(function TasksScreen({
     setFilterState({ ...DEFAULT_TASK_FILTER_STATE });
   }, []);
 
+  const handleClearSearch = useCallback(() => {
+    setQuery('');
+  }, []);
+
   const listContentContainerStyle = useMemo(
     () => [
       styles.list,
@@ -1546,29 +1546,48 @@ export const TasksScreen = React.memo(function TasksScreen({
             <Ionicons name="checkmark-done-outline" size={24} color={theme.text3} />
           </View>
           <Text style={[styles.emptyTitle, { color: theme.text2 }]}>
-            {filter === 'done'
-              ? '暂无已完成记录'
-              : filter === 'shelved'
-                ? '暂无已搁置任务'
-                : activeFilterCount > 0 || hasQuery
+            {hasQuery && activeFilterCount > 0
+              ? '当前搜索和筛选条件下暂无匹配任务'
+              : hasQuery
+                ? '没有找到匹配的任务'
+                : activeFilterCount > 0
                   ? '当前筛选条件下暂无匹配任务'
-                  : '当前范围暂无任务'}
+                  : filter === 'done'
+                    ? '暂无已完成记录'
+                    : filter === 'shelved'
+                      ? '暂无已搁置任务'
+                      : '当前范围暂无任务'}
           </Text>
-          {activeFilterCount > 0 && (
-            <Pressable
-              onPress={handleResetFilters}
-              style={[
-                styles.emptyResetBtn,
-                { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
-              ]}
-            >
-              <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>重置筛选条件</Text>
-            </Pressable>
+          {(hasQuery || activeFilterCount > 0) && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap', gap: 8 }}>
+              {hasQuery && (
+                <Pressable
+                  onPress={handleClearSearch}
+                  style={[
+                    styles.emptyResetBtn,
+                    { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                  ]}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>清空搜索</Text>
+                </Pressable>
+              )}
+              {activeFilterCount > 0 && (
+                <Pressable
+                  onPress={handleResetFilters}
+                  style={[
+                    styles.emptyResetBtn,
+                    { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                  ]}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>重置筛选条件</Text>
+                </Pressable>
+              )}
+            </View>
           )}
         </View>
       </GlassSurface>
     ),
-    [theme, filter, activeFilterCount, hasQuery, handleResetFilters],
+    [theme, filter, activeFilterCount, hasQuery, handleClearSearch, handleResetFilters],
   );
 
   const renderTaskRow = useCallback(

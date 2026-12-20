@@ -9,7 +9,7 @@
   --w-t-lg: calc(15.5px * var(--w-fs));
   --w-bg: rgba(14, 16, 22, var(--w-opacity));
   --w-bg-drawer: rgba(14, 16, 22, var(--w-opacity));
-  --w-bg-modal: rgba(18, 21, 29, max(var(--w-opacity), 0.9));
+  --w-bg-modal: rgba(18, 21, 29, max(var(--w-opacity), 0.78));
   --w-bg-card: rgba(255, 255, 255, 0.052);
   --w-bg-card-hover: rgba(255, 255, 255, 0.09);
   --w-bg-inset: rgba(255, 255, 255, 0.042);
@@ -19,7 +19,7 @@
   --w-divider: rgba(255, 255, 255, 0.068);
   --w-text-1: rgba(244, 246, 250, 0.95);
   --w-text-2: rgba(198, 205, 220, 0.78);
-  --w-text-3: rgba(148, 157, 176, 0.62);
+  --w-text-3: rgba(166, 177, 198, 0.78);
   --w-accent: #4c8dff;
   --w-accent-soft: rgba(76, 141, 255, 0.16);
   --w-danger: #ef5b5b;
@@ -43,7 +43,7 @@ html[data-mode="light"] {
   color-scheme: light;
   --w-bg: rgba(249, 250, 253, var(--w-opacity));
   --w-bg-drawer: rgba(249, 250, 253, var(--w-opacity));
-  --w-bg-modal: rgba(252, 253, 255, max(var(--w-opacity), 0.92));
+  --w-bg-modal: rgba(252, 253, 255, max(var(--w-opacity), 0.82));
   --w-bg-card: rgba(15, 23, 42, 0.045);
   --w-bg-card-hover: rgba(15, 23, 42, 0.082);
   --w-bg-inset: rgba(15, 23, 42, 0.038);
@@ -53,7 +53,7 @@ html[data-mode="light"] {
   --w-divider: rgba(15, 23, 42, 0.075);
   --w-text-1: rgba(17, 24, 39, 0.93);
   --w-text-2: rgba(55, 65, 81, 0.78);
-  --w-text-3: rgba(107, 114, 128, 0.72);
+  --w-text-3: rgba(71, 85, 105, 0.84);
   --w-accent: #2f6fe4;
   --w-accent-soft: rgba(47, 111, 228, 0.13);
   --w-danger: #dc3f3f;
@@ -407,6 +407,8 @@ html[data-mode="light"] .w-view-btn[aria-expanded="true"] { color: var(--w-accen
   top: 44px;
   z-index: 50;
   background: var(--w-bg-popover);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
   border: 1px solid var(--w-border);
   border-radius: 10px;
   box-shadow: var(--w-shadow);
@@ -461,7 +463,7 @@ html[data-mode="light"] .w-view-btn[aria-expanded="true"] { color: var(--w-accen
 .w-dp-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
 .w-dp-day { height: 30px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--w-text-1); font-size: 12px; font-variant-numeric: tabular-nums; cursor: pointer; }
 .w-dp-day:hover { background: var(--w-bg-card-hover); }
-.w-dp-day.is-other { color: var(--w-text-3); opacity: 0.48; }
+.w-dp-day.is-other { color: var(--w-text-3); opacity: 0.62; }
 .w-dp-day.is-today { border-color: rgba(76, 141, 255, 0.6); color: var(--w-accent); font-weight: 600; }
 .w-dp-day.active { background: var(--w-accent); color: #fff; font-weight: 600; }
 .w-dp-time-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--w-divider); }
@@ -1810,15 +1812,13 @@ html[data-mode="light"] .w-md-code-wrap { background: rgba(15, 23, 42, 0.05); }
 }
 
 .w-detail-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--w-divider); flex-shrink: 0; background: transparent; }
-.w-detail-foot-r { display: flex; align-items: center; gap: 8px; }
+.w-detail-foot-r { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; flex-wrap: wrap; }
 
 /* Commercial-Grade Full-Size Image Lightbox Window */
-body.is-lightbox-window .w-shell {
-  background: rgba(11, 13, 19, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-}
+body.is-lightbox-window .w-shell,
 html[data-mode="light"] body.is-lightbox-window .w-shell {
-  background: rgba(16, 18, 24, 0.96);
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.1);
 }
 .w-lightbox {
   position: absolute;
@@ -2027,6 +2027,7 @@ html[data-mode="light"] .w-footer { color: rgba(71, 85, 105, 0.86); }
 }
 html[data-mode="light"] .w-toast { background: rgba(25, 31, 44, 0.94); }
 .w-toast-act { border: none; background: transparent; color: var(--w-accent); font-size: var(--w-t-sm); font-weight: 600; cursor: pointer; flex-shrink: 0; }
+html[data-mode="light"] .w-toast-act { color: #7bb2ff; }
 
 /* StarHelm-Matched Task Completion Celebration: Confetti Canvas & Emerald Ripple */
 .w-confetti-canvas {
@@ -2193,13 +2194,13 @@ body.is-dispatch-window .w-body-split { display: none !important; }
   padding: 16px 18px 13px;
   gap: 12px;
   border-radius: 16px;
-  background: rgba(16, 20, 30, max(var(--w-opacity), 0.92));
+  background: rgba(16, 20, 30, max(var(--w-opacity), 0.78));
   border: 1px solid rgba(139, 92, 246, 0.48);
   box-shadow: var(--w-glass-sheen), 0 22px 58px rgba(0, 0, 0, 0.58);
   animation: wDispatchFadeIn 0.15s ease;
 }
 html[data-mode="light"] .w-dispatch-card {
-  background: rgba(249, 250, 253, max(var(--w-opacity), 0.94));
+  background: rgba(249, 250, 253, max(var(--w-opacity), 0.82));
   border-color: rgba(109, 40, 217, 0.32);
   box-shadow: var(--w-glass-sheen), 0 20px 48px rgba(15, 23, 42, 0.22);
 }
@@ -2417,14 +2418,14 @@ html[data-mode="light"] .w-dispatch-result-card { color: #059669; }
   padding: 15px 18px 14px;
   gap: 10px;
   border-radius: 16px;
-  background: rgba(16, 20, 30, max(var(--w-opacity), 0.94));
+  background: rgba(16, 20, 30, max(var(--w-opacity), 0.78));
   border: 1px solid rgba(139, 92, 246, 0.44);
   box-shadow: var(--w-glass-sheen), 0 22px 58px rgba(0, 0, 0, 0.58);
   animation: wDispatchFadeIn 0.14s ease;
   overflow: hidden;
 }
 html[data-mode="light"] .w-pf-card {
-  background: rgba(249, 250, 253, max(var(--w-opacity), 0.96));
+  background: rgba(249, 250, 253, max(var(--w-opacity), 0.82));
   border-color: rgba(109, 40, 217, 0.30);
   box-shadow: var(--w-glass-sheen), 0 20px 48px rgba(15, 23, 42, 0.20);
 }
@@ -2647,12 +2648,14 @@ html[data-mode="light"] .w-pf-card.is-drop-over {
   flex-direction: column;
   border-radius: 10px;
   border: 1px solid rgba(139, 92, 246, 0.52);
-  background: #141824;
+  background: var(--w-bg-popover);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
   overflow: hidden;
 }
 html[data-mode="light"] .w-pf-slash-menu {
-  background: #ffffff;
+  background: var(--w-bg-popover);
   border-color: rgba(99, 102, 241, 0.38);
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
 }
@@ -3150,6 +3153,8 @@ html[data-mode="light"] .w-pf-remote-strip {
 
 .w-detail-host-sel {
   height: 28px;
+  flex: 1 1 90px;
+  min-width: 84px;
   max-width: 210px;
   padding: 0 24px 0 9px;
   overflow: hidden;

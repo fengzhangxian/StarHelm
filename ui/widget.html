@@ -228,11 +228,11 @@
       </div>
 
       <div class="w-modal-body" id="wCreateBody">
-        <input type="text" class="w-create-title-input" id="wQuickTitle" placeholder="任务标题（支持输入「明天 15:00」「!!」，可直接 Ctrl+V 粘贴截图/文件）" autocomplete="off" />
+        <input type="text" class="w-create-title-input" id="wQuickTitle" placeholder="任务标题（支持「明天 15:00」「!!」）" autocomplete="off" />
 
         <div class="w-create-editor-area" id="wCreateEditorArea">
           <div class="w-create-edit-pane" id="wCreateEditPane">
-            <textarea class="w-quick-desc" id="wQuickDesc" spellcheck="false" placeholder="支持 Markdown（标题、列表、代码块、表格、引用），可直接 Ctrl+V 粘贴截图或拖入文件（Ctrl+Enter 快速提交）…"></textarea>
+            <textarea class="w-quick-desc" id="wQuickDesc" spellcheck="false" placeholder="支持 Markdown、粘贴截图或拖入文件（Ctrl+Enter 提交）"></textarea>
           </div>
           <div class="w-create-preview-pane" id="wCreatePreviewPane" hidden></div>
         </div>
@@ -428,7 +428,7 @@
               <textarea class="w-pf-ta w-pf-mini-ta" id="wPfTplText" rows="2" spellcheck="false" placeholder="指令正文（自动带入当前输入框内容，支持多行）..."></textarea>
             </div>
             <div class="w-pf-note-wrap">
-              <textarea class="w-pf-ta" id="wPfNote" spellcheck="false" placeholder="输入 / 呼出指令模板与本地技能，或补充排查入口、边界约束与验收口径，支持 Ctrl+V 粘贴截图/文件（Ctrl+Enter 启动）"></textarea>
+              <textarea class="w-pf-ta" id="wPfNote" spellcheck="false" placeholder="输入 / 呼出模板与技能，或补充说明、粘贴截图（Ctrl+Enter 启动）"></textarea>
             </div>
             <div class="w-pf-inline-card" id="wPfTextAttachRow" hidden>
               <div class="w-pf-inline-top">

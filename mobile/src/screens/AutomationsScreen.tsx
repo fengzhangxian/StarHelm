@@ -102,6 +102,34 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
   const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
   const [enablingTplId, setEnablingTplId] = useState<string | null>(null);
   const [editorAISeed, setEditorAISeed] = useState('');
+  const [initialLoading, setInitialLoading] = useState(
+    () => online && !unsupportedByHost && rules.length === 0 && runs.length === 0 && templates.length === 0,
+  );
+  const wasRefreshingRef = useRef(refreshing);
+
+  useEffect(() => {
+    if (!initialLoading) return;
+    if (
+      !online ||
+      unsupportedByHost ||
+      rules.length > 0 ||
+      runs.length > 0 ||
+      templates.length > 0 ||
+      (wasRefreshingRef.current && !refreshing)
+    ) {
+      setInitialLoading(false);
+      return;
+    }
+    const timer = setTimeout(() => setInitialLoading(false), 1200);
+    return () => clearTimeout(timer);
+  }, [initialLoading, online, unsupportedByHost, rules.length, runs.length, templates.length, refreshing]);
+
+  useEffect(() => {
+    wasRefreshingRef.current = refreshing;
+  }, [refreshing]);
+
+  const isLoadingRules = (refreshing || initialLoading) && rules.length === 0 && online && !unsupportedByHost;
+  const isLoadingRuns = (refreshing || initialLoading) && runs.length === 0 && online && !unsupportedByHost;
 
   useEffect(() => {
     if (!unsupportedByHost && pendingAISeed && pendingAISeed.trim()) {
@@ -320,33 +348,56 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
           ListEmptyComponent={
             <GlassSurface theme={theme} radius={RADIUS.lg} style={styles.emptyCard}>
               <View style={styles.emptyInner}>
-                <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
-                  <Ionicons name="flash-outline" size={24} color={theme.accent} />
-                </View>
-                <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>
-                  还没有自动化规则
-                </Text>
-                {!unsupportedByHost && (
-                  <View style={styles.emptyBtns}>
-                    <GlassButton
-                      theme={theme}
-                      variant="glass"
-                      size="sm"
-                      icon="sparkles-outline"
-                      label="从预设模板启用"
-                      disabled={!online}
-                      onPress={() => setTemplatesOpen(true)}
-                    />
-                    <GlassButton
-                      theme={theme}
-                      variant="primary"
-                      size="sm"
-                      icon="add"
-                      label="新建规则"
-                      disabled={!online}
-                      onPress={handleOpenNew}
-                    />
-                  </View>
+                {isLoadingRules ? (
+                  <>
+                    <GlassSpinner theme={theme} size={22} />
+                    <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>
+                      正在加载自动化规则…
+                    </Text>
+                  </>
+                ) : !online ? (
+                  <>
+                    <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                      <Ionicons name="cloud-offline-outline" size={24} color={theme.text3} />
+                    </View>
+                    <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>
+                      当前离线，暂无法加载自动化规则
+                    </Text>
+                    <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 18 }}>
+                      连接到桌面端后将自动同步规则，并支持新建或手动运行
+                    </Text>
+                  </>
+                ) : (
+                  <>
+                    <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                      <Ionicons name="flash-outline" size={24} color={theme.accent} />
+                    </View>
+                    <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700' }}>
+                      还没有自动化规则
+                    </Text>
+                    {!unsupportedByHost && (
+                      <View style={styles.emptyBtns}>
+                        <GlassButton
+                          theme={theme}
+                          variant="glass"
+                          size="sm"
+                          icon="sparkles-outline"
+                          label="从预设模板启用"
+                          disabled={!online}
+                          onPress={() => setTemplatesOpen(true)}
+                        />
+                        <GlassButton
+                          theme={theme}
+                          variant="primary"
+                          size="sm"
+                          icon="add"
+                          label="新建规则"
+                          disabled={!online}
+                          onPress={handleOpenNew}
+                        />
+                      </View>
+                    )}
+                  </>
                 )}
               </View>
             </GlassSurface>
@@ -611,10 +662,52 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
             ListEmptyComponent={
               <GlassSurface theme={theme} radius={RADIUS.lg} style={styles.emptyCard}>
                 <View style={styles.emptyInner}>
-                  <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
-                    <Ionicons name="receipt-outline" size={24} color={theme.text3} />
-                  </View>
-                  <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>暂无执行记录</Text>
+                  {isLoadingRuns ? (
+                    <>
+                      <GlassSpinner theme={theme} size={22} />
+                      <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>
+                        正在加载执行记录…
+                      </Text>
+                    </>
+                  ) : !online && runs.length === 0 ? (
+                    <>
+                      <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                        <Ionicons name="cloud-offline-outline" size={24} color={theme.text3} />
+                      </View>
+                      <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>
+                        当前离线，暂无本地执行记录
+                      </Text>
+                      <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', lineHeight: 18 }}>
+                        连接到桌面端后将自动同步执行记录
+                      </Text>
+                    </>
+                  ) : runsRuleFilter !== 'all' ? (
+                    <>
+                      <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                        <Ionicons name="receipt-outline" size={24} color={theme.text3} />
+                      </View>
+                      <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>
+                        当前规则暂无执行记录
+                      </Text>
+                      <GlassButton
+                        theme={theme}
+                        variant="glass"
+                        size="sm"
+                        label="查看全部记录"
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setRunsRuleFilter('all');
+                        }}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <View style={[styles.emptyIcon, { backgroundColor: theme.sub }]}>
+                        <Ionicons name="receipt-outline" size={24} color={theme.text3} />
+                      </View>
+                      <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>暂无执行记录</Text>
+                    </>
+                  )}
                 </View>
               </GlassSurface>
             }

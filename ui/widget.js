@@ -858,6 +858,27 @@
     return [selfItem, ...remotes];
   }
 
+  function isRemoteHostDispatchReady(host) {
+    return !Array.isArray(host?.readyStations)
+      || host.readyStations.length === 0
+      || host.readyStations.some(s => s && s.ready !== false);
+  }
+
+  function canDispatchTask(task, opts = {}) {
+    if (!task || isDoneTask(task) || task.st !== 'inbox') return false;
+    const hosts = Array.isArray(opts.hosts) ? opts.hosts : getWidgetDispatchHosts();
+    const onlineRemoteHosts = hosts.filter(h => !h.isSelf && h.reachable);
+    const targetHostId = String(opts.targetHostId || '').trim();
+    const curRemoteHostObj = targetHostId
+      ? onlineRemoteHosts.find(h => h.hostId === targetHostId)
+      : null;
+    return Boolean(
+      curRemoteHostObj
+        ? isRemoteHostDispatchReady(curRemoteHostObj)
+        : (state.defaultStationId || onlineRemoteHosts.some(isRemoteHostDispatchReady))
+    );
+  }
+
   function getWidgetRemoteHostBadgeInfo(t) {
     if (!t) return null;
     const selfId = getWidgetSelfHostId('');
@@ -2450,16 +2471,14 @@
       curDetailHostId = '';
       state.detailTargetHostId = '';
     }
-    const remoteHostHasStation = h => !Array.isArray(h?.readyStations) || h.readyStations.length === 0 || h.readyStations.some(s => s && s.ready !== false);
     if (!curDetailHostId && !state.defaultStationId) {
-      const firstReadyRemote = onlineRemoteHosts.find(remoteHostHasStation);
+      const firstReadyRemote = onlineRemoteHosts.find(isRemoteHostDispatchReady);
       if (firstReadyRemote) {
         curDetailHostId = firstReadyRemote.hostId;
         state.detailTargetHostId = firstReadyRemote.hostId;
       }
     }
-    const curRemoteHostObj = curDetailHostId ? onlineRemoteHosts.find(h => h.hostId === curDetailHostId) : null;
-    const canDispatch = !done && t.st === 'inbox' && Boolean(curRemoteHostObj ? remoteHostHasStation(curRemoteHostObj) : (state.defaultStationId || onlineRemoteHosts.some(remoteHostHasStation)));
+    const canDispatch = canDispatchTask(t, { hosts: detailHosts, targetHostId: curDetailHostId });
     const detailHostSelHtml = (canDispatch && onlineRemoteHosts.length > 0) ? `
       <select id="wDetailHostSel" class="w-detail-host-sel" title="选择派发执行主机" aria-label="选择执行主机">
         ${detailHosts.map(h => {
@@ -3386,8 +3405,14 @@
   }
 
   async function dispatchTaskToDefault(taskId, targetHostId = '') {
-    const cleanHost = String(targetHostId || '').trim();
+    let cleanHost = String(targetHostId || '').trim();
     let stationId = state.defaultStationId;
+    if (!cleanHost && !stationId) {
+      const firstReadyRemote = getWidgetDispatchHosts()
+        .filter(h => !h.isSelf && h.reachable)
+        .find(isRemoteHostDispatchReady);
+      if (firstReadyRemote) cleanHost = firstReadyRemote.hostId;
+    }
     if (cleanHost) {
       const hosts = getWidgetDispatchHosts();
       const targetHost = hosts.find(h => !h.isSelf && h.hostId === cleanHost && h.reachable) || null;
@@ -3844,7 +3869,7 @@
       <div class="w-menu-div"></div>
       <button type="button" class="w-menu-item" data-ctx-act="detail"><span>展开详情描述</span></button>
       <button type="button" class="w-menu-item" data-ctx-act="pin"><span>${task.pinned ? '取消置顶' : '置顶任务'}</span></button>
-      ${!isDone && task.st === 'inbox' && state.defaultStationId ? '<button type="button" class="w-menu-item" data-ctx-act="dispatch"><span>派给 AI 执行</span></button>' : ''}
+      ${canDispatchTask(task) ? '<button type="button" class="w-menu-item" data-ctx-act="dispatch"><span>派给 AI 执行</span></button>' : ''}
       <button type="button" class="w-menu-item" data-ctx-act="toggle"><span>${isDone ? '恢复为未完成' : '标记已完成'}</span></button>
       <button type="button" class="w-menu-item" data-ctx-act="shelve"><span>${isShelved ? '取消搁置' : '搁置任务'}</span></button>
       <button type="button" class="w-menu-item" data-ctx-act="archive"><span>归档任务</span></button>
@@ -3898,7 +3923,7 @@
     const linkUrl = linkEl ? (linkEl.getAttribute('href') || linkEl.dataset.openUrl || '') : '';
     const imgEl = e.target.closest('[data-inline-img-url], [data-lb-src]');
     const isDone = t ? isDoneTask(t) : false;
-    const canDispatch = t && !isDone && t.st === 'inbox' && state.defaultStationId;
+    const canDispatch = canDispatchTask(t, { targetHostId: state.detailTargetHostId });
     const extra = [];
     if (selText) extra.push(`<button type="button" class="w-menu-item" data-ctx-act="copy-selection"><span>复制选中文本</span></button>`);
     if (linkUrl) {
@@ -4456,8 +4481,13 @@
     if (e.target.closest('[data-dp-ok]')) {
       const rawTime = ($('#wDpTimeInput')?.value || '').trim();
       let cleanTime = '';
-      const tm = rawTime.match(/^(\d{1,2}):(\d{2})$/);
-      if (tm && Number(tm[1]) <= 23 && Number(tm[2]) <= 59) {
+      if (rawTime) {
+        const tm = rawTime.match(/^(\d{1,2}):(\d{2})$/);
+        if (!tm || Number(tm[1]) > 23 || Number(tm[2]) > 59) {
+          showToast('时间格式应为 HH:MM，例如 18:30');
+          $('#wDpTimeInput')?.focus();
+          return;
+        }
         cleanTime = `${pad2(Number(tm[1]))}:${pad2(Number(tm[2]))}`;
       }
       applyDatePickerValue(cleanTime ? `${state.dpSelectedYMD} ${cleanTime}` : state.dpSelectedYMD);
@@ -5169,12 +5199,6 @@
     $('#wPfTitle').textContent = isMulti
       ? `批量派发 ${pf.tasks.length} 项任务 → ${st.name}`
       : `派发前补充信息 → ${st.name}`;
-    const pfSubEl = $('#wPfSub');
-    if (pfSubEl) {
-      pfSubEl.textContent = showCodeEnv
-        ? '可补充说明、输入 / 呼出技能与模板、附加参考文件，或确认工作目录与执行参数后启动'
-        : '可补充背景说明、套用快捷模板或附加参考文件，确认后立即启动';
-    }
 
     const hiddenUnreadyNoteHTML = hiddenUnreadyStations.length > 0
       ? `<span class="w-pf-bay-unready-note" style="font-size:11px;color:var(--w-text-3);padding:0 4px;white-space:nowrap;" title="${esc(hiddenUnreadyStations.map(s => `${s.name}${s.reason ? `（${s.reason}）` : ''}`).join('、'))}">+${hiddenUnreadyStations.length} 个工位未就绪</span>`
@@ -5930,6 +5954,12 @@
     });
     $('#wPfSchedCustom')?.addEventListener('click', e => {
       e.stopPropagation();
+      const pop = $('#wDatePopover');
+      if (pop && !pop.hidden && state.dpTarget === 'pf-sched') {
+        pop.hidden = true;
+        state.dpTarget = null;
+        return;
+      }
       const btn = e.currentTarget;
       openDatePickerPopover(btn, 'pf-sched', String(btn?.dataset.val || '').trim());
     });
@@ -7827,8 +7857,9 @@
         } else if (act === 'open') {
           await callBackend('focusMainTask', { taskId: task.id });
         } else if (act === 'dispatch') {
-          if (await dispatchTaskToDefault(task.id)) {
-            showToast('已派发给 AI 执行');
+          const res = await dispatchTaskToDefault(task.id);
+          if (res) {
+            showToast(res?.remoteHostName ? `已派发到「${res.remoteHostName}」执行` : '已派发给 AI 执行');
             await refreshState(false);
           }
         } else if (act === 'toggle') {
@@ -8669,7 +8700,7 @@
 
   document.addEventListener('pointerdown', e => {
     const insidePopover = e.target.closest('.w-popover');
-    const insideTrigger = e.target.closest('#wViewBtn, #wMoreBtn, #wCalMonthBtn, #wQuickDatePickBtn, #wQuickStartPickBtn, #wDetailDatePickBtn, #wDetailStartPickBtn');
+    const insideTrigger = e.target.closest('#wViewBtn, #wMoreBtn, #wCalMonthBtn, #wQuickDatePickBtn, #wQuickStartPickBtn, #wDetailDatePickBtn, #wDetailStartPickBtn, #wPfSchedCustom');
     if (!insidePopover && !insideTrigger) closePopovers();
   }, true);
 

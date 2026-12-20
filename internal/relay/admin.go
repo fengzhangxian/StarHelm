@@ -1706,8 +1706,16 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 	e.closeWALFileLocked()
 	e.clearListCacheLocked()
 	e.knownDirs = nil
-	if err := os.RemoveAll(st.spaceDir(spaceID)); err != nil {
-		return err
+	var rmErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		rmErr = os.RemoveAll(st.spaceDir(spaceID))
+		if rmErr == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if rmErr != nil {
+		return rmErr
 	}
 	if err := os.Remove(st.spaceAdminMetaPath(spaceID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

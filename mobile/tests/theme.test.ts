@@ -121,9 +121,11 @@ describe('Mobile 24-theme curated library', () => {
         assert.ok(bAlpha >= 0.05 && bAlpha <= 0.06, `${id} dark border alpha ${bAlpha}`);
         assert.equal(t.accentFg, '#0E1117', `${id} dark accentFg should be dark ink`);
       } else {
-        assert.ok(gbAlpha >= 0.075 && gbAlpha <= 0.088, `${id} light glassBorder alpha ${gbAlpha}`);
-        assert.ok(bAlpha >= 0.055 && bAlpha <= 0.068, `${id} light border alpha ${bAlpha}`);
+        assert.ok(gbAlpha >= 0.14 && gbAlpha <= 0.16, `${id} light glassBorder alpha ${gbAlpha}`);
+        assert.ok(bAlpha >= 0.11 && bAlpha <= 0.13, `${id} light border alpha ${bAlpha}`);
         assert.equal(t.accentFg, '#FFFFFF', `${id} light accentFg should be white`);
+        assert.ok(contrastRatio(t.ok, t.bg) >= 4.5, `${id} light ok contrast < 4.5`);
+        assert.ok(contrastRatio(t.warn, t.bg) >= 4.5, `${id} light warn contrast < 4.5`);
       }
     }
   });

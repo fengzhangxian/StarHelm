@@ -12,7 +12,7 @@
   --border-strong: rgba(255, 255, 255, 0.14);
   --text: #F1F5F9;
   --text-secondary: #94A3B8;
-  --text-muted: #64748B;
+  --text-muted: #8494AA;
 
   /* Single Locked Brand Accent: StarHelm Electric Blue */
   --accent: #3B82F6;
@@ -583,6 +583,9 @@ html[data-theme="light"] .login-screen {
   background: var(--warn);
   border-color: var(--warn);
   color: #090B10;
+}
+html[data-theme="light"] .btn-warn-ghost:hover:not(:disabled) {
+  color: #FFFFFF;
 }
 
 .btn-sm { height: 34px; padding: 0 12px; font-size: 12.5px; }
@@ -1828,6 +1831,19 @@ html[data-theme="light"] .topbar {
   gap: 12px;
   flex-shrink: 0;
 }
+.drawer-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.drawer-actions:empty { display: none; }
 .drawer-title-group { min-width: 0; }
 .drawer-title { margin: 0; font-size: 16px; font-weight: 650; }
 .drawer-subtitle {
@@ -1838,6 +1854,12 @@ html[data-theme="light"] .topbar {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.load-more-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px 0 4px;
 }
 .drawer-body {
   flex: 1;
@@ -2013,4 +2035,6 @@ html[data-theme="light"] .topbar {
   .invite-form-grid .col-span-4, .invite-form-grid .col-span-3 { grid-column: span 12; }
   .search-box { width: 100%; }
   .user-meta { display: none; }
+  .drawer-header { flex-wrap: wrap; }
+  .drawer-header-right { width: 100%; justify-content: flex-end; }
 }

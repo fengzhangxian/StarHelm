@@ -4,6 +4,7 @@ import {
   Animated,
   BackHandler,
   Easing,
+  KeyboardAvoidingView,
   Linking,
   Platform,
   Pressable,
@@ -720,10 +721,16 @@ export function SettingsScreen({
           </View>
         </View>
 
-        <ScrollView
-          contentContainerStyle={[styles.body, { paddingBottom: 32 + insets.bottom }]}
-          showsVerticalScrollIndicator={false}
+        <KeyboardAvoidingView
+          style={{ flex: 1 }}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
         >
+          <ScrollView
+            contentContainerStyle={[styles.body, { paddingBottom: 24 }]}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
           {activeSubpage === 'connection' && (
             <>
               <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
@@ -1681,7 +1688,8 @@ export function SettingsScreen({
               </View>
             </GlassSurface>
           )}
-        </ScrollView>
+          </ScrollView>
+        </KeyboardAvoidingView>
       </Animated.View>
     );
   }
@@ -1716,7 +1724,8 @@ export function SettingsScreen({
       </View>
 
       <ScrollView
-        contentContainerStyle={[styles.body, { paddingBottom: 136 + insets.bottom }]}
+        contentContainerStyle={[styles.body, { paddingBottom: 96 }]}
+        keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
         {searchQuery.trim().length > 0 ? (
