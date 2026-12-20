@@ -2279,6 +2279,7 @@
       const target = e.target;
       if (!target.closest?.('#chatStudio, #chatDrawerLayer')) return;
       if (target.matches('[data-chat-search]')) {
+        if (isImeBusy(e)) return;
         S.search = target.value || '';
         updateSessionListInPlace();
         return;
@@ -2319,9 +2320,19 @@
       }
     });
 
+    document.addEventListener('compositionend', e => {
+      const target = e.target;
+      if (!target?.closest?.('#chatStudio, #chatDrawerLayer')) return;
+      if (target.matches('[data-chat-search]')) {
+        S.search = target.value || '';
+        updateSessionListInPlace();
+      }
+    });
+
     document.addEventListener('keydown', async e => {
       // Global Ctrl+/ shortcut toggles the Slide-Over AI Chat Drawer from anywhere
       if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+        if (isImeBusy(e) || Boolean(C()?.getTopOpenModal?.())) return;
         e.preventDefault();
         toggleDrawer();
         return;

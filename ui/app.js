@@ -1022,7 +1022,17 @@
     if (!ui.imeComposing) return;
     ui.imeComposing = false;
     if (e?.type === 'compositionend') {
-      syncComposerInput(e.target || document.activeElement);
+      const target = e.target || document.activeElement;
+      syncComposerInput(target);
+      if (target?.id === 'sbSearch') {
+        const val = target.value || '';
+        if ($('#btnClearSbSearch')) $('#btnClearSbSearch').style.display = val ? 'inline-flex' : 'none';
+        clearTimeout(ui.sbSearchTimer);
+        ui.sbSearchTimer = 0;
+        ui.searchQuery = val;
+        if (ui.srcFilter === 'smart' && val.trim()) ui.smartPickerOpen = true;
+        renderSidebar();
+      }
     }
     flushDeferredRenderIfIdle();
   };
@@ -26488,6 +26498,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       refreshToolbarActiveStates();
     }
     if (e.target.id === 'sbSearch') {
+      if (e.isComposing || ui.imeComposing) return;
       const val = e.target.value;
       if ($('#btnClearSbSearch')) $('#btnClearSbSearch').style.display = val ? 'inline-flex' : 'none';
       clearTimeout(ui.sbSearchTimer);
@@ -30793,13 +30804,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (topModal && topModal.id !== 'cmdModal') return;
       e.preventDefault();
       const cmdEl = $('#cmdModal');
       if (cmdEl?.classList.contains('open')) closeModalLayer(cmdEl);
       else $('#openCmd')?.click();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === ',') { e.preventDefault(); openSettingsModal(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      if (topModal) return;
+      e.preventDefault();
+      openSettingsModal();
+      return;
+    }
     const inField = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable);
     const anyModal = document.querySelector('.modal-layer.open') || ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open');
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f' && !anyModal) {
@@ -30820,7 +30837,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'n') {
-      if (!topModal || topModal.id !== 'quickCaptureModal') {
+      if (!topModal) {
         e.preventDefault();
         window.StarHelmSmart?.openQuickCapture?.();
         return;

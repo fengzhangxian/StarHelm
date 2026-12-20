@@ -956,7 +956,15 @@
 
     inp.value = '';
     inp.placeholder = '输入命令、任务标题，或任意报错/文件名/评论关键词…';
-    inp.oninput = () => {
+    inp.oninput = (e) => {
+      if (e.isComposing || S.imeComposing) return;
+      S.cmdQuery = inp.value;
+      S.cmdActiveIdx = 0;
+      renderEnhancedCmdList();
+      scheduleGlobalSearch();
+    };
+    inp.oncompositionend = () => {
+      S.imeComposing = false;
       S.cmdQuery = inp.value;
       S.cmdActiveIdx = 0;
       renderEnhancedCmdList();
@@ -10089,6 +10097,7 @@
       return;
     }
     if (t.matches('[data-sm-split-repo-search]')) {
+      if (e.isComposing || S.imeComposing) return;
       S.splitRepoSearch = t.value;
       rerenderSplitRepoGrid();
       return;

@@ -631,6 +631,8 @@ export function TaskDetailScreen({
       setCommentInput('');
       setReplyTarget(null);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } catch {
+      /* Alert already shown by parent; preserve draft input */
     } finally {
       if (lastTaskIdRef.current !== startedTaskId) return;
       setCommentSubmitting(false);
@@ -648,6 +650,8 @@ export function TaskDetailScreen({
       setEditingCommentId(null);
       setEditingCommentText('');
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } catch {
+      /* Alert already shown by parent; preserve draft input */
     } finally {
       if (lastTaskIdRef.current !== startedTaskId) return;
       setSavingCommentEdit(false);

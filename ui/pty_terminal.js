@@ -316,7 +316,8 @@
           return false;
         }
         // On macOS, Cmd+C without selection must not send SIGINT; only Ctrl+C interrupts.
-        if (ev.metaKey && !ev.ctrlKey) return false;
+        // Also never send SIGINT on Ctrl+Shift+C (standard terminal copy shortcut) when nothing is selected.
+        if ((ev.metaKey && !ev.ctrlKey) || ev.shiftKey) return false;
         return true; // let xterm send \x03 SIGINT
       }
       if (ctrlOrMeta && !ev.altKey && (ev.key === 'v' || ev.key === 'V')) {
@@ -340,7 +341,7 @@
         }
       } else if (entry.live) {
         readClipboardText().then((txt) => {
-          if (txt) entry.term.paste(txt);
+          if (txt && entry.live && entry.opened && entry.hostEl?.isConnected) entry.term.paste(txt);
         }).catch(() => {});
       }
     });

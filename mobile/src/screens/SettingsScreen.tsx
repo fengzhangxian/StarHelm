@@ -1187,14 +1187,18 @@ export function SettingsScreen({
                     icon="notifications-outline"
                     label="发送本机测试提醒"
                     onPress={async () => {
-                      const ok = await triggerLocalAlertNotification({
-                        title: '星舵测试提醒',
-                        body: '通知横幅、提示音与震动已正常工作',
-                        prefs: notifPrefs,
-                        ignoreDnd: true,
-                      });
-                      if (!ok) {
-                        Alert.alert('未获得通知权限', '请在系统设置中允许星舵发送通知与提示音。');
+                      try {
+                        const ok = await triggerLocalAlertNotification({
+                          title: '星舵测试提醒',
+                          body: '通知横幅、提示音与震动已正常工作',
+                          prefs: notifPrefs,
+                          ignoreDnd: true,
+                        });
+                        if (!ok) {
+                          Alert.alert('未获得通知权限', '请在系统设置中允许星舵发送通知与提示音。');
+                        }
+                      } catch (e) {
+                        Alert.alert('测试提醒失败', e instanceof Error ? e.message : String(e));
                       }
                     }}
                   />

@@ -679,6 +679,9 @@ export default function App() {
   const taskScreenRemoteNoticeRef = useRef(taskScreenRemoteNotice);
   taskScreenRemoteNoticeRef.current = taskScreenRemoteNotice;
   const [loadingScreen, setLoadingScreen] = useState(false);
+  useEffect(() => {
+    setLoadingScreen(false);
+  }, [selectedTask?.id]);
   const [dispatchTargets, setDispatchTargets] = useState<MobileTaskSummary[]>([]);
   const [dispatchStationId, setDispatchStationId] = useState<string | undefined>(undefined);
   const [cpSheetOpen, setCpSheetOpen] = useState(false);
@@ -4708,7 +4711,17 @@ export default function App() {
             busy={busy}
             onBack={handleCloseTaskDetail}
             onLoadScreen={async () => {
-              if (!clientRef.current) return;
+              const taskId = selectedTask.id;
+              if (!clientRef.current || connStateRef.current !== 'connected') {
+                if (selectedTaskIdRef.current === taskId) {
+                  setLoadingScreen(false);
+                  applyTaskScreenResponse(taskId, {
+                    remoteReachable: false,
+                    remoteError: '当前处于离线状态，恢复连接后可查看实时终端',
+                  });
+                }
+                return;
+              }
               setLoadingScreen(true);
               try {
                 const res = await callSpaceRouted<{
@@ -4718,12 +4731,22 @@ export default function App() {
                   remoteHostName?: string;
                 }>(
                   'mobile.getTaskScreen',
-                  { taskId: selectedTask.id },
+                  { taskId },
                   { task: selectedTask },
                 );
-                applyTaskScreenResponse(selectedTask.id, res, { allowEmptyScreen: true });
+                if (selectedTaskIdRef.current !== taskId) return;
+                applyTaskScreenResponse(taskId, res, { allowEmptyScreen: true });
+              } catch (e) {
+                if (selectedTaskIdRef.current === taskId) {
+                  applyTaskScreenResponse(taskId, {
+                    remoteReachable: false,
+                    remoteError: e instanceof Error ? e.message : String(e),
+                  });
+                }
               } finally {
-                setLoadingScreen(false);
+                if (selectedTaskIdRef.current === taskId) {
+                  setLoadingScreen(false);
+                }
               }
             }}
             handoffAvailable={handoffAvailable}
