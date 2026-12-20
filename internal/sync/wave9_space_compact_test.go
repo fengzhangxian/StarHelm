@@ -210,3 +210,132 @@ func TestWave9ProactiveSpacePressureCompactionInSyncOnce(t *testing.T) {
 		t.Fatalf("expected space-pressure SyncOnce to sweep orphan blob >72h old, got err=%v", err)
 	}
 }
+
+func TestWave10CompletedAtArchivalBlobRetentionAndReclaim(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	oldCompleted := now.Add(-30 * 24 * time.Hour)
+	recentCompleted := now.Add(-2 * 24 * time.Hour)
+	zeroTime := time.Time{}
+
+	// 1. Direct unit checks on isTaskBlobRetentionActive.
+	// Months-old CompletedAt with recently bumped UpdatedAt (e.g. CRDT backfill) MUST NOT retain blobs!
+	if isTaskBlobRetentionActive(domain.Task{
+		Status:      domain.StatusDone,
+		CompletedAt: &oldCompleted,
+		UpdatedAt:   now.Add(-5 * time.Minute),
+		CreatedAt:   now.Add(-45 * 24 * time.Hour),
+	}, now) {
+		t.Fatalf("expected StatusDone task with CompletedAt 30d ago and fresh UpdatedAt to NOT retain blobs")
+	}
+
+	// Task completed 2 days ago (< 7d) MUST still retain blobs.
+	if !isTaskBlobRetentionActive(domain.Task{
+		Status:      domain.StatusDone,
+		CompletedAt: &recentCompleted,
+		UpdatedAt:   now.Add(-1 * time.Minute),
+		CreatedAt:   now.Add(-20 * 24 * time.Hour),
+	}, now) {
+		t.Fatalf("expected StatusDone task with CompletedAt 2d ago to retain blobs")
+	}
+
+	// Fallback when CompletedAt is nil: use UpdatedAt.
+	if isTaskBlobRetentionActive(domain.Task{
+		Status:      domain.StatusDone,
+		CompletedAt: nil,
+		UpdatedAt:   now.Add(-10 * 24 * time.Hour),
+		CreatedAt:   now.Add(-20 * 24 * time.Hour),
+	}, now) {
+		t.Fatalf("expected StatusDone task with nil CompletedAt and UpdatedAt 10d ago to NOT retain blobs")
+	}
+	if !isTaskBlobRetentionActive(domain.Task{
+		Status:      domain.StatusDone,
+		CompletedAt: nil,
+		UpdatedAt:   now.Add(-2 * 24 * time.Hour),
+		CreatedAt:   now.Add(-20 * 24 * time.Hour),
+	}, now) {
+		t.Fatalf("expected StatusDone task with nil CompletedAt and UpdatedAt 2d ago to retain blobs")
+	}
+
+	// Fallback when CompletedAt is zero and UpdatedAt is zero: use CreatedAt.
+	if isTaskBlobRetentionActive(domain.Task{
+		Status:      domain.StatusDone,
+		CompletedAt: &zeroTime,
+		CreatedAt:   now.Add(-10 * 24 * time.Hour),
+	}, now) {
+		t.Fatalf("expected StatusDone task with zero CompletedAt/UpdatedAt and CreatedAt 10d ago to NOT retain blobs")
+	}
+
+	// 2. Integration check with Engine.reclaimArchivedTaskBlobs on store tasks.
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	eng := NewEngine(EngineOptions{
+		Store:   st,
+		NowFunc: func() time.Time { return now },
+	})
+
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:               "t-old-done-bumped",
+		SyncKey:          "local:t-old-done-bumped",
+		Source:           domain.SourceLocal,
+		Title:            "Old Done Task With Bumped UpdatedAt",
+		Status:           domain.StatusDone,
+		CompletedAt:      &oldCompleted,
+		CreatedAt:        now.Add(-40 * 24 * time.Hour),
+		UpdatedAt:        now.Add(-1 * time.Minute),
+		ScreenBlobSHA256: "sha-old-screen",
+		StepsBlobSHA256:  "sha-old-steps",
+		SourceMedia: []domain.SourceMedia{
+			{ID: "m1", Name: "img.png", Kind: "image", LocalPath: "/tmp/img.png", BlobSHA256: "sha-old-media"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveTask old done: %v", err)
+	}
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:               "t-recent-done",
+		SyncKey:          "local:t-recent-done",
+		Source:           domain.SourceLocal,
+		Title:            "Recent Done Task",
+		Status:           domain.StatusDone,
+		CompletedAt:      &recentCompleted,
+		CreatedAt:        now.Add(-10 * 24 * time.Hour),
+		UpdatedAt:        now.Add(-1 * time.Minute),
+		ScreenBlobSHA256: "sha-recent-screen",
+		SourceMedia: []domain.SourceMedia{
+			{ID: "m2", Name: "img2.png", Kind: "image", LocalPath: "/tmp/img2.png", BlobSHA256: "sha-recent-media"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveTask recent done: %v", err)
+	}
+
+	reclaimed := eng.reclaimArchivedTaskBlobs(ctx)
+	if reclaimed != 1 {
+		t.Fatalf("expected exactly 1 old done task reclaimed, got %d", reclaimed)
+	}
+
+	oldAfter, err := st.GetTask(ctx, "t-old-done-bumped")
+	if err != nil {
+		t.Fatalf("GetTask old: %v", err)
+	}
+	if oldAfter.ScreenBlobSHA256 != "" || oldAfter.StepsBlobSHA256 != "" || oldAfter.SourceMedia[0].BlobSHA256 != "" {
+		t.Fatalf("expected all blob refs cleared on old done task, got screen=%q steps=%q media=%q",
+			oldAfter.ScreenBlobSHA256, oldAfter.StepsBlobSHA256, oldAfter.SourceMedia[0].BlobSHA256)
+	}
+	if oldAfter.SourceMedia[0].LocalPath != "/tmp/img.png" {
+		t.Fatalf("expected LocalPath preserved, got %q", oldAfter.SourceMedia[0].LocalPath)
+	}
+
+	recentAfter, err := st.GetTask(ctx, "t-recent-done")
+	if err != nil {
+		t.Fatalf("GetTask recent: %v", err)
+	}
+	if recentAfter.ScreenBlobSHA256 != "sha-recent-screen" || recentAfter.SourceMedia[0].BlobSHA256 != "sha-recent-media" {
+		t.Fatalf("expected recent done task blobs preserved, got screen=%q media=%q",
+			recentAfter.ScreenBlobSHA256, recentAfter.SourceMedia[0].BlobSHA256)
+	}
+}

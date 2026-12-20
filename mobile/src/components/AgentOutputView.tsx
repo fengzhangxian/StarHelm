@@ -298,6 +298,7 @@ export function AgentWorkbenchCard({
   lastScreenUpdatedAt,
   taskId,
   remoteScreenOffline = false,
+  remoteOwnerOnline = false,
   remoteScreenError,
   onRequestTerminal,
 }: {
@@ -309,6 +310,7 @@ export function AgentWorkbenchCard({
   lastScreenUpdatedAt?: number;
   taskId?: string;
   remoteScreenOffline?: boolean;
+  remoteOwnerOnline?: boolean;
   remoteScreenError?: string;
   onRequestTerminal: () => void;
 }) {
@@ -398,10 +400,16 @@ export function AgentWorkbenchCard({
             { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
           ]}
         >
-          <Ionicons name="cloud-offline-outline" size={15} color={theme.warn} />
+          <Ionicons
+            name={remoteOwnerOnline ? 'link-outline' : 'cloud-offline-outline'}
+            size={15}
+            color={theme.warn}
+          />
           <View style={{ flex: 1, gap: 2 }}>
             <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '700' }}>
-              归属电脑离线，展示最近同步快照
+              {remoteOwnerOnline
+                ? '归属电脑在线 · 未建立直连隧道（展示同步快照）'
+                : '归属电脑离线，展示最近同步快照'}
             </Text>
             {remoteScreenError ? (
               <Text style={{ color: theme.text2, fontSize: 11 }} numberOfLines={2}>
@@ -420,6 +428,7 @@ export function AgentWorkbenchCard({
           isRunning={isRunning}
           lastUpdatedAt={lastScreenUpdatedAt}
           remoteScreenOffline={remoteScreenOffline}
+          remoteOwnerOnline={remoteOwnerOnline}
           onRefresh={onRequestTerminal}
           taskId={taskId}
         />
@@ -793,6 +802,7 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   isRunning = false,
   lastUpdatedAt,
   remoteScreenOffline = false,
+  remoteOwnerOnline = false,
   onRefresh,
   taskId,
 }: {
@@ -802,6 +812,7 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   isRunning?: boolean;
   lastUpdatedAt?: number;
   remoteScreenOffline?: boolean;
+  remoteOwnerOnline?: boolean;
   onRefresh?: () => void;
   taskId?: string;
 }) {
@@ -874,7 +885,11 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
       <View style={[styles.termBar, { borderBottomColor: theme.border }]}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
           {remoteScreenOffline ? (
-            <Ionicons name="cloud-offline-outline" size={13} color={theme.warn} />
+            <Ionicons
+              name={remoteOwnerOnline ? 'link-outline' : 'cloud-offline-outline'}
+              size={13}
+              color={theme.warn}
+            />
           ) : isRunning ? (
             <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />
           ) : null}

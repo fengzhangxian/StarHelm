@@ -1930,6 +1930,7 @@
     return {
       hostId: ownerHostId,
       hostName,
+      online: peerOnline,
       peerOnline,
       connectEnabled,
       peer,
@@ -1940,15 +1941,19 @@
     const info = getRemoteOwnerInfo(task, snap);
     if (!info) return null;
     const probe = task?.id ? S.remoteScreenByTask[task.id] : null;
+    const online = Boolean(info.online ?? info.peerOnline);
+    const connectEnabled = info.connectEnabled !== false;
     const reachable = (probe && typeof probe.reachable === 'boolean')
       ? probe.reachable
-      : Boolean(info.peerOnline && info.connectEnabled);
+      : Boolean(online && connectEnabled);
     const hostName = resolveCustomHostName(info.hostId, snap, probe?.hostName || info.hostName);
     const error = String(probe?.error || '').trim();
     const isActive = task.st === 'running' || task.st === 'queued' || task.st === 'needs_me' || task.st === 'paused' || task.st === 'review';
     return {
       ...info,
       hostName,
+      online,
+      connectEnabled,
       reachable,
       error,
       isActive,
@@ -1983,11 +1988,17 @@
         </div>`;
     }
     const errTitleAttr = st.error ? ` title="${esc(st.error)}"` : '';
+    const dotHtml = st.online
+      ? '<span class="sync-remote-dot is-warn" aria-hidden="true">●</span>'
+      : '<span class="sync-remote-dot is-offline" aria-hidden="true">○</span>';
+    const headline = st.online
+      ? `「${esc(st.hostName)}」在线 · 未建立直连隧道（展示同步快照）`
+      : `「${esc(st.hostName)}」当前离线 · 展示最近同步快照`;
     return `
       <div class="sync-remote-banner-l">
-        <span class="sync-remote-dot is-offline" aria-hidden="true">○</span>
+        ${dotHtml}
         <div class="sync-remote-banner-txt">
-          <strong${errTitleAttr}>「${esc(st.hostName)}」当前离线或未开直连 · 展示最近同步快照</strong>
+          <strong${errTitleAttr}>${headline}</strong>
         </div>
       </div>
       <div class="sync-remote-banner-acts">
@@ -2020,7 +2031,7 @@
         const isTerminalSt = task.st === 'done' || task.st === 'cancelled' || task.st === 'archived';
         if (!st.reachable) {
           badge.classList.add('is-idle');
-          badge.textContent = `○ 离线快照 (${st.hostName})`;
+          badge.textContent = st.online ? `○ 同步快照 (${st.hostName})` : `○ 离线快照 (${st.hostName})`;
         } else if (isTerminalSt) {
           badge.classList.add('is-idle');
           badge.textContent = `远程快照 (${st.hostName})`;
@@ -2032,20 +2043,46 @@
           badge.textContent = `🖥 远程可续接 (${st.hostName})`;
         }
       }
+      const kbdTxt = termShell.querySelector('.term-kbd-badge span');
+      if (kbdTxt) {
+        kbdTxt.textContent = !st.reachable
+          ? (st.online ? '未开直连' : '离线')
+          : (task.st === 'running' ? '远程实时' : '远程可续接');
+      }
       const termInput = termShell.querySelector('#termCmdInput');
       if (termInput && !st.reachable) {
-        termInput.placeholder = `「${st.hostName}」当前离线或未开直连，可点击上方「接管到本机」在当前电脑继续…`;
+        termInput.placeholder = st.online
+          ? `「${st.hostName}」在线但未开启直连，升级至最新版或开启移动连接即可实时遥控，或点击上方「接管到本机」…`
+          : `「${st.hostName}」当前离线，可点击上方「接管到本机」在当前电脑继续…`;
       } else if (termInput && st.reachable) {
         termInput.placeholder = `输入消息或 / 命令，将发送到「${st.hostName}」原地继续执行…`;
+      }
+      const termSendBtn = termShell.querySelector('#btnTermCmdSend');
+      if (termSendBtn) {
+        termSendBtn.title = !st.reachable
+          ? (st.online
+              ? `「${st.hostName}」在线但未建立直连，可开启直连或点击「接管到本机」`
+              : `「${st.hostName}」当前离线，建议先点击「接管到本机」`)
+          : `将发送到「${st.hostName}」原地继续执行`;
       }
     }
     const steerInput = document.getElementById('steerInput');
     if (steerInput && core?.ui?.selectedId === taskId) {
       if (!st.reachable) {
-        steerInput.placeholder = `「${st.hostName}」当前离线或未开直连，可点击上方「接管到本机」切换至本机继续…`;
+        steerInput.placeholder = st.online
+          ? `「${st.hostName}」在线但未开启直连，升级至最新版或开启移动连接即可实时遥控，或点击上方「接管到本机」…`
+          : `「${st.hostName}」当前离线，可点击上方「接管到本机」在当前电脑继续…`;
       } else {
         steerInput.placeholder = `输入补充指令，将发送到「${st.hostName}」原地继续执行…`;
       }
+    }
+    const steerBtn = document.getElementById('btnSteer');
+    if (steerBtn && core?.ui?.selectedId === taskId) {
+      steerBtn.title = !st.reachable
+        ? (st.online
+            ? `「${st.hostName}」在线但未建立直连，可开启直连或点击「接管到本机」`
+            : `「${st.hostName}」当前离线，建议先点击「接管到本机」`)
+        : `将发送到「${st.hostName}」原地继续执行`;
     }
   }
 

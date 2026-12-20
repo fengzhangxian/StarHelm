@@ -2864,17 +2864,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isRun = t.st === 'running';
       const remoteOwner = getRemoteTaskOwnerInfo(t);
       const remoteState = remoteOwner
-        ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) })
+        ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, online: Boolean(remoteOwner.online ?? remoteOwner.peerOnline), reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) })
         : null;
-      const isRemoteOffline = Boolean(remoteState && !remoteState.reachable);
+      const isRemoteUnreachable = Boolean(remoteState && !remoteState.reachable);
       const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
       const canInteract = canInteractUnifiedTerm(t);
       const liveBadge = termShell.querySelector('.term-live-badge');
       if (liveBadge) {
-        liveBadge.classList.toggle('is-idle', !isRun || isRemoteOffline || isTerminalSt);
+        liveBadge.classList.toggle('is-idle', !isRun || isRemoteUnreachable || isTerminalSt);
         liveBadge.textContent = remoteState
-          ? (isRemoteOffline
-              ? `○ 离线快照 (${remoteState.hostName})`
+          ? (isRemoteUnreachable
+              ? (remoteState.online ? `○ 同步快照 (${remoteState.hostName})` : `○ 离线快照 (${remoteState.hostName})`)
               : (isTerminalSt
                   ? `远程快照 (${remoteState.hostName})`
                   : (isRun ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `远程快照 (${remoteState.hostName})`))))
@@ -2883,7 +2883,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const kbdTxt = termShell.querySelector('.term-kbd-badge span');
       if (kbdTxt) {
         kbdTxt.textContent = remoteState
-          ? (isRemoteOffline ? '离线' : (isRun ? '远程实时' : '远程可续接'))
+          ? (isRemoteUnreachable ? (remoteState.online ? '未开直连' : '离线') : (isRun ? '远程实时' : '远程可续接'))
           : (isRun ? '已就绪' : '可续接');
       }
       const stopBtn = termShell.querySelector('#btnTermCancelTurn');
@@ -11258,28 +11258,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     setBoundedPlainCache(ui._lastTermRenderedLines, t.id, parts.lines, 12, ui.selectedId);
     const titleLabel = `${t.bayName || t.bay || '终端'} 终端${t.repo ? ' · ' + t.repo : ''}`;
     const remoteOwner = getRemoteTaskOwnerInfo(t);
-    const remoteState = remoteOwner ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) }) : null;
-    const isRemoteOffline = Boolean(remoteState && !remoteState.reachable);
+    const remoteState = remoteOwner ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, online: Boolean(remoteOwner.online ?? remoteOwner.peerOnline), reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) }) : null;
+    const isRemoteUnreachable = Boolean(remoteState && !remoteState.reachable);
     const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
     const isOrcaTerm = t.bay === 'orca' && !!t.sessionId && !String(t.sessionId).startsWith('orca_session_id:');
     const canInteract = canInteractUnifiedTerm(t);
     const termDraft = ui.drafts['term:' + t.id] || '';
-    const liveBadgeIdle = !isRunning || isRemoteOffline || isTerminalSt;
+    const liveBadgeIdle = !isRunning || isRemoteUnreachable || isTerminalSt;
     const liveBadgeText = remoteState
-      ? (isRemoteOffline
-          ? `○ 离线快照 (${remoteState.hostName})`
+      ? (isRemoteUnreachable
+          ? (remoteState.online ? `○ 同步快照 (${remoteState.hostName})` : `○ 离线快照 (${remoteState.hostName})`)
           : (isTerminalSt
               ? `远程快照 (${remoteState.hostName})`
               : (isRunning ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `远程快照 (${remoteState.hostName})`))))
       : (isRunning ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格'));
     const termPlaceholder = remoteState
-      ? (isRemoteOffline
-          ? `「${remoteState.hostName}」当前离线或未开直连，可点击上方「接管到本机」在当前电脑继续…`
+      ? (isRemoteUnreachable
+          ? (remoteState.online
+              ? `「${remoteState.hostName}」在线但未开启直连，升级至最新版或开启移动连接即可实时遥控，或点击上方「接管到本机」…`
+              : `「${remoteState.hostName}」当前离线，可点击上方「接管到本机」在当前电脑继续…`)
           : `输入消息或 / 命令，将发送到「${remoteState.hostName}」原地继续执行…`)
       : (isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 排队 · Ctrl+Enter 立即发）' : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）');
     const termSendTitle = remoteState
-      ? (isRemoteOffline
-          ? `「${remoteState.hostName}」当前离线，建议先点击「接管到本机」`
+      ? (isRemoteUnreachable
+          ? (remoteState.online
+              ? `「${remoteState.hostName}」在线但未建立直连，可开启直连或点击「接管到本机」`
+              : `「${remoteState.hostName}」当前离线，建议先点击「接管到本机」`)
           : `将发送到「${remoteState.hostName}」原地继续执行`)
       : (isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送给智能体（Enter）');
     const leftHint = parts.hintLeft || (isRunning ? 'esc to cancel' : '? for shortcuts');
@@ -14831,10 +14835,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <button class="btn live-param-ctl" id="btnApplyRunCfg" data-apply-now="0" title="保存参数，下一轮对话或续跑生效">下轮生效</button>
                   ${canHot ? `<button class="btn sm-tpl-enable-btn live-param-ctl" id="btnHotApplyRunCfg" data-apply-now="1" title="保留会话上下文并立即按新参数重启当前轮次">立即热切</button>` : ''}
                 </div>`;
-            const remoteState = remoteOwner ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) }) : null;
+            const remoteState = remoteOwner ? (window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || { ...remoteOwner, online: Boolean(remoteOwner.online ?? remoteOwner.peerOnline), reachable: Boolean(remoteOwner.peerOnline && remoteOwner.connectEnabled) }) : null;
             const composerPh = remoteState
               ? (!remoteState.reachable
-                  ? `「${esc(remoteState.hostName)}」当前离线或未开直连，可点击上方「接管到本机」切换至本机继续…`
+                  ? (remoteState.online
+                      ? `「${esc(remoteState.hostName)}」在线但未开启直连，升级至最新版或开启移动连接即可实时遥控，或点击上方「接管到本机」…`
+                      : `「${esc(remoteState.hostName)}」当前离线，可点击上方「接管到本机」在当前电脑继续…`)
                   : `输入补充指令，将发送到「${esc(remoteState.hostName)}」原地继续执行…`)
               : isTaskQueuePreferred(t)
                 ? '补充指令（Enter 排队 · Ctrl+Enter 立即发 · Shift+Enter 换行）'
@@ -14843,7 +14849,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   : `补充指令、/ 命令或 Ctrl+V 粘贴截图（Enter 发送给 ${esc(t.bayName || '智能体')}）`);
             const steerBtnTitle = remoteState
               ? (!remoteState.reachable
-                  ? `「${remoteState.hostName}」当前离线，建议先点击「接管到本机」`
+                  ? (remoteState.online
+                      ? `「${remoteState.hostName}」在线但未建立直连，可开启直连或点击「接管到本机」`
+                      : `「${remoteState.hostName}」当前离线，建议先点击「接管到本机」`)
                   : `将发送到「${remoteState.hostName}」原地继续执行`)
               : (isTaskQueuePreferred(t) ? '立即发送 / 插队发送（Ctrl+Enter）' : '立即发送（Enter）');
             const composerHtml = (t.st === 'paused' && Boolean(t.activeCheckpoint)) ? '' : isOrcaChatSession

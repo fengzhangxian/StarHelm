@@ -11317,6 +11317,9 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .sync-remote-dot.is-online {
   color: var(--ok, #22c55e);
 }
+.sync-remote-dot.is-warn {
+  color: var(--warn, #f59e0b);
+}
 .sync-remote-dot.is-offline {
   color: var(--warn, #f59e0b);
 }

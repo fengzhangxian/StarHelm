@@ -1295,26 +1295,41 @@ export function TaskDetailScreen({
                     ) : null}
                   </View>
 
-                  {remoteScreenOffline ? (
-                    <View
-                      style={[
-                        styles.handoffToast,
-                        { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
-                      ]}
-                    >
-                      <Ionicons name="cloud-offline-outline" size={16} color={theme.warn} />
-                      <View style={{ flex: 1, gap: 2 }}>
-                        <Text style={{ color: theme.warn, fontSize: 12.5, fontWeight: '700' }}>
-                          归属电脑离线，展示最近同步快照
-                        </Text>
-                        {remoteScreenError ? (
-                          <Text style={{ color: theme.text2, fontSize: 11.5 }} numberOfLines={2}>
-                            {remoteScreenError}
+                  {(() => {
+                    if (!remoteScreenOffline) return null;
+                    const ownerPeer = task.ownerHostId
+                      ? spacePeers.find(
+                          p => p.hostId.trim().toLowerCase() === task.ownerHostId!.trim().toLowerCase(),
+                        ) || null
+                      : null;
+                    const ownerOnlineNoDirect = Boolean(ownerPeer?.online);
+                    return (
+                      <View
+                        style={[
+                          styles.handoffToast,
+                          { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+                        ]}
+                      >
+                        <Ionicons
+                          name={ownerOnlineNoDirect ? 'link-outline' : 'cloud-offline-outline'}
+                          size={16}
+                          color={theme.warn}
+                        />
+                        <View style={{ flex: 1, gap: 2 }}>
+                          <Text style={{ color: theme.warn, fontSize: 12.5, fontWeight: '700' }}>
+                            {ownerOnlineNoDirect
+                              ? '归属电脑在线 · 未建立直连隧道（展示同步快照）'
+                              : '归属电脑离线，展示最近同步快照'}
                           </Text>
-                        ) : null}
+                          {remoteScreenError ? (
+                            <Text style={{ color: theme.text2, fontSize: 11.5 }} numberOfLines={2}>
+                              {remoteScreenError}
+                            </Text>
+                          ) : null}
+                        </View>
                       </View>
-                    </View>
-                  ) : null}
+                    );
+                  })()}
 
                   {handoffBanner ? (
                     <View
@@ -2177,6 +2192,15 @@ export function TaskDetailScreen({
                   lastScreenUpdatedAt={lastScreenUpdatedAt}
                   taskId={task.id}
                   remoteScreenOffline={remoteScreenOffline}
+                  remoteOwnerOnline={Boolean(
+                    remoteScreenOffline &&
+                      task.ownerHostId &&
+                      spacePeers.some(
+                        p =>
+                          p.hostId.trim().toLowerCase() === task.ownerHostId!.trim().toLowerCase() &&
+                          p.online,
+                      ),
+                  )}
                   remoteScreenError={remoteScreenError}
                   onRequestTerminal={onLoadScreen}
                 />

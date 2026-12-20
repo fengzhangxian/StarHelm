@@ -3506,7 +3506,7 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 		s.reportSelfUpdateProgress("idle", selfUpdTarget, "", 0)
 		selfInFlight, selfUpdState, selfUpdProg, selfUpdTarget, selfUpdErr, selfUpdAt = s.selfUpdateSnapshot()
 	}
-	selfConnectEnabled := connMgr != nil && connMgr.IsEnabled()
+	selfConnectEnabled := s.connectEnabledForSync()
 
 	peers := make([]MultiHostPeerUpdateInfo, 0)
 	seen := make(map[string]bool)

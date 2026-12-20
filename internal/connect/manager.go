@@ -139,10 +139,11 @@ type Manager struct {
 	recentRelayPushes map[string]time.Time
 	lastPushPullAt    time.Time
 
-	mu               sync.RWMutex
-	running          bool
-	runCtx           context.Context
-	runCancel        context.CancelFunc
+	mu                  sync.RWMutex
+	running             bool
+	peerRelayOnly       bool
+	runCtx              context.Context
+	runCancel           context.CancelFunc
 	hostID           string
 	hostName         string
 	hostPub          ed25519.PublicKey
@@ -187,6 +188,7 @@ type Manager struct {
 
 	syncCoord            domain.SyncCoordinator
 	OnMobileDevicePaired func(ctx context.Context, dev domain.PairedMobileDevice)
+	onRelayStateChanged  func(connected bool)
 	peerClientMu         sync.Mutex
 	peerClient           *PeerClient
 	flushTaskBlobsFn     func(ctx context.Context, taskID string)
@@ -264,9 +266,34 @@ func (m *Manager) SetFlushTaskBlobsFn(fn func(ctx context.Context, taskID string
 	m.mu.Unlock()
 }
 
+// SetOnRelayStateChanged registers an optional callback invoked whenever the outbound
+// Relay tunnel transitions between connected and disconnected (false -> true or true -> false).
+func (m *Manager) SetOnRelayStateChanged(fn func(connected bool)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onRelayStateChanged = fn
+	m.mu.Unlock()
+}
+
+func shouldRunPeerRelayOnly(cc domain.ConnectConfig, sc domain.SyncConfig) (bool, string) {
+	if cc.Enabled {
+		return false, ""
+	}
+	if sc.Enabled && strings.EqualFold(strings.TrimSpace(sc.MailboxKind), domain.SyncMailboxRelay) {
+		relayURL := strings.TrimRight(strings.TrimSpace(sc.RelayURL), "/")
+		if relayURL != "" {
+			return true, relayURL
+		}
+	}
+	return false, ""
+}
+
 // LocalRouteCandidates returns this host's active LAN, Tailscale, and Relay route candidates.
 func (m *Manager) LocalRouteCandidates() []connectproto.RouteCandidate {
 	m.mu.RLock()
+	peerOnly := m.peerRelayOnly
 	port := m.boundPort
 	lanURL := strings.TrimSpace(m.lanURL)
 	tsURL := strings.TrimSpace(m.tsURL)
@@ -275,16 +302,18 @@ func (m *Manager) LocalRouteCandidates() []connectproto.RouteCandidate {
 	hostID := strings.TrimSpace(m.hostID)
 	m.mu.RUnlock()
 
-	allowLAN := true
-	allowTailscale := true
+	allowLAN := !peerOnly
+	allowTailscale := !peerOnly
 	allowRelay := true
 	if m.store != nil {
 		if cfg, err := m.store.LoadSettings(context.Background()); err == nil {
 			cc := cfg.EffectiveConnectConfig()
 			sc := cfg.EffectiveSyncConfig()
-			allowLAN = cc.AllowLAN
-			allowTailscale = cc.AllowTailscale
-			allowRelay = cc.AllowRelay
+			if !peerOnly {
+				allowLAN = cc.AllowLAN
+				allowTailscale = cc.AllowTailscale
+				allowRelay = cc.AllowRelay
+			}
 			if relayURL == "" {
 				if strings.TrimSpace(sc.RelayURL) != "" {
 					relayURL = strings.TrimSpace(sc.RelayURL)
@@ -480,7 +509,9 @@ func (m *Manager) applyFromSettings(ctx context.Context) {
 		return
 	}
 	cc := cfg.EffectiveConnectConfig()
-	if !cc.Enabled {
+	sc := cfg.EffectiveSyncConfig()
+	peerOnly, peerRelayURL := shouldRunPeerRelayOnly(cc, sc)
+	if !cc.Enabled && !peerOnly {
 		m.stopServices()
 		m.emitChanged()
 		return
@@ -489,25 +520,37 @@ func (m *Manager) applyFromSettings(ctx context.Context) {
 		return
 	}
 
+	effectiveRelayURL := cc.RelayURL
+	effectiveAllowRelay := cc.AllowRelay
+	if peerOnly {
+		effectiveRelayURL = peerRelayURL
+		effectiveAllowRelay = true
+	}
+
 	m.mu.Lock()
 	alreadyRunning := m.running
+	prevPeerOnly := m.peerRelayOnly
 	prevRelay := m.relayURL
 	prevAllowRelay := m.allowRelay
 	prevPort := m.boundPort
-	m.relayURL = cc.RelayURL
-	m.allowRelay = cc.AllowRelay
+	m.relayURL = effectiveRelayURL
+	m.allowRelay = effectiveAllowRelay
 	if cc.HostName != "" {
 		m.hostName = cc.HostName
 	}
 	m.mu.Unlock()
 
-	if !alreadyRunning || (cc.PreferredPort != 0 && prevPort != 0 && prevPort != cc.PreferredPort) {
+	modeChanged := alreadyRunning && prevPeerOnly != peerOnly
+	portChanged := !peerOnly && cc.PreferredPort != 0 && prevPort != 0 && prevPort != cc.PreferredPort
+	if !alreadyRunning || modeChanged || portChanged {
 		m.stopServices()
-		m.startServices(cc)
-	} else if prevRelay != cc.RelayURL || prevAllowRelay != cc.AllowRelay {
+		m.startServices(cc, peerOnly, effectiveRelayURL)
+	} else if prevRelay != effectiveRelayURL || prevAllowRelay != effectiveAllowRelay {
 		m.triggerTunnelReconnect()
-	} else {
+	} else if !peerOnly {
 		m.refreshLocalRoutesAndSync(cc)
+	} else {
+		m.syncStateToRelay(ctx)
 	}
 	m.emitChanged()
 }
@@ -565,42 +608,55 @@ func (m *Manager) ensureIdentity(ctx context.Context, cc domain.ConnectConfig) e
 	return nil
 }
 
-func (m *Manager) startServices(cc domain.ConnectConfig) {
+func (m *Manager) startServices(cc domain.ConnectConfig, peerRelayOnly bool, relayURL string) {
 	runCtx, runCancel := context.WithCancel(context.Background())
 
 	var ln net.Listener
 	var err error
-	if cc.AllowLAN || cc.AllowTailscale {
-		port := cc.PreferredPort
-		if port < 1024 || port > 65535 {
-			port = domain.DefaultConnectPort
-		}
-		ln, err = net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
-		if err != nil {
-			ln, err = net.Listen("tcp4", "0.0.0.0:0")
-		}
-	}
-
 	var boundPort int
 	var httpSrv *http.Server
-	if ln != nil {
-		if ta, ok := ln.Addr().(*net.TCPAddr); ok {
-			boundPort = ta.Port
+	var discoveredRoutes []connectproto.RouteCandidate
+	var lanURL, tsURL string
+
+	if !peerRelayOnly {
+		if cc.AllowLAN || cc.AllowTailscale {
+			port := cc.PreferredPort
+			if port < 1024 || port > 65535 {
+				port = domain.DefaultConnectPort
+			}
+			ln, err = net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
+			if err != nil {
+				ln, err = net.Listen("tcp4", "0.0.0.0:0")
+			}
 		}
-		httpSrv = &http.Server{
-			Handler:           m.bridgeHandler(),
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       120 * time.Second,
+		if ln != nil {
+			if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+				boundPort = ta.Port
+			}
+			httpSrv = &http.Server{
+				Handler:           m.bridgeHandler(),
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+			go func() {
+				_ = httpSrv.Serve(ln)
+			}()
 		}
-		go func() {
-			_ = httpSrv.Serve(ln)
-		}()
+		discoveredRoutes, lanURL, tsURL = DiscoverLocalRoutes(boundPort, cc.AllowLAN, cc.AllowTailscale)
 	}
 
-	discoveredRoutes, lanURL, tsURL := DiscoverLocalRoutes(boundPort, cc.AllowLAN, cc.AllowTailscale)
+	effectiveRelayURL := strings.TrimRight(strings.TrimSpace(relayURL), "/")
+	if effectiveRelayURL == "" {
+		effectiveRelayURL = cc.RelayURL
+	}
+	allowRelay := cc.AllowRelay
+	if peerRelayOnly {
+		allowRelay = true
+	}
 
 	m.mu.Lock()
 	m.running = true
+	m.peerRelayOnly = peerRelayOnly
 	m.runCtx = runCtx
 	m.runCancel = runCancel
 	m.lanListener = ln
@@ -610,11 +666,11 @@ func (m *Manager) startServices(cc domain.ConnectConfig) {
 	m.tsURL = tsURL
 	m.cachedLocalRoutes = append([]connectproto.RouteCandidate(nil), discoveredRoutes...)
 	m.cachedRoutesPort = boundPort
-	m.cachedRoutesLAN = cc.AllowLAN
-	m.cachedRoutesTS = cc.AllowTailscale
+	m.cachedRoutesLAN = !peerRelayOnly && cc.AllowLAN
+	m.cachedRoutesTS = !peerRelayOnly && cc.AllowTailscale
 	m.cachedRoutesValid = true
-	m.relayURL = cc.RelayURL
-	m.allowRelay = cc.AllowRelay
+	m.relayURL = effectiveRelayURL
+	m.allowRelay = allowRelay
 	m.relayConnected = false
 	m.relayError = ""
 	m.mu.Unlock()
@@ -628,11 +684,14 @@ func (m *Manager) stopServices() {
 	httpSrv := m.lanHTTPServer
 	ln := m.lanListener
 	ySess := m.relaySession
+	wasRelayConnected := m.relayConnected
+	onRelayChanged := m.onRelayStateChanged
 	sessions := make([]*mobileSession, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		sessions = append(sessions, s)
 	}
 	m.running = false
+	m.peerRelayOnly = false
 	m.runCancel = nil
 	m.lanHTTPServer = nil
 	m.lanListener = nil
@@ -687,6 +746,9 @@ func (m *Manager) stopServices() {
 	if pc != nil {
 		pc.Close()
 	}
+	if wasRelayConnected && onRelayChanged != nil && !m.closed.Load() {
+		go onRelayChanged(false)
+	}
 }
 
 // WakeTunnel signals the outbound relay tunnel loop to re-read settings immediately.
@@ -710,14 +772,26 @@ func (m *Manager) triggerTunnelReconnect() {
 	m.WakeTunnel()
 }
 
-// IsEnabled reports whether StarHelm Connect is currently running and accepting mobile/peer connections.
+// IsEnabled reports whether StarHelm Connect (full mobile + peer mode) is currently running.
 func (m *Manager) IsEnabled() bool {
 	if m == nil {
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.running
+	return m.running && !m.peerRelayOnly
+}
+
+// PeerTunnelReachable reports whether same-space desktop peers can reach this host over
+// StarHelm Connect — either because full Connect is running, or because the automatic
+// peer-only Relay tunnel is running and currently connected to the Relay.
+func (m *Manager) PeerTunnelReachable() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return (m.running && !m.peerRelayOnly) || (m.running && m.peerRelayOnly && m.relayConnected)
 }
 
 // Status returns the live desktop Connect status for Settings UI & Snapshot.
@@ -745,9 +819,9 @@ func (m *Manager) Status(ctx context.Context) *domain.ConnectStatus {
 		HostID:             m.hostID,
 		HostName:           m.hostName,
 		LANURL:             m.lanURL,
-		LANReachable:       m.lanURL != "" && m.running,
+		LANReachable:       m.lanURL != "" && m.running && !m.peerRelayOnly,
 		TailscaleURL:       m.tsURL,
-		TailscaleReachable: m.tsURL != "" && m.running,
+		TailscaleReachable: m.tsURL != "" && m.running && !m.peerRelayOnly,
 		RelayURL:           cc.RelayURL,
 		RelayEndpointURL:   m.relayEndpointURL,
 		RelayConnected:     m.relayConnected,
@@ -783,9 +857,11 @@ func (m *Manager) StartPairingSession(ctx context.Context) (*domain.ConnectPairi
 	}
 	m.mu.RLock()
 	running := m.running
+	peerOnly := m.peerRelayOnly
 	m.mu.RUnlock()
-	if !running {
-		m.startServices(cc)
+	if !running || peerOnly {
+		m.stopServices()
+		m.startServices(cc, false, cc.RelayURL)
 	}
 
 	pairCode, err := connectproto.RandomToken(18)
@@ -1233,7 +1309,17 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 			return
 		}
 		cc := cfg.EffectiveConnectConfig()
-		if !cc.Enabled || !cc.AllowRelay || strings.TrimSpace(cc.RelayURL) == "" {
+		sc := cfg.EffectiveSyncConfig()
+		peerOnly, peerRelayURL := shouldRunPeerRelayOnly(cc, sc)
+		var targetRelayURL string
+		if cc.Enabled {
+			if cc.AllowRelay {
+				targetRelayURL = strings.TrimRight(strings.TrimSpace(cc.RelayURL), "/")
+			}
+		} else if peerOnly {
+			targetRelayURL = peerRelayURL
+		}
+		if targetRelayURL == "" {
 			m.setRelayStatus(false, "", "")
 			select {
 			case <-ctx.Done():
@@ -1244,7 +1330,7 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 		}
 
 		start := time.Now()
-		err = m.runSingleTunnelSession(ctx, cc.RelayURL)
+		err = m.runSingleTunnelSession(ctx, targetRelayURL)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1493,32 +1579,41 @@ func (m *Manager) syncStateToRelay(ctx context.Context) {
 	}
 	cc := cfg.EffectiveConnectConfig()
 	devices, _ := m.store.ListPairedMobileDevices(ctx)
-	authPubs := make([]string, 0, len(devices))
-	for _, d := range devices {
-		if strings.TrimSpace(d.DevicePubKey) != "" {
-			authPubs = append(authPubs, strings.TrimSpace(d.DevicePubKey))
-		}
-	}
 
 	m.mu.RLock()
+	peerOnly := m.peerRelayOnly
 	port := m.boundPort
 	hostName := m.hostName
 	var pairHash string
 	var pairExp int64
-	if m.pairSlot != nil && m.nowFn().Before(m.pairSlot.expiresAt) {
+	if !peerOnly && m.pairSlot != nil && m.nowFn().Before(m.pairSlot.expiresAt) {
 		pairHash = m.pairSlot.pairCodeHash
 		pairExp = m.pairSlot.expiresAt.UnixMilli()
 	}
 	m.mu.RUnlock()
 
-	routes, lanURL, tsURL := DiscoverLocalRoutes(port, cc.AllowLAN, cc.AllowTailscale)
+	authPubs := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if peerOnly && normalizePeerRole(d.Role) != PeerRoleDesktopPeer {
+			continue
+		}
+		if strings.TrimSpace(d.DevicePubKey) != "" {
+			authPubs = append(authPubs, strings.TrimSpace(d.DevicePubKey))
+		}
+	}
+
+	var routes []connectproto.RouteCandidate
+	var lanURL, tsURL string
+	if !peerOnly {
+		routes, lanURL, tsURL = DiscoverLocalRoutes(port, cc.AllowLAN, cc.AllowTailscale)
+	}
 	m.mu.Lock()
 	m.lanURL = lanURL
 	m.tsURL = tsURL
 	m.cachedLocalRoutes = append([]connectproto.RouteCandidate(nil), routes...)
 	m.cachedRoutesPort = port
-	m.cachedRoutesLAN = cc.AllowLAN
-	m.cachedRoutesTS = cc.AllowTailscale
+	m.cachedRoutesLAN = !peerOnly && cc.AllowLAN
+	m.cachedRoutesTS = !peerOnly && cc.AllowTailscale
 	m.cachedRoutesValid = true
 	m.mu.Unlock()
 
@@ -1541,15 +1636,20 @@ func (m *Manager) refreshLocalRoutesAndSync(cc domain.ConnectConfig) {
 
 func (m *Manager) setRelayStatus(connected bool, endpointURL, errMsg string) {
 	m.mu.Lock()
-	changed := m.relayConnected != connected || m.relayError != errMsg || (endpointURL != "" && m.relayEndpointURL != endpointURL)
+	prevConnected := m.relayConnected
+	changed := prevConnected != connected || m.relayError != errMsg || (endpointURL != "" && m.relayEndpointURL != endpointURL)
 	m.relayConnected = connected
 	if endpointURL != "" {
 		m.relayEndpointURL = endpointURL
 	}
 	m.relayError = errMsg
+	onRelayChanged := m.onRelayStateChanged
 	m.mu.Unlock()
 	if changed {
 		m.emitChanged()
+	}
+	if prevConnected != connected && onRelayChanged != nil && !m.closed.Load() {
+		go onRelayChanged(connected)
 	}
 }
 
@@ -1600,6 +1700,16 @@ func (m *Manager) handleBridgeHealth(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	m.mu.RLock()
+	peerOnly := m.peerRelayOnly
+	m.mu.RUnlock()
+	if peerOnly {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "移动连接未开启，仅允许同同步空间桌面节点通信",
+			"code":  "mobile_connect_disabled",
+		})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
@@ -1827,10 +1937,18 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 	}
 
 	m.mu.RLock()
+	peerOnly := m.peerRelayOnly
 	hostID := m.hostID
 	hostPub := m.hostPub
 	hostPriv := m.hostPriv
 	m.mu.RUnlock()
+	if peerOnly && normalizePeerRole(dev.Role) != PeerRoleDesktopPeer {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "移动连接未开启，仅允许同同步空间桌面节点通信",
+			"code":  "mobile_connect_disabled",
+		})
+		return
+	}
 
 	devPubBytes, err := connectproto.DecodeB64(req.DevicePubKey)
 	if err != nil || len(devPubBytes) != ed25519.PublicKeySize {
@@ -1918,6 +2036,14 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 	// so desktop peer connections never starve mobile devices.
 	var evicted []*mobileSession
 	m.mu.Lock()
+	if m.peerRelayOnly && role != PeerRoleDesktopPeer {
+		m.mu.Unlock()
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "移动连接未开启，仅允许同同步空间桌面节点通信",
+			"code":  "mobile_connect_disabled",
+		})
+		return
+	}
 	for oldID, old := range m.sessions {
 		if old.devicePubKey == req.DevicePubKey || m.nowFn().After(old.expiresAt) {
 			evicted = append(evicted, old)
@@ -2024,6 +2150,16 @@ func (m *Manager) handleBridgeRPC(w http.ResponseWriter, r *http.Request) {
 		writeBridgeJSON(w, http.StatusUnauthorized, map[string]any{"error": "session expired", "code": "session_expired"})
 		return
 	}
+	m.mu.RLock()
+	peerOnly := m.peerRelayOnly
+	m.mu.RUnlock()
+	if peerOnly && normalizePeerRole(sess.role) != PeerRoleDesktopPeer {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "移动连接未开启，仅允许同同步空间桌面节点通信",
+			"code":  "mobile_connect_disabled",
+		})
+		return
+	}
 
 	nonce, err := connectproto.DecodeB64(env.NonceB64)
 	if err != nil || len(nonce) != 12 {
@@ -2096,6 +2232,16 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 	sess, err := m.authenticateSession(r, sid)
 	if err != nil {
 		writeBridgeJSON(w, http.StatusUnauthorized, map[string]any{"error": "session expired", "code": "session_expired"})
+		return
+	}
+	m.mu.RLock()
+	peerOnly := m.peerRelayOnly
+	m.mu.RUnlock()
+	if peerOnly && normalizePeerRole(sess.role) != PeerRoleDesktopPeer {
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "移动连接未开启，仅允许同同步空间桌面节点通信",
+			"code":  "mobile_connect_disabled",
+		})
 		return
 	}
 	lastSeq, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("lastSeq")), 10, 64)
@@ -2296,8 +2442,9 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) BroadcastDesktopEvent(event string, payload any) {
 	m.mu.RLock()
 	running := m.running
+	peerOnly := m.peerRelayOnly
 	m.mu.RUnlock()
-	if !running {
+	if !running || peerOnly {
 		return
 	}
 	if event == "task:screen" || event == "pty:data" {

@@ -207,6 +207,49 @@ func (s *Service) SetConnectManager(m *connect.Manager) {
 	s.wireWidgetRefreshHint(m)
 	s.wireBootstrapMetaProvider(m)
 	s.wireFlushTaskBlobs(m)
+	s.wireRelayProfilePublish(m)
+}
+
+func (s *Service) wireRelayProfilePublish(conn *connect.Manager) {
+	if s == nil || conn == nil {
+		return
+	}
+	conn.SetOnRelayStateChanged(func(connected bool) {
+		eng := s.currentSyncEngine()
+		if eng == nil || !eng.IsEnabled() {
+			return
+		}
+		pubCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = eng.PublishProfileNow(pubCtx)
+	})
+}
+
+func (s *Service) connectEnabledForSync() bool {
+	if s == nil {
+		return false
+	}
+	if conn := s.currentConnectManager(); conn != nil && conn.PeerTunnelReachable() {
+		return true
+	}
+	if s.store != nil {
+		if cfg, err := s.store.LoadSettings(context.Background()); err == nil {
+			if cfg.EffectiveConnectConfig().Enabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) localConnectRoutesForSync() []string {
+	if s == nil {
+		return nil
+	}
+	if conn := s.currentConnectManager(); conn != nil {
+		return conn.LocalRouteURLs()
+	}
+	return nil
 }
 
 func (s *Service) wireFlushTaskBlobs(conn *connect.Manager) {
@@ -446,18 +489,27 @@ func (s *Service) SetSyncEngine(e *synceng.Engine) {
 	s.codeReviewMu.Unlock()
 	if e != nil {
 		e.SetHostCapabilitiesProvider(s.hostCapabilitiesSnapshot)
+		e.SetConnectEnabledProvider(s.connectEnabledForSync)
 	}
 }
 
 func (s *Service) ensureSyncEngine() *synceng.Engine {
 	s.codeReviewMu.Lock()
-	defer s.codeReviewMu.Unlock()
 	if s.syncEngine != nil {
-		return s.syncEngine
+		eng := s.syncEngine
+		s.codeReviewMu.Unlock()
+		return eng
 	}
-	s.syncEngine = synceng.NewEngine(synceng.EngineOptions{
+	eng := synceng.NewEngine(synceng.EngineOptions{
 		Store:                    s.store,
 		HostCapabilitiesProvider: s.hostCapabilitiesSnapshot,
+		ConnectEnabledProvider:   s.connectEnabledForSync,
+		LocalRoutesProvider:      s.localConnectRoutesForSync,
+		OnMembersChanged: func(mCtx context.Context, grp domain.SyncSpaceGroup) {
+			if conn := s.currentConnectManager(); conn != nil {
+				conn.SyncSpaceMembers(mCtx, grp)
+			}
+		},
 		EmitFn: func(ev string, payload any) {
 			if ev == "state:changed" {
 				s.InvalidateCalendarHolidaysCache()
@@ -472,8 +524,10 @@ func (s *Service) ensureSyncEngine() *synceng.Engine {
 			}
 		},
 	})
-	_ = s.syncEngine.Init(context.Background())
-	return s.syncEngine
+	s.syncEngine = eng
+	s.codeReviewMu.Unlock()
+	_ = eng.Init(context.Background())
+	return eng
 }
 
 func (s *Service) ensureConnectManager() *connect.Manager {
@@ -501,6 +555,7 @@ func (s *Service) ensureConnectManager() *connect.Manager {
 	s.wireWidgetRefreshHint(conn)
 	s.wireBootstrapMetaProvider(conn)
 	s.wireFlushTaskBlobs(conn)
+	s.wireRelayProfilePublish(conn)
 	return conn
 }
 
@@ -846,6 +901,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			_ = eng.ReloadOptions(ctx)
 			if nextSyncCreds && !prevSyncCreds {
 				eng.NotifyLocalWrite()
+			}
+			if eng.IsEnabled() && prevCfg.EffectiveConnectConfig().Enabled != cfg.EffectiveConnectConfig().Enabled {
+				go func(e *synceng.Engine) {
+					pubCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					_ = e.PublishProfileNow(pubCtx)
+				}(eng)
 			}
 		}
 		if s.ctrl != nil {
@@ -7667,6 +7729,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if conn := s.currentConnectManager(); conn != nil {
+			conn.OnSettingsChanged(ctx)
+		}
 		return map[string]any{"recoveryPhrase": phrase, "status": st}, nil
 
 	case "startSyncPairing":
@@ -7730,6 +7795,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if conn := s.currentConnectManager(); conn != nil {
+			conn.OnSettingsChanged(ctx)
+		}
 		return map[string]any{"status": st}, nil
 
 	case "recoverSyncSpace":
@@ -7744,6 +7812,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		st, err := eng.RecoverSpaceWithMnemonic(ctx, p.Phrase, p.CreateSpaceRequest)
 		if err != nil {
 			return nil, err
+		}
+		if conn := s.currentConnectManager(); conn != nil {
+			conn.OnSettingsChanged(ctx)
 		}
 		s.InvalidateCalendarHolidaysCache()
 		s.emitStateChanged()
@@ -7870,6 +7941,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if conn := s.currentConnectManager(); conn != nil {
+			conn.OnSettingsChanged(ctx)
+		}
 		return map[string]any{"status": st}, nil
 
 	case "scanSyncRepoMappings":
@@ -7923,6 +7997,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		st, err := eng.MigrateMailbox(ctx, req)
 		if err != nil {
 			return nil, err
+		}
+		if conn := s.currentConnectManager(); conn != nil {
+			conn.OnSettingsChanged(ctx)
 		}
 		return map[string]any{"status": st}, nil
 

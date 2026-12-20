@@ -410,6 +410,14 @@ func (e *Engine) SetHostCapabilitiesProvider(fn func() (int, []domain.SyncPeerSt
 	e.mu.Unlock()
 }
 
+// SetConnectEnabledProvider configures a callback reporting whether this host can accept
+// incoming desktop-peer Connect requests (either via full Connect or auto peer-only Relay tunnel).
+func (e *Engine) SetConnectEnabledProvider(fn func() bool) {
+	e.mu.Lock()
+	e.connectEnabledProvider = fn
+	e.mu.Unlock()
+}
+
 func (e *Engine) IsEnabled() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -5796,8 +5804,12 @@ func isTaskBlobRetentionActive(t domain.Task, now time.Time) bool {
 	case domain.StatusArchived, domain.StatusCancelled:
 		return false
 	case domain.StatusDone:
-		ref := t.UpdatedAt
-		if ref.IsZero() {
+		var ref time.Time
+		if t.CompletedAt != nil && !t.CompletedAt.IsZero() {
+			ref = *t.CompletedAt
+		} else if !t.UpdatedAt.IsZero() {
+			ref = t.UpdatedAt
+		} else {
 			ref = t.CreatedAt
 		}
 		if !ref.IsZero() && now.Sub(ref) > archivalBlobRetentionAge {
