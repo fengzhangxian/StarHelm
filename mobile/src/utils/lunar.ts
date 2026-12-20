@@ -156,6 +156,27 @@ const LUNAR_INFO: readonly number[] = [
 
 const _solarTermYearCache = new Map<number, Record<string, string>>();
 const _calDayMetaCache = new Map<string, CalendarDayMeta>();
+const YMD_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+let dynamicStatutoryDays: Record<string, Exclude<CalendarRestType, ''>> = Object.create(null);
+
+export function setDynamicStatutoryDays(map?: Record<string, string> | null): void {
+  const next: Record<string, Exclude<CalendarRestType, ''>> = Object.create(null);
+  if (map && typeof map === 'object') {
+    for (const [rawKey, rawVal] of Object.entries(map)) {
+      const key = rawKey.trim();
+      if (!YMD_KEY_RE.test(key)) continue;
+      if (rawVal === 'off' || rawVal === 'work') {
+        next[key] = rawVal;
+      }
+    }
+  }
+  dynamicStatutoryDays = next;
+  _calDayMetaCache.clear();
+}
+
+export function getDynamicStatutoryDays(): Record<string, 'off' | 'work'> {
+  return Object.assign({}, dynamicStatutoryDays);
+}
 
 function lunarYearDays(idx: number): number {
   const info = LUNAR_INFO[idx];
@@ -169,7 +190,7 @@ function lunarYearDays(idx: number): number {
 }
 
 export function getStatutoryRestType(ymd: string): CalendarRestType {
-  return CN_STATUTORY_DAYS[ymd] || '';
+  return dynamicStatutoryDays[ymd] || CN_STATUTORY_DAYS[ymd] || '';
 }
 
 export function getSolarTermForDay(year: number, month1: number, day: number): string {

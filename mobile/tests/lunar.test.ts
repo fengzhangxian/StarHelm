@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   getCalendarDayMeta,
+  getDynamicStatutoryDays,
   getSolarTermForDay,
   getStatutoryRestType,
+  setDynamicStatutoryDays,
 } from '../src/utils/lunar.ts';
 
 test('getStatutoryRestType matches 2025-2026 State Council holiday & makeup workday schedule', () => {
@@ -74,4 +76,45 @@ test('getCalendarDayMeta returns holidays, festivals, solar terms, lunar dates, 
   assert.equal(eve2027.label, '除夕');
   const spring2027 = getCalendarDayMeta(new Date(2027, 1, 7), '2027-02-07');
   assert.equal(spring2027.label, '春节');
+});
+
+test('setDynamicStatutoryDays overlays future years while preserving 2025-2026 fallback and clearing cache', () => {
+  // Warm cache for 2027-01-01 before applying dynamic statutory days
+  assert.equal(getCalendarDayMeta(new Date(2027, 0, 1), '2027-01-01').restType, '');
+
+  try {
+    setDynamicStatutoryDays({
+      '2027-01-01': 'off',
+      '2027-01-04': 'work',
+      'not-a-date': 'off',
+      '2027-01-05': 'unknown',
+    });
+
+    assert.equal(getStatutoryRestType('2027-01-01'), 'off');
+    assert.equal(getStatutoryRestType('2027-01-04'), 'work');
+    assert.equal(getStatutoryRestType('2027-01-05'), '');
+
+    // Day-meta cache must be invalidated so updated restType is returned immediately
+    const jan1 = getCalendarDayMeta(new Date(2027, 0, 1), '2027-01-01');
+    assert.equal(jan1.label, '元旦');
+    assert.equal(jan1.restType, 'off');
+    const jan4 = getCalendarDayMeta(new Date(2027, 0, 4), '2027-01-04');
+    assert.equal(jan4.restType, 'work');
+
+    // Built-in 2025-2026 fallback must remain intact
+    assert.equal(getStatutoryRestType('2025-01-01'), 'off');
+    assert.equal(getStatutoryRestType('2026-01-04'), 'work');
+    assert.equal(getStatutoryRestType('2026-10-01'), 'off');
+
+    // Shallow copy check
+    const copy = getDynamicStatutoryDays();
+    assert.deepEqual(copy, { '2027-01-01': 'off', '2027-01-04': 'work' });
+    copy['2027-01-01'] = 'work';
+    assert.equal(getStatutoryRestType('2027-01-01'), 'off');
+  } finally {
+    setDynamicStatutoryDays(null);
+  }
+
+  assert.equal(getStatutoryRestType('2027-01-01'), '');
+  assert.equal(getStatutoryRestType('2026-01-01'), 'off');
 });

@@ -14,6 +14,7 @@ import { ConnectClient } from '../transport/client';
 import { OfflineMailboxClient } from '../transport/mailboxSync';
 import { buildSpaceFailoverOrder, drainPendingOutbox } from '../transport/spaceRouter';
 import type { MobileTaskSummary, PairedHostRecord, RouteCandidate } from '../types';
+import { setDynamicStatutoryDays } from '../utils/lunar';
 import { drainWidgetAndOfflineQueues, syncTasksToHomeWidget } from './widgetSync';
 
 export const WIDGET_SYNC_HEADLESS_TASK = 'StarHelmWidgetSyncTask';
@@ -56,6 +57,10 @@ async function syncFromSingleHost(
     await withTimeout(client.connect({ silent: true }), 9000, `widget-sync-connect(${reason}:${host.hostId})`);
     const cached = await loadHostCache(host.hostId).catch(() => null);
     const cachedStations = cached?.bootstrap?.stations;
+    const cachedHolidays = cached?.bootstrap?.calendarHolidays;
+    if (cachedHolidays) {
+      setDynamicStatutoryDays(cachedHolidays);
+    }
     const defStation = cachedStations?.find(s => s.ready)?.id;
     // 1. Push any offline widget actions, quick-add drafts, and space pendingOutbox items
     await Promise.all([
@@ -80,7 +85,7 @@ async function syncFromSingleHost(
     const tasks = Array.isArray(res?.tasks) ? res.tasks : null;
     if (tasks) {
       const saves: Promise<unknown>[] = [
-        syncTasksToHomeWidget(tasks, cachedStations),
+        syncTasksToHomeWidget(tasks, cachedStations, cachedHolidays ? { holidays: cachedHolidays } : undefined),
         saveHostCache(host.hostId, { tasks }).catch(() => {}),
       ];
       if (primaryHostId && primaryHostId !== host.hostId) {
@@ -137,8 +142,16 @@ async function runSyncOnce(reason: string): Promise<void> {
       );
       if (snap.tasks.length > 0) {
         const primaryCache = await loadHostCache(primary.hostId).catch(() => null);
+        const primaryHolidays = primaryCache?.bootstrap?.calendarHolidays;
+        if (primaryHolidays) {
+          setDynamicStatutoryDays(primaryHolidays);
+        }
         await Promise.all([
-          syncTasksToHomeWidget(snap.tasks, primaryCache?.bootstrap?.stations),
+          syncTasksToHomeWidget(
+            snap.tasks,
+            primaryCache?.bootstrap?.stations,
+            primaryHolidays ? { holidays: primaryHolidays } : undefined,
+          ),
           saveHostCache(primary.hostId, { tasks: snap.tasks }).catch(() => {}),
         ]);
       }

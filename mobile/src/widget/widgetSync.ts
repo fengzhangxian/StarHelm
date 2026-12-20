@@ -1,5 +1,6 @@
 import type { ConnectClient } from '../transport/client';
 import type { MobileTaskDetail, MobileTaskSummary, MobileWidgetAttachment, TaskStatus } from '../types';
+import { getDynamicStatutoryDays } from '../utils/lunar.ts';
 
 function getAsyncStorage(): { getItem(k: string): Promise<string | null>; setItem(k: string, v: string): Promise<void> } | null {
   try {
@@ -39,6 +40,7 @@ export type WidgetPreviewRPCCall = <T = unknown>(
 export interface SyncWidgetOptions {
   online?: boolean;
   callPreviewRpc?: WidgetPreviewRPCCall | null;
+  holidays?: Record<string, 'off' | 'work'>;
 }
 
 export interface WidgetImageRef {
@@ -729,12 +731,14 @@ async function pushWidgetTasksAndCache(
   bridge: StarHelmWidgetBridgeAPI,
   payload: WidgetTaskItem[],
   imageCache: Record<string, string>,
+  holidays?: Record<string, 'off' | 'work'>,
 ): Promise<void> {
   const patched = applyImageCacheToWidgetItems(payload, imageCache);
   await bridge.updateTasks(
     JSON.stringify({
       tasks: patched,
       imageCache,
+      ...(holidays && Object.keys(holidays).length > 0 ? { holidays } : {}),
     }),
   );
 }
@@ -782,8 +786,11 @@ export async function syncTasksToHomeWidget(
       missingRefs = checked.missing;
     }
 
+    const effectiveHolidays =
+      opts?.holidays && Object.keys(opts.holidays).length > 0 ? opts.holidays : getDynamicStatutoryDays();
+
     // Write immediate widget payload first (non-blocking)
-    await pushWidgetTasksAndCache(bridge, payload, initialCache);
+    await pushWidgetTasksAndCache(bridge, payload, initialCache, effectiveHolidays);
     if (Array.isArray(stations) && typeof bridge.updateStations === 'function') {
       const compactStations = stations
         .filter(s => s && s.id)

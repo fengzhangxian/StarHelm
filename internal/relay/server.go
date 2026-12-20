@@ -215,6 +215,7 @@ type Server struct {
 	adminAuthRL   *rateLimiter
 	syncStore     *syncStore
 	adminAuth     *adminAuthStore
+	holidays      *relayHolidayCache
 	runtimeEvents *runtimeEventBuffer
 	nowFn         func() time.Time
 
@@ -277,6 +278,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		adminAuthRL:   newRateLimiter(AdminAuthFailLimitPerMin, time.Minute),
 		syncStore:     syncSt,
 		adminAuth:     authSt,
+		holidays:      newRelayHolidayCache(cfg.SyncDataDir),
 		runtimeEvents: newRuntimeEventBuffer(nowFn),
 		nowFn:         nowFn,
 		hosts:         make(map[string]*hostSession),
@@ -413,6 +415,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/hosts/", s.handleHostRoutes)
 	mux.HandleFunc("/h/", s.handleHostTunnelProxy)
 	mux.HandleFunc("/v1/sync/spaces/", s.handleSyncSpaces)
+	mux.HandleFunc("/v1/holidays/", s.handleHolidays)
 	if s.AdminEnabled() && s.cfg.AdminAddr == "" {
 		mux.HandleFunc("/admin", s.handleAdminRoute)
 		mux.HandleFunc("/admin/", s.handleAdminRoute)

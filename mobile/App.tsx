@@ -100,6 +100,7 @@ import {
   drainWidgetAndOfflineQueues,
   syncTasksToHomeWidget,
 } from './src/widget/widgetSync';
+import { getDynamicStatutoryDays, setDynamicStatutoryDays } from './src/utils/lunar';
 import { syncLocalDueReminders } from './src/widget/dueReminders';
 import { TaskSplitModal } from './src/components/TaskSplitModal';
 import { ChatModal } from './src/components/ChatModal';
@@ -762,7 +763,12 @@ export default function App() {
         if (chosen) {
           const cache = await loadHostCache(chosen).catch(() => null);
           if (cache) {
-            if (cache.bootstrap) setBootstrap(cache.bootstrap);
+            if (cache.bootstrap) {
+              setBootstrap(cache.bootstrap);
+              if (cache.bootstrap.calendarHolidays) {
+                setDynamicStatutoryDays(cache.bootstrap.calendarHolidays);
+              }
+            }
             if (cache.tasks) {
         if (cache.tasks.length > 0) tasksHydratedRef.current = true;
         setTasks(cache.tasks);
@@ -1037,6 +1043,9 @@ export default function App() {
             client.call<{ tasks: MobileTaskSummary[] }>('mobile.listTasks', {}),
           ]);
           setBootstrap(bs);
+          if (bs.calendarHolidays) {
+            setDynamicStatutoryDays(bs.calendarHolidays);
+          }
           if (bs.syncSpace) {
             spaceRouterRef.current.updateSpace(bs.syncSpace, hostId);
             const reconciled = enrichHostsConnectEnabled(
@@ -1127,7 +1136,12 @@ export default function App() {
     setAutomationsUnsupported(false);
     loadHostCache(activeHost.hostId).then(cache => {
       if (cancelled || !cache) return;
-      if (cache.bootstrap) setBootstrap(cache.bootstrap);
+      if (cache.bootstrap) {
+        setBootstrap(cache.bootstrap);
+        if (cache.bootstrap.calendarHolidays) {
+          setDynamicStatutoryDays(cache.bootstrap.calendarHolidays);
+        }
+      }
       if (cache.tasks) {
         if (cache.tasks.length > 0) tasksHydratedRef.current = true;
         setTasks(cache.tasks);
@@ -1711,8 +1725,9 @@ export default function App() {
     void syncTasksToHomeWidget(tasks, bootstrap?.stations, {
       online: conn.state === 'connected',
       callPreviewRpc,
+      holidays: bootstrap?.calendarHolidays || getDynamicStatutoryDays(),
     });
-  }, [tasks, bootstrap?.stations, conn.state, callPreviewRpc]);
+  }, [tasks, bootstrap?.stations, bootstrap?.calendarHolidays, conn.state, callPreviewRpc]);
 
   // Keep local due-date reminders continuously synchronized and resolve pending task deep links
   useEffect(() => {

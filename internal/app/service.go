@@ -28,6 +28,7 @@ import (
 	"starhelm/internal/connect"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
+	"starhelm/internal/holidays"
 	"starhelm/internal/mcpserver"
 	"starhelm/internal/probe"
 	"starhelm/internal/scheduler"
@@ -4697,8 +4698,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			"colorMode":        cfg.ColorMode,
 			"didaEnabled":      didaEnabled,
 			"defaultStationId": defaultStation,
+			"calendarHolidays": s.CalendarHolidays(ctx),
 			"tasks":            widgetTasks,
 		}, nil
+
+	case "getCalendarHolidays":
+		return map[string]any{"days": s.CalendarHolidays(ctx)}, nil
+
+	case "refreshCalendarHolidays":
+		var p struct {
+			Force bool `json:"force"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		days, updated, err := s.RefreshCalendarHolidays(ctx, p.Force)
+		if err != nil {
+			return map[string]any{"days": days, "updated": updated, "warning": err.Error()}, nil
+		}
+		return map[string]any{"days": days, "updated": updated}, nil
 
 	case "setDesktopWidgetLayout":
 		var p struct {
@@ -7528,6 +7544,77 @@ func (s *Service) handleWidgetDispatchDropResult(ctx context.Context, taskIDs []
 	}
 	// Transition smoothly into the StarHelm-matched "派发前补充信息" confirmation dialog right inside the centered floating window!
 	return s.openWidgetDispatchPreflight(ctx, taskIDs, stID)
+}
+
+// CalendarHolidays returns the merged statutory holiday/makeup-workday map ("YYYY-MM-DD" -> "off"|"work")
+// combining built-in 2025-2026 schedules with dynamically fetched and synced years.
+func (s *Service) CalendarHolidays(ctx context.Context) map[string]string {
+	if s == nil || s.store == nil {
+		return holidays.BuiltinStatutoryDays()
+	}
+	raw, err := s.store.GetKV(ctx, holidays.KVKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return holidays.BuiltinStatutoryDays()
+	}
+	doc := holidays.ParseCacheDocument(raw)
+	return holidays.EffectiveDays(&doc)
+}
+
+// RefreshCalendarHolidays fetches missing/stale statutory holiday schedules for the current and next year
+// (preferring configured Relay cache -> holiday-cn CDN mirrors -> timor.tech), persists them to shared KV,
+// and notifies desktop & widget views if anything changed.
+func (s *Service) RefreshCalendarHolidays(ctx context.Context, force bool) (map[string]string, bool, error) {
+	if s == nil || s.store == nil {
+		return holidays.BuiltinStatutoryDays(), false, nil
+	}
+	raw, _ := s.store.GetKV(ctx, holidays.KVKey)
+	prev := holidays.ParseCacheDocument(raw)
+	relayURL := ""
+	if cfg, err := s.store.LoadSettings(ctx); err == nil {
+		if cfg.Connect != nil && strings.TrimSpace(cfg.Connect.RelayURL) != "" {
+			relayURL = strings.TrimSpace(cfg.Connect.RelayURL)
+		} else if cfg.Sync != nil && strings.TrimSpace(cfg.Sync.RelayURL) != "" {
+			relayURL = strings.TrimSpace(cfg.Sync.RelayURL)
+		}
+	}
+	nowYear := time.Now().Year()
+	nextDoc, changed, err := holidays.RefreshDocument(ctx, prev, []int{nowYear, nowYear + 1}, force, holidays.FetchOptions{
+		RelayURL: relayURL,
+	})
+	if changed {
+		if b, mErr := json.Marshal(nextDoc); mErr == nil {
+			_ = s.store.SetKV(ctx, holidays.KVKey, string(b))
+			if s.ctrl != nil {
+				s.ctrl.PushEvent("state:changed", nil)
+			}
+		}
+	}
+	return holidays.EffectiveDays(&nextDoc), changed, err
+}
+
+// RunCalendarHolidaysLoop refreshes statutory holiday schedules shortly after startup and once every 24h.
+func (s *Service) RunCalendarHolidaysLoop(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	_, _, _ = s.RefreshCalendarHolidays(rCtx, false)
+	cancel()
+
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tCtx, tCancel := context.WithTimeout(ctx, 25*time.Second)
+			_, _, _ = s.RefreshCalendarHolidays(tCtx, false)
+			tCancel()
+		}
+	}
 }
 
 func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) desktop.WidgetOptions {

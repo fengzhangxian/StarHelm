@@ -907,6 +907,22 @@
   const _solarTermYearCache = new Map();
   const _calDayMetaCache = new Map();
 
+  function applyDynamicHolidays(daysMap) {
+    if (!daysMap || typeof daysMap !== 'object') return false;
+    let changed = false;
+    for (const [ymd, rawKind] of Object.entries(daysMap)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) continue;
+      const k = rawKind === 'rest' ? 'off' : rawKind;
+      if (k !== 'off' && k !== 'work') continue;
+      if (CN_STATUTORY_DAYS[ymd] !== k) {
+        CN_STATUTORY_DAYS[ymd] = k;
+        changed = true;
+      }
+    }
+    if (changed) _calDayMetaCache.clear();
+    return changed;
+  }
+
   function getSolarTermForDay(year, month1, day) {
     let yearMap = _solarTermYearCache.get(year);
     if (!yearMap) {
@@ -2324,6 +2340,7 @@
         }
         if (res.colorMode) state.colorMode = res.colorMode;
         if (typeof res.didaEnabled === 'boolean') state.didaEnabled = res.didaEnabled;
+        if (res.calendarHolidays) applyDynamicHolidays(res.calendarHolidays);
         if (!IS_DETAIL_WINDOW && Array.isArray(res.tasks)) state.tasks = res.tasks;
         state.defaultStationId = String(res.defaultStationId || '');
         if (state.selectedTaskIds.size > 0) {

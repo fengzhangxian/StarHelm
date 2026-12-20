@@ -1765,6 +1765,7 @@ var sharedKVWhitelist = map[string]string{
 	// LWW shared keys
 	"dingtalk_voice_profile_v1": "lww",
 	"release_step_durations":    "lww",
+	"calendar_holidays_v1":      "lww",
 	// Monotonic max-timestamp cursor keys
 	"dingtalk_fallback_cursor":       "max_ts",
 	"dingtalk_fallback_cursor_atme":  "max_ts",

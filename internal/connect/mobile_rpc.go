@@ -11,6 +11,7 @@ import (
 
 	"starhelm/internal/connectproto"
 	"starhelm/internal/domain"
+	"starhelm/internal/holidays"
 )
 
 const maxMobileImageBytes = 2_500_000 // ~2MB image + base64 tolerance
@@ -332,6 +333,7 @@ type MobileBootstrapData struct {
 	DWSReady            bool                           `json:"dwsReady,omitempty"`
 	DWSReason           string                         `json:"dwsReason,omitempty"`
 	SyncSpace           *MobileSyncSpaceInfo           `json:"syncSpace,omitempty"`
+	CalendarHolidays    map[string]string              `json:"calendarHolidays,omitempty"`
 	ServerTimeMs        int64                          `json:"serverTimeMs"`
 }
 
@@ -1109,6 +1111,17 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 		dwsReason = snap.DWSStatus.Reason
 	}
 
+	var calHolidays map[string]string
+	if m.store != nil {
+		if rawHol, hErr := m.store.GetKV(ctx, holidays.KVKey); hErr == nil && strings.TrimSpace(rawHol) != "" {
+			doc := holidays.ParseCacheDocument(rawHol)
+			calHolidays = holidays.EffectiveDays(&doc)
+		}
+	}
+	if len(calHolidays) == 0 {
+		calHolidays = holidays.BuiltinStatutoryDays()
+	}
+
 	return connectproto.MobileRPCResponse{
 		OK: true,
 		Data: MobileBootstrapData{
@@ -1129,6 +1142,7 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			DWSReady:            dwsReady,
 			DWSReason:           dwsReason,
 			SyncSpace:           m.buildMobileSyncSpace(ctx),
+			CalendarHolidays:    calHolidays,
 			ServerTimeMs:        m.nowMs(),
 		},
 	}

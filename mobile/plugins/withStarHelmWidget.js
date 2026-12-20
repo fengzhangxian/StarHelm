@@ -1564,8 +1564,10 @@ const WIDGET_QUICKADD_PREVIEW_XML = `<?xml version="1.0" encoding="utf-8"?>
 
 const WIDGET_LUNAR_KT = `package dev.starhelm.mobile.widget
 
+import android.content.Context
 import android.icu.util.ChineseCalendar
 import android.os.Build
+import org.json.JSONObject
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
@@ -1682,6 +1684,52 @@ object StarHelmLunar {
 
     private val termYearCache = HashMap<Int, HashMap<String, String>>()
     private val dayCache = HashMap<String, LunarDayInfo>()
+    @Volatile
+    private var dynamicRestMap: Map<String, String> = emptyMap()
+    @Volatile
+    private var dynamicLoaded = false
+
+    private fun isValidYmd(s: String): Boolean {
+        if (s.length != 10 || s[4] != '-' || s[7] != '-') return false
+        for (i in 0 until 10) {
+            if (i == 4 || i == 7) continue
+            if (s[i] !in '0'..'9') return false
+        }
+        return true
+    }
+
+    @Synchronized
+    fun updateDynamicHolidays(obj: JSONObject?) {
+        val next = HashMap<String, String>()
+        if (obj != null) {
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val origKey = keys.next()
+                val ymd = origKey.trim()
+                if (!isValidYmd(ymd)) continue
+                val v = obj.optString(origKey, "").trim().lowercase(Locale.US)
+                when (v) {
+                    "off", "rest" -> next[ymd] = "rest"
+                    "work" -> next[ymd] = "work"
+                }
+            }
+        }
+        dynamicRestMap = next
+        dynamicLoaded = true
+        dayCache.clear()
+    }
+
+    @Synchronized
+    fun ensureHolidaysLoaded(context: Context) {
+        if (dynamicLoaded) return
+        dynamicRestMap = StarHelmWidgetStore.loadHolidaysMap(context)
+        dynamicLoaded = true
+        dayCache.clear()
+    }
+
+    fun getStatutoryRestType(ymd: String): String {
+        return dynamicRestMap[ymd] ?: STATUTORY_MAP[ymd] ?: ""
+    }
 
     @Synchronized
     private fun getSolarTerm(year: Int, month1: Int, day: Int): String {
@@ -1731,7 +1779,7 @@ object StarHelmLunar {
         dayCache[ymd]?.let { return it }
 
         val md = String.format(Locale.US, "%02d-%02d", month1, day)
-        val statutory = STATUTORY_MAP[ymd] ?: ""
+        val statutory = getStatutoryRestType(ymd)
         val solarTerm = getSolarTerm(year, month1, day)
         val lunar = readLunarParts(year, month1, day)
 
@@ -1985,6 +2033,7 @@ object StarHelmWidgetStore {
     private const val PREFS_NAME = "starhelm_widget_prefs"
     private const val KEY_TASKS = "tasks_json"
     private const val KEY_IMAGE_CACHE = "image_cache_json"
+    private const val KEY_HOLIDAYS = "calendar_holidays_json"
     private const val KEY_STATIONS = "stations_json"
     private const val KEY_PENDING = "pending_actions_json"
     private const val KEY_PENDING_CREATES = "pending_creates_json"
@@ -2009,6 +2058,7 @@ object StarHelmWidgetStore {
     private val OTHER_STATUSES = setOf("queued", "needs_me", "paused", "failed")
 
     fun updateAllWidgetTypes(context: Context) {
+        StarHelmLunar.ensureHolidaysLoaded(context)
         StarHelmWidgetProvider.updateAllWidgets(context)
         StarHelmCalendarWidgetProvider.updateAllWidgets(context)
         StarHelmCompactWidgetProvider.updateAllWidgets(context)
@@ -2456,6 +2506,38 @@ object StarHelmWidgetStore {
         return null
     }
 
+    fun loadHolidaysMap(context: Context): Map<String, String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_HOLIDAYS, null)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyMap()
+        val out = HashMap<String, String>()
+        try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val origKey = keys.next()
+                val ymd = origKey.trim()
+                if (ymd.length != 10 || ymd[4] != '-' || ymd[7] != '-') continue
+                var digitsOk = true
+                for (i in 0 until 10) {
+                    if (i == 4 || i == 7) continue
+                    if (ymd[i] !in '0'..'9') {
+                        digitsOk = false
+                        break
+                    }
+                }
+                if (!digitsOk) continue
+                val v = obj.optString(origKey, "").trim().lowercase(Locale.US)
+                when (v) {
+                    "off", "rest" -> out[ymd] = "rest"
+                    "work" -> out[ymd] = "work"
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
     @Synchronized
     fun saveTasksJson(context: Context, json: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -2463,12 +2545,21 @@ object StarHelmWidgetStore {
         val recentCompleted = loadRecentCompletedKeysLocked(context)
         val pendingCreatesRaw = prefs.getString(KEY_PENDING_CREATES, "[]") ?: "[]"
         var nextImageCacheJson: String? = null
+        var nextHolidaysJson: String? = null
+        var nextHolidaysObj: JSONObject? = null
         val finalJson = try {
             val trimmed = json.trim()
             val arr = if (trimmed.startsWith("{")) {
                 val root = JSONObject(trimmed)
                 if (root.has("imageCache")) {
                     nextImageCacheJson = root.optJSONObject("imageCache")?.toString() ?: "{}"
+                }
+                if (root.has("holidays")) {
+                    val hObj = root.optJSONObject("holidays")
+                    if (hObj != null) {
+                        nextHolidaysObj = hObj
+                        nextHolidaysJson = hObj.toString()
+                    }
                 }
                 root.optJSONArray("tasks") ?: root.optJSONArray("items") ?: JSONArray()
             } else {
@@ -2521,7 +2612,13 @@ object StarHelmWidgetStore {
         if (nextImageCacheJson != null) {
             editor.putString(KEY_IMAGE_CACHE, nextImageCacheJson)
         }
+        if (nextHolidaysJson != null) {
+            editor.putString(KEY_HOLIDAYS, nextHolidaysJson)
+        }
         editor.commit()
+        if (nextHolidaysObj != null) {
+            StarHelmLunar.updateDynamicHolidays(nextHolidaysObj)
+        }
     }
 
     @Synchronized
@@ -3989,6 +4086,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
 
         fun updateAppWidget(context: Context, mgr: AppWidgetManager, appWidgetId: Int) {
             try {
+                StarHelmLunar.ensureHolidaysLoaded(context)
                 val cfg = StarHelmWidgetStore.getConfig(context)
                 val comp = StarHelmWidgetStore.launcherScaleCompensation(mgr, appWidgetId)
                 val gridComp = (comp * 0.90f).coerceIn(1f, 1.24f)
@@ -4378,6 +4476,7 @@ class StarHelmCompactWidgetProvider : AppWidgetProvider() {
 
         fun updateAppWidget(context: Context, mgr: AppWidgetManager, appWidgetId: Int) {
             try {
+                StarHelmLunar.ensureHolidaysLoaded(context)
                 val cfg = StarHelmWidgetStore.getConfig(context)
                 val comp = StarHelmWidgetStore.launcherScaleCompensation(mgr, appWidgetId)
                 val views = RemoteViews(context.packageName, R.layout.widget_starhelm_compact)

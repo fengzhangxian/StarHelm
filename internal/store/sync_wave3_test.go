@@ -210,7 +210,7 @@ func TestWave3ResetSyncableTablesClearsSharedKVWhitelistAndPreservesLocalKV(t *t
 	}
 	defer st.Close()
 
-	// Seed app_settings, a local migration marker, and all 13 sharedKVWhitelist keys.
+	// Seed app_settings, a local migration marker, and all 14 sharedKVWhitelist keys.
 	cfg := domain.DefaultSettings()
 	cfg.ThemeID = "midnight-custom"
 	if err := st.SaveSettings(ctx, cfg); err != nil {
@@ -219,8 +219,8 @@ func TestWave3ResetSyncableTablesClearsSharedKVWhitelistAndPreservesLocalKV(t *t
 	if err := st.SetKV(ctx, "local_migration_v1_done", "true"); err != nil {
 		t.Fatalf("SetKV local marker: %v", err)
 	}
-	if len(sharedKVWhitelist) != 13 {
-		t.Fatalf("expected 13 sharedKVWhitelist keys, got %d", len(sharedKVWhitelist))
+	if len(sharedKVWhitelist) != 14 {
+		t.Fatalf("expected 14 sharedKVWhitelist keys, got %d", len(sharedKVWhitelist))
 	}
 	for k := range sharedKVWhitelist {
 		if err := st.SetKV(ctx, k, `["dirty"]`); err != nil {

@@ -178,6 +178,7 @@ export interface MobileBootstrapData {
   dwsReady?: boolean;
   dwsReason?: string;
   syncSpace?: MobileSyncSpaceInfo;
+  calendarHolidays?: Record<string, 'off' | 'work'>;
   serverTimeMs: number;
 }
 

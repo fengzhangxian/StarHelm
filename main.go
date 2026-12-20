@@ -285,7 +285,7 @@ func run(args []string) error {
 			return
 		}
 		var subWG sync.WaitGroup
-		subWG.Add(5)
+		subWG.Add(6)
 		go func() {
 			defer subWG.Done()
 			// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
@@ -308,6 +308,10 @@ func run(args []string) error {
 		go func() {
 			defer subWG.Done()
 			syncEng.RunLoop(ctx)
+		}()
+		go func() {
+			defer subWG.Done()
+			svc.RunCalendarHolidaysLoop(ctx)
 		}()
 		subWG.Wait()
 	}()

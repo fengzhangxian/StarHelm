@@ -99,6 +99,11 @@ type Updater struct {
 	cacheTTL    time.Duration
 }
 
+// NewProxyTransport returns an http.Transport configured with env + Windows WinINET system proxy detection.
+func NewProxyTransport() *http.Transport {
+	return newUpdaterTransport()
+}
+
 func newUpdaterTransport() *http.Transport {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
 		tr := base.Clone()

@@ -1265,6 +1265,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StarHelmLunar.ensureHolidaysLoaded(this)
         val cfg = StarHelmWidgetStore.getConfig(this)
         isLightTheme = cfg.isLight()
         val (y, m, sel) = StarHelmWidgetStore.getCalendarState(this)
