@@ -337,6 +337,19 @@
      Formatting & DOM Helpers
      ======================================================================== */
 
+  function setBoundedCache(obj, key, val, cap = 30) {
+    if (!obj || !key) return;
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      delete obj[key];
+    }
+    obj[key] = val;
+    const keys = Object.keys(obj);
+    while (keys.length > cap) {
+      const oldest = keys.shift();
+      if (oldest !== undefined) delete obj[oldest];
+    }
+  }
+
   function stripAnsi(str) {
     return String(str || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g, '');
   }
@@ -1741,6 +1754,7 @@
       return S.pfCache[key] || null;
     }
     if (!force && S.pfCache[key]) {
+      setBoundedCache(S.pfCache, key, S.pfCache[key], 30);
       S.pfTaskId = taskId;
       S.pfRepoPath = rp;
       S.pfLoading = false;
@@ -1756,7 +1770,7 @@
     try {
       const report = await callBackend('analyzeTaskPreflight', { taskId, repoPath: rp });
       if (S.pfSeq !== seq) return null;
-      S.pfCache[key] = report;
+      setBoundedCache(S.pfCache, key, report, 30);
       S.pfLoading = false;
       if (slot && $('#dispatchModal')?.classList.contains('open') && S.pfTaskId === taskId) {
         slot.innerHTML = renderPreflightSlotHTML(taskId, report, false);
@@ -4572,19 +4586,31 @@
       const tid = key.slice(0, sep);
       const mid = key.slice(sep + 1);
       if (cache[key]) {
-        img.src = cache[key];
+        const hit = cache[key];
+        setBoundedCache(cache, key, hit, 32);
+        img.src = hit;
         img.dataset.hydrated = '1';
         img.closest('.sm-swb-att-img-card')?.classList.add('is-loaded');
         return;
       }
       if (pending.has(key)) return;
       pending.add(key);
-      callBackend('previewSourceMedia', { taskId: tid, mediaId: mid, thumb: true })
+      const tObj = getTaskById(tid);
+      const mediaObj = Array.isArray(tObj?.sourceMedia) ? tObj.sourceMedia.find(m => m && m.id === mid) : null;
+      callBackend('previewSourceMedia', {
+        taskId: tid,
+        mediaId: mid,
+        remoteId: String(mediaObj?.remoteId || ''),
+        remoteUrl: String(mediaObj?.remoteUrl || ''),
+        name: String(mediaObj?.name || ''),
+        blobSha256: String(mediaObj?.blobSha256 || ''),
+        thumb: true,
+      })
         .then(res => {
           pending.delete(key);
           const url = String(res?.dataUrl || '').trim();
           if (!url) return;
-          cache[key] = url;
+          setBoundedCache(cache, key, url, 32);
           document.querySelectorAll(`img[data-sm-thumb="${CSS.escape(key)}"]`).forEach(el => {
             el.src = url;
             el.dataset.hydrated = '1';
@@ -6058,7 +6084,7 @@
 
     const eligibleSt = t.st === 'review' || t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'shelved' || t.st === 'done';
     const hasWorkspace = Boolean(t.workspacePath || t.repoPath) && t.bay !== 'cloud_ai';
-    const hasRelevantData = t.isCodeTask || t.source === 'yunxiao' || (t.files || []).length > 0 || Boolean(t.devOps) || (t.reviewFindings || []).length > 0 || Boolean(t.baseline) || Boolean(t.branchName) || (canGit && hasWorkspace);
+    const hasRelevantData = t.isCodeTask || t.source === 'yunxiao' || (t.files || []).length > 0 || (Number(t.fileCount) || 0) > 0 || Boolean(t.devOps) || (t.reviewFindings || []).length > 0 || Boolean(t.baseline) || Boolean(t.branchName) || (canGit && hasWorkspace);
     if (!eligibleSt || !hasRelevantData) return null;
 
     if (t.st === 'running') {
@@ -6711,7 +6737,7 @@
     const allTasks = getTasks();
     const pendingRelSet = new Set(allTasks.filter(x => x.release?.stage === 'pending_prod').map(x => x.id));
     const linkedPendingCountOf = (t) => {
-      if (t?.release?.taskRole !== 'deploy' || !Array.isArray(t.release?.sourceTaskIds)) return 0;
+      if (t?.release?.deployMode !== 'deploy' || !Array.isArray(t.release?.sourceTaskIds)) return 0;
       return t.release.sourceTaskIds.filter(sid => pendingRelSet.has(sid)).length;
     };
 
@@ -6770,7 +6796,7 @@
     S.batchCloseRows = Object.create(null);
     S.batchCloseOrder = reviewTasks.map(t => t.id);
     for (const t of reviewTasks) {
-      const hasLinkedPending = t?.release?.taskRole === 'deploy' && Array.isArray(t.release?.sourceTaskIds) && t.release.sourceTaskIds.some(sid => pendingRelSet.has(sid));
+      const hasLinkedPending = t?.release?.deployMode === 'deploy' && Array.isArray(t.release?.sourceTaskIds) && t.release.sourceTaskIds.some(sid => pendingRelSet.has(sid));
       S.batchCloseRows[t.id] = {
         checked: presetSet.size ? presetSet.has(t.id) : !hasLinkedPending,
         note: String(t.wb || t.summary || '').split(/\r?\n/).map(ln => mdPlain(ln).trim()).filter(Boolean).join('\n').slice(0, 360),
@@ -7435,7 +7461,7 @@
       S.inboxPfLoading[tid] = true;
       core?.renderFocus();
       try {
-        S.inboxPfByTask[tid] = await callBackend('analyzeTaskPreflight', { taskId: tid, repoPath: t?.repoPath || '' });
+        setBoundedCache(S.inboxPfByTask, tid, await callBackend('analyzeTaskPreflight', { taskId: tid, repoPath: t?.repoPath || '' }), 30);
       } catch (err) {
         toast('需求体检失败：' + errMsg(err), 'warn');
       } finally {
@@ -9304,7 +9330,7 @@
       if (core?.ui?.selectedId === tid) core?.renderFocus();
       refreshReviewWorkbenchModal();
       try {
-        S.checklistByTask[tid] = await callBackend('generateReviewChecklist', { taskId: tid, useAi: true });
+        setBoundedCache(S.checklistByTask, tid, await callBackend('generateReviewChecklist', { taskId: tid, useAi: true }), 30);
         toast('已生成需求验收对照清单');
       } catch (err) {
         toast('生成验收清单失败：' + errMsg(err), 'warn');

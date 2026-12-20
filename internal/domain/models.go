@@ -269,10 +269,11 @@ type TaskEditRequest struct {
 	ReclaimToSelf   bool     `json:"reclaimToSelf,omitempty"`
 	StatusID        string   `json:"statusId,omitempty"`
 	StatusName      string   `json:"statusName,omitempty"`
-	Progress        int      `json:"progress,omitempty"`
-	HasProgress     bool     `json:"hasProgress,omitempty"`
-	AsyncRemoteSync bool     `json:"asyncSync,omitempty"`
-	Lean            bool     `json:"lean,omitempty"`
+	Progress            int      `json:"progress,omitempty"`
+	HasProgress         bool     `json:"hasProgress,omitempty"`
+	PreserveOmittedBody bool     `json:"preserveOmittedBody,omitempty"`
+	AsyncRemoteSync     bool     `json:"asyncSync,omitempty"`
+	Lean                bool     `json:"lean,omitempty"`
 }
 
 // SourceNoticeEvent records a verified remote source notification so ignored notices

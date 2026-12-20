@@ -37,9 +37,11 @@ import (
 const (
 	compactionOpThreshold   = 500
 	compactionMaxAge        = 7 * 24 * time.Hour
-	opChunkRetentionAge     = 7 * 24 * time.Hour
-	chunkRetentionAge       = 30 * 24 * time.Hour
-	orphanBlobGCInterval    = 7 * 24 * time.Hour
+	opChunkRetentionAge      = 24 * time.Hour
+	chunkRetentionAge        = 72 * time.Hour
+	tombstoneRetentionAge    = 30 * 24 * time.Hour
+	orphanBlobGCInterval     = 24 * time.Hour
+	archivalBlobRetentionAge = 7 * 24 * time.Hour
 	uploadDebounceWindow    = 1200 * time.Millisecond
 	activePollInterval      = 10 * time.Second
 	wsConnectedPollInterval = 60 * time.Second
@@ -269,12 +271,14 @@ type Engine struct {
 	statusCacheMu           sync.Mutex
 	statusCacheValid        bool
 	statusCacheMutationSeq  uint64
+	statusCacheSyncOpsSeq   uint64
 	statusCachePendingOps   int
 	statusCacheRepoMappings []domain.LocalRepoMapping
 	lastHotPushedOpID      string
 	blobUploadInFlight       atomic.Bool
 	taskBlobBackfillInFlight atomic.Bool
 	blobGCInFlight           atomic.Bool
+	blobGCMu                 sync.Mutex
 	uploadRunning          atomic.Bool
 	uploadDirty            atomic.Bool
 	syncRunning            atomic.Bool
@@ -2520,6 +2524,9 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 		if err := e.store.MarkSyncOpsUploaded(ctx, ids); err != nil {
 			return err
 		}
+		e.statusCacheMu.Lock()
+		e.statusCacheValid = false
+		e.statusCacheMu.Unlock()
 		e.mu.Lock()
 		e.opsSinceCompact += len(pending)
 		e.mu.Unlock()
@@ -2643,8 +2650,14 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	// 5. Offline dual-run conflict circuit breaker (§5.2).
 	e.checkDualRunConflicts(ctx)
 
-	// 6. Periodic compaction & 7-day orphan blob GC.
+	// 6. Periodic compaction, proactive space-pressure compaction & 24h orphan blob GC.
 	nowCheck := e.nowFn().UTC()
+	var usedBytes, quotaBytes int64
+	if ext, ok := mb.(mailbox.ExtendedMailbox); ok {
+		q := ext.LastQuota()
+		usedBytes = q.UsedBytes
+		quotaBytes = q.QuotaBytes
+	}
 	e.mu.Lock()
 	if e.lastCompactionAt.IsZero() {
 		if e.meta != nil && e.meta.LastCompactionAt != nil && !e.meta.LastCompactionAt.IsZero() {
@@ -2655,18 +2668,24 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 			e.lastCompactionAt = nowCheck
 		}
 	}
-	needCompact := e.opsSinceCompact >= compactionOpThreshold || nowCheck.Sub(e.lastCompactionAt) >= compactionMaxAge
+	spacePressure := usedBytes > 0 && quotaBytes > 0 && usedBytes*100/quotaBytes >= 25 && nowCheck.Sub(e.lastCompactionAt) >= 6*time.Hour
+	needCompact := e.opsSinceCompact >= compactionOpThreshold || nowCheck.Sub(e.lastCompactionAt) >= compactionMaxAge || spacePressure
 	needGC := e.lastGCAt.IsZero() || nowCheck.Sub(e.lastGCAt) >= orphanBlobGCInterval
 	e.mu.Unlock()
-	if needCompact {
-		_ = e.CompactNow(ctx, true)
+	if spacePressure {
+		_ = e.reclaimArchivedTaskBlobs(ctx)
 	}
-	if needGC && !e.closed.Load() && !e.blobGCInFlight.Load() {
+	if needCompact {
+		_ = e.compactWithPolicy(ctx, true, false)
+	}
+	if spacePressure {
+		_ = e.RunOrphanBlobGC(ctx)
+	} else if needGC && !e.closed.Load() && !e.blobGCInFlight.Load() {
 		go func() {
-			if e.closed.Load() {
+			if e.closed.Load() || e.blobGCInFlight.Load() {
 				return
 			}
-			_ = e.RunOrphanBlobGC(e.lifecycleCtx())
+			_ = e.runOrphanBlobGCWithCutoff(e.lifecycleCtx(), chunkRetentionAge, false)
 		}()
 	}
 
@@ -4109,7 +4128,7 @@ func (e *Engine) compactWithPolicy(ctx context.Context, pruneOld bool, emergency
 		if pruner, ok := any(e.store).(interface {
 			PruneStaleSyncMetadata(context.Context, time.Duration) error
 		}); ok {
-			_ = pruner.PruneStaleSyncMetadata(ctx, chunkRetentionAge)
+			_ = pruner.PruneStaleSyncMetadata(ctx, tombstoneRetentionAge)
 		}
 	}
 
@@ -4203,14 +4222,34 @@ func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
 	}
 }
 
-// RunOrphanBlobGC runs fail-closed mark-and-sweep GC under a distributed lease, removing >30d unreferenced blobs (§5.5).
+// RunOrphanBlobGC runs fail-closed mark-and-sweep GC under a distributed lease, removing unreferenced blobs older than chunkRetentionAge (§5.5).
 // Any failure listing/fetching/decrypting local refs, host objects, snapshots, or uncompacted ops aborts BEFORE deleting any blob.
 // Chunk fetches run with bounded parallelism and the GC lease is automatically renewed if GC runs >60s.
 func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
-	if !e.blobGCInFlight.CompareAndSwap(false, true) {
-		return nil
+	return e.runOrphanBlobGCWithCutoff(ctx, chunkRetentionAge, true)
+}
+
+func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.Duration, waitIfBusy bool) error {
+	if cutoffAge < 0 {
+		cutoffAge = chunkRetentionAge
 	}
-	defer e.blobGCInFlight.Store(false)
+	if waitIfBusy {
+		e.blobGCMu.Lock()
+		e.blobGCInFlight.Store(true)
+		defer func() {
+			e.blobGCInFlight.Store(false)
+			e.blobGCMu.Unlock()
+		}()
+	} else {
+		if !e.blobGCMu.TryLock() {
+			return nil
+		}
+		e.blobGCInFlight.Store(true)
+		defer func() {
+			e.blobGCInFlight.Store(false)
+			e.blobGCMu.Unlock()
+		}()
+	}
 
 	tok, ok, err := e.AcquireLease(ctx, "worker:blob_gc", "", 2*time.Minute)
 	if err != nil || !ok {
@@ -4431,7 +4470,7 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 	}
 
 	maybeRenewLease()
-	cutoff := e.nowFn().UTC().Add(-chunkRetentionAge)
+	cutoff := e.nowFn().UTC().Add(-cutoffAge)
 	var keysToDelete []string
 	for _, b := range blobs {
 		if b.ModTime.IsZero() || !b.ModTime.Before(cutoff) {
@@ -4459,6 +4498,173 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 		_ = e.store.SaveSyncSpaceMeta(gcCtx, *metaToSave)
 	}
 	return nil
+}
+
+// GetSpaceUsageBreakdown lists mailbox objects under a bounded timeout and aggregates
+// byte sizes and object counts across snapshots, ops, blobs, and other metadata objects.
+func (e *Engine) GetSpaceUsageBreakdown(ctx context.Context) (map[string]any, error) {
+	e.mu.RLock()
+	enabled := e.enabled
+	mb := e.mb
+	e.mu.RUnlock()
+	if !enabled || mb == nil {
+		return nil, errors.New("sync: space is not enabled")
+	}
+	listCtx := ctx
+	if listCtx == nil {
+		listCtx = context.Background()
+	}
+	if _, hasDeadline := listCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		listCtx, cancel = context.WithTimeout(listCtx, 20*time.Second)
+		defer cancel()
+	}
+	objs, err := mb.List(listCtx, "")
+	if err != nil {
+		return nil, err
+	}
+	var snapBytes, opsBytes, blobBytes, otherBytes int64
+	var snapCount, opsCount, blobCount, otherCount int
+	for _, o := range objs {
+		sz := o.Size
+		if sz < 0 {
+			sz = 0
+		}
+		key := strings.TrimLeft(o.Key, "/")
+		switch {
+		case strings.HasPrefix(key, "blobs/"):
+			blobBytes += sz
+			blobCount++
+		case strings.Contains(key, "/snapshots/"):
+			snapBytes += sz
+			snapCount++
+		case strings.Contains(key, "/ops/"):
+			opsBytes += sz
+			opsCount++
+		default:
+			otherBytes += sz
+			otherCount++
+		}
+	}
+	totalBytes := snapBytes + opsBytes + blobBytes + otherBytes
+	var usedBytes, quotaBytes int64
+	if ext, ok := mb.(mailbox.ExtendedMailbox); ok {
+		q := ext.LastQuota()
+		usedBytes = q.UsedBytes
+		quotaBytes = q.QuotaBytes
+	}
+	if usedBytes == 0 && totalBytes > 0 {
+		usedBytes = totalBytes
+	}
+	return map[string]any{
+		"snapshots":     map[string]any{"bytes": snapBytes, "count": snapCount},
+		"ops":           map[string]any{"bytes": opsBytes, "count": opsCount},
+		"blobs":         map[string]any{"bytes": blobBytes, "count": blobCount},
+		"other":         map[string]any{"bytes": otherBytes, "count": otherCount},
+		"snapshotBytes": snapBytes,
+		"snapshotCount": snapCount,
+		"opsBytes":      opsBytes,
+		"opsCount":      opsCount,
+		"blobBytes":     blobBytes,
+		"blobCount":     blobCount,
+		"otherBytes":    otherBytes,
+		"otherCount":    otherCount,
+		"objectCount":   snapCount + opsCount + blobCount + otherCount,
+		"totalBytes":    totalBytes,
+		"usedBytes":     usedBytes,
+		"quotaBytes":    quotaBytes,
+	}, nil
+}
+
+// refreshQuota refreshes cached quota counters from supporting mailbox backends.
+func (e *Engine) refreshQuota(ctx context.Context) (mailbox.QuotaInfo, error) {
+	e.mu.RLock()
+	mb := e.mb
+	e.mu.RUnlock()
+	if mb == nil {
+		return mailbox.QuotaInfo{}, errors.New("sync: space is not enabled")
+	}
+	qCtx := ctx
+	if qCtx == nil {
+		qCtx = context.Background()
+	}
+	if _, hasDeadline := qCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		qCtx, cancel = context.WithTimeout(qCtx, 15*time.Second)
+		defer cancel()
+	}
+	_, err := mb.List(qCtx, "group.json")
+	if ext, ok := mb.(mailbox.ExtendedMailbox); ok {
+		return ext.LastQuota(), err
+	}
+	return mailbox.QuotaInfo{}, err
+}
+
+// CompactAndGCNow performs on-demand aggressive compaction (keeping only the latest snapshot generation
+// and pruning ops >1h old) followed by orphan blob GC with a 1-hour grace period, refreshes quota &
+// usage breakdown, and returns before/after/reclaimed byte metrics along with live SyncStatus.
+func (e *Engine) CompactAndGCNow(ctx context.Context) (map[string]any, error) {
+	e.syncRunMu.Lock()
+	defer e.syncRunMu.Unlock()
+
+	e.mu.RLock()
+	enabled := e.enabled
+	mb := e.mb
+	hasMeta := e.meta != nil
+	e.mu.RUnlock()
+	if !enabled || mb == nil || !hasMeta {
+		return nil, errors.New("sync: space is not enabled")
+	}
+
+	var beforeBytes int64
+	if beforeBreakdown, bErr := e.GetSpaceUsageBreakdown(ctx); bErr == nil {
+		if v, ok := beforeBreakdown["usedBytes"].(int64); ok && v > 0 {
+			beforeBytes = v
+		} else if v, ok := beforeBreakdown["totalBytes"].(int64); ok {
+			beforeBytes = v
+		}
+	} else if st := e.Status(ctx); st != nil {
+		beforeBytes = st.UsedBytes
+	}
+
+	_ = e.reclaimArchivedTaskBlobs(ctx)
+	if err := e.compactWithPolicy(ctx, true, true); err != nil {
+		e.handleMailboxError(ctx, err)
+		return nil, err
+	}
+	if err := e.runOrphanBlobGCWithCutoff(ctx, 1*time.Hour, true); err != nil {
+		return nil, err
+	}
+
+	breakdown, bErr := e.GetSpaceUsageBreakdown(ctx)
+	var afterBytes int64
+	if bErr == nil && breakdown != nil {
+		if v, ok := breakdown["usedBytes"].(int64); ok && v > 0 {
+			afterBytes = v
+		} else if v, ok := breakdown["totalBytes"].(int64); ok {
+			afterBytes = v
+		}
+	} else {
+		_, _ = e.refreshQuota(ctx)
+		if st := e.Status(ctx); st != nil {
+			afterBytes = st.UsedBytes
+		}
+	}
+
+	reclaimedBytes := beforeBytes - afterBytes
+	if reclaimedBytes < 0 {
+		reclaimedBytes = 0
+	}
+
+	status := e.Status(ctx)
+	e.emitStatus(ctx)
+	return map[string]any{
+		"beforeBytes":    beforeBytes,
+		"afterBytes":     afterBytes,
+		"reclaimedBytes": reclaimedBytes,
+		"breakdown":      breakdown,
+		"status":         status,
+	}, nil
 }
 
 // SetSelfUpdateProgress updates this host's self-update progress state in memory and
@@ -5581,6 +5787,90 @@ func isBackfillEligibleTaskStatus(st domain.TaskStatus) bool {
 	}
 }
 
+// isTaskBlobRetentionActive returns true when a task should retain cloud-synced SourceMedia,
+// screen, and steps blobs in the Relay mailbox. Archived/cancelled tasks and Done tasks older
+// than 7 days rely on local cache + on-demand DingTalk/Yunxiao/peer fetch instead of consuming
+// permanent cloud quota.
+func isTaskBlobRetentionActive(t domain.Task, now time.Time) bool {
+	switch t.Status {
+	case domain.StatusArchived, domain.StatusCancelled:
+		return false
+	case domain.StatusDone:
+		ref := t.UpdatedAt
+		if ref.IsZero() {
+			ref = t.CreatedAt
+		}
+		if !ref.IsZero() && now.Sub(ref) > archivalBlobRetentionAge {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+// reclaimArchivedTaskBlobs clears cloud blob references (SourceMedia.BlobSHA256, ScreenBlobSHA256,
+// StepsBlobSHA256) on archived/cancelled tasks and old (>7d) done tasks so Orphan Blob GC can
+// reclaim cloud quota without removing LocalPath or external RemoteID/RemoteURL metadata.
+func (e *Engine) reclaimArchivedTaskBlobs(ctx context.Context) int {
+	if e.store == nil || e.closed.Load() {
+		return 0
+	}
+	tasks, err := e.store.ListTasksLight(ctx)
+	if err != nil || len(tasks) == 0 {
+		return 0
+	}
+	now := e.nowFn().UTC()
+	reclaimedTasks := 0
+	for _, t := range tasks {
+		if ctx.Err() != nil {
+			break
+		}
+		if isTaskBlobRetentionActive(t, now) {
+			continue
+		}
+		hasRef := strings.TrimSpace(t.ScreenBlobSHA256) != "" || strings.TrimSpace(t.StepsBlobSHA256) != ""
+		if !hasRef {
+			for _, sm := range t.SourceMedia {
+				if strings.TrimSpace(sm.BlobSHA256) != "" {
+					hasRef = true
+					break
+				}
+			}
+		}
+		if !hasRef {
+			continue
+		}
+		changed := false
+		_, uErr := e.store.UpdateTaskQuiet(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+			if isTaskBlobRetentionActive(*cur, now) {
+				return false, nil
+			}
+			localChanged := false
+			if strings.TrimSpace(cur.ScreenBlobSHA256) != "" {
+				cur.ScreenBlobSHA256 = ""
+				localChanged = true
+			}
+			if strings.TrimSpace(cur.StepsBlobSHA256) != "" {
+				cur.StepsBlobSHA256 = ""
+				localChanged = true
+			}
+			for i := range cur.SourceMedia {
+				if strings.TrimSpace(cur.SourceMedia[i].BlobSHA256) != "" {
+					cur.SourceMedia[i].BlobSHA256 = ""
+					localChanged = true
+				}
+			}
+			changed = localChanged
+			return localChanged, nil
+		})
+		if uErr == nil && changed {
+			reclaimedTasks++
+		}
+	}
+	return reclaimedTasks
+}
+
 func (e *Engine) shouldSkipOversizedBackfill(key string) bool {
 	e.mu.RLock()
 	exp, ok := e.backfillOversizedSkip[key]
@@ -5667,23 +5957,27 @@ func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
 		sourceMedia []domain.SourceMedia
 	}
 	var jobs []backfillJob
+	nowBackfill := e.nowFn().UTC()
 	for _, t := range tasks {
 		if len(jobs) >= maxTaskBlobBackfillPerCycle {
 			break
 		}
+		retainBlobs := isTaskBlobRetentionActive(t, nowBackfill)
 		needMedia := false
-		for _, sm := range t.SourceMedia {
-			lp := strings.TrimSpace(sm.LocalPath)
-			if lp != "" && strings.TrimSpace(sm.BlobSHA256) == "" {
-				if info, sErr := os.Stat(lp); sErr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxSourceMediaBlobUploadBytes {
-					needMedia = true
-					break
+		if retainBlobs {
+			for _, sm := range t.SourceMedia {
+				lp := strings.TrimSpace(sm.LocalPath)
+				if lp != "" && strings.TrimSpace(sm.BlobSHA256) == "" {
+					if info, sErr := os.Stat(lp); sErr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxSourceMediaBlobUploadBytes {
+						needMedia = true
+						break
+					}
 				}
 			}
 		}
 		eligible := isBackfillEligibleTaskStatus(t.Status)
-		needScreen := eligible && strings.TrimSpace(t.ScreenBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("screen:"+t.ID)
-		needSteps := eligible && strings.TrimSpace(t.StepsBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("steps:"+t.ID)
+		needScreen := eligible && retainBlobs && strings.TrimSpace(t.ScreenBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("screen:"+t.ID)
+		needSteps := eligible && retainBlobs && strings.TrimSpace(t.StepsBlobSHA256) == "" && !e.shouldSkipOversizedBackfill("steps:"+t.ID)
 		checkOwner := eligible && strings.TrimSpace(t.OwnerHostID) == "" && selfHostID != ""
 		if !needMedia && !needScreen && !needSteps && !checkOwner {
 			continue
@@ -6274,8 +6568,9 @@ func (e *Engine) Status(ctx context.Context) *domain.SyncStatus {
 		}
 
 		seqBefore := e.store.MutationSeq()
+		opsSeqBefore := e.store.SyncOpsSeq()
 		e.statusCacheMu.Lock()
-		hit := e.statusCacheValid && e.statusCacheMutationSeq == seqBefore
+		hit := e.statusCacheValid && e.statusCacheMutationSeq == seqBefore && e.statusCacheSyncOpsSeq == opsSeqBefore
 		if hit {
 			st.PendingOps = e.statusCachePendingOps
 			if len(e.statusCacheRepoMappings) > 0 {
@@ -6292,10 +6587,11 @@ func (e *Engine) Status(ctx context.Context) *domain.SyncStatus {
 			if mErr == nil {
 				st.RepoMappings = mappings
 			}
-			if pErr == nil && mErr == nil && e.store.MutationSeq() == seqBefore {
+			if pErr == nil && mErr == nil && e.store.MutationSeq() == seqBefore && e.store.SyncOpsSeq() == opsSeqBefore {
 				e.statusCacheMu.Lock()
 				e.statusCacheValid = true
 				e.statusCacheMutationSeq = seqBefore
+				e.statusCacheSyncOpsSeq = opsSeqBefore
 				e.statusCachePendingOps = pending
 				if len(mappings) > 0 {
 					e.statusCacheRepoMappings = append([]domain.LocalRepoMapping(nil), mappings...)

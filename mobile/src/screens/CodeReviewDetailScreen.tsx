@@ -21,8 +21,9 @@ import { GlassButton, GlassSurface } from '../components/LiquidGlass';
 import { InlineMarkdownText, MarkdownView } from '../components/MarkdownView';
 import { DiffCodeView } from '../components/AgentOutputView';
 import { usePreviewActions } from '../context/PreviewContext';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { RADIUS, type ThemePalette } from '../theme';
-import type { CodeReviewFinding, CodeReviewItem, RepoEntry } from '../types';
+import type { CodeReviewFinding, CodeReviewItem, MobileSyncSpaceInfo, RepoEntry } from '../types';
 
 const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -40,6 +41,9 @@ interface CodeReviewDetailScreenProps {
   theme: ThemePalette;
   item: CodeReviewItem;
   repos?: RepoEntry[];
+  activeHostId?: string;
+  syncSpace?: MobileSyncSpaceInfo | null;
+  memberAliases?: Record<string, string> | null;
   online: boolean;
   diffText: string | null;
   diffError?: string;
@@ -314,6 +318,9 @@ export function CodeReviewDetailScreen({
   theme,
   item,
   repos,
+  activeHostId,
+  syncSpace,
+  memberAliases,
   online,
   diffText,
   diffError = '',
@@ -330,6 +337,17 @@ export function CodeReviewDetailScreen({
   onSubmit,
 }: CodeReviewDetailScreenProps) {
   const extItem = item as ExtendedCodeReviewItem;
+  const reviewerHostLabel = useMemo(() => {
+    const revId = String(item.reviewerHostId || '').trim();
+    const localId = String(activeHostId || '').trim();
+    if (!revId || (localId && revId.toLowerCase() === localId.toLowerCase())) return '';
+    return resolvePeerHostName(
+      revId,
+      syncSpace?.peers,
+      undefined,
+      memberAliases || syncSpace?.memberAliases,
+    );
+  }, [item.reviewerHostId, activeHostId, syncSpace?.peers, syncSpace?.memberAliases, memberAliases]);
   const [tab, setTab] = useState<'review' | 'diff' | 'history'>('review');
   const [summary, setSummary] = useState(item.summary || '');
   const [summaryMode, setSummaryMode] = useState<'edit' | 'preview'>('edit');
@@ -992,6 +1010,15 @@ export function CodeReviewDetailScreen({
                     </Text>
                   </View>
                 )}
+
+                {reviewerHostLabel ? (
+                  <View style={[styles.statusPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                    <Ionicons name="desktop-outline" size={11.5} color={theme.text2} />
+                    <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                      {reviewerHostLabel}
+                    </Text>
+                  </View>
+                ) : null}
               </View>
 
               {item.url ? (

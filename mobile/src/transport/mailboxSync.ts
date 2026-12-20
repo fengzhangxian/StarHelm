@@ -3099,7 +3099,7 @@ export class OfflineMailboxClient {
 
     return {
       tasks,
-      ...(Object.keys(memberAliases).length > 0 ? { memberAliases } : {}),
+      memberAliases,
       snapshotKeys,
       appliedOpKeys,
       skippedPreSnapshotOps,

@@ -23,6 +23,7 @@ import { BottomSheet } from './BottomSheet';
 import { GlassButton, LiquidBackdrop } from './LiquidGlass';
 import { InlinePreviewImage, MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot } from '../utils/media';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   ChatMessage,
@@ -30,6 +31,7 @@ import type {
   ChatSession,
   ChatSessionDetail,
   MobileStationOption,
+  MobileSyncSpaceInfo,
   RepoEntry,
 } from '../types';
 
@@ -72,6 +74,8 @@ export interface ChatModalProps {
   online: boolean;
   stations: MobileStationOption[];
   repos: RepoEntry[];
+  syncSpace?: MobileSyncSpaceInfo | null;
+  memberAliases?: Record<string, string> | null;
   contextRefSuggestion?: ChatReference | null;
   eventTick: number;
   streamState?: { sessionId: string; text: string; engine?: string } | null;
@@ -269,6 +273,8 @@ function ChatModalInner({
   online,
   stations,
   repos,
+  syncSpace,
+  memberAliases,
   contextRefSuggestion,
   eventTick,
   streamState,
@@ -414,18 +420,6 @@ function ChatModalInner({
     void refreshSessions(false);
   }, [eventTick, visible, online, refreshSessions]);
 
-  // Stable safety-net poll while a reply is actively running (callbacks read from ref so interval never resets).
-  const isRunning = Boolean(detail?.running && detail.session.id === activeId);
-  useEffect(() => {
-    if (!visible || !online || !activeId || !isRunning) return;
-    const t = setInterval(() => {
-      const cur = activeIdRef.current;
-      if (!cur) return;
-      void fetchDetailSafe(cur);
-    }, 2500);
-    return () => clearInterval(t);
-  }, [visible, online, activeId, isRunning, fetchDetailSafe]);
-
   const currentMeta = useMemo(() => {
     if (detail?.session && detail.session.id === activeId) return detail.session;
     const hit = sessions.find(s => s.id === activeId);
@@ -440,6 +434,38 @@ function ChatModalInner({
       updatedAt: '',
     } as ChatSession;
   }, [detail, sessions, activeId, draftStationId, draftRepoPath, draftIncludeCtx]);
+
+  // Stable safety-net poll while a reply is actively running (local or on a peer host).
+  const activeDetailMatches = detail?.session?.id === activeId;
+  const isLocalRunning = Boolean(activeDetailMatches && detail?.running);
+  const isRemoteRunning = Boolean(
+    (activeDetailMatches && (detail?.remoteRunning || detail?.session?.remoteRunning)) ||
+      (!activeDetailMatches && currentMeta.remoteRunning),
+  );
+  const isRunning = isLocalRunning || isRemoteRunning;
+  const remoteHostId =
+    (activeDetailMatches ? detail?.activeHostId || detail?.session?.activeHostId : undefined) ||
+    currentMeta.activeHostId ||
+    '';
+  const remoteHostLabel = useMemo(() => {
+    if (!remoteHostId) return '';
+    return resolvePeerHostName(
+      remoteHostId,
+      syncSpace?.peers,
+      undefined,
+      memberAliases || syncSpace?.memberAliases,
+    );
+  }, [remoteHostId, syncSpace?.peers, syncSpace?.memberAliases, memberAliases]);
+
+  useEffect(() => {
+    if (!visible || !online || !activeId || !isRunning) return;
+    const t = setInterval(() => {
+      const cur = activeIdRef.current;
+      if (!cur) return;
+      void fetchDetailSafe(cur);
+    }, 2500);
+    return () => clearInterval(t);
+  }, [visible, online, activeId, isRunning, fetchDetailSafe]);
 
   const messages = detail?.session?.id === activeId ? detail.messages || [] : [];
   const queuedMessages = detail?.session?.id === activeId ? detail.session.queuedMessages || [] : [];
@@ -947,6 +973,25 @@ function ChatModalInner({
                     {activeStationName}
                   </Text>
                 </Pressable>
+                {isRemoteRunning && (
+                  <View
+                    style={[
+                      styles.capsule,
+                      {
+                        backgroundColor: theme.accentSoft,
+                        borderColor: theme.accentBorder,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="desktop-outline" size={12.5} color={theme.accent} />
+                    <Text
+                      style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}
+                      numberOfLines={1}
+                    >
+                      {remoteHostLabel || '远端主机'}
+                    </Text>
+                  </View>
+                )}
               </ScrollView>
             </View>
 
@@ -1004,14 +1049,40 @@ function ChatModalInner({
                         <MarkdownView content={liveStreamText} theme={theme} baseDir={currentMeta.repoPath || undefined} />
                       </View>
                     )}
-                    <View style={[styles.thinkingBox, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                    <View
+                      style={[
+                        styles.thinkingBox,
+                        {
+                          backgroundColor: theme.card,
+                          borderColor: isRemoteRunning && !isLocalRunning ? theme.accentBorder : theme.border,
+                        },
+                      ]}
+                    >
                       <ActivityIndicator size="small" color={theme.accent} />
-                      <Text style={{ color: theme.text2, fontSize: 12.5 }}>
+                      {isRemoteRunning && !isLocalRunning && remoteHostLabel ? (
+                        <View
+                          style={[
+                            styles.remoteHostPill,
+                            { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                          ]}
+                        >
+                          <Ionicons name="desktop-outline" size={11} color={theme.accent} />
+                          <Text
+                            style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}
+                            numberOfLines={1}
+                          >
+                            {remoteHostLabel}
+                          </Text>
+                        </View>
+                      ) : null}
+                      <Text style={{ color: theme.text2, fontSize: 12.5, flexShrink: 1 }}>
                         {sending
                           ? '正在发送…'
-                          : liveStreamText
-                            ? `${liveStreamEngine ? liveStreamEngine + ' · ' : ''}正在输出…`
-                            : `${liveStreamEngine ? liveStreamEngine + ' ' : ''}正在思考…`}
+                          : isRemoteRunning && !isLocalRunning
+                            ? '远端主机正在生成回复…'
+                            : liveStreamText
+                              ? `${liveStreamEngine ? liveStreamEngine + ' · ' : ''}正在输出…`
+                              : `${liveStreamEngine ? liveStreamEngine + ' ' : ''}正在思考…`}
                       </Text>
                     </View>
                   </View>
@@ -1317,9 +1388,31 @@ function ChatModalInner({
                         </View>
                       ) : (
                         <>
-                          <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '600' }} numberOfLines={1}>
-                            {s.pinned ? '★ ' : ''}{s.title || '新对话'}
-                          </Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Text style={{ color: theme.text1, fontSize: 13.5, fontWeight: '600', flexShrink: 1 }} numberOfLines={1}>
+                              {s.pinned ? '★ ' : ''}{s.title || '新对话'}
+                            </Text>
+                            {s.remoteRunning && (
+                              <View
+                                style={[
+                                  styles.remoteHostPill,
+                                  { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                                ]}
+                              >
+                                <Ionicons name="desktop-outline" size={10} color={theme.accent} />
+                                <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }} numberOfLines={1}>
+                                  {s.activeHostId
+                                    ? resolvePeerHostName(
+                                        s.activeHostId,
+                                        syncSpace?.peers,
+                                        undefined,
+                                        memberAliases || syncSpace?.memberAliases,
+                                      )
+                                    : '远端生成中'}
+                                </Text>
+                              </View>
+                            )}
+                          </View>
                           {Boolean(s.lastPreview) && (
                             <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
                               {s.lastPreview}
@@ -1627,12 +1720,23 @@ const styles = StyleSheet.create({
   thinkingBox: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 8,
     paddingHorizontal: 12,
     paddingVertical: 9,
     borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
     alignSelf: 'flex-start',
+    maxWidth: '100%',
+  },
+  remoteHostPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   composerWrap: {
     borderTopWidth: StyleSheet.hairlineWidth,

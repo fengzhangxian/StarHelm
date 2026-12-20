@@ -2126,6 +2126,29 @@
     }
   }
 
+  function buildWidgetSourceMediaPayload(taskId, mediaOrId, extra = {}) {
+    let media = (mediaOrId && typeof mediaOrId === 'object') ? mediaOrId : null;
+    const mediaId = media ? String(media.id || '') : String(mediaOrId || '');
+    if (!media && taskId && mediaId) {
+      const detailSms = (state.detailTask?.id === taskId && Array.isArray(state.detailTask.sourceMedia)) ? state.detailTask.sourceMedia : [];
+      media = detailSms.find(m => m && m.id === mediaId) || null;
+      if (!media) {
+        const snapTask = (state.snapshot?.tasks || []).find(t => t && t.id === taskId);
+        const snapSms = Array.isArray(snapTask?.sourceMedia) ? snapTask.sourceMedia : [];
+        media = snapSms.find(m => m && m.id === mediaId) || null;
+      }
+    }
+    return {
+      taskId,
+      mediaId,
+      remoteId: String(media?.remoteId || ''),
+      remoteUrl: String(media?.remoteUrl || ''),
+      name: String(media?.name || ''),
+      blobSha256: String(media?.blobSha256 || ''),
+      ...extra,
+    };
+  }
+
   function prefetchDetailMedia(task) {
     if (!task?.id) return;
     const taskId = task.id;
@@ -2155,7 +2178,7 @@
       const key = `${taskId}:${sm.id}`;
       if (!state.sourceMediaCache[key] && !state.sourceMediaPending.has(key)) {
         state.sourceMediaPending.add(key);
-        callBackend('previewSourceMedia', { taskId, mediaId: sm.id, thumb: true })
+        callBackend('previewSourceMedia', buildWidgetSourceMediaPayload(taskId, sm, { thumb: true }))
           .then(res => {
             setBoundedCache(state.sourceMediaCache, key, {
               dataUrl: safeImgSrc(res?.dataUrl || ''),
@@ -2532,7 +2555,7 @@
         .catch(() => { if (hdBadge) hdBadge.hidden = true; });
     } else if (meta.taskId && meta.mediaId) {
       if (hdBadge) hdBadge.hidden = false;
-      callBackend('previewSourceMedia', { taskId: meta.taskId, mediaId: meta.mediaId, thumb: false })
+      callBackend('previewSourceMedia', buildWidgetSourceMediaPayload(meta.taskId, meta.mediaId, { thumb: false }))
         .then(res => {
           if (hdBadge) hdBadge.hidden = true;
           if (res?.dataUrl && img.dataset.hdToken === reqToken) {
@@ -4179,7 +4202,7 @@
       const mediaId = openSM.dataset.openSourceMedia;
       const taskId = openSM.dataset.smTask || state.selectedTaskId;
       showToast('正在打开附件…');
-      callBackend('openSourceMedia', { taskId, mediaId }).catch(err => showToast('打开附件失败：' + (err?.message || err)));
+      callBackend('openSourceMedia', buildWidgetSourceMediaPayload(taskId, mediaId)).catch(err => showToast('打开附件失败：' + (err?.message || err)));
       return;
     }
 
@@ -4261,7 +4284,7 @@
     if (m.localPath) {
       callBackend('openLocalFile', { path: m.localPath, taskId: m.taskId || '' }).catch(err => showToast('打开失败：' + (err?.message || err)));
     } else if (m.taskId && m.mediaId) {
-      callBackend('openSourceMedia', { taskId: m.taskId, mediaId: m.mediaId }).catch(err => showToast('打开失败：' + (err?.message || err)));
+      callBackend('openSourceMedia', buildWidgetSourceMediaPayload(m.taskId, m.mediaId)).catch(err => showToast('打开失败：' + (err?.message || err)));
     }
   });
   (function initWidgetLightboxStage() {
@@ -5056,7 +5079,7 @@
       : '可补充背景说明、套用快捷模板或附加参考文件，确认后立即启动';
 
     const hiddenUnreadyNoteHTML = hiddenUnreadyStations.length > 0
-      ? `<span class="w-pf-bay-unready-note" style="font-size:11px;color:var(--t3);padding:0 4px;white-space:nowrap;" title="${esc(hiddenUnreadyStations.map(s => `${s.name}${s.reason ? `（${s.reason}）` : ''}`).join('、'))}">+${hiddenUnreadyStations.length} 个工位未就绪</span>`
+      ? `<span class="w-pf-bay-unready-note" style="font-size:11px;color:var(--w-text-3);padding:0 4px;white-space:nowrap;" title="${esc(hiddenUnreadyStations.map(s => `${s.name}${s.reason ? `（${s.reason}）` : ''}`).join('、'))}">+${hiddenUnreadyStations.length} 个工位未就绪</span>`
       : '';
     $('#wPfStationPills').innerHTML = visibleStations.map(s => `
       <button type="button" class="w-pf-bay ${s.id === st.id ? 'active' : ''}" data-pf-bay="${esc(s.id)}" ${s.ready ? '' : `disabled title="${esc(s.reason || '未就绪')}"`}>

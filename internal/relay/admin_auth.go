@@ -26,6 +26,7 @@ import (
 const (
 	AdminSessionCookieName  = "starhelm_admin_session"
 	AdminSessionTTL         = 24 * time.Hour
+	MaxAdminSessionsPerUser = 32
 	AdminAuditMaxEntries    = 2000
 	adminAuditWALCompactOps = 256
 	adminSessionPruneGap    = 5 * time.Minute
@@ -229,6 +230,7 @@ type adminSession struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	LastIP    string
+	Seq       uint64
 }
 
 // adminPrincipal represents an authenticated caller for an admin API request.
@@ -418,6 +420,7 @@ type adminAuthStore struct {
 	audit            []AdminAuditEntry
 	auditWALFile     *os.File
 	auditWALOps      int
+	nextSessionSeq   uint64
 
 	initialUsername  string
 	initialPassword  string
@@ -760,6 +763,34 @@ func (st *adminAuthStore) pruneExpiredSessionsLocked(now time.Time) {
 	}
 }
 
+func (st *adminAuthStore) enforceUserSessionCapLocked(userID string, maxSessions int) {
+	if maxSessions <= 0 {
+		return
+	}
+	var userSessions []*adminSession
+	for _, sess := range st.sessions {
+		if sess != nil && sess.UserID == userID {
+			userSessions = append(userSessions, sess)
+		}
+	}
+	if len(userSessions) <= maxSessions {
+		return
+	}
+	sort.Slice(userSessions, func(i, j int) bool {
+		if !userSessions[i].CreatedAt.Equal(userSessions[j].CreatedAt) {
+			return userSessions[i].CreatedAt.Before(userSessions[j].CreatedAt)
+		}
+		if userSessions[i].Seq != userSessions[j].Seq {
+			return userSessions[i].Seq < userSessions[j].Seq
+		}
+		return userSessions[i].Token < userSessions[j].Token
+	})
+	evictCount := len(userSessions) - maxSessions
+	for i := 0; i < evictCount; i++ {
+		delete(st.sessions, userSessions[i].Token)
+	}
+}
+
 func (st *adminAuthStore) revokeUserSessionsLocked(userID, keepToken string) int {
 	n := 0
 	for tok, sess := range st.sessions {
@@ -815,13 +846,16 @@ func (st *adminAuthStore) AuthenticateLogin(username, password, ip string) (*adm
 		return nil, "", errors.New("invalid username or password")
 	}
 	st.pruneExpiredSessionsLocked(now)
+	st.nextSessionSeq++
 	st.sessions[token] = &adminSession{
 		Token:     token,
 		UserID:    u.ID,
 		CreatedAt: now,
 		ExpiresAt: now.Add(AdminSessionTTL),
 		LastIP:    ip,
+		Seq:       st.nextSessionSeq,
 	}
+	st.enforceUserSessionCapLocked(u.ID, MaxAdminSessionsPerUser)
 	loginTime := now
 	u.LastLoginAt = &loginTime
 	u.UpdatedAt = now

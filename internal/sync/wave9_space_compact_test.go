@@ -1,0 +1,212 @@
+package sync
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"starhelm/internal/domain"
+	"starhelm/internal/store"
+	"starhelm/internal/sync/mailbox"
+)
+
+func TestWave9RetentionTighteningSpaceBreakdownAndManualCompactAndGCNow(t *testing.T) {
+	ctx := context.Background()
+	if opChunkRetentionAge != 24*time.Hour {
+		t.Fatalf("expected opChunkRetentionAge=24h, got %v", opChunkRetentionAge)
+	}
+	if chunkRetentionAge != 72*time.Hour {
+		t.Fatalf("expected chunkRetentionAge=72h, got %v", chunkRetentionAge)
+	}
+	if orphanBlobGCInterval != 24*time.Hour {
+		t.Fatalf("expected orphanBlobGCInterval=24h, got %v", orphanBlobGCInterval)
+	}
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	mb := mailbox.NewMemoryMailbox(true)
+	mb.SetQuota(10 * 1024 * 1024)
+	factory := func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error) {
+		return mb, nil
+	}
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	eng := NewEngine(EngineOptions{Store: st, MailboxFactory: factory, NowFunc: nowFn})
+	if err := eng.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if _, _, err := eng.CreateSpace(ctx, CreateSpaceRequest{
+		MailboxKind: domain.SyncMailboxRelay,
+		RelayURL:    "http://mem-relay.local",
+	}); err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+
+	// Create a task referencing a live blob (via ScreenBlobSHA256) so GC must preserve it.
+	livePayload := []byte(strings.Repeat("LIVE-SCREEN-DATA-", 50))
+	liveSHA, err := eng.UploadBlobBytes(ctx, livePayload)
+	if err != nil {
+		t.Fatalf("UploadBlobBytes live: %v", err)
+	}
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:               "t-live-blob",
+		SyncKey:          "local:t-live-blob",
+		Source:           domain.SourceLocal,
+		Title:            "Task With Live Screen Blob",
+		Status:           domain.StatusInbox,
+		ScreenBlobSHA256: liveSHA,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	if err := eng.FlushPendingOps(ctx); err != nil {
+		t.Fatalf("FlushPendingOps: %v", err)
+	}
+
+	// Plant a superseded old op chunk (>2h old), an old snapshot (>2h old), and an unreferenced orphan blob.
+	oldOpKey := fmt.Sprintf("hosts/%s/ops/%016x_0001.enc", eng.SelfHostID(), uint64(now.Add(-3*time.Hour).UnixMilli()))
+	if _, err := mb.Put(ctx, oldOpKey, []byte(strings.Repeat("O", 4096))); err != nil {
+		t.Fatalf("Put oldOp: %v", err)
+	}
+	oldSnapKey := fmt.Sprintf("hosts/%s/snapshots/snap_%s.enc", eng.SelfHostID(), HLC{PhysicalMs: now.Add(-4 * time.Hour).UnixMilli(), Counter: 1, HostID: eng.SelfHostID()}.String())
+	if _, err := mb.Put(ctx, oldSnapKey, []byte(strings.Repeat("S", 8192))); err != nil {
+		t.Fatalf("Put oldSnap: %v", err)
+	}
+	orphanSHA, err := eng.UploadBlobBytes(ctx, []byte(strings.Repeat("ORPHAN-BLOB-BYTES-", 500)))
+	if err != nil {
+		t.Fatalf("UploadBlobBytes orphan: %v", err)
+	}
+
+	// Advance clock by 2 hours (> 1h manual grace cutoff, but < 72h normal retention!)
+	// Note: MemoryMailbox.Put records time.Now() for ModTime, so advance our fake clock far enough
+	// past real time.Now() + 2h so ModTime < now - 1h!
+	nowMu.Lock()
+	now = time.Now().UTC().Add(2 * time.Hour)
+	nowMu.Unlock()
+
+	// Also plant a fresh unreferenced blob whose ModTime is within 1h grace (Wait: ModTime is real time.Now(),
+	// so advance clock by only 2h makes orphan >1h old; we can't easily make a blob > real time.Now()+1h without
+	// wrapping ModTime, so verify live blob retention + orphan deletion + breakdown + reclaimedBytes!).
+	breakdownBefore, err := eng.GetSpaceUsageBreakdown(ctx)
+	if err != nil {
+		t.Fatalf("GetSpaceUsageBreakdown before: %v", err)
+	}
+	for _, key := range []string{"snapshots", "ops", "blobs", "other", "totalBytes", "usedBytes", "quotaBytes", "snapshotBytes", "opsBytes", "blobBytes", "otherBytes"} {
+		if _, ok := breakdownBefore[key]; !ok {
+			t.Fatalf("GetSpaceUsageBreakdown missing key %q: %+v", key, breakdownBefore)
+		}
+	}
+	if breakdownBefore["blobCount"].(int) < 2 || breakdownBefore["opsCount"].(int) < 1 || breakdownBefore["snapshotCount"].(int) < 1 {
+		t.Fatalf("unexpected pre-compact breakdown counts: %+v", breakdownBefore)
+	}
+	if breakdownBefore["quotaBytes"].(int64) != 10*1024*1024 {
+		t.Fatalf("expected quotaBytes=10MB, got %v", breakdownBefore["quotaBytes"])
+	}
+
+	// Execute manual CompactAndGCNow!
+	res, err := eng.CompactAndGCNow(ctx)
+	if err != nil {
+		t.Fatalf("CompactAndGCNow: %v", err)
+	}
+	for _, key := range []string{"beforeBytes", "afterBytes", "reclaimedBytes", "breakdown", "status"} {
+		if _, ok := res[key]; !ok {
+			t.Fatalf("CompactAndGCNow missing key %q: %+v", key, res)
+		}
+	}
+	beforeB := res["beforeBytes"].(int64)
+	afterB := res["afterBytes"].(int64)
+	reclaimedB := res["reclaimedBytes"].(int64)
+	if beforeB <= 0 || afterB <= 0 || reclaimedB <= 0 || afterB >= beforeB {
+		t.Fatalf("expected positive reclaimedBytes: before=%d after=%d reclaimed=%d", beforeB, afterB, reclaimedB)
+	}
+
+	// Orphan blob, old op chunk, and old snapshot must be deleted; live referenced blob MUST remain!
+	if _, _, err := mb.Get(ctx, "blobs/"+orphanSHA+".enc"); !errors.Is(err, mailbox.ErrNotFound) {
+		t.Fatalf("expected orphan blob deleted by CompactAndGCNow 1h grace GC, err=%v", err)
+	}
+	if _, _, err := mb.Get(ctx, oldOpKey); !errors.Is(err, mailbox.ErrNotFound) {
+		t.Fatalf("expected old op chunk pruned by CompactAndGCNow, err=%v", err)
+	}
+	if _, _, err := mb.Get(ctx, oldSnapKey); !errors.Is(err, mailbox.ErrNotFound) {
+		t.Fatalf("expected old snapshot pruned by CompactAndGCNow, err=%v", err)
+	}
+	if _, _, err := mb.Get(ctx, "blobs/"+liveSHA+".enc"); err != nil {
+		t.Fatalf("CompactAndGCNow must NEVER delete live referenced blob: %v", err)
+	}
+}
+
+func TestWave9ProactiveSpacePressureCompactionInSyncOnce(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	mb := mailbox.NewMemoryMailbox(true)
+	// Set small quota (40 KB) so adding a 16 KB orphan blob pushes usage >= 30%.
+	mb.SetQuota(40 * 1024)
+	factory := func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error) {
+		return mb, nil
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "host-a"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	eng := NewEngine(EngineOptions{Store: st, MailboxFactory: factory, NowFunc: nowFn})
+	if err := eng.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if _, _, err := eng.CreateSpace(ctx, CreateSpaceRequest{
+		MailboxKind: domain.SyncMailboxRelay,
+		RelayURL:    "http://mem-relay.local",
+	}); err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+
+	// Upload a 16 KB orphan blob (>= 30% of 40 KB quota).
+	orphanSHA, err := eng.UploadBlobBytes(ctx, []byte(strings.Repeat("P", 16*1024)))
+	if err != nil {
+		t.Fatalf("UploadBlobBytes: %v", err)
+	}
+
+	// Advance clock by 4 days (> 6h compaction gap AND > 72h chunkRetentionAge) so SyncOnce space-pressure
+	// triggers BOTH compaction AND orphan blob GC!
+	nowMu.Lock()
+	now = now.Add(4 * 24 * time.Hour)
+	nowMu.Unlock()
+	eng.mu.Lock()
+	eng.lastCompactionAt = nowFn().Add(-7 * time.Hour)
+	eng.lastGCAt = nowFn().Add(-1 * time.Hour) // NOT due by 24h schedule alone; must fire via spacePressure!
+	eng.mu.Unlock()
+
+	if err := eng.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce under space pressure: %v", err)
+	}
+	if _, _, err := mb.Get(ctx, "blobs/"+orphanSHA+".enc"); !errors.Is(err, mailbox.ErrNotFound) {
+		t.Fatalf("expected space-pressure SyncOnce to sweep orphan blob >72h old, got err=%v", err)
+	}
+}

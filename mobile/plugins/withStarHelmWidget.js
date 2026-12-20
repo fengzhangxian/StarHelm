@@ -3488,7 +3488,7 @@ object StarHelmWidgetStore {
         rv.setTextColor(R.id.widget_item_title, cfg.primaryTextColor())
         rv.setTextViewTextSize(R.id.widget_item_title, TypedValue.COMPLEX_UNIT_SP, cfg.titleSp() * scaleComp)
 
-        val rightText = when {
+        val baseRightText = when {
             item.spanLabel.isNotBlank() -> item.spanLabel
             item.overdue && item.dueLabel.isNotBlank() -> "逾期 \${item.dueLabel}"
             item.dueLabel.isNotBlank() -> item.dueLabel
@@ -3498,15 +3498,23 @@ object StarHelmWidgetStore {
             item.status == "shelved" -> "已搁置"
             else -> ""
         }
+        val hostBadge = when {
+            item.ownerHostName.isNotBlank() -> "🖥 \${item.ownerHostName.take(8)}"
+            item.targetHostName.isNotBlank() -> "→ \${item.targetHostName.take(8)}"
+            else -> ""
+        }
+        val shownDue = if (cfg.showDueDate) baseRightText else ""
+        val rightText = listOf(hostBadge, shownDue).filter { it.isNotBlank() }.joinToString(" · ")
         rv.setTextViewText(R.id.widget_item_due, rightText)
         rv.setTextViewTextSize(R.id.widget_item_due, TypedValue.COMPLEX_UNIT_SP, cfg.dueSp() * scaleComp)
-        rv.setViewVisibility(R.id.widget_item_due, if (cfg.showDueDate && rightText.isNotBlank()) View.VISIBLE else View.GONE)
+        rv.setViewVisibility(R.id.widget_item_due, if (rightText.isNotBlank()) View.VISIBLE else View.GONE)
         val dueColor = when {
-            item.overdue -> Color.parseColor("#FF6B65")
-            item.spanLabel.isNotBlank() -> if (cfg.isLight()) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
-            item.isToday -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
-            item.dueLabel.isBlank() && (item.status == "review" || item.status == "needs_me") -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
-            item.dueLabel.isBlank() && item.status == "running" -> Color.parseColor("#22C55E")
+            shownDue.isNotBlank() && item.overdue -> Color.parseColor("#FF6B65")
+            shownDue.isNotBlank() && item.spanLabel.isNotBlank() -> if (cfg.isLight()) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
+            shownDue.isNotBlank() && item.isToday -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
+            shownDue.isNotBlank() && item.dueLabel.isBlank() && (item.status == "review" || item.status == "needs_me") -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
+            shownDue.isNotBlank() && item.dueLabel.isBlank() && item.status == "running" -> Color.parseColor("#22C55E")
+            shownDue.isBlank() && hostBadge.isNotBlank() -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#93C5FD")
             else -> cfg.mutedTextColor()
         }
         rv.setTextColor(R.id.widget_item_due, dueColor)

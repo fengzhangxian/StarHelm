@@ -1568,10 +1568,11 @@ func (w *dingTalkWorker) flushPending(ctx context.Context) {
 }
 
 const (
-	dtFallbackCursorKVKey     = "dingtalk_fallback_cursor"
-	dtFallbackCursorAtMeKVKey = "dingtalk_fallback_cursor_atme"
-	dtFallbackCursorConvKVKey = "dingtalk_fallback_cursor_conv"
-	dtProcessedMsgIDsKVKey    = "dingtalk_processed_msgids"
+	dtFallbackCursorKVKey      = "dingtalk_fallback_cursor"
+	dtFallbackCursorAtMeKVKey  = "dingtalk_fallback_cursor_atme"
+	dtFallbackCursorConvKVKey  = "dingtalk_fallback_cursor_conv"
+	dtProcessedMsgIDsKVKey     = "dingtalk_processed_msgids"
+	dtFallbackCursorMinAdvance = 60 * time.Second
 )
 
 func (w *dingTalkWorker) computeFallbackSince(ctx context.Context, now time.Time, manual bool) time.Time {
@@ -1642,6 +1643,149 @@ type dtPersistedProcessedState struct {
 	Prios map[string]int `json:"prios"`
 }
 
+type dtCompactProcessedWire struct {
+	IDs []string `json:"ids"`
+	P   []int    `json:"p,omitempty"`
+}
+
+// MarshalJSON encodes dtPersistedProcessedState compactly as {"ids":[...],"p":[...]}
+// so each message ID is stored once instead of duplicated across Order and Prios.
+func (s dtPersistedProcessedState) MarshalJSON() ([]byte, error) {
+	order := s.Order
+	if len(order) == 0 && len(s.Prios) > 0 {
+		order = make([]string, 0, len(s.Prios))
+		for id := range s.Prios {
+			if id != "" {
+				order = append(order, id)
+			}
+		}
+		sort.Strings(order)
+	}
+	wire := dtCompactProcessedWire{
+		IDs: make([]string, 0, len(order)),
+	}
+	prios := make([]int, 0, len(order))
+	seen := make(map[string]struct{}, len(order))
+	hasNonZero := false
+	for _, id := range order {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		p := s.Prios[id]
+		if p != 0 {
+			hasNonZero = true
+		}
+		wire.IDs = append(wire.IDs, id)
+		prios = append(prios, p)
+	}
+	if len(s.Prios) > len(seen) {
+		extra := make([]string, 0, len(s.Prios)-len(seen))
+		for id := range s.Prios {
+			if id != "" {
+				if _, ok := seen[id]; !ok {
+					extra = append(extra, id)
+				}
+			}
+		}
+		sort.Strings(extra)
+		for _, id := range extra {
+			p := s.Prios[id]
+			if p != 0 {
+				hasNonZero = true
+			}
+			wire.IDs = append(wire.IDs, id)
+			prios = append(prios, p)
+		}
+	}
+	if hasNonZero {
+		wire.P = prios
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes compact {"ids":[...],"p":[...]}, legacy {"order":[...],"prios":{...}},
+// and legacy []string formats into both Order and Prios.
+func (s *dtPersistedProcessedState) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	s.Order = nil
+	s.Prios = map[string]int{}
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var ids []string
+		if err := json.Unmarshal(data, &ids); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if _, exists := s.Prios[id]; !exists {
+				s.Order = append(s.Order, id)
+				s.Prios[id] = 2
+			}
+		}
+		return nil
+	}
+	var raw struct {
+		IDs   []string       `json:"ids"`
+		P     []int          `json:"p"`
+		Order []string       `json:"order"`
+		Prios map[string]int `json:"prios"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for i, id := range raw.IDs {
+		if id == "" {
+			continue
+		}
+		p := 0
+		if i < len(raw.P) {
+			p = raw.P[i]
+		}
+		if prev, exists := s.Prios[id]; !exists {
+			s.Order = append(s.Order, id)
+			s.Prios[id] = p
+		} else if p > prev {
+			s.Prios[id] = p
+		}
+	}
+	for _, id := range raw.Order {
+		if id == "" {
+			continue
+		}
+		if _, exists := s.Prios[id]; !exists {
+			s.Order = append(s.Order, id)
+			s.Prios[id] = 0
+		}
+	}
+	if len(raw.Prios) > 0 {
+		extra := make([]string, 0)
+		for id, p := range raw.Prios {
+			if id == "" {
+				continue
+			}
+			if prev, exists := s.Prios[id]; !exists {
+				extra = append(extra, id)
+			} else if p > prev {
+				s.Prios[id] = p
+			}
+		}
+		sort.Strings(extra)
+		for _, id := range extra {
+			s.Order = append(s.Order, id)
+			s.Prios[id] = raw.Prios[id]
+		}
+	}
+	return nil
+}
+
 func (w *dingTalkWorker) ensurePersistedProcessedCacheLocked(ctx context.Context) {
 	if w.sched == nil || w.sched.store == nil {
 		if w.cachedProcessedPrios == nil {
@@ -1659,21 +1803,10 @@ func (w *dingTalkWorker) ensurePersistedProcessedCacheLocked(ctx context.Context
 	raw = strings.TrimSpace(raw)
 	if raw != "" {
 		var st dtPersistedProcessedState
-		if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &st) == nil && len(st.Prios) > 0 {
+		if json.Unmarshal([]byte(raw), &st) == nil {
 			for id, p := range st.Prios {
 				if id != "" {
 					decoded[id] = p
-				}
-			}
-		} else {
-			// Backwards-compatible read of legacy []string format: default to priority 2 (direct/self-reply)
-			// so historical group skips never permanently block a fresh higher-priority at-me (prio 3).
-			var ids []string
-			if json.Unmarshal([]byte(raw), &ids) == nil {
-				for _, id := range ids {
-					if id != "" {
-						decoded[id] = 2
-					}
 				}
 			}
 		}
@@ -1796,20 +1929,10 @@ func (w *dingTalkWorker) flushPersistedProcessedMsgIDs(ctx context.Context) {
 	raw, _ := w.sched.store.GetKV(ctx, dtProcessedMsgIDsKVKey)
 	raw = strings.TrimSpace(raw)
 	st := dtPersistedProcessedState{Prios: map[string]int{}}
-	if strings.HasPrefix(raw, "{") {
+	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), &st)
 		if st.Prios == nil {
 			st.Prios = map[string]int{}
-		}
-	} else if raw != "" {
-		var legacy []string
-		if json.Unmarshal([]byte(raw), &legacy) == nil {
-			st.Order = legacy
-			for _, id := range legacy {
-				if id != "" {
-					st.Prios[id] = 2
-				}
-			}
 		}
 	}
 
@@ -1833,7 +1956,7 @@ func (w *dingTalkWorker) flushPersistedProcessedMsgIDs(ctx context.Context) {
 		w.pendingProcessedDirty = false
 		return
 	}
-	const maxPersisted = 3000
+	const maxPersisted = 1000
 	if len(st.Order) > maxPersisted {
 		evict := st.Order[:len(st.Order)-maxPersisted]
 		st.Order = append([]string(nil), st.Order[len(st.Order)-maxPersisted:]...)
@@ -2293,18 +2416,28 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 	}
 
 	// Flush debounced processed msgIDs and coalesce all 3 cursor KV writes at poll end ONLY when
-	// messages were actually handled or >=30m elapsed since the last cursor sync.
+	// messages were actually handled or >=30m elapsed since the last cursor sync, and the cursor
+	// timestamp actually advanced by at least 60s.
 	w.flushPersistedProcessedMsgIDs(ctx)
 	if (canAdvanceAtMe || canAdvanceConv) && (handledCount > 0 || w.lastCursorSyncAt.IsZero() || now.Sub(w.lastCursorSyncAt) >= 30*time.Minute) {
 		cursorTS := now.Format(time.RFC3339)
+		wroteAny := false
 		if canAdvanceAtMe {
-			_ = w.sched.store.SetKV(ctx, dtFallbackCursorAtMeKVKey, cursorTS)
+			if w.writeFallbackCursorThrottled(ctx, dtFallbackCursorAtMeKVKey, now, cursorTS) {
+				wroteAny = true
+			}
 		}
 		if canAdvanceConv {
-			_ = w.sched.store.SetKV(ctx, dtFallbackCursorConvKVKey, cursorTS)
-			_ = w.sched.store.SetKV(ctx, dtFallbackCursorKVKey, cursorTS)
+			if w.writeFallbackCursorThrottled(ctx, dtFallbackCursorConvKVKey, now, cursorTS) {
+				wroteAny = true
+			}
+			if w.writeFallbackCursorThrottled(ctx, dtFallbackCursorKVKey, now, cursorTS) {
+				wroteAny = true
+			}
 		}
-		w.lastCursorSyncAt = now
+		if wroteAny {
+			w.lastCursorSyncAt = now
+		}
 	}
 
 	// Self-heal silent WebSocket stalls: if periodic fallback rescued a fresh live-eligible message while streams
@@ -2317,6 +2450,26 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 		w.sched.emit("state:changed", nil)
 	}
 	return created, nil
+}
+
+// writeFallbackCursorThrottled persists a DingTalk fallback cursor KV only when the cursor
+// timestamp has advanced by at least dtFallbackCursorMinAdvance (60s) from the stored value.
+func (w *dingTalkWorker) writeFallbackCursorThrottled(ctx context.Context, kvKey string, now time.Time, cursorTS string) bool {
+	if w == nil || w.sched == nil || w.sched.store == nil {
+		return false
+	}
+	if prevRaw, err := w.sched.store.GetKV(ctx, kvKey); err == nil {
+		prevTrim := strings.TrimSpace(prevRaw)
+		if prevTrim == cursorTS {
+			return false
+		}
+		if prevTS, pErr := time.Parse(time.RFC3339, prevTrim); pErr == nil && !prevTS.IsZero() {
+			if now.Sub(prevTS) < dtFallbackCursorMinAdvance {
+				return false
+			}
+		}
+	}
+	return w.sched.store.SetKV(ctx, kvKey, cursorTS) == nil
 }
 
 func isWithinRecentHours(ts string, hours int) bool {

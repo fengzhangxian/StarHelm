@@ -2149,7 +2149,8 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                     Color.parseColor("#2AFFFFFF"),
                 )
             )
-        } else if (item.targetHostName.isNotBlank()) {
+        }
+        if (item.targetHostName.isNotBlank() && !item.targetHostName.equals(item.ownerHostName, ignoreCase = true)) {
             badgeStrip.addView(
                 makeBadge(
                     "⏰ → \${item.targetHostName.take(12)}",

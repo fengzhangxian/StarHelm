@@ -104,6 +104,8 @@
     rate_limit: '频控限流',
     sync: '盲信箱同步',
     tunnel: 'Connect 隧道',
+    host: '主机隧道',
+    replay: '防重放校验',
     push: '离线推送',
     system: '系统运行'
   };
@@ -1731,7 +1733,19 @@
       renderInvites();
       return;
     }
-    const [cfg, invRes] = await Promise.all([api('config'), api('invites')]);
+    let cfg, invRes;
+    try {
+      [cfg, invRes] = await Promise.all([api('config'), api('invites')]);
+    } catch (err) {
+      if (reqSeq != null && reqSeq !== state.loadSeq) return;
+      if (err && err.code === 'sync_disabled') {
+        state.syncEnabled = false;
+        if (opts.silent && !opts.forceRender && isEditingInViewContainer()) return;
+        renderInvites();
+        return;
+      }
+      throw err;
+    }
     if (reqSeq != null && reqSeq !== state.loadSeq) return;
     state.registrationMode = cfg.registrationMode || 'invite_only';
     state.invites = invRes.invites || [];

@@ -1504,6 +1504,22 @@ func (s *Store) AppendSyncOpsTx(ctx context.Context, tx *sql.Tx, ops []domain.Sy
 		} else {
 			hasLocalUnuploaded = true
 		}
+		if op.EntityType == "setting" && up == 0 {
+			if _, err := tx.ExecContext(ctx, `
+DELETE FROM sync_ops
+WHERE uploaded = 0 AND entity_type = 'setting' AND entity_key = ? AND field = ? AND op_id != ?`,
+				op.EntityKey, op.Field, op.OpID); err != nil {
+				return fmt.Errorf("store: coalesce pending setting sync op %s: %w", op.OpID, err)
+			}
+		}
+		if op.EntityType == "blob_ref" {
+			if _, err := tx.ExecContext(ctx, `
+DELETE FROM sync_ops
+WHERE entity_type = 'blob_ref' AND entity_key = ? AND field = ? AND uploaded = 1 AND op_id != ?`,
+				op.EntityKey, op.Field, op.OpID); err != nil {
+				return fmt.Errorf("store: dedupe uploaded blob_ref sync op %s: %w", op.OpID, err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO sync_ops(op_id, hlc, host_id, entity_type, entity_key, field, op_kind, value_json, uploaded, created_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1562,9 +1578,25 @@ LIMIT ?`, limit)
 	return out, rows.Err()
 }
 
-// MarkSyncOpsUploaded marks the given op IDs as uploaded = 1 in a single transaction.
+// MarkSyncOpsUploaded immediately deletes uploaded known-schema non-blob_ref ops and
+// preserves uploaded = 1 ONLY for entity_type = 'blob_ref' and unknown-schema forward-compat ops,
+// deduplicating superseded uploaded blob_ref rows for the same (entity_key, field).
+// Commits directly via tx.Commit() so uploading does not bump mutationSeq or thrash read caches.
 func (s *Store) MarkSyncOpsUploaded(ctx context.Context, opIDs []string) error {
-	if len(opIDs) == 0 {
+	cleanIDs := make([]string, 0, len(opIDs))
+	seen := make(map[string]struct{}, len(opIDs))
+	for _, id := range opIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleanIDs = append(cleanIDs, id)
+	}
+	if len(cleanIDs) == 0 {
 		return nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1572,19 +1604,101 @@ func (s *Store) MarkSyncOpsUploaded(ctx context.Context, opIDs []string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `UPDATE sync_ops SET uploaded = 1 WHERE op_id = ?`)
-	if err != nil {
-		return err
+
+	type opMeta struct {
+		opID       string
+		entityType string
+		entityKey  string
+		field      string
 	}
-	defer stmt.Close()
-	for _, id := range opIDs {
-		if id = strings.TrimSpace(id); id != "" {
-			if _, err := stmt.ExecContext(ctx, id); err != nil {
+	var toDelete []string
+	var toPreserve []opMeta
+
+	const chunkSize = 400
+	for start := 0; start < len(cleanIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(cleanIDs) {
+			end = len(cleanIDs)
+		}
+		sub := cleanIDs[start:end]
+		placeholders := strings.Repeat("?,", len(sub))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(sub))
+		for i, id := range sub {
+			args[i] = id
+		}
+		rows, qErr := tx.QueryContext(ctx,
+			`SELECT op_id, entity_type, entity_key, field FROM sync_ops WHERE op_id IN (`+placeholders+`) ORDER BY hlc ASC, op_id ASC`,
+			args...)
+		if qErr != nil {
+			return qErr
+		}
+		for rows.Next() {
+			var m opMeta
+			if sErr := rows.Scan(&m.opID, &m.entityType, &m.entityKey, &m.field); sErr != nil {
+				_ = rows.Close()
+				return sErr
+			}
+			if m.entityType != "blob_ref" && isKnownSyncOpSchema(m.entityType, m.entityKey, m.field) {
+				toDelete = append(toDelete, m.opID)
+			} else {
+				toPreserve = append(toPreserve, m)
+			}
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		_ = rows.Close()
+	}
+
+	if len(toDelete) > 0 {
+		delStmt, err := tx.PrepareContext(ctx, `DELETE FROM sync_ops WHERE op_id = ?`)
+		if err != nil {
+			return err
+		}
+		for _, id := range toDelete {
+			if _, err := delStmt.ExecContext(ctx, id); err != nil {
+				_ = delStmt.Close()
 				return err
 			}
 		}
+		_ = delStmt.Close()
 	}
-	return s.commitTx(tx)
+
+	if len(toPreserve) > 0 {
+		updStmt, err := tx.PrepareContext(ctx, `UPDATE sync_ops SET uploaded = 1 WHERE op_id = ?`)
+		if err != nil {
+			return err
+		}
+		dedupeStmt, err := tx.PrepareContext(ctx, `DELETE FROM sync_ops WHERE entity_type = 'blob_ref' AND entity_key = ? AND field = ? AND uploaded = 1 AND op_id != ?`)
+		if err != nil {
+			_ = updStmt.Close()
+			return err
+		}
+		for _, m := range toPreserve {
+			if m.entityType == "blob_ref" {
+				if _, err := dedupeStmt.ExecContext(ctx, m.entityKey, m.field, m.opID); err != nil {
+					_ = dedupeStmt.Close()
+					_ = updStmt.Close()
+					return err
+				}
+			}
+			if _, err := updStmt.ExecContext(ctx, m.opID); err != nil {
+				_ = dedupeStmt.Close()
+				_ = updStmt.Close()
+				return err
+			}
+		}
+		_ = dedupeStmt.Close()
+		_ = updStmt.Close()
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.syncOpsSeq.Add(1)
+	return nil
 }
 
 // CountPendingSyncOps returns the number of locally queued sync_ops waiting for upload.
@@ -1709,6 +1823,9 @@ WHERE uploaded = 1 AND created_at < ? AND entity_type != 'blob_ref'`, cutoffStr)
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if pruned > 0 {
+		_ = s.CheckpointAndReclaim(ctx)
+	}
 	return pruned, nil
 }
 
@@ -1823,10 +1940,74 @@ WHERE created_at < ?
 		return fmt.Errorf("store: prune stale writeback_ledger: %w", err)
 	}
 
+	// 4. Prune heavy DiffPreview payloads on terminal (passed/closed) code_review_items older than 7 days.
+	crDiffCutoff := now.Add(-7 * 24 * time.Hour).Format(time.RFC3339Nano)
+	crDiffPruned := false
+	crRows, crErr := tx.QueryContext(ctx, `
+SELECT id, payload_json
+FROM code_review_items
+WHERE status IN ('passed', 'closed')
+  AND updated_at < ?
+  AND payload_json LIKE '%"diffPreview":%'`, crDiffCutoff)
+	if crErr != nil {
+		return fmt.Errorf("store: query stale code_review diff previews: %w", crErr)
+	}
+	type crSlimUpdate struct {
+		id  string
+		raw string
+	}
+	var crUpdates []crSlimUpdate
+	for crRows.Next() {
+		var id, raw string
+		if crRows.Scan(&id, &raw) != nil {
+			continue
+		}
+		var item domain.CodeReviewItem
+		if json.Unmarshal([]byte(raw), &item) != nil || item.DiffPreview == "" {
+			continue
+		}
+		item.DiffPreview = ""
+		if b, mErr := json.Marshal(item); mErr == nil {
+			crUpdates = append(crUpdates, crSlimUpdate{id: id, raw: string(b)})
+		}
+	}
+	if err := crRows.Err(); err != nil {
+		_ = crRows.Close()
+		return err
+	}
+	_ = crRows.Close()
+	if len(crUpdates) > 0 {
+		updCRStmt, uErr := tx.PrepareContext(ctx, `UPDATE code_review_items SET payload_json = ? WHERE id = ?`)
+		if uErr != nil {
+			return uErr
+		}
+		for _, u := range crUpdates {
+			if _, eErr := updCRStmt.ExecContext(ctx, u.raw, u.id); eErr != nil {
+				_ = updCRStmt.Close()
+				return fmt.Errorf("store: prune code_review diff preview %s: %w", u.id, eErr)
+			}
+			crDiffPruned = true
+		}
+		_ = updCRStmt.Close()
+	}
+
+	// 5. Prune orphan sync_field_clocks for tasks that exist in neither tasks nor sync_tombstones.
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM sync_field_clocks
+WHERE entity_type = 'task'
+  AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.sync_key = sync_field_clocks.entity_key)
+  AND NOT EXISTS (SELECT 1 FROM sync_tombstones tb WHERE tb.entity_type = 'task' AND tb.sync_key = sync_field_clocks.entity_key)`); err != nil {
+		return fmt.Errorf("store: prune orphan task sync_field_clocks: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	if crDiffPruned {
+		s.invalidateCodeReviewsCache()
+	}
 	s.deletedExtTombstonesPlus1.Store(0)
+	_ = s.CheckpointAndReclaim(ctx)
 	return nil
 }
 
@@ -5497,6 +5678,12 @@ UPDATE tasks SET source=?, external_id=?, sync_key=?, payload_json=?, status=?, 
 		if opID == "" {
 			opID = s.nextOpID(op.HLC, op.HostID)
 		}
+		if op.EntityType == "blob_ref" {
+			_, _ = tx.ExecContext(ctx, `
+DELETE FROM sync_ops
+WHERE entity_type = 'blob_ref' AND entity_key = ? AND field = ? AND uploaded = 1 AND hlc <= ? AND op_id != ?`,
+				effectiveKey, op.Field, op.HLC, opID)
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO sync_ops(op_id, hlc, host_id, entity_type, entity_key, field, op_kind, value_json, uploaded, created_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
@@ -7359,37 +7546,110 @@ type dtProcessedStateJSON struct {
 	Prios map[string]int `json:"prios"`
 }
 
+type dtProcessedStateCompactJSON struct {
+	IDs []string `json:"ids"`
+	P   []int    `json:"p,omitempty"`
+}
+
 type dtProcessedStateProbe struct {
 	Order *[]string       `json:"order"`
 	Prios *map[string]int `json:"prios"`
+	IDs   *[]string       `json:"ids"`
+	P     *[]int          `json:"p"`
 }
 
-func parseDTProcessedStateObj(raw string) (dtProcessedStateJSON, bool) {
+func parseDTProcessedStateObj(raw string) (dtProcessedStateJSON, bool, bool) {
 	s := strings.TrimSpace(raw)
 	if !strings.HasPrefix(s, "{") {
-		return dtProcessedStateJSON{}, false
+		return dtProcessedStateJSON{}, false, false
 	}
 	var probe dtProcessedStateProbe
 	if json.Unmarshal([]byte(s), &probe) != nil {
-		return dtProcessedStateJSON{}, false
+		return dtProcessedStateJSON{}, false, false
 	}
-	if probe.Order == nil && probe.Prios == nil {
-		return dtProcessedStateJSON{}, false
+	if probe.Order == nil && probe.Prios == nil && probe.IDs == nil {
+		return dtProcessedStateJSON{}, false, false
 	}
-	st := dtProcessedStateJSON{}
+	st := dtProcessedStateJSON{Prios: map[string]int{}}
+	isCompact := probe.IDs != nil && probe.Order == nil && probe.Prios == nil
+	if probe.IDs != nil {
+		var pSlice []int
+		if probe.P != nil {
+			pSlice = *probe.P
+		}
+		for i, id := range *probe.IDs {
+			if id == "" {
+				continue
+			}
+			p := 0
+			if i < len(pSlice) {
+				p = pSlice[i]
+			}
+			if prev, exists := st.Prios[id]; !exists {
+				st.Order = append(st.Order, id)
+				st.Prios[id] = p
+			} else if p > prev {
+				st.Prios[id] = p
+			}
+		}
+	}
 	if probe.Order != nil {
-		st.Order = *probe.Order
+		for _, id := range *probe.Order {
+			if id == "" {
+				continue
+			}
+			if _, exists := st.Prios[id]; !exists {
+				st.Order = append(st.Order, id)
+				st.Prios[id] = 0
+			}
+		}
 	}
 	if probe.Prios != nil {
-		st.Prios = *probe.Prios
-	} else {
-		st.Prios = map[string]int{}
+		for id, p := range *probe.Prios {
+			if id == "" {
+				continue
+			}
+			if prev, exists := st.Prios[id]; !exists {
+				st.Order = append(st.Order, id)
+				st.Prios[id] = p
+			} else if p > prev {
+				st.Prios[id] = p
+			}
+		}
 	}
-	return st, true
+	return st, true, isCompact
+}
+
+func marshalDTProcessedStateCompact(st dtProcessedStateJSON) ([]byte, error) {
+	compact := dtProcessedStateCompactJSON{
+		IDs: make([]string, 0, len(st.Order)),
+	}
+	hasNonZero := false
+	prios := make([]int, 0, len(st.Order))
+	seen := make(map[string]struct{}, len(st.Order))
+	for _, id := range st.Order {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		p := st.Prios[id]
+		if p != 0 {
+			hasNonZero = true
+		}
+		compact.IDs = append(compact.IDs, id)
+		prios = append(prios, p)
+	}
+	if hasNonZero {
+		compact.P = prios
+	}
+	return json.Marshal(compact)
 }
 
 func coerceToDTProcessedState(raw string) dtProcessedStateJSON {
-	if st, ok := parseDTProcessedStateObj(raw); ok {
+	if st, ok, _ := parseDTProcessedStateObj(raw); ok {
 		return st
 	}
 	return coerceNonObjToDTProcessedState(raw)
@@ -7440,10 +7700,10 @@ func mergeProcessedMsgIDsKV(curVal, remVal string, hlcNewer bool) (string, bool)
 	if curTrim == "" {
 		return remVal, true
 	}
-	// Format 1: DingTalk worker dtPersistedProcessedState {"order":[...],"prios":{...}}
+	// Format 1: DingTalk worker dtPersistedProcessedState (legacy {"order":[...],"prios":{...}} or compact {"ids":[...],"p":[...]})
 	// Parse each side ONCE and reuse the parsed structs (2 unmarshals total instead of 8).
-	cur, curIsObj := parseDTProcessedStateObj(curTrim)
-	rem, remIsObj := parseDTProcessedStateObj(remTrim)
+	cur, curIsObj, curIsCompact := parseDTProcessedStateObj(curTrim)
+	rem, remIsObj, remIsCompact := parseDTProcessedStateObj(remTrim)
 	if curIsObj || remIsObj {
 		if !curIsObj {
 			cur = coerceNonObjToDTProcessedState(curTrim)
@@ -7486,16 +7746,22 @@ func mergeProcessedMsgIDsKV(curVal, remVal string, hlcNewer bool) (string, bool)
 				changed = true
 			}
 		}
-		const maxPersisted = 3000
+		const maxPersisted = 1000
 		if len(cur.Order) > maxPersisted {
 			evict := cur.Order[:len(cur.Order)-maxPersisted]
 			cur.Order = append([]string(nil), cur.Order[len(cur.Order)-maxPersisted:]...)
 			for _, oldID := range evict {
 				delete(cur.Prios, oldID)
 			}
+			changed = true
 		}
 		if !changed {
 			return curVal, false
+		}
+		if curIsCompact && remIsCompact {
+			if b, err := marshalDTProcessedStateCompact(cur); err == nil {
+				return string(b), true
+			}
 		}
 		if b, err := json.Marshal(cur); err == nil {
 			return string(b), true

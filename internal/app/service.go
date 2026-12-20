@@ -67,7 +67,8 @@ type Service struct {
 	lastUpdCheck         updater.CheckResult
 	lastUpdCheckAt       time.Time
 	updCheckFn           func(ctx context.Context) (updater.CheckResult, error)
-	updDownloadInstallFn func(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
+	updDownloadInstallFn           func(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
+	updDownloadInstallForVersionFn func(ctx context.Context, targetVersion string, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
 	updQuitFn            func()
 	syncStatusFn         func(ctx context.Context) *domain.SyncStatus
 	holidaysMu           sync.RWMutex
@@ -695,9 +696,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			} else if next.SplitMaxConcurrency > 12 {
 				next.SplitMaxConcurrency = 12
 			}
-			// Preserve custom split roles & member profiles owned by dedicated RPCs so stale Settings modal drafts never overwrite concurrent edits
+			// Preserve custom split roles, member profiles & sync member aliases owned by dedicated RPCs so stale Settings modal drafts never overwrite concurrent edits
 			next.SplitRoles = cur.SplitRoles
 			next.SplitMemberProfiles = cur.SplitMemberProfiles
+			next.SyncMemberAliases = cur.SyncMemberAliases
 			if next.SplitRoleAssignees == nil && len(cur.SplitRoleAssignees) > 0 {
 				next.SplitRoleAssignees = cur.SplitRoleAssignees
 			}
@@ -1576,6 +1578,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if isRemote {
 			s.ensureTasksAndAttachmentsSyncedToPeer(ctx, targetHostID, req.TaskIDs, syncKeys)
+			s.stageDispatchInlinePromptPathsForRemotePeer(ctx, &req, targetHostID, req.TaskIDs, syncKeys)
 			payload := s.buildRemoteDispatchPayload(ctx, req, targetHostID, syncKeys)
 			resp, err := s.callRemoteOwnerAction(ctx, targetHostID, "mobile.dispatchTask", payload, 25*time.Second)
 			if err != nil {
@@ -2020,10 +2023,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
+			steerText := p.Text
+			if strings.TrimSpace(steerText) != "" {
+				localRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, "", "", remote.TaskID)
+				if rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, steerText, localRepo); n > 0 {
+					steerText = rewritten
+				}
+			}
 			payload := map[string]any{
 				"taskId":       remote.TaskID,
 				"syncKey":      remote.SyncKey,
-				"text":         p.Text,
+				"text":         steerText,
 				"attachments":  p.Attachments,
 				"immediate":    p.Immediate,
 				"returnDetail": p.ReturnDetail || p.Lean,
@@ -2079,10 +2089,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
+			queuedText := p.Text
+			if strings.TrimSpace(queuedText) != "" {
+				localRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, "", "", remote.TaskID)
+				if rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, queuedText, localRepo); n > 0 {
+					queuedText = rewritten
+				}
+			}
 			payload := map[string]any{
 				"taskId":       remote.TaskID,
 				"syncKey":      remote.SyncKey,
-				"text":         p.Text,
+				"text":         queuedText,
 				"attachments":  p.Attachments,
 				"returnDetail": p.ReturnDetail || p.Lean,
 			}
@@ -2378,12 +2395,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, err
 			}
 			var remoteAtt any
+			remoteStoredPath := extractStoredPathFromPeerAttachResp(resp.Data)
 			if mp, ok := resp.Data.(map[string]any); ok {
 				remoteAtt = mp["attachment"]
 			}
 			snap, _ := s.sched.Snapshot(ctx)
 			return map[string]any{
 				"attachment":     remoteAtt,
+				"storedPath":     remoteStoredPath,
 				"snapshot":       snap,
 				"remoteHostId":   remote.OwnerHostID,
 				"remoteHostName": remote.OwnerName,
@@ -2395,10 +2414,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if skipped {
 			if p.Lean {
-				return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": existingAtt}), nil
+				return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath}), nil
 			}
 			snap, _ := s.sched.Snapshot(ctx)
-			return map[string]any{"attachment": existingAtt, "snapshot": snap}, nil
+			return map[string]any{"attachment": existingAtt, "storedPath": existingAtt.StoredPath, "snapshot": snap}, nil
 		}
 		att, err := s.sched.AttachBytes(ctx, p.TaskID, domain.AttachmentInput{
 			Name:       p.Name,
@@ -2409,10 +2428,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if p.Lean {
-			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": att}), nil
+			return s.leanTaskDelta(ctx, p.TaskID, map[string]any{"attachment": att, "storedPath": att.StoredPath}), nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
-		return map[string]any{"attachment": att, "snapshot": snap}, nil
+		return map[string]any{"attachment": att, "storedPath": att.StoredPath, "snapshot": snap}, nil
 
 	case "removeAttachment":
 		var p struct {
@@ -2541,30 +2560,28 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "previewSourceMedia":
 		var p struct {
-			TaskID  string `json:"taskId"`
-			MediaID string `json:"mediaId"`
-			Thumb   bool   `json:"thumb"`
+			TaskID     string `json:"taskId"`
+			MediaID    string `json:"mediaId"`
+			RemoteID   string `json:"remoteId"`
+			RemoteURL  string `json:"remoteUrl"`
+			Name       string `json:"name"`
+			BlobSHA256 string `json:"blobSha256"`
+			Thumb      bool   `json:"thumb"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		res, err := s.sched.PreviewSourceMedia(ctx, p.TaskID, p.MediaID, p.Thumb)
+		hint, cacheMediaID := s.resolveSourceMediaHint(ctx, p.TaskID, p.MediaID, p.RemoteID, p.RemoteURL, p.Name, p.BlobSHA256)
+		res, err := s.sched.PreviewSourceMediaWithHint(ctx, p.TaskID, p.MediaID, p.Thumb, hint)
 		if err == nil {
 			return res, nil
 		}
 		if !connect.IsIncomingPeerRPC(ctx) {
 			preferredHostID, syncKey := s.peerFallbackPreferredAndSyncKey(ctx, p.TaskID)
-			payload := map[string]any{
-				"taskId":  p.TaskID,
-				"mediaId": p.MediaID,
-				"thumb":   p.Thumb,
-			}
-			if syncKey != "" {
-				payload["syncKey"] = syncKey
-			}
+			payload := buildPeerSourceMediaPayload(p.TaskID, p.MediaID, syncKey, p.Thumb, hint)
 			if _, resp, rErr := s.callAnyOnlineDesktopPeer(ctx, preferredHostID, "peer.previewSourceMedia", payload, 25*time.Second); rErr == nil && resp.OK && resp.Data != nil {
 				// Best-effort persist into local source_media cache so future opens/previews work offline.
-				_, _, _ = s.cacheRemoteSourceMediaFromResp(ctx, p.TaskID, p.MediaID, resp.Data, !p.Thumb)
+				_, _, _ = s.cacheRemoteSourceMediaFromResp(ctx, p.TaskID, cacheMediaID, resp.Data, !p.Thumb)
 				return resp.Data, nil
 			}
 		}
@@ -2601,26 +2618,24 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "openSourceMedia":
 		var p struct {
-			TaskID  string `json:"taskId"`
-			MediaID string `json:"mediaId"`
+			TaskID     string `json:"taskId"`
+			MediaID    string `json:"mediaId"`
+			RemoteID   string `json:"remoteId"`
+			RemoteURL  string `json:"remoteUrl"`
+			Name       string `json:"name"`
+			BlobSHA256 string `json:"blobSha256"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		m, err := s.sched.EnsureSourceMediaLocal(ctx, p.TaskID, p.MediaID)
+		hint, cacheMediaID := s.resolveSourceMediaHint(ctx, p.TaskID, p.MediaID, p.RemoteID, p.RemoteURL, p.Name, p.BlobSHA256)
+		m, err := s.sched.EnsureSourceMediaLocalWithHint(ctx, p.TaskID, p.MediaID, hint)
 		if err != nil {
 			if !connect.IsIncomingPeerRPC(ctx) {
 				preferredHostID, syncKey := s.peerFallbackPreferredAndSyncKey(ctx, p.TaskID)
-				payload := map[string]any{
-					"taskId":  p.TaskID,
-					"mediaId": p.MediaID,
-					"thumb":   false,
-				}
-				if syncKey != "" {
-					payload["syncKey"] = syncKey
-				}
+				payload := buildPeerSourceMediaPayload(p.TaskID, p.MediaID, syncKey, false, hint)
 				if _, resp, rErr := s.callAnyOnlineDesktopPeer(ctx, preferredHostID, "peer.previewSourceMedia", payload, 25*time.Second); rErr == nil && resp.OK && resp.Data != nil {
-					if localPath, name, cErr := s.cacheRemoteSourceMediaFromResp(ctx, p.TaskID, p.MediaID, resp.Data, true); cErr == nil && strings.TrimSpace(localPath) != "" {
+					if localPath, name, cErr := s.cacheRemoteSourceMediaFromResp(ctx, p.TaskID, cacheMediaID, resp.Data, true); cErr == nil && strings.TrimSpace(localPath) != "" {
 						m = domain.SourceMedia{LocalPath: localPath, Name: name}
 						err = nil
 					}
@@ -4754,6 +4769,14 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return s.GetSelfUpdateStatus(ctx), nil
 
 	case "downloadAndInstallUpdate":
+		var p struct {
+			TargetVersion string `json:"targetVersion"`
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &p)
+		}
+		targetVersion := strings.TrimSpace(p.TargetVersion)
+
 		s.selfUpdMu.Lock()
 		if s.selfUpdInFlight {
 			s.selfUpdMu.Unlock()
@@ -4762,6 +4785,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		s.selfUpdInFlight = true
 		s.selfUpdState = "downloading"
 		s.selfUpdProgress = 5
+		if targetVersion != "" {
+			s.selfUpdTargetVer = targetVersion
+		}
 		s.selfUpdError = ""
 		s.selfUpdUpdatedAt = time.Now().UTC()
 		s.selfUpdMu.Unlock()
@@ -4776,9 +4802,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 		uCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
-		s.reportSelfUpdateProgress("downloading", "", "", 5)
-		res, err := s.runUpdaterDownloadAndInstall(uCtx, func(ev updater.ProgressEvent) {
-			s.reportSelfUpdateProgress(mapProgressStageToSyncState(ev.Stage), "", "", ev.Percent)
+		s.reportSelfUpdateProgress("downloading", targetVersion, "", 5)
+		res, err := s.runUpdaterDownloadAndInstallForVersion(uCtx, targetVersion, func(ev updater.ProgressEvent) {
+			s.reportSelfUpdateProgress(mapProgressStageToSyncState(ev.Stage), targetVersion, "", ev.Percent)
 			if s.ctrl != nil {
 				s.ctrl.PushEvent("update:progress", ev)
 			}
@@ -4787,11 +4813,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			s.selfUpdMu.Lock()
 			s.selfUpdInFlight = false
 			s.selfUpdMu.Unlock()
-			s.reportSelfUpdateProgress("failed", "", err.Error(), 0)
+			s.reportSelfUpdateProgress("failed", targetVersion, err.Error(), 0)
 			return nil, err
 		}
 		if res.NeedExit {
-			s.reportSelfUpdateProgress("restarting", "", "", 100)
+			s.reportSelfUpdateProgress("restarting", targetVersion, "", 100)
 			if s.ctrl != nil {
 				go func() {
 					time.Sleep(600 * time.Millisecond)
@@ -4807,7 +4833,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			s.selfUpdMu.Lock()
 			s.selfUpdInFlight = false
 			s.selfUpdMu.Unlock()
-			s.reportSelfUpdateProgress("idle", "", "", 100)
+			s.reportSelfUpdateProgress("idle", targetVersion, "", 100)
 		}
 		return res, nil
 
@@ -5110,6 +5136,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 								cancelled = cv
 							}
 							remoteJob = mp["job"]
+						}
+						if cancelled {
+							s.sched.CancelSplitJob(p.TaskID)
+						}
+						if rjMap, ok := remoteJob.(map[string]any); ok {
+							rjCopy := make(map[string]any, len(rjMap))
+							for k, v := range rjMap {
+								rjCopy[k] = v
+							}
+							rjCopy["taskId"] = p.TaskID
+							remoteJob = rjCopy
 						}
 						s.triggerFastPeerSyncPull()
 						return map[string]any{
@@ -6157,6 +6194,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, rErr
 			} else if isRemote {
 				s.ensureTasksAndAttachmentsSyncedToPeer(pfCtx, targetHostID, cleanIDs, syncKeys)
+				s.stageDispatchInlinePromptPathsForRemotePeer(pfCtx, &req, targetHostID, cleanIDs, syncKeys)
 				if len(validAtts) > 0 {
 					attachTargets := cleanIDs[:1]
 					attachSKs := syncKeys[:1]
@@ -7719,6 +7757,54 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		s.InvalidateCalendarHolidaysCache()
 		return map[string]any{"status": eng.Status(ctx)}, nil
 
+	case "getSyncSpaceUsage":
+		eng := s.currentSyncEngine()
+		if eng == nil || !eng.IsEnabled() {
+			return nil, errors.New("多端同步未启用，无法查看同步空间占用")
+		}
+		maint, ok := any(eng).(syncSpaceMaintenanceEngine)
+		if !ok {
+			return nil, errors.New("当前同步引擎暂不支持同步空间占用统计")
+		}
+		usage, err := maint.GetSpaceUsageBreakdown(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]any, len(usage)+3)
+		for k, v := range usage {
+			out[k] = v
+		}
+		out["ok"] = true
+		out["usage"] = usage
+		out["status"] = eng.Status(ctx)
+		return out, nil
+
+	case "compactSyncSpaceNow":
+		eng := s.currentSyncEngine()
+		if eng == nil || !eng.IsEnabled() {
+			return nil, errors.New("多端同步未启用，无法执行同步空间清理")
+		}
+		maint, ok := any(eng).(syncSpaceMaintenanceEngine)
+		if !ok {
+			return nil, errors.New("当前同步引擎暂不支持同步空间清理")
+		}
+		report, err := maint.CompactAndGCNow(ctx)
+		if err != nil {
+			return nil, err
+		}
+		st := eng.Status(ctx)
+		if s.ctrl != nil {
+			s.ctrl.PushEvent("sync:status", st)
+		}
+		out := make(map[string]any, len(report)+3)
+		for k, v := range report {
+			out[k] = v
+		}
+		out["ok"] = true
+		out["report"] = report
+		out["status"] = st
+		return out, nil
+
 	case "revokeSyncMember":
 		var p struct {
 			HostID string `json:"hostId"`
@@ -9045,4 +9131,89 @@ func desktopWidgetOptionsFrom(cfg domain.DesktopWidgetConfig, colorMode string) 
 		HasCreateBounds: cfg.HasCreateBounds,
 		ColorMode:       colorMode,
 	}
+}
+
+func (s *Service) resolveSourceMediaHint(ctx context.Context, taskID, mediaID, remoteID, remoteURL, name, blobSHA256 string) (scheduler.SourceMediaLookupHint, string) {
+	hint := scheduler.SourceMediaLookupHint{
+		RemoteID:   strings.TrimSpace(remoteID),
+		RemoteURL:  strings.TrimSpace(remoteURL),
+		Name:       strings.TrimSpace(name),
+		BlobSHA256: strings.ToLower(strings.TrimSpace(blobSHA256)),
+	}
+	cacheMediaID := strings.TrimSpace(mediaID)
+	if s == nil || s.store == nil || strings.TrimSpace(taskID) == "" {
+		return hint, cacheMediaID
+	}
+	tk, err := s.store.GetTaskMeta(ctx, taskID)
+	if err != nil || tk == nil || len(tk.SourceMedia) == 0 {
+		return hint, cacheMediaID
+	}
+	normID := strings.TrimSpace(mediaID)
+	normCanon := sources.CanonicalDingTalkMediaKey(normID)
+	hintCanon := sources.CanonicalDingTalkMediaKey(hint.RemoteID)
+	var matched *domain.SourceMedia
+	for i := range tk.SourceMedia {
+		sm := &tk.SourceMedia[i]
+		smCanon := sources.CanonicalDingTalkMediaKey(sm.RemoteID)
+		if (normID != "" && (sm.ID == normID || sm.RemoteID == normID || sm.RemoteURL == normID || (sm.BlobSHA256 != "" && strings.EqualFold(strings.TrimSpace(sm.BlobSHA256), normID)))) ||
+			(normCanon != "" && smCanon != "" && smCanon == normCanon) ||
+			(hint.RemoteID != "" && (sm.RemoteID == hint.RemoteID || sm.ID == hint.RemoteID || (hintCanon != "" && smCanon != "" && smCanon == hintCanon))) ||
+			(hint.RemoteURL != "" && sm.RemoteURL == hint.RemoteURL) ||
+			(hint.BlobSHA256 != "" && strings.EqualFold(strings.TrimSpace(sm.BlobSHA256), hint.BlobSHA256)) {
+			matched = sm
+			break
+		}
+	}
+	if matched == nil {
+		for i := range tk.SourceMedia {
+			sm := &tk.SourceMedia[i]
+			if (normID != "" && strings.TrimSpace(sm.Name) != "" && strings.EqualFold(strings.TrimSpace(sm.Name), normID)) ||
+				(hint.Name != "" && strings.TrimSpace(sm.Name) != "" && strings.EqualFold(strings.TrimSpace(sm.Name), hint.Name)) {
+				matched = sm
+				break
+			}
+		}
+	}
+	if matched != nil {
+		if strings.TrimSpace(matched.ID) != "" {
+			cacheMediaID = strings.TrimSpace(matched.ID)
+		}
+		if hint.RemoteID == "" {
+			hint.RemoteID = strings.TrimSpace(matched.RemoteID)
+		}
+		if hint.RemoteURL == "" {
+			hint.RemoteURL = strings.TrimSpace(matched.RemoteURL)
+		}
+		if hint.Name == "" {
+			hint.Name = strings.TrimSpace(matched.Name)
+		}
+		if hint.BlobSHA256 == "" {
+			hint.BlobSHA256 = strings.ToLower(strings.TrimSpace(matched.BlobSHA256))
+		}
+	}
+	return hint, cacheMediaID
+}
+
+func buildPeerSourceMediaPayload(taskID, mediaID, syncKey string, thumb bool, hint scheduler.SourceMediaLookupHint) map[string]any {
+	payload := map[string]any{
+		"taskId":  taskID,
+		"mediaId": mediaID,
+		"thumb":   thumb,
+	}
+	if syncKey != "" {
+		payload["syncKey"] = syncKey
+	}
+	if hint.RemoteID != "" {
+		payload["remoteId"] = hint.RemoteID
+	}
+	if hint.RemoteURL != "" {
+		payload["remoteUrl"] = hint.RemoteURL
+	}
+	if hint.Name != "" {
+		payload["name"] = hint.Name
+	}
+	if hint.BlobSHA256 != "" {
+		payload["blobSha256"] = hint.BlobSHA256
+	}
+	return payload
 }

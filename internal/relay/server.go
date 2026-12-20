@@ -78,6 +78,7 @@ type hostSession struct {
 	hostID     string
 	hostPubKey ed25519.PublicKey
 	session    *yamux.Session
+	transport  *http.Transport
 	proxy      *httputil.ReverseProxy
 	sem        chan struct{}
 	ctrlSem    chan struct{}
@@ -395,7 +396,7 @@ func (s *Server) DisconnectHost(hostID string) (AdminHostSummary, bool) {
 		return AdminHostSummary{}, false
 	}
 	summary := hs.adminSummary(now, nowMs)
-	_ = hs.session.Close()
+	hs.closeResources()
 	if s.runtimeEvents != nil {
 		s.runtimeEvents.Record("warn", "host", summary.HostID, "host_force_disconnected",
 			fmt.Sprintf("Host %s (%s) forcibly disconnected by admin", summary.HostName, summary.HostID))
@@ -453,9 +454,7 @@ func (s *Server) Close() error {
 	}
 	s.mu.Unlock()
 	for _, hs := range activeHosts {
-		if hs.session != nil {
-			_ = hs.session.Close()
-		}
+		hs.closeResources()
 	}
 	if s.adminAuth != nil {
 		if err := s.adminAuth.Close(); err != nil && firstErr == nil {
@@ -717,11 +716,24 @@ func (s *Server) newHostSession(hostID string, pub ed25519.PublicKey, hostName s
 		hostPubKey:     pub,
 		hostName:       strings.TrimSpace(hostName),
 		session:        ySess,
+		transport:      tr,
 		proxy:          rp,
 		sem:            make(chan struct{}, MaxConcurrentStreamsPerHost),
 		ctrlSem:        make(chan struct{}, MaxConcurrentControlStreamsPerHost),
 		authorizedPubs: make(map[string]struct{}),
 		connectedAt:    s.nowFn(),
+	}
+}
+
+func (h *hostSession) closeResources() {
+	if h == nil {
+		return
+	}
+	if h.transport != nil {
+		h.transport.CloseIdleConnections()
+	}
+	if h.session != nil {
+		_ = h.session.Close()
 	}
 }
 
@@ -731,7 +743,7 @@ func (s *Server) registerHost(hs *hostSession) {
 	s.hosts[hs.hostID] = hs
 	s.mu.Unlock()
 	if old != nil && old != hs {
-		_ = old.session.Close()
+		old.closeResources()
 	}
 	if s.runtimeEvents != nil {
 		hostName, _ := hs.snapshotState()
@@ -748,7 +760,7 @@ func (s *Server) unregisterHost(hs *hostSession) {
 		removed = true
 	}
 	s.mu.Unlock()
-	_ = hs.session.Close()
+	hs.closeResources()
 	if removed && s.runtimeEvents != nil {
 		hostName, _ := hs.snapshotState()
 		s.runtimeEvents.Record("info", "host", hs.hostID, "host_disconnected",

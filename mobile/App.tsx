@@ -1169,18 +1169,18 @@ export default function App() {
             },
           });
           setOfflineMailboxMode(true);
-          if (snap.memberAliases && Object.keys(snap.memberAliases).length > 0) {
+          if (snap.memberAliases !== undefined) {
             const nextAliases = snap.memberAliases;
             setBootstrap(prev => {
               if (!prev) return prev;
               return {
                 ...prev,
-                memberAliases: { ...(prev.memberAliases || {}), ...nextAliases },
+                memberAliases: nextAliases,
                 ...(prev.syncSpace
                   ? {
                       syncSpace: {
                         ...prev.syncSpace,
-                        memberAliases: { ...(prev.syncSpace.memberAliases || {}), ...nextAliases },
+                        memberAliases: nextAliases,
                       },
                     }
                   : {}),
@@ -4782,6 +4782,9 @@ export default function App() {
             theme={theme}
             item={selectedCR}
             repos={bootstrap?.repos || EMPTY_REPOS}
+            activeHostId={activeHost?.hostId || ''}
+            syncSpace={bootstrap?.syncSpace || null}
+            memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
             online={conn.state === 'connected'}
             diffText={crDiffText}
             diffError={crDiffError}
@@ -4950,6 +4953,9 @@ export default function App() {
                   theme={theme}
                   tasks={tasks}
                   splitJobs={splitJobs}
+                  activeHostId={activeHost?.hostId || ''}
+                  syncSpace={bootstrap?.syncSpace || null}
+                  memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
                   hasRepos={Boolean((bootstrap?.repos || EMPTY_REPOS).length > 0 || bootstrap?.defaultWorkspace)}
@@ -5183,6 +5189,9 @@ export default function App() {
                   theme={theme}
                   items={codeReviews}
                   repos={bootstrap?.repos || EMPTY_REPOS}
+                  activeHostId={activeHost?.hostId || ''}
+                  syncSpace={bootstrap?.syncSpace || null}
+                  memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
                   onSync={async () => {
@@ -5267,6 +5276,8 @@ export default function App() {
                   updateError={updateError}
                   hosts={hosts}
                   activeHost={activeHost}
+                  syncSpace={bootstrap?.syncSpace || null}
+                  memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
                   conn={conn}
                   notifPrefs={notifPrefs}
                   devicePubFingerprint={devicePubFp}
@@ -5620,6 +5631,8 @@ export default function App() {
             online={conn.state === 'connected'}
             stations={bootstrap?.stations || EMPTY_STATIONS}
             repos={bootstrap?.repos || EMPTY_REPOS}
+            syncSpace={bootstrap?.syncSpace || null}
+            memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
             contextRefSuggestion={
               selectedTask
                 ? {

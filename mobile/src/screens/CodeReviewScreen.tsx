@@ -17,8 +17,9 @@ import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from '../components/BottomSheet';
 import { GlassButton, GlassSurface } from '../components/LiquidGlass';
 import { stripMarkdownPreview } from '../components/MarkdownView';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { RADIUS, type ThemePalette } from '../theme';
-import type { CodeReviewItem } from '../types';
+import type { CodeReviewItem, MobileSyncSpaceInfo } from '../types';
 
 const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -35,6 +36,9 @@ interface CodeReviewScreenProps {
   theme: ThemePalette;
   items: CodeReviewItem[];
   repos?: Array<{ name: string; path?: string }>;
+  activeHostId?: string;
+  syncSpace?: MobileSyncSpaceInfo | null;
+  memberAliases?: Record<string, string> | null;
   online: boolean;
   refreshing: boolean;
   onSync: () => void;
@@ -128,6 +132,9 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   theme,
   items,
   repos = [],
+  activeHostId,
+  syncSpace,
+  memberAliases,
   online,
   refreshing,
   onSync,
@@ -368,6 +375,18 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
                 : '已发意见'
               : CR_STATUS_LABEL[item.status] || item.status;
 
+          const reviewerHostId = String(item.reviewerHostId || '').trim();
+          const localHostId = String(activeHostId || '').trim();
+          const reviewerHostLabel =
+            reviewerHostId && (!localHostId || reviewerHostId.toLowerCase() !== localHostId.toLowerCase())
+              ? resolvePeerHostName(
+                  reviewerHostId,
+                  syncSpace?.peers,
+                  undefined,
+                  memberAliases || syncSpace?.memberAliases,
+                )
+              : '';
+
           return (
             <Pressable
               onPress={() => {
@@ -410,6 +429,15 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
                         {item.repoName} #{item.localId}
                       </Text>
                     </View>
+
+                    {reviewerHostLabel ? (
+                      <View style={[styles.badge, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                        <Ionicons name="desktop-outline" size={11} color={theme.text2} />
+                        <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                          {reviewerHostLabel}
+                        </Text>
+                      </View>
+                    ) : null}
 
                     {item.highRisk && (
                       <View style={[styles.badge, { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder }]}>

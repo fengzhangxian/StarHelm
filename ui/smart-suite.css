@@ -6491,7 +6491,7 @@ body.has-open-modal .activity-pop {
   border-color: var(--accent);
 }
 .sm-rel-host-sel option {
-  background: var(--bg-elev, #181c26);
+  background: var(--surf-elev-solid, #181c26);
   color: var(--text-1);
 }
 

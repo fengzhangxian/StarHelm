@@ -53,6 +53,7 @@ type Store struct {
 	syncWriteNotify func()
 	syncSeq         atomic.Uint64
 	mutationSeq     atomic.Uint64
+	syncOpsSeq      atomic.Uint64
 	syncCreds       bool
 	syncPendingTxs  map[*sql.Tx]bool
 	// deletedExtTombstonesPlus1 caches COUNT(*) of deleted_task_tombstones:
@@ -66,6 +67,15 @@ func (s *Store) MutationSeq() uint64 {
 		return 0
 	}
 	return s.mutationSeq.Load()
+}
+
+// SyncOpsSeq returns a monotonic counter bumped when sync_ops upload/prune state changes
+// without bumping MutationSeq (preventing unnecessary dashboard/DingTalk cache invalidations).
+func (s *Store) SyncOpsSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.syncOpsSeq.Load()
 }
 
 // AutomationCacheGen returns a monotonic counter bumped whenever the automations table is mutated.
@@ -111,8 +121,8 @@ func Open(rootDir string) (*Store, error) {
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "temp_store(MEMORY)")
 	q.Add("_pragma", "cache_size(-16000)")
-	q.Add("_pragma", "wal_autocheckpoint(2000)")
-	q.Add("_pragma", "journal_size_limit(33554432)")
+	q.Add("_pragma", "wal_autocheckpoint(1000)")
+	q.Add("_pragma", "journal_size_limit(8388608)")
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
@@ -134,12 +144,13 @@ func Open(rootDir string) (*Store, error) {
 	rq.Add("_pragma", "query_only(ON)")
 	rq.Add("_pragma", "busy_timeout(5000)")
 	rq.Add("_pragma", "temp_store(MEMORY)")
-	rq.Add("_pragma", "cache_size(-16000)")
+	rq.Add("_pragma", "cache_size(-4000)")
 	ru.RawQuery = rq.Encode()
 	readDB, rErr := sql.Open("sqlite", ru.String())
 	if rErr == nil {
 		readDB.SetMaxOpenConns(6)
-		readDB.SetMaxIdleConns(6)
+		readDB.SetMaxIdleConns(2)
+		readDB.SetConnMaxIdleTime(2 * time.Minute)
 		s.readDB = readDB
 	}
 	return s, nil
@@ -156,10 +167,30 @@ func (s *Store) Close() error {
 		errR = s.readDB.Close()
 	}
 	if s.db != nil {
+		_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 		_, _ = s.db.Exec("PRAGMA optimize")
 		errW = s.db.Close()
 	}
 	return errors.Join(errR, errW)
+}
+
+// CheckpointAndReclaim truncates the SQLite WAL file and runs PRAGMA optimize when
+// freelist pages exceed threshold after bulk pruning.
+func (s *Store) CheckpointAndReclaim(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return err
+	}
+	var freelistCount int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelistCount); err == nil && freelistCount > 512 {
+		_, _ = s.db.ExecContext(ctx, `PRAGMA optimize`)
+	}
+	return nil
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -1180,6 +1211,12 @@ func (s *Store) SaveTaskScreen(ctx context.Context, taskID, screen string) error
 	if taskID == "" {
 		return nil
 	}
+	s.taskCacheMu.RLock()
+	if s.taskCache.loaded && s.taskCache.screensByTask[taskID] == screen {
+		s.taskCacheMu.RUnlock()
+		return nil
+	}
+	s.taskCacheMu.RUnlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

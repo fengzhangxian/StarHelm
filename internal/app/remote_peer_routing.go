@@ -11,6 +11,8 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -288,8 +290,16 @@ func (s *Service) pushHotOpsToPeer(ctx context.Context, targetHostID string) {
 	_, _ = connMgr.PushHotOpsToPeer(pCtx, targetHostID, pending)
 }
 
-// ensureTasksAndAttachmentsSyncedToPeer synchronously flushes pending local sync ops to targetHostID
-// and pushes any locally staged attachments (up to 20MB each) via peer.attachBytes before remote dispatch.
+// syncSpaceMaintenanceEngine decouples app RPC handlers from sync.Engine space maintenance methods.
+type syncSpaceMaintenanceEngine interface {
+	GetSpaceUsageBreakdown(ctx context.Context) (map[string]any, error)
+	CompactAndGCNow(ctx context.Context) (map[string]any, error)
+}
+
+// ensureTasksAndAttachmentsSyncedToPeer synchronously flushes pending local sync ops to targetHostID,
+// pushes locally staged attachments <= 2MB via peer.attachBytes, uploads > 2MB attachments (up to 20MB)
+// and un-uploaded SourceMedia blobs via Sync Space encrypted blob storage, and flushes any stamped
+// BlobSHA256 metadata ops before remote dispatch.
 func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, targetHostID string, taskIDs, syncKeys []string) {
 	if s == nil || strings.TrimSpace(targetHostID) == "" {
 		return
@@ -300,26 +310,28 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 	}
 	// Keep direct peer.attachBytes pushes safely below connectproto.MaxHTTPBodyBytes (4MB)
 	// after double base64 wrapping (dataBase64 + EncryptedHTTPEnvelope.CiphertextB64 ≈ 1.78x).
-	// Larger attachments are covered by Sync Space content-addressed blob sync.
+	// Larger attachments (2MB..20MB) and SourceMedia files are synchronized via Sync Space
+	// content-addressed encrypted blobs before Host B runs PrepareWorkspace / preparePromptTaskMedia.
 	const maxDirectPushAttachmentBytes = 2 * 1024 * 1024
-	const totalAttachmentPushTimeout = 12 * time.Second
+	const maxBlobSyncBytes = 20 * 1024 * 1024
+	const totalAttachmentPushTimeout = 20 * time.Second
 	attCtx, attCancel := context.WithTimeout(ctx, totalAttachmentPushTimeout)
 	defer attCancel()
+
+	syncEng := s.currentSyncEngine()
+	canUploadBlob := syncEng != nil && syncEng.IsEnabled()
+	needPostPushOps := false
 
 	seenTask := make(map[string]bool, len(taskIDs))
 	for i, rawID := range taskIDs {
 		if attCtx.Err() != nil {
-			return
+			break
 		}
 		tid := strings.TrimSpace(rawID)
 		if tid == "" || seenTask[tid] {
 			continue
 		}
 		seenTask[tid] = true
-		atts, err := s.store.ListAttachments(attCtx, tid)
-		if err != nil || len(atts) == 0 {
-			continue
-		}
 		sk := ""
 		if i < len(syncKeys) {
 			sk = strings.TrimSpace(syncKeys[i])
@@ -327,41 +339,558 @@ func (s *Service) ensureTasksAndAttachmentsSyncedToPeer(ctx context.Context, tar
 		if sk == "" {
 			sk = s.resolveTaskSyncKey(attCtx, tid, nil)
 		}
-		for _, att := range atts {
-			if attCtx.Err() != nil {
-				return
-			}
-			p := strings.TrimSpace(att.StoredPath)
-			if p == "" {
-				continue
-			}
-			info, stErr := os.Stat(p)
-			if stErr != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxDirectPushAttachmentBytes {
-				continue
-			}
-			data, rErr := os.ReadFile(p)
-			if rErr != nil || len(data) == 0 || int64(len(data)) > maxDirectPushAttachmentBytes {
-				continue
-			}
-			blobSHA := strings.TrimSpace(att.BlobSHA256)
-			if blobSHA == "" {
+
+		if atts, err := s.store.ListAttachments(attCtx, tid); err == nil && len(atts) > 0 {
+			for _, att := range atts {
+				if attCtx.Err() != nil {
+					break
+				}
+				p := strings.TrimSpace(att.StoredPath)
+				if p == "" {
+					continue
+				}
+				info, stErr := os.Stat(p)
+				if stErr != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxBlobSyncBytes {
+					continue
+				}
+				if info.Size() <= maxDirectPushAttachmentBytes {
+					data, rErr := os.ReadFile(p)
+					if rErr != nil || len(data) == 0 || int64(len(data)) > maxDirectPushAttachmentBytes {
+						continue
+					}
+					blobSHA := strings.TrimSpace(att.BlobSHA256)
+					if blobSHA == "" {
+						sum := sha256.Sum256(data)
+						blobSHA = hex.EncodeToString(sum[:])
+					}
+					_, callErr := s.callRemoteOwnerAction(attCtx, targetHostID, "peer.attachBytes", map[string]any{
+						"taskId":     tid,
+						"syncKey":    sk,
+						"name":       att.Name,
+						"mimeType":   att.MimeType,
+						"dataBase64": base64.StdEncoding.EncodeToString(data),
+						"blobSha256": blobSHA,
+						"deliverNow": false,
+					}, totalAttachmentPushTimeout)
+					if callErr != nil {
+						// Abort remaining attachment pushes to this peer only on genuine timeout/unreachable
+						// transport errors (never abort small follow-up attachments on a per-file 4xx rejection).
+						if attCtx.Err() != nil || isPeerUnreachable(callErr) || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) {
+							return
+						}
+					}
+					continue
+				}
+				// > 2MB (up to 20MB): synchronously upload encrypted blob so Host B's EnsureAttachmentAvailable finds it immediately.
+				if !canUploadBlob {
+					continue
+				}
+				data, rErr := os.ReadFile(p)
+				if rErr != nil || len(data) == 0 || int64(len(data)) > maxBlobSyncBytes {
+					continue
+				}
 				sum := sha256.Sum256(data)
-				blobSHA = hex.EncodeToString(sum[:])
+				computedSHA := hex.EncodeToString(sum[:])
+				if uErr := syncEng.UploadBlob(attCtx, computedSHA, data); uErr == nil {
+					if !strings.EqualFold(strings.TrimSpace(att.BlobSHA256), computedSHA) {
+						att.BlobSHA256 = computedSHA
+						if att.SizeBytes <= 0 {
+							att.SizeBytes = int64(len(data))
+						}
+						if sErr := s.store.SaveAttachment(attCtx, att); sErr == nil {
+							needPostPushOps = true
+						}
+					}
+				}
 			}
-			_, callErr := s.callRemoteOwnerAction(attCtx, targetHostID, "peer.attachBytes", map[string]any{
-				"taskId":     tid,
-				"syncKey":    sk,
-				"name":       att.Name,
-				"mimeType":   att.MimeType,
-				"dataBase64": base64.StdEncoding.EncodeToString(data),
-				"blobSha256": blobSHA,
-				"deliverNow": false,
-			}, totalAttachmentPushTimeout)
-			if callErr != nil {
-				// Abort remaining attachment pushes to this peer only on genuine timeout/unreachable
-				// transport errors (never abort small follow-up attachments on a per-file 4xx rejection).
-				if attCtx.Err() != nil || isPeerUnreachable(callErr) || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) {
-					return
+		}
+
+		// Ensure local SourceMedia files (<= 20MB) have their encrypted blobs uploaded & BlobSHA256 stamped
+		// so Host B's preparePromptTaskMedia -> hydrateSourceMediaFromBlob materializes them reliably.
+		if canUploadBlob && attCtx.Err() == nil {
+			if tk, tErr := s.store.GetTaskMeta(attCtx, tid); tErr == nil && tk != nil && len(tk.SourceMedia) > 0 {
+				stampedByIdx := make(map[int]string)
+				for idx, sm := range tk.SourceMedia {
+					if attCtx.Err() != nil {
+						break
+					}
+					lp := strings.TrimSpace(sm.LocalPath)
+					if lp == "" {
+						continue
+					}
+					info, stErr := os.Stat(lp)
+					if stErr != nil || info.IsDir() || info.Size() <= 0 || info.Size() > maxBlobSyncBytes {
+						continue
+					}
+					data, rErr := os.ReadFile(lp)
+					if rErr != nil || len(data) == 0 || int64(len(data)) > maxBlobSyncBytes {
+						continue
+					}
+					sum := sha256.Sum256(data)
+					computedSHA := hex.EncodeToString(sum[:])
+					if uErr := syncEng.UploadBlob(attCtx, computedSHA, data); uErr == nil {
+						if !strings.EqualFold(strings.TrimSpace(sm.BlobSHA256), computedSHA) {
+							stampedByIdx[idx] = computedSHA
+						}
+					}
+				}
+				if len(stampedByIdx) > 0 {
+					_, uErr := s.store.UpdateTaskQuiet(attCtx, tid, func(cur *domain.Task) (bool, error) {
+						changed := false
+						for idx, sha := range stampedByIdx {
+							if idx >= 0 && idx < len(cur.SourceMedia) {
+								if !strings.EqualFold(strings.TrimSpace(cur.SourceMedia[idx].BlobSHA256), sha) {
+									cur.SourceMedia[idx].BlobSHA256 = sha
+									changed = true
+								}
+							}
+						}
+						return changed, nil
+					})
+					if uErr == nil {
+						needPostPushOps = true
+					}
+				}
+			}
+		}
+	}
+	if needPostPushOps {
+		s.pushHotOpsToPeer(attCtx, targetHostID)
+	}
+}
+
+var inlineLocalPathRe = regexp.MustCompile(
+	`"((?:[A-Za-z]:[\\/]|/(?:Users|home|tmp|var|opt|private|Volumes|mnt|root)/)[^"\r\n]+)"` +
+		`|'((?:[A-Za-z]:[\\/]|/(?:Users|home|tmp|var|opt|private|Volumes|mnt|root)/)[^'\r\n]+)'` +
+		"|" + "`((?:[A-Za-z]:[\\\\/]|/(?:Users|home|tmp|var|opt|private|Volumes|mnt|root)/)[^`\\r\\n]+)`" +
+		`|([A-Za-z]:[\\/][^\s"'` + "`" + `<>\r\n|*?，。；：！？（）【】「」『』、]+)` +
+		`|(/(?:Users|home|tmp|var|opt|private|Volumes|mnt|root)/[^\s"'` + "`" + `<>\r\n|*?，。；：！？（）【】「」『』、]+)`,
+)
+
+type inlinePathCandidate struct {
+	fullStart int
+	fullEnd   int
+	pathStart int
+	pathEnd   int
+	rawPath   string
+	quoted    bool
+}
+
+func extractInlineLocalFileCandidates(text string) []inlinePathCandidate {
+	matches := inlineLocalPathRe.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]inlinePathCandidate, 0, len(matches))
+	for _, m := range matches {
+		if len(m) < 12 {
+			continue
+		}
+		var (
+			pStart, pEnd int
+			quoted       bool
+			isPosix      bool
+			isWindows    bool
+		)
+		switch {
+		case m[2] >= 0 && m[3] >= 0:
+			pStart, pEnd, quoted = m[2], m[3], true
+		case m[4] >= 0 && m[5] >= 0:
+			pStart, pEnd, quoted = m[4], m[5], true
+		case m[6] >= 0 && m[7] >= 0:
+			pStart, pEnd, quoted = m[6], m[7], true
+		case m[8] >= 0 && m[9] >= 0:
+			pStart, pEnd, isWindows = m[8], m[9], true
+		case m[10] >= 0 && m[11] >= 0:
+			pStart, pEnd, isPosix = m[10], m[11], true
+		default:
+			continue
+		}
+		if !quoted {
+			if isWindows && m[0] > 0 {
+				prev := text[m[0]-1]
+				if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' {
+					continue
+				}
+			}
+			if isPosix && m[0] > 0 {
+				prev := text[m[0]-1]
+				if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '/' || prev == '.' || prev == '-' {
+					continue
+				}
+				if m[0] >= 2 && text[m[0]-2:m[0]] == ":/" {
+					continue
+				}
+			}
+		}
+		out = append(out, inlinePathCandidate{
+			fullStart: m[0],
+			fullEnd:   m[1],
+			pathStart: pStart,
+			pathEnd:   pEnd,
+			rawPath:   text[pStart:pEnd],
+			quoted:    quoted,
+		})
+	}
+	return out
+}
+
+func resolveExistingInlineCandidateFile(cand inlinePathCandidate) (absPath string, info os.FileInfo, pathEnd int, fullEnd int, ok bool) {
+	raw := cand.rawPath
+	pEnd := cand.pathEnd
+	fEnd := cand.fullEnd
+	const trimPunct = ".,;:!?)]}"
+	for attempt := 0; attempt < 6; attempt++ {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" && !isUNCPath(trimmed) {
+			cleaned := filepath.Clean(trimmed)
+			if fi, err := os.Stat(cleaned); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+				if abs, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(abs) {
+					return abs, fi, pEnd, fEnd, true
+				}
+			}
+		}
+		if cand.quoted || len(raw) <= 3 {
+			break
+		}
+		last := raw[len(raw)-1]
+		if !strings.ContainsRune(trimPunct, rune(last)) {
+			break
+		}
+		raw = raw[:len(raw)-1]
+		pEnd--
+		fEnd--
+	}
+	return "", nil, 0, 0, false
+}
+
+func isPathInsideDir(filePath, dirPath string) bool {
+	dirPath = strings.TrimSpace(dirPath)
+	if dirPath == "" || dirPath == "__noncode__" {
+		return false
+	}
+	absDir, err1 := filepath.Abs(filepath.Clean(dirPath))
+	absFile, err2 := filepath.Abs(filepath.Clean(filePath))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		d := strings.TrimRight(strings.ToLower(filepath.ToSlash(absDir)), "/")
+		f := strings.ToLower(filepath.ToSlash(absFile))
+		if d == "" {
+			return false
+		}
+		return f == d || strings.HasPrefix(f, d+"/")
+	}
+	rel, err := filepath.Rel(absDir, absFile)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func isInsideGitDir(filePath string) bool {
+	slashed := strings.ToLower(filepath.ToSlash(filepath.Clean(filePath)))
+	return strings.Contains(slashed, "/.git/") || strings.HasSuffix(slashed, "/.git")
+}
+
+func isInlineBlockedSystemExecutable(filePath string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(filePath))) {
+	case ".exe", ".dll", ".sys":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractStoredPathFromPeerAttachResp(data any) string {
+	mp, ok := data.(map[string]any)
+	if !ok || mp == nil {
+		return ""
+	}
+	if sp, ok := mp["storedPath"].(string); ok && strings.TrimSpace(sp) != "" {
+		return strings.TrimSpace(sp)
+	}
+	switch att := mp["attachment"].(type) {
+	case map[string]any:
+		if sp, ok := att["storedPath"].(string); ok && strings.TrimSpace(sp) != "" {
+			return strings.TrimSpace(sp)
+		}
+	case domain.Attachment:
+		if strings.TrimSpace(att.StoredPath) != "" {
+			return strings.TrimSpace(att.StoredPath)
+		}
+	case *domain.Attachment:
+		if att != nil && strings.TrimSpace(att.StoredPath) != "" {
+			return strings.TrimSpace(att.StoredPath)
+		}
+	}
+	return ""
+}
+
+func (s *Service) resolveLocalRepoPathForInlineRewrite(ctx context.Context, explicitRepoPath, explicitCanonicalID, taskID string) string {
+	rp := strings.TrimSpace(explicitRepoPath)
+	if rp == "__noncode__" {
+		return ""
+	}
+	if rp != "" {
+		return rp
+	}
+	if s != nil && s.store != nil && strings.TrimSpace(taskID) != "" {
+		if tk, err := s.store.GetTaskMeta(ctx, taskID); err == nil && tk != nil {
+			trp := strings.TrimSpace(tk.RepoPath)
+			if trp != "" && trp != "__noncode__" {
+				return trp
+			}
+		}
+	}
+	if cid := strings.TrimSpace(explicitCanonicalID); cid != "" && s != nil && s.store != nil {
+		if mappings, mErr := s.store.ListLocalRepoMappings(ctx); mErr == nil {
+			for _, mp := range mappings {
+				if strings.EqualFold(strings.TrimSpace(mp.RepoCanonicalID), cid) && strings.TrimSpace(mp.LocalPath) != "" {
+					return strings.TrimSpace(mp.LocalPath)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// stageInlinePromptPathsForRemotePeer scans text for Host A local file paths outside localRepoPath,
+// transfers valid files (<= 2MB via peer.attachBytes; > 2MB up to 20MB via Sync Space encrypted blobs),
+// and rewrites the prompt text so Host B's agent receives valid Host B paths or synced attachment hints.
+func (s *Service) stageInlinePromptPathsForRemotePeer(
+	ctx context.Context,
+	targetHostID, primaryTaskID, primarySyncKey, text, localRepoPath string,
+) (rewrittenText string, transferred int) {
+	if s == nil || strings.TrimSpace(targetHostID) == "" || strings.TrimSpace(text) == "" {
+		return text, 0
+	}
+	candidates := extractInlineLocalFileCandidates(text)
+	if len(candidates) == 0 {
+		return text, 0
+	}
+
+	const maxInlineFilesPerDispatch = 12
+	const maxDirectPushAttachmentBytes = 2 * 1024 * 1024
+	const maxBlobSyncBytes = 20 * 1024 * 1024
+	const inlineTransferTimeout = 25 * time.Second
+
+	opCtx, opCancel := context.WithTimeout(ctx, inlineTransferTimeout)
+	defer opCancel()
+
+	primaryTaskID = strings.TrimSpace(primaryTaskID)
+	primarySyncKey = strings.TrimSpace(primarySyncKey)
+	if primarySyncKey == "" && primaryTaskID != "" {
+		primarySyncKey = s.resolveTaskSyncKey(opCtx, primaryTaskID, nil)
+	}
+
+	type transferResult struct {
+		ok         bool
+		storedPath string
+		hintName   string
+	}
+	type textEdit struct {
+		start       int
+		end         int
+		replacement string
+	}
+
+	cache := make(map[string]transferResult)
+	uniqueProcessed := 0
+	var edits []textEdit
+	needPushHotOps := false
+	syncEng := s.currentSyncEngine()
+	canUploadBlob := syncEng != nil && syncEng.IsEnabled()
+
+	for _, cand := range candidates {
+		if opCtx.Err() != nil {
+			break
+		}
+		absPath, info, pEnd, fEnd, ok := resolveExistingInlineCandidateFile(cand)
+		if !ok || info == nil || info.Size() <= 0 || info.Size() > maxBlobSyncBytes {
+			continue
+		}
+		if isPathInsideDir(absPath, localRepoPath) || isInsideGitDir(absPath) || isInlineBlockedSystemExecutable(absPath) {
+			continue
+		}
+		cacheKey := absPath
+		if runtime.GOOS == "windows" {
+			cacheKey = strings.ToLower(absPath)
+		}
+		res, seen := cache[cacheKey]
+		if !seen {
+			if uniqueProcessed >= maxInlineFilesPerDispatch {
+				continue
+			}
+			uniqueProcessed++
+			data, rErr := os.ReadFile(absPath)
+			if rErr != nil || len(data) == 0 || int64(len(data)) > maxBlobSyncBytes {
+				cache[cacheKey] = transferResult{}
+				continue
+			}
+			sum := sha256.Sum256(data)
+			blobSHA := hex.EncodeToString(sum[:])
+			name := filepath.Base(absPath)
+			mt := mime.TypeByExtension(strings.ToLower(filepath.Ext(absPath)))
+			if mt == "" {
+				mt = "application/octet-stream"
+			}
+
+			if int64(len(data)) <= maxDirectPushAttachmentBytes {
+				resp, callErr := s.callRemoteOwnerAction(opCtx, targetHostID, "peer.attachBytes", map[string]any{
+					"taskId":     primaryTaskID,
+					"syncKey":    primarySyncKey,
+					"name":       name,
+					"mimeType":   mt,
+					"dataBase64": base64.StdEncoding.EncodeToString(data),
+					"blobSha256": blobSHA,
+					"deliverNow": false,
+				}, inlineTransferTimeout)
+				if callErr != nil {
+					cache[cacheKey] = transferResult{}
+					if opCtx.Err() != nil || isPeerUnreachable(callErr) || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) {
+						break
+					}
+					continue
+				}
+				if resp.OK {
+					sp := extractStoredPathFromPeerAttachResp(resp.Data)
+					if sp != "" {
+						res = transferResult{ok: true, storedPath: sp}
+					} else {
+						res = transferResult{ok: true, hintName: name}
+					}
+					transferred++
+				}
+			} else if canUploadBlob {
+				if uErr := syncEng.UploadBlob(opCtx, blobSHA, data); uErr == nil {
+					if primaryTaskID != "" && s.store != nil {
+						alreadyHas := false
+						if existing, lErr := s.store.ListAttachments(opCtx, primaryTaskID); lErr == nil {
+							for _, ex := range existing {
+								if strings.EqualFold(strings.TrimSpace(ex.BlobSHA256), blobSHA) {
+									alreadyHas = true
+									break
+								}
+							}
+						}
+						if !alreadyHas {
+							if s.sched != nil {
+								_, _ = s.sched.AttachFileWithMode(opCtx, primaryTaskID, absPath, false)
+							} else {
+								_ = s.store.SaveAttachment(opCtx, domain.Attachment{
+									ID:         "att_" + blobSHA[:12],
+									TaskID:     primaryTaskID,
+									Name:       name,
+									StoredPath: absPath,
+									SizeBytes:  int64(len(data)),
+									MimeType:   mt,
+									BlobSHA256: blobSHA,
+									CreatedAt:  time.Now().UTC(),
+								})
+							}
+						}
+						needPushHotOps = true
+					}
+					res = transferResult{ok: true, hintName: name}
+					transferred++
+				}
+			}
+			cache[cacheKey] = res
+		}
+		if !res.ok {
+			continue
+		}
+		if res.storedPath != "" {
+			rep := res.storedPath
+			if !cand.quoted && strings.ContainsAny(rep, " \t") {
+				rep = `"` + rep + `"`
+			}
+			edits = append(edits, textEdit{
+				start:       cand.pathStart,
+				end:         pEnd,
+				replacement: rep,
+			})
+		} else if res.hintName != "" {
+			edits = append(edits, textEdit{
+				start:       fEnd,
+				end:         fEnd,
+				replacement: fmt.Sprintf(" (已跨端同步为附件: %s)", res.hintName),
+			})
+		}
+	}
+
+	if needPushHotOps {
+		s.pushHotOpsToPeer(opCtx, targetHostID)
+	}
+	if len(edits) == 0 {
+		return text, transferred
+	}
+	sort.Slice(edits, func(i, j int) bool {
+		return edits[i].start > edits[j].start
+	})
+	out := text
+	for _, ed := range edits {
+		if ed.start < 0 || ed.end > len(out) || ed.start > ed.end {
+			continue
+		}
+		out = out[:ed.start] + ed.replacement + out[ed.end:]
+	}
+	return out, transferred
+}
+
+// stageDispatchInlinePromptPathsForRemotePeer rewrites inline local paths inside req.ExtraNotes
+// (and, when not replacing notes, inside stored task ExtraNotes) before building a remote dispatch payload.
+func (s *Service) stageDispatchInlinePromptPathsForRemotePeer(
+	ctx context.Context,
+	req *domain.DispatchRequest,
+	targetHostID string,
+	taskIDs, syncKeys []string,
+) {
+	if s == nil || req == nil || strings.TrimSpace(targetHostID) == "" {
+		return
+	}
+	primaryTID := ""
+	primarySK := ""
+	if len(taskIDs) > 0 {
+		primaryTID = strings.TrimSpace(taskIDs[0])
+	}
+	if len(syncKeys) > 0 {
+		primarySK = strings.TrimSpace(syncKeys[0])
+	}
+	localRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, req.RepoPath, req.RepoCanonicalID, primaryTID)
+	if strings.TrimSpace(req.ExtraNotes) != "" {
+		if rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, targetHostID, primaryTID, primarySK, req.ExtraNotes, localRepo); n > 0 {
+			req.ExtraNotes = rewritten
+		}
+	}
+	if !req.ReplaceExtraNotes && s.store != nil {
+		seen := make(map[string]bool, len(taskIDs))
+		for i, rawID := range taskIDs {
+			tid := strings.TrimSpace(rawID)
+			if tid == "" || seen[tid] {
+				continue
+			}
+			seen[tid] = true
+			tk, err := s.store.GetTaskMeta(ctx, tid)
+			if err != nil || tk == nil || strings.TrimSpace(tk.ExtraNotes) == "" {
+				continue
+			}
+			sk := ""
+			if i < len(syncKeys) {
+				sk = strings.TrimSpace(syncKeys[i])
+			}
+			taskRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, req.RepoPath, req.RepoCanonicalID, tid)
+			rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, targetHostID, tid, sk, tk.ExtraNotes, taskRepo)
+			if n > 0 && len(taskIDs) == 1 && rewritten != tk.ExtraNotes {
+				curReqNotes := strings.TrimSpace(req.ExtraNotes)
+				if curReqNotes == "" {
+					req.ExtraNotes = rewritten
+					req.ReplaceExtraNotes = true
+				} else if curReqNotes != strings.TrimSpace(rewritten) {
+					req.ExtraNotes = strings.TrimSpace(rewritten) + "\n" + curReqNotes
+					req.ReplaceExtraNotes = true
 				}
 			}
 		}
@@ -2591,6 +3120,9 @@ func (s *Service) runUpdaterDownloadAndInstall(ctx context.Context, onProgress f
 }
 
 func (s *Service) runUpdaterDownloadAndInstallForVersion(ctx context.Context, targetVersion string, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error) {
+	if s.updDownloadInstallForVersionFn != nil {
+		return s.updDownloadInstallForVersionFn(ctx, targetVersion, onProgress)
+	}
 	if s.updDownloadInstallFn != nil {
 		return s.updDownloadInstallFn(ctx, onProgress)
 	}

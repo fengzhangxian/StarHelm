@@ -30,11 +30,13 @@ import {
   resolvePlatformFontFamily,
 } from '../typography';
 import { formatBytes, getInstalledAppVersion, RELEASES_PAGE_URL } from '../utils/updater';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { loadOfflineMailboxConfig, saveOfflineMailboxConfig } from '../storage/store';
 import { parseSyncJoinUriToOfflineConfig } from '../storage/spaceStore';
 import type {
   ConnectionSnapshot,
   MobileFeaturePrefs,
+  MobileSyncSpaceInfo,
   NotificationPrefs,
   OfflineMailboxConfig,
   PairedHostRecord,
@@ -62,6 +64,8 @@ interface SettingsScreenProps {
   updateError: string;
   hosts: PairedHostRecord[];
   activeHost: PairedHostRecord | null;
+  syncSpace?: MobileSyncSpaceInfo | null;
+  memberAliases?: Record<string, string> | null;
   conn: ConnectionSnapshot;
   notifPrefs: NotificationPrefs;
   devicePubFingerprint: string;
@@ -397,6 +401,8 @@ export function SettingsScreen({
   updateError,
   hosts,
   activeHost,
+  syncSpace,
+  memberAliases,
   conn,
   notifPrefs,
   devicePubFingerprint,
@@ -594,9 +600,21 @@ export function SettingsScreen({
     setActiveSubpage(page);
   };
 
+  const activeHostDisplayName = useMemo(() => {
+    if (!activeHost) return '';
+    return (
+      resolvePeerHostName(
+        activeHost.hostId,
+        syncSpace?.peers,
+        activeHost.hostName,
+        memberAliases || syncSpace?.memberAliases,
+      ) || activeHost.hostName
+    );
+  }, [activeHost, syncSpace?.peers, syncSpace?.memberAliases, memberAliases]);
+
   const confirmUnbind = () => {
     if (!activeHost) return;
-    Alert.alert('解绑电脑', `确定解除与「${activeHost.hostName}」的绑定吗？解除后需重新扫码配对。`, [
+    Alert.alert('解绑电脑', `确定解除与「${activeHostDisplayName}」的绑定吗？解除后需重新扫码配对。`, [
       { text: '取消', style: 'cancel' },
       { text: '解绑', style: 'destructive', onPress: () => onUnbindHost(activeHost.hostId) },
     ]);
@@ -706,7 +724,7 @@ export function SettingsScreen({
                     <>
                       <View style={styles.row}>
                         <View style={{ flex: 1 }}>
-                          <Text style={[styles.itemTitle, { color: theme.text1 }]}>{activeHost.hostName}</Text>
+                          <Text style={[styles.itemTitle, { color: theme.text1 }]}>{activeHostDisplayName}</Text>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
                             <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
                             <Text style={{ color: theme.text3, fontSize: 12.5 }}>
@@ -1754,7 +1772,7 @@ export function SettingsScreen({
                   </View>
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text style={[styles.hostHeroName, { color: theme.text1 }]} numberOfLines={1}>
-                      {activeHost?.hostName || '尚未配对电脑'}
+                      {activeHostDisplayName || '尚未配对电脑'}
                     </Text>
                     <View style={styles.hostHeroSubRow}>
                       <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />

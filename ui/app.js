@@ -5636,7 +5636,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function getReopenTargetInfo(t) {
     const revLbl = typeof tLbl === 'function' ? tLbl('review') : '待验收';
-    const hasPriorRun = Boolean(t?.bay || t?.summary || t?.orcaResumeCmd || t?.orcaSessionId || t?.sessionId || (Array.isArray(t?.files) && t.files.length > 0));
+    const hasPriorRun = Boolean(t?.bay || t?.summary || t?.orcaResumeCmd || t?.orcaSessionId || t?.sessionId || (Array.isArray(t?.files) && t.files.length > 0) || (Number(t?.fileCount) || 0) > 0);
     const ef = String(t?.endedFrom || '').trim();
     if (ef === 'review' || ef === 'running' || ef === 'needs_me' || ef === 'paused') {
       return { target: 'review', label: revLbl, tip: `回到上一状态（${revLbl}），保留完整会话与改动记录继续处理` };
@@ -12328,6 +12328,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return entry;
   }
 
+  const HYDRATED_ALWAYS_MERGE_ARRAYS = new Set(['subtasks', 'splitChildren']);
+  const HYDRATED_ALWAYS_MERGE_OBJECTS = new Set(['release']);
+
   function mergeHydratedTaskDetail(target, cached) {
     if (!target || !cached) return;
     if ((!Array.isArray(target.steps) || target.steps.length === 0) && Array.isArray(cached.steps)) {
@@ -12340,12 +12343,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (!target[k] && cached[k]) target[k] = cached[k];
     }
     for (const k of HYDRATED_TASK_ARRAY_FIELDS) {
-      if ((!Array.isArray(target[k]) || target[k].length === 0) && Array.isArray(cached[k]) && cached[k].length > 0) {
+      if ((HYDRATED_ALWAYS_MERGE_ARRAYS.has(k) || !Array.isArray(target[k]) || target[k].length === 0) && Array.isArray(cached[k]) && cached[k].length > 0) {
         target[k] = cached[k];
       }
     }
     for (const k of HYDRATED_TASK_OBJECT_FIELDS) {
-      if (!target[k] && cached[k]) target[k] = cached[k];
+      if ((HYDRATED_ALWAYS_MERGE_OBJECTS.has(k) || !target[k]) && cached[k] != null) {
+        target[k] = cached[k];
+      }
     }
     target._detailHydrated = true;
   }
@@ -12683,12 +12688,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return out;
   }
 
+  function findTaskSourceMedia(taskId, mediaId) {
+    if (!taskId || !mediaId) return null;
+    const t = getTaskById(taskId);
+    if (!t) return null;
+    const list = taskSourceMediaList(t);
+    return list.find(m => m && m.id === mediaId) || null;
+  }
+
+  function buildSourceMediaPayload(taskId, mediaOrId, extra = {}) {
+    const media = (mediaOrId && typeof mediaOrId === 'object')
+      ? mediaOrId
+      : findTaskSourceMedia(taskId, mediaOrId);
+    const mediaId = (mediaOrId && typeof mediaOrId === 'object')
+      ? String(mediaOrId.id || '')
+      : String(mediaOrId || '');
+    return {
+      taskId,
+      mediaId,
+      remoteId: String(media?.remoteId || ''),
+      remoteUrl: String(media?.remoteUrl || ''),
+      name: String(media?.name || ''),
+      blobSha256: String(media?.blobSha256 || ''),
+      ...extra,
+    };
+  }
+
   function ensureMediaThumb(taskId, media) {
     if (!taskId || !media || media.kind !== 'image') return;
     const key = `${taskId}:${media.id}`;
     if (ui.mediaPreviewCache[key] || ui.mediaPreviewPending.has(key) || ui.mediaPreviewFailed.has(key)) return;
     ui.mediaPreviewPending.add(key);
-    callBackend('previewSourceMedia', { taskId, mediaId: media.id, thumb: true })
+    callBackend('previewSourceMedia', buildSourceMediaPayload(taskId, media, { thumb: true }))
       .then(res => {
         ui.mediaPreviewPending.delete(key);
         const safeUrl = safeImgSrc(res?.dataUrl || '');
@@ -21185,14 +21216,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.updateProgress = { stage: 'downloading', percent: 0, message: '正在连接 GitHub 下载更新...' };
       renderSettingsModal();
       try {
-        const res = await callBackend('downloadAndInstallUpdate');
-        if (res?.needExit === false) {
+        const latestVer = String(ui.updateInfo?.latestVersion || ui.multiUpdateInfo?.latestVersion || '').trim();
+        const res = await callBackend('downloadAndInstallUpdate', latestVer ? { targetVersion: latestVer } : {});
+        if (res?.started === false) {
+          const msg = res?.message || '当前已是最新版本';
+          ui.updateProgress = null;
+          window.StarHelmSync?.onUpdateProgress?.({ stage: 'idle', percent: 0, message: msg });
+          toast(msg);
+        } else if (res?.started === true && res?.needExit === false) {
           ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: res?.message || '已打开安装包，请按系统提示完成安装' };
+          window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
+          toast(res?.message || '已打开安装包，请按系统提示完成安装');
         } else {
           ui.updateProgress = { stage: 'done', percent: 100, needExit: true, message: res?.message || '更新已启动' };
+          window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
+          toast(res?.message || '更新已启动');
         }
-        window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
-        toast(res?.message || (res?.needExit === false ? '已打开安装包，请按系统提示完成安装' : '更新已启动'));
       } catch (err) {
         ui.updateError = String(err?.message || err || '下载更新失败');
         ui.updateProgress = null;
@@ -21266,17 +21305,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.updateProgress = { stage: 'downloading', percent: 0, message: '远端已下发，正在下载本机更新...' };
           renderSettingsModal();
           try {
-            const res = await callBackend('downloadAndInstallUpdate');
-            if (res?.needExit === false) {
+            const res = await callBackend('downloadAndInstallUpdate', latestVer ? { targetVersion: latestVer } : {});
+            if (res?.started === false) {
+              const msg = res?.message || '当前已是最新版本';
+              ui.updateProgress = null;
+              if (selfView?.hostId && ui.multiUpdateHostFeedback?.[selfView.hostId]) {
+                delete ui.multiUpdateHostFeedback[selfView.hostId];
+              }
+              window.StarHelmSync?.onUpdateProgress?.({ stage: 'idle', percent: 0, message: msg });
+              toast(msg);
+            } else if (res?.started === true && res?.needExit === false) {
               ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: res?.message || '已打开安装包，请按系统提示完成安装' };
               if (selfView?.hostId && ui.multiUpdateHostFeedback?.[selfView.hostId]) {
                 delete ui.multiUpdateHostFeedback[selfView.hostId];
               }
+              window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
+              toast(res?.message || '已打开安装包，请按系统提示完成安装');
             } else {
               ui.updateProgress = { stage: 'done', percent: 100, needExit: true, message: res?.message || '更新已启动' };
+              window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
+              toast(res?.message || '更新已启动');
             }
-            window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
-            toast(res?.message || (res?.needExit === false ? '已打开安装包，请按系统提示完成安装' : '更新已启动'));
           } catch (uErr) {
             ui.updateError = String(uErr?.message || uErr || '下载更新失败');
             ui.updateProgress = null;
@@ -21327,17 +21376,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui.updateProgress = { stage: 'downloading', percent: 0, message: '正在连接 GitHub 下载本机更新...' };
         renderSettingsModal();
         try {
-          const res = await callBackend('downloadAndInstallUpdate');
-          if (res?.needExit === false) {
+          const res = await callBackend('downloadAndInstallUpdate', targetVersion ? { targetVersion } : {});
+          if (res?.started === false) {
+            const msg = res?.message || '当前已是最新版本';
+            ui.updateProgress = null;
+            if (ui.multiUpdateHostFeedback?.[hostId]) {
+              delete ui.multiUpdateHostFeedback[hostId];
+            }
+            window.StarHelmSync?.onUpdateProgress?.({ stage: 'idle', percent: 0, message: msg });
+            toast(msg);
+          } else if (res?.started === true && res?.needExit === false) {
             ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: res?.message || '已打开安装包，请按系统提示完成安装' };
             if (ui.multiUpdateHostFeedback?.[hostId]) {
               delete ui.multiUpdateHostFeedback[hostId];
             }
+            window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
+            toast(res?.message || '已打开安装包，请按系统提示完成安装');
           } else {
             ui.updateProgress = { stage: 'done', percent: 100, needExit: true, message: res?.message || '更新已启动' };
+            window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
+            toast(res?.message || '更新已启动');
           }
-          window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
-          toast(res?.message || (res?.needExit === false ? '已打开安装包，请按系统提示完成安装' : '更新已启动'));
         } catch (uErr) {
           ui.updateError = String(uErr?.message || uErr || '下载更新失败');
           ui.updateProgress = null;
@@ -23110,7 +23169,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       const lbReqSeq = ++ui.lbSeq;
       try {
-        const res = await callBackend('previewSourceMedia', { taskId: tid, mediaId: mid, thumb: false });
+        const res = await callBackend('previewSourceMedia', buildSourceMediaPayload(tid, mid, { thumb: false }));
         const safeUrl = safeImgSrc(res?.dataUrl || '');
         if (safeUrl) {
           cacheMediaPreview(fullKey, res);
@@ -23136,7 +23195,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await runGuardedAction(`openSM:${tid}:${mid}`, smOpen, async () => {
         toast('正在准备并用本地工具打开附件...');
         try {
-          const res = await callBackend('openSourceMedia', { taskId: tid, mediaId: mid });
+          const res = await callBackend('openSourceMedia', buildSourceMediaPayload(tid, mid));
           toast(`已用本地工具打开：${res?.name || '附件'}`);
         } catch (err) { toast('打开附件失败：' + (err?.message || err)); }
       });
@@ -23211,7 +23270,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'lbOpenLocal' && ui.lbMeta) {
       try {
         if (ui.lbMeta.localPath) await callBackend('openLocalFile', { path: ui.lbMeta.localPath });
-        else if (ui.lbMeta.taskId && ui.lbMeta.mediaId) await callBackend('openSourceMedia', { taskId: ui.lbMeta.taskId, mediaId: ui.lbMeta.mediaId });
+        else if (ui.lbMeta.taskId && ui.lbMeta.mediaId) await callBackend('openSourceMedia', buildSourceMediaPayload(ui.lbMeta.taskId, ui.lbMeta.mediaId));
       } catch (err) { toast('打开失败：' + (err?.message || err)); }
       return;
     }
@@ -30508,15 +30567,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
-  function saveInlineTaskPatch(taskId, patch, opts = {}) {
+  async function saveInlineTaskPatch(taskId, patch, opts = {}) {
     const isStatusEdit = patch.statusId !== undefined || patch.statusName !== undefined;
     const isMetaOnly = !isStatusEdit && patch.title === undefined && patch.description === undefined &&
       patch.extraNotes === undefined && patch.startAt === undefined;
 
     // Synchronous 0ms optimistic UI update right in the click frame (zero microtask/IPC/SQLite/HTTP wait!)
-    const snapIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
-    const snapTask = snapIdx !== -1 ? ui.snap.tasks[snapIdx] : null;
-    if (!snapTask) return Promise.resolve(false);
+    let snapIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+    let snapTask = snapIdx !== -1 ? ui.snap.tasks[snapIdx] : null;
+    if (!snapTask) return false;
+    if (taskNeedsLazyDetail(snapTask)) {
+      try {
+        await ensureTaskDetailHydrated(taskId, { throwOnError: true });
+      } catch (err) {
+        toast('加载任务详情失败，请稍后重试：' + (err?.message || err), 'warn');
+        return false;
+      }
+      snapIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+      snapTask = snapIdx !== -1 ? ui.snap.tasks[snapIdx] : null;
+      if (!snapTask) return false;
+    }
     const prevSnap = { ...snapTask };
     const prevDue = snapTask.due || '';
     const prevPrio = Number(snapTask.priority) || 0;
@@ -30541,6 +30611,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       statusName: patch.statusName !== undefined ? patch.statusName : '',
       progress: patch.progress !== undefined ? patch.progress : (snapTask.progress || 0),
       hasProgress: patch.hasProgress !== undefined ? patch.hasProgress : false,
+      preserveOmittedBody: patch.description === undefined && patch.extraNotes === undefined,
       lean: !isStatusEdit,
       asyncSync: !isStatusEdit,
     };
@@ -31539,15 +31610,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   // Double-click inline editing for Title, Description, and Local Notes
-  document.addEventListener('dblclick', e => {
+  document.addEventListener('dblclick', async e => {
     const el = e.target.closest('[data-inline-edit]');
     if (!el || el.dataset.editing === '1') return;
     const field = el.dataset.inlineEdit;
     const taskId = el.dataset.inlineTask;
-    const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    let t = (ui.snap?.tasks || []).find(x => x.id === taskId);
     if (!t) return;
     closeInlinePop();
     el.dataset.editing = '1';
+    if (taskNeedsLazyDetail(t)) {
+      try {
+        await ensureTaskDetailHydrated(taskId, { throwOnError: true });
+      } catch (err) {
+        el.dataset.editing = '0';
+        toast('加载任务详情失败，暂无法编辑：' + (err?.message || err), 'warn');
+        return;
+      }
+      t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+      if (!t || !el.isConnected) {
+        el.dataset.editing = '0';
+        return;
+      }
+    }
 
     if (field === 'title') {
       const origHTML = el.innerHTML;
@@ -31834,7 +31919,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function isReleaseEligibleTask(t) {
     if (!t) return false;
     if (!canFeature('gitWorkbench') && !t.release?.stage) return false;
-    return Boolean(t.isCodeTask || t.repoPath || t.branchName || (Array.isArray(t.files) && t.files.length > 0) || t.release?.stage);
+    return Boolean(t.isCodeTask || t.repoPath || t.branchName || (Array.isArray(t.files) && t.files.length > 0) || (Number(t.fileCount) || 0) > 0 || t.release?.stage);
   }
   function defaultReleaseStageForTask(t) {
     if (!t) return 'none';
@@ -31845,6 +31930,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       t.isCodeTask ||
       t.source === 'yunxiao' ||
       (Array.isArray(t.files) && t.files.length > 0) ||
+      (Number(t.fileCount) || 0) > 0 ||
       t.branchName ||
       t.devOps?.mrUrl || t.devOps?.mrId ||
       (Array.isArray(t.subtasks) && t.subtasks.some(st =>
@@ -37907,7 +37993,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (e.target.closest?.('#settingsPane')) {
       const tid = e.target.id || '';
-      if (tid === 'setOpSlider' || tid === 'setSoundVol' || tid === 'setAccentPick' || e.target.matches?.('[data-repo-desc-input]')) {
+      if (tid === 'setOpSlider' || tid === 'setSoundVol' || tid === 'setAccentPick' || tid === 'syncMemberRenameInput' || e.target.matches?.('[data-repo-desc-input], [data-sync-rename-input]')) {
         return;
       }
       scheduleSettingsDirtyIndicator();
@@ -38750,6 +38836,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (e.target.closest?.('#settingsPane')) {
+      if (e.target.id === 'syncMemberRenameInput' || e.target.matches?.('[data-sync-rename-input]')) {
+        return;
+      }
       updateSettingsDirtyIndicator();
     }
   });

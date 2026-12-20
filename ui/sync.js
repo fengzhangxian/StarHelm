@@ -35,7 +35,11 @@
     pendingJoinInput: null,
     joinMode: 'create', // create | join | recover
     busy: false,
-    busyAction: '', // create | preview | join | recover | sync | scan | approve | pair | migrate | revoke | clone
+    busyAction: '', // create | preview | join | recover | sync | compact | scan | approve | pair | migrate | revoke | clone
+    spaceUsage: null,
+    spaceUsageLoading: false,
+    spaceUsageSpaceId: '',
+    spaceUsageFetchedAt: 0,
     revokingHostId: '',
     renamingHostId: '',
     renamingDraft: '',
@@ -784,8 +788,21 @@
         rerender(true);
         core.toast?.(targetRemote.length > 0 ? '远端指令已发出，即将启动本机更新…' : '已启动本机下载并安装更新…', 'ok');
         try {
-          const selfRes = await core.callBackend('downloadAndInstallUpdate', {});
-          if (selfRes?.needExit === false) {
+          const selfRes = await core.callBackend('downloadAndInstallUpdate', targetVersion ? { targetVersion } : {});
+          if (selfRes?.started === false) {
+            const msg = selfRes?.message || '当前已是最新版本';
+            if (core?.ui) core.ui.updateProgress = null;
+            if (selfHostId) {
+              S.multiUpdateHostFeedback[selfHostId] = {
+                status: 'up_to_date',
+                channel: 'local',
+                progress: 0,
+                message: msg,
+                at: Date.now(),
+              };
+            }
+            core.toast?.(msg, 'ok');
+          } else if (selfRes?.started === true && selfRes?.needExit === false) {
             const msg = selfRes?.message || '已打开安装包，请按系统提示完成安装';
             if (core?.ui) core.ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: msg };
             if (selfHostId) {
@@ -851,10 +868,125 @@
         return;
       }
       const txt = fmtRemaining(S.pairing.expiresAt);
-      el.textContent = txt === '已过期' ? '配对码已过期，请重新生成' : `有效期 ${txt}`;
-      el.classList.toggle('is-expired', txt === '已过期');
-      if (txt === '已过期') clearPairCountdown();
+      if (txt === '已过期') {
+        el.textContent = '配对码已过期，请重新生成';
+        el.classList.add('is-expired');
+        clearPairCountdown();
+        return;
+      }
+      if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
+      el.textContent = `有效期 ${txt}`;
+      el.classList.remove('is-expired');
     }, 1000);
+  }
+
+  function normalizeSpaceUsage(raw, requireBreakdown = false) {
+    if (!raw || typeof raw !== 'object') return null;
+    const u = (raw.usage && typeof raw.usage === 'object') ? raw.usage
+      : (raw.breakdown && typeof raw.breakdown === 'object') ? raw.breakdown
+        : raw;
+    const pickNum = (...keys) => {
+      for (const k of keys) {
+        if (u[k] !== undefined && u[k] !== null && Number.isFinite(Number(u[k]))) {
+          return Math.max(0, Number(u[k]));
+        }
+      }
+      return null;
+    };
+    const snapshotBytes = pickNum('snapshotBytes', 'snapshotsBytes', 'snapBytes');
+    const opsBytes = pickNum('opsBytes', 'opBytes', 'deltaBytes', 'deltasBytes', 'logBytes', 'opChunkBytes');
+    const blobBytes = pickNum('blobBytes', 'blobsBytes', 'attachmentBytes', 'attachmentsBytes', 'mediaBytes');
+    const otherBytes = pickNum('otherBytes', 'metaBytes', 'miscBytes');
+    const totalBytes = pickNum('totalBytes', 'usedBytes');
+    const quotaBytes = pickNum('quotaBytes');
+    const hasBreakdown = snapshotBytes !== null || opsBytes !== null || blobBytes !== null;
+    if (requireBreakdown && !hasBreakdown) return null;
+    if (!hasBreakdown && totalBytes === null) return null;
+    return {
+      snapshotBytes: snapshotBytes ?? 0,
+      opsBytes: opsBytes ?? 0,
+      blobBytes: blobBytes ?? 0,
+      otherBytes: otherBytes ?? 0,
+      totalBytes: totalBytes ?? ((snapshotBytes ?? 0) + (opsBytes ?? 0) + (blobBytes ?? 0) + (otherBytes ?? 0)),
+      quotaBytes: quotaBytes ?? 0,
+    };
+  }
+
+  function extractReclaimedBytes(res, prevUsedBytes, nextUsedBytes) {
+    const r = (res?.result && typeof res.result === 'object') ? res.result : (res || {});
+    for (const k of ['reclaimedBytes', 'freedBytes', 'savedBytes']) {
+      if (r[k] !== undefined && r[k] !== null && Number.isFinite(Number(r[k]))) {
+        return Math.max(0, Number(r[k]));
+      }
+    }
+    const before = Number(r.beforeBytes ?? r.usedBeforeBytes ?? prevUsedBytes ?? 0);
+    const after = Number(r.afterBytes ?? r.usedAfterBytes ?? nextUsedBytes ?? before);
+    if (Number.isFinite(before) && Number.isFinite(after) && before > after) {
+      return before - after;
+    }
+    return 0;
+  }
+
+  function renderSpaceUsageBreakdownInner() {
+    if (S.spaceUsage) {
+      const u = S.spaceUsage;
+      const parts = [
+        `快照 ${fmtBytes(u.snapshotBytes)}`,
+        `增量日志 ${fmtBytes(u.opsBytes)}`,
+        `附件与媒体 ${fmtBytes(u.blobBytes)}`,
+      ];
+      if (u.otherBytes >= 1024) {
+        parts.push(`其他 ${fmtBytes(u.otherBytes)}`);
+      }
+      return esc(parts.join(' · '));
+    }
+    if (S.spaceUsageLoading) {
+      return '正在统计空间组成…';
+    }
+    return '';
+  }
+
+  async function fetchSpaceUsage(force = false, silentRerender = false) {
+    const core = C();
+    const st = S.status || core?.ui?.snap?.syncStatus || null;
+    const spaceId = String(st?.spaceId || '').trim();
+    if (!core?.callBackend || !spaceId) return null;
+    if (S.spaceUsageLoading) return S.spaceUsage;
+    if (!force && S.spaceUsageSpaceId === spaceId && (Date.now() - S.spaceUsageFetchedAt) < 60000) {
+      return S.spaceUsage;
+    }
+    S.spaceUsageLoading = true;
+    S.spaceUsageSpaceId = spaceId;
+    try {
+      const res = await core.callBackend('getSyncSpaceUsage', {});
+      const usage = normalizeSpaceUsage(res, false);
+      if (usage) {
+        S.spaceUsage = usage;
+      }
+      if (res?.status) {
+        S.status = res.status;
+        if (core.ui?.snap) core.ui.snap.syncStatus = res.status;
+        renderStatusBar(res.status);
+      }
+    } catch (_) {
+      // Silent fallback when mailbox is offline or busy
+    } finally {
+      S.spaceUsageLoading = false;
+      S.spaceUsageFetchedAt = Date.now();
+      if (!silentRerender && isSettingsSyncTabOpen()) {
+        if (!isEditingInSettingsPane()) {
+          rerender(true);
+        } else {
+          const el = document.getElementById('syncQuotaBreakdown');
+          if (el) {
+            const html = renderSpaceUsageBreakdownInner();
+            el.innerHTML = html;
+            el.classList.toggle('is-empty', !html);
+          }
+        }
+      }
+    }
+    return S.spaceUsage;
   }
 
   async function refreshStatus() {
@@ -932,6 +1064,7 @@
     S.renamingHostId = '';
     S.renamingDraft = '';
     S.renamingSaving = false;
+    S.spaceUsageFetchedAt = 0;
   }
 
   function onStatusRefreshed() {
@@ -956,11 +1089,17 @@
     const peers = Array.isArray(st.peers) ? st.peers : [];
     const peerByID = new Map(peers.map(p => [p.hostId, p]));
     const mappings = Array.isArray(st.repoMappings) ? st.repoMappings : [];
-    const pct = st.quotaBytes > 0 ? Math.min(100, Math.round((st.usedBytes || 0) * 100 / st.quotaBytes)) : 0;
+    const effectiveQuota = st.quotaBytes > 0 ? st.quotaBytes : (S.spaceUsage?.quotaBytes || 0);
+    const effectiveUsed = (st.usedBytes > 0 || !S.spaceUsage) ? (st.usedBytes || 0) : (S.spaceUsage.totalBytes || 0);
+    const pct = effectiveQuota > 0 ? Math.min(100, Math.round(effectiveUsed * 100 / effectiveQuota)) : 0;
     const quotaCls = pct >= 95 ? 'is-err' : pct > 85 ? 'is-warn' : '';
     const pairRem = S.pairing?.expiresAt ? fmtRemaining(S.pairing.expiresAt) : '';
     const pairExpired = pairRem === '已过期';
+    const breakdownInner = renderSpaceUsageBreakdownInner();
 
+    if (hasSpace && !S.spaceUsageLoading && (S.spaceUsageSpaceId !== st.spaceId || (Date.now() - S.spaceUsageFetchedAt) > 60000)) {
+      setTimeout(() => fetchSpaceUsage(false), 0);
+    }
     if (!hasSpace && S.joinMode === 'join' && !S.joinIdentity && !S.loadingJoinIdentity && !S.joinIdentityError) {
       setTimeout(() => fetchJoinIdentity(false), 0);
     }
@@ -1017,15 +1156,20 @@
           </div>
         </div>
 
-        ${hasSpace && st.quotaBytes > 0 ? `
+        ${hasSpace && (effectiveQuota > 0 || S.spaceUsage || effectiveUsed > 0) ? `
           <div class="sync-quota-wrap">
             <div class="sync-quota-meta">
               <span>空间用量（Epoch #${st.groupEpoch || 1}）</span>
-              <span>${esc(fmtBytes(st.usedBytes))} / ${esc(fmtBytes(st.quotaBytes))} (${pct}%)</span>
+              <div class="sync-quota-right">
+                <span>${effectiveQuota > 0 ? `${esc(fmtBytes(effectiveUsed))} / ${esc(fmtBytes(effectiveQuota))} (${pct}%)` : `已用 ${esc(fmtBytes(effectiveUsed))}`}</span>
+                <button type="button" class="btn sync-compact-btn" data-sync-compact-now="1"${S.busy ? ' disabled' : ''} title="合并增量日志并清理历史过期快照与孤立附件">${S.busyAction === 'compact' ? '整理中…' : '整理空间'}</button>
+              </div>
             </div>
-            <div class="sync-quota-track">
-              <div class="sync-quota-fill ${quotaCls}" style="width:${pct}%"></div>
-            </div>
+            ${effectiveQuota > 0 ? `
+              <div class="sync-quota-track">
+                <div class="sync-quota-fill ${quotaCls}" style="width:${pct}%"></div>
+              </div>` : ''}
+            <div class="sync-quota-breakdown${breakdownInner ? '' : ' is-empty'}" id="syncQuotaBreakdown">${breakdownInner}</div>
           </div>` : ''}
       </div>
 
@@ -1826,15 +1970,11 @@
       const headline = st.isActive
         ? `远程遥控 · 实际运行于「${esc(st.hostName)}」· 实时画面同步中`
         : `远程任务 · 实际执行于「${esc(st.hostName)}」`;
-      const subline = st.isActive
-        ? `在此输入的追问、审批或终端指令将发送到「${esc(st.hostName)}」原地继续执行`
-        : `可随时拉取「${esc(st.hostName)}」最新输出快照，或点击「接管到本机」切换至当前电脑执行`;
       return `
         <div class="sync-remote-banner-l">
           <span class="sync-remote-dot is-online" aria-hidden="true">●</span>
           <div class="sync-remote-banner-txt">
             <strong>${headline}</strong>
-            <span>${subline}</span>
           </div>
         </div>
         <div class="sync-remote-banner-acts">
@@ -1842,13 +1982,12 @@
           <button type="button" class="btn" data-sync-handoff-task="${esc(task.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>
         </div>`;
     }
-    const errTip = st.error || `无法连接「${st.hostName}」，暂时无法实时同步画面或原地遥控；可点击「接管到本机」切换至当前电脑继续执行`;
+    const errTitleAttr = st.error ? ` title="${esc(st.error)}"` : '';
     return `
       <div class="sync-remote-banner-l">
         <span class="sync-remote-dot is-offline" aria-hidden="true">○</span>
         <div class="sync-remote-banner-txt">
-          <strong>「${esc(st.hostName)}」当前离线或未开直连 · 展示最近同步快照</strong>
-          <span title="${esc(errTip)}">${esc(errTip)}</span>
+          <strong${errTitleAttr}>「${esc(st.hostName)}」当前离线或未开直连 · 展示最近同步快照</strong>
         </div>
       </div>
       <div class="sync-remote-banner-acts">
@@ -2158,6 +2297,17 @@
         core.setSnapshot(res.snapshot);
       } else if (nextSyncStatus && core.ui?.snap) {
         core.ui.snap.syncStatus = nextSyncStatus;
+      }
+      const nextAliasesRaw = (res?.snapshot?.settings && Object.prototype.hasOwnProperty.call(res.snapshot.settings, 'syncMemberAliases'))
+        ? res.snapshot.settings.syncMemberAliases
+        : nextSyncStatus?.memberAliases;
+      const nextAliases = (nextAliasesRaw && typeof nextAliasesRaw === 'object') ? { ...nextAliasesRaw } : {};
+      if (core.ui?.snap?.settings) {
+        core.ui.snap.settings.syncMemberAliases = { ...nextAliases };
+        core.ui._settingsSnapRef = null;
+      }
+      if (core.ui?.settingsDraft) {
+        core.ui.settingsDraft.syncMemberAliases = { ...nextAliases };
       }
       S.renamingHostId = '';
       S.renamingDraft = '';
@@ -2501,8 +2651,19 @@
             startMultiUpdatePolling();
             rerender(true);
             core.toast?.('已启动本机下载并安装更新', 'ok');
-            const res = await core.callBackend('downloadAndInstallUpdate', {});
-            if (res?.needExit === false) {
+            const res = await core.callBackend('downloadAndInstallUpdate', targetVersion ? { targetVersion } : {});
+            if (res?.started === false) {
+              const msg = res?.message || '当前已是最新版本';
+              if (core?.ui) core.ui.updateProgress = null;
+              S.multiUpdateHostFeedback[hostId] = {
+                status: 'up_to_date',
+                channel: 'local',
+                progress: 0,
+                message: msg,
+                at: Date.now(),
+              };
+              core.toast?.(msg, 'ok');
+            } else if (res?.started === true && res?.needExit === false) {
               const msg = res?.message || '已打开安装包，请按系统提示完成安装';
               if (core?.ui) core.ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: msg };
               S.multiUpdateHostFeedback[hostId] = {
@@ -2636,6 +2797,48 @@
           S.busy = false;
           S.busyAction = '';
           rerender();
+        }
+        return;
+      }
+
+      if (target.closest('[data-sync-compact-now]')) {
+        if (S.busy) return;
+        const prevUsed = Number(S.status?.usedBytes || S.spaceUsage?.totalBytes || 0);
+        S.busy = true;
+        S.busyAction = 'compact';
+        rerender(true);
+        try {
+          const res = await core.callBackend('compactSyncSpaceNow', {});
+          if (res?.status) {
+            S.status = res.status;
+            if (core.ui?.snap) core.ui.snap.syncStatus = res.status;
+            renderStatusBar(res.status);
+          } else {
+            await refreshStatus();
+          }
+          const inlineUsage = normalizeSpaceUsage(res?.usage || res?.breakdown || res, true);
+          if (inlineUsage) {
+            S.spaceUsage = inlineUsage;
+            S.spaceUsageSpaceId = String(S.status?.spaceId || '');
+            S.spaceUsageFetchedAt = Date.now();
+          } else {
+            await fetchSpaceUsage(true, true);
+          }
+          const nextUsed = Number(S.status?.usedBytes || S.spaceUsage?.totalBytes || 0);
+          const reclaimed = extractReclaimedBytes(res, prevUsed, nextUsed);
+          if (reclaimed > 0) {
+            core.toast?.(`空间整理完成，已释放 ${fmtBytes(reclaimed)}`, 'ok');
+          } else if (res?.message && typeof res.message === 'string') {
+            core.toast?.(res.message, 'ok');
+          } else {
+            core.toast?.('空间已是最新精简状态', 'ok');
+          }
+        } catch (err) {
+          core.toast?.('空间整理失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.busy = false;
+          S.busyAction = '';
+          rerender(true);
         }
         return;
       }

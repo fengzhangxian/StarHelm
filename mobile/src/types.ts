@@ -694,6 +694,7 @@ export interface SplitJobSummary {
   draftHeld?: boolean;
   selfOnly?: boolean;
   engine?: string;
+  ownerHostId?: string;
   error?: string;
   notice?: string;
   yunxiaoCreated?: number;
@@ -733,6 +734,7 @@ export interface SplitJob {
   mergedTasks?: SplitMergedTaskSummary[];
   applyResult?: ApplyTaskSplitResult | null;
   engine?: string;
+  ownerHostId?: string;
   error?: string;
   notice?: string;
   createdAt?: string;
@@ -904,6 +906,7 @@ export interface CodeReviewItem {
   totalBatches?: number;
   startedAt?: string;
   engine?: string;
+  reviewerHostId?: string;
   durationMs?: number;
   lastReviewedAt?: string;
   findings?: CodeReviewFinding[];
@@ -1140,6 +1143,8 @@ export interface ChatSession {
   lastPreview?: string;
   messageCount?: number;
   running?: boolean;
+  remoteRunning?: boolean;
+  activeHostId?: string;
   queuedMessages?: ChatQueuedMessage[];
   createdAt: string;
   updatedAt: string;
@@ -1149,6 +1154,8 @@ export interface ChatSessionDetail {
   session: ChatSession;
   messages: ChatMessage[];
   running?: boolean;
+  remoteRunning?: boolean;
+  activeHostId?: string;
   streamingText?: string;
   streamingEngine?: string;
 }

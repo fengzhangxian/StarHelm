@@ -41,6 +41,8 @@ const (
 	DefaultMetaFlushInterval  = 30 * time.Second
 	DefaultSyncWSPingInterval = 30 * time.Second
 	DefaultSyncWSPingTimeout  = 10 * time.Second
+	MaxWSSubscribersPerHost   = 4
+	MaxWSSubscribersPerSpace  = 64
 
 	RegistrationModeInviteOnly = "invite_only"
 	RegistrationModeOpen       = "open"
@@ -540,6 +542,7 @@ type syncWSSubscriber struct {
 	hostID string
 	role   string
 	isRoot bool
+	seq    uint64
 	ch     chan []byte
 	close  func(code websocket.StatusCode, reason string)
 }
@@ -598,8 +601,9 @@ type syncSpaceEntry struct {
 	lastActiveUnixNs atomic.Int64
 	lastMetaFlushNs  atomic.Int64
 
-	subMu sync.RWMutex
-	subs  map[*syncWSSubscriber]struct{}
+	subMu  sync.RWMutex
+	subSeq uint64
+	subs   map[*syncWSSubscriber]struct{}
 }
 
 func (e *syncSpaceEntry) closeWALFileLocked() {
@@ -857,13 +861,61 @@ func (e *syncSpaceEntry) indexDeleteLocked(key string) bool {
 	return false
 }
 
-func (e *syncSpaceEntry) addSubscriber(sub *syncWSSubscriber) {
+func (e *syncSpaceEntry) wouldExceedSubscriberCap(hostID string) bool {
+	e.subMu.RLock()
+	defer e.subMu.RUnlock()
+	if len(e.subs) < MaxWSSubscribersPerSpace {
+		return false
+	}
+	sameHost := 0
+	for existing := range e.subs {
+		if existing.hostID == hostID {
+			sameHost++
+		}
+	}
+	evictCount := sameHost - (MaxWSSubscribersPerHost - 1)
+	if evictCount < 0 {
+		evictCount = 0
+	}
+	return len(e.subs)-evictCount+1 > MaxWSSubscribersPerSpace
+}
+
+// addSubscriber registers a WebSocket subscriber, enforcing per-host (evicting oldest for same hostID)
+// and per-space caps. Returns evicted subscribers to close outside locks and whether registration succeeded.
+func (e *syncSpaceEntry) addSubscriber(sub *syncWSSubscriber) ([]*syncWSSubscriber, bool) {
 	e.subMu.Lock()
+	defer e.subMu.Unlock()
 	if e.subs == nil {
 		e.subs = make(map[*syncWSSubscriber]struct{})
 	}
+	var sameHost []*syncWSSubscriber
+	for existing := range e.subs {
+		if existing.hostID == sub.hostID {
+			sameHost = append(sameHost, existing)
+		}
+	}
+	evictCount := len(sameHost) - (MaxWSSubscribersPerHost - 1)
+	if evictCount < 0 {
+		evictCount = 0
+	}
+	if len(e.subs)-evictCount+1 > MaxWSSubscribersPerSpace {
+		return nil, false
+	}
+	var evicted []*syncWSSubscriber
+	if evictCount > 0 {
+		sort.Slice(sameHost, func(i, j int) bool {
+			return sameHost[i].seq < sameHost[j].seq
+		})
+		evicted = make([]*syncWSSubscriber, 0, evictCount)
+		for i := 0; i < evictCount; i++ {
+			delete(e.subs, sameHost[i])
+			evicted = append(evicted, sameHost[i])
+		}
+	}
+	e.subSeq++
+	sub.seq = e.subSeq
 	e.subs[sub] = struct{}{}
-	e.subMu.Unlock()
+	return evicted, true
 }
 
 func (e *syncSpaceEntry) removeSubscriber(sub *syncWSSubscriber) {
@@ -3724,6 +3776,7 @@ func (s *Server) handleSyncSpaceWS(w http.ResponseWriter, r *http.Request, space
 	entry.mu.Lock()
 	deleted := entry.deleted
 	frozen := entry.meta.Frozen
+	spaceCapExceeded := !deleted && !frozen && entry.wouldExceedSubscriberCap(caller.hostID)
 	entry.mu.Unlock()
 	if deleted {
 		s.syncStore.globalErrors.Inc(now)
@@ -3739,6 +3792,15 @@ func (s *Server) handleSyncSpaceWS(w http.ResponseWriter, r *http.Request, space
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "space frozen",
 			"code":  "space_frozen",
+		})
+		return
+	}
+	if spaceCapExceeded {
+		s.syncStore.globalRateLimits.Inc(now)
+		s.runtimeEvents.Record("warn", "rate_limit", spaceID, "ws_space_cap_exceeded", fmt.Sprintf("WebSocket rejected on space %s: subscriber cap (%d) reached", spaceID, MaxWSSubscribersPerSpace))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "too many websocket subscribers for space",
+			"code":  "too_many_subscribers",
 		})
 		return
 	}
@@ -3777,10 +3839,17 @@ func (s *Server) handleSyncSpaceWS(w http.ResponseWriter, r *http.Request, space
 	deletedAfter := entry.deleted
 	frozenAfter := entry.meta.Frozen
 	_, stillMemberErr := entry.resolveCallerRLocked(caller.pub, caller.pubB64)
+	var evicted []*syncWSSubscriber
+	added := false
 	if !deletedAfter && !frozenAfter && stillMemberErr == nil {
-		entry.addSubscriber(sub)
+		evicted, added = entry.addSubscriber(sub)
 	}
 	entry.mu.Unlock()
+	for _, oldSub := range evicted {
+		if oldSub != nil && oldSub.close != nil {
+			oldSub.close(websocket.StatusGoingAway, "per-host subscriber limit exceeded")
+		}
+	}
 	if deletedAfter {
 		_ = wsConn.Close(websocket.StatusGoingAway, "space deleted")
 		return
@@ -3791,6 +3860,11 @@ func (s *Server) handleSyncSpaceWS(w http.ResponseWriter, r *http.Request, space
 	}
 	if stillMemberErr != nil {
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "member revoked")
+		return
+	}
+	if !added {
+		s.syncStore.globalRateLimits.Inc(s.nowFn().UTC())
+		_ = wsConn.Close(websocket.StatusTryAgainLater, "too many subscribers")
 		return
 	}
 	defer func() {

@@ -1755,8 +1755,12 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				cur.Subtasks[i].Title = title
 			}
 		}
-		cur.Description = strings.TrimSpace(req.Description)
-		cur.ExtraNotes = strings.TrimSpace(req.ExtraNotes)
+		if !req.PreserveOmittedBody || strings.TrimSpace(req.Description) != "" {
+			cur.Description = strings.TrimSpace(req.Description)
+		}
+		if !req.PreserveOmittedBody || strings.TrimSpace(req.ExtraNotes) != "" {
+			cur.ExtraNotes = strings.TrimSpace(req.ExtraNotes)
+		}
 		prevStart := cur.StartAt
 		prevDue := cur.DueAt
 		cur.StartAt = strings.TrimSpace(req.StartAt)
@@ -2632,9 +2636,62 @@ func mergeTaskCommentsPreservingLocal(remote, existing []domain.TaskComment) []d
 	return out
 }
 
+// SourceMediaLookupHint carries optional fallback identifiers so cross-device SourceMedia.ID
+// mismatches (e.g. dt_f_xxx vs dt_in_xxx for the same file) still resolve reliably.
+type SourceMediaLookupHint struct {
+	RemoteID   string
+	RemoteURL  string
+	Name       string
+	BlobSHA256 string
+}
+
+func canonicalSourceMediaURLKey(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "dingtalk-file://") || strings.HasPrefix(u, "dingtalk-media://") {
+		rawSpec := strings.TrimPrefix(strings.TrimPrefix(u, "dingtalk-file://"), "dingtalk-media://")
+		if parts := strings.SplitN(rawSpec, ":", 2); len(parts) == 2 && (parts[0] == "mediaId" || parts[0] == "fileId") {
+			rawSpec = parts[1]
+		}
+		return sources.CanonicalDingTalkMediaKey(rawSpec)
+	}
+	if yxID := sources.ExtractYunxiaoFileID(u); yxID != "" {
+		return yxID
+	}
+	return ""
+}
+
+func isHexSHA256Token(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // EnsureSourceMediaLocal ensures a remote Yunxiao/Dida/DingTalk image or file attachment is downloaded to local disk cache.
 func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID string) (domain.SourceMedia, error) {
-	ml := s.mediaLockFor(taskID + ":" + mediaID)
+	return s.EnsureSourceMediaLocalWithHint(ctx, taskID, mediaID, SourceMediaLookupHint{})
+}
+
+// EnsureSourceMediaLocalWithHint resolves a task's SourceMedia using mediaID plus optional cross-device
+// fallback hints (remoteId, remoteUrl, blobSha256, name) and ensures the file exists on local disk.
+func (s *Scheduler) EnsureSourceMediaLocalWithHint(ctx context.Context, taskID, mediaID string, hint SourceMediaLookupHint) (domain.SourceMedia, error) {
+	lockKey := strings.TrimSpace(mediaID)
+	if lockKey == "" {
+		lockKey = strings.TrimSpace(hint.BlobSHA256)
+	}
+	if lockKey == "" {
+		lockKey = strings.TrimSpace(hint.RemoteID)
+	}
+	ml := s.mediaLockFor(taskID + ":" + lockKey)
 	ml.Lock()
 	defer ml.Unlock()
 
@@ -2654,33 +2711,101 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 	}
 	cleanTargetID := strings.TrimLeft(normTargetID, "@$")
 	targetCanon := sources.CanonicalDingTalkMediaKey(normTargetID)
+	hintRemoteID := strings.TrimSpace(hint.RemoteID)
+	hintRemoteCanon := sources.CanonicalDingTalkMediaKey(hintRemoteID)
+	hintRemoteURL := strings.TrimSpace(hint.RemoteURL)
+	hintURLCanon := canonicalSourceMediaURLKey(hintRemoteURL)
+	hintBlobSHA := strings.ToLower(strings.TrimSpace(hint.BlobSHA256))
+	hintName := strings.TrimSpace(hint.Name)
+
+	// Pass 1: exact / canonical / content-hash match.
 	for i := range t.SourceMedia {
 		sm := t.SourceMedia[i]
-		if sm.ID == mediaID || sm.RemoteID == mediaID || sm.RemoteURL == mediaID ||
-			(normTargetID != "" && (sm.RemoteID == normTargetID || sm.ID == normTargetID)) ||
-			(targetCanon != "" && sm.RemoteID != "" && sources.CanonicalDingTalkMediaKey(sm.RemoteID) == targetCanon) ||
-			(len(cleanTargetID) >= 12 && strings.Contains(sm.Name, cleanTargetID)) {
+		smSHA := strings.TrimSpace(sm.BlobSHA256)
+		smCanon := ""
+		if sm.RemoteID != "" {
+			smCanon = sources.CanonicalDingTalkMediaKey(sm.RemoteID)
+		}
+		if smCanon == "" && sm.RemoteURL != "" {
+			smCanon = canonicalSourceMediaURLKey(sm.RemoteURL)
+		}
+		if (mediaID != "" && (sm.ID == mediaID || sm.RemoteID == mediaID || sm.RemoteURL == mediaID)) ||
+			(normTargetID != "" && (sm.RemoteID == normTargetID || sm.ID == normTargetID || (smSHA != "" && strings.EqualFold(smSHA, normTargetID)))) ||
+			(targetCanon != "" && smCanon != "" && smCanon == targetCanon) ||
+			(hintRemoteID != "" && (sm.RemoteID == hintRemoteID || sm.ID == hintRemoteID || (hintRemoteCanon != "" && smCanon != "" && smCanon == hintRemoteCanon))) ||
+			(hintRemoteURL != "" && (sm.RemoteURL == hintRemoteURL || (hintURLCanon != "" && smCanon != "" && smCanon == hintURLCanon))) ||
+			(hintBlobSHA != "" && smSHA != "" && strings.EqualFold(smSHA, hintBlobSHA)) {
 			idx = i
 			break
+		}
+	}
+	// Pass 2: exact filename (case-insensitive) or long token substring match.
+	if idx == -1 {
+		for i := range t.SourceMedia {
+			sm := t.SourceMedia[i]
+			smName := strings.TrimSpace(sm.Name)
+			if (normTargetID != "" && smName != "" && strings.EqualFold(smName, normTargetID)) ||
+				(hintName != "" && smName != "" && strings.EqualFold(smName, hintName)) ||
+				(len(cleanTargetID) >= 12 && strings.Contains(sm.Name, cleanTargetID)) {
+				idx = i
+				break
+			}
 		}
 	}
 	var m domain.SourceMedia
 	var autoCreated bool
 	if idx == -1 {
+		// Direct blob hydration fallback when caller supplied a known BlobSHA256 (or mediaID itself is a SHA-256)
+		// even if this device's task.SourceMedia list hasn't synced that item's ID yet.
+		directBlobSHA := hintBlobSHA
+		if directBlobSHA == "" && isHexSHA256Token(normTargetID) {
+			directBlobSHA = strings.ToLower(normTargetID)
+		}
+		if directBlobSHA != "" && s.getBlobDownloadFn() != nil {
+			transID := normTargetID
+			if transID == "" {
+				transID = "blob_" + directBlobSHA[:min(8, len(directBlobSHA))]
+			}
+			transName := hintName
+			if transName == "" {
+				transName = transID
+			}
+			transient := domain.SourceMedia{
+				ID:         transID,
+				Name:       transName,
+				Kind:       "file",
+				RemoteID:   hintRemoteID,
+				RemoteURL:  hintRemoteURL,
+				BlobSHA256: directBlobSHA,
+			}
+			if hydrated, ok := s.hydrateSourceMediaFromBlob(ctx, taskID, transient); ok {
+				return hydrated, nil
+			}
+		}
 		// On-demand DingTalk inline file/video/media open (`dingtalk-file://<idType>:<resourceID>` or `dingtalk-media://<resourceID>`)
+		dtSpecURL := ""
 		if strings.HasPrefix(mediaID, "dingtalk-file://") || strings.HasPrefix(mediaID, "dingtalk-media://") {
-			rawSpec := strings.TrimPrefix(strings.TrimPrefix(mediaID, "dingtalk-file://"), "dingtalk-media://")
+			dtSpecURL = mediaID
+		} else if strings.HasPrefix(hintRemoteURL, "dingtalk-file://") || strings.HasPrefix(hintRemoteURL, "dingtalk-media://") {
+			dtSpecURL = hintRemoteURL
+		}
+		if dtSpecURL != "" {
+			rawSpec := strings.TrimPrefix(strings.TrimPrefix(dtSpecURL, "dingtalk-file://"), "dingtalk-media://")
 			resID := rawSpec
 			if parts := strings.SplitN(rawSpec, ":", 2); len(parts) == 2 && (parts[0] == "mediaId" || parts[0] == "fileId") {
 				resID = parts[1]
 			}
+			transName := hintName
+			if transName == "" {
+				transName = "dingtalk-file"
+			}
 			m = domain.SourceMedia{
 				ID:        "dt_on_" + uuid.NewString()[:8],
-				Name:      "dingtalk-file",
+				Name:      transName,
 				Kind:      "file",
 				Source:    "dingtalk",
 				RemoteID:  resID,
-				RemoteURL: mediaID,
+				RemoteURL: dtSpecURL,
 			}
 			autoCreated = true
 		} else {
@@ -2688,6 +2813,9 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 		}
 	} else {
 		m = t.SourceMedia[idx]
+		if strings.TrimSpace(m.BlobSHA256) == "" && hintBlobSHA != "" {
+			m.BlobSHA256 = hintBlobSHA
+		}
 	}
 	if m.RemoteID == "" && m.RemoteURL != "" {
 		m.RemoteID = sources.ExtractYunxiaoFileID(m.RemoteURL)
@@ -2804,7 +2932,13 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 
 // PreviewSourceMedia downloads an image attachment (if not cached) and returns a fast thumbnail (thumb=true) or full-res data URL.
 func (s *Scheduler) PreviewSourceMedia(ctx context.Context, taskID, mediaID string, thumb bool) (map[string]string, error) {
-	m, err := s.EnsureSourceMediaLocal(ctx, taskID, mediaID)
+	return s.PreviewSourceMediaWithHint(ctx, taskID, mediaID, thumb, SourceMediaLookupHint{})
+}
+
+// PreviewSourceMediaWithHint downloads/hydrates an image attachment using optional cross-device lookup hints
+// and returns a fast thumbnail (thumb=true) or full-res data URL.
+func (s *Scheduler) PreviewSourceMediaWithHint(ctx context.Context, taskID, mediaID string, thumb bool, hint SourceMediaLookupHint) (map[string]string, error) {
+	m, err := s.EnsureSourceMediaLocalWithHint(ctx, taskID, mediaID, hint)
 	if err != nil {
 		return nil, err
 	}

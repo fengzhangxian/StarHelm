@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -108,8 +109,47 @@ func clearAdminSessionCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isAdminJSONContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if !strings.HasPrefix(ct, "application/json") {
+		return false
+	}
+	if len(ct) == len("application/json") {
+		return true
+	}
+	next := ct[len("application/json")]
+	return next == ';' || next == ' ' || next == '\t'
+}
+
+func hasAdminSessionCookie(r *http.Request) bool {
+	c, err := r.Cookie(AdminSessionCookieName)
+	return err == nil && strings.TrimSpace(c.Value) != ""
+}
+
+func checkAdminCSRF(w http.ResponseWriter, r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedAdminOrigin(origin, r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "cross-origin admin request blocked",
+			"code":  "csrf_forbidden",
+		})
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "cross-site admin request blocked",
+			"code":  "csrf_forbidden",
+		})
+		return false
+	}
+	return true
+}
+
 func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
-	if r.Body == nil {
+	if r.Body == nil || r.Body == http.NoBody {
 		if allowEmpty {
 			return true
 		}
@@ -117,20 +157,39 @@ func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
-	err := json.NewDecoder(r.Body).Decode(dst)
-	if err == nil {
-		return true
-	}
-	if allowEmpty && errors.Is(err, io.EOF) {
-		return true
-	}
-	var maxErr *http.MaxBytesError
-	if errors.As(err, &maxErr) {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body too large", "code": "body_too_large"})
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body too large", "code": "body_too_large"})
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json", "code": "bad_request"})
 		return false
 	}
-	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json", "code": "bad_request"})
-	return false
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		if allowEmpty {
+			return true
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json", "code": "bad_request"})
+		return false
+	}
+	// For cookie-authenticated requests with non-empty bodies, require application/json Content-Type
+	// to block CORS-simple-request CSRF (e.g. text/plain or application/x-www-form-urlencoded).
+	// Headless Bearer/X-Admin-Token API clients without session cookies remain unaffected.
+	if hasAdminSessionCookie(r) && !isAdminJSONContentType(r.Header.Get("Content-Type")) {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{
+			"error": "content-type must be application/json",
+			"code":  "unsupported_media_type",
+		})
+		return false
+	}
+	if err := json.NewDecoder(bytes.NewReader(trimmed)).Decode(dst); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json", "code": "bad_request"})
+		return false
+	}
+	return true
 }
 
 // AdminOverviewResponse summarizes zero-knowledge relay operational metrics.
@@ -241,6 +300,10 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 
 	if !strings.HasPrefix(p, "/admin/api/") {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found", "code": "not_found"})
+		return
+	}
+
+	if !checkAdminCSRF(w, r) {
 		return
 	}
 

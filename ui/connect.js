@@ -100,8 +100,13 @@
         return;
       }
       const txt = fmtRemaining(S.pairing.expiresAt);
-      el.textContent = txt === '已过期' ? '二维码已过期，请刷新' : `有效期 ${txt}`;
-      if (txt === '已过期') clearInterval(S.countdownTimer);
+      if (txt === '已过期') {
+        el.textContent = '二维码已过期，请刷新';
+        clearInterval(S.countdownTimer);
+        return;
+      }
+      if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
+      el.textContent = `有效期 ${txt}`;
     }, 1000);
   }
 

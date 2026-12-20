@@ -14,9 +14,11 @@ import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { ElapsedText } from '../components/ElapsedText';
 import { GlassButton, GlassSurface, GlassSwitch } from '../components/LiquidGlass';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { RADIUS, type ThemePalette } from '../theme';
 import type {
   BatchSplitStartResult,
+  MobileSyncSpaceInfo,
   MobileTaskSummary,
   SplitJobStatus,
   SplitJobSummary,
@@ -28,6 +30,9 @@ interface SplitWorkbenchScreenProps {
   theme: ThemePalette;
   tasks: MobileTaskSummary[];
   splitJobs: SplitJobSummary[];
+  activeHostId?: string;
+  syncSpace?: MobileSyncSpaceInfo | null;
+  memberAliases?: Record<string, string> | null;
   online: boolean;
   refreshing: boolean;
   hasRepos: boolean;
@@ -57,6 +62,9 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   theme,
   tasks,
   splitJobs,
+  activeHostId,
+  syncSpace,
+  memberAliases,
   online,
   refreshing,
   hasRepos,
@@ -595,6 +603,19 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
           const meta = [task?.sourceLabel || job?.sourceLabel, job?.sourceProject || task?.repoName]
             .filter(Boolean)
             .join(' · ');
+          const jobOwnerHostId = String(job?.ownerHostId || '').trim();
+          const localHostId = String(activeHostId || '').trim();
+          const peerHostLabel =
+            busy &&
+            jobOwnerHostId &&
+            (!localHostId || jobOwnerHostId.toLowerCase() !== localHostId.toLowerCase())
+              ? resolvePeerHostName(
+                  jobOwnerHostId,
+                  syncSpace?.peers,
+                  undefined,
+                  memberAliases || syncSpace?.memberAliases,
+                )
+              : '';
 
           return (
             <GlassSurface theme={theme} radius={RADIUS.lg} style={{ marginBottom: 8 }}>
@@ -647,6 +668,26 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
                     <View style={styles.cardFoot}>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap', flex: 1 }}>
                         {renderStatusPill(job, task)}
+                        {peerHostLabel ? (
+                          <View
+                            style={[
+                              styles.badge,
+                              {
+                                backgroundColor: theme.sub,
+                                borderWidth: StyleSheet.hairlineWidth,
+                                borderColor: theme.border,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 3,
+                              },
+                            ]}
+                          >
+                            <Ionicons name="desktop-outline" size={11} color={theme.text2} />
+                            <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                              {peerHostLabel}
+                            </Text>
+                          </View>
+                        ) : null}
                         {mergedChildCnt > 0 && (
                           <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
                             <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
