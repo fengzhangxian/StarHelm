@@ -29,6 +29,7 @@ import { getGlobalTypography } from '../typography';
 export { stripMarkdownPreview };
 
 export const DIFF_INITIAL_LINE_CAP = 160;
+export const DIFF_PAGE_STEP = 150;
 
 const DiffCodeBlock = React.memo(function DiffCodeBlock({
   code,
@@ -37,14 +38,13 @@ const DiffCodeBlock = React.memo(function DiffCodeBlock({
   code: string;
   theme: ThemePalette;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(DIFF_INITIAL_LINE_CAP);
+  useEffect(() => {
+    setVisibleCount(DIFF_INITIAL_LINE_CAP);
+  }, [code]);
   const lines = React.useMemo(() => code.split('\n'), [code]);
-  const hiddenCount =
-    !expanded && lines.length > DIFF_INITIAL_LINE_CAP
-      ? lines.length - DIFF_INITIAL_LINE_CAP
-      : 0;
-  const visibleLines =
-    hiddenCount > 0 ? lines.slice(0, DIFF_INITIAL_LINE_CAP) : lines;
+  const hiddenCount = Math.max(0, lines.length - visibleCount);
+  const visibleLines = hiddenCount > 0 ? lines.slice(0, visibleCount) : lines;
 
   return (
     <>
@@ -84,7 +84,7 @@ const DiffCodeBlock = React.memo(function DiffCodeBlock({
       </ScrollView>
       {hiddenCount > 0 && (
         <Pressable
-          onPress={() => setExpanded(true)}
+          onPress={() => setVisibleCount(prev => prev + DIFF_PAGE_STEP)}
           style={({ pressed }) => [
             styles.diffExpandBtn,
             {
@@ -96,7 +96,11 @@ const DiffCodeBlock = React.memo(function DiffCodeBlock({
         >
           <Ionicons name="chevron-down-outline" size={13} color={theme.accent} />
           <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-            展开剩余 {hiddenCount} 行
+            {hiddenCount <= DIFF_PAGE_STEP ? (
+              <>展开剩余 {hiddenCount} 行</>
+            ) : (
+              <>展开更多 {Math.min(DIFF_PAGE_STEP, hiddenCount)} 行（剩余 {hiddenCount} 行）</>
+            )}
           </Text>
         </Pressable>
       )}

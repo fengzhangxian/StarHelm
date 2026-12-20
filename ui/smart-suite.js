@@ -124,6 +124,7 @@
     swimSearch: '',
     swimSource: (() => { try { const v = localStorage.getItem('starhelm_pref_swim_src'); return ['all', 'yunxiao', 'dida365', 'dingtalk', 'local'].includes(v) ? v : 'all'; } catch { return 'all'; } })(),
     swimDragId: '',
+    swimDeferredRender: false,
 
     relTab: (() => { try { return localStorage.getItem('starhelm_pref_rel_tab') === 'released' ? 'released' : 'pending'; } catch { return 'pending'; } })(),
     relView: (() => {
@@ -1333,8 +1334,8 @@
     return '';
   }
 
-  function renderSwimlaneBoardInner() {
-    const tasks = getTasks().filter(t => t.st !== 'archived');
+  function buildSwimlaneBoardState(activeTasks) {
+    const tasks = activeTasks || getTasks().filter(t => t.st !== 'archived');
     const q = S.swimSearch.trim().toLowerCase();
     const src = S.swimSource;
     const byId = new Map(tasks.map(t => [t.id, t]));
@@ -1380,6 +1381,20 @@
     };
     for (const k of Object.keys(grouped)) grouped[k].sort(cmpByUpdatedDesc);
 
+    const renderedByCol = {};
+    const renderedTasks = [];
+    for (let i = 0; i < cols.length; i++) {
+      const cid = cols[i].id;
+      const list = cid === 'done' ? grouped[cid].slice(0, 30) : grouped[cid];
+      renderedByCol[cid] = list;
+      for (let j = 0; j < list.length; j++) renderedTasks.push(list[j]);
+    }
+    return { q, src, byId, filtered, cols, grouped, renderedByCol, renderedTasks };
+  }
+
+  function renderSwimlaneBoardInner(state) {
+    const { q, src, byId, filtered, cols, grouped, renderedByCol } = state || buildSwimlaneBoardState();
+
     if (!filtered.length && (src !== 'all' || q)) {
       const srcNameMap = { all: '全部来源', dingtalk: '钉钉', dida365: '滴答', yunxiao: '云效', local: '本地' };
       const filterDesc = [src !== 'all' ? `来源「${srcNameMap[src] || src}」` : '', q ? `关键词「${q}」` : ''].filter(Boolean).join(' + ');
@@ -1401,7 +1416,7 @@
     const compactDue = raw => String(raw || '').trim().replace(yrPrefix, '').replace(/\s+(?:23:59|00:00)(?::00)?$/, '');
 
     return cols.map(col => {
-      const list = col.id === 'done' ? grouped[col.id].slice(0, 30) : grouped[col.id];
+      const list = renderedByCol[col.id];
       const total = grouped[col.id].length;
       const cardsHtml = list.length ? list.map(t => {
         const dep = t.dependsOnTaskId ? byId.get(t.dependsOnTaskId) : null;
@@ -1480,8 +1495,8 @@
       ...(yxOn ? [{ id: 'yunxiao', lbl: '云效' }] : []),
       { id: 'local', lbl: '本地' },
     ];
-    const allTasks = getTasks();
-    const boardSig = `${S.swimSource}|${S.swimSearch}|${reviewCnt}|${allTasks.map(t => {
+    const boardState = buildSwimlaneBoardState(activeTasks);
+    const boardSig = `${S.swimSource}|${boardState.q}|${didaOn ? 1 : 0}|${reviewCnt}|${boardState.grouped.done.length}|${boardState.renderedTasks.map(t => {
       const rh = window.StarHelmSync?.getRemoteHostBadgeInfo?.(t, C()?.ui?.snap);
       const rhSig = rh ? `${rh.kind}:${rh.hostId}:${rh.hostName}:${rh.online ? 1 : 0}:${rh.reachable ? 1 : 0}` : '';
       return `${t.id}:${t.st}:${t.pinned ? 1 : 0}:${t.title || ''}:${t.due || ''}:${t.bayName || ''}:${t.updatedAt || ''}:${t.reworkCount || 0}:${t.sourceChanged ? 1 : 0}:${t.crossReviewStatus || ''}:${getTaskFileCount(t)}:${(t.splitChildren || []).length}:${t.dependsOnTaskId || ''}:${rhSig}`;
@@ -1489,8 +1504,26 @@
     const existingBoard = $('#smSwimBoard', target);
     if (existingBoard && target.querySelector('#smSwimWrap')) {
       if (existingBoard.dataset.smSwimSig !== boardSig) {
+        if (S.swimDragId) {
+          S.swimDeferredRender = true;
+          return;
+        }
+        const savedScrollTops = new Map();
+        existingBoard.querySelectorAll('.sm-swim-col[data-sm-swim-drop]').forEach(col => {
+          const body = col.querySelector('.sm-swim-col-body');
+          if (body && body.scrollTop > 0) savedScrollTops.set(col.dataset.smSwimDrop, body.scrollTop);
+        });
         existingBoard.dataset.smSwimSig = boardSig;
-        existingBoard.innerHTML = renderSwimlaneBoardInner();
+        existingBoard.innerHTML = renderSwimlaneBoardInner(boardState);
+        if (savedScrollTops.size) {
+          existingBoard.querySelectorAll('.sm-swim-col[data-sm-swim-drop]').forEach(col => {
+            const top = savedScrollTops.get(col.dataset.smSwimDrop);
+            if (top) {
+              const body = col.querySelector('.sm-swim-col-body');
+              if (body) body.scrollTop = top;
+            }
+          });
+        }
       } else {
         for (let i = 0; i < activeTasks.length; i++) {
           const t = activeTasks[i];
@@ -1532,7 +1565,7 @@
             <button type="button" class="btn sm-mini-btn" data-sm-open-wt-clean="1">${SM_ICONS.clean}<span>工作区大扫除</span></button>
           </div>
         </div>
-        <div class="sm-swim-board" id="smSwimBoard" data-sm-swim-sig="${esc(boardSig)}">${renderSwimlaneBoardInner()}</div>
+        <div class="sm-swim-board" id="smSwimBoard" data-sm-swim-sig="${esc(boardSig)}">${renderSwimlaneBoardInner(boardState)}</div>
       </div>`;
   }
 
@@ -7601,21 +7634,19 @@
     if (target.closest('[data-sm-swim-reset]')) {
       S.swimSource = 'all';
       S.swimSearch = '';
+      clearTimeout(S._swimSearchTimer);
+      S._swimSearchTimer = 0;
       try { localStorage.setItem('starhelm_pref_swim_src', 'all'); } catch {}
       const sInp = $('#smSwimSearch');
       if (sInp) sInp.value = '';
-      $$('[data-sm-swim-src]').forEach(b => b.classList.toggle('active', b.dataset.smSwimSrc === 'all'));
-      const board = $('#smSwimBoard');
-      if (board) board.innerHTML = renderSwimlaneBoardInner();
+      renderSwimlanePanel();
       return;
     }
     const swimSrcBtn = target.closest('[data-sm-swim-src]');
     if (swimSrcBtn) {
       S.swimSource = swimSrcBtn.dataset.smSwimSrc;
       try { localStorage.setItem('starhelm_pref_swim_src', S.swimSource); } catch {}
-      $$('[data-sm-swim-src]').forEach(b => b.classList.toggle('active', b.dataset.smSwimSrc === S.swimSource));
-      const board = $('#smSwimBoard');
-      if (board) board.innerHTML = renderSwimlaneBoardInner();
+      renderSwimlanePanel();
       return;
     }
     const swimCard = target.closest('[data-sm-swim-card]');
@@ -10081,8 +10112,7 @@
       clearTimeout(S._swimSearchTimer);
       S._swimSearchTimer = setTimeout(() => {
         S._swimSearchTimer = 0;
-        const board = $('#smSwimBoard');
-        if (board) board.innerHTML = renderSwimlaneBoardInner();
+        if ($('#smSwimBoard')) renderSwimlanePanel();
       }, 140);
       return;
     }
@@ -11485,6 +11515,7 @@
       S.swimDragId = '';
       $$('.sm-swim-card.is-dragging').forEach(el => el.classList.remove('is-dragging'));
       $$('.sm-swim-col.is-drop-over').forEach(el => el.classList.remove('is-drop-over'));
+      if (S.swimDeferredRender) { S.swimDeferredRender = false; if ($('#smSwimBoard')) renderSwimlanePanel(); }
     });
     document.addEventListener('dragover', e => {
       const splitDz = e.target?.closest?.('[data-sm-split-dropzone]');
@@ -11524,6 +11555,7 @@
       const tid = S.swimDragId || e.dataTransfer?.getData('text/plain') || '';
       S.swimDragId = '';
       if (tid) handleSwimlaneDrop(tid, col.dataset.smSwimDrop);
+      if (S.swimDeferredRender) { S.swimDeferredRender = false; if ($('#smSwimBoard')) renderSwimlanePanel(); }
     });
 
     updateActivityBellBadge();

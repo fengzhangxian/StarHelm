@@ -783,6 +783,10 @@ export default function App() {
   const clientRef = useRef<ConnectClient | null>(null);
   const alertDedupRef = useRef(createAlertDeduplicator());
   const activeHost = hosts.find(h => h.hostId === activeHostId) || hosts[0] || null;
+  const resolvedActiveHostId = activeHost?.hostId || '';
+  const activeSpaceId = activeHost?.spaceId || '';
+  const bootstrapHostId = bootstrap?.hostId || '';
+  const bootstrapCodeReviewEnabled = bootstrap ? Boolean(bootstrap.codeReviewEnabled) : null;
   const showSplitTab = featurePrefs.aiSplitEnabled;
   const showCodeReviewTab = Boolean(featurePrefs.codeReviewEnabled && bootstrap?.codeReviewEnabled);
   const splitBadgeActive = useMemo(
@@ -2081,10 +2085,15 @@ export default function App() {
             ) {
               return;
             }
+            const curHostId = activeHostIdRef.current || resolvedActiveHostId;
+            const latestHost =
+              hostsRef.current.find(h => h.hostId === curHostId) || hostsRef.current[0] || null;
+            const hostId = latestHost?.hostId || resolvedActiveHostId || undefined;
+            const spaceId = latestHost?.spaceId || activeSpaceId || undefined;
             const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
             return Promise.all([
               drainWidgetAndOfflineQueues(cli, defStation, undefined, undefined, {
-                activeHostId: activeHost?.hostId,
+                activeHostId: hostId,
                 getOrConnectPeerClient: getOrConnectPeerClientRef.current,
                 onDispatchError: async ({ taskId, syncKey, stationId, targetHostId, clientRequestId }) => {
                   await enqueuePendingOutbox({
@@ -2097,7 +2106,7 @@ export default function App() {
                       stationId,
                       ...(targetHostId ? { targetHostId } : {}),
                     },
-                    spaceId: activeHost?.spaceId,
+                    spaceId,
                     createdAt: Date.now(),
                   });
                 },
@@ -2106,9 +2115,9 @@ export default function App() {
                 load: loadPendingOutbox,
                 remove: removePendingOutbox,
                 enqueue: enqueuePendingOutbox,
-                spaceId: activeHost?.spaceId,
+                spaceId,
                 defaultStationId: defStation,
-                activeHostId: activeHost?.hostId,
+                activeHostId: hostId,
                 getOrConnectPeerClient: getOrConnectPeerClientRef.current,
               }),
             ]).then(([res, outboxRes]) => {
@@ -2116,10 +2125,10 @@ export default function App() {
               setPendingOutboxCount(outboxRes.remaining);
               if (
                 (res.syncedCompletions > 0 || res.syncedCreates > 0 || res.syncedActions > 0 || outboxRes.drained > 0) &&
-                activeHost &&
+                hostId &&
                 clientRef.current === cli
               ) {
-                scheduleRefreshAllFromHost(cli, activeHost.hostId, 120);
+                scheduleRefreshAllFromHost(cli, hostId, 120);
               }
             });
           })
@@ -2130,17 +2139,20 @@ export default function App() {
       resumeGen++;
       sub.remove();
     };
-  }, [activeHost, scheduleRefreshAllFromHost, flushPendingHostCaches]);
+  }, [resolvedActiveHostId, activeSpaceId, scheduleRefreshAllFromHost, flushPendingHostCaches]);
 
   const tasksRef = useRef<MobileTaskSummary[]>([]);
   tasksRef.current = tasks;
   const connStateRef = useRef(conn.state);
   const prevConnStateForSyncRef = useRef<ConnectionSnapshot['state']>(conn.state);
+  const lastConnectedDrainKeyRef = useRef<string>('');
   connStateRef.current = conn.state;
   const openTaskDetailRef = useRef<(task: MobileTaskSummary) => Promise<void>>(async () => {});
   const initialUrlHandledRef = useRef(false);
   const pendingDeepLinkTaskIdRef = useRef<string>('');
   const pendingDeepLinkSyncKeyRef = useRef<string>('');
+  const pendingDeepLinkCRIdRef = useRef<string | null>(null);
+  const pendingDeepLinkCRHostIdRef = useRef<string>('');
   const tasksHydratedRef = useRef(false);
 
   const handleManualReconnect = useCallback(() => {
@@ -2224,10 +2236,27 @@ export default function App() {
   useEffect(() => {
     const prevState = prevConnStateForSyncRef.current;
     prevConnStateForSyncRef.current = conn.state;
-    if (conn.state !== 'connected' || !clientRef.current || !activeHost) return;
-    setOfflineMailboxMode(false);
+    if (conn.state !== 'connected') {
+      lastConnectedDrainKeyRef.current = '';
+      return;
+    }
     const client = clientRef.current;
-    const hostId = activeHost.hostId;
+    const latestHost =
+      hostsRef.current.find(h => h.hostId === (resolvedActiveHostId || activeHostIdRef.current)) ||
+      hostsRef.current[0] ||
+      null;
+    const hostId = latestHost?.hostId || resolvedActiveHostId;
+    if (!client || !hostId) return;
+    if (typeof client.getStatus === 'function' && client.getStatus().state !== 'connected') {
+      lastConnectedDrainKeyRef.current = '';
+      return;
+    }
+    const spaceId = latestHost?.spaceId || activeSpaceId || undefined;
+    const drainKey = `${hostId}|${spaceId || ''}`;
+    if (lastConnectedDrainKeyRef.current === drainKey) return;
+    lastConnectedDrainKeyRef.current = drainKey;
+
+    setOfflineMailboxMode(false);
     const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
     let cancelled = false;
     void Promise.all([
@@ -2245,7 +2274,7 @@ export default function App() {
               stationId,
               ...(targetHostId ? { targetHostId } : {}),
             },
-            spaceId: activeHost.spaceId,
+            spaceId,
             createdAt: Date.now(),
           });
         },
@@ -2254,7 +2283,7 @@ export default function App() {
         load: loadPendingOutbox,
         remove: removePendingOutbox,
         enqueue: enqueuePendingOutbox,
-        spaceId: activeHost.spaceId,
+        spaceId,
         defaultStationId: defStation,
         activeHostId: hostId,
         getOrConnectPeerClient: getOrConnectPeerClientRef.current,
@@ -2298,7 +2327,53 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [conn.state, activeHost, scheduleRefreshAllFromHost]);
+  }, [conn.state, resolvedActiveHostId, activeSpaceId, scheduleRefreshAllFromHost]);
+
+  // Resolve deferred CodeReview push deep-links once target host is connected & bootstrap hydrated
+  useEffect(() => {
+    const pendingCRId = pendingDeepLinkCRIdRef.current;
+    if (!pendingCRId) return;
+    if (conn.state !== 'connected' || !clientRef.current) return;
+    const client = clientRef.current;
+    if (typeof client.getStatus === 'function' && client.getStatus().state !== 'connected') return;
+    const expectedHostId = pendingDeepLinkCRHostIdRef.current;
+    if (expectedHostId && expectedHostId !== resolvedActiveHostId) return;
+    if (bootstrapCodeReviewEnabled === null) return;
+    if (bootstrapHostId && resolvedActiveHostId && bootstrapHostId !== resolvedActiveHostId) return;
+
+    pendingDeepLinkCRIdRef.current = null;
+    pendingDeepLinkCRHostIdRef.current = '';
+
+    if (!bootstrapCodeReviewEnabled || !featurePrefs.codeReviewEnabled) {
+      return;
+    }
+
+    setSelectedTask(null);
+    setTab('codereview');
+    let cancelled = false;
+    void client
+      .call<{ item?: CodeReviewItem; repoPath?: string }>('mobile.getCodeReview', { id: pendingCRId })
+      .then(res => {
+        if (cancelled || clientRef.current !== client) return;
+        if (res?.item?.id) {
+          setCrDiffText(res.item.diffPreview || null);
+          setCrDiffError('');
+          setSelectedCR(
+            res.repoPath && !res.item.repoPath ? { ...res.item, repoPath: res.repoPath } : res.item,
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    conn.state,
+    resolvedActiveHostId,
+    bootstrapHostId,
+    bootstrapCodeReviewEnabled,
+    featurePrefs.codeReviewEnabled,
+  ]);
 
   // When activeHost goes offline in a multi-host Sync Space, auto-failover to another reachable
   // same-space desktop peer (in `buildSpaceFailoverOrder` order, cooldown-guarded). If ALL desktop
@@ -2470,13 +2545,33 @@ export default function App() {
         setSelectedTask(null);
         pendingDeepLinkTaskIdRef.current = '';
         pendingDeepLinkSyncKeyRef.current = '';
-        if (featurePrefsRef.current.codeReviewEnabled && bootstrapRef.current?.codeReviewEnabled) {
+        const targetCRId = String(target.targetId || '').trim();
+        const curBootstrap = bootstrapRef.current;
+        const staleBootstrap = Boolean(
+          curBootstrap?.hostId && curActiveHostId && curBootstrap.hostId !== curActiveHostId,
+        );
+        if (
+          targetCRId &&
+          (switchingHost ||
+            !curBootstrap ||
+            staleBootstrap ||
+            connStateRef.current !== 'connected' ||
+            !clientRef.current)
+        ) {
+          pendingDeepLinkCRIdRef.current = targetCRId;
+          pendingDeepLinkCRHostIdRef.current = nextHostId || '';
+          return;
+        }
+        pendingDeepLinkCRIdRef.current = null;
+        pendingDeepLinkCRHostIdRef.current = '';
+        if (featurePrefsRef.current.codeReviewEnabled && curBootstrap?.codeReviewEnabled) {
           setTab('codereview');
-          if (target.targetId && !switchingHost && clientRef.current) {
-            const tid = target.targetId;
-            clientRef.current
-              .call<{ item?: CodeReviewItem; repoPath?: string }>('mobile.getCodeReview', { id: tid })
+          if (targetCRId && !switchingHost && clientRef.current) {
+            const client = clientRef.current;
+            client
+              .call<{ item?: CodeReviewItem; repoPath?: string }>('mobile.getCodeReview', { id: targetCRId })
               .then(res => {
+                if (clientRef.current !== client) return;
                 if (res?.item?.id) {
                   setCrDiffText(res.item.diffPreview || null);
                   setCrDiffError('');
@@ -2491,6 +2586,8 @@ export default function App() {
           setTab('tasks');
         }
       } else {
+        pendingDeepLinkCRIdRef.current = null;
+        pendingDeepLinkCRHostIdRef.current = '';
         setTab('tasks');
         const targetId = String(target.targetId || '').trim();
         const syncKey = String(target.syncKey || '').trim();

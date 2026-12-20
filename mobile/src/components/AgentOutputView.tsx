@@ -27,10 +27,38 @@ export function stripAnsi(raw: string): string {
   return stripAnsiLite(raw);
 }
 
+export const TERMINAL_PARSE_MAX_CHARS = 32768;
+
+/**
+ * Slices large terminal snapshots to at most the trailing `maxChars` characters,
+ * aligned forward to the next newline boundary so ANSI/Markdown parsing never starts
+ * mid-line or exceeds the 32 KB parser LRU cache cap.
+ */
+export function sliceTerminalTailForParse(
+  text: string,
+  maxChars = TERMINAL_PARSE_MAX_CHARS,
+): string {
+  if (!text || maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  const start = text.length - maxChars;
+  if (start > 0 && text.charCodeAt(start - 1) === 10) {
+    return text.slice(start);
+  }
+  const nextNl = text.indexOf('\n', start);
+  if (nextNl !== -1 && nextNl + 1 < text.length) {
+    return text.slice(nextNl + 1);
+  }
+  return text.slice(start);
+}
+
 const DIFF_LINE_HEIGHT = 18;
 const DIFF_PAGE_STEP = 150;
 const DIFF_EXPAND_ALL_MAX_REMAINING = 300;
 const LIVE_SNIPPET_TAIL_CHARS = 8192;
+const ALL_STEPS_PAGE_SIZE = 40;
+const CONV_INITIAL_LIMIT = 8;
+const CONV_PAGE_STEP = 20;
+const ACCORDION_PAGE_SIZE = 25;
 const diffKeyExtractor = (_: string, idx: number) => String(idx);
 const diffGetItemLayout = (_: ArrayLike<string> | null | undefined, index: number) => ({
   length: DIFF_LINE_HEIGHT,
@@ -278,6 +306,14 @@ function ProcessAccordion({
   taskId?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(ACCORDION_PAGE_SIZE);
+
+  useEffect(() => {
+    setVisibleCount(ACCORDION_PAGE_SIZE);
+  }, [taskId]);
+
+  const hiddenCount = Math.max(0, steps.length - visibleCount);
+  const visibleSteps = hiddenCount > 0 ? steps.slice(0, visibleCount) : steps;
 
   return (
     <View style={[styles.accBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
@@ -302,9 +338,23 @@ function ProcessAccordion({
 
       {expanded && (
         <View style={[styles.accBody, { borderTopColor: theme.border }]}>
-          {steps.map((s, idx) => (
+          {visibleSteps.map((s, idx) => (
             <CompactProcessRow key={`${s.id}_${idx}`} theme={theme} step={s} taskId={taskId} />
           ))}
+          {hiddenCount > 0 && (
+            <Pressable
+              onPress={() => setVisibleCount(prev => prev + ACCORDION_PAGE_SIZE)}
+              style={[
+                styles.earlierBtn,
+                { backgroundColor: theme.card, borderColor: theme.border, marginTop: 2 },
+              ]}
+            >
+              <Ionicons name="chevron-down-outline" size={13} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                {`展开更多（剩余 ${hiddenCount} 步）`}
+              </Text>
+            </Pressable>
+          )}
         </View>
       )}
     </View>
@@ -342,7 +392,13 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
   onRequestTerminal: () => void;
 }) {
   const [tab, setTab] = useState<'clean' | 'all' | 'term'>('clean');
-  const [showEarlier, setShowEarlier] = useState(false);
+  const [convVisibleLimit, setConvVisibleLimit] = useState(CONV_INITIAL_LIMIT);
+  const [allVisibleLimit, setAllVisibleLimit] = useState(ALL_STEPS_PAGE_SIZE);
+
+  useEffect(() => {
+    setConvVisibleLimit(CONV_INITIAL_LIMIT);
+    setAllVisibleLimit(ALL_STEPS_PAGE_SIZE);
+  }, [taskId]);
 
   const liveScreen = useTaskScreen();
   const hasLiveMatch = Boolean(
@@ -385,9 +441,11 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
     return merged.length > 700 ? `…${merged.slice(-700)}` : merged;
   }, [tab, isRunning, effectiveScreenText]);
 
-  const RECENT_LIMIT = 8;
-  const hiddenCount = !showEarlier && convItems.length > RECENT_LIMIT ? convItems.length - RECENT_LIMIT : 0;
-  const visibleConv: ConversationItem[] = hiddenCount > 0 ? convItems.slice(-RECENT_LIMIT) : convItems;
+  const convHiddenCount = Math.max(0, convItems.length - convVisibleLimit);
+  const visibleConv: ConversationItem[] =
+    convHiddenCount > 0 ? convItems.slice(-convVisibleLimit) : convItems;
+  const allHiddenCount = Math.max(0, allSteps.length - allVisibleLimit);
+  const visibleAllSteps = allHiddenCount > 0 ? allSteps.slice(-allVisibleLimit) : allSteps;
 
   const switchTab = (next: 'clean' | 'all' | 'term') => {
     Haptics.selectionAsync().catch(() => {});
@@ -475,23 +533,26 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
           <Text style={{ color: theme.text3, fontSize: 13, paddingVertical: 6 }}>暂无智能体执行记录</Text>
         ) : (
           <View style={styles.convList}>
-            {hiddenCount > 0 && (
+            {convHiddenCount > 0 && (
               <Pressable
-                onPress={() => setShowEarlier(true)}
+                onPress={() => setConvVisibleLimit(prev => prev + CONV_PAGE_STEP)}
                 style={[styles.earlierBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
               >
                 <Ionicons name="time-outline" size={13} color={theme.accent} />
                 <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                  展开更早 {hiddenCount} 条对话与过程
+                  {convHiddenCount <= CONV_PAGE_STEP
+                    ? `展开更早 ${convHiddenCount} 条对话与过程`
+                    : `加载更早 ${Math.min(CONV_PAGE_STEP, convHiddenCount)} 条对话与过程（剩余 ${convHiddenCount} 条）`}
                 </Text>
               </Pressable>
             )}
 
             {visibleConv.map((item, idx) => {
+              const absIdx = convHiddenCount + idx;
               if (item.type === 'process_group') {
                 return (
                   <ProcessAccordion
-                    key={`pg_${idx}`}
+                    key={`pg_${absIdx}`}
                     theme={theme}
                     steps={item.steps}
                     summary={item.summary}
@@ -503,7 +564,7 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
               if (item.type === 'user') {
                 return (
                   <View
-                    key={`u_${item.step.id}_${idx}`}
+                    key={`u_${item.step.id}_${absIdx}`}
                     style={[
                       styles.userBubble,
                       {
@@ -523,7 +584,7 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
               if (item.type === 'error') {
                 return (
                   <View
-                    key={`e_${item.step.id}_${idx}`}
+                    key={`e_${item.step.id}_${absIdx}`}
                     style={[styles.errBubble, { backgroundColor: theme.errSoft, borderColor: theme.errBorder }]}
                   >
                     <View style={styles.bubbleMeta}>
@@ -536,7 +597,7 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
               }
               if (item.type === 'diff') {
                 return (
-                  <View key={`d_${item.step.id}_${idx}`} style={{ gap: 6 }}>
+                  <View key={`d_${item.step.id}_${absIdx}`} style={{ gap: 6 }}>
                     <View style={styles.bubbleMeta}>
                       <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>
                         代码改动{item.step.title ? ` · ${item.step.title}` : ''}
@@ -552,7 +613,7 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
                   ? item.step.raw
                   : item.step.title;
               return (
-                <View key={`a_${item.step.id}_${idx}`} style={styles.assistantBlock}>
+                <View key={`a_${item.step.id}_${absIdx}`} style={styles.assistantBlock}>
                   <View style={styles.bubbleMeta}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                       <Ionicons name="sparkles-outline" size={12.5} color={theme.accent} />
@@ -602,9 +663,23 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
         <Text style={{ color: theme.text3, fontSize: 13, paddingVertical: 6 }}>暂无步骤记录</Text>
       ) : (
         <View style={styles.allList}>
-          {allSteps.slice(-60).map((s, idx) => (
+          {allHiddenCount > 0 && (
+            <Pressable
+              onPress={() => setAllVisibleLimit(prev => prev + ALL_STEPS_PAGE_SIZE)}
+              style={[
+                styles.earlierBtn,
+                { backgroundColor: theme.sub, borderColor: theme.border, marginBottom: 6 },
+              ]}
+            >
+              <Ionicons name="time-outline" size={13} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                {`加载更早 ${Math.min(ALL_STEPS_PAGE_SIZE, allHiddenCount)} 条（剩余 ${allHiddenCount} 条）`}
+              </Text>
+            </Pressable>
+          )}
+          {visibleAllSteps.map((s, idx) => (
             <View
-              key={`${s.id}_${idx}`}
+              key={`${s.id}_${allHiddenCount + idx}`}
               style={[
                 styles.allRow,
                 idx > 0 && { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth },
@@ -855,7 +930,10 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   taskId?: string;
 }) {
   const [mode, setMode] = useState<'rich' | 'raw'>('rich');
-  const clean = useMemo(() => stripAnsi(text).trim(), [text]);
+  const clean = useMemo(
+    () => stripAnsi(sliceTerminalTailForParse(text)).trim(),
+    [text],
+  );
   const groupedSegments = useMemo(
     () => (mode === 'rich' && clean ? groupTerminalSegments(segmentTerminalOutput(clean)) : []),
     [mode, clean],

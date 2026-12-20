@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -231,27 +232,34 @@ func TestSyncWSSubscriberPerHostAndPerSpaceCaps(t *testing.T) {
 			_ = c.CloseNow()
 		}
 	}()
+	spaceEntry := env.srv.syncStore.getSpace(spaceID)
+	if spaceEntry == nil {
+		t.Fatalf("getSpace(%s) returned nil", spaceID)
+	}
+	waitSubCount := func(want int) {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			spaceEntry.subMu.RLock()
+			n := len(spaceEntry.subs)
+			spaceEntry.subMu.RUnlock()
+			if n == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		spaceEntry.subMu.RLock()
+		got := len(spaceEntry.subs)
+		spaceEntry.subMu.RUnlock()
+		t.Fatalf("timed out waiting for %d WS subscribers (got %d)", want, got)
+	}
 	for i := 0; i < MaxWSSubscribersPerHost; i++ {
 		c, _, err := dialWS(desk)
 		if err != nil {
 			t.Fatalf("dial %d failed: %v", i+1, err)
 		}
 		conns = append(conns, c)
-	}
-	// Wait until all 4 subscribers are registered.
-	spaceEntry := env.srv.syncStore.getSpace(spaceID)
-	if spaceEntry == nil {
-		t.Fatalf("getSpace(%s) returned nil", spaceID)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		spaceEntry.subMu.RLock()
-		n := len(spaceEntry.subs)
-		spaceEntry.subMu.RUnlock()
-		if n == MaxWSSubscribersPerHost {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+		// Wait sequentially so conns[0] is deterministically the oldest registered subscriber.
+		waitSubCount(i + 1)
 	}
 
 	// Dial 5th connection for same host -> oldest connection (conns[0]) must be closed by server.
@@ -263,9 +271,10 @@ func TestSyncWSSubscriberPerHostAndPerSpaceCaps(t *testing.T) {
 
 	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer readCancel()
-	if _, _, readErr := conns[0].Read(readCtx); readErr == nil {
-		t.Fatalf("expected oldest WS connection to be evicted and closed on 5th connection")
+	if _, _, readErr := conns[0].Read(readCtx); readErr == nil || errors.Is(readErr, context.DeadlineExceeded) {
+		t.Fatalf("expected oldest WS connection to be evicted and closed on 5th connection, got err=%v", readErr)
 	}
+	waitSubCount(MaxWSSubscribersPerHost)
 
 	// Fill the remaining slots up to MaxWSSubscribersPerSpace directly, then verify HTTP 429 for `other`.
 	spaceEntry.mu.Lock()

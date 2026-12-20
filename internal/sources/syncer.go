@@ -29,6 +29,8 @@ type Syncer struct {
 	statuses             map[string]domain.SourceStatus
 	missingInspectCursor map[string]int
 	consecutiveErrs      map[string]int
+	adapterLocksMu       sync.Mutex
+	adapterLocks         map[string]chan struct{}
 }
 
 func NewSyncer(st *store.Store, adapters ...SourceAdapter) *Syncer {
@@ -41,6 +43,50 @@ func NewSyncer(st *store.Store, adapters ...SourceAdapter) *Syncer {
 		statuses:             map[string]domain.SourceStatus{},
 		missingInspectCursor: map[string]int{},
 		consecutiveErrs:      map[string]int{},
+		adapterLocks:         map[string]chan struct{}{},
+	}
+}
+
+func (s *Syncer) adapterSlot(adapterID string) chan struct{} {
+	s.adapterLocksMu.Lock()
+	defer s.adapterLocksMu.Unlock()
+	if s.adapterLocks == nil {
+		s.adapterLocks = map[string]chan struct{}{}
+	}
+	slot, ok := s.adapterLocks[adapterID]
+	if !ok {
+		slot = make(chan struct{}, 1)
+		s.adapterLocks[adapterID] = slot
+	}
+	return slot
+}
+
+func (s *Syncer) tryAcquireAdapter(adapterID string) (func(), bool) {
+	slot := s.adapterSlot(adapterID)
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, true
+	default:
+		return nil, false
+	}
+}
+
+func (s *Syncer) acquireAdapter(ctx context.Context, adapterID string) (func(), bool) {
+	slot := s.adapterSlot(adapterID)
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, true
+	default:
+	}
+	if ctx == nil {
+		slot <- struct{}{}
+		return func() { <-slot }, true
+	}
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, true
+	case <-ctx.Done():
+		return nil, false
 	}
 }
 
@@ -136,9 +182,6 @@ func (s *Syncer) SyncAllWithNew(ctx context.Context, cfg domain.AppSettings) ([]
 			defer wg.Done()
 			st, added := s.syncOne(ctx, cfg, a)
 			out[idx] = st
-			s.mu.Lock()
-			s.statuses[a.ID()] = st
-			s.mu.Unlock()
 			if len(added) > 0 {
 				newMu.Lock()
 				newlyAdded = append(newlyAdded, added...)
@@ -188,7 +231,12 @@ func (s *Syncer) SyncByIDWithChanges(ctx context.Context, cfg domain.AppSettings
 				s.mu.Unlock()
 				return st, nil, 0, true
 			}
-			st, added, mutated := s.syncOneWithChanges(ctx, cfg, a)
+			release, ok := s.tryAcquireAdapter(a.ID())
+			if !ok {
+				return domain.SourceStatus{}, nil, 0, false
+			}
+			defer release()
+			st, added, mutated := s.syncOneWithChangesLocked(ctx, cfg, a)
 			s.mu.Lock()
 			s.statuses[a.ID()] = st
 			s.mu.Unlock()
@@ -629,6 +677,29 @@ func (s *Syncer) syncOne(ctx context.Context, cfg domain.AppSettings, a SourceAd
 }
 
 func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings, a SourceAdapter) (domain.SourceStatus, []domain.Task, int) {
+	release, ok := s.acquireAdapter(ctx, a.ID())
+	if !ok {
+		s.mu.RLock()
+		prevSt, hasPrev := s.statuses[a.ID()]
+		s.mu.RUnlock()
+		if hasPrev {
+			return prevSt, nil, 0
+		}
+		errMsg := ""
+		if ctx != nil && ctx.Err() != nil {
+			errMsg = ctx.Err().Error()
+		}
+		return domain.SourceStatus{ID: a.ID(), Name: a.Name(), LastError: errMsg, Reason: errMsg}, nil, 0
+	}
+	defer release()
+	st, added, mutated := s.syncOneWithChangesLocked(ctx, cfg, a)
+	s.mu.Lock()
+	s.statuses[a.ID()] = st
+	s.mu.Unlock()
+	return st, added, mutated
+}
+
+func (s *Syncer) syncOneWithChangesLocked(ctx context.Context, cfg domain.AppSettings, a SourceAdapter) (domain.SourceStatus, []domain.Task, int) {
 	st := domain.SourceStatus{ID: a.ID(), Name: a.Name()}
 	fetchCtx := ctx
 	var preFetchTasks []domain.Task

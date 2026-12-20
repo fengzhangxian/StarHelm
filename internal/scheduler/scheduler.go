@@ -855,6 +855,41 @@ func (s *Scheduler) InstallOrUpdateStation(ctx context.Context, stationID domain
 	return res, nil
 }
 
+func mergeSourceStatusesByID(existing, updates []domain.SourceStatus) []domain.SourceStatus {
+	out := make([]domain.SourceStatus, len(existing))
+	copy(out, existing)
+	indexByID := make(map[string]int, len(out))
+	for i, st := range out {
+		indexByID[st.ID] = i
+	}
+	for _, upd := range updates {
+		if upd.ID == "" {
+			continue
+		}
+		if idx, ok := indexByID[upd.ID]; ok {
+			prev := out[idx]
+			if prev.LastSuccessAt != nil && upd.LastSuccessAt != nil && prev.LastSuccessAt.After(*upd.LastSuccessAt) {
+				continue
+			}
+			out[idx] = upd
+		} else {
+			indexByID[upd.ID] = len(out)
+			out = append(out, upd)
+		}
+	}
+	return out
+}
+
+func (s *Scheduler) detachedPostSyncContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	s.mu.Lock()
+	baseCtx := s.bgCtx
+	s.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return context.WithTimeout(baseCtx, timeout)
+}
+
 // SyncSources triggers immediate synchronization across Dida365 & Yunxiao without blocking UI or overlapping runs (§4.2).
 func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 	if !s.syncInFlight.CompareAndSwap(false, true) {
@@ -927,8 +962,9 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 	merged = append(merged, dt)
 
 	s.mu.Lock()
-	s.sourceStatus = merged
+	s.sourceStatus = mergeSourceStatusesByID(s.sourceStatus, merged)
 	s.dingTalkJobs = jobs
+	result := append([]domain.SourceStatus(nil), s.sourceStatus...)
 	s.mu.Unlock()
 
 	wasInit := s.initialSyncDone.Swap(true)
@@ -944,18 +980,26 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 	}
 	if ctx.Err() == nil {
 		yxReady := false
-		for _, st := range merged {
+		for _, st := range result {
 			if st.ID == "yunxiao" && st.Ready {
 				yxReady = true
 				break
 			}
 		}
 		if yxReady {
-			go s.checkYunxiaoComments(ctx, true)
-			go s.RefreshTrackedSplitParents(ctx, false)
+			go func() {
+				postCtx, postCancel := s.detachedPostSyncContext(45 * time.Second)
+				defer postCancel()
+				s.checkYunxiaoComments(postCtx, true)
+			}()
+			go func() {
+				postCtx, postCancel := s.detachedPostSyncContext(45 * time.Second)
+				defer postCancel()
+				s.RefreshTrackedSplitParents(postCtx, false)
+			}()
 		}
 	}
-	return merged
+	return result
 }
 
 // SyncSourcesBackground performs lease-guarded background synchronization on app startup so multiple
@@ -1072,6 +1116,9 @@ func (s *Scheduler) SyncSourcesBackground(ctx context.Context) {
 
 // SyncSourceByID synchronizes one source ("dida365" or "yunxiao") on its own real-time/custom cadence without waiting for other sources.
 func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
+	if s.syncInFlight.Load() {
+		return
+	}
 	s.mu.Lock()
 	if s.syncInFlightByID[adapterID] {
 		s.mu.Unlock()
@@ -1110,6 +1157,10 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 	for i := range s.sourceStatus {
 		if s.sourceStatus[i].ID == adapterID {
 			prev := s.sourceStatus[i]
+			if prev.LastSuccessAt != nil && st.LastSuccessAt != nil && prev.LastSuccessAt.After(*st.LastSuccessAt) {
+				replaced = true
+				break
+			}
 			if prev.Ready != st.Ready || prev.LastError != st.LastError || prev.ItemCount != st.ItemCount || prev.Reason != st.Reason || prev.Detail != st.Detail || prev.Name != st.Name {
 				statusChanged = true
 			}

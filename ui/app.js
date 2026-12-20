@@ -23798,7 +23798,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       renderSidebar(); return;
     }
     if (id === 'btnSelectAllInbox') {
-      const visible = (ui.snap.tasks||[]).filter(t => t.st === 'inbox' && matchSidebarFilter(t)).map(t => t.id);
+      const visible = (ui.snap.tasks || [])
+        .filter(t => t.st === 'inbox' && matchSidebarFilter(t) && !isHandedOffTask(t) && !isAutomationTask(t) && getTaskSplitChildCount(t) === 0)
+        .map(t => t.id);
       const allSel = visible.length > 0 && visible.every(v => ui.batchChecked.includes(v));
       ui.batchChecked = allSel ? ui.batchChecked.filter(v => !visible.includes(v)) : [...new Set([...ui.batchChecked, ...visible])];
       renderSidebar(); return;

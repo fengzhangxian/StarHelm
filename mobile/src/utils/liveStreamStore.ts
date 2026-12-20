@@ -31,9 +31,12 @@ const EMPTY_TASK_SCREEN: TaskScreenSnapshot = Object.freeze({
 // Isolated Task Screen Store (mutable line buffer + 300ms throttled join/emit)
 // ---------------------------------------------------------------------------
 
+export const MAX_LIVE_SCREEN_LINES = 2000;
+
 let screenSnapshot: TaskScreenSnapshot = EMPTY_TASK_SCREEN;
 let screenBufferTaskId = '';
 let screenLines: string[] = [];
+let screenBaseLineOffset = 0;
 let screenPendingFullText: string | null = null;
 let screenDirty = false;
 let screenLastFlushAt = 0;
@@ -44,11 +47,46 @@ function emitTaskScreen(): void {
   screenListeners.forEach(fn => fn());
 }
 
+function ingestFullScreenText(text: string): void {
+  if (!text) {
+    screenLines = [];
+    screenBaseLineOffset = 0;
+    screenPendingFullText = '';
+    return;
+  }
+  let nlCount = 0;
+  let pos = -1;
+  while ((pos = text.indexOf('\n', pos + 1)) !== -1) {
+    nlCount++;
+    if (nlCount >= MAX_LIVE_SCREEN_LINES) break;
+  }
+  if (nlCount < MAX_LIVE_SCREEN_LINES) {
+    screenLines = [];
+    screenBaseLineOffset = 0;
+    screenPendingFullText = text;
+    return;
+  }
+  const lines = text.split('\n');
+  const excess = lines.length - MAX_LIVE_SCREEN_LINES;
+  screenLines = excess > 0 ? lines.slice(excess) : lines;
+  screenBaseLineOffset = excess > 0 ? excess : 0;
+  screenPendingFullText = null;
+}
+
 function materializeLinesIfNeeded(): void {
   if (screenPendingFullText !== null) {
     screenLines = screenPendingFullText.length > 0 ? screenPendingFullText.split('\n') : [];
     screenPendingFullText = null;
+    if (screenLines.length > MAX_LIVE_SCREEN_LINES) {
+      const excess = screenLines.length - MAX_LIVE_SCREEN_LINES;
+      screenLines = screenLines.slice(excess);
+      screenBaseLineOffset += excess;
+    }
   }
+}
+
+export function getTaskScreenBaseLineOffset(): number {
+  return screenBaseLineOffset;
 }
 
 function flushTaskScreenInternal(now = Date.now()): void {
@@ -87,6 +125,7 @@ export function clearTaskScreen(): void {
   cancelTaskScreenFlush();
   screenBufferTaskId = '';
   screenLines = [];
+  screenBaseLineOffset = 0;
   screenPendingFullText = null;
   screenDirty = false;
   screenLastFlushAt = 0;
@@ -103,21 +142,22 @@ export function setTaskScreenFull(
 ): void {
   cancelTaskScreenFlush();
   screenBufferTaskId = taskId;
-  screenLines = [];
-  screenPendingFullText = text;
+  ingestFullScreenText(text);
   screenDirty = false;
-  const nextUpdatedAt = updatedAt !== undefined ? updatedAt : text ? Date.now() : undefined;
+  const boundedText =
+    screenPendingFullText !== null ? screenPendingFullText : screenLines.join('\n');
+  const nextUpdatedAt = updatedAt !== undefined ? updatedAt : boundedText ? Date.now() : undefined;
   screenLastFlushAt = nextUpdatedAt ?? 0;
   if (
     screenSnapshot.taskId === taskId &&
-    screenSnapshot.text === text &&
+    screenSnapshot.text === boundedText &&
     screenSnapshot.updatedAt === nextUpdatedAt
   ) {
     return;
   }
   screenSnapshot = {
     taskId,
-    text,
+    text: boundedText,
     updatedAt: nextUpdatedAt,
   };
   emitTaskScreen();
@@ -157,14 +197,14 @@ export function pushTaskScreenPacket(
     cancelTaskScreenFlush();
     screenBufferTaskId = taskId;
     screenLines = [];
+    screenBaseLineOffset = 0;
     screenPendingFullText = null;
     screenDirty = false;
     screenLastFlushAt = 0;
   }
 
   if (typeof packet.screen === 'string' && packet.screen.length > 0) {
-    screenLines = [];
-    screenPendingFullText = packet.screen;
+    ingestFullScreenText(packet.screen);
     screenDirty = true;
   } else if (
     packet.delta &&
@@ -172,9 +212,18 @@ export function pushTaskScreenPacket(
     typeof packet.keepLines === 'number'
   ) {
     materializeLinesIfNeeded();
-    const keep = Math.max(0, packet.keepLines);
-    if (screenLines.length > keep) {
-      screenLines.length = keep;
+    const safeKeepLines = Math.max(0, packet.keepLines);
+    if (safeKeepLines < screenBaseLineOffset) {
+      screenLines.length = 0;
+      screenBaseLineOffset = safeKeepLines;
+    } else {
+      const localKeep = Math.max(
+        0,
+        Math.min(screenLines.length, safeKeepLines - screenBaseLineOffset),
+      );
+      if (screenLines.length > localKeep) {
+        screenLines.length = localKeep;
+      }
     }
     if (packet.tail.indexOf('\n') === -1) {
       if (packet.tail.length > 0 || screenLines.length > 0) {
@@ -185,6 +234,11 @@ export function pushTaskScreenPacket(
       for (let i = 0; i < tailParts.length; i++) {
         screenLines.push(tailParts[i]);
       }
+    }
+    if (screenLines.length > MAX_LIVE_SCREEN_LINES) {
+      const excess = screenLines.length - MAX_LIVE_SCREEN_LINES;
+      screenLines = screenLines.slice(excess);
+      screenBaseLineOffset += excess;
     }
     screenDirty = true;
   } else if (
