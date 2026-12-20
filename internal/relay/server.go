@@ -29,12 +29,28 @@ const (
 	MaxConcurrentStreamsPerHost        = 32
 	MaxConcurrentControlStreamsPerHost = 64
 	MaxConcurrentPushDispatches        = 32
-	PairRateLimitPerMin         = 5
-	RoutesRateLimitPerMin       = 30
-	AdminAuthFailLimitPerMin    = 10
-	rateLimiterSweepIntervalMs  = 30_000
-	rateLimiterMaxBuckets       = 65536
+	MaxConcurrentHostHandshakes        = 64
+	PairRateLimitPerMin                = 5
+	RoutesRateLimitPerMin              = 30
+	HostConnectRateLimitPerMin         = 60
+	AdminAuthFailLimitPerMin           = 10
+	defaultBodyReadDeadline            = 30 * time.Second
+	rateLimiterSweepIntervalMs         = 30_000
+	rateLimiterMaxBuckets              = 65536
 )
+
+func withBodyReadDeadline(w http.ResponseWriter, d time.Duration) func() {
+	if w == nil || d <= 0 {
+		return func() {}
+	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(d)); err != nil {
+		return func() {}
+	}
+	return func() {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
+}
 
 // ServerConfig configures the StarHelm Connect relay server and optional blind mailbox / admin console.
 type ServerConfig struct {
@@ -263,13 +279,15 @@ func (rl *rateLimiter) Allow(key string, nowMs int64) bool {
 type Server struct {
 	cfg           ServerConfig
 	startedAt     time.Time
-	push          *PushDispatcher
-	pushSem       chan struct{}
-	replay        *connectproto.ReplayGuard
-	pairRL        *rateLimiter
-	routesRL      *rateLimiter
-	syncInitRL    *rateLimiter
-	adminAuthRL   *rateLimiter
+	push             *PushDispatcher
+	pushSem          chan struct{}
+	hostHandshakeSem chan struct{}
+	replay           *connectproto.ReplayGuard
+	pairRL           *rateLimiter
+	routesRL         *rateLimiter
+	hostConnectRL    *rateLimiter
+	syncInitRL       *rateLimiter
+	adminAuthRL      *rateLimiter
 	syncStore     *syncStore
 	adminAuth     *adminAuthStore
 	holidays      *relayHolidayCache
@@ -327,13 +345,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	return &Server{
 		cfg:           cfg,
 		startedAt:     nowFn(),
-		push:          pd,
-		pushSem:       make(chan struct{}, MaxConcurrentPushDispatches),
-		replay:        connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
-		pairRL:        newRateLimiter(PairRateLimitPerMin, time.Minute),
-		routesRL:      newRateLimiter(RoutesRateLimitPerMin, time.Minute),
-		syncInitRL:    newRateLimiter(SyncInitRateLimitPerMin, time.Minute),
-		adminAuthRL:   newRateLimiter(AdminAuthFailLimitPerMin, time.Minute),
+		push:             pd,
+		pushSem:          make(chan struct{}, MaxConcurrentPushDispatches),
+		hostHandshakeSem: make(chan struct{}, MaxConcurrentHostHandshakes),
+		replay:           connectproto.NewReplayGuard(connectproto.MaxClockSkewMs),
+		pairRL:           newRateLimiter(PairRateLimitPerMin, time.Minute),
+		routesRL:         newRateLimiter(RoutesRateLimitPerMin, time.Minute),
+		hostConnectRL:    newRateLimiter(HostConnectRateLimitPerMin, time.Minute),
+		syncInitRL:       newRateLimiter(SyncInitRateLimitPerMin, time.Minute),
+		adminAuthRL:      newRateLimiter(AdminAuthFailLimitPerMin, time.Minute),
 		syncStore:     syncSt,
 		adminAuth:     authSt,
 		holidays:      newRelayHolidayCache(cfg.SyncDataDir),
@@ -550,6 +570,38 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHostConnect(w http.ResponseWriter, r *http.Request) {
+	now := s.nowFn()
+	ip := clientIP(r)
+	if !s.hostConnectRL.Allow(ip, now.UnixMilli()) {
+		s.connectRateLimits.Inc(now)
+		s.runtimeEvents.Record("warn", "rate_limit", ip, "host_connect_rate_limited", "Host connect rate limit exceeded")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "host connect rate limit exceeded",
+			"code":  "rate_limited",
+		})
+		return
+	}
+
+	select {
+	case s.hostHandshakeSem <- struct{}{}:
+	default:
+		s.connectRateLimits.Inc(now)
+		s.runtimeEvents.Record("warn", "rate_limit", ip, "host_handshake_busy", "Host connect handshake concurrency limit reached")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "host connect handshake busy",
+			"code":  "handshake_busy",
+		})
+		return
+	}
+	hsSemHeld := true
+	releaseHandshakeSem := func() {
+		if hsSemHeld {
+			hsSemHeld = false
+			<-s.hostHandshakeSem
+		}
+	}
+	defer releaseHandshakeSem()
+
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
 	})
@@ -634,6 +686,7 @@ func (s *Server) handleHostConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hsCancel()
+	releaseHandshakeSem()
 
 	// 2) Upgrade the authenticated WebSocket into a yamux stream multiplexer.
 	// Note: use Background ctx so websocket.NetConn lifetime is controlled by yamux + close.
@@ -706,6 +759,14 @@ func (s *Server) newHostSession(hostID string, pub ed25519.PublicKey, hostName s
 		return nil
 	}
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error": "request body too large",
+				"code":  "body_too_large",
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error": "host tunnel unreachable: " + err.Error(),
 			"code":  "host_unreachable",
@@ -985,9 +1046,19 @@ func (s *Server) handleHostTunnelProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Enforce 4MB request body ceiling on HTTP requests
-	if r.Body != nil && r.Header.Get("Upgrade") == "" {
-		r.Body = http.MaxBytesReader(w, r.Body, connectproto.MaxHTTPBodyBytes)
+	// Enforce 4MB request body ceiling on HTTP requests; only genuine /ws WebSocket upgrades bypass MaxBytesReader.
+	isWSUpgrade := subPath == "/ws" && strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+	if !isWSUpgrade {
+		if r.ContentLength > connectproto.MaxHTTPBodyBytes {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error": "request body too large",
+				"code":  "body_too_large",
+			})
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, connectproto.MaxHTTPBodyBytes)
+		}
 	}
 
 	// Enforce max 32 concurrent streams per hostId

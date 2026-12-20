@@ -688,7 +688,12 @@ export default function App() {
   const selectedTaskRef = useRef<MobileTaskDetail | null>(null);
   selectedTaskRef.current = selectedTask;
   const selectedTaskIdRef = useRef('');
-  selectedTaskIdRef.current = selectedTask?.id || '';
+  const prevRenderedSelectedTaskIdRef = useRef(selectedTask?.id || '');
+  const curRenderedSelectedTaskId = selectedTask?.id || '';
+  if (prevRenderedSelectedTaskIdRef.current !== curRenderedSelectedTaskId) {
+    prevRenderedSelectedTaskIdRef.current = curRenderedSelectedTaskId;
+    selectedTaskIdRef.current = curRenderedSelectedTaskId;
+  }
   const selectedTaskOwnerHostIdRef = useRef('');
   selectedTaskOwnerHostIdRef.current = selectedTask?.ownerHostId || '';
   const lastWsScreenAtRef = useRef(0);
@@ -4396,8 +4401,14 @@ export default function App() {
   );
 
   const reloadSelectedTaskDetail = useCallback(
-    async (taskId: string) => {
+    async (taskId: string, opts?: { navigate?: boolean }) => {
       if (!clientRef.current || !taskId) return;
+      const isNavigate = Boolean(opts?.navigate);
+      if (!isNavigate && selectedTaskIdRef.current !== taskId) return;
+      const reqSeq = ++detailReqSeqRef.current;
+      if (isNavigate) {
+        selectedTaskIdRef.current = taskId;
+      }
       try {
         const curSel = selectedTaskRef.current;
         const syncKey =
@@ -4407,15 +4418,31 @@ export default function App() {
           'mobile.getTaskDetail',
           { taskId, ...(syncKey ? { syncKey } : {}) },
         );
+        if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== taskId) return;
         const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
         if (det?.id) {
-          setSelectedTask(
-            isMatchingTaskDetail(det, { id: taskId, syncKey })
-              ? alignTaskDetailToLocalId(det, taskId, syncKey)
-              : det,
-          );
+          const aligned = isMatchingTaskDetail(det, { id: taskId, syncKey })
+            ? alignTaskDetailToLocalId(det, taskId, syncKey)
+            : det;
+          selectedTaskIdRef.current = aligned.id;
+          setSelectedTask(aligned);
+          if (isNavigate) {
+            if (aligned.liveScreen) {
+              setTaskScreenFull(aligned.id, aligned.liveScreen, Date.now());
+            } else {
+              clearTaskScreen();
+            }
+            if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
+            lastWsScreenAtRef.current = 0;
+          }
+        } else if (isNavigate) {
+          selectedTaskIdRef.current = selectedTaskRef.current?.id || '';
         }
-      } catch {}
+      } catch {
+        if (isNavigate && detailReqSeqRef.current === reqSeq && selectedTaskIdRef.current === taskId) {
+          selectedTaskIdRef.current = selectedTaskRef.current?.id || '';
+        }
+      }
     },
     [],
   );
@@ -4492,6 +4519,9 @@ export default function App() {
       const nextTaskId = res?.taskId || selectedTask.id;
       const nextOwnerHostId = res?.ownerHostId || targetPeer.hostId;
       const nextOwnerHostName = res?.ownerHostName || targetPeer.hostName || selectedTask.ownerHostName;
+      if (selectedTaskIdRef.current === selectedTask.id) {
+        selectedTaskIdRef.current = nextTaskId;
+      }
       setSelectedTask(prev =>
         prev && prev.id === selectedTask.id
           ? {
@@ -4569,6 +4599,8 @@ export default function App() {
   ]);
 
   const handleCloseTaskDetail = useCallback(() => {
+    detailReqSeqRef.current++;
+    selectedTaskIdRef.current = '';
     clearTaskScreen();
     if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
     setSelectedTask(null);
@@ -4659,6 +4691,7 @@ export default function App() {
             ]}
           >
           <TaskDetailScreen
+            key={selectedTask.id}
             theme={theme}
             task={selectedTask}
             online={conn.state === 'connected'}
@@ -4767,7 +4800,7 @@ export default function App() {
               if (hit) {
                 void openTaskDetail(hit);
               } else {
-                void reloadSelectedTaskDetail(targetTaskId);
+                void reloadSelectedTaskDetail(targetTaskId, { navigate: true });
               }
             }}
             onOpenCheckpoint={() => setCpSheetOpen(true)}

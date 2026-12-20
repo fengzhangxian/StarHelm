@@ -2327,6 +2327,93 @@ function parseChunkOps(plainText: string): MobileOfflineOpRecord[] {
 export const DEFAULT_MAILBOX_METADATA_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAILBOX_DOWNLOAD_TIMEOUT_MS = 25_000;
 
+/**
+ * Issues a fetch with an AbortController and timeout that stay armed through optional
+ * response body consumption (`consume`), ensuring mid-body stalls abort cleanly.
+ */
+export async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<Response>;
+export async function fetchWithTimeout<T>(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  consume: (res: Response) => Promise<T>,
+): Promise<T>;
+export async function fetchWithTimeout<T = Response>(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  consume?: (res: Response) => Promise<T>,
+): Promise<T | Response> {
+  const effectiveTimeout = Math.max(1, Math.floor(timeoutMs));
+  const ctrl = new AbortController();
+  const callerSignal = init?.signal;
+  const onCallerAbort = () => {
+    try {
+      ctrl.abort();
+    } catch {}
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      onCallerAbort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const bodyState: { res: Response | null } = { res: null };
+  let timedOut = false;
+  let settled = false;
+  const cancelPendingBody = () => {
+    try {
+      void bodyState.res?.body?.cancel?.().catch(() => {});
+    } catch {}
+  };
+  const timeoutError = new Error(`sync: mailbox request timeout after ${effectiveTimeout}ms`);
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(timeoutError);
+      try {
+        ctrl.abort();
+      } catch {}
+      cancelPendingBody();
+    }, effectiveTimeout);
+  });
+  const workPromise = (async () => {
+    const res = await fetchFn(url, { ...(init || {}), signal: ctrl.signal });
+    bodyState.res = res;
+    if (!consume) return res as unknown as T;
+    const out = await consume(res);
+    if (timedOut) {
+      throw timeoutError;
+    }
+    return out;
+  })();
+  try {
+    const result = await Promise.race([workPromise, timeoutPromise]);
+    settled = true;
+    return result;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (!settled) {
+      try {
+        ctrl.abort();
+      } catch {}
+      cancelPendingBody();
+    }
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
+
 export interface OfflineMailboxClientOptions {
   config: OfflineMailboxConfig;
   devicePriv: Uint8Array;
@@ -2435,55 +2522,52 @@ export class OfflineMailboxClient {
     return `${this.config.baseUrl}/spaces/${encodeURIComponent(this.config.spaceId)}/${encoded}`;
   }
 
-  private async fetchWithTimeout(
+  private fetchWithTimeout(
     url: string,
     init: RequestInit | undefined,
     timeoutMs: number,
-  ): Promise<Response> {
-    const effectiveTimeout = Math.max(1, Math.floor(timeoutMs));
-    const ctrl = new AbortController();
-    const callerSignal = init?.signal;
-    const onCallerAbort = () => {
-      try {
-        ctrl.abort();
-      } catch {}
-    };
-    if (callerSignal) {
-      if (callerSignal.aborted) {
-        onCallerAbort();
-      } else {
-        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-      }
+  ): Promise<Response>;
+  private fetchWithTimeout<T>(
+    url: string,
+    init: RequestInit | undefined,
+    timeoutMs: number,
+    consume: (res: Response) => Promise<T>,
+  ): Promise<T>;
+  private fetchWithTimeout<T = Response>(
+    url: string,
+    init: RequestInit | undefined,
+    timeoutMs: number,
+    consume?: (res: Response) => Promise<T>,
+  ): Promise<T | Response> {
+    if (consume) {
+      return fetchWithTimeout(this.fetchFn, url, init, timeoutMs, consume);
     }
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        try {
-          ctrl.abort();
-        } catch {}
-        reject(new Error(`sync: mailbox request timeout after ${effectiveTimeout}ms`));
-      }, effectiveTimeout);
-    });
-    try {
-      return await Promise.race([
-        this.fetchFn(url, { ...(init || {}), signal: ctrl.signal }),
-        timeoutPromise,
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (callerSignal) {
-        callerSignal.removeEventListener('abort', onCallerAbort);
-      }
-    }
+    return fetchWithTimeout(this.fetchFn, url, init, timeoutMs);
   }
 
-  private async doRelaySigned(
+  private doRelaySigned(
+    method: string,
+    reqUri: string,
+    body?: Uint8Array,
+    extraHeaders?: Record<string, string>,
+    timeoutMs?: number,
+  ): Promise<Response>;
+  private doRelaySigned<T>(
+    method: string,
+    reqUri: string,
+    body: Uint8Array | undefined,
+    extraHeaders: Record<string, string> | undefined,
+    timeoutMs: number,
+    consume: (res: Response) => Promise<T>,
+  ): Promise<T>;
+  private async doRelaySigned<T = Response>(
     method: string,
     reqUri: string,
     body?: Uint8Array,
     extraHeaders?: Record<string, string>,
     timeoutMs: number = this.metadataTimeoutMs,
-  ): Promise<Response> {
+    consume?: (res: Response) => Promise<T>,
+  ): Promise<T | Response> {
     const canonicalUri = canonicalSyncSignUri(reqUri);
     const fullUrl = `${this.config.baseUrl}${canonicalUri}`;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -2498,7 +2582,7 @@ export class OfflineMailboxClient {
         'X-StarHelm-Sig': sig,
         ...(extraHeaders || {}),
       };
-      const res = await this.fetchWithTimeout(
+      const outcome = await this.fetchWithTimeout(
         fullUrl,
         {
           method,
@@ -2506,16 +2590,26 @@ export class OfflineMailboxClient {
           body: body && body.length > 0 ? (body as unknown as BodyInit) : undefined,
         },
         timeoutMs,
+        async res => {
+          if (res.status === 401 && attempt === 0) {
+            const clone = typeof res.clone === 'function' ? res.clone() : res;
+            const errBody = (await clone.json().catch(() => ({}))) as {
+              code?: string;
+              serverTimeMs?: number;
+            };
+            if (errBody.code === 'clock_skew' && typeof errBody.serverTimeMs === 'number') {
+              return { retryClockSkew: true as const, serverTimeMs: errBody.serverTimeMs };
+            }
+          }
+          const value = consume ? await consume(res) : (res as unknown as T);
+          return { retryClockSkew: false as const, value };
+        },
       );
-      if (res.status === 401 && attempt === 0) {
-        const clone = res.clone();
-        const errBody = (await clone.json().catch(() => ({}))) as { code?: string; serverTimeMs?: number };
-        if (errBody.code === 'clock_skew' && typeof errBody.serverTimeMs === 'number') {
-          this.clockOffsetMs = errBody.serverTimeMs - Date.now();
-          continue;
-        }
+      if (outcome.retryClockSkew) {
+        this.clockOffsetMs = outcome.serverTimeMs - Date.now();
+        continue;
       }
-      return res;
+      return outcome.value;
     }
     throw new Error('sync: relay clock skew retry exhausted');
   }
@@ -2595,7 +2689,7 @@ export class OfflineMailboxClient {
     targetUrl: string,
     depth: 'infinity' | '1',
   ): Promise<{ status: number; ok: boolean; text: string }> {
-    const res = await this.fetchWithTimeout(
+    return this.fetchWithTimeout(
       targetUrl,
       {
         method: 'PROPFIND',
@@ -2606,13 +2700,15 @@ export class OfflineMailboxClient {
         body: WEBDAV_PROPFIND_BODY,
       },
       this.metadataTimeoutMs,
+      async res => {
+        const text = await res.text();
+        return {
+          status: res.status,
+          ok: res.ok || res.status === 207,
+          text,
+        };
+      },
     );
-    const text = await res.text();
-    return {
-      status: res.status,
-      ok: res.ok || res.status === 207,
-      text,
-    };
   }
 
   private parseWebdavMultistatus(
@@ -2795,33 +2891,50 @@ export class OfflineMailboxClient {
     }
 
     const reqUri = this.relayListPath(prefix);
-    const res = await this.doRelaySigned('GET', reqUri, undefined, undefined, this.metadataTimeoutMs);
-    if (!res.ok) {
-      throw new Error(`sync: relay list failed (${res.status})`);
-    }
-    const json = (await res.json()) as { objects?: MailboxObjectEntry[] };
+    const json = await this.doRelaySigned(
+      'GET',
+      reqUri,
+      undefined,
+      undefined,
+      this.metadataTimeoutMs,
+      async res => {
+        if (!res.ok) {
+          throw new Error(`sync: relay list failed (${res.status})`);
+        }
+        return (await res.json()) as { objects?: MailboxObjectEntry[] };
+      },
+    );
     return Array.isArray(json.objects) ? json.objects : [];
   }
 
   public async getObject(objectKey: string): Promise<{ data: Uint8Array; etag: string }> {
     const clean = objectKey.replace(/^\/+/, '');
-    const res =
-      this.config.mailboxKind === 'webdav'
-        ? await this.fetchWithTimeout(
-            this.webdavObjectUrl(clean),
-            {
-              method: 'GET',
-              headers: this.webdavHeaders(),
-            },
-            this.downloadTimeoutMs,
-          )
-        : await this.doRelaySigned('GET', this.relayObjectPath(clean), undefined, undefined, this.downloadTimeoutMs);
-    if (!res.ok) {
-      throw new Error(`sync: get object "${clean}" failed (${res.status})`);
-    }
-    const buf = await res.arrayBuffer();
-    const etag = (res.headers.get('etag') || '').replace(/^"|"$/g, '');
-    return { data: new Uint8Array(buf), etag };
+    const consumeObject = async (res: Response): Promise<{ data: Uint8Array; etag: string }> => {
+      if (!res.ok) {
+        throw new Error(`sync: get object "${clean}" failed (${res.status})`);
+      }
+      const buf = await res.arrayBuffer();
+      const etag = (res.headers.get('etag') || '').replace(/^"|"$/g, '');
+      return { data: new Uint8Array(buf), etag };
+    };
+    return this.config.mailboxKind === 'webdav'
+      ? this.fetchWithTimeout(
+          this.webdavObjectUrl(clean),
+          {
+            method: 'GET',
+            headers: this.webdavHeaders(),
+          },
+          this.downloadTimeoutMs,
+          consumeObject,
+        )
+      : this.doRelaySigned(
+          'GET',
+          this.relayObjectPath(clean),
+          undefined,
+          undefined,
+          this.downloadTimeoutMs,
+          consumeObject,
+        );
   }
 
   public decryptHostObject(hostId: string, objectKey: string, ciphertext: Uint8Array): Uint8Array {

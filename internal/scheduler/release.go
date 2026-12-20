@@ -1600,6 +1600,23 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 					}
 					s.refineReleaseManifestAsync(id)
 				}()
+			} else {
+				saved.Refining = false
+				cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				mutated := false
+				_, _ = s.store.UpdateTask(cCtx, id, func(cur *domain.Task) (bool, error) {
+					if cur.Release == nil || !cur.Release.Refining {
+						return false, nil
+					}
+					cur.Release.Refining = false
+					cur.UpdatedAt = time.Now().UTC()
+					mutated = true
+					return true, nil
+				})
+				cCancel()
+				if mutated {
+					s.emit("state:changed", nil)
+				}
 			}
 		} else {
 			go s.refineReleaseManifestAsync(id)
@@ -1690,12 +1707,38 @@ func (s *Scheduler) StageTaskReleaseFast(ctx context.Context, taskID string, sta
 func (s *Scheduler) populateAndRefineReleaseManifestAsync(taskID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	s.populateAndRefineReleaseManifestWithCtx(ctx, taskID)
+}
+
+func (s *Scheduler) populateAndRefineReleaseManifestWithCtx(ctx context.Context, taskID string) {
+	handedOff := false
+	defer func() {
+		if handedOff {
+			return
+		}
+		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cCancel()
+		mutated := false
+		_, _ = s.store.UpdateTask(cCtx, taskID, func(cur *domain.Task) (bool, error) {
+			if cur.Release == nil || !cur.Release.Refining {
+				return false, nil
+			}
+			cur.Release.Refining = false
+			cur.UpdatedAt = time.Now().UTC()
+			mutated = true
+			return true, nil
+		})
+		if mutated {
+			s.emit("state:changed", nil)
+		}
+	}()
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil || t.Release == nil || t.Release.UserEdited {
 		return
 	}
 	extracted := s.buildAutoReleaseManifest(ctx, *t, t.Release)
 	shouldRefine := t.Release.Stage == domain.ReleaseStagePendingProd && !extracted.UserEdited && !extracted.ManualEntry && strings.TrimSpace(t.Summary) != "" && s.canRunHelperAI(ctx)
+	updated := false
 	_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Release == nil || cur.Release.UserEdited {
 			return false, nil
@@ -1713,12 +1756,14 @@ func (s *Scheduler) populateAndRefineReleaseManifestAsync(taskID string) {
 		next.UpdatedAt = time.Now().UTC()
 		cur.Release = &next
 		cur.UpdatedAt = next.UpdatedAt
+		updated = true
 		return true, nil
 	})
-	if uErr == nil {
+	if uErr == nil && updated {
 		s.emit("state:changed", nil)
 	}
-	if shouldRefine {
+	if shouldRefine && uErr == nil && updated {
+		handedOff = true
 		s.refineReleaseManifestAsync(taskID)
 	}
 }

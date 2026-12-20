@@ -117,6 +117,7 @@ var (
 
 	errSyncSpaceNotFound      = errors.New("space not found")
 	errSyncSpaceExists        = errors.New("space already exists")
+	errSyncSpaceDeleting      = errors.New("space is being deleted; retry shortly")
 	errSyncRegistrationClosed = errors.New("registration is closed")
 	errSyncInvalidInvite      = errors.New("invalid or expired invite token")
 	errSyncForbidden          = errors.New("forbidden")
@@ -561,10 +562,11 @@ type syncCachedListResp struct {
 }
 
 type syncSpaceEntry struct {
-	mu      sync.RWMutex
-	spaceID string
-	deleted bool
-	group   domain.SyncSpaceGroup
+	mu       sync.RWMutex
+	spaceID  string
+	deleted  bool
+	deleting atomic.Bool
+	group    domain.SyncSpaceGroup
 	meta    syncSpaceAdminMeta
 	reqs24h rolling24hCounter
 
@@ -2207,7 +2209,10 @@ func (st *syncStore) InitSpace(spaceID string, req SyncSpaceInitRequest) (SyncSp
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if _, exists := st.spaces[spaceID]; exists {
+	if existing, exists := st.spaces[spaceID]; exists {
+		if existing.deleting.Load() {
+			return SyncSpaceInitResponse{}, errSyncSpaceDeleting
+		}
 		return SyncSpaceInitResponse{}, errSyncSpaceExists
 	}
 
@@ -2435,12 +2440,20 @@ func (s *Server) handleSyncSpaceInit(w http.ResponseWriter, r *http.Request, spa
 		})
 		return
 	}
+	clearDeadline := withBodyReadDeadline(w, defaultBodyReadDeadline)
 	body, err := io.ReadAll(io.LimitReader(r.Body, connectproto.MaxHTTPBodyBytes+1))
 	if err != nil {
 		s.syncStore.globalErrors.Inc(now)
+		if os.IsTimeout(err) {
+			w.Header().Set("Connection", "close")
+			writeJSON(w, http.StatusRequestTimeout, map[string]any{"error": "request body read timeout", "code": "request_timeout"})
+			return
+		}
+		clearDeadline()
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "failed to read body", "code": "bad_request"})
 		return
 	}
+	clearDeadline()
 	if int64(len(body)) > connectproto.MaxHTTPBodyBytes {
 		s.syncStore.globalErrors.Inc(now)
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body too large", "code": "body_too_large"})
@@ -2457,6 +2470,8 @@ func (s *Server) handleSyncSpaceInit(w http.ResponseWriter, r *http.Request, spa
 	if err != nil {
 		s.syncStore.globalErrors.Inc(now)
 		switch {
+		case errors.Is(err, errSyncSpaceDeleting):
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "space_deleting"})
 		case errors.Is(err, errSyncSpaceExists):
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "space_exists"})
 		case errors.Is(err, errSyncRegistrationClosed):
@@ -3090,12 +3105,20 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		return
 	}
 
+	clearDeadline := withBodyReadDeadline(w, defaultBodyReadDeadline)
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxSyncObjectBytes+1))
 	if err != nil {
 		s.syncStore.globalErrors.Inc(s.nowFn())
+		if os.IsTimeout(err) {
+			w.Header().Set("Connection", "close")
+			writeJSON(w, http.StatusRequestTimeout, map[string]any{"error": "request body read timeout", "code": "request_timeout"})
+			return
+		}
+		clearDeadline()
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "failed to read body", "code": "bad_request"})
 		return
 	}
+	clearDeadline()
 	if int64(len(body)) > MaxSyncObjectBytes {
 		s.syncStore.globalErrors.Inc(s.nowFn())
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "object exceeds maximum size", "code": "body_too_large"})

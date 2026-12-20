@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Linking, Platform } from 'react-native';
 import { isBareImageUrl, isProxyImageUrl, parseLocalFileRef, resolveRelativeToBaseDir } from '../utils/fileRef';
 
@@ -161,6 +161,172 @@ function deleteMaterializedTempImage(uri?: string | null) {
   }
 }
 
+export interface PreviewCacheSweepFS {
+  cacheDirectory: string | null | undefined;
+  readDirectoryAsync: (dirUri: string) => Promise<string[]>;
+  getInfoAsync: (
+    fileUri: string,
+    opts?: { size?: boolean },
+  ) => Promise<{
+    exists: boolean;
+    isDirectory?: boolean;
+    size?: number;
+    modificationTime?: number;
+  }>;
+  deleteAsync: (fileUri: string, opts?: { idempotent?: boolean }) => Promise<void>;
+}
+
+export interface SweepPreviewCacheOptions {
+  fs?: PreviewCacheSweepFS;
+  nowMs?: number;
+  maxAgeMs?: number;
+  maxFiles?: number;
+  maxTotalBytes?: number;
+}
+
+export interface SweepPreviewCacheResult {
+  scanned: number;
+  deleted: number;
+  kept: number;
+  freedBytes: number;
+}
+
+const PREVIEW_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const PREVIEW_CACHE_MAX_FILES = 40;
+const PREVIEW_CACHE_MAX_BYTES = 30 * 1024 * 1024;
+const PREVIEW_CACHE_FILE_PREFIXES = ['sh_img_', 'sh_exp_'] as const;
+
+function isManagedPreviewCacheFile(name: string): boolean {
+  return PREVIEW_CACHE_FILE_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
+/**
+ * Prunes stale StarHelm preview/export cache files (`sh_img_*` and `sh_exp_*`) in `cacheDirectory`:
+ * removes files older than 24h and trims remaining files newest-first beyond 40 files or 30 MB total.
+ * Unrelated files in `cacheDirectory` are never touched; individual filesystem errors are ignored.
+ */
+export async function sweepStalePreviewCacheFiles(
+  opts?: SweepPreviewCacheOptions,
+): Promise<SweepPreviewCacheResult> {
+  const empty: SweepPreviewCacheResult = { scanned: 0, deleted: 0, kept: 0, freedBytes: 0 };
+  if (!opts?.fs && Platform.OS === 'web') return empty;
+
+  let fsApi: PreviewCacheSweepFS | null = opts?.fs ?? null;
+  if (!fsApi) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      fsApi = require('expo-file-system') as PreviewCacheSweepFS;
+    } catch {
+      return empty;
+    }
+  }
+  const rawDir = fsApi?.cacheDirectory;
+  if (
+    !rawDir ||
+    typeof fsApi.readDirectoryAsync !== 'function' ||
+    typeof fsApi.getInfoAsync !== 'function' ||
+    typeof fsApi.deleteAsync !== 'function'
+  ) {
+    return empty;
+  }
+
+  const cacheDir = rawDir.endsWith('/') ? rawDir : `${rawDir}/`;
+  const nowMs = typeof opts?.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const maxAgeMs =
+    typeof opts?.maxAgeMs === 'number' && opts.maxAgeMs >= 0
+      ? opts.maxAgeMs
+      : PREVIEW_CACHE_MAX_AGE_MS;
+  const maxFiles =
+    typeof opts?.maxFiles === 'number' && opts.maxFiles >= 0
+      ? Math.floor(opts.maxFiles)
+      : PREVIEW_CACHE_MAX_FILES;
+  const maxTotalBytes =
+    typeof opts?.maxTotalBytes === 'number' && opts.maxTotalBytes >= 0
+      ? Math.floor(opts.maxTotalBytes)
+      : PREVIEW_CACHE_MAX_BYTES;
+
+  let entries: string[];
+  try {
+    entries = await fsApi.readDirectoryAsync(cacheDir);
+  } catch {
+    return empty;
+  }
+
+  const candidates = entries.filter(name => typeof name === 'string' && isManagedPreviewCacheFile(name));
+  if (candidates.length === 0) return empty;
+
+  interface CacheFileEntry {
+    name: string;
+    uri: string;
+    mtimeMs: number;
+    size: number;
+  }
+
+  const fresh: CacheFileEntry[] = [];
+  const toDelete: Array<{ uri: string; size: number }> = [];
+  let scanned = 0;
+
+  for (const name of candidates) {
+    const uri = `${cacheDir}${name}`;
+    try {
+      const info = await fsApi.getInfoAsync(uri, { size: true });
+      if (!info?.exists || info.isDirectory) continue;
+      scanned++;
+      const size =
+        typeof info.size === 'number' && Number.isFinite(info.size) && info.size > 0 ? info.size : 0;
+      const rawMtime =
+        typeof info.modificationTime === 'number' && Number.isFinite(info.modificationTime)
+          ? info.modificationTime
+          : 0;
+      const mtimeMs = rawMtime > 1e12 ? rawMtime : rawMtime * 1000;
+      if (rawMtime > 0 && nowMs - mtimeMs > maxAgeMs) {
+        toDelete.push({ uri, size });
+      } else {
+        fresh.push({ name, uri, mtimeMs, size });
+      }
+    } catch {
+      // Ignore individual stat errors gracefully
+    }
+  }
+
+  fresh.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return b.name.localeCompare(a.name);
+  });
+
+  let keptCount = 0;
+  let keptBytes = 0;
+  for (const item of fresh) {
+    const overCount = keptCount >= maxFiles;
+    const overSize = keptBytes + item.size > maxTotalBytes;
+    if (overCount || overSize) {
+      toDelete.push({ uri: item.uri, size: item.size });
+    } else {
+      keptCount++;
+      keptBytes += item.size;
+    }
+  }
+
+  let deleted = 0;
+  let freedBytes = 0;
+  for (const item of toDelete) {
+    try {
+      await fsApi.deleteAsync(item.uri, { idempotent: true });
+      deleted++;
+      freedBytes += item.size;
+    } catch {
+      // Ignore individual delete errors gracefully
+    }
+  }
+
+  return {
+    scanned,
+    deleted,
+    kept: keptCount,
+    freedBytes,
+  };
+}
+
 export function PreviewProvider({
   callRpc,
   online,
@@ -179,6 +345,14 @@ export function PreviewProvider({
   const inFlightRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const activeImgJobsRef = useRef(0);
   const imgQueueRef = useRef<Array<() => void>>([]);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const timer = setTimeout(() => {
+      void sweepStalePreviewCacheFiles().catch(() => {});
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, []);
 
   const setPreviewState = useCallback((next: ActivePreviewState | null) => {
     activePreviewRef.current = next;

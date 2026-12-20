@@ -212,17 +212,16 @@ export function TaskDetailScreen({
   const [reworkReason, setReworkReason] = useState('');
   const [handingOff, setHandingOff] = useState(false);
   const [handoffBanner, setHandoffBanner] = useState<{ hostName: string; worktreePath?: string } | null>(null);
-
-  useEffect(() => {
-    setHandoffBanner(null);
-  }, [task.id]);
+  const lastTaskIdRef = useRef(task.id);
 
   const handleHandoffPress = useCallback(async () => {
     if (!onHandoffTask || handingOff || busy) return;
+    const startedTaskId = task.id;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     setHandingOff(true);
     try {
       const res = await onHandoffTask();
+      if (lastTaskIdRef.current !== startedTaskId) return;
       if (res && res.ok !== false) {
         const resolvedHandoffName =
           resolvePeerHostName(res.ownerHostId, spacePeers, res.ownerHostName, memberAliases) ||
@@ -234,9 +233,10 @@ export function TaskDetailScreen({
         });
       }
     } finally {
+      if (lastTaskIdRef.current !== startedTaskId) return;
       setHandingOff(false);
     }
-  }, [onHandoffTask, handingOff, busy, spacePeers, memberAliases]);
+  }, [task.id, onHandoffTask, handingOff, busy, spacePeers, memberAliases]);
 
   // Attribute editor / More sheet & DingTalk reply sheet
   const [attrSheetMode, setAttrSheetMode] = useState<AttributeSheetMode | null>(null);
@@ -264,6 +264,7 @@ export function TaskDetailScreen({
   };
   useEffect(() => {
     return () => {
+      lastTaskIdRef.current = '';
       for (const t of uiTimersRef.current) clearTimeout(t);
       uiTimersRef.current.clear();
     };
@@ -398,14 +399,37 @@ export function TaskDetailScreen({
   const fadeAnim = useRef(new Animated.Value(1)).current;
   const slideAnim = useRef(new Animated.Value(0)).current;
 
-  // Reset tab smoothly only when navigating to a different task ID
-  const lastTaskIdRef = useRef(task.id);
+  const stickBottomAfterSendRef = useRef(false);
+  const nearBottomRef = useRef(true);
+  const prevStepsLenRef = useRef((task.steps || []).length);
+
+  // Reset transient drafts, modals, tab, and refs when navigating to a different task ID
   useEffect(() => {
     if (lastTaskIdRef.current !== task.id) {
       lastTaskIdRef.current = task.id;
+      for (const t of uiTimersRef.current) clearTimeout(t);
+      uiTimersRef.current.clear();
+      setInput('');
+      setImage(null);
+      setReworkOpen(false);
+      setReworkReason('');
+      setHandingOff(false);
+      setHandoffBanner(null);
+      setAttrSheetMode(null);
+      setSavingAttr(false);
+      setDtReplyOpen(false);
+      setCommentInput('');
+      setCommentSubmitting(false);
+      setReplyTarget(null);
+      setEditingCommentId(null);
+      setEditingCommentText('');
+      setSavingCommentEdit(false);
       setActiveTab(pickDefaultTab());
       setActionsCollapsed(false);
       lastScrollYRef.current = 0;
+      stickBottomAfterSendRef.current = false;
+      nearBottomRef.current = true;
+      prevStepsLenRef.current = (task.steps || []).length;
     }
   }, [task.id, pickDefaultTab, setActionsCollapsed]);
 
@@ -522,10 +546,6 @@ export function TaskDetailScreen({
 
   const hasAttachmentsOrMedia = (task.attachments?.length || 0) + shelfSourceMedia.length > 0;
 
-  const stickBottomAfterSendRef = useRef(false);
-  const nearBottomRef = useRef(true);
-  const prevStepsLenRef = useRef((task.steps || []).length);
-
   useEffect(() => {
     const curLen = (task.steps || []).length;
     if (activeTab === 'agent' && curLen > prevStepsLenRef.current) {
@@ -542,6 +562,7 @@ export function TaskDetailScreen({
 
   const handleSend = async () => {
     if ((!input.trim() && !image) || !online || busy) return;
+    const startedTaskId = task.id;
     const text = input.trim();
     const img = image;
     setInput('');
@@ -554,9 +575,11 @@ export function TaskDetailScreen({
       setActiveTab('agent');
     }
     scheduleUiTimer(() => {
+      if (lastTaskIdRef.current !== startedTaskId) return;
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 90);
     const ok = await onSendMessage(text, isRunning ? sendMode : 'steer', img);
+    if (lastTaskIdRef.current !== startedTaskId) return;
     if (ok === false) {
       setInput(text);
       if (img) setImage(img);
@@ -564,23 +587,28 @@ export function TaskDetailScreen({
       return;
     }
     scheduleUiTimer(() => {
+      if (lastTaskIdRef.current !== startedTaskId) return;
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 120);
   };
 
   const handlePickImage = async () => {
+    const startedTaskId = task.id;
     try {
       const picked = await pickCompressedScreenshot();
+      if (lastTaskIdRef.current !== startedTaskId) return;
       if (picked) setImage(picked);
     } catch {}
   };
 
   const handleSaveAttrPatch = async (patch: TaskEditPatch) => {
     if (!onEditTask) return;
+    const startedTaskId = task.id;
     setSavingAttr(true);
     try {
       await onEditTask(patch);
     } finally {
+      if (lastTaskIdRef.current !== startedTaskId) return;
       setSavingAttr(false);
     }
   };
@@ -588,6 +616,7 @@ export function TaskDetailScreen({
   const handleSubmitComment = async () => {
     const text = commentInput.trim();
     if (!text || !online || commentSubmitting || !onAddComment) return;
+    const startedTaskId = task.id;
     Keyboard.dismiss();
     commentInputRef.current?.blur();
     setCommentSubmitting(true);
@@ -598,24 +627,29 @@ export function TaskDetailScreen({
           ? { id: replyTarget.id, author: replyTarget.author, snippet: replyTarget.snippet }
           : undefined,
       );
+      if (lastTaskIdRef.current !== startedTaskId) return;
       setCommentInput('');
       setReplyTarget(null);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } finally {
+      if (lastTaskIdRef.current !== startedTaskId) return;
       setCommentSubmitting(false);
     }
   };
 
   const handleSaveCommentEdit = async () => {
     if (!editingCommentId || !editingCommentText.trim() || !onEditComment || savingCommentEdit) return;
+    const startedTaskId = task.id;
     Keyboard.dismiss();
     setSavingCommentEdit(true);
     try {
       await onEditComment(editingCommentId, editingCommentText.trim());
+      if (lastTaskIdRef.current !== startedTaskId) return;
       setEditingCommentId(null);
       setEditingCommentText('');
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     } finally {
+      if (lastTaskIdRef.current !== startedTaskId) return;
       setSavingCommentEdit(false);
     }
   };

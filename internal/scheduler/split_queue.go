@@ -1290,8 +1290,8 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 	defer m.releaseSlot()
 
 	// Cross-host split job lease: prevent duplicate AI split draft generation across hosts.
+	var leaseMu sync.Mutex
 	var splitJobLeaseTok *domain.SyncLeaseToken
-	var leaseRenewStop chan struct{}
 	if m.sched != nil {
 		if coord := m.sched.activeSyncCoord(); coord != nil {
 			parentSyncKey := taskID
@@ -1326,7 +1326,10 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 				m.mu.Unlock()
 				return
 			} else if tok != nil {
-				splitJobLeaseTok = tok
+				leaseMu.Lock()
+				tokInit := *tok
+				splitJobLeaseTok = &tokInit
+				leaseMu.Unlock()
 				if selfHostID := m.sched.syncSelfHostID(); selfHostID != "" {
 					m.mu.Lock()
 					if _, e := m.findJobByRunLocked(taskID, runID, entry); e != nil && strings.TrimSpace(e.job.OwnerHostID) == "" {
@@ -1334,43 +1337,62 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 					}
 					m.mu.Unlock()
 				}
-				leaseRenewStop = make(chan struct{})
+				renewCtx, stopRenew := context.WithCancel(runCtx)
+				renewDone := make(chan struct{})
 				renewEvery := m.leaseRenewInterval
 				if renewEvery <= 0 {
 					renewEvery = 60 * time.Second
 				}
-				go func(c domain.SyncCoordinator, lt *domain.SyncLeaseToken, stopCh <-chan struct{}, interval time.Duration) {
+				go func(c domain.SyncCoordinator, interval time.Duration) {
+					defer close(renewDone)
 					tk := time.NewTicker(interval)
 					defer tk.Stop()
 					for {
 						select {
-						case <-stopCh:
-							return
-						case <-runCtx.Done():
+						case <-renewCtx.Done():
 							return
 						case <-tk.C:
-							rCtx, rCancel := context.WithTimeout(context.Background(), 10*time.Second)
-							_ = c.RenewLease(rCtx, lt, 3*time.Minute)
+							leaseMu.Lock()
+							if splitJobLeaseTok == nil {
+								leaseMu.Unlock()
+								return
+							}
+							tokCopy := *splitJobLeaseTok
+							leaseMu.Unlock()
+							rCtx, rCancel := context.WithTimeout(renewCtx, 10*time.Second)
+							rErr := c.RenewLease(rCtx, &tokCopy, 3*time.Minute)
 							rCancel()
+							if rErr == nil {
+								leaseMu.Lock()
+								if splitJobLeaseTok != nil && splitJobLeaseTok.LogicalName == tokCopy.LogicalName {
+									*splitJobLeaseTok = tokCopy
+								}
+								leaseMu.Unlock()
+							}
 						}
 					}
-				}(coord, splitJobLeaseTok, leaseRenewStop, renewEvery)
+				}(coord, renewEvery)
+				defer func(c domain.SyncCoordinator) {
+					stopRenew()
+					<-renewDone
+					leaseMu.Lock()
+					var tokCopy domain.SyncLeaseToken
+					hasTok := false
+					if splitJobLeaseTok != nil {
+						tokCopy = *splitJobLeaseTok
+						splitJobLeaseTok = nil
+						hasTok = true
+					}
+					leaseMu.Unlock()
+					if !hasTok {
+						return
+					}
+					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer relCancel()
+					_ = c.ReleaseLease(relCtx, &tokCopy)
+				}(coord)
 			}
 		}
-	}
-	if leaseRenewStop != nil {
-		defer close(leaseRenewStop)
-	}
-	if splitJobLeaseTok != nil {
-		defer func() {
-			if m.sched != nil {
-				if coord := m.sched.activeSyncCoord(); coord != nil {
-					rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer rCancel()
-					_ = coord.ReleaseLease(rCtx, splitJobLeaseTok)
-				}
-			}
-		}()
 	}
 
 	// Mark active start time when slot is acquired.

@@ -69,29 +69,86 @@ export interface ConnectClientOptions {
   wsOpenTimeoutMs?: number;
 }
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
   fetchFn: typeof fetch,
   url: string,
   init: RequestInit,
   timeoutMs: number,
-): Promise<Response> {
+): Promise<Response>;
+export async function fetchWithTimeout<T>(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  consume: (res: Response) => Promise<T>,
+): Promise<T>;
+export async function fetchWithTimeout<T = Response>(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  consume?: (res: Response) => Promise<T>,
+): Promise<T | Response> {
+  const effectiveTimeout = Math.max(1, Math.floor(timeoutMs));
   const ctrl = new AbortController();
+  const callerSignal = init?.signal;
+  const onCallerAbort = () => {
+    try {
+      ctrl.abort();
+    } catch {}
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      onCallerAbort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
   let t: ReturnType<typeof setTimeout> | null = null;
+  const bodyState: { res: Response | null } = { res: null };
+  let timedOut = false;
+  let settled = false;
+  const cancelPendingBody = () => {
+    try {
+      void bodyState.res?.body?.cancel?.().catch(() => {});
+    } catch {}
+  };
+  const timeoutError = new Error('请求超时');
   const timeoutPromise = new Promise<never>((_, reject) => {
     t = setTimeout(() => {
+      timedOut = true;
+      reject(timeoutError);
       try {
         ctrl.abort();
       } catch {}
-      reject(new Error('请求超时'));
-    }, timeoutMs);
+      cancelPendingBody();
+    }, effectiveTimeout);
   });
+  const workPromise = (async () => {
+    const res = await fetchFn(url, { ...init, signal: ctrl.signal });
+    bodyState.res = res;
+    if (!consume) return res as unknown as T;
+    const out = await consume(res);
+    if (timedOut) {
+      throw timeoutError;
+    }
+    return out;
+  })();
   try {
-    return await Promise.race([
-      fetchFn(url, { ...init, signal: ctrl.signal }),
-      timeoutPromise,
-    ]);
+    const out = await Promise.race([workPromise, timeoutPromise]);
+    settled = true;
+    return out;
   } finally {
     if (t) clearTimeout(t);
+    if (!settled) {
+      try {
+        ctrl.abort();
+      } catch {}
+      cancelPendingBody();
+    }
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
   }
 }
 
@@ -186,7 +243,7 @@ export async function pairWithDesktopQR(params: {
         );
       }
 
-      const res = await fetchWithTimeout(
+      const { status, ok, data } = await fetchWithTimeout(
         fetchFn,
         `${route.baseUrl.replace(/\/+$/, '')}/pair`,
         {
@@ -201,26 +258,29 @@ export async function pairWithDesktopQR(params: {
           }),
         },
         reqTimeout,
+        async res => {
+          const json = (await res.json().catch(() => ({}))) as {
+            status?: string;
+            deviceId?: string;
+            hostId?: string;
+            hostName?: string;
+            hostPubKey?: string;
+            confirmCode6?: string;
+            hostSignature?: string;
+            code?: string;
+            serverTimeMs?: number;
+            error?: string;
+          };
+          return { status: res.status, ok: res.ok, data: json };
+        },
       );
-      const data = (await res.json().catch(() => ({}))) as {
-        status?: string;
-        deviceId?: string;
-        hostId?: string;
-        hostName?: string;
-        hostPubKey?: string;
-        confirmCode6?: string;
-        hostSignature?: string;
-        code?: string;
-        serverTimeMs?: number;
-        error?: string;
-      };
 
-      if (res.status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
+      if (status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
         clockOffsetMs = data.serverTimeMs - Date.now();
         continue;
       }
-      if (!res.ok || data.status !== 'paired' || !data.deviceId) {
-        throw new Error(data.error || `配对失败 (HTTP ${res.status})`);
+      if (!ok || data.status !== 'paired' || !data.deviceId) {
+        throw new Error(data.error || `配对失败 (HTTP ${status})`);
       }
       const okMsg = utf8ToBytes(
         `starhelm-pair-ok-v1|${qr.hostId}|${devicePubB64}|${data.deviceId}|${data.confirmCode6 || ''}`,
@@ -382,28 +442,31 @@ export class ConnectClient {
     if (!relayUrl) return [];
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetchWithTimeout(
+        const { status, ok, data } = await fetchWithTimeout(
           this.fetchFn,
           `${relayUrl}/v1/hosts/${this.host.hostId}/routes`,
           { method: 'GET', headers: this.buildEdgeHeaders('relay') },
           4000,
+          async res => {
+            const json = (await res.json().catch(() => ({}))) as {
+              online?: boolean;
+              routes?: RouteCandidate[];
+              code?: string;
+              serverTimeMs?: number;
+            };
+            return { status: res.status, ok: res.ok, data: json };
+          },
         );
-        const data = (await res.json().catch(() => ({}))) as {
-          online?: boolean;
-          routes?: RouteCandidate[];
-          code?: string;
-          serverTimeMs?: number;
-        };
-        if (res.status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
+        if (status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
           this.clockOffsetMs = data.serverTimeMs - Date.now();
           continue;
         }
-        if (res.status === 403) {
+        if (status === 403) {
           // Never wipe local pairing on a Relay edge 403 alone (e.g. desktop restart sync_state race or transient edge error);
           // only authoritative Desktop handshake (`device_revoked`) or E2EE WS `revoked` event may revoke pairing.
           return [];
         }
-        if (res.ok && data.online && Array.isArray(data.routes)) {
+        if (ok && data.online && Array.isArray(data.routes)) {
           this.onRoutesUpdated?.(data.routes);
           return data.routes;
         }
@@ -418,16 +481,22 @@ export class ConnectClient {
   private async probeRoute(route: RouteCandidate): Promise<{ route: RouteCandidate; latencyMs: number }> {
     const t0 = Date.now();
     const headers = this.buildEdgeHeaders(route.kind);
-    const res = await fetchWithTimeout(
+    const probe = await fetchWithTimeout(
       this.fetchFn,
       `${route.baseUrl.replace(/\/+$/, '')}/health`,
       { method: 'GET', headers },
       route.kind === 'lan' ? 1800 : 3500,
+      async res => {
+        if (res.status === 401) {
+          const data = (await res.json().catch(() => ({}))) as { code?: string; serverTimeMs?: number };
+          return { status: res.status, ok: res.ok, data };
+        }
+        return { status: res.status, ok: res.ok, data: null as { code?: string; serverTimeMs?: number } | null };
+      },
     );
-    if (res.status === 401) {
-      const data = (await res.json().catch(() => ({}))) as { code?: string; serverTimeMs?: number };
-      if (data.code === 'clock_skew' && typeof data.serverTimeMs === 'number') {
-        this.clockOffsetMs = data.serverTimeMs - Date.now();
+    if (probe.status === 401 && probe.data) {
+      if (probe.data.code === 'clock_skew' && typeof probe.data.serverTimeMs === 'number') {
+        this.clockOffsetMs = probe.data.serverTimeMs - Date.now();
         const res2 = await fetchWithTimeout(
           this.fetchFn,
           `${route.baseUrl.replace(/\/+$/, '')}/health`,
@@ -438,7 +507,7 @@ export class ConnectClient {
         return { route, latencyMs: Date.now() - t0 };
       }
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!probe.ok) throw new Error(`HTTP ${probe.status}`);
     return { route, latencyMs: Date.now() - t0 };
   }
 
@@ -652,7 +721,7 @@ export class ConnectClient {
         tsMs,
         nonce,
       );
-      const res = await fetchWithTimeout(
+      const { status, ok, data } = await fetchWithTimeout(
         this.fetchFn,
         `${route.baseUrl.replace(/\/+$/, '')}/api/handshake`,
         {
@@ -671,27 +740,30 @@ export class ConnectClient {
           }),
         },
         8000,
+        async res => {
+          const json = (await res.json().catch(() => ({}))) as {
+            sessionId?: string;
+            token?: string;
+            hostXPub?: string;
+            hostSignature?: string;
+            expiresAtMs?: number;
+            serverTimeMs?: number;
+            code?: string;
+            error?: string;
+          };
+          return { status: res.status, ok: res.ok, data: json };
+        },
       );
-      const data = (await res.json().catch(() => ({}))) as {
-        sessionId?: string;
-        token?: string;
-        hostXPub?: string;
-        hostSignature?: string;
-        expiresAtMs?: number;
-        serverTimeMs?: number;
-        code?: string;
-        error?: string;
-      };
-      if (res.status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
+      if (status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
         this.clockOffsetMs = data.serverTimeMs - Date.now();
         continue;
       }
-      if (res.status === 403 && data.code === 'device_revoked') {
+      if (status === 403 && data.code === 'device_revoked') {
         this.onRevoked?.();
         throw new Error('当前手机授权已被电脑端吊销');
       }
-      if (!res.ok || !data.sessionId || !data.token || !data.hostXPub || !data.hostSignature) {
-        throw new Error(data.error || `握手失败 (HTTP ${res.status})`);
+      if (!ok || !data.sessionId || !data.token || !data.hostXPub || !data.hostSignature) {
+        throw new Error(data.error || `握手失败 (HTTP ${status})`);
       }
 
       const hostXPub = decodeB64Url(data.hostXPub);
@@ -757,7 +829,7 @@ export class ConnectClient {
       );
       const ct = encryptAesGcm(sess.c2sKey, nonce, plain, aad);
 
-      const res = await fetchWithTimeout(
+      const { status, env } = await fetchWithTimeout(
         this.fetchFn,
         `${sess.baseUrl}/api/rpc`,
         {
@@ -775,16 +847,23 @@ export class ConnectClient {
           }),
         },
         opts?.timeoutMs || 25_000,
+        async res => {
+          const json = (await res.json().catch(() => ({}))) as {
+            sessionId?: string;
+            tsMs?: number;
+            nonce?: string;
+            ciphertext?: string;
+            code?: string;
+            serverTimeMs?: number;
+            error?: string;
+          };
+          return { status: res.status, env: json };
+        },
       );
 
-      if (res.status === 401) {
-        const errBody = (await res.json().catch(() => ({}))) as {
-          code?: string;
-          serverTimeMs?: number;
-          error?: string;
-        };
-        if (errBody.code === 'clock_skew' && typeof errBody.serverTimeMs === 'number' && !clockRetried) {
-          this.clockOffsetMs = errBody.serverTimeMs - Date.now();
+      if (status === 401) {
+        if (env.code === 'clock_skew' && typeof env.serverTimeMs === 'number' && !clockRetried) {
+          this.clockOffsetMs = env.serverTimeMs - Date.now();
           clockRetried = true;
           continue;
         }
@@ -800,18 +879,11 @@ export class ConnectClient {
           rekeyRetried = true;
           continue;
         }
-        throw new Error(errBody.error || errBody.code || '会话续期失败，请重试');
+        throw new Error(env.error || env.code || '会话续期失败，请重试');
       }
 
-      const env = (await res.json().catch(() => ({}))) as {
-        sessionId?: string;
-        tsMs?: number;
-        nonce?: string;
-        ciphertext?: string;
-        error?: string;
-      };
       if (!env.ciphertext || !env.nonce || typeof env.tsMs !== 'number') {
-        throw new Error(env.error || `请求失败 (HTTP ${res.status})`);
+        throw new Error(env.error || `请求失败 (HTTP ${status})`);
       }
       const respAAD = utf8ToBytes(`${sess.sessionId}|${env.tsMs}`);
       const respPlain = decryptAesGcm(

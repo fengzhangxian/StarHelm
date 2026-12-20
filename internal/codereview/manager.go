@@ -1907,6 +1907,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	}
 
 	// Apply configured writeback scale cleanly.
+	selfRequeue := false
 	switch crCfg.WritebackMode {
 	case domain.CRWritebackLocalOnly:
 		item.Status = domain.CRStatusAwaitingConfirm
@@ -1937,7 +1938,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 					item.History = appendRoundHistory(item.History, *item)
 					item.Status = domain.CRStatusQueued
 					item.TriggerSource = "incremental"
-					m.enqueue(item.ID)
+					selfRequeue = true
 				}
 			} else if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
 				item.Status = domain.CRStatusAwaitingConfirm
@@ -1963,7 +1964,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 				item.History = appendRoundHistory(item.History, *item)
 				item.Status = domain.CRStatusQueued
 				item.TriggerSource = "incremental"
-				m.enqueue(item.ID)
+				selfRequeue = true
 			}
 		} else if item.Verdict == "pass" {
 			if IsDraftOrWIPTitle(item.Title) {
@@ -1995,6 +1996,9 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	}
 	_ = m.store.UpsertCodeReview(ctx, *item)
 	m.emitChanged(item.ID)
+	if selfRequeue {
+		m.enqueue(item.ID)
+	}
 }
 
 func (m *Manager) publishToYunxiao(ctx context.Context, cfg domain.AppSettings, item *domain.CodeReviewItem, opinion, commentFormat string, asDraft bool) (retErr error) {

@@ -204,16 +204,25 @@ func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
+	clearDeadline := withBodyReadDeadline(w, defaultBodyReadDeadline)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
+			clearDeadline()
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body too large", "code": "body_too_large"})
 			return false
 		}
+		if os.IsTimeout(err) {
+			w.Header().Set("Connection", "close")
+			writeJSON(w, http.StatusRequestTimeout, map[string]any{"error": "request body read timeout", "code": "request_timeout"})
+			return false
+		}
+		clearDeadline()
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json", "code": "bad_request"})
 		return false
 	}
+	clearDeadline()
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		if allowEmpty {
@@ -1469,6 +1478,9 @@ func (st *syncStore) ListSpacesAdmin() []SyncSpaceAdminSummary {
 	st.mu.RLock()
 	entries := make([]*syncSpaceEntry, 0, len(st.spaces))
 	for _, e := range st.spaces {
+		if e.deleting.Load() {
+			continue
+		}
 		entries = append(entries, e)
 	}
 	st.mu.RUnlock()
@@ -1618,6 +1630,9 @@ func (st *syncStore) SweepSpaceExpiredLeases(spaceID string) (int, error) {
 	nowMs := st.nowFn().UnixMilli()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.deleted {
+		return 0, errSyncSpaceNotFound
+	}
 	if err := st.ensureObjectsLoadedLocked(e, nowMs); err != nil {
 		return 0, err
 	}
@@ -1630,6 +1645,9 @@ func (st *syncStore) AdminOverviewSnapshot() (spaces []SyncSpaceAdminSummary, re
 	regMode = st.registrationMode
 	entries := make([]*syncSpaceEntry, 0, len(st.spaces))
 	for _, e := range st.spaces {
+		if e.deleting.Load() {
+			continue
+		}
 		entries = append(entries, e)
 	}
 	st.mu.RUnlock()
@@ -1689,20 +1707,20 @@ func (st *syncStore) UpdateSpaceAdmin(spaceID string, remark *string, quotaBytes
 }
 
 func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
-	st.mu.Lock()
+	st.mu.RLock()
 	e, ok := st.spaces[spaceID]
+	st.mu.RUnlock()
 	if !ok {
-		st.mu.Unlock()
 		return errSyncSpaceNotFound
 	}
-	delete(st.spaces, spaceID)
-	st.mu.Unlock()
-
-	e.closeAllSubscribers()
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	if e.deleted {
+		e.mu.Unlock()
+		return errSyncSpaceNotFound
+	}
 	e.deleted = true
+	e.deleting.Store(true)
 	e.closeWALFileLocked()
 	e.clearListCacheLocked()
 	e.knownDirs = nil
@@ -1714,11 +1732,27 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	var metaErr error
+	if rmErr == nil {
+		if err := os.Remove(st.spaceAdminMetaPath(spaceID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			metaErr = err
+		}
+	}
+	e.mu.Unlock()
+
+	e.closeAllSubscribers()
+
+	st.mu.Lock()
+	if st.spaces[spaceID] == e {
+		delete(st.spaces, spaceID)
+	}
+	st.mu.Unlock()
+
 	if rmErr != nil {
 		return rmErr
 	}
-	if err := os.Remove(st.spaceAdminMetaPath(spaceID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if metaErr != nil {
+		return metaErr
 	}
 	return nil
 }
