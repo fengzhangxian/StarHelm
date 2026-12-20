@@ -123,7 +123,18 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v hdiutil >/dev/null 2>&1; then
 EOF
   DMG_PATH="$OUT_DIR/StarHelm-v${VER_CLEAN}-darwin-${ARCH}.dmg"
   rm -f "$DMG_PATH"
-  hdiutil create -volname "StarHelm ${VER_CLEAN}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+  for attempt in 1 2 3; do
+    if hdiutil create -volname "StarHelm ${VER_CLEAN}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "hdiutil create failed after 3 attempts" >&2
+      exit 1
+    fi
+    echo "hdiutil create failed (attempt $attempt), retrying in 4s..." >&2
+    rm -f "$DMG_PATH"
+    sleep 4
+  done
   rm -rf "$DMG_STAGE"
   echo "Built DMG installer: $DMG_PATH"
 fi

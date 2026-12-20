@@ -14500,7 +14500,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="review-dock-l">
               <i class="s-dot ${hasPendingAppended ? 'warn pulse' : 'review'}" style="flex-shrink:0"></i>
               <strong style="flex-shrink:0">${hasPendingAppended ? `有 ${pendingAppendedSubs.length} 项追加待办未执行` : `执行完毕 · ${esc(tLbl('review'))}`}</strong>
-              <span class="review-dock-snip${hasSummary ? ' is-clickable' : ''}"${hasSummary ? ` data-open-outcome="${esc(t.id)}"` : ''} data-md-tip-task="${esc(t.id)}">${esc(hasPendingAppended ? pendingAppendedSubs.map(s => `「${s.title || s.id}」`).join('、') : `${(t.files || []).length > 0 ? `${(t.files || []).length} 个文件改动` : '纯文本交付'}${t.sec > 0 ? ` · ${fmt(t.sec)}` : ''}`)}</span>
+              <span class="review-dock-snip${hasSummary ? ' is-clickable' : ''}"${hasSummary ? ` data-open-outcome="${esc(t.id)}"` : ''} data-md-tip-task="${esc(t.id)}">${esc(hasPendingAppended ? pendingAppendedSubs.map(s => `「${s.title || s.id}」`).join('、') : ((t.files || []).length > 0 ? (t.sec > 0 ? `耗时 ${fmt(t.sec)}` : '') : `纯文本交付${t.sec > 0 ? ` · ${fmt(t.sec)}` : ''}`))}</span>
             </div>
             <div class="review-dock-acts">
               ${hasPendingAppended ? `<button type="button" class="btn primary" data-run-appended="${esc(t.id)}" title="唤醒原会话继续执行新追加的待办子任务">继续执行追加项 (${pendingAppendedSubs.length})</button>` : ''}
@@ -14670,7 +14670,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
           ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
           <span class="sb-tag ${tagCls}">${esc(t.st === 'archived' ? (t.srcLbl || t.bayName) : (t.bayName || t.srcLbl))} · ${esc(t.st === 'archived' ? (isHandedOffTask(t) ? `已转交给 ${handedOffTargetName(t)}` : '已归档') : (t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st)))}</span>
-          ${window.StarHelmSync?.renderRemoteHostBadge?.(t, ui.snap) || ''}
+          ${remoteBanner ? '' : (window.StarHelmSync?.renderRemoteHostBadge?.(t, ui.snap, { compact: true }) || '')}
           ${activeHeaderTimeChip}
         </div>
         <div class="sb-actions">
@@ -14978,7 +14978,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (!rInfo && !syncOn) return '';
           if (rInfo) {
             const stateTxt = !rInfo.online ? '离线' : (rInfo.reachable ? '在线' : '未开直连');
-            return `<div class="insp-kv"><span>执行主机</span><strong class="insp-host-val"><span class="insp-host-chip is-${!rInfo.online ? 'offline' : (rInfo.reachable ? 'online' : 'amber')}" title="${esc(rInfo.title)}"><i class="rhb-dot" aria-hidden="true"></i>${esc(rInfo.hostName)} (${stateTxt})</span>${rInfo.kind === 'owner' ? `<button type="button" class="sb-mini-act" data-sync-handoff-task="${esc(t.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>` : ''}</strong></div>`;
+            return `<div class="insp-kv"><span>执行主机</span><strong class="insp-host-val"><span class="insp-host-chip is-${!rInfo.online ? 'offline' : (rInfo.reachable ? 'online' : 'amber')}" title="${esc(rInfo.title)}"><i class="rhb-dot" aria-hidden="true"></i>${esc(rInfo.hostName)} (${stateTxt})</span>${rInfo.kind === 'owner' ? `<button type="button" class="insp-handoff-btn" data-sync-handoff-task="${esc(t.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>` : ''}</strong></div>`;
           }
           const selfName = window.StarHelmSync?.resolveCustomHostName?.(ui.snap?.syncStatus?.hostId, ui.snap, ui.snap?.syncStatus?.hostName || '本机') || String(ui.snap?.syncStatus?.hostName || '本机').trim();
           return `<div class="insp-kv"><span>执行主机</span><strong>本机 (${esc(selfName)})</strong></div>`;

@@ -1248,7 +1248,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; min-width: 0;
 }
 .sb-title-wrap { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; overflow: hidden; }
-.sb-title { font-size: calc(14.5px * var(--font-scale, 1)); font-weight: 600; color: var(--text-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sb-title { font-size: calc(14.5px * var(--font-scale, 1)); font-weight: 600; color: var(--text-1); min-width: 110px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sb-tag { flex-shrink: 0; padding: 2px 8px; border-radius: 4px; font-size: calc(11px * var(--font-scale, 1)); font-weight: 500; background: var(--hover-rgba); border: 1px solid var(--line); color: var(--text-2); }
 .sb-tag.warn { color: var(--warn); border-color: rgba(var(--warn-rgb), 0.35); background: rgba(var(--warn-rgb), 0.08); }
 .sb-tag.ok   { color: var(--ok);   border-color: rgba(var(--ok-rgb), 0.35);   background: rgba(var(--ok-rgb), 0.08); }
@@ -2926,8 +2926,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 
 /* Slim Single-Row Powerline Pill Statusline (Zero Nerd-Font Tofu Boxes!) */
 .term-pills-bar {
-  display: flex; flex-direction: row; align-items: center; flex-wrap: nowrap; gap: 5px;
-  padding: 2px 12px 6px; -webkit-user-select: none; user-select: none; overflow-x: auto; scrollbar-width: none;
+  display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 4px 5px;
+  padding: 2px 12px 6px; -webkit-user-select: none; user-select: none; overflow-x: hidden;
 }
 .term-pills-bar::-webkit-scrollbar { display: none; }
 .term-pl-row {
@@ -4018,7 +4018,7 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
 .st-group { display: flex; align-items: center; gap: 12px; min-width: 0; white-space: nowrap; overflow: hidden; }
 #sbSourceStatus { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st-item { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
-.st-btn { border: none; background: transparent; color: var(--text-3); font-size: calc(11.2px * var(--font-scale, 1)); cursor: pointer; padding: 0 4px; height: 20px; border-radius: 3px; white-space: nowrap; }
+.st-btn { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text-3); font-size: calc(11.2px * var(--font-scale, 1)); cursor: pointer; padding: 0 4px; height: 20px; border-radius: 3px; white-space: nowrap; }
 .st-btn:hover { background: var(--hover-rgba); color: var(--text-1); }
 .st-sync-btn {
   border: 1px solid transparent;
@@ -12265,6 +12265,26 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .insp-host-chip.is-online .rhb-dot { background: var(--ok, #3fb97a); }
 .insp-host-chip.is-amber .rhb-dot { background: var(--warn, #f59e0b); }
 .insp-host-chip.is-offline .rhb-dot { background: var(--text-3); opacity: 0.65; }
+.insp-handoff-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border, rgba(99, 102, 241, 0.35));
+  background: var(--accent-soft, rgba(99, 102, 241, 0.12));
+  color: var(--accent-text, var(--accent));
+  font-size: calc(10.8px * var(--font-scale, 1));
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.insp-handoff-btn:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: var(--accent);
+}
 
 /* Compact-height viewport overrides (placed last to win CSS cascade cleanly) */
 @media (max-height: 840px) {
