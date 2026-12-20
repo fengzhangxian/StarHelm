@@ -35430,7 +35430,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const inp = e.target.closest?.('.sh-sel-search');
       if (!inp) return;
       e.stopPropagation();
-      if (e.isComposing) return;
+      if (e.isComposing || ui.imeComposing) return;
       applyShSelectFilter(inp.value);
     });
     pop.addEventListener('compositionend', e => {
@@ -35654,6 +35654,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   document.addEventListener('keydown', e => {
     if (shSelectState.sel) {
+      if (e.isComposing || ui.imeComposing || e.keyCode === 229) return;
       const inSearch = Boolean(e.target?.classList?.contains?.('sh-sel-search'));
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -35674,7 +35675,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
       if (e.key === 'Enter') {
-        if (e.isComposing || e.keyCode === 229) return;
+        const imeJustEnded = (performance.now() - (ui.lastCompositionEndAt || 0)) < 60;
+        if (imeJustEnded) return;
         e.preventDefault();
         e.stopPropagation();
         if (shSelectState.activeIdx >= 0) commitShSelectOption(shSelectState.activeIdx);

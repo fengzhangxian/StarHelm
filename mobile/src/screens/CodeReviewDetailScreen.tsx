@@ -1247,8 +1247,11 @@ export function CodeReviewDetailScreen({
                 variant="danger"
                 size="sm"
                 label="停止"
-                disabled={submitting}
-                onPress={() => void onStop()}
+                disabled={!online || submitting}
+                onPress={() => {
+                  if (!online || submitting) return;
+                  void onStop();
+                }}
               />
             </View>
           </GlassSurface>
@@ -2137,8 +2140,9 @@ export function CodeReviewDetailScreen({
             size="lg"
             icon="refresh-outline"
             label={submitting ? '正在排队…' : '开始重评'}
-            disabled={submitting}
+            disabled={!online || submitting}
             onPress={() => {
+              if (!online || submitting) return;
               const hint = rerunHint.trim();
               setRerunSheetOpen(false);
               void onRerun(hint);
@@ -2161,11 +2165,19 @@ export function CodeReviewDetailScreen({
             size="lg"
             icon="eye-off-outline"
             label="忽略此 MR"
+            disabled={!online || submitting}
             onPress={() => {
+              if (!online || submitting) return;
               setMoreSheetOpen(false);
               Alert.alert('确认忽略此 MR', '忽略后不再自动跟进，仍可手动重新评审。', [
                 { text: '取消', style: 'cancel' },
-                { text: '确认忽略', onPress: () => void onDismiss() },
+                {
+                  text: '确认忽略',
+                  onPress: () => {
+                    if (!online || submitting) return;
+                    void onDismiss();
+                  },
+                },
               ]);
             }}
           />
@@ -2175,11 +2187,20 @@ export function CodeReviewDetailScreen({
             size="lg"
             icon="trash-outline"
             label="删除本地记录"
+            disabled={!online || submitting}
             onPress={() => {
+              if (!online || submitting) return;
               setMoreSheetOpen(false);
               Alert.alert('确认删除', '仅删除本地评审记录，不影响云效上的 MR 与评论。', [
                 { text: '取消', style: 'cancel' },
-                { text: '确认删除', style: 'destructive', onPress: () => void onDelete() },
+                {
+                  text: '确认删除',
+                  style: 'destructive',
+                  onPress: () => {
+                    if (!online || submitting) return;
+                    void onDelete();
+                  },
+                },
               ]);
             }}
           />

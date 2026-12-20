@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -363,6 +363,15 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   const [submitting, setSubmitting] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<CRFilterKey>('all');
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const counts = useMemo(
     () => ({
@@ -392,17 +401,21 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
 
   const handleTrigger = async () => {
     const raw = mrInput.trim();
-    if (!raw || submitting) return;
+    if (!raw || !online || submitting || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       await onTriggerManual(raw);
+      if (!mountedRef.current) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       setMrInput('');
       setTriggerOpen(false);
     } catch (e) {
+      if (!mountedRef.current) return;
       Alert.alert('发起评审失败', e instanceof Error ? e.message : String(e));
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -527,7 +540,10 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={onSync}
+            onRefresh={() => {
+              if (!online || refreshing) return;
+              onSync();
+            }}
             tintColor={theme.accent}
             colors={[theme.accent]}
             progressBackgroundColor={theme.glassBgStrong}
@@ -589,7 +605,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
             size="lg"
             icon="sparkles-outline"
             label={submitting ? '正在发起…' : '开始 AI 代码评审'}
-            disabled={!mrInput.trim() || submitting}
+            disabled={!online || !mrInput.trim() || submitting}
             onPress={() => void handleTrigger()}
           />
         </View>

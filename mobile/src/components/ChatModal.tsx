@@ -514,6 +514,8 @@ function ChatModalInner({
   const detailReqSeqRef = useRef(0);
   const listReqSeqRef = useRef(0);
   const sendingRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const msgActionInFlightRef = useRef(false);
   const queueOpInFlightRef = useRef(false);
   const refSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refSearchSeqRef = useRef(0);
@@ -666,13 +668,18 @@ function ChatModalInner({
       if ('includeWorkspaceCtx' in patch) setDraftIncludeCtx(Boolean(patch.includeWorkspaceCtx));
       return;
     }
+    if (!online || msgActionInFlightRef.current) return;
+    msgActionInFlightRef.current = true;
     try {
       const updated = await callbacksRef.current.onUpdateSession({ id: activeId, ...patch });
       if (!mountedRef.current) return;
       setSessions(prev => prev.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
       setDetail(prev => (prev && prev.session.id === updated.id ? { ...prev, session: { ...prev.session, ...updated } } : prev));
     } catch (e) {
+      if (!mountedRef.current) return;
       Alert.alert('更新失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      msgActionInFlightRef.current = false;
     }
   };
 
@@ -874,15 +881,18 @@ function ChatModalInner({
 
   const handleStop = async () => {
     const cur = activeIdRef.current;
-    if (!cur || stopping) return;
+    if (!cur || !online || stopping || stoppingRef.current) return;
+    stoppingRef.current = true;
     setStopping(true);
     try {
       await callbacksRef.current.onStopTurn(cur);
       if (!mountedRef.current) return;
       setDetail(prev => (prev && prev.session.id === cur ? { ...prev, running: false, session: { ...prev.session, running: false } } : prev));
     } catch (e) {
+      if (!mountedRef.current) return;
       Alert.alert('停止失败', e instanceof Error ? e.message : String(e));
     } finally {
+      stoppingRef.current = false;
       if (mountedRef.current) setStopping(false);
     }
   };
@@ -906,6 +916,7 @@ function ChatModalInner({
         },
       ]);
     } catch (e) {
+      if (!mountedRef.current) return;
       Alert.alert('选择图片失败', e instanceof Error ? e.message : String(e));
     }
   };
@@ -939,9 +950,11 @@ function ChatModalInner({
   const handleConvertTask = useCallback(
     async (msgId: string) => {
       const cur = activeIdRef.current;
-      if (!cur) return;
+      if (!cur || !online || msgActionInFlightRef.current) return;
+      msgActionInFlightRef.current = true;
       try {
         const res = await callbacksRef.current.onConvertToTask(cur, msgId);
+        if (!mountedRef.current) return;
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         Alert.alert('已转为本地任务', '已添加到待派发列表中。', [
           { text: '留在对话', style: 'cancel' },
@@ -950,25 +963,31 @@ function ChatModalInner({
             : []),
         ]);
       } catch (e) {
+        if (!mountedRef.current) return;
         Alert.alert('转换失败', e instanceof Error ? e.message : String(e));
+      } finally {
+        msgActionInFlightRef.current = false;
       }
     },
-    [onClose, onJumpToTask],
+    [online, onClose, onJumpToTask],
   );
 
   const handleRegenerate = useCallback(async (msgId: string) => {
     const cur = activeIdRef.current;
-    if (!cur || !callbacksRef.current.onRegenerateMessage) return;
+    if (!cur || !online || !callbacksRef.current.onRegenerateMessage || msgActionInFlightRef.current) return;
+    msgActionInFlightRef.current = true;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
       await callbacksRef.current.onRegenerateMessage(cur, msgId);
-      if (mountedRef.current) {
-        await fetchDetailSafe(cur);
-      }
+      if (!mountedRef.current) return;
+      await fetchDetailSafe(cur);
     } catch (e) {
+      if (!mountedRef.current) return;
       Alert.alert('重新生成失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      msgActionInFlightRef.current = false;
     }
-  }, [fetchDetailSafe]);
+  }, [online, fetchDetailSafe]);
 
   const handleConvertAuto = useCallback(
     (seed: string) => {
@@ -1013,14 +1032,18 @@ function ChatModalInner({
   const handleCommitRename = async (sessId: string) => {
     const nextTitle = renameText.trim();
     setRenamingId('');
-    if (!nextTitle) return;
+    if (!nextTitle || !online || msgActionInFlightRef.current) return;
+    msgActionInFlightRef.current = true;
     try {
       const updated = await callbacksRef.current.onUpdateSession({ id: sessId, title: nextTitle });
       if (!mountedRef.current) return;
       setSessions(prev => prev.map(s => (s.id === updated.id ? { ...s, ...updated } : s)));
       setDetail(prev => (prev && prev.session.id === updated.id ? { ...prev, session: { ...prev.session, ...updated } } : prev));
     } catch (e) {
+      if (!mountedRef.current) return;
       Alert.alert('重命名失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      msgActionInFlightRef.current = false;
     }
   };
 

@@ -2,10 +2,12 @@ package desktop
 
 import (
 	"log"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/egoist/mygo"
 )
@@ -235,6 +237,317 @@ func (c *Controller) rollbackWidgetLightboxOpenLocked() {
 	c.widgetLightboxOpen = false
 	c.widgetLightboxMax = false
 	c.widgetLightboxPayload = nil
+}
+
+// widgetCompanionGens holds monotonic open/close generation counters for the companion windows
+// that do not have a dedicated field on Controller (widgetDispatchGen already lives on Controller).
+// All field accesses are serialized by the owning Controller's widgetMu.
+type widgetCompanionGens struct {
+	detail   uint64
+	create   uint64
+	lightbox uint64
+}
+
+var (
+	widgetCompanionGensMu sync.Mutex
+	widgetCompanionGensBy = make(map[weak.Pointer[Controller]]*widgetCompanionGens)
+)
+
+func (c *Controller) companionGensLocked() *widgetCompanionGens {
+	wp := weak.Make(c)
+	widgetCompanionGensMu.Lock()
+	g, ok := widgetCompanionGensBy[wp]
+	if !ok {
+		g = &widgetCompanionGens{}
+		widgetCompanionGensBy[wp] = g
+		runtime.AddCleanup(c, func(key weak.Pointer[Controller]) {
+			widgetCompanionGensMu.Lock()
+			delete(widgetCompanionGensBy, key)
+			widgetCompanionGensMu.Unlock()
+		}, wp)
+	}
+	widgetCompanionGensMu.Unlock()
+	return g
+}
+
+func (c *Controller) widgetDetailGenLocked() uint64 { return c.companionGensLocked().detail }
+
+func (c *Controller) bumpWidgetDetailGenLocked() uint64 {
+	g := c.companionGensLocked()
+	g.detail++
+	return g.detail
+}
+
+func (c *Controller) widgetCreateGenLocked() uint64 { return c.companionGensLocked().create }
+
+func (c *Controller) bumpWidgetCreateGenLocked() uint64 {
+	g := c.companionGensLocked()
+	g.create++
+	return g.create
+}
+
+func (c *Controller) widgetLightboxGenLocked() uint64 { return c.companionGensLocked().lightbox }
+
+func (c *Controller) bumpWidgetLightboxGenLocked() uint64 {
+	g := c.companionGensLocked()
+	g.lightbox++
+	return g.lightbox
+}
+
+func (c *Controller) beginWidgetDetailOpen(taskID string) (gen uint64, wasOpen bool) {
+	c.widgetMu.Lock()
+	wasOpen = c.widgetDetailOpen
+	gen = c.bumpWidgetDetailGenLocked()
+	c.widgetDetailOpen = true
+	c.widgetDetailOpenFlag.Store(true)
+	c.widgetDetailTaskID = taskID
+	c.widgetSuppressUntil = time.Now().Add(350 * time.Millisecond)
+	c.widgetMu.Unlock()
+	return gen, wasOpen
+}
+
+func (c *Controller) canCommitWidgetDetailOpen(gen uint64) (stillValid, shouldHide, ready bool, curOpts WidgetOptions) {
+	c.widgetMu.Lock()
+	stillValid = c.widgetDetailOpen && c.widgetDetailGenLocked() == gen
+	shouldHide = !c.widgetDetailOpen
+	ready = c.widgetDetailReady
+	curOpts = c.widgetCfg
+	c.widgetMu.Unlock()
+	return stillValid, shouldHide, ready, curOpts
+}
+
+func (c *Controller) commitWidgetDetailOpen(gen uint64, onHide func(), onCommit func(ready bool, curOpts WidgetOptions)) bool {
+	stillValid, shouldHide, ready, curOpts := c.canCommitWidgetDetailOpen(gen)
+	if !stillValid {
+		if shouldHide && onHide != nil {
+			onHide()
+		}
+		return false
+	}
+	if onCommit != nil {
+		onCommit(ready, curOpts)
+	}
+	return true
+}
+
+func (c *Controller) rollbackWidgetDetailOpen(gen uint64) {
+	c.widgetMu.Lock()
+	if c.widgetDetailGenLocked() == gen {
+		c.widgetDetailOpen = false
+		c.widgetDetailOpenFlag.Store(false)
+		c.widgetDetailTaskID = ""
+	}
+	c.widgetMu.Unlock()
+}
+
+func (c *Controller) beginWidgetDetailClose() (closeGen uint64, wasOpen bool) {
+	c.widgetMu.Lock()
+	wasOpen = c.widgetDetailOpen
+	closeGen = c.bumpWidgetDetailGenLocked()
+	c.widgetDetailOpen = false
+	c.widgetDetailOpenFlag.Store(false)
+	c.widgetDetailTaskID = ""
+	c.widgetMu.Unlock()
+	return closeGen, wasOpen
+}
+
+func (c *Controller) canCommitWidgetDetailClose(closeGen uint64) bool {
+	c.widgetMu.Lock()
+	stillClosed := !c.widgetDetailOpen && c.widgetDetailGenLocked() == closeGen
+	c.widgetMu.Unlock()
+	return stillClosed
+}
+
+func (c *Controller) commitWidgetDetailClose(closeGen uint64, onClose func()) bool {
+	if !c.canCommitWidgetDetailClose(closeGen) {
+		return false
+	}
+	if onClose != nil {
+		onClose()
+	}
+	return true
+}
+
+func (c *Controller) beginWidgetCreateOpen(payload map[string]any) (gen uint64, wasOpen bool) {
+	c.widgetMu.Lock()
+	wasOpen = c.widgetCreateOpen
+	gen = c.bumpWidgetCreateGenLocked()
+	c.widgetCreateOpen = true
+	c.widgetCreateMax = false
+	c.widgetCreatePayload = payload
+	c.widgetMu.Unlock()
+	return gen, wasOpen
+}
+
+func (c *Controller) canCommitWidgetCreateOpen(gen uint64) (stillValid, shouldHide, ready bool, curOpts WidgetOptions) {
+	c.widgetMu.Lock()
+	stillValid = c.widgetCreateOpen && c.widgetCreateGenLocked() == gen
+	shouldHide = !c.widgetCreateOpen
+	ready = c.widgetCreateReady
+	curOpts = c.widgetCfg
+	c.widgetMu.Unlock()
+	return stillValid, shouldHide, ready, curOpts
+}
+
+func (c *Controller) commitWidgetCreateOpen(gen uint64, onHide func(), onCommit func(ready bool, curOpts WidgetOptions)) bool {
+	stillValid, shouldHide, ready, curOpts := c.canCommitWidgetCreateOpen(gen)
+	if !stillValid {
+		if shouldHide && onHide != nil {
+			onHide()
+		}
+		return false
+	}
+	if onCommit != nil {
+		onCommit(ready, curOpts)
+	}
+	return true
+}
+
+func (c *Controller) rollbackWidgetCreateOpen(gen uint64) {
+	c.widgetMu.Lock()
+	if c.widgetCreateGenLocked() == gen {
+		c.rollbackWidgetCreateOpenLocked()
+	}
+	c.widgetMu.Unlock()
+}
+
+func (c *Controller) beginWidgetCreateClose() (closeGen uint64, wasOpen, wasMax bool) {
+	c.widgetMu.Lock()
+	wasOpen = c.widgetCreateOpen
+	wasMax = c.widgetCreateMax
+	closeGen = c.bumpWidgetCreateGenLocked()
+	c.widgetCreateOpen = false
+	c.widgetCreateMax = false
+	c.widgetCreatePayload = nil
+	c.widgetMu.Unlock()
+	return closeGen, wasOpen, wasMax
+}
+
+func (c *Controller) canCommitWidgetCreateClose(closeGen uint64) bool {
+	c.widgetMu.Lock()
+	stillClosed := !c.widgetCreateOpen && c.widgetCreateGenLocked() == closeGen
+	c.widgetMu.Unlock()
+	return stillClosed
+}
+
+func (c *Controller) commitWidgetCreateClose(closeGen uint64, onClose func()) bool {
+	if !c.canCommitWidgetCreateClose(closeGen) {
+		return false
+	}
+	if onClose != nil {
+		onClose()
+	}
+	return true
+}
+
+func (c *Controller) beginWidgetLightboxOpen(payload map[string]any) (gen uint64, wasOpen bool) {
+	c.widgetMu.Lock()
+	wasOpen = c.widgetLightboxOpen
+	gen = c.bumpWidgetLightboxGenLocked()
+	c.widgetLightboxOpen = true
+	c.widgetLightboxMax = false
+	c.widgetLightboxPayload = payload
+	c.widgetMu.Unlock()
+	return gen, wasOpen
+}
+
+func (c *Controller) canCommitWidgetLightboxOpen(gen uint64) (stillValid, shouldHide, ready bool) {
+	c.widgetMu.Lock()
+	stillValid = c.widgetLightboxOpen && c.widgetLightboxGenLocked() == gen
+	shouldHide = !c.widgetLightboxOpen
+	ready = c.widgetLightboxReady
+	c.widgetMu.Unlock()
+	return stillValid, shouldHide, ready
+}
+
+func (c *Controller) commitWidgetLightboxOpen(gen uint64, onHide func(), onCommit func(ready bool)) bool {
+	stillValid, shouldHide, ready := c.canCommitWidgetLightboxOpen(gen)
+	if !stillValid {
+		if shouldHide && onHide != nil {
+			onHide()
+		}
+		return false
+	}
+	if onCommit != nil {
+		onCommit(ready)
+	}
+	return true
+}
+
+func (c *Controller) rollbackWidgetLightboxOpen(gen uint64) {
+	c.widgetMu.Lock()
+	if c.widgetLightboxGenLocked() == gen {
+		c.rollbackWidgetLightboxOpenLocked()
+	}
+	c.widgetMu.Unlock()
+}
+
+func (c *Controller) beginWidgetLightboxClose() (closeGen uint64) {
+	c.widgetMu.Lock()
+	closeGen = c.bumpWidgetLightboxGenLocked()
+	c.widgetLightboxOpen = false
+	c.widgetLightboxMax = false
+	c.widgetLightboxPayload = nil
+	c.widgetMu.Unlock()
+	return closeGen
+}
+
+func (c *Controller) canCommitWidgetLightboxClose(closeGen uint64) bool {
+	c.widgetMu.Lock()
+	stillClosed := !c.widgetLightboxOpen && c.widgetLightboxGenLocked() == closeGen
+	c.widgetMu.Unlock()
+	return stillClosed
+}
+
+func (c *Controller) commitWidgetLightboxClose(closeGen uint64, onClose func()) bool {
+	if !c.canCommitWidgetLightboxClose(closeGen) {
+		return false
+	}
+	if onClose != nil {
+		onClose()
+	}
+	return true
+}
+
+func (c *Controller) canCommitWidgetDispatchOpen(gen uint64) (stillValid, shouldHide, ready bool, cfgSnap WidgetOptions) {
+	c.widgetMu.Lock()
+	stillValid = c.widgetDispatchOpen && c.widgetDispatchGen == gen
+	shouldHide = !c.widgetDispatchOpen
+	ready = c.widgetDispatchReady
+	cfgSnap = c.widgetCfg
+	c.widgetMu.Unlock()
+	return stillValid, shouldHide, ready, cfgSnap
+}
+
+func (c *Controller) commitWidgetDispatchOpen(gen uint64, onHide func(), onCommit func(ready bool, cfgSnap WidgetOptions)) bool {
+	stillValid, shouldHide, ready, cfgSnap := c.canCommitWidgetDispatchOpen(gen)
+	if !stillValid {
+		if shouldHide && onHide != nil {
+			onHide()
+		}
+		return false
+	}
+	if onCommit != nil {
+		onCommit(ready, cfgSnap)
+	}
+	return true
+}
+
+func (c *Controller) canCommitWidgetDispatchClose(closeGen uint64) bool {
+	c.widgetMu.Lock()
+	stillClosed := !c.widgetDispatchOpen && c.widgetDispatchGen == closeGen
+	c.widgetMu.Unlock()
+	return stillClosed
+}
+
+func (c *Controller) commitWidgetDispatchClose(closeGen uint64, onClose func()) bool {
+	if !c.canCommitWidgetDispatchClose(closeGen) {
+		return false
+	}
+	if onClose != nil {
+		onClose()
+	}
+	return true
 }
 
 // CurrentWidgetBounds returns the latest known live bounds (and detail drawer width) of the desktop widget.
@@ -624,6 +937,7 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 		c.widgetMu.Lock()
 		c.widgetDetailReady = true
 		open := c.widgetDetailOpen
+		gen := c.widgetDetailGenLocked()
 		tid := c.widgetDetailTaskID
 		side := c.widgetDetailSide
 		c.widgetMu.Unlock()
@@ -634,7 +948,7 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 					return
 				}
 				c.widgetMu.Lock()
-				stillOpen := c.widgetDetailOpen && c.widgetDetailTaskID == tid
+				stillOpen := c.widgetDetailOpen && c.widgetDetailGenLocked() == gen && c.widgetDetailTaskID == tid
 				latestCfg := c.widgetCfg
 				c.widgetMu.Unlock()
 				if !stillOpen {
@@ -658,6 +972,7 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 		c.widgetDetailTrusted.Store(false)
 		c.widgetDetailOpenFlag.Store(false)
 		c.widgetMu.Lock()
+		c.bumpWidgetDetailGenLocked()
 		c.widgetDetailOpen = false
 		c.widgetDetailReady = false
 		c.widgetDetailTaskID = ""
@@ -685,10 +1000,17 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 	if c == nil || c.quitting.Load() || strings.TrimSpace(taskID) == "" {
 		return "right"
 	}
+	gen, wasOpen := c.beginWidgetDetailOpen(taskID)
 	sideCh := make(chan string, 1)
 	mygo.RunOnMain(func() {
+		stillValid, _, _, _ := c.canCommitWidgetDetailOpen(gen)
+		if !stillValid {
+			sideCh <- "right"
+			return
+		}
 		ww := c.widgetWin.Load()
 		if ww == nil || ww.IsDestroyed() {
+			c.rollbackWidgetDetailOpen(gen)
 			sideCh <- "right"
 			return
 		}
@@ -697,7 +1019,7 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 		c.widgetMu.Lock()
 		curOpts := c.widgetCfg
 		w := c.widgetDetailW
-		if existingWd := c.widgetDetailWin.Load(); existingWd != nil && !existingWd.IsDestroyed() && c.widgetDetailOpen {
+		if existingWd := c.widgetDetailWin.Load(); existingWd != nil && !existingWd.IsDestroyed() && wasOpen {
 			if curW := existingWd.Bounds().Width; curW >= 280 {
 				w = curW
 			}
@@ -712,7 +1034,7 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 			}
 		}
 		prefSide := ""
-		if c.widgetDetailOpen {
+		if wasOpen {
 			prefSide = c.widgetDetailSide
 		}
 		c.widgetMu.Unlock()
@@ -720,46 +1042,43 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 		target, side := computeDockedDetailBounds(mainRect, w, prefSide)
 
 		c.widgetMu.Lock()
-		wasOpen := c.widgetDetailOpen
-		c.widgetDetailOpen = true
-		c.widgetDetailOpenFlag.Store(true)
-		c.widgetDetailSide = side
-		c.widgetDetailW = target.Width
-		c.widgetDetailTaskID = taskID
-		c.widgetSuppressUntil = time.Now().Add(350 * time.Millisecond)
-		ready := c.widgetDetailReady
-		c.widgetMu.Unlock()
-
-		wd := c.ensureWidgetDetailWindowMain(target, curOpts)
-		if wd == nil || wd.IsDestroyed() {
-			c.widgetMu.Lock()
-			c.widgetDetailOpen = false
-			c.widgetDetailOpenFlag.Store(false)
-			c.widgetDetailTaskID = ""
+		if !c.widgetDetailOpen || c.widgetDetailGenLocked() != gen {
 			c.widgetMu.Unlock()
 			sideCh <- side
 			return
 		}
-		c.widgetMu.Lock()
-		ready = c.widgetDetailReady
+		c.widgetDetailSide = side
+		c.widgetDetailW = target.Width
+		c.widgetSuppressUntil = time.Now().Add(350 * time.Millisecond)
 		c.widgetMu.Unlock()
-		if !wasOpen || wd.Bounds() != target {
-			wd.SetBounds(target)
-		}
-		wd.SetResizable(!curOpts.Locked)
-		wd.SetMovable(!curOpts.Locked)
 
-		if ready || wasOpen {
-			if !wasOpen {
-				wd.ShowInactive()
-				applyWidgetNativeStyle(wd, curOpts.PinMode)
-			}
-			_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:config", Payload: curOpts})
-			_ = appEvent.Emit(wd, AppEventPayload{
-				Event:   "widget:detail-open",
-				Payload: map[string]any{"taskId": taskID, "side": side},
-			})
+		wd := c.ensureWidgetDetailWindowMain(target, curOpts)
+		if wd == nil || wd.IsDestroyed() {
+			c.rollbackWidgetDetailOpen(gen)
+			sideCh <- side
+			return
 		}
+		c.commitWidgetDetailOpen(gen, func() {
+			wd.Hide()
+		}, func(ready bool, latestOpts WidgetOptions) {
+			if !wasOpen || wd.Bounds() != target {
+				wd.SetBounds(target)
+			}
+			wd.SetResizable(!latestOpts.Locked)
+			wd.SetMovable(!latestOpts.Locked)
+
+			if ready || wasOpen {
+				if !wasOpen {
+					wd.ShowInactive()
+					applyWidgetNativeStyle(wd, latestOpts.PinMode)
+				}
+				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:config", Payload: latestOpts})
+				_ = appEvent.Emit(wd, AppEventPayload{
+					Event:   "widget:detail-open",
+					Payload: map[string]any{"taskId": taskID, "side": side},
+				})
+			}
+		})
 		sideCh <- side
 	})
 
@@ -776,40 +1095,37 @@ func (c *Controller) CloseWidgetDetail() {
 	if c == nil {
 		return
 	}
-	c.widgetMu.Lock()
-	wasOpen := c.widgetDetailOpen
-	c.widgetDetailOpen = false
-	c.widgetDetailOpenFlag.Store(false)
-	c.widgetDetailTaskID = ""
-	c.widgetMu.Unlock()
+	closeGen, wasOpen := c.beginWidgetDetailClose()
 	if !wasOpen {
 		return
 	}
 	mygo.RunOnMain(func() {
-		if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() {
-			b := wd.Bounds()
-			if b.Width >= 280 && b.Width <= 960 {
-				c.widgetMu.Lock()
-				c.widgetDetailW = b.Width
-				c.widgetCfg.DrawerWidth = b.Width
-				if c.widgetDetailBoundTmr != nil {
-					c.widgetDetailBoundTmr.Stop()
-					c.widgetDetailBoundTmr = nil
+		c.commitWidgetDetailClose(closeGen, func() {
+			if wd := c.widgetDetailWin.Load(); wd != nil && !wd.IsDestroyed() {
+				b := wd.Bounds()
+				if b.Width >= 280 && b.Width <= 960 {
+					c.widgetMu.Lock()
+					c.widgetDetailW = b.Width
+					c.widgetCfg.DrawerWidth = b.Width
+					if c.widgetDetailBoundTmr != nil {
+						c.widgetDetailBoundTmr.Stop()
+						c.widgetDetailBoundTmr = nil
+					}
+					cb := c.onWidgetDetailWidth
+					c.widgetMu.Unlock()
+					if cb != nil {
+						go cb(b.Width)
+					}
 				}
-				cb := c.onWidgetDetailWidth
-				c.widgetMu.Unlock()
-				if cb != nil {
-					go cb(b.Width)
+				wd.Hide()
+				if c.widgetDetailTrusted.Load() {
+					_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:detail-closed", Payload: nil})
 				}
 			}
-			wd.Hide()
-			if c.widgetDetailTrusted.Load() {
-				_ = appEvent.Emit(wd, AppEventPayload{Event: "widget:detail-closed", Payload: nil})
+			if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && c.widgetTrusted.Load() {
+				_ = appEvent.Emit(ww, AppEventPayload{Event: "widget:detail-closed", Payload: nil})
 			}
-		}
-		if ww := c.widgetWin.Load(); ww != nil && !ww.IsDestroyed() && c.widgetTrusted.Load() {
-			_ = appEvent.Emit(ww, AppEventPayload{Event: "widget:detail-closed", Payload: nil})
-		}
+		})
 	})
 }
 
@@ -958,6 +1274,7 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 		c.widgetMu.Lock()
 		c.widgetCreateReady = true
 		open := c.widgetCreateOpen
+		gen := c.widgetCreateGenLocked()
 		c.widgetMu.Unlock()
 		if open && !wc.IsDestroyed() {
 			mygo.RunOnMain(func() {
@@ -965,10 +1282,12 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 					return
 				}
 				c.widgetMu.Lock()
-				stillOpen := c.widgetCreateOpen
+				stillOpen := c.widgetCreateOpen && c.widgetCreateGenLocked() == gen
 				cfgSnap := c.widgetCfg
 				payload := c.widgetCreatePayload
-				c.widgetCreatePayload = nil
+				if stillOpen {
+					c.widgetCreatePayload = nil
+				}
 				c.widgetMu.Unlock()
 				if !stillOpen {
 					return
@@ -988,6 +1307,7 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 		}
 		c.widgetCreateTrusted.Store(false)
 		c.widgetMu.Lock()
+		c.bumpWidgetCreateGenLocked()
 		c.widgetCreateOpen = false
 		c.widgetCreateReady = false
 		c.widgetCreateMax = false
@@ -1018,41 +1338,52 @@ func (c *Controller) OpenWidgetCreate(payload map[string]any) {
 	if payload == nil {
 		payload = map[string]any{}
 	}
+	gen, wasOpen := c.beginWidgetCreateOpen(payload)
 	mygo.RunOnMain(func() {
+		stillValid, _, _, _ := c.canCommitWidgetCreateOpen(gen)
+		if !stillValid {
+			return
+		}
 		bounds, _ := c.computeCreateBounds()
 		c.widgetMu.Lock()
-		wasOpen := c.widgetCreateOpen
-		ready := c.widgetCreateReady
-		c.widgetCreateOpen = true
-		c.widgetCreateMax = false
+		if !c.widgetCreateOpen || c.widgetCreateGenLocked() != gen {
+			c.widgetMu.Unlock()
+			return
+		}
 		c.widgetCreateRestore = bounds
-		c.widgetCreatePayload = payload
 		c.widgetMu.Unlock()
 
 		wc := c.ensureWidgetCreateWindowMain(bounds)
 		if wc == nil || wc.IsDestroyed() {
-			c.widgetMu.Lock()
-			c.rollbackWidgetCreateOpenLocked()
-			c.widgetMu.Unlock()
+			c.rollbackWidgetCreateOpen(gen)
 			return
 		}
-		c.widgetMu.Lock()
-		ready = c.widgetCreateReady
-		c.widgetMu.Unlock()
-		if !wasOpen {
-			wc.SetBounds(bounds)
-		}
-		if ready || wasOpen {
-			c.widgetMu.Lock()
-			cfgSnap := c.widgetCfg
-			c.widgetCreatePayload = nil
-			c.widgetMu.Unlock()
-			wc.Show()
-			wc.Focus()
-			applyWidgetNativeStyle(wc, "topmost")
-			_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
-			_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:create-open", Payload: payload})
-		}
+		c.commitWidgetCreateOpen(gen, func() {
+			wc.Hide()
+		}, func(ready bool, cfgSnap WidgetOptions) {
+			if !wasOpen {
+				wc.SetBounds(bounds)
+			}
+			if ready || wasOpen {
+				c.widgetMu.Lock()
+				if !c.widgetCreateOpen || c.widgetCreateGenLocked() != gen {
+					shouldHide := !c.widgetCreateOpen
+					c.widgetMu.Unlock()
+					if shouldHide {
+						wc.Hide()
+					}
+					return
+				}
+				cfgSnap = c.widgetCfg
+				c.widgetCreatePayload = nil
+				c.widgetMu.Unlock()
+				wc.Show()
+				wc.Focus()
+				applyWidgetNativeStyle(wc, "topmost")
+				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
+				_ = appEvent.Emit(wc, AppEventPayload{Event: "widget:create-open", Payload: payload})
+			}
+		})
 	})
 }
 
@@ -1061,39 +1392,29 @@ func (c *Controller) CloseWidgetCreate() {
 	if c == nil {
 		return
 	}
-	c.widgetMu.Lock()
-	wasOpen := c.widgetCreateOpen
-	wasMax := c.widgetCreateMax
-	c.widgetCreateOpen = false
-	c.widgetCreateMax = false
-	c.widgetCreatePayload = nil
-	c.widgetMu.Unlock()
+	closeGen, wasOpen, wasMax := c.beginWidgetCreateClose()
 	mygo.RunOnMain(func() {
-		c.widgetMu.Lock()
-		stillClosed := !c.widgetCreateOpen
-		c.widgetMu.Unlock()
-		if !stillClosed {
-			return
-		}
-		if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() {
-			if wasOpen && !wasMax {
-				b := wc.Bounds()
-				if b.Width >= 480 && b.Height >= 420 {
-					c.widgetMu.Lock()
-					c.recordWidgetCreateBoundsLocked(b.X, b.Y, b.Width, b.Height)
-					if c.widgetCreateBoundTmr != nil {
-						c.widgetCreateBoundTmr.Stop()
-						c.widgetCreateBoundTmr = nil
-					}
-					cb := c.onWidgetCreateBounds
-					c.widgetMu.Unlock()
-					if cb != nil {
-						go cb(b.X, b.Y, b.Width, b.Height)
+		c.commitWidgetCreateClose(closeGen, func() {
+			if wc := c.widgetCreateWin.Load(); wc != nil && !wc.IsDestroyed() {
+				if wasOpen && !wasMax {
+					b := wc.Bounds()
+					if b.Width >= 480 && b.Height >= 420 {
+						c.widgetMu.Lock()
+						c.recordWidgetCreateBoundsLocked(b.X, b.Y, b.Width, b.Height)
+						if c.widgetCreateBoundTmr != nil {
+							c.widgetCreateBoundTmr.Stop()
+							c.widgetCreateBoundTmr = nil
+						}
+						cb := c.onWidgetCreateBounds
+						c.widgetMu.Unlock()
+						if cb != nil {
+							go cb(b.X, b.Y, b.Width, b.Height)
+						}
 					}
 				}
+				wc.Hide()
 			}
-			wc.Hide()
-		}
+		})
 	})
 }
 
@@ -1266,6 +1587,7 @@ func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo
 		c.widgetMu.Lock()
 		c.widgetLightboxReady = true
 		open := c.widgetLightboxOpen
+		gen := c.widgetLightboxGenLocked()
 		c.widgetMu.Unlock()
 		if open && !wl.IsDestroyed() {
 			mygo.RunOnMain(func() {
@@ -1273,7 +1595,7 @@ func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo
 					return
 				}
 				c.widgetMu.Lock()
-				stillOpen := c.widgetLightboxOpen
+				stillOpen := c.widgetLightboxOpen && c.widgetLightboxGenLocked() == gen
 				payload := c.widgetLightboxPayload
 				c.widgetMu.Unlock()
 				if !stillOpen || payload == nil {
@@ -1293,6 +1615,7 @@ func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo
 		}
 		c.widgetLightboxTrusted.Store(false)
 		c.widgetMu.Lock()
+		c.bumpWidgetLightboxGenLocked()
 		c.widgetLightboxOpen = false
 		c.widgetLightboxReady = false
 		c.widgetLightboxMax = false
@@ -1320,36 +1643,39 @@ func (c *Controller) OpenWidgetLightbox(payload map[string]any) {
 	if c == nil || c.quitting.Load() || payload == nil {
 		return
 	}
+	gen, wasOpen := c.beginWidgetLightboxOpen(payload)
 	mygo.RunOnMain(func() {
+		stillValid, _, _ := c.canCommitWidgetLightboxOpen(gen)
+		if !stillValid {
+			return
+		}
 		bounds, _ := c.computeLightboxBounds()
 		c.widgetMu.Lock()
-		wasOpen := c.widgetLightboxOpen
-		ready := c.widgetLightboxReady
-		c.widgetLightboxOpen = true
-		c.widgetLightboxMax = false
+		if !c.widgetLightboxOpen || c.widgetLightboxGenLocked() != gen {
+			c.widgetMu.Unlock()
+			return
+		}
 		c.widgetLightboxRestore = bounds
-		c.widgetLightboxPayload = payload
 		c.widgetMu.Unlock()
 
 		wl := c.ensureWidgetLightboxWindowMain(bounds)
 		if wl == nil || wl.IsDestroyed() {
-			c.widgetMu.Lock()
-			c.rollbackWidgetLightboxOpenLocked()
-			c.widgetMu.Unlock()
+			c.rollbackWidgetLightboxOpen(gen)
 			return
 		}
-		c.widgetMu.Lock()
-		ready = c.widgetLightboxReady
-		c.widgetMu.Unlock()
-		if !wasOpen {
-			wl.SetBounds(bounds)
-		}
-		if ready || wasOpen {
-			wl.Show()
-			wl.Focus()
-			applyWidgetNativeStyle(wl, "topmost")
-			_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-open", Payload: payload})
-		}
+		c.commitWidgetLightboxOpen(gen, func() {
+			wl.Hide()
+		}, func(ready bool) {
+			if !wasOpen {
+				wl.SetBounds(bounds)
+			}
+			if ready || wasOpen {
+				wl.Show()
+				wl.Focus()
+				applyWidgetNativeStyle(wl, "topmost")
+				_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-open", Payload: payload})
+			}
+		})
 	})
 }
 
@@ -1358,18 +1684,16 @@ func (c *Controller) CloseWidgetLightbox() {
 	if c == nil {
 		return
 	}
-	c.widgetMu.Lock()
-	c.widgetLightboxOpen = false
-	c.widgetLightboxMax = false
-	c.widgetLightboxPayload = nil
-	c.widgetMu.Unlock()
+	closeGen := c.beginWidgetLightboxClose()
 	mygo.RunOnMain(func() {
-		if wl := c.widgetLightboxWin.Load(); wl != nil && !wl.IsDestroyed() {
-			wl.Hide()
-			if c.widgetLightboxTrusted.Load() {
-				_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-closed", Payload: nil})
+		c.commitWidgetLightboxClose(closeGen, func() {
+			if wl := c.widgetLightboxWin.Load(); wl != nil && !wl.IsDestroyed() {
+				wl.Hide()
+				if c.widgetLightboxTrusted.Load() {
+					_ = appEvent.Emit(wl, AppEventPayload{Event: "widget:lightbox-closed", Payload: nil})
+				}
 			}
-		}
+		})
 	})
 }
 
@@ -1831,11 +2155,7 @@ func (c *Controller) OpenWidgetDispatch(seq uint64, payload map[string]any, stat
 	c.widgetMu.Unlock()
 
 	mygo.RunOnMain(func() {
-		c.widgetMu.Lock()
-		stillValid := c.widgetDispatchOpen && c.widgetDispatchGen == gen
-		ready := c.widgetDispatchReady
-		cfgSnap := c.widgetCfg
-		c.widgetMu.Unlock()
+		stillValid, _, _, _ := c.canCommitWidgetDispatchOpen(gen)
 		if !stillValid {
 			return
 		}
@@ -1858,27 +2178,37 @@ func (c *Controller) OpenWidgetDispatch(seq uint64, payload map[string]any, stat
 			c.widgetMu.Unlock()
 			return
 		}
-		wdp.SetResizable(false)
-		wdp.SetBounds(bounds)
-		c.widgetMu.Lock()
-		ready = c.widgetDispatchReady
-		c.widgetMu.Unlock()
-		if ready {
-			showWidgetDispatchNative(wdp, noActivate)
-			rc, ok := getWindowPhysicalRectMain(wdp)
-			c.widgetMu.Lock()
-			if c.widgetDispatchGen == gen {
-				c.widgetDispatchPhysRect = rc
-				c.widgetDispatchPhysValid = ok
-				c.widgetDispatchPayload = nil
+		c.commitWidgetDispatchOpen(gen, func() {
+			wdp.Hide()
+		}, func(ready bool, latestCfg WidgetOptions) {
+			wdp.SetResizable(false)
+			wdp.SetBounds(bounds)
+			if ready {
+				showWidgetDispatchNative(wdp, noActivate)
+				rc, ok := getWindowPhysicalRectMain(wdp)
+				c.widgetMu.Lock()
+				stillSame := c.widgetDispatchOpen && c.widgetDispatchGen == gen
+				if stillSame {
+					c.widgetDispatchPhysRect = rc
+					c.widgetDispatchPhysValid = ok
+					c.widgetDispatchPayload = nil
+				}
+				c.widgetMu.Unlock()
+				if !stillSame {
+					return
+				}
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: latestCfg})
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-open", Payload: payload})
 			}
-			c.widgetMu.Unlock()
-			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
-			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-open", Payload: payload})
-		}
-		if stopCh != nil {
-			go c.startWidgetDispatchDragTracker(gen, stopCh)
-		}
+			if stopCh != nil {
+				c.widgetMu.Lock()
+				canTrack := c.widgetDispatchOpen && c.widgetDispatchGen == gen && c.widgetDispatchStopCh == stopCh
+				c.widgetMu.Unlock()
+				if canTrack {
+					go c.startWidgetDispatchDragTracker(gen, stopCh)
+				}
+			}
+		})
 	})
 }
 
@@ -1930,10 +2260,7 @@ func (c *Controller) closeWidgetDispatchLocked() uint64 {
 
 func (c *Controller) hideWidgetDispatchOnMain(closeGen uint64, wasPreflight bool) {
 	mygo.RunOnMain(func() {
-		c.widgetMu.Lock()
-		stillClosed := !c.widgetDispatchOpen && c.widgetDispatchGen == closeGen
-		c.widgetMu.Unlock()
-		if !stillClosed {
+		if !c.canCommitWidgetDispatchClose(closeGen) {
 			return
 		}
 		if wdp := c.widgetDispatchWin.Load(); wdp != nil && !wdp.IsDestroyed() {
@@ -2132,10 +2459,7 @@ func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any)
 	c.widgetMu.Unlock()
 
 	mygo.RunOnMain(func() {
-		c.widgetMu.Lock()
-		stillValid := c.widgetDispatchOpen && c.widgetDispatchGen == gen
-		cfgSnap := c.widgetCfg
-		c.widgetMu.Unlock()
+		stillValid, _, _, _ := c.canCommitWidgetDispatchOpen(gen)
 		if !stillValid {
 			return
 		}
@@ -2154,23 +2478,38 @@ func (c *Controller) TransitionWidgetDispatchToPreflight(payload map[string]any)
 			c.widgetMu.Unlock()
 			return
 		}
-		c.widgetMu.Lock()
-		c.widgetDispatchRestore = bounds
-		c.widgetSuppressUntil = time.Now().Add(220 * time.Millisecond)
-		ready := c.widgetDispatchReady
-		c.widgetMu.Unlock()
-		wdp.SetResizable(true)
-		wdp.SetBounds(bounds)
-		if ready {
+		c.commitWidgetDispatchOpen(gen, func() {
+			wdp.Hide()
+		}, func(ready bool, latestCfg WidgetOptions) {
 			c.widgetMu.Lock()
-			if c.widgetDispatchGen == gen {
-				c.widgetDispatchPayload = nil
+			if !c.widgetDispatchOpen || c.widgetDispatchGen != gen {
+				shouldHide := !c.widgetDispatchOpen
+				c.widgetMu.Unlock()
+				if shouldHide {
+					wdp.Hide()
+				}
+				return
 			}
+			c.widgetDispatchRestore = bounds
+			c.widgetSuppressUntil = time.Now().Add(220 * time.Millisecond)
 			c.widgetMu.Unlock()
-			showWidgetDispatchNative(wdp, false)
-			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: cfgSnap})
-			_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-preflight", Payload: payload})
-		}
+			wdp.SetResizable(true)
+			wdp.SetBounds(bounds)
+			if ready {
+				c.widgetMu.Lock()
+				stillSame := c.widgetDispatchOpen && c.widgetDispatchGen == gen
+				if stillSame {
+					c.widgetDispatchPayload = nil
+				}
+				c.widgetMu.Unlock()
+				if !stillSame {
+					return
+				}
+				showWidgetDispatchNative(wdp, false)
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:config", Payload: latestCfg})
+				_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-preflight", Payload: payload})
+			}
+		})
 	})
 }
 
@@ -2678,14 +3017,17 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 				close(c.widgetDispatchStopCh)
 				c.widgetDispatchStopCh = nil
 			}
+			c.bumpWidgetCreateGenLocked()
 			c.widgetCreateOpen = false
 			c.widgetCreateReady = false
 			c.widgetCreateMax = false
 			c.widgetCreatePayload = nil
+			c.bumpWidgetLightboxGenLocked()
 			c.widgetLightboxOpen = false
 			c.widgetLightboxReady = false
 			c.widgetLightboxMax = false
 			c.widgetLightboxPayload = nil
+			c.bumpWidgetDetailGenLocked()
 			c.widgetDetailOpen = false
 			c.widgetDetailOpenFlag.Store(false)
 			c.widgetDetailReady = false
@@ -2784,14 +3126,17 @@ func (c *Controller) CloseWidget() {
 		c.flushWidgetGeometryMain(false)
 
 		c.widgetMu.Lock()
+		c.bumpWidgetDetailGenLocked()
 		c.widgetDetailOpen = false
 		c.widgetDetailOpenFlag.Store(false)
 		c.widgetDetailReady = false
 		c.widgetDetailTaskID = ""
+		c.bumpWidgetCreateGenLocked()
 		c.widgetCreateOpen = false
 		c.widgetCreateReady = false
 		c.widgetCreateMax = false
 		c.widgetCreatePayload = nil
+		c.bumpWidgetLightboxGenLocked()
 		c.widgetLightboxOpen = false
 		c.widgetLightboxReady = false
 		c.widgetLightboxMax = false

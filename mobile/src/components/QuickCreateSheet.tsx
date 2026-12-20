@@ -134,6 +134,7 @@ export function QuickCreateSheet({
   const mountedRef = useRef(true);
   const openSeqRef = useRef(0);
   const submittingRef = useRef(false);
+  const aiBusyRef = useRef(false);
   const wasVisibleRef = useRef(false);
   const targetHostIdRef = useRef(targetHostId);
   targetHostIdRef.current = targetHostId;
@@ -143,6 +144,7 @@ export function QuickCreateSheet({
     return () => {
       mountedRef.current = false;
       openSeqRef.current += 1;
+      aiBusyRef.current = false;
     };
   }, []);
 
@@ -150,6 +152,7 @@ export function QuickCreateSheet({
     if (!visible) {
       if (wasVisibleRef.current) {
         openSeqRef.current += 1;
+        aiBusyRef.current = false;
         setAiBusy(false);
       }
       wasVisibleRef.current = false;
@@ -158,6 +161,7 @@ export function QuickCreateSheet({
     if (wasVisibleRef.current) return;
     wasVisibleRef.current = true;
     openSeqRef.current += 1;
+    aiBusyRef.current = false;
     setAiBusy(false);
 
     const initHostId =
@@ -212,21 +216,25 @@ export function QuickCreateSheet({
   }, [customStartAt, customDue, effectiveDueYmd]);
 
   const handlePick = async () => {
+    const seq = openSeqRef.current;
     setErr('');
     try {
       const picked = await pickCompressedScreenshot();
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       if (picked) {
         setImages(prev => [...prev.slice(0, 7), picked]);
       }
     } catch (e) {
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       setErr(e instanceof Error ? e.message : String(e));
     }
   };
 
   const handleAiParse = async () => {
     const raw = [title.trim(), desc.trim()].filter(Boolean).join('\n');
-    if (!raw || aiBusy) return;
+    if (!raw || aiBusy || (typeof aiBusyRef !== 'undefined' && aiBusyRef.current)) return;
     const seq = openSeqRef.current;
+    if (typeof aiBusyRef !== 'undefined') aiBusyRef.current = true;
     setErr('');
     setAiBusy(true);
     setAiNote('AI 正在分析标题、时间与优先级…');
@@ -266,14 +274,18 @@ export function QuickCreateSheet({
       setAiNote('');
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      if (mountedRef.current && openSeqRef.current === seq) {
-        setAiBusy(false);
+      if (openSeqRef.current === seq) {
+        if (typeof aiBusyRef !== 'undefined') aiBusyRef.current = false;
+        if (mountedRef.current) {
+          setAiBusy(false);
+        }
       }
     }
   };
 
   const resetAndClose = () => {
     openSeqRef.current += 1;
+    if (typeof aiBusyRef !== 'undefined') aiBusyRef.current = false;
     setAiBusy(false);
     setTitle('');
     setDesc('');

@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS sync_tombstones (
 	deleted_at TEXT NOT NULL,
 	PRIMARY KEY (entity_type, sync_key)
 );
+CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted_at ON sync_tombstones(deleted_at);
 
 CREATE TABLE IF NOT EXISTS sync_space_meta (
 	id TEXT PRIMARY KEY,
@@ -573,6 +574,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_sync_key ON tasks(sync_key) WHERE sy
 CREATE UNIQUE INDEX IF NOT EXISTS idx_code_reviews_sync_key ON code_review_items(sync_key) WHERE sync_key != '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_automations_sync_key ON automations(sync_key) WHERE sync_key != '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_sync_key ON chat_sessions(sync_key) WHERE sync_key != '';
+CREATE INDEX IF NOT EXISTS idx_att_blobs_created ON task_attachments(created_at DESC) WHERE blob_sha256 != '';
 `
 	if _, err := s.db.ExecContext(ctx, idxDDL); err != nil {
 		return fmt.Errorf("store: create sync_key unique indexes: %w", err)
@@ -7555,11 +7557,14 @@ ON CONFLICT(id) DO UPDATE SET
 		if err != nil {
 			return false, err
 		}
+		blobSHA256s := extractChatMessageBlobSHA256s(msg.Attachments)
 		_, err = tx.ExecContext(ctx, `
-INSERT INTO chat_messages(id, session_id, created_at, payload_json)
-VALUES(?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json
-`, msg.ID, msg.SessionID, msg.CreatedAt.UTC().Format(chatSortTimeLayout), string(raw))
+INSERT INTO chat_messages(id, session_id, created_at, payload_json, blob_sha256s)
+VALUES(?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	payload_json = excluded.payload_json,
+	blob_sha256s = excluded.blob_sha256s
+`, msg.ID, msg.SessionID, msg.CreatedAt.UTC().Format(chatSortTimeLayout), string(raw), blobSHA256s)
 		return false, err
 
 	default:
@@ -9577,6 +9582,32 @@ func normalizeExplicitBlobHash(raw string) string {
 	return s
 }
 
+// extractChatMessageBlobSHA256s returns deduplicated, sorted, comma-joined normalized 64-hex
+// SHA-256 blob hashes extracted from chat message attachments.
+func extractChatMessageBlobSHA256s(attachments []domain.ChatAttachment) string {
+	if len(attachments) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(attachments))
+	hashes := make([]string, 0, len(attachments))
+	for _, att := range attachments {
+		norm := normalizeExplicitBlobHash(att.BlobSHA256)
+		if !isHex64(norm) {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		hashes = append(hashes, norm)
+	}
+	if len(hashes) == 0 {
+		return ""
+	}
+	sort.Strings(hashes)
+	return strings.Join(hashes, ",")
+}
+
 func extractSHA256FromToken(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -9742,20 +9773,21 @@ func (s *Store) ListReferencedBlobHashes(ctx context.Context) (map[string]bool, 
 		return nil, err
 	}
 
-	// 4. chat_messages (attachments[].blobSha256)
-	chatRows, err := s.rdb().QueryContext(ctx, `SELECT payload_json FROM chat_messages WHERE payload_json LIKE '%blobSha256%'`)
+	// 4. chat_messages (indexed blob_sha256s column; zero full-table LIKE scan, zero JSON unmarshal)
+	chatRows, err := s.rdb().QueryContext(ctx, `SELECT blob_sha256s FROM chat_messages WHERE blob_sha256s != ''`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list referenced chat message blobs: %w", err)
 	}
 	for chatRows.Next() {
-		var payloadJSON string
-		if sErr := chatRows.Scan(&payloadJSON); sErr != nil {
+		var blobCSV string
+		if sErr := chatRows.Scan(&blobCSV); sErr != nil {
 			_ = chatRows.Close()
 			return nil, fmt.Errorf("store: scan referenced chat message blobs: %w", sErr)
 		}
-		var parsed any
-		if json.Unmarshal([]byte(payloadJSON), &parsed) == nil {
-			collectBlobHashesFromJSONValue(parsed, refs)
+		for _, tok := range strings.Split(blobCSV, ",") {
+			if norm := normalizeExplicitBlobHash(tok); isHex64(norm) {
+				refs[norm] = true
+			}
 		}
 	}
 	_ = chatRows.Close()

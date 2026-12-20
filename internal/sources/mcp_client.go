@@ -567,9 +567,9 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	var bodyBytes []byte
 	if strings.Contains(ct, "text/event-stream") {
-		bodyBytes, err = readSSEData(resp.Body)
+		bodyBytes, err = readSSEData(io.LimitReader(resp.Body, maxMCPSSEBytes+1), id)
 	} else {
-		bodyBytes, err = io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		bodyBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxMCPSSEBytes))
 	}
 	if err != nil {
 		return nil, err
@@ -584,23 +584,132 @@ func (c *MCPClient) doRPC(ctx context.Context, method string, params any) (json.
 	return rpcResp.Result, nil
 }
 
-func readSSEData(r io.Reader) ([]byte, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	var lastData []byte
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "data:") {
-			d := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if d != "" && strings.HasPrefix(d, "{") {
-				lastData = []byte(d)
+const maxMCPSSEBytes = 8 * 1024 * 1024
+
+var errMCPSSELimitExceeded = errors.New("mcp sse stream exceeded 8 MiB limit")
+
+type sseLimitReader struct {
+	r        io.Reader
+	n        int64
+	limit    int64
+	exceeded bool
+}
+
+func (l *sseLimitReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, errMCPSSELimitExceeded
+	}
+	rem := l.limit - l.n + 1
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.r.Read(p)
+	l.n += int64(n)
+	if l.n > l.limit {
+		l.exceeded = true
+		return 0, errMCPSSELimitExceeded
+	}
+	return n, err
+}
+
+type sseRPCEnvelope struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Result json.RawMessage `json:"result"`
+	Error  json.RawMessage `json:"error"`
+}
+
+func isJSONPresentNonNull(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) > 0 && !bytes.Equal(b, []byte("null"))
+}
+
+func readSSEData(r io.Reader, expectedID int64) ([]byte, error) {
+	lr := &sseLimitReader{r: r, limit: maxMCPSSEBytes}
+	scanner := bufio.NewScanner(lr)
+	scanner.Buffer(make([]byte, 64*1024), maxMCPSSEBytes+1024)
+
+	var (
+		dataLines []string
+		matched   []byte
+		fallback  []byte
+		firstLine = true
+	)
+
+	flushEvent := func() {
+		if len(dataLines) == 0 {
+			return
+		}
+		raw := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if raw == "" || !strings.HasPrefix(raw, "{") {
+			return
+		}
+		var env sseRPCEnvelope
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			return
+		}
+		hasResult := len(bytes.TrimSpace(env.Result)) > 0
+		hasNonNullResult := isJSONPresentNonNull(env.Result)
+		hasError := isJSONPresentNonNull(env.Error)
+		// Ignore pure JSON-RPC notifications / server-initiated requests so trailing
+		// notifications/progress never clobber the actual RPC response.
+		if strings.TrimSpace(env.Method) != "" && !hasNonNullResult && !hasError {
+			return
+		}
+		payload := []byte(raw)
+		if expectedID != 0 {
+			var idVal int64
+			if isJSONPresentNonNull(env.ID) && json.Unmarshal(env.ID, &idVal) == nil && idVal == expectedID {
+				matched = payload
+				return
 			}
+			if hasResult || hasError {
+				fallback = payload
+			}
+			return
+		}
+		if hasResult || hasError {
+			matched = payload
+		} else if fallback == nil {
+			fallback = payload
 		}
 	}
-	if len(lastData) == 0 {
-		return nil, errors.New("mcp sse stream contained no json payload")
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		if line == "" {
+			flushEvent()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			if strings.HasPrefix(val, " ") {
+				val = val[1:]
+			}
+			dataLines = append(dataLines, val)
+		} else if line == "data" {
+			dataLines = append(dataLines, "")
+		}
 	}
-	return lastData, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	flushEvent()
+	if len(matched) > 0 {
+		return matched, nil
+	}
+	if len(fallback) > 0 {
+		return fallback, nil
+	}
+	return nil, errors.New("mcp sse stream contained no json payload")
 }
 
 func truncate(s string, max int) string {

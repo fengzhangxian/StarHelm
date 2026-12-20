@@ -275,6 +275,7 @@ CREATE TABLE IF NOT EXISTS writeback_ledger (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_writeback_task ON writeback_ledger(task_id);
+CREATE INDEX IF NOT EXISTS idx_writeback_created_at ON writeback_ledger(created_at);
 
 CREATE TABLE IF NOT EXISTS task_screens (
 	task_id TEXT PRIMARY KEY,
@@ -354,7 +355,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL,
 	created_at TEXT NOT NULL,
-	payload_json TEXT NOT NULL
+	payload_json TEXT NOT NULL,
+	blob_sha256s TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at DESC);
@@ -367,11 +369,97 @@ CREATE INDEX IF NOT EXISTS idx_connect_devices_upd ON connect_paired_devices(upd
 	if err := s.migrateSyncSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.migrateChatMessageBlobs(ctx); err != nil {
+		return err
+	}
 	if err := s.migrateTaskLogsFTS5(ctx); err != nil {
 		return err
 	}
 	s.migrateDingTalkFastDefaults(ctx)
 	s.migrateRichPushDefault(ctx)
+	return nil
+}
+
+// migrateChatMessageBlobs ensures chat_messages.blob_sha256s exists, executes a one-time backfill
+// for legacy rows carrying attachment blob hashes (guarded by a kv_settings flag so subsequent
+// startups stay instant), and creates the partial index used by ListReferencedBlobHashes.
+func (s *Store) migrateChatMessageBlobs(ctx context.Context) error {
+	if !s.hasColumn(ctx, "chat_messages", "blob_sha256s") {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE chat_messages ADD COLUMN blob_sha256s TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("store: add blob_sha256s to chat_messages: %w", err)
+		}
+	}
+
+	const flagKey = "chat_messages_blob_sha256s_v1"
+	var done string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM kv_settings WHERE key = ?`, flagKey).Scan(&done)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: check %s: %w", flagKey, err)
+	}
+	if strings.TrimSpace(done) == "" {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("store: begin chat_messages blob_sha256s backfill: %w", err)
+		}
+		defer s.rollbackTx(tx)
+
+		rows, err := tx.QueryContext(ctx, `SELECT id, payload_json FROM chat_messages WHERE blob_sha256s = '' AND payload_json LIKE '%blobSha256%'`)
+		if err != nil {
+			return fmt.Errorf("store: query legacy chat_messages blobs: %w", err)
+		}
+		type backfillRow struct {
+			id    string
+			blobs string
+		}
+		var updates []backfillRow
+		for rows.Next() {
+			var id, payloadJSON string
+			if scanErr := rows.Scan(&id, &payloadJSON); scanErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("store: scan legacy chat_messages blobs: %w", scanErr)
+			}
+			var msg domain.ChatMessage
+			if json.Unmarshal([]byte(payloadJSON), &msg) != nil {
+				continue
+			}
+			if blobs := extractChatMessageBlobSHA256s(msg.Attachments); blobs != "" {
+				updates = append(updates, backfillRow{id: id, blobs: blobs})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: iterate legacy chat_messages blobs: %w", err)
+		}
+		_ = rows.Close()
+
+		if len(updates) > 0 {
+			stmt, err := tx.PrepareContext(ctx, `UPDATE chat_messages SET blob_sha256s = ? WHERE id = ?`)
+			if err != nil {
+				return fmt.Errorf("store: prepare chat_messages blob_sha256s backfill: %w", err)
+			}
+			for _, u := range updates {
+				if _, err := stmt.ExecContext(ctx, u.blobs, u.id); err != nil {
+					_ = stmt.Close()
+					return fmt.Errorf("store: update chat_messages blob_sha256s %s: %w", u.id, err)
+				}
+			}
+			_ = stmt.Close()
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES(?, '"1"', ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+`, flagKey, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("store: mark %s: %w", flagKey, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("store: commit chat_messages blob_sha256s backfill: %w", err)
+		}
+	}
+
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_chat_messages_blobs ON chat_messages(id) WHERE blob_sha256s != ''`); err != nil {
+		return fmt.Errorf("store: create idx_chat_messages_blobs: %w", err)
+	}
 	return nil
 }
 
@@ -4098,12 +4186,14 @@ func (s *Store) SaveChatMessage(ctx context.Context, msg domain.ChatMessage) err
 		return err
 	}
 	defer s.rollbackTx(tx)
+	blobSHA256s := extractChatMessageBlobSHA256s(msg.Attachments)
 	_, err = tx.ExecContext(ctx, `
-INSERT INTO chat_messages(id, session_id, created_at, payload_json)
-VALUES(?,?,?,?)
+INSERT INTO chat_messages(id, session_id, created_at, payload_json, blob_sha256s)
+VALUES(?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
-	payload_json=excluded.payload_json
-`, msg.ID, msg.SessionID, msg.CreatedAt.UTC().Format(chatSortTimeLayout), string(raw))
+	payload_json=excluded.payload_json,
+	blob_sha256s=excluded.blob_sha256s
+`, msg.ID, msg.SessionID, msg.CreatedAt.UTC().Format(chatSortTimeLayout), string(raw), blobSHA256s)
 	if err != nil {
 		return err
 	}

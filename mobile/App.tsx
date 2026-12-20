@@ -728,6 +728,7 @@ export default function App() {
   const [selectedCR, setSelectedCR] = useState<CodeReviewItem | null>(null);
   const selectedCRIdRef = useRef<string | null>(null);
   const crDiffReqIdRef = useRef(0);
+  const crActionInFlightRef = useRef(false);
   const [crDiffText, setCrDiffText] = useState<string | null>(null);
   const [crDiffError, setCrDiffError] = useState('');
   const [loadingCRDiff, setLoadingCRDiff] = useState(false);
@@ -4747,6 +4748,7 @@ export default function App() {
 
   const handleCloseCRDetail = useCallback(() => {
     crDiffReqIdRef.current += 1;
+    selectedCRIdRef.current = null;
     setSelectedCR(null);
     setCrDiffText(null);
     setCrDiffError('');
@@ -5067,72 +5069,84 @@ export default function App() {
               });
             }}
             onRerun={async extraInstruction => {
-              if (!clientRef.current || !selectedCR || busy) return;
+              if (!clientRef.current || !selectedCR || busy || crActionInFlightRef.current) return;
+              const targetId = selectedCR.id;
+              crActionInFlightRef.current = true;
               setBusy(true);
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
                   'mobile.rerunCodeReview',
-                  { id: selectedCR.id, extraInstruction: (extraInstruction || '').trim() },
+                  { id: targetId, extraInstruction: (extraInstruction || '').trim() },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
-                const next = res?.item || res?.items?.find(x => x.id === selectedCR.id);
-                if (next) setSelectedCR(next);
+                const next = res?.item || res?.items?.find(x => x.id === targetId);
+                if (next && selectedCRIdRef.current === targetId) setSelectedCR(next);
               } catch (e) {
                 Alert.alert('重新评审失败', e instanceof Error ? e.message : String(e));
               } finally {
+                crActionInFlightRef.current = false;
                 setBusy(false);
               }
             }}
             onStop={async () => {
-              if (!clientRef.current || !selectedCR || busy) return;
+              if (!clientRef.current || !selectedCR || busy || crActionInFlightRef.current) return;
+              const targetId = selectedCR.id;
+              crActionInFlightRef.current = true;
               setBusy(true);
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
                   'mobile.stopCodeReview',
-                  { id: selectedCR.id },
+                  { id: targetId },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
-                const next = res?.item || res?.items?.find(x => x.id === selectedCR.id);
-                if (next) setSelectedCR(next);
+                const next = res?.item || res?.items?.find(x => x.id === targetId);
+                if (next && selectedCRIdRef.current === targetId) setSelectedCR(next);
               } catch (e) {
                 Alert.alert('停止评审失败', e instanceof Error ? e.message : String(e));
               } finally {
+                crActionInFlightRef.current = false;
                 setBusy(false);
               }
             }}
             onDismiss={async () => {
-              if (!clientRef.current || !selectedCR || busy) return;
+              if (!clientRef.current || !selectedCR || busy || crActionInFlightRef.current) return;
+              const targetId = selectedCR.id;
+              crActionInFlightRef.current = true;
               setBusy(true);
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
                   'mobile.dismissCodeReview',
-                  { id: selectedCR.id },
+                  { id: targetId },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
-                handleCloseCRDetail();
+                if (selectedCRIdRef.current === targetId) handleCloseCRDetail();
               } catch (e) {
                 Alert.alert('忽略失败', e instanceof Error ? e.message : String(e));
               } finally {
+                crActionInFlightRef.current = false;
                 setBusy(false);
               }
             }}
             onDelete={async () => {
-              if (!clientRef.current || !selectedCR || busy) return;
+              if (!clientRef.current || !selectedCR || busy || crActionInFlightRef.current) return;
+              const targetId = selectedCR.id;
+              crActionInFlightRef.current = true;
               setBusy(true);
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
                   'mobile.deleteCodeReview',
-                  { id: selectedCR.id },
+                  { id: targetId },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
-                handleCloseCRDetail();
+                if (selectedCRIdRef.current === targetId) handleCloseCRDetail();
               } catch (e) {
                 Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
               } finally {
+                crActionInFlightRef.current = false;
                 setBusy(false);
               }
             }}
@@ -5453,6 +5467,7 @@ export default function App() {
                     );
                     if (res?.items) setCodeReviews(res.items);
                     if (res?.item) {
+                      selectedCRIdRef.current = res.item.id;
                       setCrDiffText(null);
                       setCrDiffError('');
                       setSelectedCR(res.item);
@@ -5460,6 +5475,7 @@ export default function App() {
                   }}
                   onSelect={it => {
                     crDiffReqIdRef.current += 1;
+                    selectedCRIdRef.current = it.id;
                     setCrDiffText(null);
                     setCrDiffError('');
                     setLoadingCRDiff(false);
@@ -5875,6 +5891,7 @@ export default function App() {
           )}
           {chatOpen && (
           <ConnectedChatModal
+            key={activeHost?.hostId || 'none'}
             visible
             theme={theme}
             online={conn.state === 'connected'}

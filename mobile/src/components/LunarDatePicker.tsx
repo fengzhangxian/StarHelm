@@ -308,7 +308,7 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
               const isInRange = Boolean(hasRange && cell.ymd > startYmd && cell.ymd < dueYmd);
               const isToday = cell.ymd === todayYmd;
               const restType = cell.meta.restType;
-              const restColor = restType === 'off' ? '#10B981' : '#EF4444';
+              const restColor = restType === 'off' ? theme.ok : theme.err;
 
               return (
                 <Pressable
@@ -390,13 +390,13 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
                 styles.restFootBadge,
                 {
                   backgroundColor:
-                    focusedMeta.restType === 'off' ? 'rgba(16,185,129,0.16)' : 'rgba(239,68,68,0.16)',
+                    focusedMeta.restType === 'off' ? theme.okSoft : theme.errSoft,
                 },
               ]}
             >
               <Text
                 style={{
-                  color: focusedMeta.restType === 'off' ? '#10B981' : '#EF4444',
+                  color: focusedMeta.restType === 'off' ? theme.ok : theme.err,
                   fontSize: 10,
                   fontWeight: '700',
                 }}

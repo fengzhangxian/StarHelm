@@ -60,10 +60,12 @@
     multiUpdateConfirmOpen: false,
     multiUpdatePollTimer: null,
     multiUpdatePollTicks: 0,
+    multiUpdatePollGen: 0,
     remoteScreenByTask: Object.create(null),
     remoteLastScreenText: Object.create(null),
     remotePollTaskId: '',
     remotePollTimer: null,
+    remoteNudgeTimer: null,
     remotePollInFlight: false,
     remotePollInFlightGen: 0,
     remotePollGen: 0,
@@ -369,6 +371,7 @@
   }
 
   function stopMultiUpdatePolling() {
+    S.multiUpdatePollGen += 1;
     if (S.multiUpdatePollTimer) {
       clearInterval(S.multiUpdatePollTimer);
       S.multiUpdatePollTimer = null;
@@ -492,19 +495,29 @@
 
   function startMultiUpdatePolling() {
     if (S.multiUpdatePollTimer) return;
+    S.multiUpdatePollGen += 1;
     S.multiUpdatePollTicks = 0;
     S.multiUpdatePollInFlight = false;
     S.multiUpdatePollTimer = setInterval(async () => {
+      const gen = S.multiUpdatePollGen;
+      if (!isSettingsModalOpen() || !isSettingsSyncTabOpen()) {
+        stopMultiUpdatePolling();
+        return;
+      }
       if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
       if (S.multiUpdatePollInFlight) return;
       S.multiUpdatePollTicks += 1;
-      if (S.multiUpdatePollTicks > 200 || !isSettingsModalOpen()) {
+      if (S.multiUpdatePollTicks > 200) {
         stopMultiUpdatePolling();
         return;
       }
       S.multiUpdatePollInFlight = true;
       try {
         const res = await C()?.callBackend?.('checkMultiHostUpdates', { pollOnly: true });
+        if (gen !== S.multiUpdatePollGen || !isSettingsModalOpen() || !isSettingsSyncTabOpen()) {
+          if (gen === S.multiUpdatePollGen) stopMultiUpdatePolling();
+          return;
+        }
         if (res && typeof res === 'object') {
           S.multiUpdate = res;
           syncMultiUpdateToApp(res);
@@ -513,7 +526,11 @@
         }
       } catch (_) {
       } finally {
-        S.multiUpdatePollInFlight = false;
+        if (gen === S.multiUpdatePollGen) S.multiUpdatePollInFlight = false;
+      }
+      if (gen !== S.multiUpdatePollGen || !isSettingsModalOpen() || !isSettingsSyncTabOpen()) {
+        if (gen === S.multiUpdatePollGen) stopMultiUpdatePolling();
+        return;
       }
       if (!hasActiveMultiUpdateProgress()) {
         stopMultiUpdatePolling();
@@ -2153,6 +2170,10 @@
       clearTimeout(S.remotePollTimer);
       S.remotePollTimer = null;
     }
+    if (S.remoteNudgeTimer) {
+      clearTimeout(S.remoteNudgeTimer);
+      S.remoteNudgeTimer = null;
+    }
     S.remotePollGen += 1;
     S.remotePollTaskId = '';
     S.remotePollInFlight = false;
@@ -2337,10 +2358,17 @@
     const core = C();
     const task = (core?.ui?.snap?.tasks || []).find(x => x.id === taskId);
     if (!task || !getRemoteOwnerInfo(task, core?.ui?.snap)) return;
-    setTimeout(() => {
+    if (S.remoteNudgeTimer) {
+      clearTimeout(S.remoteNudgeTimer);
+      S.remoteNudgeTimer = null;
+    }
+    S.remoteNudgeTimer = setTimeout(() => {
+      S.remoteNudgeTimer = null;
       if (isWindowHiddenForRemotePoll()) return;
       const ui = C()?.ui;
-      if (!ui || ui.selectedId !== taskId) return;
+      if (!ui || ui.canvasMode !== 'focus' || ui.activePanel !== 'tasks' || ui.selectedId !== taskId) return;
+      const latestTask = (ui.snap?.tasks || []).find(x => x.id === taskId);
+      if (!latestTask || !getRemoteOwnerInfo(latestTask, ui.snap)) return;
       fetchRemoteScreen(taskId, { manual: false });
     }, Math.max(100, Number(delayMs) || 450));
   }

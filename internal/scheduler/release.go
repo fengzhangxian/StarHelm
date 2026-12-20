@@ -1399,7 +1399,56 @@ func (s *Scheduler) canRunHelperAI(ctx context.Context) bool {
 	return intelHasReadyAI(cfg, s.intelSnapshotStations())
 }
 
+func (s *Scheduler) clearReleaseRefining(taskID string) {
+	if s == nil || s.store == nil {
+		return
+	}
+	cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cCancel()
+	mutated := false
+	_, _ = s.store.UpdateTask(cCtx, taskID, func(cur *domain.Task) (bool, error) {
+		if cur.Release == nil || !cur.Release.Refining {
+			return false, nil
+		}
+		cur.Release.Refining = false
+		cur.UpdatedAt = time.Now().UTC()
+		mutated = true
+		return true, nil
+	})
+	if mutated {
+		s.emit("state:changed", nil)
+	}
+}
+
+// acquireReleaseRefineLease attempts to acquire the cross-host release refinement lease.
+// Returns (releaseFn, acquired). When multi-host sync coordination is inactive, returns (nil, true).
+func (s *Scheduler) acquireReleaseRefineLease(ctx context.Context, t domain.Task) (func(), bool) {
+	coord := s.activeSyncCoord()
+	if coord == nil {
+		return nil, true
+	}
+	leaseName := "release_run:stage:" + store.ComputeTaskSyncKey(t)
+	tok, won, lErr := coord.AcquireLease(ctx, leaseName, t.ID, 60*time.Second)
+	if !won || lErr != nil {
+		return nil, false
+	}
+	if tok == nil {
+		return nil, true
+	}
+	return func() {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rCancel()
+		_ = coord.ReleaseLease(rCtx, tok)
+	}, true
+}
+
 func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
+	cleared := false
+	defer func() {
+		if !cleared {
+			s.clearReleaseRefining(taskID)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	t, err := s.store.GetTask(ctx, taskID)
@@ -1409,11 +1458,14 @@ func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
 	base := *t.Release
 	refined, _ := s.extractReleaseManifestWithAI(ctx, *t, base, 40*time.Second, "", false, false)
 	refined.Refining = false
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer saveCancel()
 	mutated := false
-	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+	_, uErr := s.store.UpdateTask(saveCtx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Release == nil || cur.Release.UserEdited {
 			if cur.Release != nil && cur.Release.Refining {
 				cur.Release.Refining = false
+				cur.UpdatedAt = time.Now().UTC()
 				mutated = true
 				return true, nil
 			}
@@ -1440,6 +1492,9 @@ func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
 		mutated = true
 		return true, nil
 	})
+	if uErr == nil {
+		cleared = true
+	}
 	if mutated {
 		s.emit("state:changed", nil)
 	}
@@ -1587,39 +1642,17 @@ func (s *Scheduler) StageTaskRelease(ctx context.Context, taskID string, stage d
 	}
 	s.emit("state:changed", nil)
 	if saved.Refining {
-		if coord := s.activeSyncCoord(); coord != nil {
-			leaseName := "release_run:stage:" + store.ComputeTaskSyncKey(*t)
-			if tok, won, lErr := coord.AcquireLease(ctx, leaseName, t.ID, 60*time.Second); won && lErr == nil {
-				go func() {
-					if tok != nil {
-						defer func() {
-							rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-							defer rCancel()
-							_ = coord.ReleaseLease(rCtx, tok)
-						}()
-					}
-					s.refineReleaseManifestAsync(id)
-				}()
-			} else {
-				saved.Refining = false
-				cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				mutated := false
-				_, _ = s.store.UpdateTask(cCtx, id, func(cur *domain.Task) (bool, error) {
-					if cur.Release == nil || !cur.Release.Refining {
-						return false, nil
-					}
-					cur.Release.Refining = false
-					cur.UpdatedAt = time.Now().UTC()
-					mutated = true
-					return true, nil
-				})
-				cCancel()
-				if mutated {
-					s.emit("state:changed", nil)
+		releaseLease, acquired := s.acquireReleaseRefineLease(ctx, *t)
+		if acquired {
+			go func() {
+				if releaseLease != nil {
+					defer releaseLease()
 				}
-			}
+				s.refineReleaseManifestAsync(id)
+			}()
 		} else {
-			go s.refineReleaseManifestAsync(id)
+			saved.Refining = false
+			s.clearReleaseRefining(id)
 		}
 	}
 	return &saved, nil
@@ -1716,21 +1749,7 @@ func (s *Scheduler) populateAndRefineReleaseManifestWithCtx(ctx context.Context,
 		if handedOff {
 			return
 		}
-		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cCancel()
-		mutated := false
-		_, _ = s.store.UpdateTask(cCtx, taskID, func(cur *domain.Task) (bool, error) {
-			if cur.Release == nil || !cur.Release.Refining {
-				return false, nil
-			}
-			cur.Release.Refining = false
-			cur.UpdatedAt = time.Now().UTC()
-			mutated = true
-			return true, nil
-		})
-		if mutated {
-			s.emit("state:changed", nil)
-		}
+		s.clearReleaseRefining(taskID)
 	}()
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil || t.Release == nil || t.Release.UserEdited {
@@ -1738,6 +1757,17 @@ func (s *Scheduler) populateAndRefineReleaseManifestWithCtx(ctx context.Context,
 	}
 	extracted := s.buildAutoReleaseManifest(ctx, *t, t.Release)
 	shouldRefine := t.Release.Stage == domain.ReleaseStagePendingProd && !extracted.UserEdited && !extracted.ManualEntry && strings.TrimSpace(t.Summary) != "" && s.canRunHelperAI(ctx)
+	var releaseLease func()
+	if shouldRefine {
+		var acquired bool
+		releaseLease, acquired = s.acquireReleaseRefineLease(ctx, *t)
+		if !acquired {
+			shouldRefine = false
+		}
+	}
+	if releaseLease != nil {
+		defer releaseLease()
+	}
 	updated := false
 	_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Release == nil || cur.Release.UserEdited {
