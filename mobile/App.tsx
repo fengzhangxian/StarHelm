@@ -2041,61 +2041,89 @@ export default function App() {
     };
   }, [identity, activeHost?.hostId, activeHost?.relayUrl, flushPendingHostCaches]);
 
-  // Foreground resume -> instant 1.5s probe & flush any Android widget offline actions
+  // Foreground resume -> verify live probe/reconnect before flushing Android widget & offline queues
   useEffect(() => {
+    let resumeGen = 0;
     const sub = AppState.addEventListener('change', state => {
       if (state === 'background' || state === 'inactive') {
         flushPendingHostCaches();
         return;
       }
       if (state === 'active') {
-        clientRef.current?.onForegroundResume();
-        if (clientRef.current && conn.state === 'connected') {
-          const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
-          void Promise.all([
-            drainWidgetAndOfflineQueues(clientRef.current, defStation, undefined, undefined, {
-              activeHostId: activeHost?.hostId,
-              getOrConnectPeerClient: getOrConnectPeerClientRef.current,
-              onDispatchError: async ({ taskId, syncKey, stationId, targetHostId, clientRequestId }) => {
-                await enqueuePendingOutbox({
-                  clientRequestId,
-                  action: 'mobile.dispatchTask',
-                  syncKey: syncKey || undefined,
-                  payload: {
-                    ...(taskId ? { taskId } : {}),
-                    ...(syncKey ? { syncKey } : {}),
-                    stationId,
-                    ...(targetHostId ? { targetHostId } : {}),
-                  },
-                  spaceId: activeHost?.spaceId,
-                  createdAt: Date.now(),
-                });
-              },
-            }),
-            drainPendingOutbox(clientRef.current, {
-              load: loadPendingOutbox,
-              remove: removePendingOutbox,
-              enqueue: enqueuePendingOutbox,
-              spaceId: activeHost?.spaceId,
-              defaultStationId: defStation,
-              activeHostId: activeHost?.hostId,
-              getOrConnectPeerClient: getOrConnectPeerClientRef.current,
-            }),
-          ]).then(([res, outboxRes]) => {
-            setPendingOutboxCount(outboxRes.remaining);
+        const cli = clientRef.current;
+        if (!cli) return;
+        const myGen = ++resumeGen;
+        const guardMs = 6_000;
+        let guardTimer: ReturnType<typeof setTimeout> | null = null;
+        const guardPromise = new Promise<boolean>(resolve => {
+          guardTimer = setTimeout(() => resolve(false), guardMs);
+        });
+        void Promise.race([
+          cli.onForegroundResume().catch(() => false),
+          guardPromise,
+        ])
+          .finally(() => {
+            if (guardTimer) clearTimeout(guardTimer);
+          })
+          .then(live => {
             if (
-              (res.syncedCompletions > 0 || res.syncedCreates > 0 || res.syncedActions > 0 || outboxRes.drained > 0) &&
-              activeHost &&
-              clientRef.current
+              !live ||
+              myGen !== resumeGen ||
+              clientRef.current !== cli ||
+              cli.getStatus().state !== 'connected'
             ) {
-              scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 120);
+              return;
             }
-          });
-        }
+            const defStation = bootstrapRef.current?.stations?.find(s => s.ready)?.id;
+            return Promise.all([
+              drainWidgetAndOfflineQueues(cli, defStation, undefined, undefined, {
+                activeHostId: activeHost?.hostId,
+                getOrConnectPeerClient: getOrConnectPeerClientRef.current,
+                onDispatchError: async ({ taskId, syncKey, stationId, targetHostId, clientRequestId }) => {
+                  await enqueuePendingOutbox({
+                    clientRequestId,
+                    action: 'mobile.dispatchTask',
+                    syncKey: syncKey || undefined,
+                    payload: {
+                      ...(taskId ? { taskId } : {}),
+                      ...(syncKey ? { syncKey } : {}),
+                      stationId,
+                      ...(targetHostId ? { targetHostId } : {}),
+                    },
+                    spaceId: activeHost?.spaceId,
+                    createdAt: Date.now(),
+                  });
+                },
+              }),
+              drainPendingOutbox(cli, {
+                load: loadPendingOutbox,
+                remove: removePendingOutbox,
+                enqueue: enqueuePendingOutbox,
+                spaceId: activeHost?.spaceId,
+                defaultStationId: defStation,
+                activeHostId: activeHost?.hostId,
+                getOrConnectPeerClient: getOrConnectPeerClientRef.current,
+              }),
+            ]).then(([res, outboxRes]) => {
+              if (myGen !== resumeGen || clientRef.current !== cli) return;
+              setPendingOutboxCount(outboxRes.remaining);
+              if (
+                (res.syncedCompletions > 0 || res.syncedCreates > 0 || res.syncedActions > 0 || outboxRes.drained > 0) &&
+                activeHost &&
+                clientRef.current === cli
+              ) {
+                scheduleRefreshAllFromHost(cli, activeHost.hostId, 120);
+              }
+            });
+          })
+          .catch(() => {});
       }
     });
-    return () => sub.remove();
-  }, [conn.state, activeHost, scheduleRefreshAllFromHost, flushPendingHostCaches]);
+    return () => {
+      resumeGen++;
+      sub.remove();
+    };
+  }, [activeHost, scheduleRefreshAllFromHost, flushPendingHostCaches]);
 
   const tasksRef = useRef<MobileTaskSummary[]>([]);
   tasksRef.current = tasks;

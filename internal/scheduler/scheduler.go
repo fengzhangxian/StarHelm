@@ -7616,10 +7616,39 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 							delete(s.gitFilesScanAt, tid)
 						}
 					}
+					for tid := range s.lastSentScreen {
+						if !activeIDs[tid] && tid != s.focusedTaskID {
+							s.resetSentScreenLocked(tid)
+						}
+					}
+					for tid := range s.lastScreenEmit {
+						if !activeIDs[tid] && tid != s.focusedTaskID {
+							delete(s.lastScreenEmit, tid)
+						}
+					}
+					for tid := range s.lastStepTouch {
+						if !activeIDs[tid] && tid != s.focusedTaskID {
+							delete(s.lastStepTouch, tid)
+						}
+					}
+					for tid := range s.syncTaskRunLastPub {
+						if !activeIDs[tid] && tid != s.focusedTaskID {
+							delete(s.syncTaskRunLastPub, tid)
+						}
+					}
+					for tid := range s.syncTaskRunLastSig {
+						if !activeIDs[tid] && tid != s.focusedTaskID {
+							delete(s.syncTaskRunLastSig, tid)
+						}
+					}
 				}
+				focusedID := s.focusedTaskID
 				s.mu.Unlock()
 				if listOK {
 					s.pruneInactiveSyncMaps(activeIDs)
+					s.pruneScreenBlobPeriodic(now, activeIDs, focusedID)
+				} else {
+					s.pruneScreenBlobPeriodic(now, nil, focusedID)
 				}
 			}
 			if now.Sub(lastAutoArchiveCheck) >= 10*time.Minute {
@@ -7728,6 +7757,7 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 				if !s.termBurstActive[t.ID] {
 					delete(s.liveScreens, t.ID)
 				}
+				s.resetSentScreenLocked(t.ID)
 				s.mu.Unlock()
 				if scr != "" {
 					_ = s.store.SaveTaskScreen(ctx, t.ID, scr)

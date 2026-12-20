@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -117,6 +118,43 @@ func (r *CustomAgentRunner) StationID() domain.StationID {
 	return domain.StationID(domain.CustomStationPrefix)
 }
 
+// NewCustomAgentHTTPTransport clones http.DefaultTransport (preserving system proxy,
+// 30s dial timeout, and 10s TLS handshake timeout) and configures bounded response-header
+// and idle connection timeouts for custom LLM agent HTTP calls.
+func NewCustomAgentHTTPTransport() *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	if tr.Proxy == nil {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	if tr.DialContext == nil {
+		tr.DialContext = (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+	}
+	if tr.TLSHandshakeTimeout == 0 {
+		tr.TLSHandshakeTimeout = 10 * time.Second
+	}
+	tr.ResponseHeaderTimeout = 90 * time.Second
+	tr.IdleConnTimeout = 60 * time.Second
+	return tr
+}
+
 func (r *CustomAgentRunner) Start(ctx context.Context, spec RunSpec, emit func(AgentEvent)) (SessionHandle, error) {
 	if spec.CustomAgent == nil {
 		return nil, errors.New("缺少自定义智能体配置")
@@ -141,10 +179,7 @@ func (r *CustomAgentRunner) Start(ctx context.Context, spec RunSpec, emit func(A
 		cancel:    cancel,
 		sessionID: sid,
 		httpClient: &http.Client{
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: 90 * time.Second,
-				IdleConnTimeout:       60 * time.Second,
-			},
+			Transport: NewCustomAgentHTTPTransport(),
 		},
 		mcpMgr:  NewMCPManager(),
 		history: restoredHistory,

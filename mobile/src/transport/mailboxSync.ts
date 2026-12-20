@@ -2324,12 +2324,17 @@ function parseChunkOps(plainText: string): MobileOfflineOpRecord[] {
   }
 }
 
+export const DEFAULT_MAILBOX_METADATA_TIMEOUT_MS = 15_000;
+export const DEFAULT_MAILBOX_DOWNLOAD_TIMEOUT_MS = 25_000;
+
 export interface OfflineMailboxClientOptions {
   config: OfflineMailboxConfig;
   devicePriv: Uint8Array;
   devicePub?: Uint8Array;
   devicePubB64?: string;
   fetchImpl?: typeof fetch;
+  metadataTimeoutMs?: number;
+  downloadTimeoutMs?: number;
 }
 
 export class OfflineMailboxClient {
@@ -2337,6 +2342,8 @@ export class OfflineMailboxClient {
   private readonly devicePriv: Uint8Array;
   private readonly devicePubB64: string;
   private readonly fetchFn: typeof fetch;
+  private readonly metadataTimeoutMs: number;
+  private readonly downloadTimeoutMs: number;
   private readonly masterKey: Uint8Array;
   private readonly subkeys: SyncEpochSubkeys;
   private readonly fallbackOpsKeys = new Map<number, Uint8Array>();
@@ -2364,6 +2371,14 @@ export class OfflineMailboxClient {
     const pub = opts.devicePub || ed25519.getPublicKey(opts.devicePriv);
     this.devicePubB64 = opts.devicePubB64 || encodeB64Url(pub);
     this.fetchFn = opts.fetchImpl || fetch;
+    this.metadataTimeoutMs =
+      typeof opts.metadataTimeoutMs === 'number' && Number.isFinite(opts.metadataTimeoutMs) && opts.metadataTimeoutMs > 0
+        ? Math.floor(opts.metadataTimeoutMs)
+        : DEFAULT_MAILBOX_METADATA_TIMEOUT_MS;
+    this.downloadTimeoutMs =
+      typeof opts.downloadTimeoutMs === 'number' && Number.isFinite(opts.downloadTimeoutMs) && opts.downloadTimeoutMs > 0
+        ? Math.floor(opts.downloadTimeoutMs)
+        : DEFAULT_MAILBOX_DOWNLOAD_TIMEOUT_MS;
     const masterKey = decodeB64Url(this.config.epochKeyB64);
     this.masterKey = masterKey;
     this.subkeys = deriveEpochSubkeys(masterKey, this.config.spaceId, this.config.epoch);
@@ -2420,11 +2435,54 @@ export class OfflineMailboxClient {
     return `${this.config.baseUrl}/spaces/${encodeURIComponent(this.config.spaceId)}/${encoded}`;
   }
 
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit | undefined,
+    timeoutMs: number,
+  ): Promise<Response> {
+    const effectiveTimeout = Math.max(1, Math.floor(timeoutMs));
+    const ctrl = new AbortController();
+    const callerSignal = init?.signal;
+    const onCallerAbort = () => {
+      try {
+        ctrl.abort();
+      } catch {}
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        onCallerAbort();
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        try {
+          ctrl.abort();
+        } catch {}
+        reject(new Error(`sync: mailbox request timeout after ${effectiveTimeout}ms`));
+      }, effectiveTimeout);
+    });
+    try {
+      return await Promise.race([
+        this.fetchFn(url, { ...(init || {}), signal: ctrl.signal }),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+
   private async doRelaySigned(
     method: string,
     reqUri: string,
     body?: Uint8Array,
     extraHeaders?: Record<string, string>,
+    timeoutMs: number = this.metadataTimeoutMs,
   ): Promise<Response> {
     const canonicalUri = canonicalSyncSignUri(reqUri);
     const fullUrl = `${this.config.baseUrl}${canonicalUri}`;
@@ -2440,11 +2498,15 @@ export class OfflineMailboxClient {
         'X-StarHelm-Sig': sig,
         ...(extraHeaders || {}),
       };
-      const res = await this.fetchFn(fullUrl, {
-        method,
-        headers,
-        body: body && body.length > 0 ? (body as unknown as BodyInit) : undefined,
-      });
+      const res = await this.fetchWithTimeout(
+        fullUrl,
+        {
+          method,
+          headers,
+          body: body && body.length > 0 ? (body as unknown as BodyInit) : undefined,
+        },
+        timeoutMs,
+      );
       if (res.status === 401 && attempt === 0) {
         const clone = res.clone();
         const errBody = (await clone.json().catch(() => ({}))) as { code?: string; serverTimeMs?: number };
@@ -2507,10 +2569,14 @@ export class OfflineMailboxClient {
         .map(part => encodeURIComponent(part))
         .join('/');
       const dirUrl = `${this.config.baseUrl}/${encodedPath}/`;
-      const res = await this.fetchFn(dirUrl, {
-        method: 'MKCOL',
-        headers: this.webdavHeaders(),
-      });
+      const res = await this.fetchWithTimeout(
+        dirUrl,
+        {
+          method: 'MKCOL',
+          headers: this.webdavHeaders(),
+        },
+        this.metadataTimeoutMs,
+      );
       if (
         res.status === 200 ||
         res.status === 201 ||
@@ -2529,14 +2595,18 @@ export class OfflineMailboxClient {
     targetUrl: string,
     depth: 'infinity' | '1',
   ): Promise<{ status: number; ok: boolean; text: string }> {
-    const res = await this.fetchFn(targetUrl, {
-      method: 'PROPFIND',
-      headers: this.webdavHeaders({
-        Depth: depth,
-        'Content-Type': 'application/xml; charset=utf-8',
-      }),
-      body: WEBDAV_PROPFIND_BODY,
-    });
+    const res = await this.fetchWithTimeout(
+      targetUrl,
+      {
+        method: 'PROPFIND',
+        headers: this.webdavHeaders({
+          Depth: depth,
+          'Content-Type': 'application/xml; charset=utf-8',
+        }),
+        body: WEBDAV_PROPFIND_BODY,
+      },
+      this.metadataTimeoutMs,
+    );
     const text = await res.text();
     return {
       status: res.status,
@@ -2725,7 +2795,7 @@ export class OfflineMailboxClient {
     }
 
     const reqUri = this.relayListPath(prefix);
-    const res = await this.doRelaySigned('GET', reqUri);
+    const res = await this.doRelaySigned('GET', reqUri, undefined, undefined, this.metadataTimeoutMs);
     if (!res.ok) {
       throw new Error(`sync: relay list failed (${res.status})`);
     }
@@ -2737,11 +2807,15 @@ export class OfflineMailboxClient {
     const clean = objectKey.replace(/^\/+/, '');
     const res =
       this.config.mailboxKind === 'webdav'
-        ? await this.fetchFn(this.webdavObjectUrl(clean), {
-            method: 'GET',
-            headers: this.webdavHeaders(),
-          })
-        : await this.doRelaySigned('GET', this.relayObjectPath(clean));
+        ? await this.fetchWithTimeout(
+            this.webdavObjectUrl(clean),
+            {
+              method: 'GET',
+              headers: this.webdavHeaders(),
+            },
+            this.downloadTimeoutMs,
+          )
+        : await this.doRelaySigned('GET', this.relayObjectPath(clean), undefined, undefined, this.downloadTimeoutMs);
     if (!res.ok) {
       throw new Error(`sync: get object "${clean}" failed (${res.status})`);
     }
@@ -2892,14 +2966,22 @@ export class OfflineMailboxClient {
     }
     const res =
       this.config.mailboxKind === 'webdav'
-        ? await this.fetchFn(this.webdavObjectUrl(safeKey), {
-            method: 'PUT',
-            headers: this.webdavHeaders({ 'Content-Type': 'application/octet-stream' }),
-            body: encryptedPayload as unknown as BodyInit,
-          })
-        : await this.doRelaySigned('PUT', this.relayObjectPath(safeKey), encryptedPayload, {
-            'Content-Type': 'application/octet-stream',
-          });
+        ? await this.fetchWithTimeout(
+            this.webdavObjectUrl(safeKey),
+            {
+              method: 'PUT',
+              headers: this.webdavHeaders({ 'Content-Type': 'application/octet-stream' }),
+              body: encryptedPayload as unknown as BodyInit,
+            },
+            this.metadataTimeoutMs,
+          )
+        : await this.doRelaySigned(
+            'PUT',
+            this.relayObjectPath(safeKey),
+            encryptedPayload,
+            { 'Content-Type': 'application/octet-stream' },
+            this.metadataTimeoutMs,
+          );
     if (!res.ok) {
       throw new Error(`sync: put mobile op "${safeKey}" failed (${res.status})`);
     }

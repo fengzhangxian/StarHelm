@@ -372,7 +372,7 @@ export interface OutboxDrainResult {
   remaining: number;
 }
 
-const activeDrains = new WeakMap<object, Promise<OutboxDrainResult>>();
+const activeDrains = new Map<string, Promise<OutboxDrainResult>>();
 
 /**
  * Replays queued offline quick-create / comment / edit mutations with their original
@@ -382,7 +382,8 @@ export async function drainPendingOutbox(
   client: OutboxRpcClient,
   opts: OutboxDrainOptions,
 ): Promise<OutboxDrainResult> {
-  const existing = activeDrains.get(client as object);
+  const lockKey = String(opts.spaceId || '').trim() || '__global__';
+  const existing = activeDrains.get(lockKey);
   if (existing) return existing;
 
   const job = (async (): Promise<OutboxDrainResult> => {
@@ -394,6 +395,8 @@ export async function drainPendingOutbox(
     let drained = 0;
     let failed = 0;
     const createdTaskIdBySyncKey = new Map<string, string>();
+    const failedEntityKeys = new Set<string>();
+    const failedCreateEntityKeys = new Set<string>();
 
     for (const item of candidates) {
       const rawPayload = { ...(item.payload || {}) };
@@ -420,6 +423,30 @@ export async function drainPendingOutbox(
           (typeof rawPayload.syncKey === 'string' ? rawPayload.syncKey : '') ||
           (item.action === 'mobile.createTask' ? `local:mob_${item.clientRequestId}` : ''),
       ).trim();
+      const rawTaskId = typeof rawPayload.taskId === 'string' ? rawPayload.taskId.trim() : '';
+      const entityKeysForItem = new Set<string>();
+      if (itemSyncKey) entityKeysForItem.add(itemSyncKey);
+      if (rawTaskId) entityKeysForItem.add(rawTaskId);
+      if (Array.isArray(rawPayload.taskIds)) {
+        for (const id of rawPayload.taskIds) {
+          if (typeof id === 'string' && id.trim()) {
+            entityKeysForItem.add(id.trim());
+          }
+        }
+      }
+
+      let blockedByEarlierFailure = false;
+      for (const k of entityKeysForItem) {
+        if (failedEntityKeys.has(k)) {
+          blockedByEarlierFailure = true;
+          break;
+        }
+      }
+      if (blockedByEarlierFailure) {
+        failed++;
+        continue;
+      }
+
       if (itemSyncKey && !rawPayload.syncKey) {
         rawPayload.syncKey = itemSyncKey;
       }
@@ -438,6 +465,9 @@ export async function drainPendingOutbox(
           rawPayload.stationId = opts.defaultStationId;
         }
         if (!rawPayload.stationId) {
+          for (const k of entityKeysForItem) {
+            failedEntityKeys.add(k);
+          }
           failed++;
           continue;
         }
@@ -511,6 +541,9 @@ export async function drainPendingOutbox(
                   createdAt: Date.now(),
                 });
                 await opts.remove(item.clientRequestId);
+                for (const k of entityKeysForItem) {
+                  failedEntityKeys.add(k);
+                }
                 failed++;
                 continue;
               }
@@ -522,15 +555,32 @@ export async function drainPendingOutbox(
         drained++;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        // Keep fresh offline-mailbox follow-up attachImage/dispatchTask items until desktop pulls the mailbox op
+        const targetsOfflineCreatedTask =
+          itemSyncKey.startsWith('local:mob_') ||
+          rawTaskId.startsWith('local:mob_') ||
+          (Array.isArray(rawPayload.taskIds) &&
+            rawPayload.taskIds.some(id => typeof id === 'string' && id.trim().startsWith('local:mob_')));
+        let createFailedInPass = false;
+        for (const k of entityKeysForItem) {
+          if (failedCreateEntityKeys.has(k)) {
+            createFailedInPass = true;
+            break;
+          }
+        }
+        // Keep ALL follow-up mutations targeting offline-created local:mob_* tasks or any entity whose
+        // createTask failed in this pass so they are never permanently deleted on transient "not found".
         const isFreshOfflineFollowup =
-          Boolean(itemSyncKey && itemSyncKey.startsWith('local:mob_')) &&
-          (item.action === 'mobile.attachImage' || item.action === 'mobile.dispatchTask') &&
-          Date.now() - (item.createdAt || 0) < 15 * 60 * 1000;
-        // Drop unrecoverable "not found" items on close/edit so queue never blocks forever
+          item.action !== 'mobile.createTask' && (targetsOfflineCreatedTask || createFailedInPass);
+        // Drop unrecoverable "not found" items on close/edit for non-offline tasks so queue never blocks forever
         if (item.action !== 'mobile.createTask' && !isFreshOfflineFollowup && /不存在|not found/i.test(msg)) {
           await opts.remove(item.clientRequestId);
         } else {
+          for (const k of entityKeysForItem) {
+            failedEntityKeys.add(k);
+            if (item.action === 'mobile.createTask') {
+              failedCreateEntityKeys.add(k);
+            }
+          }
           failed++;
         }
       }
@@ -539,10 +589,12 @@ export async function drainPendingOutbox(
     const left = await opts.load();
     return { drained, failed, remaining: left.length };
   })().finally(() => {
-    activeDrains.delete(client as object);
+    if (activeDrains.get(lockKey) === job) {
+      activeDrains.delete(lockKey);
+    }
   });
 
-  activeDrains.set(client as object, job);
+  activeDrains.set(lockKey, job);
   return job;
 }
 

@@ -439,7 +439,9 @@ func (r *RelayMailbox) WatchWakeWithStatus(ctx context.Context, onConnected func
 		hdr.Set("X-StarHelm-Sig", sig)
 
 		var httpResp *http.Response
-		conn, httpResp, err = websocket.Dial(ctx, wsBase+wsPath, &websocket.DialOptions{HTTPHeader: hdr})
+		dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
+		conn, httpResp, err = websocket.Dial(dialCtx, wsBase+wsPath, &websocket.DialOptions{HTTPHeader: hdr})
+		dialCancel()
 		if err == nil {
 			break
 		}

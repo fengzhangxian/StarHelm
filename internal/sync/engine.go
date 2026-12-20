@@ -39,7 +39,7 @@ const (
 	compactionMaxAge        = 7 * 24 * time.Hour
 	opChunkRetentionAge      = 24 * time.Hour
 	chunkRetentionAge        = 72 * time.Hour
-	tombstoneRetentionAge    = 30 * 24 * time.Hour
+	tombstoneRetentionAge    = 90 * 24 * time.Hour
 	orphanBlobGCInterval     = 24 * time.Hour
 	archivalBlobRetentionAge = 7 * 24 * time.Hour
 	uploadDebounceWindow    = 1200 * time.Millisecond
@@ -561,6 +561,12 @@ func (e *Engine) lifecycleCtx() context.Context {
 	return context.Background()
 }
 
+func closeMailbox(mb mailbox.SyncMailbox) {
+	if closer, ok := mb.(io.Closer); ok && closer != nil {
+		_ = closer.Close()
+	}
+}
+
 // Close stops background sync workers, cancels lifecycle contexts, closes mailbox transport idle conns,
 // and cancels any active Wake WebSocket.
 func (e *Engine) Close() {
@@ -580,9 +586,7 @@ func (e *Engine) Close() {
 	if lifeCancel != nil {
 		lifeCancel()
 	}
-	if closer, ok := mb.(io.Closer); ok && closer != nil {
-		_ = closer.Close()
-	}
+	closeMailbox(mb)
 }
 
 // Init loads persisted sync space metadata, checks for portable-directory machine clones,
@@ -621,9 +625,12 @@ func (e *Engine) initLocked(ctx context.Context) error {
 	e.lastHotPushedOpID = ""
 	e.enabled = sc.Enabled && meta != nil && meta.SpaceID != ""
 	if !e.enabled {
+		prevMB := e.mb
+		e.mb = nil
 		e.state = "disabled"
 		e.group = nil
 		e.mu.Unlock()
+		closeMailbox(prevMB)
 		e.store.SetSyncRecorder("", nil)
 		e.notifyRestartWake()
 		return nil
@@ -666,6 +673,7 @@ func (e *Engine) initLocked(ctx context.Context) error {
 	}
 	e.epochKey = ek
 	e.subkeys = sub
+	prevMB := e.mb
 	e.mb = mb
 	if meta.LastGroup != nil &&
 		meta.LastGroup.SpaceID == meta.SpaceID &&
@@ -688,6 +696,9 @@ func (e *Engine) initLocked(ctx context.Context) error {
 	hostID := e.hostID
 	clk := e.clock
 	e.mu.Unlock()
+	if prevMB != mb {
+		closeMailbox(prevMB)
+	}
 
 	e.store.SetSyncCredentialsEnabled(sc.SyncCredentials)
 	e.store.SetSyncRecorder(hostID, clk.Next)
@@ -847,6 +858,7 @@ func (e *Engine) ResolveMachineClone(ctx context.Context, mode string) (*domain.
 			return nil, err
 		}
 		e.mu.Lock()
+		prevMB := e.mb
 		e.cloneNotice = nil
 		e.meta = nil
 		e.group = nil
@@ -861,6 +873,7 @@ func (e *Engine) ResolveMachineClone(ctx context.Context, mode string) (*domain.
 		e.enabled = false
 		e.state = "disabled"
 		e.mu.Unlock()
+		closeMailbox(prevMB)
 		e.store.SetSyncRecorder("", nil)
 		_ = e.ensureHostIdentity(ctx)
 	default:
@@ -973,6 +986,12 @@ func (e *Engine) CreateSpace(ctx context.Context, req CreateSpaceRequest) (recov
 	if err != nil {
 		return "", nil, err
 	}
+	installedMB := false
+	defer func() {
+		if !installedMB {
+			closeMailbox(mb)
+		}
+	}()
 	var groupETag string
 	if rm, ok := mb.(*mailbox.RelayMailbox); ok {
 		groupETag, _, err = rm.InitSpace(ctx, group, req.InviteToken)
@@ -1014,6 +1033,7 @@ func (e *Engine) CreateSpace(ctx context.Context, req CreateSpaceRequest) (recov
 	}
 
 	e.mu.Lock()
+	prevMB := e.mb
 	e.cfg = sc
 	e.meta = &meta
 	e.group = &group
@@ -1021,6 +1041,7 @@ func (e *Engine) CreateSpace(ctx context.Context, req CreateSpaceRequest) (recov
 	e.epochKey = epochKey
 	e.subkeys = sub
 	e.mb = mb
+	installedMB = true
 	e.leases = e.newLeaseManager(mb, root.SpaceID, 1, hostID, hostName, sub, e.clock)
 	e.lastCompactionAt = now
 	e.resetHostListCachesLocked()
@@ -1033,6 +1054,9 @@ func (e *Engine) CreateSpace(ctx context.Context, req CreateSpaceRequest) (recov
 	e.state = "idle"
 	e.lastError = ""
 	e.mu.Unlock()
+	if prevMB != mb {
+		closeMailbox(prevMB)
+	}
 
 	e.store.SetSyncCredentialsEnabled(sc.SyncCredentials)
 	e.store.SetSyncRecorder(hostID, e.clock.Next)
@@ -1277,6 +1301,7 @@ func (e *Engine) PreviewJoinSpace(ctx context.Context, pairURI string) (domain.S
 	if err != nil {
 		return domain.SyncDryRunPreview{}, err
 	}
+	defer closeMailbox(mb)
 	previewEpoch := p.Epoch
 	if grp, _, gErr := e.fetchGroupFrom(ctx, mb); gErr == nil && grp != nil {
 		if err := verifyJoinGroupAuthority(p, *grp); err != nil {
@@ -1359,6 +1384,12 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 	if err != nil {
 		return nil, err
 	}
+	installedMB := false
+	defer func() {
+		if !installedMB {
+			closeMailbox(mb)
+		}
+	}()
 	grp, grpETag, gErr := e.fetchGroupFrom(ctx, mb)
 	if gErr != nil || grp == nil {
 		return nil, fmt.Errorf("无法读取或校验空间 group.json（请先在已有电脑批准本机入组身份码）: %w", gErr)
@@ -1435,6 +1466,7 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 	}
 
 	e.mu.Lock()
+	prevMB := e.mb
 	e.cfg = sc
 	e.meta = &meta
 	e.group = grp
@@ -1442,6 +1474,7 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 	e.epochKey = ek
 	e.subkeys = sub
 	e.mb = mb
+	installedMB = true
 	e.leases = e.newLeaseManager(mb, p.SpaceID, epoch, hostID, hostName, sub, e.clock)
 	e.lastCompactionAt = now
 	e.resetHostListCachesLocked()
@@ -1454,6 +1487,9 @@ func (e *Engine) JoinSpace(ctx context.Context, pairURI, strategy string) (*doma
 	e.state = "idle"
 	e.lastError = ""
 	e.mu.Unlock()
+	if prevMB != mb {
+		closeMailbox(prevMB)
+	}
 
 	e.store.SetSyncCredentialsEnabled(sc.SyncCredentials)
 	e.store.SetSyncRecorder(hostID, e.clock.Next)
@@ -1539,6 +1575,7 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 	if err != nil {
 		return nil, err
 	}
+	defer closeMailbox(rootMB)
 	curGroup, curETag, err := e.fetchGroupFrom(ctx, rootMB)
 	if err != nil {
 		return nil, fmt.Errorf("无法读取空间 group.json: %w", err)
@@ -1630,6 +1667,12 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 	if err != nil {
 		return nil, err
 	}
+	installedMB := false
+	defer func() {
+		if !installedMB {
+			closeMailbox(mb)
+		}
+	}()
 	sub, err := DeriveEpochSubkeys(epochKey, root.SpaceID, nextGroup.Epoch)
 	if err != nil {
 		return nil, err
@@ -1656,6 +1699,7 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 	}
 
 	e.mu.Lock()
+	prevMB := e.mb
 	e.cfg = sc
 	e.meta = &meta
 	e.group = &nextGroup
@@ -1663,6 +1707,7 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 	e.epochKey = epochKey
 	e.subkeys = sub
 	e.mb = mb
+	installedMB = true
 	e.leases = e.newLeaseManager(mb, root.SpaceID, nextGroup.Epoch, hostID, hostName, sub, e.clock)
 	e.lastCompactionAt = now
 	e.resetHostListCachesLocked()
@@ -1675,6 +1720,9 @@ func (e *Engine) RecoverSpaceWithMnemonic(ctx context.Context, phrase string, re
 	e.state = "idle"
 	e.lastError = ""
 	e.mu.Unlock()
+	if prevMB != mb {
+		closeMailbox(prevMB)
+	}
 
 	e.store.SetSyncCredentialsEnabled(sc.SyncCredentials)
 	e.store.SetSyncRecorder(hostID, e.clock.Next)
@@ -2037,6 +2085,12 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 	if err != nil {
 		return nil, err
 	}
+	installedMB := false
+	defer func() {
+		if !installedMB {
+			closeMailbox(newMB)
+		}
+	}()
 	if rm, ok := newMB.(*mailbox.RelayMailbox); ok {
 		if _, _, err := rm.InitSpace(ctx, group, req.InviteToken); err != nil {
 			// If space already initialized on target relay, fetch current group ETag and update via PutIfMatch.
@@ -2058,7 +2112,9 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 
 	// Switch engine to new mailbox and upload full merged snapshot.
 	e.mu.Lock()
+	prevMB := e.mb
 	e.mb = newMB
+	installedMB = true
 	e.cfg.MailboxKind = newCfg.MailboxKind
 	if newCfg.RelayURL != "" {
 		e.cfg.RelayURL = newCfg.RelayURL
@@ -2079,6 +2135,9 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 	e.uploadedBlobsSeeded = false
 	e.uploadedBlobRetryAfter = make(map[string]time.Time)
 	e.mu.Unlock()
+	if prevMB != nil && prevMB != newMB {
+		defer closeMailbox(prevMB)
+	}
 
 	if baseOps, bErr := e.store.ExportBaselineOps(ctx, hostID, attachDays); bErr == nil {
 		_ = e.uploadSnapshot(ctx, baseOps, false)
@@ -2241,14 +2300,16 @@ func (e *Engine) RunLoop(ctx context.Context) {
 		}
 		rm, ok := e.mb.(*mailbox.RelayMailbox)
 		enabled := e.enabled
-		if !ok || !enabled {
+		if !ok || !enabled || e.closed.Load() {
 			e.mu.Unlock()
 			return
 		}
 		wsCtx, cancel := context.WithCancel(ctx)
 		e.wsCancel = cancel
 		e.mu.Unlock()
+		e.workersWG.Add(1)
 		go func() {
+			defer e.workersWG.Done()
 			backoff := 2 * time.Second
 			const maxBackoff = 60 * time.Second
 			for {
@@ -4109,7 +4170,20 @@ func (e *Engine) compactWithPolicy(ctx context.Context, pruneOld bool, emergency
 		retainGenerations = 1
 	}
 	if pruneOld {
-		if objs, lErr := mb.List(ctx, fmt.Sprintf("hosts/%s/", hostID)); lErr == nil {
+		selfPrefix := fmt.Sprintf("hosts/%s/", hostID)
+		allHostObjs, hostsListErr := mb.List(ctx, "hosts/")
+		var objs []mailbox.MailboxObject
+		var selfListErr error
+		if hostsListErr == nil {
+			for _, o := range allHostObjs {
+				if strings.HasPrefix(o.Key, selfPrefix) {
+					objs = append(objs, o)
+				}
+			}
+		} else {
+			objs, selfListErr = mb.List(ctx, selfPrefix)
+		}
+		if hostsListErr == nil || selfListErr == nil {
 			var snaps []mailbox.MailboxObject
 			var keysToDelete []string
 			for _, o := range objs {
@@ -4169,10 +4243,13 @@ func (e *Engine) compactWithPolicy(ctx context.Context, pruneOld bool, emergency
 			deleteKeysParallel(ctx, mb, keysToDelete, mailboxDeleteWorkers)
 		}
 		_, _ = e.store.PruneUploadedSyncOpsBefore(ctx, opCutoff)
-		if pruner, ok := any(e.store).(interface {
-			PruneStaleSyncMetadata(context.Context, time.Duration) error
-		}); ok {
-			_ = pruner.PruneStaleSyncMetadata(ctx, tombstoneRetentionAge)
+		if hostsListErr == nil {
+			safeAge := computeSafeTombstoneRetentionAge(now, hostID, allHostObjs)
+			if pruner, ok := any(e.store).(interface {
+				PruneStaleSyncMetadata(context.Context, time.Duration) error
+			}); ok {
+				_ = pruner.PruneStaleSyncMetadata(ctx, safeAge)
+			}
 		}
 	}
 
@@ -4196,6 +4273,63 @@ func (e *Engine) compactWithPolicy(ctx context.Context, pruneOld bool, emergency
 		_ = e.store.SaveSyncSpaceMeta(ctx, *metaToSave)
 	}
 	return nil
+}
+
+// computeSafeTombstoneRetentionAge returns the minimum safe tombstone retention duration
+// so tombstones newer than any offline peer's latest snapshot in hosts/ are never pruned
+// (preventing zombie task resurrection when that peer comes back online).
+func computeSafeTombstoneRetentionAge(now time.Time, selfHostID string, hostObjs []mailbox.MailboxObject) time.Duration {
+	safeAge := tombstoneRetentionAge
+	snapsByPeer := make(map[string][]string)
+	modTimeByKey := make(map[string]time.Time)
+	for _, o := range hostObjs {
+		parts := strings.Split(o.Key, "/")
+		if len(parts) < 4 || parts[0] != "hosts" || parts[2] != "snapshots" {
+			continue
+		}
+		peerID := parts[1]
+		if peerID == "" || peerID == selfHostID {
+			continue
+		}
+		snapsByPeer[peerID] = append(snapsByPeer[peerID], o.Key)
+		if !o.ModTime.IsZero() {
+			modTimeByKey[o.Key] = o.ModTime.UTC()
+		}
+	}
+	var oldestPeerSnapshot time.Time
+	for _, sKeys := range snapsByPeer {
+		var peerSnapTime time.Time
+		if _, _, latestKey := selectLatestCompleteSnapshotGen(sKeys); latestKey != "" {
+			if ms, ok := extractSnapshotTimeMs(latestKey); ok {
+				peerSnapTime = time.UnixMilli(ms).UTC()
+			} else if mt := modTimeByKey[latestKey]; !mt.IsZero() {
+				peerSnapTime = mt
+			}
+		} else {
+			// Conservative fallback if peer only has incomplete snapshot parts.
+			for _, k := range sKeys {
+				var cand time.Time
+				if ms, ok := extractSnapshotTimeMs(k); ok {
+					cand = time.UnixMilli(ms).UTC()
+				} else if mt := modTimeByKey[k]; !mt.IsZero() {
+					cand = mt
+				}
+				if !cand.IsZero() && (peerSnapTime.IsZero() || cand.Before(peerSnapTime)) {
+					peerSnapTime = cand
+				}
+			}
+		}
+		if !peerSnapTime.IsZero() && (oldestPeerSnapshot.IsZero() || peerSnapTime.Before(oldestPeerSnapshot)) {
+			oldestPeerSnapshot = peerSnapTime
+		}
+	}
+	if !oldestPeerSnapshot.IsZero() && oldestPeerSnapshot.Before(now) {
+		needed := now.Sub(oldestPeerSnapshot) + 24*time.Hour
+		if needed > safeAge {
+			safeAge = needed
+		}
+	}
+	return safeAge
 }
 
 func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {

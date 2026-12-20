@@ -506,6 +506,7 @@ func (u *Updater) downloadFile(ctx context.Context, rawURL, dstPath string, expe
 			return u.validateDownloadURL(r.URL.String())
 		},
 	}
+	defer dlClient.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err

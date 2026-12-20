@@ -363,6 +363,19 @@ func (s *Scheduler) maybeUploadTaskScreenPeriodic(taskID, scr string) {
 	s.uploadTaskScreenAndStepsAsync(id)
 }
 
+func (s *Scheduler) pruneScreenBlobPeriodic(now time.Time, activeIDs map[string]bool, focusedTaskID string) {
+	if s == nil {
+		return
+	}
+	s.screenBlobUploadMu.Lock()
+	for tid, ts := range s.screenBlobLastPeriodic {
+		if now.Sub(ts) > time.Hour || (activeIDs != nil && !activeIDs[tid] && tid != focusedTaskID) {
+			delete(s.screenBlobLastPeriodic, tid)
+		}
+	}
+	s.screenBlobUploadMu.Unlock()
+}
+
 // UploadTaskScreenAndStepsNow synchronously uploads the task's latest terminal screen and steps blobs.
 func (s *Scheduler) UploadTaskScreenAndStepsNow(parentCtx context.Context, taskID string) {
 	s.uploadTaskScreenAndStepsNow(parentCtx, taskID)

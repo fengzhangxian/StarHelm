@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -195,6 +196,11 @@ type Manager struct {
 
 	wakeTunnelCh chan struct{}
 	closed       atomic.Bool
+
+	loadSettingsFn       func(ctx context.Context) (domain.AppSettings, error)
+	runTunnelSessionFn   func(ctx context.Context, relayBaseURL string) error
+	tunnelBackoffInitial time.Duration
+	networkWatchInterval time.Duration
 
 	widgetPushMu       sync.Mutex
 	widgetPushTimer    *time.Timer
@@ -1330,16 +1336,49 @@ const (
 	connectSleepWakeGap         = 35 * time.Second
 )
 
+func (m *Manager) loadSettings(ctx context.Context) (domain.AppSettings, error) {
+	if m.loadSettingsFn != nil {
+		return m.loadSettingsFn(ctx)
+	}
+	return m.store.LoadSettings(ctx)
+}
+
+func jitterBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	// Apply +/-25% uniform jitter to prevent synchronized reconnect storms.
+	factor := 0.75 + randv2.Float64()*0.5
+	jittered := time.Duration(float64(d) * factor)
+	if jittered <= 0 {
+		return time.Millisecond
+	}
+	return jittered
+}
+
 func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	defer func() {
+		loopCancel()
+		<-watchDone
+	}()
+
+	watchInterval := m.networkWatchInterval
+	if watchInterval <= 0 {
+		watchInterval = connectNetworkWatchInterval
+	}
+
 	// Monitor OS network interface changes (VPN connect/disconnect, Wi-Fi switches) & laptop sleep/wake
 	go func() {
+		defer close(watchDone)
 		lastFP := InterfaceFingerprint()
 		lastTick := time.Now()
-		tk := time.NewTicker(connectNetworkWatchInterval)
+		tk := time.NewTicker(watchInterval)
 		defer tk.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
 				return
 			case now := <-tk.C:
 				wallGap := now.Sub(lastTick)
@@ -1347,7 +1386,7 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 				fp := InterfaceFingerprint()
 				if wallGap > connectSleepWakeGap || (fp != "" && fp != lastFP) {
 					lastFP = fp
-					if cfg, err := m.store.LoadSettings(ctx); err == nil {
+					if cfg, err := m.loadSettings(loopCtx); err == nil {
 						m.refreshLocalRoutesAndSync(cfg.EffectiveConnectConfig())
 					}
 					m.triggerTunnelReconnect()
@@ -1356,14 +1395,44 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 		}
 	}()
 
-	backoff := time.Second
+	initialBackoff := m.tunnelBackoffInitial
+	if initialBackoff <= 0 {
+		initialBackoff = time.Second
+	}
+	const maxBackoff = 15 * time.Second
+	backoff := initialBackoff
+
+	waitBackoff := func() bool {
+		wait := jitterBackoff(backoff)
+		select {
+		case <-loopCtx.Done():
+			return false
+		case <-m.wakeTunnelCh:
+			backoff = initialBackoff
+			return true
+		case <-time.After(wait):
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			return true
+		}
+	}
+
 	for {
-		if ctx.Err() != nil {
+		if loopCtx.Err() != nil {
 			return
 		}
-		cfg, err := m.store.LoadSettings(ctx)
+		cfg, err := m.loadSettings(loopCtx)
 		if err != nil {
-			return
+			if loopCtx.Err() != nil {
+				return
+			}
+			m.setRelayStatus(false, "", err.Error())
+			if !waitBackoff() {
+				return
+			}
+			continue
 		}
 		cc := cfg.EffectiveConnectConfig()
 		sc := cfg.EffectiveSyncConfig()
@@ -1379,7 +1448,7 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 		if targetRelayURL == "" {
 			m.setRelayStatus(false, "", "")
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
 				return
 			case <-m.wakeTunnelCh:
 			}
@@ -1387,12 +1456,16 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 		}
 
 		start := time.Now()
-		err = m.runSingleTunnelSession(ctx, targetRelayURL)
-		if ctx.Err() != nil {
+		if m.runTunnelSessionFn != nil {
+			err = m.runTunnelSessionFn(loopCtx, targetRelayURL)
+		} else {
+			err = m.runSingleTunnelSession(loopCtx, targetRelayURL)
+		}
+		if loopCtx.Err() != nil {
 			return
 		}
 		if time.Since(start) > 20*time.Second {
-			backoff = time.Second
+			backoff = initialBackoff
 		}
 		errMsg := ""
 		if err != nil {
@@ -1400,16 +1473,8 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 		}
 		m.setRelayStatus(false, "", errMsg)
 
-		select {
-		case <-ctx.Done():
+		if !waitBackoff() {
 			return
-		case <-m.wakeTunnelCh:
-			backoff = time.Second
-		case <-time.After(backoff):
-			backoff *= 2
-			if backoff > 15*time.Second {
-				backoff = 15 * time.Second
-			}
 		}
 	}
 }
@@ -1420,9 +1485,13 @@ func (m *Manager) runSingleTunnelSession(ctx context.Context, relayBaseURL strin
 	wsURL = strings.Replace(wsURL, "http://", "ws://", 1)
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
-	wsConn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	wsConn, httpResp, err := websocket.Dial(dialCtx, wsURL, nil)
 	dialCancel()
 	if err != nil {
+		if httpResp != nil && httpResp.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
+			_ = httpResp.Body.Close()
+		}
 		return fmt.Errorf("连接中继失败: %w", err)
 	}
 	wsConn.SetReadLimit(connectproto.MaxHTTPBodyBytes)

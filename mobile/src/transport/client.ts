@@ -66,6 +66,7 @@ export interface ConnectClientOptions {
   onRoutesUpdated?: (routes: RouteCandidate[]) => void;
   fetchImpl?: typeof fetch;
   wsCtor?: typeof WebSocket;
+  wsOpenTimeoutMs?: number;
 }
 
 async function fetchWithTimeout(
@@ -285,6 +286,7 @@ export class ConnectClient {
   private readonly hostPubBytes: Uint8Array;
   private readonly fetchFn: typeof fetch;
   private readonly wsCtor: typeof WebSocket;
+  private readonly wsOpenTimeoutMs: number;
   private readonly onStatusChange?: (s: ConnectionSnapshot) => void;
   private readonly onEvent?: (ev: WSEventMessage) => void;
   private readonly onRevoked?: () => void;
@@ -298,8 +300,10 @@ export class ConnectClient {
   private c2sSeq = 0;
   private lastS2CSeq = 0;
   private lastEventSeq = 0;
+  private openTimeout: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimeout: ReturnType<typeof setTimeout> | null = null;
+  private pendingPongResolvers: Array<(ok: boolean) => void> = [];
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private stopped = false;
@@ -316,6 +320,10 @@ export class ConnectClient {
     this.hostPubBytes = decodeB64Url(opts.host.hostPubKey);
     this.fetchFn = opts.fetchImpl || fetch;
     this.wsCtor = opts.wsCtor || WebSocket;
+    this.wsOpenTimeoutMs =
+      typeof opts.wsOpenTimeoutMs === 'number' && opts.wsOpenTimeoutMs > 0
+        ? Math.floor(opts.wsOpenTimeoutMs)
+        : 10_000;
     this.onStatusChange = opts.onStatusChange;
     this.onEvent = opts.onEvent;
     this.onRevoked = opts.onRevoked;
@@ -852,9 +860,30 @@ export class ConnectClient {
 
     const ws = new this.wsCtor(wsUrl);
     this.ws = ws;
+    if (this.openTimeout) {
+      clearTimeout(this.openTimeout);
+      this.openTimeout = null;
+    }
+    this.openTimeout = setTimeout(() => {
+      this.openTimeout = null;
+      if (this.stopped || this.ws !== ws) return;
+      if (ws.readyState === 0) {
+        this.markSessionClosed(sess.sessionId);
+        if (this.session?.sessionId === sess.sessionId) {
+          this.session = null;
+        }
+        this.closeWebSocketOnly();
+        this.setStatus({ ...this.status, state: 'offline' });
+        this.scheduleReconnect();
+      }
+    }, this.wsOpenTimeoutMs);
 
     ws.onopen = () => {
       if (this.stopped || this.ws !== ws) return;
+      if (this.openTimeout) {
+        clearTimeout(this.openTimeout);
+        this.openTimeout = null;
+      }
       this.reconnectAttempts = 0;
       this.startHeartbeat();
     };
@@ -879,6 +908,7 @@ export class ConnectClient {
             clearTimeout(this.pongTimeout);
             this.pongTimeout = null;
           }
+          this.resolvePendingPongs(true);
           return;
         }
         if (ev.type === 'ping') {
@@ -904,6 +934,10 @@ export class ConnectClient {
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      if (this.openTimeout) {
+        clearTimeout(this.openTimeout);
+        this.openTimeout = null;
+      }
       this.markSessionClosed(sess.sessionId);
       this.ws = null;
       this.wsSessionId = '';
@@ -911,6 +945,7 @@ export class ConnectClient {
         this.session = null;
       }
       this.clearHeartbeat();
+      this.resolvePendingPongs(false);
       if (!this.stopped) {
         this.setStatus({ ...this.status, state: 'offline' });
         this.scheduleReconnect();
@@ -923,10 +958,21 @@ export class ConnectClient {
     };
   }
 
-  private sendWS(ev: WSEventMessage): void {
+  private resolvePendingPongs(ok: boolean): void {
+    if (this.pendingPongResolvers.length === 0) return;
+    const waiters = this.pendingPongResolvers;
+    this.pendingPongResolvers = [];
+    for (const resolve of waiters) {
+      try {
+        resolve(ok);
+      } catch {}
+    }
+  }
+
+  private sendWS(ev: WSEventMessage): boolean {
     const ws = this.ws;
     const sess = this.session;
-    if (!ws || !sess || ws.readyState !== 1) return;
+    if (!ws || !sess || ws.readyState !== 1) return false;
     this.c2sSeq++;
     const ct = encryptAesGcm(
       sess.c2sKey,
@@ -934,44 +980,80 @@ export class ConnectClient {
       utf8ToBytes(JSON.stringify(ev)),
       utf8ToBytes(sess.sessionId),
     );
-    ws.send(JSON.stringify({ seq: this.c2sSeq, ciphertext: encodeB64Url(ct) }));
+    try {
+      ws.send(JSON.stringify({ seq: this.c2sSeq, ciphertext: encodeB64Url(ct) }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private startHeartbeat(): void {
     this.clearHeartbeat();
     this.pingTimer = setInterval(() => {
-      this.sendProbePing(10_000);
+      void this.sendProbePing(10_000);
     }, 20_000);
   }
 
-  private sendProbePing(timeoutMs: number): void {
+  private sendProbePing(timeoutMs: number): Promise<boolean> {
     if (!this.ws || this.ws.readyState !== 1) {
       this.connect().catch(() => {});
-      return;
+      return Promise.resolve(false);
     }
-    this.sendWS({ seq: 0, type: 'ping', tsMs: this.nowMs() });
-    if (this.pongTimeout) clearTimeout(this.pongTimeout);
-    this.pongTimeout = setTimeout(() => {
-      this.pongTimeout = null;
+    const sent = this.sendWS({ seq: 0, type: 'ping', tsMs: this.nowMs() });
+    if (!sent) {
       this.markSessionClosed(this.session?.sessionId || this.wsSessionId);
       this.session = null;
       this.closeWebSocketOnly();
       this.connect({ force: true }).catch(() => {});
-    }, timeoutMs);
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>(resolve => {
+      this.pendingPongResolvers.push(resolve);
+      if (this.pongTimeout) clearTimeout(this.pongTimeout);
+      this.pongTimeout = setTimeout(() => {
+        this.pongTimeout = null;
+        this.markSessionClosed(this.session?.sessionId || this.wsSessionId);
+        this.session = null;
+        this.closeWebSocketOnly();
+        this.connect({ force: true }).catch(() => {});
+      }, timeoutMs);
+    });
   }
 
   /**
    * Called immediately when mobile returns to foreground (AppState -> active):
-   * fires an immediate 1.5s health ping instead of waiting 20s for idle heartbeat.
+   * forces reconnect if disconnected or session is expiring, or fires an immediate
+   * health ping. Resolves `true` once live (pong received or reconnect succeeded)
+   * and `false` if disconnected/reconnecting failed.
    */
-  public onForegroundResume(): void {
-    if (this.stopped) return;
-    if (!this.ws || this.ws.readyState !== 1) {
-      this.connect({ silent: true, force: true }).catch(() => {});
-      return;
+  public async onForegroundResume(): Promise<boolean> {
+    if (this.stopped) return false;
+    if (
+      !this.ws ||
+      this.ws.readyState !== 1 ||
+      !this.session ||
+      Date.now() >= this.session.expiresAtMs - 15_000
+    ) {
+      try {
+        await this.connect({ silent: true, force: true });
+        return !this.stopped && this.status.state === 'connected';
+      } catch {
+        return false;
+      }
     }
     const timeoutMs = this.status.routeKind === 'lan' ? 2500 : 4500;
-    this.sendProbePing(timeoutMs);
+    const pongOk = await this.sendProbePing(timeoutMs);
+    if (pongOk) return true;
+    if (this.connectingPromise && !this.stopped) {
+      try {
+        await this.connectingPromise;
+        return !this.stopped && this.status.state === 'connected';
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   private clearHeartbeat(): void {
@@ -986,7 +1068,12 @@ export class ConnectClient {
   }
 
   private closeWebSocketOnly(): void {
+    if (this.openTimeout) {
+      clearTimeout(this.openTimeout);
+      this.openTimeout = null;
+    }
     this.clearHeartbeat();
+    this.resolvePendingPongs(false);
     if (this.wsSessionId) {
       this.markSessionClosed(this.wsSessionId);
       this.wsSessionId = '';
@@ -1005,7 +1092,9 @@ export class ConnectClient {
 
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
-    const delayMs = Math.min(30_000, 3000 * Math.pow(2, Math.min(this.reconnectAttempts, 3)));
+    const baseDelayMs = Math.min(30_000, 3000 * Math.pow(2, Math.min(this.reconnectAttempts, 3)));
+    const jitterFactor = 0.75 + Math.random() * 0.5; // ±25% random jitter
+    const delayMs = Math.max(500, Math.round(baseDelayMs * jitterFactor));
     this.reconnectAttempts++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
