@@ -8,9 +8,9 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
+import { GlassBlurLayer, GlassTopSheen } from './LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
 
 interface BottomSheetProps {
@@ -47,24 +47,15 @@ export function BottomSheet({ visible, title, theme, onClose, zIndex = 100, chil
           style={[
             styles.sheet,
             {
-              backgroundColor: Platform.OS === 'ios' ? theme.glassBgStrong : theme.bg,
+              backgroundColor: theme.glassBgStrong,
               borderColor: theme.glassBorder,
               paddingBottom: Math.max(insets.bottom, 14) + 8,
             },
             webGlass as never,
           ]}
         >
-          {Platform.OS === 'ios' && (
-            <BlurView
-              intensity={theme.blurIntensity + 14}
-              tint={theme.blurTint}
-              style={StyleSheet.absoluteFill}
-            />
-          )}
-          <View
-            pointerEvents="none"
-            style={[styles.topSheen, { backgroundColor: theme.glassHighlight }]}
-          />
+          <GlassBlurLayer theme={theme} strong />
+          <GlassTopSheen theme={theme} inset={20} />
           <View style={[styles.handle, { backgroundColor: theme.text3 }]} />
           <View style={[styles.hd, { borderBottomColor: theme.border }]}>
             <Text style={[styles.title, { color: theme.text1 }]}>{title}</Text>
@@ -95,14 +86,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: 0,
     maxHeight: '86%',
     overflow: 'hidden',
-  },
-  topSheen: {
-    position: 'absolute',
-    top: 0,
-    left: 20,
-    right: 20,
-    height: 1,
-    opacity: 0.5,
   },
   handle: {
     width: 38,

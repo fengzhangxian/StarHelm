@@ -824,6 +824,14 @@ func (e *Engine) ResolveMachineClone(ctx context.Context, mode string) (*domain.
 		if err := e.store.DeleteSyncSpaceMeta(ctx); err != nil {
 			return nil, err
 		}
+		if _, err := e.store.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+			sc := s.EffectiveSyncConfig()
+			sc.Enabled = false
+			s.Sync = &sc
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 		e.mu.Lock()
 		e.cloneNotice = nil
 		e.meta = nil
@@ -835,6 +843,7 @@ func (e *Engine) ResolveMachineClone(ctx context.Context, mode string) (*domain.
 		e.leases = nil
 		e.clock = nil
 		e.lastError = ""
+		e.cfg.Enabled = false
 		e.enabled = false
 		e.state = "disabled"
 		e.mu.Unlock()
@@ -2693,7 +2702,7 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 			if e.closed.Load() || e.blobGCInFlight.Load() {
 				return
 			}
-			_ = e.runOrphanBlobGCWithCutoff(e.lifecycleCtx(), chunkRetentionAge, false)
+			_, _ = e.runOrphanBlobGCWithCutoff(e.lifecycleCtx(), chunkRetentionAge, false)
 		}()
 	}
 
@@ -4234,10 +4243,11 @@ func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
 // Any failure listing/fetching/decrypting local refs, host objects, snapshots, or uncompacted ops aborts BEFORE deleting any blob.
 // Chunk fetches run with bounded parallelism and the GC lease is automatically renewed if GC runs >60s.
 func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
-	return e.runOrphanBlobGCWithCutoff(ctx, chunkRetentionAge, true)
+	_, err := e.runOrphanBlobGCWithCutoff(ctx, chunkRetentionAge, true)
+	return err
 }
 
-func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.Duration, waitIfBusy bool) error {
+func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.Duration, waitIfBusy bool) (bool, error) {
 	if cutoffAge < 0 {
 		cutoffAge = chunkRetentionAge
 	}
@@ -4250,7 +4260,7 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 		}()
 	} else {
 		if !e.blobGCMu.TryLock() {
-			return nil
+			return false, nil
 		}
 		e.blobGCInFlight.Store(true)
 		defer func() {
@@ -4260,8 +4270,15 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	}
 
 	tok, ok, err := e.AcquireLease(ctx, "worker:blob_gc", "", 2*time.Minute)
-	if err != nil || !ok {
-		return err
+	if !ok {
+		var held *LeaseHeldError
+		if err == nil || errors.As(err, &held) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err != nil {
+		return false, err
 	}
 	gcCtx, gcCancel := context.WithCancel(ctx)
 	renewStop := make(chan struct{})
@@ -4312,18 +4329,18 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	subCopy := e.subkeys
 	e.mu.RUnlock()
 	if mb == nil {
-		return nil
+		return false, nil
 	}
 
 	blobs, err := mb.List(gcCtx, "blobs/")
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Collect referenced blob hashes from store (task_runs, attachments, blob_ref ops) — fail closed on error.
 	referenced := map[string]bool{}
 	storeRefs, sErr := e.store.ListReferencedBlobHashes(gcCtx)
 	if sErr != nil {
-		return fmt.Errorf("sync: orphan blob gc list store refs: %w", sErr)
+		return false, fmt.Errorf("sync: orphan blob gc list store refs: %w", sErr)
 	}
 	for h := range storeRefs {
 		if nh := strings.ToLower(strings.TrimSpace(h)); nh != "" {
@@ -4332,7 +4349,7 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	}
 	runs, rErr := e.store.ListActiveTaskRuns(gcCtx, 30*24*time.Hour)
 	if rErr != nil {
-		return fmt.Errorf("sync: orphan blob gc list active runs: %w", rErr)
+		return false, fmt.Errorf("sync: orphan blob gc list active runs: %w", rErr)
 	}
 	for _, r := range runs {
 		if nh := strings.ToLower(strings.TrimSpace(r.DeltaBlobSHA256)); nh != "" {
@@ -4341,11 +4358,11 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	}
 	// Fail-closed scan of all hosts' latest snapshots AND uncompacted ops newer than each host's latest snapshot.
 	if metaCopy == nil || subCopy == nil {
-		return errors.New("sync: orphan blob gc missing space metadata or subkeys")
+		return false, errors.New("sync: orphan blob gc missing space metadata or subkeys")
 	}
 	hostObjs, hErr := mb.List(gcCtx, "hosts/")
 	if hErr != nil {
-		return fmt.Errorf("sync: orphan blob gc list hosts: %w", hErr)
+		return false, fmt.Errorf("sync: orphan blob gc list hosts: %w", hErr)
 	}
 	snapsByHost := map[string][]string{}
 	opsByHost := map[string][]string{}
@@ -4473,7 +4490,7 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 		}
 		wg.Wait()
 		if firstErr != nil {
-			return firstErr
+			return false, firstErr
 		}
 	}
 
@@ -4505,7 +4522,7 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	if metaToSave != nil {
 		_ = e.store.SaveSyncSpaceMeta(gcCtx, *metaToSave)
 	}
-	return nil
+	return true, nil
 }
 
 // GetSpaceUsageBreakdown lists mailbox objects under a bounded timeout and aggregates
@@ -4608,6 +4625,37 @@ func (e *Engine) refreshQuota(ctx context.Context) (mailbox.QuotaInfo, error) {
 	return mailbox.QuotaInfo{}, err
 }
 
+// CompactSnapshotOnly reclaims archived task blob references, flushes any queued local sync ops,
+// and runs aggressive snapshot compaction without executing distributed OrphanBlobGC.
+func (e *Engine) CompactSnapshotOnly(ctx context.Context) (map[string]any, error) {
+	e.syncRunMu.Lock()
+	defer e.syncRunMu.Unlock()
+
+	e.mu.RLock()
+	enabled := e.enabled
+	mb := e.mb
+	hasMeta := e.meta != nil
+	e.mu.RUnlock()
+	if !enabled || mb == nil || !hasMeta {
+		return nil, errors.New("sync: space is not enabled")
+	}
+
+	reclaimedTasks := e.reclaimArchivedTaskBlobs(ctx)
+	if reclaimedTasks > 0 {
+		_ = e.FlushPendingOps(ctx)
+	} else if pending, pErr := e.store.CountPendingSyncOps(ctx); pErr == nil && pending > 0 {
+		_ = e.FlushPendingOps(ctx)
+	}
+	if err := e.compactWithPolicy(ctx, true, true); err != nil {
+		e.handleMailboxError(ctx, err)
+		return nil, err
+	}
+	return map[string]any{
+		"ok":             true,
+		"reclaimedTasks": reclaimedTasks,
+	}, nil
+}
+
 // CompactAndGCNow performs on-demand aggressive compaction (keeping only the latest snapshot generation
 // and pruning ops >1h old) followed by orphan blob GC with a 1-hour grace period, refreshes quota &
 // usage breakdown, and returns before/after/reclaimed byte metrics along with live SyncStatus.
@@ -4635,12 +4683,15 @@ func (e *Engine) CompactAndGCNow(ctx context.Context) (map[string]any, error) {
 		beforeBytes = st.UsedBytes
 	}
 
-	_ = e.reclaimArchivedTaskBlobs(ctx)
+	if e.reclaimArchivedTaskBlobs(ctx) > 0 {
+		_ = e.FlushPendingOps(ctx)
+	}
 	if err := e.compactWithPolicy(ctx, true, true); err != nil {
 		e.handleMailboxError(ctx, err)
 		return nil, err
 	}
-	if err := e.runOrphanBlobGCWithCutoff(ctx, 1*time.Hour, true); err != nil {
+	gcRan, err := e.runOrphanBlobGCWithCutoff(ctx, 1*time.Hour, true)
+	if err != nil {
 		return nil, err
 	}
 
@@ -4666,13 +4717,18 @@ func (e *Engine) CompactAndGCNow(ctx context.Context) (map[string]any, error) {
 
 	status := e.Status(ctx)
 	e.emitStatus(ctx)
-	return map[string]any{
+	res := map[string]any{
 		"beforeBytes":    beforeBytes,
 		"afterBytes":     afterBytes,
 		"reclaimedBytes": reclaimedBytes,
 		"breakdown":      breakdown,
 		"status":         status,
-	}, nil
+	}
+	if !gcRan {
+		res["gcSkipped"] = true
+		res["message"] = "其他设备正在执行孤立附件清理，已先完成快照压缩，请稍后再试"
+	}
+	return res, nil
 }
 
 // SetSelfUpdateProgress updates this host's self-update progress state in memory and

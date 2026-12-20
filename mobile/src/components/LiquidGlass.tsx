@@ -41,15 +41,22 @@ export function LiquidBackdrop({
       {/* Theme-native directional atmospheric refraction (adapts to emerald, amber, violet, warm paper, celadon...) */}
       <LinearGradient
         colors={[theme.orb1, 'transparent']}
-        start={{ x: 0.1, y: 0 }}
-        end={{ x: 0.85, y: 0.55 }}
+        start={{ x: 0.05, y: 0 }}
+        end={{ x: 0.82, y: 0.52 }}
         style={StyleSheet.absoluteFill}
         pointerEvents="none"
       />
       <LinearGradient
         colors={['transparent', theme.orb2]}
-        start={{ x: 0.15, y: 0.45 }}
-        end={{ x: 1, y: 1 }}
+        start={{ x: 0.18, y: 0.42 }}
+        end={{ x: 1, y: 0.96 }}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      />
+      <LinearGradient
+        colors={[theme.orb3, 'transparent']}
+        start={{ x: 0, y: 0.95 }}
+        end={{ x: 0.72, y: 0.42 }}
         style={StyleSheet.absoluteFill}
         pointerEvents="none"
       />
@@ -59,14 +66,72 @@ export function LiquidBackdrop({
 }
 
 /**
+ * Shared real backdrop blur layer for both iOS (UIBlurEffect) and Android (dimezisBlurView).
+ * Keep inside an `overflow: 'hidden'` container so native blur clips strictly to borderRadius.
+ */
+export function GlassBlurLayer({
+  theme,
+  strong = false,
+}: {
+  theme: ThemePalette;
+  strong?: boolean;
+}) {
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return null;
+  const intensity =
+    Platform.OS === 'android'
+      ? strong
+        ? Math.min(48, theme.blurIntensity + 14)
+        : theme.blurIntensity
+      : strong
+        ? Math.min(54, theme.blurIntensity + 14)
+        : theme.blurIntensity;
+
+  return (
+    <BlurView
+      pointerEvents="none"
+      intensity={intensity}
+      tint={theme.blurTint}
+      experimentalBlurMethod={Platform.OS === 'android' ? 'dimezisBlurView' : undefined}
+      blurReductionFactor={Platform.OS === 'android' ? 4 : undefined}
+      style={StyleSheet.absoluteFill}
+    />
+  );
+}
+
+/**
+ * Delicate 1px horizontal top-edge specular catchlight that fades gracefully toward the corners.
+ */
+export function GlassTopSheen({
+  theme,
+  inset = 14,
+}: {
+  theme: ThemePalette;
+  inset?: number;
+}) {
+  return (
+    <LinearGradient
+      pointerEvents="none"
+      colors={['transparent', theme.glassHighlight, theme.glassHighlight, 'transparent']}
+      locations={[0, 0.18, 0.82, 1]}
+      start={{ x: 0, y: 0 }}
+      end={{ x: 1, y: 0 }}
+      style={[styles.sheen, { left: inset, right: inset }]}
+    />
+  );
+}
+
+/**
  * Authentic Liquid Glass panel with real backdrop blur, frosted tint, outer hairline rim,
  * and delicate top-edge specular sheen.
+ * Set `blur={false}` on high-count scrollable list rows to keep Android at 60fps while
+ * retaining translucent frosted glass styling over the luminous backdrop.
  */
 export function GlassSurface({
   theme,
   style,
   contentStyle,
   strong = false,
+  blur = true,
   radius = RADIUS.lg,
   children,
 }: {
@@ -74,16 +139,23 @@ export function GlassSurface({
   style?: StyleProp<ViewStyle>;
   contentStyle?: StyleProp<ViewStyle>;
   strong?: boolean;
+  blur?: boolean;
   radius?: number;
   children: React.ReactNode;
 }) {
   const webGlass =
-    Platform.OS === 'web'
+    Platform.OS === 'web' && blur
       ? ({
           backdropFilter: 'blur(24px) saturate(165%)',
           WebkitBackdropFilter: 'blur(24px) saturate(165%)',
         } as unknown as ViewStyle)
       : null;
+
+  const surfaceBg = strong
+    ? theme.glassBgStrong
+    : blur
+      ? theme.glassBg
+      : theme.card;
 
   return (
     <View
@@ -92,7 +164,7 @@ export function GlassSurface({
         {
           borderRadius: radius,
           borderColor: theme.glassBorder,
-          backgroundColor: strong ? theme.glassBgStrong : theme.glassBg,
+          backgroundColor: surfaceBg,
           shadowColor: theme.shadowColor,
           shadowOpacity: theme.mode === 'dark' ? 0.32 : 0.11,
         },
@@ -100,23 +172,8 @@ export function GlassSurface({
         style,
       ]}
     >
-      {Platform.OS === 'ios' && (
-        <BlurView
-          intensity={strong ? theme.blurIntensity + 12 : theme.blurIntensity}
-          tint={theme.blurTint}
-          style={StyleSheet.absoluteFill}
-        />
-      )}
-      {/* Razor-crisp 1px top specular catchlight */}
-      <View
-        pointerEvents="none"
-        style={[
-          styles.sheen,
-          {
-            backgroundColor: theme.glassHighlight,
-          },
-        ]}
-      />
+      {blur && <GlassBlurLayer theme={theme} strong={strong} />}
+      <GlassTopSheen theme={theme} />
       <View style={contentStyle}>{children}</View>
     </View>
   );
@@ -439,10 +496,10 @@ const styles = StyleSheet.create({
   sheen: {
     position: 'absolute',
     top: 0,
-    left: 16,
-    right: 16,
+    left: 14,
+    right: 14,
     height: 1,
-    opacity: 0.55,
+    opacity: 0.85,
   },
   btnTopRim: {
     position: 'absolute',

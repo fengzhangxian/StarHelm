@@ -27,6 +27,7 @@ import (
 	"starhelm/internal/buildinfo"
 	"starhelm/internal/codereview"
 	"starhelm/internal/connect"
+	"starhelm/internal/connectproto"
 	"starhelm/internal/desktop"
 	"starhelm/internal/domain"
 	"starhelm/internal/holidays"
@@ -69,9 +70,10 @@ type Service struct {
 	updCheckFn           func(ctx context.Context) (updater.CheckResult, error)
 	updDownloadInstallFn           func(ctx context.Context, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
 	updDownloadInstallForVersionFn func(ctx context.Context, targetVersion string, onProgress func(updater.ProgressEvent)) (updater.ApplyResult, error)
-	updQuitFn            func()
-	syncStatusFn         func(ctx context.Context) *domain.SyncStatus
-	holidaysMu           sync.RWMutex
+	updQuitFn               func()
+	syncStatusFn            func(ctx context.Context) *domain.SyncStatus
+	callRemoteOwnerActionFn func(ctx context.Context, targetHostID, action string, payload map[string]any, timeout time.Duration) (connectproto.MobileRPCResponse, error)
+	holidaysMu              sync.RWMutex
 	holidaysCache        map[string]string
 	holidaysLoaded       bool
 	holidaysVersion      atomic.Uint64
@@ -2045,11 +2047,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
+			answerText := p.Answer
+			if strings.TrimSpace(answerText) != "" {
+				localRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, "", "", remote.TaskID)
+				if rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, answerText, localRepo); n > 0 {
+					answerText = rewritten
+				}
+			}
 			payload := map[string]any{
 				"taskId":      remote.TaskID,
 				"syncKey":     remote.SyncKey,
 				"options":     p.Options,
-				"answer":      p.Answer,
+				"answer":      answerText,
 				"attachments": p.Attachments,
 			}
 			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.replyCheckpoint", payload, 20*time.Second)
@@ -4160,10 +4169,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
+			feedbackText := p.Feedback
+			if strings.TrimSpace(feedbackText) != "" {
+				localRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, "", "", remote.TaskID)
+				if rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, feedbackText, localRepo); n > 0 {
+					feedbackText = rewritten
+				}
+			}
 			payload := map[string]any{
 				"taskId":    remote.TaskID,
 				"syncKey":   remote.SyncKey,
-				"feedback":  p.Feedback,
+				"feedback":  feedbackText,
 				"stationId": p.StationID,
 			}
 			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.reviewRework", payload, 20*time.Second)
@@ -4226,12 +4242,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				addSKs[i] = s.resolveTaskSyncKey(ctx, aid, nil)
 			}
 			s.ensureTasksAndAttachmentsSyncedToPeer(ctx, remote.OwnerHostID, p.AddTaskIDs, addSKs)
+			noteText := p.Note
+			if strings.TrimSpace(noteText) != "" {
+				localRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, "", "", remote.TaskID)
+				if rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, remote.OwnerHostID, remote.TaskID, remote.SyncKey, noteText, localRepo); n > 0 {
+					noteText = rewritten
+				}
+			}
 			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "peer.appendSubtasks", map[string]any{
 				"taskId":          remote.TaskID,
 				"syncKey":         remote.SyncKey,
 				"addTaskIds":      p.AddTaskIDs,
 				"addTaskSyncKeys": addSKs,
-				"note":            p.Note,
+				"note":            noteText,
 				"lean":            true,
 			}, 25*time.Second)
 			if err != nil {
@@ -7850,6 +7873,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		out["status"] = eng.Status(ctx)
 		return out, nil
 
+	case "peer.compactSnapshot", "peerCompactSnapshot", "compactSnapshot":
+		eng := s.currentSyncEngine()
+		if eng == nil || !eng.IsEnabled() {
+			return nil, errors.New("多端同步未启用，无法执行快照压缩")
+		}
+		return compactSnapshotWithEngine(ctx, eng)
+
 	case "compactSyncSpaceNow":
 		eng := s.currentSyncEngine()
 		if eng == nil || !eng.IsEnabled() {
@@ -7859,6 +7889,74 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if !ok {
 			return nil, errors.New("当前同步引擎暂不支持同步空间清理")
 		}
+		var onlinePeers []domain.SyncPeerProfile
+		if !connect.IsIncomingPeerRPC(ctx) {
+			stBefore := s.currentSyncStatus(ctx)
+			if stBefore == nil {
+				stBefore = eng.Status(ctx)
+			}
+			selfID := strings.TrimSpace(s.currentSelfHostID(ctx))
+			if selfID == "" && stBefore != nil {
+				selfID = strings.TrimSpace(stBefore.HostID)
+			}
+			if stBefore != nil {
+				seenPeers := make(map[string]bool, len(stBefore.Peers))
+				for _, peer := range stBefore.Peers {
+					hid := strings.TrimSpace(peer.HostID)
+					if hid == "" || (selfID != "" && strings.EqualFold(hid, selfID)) {
+						continue
+					}
+					if !peer.Online {
+						continue
+					}
+					if peer.ConnectEnabled != nil && !*peer.ConnectEnabled {
+						continue
+					}
+					role := strings.TrimSpace(peer.Role)
+					if role != "" && role != domain.SyncRoleDesktopAdmin {
+						continue
+					}
+					key := strings.ToLower(hid)
+					if seenPeers[key] {
+						continue
+					}
+					seenPeers[key] = true
+					peer.HostID = hid
+					onlinePeers = append(onlinePeers, peer)
+				}
+			}
+		}
+		compactedPeers := make([]string, 0, len(onlinePeers))
+		if len(onlinePeers) > 0 {
+			peerCtx, peerCancel := context.WithTimeout(ctx, 18*time.Second)
+			var (
+				wg     sync.WaitGroup
+				peerMu sync.Mutex
+				sem    = make(chan struct{}, 6)
+			)
+			for _, peer := range onlinePeers {
+				pHostID := peer.HostID
+				wg.Add(1)
+				go func(hostID string) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-peerCtx.Done():
+						return
+					}
+					resp, callErr := s.callRemoteOwnerAction(peerCtx, hostID, "peer.compactSnapshot", map[string]any{}, 18*time.Second)
+					if callErr == nil && resp.OK {
+						peerMu.Lock()
+						compactedPeers = append(compactedPeers, hostID)
+						peerMu.Unlock()
+					}
+				}(pHostID)
+			}
+			wg.Wait()
+			peerCancel()
+			sort.Strings(compactedPeers)
+		}
 		report, err := maint.CompactAndGCNow(ctx)
 		if err != nil {
 			return nil, err
@@ -7867,13 +7965,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if s.ctrl != nil {
 			s.ctrl.PushEvent("sync:status", st)
 		}
-		out := make(map[string]any, len(report)+3)
+		out := make(map[string]any, len(report)+5)
 		for k, v := range report {
 			out[k] = v
 		}
 		out["ok"] = true
 		out["report"] = report
 		out["status"] = st
+		out["compactedPeers"] = compactedPeers
+		out["peerCount"] = len(onlinePeers)
 		return out, nil
 
 	case "revokeSyncMember":

@@ -107,7 +107,7 @@ export function UpdateModal({
       }}
     >
       <View style={[styles.backdrop, { backgroundColor: theme.backdropOverlay }]}>
-        <View style={[styles.cardBacking, { backgroundColor: theme.bg, borderRadius: RADIUS.xl }]}>
+        <View style={[styles.cardBacking, { borderRadius: RADIUS.xl }]}>
           <GlassSurface theme={theme} strong radius={RADIUS.xl} style={{ borderColor: theme.accentBorder }}>
             <View style={styles.inner}>
               {/* Header */}

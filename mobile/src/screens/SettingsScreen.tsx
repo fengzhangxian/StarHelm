@@ -718,7 +718,7 @@ export function SettingsScreen({
         <ScrollView contentContainerStyle={[styles.body, { paddingBottom: 32 }]} showsVerticalScrollIndicator={false}>
           {activeSubpage === 'connection' && (
             <>
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   {activeHost ? (
                     <>
@@ -791,7 +791,7 @@ export function SettingsScreen({
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>
                 离线盲信箱直连（全电脑离线可用）
               </Text>
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   <View style={styles.row}>
                     <View style={{ flex: 1 }}>
@@ -1077,7 +1077,7 @@ export function SettingsScreen({
               </GlassSurface>
 
               {activeHost && (
-                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                   <Pressable style={styles.dangerRow} onPress={confirmUnbind}>
                     <Ionicons name="unlink-outline" size={16} color={theme.err} />
                     <Text style={{ color: theme.err, fontSize: 14, fontWeight: '600' }}>解绑当前电脑</Text>
@@ -1090,7 +1090,7 @@ export function SettingsScreen({
           {activeSubpage === 'notifications' && (
             <>
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>提醒范围</Text>
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInnerCompact}>
                   <View style={[styles.swRowItem, { borderBottomColor: theme.border }]}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>检查点待审批提醒</Text>
@@ -1122,7 +1122,7 @@ export function SettingsScreen({
               </GlassSurface>
 
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>提示方式与免打扰</Text>
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   <View style={styles.swRow}>
                     <Text style={[styles.swLbl, { color: theme.text1 }]}>通知提示音</Text>
@@ -1200,7 +1200,7 @@ export function SettingsScreen({
           )}
 
           {activeSubpage === 'features' && (
-            <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
               <View style={styles.cardInner}>
                 <View style={styles.swRow}>
                   <View style={{ flex: 1, paddingRight: 12 }}>
@@ -1377,7 +1377,7 @@ export function SettingsScreen({
           )}
 
           {activeSubpage === 'theme' && (
-            <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
               <View style={styles.cardInner}>
                 <Pressable
                   onPress={() => {
@@ -1467,7 +1467,7 @@ export function SettingsScreen({
           )}
 
           {activeSubpage === 'typography' && (
-            <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
               <View style={styles.cardInner}>
                 <Text style={[styles.fieldLbl, { color: theme.text3, marginTop: 0 }]}>全局字体</Text>
                 <View style={styles.fontGrid}>
@@ -1587,7 +1587,7 @@ export function SettingsScreen({
           )}
 
           {activeSubpage === 'about' && (
-            <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
               <View style={styles.cardInner}>
                 <View style={styles.aboutHero}>
                   <StarHelmLogo theme={theme} size={46} />
@@ -1713,7 +1713,7 @@ export function SettingsScreen({
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         {searchQuery.trim().length > 0 ? (
           searchResults.length > 0 ? (
-            <GlassSurface theme={theme} radius={RADIUS.lg}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
               <View style={styles.menuGroupInner}>
                 {searchResults.map((item, idx) => (
                   <Pressable
@@ -1812,7 +1812,7 @@ export function SettingsScreen({
             {/* Group 1: 连接与提醒 */}
             <View style={styles.groupBlock}>
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>连接与提醒</Text>
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.menuGroupInner}>
                   <MenuRow
                     theme={theme}
@@ -1857,7 +1857,7 @@ export function SettingsScreen({
             {/* Group 2: 外观与阅读 */}
             <View style={styles.groupBlock}>
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>外观与阅读</Text>
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.menuGroupInner}>
                   <MenuRow
                     theme={theme}
@@ -1886,7 +1886,7 @@ export function SettingsScreen({
             {/* Group 3: 系统与更新 */}
             <View style={styles.groupBlock}>
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>系统与更新</Text>
-              <GlassSurface theme={theme} radius={RADIUS.lg}>
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.menuGroupInner}>
                   <MenuRow
                     theme={theme}

@@ -15,7 +15,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
-import { GlassButton, GlassSurface, GlassSwitch, LiquidBackdrop } from './LiquidGlass';
+import { GlassBlurLayer, GlassButton, GlassSurface, GlassSwitch, GlassTopSheen, LiquidBackdrop } from './LiquidGlass';
 import { MarkdownView } from './MarkdownView';
 import {
   AUTO_PROMPT_VARS,
@@ -531,7 +531,7 @@ function AutomationEditorModalInner({
             >
               {/* Inline AI Create / Refine Card */}
               {onGenerateDraft && (!isEditingExisting || aiOpen) && (
-                <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                   <View
                     style={[
                       styles.cardInner,
@@ -692,7 +692,7 @@ function AutomationEditorModalInner({
               )}
 
               {/* Section 1: Basic Info */}
-              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+              <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   <View style={styles.secHead}>
                     <Ionicons name="information-circle-outline" size={15} color={theme.accent} />
@@ -746,7 +746,7 @@ function AutomationEditorModalInner({
               </GlassSurface>
 
               {/* Section 2: Trigger */}
-              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+              <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   <View style={styles.secHead}>
                     <Ionicons name="time-outline" size={15} color={theme.accent} />
@@ -1226,7 +1226,7 @@ function AutomationEditorModalInner({
               </GlassSurface>
 
               {/* Section 3: Execution & Prompt */}
-              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+              <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   <View style={styles.secHead}>
                     <Ionicons name="hardware-chip-outline" size={15} color={theme.accent} />
@@ -1703,7 +1703,7 @@ function AutomationEditorModalInner({
               </GlassSurface>
 
               {/* Section 4: Callbacks */}
-              <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+              <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   <View style={styles.rowBetween}>
                     <View style={styles.secHead}>
@@ -2000,12 +2000,15 @@ function AutomationEditorModalInner({
               style={[
                 styles.footer,
                 {
-                  borderTopColor: theme.border,
-                  backgroundColor: theme.bg,
+                  borderTopColor: theme.glassBorder,
+                  backgroundColor: theme.glassBgStrong,
                   paddingBottom: Math.max(insets.bottom, 14) + 8,
+                  overflow: 'hidden',
                 },
               ]}
             >
+              <GlassBlurLayer theme={theme} strong />
+              <GlassTopSheen theme={theme} inset={12} />
               <View style={styles.footerBtns}>
                 {isEditingExisting && (
                   <>

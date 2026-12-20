@@ -501,7 +501,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, isAdmin := canonicalAdminPath(r.URL.Path); isAdmin {
-			if applyAdminCORS(w, r) {
+			if s.applyAdminCORS(w, r) {
 				return
 			}
 			if s.AdminEnabled() && s.cfg.AdminAddr == "" {

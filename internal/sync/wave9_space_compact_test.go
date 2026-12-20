@@ -339,3 +339,180 @@ func TestWave10CompletedAtArchivalBlobRetentionAndReclaim(t *testing.T) {
 			recentAfter.ScreenBlobSHA256, recentAfter.SourceMedia[0].BlobSHA256)
 	}
 }
+
+func TestWave12ResolveMachineCloneNewHostDisablesSyncSetting(t *testing.T) {
+	ctx := context.Background()
+	mb := mailbox.NewMemoryMailbox(true)
+	factory := func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error) {
+		return mb, nil
+	}
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	eng := NewEngine(EngineOptions{Store: st, MailboxFactory: factory})
+	if err := eng.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if _, _, err := eng.CreateSpace(ctx, CreateSpaceRequest{
+		MailboxKind: domain.SyncMailboxRelay,
+		RelayURL:    "http://mem-relay.local",
+	}); err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+	oldHostID := eng.SelfHostID()
+
+	if _, err := eng.ResolveMachineClone(ctx, "new_host"); err != nil {
+		t.Fatalf("ResolveMachineClone(new_host): %v", err)
+	}
+
+	cfg, err := st.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	if cfg.EffectiveSyncConfig().Enabled {
+		t.Fatalf("expected Sync.Enabled == false persisted in AppSettings after ResolveMachineClone(new_host)")
+	}
+	meta, err := st.GetSyncSpaceMeta(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncSpaceMeta: %v", err)
+	}
+	if meta != nil {
+		t.Fatalf("expected sync_space_meta cleared after ResolveMachineClone(new_host), got %+v", meta)
+	}
+	ident, err := st.GetConnectHostIdentity(ctx)
+	if err != nil || ident == nil {
+		t.Fatalf("GetConnectHostIdentity: err=%v ident=%v", err, ident)
+	}
+	if ident.HostID == "" || ident.HostID == oldHostID {
+		t.Fatalf("expected newly minted HostID distinct from %s, got %s", oldHostID, ident.HostID)
+	}
+}
+
+func TestWave12CompactSnapshotOnlyAndCompactAndGCNowLeaseSkip(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	mb := mailbox.NewMemoryMailbox(true)
+	mb.SetQuota(10 * 1024 * 1024)
+	factory := func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error) {
+		return mb, nil
+	}
+
+	stA, err := store.Open(filepath.Join(t.TempDir(), "host-a"))
+	if err != nil {
+		t.Fatalf("Open stA: %v", err)
+	}
+	defer stA.Close()
+
+	engA := NewEngine(EngineOptions{Store: stA, MailboxFactory: factory, NowFunc: nowFn})
+	if err := engA.Init(ctx); err != nil {
+		t.Fatalf("Init A: %v", err)
+	}
+	if _, _, err := engA.CreateSpace(ctx, CreateSpaceRequest{
+		MailboxKind: domain.SyncMailboxRelay,
+		RelayURL:    "http://mem-relay.local",
+	}); err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+
+	// Create an old archived task referencing a blob AND plant an unreferenced orphan blob.
+	oldCompleted := now.Add(-30 * 24 * time.Hour)
+	archivedSHA, err := engA.UploadBlobBytes(ctx, []byte(strings.Repeat("ARCHIVED-TASK-BLOB-", 100)))
+	if err != nil {
+		t.Fatalf("UploadBlobBytes archived: %v", err)
+	}
+	orphanSHA, err := engA.UploadBlobBytes(ctx, []byte(strings.Repeat("ORPHAN-SNAP-ONLY-", 100)))
+	if err != nil {
+		t.Fatalf("UploadBlobBytes orphan: %v", err)
+	}
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:               "t-old-archived",
+		SyncKey:          "local:t-old-archived",
+		Source:           domain.SourceLocal,
+		Title:            "Old Archived Task",
+		Status:           domain.StatusDone,
+		CompletedAt:      &oldCompleted,
+		CreatedAt:        now.Add(-40 * 24 * time.Hour),
+		UpdatedAt:        now.Add(-5 * time.Minute),
+		ScreenBlobSHA256: archivedSHA,
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	// Advance clock by 2 hours so orphan blob is past 1h GC cutoff.
+	nowMu.Lock()
+	now = time.Now().UTC().Add(2 * time.Hour)
+	nowMu.Unlock()
+
+	// 1. CompactSnapshotOnly reclaims archived task blobs, flushes ops, compacts snapshot,
+	//    returns {"ok": true, "reclaimedTasks": 1}, and does NOT run OrphanBlobGC!
+	snapRes, err := engA.CompactSnapshotOnly(ctx)
+	if err != nil {
+		t.Fatalf("CompactSnapshotOnly: %v", err)
+	}
+	if snapRes["ok"] != true || snapRes["reclaimedTasks"] != 1 {
+		t.Fatalf("unexpected CompactSnapshotOnly result: %+v", snapRes)
+	}
+	if pending, err := stA.CountPendingSyncOps(ctx); err != nil || pending != 0 {
+		t.Fatalf("expected pending sync ops flushed by CompactSnapshotOnly, pending=%d err=%v", pending, err)
+	}
+	// Orphan blob MUST still exist because CompactSnapshotOnly does NOT run OrphanBlobGC.
+	if _, _, err := mb.Get(ctx, "blobs/"+orphanSHA+".enc"); err != nil {
+		t.Fatalf("expected orphan blob preserved by CompactSnapshotOnly (no GC), got err=%v", err)
+	}
+
+	// 2. Simulate another host holding the worker:blob_gc lease.
+	engA.mu.RLock()
+	otherLM := NewLeaseManager(mb, engA.meta.SpaceID, engA.meta.GroupEpoch, "other-host-id", "Other-PC", engA.subkeys, NewClock("other-host-id", nowFn))
+	engA.mu.RUnlock()
+	otherLM.SetNowFunc(nowFn)
+	leaseHandle, err := otherLM.Acquire(ctx, "worker:blob_gc", "other-holder", 5*time.Minute)
+	if err != nil || leaseHandle == nil {
+		t.Fatalf("Acquire worker:blob_gc by other host failed: handle=%v err=%v", leaseHandle, err)
+	}
+	defer func() { _ = otherLM.Release(ctx, leaseHandle) }()
+
+	// Plant another old done task so CompactAndGCNow also exercises reclaimArchivedTaskBlobs -> FlushPendingOps.
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:               "t-old-archived-2",
+		SyncKey:          "local:t-old-archived-2",
+		Source:           domain.SourceLocal,
+		Title:            "Old Archived Task 2",
+		Status:           domain.StatusDone,
+		CompletedAt:      &oldCompleted,
+		CreatedAt:        now.Add(-40 * 24 * time.Hour),
+		UpdatedAt:        now.Add(-5 * time.Minute),
+		ScreenBlobSHA256: archivedSHA,
+	}); err != nil {
+		t.Fatalf("SaveTask 2: %v", err)
+	}
+
+	res, err := engA.CompactAndGCNow(ctx)
+	if err != nil {
+		t.Fatalf("CompactAndGCNow while lease held by peer: %v", err)
+	}
+	if pending, err := stA.CountPendingSyncOps(ctx); err != nil || pending != 0 {
+		t.Fatalf("expected pending sync ops flushed by CompactAndGCNow, pending=%d err=%v", pending, err)
+	}
+	if res["gcSkipped"] != true {
+		t.Fatalf("expected gcSkipped=true when worker:blob_gc lease is held by another host, got %+v", res)
+	}
+	wantMsg := "其他设备正在执行孤立附件清理，已先完成快照压缩，请稍后再试"
+	if res["message"] != wantMsg {
+		t.Fatalf("expected message=%q, got %q", wantMsg, res["message"])
+	}
+	// Because GC was skipped, orphan blob must still be untouched.
+	if _, _, err := mb.Get(ctx, "blobs/"+orphanSHA+".enc"); err != nil {
+		t.Fatalf("expected orphan blob untouched when GC lease skipped, got err=%v", err)
+	}
+}

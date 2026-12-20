@@ -233,6 +233,7 @@ var desktopPeerExtraActions = map[string]bool{
 	"peer.loadTerminalHistory":     true,
 	"peer.resetTaskToInbox":        true,
 	"peer.shelveTask":              true,
+	"peer.compactSnapshot":         true,
 }
 
 // IsMobileActionAllowed reports whether an action is inside the strict positive mobile RPC allowlist.
@@ -540,6 +541,8 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.forwardDesktopRPC(ctx, "peerGetSelfUpdateStatus", raw, false)
 	case "peer.runAutomationNow":
 		return m.forwardDesktopRPC(ctx, "runAutomationNow", m.rewritePayloadAutomationIDBySyncKey(ctx, raw), false)
+	case "peer.compactSnapshot":
+		return m.handlePeerCompactSnapshot(ctx, raw)
 	}
 
 	// Slim mutation forwarding: executes desktop RPC and strips bulky desktop Snapshot/Settings before replying!
@@ -1997,6 +2000,29 @@ func (m *Manager) handleMobileHandoffTask(ctx context.Context, raw json.RawMessa
 			"ownerHostName":  coord.SelfHostName(),
 		},
 	}
+}
+
+func (m *Manager) handlePeerCompactSnapshot(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	coord := m.getSyncCoordinator()
+	if coord != nil {
+		if !coord.IsEnabled() {
+			return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "多端同步未启用"}
+		}
+		type compactSnapshotEngine interface {
+			CompactSnapshotOnly(ctx context.Context) (map[string]any, error)
+		}
+		if eng, ok := any(coord).(compactSnapshotEngine); ok {
+			data, err := eng.CompactSnapshotOnly(ctx)
+			if err != nil {
+				return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+			}
+			return connectproto.MobileRPCResponse{OK: true, Data: data}
+		}
+	}
+	if m.rpcFn != nil {
+		return m.forwardDesktopRPC(ctx, "peerCompactSnapshot", raw, false)
+	}
+	return connectproto.MobileRPCResponse{OK: false, Code: "unavailable", Error: "多端同步未启用"}
 }
 
 func (m *Manager) handlePeerPushHotOps(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {

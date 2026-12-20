@@ -397,6 +397,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
             >
               <GlassSurface
                 theme={theme}
+                blur={false}
                 radius={RADIUS.lg}
                 style={pub.hasPublishedOpinion ? { borderColor: theme.okBorder } : undefined}
               >

@@ -1643,13 +1643,15 @@ type dtPersistedProcessedState struct {
 	Prios map[string]int `json:"prios"`
 }
 
-type dtCompactProcessedWire struct {
-	IDs []string `json:"ids"`
-	P   []int    `json:"p,omitempty"`
+type dtLegacyProcessedWire struct {
+	Order []string       `json:"order"`
+	Prios map[string]int `json:"prios"`
 }
 
-// MarshalJSON encodes dtPersistedProcessedState compactly as {"ids":[...],"p":[...]}
-// so each message ID is stored once instead of duplicated across Order and Prios.
+// MarshalJSON encodes dtPersistedProcessedState in the backward-compatible
+// {"order":[...],"prios":{...}} format so <= v0.1.241 peers in a mixed-version
+// Sync Space never decode 0 processed msgIDs or re-ingest duplicate DingTalk tasks.
+// UnmarshalJSON remains forward/backward compatible with both legacy and compact {"ids":[...],"p":[...]} formats.
 func (s dtPersistedProcessedState) MarshalJSON() ([]byte, error) {
 	order := s.Order
 	if len(order) == 0 && len(s.Prios) > 0 {
@@ -1661,12 +1663,11 @@ func (s dtPersistedProcessedState) MarshalJSON() ([]byte, error) {
 		}
 		sort.Strings(order)
 	}
-	wire := dtCompactProcessedWire{
-		IDs: make([]string, 0, len(order)),
+	wire := dtLegacyProcessedWire{
+		Order: make([]string, 0, len(order)),
+		Prios: make(map[string]int, len(order)),
 	}
-	prios := make([]int, 0, len(order))
 	seen := make(map[string]struct{}, len(order))
-	hasNonZero := false
 	for _, id := range order {
 		if id == "" {
 			continue
@@ -1675,12 +1676,8 @@ func (s dtPersistedProcessedState) MarshalJSON() ([]byte, error) {
 			continue
 		}
 		seen[id] = struct{}{}
-		p := s.Prios[id]
-		if p != 0 {
-			hasNonZero = true
-		}
-		wire.IDs = append(wire.IDs, id)
-		prios = append(prios, p)
+		wire.Order = append(wire.Order, id)
+		wire.Prios[id] = s.Prios[id]
 	}
 	if len(s.Prios) > len(seen) {
 		extra := make([]string, 0, len(s.Prios)-len(seen))
@@ -1693,16 +1690,9 @@ func (s dtPersistedProcessedState) MarshalJSON() ([]byte, error) {
 		}
 		sort.Strings(extra)
 		for _, id := range extra {
-			p := s.Prios[id]
-			if p != 0 {
-				hasNonZero = true
-			}
-			wire.IDs = append(wire.IDs, id)
-			prios = append(prios, p)
+			wire.Order = append(wire.Order, id)
+			wire.Prios[id] = s.Prios[id]
 		}
-	}
-	if hasNonZero {
-		wire.P = prios
 	}
 	return json.Marshal(wire)
 }

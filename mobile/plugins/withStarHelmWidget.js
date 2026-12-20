@@ -19,6 +19,7 @@ const {
   WIDGET_IMAGE_VIEWER_ACTIVITY_KT,
   WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT,
   WIDGET_CELEBRATION_FX_KT,
+  WIDGET_GLASS_HELPER_KT,
 } = require('./starhelmWidgetMediaAndDetail');
 const {
   WIDGET_SYNC_WORKER_KT,
@@ -5414,11 +5415,45 @@ class StarHelmWidgetBridgePackage : ReactPackage {
 }
 `;
 
+const WIDGET_POPUP_STYLES_XML = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="StarHelmWidgetPopupTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorBackgroundCacheHint">@null</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.28</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
+`;
+
+const WIDGET_POPUP_STYLES_V31_XML = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="StarHelmWidgetPopupTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorBackgroundCacheHint">@null</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.28</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBlurBehindEnabled">true</item>
+        <item name="android:windowBlurBehindRadius">24dp</item>
+    </style>
+</resources>
+`;
+
 function writeAndroidWidgetFiles(platformProjectRoot) {
   const resDir = path.join(platformProjectRoot, 'app', 'src', 'main', 'res');
   const drawableDir = path.join(resDir, 'drawable');
   const layoutDir = path.join(resDir, 'layout');
   const xmlDir = path.join(resDir, 'xml');
+  const valuesDir = path.join(resDir, 'values');
+  const valuesV31Dir = path.join(resDir, 'values-v31');
   const ktDir = path.join(
     platformProjectRoot,
     'app',
@@ -5431,9 +5466,13 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
     'widget',
   );
 
-  for (const dir of [drawableDir, layoutDir, xmlDir, ktDir]) {
+  for (const dir of [drawableDir, layoutDir, xmlDir, valuesDir, valuesV31Dir, ktDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+
+  // Translucent Frosted Glass Popup Theme (API <31 fallback + API 31+ native windowBlurBehind)
+  fs.writeFileSync(path.join(valuesDir, 'starhelm_widget_styles.xml'), WIDGET_POPUP_STYLES_XML, 'utf8');
+  fs.writeFileSync(path.join(valuesV31Dir, 'starhelm_widget_styles.xml'), WIDGET_POPUP_STYLES_V31_XML, 'utf8');
 
   // Drawables
   fs.writeFileSync(path.join(drawableDir, 'widget_starhelm_bg.xml'), WIDGET_BG_XML, 'utf8');
@@ -5508,6 +5547,7 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetImageViewerActivity.kt'), WIDGET_IMAGE_VIEWER_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetTaskDetailActivity.kt'), WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetCelebration.kt'), WIDGET_CELEBRATION_FX_KT, 'utf8');
+  fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetGlass.kt'), WIDGET_GLASS_HELPER_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetViewPickerActivity.kt'), WIDGET_VIEW_PICKER_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetSearchActivity.kt'), WIDGET_SEARCH_ACTIVITY_KT, 'utf8');
   fs.writeFileSync(path.join(ktDir, 'StarHelmWidgetProvider.kt'), WIDGET_PROVIDER_KT, 'utf8');
@@ -5698,9 +5738,14 @@ function withStarHelmWidget(config) {
     // 2. Widget trampoline + TickTick-aligned Settings & Translucent Floating Overlay Activities
     app.activity = app.activity || [];
     const ensureActivity = (name, entry) => {
-      if (!app.activity.some(a => a?.$?.['android:name'] === name)) {
-        app.activity.push(entry);
+      const existing = app.activity.find(a => a?.$?.['android:name'] === name);
+      if (existing) {
+        if (entry?.$?.['android:theme']) {
+          existing.$['android:theme'] = entry.$['android:theme'];
+        }
+        return;
       }
+      app.activity.push(entry);
     };
     ensureActivity('.widget.StarHelmWidgetActionActivity', {
       $: {
@@ -5731,7 +5776,7 @@ function withStarHelmWidget(config) {
       $: {
         'android:name': '.widget.StarHelmWidgetQuickAddActivity',
         'android:exported': 'false',
-        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:theme': '@style/StarHelmWidgetPopupTheme',
         'android:excludeFromRecents': 'true',
         'android:taskAffinity': '',
         'android:windowSoftInputMode': 'adjustResize|stateVisible',
@@ -5741,7 +5786,7 @@ function withStarHelmWidget(config) {
       $: {
         'android:name': '.widget.StarHelmWidgetCalendarPopupActivity',
         'android:exported': 'false',
-        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:theme': '@style/StarHelmWidgetPopupTheme',
         'android:excludeFromRecents': 'true',
         'android:taskAffinity': '',
       },
@@ -5750,7 +5795,7 @@ function withStarHelmWidget(config) {
       $: {
         'android:name': '.widget.StarHelmWidgetTaskDetailActivity',
         'android:exported': 'false',
-        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:theme': '@style/StarHelmWidgetPopupTheme',
         'android:excludeFromRecents': 'true',
         'android:taskAffinity': '',
       },
@@ -5768,7 +5813,7 @@ function withStarHelmWidget(config) {
       $: {
         'android:name': '.widget.StarHelmWidgetViewPickerActivity',
         'android:exported': 'false',
-        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:theme': '@style/StarHelmWidgetPopupTheme',
         'android:excludeFromRecents': 'true',
         'android:taskAffinity': '',
       },
@@ -5777,7 +5822,7 @@ function withStarHelmWidget(config) {
       $: {
         'android:name': '.widget.StarHelmWidgetSearchActivity',
         'android:exported': 'false',
-        'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
+        'android:theme': '@style/StarHelmWidgetPopupTheme',
         'android:excludeFromRecents': 'true',
         'android:taskAffinity': '',
         'android:windowSoftInputMode': 'adjustResize|stateVisible',

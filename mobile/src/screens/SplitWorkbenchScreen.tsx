@@ -618,7 +618,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
               : '';
 
           return (
-            <GlassSurface theme={theme} radius={RADIUS.lg} style={{ marginBottom: 8 }}>
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={{ marginBottom: 8 }}>
               <View style={styles.cardRow}>
                 {tab === 'unsplit' && (
                   <Pressable

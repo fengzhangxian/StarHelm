@@ -296,6 +296,28 @@ type syncSpaceMaintenanceEngine interface {
 	CompactAndGCNow(ctx context.Context) (map[string]any, error)
 }
 
+// snapshotCompactor decouples peer.compactSnapshot from sync.Engine.CompactSnapshotOnly.
+type snapshotCompactor interface {
+	CompactSnapshotOnly(ctx context.Context) (map[string]any, error)
+}
+
+func compactSnapshotWithEngine(ctx context.Context, eng any) (map[string]any, error) {
+	compactor, ok := eng.(snapshotCompactor)
+	if !ok {
+		return nil, errors.New("当前同步引擎暂不支持快照压缩")
+	}
+	report, err := compactor.CompactSnapshotOnly(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(report)+1)
+	for k, v := range report {
+		out[k] = v
+	}
+	out["ok"] = true
+	return out, nil
+}
+
 // ensureTasksAndAttachmentsSyncedToPeer synchronously flushes pending local sync ops to targetHostID,
 // pushes locally staged attachments <= 2MB via peer.attachBytes, uploads > 2MB attachments (up to 20MB)
 // and un-uploaded SourceMedia blobs via Sync Space encrypted blob storage, and flushes any stamped
@@ -476,10 +498,25 @@ type inlinePathCandidate struct {
 	quoted    bool
 }
 
+var inlineURLSpanRe = regexp.MustCompile(`(?i)\b(?:https?|file)://[^\s"'` + "`" + `<>\r\n，。；：！？（）【】「」『』、]+`)
+
+func isWithinSpans(spans [][]int, start int) bool {
+	for _, sp := range spans {
+		if len(sp) >= 2 && start >= sp[0] && start < sp[1] {
+			return true
+		}
+	}
+	return false
+}
+
 func extractInlineLocalFileCandidates(text string) []inlinePathCandidate {
 	matches := inlineLocalPathRe.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
+	}
+	var urlSpans [][]int
+	if strings.Contains(text, "://") {
+		urlSpans = inlineURLSpanRe.FindAllStringIndex(text, -1)
 	}
 	out := make([]inlinePathCandidate, 0, len(matches))
 	for _, m := range matches {
@@ -507,9 +544,12 @@ func extractInlineLocalFileCandidates(text string) []inlinePathCandidate {
 			continue
 		}
 		if !quoted {
+			if len(urlSpans) > 0 && isWithinSpans(urlSpans, m[0]) {
+				continue
+			}
 			if isWindows && m[0] > 0 {
 				prev := text[m[0]-1]
-				if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '/' || prev == '\\' || prev == ':' {
 					continue
 				}
 			}
@@ -535,6 +575,24 @@ func extractInlineLocalFileCandidates(text string) []inlinePathCandidate {
 	return out
 }
 
+func resolveBestEffortRealPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(p)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if realPath, err := filepath.EvalSymlinks(cleaned); err == nil && strings.TrimSpace(realPath) != "" {
+		if absReal, aErr := filepath.Abs(filepath.Clean(realPath)); aErr == nil {
+			return absReal
+		}
+		return filepath.Clean(realPath)
+	}
+	return cleaned
+}
+
 func resolveExistingInlineCandidateFile(cand inlinePathCandidate) (absPath string, info os.FileInfo, pathEnd int, fullEnd int, ok bool) {
 	raw := cand.rawPath
 	pEnd := cand.pathEnd
@@ -546,6 +604,9 @@ func resolveExistingInlineCandidateFile(cand inlinePathCandidate) (absPath strin
 			cleaned := filepath.Clean(trimmed)
 			if fi, err := os.Stat(cleaned); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
 				if abs, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(abs) {
+					if realPath, rErr := filepath.EvalSymlinks(abs); rErr == nil && isUNCPath(strings.TrimSpace(realPath)) {
+						return "", nil, 0, 0, false
+					}
 					return abs, fi, pEnd, fEnd, true
 				}
 			}
@@ -569,9 +630,9 @@ func isPathInsideDir(filePath, dirPath string) bool {
 	if dirPath == "" || dirPath == "__noncode__" {
 		return false
 	}
-	absDir, err1 := filepath.Abs(filepath.Clean(dirPath))
-	absFile, err2 := filepath.Abs(filepath.Clean(filePath))
-	if err1 != nil || err2 != nil {
+	absDir := resolveBestEffortRealPath(dirPath)
+	absFile := resolveBestEffortRealPath(filePath)
+	if absDir == "" || absFile == "" {
 		return false
 	}
 	if runtime.GOOS == "windows" {
@@ -589,18 +650,38 @@ func isPathInsideDir(filePath, dirPath string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func isInsideGitDir(filePath string) bool {
+func hasGitDirSegment(filePath string) bool {
 	slashed := strings.ToLower(filepath.ToSlash(filepath.Clean(filePath)))
 	return strings.Contains(slashed, "/.git/") || strings.HasSuffix(slashed, "/.git")
 }
 
-func isInlineBlockedSystemExecutable(filePath string) bool {
+func isInsideGitDir(filePath string) bool {
+	if hasGitDirSegment(filePath) {
+		return true
+	}
+	if resolved := resolveBestEffortRealPath(filePath); resolved != "" && resolved != filePath {
+		return hasGitDirSegment(resolved)
+	}
+	return false
+}
+
+func hasBlockedSystemExecutableExt(filePath string) bool {
 	switch strings.ToLower(filepath.Ext(strings.TrimSpace(filePath))) {
 	case ".exe", ".dll", ".sys":
 		return true
 	default:
 		return false
 	}
+}
+
+func isInlineBlockedSystemExecutable(filePath string) bool {
+	if hasBlockedSystemExecutableExt(filePath) {
+		return true
+	}
+	if resolved := resolveBestEffortRealPath(filePath); resolved != "" && resolved != filePath {
+		return hasBlockedSystemExecutableExt(resolved)
+	}
+	return false
 }
 
 func extractStoredPathFromPeerAttachResp(data any) string {
@@ -636,19 +717,59 @@ func (s *Service) resolveLocalRepoPathForInlineRewrite(ctx context.Context, expl
 	if rp != "" {
 		return rp
 	}
+	cid := strings.TrimSpace(explicitCanonicalID)
+	var tk *domain.Task
 	if s != nil && s.store != nil && strings.TrimSpace(taskID) != "" {
-		if tk, err := s.store.GetTaskMeta(ctx, taskID); err == nil && tk != nil {
+		if loaded, err := s.store.GetTaskMeta(ctx, taskID); err == nil && loaded != nil {
+			tk = loaded
 			trp := strings.TrimSpace(tk.RepoPath)
-			if trp != "" && trp != "__noncode__" {
+			if trp == "__noncode__" {
+				return ""
+			}
+			if trp != "" {
 				return trp
+			}
+			if cid == "" && tk.ScheduledDispatch != nil {
+				cid = strings.TrimSpace(tk.ScheduledDispatch.RepoCanonicalID)
+			}
+			if cid == "" {
+				sk := s.resolveTaskSyncKey(ctx, taskID, tk)
+				if sk != "" {
+					if runs, rErr := s.store.ListTaskRunsBySyncKey(ctx, sk); rErr == nil {
+						for _, run := range runs {
+							if rcid := strings.TrimSpace(run.RepoCanonicalID); rcid != "" {
+								cid = rcid
+								break
+							}
+						}
+					}
+				}
 			}
 		}
 	}
-	if cid := strings.TrimSpace(explicitCanonicalID); cid != "" && s != nil && s.store != nil {
+	if s != nil && s.store != nil {
 		if mappings, mErr := s.store.ListLocalRepoMappings(ctx); mErr == nil {
-			for _, mp := range mappings {
-				if strings.EqualFold(strings.TrimSpace(mp.RepoCanonicalID), cid) && strings.TrimSpace(mp.LocalPath) != "" {
-					return strings.TrimSpace(mp.LocalPath)
+			if cid != "" {
+				for _, mp := range mappings {
+					if strings.EqualFold(strings.TrimSpace(mp.RepoCanonicalID), cid) && strings.TrimSpace(mp.LocalPath) != "" {
+						return strings.TrimSpace(mp.LocalPath)
+					}
+				}
+			}
+			if tk != nil {
+				label := strings.TrimSpace(tk.RepoLabel)
+				if label != "" {
+					matched := ""
+					matchCount := 0
+					for _, mp := range mappings {
+						if strings.EqualFold(strings.TrimSpace(mp.RepoName), label) && strings.TrimSpace(mp.LocalPath) != "" {
+							matched = strings.TrimSpace(mp.LocalPath)
+							matchCount++
+						}
+					}
+					if matchCount == 1 {
+						return matched
+					}
 				}
 			}
 		}
@@ -714,9 +835,12 @@ func (s *Service) stageInlinePromptPathsForRemotePeer(
 		if isPathInsideDir(absPath, localRepoPath) || isInsideGitDir(absPath) || isInlineBlockedSystemExecutable(absPath) {
 			continue
 		}
-		cacheKey := absPath
+		cacheKey := resolveBestEffortRealPath(absPath)
+		if cacheKey == "" {
+			cacheKey = absPath
+		}
 		if runtime.GOOS == "windows" {
-			cacheKey = strings.ToLower(absPath)
+			cacheKey = strings.ToLower(cacheKey)
 		}
 		res, seen := cache[cacheKey]
 		if !seen {
@@ -777,7 +901,11 @@ func (s *Service) stageInlinePromptPathsForRemotePeer(
 						}
 						if !alreadyHas {
 							if s.sched != nil {
-								_, _ = s.sched.AttachFileWithMode(opCtx, primaryTaskID, absPath, false)
+								att, aErr := s.sched.AttachFileWithMode(opCtx, primaryTaskID, absPath, false)
+								if aErr == nil && !strings.EqualFold(strings.TrimSpace(att.BlobSHA256), blobSHA) && s.store != nil {
+									att.BlobSHA256 = blobSHA
+									_ = s.store.SaveAttachment(opCtx, att)
+								}
 							} else {
 								_ = s.store.SaveAttachment(opCtx, domain.Attachment{
 									ID:         "att_" + blobSHA[:12],
@@ -867,6 +995,8 @@ func (s *Service) stageDispatchInlinePromptPathsForRemotePeer(
 	}
 	if !req.ReplaceExtraNotes && s.store != nil {
 		seen := make(map[string]bool, len(taskIDs))
+		needPushRewrittenNotes := false
+		var batchMergeNotes []string
 		for i, rawID := range taskIDs {
 			tid := strings.TrimSpace(rawID)
 			if tid == "" || seen[tid] {
@@ -883,16 +1013,38 @@ func (s *Service) stageDispatchInlinePromptPathsForRemotePeer(
 			}
 			taskRepo := s.resolveLocalRepoPathForInlineRewrite(ctx, req.RepoPath, req.RepoCanonicalID, tid)
 			rewritten, n := s.stageInlinePromptPathsForRemotePeer(ctx, targetHostID, tid, sk, tk.ExtraNotes, taskRepo)
-			if n > 0 && len(taskIDs) == 1 && rewritten != tk.ExtraNotes {
-				curReqNotes := strings.TrimSpace(req.ExtraNotes)
-				if curReqNotes == "" {
-					req.ExtraNotes = rewritten
-					req.ReplaceExtraNotes = true
-				} else if curReqNotes != strings.TrimSpace(rewritten) {
-					req.ExtraNotes = strings.TrimSpace(rewritten) + "\n" + curReqNotes
-					req.ReplaceExtraNotes = true
+			if n > 0 && rewritten != tk.ExtraNotes {
+				if len(taskIDs) == 1 {
+					curReqNotes := strings.TrimSpace(req.ExtraNotes)
+					if curReqNotes == "" {
+						req.ExtraNotes = rewritten
+						req.ReplaceExtraNotes = true
+					} else if curReqNotes != strings.TrimSpace(rewritten) {
+						req.ExtraNotes = strings.TrimSpace(rewritten) + "\n" + curReqNotes
+						req.ReplaceExtraNotes = true
+					}
+				} else {
+					tk.ExtraNotes = rewritten
+					if sErr := s.store.SaveTask(ctx, *tk); sErr == nil {
+						needPushRewrittenNotes = true
+					}
+					if strings.EqualFold(strings.TrimSpace(req.Strategy), "merge") {
+						batchMergeNotes = append(batchMergeNotes, strings.TrimSpace(rewritten))
+					}
 				}
 			}
+		}
+		if len(batchMergeNotes) > 0 {
+			joined := strings.Join(batchMergeNotes, "\n")
+			curReqNotes := strings.TrimSpace(req.ExtraNotes)
+			if curReqNotes == "" {
+				req.ExtraNotes = joined
+			} else if !strings.Contains(curReqNotes, joined) {
+				req.ExtraNotes = joined + "\n" + curReqNotes
+			}
+		}
+		if needPushRewrittenNotes {
+			s.pushHotOpsToPeer(ctx, targetHostID)
 		}
 	}
 }
@@ -1512,6 +1664,9 @@ func (s *Service) callRemoteOwnerAction(
 	payload map[string]any,
 	timeout time.Duration,
 ) (connectproto.MobileRPCResponse, error) {
+	if s != nil && s.callRemoteOwnerActionFn != nil {
+		return s.callRemoteOwnerActionFn(ctx, targetHostID, action, payload, timeout)
+	}
 	connMgr := s.currentConnectManager()
 	if connMgr == nil {
 		return connectproto.MobileRPCResponse{}, &connect.PeerUnreachableError{

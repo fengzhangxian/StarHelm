@@ -1404,6 +1404,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -1515,12 +1516,19 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             return
         }
 
+        val glass = StarHelmWidgetGlass.applyGlassWindow(
+            this,
+            blurRadiusDp = 24,
+            dimAmount = 0.28f,
+            lightTheme = false,
+        )
+
         val dm = resources.displayMetrics
-        // Balanced fixed height avoids empty bottom voids while preventing jitter when swiping tasks
-        val fixedCardH = (dm.heightPixels * 0.72f).toInt().coerceIn(dp(440), dm.heightPixels - dp(96))
+        // Generous fixed height gives task description and inline images breathing room without layout jitter
+        val fixedCardH = (dm.heightPixels * 0.76f).toInt().coerceIn(dp(480), dm.heightPixels - dp(84))
 
         val scrim = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#A8060911"))
+            setBackgroundColor(glass.scrimColor)
             setOnClickListener { finish() }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setOnApplyWindowInsetsListener { v, insets ->
@@ -1533,8 +1541,13 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
         cardContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#FA111520"), 24, Color.parseColor("#20FFFFFF"), 1)
-            setPadding(dp(20), dp(10), dp(20), dp(16))
+            background = StarHelmWidgetGlass.buildGlassCardBackground(
+                this@StarHelmWidgetTaskDetailActivity,
+                glass.blurActive,
+                isLight = false,
+                cornerRadiusDp = 26,
+            )
+            setPadding(dp(20), dp(10), dp(20), dp(14))
             elevation = dp(24).toFloat()
             isClickable = true
             clipChildren = true
@@ -1549,12 +1562,12 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             }
         }
 
-        // Subtle centered top grab handle for native sheet materiality
+        // Subtle centered top grab handle for native frosted sheet materiality
         val handlePill = View(this).apply {
-            background = roundBg(Color.parseColor("#2AFFFFFF"), 3)
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(4)).apply {
+            background = roundBg(Color.parseColor("#38FFFFFF"), 3)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(12)
+                bottomMargin = dp(10)
             }
         }
         cardContainer.addView(handlePill)
@@ -1563,10 +1576,15 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         val badgeScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(20))
+            clipToPadding = false
+            setPadding(0, 0, dp(10), 0)
+            overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         badgeStrip = LinearLayout(this).apply {
@@ -1575,17 +1593,17 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         }
         badgeScroll.addView(badgeStrip)
         counterTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#7D8BA6"))
+            setTextColor(Color.parseColor("#8A96B0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(6), 0, dp(10), 0)
         }
         val closeTv = TextView(this).apply {
             text = "✕"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#14FFFFFF"), 15, Color.parseColor("#18FFFFFF"), 1)
+            background = roundBg(Color.parseColor("#16FFFFFF"), 15, Color.parseColor("#24FFFFFF"), 1)
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
             setOnClickListener { finish() }
         }
@@ -1620,7 +1638,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         undoBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundBg(Color.parseColor("#F0142238"), 14, Color.parseColor("#5560A5FA"), 1)
+            background = roundBg(Color.parseColor("#E6131A2E"), 14, Color.parseColor("#55818CF8"), 1)
             setPadding(dp(14), dp(9), dp(14), dp(9))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -1635,7 +1653,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         }
         val undoActionBtn = TextView(this).apply {
             text = "撤销"
-            setTextColor(Color.parseColor("#7BB4FF"))
+            setTextColor(Color.parseColor("#A5B4FC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(10), dp(2), dp(4), dp(2))
@@ -1647,12 +1665,12 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
         // Subtle Hairline Divider above Pinned Bottom Action Dock
         cardContainer.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#12FFFFFF"))
+            setBackgroundColor(Color.parseColor("#14FFFFFF"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
             ).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(12)
+                topMargin = dp(6)
+                bottomMargin = dp(10)
             }
         })
 
@@ -1669,13 +1687,14 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             gravity = Gravity.CENTER
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#22B864"), Color.parseColor("#169A50"))
+                intArrayOf(Color.parseColor("#D910B981"), Color.parseColor("#D9059669"))
             ).apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#28FFFFFF"))
+                cornerRadius = dp(15).toFloat()
+                setStroke(dp(1), Color.parseColor("#40FFFFFF"))
             }
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            elevation = dp(4).toFloat()
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
                 rightMargin = dp(10)
             }
@@ -1683,12 +1702,12 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         }
         openFullBtn = TextView(this).apply {
             text = "主程序详情 ↗"
-            setTextColor(Color.parseColor("#DCE8FA"))
+            setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            background = roundBg(Color.parseColor("#1A2336"), 14, Color.parseColor("#26FFFFFF"), 1)
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            background = roundBg(Color.parseColor("#18FFFFFF"), 15, Color.parseColor("#28FFFFFF"), 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
                 val cur = taskList.getOrNull(currentIdx) ?: return@setOnClickListener
@@ -2006,13 +2025,49 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
+    private fun makeStationGlassPill(
+        label: String,
+        isActive: Boolean,
+        showReadyDot: Boolean,
+        onClick: () -> Unit,
+    ): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = roundBg(
+            if (isActive) Color.parseColor("#306366F1") else Color.parseColor("#12FFFFFF"),
+            10,
+            if (isActive) Color.parseColor("#70818CF8") else Color.parseColor("#1EFFFFFF"),
+            1
+        )
+        setPadding(dp(10), dp(6), dp(11), dp(6))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(7) }
+        if (showReadyDot) {
+            addView(View(this@StarHelmWidgetTaskDetailActivity).apply {
+                background = roundBg(Color.parseColor("#34D399"), 3)
+                layoutParams = LinearLayout.LayoutParams(dp(5), dp(5)).apply {
+                    rightMargin = dp(6)
+                }
+            })
+        }
+        addView(TextView(this@StarHelmWidgetTaskDetailActivity).apply {
+            text = label
+            setTextColor(if (isActive) Color.WHITE else Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
+        })
+        setOnClickListener { onClick() }
+    }
+
     private fun makeEqualActionTile(label: String, txtColor: Int, bgColor: Int, strokeColor: Int, addRightGap: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
         setTextColor(txtColor)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
-        background = roundBg(bgColor, 11, strokeColor, 1)
+        background = roundBg(bgColor, 12, strokeColor, 1)
         setPadding(dp(8), dp(9), dp(8), dp(9))
         isSingleLine = true
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -2022,7 +2077,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
     }
 
     private fun makeHairlineDivider(vPadDp: Int = 0): View = View(this).apply {
-        setBackgroundColor(Color.parseColor("#0FFFFFFF"))
+        setBackgroundColor(Color.parseColor("#10FFFFFF"))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
         ).apply {
@@ -2037,11 +2092,11 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(6), 0, dp(6))
         }
         val lbl = TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#7D8BA6"))
+            setTextColor(Color.parseColor("#8A96B0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             layoutParams = LinearLayout.LayoutParams(dp(70), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
@@ -2143,20 +2198,20 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         if (item.ownerHostName.isNotBlank()) {
             badgeStrip.addView(
                 makeBadge(
-                    "🖥 \${item.ownerHostName.take(12)}",
-                    Color.parseColor("#CBD5E1"),
-                    Color.parseColor("#1AFFFFFF"),
-                    Color.parseColor("#2AFFFFFF"),
+                    "🖥 \${item.ownerHostName.take(18)}",
+                    Color.parseColor("#E0E7FF"),
+                    Color.parseColor("#16FFFFFF"),
+                    Color.parseColor("#28FFFFFF"),
                 )
             )
         }
         if (item.targetHostName.isNotBlank() && !item.targetHostName.equals(item.ownerHostName, ignoreCase = true)) {
             badgeStrip.addView(
                 makeBadge(
-                    "⏰ → \${item.targetHostName.take(12)}",
-                    Color.parseColor("#93C5FD"),
-                    Color.parseColor("#203B82F6"),
-                    Color.parseColor("#3D60A5FA"),
+                    "⏰ → \${item.targetHostName.take(18)}",
+                    Color.parseColor("#C7D2FE"),
+                    Color.parseColor("#246366F1"),
+                    Color.parseColor("#4A818CF8"),
                 )
             )
         }
@@ -2171,7 +2226,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         val prioCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundBg(Color.parseColor("#161D2C"), 12, Color.parseColor("#3860A5FA"), 1)
+            background = roundBg(Color.parseColor("#14FFFFFF"), 14, Color.parseColor("#32818CF8"), 1)
             setPadding(dp(8), dp(8), dp(8), dp(8))
             visibility = if (showPriorityEditor) View.VISIBLE else View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -2184,7 +2239,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                 5 -> Color.parseColor("#F87171")
                 4 -> Color.parseColor("#FB923C")
                 3 -> Color.parseColor("#FBBF24")
-                1 -> Color.parseColor("#60A5FA")
+                1 -> Color.parseColor("#818CF8")
                 else -> Color.parseColor("#94A3B8")
             }
             prioCard.addView(TextView(this).apply {
@@ -2217,7 +2272,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = Typeface.DEFAULT_BOLD
             setLineSpacing(dp(4).toFloat(), 1f)
-            setPadding(0, dp(2), 0, dp(14))
+            setPadding(0, dp(2), 0, dp(12))
         })
 
         // 3. Symmetrical Full-Width Quick Action Bar (Cleanly BELOW Title, Visually Distinct from Header)
@@ -2231,14 +2286,14 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(12) }
         }
         quickBar.addView(
             makeEqualActionTile(
                 if (item.pinned) "★ 已置顶" else "★ 置顶",
-                if (item.pinned) Color.parseColor("#FCD34D") else Color.parseColor("#CBD5E1"),
-                if (item.pinned) Color.parseColor("#26F59E0B") else Color.parseColor("#161D2C"),
-                if (item.pinned) Color.parseColor("#66FBBF24") else Color.parseColor("#1EFFFFFF"),
+                if (item.pinned) Color.parseColor("#FDE68A") else Color.parseColor("#CBD5E1"),
+                if (item.pinned) Color.parseColor("#28F59E0B") else Color.parseColor("#12FFFFFF"),
+                if (item.pinned) Color.parseColor("#58FBBF24") else Color.parseColor("#1EFFFFFF"),
                 true
             ) {
                 val nextPinned = StarHelmWidgetStore.togglePinTaskOffline(this, item.id)
@@ -2254,7 +2309,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                 makeEqualActionTile(
                     "搁置",
                     Color.parseColor("#CBD5E1"),
-                    Color.parseColor("#161D2C"),
+                    Color.parseColor("#12FFFFFF"),
                     Color.parseColor("#1EFFFFFF"),
                     true
                 ) {
@@ -2276,9 +2331,9 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         quickBar.addView(
             makeEqualActionTile(
                 "⚡ 派给 AI",
-                Color.parseColor("#93C5FD"),
-                Color.parseColor("#1E3B82F6"),
-                Color.parseColor("#4D60A5FA"),
+                Color.parseColor("#C7D2FE"),
+                Color.parseColor("#286366F1"),
+                Color.parseColor("#55818CF8"),
                 false
             ) {
                 if (needsDispatchPicker) {
@@ -2302,12 +2357,12 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         if (needsDispatchPicker) {
             val pickBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundBg(Color.parseColor("#151D2E"), 12, Color.parseColor("#3360A5FA"), 1)
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundBg(Color.parseColor("#14FFFFFF"), 14, Color.parseColor("#2E818CF8"), 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 visibility = if (showStationPicker) View.VISIBLE else View.GONE
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
+                ).apply { bottomMargin = dp(10) }
             }
             if (onlinePeers.size > 1) {
                 val hostRow = LinearLayout(this).apply {
@@ -2315,30 +2370,54 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(7) }
+                    ).apply { bottomMargin = dp(8) }
                 }
                 hostRow.addView(TextView(this).apply {
                     text = "选电脑"
-                    setTextColor(Color.parseColor("#7D8BA6"))
+                    setTextColor(Color.parseColor("#8A96B0"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(0, 0, dp(8), 0)
+                    setPadding(0, 0, dp(10), 0)
                 })
-                val hostChip = TextView(this).apply {
+                val hostNameTv = TextView(this).apply {
                     val curPeer = onlinePeers.getOrNull(selectedPeerIdx)
-                    text = "🖥 \${curPeer?.hostName?.take(12) ?: "默认"} ▾"
-                    setTextColor(Color.parseColor("#93C5FD"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    text = curPeer?.hostName?.take(28) ?: "默认"
+                    setTextColor(Color.parseColor("#E0E7FF"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                     typeface = Typeface.DEFAULT_BOLD
-                    background = roundBg(Color.parseColor("#243B82F6"), 9, Color.parseColor("#6660A5FA"), 1)
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
                     isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                }
+                val hostPill = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundBg(Color.parseColor("#1F6366F1"), 10, Color.parseColor("#45818CF8"), 1)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                    addView(View(this@StarHelmWidgetTaskDetailActivity).apply {
+                        background = roundBg(Color.parseColor("#34D399"), 3)
+                        layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                            rightMargin = dp(7)
+                        }
+                    })
+                    addView(hostNameTv)
+                    addView(TextView(this@StarHelmWidgetTaskDetailActivity).apply {
+                        text = "▾"
+                        setTextColor(Color.parseColor("#A5B4FC"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setPadding(dp(6), 0, 0, 0)
+                    })
                     setOnClickListener {
                         selectedPeerIdx = (selectedPeerIdx + 1) % onlinePeers.size
                         val nextPeer = onlinePeers.getOrNull(selectedPeerIdx)
-                        text = "🖥 \${nextPeer?.hostName?.take(12) ?: "默认"} ▾"
+                        hostNameTv.text = nextPeer?.hostName?.take(28) ?: "默认"
                     }
                 }
-                hostRow.addView(hostChip)
+                hostRow.addView(hostPill)
                 pickBox.addView(hostRow)
             }
             val pickRow = LinearLayout(this).apply {
@@ -2347,24 +2426,33 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             }
             pickRow.addView(TextView(this).apply {
                 text = if (readyStations.size > 1) "选工位" else "派发"
-                setTextColor(Color.parseColor("#7D8BA6"))
+                setTextColor(Color.parseColor("#8A96B0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, 0, dp(8), 0)
+                setPadding(0, 0, dp(10), 0)
             })
             val hs = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
+                isHorizontalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(24))
+                clipToPadding = false
+                setPadding(0, 0, dp(16), 0)
+                overScrollMode = View.OVER_SCROLL_NEVER
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
-            val inner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val inner = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             if (readyStations.isNotEmpty()) {
                 for (st in readyStations) {
-                    inner.addView(makeToolbarChip(st.name, Color.parseColor("#86EFAC"), Color.parseColor("#2222C55E"), Color.parseColor("#5522C55E")) {
+                    val isSelectedStation = item.stationId.isNotBlank() && item.stationId.equals(st.id, ignoreCase = true)
+                    inner.addView(makeStationGlassPill(st.name, isSelectedStation, showReadyDot = true) {
                         val peer = onlinePeers.getOrNull(selectedPeerIdx)
                         executeDispatch(st.id, st.name, peer?.hostId.orEmpty(), peer?.hostName.orEmpty())
                     })
                 }
             } else {
-                inner.addView(makeToolbarChip("⚡ 立即派发", Color.parseColor("#86EFAC"), Color.parseColor("#2222C55E"), Color.parseColor("#5522C55E")) {
+                inner.addView(makeStationGlassPill("⚡ 立即派发", isActive = true, showReadyDot = false) {
                     val peer = onlinePeers.getOrNull(selectedPeerIdx)
                     executeDispatch("", "", peer?.hostId.orEmpty(), peer?.hostName.orEmpty())
                 })
@@ -2376,14 +2464,19 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             bodyContent.addView(pickBox)
         }
 
-        // 4. Structured Metadata Card (Elevated Surface + Hairline Dividers + Pill Reschedule + Tag Chips)
+        // 4. Structured Metadata Card (Translucent Frosted Glass + Whisper Hairlines + Indigo Tints)
         val metaCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#161C29"), 16, Color.parseColor("#14FFFFFF"), 1)
-            setPadding(dp(14), dp(4), dp(14), dp(4))
+            background = StarHelmWidgetGlass.buildGlassSurface(
+                this@StarHelmWidgetTaskDetailActivity,
+                cornerRadiusDp = 16,
+                isLight = false,
+                indigoTinted = false,
+            )
+            setPadding(dp(14), dp(3), dp(14), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(10) }
         }
         val dueDisplay = when {
             item.spanLabel.isNotBlank() -> "\${item.startYmd} ~ \${item.dueYmd}"
@@ -2399,16 +2492,16 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         var schedScrollRef: HorizontalScrollView? = null
         val schedToggleTv = TextView(this).apply {
             text = if (showScheduleEditor) "收起 ▴" else "改期 ▾"
-            setTextColor(Color.parseColor("#93C5FD"))
+            setTextColor(Color.parseColor("#C7D2FE"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
-            background = roundBg(Color.parseColor("#1F3B82F6"), 8, Color.parseColor("#3D60A5FA"), 1)
+            background = roundBg(Color.parseColor("#226366F1"), 8, Color.parseColor("#45818CF8"), 1)
             setPadding(dp(9), dp(4), dp(9), dp(4))
         }
         val dueRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(9), 0, dp(9))
+            setPadding(0, dp(7), 0, dp(7))
             setOnClickListener {
                 showScheduleEditor = !showScheduleEditor
                 schedScrollRef?.visibility = if (showScheduleEditor) View.VISIBLE else View.GONE
@@ -2417,13 +2510,13 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         }
         dueRow.addView(TextView(this).apply {
             text = if (item.spanLabel.isNotBlank()) "排期范围" else "截止时间"
-            setTextColor(Color.parseColor("#7D8BA6"))
+            setTextColor(Color.parseColor("#8A96B0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             layoutParams = LinearLayout.LayoutParams(dp(70), LinearLayout.LayoutParams.WRAP_CONTENT)
         })
         dueRow.addView(TextView(this).apply {
             text = dueDisplay + overdueTag
-            setTextColor(if (item.overdue) Color.parseColor("#F87171") else Color.parseColor("#93C5FD"))
+            setTextColor(if (item.overdue) Color.parseColor("#FCA5A5") else Color.parseColor("#A5B4FC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -2445,23 +2538,27 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
             val schedScroll = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
-                setPadding(0, dp(6), 0, dp(6))
+                isHorizontalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(20))
+                clipToPadding = false
+                setPadding(0, dp(5), dp(12), dp(6))
+                overScrollMode = View.OVER_SCROLL_NEVER
                 visibility = if (showScheduleEditor) View.VISIBLE else View.GONE
             }
             val schedInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            schedInner.addView(makeToolbarChip("今天", Color.parseColor("#93C5FD"), Color.parseColor("#244C8DFF")) {
+            schedInner.addView(makeToolbarChip("今天", Color.parseColor("#C7D2FE"), Color.parseColor("#246366F1"), Color.parseColor("#40818CF8")) {
                 showScheduleEditor = false
                 applyInlineEdit(due = withClock(todayYmd), toastMsg = "已改到今天")
             })
-            schedInner.addView(makeToolbarChip("明天", Color.parseColor("#93C5FD"), Color.parseColor("#244C8DFF")) {
+            schedInner.addView(makeToolbarChip("明天", Color.parseColor("#C7D2FE"), Color.parseColor("#246366F1"), Color.parseColor("#40818CF8")) {
                 showScheduleEditor = false
                 applyInlineEdit(due = withClock(tomYmd), toastMsg = "已改到明天")
             })
-            schedInner.addView(makeToolbarChip("下周", Color.parseColor("#93C5FD"), Color.parseColor("#244C8DFF")) {
+            schedInner.addView(makeToolbarChip("下周", Color.parseColor("#C7D2FE"), Color.parseColor("#246366F1"), Color.parseColor("#40818CF8")) {
                 showScheduleEditor = false
                 applyInlineEdit(due = withClock(nextWeekYmd), toastMsg = "已改到下周")
             })
-            schedInner.addView(makeToolbarChip("设开始日", Color.parseColor("#C7D2FE"), Color.parseColor("#2A6366F1")) {
+            schedInner.addView(makeToolbarChip("设开始日", Color.parseColor("#E0E7FF"), Color.parseColor("#18FFFFFF"), Color.parseColor("#24FFFFFF")) {
                 val base = Calendar.getInstance()
                 DatePickerDialog(
                     this@StarHelmWidgetTaskDetailActivity,
@@ -2475,7 +2572,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                     base.get(Calendar.DAY_OF_MONTH)
                 ).show()
             })
-            schedInner.addView(makeToolbarChip("选截止日", Color.parseColor("#E2E8F0"), Color.parseColor("#1AFFFFFF")) {
+            schedInner.addView(makeToolbarChip("选截止日", Color.parseColor("#E2E8F0"), Color.parseColor("#14FFFFFF"), Color.parseColor("#22FFFFFF")) {
                 val base = Calendar.getInstance()
                 DatePickerDialog(
                     this@StarHelmWidgetTaskDetailActivity,
@@ -2489,7 +2586,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                     base.get(Calendar.DAY_OF_MONTH)
                 ).show()
             })
-            schedInner.addView(makeToolbarChip("清除", Color.parseColor("#FCA5A5"), Color.parseColor("#26E5534B")) {
+            schedInner.addView(makeToolbarChip("清除", Color.parseColor("#FCA5A5"), Color.parseColor("#24EF4444"), Color.parseColor("#44F87171")) {
                 showScheduleEditor = false
                 applyInlineEdit(startAt = "", due = "", toastMsg = "已清除排期")
             })
@@ -2521,26 +2618,31 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             val tagRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(8), 0, dp(8))
+                setPadding(0, dp(6), 0, dp(6))
             }
             tagRow.addView(TextView(this).apply {
                 text = "标签"
-                setTextColor(Color.parseColor("#7D8BA6"))
+                setTextColor(Color.parseColor("#8A96B0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 layoutParams = LinearLayout.LayoutParams(dp(70), LinearLayout.LayoutParams.WRAP_CONTENT)
             })
             val tagScroll = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
+                isHorizontalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(18))
+                clipToPadding = false
+                setPadding(0, 0, dp(10), 0)
+                overScrollMode = View.OVER_SCROLL_NEVER
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val tagInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (tg in item.tags) {
                 tagInner.addView(TextView(this).apply {
                     text = "#\$tg"
-                    setTextColor(Color.parseColor("#A5B4FC"))
+                    setTextColor(Color.parseColor("#C7D2FE"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     typeface = Typeface.DEFAULT_BOLD
-                    background = roundBg(Color.parseColor("#1E6366F1"), 7, Color.parseColor("#33818CF8"), 1)
+                    background = roundBg(Color.parseColor("#226366F1"), 8, Color.parseColor("#40818CF8"), 1)
                     setPadding(dp(8), dp(3), dp(8), dp(3))
                     isSingleLine = true
                     layoutParams = LinearLayout.LayoutParams(
@@ -2554,7 +2656,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         }
         if (item.updatedLabel.isNotBlank()) {
             metaCard.addView(makeHairlineDivider())
-            metaCard.addView(makeMetaRow("更新时间", item.updatedLabel, Color.parseColor("#8D99B0")))
+            metaCard.addView(makeMetaRow("更新时间", item.updatedLabel, Color.parseColor("#94A3B8")))
         }
         bodyContent.addView(metaCard)
 
@@ -2563,18 +2665,23 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         if (item.latestSummary.isNotBlank()) {
             val aiCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundBg(Color.parseColor("#141F35"), 16, Color.parseColor("#3860A5FA"), 1)
+                background = StarHelmWidgetGlass.buildGlassSurface(
+                    this@StarHelmWidgetTaskDetailActivity,
+                    cornerRadiusDp = 16,
+                    isLight = false,
+                    indigoTinted = true,
+                )
                 setPadding(dp(14), dp(11), dp(14), dp(12))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
+                ).apply { bottomMargin = dp(10) }
             }
             aiCard.addView(TextView(this).apply {
                 text = "✦ AI 进展摘要"
-                setTextColor(Color.parseColor("#7BB4FF"))
+                setTextColor(Color.parseColor("#A5B4FC"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, 0, 0, dp(8))
+                setPadding(0, 0, 0, dp(7))
             })
             aiCard.addView(makeHairlineDivider().apply {
                 (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(8)
@@ -2587,18 +2694,23 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         if (item.description.isNotBlank()) {
             val descCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundBg(Color.parseColor("#161C29"), 16, Color.parseColor("#14FFFFFF"), 1)
+                background = StarHelmWidgetGlass.buildGlassSurface(
+                    this@StarHelmWidgetTaskDetailActivity,
+                    cornerRadiusDp = 16,
+                    isLight = false,
+                    indigoTinted = false,
+                )
                 setPadding(dp(14), dp(11), dp(14), dp(12))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
+                ).apply { bottomMargin = dp(10) }
             }
             descCard.addView(TextView(this).apply {
                 text = "任务描述"
-                setTextColor(Color.parseColor("#7D8BA6"))
+                setTextColor(Color.parseColor("#8A96B0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, 0, 0, dp(8))
+                setPadding(0, 0, 0, dp(7))
             })
             descCard.addView(makeHairlineDivider().apply {
                 (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(8)
@@ -2611,15 +2723,20 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         if (item.attachments.isNotEmpty()) {
             val attCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundBg(Color.parseColor("#161C29"), 16, Color.parseColor("#14FFFFFF"), 1)
+                background = StarHelmWidgetGlass.buildGlassSurface(
+                    this@StarHelmWidgetTaskDetailActivity,
+                    cornerRadiusDp = 16,
+                    isLight = false,
+                    indigoTinted = false,
+                )
                 setPadding(dp(14), dp(11), dp(14), dp(12))
             }
             attCard.addView(TextView(this).apply {
                 text = "附件与图片 (\${item.attachments.size})"
-                setTextColor(Color.parseColor("#7D8BA6"))
+                setTextColor(Color.parseColor("#8A96B0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, 0, 0, dp(8))
+                setPadding(0, 0, 0, dp(7))
             })
             attCard.addView(makeHairlineDivider().apply {
                 (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(8)
@@ -2647,7 +2764,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                     val fRow = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        background = roundBg(Color.parseColor("#1A2233"), 11, Color.parseColor("#24FFFFFF"), 1)
+                        background = roundBg(Color.parseColor("#14FFFFFF"), 12, Color.parseColor("#1EFFFFFF"), 1)
                         setPadding(dp(10), dp(9), dp(10), dp(9))
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2690,7 +2807,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                     fRow.addView(metaCol)
                     fRow.addView(TextView(this).apply {
                         text = "查看 ›"
-                        setTextColor(Color.parseColor("#60A5FA"))
+                        setTextColor(Color.parseColor("#A5B4FC"))
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                         typeface = Typeface.DEFAULT_BOLD
                     })
@@ -3319,9 +3436,193 @@ class StarHelmWidgetCelebrateActivity : Activity() {
 }
 `;
 
+// ---------------------------------------------------------------------------
+// 5. StarHelmWidgetGlass.kt — Shared Android 12+ Hardware Frosted Glass Helper
+// ---------------------------------------------------------------------------
+const WIDGET_GLASS_HELPER_KT = `package dev.starhelm.mobile.widget
+
+import android.app.Activity
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.os.Build
+import android.util.TypedValue
+import android.view.WindowManager
+
+/**
+ * Shared Android 12+ (API 31+) hardware frosted-glass window & translucent surface styling
+ * for all StarHelm widget floating popups (TaskDetail, QuickAdd, Calendar, Search, ViewPicker).
+ * Falls back gracefully to atmospheric high-legibility translucent surfaces on API <= 30
+ * or when cross-window blur is disabled by the system / battery saver.
+ */
+object StarHelmWidgetGlass {
+
+    data class GlassWindowResult(
+        val blurActive: Boolean,
+        val scrimColor: Int,
+    )
+
+    private data class GlassCardPalette(
+        val top: Int,
+        val mid: Int,
+        val bottom: Int,
+        val stroke: Int,
+    )
+
+    private fun dp(context: Context, v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics
+    ).toInt()
+
+    fun applyGlassWindow(
+        activity: Activity,
+        blurRadiusDp: Int = 24,
+        dimAmount: Float = 0.28f,
+        lightTheme: Boolean = false,
+    ): GlassWindowResult {
+        val win = activity.window
+        var blurActive = false
+        try {
+            win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            @Suppress("DEPRECATION")
+            win.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = Color.TRANSPARENT
+        } catch (_: Throwable) {
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val wm = activity.windowManager
+                if (wm != null && wm.isCrossWindowBlurEnabled) {
+                    val radiusPx = dp(activity, blurRadiusDp).coerceIn(24, 96)
+                    win.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    val lp = win.attributes
+                    lp.blurBehindRadius = radiusPx
+                    lp.dimAmount = dimAmount
+                    win.attributes = lp
+                    blurActive = true
+                } else {
+                    val lp = win.attributes
+                    lp.dimAmount = if (lightTheme) 0.30f else 0.38f
+                    win.attributes = lp
+                }
+            } catch (_: Throwable) {
+                blurActive = false
+            }
+        } else {
+            try {
+                val lp = win.attributes
+                lp.dimAmount = if (lightTheme) 0.30f else 0.38f
+                win.attributes = lp
+            } catch (_: Throwable) {
+            }
+        }
+
+        val scrimColor = when {
+            lightTheme && blurActive -> Color.parseColor("#2E080C18")
+            lightTheme -> Color.parseColor("#66080C18")
+            blurActive -> Color.parseColor("#4405070E")
+            else -> Color.parseColor("#8805070E")
+        }
+        return GlassWindowResult(blurActive = blurActive, scrimColor = scrimColor)
+    }
+
+    fun buildGlassCardBackground(
+        context: Context,
+        blurActive: Boolean,
+        isLight: Boolean = false,
+        cornerRadiusDp: Int = 26,
+    ): Drawable {
+        val radiusPx = dp(context, cornerRadiusDp).toFloat()
+        val strokePx = dp(context, 1).coerceAtLeast(1)
+        val palette = when {
+            isLight && blurActive -> GlassCardPalette(
+                Color.parseColor("#CCF6F8FF"),
+                Color.parseColor("#D6F1F5FE"),
+                Color.parseColor("#E0EBF0FB"),
+                Color.parseColor("#55FFFFFF"),
+            )
+            isLight -> GlassCardPalette(
+                Color.parseColor("#F0F6F8FF"),
+                Color.parseColor("#F5F2F5FC"),
+                Color.parseColor("#F8EDF1FA"),
+                Color.parseColor("#331E293B"),
+            )
+            blurActive -> GlassCardPalette(
+                Color.parseColor("#BA131728"),
+                Color.parseColor("#C4101423"),
+                Color.parseColor("#CE0B0E1A"),
+                Color.parseColor("#3894A3FF"),
+            )
+            else -> GlassCardPalette(
+                Color.parseColor("#E4111524"),
+                Color.parseColor("#E90E1220"),
+                Color.parseColor("#EE0A0D18"),
+                Color.parseColor("#2E94A3FF"),
+            )
+        }
+
+        val base = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(palette.top, palette.mid, palette.bottom)
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setStroke(strokePx, palette.stroke)
+        }
+
+        val sheenTop = if (isLight) Color.parseColor("#38FFFFFF") else Color.parseColor("#18A5B4FC")
+        val sheenMid = if (isLight) Color.parseColor("#0AFFFFFF") else Color.parseColor("#04FFFFFF")
+        val sheen = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(sheenTop, sheenMid, Color.TRANSPARENT)
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+        }
+
+        return LayerDrawable(arrayOf(base, sheen)).apply {
+            setLayerInset(1, strokePx, strokePx, strokePx, strokePx)
+        }
+    }
+
+    fun buildGlassSurface(
+        context: Context,
+        cornerRadiusDp: Int = 16,
+        isLight: Boolean = false,
+        indigoTinted: Boolean = false,
+    ): GradientDrawable {
+        val fill = when {
+            isLight && indigoTinted -> Color.parseColor("#146366F1")
+            isLight -> Color.parseColor("#10161B26")
+            indigoTinted -> Color.parseColor("#1C6366F1")
+            else -> Color.parseColor("#12FFFFFF")
+        }
+        val stroke = when {
+            isLight && indigoTinted -> Color.parseColor("#336366F1")
+            isLight -> Color.parseColor("#16161B26")
+            indigoTinted -> Color.parseColor("#3D818CF8")
+            else -> Color.parseColor("#1AFFFFFF")
+        }
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(context, cornerRadiusDp).toFloat()
+            setColor(fill)
+            setStroke(dp(context, 1).coerceAtLeast(1), stroke)
+        }
+    }
+}
+`;
+
 module.exports = {
   WIDGET_MARKDOWN_RENDERER_KT,
   WIDGET_IMAGE_VIEWER_ACTIVITY_KT,
   WIDGET_RICH_TASK_DETAIL_ACTIVITY_KT,
   WIDGET_CELEBRATION_FX_KT,
+  WIDGET_GLASS_HELPER_KT,
 };

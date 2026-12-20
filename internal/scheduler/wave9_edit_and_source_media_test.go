@@ -185,3 +185,79 @@ func TestWave9_EnsureSourceMediaLocalCrossDeviceHintsAndBlobFallback(t *testing.
 		t.Fatalf("expected transient hydrated payload2 at %q, err=%v", gotTransient.LocalPath, rErr)
 	}
 }
+
+func TestWave12_EditTaskAndReconcileTerminalSourceInbox(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	sched := New(st, nil, nil, nil, nil, nil)
+	now := time.Now().UTC()
+
+	stuckEdit := domain.Task{
+		ID:             "dt_stuck_edit_1",
+		Source:         domain.SourceDingTalkDida,
+		Title:          "处理：架构图权限申请",
+		Status:         domain.StatusInbox,
+		SourceStatusID: "done",
+		SourceStatus:   "已完成",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	stuckReconcile := domain.Task{
+		ID:             "tsk_stuck_rec_1",
+		Source:         domain.SourceDida,
+		Title:          "评审生产拨测告警配置",
+		Status:         domain.StatusInbox,
+		SourceStatusID: "done",
+		SourceStatus:   "已完成",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	openInbox := domain.Task{
+		ID:             "dt_open_inbox_1",
+		Source:         domain.SourceDingTalkDida,
+		Title:          "未完成的正常待办",
+		Status:         domain.StatusInbox,
+		SourceStatusID: "undone",
+		SourceStatus:   "未完成",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	for _, tk := range []domain.Task{stuckEdit, stuckReconcile, openInbox} {
+		if err := st.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("SaveTask(%s): %v", tk.ID, err)
+		}
+	}
+
+	// 1. Clicking 已完成 in 来源状态 when SourceStatusID is already "done" must still transition inbox -> done.
+	updated, err := sched.EditTask(ctx, domain.TaskEditRequest{
+		TaskID:              stuckEdit.ID,
+		Title:               stuckEdit.Title,
+		StatusID:            "done",
+		StatusName:          "已完成",
+		PreserveOmittedBody: true,
+	})
+	if err != nil {
+		t.Fatalf("EditTask: %v", err)
+	}
+	if updated.Status != domain.StatusDone || updated.CompletedAt == nil {
+		t.Fatalf("expected stuckEdit transitioned to StatusDone with CompletedAt, got status=%s completedAt=%v", updated.Status, updated.CompletedAt)
+	}
+
+	// 2. ReconcileTerminalSourceInboxTasks must heal remaining diverged inbox+done task while leaving open inbox untouched.
+	healed := sched.ReconcileTerminalSourceInboxTasks(ctx)
+	if healed != 1 {
+		t.Fatalf("expected healed=1, got %d", healed)
+	}
+	gotRec, _ := st.GetTask(ctx, stuckReconcile.ID)
+	if gotRec == nil || gotRec.Status != domain.StatusDone || gotRec.CompletedAt == nil {
+		t.Fatalf("expected stuckReconcile healed to StatusDone, got %+v", gotRec)
+	}
+	gotOpen, _ := st.GetTask(ctx, openInbox.ID)
+	if gotOpen == nil || gotOpen.Status != domain.StatusInbox {
+		t.Fatalf("expected openInbox to remain StatusInbox, got %+v", gotOpen)
+	}
+}

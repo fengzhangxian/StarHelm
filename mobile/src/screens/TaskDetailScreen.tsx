@@ -1359,7 +1359,7 @@ export function TaskDetailScreen({
                   ) : null}
 
                   {/* Interactive Task Attributes Card (aligned with Desktop Provenance Strip) */}
-                  <GlassSurface theme={theme} radius={RADIUS.lg}>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                     <View style={styles.attrPanel}>
                       <View style={styles.attrGrid}>
                         {canAssignee ? (
@@ -1619,7 +1619,7 @@ export function TaskDetailScreen({
                     /完成|已关闭|已修复|done|closed/i.test(String(c.yunxiaoStatus || '')),
                   ).length;
                   return (
-                    <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                    <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                       <View style={styles.cardInner}>
                         <View style={styles.splitHeadRow}>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
@@ -1742,7 +1742,7 @@ export function TaskDetailScreen({
                 })()}
 
                 {hasAttachmentsOrMedia && (
-                  <GlassSurface theme={theme} radius={RADIUS.lg}>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                     <View style={styles.cardInner}>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                         <Ionicons name="attach-outline" size={15} color={theme.accent} />
@@ -1851,7 +1851,7 @@ export function TaskDetailScreen({
                 )}
 
                 {task.files && task.files.length > 0 && (
-                  <GlassSurface theme={theme} radius={RADIUS.lg}>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                     <View style={styles.cardInner}>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                         <Ionicons name="code-slash-outline" size={15} color={theme.accent} />
@@ -1925,7 +1925,7 @@ export function TaskDetailScreen({
                 )}
 
                 {task.lastError ? (
-                  <GlassSurface theme={theme} radius={RADIUS.lg} style={{ borderColor: theme.errBorder }}>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={{ borderColor: theme.errBorder }}>
                     <View style={styles.cardInner}>
                       <Text style={[styles.subSecLbl, { color: theme.err }]}>最近异常</Text>
                       <MarkdownView theme={theme} content={task.lastError} compact taskId={task.id} baseDir={taskBaseDir} />
@@ -1959,7 +1959,7 @@ export function TaskDetailScreen({
 
                 {/* Inline Comment Composer */}
                 {onAddComment && (
-                  <GlassSurface theme={theme} strong radius={RADIUS.lg}>
+                  <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                     <View style={styles.commentComposer}>
                       {replyTarget ? (
                         <View

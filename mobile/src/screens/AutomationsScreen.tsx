@@ -382,7 +382,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                 onPress={() => handleOpenEdit(rule)}
                 style={({ pressed }) => [{ opacity: pressed ? 0.88 : 1 }]}
               >
-                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                   <View style={styles.cardInner}>
                     {/* Row 1: Status dot + Name + GlassSwitch */}
                     <View style={styles.cardTop}>
@@ -640,7 +640,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
               const cbs = run.callbackResults || [];
 
               return (
-                <GlassSurface theme={theme} radius={RADIUS.lg}>
+                <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                   <View style={styles.cardInner}>
                     <View style={styles.cardTop}>
                       <View style={[styles.badge, { backgroundColor: stBg }]}>

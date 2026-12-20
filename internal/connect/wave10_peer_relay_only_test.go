@@ -35,7 +35,14 @@ func TestWave10PeerRelayOnlyAutoTunnelAndRoleIsolation(t *testing.T) {
 	relayHTTP := httptest.NewServer(relaySrv.Handler())
 	defer relayHTTP.Close()
 
-	// Configure Mobile Connect OFF, Relay Sync Space ON.
+	// Configure Mobile Connect OFF, Relay Sync Space ON (with valid sync_space_meta).
+	if err := st.SaveSyncSpaceMeta(ctx, domain.SyncSpaceMeta{
+		SpaceID:     "space_wave10",
+		MailboxKind: domain.SyncMailboxRelay,
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSyncSpaceMeta: %v", err)
+	}
 	_, err = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
 		cc := domain.DefaultConnectConfig()
 		cc.Enabled = false
@@ -286,7 +293,14 @@ func TestWave10PeerRelayOnlyModeTransitions(t *testing.T) {
 	relayHTTP := httptest.NewServer(relaySrv.Handler())
 	defer relayHTTP.Close()
 
-	// Start with Sync Relay ON, Connect OFF -> peerRelayOnly.
+	// Start with Sync Relay ON (with valid sync_space_meta), Connect OFF -> peerRelayOnly.
+	if err := st.SaveSyncSpaceMeta(ctx, domain.SyncSpaceMeta{
+		SpaceID:     "space_wave10_trans",
+		MailboxKind: domain.SyncMailboxRelay,
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSyncSpaceMeta: %v", err)
+	}
 	_, err = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
 		cc := domain.DefaultConnectConfig()
 		cc.Enabled = false
@@ -351,4 +365,253 @@ func TestWave10PeerRelayOnlyModeTransitions(t *testing.T) {
 func jsonInt64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+type stubCompactSyncCoord struct {
+	stubSyncCoord
+	compactCalls int
+	compactRes   map[string]any
+	compactErr   error
+}
+
+func (s *stubCompactSyncCoord) CompactSnapshotOnly(ctx context.Context) (map[string]any, error) {
+	s.compactCalls++
+	if s.compactErr != nil {
+		return nil, s.compactErr
+	}
+	if s.compactRes != nil {
+		return s.compactRes, nil
+	}
+	return map[string]any{"ok": true, "reclaimedTasks": 2}, nil
+}
+
+func TestWave12PeerRelayOnlyRequiresSpaceMetaIdentityRotationAndRouteHygiene(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	relaySrv, err := relay.NewServer(relay.ServerConfig{})
+	if err != nil {
+		t.Fatalf("relay.NewServer: %v", err)
+	}
+	relayHTTP := httptest.NewServer(relaySrv.Handler())
+	defer relayHTTP.Close()
+
+	// 1. Sync.Enabled=true + RelayURL WITHOUT sync_space_meta must NOT enter peerRelayOnly!
+	_, err = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = false
+		cc.AllowRelay = false
+		s.Connect = &cc
+
+		sc := domain.DefaultSyncConfig()
+		sc.Enabled = true
+		sc.MailboxKind = domain.SyncMailboxRelay
+		sc.RelayURL = relayHTTP.URL
+		s.Sync = &sc
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	mgr := NewManager(Options{Store: st})
+	defer mgr.Close()
+	go mgr.RunLoop(ctx)
+
+	time.Sleep(150 * time.Millisecond)
+	if mgr.PeerTunnelReachable() || mgr.Status(ctx).RelayConnected {
+		t.Fatalf("expected peerRelayOnly NOT to start without valid sync_space_meta")
+	}
+	if cands := mgr.LocalRouteCandidates(); len(cands) != 0 {
+		t.Fatalf("expected LocalRouteCandidates() == nil when !m.running, got %+v", cands)
+	}
+
+	// 2. Once valid sync_space_meta exists, peerRelayOnly starts and connects.
+	if err := st.SaveSyncSpaceMeta(ctx, domain.SyncSpaceMeta{
+		SpaceID:     "space_wave12",
+		MailboxKind: domain.SyncMailboxRelay,
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSyncSpaceMeta: %v", err)
+	}
+	mgr.OnSettingsChanged(ctx)
+	waitUntil(t, 5*time.Second, func() bool {
+		return mgr.PeerTunnelReachable() && mgr.Status(ctx).RelayConnected
+	}, "peerRelayOnly connects after sync_space_meta is saved")
+
+	// While peerRelayOnly && !relayConnected, LocalRouteCandidates() must return nil.
+	mgr.mu.Lock()
+	origConnected := mgr.relayConnected
+	mgr.relayConnected = false
+	mgr.mu.Unlock()
+	if cands := mgr.LocalRouteCandidates(); len(cands) != 0 {
+		t.Fatalf("expected LocalRouteCandidates() == nil when peerRelayOnly && !relayConnected, got %+v", cands)
+	}
+	mgr.mu.Lock()
+	mgr.relayConnected = origConnected
+	mgr.mu.Unlock()
+
+	oldHostID, _, _ := mgr.HostIdentity()
+	if oldHostID == "" {
+		t.Fatalf("expected non-empty initial hostID")
+	}
+
+	// 3. Rotate ConnectHostIdentity on disk (simulating ResolveMachineClone("new_host") while Connect stays enabled):
+	//    ensureIdentity / applyFromSettings must stop old services and reload the new identity!
+	newPub, newPriv, err := connectproto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	newHostID := connectproto.DeriveHostID(newPub)
+	if err := st.SaveConnectHostIdentity(ctx, domain.ConnectHostIdentity{
+		HostID:     newHostID,
+		PubKeyB64:  connectproto.EncodeB64(newPub),
+		PrivKeyB64: connectproto.EncodeB64(newPriv),
+		CreatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveConnectHostIdentity: %v", err)
+	}
+	mgr.OnSettingsChanged(ctx)
+
+	waitUntil(t, 5*time.Second, func() bool {
+		curID, _, _ := mgr.HostIdentity()
+		return curID == newHostID && mgr.Status(ctx).RelayConnected && strings.HasSuffix(mgr.Status(ctx).RelayEndpointURL, "/h/"+newHostID)
+	}, "manager reloads rotated hostID and reconnects relay under new hostID")
+
+	if curID, _, _ := mgr.HostIdentity(); curID == oldHostID || curID != newHostID {
+		t.Fatalf("expected hostID rotated from %s to %s, got %s", oldHostID, newHostID, curID)
+	}
+
+	// 4. Switch to full Connect, verify applyFromSettings clears stale m.relayEndpointURL on AllowRelay=false or RelayURL change,
+	//    and stopServices clears m.relayURL.
+	_, err = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := s.EffectiveConnectConfig()
+		cc.Enabled = true
+		cc.AllowRelay = true
+		cc.RelayURL = relayHTTP.URL
+		s.Connect = &cc
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings full connect: %v", err)
+	}
+	mgr.OnSettingsChanged(ctx)
+	waitUntil(t, 5*time.Second, func() bool {
+		return mgr.IsEnabled() && mgr.Status(ctx).RelayConnected && mgr.Status(ctx).RelayEndpointURL != ""
+	}, "full connect relay endpoint populated")
+
+	// Disable AllowRelay -> relayEndpointURL must be cleared immediately by applyFromSettings!
+	_, err = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := s.EffectiveConnectConfig()
+		cc.AllowRelay = false
+		s.Connect = &cc
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings disable AllowRelay: %v", err)
+	}
+	mgr.OnSettingsChanged(ctx)
+	if ep := mgr.Status(ctx).RelayEndpointURL; ep != "" {
+		t.Fatalf("expected stale relayEndpointURL cleared when AllowRelay=false, got %q", ep)
+	}
+
+	// Re-enable AllowRelay and then change RelayURL -> stale relayEndpointURL must be cleared immediately.
+	mgr.mu.Lock()
+	mgr.relayEndpointURL = relayHTTP.URL + "/h/" + newHostID
+	mgr.allowRelay = true
+	mgr.relayURL = relayHTTP.URL
+	mgr.mu.Unlock()
+	_, err = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := s.EffectiveConnectConfig()
+		cc.AllowRelay = true
+		cc.RelayURL = "http://127.0.0.1:1" // different relay URL
+		s.Connect = &cc
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings change RelayURL: %v", err)
+	}
+	mgr.OnSettingsChanged(ctx)
+	if ep := mgr.Status(ctx).RelayEndpointURL; ep != "" {
+		t.Fatalf("expected stale relayEndpointURL cleared on RelayURL change, got %q", ep)
+	}
+
+	// Disable both Connect & Sync -> stopServices must clear m.relayURL and LocalRouteCandidates() must return nil.
+	_, err = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := s.EffectiveConnectConfig()
+		cc.Enabled = false
+		s.Connect = &cc
+		sc := s.EffectiveSyncConfig()
+		sc.Enabled = false
+		s.Sync = &sc
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings disable all: %v", err)
+	}
+	mgr.OnSettingsChanged(ctx)
+	mgr.mu.RLock()
+	relayURLAfterStop := mgr.relayURL
+	mgr.mu.RUnlock()
+	if relayURLAfterStop != "" {
+		t.Fatalf("expected stopServices() to clear m.relayURL, got %q", relayURLAfterStop)
+	}
+	if cands := mgr.LocalRouteCandidates(); len(cands) != 0 {
+		t.Fatalf("expected LocalRouteCandidates() == nil after stopServices(), got %+v", cands)
+	}
+}
+
+func TestWave12PeerCompactSnapshotAllowlistAndDispatch(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Strict allowlist: desktop_peer allowed, mobile rejected!
+	if !IsPeerActionAllowed(PeerRoleDesktopPeer, "peer.compactSnapshot") {
+		t.Fatalf("expected desktop_peer to allow peer.compactSnapshot")
+	}
+	if IsPeerActionAllowed(PeerRoleMobile, "peer.compactSnapshot") {
+		t.Fatalf("expected mobile role to reject peer.compactSnapshot")
+	}
+	if IsMobileActionAllowed("peer.compactSnapshot") {
+		t.Fatalf("expected IsMobileActionAllowed(peer.compactSnapshot) == false")
+	}
+
+	// 2. executePeerRPC rejects mobile role with forbidden_rpc and dispatches desktop_peer to CompactSnapshotOnly.
+	coord := &stubCompactSyncCoord{
+		stubSyncCoord: stubSyncCoord{enabled: true, selfHostID: "h1", spaceID: "s1"},
+		compactRes:    map[string]any{"ok": true, "reclaimedTasks": 3},
+	}
+	mgr := NewManager(Options{Store: st})
+	mgr.SetSyncCoordinator(coord)
+
+	mobResp := mgr.executePeerRPC(ctx, "mob-pub", PeerRoleMobile, connectproto.MobileRPCRequest{
+		Action: "peer.compactSnapshot",
+	})
+	if mobResp.OK || mobResp.Code != "forbidden_rpc" {
+		t.Fatalf("expected forbidden_rpc for mobile calling peer.compactSnapshot, got %+v", mobResp)
+	}
+
+	peerResp := mgr.executePeerRPC(ctx, "peer-pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action: "peer.compactSnapshot",
+	})
+	if !peerResp.OK {
+		t.Fatalf("expected desktop_peer peer.compactSnapshot to succeed, got %+v", peerResp)
+	}
+	if coord.compactCalls != 1 {
+		t.Fatalf("expected CompactSnapshotOnly called once, got %d", coord.compactCalls)
+	}
+	dataMap, _ := peerResp.Data.(map[string]any)
+	if dataMap["ok"] != true || dataMap["reclaimedTasks"] != 3 {
+		t.Fatalf("unexpected peer.compactSnapshot response data: %+v", peerResp.Data)
+	}
 }

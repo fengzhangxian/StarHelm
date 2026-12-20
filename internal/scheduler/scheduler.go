@@ -1882,7 +1882,21 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 			cur.SourceStatusID = reqSID
 			sidDiff = false
 		}
-		if sidDiff || snameDiff {
+		reqKey := strings.ToLower(reqSID)
+		if reqKey == "" {
+			reqKey = strings.ToLower(reqSName)
+		}
+		// Even when SourceStatusID/SourceStatus already holds a terminal label (e.g. "done"/"已完成"
+		// after a split-key CRDT divergence), explicitly choosing a terminal status on a non-terminal
+		// task must still transition cur.Status to StatusDone / StatusCancelled.
+		forceTerminalSync := false
+		if reqSID != "" || reqSName != "" {
+			if (isDoneSourceStatus(reqKey, reqSName) && cur.Status != domain.StatusDone && cur.Status != domain.StatusArchived) ||
+				(isCancelledSourceStatus(reqKey, reqSName) && cur.Status != domain.StatusCancelled && cur.Status != domain.StatusArchived) {
+				forceTerminalSync = true
+			}
+		}
+		if sidDiff || snameDiff || forceTerminalSync {
 			if cur.Status == domain.StatusArchived {
 				return false, errors.New("已归档任务请先通过「恢复到待派发」取消归档后再更改状态")
 			}
@@ -3345,6 +3359,62 @@ func isDoneSourceStatus(stKey, name string) bool {
 		}
 	}
 	return false
+}
+
+// ReconcileTerminalSourceInboxTasks heals Dida365 / DingTalk-Dida inbox tasks whose SourceStatusID
+// or SourceStatus is already terminal ("done"/"completed"/"已完成") — e.g., after a legacy split-key
+// CRDT sync divergence — by transitioning them cleanly to StatusDone.
+func (s *Scheduler) ReconcileTerminalSourceInboxTasks(ctx context.Context) int {
+	if s == nil || s.store == nil {
+		return 0
+	}
+	inboxTasks, err := listTasksByStatusesFast(ctx, s.store, domain.StatusInbox)
+	if err != nil || len(inboxTasks) == 0 {
+		return 0
+	}
+	healed := 0
+	now := time.Now().UTC()
+	for _, t := range inboxTasks {
+		if t.Status != domain.StatusInbox {
+			continue
+		}
+		if t.Source != domain.SourceDida && t.Source != domain.SourceDingTalkDida {
+			continue
+		}
+		stKey := strings.ToLower(strings.TrimSpace(t.SourceStatusID))
+		if stKey == "" {
+			stKey = strings.ToLower(strings.TrimSpace(t.SourceStatus))
+		}
+		if !isDoneSourceStatus(stKey, t.SourceStatus) {
+			continue
+		}
+		changed := false
+		_, uErr := s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+			if cur.Status != domain.StatusInbox {
+				return false, nil
+			}
+			curKey := strings.ToLower(strings.TrimSpace(cur.SourceStatusID))
+			if curKey == "" {
+				curKey = strings.ToLower(strings.TrimSpace(cur.SourceStatus))
+			}
+			if !isDoneSourceStatus(curKey, cur.SourceStatus) {
+				return false, nil
+			}
+			freezeElapsed(cur, now)
+			recordTerminalTransition(cur, domain.StatusDone, now)
+			cur.Pinned = false
+			changed = true
+			return true, nil
+		})
+		if uErr == nil && changed {
+			healed++
+		}
+	}
+	if healed > 0 {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	return healed
 }
 
 // CloseTask marks a task done/closed directly inside StarHelm and optionally closes it on Dida365/Yunxiao.
@@ -7401,6 +7471,9 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 				curSeq := s.store.MutationSeq()
 				curActive := s.activeCount.Load()
 				if curSeq != lastPromoteStoreSeq || curActive != lastPromoteActive || now.Sub(lastPromoteAt) >= 60*time.Second {
+					if curSeq != lastPromoteStoreSeq {
+						s.ReconcileTerminalSourceInboxTasks(ctx)
+					}
 					lastPromoteStoreSeq = curSeq
 					lastPromoteActive = curActive
 					lastPromoteAt = now

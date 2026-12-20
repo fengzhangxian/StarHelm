@@ -1538,6 +1538,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 >
                   <GlassSurface
                     theme={theme}
+                    blur={false}
                     radius={RADIUS.lg}
                     style={[
                       isSelected ? { borderColor: theme.accent, backgroundColor: theme.accentSoft } : undefined,
@@ -1831,7 +1832,6 @@ export const TasksScreen = React.memo(function TasksScreen({
               style={[
                 styles.stationRailBacking,
                 {
-                  backgroundColor: theme.bg,
                   borderRadius: RADIUS.xl,
                 },
               ]}
@@ -1992,7 +1992,6 @@ export const TasksScreen = React.memo(function TasksScreen({
               radius={RADIUS.xl}
               style={{
                 borderColor: theme.accentBorder,
-                backgroundColor: Platform.OS === 'ios' ? theme.glassBgStrong : theme.bg,
               }}
             >
               <View style={[styles.batchBarRow, { opacity: batchBusy ? 0.6 : 1 }]}>
@@ -2467,7 +2466,7 @@ export const TasksScreen = React.memo(function TasksScreen({
                 left: 0,
                 top: 0,
                 transform: dragXY.getTranslateTransform(),
-                backgroundColor: theme.bg,
+                backgroundColor: theme.glassBgStrong,
                 borderColor: hoverStation ? theme.ok : theme.accent,
               },
             ]}

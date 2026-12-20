@@ -20,7 +20,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
 import { usePreviewActions } from '../context/PreviewContext';
 import { BottomSheet } from './BottomSheet';
-import { GlassButton, LiquidBackdrop } from './LiquidGlass';
+import { GlassBlurLayer, GlassButton, GlassTopSheen, LiquidBackdrop } from './LiquidGlass';
 import { InlinePreviewImage, MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot } from '../utils/media';
 import { resolvePeerHostName } from '../utils/dispatchHelpers';
@@ -863,7 +863,17 @@ function ChatModalInner({
             keyboardVerticalOffset={0}
           >
             {/* Header */}
-            <View style={[styles.header, { borderBottomColor: theme.border }]}>
+            <View
+              style={[
+                styles.header,
+                {
+                  borderBottomColor: theme.glassBorder,
+                  backgroundColor: theme.railBg,
+                  overflow: 'hidden',
+                },
+              ]}
+            >
+              <GlassBlurLayer theme={theme} />
               <Pressable
                 onPress={onClose}
                 style={[styles.circleBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
@@ -1095,12 +1105,15 @@ function ChatModalInner({
               style={[
                 styles.composerWrap,
                 {
-                  borderTopColor: theme.border,
-                  backgroundColor: theme.bg,
+                  borderTopColor: theme.glassBorder,
+                  backgroundColor: theme.glassBgStrong,
                   paddingBottom: Math.max(insets.bottom, 10) + 4,
+                  overflow: 'hidden',
                 },
               ]}
             >
+              <GlassBlurLayer theme={theme} strong />
+              <GlassTopSheen theme={theme} inset={12} />
               {queuedMessages.length > 0 && (
                 <View style={[styles.queueTray, { backgroundColor: theme.card, borderColor: theme.border }]}>
                   <View style={styles.queueHd}>

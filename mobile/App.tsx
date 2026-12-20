@@ -283,8 +283,11 @@ function FloatingTabDock({
   return (
     <>
       <LinearGradient
-        colors={['transparent', theme.bg, theme.bg]}
-        locations={[0, 0.34, 1]}
+        colors={[
+          'transparent',
+          theme.mode === 'dark' ? 'rgba(6, 8, 14, 0.36)' : 'rgba(244, 246, 250, 0.42)',
+        ]}
+        locations={[0, 1]}
         pointerEvents="none"
         style={[styles.tabDockFade, { height: fadeHeight }]}
       />
@@ -294,10 +297,7 @@ function FloatingTabDock({
           theme={theme}
           strong
           radius={RADIUS.xl}
-          style={[
-            styles.tabDock,
-            { backgroundColor: Platform.OS === 'ios' ? theme.glassBgStrong : theme.bg },
-          ]}
+          style={styles.tabDock}
         >
           <View style={styles.tabbar}>
             {tabEntries.map(([id, lbl, iconOff, iconOn]) => {
@@ -325,7 +325,7 @@ function FloatingTabDock({
                       <View
                         style={[
                           styles.updateTabDot,
-                          { backgroundColor: theme.accent, borderColor: theme.bg },
+                          { backgroundColor: theme.accent, borderColor: theme.glassBgStrong },
                         ]}
                       />
                     )}
@@ -333,7 +333,7 @@ function FloatingTabDock({
                       <View
                         style={[
                           styles.updateTabDot,
-                          { backgroundColor: theme.warn, borderColor: theme.bg },
+                          { backgroundColor: theme.warn, borderColor: theme.glassBgStrong },
                         ]}
                       />
                     )}
@@ -341,7 +341,7 @@ function FloatingTabDock({
                       <View
                         style={[
                           styles.updateTabDot,
-                          { backgroundColor: theme.err, borderColor: theme.bg },
+                          { backgroundColor: theme.err, borderColor: theme.glassBgStrong },
                         ]}
                       />
                     )}

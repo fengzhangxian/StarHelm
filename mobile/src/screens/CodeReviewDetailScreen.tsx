@@ -1968,7 +1968,7 @@ export function CodeReviewDetailScreen({
             styles.footWrap,
             {
               borderTopColor: theme.border,
-              backgroundColor: theme.railBg,
+              backgroundColor: 'transparent',
               paddingBottom: Math.max(insets.bottom, Platform.OS === 'ios' ? 14 : 10),
             },
           ]}

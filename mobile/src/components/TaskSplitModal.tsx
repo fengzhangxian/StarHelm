@@ -17,7 +17,7 @@ import {
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
-import { GlassButton, GlassSpinner, GlassSurface, GlassSwitch, LiquidBackdrop } from './LiquidGlass';
+import { GlassBlurLayer, GlassButton, GlassSpinner, GlassSurface, GlassSwitch, GlassTopSheen, LiquidBackdrop } from './LiquidGlass';
 import { BottomSheet } from './BottomSheet';
 import { ElapsedText } from './ElapsedText';
 import { MarkdownView } from './MarkdownView';
@@ -3316,6 +3316,7 @@ function TaskSplitModalInner({
                         key={idx}
                         theme={theme}
                         strong
+                        blur={false}
                         radius={RADIUS.lg}
                         style={[
                           it.locked ? { borderColor: theme.accent } : undefined,
@@ -4113,17 +4114,20 @@ function TaskSplitModalInner({
               )}
             </ScrollView>
 
-            {/* Pinned Footer Bar (solid surface prevents scrolled cards bleeding underneath) */}
+            {/* Pinned Frosted Glass Footer Bar */}
             <View
               style={[
                 styles.footer,
                 {
-                  borderTopColor: theme.border,
-                  backgroundColor: theme.bg,
+                  borderTopColor: theme.glassBorder,
+                  backgroundColor: theme.glassBgStrong,
                   paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 14),
+                  overflow: 'hidden',
                 },
               ]}
             >
+              <GlassBlurLayer theme={theme} strong />
+              <GlassTopSheen theme={theme} inset={12} />
               {stats.summaryHint ? (
                 <Text
                   style={{

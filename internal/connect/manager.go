@@ -293,7 +293,9 @@ func shouldRunPeerRelayOnly(cc domain.ConnectConfig, sc domain.SyncConfig) (bool
 // LocalRouteCandidates returns this host's active LAN, Tailscale, and Relay route candidates.
 func (m *Manager) LocalRouteCandidates() []connectproto.RouteCandidate {
 	m.mu.RLock()
+	running := m.running
 	peerOnly := m.peerRelayOnly
+	relayConnected := m.relayConnected
 	port := m.boundPort
 	lanURL := strings.TrimSpace(m.lanURL)
 	tsURL := strings.TrimSpace(m.tsURL)
@@ -301,6 +303,10 @@ func (m *Manager) LocalRouteCandidates() []connectproto.RouteCandidate {
 	relayEndpoint := strings.TrimSpace(m.relayEndpointURL)
 	hostID := strings.TrimSpace(m.hostID)
 	m.mu.RUnlock()
+
+	if !running || (peerOnly && !relayConnected) {
+		return nil
+	}
 
 	allowLAN := !peerOnly
 	allowTailscale := !peerOnly
@@ -511,8 +517,16 @@ func (m *Manager) applyFromSettings(ctx context.Context) {
 	cc := cfg.EffectiveConnectConfig()
 	sc := cfg.EffectiveSyncConfig()
 	peerOnly, peerRelayURL := shouldRunPeerRelayOnly(cc, sc)
+	if peerOnly {
+		meta, _ := m.store.GetSyncSpaceMeta(ctx)
+		if meta == nil || strings.TrimSpace(meta.SpaceID) == "" {
+			peerOnly = false
+			peerRelayURL = ""
+		}
+	}
 	if !cc.Enabled && !peerOnly {
 		m.stopServices()
+		m.reloadIdentityIfChanged(ctx, cc)
 		m.emitChanged()
 		return
 	}
@@ -535,6 +549,9 @@ func (m *Manager) applyFromSettings(ctx context.Context) {
 	prevPort := m.boundPort
 	m.relayURL = effectiveRelayURL
 	m.allowRelay = effectiveAllowRelay
+	if prevRelay != effectiveRelayURL || !effectiveAllowRelay {
+		m.relayEndpointURL = ""
+	}
 	if cc.HostName != "" {
 		m.hostName = cc.HostName
 	}
@@ -555,13 +572,44 @@ func (m *Manager) applyFromSettings(ctx context.Context) {
 	m.emitChanged()
 }
 
+func (m *Manager) reloadIdentityIfChanged(ctx context.Context, cc domain.ConnectConfig) {
+	m.mu.RLock()
+	curHostID := m.hostID
+	m.mu.RUnlock()
+	if curHostID == "" || m.store == nil {
+		return
+	}
+	ident, err := m.store.GetConnectHostIdentity(ctx)
+	if err != nil || ident == nil {
+		return
+	}
+	pB, err1 := connectproto.DecodeB64(ident.PubKeyB64)
+	kB, err2 := connectproto.DecodeB64(ident.PrivKeyB64)
+	if err1 != nil || err2 != nil || len(pB) != ed25519.PublicKeySize || len(kB) != ed25519.PrivateKeySize {
+		return
+	}
+	pub := ed25519.PublicKey(pB)
+	priv := ed25519.PrivateKey(kB)
+	newHostID := connectproto.DeriveHostID(pub)
+	if newHostID == "" || newHostID == curHostID {
+		return
+	}
+	m.mu.Lock()
+	m.hostID = newHostID
+	m.hostPub = pub
+	m.hostPriv = priv
+	if hn := strings.TrimSpace(cc.HostName); hn != "" {
+		m.hostName = hn
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) ensureIdentity(ctx context.Context, cc domain.ConnectConfig) error {
 	m.mu.RLock()
-	hasID := m.hostID != "" && len(m.hostPriv) == ed25519.PrivateKeySize
+	curHostID := m.hostID
+	hasID := curHostID != "" && len(m.hostPriv) == ed25519.PrivateKeySize
 	m.mu.RUnlock()
-	if hasID {
-		return nil
-	}
+
 	ident, err := m.store.GetConnectHostIdentity(ctx)
 	if err != nil {
 		return err
@@ -577,6 +625,14 @@ func (m *Manager) ensureIdentity(ctx context.Context, cc domain.ConnectConfig) e
 			priv = ed25519.PrivateKey(kB)
 			hostID = connectproto.DeriveHostID(pub)
 		}
+	}
+	if hasID {
+		if hostID == "" || hostID == curHostID {
+			return nil
+		}
+		// Stored identity changed (e.g. ResolveMachineClone("new_host")):
+		// stop existing listeners/relay tunnel & peer client before loading the new identity.
+		m.stopServices()
 	}
 	if len(priv) != ed25519.PrivateKeySize {
 		pub, priv, err = connectproto.GenerateEd25519Keypair()
@@ -701,6 +757,7 @@ func (m *Manager) stopServices() {
 	m.cachedLocalRoutes = nil
 	m.cachedRoutesValid = false
 	m.relaySession = nil
+	m.relayURL = ""
 	m.allowRelay = false
 	m.relayConnected = false
 	m.relayError = ""

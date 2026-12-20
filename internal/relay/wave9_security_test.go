@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -341,5 +342,135 @@ func TestAdminSessionPerUserCap(t *testing.T) {
 	// Other user's session must remain untouched.
 	if p := store.ValidateSession(otherTok); p == nil {
 		t.Fatalf("expected otheruser session to remain valid")
+	}
+}
+
+func TestWave12AdminCSRFReverseProxyDefaultPortsAndPublicBaseURL(t *testing.T) {
+	// Direct unit matrix for isAllowedAdminOrigin with default ports & PublicBaseURL.
+	cases := []struct {
+		origin        string
+		reqHost       string
+		publicBaseURL string
+		want          bool
+	}{
+		{"https://www.fengzx.net", "www.fengzx.net:443", "", true},
+		{"https://www.fengzx.net:443", "www.fengzx.net", "", true},
+		{"http://www.fengzx.net", "www.fengzx.net:80", "", true},
+		{"http://www.fengzx.net:80", "www.fengzx.net", "", true},
+		{"http://www.fengzx.net", "www.fengzx.net:443", "", false},
+		{"https://www.fengzx.net:8443", "www.fengzx.net:443", "", false},
+		{"https://www.fengzx.net", "127.0.0.1:8788", "https://www.fengzx.net/starhelm-relay", true},
+		{"https://www.fengzx.net:443", "127.0.0.1:8788", "https://www.fengzx.net/starhelm-relay", true},
+		{"http://www.fengzx.net", "127.0.0.1:8788", "https://www.fengzx.net/starhelm-relay", false},
+		{"https://evil.example", "127.0.0.1:8788", "https://www.fengzx.net/starhelm-relay", false},
+		{"https://www.fengzx.net.evil.example", "127.0.0.1:8788", "https://www.fengzx.net/starhelm-relay", false},
+	}
+	for _, tc := range cases {
+		if got := isAllowedAdminOrigin(tc.origin, tc.reqHost, tc.publicBaseURL); got != tc.want {
+			t.Errorf("isAllowedAdminOrigin(%q, %q, %q) = %v, want %v", tc.origin, tc.reqHost, tc.publicBaseURL, got, tc.want)
+		}
+	}
+
+	// End-to-end HTTP CSRF checks behind reverse proxies.
+	const bearerToken = "wave12-reverse-proxy-tok"
+	srv, err := NewServer(ServerConfig{
+		SyncDataDir:   t.TempDir(),
+		AdminEnabled:  true,
+		AdminToken:    bearerToken,
+		AdminUser:     "admin",
+		AdminPassword: testAdminPassword,
+		PublicBaseURL: "https://www.fengzx.net/starhelm-relay",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	handler := srv.Handler()
+
+	// Login to obtain a real HttpOnly session cookie.
+	loginRec := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8788/starhelm-relay/admin/api/auth/login",
+		strings.NewReader(`{"username":"admin","password":"`+testAdminPassword+`"}`))
+	loginReq.Host = "127.0.0.1:8788"
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("Origin", "https://www.fengzx.net")
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for reverse-proxy login via PublicBaseURL, got %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == AdminSessionCookieName {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected session cookie after login")
+	}
+
+	postInvite := func(reqHost, origin string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "http://"+reqHost+"/starhelm-relay/admin/api/invites",
+			strings.NewReader(`{"note":"proxy-test"}`))
+		req.Host = reqHost
+		req.AddCookie(sessionCookie)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Reverse proxy forwarding explicit default HTTPS port Host: www.fengzx.net:443 -> 201 Created.
+	if rec := postInvite("www.fengzx.net:443", "https://www.fengzx.net"); rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for Host www.fengzx.net:443 + Origin https://www.fengzx.net, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Nginx proxying to loopback Host: 127.0.0.1:8788 while PublicBaseURL=https://www.fengzx.net/starhelm-relay -> 201 Created.
+	if rec := postInvite("127.0.0.1:8788", "https://www.fengzx.net"); rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for Nginx Host 127.0.0.1:8788 matching PublicBaseURL, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Cross-site Origin https://evil.example -> STILL blocked with 403 csrf_forbidden!
+	recEvil := postInvite("127.0.0.1:8788", "https://evil.example")
+	if recEvil.Code != http.StatusForbidden || !strings.Contains(recEvil.Body.String(), "csrf_forbidden") {
+		t.Fatalf("expected 403 csrf_forbidden for https://evil.example, got %d %s", recEvil.Code, recEvil.Body.String())
+	}
+
+	// 4. Reverse proxy without PublicBaseURL still allows Host: www.fengzx.net:443 via default port normalization
+	//    and rejects https://evil.example with 403 csrf_forbidden.
+	srvNoPub, err := NewServer(ServerConfig{
+		SyncDataDir:   t.TempDir(),
+		AdminEnabled:  true,
+		AdminToken:    bearerToken,
+		AdminUser:     "admin",
+		AdminPassword: testAdminPassword,
+	})
+	if err != nil {
+		t.Fatalf("NewServer no PublicBaseURL: %v", err)
+	}
+	t.Cleanup(func() { _ = srvNoPub.Close() })
+	hNoPub := srvNoPub.Handler()
+
+	recPort := httptest.NewRecorder()
+	reqPort := httptest.NewRequest(http.MethodPost, "http://www.fengzx.net:443/admin/api/invites", strings.NewReader(`{"note":"port443"}`))
+	reqPort.Host = "www.fengzx.net:443"
+	reqPort.Header.Set("Authorization", "Bearer "+bearerToken)
+	reqPort.Header.Set("Content-Type", "application/json")
+	reqPort.Header.Set("Origin", "https://www.fengzx.net")
+	hNoPub.ServeHTTP(recPort, reqPort)
+	if recPort.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for Host www.fengzx.net:443 without PublicBaseURL, got %d %s", recPort.Code, recPort.Body.String())
+	}
+
+	recEvilNoPub := httptest.NewRecorder()
+	reqEvilNoPub := httptest.NewRequest(http.MethodPost, "http://www.fengzx.net:443/admin/api/invites", strings.NewReader(`{"note":"evil"}`))
+	reqEvilNoPub.Host = "www.fengzx.net:443"
+	reqEvilNoPub.Header.Set("Authorization", "Bearer "+bearerToken)
+	reqEvilNoPub.Header.Set("Content-Type", "application/json")
+	reqEvilNoPub.Header.Set("Origin", "https://evil.example")
+	hNoPub.ServeHTTP(recEvilNoPub, reqEvilNoPub)
+	if recEvilNoPub.Code != http.StatusForbidden || !strings.Contains(recEvilNoPub.Body.String(), "csrf_forbidden") {
+		t.Fatalf("expected 403 csrf_forbidden for evil origin on Host www.fengzx.net:443, got %d %s", recEvilNoPub.Code, recEvilNoPub.Body.String())
 	}
 }

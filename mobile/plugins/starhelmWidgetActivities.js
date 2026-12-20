@@ -713,6 +713,13 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
         )
 
+        val glass = StarHelmWidgetGlass.applyGlassWindow(
+            this,
+            blurRadiusDp = 24,
+            dimAmount = 0.28f,
+            lightTheme = false,
+        )
+
         val now = Calendar.getInstance()
         val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
         val preset = intent?.getStringExtra(EXTRA_PRESET_DUE)?.trim().orEmpty()
@@ -726,7 +733,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         onlinePeers = StarHelmWidgetStore.loadPeers(this).filter { it.online }.sortedBy { it.activeRuns }
 
         val scrim = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#88000000"))
+            setBackgroundColor(glass.scrimColor)
             setOnClickListener { finish() }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setOnApplyWindowInsetsListener { v, insets ->
@@ -739,8 +746,14 @@ class StarHelmWidgetQuickAddActivity : Activity() {
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#F51C2029"), 22, Color.parseColor("#24FFFFFF"), 1)
-            setPadding(dp(18), dp(15), dp(18), dp(16))
+            background = StarHelmWidgetGlass.buildGlassCardBackground(
+                this@StarHelmWidgetQuickAddActivity,
+                glass.blurActive,
+                isLight = false,
+                cornerRadiusDp = 24,
+            )
+            elevation = dp(20).toFloat()
+            setPadding(dp(18), dp(12), dp(18), dp(16))
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -752,6 +765,15 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                 bottomMargin = dp(12)
             }
         }
+
+        // Subtle centered top grab handle matching Task Detail frosted sheet
+        card.addView(View(this).apply {
+            background = roundBg(Color.parseColor("#38FFFFFF"), 3)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(10)
+            }
+        })
 
         // Header
         val head = LinearLayout(this).apply {
@@ -768,9 +790,11 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         }
         val closeTv = TextView(this).apply {
             text = "✕"
-            setTextColor(Color.parseColor("#9AA4B7"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setPadding(dp(8), dp(2), dp(4), dp(2))
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#16FFFFFF"), 14, Color.parseColor("#24FFFFFF"), 1)
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
             setOnClickListener { finish() }
         }
         head.addView(headTitle)
@@ -780,10 +804,10 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         // Title EditText
         val titleInput = EditText(this).apply {
             hint = "准备做什么？（支持换行输入多行内容）"
-            setHintTextColor(Color.parseColor("#7D8698"))
-            setTextColor(Color.parseColor("#F5F7FA"))
+            setHintTextColor(Color.parseColor("#7D8BA6"))
+            setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            background = roundBg(Color.parseColor("#121620"), 12, Color.parseColor("#26FFFFFF"), 1)
+            background = roundBg(Color.parseColor("#12FFFFFF"), 13, Color.parseColor("#22FFFFFF"), 1)
             setPadding(dp(14), dp(11), dp(14), dp(11))
             isSingleLine = false
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -798,7 +822,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         // Local NL Quick-Input Hint
         card.addView(TextView(this).apply {
             text = "支持快捷语法：!! 紧急 · !高 · 明天 15:00"
-            setTextColor(Color.parseColor("#7E8DA6"))
+            setTextColor(Color.parseColor("#8A96B0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dp(4), dp(5), dp(4), dp(2))
         })
@@ -806,10 +830,10 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         // Description EditText
         val descInput = EditText(this).apply {
             hint = "补充说明 / 详细背景 / 验收标准（可选）"
-            setHintTextColor(Color.parseColor("#6E7789"))
-            setTextColor(Color.parseColor("#D9DFEB"))
+            setHintTextColor(Color.parseColor("#6E7B94"))
+            setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            background = roundBg(Color.parseColor("#121620"), 12, Color.parseColor("#1AFFFFFF"), 1)
+            background = roundBg(Color.parseColor("#10FFFFFF"), 13, Color.parseColor("#1AFFFFFF"), 1)
             setPadding(dp(14), dp(10), dp(14), dp(10))
             isSingleLine = false
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -976,6 +1000,11 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         }
         val schedScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(20))
+            clipToPadding = false
+            setPadding(0, 0, dp(12), 0)
+            overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val schedInner = LinearLayout(this).apply {
@@ -1116,10 +1145,10 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         if (readyStations.isNotEmpty()) {
             val dispatchBtn = TextView(this).apply {
                 text = "保存并派发"
-                setTextColor(Color.parseColor("#93C5FD"))
+                setTextColor(Color.parseColor("#C7D2FE"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.DEFAULT_BOLD
-                background = roundBg(Color.parseColor("#244C8DFF"), 12, Color.parseColor("#664C8DFF"), 1)
+                background = roundBg(Color.parseColor("#286366F1"), 13, Color.parseColor("#55818CF8"), 1)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1133,7 +1162,14 @@ class StarHelmWidgetQuickAddActivity : Activity() {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
-            background = roundBg(Color.parseColor("#4C8DFF"), 12)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#D96366F1"), Color.parseColor("#D94F46E5"))
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(13).toFloat()
+                setStroke(dp(1), Color.parseColor("#38FFFFFF"))
+            }
             setPadding(dp(18), dp(10), dp(18), dp(10))
             setOnClickListener { doSaveTask(false) }
         }
@@ -1158,55 +1194,55 @@ class StarHelmWidgetQuickAddActivity : Activity() {
         for ((ymd, tv) in dateBtns) {
             val active = !isCustom && selectedDueYmd == ymd
             tv.background = roundBg(
-                if (active) Color.parseColor("#2B4C8DFF") else Color.parseColor("#14FFFFFF"),
+                if (active) Color.parseColor("#2E6366F1") else Color.parseColor("#12FFFFFF"),
                 9,
-                if (active) Color.parseColor("#994C8DFF") else 0,
-                if (active) 1 else 0
+                if (active) Color.parseColor("#66818CF8") else Color.parseColor("#1AFFFFFF"),
+                1
             )
-            tv.setTextColor(if (active) Color.parseColor("#7BB4FF") else Color.parseColor("#B6BFCE"))
+            tv.setTextColor(if (active) Color.parseColor("#E0E7FF") else Color.parseColor("#B6BFCE"))
             tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
         customDateBtn.text = if (isCustom) selectedDueYmd.substring(5) else "选日期"
         customDateBtn.background = roundBg(
-            if (isCustom) Color.parseColor("#2B4C8DFF") else Color.parseColor("#14FFFFFF"),
+            if (isCustom) Color.parseColor("#2E6366F1") else Color.parseColor("#12FFFFFF"),
             9,
-            if (isCustom) Color.parseColor("#994C8DFF") else 0,
-            if (isCustom) 1 else 0
+            if (isCustom) Color.parseColor("#66818CF8") else Color.parseColor("#1AFFFFFF"),
+            1
         )
-        customDateBtn.setTextColor(if (isCustom) Color.parseColor("#7BB4FF") else Color.parseColor("#B6BFCE"))
+        customDateBtn.setTextColor(if (isCustom) Color.parseColor("#E0E7FF") else Color.parseColor("#B6BFCE"))
 
         val hasStart = selectedStartYmd.isNotBlank()
         startChipBtn.text = if (hasStart) "开始 \${selectedStartYmd.substring(5)}" else "开始日期"
         startChipBtn.background = roundBg(
-            if (hasStart) Color.parseColor("#2B6366F1") else Color.parseColor("#14FFFFFF"),
+            if (hasStart) Color.parseColor("#2E6366F1") else Color.parseColor("#12FFFFFF"),
             9,
-            if (hasStart) Color.parseColor("#99818CF8") else 0,
-            if (hasStart) 1 else 0
+            if (hasStart) Color.parseColor("#66818CF8") else Color.parseColor("#1AFFFFFF"),
+            1
         )
-        startChipBtn.setTextColor(if (hasStart) Color.parseColor("#C7D2FE") else Color.parseColor("#B6BFCE"))
+        startChipBtn.setTextColor(if (hasStart) Color.parseColor("#E0E7FF") else Color.parseColor("#B6BFCE"))
 
         val hasTime = selectedDueTime.isNotBlank()
         timeChipBtn.text = if (hasTime) "⏰ \$selectedDueTime" else "时间: 全天"
         timeChipBtn.background = roundBg(
-            if (hasTime) Color.parseColor("#2B4C8DFF") else Color.parseColor("#14FFFFFF"),
+            if (hasTime) Color.parseColor("#2E6366F1") else Color.parseColor("#12FFFFFF"),
             9,
-            if (hasTime) Color.parseColor("#994C8DFF") else 0,
-            if (hasTime) 1 else 0
+            if (hasTime) Color.parseColor("#66818CF8") else Color.parseColor("#1AFFFFFF"),
+            1
         )
-        timeChipBtn.setTextColor(if (hasTime) Color.parseColor("#7BB4FF") else Color.parseColor("#B6BFCE"))
+        timeChipBtn.setTextColor(if (hasTime) Color.parseColor("#E0E7FF") else Color.parseColor("#B6BFCE"))
 
         stationChipBtn?.let { stBtn ->
             val st = readyStations.getOrNull(selectedStationIdx)
-            stBtn.text = "工位: \${st?.name?.take(6) ?: "默认"}"
-            stBtn.background = roundBg(Color.parseColor("#1F22C55E"), 9, Color.parseColor("#6622C55E"), 1)
-            stBtn.setTextColor(Color.parseColor("#86EFAC"))
+            stBtn.text = "● \${st?.name?.take(12) ?: "默认"}"
+            stBtn.background = roundBg(Color.parseColor("#14FFFFFF"), 9, Color.parseColor("#24FFFFFF"), 1)
+            stBtn.setTextColor(Color.parseColor("#CBD5E1"))
         }
 
         hostChipBtn?.let { hBtn ->
             val peer = onlinePeers.getOrNull(selectedPeerIdx)
-            hBtn.text = "🖥 \${peer?.hostName?.take(7) ?: "默认"} ▾"
-            hBtn.background = roundBg(Color.parseColor("#243B82F6"), 9, Color.parseColor("#6660A5FA"), 1)
-            hBtn.setTextColor(Color.parseColor("#93C5FD"))
+            hBtn.text = "🖥 \${peer?.hostName?.take(14) ?: "默认"} ▾"
+            hBtn.background = roundBg(Color.parseColor("#1F6366F1"), 9, Color.parseColor("#45818CF8"), 1)
+            hBtn.setTextColor(Color.parseColor("#E0E7FF"))
         }
 
         for ((p, tv) in prioBtns) {
@@ -1234,6 +1270,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -1242,6 +1279,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -1299,6 +1337,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
     private val pendingRowRemoveRunnables = ArrayList<Runnable>()
 
     private var isLightTheme = false
+    private var glassBlurActive = false
     private val weekdays = arrayOf("一", "二", "三", "四", "五", "六", "日")
     private val wkFull = arrayOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
 
@@ -1334,23 +1373,42 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         selectedYmd = sel
         weekCollapsed = StarHelmWidgetStore.isCalendarWeekCollapsed(this)
 
-        val cardBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#FF161B26")
-        val cardStroke = if (isLightTheme) Color.parseColor("#20161B26") else Color.parseColor("#28FFFFFF")
+        val glass = StarHelmWidgetGlass.applyGlassWindow(
+            this,
+            blurRadiusDp = 24,
+            dimAmount = 0.28f,
+            lightTheme = isLightTheme,
+        )
+        glassBlurActive = glass.blurActive
+
         val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
         val secondaryTxt = if (isLightTheme) Color.parseColor("#475569") else Color.parseColor("#CFD6E4")
-        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8891A3")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8A96B0")
         val pillBg = if (isLightTheme) Color.parseColor("#12161B26") else Color.parseColor("#14FFFFFF")
-        val accentTxt = if (isLightTheme) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
-        val dividerCol = if (isLightTheme) Color.parseColor("#14161B26") else Color.parseColor("#18FFFFFF")
+        val accentTxt = if (isLightTheme) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
+        val dividerCol = if (isLightTheme) Color.parseColor("#14161B26") else Color.parseColor("#14FFFFFF")
 
         scrim = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#88000000"))
+            setBackgroundColor(glass.scrimColor)
             setOnClickListener { finish() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setOnApplyWindowInsetsListener { v, insets ->
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                    v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                    insets
+                }
+            }
         }
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(cardBg, 22, cardStroke, 1)
+            background = StarHelmWidgetGlass.buildGlassCardBackground(
+                this@StarHelmWidgetCalendarPopupActivity,
+                glass.blurActive,
+                isLight = isLightTheme,
+                cornerRadiusDp = 24,
+            )
+            elevation = dp(20).toFloat()
             setPadding(dp(14), dp(14), dp(14), dp(14))
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -1456,7 +1514,12 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         // Inline Frosted Year/Month 12-Grid Picker (Hidden by default)
         ymPickerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(if (isLightTheme) Color.parseColor("#EEF2F8") else Color.parseColor("#131823"), 14, cardStroke, 1)
+            background = StarHelmWidgetGlass.buildGlassSurface(
+                this@StarHelmWidgetCalendarPopupActivity,
+                cornerRadiusDp = 14,
+                isLight = isLightTheme,
+                indigoTinted = false,
+            )
             setPadding(dp(10), dp(10), dp(10), dp(10))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -1510,7 +1573,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
             setTextColor(accentTxt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            background = roundBg(Color.parseColor("#244C8DFF"), 10)
+            background = roundBg(Color.parseColor("#246366F1"), 10, Color.parseColor("#45818CF8"), 1)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener { openQuickAddFor(selectedYmd) }
         }
@@ -1540,7 +1603,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         undoBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundBg(Color.parseColor("#E614233B"), 12, Color.parseColor("#664C8DFF"), 1)
+            background = roundBg(Color.parseColor("#E6131A2E"), 12, Color.parseColor("#55818CF8"), 1)
             setPadding(dp(12), dp(9), dp(12), dp(9))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -1555,7 +1618,7 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         }
         val undoActionBtn = TextView(this).apply {
             text = "撤销"
-            setTextColor(Color.parseColor("#7BB4FF"))
+            setTextColor(Color.parseColor("#A5B4FC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(10), dp(2), dp(4), dp(2))
@@ -1809,20 +1872,25 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
         val readyStations = StarHelmWidgetStore.loadStations(this).filter { it.ready }
 
         val overlay = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#80000000"))
+            setBackgroundColor(Color.parseColor("#6605070E"))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
             setOnClickListener { dismissQuickMenu() }
         }
-        val sheetBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#F81D2230")
         val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
         val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#94A3B8")
-        val divCol = if (isLightTheme) Color.parseColor("#14161B26") else Color.parseColor("#18FFFFFF")
+        val divCol = if (isLightTheme) Color.parseColor("#14161B26") else Color.parseColor("#14FFFFFF")
 
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(sheetBg, 18, Color.parseColor("#30FFFFFF"), 1)
+            background = StarHelmWidgetGlass.buildGlassCardBackground(
+                this@StarHelmWidgetCalendarPopupActivity,
+                glassBlurActive,
+                isLight = isLightTheme,
+                cornerRadiusDp = 20,
+            )
+            elevation = dp(18).toFloat()
             setPadding(dp(14), dp(12), dp(14), dp(12))
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -2899,12 +2967,19 @@ class StarHelmWidgetViewPickerActivity : Activity() {
         val curView = StarHelmWidgetStore.getCurrentView(this)
         val curStatus = StarHelmWidgetStore.getStatusFilter(this)
 
+        val glass = StarHelmWidgetGlass.applyGlassWindow(
+            this,
+            blurRadiusDp = 20,
+            dimAmount = 0.20f,
+            lightTheme = isLight,
+        )
+
         val dm = resources.displayMetrics
         val menuW = dp(210)
         val estMenuH = dp(224)
 
         val scrim = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#44000000"))
+            setBackgroundColor(if (glass.blurActive) Color.parseColor("#2405070E") else Color.parseColor("#4405070E"))
             setOnClickListener {
                 finish()
                 @Suppress("DEPRECATION")
@@ -2912,19 +2987,22 @@ class StarHelmWidgetViewPickerActivity : Activity() {
             }
         }
 
-        val cardBg = if (isLight) Color.parseColor("#FAFBFD") else Color.parseColor("#F51E232E")
-        val cardStroke = if (isLight) Color.parseColor("#22161B26") else Color.parseColor("#2AFFFFFF")
         val txtPrimary = if (isLight) Color.parseColor("#161B26") else Color.parseColor("#F2F4F8")
-        val txtMuted = if (isLight) Color.parseColor("#64748B") else Color.parseColor("#8C95A8")
-        val activeColor = if (isLight) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
-        val activeRowBg = if (isLight) Color.parseColor("#1A2563EB") else Color.parseColor("#244C8DFF")
+        val txtMuted = if (isLight) Color.parseColor("#64748B") else Color.parseColor("#8A96B0")
+        val activeColor = if (isLight) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
+        val activeRowBg = if (isLight) Color.parseColor("#1A4F46E5") else Color.parseColor("#286366F1")
         val dividerCol = if (isLight) Color.parseColor("#12161B26") else Color.parseColor("#14FFFFFF")
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(cardBg, 16, cardStroke, 1)
+            background = StarHelmWidgetGlass.buildGlassCardBackground(
+                this@StarHelmWidgetViewPickerActivity,
+                glass.blurActive,
+                isLight = isLight,
+                cornerRadiusDp = 18,
+            )
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            elevation = dp(12).toFloat()
+            elevation = dp(16).toFloat()
             isClickable = true
         }
 
@@ -3093,18 +3171,21 @@ class StarHelmWidgetSearchActivity : Activity() {
         )
         val cfg = StarHelmWidgetStore.getConfig(this)
         isLightTheme = cfg.isLight()
+        val glass = StarHelmWidgetGlass.applyGlassWindow(
+            this,
+            blurRadiusDp = 24,
+            dimAmount = 0.28f,
+            lightTheme = isLightTheme,
+        )
 
-        val cardBg = if (isLightTheme) Color.parseColor("#FAFBFD") else Color.parseColor("#F71B202C")
-        val cardStroke = if (isLightTheme) Color.parseColor("#20161B26") else Color.parseColor("#28FFFFFF")
-        val inputBg = if (isLightTheme) Color.parseColor("#EEF2F8") else Color.parseColor("#111622")
         val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F5F7FA")
-        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8C95A8")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8A96B0")
 
         val dm = resources.displayMetrics
         val maxListH = (dm.heightPixels * 0.46f).toInt().coerceAtLeast(dp(220))
 
         val scrim = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#88000000"))
+            setBackgroundColor(glass.scrimColor)
             setOnClickListener { finish() }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setOnApplyWindowInsetsListener { v, insets ->
@@ -3117,7 +3198,13 @@ class StarHelmWidgetSearchActivity : Activity() {
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(cardBg, 22, cardStroke, 1)
+            background = StarHelmWidgetGlass.buildGlassCardBackground(
+                this@StarHelmWidgetSearchActivity,
+                glass.blurActive,
+                isLight = isLightTheme,
+                cornerRadiusDp = 24,
+            )
+            elevation = dp(20).toFloat()
             setPadding(dp(16), dp(14), dp(16), dp(14))
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -3135,7 +3222,12 @@ class StarHelmWidgetSearchActivity : Activity() {
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundBg(inputBg, 13, cardStroke, 1)
+            background = StarHelmWidgetGlass.buildGlassSurface(
+                this@StarHelmWidgetSearchActivity,
+                cornerRadiusDp = 14,
+                isLight = isLightTheme,
+                indigoTinted = false,
+            )
             setPadding(dp(12), dp(4), dp(8), dp(4))
         }
         val input = EditText(this).apply {
@@ -3224,7 +3316,7 @@ class StarHelmWidgetSearchActivity : Activity() {
         undoBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundBg(Color.parseColor("#E614233B"), 12, Color.parseColor("#664C8DFF"), 1)
+            background = roundBg(Color.parseColor("#E6131A2E"), 12, Color.parseColor("#55818CF8"), 1)
             setPadding(dp(12), dp(9), dp(12), dp(9))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -3239,7 +3331,7 @@ class StarHelmWidgetSearchActivity : Activity() {
         }
         val undoBtn = TextView(this).apply {
             text = "撤销"
-            setTextColor(Color.parseColor("#7BB4FF"))
+            setTextColor(Color.parseColor("#A5B4FC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(10), dp(2), dp(4), dp(2))
@@ -3380,15 +3472,15 @@ class StarHelmWidgetSearchActivity : Activity() {
 
     private fun renderResults(reloadTasks: Boolean = true) {
         val primaryTxt = if (isLightTheme) Color.parseColor("#161B26") else Color.parseColor("#F2F4F8")
-        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8C95A8")
-        val accentTxt = if (isLightTheme) Color.parseColor("#2563EB") else Color.parseColor("#7BB4FF")
+        val mutedTxt = if (isLightTheme) Color.parseColor("#64748B") else Color.parseColor("#8A96B0")
+        val accentTxt = if (isLightTheme) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
         val divCol = if (isLightTheme) Color.parseColor("#12161B26") else Color.parseColor("#14FFFFFF")
 
         shelvedToggleTv.background = roundBg(
-            if (includeShelved) Color.parseColor("#2B4C8DFF") else Color.parseColor("#14FFFFFF"),
+            if (includeShelved) Color.parseColor("#286366F1") else Color.parseColor("#12FFFFFF"),
             8,
-            if (includeShelved) Color.parseColor("#884C8DFF") else 0,
-            if (includeShelved) 1 else 0
+            if (includeShelved) Color.parseColor("#55818CF8") else Color.parseColor("#1AFFFFFF"),
+            1
         )
         shelvedToggleTv.setTextColor(if (includeShelved) accentTxt else mutedTxt)
 

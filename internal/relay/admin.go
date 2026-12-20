@@ -39,26 +39,73 @@ func isLoopbackHost(hostPort string) bool {
 	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
-func isAllowedAdminOrigin(origin, reqHost string) bool {
+func normalizeOriginHostPort(scheme, hostPort string) string {
+	h := strings.TrimSpace(hostPort)
+	if h == "" {
+		return ""
+	}
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	host := h
+	port := ""
+	if parsedHost, parsedPort, err := net.SplitHostPort(h); err == nil {
+		host = parsedHost
+		port = parsedPort
+	} else {
+		host = strings.Trim(h, "[]")
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return ""
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
+func isAllowedAdminOrigin(origin, reqHost string, publicBaseURLs ...string) bool {
 	u, err := url.Parse(strings.TrimSpace(origin))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
-	if reqHost != "" && strings.EqualFold(u.Host, reqHost) {
+	normOriginHost := normalizeOriginHostPort(u.Scheme, u.Host)
+	if normOriginHost == "" {
+		return false
+	}
+	if reqHost != "" && normOriginHost == normalizeOriginHostPort(u.Scheme, reqHost) {
 		return true
+	}
+	for _, pubBase := range publicBaseURLs {
+		pubBase = strings.TrimSpace(pubBase)
+		if pubBase == "" {
+			continue
+		}
+		pu, pErr := url.Parse(pubBase)
+		if pErr != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
+			continue
+		}
+		if strings.EqualFold(u.Scheme, pu.Scheme) && normOriginHost == normalizeOriginHostPort(pu.Scheme, pu.Host) {
+			return true
+		}
 	}
 	// Only permit cross-port loopback origins (e.g. Vite dev server) when the server itself is served on loopback.
 	return isLoopbackHost(reqHost) && isLoopbackHost(u.Hostname())
 }
 
-// applyAdminCORS sets restricted CORS headers for same-host or loopback origins only.
+// applyAdminCORS sets restricted CORS headers for same-host, configured PublicBaseURL, or loopback origins only.
 // Returns true if the request was a preflight OPTIONS request and has already been handled.
-func applyAdminCORS(w http.ResponseWriter, r *http.Request) bool {
+func (s *Server) applyAdminCORS(w http.ResponseWriter, r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return false
 	}
-	if isAllowedAdminOrigin(origin, r.Host) {
+	if isAllowedAdminOrigin(origin, r.Host, s.cfg.PublicBaseURL) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Vary", "Origin")
@@ -126,12 +173,12 @@ func hasAdminSessionCookie(r *http.Request) bool {
 	return err == nil && strings.TrimSpace(c.Value) != ""
 }
 
-func checkAdminCSRF(w http.ResponseWriter, r *http.Request) bool {
+func (s *Server) checkAdminCSRF(w http.ResponseWriter, r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedAdminOrigin(origin, r.Host) {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedAdminOrigin(origin, r.Host, s.cfg.PublicBaseURL) {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "cross-origin admin request blocked",
 			"code":  "csrf_forbidden",
@@ -239,7 +286,7 @@ func (s *Server) AdminHandler() http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "admin console disabled", "code": "not_found"})
 			return
 		}
-		if applyAdminCORS(w, r) {
+		if s.applyAdminCORS(w, r) {
 			return
 		}
 		// Allow direct root "/" on dedicated AdminAddr listener to redirect to /admin/.
@@ -303,7 +350,7 @@ func (s *Server) handleAdminRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !checkAdminCSRF(w, r) {
+	if !s.checkAdminCSRF(w, r) {
 		return
 	}
 
