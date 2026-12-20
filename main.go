@@ -268,9 +268,11 @@ func run(args []string) error {
 		}()
 	})
 	svc.SetSyncEngine(syncEng)
-	// Recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
-	// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.
-	sched.RecoverOnStartup(ctx)
+	if !syncEng.IsEnabled() {
+		// Single-PC mode: recover any persisted crashed/interrupted active tasks synchronously (<1ms SQLite-only pass)
+		// BEFORE the window opens so user dispatch/resume during initial CLI probing can never race recovery.
+		sched.RecoverOnStartup(ctx)
+	}
 
 	// Non-blocking startup bootstrap, initial source sync & periodic background watchdog
 	// so the native window & Astrolabe boot splash open IMMEDIATELY (<500ms) instead of blocking 8s on CLI probes!
@@ -278,6 +280,18 @@ func run(args []string) error {
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
+		if syncEng.IsEnabled() {
+			// Multi-host mode: pull peer CRDT ops FIRST (bounded 6s) BEFORE RecoverOnStartup, Bootstrap,
+			// SyncSourcesBackground, and crMgr.RunLoop so restarting PCs see remote completions, host ownership,
+			// and postponed due dates before mutating local task/review state or polling Dida365 / Yunxiao.
+			initSyncCtx, initCancel := context.WithTimeout(ctx, 6*time.Second)
+			_ = syncEng.SyncOnce(initSyncCtx)
+			initCancel()
+			if ctx.Err() != nil {
+				return
+			}
+			sched.RecoverOnStartup(ctx)
+		}
 		if err := sched.Bootstrap(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, "StarHelm bootstrap:", err)
 		}
@@ -337,6 +351,32 @@ func run(args []string) error {
 		case <-doneRun:
 		}
 	}()
+	var shutdownOnce sync.Once
+	runShutdown := func(sessionEnding bool) {
+		shutdownOnce.Do(func() {
+			// Release single-instance mutex & wake loopback immediately once exit begins so a relaunch
+			// never blocks behind background teardown.
+			single.Close()
+			crMgr.Close()
+			quitBudget := 6 * time.Second
+			flushBudget := 4 * time.Second
+			if sessionEnding {
+				// Windows WM_ENDSESSION grants ~5s before forced termination; keep flush bounded so OS shutdown never hangs.
+				quitBudget = 2500 * time.Millisecond
+				flushBudget = 2 * time.Second
+			}
+			// Run PrepareQuit (draining remoteWBWG) and FlushPendingOps BEFORE connMgr.Close()
+			// so LAN hot-op push remains active during shutdown flush.
+			quitCtx, quitCancel := context.WithTimeout(context.Background(), quitBudget)
+			sched.PrepareQuit(quitCtx, true)
+			quitCancel()
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), flushBudget)
+			_ = syncEng.FlushPendingOps(flushCtx)
+			flushCancel()
+			connMgr.Close()
+			cancel()
+		})
+	}
 	wCfg := domain.NormalizeDesktopWidgetConfig(cfg.DesktopWidget)
 	runErr := ctrl.Run(uiFS, desktop.Options{
 		StartSilent:        startSilent,
@@ -429,20 +469,12 @@ func run(args []string) error {
 		OnBeforeExit: func() bool {
 			return sched.ActiveCountFast() == 0
 		},
+		OnSessionEnding: func() {
+			runShutdown(true)
+		},
 	}, svc.Call)
 	close(doneRun)
-	// Release single-instance mutex & wake loopback immediately once the UI window exits so a relaunch
-	// never blocks behind background teardown; bound shutdown to 8s so StarHelm never lingers as a zombie.
-	single.Close()
-	connMgr.Close()
-	crMgr.Close()
-	quitCtx, quitCancel := context.WithTimeout(context.Background(), 6*time.Second)
-	sched.PrepareQuit(quitCtx, true)
-	quitCancel()
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = syncEng.FlushPendingOps(flushCtx)
-	flushCancel()
-	cancel()
+	runShutdown(false)
 	bgDone := make(chan struct{})
 	go func() {
 		bgWG.Wait()

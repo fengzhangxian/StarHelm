@@ -306,10 +306,7 @@ func (s *Store) migrateRichPushDefault(ctx context.Context) {
 				if pm, hasPM := conn["privacyPushMode"].(bool); hasPM && pm {
 					conn["privacyPushMode"] = false
 					if updated, mErr := json.Marshal(m); mErr == nil {
-						_, _ = s.db.ExecContext(ctx, `
-INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
-ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-`, string(updated), time.Now().UTC().Format(time.RFC3339Nano))
+						_, _ = s.db.ExecContext(ctx, `UPDATE kv_settings SET value_json = ? WHERE key = 'app_settings'`, string(updated))
 					}
 				}
 			}
@@ -362,10 +359,7 @@ func (s *Store) migrateDingTalkFastDefaults(ctx context.Context) {
 					m["dingTalkCatchupUnit"] = "hour"
 				}
 				if updated, mErr := json.Marshal(m); mErr == nil {
-					_, _ = s.db.ExecContext(ctx, `
-INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
-ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-`, string(updated), time.Now().UTC().Format(time.RFC3339Nano))
+					_, _ = s.db.ExecContext(ctx, `UPDATE kv_settings SET value_json = ? WHERE key = 'app_settings'`, string(updated))
 				}
 			}
 		}
@@ -2486,8 +2480,36 @@ func (s *Store) ClearChatMessages(ctx context.Context, sessionID string) error {
 	if sessionID == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM chat_messages WHERE session_id=?`, sessionID)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM chat_messages WHERE session_id=?`, sessionID)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr == nil && strings.TrimSpace(id) != "" {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chat_messages WHERE session_id=?`, sessionID); err != nil {
+		return err
+	}
+	if len(ids) > 0 {
+		if err := s.recordChatMessageDeleteOpsTx(ctx, tx, sessionID, ids); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeleteChatMessagesByIDs(ctx context.Context, sessionID string, ids []string) error {

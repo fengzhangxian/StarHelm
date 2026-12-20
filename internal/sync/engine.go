@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -243,6 +244,7 @@ type Engine struct {
 	wsConnected          bool
 	opsSinceCompact      int
 	chunkSeq             int
+	lastChunkMs          uint64
 	activityMode         string // active | idle | locked
 	hotSyncActive        bool
 	selfUpdateState          string
@@ -1929,15 +1931,47 @@ func (e *Engine) flushPendingOpsLocked(ctx context.Context) error {
 			go hotPush(context.Background(), pending)
 		}
 
+		var clockPhysMs uint64
+		e.mu.RLock()
+		clk := e.clock
+		e.mu.RUnlock()
+		if clk != nil {
+			clk.mu.Lock()
+			if clk.lastPhysical > 0 {
+				clockPhysMs = uint64(clk.lastPhysical)
+			}
+			clk.mu.Unlock()
+		}
+
+		var chunkMs uint64
+		if wallMs := e.nowFn().UTC().UnixMilli(); wallMs > 0 {
+			chunkMs = uint64(wallMs)
+		}
+		if clockPhysMs > chunkMs {
+			chunkMs = clockPhysMs
+		}
+		for _, op := range pending {
+			if parsed, pErr := ParseHLC(op.HLC); pErr == nil && parsed.PhysicalMs > 0 {
+				if ms := uint64(parsed.PhysicalMs); ms > chunkMs {
+					chunkMs = ms
+				}
+			}
+		}
+
 		e.mu.Lock()
+		if e.lastChunkMs > 0 && chunkMs <= e.lastChunkMs {
+			chunkMs = e.lastChunkMs + 1
+		}
+		e.lastChunkMs = chunkMs
 		e.chunkSeq++
 		seqStart := e.chunkSeq
 		seqEnd := seqStart + len(pending) - 1
 		e.chunkSeq = seqEnd
 		e.mu.Unlock()
 
-		// Fixed-width hex ms prefix ensures post-restart chunks always sort strictly after pre-restart chunks.
-		objKey := fmt.Sprintf("hosts/%s/ops/%016x_%08d_%08d.enc", hostID, uint64(e.nowFn().UTC().UnixMilli()), seqStart, seqEnd)
+		// Fixed-width hex ms prefix (monotonically bounded by wall clock, op HLCs, and lastChunkMs)
+		// ensures post-restart and post-clock-step chunks always sort strictly after prior chunks.
+		objKey := fmt.Sprintf("hosts/%s/ops/%016x_%08d_%08d.enc", hostID, chunkMs, seqStart, seqEnd)
 		env := OpChunkEnvelope{
 			ProtocolMajor: domain.SyncProtocolMajor,
 			ProtocolMinor: domain.SyncProtocolMinor,
@@ -2410,11 +2444,18 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 				if strings.Contains(err.Error(), "upgrade_required") {
 					return totalSummary, err
 				}
-				if errors.Is(err, errTransientMailbox) {
-					// Stop advancing cursor on transient transport failure so this chunk is retried next sync.
-					break
+				if errors.Is(err, mailbox.ErrNotFound) {
+					// Chunk was GC'd between List and Get; skip only missing objects.
+					continue
 				}
-				continue
+				if !errors.Is(err, errTransientMailbox) {
+					// Non-transient chunk error (e.g. decrypt failure before epoch rotation): force group refresh on next sync.
+					e.mu.Lock()
+					e.groupCheckNeeded = true
+					e.mu.Unlock()
+				}
+				// Stop advancing cursor on transient transport, decrypt, or clock-drift failures so this chunk is retried next sync.
+				break
 			}
 			cursor.LastChunk = opKey
 		}
@@ -2445,9 +2486,21 @@ func (e *Engine) downloadAndApplyChunk(ctx context.Context, mb mailbox.SyncMailb
 		e.mu.Unlock()
 		return empty, errors.New("upgrade_required")
 	}
+	const maxRecoverableForwardDriftMs = int64(24 * time.Hour / time.Millisecond)
+	wallMs := e.nowFn().UTC().UnixMilli()
 	validOps := make([]domain.SyncOp, 0, len(env.Ops))
+	driftedCount := 0
 	for _, op := range env.Ops {
-		if drift, hErr := e.clock.Receive(op.HLC); hErr != nil || drift {
+		drift, hErr := e.clock.Receive(op.HLC)
+		if hErr != nil {
+			continue
+		}
+		if drift {
+			if parsed, pErr := ParseHLC(op.HLC); pErr == nil && parsed.PhysicalMs-wallMs > maxRecoverableForwardDriftMs {
+				log.Printf("sync: quarantine corrupt far-future op %s from host %s in %s (hlc=%s, ahead_ms=%d)", op.OpID, hostID, objKey, op.HLC, parsed.PhysicalMs-wallMs)
+				continue
+			}
+			driftedCount++
 			continue
 		}
 		validOps = append(validOps, op)
@@ -2455,6 +2508,9 @@ func (e *Engine) downloadAndApplyChunk(ctx context.Context, mb mailbox.SyncMailb
 	summary, aErr := e.store.ApplyRemoteSyncOpsBatchDetailed(ctx, validOps)
 	if aErr != nil {
 		return summary, fmt.Errorf("%w: apply batch %s: %v", errTransientMailbox, objKey, aErr)
+	}
+	if driftedCount > 0 {
+		return summary, fmt.Errorf("%w: skipped %d ops due to forward clock drift in %s", errTransientMailbox, driftedCount, objKey)
 	}
 	return summary, nil
 }

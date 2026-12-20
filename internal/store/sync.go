@@ -119,13 +119,17 @@ func FormatHistoricalHLC(ts time.Time, counter uint16, hostID string) string {
 }
 
 func parseHLCTime(hlc string) time.Time {
+	return parseHLCTimeOrFallback(hlc, time.Now().UTC())
+}
+
+func parseHLCTimeOrFallback(hlc string, fallback time.Time) time.Time {
 	parts := strings.SplitN(strings.TrimSpace(hlc), "-", 3)
 	if len(parts) > 0 && len(parts[0]) == 16 {
 		if ms, err := strconv.ParseUint(parts[0], 16, 64); err == nil && ms > 0 {
 			return time.UnixMilli(int64(ms)).UTC()
 		}
 	}
-	return time.Now().UTC()
+	return fallback
 }
 
 // =========================================================================
@@ -3808,6 +3812,26 @@ SELECT sync_key, payload_json FROM tasks WHERE source = ? AND external_id = ? LI
 	return otherSyncKey, otherTask, true, nil
 }
 
+func loadTaskFieldClocksTx(ctx context.Context, tx *sql.Tx, entityKey string) (map[string]string, error) {
+	clocks := make(map[string]string)
+	rows, err := tx.QueryContext(ctx, `SELECT field, hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ?`, entityKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var field, hlc string
+		if rows.Scan(&field, &hlc) == nil {
+			field = strings.TrimSpace(field)
+			hlc = strings.TrimSpace(hlc)
+			if field != "" && hlc != "" {
+				clocks[field] = hlc
+			}
+		}
+	}
+	return clocks, rows.Err()
+}
+
 func recordTaskAliasCollisionTx(ctx context.Context, tx *sql.Tx, aliasKey, canonicalKey, hlc string) error {
 	aliasKey = strings.TrimSpace(aliasKey)
 	canonicalKey = strings.TrimSpace(canonicalKey)
@@ -4241,9 +4265,481 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 			if aErr := recordTaskAliasCollisionTx(ctx, tx, syncKey, otherSyncKey, op.HLC); aErr != nil {
 				return resolvedSyncKey, false, effect, aErr
 			}
+			srcClocks, scErr := loadTaskFieldClocksTx(ctx, tx, syncKey)
+			if scErr != nil {
+				return resolvedSyncKey, false, effect, scErr
+			}
+			otherClocks, ocErr := loadTaskFieldClocksTx(ctx, tx, otherSyncKey)
+			if ocErr != nil {
+				return resolvedSyncKey, false, effect, ocErr
+			}
+			// The current op has already been applied onto t, while sync_field_clocks is advanced
+			// only after applyRemoteTaskOpTx returns. Include op.Field/op.HLC in srcClocks so it
+			// participates in HLC comparison consistently.
+			if op.Field != "" && op.HLC != "" && op.HLC > srcClocks[op.Field] {
+				srcClocks[op.Field] = op.HLC
+			}
+
 			merged := otherTask
+			var winningClocks [][2]string
+			srcWins := func(field string) bool {
+				srcHLC := srcClocks[field]
+				if srcHLC == "" {
+					return false
+				}
+				if otherHLC := otherClocks[field]; otherHLC != "" && srcHLC <= otherHLC {
+					return false
+				}
+				winningClocks = append(winningClocks, [2]string{field, srcHLC})
+				return true
+			}
+
+			if srcWins("lifecycle_bundle") {
+				applyLifecycleBundle(&merged, LifecycleBundleFromTask(t))
+			}
+			if srcWins("handed_off_to") {
+				merged.HandedOffTo = t.HandedOffTo
+			}
+			if srcWins("handed_off_to_id") {
+				merged.HandedOffToID = t.HandedOffToID
+			}
+			if srcWins("handed_off_at") {
+				merged.HandedOffAt = t.HandedOffAt
+			}
+			if srcWins("parent_batch_id") {
+				merged.ParentBatchID = t.ParentBatchID
+			}
+			if srcWins("due_at") {
+				merged.DueAt = t.DueAt
+			}
+			if srcWins("start_at") {
+				merged.StartAt = t.StartAt
+			}
+			if srcWins("title") {
+				merged.Title = t.Title
+			}
+			if srcWins("description") {
+				merged.Description = t.Description
+			}
+			if srcWins("source_status") {
+				merged.SourceStatus = t.SourceStatus
+			}
+			if srcWins("source_status_id") {
+				merged.SourceStatusID = t.SourceStatusID
+			}
+			if srcWins("writeback_status") {
+				merged.WritebackStatus = t.WritebackStatus
+			}
+			if srcWins("priority") {
+				merged.Priority = t.Priority
+			}
+			if srcWins("fields") {
+				merged.Fields = t.Fields
+			}
+			if srcWins("dingtalk_anchor") {
+				merged.DingTalkAnchor = t.DingTalkAnchor
+			}
+			if srcWins("summary") {
+				merged.Summary = t.Summary
+			}
+			if srcWins("extra_notes") {
+				merged.ExtraNotes = t.ExtraNotes
+			}
+			if srcWins("pinned") {
+				merged.Pinned = t.Pinned
+			}
+			if srcWins("source_url") {
+				merged.SourceURL = t.SourceURL
+			}
+			if srcWins("source_project") {
+				merged.SourceProject = t.SourceProject
+			}
+			if srcWins("source_project_id") {
+				merged.SourceProjectID = t.SourceProjectID
+			}
+			if srcWins("source_org_id") {
+				merged.SourceOrgID = t.SourceOrgID
+			}
+			if srcWins("source_assignee") {
+				merged.SourceAssignee = t.SourceAssignee
+			}
+			if srcWins("source_assignee_id") {
+				merged.SourceAssigneeID = t.SourceAssigneeID
+			}
+			if srcWins("dingtalk_cat") {
+				merged.DingTalkCat = t.DingTalkCat
+			}
+			if srcWins("dingtalk_conv_type") {
+				merged.DingTalkConvType = t.DingTalkConvType
+			}
+			if srcWins("dingtalk_sender_id") {
+				merged.DingTalkSenderID = t.DingTalkSenderID
+			}
+			if srcWins("progress") {
+				merged.Progress = t.Progress
+			}
+			if srcWins("latest_progress") {
+				merged.LatestProgress = t.LatestProgress
+			}
+			if srcWins("scheduled_dispatch_at") {
+				merged.ScheduledDispatchAt = t.ScheduledDispatchAt
+			}
+			if srcWins("scheduled_dispatch") {
+				merged.ScheduledDispatch = t.ScheduledDispatch
+			}
+			if srcWins("writeback_draft") {
+				merged.WritebackDraft = t.WritebackDraft
+			}
+			if srcWins("writeback_error") {
+				merged.WritebackError = t.WritebackError
+			}
+			if srcWins("writeback_key") {
+				merged.WritebackKey = t.WritebackKey
+			}
+			if srcWins("verify_result") {
+				merged.VerifyResult = t.VerifyResult
+			}
+			if srcWins("caveats") {
+				merged.Caveats = t.Caveats
+			}
+			if srcWins("artifact_ref") {
+				merged.ArtifactRef = t.ArtifactRef
+			}
+			if srcWins("source_label") {
+				merged.SourceLabel = t.SourceLabel
+			}
+			if srcWins("source_work_item_type_id") {
+				merged.SourceWorkItemTypeID = t.SourceWorkItemTypeID
+			}
+			if srcWins("source_requester") {
+				merged.SourceRequester = t.SourceRequester
+			}
+			if srcWins("source_channel") {
+				merged.SourceChannel = t.SourceChannel
+			}
+			if srcWins("source_created_at") {
+				merged.SourceCreatedAt = t.SourceCreatedAt
+			}
+			if srcWins("source_category") {
+				merged.SourceCategory = t.SourceCategory
+			}
+			if srcWins("source_changed") {
+				merged.SourceChanged = t.SourceChanged
+			}
+			if srcWins("source_update_msg") {
+				merged.SourceUpdateMsg = t.SourceUpdateMsg
+			}
+			if srcWins("dismissed_source_sig") {
+				merged.DismissedSourceSig = t.DismissedSourceSig
+			}
+			if srcWins("source_media") {
+				localPaths := make(map[string]string, len(merged.SourceMedia))
+				for _, em := range merged.SourceMedia {
+					if em.ID != "" && em.LocalPath != "" {
+						localPaths[em.ID] = em.LocalPath
+					}
+				}
+				media := append([]domain.SourceMedia(nil), t.SourceMedia...)
+				for i := range media {
+					if media[i].LocalPath == "" && media[i].ID != "" {
+						media[i].LocalPath = localPaths[media[i].ID]
+					}
+				}
+				merged.SourceMedia = media
+			}
+			if srcWins("queue_order") {
+				merged.QueueOrder = t.QueueOrder
+			}
+			if srcWins("station_id") {
+				merged.StationID = t.StationID
+			}
+			if srcWins("station_name") {
+				merged.StationName = t.StationName
+			}
+			if srcWins("owner_host_id") {
+				merged.OwnerHostID = t.OwnerHostID
+			}
+			if srcWins("owner_host_name") {
+				merged.OwnerHostName = t.OwnerHostName
+			}
+			if srcWins("target_host_id") {
+				merged.TargetHostID = t.TargetHostID
+			}
+			if srcWins("sub_agent") {
+				merged.SubAgent = t.SubAgent
+			}
+			if srcWins("detachable") {
+				merged.Detachable = t.Detachable
+			}
+			if srcWins("repo_label") {
+				merged.RepoLabel = t.RepoLabel
+			}
+			if srcWins("branch_name") {
+				merged.BranchName = t.BranchName
+			}
+			if srcWins("is_code_task") {
+				merged.IsCodeTask = t.IsCodeTask
+			}
+			if srcWins("permission_mode") {
+				merged.PermissionMode = t.PermissionMode
+			}
+			if srcWins("model") {
+				merged.Model = t.Model
+			}
+			if srcWins("effort") {
+				merged.Effort = t.Effort
+			}
+			if srcWins("sandbox") {
+				merged.Sandbox = t.Sandbox
+			}
+			if srcWins("phase") {
+				merged.Phase = t.Phase
+			}
+			if srcWins("started_at") {
+				merged.StartedAt = t.StartedAt
+			}
+			if srcWins("last_error") {
+				merged.LastError = t.LastError
+			}
+			if srcWins("files") {
+				merged.Files = t.Files
+			}
+			if srcWins("depends_on_task_id") {
+				merged.DependsOnTaskID = t.DependsOnTaskID
+			}
+			if srcWins("subtasks") {
+				merged.Subtasks = t.Subtasks
+			}
+			if srcWins("split_children") {
+				merged.SplitChildren = t.SplitChildren
+			}
+			if srcWins("auto_dispatch_on_dep") {
+				merged.AutoDispatchOnDep = t.AutoDispatchOnDep
+			}
+			if srcWins("handoff_context") {
+				merged.HandoffContext = t.HandoffContext
+			}
+			if srcWins("use_worktree") {
+				merged.UseWorktree = t.UseWorktree
+			}
+			if srcWins("auto_cross_review") {
+				merged.AutoCrossReview = t.AutoCrossReview
+			}
+			if srcWins("cross_review_status") {
+				merged.CrossReviewStatus = t.CrossReviewStatus
+			}
+			if srcWins("review_findings") {
+				merged.ReviewFindings = t.ReviewFindings
+			}
+			if srcWins("rework_count") {
+				merged.ReworkCount = t.ReworkCount
+			}
+			if srcWins("rework_history") {
+				merged.ReworkHistory = t.ReworkHistory
+			}
+			if srcWins("queued_messages") {
+				merged.QueuedMessages = t.QueuedMessages
+			}
+			if srcWins("devops") {
+				merged.DevOps = t.DevOps
+			}
+			if srcWins("release") {
+				if t.Release != nil {
+					relCopy := *t.Release
+					if len(t.Release.Repos) > 0 {
+						relCopy.Repos = append([]domain.ReleaseRepoEntry(nil), t.Release.Repos...)
+					}
+					if merged.Release != nil && len(merged.Release.Repos) > 0 && len(relCopy.Repos) > 0 {
+						dirByCanon := make(map[string]string, len(merged.Release.Repos))
+						dirByName := make(map[string]string, len(merged.Release.Repos))
+						for _, er := range merged.Release.Repos {
+							if strings.TrimSpace(er.Dir) == "" {
+								continue
+							}
+							if c := strings.TrimSpace(er.RepoCanonicalID); c != "" {
+								dirByCanon[c] = er.Dir
+							}
+							if n := strings.TrimSpace(er.Name); n != "" {
+								dirByName[n] = er.Dir
+							}
+						}
+						for i := range relCopy.Repos {
+							if strings.TrimSpace(relCopy.Repos[i].Dir) != "" {
+								continue
+							}
+							if c := strings.TrimSpace(relCopy.Repos[i].RepoCanonicalID); c != "" && dirByCanon[c] != "" {
+								relCopy.Repos[i].Dir = dirByCanon[c]
+							} else if n := strings.TrimSpace(relCopy.Repos[i].Name); n != "" && dirByName[n] != "" {
+								relCopy.Repos[i].Dir = dirByName[n]
+							}
+						}
+					}
+					merged.Release = &relCopy
+				} else {
+					merged.Release = nil
+				}
+			}
+			if srcWins("split_reviewed") {
+				merged.SplitReviewed = t.SplitReviewed
+			}
+			if srcWins("split_review_note") {
+				merged.SplitReviewNote = t.SplitReviewNote
+			}
+			if srcWins("split_ready_prompted") {
+				merged.SplitReadyPrompted = t.SplitReadyPrompted
+			}
+
+			// Set/list union merge with per-item HLC precedence and clock migration for tags, comments, and source_events.
+			mergedTagSet := make(map[string]bool, len(merged.Tags))
+			for _, existingTag := range merged.Tags {
+				if tg := strings.TrimSpace(existingTag); tg != "" {
+					mergedTagSet[tg] = true
+				}
+			}
+			srcTagSet := make(map[string]bool, len(t.Tags))
+			for _, rawTag := range t.Tags {
+				tg := strings.TrimSpace(rawTag)
+				if tg == "" {
+					continue
+				}
+				srcTagSet[tg] = true
+				f := "tags:item:" + tg
+				srcHLC := srcClocks[f]
+				otherHLC := otherClocks[f]
+				if mergedTagSet[tg] {
+					if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
+						winningClocks = append(winningClocks, [2]string{f, srcHLC})
+					}
+					continue
+				}
+				if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
+					continue
+				}
+				merged.Tags = append(merged.Tags, tg)
+				mergedTagSet[tg] = true
+				if srcHLC != "" {
+					winningClocks = append(winningClocks, [2]string{f, srcHLC})
+				}
+			}
+			for f := range srcClocks {
+				if !strings.HasPrefix(f, "tags:item:") {
+					continue
+				}
+				tg := strings.TrimPrefix(f, "tags:item:")
+				if !srcTagSet[tg] && srcWins(f) {
+					filtered := make([]string, 0, len(merged.Tags))
+					for _, existingTag := range merged.Tags {
+						if existingTag != tg {
+							filtered = append(filtered, existingTag)
+						}
+					}
+					merged.Tags = filtered
+					delete(mergedTagSet, tg)
+				}
+			}
+
+			mergedCommentIdx := make(map[string]int, len(merged.Comments))
+			for i, c := range merged.Comments {
+				if c.ID != "" {
+					mergedCommentIdx[c.ID] = i
+				}
+			}
+			srcCommentSet := make(map[string]bool, len(t.Comments))
+			for _, c := range t.Comments {
+				if c.ID == "" {
+					continue
+				}
+				srcCommentSet[c.ID] = true
+				f := "comments:item:" + c.ID
+				srcHLC := srcClocks[f]
+				otherHLC := otherClocks[f]
+				if idx, exists := mergedCommentIdx[c.ID]; exists {
+					if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
+						merged.Comments[idx] = c
+						winningClocks = append(winningClocks, [2]string{f, srcHLC})
+					}
+					continue
+				}
+				if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
+					continue
+				}
+				mergedCommentIdx[c.ID] = len(merged.Comments)
+				merged.Comments = append(merged.Comments, c)
+				if srcHLC != "" {
+					winningClocks = append(winningClocks, [2]string{f, srcHLC})
+				}
+			}
+			for f := range srcClocks {
+				if !strings.HasPrefix(f, "comments:item:") {
+					continue
+				}
+				cid := strings.TrimPrefix(f, "comments:item:")
+				if !srcCommentSet[cid] && srcWins(f) {
+					filtered := make([]domain.TaskComment, 0, len(merged.Comments))
+					for _, c := range merged.Comments {
+						if c.ID != cid {
+							filtered = append(filtered, c)
+						}
+					}
+					merged.Comments = filtered
+				}
+			}
+
+			mergedEventIdx := make(map[string]int, len(merged.SourceEvents))
+			for i, ev := range merged.SourceEvents {
+				if ev.ID != "" {
+					mergedEventIdx[ev.ID] = i
+				}
+			}
+			srcEventSet := make(map[string]bool, len(t.SourceEvents))
+			for _, ev := range t.SourceEvents {
+				if ev.ID == "" {
+					continue
+				}
+				srcEventSet[ev.ID] = true
+				f := "source_events:item:" + ev.ID
+				srcHLC := srcClocks[f]
+				otherHLC := otherClocks[f]
+				if idx, exists := mergedEventIdx[ev.ID]; exists {
+					if srcHLC != "" && (otherHLC == "" || srcHLC > otherHLC) {
+						merged.SourceEvents[idx] = ev
+						winningClocks = append(winningClocks, [2]string{f, srcHLC})
+					}
+					continue
+				}
+				if otherHLC != "" && (srcHLC == "" || otherHLC >= srcHLC) {
+					continue
+				}
+				mergedEventIdx[ev.ID] = len(merged.SourceEvents)
+				merged.SourceEvents = append(merged.SourceEvents, ev)
+				if srcHLC != "" {
+					winningClocks = append(winningClocks, [2]string{f, srcHLC})
+				}
+			}
+			for f := range srcClocks {
+				if !strings.HasPrefix(f, "source_events:item:") {
+					continue
+				}
+				eid := strings.TrimPrefix(f, "source_events:item:")
+				if !srcEventSet[eid] && srcWins(f) {
+					filtered := make([]domain.SourceNoticeEvent, 0, len(merged.SourceEvents))
+					for _, ev := range merged.SourceEvents {
+						if ev.ID != eid {
+							filtered = append(filtered, ev)
+						}
+					}
+					merged.SourceEvents = filtered
+				}
+			}
 			if op.Field == "external_id" && strings.TrimSpace(t.ExternalID) != "" {
-				merged.ExternalID = t.ExternalID
+				if srcWins("external_id") || strings.TrimSpace(merged.ExternalID) == "" {
+					merged.ExternalID = t.ExternalID
+				}
+			}
+			if op.Field == "source" && t.Source != "" {
+				if srcWins("source") {
+					merged.Source = t.Source
+				}
 			}
 			if merged.DingTalkAnchor == "" && t.DingTalkAnchor != "" {
 				merged.DingTalkAnchor = t.DingTalkAnchor
@@ -4253,6 +4749,14 @@ SELECT hlc FROM sync_field_clocks WHERE entity_type = 'task' AND entity_key = ? 
 			}
 			if merged.Description == "" && t.Description != "" {
 				merged.Description = t.Description
+			}
+			if len(winningClocks) > 0 && t.UpdatedAt.After(merged.UpdatedAt) {
+				merged.UpdatedAt = t.UpdatedAt
+			}
+			for _, wc := range winningClocks {
+				if ckErr := advanceFieldClockTx(ctx, tx, "task", otherSyncKey, wc[0], wc[1]); ckErr != nil {
+					return resolvedSyncKey, false, effect, ckErr
+				}
 			}
 			preserveLocalRuntimeFields(&merged, &otherTask)
 			if existing != nil && existing.ID != "" && existing.ID != merged.ID {
@@ -4296,6 +4800,12 @@ ON CONFLICT(id) DO UPDATE SET
 `, t.ID, string(t.Source), t.ExternalID, t.SyncKey, string(b), string(t.Status), t.QueueOrder, string(t.WritebackStatus),
 		t.CreatedAt.UTC().Format(time.RFC3339Nano), t.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	if err != nil {
+		return resolvedSyncKey, false, effect, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO task_local_runtime(task_id, repo_path, workspace_path, session_id, orca_pane_key, orca_worktree_id, local_worktree_dirty, updated_at)
+VALUES(?, '', '', '', '', '', 0, ?)
+`, t.ID, t.UpdatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
 		return resolvedSyncKey, false, effect, err
 	}
 
@@ -5406,7 +5916,43 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 	now := time.Now().UTC()
 	attCutoff := now.Add(-time.Duration(attachmentMaxAgeDays) * 24 * time.Hour)
 
-	// 1. Tasks (using each task's real historical updated_at)
+	// Load recorded per-field HLC clocks so baseline/snapshot exports preserve each field's
+	// true last-modified HLC instead of inflating unchanged fields to the row's updated_at.
+	fieldClocks := make(map[string]map[string]map[string]string)
+	if fcRows, fcErr := tx.QueryContext(ctx, `SELECT entity_type, entity_key, field, hlc FROM sync_field_clocks WHERE hlc != ''`); fcErr == nil {
+		for fcRows.Next() {
+			var et, ek, field, hlc string
+			if fcRows.Scan(&et, &ek, &field, &hlc) != nil {
+				continue
+			}
+			hlc = strings.TrimSpace(hlc)
+			if hlc == "" {
+				continue
+			}
+			byKey := fieldClocks[et]
+			if byKey == nil {
+				byKey = make(map[string]map[string]string)
+				fieldClocks[et] = byKey
+			}
+			byField := byKey[ek]
+			if byField == nil {
+				byField = make(map[string]string)
+				byKey[ek] = byField
+			}
+			byField[field] = hlc
+		}
+		_ = fcRows.Close()
+	}
+	recordedFieldHLC := func(entityType, entityKey, field string) string {
+		if byKey := fieldClocks[entityType]; byKey != nil {
+			if byField := byKey[entityKey]; byField != nil {
+				return byField[field]
+			}
+		}
+		return ""
+	}
+
+	// 1. Tasks (using per-field sync_field_clocks HLC when recorded, falling back to real historical updated_at)
 	taskRows, err := tx.QueryContext(ctx, `SELECT id, sync_key, payload_json, updated_at FROM tasks ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -5452,6 +5998,13 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 
 	for _, te := range tasks {
 		ops := s.buildTaskFieldOps(ctx, tx, nil, te.task, hostID, nextHistorical(te.ts), te.ts, true, taskSyncByID)
+		for i := range ops {
+			if recHLC := recordedFieldHLC("task", ops[i].EntityKey, ops[i].Field); recHLC != "" {
+				ops[i].HLC = recHLC
+				ops[i].OpID = s.nextOpID(recHLC, hostID)
+				ops[i].CreatedAt = parseHLCTimeOrFallback(recHLC, ops[i].CreatedAt)
+			}
+		}
 		out = append(out, ops...)
 	}
 
@@ -5484,7 +6037,12 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 				cpTS = te.ts
 			}
 			cp.TaskID = te.syncKey
-			hlc := nextHistorical(cpTS)()
+			hlc := recordedFieldHLC("task", te.syncKey, "active_checkpoint")
+			if hlc == "" {
+				hlc = nextHistorical(cpTS)()
+			} else {
+				cpTS = parseHLCTimeOrFallback(hlc, cpTS)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5597,7 +6155,13 @@ ORDER BY updated_at DESC, run_id DESC`)
 				createdAt = te.ts
 			}
 			eligible := te.task.Status != domain.StatusArchived && !createdAt.Before(attCutoff)
-			hlc := nextHistorical(createdAt)()
+			opTS := createdAt
+			hlc := recordedFieldHLC("blob_ref", te.syncKey, "att:"+aid)
+			if hlc == "" {
+				hlc = nextHistorical(createdAt)()
+			} else {
+				opTS = parseHLCTimeOrFallback(hlc, createdAt)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5617,7 +6181,7 @@ ORDER BY updated_at DESC, run_id DESC`)
 					Deferred:              !eligible,
 					EligibleForBlobUpload: eligible,
 				}),
-				CreatedAt: createdAt,
+				CreatedAt: opTS,
 			})
 		}
 		_ = attRows.Close()
@@ -5632,7 +6196,18 @@ ORDER BY updated_at DESC, run_id DESC`)
 				continue
 			}
 			ts, _ := time.Parse(time.RFC3339Nano, createdStr)
-			hlc := nextHistorical(ts)()
+			if ts.IsZero() {
+				if te, ok := taskByID[tid]; ok {
+					ts = te.ts
+				}
+			}
+			opTS := ts
+			hlc := recordedFieldHLC("writeback", key, "entry")
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			} else {
+				opTS = parseHLCTimeOrFallback(hlc, ts)
+			}
 			tsk := resolveSyncKeyByTaskIDCachedTx(ctx, tx, tid, taskSyncByID)
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
@@ -5650,7 +6225,7 @@ ORDER BY updated_at DESC, run_id DESC`)
 					Content:        content,
 					CreatedAt:      createdStr,
 				}),
-				CreatedAt: ts,
+				CreatedAt: opTS,
 			})
 		}
 		_ = wbRows.Close()
@@ -5735,7 +6310,12 @@ ORDER BY updated_at DESC, run_id DESC`)
 			if ts.IsZero() {
 				ts, _ = time.Parse(time.RFC3339Nano, updStr)
 			}
-			hlc := nextHistorical(ts)()
+			hlc := recordedFieldHLC("code_review", item.SyncKey, "item")
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			} else {
+				ts = parseHLCTimeOrFallback(hlc, ts)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5775,7 +6355,12 @@ ORDER BY updated_at DESC, run_id DESC`)
 			if ts.IsZero() {
 				ts, _ = time.Parse(time.RFC3339, updStr)
 			}
-			hlc := nextHistorical(ts)()
+			hlc := recordedFieldHLC("automation", rule.SyncKey, "rule")
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			} else {
+				ts = parseHLCTimeOrFallback(hlc, ts)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5814,7 +6399,12 @@ ORDER BY updated_at DESC, run_id DESC`)
 			if ts.IsZero() {
 				ts, _ = time.Parse(time.RFC3339, startedStr)
 			}
-			hlc := nextHistorical(ts)()
+			hlc := recordedFieldHLC("automation", autoSK, "run:"+run.ID)
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			} else {
+				ts = parseHLCTimeOrFallback(hlc, ts)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5856,7 +6446,12 @@ ORDER BY updated_at DESC, run_id DESC`)
 			if ts.IsZero() {
 				ts, _ = time.Parse(chatSortTimeLayout, updStr)
 			}
-			hlc := nextHistorical(ts)()
+			hlc := recordedFieldHLC("chat", sess.SyncKey, "session")
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			} else {
+				ts = parseHLCTimeOrFallback(hlc, ts)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5894,7 +6489,12 @@ ORDER BY updated_at DESC, run_id DESC`)
 			if ts.IsZero() {
 				ts, _ = time.Parse(chatSortTimeLayout, createdStr)
 			}
-			hlc := nextHistorical(ts)()
+			hlc := recordedFieldHLC("chat", chatSK, "msg:"+msg.ID)
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			} else {
+				ts = parseHLCTimeOrFallback(hlc, ts)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5930,7 +6530,13 @@ ORDER BY updated_at DESC, run_id DESC`)
 					if !ok {
 						continue
 					}
-					hlc := nextHistorical(ts)()
+					opTS := ts
+					hlc := recordedFieldHLC("setting", "app_settings", sk)
+					if hlc == "" {
+						hlc = nextHistorical(ts)()
+					} else {
+						opTS = parseHLCTimeOrFallback(hlc, ts)
+					}
 					out = append(out, domain.SyncOp{
 						OpID:       s.nextOpID(hlc, hostID),
 						HLC:        hlc,
@@ -5940,11 +6546,17 @@ ORDER BY updated_at DESC, run_id DESC`)
 						Field:      sk,
 						OpKind:     "set",
 						ValueJSON:  val,
-						CreatedAt:  ts,
+						CreatedAt:  opTS,
 					})
 				}
 				if s.isSyncCredentialsEnabledTx(ctx, tx, &cfg) {
-					hlc := nextHistorical(ts)()
+					opTS := ts
+					hlc := recordedFieldHLC("setting", "app_settings", "credentials")
+					if hlc == "" {
+						hlc = nextHistorical(ts)()
+					} else {
+						opTS = parseHLCTimeOrFallback(hlc, ts)
+					}
 					out = append(out, domain.SyncOp{
 						OpID:       s.nextOpID(hlc, hostID),
 						HLC:        hlc,
@@ -5954,7 +6566,7 @@ ORDER BY updated_at DESC, run_id DESC`)
 						Field:      "credentials",
 						OpKind:     "set",
 						ValueJSON:  marshalJSONString(extractCredentialsBundle(cfg)),
-						CreatedAt:  ts,
+						CreatedAt:  opTS,
 					})
 				}
 				continue
@@ -5962,7 +6574,13 @@ ORDER BY updated_at DESC, run_id DESC`)
 			if !IsSharedKVKey(k) {
 				continue
 			}
-			hlc := nextHistorical(ts)()
+			opTS := ts
+			hlc := recordedFieldHLC("setting", "kv:"+k, "value")
+			if hlc == "" {
+				hlc = nextHistorical(ts)()
+			} else {
+				opTS = parseHLCTimeOrFallback(hlc, ts)
+			}
 			out = append(out, domain.SyncOp{
 				OpID:       s.nextOpID(hlc, hostID),
 				HLC:        hlc,
@@ -5972,7 +6590,7 @@ ORDER BY updated_at DESC, run_id DESC`)
 				Field:      "value",
 				OpKind:     "set",
 				ValueJSON:  marshalJSONString(v),
-				CreatedAt:  ts,
+				CreatedAt:  opTS,
 			})
 		}
 		_ = kvRows.Close()

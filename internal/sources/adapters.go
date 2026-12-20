@@ -1005,6 +1005,12 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 			c := now
 			completedAt = &c
 		}
+		var remoteModAt time.Time
+		if rawMod := fallbackStr(it.ModifiedTime, it.CreatedTime); rawMod != "" {
+			if parsedMod, ok := parseSourceTime(rawMod); ok {
+				remoteModAt = parsedMod.UTC()
+			}
+		}
 		res.Tasks = append(res.Tasks, domain.Task{
 			Source:           src,
 			ExternalID:       it.ID,
@@ -1035,6 +1041,7 @@ func (d *DidaAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) (Fe
 			Status:           taskStatus,
 			WritebackStatus:  domain.WritebackNone,
 			CompletedAt:      completedAt,
+			UpdatedAt:        remoteModAt,
 			LastSyncedAt:     &synced,
 		})
 	}
@@ -1088,7 +1095,13 @@ func NormalizeDingTalkDueAt(raw string, ref time.Time) string {
 		ref = time.Now()
 	}
 	s := strings.TrimSpace(raw)
-	if s == "" || s == "今日" || s == "今天" {
+	if s == "" {
+		return ref.Local().Format("2006-01-02") + " 23:59"
+	}
+	if isRelativeDueLabel(s) {
+		if dt, _, ok := parseDidaLocalTime(s, ref); ok {
+			return dt.Local().Format("2006-01-02 15:04")
+		}
 		return ref.Local().Format("2006-01-02") + " 23:59"
 	}
 	if toDidaISO(s) == "" {
@@ -2241,6 +2254,7 @@ func (y *YunxiaoAdapter) FetchOpen(ctx context.Context, cfg domain.AppSettings) 
 						Status:               tStatus,
 						WritebackStatus:      domain.WritebackNone,
 						CompletedAt:          completedAt,
+						UpdatedAt:            wi.GmtModified,
 						LastSyncedAt:         &synced,
 					})
 				}
@@ -4870,6 +4884,7 @@ type yxWorkitem struct {
 	AssigneeID     string
 	SprintName     string
 	CreatedAt      string
+	GmtModified    time.Time
 	Media          []domain.SourceMedia
 }
 
@@ -4922,6 +4937,10 @@ func parseYunxiaoWorkitems(raw string) []yxWorkitem {
 		assigneeID := extractObjectID(m["assignedTo"], m["assignee"])
 		sprint := extractObjectName(m["sprint"], m["sprintName"])
 		created := formatShortTimestamp(m["gmtCreate"], m["createTime"], m["createdAt"])
+		var gmtModified time.Time
+		if modMs := parseTimestampMs(m["gmtModified"], m["updateTime"], m["modifiedTime"], m["updatedAt"], m["gmtCreate"], m["createTime"], m["createdAt"]); modMs > 0 {
+			gmtModified = time.UnixMilli(modMs).UTC()
+		}
 		rawDesc := strAny(m["description"])
 		media := ExtractEmbeddedMedia(rawDesc, "yunxiao")
 		out = append(out, yxWorkitem{
@@ -4938,6 +4957,7 @@ func parseYunxiaoWorkitems(raw string) []yxWorkitem {
 			AssigneeID:     assigneeID,
 			SprintName:     sprint,
 			CreatedAt:      created,
+			GmtModified:    gmtModified,
 			Media:          media,
 		})
 	}
@@ -5165,6 +5185,7 @@ func parseSourceTime(iso string) (time.Time, bool) {
 		time.RFC3339Nano,
 		time.RFC3339,
 		"2006-01-02T15:04:05.000-0700",
+		"2006-01-02T15:04:05.999999999-0700",
 		"2006-01-02T15:04:05-0700",
 		"2006-01-02T15:04:05.000Z0700",
 		"2006-01-02 15:04:05",
@@ -5450,23 +5471,10 @@ func formatShortDue(iso string) string {
 		return ""
 	}
 	if lt, ok := parseSourceTime(iso); ok {
-		now := time.Now()
-		if lt.Year() == now.Year() && lt.YearDay() == now.YearDay() {
-			if lt.Hour() == 0 && lt.Minute() == 0 {
-				return "今日"
-			}
-			return "今日 " + lt.Format("15:04")
-		}
-		if lt.Year() != now.Year() {
-			if lt.Hour() == 0 && lt.Minute() == 0 {
-				return lt.Format("2006-01-02")
-			}
-			return lt.Format("2006-01-02 15:04")
-		}
 		if lt.Hour() == 0 && lt.Minute() == 0 {
-			return lt.Format("01-02")
+			return lt.Format("2006-01-02")
 		}
-		return lt.Format("01-02 15:04")
+		return lt.Format("2006-01-02 15:04")
 	}
 	if rs := []rune(iso); len(rs) >= 10 {
 		return string(rs[:10])

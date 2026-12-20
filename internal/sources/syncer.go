@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -266,12 +268,53 @@ func isDidaTask(task domain.Task) bool {
 	return task.Source == domain.SourceDida || (task.Source == domain.SourceDingTalkDida && !IsPureNativeDingTalk(task))
 }
 
+// WillSyncRemoteTask reports whether remote close/writeback will actually execute for task under cfg.
+// Returns false for local tasks, tasks without ExternalID, pure native DingTalk tasks, and Dida365-backed
+// tasks when the Dida365 feature is disabled (preserving mock-adapter test compatibility when Features == nil).
+func (s *Syncer) WillSyncRemoteTask(cfg domain.AppSettings, task domain.Task) bool {
+	if task.Source == domain.SourceLocal || strings.TrimSpace(task.ExternalID) == "" || IsPureNativeDingTalk(task) {
+		return false
+	}
+	if isDidaTask(task) && !cfg.EffectiveFeatures().Dida365 {
+		hasRealDida := false
+		if s != nil {
+			for _, a := range s.adapters {
+				if _, ok := a.(*DidaAdapter); ok {
+					hasRealDida = true
+					break
+				}
+			}
+		}
+		if hasRealDida || cfg.Features != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSyncHLCTime decodes the leading 16-hex-char physicalMs prefix of a standard
+// "<16-hex-ms>-<4-hex-cnt>-<host>" HLC string into a UTC time.Time.
+func parseSyncHLCTime(hlc string) (time.Time, bool) {
+	hlc = strings.TrimSpace(hlc)
+	if len(hlc) < 16 {
+		return time.Time{}, false
+	}
+	if len(hlc) > 16 && hlc[16] != '-' {
+		return time.Time{}, false
+	}
+	ms, err := strconv.ParseUint(hlc[:16], 16, 64)
+	if err != nil || ms == 0 || ms > math.MaxInt64 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(int64(ms)).UTC(), true
+}
+
 // UpdateRemoteTask pushes local task edits back to Dida365 or Yunxiao when two-way sync is enabled.
 func (s *Syncer) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) error {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
+	if !s.WillSyncRemoteTask(cfg, task) {
 		return nil
 	}
-	if isDidaTask(task) && (!cfg.EffectiveFeatures().Dida365 || !cfg.DidaTwoWaySync) {
+	if isDidaTask(task) && !cfg.DidaTwoWaySync {
 		return nil
 	}
 	if task.Source == domain.SourceYunxiao && !cfg.YunxiaoTwoWaySync {
@@ -452,7 +495,7 @@ func CloseWritebackKey(task domain.Task, targetStatusID, note string) string {
 
 // CloseRemoteTask closes/completes/transitions a task directly on Dida365 or Yunxiao with an optional closing note and target status.
 func (s *Syncer) CloseRemoteTask(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (string, string, error) {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
+	if !s.WillSyncRemoteTask(cfg, task) {
 		return targetStatusID, targetStatusName, nil
 	}
 	wbKey := CloseWritebackKey(task, targetStatusID, note)
@@ -532,21 +575,8 @@ func (s *Syncer) Writeback(ctx context.Context, cfg domain.AppSettings, task dom
 
 // WritebackWithStatus invokes the matching source adapter with idempotency protection and an optional target workflow status.
 func (s *Syncer) WritebackWithStatus(ctx context.Context, cfg domain.AppSettings, task domain.Task, note, targetStatusID, targetStatusName string) (resolvedID, resolvedName, manualHint string, err error) {
-	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) {
+	if !s.WillSyncRemoteTask(cfg, task) {
 		return targetStatusID, targetStatusName, "", nil
-	}
-	if isDidaTask(task) && !cfg.EffectiveFeatures().Dida365 {
-		// Allow fake test adapters in unit tests when Features is unset, while blocking real *DidaAdapter when feature is OFF.
-		hasRealDida := false
-		for _, a := range s.adapters {
-			if _, ok := a.(*DidaAdapter); ok {
-				hasRealDida = true
-				break
-			}
-		}
-		if hasRealDida || cfg.Features != nil {
-			return targetStatusID, targetStatusName, "", nil
-		}
 	}
 	if task.WritebackKey == "" {
 		task.WritebackKey = canonicalTaskSyncKey(task)
@@ -905,8 +935,8 @@ func (s *Syncer) syncOneWithChanges(ctx context.Context, cfg domain.AppSettings,
 					defer func() { <-sem }()
 					info := insp.InspectMissingTask(fetchCtx, cfg, task)
 					parentID := allParentByYXID[strings.TrimSpace(task.ExternalID)]
-					s.applyRemoteInspection(ctx, task.ID, a.Name(), info, parentID)
-					if info.Kind != RemoteStateUnknown && info.Kind != RemoteStateOpen {
+					changed := s.applyRemoteInspection(ctx, task.ID, a.Name(), info, parentID)
+					if changed {
 						inspMu.Lock()
 						mutatedCount++
 						inspMu.Unlock()
@@ -1375,8 +1405,118 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		prevDue := cur.DueAt
 		prevDesc := cur.Description
 		prevDueRef := taskDueRefTime(*cur, now)
-		progressChanged := inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress && !isStaleIncomingProgress(*cur, inc.LatestProgress)
-		metaDiffMsg := describeSourceMetaDiffAt(prevTitle, inc.Title, prevDue, inc.DueAt, prevDesc, inc.Description, prevDueRef, now)
+
+		incStatus := inc.Status
+		if incStatus == "" {
+			incStatus = domain.StatusInbox
+		}
+		isDidaIncoming := inc.Source == domain.SourceDida || inc.Source == domain.SourceDingTalkDida
+		isRemoteGuardSource := isDidaIncoming || inc.Source == domain.SourceYunxiao
+		remoteModAt := inc.UpdatedAt
+		taskSyncKey := fallbackStr(strings.TrimSpace(cur.SyncKey), store.ComputeTaskSyncKey(*cur))
+		checkFieldClockNewerThanRemote := func(field string) (newer bool, hasClock bool) {
+			if !isRemoteGuardSource || remoteModAt.IsZero() {
+				return false, false
+			}
+			if hlc, gErr := s.store.GetFieldClock(ctx, "task", taskSyncKey, field); gErr == nil && hlc != "" {
+				if clockTS, ok := parseSyncHLCTime(hlc); ok {
+					return clockTS.After(remoteModAt.Add(5 * time.Second)), true
+				}
+			}
+			return false, false
+		}
+		isFieldClockNewerThanRemote := func(field string) bool {
+			newer, _ := checkFieldClockNewerThanRemote(field)
+			return newer
+		}
+		isFieldNewerThanRemote := func(field string) bool {
+			if newer, hasClock := checkFieldClockNewerThanRemote(field); hasClock {
+				return newer
+			}
+			if !isRemoteGuardSource || remoteModAt.IsZero() {
+				return false
+			}
+			// Fallback when no field clock exists (single-PC mode without distributed sync):
+			// protect recent in-flight async remote updates from stale poll overwrites.
+			if !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) >= 0 && now.Sub(cur.UpdatedAt) < 45*time.Second &&
+				cur.UpdatedAt.After(remoteModAt.Add(5*time.Second)) {
+				return true
+			}
+			return false
+		}
+		isTagsNewerThanRemote := func() bool {
+			if isFieldNewerThanRemote("tags") {
+				return true
+			}
+			if !isRemoteGuardSource || remoteModAt.IsZero() {
+				return false
+			}
+			seenTag := make(map[string]bool, len(cur.Tags)+len(inc.Tags))
+			for _, tg := range append(append([]string(nil), cur.Tags...), inc.Tags...) {
+				tg = strings.TrimSpace(tg)
+				if tg == "" || seenTag[tg] {
+					continue
+				}
+				seenTag[tg] = true
+				if hlc, gErr := s.store.GetFieldClock(ctx, "task", taskSyncKey, "tags:item:"+tg); gErr == nil && hlc != "" {
+					if clockTS, ok := parseSyncHLCTime(hlc); ok && clockTS.After(remoteModAt.Add(5*time.Second)) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		var closedAt time.Time
+		if cur.CompletedAt != nil && cur.CompletedAt.After(closedAt) {
+			closedAt = *cur.CompletedAt
+		}
+		if cur.EndedAt != nil && cur.EndedAt.After(closedAt) {
+			closedAt = *cur.EndedAt
+		}
+		if isRemoteGuardSource && (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) {
+			if hlc, gErr := s.store.GetFieldClock(ctx, "task", taskSyncKey, "lifecycle_bundle"); gErr == nil && hlc != "" {
+				if clockTS, ok := parseSyncHLCTime(hlc); ok && clockTS.After(closedAt) {
+					closedAt = clockTS
+				}
+			}
+		}
+		staleClosedRemote := false
+		if isRemoteGuardSource && (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) && incStatus == domain.StatusInbox {
+			if !remoteModAt.IsZero() && !closedAt.IsZero() && !remoteModAt.After(closedAt.Add(5*time.Second)) {
+				staleClosedRemote = true
+			} else if isDidaIncoming && cur.WritebackStatus != domain.WritebackSucceeded && cur.ParentBatchID == "" {
+				staleClosedRemote = true
+			} else if inc.Source == domain.SourceYunxiao && cur.WritebackStatus != domain.WritebackSucceeded && cur.ParentBatchID == "" &&
+				!remoteModAt.IsZero() && !isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID) {
+				staleClosedRemote = true
+			}
+		}
+
+		acceptTitle := !staleClosedRemote && !isFieldNewerThanRemote("title")
+		acceptDesc := !staleClosedRemote && !isFieldNewerThanRemote("description")
+		acceptDue := !staleClosedRemote && !isFieldNewerThanRemote("due_at")
+		if inc.Source == domain.SourceYunxiao && strings.TrimSpace(inc.DueAt) == "" && strings.TrimSpace(cur.DueAt) != "" {
+			acceptDue = false
+		}
+		acceptStart := !staleClosedRemote && !isFieldNewerThanRemote("start_at") && !isFieldNewerThanRemote("due_at")
+		if inc.Source == domain.SourceYunxiao && strings.TrimSpace(inc.StartAt) == "" && strings.TrimSpace(cur.StartAt) != "" {
+			acceptStart = false
+		}
+
+		effTitle := prevTitle
+		if acceptTitle {
+			effTitle = inc.Title
+		}
+		effDue := prevDue
+		if acceptDue {
+			effDue = inc.DueAt
+		}
+		effDesc := prevDesc
+		if acceptDesc {
+			effDesc = inc.Description
+		}
+		progressChanged := !staleClosedRemote && inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress && !isStaleIncomingProgress(*cur, inc.LatestProgress)
+		metaDiffMsg := describeSourceMetaDiffAt(prevTitle, effTitle, prevDue, effDue, prevDesc, effDesc, prevDueRef, now)
 		metaChanged := metaDiffMsg != ""
 		changed := metaChanged || progressChanged
 
@@ -1395,7 +1535,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		cur.SourceProjectID = inc.SourceProjectID
 		cur.SourceOrgID = inc.SourceOrgID
 		cur.SourceURL = inc.SourceURL
-		if !justClosedGrace {
+		if !justClosedGrace && !staleClosedRemote && !isFieldClockNewerThanRemote("source_status") {
 			cur.SourceStatus = inc.SourceStatus
 			if inc.SourceStatusID != "" {
 				cur.SourceStatusID = inc.SourceStatusID
@@ -1410,7 +1550,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		if inc.SourceChannel != "" {
 			cur.SourceChannel = inc.SourceChannel
 		}
-		if !justHandedOffGrace {
+		if !justHandedOffGrace && !staleClosedRemote && !isFieldClockNewerThanRemote("source_assignee") {
 			if inc.SourceAssignee != "" {
 				cur.SourceAssignee = inc.SourceAssignee
 			}
@@ -1424,25 +1564,41 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		if inc.SourceCategory != "" {
 			cur.SourceCategory = inc.SourceCategory
 		}
-		cur.Title = inc.Title
-		for i := range cur.Subtasks {
-			if cur.Subtasks[i].IsHost || strings.TrimSpace(cur.Subtasks[i].TaskID) == cur.ID {
-				cur.Subtasks[i].Title = inc.Title
+		if acceptTitle {
+			cur.Title = inc.Title
+			for i := range cur.Subtasks {
+				if cur.Subtasks[i].IsHost || strings.TrimSpace(cur.Subtasks[i].TaskID) == cur.ID {
+					cur.Subtasks[i].Title = inc.Title
+				}
 			}
 		}
-		cur.Description = inc.Description
-		if inc.StartAt != "" || inc.Source == domain.SourceDida || inc.Source == domain.SourceDingTalkDida {
+		if acceptDesc {
+			cur.Description = inc.Description
+		}
+		if acceptStart && (inc.StartAt != "" || inc.Source == domain.SourceDida || inc.Source == domain.SourceDingTalkDida) {
 			cur.StartAt = inc.StartAt
 		}
-		cur.DueAt = inc.DueAt
-		cur.Priority = inc.Priority
-		if len(inc.Tags) > 0 {
-			cur.Tags = inc.Tags
+		if acceptDue {
+			cur.DueAt = inc.DueAt
 		}
-		if inc.Progress > 0 {
-			cur.Progress = inc.Progress
+		if !staleClosedRemote {
+			acceptPriority := !isFieldNewerThanRemote("priority")
+			if inc.Source == domain.SourceYunxiao && inc.Priority == 0 && cur.Priority != 0 {
+				acceptPriority = false
+			}
+			if acceptPriority {
+				cur.Priority = inc.Priority
+			}
+			if len(inc.Tags) > 0 && !isTagsNewerThanRemote() {
+				cur.Tags = inc.Tags
+			}
+			if inc.Progress > 0 && !isFieldNewerThanRemote("progress") {
+				cur.Progress = inc.Progress
+			}
 		}
-		cur.Fields = inc.Fields
+		if acceptDesc {
+			cur.Fields = inc.Fields
+		}
 		if len(inc.SourceMedia) > 0 {
 			cur.SourceMedia = MergeSourceMedia(cur.SourceMedia, inc.SourceMedia)
 		}
@@ -1454,7 +1610,7 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		}
 		cur.LastSyncedAt = &now
 
-		if progressChanged || (cur.LatestProgress == "" && inc.LatestProgress != "") {
+		if !staleClosedRemote && (progressChanged || (cur.LatestProgress == "" && inc.LatestProgress != "")) {
 			cur.LatestProgress = inc.LatestProgress
 		}
 
@@ -1469,10 +1625,6 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 
 		// Restore auto-archived OR previously handed-off tasks when they return to the user's open sync list
 		// (even if the user had manually archived them while they were assigned to a colleague!).
-		incStatus := inc.Status
-		if incStatus == "" {
-			incStatus = domain.StatusInbox
-		}
 		lastEvtWasReassigned := len(cur.SourceEvents) > 0 && cur.SourceEvents[len(cur.SourceEvents)-1].Kind == string(RemoteStateReassigned)
 		lastEvtWasFiltered := len(cur.SourceEvents) > 0 && cur.SourceEvents[len(cur.SourceEvents)-1].Kind == string(RemoteStateFiltered)
 		incAssignee := strings.TrimSpace(inc.SourceAssignee)
@@ -1489,7 +1641,6 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 		remoteFilteredKeepArchived := false
 		if cur.Status == domain.StatusArchived && lastEvtWasFiltered && !wasHandedOff &&
 			strings.EqualFold(strings.TrimSpace(prevSrcStatus), strings.TrimSpace(inc.SourceStatus)) {
-			taskSyncKey := fallbackStr(strings.TrimSpace(cur.SyncKey), store.ComputeTaskSyncKey(*cur))
 			if s.store.IsFieldOwnedByRemotePeer(ctx, "task", taskSyncKey, "lifecycle_bundle") {
 				remoteFilteredKeepArchived = true
 			}
@@ -1578,12 +1729,12 @@ func (s *Syncer) upsertIncomingDetailed(ctx context.Context, inc domain.Task) (b
 				strings.Contains(prevSrcStatus, "放弃") || strings.Contains(prevSrcStatus, "删除") ||
 				prevSrcStatusID == "completed" || prevSrcStatusID == "done" || prevSrcStatusID == "29" || prevSrcStatusID == "deleted"
 			remoteWasClosedByUs := cur.WritebackStatus == domain.WritebackSucceeded || cur.ParentBatchID != ""
-			statusReopened := prevWasClosed && remoteWasClosedByUs && !justClosedGrace &&
+			statusReopened := !staleClosedRemote && prevWasClosed && remoteWasClosedByUs && !justClosedGrace &&
 				(strings.TrimSpace(inc.SourceStatus) != prevSrcStatus || (inc.SourceStatusID != "" && inc.SourceStatusID != prevSrcStatusID))
 			alreadyFlaggedReopen := cur.SourceChanged && strings.Contains(cur.SourceUpdateMsg, "远端已重新打开")
 			explicitReopen := isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID) &&
 				(!isExplicitReopenSourceStatus(prevSrcStatus, prevSrcStatusID) || cur.ParentBatchID != "" || alreadyFlaggedReopen)
-			if statusReopened || alreadyFlaggedReopen || explicitReopen {
+			if !staleClosedRemote && (statusReopened || alreadyFlaggedReopen || explicitReopen) {
 				reopenLbl := strings.TrimSpace(inc.SourceStatus)
 				if reopenLbl == "" {
 					reopenLbl = "再次打开"
@@ -2087,6 +2238,18 @@ func (s *Syncer) applyRemoteInspection(ctx context.Context, taskID, sourceName s
 			if t.ManuallyReopened {
 				// User explicitly reopened this task locally; never auto-archive it back out of inbox on next sync.
 				return t.SourceStatus != prevStatus, nil
+			}
+			if info.Kind == RemoteStateFiltered {
+				taskSyncKey := fallbackStr(strings.TrimSpace(t.SyncKey), store.ComputeTaskSyncKey(*t))
+				if s.store.IsFieldOwnedByRemotePeer(ctx, "task", taskSyncKey, "lifecycle_bundle") {
+					// Cross-PC guard: task is still open remotely and actively owned in inbox by a peer
+					// with a wider local filter. Never archive it from this PC's narrower local filter.
+					if t.SourceStatus != prevStatus {
+						mutated = true
+						return true, nil
+					}
+					return false, nil
+				}
 			}
 			t.Status = domain.StatusArchived
 			if t.Release != nil && t.Release.Stage == domain.ReleaseStagePendingProd && t.Release.Blocked {

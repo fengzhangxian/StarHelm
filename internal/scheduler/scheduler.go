@@ -54,7 +54,8 @@ type Scheduler struct {
 	dispatchMu            sync.Mutex  // serializes Dispatch / Rework duplicate-check + queue insert
 	promoteMu             sync.Mutex  // serializes PromoteQueue / WithdrawQueued to prevent double-launching a queued card
 	promotePending        atomic.Bool // coalesces concurrent PromoteQueue triggers so AbortTask never deadlocks on promoteMu
-	writebackMu           sync.Mutex  // serializes ReviewAccept remote writebacks against double-click races
+	writebackMu           sync.Mutex     // serializes ReviewAccept remote writebacks against double-click races
+	remoteWBWG            sync.WaitGroup // tracks in-flight async UpdateRemoteTask goroutines for clean shutdown flush
 	mediaLocks            sync.Map    // "taskID:mediaID" -> *sync.Mutex (deduplicates concurrent downloads)
 	screenEmitLocks       sync.Map    // taskID -> *sync.Mutex (serializes per-task screen delta & seq emission)
 	splitRetryInFlight    sync.Map    // "parentID:childID" -> struct{} (prevents concurrent double-retry on Yunxiao)
@@ -336,6 +337,9 @@ func (s *Scheduler) hasPendingStartupReconnect(ctx context.Context) bool {
 		return false
 	}
 	for _, t := range tasks {
+		if s.isOwnedByOtherHost(t.OwnerHostID) {
+			continue
+		}
 		if (t.StationID == domain.StationOrca || t.StationID == domain.StationT3Code) &&
 			(t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe) &&
 			t.Phase == "正在自动重连…" {
@@ -1223,6 +1227,7 @@ func (s *Scheduler) UpdateTaskDetails(ctx context.Context, taskID, title, desc, 
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
 	if wbErr := s.syncer.UpdateRemoteTask(ctx, cfg, *updated); wbErr != nil {
+		s.emit("state:changed", nil)
 		return updated, wbErr
 	}
 	s.emit("state:changed", nil)
@@ -1838,7 +1843,9 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 			// Status did not change on this async metadata edit; omit redundant status field on Yunxiao update.
 			taskCopy.SourceStatusID = ""
 		}
+		s.remoteWBWG.Add(1)
 		go func() {
+			defer s.remoteWBWG.Done()
 			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			if wbErr := s.syncer.UpdateRemoteTask(bgCtx, cfg, taskCopy); wbErr != nil {
@@ -1896,7 +1903,7 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 			s.emit("state:changed", nil)
 			return updated, errors.New(strings.Join(subErrs, "；"))
 		}
-	} else if statusChanged && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) && updated.Source != domain.SourceLocal && updated.ExternalID != "" && !sources.IsPureNativeDingTalk(*updated) {
+	} else if statusChanged && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) && updated.Source != domain.SourceLocal && updated.ExternalID != "" && !sources.IsPureNativeDingTalk(*updated) && s.syncer.WillSyncRemoteTask(cfg, *updated) {
 		// Explicit terminal status change via EditTask/Inspector: always sync completion/close via CloseRemoteTask
 		// (using official Dida365 complete_task / Yunxiao workflow transition) and record WritebackStatus for retryability!
 		taskForClose := *updated
@@ -2088,7 +2095,9 @@ func (s *Scheduler) PostponeTasks(ctx context.Context, taskIDs []string, targetD
 		}
 		copies = append(copies, cp)
 	}
+	s.remoteWBWG.Add(1)
 	go func(tasks []domain.Task, settings domain.AppSettings) {
+		defer s.remoteWBWG.Done()
 		sem := make(chan struct{}, 4)
 		var wg sync.WaitGroup
 		for _, tc := range tasks {
@@ -3068,10 +3077,9 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 	if isBatch && hasSelection && hasHostSubtask(t.Subtasks, t.ID) && !selectionContainsID(selectedSubtaskIDs, t.ID) {
 		return errors.New("主任务承载当前会话，需随本次完结一并勾选；若暂不完结附加子项可取消勾选其他子项")
 	}
-	canSyncRemote := !isBatch && syncRemote && t.Source != domain.SourceLocal && t.ExternalID != "" &&
-		!(t.Source == domain.SourceDingTalkDida && strings.TrimSpace(t.SourceProjectID) == "")
+	cfg, _ := s.store.LoadSettings(ctx)
+	canSyncRemote := !isBatch && syncRemote && s.syncer.WillSyncRemoteTask(cfg, *t)
 	if canSyncRemote {
-		cfg, _ := s.store.LoadSettings(ctx)
 		rID, rName, cErr := s.closeRemoteTaskGuarded(ctx, cfg, *t, note, resID, resName)
 		if cErr != nil {
 			return cErr
@@ -3134,6 +3142,8 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		}
 		if canSyncRemote {
 			cur.WritebackStatus = domain.WritebackSucceeded
+		} else if !isBatch && (cur.Source == domain.SourceDida || cur.Source == domain.SourceDingTalkDida) {
+			cur.WritebackStatus = domain.WritebackNone
 		}
 		cur.SourceChanged = false
 		cur.SourceUpdateMsg = ""
@@ -3246,6 +3256,7 @@ func (s *Scheduler) finalizeBatchSubtasks(
 			hostResID = rID
 			hostResName = rName
 			canRemoteHost := !batch.Subtasks[i].Done && syncRemote && batch.Source != domain.SourceLocal && batch.ExternalID != "" && !sources.IsPureNativeDingTalk(batch) &&
+				s.syncer.WillSyncRemoteTask(cfg, batch) &&
 				batch.WritebackStatus != domain.WritebackSucceeded
 			if canRemoteHost {
 				wroteAny = true
@@ -3318,6 +3329,7 @@ func (s *Scheduler) finalizeBatchSubtasks(
 			continue
 		}
 		canRemote := syncRemote && sub.Source != domain.SourceLocal && sub.ExternalID != "" && !sources.IsPureNativeDingTalk(*sub) &&
+			s.syncer.WillSyncRemoteTask(cfg, *sub) &&
 			sub.WritebackStatus != domain.WritebackSucceeded
 
 		var (
@@ -4793,6 +4805,9 @@ func (s *Scheduler) settleUnreachableStartupDesktopTasks(ctx context.Context) {
 	}
 	changed := false
 	for _, t := range tasks {
+		if s.isOwnedByOtherHost(t.OwnerHostID) {
+			continue
+		}
 		if (t.StationID != domain.StationOrca && t.StationID != domain.StationT3Code) ||
 			(t.Status != domain.StatusRunning && t.Status != domain.StatusNeedsMe) ||
 			t.Phase != "正在自动重连…" {
@@ -6751,33 +6766,55 @@ func (s *Scheduler) RunBackgroundLoops(ctx context.Context) {
 			nowWall := now.Round(0)
 			if nowWall.Sub(prevWall) > 90*time.Second {
 				sources.CloseIdleMCPConnections()
-				if coord := s.activeSyncCoord(); coord != nil {
-					go coord.OnSystemWake(ctx)
-				}
-				go s.ReconcileDesktopSessions(ctx)
-				// Immediately catch up Dida365 & Yunxiao after OS sleep/hibernate instead of waiting up to 5m on paused monotonic timers.
-				if didaConfigured && didaSec > 0 {
+				shouldSyncDida := didaConfigured && didaSec > 0
+				if shouldSyncDida {
 					lastDidaSync = now
-					go s.SyncSourceByID(ctx, "dida365")
 				}
-				if yxConfigured && yxSec > 0 {
+				shouldSyncYx := yxConfigured && yxSec > 0
+				if shouldSyncYx {
 					lastYxSync = now
-					go s.SyncSourceByID(ctx, "yunxiao")
 				}
-				if dtConfigured && !s.dwsInstalling.Load() {
+				shouldRestartDt := dtConfigured && !s.dwsInstalling.Load()
+				if shouldRestartDt {
 					lastDtFallback = now
-					go func() {
-						s.dtWorker.RestartStreams(ctx)
-						select {
-						case <-ctx.Done():
-							return
-						case <-time.After(8 * time.Second):
-							if dtFallbackMin > 0 {
-								_, _ = s.dtWorker.RunFallbackPoll(ctx, false)
-							}
-						}
-					}()
 				}
+				dtFallback := dtFallbackMin
+				go func() {
+					// Pull peer CRDT ops sequentially FIRST (bounded 6s) so waking PCs see remote completions,
+					// deletions, and edits before ReconcileDesktopSessions or Dida365 / Yunxiao source sync run.
+					if coord := s.activeSyncCoord(); coord != nil {
+						wakeCtx, wakeCancel := context.WithTimeout(ctx, 6*time.Second)
+						coord.OnSystemWake(wakeCtx)
+						if syncer, ok := coord.(interface{ SyncOnce(context.Context) error }); ok {
+							_ = syncer.SyncOnce(wakeCtx)
+						}
+						wakeCancel()
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					go s.ReconcileDesktopSessions(ctx)
+					// Immediately catch up Dida365 & Yunxiao after OS sleep/hibernate instead of waiting up to 5m on paused monotonic timers.
+					if shouldSyncDida {
+						go s.SyncSourceByID(ctx, "dida365")
+					}
+					if shouldSyncYx {
+						go s.SyncSourceByID(ctx, "yunxiao")
+					}
+					if shouldRestartDt {
+						go func() {
+							s.dtWorker.RestartStreams(ctx)
+							select {
+							case <-ctx.Done():
+								return
+							case <-time.After(8 * time.Second):
+								if dtFallback > 0 {
+									_, _ = s.dtWorker.RunFallbackPoll(ctx, false)
+								}
+							}
+						}()
+					}
+				}()
 			}
 			prevWall = nowWall
 
@@ -11030,7 +11067,8 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 		return "", nil
 	}
 
-	if t.Source == domain.SourceDingTalkDida && strings.TrimSpace(t.SourceProjectID) == "" {
+	cfg, _ := s.store.LoadSettings(ctx)
+	if !s.syncer.WillSyncRemoteTask(cfg, *t) {
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 			cur.WritebackStatus = domain.WritebackNone
 			cur.WritebackError = ""
@@ -11039,7 +11077,10 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 		s.playSoundForEvent(ctx, "completed")
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
-		return "已标记完成（钉钉原生消息不关联滴答，可点击顶部「回复钉钉」通知对方）", nil
+		if sources.IsPureNativeDingTalk(*t) {
+			return "已标记完成（钉钉原生消息不关联滴答，可点击顶部「回复钉钉」通知对方）", nil
+		}
+		return "", nil
 	}
 
 	wbKey := t.WritebackKey
@@ -11053,7 +11094,6 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 		return true, nil
 	})
 
-	cfg, _ := s.store.LoadSettings(ctx)
 	resID, resName, hint, wbErr := s.syncer.WritebackWithStatus(ctx, cfg, *t, t.WritebackDraft, effStatusID, effStatusName)
 	if wbErr != nil {
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
@@ -12898,6 +12938,21 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 	case <-abortDone:
 	case <-time.After(5 * time.Second):
 	}
+
+	// Flush in-flight async remote writebacks (EditTask / PostponeTasks) with a bounded 3s wait
+	// so rapid reboot/quit does not drop Dida365 / Yunxiao due-date updates in mid-flight.
+	wbDone := make(chan struct{})
+	go func() {
+		s.remoteWBWG.Wait()
+		close(wbDone)
+	}()
+	wbTimer := time.NewTimer(3 * time.Second)
+	select {
+	case <-wbDone:
+	case <-ctx.Done():
+	case <-wbTimer.C:
+	}
+	wbTimer.Stop()
 
 	// Also clean up any persisted active tasks that had no in-memory session handle (e.g. recovered before quit)
 	if !keepDetachable {

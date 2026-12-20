@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
+	"starhelm/internal/store"
 	"starhelm/internal/sysutil"
 )
 
@@ -2595,8 +2596,27 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 			Description:     body,
 			CreatedAt:       eventTime.UTC(),
 		}
-		freshOpen, _ := w.tasksForCID(ctx, meta.CID, meta.ConvName)
-		if dupExisting, dupReason := sources.FindCrossDeviceDingTalkMatch(probeTask, freshOpen); dupExisting != nil {
+		if deleted, _ := w.sched.store.IsExternalTaskDeleted(ctx, domain.SourceDingTalkDida, extID); deleted {
+			commitDone()
+			w.appendLog(domain.DingTalkIntakeLog{
+				Time: nowStr, Channel: ch, Sender: sender, Action: "skip",
+				Summary: fmt.Sprintf("跨设备防复活：该待办已被删除，跳过重建「%s」", title), Engine: engine,
+			})
+			return false, false
+		}
+		if tb, _ := w.sched.store.IsSyncTombstoned(ctx, "task", store.ComputeTaskSyncKey(probeTask)); tb {
+			commitDone()
+			w.appendLog(domain.DingTalkIntakeLog{
+				Time: nowStr, Channel: ch, Sender: sender, Action: "skip",
+				Summary: fmt.Sprintf("跨设备防复活：该待办存在删除墓碑，跳过重建「%s」", title), Engine: engine,
+			})
+			return false, false
+		}
+		freshOpen, freshRecentClosed := w.tasksForCID(ctx, meta.CID, meta.ConvName)
+		freshCandidates := make([]domain.Task, 0, len(freshOpen)+len(freshRecentClosed))
+		freshCandidates = append(freshCandidates, freshOpen...)
+		freshCandidates = append(freshCandidates, freshRecentClosed...)
+		if dupExisting, dupReason := sources.FindCrossDeviceDingTalkMatch(probeTask, freshCandidates); dupExisting != nil {
 			commitDone()
 			w.appendLog(domain.DingTalkIntakeLog{
 				Time: nowStr, Channel: ch, Sender: sender, Action: "skip",

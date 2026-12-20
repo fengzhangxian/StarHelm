@@ -82,6 +82,7 @@ type Options struct {
 	OnWidgetCreateBounds func(x, y, w, h int)
 	OnWidgetClosed       func()
 	OnBeforeExit       func() bool // lock-free check; returns true if quit can proceed immediately
+	OnSessionEnding    func()      // optional bounded synchronous flush invoked on OS shutdown/reboot/logoff (WM_ENDSESSION)
 }
 
 type queuedScreen struct {
@@ -196,6 +197,9 @@ type Controller struct {
 	mu               sync.Mutex
 	lastTrayTip      string
 	onBeforeExit     func() bool
+	onSessionEnding  func()
+	sessionEndOnce   sync.Once
+	removeSessionEnd func()
 	onVisRestored    func()
 }
 
@@ -1164,6 +1168,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	c.winFocused.Store(!opts.StartSilent)
 	c.mu.Lock()
 	c.onBeforeExit = opts.OnBeforeExit
+	c.onSessionEnding = opts.OnSessionEnding
 	c.mu.Unlock()
 	c.widgetMu.Lock()
 	c.widgetCfg = opts.Widget
@@ -1225,9 +1230,20 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		default:
 		}
 	})
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+	mygo.App.OnWillQuit(func(e *mygo.QuitEvent) {
 		if hk := c.hotkey.Swap(nil); hk != nil {
 			hk.Stop()
+		}
+		c.mu.Lock()
+		rmHook := c.removeSessionEnd
+		c.removeSessionEnd = nil
+		c.mu.Unlock()
+		if rmHook != nil {
+			rmHook()
+		}
+		if e != nil && e.SessionEnding {
+			c.quitting.Store(true)
+			c.triggerSessionEnd()
 		}
 		c.widgetTrusted.Store(false)
 		c.widgetDetailTrusted.Store(false)
@@ -1452,6 +1468,14 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		win.OnReadyToShow(showMain)
 
 		c.window.Store(win)
+		removeHook := installSessionEndHook(win.NativeHandle(), func() {
+			c.quitting.Store(true)
+			c.triggerSessionEnd()
+			c.ForceQuit()
+		})
+		c.mu.Lock()
+		c.removeSessionEnd = removeHook
+		c.mu.Unlock()
 		c.pageTrusted.Store(true)
 		if err := win.Page().LoadURL(frontendURL); err != nil {
 			c.pageTrusted.Store(false)
@@ -1497,6 +1521,20 @@ func (c *Controller) SetQuickCaptureHotkey(spec string) {
 		return
 	}
 	c.hotkey.Store(hk)
+}
+
+func (c *Controller) triggerSessionEnd() {
+	if c == nil {
+		return
+	}
+	c.sessionEndOnce.Do(func() {
+		c.mu.Lock()
+		fn := c.onSessionEnding
+		c.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	})
 }
 
 func createWindowSafe(opts mygo.WindowOptions) (win *mygo.Window, err error) {

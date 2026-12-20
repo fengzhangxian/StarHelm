@@ -69,7 +69,71 @@ func ParseTaskDueTimeAt(raw string, refNow time.Time) (time.Time, bool, bool) {
 		yr := inferYearNear(ref, t.Month(), t.Day())
 		return time.Date(yr, t.Month(), t.Day(), 23, 59, 0, 0, loc), false, true
 	}
+	// Support legacy persisted relative strings ("今日", "今日 23:59", "今天 14:30", "明日", "明天 18:00", "后天", "昨日", "昨天")
+	if t, hasClock, ok := parseLegacyRelativeDueAt(s, ref, loc); ok {
+		return t, hasClock, true
+	}
 	return time.Time{}, false, false
+}
+
+func isLegacyRelativeDue(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	for _, prefix := range []string{"今日", "今天", "today", "明日", "明天", "tomorrow", "后天", "昨日", "昨天", "yesterday"} {
+		if low == prefix || strings.HasPrefix(low, prefix+" ") || strings.HasPrefix(low, prefix+"\t") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseLegacyRelativeDueAt(s string, ref time.Time, loc *time.Location) (time.Time, bool, bool) {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return time.Time{}, false, false
+	}
+	relDays := []struct {
+		prefix string
+		delta  int
+	}{
+		{"今日", 0}, {"今天", 0}, {"today", 0},
+		{"明日", 1}, {"明天", 1}, {"tomorrow", 1},
+		{"后天", 2},
+		{"昨日", -1}, {"昨天", -1}, {"yesterday", -1},
+	}
+	for _, rd := range relDays {
+		if low == rd.prefix || strings.HasPrefix(low, rd.prefix+" ") || strings.HasPrefix(low, rd.prefix+"\t") {
+			day := ref.AddDate(0, 0, rd.delta)
+			rest := strings.TrimSpace(s[len(rd.prefix):])
+			if rest == "" {
+				return time.Date(day.Year(), day.Month(), day.Day(), 23, 59, 0, 0, loc), false, true
+			}
+			for _, layout := range []string{"15:04:05", "15:04"} {
+				if hm, err := time.ParseInLocation(layout, rest, loc); err == nil {
+					lt := time.Date(day.Year(), day.Month(), day.Day(), hm.Hour(), hm.Minute(), hm.Second(), 0, loc)
+					hasClock := !((lt.Hour() == 0 && lt.Minute() == 0 && lt.Second() == 0) || (lt.Hour() == 23 && lt.Minute() == 59))
+					return lt, hasClock, true
+				}
+			}
+		}
+	}
+	return time.Time{}, false, false
+}
+
+func parseTaskDueForTask(t domain.Task, now time.Time) (time.Time, bool, bool) {
+	loc := safeLoc(now.Location())
+	localNow := now.In(loc)
+	ref := localNow
+	if isLegacyRelativeDue(t.DueAt) && t.LastSyncedAt != nil && !t.LastSyncedAt.IsZero() {
+		syncedLocal := t.LastSyncedAt.In(loc)
+		startOfNowDay := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+		if syncedLocal.Before(startOfNowDay) {
+			ref = syncedLocal
+		}
+	}
+	return ParseTaskDueTimeAt(t.DueAt, ref)
 }
 
 func safeLoc(loc *time.Location) *time.Location {
@@ -144,7 +208,7 @@ func isTaskOverdueAt(t domain.Task, now time.Time) bool {
 	case domain.StatusDone, domain.StatusCancelled, domain.StatusArchived, domain.StatusShelved:
 		return false
 	}
-	dueAt, hasClock, ok := ParseTaskDueTimeAt(t.DueAt, now)
+	dueAt, hasClock, ok := parseTaskDueForTask(t, now)
 	if !ok {
 		return false
 	}
@@ -211,7 +275,7 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		case domain.StatusDone, domain.StatusCancelled, domain.StatusArchived, domain.StatusShelved:
 			continue
 		}
-		dueAt, hasClock, ok := ParseTaskDueTimeAt(t.DueAt, localNow)
+		dueAt, hasClock, ok := parseTaskDueForTask(t, localNow)
 		if !ok {
 			continue
 		}
