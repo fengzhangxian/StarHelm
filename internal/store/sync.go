@@ -620,11 +620,22 @@ func (s *Store) backfillTasksSyncKeyAndRuntime(ctx context.Context) error {
 		groups[desired] = indices
 	}
 
-	// Assign final unique sync_keys, record aliases for duplicates, and backfill task_local_runtime.
+	// Plan final unique sync_keys and duplicate aliases first, then apply in two phases
+	// (Phase 1: clear changing sync_keys to '' to release partial UNIQUE index slots;
+	//  Phase 2: write final unique sync_keys & aliases) so rank-0 rows can never collide with
+	//  rank-1 rows that already hold the same sync_key in an existing DB!
+	type plannedTaskUpdate struct {
+		idx      int
+		finalKey string
+		aliasOf  string
+		rank     int
+	}
+	var updates []plannedTaskUpdate
 	for desired, indices := range groups {
 		for rank, idx := range indices {
 			item := &all[idx]
 			finalKey := desired
+			aliasOf := ""
 			needTaskUpdate := item.syncKey != desired || item.task.SyncKey != desired
 			if rank > 0 {
 				// Duplicate row: allocate a unique alias key, record in task_aliases, and archive duplicate.
@@ -646,38 +657,66 @@ func (s *Store) backfillTasksSyncKeyAndRuntime(ctx context.Context) error {
 				}
 				usedKeys[aliasKey] = true
 				finalKey = aliasKey
-				hlc := FormatHistoricalHLC(item.task.UpdatedAt, uint16(rank), "migration")
-				if _, err := tx.ExecContext(ctx, `
-INSERT INTO task_aliases(alias_key, canonical_key, reason, hlc) VALUES(?, ?, ?, ?)
-ON CONFLICT(alias_key) DO UPDATE SET canonical_key = excluded.canonical_key, reason = excluded.reason, hlc = excluded.hlc
-`, aliasKey, desired, "migration_duplicate_sync_key", hlc); err != nil {
-					return fmt.Errorf("store: insert migration alias %s: %w", aliasKey, err)
-				}
+				aliasOf = desired
 				item.task.Status = domain.StatusArchived
 				needTaskUpdate = true
 			}
 			if needTaskUpdate {
-				item.task.SyncKey = finalKey
-				b, mErr := json.Marshal(item.task)
-				if mErr != nil {
-					return fmt.Errorf("store: marshal migrated task %s: %w", item.id, mErr)
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET sync_key = ?, status = ?, payload_json = ? WHERE id = ?`,
-					finalKey, string(item.task.Status), string(b), item.id); err != nil {
-					return fmt.Errorf("store: update task sync_key %s: %w", item.id, err)
-				}
+				updates = append(updates, plannedTaskUpdate{
+					idx:      idx,
+					finalKey: finalKey,
+					aliasOf:  aliasOf,
+					rank:     rank,
+				})
 			}
-			// Backfill task_local_runtime row (INSERT OR IGNORE so existing runtime data is preserved).
-			rtUpdated := item.updatedAt
-			if rtUpdated == "" {
-				rtUpdated = nowStr
+		}
+	}
+
+	// Phase 1: release existing sync_keys for any row whose sync_key is changing.
+	for _, u := range updates {
+		item := &all[u.idx]
+		if item.syncKey != "" && item.syncKey != u.finalKey {
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET sync_key = '' WHERE id = ?`, item.id); err != nil {
+				return fmt.Errorf("store: release task sync_key %s: %w", item.id, err)
 			}
+		}
+	}
+
+	// Phase 2: write final unique sync_keys and duplicate aliases.
+	for _, u := range updates {
+		item := &all[u.idx]
+		if u.aliasOf != "" {
+			hlc := FormatHistoricalHLC(item.task.UpdatedAt, uint16(u.rank), "migration")
 			if _, err := tx.ExecContext(ctx, `
+INSERT INTO task_aliases(alias_key, canonical_key, reason, hlc) VALUES(?, ?, ?, ?)
+ON CONFLICT(alias_key) DO UPDATE SET canonical_key = excluded.canonical_key, reason = excluded.reason, hlc = excluded.hlc
+`, u.finalKey, u.aliasOf, "migration_duplicate_sync_key", hlc); err != nil {
+				return fmt.Errorf("store: insert migration alias %s: %w", u.finalKey, err)
+			}
+		}
+		item.task.SyncKey = u.finalKey
+		b, mErr := json.Marshal(item.task)
+		if mErr != nil {
+			return fmt.Errorf("store: marshal migrated task %s: %w", item.id, mErr)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET sync_key = ?, status = ?, payload_json = ? WHERE id = ?`,
+			u.finalKey, string(item.task.Status), string(b), item.id); err != nil {
+			return fmt.Errorf("store: update task sync_key %s: %w", item.id, err)
+		}
+	}
+
+	// Phase 3: backfill task_local_runtime rows (INSERT OR IGNORE so existing runtime data is preserved).
+	for i := range all {
+		item := &all[i]
+		rtUpdated := item.updatedAt
+		if rtUpdated == "" {
+			rtUpdated = nowStr
+		}
+		if _, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO task_local_runtime(task_id, repo_path, workspace_path, session_id, orca_pane_key, orca_worktree_id, local_worktree_dirty, updated_at)
 VALUES(?, ?, ?, ?, ?, ?, 0, ?)
 `, item.id, item.task.RepoPath, item.task.WorkspacePath, item.task.SessionID, item.task.OrcaPaneKey, item.task.OrcaWorktreeID, rtUpdated); err != nil {
-				return fmt.Errorf("store: backfill task_local_runtime %s: %w", item.id, err)
-			}
+			return fmt.Errorf("store: backfill task_local_runtime %s: %w", item.id, err)
 		}
 	}
 	return tx.Commit()
