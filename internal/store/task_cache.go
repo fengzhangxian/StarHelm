@@ -610,6 +610,29 @@ func (s *Store) cacheClearSteps(taskID string) {
 	s.taskCacheMu.Unlock()
 }
 
+func (s *Store) cacheReplaceSteps(taskID string, steps []domain.StepEvent) {
+	if taskID == "" {
+		return
+	}
+	s.taskCacheMu.Lock()
+	s.taskCacheGen.Add(1)
+	if s.taskCache.loaded {
+		if s.taskCache.stepsByTask == nil {
+			s.taskCache.stepsByTask = make(map[string][]domain.StepEvent)
+		}
+		start := 0
+		if len(steps) > 120 {
+			start = len(steps) - 120
+		}
+		capped := make([]domain.StepEvent, 0, len(steps)-start)
+		for _, st := range steps[start:] {
+			capped = append(capped, capSnapshotStep(st))
+		}
+		s.taskCache.stepsByTask[taskID] = capped
+	}
+	s.taskCacheMu.Unlock()
+}
+
 func (s *Store) cachePutSnapshotSteps(gen uint64, loaded map[string][]domain.StepEvent) {
 	if len(loaded) == 0 {
 		return

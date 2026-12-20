@@ -20,20 +20,27 @@ import (
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sysutil"
+	"starhelm/internal/updater"
 
 	_ "modernc.org/sqlite"
 )
 
 // Prober performs non-blocking auto-detection of local agent CLIs, MCP endpoints, T3 Code DingTalk jobs, and git repos (§4.1).
 type Prober struct {
-	httpClient   *http.Client
-	agyModelsMu  sync.Mutex
-	agyModels    []string
+	httpClient         *http.Client
+	agyModelsMu        sync.Mutex
+	agyModels          []string
+	codexModelsMu      sync.Mutex
+	codexModelsCache   []string
+	codexModelsCachedAt time.Time
 }
 
 func New() *Prober {
 	return &Prober{
-		httpClient: &http.Client{Timeout: 3 * time.Second},
+		httpClient: &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: updater.NewProxyTransport(),
+		},
 	}
 }
 
@@ -74,6 +81,7 @@ var defaultDeepSeekHarnessModels = []string{
 // ProbeStations detects all built-in agent engines concurrently while strictly honoring manual overrides (§4.1 / J1-J2).
 func (p *Prober) ProbeStations(ctx context.Context, overrides map[domain.StationID]domain.StationOverride) []domain.StationProbe {
 	InvalidateHasNpmCache()
+	p.invalidateCodexModelsCache()
 	return p.probeStationsOpts(ctx, overrides, false)
 }
 
@@ -103,6 +111,7 @@ func (p *Prober) ProbeAllStations(ctx context.Context, cfg domain.AppSettings, f
 // ProbeSingleStation runs a targeted live probe for one station ID (used for on-demand self-healing before failing dispatch).
 func (p *Prober) ProbeSingleStation(ctx context.Context, cfg domain.AppSettings, id domain.StationID) (domain.StationProbe, bool) {
 	InvalidateHasNpmCache()
+	p.invalidateCodexModelsCache()
 	if id == domain.StationCloudAI {
 		return BuildCloudAIStationProbe(cfg), true
 	}
@@ -368,7 +377,6 @@ func (p *Prober) populateOrcaAgentModels(orcaProbe *domain.StationProbe, station
 		"claude":      {"sonnet", "opus", "haiku", "fable"},
 		"antigravity": cachedAgy,
 		"agy":         cachedAgy,
-		"codex":       discoverCodexModels(),
 		"cursor":      append([]string(nil), defaultCursorModels...),
 	}
 	readyByAgent := map[string]bool{}
@@ -396,6 +404,9 @@ func (p *Prober) populateOrcaAgentModels(orcaProbe *domain.StationProbe, station
 			}
 			readyByAgent["cursor"] = s.Ready
 		}
+	}
+	if len(modelsByAgent["codex"]) == 0 {
+		modelsByAgent["codex"] = p.cachedCodexModels()
 	}
 	if len(orcaProbe.SubAgents) == 0 {
 		fallbackOrder := []domain.SubAgentOption{
@@ -478,7 +489,7 @@ func (p *Prober) populateT3SubAgentsFromDir(ctx context.Context, t3Probe *domain
 			dbPath = cand
 		}
 	}
-	opts := discoverT3SubAgents(ctx, userDir, dbPath, stations, ov)
+	opts := discoverT3SubAgents(ctx, userDir, dbPath, stations, ov, p.cachedCodexModels)
 	t3Probe.SubAgents = opts
 
 	preferred := ""
@@ -547,7 +558,7 @@ func friendlyT3AgentName(id, driver, displayName string) string {
 	return id
 }
 
-func discoverT3SubAgents(ctx context.Context, userDir, dbPath string, stations []domain.StationProbe, ov *domain.StationOverride) []domain.SubAgentOption {
+func discoverT3SubAgents(ctx context.Context, userDir, dbPath string, stations []domain.StationProbe, ov *domain.StationOverride, codexModelsFn func() []string) []domain.SubAgentOption {
 	type instCfg struct {
 		Driver       string
 		DisplayName  string
@@ -700,7 +711,6 @@ func discoverT3SubAgents(ctx context.Context, userDir, dbPath string, stations [
 	fallbackByDriver := map[string][]string{
 		"claudeAgent": {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"},
 		"antigravity": append([]string(nil), defaultAgyModels...),
-		"codex":       discoverCodexModels(),
 	}
 	for _, s := range stations {
 		switch s.ID {
@@ -712,6 +722,13 @@ func discoverT3SubAgents(ctx context.Context, userDir, dbPath string, stations [
 			if len(s.AvailableModels) > 0 {
 				fallbackByDriver["codex"] = append([]string(nil), s.AvailableModels...)
 			}
+		}
+	}
+	if len(fallbackByDriver["codex"]) == 0 {
+		if codexModelsFn != nil {
+			fallbackByDriver["codex"] = codexModelsFn()
+		} else {
+			fallbackByDriver["codex"] = discoverCodexModels()
 		}
 	}
 
@@ -889,99 +906,158 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 				"/usr/local/bin/orca",
 			)
 		}
-		res := p.probeCLI(ctx, base, ov, candidates, []string{"--version"}, orcaHint)
-		if res.EffectivePath != "" {
-			// Check whether Orca runtime is reachable and fetch installed Orca sub-agents concurrently.
-			var (
-				stOut     string
-				stErr     error
-				agentsOut string
-				agentsErr error
-				orcaWG    sync.WaitGroup
-			)
-			orcaWG.Add(2)
-			go func() {
-				defer orcaWG.Done()
-				stCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				defer cancel()
-				stOut, stErr = runHiddenStdout(stCtx, res.EffectivePath, "status", "--json")
-			}()
-			go func() {
-				defer orcaWG.Done()
-				agCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				defer cancel()
-				agentsOut, agentsErr = runHiddenStdout(agCtx, res.EffectivePath, "agent", "installed", "--json")
-			}()
-			orcaWG.Wait()
-
-			agentsOut = strings.TrimPrefix(strings.TrimSpace(agentsOut), "\xef\xbb\xbf")
-			stOut = strings.TrimPrefix(strings.TrimSpace(stOut), "\xef\xbb\xbf")
-			if agentsErr == nil && agentsOut != "" {
-				var agResp struct {
-					OK     bool `json:"ok"`
-					Result struct {
-						Agents []struct {
-							ID      string `json:"id"`
-							Name    string `json:"name"`
-							Default bool   `json:"default"`
-						} `json:"agents"`
-					} `json:"result"`
-				}
-				if json.Unmarshal([]byte(agentsOut), &agResp) == nil && len(agResp.Result.Agents) > 0 {
-					seen := make(map[string]bool, len(agResp.Result.Agents))
-					for _, a := range agResp.Result.Agents {
-						aid := strings.TrimSpace(a.ID)
-						if aid == "" {
-							continue
-						}
-						key := strings.ToLower(aid)
-						if seen[key] {
-							continue
-						}
-						seen[key] = true
-						name := strings.TrimSpace(a.Name)
-						if name == "" {
-							name = aid
-						}
-						res.SubAgents = append(res.SubAgents, domain.SubAgentOption{
-							ID:      aid,
-							Name:    name,
-							Default: a.Default,
-						})
-					}
-				}
+		// Run `orca status --json` and `orca agent installed --json` directly in Wave 1 and read AppVersion from status;
+		// only fall back to `orca --version` when status does not report AppVersion!
+		res := base
+		detected := resolveExecutable(candidates)
+		res.DetectedPath = detected
+		effective := detected
+		if ov != nil && strings.TrimSpace(ov.CustomPath) != "" {
+			effective = strings.TrimSpace(ov.CustomPath)
+			res.Overridden = true
+		}
+		res.EffectivePath = effective
+		if effective == "" {
+			res.Ready = false
+			res.Reason = "未检测到可执行文件"
+			res.FixHint = orcaHint
+			return res
+		}
+		if _, statErr := os.Stat(effective); statErr != nil {
+			if _, lookErr := exec.LookPath(effective); lookErr != nil {
+				res.Ready = false
+				res.Reason = fmt.Sprintf("路径不可访问：%s", effective)
+				res.FixHint = "请检查手工覆写路径或恢复自动识别"
+				return res
 			}
+		}
 
-			var stResp struct {
+		var (
+			stOut     string
+			stErr     error
+			agentsOut string
+			agentsErr error
+			orcaWG    sync.WaitGroup
+		)
+		orcaWG.Add(2)
+		go func() {
+			defer orcaWG.Done()
+			stCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			stOut, stErr = runHiddenStdout(stCtx, res.EffectivePath, "status", "--json")
+		}()
+		go func() {
+			defer orcaWG.Done()
+			agCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			agentsOut, agentsErr = runHiddenStdout(agCtx, res.EffectivePath, "agent", "installed", "--json")
+		}()
+		orcaWG.Wait()
+
+		agentsOut = strings.TrimPrefix(strings.TrimSpace(agentsOut), "\xef\xbb\xbf")
+		stOut = strings.TrimPrefix(strings.TrimSpace(stOut), "\xef\xbb\xbf")
+		if agentsErr == nil && agentsOut != "" {
+			var agResp struct {
 				OK     bool `json:"ok"`
 				Result struct {
-					App struct {
-						Running bool `json:"running"`
-					} `json:"app"`
-					Runtime struct {
-						Reachable  bool   `json:"reachable"`
-						AppVersion string `json:"appVersion"`
-					} `json:"runtime"`
+					Agents []struct {
+						ID      string `json:"id"`
+						Name    string `json:"name"`
+						Default bool   `json:"default"`
+					} `json:"agents"`
 				} `json:"result"`
 			}
-			if stErr == nil && json.Unmarshal([]byte(stOut), &stResp) == nil &&
-				(stResp.OK || stResp.Result.Runtime.AppVersion != "" || stResp.Result.App.Running || stResp.Result.Runtime.Reachable) {
-				if !res.Ready {
-					if stResp.Result.Runtime.AppVersion != "" {
-						res.Version = "v" + strings.TrimPrefix(stResp.Result.Runtime.AppVersion, "v")
+			if json.Unmarshal([]byte(agentsOut), &agResp) == nil && len(agResp.Result.Agents) > 0 {
+				seen := make(map[string]bool, len(agResp.Result.Agents))
+				for _, a := range agResp.Result.Agents {
+					aid := strings.TrimSpace(a.ID)
+					if aid == "" {
+						continue
 					}
-					res.Ready = true
-					res.Reason = ""
-					res.FixHint = ""
+					key := strings.ToLower(aid)
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					name := strings.TrimSpace(a.Name)
+					if name == "" {
+						name = aid
+					}
+					res.SubAgents = append(res.SubAgents, domain.SubAgentOption{
+						ID:      aid,
+						Name:    name,
+						Default: a.Default,
+					})
 				}
-				if stResp.Result.App.Running && stResp.Result.Runtime.Reachable {
-					res.CapabilityNote = "Orca 运行时在线 · " + res.CapabilityNote
-				} else {
-					res.CapabilityNote = "Orca CLI 就绪（派发时自动拉起桌面端）· " + res.CapabilityNote
-				}
-			} else if res.Ready {
-				res.CapabilityNote = "Orca CLI 就绪（派发时自动拉起运行时）· " + res.CapabilityNote
 			}
+		}
+
+		var stResp struct {
+			OK     bool `json:"ok"`
+			Result struct {
+				App struct {
+					Running bool `json:"running"`
+				} `json:"app"`
+				Runtime struct {
+					Reachable  bool   `json:"reachable"`
+					AppVersion string `json:"appVersion"`
+				} `json:"runtime"`
+			} `json:"result"`
+		}
+		statusOK := stErr == nil && json.Unmarshal([]byte(stOut), &stResp) == nil &&
+			(stResp.OK || stResp.Result.Runtime.AppVersion != "" || stResp.Result.App.Running || stResp.Result.Runtime.Reachable)
+		if statusOK {
+			if stResp.Result.Runtime.AppVersion != "" {
+				res.Version = "v" + strings.TrimPrefix(stResp.Result.Runtime.AppVersion, "v")
+			}
+			res.Ready = true
+		}
+		if res.Version == "" {
+			// Fallback to `orca --version` only when status --json did not return AppVersion.
+			var vOut string
+			var vErr error
+			var timedOut bool
+			for attempt := 0; attempt < 2; attempt++ {
+				vCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				vOut, vErr = runHiddenCmd(vCtx, res.EffectivePath, "--version")
+				timedOut = vCtx.Err() == context.DeadlineExceeded
+				cancel()
+				if vErr == nil {
+					break
+				}
+				if attempt == 0 && (timedOut || strings.TrimSpace(vOut) == "") {
+					time.Sleep(150 * time.Millisecond)
+					continue
+				}
+				break
+			}
+			if vErr == nil {
+				if m := semverRe.FindString(vOut); m != "" {
+					res.Version = "v" + m
+				} else {
+					res.Version = strings.TrimSpace(firstLine(vOut))
+				}
+				res.Ready = true
+			} else if !res.Ready {
+				if timedOut {
+					res.Reason = "版本探测超时（>12s，可点击「重新检测」重试）"
+				} else if detail := firstLine(vOut); detail != "" {
+					res.Reason = fmt.Sprintf("版本探测失败：%v（%s）", vErr, detail)
+				} else {
+					res.Reason = fmt.Sprintf("版本探测失败：%v", vErr)
+				}
+				res.FixHint = orcaHint
+				return res
+			}
+		}
+		if statusOK {
+			if stResp.Result.App.Running && stResp.Result.Runtime.Reachable {
+				res.CapabilityNote = "Orca 运行时在线 · " + res.CapabilityNote
+			} else {
+				res.CapabilityNote = "Orca CLI 就绪（派发时自动拉起桌面端）· " + res.CapabilityNote
+			}
+		} else if res.Ready {
+			res.CapabilityNote = "Orca CLI 就绪（派发时自动拉起运行时）· " + res.CapabilityNote
 		}
 		return res
 
@@ -1065,7 +1141,7 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 		base.SupportsHardDeny = false
 		base.SupportsNativePTY = true
 		base.SupportedModes = []string{"pty", "stream"}
-		base.AvailableModels = discoverCodexModels()
+		base.AvailableModels = p.cachedCodexModels()
 		bundledCLI, desktopReady, desktopPath := ResolveCodexDesktopCLI()
 		base.DesktopReady = desktopReady
 		base.DesktopPath = desktopPath
@@ -1207,6 +1283,95 @@ func (p *Prober) probeOneStation(ctx context.Context, id domain.StationID, ov *d
 	}
 	base.Reason = "未知工位类型"
 	return base
+}
+
+func (p *Prober) invalidateCodexModelsCache() {
+	if p == nil {
+		return
+	}
+	p.codexModelsMu.Lock()
+	p.codexModelsCachedAt = time.Time{}
+	p.codexModelsCache = nil
+	p.codexModelsMu.Unlock()
+}
+
+func (p *Prober) cachedCodexModels() []string {
+	const ttl = 3 * time.Second
+	if p != nil {
+		p.codexModelsMu.Lock()
+		if !p.codexModelsCachedAt.IsZero() && time.Since(p.codexModelsCachedAt) < ttl && len(p.codexModelsCache) > 0 {
+			cp := append([]string(nil), p.codexModelsCache...)
+			p.codexModelsMu.Unlock()
+			return cp
+		}
+		p.codexModelsMu.Unlock()
+	}
+	models := discoverCodexModels()
+	if p != nil {
+		p.codexModelsMu.Lock()
+		p.codexModelsCache = append([]string(nil), models...)
+		p.codexModelsCachedAt = time.Now()
+		p.codexModelsMu.Unlock()
+	}
+	return models
+}
+
+// compareNumericVersionStrings compares two version-bearing strings (such as MSIX package names
+// or Cursor version directory names) using numeric-segment order so "1.10.0" > "1.9.9" and
+// "2026.10.1" > "2026.9.1".
+func compareNumericVersionStrings(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da := a[ia] >= '0' && a[ia] <= '9'
+		db := b[ib] >= '0' && b[ib] <= '9'
+		if da && db {
+			ja := ia
+			for ja < len(a) && a[ja] >= '0' && a[ja] <= '9' {
+				ja++
+			}
+			jb := ib
+			for jb < len(b) && b[jb] >= '0' && b[jb] <= '9' {
+				jb++
+			}
+			na := strings.TrimLeft(a[ia:ja], "0")
+			nb := strings.TrimLeft(b[ib:jb], "0")
+			if len(na) != len(nb) {
+				if len(na) > len(nb) {
+					return 1
+				}
+				return -1
+			}
+			if na != nb {
+				if na > nb {
+					return 1
+				}
+				return -1
+			}
+			ia, ib = ja, jb
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] > b[ib] {
+				return 1
+			}
+			return -1
+		}
+		ia++
+		ib++
+	}
+	if ia < len(a) {
+		return 1
+	}
+	if ib < len(b) {
+		return -1
+	}
+	return 0
+}
+
+func sortVersionsDesc(items []string) {
+	sort.Slice(items, func(i, j int) bool {
+		return compareNumericVersionStrings(items[i], items[j]) > 0
+	})
 }
 
 func discoverCodexModels() []string {
@@ -1531,61 +1696,8 @@ func (p *Prober) probeT3Code(ctx context.Context, base domain.StationProbe, ov *
 		if err == nil && len(jobs) > 0 {
 			base.Version = fmt.Sprintf("%s · %d 定时任务", verStr, len(jobs))
 		}
-		if mods := discoverT3Models(ctx, dbPath); len(mods) > 0 {
-			base.AvailableModels = mods
-		}
 	}
 	return base
-}
-
-// discoverT3Models reads distinct real model slugs recently used in T3 Code Desktop so the UI
-// dropdown offers valid T3 provider models instead of incompatible hardcoded aliases.
-func discoverT3Models(ctx context.Context, dbPath string) []string {
-	uriPath := filepath.ToSlash(dbPath)
-	if !strings.HasPrefix(uriPath, "/") {
-		uriPath = "/" + uriPath
-	}
-	u := &url.URL{Scheme: "file", Path: uriPath}
-	q := url.Values{}
-	q.Set("mode", "ro")
-	q.Add("_pragma", "busy_timeout(1500)")
-	u.RawQuery = q.Encode()
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return nil
-	}
-	defer db.Close()
-	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	rows, err := db.QueryContext(qCtx, `SELECT payload_json FROM orchestration_v2_projection_threads WHERE payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 40`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	seen := make(map[string]bool)
-	var out []string
-	for rows.Next() {
-		var pj string
-		if rows.Scan(&pj) != nil || pj == "" {
-			continue
-		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(pj), &obj) != nil {
-			continue
-		}
-		m, _ := obj["model"].(string)
-		if m == "" {
-			if sel, ok := obj["modelSelection"].(map[string]any); ok {
-				m, _ = sel["model"].(string)
-			}
-		}
-		m = strings.TrimSpace(m)
-		if m != "" && !seen[m] {
-			seen[m] = true
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 // ReadT3DingTalkHealth reads the existing DingTalk→Dida scheduled tasks from T3 Code SQLite in safe read-only mode (§1.2 / §4.1).
@@ -1644,16 +1756,18 @@ LIMIT 20`)
 
 // ProbeSources inspects local MCP config files & endpoints for Dida365, Yunxiao, and DingTalk-via-T3 without printing secrets (§4.1 / §4.9).
 func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]domain.SourceStatus, []domain.DingTalkJobHealth) {
-	detectedDidaURL, detectedYunxiaoURL := DiscoverLocalMCPEndpoints()
 	didaURL := strings.TrimSpace(cfg.DidaEndpoint)
-	if didaURL == "" {
-		didaURL = detectedDidaURL
-	}
 	yxURL := strings.TrimSpace(cfg.YunxiaoEndpoint)
-	if yxURL == "" {
-		if strings.TrimSpace(cfg.YunxiaoToken) != "" {
-			yxURL = domain.OfficialYunxiaoMCPEndpoint
-		} else {
+	if yxURL == "" && strings.TrimSpace(cfg.YunxiaoToken) != "" {
+		yxURL = domain.OfficialYunxiaoMCPEndpoint
+	}
+	// Skip re-parsing local ~/.gemini/config/mcp_config.json and ~/.claude.json when both endpoints are already configured.
+	if didaURL == "" || yxURL == "" {
+		detectedDidaURL, detectedYunxiaoURL := DiscoverLocalMCPEndpoints()
+		if didaURL == "" {
+			didaURL = detectedDidaURL
+		}
+		if yxURL == "" {
 			yxURL = detectedYunxiaoURL
 		}
 	}
@@ -1661,138 +1775,150 @@ func (p *Prober) ProbeSources(ctx context.Context, cfg domain.AppSettings) ([]do
 	yxIsOfficial := strings.HasPrefix(yxLow, "https://openapi-rdc.aliyuncs.com/ai/mcp") ||
 		(strings.Contains(yxLow, ".devops.aliyuncs.com/ai/mcp") && strings.HasPrefix(yxLow, "https://"))
 
-	var sources []domain.SourceStatus
+	sources := make([]domain.SourceStatus, 3)
+	var jobs []domain.DingTalkJobHealth
+	var wg sync.WaitGroup
+	wg.Add(3)
 
 	// 1. Yunxiao via official hosted MCP (PAT) or custom/local MCP gateway (skipped cleanly when disabled or unconfigured)
-	yx := domain.SourceStatus{ID: "yunxiao", Name: "云效工作项", Endpoint: yxURL}
-	if !cfg.EffectiveFeatures().YunxiaoSource {
-		yx.Unconfigured = true
-		yx.Detail = "当前模式已关闭云效同步"
-	} else if yxURL == "" {
-		yx.Unconfigured = true
-		yx.Detail = "未接入（可选，可在「设置 → 云效」打开浏览器获取个人访问令牌粘贴直连）"
-	} else if yxIsOfficial && strings.TrimSpace(cfg.YunxiaoToken) == "" {
-		yx.Unconfigured = true
-		yx.Detail = "尚未填写个人访问令牌，可在「设置 → 云效」一键打开浏览器获取后粘贴"
-	} else {
-		yxExtraHdr := ""
-		if tok := strings.TrimSpace(cfg.YunxiaoToken); tok != "" {
-			yxExtraHdr = "X-Yunxiao-Token: " + tok
-		}
-		if err := p.pingMCP(ctx, yxURL, cfg.YunxiaoToken, yxExtraHdr); err != nil {
-			errLow := strings.ToLower(err.Error())
-			if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "forbidden") {
-				yx.Reason = "云效个人访问令牌无效或已过期，请在「设置 → 云效」重新获取并粘贴令牌"
+	go func() {
+		defer wg.Done()
+		yx := domain.SourceStatus{ID: "yunxiao", Name: "云效工作项", Endpoint: yxURL}
+		if !cfg.EffectiveFeatures().YunxiaoSource {
+			yx.Unconfigured = true
+			yx.Detail = "当前模式已关闭云效同步"
+		} else if yxURL == "" {
+			yx.Unconfigured = true
+			yx.Detail = "未接入（可选，可在「设置 → 云效」打开浏览器获取个人访问令牌粘贴直连）"
+		} else if yxIsOfficial && strings.TrimSpace(cfg.YunxiaoToken) == "" {
+			yx.Unconfigured = true
+			yx.Detail = "尚未填写个人访问令牌，可在「设置 → 云效」一键打开浏览器获取后粘贴"
+		} else {
+			yxExtraHdr := ""
+			if tok := strings.TrimSpace(cfg.YunxiaoToken); tok != "" {
+				yxExtraHdr = "X-Yunxiao-Token: " + tok
+			}
+			if err := p.pingMCP(ctx, yxURL, cfg.YunxiaoToken, yxExtraHdr); err != nil {
+				errLow := strings.ToLower(err.Error())
+				if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "forbidden") {
+					yx.Reason = "云效个人访问令牌无效或已过期，请在「设置 → 云效」重新获取并粘贴令牌"
+				} else {
+					yx.Reason = fmt.Sprintf("云效连接未就绪：%v", err)
+				}
+				yx.LastError = err.Error()
 			} else {
-				yx.Reason = fmt.Sprintf("云效连接未就绪：%v", err)
-			}
-			yx.LastError = err.Error()
-		} else {
-			yx.Ready = true
-			if yxIsOfficial {
-				yx.Detail = "云效官方 MCP 连通正常（个人访问令牌直连）"
-			} else {
-				yx.Detail = "云效 MCP 网关连通正常"
-			}
-		}
-	}
-	sources = append(sources, yx)
-
-	// 2. Dida365
-	dida := domain.SourceStatus{ID: "dida365", Name: "滴答清单", Endpoint: didaURL}
-	if !cfg.EffectiveFeatures().Dida365 {
-		dida.Unconfigured = true
-		dida.Detail = "当前模式已关闭滴答清单同步（可选插件）"
-	} else if didaURL == "" {
-		dida.Unconfigured = true
-		dida.Detail = "未接入（可选，可在「设置 → 滴答清单」按需开启）"
-	} else if strings.TrimSpace(cfg.DidaToken) == "" && strings.TrimSpace(cfg.DidaMCPHeaders) == "" && strings.HasPrefix(didaURL, "https://mcp.dida365.com") {
-		dida.Ready = false
-		dida.Unconfigured = true
-		dida.Detail = "未接入（可选，可在「设置 → 滴答清单」一键浏览器授权或填入令牌）"
-	} else if err := p.pingMCP(ctx, didaURL, cfg.DidaToken, cfg.DidaMCPHeaders); err != nil {
-		errLow := strings.ToLower(err.Error())
-		if strings.Contains(errLow, "429") || strings.Contains(errLow, "rate_limit") || strings.Contains(errLow, "rate limit") || strings.Contains(errLow, "too many requests") {
-			dida.RateLimited = true
-			dida.Reason = "滴答清单触发接口限流冷却中（令牌正常，无需重新授权，请稍后自动恢复）"
-		} else if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "token") {
-			dida.Reason = "滴答授权令牌已失效或过期，请重新点击「浏览器一键授权登录滴答清单」"
-		} else {
-			dida.Reason = fmt.Sprintf("滴答清单连接未就绪：%v", err)
-		}
-		dida.LastError = err.Error()
-	} else {
-		dida.Ready = true
-		dida.Detail = "滴答清单 MCP 连通正常"
-	}
-	sources = append(sources, dida)
-
-	// 3. DingTalk pipeline health (native StarHelm dws listener | legacy T3 Code | optional direct MCP)
-	var jobs []domain.DingTalkJobHealth
-	dt := domain.SourceStatus{ID: "dingtalk_t3", Name: "钉钉消息直收"}
-	if cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws" {
-		customPath := strings.TrimSpace(cfg.DWSPath)
-		dwsBin := ""
-		if customPath != "" {
-			if sysutil.IsExecutableFile(customPath) {
-				dwsBin = customPath
-			}
-		} else {
-			dwsBin = sysutil.FindDWSBinary("")
-		}
-		if dwsBin == "" {
-			dt.Ready = false
-			if customPath != "" {
-				dt.Reason = "配置的 dws 路径无效或文件不存在：" + customPath
-			} else {
-				dt.Unconfigured = true
-				dt.Detail = "未接入（可选，如需直收钉钉消息可在「设置 → 钉钉」一键安装）"
-			}
-		} else {
-			dt.Ready = true
-			dt.Endpoint = dwsBin
-			dt.Detail = "星舵内置 dws 实时监听 + 智能体判定已就绪"
-		}
-	} else if cfg.DingTalkMode == "mcp" && strings.TrimSpace(cfg.DingTalkMCPEndpoint) != "" {
-		dt.Name = "钉钉 MCP 直连"
-		dt.Endpoint = strings.TrimSpace(cfg.DingTalkMCPEndpoint)
-		if pErr := p.pingMCP(ctx, dt.Endpoint, cfg.DingTalkToken, ""); pErr != nil {
-			dt.Ready = false
-			dt.Reason = fmt.Sprintf("钉钉 MCP 未就绪：%v", pErr)
-			dt.LastError = pErr.Error()
-		} else {
-			dt.Ready = true
-			dt.Detail = "直连钉钉 MCP 连通正常"
-		}
-	} else {
-		dt.Name = "钉钉→滴答（T3）"
-		var err error
-		jobs, err = ReadT3DingTalkHealth(cfg.T3DBPath)
-		if err != nil {
-			dt.Ready = false
-			dt.Reason = fmt.Sprintf("未读取到 T3 Code 定时任务库：%v", err)
-		} else if len(jobs) == 0 {
-			dt.Ready = false
-			dt.Reason = "T3 Code 中未发现定时同步任务"
-		} else {
-			allOK := true
-			totalRuns := 0
-			for _, j := range jobs {
-				totalRuns += j.RunCount
-				if !j.Enabled || (j.LastRunStatus != "" && j.LastRunStatus != "succeeded") {
-					allOK = false
+				yx.Ready = true
+				if yxIsOfficial {
+					yx.Detail = "云效官方 MCP 连通正常（个人访问令牌直连）"
+				} else {
+					yx.Detail = "云效 MCP 网关连通正常"
 				}
 			}
-			dt.Ready = allOK
-			dt.ItemCount = len(jobs)
-			dt.Detail = fmt.Sprintf("已复用 %d 条 T3 定时任务（累计成功 %d 次）", len(jobs), totalRuns)
-			if !allOK {
-				dt.Reason = "部分定时任务未启用或最近一次执行异常"
+		}
+		sources[0] = yx
+	}()
+
+	// 2. Dida365
+	go func() {
+		defer wg.Done()
+		dida := domain.SourceStatus{ID: "dida365", Name: "滴答清单", Endpoint: didaURL}
+		if !cfg.EffectiveFeatures().Dida365 {
+			dida.Unconfigured = true
+			dida.Detail = "当前模式已关闭滴答清单同步（可选插件）"
+		} else if didaURL == "" {
+			dida.Unconfigured = true
+			dida.Detail = "未接入（可选，可在「设置 → 滴答清单」按需开启）"
+		} else if strings.TrimSpace(cfg.DidaToken) == "" && strings.TrimSpace(cfg.DidaMCPHeaders) == "" && strings.HasPrefix(didaURL, "https://mcp.dida365.com") {
+			dida.Ready = false
+			dida.Unconfigured = true
+			dida.Detail = "未接入（可选，可在「设置 → 滴答清单」一键浏览器授权或填入令牌）"
+		} else if err := p.pingMCP(ctx, didaURL, cfg.DidaToken, cfg.DidaMCPHeaders); err != nil {
+			errLow := strings.ToLower(err.Error())
+			if strings.Contains(errLow, "429") || strings.Contains(errLow, "rate_limit") || strings.Contains(errLow, "rate limit") || strings.Contains(errLow, "too many requests") {
+				dida.RateLimited = true
+				dida.Reason = "滴答清单触发接口限流冷却中（令牌正常，无需重新授权，请稍后自动恢复）"
+			} else if strings.Contains(errLow, "401") || strings.Contains(errLow, "403") || strings.Contains(errLow, "unauthorized") || strings.Contains(errLow, "token") {
+				dida.Reason = "滴答授权令牌已失效或过期，请重新点击「浏览器一键授权登录滴答清单」"
+			} else {
+				dida.Reason = fmt.Sprintf("滴答清单连接未就绪：%v", err)
+			}
+			dida.LastError = err.Error()
+		} else {
+			dida.Ready = true
+			dida.Detail = "滴答清单 MCP 连通正常"
+		}
+		sources[1] = dida
+	}()
+
+	// 3. DingTalk pipeline health (native StarHelm dws listener | legacy T3 Code | optional direct MCP)
+	go func() {
+		defer wg.Done()
+		dt := domain.SourceStatus{ID: "dingtalk_t3", Name: "钉钉消息直收"}
+		if cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws" {
+			customPath := strings.TrimSpace(cfg.DWSPath)
+			dwsBin := ""
+			if customPath != "" {
+				if sysutil.IsExecutableFile(customPath) {
+					dwsBin = customPath
+				}
+			} else {
+				dwsBin = sysutil.FindDWSBinary("")
+			}
+			if dwsBin == "" {
+				dt.Ready = false
+				if customPath != "" {
+					dt.Reason = "配置的 dws 路径无效或文件不存在：" + customPath
+				} else {
+					dt.Unconfigured = true
+					dt.Detail = "未接入（可选，如需直收钉钉消息可在「设置 → 钉钉」一键安装）"
+				}
+			} else {
+				dt.Ready = true
+				dt.Endpoint = dwsBin
+				dt.Detail = "星舵内置 dws 实时监听 + 智能体判定已就绪"
+			}
+		} else if cfg.DingTalkMode == "mcp" && strings.TrimSpace(cfg.DingTalkMCPEndpoint) != "" {
+			dt.Name = "钉钉 MCP 直连"
+			dt.Endpoint = strings.TrimSpace(cfg.DingTalkMCPEndpoint)
+			if pErr := p.pingMCP(ctx, dt.Endpoint, cfg.DingTalkToken, ""); pErr != nil {
+				dt.Ready = false
+				dt.Reason = fmt.Sprintf("钉钉 MCP 未就绪：%v", pErr)
+				dt.LastError = pErr.Error()
+			} else {
+				dt.Ready = true
+				dt.Detail = "直连钉钉 MCP 连通正常"
+			}
+		} else {
+			dt.Name = "钉钉→滴答（T3）"
+			var err error
+			jobs, err = ReadT3DingTalkHealth(cfg.T3DBPath)
+			if err != nil {
+				dt.Ready = false
+				dt.Reason = fmt.Sprintf("未读取到 T3 Code 定时任务库：%v", err)
+			} else if len(jobs) == 0 {
+				dt.Ready = false
+				dt.Reason = "T3 Code 中未发现定时同步任务"
+			} else {
+				allOK := true
+				totalRuns := 0
+				for _, j := range jobs {
+					totalRuns += j.RunCount
+					if !j.Enabled || (j.LastRunStatus != "" && j.LastRunStatus != "succeeded") {
+						allOK = false
+					}
+				}
+				dt.Ready = allOK
+				dt.ItemCount = len(jobs)
+				dt.Detail = fmt.Sprintf("已复用 %d 条 T3 定时任务（累计成功 %d 次）", len(jobs), totalRuns)
+				if !allOK {
+					dt.Reason = "部分定时任务未启用或最近一次执行异常"
+				}
 			}
 		}
-	}
-	sources = append(sources, dt)
+		sources[2] = dt
+	}()
 
+	wg.Wait()
 	return sources, jobs
 }
 

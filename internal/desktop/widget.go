@@ -84,6 +84,12 @@ func shouldForwardEventToWidget(ev string) bool {
 }
 
 func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
+	primary := mygo.Screen.PrimaryDisplay()
+	displays := mygo.Screen.Displays()
+	return clampWidgetBoundsAgainstDisplays(x, y, w, h, hasBounds, primary, displays)
+}
+
+func clampWidgetBoundsAgainstDisplays(x, y, w, h int, hasBounds bool, primary mygo.Display, displays []mygo.Display) (int, int, int, int) {
 	if w < 300 {
 		w = 380
 	} else if w > 2400 {
@@ -94,7 +100,6 @@ func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
 	} else if h > 1800 {
 		h = 1800
 	}
-	primary := mygo.Screen.PrimaryDisplay()
 	wa := primary.WorkArea
 	if wa.Width <= 0 || wa.Height <= 0 {
 		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
@@ -114,7 +119,6 @@ func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
 		return defX, defY, w, h
 	}
 
-	displays := mygo.Screen.Displays()
 	if len(displays) == 0 {
 		displays = []mygo.Display{primary}
 	}
@@ -128,6 +132,10 @@ func clampWidgetBoundsDIP(x, y, w, h int, hasBounds bool) (int, int, int, int) {
 		ix2 := minInt(x+w, a.X+a.Width)
 		iy2 := minInt(y+h, a.Y+a.Height)
 		if ix2-ix1 >= 80 && iy2-iy1 >= 60 {
+			// Ensure top drag handle can never escape above the monitor work-area top edge.
+			if y < a.Y {
+				y = a.Y
+			}
 			return x, y, w, h
 		}
 	}
@@ -487,6 +495,9 @@ func (c *Controller) ensureWidgetDetailWindowMain(initialBounds mygo.Rectangle, 
 		c.widgetMu.Unlock()
 	})
 
+	c.widgetMu.Lock()
+	c.widgetDetailReady = false
+	c.widgetMu.Unlock()
 	c.widgetDetailWin.Store(wd)
 	c.widgetDetailTrusted.Store(true)
 	if err := wd.Page().LoadURL(widgetDetailFrontendURL); err != nil {
@@ -560,6 +571,9 @@ func (c *Controller) OpenWidgetDetail(taskID string, drawerW int) string {
 			sideCh <- side
 			return
 		}
+		c.widgetMu.Lock()
+		ready = c.widgetDetailReady
+		c.widgetMu.Unlock()
 		if !wasOpen || wd.Bounds() != target {
 			wd.SetBounds(target)
 		}
@@ -809,6 +823,9 @@ func (c *Controller) ensureWidgetCreateWindowMain(bounds mygo.Rectangle) *mygo.W
 		c.widgetMu.Unlock()
 	})
 
+	c.widgetMu.Lock()
+	c.widgetCreateReady = false
+	c.widgetMu.Unlock()
 	c.widgetCreateWin.Store(wc)
 	c.widgetCreateTrusted.Store(true)
 	if err := wc.Page().LoadURL(widgetCreateFrontendURL); err != nil {
@@ -844,6 +861,9 @@ func (c *Controller) OpenWidgetCreate(payload map[string]any) {
 		if wc == nil || wc.IsDestroyed() {
 			return
 		}
+		c.widgetMu.Lock()
+		ready = c.widgetCreateReady
+		c.widgetMu.Unlock()
 		if !wasOpen {
 			wc.SetBounds(bounds)
 		}
@@ -908,7 +928,7 @@ func (c *Controller) CloseWidgetCreate() {
 
 // ToggleWidgetCreateMaximize switches the centered New Task window between generous 88% screen size and restored bounds.
 func (c *Controller) ToggleWidgetCreateMaximize() bool {
-	if c == nil {
+	if c == nil || c.quitting.Load() {
 		return false
 	}
 	done := make(chan bool, 1)
@@ -948,7 +968,12 @@ func (c *Controller) ToggleWidgetCreateMaximize() bool {
 			done <- false
 		}
 	})
-	return <-done
+	select {
+	case v := <-done:
+		return v
+	case <-time.After(3 * time.Second):
+		return false
+	}
 }
 
 // computeLightboxBounds centers a generous full-size image viewer (86% of active monitor work area).
@@ -1029,11 +1054,17 @@ func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo
 		c.widgetMu.Lock()
 		c.widgetLightboxReady = true
 		open := c.widgetLightboxOpen
-		payload := c.widgetLightboxPayload
 		c.widgetMu.Unlock()
-		if open && payload != nil && !wl.IsDestroyed() {
+		if open && !wl.IsDestroyed() {
 			mygo.RunOnMain(func() {
-				if wl.IsDestroyed() {
+				if wl.IsDestroyed() || c.quitting.Load() {
+					return
+				}
+				c.widgetMu.Lock()
+				stillOpen := c.widgetLightboxOpen
+				payload := c.widgetLightboxPayload
+				c.widgetMu.Unlock()
+				if !stillOpen || payload == nil {
 					return
 				}
 				wl.Show()
@@ -1057,6 +1088,9 @@ func (c *Controller) ensureWidgetLightboxWindowMain(bounds mygo.Rectangle) *mygo
 		c.widgetMu.Unlock()
 	})
 
+	c.widgetMu.Lock()
+	c.widgetLightboxReady = false
+	c.widgetMu.Unlock()
 	c.widgetLightboxWin.Store(wl)
 	c.widgetLightboxTrusted.Store(true)
 	if err := wl.Page().LoadURL(widgetLightboxFrontendURL); err != nil {
@@ -1089,6 +1123,9 @@ func (c *Controller) OpenWidgetLightbox(payload map[string]any) {
 		if wl == nil || wl.IsDestroyed() {
 			return
 		}
+		c.widgetMu.Lock()
+		ready = c.widgetLightboxReady
+		c.widgetMu.Unlock()
 		if !wasOpen {
 			wl.SetBounds(bounds)
 		}
@@ -1369,11 +1406,7 @@ func (c *Controller) EmitWidgetEvent(event string, payload any) {
 	if ww == nil || ww.IsDestroyed() || !c.widgetTrusted.Load() {
 		return
 	}
-	mygo.RunOnMain(func() {
-		if !ww.IsDestroyed() && c.widgetTrusted.Load() {
-			_ = appEvent.Emit(ww, AppEventPayload{Event: event, Payload: payload})
-		}
-	})
+	_ = appEvent.Emit(ww, AppEventPayload{Event: event, Payload: payload})
 }
 
 func (c *Controller) startWidgetDispatchDragTracker(gen uint64, stopCh chan struct{}) {
@@ -1445,7 +1478,7 @@ func (c *Controller) startWidgetDispatchDragTracker(gen uint64, stopCh chan stru
 			c.widgetMu.Unlock()
 			if moved {
 				wdp := c.widgetDispatchWin.Load()
-				if wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() {
+				if wdp != nil && !wdp.IsDestroyed() && c.widgetDispatchTrusted.Load() && c.widgetDispatchOpenFlag.Load() && c.widgetDispatchDragGen.Load() == gen {
 					p := map[string]any{
 						"inside":    inWin,
 						"inDockBox": inDockBox,
@@ -1453,11 +1486,7 @@ func (c *Controller) startWidgetDispatchDragTracker(gen uint64, stopCh chan stru
 						"v":         v,
 						"stationId": stID,
 					}
-					mygo.RunOnMain(func() {
-						if !wdp.IsDestroyed() && c.widgetDispatchOpenFlag.Load() && c.widgetDispatchDragGen.Load() == gen {
-							_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-hover", Payload: p})
-						}
-					})
+					_ = appEvent.Emit(wdp, AppEventPayload{Event: "widget:dispatch-hover", Payload: p})
 				}
 			}
 		}
@@ -1564,6 +1593,9 @@ func (c *Controller) OpenWidgetDispatch(seq uint64, payload map[string]any, stat
 			return
 		}
 		wdp.SetBounds(bounds)
+		c.widgetMu.Lock()
+		ready = c.widgetDispatchReady
+		c.widgetMu.Unlock()
 		if ready {
 			showWidgetDispatchNative(wdp, noActivate)
 			rc, ok := getWindowPhysicalRectMain(wdp)
@@ -2230,8 +2262,12 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 				c.widgetDispatchStopCh = nil
 			}
 			c.widgetCreateOpen = false
+			c.widgetCreateReady = false
+			c.widgetCreateMax = false
 			c.widgetCreatePayload = nil
 			c.widgetLightboxOpen = false
+			c.widgetLightboxReady = false
+			c.widgetLightboxMax = false
 			c.widgetLightboxPayload = nil
 			c.widgetDetailOpen = false
 			c.widgetDetailOpenFlag.Store(false)
@@ -2241,6 +2277,22 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 			c.widgetModalExtraW = 0
 			c.widgetModalExtraH = 0
 			c.widgetModalSide = ""
+			if c.widgetBoundTmr != nil {
+				c.widgetBoundTmr.Stop()
+				c.widgetBoundTmr = nil
+			}
+			if c.widgetDetailBoundTmr != nil {
+				c.widgetDetailBoundTmr.Stop()
+				c.widgetDetailBoundTmr = nil
+			}
+			if c.widgetCreateBoundTmr != nil {
+				c.widgetCreateBoundTmr.Stop()
+				c.widgetCreateBoundTmr = nil
+			}
+			if c.widgetDetailTmr != nil {
+				c.widgetDetailTmr.Stop()
+				c.widgetDetailTmr = nil
+			}
 			cb := c.onWidgetClosed
 			c.widgetMu.Unlock()
 			if !c.quitting.Load() && cb != nil {
@@ -2275,28 +2327,8 @@ func (c *Controller) OpenWidget(opts WidgetOptions) {
 						cx, cy, cw, ch := clampWidgetBoundsDIP(cur.X, cur.Y, cur.Width, cur.Height, true)
 						ww.SetBounds(mygo.Rectangle{X: cx, Y: cy, Width: cw, Height: ch})
 					}
-
-					// Pre-warm hidden companion detail window shortly after main widget appears
-					// so the very first task click opens instantaneously with silky zero-jitter animation!
-					time.AfterFunc(450*time.Millisecond, func() {
-						if c.quitting.Load() {
-							return
-						}
-						mygo.RunOnMain(func() {
-							mw := c.widgetWin.Load()
-							if mw == nil || mw.IsDestroyed() {
-								return
-							}
-							c.widgetMu.Lock()
-							latest := c.widgetCfg
-							c.widgetMu.Unlock()
-							dockRect, _ := computeDockedDetailBounds(mw.Bounds(), latest.DrawerWidth, "")
-							c.ensureWidgetDetailWindowMain(dockRect, latest)
-							createRect, _ := c.computeCreateBounds()
-							c.ensureWidgetCreateWindowMain(createRect)
-							c.ensureWidgetDispatchWindowMain(c.computeDispatchBounds(4, false))
-						})
-					})
+					// Companion detail / create / dispatch windows are created lazily on first open
+					// to save 100-200 MB of WebView2 RAM and avoid cold-boot UI stalls.
 				})
 			})
 		}
@@ -2327,9 +2359,11 @@ func (c *Controller) CloseWidget() {
 	c.widgetDetailReady = false
 	c.widgetDetailTaskID = ""
 	c.widgetCreateOpen = false
+	c.widgetCreateReady = false
 	c.widgetCreateMax = false
 	c.widgetCreatePayload = nil
 	c.widgetLightboxOpen = false
+	c.widgetLightboxReady = false
 	c.widgetLightboxMax = false
 	c.widgetLightboxPayload = nil
 	c.widgetDispatchOpen = false

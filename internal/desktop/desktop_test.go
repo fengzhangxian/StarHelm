@@ -232,3 +232,64 @@ func TestEvalScreenCoalescingMergesLineDeltas(t *testing.T) {
 		t.Fatalf("expected queued FULL frame seq=5 preserved against stale/mismatched frames, got %+v", m3)
 	}
 }
+
+func TestChatStreamCoalescingNeverDropsCriticalControlEvents(t *testing.T) {
+	c := NewController()
+	// Enqueue critical control events first.
+	c.evalMu.Lock()
+	c.evalQueue = append(c.evalQueue,
+		AppEventPayload{Event: "app:quit-prompt"},
+		AppEventPayload{Event: "update:progress", Payload: map[string]any{"percent": 50}},
+	)
+	c.evalMu.Unlock()
+
+	// Flood 500 chat:stream updates across two sessions; they must coalesce latest-wins per sessionId
+	// and NEVER enter or overflow evalQueue.
+	for i := 0; i < 500; i++ {
+		c.enqueueChatStream(map[string]any{"sessionId": "s1", "text": "s1-chunk", "seq": i})
+		c.enqueueChatStream(map[string]any{"sessionId": "s2", "text": "s2-chunk", "seq": i})
+	}
+
+	ev1, ok1 := c.popNextEvalEvent()
+	ev2, ok2 := c.popNextEvalEvent()
+	ev3, ok3 := c.popNextEvalEvent()
+	ev4, ok4 := c.popNextEvalEvent()
+	_, ok5 := c.popNextEvalEvent()
+
+	if !ok1 || ev1.Event != "app:quit-prompt" || !ok2 || ev2.Event != "update:progress" {
+		t.Fatalf("critical control events were dropped or reordered: ev1=%+v ev2=%+v", ev1, ev2)
+	}
+	if !ok3 || ev3.Event != "chat:stream" || !ok4 || ev4.Event != "chat:stream" || ok5 {
+		t.Fatalf("expected exactly 2 coalesced chat:stream events, got ev3=%+v ev4=%+v ok5=%v", ev3, ev4, ok5)
+	}
+	m3 := ev3.Payload.(map[string]any)
+	m4 := ev4.Payload.(map[string]any)
+	if m3["sessionId"] != "s1" || m3["seq"] != 499 || m4["sessionId"] != "s2" || m4["seq"] != 499 {
+		t.Fatalf("expected latest-wins seq=499 per session, got m3=%+v m4=%+v", m3, m4)
+	}
+}
+
+func TestAcquireSingleInstanceWaitOnlyNeverWakesOrTerminates(t *testing.T) {
+	root := t.TempDir()
+	var woken atomic.Bool
+	first, already, err := AcquireSingleInstance(root, func() {
+		woken.Store(true)
+	})
+	if err != nil || already || first == nil {
+		t.Fatalf("first AcquireSingleInstance: already=%v err=%v", already, err)
+	}
+	defer first.Close()
+
+	second, already2, err := AcquireSingleInstanceWithOptions(root, nil, true)
+	if err != nil || !already2 || second != nil {
+		t.Fatalf("waitOnly AcquireSingleInstanceWithOptions: already=%v err=%v second=%v", already2, err, second)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if woken.Load() {
+		t.Fatalf("waitOnly acquisition must NEVER POST /wake to the exiting instance")
+	}
+}
+
+func TestIsDesktopUIPIBlockedFastNoPanic(t *testing.T) {
+	_ = IsDesktopUIPIBlocked()
+}

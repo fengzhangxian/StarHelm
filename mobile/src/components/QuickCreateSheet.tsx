@@ -7,6 +7,9 @@ import { MarkdownView } from './MarkdownView';
 import { usePreviewActions } from '../context/PreviewContext';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { formatLocalYMD, parseLocalQuickInput } from '../widget/widgetSync';
+import { recommendDispatchHost } from '../transport/spaceRouter';
+import { formatPeerLoadLabel } from '../utils/dispatchHelpers';
+import type { MobileSpacePeer } from '../types';
 import type { ThemePalette } from '../theme';
 
 export interface QuickCreatePayload {
@@ -18,6 +21,7 @@ export interface QuickCreatePayload {
   image: PickedImageAttachment | null;
   images?: PickedImageAttachment[];
   dispatchAfter?: boolean;
+  targetHostId?: string;
 }
 
 export interface QuickCaptureAIResult {
@@ -34,6 +38,7 @@ interface QuickCreateSheetProps {
   submitting: boolean;
   connected?: boolean;
   canDispatch?: boolean;
+  spacePeers?: MobileSpacePeer[];
   presetDue?: string;
   onClose: () => void;
   onCreate: (payload: QuickCreatePayload) => Promise<void>;
@@ -59,6 +64,7 @@ export function QuickCreateSheet({
   submitting,
   connected = true,
   canDispatch = false,
+  spacePeers = [],
   presetDue = '',
   onClose,
   onCreate,
@@ -78,12 +84,19 @@ export function QuickCreateSheet({
   const [priority, setPriority] = useState<number>(0);
   const [prioManuallySet, setPrioManuallySet] = useState(false);
   const [images, setImages] = useState<PickedImageAttachment[]>([]);
+  const [targetHostId, setTargetHostId] = useState('');
   const [aiBusy, setAiBusy] = useState(false);
   const [aiNote, setAiNote] = useState('');
   const [err, setErr] = useState('');
 
   useEffect(() => {
     if (!visible) return;
+    if (spacePeers.length > 0) {
+      const rec = recommendDispatchHost(spacePeers);
+      setTargetHostId(rec?.hostId || '');
+    } else {
+      setTargetHostId('');
+    }
     if (presetDue) {
       const todayYmd = formatLocalYMD(new Date());
       const tomYmd = formatLocalYMD(addDaysLocal(new Date(), 1));
@@ -101,7 +114,7 @@ export function QuickCreateSheet({
         setCustomDue(presetDue);
       }
     }
-  }, [visible, presetDue]);
+  }, [visible, presetDue, spacePeers]);
 
   const effectiveDueYmd = useMemo(() => {
     if (customDue) return customDue.slice(0, 10);
@@ -236,6 +249,7 @@ export function QuickCreateSheet({
         image: images.length > 0 ? images[0] : null,
         images,
         dispatchAfter,
+        targetHostId: dispatchAfter && targetHostId ? targetHostId : undefined,
       });
       resetAndClose();
     } catch (e) {
@@ -557,8 +571,80 @@ export function QuickCreateSheet({
         {err ? <Text style={{ color: theme.err, fontSize: 12, marginBottom: 8 }}>{err}</Text> : null}
       </ScrollView>
 
+      {/* Compact Execution Host Picker right above Sticky Footer when >1 desktop peer exists */}
+      {canDispatch && spacePeers.length > 1 ? (
+        <View style={[styles.hostBar, { borderTopColor: theme.border }]}>
+          <Text style={[styles.hostBarLbl, { color: theme.text3 }]}>执行电脑</Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.hostChipsRow}
+          >
+            {spacePeers.map(peer => {
+              const active = peer.online && peer.hostId === targetHostId;
+              const loadTxt = formatPeerLoadLabel(peer);
+              return (
+                <Pressable
+                  key={peer.hostId}
+                  disabled={!peer.online}
+                  style={[
+                    styles.hostChip,
+                    {
+                      backgroundColor: active ? theme.accent + '22' : theme.sub,
+                      borderColor: active ? theme.accent + '77' : theme.border,
+                      opacity: peer.online ? 1 : 0.45,
+                    },
+                  ]}
+                  onPress={() => {
+                    if (!peer.online) return;
+                    setTargetHostId(peer.hostId);
+                  }}
+                >
+                  <View
+                    style={[
+                      styles.hostDot,
+                      { backgroundColor: peer.online ? theme.ok : theme.text3 },
+                    ]}
+                  />
+                  <Text
+                    style={{
+                      color: active ? theme.accent : peer.online ? theme.text1 : theme.text3,
+                      fontSize: 11.5,
+                      fontWeight: active ? '700' : '500',
+                      maxWidth: 110,
+                    }}
+                    numberOfLines={1}
+                  >
+                    {peer.hostName}
+                  </Text>
+                  <Text
+                    style={{
+                      color: active ? theme.accent : theme.text3,
+                      fontSize: 10.5,
+                    }}
+                  >
+                    {loadTxt}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+
       {/* Sticky Footer CTAs — ALWAYS visible even when inline datepicker is expanded */}
-      <View style={[styles.actionRow, { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10, marginTop: 4 }]}>
+      <View
+        style={[
+          styles.actionRow,
+          {
+            borderTopColor: theme.border,
+            borderTopWidth: canDispatch && spacePeers.length > 1 ? 0 : StyleSheet.hairlineWidth,
+            paddingTop: canDispatch && spacePeers.length > 1 ? 6 : 10,
+            marginTop: canDispatch && spacePeers.length > 1 ? 0 : 4,
+          },
+        ]}
+      >
         {canDispatch ? (
           <Pressable
             style={[
@@ -838,6 +924,39 @@ const styles = StyleSheet.create({
   thumbWrap: { position: 'relative' },
   thumb: { width: 38, height: 38, borderRadius: 6 },
   thumbRm: { position: 'absolute', top: -5, right: -5 },
+  hostBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 8,
+    paddingBottom: 2,
+    marginTop: 4,
+  },
+  hostBarLbl: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  hostChipsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingRight: 4,
+  },
+  hostChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  hostDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
   actionRow: {
     flexDirection: 'row',
     alignItems: 'center',

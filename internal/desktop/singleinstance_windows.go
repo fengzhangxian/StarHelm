@@ -105,6 +105,12 @@ func terminateHungStarHelmByPIDFile(pidFile string) bool {
 // AcquireSingleInstance acquires the named Windows mutex. If already running, signals the running instance to focus and returns alreadyRunning=true.
 // If the existing instance's main UI loop is completely unresponsive to /wake, automatically terminates the hung zombie and takes over cleanly.
 func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, bool, error) {
+	return AcquireSingleInstanceWithOptions(dataRoot, onWake, false)
+}
+
+// AcquireSingleInstanceWithOptions acquires the named Windows mutex. When waitOnly is true (used by --wait-relaunch),
+// an existing mutex holder is never poked with /wake or terminated, allowing the exiting instance to finish graceful shutdown.
+func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly bool) (*SingleInstance, bool, error) {
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(dataRoot))))
 	tag := hex.EncodeToString(sum[:8])
 	mutexName, err := windows.UTF16PtrFromString(`Local\StarHelm-SingleInstance-` + tag)
@@ -119,6 +125,9 @@ func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, boo
 		if h != 0 {
 			_ = windows.CloseHandle(h)
 			h = 0
+		}
+		if waitOnly {
+			return nil, true, nil
 		}
 		// Wake existing instance over direct loopback (no HTTP proxy!)
 		if wakeLoopbackInstance(portFile, 2500*time.Millisecond) {

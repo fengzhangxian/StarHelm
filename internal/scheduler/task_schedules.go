@@ -139,6 +139,7 @@ func (s *Scheduler) shelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 		return nil, false, false, errors.New("任务不存在")
 	}
 	if wakeUTC != nil {
+		s.scheduleGen.Add(1)
 		s.hasPendingTaskSchedules.Store(true)
 		s.nextScheduleUnix.Store(0)
 	}
@@ -218,8 +219,25 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 	if runUTC.IsZero() || runUTC.Before(now.Add(-30*time.Second)) {
 		return nil, errors.New("预约开工时间必须晚于当前时间")
 	}
+	cleanReq := req
+	cleanReq.TaskIDs = []string{taskID}
+	cleanReq.Strategy = "single"
+	cleanReq.TargetHostID = strings.TrimSpace(cleanReq.TargetHostID)
+	cleanReq.RepoCanonicalID = strings.TrimSpace(cleanReq.RepoCanonicalID)
+	selfID := s.syncSelfHostID()
+	if cleanReq.TargetHostID == "" && selfID != "" {
+		cleanReq.TargetHostID = selfID
+	}
+	isRemoteTarget := cleanReq.TargetHostID != "" && selfID != "" && !strings.EqualFold(cleanReq.TargetHostID, selfID)
+	if isRemoteTarget {
+		if selfName := s.syncSelfHostName(); selfName != "" && strings.EqualFold(cleanReq.TargetHostID, selfName) {
+			isRemoteTarget = false
+		}
+	}
+
 	// Resolve target station cleanly; allow specifying station or falling back to ready station.
-	stID := req.StationID
+	// For remote hosts, accept an explicit station ID directly without requiring it to exist locally.
+	stID := domain.StationID(strings.TrimSpace(string(req.StationID)))
 	if stID == "" {
 		s.mu.Lock()
 		for _, st := range s.stations {
@@ -233,32 +251,69 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 		}
 		s.mu.Unlock()
 	}
-	station, ok := s.stationProbe(stID)
-	if !ok {
-		return nil, fmt.Errorf("未知工位：%s", stID)
+	if isRemoteTarget {
+		if stID == "" {
+			return nil, errors.New("跨端预约开工必须指定目标工位")
+		}
+		cleanReq.StationID = stID
+	} else {
+		station, ok := s.stationProbe(stID)
+		if !ok {
+			return nil, fmt.Errorf("未知工位：%s", stID)
+		}
+		cleanReq.StationID = station.ID
 	}
 
-	cleanReq := req
-	cleanReq.TaskIDs = []string{taskID}
-	cleanReq.StationID = station.ID
-	cleanReq.Strategy = "single"
-	if strings.TrimSpace(cleanReq.TargetHostID) == "" {
-		if selfID := s.syncSelfHostID(); selfID != "" {
-			cleanReq.TargetHostID = selfID
+	if isRemoteTarget {
+		if cleanReq.IsCodeTask {
+			if rp := strings.TrimSpace(cleanReq.RepoPath); rp != "" {
+				if info, stErr := os.Stat(rp); stErr == nil && info.IsDir() {
+					if cleanReq.RepoCanonicalID == "" {
+						if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+							cleanReq.RepoCanonicalID = cid
+						}
+					}
+					// Clear source host's local path so target host maps via RepoCanonicalID or its default workspace.
+					cleanReq.RepoPath = ""
+				} else if cleanReq.RepoCanonicalID == "" {
+					if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+						cleanReq.RepoCanonicalID = cid
+					}
+				}
+			}
+		} else if rp := strings.TrimSpace(cleanReq.RepoPath); rp != "" && cleanReq.RepoCanonicalID == "" {
+			if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+				cleanReq.RepoCanonicalID = cid
+			}
 		}
-	}
-	if cleanReq.IsCodeTask {
-		rp := strings.TrimSpace(cleanReq.RepoPath)
-		if rp == "" {
-			return nil, errors.New("代码类任务必须选择有效的本地代码仓库")
+	} else {
+		if cleanReq.IsCodeTask {
+			rp := strings.TrimSpace(cleanReq.RepoPath)
+			if cleanReq.RepoCanonicalID != "" {
+				needResolve := rp == ""
+				if !needResolve {
+					if info, stErr := os.Stat(rp); stErr != nil || !info.IsDir() {
+						needResolve = true
+					}
+				}
+				if needResolve {
+					if mapped := s.resolveLocalRepoByCanonicalID(ctx, cleanReq.RepoCanonicalID); mapped != "" {
+						rp = mapped
+						cleanReq.RepoPath = mapped
+					}
+				}
+			}
+			if rp == "" {
+				return nil, errors.New("代码类任务必须选择有效的本地代码仓库")
+			}
+			if info, stErr := os.Stat(rp); stErr != nil || !info.IsDir() {
+				return nil, fmt.Errorf("所选代码仓库路径不存在或不是目录：%s", rp)
+			}
 		}
-		if info, stErr := os.Stat(rp); stErr != nil || !info.IsDir() {
-			return nil, fmt.Errorf("所选代码仓库路径不存在或不是目录：%s", rp)
-		}
-	}
-	if rp := strings.TrimSpace(cleanReq.RepoPath); rp != "" && strings.TrimSpace(cleanReq.RepoCanonicalID) == "" {
-		if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
-			cleanReq.RepoCanonicalID = cid
+		if rp := strings.TrimSpace(cleanReq.RepoPath); rp != "" && cleanReq.RepoCanonicalID == "" {
+			if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+				cleanReq.RepoCanonicalID = cid
+			}
 		}
 	}
 
@@ -292,6 +347,7 @@ func (s *Scheduler) ScheduleDispatch(ctx context.Context, taskID string, runAt t
 	if updated == nil {
 		return nil, errors.New("任务不存在")
 	}
+	s.scheduleGen.Add(1)
 	s.hasPendingTaskSchedules.Store(true)
 	s.nextScheduleUnix.Store(0)
 	s.emit("state:changed", nil)

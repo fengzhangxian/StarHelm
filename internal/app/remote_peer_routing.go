@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,6 +56,301 @@ func (s *Service) currentSelfHostID(ctx context.Context) string {
 		}
 	}
 	return ""
+}
+
+func (s *Service) currentSelfHostName(ctx context.Context) string {
+	s.codeReviewMu.Lock()
+	syncEng := s.syncEngine
+	connMgr := s.connect
+	s.codeReviewMu.Unlock()
+	if syncEng != nil {
+		if hn := strings.TrimSpace(syncEng.SelfHostName()); hn != "" {
+			return hn
+		}
+	}
+	if st := s.currentSyncStatus(ctx); st != nil {
+		if hn := strings.TrimSpace(st.HostName); hn != "" {
+			return hn
+		}
+	}
+	if connMgr != nil {
+		if hn := strings.TrimSpace(connMgr.SelfHostName(ctx)); hn != "" {
+			return hn
+		}
+	}
+	if s.store != nil {
+		if cfg, err := s.store.LoadSettings(ctx); err == nil {
+			if hn := strings.TrimSpace(cfg.EffectiveConnectConfig().HostName); hn != "" {
+				return hn
+			}
+		}
+	}
+	return ""
+}
+
+func fallbackNonEmpty(primary, fallback string) string {
+	if strings.TrimSpace(primary) != "" {
+		return strings.TrimSpace(primary)
+	}
+	return strings.TrimSpace(fallback)
+}
+
+// resolveTargetHostIdentity resolves a user/MCP-supplied target host identifier (which may be a
+// canonical hostId OR a human-readable hostName, case-insensitive) to (canonicalHostID, hostName, isSelf).
+func (s *Service) resolveTargetHostIdentity(ctx context.Context, rawTarget string) (hostID, hostName string, isSelf bool) {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return "", "", false
+	}
+	selfHostID := s.currentSelfHostID(ctx)
+	selfHostName := s.currentSelfHostName(ctx)
+	if (selfHostID != "" && strings.EqualFold(target, selfHostID)) ||
+		(selfHostName != "" && strings.EqualFold(target, selfHostName)) {
+		return selfHostID, fallbackNonEmpty(selfHostName, selfHostID), true
+	}
+	if st := s.currentSyncStatus(ctx); st != nil {
+		// Pass 1: exact/case-insensitive match by HostID.
+		for _, p := range st.Peers {
+			hid := strings.TrimSpace(p.HostID)
+			if hid != "" && strings.EqualFold(hid, target) {
+				if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+					return selfHostID, fallbackNonEmpty(p.HostName, selfHostName), true
+				}
+				return hid, fallbackNonEmpty(p.HostName, hid), false
+			}
+		}
+		for _, mem := range st.Members {
+			hid := strings.TrimSpace(mem.HostID)
+			if hid != "" && strings.EqualFold(hid, target) {
+				if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+					return selfHostID, fallbackNonEmpty(mem.HostName, selfHostName), true
+				}
+				return hid, fallbackNonEmpty(mem.HostName, hid), false
+			}
+		}
+		// Pass 2: case-insensitive match by HostName.
+		for _, p := range st.Peers {
+			hid := strings.TrimSpace(p.HostID)
+			hn := strings.TrimSpace(p.HostName)
+			if hid != "" && hn != "" && strings.EqualFold(hn, target) {
+				if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+					return selfHostID, hn, true
+				}
+				return hid, hn, false
+			}
+		}
+		for _, mem := range st.Members {
+			hid := strings.TrimSpace(mem.HostID)
+			hn := strings.TrimSpace(mem.HostName)
+			if hid != "" && hn != "" && strings.EqualFold(hn, target) {
+				if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+					return selfHostID, hn, true
+				}
+				return hid, hn, false
+			}
+		}
+	}
+	if s.store != nil {
+		if peers, err := s.store.ListPairedPeersByRole(ctx, connect.PeerRoleDesktopPeer); err == nil {
+			for _, p := range peers {
+				hid := strings.TrimSpace(p.HostID)
+				if hid != "" && strings.EqualFold(hid, target) {
+					if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+						return selfHostID, fallbackNonEmpty(p.Name, selfHostName), true
+					}
+					return hid, fallbackNonEmpty(p.Name, hid), false
+				}
+			}
+			for _, p := range peers {
+				hid := strings.TrimSpace(p.HostID)
+				hn := strings.TrimSpace(p.Name)
+				if hid != "" && hn != "" && strings.EqualFold(hn, target) {
+					if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+						return selfHostID, hn, true
+					}
+					return hid, hn, false
+				}
+			}
+		}
+	}
+	name := target
+	if connMgr := s.currentConnectManager(); connMgr != nil {
+		if hn := strings.TrimSpace(connMgr.PeerHostName(ctx, target)); hn != "" {
+			name = hn
+		}
+	}
+	return target, name, false
+}
+
+// resolveRepoCanonicalIDForPath returns explicitCanonicalID when provided, otherwise resolves the
+// canonical repository ID for a local repoPath via local_repo_mappings or git remote detection.
+func (s *Service) resolveRepoCanonicalIDForPath(ctx context.Context, explicitCanonicalID, repoPath string) string {
+	if cid := strings.TrimSpace(explicitCanonicalID); cid != "" {
+		return cid
+	}
+	rp := strings.TrimSpace(repoPath)
+	if rp == "" || rp == "__noncode__" {
+		return ""
+	}
+	clean := filepath.Clean(rp)
+	if s != nil && s.store != nil {
+		if mappings, err := s.store.ListLocalRepoMappings(ctx); err == nil {
+			for _, m := range mappings {
+				lp := strings.TrimSpace(m.LocalPath)
+				cid := strings.TrimSpace(m.RepoCanonicalID)
+				if lp != "" && cid != "" && strings.EqualFold(filepath.Clean(lp), clean) {
+					return cid
+				}
+			}
+		}
+	}
+	if info, err := os.Stat(clean); err == nil && info.IsDir() {
+		gCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if cid, _, _, err := synceng.DetectGitRepoIdentity(gCtx, clean); err == nil && strings.TrimSpace(cid) != "" {
+			return strings.TrimSpace(cid)
+		}
+	}
+	return ""
+}
+
+// resolveLocalRepoPathByCanonicalID resolves a cross-host canonical repo ID to a local directory path.
+func (s *Service) resolveLocalRepoPathByCanonicalID(ctx context.Context, canonicalID string) string {
+	cid := strings.TrimSpace(canonicalID)
+	if cid == "" || s == nil || s.store == nil {
+		return ""
+	}
+	if mappings, err := s.store.ListLocalRepoMappings(ctx); err == nil {
+		for _, m := range mappings {
+			if strings.EqualFold(strings.TrimSpace(m.RepoCanonicalID), cid) {
+				lp := strings.TrimSpace(m.LocalPath)
+				if lp != "" {
+					if info, err := os.Stat(lp); err == nil && info.IsDir() {
+						return filepath.Clean(lp)
+					}
+				}
+			}
+		}
+	}
+	if cfg, err := s.store.LoadSettings(ctx); err == nil {
+		for _, r := range cfg.Repos {
+			lp := strings.TrimSpace(r.Path)
+			if lp == "" {
+				continue
+			}
+			clean := filepath.Clean(lp)
+			info, stErr := os.Stat(clean)
+			if stErr != nil || !info.IsDir() {
+				continue
+			}
+			gCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			detected, _, _, dErr := synceng.DetectGitRepoIdentity(gCtx, clean)
+			cancel()
+			if dErr == nil && strings.EqualFold(strings.TrimSpace(detected), cid) {
+				return clean
+			}
+		}
+	}
+	return ""
+}
+
+// stampLocalTasksAfterRemoteDispatch immediately updates local task ownership & dispatch status
+// via UpdateTaskQuiet after a remote peer accepts dispatch, so the UI immediately renders the
+// remote host badge & live terminal without waiting for the next sync cycle.
+func (s *Service) stampLocalTasksAfterRemoteDispatch(
+	ctx context.Context,
+	taskIDs []string,
+	targetHostID, targetHostName string,
+	stationID domain.StationID,
+	respData any,
+) {
+	if s == nil || s.store == nil || len(taskIDs) == 0 || strings.TrimSpace(targetHostID) == "" {
+		return
+	}
+	var remoteStatus domain.TaskStatus
+	var remotePhase string
+	var remoteStation domain.StationID
+	var tMap map[string]any
+	if mp, ok := respData.(map[string]any); ok && mp != nil {
+		if sub, ok := mp["task"].(map[string]any); ok && sub != nil {
+			tMap = sub
+		} else {
+			tMap = mp
+		}
+	}
+	if tMap != nil {
+		if st, ok := tMap["st"].(string); ok && strings.TrimSpace(st) != "" {
+			remoteStatus = domain.TaskStatus(strings.TrimSpace(st))
+		} else if st, ok := tMap["status"].(string); ok && strings.TrimSpace(st) != "" {
+			remoteStatus = domain.TaskStatus(strings.TrimSpace(st))
+		}
+		if ph, ok := tMap["phase"].(string); ok {
+			remotePhase = strings.TrimSpace(ph)
+		}
+		if sid, ok := tMap["bay"].(string); ok && strings.TrimSpace(sid) != "" {
+			remoteStation = domain.StationID(strings.TrimSpace(sid))
+		} else if sid, ok := tMap["stationId"].(string); ok && strings.TrimSpace(sid) != "" {
+			remoteStation = domain.StationID(strings.TrimSpace(sid))
+		}
+	}
+	effStation := stationID
+	if effStation == "" {
+		effStation = remoteStation
+	}
+	effName := fallbackNonEmpty(targetHostName, targetHostID)
+	seen := make(map[string]bool, len(taskIDs))
+	anyChanged := false
+	for _, rawID := range taskIDs {
+		tid := strings.TrimSpace(rawID)
+		if tid == "" || seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		_, _ = s.store.UpdateTaskQuiet(ctx, tid, func(cur *domain.Task) (bool, error) {
+			changed := false
+			if cur.OwnerHostID != targetHostID {
+				cur.OwnerHostID = targetHostID
+				changed = true
+			}
+			if cur.OwnerHostName != effName {
+				cur.OwnerHostName = effName
+				changed = true
+			}
+			if cur.TargetHostID != targetHostID {
+				cur.TargetHostID = targetHostID
+				changed = true
+			}
+			if effStation != "" && cur.StationID != effStation {
+				cur.StationID = effStation
+				changed = true
+			}
+			if remoteStatus == domain.StatusRunning || remoteStatus == domain.StatusQueued {
+				if cur.Status != remoteStatus {
+					cur.Status = remoteStatus
+					changed = true
+				}
+			} else if cur.Status == domain.StatusInbox ||
+				cur.Status == domain.StatusShelved ||
+				cur.Status == domain.StatusFailed ||
+				cur.Status == domain.StatusPaused ||
+				cur.Status == domain.StatusCancelled {
+				cur.Status = domain.StatusQueued
+				changed = true
+			}
+			if remotePhase != "" && cur.Phase != remotePhase {
+				cur.Phase = remotePhase
+				changed = true
+			}
+			if changed {
+				anyChanged = true
+			}
+			return changed, nil
+		})
+	}
+	s.triggerFastPeerSyncPull()
+	if anyChanged {
+		s.emitStateChanged()
+	}
 }
 
 func (s *Service) resolveTaskSyncKey(ctx context.Context, taskID string, task *domain.Task) string {
@@ -108,6 +405,154 @@ func (s *Service) resolveRemoteTaskOwner(ctx context.Context, taskID string) (*r
 		OwnerHostID: ownerHostID,
 		OwnerName:   ownerName,
 		Task:        task,
+	}, true
+}
+
+// resolveOrDiscoverRemoteTaskOwner resolves the remote owner host for taskID.
+// If task.OwnerHostID is empty on a legacy non-inbox task with no local execution artifacts or
+// screen on this machine, it probes online same-space desktop peers (2.5s timeout) via
+// mobile.getTaskScreen; on hit (non-empty screen or live==true), it persists OwnerHostID/OwnerHostName
+// via UpdateTaskQuiet, caches the screen locally, emits state:changed, and returns the discovered owner.
+func (s *Service) resolveOrDiscoverRemoteTaskOwner(ctx context.Context, taskID string) (*remoteTaskOwner, bool) {
+	if remote, ok := s.resolveRemoteTaskOwner(ctx, taskID); ok {
+		return remote, true
+	}
+	if connect.IsIncomingPeerRPC(ctx) || connect.IsIncomingConnectRPC(ctx) {
+		return nil, false
+	}
+	connMgr := s.currentConnectManager()
+	if connMgr == nil || s.store == nil {
+		return nil, false
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, false
+	}
+	task, err := s.store.GetTaskMeta(ctx, taskID)
+	if err != nil || task == nil {
+		return nil, false
+	}
+	if strings.TrimSpace(task.OwnerHostID) != "" {
+		return nil, false
+	}
+	eligible := strings.TrimSpace(string(task.StationID)) != "" ||
+		task.Status == domain.StatusRunning ||
+		task.Status == domain.StatusNeedsMe ||
+		task.Status == domain.StatusReview ||
+		task.Status == domain.StatusPaused ||
+		task.Status == domain.StatusFailed
+	if !eligible {
+		return nil, false
+	}
+	if strings.TrimSpace(task.SessionID) != "" ||
+		strings.TrimSpace(task.OrcaSessionID) != "" ||
+		strings.TrimSpace(task.OrcaPaneKey) != "" ||
+		strings.TrimSpace(task.WorkspacePath) != "" {
+		return nil, false
+	}
+	if scr, sErr := s.store.GetTaskScreen(ctx, taskID); sErr == nil && strings.TrimSpace(scr) != "" {
+		return nil, false
+	}
+
+	peerIDs := s.onlineDesktopPeerHostIDs(ctx)
+	if len(peerIDs) == 0 {
+		return nil, false
+	}
+	syncKey := s.resolveTaskSyncKey(ctx, taskID, task)
+	payload := map[string]any{
+		"taskId": taskID,
+	}
+	if syncKey != "" {
+		payload["syncKey"] = syncKey
+	}
+
+	type discoverHit struct {
+		hostID string
+		screen string
+	}
+	pCtx, pCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer pCancel()
+
+	hitCh := make(chan discoverHit, 1)
+	var wg sync.WaitGroup
+	for _, hid := range peerIDs {
+		wg.Add(1)
+		go func(targetHostID string) {
+			defer wg.Done()
+			resp, callErr := connMgr.CallPeerAction(pCtx, targetHostID, "mobile.getTaskScreen", payload, "")
+			if callErr != nil || !resp.OK {
+				return
+			}
+			mp, ok := resp.Data.(map[string]any)
+			if !ok || mp == nil {
+				return
+			}
+			scr, _ := mp["screen"].(string)
+			live, _ := mp["live"].(bool)
+			if strings.TrimSpace(scr) == "" && !live {
+				return
+			}
+			select {
+			case hitCh <- discoverHit{hostID: targetHostID, screen: scr}:
+				pCancel()
+			default:
+			}
+		}(hid)
+	}
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	var hit discoverHit
+	var found bool
+	select {
+	case hit = <-hitCh:
+		found = true
+	case <-doneCh:
+		select {
+		case hit = <-hitCh:
+			found = true
+		default:
+		}
+	case <-pCtx.Done():
+		select {
+		case hit = <-hitCh:
+			found = true
+		default:
+		}
+	}
+	if !found {
+		return nil, false
+	}
+
+	ownerName := strings.TrimSpace(connMgr.PeerHostName(ctx, hit.hostID))
+	if ownerName == "" {
+		ownerName = hit.hostID
+	}
+	_, _ = s.store.UpdateTaskQuiet(context.Background(), taskID, func(cur *domain.Task) (bool, error) {
+		if strings.TrimSpace(cur.OwnerHostID) != "" {
+			return false, nil
+		}
+		cur.OwnerHostID = hit.hostID
+		cur.OwnerHostName = ownerName
+		return true, nil
+	})
+	if strings.TrimSpace(hit.screen) != "" {
+		_ = s.store.SaveTaskScreen(context.Background(), taskID, hit.screen)
+	}
+	s.emitStateChanged()
+
+	taskCopy := *task
+	taskCopy.OwnerHostID = hit.hostID
+	taskCopy.OwnerHostName = ownerName
+	return &remoteTaskOwner{
+		TaskID:      taskID,
+		SyncKey:     syncKey,
+		OwnerHostID: hit.hostID,
+		OwnerName:   ownerName,
+		Task:        &taskCopy,
 	}, true
 }
 
@@ -255,6 +700,11 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 		if !live && remote.Task != nil && (remote.Task.Status == domain.StatusRunning || remote.Task.Status == domain.StatusNeedsMe) {
 			live = true
 		}
+		if s.store != nil && strings.TrimSpace(screen) != "" && strings.TrimSpace(remote.TaskID) != "" {
+			go func(tid, scr string) {
+				_ = s.store.SaveTaskScreen(context.Background(), tid, scr)
+			}(remote.TaskID, screen)
+		}
 		return map[string]any{
 			"taskId":          remote.TaskID,
 			"screen":          screen,
@@ -292,6 +742,466 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 	}
 }
 
+// onlineDesktopPeerHostIDs returns deduplicated hostIds of online same-space desktop peers (excluding self).
+func (s *Service) onlineDesktopPeerHostIDs(ctx context.Context) []string {
+	connMgr := s.currentConnectManager()
+	if connMgr == nil {
+		return nil
+	}
+	selfID := s.currentSelfHostID(ctx)
+	seen := make(map[string]bool)
+	var out []string
+	addHost := func(rawID string) {
+		hid := strings.TrimSpace(rawID)
+		if hid == "" {
+			return
+		}
+		if selfID != "" && strings.EqualFold(hid, selfID) {
+			return
+		}
+		key := strings.ToLower(hid)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, hid)
+	}
+	if st := s.currentSyncStatus(ctx); st != nil {
+		for _, p := range st.Peers {
+			if !p.Online {
+				continue
+			}
+			if p.ConnectEnabled != nil && !*p.ConnectEnabled {
+				continue
+			}
+			role := strings.TrimSpace(p.Role)
+			if role != "" && role != domain.SyncRoleDesktopAdmin {
+				continue
+			}
+			addHost(p.HostID)
+		}
+		return out
+	}
+	if s.store != nil {
+		if peers, err := s.store.ListPairedPeersByRole(ctx, connect.PeerRoleDesktopPeer); err == nil {
+			for _, p := range peers {
+				addHost(p.HostID)
+			}
+		}
+	}
+	return out
+}
+
+// callAnyOnlineDesktopPeer tries preferredHostID first (if non-empty and not self), then all other
+// online same-space desktop peers until one returns resp.OK && resp.Data != nil.
+func (s *Service) callAnyOnlineDesktopPeer(
+	ctx context.Context,
+	preferredHostID string,
+	action string,
+	payload map[string]any,
+	timeout time.Duration,
+) (string, connectproto.MobileRPCResponse, error) {
+	if connect.IsIncomingPeerRPC(ctx) {
+		return "", connectproto.MobileRPCResponse{}, errors.New("incoming peer rpc cannot recurse")
+	}
+	if s.currentConnectManager() == nil {
+		return "", connectproto.MobileRPCResponse{}, errors.New("connect manager unavailable")
+	}
+	selfID := s.currentSelfHostID(ctx)
+	seen := make(map[string]bool)
+	var candidates []string
+	addCandidate := func(rawID string) {
+		hid := strings.TrimSpace(rawID)
+		if hid == "" {
+			return
+		}
+		if selfID != "" && strings.EqualFold(hid, selfID) {
+			return
+		}
+		key := strings.ToLower(hid)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		candidates = append(candidates, hid)
+	}
+	addCandidate(preferredHostID)
+	for _, hid := range s.onlineDesktopPeerHostIDs(ctx) {
+		addCandidate(hid)
+	}
+	if len(candidates) == 0 {
+		return "", connectproto.MobileRPCResponse{}, errors.New("no online desktop peers")
+	}
+	var lastErr error
+	for _, hid := range candidates {
+		resp, err := s.callRemoteOwnerAction(ctx, hid, action, payload, timeout)
+		if err == nil && resp.OK && resp.Data != nil {
+			return hid, resp, nil
+		}
+		if err != nil {
+			lastErr = err
+		} else if !resp.OK {
+			lastErr = errors.New(strings.TrimSpace(resp.Error))
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all online desktop peers returned empty data")
+	}
+	return "", connectproto.MobileRPCResponse{}, lastErr
+}
+
+// peerFallbackPreferredAndSyncKey returns the remote owner hostId (if any) and syncKey for a task.
+func (s *Service) peerFallbackPreferredAndSyncKey(ctx context.Context, taskID string) (string, string) {
+	if remote, ok := s.resolveRemoteTaskOwner(ctx, taskID); ok && remote != nil {
+		return remote.OwnerHostID, remote.SyncKey
+	}
+	return "", s.resolveTaskSyncKey(ctx, taskID, nil)
+}
+
+// fetchScreenFromOnlinePeers queries online same-space desktop peers in parallel (3s timeout) for
+// a task's terminal screen when local screen is empty and ownerHostId is unset/local.
+func (s *Service) fetchScreenFromOnlinePeers(ctx context.Context, tid string, tk *domain.Task) (map[string]any, bool) {
+	if connect.IsIncomingPeerRPC(ctx) || connect.IsIncomingConnectRPC(ctx) {
+		return nil, false
+	}
+	connMgr := s.currentConnectManager()
+	if connMgr == nil {
+		return nil, false
+	}
+	peerIDs := s.onlineDesktopPeerHostIDs(ctx)
+	if len(peerIDs) == 0 {
+		return nil, false
+	}
+	payload := map[string]any{
+		"taskId": tid,
+	}
+	if sk := s.resolveTaskSyncKey(ctx, tid, tk); sk != "" {
+		payload["syncKey"] = sk
+	}
+
+	type peerScreenHit struct {
+		hostID     string
+		screen     string
+		dockScreen string
+		seq        uint64
+		live       bool
+	}
+	pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer pCancel()
+
+	hitCh := make(chan peerScreenHit, 1)
+	var wg sync.WaitGroup
+	for _, hid := range peerIDs {
+		wg.Add(1)
+		go func(targetHostID string) {
+			defer wg.Done()
+			resp, err := connMgr.CallPeerAction(pCtx, targetHostID, "mobile.getTaskScreen", payload, "")
+			if err != nil || !resp.OK {
+				return
+			}
+			mp, ok := resp.Data.(map[string]any)
+			if !ok || mp == nil {
+				return
+			}
+			scr, _ := mp["screen"].(string)
+			if strings.TrimSpace(scr) == "" {
+				return
+			}
+			dockScr, _ := mp["dockScreen"].(string)
+			var seq uint64
+			if fv, ok := mp["seq"].(float64); ok && fv > 0 {
+				seq = uint64(fv)
+			}
+			live, _ := mp["live"].(bool)
+			select {
+			case hitCh <- peerScreenHit{
+				hostID:     targetHostID,
+				screen:     scr,
+				dockScreen: dockScr,
+				seq:        seq,
+				live:       live,
+			}:
+				pCancel()
+			default:
+			}
+		}(hid)
+	}
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	var hit peerScreenHit
+	var found bool
+	select {
+	case hit = <-hitCh:
+		found = true
+	case <-doneCh:
+		select {
+		case hit = <-hitCh:
+			found = true
+		default:
+		}
+	case <-pCtx.Done():
+		select {
+		case hit = <-hitCh:
+			found = true
+		default:
+		}
+	}
+	if !found {
+		return nil, false
+	}
+
+	if s.store != nil {
+		_ = s.store.SaveTaskScreen(context.Background(), tid, hit.screen)
+	}
+	hostName := strings.TrimSpace(connMgr.PeerHostName(ctx, hit.hostID))
+	if hostName == "" {
+		hostName = hit.hostID
+	}
+	if !hit.live && tk != nil && (tk.Status == domain.StatusRunning || tk.Status == domain.StatusNeedsMe) {
+		hit.live = true
+	}
+	return map[string]any{
+		"taskId":          tid,
+		"screen":          hit.screen,
+		"dockScreen":      hit.dockScreen,
+		"seq":             hit.seq,
+		"live":            hit.live,
+		"remoteHostId":    hit.hostID,
+		"remoteHostName":  hostName,
+		"remoteReachable": true,
+		"remoteError":     "",
+	}, true
+}
+
+func decodeDataURLBytes(dataURL string) ([]byte, string, error) {
+	s := strings.TrimSpace(dataURL)
+	if !strings.HasPrefix(s, "data:") {
+		return nil, "", errors.New("invalid dataUrl")
+	}
+	comma := strings.IndexByte(s, ',')
+	if comma < 0 {
+		return nil, "", errors.New("malformed dataUrl")
+	}
+	header := s[len("data:"):comma]
+	b64Part := strings.TrimSpace(s[comma+1:])
+	if !strings.Contains(strings.ToLower(header), ";base64") {
+		return nil, "", errors.New("dataUrl is not base64")
+	}
+	mimeType := strings.TrimSpace(strings.SplitN(header, ";", 2)[0])
+	raw, err := base64.StdEncoding.DecodeString(b64Part)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(b64Part)
+		if err != nil {
+			return nil, mimeType, err
+		}
+	}
+	return raw, mimeType, nil
+}
+
+func sanitizeCacheSegment(in, fallback string) string {
+	s := strings.TrimSpace(in)
+	if s == "" {
+		return fallback
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' || r < 32:
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Trim(strings.TrimSpace(b.String()), ".")
+	if out == "" || out == "." || out == ".." {
+		return fallback
+	}
+	if len(out) > 120 {
+		ext := filepath.Ext(out)
+		if len(ext) > 16 {
+			ext = ""
+		}
+		out = out[:100] + ext
+	}
+	return out
+}
+
+func extForMimeType(mt string) string {
+	mt = strings.ToLower(strings.TrimSpace(strings.SplitN(mt, ";", 2)[0]))
+	switch mt {
+	case "image/png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "image/svg+xml":
+		return ".svg"
+	case "image/bmp":
+		return ".bmp"
+	case "application/pdf":
+		return ".pdf"
+	case "text/html":
+		return ".html"
+	case "text/markdown":
+		return ".md"
+	case "text/plain":
+		return ".txt"
+	default:
+		if exts, err := mime.ExtensionsByType(mt); err == nil && len(exts) > 0 {
+			return exts[0]
+		}
+		return ""
+	}
+}
+
+type sourceMediaBytesSaver interface {
+	SaveCachedSourceMediaBytes(ctx context.Context, taskID, mediaID, name, mimeType string, data []byte) (string, error)
+}
+
+// cacheRemoteSourceMediaFromResp decodes a remote peer's previewSourceMedia response and saves
+// the bytes into local source_media cache + updates task.SourceMedia[i].LocalPath for offline reuse.
+func (s *Service) cacheRemoteSourceMediaFromResp(ctx context.Context, taskID, mediaID string, data any, overwriteLocalPath bool) (string, string, error) {
+	mp, ok := data.(map[string]any)
+	if !ok || mp == nil {
+		return "", "", errors.New("empty peer media response")
+	}
+	dataURL, _ := mp["dataUrl"].(string)
+	name, _ := mp["name"].(string)
+	mimeType, _ := mp["mimeType"].(string)
+	rawBytes, urlMime, err := decodeDataURLBytes(dataURL)
+	if err != nil || len(rawBytes) == 0 {
+		if err == nil {
+			err = errors.New("empty decoded media bytes")
+		}
+		return "", name, err
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = urlMime
+	}
+	if strings.TrimSpace(name) == "" {
+		name = sanitizeCacheSegment(mediaID, "media")
+	}
+	if filepath.Ext(name) == "" {
+		if ext := extForMimeType(mimeType); ext != "" {
+			name += ext
+		}
+	}
+	if isBlockedExecutableExt(filepath.Ext(name)) {
+		return "", name, errors.New("安全限制：禁止缓存远端可执行程序或脚本（" + filepath.Base(name) + "）")
+	}
+
+	// Prefer scheduler's helper if available via interface check (keeps cross-package compilation decoupled).
+	if s.sched != nil {
+		if saver, ok := any(s.sched).(sourceMediaBytesSaver); ok && saver != nil {
+			if p, sErr := saver.SaveCachedSourceMediaBytes(ctx, taskID, mediaID, name, mimeType, rawBytes); sErr == nil && strings.TrimSpace(p) != "" {
+				return p, name, nil
+			}
+		}
+	}
+
+	if s.store == nil || strings.TrimSpace(s.store.RootDir()) == "" {
+		return "", name, errors.New("local store unavailable")
+	}
+	safeTask := sanitizeCacheSegment(taskID, "_shared")
+	dir := filepath.Join(s.store.RootDir(), "tasks", safeTask, "source_media")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", name, err
+	}
+	safeMid := sanitizeCacheSegment(mediaID, "med")
+	safeName := sanitizeCacheSegment(filepath.Base(name), safeMid)
+	if !strings.HasPrefix(safeName, safeMid+"_") {
+		safeName = safeMid + "_" + safeName
+	}
+	localPath := filepath.Join(dir, safeName)
+	if err := os.WriteFile(localPath, rawBytes, 0o644); err != nil {
+		return "", name, err
+	}
+
+	if strings.TrimSpace(taskID) != "" {
+		normTarget := strings.TrimSpace(mediaID)
+		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			changed := false
+			for i := range cur.SourceMedia {
+				sm := &cur.SourceMedia[i]
+				if sm.ID == normTarget || sm.RemoteID == normTarget || sm.RemoteURL == normTarget {
+					existingOK := false
+					if strings.TrimSpace(sm.LocalPath) != "" {
+						if fi, stErr := os.Stat(sm.LocalPath); stErr == nil && !fi.IsDir() && fi.Size() > 0 {
+							existingOK = true
+						}
+					}
+					if overwriteLocalPath || !existingOK {
+						sm.LocalPath = localPath
+						if int64(len(rawBytes)) > 0 {
+							sm.SizeBytes = int64(len(rawBytes))
+						}
+						if strings.TrimSpace(mimeType) != "" {
+							sm.MimeType = mimeType
+						}
+						changed = true
+					}
+					break
+				}
+			}
+			return changed, nil
+		})
+	}
+	return localPath, name, nil
+}
+
+// materializeRemoteLocalFile writes a safe non-executable remote previewLocalFile payload into
+// tasks/<taskId>/remote_cache/ so desktop.OpenLocalFile can open it seamlessly on this machine.
+func (s *Service) materializeRemoteLocalFile(ctx context.Context, taskID, origPath string, data any) (string, string, error) {
+	mp, ok := data.(map[string]any)
+	if !ok || mp == nil {
+		return "", "", errors.New("empty peer file response")
+	}
+	name, _ := mp["name"].(string)
+	if strings.TrimSpace(name) == "" {
+		name = filepath.Base(strings.TrimSpace(origPath))
+	}
+	name = sanitizeCacheSegment(filepath.Base(name), "remote_file")
+	if isBlockedExecutableExt(filepath.Ext(name)) {
+		return "", name, errors.New("安全限制：禁止直接运行远端来源的可执行程序或脚本（" + name + "）")
+	}
+
+	var rawBytes []byte
+	if dataURL, ok := mp["dataUrl"].(string); ok && strings.TrimSpace(dataURL) != "" {
+		b, _, err := decodeDataURLBytes(dataURL)
+		if err != nil {
+			return "", name, err
+		}
+		rawBytes = b
+	} else if content, ok := mp["content"].(string); ok {
+		rawBytes = []byte(content)
+	} else {
+		return "", name, errors.New("远端文件不支持跨机直接打开")
+	}
+
+	if s.store == nil || strings.TrimSpace(s.store.RootDir()) == "" {
+		return "", name, errors.New("local store unavailable")
+	}
+	safeTask := sanitizeCacheSegment(taskID, "_shared")
+	dir := filepath.Join(s.store.RootDir(), "tasks", safeTask, "remote_cache")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", name, err
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(origPath)))
+	prefix := hex.EncodeToString(sum[:4])
+	localPath := filepath.Join(dir, prefix+"_"+name)
+	if err := os.WriteFile(localPath, rawBytes, 0o644); err != nil {
+		return "", name, err
+	}
+	return localPath, name, nil
+}
+
 // resolveRemoteDispatchTarget determines whether a dispatch request should be forwarded in-place
 // to a remote owner host (or explicit targetHostId), returning target info and per-task syncKeys.
 // Mixed-ownership batches (local + remote or multiple distinct remote owners) return an explicit
@@ -309,8 +1219,16 @@ func (s *Service) resolveRemoteDispatchTarget(ctx context.Context, req domain.Di
 		return "", "", nil, false, nil
 	}
 	explicitTarget := strings.TrimSpace(req.TargetHostID)
-	if explicitTarget != "" && strings.EqualFold(explicitTarget, selfHostID) {
-		return "", "", nil, false, nil
+	resolvedExplicitName := ""
+	if explicitTarget != "" {
+		resID, resName, isSelf := s.resolveTargetHostIdentity(ctx, explicitTarget)
+		if isSelf {
+			return "", "", nil, false, nil
+		}
+		if resID != "" {
+			explicitTarget = resID
+			resolvedExplicitName = resName
+		}
 	}
 
 	syncKeys = make([]string, len(req.TaskIDs))
@@ -377,12 +1295,14 @@ func (s *Service) resolveRemoteDispatchTarget(ctx context.Context, req domain.Di
 			return "", "", nil, false, fmt.Errorf("所选任务包含归属其他主机（%s）的任务，与目标主机冲突；请先点击「接管到本机」或按主机分开派发。", canon)
 		}
 	}
-	name := ""
-	if commonOwner != "" && strings.EqualFold(explicitTarget, commonOwner) {
+	name := resolvedExplicitName
+	if name == "" && commonOwner != "" && strings.EqualFold(explicitTarget, commonOwner) {
 		name = commonName
 	}
-	if name == "" {
-		name = strings.TrimSpace(connMgr.PeerHostName(ctx, explicitTarget))
+	if name == "" || strings.EqualFold(name, explicitTarget) {
+		if hn := strings.TrimSpace(connMgr.PeerHostName(ctx, explicitTarget)); hn != "" {
+			name = hn
+		}
 	}
 	if name == "" {
 		name = explicitTarget
@@ -412,8 +1332,11 @@ func (s *Service) buildRemoteDispatchPayload(ctx context.Context, req domain.Dis
 	}
 	// Never overwrite the remote host's repository path with this host's local absolute filesystem path;
 	// only pass the sentinel "__noncode__" when explicitly dispatching as a non-code task.
+	// Otherwise resolve and pass repoCanonicalId so the target host maps to its own local repo clone.
 	if strings.TrimSpace(req.RepoPath) == "__noncode__" {
 		payload["repoPath"] = "__noncode__"
+	} else if repoCID := s.resolveRepoCanonicalIDForPath(ctx, req.RepoCanonicalID, req.RepoPath); repoCID != "" {
+		payload["repoCanonicalId"] = repoCID
 	}
 	if depID := strings.TrimSpace(req.DependsOnTaskID); depID != "" {
 		payload["dependsOnTaskId"] = depID
@@ -845,17 +1768,17 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 	if err != nil || rule == nil {
 		return nil, false, nil
 	}
-	targetHostID := strings.TrimSpace(rule.RunOnHostID)
-	if targetHostID == "" {
+	rawTargetHost := strings.TrimSpace(rule.RunOnHostID)
+	if rawTargetHost == "" {
 		return nil, false, nil
 	}
-	selfHostID := s.currentSelfHostID(ctx)
-	if selfHostID != "" && strings.EqualFold(targetHostID, selfHostID) {
+	targetHostID, resolvedHostName, isSelf := s.resolveTargetHostIdentity(ctx, rawTargetHost)
+	if isSelf || targetHostID == "" {
 		return nil, false, nil
 	}
 	connMgr := s.currentConnectManager()
-	hostName := targetHostID
-	if connMgr != nil {
+	hostName := fallbackNonEmpty(resolvedHostName, targetHostID)
+	if connMgr != nil && (hostName == "" || strings.EqualFold(hostName, targetHostID)) {
 		if hn := strings.TrimSpace(connMgr.PeerHostName(ctx, targetHostID)); hn != "" {
 			hostName = hn
 		}
@@ -874,8 +1797,12 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 		if errors.Is(callErr, connect.ErrPeerTargetIsSelf) {
 			return nil, false, nil
 		}
-		if isPeerUnreachable(callErr) {
-			return nil, true, fmt.Errorf("该规则绑定在「%s」执行，当前离线", hostName)
+		var unreach *connect.PeerUnreachableError
+		if errors.As(callErr, &unreach) {
+			if unreach.Reason == "connect_disabled" {
+				return nil, true, fmt.Errorf("该规则绑定在「%s」执行，目标主机未开启移动直连（StarHelm Connect）", hostName)
+			}
+			return nil, true, fmt.Errorf("该规则绑定在「%s」执行，当前离线或未开启直连", hostName)
 		}
 		return nil, true, callErr
 	}
@@ -890,7 +1817,7 @@ func isRemoteTaskActiveOrDeliver(remote *remoteTaskOwner, deliverNow bool) bool 
 		return true
 	}
 	switch remote.Task.Status {
-	case domain.StatusRunning, domain.StatusNeedsMe, domain.StatusQueued, domain.StatusPaused:
+	case domain.StatusRunning, domain.StatusNeedsMe, domain.StatusQueued, domain.StatusPaused, domain.StatusReview:
 		return true
 	default:
 		return false
@@ -910,6 +1837,9 @@ func (s *Service) currentSyncStatus(ctx context.Context) *domain.SyncStatus {
 	}
 	if eng := s.currentSyncEngine(); eng != nil {
 		return eng.Status(ctx)
+	}
+	if connMgr := s.currentConnectManager(); connMgr != nil {
+		return connMgr.SyncStatus(ctx)
 	}
 	return nil
 }
@@ -1408,7 +2338,9 @@ func (s *Service) StartControlledSelfUpdate(ctx context.Context, targetVersion s
 				return
 			}
 			if s.sched != nil {
-				s.sched.PrepareQuit(context.Background(), true)
+				qCtx, qCancel := context.WithTimeout(context.Background(), 6*time.Second)
+				s.sched.PrepareQuit(qCtx, true)
+				qCancel()
 			}
 			if s.ctrl != nil {
 				s.ctrl.ForceQuit()

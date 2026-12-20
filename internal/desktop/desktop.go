@@ -99,6 +99,7 @@ type Controller struct {
 	widgetLightboxWin     atomic.Pointer[mygo.Window]
 	widgetDispatchWin     atomic.Pointer[mygo.Window]
 	tray                  atomic.Pointer[mygo.Tray]
+	hotkeyMu              sync.Mutex
 	hotkey                atomic.Pointer[GlobalHotkey]
 	closeToTray           atomic.Bool
 	minimizeToTray        atomic.Bool
@@ -181,10 +182,12 @@ type Controller struct {
 	evalVisDirty     bool
 	evalStateChanged bool
 	evalStateVersion uint64
-	evalScreens      map[string]queuedScreen
-	evalScreenOrder  []string
-	evalFocusedTask  string
-	evalSteps        []AppEventPayload
+	evalScreens         map[string]queuedScreen
+	evalScreenOrder     []string
+	evalFocusedTask     string
+	evalChatStreams     map[string]AppEventPayload
+	evalChatStreamOrder []string
+	evalSteps           []AppEventPayload
 	evalOnce         sync.Once
 	trayMu           sync.Mutex
 	trayNotify       chan struct{}
@@ -205,10 +208,11 @@ type Controller struct {
 
 func NewController() *Controller {
 	c := &Controller{
-		evalNotify:   make(chan struct{}, 1),
-		evalScreens:  map[string]queuedScreen{},
-		trayNotify:   make(chan struct{}, 1),
-		droppedPaths: map[string]time.Time{},
+		evalNotify:      make(chan struct{}, 1),
+		evalScreens:     map[string]queuedScreen{},
+		evalChatStreams: map[string]AppEventPayload{},
+		trayNotify:      make(chan struct{}, 1),
+		droppedPaths:    map[string]time.Time{},
 	}
 	c.winVisible.Store(true)
 	c.winFocused.Store(true)
@@ -667,6 +671,22 @@ func (c *Controller) popNextEvalEvent() (AppEventPayload, bool) {
 			}
 			return AppEventPayload{Event: "task:screen", Payload: entry.payload}, true
 		}
+		if len(c.evalChatStreamOrder) > 0 {
+			sid := c.evalChatStreamOrder[0]
+			copy(c.evalChatStreamOrder, c.evalChatStreamOrder[1:])
+			c.evalChatStreamOrder[len(c.evalChatStreamOrder)-1] = ""
+			c.evalChatStreamOrder = c.evalChatStreamOrder[:len(c.evalChatStreamOrder)-1]
+			if len(c.evalChatStreamOrder) == 0 {
+				c.evalChatStreamOrder = nil
+			}
+			ev, ok := c.evalChatStreams[sid]
+			delete(c.evalChatStreams, sid)
+			c.evalMu.Unlock()
+			if !ok {
+				continue
+			}
+			return ev, true
+		}
 		if len(c.evalSteps) > 0 {
 			ev := c.evalSteps[0]
 			c.evalSteps[0] = AppEventPayload{}
@@ -802,39 +822,72 @@ func mergeScreenLineDeltas(prevKeep int, prevTail string, nextKeep int, nextTail
 	return prevKeep, applyScreenLineDelta(prevTail, needFromPrev, nextTail)
 }
 
-func (c *Controller) enqueueTaskScreen(payload any) bool {
-	copied := map[string]any{}
-	key := "_default"
-	incomingPrepend := false
+func cloneScreenPayload(payload any) map[string]any {
 	switch m := payload.(type) {
 	case map[string]any:
+		copied := make(map[string]any, len(m))
 		for k, v := range m {
 			copied[k] = v
+		}
+		return copied
+	case map[string]string:
+		copied := make(map[string]any, len(m))
+		for k, v := range m {
+			copied[k] = v
+		}
+		return copied
+	default:
+		return nil
+	}
+}
+
+func (c *Controller) enqueueTaskScreen(payload any) bool {
+	key := "_default"
+	var (
+		incomingPrepend  bool
+		incomingDockOnly bool
+		incomingDelta    bool
+		inSeq            uint64
+		inBase           uint64
+		inKeepLines      int
+		inTail           string
+		inMainHash       string
+		inSummary        string
+		inSeqVal         any
+	)
+	switch m := payload.(type) {
+	case map[string]any:
+		if len(m) == 0 {
+			return false
 		}
 		if id, _ := m["taskId"].(string); id != "" {
 			key = id
 		}
-		if pr, _ := m["prepend"].(bool); pr {
-			incomingPrepend = true
-		}
+		incomingPrepend, _ = m["prepend"].(bool)
+		incomingDockOnly, _ = m["dockOnly"].(bool)
+		incomingDelta, _ = m["delta"].(bool)
+		inSeqVal = m["seq"]
+		inSeq = toUint64Any(inSeqVal)
+		inBase = toUint64Any(m["baseSeq"])
+		inKeepLines = toIntAny(m["keepLines"])
+		inTail, _ = m["tail"].(string)
+		inMainHash, _ = m["mainHash"].(string)
+		inSummary, _ = m["summary"].(string)
 	case map[string]string:
-		for k, v := range m {
-			copied[k] = v
+		if len(m) == 0 {
+			return false
 		}
 		if id := m["taskId"]; id != "" {
 			key = id
 		}
-	}
-	if len(copied) == 0 {
+		inSummary = m["summary"]
+		inMainHash = m["mainHash"]
+	default:
 		return false
 	}
-	incomingDockOnly, _ := copied["dockOnly"].(bool)
-	incomingDelta, _ := copied["delta"].(bool)
+
 	c.evalMu.Lock()
 	prev, exists := c.evalScreens[key]
-	if !exists {
-		c.evalScreenOrder = append(c.evalScreenOrder, key)
-	}
 	prevDockOnly := false
 	prevDelta := false
 	var prevSeq uint64
@@ -843,43 +896,46 @@ func (c *Controller) enqueueTaskScreen(payload any) bool {
 		prevDelta, _ = prev.payload["delta"].(bool)
 		prevSeq = toUint64Any(prev.payload["seq"])
 	}
-	inSeq := toUint64Any(copied["seq"])
-	// Drop stale out-of-order frames when a newer seq is already queued for this task.
+	// Drop stale out-of-order frames BEFORE cloning the payload map.
 	if exists && prev.payload != nil && !prevDockOnly && !incomingDockOnly && inSeq > 0 && prevSeq > 0 && inSeq < prevSeq {
 		c.evalMu.Unlock()
 		return true
 	}
 	if exists && prev.payload != nil && !prevDockOnly && incomingDockOnly {
 		// NEVER let a lightweight dockOnly tick overwrite and discard a queued FULL or DELTA screen frame!
-		if s, _ := copied["summary"].(string); s != "" {
-			prev.payload["summary"] = s
+		if inSummary != "" {
+			prev.payload["summary"] = inSummary
 		}
 		c.evalScreens[key] = queuedScreen{
 			payload: prev.payload,
 			prepend: prev.prepend || incomingPrepend,
 		}
-	} else if exists && prev.payload != nil && !prevDockOnly && !prevDelta && incomingDelta {
+		c.evalMu.Unlock()
+		return true
+	}
+	if !exists {
+		c.evalScreenOrder = append(c.evalScreenOrder, key)
+	}
+	if exists && prev.payload != nil && !prevDockOnly && !prevDelta && incomingDelta {
 		// Fold incoming line-delta directly onto queued FULL screen frame when seq matches!
-		inBase := toUint64Any(copied["baseSeq"])
 		if prevSeq > 0 && inBase == prevSeq {
 			if prevScr, ok := prev.payload["screen"].(string); ok {
-				tailStr, _ := copied["tail"].(string)
-				prev.payload["screen"] = applyScreenLineDelta(prevScr, toIntAny(copied["keepLines"]), tailStr)
-				prev.payload["seq"] = copied["seq"]
-				if mh, _ := copied["mainHash"].(string); mh != "" {
-					prev.payload["mainHash"] = mh
+				prev.payload["screen"] = applyScreenLineDelta(prevScr, inKeepLines, inTail)
+				prev.payload["seq"] = inSeqVal
+				if inMainHash != "" {
+					prev.payload["mainHash"] = inMainHash
 				} else {
 					delete(prev.payload, "mainHash")
 				}
-				if s, _ := copied["summary"].(string); s != "" {
-					prev.payload["summary"] = s
+				if inSummary != "" {
+					prev.payload["summary"] = inSummary
 				}
 				c.evalScreens[key] = queuedScreen{
 					payload: prev.payload,
 					prepend: prev.prepend || incomingPrepend,
 				}
 			} else {
-				c.evalScreens[key] = queuedScreen{payload: copied, prepend: false}
+				c.evalScreens[key] = queuedScreen{payload: cloneScreenPayload(payload), prepend: false}
 			}
 		} else {
 			// Do NOT discard a queued FULL frame for a mismatched delta; keep the FULL frame intact!
@@ -887,37 +943,58 @@ func (c *Controller) enqueueTaskScreen(payload any) bool {
 		}
 	} else if exists && prev.payload != nil && prevDelta && incomingDelta {
 		// Merge two consecutive queued line-deltas into a single valid delta preserving prev.baseSeq!
-		inBase := toUint64Any(copied["baseSeq"])
 		if prevSeq > 0 && inBase == prevSeq {
 			prevTail, _ := prev.payload["tail"].(string)
-			inTail, _ := copied["tail"].(string)
-			mk, mt := mergeScreenLineDeltas(toIntAny(prev.payload["keepLines"]), prevTail, toIntAny(copied["keepLines"]), inTail)
+			mk, mt := mergeScreenLineDeltas(toIntAny(prev.payload["keepLines"]), prevTail, inKeepLines, inTail)
 			prev.payload["keepLines"] = mk
 			prev.payload["tail"] = mt
-			prev.payload["seq"] = copied["seq"]
-			if mh, _ := copied["mainHash"].(string); mh != "" {
-				prev.payload["mainHash"] = mh
+			prev.payload["seq"] = inSeqVal
+			if inMainHash != "" {
+				prev.payload["mainHash"] = inMainHash
 			} else {
 				delete(prev.payload, "mainHash")
 			}
-			if s, _ := copied["summary"].(string); s != "" {
-				prev.payload["summary"] = s
+			if inSummary != "" {
+				prev.payload["summary"] = inSummary
 			}
 			c.evalScreens[key] = queuedScreen{
 				payload: prev.payload,
 				prepend: false,
 			}
 		} else {
-			c.evalScreens[key] = queuedScreen{payload: copied, prepend: false}
+			c.evalScreens[key] = queuedScreen{payload: cloneScreenPayload(payload), prepend: false}
 		}
 	} else {
 		c.evalScreens[key] = queuedScreen{
-			payload: copied,
+			payload: cloneScreenPayload(payload),
 			prepend: !incomingDelta && (prev.prepend || incomingPrepend),
 		}
 	}
 	c.evalMu.Unlock()
 	return true
+}
+
+func (c *Controller) enqueueChatStream(payload any) {
+	key := "_default"
+	switch m := payload.(type) {
+	case map[string]any:
+		if id, _ := m["sessionId"].(string); id != "" {
+			key = id
+		}
+	case map[string]string:
+		if id := m["sessionId"]; id != "" {
+			key = id
+		}
+	}
+	c.evalMu.Lock()
+	if c.evalChatStreams == nil {
+		c.evalChatStreams = map[string]AppEventPayload{}
+	}
+	if _, exists := c.evalChatStreams[key]; !exists {
+		c.evalChatStreamOrder = append(c.evalChatStreamOrder, key)
+	}
+	c.evalChatStreams[key] = AppEventPayload{Event: "chat:stream", Payload: payload}
+	c.evalMu.Unlock()
 }
 
 // SetFocusedTask prioritizes queued task:screen IPC pushes for the currently focused task.
@@ -960,7 +1037,7 @@ func (c *Controller) PushEvent(event string, payload any) {
 		return
 	}
 	// While hidden/minimized, skip noisy incremental stream pushes; keep state:changed flowing if desktop widget is open!
-	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen" || (event == "state:changed" && !c.IsWidgetOpen())) {
+	if !c.winVisible.Load() && (event == "task:step" || event == "task:screen" || event == "chat:stream" || (event == "state:changed" && !c.IsWidgetOpen())) {
 		return
 	}
 	c.startEvalWorker()
@@ -1011,6 +1088,14 @@ func (c *Controller) PushEvent(event string, payload any) {
 			case c.evalNotify <- struct{}{}:
 			default:
 			}
+		}
+		return
+	}
+	if event == "chat:stream" {
+		c.enqueueChatStream(payload)
+		select {
+		case c.evalNotify <- struct{}{}:
+		default:
 		}
 		return
 	}
@@ -1231,9 +1316,12 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		}
 	})
 	mygo.App.OnWillQuit(func(e *mygo.QuitEvent) {
+		c.quitting.Store(true)
+		c.hotkeyMu.Lock()
 		if hk := c.hotkey.Swap(nil); hk != nil {
 			hk.Stop()
 		}
+		c.hotkeyMu.Unlock()
 		c.mu.Lock()
 		rmHook := c.removeSessionEnd
 		c.removeSessionEnd = nil
@@ -1241,8 +1329,9 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		if rmHook != nil {
 			rmHook()
 		}
+		// Flush widget geometry BEFORE triggerSessionEnd cancels ctx and closes SQLite!
+		c.flushWidgetGeometryMain(true)
 		if e != nil && e.SessionEnding {
-			c.quitting.Store(true)
 			c.triggerSessionEnd()
 		}
 		c.widgetTrusted.Store(false)
@@ -1262,7 +1351,6 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			c.widgetDispatchStopCh = nil
 		}
 		c.widgetMu.Unlock()
-		c.flushWidgetGeometryMain(true)
 		if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
 			wdp.Destroy()
 		}
@@ -1387,6 +1475,67 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			}
 		})
 
+		var showOnce sync.Once
+		var shown atomic.Bool
+		var fallbackTimer atomic.Pointer[time.Timer]
+		showMain := func() {
+			showOnce.Do(func() {
+				shown.Store(true)
+				if t := fallbackTimer.Swap(nil); t != nil {
+					t.Stop()
+				}
+				if c.quitting.Load() {
+					return
+				}
+				if opts.StartSilent && !c.pendingShow.Swap(false) {
+					return
+				}
+				mygo.RunOnMain(func() {
+					if c.quitting.Load() {
+						return
+					}
+					w := c.window.Load()
+					if w == nil || w.IsDestroyed() {
+						return
+					}
+					w.Show()
+					w.Focus()
+				})
+			})
+		}
+		// Keep window hidden until WebView2 finishes painting the first frame so Windows never flashes
+		// an empty dark/black pre-paint frame on cold startup (with a 1.5s safety fallback).
+		win.OnReadyToShow(showMain)
+
+		c.window.Store(win)
+		removeHook := installSessionEndHook(win.NativeHandle(), func() {
+			c.quitting.Store(true)
+			// Flush widget geometry FIRST while SQLite is still open, then run bounded shutdown & ForceQuit.
+			c.flushWidgetGeometryMain(true)
+			c.triggerSessionEnd()
+			c.ForceQuit()
+		})
+		c.mu.Lock()
+		c.removeSessionEnd = removeHook
+		c.mu.Unlock()
+		c.pageTrusted.Store(true)
+		// Kick off WebView2 navigation FIRST so HTML/JS/CSS parsing runs in parallel with tray & hotkey setup!
+		if err := win.Page().LoadURL(frontendURL); err != nil {
+			c.pageTrusted.Store(false)
+			startupErr = fmt.Errorf("desktop: load frontend: %w", err)
+			mygo.App.Quit()
+			return
+		}
+		if !opts.StartSilent || c.pendingShow.Load() {
+			t := time.AfterFunc(1500*time.Millisecond, showMain)
+			fallbackTimer.Store(t)
+			if shown.Load() {
+				if prev := fallbackTimer.Swap(nil); prev != nil {
+					prev.Stop()
+				}
+			}
+		}
+
 		icon := AppIcon(false)
 		// On Windows, let the HWND & Taskbar natively use the multi-resolution RT_GROUP_ICON #1
 		// embedded in StarHelm.exe (16..256px) instead of overriding with a single-size stretched PNG.
@@ -1437,55 +1586,6 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			c.SetQuickCaptureHotkey(hkSpec)
 		}
 
-		var showOnce sync.Once
-		var fallbackTimer *time.Timer
-		showMain := func() {
-			showOnce.Do(func() {
-				if fallbackTimer != nil {
-					fallbackTimer.Stop()
-				}
-				if c.quitting.Load() {
-					return
-				}
-				if opts.StartSilent && !c.pendingShow.Swap(false) {
-					return
-				}
-				mygo.RunOnMain(func() {
-					if c.quitting.Load() {
-						return
-					}
-					w := c.window.Load()
-					if w == nil || w.IsDestroyed() {
-						return
-					}
-					w.Show()
-					w.Focus()
-				})
-			})
-		}
-		// Keep window hidden until WebView2 finishes painting the first frame so Windows never flashes
-		// an empty dark/black pre-paint frame on cold startup (with a 1.5s safety fallback).
-		win.OnReadyToShow(showMain)
-
-		c.window.Store(win)
-		removeHook := installSessionEndHook(win.NativeHandle(), func() {
-			c.quitting.Store(true)
-			c.triggerSessionEnd()
-			c.ForceQuit()
-		})
-		c.mu.Lock()
-		c.removeSessionEnd = removeHook
-		c.mu.Unlock()
-		c.pageTrusted.Store(true)
-		if err := win.Page().LoadURL(frontendURL); err != nil {
-			c.pageTrusted.Store(false)
-			startupErr = fmt.Errorf("desktop: load frontend: %w", err)
-			mygo.App.Quit()
-			return
-		}
-		if !opts.StartSilent || c.pendingShow.Load() {
-			fallbackTimer = time.AfterFunc(1500*time.Millisecond, showMain)
-		}
 		if opts.Widget.Enabled {
 			wOpts := opts.Widget
 			time.AfterFunc(450*time.Millisecond, func() {
@@ -1505,8 +1605,13 @@ func (c *Controller) SetQuickCaptureHotkey(spec string) {
 	if c == nil {
 		return
 	}
+	c.hotkeyMu.Lock()
+	defer c.hotkeyMu.Unlock()
 	if prev := c.hotkey.Swap(nil); prev != nil {
 		prev.Stop()
+	}
+	if c.quitting.Load() {
+		return
 	}
 	spec = strings.TrimSpace(spec)
 	if spec == "" || strings.EqualFold(spec, "off") || strings.EqualFold(spec, "none") {

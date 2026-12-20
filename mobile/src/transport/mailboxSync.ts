@@ -16,7 +16,18 @@ import {
   randomToken,
   utf8ToBytes,
 } from '../crypto/e2ee.ts';
-import type { MobileTaskSummary, MobileWidgetAttachment, OfflineMailboxConfig, TaskStatus } from '../types.ts';
+import type {
+  AutomationRule,
+  AutomationRun,
+  MobilePeerRepoEntry,
+  MobilePeerStationInfo,
+  MobileSpacePeer,
+  MobileTaskSummary,
+  MobileWidgetAttachment,
+  OfflineMailboxConfig,
+  RouteCandidateInput,
+  TaskStatus,
+} from '../types.ts';
 
 export interface SyncEpochSubkeys {
   opsKey: Uint8Array;
@@ -762,20 +773,132 @@ function extractHostIdFromKey(objectKey: string): string {
   return '';
 }
 
+export interface ParsedSnapshotKey {
+  genKey: string;
+  partIdx: number;
+  totalParts: number;
+  hasTotal: boolean;
+}
+
+export interface SelectedSnapshotGeneration {
+  latestGen: string;
+  latestParts: string[];
+  latestKey: string;
+}
+
 /**
- * Extracts the logical snapshot generation key matching Go `internal/sync/engine.go#snapshotGenerationKey`:
- * strips trailing `.enc`, and if the remaining string ends with `_p<digits>`, strips `_p<digits>`.
+ * Parses a snapshot object key mirroring Go `internal/sync/engine.go#parseSnapshotKey`:
+ * - New multi-part format: `..._pNNNofMMM.enc` -> `{ genKey, partIdx, totalParts, hasTotal: true }`
+ * - Legacy multi-part format: `..._pNNN.enc` -> `{ genKey, partIdx, totalParts: 0, hasTotal: false }`
+ * - Single-part format: `snap_<hlc>.enc` -> `{ genKey, partIdx: 0, totalParts: 1, hasTotal: false }`
  */
-export function snapshotGenerationKey(key: string): string {
-  const base = key.endsWith('.enc') ? key.slice(0, -4) : key;
+export function parseSnapshotKey(objKey: string): ParsedSnapshotKey {
+  const base = objKey.endsWith('.enc') ? objKey.slice(0, -4) : objKey;
   const idx = base.lastIndexOf('_p');
   if (idx > 0) {
     const suffix = base.slice(idx + 2);
+    const ofIdx = suffix.indexOf('of');
+    if (ofIdx > 0) {
+      const pStr = suffix.slice(0, ofIdx);
+      const tStr = suffix.slice(ofIdx + 2);
+      if (/^[0-9]+$/.test(pStr) && /^[0-9]+$/.test(tStr)) {
+        const pVal = Number.parseInt(pStr, 10);
+        const tVal = Number.parseInt(tStr, 10);
+        if (Number.isFinite(pVal) && Number.isFinite(tVal) && pVal >= 0 && tVal > 0 && pVal < tVal) {
+          return { genKey: base.slice(0, idx), partIdx: pVal, totalParts: tVal, hasTotal: true };
+        }
+      }
+    }
     if (suffix.length > 0 && /^[0-9]+$/.test(suffix)) {
-      return base.slice(0, idx);
+      const pVal = Number.parseInt(suffix, 10);
+      return { genKey: base.slice(0, idx), partIdx: pVal, totalParts: 0, hasTotal: false };
     }
   }
-  return base;
+  return { genKey: base, partIdx: 0, totalParts: 1, hasTotal: false };
+}
+
+/**
+ * Extracts the logical snapshot generation key matching Go `internal/sync/engine.go#snapshotGenerationKey`:
+ * strips trailing `.enc` and any `_pNNNofMMM` or `_pNNN` part suffix.
+ */
+export function snapshotGenerationKey(key: string): string {
+  return parseSnapshotKey(key).genKey;
+}
+
+/**
+ * Groups snapshot keys by generation, discards incomplete multi-part generations (where keys encode
+ * `_pNNNofMMM` and any part `0..MMM-1` is missing or totals conflict), and returns the newest complete
+ * generation key, its part keys ordered ascending by `partIdx`, and the canonical latest key.
+ * Legacy keys without `ofMMM` (single-part `snap_<hlc>.enc` or legacy `_p000.enc`) are treated as complete.
+ */
+export function selectLatestCompleteSnapshotGen(snapKeys: string[]): SelectedSnapshotGeneration {
+  if (!Array.isArray(snapKeys) || snapKeys.length === 0) {
+    return { latestGen: '', latestParts: [], latestKey: '' };
+  }
+  type PartInfo = ParsedSnapshotKey & { key: string };
+  const byGen = new Map<string, PartInfo[]>();
+  const genOrder: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const sk of snapKeys) {
+    if (!sk || seenKeys.has(sk)) continue;
+    seenKeys.add(sk);
+    const parsed = parseSnapshotKey(sk);
+    let items = byGen.get(parsed.genKey);
+    if (!items) {
+      items = [];
+      byGen.set(parsed.genKey, items);
+      genOrder.push(parsed.genKey);
+    }
+    items.push({ ...parsed, key: sk });
+  }
+  genOrder.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  for (let i = genOrder.length - 1; i >= 0; i--) {
+    const gen = genOrder[i];
+    const items = byGen.get(gen)!;
+    let hasDeclaredTotal = false;
+    let expectedTotal = 0;
+    let consistent = true;
+    const present = new Set<number>();
+    for (const it of items) {
+      if (it.hasTotal) {
+        hasDeclaredTotal = true;
+        if (expectedTotal === 0) {
+          expectedTotal = it.totalParts;
+        } else if (it.totalParts !== expectedTotal) {
+          consistent = false;
+          break;
+        }
+        present.add(it.partIdx);
+      }
+    }
+    if (hasDeclaredTotal) {
+      if (!consistent || expectedTotal <= 0 || present.size !== expectedTotal) {
+        continue;
+      }
+      let complete = true;
+      for (let p = 0; p < expectedTotal; p++) {
+        if (!present.has(p)) {
+          complete = false;
+          break;
+        }
+      }
+      if (!complete) {
+        continue;
+      }
+    }
+    items.sort((a, b) => {
+      if (a.partIdx !== b.partIdx) return a.partIdx - b.partIdx;
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+    });
+    const latestParts = items.map(it => it.key);
+    return {
+      latestGen: gen,
+      latestParts,
+      latestKey: latestParts[latestParts.length - 1] || '',
+    };
+  }
+  return { latestGen: '', latestParts: [], latestKey: '' };
 }
 
 function parseEpochMsToken(token: string): number | null {
@@ -798,7 +921,7 @@ function parseEpochMsToken(token: string): number | null {
 
 /**
  * Extracts the millisecond timestamp prefix from a host snapshot key
- * (`hosts/<hostId>/snapshots/snap_<hlc|ms>[_pNNN].enc`) or op chunk key
+ * (`hosts/<hostId>/snapshots/snap_<hlc|ms>[_pNNN[ofMMM]].enc`) or op chunk key
  * (`hosts/<hostId>/ops/<hexMs|decMs>_<rest>.enc`). Returns `null` when unrecognized.
  */
 export function extractMailboxObjectTimestampMs(objectKey: string): number | null {
@@ -944,6 +1067,7 @@ function normalizeSnapshotTasks(rawObj: unknown): MobileTaskSummary[] {
       ownerHostId: typeof t.ownerHostId === 'string' ? t.ownerHostId : undefined,
       ownerHostName: typeof t.ownerHostName === 'string' ? t.ownerHostName : undefined,
       targetHostId: typeof t.targetHostId === 'string' ? t.targetHostId : undefined,
+      scheduledDispatchAt: typeof t.scheduledDispatchAt === 'string' ? t.scheduledDispatchAt : undefined,
       updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : nowIso,
       createdAt: typeof t.createdAt === 'string' ? t.createdAt : nowIso,
     });
@@ -1003,6 +1127,7 @@ interface TaskReplayState {
   ownerHostId?: string;
   ownerHostName?: string;
   targetHostId?: string;
+  scheduledDispatchAt?: string;
   createdAt: string;
   createdAtExplicit: boolean;
   updatedAt: string;
@@ -1251,6 +1376,7 @@ export function replaySyncOpsToTasks(
       ownerHostId: t.ownerHostId,
       ownerHostName: t.ownerHostName,
       targetHostId: t.targetHostId,
+      scheduledDispatchAt: t.scheduledDispatchAt,
       createdAt: cIso,
       createdAtExplicit: Boolean(t.createdAt),
       updatedAt: uIso,
@@ -1623,6 +1749,14 @@ export function replaySyncOpsToTasks(
       case 'targetHostId':
         if (typeof val === 'string') st.targetHostId = val || undefined;
         break;
+      case 'scheduled_dispatch_at':
+      case 'scheduledDispatchAt':
+        if (typeof val === 'string') {
+          st.scheduledDispatchAt = val || undefined;
+        } else if (val === null) {
+          st.scheduledDispatchAt = undefined;
+        }
+        break;
       case 'created_at':
       case 'createdAt':
         if (typeof val === 'string' && val) {
@@ -1714,6 +1848,7 @@ export function replaySyncOpsToTasks(
       ownerHostId: st.ownerHostId,
       ownerHostName: st.ownerHostName,
       targetHostId: st.targetHostId,
+      ...(st.scheduledDispatchAt ? { scheduledDispatchAt: st.scheduledDispatchAt } : {}),
       updatedAt: st.maxHlcMs > 0 ? new Date(st.maxHlcMs).toISOString() : st.updatedAt || nowIsoFallback,
       createdAt: st.createdAtExplicit
         ? st.createdAt
@@ -1729,6 +1864,188 @@ export function replaySyncOpsToTasks(
     return ub < ua ? -1 : ub > ua ? 1 : 0;
   });
   return out;
+}
+
+/**
+ * Parses a decrypted `hosts/<hostId>/profile.enc` payload into a normalized `MobileSpacePeer`,
+ * preserving cross-device execution capabilities (`maxConcurrency`, `readyStations`, `repoEntries`, `mappedRepos`).
+ */
+export function parseSyncPeerProfile(rawObj: unknown, fallbackHostId = ''): MobileSpacePeer | null {
+  if (!rawObj || typeof rawObj !== 'object') return null;
+  const obj = rawObj as Record<string, unknown>;
+  const hostId = String(obj.hostId || fallbackHostId || '').trim();
+  if (!hostId) return null;
+  const hostName = String(obj.hostName || hostId).trim() || hostId;
+  const hostPubKey = typeof obj.hostPubKey === 'string' ? obj.hostPubKey.trim() : '';
+  const activeRuns =
+    typeof obj.activeRuns === 'number' && Number.isFinite(obj.activeRuns) && obj.activeRuns >= 0
+      ? Math.floor(obj.activeRuns)
+      : 0;
+  const maxConcurrency =
+    typeof obj.maxConcurrency === 'number' && Number.isFinite(obj.maxConcurrency) && obj.maxConcurrency > 0
+      ? Math.floor(obj.maxConcurrency)
+      : undefined;
+
+  let readyStations: MobilePeerStationInfo[] | undefined;
+  if (Array.isArray(obj.readyStations)) {
+    const parsedStations: MobilePeerStationInfo[] = [];
+    for (const item of obj.readyStations) {
+      if (!item || typeof item !== 'object') continue;
+      const st = item as Record<string, unknown>;
+      const id = String(st.id || '').trim();
+      if (!id) continue;
+      const name = String(st.name || id).trim() || id;
+      const subAgents = Array.isArray(st.subAgents)
+        ? st.subAgents.map(s => String(s || '').trim()).filter(Boolean)
+        : undefined;
+      parsedStations.push({
+        id,
+        name,
+        ...(typeof st.ready === 'boolean' ? { ready: st.ready } : {}),
+        ...(typeof st.defaultModel === 'string' && st.defaultModel.trim()
+          ? { defaultModel: st.defaultModel.trim() }
+          : {}),
+        ...(subAgents && subAgents.length > 0 ? { subAgents } : {}),
+      });
+    }
+    readyStations = parsedStations;
+  }
+
+  let repoEntries: MobilePeerRepoEntry[] | undefined;
+  if (Array.isArray(obj.repoEntries)) {
+    const parsedRepos: MobilePeerRepoEntry[] = [];
+    for (const item of obj.repoEntries) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const canonicalId = String(r.canonicalId || r.repoCanonicalId || '').trim();
+      if (!canonicalId) continue;
+      const name = String(r.name || r.repoName || canonicalId).trim() || canonicalId;
+      parsedRepos.push({ canonicalId, name });
+    }
+    repoEntries = parsedRepos;
+  }
+
+  const mappedRepos = Array.isArray(obj.mappedRepos)
+    ? obj.mappedRepos.map(s => String(s || '').trim()).filter(Boolean)
+    : undefined;
+
+  const rawRoutes = Array.isArray(obj.routes)
+    ? (obj.routes as RouteCandidateInput[])
+    : Array.isArray(obj.connectRoutes)
+      ? (obj.connectRoutes as RouteCandidateInput[])
+      : [];
+
+  return {
+    hostId,
+    hostName,
+    hostPubKey,
+    online: Boolean(obj.online),
+    ...(typeof obj.connectEnabled === 'boolean' ? { connectEnabled: obj.connectEnabled } : {}),
+    activeRuns,
+    ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+    ...(readyStations !== undefined ? { readyStations } : {}),
+    ...(repoEntries !== undefined ? { repoEntries } : {}),
+    ...(mappedRepos && mappedRepos.length > 0 ? { mappedRepos } : {}),
+    routes: rawRoutes,
+    ...(typeof obj.lastHeartbeat === 'string' && obj.lastHeartbeat.trim()
+      ? { lastHeartbeat: obj.lastHeartbeat.trim() }
+      : {}),
+  };
+}
+
+/**
+ * Normalizes a synced or RPC-provided `AutomationRule`, preserving `runOnHostId` & `repoCanonicalId`.
+ */
+export function normalizeAutomationRule(rawObj: unknown): AutomationRule | null {
+  if (!rawObj || typeof rawObj !== 'object') return null;
+  const r = rawObj as Record<string, unknown>;
+  const id = String(r.id || r.syncKey || '').trim();
+  const name = String(r.name || '').trim();
+  if (!id && !name) return null;
+  const rawTr = (r.trigger && typeof r.trigger === 'object' ? r.trigger : {}) as Record<string, unknown>;
+  const runOnHostId =
+    typeof r.runOnHostId === 'string'
+      ? r.runOnHostId.trim()
+      : typeof r.run_on_host_id === 'string'
+        ? r.run_on_host_id.trim()
+        : undefined;
+  const repoCanonicalId =
+    typeof r.repoCanonicalId === 'string'
+      ? r.repoCanonicalId.trim()
+      : typeof r.repo_canonical_id === 'string'
+        ? r.repo_canonical_id.trim()
+        : undefined;
+  return {
+    id,
+    ...(typeof r.syncKey === 'string' && r.syncKey.trim() ? { syncKey: r.syncKey.trim() } : {}),
+    ...(runOnHostId !== undefined ? { runOnHostId } : {}),
+    name,
+    description: typeof r.description === 'string' ? r.description : undefined,
+    enabled: Boolean(r.enabled),
+    trigger: {
+      kind: (typeof rawTr.kind === 'string' ? rawTr.kind : 'cron') as AutomationRule['trigger']['kind'],
+      cronExpr: typeof rawTr.cronExpr === 'string' ? rawTr.cronExpr : undefined,
+      intervalMinutes: typeof rawTr.intervalMinutes === 'number' ? rawTr.intervalMinutes : undefined,
+      timeOfDay: typeof rawTr.timeOfDay === 'string' ? rawTr.timeOfDay : undefined,
+      weekdays: Array.isArray(rawTr.weekdays) ? rawTr.weekdays.map(Number).filter(Number.isFinite) : undefined,
+      eventKind: typeof rawTr.eventKind === 'string' ? rawTr.eventKind : undefined,
+    },
+    prompt: typeof r.prompt === 'string' ? r.prompt : '',
+    stationId: typeof r.stationId === 'string' ? r.stationId : '',
+    subAgent: typeof r.subAgent === 'string' ? r.subAgent : undefined,
+    model: typeof r.model === 'string' ? r.model : undefined,
+    effort: typeof r.effort === 'string' ? r.effort : undefined,
+    repoPath: typeof r.repoPath === 'string' ? r.repoPath : undefined,
+    ...(repoCanonicalId ? { repoCanonicalId } : {}),
+    isCodeTask: Boolean(r.isCodeTask),
+    permissionMode: typeof r.permissionMode === 'string' ? r.permissionMode : undefined,
+    sandbox: typeof r.sandbox === 'string' ? r.sandbox : undefined,
+    autoAccept: typeof r.autoAccept === 'boolean' ? r.autoAccept : undefined,
+    skipIfRunning: typeof r.skipIfRunning === 'boolean' ? r.skipIfRunning : undefined,
+    maxRetainRuns: typeof r.maxRetainRuns === 'number' ? r.maxRetainRuns : undefined,
+    maxRetainDays: typeof r.maxRetainDays === 'number' ? r.maxRetainDays : undefined,
+    callbacks: Array.isArray(r.callbacks) ? (r.callbacks as AutomationRule['callbacks']) : undefined,
+    lastRunAt: typeof r.lastRunAt === 'string' ? r.lastRunAt : r.lastRunAt === null ? null : undefined,
+    nextRunAt: typeof r.nextRunAt === 'string' ? r.nextRunAt : r.nextRunAt === null ? null : undefined,
+    lastStatus: typeof r.lastStatus === 'string' ? r.lastStatus : undefined,
+    runCount: typeof r.runCount === 'number' ? r.runCount : undefined,
+    createdAt: typeof r.createdAt === 'string' ? r.createdAt : undefined,
+    updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : undefined,
+  };
+}
+
+/**
+ * Normalizes a synced or RPC-provided `AutomationRun`, preserving `hostId`.
+ */
+export function normalizeAutomationRun(rawObj: unknown): AutomationRun | null {
+  if (!rawObj || typeof rawObj !== 'object') return null;
+  const r = rawObj as Record<string, unknown>;
+  const id = String(r.id || '').trim();
+  const automationId = String(r.automationId || '').trim();
+  if (!id || !automationId) return null;
+  const hostId =
+    typeof r.hostId === 'string'
+      ? r.hostId.trim()
+      : typeof r.host_id === 'string'
+        ? r.host_id.trim()
+        : undefined;
+  return {
+    id,
+    automationId,
+    automationName: String(r.automationName || automationId),
+    ...(hostId ? { hostId } : {}),
+    triggerReason: String(r.triggerReason || ''),
+    taskId: typeof r.taskId === 'string' ? r.taskId : undefined,
+    status: String(r.status || 'running'),
+    startedAt: String(r.startedAt || ''),
+    finishedAt: typeof r.finishedAt === 'string' ? r.finishedAt : r.finishedAt === null ? null : undefined,
+    durationSec: typeof r.durationSec === 'number' ? r.durationSec : undefined,
+    summary: typeof r.summary === 'string' ? r.summary : undefined,
+    error: typeof r.error === 'string' ? r.error : undefined,
+    callbackResults: Array.isArray(r.callbackResults)
+      ? (r.callbackResults as AutomationRun['callbackResults'])
+      : undefined,
+  };
 }
 
 function parseChunkOps(plainText: string): MobileOfflineOpRecord[] {
@@ -2290,12 +2607,8 @@ export class OfflineMailboxClient {
     const latestSnapTasks: Array<{ hostId: string; snapKey: string; genMs: number | null }> = [];
     for (const [hostId, snapKeys] of snapshotsByHost.entries()) {
       if (snapKeys.length === 0) continue;
-      snapKeys.sort();
-      const latestGen = snapshotGenerationKey(snapKeys[snapKeys.length - 1]);
-      for (const snapKey of snapKeys) {
-        if (snapshotGenerationKey(snapKey) !== latestGen) {
-          continue;
-        }
+      const { latestParts } = selectLatestCompleteSnapshotGen(snapKeys);
+      for (const snapKey of latestParts) {
         latestSnapTasks.push({
           hostId,
           snapKey,
@@ -2445,6 +2758,35 @@ export class OfflineMailboxClient {
       skippedPreSnapshotOps,
       fetchedAt,
     };
+  }
+
+  /**
+   * Decrypts `hosts/<hostId>/profile.enc` entries from the mailbox into normalized `MobileSpacePeer[]`
+   * preserving `maxConcurrency`, `readyStations`, `repoEntries`, and `mappedRepos`.
+   */
+  public async fetchPeerProfiles(opts?: { concurrency?: number }): Promise<MobileSpacePeer[]> {
+    const concurrency = Math.max(1, Math.min(16, opts?.concurrency ?? DEFAULT_MAILBOX_FETCH_CONCURRENCY));
+    const entries = await this.listObjects('hosts/');
+    const profileTargets: Array<{ hostId: string; key: string }> = [];
+    const seen = new Set<string>();
+    for (const e of entries) {
+      const key = String(e.key || '').replace(/^\/+/, '');
+      const hostId = extractHostIdFromKey(key);
+      if (!hostId || key !== `hosts/${hostId}/profile.enc` || seen.has(hostId)) continue;
+      seen.add(hostId);
+      profileTargets.push({ hostId, key });
+    }
+    const results = await mapWithConcurrency(profileTargets, concurrency, async item => {
+      try {
+        const { data } = await this.getObject(item.key);
+        const plainBytes = await maybeGunzip(this.decryptHostObject(item.hostId, item.key, data));
+        const parsed = JSON.parse(bytesToUtf8(plainBytes)) as unknown;
+        return parseSyncPeerProfile(parsed, item.hostId);
+      } catch {
+        return null;
+      }
+    });
+    return results.filter((p): p is MobileSpacePeer => Boolean(p));
   }
 
   /**

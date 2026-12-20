@@ -58,15 +58,26 @@ function heartbeatMs(peer: MobileSpacePeer): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
+function peerLoadRatio(peer: MobileSpacePeer): number {
+  const runs = Math.max(0, Number(peer.activeRuns) || 0);
+  const cap =
+    typeof peer.maxConcurrency === 'number' && Number.isFinite(peer.maxConcurrency) && peer.maxConcurrency > 0
+      ? peer.maxConcurrency
+      : 4;
+  return runs / cap;
+}
+
 /**
  * Recommends the best online desktop peer for dispatching a new task:
- * picks the online peer with the fewest active runs, tie-breaking by local route quality
- * (LAN > Tailscale > Relay) and freshest heartbeat.
+ * ranks online peers by load ratio (`activeRuns / (maxConcurrency || 4)`), tie-breaking by
+ * fewer active runs, local route quality (LAN > Tailscale > Relay), and freshest heartbeat.
  */
 export function recommendDispatchHost(peers: MobileSpacePeer[]): MobileSpacePeer | null {
   const online = (peers || []).filter(p => Boolean(p && p.hostId && p.online));
   if (online.length === 0) return null;
   const sorted = [...online].sort((a, b) => {
+    const ratioDiff = peerLoadRatio(a) - peerLoadRatio(b);
+    if (Math.abs(ratioDiff) > 1e-9) return ratioDiff;
     const runsDiff = (a.activeRuns ?? 0) - (b.activeRuns ?? 0);
     if (runsDiff !== 0) return runsDiff;
     const routeDiff = bestRouteRank(a) - bestRouteRank(b);
@@ -264,8 +275,15 @@ export async function drainPendingOutbox(
     for (const item of candidates) {
       const rawPayload = { ...(item.payload || {}) };
       const dispatchAfter = Boolean(rawPayload.dispatchAfter);
+      const createTargetHostId =
+        item.action === 'mobile.createTask' && typeof rawPayload.targetHostId === 'string'
+          ? rawPayload.targetHostId.trim()
+          : '';
       if ('dispatchAfter' in rawPayload) {
         delete rawPayload.dispatchAfter;
+      }
+      if (item.action === 'mobile.createTask' && 'targetHostId' in rawPayload) {
+        delete rawPayload.targetHostId;
       }
       const itemSyncKey = String(
         item.syncKey ||
@@ -318,6 +336,7 @@ export async function drainPendingOutbox(
                   ...(tid ? { taskId: tid } : {}),
                   ...(createdSk ? { syncKey: createdSk } : {}),
                   stationId: opts.defaultStationId,
+                  ...(createTargetHostId ? { targetHostId: createTargetHostId } : {}),
                 },
                 {
                   idempotent: true,
@@ -563,4 +582,148 @@ export class SpaceRouter {
       spaceId: opts.spaceId ?? (this.spaceId || undefined),
     });
   }
+}
+
+export interface QuickCreateImageInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface OnlineQuickCreateInput {
+  title: string;
+  description: string;
+  startAt?: string;
+  due: string;
+  priority: number;
+  images?: QuickCreateImageInput[];
+  dispatchAfter?: boolean;
+  targetHostId?: string;
+  defaultStationId?: string;
+}
+
+export interface OnlineQuickCreateDeps {
+  activeHostId: string;
+  activeClient: OutboxRpcClient;
+  getOrConnectPeerClient: (targetHostId: string) => Promise<OutboxRpcClient | null>;
+  callSpaceRoutedDispatch?: (
+    payload: Record<string, unknown>,
+    ctx: SpaceRouteContext,
+    opts?: { idempotent?: boolean; clientRequestId?: string; timeoutMs?: number },
+  ) => Promise<unknown>;
+  peerDisplayName?: (targetHostId: string) => string;
+}
+
+export interface OnlineQuickCreateResult {
+  taskId: string;
+  syncKey: string;
+  routedToTargetPeer: boolean;
+  targetHostId: string;
+  dispatched: boolean;
+}
+
+export class TargetPeerUnreachableError extends Error {
+  public readonly targetHostId: string;
+
+  constructor(targetHostId: string, message: string) {
+    super(message);
+    this.name = 'TargetPeerUnreachableError';
+    this.targetHostId = targetHostId;
+  }
+}
+
+/**
+ * Executes an online QuickCreate ("保存" / "保存并派发").
+ * When `dispatchAfter` targets a non-active peer (`targetHostId !== activeHostId`, case-insensitive),
+ * connects to that peer FIRST (before creating the task) and sends `mobile.createTask`, every
+ * `mobile.attachImage`, and `mobile.dispatchTask` directly to that peer so the brand-new task and
+ * attachments exist locally on the dispatching host. If the target peer cannot be reached, throws
+ * `TargetPeerUnreachableError` without creating an orphaned task on the active host.
+ */
+export async function executeOnlineQuickCreate(
+  input: OnlineQuickCreateInput,
+  deps: OnlineQuickCreateDeps,
+): Promise<OnlineQuickCreateResult> {
+  const cleanTargetHostId = String(input.targetHostId || '').trim();
+  const cleanActiveHostId = String(deps.activeHostId || '').trim();
+  const isCrossHostDispatch = Boolean(
+    input.dispatchAfter &&
+      cleanTargetHostId &&
+      cleanActiveHostId &&
+      cleanTargetHostId.toLowerCase() !== cleanActiveHostId.toLowerCase(),
+  );
+
+  let createClient: OutboxRpcClient = deps.activeClient;
+  if (isCrossHostDispatch) {
+    const targetClient = await deps.getOrConnectPeerClient(cleanTargetHostId);
+    if (!targetClient) {
+      const peerLabel = deps.peerDisplayName?.(cleanTargetHostId) || cleanTargetHostId;
+      throw new TargetPeerUnreachableError(
+        cleanTargetHostId,
+        `目标电脑「${peerLabel}」当前无法连接，未创建任务，请选择其他在线电脑或稍后重试`,
+      );
+    }
+    createClient = targetClient;
+  }
+
+  const created = await createClient.call<{ task?: { id: string; syncKey?: string }; id?: string }>(
+    'mobile.createTask',
+    {
+      title: input.title,
+      description: input.description,
+      startAt: input.startAt || '',
+      due: input.due,
+      priority: input.priority,
+    },
+    { idempotent: true },
+  );
+  const taskId = String(created?.task?.id || created?.id || '').trim();
+  const syncKey = String(created?.task?.syncKey || '').trim();
+
+  const uploadImages = Array.isArray(input.images) ? input.images : [];
+  if (taskId && uploadImages.length > 0) {
+    for (const img of uploadImages) {
+      await createClient.call(
+        'mobile.attachImage',
+        {
+          taskId,
+          ...(syncKey ? { syncKey } : {}),
+          name: img.name,
+          mimeType: img.mimeType,
+          dataBase64: img.dataBase64,
+        },
+        { idempotent: true },
+      );
+    }
+  }
+
+  let dispatched = false;
+  if (input.dispatchAfter && taskId && input.defaultStationId) {
+    const dispatchPayload: Record<string, unknown> = {
+      taskId,
+      ...(syncKey ? { syncKey } : {}),
+      stationId: input.defaultStationId,
+      ...(cleanTargetHostId ? { targetHostId: cleanTargetHostId } : {}),
+    };
+    if (isCrossHostDispatch) {
+      await createClient.call('mobile.dispatchTask', dispatchPayload, { idempotent: true });
+    } else if (deps.callSpaceRoutedDispatch) {
+      await deps.callSpaceRoutedDispatch(
+        dispatchPayload,
+        { targetHostId: cleanTargetHostId || cleanActiveHostId || undefined },
+        { idempotent: true },
+      );
+    } else {
+      await createClient.call('mobile.dispatchTask', dispatchPayload, { idempotent: true });
+    }
+    dispatched = true;
+  }
+
+  return {
+    taskId,
+    syncKey,
+    routedToTargetPeer: isCrossHostDispatch,
+    targetHostId: isCrossHostDispatch ? cleanTargetHostId : cleanActiveHostId,
+    dispatched,
+  };
 }

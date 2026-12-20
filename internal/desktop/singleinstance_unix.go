@@ -46,6 +46,10 @@ func (s *SingleInstance) SetRPCHandler(fn RPCHandlerFunc) {
 }
 
 func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, bool, error) {
+	return AcquireSingleInstanceWithOptions(dataRoot, onWake, false)
+}
+
+func AcquireSingleInstanceWithOptions(dataRoot string, onWake func(), waitOnly bool) (*SingleInstance, bool, error) {
 	if err := os.MkdirAll(dataRoot, 0o755); err != nil {
 		return nil, false, err
 	}
@@ -60,6 +64,9 @@ func AcquireSingleInstance(dataRoot string, onWake func()) (*SingleInstance, boo
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
+		if waitOnly {
+			return nil, true, nil
+		}
 		if b, readErr := os.ReadFile(portFile); readErr == nil {
 			addr := strings.TrimSpace(string(b))
 			if strings.HasPrefix(addr, "127.0.0.1:") {

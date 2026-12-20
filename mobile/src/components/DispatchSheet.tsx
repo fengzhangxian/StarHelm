@@ -13,7 +13,13 @@ import { BottomSheet } from './BottomSheet';
 import { GlassButton, GlassSwitch } from './LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
 import { recommendDispatchHost } from '../transport/spaceRouter';
-import type { MobileBootstrapData, MobileTaskSummary } from '../types';
+import {
+  formatPeerLoadLabel,
+  pickValidStationIdForPeer,
+  resolveEffectiveStationsForPeer,
+  resolvePeerRepoEntries,
+} from '../utils/dispatchHelpers';
+import type { MobileBootstrapData, MobileSpacePeer, MobileTaskSummary } from '../types';
 
 export interface DispatchPayload {
   taskIds: string[];
@@ -25,6 +31,7 @@ export interface DispatchPayload {
   model?: string;
   effort?: string;
   repoPath?: string;
+  repoCanonicalId?: string;
   useWorktree?: boolean;
   extraNotes?: string;
 }
@@ -74,12 +81,30 @@ export function DispatchSheet({
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
   const [repoPath, setRepoPath] = useState('');
+  const [repoCanonicalId, setRepoCanonicalId] = useState('');
   const [useWorktree, setUseWorktree] = useState(true);
   const [extraNotes, setExtraNotes] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
 
+  const applyPeerSelection = (peer: MobileSpacePeer | null, currentStationId: string) => {
+    const nextStations = resolveEffectiveStationsForPeer(stations, peer);
+    const nextStId = pickValidStationIdForPeer(currentStationId, nextStations);
+    if (nextStId !== currentStationId) {
+      const stObj = nextStations.find(s => s.id === nextStId) || nextStations[0];
+      setStationId(stObj?.id || '');
+      const defSub = stObj?.subAgents?.find(a => a.default);
+      setSubAgent(defSub?.id || '');
+      setModel(defSub?.defaultModel || stObj?.defaultModel || '');
+    }
+    const nextPeerRepos = resolvePeerRepoEntries(peer);
+    if (repoCanonicalId && !nextPeerRepos.some(r => r.canonicalId === repoCanonicalId)) {
+      setRepoCanonicalId('');
+    }
+  };
+
   useEffect(() => {
     if (!visible || tasks.length === 0) return;
+    let initHostId = '';
     if (spacePeers.length > 0) {
       const recommended = recommendDispatchHost(spacePeers);
       const taskTargetOnline = primaryTask?.targetHostId
@@ -88,17 +113,18 @@ export function DispatchSheet({
       const activeOnline = bootstrap?.hostId
         ? spacePeers.find(p => p.hostId === bootstrap.hostId && p.online)
         : undefined;
-      setTargetHostId(
+      initHostId =
         taskTargetOnline?.hostId ||
-          recommended?.hostId ||
-          activeOnline?.hostId ||
-          '',
-      );
-    } else {
-      setTargetHostId('');
+        recommended?.hostId ||
+        activeOnline?.hostId ||
+        '';
     }
-    const defSt = initialStationId || primaryTask?.stationId || stations[0]?.id || '';
-    const stObj = stations.find(s => s.id === defSt) || stations[0];
+    setTargetHostId(initHostId);
+    const initPeer = initHostId ? spacePeers.find(p => p.hostId === initHostId) || null : null;
+    const initStations = resolveEffectiveStationsForPeer(stations, initPeer);
+    const preferredSt = initialStationId || primaryTask?.stationId || initStations[0]?.id || '';
+    const validStId = pickValidStationIdForPeer(preferredSt, initStations);
+    const stObj = initStations.find(s => s.id === validStId) || initStations[0];
     setStationId(stObj?.id || '');
     setStrategy('single');
     const defSub = stObj?.subAgents?.find(a => a.default);
@@ -106,16 +132,34 @@ export function DispatchSheet({
     setModel(defSub?.defaultModel || primaryTask?.model || stObj?.defaultModel || '');
     setEffort('');
     setRepoPath(primaryTask?.repoPath || bootstrap?.defaultWorkspace || repos[0]?.path || '');
+    setRepoCanonicalId('');
     setUseWorktree(true);
     setExtraNotes('');
     setShowAdvanced(false);
   }, [visible, taskKey, initialStationId, bootstrap?.hostId, spacePeers]);
 
   const hasOnlineSpacePeer = spacePeers.some(p => p.online);
+  const selectedPeer = useMemo(
+    () => (targetHostId ? spacePeers.find(p => p.hostId === targetHostId) || null : null),
+    [spacePeers, targetHostId],
+  );
   const isCrossHost = Boolean(
     targetHostId && bootstrap?.hostId && targetHostId !== bootstrap.hostId,
   );
-  const curStation = stations.find(s => s.id === stationId);
+  const effectiveStations = useMemo(
+    () => resolveEffectiveStationsForPeer(stations, selectedPeer),
+    [stations, selectedPeer],
+  );
+  const hasAnyPeerReadyStation = effectiveStations.some(s => s.peerReady);
+  const peerRepos = useMemo(
+    () => resolvePeerRepoEntries(selectedPeer),
+    [selectedPeer],
+  );
+  const selectedPeerRepo = useMemo(
+    () => peerRepos.find(r => r.canonicalId === repoCanonicalId) || null,
+    [peerRepos, repoCanonicalId],
+  );
+  const curStation = effectiveStations.find(s => s.id === stationId);
   const subAgents = curStation?.subAgents || [];
   const curSub = subAgents.find(a => a.id === subAgent) || subAgents.find(a => a.default);
   const models = curSub?.availableModels?.length
@@ -136,6 +180,7 @@ export function DispatchSheet({
       model: model || undefined,
       effort: effort || undefined,
       repoPath: isCrossHost ? '' : repoPath || undefined,
+      repoCanonicalId: isCrossHost && repoCanonicalId ? repoCanonicalId : undefined,
       useWorktree,
       extraNotes: extraNotes.trim() || undefined,
     });
@@ -230,11 +275,7 @@ export function DispatchSheet({
             <View style={styles.chipWrap}>
               {spacePeers.map(peer => {
                 const active = peer.online && peer.hostId === targetHostId;
-                const statusText = peer.online
-                  ? peer.activeRuns > 0
-                    ? `${peer.activeRuns}`
-                    : '空闲'
-                  : '离线';
+                const statusText = formatPeerLoadLabel(peer);
                 return (
                   <Pressable
                     key={peer.hostId}
@@ -252,6 +293,7 @@ export function DispatchSheet({
                       if (!peer.online) return;
                       Haptics.selectionAsync().catch(() => {});
                       setTargetHostId(peer.hostId);
+                      applyPeerSelection(peer, stationId);
                     }}
                   >
                     <View
@@ -286,7 +328,11 @@ export function DispatchSheet({
               <View style={[styles.crossHostHint, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                 <Ionicons name="git-network-outline" size={13} color={theme.accent} />
                 <Text style={{ color: theme.text2, fontSize: 11.5, flex: 1 }}>
-                  将使用目标主机本地仓库映射
+                  {selectedPeerRepo
+                    ? `目标主机项目：${selectedPeerRepo.name}`
+                    : peerRepos.length > 0
+                      ? '将自动匹配目标主机映射仓库（可在下方高级选项指定）'
+                      : '将使用目标主机本地仓库映射'}
                 </Text>
               </View>
             )}
@@ -300,19 +346,24 @@ export function DispatchSheet({
 
         <Text style={[styles.lbl, { color: theme.text3 }]}>执行工位</Text>
         <View style={styles.chipWrap}>
-          {stations.map(st => {
+          {effectiveStations.map(st => {
             const active = st.id === stationId;
+            const disabledSt = !st.peerReady && hasAnyPeerReadyStation;
             return (
               <Pressable
                 key={st.id}
+                disabled={disabledSt}
                 style={[
                   styles.chip,
+                  styles.stationChip,
                   {
                     backgroundColor: active ? theme.accentSoft : theme.sub,
                     borderColor: active ? theme.accent : theme.border,
+                    opacity: st.peerReady ? 1 : 0.48,
                   },
                 ]}
                 onPress={() => {
+                  if (disabledSt) return;
                   Haptics.selectionAsync().catch(() => {});
                   setStationId(st.id);
                   const defSub = st.subAgents?.find(a => a.default);
@@ -320,13 +371,22 @@ export function DispatchSheet({
                   setModel(defSub?.defaultModel || st.defaultModel || '');
                 }}
               >
-                <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 13, fontWeight: '600' }}>
+                <Text
+                  style={{
+                    color: active ? theme.accent : st.peerReady ? theme.text1 : theme.text3,
+                    fontSize: 13,
+                    fontWeight: '600',
+                  }}
+                >
                   {st.name}
                 </Text>
+                {!st.peerReady && (
+                  <Text style={{ color: theme.text3, fontSize: 10.5, fontWeight: '500' }}>未就绪</Text>
+                )}
               </Pressable>
             );
           })}
-          {stations.length === 0 && (
+          {effectiveStations.length === 0 && (
             <Text style={{ color: theme.warn, fontSize: 13 }}>桌面端暂无就绪工位</Text>
           )}
         </View>
@@ -452,13 +512,60 @@ export function DispatchSheet({
               })}
             </View>
 
-            {repos.length > 0 && (
+            {((!isCrossHost && repos.length > 0) || (isCrossHost && (peerRepos.length > 0 || repos.length > 0))) && (
               <>
-                <Text style={[styles.lbl, { color: theme.text3 }]}>目标项目</Text>
+                <Text style={[styles.lbl, { color: theme.text3 }]}>
+                  {isCrossHost ? '目标主机项目' : '目标项目'}
+                </Text>
                 {isCrossHost ? (
-                  <Text style={{ color: theme.text3, fontSize: 12, marginBottom: 10 }}>
-                    将使用目标主机本地仓库映射（不透传当前主机本地路径）
-                  </Text>
+                  peerRepos.length > 0 ? (
+                    <View style={styles.chipWrap}>
+                      <Pressable
+                        style={[
+                          styles.chip,
+                          {
+                            backgroundColor: !repoCanonicalId ? theme.accentSoft : theme.sub,
+                            borderColor: !repoCanonicalId ? theme.accent : theme.border,
+                          },
+                        ]}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setRepoCanonicalId('');
+                        }}
+                      >
+                        <Text style={{ color: !repoCanonicalId ? theme.accent : theme.text2, fontSize: 12 }}>
+                          自动匹配 / 非代码任务
+                        </Text>
+                      </Pressable>
+                      {peerRepos.slice(0, 12).map(r => {
+                        const active = r.canonicalId === repoCanonicalId;
+                        return (
+                          <Pressable
+                            key={r.canonicalId}
+                            style={[
+                              styles.chip,
+                              {
+                                backgroundColor: active ? theme.accentSoft : theme.sub,
+                                borderColor: active ? theme.accent : theme.border,
+                              },
+                            ]}
+                            onPress={() => {
+                              Haptics.selectionAsync().catch(() => {});
+                              setRepoCanonicalId(r.canonicalId);
+                            }}
+                          >
+                            <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                              {r.name}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : (
+                    <Text style={{ color: theme.text3, fontSize: 12, marginBottom: 10 }}>
+                      将使用目标主机本地仓库映射（不透传当前主机本地路径）
+                    </Text>
+                  )
                 ) : (
                   <View style={styles.chipWrap}>
                     {repos.slice(0, 10).map(r => {
@@ -554,6 +661,7 @@ const styles = StyleSheet.create({
   lbl: { fontSize: 12, fontWeight: '600', marginBottom: 6, marginTop: 6 },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 10 },
   chip: { paddingHorizontal: 11, paddingVertical: 6.5, borderRadius: RADIUS.pill, borderWidth: 1 },
+  stationChip: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   hostChip: { flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' },
   hostDot: { width: 6, height: 6, borderRadius: 3 },
   hostPeerName: { fontSize: 12.5, fontWeight: '600', maxWidth: 140 },

@@ -52,8 +52,10 @@ type dingTalkWorker struct {
 	cfgCacheAt     time.Time
 	activeCIDCache map[string]bool
 	activeCIDAt    time.Time
-	cidNames       map[string]string // cid -> resolved group/chat display name
-	cidTypes       map[string]string // cid -> "dm" | "group"
+	cidNames       map[string]string // cid -> resolved group/chat display name (capped at dtCIDCacheMaxEntries)
+	cidNameOrder   []string
+	cidTypes       map[string]string // cid -> "dm" | "group" (capped at dtCIDCacheMaxEntries)
+	cidTypeOrder   []string
 
 	seenMu        sync.Mutex
 	seenMsgIDs    map[string]int  // msgID -> committed priority (ONLY marked AFTER processEventWithAgent succeeds!)
@@ -68,9 +70,13 @@ type dingTalkWorker struct {
 	cidFirstAt        map[string]time.Time             // per-CID first arrival timestamp in current burst (caps sliding debounce)
 	batchTimer        *time.Timer                      // compatibility mirror (nil when no per-CID timers active)
 	batchFireAt       time.Time                        // earliest scheduled fireAt across active cidTimers
-	cidLocks          sync.Map                         // cid -> *sync.Mutex (serialize triage per-CID, parallel across CIDs!)
+	cidLocks          [64]sync.Mutex                   // fixed FNV-32a striped locks (serialize triage per-CID, zero leak!)
 	triageSem         chan struct{}                    // bounded concurrency across distinct CIDs (cap 3)
 	persistMu               sync.Mutex                       // serialize KV read-modify-write for persisted processed msgIDs
+	cachedProcessedPrios    map[string]int                   // in-memory decoded cache of dtProcessedMsgIDsKVKey
+	cachedProcessedSeq      uint64                           // store MutationSeq() when cachedProcessedPrios was loaded
+	cachedProcessedValid    bool                             // true once cachedProcessedPrios has been populated
+	cachedProcessedDecodes  int                              // monotonic decode counter (observable in tests)
 	pendingProcessedPrios   map[string]int                   // buffered processed msgIDs awaiting debounced KV flush
 	pendingProcessedOrder   []string                         // arrival order for buffered processed msgIDs
 	pendingProcessedDirty   bool
@@ -107,13 +113,16 @@ func newDingTalkWorker(s *Scheduler) *dingTalkWorker {
 	}
 }
 
+func (w *dingTalkWorker) cidLockFor(key string) *sync.Mutex {
+	return &w.cidLocks[fnv32aStripe(key)]
+}
+
 func (w *dingTalkWorker) lockCID(cid string) func() {
 	key := strings.TrimSpace(cid)
 	if key == "" {
 		key = "_default"
 	}
-	v, _ := w.cidLocks.LoadOrStore(key, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
+	mu := w.cidLockFor(key)
 	mu.Lock()
 	return mu.Unlock
 }
@@ -203,6 +212,8 @@ func dtMentionsSelf(text string, effAliases []string) bool {
 	return false
 }
 
+const dtCIDCacheMaxEntries = 512
+
 func (w *dingTalkWorker) rememberCIDName(cid, name string) {
 	cid = strings.TrimSpace(cid)
 	name = normalizeDingTalkChannelName(name)
@@ -212,6 +223,14 @@ func (w *dingTalkWorker) rememberCIDName(cid, name string) {
 	w.cacheMu.Lock()
 	if w.cidNames == nil {
 		w.cidNames = map[string]string{}
+	}
+	if _, exists := w.cidNames[cid]; !exists {
+		if len(w.cidNames) >= dtCIDCacheMaxEntries && len(w.cidNameOrder) > 0 {
+			evict := w.cidNameOrder[0]
+			w.cidNameOrder = w.cidNameOrder[1:]
+			delete(w.cidNames, evict)
+		}
+		w.cidNameOrder = append(w.cidNameOrder, cid)
 	}
 	w.cidNames[cid] = name
 	w.cacheMu.Unlock()
@@ -244,6 +263,14 @@ func (w *dingTalkWorker) rememberCIDType(cid, convType string) {
 	w.cacheMu.Lock()
 	if w.cidTypes == nil {
 		w.cidTypes = map[string]string{}
+	}
+	if _, exists := w.cidTypes[cid]; !exists {
+		if len(w.cidTypes) >= dtCIDCacheMaxEntries && len(w.cidTypeOrder) > 0 {
+			evict := w.cidTypeOrder[0]
+			w.cidTypeOrder = w.cidTypeOrder[1:]
+			delete(w.cidTypes, evict)
+		}
+		w.cidTypeOrder = append(w.cidTypeOrder, cid)
 	}
 	w.cidTypes[cid] = norm
 	w.cacheMu.Unlock()
@@ -1260,14 +1287,7 @@ func (w *dingTalkWorker) enqueuePending(ctx context.Context, key, effKind string
 		var timer *time.Timer
 		timer = time.AfterFunc(delay, func() {
 			if runCtx.Err() != nil {
-				w.batchMu.Lock()
-				if w.cidTimers[cidKey] == timer {
-					delete(w.cidTimers, cidKey)
-					delete(w.cidFireAt, cidKey)
-					delete(w.cidFirstAt, cidKey)
-					w.recomputeEarliestFireLocked()
-				}
-				w.batchMu.Unlock()
+				w.clearPendingCIDAndInFlight(cidKey, timer)
 				return
 			}
 			w.flushPendingCID(runCtx, cidKey, timer)
@@ -1452,8 +1472,35 @@ func dtSliceHas(list []string, target string) bool {
 	return false
 }
 
+func (w *dingTalkWorker) clearPendingCIDAndInFlight(key string, timer *time.Timer) {
+	w.batchMu.Lock()
+	rawList := w.pending[key]
+	delete(w.pending, key)
+	if timer == nil || w.cidTimers[key] == timer {
+		delete(w.cidTimers, key)
+		delete(w.cidFireAt, key)
+		delete(w.cidFirstAt, key)
+	}
+	w.recomputeEarliestFireLocked()
+	w.batchMu.Unlock()
+
+	if len(rawList) > 0 {
+		w.seenMu.Lock()
+		for _, ev := range rawList {
+			if ev.meta.MsgID != "" {
+				delete(w.inFlightMsg, ev.meta.MsgID)
+			}
+			for _, mid := range ev.extraMsgIDs {
+				delete(w.inFlightMsg, mid)
+			}
+		}
+		w.seenMu.Unlock()
+	}
+}
+
 func (w *dingTalkWorker) flushPendingCID(ctx context.Context, key string, timer *time.Timer) {
 	if ctx.Err() != nil {
+		w.clearPendingCIDAndInFlight(key, timer)
 		return
 	}
 	w.batchMu.Lock()
@@ -1595,14 +1642,19 @@ type dtPersistedProcessedState struct {
 	Prios map[string]int `json:"prios"`
 }
 
-func (w *dingTalkWorker) loadPersistedProcessedMsgIDs(ctx context.Context) map[string]int {
-	w.persistMu.Lock()
-	defer w.persistMu.Unlock()
-	return w.loadPersistedProcessedMsgIDsLocked(ctx)
-}
-
-func (w *dingTalkWorker) loadPersistedProcessedMsgIDsLocked(ctx context.Context) map[string]int {
-	out := map[string]int{}
+func (w *dingTalkWorker) ensurePersistedProcessedCacheLocked(ctx context.Context) {
+	if w.sched == nil || w.sched.store == nil {
+		if w.cachedProcessedPrios == nil {
+			w.cachedProcessedPrios = map[string]int{}
+		}
+		w.cachedProcessedValid = true
+		return
+	}
+	curSeq := w.sched.store.MutationSeq()
+	if w.cachedProcessedValid && w.cachedProcessedSeq == curSeq {
+		return
+	}
+	decoded := map[string]int{}
 	raw, _ := w.sched.store.GetKV(ctx, dtProcessedMsgIDsKVKey)
 	raw = strings.TrimSpace(raw)
 	if raw != "" {
@@ -1610,7 +1662,7 @@ func (w *dingTalkWorker) loadPersistedProcessedMsgIDsLocked(ctx context.Context)
 		if strings.HasPrefix(raw, "{") && json.Unmarshal([]byte(raw), &st) == nil && len(st.Prios) > 0 {
 			for id, p := range st.Prios {
 				if id != "" {
-					out[id] = p
+					decoded[id] = p
 				}
 			}
 		} else {
@@ -1620,11 +1672,44 @@ func (w *dingTalkWorker) loadPersistedProcessedMsgIDsLocked(ctx context.Context)
 			if json.Unmarshal([]byte(raw), &ids) == nil {
 				for _, id := range ids {
 					if id != "" {
-						out[id] = 2
+						decoded[id] = 2
 					}
 				}
 			}
 		}
+	}
+	w.cachedProcessedPrios = decoded
+	w.cachedProcessedSeq = curSeq
+	w.cachedProcessedValid = true
+	w.cachedProcessedDecodes++
+}
+
+func (w *dingTalkWorker) persistedProcessedPrio(ctx context.Context, msgID string) (int, bool) {
+	if msgID == "" {
+		return 0, false
+	}
+	w.persistMu.Lock()
+	defer w.persistMu.Unlock()
+	w.ensurePersistedProcessedCacheLocked(ctx)
+	p, ok := w.cachedProcessedPrios[msgID]
+	if pp, pok := w.pendingProcessedPrios[msgID]; pok && (!ok || pp > p) {
+		p = pp
+		ok = true
+	}
+	return p, ok
+}
+
+func (w *dingTalkWorker) loadPersistedProcessedMsgIDs(ctx context.Context) map[string]int {
+	w.persistMu.Lock()
+	defer w.persistMu.Unlock()
+	return w.loadPersistedProcessedMsgIDsLocked(ctx)
+}
+
+func (w *dingTalkWorker) loadPersistedProcessedMsgIDsLocked(ctx context.Context) map[string]int {
+	w.ensurePersistedProcessedCacheLocked(ctx)
+	out := make(map[string]int, len(w.cachedProcessedPrios)+len(w.pendingProcessedPrios))
+	for id, p := range w.cachedProcessedPrios {
+		out[id] = p
 	}
 	for id, p := range w.pendingProcessedPrios {
 		if id == "" {
@@ -1761,12 +1846,44 @@ func (w *dingTalkWorker) flushPersistedProcessedMsgIDs(ctx context.Context) {
 			w.pendingProcessedPrios = nil
 			w.pendingProcessedOrder = nil
 			w.pendingProcessedDirty = false
+			cached := make(map[string]int, len(st.Prios))
+			for id, p := range st.Prios {
+				if id != "" {
+					cached[id] = p
+				}
+			}
+			w.cachedProcessedPrios = cached
+			w.cachedProcessedSeq = w.sched.store.MutationSeq()
+			w.cachedProcessedValid = true
 		}
 	}
 }
 
 func (w *dingTalkWorker) persistProcessedMsgID(ctx context.Context, msgID string) {
 	w.persistProcessedMsgIDs(ctx, "direct", msgID)
+}
+
+func extractAnchorMsgIDsInto(text string, dst map[string]bool) {
+	if text == "" {
+		return
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] != ':' {
+			continue
+		}
+		start := i + 1
+		end := start
+		for end < len(text) {
+			ch := text[end]
+			if ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t' || ch == ')' || ch == ']' || ch == '"' || ch == '\'' {
+				break
+			}
+			end++
+		}
+		if end > start {
+			dst[text[start:end]] = true
+		}
+	}
 }
 
 func hasExactAnchorMsgID(text, msgID string) bool {
@@ -1857,16 +1974,28 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 	}
 	w.clearRuntimeError()
 
-	// Build a single in-memory snapshot of DingTalk tasks + persisted processed msgIDs
+	// Build a single in-memory snapshot of DingTalk tasks + persisted processed msgIDs + O(1) knownMsgIDs index
 	allTasks, _ := w.sched.store.ListTasksLight(ctx)
 	persistedIDs := w.loadPersistedProcessedMsgIDs(ctx)
 	activeCIDs := map[string]bool{}
-	var dtTasks []domain.Task
+	knownMsgIDs := make(map[string]bool, len(allTasks)*4)
 	for _, t := range allTasks {
 		if t.Source != domain.SourceDingTalkDida {
 			continue
 		}
-		dtTasks = append(dtTasks, t)
+		extractAnchorMsgIDsInto(t.DingTalkAnchor, knownMsgIDs)
+		extractAnchorMsgIDsInto(t.ExternalID, knownMsgIDs)
+		extractAnchorMsgIDsInto(t.Description, knownMsgIDs)
+		for _, c := range t.Comments {
+			if c.SourceMsgID != "" {
+				knownMsgIDs[c.SourceMsgID] = true
+			}
+		}
+		for _, sm := range t.SourceMedia {
+			if sm.RemoteMsgID != "" {
+				knownMsgIDs[sm.RemoteMsgID] = true
+			}
+		}
 		if t.Status == domain.StatusDone || t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
 			continue
 		}
@@ -1888,22 +2017,7 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 		if prevPrio, ok := persistedIDs[msgID]; ok && prevPrio >= prio {
 			return true
 		}
-		for _, t := range dtTasks {
-			if hasExactAnchorMsgID(t.DingTalkAnchor, msgID) || hasExactAnchorMsgID(t.ExternalID, msgID) || hasExactAnchorMsgID(t.Description, msgID) {
-				return true
-			}
-			for _, c := range t.Comments {
-				if c.SourceMsgID != "" && c.SourceMsgID == msgID {
-					return true
-				}
-			}
-			for _, sm := range t.SourceMedia {
-				if sm.RemoteMsgID != "" && sm.RemoteMsgID == msgID {
-					return true
-				}
-			}
-		}
-		return false
+		return knownMsgIDs[msgID]
 	}
 
 	created := 0
@@ -2222,7 +2336,7 @@ func (w *dingTalkWorker) alreadyProcessedForKind(ctx context.Context, cid, msgID
 		return false
 	}
 	prio := dingTalkKindPriority(kind)
-	if prevPrio, ok := w.loadPersistedProcessedMsgIDs(ctx)[msgID]; ok && prevPrio >= prio {
+	if prevPrio, ok := w.persistedProcessedPrio(ctx, msgID); ok && prevPrio >= prio {
 		return true
 	}
 	extID := fmt.Sprintf("dingtalk:%s:%s", cid, msgID)
@@ -2853,11 +2967,9 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 				rCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
 				if created, err := w.sched.syncer.CreateRemoteTask(rCtx, cfgCopy, "dida365", taskCopy); err == nil && created.ExternalID != "" {
-					// If Dida365 sync already imported a peer-created row with this exact ExternalID while our async mirror ran,
-					// merge our richer local DingTalk metadata into that row and drop the temporary duplicate local row.
-					if peerRow, _ := w.sched.store.FindByExternalID(rCtx, domain.SourceDingTalkDida, created.ExternalID); peerRow != nil && peerRow.ID != taskCopy.ID {
+					mergeIntoPeer := func(peerID string) {
 						localLatest, _ := w.sched.store.GetTask(rCtx, taskCopy.ID)
-						_, _ = w.sched.store.UpdateTask(rCtx, peerRow.ID, func(cur *domain.Task) (bool, error) {
+						_, _ = w.sched.store.UpdateTask(rCtx, peerID, func(cur *domain.Task) (bool, error) {
 							changed := false
 							src := taskCopy
 							if localLatest != nil {
@@ -2877,10 +2989,8 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 							}
 							if len(src.SourceMedia) > 0 {
 								merged := sources.MergeSourceMedia(cur.SourceMedia, src.SourceMedia)
-								if len(merged) != len(cur.SourceMedia) {
-									cur.SourceMedia = merged
-									changed = true
-								}
+								cur.SourceMedia = merged
+								changed = true
 							}
 							return changed, nil
 						})
@@ -2892,14 +3002,29 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 						})
 						w.sched.refreshTrayBadge(rCtx)
 						w.sched.emit("state:changed", nil)
+					}
+					// If Dida365 sync already imported a peer-created row with this exact ExternalID while our async mirror ran,
+					// merge our richer local DingTalk metadata into that row and drop the temporary duplicate local row.
+					if peerRow, _ := w.sched.store.FindByExternalID(rCtx, domain.SourceDingTalkDida, created.ExternalID); peerRow != nil && peerRow.ID != taskCopy.ID {
+						mergeIntoPeer(peerRow.ID)
 						return
 					}
-					_, _ = w.sched.store.UpdateTask(rCtx, taskCopy.ID, func(cur *domain.Task) (bool, error) {
+					_, uErr := w.sched.store.UpdateTask(rCtx, taskCopy.ID, func(cur *domain.Task) (bool, error) {
 						cur.ExternalID = created.ExternalID
 						cur.SourceProjectID = created.SourceProjectID
 						cur.SourceURL = created.SourceURL
 						return true, nil
 					})
+					if uErr != nil && strings.Contains(uErr.Error(), "UNIQUE constraint failed") {
+						if peerRow, _ := w.sched.store.FindByExternalID(rCtx, domain.SourceDingTalkDida, created.ExternalID); peerRow != nil && peerRow.ID != taskCopy.ID {
+							mergeIntoPeer(peerRow.ID)
+							return
+						}
+						if peerRow, _ := w.sched.store.FindByExternalID(rCtx, domain.SourceDida, created.ExternalID); peerRow != nil && peerRow.ID != taskCopy.ID {
+							mergeIntoPeer(peerRow.ID)
+							return
+						}
+					}
 					w.sched.emit("state:changed", nil)
 				} else if err != nil {
 					w.appendLog(domain.DingTalkIntakeLog{
@@ -3365,10 +3490,21 @@ func (w *dingTalkWorker) prefetchDingTalkMediaAsync(cfg domain.AppSettings, task
 		if len(downloaded) == 0 {
 			return
 		}
-		_, _ = w.sched.store.UpdateTask(bgCtx, task.ID, func(cur *domain.Task) (bool, error) {
+		updatedTask, _ := w.sched.store.UpdateTask(bgCtx, task.ID, func(cur *domain.Task) (bool, error) {
 			cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, downloaded)
 			return true, nil
 		})
+		if w.sched.getBlobUploadFn() != nil {
+			mediaToUpload := downloaded
+			if updatedTask != nil {
+				mediaToUpload = updatedTask.SourceMedia
+			}
+			for _, sm := range mediaToUpload {
+				if strings.TrimSpace(sm.LocalPath) != "" && strings.TrimSpace(sm.BlobSHA256) == "" {
+					w.sched.uploadSourceMediaBlobAsync(task.ID, sm)
+				}
+			}
+		}
 		w.sched.emit("state:changed", nil)
 	}()
 }

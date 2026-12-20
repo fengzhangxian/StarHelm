@@ -1442,6 +1442,8 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
     private var showPriorityEditor = false
     private var showScheduleEditor = false
     private var showStationPicker = false
+    private var onlinePeers: List<WidgetPeerItem> = emptyList()
+    private var selectedPeerIdx: Int = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastCompletedItem: WidgetTaskItem? = null
@@ -1563,11 +1565,15 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(10))
         }
+        val badgeScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
         badgeStrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        badgeScroll.addView(badgeStrip)
         counterTv = TextView(this).apply {
             setTextColor(Color.parseColor("#7D8BA6"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1583,7 +1589,7 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
             setOnClickListener { finish() }
         }
-        topRow.addView(badgeStrip)
+        topRow.addView(badgeScroll)
         topRow.addView(counterTv)
         topRow.addView(closeTv)
         cardContainer.addView(topRow)
@@ -1947,14 +1953,28 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         bindCurrentTask()
     }
 
-    private fun executeDispatch(stationId: String, stationName: String) {
+    private fun executeDispatch(
+        stationId: String,
+        stationName: String,
+        targetHostId: String = "",
+        targetHostName: String = "",
+    ) {
         val item = taskList.getOrNull(currentIdx) ?: return
-        StarHelmWidgetStore.dispatchTaskOffline(this, item.id, stationId)
-        taskList[currentIdx] = item.copy(status = "queued", stationId = stationId.ifBlank { item.stationId })
+        StarHelmWidgetStore.dispatchTaskOffline(this, item.id, stationId, targetHostId)
+        taskList[currentIdx] = item.copy(
+            status = "queued",
+            stationId = stationId.ifBlank { item.stationId },
+            targetHostName = targetHostName.ifBlank { item.targetHostName },
+        )
         showStationPicker = false
         StarHelmWidgetStore.updateAllWidgetTypes(this)
         StarHelmWidgetSyncScheduler.triggerImmediate(applicationContext, "widget_detail_dispatch", force = true)
-        val msg = if (stationName.isNotBlank()) "已派给 \$stationName" else "已排队派发给 AI"
+        val msg = when {
+            targetHostName.isNotBlank() && stationName.isNotBlank() -> "已派给 \$targetHostName · \$stationName"
+            targetHostName.isNotBlank() -> "已派给 \$targetHostName"
+            stationName.isNotBlank() -> "已派给 \$stationName"
+            else -> "已排队派发给 AI"
+        }
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         bindCurrentTask()
     }
@@ -2120,6 +2140,26 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
         }
         badgeStrip.addView(prioBadge)
 
+        if (item.ownerHostName.isNotBlank()) {
+            badgeStrip.addView(
+                makeBadge(
+                    "🖥 \${item.ownerHostName.take(12)}",
+                    Color.parseColor("#CBD5E1"),
+                    Color.parseColor("#1AFFFFFF"),
+                    Color.parseColor("#2AFFFFFF"),
+                )
+            )
+        } else if (item.targetHostName.isNotBlank()) {
+            badgeStrip.addView(
+                makeBadge(
+                    "⏰ → \${item.targetHostName.take(12)}",
+                    Color.parseColor("#93C5FD"),
+                    Color.parseColor("#203B82F6"),
+                    Color.parseColor("#3D60A5FA"),
+                )
+            )
+        }
+
         val multi = taskList.size > 1
         counterTv.text = if (multi) "\${currentIdx + 1} / \${taskList.size}" else ""
 
@@ -2181,6 +2221,9 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
 
         // 3. Symmetrical Full-Width Quick Action Bar (Cleanly BELOW Title, Visually Distinct from Header)
         val readyStations = StarHelmWidgetStore.loadStations(this).filter { it.ready }
+        onlinePeers = StarHelmWidgetStore.loadPeers(this).filter { it.online }.sortedBy { it.activeRuns }
+        if (selectedPeerIdx >= onlinePeers.size) selectedPeerIdx = 0
+        val needsDispatchPicker = readyStations.size > 1 || onlinePeers.size > 1
         val showShelve = item.status != "shelved"
         val quickBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2237,22 +2280,27 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                 Color.parseColor("#4D60A5FA"),
                 false
             ) {
-                if (readyStations.size > 1) {
+                if (needsDispatchPicker) {
                     showStationPicker = !showStationPicker
                     stationPickerRef?.visibility = if (showStationPicker) View.VISIBLE else View.GONE
                 } else {
                     val st = readyStations.firstOrNull()
-                    executeDispatch(st?.id.orEmpty(), st?.name.orEmpty())
+                    val peer = onlinePeers.firstOrNull()
+                    executeDispatch(
+                        st?.id.orEmpty(),
+                        st?.name.orEmpty(),
+                        peer?.hostId.orEmpty(),
+                        peer?.hostName.orEmpty(),
+                    )
                 }
             }
         )
         bodyContent.addView(quickBar)
 
-        // Multi-station inline picker directly below quick action bar when >1 ready stations (toggled in place)
-        if (readyStations.size > 1) {
-            val pickRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+        // Multi-host / multi-station inline dispatch picker directly below quick action bar (toggled in place)
+        if (needsDispatchPicker) {
+            val pickBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 background = roundBg(Color.parseColor("#151D2E"), 12, Color.parseColor("#3360A5FA"), 1)
                 setPadding(dp(10), dp(8), dp(10), dp(8))
                 visibility = if (showStationPicker) View.VISIBLE else View.GONE
@@ -2260,8 +2308,44 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(12) }
             }
+            if (onlinePeers.size > 1) {
+                val hostRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(7) }
+                }
+                hostRow.addView(TextView(this).apply {
+                    text = "选电脑"
+                    setTextColor(Color.parseColor("#7D8BA6"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(0, 0, dp(8), 0)
+                })
+                val hostChip = TextView(this).apply {
+                    val curPeer = onlinePeers.getOrNull(selectedPeerIdx)
+                    text = "🖥 \${curPeer?.hostName?.take(12) ?: "默认"} ▾"
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    background = roundBg(Color.parseColor("#243B82F6"), 9, Color.parseColor("#6660A5FA"), 1)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    isSingleLine = true
+                    setOnClickListener {
+                        selectedPeerIdx = (selectedPeerIdx + 1) % onlinePeers.size
+                        val nextPeer = onlinePeers.getOrNull(selectedPeerIdx)
+                        text = "🖥 \${nextPeer?.hostName?.take(12) ?: "默认"} ▾"
+                    }
+                }
+                hostRow.addView(hostChip)
+                pickBox.addView(hostRow)
+            }
+            val pickRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             pickRow.addView(TextView(this).apply {
-                text = "选工位"
+                text = if (readyStations.size > 1) "选工位" else "派发"
                 setTextColor(Color.parseColor("#7D8BA6"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(0, 0, dp(8), 0)
@@ -2271,15 +2355,24 @@ class StarHelmWidgetTaskDetailActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val inner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (st in readyStations) {
-                inner.addView(makeToolbarChip(st.name, Color.parseColor("#86EFAC"), Color.parseColor("#2222C55E"), Color.parseColor("#5522C55E")) {
-                    executeDispatch(st.id, st.name)
+            if (readyStations.isNotEmpty()) {
+                for (st in readyStations) {
+                    inner.addView(makeToolbarChip(st.name, Color.parseColor("#86EFAC"), Color.parseColor("#2222C55E"), Color.parseColor("#5522C55E")) {
+                        val peer = onlinePeers.getOrNull(selectedPeerIdx)
+                        executeDispatch(st.id, st.name, peer?.hostId.orEmpty(), peer?.hostName.orEmpty())
+                    })
+                }
+            } else {
+                inner.addView(makeToolbarChip("⚡ 立即派发", Color.parseColor("#86EFAC"), Color.parseColor("#2222C55E"), Color.parseColor("#5522C55E")) {
+                    val peer = onlinePeers.getOrNull(selectedPeerIdx)
+                    executeDispatch("", "", peer?.hostId.orEmpty(), peer?.hostName.orEmpty())
                 })
             }
             hs.addView(inner)
             pickRow.addView(hs)
-            stationPickerRef = pickRow
-            bodyContent.addView(pickRow)
+            pickBox.addView(pickRow)
+            stationPickerRef = pickBox
+            bodyContent.addView(pickBox)
         }
 
         // 4. Structured Metadata Card (Elevated Surface + Hairline Dividers + Pill Reschedule + Tag Chips)

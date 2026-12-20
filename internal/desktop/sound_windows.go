@@ -23,9 +23,6 @@ var (
 	procPlaySound = winmmDLL.NewProc("PlaySoundW")
 	user32SndDLL  = syscall.NewLazyDLL("user32.dll")
 	procMsgBeep   = user32SndDLL.NewProc("MessageBeep")
-
-	activeWAVBuf []byte
-	activePinner *runtime.Pinner
 )
 
 func startSoundWorker() {
@@ -49,14 +46,11 @@ func startSoundWorker() {
 				}
 				// Play synchronously inside the dedicated background audio worker so back-to-back sounds
 				// never cut each other off at 1ms with an audible click, while never blocking the UI thread.
-				if activePinner != nil {
-					activePinner.Unpin()
-				}
+				// Unpin immediately once synchronous PlaySoundW returns so the buffer is not kept pinned indefinitely.
 				var p runtime.Pinner
 				p.Pin(&wav[0])
-				activePinner = &p
-				activeWAVBuf = wav
-				_, _, _ = procPlaySound.Call(uintptr(unsafe.Pointer(&activeWAVBuf[0])), 0, uintptr(sndMemory|sndSync|sndNoDefault))
+				_, _, _ = procPlaySound.Call(uintptr(unsafe.Pointer(&wav[0])), 0, uintptr(sndMemory|sndSync|sndNoDefault))
+				p.Unpin()
 			}
 		}()
 	})

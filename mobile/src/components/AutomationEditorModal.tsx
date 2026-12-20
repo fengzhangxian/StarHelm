@@ -44,9 +44,11 @@ import type {
   AutomationDraftResult,
   AutomationRule,
   AutomationTrigger,
+  MobileSpacePeer,
   MobileStationOption,
   RepoEntry,
 } from '../types';
+import { formatPeerLoadLabel } from '../utils/dispatchHelpers';
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -56,6 +58,7 @@ export interface AutomationEditorModalProps {
   initialRule: AutomationRule | null;
   stations: MobileStationOption[];
   repos: RepoEntry[];
+  spacePeers?: MobileSpacePeer[];
   dingTalkSuggestions: string[];
   online: boolean;
   onClose: () => void;
@@ -79,6 +82,7 @@ function AutomationEditorModalInner({
   initialRule,
   stations,
   repos,
+  spacePeers = [],
   dingTalkSuggestions,
   online,
   onClose,
@@ -340,6 +344,7 @@ function AutomationEditorModalInner({
     try {
       const payload: AutomationRule = {
         ...draft,
+        runOnHostId: (draft.runOnHostId || '').trim(),
         name: draft.name.trim(),
         description: (draft.description || '').trim(),
         prompt: draft.prompt.trim(),
@@ -1269,6 +1274,116 @@ function AutomationEditorModalInner({
                     </View>
                   </View>
 
+                  {(spacePeers.length > 0 || Boolean(draft.runOnHostId)) && (
+                    <View style={styles.field}>
+                      <Text style={[styles.lbl, { color: theme.text3 }]}>执行电脑</Text>
+                      <View style={styles.chipWrap}>
+                        <Pressable
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            updateDraft({ runOnHostId: '' });
+                          }}
+                          style={[
+                            styles.chip,
+                            styles.hostChip,
+                            {
+                              backgroundColor: !draft.runOnHostId ? theme.accentSoft : theme.sub,
+                              borderColor: !draft.runOnHostId ? theme.accent : theme.border,
+                            },
+                          ]}
+                        >
+                          <Ionicons
+                            name="globe-outline"
+                            size={12}
+                            color={!draft.runOnHostId ? theme.accent : theme.text3}
+                          />
+                          <Text
+                            style={{
+                              color: !draft.runOnHostId ? theme.accent : theme.text1,
+                              fontSize: 12.5,
+                              fontWeight: !draft.runOnHostId ? '700' : '500',
+                            }}
+                          >
+                            任意在线电脑
+                          </Text>
+                        </Pressable>
+                        {spacePeers.map(peer => {
+                          const active = draft.runOnHostId === peer.hostId;
+                          const loadText = formatPeerLoadLabel(peer);
+                          return (
+                            <Pressable
+                              key={peer.hostId}
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateDraft({ runOnHostId: peer.hostId });
+                              }}
+                              style={[
+                                styles.chip,
+                                styles.hostChip,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                  opacity: peer.online || active ? 1 : 0.65,
+                                },
+                              ]}
+                            >
+                              <View
+                                style={[
+                                  styles.hostDot,
+                                  { backgroundColor: peer.online ? theme.ok : theme.text3 },
+                                ]}
+                              />
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text1,
+                                  fontSize: 12.5,
+                                  fontWeight: active ? '700' : '500',
+                                  maxWidth: 130,
+                                }}
+                                numberOfLines={1}
+                              >
+                                {peer.hostName}
+                              </Text>
+                              <Text
+                                style={{
+                                  color: active ? theme.accent : theme.text3,
+                                  fontSize: 11,
+                                }}
+                              >
+                                {loadText}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        {Boolean(draft.runOnHostId) &&
+                          !spacePeers.some(p => p.hostId === draft.runOnHostId) && (
+                            <Pressable
+                              onPress={() => {
+                                Haptics.selectionAsync().catch(() => {});
+                                updateDraft({ runOnHostId: draft.runOnHostId });
+                              }}
+                              style={[
+                                styles.chip,
+                                styles.hostChip,
+                                {
+                                  backgroundColor: theme.accentSoft,
+                                  borderColor: theme.accent,
+                                },
+                              ]}
+                            >
+                              <View style={[styles.hostDot, { backgroundColor: theme.text3 }]} />
+                              <Text
+                                style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}
+                                numberOfLines={1}
+                              >
+                                {draft.runOnHostId}
+                              </Text>
+                            </Pressable>
+                          )}
+                      </View>
+                    </View>
+                  )}
+
                   {/* Collapsible Advanced Execution Options */}
                   <Pressable
                     onPress={() => {
@@ -2069,6 +2184,17 @@ const styles = StyleSheet.create({
     paddingVertical: 6.5,
     borderRadius: RADIUS.pill,
     borderWidth: 1,
+  },
+  hostChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    maxWidth: '100%',
+  },
+  hostDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   miniChip: {
     paddingHorizontal: 9.5,

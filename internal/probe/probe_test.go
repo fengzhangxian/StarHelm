@@ -3,9 +3,12 @@ package probe
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"starhelm/internal/domain"
 
@@ -183,5 +186,65 @@ func TestProbeStationsLiveDiagnostics(t *testing.T) {
 				t.Fatalf("expected ready %s station to expose selectable SubAgents", s.ID)
 			}
 		}
+	}
+}
+
+func TestSortVersionsDescNumericSegments(t *testing.T) {
+	codexPkgs := []string{
+		"OpenAI.Codex_1.9.9.0_x64__2p2nqsd0c76g0",
+		"OpenAI.Codex_1.10.0.0_x64__2p2nqsd0c76g0",
+		"OpenAI.Codex_1.2.15.0_x64__2p2nqsd0c76g0",
+	}
+	sortVersionsDesc(codexPkgs)
+	if codexPkgs[0] != "OpenAI.Codex_1.10.0.0_x64__2p2nqsd0c76g0" || codexPkgs[1] != "OpenAI.Codex_1.9.9.0_x64__2p2nqsd0c76g0" {
+		t.Fatalf("expected 1.10.0 > 1.9.9 > 1.2.15, got %v", codexPkgs)
+	}
+
+	cursorDirs := []string{
+		"2026.9.1-10-00-00-aaaaaa",
+		"2026.10.1-08-00-00-bbbbbb",
+		"2026.9.12-09-00-00-cccccc",
+	}
+	sortVersionsDesc(cursorDirs)
+	if cursorDirs[0] != "2026.10.1-08-00-00-bbbbbb" || cursorDirs[1] != "2026.9.12-09-00-00-cccccc" || cursorDirs[2] != "2026.9.1-10-00-00-aaaaaa" {
+		t.Fatalf("expected 2026.10.1 > 2026.9.12 > 2026.9.1, got %v", cursorDirs)
+	}
+}
+
+func TestProbeSourcesRunsMCPChecksInParallel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(180 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+	}))
+	defer srv.Close()
+
+	pr := New()
+	pr.httpClient = srv.Client()
+	cfg := domain.DefaultSettings()
+	cfg.Features = &domain.FeatureFlags{YunxiaoSource: true, Dida365: true}
+	cfg.YunxiaoEndpoint = srv.URL + "/yx"
+	cfg.YunxiaoToken = "tok-yx"
+	cfg.DidaEndpoint = srv.URL + "/dida"
+	cfg.DidaToken = "tok-dida"
+	cfg.DingTalkMode = "mcp"
+	cfg.DingTalkMCPEndpoint = srv.URL + "/dt"
+	cfg.DingTalkToken = "tok-dt"
+
+	start := time.Now()
+	sources, _ := pr.ProbeSources(context.Background(), cfg)
+	elapsed := time.Since(start)
+
+	if len(sources) != 3 {
+		t.Fatalf("expected 3 sources, got %d", len(sources))
+	}
+	if sources[0].ID != "yunxiao" || !sources[0].Ready ||
+		sources[1].ID != "dida365" || !sources[1].Ready ||
+		sources[2].ID != "dingtalk_t3" || !sources[2].Ready {
+		t.Fatalf("expected all 3 sources ready in order, got %+v", sources)
+	}
+	// Serial would be >= 540ms; parallel should finish well under 450ms.
+	if elapsed >= 480*time.Millisecond {
+		t.Fatalf("expected parallel ProbeSources (<480ms), took %v", elapsed)
 	}
 }

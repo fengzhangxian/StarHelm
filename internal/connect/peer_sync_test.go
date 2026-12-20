@@ -2297,3 +2297,193 @@ func TestWave3_NewPeerActionsAllowlistSyncKeyTranslationAndIdempotentCreateTask(
 		t.Fatalf("mobile.createTask did not inject deterministic syncKey: %+v", captured[8])
 	}
 }
+
+func TestMobileBootstrapSyncSpaceCapabilitiesAndDispatchRepoCanonicalID(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		s.MaxConcurrency = 6
+		s.StationOverrides = map[domain.StationID]domain.StationOverride{
+			domain.StationClaude: {DefaultModel: "claude-opus-4-6"},
+		}
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Home-PC"
+		cc.AllowRelay = false
+		cc.PreferredPort = 0
+		s.Connect = &cc
+		return nil
+	})
+	_ = st.UpsertLocalRepoMapping(ctx, domain.LocalRepoMapping{
+		RepoCanonicalID: "sha256:self_repo_1",
+		RepoName:        "starhelm",
+		LocalPath:       t.TempDir(),
+	})
+
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:      "local_task_1",
+		SyncKey: "local:shared_x3a_1",
+		Source:  domain.SourceLocal,
+		Title:   "Shared Task",
+		Status:  domain.StatusInbox,
+	})
+	_ = st.SaveTask(ctx, domain.Task{
+		ID:      "verify_local_1",
+		SyncKey: "local:verify_x3a_1",
+		Source:  domain.SourceLocal,
+		Title:   "Verify Task",
+		Status:  domain.StatusReview,
+	})
+
+	var capturedDispatch domain.DispatchRequest
+	var capturedRelease map[string]any
+	mgr := NewManager(Options{
+		Store: st,
+		RPCFn: func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+			switch action {
+			case "dispatch":
+				_ = json.Unmarshal(raw, &capturedDispatch)
+				return map[string]any{"task": map[string]any{"id": capturedDispatch.TaskIDs[0], "st": "running"}}, nil
+			case "createReleaseDeployTask":
+				_ = json.Unmarshal(raw, &capturedRelease)
+				return map[string]any{"task": map[string]any{"id": "rel_new_1"}, "snapshot": map[string]any{"bulky": true}}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		},
+	})
+	defer mgr.Close()
+	mgr.OnSettingsChanged(ctx)
+	mgr.SetBootstrapMetaProvider(func(ctx context.Context) (BootstrapMeta, error) {
+		cfg, _ := st.LoadSettings(ctx)
+		return BootstrapMeta{
+			Settings:    cfg,
+			HasSettings: true,
+			Stations: []domain.StationProbe{
+				{
+					ID:    domain.StationClaude,
+					Name:  "Claude Code",
+					Ready: true,
+					SubAgents: []domain.SubAgentOption{
+						{ID: "planner", Name: "Planner"},
+					},
+				},
+			},
+		}, nil
+	})
+
+	selfID, selfPub, _ := mgr.HostIdentity()
+	connOn := true
+	mgr.SetSyncCoordinator(&stubSyncCoord{
+		enabled:      true,
+		selfHostID:   selfID,
+		selfHostName: "Home-PC",
+		spaceID:      "space_x3a",
+		status: &domain.SyncStatus{
+			Enabled:     true,
+			SpaceID:     "space_x3a",
+			HostID:      selfID,
+			HostName:    "Home-PC",
+			GroupEpoch:  1,
+			MailboxKind: domain.SyncMailboxRelay,
+			Members: []domain.SyncGroupMember{
+				{HostID: selfID, HostName: "Home-PC", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(selfPub)},
+				{HostID: "host_office", HostName: "Office-PC", Role: domain.SyncRoleDesktopAdmin, PubKey: "office_pub"},
+			},
+			Peers: []domain.SyncPeerProfile{
+				{
+					HostID:         "host_office",
+					HostName:       "Office-PC",
+					Role:           domain.SyncRoleDesktopAdmin,
+					Online:         true,
+					ConnectEnabled: &connOn,
+					ActiveRuns:     1,
+					MaxConcurrency: 8,
+					ReadyStations: []domain.SyncPeerStation{
+						{ID: domain.StationCodex, Name: "Codex", Ready: true, DefaultModel: "gpt-5.4", SubAgents: []string{"code"}},
+					},
+					RepoEntries: []domain.SyncPeerRepo{
+						{CanonicalID: "sha256:office_repo_1", Name: "starhelm"},
+					},
+					LastHeartbeat: time.Now().UTC(),
+				},
+			},
+		},
+	})
+
+	// 1. mobile.bootstrap exposes maxConcurrency, readyStations, repoEntries for both remote peer & self!
+	bootResp := mgr.executePeerRPC(ctx, "mob_pub", PeerRoleMobile, connectproto.MobileRPCRequest{
+		Action:  "mobile.bootstrap",
+		Payload: json.RawMessage(`{}`),
+	})
+	if !bootResp.OK {
+		t.Fatalf("mobile.bootstrap failed: %+v", bootResp)
+	}
+	bootData, ok := bootResp.Data.(MobileBootstrapData)
+	if !ok || bootData.SyncSpace == nil {
+		t.Fatalf("expected MobileBootstrapData with SyncSpace, got %#v", bootResp.Data)
+	}
+	var officePeer, selfPeer *MobileSyncPeerInfo
+	for i := range bootData.SyncSpace.Peers {
+		p := &bootData.SyncSpace.Peers[i]
+		if p.HostID == "host_office" {
+			officePeer = p
+		} else if p.HostID == selfID {
+			selfPeer = p
+		}
+	}
+	if officePeer == nil || officePeer.MaxConcurrency != 8 || len(officePeer.ReadyStations) != 1 || officePeer.ReadyStations[0].ID != domain.StationCodex || len(officePeer.RepoEntries) != 1 || officePeer.RepoEntries[0].CanonicalID != "sha256:office_repo_1" {
+		t.Fatalf("expected officePeer capabilities populated, got %+v", officePeer)
+	}
+	if selfPeer == nil || selfPeer.MaxConcurrency != 6 || len(selfPeer.ReadyStations) != 1 || selfPeer.ReadyStations[0].DefaultModel != "claude-opus-4-6" || len(selfPeer.RepoEntries) != 1 || selfPeer.RepoEntries[0].CanonicalID != "sha256:self_repo_1" {
+		t.Fatalf("expected selfPeer capabilities populated, got %+v", selfPeer)
+	}
+
+	// 2. mobile.dispatchTask parses repoCanonicalId and forwards it into DispatchRequest.
+	dispResp := mgr.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action:  "mobile.dispatchTask",
+		Payload: json.RawMessage(`{"taskIds":["remote_id_1"],"syncKeys":["local:shared_x3a_1"],"stationId":"claude","repoCanonicalId":"sha256:self_repo_1"}`),
+	})
+	if !dispResp.OK {
+		t.Fatalf("mobile.dispatchTask failed: %+v", dispResp)
+	}
+	if len(capturedDispatch.TaskIDs) != 1 || capturedDispatch.TaskIDs[0] != "local_task_1" {
+		t.Fatalf("expected resolved local_task_1, got %+v", capturedDispatch.TaskIDs)
+	}
+	if capturedDispatch.RepoCanonicalID != "sha256:self_repo_1" || !capturedDispatch.IsCodeTask {
+		t.Fatalf("expected RepoCanonicalID=sha256:self_repo_1 and IsCodeTask=true, got %+v", capturedDispatch)
+	}
+
+	// 3. peer.createReleaseDeployTask allowlist + syncKey rewriting + snapshot stripping!
+	if IsMobileActionAllowed("peer.createReleaseDeployTask") || !IsPeerActionAllowed(PeerRoleDesktopPeer, "peer.createReleaseDeployTask") {
+		t.Fatalf("peer.createReleaseDeployTask must be desktop_peer-only")
+	}
+	relResp := mgr.executePeerRPC(ctx, "peer_pub", PeerRoleDesktopPeer, connectproto.MobileRPCRequest{
+		Action: "peer.createReleaseDeployTask",
+		Payload: json.RawMessage(`{
+			"taskIds":["foreign_task_1"],
+			"taskSyncKeys":["local:shared_x3a_1"],
+			"fromVerifyTaskId":"foreign_verify_1",
+			"fromVerifyTaskSyncKey":"local:verify_x3a_1",
+			"mode":"deploy",
+			"repoCanonicalId":"sha256:self_repo_1"
+		}`),
+	})
+	if !relResp.OK {
+		t.Fatalf("peer.createReleaseDeployTask failed: %+v", relResp)
+	}
+	if ids, _ := capturedRelease["taskIds"].([]any); len(ids) != 1 || ids[0] != "local_task_1" {
+		t.Fatalf("expected rewritten taskIds=[local_task_1], got %+v", capturedRelease)
+	}
+	if capturedRelease["fromVerifyTaskId"] != "verify_local_1" {
+		t.Fatalf("expected rewritten fromVerifyTaskId=verify_local_1, got %+v", capturedRelease)
+	}
+	if relMap, ok := relResp.Data.(map[string]any); !ok || relMap["snapshot"] != nil {
+		t.Fatalf("expected bulky snapshot stripped from peer.createReleaseDeployTask response, got %+v", relResp.Data)
+	}
+}

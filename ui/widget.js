@@ -61,9 +61,15 @@
     },
     colorMode: 'dark',
     didaEnabled: false,
+    syncStatus: null,
+    selfHostId: '',
+    selfHostName: '',
+    peers: [],
+    detailTargetHostId: '',
     tasks: [],
     stateVersion: 0,
     holidaysVersion: 0,
+    peerSig: '',
     lastRenderedClockKey: '',
     lastStatusBarSig: '',
     lastListSig: '',
@@ -700,6 +706,142 @@
     return '本地任务';
   }
 
+  const W_MONITOR_SVG = '<svg class="w-rhb-ico" width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>';
+
+  function getWidgetPeersList(overridePeers) {
+    if (Array.isArray(overridePeers)) return overridePeers;
+    if (Array.isArray(state.peers) && state.peers.length) return state.peers;
+    if (Array.isArray(state.syncStatus?.peers)) return state.syncStatus.peers;
+    return [];
+  }
+
+  function getWidgetSelfHostId(overrideSelfId) {
+    return String(overrideSelfId || state.selfHostId || state.syncStatus?.hostId || '').trim();
+  }
+
+  function getWidgetSelfHostName(overrideSelfName) {
+    return String(overrideSelfName || state.selfHostName || state.syncStatus?.hostName || '本机').trim() || '本机';
+  }
+
+  function getWidgetDispatchHosts(overridePeers, overrideSelfId, overrideSelfName) {
+    const selfId = getWidgetSelfHostId(overrideSelfId);
+    const selfName = getWidgetSelfHostName(overrideSelfName);
+    const rawPeers = getWidgetPeersList(overridePeers);
+    const remoteDesktop = rawPeers.filter(p => {
+      if (!p || !p.hostId) return false;
+      const pid = String(p.hostId).trim();
+      if (!pid) return false;
+      if (selfId && pid.toLowerCase() === selfId.toLowerCase()) return false;
+      if (String(p.role || '').trim().toLowerCase() === 'mobile') return false;
+      return true;
+    });
+    if (!remoteDesktop.length) return [];
+    const selfItem = {
+      hostId: selfId,
+      hostName: selfName,
+      isSelf: true,
+      online: true,
+      connectEnabled: true,
+      reachable: true,
+      activeRuns: 0,
+      maxConcurrency: 4,
+      loadText: '本机',
+      readyStations: [],
+      repoEntries: [],
+    };
+    const remotes = remoteDesktop.map(p => {
+      const online = Boolean(p.online);
+      const connectEnabled = p.connectEnabled !== false;
+      const reachable = Boolean(online && connectEnabled);
+      const activeRuns = Math.max(0, Number(p.activeRuns || 0));
+      const maxConcurrency = Math.max(0, Number(p.maxConcurrency || 0));
+      const loadText = !online
+        ? '离线'
+        : (!connectEnabled
+            ? '未开直连'
+            : (activeRuns <= 0 ? '空闲' : (maxConcurrency > 0 ? `${activeRuns}/${maxConcurrency}` : `忙碌 ${activeRuns}`)));
+      const loadRatio = maxConcurrency > 0 ? (activeRuns / maxConcurrency) : (activeRuns / 4);
+      const rawEntries = Array.isArray(p.repoEntries) ? p.repoEntries : [];
+      const rawMapped = Array.isArray(p.mappedRepos) ? p.mappedRepos : [];
+      const repoEntries = rawEntries.length
+        ? rawEntries.filter(r => r && r.canonicalId).map(r => ({ canonicalId: String(r.canonicalId).trim(), name: String(r.name || r.canonicalId).trim() }))
+        : rawMapped.filter(Boolean).map(cid => ({ canonicalId: String(cid).trim(), name: String(cid).split('/').pop() || String(cid) }));
+      return {
+        hostId: String(p.hostId).trim(),
+        hostName: String(p.hostName || p.hostId).trim(),
+        isSelf: false,
+        online,
+        connectEnabled,
+        reachable,
+        activeRuns,
+        maxConcurrency,
+        loadText,
+        _loadRatio: loadRatio,
+        readyStations: Array.isArray(p.readyStations) ? p.readyStations : [],
+        repoEntries,
+      };
+    });
+    remotes.sort((a, b) => {
+      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
+      if (a.reachable && b.reachable && a._loadRatio !== b._loadRatio) return a._loadRatio - b._loadRatio;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.hostName.localeCompare(b.hostName);
+    });
+    return [selfItem, ...remotes];
+  }
+
+  function getWidgetRemoteHostBadgeInfo(t) {
+    if (!t) return null;
+    const selfId = getWidgetSelfHostId('');
+    const peers = getWidgetPeersList();
+    const findPeer = hid => peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hid.toLowerCase()) || null;
+
+    const ownerId = String(t.ownerHostId || '').trim();
+    if (ownerId && (!selfId || ownerId.toLowerCase() !== selfId.toLowerCase())) {
+      const peer = findPeer(ownerId);
+      const hostName = String(t.ownerHostName || peer?.hostName || ownerId).trim();
+      const online = peer ? Boolean(peer.online) : true;
+      const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
+      const reachable = Boolean(online && connectEnabled);
+      return {
+        kind: 'owner',
+        hostId: ownerId,
+        hostName,
+        online,
+        reachable,
+        label: hostName,
+        title: `由「${hostName}」执行（${!online ? '当前离线' : (reachable ? '在线' : '未开直连')}）`,
+      };
+    }
+
+    const targetId = String(t.targetHostId || t.scheduledDispatch?.targetHostId || '').trim();
+    if (targetId && t.st === 'inbox' && (!selfId || targetId.toLowerCase() !== selfId.toLowerCase())) {
+      const peer = findPeer(targetId);
+      const hostName = String(peer?.hostName || targetId).trim();
+      const online = peer ? Boolean(peer.online) : true;
+      const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
+      const reachable = Boolean(online && connectEnabled);
+      return {
+        kind: 'target',
+        hostId: targetId,
+        hostName,
+        online,
+        reachable,
+        label: '→ ' + hostName,
+        title: `计划在「${hostName}」执行${!online ? '（当前离线）' : (!reachable ? '（未开直连）' : '')}`,
+      };
+    }
+    return null;
+  }
+
+  function renderWidgetRemoteHostBadge(t, compact = true) {
+    const info = getWidgetRemoteHostBadgeInfo(t);
+    if (!info) return '';
+    const toneCls = !info.online ? 'is-offline' : (info.reachable ? 'is-online' : 'is-amber');
+    const kindCls = info.kind === 'target' ? 'is-target' : 'is-owner';
+    return `<span class="w-remote-host-badge ${toneCls} ${kindCls}${compact ? ' is-compact' : ''}" title="${esc(info.title)}"><i class="w-rhb-dot" aria-hidden="true"></i>${W_MONITOR_SVG}<span class="w-rhb-name">${esc(info.label)}</span>${!info.online ? '<span class="w-rhb-state">离线</span>' : ''}</span>`;
+  }
+
   function renderRow(t, done, opts = {}) {
     const span = getTaskDateSpan(t);
     const info = span?.dueInfo || parseDueInfo(t.due);
@@ -737,6 +879,7 @@
           ${t.pinned ? '<span class="w-pin-ic" title="已置顶">★</span>' : ''}
           <span class="w-row-title" title="${esc(t.title)}">${esc(t.title)}</span>
           ${!done ? statusBadgeHtml(t.st, false) : ''}
+          ${renderWidgetRemoteHostBadge(t, true)}
         </div>
         <div class="w-row-right">
           <div class="w-row-hover-acts">
@@ -775,7 +918,9 @@
   }
 
   function widgetTaskRenderSig(t) {
-    return `${t.id}:${t.st}:${t.title || ''}:${t.priority || 0}:${t.pinned ? 1 : 0}:${t.due || ''}:${t.start || t.startAt || ''}:${t.srcLbl || ''}:${t.source || ''}:${t.updatedAt || ''}`;
+    const rh = getWidgetRemoteHostBadgeInfo(t);
+    const rhSig = rh ? `${rh.kind}:${rh.hostId}:${rh.hostName}:${rh.online ? 1 : 0}:${rh.reachable ? 1 : 0}` : '';
+    return `${t.id}:${t.st}:${t.title || ''}:${t.priority || 0}:${t.pinned ? 1 : 0}:${t.due || ''}:${t.start || t.startAt || ''}:${t.srcLbl || ''}:${t.source || ''}:${t.updatedAt || ''}:${rhSig}`;
   }
 
   function renderList() {
@@ -1974,13 +2119,17 @@
 
     const attReadySig = atts.map(a => `${a.id}:${state.attPreviewCache[`${t.id}:${a.id}`]?.dataUrl ? 1 : 0}`).join(',');
     const smReadySig = sourceMedia.map(m => `${m.id}:${state.sourceMediaCache[`${t.id}:${m.id}`]?.dataUrl ? 1 : 0}`).join(',');
+    const detailRh = getWidgetRemoteHostBadgeInfo(t);
+    const detailRhSig = detailRh ? `${detailRh.kind}:${detailRh.hostId}:${detailRh.hostName}:${detailRh.online ? 1 : 0}:${detailRh.reachable ? 1 : 0}` : '';
+    const detailHosts = getWidgetDispatchHosts();
+    const detailHostsSig = detailHosts.map(h => `${h.hostId}:${h.reachable ? 1 : 0}:${h.loadText}`).join(',');
     const detailSig = [
       t.id, t.st, t.title || '', descRaw, summaryRaw, t.due || '', t.startAt || t.start || '',
       t.priority || 0, t.pinned ? 1 : 0, t.source || '', t.srcLbl || '', tags.join(','), t.updatedAt || '',
       state.detailLoading ? 1 : 0, state.detailEditingDesc ? 1 : 0, state.detailEditPreview ? 1 : 0,
       state.detailEditingDesc ? (state.detailDraftDesc || '') : '',
       state.defaultStationId || '', state.didaEnabled ? 1 : 0, todayYMD,
-      attReadySig, smReadySig, state.inlineImgCacheRev,
+      attReadySig, smReadySig, state.inlineImgCacheRev, detailRhSig, detailHostsSig, state.detailTargetHostId || '',
     ].join('\u001f');
     if (detailSig === state.lastDetailSig && $('#wDetailBody')?.childElementCount > 0) return;
     state.lastDetailSig = detailSig;
@@ -1988,6 +2137,7 @@
     $('#wDetailBadges').innerHTML = `
       ${statusBadgeHtml(t.st, true)}
       <span class="w-src-badge">${esc(sourceLabelText(t))}</span>
+      ${renderWidgetRemoteHostBadge(t, false)}
     `;
 
     let descBlock = '';
@@ -2159,9 +2309,25 @@
     `;
 
     const canDispatch = !done && t.st === 'inbox' && state.defaultStationId;
+    const onlineRemoteHosts = detailHosts.filter(h => !h.isSelf && h.reachable);
+    let curDetailHostId = String(state.detailTargetHostId || '').trim();
+    if (curDetailHostId && !onlineRemoteHosts.some(h => h.hostId === curDetailHostId)) {
+      curDetailHostId = '';
+      state.detailTargetHostId = '';
+    }
+    const detailHostSelHtml = (canDispatch && onlineRemoteHosts.length > 0) ? `
+      <select id="wDetailHostSel" class="w-detail-host-sel" title="选择派发执行主机" aria-label="选择执行主机">
+        ${detailHosts.map(h => {
+          const val = h.isSelf ? '' : h.hostId;
+          const isSel = h.isSelf ? !curDetailHostId : (curDetailHostId === h.hostId);
+          const lbl = h.isSelf ? `本机` : `${h.hostName} (${h.loadText})`;
+          return `<option value="${esc(val)}"${isSel ? ' selected' : ''}${!h.reachable ? ' disabled' : ''}>${esc(lbl)}</option>`;
+        }).join('')}
+      </select>` : '';
     $('#wDetailFoot').innerHTML = `
       <button type="button" class="w-btn-ghost" id="wDetailToggleDone">${done ? '恢复未完成' : '标记已完成'}</button>
       <div class="w-detail-foot-r">
+        ${detailHostSelHtml}
         ${canDispatch ? '<button type="button" class="w-btn-ai" id="wDetailDispatch">派给 AI</button>' : ''}
         <button type="button" class="w-btn-primary" id="wDetailJumpBtn">主窗口打开 ↗</button>
       </div>
@@ -2452,6 +2618,7 @@
           mimeType,
           dataBase64,
           deliverNow: false,
+          lean: true,
         });
         added++;
       } catch (err) {
@@ -2492,8 +2659,8 @@
     const patchSeqAtStart = state.configPatchSeq;
     try {
       const reqPayload = (!spin && !IS_DETAIL_WINDOW && state.stateVersion > 0)
-        ? { sinceVersion: state.stateVersion, sinceHolidaysVersion: state.holidaysVersion || 0 }
-        : { sinceVersion: 0, sinceHolidaysVersion: 0 };
+        ? { sinceVersion: state.stateVersion, sinceHolidaysVersion: state.holidaysVersion || 0, sincePeerSig: state.peerSig || '' }
+        : { sinceVersion: 0, sinceHolidaysVersion: 0, sincePeerSig: '' };
       const res = await callBackend('getDesktopWidgetState', reqPayload);
       if (res && res.unchanged) {
         if (typeof res.stateVersion === 'number' && res.stateVersion > 0) {
@@ -2501,6 +2668,9 @@
         }
         if (typeof res.holidaysVersion === 'number' && res.holidaysVersion > 0) {
           state.holidaysVersion = res.holidaysVersion;
+        }
+        if (typeof res.peerSig === 'string') {
+          state.peerSig = res.peerSig;
         }
         if (!IS_DETAIL_WINDOW && !IS_CREATE_WINDOW && !IS_LIGHTBOX_WINDOW && !IS_DISPATCH_WINDOW && !state.calDragging) {
           const nowClock = `${getTodayDateCtx().todayYMD}|${Math.floor(Date.now() / 60000)}`;
@@ -2514,6 +2684,7 @@
       if (res) {
         if (typeof res.stateVersion === 'number') state.stateVersion = res.stateVersion;
         if (typeof res.holidaysVersion === 'number') state.holidaysVersion = res.holidaysVersion;
+        if (typeof res.peerSig === 'string') state.peerSig = res.peerSig;
         if (res.config && state.configPatchInFlight === 0 && state.configPatchSeq === patchSeqAtStart) {
           state.config = {
             ...state.config,
@@ -2528,6 +2699,17 @@
         }
         if (res.colorMode) state.colorMode = res.colorMode;
         if (typeof res.didaEnabled === 'boolean') state.didaEnabled = res.didaEnabled;
+        if (res.syncStatus && typeof res.syncStatus === 'object') {
+          state.syncStatus = res.syncStatus;
+          if (res.syncStatus.hostId) state.selfHostId = String(res.syncStatus.hostId).trim();
+          if (res.syncStatus.hostName) state.selfHostName = String(res.syncStatus.hostName).trim();
+          if (Array.isArray(res.syncStatus.peers)) state.peers = res.syncStatus.peers;
+        } else if (res.syncStatus === null) {
+          state.syncStatus = null;
+        }
+        if (res.selfHostId) state.selfHostId = String(res.selfHostId).trim();
+        if (res.selfHostName) state.selfHostName = String(res.selfHostName).trim();
+        if (Array.isArray(res.peers)) state.peers = res.peers;
         if (res.calendarHolidays) {
           applyDynamicHolidays(res.calendarHolidays);
           state.holidaysSig = `${state.holidaysVersion}:${JSON.stringify(res.calendarHolidays)}`;
@@ -2564,6 +2746,7 @@
   }
 
   function scheduleRefresh() {
+    if (IS_LIGHTBOX_WINDOW || IS_DISPATCH_WINDOW || IS_CREATE_WINDOW || (IS_DETAIL_WINDOW && !state.selectedTaskId)) return;
     clearTimeout(state.refreshTimer);
     state.refreshTimer = setTimeout(() => refreshState(false), 180);
   }
@@ -3034,18 +3217,20 @@
     }
   }
 
-  async function dispatchTaskToDefault(taskId) {
+  async function dispatchTaskToDefault(taskId, targetHostId = '') {
     if (!state.defaultStationId) {
       showToast('当前没有在线的 AI 工位，请在星舵主界面配置');
-      return false;
+      return null;
     }
-    await callBackend('dispatch', {
+    const cleanHost = String(targetHostId || '').trim();
+    const res = await callBackend('dispatch', {
       taskIds: [taskId],
       stationId: state.defaultStationId,
       strategy: 'single',
       mode: 'editable',
+      ...(cleanHost ? { targetHostId: cleanHost } : {}),
     });
-    return true;
+    return res || true;
   }
 
   async function submitQuickAdd(dispatchAfter = false) {
@@ -3756,7 +3941,7 @@
     try {
       await runWithConcurrency(todoIds, 3, async id => {
         try {
-          await callBackend('closeTask', { taskId: id, syncRemote: true });
+          await callBackend('closeTask', { taskId: id, syncRemote: true, lean: true });
           okCount++;
         } catch {
           failCount++;
@@ -3809,12 +3994,12 @@
       const task = state.tasks.find(t => t.id === taskId);
       try {
         if (isDone) {
-          await callBackend('reopenTask', { taskId });
+          await callBackend('reopenTask', { taskId, lean: true });
           showToast(`已恢复：「${task?.title || '待办'}」`);
         } else {
           playWidgetCompletionCelebration(undefined, undefined, cb);
           await Promise.all([
-            callBackend('closeTask', { taskId, syncRemote: true }),
+            callBackend('closeTask', { taskId, syncRemote: true, lean: true }),
             new Promise(r => setTimeout(r, 170)),
           ]);
           showToast(`已完成：「${task?.title || '待办'}」`, taskId);
@@ -4677,10 +4862,73 @@
     if ($('#wDispatchPreflight')) $('#wDispatchPreflight').hidden = false;
     if ($('#wPfResultOverlay')) $('#wPfResultOverlay').hidden = true;
 
-    const stations = pf.stations || [];
+    const hosts = getWidgetDispatchHosts(pf.peers, pf.selfHostId, pf.selfHostName);
+    let selectedHost = pf.targetHostId
+      ? (hosts.find(h => !h.isSelf && h.hostId === pf.targetHostId && h.reachable) || null)
+      : null;
+    if (pf.targetHostId && !selectedHost) pf.targetHostId = '';
+    const isRemoteHost = Boolean(selectedHost && !selectedHost.isSelf);
+
+    const hostRowEl = $('#wPfHostRow');
+    if (hostRowEl) {
+      if (hosts.length >= 2) {
+        hostRowEl.hidden = false;
+        hostRowEl.innerHTML = `<span class="w-pf-host-lbl">执行主机</span><div class="w-pf-host-pills">${hosts.map(h => {
+          const isAct = h.isSelf ? !isRemoteHost : (selectedHost?.hostId === h.hostId);
+          const dotCls = h.isSelf ? 'is-ok' : (!h.online ? 'is-offline' : (h.reachable ? 'is-ok' : 'is-amber'));
+          const tip = h.isSelf ? `本机执行（${h.hostName}）` : (!h.online ? `「${h.hostName}」离线` : (!h.reachable ? `「${h.hostName}」未开直连` : `远程派发到「${h.hostName}」（${h.loadText}）`));
+          return `<button type="button" class="w-pf-host-pill${isAct ? ' active' : ''}" data-pf-host="${esc(h.isSelf ? '' : h.hostId)}"${!h.reachable ? ' disabled' : ''} title="${esc(tip)}"><i class="w-pf-host-dot ${dotCls}"></i><span>${h.isSelf ? `本机 (${esc(h.hostName)})` : esc(h.hostName)}</span><em class="w-pf-host-load">${esc(h.loadText)}</em></button>`;
+        }).join('')}</div>`;
+      } else {
+        hostRowEl.hidden = true;
+        hostRowEl.innerHTML = '';
+      }
+    }
+
+    const localStations = pf.stations || [];
+    let stations = localStations;
+    let remoteAdvertised = false;
+    if (isRemoteHost) {
+      const rList = Array.isArray(selectedHost.readyStations) ? selectedHost.readyStations : [];
+      if (rList.length > 0) {
+        remoteAdvertised = true;
+        const rMap = new Map(rList.filter(s => s && s.id).map(s => [String(s.id), s]));
+        const seen = new Set();
+        stations = localStations.map(ls => {
+          seen.add(ls.id);
+          const rs = rMap.get(ls.id);
+          return rs
+            ? { ...ls, name: rs.name || ls.name, ready: rs.ready !== false, reason: rs.ready === false ? `「${selectedHost.hostName}」上未就绪` : '', defaultModel: rs.defaultModel || ls.defaultModel || '', subAgents: (Array.isArray(rs.subAgents) && rs.subAgents.length) ? rs.subAgents : ls.subAgents }
+            : { ...ls, ready: false, reason: `「${selectedHost.hostName}」上未就绪` };
+        });
+        for (const rs of rList) {
+          if (!rs || !rs.id || seen.has(rs.id)) continue;
+          stations.push({ id: rs.id, name: rs.name || rs.id, ready: rs.ready !== false, reason: '', defaultModel: rs.defaultModel || '', subAgents: Array.isArray(rs.subAgents) ? rs.subAgents : [] });
+        }
+      } else {
+        stations = localStations.map(s => ({ ...s, ready: true }));
+      }
+    }
+    pf._effectiveStations = stations;
+
+    const remoteStripEl = $('#wPfRemoteStrip');
+    if (remoteStripEl) {
+      if (isRemoteHost) {
+        remoteStripEl.hidden = false;
+        remoteStripEl.textContent = `将在「${selectedHost.hostName}」执行，实时终端与结果将自动同步回本机${!remoteAdvertised ? '（目标主机未上报工位状态）' : ''}`;
+      } else {
+        remoteStripEl.hidden = true;
+        remoteStripEl.textContent = '';
+      }
+    }
+
     const readyStations = stations.filter(s => s.ready);
-    const visibleStations = readyStations.length ? readyStations : stations;
-    let st = visibleStations.find(s => s.id === pf.stationId) || visibleStations[0] || { id: pf.stationId || 'claude', name: 'AI 工位', ready: false };
+    const visibleStations = isRemoteHost && remoteAdvertised ? stations : (readyStations.length ? readyStations : stations);
+    let st = visibleStations.find(s => s.id === pf.stationId && s.ready)
+      || visibleStations.find(s => s.ready)
+      || visibleStations.find(s => s.id === pf.stationId)
+      || visibleStations[0]
+      || { id: pf.stationId || 'claude', name: 'AI 工位', ready: false };
     if (st.id && st.id !== pf.stationId) {
       pf.stationId = st.id;
       applyPreflightStationDefaults(pf, st, pf.tasks[0] || null);
@@ -4781,52 +5029,75 @@
     if ($('#wPfGuards')) $('#wPfGuards').hidden = !showCodeEnv;
 
     const repoSel = $('#wPfRepo');
+    if ($('#wPfSetDefaultRepo')) $('#wPfSetDefaultRepo').hidden = isRemoteHost;
+    if ($('#wPfAddRepo')) $('#wPfAddRepo').hidden = isRemoteHost;
     if (repoSel && showCodeEnv) {
-      const defWs = String(pf.defaultWorkspace || '').trim();
-      const samePath = (a, b) => a && b && String(a).replace(/\\/g, '/').toLowerCase() === String(b).replace(/\\/g, '/').toLowerCase();
-      const firstTask = pf.tasks[0];
-      const hintStr = ((firstTask?.sourceProject || '') + ' ' + (firstTask?.title || '')).toLowerCase();
-      const rawRepos = [...(pf.repos || [])];
-      if (defWs && defWs !== '__noncode__' && !rawRepos.some(r => samePath(r.path, defWs))) {
-        rawRepos.unshift({ name: defWs.split(/[\\/]/).filter(Boolean).pop() || defWs, path: defWs, isGit: false });
-      }
-      const taskRepo = String(firstTask?.repoPath || '').trim();
-      if (taskRepo && taskRepo !== '__noncode__' && !rawRepos.some(r => samePath(r.path, taskRepo))) {
-        rawRepos.unshift({ name: taskRepo.split(/[\\/]/).filter(Boolean).pop() || taskRepo, path: taskRepo, isGit: Boolean(firstTask?.isCodeTask) });
-      }
-      rawRepos.sort((a, b) => {
-        const aDef = samePath(a.path, defWs) ? 1 : 0;
-        const bDef = samePath(b.path, defWs) ? 1 : 0;
-        if (aDef !== bDef) return bDef - aDef;
-        const aMatch = hintStr && (hintStr.includes(String(a.name || '').toLowerCase()) || String(a.name || '').toLowerCase().includes(hintStr.trim())) ? 1 : 0;
-        const bMatch = hintStr && (hintStr.includes(String(b.name || '').toLowerCase()) || String(b.name || '').toLowerCase().includes(hintStr.trim())) ? 1 : 0;
-        return bMatch - aMatch;
-      });
-      repoSel.innerHTML = [
-        ...rawRepos.map(r => {
-          const isDef = samePath(r.path, defWs);
-          const tag = r.isGit ? ' · Git' : '';
-          return `<option value="${esc(r.path)}" data-git="${r.isGit ? '1' : '0'}">${isDef ? '★ 默认 · ' : ''}${esc(r.name)} (${esc(r.path)})${tag}</option>`;
-        }),
-        `<option value="__noncode__" data-git="0">${defWs === '__noncode__' ? '★ 默认 · ' : ''}非代码任务 · 独立工作目录</option>`,
-      ].join('');
-      const opts = [...repoSel.options];
-      const matchPf = pf.repoPath ? opts.find(o => samePath(o.value, pf.repoPath)) : null;
-      const matchDef = defWs ? opts.find(o => samePath(o.value, defWs)) : null;
-      if (matchPf) {
-        repoSel.value = matchPf.value;
-      } else if (pf.repoPath === '__noncode__') {
-        repoSel.value = '__noncode__';
-      } else if (matchDef) {
-        repoSel.value = matchDef.value;
-      } else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') {
-        repoSel.value = '__noncode__';
-      } else if (rawRepos.length > 0) {
-        repoSel.value = rawRepos[0].path;
+      if (isRemoteHost) {
+        const remoteRepos = Array.isArray(selectedHost.repoEntries) ? selectedHost.repoEntries : [];
+        const firstTask = pf.tasks[0];
+        const prevRemoteVal = repoSel.dataset.repoScope === `remote:${selectedHost.hostId}` ? repoSel.value : (pf.repoCanonicalId || '');
+        repoSel.dataset.repoScope = `remote:${selectedHost.hostId}`;
+        repoSel.innerHTML = [
+          `<option value="" data-git="1">自动匹配「${esc(selectedHost.hostName)}」对应仓库</option>`,
+          ...remoteRepos.map(r => `<option value="${esc(r.canonicalId)}" data-git="1">${esc(r.name)} (${esc(r.canonicalId)})</option>`),
+          `<option value="__noncode__" data-git="0">非代码任务 · 目标主机独立目录</option>`,
+        ].join('');
+        if (prevRemoteVal && [...repoSel.options].some(o => o.value === prevRemoteVal)) {
+          repoSel.value = prevRemoteVal;
+        } else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') {
+          repoSel.value = '__noncode__';
+        } else {
+          repoSel.value = '';
+        }
+        pf.repoCanonicalId = repoSel.value === '__noncode__' ? '' : repoSel.value;
       } else {
-        repoSel.value = '__noncode__';
+        const defWs = String(pf.defaultWorkspace || '').trim();
+        const samePath = (a, b) => a && b && String(a).replace(/\\/g, '/').toLowerCase() === String(b).replace(/\\/g, '/').toLowerCase();
+        const firstTask = pf.tasks[0];
+        const hintStr = ((firstTask?.sourceProject || '') + ' ' + (firstTask?.title || '')).toLowerCase();
+        const rawRepos = [...(pf.repos || [])];
+        if (defWs && defWs !== '__noncode__' && !rawRepos.some(r => samePath(r.path, defWs))) {
+          rawRepos.unshift({ name: defWs.split(/[\\/]/).filter(Boolean).pop() || defWs, path: defWs, isGit: false });
+        }
+        const taskRepo = String(firstTask?.repoPath || '').trim();
+        if (taskRepo && taskRepo !== '__noncode__' && !rawRepos.some(r => samePath(r.path, taskRepo))) {
+          rawRepos.unshift({ name: taskRepo.split(/[\\/]/).filter(Boolean).pop() || taskRepo, path: taskRepo, isGit: Boolean(firstTask?.isCodeTask) });
+        }
+        rawRepos.sort((a, b) => {
+          const aDef = samePath(a.path, defWs) ? 1 : 0;
+          const bDef = samePath(b.path, defWs) ? 1 : 0;
+          if (aDef !== bDef) return bDef - aDef;
+          const aMatch = hintStr && (hintStr.includes(String(a.name || '').toLowerCase()) || String(a.name || '').toLowerCase().includes(hintStr.trim())) ? 1 : 0;
+          const bMatch = hintStr && (hintStr.includes(String(b.name || '').toLowerCase()) || String(b.name || '').toLowerCase().includes(hintStr.trim())) ? 1 : 0;
+          return bMatch - aMatch;
+        });
+        repoSel.dataset.repoScope = 'local';
+        repoSel.innerHTML = [
+          ...rawRepos.map(r => {
+            const isDef = samePath(r.path, defWs);
+            const tag = r.isGit ? ' · Git' : '';
+            return `<option value="${esc(r.path)}" data-git="${r.isGit ? '1' : '0'}">${isDef ? '★ 默认 · ' : ''}${esc(r.name)} (${esc(r.path)})${tag}</option>`;
+          }),
+          `<option value="__noncode__" data-git="0">${defWs === '__noncode__' ? '★ 默认 · ' : ''}非代码任务 · 独立工作目录</option>`,
+        ].join('');
+        const opts = [...repoSel.options];
+        const matchPf = pf.repoPath ? opts.find(o => samePath(o.value, pf.repoPath)) : null;
+        const matchDef = defWs ? opts.find(o => samePath(o.value, defWs)) : null;
+        if (matchPf) {
+          repoSel.value = matchPf.value;
+        } else if (pf.repoPath === '__noncode__') {
+          repoSel.value = '__noncode__';
+        } else if (matchDef) {
+          repoSel.value = matchDef.value;
+        } else if (firstTask && !firstTask.isCodeTask && firstTask.source !== 'yunxiao') {
+          repoSel.value = '__noncode__';
+        } else if (rawRepos.length > 0) {
+          repoSel.value = rawRepos[0].path;
+        } else {
+          repoSel.value = '__noncode__';
+        }
+        pf.repoPath = repoSel.value;
       }
-      pf.repoPath = repoSel.value;
     }
 
     const modeSel = $('#wPfMode');
@@ -4872,11 +5143,12 @@
     const submitBtn = $('#wPfSubmitBtn');
     if (submitBtn) {
       submitBtn.disabled = !st.ready || pf.submitting;
+      const hostSuffix = isRemoteHost ? `到「${selectedHost.hostName}」` : '';
       submitBtn.textContent = pf.submitting
         ? '派发启动中…'
         : (!st.ready ? `${st.name} 未就绪` : (isMulti
-            ? (pf.strategy === 'merge' ? `合并启动 ${st.name}（占 1 槽）→` : `拆成 ${pf.tasks.length} 项启动 →`)
-            : `确认并启动 ${st.name} →`));
+            ? (pf.strategy === 'merge' ? `合并启动${hostSuffix} ${st.name}（占 1 槽）→` : `拆成 ${pf.tasks.length} 项启动${hostSuffix} →`)
+            : (isRemoteHost ? `派发到「${selectedHost.hostName}」· ${st.name} →` : `确认并启动 ${st.name} →`)));
     }
   }
 
@@ -4904,12 +5176,36 @@
       || (String(p.defaultWorkspace || '').trim())
       || (firstTask?.isCodeTask === false && firstTask?.source !== 'yunxiao' ? '__noncode__' : '');
 
+    const pfSelfHostId = String(p.selfHostId || state.selfHostId || '').trim();
+    const pfSelfHostName = String(p.selfHostName || state.selfHostName || '本机').trim() || '本机';
+    const pfPeers = Array.isArray(p.peers) ? p.peers : (state.peers || []);
+    const pfHosts = getWidgetDispatchHosts(pfPeers, pfSelfHostId, pfSelfHostName);
+    let initTargetHostId = '';
+    if (pfHosts.length >= 2 && tasks.length > 0) {
+      const cands = tasks.map(tk => {
+        const oid = String(tk.ownerHostId || '').trim();
+        if (oid && (!pfSelfHostId || oid.toLowerCase() !== pfSelfHostId.toLowerCase())) return oid;
+        const tid = String(tk.targetHostId || tk.scheduledDispatch?.targetHostId || '').trim();
+        if (tid && (!pfSelfHostId || tid.toLowerCase() !== pfSelfHostId.toLowerCase())) return tid;
+        return '';
+      });
+      if (cands[0] && cands.every(c => c.toLowerCase() === cands[0].toLowerCase())) {
+        const hit = pfHosts.find(h => !h.isSelf && h.hostId.toLowerCase() === cands[0].toLowerCase() && h.reachable);
+        if (hit) initTargetHostId = hit.hostId;
+      }
+    }
+
     const pf = {
       stationId: st?.id || String(p.stationId || 'claude'),
       tasks: tasks.slice(),
       skippedNames: Array.isArray(p.skippedNames) ? p.skippedNames : [],
       stations,
       repos: Array.isArray(p.repos) ? p.repos : [],
+      selfHostId: pfSelfHostId,
+      selfHostName: pfSelfHostName,
+      peers: pfPeers,
+      targetHostId: initTargetHostId,
+      repoCanonicalId: String(firstTask?.repoCanonicalId || '').trim(),
       defaultWorkspace: String(p.defaultWorkspace || ''),
       promptTemplates: Array.isArray(p.promptTemplates) ? p.promptTemplates : [],
       skills: Array.isArray(p.skills) ? p.skills : [],
@@ -4940,11 +5236,13 @@
   async function submitDispatchPreflight(scheduleRunAt = '') {
     const pf = state.preflightState;
     if (!pf || pf.submitting || !pf.tasks.length) return;
-    const st = (pf.stations || []).find(s => s.id === pf.stationId);
+    const effStations = Array.isArray(pf._effectiveStations) && pf._effectiveStations.length ? pf._effectiveStations : (pf.stations || []);
+    const st = effStations.find(s => s.id === pf.stationId);
     if (!st || !st.ready) {
       showToast('所选工位当前未就绪，无法派发');
       return;
     }
+    const isRemote = Boolean(pf.targetHostId);
     closePfSlashMenu();
     if ($('#wPfSchedMenu')) $('#wPfSchedMenu').hidden = true;
     if ($('#wPfAddTplRow')) $('#wPfAddTplRow').hidden = true;
@@ -4956,6 +5254,7 @@
       const repoVal = (repoSel && !$('#wPfRepoField')?.hidden) ? repoSel.value : '__noncode__';
       const selOpt = repoSel && repoSel.selectedIndex >= 0 ? repoSel.options[repoSel.selectedIndex] : null;
       const isCodeTask = repoVal !== '__noncode__' && selOpt?.dataset?.git !== '0';
+      const repoCanonicalId = isRemote && repoVal && repoVal !== '__noncode__' ? repoVal : '';
       const attachments = (pf.stagedAttachments || []).map(a => ({
         name: a.name,
         mimeType: a.mimeType,
@@ -4966,7 +5265,8 @@
         stationId: pf.stationId,
         stationName: st.name || pf.stationId,
         strategy: pf.tasks.length >= 2 ? pf.strategy : 'single',
-        repoPath: repoVal === '__noncode__' ? '' : repoVal,
+        repoPath: isRemote ? '' : (repoVal === '__noncode__' ? '' : repoVal),
+        ...(isRemote ? { targetHostId: pf.targetHostId, ...(repoCanonicalId ? { repoCanonicalId } : {}) } : {}),
         isCodeTask,
         mode: $('#wPfMode')?.value || pf.mode || 'autonomous_local',
         model: String($('#wPfModel')?.value || '').trim(),
@@ -5026,11 +5326,18 @@
     $('#wPfCloseBtn')?.addEventListener('click', () => callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {}));
     $('#wPfCancelBtn')?.addEventListener('click', () => callBackend('closeDesktopWidgetDispatch', { seq: 0 }).catch(() => {}));
     $('#wPfSubmitBtn')?.addEventListener('click', () => submitDispatchPreflight());
+    $('#wPfHostRow')?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-pf-host]');
+      if (!btn || btn.disabled || !state.preflightState) return;
+      state.preflightState.targetHostId = btn.dataset.pfHost || '';
+      renderDispatchPreflight();
+    });
     $('#wPfStationPills')?.addEventListener('click', e => {
       const btn = e.target.closest('[data-pf-bay]');
       if (!btn || btn.disabled || !state.preflightState) return;
       const nextId = btn.dataset.pfBay;
-      const st = state.preflightState.stations.find(s => s.id === nextId);
+      const eff = state.preflightState._effectiveStations || state.preflightState.stations || [];
+      const st = eff.find(s => s.id === nextId);
       if (!st || !st.ready) return;
       closePfSlashMenu();
       state.preflightState.stationId = nextId;
@@ -5396,7 +5703,7 @@
         const attId = rmEx.dataset.pfRmExisting;
         const tid = rmEx.dataset.pfRmTask;
         try {
-          await callBackend('removeAttachment', { taskId: tid, attachmentId: attId });
+          await callBackend('removeAttachment', { taskId: tid, attachmentId: attId, lean: true });
           if (state.preflightState !== pf) return;
           const tk = pf.tasks.find(t => t.id === tid);
           if (tk && Array.isArray(tk.attachments)) tk.attachments = tk.attachments.filter(a => a.id !== attId);
@@ -5654,6 +5961,12 @@
       }
     });
 
+    $('#wDetailFoot').addEventListener('change', e => {
+      if (e.target.id === 'wDetailHostSel') {
+        state.detailTargetHostId = String(e.target.value || '').trim();
+      }
+    });
+
     $('#wDetailFoot').addEventListener('click', async e => {
       const t = state.detailTask;
       if (!t) return;
@@ -5663,8 +5976,10 @@
       }
       if (e.target.closest('#wDetailDispatch')) {
         try {
-          if (await dispatchTaskToDefault(t.id)) {
-            showToast('已派发给 AI 执行');
+          const pickedHostId = String($('#wDetailHostSel')?.value || state.detailTargetHostId || '').trim();
+          const res = await dispatchTaskToDefault(t.id, pickedHostId);
+          if (res) {
+            showToast(res?.remoteHostName ? `已派发到「${res.remoteHostName}」执行` : '已派发给 AI 执行');
             await loadDetailTask(t.id, state.detailSide, false);
           }
         } catch (err) { showToast('派发失败：' + (err?.message || err)); }
@@ -5676,11 +5991,11 @@
         const btnRect = e.target.closest('#wDetailToggleDone').getBoundingClientRect();
         try {
           if (isDoneTask(t)) {
-            await callBackend('reopenTask', { taskId: t.id });
+            await callBackend('reopenTask', { taskId: t.id, lean: true });
             showToast(`已恢复：「${t.title}」`);
           } else {
             playWidgetCompletionCelebration(btnRect.left + btnRect.width * 0.5, btnRect.top + btnRect.height * 0.5);
-            await callBackend('closeTask', { taskId: t.id, syncRemote: true });
+            await callBackend('closeTask', { taskId: t.id, syncRemote: true, lean: true });
             showToast(`已完成：「${t.title}」`, t.id);
           }
           await loadDetailTask(t.id, state.detailSide, false);
@@ -6986,7 +7301,7 @@
       }
       closePopovers();
       try {
-        await callBackend('deleteTask', { taskId: task.id, syncRemote: true });
+        await callBackend('deleteTask', { taskId: task.id, syncRemote: true, lean: true });
         if (IS_DETAIL_WINDOW || state.selectedTaskId === task.id) {
           state.selectedTaskId = '';
           callBackend('closeDesktopWidgetDetail').catch(() => {});
@@ -7087,18 +7402,20 @@
         state.pendingToggleIds.add(task.id);
         try {
           if (isDoneTask(task)) {
-            await callBackend('reopenTask', { taskId: task.id });
+            await callBackend('reopenTask', { taskId: task.id, lean: true });
             showToast(`已恢复：「${task.title}」`);
           } else {
             playWidgetCompletionCelebration(cx, cy);
-            await callBackend('closeTask', { taskId: task.id, syncRemote: true });
+            await callBackend('closeTask', { taskId: task.id, syncRemote: true, lean: true });
             showToast(`已完成：「${task.title}」`, task.id);
           }
           await loadDetailTask(task.id, state.detailSide, false);
         } finally { state.pendingToggleIds.delete(task.id); }
       } else if (act === 'detail-dispatch' && task) {
-        if (await dispatchTaskToDefault(task.id)) {
-          showToast('已派发给 AI 执行');
+        const pickedHostId = String($('#wDetailHostSel')?.value || state.detailTargetHostId || '').trim();
+        const res = await dispatchTaskToDefault(task.id, pickedHostId);
+        if (res) {
+          showToast(res?.remoteHostName ? `已派发到「${res.remoteHostName}」执行` : '已派发给 AI 执行');
           await loadDetailTask(task.id, state.detailSide, false);
         }
       } else if (act === 'copy-desc' && task) {
@@ -7157,7 +7474,7 @@
           }
           await refreshState(false);
         } else if (act === 'archive') {
-          await callBackend('archiveTask', { taskId: task.id });
+          await callBackend('archiveTask', { taskId: task.id, lean: true });
           if (state.selectedTaskId === task.id) {
             state.selectedTaskId = '';
             callBackend('closeDesktopWidgetDetail').catch(() => {});
@@ -7179,12 +7496,12 @@
           state.pendingToggleIds.add(task.id);
           try {
             if (isDoneTask(task)) {
-              await callBackend('reopenTask', { taskId: task.id });
+              await callBackend('reopenTask', { taskId: task.id, lean: true });
               showToast(`已恢复：「${task.title}」`);
             } else {
               playWidgetCompletionCelebration(cx, cy);
               await Promise.all([
-                callBackend('closeTask', { taskId: task.id, syncRemote: true }),
+                callBackend('closeTask', { taskId: task.id, syncRemote: true, lean: true }),
                 new Promise(r => setTimeout(r, 170)),
               ]);
               showToast(`已完成：「${task.title}」`, task.id);
@@ -7204,7 +7521,7 @@
     $('#wToast').hidden = true;
     state.undoTaskId = '';
     try {
-      await callBackend('reopenTask', { taskId: tid });
+      await callBackend('reopenTask', { taskId: tid, lean: true });
       await refreshState(false);
     } catch (err) { showToast('撤销失败：' + (err?.message || err)); }
   });
@@ -7371,11 +7688,13 @@
         const cnt = Number(payload?.dispatched || 1);
         const skipped = Number(payload?.skipped || 0);
         const stName = String(payload?.stationName || payload?.stationId || 'AI 工位');
+        const rHost = String(payload?.remoteHostName || '').trim();
+        const hostPrefix = rHost ? `「${rHost}」· ` : '';
         const skipTxt = skipped > 0 ? `（跳过 ${skipped} 项）` : '';
         if (payload?.scheduled) {
-          txt.textContent = `✓ 已预约于 ${payload.scheduledAt || '指定时间'} 交给「${stName}」`;
+          txt.textContent = `✓ 已预约于 ${payload.scheduledAt || '指定时间'} 交给${hostPrefix}「${stName}」`;
         } else {
-          txt.textContent = cnt > 1 ? `✓ 已批量派发 ${cnt} 项到「${stName}」${skipTxt}` : `✓ 已派发到「${stName}」${skipTxt}`;
+          txt.textContent = cnt > 1 ? `✓ 已批量派发 ${cnt} 项到${hostPrefix}「${stName}」${skipTxt}` : `✓ 已派发到${hostPrefix}「${stName}」${skipTxt}`;
         }
         overlay.hidden = false;
       }
@@ -7401,6 +7720,8 @@
       if ($('#wPfTaskList')) $('#wPfTaskList').innerHTML = '';
       if ($('#wPfAttachList')) $('#wPfAttachList').innerHTML = '';
       if ($('#wPfTemplates')) $('#wPfTemplates').innerHTML = '';
+      if ($('#wPfHostRow')) { $('#wPfHostRow').innerHTML = ''; $('#wPfHostRow').hidden = true; }
+      if ($('#wPfRemoteStrip')) { $('#wPfRemoteStrip').textContent = ''; $('#wPfRemoteStrip').hidden = true; }
       if ($('#wPfStationPills')) $('#wPfStationPills').innerHTML = '';
       if ($('#wPfRepo')) $('#wPfRepo').innerHTML = '';
       if ($('#wPfModelList')) $('#wPfModelList').innerHTML = '';
@@ -7422,13 +7743,15 @@
       const p = payload || {};
       if (p.dropped && Number(p.dispatched || 0) > 0) {
         const stLabel = p.stationName || p.stationId || 'AI 工位';
+        const rHost = String(p.remoteHostName || '').trim();
+        const hostPrefix = rHost ? `「${rHost}」· ` : '';
         const skippedNote = Number(p.skipped || 0) > 0 ? `（跳过 ${p.skipped} 项）` : '';
         if (p.scheduled) {
-          showToast(`已预约于 ${p.scheduledAt || '指定时间'} 启动「${stLabel}」`);
+          showToast(`已预约于 ${p.scheduledAt || '指定时间'} 启动${hostPrefix}「${stLabel}」`);
         } else {
           showToast(Number(p.dispatched) > 1
-            ? `已批量派发 ${p.dispatched} 项到「${stLabel}」${skippedNote}`
-            : `已派发到「${stLabel}」${skippedNote}`);
+            ? `已批量派发 ${p.dispatched} 项到${hostPrefix}「${stLabel}」${skippedNote}`
+            : `已派发到${hostPrefix}「${stLabel}」${skippedNote}`);
         }
         clearMultiSelection();
         refreshState(false);

@@ -103,9 +103,26 @@ func TestInstallerSecurityValidation(t *testing.T) {
 	if err := validateHTTPSURL("https://github.com/stablyai/orca/releases/download/v1.0.4/Orca.exe"); err != nil {
 		t.Fatalf("expected valid https URL to pass, got %v", err)
 	}
-	for _, bad := range []string{"http://example.com/a.exe", "file:///C:/a.exe", "javascript:alert(1)", "https://"} {
+	for _, okURL := range []string{
+		"https://objects.githubusercontent.com/github-production-release-asset/Orca.exe",
+		"https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-1.0.0.tgz",
+		"https://downloads.cursor.com/cli/cursor-agent.exe",
+		"https://openai.com/codex/install.exe",
+	} {
+		if err := validateHTTPSURL(okURL); err != nil {
+			t.Fatalf("expected trusted URL %q to pass, got %v", okURL, err)
+		}
+	}
+	for _, bad := range []string{
+		"http://example.com/a.exe",
+		"file:///C:/a.exe",
+		"javascript:alert(1)",
+		"https://",
+		"https://evil.example.com/Orca.exe",
+		"https://github.com.evil.example/Orca.exe",
+	} {
 		if err := validateHTTPSURL(bad); err == nil {
-			t.Fatalf("expected invalid URL %q to be rejected", bad)
+			t.Fatalf("expected invalid/untrusted URL %q to be rejected", bad)
 		}
 	}
 	for _, bad := range []string{"", ".", "..", "../evil.exe", "foo\\..\\bar.exe", "bad:name.exe", "README.txt", "Orca.exe.blockmap"} {

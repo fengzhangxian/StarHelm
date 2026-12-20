@@ -6455,6 +6455,46 @@ body.has-open-modal .activity-pop {
   color: #92400e;
 }
 
+.sm-rel-host-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.sm-rel-host-row.is-compact {
+  padding: 0;
+  margin-bottom: 0;
+  border-bottom: none;
+  gap: 6px;
+}
+.sm-rel-host-lbl {
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.sm-rel-host-sel {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surf-sub);
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: 11.5px;
+  outline: none;
+  max-width: 185px;
+}
+.sm-rel-host-sel:focus {
+  border-color: var(--accent);
+}
+.sm-rel-host-sel option {
+  background: var(--bg-elev, #181c26);
+  color: var(--text-1);
+}
+
 @media (max-width: 1120px) {
   .sm-swb-root {
     grid-template-columns: min(var(--swb-left-w, 240px), 28vw) 5px min(var(--swb-mid-w, 30%), 32vw) 5px minmax(320px, 1fr);

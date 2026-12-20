@@ -36,6 +36,19 @@ export interface PairedHostRecord {
   connectEnabled?: boolean;
 }
 
+export interface MobilePeerStationInfo {
+  id: string;
+  name: string;
+  ready?: boolean;
+  defaultModel?: string;
+  subAgents?: string[];
+}
+
+export interface MobilePeerRepoEntry {
+  canonicalId: string;
+  name: string;
+}
+
 export interface MobileSpacePeer {
   hostId: string;
   hostName: string;
@@ -43,10 +56,15 @@ export interface MobileSpacePeer {
   online: boolean;
   connectEnabled?: boolean;
   activeRuns: number;
+  maxConcurrency?: number;
+  readyStations?: MobilePeerStationInfo[];
+  repoEntries?: MobilePeerRepoEntry[];
+  mappedRepos?: string[];
   routes: RouteCandidateInput[];
   lastHeartbeat?: string;
 }
 
+export type SyncPeerProfile = MobileSpacePeer;
 export type SyncSpaceMemberInfo = MobileSpacePeer;
 
 export interface MobileHandoffTaskResult {
@@ -238,6 +256,7 @@ export interface MobileTaskSummary {
   ownerHostId?: string;
   ownerHostName?: string;
   targetHostId?: string;
+  scheduledDispatchAt?: string;
   updatedAt: string;
   createdAt: string;
 }
@@ -728,6 +747,7 @@ export interface MobileTaskDetail {
   ownerHostId?: string;
   ownerHostName?: string;
   targetHostId?: string;
+  scheduledDispatchAt?: string;
   description?: string;
   extraNotes?: string;
   st: TaskStatus;
@@ -967,6 +987,8 @@ export interface AutomationCallback {
 
 export interface AutomationRule {
   id: string;
+  syncKey?: string;
+  runOnHostId?: string;
   name: string;
   description?: string;
   enabled: boolean;
@@ -977,6 +999,7 @@ export interface AutomationRule {
   model?: string;
   effort?: string;
   repoPath?: string;
+  repoCanonicalId?: string;
   isCodeTask: boolean;
   permissionMode?: 'readonly' | 'editable' | 'autonomous_local' | string;
   sandbox?: string;
@@ -1006,6 +1029,7 @@ export interface AutomationRun {
   id: string;
   automationId: string;
   automationName: string;
+  hostId?: string;
   triggerReason: string;
   taskId?: string;
   status: 'running' | 'completed' | 'failed' | string;

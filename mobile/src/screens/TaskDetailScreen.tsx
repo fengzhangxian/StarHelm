@@ -38,6 +38,7 @@ import { normalizeSplitRoleOptions, splitRoleMeta } from '../utils/splitHelpers'
 import { isBareImageUrl, isHtmlExt, isImageExt, extractExt, formatFileSize } from '../utils/fileRef';
 import { pickCompressedScreenshot, type PickedImageAttachment } from '../utils/media';
 import { RADIUS, type ThemePalette } from '../theme';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import type {
   DingTalkDirectory,
   DingTalkGroupOption,
@@ -47,6 +48,7 @@ import type {
   DingTalkReplyResult,
   DingTalkVoiceProfile,
   MobileHandoffTaskResult,
+  MobileSpacePeer,
   MobileTaskDetail,
   PolishReplyRequest,
   PolishReplyResult,
@@ -75,6 +77,7 @@ interface TaskDetailScreenProps {
   remoteScreenError?: string;
   busy: boolean;
   handoffAvailable?: boolean;
+  spacePeers?: MobileSpacePeer[];
   onHandoffTask?: () => Promise<MobileHandoffTaskResult | null | void>;
   onBack: () => void;
   onLoadScreen: () => void;
@@ -148,6 +151,7 @@ export function TaskDetailScreen({
   remoteScreenError,
   busy,
   handoffAvailable = false,
+  spacePeers = [],
   onHandoffTask,
   onBack,
   onLoadScreen,
@@ -1203,6 +1207,30 @@ export function TaskDetailScreen({
                           }}
                         >
                           {handoffAvailable ? `${task.ownerHostName} 离线` : task.ownerHostName}
+                        </Text>
+                      </View>
+                    ) : task.targetHostId ? (
+                      <View
+                        style={[
+                          styles.chip,
+                          { backgroundColor: task.scheduledDispatchAt ? theme.accentSoft : theme.sub },
+                        ]}
+                      >
+                        <Ionicons
+                          name={task.scheduledDispatchAt ? 'time-outline' : 'desktop-outline'}
+                          size={11.5}
+                          color={task.scheduledDispatchAt ? theme.accent : theme.text3}
+                        />
+                        <Text
+                          style={{
+                            color: task.scheduledDispatchAt ? theme.accent : theme.text2,
+                            fontSize: 11.5,
+                            fontWeight: task.scheduledDispatchAt ? '600' : '400',
+                          }}
+                        >
+                          {task.scheduledDispatchAt
+                            ? `定时派发 → ${resolvePeerHostName(task.targetHostId, spacePeers)}`
+                            : `目标电脑：${resolvePeerHostName(task.targetHostId, spacePeers)}`}
                         </Text>
                       </View>
                     ) : null}

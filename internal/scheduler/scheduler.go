@@ -113,6 +113,10 @@ type Scheduler struct {
 	taskLeaseCancels      map[string]context.CancelFunc
 	syncTaskRunLastPub    map[string]time.Time
 	syncTaskRunLastSig    map[string]string
+	screenBlobUploadMu       sync.Mutex
+	screenBlobUploadInFlight map[string]bool
+	screenBlobUploadPending  map[string]bool
+	screenBlobLastPeriodic   map[string]time.Time
 
 	mu                  sync.Mutex
 	sessions            map[string]agents.SessionHandle // taskID -> active session
@@ -1470,6 +1474,11 @@ func (s *Scheduler) GetLiveOrStoredScreenWithSeq(ctx context.Context, taskID str
 			scr = dbScr
 		}
 	}
+	if scr == "" {
+		if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, taskID); ok && hydrated != "" {
+			scr = hydrated
+		}
+	}
 	s.mu.Lock()
 	delete(s.lastSentMainHash, taskID)
 	var seq uint64
@@ -1499,6 +1508,11 @@ func (s *Scheduler) GetLiveOrStoredScreenReadOnly(ctx context.Context, taskID st
 	if scr == "" && s.store != nil {
 		if dbScr, err := s.store.GetTaskScreen(ctx, taskID); err == nil {
 			scr = dbScr
+		}
+	}
+	if scr == "" {
+		if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, taskID); ok && hydrated != "" {
+			scr = hydrated
 		}
 	}
 	return scr, seq
@@ -2667,7 +2681,16 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 	}
 	if m.LocalPath != "" {
 		if st, sErr := os.Stat(m.LocalPath); sErr == nil && st.Size() > 0 {
+			if strings.TrimSpace(m.BlobSHA256) == "" && s.getBlobUploadFn() != nil {
+				s.uploadSourceMediaBlobAsync(taskID, m)
+			}
 			return m, nil
+		}
+	}
+	// Blob-first cross-device hydration: works even when all other PCs are offline and without DingTalk/Yunxiao auth!
+	if strings.TrimSpace(m.BlobSHA256) != "" && s.getBlobDownloadFn() != nil {
+		if hydrated, ok := s.hydrateSourceMediaFromBlob(ctx, taskID, m); ok {
+			return hydrated, nil
 		}
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
@@ -2760,6 +2783,9 @@ func (s *Scheduler) EnsureSourceMediaLocal(ctx context.Context, taskID, mediaID 
 		}
 		return false, nil
 	})
+	if strings.TrimSpace(m.BlobSHA256) == "" && s.getBlobUploadFn() != nil {
+		s.uploadSourceMediaBlobAsync(taskID, m)
+	}
 	return m, nil
 }
 
@@ -3367,6 +3393,9 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		s.DismissSplitJob(updated.ID)
 		s.tryUnblockParentBatchReleases(ctx, updated.ID)
 		go s.notifySplitParentsOnChildDone(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
+		if updated.Status == domain.StatusDone {
+			s.uploadTaskScreenAndStepsAsync(updated.ID)
+		}
 	}
 	if !quiet {
 		s.playSoundForEvent(ctx, "completed")
@@ -4577,6 +4606,13 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			hasWatcher = true
 		}
 		changed := false
+		if info.Found && strings.TrimSpace(cur.OwnerHostID) == "" {
+			if selfID := s.syncSelfHostID(); selfID != "" {
+				cur.OwnerHostID = selfID
+				cur.OwnerHostName = s.syncSelfHostName()
+				changed = true
+			}
+		}
 		if cur.Status == domain.StatusShelved && !silentBg && info.Found {
 			cur.Status = domain.StatusReview
 			cur.ShelvedFrom = ""
@@ -4850,6 +4886,13 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 				"screen": mergedSyncScreen,
 			})
 			_ = s.store.SaveTaskScreen(persistCtx, taskID, mergedSyncScreen)
+			s.maybeUploadTaskScreenPeriodic(taskID, mergedSyncScreen)
+		}
+	}
+	if dbChanged && updated != nil && updated.Status != preUpdateStatus {
+		switch updated.Status {
+		case domain.StatusReview, domain.StatusNeedsMe, domain.StatusPaused, domain.StatusDone, domain.StatusFailed:
+			s.uploadTaskScreenAndStepsAsync(taskID)
 		}
 	}
 	if info.Reopened && handleRebound {
@@ -5020,6 +5063,7 @@ func (s *Scheduler) settleUnreachableStartupDesktopTasks(ctx context.Context) {
 		if isAuto {
 			s.onTaskTerminalForAutomation(ctx, t.ID, "failed", "", "重启后自动化桌面会话不可达，已中断")
 		}
+		s.uploadTaskScreenAndStepsAsync(t.ID)
 		changed = true
 	}
 	if changed {
@@ -6189,7 +6233,16 @@ func (s *Scheduler) isTargetedToOtherHost(targetHostID string) bool {
 		return false
 	}
 	selfID := s.syncSelfHostID()
-	return selfID != "" && target != selfID
+	if selfID == "" {
+		return false
+	}
+	if strings.EqualFold(target, selfID) {
+		return false
+	}
+	if selfName := s.syncSelfHostName(); selfName != "" && strings.EqualFold(target, selfName) {
+		return false
+	}
+	return true
 }
 
 func syncShortHash(raw string) string {
@@ -7281,6 +7334,7 @@ func (s *Scheduler) watchdogTick(ctx context.Context, now time.Time) {
 						Title: "待我处理超过 30 分钟未回复，已自动转入已暂停并释放并发槽位（可随时补答恢复）。",
 					})
 				}
+				s.uploadTaskScreenAndStepsAsync(t.ID)
 				changed = true
 			}
 		}
@@ -7323,6 +7377,15 @@ func (s *Scheduler) TaskDetail(ctx context.Context, taskID string) (*domain.Task
 		t.LiveScreen = agents.CleanOrcaStartupPreamble(lScr)
 	} else if t.LiveScreen != "" {
 		t.LiveScreen = agents.CleanOrcaStartupPreamble(t.LiveScreen)
+	} else if strings.TrimSpace(t.ScreenBlobSHA256) != "" {
+		if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, t.ID); ok && hydrated != "" {
+			t.LiveScreen = agents.CleanOrcaStartupPreamble(hydrated)
+		}
+	}
+	if len(t.Steps) == 0 && strings.TrimSpace(t.StepsBlobSHA256) != "" {
+		if hydratedSteps, ok := s.HydrateTaskStepsFromBlob(ctx, t.ID); ok && len(hydratedSteps) > 0 {
+			t.Steps = hydratedSteps
+		}
 	}
 	return t, nil
 }
@@ -7972,6 +8035,20 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		req.IsCodeTask = false
 		if strings.TrimSpace(req.RepoPath) == "" || req.RepoPath == "__noncode__" {
 			req.RepoPath = ""
+		}
+	}
+	if cid := strings.TrimSpace(req.RepoCanonicalID); cid != "" {
+		rp := strings.TrimSpace(req.RepoPath)
+		needResolve := rp == ""
+		if !needResolve {
+			if info, stErr := os.Stat(rp); stErr != nil || !info.IsDir() {
+				needResolve = true
+			}
+		}
+		if needResolve {
+			if mapped := s.resolveLocalRepoByCanonicalIDWithSettings(ctx, cid, &cfg); mapped != "" {
+				req.RepoPath = mapped
+			}
 		}
 	}
 	if req.IsCodeTask && strings.TrimSpace(req.RepoPath) == "" {
@@ -9435,6 +9512,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 						if screenToPersist != "" {
 							_ = s.store.SaveTaskScreen(tCtx, taskID, screenToPersist)
 							s.tryIngestReleasePipelineMarkers(tCtx, taskID, screenToPersist)
+							s.maybeUploadTaskScreenPeriodic(taskID, screenToPersist)
 						}
 						tCancel()
 						if stateUpdated {
@@ -9559,6 +9637,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				if cpTask != nil {
 					s.publishTaskRunProjection(ctx, *cpTask, cpToSave.ID, cpToSave.Prompt)
 					s.maybeUploadWorkspaceDeltaAsync(*cpTask)
+					s.uploadTaskScreenAndStepsAsync(taskID)
 				}
 				if !alreadyWaitingSameID {
 					s.refreshTrayBadge(ctx)
@@ -9634,6 +9713,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			if pausedTask != nil {
 				s.publishTaskRunProjection(ctx, *pausedTask, "", "")
 				s.maybeUploadWorkspaceDeltaAsync(*pausedTask)
+				s.uploadTaskScreenAndStepsAsync(taskID)
 			}
 			if msg := strings.TrimSpace(ev.Summary); msg != "" {
 				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
@@ -9728,6 +9808,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				if completedTask.Status == domain.StatusReview {
 					s.maybeUploadWorkspaceDeltaAsync(*completedTask)
 				}
+				s.uploadTaskScreenAndStepsAsync(taskID)
 			}
 			_ = s.store.ResolveAllCheckpoints(ctx, taskID, "本轮执行已完成")
 			// Collect git diff/status OUTSIDE SQLite's write lock with a bounded timeout.
@@ -9849,6 +9930,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		if transitioned {
 			if failedTask != nil {
 				s.publishTaskRunProjection(ctx, *failedTask, "", "")
+				s.uploadTaskScreenAndStepsAsync(taskID)
 			}
 			_ = s.store.ResolveAllCheckpoints(ctx, taskID, "执行异常退出")
 			_, _ = s.store.AppendStep(ctx, domain.StepEvent{
@@ -10629,6 +10711,7 @@ func (s *Scheduler) CancelCurrentTurn(ctx context.Context, taskID string) (strin
 		"taskId": taskID, "ts": ev.Timestamp, "kind": ev.Kind, "title": ev.Title,
 	})
 	s.PromoteQueue(ctx)
+	s.uploadTaskScreenAndStepsAsync(taskID)
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return "soft_stop", nil
@@ -11379,6 +11462,7 @@ func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID 
 	// Task has entered StatusDone: close the Orca / T3 Code agent session opened for this task.
 	s.releaseTaskLease(ctx, t.ID)
 	s.publishTaskRunProjection(ctx, *t, "", "")
+	s.uploadTaskScreenAndStepsAsync(t.ID)
 	s.closeDesktopSessionForTask(ctx, *t)
 
 	// Merged batch mission: propagate resolved host status to selected subtasks locally & (when writeback=true) remotely,
@@ -13616,7 +13700,6 @@ func (s *Scheduler) BumpStateVersion() uint64 {
 		return 0
 	}
 	s.snapCacheGen.Add(1)
-	s.scheduleGen.Add(1)
 	s.nextScheduleUnix.Store(0)
 	return s.stateVersion.Add(1)
 }
@@ -13632,7 +13715,6 @@ func (s *Scheduler) InvalidateSnapshotCache() {
 func (s *Scheduler) emit(ev string, payload any) {
 	if ev == "state:changed" {
 		v := s.stateVersion.Add(1)
-		s.scheduleGen.Add(1)
 		s.nextScheduleUnix.Store(0)
 		if payload == nil {
 			payload = map[string]uint64{"v": v}

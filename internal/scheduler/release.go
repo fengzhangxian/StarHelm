@@ -100,13 +100,162 @@ func relRunGitStatus(ctx context.Context, dir string, args ...string) (string, b
 	return strings.TrimSpace(string(out)), true
 }
 
+type relGitHeadCacheEntry struct {
+	branch    string
+	head      string
+	ok        bool
+	headPath  string
+	headMod   time.Time
+	refPath   string
+	refMod    time.Time
+	fetchedAt time.Time
+}
+
+const relGitHeadCacheTTL = 8 * time.Second
+
+var (
+	relGitHeadCacheMu sync.RWMutex
+	relGitHeadCache   = map[string]relGitHeadCacheEntry{}
+)
+
+func relInvalidateGitHeadCache(dirs ...string) {
+	relGitHeadCacheMu.Lock()
+	defer relGitHeadCacheMu.Unlock()
+	if len(dirs) == 0 {
+		clear(relGitHeadCache)
+		return
+	}
+	for _, d := range dirs {
+		if c := strings.TrimSpace(d); c != "" {
+			delete(relGitHeadCache, strings.ToLower(filepath.Clean(c)))
+		}
+	}
+}
+
+func relResolveGitHeadAndRefPaths(dir, headPath string) (absHead string, branch string, absRef string, ok bool) {
+	p := strings.TrimSpace(headPath)
+	if p == "" {
+		return "", "", "", false
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	p = filepath.Clean(p)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return p, "", "", false
+	}
+	line := strings.TrimSpace(string(raw))
+	if line == "" {
+		return p, "", "", false
+	}
+	if strings.HasPrefix(line, "ref:") {
+		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		if ref != "" {
+			refFile := filepath.Join(filepath.Dir(p), filepath.FromSlash(ref))
+			if strings.HasPrefix(ref, "refs/heads/") {
+				return p, strings.TrimPrefix(ref, "refs/heads/"), refFile, true
+			}
+			return p, ref, refFile, true
+		}
+	}
+	return p, "HEAD", "", true
+}
+
+func relGitHeadEntryFresh(ent relGitHeadCacheEntry, now time.Time) bool {
+	if now.Sub(ent.fetchedAt) >= relGitHeadCacheTTL {
+		return false
+	}
+	if ent.headPath != "" {
+		st, err := os.Stat(ent.headPath)
+		if err != nil || !st.ModTime().Equal(ent.headMod) {
+			return false
+		}
+	}
+	if ent.refPath != "" {
+		st, err := os.Stat(ent.refPath)
+		if err != nil || !st.ModTime().Equal(ent.refMod) {
+			return false
+		}
+	}
+	return true
+}
+
 func relGitBranchAndHead(ctx context.Context, dir string) (string, string, bool) {
-	head, ok := relRunGitStatus(ctx, dir, "rev-parse", "--short=8", "HEAD")
-	if !ok || head == "" {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
 		return "", "", false
 	}
-	branch, _ := relRunGitStatus(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
-	return branch, head, true
+	cacheKey := strings.ToLower(filepath.Clean(cleanDir))
+	now := time.Now()
+	relGitHeadCacheMu.RLock()
+	ent, hit := relGitHeadCache[cacheKey]
+	relGitHeadCacheMu.RUnlock()
+	if hit && relGitHeadEntryFresh(ent, now) {
+		return ent.branch, ent.head, ent.ok
+	}
+
+	var branch, head, absHead, absRef string
+	var headMod, refMod time.Time
+	var ok bool
+	// Single git.exe invocation returning both HEAD file path and 8-char short SHA (zero ref-enumeration overhead).
+	if combined, cOK := relRunGitStatus(ctx, cleanDir, "rev-parse", "--git-path", "HEAD", "--short=8", "HEAD"); cOK && combined != "" {
+		lines := strings.Split(strings.ReplaceAll(combined, "\r\n", "\n"), "\n")
+		if len(lines) >= 2 {
+			headPath := strings.TrimSpace(lines[0])
+			head = strings.TrimSpace(lines[len(lines)-1])
+			if head != "" {
+				ok = true
+				var brOK bool
+				absHead, branch, absRef, brOK = relResolveGitHeadAndRefPaths(cleanDir, headPath)
+				if !brOK {
+					branch, _ = relRunGitStatus(ctx, cleanDir, "rev-parse", "--abbrev-ref", "HEAD")
+				}
+				if absHead != "" {
+					if st, err := os.Stat(absHead); err == nil {
+						headMod = st.ModTime()
+					}
+				}
+				if absRef != "" {
+					if st, err := os.Stat(absRef); err == nil {
+						refMod = st.ModTime()
+					} else {
+						// Packed ref: don't bind a nonexistent loose ref path
+						absRef = ""
+					}
+				}
+			}
+		}
+	}
+	if !ok {
+		head, ok = relRunGitStatus(ctx, cleanDir, "rev-parse", "--short=8", "HEAD")
+		if !ok || head == "" {
+			ok = false
+		} else {
+			branch, _ = relRunGitStatus(ctx, cleanDir, "rev-parse", "--abbrev-ref", "HEAD")
+		}
+	}
+
+	relGitHeadCacheMu.Lock()
+	if len(relGitHeadCache) > 256 {
+		for k, e := range relGitHeadCache {
+			if now.Sub(e.fetchedAt) >= relGitHeadCacheTTL {
+				delete(relGitHeadCache, k)
+			}
+		}
+	}
+	relGitHeadCache[cacheKey] = relGitHeadCacheEntry{
+		branch:    branch,
+		head:      head,
+		ok:        ok,
+		headPath:  absHead,
+		headMod:   headMod,
+		refPath:   absRef,
+		refMod:    refMod,
+		fetchedAt: time.Now(),
+	}
+	relGitHeadCacheMu.Unlock()
+	return branch, head, ok
 }
 
 func relValidStage(st domain.ReleaseStage) bool {
@@ -2309,6 +2458,9 @@ func (s *Scheduler) ListReleaseCenter(ctx context.Context, refreshGit bool) (dom
 	s.backfillActiveDeployTasks(ctx, tasks)
 	canonicalToLocal := s.loadCanonicalRepoMap(ctx)
 	cfg, _ := s.store.LoadSettings(ctx)
+	if refreshGit {
+		relInvalidateGitHeadCache()
+	}
 	view, staleUnblockIDs := buildReleaseCenterViewWithRepos(ctx, tasks, refreshGit, canonicalToLocal, cfg.Repos)
 	if len(staleUnblockIDs) > 0 {
 		nowHeal := time.Now().UTC()
@@ -2371,8 +2523,35 @@ func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, r
 		unreachable bool
 	}
 
+	type resolvedDirEntry struct {
+		dir    string
+		exists bool
+	}
+	resolvedDirs := map[string]resolvedDirEntry{}
+	origDirExists := map[string]bool{}
 	resolveRepoDir := func(repo domain.ReleaseRepoEntry, taskRepoPath string) (string, bool) {
-		return resolveReleaseRepoDir(repo, taskRepoPath, canonicalToLocal, cfgRepos)
+		rk := strings.TrimSpace(repo.Dir) + "\x00" + strings.TrimSpace(repo.Name) + "\x00" + strings.TrimSpace(taskRepoPath)
+		if ent, ok := resolvedDirs[rk]; ok {
+			return ent.dir, ent.exists
+		}
+		dir, exists := resolveReleaseRepoDir(repo, taskRepoPath, canonicalToLocal, cfgRepos)
+		resolvedDirs[rk] = resolvedDirEntry{dir: dir, exists: exists}
+		if orig := strings.TrimSpace(repo.Dir); orig != "" {
+			if strings.EqualFold(filepath.Clean(orig), filepath.Clean(dir)) {
+				origDirExists[strings.ToLower(orig)] = exists
+			}
+		}
+		return dir, exists
+	}
+	checkOrigDirExists := func(orig string) bool {
+		lk := strings.ToLower(orig)
+		if v, ok := origDirExists[lk]; ok {
+			return v
+		}
+		st, err := os.Stat(orig)
+		ok := err == nil && st.IsDir()
+		origDirExists[lk] = ok
+		return ok
 	}
 
 	repoLiveCache := map[string]gitRepoLive{}
@@ -2524,7 +2703,7 @@ func buildReleaseCenterViewWithRepos(ctx context.Context, tasks []domain.Task, r
 				if exists && dir != "" {
 					if orig := strings.TrimSpace(reposCopy[i].Dir); orig == "" {
 						reposCopy[i].Dir = dir
-					} else if st, err := os.Stat(orig); err != nil || !st.IsDir() {
+					} else if !checkOrigDirExists(orig) {
 						reposCopy[i].Dir = dir
 					}
 				}
@@ -3017,34 +3196,72 @@ func relAnnotateOverlaps(items []domain.ReleaseItemView) {
 		return false
 	}
 
+	// Inverted indexes: O(N*F) build + O(actual overlapping pairs) instead of O(P*(P+R)*F) nested scans.
+	fileToItems := make(map[string][]int, len(items)*4)
+	cfgToItems := make(map[string][]int, len(items)*2)
+	for idx := range items {
+		for f := range fps[idx].files {
+			fileToItems[f] = append(fileToItems[f], idx)
+		}
+		for k := range fps[idx].cfgKeys {
+			cfgToItems[k] = append(cfgToItems[k], idx)
+		}
+	}
+
+	type overlapAcc struct {
+		files []string
+		cfgs  []string
+	}
 	for i := range items {
 		if items[i].Release.Stage != domain.ReleaseStagePendingProd {
 			continue
 		}
-		for j := range items {
-			if i == j {
-				continue
+		var candMap map[int]*overlapAcc
+		var candIndices []int
+		getAcc := func(j int) *overlapAcc {
+			if candMap == nil {
+				candMap = make(map[int]*overlapAcc, 4)
 			}
-			if items[j].Release.Stage == domain.ReleaseStageReleasedProd && !isNewer(fps[j], fps[i]) {
-				continue
+			acc := candMap[j]
+			if acc == nil {
+				acc = &overlapAcc{}
+				candMap[j] = acc
+				candIndices = append(candIndices, j)
 			}
-			var sharedFiles []string
-			for f := range fps[i].files {
-				if fps[j].files[f] {
-					sharedFiles = append(sharedFiles, f)
+			return acc
+		}
+		for f := range fps[i].files {
+			for _, j := range fileToItems[f] {
+				if j == i {
+					continue
 				}
-			}
-			var sharedCfgs []string
-			for k := range fps[i].cfgKeys {
-				if fps[j].cfgKeys[k] {
-					sharedCfgs = append(sharedCfgs, k)
+				if items[j].Release.Stage == domain.ReleaseStageReleasedProd && !isNewer(fps[j], fps[i]) {
+					continue
 				}
+				acc := getAcc(j)
+				acc.files = append(acc.files, f)
 			}
-			if len(sharedFiles) == 0 && len(sharedCfgs) == 0 {
-				continue
+		}
+		for k := range fps[i].cfgKeys {
+			for _, j := range cfgToItems[k] {
+				if j == i {
+					continue
+				}
+				if items[j].Release.Stage == domain.ReleaseStageReleasedProd && !isNewer(fps[j], fps[i]) {
+					continue
+				}
+				acc := getAcc(j)
+				acc.cfgs = append(acc.cfgs, k)
 			}
-			sort.Strings(sharedFiles)
-			sort.Strings(sharedCfgs)
+		}
+		if len(candIndices) == 0 {
+			continue
+		}
+		sort.Ints(candIndices)
+		for _, j := range candIndices {
+			acc := candMap[j]
+			sort.Strings(acc.files)
+			sort.Strings(acc.cfgs)
 			sharedRepo := ""
 			for r := range fps[i].repos {
 				if fps[j].repos[r] {
@@ -3058,8 +3275,8 @@ func relAnnotateOverlaps(items []domain.ReleaseItemView) {
 				OtherStage:     string(items[j].Release.Stage),
 				OtherBlocked:   items[j].Release.Blocked,
 				Repo:           sharedRepo,
-				SharedFiles:    sharedFiles,
-				SharedConfigs:  sharedCfgs,
+				SharedFiles:    acc.files,
+				SharedConfigs:  acc.cfgs,
 				NewerThanSelf:  isNewer(fps[j], fps[i]),
 			})
 		}
@@ -3661,8 +3878,20 @@ func (s *Scheduler) syncSourceItemsFromVerify(ctx context.Context, verifyTaskID 
 		return 0, 0
 	}
 	now := time.Now().UTC()
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+
+	uniqueIDs := make([]string, 0, len(targetIDs))
+	seen := make(map[string]bool, len(targetIDs))
+	for _, rawID := range targetIDs {
+		sid := strings.TrimSpace(rawID)
+		if sid == "" || seen[sid] {
+			continue
+		}
+		seen[sid] = true
+		uniqueIDs = append(uniqueIDs, sid)
+	}
+	if len(uniqueIDs) == 0 {
+		return 0, 0
+	}
 
 	type liveGitInfo struct {
 		branch string
@@ -3670,34 +3899,71 @@ func (s *Scheduler) syncSourceItemsFromVerify(ctx context.Context, verifyTaskID 
 		ok     bool
 	}
 	liveCache := map[string]liveGitInfo{}
-	canonicalToLocal := s.loadCanonicalRepoMap(ctx)
-	cfg, _ := s.store.LoadSettings(ctx)
-	resolveDir := func(repo domain.ReleaseRepoEntry, taskRepoPath string) string {
-		if dir, exists := resolveReleaseRepoDir(repo, taskRepoPath, canonicalToLocal, cfg.Repos); exists {
-			return dir
+	resolvedDirMap := map[string]string{}
+
+	// Pre-resolve repo dirs and run git probes concurrently BEFORE entering SQLite write transactions!
+	if refreshGit {
+		canonicalToLocal := s.loadCanonicalRepoMap(ctx)
+		cfg, _ := s.store.LoadSettings(ctx)
+		uniqueDirs := map[string]string{}
+		for _, sid := range uniqueIDs {
+			meta, mErr := s.store.GetTaskMeta(ctx, sid)
+			if mErr != nil || meta == nil || meta.Release == nil || meta.Release.Stage != domain.ReleaseStagePendingProd || relIsDeployOrVerifyTask(meta.Release) {
+				continue
+			}
+			for _, repo := range meta.Release.Repos {
+				rk := strings.TrimSpace(repo.Dir) + "\x00" + strings.TrimSpace(repo.Name) + "\x00" + strings.TrimSpace(meta.RepoPath)
+				if _, done := resolvedDirMap[rk]; done {
+					continue
+				}
+				if dir, exists := resolveReleaseRepoDir(repo, meta.RepoPath, canonicalToLocal, cfg.Repos); exists && dir != "" {
+					resolvedDirMap[rk] = dir
+					uniqueDirs[strings.ToLower(dir)] = dir
+				} else {
+					resolvedDirMap[rk] = ""
+				}
+			}
 		}
-		return ""
-	}
-	probeRepo := func(dir string) liveGitInfo {
-		dk := strings.ToLower(dir)
-		if v, ok := liveCache[dk]; ok {
-			return v
+		if len(uniqueDirs) > 0 {
+			dirsToInvalidate := make([]string, 0, len(uniqueDirs))
+			for _, d := range uniqueDirs {
+				dirsToInvalidate = append(dirsToInvalidate, d)
+			}
+			relInvalidateGitHeadCache(dirsToInvalidate...)
+
+			probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			const maxWorkers = 6
+			jobs := make(chan [2]string, len(uniqueDirs))
+			for dk, d := range uniqueDirs {
+				jobs <- [2]string{dk, d}
+			}
+			close(jobs)
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			wCount := maxWorkers
+			if len(uniqueDirs) < wCount {
+				wCount = len(uniqueDirs)
+			}
+			for w := 0; w < wCount; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for job := range jobs {
+						br, hd, ok := relGitBranchAndHead(probeCtx, job[1])
+						mu.Lock()
+						liveCache[job[0]] = liveGitInfo{branch: br, head: hd, ok: ok}
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+			cancel()
 		}
-		br, hd, ok := relGitBranchAndHead(probeCtx, dir)
-		info := liveGitInfo{branch: br, head: hd, ok: ok}
-		liveCache[dk] = info
-		return info
 	}
 
 	synced := 0
 	refreshedRepos := 0
-	seen := map[string]bool{}
-	for _, rawID := range targetIDs {
-		sid := strings.TrimSpace(rawID)
-		if sid == "" || seen[sid] {
-			continue
-		}
-		seen[sid] = true
+	for _, sid := range uniqueIDs {
 		var itemSynced bool
 		var itemRepoBump int
 		_, err := s.store.UpdateTask(ctx, sid, func(cur *domain.Task) (bool, error) {
@@ -3709,11 +3975,12 @@ func (s *Scheduler) syncSourceItemsFromVerify(ctx context.Context, verifyTaskID 
 				reposCopy := make([]domain.ReleaseRepoEntry, len(cur.Release.Repos))
 				copy(reposCopy, cur.Release.Repos)
 				for i := range reposCopy {
-					dir := resolveDir(reposCopy[i], cur.RepoPath)
+					rk := strings.TrimSpace(reposCopy[i].Dir) + "\x00" + strings.TrimSpace(reposCopy[i].Name) + "\x00" + strings.TrimSpace(cur.RepoPath)
+					dir := resolvedDirMap[rk]
 					if dir == "" {
 						continue
 					}
-					live := probeRepo(dir)
+					live := liveCache[strings.ToLower(dir)]
 					if !live.ok || live.head == "" {
 						continue
 					}

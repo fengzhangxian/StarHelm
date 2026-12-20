@@ -220,8 +220,10 @@ var desktopPeerExtraActions = map[string]bool{
 	"peer.previewLocalFile":        true,
 	"peer.previewLocalImage":       true,
 	"peer.previewInlineImage":      true,
-	"peer.runReleaseAutoRegression": true,
-	"peer.stopChatTurn":            true,
+	"peer.getTaskScreen":           true,
+	"peer.runReleaseAutoRegression":  true,
+	"peer.createReleaseDeployTask":   true,
+	"peer.stopChatTurn":              true,
 	"peer.syncDesktopSession":      true,
 	"peer.triggerSelfUpdate":       true,
 	"peer.getSelfUpdateStatus":     true,
@@ -316,6 +318,9 @@ type MobileSyncPeerInfo struct {
 	Online         bool                          `json:"online"`
 	ConnectEnabled *bool                         `json:"connectEnabled,omitempty"`
 	ActiveRuns     int                           `json:"activeRuns"`
+	MaxConcurrency int                           `json:"maxConcurrency,omitempty"`
+	ReadyStations  []domain.SyncPeerStation      `json:"readyStations,omitempty"`
+	RepoEntries    []domain.SyncPeerRepo         `json:"repoEntries,omitempty"`
 	Routes         []connectproto.RouteCandidate `json:"routes,omitempty"`
 	LastHeartbeat  time.Time                     `json:"lastHeartbeat,omitempty"`
 }
@@ -411,16 +416,16 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.handleMobileDispatchTask(ctx, raw)
 	case "mobile.attachImage":
 		return m.handleMobileAttachImage(ctx, raw)
-	case "mobile.getTaskDetail", "mobile.getTaskScreen":
+	case "mobile.getTaskDetail", "mobile.getTaskScreen", "peer.getTaskScreen":
 		desktopAct := "getTaskDetail"
-		if action == "mobile.getTaskScreen" {
+		if action == "mobile.getTaskScreen" || action == "peer.getTaskScreen" {
 			desktopAct = "getTaskScreen"
 		}
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
 	case "mobile.sendTerminalInput":
 		return m.forwardDesktopRPC(ctx, "sendTerminalInput", m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
 	case "mobile.previewLocalFile", "mobile.previewLocalImage", "mobile.previewInlineImage", "mobile.previewSourceMedia",
-		"peer.previewLocalFile", "peer.previewLocalImage", "peer.previewInlineImage":
+		"peer.previewLocalFile", "peer.previewLocalImage", "peer.previewInlineImage", "peer.previewSourceMedia":
 		desktopAct := strings.TrimPrefix(strings.TrimPrefix(action, "mobile."), "peer.")
 		raw = m.rewritePayloadTaskIDBySyncKey(ctx, raw)
 		if desktopAct == "previewLocalImage" || desktopAct == "previewLocalFile" {
@@ -509,7 +514,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"peer.sendQueuedMessageNow", "peer.removeQueuedMessage", "peer.updateQueuedMessage",
 		"peer.reorderQueuedMessages", "peer.attachBytes", "peer.updateTaskRunConfig",
 		"peer.appendSubtasks", "peer.removeSubtask", "peer.runReleaseAutoRegression",
-		"peer.syncDesktopSession":
+		"peer.createReleaseDeployTask", "peer.syncDesktopSession":
 		desktopAct := strings.TrimPrefix(action, "peer.")
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), true)
 	case "peer.stopChatTurn":
@@ -518,21 +523,6 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.forwardDesktopRPC(ctx, "peerTriggerSelfUpdate", raw, false)
 	case "peer.getSelfUpdateStatus":
 		return m.forwardDesktopRPC(ctx, "peerGetSelfUpdateStatus", raw, false)
-	case "peer.previewSourceMedia":
-		rewritten := m.rewritePayloadTaskIDBySyncKey(ctx, raw)
-		resp := m.forwardDesktopRPC(ctx, "previewSourceMedia", rewritten, false)
-		if resp.OK {
-			if isPreviewPayloadOversized(resp.Data, 2_800_000) {
-				var mp map[string]any
-				if json.Unmarshal(rewritten, &mp) == nil && mp != nil && mp["thumb"] != true {
-					mp["thumb"] = true
-					if b, err := json.Marshal(mp); err == nil {
-						return m.forwardDesktopRPC(ctx, "previewSourceMedia", b, false)
-					}
-				}
-			}
-		}
-		return resp
 	case "peer.runAutomationNow":
 		return m.forwardDesktopRPC(ctx, "runAutomationNow", m.rewritePayloadAutomationIDBySyncKey(ctx, raw), false)
 	}
@@ -761,6 +751,7 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 		Mode              domain.PermissionMode `json:"mode"`
 		Sandbox           string                `json:"sandbox"`
 		RepoPath          string                `json:"repoPath"`
+		RepoCanonicalID   string                `json:"repoCanonicalId"`
 		IsCodeTask        *bool                 `json:"isCodeTask"`
 		UseWorktree       bool                  `json:"useWorktree"`
 		ExtraNotes        string                `json:"extraNotes"`
@@ -820,7 +811,7 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 	if strategy == "" {
 		strategy = "single"
 	}
-	isCodeTask := strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__"
+	isCodeTask := (strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__") || strings.TrimSpace(p.RepoCanonicalID) != ""
 	if p.IsCodeTask != nil {
 		isCodeTask = *p.IsCodeTask
 	}
@@ -853,6 +844,7 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 		StationID:         stID,
 		Strategy:          strategy,
 		RepoPath:          strings.TrimSpace(p.RepoPath),
+		RepoCanonicalID:   strings.TrimSpace(p.RepoCanonicalID),
 		IsCodeTask:        isCodeTask,
 		PermissionMode:    p.Mode,
 		SubAgent:          strings.TrimSpace(p.SubAgent),
@@ -1196,13 +1188,27 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 	}
 
 	stations := make([]MobileStationOption, 0, len(rawStations))
+	selfPeerStations := make([]domain.SyncPeerStation, 0, len(rawStations))
 	for _, st := range rawStations {
-		if !st.Ready {
-			continue
-		}
 		defModel := ""
 		if ov, ok := settings.StationOverrides[st.ID]; ok {
 			defModel = ov.DefaultModel
+		}
+		var subAgentIDs []string
+		for _, sa := range st.SubAgents {
+			if id := strings.TrimSpace(sa.ID); id != "" {
+				subAgentIDs = append(subAgentIDs, id)
+			}
+		}
+		selfPeerStations = append(selfPeerStations, domain.SyncPeerStation{
+			ID:           st.ID,
+			Name:         st.Name,
+			Ready:        st.Ready,
+			DefaultModel: strings.TrimSpace(defModel),
+			SubAgents:    subAgentIDs,
+		})
+		if !st.Ready {
+			continue
 		}
 		stations = append(stations, MobileStationOption{
 			ID:              string(st.ID),
@@ -1242,7 +1248,7 @@ func (m *Manager) handleMobileBootstrap(ctx context.Context) connectproto.Mobile
 			YunxiaoUserName:      yunxiaoUserName,
 			DWSReady:             dwsReady,
 			DWSReason:            dwsReason,
-			SyncSpace:            m.buildMobileSyncSpace(ctx),
+			SyncSpace:            m.buildMobileSyncSpaceWithSelfStations(ctx, selfPeerStations),
 			CalendarHolidays:     calHolidays,
 			ServerTimeMs:         m.nowMs(),
 		},
@@ -1396,6 +1402,10 @@ func (m *Manager) handleMobileRegisterPush(ctx context.Context, devicePubKey str
 var ErrForbiddenMobileAction = errors.New("forbidden mobile rpc action")
 
 func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo {
+	return m.buildMobileSyncSpaceWithSelfStations(ctx, nil)
+}
+
+func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, selfStations []domain.SyncPeerStation) *MobileSyncSpaceInfo {
 	coord := m.getSyncCoordinator()
 	if coord == nil || !coord.IsEnabled() {
 		return nil
@@ -1413,6 +1423,7 @@ func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo
 		selfPubB64 = connectproto.EncodeB64(m.hostPub)
 	}
 	relayURL := strings.TrimSpace(m.relayURL)
+	metaFn := m.bootstrapMetaFn
 	m.mu.RUnlock()
 
 	if selfHostID == "" {
@@ -1421,8 +1432,12 @@ func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo
 	if selfHostName == "" {
 		selfHostName = strings.TrimSpace(coord.SelfHostName())
 	}
+	var loadedCfg domain.AppSettings
+	hasCfg := false
 	if m.store != nil {
 		if cfg, err := m.store.LoadSettings(ctx); err == nil {
+			loadedCfg = cfg
+			hasCfg = true
 			sc := cfg.EffectiveSyncConfig()
 			cc := cfg.EffectiveConnectConfig()
 			if strings.TrimSpace(sc.RelayURL) != "" {
@@ -1464,6 +1479,13 @@ func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo
 		ent.Online = p.Online
 		ent.ConnectEnabled = p.ConnectEnabled
 		ent.ActiveRuns = p.ActiveRuns
+		ent.MaxConcurrency = p.MaxConcurrency
+		if len(p.ReadyStations) > 0 {
+			ent.ReadyStations = append([]domain.SyncPeerStation(nil), p.ReadyStations...)
+		}
+		if len(p.RepoEntries) > 0 {
+			ent.RepoEntries = append([]domain.SyncPeerRepo(nil), p.RepoEntries...)
+		}
 		if len(p.ConnectRoutes) > 0 {
 			ent.Routes = routeURLsToCandidates(p.ConnectRoutes)
 		}
@@ -1485,6 +1507,62 @@ func (m *Manager) buildMobileSyncSpace(ctx context.Context) *MobileSyncSpaceInfo
 		ent.Online = true
 		selfConnOn := true
 		ent.ConnectEnabled = &selfConnOn
+		if ent.MaxConcurrency <= 0 {
+			if hasCfg && loadedCfg.MaxConcurrency > 0 {
+				ent.MaxConcurrency = loadedCfg.MaxConcurrency
+			} else {
+				ent.MaxConcurrency = 4
+			}
+		}
+		if len(ent.ReadyStations) == 0 {
+			if len(selfStations) > 0 {
+				ent.ReadyStations = append([]domain.SyncPeerStation(nil), selfStations...)
+			} else if metaFn != nil {
+				if meta, err := metaFn(ctx); err == nil && len(meta.Stations) > 0 {
+					cfgRef := loadedCfg
+					if meta.HasSettings {
+						cfgRef = meta.Settings
+					}
+					stList := make([]domain.SyncPeerStation, 0, len(meta.Stations))
+					for _, sp := range meta.Stations {
+						defModel := ""
+						if ov, ok := cfgRef.StationOverrides[sp.ID]; ok {
+							defModel = strings.TrimSpace(ov.DefaultModel)
+						}
+						var saIDs []string
+						for _, sa := range sp.SubAgents {
+							if id := strings.TrimSpace(sa.ID); id != "" {
+								saIDs = append(saIDs, id)
+							}
+						}
+						stList = append(stList, domain.SyncPeerStation{
+							ID:           sp.ID,
+							Name:         sp.Name,
+							Ready:        sp.Ready,
+							DefaultModel: defModel,
+							SubAgents:    saIDs,
+						})
+					}
+					ent.ReadyStations = stList
+				}
+			}
+		}
+		if len(ent.RepoEntries) == 0 && m.store != nil {
+			if mps, err := m.store.ListLocalRepoMappings(ctx); err == nil && len(mps) > 0 {
+				entries := make([]domain.SyncPeerRepo, 0, len(mps))
+				for _, mp := range mps {
+					cid := strings.TrimSpace(mp.RepoCanonicalID)
+					name := strings.TrimSpace(mp.RepoName)
+					if cid != "" || name != "" {
+						entries = append(entries, domain.SyncPeerRepo{
+							CanonicalID: cid,
+							Name:        name,
+						})
+					}
+				}
+				ent.RepoEntries = entries
+			}
+		}
 		if ent.LastHeartbeat.IsZero() {
 			ent.LastHeartbeat = m.nowFn().UTC()
 		}
@@ -1622,7 +1700,9 @@ func (m *Manager) rewritePayloadTaskIDBySyncKey(ctx context.Context, raw json.Ra
 
 	rewriteSingle("taskId", "syncKey")
 	rewriteSingle("deployTaskId", "deployTaskSyncKey")
+	rewriteSingle("fromVerifyTaskId", "fromVerifyTaskSyncKey")
 	rewriteSingle("subtaskId", "subtaskSyncKey")
+	rewriteStringSlice("taskIds", "taskSyncKeys")
 	rewriteStringSlice("subtaskIds", "subtaskSyncKeys")
 	rewriteStringSlice("markSourceReleasedIds", "markSourceReleasedSyncKeys")
 	rewriteStringSlice("addTaskIds", "addTaskSyncKeys")

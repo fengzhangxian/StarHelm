@@ -45,6 +45,7 @@ import {
   type TimeScope,
 } from '../utils/taskBuckets';
 import { RADIUS, type ThemePalette } from '../theme';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import type {
   ConnectionSnapshot,
   MobileStationOption,
@@ -1484,6 +1485,15 @@ export const TasksScreen = React.memo(function TasksScreen({
               }
             }
 
+            const scheduledTargetHostName =
+              !item.ownerHostName && item.scheduledDispatchAt && item.targetHostId
+                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host)
+                : '';
+            const pendingTargetHostName =
+              !item.ownerHostName && !scheduledTargetHostName && item.targetHostId
+                ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host)
+                : '';
+
             return (
               <SwipeableTaskRow
                 open={swipedTaskId === item.id}
@@ -1555,8 +1565,13 @@ export const TasksScreen = React.memo(function TasksScreen({
                         </View>
                       </View>
 
-                      {/* Row 2: Single non-wrapping quiet meta line + owner host / due / split pills */}
-                      {(metaParts || dateChip || item.ownerHostName || (item.splitCount && item.splitCount > 0)) && (
+                      {/* Row 2: Single non-wrapping quiet meta line + owner host / target host / due / split pills */}
+                      {(metaParts ||
+                        dateChip ||
+                        item.ownerHostName ||
+                        scheduledTargetHostName ||
+                        pendingTargetHostName ||
+                        (item.splitCount && item.splitCount > 0)) && (
                         <View style={styles.cardMetaRow}>
                           <View style={styles.metaQuietWrap}>
                             {item.repoName ? (
@@ -1575,6 +1590,25 @@ export const TasksScreen = React.memo(function TasksScreen({
                                   numberOfLines={1}
                                 >
                                   {item.ownerHostName}
+                                </Text>
+                              </View>
+                            ) : scheduledTargetHostName ? (
+                              <View style={[styles.metaChip, { backgroundColor: theme.accentSoft }]}>
+                                <Text
+                                  style={[styles.metaChipTxt, { color: theme.accent, fontWeight: '600', maxWidth: 108 }]}
+                                  numberOfLines={1}
+                                >
+                                  {`⏰ → ${scheduledTargetHostName}`}
+                                </Text>
+                              </View>
+                            ) : pendingTargetHostName ? (
+                              <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                                <Ionicons name="desktop-outline" size={10} color={theme.text3} />
+                                <Text
+                                  style={[styles.metaChipTxt, { color: theme.text2, maxWidth: 96 }]}
+                                  numberOfLines={1}
+                                >
+                                  {`→ ${pendingTargetHostName}`}
                                 </Text>
                               </View>
                             ) : null}

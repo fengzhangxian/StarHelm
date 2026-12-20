@@ -270,3 +270,144 @@ func TestCheckCachedRetryAndFriendlyError(t *testing.T) {
 		t.Fatalf("expected friendly Chinese DNS error message, got: %q", dnsErr.Error())
 	}
 }
+
+func TestWindowsPortableSwapScriptSafetyAndRollback(t *testing.T) {
+	launchArgs := extractPortableRelaunchArgs([]string{"--autostart", "--data-dir", `C:\Users\me\data dir`, "--wait-relaunch", "--no-autostart-sync", "--mcp"})
+	if len(launchArgs) != 3 || launchArgs[0] != "--data-dir" || launchArgs[1] != `C:\Users\me\data dir` || launchArgs[2] != "--no-autostart-sync" {
+		t.Fatalf("unexpected preserved relaunch args: %#v", launchArgs)
+	}
+
+	script := buildWindowsPortableSwapScript(4242, `C:\Apps\StarHelm.exe`, `C:\Apps\StarHelm.exe.new`, launchArgs)
+	// 1. Bounded waitloop (max 60 iterations)
+	if !strings.Contains(script, "set wait_tries=0") || !strings.Contains(script, "if %wait_tries% GEQ 60 goto waitdone") {
+		t.Fatalf("expected bounded 60-iter waitloop in script:\n%s", script)
+	}
+	// 2. Never delete .old when StarHelm.exe is missing (guard must precede del .old)
+	guardIdx := strings.Index(script, `if not exist "C:\Apps\StarHelm.exe" goto backupdone`)
+	delOldIdx := strings.Index(script, `if exist "C:\Apps\StarHelm.exe.old" del /f /q "C:\Apps\StarHelm.exe.old"`)
+	if guardIdx < 0 || delOldIdx < 0 || guardIdx > delOldIdx {
+		t.Fatalf("expected StarHelm.exe existence guard before deleting .old in script:\n%s", script)
+	}
+	// 3. Rollback restores .old -> StarHelm.exe if move .new fails after retries
+	if !strings.Contains(script, ":rollback") || !strings.Contains(script, `if not exist "C:\Apps\StarHelm.exe" if exist "C:\Apps\StarHelm.exe.old" move /y "C:\Apps\StarHelm.exe.old" "C:\Apps\StarHelm.exe"`) {
+		t.Fatalf("expected rollback handler in script:\n%s", script)
+	}
+	// 4. Clean up .old ONLY after StarHelm.exe is verified present
+	if !strings.Contains(script, ":swapped") || !strings.Contains(script, `if exist "C:\Apps\StarHelm.exe" if exist "C:\Apps\StarHelm.exe.old" del /f /q "C:\Apps\StarHelm.exe.old"`) {
+		t.Fatalf("expected post-swap .old cleanup guarded by StarHelm.exe existence:\n%s", script)
+	}
+	// 5. Preserve --data-dir and --no-autostart-sync on relaunch
+	if !strings.Contains(script, `start "" "C:\Apps\StarHelm.exe" "--data-dir" "C:\Users\me\data dir" "--no-autostart-sync"`) {
+		t.Fatalf("expected preserved launch args in start line:\n%s", script)
+	}
+}
+
+func TestDownloadAndInstallFailClosedWithoutChecksumAndReuseCache(t *testing.T) {
+	var releaseHits atomic.Int32
+	var assetHits atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/fengzhangxian/StarHelm/releases/latest":
+			releaseHits.Add(1)
+			_ = json.NewEncoder(w).Encode(ghRelease{
+				TagName: "v0.9.0",
+				Name:    "StarHelm v0.9.0",
+				HTMLURL: "https://github.com/fengzhangxian/StarHelm/releases/tag/v0.9.0",
+				Assets: []ghAsset{
+					{Name: "StarHelm-v0.9.0-windows-amd64-setup.exe", BrowserDownloadURL: srv.URL + "/dl/setup.exe", Size: 16},
+				},
+			})
+		case "/dl/setup.exe":
+			assetHits.Add(1)
+			_, _ = w.Write([]byte("0123456789abcdef"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u := &Updater{
+		apiBaseURL: srv.URL,
+		repo:       "fengzhangxian/StarHelm",
+		currentVer: "0.1.0",
+		goos:       "windows",
+		goarch:     "amd64",
+		portable:   false,
+		cacheTTL:   60 * time.Second,
+		httpClient: srv.Client(),
+	}
+	// Prime CheckCached first; DownloadAndInstall must reuse cache (no second GitHub API call)
+	// and fail CLOSED because ChecksumURL == "".
+	if _, err := u.CheckCached(context.Background(), false); err != nil {
+		t.Fatalf("CheckCached failed: %v", err)
+	}
+	if _, err := u.DownloadAndInstall(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "checksums.txt") {
+		t.Fatalf("expected fail-closed checksums.txt error, got err=%v", err)
+	}
+	if releaseHits.Load() != 1 {
+		t.Fatalf("expected DownloadAndInstall to reuse cached CheckResult (1 API hit), got %d", releaseHits.Load())
+	}
+	if assetHits.Load() != 0 {
+		t.Fatalf("expected fail-closed check to abort before downloading asset, got %d hits", assetHits.Load())
+	}
+}
+
+func TestDownloadFileRejectsContentLengthMismatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Claim 1024 bytes via Content-Length, write only 10 bytes, then hijack/close prematurely.
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("short-body"))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	u := &Updater{
+		apiBaseURL: srv.URL,
+		currentVer: "0.1.0",
+		httpClient: srv.Client(),
+	}
+	dst := filepath.Join(t.TempDir(), "truncated.zip")
+	if _, err := u.downloadFile(context.Background(), srv.URL+"/truncated.zip", dst, 1024, func(ProgressEvent) {}); err == nil {
+		t.Fatalf("expected error on truncated download / Content-Length mismatch")
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("expected dst file not to be created on truncated download")
+	}
+}
+
+func TestPruneStaleUpdateDirs(t *testing.T) {
+	root := t.TempDir()
+	oldDir := filepath.Join(root, "v0.1.0")
+	keepDir := filepath.Join(root, "v0.2.0")
+	freshDir := filepath.Join(root, "v0.1.9")
+	otherDir := filepath.Join(root, "misc")
+	for _, d := range []string{oldDir, keepDir, freshDir, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleTime := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(oldDir, staleTime, staleTime)
+	_ = os.Chtimes(keepDir, staleTime, staleTime)
+	_ = os.Chtimes(otherDir, staleTime, staleTime)
+
+	pruneStaleUpdateDirs(root, "v0.2.0", 24*time.Hour)
+
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale v0.1.0 dir to be pruned")
+	}
+	for _, preserved := range []string{keepDir, freshDir, otherDir} {
+		if _, err := os.Stat(preserved); err != nil {
+			t.Fatalf("expected %s to be preserved, got err=%v", preserved, err)
+		}
+	}
+}

@@ -106,11 +106,11 @@ func run(args []string) error {
 	var single *desktop.SingleInstance
 	var alreadyRunning bool
 	if waitRelaunch {
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		for {
-			single, alreadyRunning, err = desktop.AcquireSingleInstance(root, func() {
+			single, alreadyRunning, err = desktop.AcquireSingleInstanceWithOptions(root, func() {
 				ctrl.ShowAndFocus()
-			})
+			}, true)
 			if err != nil || !alreadyRunning || time.Now().After(deadline) {
 				break
 			}
@@ -133,7 +133,13 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	var closeStoreOnce sync.Once
+	closeStore := func() {
+		closeStoreOnce.Do(func() {
+			_ = st.Close()
+		})
+	}
+	defer closeStore()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -298,29 +304,9 @@ func run(args []string) error {
 			}
 			sched.RecoverOnStartup(ctx)
 		}
-		if err := sched.Bootstrap(ctx); err != nil {
-			fmt.Fprintln(os.Stderr, "StarHelm bootstrap:", err)
-		}
-		if ctx.Err() != nil {
-			return
-		}
 		var subWG sync.WaitGroup
-		subWG.Add(6)
-		go func() {
-			defer subWG.Done()
-			// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
-			if curCfg, cErr := st.LoadSettings(ctx); cErr == nil && curCfg.OnboardingCompleted {
-				sched.SyncSourcesBackground(ctx)
-			}
-		}()
-		go func() {
-			defer subWG.Done()
-			sched.RunBackgroundLoops(ctx)
-		}()
-		go func() {
-			defer subWG.Done()
-			crMgr.RunLoop(ctx)
-		}()
+		// Start independent runtime loops immediately without waiting behind slow serial CLI probes in Bootstrap.
+		subWG.Add(3)
 		go func() {
 			defer subWG.Done()
 			connMgr.RunLoop(ctx)
@@ -333,6 +319,28 @@ func run(args []string) error {
 			defer subWG.Done()
 			svc.RunCalendarHolidaysLoop(ctx)
 		}()
+
+		if err := sched.Bootstrap(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "StarHelm bootstrap:", err)
+		}
+		if ctx.Err() == nil {
+			subWG.Add(3)
+			go func() {
+				defer subWG.Done()
+				// On a brand-new install still inside Onboarding, skip eager external source syncing until configured.
+				if curCfg, cErr := st.LoadSettings(ctx); cErr == nil && curCfg.OnboardingCompleted {
+					sched.SyncSourcesBackground(ctx)
+				}
+			}()
+			go func() {
+				defer subWG.Done()
+				sched.RunBackgroundLoops(ctx)
+			}()
+			go func() {
+				defer subWG.Done()
+				crMgr.RunLoop(ctx)
+			}()
+		}
 		subWG.Wait()
 	}()
 
@@ -344,7 +352,7 @@ func run(args []string) error {
 
 	startSilent := isAutostart && cfg.AutostartSilent
 	closeToTray := cfg.CloseToTray
-	if notice := desktop.CheckDesktopPrivilegeNotice(); notice != nil && notice.Code == "uipi_lower_than_desktop" {
+	if desktop.IsDesktopUIPIBlocked() {
 		// Tray icon registration is blocked by Windows UIPI when StarHelm is lower integrity than explorer.exe;
 		// disable CloseToTray so closing the window never leaves the app hidden with no tray icon.
 		closeToTray = false
@@ -360,23 +368,37 @@ func run(args []string) error {
 	var shutdownOnce sync.Once
 	runShutdown := func(sessionEnding bool) {
 		shutdownOnce.Do(func() {
-			// Release single-instance mutex & wake loopback immediately once exit begins so a relaunch
-			// never blocks behind background teardown.
-			single.Close()
+			// Single-instance mutex stays held until LIFO defers finish after bgWG.Wait() and closeStore(),
+			// preventing a relaunching instance from opening SQLite concurrently during teardown.
 			crMgr.Close()
-			quitBudget := 6 * time.Second
-			flushBudget := 4 * time.Second
 			if sessionEnding {
-				// Windows WM_ENDSESSION grants ~5s before forced termination; keep flush bounded so OS shutdown never hangs.
-				quitBudget = 2500 * time.Millisecond
-				flushBudget = 2 * time.Second
+				// Windows WM_ENDSESSION grants ~5s before forced termination: run PrepareQuit and
+				// FlushPendingOps in parallel within a shared 2.8s budget, then close SQLite before returning.
+				endCtx, endCancel := context.WithTimeout(context.Background(), 2800*time.Millisecond)
+				var endWG sync.WaitGroup
+				endWG.Add(2)
+				go func() {
+					defer endWG.Done()
+					sched.PrepareQuit(endCtx, true)
+				}()
+				go func() {
+					defer endWG.Done()
+					_ = syncEng.FlushPendingOps(endCtx)
+				}()
+				endWG.Wait()
+				endCancel()
+				syncEng.Close()
+				connMgr.Close()
+				cancel()
+				closeStore()
+				return
 			}
 			// Run PrepareQuit (draining remoteWBWG) and FlushPendingOps BEFORE connMgr.Close()
 			// so LAN hot-op push remains active during shutdown flush.
-			quitCtx, quitCancel := context.WithTimeout(context.Background(), quitBudget)
+			quitCtx, quitCancel := context.WithTimeout(context.Background(), 6*time.Second)
 			sched.PrepareQuit(quitCtx, true)
 			quitCancel()
-			flushCtx, flushCancel := context.WithTimeout(context.Background(), flushBudget)
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 4*time.Second)
 			_ = syncEng.FlushPendingOps(flushCtx)
 			flushCancel()
 			syncEng.Close()
@@ -430,7 +452,9 @@ func run(args []string) error {
 			_, _ = svc.Call(ctx, "toggleDesktopWidget", nil)
 		},
 		OnWidgetBounds: func(x, y, w, h int) {
-			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			wCtx, wCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			defer wCancel()
+			_, _ = st.UpdateSettings(wCtx, func(c *domain.AppSettings) error {
 				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
 				n.X = x
 				n.Y = y
@@ -443,7 +467,9 @@ func run(args []string) error {
 			})
 		},
 		OnWidgetDetailWidth: func(width int) {
-			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			wCtx, wCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			defer wCancel()
+			_, _ = st.UpdateSettings(wCtx, func(c *domain.AppSettings) error {
 				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
 				n.DrawerWidth = width
 				n = domain.NormalizeDesktopWidgetConfig(&n)
@@ -452,7 +478,9 @@ func run(args []string) error {
 			})
 		},
 		OnWidgetCreateBounds: func(x, y, w, h int) {
-			_, _ = st.UpdateSettings(ctx, func(c *domain.AppSettings) error {
+			wCtx, wCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			defer wCancel()
+			_, _ = st.UpdateSettings(wCtx, func(c *domain.AppSettings) error {
 				n := domain.NormalizeDesktopWidgetConfig(c.DesktopWidget)
 				n.CreateX = x
 				n.CreateY = y

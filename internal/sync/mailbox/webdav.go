@@ -97,7 +97,41 @@ func (w *WebDAVMailbox) fullURL(rel string) string {
 	return w.baseURL + "/" + strings.Join(parts, "/")
 }
 
-const maxWebDAVResponseBytes = 32 * 1024 * 1024
+const (
+	maxWebDAVResponseBytes = 32 * 1024 * 1024
+	webdavBFSWorkers       = 6
+)
+
+func normalizeWebDAVETag(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, `W/"`) && strings.HasSuffix(s, `"`) && len(s) >= 4 {
+		return s
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func formatWebDAVIfMatch(etag string) string {
+	s := strings.TrimSpace(etag)
+	if s == "" {
+		return ""
+	}
+	if s == "*" {
+		return "*"
+	}
+	if strings.HasPrefix(s, `W/"`) && strings.HasSuffix(s, `"`) && len(s) >= 4 {
+		return s
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s
+	}
+	return `"` + s + `"`
+}
 
 func (w *WebDAVMailbox) doWithBackoff(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, []byte, error) {
 	backoff := 300 * time.Millisecond
@@ -189,6 +223,28 @@ func (w *WebDAVMailbox) ensureDir(ctx context.Context, relDir string) error {
 	return nil
 }
 
+func (w *WebDAVMailbox) invalidateKnownDir(relDir string) {
+	relDir = strings.Trim(relDir, "/")
+	segments := strings.Split(w.spaceRoot, "/")
+	if relDir != "" {
+		segments = append(segments, strings.Split(relDir, "/")...)
+	}
+	w.mkcolMu.Lock()
+	cur := ""
+	for _, seg := range segments {
+		if seg == "" {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		delete(w.knownDirs, cur)
+	}
+	w.mkcolMu.Unlock()
+}
+
 type davMultistatus struct {
 	Responses []davResponse `xml:"response"`
 }
@@ -263,10 +319,14 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 				if ps.Prop.ResourceType.Collection != nil {
 					isDir = true
 				}
-				sz = ps.Prop.ContentLength
-				etag = strings.Trim(strings.TrimSpace(ps.Prop.ETag), `"`)
+				if ps.Prop.ContentLength > 0 {
+					sz = ps.Prop.ContentLength
+				}
+				if e := normalizeWebDAVETag(ps.Prop.ETag); e != "" {
+					etag = e
+				}
 				if ps.Prop.LastModified != "" {
-					if t, tErr := http.ParseTime(ps.Prop.LastModified); tErr == nil {
+					if t, tErr := http.ParseTime(ps.Prop.LastModified); tErr == nil && !t.IsZero() {
 						mod = t.UTC()
 					}
 				}
@@ -330,40 +390,89 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 		out = files
 	} else if useDepth1 {
 		// Fallback for WebDAV servers (e.g. Nextcloud/Nginx/Apache) that forbid Depth: infinity.
-		queue := []string{p}
+		// Traverse level-by-level with a bounded 6-worker pool and fail closed if maxDirs is exceeded.
+		frontier := []string{p}
 		visited := map[string]bool{p: true}
 		seenFiles := map[string]bool{}
 		const maxDirs = 512
-		for len(queue) > 0 && len(visited) <= maxDirs {
-			curDir := queue[0]
-			queue = queue[1:]
-			dirURL := w.fullURL(curDir)
-			if !strings.HasSuffix(dirURL, "/") {
-				dirURL += "/"
+		type dirScanResult struct {
+			files   []MailboxObject
+			subdirs []string
+		}
+		for len(frontier) > 0 {
+			levelRes := make([]dirScanResult, len(frontier))
+			workers := webdavBFSWorkers
+			if workers > len(frontier) {
+				workers = len(frontier)
 			}
-			dms, dStatus, dRaw, dErr := w.propfindOnce(ctx, dirURL, "1")
-			if dErr != nil {
-				return nil, dErr
+			bfsCtx, bfsCancel := context.WithCancel(ctx)
+			var nextIdx atomic.Int64
+			var errOnce sync.Once
+			var firstErr error
+			setErr := func(e error) {
+				errOnce.Do(func() {
+					firstErr = e
+					bfsCancel()
+				})
 			}
-			if dStatus == http.StatusNotFound {
-				continue
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for wi := 0; wi < workers; wi++ {
+				go func() {
+					defer wg.Done()
+					for {
+						idx := int(nextIdx.Add(1) - 1)
+						if idx >= len(frontier) || bfsCtx.Err() != nil {
+							return
+						}
+						curDir := frontier[idx]
+						dirURL := w.fullURL(curDir)
+						if !strings.HasSuffix(dirURL, "/") {
+							dirURL += "/"
+						}
+						dms, dStatus, dRaw, dErr := w.propfindOnce(bfsCtx, dirURL, "1")
+						if dErr != nil {
+							setErr(dErr)
+							return
+						}
+						if dStatus == http.StatusNotFound {
+							continue
+						}
+						if dms == nil {
+							setErr(fmt.Errorf("webdav PROPFIND(depth=1) %s (%d): %s", curDir, dStatus, strings.TrimSpace(string(dRaw))))
+							return
+						}
+						files, subdirs := parseResponses(dms, curDir)
+						levelRes[idx] = dirScanResult{files: files, subdirs: subdirs}
+					}
+				}()
 			}
-			if dms == nil {
-				return nil, fmt.Errorf("webdav PROPFIND(depth=1) %s (%d): %s", curDir, dStatus, strings.TrimSpace(string(dRaw)))
+			wg.Wait()
+			bfsCancel()
+			if firstErr != nil {
+				return nil, firstErr
 			}
-			files, subdirs := parseResponses(dms, curDir)
-			for _, f := range files {
-				if !seenFiles[f.Key] {
-					seenFiles[f.Key] = true
-					out = append(out, f)
+
+			var nextFrontier []string
+			for _, res := range levelRes {
+				for _, f := range res.files {
+					if !seenFiles[f.Key] {
+						seenFiles[f.Key] = true
+						out = append(out, f)
+					}
 				}
-			}
-			for _, sd := range subdirs {
-				if !visited[sd] && len(visited) < maxDirs {
+				for _, sd := range res.subdirs {
+					if visited[sd] {
+						continue
+					}
+					if len(visited) >= maxDirs {
+						return nil, fmt.Errorf("webdav PROPFIND(depth=1) %s: directory limit (%d) exceeded", p, maxDirs)
+					}
 					visited[sd] = true
-					queue = append(queue, sd)
+					nextFrontier = append(nextFrontier, sd)
 				}
 			}
+			frontier = nextFrontier
 		}
 	} else {
 		return nil, fmt.Errorf("webdav PROPFIND %s (%d): %s", p, status, strings.TrimSpace(string(raw)))
@@ -386,7 +495,7 @@ func (w *WebDAVMailbox) Get(ctx context.Context, key string) ([]byte, string, er
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("webdav GET %s (%d)", key, resp.StatusCode)
 	}
-	return raw, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return raw, normalizeWebDAVETag(resp.Header.Get("ETag")), nil
 }
 
 func (w *WebDAVMailbox) Put(ctx context.Context, key string, data []byte) (string, error) {
@@ -408,45 +517,52 @@ func (w *WebDAVMailbox) putRawWithMeta(ctx context.Context, key string, data []b
 	if dir == "." {
 		dir = ""
 	}
-	if err := w.ensureDir(ctx, dir); err != nil {
-		return "", "", err
-	}
 	u := w.fullURL(k)
-	resp, raw, err := w.doWithBackoff(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
-		if err != nil {
-			return nil, err
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := w.ensureDir(ctx, dir); err != nil {
+			return "", "", err
 		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		if checkCAS {
-			if expectedETag == "" {
-				req.Header.Set("If-None-Match", "*")
-			} else {
-				req.Header.Set("If-Match", `"`+strings.Trim(expectedETag, `"`)+`"`)
+		resp, raw, err := w.doWithBackoff(ctx, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
+			if err != nil {
+				return nil, err
 			}
+			req.Header.Set("Content-Type", "application/octet-stream")
+			if checkCAS {
+				if expectedETag == "" {
+					req.Header.Set("If-None-Match", "*")
+				} else {
+					req.Header.Set("If-Match", formatWebDAVIfMatch(expectedETag))
+				}
+			}
+			return req, nil
+		})
+		if err != nil {
+			return "", "", err
 		}
-		return req, nil
-	})
-	if err != nil {
-		return "", "", err
-	}
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
-		rawETag := strings.Trim(resp.Header.Get("ETag"), `"`)
-		etag := rawETag
-		if etag == "" {
-			etag = computeETag(data)
+		if resp.StatusCode == http.StatusConflict && attempt == 0 {
+			w.invalidateKnownDir(dir)
+			continue
 		}
-		return etag, rawETag, nil
-	case http.StatusPreconditionFailed:
-		return "", "", ErrPreconditionFailed
-	case http.StatusInsufficientStorage:
-		return "", "", ErrQuotaExceeded
-	case http.StatusForbidden, http.StatusUnauthorized:
-		return "", "", fmt.Errorf("%w: webdav (%d) %s", ErrForbidden, resp.StatusCode, strings.TrimSpace(string(raw)))
-	default:
-		return "", "", fmt.Errorf("webdav PUT %s (%d): %s", k, resp.StatusCode, strings.TrimSpace(string(raw)))
+		switch resp.StatusCode {
+		case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+			rawETag := normalizeWebDAVETag(resp.Header.Get("ETag"))
+			etag := rawETag
+			if etag == "" {
+				etag = computeETag(data)
+			}
+			return etag, rawETag, nil
+		case http.StatusPreconditionFailed:
+			return "", "", ErrPreconditionFailed
+		case http.StatusInsufficientStorage:
+			return "", "", ErrQuotaExceeded
+		case http.StatusForbidden, http.StatusUnauthorized:
+			return "", "", fmt.Errorf("%w: webdav (%d) %s", ErrForbidden, resp.StatusCode, strings.TrimSpace(string(raw)))
+		default:
+			return "", "", fmt.Errorf("webdav PUT %s (%d): %s", k, resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
 	}
+	return "", "", fmt.Errorf("webdav PUT %s (409): conflict after directory re-create", k)
 }
 
 func (w *WebDAVMailbox) Delete(ctx context.Context, key string, expectedETag string) error {
@@ -457,7 +573,7 @@ func (w *WebDAVMailbox) Delete(ctx context.Context, key string, expectedETag str
 			return nil, err
 		}
 		if expectedETag != "" && w.casSupported.Load() {
-			req.Header.Set("If-Match", `"`+strings.Trim(expectedETag, `"`)+`"`)
+			req.Header.Set("If-Match", formatWebDAVIfMatch(expectedETag))
 		}
 		return req, nil
 	})

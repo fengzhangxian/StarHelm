@@ -66,6 +66,7 @@ async function syncFromSingleHost(
     const cached = await loadHostCache(host.hostId).catch(() => null);
     const cachedStations = cached?.bootstrap?.stations;
     const cachedHolidays = cached?.bootstrap?.calendarHolidays;
+    const cachedPeers = cached?.bootstrap?.syncSpace?.peers;
     if (cachedHolidays) {
       setDynamicStatutoryDays(cachedHolidays);
     }
@@ -93,7 +94,10 @@ async function syncFromSingleHost(
     const tasks = Array.isArray(res?.tasks) ? res.tasks : null;
     if (tasks) {
       const saves: Promise<unknown>[] = [
-        syncTasksToHomeWidget(tasks, cachedStations, cachedHolidays ? { holidays: cachedHolidays } : undefined),
+        syncTasksToHomeWidget(tasks, cachedStations, {
+          ...(cachedHolidays ? { holidays: cachedHolidays } : {}),
+          ...(cachedPeers ? { peers: cachedPeers } : {}),
+        }),
         saveHostCache(host.hostId, { tasks }).catch(() => {}),
       ];
       if (primaryHostId && primaryHostId !== host.hostId) {
@@ -158,7 +162,7 @@ async function runSyncOnce(reason: string): Promise<void> {
         drainWidgetQueuesToOfflineMailbox(mailbox, {
           cachedTasks: primaryCache?.tasks,
           defaultStationId,
-          onDispatchFollowup: async ({ syncKey, stationId, clientRequestId }) => {
+          onDispatchFollowup: async ({ syncKey, stationId, targetHostId, clientRequestId }) => {
             await enqueuePendingOutbox({
               clientRequestId,
               action: 'mobile.dispatchTask',
@@ -167,6 +171,7 @@ async function runSyncOnce(reason: string): Promise<void> {
                 taskId: syncKey,
                 syncKey,
                 ...(stationId ? { stationId } : {}),
+                ...(targetHostId ? { targetHostId } : {}),
               },
               spaceId: primary.spaceId,
               createdAt: Date.now(),
@@ -191,15 +196,15 @@ async function runSyncOnce(reason: string): Promise<void> {
       );
       if (snap.tasks.length > 0) {
         const primaryHolidays = primaryCache?.bootstrap?.calendarHolidays;
+        const primaryPeers = primaryCache?.bootstrap?.syncSpace?.peers;
         if (primaryHolidays) {
           setDynamicStatutoryDays(primaryHolidays);
         }
         await Promise.all([
-          syncTasksToHomeWidget(
-            snap.tasks,
-            primaryStations,
-            primaryHolidays ? { holidays: primaryHolidays } : undefined,
-          ),
+          syncTasksToHomeWidget(snap.tasks, primaryStations, {
+            ...(primaryHolidays ? { holidays: primaryHolidays } : {}),
+            ...(primaryPeers ? { peers: primaryPeers } : {}),
+          }),
           saveHostCache(primary.hostId, { tasks: snap.tasks }).catch(() => {}),
         ]);
       }

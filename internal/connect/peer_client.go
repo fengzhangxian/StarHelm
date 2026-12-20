@@ -779,6 +779,33 @@ func (m *Manager) SelfHostID(ctx context.Context) string {
 	return ""
 }
 
+// SyncStatus returns the current Sync Space status from the attached SyncCoordinator, if any.
+func (m *Manager) SyncStatus(ctx context.Context) *domain.SyncStatus {
+	if m == nil {
+		return nil
+	}
+	if coord := m.getSyncCoordinator(); coord != nil {
+		return coord.Status(ctx)
+	}
+	return nil
+}
+
+// SelfHostName returns this host's human-readable display name from the SyncCoordinator or Connect config.
+func (m *Manager) SelfHostName(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	if coord := m.getSyncCoordinator(); coord != nil {
+		if hn := strings.TrimSpace(coord.SelfHostName()); hn != "" {
+			return hn
+		}
+	}
+	m.mu.RLock()
+	hn := strings.TrimSpace(m.hostName)
+	m.mu.RUnlock()
+	return hn
+}
+
 // PeerHostName returns the best known human-readable display name for targetHostID.
 func (m *Manager) PeerHostName(ctx context.Context, targetHostID string) string {
 	hid := strings.TrimSpace(targetHostID)
@@ -1106,6 +1133,113 @@ func (m *Manager) listOnlineDesktopPeerTargets(ctx context.Context) []PeerTarget
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].HostID < targets[j].HostID })
 	return targets
+}
+
+// OnlineDesktopPeerHostIDs returns all currently known same-space desktop peer host IDs
+// (excluding self and peers with Connect explicitly disabled), ordered online-first.
+func (m *Manager) OnlineDesktopPeerHostIDs(ctx context.Context) []string {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	coord := m.getSyncCoordinator()
+	if coord == nil || !coord.IsEnabled() {
+		return nil
+	}
+	st := coord.Status(ctx)
+	if st == nil || !st.Enabled || strings.TrimSpace(st.SpaceID) == "" {
+		return nil
+	}
+	spaceID := strings.TrimSpace(st.SpaceID)
+	selfHostID := m.SelfHostID(ctx)
+
+	type peerCandidate struct {
+		hostID    string
+		online    bool
+		hasRoutes bool
+	}
+	candidates := make(map[string]*peerCandidate)
+	ensure := func(rawHostID string) *peerCandidate {
+		hid := strings.TrimSpace(rawHostID)
+		if hid == "" {
+			return nil
+		}
+		if selfHostID != "" && strings.EqualFold(hid, selfHostID) {
+			return nil
+		}
+		lower := strings.ToLower(hid)
+		if c, ok := candidates[lower]; ok {
+			return c
+		}
+		c := &peerCandidate{hostID: hid}
+		candidates[lower] = c
+		return c
+	}
+
+	disabled := make(map[string]bool)
+	for _, p := range st.Peers {
+		hid := strings.TrimSpace(p.HostID)
+		if hid == "" {
+			continue
+		}
+		if p.ConnectEnabled != nil && !*p.ConnectEnabled {
+			disabled[strings.ToLower(hid)] = true
+			continue
+		}
+		if c := ensure(hid); c != nil {
+			if p.Online {
+				c.online = true
+			}
+			if len(p.ConnectRoutes) > 0 {
+				c.hasRoutes = true
+			}
+		}
+	}
+	for _, mem := range st.Members {
+		if mem.Role != "" && !strings.EqualFold(strings.TrimSpace(mem.Role), domain.SyncRoleDesktopAdmin) {
+			continue
+		}
+		hid := strings.TrimSpace(mem.HostID)
+		if hid == "" || disabled[strings.ToLower(hid)] {
+			continue
+		}
+		ensure(hid)
+	}
+	if peers, err := m.store.ListPairedPeersByRole(ctx, PeerRoleDesktopPeer); err == nil {
+		for _, peer := range peers {
+			if strings.TrimSpace(peer.SpaceID) != "" && strings.TrimSpace(peer.SpaceID) != spaceID {
+				continue
+			}
+			hid := strings.TrimSpace(peer.HostID)
+			if hid == "" || disabled[strings.ToLower(hid)] {
+				continue
+			}
+			ensure(hid)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	list := make([]peerCandidate, 0, len(candidates))
+	for lower, c := range candidates {
+		if disabled[lower] {
+			continue
+		}
+		list = append(list, *c)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].online != list[j].online {
+			return list[i].online
+		}
+		if list[i].hasRoutes != list[j].hasRoutes {
+			return list[i].hasRoutes
+		}
+		return list[i].hostID < list[j].hostID
+	})
+	out := make([]string, len(list))
+	for i, c := range list {
+		out[i] = c.hostID
+	}
+	return out
 }
 
 // PushHotOpsToPeers pushes freshly written SyncOps best-effort to known online same-space desktop peers

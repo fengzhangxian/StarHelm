@@ -27,10 +27,56 @@ import (
 )
 
 const (
-	maxAssetBytes    = 256 << 20 // 256 MiB safety cap
-	defaultCacheTTL  = 60 * time.Second
-	checkRetryDelay  = 500 * time.Millisecond
+	maxAssetBytes     = 256 << 20 // 256 MiB safety cap
+	defaultCacheTTL   = 60 * time.Second
+	checkRetryDelay   = 500 * time.Millisecond
+	downloadIdleLimit = 30 * time.Second
 )
+
+type idleTimeoutConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleTimeoutConn) Read(p []byte) (int, error) {
+	if c.idle > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Read(p)
+}
+
+// NewProxyTransportWithIdleTimeout returns an http.Transport with WinINET proxy support and a per-read stall timeout.
+func NewProxyTransportWithIdleTimeout(idle time.Duration) *http.Transport {
+	tr := newUpdaterTransport()
+	return applyTransportIdleTimeout(tr, idle)
+}
+
+func applyTransportIdleTimeout(tr *http.Transport, idle time.Duration) *http.Transport {
+	if tr == nil || idle <= 0 {
+		return tr
+	}
+	cloned := tr.Clone()
+	baseDial := cloned.DialContext
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &idleTimeoutConn{Conn: conn, idle: idle}, nil
+	}
+	return cloned
+}
+
+func wrapTransportIdleTimeout(rt http.RoundTripper, idle time.Duration) http.RoundTripper {
+	if tr, ok := rt.(*http.Transport); ok && tr != nil {
+		return applyTransportIdleTimeout(tr, idle)
+	}
+	return rt
+}
 
 // CheckResult holds the parsed GitHub Release metadata and matched installer/portable asset for this host.
 type CheckResult struct {
@@ -297,7 +343,7 @@ func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(Progre
 		}
 	}
 
-	chk, err := u.Check(ctx)
+	chk, err := u.CheckCached(ctx, false)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -310,6 +356,13 @@ func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(Progre
 	if err := u.validateDownloadURL(chk.AssetURL); err != nil {
 		return ApplyResult{}, err
 	}
+	// Fail CLOSED when release lacks checksums.txt: never execute an unverified binary.
+	if strings.TrimSpace(chk.ChecksumURL) == "" {
+		return ApplyResult{}, errors.New("安全限制：当前 Release 缺少校验文件 checksums.txt，已拒绝自动安装")
+	}
+	if err := u.validateDownloadURL(chk.ChecksumURL); err != nil {
+		return ApplyResult{}, err
+	}
 
 	safeVer := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
@@ -320,7 +373,10 @@ func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(Progre
 	if safeVer == "" || strings.Contains(safeVer, "..") {
 		return ApplyResult{}, errors.New("非法更新版本号")
 	}
-	dlDir := filepath.Join(os.TempDir(), "starhelm-updates", "v"+safeVer)
+	updatesRoot := filepath.Join(os.TempDir(), "starhelm-updates")
+	keepDirName := "v" + safeVer
+	pruneStaleUpdateDirs(updatesRoot, keepDirName, 24*time.Hour)
+	dlDir := filepath.Join(updatesRoot, keepDirName)
 	if err := os.MkdirAll(dlDir, 0o755); err != nil {
 		return ApplyResult{}, err
 	}
@@ -337,34 +393,27 @@ func (u *Updater) DownloadAndInstall(ctx context.Context, onProgress func(Progre
 		return ApplyResult{}, err
 	}
 
-	// Verify SHA-256 against checksums.txt if published in the release (fail closed!)
-	if chk.ChecksumURL != "" {
-		if vErr := u.validateDownloadURL(chk.ChecksumURL); vErr != nil {
-			_ = os.Remove(dstPath)
-			emit(ProgressEvent{Stage: "error", Message: vErr.Error()})
-			return ApplyResult{}, vErr
+	// Verify SHA-256 against checksums.txt (mandatory, fail closed).
+	emit(ProgressEvent{Stage: "verifying", Percent: 100, Message: "正在校验安装包 SHA-256 完整性..."})
+	expectedHash, sumErr := u.fetchExpectedChecksum(ctx, chk.ChecksumURL, safeName)
+	if sumErr != nil {
+		_ = os.Remove(dstPath)
+		emit(ProgressEvent{Stage: "error", Message: sumErr.Error()})
+		return ApplyResult{}, sumErr
+	}
+	if expectedHash == "" || !strings.EqualFold(expectedHash, gotHash) {
+		_ = os.Remove(dstPath)
+		expDisp := expectedHash
+		if len(expDisp) > 12 {
+			expDisp = expDisp[:12]
 		}
-		emit(ProgressEvent{Stage: "verifying", Percent: 100, Message: "正在校验安装包 SHA-256 完整性..."})
-		expectedHash, sumErr := u.fetchExpectedChecksum(ctx, chk.ChecksumURL, safeName)
-		if sumErr != nil {
-			_ = os.Remove(dstPath)
-			emit(ProgressEvent{Stage: "error", Message: sumErr.Error()})
-			return ApplyResult{}, sumErr
+		gotDisp := gotHash
+		if len(gotDisp) > 12 {
+			gotDisp = gotDisp[:12]
 		}
-		if expectedHash == "" || !strings.EqualFold(expectedHash, gotHash) {
-			_ = os.Remove(dstPath)
-			expDisp := expectedHash
-			if len(expDisp) > 12 {
-				expDisp = expDisp[:12]
-			}
-			gotDisp := gotHash
-			if len(gotDisp) > 12 {
-				gotDisp = gotDisp[:12]
-			}
-			err := fmt.Errorf("安装包 SHA-256 校验不匹配（预期 %s，实际 %s），已取消安装", expDisp, gotDisp)
-			emit(ProgressEvent{Stage: "error", Message: err.Error()})
-			return ApplyResult{}, err
-		}
+		err := fmt.Errorf("安装包 SHA-256 校验不匹配（预期 %s，实际 %s），已取消安装", expDisp, gotDisp)
+		emit(ProgressEvent{Stage: "error", Message: err.Error()})
+		return ApplyResult{}, err
 	}
 
 	emit(ProgressEvent{Stage: "installing", Percent: 100, Message: "正在启动更新安装..."})
@@ -397,12 +446,36 @@ func (u *Updater) validateDownloadURL(raw string) error {
 	return fmt.Errorf("安全限制：拒绝非 GitHub 来源下载地址 (%s)", host)
 }
 
+func pruneStaleUpdateDirs(baseDir, keepDirName string, maxAge time.Duration) {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, "v") || name == keepDirName {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) > maxAge {
+			_ = os.RemoveAll(filepath.Join(baseDir, name))
+		}
+	}
+}
+
 func (u *Updater) downloadFile(ctx context.Context, rawURL, dstPath string, expectedSize int64, emit func(ProgressEvent)) (string, error) {
 	var tr http.RoundTripper
 	if u.httpClient != nil && u.httpClient.Transport != nil {
-		tr = u.httpClient.Transport
+		tr = wrapTransportIdleTimeout(u.httpClient.Transport, downloadIdleLimit)
 	} else {
-		tr = newUpdaterTransport()
+		tr = NewProxyTransportWithIdleTimeout(downloadIdleLimit)
 	}
 	dlClient := &http.Client{
 		Timeout:   10 * time.Minute,
@@ -427,6 +500,9 @@ func (u *Updater) downloadFile(ctx context.Context, rawURL, dstPath string, expe
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("下载更新返回状态码 %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxAssetBytes {
+		return "", errors.New("更新文件超过 256MB 安全上限")
 	}
 	total := resp.ContentLength
 	if total <= 0 {
@@ -488,6 +564,10 @@ func (u *Updater) downloadFile(ctx context.Context, rawURL, dstPath string, expe
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", err
+	}
+	if resp.ContentLength > 0 && downloaded != resp.ContentLength {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("下载文件不完整（预期 %d 字节，实际 %d 字节）", resp.ContentLength, downloaded)
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		_ = os.Remove(tmpPath)
@@ -562,7 +642,7 @@ func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult,
 		if err := extractSingleExeFromZip(dstPath, newExePath); err != nil {
 			return ApplyResult{}, err
 		}
-		if err := launchWindowsPortableSwap(os.Getpid(), exePath, newExePath); err != nil {
+		if err := launchWindowsPortableSwap(os.Getpid(), exePath, newExePath, extractPortableRelaunchArgs(os.Args[1:])); err != nil {
 			_ = os.Remove(newExePath)
 			return ApplyResult{}, err
 		}
@@ -649,35 +729,93 @@ func escapeCmdPercent(s string) string {
 	return strings.ReplaceAll(s, "%", "%%")
 }
 
-func launchWindowsPortableSwap(pid int, exePath, newExePath string) error {
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("starhelm-swap-%d.cmd", pid))
+func extractPortableRelaunchArgs(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--data-dir":
+			if i+1 < len(args) && strings.TrimSpace(args[i+1]) != "" {
+				out = append(out, "--data-dir", args[i+1])
+				i++
+			}
+		case "--no-autostart-sync":
+			out = append(out, "--no-autostart-sync")
+		}
+	}
+	return out
+}
+
+func formatCmdLaunchArgs(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, a := range args {
+		if strings.TrimSpace(a) == "" {
+			continue
+		}
+		safe := escapeCmdPercent(strings.ReplaceAll(a, `"`, `\"`))
+		b.WriteByte(' ')
+		b.WriteByte('"')
+		b.WriteString(safe)
+		b.WriteByte('"')
+	}
+	return b.String()
+}
+
+func buildWindowsPortableSwapScript(pid int, exePath, newExePath string, launchArgs []string) string {
 	oldExePath := escapeCmdPercent(exePath + ".old")
 	exeEsc := escapeCmdPercent(exePath)
 	newEsc := escapeCmdPercent(newExePath)
-	script := fmt.Sprintf(`@echo off
+	extraArgs := formatCmdLaunchArgs(launchArgs)
+	return fmt.Sprintf(`@echo off
 chcp 65001 >nul
 setlocal
+set wait_tries=0
 :waitloop
 tasklist /FI "PID eq %d" 2>nul | find "%d" >nul
-if not errorlevel 1 (
-  ping -n 2 127.0.0.1 >nul
-  goto waitloop
-)
+if errorlevel 1 goto waitdone
+set /a wait_tries+=1
+if %%wait_tries%% GEQ 60 goto waitdone
+ping -n 2 127.0.0.1 >nul
+goto waitloop
+:waitdone
 set tries=0
 :swaploop
+if not exist "%s" goto backupdone
 if exist "%s" del /f /q "%s" >nul 2>&1
-if exist "%s" move /y "%s" "%s" >nul 2>&1
 move /y "%s" "%s" >nul 2>&1
-if exist "%s" (
-  set /a tries+=1
-  if %%tries%% LSS 12 (
-    ping -n 2 127.0.0.1 >nul
-    goto swaploop
-  )
-)
-start "" "%s"
+:backupdone
+if exist "%s" move /y "%s" "%s" >nul 2>&1
+if not exist "%s" if exist "%s" goto swapped
+set /a tries+=1
+if %%tries%% GEQ 12 goto rollback
+ping -n 2 127.0.0.1 >nul
+goto swaploop
+:rollback
+if not exist "%s" if exist "%s" move /y "%s" "%s" >nul 2>&1
+goto finish
+:swapped
+if exist "%s" if exist "%s" del /f /q "%s" >nul 2>&1
+:finish
+if exist "%s" start "" "%s"%s
 del /f /q "%%~f0" >nul 2>&1
-`, pid, pid, oldExePath, oldExePath, exeEsc, exeEsc, oldExePath, newEsc, exeEsc, newEsc, exeEsc)
+`,
+		pid, pid,
+		exeEsc,
+		oldExePath, oldExePath,
+		exeEsc, oldExePath,
+		newEsc, newEsc, exeEsc,
+		newEsc, exeEsc,
+		exeEsc, oldExePath, oldExePath, exeEsc,
+		exeEsc, oldExePath, oldExePath,
+		exeEsc, exeEsc, extraArgs,
+	)
+}
+
+func launchWindowsPortableSwap(pid int, exePath, newExePath string, launchArgs []string) error {
+	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("starhelm-swap-%d.cmd", pid))
+	script := buildWindowsPortableSwapScript(pid, exePath, newExePath, launchArgs)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		return err
 	}

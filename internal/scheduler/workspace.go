@@ -347,9 +347,14 @@ func (s *Scheduler) detectRepoCanonicalID(ctx context.Context, repoPath string) 
 	return ""
 }
 
-// resolveLocalRepoByCanonicalID looks up a canonical repository ID in local_repo_mappings and returns
-// the mapped local directory if it exists on this machine.
+// resolveLocalRepoByCanonicalID looks up a canonical repository ID in local_repo_mappings first,
+// then falls back to configured AppSettings.Repos whose detected git canonical ID matches,
+// returning the local directory if it exists on this machine.
 func (s *Scheduler) resolveLocalRepoByCanonicalID(ctx context.Context, canonicalID string) string {
+	return s.resolveLocalRepoByCanonicalIDWithSettings(ctx, canonicalID, nil)
+}
+
+func (s *Scheduler) resolveLocalRepoByCanonicalIDWithSettings(ctx context.Context, canonicalID string, cfg *domain.AppSettings) string {
 	cid := strings.ToLower(strings.TrimSpace(canonicalID))
 	if cid == "" || s == nil || s.store == nil {
 		return ""
@@ -357,18 +362,39 @@ func (s *Scheduler) resolveLocalRepoByCanonicalID(ctx context.Context, canonical
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	mappings, err := s.store.ListLocalRepoMappings(ctx)
-	if err != nil {
-		return ""
-	}
-	for _, m := range mappings {
-		if strings.EqualFold(strings.TrimSpace(m.RepoCanonicalID), cid) {
-			lp := strings.TrimSpace(m.LocalPath)
-			if lp != "" {
-				if info, stErr := os.Stat(lp); stErr == nil && info.IsDir() {
-					return filepath.Clean(lp)
+	if mappings, err := s.store.ListLocalRepoMappings(ctx); err == nil {
+		for _, m := range mappings {
+			if strings.EqualFold(strings.TrimSpace(m.RepoCanonicalID), cid) {
+				lp := strings.TrimSpace(m.LocalPath)
+				if lp != "" {
+					if info, stErr := os.Stat(lp); stErr == nil && info.IsDir() {
+						return filepath.Clean(lp)
+					}
 				}
 			}
+		}
+	}
+	var repos []domain.RepoEntry
+	if cfg != nil {
+		repos = cfg.Repos
+	} else if loaded, err := s.store.LoadSettings(ctx); err == nil {
+		repos = loaded.Repos
+	}
+	for _, r := range repos {
+		lp := strings.TrimSpace(r.Path)
+		if lp == "" {
+			continue
+		}
+		clean := filepath.Clean(lp)
+		info, stErr := os.Stat(clean)
+		if stErr != nil || !info.IsDir() {
+			continue
+		}
+		gCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		detected, _, _, dErr := synclib.DetectGitRepoIdentity(gCtx, clean)
+		cancel()
+		if dErr == nil && strings.EqualFold(strings.TrimSpace(detected), cid) {
+			return clean
 		}
 	}
 	return ""

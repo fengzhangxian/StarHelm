@@ -54,15 +54,12 @@ var (
 	}
 	probeInstallerHTTPClient = &http.Client{
 		Timeout:   180 * time.Second,
-		Transport: updater.NewProxyTransport(),
+		Transport: updater.NewProxyTransportWithIdleTimeout(30 * time.Second),
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("too many redirects")
 			}
-			if !strings.EqualFold(r.URL.Scheme, "https") || r.URL.Host == "" {
-				return errors.New("redirect target must use https")
-			}
-			return nil
+			return validateHTTPSURL(r.URL.String())
 		},
 	}
 )
@@ -612,10 +609,48 @@ func sanitizeInstallerFilename(fileName string) (string, error) {
 	return safeName, nil
 }
 
+var trustedInstallerDomains = []string{
+	"github.com",
+	"githubusercontent.com",
+	"npmjs.org",
+	"anthropic.com",
+	"claude.ai",
+	"openai.com",
+	"cursor.com",
+	"cursor.sh",
+	"stably.ai",
+	"orca.so",
+	"t3.gg",
+	"ping.gg",
+	"antigravity.google",
+	"google.com",
+	"googleapis.com",
+	"aliyuncs.com",
+	"aliyun.com",
+	"dingtalk.com",
+	"deepseek.com",
+}
+
+func isTrustedInstallerHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	for _, dom := range trustedInstallerDomains {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateHTTPSURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return errors.New("installer URL must use https")
+	}
+	if !isTrustedInstallerHost(u.Hostname()) {
+		return fmt.Errorf("untrusted installer download host: %s", u.Hostname())
 	}
 	return nil
 }
@@ -672,6 +707,10 @@ func downloadStationInstaller(ctx context.Context, assetURL, fileName string) (s
 			return "", copyErr
 		}
 		return "", closeErr
+	}
+	if resp.ContentLength > 0 && n != resp.ContentLength {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("installer download incomplete: got %d of %d bytes", n, resp.ContentLength)
 	}
 	_ = os.Remove(dst)
 	if err := os.Rename(tmp, dst); err != nil {

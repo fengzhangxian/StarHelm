@@ -609,6 +609,8 @@ class StarHelmWidgetQuickAddActivity : Activity() {
     private var userPickedPriority: Boolean = false
     private var readyStations: List<WidgetStationItem> = emptyList()
     private var selectedStationIdx: Int = 0
+    private var onlinePeers: List<WidgetPeerItem> = emptyList()
+    private var selectedPeerIdx: Int = 0
 
     private val dateBtns = LinkedHashMap<String, TextView>()
     private val prioBtns = LinkedHashMap<Int, TextView>()
@@ -616,6 +618,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
     private lateinit var startChipBtn: TextView
     private lateinit var timeChipBtn: TextView
     private var stationChipBtn: TextView? = null
+    private var hostChipBtn: TextView? = null
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
@@ -720,6 +723,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
             selectedDueYmd = todayYmd
         }
         readyStations = StarHelmWidgetStore.loadStations(this).filter { it.ready }
+        onlinePeers = StarHelmWidgetStore.loadPeers(this).filter { it.online }.sortedBy { it.activeRuns }
 
         val scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#88000000"))
@@ -970,20 +974,45 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                 true
             }
         }
-        schedRow.addView(startChipBtn)
-        schedRow.addView(timeChipBtn)
+        val schedScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val schedInner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        schedInner.addView(startChipBtn)
+        schedInner.addView(timeChipBtn)
         if (readyStations.size > 1) {
             val stBtn = TextView(this).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 setPadding(dp(9), dp(6), dp(9), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
                 setOnClickListener {
                     selectedStationIdx = (selectedStationIdx + 1) % readyStations.size
                     refreshChips(todayYmd, tomYmd, afterYmd)
                 }
             }
             stationChipBtn = stBtn
-            schedRow.addView(stBtn)
+            schedInner.addView(stBtn)
         }
+        if (onlinePeers.size > 1) {
+            val hBtn = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                setOnClickListener {
+                    selectedPeerIdx = (selectedPeerIdx + 1) % onlinePeers.size
+                    refreshChips(todayYmd, tomYmd, afterYmd)
+                }
+            }
+            hostChipBtn = hBtn
+            schedInner.addView(hBtn)
+        }
+        schedScroll.addView(schedInner)
+        schedRow.addView(schedScroll)
         card.addView(schedRow)
 
         // Priority Chips Row
@@ -1048,6 +1077,8 @@ class StarHelmWidgetQuickAddActivity : Activity() {
             } else {
                 val parsed = parseLocalQuickInput(raw)
                 val stationId = if (dispatchAfter) readyStations.getOrNull(selectedStationIdx)?.id.orEmpty() else ""
+                val targetPeer = if (dispatchAfter) onlinePeers.getOrNull(selectedPeerIdx) else null
+                val targetHostId = targetPeer?.hostId.orEmpty()
                 StarHelmWidgetStore.addTaskOffline(
                     this@StarHelmWidgetQuickAddActivity,
                     parsed.title,
@@ -1057,6 +1088,7 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                     selectedStartYmd,
                     dispatchAfter,
                     stationId,
+                    targetHostId,
                 )
                 StarHelmWidgetStore.updateAllWidgetTypes(this@StarHelmWidgetQuickAddActivity)
                 StarHelmWidgetSyncScheduler.triggerImmediate(
@@ -1065,8 +1097,14 @@ class StarHelmWidgetQuickAddActivity : Activity() {
                     force = true
                 )
                 val stName = readyStations.getOrNull(selectedStationIdx)?.name.orEmpty()
+                val peerName = targetPeer?.hostName.orEmpty()
                 val msg = if (dispatchAfter) {
-                    if (stName.isNotBlank()) "已保存并派发至 \$stName" else "已保存并排队派发给 AI"
+                    when {
+                        peerName.isNotBlank() && stName.isNotBlank() -> "已保存并派发至 \$peerName · \$stName"
+                        peerName.isNotBlank() -> "已保存并派发至 \$peerName"
+                        stName.isNotBlank() -> "已保存并派发至 \$stName"
+                        else -> "已保存并排队派发给 AI"
+                    }
                 } else {
                     "已添加到星舵待办"
                 }
@@ -1162,6 +1200,13 @@ class StarHelmWidgetQuickAddActivity : Activity() {
             stBtn.text = "工位: \${st?.name?.take(6) ?: "默认"}"
             stBtn.background = roundBg(Color.parseColor("#1F22C55E"), 9, Color.parseColor("#6622C55E"), 1)
             stBtn.setTextColor(Color.parseColor("#86EFAC"))
+        }
+
+        hostChipBtn?.let { hBtn ->
+            val peer = onlinePeers.getOrNull(selectedPeerIdx)
+            hBtn.text = "🖥 \${peer?.hostName?.take(7) ?: "默认"} ▾"
+            hBtn.background = roundBg(Color.parseColor("#243B82F6"), 9, Color.parseColor("#6660A5FA"), 1)
+            hBtn.setTextColor(Color.parseColor("#93C5FD"))
         }
 
         for ((p, tv) in prioBtns) {
@@ -2175,6 +2220,27 @@ class StarHelmWidgetCalendarPopupActivity : Activity() {
                 }
                 r.addView(cb)
                 r.addView(ttl)
+                val hostBadgeLabel = when {
+                    item.ownerHostName.isNotBlank() -> "🖥 \${item.ownerHostName.take(8)}"
+                    item.targetHostName.isNotBlank() -> "⏰ → \${item.targetHostName.take(8)}"
+                    else -> ""
+                }
+                if (hostBadgeLabel.isNotBlank()) {
+                    r.addView(TextView(this).apply {
+                        text = hostBadgeLabel
+                        setTextColor(if (isLightTheme) Color.parseColor("#475569") else Color.parseColor("#94A3B8"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        isSingleLine = true
+                        background = roundBg(
+                            if (isLightTheme) Color.parseColor("#14161B26") else Color.parseColor("#1AFFFFFF"),
+                            6
+                        )
+                        setPadding(dp(5), dp(2), dp(5), dp(2))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { leftMargin = dp(5) }
+                    })
+                }
                 if (item.spanLabel.isNotBlank()) {
                     r.addView(TextView(this).apply {
                         text = item.spanLabel

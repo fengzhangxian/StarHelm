@@ -2,9 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -346,9 +349,20 @@ func TestServiceRemoteOwnerLiveScreenAndInPlaceActions(t *testing.T) {
 	}
 
 	// 4. Incoming peer RPC context never re-forwards (loop prevention!).
+	// Re-seed local snapshot to distinguish local DB read from live Host-A fetch (since step 1 async-cached Host A's screen locally).
+	if err := stB.SaveTaskScreen(ctx, "task_on_B", "local-stale-snapshot-B"); err != nil {
+		t.Fatalf("re-seed local screen B: %v", err)
+	}
+	callsBeforeLoop := callsAfterForce
 	localRes, err := svcB.Call(connect.WithIncomingPeerRPC(ctx), "getTaskScreen", json.RawMessage(`{"taskId":"task_on_B"}`))
 	if err != nil {
 		t.Fatalf("incoming peer ctx getTaskScreen: %v", err)
+	}
+	callsMu.Lock()
+	callsAfterLoop := len(hostACalls)
+	callsMu.Unlock()
+	if callsAfterLoop != callsBeforeLoop {
+		t.Fatalf("expected incoming peer ctx NOT to forward to Host A (calls %d -> %d)", callsBeforeLoop, callsAfterLoop)
 	}
 	if localMap := localRes.(map[string]any); localMap["screen"] != "local-stale-snapshot-B" {
 		t.Fatalf("expected incoming peer ctx to read local screen, got %+v", localMap)
@@ -1452,5 +1466,1196 @@ func TestMultiHostUpdates_PollOnlyCacheAndUnsupportedOldVersion(t *testing.T) {
 	trigRes := trigRaw.(MultiHostPeerTriggerResult)
 	if trigRes.Accepted || trigRes.Status != "unsupported_version" || !strings.Contains(trigRes.Message, "v0.1.223+") {
 		t.Fatalf("expected unsupported_version result for 0.1.222 peer, got %+v", trigRes)
+	}
+}
+
+func TestUniversalPeerFallbackAndDownloadInFlightGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// === 1. Setup Host A (has terminal screen + source media) and Host B (unowned tasks, empty local cache) ===
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	defer stA.Close()
+
+	portA := reserveFreeLocalPort(t)
+	_, _ = stA.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-A"
+		cc.AllowRelay = false
+		cc.PreferredPort = portA
+		s.Connect = &cc
+		return nil
+	})
+
+	// Seed Host A with the legacy review task (matching syncKey) + inbox task with source media.
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:        "legacy_on_A",
+		SyncKey:   "local:legacy-review-1",
+		Source:    domain.SourceLocal,
+		Title:     "复核OONA首轮压测性能指标",
+		Status:    domain.StatusReview,
+		StationID: domain.StationClaude,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host A legacy task: %v", err)
+	}
+	if err := stA.SaveTaskScreen(ctx, "legacy_on_A", "OONA-BENCH-OUTPUT-FROM-HOST-A"); err != nil {
+		t.Fatalf("SaveTaskScreen A: %v", err)
+	}
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:        "inbox_on_A",
+		SyncKey:   "local:inbox-media-1",
+		Source:    domain.SourceLocal,
+		Title:     "Inbox Media Task",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host A inbox task: %v", err)
+	}
+
+	pngBytes := []byte("\x89PNG\r\n\x1a\nFAKE_PNG_BYTES_123456")
+	pngDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+
+	var steerHitOnA atomic.Int32
+	if err := stA.SaveTask(ctx, domain.Task{
+		ID:        "legacy_steer_A",
+		SyncKey:   "local:legacy-steer-1",
+		Source:    domain.SourceLocal,
+		Title:     "Legacy Steer Task",
+		Status:    domain.StatusReview,
+		StationID: domain.StationClaude,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host A legacy steer task: %v", err)
+	}
+	if err := stA.SaveTaskScreen(ctx, "legacy_steer_A", "HOST-A-STEER-SCREEN"); err != nil {
+		t.Fatalf("SaveTaskScreen steer A: %v", err)
+	}
+
+	mgrA := connect.NewManager(connect.Options{
+		Store: stA,
+		RPCFn: func(c context.Context, action string, raw json.RawMessage) (any, error) {
+			var mp map[string]any
+			_ = json.Unmarshal(raw, &mp)
+			switch action {
+			case "getTaskScreen":
+				tid, _ := mp["taskId"].(string)
+				scr, _ := stA.GetTaskScreen(c, tid)
+				return map[string]any{"taskId": tid, "screen": scr, "seq": float64(7), "live": false}, nil
+			case "sendSteer":
+				steerHitOnA.Add(1)
+				tid, _ := mp["taskId"].(string)
+				return map[string]any{"ok": true, "task": map[string]any{"id": tid, "st": "running"}}, nil
+			case "previewSourceMedia":
+				return map[string]any{
+					"dataUrl":  pngDataURL,
+					"name":     "bench_chart.png",
+					"mimeType": "image/png",
+				}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		},
+	})
+	defer mgrA.Close()
+	mgrA.OnSettingsChanged(ctx)
+
+	stB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open B: %v", err)
+	}
+	defer stB.Close()
+
+	portB := reserveFreeLocalPort(t)
+	_, _ = stB.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-B"
+		cc.AllowRelay = false
+		cc.PreferredPort = portB
+		s.Connect = &cc
+		return nil
+	})
+	schedB := scheduler.New(stB, probe.New(), sources.NewSyncer(stB), agents.NewRegistry(), nil, func(string, any) {})
+	svcB := NewService(stB, schedB, nil, nil, true)
+	mgrB := connect.NewManager(connect.Options{Store: stB, RPCFn: svcB.Call, SnapFn: schedB.Snapshot})
+	defer mgrB.Close()
+	mgrB.OnSettingsChanged(ctx)
+	svcB.SetConnectManager(mgrB)
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, _ := mgrB.HostIdentity()
+	connOn := true
+	coordA := &stubAppSyncCoord{enabled: true, selfHostID: hostAID, selfHostName: "Desktop-A", spaceID: "space_univ_fb"}
+	coordB := &stubAppSyncCoord{
+		enabled:      true,
+		selfHostID:   hostBID,
+		selfHostName: "Desktop-B",
+		spaceID:      "space_univ_fb",
+		status: &domain.SyncStatus{
+			Enabled:  true,
+			SpaceID:  "space_univ_fb",
+			HostID:   hostBID,
+			HostName: "Desktop-B",
+			Members: []domain.SyncGroupMember{
+				{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+				{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+			},
+			Peers: []domain.SyncPeerProfile{
+				{
+					HostID:         hostAID,
+					HostName:       "Desktop-A",
+					Role:           domain.SyncRoleDesktopAdmin,
+					Online:         true,
+					ConnectEnabled: &connOn,
+					ConnectRoutes:  []string{mgrA.LocalBridgeURL()},
+					LastHeartbeat:  time.Now().UTC(),
+				},
+			},
+		},
+	}
+	mgrA.SetSyncCoordinator(coordA)
+	mgrB.SetSyncCoordinator(coordB)
+	svcB.syncStatusFn = coordB.Status
+	group := domain.SyncSpaceGroup{
+		SpaceID: "space_univ_fb",
+		Epoch:   1,
+		Members: coordB.status.Members,
+	}
+	mgrA.SyncSpaceMembers(ctx, group)
+	mgrB.SyncSpaceMembers(ctx, group)
+
+	// Seed Host B with legacy review task (OwnerHostID == "") and NO local screen!
+	if err := stB.SaveTask(ctx, domain.Task{
+		ID:          "legacy_on_B",
+		SyncKey:     "local:legacy-review-1",
+		Source:      domain.SourceLocal,
+		Title:       "复核OONA首轮压测性能指标",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationClaude,
+		OwnerHostID: "",
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host B legacy task: %v", err)
+	}
+	// Seed Host B with inbox task (OwnerHostID == "") + SourceMedia without LocalPath!
+	if err := stB.SaveTask(ctx, domain.Task{
+		ID:          "inbox_on_B",
+		SyncKey:     "local:inbox-media-1",
+		Source:      domain.SourceLocal,
+		Title:       "Inbox Media Task",
+		Status:      domain.StatusInbox,
+		OwnerHostID: "",
+		SourceMedia: []domain.SourceMedia{
+			{ID: "med_inbox_1", Name: "bench_chart.png", Kind: "image", Source: "yunxiao"},
+		},
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host B inbox task: %v", err)
+	}
+
+	// 1a. getTaskScreen with OwnerHostID == "" falls back to online peer Host A and persists locally!
+	scrRaw, err := svcB.Call(ctx, "getTaskScreen", json.RawMessage(`{"taskId":"legacy_on_B"}`))
+	if err != nil {
+		t.Fatalf("getTaskScreen peer fallback failed: %v", err)
+	}
+	scrMap := scrRaw.(map[string]any)
+	if scrMap["screen"] != "OONA-BENCH-OUTPUT-FROM-HOST-A" || scrMap["remoteReachable"] != true || scrMap["remoteHostId"] != hostAID {
+		t.Fatalf("unexpected getTaskScreen peer fallback result: %+v", scrMap)
+	}
+	savedScr, err := stB.GetTaskScreen(ctx, "legacy_on_B")
+	if err != nil || savedScr != "OONA-BENCH-OUTPUT-FROM-HOST-A" {
+		t.Fatalf("expected peer screen persisted locally, got %q (err=%v)", savedScr, err)
+	}
+	metaAfterScr, err := stB.GetTaskMeta(ctx, "legacy_on_B")
+	if err != nil || metaAfterScr == nil || metaAfterScr.OwnerHostID != hostAID {
+		t.Fatalf("expected OwnerHostID=%s persisted on legacy_on_B after discovery, got %+v (err=%v)", hostAID, metaAfterScr, err)
+	}
+
+	// 1a2. sendSteer on unowned legacy review task discovers Host A, persists OwnerHostID, and executes on Host A!
+	if err := stB.SaveTask(ctx, domain.Task{
+		ID:          "legacy_steer_B",
+		SyncKey:     "local:legacy-steer-1",
+		Source:      domain.SourceLocal,
+		Title:       "Legacy Steer Task",
+		Status:      domain.StatusReview,
+		StationID:   domain.StationClaude,
+		OwnerHostID: "",
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed Host B legacy steer task: %v", err)
+	}
+	if _, err := svcB.Call(ctx, "sendSteer", json.RawMessage(`{"taskId":"legacy_steer_B","text":"continue on host A","lean":true}`)); err != nil {
+		t.Fatalf("sendSteer discovery fallback failed: %v", err)
+	}
+	if steerHitOnA.Load() != 1 {
+		t.Fatalf("expected sendSteer to execute on Host A (1 hit), got %d", steerHitOnA.Load())
+	}
+	steerMeta, err := stB.GetTaskMeta(ctx, "legacy_steer_B")
+	if err != nil || steerMeta == nil || steerMeta.OwnerHostID != hostAID {
+		t.Fatalf("expected OwnerHostID=%s persisted on legacy_steer_B, got %+v", hostAID, steerMeta)
+	}
+
+	// 1b. previewSourceMedia with OwnerHostID == "" (StatusInbox) falls back to Host A AND caches locally to source_media!
+	medRaw, err := svcB.Call(ctx, "previewSourceMedia", json.RawMessage(`{"taskId":"inbox_on_B","mediaId":"med_inbox_1","thumb":false}`))
+	if err != nil {
+		t.Fatalf("previewSourceMedia peer fallback failed: %v", err)
+	}
+	if mp := medRaw.(map[string]any); mp["dataUrl"] != pngDataURL {
+		t.Fatalf("unexpected previewSourceMedia fallback result: %+v", mp)
+	}
+	tkAfter, err := stB.GetTask(ctx, "inbox_on_B")
+	if err != nil || tkAfter == nil || len(tkAfter.SourceMedia) != 1 || tkAfter.SourceMedia[0].LocalPath == "" {
+		t.Fatalf("expected SourceMedia.LocalPath to be persisted after peer fallback, got %+v (err=%v)", tkAfter, err)
+	}
+	diskBytes, err := os.ReadFile(tkAfter.SourceMedia[0].LocalPath)
+	if err != nil || string(diskBytes) != string(pngBytes) {
+		t.Fatalf("expected cached media bytes on disk to match, err=%v len=%d", err, len(diskBytes))
+	}
+
+	// === 2. downloadAndInstallUpdate selfUpdInFlight guard ===
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	svcB.updDownloadInstallFn = func(_ context.Context, _ func(updater.ProgressEvent)) (updater.ApplyResult, error) {
+		close(startedCh)
+		<-releaseCh
+		return updater.ApplyResult{}, errors.New("simulated download error")
+	}
+
+	dlDone := make(chan error, 1)
+	go func() {
+		_, callErr := svcB.Call(ctx, "downloadAndInstallUpdate", json.RawMessage(`{}`))
+		dlDone <- callErr
+	}()
+
+	select {
+	case <-startedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("downloadAndInstallUpdate did not start")
+	}
+
+	stDuring := svcB.GetSelfUpdateStatus(ctx)
+	if stDuring["inFlight"] != true || stDuring["updateState"] != "downloading" {
+		t.Fatalf("expected inFlight=true and updateState=downloading during local download, got %+v", stDuring)
+	}
+	// Concurrent peerTriggerSelfUpdate must see alreadyInProgress=true and NOT corrupt state!
+	peerTrigRaw, err := svcB.Call(ctx, "peerTriggerSelfUpdate", json.RawMessage(`{"targetVersion":"9.9.9","force":true}`))
+	if err != nil {
+		t.Fatalf("peerTriggerSelfUpdate returned error: %v", err)
+	}
+	if mp := peerTrigRaw.(map[string]any); mp["alreadyInProgress"] != true {
+		t.Fatalf("expected alreadyInProgress=true while local downloadAndInstallUpdate is running, got %+v", mp)
+	}
+	// Concurrent second downloadAndInstallUpdate must be rejected cleanly!
+	if _, dupErr := svcB.Call(ctx, "downloadAndInstallUpdate", json.RawMessage(`{}`)); dupErr == nil {
+		t.Fatalf("expected concurrent downloadAndInstallUpdate to be rejected")
+	}
+
+	close(releaseCh)
+	if callErr := <-dlDone; callErr == nil || !strings.Contains(callErr.Error(), "simulated download error") {
+		t.Fatalf("expected simulated download error, got %v", callErr)
+	}
+	stAfter := svcB.GetSelfUpdateStatus(ctx)
+	if stAfter["inFlight"] != false || stAfter["updateState"] != "failed" {
+		t.Fatalf("expected inFlight=false and updateState=failed after error, got %+v", stAfter)
+	}
+}
+
+func TestCrossDeviceX3A_RoutingCapabilitiesPayloadStampingAndActions(t *testing.T) {
+	ctx := context.Background()
+
+	// === 1. Boot Desktop A (remote executor host) with live E2EE Connect bridge ===
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	defer stA.Close()
+
+	portA := reserveFreeLocalPort(t)
+	_, _ = stA.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-A"
+		cc.AllowRelay = false
+		cc.PreferredPort = portA
+		s.Connect = &cc
+		return nil
+	})
+
+	_ = stA.SaveTask(ctx, domain.Task{
+		ID:        "task_on_A_1",
+		SyncKey:   "local:x3a-task-1",
+		Source:    domain.SourceLocal,
+		Title:     "Cross-Host Dispatch Task 1",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	_ = stA.SaveTask(ctx, domain.Task{
+		ID:        "task_on_A_2",
+		SyncKey:   "local:x3a-task-2",
+		Source:    domain.SourceLocal,
+		Title:     "Cross-Host Widget Task 2",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	_ = stA.SaveTask(ctx, domain.Task{
+		ID:        "task_on_A_review",
+		SyncKey:   "local:x3a-review-1",
+		Source:    domain.SourceLocal,
+		Title:     "Cross-Review Task",
+		Status:    domain.StatusReview,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	_ = stA.SaveAutomation(ctx, domain.AutomationRule{
+		ID:          "auto_on_A",
+		SyncKey:     "auto:x3a-rule-1",
+		Name:        "Nightly Check",
+		Enabled:     true,
+		Prompt:      "check",
+		StationID:   domain.StationClaude,
+		RunOnHostID: "placeholder",
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	})
+
+	type hostACall struct {
+		Action string
+		Body   map[string]any
+	}
+	var callsMu sync.Mutex
+	var hostACalls []hostACall
+
+	mgrA := connect.NewManager(connect.Options{
+		Store: stA,
+		RPCFn: func(c context.Context, action string, raw json.RawMessage) (any, error) {
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			callsMu.Lock()
+			hostACalls = append(hostACalls, hostACall{Action: action, Body: body})
+			callsMu.Unlock()
+			switch action {
+			case "dispatch":
+				ids, _ := body["taskIds"].([]any)
+				tid := ""
+				if len(ids) > 0 {
+					tid, _ = ids[0].(string)
+				}
+				// For task_on_A_1 return explicit running status; for task_on_A_2 omit task to verify queued fallback!
+				if tid == "task_on_A_1" {
+					return map[string]any{
+						"task": map[string]any{
+							"id": tid,
+							"st": "running",
+						},
+					}, nil
+				}
+				return map[string]any{"ok": true}, nil
+			case "runAutomationNow":
+				return map[string]any{"id": "run_on_A", "status": "ok"}, nil
+			case "createReleaseDeployTask":
+				return map[string]any{
+					"task":     map[string]any{"id": "deploy_task_on_A", "title": "生产发布"},
+					"analysis": map[string]any{"scopeLabel": "batch-x3a"},
+				}, nil
+			case "runCrossReview":
+				return map[string]any{
+					"findings": []map[string]any{{"severity": "medium", "title": "remote finding"}},
+					"engine":   "codex",
+				}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		},
+	})
+	defer mgrA.Close()
+	mgrA.OnSettingsChanged(ctx)
+
+	// === 2. Boot Desktop B (controller host) ===
+	stB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open B: %v", err)
+	}
+	defer stB.Close()
+
+	portB := reserveFreeLocalPort(t)
+	_, _ = stB.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		s.MaxConcurrency = 7
+		s.StationOverrides = map[domain.StationID]domain.StationOverride{
+			domain.StationClaude: {DefaultModel: "claude-sonnet-4-6"},
+		}
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-B"
+		cc.AllowRelay = false
+		cc.PreferredPort = portB
+		s.Connect = &cc
+		return nil
+	})
+
+	localRepoDir := filepath.Join(t.TempDir(), "starhelm-repo")
+	if err := os.MkdirAll(localRepoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	const repoCanonical = "sha256:canonical_starhelm_x3a"
+	if err := stB.UpsertLocalRepoMapping(ctx, domain.LocalRepoMapping{
+		RepoCanonicalID: repoCanonical,
+		RepoName:        "StarHelm",
+		LocalPath:       localRepoDir,
+	}); err != nil {
+		t.Fatalf("UpsertLocalRepoMapping: %v", err)
+	}
+
+	schedB := scheduler.New(stB, probe.New(), sources.NewSyncer(stB), agents.NewRegistry(), nil, func(string, any) {})
+	svcB := NewService(stB, schedB, nil, nil, true)
+	mgrB := connect.NewManager(connect.Options{
+		Store:  stB,
+		RPCFn:  svcB.Call,
+		SnapFn: schedB.Snapshot,
+	})
+	defer mgrB.Close()
+	mgrB.OnSettingsChanged(ctx)
+	svcB.SetConnectManager(mgrB)
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, _ := mgrB.HostIdentity()
+
+	connOn := true
+	coordA := &stubAppSyncCoord{enabled: true, selfHostID: hostAID, selfHostName: "Desktop-A", spaceID: "space_x3a_app"}
+	coordB := &stubAppSyncCoord{
+		enabled:      true,
+		selfHostID:   hostBID,
+		selfHostName: "Desktop-B",
+		spaceID:      "space_x3a_app",
+		status: &domain.SyncStatus{
+			Enabled:     true,
+			SpaceID:     "space_x3a_app",
+			HostID:      hostBID,
+			HostName:    "Desktop-B",
+			GroupEpoch:  1,
+			MailboxKind: domain.SyncMailboxRelay,
+			Members: []domain.SyncGroupMember{
+				{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+				{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+			},
+			Peers: []domain.SyncPeerProfile{
+				{
+					HostID:         hostAID,
+					HostName:       "Desktop-A",
+					Role:           domain.SyncRoleDesktopAdmin,
+					Online:         true,
+					ConnectEnabled: &connOn,
+					MaxConcurrency: 5,
+					ReadyStations: []domain.SyncPeerStation{
+						{ID: domain.StationClaude, Name: "Claude Code", Ready: true, DefaultModel: "claude-opus-4-6"},
+					},
+					RepoEntries: []domain.SyncPeerRepo{
+						{CanonicalID: repoCanonical, Name: "StarHelm"},
+					},
+					ConnectRoutes: []string{mgrA.LocalBridgeURL()},
+					LastHeartbeat: time.Now().UTC(),
+				},
+			},
+		},
+	}
+	mgrA.SetSyncCoordinator(coordA)
+	mgrB.SetSyncCoordinator(coordB)
+	group := domain.SyncSpaceGroup{
+		SpaceID: "space_x3a_app",
+		Epoch:   1,
+		Members: []domain.SyncGroupMember{
+			{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+			{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+		},
+	}
+	mgrA.SyncSpaceMembers(ctx, group)
+	mgrB.SyncSpaceMembers(ctx, group)
+
+	// Seed Desktop B local tasks with DIFFERENT local IDs sharing SyncKeys with Desktop A.
+	_ = stB.SaveTask(ctx, domain.Task{
+		ID:        "task_on_B_1",
+		SyncKey:   "local:x3a-task-1",
+		Source:    domain.SourceLocal,
+		Title:     "Cross-Host Dispatch Task 1",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	_ = stB.SaveTask(ctx, domain.Task{
+		ID:        "task_on_B_2",
+		SyncKey:   "local:x3a-task-2",
+		Source:    domain.SourceLocal,
+		Title:     "Cross-Host Widget Task 2",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	_ = stB.SaveTask(ctx, domain.Task{
+		ID:        "task_on_B_review",
+		SyncKey:   "local:x3a-review-1",
+		Source:    domain.SourceLocal,
+		Title:     "Cross-Review Task",
+		Status:    domain.StatusReview,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	_ = stB.SaveAutomation(ctx, domain.AutomationRule{
+		ID:          "auto_on_B",
+		SyncKey:     "auto:x3a-rule-1",
+		Name:        "Nightly Check",
+		Enabled:     true,
+		Prompt:      "check",
+		StationID:   domain.StationClaude,
+		RunOnHostID: "desktop-a", // test case-insensitive hostName resolution too!
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	})
+
+	// === 3. hostCapabilitiesSnapshot reports configured MaxConcurrency + stations ===
+	maxConc, stations := svcB.hostCapabilitiesSnapshot()
+	if maxConc != 7 {
+		t.Fatalf("expected maxConcurrency=7, got %d", maxConc)
+	}
+	foundClaude := false
+	for _, st := range stations {
+		if st.ID == domain.StationClaude {
+			foundClaude = true
+			if st.DefaultModel != "claude-sonnet-4-6" {
+				t.Fatalf("expected claude defaultModel=claude-sonnet-4-6, got %+v", st)
+			}
+		}
+	}
+	if !foundClaude {
+		t.Fatalf("expected claude in hostCapabilitiesSnapshot stations, got %+v", stations)
+	}
+
+	// === 4. resolveRemoteDispatchTarget resolves by hostId AND hostName, and returns local for self ===
+	hID, hName, _, isRemote, rErr := svcB.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:      []string{"task_on_B_1"},
+		TargetHostID: strings.ToUpper(hostAID),
+	}, false)
+	if rErr != nil || !isRemote || hID != hostAID || hName != "Desktop-A" {
+		t.Fatalf("resolve by hostId failed: id=%q name=%q isRemote=%v err=%v", hID, hName, isRemote, rErr)
+	}
+	hID, hName, _, isRemote, rErr = svcB.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:      []string{"task_on_B_1"},
+		TargetHostID: "desktop-a",
+	}, false)
+	if rErr != nil || !isRemote || hID != hostAID || hName != "Desktop-A" {
+		t.Fatalf("resolve by hostName failed: id=%q name=%q isRemote=%v err=%v", hID, hName, isRemote, rErr)
+	}
+	// Self hostId & self hostName both execute locally!
+	_, _, _, isRemote, rErr = svcB.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:      []string{"task_on_B_1"},
+		TargetHostID: hostBID,
+	}, false)
+	if rErr != nil || isRemote {
+		t.Fatalf("expected self hostId to execute locally, got isRemote=%v err=%v", isRemote, rErr)
+	}
+	_, _, _, isRemote, rErr = svcB.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:      []string{"task_on_B_1"},
+		TargetHostID: "DESKTOP-B",
+	}, false)
+	if rErr != nil || isRemote {
+		t.Fatalf("expected self hostName to execute locally, got isRemote=%v err=%v", isRemote, rErr)
+	}
+
+	// === 5. buildRemoteDispatchPayload carries repoCanonicalId without leaking local repoPath ===
+	pMapped := svcB.buildRemoteDispatchPayload(ctx, domain.DispatchRequest{
+		TaskIDs:  []string{"task_on_B_1"},
+		RepoPath: localRepoDir + string(os.PathSeparator) + ".",
+	}, hostAID, []string{"local:x3a-task-1"})
+	if pMapped["repoCanonicalId"] != repoCanonical {
+		t.Fatalf("expected repoCanonicalId=%q from local_repo_mappings, got %+v", repoCanonical, pMapped)
+	}
+	if _, leaked := pMapped["repoPath"]; leaked {
+		t.Fatalf("local repoPath must NOT be leaked in remote dispatch payload: %+v", pMapped)
+	}
+	pExplicit := svcB.buildRemoteDispatchPayload(ctx, domain.DispatchRequest{
+		TaskIDs:         []string{"task_on_B_1"},
+		RepoPath:        `C:\secret\local\only`,
+		RepoCanonicalID: "sha256:explicit_id",
+	}, hostAID, []string{"local:x3a-task-1"})
+	if pExplicit["repoCanonicalId"] != "sha256:explicit_id" {
+		t.Fatalf("expected explicit repoCanonicalId, got %+v", pExplicit)
+	}
+	if _, leaked := pExplicit["repoPath"]; leaked {
+		t.Fatalf("local repoPath must NOT be leaked when explicit repoCanonicalId is set: %+v", pExplicit)
+	}
+	pNonCode := svcB.buildRemoteDispatchPayload(ctx, domain.DispatchRequest{
+		TaskIDs:  []string{"task_on_B_1"},
+		RepoPath: "__noncode__",
+	}, hostAID, []string{"local:x3a-task-1"})
+	if pNonCode["repoPath"] != "__noncode__" || pNonCode["repoCanonicalId"] != nil {
+		t.Fatalf("expected __noncode__ preserved without repoCanonicalId, got %+v", pNonCode)
+	}
+
+	// === 6. dispatch to remote peer (by hostName) immediately stamps local OwnerHostID/OwnerHostName/TargetHostID ===
+	dispRaw, err := svcB.Call(ctx, "dispatch", json.RawMessage(`{
+		"taskIds":["task_on_B_1"],
+		"stationId":"claude",
+		"strategy":"single",
+		"targetHostId":"Desktop-A",
+		"repoPath":`+mustJSONString(t, localRepoDir)+`
+	}`))
+	if err != nil {
+		t.Fatalf("remote dispatch failed: %v", err)
+	}
+	dispMap := dispRaw.(map[string]any)
+	if dispMap["remoteHostId"] != hostAID || dispMap["remoteHostName"] != "Desktop-A" {
+		t.Fatalf("unexpected remote dispatch metadata: %+v", dispMap)
+	}
+	stamped1, err := stB.GetTaskMeta(ctx, "task_on_B_1")
+	if err != nil || stamped1 == nil {
+		t.Fatalf("GetTaskMeta task_on_B_1: %v", err)
+	}
+	if stamped1.OwnerHostID != hostAID || stamped1.OwnerHostName != "Desktop-A" || stamped1.TargetHostID != hostAID || stamped1.Status != domain.StatusRunning {
+		t.Fatalf("expected immediate local stamp (owner=%s, name=Desktop-A, target=%s, st=running), got %+v", hostAID, hostAID, stamped1)
+	}
+
+	// === 7. submitDesktopWidgetPreflight carries repoCanonicalId and immediately stamps local task (queued fallback) ===
+	pfSubmitRaw, err := svcB.Call(ctx, "submitDesktopWidgetPreflight", json.RawMessage(`{
+		"taskIds":["task_on_B_2"],
+		"stationId":"claude",
+		"strategy":"single",
+		"targetHostId":"Desktop-A",
+		"repoCanonicalId":"sha256:widget_repo_1"
+	}`))
+	if err != nil {
+		t.Fatalf("submitDesktopWidgetPreflight remote failed: %v", err)
+	}
+	if pfMap := pfSubmitRaw.(map[string]any); pfMap["remoteHostId"] != hostAID {
+		t.Fatalf("expected remoteHostId=%s, got %+v", hostAID, pfMap)
+	}
+	stamped2, err := stB.GetTaskMeta(ctx, "task_on_B_2")
+	if err != nil || stamped2 == nil {
+		t.Fatalf("GetTaskMeta task_on_B_2: %v", err)
+	}
+	if stamped2.OwnerHostID != hostAID || stamped2.OwnerHostName != "Desktop-A" || stamped2.TargetHostID != hostAID || stamped2.Status != domain.StatusQueued {
+		t.Fatalf("expected widget preflight immediate local stamp (queued fallback), got %+v", stamped2)
+	}
+
+	// === 8. openWidgetDispatchPreflight includes selfHostId, selfHostName, peers ===
+	_ = stB.SaveTask(ctx, domain.Task{
+		ID:        "task_on_B_pf",
+		SyncKey:   "local:x3a-pf-1",
+		Source:    domain.SourceLocal,
+		Title:     "Preflight Task",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	})
+	pfOpen := svcB.openWidgetDispatchPreflight(ctx, []string{"task_on_B_pf"}, "claude")
+	if pfOpen["selfHostId"] != hostBID || pfOpen["selfHostName"] != "Desktop-B" {
+		t.Fatalf("expected selfHostId=%s selfHostName=Desktop-B in preflight, got %+v", hostBID, pfOpen)
+	}
+	pfPeers, ok := pfOpen["peers"].([]domain.SyncPeerProfile)
+	if !ok || len(pfPeers) != 1 || pfPeers[0].HostID != hostAID || pfPeers[0].MaxConcurrency != 5 {
+		t.Fatalf("expected peers with Desktop-A capabilities in preflight, got %#v", pfOpen["peers"])
+	}
+
+	// === 9. runAutomationNow forwards peer.runAutomationNow when rule.RunOnHostID is remote ===
+	autoRes, err := svcB.Call(ctx, "runAutomationNow", json.RawMessage(`{"id":"auto_on_B"}`))
+	if err != nil {
+		t.Fatalf("runAutomationNow forward failed: %v", err)
+	}
+	if autoMap, ok := autoRes.(map[string]any); !ok || autoMap["id"] != "run_on_A" {
+		t.Fatalf("unexpected runAutomationNow remote result: %+v", autoRes)
+	}
+
+	// === 10. createReleaseDeployTask forwards peer.createReleaseDeployTask stripping local repoPath ===
+	relRes, err := svcB.Call(ctx, "createReleaseDeployTask", json.RawMessage(`{
+		"taskIds":["task_on_B_1"],
+		"mode":"deploy",
+		"targetHostId":"Desktop-A",
+		"repoPath":`+mustJSONString(t, localRepoDir)+`
+	}`))
+	if err != nil {
+		t.Fatalf("createReleaseDeployTask remote failed: %v", err)
+	}
+	relMap := relRes.(map[string]any)
+	if relMap["remoteHostId"] != hostAID || relMap["remoteHostName"] != "Desktop-A" || relMap["task"] == nil || relMap["snapshot"] == nil {
+		t.Fatalf("unexpected remote createReleaseDeployTask result: %+v", relMap)
+	}
+	if snap, ok := relMap["snapshot"].(domain.Snapshot); !ok {
+		t.Fatalf("expected domain.Snapshot in createReleaseDeployTask response, got %T", relMap["snapshot"])
+	} else {
+		foundCreated := false
+		for _, tk := range snap.Tasks {
+			if tk.ID == "deploy_task_on_A" {
+				foundCreated = true
+				break
+			}
+		}
+		if !foundCreated {
+			t.Fatalf("expected deploy_task_on_A to exist immediately in createReleaseDeployTask snapshot.tasks")
+		}
+	}
+
+	// === 11. runCrossReview with explicit targetHostId forwards peer.runCrossReview ===
+	crRes, err := svcB.Call(ctx, "runCrossReview", json.RawMessage(`{
+		"taskId":"task_on_B_review",
+		"targetHostId":"Desktop-A",
+		"useAi":true
+	}`))
+	if err != nil {
+		t.Fatalf("runCrossReview remote failed: %v", err)
+	}
+	crMap := crRes.(map[string]any)
+	if crMap["remoteHostId"] != hostAID || crMap["engine"] != "codex" {
+		t.Fatalf("unexpected remote runCrossReview result: %+v", crMap)
+	}
+
+	// Inspect all calls received on Host A!
+	callsMu.Lock()
+	recorded := append([]hostACall(nil), hostACalls...)
+	callsMu.Unlock()
+
+	if len(recorded) != 5 {
+		t.Fatalf("expected 5 calls on Host A (dispatch, widget dispatch, runAutomationNow, createReleaseDeployTask, runCrossReview), got %d: %+v", len(recorded), recorded)
+	}
+	// Call 0: dispatch carried repoCanonicalId and NO local repoPath
+	if recorded[0].Action != "dispatch" || recorded[0].Body["repoCanonicalId"] != repoCanonical || recorded[0].Body["repoPath"] != "" && recorded[0].Body["repoPath"] != nil {
+		t.Fatalf("call[0] dispatch mismatch: %+v", recorded[0])
+	}
+	// Call 1: widget preflight dispatch carried repoCanonicalId
+	if recorded[1].Action != "dispatch" || recorded[1].Body["repoCanonicalId"] != "sha256:widget_repo_1" {
+		t.Fatalf("call[1] widget dispatch mismatch: %+v", recorded[1])
+	}
+	// Call 2: runAutomationNow resolved automation ID via syncKey
+	if recorded[2].Action != "runAutomationNow" || recorded[2].Body["id"] != "auto_on_A" {
+		t.Fatalf("call[2] runAutomationNow mismatch: %+v", recorded[2])
+	}
+	// Call 3: createReleaseDeployTask stripped local repoPath, passed repoCanonicalId, and rewrote taskIds
+	if recorded[3].Action != "createReleaseDeployTask" || recorded[3].Body["repoCanonicalId"] != repoCanonical {
+		t.Fatalf("call[3] createReleaseDeployTask mismatch: %+v", recorded[3])
+	}
+	if _, hasPath := recorded[3].Body["repoPath"]; hasPath {
+		t.Fatalf("call[3] createReleaseDeployTask leaked local repoPath: %+v", recorded[3].Body)
+	}
+	if ids, _ := recorded[3].Body["taskIds"].([]any); len(ids) != 1 || ids[0] != "task_on_A_1" {
+		t.Fatalf("call[3] createReleaseDeployTask did not translate taskIds: %+v", recorded[3].Body)
+	}
+	// Call 4: runCrossReview resolved taskId via syncKey
+	if recorded[4].Action != "runCrossReview" || recorded[4].Body["taskId"] != "task_on_A_review" {
+		t.Fatalf("call[4] runCrossReview mismatch: %+v", recorded[4])
+	}
+
+	// === 12. runAutomationNow returns helpful error when peer has ConnectEnabled=false ===
+	connOff := false
+	coordB.mu.Lock()
+	coordB.status.Peers[0].ConnectEnabled = &connOff
+	coordB.mu.Unlock()
+	_, connOffErr := svcB.Call(ctx, "runAutomationNow", json.RawMessage(`{"id":"auto_on_B"}`))
+	if connOffErr == nil || !strings.Contains(connOffErr.Error(), "Desktop-A") || !strings.Contains(connOffErr.Error(), "移动直连") {
+		t.Fatalf("expected helpful connect_disabled error for runAutomationNow, got %v", connOffErr)
+	}
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return string(b)
+}
+
+func TestServiceWidgetCrossHostAndRemoteReleaseFixes(t *testing.T) {
+	ctx := context.Background()
+
+	// Boot Desktop A (remote peer) with live Connect bridge.
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	defer stA.Close()
+	portA := reserveFreeLocalPort(t)
+	_, _ = stA.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-A"
+		cc.AllowRelay = false
+		cc.PreferredPort = portA
+		s.Connect = &cc
+		return nil
+	})
+
+	mgrA := connect.NewManager(connect.Options{
+		Store: stA,
+		RPCFn: func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+			switch action {
+			case "createReleaseDeployTask":
+				var p map[string]any
+				_ = json.Unmarshal(raw, &p)
+				mode, _ := p["mode"].(string)
+				if mode == "verify" {
+					// Return a task whose syncKey already exists locally on Desktop B under a different ID!
+					return map[string]any{
+						"task": map[string]any{
+							"id":            "verify_on_A",
+							"syncKey":       "local:shared-release-verify-1",
+							"title":         "发版前核对",
+							"st":            "inbox",
+							"repoPath":      `C:\HostA\private\repo`,
+							"workspacePath": `C:\HostA\private\wt`,
+						},
+					}, nil
+				}
+				return map[string]any{
+					"task": map[string]any{
+						"id":            "deploy_new_on_A",
+						"syncKey":       "local:deploy-new-on-A",
+						"title":         "生产发布：新任务",
+						"st":            "inbox",
+						"repoPath":      `C:\HostA\private\repo`,
+						"workspacePath": `C:\HostA\private\wt`,
+					},
+					"analysis": map[string]any{"scopeLabel": "batch-new"},
+				}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		},
+	})
+	defer mgrA.Close()
+	mgrA.OnSettingsChanged(ctx)
+
+	// Boot Desktop B (local controller) with real Store, Scheduler, Connect Manager, and SyncCoordinator.
+	stB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open B: %v", err)
+	}
+	defer stB.Close()
+	portB := reserveFreeLocalPort(t)
+	_, _ = stB.UpdateSettings(ctx, func(s *domain.AppSettings) error {
+		cc := domain.DefaultConnectConfig()
+		cc.Enabled = true
+		cc.HostName = "Desktop-B"
+		cc.AllowRelay = false
+		cc.PreferredPort = portB
+		s.Connect = &cc
+		return nil
+	})
+
+	localRepoDir := filepath.Join(t.TempDir(), "starhelm-widget-repo")
+	if err := os.MkdirAll(localRepoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	const repoCanonical = "sha256:widget_canonical_repo_1"
+	if err := stB.UpsertLocalRepoMapping(ctx, domain.LocalRepoMapping{
+		RepoCanonicalID: repoCanonical,
+		RepoName:        "StarHelm",
+		LocalPath:       localRepoDir,
+	}); err != nil {
+		t.Fatalf("UpsertLocalRepoMapping: %v", err)
+	}
+
+	schedB := scheduler.New(stB, probe.New(), sources.NewSyncer(stB), agents.NewRegistry(), nil, func(string, any) {})
+	svcB := NewService(stB, schedB, nil, nil, true)
+	mgrB := connect.NewManager(connect.Options{Store: stB, RPCFn: svcB.Call, SnapFn: schedB.Snapshot})
+	defer mgrB.Close()
+	mgrB.OnSettingsChanged(ctx)
+	svcB.SetConnectManager(mgrB)
+
+	hostAID, hostAPub, _ := mgrA.HostIdentity()
+	hostBID, hostBPub, _ := mgrB.HostIdentity()
+	connOn := true
+	members := []domain.SyncGroupMember{
+		{HostID: hostAID, HostName: "Desktop-A", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostAPub)},
+		{HostID: hostBID, HostName: "Desktop-B", Role: domain.SyncRoleDesktopAdmin, PubKey: connectproto.EncodeB64(hostBPub)},
+	}
+	coordA := &stubAppSyncCoord{enabled: true, selfHostID: hostAID, selfHostName: "Desktop-A", spaceID: "space_widget_fix"}
+	coordB := &stubAppSyncCoord{
+		enabled:      true,
+		selfHostID:   hostBID,
+		selfHostName: "Desktop-B",
+		spaceID:      "space_widget_fix",
+		status: &domain.SyncStatus{
+			Enabled:     true,
+			SpaceID:     "space_widget_fix",
+			HostID:      hostBID,
+			HostName:    "Desktop-B",
+			GroupEpoch:  1,
+			MailboxKind: domain.SyncMailboxRelay,
+			Members:     members,
+			Peers: []domain.SyncPeerProfile{
+				{
+					HostID:         hostAID,
+					HostName:       "Desktop-A",
+					Role:           domain.SyncRoleDesktopAdmin,
+					Online:         true,
+					ConnectEnabled: &connOn,
+					ActiveRuns:     1,
+					MaxConcurrency: 4,
+					ConnectRoutes:  []string{mgrA.LocalBridgeURL()},
+					LastHeartbeat:  time.Now().UTC(),
+				},
+			},
+		},
+	}
+	mgrA.SetSyncCoordinator(coordA)
+	mgrB.SetSyncCoordinator(coordB)
+	schedB.SetSyncCoordinator(coordB)
+	grp := domain.SyncSpaceGroup{SpaceID: "space_widget_fix", Epoch: 1, Members: members}
+	mgrA.SyncSpaceMembers(ctx, grp)
+	mgrB.SyncSpaceMembers(ctx, grp)
+
+	schedAt := time.Now().UTC().Add(30 * time.Minute).Truncate(time.Second)
+	if err := stB.SaveTask(ctx, domain.Task{
+		ID:                  "task_widget_remote_owned",
+		SyncKey:             "local:widget-remote-1",
+		Source:              domain.SourceLocal,
+		Title:               "Remote Owned Widget Task",
+		Status:              domain.StatusInbox,
+		OwnerHostID:         hostAID,
+		OwnerHostName:       "Desktop-A",
+		TargetHostID:        hostAID,
+		RepoPath:            localRepoDir,
+		IsCodeTask:          true,
+		ScheduledDispatchAt: &schedAt,
+		ScheduledDispatch: &domain.DispatchRequest{
+			TaskIDs:         []string{"task_widget_remote_owned"},
+			StationID:       domain.StationClaude,
+			TargetHostID:    hostAID,
+			RepoCanonicalID: "sha256:explicit_sched_repo",
+		},
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveTask widget remote: %v", err)
+	}
+	if err := stB.SaveTask(ctx, domain.Task{
+		ID:         "task_widget_mapped_repo",
+		SyncKey:    "local:widget-mapped-2",
+		Source:     domain.SourceLocal,
+		Title:      "Mapped Repo Preflight Task",
+		Status:     domain.StatusInbox,
+		RepoPath:   localRepoDir,
+		IsCodeTask: true,
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveTask widget mapped: %v", err)
+	}
+	if err := stB.SaveTask(ctx, domain.Task{
+		ID:        "verify_local_B",
+		SyncKey:   "local:shared-release-verify-1",
+		Source:    domain.SourceLocal,
+		Title:     "Existing Local Verify Mirror",
+		Status:    domain.StatusInbox,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveTask verify mirror: %v", err)
+	}
+
+	// === Defect #2: getDesktopWidgetState returns ownerHostId/ownerHostName/targetHostId/scheduledDispatch + syncStatus/selfHostId/selfHostName/peers + invalidates unchanged on peer status change ===
+	wsRaw1, err := svcB.Call(ctx, "getDesktopWidgetState", json.RawMessage(`{"sinceVersion":0,"sinceHolidaysVersion":0}`))
+	if err != nil {
+		t.Fatalf("getDesktopWidgetState initial: %v", err)
+	}
+	ws1Bytes, _ := json.Marshal(wsRaw1)
+	var ws1 struct {
+		Unchanged       bool                     `json:"unchanged"`
+		StateVersion    uint64                   `json:"stateVersion"`
+		HolidaysVersion uint64                   `json:"holidaysVersion"`
+		PeerSig         string                   `json:"peerSig"`
+		SelfHostID      string                   `json:"selfHostId"`
+		SelfHostName    string                   `json:"selfHostName"`
+		SyncStatus      *domain.SyncStatus       `json:"syncStatus"`
+		Peers           []domain.SyncPeerProfile `json:"peers"`
+		Tasks           []struct {
+			ID                string                  `json:"id"`
+			OwnerHostID       string                  `json:"ownerHostId"`
+			OwnerHostName     string                  `json:"ownerHostName"`
+			TargetHostID      string                  `json:"targetHostId"`
+			ScheduledDispatch *domain.DispatchRequest `json:"scheduledDispatch"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(ws1Bytes, &ws1); err != nil {
+		t.Fatalf("unmarshal ws1: %v", err)
+	}
+	if ws1.Unchanged || ws1.SelfHostID != hostBID || ws1.SelfHostName != "Desktop-B" || ws1.SyncStatus == nil || !ws1.SyncStatus.Enabled || len(ws1.Peers) != 1 || ws1.Peers[0].HostID != hostAID {
+		t.Fatalf("Defect #2: missing sync/peer fields in getDesktopWidgetState: %+v", ws1)
+	}
+	if ws1.PeerSig == "" {
+		t.Fatalf("Defect #2: expected non-empty peerSig in getDesktopWidgetState")
+	}
+	foundRemoteTask := false
+	for _, tk := range ws1.Tasks {
+		if tk.ID == "task_widget_remote_owned" {
+			foundRemoteTask = true
+			if tk.OwnerHostID != hostAID || tk.OwnerHostName != "Desktop-A" || tk.TargetHostID != hostAID || tk.ScheduledDispatch == nil || tk.ScheduledDispatch.TargetHostID != hostAID {
+				t.Fatalf("Defect #2: task missing cross-host fields: %+v", tk)
+			}
+		}
+	}
+	if !foundRemoteTask {
+		t.Fatalf("Defect #2: task_widget_remote_owned not returned in getDesktopWidgetState")
+	}
+
+	// Polling again with matching stateVersion + holidaysVersion + sincePeerSig returns unchanged=true.
+	unchangedReq, _ := json.Marshal(map[string]any{
+		"sinceVersion":         ws1.StateVersion,
+		"sinceHolidaysVersion": ws1.HolidaysVersion,
+		"sincePeerSig":         ws1.PeerSig,
+	})
+	wsRaw2, err := svcB.Call(ctx, "getDesktopWidgetState", unchangedReq)
+	if err != nil {
+		t.Fatalf("getDesktopWidgetState unchanged check: %v", err)
+	}
+	if m2 := wsRaw2.(map[string]any); m2["unchanged"] != true {
+		t.Fatalf("Defect #2: expected unchanged=true when state & peerSig match, got %+v", m2)
+	}
+
+	// Flip peer online -> false WITHOUT mutating DB/stateVersion; unchanged MUST be invalidated!
+	coordB.mu.Lock()
+	coordB.status.Peers[0].Online = false
+	coordB.status.Peers[0].ActiveRuns = 0
+	coordB.mu.Unlock()
+
+	wsRaw3, err := svcB.Call(ctx, "getDesktopWidgetState", unchangedReq)
+	if err != nil {
+		t.Fatalf("getDesktopWidgetState after peer offline: %v", err)
+	}
+	m3 := wsRaw3.(map[string]any)
+	if m3["unchanged"] == true {
+		t.Fatalf("Defect #2: expected unchanged invalidated when peer went offline, got %+v", m3)
+	}
+	if m3["peerSig"] == ws1.PeerSig {
+		t.Fatalf("Defect #2: expected peerSig to change when peer went offline: %q", m3["peerSig"])
+	}
+	if peers3, ok := m3["peers"].([]domain.SyncPeerProfile); !ok || len(peers3) != 1 || peers3[0].Online {
+		t.Fatalf("Defect #2: expected refreshed offline peer in response, got %#v", m3["peers"])
+	}
+
+	// Restore peer online for remaining tests.
+	coordB.mu.Lock()
+	coordB.status.Peers[0].Online = true
+	coordB.mu.Unlock()
+
+	// === Defect #3A: openWidgetDispatchPreflight includes ownerHostId, ownerHostName, targetHostId, scheduledDispatch, repoCanonicalId ===
+	pfOpen := svcB.openWidgetDispatchPreflight(ctx, []string{"task_widget_remote_owned", "task_widget_mapped_repo"}, "claude")
+	pfTasks, ok := pfOpen["tasks"].([]map[string]any)
+	if !ok || len(pfTasks) != 2 {
+		t.Fatalf("Defect #3A: expected 2 validTasks in openWidgetDispatchPreflight, got %#v", pfOpen["tasks"])
+	}
+	if pfTasks[0]["ownerHostId"] != hostAID || pfTasks[0]["ownerHostName"] != "Desktop-A" || pfTasks[0]["targetHostId"] != hostAID || pfTasks[0]["repoCanonicalId"] != "sha256:explicit_sched_repo" || pfTasks[0]["scheduledDispatch"] == nil {
+		t.Fatalf("Defect #3A: first task missing preflight cross-host fields: %+v", pfTasks[0])
+	}
+	if pfTasks[1]["repoCanonicalId"] != repoCanonical {
+		t.Fatalf("Defect #3A: second task expected repoCanonicalId=%q resolved from local_repo_mappings, got %+v", repoCanonical, pfTasks[1])
+	}
+
+	// === Defect #3B: submitDesktopWidgetPreflight with scheduleRunAt != "" + remote targetHostId + station NOT ready locally succeeds ===
+	futureISO := time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339)
+	schedPreflightReq, _ := json.Marshal(map[string]any{
+		"taskIds":         []string{"task_widget_mapped_repo"},
+		"stationId":       "remote_only_unready_station",
+		"strategy":        "single",
+		"targetHostId":    "Desktop-A", // test hostName -> hostID normalization too!
+		"repoPath":        localRepoDir,
+		"isCodeTask":      true,
+		"scheduleRunAt":   futureISO,
+	})
+	schedPfRes, err := svcB.Call(ctx, "submitDesktopWidgetPreflight", schedPreflightReq)
+	if err != nil {
+		t.Fatalf("Defect #3B: remote scheduled widget preflight with non-local station failed: %v", err)
+	}
+	schedPfMap := schedPfRes.(map[string]any)
+	if schedPfMap["scheduled"] != true || schedPfMap["remoteHostId"] != hostAID {
+		t.Fatalf("Defect #3B: unexpected remote scheduled preflight response: %+v", schedPfMap)
+	}
+	schedTk, err := stB.GetTask(ctx, "task_widget_mapped_repo")
+	if err != nil || schedTk == nil {
+		t.Fatalf("GetTask after remote schedule: %v", err)
+	}
+	if schedTk.TargetHostID != hostAID || schedTk.ScheduledDispatch == nil || schedTk.ScheduledDispatch.TargetHostID != hostAID || schedTk.ScheduledDispatch.StationID != "remote_only_unready_station" || schedTk.ScheduledDispatch.RepoCanonicalID != repoCanonical {
+		t.Fatalf("Defect #3B: persisted scheduled task mismatch: target=%q sched=%+v", schedTk.TargetHostID, schedTk.ScheduledDispatch)
+	}
+
+	// Local scheduled preflight with non-existent/unready station MUST still be rejected!
+	localUnreadyReq, _ := json.Marshal(map[string]any{
+		"taskIds":       []string{"task_widget_mapped_repo"},
+		"stationId":     "remote_only_unready_station",
+		"strategy":      "single",
+		"targetHostId":  hostBID,
+		"scheduleRunAt": futureISO,
+	})
+	if _, localErr := svcB.Call(ctx, "submitDesktopWidgetPreflight", localUnreadyReq); localErr == nil {
+		t.Fatalf("Defect #3B: expected local scheduled preflight with unready station to fail")
+	}
+
+	// === Defect #4: remote createReleaseDeployTask ensures created.id exists in returned snapshot.tasks ===
+	relNewRes, err := svcB.Call(ctx, "createReleaseDeployTask", json.RawMessage(`{
+		"taskIds":["task_widget_mapped_repo"],
+		"mode":"deploy",
+		"targetHostId":"Desktop-A"
+	}`))
+	if err != nil {
+		t.Fatalf("Defect #4: remote createReleaseDeployTask (new) failed: %v", err)
+	}
+	relNewMap := relNewRes.(map[string]any)
+	createdTask, ok := relNewMap["task"].(*domain.Task)
+	if !ok || createdTask == nil || createdTask.ID != "deploy_new_on_A" {
+		t.Fatalf("Defect #4: expected *domain.Task id=deploy_new_on_A, got %#v", relNewMap["task"])
+	}
+	if createdTask.OwnerHostID != hostAID || createdTask.TargetHostID != hostAID || createdTask.RepoPath != "" || createdTask.WorkspacePath != "" {
+		t.Fatalf("Defect #4: unexpected owner/path fields on upserted remote release task: %+v", createdTask)
+	}
+	relSnap, ok := relNewMap["snapshot"].(domain.Snapshot)
+	if !ok {
+		t.Fatalf("Defect #4: expected domain.Snapshot, got %T", relNewMap["snapshot"])
+	}
+	inSnap := false
+	for _, tk := range relSnap.Tasks {
+		if tk.ID == createdTask.ID {
+			inSnap = true
+			if tk.OwnerHostID != hostAID || tk.TargetHostID != hostAID {
+				t.Fatalf("Defect #4: snapshot task missing remote host metadata: %+v", tk)
+			}
+			break
+		}
+	}
+	if !inSnap {
+		t.Fatalf("Defect #4: created task %q missing from returned snapshot.tasks", createdTask.ID)
+	}
+
+	// SyncKey match case: when local mirror already exists under verify_local_B, returned task.id matches verify_local_B in snapshot!
+	relMirrorRes, err := svcB.Call(ctx, "createReleaseDeployTask", json.RawMessage(`{
+		"taskIds":["task_widget_mapped_repo"],
+		"mode":"verify",
+		"targetHostId":"Desktop-A"
+	}`))
+	if err != nil {
+		t.Fatalf("Defect #4: remote createReleaseDeployTask (syncKey match) failed: %v", err)
+	}
+	relMirrorMap := relMirrorRes.(map[string]any)
+	mirrorTask, ok := relMirrorMap["task"].(*domain.Task)
+	if !ok || mirrorTask == nil || mirrorTask.ID != "verify_local_B" {
+		t.Fatalf("Defect #4: expected syncKey-resolved local id=verify_local_B, got %#v", relMirrorMap["task"])
+	}
+	mirrorSnap := relMirrorMap["snapshot"].(domain.Snapshot)
+	mirrorInSnap := false
+	for _, tk := range mirrorSnap.Tasks {
+		if tk.ID == "verify_local_B" {
+			mirrorInSnap = true
+			break
+		}
+	}
+	if !mirrorInSnap {
+		t.Fatalf("Defect #4: verify_local_B missing from returned snapshot.tasks")
 	}
 }

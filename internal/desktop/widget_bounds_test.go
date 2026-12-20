@@ -3,6 +3,7 @@ package desktop
 import (
 	"testing"
 
+	"github.com/egoist/mygo"
 	"starhelm/internal/domain"
 )
 
@@ -99,5 +100,37 @@ func TestMergeWidgetOptionsPreservesLiveBoundsWhenNonExplicit(t *testing.T) {
 	}, 510)
 	if !explicit.HasBounds || explicit.X != 0 || explicit.Y != 0 || explicit.Width != 520 || explicit.Height != 780 || explicit.DrawerWidth != 520 {
 		t.Fatalf("expected explicit bounds (0,0,520x780,drawer=520) applied, got (%d,%d,%dx%d,has=%v,drawer=%d)", explicit.X, explicit.Y, explicit.Width, explicit.Height, explicit.HasBounds, explicit.DrawerWidth)
+	}
+}
+
+func TestClampWidgetBoundsPreventsTopEdgeEscape(t *testing.T) {
+	primary := mygo.Display{
+		Bounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		WorkArea: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
+	}
+	secondary := mygo.Display{
+		Bounds:   mygo.Rectangle{X: 1920, Y: 100, Width: 1920, Height: 1080},
+		WorkArea: mygo.Rectangle{X: 1920, Y: 140, Width: 1920, Height: 1000},
+	}
+	displays := []mygo.Display{primary, secondary}
+
+	// Dragging partially above the primary monitor top edge (y = -40) must clamp y to a.Y (0).
+	x, y, w, h := clampWidgetBoundsAgainstDisplays(500, -40, 400, 620, true, primary, displays)
+	if x != 500 || y != 0 || w != 400 || h != 620 {
+		t.Fatalf("expected y clamped to 0 on primary monitor, got (%d,%d,%dx%d)", x, y, w, h)
+	}
+
+	// Dragging above secondary monitor work area top edge (a.Y = 140) must clamp y to 140.
+	x2, y2, w2, h2 := clampWidgetBoundsAgainstDisplays(2100, 80, 420, 640, true, primary, displays)
+	if x2 != 2100 || y2 != 140 || w2 != 420 || h2 != 640 {
+		t.Fatalf("expected y clamped to 140 on secondary monitor, got (%d,%d,%dx%d)", x2, y2, w2, h2)
+	}
+}
+
+func TestToggleWidgetCreateMaximizeReturnsImmediatelyWhenQuitting(t *testing.T) {
+	c := NewController()
+	c.quitting.Store(true)
+	if c.ToggleWidgetCreateMaximize() {
+		t.Fatalf("expected ToggleWidgetCreateMaximize to return false immediately when quitting")
 	}
 }

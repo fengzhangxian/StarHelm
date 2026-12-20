@@ -249,23 +249,41 @@ type LocalRepoMapping struct {
 	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
+// SyncPeerStation describes one AI station advertised by a peer host in its profile.
+type SyncPeerStation struct {
+	ID           StationID `json:"id"`
+	Name         string    `json:"name"`
+	Ready        bool      `json:"ready"`
+	DefaultModel string    `json:"defaultModel,omitempty"`
+	SubAgents    []string  `json:"subAgents,omitempty"`
+}
+
+// SyncPeerRepo describes one mapped code repository advertised by a peer host.
+type SyncPeerRepo struct {
+	CanonicalID string `json:"canonicalId"`
+	Name        string `json:"name"`
+}
+
 // SyncPeerProfile is the decrypted hosts/<hostId>/profile.enc summary.
 type SyncPeerProfile struct {
-	HostID              string    `json:"hostId"`
-	HostName            string    `json:"hostName"`
-	Role                string    `json:"role"`
-	Online              bool      `json:"online,omitempty"`
-	ConnectEnabled      *bool     `json:"connectEnabled,omitempty"`
-	ActiveRuns          int       `json:"activeRuns,omitempty"`
-	LastHeartbeat       time.Time `json:"lastHeartbeat"`
-	ConnectRoutes       []string  `json:"connectRoutes,omitempty"`
-	MappedRepos         []string  `json:"mappedRepos,omitempty"`
-	AppVersion          string    `json:"appVersion,omitempty"`
-	UpdateState         string    `json:"updateState,omitempty"`
-	UpdateProgress      int       `json:"updateProgress,omitempty"`
-	UpdateTargetVersion string    `json:"updateTargetVersion,omitempty"`
-	UpdateError         string    `json:"updateError,omitempty"`
-	UpdateUpdatedAt     time.Time `json:"updateUpdatedAt,omitempty"`
+	HostID              string            `json:"hostId"`
+	HostName            string            `json:"hostName"`
+	Role                string            `json:"role"`
+	Online              bool              `json:"online,omitempty"`
+	ConnectEnabled      *bool             `json:"connectEnabled,omitempty"`
+	ActiveRuns          int               `json:"activeRuns,omitempty"`
+	MaxConcurrency      int               `json:"maxConcurrency,omitempty"`
+	LastHeartbeat       time.Time         `json:"lastHeartbeat"`
+	ConnectRoutes       []string          `json:"connectRoutes,omitempty"`
+	MappedRepos         []string          `json:"mappedRepos,omitempty"`
+	ReadyStations       []SyncPeerStation `json:"readyStations,omitempty"`
+	RepoEntries         []SyncPeerRepo    `json:"repoEntries,omitempty"`
+	AppVersion          string            `json:"appVersion,omitempty"`
+	UpdateState         string            `json:"updateState,omitempty"`
+	UpdateProgress      int               `json:"updateProgress,omitempty"`
+	UpdateTargetVersion string            `json:"updateTargetVersion,omitempty"`
+	UpdateError         string            `json:"updateError,omitempty"`
+	UpdateUpdatedAt     time.Time         `json:"updateUpdatedAt,omitempty"`
 }
 
 // RemoteUpdateCommand instructs a target host to trigger self-update via the encrypted sync mailbox channel.

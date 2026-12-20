@@ -31,9 +31,11 @@ import type {
   AutomationRule,
   AutomationRun,
   AutomationTemplate,
+  MobileSpacePeer,
   MobileStationOption,
   RepoEntry,
 } from '../types';
+import { resolvePeerHostName } from '../utils/dispatchHelpers';
 
 export interface AutomationsScreenProps {
   theme: ThemePalette;
@@ -42,6 +44,7 @@ export interface AutomationsScreenProps {
   templates: AutomationTemplate[];
   stations: MobileStationOption[];
   repos: RepoEntry[];
+  spacePeers?: MobileSpacePeer[];
   dingTalkSuggestions: string[];
   online: boolean;
   refreshing: boolean;
@@ -70,6 +73,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
   templates,
   stations,
   repos,
+  spacePeers = [],
   dingTalkSuggestions,
   online,
   refreshing,
@@ -365,6 +369,9 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                   ? theme.ok
                   : theme.text3;
             const stLabel = formatStationLabel(rule.stationId, stationNameMap);
+            const runHostLabel = rule.runOnHostId
+              ? resolvePeerHostName(rule.runOnHostId, spacePeers)
+              : '';
             const cbCount = (rule.callbacks || []).filter(c => c.enabled !== false).length;
             const isBusy = busyRuleId === rule.id;
 
@@ -404,6 +411,17 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                           {rule.model ? ` · ${rule.model}` : ''}
                         </Text>
                       </View>
+                      {runHostLabel ? (
+                        <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                          <Ionicons name="desktop-outline" size={11} color={theme.text3} />
+                          <Text
+                            style={{ color: theme.text2, fontSize: 11, fontWeight: '500', maxWidth: 110 }}
+                            numberOfLines={1}
+                          >
+                            {runHostLabel}
+                          </Text>
+                        </View>
+                      ) : null}
                       {cbCount > 0 && (
                         <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
                           <Ionicons name="notifications-outline" size={11} color={theme.text3} />
@@ -614,6 +632,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
               const stBg = isOk ? theme.okSoft : isErr ? theme.errSoft : theme.accentSoft;
               const stFg = isOk ? theme.ok : isErr ? theme.err : theme.accent;
               const stLbl = isOk ? '已完成' : isErr ? '失败' : '执行中';
+              const runHostLabel = run.hostId ? resolvePeerHostName(run.hostId, spacePeers) : '';
               const cbs = run.callbackResults || [];
 
               return (
@@ -658,6 +677,17 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                           {TRIGGER_REASON_LABEL[run.triggerReason] || run.triggerReason || '手动触发'}
                         </Text>
                       </View>
+                      {runHostLabel ? (
+                        <View style={[styles.metaChip, { backgroundColor: theme.sub }]}>
+                          <Ionicons name="desktop-outline" size={10.5} color={theme.text3} />
+                          <Text
+                            style={{ color: theme.text2, fontSize: 11, maxWidth: 110 }}
+                            numberOfLines={1}
+                          >
+                            {runHostLabel}
+                          </Text>
+                        </View>
+                      ) : null}
                       <Text style={{ color: theme.text3, fontSize: 11.5 }}>
                         {formatAutoTime(run.startedAt)}
                         {run.durationSec ? ` · 耗时 ${run.durationSec}s` : ''}
@@ -837,6 +867,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
         initialRule={editingRule}
         stations={stations}
         repos={repos}
+        spacePeers={spacePeers}
         dingTalkSuggestions={dingTalkSuggestions}
         online={online}
         onClose={() => {

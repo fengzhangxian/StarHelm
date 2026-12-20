@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -538,8 +539,26 @@ func (s *Scheduler) SaveAutomation(ctx context.Context, rule domain.AutomationRu
 	if strings.TrimSpace(rule.SyncKey) == "" {
 		rule.SyncKey = store.ComputeAutomationSyncKey(rule)
 	}
+	rule.RunOnHostID = strings.TrimSpace(rule.RunOnHostID)
+	rule.RepoCanonicalID = strings.TrimSpace(rule.RepoCanonicalID)
+	isRemoteHost := s.isTargetedToOtherHost(rule.RunOnHostID)
 	if rp := strings.TrimSpace(rule.RepoPath); rp != "" {
-		if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+		if isRemoteHost {
+			if info, stErr := os.Stat(rp); stErr == nil && info.IsDir() {
+				if rule.RepoCanonicalID == "" {
+					if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+						rule.RepoCanonicalID = cid
+					}
+				}
+				if rule.RepoCanonicalID != "" {
+					rule.RepoPath = ""
+				}
+			} else if rule.RepoCanonicalID == "" {
+				if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
+					rule.RepoCanonicalID = cid
+				}
+			}
+		} else if cid := s.detectRepoCanonicalID(ctx, rp); cid != "" {
 			rule.RepoCanonicalID = cid
 		}
 	}
@@ -878,8 +897,7 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			continue
 		}
 		if coord := s.activeSyncCoord(); coord != nil {
-			runHost := strings.TrimSpace(rule.RunOnHostID)
-			if runHost != "" && runHost != strings.TrimSpace(coord.SelfHostID()) {
+			if s.isTargetedToOtherHost(rule.RunOnHostID) {
 				continue
 			}
 			leaseName := fmt.Sprintf("auto:%s:%s", ruleSyncKey, slotKey)
@@ -1077,8 +1095,7 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 				continue
 			}
 			if coord != nil {
-				runHost := strings.TrimSpace(rule.RunOnHostID)
-				if runHost != "" && runHost != strings.TrimSpace(coord.SelfHostID()) {
+				if s.isTargetedToOtherHost(rule.RunOnHostID) {
 					continue
 				}
 			}

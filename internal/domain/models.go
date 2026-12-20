@@ -228,6 +228,7 @@ type SourceMedia struct {
 	RemoteCID   string `json:"remoteCid,omitempty"`   // Owning DingTalk conversationId (needed when media comes from a follow-up/context message)
 	RemoteMsgID string `json:"remoteMsgId,omitempty"` // Owning DingTalk messageId (dws requires exact owning messageId to download)
 	LocalPath   string `json:"localPath,omitempty"`   // Cached local file path inside StarHelm Data/tasks/<id>/source_media
+	BlobSHA256  string `json:"blobSha256,omitempty"`  // E2EE Relay/WebDAV blob SHA-256 for seamless cross-device hydration
 	PreviewURL  string `json:"previewUrl,omitempty"`  // Bounded data: URI populated on demand for image thumbnails/lightbox
 	Inline      bool   `json:"inline,omitempty"`      // True when embedded directly inside description/comment text (do not duplicate in attachment shelf)
 }
@@ -416,10 +417,12 @@ type Task struct {
 	SplitReadyPrompted bool               `json:"splitReadyPrompted,omitempty"`
 
 	// Hydrated views (loaded alongside Task for UI snapshots)
-	Steps            []StepEvent `json:"steps,omitempty"`
+	Steps            []StepEvent  `json:"steps,omitempty"`
 	Attachments      []Attachment `json:"attachments,omitempty"`
 	ActiveCheckpoint *Checkpoint  `json:"activeCheckpoint,omitempty"`
 	LiveScreen       string       `json:"liveScreen,omitempty"`
+	ScreenBlobSHA256 string       `json:"screenBlobSha256,omitempty"` // E2EE gzipped terminal screen blob SHA-256 for cross-device viewing
+	StepsBlobSHA256  string       `json:"stepsBlobSha256,omitempty"`  // E2EE gzipped execution steps blob SHA-256 for cross-device stream view
 
 	LastSyncedAt    *time.Time      `json:"lastSyncedAt,omitempty"`
 	CompletedAt     *time.Time      `json:"completedAt,omitempty"`

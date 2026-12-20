@@ -1095,7 +1095,13 @@ func (s *Scheduler) GlobalSearch(ctx context.Context, query string, limit int) (
 	// so multi-term queries never miss hits when the first term is only in title/desc and another is in logs!
 	logHitsByTask := map[string][]string{}
 	maxLogTerms := min(len(terms), 4)
-	if maxLogTerms == 1 {
+	if ms, ok := any(s.store).(interface {
+		SearchTaskLogsMulti(ctx context.Context, terms []string, limit int) (map[string][]string, error)
+	}); ok {
+		if m, sErr := ms.SearchTaskLogsMulti(ctx, terms[:maxLogTerms], 240); sErr == nil && len(m) > 0 {
+			logHitsByTask = m
+		}
+	} else if maxLogTerms == 1 {
 		if m, sErr := s.store.SearchTaskLogs(ctx, terms[0], 240); sErr == nil && len(m) > 0 {
 			logHitsByTask = m
 		}

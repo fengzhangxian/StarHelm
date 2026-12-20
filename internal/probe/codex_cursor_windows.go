@@ -5,7 +5,6 @@ package probe
 import (
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -31,7 +30,7 @@ func ResolveCodexDesktopCLI() (cliPath string, desktopReady bool, desktopPath st
 			codexPkgs = append(codexPkgs, name)
 		}
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(codexPkgs)))
+	sortVersionsDesc(codexPkgs)
 	for _, pkgName := range codexPkgs {
 		sk, err := registry.OpenKey(k, pkgName, registry.QUERY_VALUE)
 		if err != nil {
@@ -87,7 +86,7 @@ func ResolveCursorAgentCLI() (effectivePath string, desktopReady bool, desktopPa
 					verDirs = append(verDirs, name)
 				}
 			}
-			sort.Sort(sort.Reverse(sort.StringSlice(verDirs)))
+			sortVersionsDesc(verDirs)
 			for _, v := range verDirs {
 				dir := filepath.Join(versRoot, v)
 				nodeExe := filepath.Join(dir, "node.exe")

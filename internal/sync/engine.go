@@ -54,11 +54,17 @@ const (
 	fullHostDiscoverInterval     = 90 * time.Second
 	maxOpsPerSnapshotPart        = 1500
 	sameKeyEpochLookback         = 32
-	maxAttachmentBlobUploadBytes = 20 * 1024 * 1024
-	pullChunkWorkers             = 6
-	snapshotUploadWorkers        = 4
-	mailboxDeleteWorkers         = 6
-	coalescedApplyBatchLimit     = 2000
+	maxAttachmentBlobUploadBytes  = 20 * 1024 * 1024
+	maxSourceMediaBlobUploadBytes = 20 * 1024 * 1024
+	maxTaskBlobUploadBytes        = 10 * 1024 * 1024
+	maxUploadedBlobsCache         = 4096
+	blobUploadWorkers             = 4
+	taskBlobBackfillWorkers       = 4
+	maxTaskBlobBackfillPerCycle   = 24
+	pullChunkWorkers              = 6
+	snapshotUploadWorkers         = 4
+	mailboxDeleteWorkers          = 6
+	coalescedApplyBatchLimit      = 2000
 )
 
 var chunkGzipWriterPool = sync.Pool{
@@ -80,9 +86,10 @@ type EngineOptions struct {
 	OnDualRunConflict      func(ctx context.Context, res DualRunResolution)
 	OnRemoteChanges        func(ctx context.Context, summary store.RemoteSyncChangeSummary)
 	OnRemoteUpdateCommand  func(ctx context.Context, cmd domain.RemoteUpdateCommand)
-	LocalRoutesProvider    func() []string
-	ConnectEnabledProvider func() bool
-	MailboxFactory         func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
+	LocalRoutesProvider      func() []string
+	ConnectEnabledProvider   func() bool
+	HostCapabilitiesProvider func() (maxConcurrency int, stations []domain.SyncPeerStation)
+	MailboxFactory           func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
 	NowFunc                func() time.Time
 }
 
@@ -96,6 +103,8 @@ type OpChunkEnvelope struct {
 	Epoch         int             `json:"epoch"`
 	HostID        string          `json:"hostId"`
 	CreatedAt     time.Time       `json:"createdAt"`
+	PartIndex     int             `json:"partIndex,omitempty"`
+	TotalParts    int             `json:"totalParts,omitempty"`
 	Ops           []domain.SyncOp `json:"ops"`
 }
 
@@ -214,9 +223,10 @@ type Engine struct {
 	onDualRunConflict      func(ctx context.Context, res DualRunResolution)
 	onRemoteChanges        func(ctx context.Context, summary store.RemoteSyncChangeSummary)
 	onRemoteUpdateCommand  func(ctx context.Context, cmd domain.RemoteUpdateCommand)
-	localRoutesProvider    func() []string
-	connectEnabledProvider func() bool
-	mailboxFactory         func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
+	localRoutesProvider      func() []string
+	connectEnabledProvider   func() bool
+	hostCapabilitiesProvider func() (maxConcurrency int, stations []domain.SyncPeerStation)
+	mailboxFactory           func(cfg domain.SyncConfig, spaceID string, signerPriv ed25519.PrivateKey) (mailbox.SyncMailbox, error)
 	nowFn             func() time.Time
 
 	mu               sync.RWMutex
@@ -255,8 +265,9 @@ type Engine struct {
 	uploadedBlobsSeeded    bool
 	uploadedBlobRetryAfter map[string]time.Time
 	lastHotPushedOpID      string
-	blobUploadInFlight     atomic.Bool
-	blobGCInFlight         atomic.Bool
+	blobUploadInFlight       atomic.Bool
+	taskBlobBackfillInFlight atomic.Bool
+	blobGCInFlight           atomic.Bool
 	uploadRunning          atomic.Bool
 	uploadDirty            atomic.Bool
 	syncRunning            atomic.Bool
@@ -317,9 +328,10 @@ func NewEngine(opts EngineOptions) *Engine {
 		onDualRunConflict:      opts.OnDualRunConflict,
 		onRemoteChanges:        opts.OnRemoteChanges,
 		onRemoteUpdateCommand:  opts.OnRemoteUpdateCommand,
-		localRoutesProvider:    opts.LocalRoutesProvider,
-		connectEnabledProvider: opts.ConnectEnabledProvider,
-		mailboxFactory:         opts.MailboxFactory,
+		localRoutesProvider:      opts.LocalRoutesProvider,
+		connectEnabledProvider:   opts.ConnectEnabledProvider,
+		hostCapabilitiesProvider: opts.HostCapabilitiesProvider,
+		mailboxFactory:           opts.MailboxFactory,
 		nowFn:                  nowFn,
 		state:                  "disabled",
 		activityMode:           "active",
@@ -374,6 +386,14 @@ func (e *Engine) SetActivityMode(mode string) {
 func (e *Engine) SetHotSyncActive(active bool) {
 	e.mu.Lock()
 	e.hotSyncActive = active
+	e.mu.Unlock()
+}
+
+// SetHostCapabilitiesProvider configures a callback returning this host's max concurrency
+// and station readiness snapshot to advertise in hosts/<hostId>/profile.enc.
+func (e *Engine) SetHostCapabilitiesProvider(fn func() (int, []domain.SyncPeerStation)) {
+	e.mu.Lock()
+	e.hostCapabilitiesProvider = fn
 	e.mu.Unlock()
 }
 
@@ -2591,6 +2611,7 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 		return err
 	}
 	e.triggerAsyncAttachmentBlobUpload(ctx)
+	e.triggerAsyncTaskBlobBackfill(ctx)
 	_ = e.publishProfileThrottled(ctx, false)
 
 	// 4. Pull & merge remote hosts' snapshots and incremental op chunks.
@@ -2855,10 +2876,19 @@ func (e *Engine) fetchGroupFrom(ctx context.Context, mb mailbox.SyncMailbox) (*d
 	return &g, etag, nil
 }
 
-func snapshotGenerationKey(objKey string) string {
+func parseSnapshotKey(objKey string) (genKey string, partIdx int, totalParts int, hasTotal bool) {
 	base := strings.TrimSuffix(objKey, ".enc")
 	if idx := strings.LastIndex(base, "_p"); idx > 0 {
 		suffix := base[idx+2:]
+		if ofIdx := strings.Index(suffix, "of"); ofIdx > 0 {
+			pStr := suffix[:ofIdx]
+			tStr := suffix[ofIdx+2:]
+			pVal, pErr := strconv.Atoi(pStr)
+			tVal, tErr := strconv.Atoi(tStr)
+			if pErr == nil && tErr == nil && pVal >= 0 && tVal > 0 && pVal < tVal {
+				return base[:idx], pVal, tVal, true
+			}
+		}
 		allDigits := len(suffix) > 0
 		for i := 0; i < len(suffix); i++ {
 			if suffix[i] < '0' || suffix[i] > '9' {
@@ -2867,10 +2897,94 @@ func snapshotGenerationKey(objKey string) string {
 			}
 		}
 		if allDigits {
-			return base[:idx]
+			pVal, _ := strconv.Atoi(suffix)
+			return base[:idx], pVal, 0, false
 		}
 	}
-	return base
+	return base, 0, 1, false
+}
+
+func snapshotGenerationKey(objKey string) string {
+	gen, _, _, _ := parseSnapshotKey(objKey)
+	return gen
+}
+
+// selectLatestCompleteSnapshotGen groups snapshot keys by generation, discards incomplete multi-part
+// generations (where keys encode `_pNNNofMMM` and any part `0..MMM-1` is missing), and returns the
+// newest complete generation key, its ordered part keys, and the canonical latest key.
+// Legacy keys without `ofMMM` (single-part `snap_<hlc>.enc` or legacy `_p000.enc`) are treated as complete.
+func selectLatestCompleteSnapshotGen(snapKeys []string) (latestGen string, latestParts []string, latestKey string) {
+	if len(snapKeys) == 0 {
+		return "", nil, ""
+	}
+	type partInfo struct {
+		key        string
+		partIdx    int
+		totalParts int
+		hasTotal   bool
+	}
+	byGen := make(map[string][]partInfo)
+	var genOrder []string
+	for _, sk := range snapKeys {
+		gen, pIdx, tot, hasTot := parseSnapshotKey(sk)
+		if _, exists := byGen[gen]; !exists {
+			genOrder = append(genOrder, gen)
+		}
+		byGen[gen] = append(byGen[gen], partInfo{
+			key:        sk,
+			partIdx:    pIdx,
+			totalParts: tot,
+			hasTotal:   hasTot,
+		})
+	}
+	sort.Strings(genOrder)
+	for i := len(genOrder) - 1; i >= 0; i-- {
+		gen := genOrder[i]
+		items := byGen[gen]
+		hasDeclaredTotal := false
+		expectedTotal := 0
+		consistent := true
+		present := make(map[int]bool, len(items))
+		for _, it := range items {
+			if it.hasTotal {
+				hasDeclaredTotal = true
+				if expectedTotal == 0 {
+					expectedTotal = it.totalParts
+				} else if it.totalParts != expectedTotal {
+					consistent = false
+					break
+				}
+				present[it.partIdx] = true
+			}
+		}
+		if hasDeclaredTotal {
+			if !consistent || expectedTotal <= 0 || len(present) != expectedTotal {
+				continue
+			}
+			complete := true
+			for p := 0; p < expectedTotal; p++ {
+				if !present[p] {
+					complete = false
+					break
+				}
+			}
+			if !complete {
+				continue
+			}
+		}
+		sort.Slice(items, func(a, b int) bool {
+			if items[a].partIdx != items[b].partIdx {
+				return items[a].partIdx < items[b].partIdx
+			}
+			return items[a].key < items[b].key
+		})
+		parts := make([]string, len(items))
+		for j, it := range items {
+			parts[j] = it.key
+		}
+		return gen, parts, parts[len(parts)-1]
+	}
+	return "", nil, ""
 }
 
 func extractSnapshotTimeMs(snapKey string) (int64, bool) {
@@ -3103,19 +3217,15 @@ func (e *Engine) applyPeerHostChunks(
 	snapOK := true
 	opsOK := true
 
-	// Apply ALL parts of the latest snapshot generation if newer than cursor.LastSnapshot.
+	// Apply ALL parts of the latest COMPLETE snapshot generation if newer than cursor.LastSnapshot.
 	freshJoin := cursor.LastChunk == ""
 	sort.Strings(snapKeys)
-	if len(snapKeys) > 0 {
-		latestSnap := snapKeys[len(snapKeys)-1]
-		latestGen := snapshotGenerationKey(latestSnap)
-		if latestSnap > cursor.LastSnapshot {
-			var latestGenParts []string
-			for _, sk := range snapKeys {
-				if snapshotGenerationKey(sk) == latestGen {
-					latestGenParts = append(latestGenParts, sk)
-				}
-			}
+	if latestGen, latestGenParts, latestSnap := selectLatestCompleteSnapshotGen(snapKeys); latestGen != "" {
+		cursorSnapGen := ""
+		if cursor.LastSnapshot != "" {
+			cursorSnapGen = snapshotGenerationKey(cursor.LastSnapshot)
+		}
+		if latestGen > cursorSnapGen {
 			snapResults := e.fetchChunksParallel(ctx, mb, spaceID, epoch, hid, latestGenParts, opsKey, pullChunkWorkers)
 			chunkSummary, ok, fatalErr := e.applyFetchedChunksInOrder(ctx, hid, latestGenParts, snapResults, true, nil)
 			totalSummary.Merge(chunkSummary)
@@ -3603,13 +3713,8 @@ func (e *Engine) collectAllRemoteOps(ctx context.Context, mb mailbox.SyncMailbox
 	for hid, hk := range byHost {
 		sort.Strings(hk.snaps)
 		var keysToRead []string
-		if len(hk.snaps) > 0 {
-			latestGen := snapshotGenerationKey(hk.snaps[len(hk.snaps)-1])
-			for _, sk := range hk.snaps {
-				if snapshotGenerationKey(sk) == latestGen {
-					keysToRead = append(keysToRead, sk)
-				}
-			}
+		if _, latestParts, _ := selectLatestCompleteSnapshotGen(hk.snaps); len(latestParts) > 0 {
+			keysToRead = append(keysToRead, latestParts...)
 		}
 		sort.Strings(hk.ops)
 		keysToRead = append(keysToRead, hk.ops...)
@@ -3800,7 +3905,7 @@ func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isComp
 	e.mu.RUnlock()
 
 	hlc := clk.Next()
-	putPart := func(pCtx context.Context, objKey string, partOps []domain.SyncOp) error {
+	putPart := func(pCtx context.Context, objKey string, partOps []domain.SyncOp, partIdx, totalParts int) error {
 		env := OpChunkEnvelope{
 			ProtocolMajor: domain.SyncProtocolMajor,
 			ProtocolMinor: domain.SyncProtocolMinor,
@@ -3809,6 +3914,8 @@ func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isComp
 			Epoch:         meta.GroupEpoch,
 			HostID:        hostID,
 			CreatedAt:     e.nowFn().UTC(),
+			PartIndex:     partIdx,
+			TotalParts:    totalParts,
 			Ops:           partOps,
 		}
 		ct, err := e.encryptChunkWithAEAD(sub.OpsAEAD, sub.OpsKey, meta.SpaceID, meta.GroupEpoch, hostID, objKey, env)
@@ -3824,21 +3931,24 @@ func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isComp
 	}
 
 	if len(ops) <= maxOpsPerSnapshotPart {
-		return putPart(ctx, fmt.Sprintf("hosts/%s/snapshots/snap_%s.enc", hostID, hlc), ops)
+		return putPart(ctx, fmt.Sprintf("hosts/%s/snapshots/snap_%s.enc", hostID, hlc), ops, 0, 1)
 	}
 	type snapPart struct {
-		objKey string
-		ops    []domain.SyncOp
+		objKey  string
+		partIdx int
+		ops     []domain.SyncOp
 	}
-	var parts []snapPart
+	totalParts := (len(ops) + maxOpsPerSnapshotPart - 1) / maxOpsPerSnapshotPart
+	parts := make([]snapPart, 0, totalParts)
 	for start, partIdx := 0, 0; start < len(ops); start, partIdx = start+maxOpsPerSnapshotPart, partIdx+1 {
 		end := start + maxOpsPerSnapshotPart
 		if end > len(ops) {
 			end = len(ops)
 		}
 		parts = append(parts, snapPart{
-			objKey: fmt.Sprintf("hosts/%s/snapshots/snap_%s_p%03d.enc", hostID, hlc, partIdx),
-			ops:    ops[start:end],
+			objKey:  fmt.Sprintf("hosts/%s/snapshots/snap_%s_p%03dof%03d.enc", hostID, hlc, partIdx, totalParts),
+			partIdx: partIdx,
+			ops:     ops[start:end],
 		})
 	}
 	wCtx, cancel := context.WithCancel(ctx)
@@ -3850,6 +3960,8 @@ func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isComp
 	var nextIdx atomic.Int64
 	var errOnce sync.Once
 	var firstErr error
+	var uploadedMu sync.Mutex
+	var attemptedKeys []string
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
@@ -3860,7 +3972,10 @@ func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isComp
 				if idx >= len(parts) || wCtx.Err() != nil {
 					return
 				}
-				if err := putPart(wCtx, parts[idx].objKey, parts[idx].ops); err != nil {
+				uploadedMu.Lock()
+				attemptedKeys = append(attemptedKeys, parts[idx].objKey)
+				uploadedMu.Unlock()
+				if err := putPart(wCtx, parts[idx].objKey, parts[idx].ops, parts[idx].partIdx, totalParts); err != nil {
 					errOnce.Do(func() {
 						firstErr = err
 						cancel()
@@ -3871,6 +3986,11 @@ func (e *Engine) uploadSnapshot(ctx context.Context, ops []domain.SyncOp, isComp
 		}()
 	}
 	wg.Wait()
+	if firstErr != nil && len(attemptedKeys) > 0 {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		deleteKeysParallel(cleanCtx, mb, attemptedKeys, mailboxDeleteWorkers)
+		cleanCancel()
+	}
 	return firstErr
 }
 
@@ -3915,7 +4035,12 @@ func (e *Engine) compactWithPolicy(ctx context.Context, pruneOld bool, emergency
 			var keysToDelete []string
 			for _, o := range objs {
 				if strings.Contains(o.Key, "/ops/") {
-					isOld := !o.ModTime.IsZero() && o.ModTime.Before(opCutoff)
+					var isOld bool
+					if !o.ModTime.IsZero() {
+						isOld = o.ModTime.Before(opCutoff)
+					} else if opMs, ok := extractOpChunkTimeMs(o.Key); ok {
+						isOld = opMs < opCutoff.UnixMilli()
+					}
 					if !isOld && emergency {
 						if opMs, ok := extractOpChunkTimeMs(o.Key); ok && opMs < opCutoff.UnixMilli() {
 							isOld = true
@@ -3944,7 +4069,13 @@ func (e *Engine) compactWithPolicy(ctx context.Context, pruneOld bool, emergency
 				allOld := len(parts) > 0
 				if !emergency {
 					for _, p := range parts {
-						if p.ModTime.IsZero() || !p.ModTime.Before(snapCutoff) {
+						var partOld bool
+						if !p.ModTime.IsZero() {
+							partOld = p.ModTime.Before(snapCutoff)
+						} else if snapMs, ok := extractSnapshotTimeMs(p.Key); ok {
+							partOld = snapMs < snapCutoff.UnixMilli()
+						}
+						if !partOld {
 							allOld = false
 							break
 						}
@@ -3993,15 +4124,41 @@ func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
 		if op.ValueJSON == "" {
 			continue
 		}
+		if op.EntityType == "task" {
+			switch op.Field {
+			case "screen_blob_sha256", "steps_blob_sha256":
+				var h string
+				if json.Unmarshal([]byte(op.ValueJSON), &h) == nil {
+					if nh := strings.ToLower(strings.TrimSpace(h)); isValidHex64(nh) {
+						referenced[nh] = true
+					}
+				}
+				continue
+			case "source_media":
+				var media []struct {
+					BlobSHA256 string `json:"blobSha256"`
+				}
+				if json.Unmarshal([]byte(op.ValueJSON), &media) == nil {
+					for _, m := range media {
+						if nh := strings.ToLower(strings.TrimSpace(m.BlobSHA256)); isValidHex64(nh) {
+							referenced[nh] = true
+						}
+					}
+				}
+				continue
+			}
+		}
 		if op.EntityType != "blob_ref" && op.EntityType != "run" && op.EntityType != "chat" &&
 			!strings.Contains(op.ValueJSON, "Sha256") && !strings.Contains(op.ValueJSON, "blobHash") {
 			continue
 		}
 		var ref struct {
-			DeltaBlobSHA256 string `json:"deltaBlobSha256"`
-			BlobSHA256      string `json:"blobSha256"`
-			BlobHash        string `json:"blobHash"`
-			Attachments     []struct {
+			DeltaBlobSHA256  string `json:"deltaBlobSha256"`
+			BlobSHA256       string `json:"blobSha256"`
+			BlobHash         string `json:"blobHash"`
+			ScreenBlobSHA256 string `json:"screenBlobSha256"`
+			StepsBlobSHA256  string `json:"stepsBlobSha256"`
+			Attachments      []struct {
 				BlobSHA256 string `json:"blobSha256"`
 			} `json:"attachments"`
 		}
@@ -4013,6 +4170,12 @@ func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
 				referenced[h] = true
 			}
 			if h := strings.ToLower(strings.TrimSpace(ref.BlobHash)); h != "" {
+				referenced[h] = true
+			}
+			if h := strings.ToLower(strings.TrimSpace(ref.ScreenBlobSHA256)); h != "" {
+				referenced[h] = true
+			}
+			if h := strings.ToLower(strings.TrimSpace(ref.StepsBlobSHA256)); h != "" {
 				referenced[h] = true
 			}
 			for _, att := range ref.Attachments {
@@ -4075,7 +4238,9 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 		gcCancel()
 		close(renewStop)
 		renewWG.Wait()
-		_ = e.ReleaseLease(ctx, tok)
+		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer relCancel()
+		_ = e.ReleaseLease(relCtx, tok)
 	}()
 
 	e.mu.RLock()
@@ -4151,16 +4316,11 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 		sKeys := snapsByHost[hid]
 		sort.Strings(sKeys)
 		var latestSnapMs int64
-		if len(sKeys) > 0 {
-			latestSnap := sKeys[len(sKeys)-1]
-			latestGen := snapshotGenerationKey(latestSnap)
+		if _, latestParts, latestSnap := selectLatestCompleteSnapshotGen(sKeys); len(latestParts) > 0 {
 			if ms, ok := extractSnapshotTimeMs(latestSnap); ok {
 				latestSnapMs = ms
 			}
-			for _, snapKey := range sKeys {
-				if snapshotGenerationKey(snapKey) != latestGen {
-					continue
-				}
+			for _, snapKey := range latestParts {
 				fetchItems = append(fetchItems, gcFetchItem{hostID: hid, key: snapKey, isSnap: true})
 			}
 		}
@@ -4544,6 +4704,7 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	hostID := e.hostID
 	hostName := e.hostName
 	routesFn := e.localRoutesProvider
+	capsFn := e.hostCapabilitiesProvider
 	lastProfAt := e.lastProfileAt
 	lastProfSig := e.lastProfileSig
 	updateState := e.selfUpdateState
@@ -4562,9 +4723,34 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 		}
 	}
 	var mappedRepos []string
+	var repoEntries []domain.SyncPeerRepo
+	var repoSigs []string
 	if mps, err := e.store.ListLocalRepoMappings(ctx); err == nil {
 		for _, mp := range mps {
 			mappedRepos = append(mappedRepos, mp.RepoName)
+			cid := strings.TrimSpace(mp.RepoCanonicalID)
+			name := strings.TrimSpace(mp.RepoName)
+			if cid != "" || name != "" {
+				repoEntries = append(repoEntries, domain.SyncPeerRepo{
+					CanonicalID: cid,
+					Name:        name,
+				})
+				repoSigs = append(repoSigs, cid+"="+name)
+			}
+		}
+	}
+	var maxConcurrency int
+	var readyStations []domain.SyncPeerStation
+	var stationSigs []string
+	if capsFn != nil {
+		maxConcurrency, readyStations = capsFn()
+		for _, st := range readyStations {
+			rFlag := "0"
+			if st.Ready {
+				rFlag = "1"
+			}
+			stationSigs = append(stationSigs, fmt.Sprintf("%s:%s:%s:%s:%s",
+				string(st.ID), rFlag, st.Name, st.DefaultModel, strings.Join(st.SubAgents, "/")))
 		}
 	}
 	var connectRoutes []string
@@ -4585,9 +4771,10 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 			connSig = "0"
 		}
 	}
-	sig := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%d|%s|%s",
-		hostName, activeRuns, connSig,
-		strings.Join(mappedRepos, ","), strings.Join(connectRoutes, ","),
+	sig := fmt.Sprintf("%s|%d|%d|%s|%s|%s|%s|%s|%s|%d|%s|%s",
+		hostName, activeRuns, maxConcurrency, connSig,
+		strings.Join(mappedRepos, ","), strings.Join(repoSigs, ","),
+		strings.Join(stationSigs, ","), strings.Join(connectRoutes, ","),
 		updateState, updateProgress, updateTargetVer, updateErr)
 	now := e.nowFn().UTC()
 	if !force && sig == lastProfSig && !lastProfAt.IsZero() && now.Sub(lastProfAt) < profilePublishMinGap {
@@ -4600,8 +4787,11 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 		Online:              true,
 		ConnectEnabled:      connectEnabledPtr,
 		ActiveRuns:          activeRuns,
+		MaxConcurrency:      maxConcurrency,
 		LastHeartbeat:       now,
 		MappedRepos:         mappedRepos,
+		ReadyStations:       readyStations,
+		RepoEntries:         repoEntries,
 		ConnectRoutes:       connectRoutes,
 		AppVersion:          buildinfo.Version,
 		UpdateState:         updateState,
@@ -4960,6 +5150,68 @@ func decryptRawAESGCM(key, aad, ct []byte) ([]byte, error) {
 	return decryptRawAESGCMWithAEAD(nil, key, aad, ct)
 }
 
+func (e *Engine) markBlobUploadedLocked(sha256Hex string) {
+	if e.uploadedBlobs == nil {
+		e.uploadedBlobs = make(map[string]bool)
+	}
+	if len(e.uploadedBlobs) >= maxUploadedBlobsCache {
+		e.uploadedBlobs = make(map[string]bool, 256)
+	}
+	e.uploadedBlobs[sha256Hex] = true
+	delete(e.uploadedBlobRetryAfter, sha256Hex)
+}
+
+func (e *Engine) markBlobRetryAfterLocked(sha256Hex string, until time.Time) {
+	if e.uploadedBlobRetryAfter == nil {
+		e.uploadedBlobRetryAfter = make(map[string]time.Time)
+	}
+	if len(e.uploadedBlobRetryAfter) >= maxUploadedBlobsCache {
+		now := e.nowFn()
+		for k, exp := range e.uploadedBlobRetryAfter {
+			if !now.Before(exp) {
+				delete(e.uploadedBlobRetryAfter, k)
+			}
+		}
+		if len(e.uploadedBlobRetryAfter) >= maxUploadedBlobsCache {
+			e.uploadedBlobRetryAfter = make(map[string]time.Time, 64)
+		}
+	}
+	e.uploadedBlobRetryAfter[sha256Hex] = until
+}
+
+// UploadBlobBytes computes the SHA-256 digest of plain, encrypts & uploads it to blobs/<sha256>.enc,
+// and returns the lowercase hex digest.
+func (e *Engine) UploadBlobBytes(ctx context.Context, plain []byte) (string, error) {
+	sum := sha256.Sum256(plain)
+	shaHex := hex.EncodeToString(sum[:])
+	if err := e.UploadBlob(ctx, shaHex, plain); err != nil {
+		return "", err
+	}
+	return shaHex, nil
+}
+
+// DownloadBlobBytes downloads, decrypts, and verifies blobs/<sha256Hex>.enc.
+func (e *Engine) DownloadBlobBytes(ctx context.Context, sha256Hex string) ([]byte, error) {
+	return e.DownloadBlob(ctx, sha256Hex)
+}
+
+func gzipCompressBytes(plain []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gz := chunkGzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(&buf)
+	_, wErr := gz.Write(plain)
+	cErr := gz.Close()
+	gz.Reset(io.Discard)
+	chunkGzipWriterPool.Put(gz)
+	if wErr != nil {
+		return nil, wErr
+	}
+	if cErr != nil {
+		return nil, cErr
+	}
+	return buf.Bytes(), nil
+}
+
 // UploadBlob encrypts plaintext bytes with subkeys.BlobKey (AES-256-GCM, AAD = spaceID|blob|sha256Hex)
 // and stores the ciphertext at blobs/<sha256Hex>.enc.
 func (e *Engine) UploadBlob(ctx context.Context, sha256Hex string, plain []byte) error {
@@ -4998,11 +5250,7 @@ func (e *Engine) UploadBlob(ctx context.Context, sha256Hex string, plain []byte)
 		}
 	}
 	e.mu.Lock()
-	if e.uploadedBlobs == nil {
-		e.uploadedBlobs = make(map[string]bool)
-	}
-	e.uploadedBlobs[sha256Hex] = true
-	delete(e.uploadedBlobRetryAfter, sha256Hex)
+	e.markBlobUploadedLocked(sha256Hex)
 	e.mu.Unlock()
 	return nil
 }
@@ -5201,6 +5449,9 @@ func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
 					e.uploadedBlobs = make(map[string]bool)
 				}
 				for _, b := range existing {
+					if len(e.uploadedBlobs) >= maxUploadedBlobsCache {
+						break
+					}
 					bh := strings.ToLower(strings.TrimSuffix(filepath.Base(b.Key), ".enc"))
 					if isValidHex64(bh) {
 						e.uploadedBlobs[bh] = true
@@ -5210,36 +5461,357 @@ func (e *Engine) triggerAsyncAttachmentBlobUpload(ctx context.Context) {
 				e.mu.Unlock()
 			}
 		}
-		for _, att := range items {
-			if e.closed.Load() {
-				return
-			}
-			h := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
-			e.mu.RLock()
-			already := e.uploadedBlobs[h]
-			e.mu.RUnlock()
-			if already {
-				continue
-			}
-			info, sErr := os.Stat(att.StoredPath)
-			if sErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxAttachmentBlobUploadBytes {
-				continue
-			}
-			plain, rErr := os.ReadFile(att.StoredPath)
-			if rErr != nil || int64(len(plain)) > maxAttachmentBlobUploadBytes {
-				continue
-			}
-			// Best-effort upload; errors back off per hash for 5m so failed blobs never hammer the mailbox.
-			if uErr := e.UploadBlob(bgCtx, h, plain); uErr != nil {
-				e.mu.Lock()
-				if e.uploadedBlobRetryAfter == nil {
-					e.uploadedBlobRetryAfter = make(map[string]time.Time)
+		workers := blobUploadWorkers
+		if workers > len(items) {
+			workers = len(items)
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(items) || e.closed.Load() || bgCtx.Err() != nil {
+						return
+					}
+					att := items[idx]
+					h := strings.ToLower(strings.TrimSpace(att.BlobSHA256))
+					e.mu.RLock()
+					already := e.uploadedBlobs[h]
+					e.mu.RUnlock()
+					if already {
+						continue
+					}
+					info, sErr := os.Stat(att.StoredPath)
+					if sErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxAttachmentBlobUploadBytes {
+						continue
+					}
+					plain, rErr := os.ReadFile(att.StoredPath)
+					if rErr != nil || int64(len(plain)) > maxAttachmentBlobUploadBytes {
+						continue
+					}
+					// Best-effort upload; errors back off per hash for 5m so failed blobs never hammer the mailbox.
+					if uErr := e.UploadBlob(bgCtx, h, plain); uErr != nil {
+						e.mu.Lock()
+						e.markBlobRetryAfterLocked(h, e.nowFn().Add(5*time.Minute))
+						e.mu.Unlock()
+					}
 				}
-				e.uploadedBlobRetryAfter[h] = e.nowFn().Add(5 * time.Minute)
-				e.mu.Unlock()
+			}()
+		}
+		wg.Wait()
+	}(pending, !seeded)
+}
+
+func isBackfillEligibleTaskStatus(st domain.TaskStatus) bool {
+	switch st {
+	case domain.StatusRunning, domain.StatusNeedsMe, domain.StatusReview,
+		domain.StatusPaused, domain.StatusDone, domain.StatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) triggerAsyncTaskBlobBackfill(ctx context.Context) {
+	if e.store == nil || e.closed.Load() {
+		return
+	}
+	if !e.taskBlobBackfillInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	e.mu.RLock()
+	enabled := e.enabled && e.mb != nil && e.meta != nil && e.subkeys != nil
+	e.mu.RUnlock()
+	if !enabled {
+		e.taskBlobBackfillInFlight.Store(false)
+		return
+	}
+	go func() {
+		defer e.taskBlobBackfillInFlight.Store(false)
+		bgCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 2*time.Minute)
+		defer cancel()
+		_ = e.BackfillTaskBlobs(bgCtx)
+	}()
+}
+
+// BackfillTaskBlobs scans local tasks and best-effort uploads missing SourceMedia file blobs,
+// gzipped terminal screen blobs (ScreenBlobSHA256), and gzipped execution steps blobs (StepsBlobSHA256),
+// and backfills OwnerHostID/OwnerHostName on pre-existing local non-inbox tasks with local execution artifacts,
+// persisting changes via UpdateTaskQuiet so CRDT sync distributes them cross-device.
+// Bounded to 4 concurrent workers, 10MB per compressed screen/steps blob, 20MB per SourceMedia file,
+// and capped per cycle to avoid flooding the mailbox.
+func (e *Engine) BackfillTaskBlobs(ctx context.Context) int {
+	if e.store == nil || e.closed.Load() {
+		return 0
+	}
+	e.mu.RLock()
+	enabled := e.enabled && e.mb != nil && e.meta != nil && e.subkeys != nil
+	selfHostID := strings.TrimSpace(e.hostID)
+	selfHostName := strings.TrimSpace(e.hostName)
+	e.mu.RUnlock()
+	if !enabled {
+		return 0
+	}
+	if selfHostName == "" {
+		selfHostName = selfHostID
+	}
+	tasks, err := e.store.ListTasksLight(ctx)
+	if err != nil || len(tasks) == 0 {
+		return 0
+	}
+
+	type backfillJob struct {
+		taskID      string
+		needMedia   bool
+		needScreen  bool
+		needSteps   bool
+		needOwner   bool
+		cachedScr   string
+		sourceMedia []domain.SourceMedia
+	}
+	var jobs []backfillJob
+	for _, t := range tasks {
+		if len(jobs) >= maxTaskBlobBackfillPerCycle {
+			break
+		}
+		needMedia := false
+		for _, sm := range t.SourceMedia {
+			lp := strings.TrimSpace(sm.LocalPath)
+			if lp != "" && strings.TrimSpace(sm.BlobSHA256) == "" {
+				if info, sErr := os.Stat(lp); sErr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxSourceMediaBlobUploadBytes {
+					needMedia = true
+					break
+				}
 			}
 		}
-	}(pending, !seeded)
+		eligible := isBackfillEligibleTaskStatus(t.Status)
+		needScreen := eligible && strings.TrimSpace(t.ScreenBlobSHA256) == ""
+		needSteps := eligible && strings.TrimSpace(t.StepsBlobSHA256) == ""
+		checkOwner := eligible && strings.TrimSpace(t.OwnerHostID) == "" && selfHostID != ""
+		if !needMedia && !needScreen && !needSteps && !checkOwner {
+			continue
+		}
+
+		cachedScr := ""
+		if needScreen || checkOwner {
+			if scr, sErr := e.store.GetTaskScreen(ctx, t.ID); sErr == nil && strings.TrimSpace(scr) != "" {
+				cachedScr = scr
+			}
+		}
+		if needScreen && cachedScr == "" {
+			needScreen = false
+		}
+		if needSteps {
+			if probeSteps, stErr := e.store.ListSteps(ctx, t.ID, 1); stErr != nil || len(probeSteps) == 0 {
+				needSteps = false
+			}
+		}
+
+		needOwner := false
+		if checkOwner {
+			hasArtifacts := strings.TrimSpace(t.SessionID) != "" ||
+				strings.TrimSpace(t.OrcaSessionID) != "" ||
+				strings.TrimSpace(t.OrcaPaneKey) != "" ||
+				strings.TrimSpace(t.WorkspacePath) != "" ||
+				cachedScr != ""
+			if !hasArtifacts {
+				if rt, rtErr := e.store.GetTaskLocalRuntime(ctx, t.ID); rtErr == nil && rt != nil {
+					if strings.TrimSpace(rt.SessionID) != "" ||
+						strings.TrimSpace(rt.OrcaPaneKey) != "" ||
+						strings.TrimSpace(rt.WorkspacePath) != "" {
+						hasArtifacts = true
+					}
+				}
+			}
+			needOwner = hasArtifacts
+		}
+
+		if !needMedia && !needScreen && !needSteps && !needOwner {
+			continue
+		}
+		jobs = append(jobs, backfillJob{
+			taskID:      t.ID,
+			needMedia:   needMedia,
+			needScreen:  needScreen,
+			needSteps:   needSteps,
+			needOwner:   needOwner,
+			cachedScr:   cachedScr,
+			sourceMedia: t.SourceMedia,
+		})
+	}
+	if len(jobs) == 0 {
+		return 0
+	}
+
+	workers := taskBlobBackfillWorkers
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	var nextIdx atomic.Int64
+	var updatedCount atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(jobs) || e.closed.Load() || ctx.Err() != nil {
+					return
+				}
+				job := jobs[idx]
+				var mediaHashes map[string]string
+				if job.needMedia {
+					for _, sm := range job.sourceMedia {
+						lp := strings.TrimSpace(sm.LocalPath)
+						if lp == "" || strings.TrimSpace(sm.BlobSHA256) != "" {
+							continue
+						}
+						info, sErr := os.Stat(lp)
+						if sErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxSourceMediaBlobUploadBytes {
+							continue
+						}
+						raw, rErr := os.ReadFile(lp)
+						if rErr != nil || len(raw) == 0 || int64(len(raw)) > maxSourceMediaBlobUploadBytes {
+							continue
+						}
+						sum := sha256.Sum256(raw)
+						shaHex := hex.EncodeToString(sum[:])
+						if e.shouldSkipBlobUpload(shaHex) {
+							if e.isBlobAlreadyUploaded(shaHex) {
+								if mediaHashes == nil {
+									mediaHashes = make(map[string]string)
+								}
+								mediaHashes[sourceMediaMatchKey(sm)] = shaHex
+							}
+							continue
+						}
+						if uErr := e.UploadBlob(ctx, shaHex, raw); uErr != nil {
+							e.mu.Lock()
+							e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
+							e.mu.Unlock()
+							continue
+						}
+						if mediaHashes == nil {
+							mediaHashes = make(map[string]string)
+						}
+						mediaHashes[sourceMediaMatchKey(sm)] = shaHex
+					}
+				}
+
+				var screenSHA string
+				if job.needScreen && job.cachedScr != "" {
+					if gz, gErr := gzipCompressBytes([]byte(job.cachedScr)); gErr == nil && len(gz) > 0 && len(gz) <= maxTaskBlobUploadBytes {
+						sum := sha256.Sum256(gz)
+						shaHex := hex.EncodeToString(sum[:])
+						if e.isBlobAlreadyUploaded(shaHex) {
+							screenSHA = shaHex
+						} else if !e.shouldSkipBlobUpload(shaHex) {
+							if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+								screenSHA = shaHex
+							} else {
+								e.mu.Lock()
+								e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
+								e.mu.Unlock()
+							}
+						}
+					}
+				}
+
+				var stepsSHA string
+				if job.needSteps {
+					if steps, stErr := e.store.ListSteps(ctx, job.taskID, 120); stErr == nil && len(steps) > 0 {
+						if rawSteps, mErr := json.Marshal(steps); mErr == nil && len(rawSteps) > 0 {
+							if gz, gErr := gzipCompressBytes(rawSteps); gErr == nil && len(gz) > 0 && len(gz) <= maxTaskBlobUploadBytes {
+								sum := sha256.Sum256(gz)
+								shaHex := hex.EncodeToString(sum[:])
+								if e.isBlobAlreadyUploaded(shaHex) {
+									stepsSHA = shaHex
+								} else if !e.shouldSkipBlobUpload(shaHex) {
+									if uErr := e.UploadBlob(ctx, shaHex, gz); uErr == nil {
+										stepsSHA = shaHex
+									} else {
+										e.mu.Lock()
+										e.markBlobRetryAfterLocked(shaHex, e.nowFn().Add(5*time.Minute))
+										e.mu.Unlock()
+									}
+								}
+							}
+						}
+					}
+				}
+
+				if len(mediaHashes) == 0 && screenSHA == "" && stepsSHA == "" && !job.needOwner {
+					continue
+				}
+				changed := false
+				_, uErr := e.store.UpdateTaskQuiet(ctx, job.taskID, func(cur *domain.Task) (bool, error) {
+					if len(mediaHashes) > 0 && len(cur.SourceMedia) > 0 {
+						for i := range cur.SourceMedia {
+							if strings.TrimSpace(cur.SourceMedia[i].BlobSHA256) != "" {
+								continue
+							}
+							if h, ok := mediaHashes[sourceMediaMatchKey(cur.SourceMedia[i])]; ok && h != "" {
+								cur.SourceMedia[i].BlobSHA256 = h
+								changed = true
+							}
+						}
+					}
+					if screenSHA != "" && strings.TrimSpace(cur.ScreenBlobSHA256) == "" {
+						cur.ScreenBlobSHA256 = screenSHA
+						changed = true
+					}
+					if stepsSHA != "" && strings.TrimSpace(cur.StepsBlobSHA256) == "" {
+						cur.StepsBlobSHA256 = stepsSHA
+						changed = true
+					}
+					if job.needOwner && strings.TrimSpace(cur.OwnerHostID) == "" && selfHostID != "" {
+						cur.OwnerHostID = selfHostID
+						cur.OwnerHostName = selfHostName
+						changed = true
+					}
+					return changed, nil
+				})
+				if uErr == nil && changed {
+					updatedCount.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return int(updatedCount.Load())
+}
+
+func sourceMediaMatchKey(sm domain.SourceMedia) string {
+	if id := strings.TrimSpace(sm.ID); id != "" {
+		return "id:" + id
+	}
+	if rid := strings.TrimSpace(sm.RemoteID); rid != "" {
+		return "rid:" + rid
+	}
+	return "lp:" + strings.TrimSpace(sm.LocalPath)
+}
+
+func (e *Engine) isBlobAlreadyUploaded(shaHex string) bool {
+	e.mu.RLock()
+	ok := e.uploadedBlobs[shaHex]
+	e.mu.RUnlock()
+	return ok
+}
+
+func (e *Engine) shouldSkipBlobUpload(shaHex string) bool {
+	now := e.nowFn()
+	e.mu.RLock()
+	if e.uploadedBlobs[shaHex] {
+		e.mu.RUnlock()
+		return true
+	}
+	retryAt, hasRetry := e.uploadedBlobRetryAfter[shaHex]
+	e.mu.RUnlock()
+	return hasRetry && now.Before(retryAt)
 }
 
 // pullRemoteQuick performs a best-effort bounded remote pull without blocking on a busy SyncOnce.

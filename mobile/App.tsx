@@ -65,9 +65,11 @@ import { ConnectClient, pairWithDesktopQR } from './src/transport/client';
 import { OfflineMailboxClient, type MobileOfflineOpInput } from './src/transport/mailboxSync';
 import {
   SpaceRouter,
+  TargetPeerUnreachableError,
   alignTaskDetailToLocalId,
   drainPendingOutbox,
   enrichSpaceRoutedPayload,
+  executeOnlineQuickCreate,
   isLiveControlAction,
   isMatchingTaskDetail,
   type SpaceRouteContext,
@@ -114,6 +116,7 @@ import {
   usePreview,
 } from './src/context/PreviewContext';
 import { isProxyImageUrl } from './src/utils/fileRef';
+import { pickValidStationIdForPeer, resolveEffectiveStationsForPeer } from './src/utils/dispatchHelpers';
 import { OverlayPortalHost, OverlayPortalProvider } from './src/context/OverlayPortalContext';
 import type { PickedImageAttachment } from './src/utils/media';
 import type {
@@ -141,6 +144,7 @@ import type {
   MobileBootstrapData,
   MobileFeaturePrefs,
   MobileHandoffTaskResult,
+  MobileSpacePeer,
   MobileStationOption,
   MobileTaskDetail,
   MobileTaskSummary,
@@ -166,6 +170,7 @@ installGlobalTypographyPatch();
 
 const EMPTY_REPOS: RepoEntry[] = [];
 const EMPTY_STATIONS: MobileStationOption[] = [];
+const EMPTY_PEERS: MobileSpacePeer[] = [];
 
 type RootTab = 'tasks' | 'split' | 'automations' | 'codereview' | 'settings';
 
@@ -895,12 +900,17 @@ export default function App() {
     async (targetHostId: string): Promise<ConnectClient | null> => {
       const cleanId = String(targetHostId || '').trim();
       if (!cleanId) return clientRef.current;
-      if (cleanId === activeHostId && clientRef.current) return clientRef.current;
+      if (cleanId.toLowerCase() === String(activeHostId || '').trim().toLowerCase() && clientRef.current) {
+        return clientRef.current;
+      }
       if (!identity) return null;
-      const peerHost = hostsRef.current.find(h => h.hostId === cleanId);
+      const peerHost = hostsRef.current.find(
+        h => String(h.hostId || '').trim().toLowerCase() === cleanId.toLowerCase(),
+      );
       if (!peerHost) return null;
+      const peerKey = peerHost.hostId;
 
-      let peerClient = peerClientsRef.current.get(cleanId);
+      let peerClient = peerClientsRef.current.get(peerKey);
       if (!peerClient) {
         peerClient = new ConnectClient({
           host: peerHost,
@@ -908,23 +918,23 @@ export default function App() {
           devicePriv: identity.priv,
           devicePubB64: identity.pubB64,
         });
-        peerClientsRef.current.set(cleanId, peerClient);
+        peerClientsRef.current.set(peerKey, peerClient);
       } else {
         peerClient.updateHost(peerHost);
       }
       try {
         await peerClient.connect({ silent: true });
-        touchPeerClientIdleTimer(cleanId);
+        touchPeerClientIdleTimer(peerKey);
         return peerClient;
       } catch {
         try {
           peerClient.stop();
         } catch {}
-        peerClientsRef.current.delete(cleanId);
-        const t = peerClientIdleTimersRef.current.get(cleanId);
+        peerClientsRef.current.delete(peerKey);
+        const t = peerClientIdleTimersRef.current.get(peerKey);
         if (t) {
           clearTimeout(t);
-          peerClientIdleTimersRef.current.delete(cleanId);
+          peerClientIdleTimersRef.current.delete(peerKey);
         }
         return null;
       }
@@ -1999,10 +2009,11 @@ export default function App() {
         online: conn.state === 'connected',
         callPreviewRpc,
         holidays: bootstrap?.calendarHolidays || getDynamicStatutoryDays(),
+        peers: bootstrap?.syncSpace?.peers,
       });
     }, 250);
     return () => clearTimeout(t);
-  }, [tasks, bootstrap?.stations, bootstrap?.calendarHolidays, conn.state, callPreviewRpc]);
+  }, [tasks, bootstrap?.stations, bootstrap?.calendarHolidays, bootstrap?.syncSpace?.peers, conn.state, callPreviewRpc]);
 
   // Keep local due-date reminders synchronized (debounced 1000ms) and immediately resolve pending deep links
   useEffect(() => {
@@ -2609,9 +2620,17 @@ export default function App() {
   };
 
   const handleQuickCreate = async (payload: QuickCreatePayload) => {
-    const { title, description, startAt, due, priority, image, images, dispatchAfter } = payload;
+    const { title, description, startAt, due, priority, image, images, dispatchAfter, targetHostId } = payload;
     const uploadImages = Array.isArray(images) && images.length > 0 ? images : image ? [image] : [];
-    const defaultStationId = bootstrap?.stations?.find(s => s.ready)?.id;
+    const cleanTargetHostId = String(targetHostId || '').trim();
+    const selectedPeer = cleanTargetHostId
+      ? bootstrap?.syncSpace?.peers?.find(
+          p => String(p.hostId || '').trim().toLowerCase() === cleanTargetHostId.toLowerCase(),
+        ) || null
+      : null;
+    const effStations = resolveEffectiveStationsForPeer(bootstrap?.stations || EMPTY_STATIONS, selectedPeer);
+    const defaultStationId =
+      pickValidStationIdForPeer('', effStations) || bootstrap?.stations?.find(s => s.ready)?.id;
     // Offline-first creation: when all desktops are offline, prefer configured OfflineMailboxClient
     // direct blind-mailbox write, falling back to local pendingOutbox queue with clientRequestId.
     if (!clientRef.current || conn.state !== 'connected') {
@@ -2672,6 +2691,7 @@ export default function App() {
                 taskId: res.entityKey,
                 syncKey: res.entityKey,
                 ...(defaultStationId ? { stationId: defaultStationId } : {}),
+                ...(targetHostId ? { targetHostId } : {}),
               },
               spaceId: activeHost?.spaceId,
               createdAt: baseFollowupTs + uploadImages.length + 1,
@@ -2714,7 +2734,9 @@ export default function App() {
           startAt: startAt || '',
           due: due || '',
           priority,
-          ...(dispatchAfter && uploadImages.length === 0 ? { dispatchAfter: true } : {}),
+          ...(dispatchAfter && uploadImages.length === 0
+            ? { dispatchAfter: true, ...(targetHostId ? { targetHostId } : {}) }
+            : {}),
         },
         spaceId: activeHost?.spaceId,
         createdAt: baseTs,
@@ -2746,6 +2768,7 @@ export default function App() {
             taskId: queuedSyncKey,
             syncKey: queuedSyncKey,
             ...(defaultStationId ? { stationId: defaultStationId } : {}),
+            ...(targetHostId ? { targetHostId } : {}),
           },
           spaceId: activeHost?.spaceId,
           createdAt: baseTs + 1 + uploadImages.length,
@@ -2769,31 +2792,65 @@ export default function App() {
       return;
     }
     setBusy(true);
+    let quickCreateResult: Awaited<ReturnType<typeof executeOnlineQuickCreate>> | null = null;
     try {
-      const created = await clientRef.current.call<{ task?: { id: string }; id?: string }>(
-        'mobile.createTask',
-        { title, description, startAt: startAt || '', due, priority },
-        { idempotent: true },
+      quickCreateResult = await executeOnlineQuickCreate(
+        {
+          title,
+          description,
+          startAt: startAt || '',
+          due,
+          priority,
+          images: uploadImages,
+          dispatchAfter,
+          targetHostId: cleanTargetHostId || undefined,
+          defaultStationId,
+        },
+        {
+          activeHostId: activeHostId || activeHost?.hostId || '',
+          activeClient: clientRef.current,
+          getOrConnectPeerClient,
+          callSpaceRoutedDispatch: (dispatchPayload, ctx, opts) =>
+            callSpaceRouted('mobile.dispatchTask', dispatchPayload, ctx, opts),
+          peerDisplayName: id =>
+            selectedPeer?.hostName ||
+            hostsRef.current.find(h => String(h.hostId || '').trim().toLowerCase() === id.toLowerCase())?.hostName ||
+            id,
+        },
       );
-      const tid = created?.task?.id || created?.id;
-      if (tid && uploadImages.length > 0) {
-        for (const img of uploadImages) {
-          await clientRef.current.call(
-            'mobile.attachImage',
-            { taskId: tid, name: img.name, mimeType: img.mimeType, dataBase64: img.dataBase64 },
-            { idempotent: true },
-          );
-        }
+    } catch (e) {
+      if (e instanceof TargetPeerUnreachableError) {
+        Alert.alert('无法连接目标电脑', e.message);
       }
-      if (dispatchAfter && tid && defaultStationId) {
-        await clientRef.current.call(
-          'mobile.dispatchTask',
-          { taskId: tid, stationId: defaultStationId },
-          { idempotent: true },
-        );
-      }
+      throw e;
     } finally {
       setBusy(false);
+    }
+    if (quickCreateResult?.routedToTargetPeer && quickCreateResult.taskId) {
+      const nowIso = new Date().toISOString();
+      const optimisticTask: MobileTaskSummary = {
+        id: quickCreateResult.taskId,
+        syncKey: quickCreateResult.syncKey || undefined,
+        title,
+        description: description || undefined,
+        status: quickCreateResult.dispatched ? 'running' : 'inbox',
+        source: 'local',
+        startAt: startAt || undefined,
+        dueAt: due || undefined,
+        priority,
+        ownerHostId: selectedPeer?.hostId || quickCreateResult.targetHostId,
+        ownerHostName: selectedPeer?.hostName || undefined,
+        updatedAt: nowIso,
+        createdAt: nowIso,
+      };
+      applyOptimisticTaskUpdate(prev => {
+        const exists = prev.some(
+          t =>
+            t.id === optimisticTask.id ||
+            Boolean(optimisticTask.syncKey && t.syncKey && t.syncKey === optimisticTask.syncKey),
+        );
+        return exists ? prev : [optimisticTask, ...prev];
+      });
     }
     if (activeHost && clientRef.current) scheduleRefreshAllFromHost(clientRef.current, activeHost.hostId, 150);
   };
@@ -4309,6 +4366,7 @@ export default function App() {
               }
             }}
             handoffAvailable={handoffAvailable}
+            spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
             onHandoffTask={handleHandoffTask}
             onOpenDispatch={() => {
               setDispatchStationId(undefined);
@@ -4749,6 +4807,7 @@ export default function App() {
                   templates={automationTemplates}
                   stations={bootstrap?.stations || EMPTY_STATIONS}
                   repos={bootstrap?.repos || EMPTY_REPOS}
+                  spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
                   dingTalkSuggestions={Array.from(
                     new Set([
                       ...(bootstrap?.dingTalkWatchGroups || []),
@@ -5129,6 +5188,7 @@ export default function App() {
             submitting={busy}
             connected={conn.state === 'connected'}
             canDispatch={Boolean(bootstrap?.stations?.some(s => s.ready))}
+            spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
             presetDue={quickCreatePresetDue}
             onClose={() => {
               setQuickCreateOpen(false);

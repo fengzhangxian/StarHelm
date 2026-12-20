@@ -469,7 +469,7 @@ describe('Wave 3 P0 #5 / P1 #12 / P2 #14 #16 / Perf #6 #7: Android Widget Kotlin
       assert.ok(storeKt.includes('recomputeDateFlags'), 'date flags must recompute dynamically after midnight');
       assert.ok(storeKt.includes('pendingDone.contains("sk:$sk")'), 'pendingDone must check sk:$sk');
       assert.ok(!storeKt.includes('KEY_RECENT_COMPLETED, pruned.toString()).commit()'), 'sync .commit() must be replaced with .apply()');
-      assert.ok(storeKt.includes('cfg: WidgetConfig = getConfig(context)'), 'RemoteViews builders must accept preloaded WidgetConfig');
+      assert.ok(storeKt.includes('cfg: WidgetAppearanceConfig = getConfig(context)'), 'RemoteViews builders must accept preloaded WidgetAppearanceConfig');
 
       // Perf #6: Kotlin StarHelmLunar O(1) prefix-sum + daysFromCivil (zero Calendar.getInstance in readLunarParts/getDayInfo)
       assert.ok(lunarKt.includes('private fun daysFromCivil(y: Int, m: Int, d: Int): Int'), 'expected daysFromCivil');

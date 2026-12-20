@@ -452,6 +452,7 @@ export function computeAutoSchedulePreview(
 export function createBlankAutomationRule(defaultStationId = 'orca'): AutomationRule {
   return {
     id: '',
+    runOnHostId: '',
     name: '',
     description: '',
     enabled: true,
@@ -549,6 +550,7 @@ export function normalizeRuleForCompare(rule: AutomationRule | null): string {
   const tr = rule.trigger || { kind: 'cron' };
   return JSON.stringify({
     name: String(rule.name || '').trim(),
+    runOnHostId: String(rule.runOnHostId || '').trim(),
     description: String(rule.description || '').trim(),
     enabled: Boolean(rule.enabled),
     prompt: String(rule.prompt || '').trim(),

@@ -21,10 +21,19 @@ export interface WidgetStationOption {
   ready?: boolean;
 }
 
+export interface WidgetPeerOption {
+  hostId: string;
+  hostName: string;
+  online: boolean;
+  activeRuns: number;
+  maxConcurrency?: number;
+}
+
 export interface StarHelmWidgetBridgeAPI {
   updateTasks(tasksJson: string): Promise<boolean>;
   updateImageCache?(imageCacheJson: string): Promise<boolean>;
   updateStations?(stationsJson: string): Promise<boolean>;
+  updatePeers?(peersJson: string): Promise<boolean>;
   getPendingActions(): Promise<string>;
   removePendingActions?(keysJson: string): Promise<boolean>;
   clearPendingActions(): Promise<boolean>;
@@ -42,6 +51,7 @@ export interface SyncWidgetOptions {
   online?: boolean;
   callPreviewRpc?: WidgetPreviewRPCCall | null;
   holidays?: Record<string, 'off' | 'work'>;
+  peers?: WidgetPeerOption[] | null;
   force?: boolean;
   bridgeOverride?: StarHelmWidgetBridgeAPI | null;
 }
@@ -64,6 +74,7 @@ export interface OfflineTaskDraft {
   pinned?: boolean;
   dispatchAfter?: boolean;
   stationId?: string;
+  targetHostId?: string;
   createdAt: number;
 }
 
@@ -92,6 +103,7 @@ export interface PendingWidgetAction {
   action: WidgetActionType;
   at: number;
   stationId?: string;
+  targetHostId?: string;
   payload?: PendingWidgetActionPayload;
 }
 
@@ -118,6 +130,8 @@ export interface WidgetTaskItem {
   repoName: string;
   stationId: string;
   model: string;
+  ownerHostName?: string;
+  targetHostName?: string;
   checkpointTitle: string;
   splitCount: number;
   releaseStage: string;
@@ -305,7 +319,11 @@ function getNativeBridge(): StarHelmWidgetBridgeAPI | null {
   }
 }
 
-export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date()): WidgetTaskItem[] {
+export function projectWidgetItems(
+  tasks: MobileTaskSummary[],
+  now = new Date(),
+  peers?: ReadonlyArray<Pick<WidgetPeerOption, 'hostId' | 'hostName'>> | null,
+): WidgetTaskItem[] {
   const todayYmd = formatLocalYMD(now);
   const tomDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12, 0, 0, 0);
   const tomYmd = formatLocalYMD(tomDate);
@@ -354,6 +372,10 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
       }
     }
     const cleanSrcLbl = String(t.sourceLabel || '').replace(/钉钉→滴答/g, '钉钉');
+    const resolvedTargetHostName = t.targetHostId
+      ? peers?.find(p => p && p.hostId === t.targetHostId)?.hostName ||
+        (t.scheduledDispatchAt ? t.targetHostId : '')
+      : '';
     return {
       id: t.id,
       syncKey: String(t.syncKey || ''),
@@ -379,6 +401,8 @@ export function projectWidgetItems(tasks: MobileTaskSummary[], now = new Date())
       repoName: String(t.repoName || ''),
       stationId: String(t.stationId || ''),
       model: String(t.model || ''),
+      ownerHostName: String(t.ownerHostName || ''),
+      targetHostName: String(resolvedTargetHostName || ''),
       checkpointTitle: String(t.checkpointTitle || ''),
       splitCount: Number(t.splitCount || 0),
       releaseStage: String(t.releaseStage || ''),
@@ -775,10 +799,12 @@ async function fetchSingleWidgetThumb(
 
 let lastPushedWidgetPayloadHash = '';
 let lastPushedStationsHash = '';
+let lastPushedPeersHash = '';
 
 export function resetWidgetSyncDedupCache(): void {
   lastPushedWidgetPayloadHash = '';
   lastPushedStationsHash = '';
+  lastPushedPeersHash = '';
   memoizedThumbDir = undefined;
   legacyThumbsCleaned = false;
   widgetThumbMemCache.clear();
@@ -876,7 +902,7 @@ export async function syncTasksToHomeWidget(
       draftSummaries.reverse();
       merged = draftSummaries.length > 0 ? [...draftSummaries, ...tasks] : tasks;
     }
-    const payload = projectWidgetItems(merged);
+    const payload = projectWidgetItems(merged, new Date(), opts?.peers);
     const refs = extractWidgetImageRefs(payload);
     const effectiveHolidays =
       opts?.holidays && Object.keys(opts.holidays).length > 0 ? opts.holidays : getDynamicStatutoryDays();
@@ -904,6 +930,25 @@ export async function syncTasksToHomeWidget(
       if (opts?.force || stationsHash !== lastPushedStationsHash) {
         await bridge.updateStations(stationsJson);
         lastPushedStationsHash = stationsHash;
+      }
+    }
+    if (Array.isArray(opts?.peers) && typeof bridge.updatePeers === 'function') {
+      const compactPeers = opts.peers
+        .filter(p => p && p.hostId)
+        .map(p => ({
+          hostId: String(p.hostId),
+          hostName: String(p.hostName || p.hostId),
+          online: Boolean(p.online),
+          activeRuns: Math.max(0, Number(p.activeRuns) || 0),
+          ...(typeof p.maxConcurrency === 'number' && p.maxConcurrency > 0
+            ? { maxConcurrency: Math.floor(p.maxConcurrency) }
+            : {}),
+        }));
+      const peersJson = JSON.stringify(compactPeers);
+      const peersHash = `${peersJson.length.toString(16)}_${stableThumbHash(peersJson)}`;
+      if (opts?.force || peersHash !== lastPushedPeersHash) {
+        await bridge.updatePeers(peersJson);
+        lastPushedPeersHash = peersHash;
       }
     }
 
@@ -1010,6 +1055,7 @@ interface LocalDraftFoldPatch {
   togglePinCount: number;
   dispatchAfter?: boolean;
   stationId?: string;
+  targetHostId?: string;
 }
 
 function foldActionOntoDraft(
@@ -1042,6 +1088,7 @@ function foldActionOntoDraft(
   } else if (act.action === 'dispatch') {
     cur.dispatchAfter = true;
     if (act.stationId) cur.stationId = act.stationId;
+    if (act.targetHostId) cur.targetHostId = act.targetHostId;
     draftFoldMap.set(tid, cur);
   }
 }
@@ -1058,6 +1105,7 @@ function applyDraftFoldPatch(
   pinned: boolean;
   dispatchAfter: boolean;
   stationId?: string;
+  targetHostId?: string;
 } {
   const togglePin = Boolean(fold && fold.togglePinCount % 2 === 1);
   return {
@@ -1069,6 +1117,7 @@ function applyDraftFoldPatch(
     pinned: Boolean(item.pinned) !== togglePin,
     dispatchAfter: Boolean(item.dispatchAfter || fold?.dispatchAfter),
     stationId: fold?.stationId || item.stationId,
+    targetHostId: fold?.targetHostId || item.targetHostId,
   };
 }
 
@@ -1218,7 +1267,12 @@ export async function drainWidgetAndOfflineQueues(
                     }
                     await client.call(
                       'mobile.dispatchTask',
-                      { taskId: act.taskId, ...syncKeyPart, stationId: targetStation },
+                      {
+                        taskId: act.taskId,
+                        ...syncKeyPart,
+                        stationId: targetStation,
+                        ...(act.targetHostId ? { targetHostId: act.targetHostId } : {}),
+                      },
                       { idempotent: true, ...(actReqId ? { clientRequestId: actReqId } : {}), timeoutMs: 12000 },
                     );
                     if (actionKey) immediateDoneActionKeys.push(actionKey);
@@ -1325,6 +1379,7 @@ export async function drainWidgetAndOfflineQueues(
                 ...(tid ? { taskId: tid } : {}),
                 ...(resolvedSyncKey ? { syncKey: resolvedSyncKey } : {}),
                 stationId: dispatchSt,
+                ...(effective.targetHostId ? { targetHostId: effective.targetHostId } : {}),
               },
               { idempotent: true, clientRequestId: `${item.id}:dispatch`, timeoutMs: 12000 },
             )
@@ -1422,7 +1477,12 @@ export interface DrainToOfflineMailboxOptions {
     Pick<MobileTaskSummary, 'id' | 'syncKey' | 'pinned'> & Partial<Pick<MobileTaskSummary, 'dueAt' | 'status'>>
   > | null;
   defaultStationId?: string;
-  onDispatchFollowup?: (params: { syncKey: string; stationId?: string; clientRequestId: string }) => Promise<void>;
+  onDispatchFollowup?: (params: {
+    syncKey: string;
+    stationId?: string;
+    targetHostId?: string;
+    clientRequestId: string;
+  }) => Promise<void>;
 }
 
 /**
@@ -1515,6 +1575,7 @@ export async function drainWidgetQueuesToOfflineMailbox(
             .onDispatchFollowup({
               syncKey: deterministicSyncKey,
               stationId: effective.stationId || opts.defaultStationId,
+              targetHostId: effective.targetHostId || undefined,
               clientRequestId: `${item.id}:dispatch`,
             })
             .catch(() => {});
@@ -1598,6 +1659,7 @@ export async function drainWidgetQueuesToOfflineMailbox(
             await opts.onDispatchFollowup({
               syncKey,
               stationId: act.stationId || opts.defaultStationId,
+              targetHostId: act.targetHostId || undefined,
               clientRequestId: actionKey ? `widget:${actionKey}:dispatch` : `${syncKey}:dispatch`,
             });
             if (actionKey) doneActionKeys.push(actionKey);

@@ -253,6 +253,83 @@ type dtGroupMembersEntry struct {
 	FetchedAt time.Time
 }
 
+const dtMetaCacheMaxEntries = 256
+
+func pruneDTGroupMembersLocked(now time.Time) {
+	if len(dtGroupMembersMap) <= dtMetaCacheMaxEntries {
+		return
+	}
+	for k, ent := range dtGroupMembersMap {
+		if now.Sub(ent.FetchedAt) >= 3*time.Minute {
+			delete(dtGroupMembersMap, k)
+		}
+	}
+	for len(dtGroupMembersMap) > dtMetaCacheMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, ent := range dtGroupMembersMap {
+			if oldestKey == "" || ent.FetchedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ent.FetchedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(dtGroupMembersMap, oldestKey)
+	}
+}
+
+func pruneDTConvInfoLocked(now time.Time) {
+	if len(dtConvInfoMap) <= dtMetaCacheMaxEntries {
+		return
+	}
+	for k, ent := range dtConvInfoMap {
+		if now.Sub(ent.FetchedAt) >= 30*time.Minute {
+			delete(dtConvInfoMap, k)
+		}
+	}
+	for len(dtConvInfoMap) > dtMetaCacheMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, ent := range dtConvInfoMap {
+			if oldestKey == "" || ent.FetchedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ent.FetchedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(dtConvInfoMap, oldestKey)
+	}
+}
+
+func pruneDTMsgBriefLocked(now time.Time) {
+	if len(dtMsgBriefMap) <= dtMetaCacheMaxEntries {
+		return
+	}
+	for k, ent := range dtMsgBriefMap {
+		if now.Sub(ent.FetchedAt) >= 30*time.Minute {
+			delete(dtMsgBriefMap, k)
+		}
+	}
+	for len(dtMsgBriefMap) > dtMetaCacheMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, ent := range dtMsgBriefMap {
+			if oldestKey == "" || ent.FetchedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ent.FetchedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(dtMsgBriefMap, oldestKey)
+	}
+}
+
 var (
 	dtDirMu           sync.Mutex
 	dtDirCache        domain.DingTalkDirectory
@@ -417,10 +494,12 @@ func ListDingTalkGroupMembers(ctx context.Context, cfg domain.AppSettings, group
 		})
 	}
 	dtDirMu.Lock()
+	nowCache := time.Now()
 	dtGroupMembersMap[cacheKey] = dtGroupMembersEntry{
 		Members:   append([]domain.DingTalkPersonOption(nil), out...),
-		FetchedAt: time.Now(),
+		FetchedAt: nowCache,
 	}
+	pruneDTGroupMembersLocked(nowCache)
 	dtDirMu.Unlock()
 	return out, nil
 }
@@ -553,7 +632,9 @@ func fetchDingTalkConversationInfo(ctx context.Context, bin, cid string) (title 
 	title = strAny(ci["title"], ci["name"])
 	singleChat, _ = ci["singleChat"].(bool)
 	dtDirMu.Lock()
-	dtConvInfoMap[cid] = dtConvInfoEntry{Title: title, SingleChat: singleChat, FetchedAt: time.Now()}
+	nowConv := time.Now()
+	dtConvInfoMap[cid] = dtConvInfoEntry{Title: title, SingleChat: singleChat, FetchedAt: nowConv}
+	pruneDTConvInfoLocked(nowConv)
 	dtDirMu.Unlock()
 	return title, singleChat, true
 }
@@ -589,9 +670,11 @@ func fetchDingTalkMessageBrief(ctx context.Context, bin, msgID string) (convID, 
 		return "", "", "", "", false
 	}
 	dtDirMu.Lock()
+	nowMsg := time.Now()
 	dtMsgBriefMap[msgID] = dtMsgBriefEntry{
-		ConvID: convID, SenderID: senderID, SenderName: senderName, Text: text, FetchedAt: time.Now(),
+		ConvID: convID, SenderID: senderID, SenderName: senderName, Text: text, FetchedAt: nowMsg,
 	}
+	pruneDTMsgBriefLocked(nowMsg)
 	dtDirMu.Unlock()
 	return convID, senderID, senderName, text, true
 }
@@ -791,10 +874,22 @@ func SearchDingTalkGroups(ctx context.Context, cfg domain.AppSettings, query str
 		seen[id+name] = true
 		out = append(out, DingTalkGroupCandidate{ID: id, Name: name, MemberCount: members})
 	}
-	// Check live joined group list first (works even when query is empty)
-	if groups, err := ListDingTalkGroups(ctx, cfg); err == nil {
+	// Check cached directory groups first to avoid spawning `dws chat +chat-list` on every keystroke;
+	// fall back to live `+chat-list` only when the directory cache is cold or stale.
+	var baseGroups []domain.DingTalkGroupOption
+	dtDirMu.Lock()
+	if !dtDirCacheAt.IsZero() && dtDirCacheBin == bin && time.Since(dtDirCacheAt) < 5*time.Minute && len(dtDirCache.Groups) > 0 {
+		baseGroups = append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...)
+	}
+	dtDirMu.Unlock()
+	if len(baseGroups) == 0 {
+		if groups, err := ListDingTalkGroups(ctx, cfg); err == nil {
+			baseGroups = groups
+		}
+	}
+	if len(baseGroups) > 0 {
 		qLow := strings.ToLower(q)
-		for _, g := range groups {
+		for _, g := range baseGroups {
 			if qLow == "" || strings.Contains(strings.ToLower(g.Name), qLow) || strings.Contains(strings.ToLower(g.ID), qLow) {
 				add(g.ID, g.Name, g.MemberCount)
 			}
@@ -1183,6 +1278,12 @@ func inspectDWSJSONResult(raw []byte) (sentMsgID string, errMsg string) {
 		if msg != "" {
 			return "", "dws 提示：" + msg
 		}
+	} else if errStr, ok := obj["error"].(string); ok && strings.TrimSpace(errStr) != "" {
+		return "", "dws 提示：" + strings.TrimSpace(errStr)
+	}
+	if okVal, exists := obj["ok"].(bool); exists && !okVal {
+		msg := strAny(obj["message"], obj["error"], obj["hint"], obj["reason"])
+		return "", "dws 返回未成功：" + fallbackStr(msg, "请稍后重试")
 	}
 	if okVal, exists := obj["success"].(bool); exists && !okVal {
 		msg := strAny(obj["message"], obj["error"])
@@ -1406,7 +1507,7 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 		}, nil
 	}
 
-	st := ProbeDWS(ctx, cfg)
+	st := ProbeDWSCached(ctx, cfg)
 	if !st.Ready {
 		return fallback(fallbackStr(st.Reason, "dws 通道未就绪"))
 	}

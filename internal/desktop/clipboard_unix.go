@@ -195,6 +195,11 @@ func startDetachedOpen(target string) error {
 	return nil
 }
 
+// IsDesktopUIPIBlocked is a no-op on macOS and Linux (Windows UIPI does not apply).
+func IsDesktopUIPIBlocked() bool {
+	return false
+}
+
 // CheckDesktopPrivilegeNotice is a no-op on macOS and Linux (Windows UIPI does not apply).
 func CheckDesktopPrivilegeNotice() *domain.DesktopPrivilegeNotice {
 	return nil

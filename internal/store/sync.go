@@ -1621,7 +1621,8 @@ var knownTaskSyncFields = map[string]bool{
 	"auto_cross_review": true, "cross_review_status": true, "review_findings": true,
 	"rework_count": true, "rework_history": true, "queued_messages": true,
 	"devops": true, "release": true, "active_checkpoint": true, "split_reviewed": true,
-	"split_review_note": true, "split_ready_prompted": true, "created_at": true,
+	"split_review_note": true, "split_ready_prompted": true,
+	"screen_blob_sha256": true, "steps_blob_sha256": true, "created_at": true,
 }
 
 func isKnownSyncOpSchema(entityType, entityKey, field string) bool {
@@ -2469,6 +2470,48 @@ func sanitizeSourceMediaForSync(in []domain.SourceMedia) []domain.SourceMedia {
 	return out
 }
 
+func mergeSourceMediaPreservingLocal(existing, incoming []domain.SourceMedia) []domain.SourceMedia {
+	if len(incoming) == 0 {
+		return nil
+	}
+	byID := make(map[string]domain.SourceMedia, len(existing))
+	byRemoteID := make(map[string]domain.SourceMedia, len(existing))
+	for _, em := range existing {
+		if id := strings.TrimSpace(em.ID); id != "" {
+			byID[id] = em
+		}
+		if rid := strings.TrimSpace(em.RemoteID); rid != "" {
+			if _, exists := byRemoteID[rid]; !exists {
+				byRemoteID[rid] = em
+			}
+		}
+	}
+	out := make([]domain.SourceMedia, len(incoming))
+	copy(out, incoming)
+	for i := range out {
+		var matched domain.SourceMedia
+		var ok bool
+		if id := strings.TrimSpace(out[i].ID); id != "" {
+			matched, ok = byID[id]
+		}
+		if !ok {
+			if rid := strings.TrimSpace(out[i].RemoteID); rid != "" {
+				matched, ok = byRemoteID[rid]
+			}
+		}
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(out[i].LocalPath) == "" && strings.TrimSpace(matched.LocalPath) != "" {
+			out[i].LocalPath = matched.LocalPath
+		}
+		if strings.TrimSpace(out[i].BlobSHA256) == "" && strings.TrimSpace(matched.BlobSHA256) != "" {
+			out[i].BlobSHA256 = matched.BlobSHA256
+		}
+	}
+	return out
+}
+
 func normalizeSignedMediaURLForDiff(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || !strings.Contains(raw, "?") {
@@ -2930,6 +2973,8 @@ func (s *Store) buildTaskFieldOps(
 	emitIfChanged("split_reviewed", ot.SplitReviewed, newTask.SplitReviewed, true)
 	emitIfChanged("split_review_note", ot.SplitReviewNote, newTask.SplitReviewNote, true)
 	emitIfChanged("split_ready_prompted", ot.SplitReadyPrompted, newTask.SplitReadyPrompted, true)
+	emitIfChanged("screen_blob_sha256", ot.ScreenBlobSHA256, newTask.ScreenBlobSHA256, true)
+	emitIfChanged("steps_blob_sha256", ot.StepsBlobSHA256, newTask.StepsBlobSHA256, true)
 
 	if oldTask == nil && !newTask.CreatedAt.IsZero() {
 		emit("created_at", "set", newTask.CreatedAt.UTC().Format(time.RFC3339Nano))
@@ -5808,19 +5853,13 @@ func mergeDuplicateTaskIntoCanonicalTx(
 		merged.DismissedSourceSig = t.DismissedSourceSig
 	}
 	if srcWins("source_media") {
-		localPaths := make(map[string]string, len(merged.SourceMedia))
-		for _, em := range merged.SourceMedia {
-			if em.ID != "" && em.LocalPath != "" {
-				localPaths[em.ID] = em.LocalPath
-			}
-		}
-		media := append([]domain.SourceMedia(nil), t.SourceMedia...)
-		for i := range media {
-			if media[i].LocalPath == "" && media[i].ID != "" {
-				media[i].LocalPath = localPaths[media[i].ID]
-			}
-		}
-		merged.SourceMedia = media
+		merged.SourceMedia = mergeSourceMediaPreservingLocal(merged.SourceMedia, t.SourceMedia)
+	}
+	if srcWins("screen_blob_sha256") {
+		merged.ScreenBlobSHA256 = t.ScreenBlobSHA256
+	}
+	if srcWins("steps_blob_sha256") {
+		merged.StepsBlobSHA256 = t.StepsBlobSHA256
 	}
 	if srcWins("queue_order") {
 		merged.QueueOrder = t.QueueOrder
@@ -6314,18 +6353,12 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 	case op.Field == "source_media":
 		var media []domain.SourceMedia
 		if json.Unmarshal(rawVal, &media) == nil {
-			// Preserve any existing local cached LocalPath by media ID.
-			localPaths := map[string]string{}
-			for _, em := range t.SourceMedia {
-				if em.ID != "" && em.LocalPath != "" {
-					localPaths[em.ID] = em.LocalPath
-				}
-			}
-			for i := range media {
-				media[i].LocalPath = localPaths[media[i].ID]
-			}
-			t.SourceMedia = media
+			t.SourceMedia = mergeSourceMediaPreservingLocal(t.SourceMedia, media)
 		}
+	case op.Field == "screen_blob_sha256":
+		_ = json.Unmarshal(rawVal, &t.ScreenBlobSHA256)
+	case op.Field == "steps_blob_sha256":
+		_ = json.Unmarshal(rawVal, &t.StepsBlobSHA256)
 	case op.Field == "latest_progress":
 		_ = json.Unmarshal(rawVal, &t.LatestProgress)
 	case op.Field == "scheduled_dispatch_at":
@@ -7952,6 +7985,19 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 		attachmentMaxAgeDays = domain.DefaultAttachmentAgeDays
 	}
 
+	selfHostName := ""
+	if cfg, cfgErr := s.LoadSettings(ctx); cfgErr == nil && cfg.Connect != nil && strings.TrimSpace(cfg.Connect.HostName) != "" {
+		selfHostName = strings.TrimSpace(cfg.Connect.HostName)
+	}
+	if selfHostName == "" {
+		if hn, hnErr := os.Hostname(); hnErr == nil && strings.TrimSpace(hn) != "" {
+			selfHostName = strings.TrimSpace(hn)
+		}
+	}
+	if selfHostName == "" {
+		selfHostName = hostID
+	}
+
 	tx, err := s.rdb().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -8043,8 +8089,43 @@ func (s *Store) ExportBaselineOps(ctx context.Context, hostID string, attachment
 	}
 	_ = taskRows.Close()
 
+	tasksWithScreen := make(map[string]bool)
+	if scrRows, scrErr := tx.QueryContext(ctx, `SELECT task_id FROM task_screens WHERE TRIM(screen) != ''`); scrErr == nil {
+		for scrRows.Next() {
+			var tid string
+			if scrRows.Scan(&tid) == nil && tid != "" {
+				tasksWithScreen[tid] = true
+			}
+		}
+		_ = scrRows.Close()
+	}
+	tasksWithRuntimeSession := make(map[string]bool)
+	if rtRows, rtErr := tx.QueryContext(ctx, `SELECT task_id FROM task_local_runtime WHERE TRIM(session_id) != ''`); rtErr == nil {
+		for rtRows.Next() {
+			var tid string
+			if rtRows.Scan(&tid) == nil && tid != "" {
+				tasksWithRuntimeSession[tid] = true
+			}
+		}
+		_ = rtRows.Close()
+	}
+
 	for _, te := range tasks {
-		ops := s.buildTaskFieldOps(ctx, tx, nil, te.task, hostID, nextHistorical(te.ts), te.ts, true, taskSyncByID)
+		exportTask := te.task
+		if exportTask.StationID != "" && strings.TrimSpace(exportTask.OwnerHostID) == "" {
+			switch exportTask.Status {
+			case domain.StatusRunning, domain.StatusNeedsMe, domain.StatusReview,
+				domain.StatusPaused, domain.StatusDone, domain.StatusFailed:
+				if tasksWithScreen[exportTask.ID] ||
+					strings.TrimSpace(exportTask.SessionID) != "" ||
+					strings.TrimSpace(exportTask.OrcaSessionID) != "" ||
+					tasksWithRuntimeSession[exportTask.ID] {
+					exportTask.OwnerHostID = hostID
+					exportTask.OwnerHostName = selfHostName
+				}
+			}
+		}
+		ops := s.buildTaskFieldOps(ctx, tx, nil, exportTask, hostID, nextHistorical(te.ts), te.ts, true, taskSyncByID)
 		for i := range ops {
 			if recHLC := recordedFieldHLC("task", ops[i].EntityKey, ops[i].Field); recHLC != "" {
 				ops[i].HLC = recHLC
@@ -9038,7 +9119,8 @@ func fileContentSHA256(path string) (string, bool) {
 func isBlobHashJSONKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "sha256", "blobsha256", "blob_sha256", "blobhash", "blob_hash", "hash",
-		"contentsha256", "content_sha256", "deltablobsha256", "delta_blob_sha256":
+		"contentsha256", "content_sha256", "deltablobsha256", "delta_blob_sha256",
+		"screenblobsha256", "screen_blob_sha256", "stepsblobsha256", "steps_blob_sha256":
 		return true
 	default:
 		return false
@@ -9178,6 +9260,47 @@ func (s *Store) ListReferencedBlobHashes(ctx context.Context) (map[string]bool, 
 			}
 		}
 		_ = chatSessRows.Close()
+	}
+
+	// 6. tasks (screenBlobSha256, stepsBlobSha256, sourceMedia[].blobSha256)
+	taskBlobRows, err := s.rdb().QueryContext(ctx, `
+SELECT payload_json FROM tasks
+WHERE payload_json LIKE '%screenBlobSha256%'
+   OR payload_json LIKE '%stepsBlobSha256%'
+   OR payload_json LIKE '%blobSha256%'
+`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list tasks blob hashes: %w", err)
+	}
+	for taskBlobRows.Next() {
+		var payloadJSON string
+		if sErr := taskBlobRows.Scan(&payloadJSON); sErr != nil {
+			continue
+		}
+		var tb struct {
+			ScreenBlobSHA256 string `json:"screenBlobSha256"`
+			StepsBlobSHA256  string `json:"stepsBlobSha256"`
+			SourceMedia      []struct {
+				BlobSHA256 string `json:"blobSha256"`
+			} `json:"sourceMedia"`
+		}
+		if json.Unmarshal([]byte(payloadJSON), &tb) == nil {
+			if norm := normalizeExplicitBlobHash(tb.ScreenBlobSHA256); norm != "" {
+				refs[norm] = true
+			}
+			if norm := normalizeExplicitBlobHash(tb.StepsBlobSHA256); norm != "" {
+				refs[norm] = true
+			}
+			for _, sm := range tb.SourceMedia {
+				if norm := normalizeExplicitBlobHash(sm.BlobSHA256); norm != "" {
+					refs[norm] = true
+				}
+			}
+		}
+	}
+	_ = taskBlobRows.Close()
+	if err := taskBlobRows.Err(); err != nil {
+		return nil, err
 	}
 
 	return refs, nil

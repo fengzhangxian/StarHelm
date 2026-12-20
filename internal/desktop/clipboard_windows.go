@@ -251,15 +251,47 @@ type shellExecuteInfoW struct {
 	hProcess       uintptr
 }
 
+const coinitDisableOle1DDE = 0x4
+
+func shellExecuteSTA(verb, target string) (uintptr, error) {
+	type execRes struct {
+		r   uintptr
+		err error
+	}
+	ch := make(chan execRes, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		hrInit, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|coinitDisableOle1DDE)
+		// S_OK (0) and S_FALSE (1) both require a matching CoUninitialize on this thread.
+		if hrInit == 0 || hrInit == 1 {
+			defer procCoUninitialize.Call()
+		}
+		verbPtr, err := syscall.UTF16PtrFromString(verb)
+		if err != nil {
+			ch <- execRes{err: err}
+			return
+		}
+		targetPtr, err := syscall.UTF16PtrFromString(target)
+		if err != nil {
+			ch <- execRes{err: err}
+			return
+		}
+		r, _, callErr := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verbPtr)), uintptr(unsafe.Pointer(targetPtr)), 0, 0, 1)
+		ch <- execRes{r: r, err: callErr}
+	}()
+	out := <-ch
+	return out.r, out.err
+}
+
 // OpenLocalFile opens any existing local file (PDF, Office doc, archive, image, log, etc.) using Windows' registered default application.
 func OpenLocalFile(filePath string) error {
 	p := strings.TrimSpace(filePath)
 	if p == "" {
 		return errors.New("文件路径为空")
 	}
-	verb, _ := syscall.UTF16PtrFromString("open")
-	target, _ := syscall.UTF16PtrFromString(p)
-	r, _, err := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	r, err := shellExecuteSTA("open", p)
 	if r <= 32 {
 		return errors.New("无法用本地默认工具打开文件: " + err.Error())
 	}
@@ -273,9 +305,7 @@ func OpenTextScriptSafe(filePath string) error {
 	if p == "" {
 		return errors.New("文件路径为空")
 	}
-	verb, _ := syscall.UTF16PtrFromString("edit")
-	target, _ := syscall.UTF16PtrFromString(p)
-	r, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	r, _ := shellExecuteSTA("edit", p)
 	if r > 32 {
 		return nil
 	}
@@ -284,9 +314,7 @@ func OpenTextScriptSafe(filePath string) error {
 
 // OpenDingTalk opens the local DingTalk desktop client via its registered URI scheme.
 func OpenDingTalk() error {
-	verb, _ := syscall.UTF16PtrFromString("open")
-	target, _ := syscall.UTF16PtrFromString("dingtalk://dingtalkclient/action/open_im")
-	r, _, err := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	r, err := shellExecuteSTA("open", "dingtalk://dingtalkclient/action/open_im")
 	if r <= 32 {
 		return errors.New("无法拉起本地钉钉客户端: " + err.Error())
 	}
@@ -299,9 +327,7 @@ func OpenInExplorer(dir string) error {
 	if clean == "" {
 		return errors.New("目录路径为空")
 	}
-	verb, _ := syscall.UTF16PtrFromString("explore")
-	target, _ := syscall.UTF16PtrFromString(clean)
-	r, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	r, _ := shellExecuteSTA("explore", clean)
 	if r > 32 {
 		return nil
 	}
@@ -451,6 +477,17 @@ func OpenExternalURL(rawURL string) error {
 		errs = append(errs, "explorer: "+err.Error())
 	}
 	return fmt.Errorf("无法自动拉起系统浏览器（%s），请复制授权链接手动在浏览器打开", strings.Join(errs, "; "))
+}
+
+// IsDesktopUIPIBlocked performs a fast (<0.2ms) check of whether StarHelm is running at a strictly
+// lower Windows integrity level than explorer.exe (Shell_TrayWnd), avoiding a full OS process-table scan at cold boot.
+func IsDesktopUIPIBlocked() bool {
+	selfIL, ok := getCurrentProcessIntegrityLevel()
+	if !ok || selfIL >= ilHigh {
+		return false
+	}
+	desktopIL, hasDesk := getDesktopTrayIntegrityLevel(selfIL)
+	return hasDesk && desktopIL >= ilHigh
 }
 
 // CheckDesktopPrivilegeNotice checks whether StarHelm is running at a strictly lower Windows integrity level
@@ -673,6 +710,7 @@ func getIntegrityFromProcessHandle(hp uintptr) (uint32, bool, bool) {
 		return 0, false, false
 	}
 	buf := make([]byte, need)
+	defer runtime.KeepAlive(buf)
 	ok2, _, err2 := procGetTokenInformation.Call(ht, tokenIntegrityLevel, uintptr(unsafe.Pointer(&buf[0])), uintptr(need), uintptr(unsafe.Pointer(&need)))
 	if ok2 == 0 {
 		return 0, false, errors.Is(err2, syscall.ERROR_ACCESS_DENIED)
@@ -695,6 +733,7 @@ func getIntegrityFromProcessHandle(hp uintptr) (uint32, bool, bool) {
 		return 0, false, false
 	}
 	rid := *(*uint32)(unsafe.Pointer(subPtr))
+	runtime.KeepAlive(buf)
 	return rid, true, false
 }
 

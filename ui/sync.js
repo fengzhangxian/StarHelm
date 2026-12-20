@@ -360,6 +360,7 @@
       S.multiUpdatePollTimer = null;
     }
     S.multiUpdatePollTicks = 0;
+    S.multiUpdatePollInFlight = false;
   }
 
   function hasActiveMultiUpdateProgress() {
@@ -384,12 +385,16 @@
   function startMultiUpdatePolling() {
     if (S.multiUpdatePollTimer) return;
     S.multiUpdatePollTicks = 0;
+    S.multiUpdatePollInFlight = false;
     S.multiUpdatePollTimer = setInterval(async () => {
+      if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
+      if (S.multiUpdatePollInFlight) return;
       S.multiUpdatePollTicks += 1;
       if (S.multiUpdatePollTicks > 200 || !isSettingsModalOpen()) {
         stopMultiUpdatePolling();
         return;
       }
+      S.multiUpdatePollInFlight = true;
       try {
         const res = await C()?.callBackend?.('checkMultiHostUpdates', { pollOnly: true });
         if (res && typeof res === 'object') {
@@ -408,7 +413,10 @@
           }
           if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        S.multiUpdatePollInFlight = false;
+      }
       if (!hasActiveMultiUpdateProgress()) {
         stopMultiUpdatePolling();
       }
@@ -1223,6 +1231,267 @@
     if (creds) sc.syncCredentials = Boolean(creds.checked);
   }
 
+  const REMOTE_HOST_MONITOR_SVG = '<svg class="rhb-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>';
+
+  function normalizePathKey(p) {
+    return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
+
+  function getSyncStatusFrom(snap) {
+    return snap?.syncStatus || S.status || C()?.ui?.snap?.syncStatus || null;
+  }
+
+  function getSelfHostIdFrom(snap) {
+    const s = snap || C()?.ui?.snap;
+    return String(s?.syncStatus?.hostId || s?.connectStatus?.hostId || S.status?.hostId || '').trim();
+  }
+
+  function getCanonicalIdForLocalRepo(repoPath, snap) {
+    const target = normalizePathKey(repoPath);
+    if (!target) return '';
+    const ss = getSyncStatusFrom(snap);
+    const mappings = Array.isArray(ss?.repoMappings) ? ss.repoMappings : [];
+    const hit = mappings.find(mp => normalizePathKey(mp?.localPath) === target);
+    return hit ? String(hit.repoCanonicalId || '').trim() : '';
+  }
+
+  function resolveHostNameById(hostId, snap) {
+    const hid = String(hostId || '').trim();
+    if (!hid) return '';
+    const s = snap || C()?.ui?.snap;
+    const ss = getSyncStatusFrom(s);
+    const selfHost = getSelfHostIdFrom(s);
+    if (selfHost && hid.toLowerCase() === selfHost.toLowerCase()) {
+      return String(ss?.hostName || s?.connectStatus?.hostName || '本机').trim();
+    }
+    const peers = Array.isArray(ss?.peers) ? ss.peers : [];
+    const peer = peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
+    if (peer?.hostName) return String(peer.hostName).trim();
+    const members = Array.isArray(ss?.members) ? ss.members : [];
+    const mem = members.find(m => String(m?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
+    if (mem?.hostName) return String(mem.hostName).trim();
+    return hid;
+  }
+
+  function getDispatchTargetHosts(snap) {
+    const s = snap || C()?.ui?.snap;
+    const ss = getSyncStatusFrom(s);
+    if (!ss || !ss.enabled) return [];
+    const selfHostId = getSelfHostIdFrom(s);
+    const selfHostName = String(ss.hostName || s?.connectStatus?.hostName || '本机').trim() || '本机';
+    const rawPeers = Array.isArray(ss.peers) ? ss.peers : [];
+    const remoteDesktopPeers = rawPeers.filter(p => {
+      if (!p || !p.hostId) return false;
+      const pid = String(p.hostId).trim();
+      if (!pid) return false;
+      if (selfHostId && pid.toLowerCase() === selfHostId.toLowerCase()) return false;
+      const role = String(p.role || '').trim().toLowerCase();
+      if (role === 'mobile') return false;
+      return true;
+    });
+    if (remoteDesktopPeers.length === 0) return [];
+
+    const tasks = Array.isArray(s?.tasks) ? s.tasks : [];
+    let localRunningCount = 0;
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      if (!t || (t.st !== 'running' && t.st !== 'needs_me')) continue;
+      const oid = String(t.ownerHostId || '').trim();
+      if (!oid || (selfHostId && oid.toLowerCase() === selfHostId.toLowerCase())) {
+        localRunningCount++;
+      }
+    }
+    const localMaxConc = Math.max(1, Number(s?.settings?.maxConcurrency || 4));
+    const localMappings = Array.isArray(ss.repoMappings) ? ss.repoMappings : [];
+    const localRepos = Array.isArray(s?.settings?.repos) ? s.settings.repos : [];
+    const mappedLocalRepos = localMappings
+      .filter(mp => mp && mp.repoCanonicalId)
+      .map(mp => {
+        const matched = localRepos.find(r => normalizePathKey(r.path) === normalizePathKey(mp.localPath));
+        return {
+          canonicalId: String(mp.repoCanonicalId).trim(),
+          name: String(mp.repoName || matched?.name || mp.repoCanonicalId).trim(),
+          path: String(mp.localPath || matched?.path || '').trim(),
+          isGit: matched ? Boolean(matched.isGit) : true,
+        };
+      });
+
+    const selfEntry = {
+      hostId: selfHostId,
+      hostName: selfHostName,
+      role: 'desktop_admin',
+      isSelf: true,
+      online: true,
+      connectEnabled: true,
+      reachable: true,
+      activeRuns: localRunningCount,
+      maxConcurrency: localMaxConc,
+      loadText: localRunningCount > 0 ? `${localRunningCount}/${localMaxConc}` : '空闲',
+      readyStations: Array.isArray(s?.stations) ? s.stations : [],
+      repoEntries: mappedLocalRepos,
+      mappedRepos: mappedLocalRepos.map(r => r.canonicalId),
+    };
+
+    const mappedRemotes = remoteDesktopPeers.map(p => {
+      const online = Boolean(p.online);
+      const connectEnabled = p.connectEnabled !== false;
+      const reachable = Boolean(online && connectEnabled);
+      const activeRuns = Math.max(0, Number(p.activeRuns || 0));
+      const maxConcurrency = Math.max(0, Number(p.maxConcurrency || 0));
+      const loadText = !online
+        ? '离线'
+        : (!connectEnabled
+            ? '未开直连'
+            : (activeRuns <= 0 ? '空闲' : (maxConcurrency > 0 ? `${activeRuns}/${maxConcurrency}` : `忙碌 ${activeRuns}`)));
+      const loadRatio = maxConcurrency > 0 ? (activeRuns / maxConcurrency) : (activeRuns / 4);
+      const rawRepoEntries = Array.isArray(p.repoEntries) ? p.repoEntries : [];
+      const rawMappedIds = Array.isArray(p.mappedRepos) ? p.mappedRepos : [];
+      const repoEntries = rawRepoEntries.length > 0
+        ? rawRepoEntries.filter(r => r && r.canonicalId).map(r => ({
+            canonicalId: String(r.canonicalId).trim(),
+            name: String(r.name || r.canonicalId).trim(),
+          }))
+        : rawMappedIds.filter(Boolean).map(cid => {
+            const cleanCid = String(cid).trim();
+            const localMatch = localMappings.find(mp => String(mp?.repoCanonicalId || '').trim().toLowerCase() === cleanCid.toLowerCase());
+            return {
+              canonicalId: cleanCid,
+              name: String(localMatch?.repoName || cleanCid.split('/').pop() || cleanCid).trim(),
+            };
+          });
+      return {
+        hostId: String(p.hostId).trim(),
+        hostName: String(p.hostName || p.hostId).trim(),
+        role: String(p.role || 'desktop_admin').trim(),
+        isSelf: false,
+        online,
+        connectEnabled,
+        reachable,
+        activeRuns,
+        maxConcurrency,
+        loadText,
+        _loadRatio: loadRatio,
+        readyStations: Array.isArray(p.readyStations) ? p.readyStations : [],
+        repoEntries,
+        mappedRepos: rawMappedIds,
+      };
+    });
+
+    mappedRemotes.sort((a, b) => {
+      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
+      if (a.reachable && b.reachable) {
+        if (a._loadRatio !== b._loadRatio) return a._loadRatio - b._loadRatio;
+        if (a.activeRuns !== b.activeRuns) return a.activeRuns - b.activeRuns;
+      }
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.hostName.localeCompare(b.hostName);
+    });
+
+    return [selfEntry, ...mappedRemotes];
+  }
+
+  function getRemoteHostBadgeInfo(task, snap) {
+    if (!task) return null;
+    const s = snap || C()?.ui?.snap;
+    const ss = getSyncStatusFrom(s);
+    const selfHost = getSelfHostIdFrom(s);
+    const peers = Array.isArray(ss?.peers) ? ss.peers : [];
+    const findPeer = hid => peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hid.toLowerCase()) || null;
+
+    const ownerHostId = String(task.ownerHostId || '').trim();
+    if (ownerHostId && (selfHost ? ownerHostId.toLowerCase() !== selfHost.toLowerCase() : Boolean(ss?.enabled))) {
+      const peer = findPeer(ownerHostId);
+      const hostName = String(task.ownerHostName || peer?.hostName || resolveHostNameById(ownerHostId, s) || ownerHostId).trim();
+      const online = peer ? Boolean(peer.online) : true;
+      const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
+      const reachable = Boolean(online && connectEnabled);
+      const stateTip = !online ? '当前离线' : (!connectEnabled ? '在线·未开直连' : '在线');
+      return {
+        kind: 'owner',
+        hostId: ownerHostId,
+        hostName,
+        online,
+        connectEnabled,
+        reachable,
+        label: hostName,
+        title: `由「${hostName}」执行（${stateTip}）`,
+      };
+    }
+
+    const targetHostId = String(task.targetHostId || task.scheduledDispatch?.targetHostId || '').trim();
+    if (targetHostId && task.st === 'inbox' && (selfHost ? targetHostId.toLowerCase() !== selfHost.toLowerCase() : Boolean(ss?.enabled))) {
+      const peer = findPeer(targetHostId);
+      const hostName = String(peer?.hostName || resolveHostNameById(targetHostId, s) || targetHostId).trim();
+      const online = peer ? Boolean(peer.online) : true;
+      const connectEnabled = peer ? (peer.connectEnabled !== false) : true;
+      const reachable = Boolean(online && connectEnabled);
+      const stateTip = !online ? '（当前离线）' : (!connectEnabled ? '（未开直连）' : '');
+      return {
+        kind: 'target',
+        hostId: targetHostId,
+        hostName,
+        online,
+        connectEnabled,
+        reachable,
+        label: '→ ' + hostName,
+        title: `计划在「${hostName}」执行${stateTip}`,
+      };
+    }
+
+    return null;
+  }
+
+  function renderHostPillHTML({ label, title, online, reachable, kind = 'owner', compact = false, extraClass = '' }) {
+    const toneCls = !online ? 'is-offline' : (reachable ? 'is-online' : 'is-amber');
+    const kindCls = kind === 'target' ? 'is-target' : 'is-owner';
+    const cls = ['remote-host-badge', toneCls, kindCls, compact ? 'is-compact' : '', extraClass].filter(Boolean).join(' ');
+    return `<span class="${cls}" title="${esc(title || label)}"><i class="rhb-dot" aria-hidden="true"></i>${REMOTE_HOST_MONITOR_SVG}<span class="rhb-name">${esc(label)}</span>${!online ? '<span class="rhb-state">离线</span>' : ''}</span>`;
+  }
+
+  function renderRemoteHostBadge(task, snap, opts = {}) {
+    const info = getRemoteHostBadgeInfo(task, snap);
+    if (!info) return '';
+    return renderHostPillHTML({
+      label: info.label,
+      title: info.title,
+      online: info.online,
+      reachable: info.reachable,
+      kind: info.kind,
+      compact: Boolean(opts.compact),
+      extraClass: String(opts.extraClass || ''),
+    });
+  }
+
+  function renderHostBadgeById(hostId, snap, opts = {}) {
+    const hid = String(hostId || '').trim();
+    if (!hid) return '';
+    const s = snap || C()?.ui?.snap;
+    const ss = getSyncStatusFrom(s);
+    const selfHost = getSelfHostIdFrom(s);
+    const isSelf = Boolean(selfHost && hid.toLowerCase() === selfHost.toLowerCase());
+    if (isSelf && !opts.includeSelf) return '';
+    const peers = Array.isArray(ss?.peers) ? ss.peers : [];
+    const peer = isSelf ? null : (peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hid.toLowerCase()) || null);
+    const hostName = isSelf
+      ? (String(ss?.hostName || s?.connectStatus?.hostName || '本机').trim() || '本机')
+      : String(peer?.hostName || resolveHostNameById(hid, s) || hid).trim();
+    const online = isSelf ? true : (peer ? Boolean(peer.online) : true);
+    const connectEnabled = isSelf ? true : (peer ? (peer.connectEnabled !== false) : true);
+    const reachable = Boolean(online && connectEnabled);
+    const prefix = String(opts.prefix || '');
+    const displayLabel = isSelf && opts.selfLabel ? opts.selfLabel : (prefix ? `${prefix}${hostName}` : hostName);
+    const stateTip = isSelf ? '本机' : (!online ? '当前离线' : (!connectEnabled ? '在线·未开直连' : '在线'));
+    return renderHostPillHTML({
+      label: displayLabel,
+      title: opts.title || `执行主机：${hostName}（${stateTip}）`,
+      online,
+      reachable,
+      kind: isSelf ? 'target' : 'owner',
+      compact: opts.compact !== false,
+      extraClass: String(opts.extraClass || ''),
+    });
+  }
+
   function getRemoteOwnerInfo(task, snap) {
     const s = snap || C()?.ui?.snap;
     const selfHost = String(s?.syncStatus?.hostId || s?.connectStatus?.hostId || S.status?.hostId || '').trim();
@@ -1265,11 +1534,8 @@
     };
   }
 
-  function renderOwnerBadge(task, snap) {
-    const info = getRemoteOwnerInfo(task, snap);
-    if (!info) return '';
-    const isRunning = task.st === 'running' || task.st === 'needs_me';
-    return `<span class="cr-mono-chip sync-owner-badge" title="由其他主机 ${esc(info.hostName)} 执行">${esc(info.hostName)}${isRunning ? ' · 运行中' : ''}</span>`;
+  function renderOwnerBadge(task, snap, opts = {}) {
+    return renderRemoteHostBadge(task, snap, opts);
   }
 
   function renderHandoffButton(task, snap) {
@@ -2253,6 +2519,12 @@
     captureSettingsTab,
     getRemoteOwnerInfo,
     getRemoteBannerState,
+    getDispatchTargetHosts,
+    getRemoteHostBadgeInfo,
+    renderRemoteHostBadge,
+    resolveHostNameById,
+    renderHostBadgeById,
+    getCanonicalIdForLocalRepo,
     getCachedRemoteScreen: (taskId) => String(S.remoteLastScreenText[taskId] || ''),
     renderOwnerBadge,
     renderHandoffButton,

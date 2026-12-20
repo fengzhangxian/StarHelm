@@ -445,6 +445,9 @@ func MergeSourceMedia(existing, incoming []domain.SourceMedia) []domain.SourceMe
 		if out.LocalPath == "" && prev.LocalPath != "" {
 			out.LocalPath = prev.LocalPath
 		}
+		if strings.TrimSpace(out.BlobSHA256) == "" && strings.TrimSpace(prev.BlobSHA256) != "" {
+			out.BlobSHA256 = strings.TrimSpace(prev.BlobSHA256)
+		}
 		if out.PreviewURL == "" && prev.PreviewURL != "" {
 			out.PreviewURL = prev.PreviewURL
 		}

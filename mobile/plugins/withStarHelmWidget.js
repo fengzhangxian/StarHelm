@@ -2087,6 +2087,13 @@ data class WidgetStationItem(
     val ready: Boolean,
 )
 
+data class WidgetPeerItem(
+    val hostId: String,
+    val hostName: String,
+    val online: Boolean,
+    val activeRuns: Int = 0,
+)
+
 data class WidgetListRow(
     val isSection: Boolean,
     val sectionTitle: String = "",
@@ -2126,6 +2133,8 @@ data class WidgetTaskItem(
     val spanLabel: String = "",
     val pinned: Boolean = false,
     val syncKey: String = "",
+    val ownerHostName: String = "",
+    val targetHostName: String = "",
 )
 
 object StarHelmWidgetStore {
@@ -2134,6 +2143,7 @@ object StarHelmWidgetStore {
     private const val KEY_IMAGE_CACHE = "image_cache_json"
     private const val KEY_HOLIDAYS = "calendar_holidays_json"
     private const val KEY_STATIONS = "stations_json"
+    private const val KEY_PEERS = "peers_json"
     private const val KEY_PENDING = "pending_actions_json"
     private const val KEY_PENDING_CREATES = "pending_creates_json"
     private const val KEY_RECENT_COMPLETED = "recent_completed_json"
@@ -2524,6 +2534,39 @@ object StarHelmWidgetStore {
     }
 
     @Synchronized
+    fun savePeersJson(context: Context, json: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PEERS, json)
+            .apply()
+    }
+
+    @Synchronized
+    fun loadPeers(context: Context): List<WidgetPeerItem> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PEERS, "[]") ?: "[]"
+        val out = ArrayList<WidgetPeerItem>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val hostId = obj.optString("hostId", "").trim()
+                if (hostId.isBlank()) continue
+                out.add(
+                    WidgetPeerItem(
+                        hostId = hostId,
+                        hostName = obj.optString("hostName", hostId).ifBlank { hostId },
+                        online = obj.optBoolean("online", false),
+                        activeRuns = obj.optInt("activeRuns", 0).coerceAtLeast(0),
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    @Synchronized
     fun isCalendarWeekCollapsed(context: Context): Boolean {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_CAL_WEEK_COLLAPSED, false)
@@ -2842,6 +2885,7 @@ object StarHelmWidgetStore {
         startAt: String = "",
         dispatchAfter: Boolean = false,
         stationId: String = "",
+        targetHostId: String = "",
     ): String {
         val id = "widget_\${System.currentTimeMillis()}_\${(1000..9999).random()}"
         val syncKey = "local:mob_\$id"
@@ -2881,6 +2925,7 @@ object StarHelmWidgetStore {
                 put("priority", priority)
                 put("dispatchAfter", dispatchAfter)
                 if (stationId.isNotBlank()) put("stationId", stationId)
+                if (targetHostId.isNotBlank()) put("targetHostId", targetHostId)
                 put("createdAt", System.currentTimeMillis())
             }
             creates.put(draft)
@@ -3154,6 +3199,8 @@ object StarHelmWidgetStore {
             spanLabel = obj.optString("spanLabel", ""),
             pinned = obj.optBoolean("pinned", false),
             syncKey = obj.optString("syncKey", ""),
+            ownerHostName = obj.optString("ownerHostName", ""),
+            targetHostName = obj.optString("targetHostName", ""),
         )
     }
 
@@ -3407,7 +3454,7 @@ object StarHelmWidgetStore {
         title: String,
         isOverdue: Boolean,
         scaleComp: Float = 1f,
-        cfg: WidgetConfig = getConfig(context),
+        cfg: WidgetAppearanceConfig = getConfig(context),
     ): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_section)
         rv.setTextViewText(R.id.widget_section_title, title)
@@ -3433,7 +3480,7 @@ object StarHelmWidgetStore {
         item: WidgetTaskItem,
         view: String = "today",
         scaleComp: Float = 1f,
-        cfg: WidgetConfig = getConfig(context),
+        cfg: WidgetAppearanceConfig = getConfig(context),
     ): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         val displayTitle = if (item.pinned) "★ \${item.title}" else item.title
@@ -3845,7 +3892,7 @@ object StarHelmWidgetStore {
     }
 
     @Synchronized
-    fun dispatchTaskOffline(context: Context, taskId: String, stationId: String = "") {
+    fun dispatchTaskOffline(context: Context, taskId: String, stationId: String = "", targetHostId: String = "") {
         if (taskId.isBlank()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var taskSyncKey = ""
@@ -3873,6 +3920,7 @@ object StarHelmWidgetStore {
                     if (c.optString("id") == taskId) {
                         c.put("dispatchAfter", true)
                         if (stationId.isNotBlank()) c.put("stationId", stationId)
+                        if (targetHostId.isNotBlank()) c.put("targetHostId", targetHostId)
                         break
                     }
                 }
@@ -3891,6 +3939,7 @@ object StarHelmWidgetStore {
             if (taskSyncKey.isNotBlank()) act.put("syncKey", taskSyncKey)
             act.put("action", "dispatch")
             if (stationId.isNotBlank()) act.put("stationId", stationId)
+            if (targetHostId.isNotBlank()) act.put("targetHostId", targetHostId)
             act.put("at", System.currentTimeMillis())
             pend.put(act)
             editor.putString(KEY_PENDING, pend.toString())
@@ -5140,7 +5189,7 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
     @Volatile
     private var rows: List<WidgetListRow> = emptyList()
     @Volatile
-    private var cachedCfg: WidgetConfig = WidgetConfig()
+    private var cachedCfg: WidgetAppearanceConfig = WidgetAppearanceConfig()
     @Volatile
     private var cachedView: String = "today"
 
@@ -5199,7 +5248,7 @@ private class StarHelmCalendarWidgetFactory(private val context: Context) : Remo
     @Volatile
     private var items: List<WidgetTaskItem> = emptyList()
     @Volatile
-    private var cachedCfg: WidgetConfig = WidgetConfig()
+    private var cachedCfg: WidgetAppearanceConfig = WidgetAppearanceConfig()
 
     override fun onCreate() {}
 
@@ -5264,6 +5313,17 @@ class StarHelmWidgetBridgeModule(private val reactCtx: ReactApplicationContext) 
         } catch (e: Exception) {
             Log.e("StarHelmWidget", "Bridge updateStations failed", e)
             promise.reject("WIDGET_STATIONS_ERR", e)
+        }
+    }
+
+    @ReactMethod
+    fun updatePeers(peersJson: String, promise: Promise) {
+        try {
+            StarHelmWidgetStore.savePeersJson(reactCtx, peersJson)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            Log.e("StarHelmWidget", "Bridge updatePeers failed", e)
+            promise.reject("WIDGET_PEERS_ERR", e)
         }
     }
 

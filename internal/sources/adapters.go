@@ -2632,22 +2632,10 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	out.ProjectName = spaceName
 	out.CanCreate = true
 
-	// Lazily discover parent's workitemTypeId & sprintId when missing on Yunxiao tasks
+	// Lazily discover parent's workitemTypeId & sprintId in parallel with metadata/members/types!
 	parentWtID := strings.TrimSpace(parent.SourceWorkItemTypeID)
 	parentSprintID := ""
-	if parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.ExternalID) != "" {
-		if rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
-			"organizationId": orgID,
-			"workItemId":     strings.TrimSpace(parent.ExternalID),
-		}); err == nil {
-			if objs := decodeJSONObjects(rawWI, "workitem", "data", "result"); len(objs) > 0 {
-				if parentWtID == "" {
-					parentWtID = extractObjectID(objs[0]["workitemType"], objs[0]["workitemTypeId"], objs[0]["workItemTypeId"])
-				}
-				parentSprintID = extractObjectID(objs[0]["sprint"], objs[0]["sprintId"])
-			}
-		}
-	}
+	discoveredWtID := ""
 
 	var wg sync.WaitGroup
 	var members []domain.TaskMemberOption
@@ -2675,6 +2663,45 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		}
 	}
 	y.memberMu.Unlock()
+
+	if parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.ExternalID) != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
+				"organizationId": orgID,
+				"workItemId":     strings.TrimSpace(parent.ExternalID),
+			}); err == nil {
+				if objs := decodeJSONObjects(rawWI, "workitem", "data", "result"); len(objs) > 0 {
+					if parentWtID == "" {
+						discoveredWtID = extractObjectID(objs[0]["workitemType"], objs[0]["workitemTypeId"], objs[0]["workItemTypeId"])
+					}
+					parentSprintID = extractObjectID(objs[0]["sprint"], objs[0]["sprintId"])
+				}
+			}
+			// If parentWtID was initially missing and just discovered, fetch SUB relation types here in parallel.
+			if parentWtID == "" && discoveredWtID != "" && !hasCachedTypes {
+				if rawSub, err := client.CallTool(ctx, "yunxiao__list_work_item_relation_work_item_types", map[string]any{
+					"organizationId": orgID,
+					"workItemTypeId": discoveredWtID,
+					"relationType":   "SUB",
+				}); err == nil {
+					for _, obj := range decodeJSONObjects(rawSub, "workitemTypes", "workItemTypes", "items", "data", "result") {
+						id := fallbackStr(strAny(obj["id"]), strAny(obj["identifier"]))
+						if id == "" {
+							continue
+						}
+						cat := normalizeYunxiaoTypeCat(strAny(obj["categoryId"]), strAny(obj["category"]), strAny(obj["name"]))
+						subTypes = append(subTypes, domain.YunxiaoWorkitemTypeOption{
+							ID:       id,
+							Name:     fallbackStr(strAny(obj["name"]), cat),
+							Category: cat,
+						})
+					}
+				}
+			}
+		}()
+	}
 
 	if !hasCachedMeta {
 		wg.Add(2)
@@ -2806,6 +2833,10 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 		}()
 	}
 	wg.Wait()
+	if parentWtID == "" && discoveredWtID != "" {
+		parentWtID = discoveredWtID
+		typeCacheKey = orgID + ":" + spaceID + ":" + parentWtID
+	}
 
 	out.Members = members
 	if hasCachedMeta {
@@ -2814,16 +2845,19 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	} else {
 		out.Sprints = sprints
 		out.Versions = versions
-		y.memberMu.Lock()
-		if y.splitMetaCache == nil {
-			y.splitMetaCache = map[string]yxSplitMetaCacheEntry{}
+		// Never poison the 10m cache with empty results on transient RPC failures.
+		if len(sprints) > 0 || len(versions) > 0 {
+			y.memberMu.Lock()
+			if y.splitMetaCache == nil {
+				y.splitMetaCache = map[string]yxSplitMetaCacheEntry{}
+			}
+			y.splitMetaCache[metaCacheKey] = yxSplitMetaCacheEntry{
+				sprints:   append([]domain.YunxiaoSprintOption(nil), sprints...),
+				versions:  append([]domain.YunxiaoVersionOption(nil), versions...),
+				fetchedAt: time.Now(),
+			}
+			y.memberMu.Unlock()
 		}
-		y.splitMetaCache[metaCacheKey] = yxSplitMetaCacheEntry{
-			sprints:   append([]domain.YunxiaoSprintOption(nil), sprints...),
-			versions:  append([]domain.YunxiaoVersionOption(nil), versions...),
-			fetchedAt: time.Now(),
-		}
-		y.memberMu.Unlock()
 	}
 	out.DefaultSprintID = resolveDefaultYunxiaoSprintID(parentSprintID, out.Sprints, time.Now())
 	if hasCachedTypes {

@@ -50,8 +50,33 @@ type splitJobManager struct {
 	lastPersistedGen uint64
 
 	// Optional test hooks (nil in production).
-	proposalFn func(ctx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error)
-	applyFn    func(ctx context.Context, parentTaskID string, items []domain.SubtaskSplitItem) (domain.ApplyTaskSplitResult, error)
+	proposalFn         func(ctx context.Context, taskID string, opts domain.SplitProposalOptions, onStage func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error)
+	applyFn            func(ctx context.Context, parentTaskID string, items []domain.SubtaskSplitItem) (domain.ApplyTaskSplitResult, error)
+	leaseRenewInterval time.Duration
+}
+
+func (m *splitJobManager) findJobByRunLocked(taskID string, runID uint64, entry *splitJobEntry) (string, *splitJobEntry) {
+	if e, ok := m.jobs[taskID]; ok && e != nil && e.runID == runID && (entry == nil || e == entry) {
+		return taskID, e
+	}
+	if entry != nil {
+		if curID := strings.TrimSpace(entry.job.TaskID); curID != "" {
+			if e, ok := m.jobs[curID]; ok && e == entry && e.runID == runID {
+				return curID, e
+			}
+		}
+		for k, e := range m.jobs {
+			if e == entry && e.runID == runID {
+				return k, e
+			}
+		}
+	}
+	for k, e := range m.jobs {
+		if e != nil && e.runID == runID {
+			return k, e
+		}
+	}
+	return "", nil
 }
 
 func normalizeSplitMaxConcurrency(n int) int {
@@ -322,6 +347,9 @@ func (m *splitJobManager) snapshotForPersistLocked() (uint64, []domain.SplitJob)
 		}
 		isTerminal := j.Status == domain.SplitJobDone || j.Status == domain.SplitJobFailed || j.Status == domain.SplitJobCancelled
 		if isTerminal && !j.UpdatedAt.IsZero() && now.Sub(j.UpdatedAt) > splitJobsPersistMaxAge {
+			if e.cancel == nil {
+				delete(m.jobs, k)
+			}
 			continue
 		}
 		out = append(out, compactSplitJobForPersist(j))
@@ -1245,20 +1273,21 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 	m.emitChangedLocked(id)
 	m.mu.Unlock()
 
-	go m.runProposalWorker(runCtx, id, runID, opts)
+	go m.runProposalWorker(runCtx, id, runID, entry, opts)
 	return snapshot, nil
 }
 
-func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID string, runID uint64, opts domain.SplitProposalOptions) {
+func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID string, runID uint64, entry *splitJobEntry, opts domain.SplitProposalOptions) {
 	// Acquire dynamic concurrency slot while honoring cancellation and live limit changes.
 	if !m.acquireSlot(runCtx) {
-		m.finishCancelled(taskID, runID)
+		m.finishCancelled(taskID, runID, entry)
 		return
 	}
 	defer m.releaseSlot()
 
 	// Cross-host split job lease: prevent duplicate AI split draft generation across hosts.
 	var splitJobLeaseTok *domain.SyncLeaseToken
+	var leaseRenewStop chan struct{}
 	if m.sched != nil {
 		if coord := m.sched.activeSyncCoord(); coord != nil {
 			parentSyncKey := taskID
@@ -1266,10 +1295,17 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 				parentSyncKey = store.ComputeTaskSyncKey(*pt)
 			}
 			tok, won, lErr := coord.AcquireLease(runCtx, "split_job:"+parentSyncKey, fmt.Sprintf("split_job_%d", runID), 3*time.Minute)
-			if !won || lErr != nil {
+			if lErr != nil {
+				if runCtx.Err() != nil {
+					m.finishCancelled(taskID, runID, entry)
+					return
+				}
+				// Transient RPC/network failure acquiring lease: log and proceed locally rather than misreporting peer contention.
+				fmt.Fprintf(os.Stderr, "[split_queue] acquire lease transient error for %s: %v (proceeding locally)\n", parentSyncKey, lErr)
+			} else if !won {
 				nowSkip := time.Now().UTC()
 				m.mu.Lock()
-				if e, ok := m.jobs[taskID]; ok && e.runID == runID {
+				if curKey, e := m.findJobByRunLocked(taskID, runID, entry); e != nil {
 					e.cancel = nil
 					e.job.UpdatedAt = nowSkip
 					e.job.FinishedAt = &nowSkip
@@ -1281,13 +1317,38 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 						e.job.Stage = "其他主机正在生成拆单方案"
 						e.job.Error = "其他主机正在生成该任务的拆单方案，已跳过重复执行"
 					}
-					m.emitChangedLocked(taskID)
+					m.emitChangedLocked(curKey)
 				}
 				m.mu.Unlock()
 				return
+			} else if tok != nil {
+				splitJobLeaseTok = tok
+				leaseRenewStop = make(chan struct{})
+				renewEvery := m.leaseRenewInterval
+				if renewEvery <= 0 {
+					renewEvery = 60 * time.Second
+				}
+				go func(c domain.SyncCoordinator, lt *domain.SyncLeaseToken, stopCh <-chan struct{}, interval time.Duration) {
+					tk := time.NewTicker(interval)
+					defer tk.Stop()
+					for {
+						select {
+						case <-stopCh:
+							return
+						case <-runCtx.Done():
+							return
+						case <-tk.C:
+							rCtx, rCancel := context.WithTimeout(context.Background(), 10*time.Second)
+							_ = c.RenewLease(rCtx, lt, 3*time.Minute)
+							rCancel()
+						}
+					}
+				}(coord, splitJobLeaseTok, leaseRenewStop, renewEvery)
 			}
-			splitJobLeaseTok = tok
 		}
+	}
+	if leaseRenewStop != nil {
+		defer close(leaseRenewStop)
 	}
 	if splitJobLeaseTok != nil {
 		defer func() {
@@ -1302,10 +1363,10 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 	}
 
 	// Mark active start time when slot is acquired.
-	m.updateStage(taskID, runID, domain.SplitJobPreparing, "准备拆单上下文", true)
+	m.updateStage(taskID, runID, entry, domain.SplitJobPreparing, "准备拆单上下文", true)
 
 	onStage := func(st domain.SplitJobStatus, stage string) {
-		m.updateStage(taskID, runID, st, stage, false)
+		m.updateStage(taskID, runID, entry, st, stage, false)
 	}
 
 	var prop domain.SubtaskSplitProposal
@@ -1317,15 +1378,15 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 	}
 
 	if runCtx.Err() != nil {
-		m.finishCancelled(taskID, runID)
+		m.finishCancelled(taskID, runID, entry)
 		return
 	}
 
 	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.jobs[taskID]
-	if !ok || e.runID != runID {
+	curKey, e := m.findJobByRunLocked(taskID, runID, entry)
+	if e == nil {
 		return
 	}
 	e.cancel = nil
@@ -1346,7 +1407,7 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 			e.job.Stage = "拆单失败"
 			e.job.Error = err.Error()
 		}
-		m.emitChangedLocked(taskID)
+		m.emitChangedLocked(curKey)
 		return
 	}
 
@@ -1450,15 +1511,15 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 	e.prevProposal = nil
 	e.prevItems = nil
 	e.prevStatus = ""
-	m.emitChangedLocked(taskID)
+	m.emitChangedLocked(curKey)
 }
 
-func (m *splitJobManager) updateStage(taskID string, runID uint64, st domain.SplitJobStatus, stage string, resetStart bool) {
+func (m *splitJobManager) updateStage(taskID string, runID uint64, entry *splitJobEntry, st domain.SplitJobStatus, stage string, resetStart bool) {
 	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.jobs[taskID]
-	if !ok || e.runID != runID {
+	curKey, e := m.findJobByRunLocked(taskID, runID, entry)
+	if e == nil {
 		return
 	}
 	if e.job.Status == st && e.job.Stage == stage && !resetStart {
@@ -1470,15 +1531,15 @@ func (m *splitJobManager) updateStage(taskID string, runID uint64, st domain.Spl
 		e.job.StartedAt = &now
 	}
 	e.job.UpdatedAt = now
-	m.emitChangedLocked(taskID)
+	m.emitChangedLocked(curKey)
 }
 
-func (m *splitJobManager) finishCancelled(taskID string, runID uint64) {
+func (m *splitJobManager) finishCancelled(taskID string, runID uint64, entry *splitJobEntry) {
 	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.jobs[taskID]
-	if !ok || e.runID != runID {
+	curKey, e := m.findJobByRunLocked(taskID, runID, entry)
+	if e == nil {
 		return
 	}
 	e.cancel = nil
@@ -1497,7 +1558,7 @@ func (m *splitJobManager) finishCancelled(taskID string, runID uint64) {
 	e.prevProposal = nil
 	e.prevItems = nil
 	e.prevStatus = ""
-	m.emitChangedLocked(taskID)
+	m.emitChangedLocked(curKey)
 }
 
 // BatchStartSplitJobs starts split jobs for multiple task IDs concurrently (bounded by worker pool).
@@ -1567,11 +1628,12 @@ func (s *Scheduler) CancelSplitJob(taskID string) (domain.SplitJob, bool) {
 		m.mu.Unlock()
 		return domain.SplitJob{}, false
 	}
-	if !isSplitJobRunningStatus(e.job.Status) || e.job.Status == domain.SplitJobApplying {
+	if !isSplitJobRunningStatus(e.job.Status) {
 		cp := cloneSplitJob(e.job)
 		m.mu.Unlock()
 		return cp, false
 	}
+	wasApplying := e.job.Status == domain.SplitJobApplying
 	m.seq++
 	newRunID := m.seq
 	e.runID = newRunID
@@ -1580,7 +1642,12 @@ func (s *Scheduler) CancelSplitJob(taskID string) (domain.SplitJob, bool) {
 	now := time.Now().UTC()
 	e.job.UpdatedAt = now
 	e.job.FinishedAt = &now
-	if len(e.prevItems) > 0 || (e.prevProposal != nil && e.prevProposal.Clarification != nil) {
+	if wasApplying && (len(e.job.DraftItems) > 0 || e.job.Proposal != nil) {
+		e.job.Status = domain.SplitJobReady
+		e.job.Stage = "已取消建单，可重试"
+		e.job.Notice = "已取消建单"
+		e.job.Error = ""
+	} else if len(e.prevItems) > 0 || (e.prevProposal != nil && e.prevProposal.Clarification != nil) {
 		e.job.Proposal = cloneSplitProposal(e.prevProposal)
 		e.job.DraftItems = cloneSplitItems(e.prevItems)
 		e.job.Status = domain.SplitJobReady
@@ -1869,12 +1936,15 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 			}
 		}
 	}
+	applyCtx, applyCancel := context.WithTimeout(s.splitParentCtx(), 5*time.Minute)
+	e.cancel = applyCancel
+	entryPtr := e
 	cp := cloneSplitJob(e.job)
 	m.emitChangedLocked(id)
 	m.mu.Unlock()
 
 	go func() {
-		applyCtx := s.splitParentCtx()
+		defer applyCancel()
 		var res domain.ApplyTaskSplitResult
 		var aErr error
 		if m.applyFn != nil {
@@ -1884,11 +1954,12 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 		}
 		doneAt := time.Now().UTC()
 		m.mu.Lock()
-		cur, exists := m.jobs[id]
-		if !exists || cur.runID != runID {
+		curKey, cur := m.findJobByRunLocked(id, runID, entryPtr)
+		if cur == nil {
 			m.mu.Unlock()
 			return
 		}
+		cur.cancel = nil
 		cur.job.UpdatedAt = doneAt
 		cur.job.FinishedAt = &doneAt
 		if aErr != nil {
@@ -1929,7 +2000,7 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 			}
 			cur.job.Error = ""
 		}
-		m.emitChangedLocked(id)
+		m.emitChangedLocked(curKey)
 		m.mu.Unlock()
 		if aErr == nil {
 			s.emit("state:changed", nil)
