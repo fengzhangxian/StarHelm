@@ -36,10 +36,16 @@
     joinMode: 'create', // create | join | recover
     busy: false,
     busyAction: '', // create | preview | join | recover | sync | compact | scan | approve | pair | migrate | revoke | clone
+    statusGen: 0,
+    refreshReqSeq: 0,
     spaceUsage: null,
     spaceUsageLoading: false,
+    spaceUsageLoadingGen: -1,
+    spaceUsageReqSeq: 0,
     spaceUsageSpaceId: '',
     spaceUsageFetchedAt: 0,
+    optionBusyByKey: Object.create(null),
+    optionSeqByKey: Object.create(null),
     revokingHostId: '',
     renamingHostId: '',
     renamingDraft: '',
@@ -946,19 +952,50 @@
     return '';
   }
 
+  function setSyncStatus(nextStatus, isMutation = false) {
+    if (!nextStatus || typeof nextStatus !== 'object') return;
+    const prevSpaceId = String(S.status?.spaceId || '').trim();
+    const nextSpaceId = String(nextStatus.spaceId || '').trim();
+    const spaceChanged = prevSpaceId !== nextSpaceId;
+    S.status = nextStatus;
+    if (isMutation || spaceChanged) {
+      S.statusGen += 1;
+    }
+    if (spaceChanged && (!nextSpaceId || (S.spaceUsageSpaceId && S.spaceUsageSpaceId !== nextSpaceId))) {
+      S.spaceUsage = null;
+      S.spaceUsageLoading = false;
+      S.spaceUsageSpaceId = '';
+      S.spaceUsageFetchedAt = 0;
+      S.spaceUsageReqSeq += 1;
+    }
+  }
+
   async function fetchSpaceUsage(force = false, silentRerender = false) {
     const core = C();
     const st = S.status || core?.ui?.snap?.syncStatus || null;
     const spaceId = String(st?.spaceId || '').trim();
     if (!core?.callBackend || !spaceId) return null;
-    if (S.spaceUsageLoading) return S.spaceUsage;
-    if (!force && S.spaceUsageSpaceId === spaceId && (Date.now() - S.spaceUsageFetchedAt) < 60000) {
+    const myGen = S.statusGen;
+    const mySpaceId = spaceId;
+    if (!force && S.spaceUsageLoading && S.spaceUsageSpaceId === mySpaceId && S.spaceUsageLoadingGen === myGen) {
       return S.spaceUsage;
     }
+    if (!force && S.spaceUsageSpaceId === mySpaceId && (Date.now() - S.spaceUsageFetchedAt) < 60000) {
+      return S.spaceUsage;
+    }
+    const myReqSeq = ++S.spaceUsageReqSeq;
     S.spaceUsageLoading = true;
-    S.spaceUsageSpaceId = spaceId;
+    S.spaceUsageLoadingGen = myGen;
+    S.spaceUsageSpaceId = mySpaceId;
+    let stale = false;
     try {
       const res = await core.callBackend('getSyncSpaceUsage', {});
+      const curSpaceId = String((S.status || core?.ui?.snap?.syncStatus)?.spaceId || '').trim();
+      const resSpaceId = String(res?.status?.spaceId || '').trim();
+      if (myReqSeq !== S.spaceUsageReqSeq || myGen !== S.statusGen || curSpaceId !== mySpaceId || (resSpaceId && resSpaceId !== mySpaceId)) {
+        stale = true;
+        return S.spaceUsage;
+      }
       const usage = normalizeSpaceUsage(res, false);
       if (usage) {
         S.spaceUsage = usage;
@@ -970,18 +1007,29 @@
       }
     } catch (_) {
       // Silent fallback when mailbox is offline or busy
+      const curSpaceId = String((S.status || core?.ui?.snap?.syncStatus)?.spaceId || '').trim();
+      if (myReqSeq !== S.spaceUsageReqSeq || myGen !== S.statusGen || curSpaceId !== mySpaceId) {
+        stale = true;
+      }
     } finally {
-      S.spaceUsageLoading = false;
-      S.spaceUsageFetchedAt = Date.now();
-      if (!silentRerender && isSettingsSyncTabOpen()) {
-        if (!isEditingInSettingsPane()) {
-          rerender(true);
-        } else {
-          const el = document.getElementById('syncQuotaBreakdown');
-          if (el) {
-            const html = renderSpaceUsageBreakdownInner();
-            el.innerHTML = html;
-            el.classList.toggle('is-empty', !html);
+      if (myReqSeq === S.spaceUsageReqSeq) {
+        S.spaceUsageLoading = false;
+      }
+      if (!stale) {
+        const curSpaceId = String((S.status || core?.ui?.snap?.syncStatus)?.spaceId || '').trim();
+        if (myReqSeq === S.spaceUsageReqSeq && myGen === S.statusGen && curSpaceId === mySpaceId) {
+          S.spaceUsageFetchedAt = Date.now();
+          if (!silentRerender && isSettingsSyncTabOpen()) {
+            if (!isEditingInSettingsPane()) {
+              rerender(true);
+            } else {
+              const el = document.getElementById('syncQuotaBreakdown');
+              if (el) {
+                const html = renderSpaceUsageBreakdownInner();
+                el.innerHTML = html;
+                el.classList.toggle('is-empty', !html);
+              }
+            }
           }
         }
       }
@@ -990,10 +1038,15 @@
   }
 
   async function refreshStatus() {
+    const myReqSeq = ++S.refreshReqSeq;
+    const myGen = S.statusGen;
     try {
       const res = await C()?.callBackend?.('getSyncStatus', {});
+      if (myReqSeq !== S.refreshReqSeq || myGen !== S.statusGen) {
+        return S.status;
+      }
       if (res?.status) {
-        S.status = res.status;
+        setSyncStatus(res.status, false);
         if (C()?.ui?.snap) C().ui.snap.syncStatus = res.status;
         renderStatusBar(res.status);
       }
@@ -1041,7 +1094,9 @@
       core.ui._settingsSnapRef = null;
     }
     if (core?.ui?.snap?.syncStatus) {
-      S.status = core.ui.snap.syncStatus;
+      setSyncStatus(core.ui.snap.syncStatus, true);
+    } else {
+      S.statusGen += 1;
     }
     renderStatusBar(S.status);
     if (opts.clearConfigDrafts) {
@@ -1061,9 +1116,10 @@
     S.drafts.webdavUrl = null;
     S.drafts.webdavUsername = null;
     S.drafts.webdavPassword = '';
-    S.renamingHostId = '';
-    S.renamingDraft = '';
-    S.renamingSaving = false;
+    if (!S.renamingSaving) {
+      S.renamingHostId = '';
+      S.renamingDraft = '';
+    }
     S.spaceUsageFetchedAt = 0;
   }
 
@@ -1553,19 +1609,19 @@
         <div class="sync-opt-list">
           <label class="sync-opt-row">
             <span>优先作为钉钉 / 外部来源主拉取机</span>
-            <input type="checkbox" data-sync-bool="preferIntakeHost"${sc.preferIntakeHost ? ' checked' : ''} />
+            <input type="checkbox" data-sync-bool="preferIntakeHost"${sc.preferIntakeHost ? ' checked' : ''}${S.optionBusyByKey.preferIntakeHost ? ' disabled' : ''} />
           </label>
           <label class="sync-opt-row">
             <span>每轮结束自动上传加密工作区增量包</span>
-            <input type="checkbox" data-sync-bool="autoDeltaOnPause"${sc.autoDeltaOnPause ? ' checked' : ''} />
+            <input type="checkbox" data-sync-bool="autoDeltaOnPause"${sc.autoDeltaOnPause ? ' checked' : ''}${S.optionBusyByKey.autoDeltaOnPause ? ' disabled' : ''} />
           </label>
           <label class="sync-opt-row">
             <span>同局域网 / Tailscale 直连热同步</span>
-            <input type="checkbox" data-sync-bool="enableLanHotSync"${sc.enableLanHotSync ? ' checked' : ''} />
+            <input type="checkbox" data-sync-bool="enableLanHotSync"${sc.enableLanHotSync ? ' checked' : ''}${S.optionBusyByKey.enableLanHotSync ? ' disabled' : ''} />
           </label>
           <label class="sync-opt-row">
             <span>同步第三方平台凭据</span>
-            <input type="checkbox" data-sync-creds-toggle="1"${sc.syncCredentials ? ' checked' : ''} />
+            <input type="checkbox" data-sync-creds-toggle="1"${sc.syncCredentials ? ' checked' : ''}${S.optionBusyByKey.syncCredentials ? ' disabled' : ''} />
           </label>
         </div>
       </div>
@@ -2323,7 +2379,9 @@
       const res = await core.callBackend('renameSyncMember', { hostId: hid, customName });
       const nextSyncStatus = res?.syncStatus || res?.status || res?.snapshot?.syncStatus || null;
       if (nextSyncStatus) {
-        S.status = nextSyncStatus;
+        setSyncStatus(nextSyncStatus, true);
+      } else {
+        S.statusGen += 1;
       }
       if (res?.snapshot && core.setSnapshot) {
         core.setSnapshot(res.snapshot);
@@ -2355,11 +2413,12 @@
       core.toast?.('修改成员名称失败：' + (err?.message || err), 'warn');
     } finally {
       S.renamingSaving = false;
-      rerender(true);
+      if (isSettingsSyncTabOpen()) rerender(true);
     }
   }
 
   async function generatePairingCode(core) {
+    if (S.busy) return;
     S.pairPanelOpen = true;
     S.busy = true;
     S.busyAction = 'pair';
@@ -2367,7 +2426,7 @@
     try {
       const res = await core.callBackend('startSyncPairing', {});
       S.pairing = res?.pairing || null;
-      if (res?.status) S.status = res.status;
+      if (res?.status) setSyncStatus(res.status, true);
       startPairCountdown();
     } catch (err) {
       core.toast?.('生成配对码失败：' + (err?.message || err), 'warn');
@@ -2396,9 +2455,9 @@
       } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        if (S.renamingSaving) return;
         S.renamingHostId = '';
         S.renamingDraft = '';
-        S.renamingSaving = false;
         rerender(true);
       }
     }, true);
@@ -2411,6 +2470,7 @@
 
       const renameBtn = target.closest('[data-sync-rename]');
       if (renameBtn) {
+        if (S.renamingSaving) return;
         const hid = String(renameBtn.getAttribute('data-sync-rename') || '').trim();
         if (!hid) return;
         const st = S.status || core.ui?.snap?.syncStatus || null;
@@ -2419,7 +2479,6 @@
         const curCustom = String(mem?.customName || lookupAlias(st?.memberAliases, hid.toLowerCase()) || '').trim();
         S.renamingHostId = hid;
         S.renamingDraft = curCustom;
-        S.renamingSaving = false;
         rerender(true);
         setTimeout(() => {
           const inp = document.getElementById('syncMemberRenameInput');
@@ -2439,9 +2498,9 @@
       }
 
       if (target.closest('[data-sync-rename-cancel]')) {
+        if (S.renamingSaving) return;
         S.renamingHostId = '';
         S.renamingDraft = '';
-        S.renamingSaving = false;
         rerender(true);
         return;
       }
@@ -2488,6 +2547,7 @@
       }
 
       if (target.closest('[data-sync-create-space]')) {
+        if (S.busy) return;
         const inviteToken = (document.getElementById('syncInviteToken')?.value ?? S.drafts.inviteToken ?? '').trim();
         const mailboxKind = document.getElementById('setSyncMailboxKind')?.value || S.draftMailboxKind || 'relay';
         const relayUrl = (document.getElementById('setSyncRelayUrl')?.value ?? S.drafts.relayUrl ?? '').trim().replace(/\/+$/, '');
@@ -2503,7 +2563,7 @@
           const res = await core.callBackend('createSyncSpace', {
             mailboxKind, relayUrl, webdavUrl, webdavUsername, webdavPassword, inviteToken,
           });
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           if (res?.recoveryPhrase) S.recoveryPhrase = res.recoveryPhrase;
           S.drafts.inviteToken = '';
           await syncAfterMutation(core, { clearConfigDrafts: true });
@@ -2520,6 +2580,7 @@
       }
 
       if (target.closest('[data-sync-preview-join]')) {
+        if (S.busy) return;
         const pairUri = (document.getElementById('syncJoinUri')?.value ?? S.drafts.joinUri ?? '').trim();
         S.drafts.joinUri = pairUri;
         if (!pairUri) {
@@ -2545,6 +2606,7 @@
 
       const confirmJoin = target.closest('[data-sync-confirm-join]');
       if (confirmJoin && S.pendingJoinInput) {
+        if (S.busy) return;
         const strategy = confirmJoin.getAttribute('data-sync-confirm-join') || 'merge';
         if (strategy === 'reset') {
           const ok = await core.openConfirmDialog({
@@ -2555,14 +2617,16 @@
             danger: true,
           });
           if (!ok) return;
+          if (S.busy || !S.pendingJoinInput) return;
         }
+        const joinInput = S.pendingJoinInput;
         S.busy = true;
         S.busyAction = 'join';
         rerender();
         let synced = false;
         try {
-          const res = await core.callBackend('joinSyncSpace', { ...S.pendingJoinInput, strategy });
-          if (res?.status) S.status = res.status;
+          const res = await core.callBackend('joinSyncSpace', { ...joinInput, strategy });
+          if (res?.status) setSyncStatus(res.status, true);
           S.dryRun = null;
           S.pendingJoinInput = null;
           S.drafts.joinUri = '';
@@ -2587,6 +2651,7 @@
       }
 
       if (target.closest('[data-sync-recover]')) {
+        if (S.busy) return;
         const phrase = (document.getElementById('syncRecoverPhrase')?.value ?? S.drafts.recoverPhrase ?? '').trim();
         const mailboxKind = document.getElementById('setSyncMailboxKind')?.value || S.draftMailboxKind || 'relay';
         const relayUrl = (document.getElementById('setSyncRelayUrl')?.value ?? S.drafts.relayUrl ?? '').trim().replace(/\/+$/, '');
@@ -2606,7 +2671,7 @@
           const res = await core.callBackend('recoverSyncSpace', {
             phrase, mailboxKind, relayUrl, webdavUrl, webdavUsername, webdavPassword,
           });
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           S.drafts.recoverPhrase = '';
           await syncAfterMutation(core, { clearConfigDrafts: true });
           synced = true;
@@ -2627,9 +2692,11 @@
       }
 
       if (target.closest('[data-sync-update-all]')) {
+        if (S.multiUpdateTriggering || S.multiUpdateChecking) return;
         if (!S.multiUpdate) {
           await checkMultiHostUpdates({ silent: false, forceRefresh: false });
         }
+        if (S.multiUpdateTriggering || S.multiUpdateChecking) return;
         const peers = Array.isArray(S.multiUpdate?.peers) ? S.multiUpdate.peers : [];
         const activeStates = new Set(['downloading', 'installing', 'restarting', 'queued_mailbox']);
         const selfCanAuto = canSelfAutoInstall(core);
@@ -2765,6 +2832,7 @@
       }
 
       if (target.closest('[data-sync-gen-pair]') || target.closest('[data-sync-regen-pair]')) {
+        if (S.busy) return;
         await generatePairingCode(core);
         return;
       }
@@ -2777,6 +2845,7 @@
       }
 
       if (target.closest('[data-sync-approve-member]')) {
+        if (S.busy) return;
         const requestCode = (document.getElementById('syncApproveReqCode')?.value ?? S.drafts.approveReqCode ?? '').trim();
         S.drafts.approveReqCode = requestCode;
         if (!requestCode) {
@@ -2789,7 +2858,7 @@
         let synced = false;
         try {
           const res = await core.callBackend('approveSyncMember', { requestCode });
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           S.drafts.approveReqCode = '';
           await syncAfterMutation(core, { clearConfigDrafts: false });
           synced = true;
@@ -2821,12 +2890,14 @@
       }
 
       if (target.closest('[data-sync-now]')) {
+        if (S.busy) return;
         S.busy = true;
         S.busyAction = 'sync';
         rerender();
         try {
           const res = await core.callBackend('triggerSyncNow', {});
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
+          else S.statusGen += 1;
           await core.refreshSnapshot?.();
           core.toast?.('同步完成', 'ok');
         } catch (err) {
@@ -2848,10 +2919,11 @@
         try {
           const res = await core.callBackend('compactSyncSpaceNow', {});
           if (res?.status) {
-            S.status = res.status;
+            setSyncStatus(res.status, true);
             if (core.ui?.snap) core.ui.snap.syncStatus = res.status;
             renderStatusBar(res.status);
           } else {
+            S.statusGen += 1;
             await refreshStatus();
           }
           const inlineUsage = normalizeSpaceUsage(res?.usage || res?.breakdown || res, true);
@@ -2883,6 +2955,7 @@
 
       const revokeBtn = target.closest('[data-sync-revoke]');
       if (revokeBtn) {
+        if (S.busy) return;
         const hostId = revokeBtn.getAttribute('data-sync-revoke') || '';
         if (!hostId) return;
         const ok = await core.openConfirmDialog({
@@ -2893,6 +2966,7 @@
           danger: true,
         });
         if (!ok) return;
+        if (S.busy) return;
         S.busy = true;
         S.busyAction = 'revoke';
         S.revokingHostId = hostId;
@@ -2900,7 +2974,7 @@
         let synced = false;
         try {
           const res = await core.callBackend('revokeSyncMember', { hostId });
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           await syncAfterMutation(core, { clearConfigDrafts: false });
           synced = true;
           core.toast?.('已吊销设备并完成密钥轮换', 'ok');
@@ -2917,6 +2991,7 @@
 
       const cloneBtn = target.closest('[data-sync-clone-resolve]');
       if (cloneBtn) {
+        if (S.busy) return;
         const mode = cloneBtn.getAttribute('data-sync-clone-resolve');
         S.busy = true;
         S.busyAction = 'clone';
@@ -2924,7 +2999,7 @@
         let synced = false;
         try {
           const res = await core.callBackend('resolveMachineClone', { mode });
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           await syncAfterMutation(core, { clearConfigDrafts: false });
           synced = true;
           core.toast?.(mode === 'reinstall' ? '已沿用原主机 ID 恢复同步' : '已生成独立主机 ID', 'ok');
@@ -2939,12 +3014,13 @@
       }
 
       if (target.closest('[data-sync-scan-repos]')) {
+        if (S.busy) return;
         S.busy = true;
         S.busyAction = 'scan';
         rerender();
         try {
           const res = await core.callBackend('scanSyncRepoMappings', {});
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           core.toast?.(`已扫描并更新 ${res?.count ?? 0} 个仓库映射`, 'ok');
         } catch (err) {
           core.toast?.('扫描仓库失败：' + (err?.message || err), 'warn');
@@ -2963,6 +3039,7 @@
       }
 
       if (target.closest('[data-sync-do-migrate]')) {
+        if (S.busy) return;
         const kind = document.getElementById('syncMigKind')?.value || S.drafts.migKind || 'relay';
         const url = (document.getElementById('syncMigUrl')?.value ?? S.drafts.migUrl ?? '').trim().replace(/\/+$/, '');
         const inviteToken = kind === 'relay'
@@ -2997,6 +3074,7 @@
         if (!ok) {
           return;
         }
+        if (S.busy) return;
         S.busy = true;
         S.busyAction = 'migrate';
         rerender();
@@ -3010,7 +3088,7 @@
             webdavUsername,
             webdavPassword: pass,
           });
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           S.migrateOpen = false;
           S.drafts.migUrl = '';
           S.drafts.migInviteToken = '';
@@ -3072,42 +3150,104 @@
       const core = C();
       if (target.matches('[data-sync-creds-toggle]')) {
         const input = target;
+        const k = 'syncCredentials';
         const nextVal = Boolean(input.checked);
-        if (nextVal) {
-          const ok = await core?.openConfirmDialog?.({
-            title: '开启第三方凭据同步',
-            body: '开启后，云效/滴答/AI 等第三方 API 密钥将经空间主密钥端到端加密后随同步组流转。确认开启？',
-            confirmText: '确认开启',
-            cancelText: '取消',
-            danger: false,
-          });
-          if (!ok) {
-            input.checked = false;
-            return;
-          }
-        }
-        try {
-          const res = await core?.callBackend?.('setSyncOption', { key: 'syncCredentials', value: nextVal });
-          if (res?.status) S.status = res.status;
-          await syncAfterMutation(core, { clearConfigDrafts: false });
-          if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
-        } catch (err) {
+        if (S.optionBusyByKey[k]) {
           input.checked = !nextVal;
+          return;
+        }
+        const mySeq = (S.optionSeqByKey[k] || 0) + 1;
+        S.optionSeqByKey[k] = mySeq;
+        S.optionBusyByKey[k] = true;
+        input.disabled = true;
+        let shouldRerender = false;
+        let revertChecked = false;
+        try {
+          if (nextVal) {
+            const ok = await core?.openConfirmDialog?.({
+              title: '开启第三方凭据同步',
+              body: '开启后，云效/滴答/AI 等第三方 API 密钥将经空间主密钥端到端加密后随同步组流转。确认开启？',
+              confirmText: '确认开启',
+              cancelText: '取消',
+              danger: false,
+            });
+            if (!ok) {
+              revertChecked = true;
+              if (S.optionSeqByKey[k] === mySeq) {
+                input.checked = false;
+              }
+              return;
+            }
+          }
+          const res = await core?.callBackend?.('setSyncOption', { key: k, value: nextVal });
+          if (S.optionSeqByKey[k] !== mySeq) return;
+          if (res?.status) setSyncStatus(res.status, true);
+          await syncAfterMutation(core, { clearConfigDrafts: false });
+          if (S.optionSeqByKey[k] !== mySeq) return;
+          shouldRerender = true;
+        } catch (err) {
+          revertChecked = true;
+          if (S.optionSeqByKey[k] === mySeq) {
+            input.checked = !nextVal;
+          }
           core?.toast?.('更新凭据同步选项失败：' + (err?.message || err), 'warn');
+        } finally {
+          if (S.optionSeqByKey[k] === mySeq) {
+            S.optionBusyByKey[k] = false;
+            input.disabled = false;
+            if (!input.isConnected) {
+              const live = document.querySelector('[data-sync-creds-toggle]');
+              if (live && live instanceof HTMLInputElement) {
+                live.disabled = false;
+                if (revertChecked) live.checked = !nextVal;
+              }
+            }
+            if (shouldRerender && isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+          }
         }
         return;
       }
       if (target.matches('[data-sync-bool]')) {
-        const k = target.getAttribute('data-sync-bool');
-        const nextVal = Boolean(target.checked);
+        const input = target;
+        const k = String(input.getAttribute('data-sync-bool') || '').trim();
+        if (!k) return;
+        const nextVal = Boolean(input.checked);
+        if (S.optionBusyByKey[k]) {
+          input.checked = !nextVal;
+          return;
+        }
+        const mySeq = (S.optionSeqByKey[k] || 0) + 1;
+        S.optionSeqByKey[k] = mySeq;
+        S.optionBusyByKey[k] = true;
+        input.disabled = true;
+        let shouldRerender = false;
+        let revertChecked = false;
         try {
           const res = await core?.callBackend?.('setSyncOption', { key: k, value: nextVal });
-          if (res?.status) S.status = res.status;
+          if (S.optionSeqByKey[k] !== mySeq) return;
+          if (res?.status) setSyncStatus(res.status, true);
           await syncAfterMutation(core, { clearConfigDrafts: false });
-          if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+          if (S.optionSeqByKey[k] !== mySeq) return;
+          shouldRerender = true;
         } catch (err) {
-          target.checked = !nextVal;
+          revertChecked = true;
+          if (S.optionSeqByKey[k] === mySeq) {
+            input.checked = !nextVal;
+          }
           core?.toast?.('更新同步策略失败：' + (err?.message || err), 'warn');
+        } finally {
+          if (S.optionSeqByKey[k] === mySeq) {
+            S.optionBusyByKey[k] = false;
+            input.disabled = false;
+            if (!input.isConnected) {
+              const live = document.querySelector(`[data-sync-bool="${k}"]`);
+              if (live && live instanceof HTMLInputElement) {
+                live.disabled = false;
+                if (revertChecked) live.checked = !nextVal;
+              }
+            }
+            if (shouldRerender && isSettingsSyncTabOpen() && !isEditingInSettingsPane()) rerender(true);
+          }
         }
         return;
       }
@@ -3117,7 +3257,7 @@
         const nextVal = target.value;
         try {
           const res = await core?.callBackend?.('saveSyncRepoMapping', { repoCanonicalId: repoId, wipBranchMode: nextVal });
-          if (res?.status) S.status = res.status;
+          if (res?.status) setSyncStatus(res.status, true);
           target.setAttribute('data-prev-val', nextVal);
           core?.toast?.('已更新仓库交接策略', 'ok');
         } catch (err) {
@@ -3144,7 +3284,7 @@
     initialized = true;
     bindGlobalHandlers();
     if (C()?.ui?.snap?.syncStatus) {
-      S.status = C().ui.snap.syncStatus;
+      setSyncStatus(C().ui.snap.syncStatus, false);
     }
     renderStatusBar(S.status || C()?.ui?.snap?.syncStatus);
   }
@@ -3186,7 +3326,7 @@
     if (!core || !taskId) return false;
     try {
       const res = await core.callBackend('handoffTaskToLocal', { taskId });
-      if (res?.status) S.status = res.status;
+      if (res?.status) setSyncStatus(res.status, true);
       delete S.remoteScreenByTask[taskId];
       delete S.remoteLastScreenText[taskId];
       if (S.remotePollTaskId === taskId) stopRemoteScreenPolling();
@@ -3208,7 +3348,7 @@
 
   function onSnapshotUpdated(snap) {
     if (snap?.syncStatus && typeof snap.syncStatus === 'object') {
-      S.status = snap.syncStatus;
+      setSyncStatus(snap.syncStatus, false);
     }
     pruneRemoteScreenCaches(snap);
     renderStatusBar(snap?.syncStatus || S.status);
@@ -3216,7 +3356,7 @@
 
   function onBackendEvent(payload) {
     if (payload && typeof payload === 'object' && typeof payload.state === 'string') {
-      S.status = payload;
+      setSyncStatus(payload, false);
       renderStatusBar(payload);
       if (isSettingsSyncTabOpen() && !isEditingInSettingsPane()) {
         rerender();

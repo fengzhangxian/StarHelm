@@ -302,7 +302,10 @@ type ptySession struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 
-	evMu       sync.Mutex
+	evInitOnce sync.Once
+	evStopOnce sync.Once
+	evStopCh   chan struct{}
+	evMu       sync.RWMutex
 	evClosed   bool
 	ctrlEvCh   chan AgentEvent
 	ctrlEvDone chan struct{}
@@ -362,6 +365,7 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 		doneCh:            make(chan struct{}),
 		screenNotify:      make(chan struct{}, 1),
 		syncNotify:        make(chan struct{}, 1),
+		evStopCh:          make(chan struct{}),
 		ctrlEvCh:          make(chan AgentEvent, 256),
 		ctrlEvDone:        make(chan struct{}),
 	}
@@ -402,14 +406,33 @@ func startPTYSession(spec RunSpec, emit func(AgentEvent)) (SessionHandle, error)
 	return s, nil
 }
 
+func (s *ptySession) ctrlStopChan() chan struct{} {
+	s.evInitOnce.Do(func() {
+		if s.evStopCh == nil {
+			s.evStopCh = make(chan struct{})
+		}
+	})
+	return s.evStopCh
+}
+
 func (s *ptySession) closeCtrlEvents() {
+	stopCh := s.ctrlStopChan()
+	// Signal all blocked emitEvent senders before taking the write lock so shutdown can never
+	// deadlock even when ctrlEvCh is full and no consumer is draining it.
+	s.evStopOnce.Do(func() {
+		close(stopCh)
+	})
 	s.evMu.Lock()
 	if !s.evClosed {
 		s.evClosed = true
-		close(s.ctrlEvCh)
+		if s.ctrlEvCh != nil {
+			close(s.ctrlEvCh)
+		}
 	}
 	s.evMu.Unlock()
-	<-s.ctrlEvDone
+	if s.ctrlEvDone != nil {
+		<-s.ctrlEvDone
+	}
 }
 
 func (s *ptySession) emitEvent(ev AgentEvent) {
@@ -417,24 +440,41 @@ func (s *ptySession) emitEvent(ev AgentEvent) {
 		ev.RunID = s.currentRunID()
 	}
 	if ev.Kind == EventPtyChunk {
-		s.emit(ev)
+		if s.emit != nil {
+			s.emit(ev)
+		}
 		return
 	}
-	s.evMu.Lock()
-	if s.evClosed {
-		s.evMu.Unlock()
+	if s.ctrlEvCh == nil {
 		return
+	}
+	stopCh := s.ctrlStopChan()
+	var ctxDone <-chan struct{}
+	if s.ctx != nil {
+		ctxDone = s.ctx.Done()
+	}
+	s.evMu.RLock()
+	defer s.evMu.RUnlock()
+	if s.evClosed {
+		return
+	}
+	select {
+	case <-stopCh:
+		return
+	default:
 	}
 	if ev.Kind == EventTermScreen {
 		select {
 		case s.ctrlEvCh <- ev:
 		default:
 		}
-		s.evMu.Unlock()
 		return
 	}
-	s.ctrlEvCh <- ev
-	s.evMu.Unlock()
+	select {
+	case s.ctrlEvCh <- ev:
+	case <-stopCh:
+	case <-ctxDone:
+	}
 }
 
 // Detachable returns false because StarHelm itself hosts the ConPTY/PTY process tree;
@@ -896,12 +936,47 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 	defer func() { _ = s.proc.Close() }()
 
 	// 1. Strictly ordered PTY byte reader: single FIFO pending buffer + 16ms frame-paced flush (zero out-of-order chunks!)
+	// Dispatch CPR/OSC auto-replies asynchronously through a bounded channel + writeMu so the stdout reader
+	// never blocks on child stdin and never interleaves mid-bracketed-paste writes.
+	autoReplyCh := make(chan []byte, 32)
+	go func() {
+		var ctxDone <-chan struct{}
+		if s.ctx != nil {
+			ctxDone = s.ctx.Done()
+		}
+		for {
+			select {
+			case <-ctxDone:
+				return
+			case reply, ok := <-autoReplyCh:
+				if !ok {
+					return
+				}
+				if s.isStopped() {
+					return
+				}
+				s.writeMu.Lock()
+				if !s.isStopped() {
+					_, _ = s.proc.Write(reply)
+				}
+				s.writeMu.Unlock()
+			}
+		}
+	}()
+	enqueueAutoReply := func(resp []byte) {
+		select {
+		case autoReplyCh <- resp:
+		default:
+		}
+	}
+
 	var rawMu sync.Mutex
 	var rawPending []byte
 	rawNotify := make(chan struct{}, 1)
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
+		defer close(autoReplyCh)
 		buf := make([]byte, 8192)
 		for {
 			n, err := s.proc.Read(buf)
@@ -910,13 +985,13 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 				// Auto-respond to standard terminal capability/cursor queries (CPR \x1b[6n, OSC 10/11 color queries)
 				// so TUIs like Codex (ratatui/crossterm) never stall on Windows ConPTY waiting for terminal responses.
 				if bytes.Contains(chunk, []byte("\x1b[6n")) {
-					_, _ = s.proc.Write([]byte("\x1b[1;1R"))
+					enqueueAutoReply([]byte("\x1b[1;1R"))
 				}
 				if bytes.Contains(chunk, []byte("\x1b]11;?")) {
-					_, _ = s.proc.Write([]byte("\x1b]11;rgb:0d0d/1111/1717\x1b\\"))
+					enqueueAutoReply([]byte("\x1b]11;rgb:0d0d/1111/1717\x1b\\"))
 				}
 				if bytes.Contains(chunk, []byte("\x1b]10;?")) {
-					_, _ = s.proc.Write([]byte("\x1b]10;rgb:e6e6/eded/f3f3\x1b\\"))
+					enqueueAutoReply([]byte("\x1b]10;rgb:e6e6/eded/f3f3\x1b\\"))
 				}
 				rawMu.Lock()
 				rawPending = append(rawPending, chunk...)
@@ -1617,7 +1692,9 @@ func (s *ptySession) pollDualViewChannels(isResume bool) {
 				s.mu.Lock()
 				s.cancelRetriedEsc = true
 				s.mu.Unlock()
+				s.writeMu.Lock()
 				_, _ = s.proc.Write([]byte{0x1b})
+				s.writeMu.Unlock()
 			}
 			interruptedIdle := orcaScreenShowsInterruptedIdle(tail) && !orcaScreenShowsLiveExecution(tail) &&
 				((cancelRecent && quietFor >= 350*time.Millisecond) || (!cancelRecent && turnAge >= 2500*time.Millisecond && quietFor >= 1500*time.Millisecond))

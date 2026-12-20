@@ -1749,9 +1749,71 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		if s.store == nil {
 			return nil, errors.New("store unavailable")
 		}
-		if strings.TrimSpace(rule.ID) == "" {
+		rule.Name = strings.TrimSpace(rule.Name)
+		rule.Prompt = strings.TrimSpace(rule.Prompt)
+		rule.ID = strings.TrimSpace(rule.ID)
+		if rule.ID == "" {
 			rule.ID = "auto_" + uuid.NewString()[:8]
+		} else if existing, err := s.store.GetAutomation(ctx, rule.ID); err == nil && existing != nil {
+			rule.CreatedAt = existing.CreatedAt
+			rule.LastRunAt = existing.LastRunAt
+			rule.LastStatus = existing.LastStatus
+			rule.RunCount = existing.RunCount
+			if strings.TrimSpace(rule.SyncKey) == "" {
+				rule.SyncKey = existing.SyncKey
+			}
+			if strings.TrimSpace(rule.RepoCanonicalID) == "" && strings.TrimSpace(rule.RepoPath) == strings.TrimSpace(existing.RepoPath) {
+				rule.RepoCanonicalID = existing.RepoCanonicalID
+			}
 		}
+		if strings.TrimSpace(rule.Trigger.Kind) == "" {
+			rule.Trigger.Kind = "cron"
+		}
+		if rule.StationID == "" {
+			cfg, _ := s.store.LoadSettings(ctx)
+			if !cfg.EffectiveFeatures().CLIStations && cfg.EffectiveFeatures().CloudAIStation {
+				rule.StationID = domain.StationCloudAI
+			} else {
+				rule.StationID = domain.StationOrca
+			}
+		}
+		if rule.PermissionMode == "" {
+			rule.PermissionMode = domain.PermAutonomousLocal
+		}
+		for i := range rule.Callbacks {
+			if strings.TrimSpace(rule.Callbacks[i].ID) == "" {
+				rule.Callbacks[i].ID = "cb_" + uuid.NewString()[:6]
+			}
+			if strings.TrimSpace(rule.Callbacks[i].OnStatus) == "" {
+				rule.Callbacks[i].OnStatus = "all"
+			}
+		}
+		if rule.MaxRetainRuns < 0 {
+			rule.MaxRetainRuns = 0
+		}
+		if rule.MaxRetainRuns > 1000 {
+			rule.MaxRetainRuns = 1000
+		}
+		if rule.MaxRetainDays < 0 {
+			rule.MaxRetainDays = 0
+		}
+		if rule.MaxRetainDays > 3650 {
+			rule.MaxRetainDays = 3650
+		}
+		if strings.TrimSpace(rule.SyncKey) == "" {
+			rule.SyncKey = store.ComputeAutomationSyncKey(rule)
+		}
+		now := time.Now()
+		probe := rule
+		probe.Enabled = true
+		if _, err := scheduler.ComputeNextAutomationRun(probe, now); err != nil {
+			return nil, err
+		}
+		nextRun, err := scheduler.ComputeNextAutomationRun(rule, now)
+		if err != nil {
+			return nil, err
+		}
+		rule.NextRunAt = nextRun
 		if err := s.store.SaveAutomation(ctx, rule); err != nil {
 			return nil, err
 		}
@@ -1778,6 +1840,14 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			return nil, errors.New("自动化规则不存在")
 		}
 		existing.Enabled = p.Enabled
+		nextRun, err := scheduler.ComputeNextAutomationRun(*existing, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		existing.NextRunAt = nextRun
+		if strings.TrimSpace(existing.SyncKey) == "" {
+			existing.SyncKey = store.ComputeAutomationSyncKey(*existing)
+		}
 		if err := s.store.SaveAutomation(ctx, *existing); err != nil {
 			return nil, err
 		}

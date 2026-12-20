@@ -2699,10 +2699,10 @@
     const modalBlurCss = !modalGlassActive
       ? 'none'
       : blurStrength === 'rich'
-        ? 'blur(32px) saturate(1.28)'
+        ? 'blur(24px)'
         : blurStrength === 'soft'
-          ? 'blur(14px) saturate(1.12)'
-          : 'blur(24px) saturate(1.22)';
+          ? 'blur(12px)'
+          : 'blur(18px)';
     const glowA = Number(tk.glow) || 0.11;
 
     // Crisp boosted contrast text & borders at low opacity (zero smudgy text-shadow!)
@@ -2811,7 +2811,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 .term-table-block { background: ${surfTermSub}; }
 .term-tui-panel, .t3-code-wrap { background: ${surfTermPanel}; }
 .action-card { background: ${surfCard}; }
-.modal-box, .dock-sheet, .term-slash-menu, .inline-pop, .mention-popover, .activity-pop, .sb-more-menu, .ctx-menu, .sh-sel-pop, .sh-combo-pop { background: ${surfModal}; -webkit-backdrop-filter: ${modalBlurCss}; backdrop-filter: ${modalBlurCss}; }
+.modal-box, .dock-sheet, .term-slash-menu, .inline-pop, .mention-popover, #activityPop, .activity-pop, #sbMorePortal, .sb-more-menu, #taskCtxMenu, #globalCtxMenu, .ctx-menu, .sh-sel-pop, .sh-combo-pop { background: ${surfModal}; -webkit-backdrop-filter: ${modalBlurCss}; backdrop-filter: ${modalBlurCss}; }
 .md-hover-tip, .toast, .incoming-toast, .scroll-bottom-btn, .df-card { background: rgb(${tk.elevRgb}); backdrop-filter: none; }
 .settings-nav { background: ${surfNav}; }
 .modal-ft, .it-ft { background: ${surfModalFt}; }

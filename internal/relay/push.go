@@ -427,6 +427,154 @@ func (d *PushDispatcher) Dispatch(ctx context.Context, req connectproto.RelayPus
 	}
 }
 
+func sanitizeURLTarget(rawURL, channel string) string {
+	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Host != "" {
+		if u.Scheme != "" {
+			return u.Scheme + "://" + u.Host
+		}
+		return u.Host
+	}
+	if ch := strings.TrimSpace(channel); ch != "" {
+		return ch
+	}
+	return "push"
+}
+
+// sanitizeHTTPError unwraps *url.Error (including wrapped error chains) and strips
+// URL path, query, fragment, and userinfo so raw APNs device tokens and webhook
+// secret URLs never leak into Admin Console status or runtime events.
+func sanitizeHTTPError(err error, channel string) error {
+	if err == nil {
+		return nil
+	}
+	var uErr *url.Error
+	if !errors.As(err, &uErr) {
+		return err
+	}
+	target := sanitizeURLTarget(uErr.URL, channel)
+	op := strings.TrimSpace(uErr.Op)
+	ch := strings.TrimSpace(channel)
+	inner := uErr.Err
+	if inner != nil {
+		inner = sanitizeHTTPError(inner, channel)
+	}
+
+	var header strings.Builder
+	if ch != "" {
+		header.WriteString(ch)
+	}
+	if op != "" {
+		if header.Len() > 0 {
+			header.WriteByte(' ')
+		}
+		header.WriteString(op)
+	}
+	if target != "" && target != ch {
+		if header.Len() > 0 {
+			header.WriteByte(' ')
+		}
+		header.WriteString(target)
+	}
+	if header.Len() == 0 {
+		header.WriteString("http")
+	}
+	if inner != nil {
+		return fmt.Errorf("%s: %w", header.String(), inner)
+	}
+	return fmt.Errorf("%s: request failed", header.String())
+}
+
+type expoPushTicket struct {
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Details struct {
+		Error string `json:"error"`
+	} `json:"details"`
+}
+
+func redactExpoTokens(s string) string {
+	for _, prefix := range []string{"ExponentPushToken[", "ExpoPushToken["} {
+		for {
+			idx := strings.Index(s, prefix)
+			if idx < 0 {
+				break
+			}
+			end := strings.IndexByte(s[idx+len(prefix):], ']')
+			if end < 0 {
+				s = s[:idx] + "[redacted-expo-token]"
+				break
+			}
+			s = s[:idx] + "[redacted-expo-token]" + s[idx+len(prefix)+end+1:]
+		}
+	}
+	return s
+}
+
+func sanitizeExpoErrorText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = redactExpoTokens(s)
+	if utf8.RuneCountInString(s) > 200 {
+		runes := []rune(s)
+		s = string(runes[:200]) + "..."
+	}
+	return s
+}
+
+func checkExpoPushResponse(respBody []byte) error {
+	trimmed := bytes.TrimSpace(respBody)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(trimmed, &envelope); err != nil {
+		return nil
+	}
+	data := bytes.TrimSpace(envelope.Data)
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+		return nil
+	}
+	var tickets []expoPushTicket
+	switch data[0] {
+	case '{':
+		var single expoPushTicket
+		if err := json.Unmarshal(data, &single); err != nil {
+			return nil
+		}
+		tickets = []expoPushTicket{single}
+	case '[':
+		if err := json.Unmarshal(data, &tickets); err != nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	for _, ticket := range tickets {
+		if !strings.EqualFold(strings.TrimSpace(ticket.Status), "error") {
+			continue
+		}
+		code := sanitizeExpoErrorText(ticket.Details.Error)
+		msg := sanitizeExpoErrorText(ticket.Message)
+		switch {
+		case code != "" && msg != "" && !strings.EqualFold(code, msg):
+			return fmt.Errorf("expo push ticket error (%s): %s", code, msg)
+		case code != "":
+			return fmt.Errorf("expo push ticket error: %s", code)
+		case msg != "":
+			return fmt.Errorf("expo push ticket error: %s", msg)
+		default:
+			return errors.New("expo push ticket error")
+		}
+	}
+	return nil
+}
+
 func (d *PushDispatcher) sendExpoPush(ctx context.Context, req connectproto.RelayPushDispatchRequest) error {
 	var body map[string]any
 	if isSilentPushRequest(req) {
@@ -461,18 +609,21 @@ func (d *PushDispatcher) sendExpoPush(ctx context.Context, req connectproto.Rela
 	raw, _ := json.Marshal(body)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ExpoPushURL, bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "expo")
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
 	resp, err := d.httpClient.Do(httpReq)
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "expo")
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("expo push http %d", resp.StatusCode)
+	}
+	if err := checkExpoPushResponse(respBody); err != nil {
+		return err
 	}
 	return nil
 }
@@ -524,7 +675,7 @@ func (d *PushDispatcher) sendAPNs(ctx context.Context, req connectproto.RelayPus
 	raw, _ := json.Marshal(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "apns")
 	}
 	httpReq.Header.Set("Authorization", "bearer "+jwtStr)
 	httpReq.Header.Set("apns-topic", d.cfg.APNsBundleID)
@@ -535,7 +686,7 @@ func (d *PushDispatcher) sendAPNs(ctx context.Context, req connectproto.RelayPus
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := d.httpClient.Do(httpReq)
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "apns")
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -593,26 +744,41 @@ func (d *PushDispatcher) getFCMBearer(ctx context.Context) (string, error) {
 			return "", ctx.Err()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		d.mu.Unlock()
+		return "", err
+	}
 	flight := &fcmTokenFlight{done: make(chan struct{})}
 	d.fcmInFlight = flight
 	sa := d.fcmSA
 	d.mu.Unlock()
 
-	tok, err := d.refreshFCMBearer(ctx, sa)
+	go func() {
+		refreshCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 
-	d.mu.Lock()
-	if err == nil {
-		d.fcmAccessToken = tok.accessToken
-		d.fcmTokenExpiry = tok.expiry
+		tok, err := d.refreshFCMBearer(refreshCtx, sa)
+
+		d.mu.Lock()
+		if err == nil {
+			d.fcmAccessToken = tok.accessToken
+			d.fcmTokenExpiry = tok.expiry
+		}
+		flight.token = tok.accessToken
+		flight.err = err
+		if d.fcmInFlight == flight {
+			d.fcmInFlight = nil
+		}
+		close(flight.done)
+		d.mu.Unlock()
+	}()
+
+	select {
+	case <-flight.done:
+		return flight.token, flight.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	flight.token = tok.accessToken
-	flight.err = err
-	if d.fcmInFlight == flight {
-		d.fcmInFlight = nil
-	}
-	close(flight.done)
-	d.mu.Unlock()
-	return flight.token, flight.err
 }
 
 type fcmRefreshResult struct {
@@ -643,12 +809,12 @@ func (d *PushDispatcher) refreshFCMBearer(ctx context.Context, sa *fcmServiceAcc
 	form.Set("assertion", assertion)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sa.TokenURI, strings.NewReader(form.Encode()))
 	if err != nil {
-		return fcmRefreshResult{}, err
+		return fcmRefreshResult{}, sanitizeHTTPError(err, "fcm")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return fcmRefreshResult{}, fmt.Errorf("fcm oauth request: %w", err)
+		return fcmRefreshResult{}, fmt.Errorf("fcm oauth request: %w", sanitizeHTTPError(err, "fcm"))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
@@ -732,16 +898,24 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 	raw, _ := json.Marshal(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.FCMServerURL, bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "fcm")
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+bearer)
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := d.httpClient.Do(httpReq)
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "fcm")
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusUnauthorized {
+		d.mu.Lock()
+		if d.fcmAccessToken == bearer {
+			d.fcmAccessToken = ""
+			d.fcmTokenExpiry = time.Time{}
+		}
+		d.mu.Unlock()
+	}
 	if resp.StatusCode >= 300 {
 		snip := strings.TrimSpace(string(respBody))
 		if utf8.RuneCountInString(snip) > 260 {
@@ -933,7 +1107,7 @@ func (d *PushDispatcher) sendWebhook(ctx context.Context, req connectproto.Relay
 	}
 	parsedURL, err := url.Parse(target)
 	if err != nil {
-		return fmt.Errorf("invalid webhook url: %w", err)
+		return fmt.Errorf("invalid webhook url: %w", sanitizeHTTPError(err, "webhook"))
 	}
 	if err := validateWebhookURL(ctx, parsedURL, d.cfg.AllowPrivateWebhooks); err != nil {
 		return err
@@ -965,7 +1139,7 @@ func (d *PushDispatcher) sendWebhook(ctx context.Context, req connectproto.Relay
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "webhook")
 	}
 	httpReq.Header.Set("Content-Type", contentType)
 	if provider == "ntfy" {
@@ -977,7 +1151,7 @@ func (d *PushDispatcher) sendWebhook(ctx context.Context, req connectproto.Relay
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return err
+		return sanitizeHTTPError(err, "webhook")
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

@@ -352,8 +352,11 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 			}
 			return out
 		}
+		const maxPendingLineBytes = 4 * 1024 * 1024
 		t.linePending = t.linePending[:0]
 		var consumed int64
+		var pendingBytes int64
+		pendingOverflow := false
 		for {
 			if n > 0 {
 				chunk := t.readBuf[:n]
@@ -361,28 +364,41 @@ func (t *localTranscriptTailer) Poll(runID string, resumeExisting bool) transcri
 				for pos < len(chunk) {
 					nl := bytes.IndexByte(chunk[pos:], '\n')
 					if nl < 0 {
-						if len(t.linePending)+len(chunk)-pos <= 4*1024*1024 {
-							t.linePending = append(t.linePending, chunk[pos:]...)
+						rem := chunk[pos:]
+						pendingBytes += int64(len(rem))
+						if !pendingOverflow {
+							if len(t.linePending)+len(rem) <= maxPendingLineBytes {
+								t.linePending = append(t.linePending, rem...)
+							} else {
+								pendingOverflow = true
+								t.linePending = nil
+							}
 						}
 						break
 					}
 					seg := chunk[pos : pos+nl+1]
 					pos += nl + 1
-					if len(t.linePending) > 0 {
-						t.linePending = append(t.linePending, seg...)
-						consumed += int64(len(t.linePending))
-						trimmed := strings.TrimSpace(string(t.linePending))
-						t.linePending = t.linePending[:0]
-						if trimmed != "" {
-							t.lineSeq++
-							t.parseLine(trimmed, runID, &out)
+					if pendingBytes > 0 {
+						consumed += pendingBytes + int64(len(seg))
+						if !pendingOverflow && len(t.linePending)+len(seg) <= maxPendingLineBytes {
+							t.linePending = append(t.linePending, seg...)
+							trimmed := strings.TrimSpace(string(t.linePending))
+							if trimmed != "" {
+								t.lineSeq++
+								t.parseLine(trimmed, runID, &out)
+							}
 						}
+						t.linePending = t.linePending[:0]
+						pendingBytes = 0
+						pendingOverflow = false
 					} else {
 						consumed += int64(len(seg))
-						trimmed := strings.TrimSpace(string(seg))
-						if trimmed != "" {
-							t.lineSeq++
-							t.parseLine(trimmed, runID, &out)
+						if len(seg) <= maxPendingLineBytes {
+							trimmed := strings.TrimSpace(string(seg))
+							if trimmed != "" {
+								t.lineSeq++
+								t.parseLine(trimmed, runID, &out)
+							}
 						}
 					}
 				}

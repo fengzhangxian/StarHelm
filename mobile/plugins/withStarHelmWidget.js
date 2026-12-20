@@ -4317,7 +4317,7 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 // Settings gear -> TickTick-style Widget Settings Activity (spacer left inert to prevent accidental taps)
                 val settingsPi = PendingIntent.getActivity(
                     context,
-                    103,
+                    10000 + appWidgetId,
                     settingsIntent(context, appWidgetId),
                     immutableFlags()
                 )
@@ -4564,7 +4564,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                     R.id.cal_btn_settings,
                     PendingIntent.getActivity(
                         context,
-                        207,
+                        20000 + appWidgetId,
                         StarHelmWidgetProvider.settingsIntent(context, appWidgetId),
                         StarHelmWidgetProvider.immutableFlags()
                     )
@@ -5010,7 +5010,7 @@ class StarHelmCompactWidgetProvider : AppWidgetProvider() {
                     R.id.compact_btn_settings,
                     PendingIntent.getActivity(
                         context,
-                        403,
+                        30000 + appWidgetId,
                         StarHelmWidgetProvider.settingsIntent(context, appWidgetId),
                         StarHelmWidgetProvider.immutableFlags()
                     )
@@ -5149,7 +5149,7 @@ class StarHelmQuickAddWidgetProvider : AppWidgetProvider() {
                     R.id.qa_btn_settings,
                     PendingIntent.getActivity(
                         context,
-                        504,
+                        40000 + appWidgetId,
                         StarHelmWidgetProvider.settingsIntent(context, appWidgetId),
                         StarHelmWidgetProvider.immutableFlags()
                     )

@@ -4338,8 +4338,8 @@ body.is-pointer-dragging .sidebar .row-item { pointer-events: none; }
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 @keyframes menuPopIn {
-  from { opacity: 0; transform: translateY(-4px) scale(0.975); }
-  to   { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; }
+  to   { opacity: 1; }
 }
 @keyframes drawerSlideIn {
   from { opacity: 0; transform: translateY(-3px); }
@@ -5123,12 +5123,12 @@ body.is-modal-resizing * {
 
 /* Unified Global Custom Dropdown Portal (#shSelectPop) */
 @keyframes shSelPopDown {
-  from { opacity: 0; transform: translateY(-5px) scale(0.98); }
-  to   { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; }
+  to   { opacity: 1; }
 }
 @keyframes shSelPopUp {
-  from { opacity: 0; transform: translateY(5px) scale(0.98); }
-  to   { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; }
+  to   { opacity: 1; }
 }
 .sh-sel-pop {
   position: fixed; z-index: 260; display: none; flex-direction: column; gap: 2px;
