@@ -5439,6 +5439,7 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 		LogicalName: h.LogicalName,
 		ObjectKey:   h.ObjectKey,
 		ETag:        h.ETag,
+		ClaimID:     h.Payload.ClaimID,
 		OwnerHostID: h.Payload.OwnerHostID,
 		ExpiresAtMs: h.Payload.ExpiresAtMs,
 	}, true, nil
@@ -5490,9 +5491,23 @@ func (e *Engine) ReleaseLease(ctx context.Context, tok *domain.SyncLeaseToken) e
 	e.mu.Lock()
 	lm := e.leases
 	h := e.heldLeases[tok.LogicalName]
+	if h == nil {
+		delete(e.heldLeases, tok.LogicalName)
+		e.mu.Unlock()
+		return nil
+	}
+	if tok.ClaimID != "" {
+		if h.Payload.ClaimID != tok.ClaimID {
+			e.mu.Unlock()
+			return nil
+		}
+	} else if tok.ETag != "" && h.ETag != tok.ETag {
+		e.mu.Unlock()
+		return nil
+	}
 	delete(e.heldLeases, tok.LogicalName)
 	e.mu.Unlock()
-	if lm == nil || h == nil {
+	if lm == nil {
 		return nil
 	}
 	return lm.Release(ctx, h)
@@ -5583,6 +5598,10 @@ func (e *Engine) UploadWorkspaceDelta(ctx context.Context, repoDir string) (blob
 
 // DownloadWorkspaceDelta fetches and decrypts a workspace delta blob by SHA-256 hash.
 func (e *Engine) DownloadWorkspaceDelta(ctx context.Context, blobSHA256 string) (*domain.WorkspaceDeltaBundle, error) {
+	sha := strings.ToLower(strings.TrimSpace(blobSHA256))
+	if !isValidHex64(sha) {
+		return nil, fmt.Errorf("sync: invalid workspace delta blob sha256 %q", sha)
+	}
 	e.mu.RLock()
 	if !e.enabled || e.mb == nil || e.meta == nil || e.subkeys == nil {
 		e.mu.RUnlock()
@@ -5593,7 +5612,7 @@ func (e *Engine) DownloadWorkspaceDelta(ctx context.Context, blobSHA256 string) 
 	sub := e.subkeys
 	e.mu.RUnlock()
 
-	objKey := "blobs/" + strings.TrimSpace(blobSHA256) + ".enc"
+	objKey := "blobs/" + sha + ".enc"
 	ct, _, err := mb.Get(ctx, objKey)
 	if err != nil {
 		return nil, err
@@ -5601,6 +5620,10 @@ func (e *Engine) DownloadWorkspaceDelta(ctx context.Context, blobSHA256 string) 
 	gzBytes, err := e.decryptObjectAnySameKeyEpoch("blob", sub.BlobKey, meta.SpaceID, meta.GroupEpoch, "blob", objKey, ct)
 	if err != nil {
 		return nil, err
+	}
+	sum := sha256.Sum256(gzBytes)
+	if got := hex.EncodeToString(sum[:]); got != sha {
+		return nil, fmt.Errorf("sync: decrypted workspace delta sha256 mismatch: want %s got %s", sha, got)
 	}
 	return DecodeWorkspaceDelta(gzBytes)
 }
@@ -6579,7 +6602,11 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 		return "", "", fmt.Errorf("该任务正在其他主机执行，请先暂停原主机后再接管 (%v)", lErr)
 	}
 	if leaseTok != nil {
-		defer func() { _ = e.ReleaseLease(ctx, leaseTok) }()
+		defer func() {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer relCancel()
+			_ = e.ReleaseLease(relCtx, leaseTok)
+		}()
 	}
 	runs, err := e.store.ListTaskRunsBySyncKey(ctx, syncKey)
 	if err != nil {

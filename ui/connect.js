@@ -13,6 +13,10 @@
     loadingPair: false,
     sendingTestNotify: false,
     countdownTimer: null,
+    statusReqSeq: 0,
+    eventDebounceTimer: null,
+    approvingIds: new Set(),
+    revokingIds: new Set(),
   };
 
   const DEFAULT_CONNECT = {
@@ -66,11 +70,20 @@
     return `${m}:${String(s).padStart(2, '0')}`;
   }
 
-  async function refreshStatus() {
+  async function refreshStatus(opts = {}) {
+    const seq = ++S.statusReqSeq;
+    const silent = typeof opts === 'boolean' ? opts : Boolean(opts?.silent);
     try {
       const res = await C()?.callBackend?.('getConnectStatus', {});
+      if (seq !== S.statusReqSeq) return false;
       if (res?.status) S.status = res.status;
-    } catch (_) {}
+      return true;
+    } catch (err) {
+      if (seq === S.statusReqSeq && !silent) {
+        C()?.toast?.('刷新移动连接状态失败：' + (err?.message || err), 'warn');
+      }
+      return false;
+    }
   }
 
   async function startPairing() {
@@ -81,7 +94,10 @@
     try {
       const res = await core.callBackend('startConnectPairing', {});
       S.pairing = res?.pairing || null;
-      if (res?.status) S.status = res.status;
+      if (res?.status) {
+        S.statusReqSeq++;
+        S.status = res.status;
+      }
       startCountdown();
     } catch (err) {
       core.toast?.('生成配对二维码失败：' + (err?.message || err), 'warn');
@@ -168,8 +184,8 @@
             <div class="conn-code6">${esc(pending.confirmCode6)}</div>
           </div>
           <div class="conn-confirm-acts">
-            <button type="button" class="btn primary" data-conn-approve="${esc(pending.id)}" data-conn-ok="1">确认码一致，允许配对</button>
-            <button type="button" class="btn" data-conn-approve="${esc(pending.id)}" data-conn-ok="0">拒绝</button>
+            <button type="button" class="btn primary" data-conn-approve="${esc(pending.id)}" data-conn-ok="1"${S.approvingIds.has(pending.id) ? ' disabled' : ''}>确认码一致，允许配对</button>
+            <button type="button" class="btn" data-conn-approve="${esc(pending.id)}" data-conn-ok="0"${S.approvingIds.has(pending.id) ? ' disabled' : ''}>拒绝</button>
           </div>
         </div>` : ''}
 
@@ -222,7 +238,7 @@
                     ${d.lastSeenAt ? `<span>最近活跃 ${esc(relTime(d.lastSeenAt))}</span>` : ''}
                   </div>
                 </div>
-                <button type="button" class="btn" data-conn-revoke="${esc(d.id)}">吊销</button>
+                <button type="button" class="btn" data-conn-revoke="${esc(d.id)}"${S.revokingIds.has(d.id) ? ' disabled' : ''}>吊销</button>
               </div>`).join('')}
           </div>` : `<div class="conn-hint-muted">暂无已配对手机</div>`}
       </div>
@@ -329,27 +345,63 @@
       const approveBtn = t.closest('[data-conn-approve]');
       if (approveBtn) {
         const id = approveBtn.dataset.connApprove;
+        if (!id || S.approvingIds.has(id)) return;
         const ok = approveBtn.dataset.connOk === '1';
+        S.approvingIds.add(id);
+        approveBtn.disabled = true;
+        let shouldRerender = false;
         try {
           const res = await C()?.callBackend?.('approveConnectPair', { approvalId: id, approve: ok });
-          if (res?.status) S.status = res.status;
+          if (res?.status) {
+            S.statusReqSeq++;
+            S.status = res.status;
+          }
           C()?.toast?.(ok ? '已允许该手机配对' : '已拒绝配对请求');
-          window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
+          shouldRerender = true;
         } catch (err) {
           C()?.toast?.('操作失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.approvingIds.delete(id);
+          if (approveBtn.isConnected) approveBtn.disabled = false;
+          else if (!shouldRerender) {
+            document.querySelectorAll('[data-conn-approve]').forEach(btn => {
+              if (btn.dataset.connApprove === id) btn.disabled = false;
+            });
+          }
+          if (shouldRerender) {
+            window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
+          }
         }
         return;
       }
       const revBtn = t.closest('[data-conn-revoke]');
       if (revBtn) {
         const id = revBtn.dataset.connRevoke;
+        if (!id || S.revokingIds.has(id)) return;
+        S.revokingIds.add(id);
+        revBtn.disabled = true;
+        let shouldRerender = false;
         try {
           const res = await C()?.callBackend?.('revokeConnectDevice', { deviceId: id });
-          if (res?.status) S.status = res.status;
+          if (res?.status) {
+            S.statusReqSeq++;
+            S.status = res.status;
+          }
           C()?.toast?.('已吊销设备授权并断开连接');
-          window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
+          shouldRerender = true;
         } catch (err) {
           C()?.toast?.('吊销失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.revokingIds.delete(id);
+          if (revBtn.isConnected) revBtn.disabled = false;
+          else if (!shouldRerender) {
+            document.querySelectorAll('[data-conn-revoke]').forEach(btn => {
+              if (btn.dataset.connRevoke === id) btn.disabled = false;
+            });
+          }
+          if (shouldRerender) {
+            window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
+          }
         }
       }
     });
@@ -371,12 +423,17 @@
       bindEvents();
     },
     onBackendEvent() {
-      refreshStatus().then(() => {
-        if (document.getElementById('settingsModal')?.classList.contains('open') && C()?.ui?.settingsTab === 'connect') {
-          if (isEditingInSettingsPane()) return;
-          window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
-        }
-      });
+      clearTimeout(S.eventDebounceTimer);
+      S.eventDebounceTimer = setTimeout(() => {
+        S.eventDebounceTimer = null;
+        refreshStatus({ silent: true }).then(updated => {
+          if (!updated) return;
+          if (document.getElementById('settingsModal')?.classList.contains('open') && C()?.ui?.settingsTab === 'connect') {
+            if (isEditingInSettingsPane()) return;
+            window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
+          }
+        });
+      }, 120);
     },
     renderSettingsTab,
     captureSettingsTab,

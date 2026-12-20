@@ -379,6 +379,7 @@ type SyncLeaseToken struct {
 	LogicalName string
 	ObjectKey   string
 	ETag        string
+	ClaimID     string `json:"claimId,omitempty"`
 	OwnerHostID string
 	ExpiresAtMs int64
 }

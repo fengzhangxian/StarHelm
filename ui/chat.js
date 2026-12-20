@@ -346,7 +346,11 @@
       S.detail = det || null;
       if (scrollBottom) S.pendingScrollBottom = true;
       updateAllRegions();
-    } catch {}
+    } catch (err) {
+      if (seq === S.detailReqSeq && S.activeId === id) {
+        C()?.toast?.('加载对话失败：' + (err?.message || err), 'warn');
+      }
+    }
   }
 
   function getDraftKey(sessionId) {
@@ -376,6 +380,8 @@
     S.refPopOpen = false;
     S.slashPopOpen = false;
     S.pendingRefs = [];
+    revokeAttachments(S.pendingAttachments);
+    S.pendingAttachments = [];
     syncTextareaValue(S.draftBySession[getDraftKey(id)] || '');
     updateAllRegions();
     await loadSessionDetail(id, true);
@@ -1404,10 +1410,14 @@
         S.sendingSessionId = '';
         S.stopPending = false;
       }
-      S.pendingRefs = prevRefs;
-      S.pendingAttachments = prevAtts;
       if (text) S.draftBySession[targetKey] = text;
-      if (getDraftKey(S.activeId) === targetKey) syncTextareaValue(text);
+      if (getDraftKey(S.activeId) === targetKey) {
+        S.pendingRefs = prevRefs;
+        S.pendingAttachments = prevAtts;
+        syncTextareaValue(text);
+      } else {
+        revokeAttachments(prevAtts);
+      }
       updatePendingStripInPlace();
       if (!isQueueIntent) updateMessagesInPlace();
       updateSendButtonInPlace();

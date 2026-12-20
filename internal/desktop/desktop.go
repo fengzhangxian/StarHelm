@@ -414,10 +414,7 @@ func (c *Controller) ForceQuit() {
 	c.widgetDispatchDragGen.Store(0)
 	c.widgetMu.Lock()
 	c.widgetDispatchGen++
-	c.widgetDispatchOpen = false
 	c.widgetDispatchReady = false
-	c.widgetDispatchPreflight = false
-	c.widgetDispatchMax = false
 	c.widgetDispatchNoAct = false
 	c.widgetDispatchSeq = 0
 	c.widgetDispatchTaskIDs = nil
@@ -433,22 +430,6 @@ func (c *Controller) ForceQuit() {
 		close(c.widgetDispatchStopCh)
 		c.widgetDispatchStopCh = nil
 	}
-	if c.widgetBoundTmr != nil {
-		c.widgetBoundTmr.Stop()
-		c.widgetBoundTmr = nil
-	}
-	if c.widgetDetailBoundTmr != nil {
-		c.widgetDetailBoundTmr.Stop()
-		c.widgetDetailBoundTmr = nil
-	}
-	if c.widgetCreateBoundTmr != nil {
-		c.widgetCreateBoundTmr.Stop()
-		c.widgetCreateBoundTmr = nil
-	}
-	if c.widgetDispatchBoundTmr != nil {
-		c.widgetDispatchBoundTmr.Stop()
-		c.widgetDispatchBoundTmr = nil
-	}
 	if c.widgetDetailTmr != nil {
 		c.widgetDetailTmr.Stop()
 		c.widgetDetailTmr = nil
@@ -463,6 +444,10 @@ func (c *Controller) ForceQuit() {
 	default:
 	}
 	mygo.RunOnMain(func() {
+		// Flush widget geometry FIRST while widgetDispatchOpen/widgetDispatchPreflight are still intact
+		// and before stopping geometry timers or destroying native windows, so resizing/moving the Widget
+		// Dispatch Preflight window right before ForceQuit never loses its saved bounds.
+		c.flushWidgetGeometryMain(true)
 		// Explicitly destroy all native windows BEFORE mygo.App.Quit() so ICoreWebView2Controller::Close()
 		// runs synchronously and msedgewebview2.exe exits cleanly instead of lingering as an orphan!
 		c.widgetTrusted.Store(false)
@@ -474,6 +459,8 @@ func (c *Controller) ForceQuit() {
 		c.widgetMu.Lock()
 		c.widgetDispatchGen++
 		c.widgetDispatchOpen = false
+		c.widgetDispatchPreflight = false
+		c.widgetDispatchMax = false
 		c.widgetDispatchPayload = nil
 		c.widgetDispatchCards = nil
 		c.widgetDispatchPhysValid = false
@@ -488,7 +475,6 @@ func (c *Controller) ForceQuit() {
 			c.widgetDispatchStopCh = nil
 		}
 		c.widgetMu.Unlock()
-		c.flushWidgetGeometryMain(true)
 		if wdp := c.widgetDispatchWin.Swap(nil); wdp != nil && !wdp.IsDestroyed() {
 			wdp.Destroy()
 		}

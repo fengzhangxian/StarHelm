@@ -54,6 +54,45 @@ const PRIO_ITEMS = [
   { val: 5, label: '高', tone: 'err' as const },
 ] as const;
 
+const EMPTY_PEERS: MobileSpacePeer[] = [];
+
+export interface QuickCreatePeerFallbackResult {
+  changed: boolean;
+  nextHostId: string;
+}
+
+export function resolveQuickCreatePeerFallback(
+  spacePeers: ReadonlyArray<MobileSpacePeer>,
+  currentTargetHostId: string,
+): QuickCreatePeerFallbackResult {
+  const peers = Array.isArray(spacePeers) ? [...spacePeers] : [];
+  if (peers.length === 0) {
+    return currentTargetHostId
+      ? { changed: true, nextHostId: '' }
+      : { changed: false, nextHostId: '' };
+  }
+  if (currentTargetHostId) {
+    const existingOnline = peers.find(p => p.hostId === currentTargetHostId && p.online);
+    if (existingOnline) {
+      return { changed: false, nextHostId: existingOnline.hostId };
+    }
+  }
+  const rec = recommendDispatchHost(peers);
+  const nextHostId = rec?.hostId || '';
+  return {
+    changed: nextHostId !== currentTargetHostId,
+    nextHostId,
+  };
+}
+
+export function resolveQuickCreateDue(
+  customDue: string,
+  parsedDue: string,
+  fallbackDue: string,
+): string {
+  return customDue.trim() || parsedDue.trim() || fallbackDue.trim();
+}
+
 function addDaysLocal(d: Date, delta: number): Date {
   const n = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
   n.setDate(n.getDate() + delta);
@@ -66,7 +105,7 @@ export function QuickCreateSheet({
   submitting,
   connected = true,
   canDispatch = false,
-  spacePeers = [],
+  spacePeers = EMPTY_PEERS,
   memberAliases = null,
   presetDue = '',
   onClose,
@@ -92,14 +131,22 @@ export function QuickCreateSheet({
   const [aiNote, setAiNote] = useState('');
   const [err, setErr] = useState('');
 
+  const wasVisibleRef = useRef(false);
+  const targetHostIdRef = useRef(targetHostId);
+  targetHostIdRef.current = targetHostId;
+
   useEffect(() => {
-    if (!visible) return;
-    if (spacePeers.length > 0) {
-      const rec = recommendDispatchHost(spacePeers);
-      setTargetHostId(rec?.hostId || '');
-    } else {
-      setTargetHostId('');
+    if (!visible) {
+      wasVisibleRef.current = false;
+      return;
     }
+    if (wasVisibleRef.current) return;
+    wasVisibleRef.current = true;
+
+    const initHostId =
+      spacePeers.length > 0 ? recommendDispatchHost(spacePeers)?.hostId || '' : '';
+    targetHostIdRef.current = initHostId;
+    setTargetHostId(initHostId);
     if (presetDue) {
       const todayYmd = formatLocalYMD(new Date());
       const tomYmd = formatLocalYMD(addDaysLocal(new Date(), 1));
@@ -117,7 +164,15 @@ export function QuickCreateSheet({
         setCustomDue(presetDue);
       }
     }
-  }, [visible, presetDue, spacePeers]);
+  }, [visible, presetDue]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const fallback = resolveQuickCreatePeerFallback(spacePeers, targetHostIdRef.current);
+    if (!fallback.changed) return;
+    targetHostIdRef.current = fallback.nextHostId;
+    setTargetHostId(fallback.nextHostId);
+  }, [visible, spacePeers]);
 
   const effectiveDueYmd = useMemo(() => {
     if (customDue) return customDue.slice(0, 10);
@@ -247,7 +302,7 @@ export function QuickCreateSheet({
         title: parsed.title,
         description: desc.trim(),
         startAt: customStartAt.trim() || undefined,
-        due: customDue || fallbackDue || parsed.due,
+        due: resolveQuickCreateDue(customDue, parsed.due, fallbackDue),
         priority: parsed.priority,
         image: images.length > 0 ? images[0] : null,
         images,
@@ -623,6 +678,7 @@ export function QuickCreateSheet({
                   ]}
                   onPress={() => {
                     if (!peer.online) return;
+                    targetHostIdRef.current = peer.hostId;
                     setTargetHostId(peer.hostId);
                   }}
                 >

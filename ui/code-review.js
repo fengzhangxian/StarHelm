@@ -25,6 +25,8 @@
   const S = {
     loaded: false,
     loading: false,
+    itemsVersion: 0,
+    loadReqVersion: 0,
     syncing: false,
     submitting: false,
     stoppingId: '',
@@ -64,7 +66,7 @@
     diffExpanded: {}, // id -> true when showing > DIFF_INITIAL_LINES
     diffFileCache: {}, // itemKey::filePath -> { filePath, oldPath, newFile, deleted, renamed, added, deletedLines, diff, validLines } (bounded LRU, cap 40)
     parsedDiffCache: {}, // fKey::len -> parsed diff line descriptors (bounded LRU, cap 40)
-    diffFileLoadingKey: '',
+    diffFileLoadingKeys: new Set(),
     diffFileError: {}, // fileCacheKey -> string
     diffFileExpanded: {}, // fileCacheKey -> true
     selectedDiffFile: {}, // itemId -> filePath
@@ -383,8 +385,8 @@
     if (!item?.id || !filePath) return;
     const key = diffFileCacheKey(item, filePath);
     if (Object.prototype.hasOwnProperty.call(S.diffFileCache, key)) return;
-    if (S.diffFileLoadingKey === key) return;
-    S.diffFileLoadingKey = key;
+    if (S.diffFileLoadingKeys.has(key)) return;
+    S.diffFileLoadingKeys.add(key);
     delete S.diffFileError[key];
     updateDetailDOM();
     try {
@@ -403,7 +405,7 @@
         S.diffFileError[key] = typeof humanize === 'function' ? humanize(err) : (err?.message || String(err));
       }
     } finally {
-      if (S.diffFileLoadingKey === key) S.diffFileLoadingKey = '';
+      S.diffFileLoadingKeys.delete(key);
       if (isPanelActive() && S.detailTab === 'diff' && S.selectedId === item.id) {
         updateDetailDOM();
         flushPendingDiffJump();
@@ -505,13 +507,21 @@
     C()?.updateCodeReviewStats?.(stats);
   }
 
+  function commitItemsFromMutation(items) {
+    S.itemsVersion++;
+    S.items = mergeItemsPreservingDrafts(items);
+  }
+
   async function loadReviews(force = false) {
     const core = C();
     if (!core?.callBackend) return;
     if (S.loading && !force) return;
+    const myLoadVersion = ++S.loadReqVersion;
+    const myVersion = ++S.itemsVersion;
     S.loading = true;
     try {
       const res = await core.callBackend('listCodeReviews', {});
+      if (myVersion !== S.itemsVersion) return;
       S.items = mergeItemsPreservingDrafts(res?.items);
       applyStats(res?.stats);
       S.loaded = true;
@@ -521,10 +531,14 @@
         S.selectedId = S.items[0]?.id || '';
       }
     } catch (err) {
-      if (force) core.toast?.('加载代码评审失败：' + (err?.message || err), 'warn');
+      if (force && myLoadVersion === S.loadReqVersion) {
+        core.toast?.('加载代码评审失败：' + (err?.message || err), 'warn');
+      }
     } finally {
-      S.loading = false;
-      rerenderIfActive(false);
+      if (myLoadVersion === S.loadReqVersion) {
+        S.loading = false;
+        rerenderIfActive(false);
+      }
     }
   }
 
@@ -535,7 +549,7 @@
     rerenderIfActive(true);
     try {
       const res = await core.callBackend('syncCodeReviews', {});
-      S.items = mergeItemsPreservingDrafts(res?.items || S.items);
+      commitItemsFromMutation(res?.items || S.items);
       applyStats(res?.stats);
       S.loaded = true;
       if (!S.selectedId && S.items.length) S.selectedId = S.items[0].id;
@@ -564,7 +578,7 @@
     }
     try {
       const res = await core.callBackend('triggerCodeReview', { input: raw });
-      if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+      if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
       applyStats(res?.stats);
       if (res?.item?.id) S.selectedId = res.item.id;
       S.triggerOpen = false;
@@ -621,7 +635,7 @@
     updateDetailDOM();
     try {
       const res = await core.callBackend('stopCodeReview', { id });
-      if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+      if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
       applyStats(res?.stats);
       core.toast?.('已停止本次评审');
     } catch (err) {
@@ -703,7 +717,7 @@
     } else if (req.action === 'dismiss') {
       try {
         const res = await C().callBackend('dismissCodeReview', { id: item.id });
-        if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+        if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
         applyStats(res?.stats);
         C()?.toast?.('已忽略该 MR');
         rerenderIfActive(true);
@@ -711,7 +725,7 @@
     } else if (req.action === 'delete') {
       try {
         const res = await C().callBackend('deleteCodeReview', { id: item.id });
-        if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+        if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
         applyStats(res?.stats);
         C()?.toast?.('已删除评审记录');
         rerenderIfActive(true);
@@ -738,7 +752,7 @@
         commentFormat: fmt,
         asDraft: Boolean(asDraft),
       });
-      if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+      if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
       applyStats(res?.stats);
       delete S.summaryEditing[item.id];
       const msg = asDraft
@@ -862,7 +876,7 @@
   function renderSingleFileDiffHTML(item, filePath, fileDiffObj, isWorking) {
     const fKey = diffFileCacheKey(item, filePath);
     if (!fileDiffObj) {
-      if (S.diffFileLoadingKey === fKey) {
+      if (S.diffFileLoadingKeys.has(fKey)) {
         return '<div class="cr-empty-sub">正在加载该文件完整 Diff…</div>';
       }
       if (S.diffFileError[fKey]) {
@@ -2698,7 +2712,7 @@
         S.rerunHint = '';
         try {
           const res = await C().callBackend('rerunCodeReview', { id, extraInstruction: hint.trim() });
-          if (Array.isArray(res?.items)) S.items = mergeItemsPreservingDrafts(res.items);
+          if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
           applyStats(res?.stats);
           C()?.toast?.('已重新加入评审队列');
           rerenderIfActive(true);

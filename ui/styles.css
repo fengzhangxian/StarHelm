@@ -9485,6 +9485,10 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   z-index: 120;
   will-change: auto;
 }
+.sb-more-menu.is-portal {
+  position: fixed;
+  z-index: 260;
+}
 .sb-more-menu.open { display: flex; animation: shSelPopDown 0.14s cubic-bezier(0.22, 1, 0.36, 1) backwards; transform-origin: top right; }
 .sb-more-item {
   width: 100%;

@@ -21256,8 +21256,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const sbMoreToggle = e.target.closest?.('[data-toggle-sb-more]');
     if (sbMoreToggle) {
       e.stopPropagation();
-      const menu = sbMoreToggle.parentElement?.querySelector('.sb-more-menu');
-      if (menu) menu.classList.toggle('open');
+      const srcMenu = sbMoreToggle.parentElement?.querySelector('.sb-more-menu');
+      if (srcMenu) {
+        let portal = document.getElementById('sbMorePortal');
+        const wasSameOpen = Boolean(portal && portal.classList.contains('open') && portal._anchor === sbMoreToggle);
+        document.querySelectorAll('.sb-more-menu.open').forEach(m => m.classList.remove('open'));
+        if (wasSameOpen) return;
+        if (!portal) {
+          portal = document.createElement('div');
+          portal.id = 'sbMorePortal';
+          portal.className = 'sb-more-menu is-portal';
+          portal.setAttribute('role', 'menu');
+          document.body.appendChild(portal);
+          window.addEventListener('resize', () => portal.classList.remove('open'));
+        }
+        portal._anchor = sbMoreToggle;
+        portal.innerHTML = srcMenu.innerHTML;
+        const rect = sbMoreToggle.getBoundingClientRect();
+        const rightPx = Math.max(8, Math.round(window.innerWidth - rect.right));
+        portal.style.right = rightPx + 'px';
+        portal.style.left = 'auto';
+        portal.style.top = Math.round(rect.bottom + 6) + 'px';
+        portal.classList.add('open');
+        const pr = portal.getBoundingClientRect();
+        if (pr.bottom > window.innerHeight - 10) {
+          portal.style.top = Math.max(46, Math.round(rect.top - pr.height - 6)) + 'px';
+        }
+      }
       return;
     }
     if (!e.target.closest?.('.sb-more-menu') || e.target.closest?.('.sb-more-item')) {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -55,6 +55,42 @@ const EFFORTS = [
   { id: 'high', label: '高' },
 ];
 
+export interface DispatchPeerFallbackResult {
+  changed: boolean;
+  nextHostId: string;
+  nextPeer: MobileSpacePeer | null;
+}
+
+export function resolveDispatchPeerFallback(
+  spacePeers: ReadonlyArray<MobileSpacePeer>,
+  currentTargetHostId: string,
+  activeHostId?: string,
+): DispatchPeerFallbackResult {
+  const peers = Array.isArray(spacePeers) ? [...spacePeers] : [];
+  if (peers.length === 0) {
+    return currentTargetHostId
+      ? { changed: true, nextHostId: '', nextPeer: null }
+      : { changed: false, nextHostId: '', nextPeer: null };
+  }
+  if (currentTargetHostId) {
+    const existingOnline = peers.find(p => p.hostId === currentTargetHostId && p.online);
+    if (existingOnline) {
+      return { changed: false, nextHostId: existingOnline.hostId, nextPeer: existingOnline };
+    }
+  }
+  const recommended = recommendDispatchHost(peers);
+  const activeOnline = activeHostId
+    ? peers.find(p => p.hostId === activeHostId && p.online)
+    : undefined;
+  const fallbackPeer = recommended || activeOnline || null;
+  const nextHostId = fallbackPeer?.hostId || '';
+  return {
+    changed: nextHostId !== currentTargetHostId,
+    nextHostId,
+    nextPeer: fallbackPeer,
+  };
+}
+
 export function DispatchSheet({
   visible,
   theme,
@@ -88,12 +124,20 @@ export function DispatchSheet({
   const [extraNotes, setExtraNotes] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
 
+  const initKeyRef = useRef('');
+  const targetHostIdRef = useRef(targetHostId);
+  targetHostIdRef.current = targetHostId;
+  const stationIdRef = useRef(stationId);
+  stationIdRef.current = stationId;
+
   const applyPeerSelection = (peer: MobileSpacePeer | null, currentStationId: string) => {
     const nextStations = resolveEffectiveStationsForPeer(stations, peer);
     const nextStId = pickValidStationIdForPeer(currentStationId, nextStations);
     if (nextStId !== currentStationId) {
       const stObj = nextStations.find(s => s.id === nextStId) || nextStations[0];
-      setStationId(stObj?.id || '');
+      const resolvedStId = stObj?.id || '';
+      stationIdRef.current = resolvedStId;
+      setStationId(resolvedStId);
       const defSub = stObj?.subAgents?.find(a => a.default);
       setSubAgent(defSub?.id || '');
       setModel(defSub?.defaultModel || stObj?.defaultModel || '');
@@ -105,7 +149,15 @@ export function DispatchSheet({
   };
 
   useEffect(() => {
-    if (!visible || tasks.length === 0) return;
+    if (!visible) {
+      initKeyRef.current = '';
+      return;
+    }
+    if (tasks.length === 0) return;
+    const nextInitKey = `${visible ? taskKey : ''}|${initialStationId || ''}|${bootstrap?.hostId || ''}`;
+    if (initKeyRef.current === nextInitKey) return;
+    initKeyRef.current = nextInitKey;
+
     let initHostId = '';
     if (spacePeers.length > 0) {
       const recommended = recommendDispatchHost(spacePeers);
@@ -121,13 +173,16 @@ export function DispatchSheet({
         activeOnline?.hostId ||
         '';
     }
+    targetHostIdRef.current = initHostId;
     setTargetHostId(initHostId);
     const initPeer = initHostId ? spacePeers.find(p => p.hostId === initHostId) || null : null;
     const initStations = resolveEffectiveStationsForPeer(stations, initPeer);
     const preferredSt = initialStationId || primaryTask?.stationId || initStations[0]?.id || '';
     const validStId = pickValidStationIdForPeer(preferredSt, initStations);
     const stObj = initStations.find(s => s.id === validStId) || initStations[0];
-    setStationId(stObj?.id || '');
+    const resolvedStId = stObj?.id || '';
+    stationIdRef.current = resolvedStId;
+    setStationId(resolvedStId);
     setStrategy('single');
     const defSub = stObj?.subAgents?.find(a => a.default);
     setSubAgent(defSub?.id || '');
@@ -138,7 +193,20 @@ export function DispatchSheet({
     setUseWorktree(true);
     setExtraNotes('');
     setShowAdvanced(false);
-  }, [visible, taskKey, initialStationId, bootstrap?.hostId, spacePeers]);
+  }, [visible, taskKey, initialStationId, bootstrap?.hostId]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const fallback = resolveDispatchPeerFallback(
+      spacePeers,
+      targetHostIdRef.current,
+      bootstrap?.hostId,
+    );
+    if (!fallback.changed) return;
+    targetHostIdRef.current = fallback.nextHostId;
+    setTargetHostId(fallback.nextHostId);
+    applyPeerSelection(fallback.nextPeer, stationIdRef.current);
+  }, [visible, spacePeers]);
 
   const hasOnlineSpacePeer = spacePeers.some(p => p.online);
   const selectedPeer = useMemo(
@@ -294,6 +362,7 @@ export function DispatchSheet({
                     onPress={() => {
                       if (!peer.online) return;
                       Haptics.selectionAsync().catch(() => {});
+                      targetHostIdRef.current = peer.hostId;
                       setTargetHostId(peer.hostId);
                       applyPeerSelection(peer, stationId);
                     }}
@@ -363,6 +432,7 @@ export function DispatchSheet({
                 onPress={() => {
                   if (disabledSt) return;
                   Haptics.selectionAsync().catch(() => {});
+                  stationIdRef.current = st.id;
                   setStationId(st.id);
                   const defSub = st.subAgents?.find(a => a.default);
                   setSubAgent(defSub?.id || '');
