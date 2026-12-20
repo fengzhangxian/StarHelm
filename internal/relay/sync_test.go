@@ -872,15 +872,25 @@ func TestSyncWSWakeAndOnlineTracking(t *testing.T) {
 	}
 	defer mobWS.CloseNow()
 
-	// Check admin overview sees 1 online desktop + 1 online mobile
-	resp, raw = env.adminReq(http.MethodGet, "/admin/api/overview", nil, "adm")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("overview: %d %s", resp.StatusCode, raw)
-	}
+	// Check admin overview sees 1 online desktop + 1 online mobile.
+	// websocket.Dial returns as soon as HTTP 101 arrives, which can race slightly with
+	// server-side subscriber registration under CI scheduling; poll briefly for convergence.
 	var ov AdminOverviewResponse
-	_ = json.Unmarshal(raw, &ov)
-	if ov.OnlineDesktop != 1 || ov.OnlineMobile != 1 {
-		t.Fatalf("expected onlineDesktop=1 onlineMobile=1, got %+v", ov)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		resp, raw = env.adminReq(http.MethodGet, "/admin/api/overview", nil, "adm")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("overview: %d %s", resp.StatusCode, raw)
+		}
+		ov = AdminOverviewResponse{}
+		_ = json.Unmarshal(raw, &ov)
+		if ov.OnlineDesktop == 1 && ov.OnlineMobile == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected onlineDesktop=1 onlineMobile=1, got %+v", ov)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// Desktop PUTs an object -> both WS clients receive wake JSON
