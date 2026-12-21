@@ -1477,6 +1477,10 @@ func (d *DidaAdapter) FetchComments(ctx context.Context, cfg domain.AppSettings,
 
 // AddComment posts a plain-text comment directly to a Dida365 task.
 func (d *DidaAdapter) AddComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error) {
+	return d.addComment(ctx, cfg, task, content, false)
+}
+
+func (d *DidaAdapter) addComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string, skipDedup bool) (domain.TaskComment, error) {
 	ep := resolveDidaEndpoint(cfg)
 	if ep == "" {
 		return domain.TaskComment{}, errors.New("未配置滴答清单 MCP 端点")
@@ -1488,7 +1492,7 @@ func (d *DidaAdapter) AddComment(ctx context.Context, cfg domain.AppSettings, ta
 	clean := truncate(StripInternalStationTag(content), 1020)
 	// Cross-device progress/completion comment dedup: if another StarHelm device already posted an equivalent
 	// 【进展】/【完成】 note to this Dida365 task, skip duplicating it remotely.
-	if task.Source == domain.SourceDingTalkDida && (strings.HasPrefix(clean, "【进展】") || strings.HasPrefix(clean, "【完成】")) {
+	if !skipDedup && task.Source == domain.SourceDingTalkDida && (strings.HasPrefix(clean, "【进展】") || strings.HasPrefix(clean, "【完成】")) {
 		chkCtx, chkCancel := context.WithTimeout(ctx, 3*time.Second)
 		rawC, cErr := client.CallTool(chkCtx, "get_comment", map[string]any{
 			"project_id": task.SourceProjectID,
@@ -1557,9 +1561,12 @@ func (d *DidaAdapter) UpdateComment(ctx context.Context, cfg domain.AppSettings,
 	if clean == "" {
 		return domain.TaskComment{}, false, "", errors.New("评论内容不能为空")
 	}
-	added, err := d.AddComment(ctx, cfg, task, clean)
+	added, err := d.addComment(ctx, cfg, task, clean, true)
 	if err != nil {
 		return domain.TaskComment{}, false, "", err
+	}
+	if strings.TrimSpace(added.ID) == "" || strings.HasPrefix(added.ID, "dida_dup_") {
+		return domain.TaskComment{}, false, "", errors.New("新评论未返回有效远端标识，已取消删除旧评论以防数据丢失")
 	}
 	added.Edited = true
 	if strings.TrimSpace(commentID) != "" {

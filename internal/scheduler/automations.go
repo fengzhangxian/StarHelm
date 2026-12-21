@@ -806,16 +806,20 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 			Error:          "创建自动化任务失败：" + err.Error(),
 		}
 		_ = s.store.SaveAutomationRun(ctx, failedRun)
-		failedRun.CallbackResults = s.executeAutomationCallbacks(ctx, *rule, failedRun)
-		_ = s.store.SaveAutomationRun(ctx, failedRun)
 		rule.LastRunAt = &now
-		rule.LastStatus = "failed"
 		rule.RunCount++
-		if nextRun, nErr := ComputeNextAutomationRun(*rule, now); nErr == nil {
-			rule.NextRunAt = nextRun
+		if triggerReason != "manual" && (rule.NextRunAt == nil || !rule.NextRunAt.After(now)) {
+			if nextRun, nErr := ComputeNextAutomationRun(*rule, now); nErr == nil {
+				rule.NextRunAt = nextRun
+			}
 		}
 		_ = s.store.SaveAutomation(ctx, *rule)
+		s.syncAutomationLastStatus(ctx, rule.ID)
 		s.pruneAutomationRunsForRule(ctx, *rule)
+		ruleCopy := *rule
+		unlock()
+		failedRun.CallbackResults = s.executeAutomationCallbacks(ctx, ruleCopy, failedRun)
+		_ = s.store.SaveAutomationRun(ctx, failedRun)
 		s.emit("automation:changed", nil)
 		return failedRun, err
 	}
@@ -835,7 +839,7 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 	rule.LastRunAt = &now
 	rule.LastStatus = "running"
 	rule.RunCount++
-	if triggerReason != "manual" {
+	if triggerReason != "manual" && (rule.NextRunAt == nil || !rule.NextRunAt.After(now)) {
 		if nextRun, nErr := ComputeNextAutomationRun(*rule, now); nErr == nil {
 			rule.NextRunAt = nextRun
 		}
@@ -872,9 +876,8 @@ func (s *Scheduler) RunAutomationNow(ctx context.Context, automationID, triggerR
 		_ = s.store.SaveAutomationRun(ctx, run)
 		run.CallbackResults = s.executeAutomationCallbacks(ctx, *rule, run)
 		_ = s.store.SaveAutomationRun(ctx, run)
+		s.syncAutomationLastStatus(ctx, rule.ID)
 		if freshRule, rErr := s.store.GetAutomation(ctx, rule.ID); rErr == nil && freshRule != nil {
-			freshRule.LastStatus = "failed"
-			_ = s.store.SaveAutomation(ctx, *freshRule)
 			s.pruneAutomationRunsForRule(ctx, *freshRule)
 		}
 		s.emit("automation:changed", nil)
@@ -1480,12 +1483,29 @@ func (s *Scheduler) executeAutomationCallbacks(ctx context.Context, rule domain.
 
 var errBlockedWebhookTarget = errors.New("Webhook 目标地址被安全策略拦截（禁止访问链路本地、云元数据、组播或未指定地址）")
 
+var blockedWebhookPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+}
+
 func isBlockedWebhookAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
-	return addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast()
+	addr = addr.Unmap().WithZone("")
+	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+		return true
+	}
+	for _, pfx := range blockedWebhookPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func isBlockedWebhookIP(ip net.IP) bool {

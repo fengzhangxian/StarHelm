@@ -17572,6 +17572,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.dispatchSubmitting = true;
     const stopLoading = beginButtonLoading(btn, '派发启动中…');
     let optPromos = [];
+    let timeoutId = null;
     try {
       optPromos = req.strategy !== 'merge'
         ? dispatchedIds.map(did => beginOptimisticTaskPromotion(did, {
@@ -17583,7 +17584,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         : [];
       const res = await Promise.race([
         callBackend('dispatch', req),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('派发请求超时，请检查工位状态后重试')), 30000)),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('派发请求超时，请检查工位状态后重试')), 30000);
+        }),
       ]);
       optPromos.forEach(p => p.commit());
       localStorage.setItem('starhelm_last_bay', ui.pfBay);
@@ -17603,6 +17606,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       optPromos.forEach(p => p.rollback());
       toast('派发失败：' + (err?.message || err));
     } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
       ui.dispatchSubmitting = false;
       stopLoading();
       if ($('#dispatchModal')?.classList.contains('open')) renderDispatchModal();
@@ -21013,21 +21020,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             : (wakeText ? `已搁置 ${cleanIds.length} 项任务，将在 ${wakeText} 自动唤醒` : `已搁置 ${cleanIds.length} 项任务（上下文已保留）`);
         toast(msg, {
           onUndo: async () => {
+            let ok = 0;
+            let fail = 0;
+            let lastErr = '';
             for (const item of prevMap) {
               if (item.prevSt === 'shelved') {
                 try {
                   const r = await callBackend('shelveTask', { taskId: item.id, wakeAt: item.prevWake || '', lean: true });
                   applyLeanOrSnapshot(r, { preserveHydrated: true });
-                } catch {}
+                  ok++;
+                } catch (err) {
+                  fail++;
+                  lastErr = err?.message || String(err || '');
+                }
               } else {
                 const target = (item.prevSt === 'inbox' || item.prevSt === 'queued') ? 'inbox' : 'review';
                 try {
                   const r = await callBackend('unshelveTask', { taskId: item.id, targetStatus: target, lean: true });
                   applyLeanOrSnapshot(r, { preserveHydrated: true });
-                } catch {}
+                  ok++;
+                } catch (err) {
+                  fail++;
+                  lastErr = err?.message || String(err || '');
+                }
               }
             }
-            toast(wasAlreadyShelved ? '已恢复原唤醒设置' : '已撤销搁置');
+            if (fail === 0) {
+              toast(wasAlreadyShelved ? '已恢复原唤醒设置' : '已撤销搁置');
+            } else if (ok > 0) {
+              toast(`已撤销 ${ok} 项，${fail} 项失败${lastErr ? '：' + lastErr : ''}`, 'err');
+            } else {
+              toast('撤销失败' + (lastErr ? '：' + lastErr : ''), 'err');
+            }
           }
         });
       } catch (err) {
@@ -39764,6 +39788,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           req.stationId = nextSt.id;
           stationName = nextSt.name || nextSt.id;
           if (!isHostSubAgentStation(nextSt.id)) req.subAgent = '';
+        } else if (oh) {
+          toast(`目标主机「${oh.hostName || oh.hostId}」当前没有可用 AI 工位`, 'warn');
+          return false;
         }
       } else {
         stationName = curSt.name || curSt.id;
@@ -39793,6 +39820,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (localRepo) req.repoPath = localRepo;
         }
       }
+      return true;
     };
     let stationName = '';
     let dispatchReq = null;
@@ -39805,7 +39833,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (overrideHostId !== undefined) {
         const tk = (ui.snap?.tasks || []).find(x => x.id === taskId);
         const oh = resolveHostObj(overrideHostId);
-        revalidateScheduledHostPayload(dispatchReq, tk, oh);
+        if (!revalidateScheduledHostPayload(dispatchReq, tk, oh)) return;
       } else if (built.targetHost && !built.targetHost.isSelf) {
         chosenHostName = built.targetHost.hostName;
       }
@@ -39817,7 +39845,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         stationName = stObj?.name || tk.bayName || dispatchReq.stationId;
         if (overrideHostId !== undefined) {
           const oh = resolveHostObj(overrideHostId);
-          revalidateScheduledHostPayload(dispatchReq, tk, oh);
+          if (!revalidateScheduledHostPayload(dispatchReq, tk, oh)) return;
         } else if (dispatchReq.targetHostId) {
           chosenHostName = resolveHostObj(dispatchReq.targetHostId)?.hostName || window.StarHelmSync?.resolveHostNameById?.(dispatchReq.targetHostId, ui.snap) || '';
         }
@@ -39876,7 +39904,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               applyLeanOrSnapshot(r2);
               toast('已取消预约开工');
             }
-          } catch {}
+          } catch (err) {
+            toast('撤销失败：' + (err?.message || err), 'err');
+          }
         },
       });
     } catch (err) {
@@ -39911,7 +39941,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               const r = await callBackend('scheduleDispatch', { taskId, runAt: prevAt, dispatch: prevReq, lean: true });
               applyLeanOrSnapshot(r);
               toast('已恢复预约开工');
-            } catch {}
+            } catch (err) {
+              toast('撤销失败：' + (err?.message || err), 'err');
+            }
           } : undefined,
         });
       } catch (err) {

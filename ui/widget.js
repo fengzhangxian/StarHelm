@@ -116,6 +116,7 @@
     calDragging: false,
     pendingRefreshAfterDrag: false,
     pendingToggleIds: new Set(),
+    pendingDispatchIds: new Set(),
     opacitySyncTimer: null,
     lastDetailRenderKey: '',
     // Task Detail state (used in detail window & highlight in main window)
@@ -3463,37 +3464,45 @@
   }
 
   async function dispatchTaskToDefault(taskId, targetHostId = '') {
-    let cleanHost = String(targetHostId || '').trim();
-    let stationId = state.defaultStationId;
-    if (!cleanHost && !stationId) {
-      const firstReadyRemote = getWidgetDispatchHosts()
-        .filter(h => !h.isSelf && h.reachable)
-        .find(isRemoteHostDispatchReady);
-      if (firstReadyRemote) cleanHost = firstReadyRemote.hostId;
-    }
-    if (cleanHost) {
-      const hosts = getWidgetDispatchHosts();
-      const targetHost = hosts.find(h => !h.isSelf && h.hostId === cleanHost && h.reachable) || null;
-      const rStations = Array.isArray(targetHost?.readyStations)
-        ? targetHost.readyStations.filter(s => s && s.id && s.ready !== false)
-        : [];
-      if (rStations.length > 0) {
+    if (!taskId || state.pendingDispatchIds.has(taskId)) return null;
+    state.pendingDispatchIds.add(taskId);
+    try {
+      let cleanHost = String(targetHostId || '').trim();
+      let stationId = state.defaultStationId;
+      if (!cleanHost && !stationId) {
+        const firstReadyRemote = getWidgetDispatchHosts()
+          .filter(h => !h.isSelf && h.reachable)
+          .find(isRemoteHostDispatchReady);
+        if (firstReadyRemote) cleanHost = firstReadyRemote.hostId;
+      }
+      if (cleanHost) {
+        const hosts = getWidgetDispatchHosts();
+        const targetHost = hosts.find(h => !h.isSelf && h.hostId === cleanHost && h.reachable) || null;
+        const rStations = Array.isArray(targetHost?.readyStations)
+          ? targetHost.readyStations.filter(s => s && s.id && s.ready !== false)
+          : [];
+        if (!targetHost || rStations.length === 0) {
+          showToast('目标主机当前离线或没有可用 AI 工位');
+          return null;
+        }
         const matched = stationId ? rStations.find(s => s.id === stationId) : null;
         stationId = matched ? matched.id : rStations[0].id;
       }
+      if (!stationId) {
+        showToast('当前没有在线的 AI 工位，请在星舵主界面配置');
+        return null;
+      }
+      const res = await callBackend('dispatch', {
+        taskIds: [taskId],
+        stationId,
+        strategy: 'single',
+        mode: 'editable',
+        ...(cleanHost ? { targetHostId: cleanHost } : {}),
+      });
+      return res || true;
+    } finally {
+      state.pendingDispatchIds.delete(taskId);
     }
-    if (!stationId) {
-      showToast('当前没有在线的 AI 工位，请在星舵主界面配置');
-      return null;
-    }
-    const res = await callBackend('dispatch', {
-      taskIds: [taskId],
-      stationId,
-      strategy: 'single',
-      mode: 'editable',
-      ...(cleanHost ? { targetHostId: cleanHost } : {}),
-    });
-    return res || true;
   }
 
   async function submitQuickAdd(dispatchAfter = false) {
@@ -4098,10 +4107,15 @@
       if (!res?.syncError) showToast(`${modeLabel}：${rangeText}`);
       await refreshState(false);
     } catch (err) {
-      task.start = prevStart;
-      task.startAt = prevStartAt;
-      task.due = prevDue;
-      renderMainContent();
+      const cur = state.tasks.find(t => t.id === taskId);
+      if (cur) {
+        cur.start = prevStart;
+        cur.startAt = prevStartAt;
+        cur.due = prevDue;
+        renderMainContent();
+      } else {
+        refreshState(false).catch(() => {});
+      }
       showToast('调整日期失败：' + (err?.message || err));
     }
   }
@@ -8004,13 +8018,18 @@
 
   $('#wToastUndo').addEventListener('click', async () => {
     const tid = state.undoTaskId;
-    if (!tid) return;
+    if (!tid || state.pendingToggleIds.has(tid)) return;
     $('#wToast').hidden = true;
     state.undoTaskId = '';
+    state.pendingToggleIds.add(tid);
     try {
       await callBackend('reopenTask', { taskId: tid, lean: true });
       await refreshState(false);
-    } catch (err) { showToast('撤销失败：' + (err?.message || err)); }
+    } catch (err) {
+      showToast('撤销失败：' + (err?.message || err));
+    } finally {
+      state.pendingToggleIds.delete(tid);
+    }
   });
 
   // =========================================================================

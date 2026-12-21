@@ -937,13 +937,21 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 	return errors.New("fcm http 401")
 }
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var blockedWebhookPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network" (0.0.0.1 routes to loopback on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / shared address space
+	netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 benchmarking / TUN fake-IP
+	netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 reserved / broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 well-known NAT64 prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 local-use NAT64 prefix
+}
 
 func isBlockedWebhookIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	if addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() ||
@@ -953,8 +961,10 @@ func isBlockedWebhookIP(addr netip.Addr) bool {
 		addr.IsInterfaceLocalMulticast() {
 		return true
 	}
-	if addr.Is4() && cgnatPrefix.Contains(addr) {
-		return true
+	for _, p := range blockedWebhookPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
 	}
 	return false
 }

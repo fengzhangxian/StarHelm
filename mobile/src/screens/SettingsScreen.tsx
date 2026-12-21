@@ -78,6 +78,11 @@ export function resolveSafeReleaseUrl(releaseUrl?: string | null): string {
   return /^https?:\/\//i.test(trimmed) && isValidHttpUrl(trimmed) ? trimmed : RELEASES_PAGE_URL;
 }
 
+export function isValidDndTime(raw: string): boolean {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed);
+}
+
 interface SettingsScreenProps {
   theme: ThemePalette;
   themePref: ThemePreference;
@@ -457,10 +462,47 @@ export function SettingsScreen({
   onSubpageChange,
 }: SettingsScreenProps) {
   const insets = useSafeAreaInsets();
+  const mountedRef = useRef(true);
   const [activeSubpage, setActiveSubpage] = useState<SettingsSubpage | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [relayDraft, setRelayDraft] = useState(activeHost?.relayUrl || '');
+  const [dndStartDraft, setDndStartDraft] = useState(notifPrefs.dndStart || '');
+  const [dndEndDraft, setDndEndDraft] = useState(notifPrefs.dndEnd || '');
+  const [dndHint, setDndHint] = useState('');
+  const dndStartDraftRef = useRef(notifPrefs.dndStart || '');
+  const dndEndDraftRef = useRef(notifPrefs.dndEnd || '');
+  const lastCommittedDndRef = useRef({
+    dndStart: (notifPrefs.dndStart || '').trim(),
+    dndEnd: (notifPrefs.dndEnd || '').trim(),
+  });
+  const testingHostNotifRef = useRef(false);
+  const [testingHostNotif, setTestingHostNotif] = useState(false);
+  const testingLocalNotifRef = useRef(false);
+  const [testingLocalNotif, setTestingLocalNotif] = useState(false);
+  const savingSplitPrefRef = useRef(false);
+  const [savingSplitPref, setSavingSplitPref] = useState(false);
   const subAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const nextStart = notifPrefs.dndStart || '';
+    const nextEnd = notifPrefs.dndEnd || '';
+    dndStartDraftRef.current = nextStart;
+    dndEndDraftRef.current = nextEnd;
+    lastCommittedDndRef.current = {
+      dndStart: nextStart.trim(),
+      dndEnd: nextEnd.trim(),
+    };
+    setDndStartDraft(nextStart);
+    setDndEndDraft(nextEnd);
+    setDndHint('');
+  }, [notifPrefs.dndStart, notifPrefs.dndEnd]);
 
   // Opt-in Offline Blind Mailbox configuration state
   const [mailboxCfg, setMailboxCfg] = useState<OfflineMailboxConfig | null>(null);
@@ -624,6 +666,112 @@ export function SettingsScreen({
       return;
     }
     onUpdateRelayUrl(activeHost.hostId, cleaned);
+  };
+
+  const handleChangeDndDraft = (field: 'dndStart' | 'dndEnd', value: string) => {
+    if (field === 'dndStart') {
+      dndStartDraftRef.current = value;
+      setDndStartDraft(value);
+    } else {
+      dndEndDraftRef.current = value;
+      setDndEndDraft(value);
+    }
+    setDndHint('');
+  };
+
+  const commitDndDraft = (field: 'dndStart' | 'dndEnd', explicitValue?: string) => {
+    const draftRef = field === 'dndStart' ? dndStartDraftRef : dndEndDraftRef;
+    const setDraft = field === 'dndStart' ? setDndStartDraft : setDndEndDraft;
+    const raw = typeof explicitValue === 'string' ? explicitValue : draftRef.current;
+    const trimmed = raw.trim();
+    const currentSaved = lastCommittedDndRef.current[field];
+    if (trimmed === currentSaved) {
+      if (raw !== currentSaved) {
+        draftRef.current = currentSaved;
+        setDraft(currentSaved);
+      }
+      return;
+    }
+    if (trimmed === '' || isValidDndTime(trimmed)) {
+      draftRef.current = trimmed;
+      lastCommittedDndRef.current = {
+        ...lastCommittedDndRef.current,
+        [field]: trimmed,
+      };
+      setDraft(trimmed);
+      setDndHint('');
+      onUpdateNotifPrefs({ ...notifPrefs, [field]: trimmed });
+      return;
+    }
+    draftRef.current = currentSaved;
+    setDraft(currentSaved);
+    const msg = '请输入 24 小时制 HH:MM 格式（如 23:00、08:00），或留空关闭免打扰。';
+    setDndHint(msg);
+    Alert.alert('免打扰时间格式无效', msg);
+  };
+
+  const handleTestHostNotification = async () => {
+    if (!onTestHostNotification || conn.state !== 'connected') return;
+    if (testingHostNotifRef.current) return;
+    testingHostNotifRef.current = true;
+    setTestingHostNotif(true);
+    try {
+      await onTestHostNotification();
+    } catch (e) {
+      if (mountedRef.current) {
+        Alert.alert('电脑测试通知失败', e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      testingHostNotifRef.current = false;
+      if (mountedRef.current) {
+        setTestingHostNotif(false);
+      }
+    }
+  };
+
+  const handleChangeSplitMaxConcurrency = async (nextValue: number) => {
+    if (!onChangeSplitMaxConcurrency || conn.state !== 'connected') return;
+    if (savingSplitPrefRef.current) return;
+    const clamped = Math.max(1, Math.min(12, nextValue));
+    if (clamped === splitMaxConcurrency) return;
+    savingSplitPrefRef.current = true;
+    setSavingSplitPref(true);
+    Haptics.selectionAsync().catch(() => {});
+    try {
+      await onChangeSplitMaxConcurrency(clamped);
+    } catch (e) {
+      if (mountedRef.current) {
+        Alert.alert('保存拆单并发数失败', e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      savingSplitPrefRef.current = false;
+      if (mountedRef.current) {
+        setSavingSplitPref(false);
+      }
+    }
+  };
+
+  const handleChangeSplitAmbiguityPolicy = async (
+    nextPolicy: 'draft_with_warning' | 'clarify_first',
+  ) => {
+    if (!onChangeSplitAmbiguityPolicy || conn.state !== 'connected') return;
+    if (savingSplitPrefRef.current) return;
+    if (nextPolicy === splitAmbiguityPolicy) return;
+    savingSplitPrefRef.current = true;
+    setSavingSplitPref(true);
+    Haptics.selectionAsync().catch(() => {});
+    try {
+      await onChangeSplitAmbiguityPolicy(nextPolicy);
+    } catch (e) {
+      if (mountedRef.current) {
+        Alert.alert('保存需求歧义策略失败', e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      savingSplitPrefRef.current = false;
+      if (mountedRef.current) {
+        setSavingSplitPref(false);
+      }
+    }
   };
 
   const installed = getInstalledAppVersion();
@@ -1222,20 +1370,29 @@ export function SettingsScreen({
                   <View style={styles.dndRow}>
                     <TextInput
                       style={[styles.dndInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                      value={notifPrefs.dndStart}
-                      onChangeText={v => onUpdateNotifPrefs({ ...notifPrefs, dndStart: v })}
+                      value={dndStartDraft}
+                      onChangeText={v => handleChangeDndDraft('dndStart', v)}
+                      onEndEditing={() => commitDndDraft('dndStart')}
+                      onBlur={() => commitDndDraft('dndStart')}
                       placeholder="23:00"
                       placeholderTextColor={theme.text3}
                     />
                     <Text style={{ color: theme.text3 }}>至</Text>
                     <TextInput
                       style={[styles.dndInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                      value={notifPrefs.dndEnd}
-                      onChangeText={v => onUpdateNotifPrefs({ ...notifPrefs, dndEnd: v })}
+                      value={dndEndDraft}
+                      onChangeText={v => handleChangeDndDraft('dndEnd', v)}
+                      onEndEditing={() => commitDndDraft('dndEnd')}
+                      onBlur={() => commitDndDraft('dndEnd')}
                       placeholder="08:00"
                       placeholderTextColor={theme.text3}
                     />
                   </View>
+                  {dndHint ? (
+                    <Text style={{ color: theme.err, fontSize: 11.5, marginTop: 4 }}>
+                      {dndHint}
+                    </Text>
+                  ) : null}
 
                   <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
 
@@ -1245,7 +1402,12 @@ export function SettingsScreen({
                     size="md"
                     icon="notifications-outline"
                     label="发送本机测试提醒"
+                    disabled={testingLocalNotif}
                     onPress={async () => {
+                      const lockRef = typeof testingLocalNotifRef !== 'undefined' ? testingLocalNotifRef : null;
+                      if (lockRef?.current) return;
+                      if (lockRef) lockRef.current = true;
+                      if (typeof setTestingLocalNotif === 'function') setTestingLocalNotif(true);
                       try {
                         const ok = await triggerLocalAlertNotification({
                           title: '星舵测试提醒',
@@ -1253,11 +1415,21 @@ export function SettingsScreen({
                           prefs: notifPrefs,
                           ignoreDnd: true,
                         });
-                        if (!ok) {
+                        if (!ok && (typeof mountedRef === 'undefined' || mountedRef.current)) {
                           Alert.alert('未获得通知权限', '请在系统设置中允许星舵发送通知与提示音。');
                         }
                       } catch (e) {
-                        Alert.alert('测试提醒失败', e instanceof Error ? e.message : String(e));
+                        if (typeof mountedRef === 'undefined' || mountedRef.current) {
+                          Alert.alert('测试提醒失败', e instanceof Error ? e.message : String(e));
+                        }
+                      } finally {
+                        if (lockRef) lockRef.current = false;
+                        if (
+                          typeof setTestingLocalNotif === 'function' &&
+                          (typeof mountedRef === 'undefined' || mountedRef.current)
+                        ) {
+                          setTestingLocalNotif(false);
+                        }
                       }
                     }}
                   />
@@ -1267,9 +1439,9 @@ export function SettingsScreen({
                       variant="primary"
                       size="md"
                       icon="paper-plane-outline"
-                      label="测试电脑→手机通知"
-                      disabled={conn.state !== 'connected'}
-                      onPress={() => void onTestHostNotification()}
+                      label={testingHostNotif ? '发送测试通知中...' : '测试电脑→手机通知'}
+                      disabled={conn.state !== 'connected' || testingHostNotif}
+                      onPress={() => void handleTestHostNotification()}
                     />
                   )}
                 </View>
@@ -1309,11 +1481,8 @@ export function SettingsScreen({
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                       <Pressable
                         hitSlop={8}
-                        disabled={conn.state !== 'connected' || splitMaxConcurrency <= 1}
-                        onPress={() => {
-                          Haptics.selectionAsync().catch(() => {});
-                          void onChangeSplitMaxConcurrency(Math.max(1, splitMaxConcurrency - 1));
-                        }}
+                        disabled={conn.state !== 'connected' || savingSplitPref || splitMaxConcurrency <= 1}
+                        onPress={() => void handleChangeSplitMaxConcurrency(splitMaxConcurrency - 1)}
                         style={{
                           width: 32,
                           height: 32,
@@ -1323,7 +1492,7 @@ export function SettingsScreen({
                           backgroundColor: theme.sub,
                           borderWidth: StyleSheet.hairlineWidth,
                           borderColor: theme.border,
-                          opacity: conn.state !== 'connected' || splitMaxConcurrency <= 1 ? 0.4 : 1,
+                          opacity: conn.state !== 'connected' || savingSplitPref || splitMaxConcurrency <= 1 ? 0.4 : 1,
                         }}
                       >
                         <Ionicons name="remove" size={16} color={theme.text1} />
@@ -1341,11 +1510,8 @@ export function SettingsScreen({
                       </Text>
                       <Pressable
                         hitSlop={8}
-                        disabled={conn.state !== 'connected' || splitMaxConcurrency >= 12}
-                        onPress={() => {
-                          Haptics.selectionAsync().catch(() => {});
-                          void onChangeSplitMaxConcurrency(Math.min(12, splitMaxConcurrency + 1));
-                        }}
+                        disabled={conn.state !== 'connected' || savingSplitPref || splitMaxConcurrency >= 12}
+                        onPress={() => void handleChangeSplitMaxConcurrency(splitMaxConcurrency + 1)}
                         style={{
                           width: 32,
                           height: 32,
@@ -1355,7 +1521,7 @@ export function SettingsScreen({
                           backgroundColor: theme.sub,
                           borderWidth: StyleSheet.hairlineWidth,
                           borderColor: theme.border,
-                          opacity: conn.state !== 'connected' || splitMaxConcurrency >= 12 ? 0.4 : 1,
+                          opacity: conn.state !== 'connected' || savingSplitPref || splitMaxConcurrency >= 12 ? 0.4 : 1,
                         }}
                       >
                         <Ionicons name="add" size={16} color={theme.text1} />
@@ -1397,11 +1563,8 @@ export function SettingsScreen({
                         return (
                           <Pressable
                             key={val}
-                            disabled={conn.state !== 'connected'}
-                            onPress={() => {
-                              Haptics.selectionAsync().catch(() => {});
-                              void onChangeSplitAmbiguityPolicy(val);
-                            }}
+                            disabled={conn.state !== 'connected' || savingSplitPref}
+                            onPress={() => void handleChangeSplitAmbiguityPolicy(val)}
                             style={{
                               flex: 1,
                               minHeight: 34,
@@ -1412,7 +1575,7 @@ export function SettingsScreen({
                               backgroundColor: active ? theme.accentSoft : theme.sub,
                               borderWidth: StyleSheet.hairlineWidth,
                               borderColor: active ? theme.accentBorder : theme.border,
-                              opacity: conn.state !== 'connected' ? 0.45 : 1,
+                              opacity: conn.state !== 'connected' || savingSplitPref ? 0.45 : 1,
                             }}
                           >
                             <Text

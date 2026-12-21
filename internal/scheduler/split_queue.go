@@ -2011,11 +2011,25 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 			res, aErr = s.applyTaskSplitCore(applyCtx, id, cleanItems, mergedIDs)
 		}
 		doneAt := time.Now().UTC()
+		createdAny := res.YunxiaoCreated > 0 || len(res.CreatedLocal) > 0
+		formatCreatedSummary := func(r domain.ApplyTaskSplitResult) (stagePrefix, noticeItems string) {
+			stageParts := []string{}
+			noticeParts := []string{}
+			if r.YunxiaoCreated > 0 {
+				stageParts = append(stageParts, fmt.Sprintf("已建 %d 条云效单", r.YunxiaoCreated))
+				noticeParts = append(noticeParts, fmt.Sprintf("%d 条云效子单", r.YunxiaoCreated))
+			}
+			if len(r.CreatedLocal) > 0 {
+				stageParts = append(stageParts, fmt.Sprintf("%d 条进待办", len(r.CreatedLocal)))
+				noticeParts = append(noticeParts, fmt.Sprintf("%d 条本地子任务", len(r.CreatedLocal)))
+			}
+			return strings.Join(stageParts, " · "), strings.Join(noticeParts, "、")
+		}
 		m.mu.Lock()
 		curKey, cur := m.findJobByRunLocked(id, runID, entryPtr)
 		if cur == nil {
-			if res.YunxiaoCreated > 0 {
-				// CancelSplitJob bumped runID while Yunxiao subtasks were already created;
+			if createdAny {
+				// CancelSplitJob bumped runID while Yunxiao or local subtasks were already created;
 				// lock the job as Done with DraftItems cleared so Retry can never duplicate them.
 				curKey, cur = m.findJobLocked(id, entryPtr)
 				if cur != nil && cur.job.DeletedAt == nil && !isSplitJobRunningStatus(cur.job.Status) {
@@ -2025,11 +2039,12 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 					cur.job.Status = domain.SplitJobDone
 					cur.job.UpdatedAt = doneAt
 					cur.job.FinishedAt = &doneAt
-					cur.job.Stage = fmt.Sprintf("已建 %d 条云效单（取消时部分已生效）", res.YunxiaoCreated)
+					stagePrefix, noticeItems := formatCreatedSummary(res)
+					cur.job.Stage = fmt.Sprintf("%s（取消时部分已生效）", stagePrefix)
 					if aErr != nil {
-						cur.job.Notice = fmt.Sprintf("取消前已创建 %d 条云效子单，已锁定完成防止重复建单：%v", res.YunxiaoCreated, aErr)
+						cur.job.Notice = fmt.Sprintf("取消前已创建 %s，已锁定完成防止重复建单：%v", noticeItems, aErr)
 					} else {
-						cur.job.Notice = fmt.Sprintf("取消前已创建 %d 条云效子单，已锁定完成防止重复建单", res.YunxiaoCreated)
+						cur.job.Notice = fmt.Sprintf("取消前已创建 %s，已锁定完成防止重复建单", noticeItems)
 					}
 					cur.job.Error = ""
 					m.emitChangedLocked(curKey)
@@ -2045,15 +2060,16 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 		cur.job.UpdatedAt = doneAt
 		cur.job.FinishedAt = &doneAt
 		if aErr != nil {
-			if res.YunxiaoCreated > 0 {
-				// Yunxiao subtasks were already created before local save failed; mark Done with warning and
-				// clear DraftItems so clicking Retry can never create duplicate Yunxiao work items.
+			if createdAny {
+				// Yunxiao or local subtasks were already created before a subsequent write failed;
+				// mark Done with warning and clear DraftItems so clicking Retry can never duplicate them.
 				resCopy := res
 				cur.job.ApplyResult = &resCopy
 				cur.job.DraftItems = nil
 				cur.job.Status = domain.SplitJobDone
-				cur.job.Stage = fmt.Sprintf("已建 %d 条云效单（部分本地保存异常）", res.YunxiaoCreated)
-				cur.job.Notice = "云效子单已创建，本地写入遇到异常：" + aErr.Error()
+				stagePrefix, noticeItems := formatCreatedSummary(res)
+				cur.job.Stage = fmt.Sprintf("%s（部分保存异常）", stagePrefix)
+				cur.job.Notice = fmt.Sprintf("已创建 %s，后续写入遇到异常，已锁定完成防止重复建单：%v", noticeItems, aErr)
 				cur.job.Error = ""
 			} else {
 				cur.job.Status = domain.SplitJobReady
@@ -2084,7 +2100,7 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 		}
 		m.emitChangedLocked(curKey)
 		m.mu.Unlock()
-		if aErr == nil {
+		if aErr == nil || createdAny {
 			s.emit("state:changed", nil)
 		}
 	}()

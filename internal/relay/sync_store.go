@@ -1657,7 +1657,7 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 	}
 	var expiredKeys []string
 	for key, expMs := range e.meta.LeaseExpiries {
-		if expMs > 0 && nowMs >= expMs {
+		if expMs <= 0 || nowMs >= expMs {
 			expiredKeys = append(expiredKeys, key)
 		}
 	}
@@ -1744,7 +1744,7 @@ func (st *syncStore) sweepSpaceLeasesLocked(e *syncSpaceEntry, nowMs int64) int 
 
 func hasExpiredLeasesRLocked(e *syncSpaceEntry, nowMs int64) bool {
 	for _, expMs := range e.meta.LeaseExpiries {
-		if expMs > 0 && nowMs >= expMs {
+		if expMs <= 0 || nowMs >= expMs {
 			return true
 		}
 	}
@@ -3064,7 +3064,7 @@ func (s *Server) precheckSyncPutRLocked(
 	isLeaseKey := strings.HasPrefix(key, "leases/")
 	keyLeaseExpired := false
 	if isLeaseKey && exists && entry.meta.LeaseExpiries != nil {
-		if expMs := entry.meta.LeaseExpiries[key]; expMs > 0 && nowMs >= expMs {
+		if expMs, hasExp := entry.meta.LeaseExpiries[key]; hasExp && (expMs <= 0 || nowMs >= expMs) {
 			keyLeaseExpired = true
 		}
 	}
@@ -3188,7 +3188,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	compaction := strings.TrimSpace(r.Header.Get("X-Sync-Compaction")) == "1" || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Sync-Compaction")), "true")
 	var leaseTTLSec int64
 	if ttlStr := strings.TrimSpace(r.Header.Get("X-Lease-TTL-Sec")); ttlStr != "" {
-		if parsed, err := strconv.ParseInt(ttlStr, 10, 64); err == nil && parsed > 0 {
+		if parsed, err := strconv.ParseInt(ttlStr, 10, 64); (err == nil || errors.Is(err, strconv.ErrRange)) && parsed > 0 {
 			leaseTTLSec = parsed
 		}
 	}
@@ -3554,10 +3554,14 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	isLease := strings.HasPrefix(key, "leases/")
 	if isLease {
 		if leaseTTLSec > 0 {
+			effectiveTTLSec := leaseTTLSec
+			if effectiveTTLSec > MaxLeaseTTLSec {
+				effectiveTTLSec = MaxLeaseTTLSec
+			}
 			if entry.meta.LeaseExpiries == nil {
 				entry.meta.LeaseExpiries = make(map[string]int64)
 			}
-			entry.meta.LeaseExpiries[key] = nowMs + leaseTTLSec*1000
+			entry.meta.LeaseExpiries[key] = nowMs + effectiveTTLSec*1000
 		} else if entry.meta.LeaseExpiries != nil {
 			delete(entry.meta.LeaseExpiries, key)
 		}

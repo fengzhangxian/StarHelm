@@ -273,9 +273,14 @@ export function DispatchSheet({
         extraNotes: extraNotes.trim() || undefined,
       }) as unknown;
       if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
-        void Promise.resolve(res).catch(() => {
-          submittingRef.current = false;
-        });
+        void Promise.resolve(res).then(
+          () => {
+            submittingRef.current = false;
+          },
+          () => {
+            submittingRef.current = false;
+          },
+        );
       }
     } catch {
       submittingRef.current = false;
