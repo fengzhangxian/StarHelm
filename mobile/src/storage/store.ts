@@ -353,6 +353,19 @@ function normalizeMailboxCursorKey(spaceKey: string): string {
   return `${KEY_MAILBOX_CURSOR_PREFIX}${String(spaceKey || 'default').replace(/[^a-zA-Z0-9._:-]/g, '_')}`;
 }
 
+function normalizeLegacyMemberAliases(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string' && v.length > 0)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    out[k] = v as string;
+  }
+  return out;
+}
+
 export async function loadMailboxCursorCache(spaceKey: string): Promise<MailboxSnapshotCursorCache | null> {
   if (!spaceKey) return null;
   const k = normalizeMailboxCursorKey(spaceKey);
@@ -365,7 +378,15 @@ export async function loadMailboxCursorCache(spaceKey: string): Promise<MailboxS
     if (!parsed || !Array.isArray(parsed.snapshotKeys) || !Array.isArray(parsed.appliedOpKeys) || !Array.isArray(parsed.ops)) {
       return null;
     }
-    mailboxCursorMem.set(k, parsed);
+    const legacyMemberAliases = normalizeLegacyMemberAliases(parsed.legacyMemberAliases);
+    const normalized: MailboxSnapshotCursorCache = {
+      ...parsed,
+      ...(legacyMemberAliases ? { legacyMemberAliases } : {}),
+    };
+    if (!legacyMemberAliases) {
+      delete normalized.legacyMemberAliases;
+    }
+    mailboxCursorMem.set(k, normalized);
     mailboxCursorSerializedMem.set(
       k,
       JSON.stringify({
@@ -373,9 +394,10 @@ export async function loadMailboxCursorCache(spaceKey: string): Promise<MailboxS
         appliedOpKeys: parsed.appliedOpKeys,
         ops: parsed.ops,
         ...(Array.isArray(parsed.legacyTasks) && parsed.legacyTasks.length > 0 ? { legacyTasks: parsed.legacyTasks } : {}),
+        ...(legacyMemberAliases ? { legacyMemberAliases } : {}),
       }),
     );
-    return parsed;
+    return normalized;
   } catch {
     return null;
   }
@@ -385,11 +407,13 @@ export async function saveMailboxCursorCache(spaceKey: string, cache: MailboxSna
   if (!spaceKey || !cache) return;
   const k = normalizeMailboxCursorKey(spaceKey);
   const compactedOps = compactSyncOps(Array.isArray(cache.ops) ? cache.ops : []);
+  const legacyMemberAliases = normalizeLegacyMemberAliases(cache.legacyMemberAliases);
   const corePayload = {
     snapshotKeys: Array.isArray(cache.snapshotKeys) ? cache.snapshotKeys : [],
     appliedOpKeys: Array.isArray(cache.appliedOpKeys) ? cache.appliedOpKeys : [],
     ops: compactedOps,
     ...(Array.isArray(cache.legacyTasks) && cache.legacyTasks.length > 0 ? { legacyTasks: cache.legacyTasks } : {}),
+    ...(legacyMemberAliases ? { legacyMemberAliases } : {}),
   };
   const compacted: MailboxSnapshotCursorCache = {
     ...corePayload,
@@ -404,8 +428,13 @@ export async function saveMailboxCursorCache(spaceKey: string, cache: MailboxSna
   mailboxCursorSerializedMem.set(k, coreSerialized);
 }
 
-const secureSecretAdapter: SecretKVStorage = {
+export const secureSecretAdapter: SecretKVStorage = {
   async getSecret(key: string): Promise<string | null> {
+    if (getPlatformOS() !== 'web') {
+      // On native Android/iOS, fail closed: propagate SecureStore errors instead of
+      // silently reading secrets from unencrypted AsyncStorage.
+      return await SecureStore.getItemAsync(key);
+    }
     try {
       return await SecureStore.getItemAsync(key);
     } catch {
@@ -417,6 +446,14 @@ const secureSecretAdapter: SecretKVStorage = {
     }
   },
   async setSecret(key: string, value: string): Promise<void> {
+    if (getPlatformOS() !== 'web') {
+      // On native Android/iOS, fail closed: never fall back to persisting plaintext
+      // secrets into unencrypted AsyncStorage when SecureStore fails.
+      await SecureStore.setItemAsync(key, value, {
+        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+      });
+      return;
+    }
     try {
       await SecureStore.setItemAsync(key, value, {
         keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,

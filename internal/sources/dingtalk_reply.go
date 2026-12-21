@@ -1041,6 +1041,48 @@ func needsMarkdownImagePathCopy(base string) bool {
 	return strings.ContainsAny(base, " \t()[]<>\"'`#?&%")
 }
 
+func allowDingTalkRefFallback(req domain.DingTalkReplyRequest) bool {
+	return strings.TrimSpace(req.Target) == "" || (req.Quote && strings.TrimSpace(req.RefMsgID) != "")
+}
+
+func resolveMissingDingTalkTargetID(req *domain.DingTalkReplyRequest) {
+	if req == nil || strings.TrimSpace(req.TargetID) != "" {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	allowRefFallback := allowDingTalkRefFallback(*req)
+	if strings.EqualFold(req.TargetMode, "dm") {
+		if target != "" {
+			dtDirMu.Lock()
+			cachedPeople := append([]domain.DingTalkPersonOption(nil), dtDirCache.People...)
+			dtDirMu.Unlock()
+			if p := matchPersonByName(cachedPeople, target); p != nil {
+				req.TargetID = p.OpenDingTalkID
+			}
+		}
+		refSenderID := strings.TrimSpace(req.RefSenderID)
+		if req.TargetID == "" && allowRefFallback && refSenderID != "" && !strings.HasPrefix(refSenderID, "cid") {
+			req.TargetID = refSenderID
+		}
+		return
+	}
+	if target != "" {
+		dtDirMu.Lock()
+		cachedGroups := append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...)
+		dtDirMu.Unlock()
+		for _, g := range cachedGroups {
+			if strings.EqualFold(strings.TrimSpace(g.Name), target) {
+				req.TargetID = g.ID
+				break
+			}
+		}
+	}
+	refConvID := strings.TrimSpace(req.RefConvID)
+	if req.TargetID == "" && allowRefFallback && strings.HasPrefix(refConvID, "cid") {
+		req.TargetID = refConvID
+	}
+}
+
 // BuildDWSAttachmentArgs builds the `dws chat +messages-send` arguments for sending a single local image or file
 // relative to the command's working directory (`./<relFileName>`).
 func BuildDWSAttachmentArgs(req domain.DingTalkReplyRequest, relFileName string, isImage bool) ([]string, string, error) {
@@ -1057,12 +1099,13 @@ func BuildDWSAttachmentArgs(req domain.DingTalkReplyRequest, relFileName string,
 	refConvID := strings.TrimSpace(req.RefConvID)
 	refSenderID := strings.TrimSpace(req.RefSenderID)
 	isDM := strings.EqualFold(req.TargetMode, "dm")
+	allowRefFallback := allowDingTalkRefFallback(req)
 
 	args := []string{"chat", "+messages-send", "--as", "user"}
 	if isDM {
 		dmID := targetID
 		if dmID == "" || strings.HasPrefix(dmID, "cid") {
-			if refSenderID != "" && !strings.HasPrefix(refSenderID, "cid") {
+			if allowRefFallback && refSenderID != "" && !strings.HasPrefix(refSenderID, "cid") {
 				dmID = refSenderID
 			}
 		}
@@ -1077,7 +1120,7 @@ func BuildDWSAttachmentArgs(req domain.DingTalkReplyRequest, relFileName string,
 			groupCID = targetID
 		case strings.HasPrefix(target, "cid"):
 			groupCID = target
-		case strings.HasPrefix(refConvID, "cid"):
+		case allowRefFallback && strings.HasPrefix(refConvID, "cid"):
 			groupCID = refConvID
 		}
 		if groupCID != "" {
@@ -1538,36 +1581,7 @@ func SendDingTalkReply(ctx context.Context, cfg domain.AppSettings, req domain.D
 
 	// Best-effort resolve missing TargetID from cached DingTalk directory or original message context
 	// so DM avoids PAT-blocked contact search and group replies/attachments target the exact openConversationId.
-	if req.TargetID == "" {
-		if strings.EqualFold(req.TargetMode, "dm") {
-			if req.Target != "" {
-				dtDirMu.Lock()
-				cachedPeople := append([]domain.DingTalkPersonOption(nil), dtDirCache.People...)
-				dtDirMu.Unlock()
-				if p := matchPersonByName(cachedPeople, req.Target); p != nil {
-					req.TargetID = p.OpenDingTalkID
-				}
-			}
-			if req.TargetID == "" && strings.TrimSpace(req.RefSenderID) != "" && !strings.HasPrefix(strings.TrimSpace(req.RefSenderID), "cid") {
-				req.TargetID = strings.TrimSpace(req.RefSenderID)
-			}
-		} else {
-			if req.Target != "" {
-				dtDirMu.Lock()
-				cachedGroups := append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...)
-				dtDirMu.Unlock()
-				for _, g := range cachedGroups {
-					if strings.EqualFold(strings.TrimSpace(g.Name), req.Target) {
-						req.TargetID = g.ID
-						break
-					}
-				}
-			}
-			if req.TargetID == "" && strings.HasPrefix(strings.TrimSpace(req.RefConvID), "cid") {
-				req.TargetID = strings.TrimSpace(req.RefConvID)
-			}
-		}
-	}
+	resolveMissingDingTalkTargetID(&req)
 
 	preparedAtts, cleanupAtts, prepErr := prepareDingTalkAttachments(req.Attachments)
 	if prepErr != nil {

@@ -493,10 +493,13 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadChatSessionIDBySyncKey(ctx, raw), false)
 	case "mobile.sendChatMessage":
 		return m.handleMobileSendChatMessage(ctx, raw)
-	case "mobile.fetchTaskMeta", "mobile.parseQuickCapture",
-		"mobile.getDingTalkReplyContext", "mobile.listDingTalkDirectory",
+	case "mobile.fetchTaskMeta", "mobile.getDingTalkReplyContext", "mobile.polishDingTalkReply":
+		desktopAct := strings.TrimPrefix(action, "mobile.")
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), false)
+	case "mobile.parseQuickCapture",
+		"mobile.listDingTalkDirectory",
 		"mobile.listDingTalkGroupMembers", "mobile.searchDingTalkGroups",
-		"mobile.polishDingTalkReply", "mobile.getDingTalkVoiceProfile", "mobile.learnDingTalkVoice":
+		"mobile.getDingTalkVoiceProfile", "mobile.learnDingTalkVoice":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
 		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
 	case "mobile.sendDingTalkReply":
@@ -895,9 +898,27 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 }
 
 func (m *Manager) handleMobileSendDingTalkReply(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	raw = m.rewritePayloadTaskIDBySyncKey(ctx, raw)
 	var req domain.DingTalkReplyRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return connectproto.MobileRPCResponse{OK: false, Code: "bad_request", Error: err.Error()}
+	}
+	if len(req.Attachments) > 5 {
+		return connectproto.MobileRPCResponse{OK: false, Code: "invalid_attachment", Error: "移动端钉钉回复最多附带 5 个图片附件"}
+	}
+	for _, att := range req.Attachments {
+		if strings.TrimSpace(att.Path) != "" {
+			return connectproto.MobileRPCResponse{OK: false, Code: "invalid_attachment", Error: "移动端钉钉回复不允许指定桌面端本地文件路径"}
+		}
+		if strings.TrimSpace(att.DataBase64) == "" {
+			return connectproto.MobileRPCResponse{OK: false, Code: "invalid_attachment", Error: "移动端钉钉回复附件缺少图片内容"}
+		}
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(att.MimeType)), "image/") {
+			return connectproto.MobileRPCResponse{OK: false, Code: "invalid_mime", Error: "移动端钉钉回复仅支持上传图片附件"}
+		}
+		if len(att.DataBase64) > maxMobileImageBytes*4/3+1024 {
+			return connectproto.MobileRPCResponse{OK: false, Code: "payload_too_large", Error: "单张图片超过 2MB 限制"}
+		}
 	}
 	// Never mutate desktop PC clipboard or pop open PC DingTalk from a mobile caller.
 	req.NoDesktopFallback = true

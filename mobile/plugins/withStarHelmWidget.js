@@ -981,6 +981,7 @@ const WIDGET_CALENDAR_LAYOUT_XML = `<?xml version="1.0" encoding="utf-8"?>
                 android:textStyle="bold" />
 
             <LinearLayout
+                android:id="@+id/cal_nav_pill"
                 android:layout_width="wrap_content"
                 android:layout_height="26dp"
                 android:layout_marginEnd="5dp"
@@ -4554,10 +4555,13 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 val now = Calendar.getInstance()
                 val todayYmd = StarHelmWidgetStore.formatYmd(now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH))
 
+                val calAccentColor = if (cfg.isLight()) 0xFF2563EB.toInt() else 0xFF7BB4FF.toInt()
                 views.setTextViewText(R.id.cal_month_title, "\${year}年\${month + 1}月")
                 views.setTextColor(R.id.cal_month_title, cfg.primaryTextColor())
                 views.setTextViewTextSize(R.id.cal_month_title, TypedValue.COMPLEX_UNIT_SP, (cfg.headerSp() - 1f) * comp)
                 views.setTextViewTextSize(R.id.cal_btn_today, TypedValue.COMPLEX_UNIT_SP, cfg.calMetaSp() * gridComp)
+                views.setTextColor(R.id.cal_btn_today, calAccentColor)
+                views.setInt(R.id.cal_nav_pill, "setBackgroundResource", cfg.pillInactiveBg())
                 views.setImageViewResource(R.id.cal_btn_prev, cfg.iconPrev())
                 views.setImageViewResource(R.id.cal_btn_next, cfg.iconNext())
                 views.setImageViewResource(R.id.cal_btn_refresh, cfg.iconRefresh())
@@ -4570,6 +4574,7 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 }
                 views.setTextColor(R.id.cal_agenda_title, cfg.primaryTextColor())
                 views.setTextViewTextSize(R.id.cal_agenda_title, TypedValue.COMPLEX_UNIT_SP, cfg.calSubSp() * comp)
+                views.setTextColor(R.id.cal_agenda_add, calAccentColor)
                 views.setTextViewTextSize(R.id.cal_agenda_add, TypedValue.COMPLEX_UNIT_SP, (cfg.calSubSp() - 0.5f) * comp)
                 views.setTextColor(R.id.cal_agenda_empty, cfg.mutedTextColor())
                 views.setTextViewTextSize(R.id.cal_agenda_empty, TypedValue.COMPLEX_UNIT_SP, (cfg.calSubSp() - 0.5f) * comp)
@@ -4623,6 +4628,8 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
 
                 val weekCollapsed = StarHelmWidgetStore.isCalendarWeekCollapsed(context)
                 views.setTextViewText(R.id.cal_btn_week_toggle, if (weekCollapsed) "月" else "周")
+                views.setTextViewTextSize(R.id.cal_btn_week_toggle, TypedValue.COMPLEX_UNIT_SP, cfg.calMetaSp() * gridComp)
+                views.setTextColor(R.id.cal_btn_week_toggle, if (weekCollapsed) calAccentColor else cfg.secondaryTextColor())
                 views.setInt(R.id.cal_btn_week_toggle, "setBackgroundResource", if (weekCollapsed) R.drawable.widget_pill_active else cfg.pillInactiveBg())
                 views.setOnClickPendingIntent(
                     R.id.cal_btn_week_toggle,
@@ -4726,11 +4733,20 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                             isSpan -> R.drawable.widget_tag_span
                             else -> R.drawable.widget_tag_p1
                         }
-                        val tagColor = when {
-                            top.priority >= 5 -> Color.parseColor("#FFD4D1")
-                            top.priority >= 3 -> Color.parseColor("#FFF0BF")
-                            isSpan -> Color.parseColor("#E0E7FF")
-                            else -> Color.parseColor("#CFE2FF")
+                        val tagColor = if (cfg.isLight()) {
+                            when {
+                                top.priority >= 5 -> 0xFFB91C1C.toInt()
+                                top.priority >= 3 -> 0xFFB45309.toInt()
+                                isSpan -> 0xFF4338CA.toInt()
+                                else -> 0xFF1D4ED8.toInt()
+                            }
+                        } else {
+                            when {
+                                top.priority >= 5 -> Color.parseColor("#FFD4D1")
+                                top.priority >= 3 -> Color.parseColor("#FFF0BF")
+                                isSpan -> Color.parseColor("#E0E7FF")
+                                else -> Color.parseColor("#CFE2FF")
+                            }
                         }
                         val tagTxt = when {
                             dayItems.size > 1 -> "\${dayItems.size}项"
@@ -4979,6 +4995,10 @@ class StarHelmCompactWidgetProvider : AppWidgetProvider() {
                 val overdueCount = todayItems.count { it.overdue }
 
                 views.setTextViewText(R.id.compact_month_wk, "\${month}月 · \${wk}")
+                views.setTextColor(
+                    R.id.compact_month_wk,
+                    if (cfg.isLight()) 0xFF2563EB.toInt() else 0xFF8EA8D8.toInt()
+                )
                 val lunarBadge = buildString {
                     if (lInfo.lunarFull.isNotBlank()) append("农历").append(lInfo.lunarFull)
                     else if (lInfo.subLabel.isNotBlank()) append(lInfo.subLabel)
@@ -5000,6 +5020,10 @@ class StarHelmCompactWidgetProvider : AppWidgetProvider() {
                 if (overdueCount > 0) {
                     views.setViewVisibility(R.id.compact_overdue_pill, View.VISIBLE)
                     views.setTextViewText(R.id.compact_overdue_pill, "\${overdueCount} 项逾期·顺延")
+                    views.setTextColor(
+                        R.id.compact_overdue_pill,
+                        if (cfg.isLight()) 0xFFDC2626.toInt() else 0xFFFF7B75.toInt()
+                    )
                     val postponePi = PendingIntent.getBroadcast(
                         context,
                         409,

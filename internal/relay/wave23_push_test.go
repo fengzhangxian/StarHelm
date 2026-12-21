@@ -377,11 +377,21 @@ func TestWave23FCM401EvictsCachedToken(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"UNAUTHENTICATED"}}`))
 			return
 		}
-		if auth != "Bearer fcm-token-2" {
-			t.Errorf("call 2 expected refreshed Bearer fcm-token-2, got %q", auth)
+		if n == 2 {
+			// Wave-38 inline single retry after evicting fcm-token-1 -> also return 401
+			// so the first Dispatch fails and must leave the cache evicted.
+			if auth != "Bearer fcm-token-2" {
+				t.Errorf("call 2 expected refreshed Bearer fcm-token-2, got %q", auth)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"UNAUTHENTICATED"}}`))
+			return
+		}
+		if auth != "Bearer fcm-token-3" {
+			t.Errorf("call 3 expected refreshed Bearer fcm-token-3, got %q", auth)
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"name":"projects/wave23-proj/messages/2"}`))
+		_, _ = w.Write([]byte(`{"name":"projects/wave23-proj/messages/3"}`))
 	}))
 	defer fcmSrv.Close()
 
@@ -402,7 +412,7 @@ func TestWave23FCM401EvictsCachedToken(t *testing.T) {
 		Body:        "Body",
 	}
 
-	// First dispatch receives HTTP 401 -> must return error AND evict cached fcm-token-1.
+	// First dispatch receives HTTP 401 on initial + inline retry -> must return error AND leave cache evicted.
 	err = disp.Dispatch(context.Background(), req)
 	if err == nil || !strings.Contains(err.Error(), "fcm http 401") {
 		t.Fatalf("expected fcm http 401 on first dispatch, got: %v", err)
@@ -415,12 +425,12 @@ func TestWave23FCM401EvictsCachedToken(t *testing.T) {
 		t.Fatalf("expected cached token evicted after 401, got token=%q expiry=%v", cachedAfter401, expiryAfter401)
 	}
 
-	// Second dispatch must trigger a fresh OAuth call and succeed with fcm-token-2.
+	// Second dispatch must trigger a fresh OAuth call and succeed with fcm-token-3.
 	if err := disp.Dispatch(context.Background(), req); err != nil {
 		t.Fatalf("expected second dispatch to succeed with refreshed token, got: %v", err)
 	}
-	if got := oauthCalls.Load(); got != 2 {
-		t.Fatalf("expected 2 OAuth calls (initial + post-401 refresh), got %d", got)
+	if got := oauthCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 OAuth calls (initial + inline retry + post-401 refresh), got %d", got)
 	}
 }
 

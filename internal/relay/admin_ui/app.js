@@ -2202,13 +2202,14 @@
     if (form) {
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
+        const btn = $('createInviteSubmitBtn');
+        if (btn.disabled) return;
         const note = $('invNote').value.trim();
         const expVal = $('invExpiry').value;
         const quotaMB = parseInt($('invQuotaMB').value, 10) || 0;
         const body = { note, quotaBytes: quotaMB > 0 ? quotaMB * 1024 * 1024 : 0 };
         if (expVal === 'never') body.noExpiry = true;
         else body.expiresInHours = parseInt(expVal, 10) || 72;
-        const btn = $('createInviteSubmitBtn');
         btn.disabled = true;
         try {
           const inv = await api('invites', { method: 'POST', body });
@@ -3630,10 +3631,11 @@
     // Login form
     $('loginForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const btn = $('loginSubmitBtn');
+      if (btn.disabled) return;
       const username = $('loginUsername').value.trim();
       const password = $('loginPassword').value;
       const errEl = $('loginError');
-      const btn = $('loginSubmitBtn');
       errEl.classList.add('hidden');
       btn.disabled = true;
       btn.textContent = '正在验证身份...';
@@ -3758,6 +3760,7 @@
       }
     });
     document.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         const userDd = $('userDropdown');
         if (userDd && !userDd.classList.contains('hidden')) {

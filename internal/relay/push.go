@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -842,10 +843,6 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 	if !d.FCMConfigured() {
 		return errors.New("fcm not configured on relay")
 	}
-	bearer, err := d.getFCMBearer(ctx)
-	if err != nil {
-		return err
-	}
 	var payload map[string]any
 	if isSilentPushRequest(req) {
 		payload = map[string]any{
@@ -896,38 +893,48 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 		}
 	}
 	raw, _ := json.Marshal(payload)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.FCMServerURL, bytes.NewReader(raw))
-	if err != nil {
-		return sanitizeHTTPError(err, "fcm")
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+bearer)
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := d.httpClient.Do(httpReq)
-	if err != nil {
-		return sanitizeHTTPError(err, "fcm")
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusUnauthorized {
-		d.mu.Lock()
-		if d.fcmAccessToken == bearer {
-			d.fcmAccessToken = ""
-			d.fcmTokenExpiry = time.Time{}
+	for attempt := 0; attempt < 2; attempt++ {
+		bearer, err := d.getFCMBearer(ctx)
+		if err != nil {
+			return err
 		}
-		d.mu.Unlock()
-	}
-	if resp.StatusCode >= 300 {
-		snip := strings.TrimSpace(string(respBody))
-		if utf8.RuneCountInString(snip) > 260 {
-			runes := []rune(snip)
-			snip = string(runes[:260]) + "..."
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.FCMServerURL, bytes.NewReader(raw))
+		if err != nil {
+			return sanitizeHTTPError(err, "fcm")
 		}
-		if snip != "" {
-			return fmt.Errorf("fcm http %d: %s", resp.StatusCode, snip)
+		httpReq.Header.Set("Authorization", "Bearer "+bearer)
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := d.httpClient.Do(httpReq)
+		if err != nil {
+			return sanitizeHTTPError(err, "fcm")
 		}
-		return fmt.Errorf("fcm http %d", resp.StatusCode)
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			d.mu.Lock()
+			if d.fcmAccessToken == bearer {
+				d.fcmAccessToken = ""
+				d.fcmTokenExpiry = time.Time{}
+			}
+			d.mu.Unlock()
+			if d.fcmSA != nil && attempt == 0 {
+				continue
+			}
+		}
+		if resp.StatusCode >= 300 {
+			snip := strings.TrimSpace(string(respBody))
+			if utf8.RuneCountInString(snip) > 260 {
+				runes := []rune(snip)
+				snip = string(runes[:260]) + "..."
+			}
+			if snip != "" {
+				return fmt.Errorf("fcm http %d: %s", resp.StatusCode, snip)
+			}
+			return fmt.Errorf("fcm http %d", resp.StatusCode)
+		}
+		return nil
 	}
-	return nil
+	return errors.New("fcm http 401")
 }
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -1143,7 +1150,10 @@ func (d *PushDispatcher) sendWebhook(ctx context.Context, req connectproto.Relay
 	}
 	httpReq.Header.Set("Content-Type", contentType)
 	if provider == "ntfy" {
-		httpReq.Header.Set("Title", req.Title)
+		cleanTitle := strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(req.Title))
+		if cleanTitle != "" {
+			httpReq.Header.Set("Title", mime.BEncoding.Encode("utf-8", cleanTitle))
+		}
 	}
 	client := d.webhookClient
 	if client == nil {

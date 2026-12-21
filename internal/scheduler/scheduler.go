@@ -6511,6 +6511,26 @@ func (s *Scheduler) ListDingTalkGroupMembers(ctx context.Context, groupID, group
 	return sources.ListDingTalkGroupMembers(ctx, cfg, groupID, groupName)
 }
 
+func buildDingTalkReplyDedupKey(taskSyncKey string, req domain.DingTalkReplyRequest) string {
+	targetScope := strings.ToLower(strings.TrimSpace(req.TargetMode)) + ":" + firstNonEmpty(strings.TrimSpace(req.TargetID), strings.TrimSpace(req.Target))
+	hashInput := targetScope + "\x00" + strings.TrimSpace(req.Content)
+	if len(req.Attachments) > 0 {
+		parts := make([]string, 0, len(req.Attachments))
+		for _, a := range req.Attachments {
+			attPath := strings.TrimSpace(a.Path)
+			attPart := strings.TrimSpace(a.Name) + "|" + attPath
+			if attPath == "" {
+				if dataB64 := strings.TrimSpace(a.DataBase64); dataB64 != "" {
+					attPart += "|b64:" + syncShortHash(dataB64)
+				}
+			}
+			parts = append(parts, attPart)
+		}
+		hashInput += "\x00att:" + strings.Join(parts, ",")
+	}
+	return fmt.Sprintf("dt_reply:%s:%s:%s", taskSyncKey, strings.TrimSpace(req.RefMsgID), syncShortHash(hashInput))
+}
+
 // SendDingTalkReply delivers a user-confirmed reply via dws or falls back to clipboard + DingTalk launch.
 func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkReplyRequest, copyAndOpen func(string) error) (domain.DingTalkReplyResult, error) {
 	cfg, _ := s.store.LoadSettings(ctx)
@@ -6528,19 +6548,7 @@ func (s *Scheduler) SendDingTalkReply(ctx context.Context, req domain.DingTalkRe
 		taskSyncKey = firstNonEmpty(taskID, strings.TrimSpace(req.TargetID), strings.TrimSpace(req.Target), "adhoc")
 	}
 
-	hashInput := strings.TrimSpace(req.Content)
-	if len(req.Attachments) > 0 {
-		parts := make([]string, 0, len(req.Attachments))
-		for _, a := range req.Attachments {
-			parts = append(parts, strings.TrimSpace(a.Name)+"|"+strings.TrimSpace(a.Path))
-		}
-		if hashInput == "" {
-			hashInput = "attachments:" + strings.Join(parts, ",")
-		} else {
-			hashInput += "\x00att:" + strings.Join(parts, ",")
-		}
-	}
-	dedupKey := fmt.Sprintf("dt_reply:%s:%s:%s", taskSyncKey, strings.TrimSpace(req.RefMsgID), syncShortHash(hashInput))
+	dedupKey := buildDingTalkReplyDedupKey(taskSyncKey, req)
 	const dtReplyDedupWindow = 2 * time.Minute
 
 	releaseLease, won := s.acquireShortSyncLease(ctx, "dt_reply:"+taskSyncKey, 30*time.Second)

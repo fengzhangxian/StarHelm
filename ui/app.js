@@ -23287,6 +23287,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnDtSend') {
+      if (ui.dtSending) return;
       const content = ($('#dtReplyText')?.value || '').trim();
       const target = ($('#dtTargetInput')?.value || '').trim();
       const reqTaskId = ui.dtReplyTaskId;
@@ -28018,8 +28019,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const isPolishing = Boolean(ui.dtPolishInFlight[key]);
     const polishBtn = $('#btnDtPolish');
+    const sendBtn = $('#btnDtSend');
+    polishBtn?.__starhelmRestoreLoading?.();
+    if (!ui.dtSending) sendBtn?.__starhelmRestoreLoading?.();
     if (polishBtn) {
       polishBtn.disabled = isPolishing;
+      polishBtn.classList.toggle('is-loading', isPolishing);
+      if (isPolishing) polishBtn.setAttribute('aria-busy', 'true');
+      else polishBtn.removeAttribute('aria-busy');
       polishBtn.textContent = isPolishing ? '润色中…' : '✦ AI 一键润色';
     }
     const engEl = $('#dtPolishEngine');
@@ -28173,9 +28180,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (isSameModalOpen && engEl) engEl.textContent = '';
       toast('润色失败：' + (err?.message || err), 'warn');
     } finally {
-      if (!ui.dtPolishInFlight[key] && ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open')) {
+      const modalOpen = Boolean($('#dingTalkReplyModal')?.classList.contains('open'));
+      const activePolishing = Boolean(ui.dtPolishInFlight[dtDraftKey(ui.dtReplyTaskId)]);
+      if (!modalOpen || !activePolishing) {
         stopLoading();
-        if (btn && btn.isConnected) btn.textContent = '✦ AI 一键润色';
+        if (btn && btn.isConnected && !activePolishing) {
+          btn.disabled = false;
+          btn.classList.remove('is-loading');
+          btn.removeAttribute('aria-busy');
+          btn.textContent = '✦ AI 一键润色';
+        }
       }
     }
   }
@@ -30784,7 +30798,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
-    if (allowCmtHere && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && inMainCmt) {
+    if (allowCmtHere && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && inMainCmt && !isImeGuardBlocked(e)) {
       closeMentionMenu();
       e.preventDefault(); getActiveCommentRoot().querySelector(`[data-add-comment="${CSS.escape(ui.selectedId)}"]`)?.click(); return;
     }
@@ -30863,6 +30877,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (e.key === '6' && (canFeature('gitWorkbench') || (ui.snap?.tasks || []).some(t => Boolean(t.release?.stage)))) { e.preventDefault(); activatePanel('releases'); return; }
     }
     if (e.key === 'Escape') {
+      if (isImeGuardBlocked(e)) return;
       if (document.activeElement?.id === 'sbSearch') {
         e.preventDefault();
         clearTimeout(ui.sbSearchTimer); ui.sbSearchTimer = 0;
@@ -30974,7 +30989,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ) {
           e.preventDefault();
           if (topModal.id === 'deleteTaskModal') ui.deleteTaskIds = [];
-          if (topModal.id === 'checkpointModal') ui.cpModalTaskId = '';
+          if (topModal.id === 'checkpointModal') {
+            if (ui.cpModalTaskId) ui.cpDismissed.add(ui.cpModalTaskId);
+            ui.cpModalTaskId = '';
+          }
           if (topModal.id === 'dispatchModal') closeTermSlashMenu();
           closeModalLayer(topModal);
         }

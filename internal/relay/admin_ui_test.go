@@ -125,3 +125,26 @@ func TestAdminUIWave20UXAndContrastPolish(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminUIWave38DoubleSubmitAndIMEEscapeGuards(t *testing.T) {
+	jsBytes, err := adminUIFS.ReadFile("admin_ui/app.js")
+	if err != nil {
+		t.Fatalf("read admin_ui/app.js: %v", err)
+	}
+	js := string(jsBytes)
+
+	createInviteGuard := "const form = $('createInviteForm');\n    if (form) {\n      form.addEventListener('submit', async (e) => {\n        e.preventDefault();\n        const btn = $('createInviteSubmitBtn');\n        if (btn.disabled) return;"
+	if !strings.Contains(js, createInviteGuard) {
+		t.Fatalf("expected #createInviteForm submit handler to guard with `if (btn.disabled) return;` right after e.preventDefault()")
+	}
+
+	loginGuard := "$('loginForm').addEventListener('submit', async (e) => {\n      e.preventDefault();\n      const btn = $('loginSubmitBtn');\n      if (btn.disabled) return;"
+	if !strings.Contains(js, loginGuard) {
+		t.Fatalf("expected #loginForm submit handler to guard with `if (btn.disabled) return;` right after e.preventDefault()")
+	}
+
+	escapeIMEGuard := "document.addEventListener('keydown', (e) => {\n      if (e.isComposing || e.keyCode === 229) return;\n      if (e.key === 'Escape') {"
+	if !strings.Contains(js, escapeIMEGuard) {
+		t.Fatalf("expected global keydown Escape handler to guard against IME composition (`e.isComposing || e.keyCode === 229`)")
+	}
+}
