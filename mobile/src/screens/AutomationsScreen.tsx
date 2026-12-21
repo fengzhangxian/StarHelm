@@ -488,7 +488,17 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
     setEditorOpen(true);
   };
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const busyRuleIdRef = useRef<string | null>(null);
+  const enablingTplRef = useRef<string | null>(null);
+  const clearingRunsRef = useRef(false);
 
   const handleOpenEdit = useCallback((rule: AutomationRule) => {
     Haptics.selectionAsync().catch(() => {});
@@ -504,10 +514,12 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
       setBusyRuleId(rule.id);
       void onToggleRule(rule.id, nextEnabled)
         .catch(e => {
+          if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
           Alert.alert('切换状态失败', e instanceof Error ? e.message : String(e));
         })
         .finally(() => {
           busyRuleIdRef.current = null;
+          if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
           setBusyRuleId(null);
         });
     },
@@ -522,18 +534,37 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
       setBusyRuleId(rule.id);
       void onRunRuleNow(rule.id)
         .then(() => {
+          if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
           setRunsRuleFilter(rule.id);
           setSubTab('runs');
         })
         .catch(e => {
+          if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
           Alert.alert('立即运行失败', e instanceof Error ? e.message : String(e));
         })
         .finally(() => {
           busyRuleIdRef.current = null;
+          if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
           setBusyRuleId(null);
         });
     },
     [online, onRunRuleNow],
+  );
+
+  const handleConfirmClearRuns = useCallback(
+    (targetId: string) => {
+      if (!onClearRuns || clearingRunsRef.current) return;
+      clearingRunsRef.current = true;
+      void onClearRuns(targetId)
+        .catch(e => {
+          if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
+          Alert.alert('清空失败', e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          clearingRunsRef.current = false;
+        });
+    },
+    [onClearRuns],
   );
 
   const renderRuleItem = useCallback(
@@ -582,7 +613,8 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
   );
 
   const handleEnableTemplate = async (tpl: AutomationTemplate) => {
-    if (!online || enablingTplId) return;
+    if (!online || enablingTplRef.current) return;
+    enablingTplRef.current = tpl.id;
     setEnablingTplId(tpl.id);
     try {
       const rule: AutomationRule = {
@@ -591,12 +623,17 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
         enabled: true,
       };
       await onSaveRule(rule);
+      if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       setTemplatesOpen(false);
     } catch (e) {
+      if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
       Alert.alert('启用模板失败', e instanceof Error ? e.message : String(e));
     } finally {
-      setEnablingTplId(null);
+      enablingTplRef.current = null;
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        setEnablingTplId(null);
+      }
     }
   };
 
@@ -858,6 +895,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                   <Pressable
                     hitSlop={6}
                     onPress={() => {
+                      if (clearingRunsRef.current) return;
                       Haptics.selectionAsync().catch(() => {});
                       const targetId = runsRuleFilter === 'all' ? '' : runsRuleFilter;
                       const ruleName = targetId ? (rules.find(x => x.id === targetId)?.name || targetId) : '';
@@ -871,11 +909,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
                           {
                             text: '清空',
                             style: 'destructive',
-                            onPress: () => {
-                              void onClearRuns(targetId).catch(e => {
-                                Alert.alert('清空失败', e instanceof Error ? e.message : String(e));
-                              });
-                            },
+                            onPress: () => handleConfirmClearRuns(targetId),
                           },
                         ],
                       );

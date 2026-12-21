@@ -37,6 +37,7 @@ type dingTalkWorker struct {
 	runCtx       context.Context
 	cancelRun    context.CancelFunc
 	runSig       string
+	runGen       uint64
 	running      bool
 	streamWG     *sync.WaitGroup
 	lastSyncAt     string
@@ -93,6 +94,8 @@ type dingTalkWorker struct {
 	intakeLeaseTok          *domain.SyncLeaseToken
 	intakeYieldDelay        time.Duration
 	knownRemoteIntakeUntil  time.Time // cached expiry when a peer is known to hold worker:dingtalk_intake (skips 2s yield)
+	reconcileDrainTimeout   time.Duration // defaults to 2500ms (overridable in tests)
+	runStreamFn             func(ctx context.Context, kind string, args []string)
 	fetchAtMeFn             func(ctx context.Context, cfg domain.AppSettings, days int) ([]sources.DingTalkEventMeta, error)
 	fetchRecentConvsFn      func(ctx context.Context, cfg domain.AppSettings, since time.Time) ([]sources.DingTalkConversationSummary, error)
 }
@@ -479,11 +482,38 @@ func (w *dingTalkWorker) releaseIntakeLease(ctx context.Context) {
 	}
 }
 
+const defaultReconcileDrainTimeout = 2500 * time.Millisecond
+
+func (w *dingTalkWorker) waitStreamWG(parentCtx context.Context, wg *sync.WaitGroup, timeout time.Duration) bool {
+	if wg == nil {
+		return true
+	}
+	if timeout <= 0 {
+		timeout = defaultReconcileDrainTimeout
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-parentCtx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
 // Reconcile starts or stops the native dws event listeners according to current settings.
 func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSettings) {
 	wantNative := cfg.DingTalkMode == "" || cfg.DingTalkMode == "native_dws"
 	w.mu.Lock()
 	if !wantNative {
+		w.runGen++
 		if w.cancelRun != nil {
 			w.cancelRun()
 			w.cancelRun = nil
@@ -499,6 +529,7 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 	}
 	bin := sources.FindDWSBinary(cfg.DWSPath)
 	if bin == "" {
+		w.runGen++
 		if w.cancelRun != nil {
 			w.cancelRun()
 			w.cancelRun = nil
@@ -515,6 +546,7 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 	// Do not spawn `dws event +listen-im` while dws is known unauthenticated: otherwise dws exits with
 	// `token data not found` and leaves a stale listener error banner even after QR login succeeds!
 	if dwsSt, fresh := sources.GetCachedDWSStatus(cfg); fresh && !dwsSt.Ready && dwsSt.NeedsAuth {
+		w.runGen++
 		if w.cancelRun != nil {
 			w.cancelRun()
 			w.cancelRun = nil
@@ -533,6 +565,7 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 	// Multi-host single-leader intake lease: only the holder of worker:dingtalk_intake runs active streams.
 	if !w.acquireOrRenewIntakeLease(parentCtx) {
 		w.mu.Lock()
+		w.runGen++
 		if w.cancelRun != nil {
 			w.cancelRun()
 			w.cancelRun = nil
@@ -552,10 +585,45 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 		w.mu.Unlock()
 		return
 	}
-	// Restart listeners cleanly when binary path or stream toggles change.
-	if w.cancelRun != nil {
-		w.cancelRun()
+	if parentCtx.Err() != nil {
+		w.runGen++
+		oldCancel := w.cancelRun
 		w.cancelRun = nil
+		w.runCtx = nil
+		w.runSig = ""
+		w.running = false
+		w.streamWG = nil
+		w.mu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		return
+	}
+	// Restart listeners cleanly when binary path or stream toggles change:
+	// cancel the previous generation and wait (bounded) for its streamWG to drain before launching a replacement.
+	w.runGen++
+	myGen := w.runGen
+	if w.cancelRun != nil || w.streamWG != nil {
+		oldCancel := w.cancelRun
+		oldWG := w.streamWG
+		w.cancelRun = nil
+		w.runCtx = nil
+		w.runSig = ""
+		w.running = false
+		w.streamWG = nil
+		drainTimeout := w.reconcileDrainTimeout
+		w.mu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		if oldWG != nil {
+			w.waitStreamWG(parentCtx, oldWG, drainTimeout)
+		}
+		w.mu.Lock()
+		if parentCtx.Err() != nil || w.runGen != myGen || (w.running && w.cancelRun != nil && w.runSig == sig) {
+			w.mu.Unlock()
+			return
+		}
 	}
 	listeners := []struct {
 		kind string
@@ -579,6 +647,7 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 	runCtx, cancel := context.WithCancel(parentCtx)
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
+	streamFn := w.runStreamFn
 	w.runCtx = runCtx
 	w.cancelRun = cancel
 	w.runSig = sig
@@ -624,6 +693,10 @@ func (w *dingTalkWorker) Reconcile(parentCtx context.Context, cfg domain.AppSett
 			wg.Add(1)
 			go func(kind string, args []string) {
 				defer wg.Done()
+				if streamFn != nil {
+					streamFn(runCtx, kind, args)
+					return
+				}
 				w.runStream(runCtx, kind, args)
 			}(l.kind, l.args)
 			if idx == 0 {
@@ -724,6 +797,7 @@ func (w *dingTalkWorker) getCachedActiveCIDs(ctx context.Context) map[string]boo
 
 func (w *dingTalkWorker) Stop() {
 	w.mu.Lock()
+	w.runGen++
 	if w.cancelRun != nil {
 		w.cancelRun()
 		w.cancelRun = nil

@@ -166,7 +166,29 @@
     dpSelectedYMD: formatDateYMD(nowInit),
     dpTime: '',
     dpCtxTaskId: '',
+    imeComposing: false,
+    lastCompositionEndAt: 0,
   };
+
+  document.addEventListener('compositionstart', () => {
+    state.imeComposing = true;
+  }, true);
+  const clearWidgetImeState = e => {
+    if (e?.type === 'compositionend') {
+      state.lastCompositionEndAt = performance.now();
+    }
+    state.imeComposing = false;
+  };
+  document.addEventListener('compositionend', clearWidgetImeState, true);
+  document.addEventListener('compositioncancel', clearWidgetImeState, true);
+  window.addEventListener('blur', clearWidgetImeState);
+
+  function isWidgetImeBlocked(e) {
+    if (!e) return false;
+    if (e.isComposing || state.imeComposing || e.keyCode === 229) return true;
+    if (e.key === 'Enter' && (performance.now() - (state.lastCompositionEndAt || 0)) < 60) return true;
+    return false;
+  }
 
   function callBackend(action, payload) {
     if (typeof window.starhelmCall === 'function') {
@@ -4617,7 +4639,7 @@
     });
 
     $('#wQuickTitle').addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isWidgetImeBlocked(e)) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         submitQuickAdd(e.ctrlKey || e.metaKey);
@@ -4625,7 +4647,7 @@
     });
 
     $('#wQuickDesc').addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isWidgetImeBlocked(e)) return;
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         submitQuickAdd(false);
@@ -5851,7 +5873,7 @@
       }
     });
     $('#wPfNote')?.addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isWidgetImeBlocked(e)) return;
       const menu = $('#wPfSlashMenu');
       if (menu && !menu.hidden && pfSlashItems.length) {
         if (e.key === 'ArrowDown') { e.preventDefault(); movePfSlashActive(1); return; }
@@ -6201,7 +6223,7 @@
     $('#wPfUseWorktree')?.addEventListener('change', e => { if (state.preflightState) state.preflightState.useWorktree = Boolean(e.target.checked); });
     $('#wPfAutoCrossReview')?.addEventListener('change', e => { if (state.preflightState) state.preflightState.autoCrossReview = Boolean(e.target.checked); });
     window.addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isWidgetImeBlocked(e)) return;
       if (state.preflightState && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         if (document.activeElement?.closest?.('#wPfAddTplRow')) {
@@ -6308,7 +6330,7 @@
     }
 
     $('#wDetailBody').addEventListener('keydown', e => {
-      if (e.target.id === 'wDetailDescInput' && !e.isComposing && e.keyCode !== 229) {
+      if (e.target.id === 'wDetailDescInput' && !isWidgetImeBlocked(e)) {
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
           commitDetailDescSave($('#wDetailDescSave'));
@@ -8653,7 +8675,7 @@
 
   // Capture-phase keydown: guarantees Escape ONLY closes dropdown and never closes #wDispatchPreflight
   document.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (isWidgetImeBlocked(e)) return;
 
     // 1) Active #wSelectPop keyboard navigation
     if (ddState.selectPop && !ddState.selectPop.hidden) {
@@ -8799,7 +8821,7 @@
   });
 
   document.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (isWidgetImeBlocked(e)) return;
     if (!$('#wLightbox').hidden || IS_LIGHTBOX_WINDOW) {
       if (e.key === 'Escape') { closeLightbox(); return; }
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {

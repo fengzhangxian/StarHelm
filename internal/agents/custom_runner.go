@@ -412,9 +412,15 @@ func (s *customAgentSession) runTurnLoop(prompt string) {
 		detached := s.detached
 		preempted := s.turnPreempted
 		s.turnPreempted = false
+		if preempted {
+			s.history = sanitizeBalancedCustomHistory(s.history)
+		}
 		histSnap := append([]llmMessage(nil), s.history...)
 		var nextPrompt string
 		if (err == nil || preempted) && !aborted && !detached && len(s.pendingQ) > 0 {
+			if !preempted {
+				s.history = sanitizeBalancedCustomHistory(s.history)
+			}
 			nextPrompt = s.pendingQ[0]
 			s.pendingQ = s.pendingQ[1:]
 		} else {
@@ -558,7 +564,11 @@ func (s *customAgentSession) executeAgentTurns() (string, error) {
 	turnCtx, turnCancel := context.WithCancel(s.ctx)
 	s.mu.Lock()
 	s.turnCancel = turnCancel
+	alreadyPreempted := s.turnPreempted
 	s.mu.Unlock()
+	if alreadyPreempted {
+		turnCancel()
+	}
 	defer func() {
 		turnCancel()
 		s.mu.Lock()
@@ -617,7 +627,10 @@ func (s *customAgentSession) executeAgentTurns() (string, error) {
 			if turnCtx.Err() != nil {
 				return "", turnCtx.Err()
 			}
-			resText := s.executeSingleToolCall(tc)
+			resText := s.executeSingleToolCall(turnCtx, tc)
+			if turnCtx.Err() != nil {
+				return "", turnCtx.Err()
+			}
 			s.mu.Lock()
 			s.history = append(s.history, llmMessage{
 				Role:       "tool",
@@ -657,7 +670,7 @@ func (s *customAgentSession) buildSystemPrompt() string {
 	return strings.TrimSpace(b.String())
 }
 
-func (s *customAgentSession) executeSingleToolCall(tc llmToolCall) string {
+func (s *customAgentSession) executeSingleToolCall(ctx context.Context, tc llmToolCall) string {
 	var args map[string]any
 	if strings.TrimSpace(tc.Arguments) != "" {
 		_ = json.Unmarshal([]byte(tc.Arguments), &args)
@@ -712,8 +725,11 @@ func (s *customAgentSession) executeSingleToolCall(tc llmToolCall) string {
 	}
 
 	if needApproval {
-		approved := s.waitForToolApproval(summaryStr, fullActionStr, highRisk, matched)
+		approved := s.waitForToolApproval(ctx, summaryStr, fullActionStr, highRisk, matched)
 		if !approved {
+			if ctx.Err() != nil {
+				return "[TOOL ERROR] " + ctx.Err().Error()
+			}
 			s.emitStep("SYSTEM", "已拒绝工具调用："+summaryStr, "")
 			return "[DENIED] 用户拒绝了此操作，请调整方案或继续其他无需该操作的步骤。"
 		}
@@ -722,7 +738,7 @@ func (s *customAgentSession) executeSingleToolCall(tc llmToolCall) string {
 	s.emitStep(stepKind, summaryStr, "")
 
 	if isMCP {
-		tCtx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+		tCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		out, err := s.mcpMgr.CallTool(tCtx, tc.Name, args)
 		cancel()
 		if err != nil {
@@ -731,14 +747,14 @@ func (s *customAgentSession) executeSingleToolCall(tc llmToolCall) string {
 		return truncateToolOutput(out, 32*1024)
 	}
 
-	out, err := executeBuiltinTool(s.ctx, s.spec.WorkDir, s.spec.AttachDir, tc.Name, args)
+	out, err := executeBuiltinTool(ctx, s.spec.WorkDir, s.spec.AttachDir, tc.Name, args)
 	if err != nil {
 		return "[TOOL ERROR] " + err.Error()
 	}
 	return truncateToolOutput(out, 32*1024)
 }
 
-func (s *customAgentSession) waitForToolApproval(actionDesc, fullCmd string, highRisk bool, matched string) bool {
+func (s *customAgentSession) waitForToolApproval(ctx context.Context, actionDesc, fullCmd string, highRisk bool, matched string) bool {
 	ch := make(chan string, 1)
 	s.permMu.Lock()
 	s.permWaitCh = ch
@@ -784,7 +800,10 @@ func (s *customAgentSession) waitForToolApproval(actionDesc, fullCmd string, hig
 			return false
 		}
 		return true
-	case <-s.ctx.Done():
+	case <-ctx.Done():
+		if s.ctx.Err() == nil {
+			s.emit(AgentEvent{Kind: EventCheckpointCleared})
+		}
 		return false
 	}
 }

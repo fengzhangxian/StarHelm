@@ -2005,6 +2005,42 @@ type YunxiaoAdapter struct {
 	curUserAt        time.Time
 }
 
+func yunxiaoCredScope(cfg domain.AppSettings) string {
+	return resolveYunxiaoEndpoint(cfg) + "\x00" + strings.TrimSpace(cfg.YunxiaoToken)
+}
+
+func yunxiaoClientCredScope(client *MCPClient) string {
+	if client == nil {
+		return ""
+	}
+	return strings.TrimSpace(client.endpoint) + "\x00" + strings.TrimSpace(client.bearer)
+}
+
+// InvalidateCache clears all cached Yunxiao metadata, project/member lists, org/user identity, and status options.
+func (y *YunxiaoAdapter) InvalidateCache() {
+	if y == nil {
+		return
+	}
+	y.memberMu.Lock()
+	y.memberCache = nil
+	y.splitTypeCache = nil
+	y.splitMetaCache = nil
+	y.projListCache = nil
+	y.fieldConfigCache = nil
+	y.fetchProjCache = nil
+	y.orgCacheKey = ""
+	y.orgIDCache = ""
+	y.orgIDCacheAt = time.Time{}
+	y.statusCacheKey = ""
+	y.statusCache = nil
+	y.statusCacheAt = time.Time{}
+	y.curUserKey = ""
+	y.curUserID = ""
+	y.curUserName = ""
+	y.curUserAt = time.Time{}
+	y.memberMu.Unlock()
+}
+
 func (y *YunxiaoAdapter) memberFetchStripe(orgID, projectID string) *sync.Mutex {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(strings.TrimSpace(orgID)))
@@ -2627,11 +2663,13 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	out.CurrentUserID = curUID
 	out.CurrentUserName = curUName
 
-	// Fetch available Yunxiao projects (15m cached per org) so non-Yunxiao tasks can freely select target project.
+	// Fetch available Yunxiao projects (15m cached per credential scope + org) so non-Yunxiao tasks can freely select target project.
+	credScope := yunxiaoCredScope(cfg)
+	projListKey := credScope + "\x00" + orgID
 	var cachedProjs []domain.YunxiaoProjectOption
 	y.memberMu.Lock()
 	if y.projListCache != nil {
-		if ce, ok := y.projListCache[orgID]; ok && time.Since(ce.fetchedAt) < 15*time.Minute && len(ce.projects) > 0 {
+		if ce, ok := y.projListCache[projListKey]; ok && time.Since(ce.fetchedAt) < 15*time.Minute && len(ce.projects) > 0 {
 			cachedProjs = append([]domain.YunxiaoProjectOption(nil), ce.projects...)
 		}
 	}
@@ -2650,7 +2688,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 				if y.projListCache == nil {
 					y.projListCache = map[string]yxProjectListCacheEntry{}
 				}
-				y.projListCache[orgID] = yxProjectListCacheEntry{
+				y.projListCache[projListKey] = yxProjectListCacheEntry{
 					projects:  append([]domain.YunxiaoProjectOption(nil), cachedProjs...),
 					fetchedAt: now,
 				}
@@ -2719,10 +2757,10 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	var sprints []domain.YunxiaoSprintOption
 	var versions []domain.YunxiaoVersionOption
 
-	typeCacheKey := orgID + ":" + spaceID + ":" + parentWtID
+	typeCacheKey := credScope + "\x00" + orgID + ":" + spaceID + ":" + parentWtID
 	var cachedTypes yxSplitTypeCacheEntry
 	hasCachedTypes := false
-	metaCacheKey := orgID + ":" + spaceID
+	metaCacheKey := credScope + "\x00" + orgID + ":" + spaceID
 	var cachedMeta yxSplitMetaCacheEntry
 	hasCachedMeta := false
 	y.memberMu.Lock()
@@ -3248,9 +3286,10 @@ func (y *YunxiaoAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain
 	spaceName := ""
 	if spaceID != "" {
 		// Resolve friendly project name from cache (or matching Yunxiao parent).
+		projListKey := yunxiaoCredScope(cfg) + "\x00" + orgID
 		y.memberMu.Lock()
 		if y.projListCache != nil {
-			if ce, ok := y.projListCache[orgID]; ok {
+			if ce, ok := y.projListCache[projListKey]; ok {
 				for _, p := range ce.projects {
 					if p.ID == spaceID {
 						spaceName = p.Name
@@ -3526,7 +3565,7 @@ func (y *YunxiaoAdapter) fetchWorkitemTypeFieldConfigs(ctx context.Context, clie
 	if client == nil || orgID == "" || spaceID == "" || wtID == "" {
 		return nil
 	}
-	cacheKey := orgID + "|" + spaceID + "|" + wtID
+	cacheKey := yunxiaoClientCredScope(client) + "\x00" + orgID + "|" + spaceID + "|" + wtID
 	y.memberMu.Lock()
 	if ent, ok := y.fieldConfigCache[cacheKey]; ok && time.Since(ent.fetchedAt) < 10*time.Minute {
 		out := append([]yxFieldConfig(nil), ent.fields...)
@@ -4541,7 +4580,7 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 	if orgID == "" || projectID == "" {
 		return nil
 	}
-	cacheKey := orgID + ":" + projectID
+	cacheKey := yunxiaoCredScope(cfg) + "\x00" + orgID + ":" + projectID
 	y.memberMu.Lock()
 	if y.memberCache == nil {
 		y.memberCache = map[string]yxMemberCacheEntry{}

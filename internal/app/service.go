@@ -2869,7 +2869,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				return nil, err
 			}
 		}
-		if isBlockedExecutableExt(filepath.Ext(m.LocalPath)) {
+		if isBlockedExecutablePath(m.LocalPath) {
 			return nil, errors.New("安全限制：禁止直接运行远端来源的可执行程序或脚本（" + filepath.Base(m.LocalPath) + "）")
 		}
 		if isSafeEditableScriptExt(filepath.Ext(m.LocalPath)) {
@@ -2895,7 +2895,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		// Allow opening any existing local directory clicked as a path pill directly in Explorer (reject UNC paths & executable bundles)
 		if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
 			if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
-				if isBlockedExecutableExt(filepath.Ext(absDir)) {
+				if isBlockedExecutablePath(absDir) {
 					return nil, errors.New("安全限制：禁止直接运行本地可执行程序或应用包（" + filepath.Base(absDir) + "），请在访达/资源管理器中查看")
 				}
 				if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
@@ -2937,7 +2937,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 			}
 		}
-		if isBlockedExecutableExt(filepath.Ext(absPath)) {
+		if isBlockedExecutablePath(absPath) {
 			return nil, errors.New("安全限制：禁止直接运行本地可执行程序或脚本（" + filepath.Base(absPath) + "），请在资源管理器或编辑器中查看")
 		}
 		if isSafeEditableScriptExt(filepath.Ext(absPath)) {
@@ -2956,7 +2956,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
 			if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
 				if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
-					if isBlockedExecutableExt(filepath.Ext(absDir)) {
+					if isBlockedExecutablePath(absDir) {
 						return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.RevealInExplorer(absDir)
 					}
 					return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.OpenInExplorer(absDir)
@@ -4892,6 +4892,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		absPath, absErr := filepath.Abs(rawDir)
 		if absErr != nil || isUNCPath(absPath) {
 			return nil, errors.New("无效目录路径")
+		}
+		if isBlockedExecutablePath(absPath) {
+			return nil, errors.New("安全限制：禁止直接运行本地可执行程序或应用包（" + filepath.Base(absPath) + "），请在访达/资源管理器中查看")
 		}
 		info, stErr := os.Stat(absPath)
 		if stErr != nil || !info.IsDir() {
@@ -8456,6 +8459,48 @@ func isBlockedExecutableExt(ext string) bool {
 		".command", ".tool", ".app", ".pkg", ".mpkg", ".dmg", ".action", ".workflow",
 		".scpt", ".applescript", ".terminal", ".webloc", ".inetloc", ".desktop", ".appimage":
 		return true
+	}
+	return false
+}
+
+func isBlockedBundleDirExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".app", ".workflow", ".action", ".pkg", ".mpkg":
+		return true
+	}
+	return false
+}
+
+func hasBlockedBundleSegment(p string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(cleaned), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		trimmed := strings.TrimRight(seg, ". ")
+		if isBlockedBundleDirExt(filepath.Ext(trimmed)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedExecutablePath(absPath string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(absPath))
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	if isBlockedExecutableExt(filepath.Ext(strings.TrimRight(cleaned, ". "))) || hasBlockedBundleSegment(cleaned) {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && strings.TrimSpace(resolved) != "" {
+		resolvedClean := filepath.Clean(resolved)
+		if isBlockedExecutableExt(filepath.Ext(strings.TrimRight(resolvedClean, ". "))) || hasBlockedBundleSegment(resolvedClean) {
+			return true
+		}
 	}
 	return false
 }

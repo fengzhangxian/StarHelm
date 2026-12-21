@@ -261,8 +261,7 @@ export function QuickCreateSheet({
         }
       }
       if (!mountedRef.current || openSeqRef.current !== seq) return;
-      const mappedPreset = duePreset === 'dayAfter' ? 'none' : duePreset;
-      const local = parseLocalQuickInput(title || raw, mappedPreset, priority, {
+      const local = parseLocalQuickInput(title || raw, duePreset, priority, {
         respectExplicitPriority: prioManuallySet,
       });
       setTitle(local.title);
@@ -332,8 +331,7 @@ export function QuickCreateSheet({
     setErr('');
     try {
       const fallbackDue = duePreset === 'dayAfter' ? formatLocalYMD(addDaysLocal(new Date(), 2)) : '';
-      const mappedPreset = duePreset === 'dayAfter' ? 'none' : duePreset;
-      const parsed = parseLocalQuickInput(title.trim(), mappedPreset, priority, {
+      const parsed = parseLocalQuickInput(title.trim(), duePreset, priority, {
         respectExplicitPriority: prioManuallySet,
       });
       await onCreate({

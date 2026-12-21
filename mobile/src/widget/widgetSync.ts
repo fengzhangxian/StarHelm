@@ -199,6 +199,10 @@ export function formatLocalYMD(d: Date): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
+export function addLocalDays(base: Date, delta: number): Date {
+  return new Date(base.getFullYear(), base.getMonth(), base.getDate() + delta);
+}
+
 function inferYearNear(ref: Date, month1: number, day: number): number {
   const yr = ref.getFullYear();
   const cand = new Date(yr, month1 - 1, day, 12, 0, 0, 0);
@@ -215,10 +219,13 @@ export function parseDueMeta(raw?: string, now = new Date()): ParsedDueMeta | nu
   let hasTime = false;
   let showClockTime = false;
 
-  const mRel = s.match(/^(今日|今天|明日|明天)(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  const mRel = s.match(/^(今日|今天|明日|明天|昨日|昨天|后天)(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
   if (mRel) {
-    const isTom = /明/.test(mRel[1]);
-    const base = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (isTom ? 1 : 0));
+    let delta = 0;
+    if (mRel[1] === '明日' || mRel[1] === '明天') delta = 1;
+    else if (mRel[1] === '后天') delta = 2;
+    else if (mRel[1] === '昨日' || mRel[1] === '昨天') delta = -1;
+    const base = addLocalDays(now, delta);
     const hh = mRel[2] !== undefined ? Number(mRel[2]) : 23;
     const mm = mRel[3] !== undefined ? Number(mRel[3]) : 59;
     showClockTime = mRel[2] !== undefined && !(hh === 0 && mm === 0);
@@ -289,7 +296,7 @@ export function parseDueMeta(raw?: string, now = new Date()): ParsedDueMeta | nu
 
 export function parseLocalQuickInput(
   rawTitle: string,
-  preset: 'today' | 'tomorrow' | 'none',
+  preset: 'today' | 'tomorrow' | 'dayAfter' | 'none',
   basePriority: number,
   options?: { respectExplicitPriority?: boolean; stripTokens?: boolean },
 ): { title: string; due: string; priority: number } {
@@ -307,18 +314,21 @@ export function parseLocalQuickInput(
   }
   const now = new Date();
   let due = '';
-  const tmMatch = title.match(/(今天|今日|明天|明日)?\s*(\d{1,2}):(\d{2})/);
+  const tmMatch = title.match(/(今天|今日|明天|明日|后天)?\s*(\d{1,2}):(\d{2})/);
   if (tmMatch) {
     const hh = Number(tmMatch[2]);
     const mm = Number(tmMatch[3]);
     if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-      const base = tmMatch[1]
-        ? /明/.test(tmMatch[1])
-          ? new Date(now.getTime() + 86400000)
-          : now
-        : preset === 'tomorrow'
-          ? new Date(now.getTime() + 86400000)
-          : now;
+      let delta = 0;
+      if (tmMatch[1]) {
+        if (/明/.test(tmMatch[1])) delta = 1;
+        else if (tmMatch[1] === '后天') delta = 2;
+      } else if (preset === 'tomorrow') {
+        delta = 1;
+      } else if (preset === 'dayAfter') {
+        delta = 2;
+      }
+      const base = addLocalDays(now, delta);
       due = `${formatLocalYMD(base)} ${pad2(hh)}:${pad2(mm)}`;
       if (strip) {
         title = title.replace(tmMatch[0], ' ').replace(/\s+/g, ' ').trim();
@@ -326,10 +336,18 @@ export function parseLocalQuickInput(
     }
   }
   if (!due) {
-    if (/明天|明日/.test(title) || preset === 'tomorrow') {
-      due = formatLocalYMD(new Date(now.getTime() + 86400000));
+    if (/后天/.test(title)) {
+      due = formatLocalYMD(addLocalDays(now, 2));
+    } else if (/明天|明日/.test(title)) {
+      due = formatLocalYMD(addLocalDays(now, 1));
+    } else if (/今天|今日/.test(title)) {
+      due = formatLocalYMD(addLocalDays(now, 0));
+    } else if (preset === 'dayAfter') {
+      due = formatLocalYMD(addLocalDays(now, 2));
+    } else if (preset === 'tomorrow') {
+      due = formatLocalYMD(addLocalDays(now, 1));
     } else if (preset === 'today') {
-      due = formatLocalYMD(now);
+      due = formatLocalYMD(addLocalDays(now, 0));
     }
   }
   return { title: title || rawTitle.trim(), due, priority };

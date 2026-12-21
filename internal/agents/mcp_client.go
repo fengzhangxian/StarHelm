@@ -313,13 +313,161 @@ type httpMCPClient struct {
 	sessionID string
 }
 
+const maxAgentMCPSSEBytes = 8 * 1024 * 1024
+
+var errAgentMCPSSELimitExceeded = errors.New("MCP SSE 响应流超过 8 MiB 上限")
+
+type agentSSELimitReader struct {
+	r        io.Reader
+	n        int64
+	limit    int64
+	exceeded bool
+}
+
+func (l *agentSSELimitReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, errAgentMCPSSELimitExceeded
+	}
+	rem := l.limit - l.n + 1
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.r.Read(p)
+	l.n += int64(n)
+	if l.n > l.limit {
+		l.exceeded = true
+		return 0, errAgentMCPSSELimitExceeded
+	}
+	return n, err
+}
+
+func isAgentJSONPresentNonNull(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) > 0 && !bytes.Equal(b, []byte("null"))
+}
+
+func agentRPCIDMatches(raw json.RawMessage, expected int64) bool {
+	if !isAgentJSONPresentNonNull(raw) {
+		return false
+	}
+	var idVal int64
+	if json.Unmarshal(raw, &idVal) == nil && idVal == expected {
+		return true
+	}
+	var idStr string
+	if json.Unmarshal(raw, &idStr) == nil && idStr == fmt.Sprintf("%d", expected) {
+		return true
+	}
+	return false
+}
+
+func parseAgentMCPSSEStream(r io.Reader, expectedID int64) (mcpRPCFrame, error) {
+	lr := &agentSSELimitReader{
+		r:     io.LimitReader(r, maxAgentMCPSSEBytes+1),
+		limit: maxAgentMCPSSEBytes,
+	}
+	scanner := bufio.NewScanner(lr)
+	scanner.Buffer(make([]byte, 64*1024), maxAgentMCPSSEBytes+1024)
+
+	var (
+		dataLines   []string
+		fallback    mcpRPCFrame
+		hasFallback bool
+		firstLine   = true
+	)
+
+	flushEvent := func() (mcpRPCFrame, bool) {
+		if len(dataLines) == 0 {
+			return mcpRPCFrame{}, false
+		}
+		raw := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
+		if raw == "" || raw == "[DONE]" || !strings.HasPrefix(raw, "{") {
+			return mcpRPCFrame{}, false
+		}
+		var cand mcpRPCFrame
+		if err := json.Unmarshal([]byte(raw), &cand); err != nil {
+			return mcpRPCFrame{}, false
+		}
+		hasResult := len(bytes.TrimSpace(cand.Result)) > 0
+		hasNonNullResult := isAgentJSONPresentNonNull(cand.Result)
+		hasError := cand.Error != nil
+		// Ignore pure server notifications / server-initiated requests.
+		if strings.TrimSpace(cand.Method) != "" && !hasNonNullResult && !hasError {
+			return mcpRPCFrame{}, false
+		}
+		if !hasResult && !hasError {
+			return mcpRPCFrame{}, false
+		}
+		if expectedID != 0 {
+			if agentRPCIDMatches(cand.ID, expectedID) {
+				return cand, true
+			}
+			// Keep ID-less responses only as EOF fallback; never return a frame with a mismatched ID.
+			if !isAgentJSONPresentNonNull(cand.ID) && !hasFallback {
+				fallback = cand
+				hasFallback = true
+			}
+			return mcpRPCFrame{}, false
+		}
+		return cand, true
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		if line == "" {
+			if frame, ok := flushEvent(); ok {
+				return frame, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			if strings.HasPrefix(val, " ") {
+				val = val[1:]
+			}
+			dataLines = append(dataLines, val)
+		} else if line == "data" {
+			dataLines = append(dataLines, "")
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return mcpRPCFrame{}, err
+	}
+	if frame, ok := flushEvent(); ok {
+		return frame, nil
+	}
+	if hasFallback {
+		return fallback, nil
+	}
+	return mcpRPCFrame{}, errors.New("解析 MCP SSE 响应失败：未包含有效 JSON-RPC 帧")
+}
+
 func newHTTPMCPClient(cfg domain.MCPServerConfig) (*httpMCPClient, error) {
 	if strings.TrimSpace(cfg.URL) == "" {
 		return nil, errors.New("HTTP MCP 缺少 URL")
 	}
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.IdleConnTimeout = 30 * time.Second
 	return &httpMCPClient{
 		cfg: cfg,
-		cli: &http.Client{Timeout: 45 * time.Second},
+		cli: &http.Client{
+			Transport: tr,
+			Timeout:   0,
+		},
 	}, nil
 }
 
@@ -360,45 +508,36 @@ func (c *httpMCPClient) call(ctx context.Context, method string, params any) (js
 		c.sessionID = sid
 		c.mu.Unlock()
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if readErr != nil {
-		return nil, fmt.Errorf("读取 MCP 响应失败: %w", readErr)
-	}
 	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateLine(string(raw), 200))
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	trimmedRaw := bytes.TrimSpace(raw)
-	isSSE := strings.Contains(ct, "text/event-stream") ||
-		(ct == "" && (bytes.HasPrefix(trimmedRaw, []byte("event:")) || bytes.HasPrefix(trimmedRaw, []byte("data:"))))
 	var frame mcpRPCFrame
-	if isSSE {
-		// Extract the JSON-RPC response frame from SSE data lines
-		foundFrame := false
-		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-		for _, ln := range lines {
-			ln = strings.TrimSpace(ln)
-			if !strings.HasPrefix(ln, "data:") {
-				continue
-			}
-			data := strings.TrimSpace(strings.TrimPrefix(ln, "data:"))
-			if data == "" || data == "[DONE]" {
-				continue
-			}
-			var cand mcpRPCFrame
-			if json.Unmarshal([]byte(data), &cand) == nil && (len(cand.Result) > 0 || cand.Error != nil) {
-				frame = cand
-				foundFrame = true
-				break
-			}
-		}
-		if !foundFrame {
-			return nil, errors.New("解析 MCP SSE 响应失败：未包含有效 JSON-RPC 帧")
+	if strings.Contains(ct, "text/event-stream") {
+		frame, err = parseAgentMCPSSEStream(resp.Body, idNum)
+		if err != nil {
+			return nil, err
 		}
 	} else {
-		if err := json.Unmarshal(raw, &frame); err != nil {
-			return nil, fmt.Errorf("解析 MCP 响应失败: %w", err)
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAgentMCPSSEBytes+1))
+		if readErr != nil {
+			return nil, fmt.Errorf("读取 MCP 响应失败: %w", readErr)
+		}
+		if len(raw) > maxAgentMCPSSEBytes {
+			return nil, errAgentMCPSSELimitExceeded
+		}
+		trimmedRaw := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xEF\xBB\xBF")))
+		if ct == "" && (bytes.HasPrefix(trimmedRaw, []byte("event:")) || bytes.HasPrefix(trimmedRaw, []byte("data:"))) {
+			frame, err = parseAgentMCPSSEStream(bytes.NewReader(raw), idNum)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			if err := json.Unmarshal(trimmedRaw, &frame); err != nil {
+				return nil, fmt.Errorf("解析 MCP 响应失败: %w", err)
+			}
 		}
 	}
 	if frame.Error != nil {
@@ -461,7 +600,12 @@ func (c *httpMCPClient) CallTool(ctx context.Context, name string, args map[stri
 	return flattenMCPToolResult(raw), nil
 }
 
-func (c *httpMCPClient) Close() error { return nil }
+func (c *httpMCPClient) Close() error {
+	if c.cli != nil {
+		c.cli.CloseIdleConnections()
+	}
+	return nil
+}
 
 func parseMCPToolsList(raw json.RawMessage) ([]AgentToolDef, error) {
 	var parsed struct {

@@ -20292,12 +20292,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return true;
     } catch (err) {
-      if (modalOpen && prevDraft) {
+      if (seq !== ui.saveSeq) return false;
+      const stillOpen = Boolean($('#settingsModal')?.classList.contains('open'));
+      if (stillOpen && prevDraft) {
         ui.settingsDraft = prevDraft;
         applyAppearance(prevDraft);
         renderSettingsModal();
-      } else if (ui.snap?.settings) {
-        applyAppearance(ui.snap.settings);
+      } else if (stillOpen) {
+        if (ui.snap?.settings) {
+          applyAppearance(ui.snap.settings);
+          renderSettingsModal();
+        }
+      } else {
+        const fallback = ui.snap?.settings || prevDraft;
+        if (fallback) applyAppearance(fallback);
       }
       toast('保存设置失败：' + (err?.message || err), 'warn');
       return false;
