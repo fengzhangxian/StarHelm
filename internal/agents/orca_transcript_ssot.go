@@ -905,7 +905,7 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 
 	for i, ln := range body {
 		tr := plainTrim(ln)
-		if tr == "" || isOrcaBoxBorderLine(tr) || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) {
+		if tr == "" || tr == "●" || tr == "○" || isOrcaBoxBorderLine(tr) || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) || isOrcaBrailleSpinnerLine(tr) {
 			continue
 		}
 		if isStaleQuestionBodyLine(tr) {
@@ -1001,7 +1001,7 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 				continue
 			}
 		}
-		if isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) {
+		if tr == "●" || tr == "○" || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) || isOrcaBrailleSpinnerLine(tr) {
 			continue
 		}
 		if isStaleQuestionBodyLine(tr) {
@@ -1020,6 +1020,7 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 		}
 		out = append(out, ln)
 	}
+	out = stripOrcaTransientStreamingLines(out)
 	for len(out) > 0 && plainTrim(out[len(out)-1]) == "" {
 		out = out[:len(out)-1]
 	}

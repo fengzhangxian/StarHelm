@@ -1869,6 +1869,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"ok": true}, nil
 
+	case "adoptExternalSession":
+		var req domain.AdoptExternalSessionRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.sched.AdoptExternalSession(ctx, req)
+
 	case "syncDesktopSession":
 		var p struct {
 			TaskID string `json:"taskId"`

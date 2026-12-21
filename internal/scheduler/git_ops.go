@@ -2222,6 +2222,9 @@ func (s *Scheduler) CollectTaskGitChanges(ctx context.Context, t *domain.Task) [
 
 		if r.Name == "" {
 			for _, f := range wtFiles {
+				if intelIsUntouchedPreExistingDirty(*t, r.Dir, "", f.Path) {
+					continue
+				}
 				appendFile("", f)
 			}
 			for _, f := range commitFiles {
@@ -2245,6 +2248,9 @@ func (s *Scheduler) CollectTaskGitChanges(ctx context.Context, t *domain.Task) [
 
 		includeAllWT := branchMatchesTask || (!anyTaskCommits && len(repos) == 1)
 		for _, f := range wtFiles {
+			if intelIsUntouchedPreExistingDirty(*t, r.Dir, r.Name, f.Path) {
+				continue
+			}
 			if includeAllWT {
 				appendFile(r.Name, f)
 				continue

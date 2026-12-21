@@ -1145,6 +1145,7 @@ func preserveLocalRuntimeFields(dst *domain.Task, existing *domain.Task) {
 	dst.OrcaSessionID = existing.OrcaSessionID
 	dst.OrcaWorktreeID = existing.OrcaWorktreeID
 	dst.OrcaResumeCmd = existing.OrcaResumeCmd
+	dst.ExternalTranscriptPath = existing.ExternalTranscriptPath
 	dst.ActiveRunID = existing.ActiveRunID
 	dst.Baseline = existing.Baseline
 	dst.ElapsedSec = existing.ElapsedSec

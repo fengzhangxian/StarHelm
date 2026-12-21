@@ -2281,7 +2281,7 @@ func (s *Scheduler) RefreshSplitChildren(ctx context.Context, parentTaskID strin
 		return parent.SplitChildren, 0, errors.New("未能从云效拉取到子单状态，请检查云效连接或权限")
 	}
 	now := time.Now().UTC()
-	updatedTask, err := s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+	updatedTask, err := s.store.UpdateTaskQuiet(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
 		changed := false
 		for i := range cur.SplitChildren {
 			ch := &cur.SplitChildren[i]

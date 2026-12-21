@@ -274,7 +274,7 @@ func TestLeaseManagerCASRaceAndNonCASFallback(t *testing.T) {
 		t.Fatalf("expected LeaseHeldError for host-2, got %v", err)
 	}
 
-	// 4. Offline dual-run conflict circuit breaker: earliest HLC wins.
+	// 4. Offline dual-run conflict circuit breaker: earliest HLC wins across distinct hosts.
 	tNow := time.Now().UTC()
 	res := ResolveDualRunConflict([]domain.TaskRunProjection{
 		{RunID: "run-late", OwnerHostID: "host-b", Status: domain.StatusRunning, HLC: HLCFromTime(tNow.Add(5*time.Second), "host-b"), HeartbeatAt: tNow},
@@ -282,6 +282,15 @@ func TestLeaseManagerCASRaceAndNonCASFallback(t *testing.T) {
 	}, tNow, 90*time.Second)
 	if !res.HasConflict || res.Winner.RunID != "run-early" || len(res.Losers) != 1 || res.Losers[0].RunID != "run-late" {
 		t.Fatalf("unexpected dual run resolution: %+v", res)
+	}
+
+	// 5. Same-host restart zombie run (<90s old) MUST NOT trigger a self-conflict!
+	sameHostRes := ResolveDualRunConflict([]domain.TaskRunProjection{
+		{RunID: "run-old-proc", OwnerHostID: "host-a", Status: domain.StatusRunning, HLC: HLCFromTime(tNow.Add(-30*time.Second), "host-a"), HeartbeatAt: tNow.Add(-30 * time.Second)},
+		{RunID: "run-new-proc", OwnerHostID: "host-a", Status: domain.StatusRunning, HLC: HLCFromTime(tNow, "host-a"), HeartbeatAt: tNow},
+	}, tNow, 90*time.Second)
+	if sameHostRes.HasConflict || sameHostRes.Winner.RunID != "run-new-proc" || len(sameHostRes.Losers) != 0 {
+		t.Fatalf("expected same-host restart runs NOT to conflict, got: %+v", sameHostRes)
 	}
 }
 

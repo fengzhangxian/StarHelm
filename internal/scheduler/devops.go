@@ -48,7 +48,7 @@ func (s *Scheduler) RefreshTaskGitChanges(ctx context.Context, taskID string, fo
 		}
 	}
 
-	if _, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+	if _, uErr := s.store.UpdateTaskQuiet(ctx, id, func(cur *domain.Task) (bool, error) {
 		changed := false
 		if strings.TrimSpace(cur.BranchName) == "" && detectedBranch != "" {
 			cur.BranchName = detectedBranch
@@ -62,9 +62,6 @@ func (s *Scheduler) RefreshTaskGitChanges(ctx context.Context, taskID string, fo
 				cur.Files = nil
 				changed = true
 			}
-		}
-		if changed {
-			cur.UpdatedAt = time.Now().UTC()
 		}
 		return changed, nil
 	}); uErr != nil {
@@ -138,7 +135,7 @@ func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forc
 	}
 	statusCopy := status
 
-	if _, uErr := s.store.UpdateTask(ctx, id, func(cur *domain.Task) (bool, error) {
+	if _, uErr := s.store.UpdateTaskQuiet(ctx, id, func(cur *domain.Task) (bool, error) {
 		changed := false
 		if shouldFetchYunxiao {
 			cur.DevOps = &statusCopy
@@ -161,9 +158,6 @@ func (s *Scheduler) GetTaskDevOpsStatus(ctx context.Context, taskID string, forc
 				cur.Files = nil
 				changed = true
 			}
-		}
-		if changed {
-			cur.UpdatedAt = time.Now().UTC()
 		}
 		return changed, nil
 	}); uErr != nil {

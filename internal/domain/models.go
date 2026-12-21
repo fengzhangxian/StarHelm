@@ -361,8 +361,9 @@ type Task struct {
 	OrcaPaneKey     string          `json:"orcaPaneKey,omitempty"`
 	OrcaSessionID   string          `json:"orcaSessionId,omitempty"`
 	OrcaWorktreeID  string          `json:"orcaWorktreeId,omitempty"`
-	OrcaResumeCmd   string          `json:"orcaResumeCmd,omitempty"`
-	SubAgent        string          `json:"subAgent,omitempty"`
+	OrcaResumeCmd          string          `json:"orcaResumeCmd,omitempty"`
+	ExternalTranscriptPath string          `json:"externalTranscriptPath,omitempty"`
+	SubAgent               string          `json:"subAgent,omitempty"`
 	Detachable      bool            `json:"detachable"`
 
 	RepoPath        string          `json:"repoPath,omitempty"`
@@ -1565,6 +1566,42 @@ type SendChatMessageRequest struct {
 	IncludeWorkspaceCtx *bool             `json:"includeWorkspaceCtx,omitempty"`
 	QueueMode           string            `json:"queueMode,omitempty"` // "" | "now" | "queue"
 	RequestID           string            `json:"requestId,omitempty"`
+}
+
+// AdoptExternalSessionRequest attaches an already-running external agent session (Orca tab,
+// standalone CLI like agy/claude/codex/cursor, or another desktop/IDE MCP client) into StarHelm
+// without restarting or interrupting the active conversation.
+type AdoptExternalSessionRequest struct {
+	TaskID                 string `json:"taskId,omitempty"`
+	Title                  string `json:"title,omitempty"`
+	Description            string `json:"description,omitempty"`
+	Priority               string `json:"priority,omitempty"`
+	RepoPath               string `json:"repoPath,omitempty"`
+	Engine                 string `json:"engine,omitempty"`
+	SessionID              string `json:"sessionId,omitempty"`
+	TranscriptPath         string `json:"transcriptPath,omitempty"`
+	OrcaPaneKey            string `json:"orcaPaneKey,omitempty"`
+	Summary                string `json:"summary,omitempty"`
+	Status                 string `json:"status,omitempty"` // "" | "running" | "review"
+	IncludeExistingChanges *bool  `json:"includeExistingChanges,omitempty"`
+	// Auto-enriched by StarHelm MCP server from the caller's process environment:
+	CallerCwd          string `json:"callerCwd,omitempty"`
+	CallerEnvEngine    string `json:"callerEnvEngine,omitempty"`
+	CallerEnvSessionID string `json:"callerEnvSessionId,omitempty"`
+}
+
+// AdoptExternalSessionResult reports the adopted task and live attachment capabilities.
+type AdoptExternalSessionResult struct {
+	Task               *Task  `json:"task"`
+	Created            bool   `json:"created"`
+	AlreadyAdopted     bool   `json:"alreadyAdopted,omitempty"`
+	AttachMode         string `json:"attachMode"` // orca | t3code | transcript | external
+	Engine             string `json:"engine"`
+	SessionID          string `json:"sessionId,omitempty"`
+	TranscriptPath     string `json:"transcriptPath,omitempty"`
+	FileCount          int    `json:"fileCount"`
+	BidirectionalSteer bool   `json:"bidirectionalSteer"`
+	Message            string `json:"message"`
 }
 
 // ChatToTaskDraft is a structured local task draft converted from an AI chat reply.

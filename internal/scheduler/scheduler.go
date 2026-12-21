@@ -160,6 +160,7 @@ type Scheduler struct {
 	reattachRuns         map[string]reattachRunMeta
 	reattachBackoffUntil map[string]time.Time
 	reattachZeroStreak   map[string]int
+	adoptedWatchCancels  map[string]adoptedWatchEntry
 	lastCheckpointNotify map[string]checkpointNotifyRecord
 	notifiedDueReminders map[string]time.Time
 	lastDueReminderCheck time.Time
@@ -217,6 +218,7 @@ type Scheduler struct {
 
 type reattachRunMeta struct {
 	fromReview    bool
+	fromPaused    bool
 	prevSummary   string
 	hadNewOutput  bool
 	recentInputAt time.Time
@@ -2521,6 +2523,12 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 	statusChanged := (meta.CurrentStatus != "" && meta.CurrentStatus != t.SourceStatus) ||
 		(meta.CurrentStatusID != "" && meta.CurrentStatusID != t.SourceStatusID) ||
 		(meta.CurrentAssignee != "" && meta.CurrentAssignee != t.SourceAssignee)
+	statusRealTransition := (t.SourceStatus != "" && meta.CurrentStatus != "" && meta.CurrentStatus != t.SourceStatus) ||
+		(t.SourceStatusID != "" && meta.CurrentStatusID != "" && meta.CurrentStatusID != t.SourceStatusID) ||
+		(t.SourceAssignee != "" && meta.CurrentAssignee != "" && meta.CurrentAssignee != t.SourceAssignee)
+	normDesc := func(s string) string {
+		return strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+	}
 	if (len(meta.Comments) > 0 && t.Source != domain.SourceLocal) || len(media) > 0 || (meta.Description != "" && meta.Description != t.Description) || statusChanged {
 		nowSync := time.Now().UTC()
 		_, _ = s.store.UpdateTaskQuiet(ctx, taskID, func(cur *domain.Task) (bool, error) {
@@ -2530,7 +2538,7 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 			beforeBytes, _ := json.Marshal(beforeSnap)
 
 			hadCommentsBefore := len(cur.Comments) > 0
-			realUpdate := statusChanged
+			realUpdate := statusRealTransition
 			if len(meta.Comments) > 0 && cur.Source != domain.SourceLocal {
 				mergedComments := mergeTaskCommentsPreservingLocal(meta.Comments, cur.Comments)
 				if hadCommentsBefore {
@@ -2545,8 +2553,10 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 				cur.SourceMedia = media
 			}
 			if meta.Description != "" && meta.Description != cur.Description {
+				if normDesc(cur.Description) != "" && normDesc(meta.Description) != normDesc(cur.Description) {
+					realUpdate = true
+				}
 				cur.Description = meta.Description
-				realUpdate = true
 				for i := range cur.Fields {
 					if cur.Fields[i].Key == "描述" || cur.Fields[i].Key == "说明" {
 						cur.Fields[i].Value = meta.Description
@@ -2578,7 +2588,7 @@ func (s *Scheduler) FetchTaskMeta(ctx context.Context, taskID string, force ...b
 			}
 			return true, nil
 		})
-		if statusChanged {
+		if statusRealTransition {
 			s.emit("state:changed", nil)
 		}
 	}
@@ -2996,7 +3006,7 @@ func (s *Scheduler) EnsureSourceMediaLocalWithHint(ctx context.Context, taskID, 
 		m.MimeType = mt
 	}
 	mCanon := sources.CanonicalDingTalkMediaKey(m.RemoteID)
-	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+	_, _ = s.store.UpdateTaskQuiet(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		for i := range cur.SourceMedia {
 			if cur.SourceMedia[i].ID == m.ID ||
 				(m.RemoteID != "" && (cur.SourceMedia[i].RemoteID == m.RemoteID || (mCanon != "" && sources.CanonicalDingTalkMediaKey(cur.SourceMedia[i].RemoteID) == mCanon))) {
@@ -3098,7 +3108,7 @@ func (s *Scheduler) PreviewInlineURL(ctx context.Context, taskID, rawURL string,
 		RemoteURL: rawURL,
 		Inline:    true,
 	}
-	_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+	_, _ = s.store.UpdateTaskQuiet(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, []domain.SourceMedia{item})
 		return true, nil
 	})
@@ -3716,6 +3726,7 @@ func (s *Scheduler) CloseTasksBatchWithStatus(ctx context.Context, taskIDs []str
 }
 
 func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string, syncRemote bool, targetStatusID, targetStatusName string, quiet bool, selectedSubtaskIDs []string, hasSelection bool, subtaskOverrides map[string]domain.SubtaskTargetStatus) error {
+	s.stopAdoptedWatcher(taskID)
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
 		return errors.New("任务不存在")
@@ -4379,7 +4390,7 @@ func (s *Scheduler) SyncDesktopSession(ctx context.Context, taskID string) (*dom
 
 func isExternalSessionStation(id domain.StationID) bool {
 	switch id {
-	case domain.StationOrca, domain.StationT3Code, domain.StationCodex, domain.StationClaude:
+	case domain.StationOrca, domain.StationT3Code, domain.StationCodex, domain.StationClaude, domain.StationAgy:
 		return true
 	default:
 		return false
@@ -4892,7 +4903,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	if isTerminal || (prevStatus == domain.StatusShelved && silentBg) {
 		allowReopen = false
 	}
-	isLocalFileSync := t.StationID == domain.StationCodex || t.StationID == domain.StationClaude
+	isLocalFileSync := t.StationID == domain.StationCodex || t.StationID == domain.StationClaude || t.StationID == domain.StationAgy
 	exePath := ""
 	if !isLocalFileSync {
 		station, ok := s.stationProbe(t.StationID)
@@ -4907,6 +4918,8 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	var info agents.DesktopSessionInfo
 	if s.inspectDesktopFn != nil {
 		info, err = s.inspectDesktopFn(ctx, t.StationID, exePath, t.SessionID)
+	} else if isLocalFileSync && strings.TrimSpace(t.ExternalTranscriptPath) != "" {
+		info = agents.InspectLocalTranscriptFile(t.StationID, t.SessionID, t.ExternalTranscriptPath)
 	} else {
 		var tryReopen func() bool
 		if allowReopen {
@@ -4941,22 +4954,24 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			}
 		}
 		req := agents.OrcaRecoveryRequest{
-			TaskID:                 t.ID,
-			SessionID:              t.SessionID,
-			TaskTitle:              t.Title,
-			RepoPath:               t.RepoPath,
-			WorkspacePath:          t.WorkspacePath,
-			OrcaPaneKey:            t.OrcaPaneKey,
-			OrcaSessionID:          t.OrcaSessionID,
-			OrcaWorktreeID:         t.OrcaWorktreeID,
-			OrcaResumeCmd:          resumeHint,
-			PermissionMode:         t.PermissionMode,
-			Sandbox:                t.Sandbox,
-			AllowReopen:            allowReopen,
-			TryAcquireReopen:       tryReopen,
-			SkipFullScreenIfActive: fastStartup,
-			SkipScreenIfIdle:       fastStartup && !isFocused && (t.Status == domain.StatusReview || t.Status == domain.StatusPaused || t.Status == domain.StatusFailed),
-			UsedHandles:            s.collectOtherOrcaHandles(ctx, taskID),
+			TaskID:                   t.ID,
+			SessionID:                t.SessionID,
+			TaskTitle:                t.Title,
+			RepoPath:                 t.RepoPath,
+			WorkspacePath:            t.WorkspacePath,
+			OrcaPaneKey:              t.OrcaPaneKey,
+			OrcaSessionID:            t.OrcaSessionID,
+			OrcaWorktreeID:           t.OrcaWorktreeID,
+			OrcaResumeCmd:            resumeHint,
+			ExternalTranscriptPath:   t.ExternalTranscriptPath,
+			PermissionMode:           t.PermissionMode,
+			Sandbox:                  t.Sandbox,
+			AllowReopen:              allowReopen,
+			TryAcquireReopen:         tryReopen,
+			SkipFullScreenIfActive:   fastStartup,
+			SkipScreenIfIdle:         fastStartup && !isFocused && (t.Status == domain.StatusReview || t.Status == domain.StatusPaused || t.Status == domain.StatusFailed),
+			CheckInterruptedOnActive: t.Status == domain.StatusPaused,
+			UsedHandles:              s.collectOtherOrcaHandles(ctx, taskID),
 		}
 		info, err = agents.InspectDesktopSessionWithRecovery(ctx, t.StationID, exePath, req)
 	}
@@ -5107,6 +5122,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	}
 
 	var reattachFromReview bool
+	var reattachFromPaused bool
 	var reattachPrevSummary string
 	var resolveCheckpointsNote string
 	var rejectedByRace bool
@@ -5252,8 +5268,10 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 			// StatusReview stays StatusReview quietly (zero sound!); any unresolved checkpoint in task_checkpoints stays intact!
 		} else if !isTerminal && !hasWatcher && info.Found && (info.State == "working" || info.State == "waiting") &&
 			(cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusReview || cur.Status == domain.StatusPaused || cur.Status == domain.StatusFailed) {
-			skipTimeoutPingPong := cur.Status == domain.StatusPaused && cur.Phase == "超时已暂停" && info.State == "waiting"
-			skipZeroOutputStorm := silentBg && cur.Status == domain.StatusReview && !replyChanged && s.inReattachBackoff(taskID)
+			skipTimeoutPingPong := cur.Status == domain.StatusPaused &&
+				(cur.Phase == "超时已暂停" || cur.Phase == "已停止本轮，可继续" || cur.Phase == "外部会话已中断，可继续") &&
+				info.State == "waiting"
+			skipZeroOutputStorm := silentBg && (cur.Status == domain.StatusReview || cur.Status == domain.StatusPaused) && !replyChanged && s.inReattachBackoff(taskID)
 			skipStaleLocalFile := isLocalFileSync && (cur.Status == domain.StatusFailed || cur.Status == domain.StatusPaused) &&
 				(info.UpdatedAt.IsZero() || !info.UpdatedAt.After(cur.UpdatedAt.Add(3*time.Second)))
 			if !skipTimeoutPingPong && !skipZeroOutputStorm && !skipStaleLocalFile {
@@ -5286,6 +5304,7 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 						resolveCheckpointsNote = "桌面端已继续执行"
 					}
 					reattachFromReview = cur.Status == domain.StatusReview
+					reattachFromPaused = cur.Status == domain.StatusPaused
 					reattachPrevSummary = cur.Summary
 					cur.Status = domain.StatusQueued
 					cur.Phase = "正在重连桌面端实时追踪"
@@ -5457,9 +5476,10 @@ func (s *Scheduler) syncDesktopSessionInternal(ctx context.Context, taskID strin
 	if reattached {
 		s.mu.Lock()
 		delete(s.pendingResumePrompt, taskID)
-		if reattachFromReview {
+		if reattachFromReview || reattachFromPaused {
 			s.pendingReattachMeta[taskID] = reattachRunMeta{
-				fromReview:  true,
+				fromReview:  reattachFromReview,
+				fromPaused:  reattachFromPaused,
 				prevSummary: reattachPrevSummary,
 			}
 		} else {
@@ -9510,6 +9530,7 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 }
 
 func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.AppSettings) (bool, error) {
+	s.stopAdoptedWatcher(t.ID)
 	station, ok := s.stationProbe(t.StationID)
 	if !ok || !station.Ready {
 		if fresh, fok := s.reprobeStationOnDemand(ctx, t.StationID, cfg); fok && fresh.Ready {
@@ -9809,9 +9830,10 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		ResumeSessionID:      t.SessionID,
 		OrcaPaneKey:          t.OrcaPaneKey,
 		OrcaSessionID:        t.OrcaSessionID,
-		OrcaWorktreeID:       t.OrcaWorktreeID,
-		OrcaResumeCmd:        t.OrcaResumeCmd,
-		SubAgent:             t.SubAgent,
+		OrcaWorktreeID:         t.OrcaWorktreeID,
+		OrcaResumeCmd:          t.OrcaResumeCmd,
+		ExternalTranscriptPath: t.ExternalTranscriptPath,
+		SubAgent:               t.SubAgent,
 		SubAgentDefaultModel: subAgentDefaultModel,
 		PermissionMode:       t.PermissionMode,
 		Model:             t.Model,
@@ -10582,6 +10604,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 	case agents.EventPaused:
 		s.mu.Lock()
 		finalScreen := s.liveScreens[taskID]
+		pausedRM, wasPausedReattach := s.reattachRuns[runID]
 		s.mu.Unlock()
 		var transitioned bool
 		phase := strings.TrimSpace(ev.Phase)
@@ -10617,6 +10640,10 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 		delete(s.reattachRuns, runID)
 		hasParkedPTY := s.livePTYs[taskID] != nil
 		s.mu.Unlock()
+		if wasPausedReattach && !pausedRM.hadNewOutput &&
+			(pausedRM.fromPaused || phase == "已停止本轮，可继续" || phase == "外部会话已中断，可继续") {
+			s.armZeroOutputReattachBackoff(taskID)
+		}
 		s.releaseTaskLease(ctx, taskID)
 		if hasParkedPTY {
 			go s.evictExcessParkedPTYs(context.Background())
@@ -11143,6 +11170,12 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 	if (t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe || t.Status == domain.StatusPaused) &&
 		t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:") {
 		return errors.New("该 Orca Chat 会话暂不支持实时追问，请直接在 Orca 中继续对话，回复会自动同步")
+	}
+	if t.StationID == domain.StationID("external") {
+		return errors.New("该外部客户端会话暂不支持从星舵反向发送消息，请直接在原客户端继续对话")
+	}
+	if (t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe) && h == nil && strings.TrimSpace(t.ExternalTranscriptPath) != "" {
+		return errors.New("外部终端会话仍在运行中；若需从星舵接管续聊，请待本轮空闲进入「待验收」后再发送，或直接在原终端输入")
 	}
 	if (t.Status == domain.StatusRunning || t.Status == domain.StatusNeedsMe) && h == nil && (!t.Detachable || sid == "") {
 		return errors.New("当前任务会话已不可续接，请重新派发")
@@ -12794,6 +12827,7 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 
 // AbortTask stops a running/needs_me/paused task cleanly, killing its process tree and preserving workspace (§4.8 / G2).
 func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
+	s.stopAdoptedWatcher(taskID)
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
 		return errors.New("任务不存在")
@@ -12929,6 +12963,7 @@ func (s *Scheduler) AbortTask(ctx context.Context, taskID string) error {
 // stopping any running process tree, closing its associated desktop session (Orca/T3Code/Claude/Agy),
 // and clearing stale session/screen/step state so the next dispatch starts completely fresh.
 func (s *Scheduler) ResetTaskToInbox(ctx context.Context, taskID string) error {
+	s.stopAdoptedWatcher(taskID)
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil || t == nil {
 		return errors.New("任务不存在")
@@ -14297,6 +14332,18 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 	s.livePTYFingerprint = map[string]string{}
 	s.livePTYOrder = nil
 	s.activeRunID = map[string]string{}
+	adoptedCancels := make([]context.CancelFunc, 0, len(s.adoptedWatchCancels))
+	for _, ent := range s.adoptedWatchCancels {
+		if ent.cancel != nil {
+			adoptedCancels = append(adoptedCancels, ent.cancel)
+		}
+	}
+	s.adoptedWatchCancels = map[string]adoptedWatchEntry{}
+	s.mu.Unlock()
+	for _, cancel := range adoptedCancels {
+		cancel()
+	}
+	s.mu.Lock()
 	s.lastStepTouch = map[string]time.Time{}
 	s.pendingResumePrompt = map[string]string{}
 	s.pendingSubtaskPrompt = map[string]string{}

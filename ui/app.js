@@ -3833,10 +3833,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         tag.className = `sb-tag ${tagCls}`.trim();
         tag.textContent = `${t.st === 'archived' ? (t.srcLbl || t.bayName) : (t.bayName || t.srcLbl)} · ${t.st === 'archived' ? (isHandedOffTask(t) ? `已转交给 ${handedOffTargetName(t)}` : '已归档') : (t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st))}`;
       }
+      // Keep top-bar Abort button synced in place without rebuilding #mainStage
+      const sbActs = bar.querySelector('.sb-actions');
+      if (sbActs) {
+        const wantAbort = t.st === 'running' || t.st === 'needs_me' || (t.st === 'paused' && Boolean(t.activeCheckpoint));
+        const abortBtn = sbActs.querySelector('[data-abort]');
+        if (!wantAbort && abortBtn) {
+          abortBtn.remove();
+        } else if (wantAbort && !abortBtn) {
+          const anchor = sbActs.querySelector('[data-open-req]') || sbActs.firstElementChild;
+          const btnHtml = `<button class="btn danger" data-abort="${esc(t.id)}">中止</button>`;
+          if (anchor) anchor.insertAdjacentHTML('beforebegin', btnHtml);
+          else sbActs.insertAdjacentHTML('afterbegin', btnHtml);
+        }
+      }
     }
-    // Remove stale review dock immediately when task transitioned out of `review` (e.g., review -> running)
+    // Remove stale review dock immediately when task transitioned out of `review` (e.g., review -> queued/running),
+    // also removing the now-empty #focusPinnedDock and keeping #termScreenBody pinned to bottom in the same frame.
     if (t.st !== 'review') {
-      document.querySelector(`#mainStage .review-dock[data-review-dock="${CSS.escape(t.id)}"]`)?.remove();
+      const revDock = document.querySelector(`#mainStage .review-dock[data-review-dock="${CSS.escape(t.id)}"]`);
+      if (revDock) {
+        const tb = $('#termScreenBody');
+        const wasAtBottom = Boolean(tb && (tb.scrollHeight - tb.scrollTop - tb.clientHeight <= 56));
+        const pinDock = revDock.closest('#focusPinnedDock');
+        revDock.remove();
+        if (pinDock && pinDock.children.length === 0) pinDock.remove();
+        if (wasAtBottom && tb) tb.scrollTop = tb.scrollHeight;
+      }
     }
     const termShell = $('#termShell');
     if (termShell && termShell.dataset.termTask === t.id) {
@@ -3893,6 +3916,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (steerStop && steerStop.dataset?.cancelTurn === t.id) steerStop.remove();
     }
     refreshQueueTraysForTask(t.id, false);
+  }
+
+  function canReuseLiveTermShellOnTransition(prev, next) {
+    if (!next || !next.id) return false;
+    if ($('#termShell')?.dataset?.termTask !== next.id) return false;
+    if (getTaskStreamView(next) !== 'term') return false;
+    if (next.st !== 'running' && next.st !== 'queued') return false;
+    if (next.activeCheckpoint || next.conflictPaused) return false;
+    if (prev) {
+      if (prev.st === 'inbox' || prev.st === 'archived' || prev.st === 'done' || prev.st === 'cancelled' || prev.st === 'failed' || prev.st === 'shelved') {
+        return false;
+      }
+      if (Boolean(prev.sourceChanged) !== Boolean(next.sourceChanged) || String(prev.sourceUpdateMsg || '') !== String(next.sourceUpdateMsg || '')) {
+        return false;
+      }
+      if (Boolean(prev.activeCheckpoint) !== Boolean(next.activeCheckpoint) || Boolean(prev.conflictPaused) !== Boolean(next.conflictPaused)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function isEditingControlStaleForTask(t) {
@@ -4043,8 +4086,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         && document.activeElement?.id === 'termCmdInput'
         && merged.st !== 'inbox' && merged.st !== 'archived' && merged.st !== 'done' && merged.st !== 'cancelled'
       );
+      const canPatchTermSmooth = canReuseLiveTermShellOnTransition(prev, merged) && !releaseChanged;
       if (opts.metaOnly && !statusChanged && patchInspectorMetaInPlace(merged)) {
         // Zero-reflow surgical inspector patch (<0.2ms, skips full #mainStage Markdown rebuild!)
+      } else if (canPatchTermSmooth) {
+        // Zero-jitter in-place transition (e.g. review/paused -> queued -> running):
+        // keep #termShell & #termScreenBody mounted without tearing down #mainStage.innerHTML!
+        syncFocusStatusChromeInPlace(merged);
+        if ($('#termScreenBody')) {
+          syncFocusTerminalInPlace(merged, false);
+          syncFocusInspectorFilesInPlace(merged);
+        }
+        window.StarHelmSmart?.patchReleasePipelineTaskBarInPlace?.(merged);
+        const view = getTaskStreamView(merged);
+        ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(merged)}`;
+        ui.lastFocusTaskId = merged.id;
+        ui.lastFocusTaskSt = merged.st;
       } else if (statusChanged && (keepLiveTermInput || (isInlineTextEditing() && !isEditingControlStaleForTask(merged)))) {
         syncFocusStatusChromeInPlace(merged);
         refreshQueueTraysForTask(merged.id, false);
@@ -5508,7 +5565,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const nextFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
       const focusStatusChanged = Boolean(cur && ui.lastFocusTaskId === cur.id && ui.lastFocusTaskSt && ui.lastFocusTaskSt !== cur.st);
       if (!effIncremental || nextFocusSig !== ui.lastFocusSig) {
-        if (effIncremental && isInlineTextEditing() && !(focusStatusChanged && isEditingControlStaleForTask(cur))) {
+        const canPatchLiveSmooth = Boolean(
+          effIncremental
+          && cur
+          && ui.lastFocusTaskId === cur.id
+          && canReuseLiveTermShellOnTransition({
+            st: ui.lastFocusTaskSt || cur.st,
+            sourceChanged: Boolean(cur.sourceChanged),
+            sourceUpdateMsg: cur.sourceUpdateMsg || '',
+            activeCheckpoint: Boolean(document.querySelector('#mainStage .cp-dock')),
+            conflictPaused: Boolean(document.querySelector('#mainStage .banner-strip.is-danger')),
+          }, cur)
+        );
+        if (canPatchLiveSmooth) {
+          syncFocusStatusChromeInPlace(cur);
+          if ($('#termScreenBody')) {
+            syncFocusTerminalInPlace(cur, false);
+            syncFocusInspectorFilesInPlace(cur);
+          }
+          window.StarHelmSmart?.patchReleasePipelineTaskBarInPlace?.(cur);
+          ui.lastFocusSig = nextFocusSig;
+          ui.lastFocusTaskId = cur.id;
+          ui.lastFocusTaskSt = cur.st;
+        } else if (effIncremental && isInlineTextEditing() && !(focusStatusChanged && isEditingControlStaleForTask(cur))) {
           if (focusStatusChanged) syncFocusStatusChromeInPlace(cur);
           if (cur) refreshQueueTraysForTask(cur.id, false);
           ui.deferredRenderAll = true;
@@ -10807,7 +10886,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         .replace(/(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)+\s*$/i, '')
         .trim();
       const isBrailleSpinnerLine = tr => /^[\u2800-\u28FF]\s+\S/.test(tr) && !/\b\d+\/\d+\s+steps\s*·/i.test(tr);
-      const isEphemeralSpinnerBody = body => /^(?:running command|running commands|running|thinking|working|generating|loading|streaming|executing command|executing|editing files|reading files|searching|calling tool)(?:\.{2,}|…)?$/i.test(stripElapsedTimer(body));
+      const isChoppedMcpFrag = s => /^(?:calling mcp tool\.{0,3}|calling mcp tool…|calling mc|calling mcp|calling mcp t|calling mcp to|calling mcp too|cp too|cp tool|mcp to|mcp too|mcp tool|ling m|ling mc|ling mcp|tool\.{1,3}|ool\.{1,3}|ol\.{1,3})$/i.test(String(s || '').trim());
+      const isEphemeralSpinnerBody = body => {
+        const clean = stripElapsedTimer(body);
+        if (/^(?:running command|running commands|running|thinking|working|generating|loading|streaming|executing command|executing|editing files|reading file|reading files|searching|calling tool|calling mcp tool|calling mcp tools|exploring)(?:\.{2,}|…)?$/i.test(clean)) return true;
+        if (/^reading files?\.{2,}/i.test(clean)) return true;
+        return isChoppedMcpFrag(clean);
+      };
       const isThoughtFinalLine = tr => /^[●○▸▾]\s+Thought\s+for\b/i.test(tr);
       const isActiveRunningCmdLine = tr => /^[●○]\s+Running\s*\(/i.test(tr);
       const isFinalRanCmdLine = tr => /^[●○]\s+Ran(?:\s*\(|\s+\d+\s+commands?\b)/i.test(tr);
@@ -11106,6 +11191,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (tr) prevWasMore = false;
         if (k < lastNonBlankIdx && isBrailleSpinnerLine(tr) && isEphemeralSpinnerBody(tr.slice(1).trim())) {
           continue;
+        }
+        if (k < lastNonBlankIdx && /^[●○]\s+\S/.test(tr) && isChoppedMcpFrag(stripElapsedTimer(tr.slice(1).trim()))) {
+          continue;
+        }
+        if (tr === '●' || tr === '○' || isChoppedMcpFrag(tr)) {
+          let nearSpinner = false;
+          for (let d = -3; d <= 3; d++) {
+            if (d === 0) continue;
+            const nb = stripAnsiPlain(deduped[k + d] || '').trim();
+            if (nb && (isBrailleSpinnerLine(nb) || /^[●○]\s+(?:Calling|Called|Exploring)/i.test(nb) || isChoppedMcpFrag(nb))) {
+              nearSpinner = true;
+              break;
+            }
+          }
+          if (nearSpinner) continue;
         }
         // Self-heal already-persisted legacy indent-drift duplicate prose lines (e.g. 0-space transcript line + 2-space TUI line)
         if (tr.length >= 12 && !/^[>❯│║┌╭└╰├┼─━═|•*\-+]\s?/.test(tr) && !/^\d+\.\s/.test(tr)) {
@@ -14994,9 +15094,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <dl class="kv-table">
           ${fullFields.map(f => {
             const isDesc = f.k === '描述' || f.k === '说明' || f.k === '需求描述';
-            return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd class="${isDesc ? 'kv-inline-dd md-prose' : 'md-prose'}"${isDesc ? ` data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
+            const isLongDoc = isDesc || (String(f.v || '').includes('\n') && String(f.v || '').length > 100);
+            return `<div class="kv-tr${isLongDoc ? ' is-doc-row' : ''}"><dt>${esc(f.k)}</dt><dd class="${isDesc ? 'kv-inline-dd kv-doc-dd md-prose' : (isLongDoc ? 'kv-doc-dd md-prose' : 'md-prose')}"${isDesc ? ` data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
           }).join('')}
-          ${showFullProgress ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
+          ${showFullProgress ? `<div class="kv-tr${String(t.latestProgress || '').includes('\n') || String(t.latestProgress || '').length > 100 ? ' is-doc-row' : ''}"><dt>最新进展</dt><dd class="${String(t.latestProgress || '').includes('\n') || String(t.latestProgress || '').length > 100 ? 'kv-doc-dd md-prose' : 'md-prose'}">${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
           <div class="kv-tr"><dt>派发补充/备注</dt><dd class="kv-inline-dd ${hasNotes ? '' : 'is-empty-hint'}" data-inline-edit="extraNotes" data-inline-task="${esc(t.id)}" title="双击直接编辑本地备注">${hasNotes ? renderMarkdown(t.extraNotes, t.id) : '双击添加本地备注…'}</dd></div>
           ${subs.length ? `<div class="kv-tr"><dt>打包子任务 (${subs.length})</dt><dd><ol class="insp-req-sublist">${subs.map(s => `<li>${esc(s.title || s.taskId || '')}${s.done ? '（已完成）' : ''}</li>`).join('')}</ol></dd></div>` : ''}
         </dl>
@@ -15577,9 +15678,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <dl class="kv-table">
                     ${displayFields.map(f => {
                       const isDesc = f.k === '描述' || f.k === '说明';
-                      return `<div class="kv-tr"><dt>${esc(f.k)}</dt><dd class="${isDesc ? 'kv-inline-dd md-prose' : 'md-prose'}"${isDesc ? ` data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
+                      const isLongDoc = isDesc || (String(f.v || '').includes('\n') && String(f.v || '').length > 100);
+                      return `<div class="kv-tr${isLongDoc ? ' is-doc-row' : ''}"><dt>${esc(f.k)}</dt><dd class="${isDesc ? 'kv-inline-dd kv-doc-dd md-prose' : (isLongDoc ? 'kv-doc-dd md-prose' : 'md-prose')}"${isDesc ? ` data-inline-edit="description" data-inline-task="${esc(t.id)}" title="双击直接编辑描述"` : ''}>${renderMarkdown(f.v, t.id)}</dd></div>`;
                     }).join('')}
-                    ${(t.latestProgress && !isLatestProgressCoveredByComments(t)) ? `<div class="kv-tr"><dt>最新进展</dt><dd>${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
+                    ${(t.latestProgress && !isLatestProgressCoveredByComments(t)) ? `<div class="kv-tr${String(t.latestProgress || '').includes('\n') || String(t.latestProgress || '').length > 100 ? ' is-doc-row' : ''}"><dt>最新进展</dt><dd class="${String(t.latestProgress || '').includes('\n') || String(t.latestProgress || '').length > 100 ? 'kv-doc-dd md-prose' : 'md-prose'}">${renderMarkdown(t.latestProgress, t.id)}</dd></div>` : ''}
                     <div class="kv-tr"><dt>本地备注</dt><dd class="kv-inline-dd ${t.extraNotes ? '' : 'is-empty-hint'}" data-inline-edit="extraNotes" data-inline-task="${esc(t.id)}" title="双击直接编辑本地备注">${t.extraNotes ? renderMarkdown(t.extraNotes, t.id) : '双击添加本地备注…'}</dd></div>
                   </dl>
                 </div>

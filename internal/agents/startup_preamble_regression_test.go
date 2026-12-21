@@ -77,3 +77,71 @@ func TestCleanOrcaStartupPreamble_ANSIDupWrappedPromptAndSandwichedPartialLogo(t
 		t.Fatalf("MergeOrcaScreenHistory prefix path leaked logo:\n%s", mergedPrefix)
 	}
 }
+
+func TestCleanOrcaStartupPreambleStripsManualResumePickerScrollback(t *testing.T) {
+	screen := strings.Join([]string{
+		"   ▄▀▀▄   Antigravity CLI 1.6.1",
+		"          fzx1623447144@gmail.com",
+		"> /",
+		"> /add-dir  Add a directory to the workspace",
+		"  /resumeBrowse and resume past conversations",
+		"  ↓ 80 more",
+		"> /resu",
+		"Conversations",
+		"↑/↓ Navigate  ←/→ Page  enter Select  f2 Rename  f4 Delete",
+		"Conversations (loading...)",
+		"> 星舵主干代码更新   mywork   1350 steps   just now",
+		"OONA云侧提测跟踪表同步   auto_tsk_9e3c4...   60 steps   28m ago",
+		"Conversations",
+		"Search: 融合",
+		"> Oona Design Assets and Data Protocol   504 steps   just now",
+		"",
+		"> 帮我梳理 Oona 设计资产融合方案",
+		"● Explored 4 files (DesignAssetService.java, ...)",
+		"已完成协议对齐。",
+	}, "\n")
+	cleaned := CleanOrcaStartupPreamble(screen)
+	for _, noise := range []string{"/add-dir", "/resu", "Conversations", "Search: 融合", "OONA云侧提测跟踪表同步"} {
+		if strings.Contains(cleaned, noise) {
+			t.Fatalf("expected manual /resume picker noise %q stripped, got:\n%s", noise, cleaned)
+		}
+	}
+	if !strings.Contains(cleaned, "帮我梳理 Oona 设计资产融合方案") || !strings.Contains(cleaned, "已完成协议对齐") {
+		t.Fatalf("expected real resumed conversation preserved, got:\n%s", cleaned)
+	}
+}
+
+func TestStripOrcaTransientStreamingLinesStripsCallingMCPRedrawGarbage(t *testing.T) {
+	lines := []string{
+		"● Called 1 MCP tool (starhelm/adopt_session)",
+		"●",
+		"⣿ Calling MCP tool...",
+		"  CP too",
+		"○ Calling MCP tool...",
+		"○",
+		"⣿ Calling MCP tool",
+		"  tool.",
+		"⣿ tool.",
+		"tool..",
+		"⣿ ol..",
+		"ool...",
+		"● ol..",
+		"●",
+		"⣿ Calling MCP tool... 1s",
+		"  ling M",
+		"⣿ Calling MC",
+		"⣿ Calling MCP",
+		"⣿ Calling MCP t",
+		"  MCP to",
+		"⣿ Reading file...总体设计 同级), 并逐篇核验内容已完整保存。o expand)",
+		"经三轮核对，全篇事实数据均已准确一致。",
+	}
+	cleanedLines := stripOrcaTransientStreamingLines(lines)
+	cleaned := strings.Join(cleanedLines, "\n")
+	if len(cleanedLines) != 2 {
+		t.Fatalf("expected exactly 2 clean lines preserved, got %d:\n%s", len(cleanedLines), cleaned)
+	}
+	if !strings.Contains(cleanedLines[0], "Called 1 MCP tool") || !strings.Contains(cleanedLines[1], "经三轮核对") {
+		t.Fatalf("expected real tool summary and prose preserved, got:\n%s", cleaned)
+	}
+}

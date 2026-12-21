@@ -373,8 +373,26 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "sync_desktop_session",
-			Description: "立即向 Orca / T3 Code 桌面端同步指定任务的最新状态与终端画面。",
+			Description: "立即向 Orca / T3 Code / 外部 CLI 会话同步指定任务的最新状态与终端画面。",
 			InputSchema: objSchema(map[string]any{"taskId": map[string]any{"type": "string"}}, []string{"taskId"}),
+		},
+		{
+			Name:        "adopt_session",
+			Description: "将当前非星舵创建的外部智能体会话（Orca 手动开的终端、独立 CLI 如 Antigravity/Claude Code/Codex/Cursor 或其他桌面/IDE 客户端）一键纳管到星舵：快速创建任务（或关联到已有任务/单号）并将当前会话挂载为执行会话，不重启不打断当前对话，自动同步会话输出与当前工作区代码改动，支持星舵桌面端/手机端查看、验收工作台与独立复审。",
+			InputSchema: objSchema(map[string]any{
+				"taskId":                 map[string]any{"type": "string", "description": "可选：关联到星舵中已有任务的 ID 或外部单号（如 tsk_xxx / WTFP-1987）；留空则自动新建本地任务"},
+				"title":                  map[string]any{"type": "string", "description": "新建任务标题（关联已有任务时可省略）"},
+				"description":            map[string]any{"type": "string", "description": "可选：任务需求描述或当前排查/开发背景"},
+				"priority":               map[string]any{"type": "string", "description": "可选：优先级 P0/P1/P2/P3，默认 P2"},
+				"repoPath":               map[string]any{"type": "string", "description": "可选：当前会话所在代码仓库或工作目录；留空时自动从调用方工作目录识别"},
+				"engine":                 map[string]any{"type": "string", "description": "可选：当前智能体类型提示，如 orca / agy / claude / codex / cursor / t3code / external；留空自动检测"},
+				"sessionId":              map[string]any{"type": "string", "description": "可选：当前外部会话的 conversationId / sessionId / Orca 终端句柄；留空自动从环境与本地记录探测"},
+				"transcriptPath":         map[string]any{"type": "string", "description": "可选：本地对话记录 JSONL 路径，提供后立即挂载实时输出追踪"},
+				"orcaPaneKey":            map[string]any{"type": "string", "description": "可选：Orca 面板键，留空时 MCP 自动从 ORCA_PANE_KEY 环境变量读取"},
+				"summary":                map[string]any{"type": "string", "description": "可选：当前已聊进展或阶段结论摘要，立即展示在任务卡片与成果速览中"},
+				"status":                 map[string]any{"type": "string", "description": "可选：初始状态 running（默认，执行中）或 review（已完成待验收）"},
+				"includeExistingChanges": map[string]any{"type": "boolean", "description": "可选：是否将当前工作区已有未提交改动直接纳入任务改动清单，默认 true"},
+			}, nil),
 		},
 		{
 			Name:        "append_subtasks",
@@ -1721,6 +1739,34 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		return s.proxyAction(ctx, "withdrawQueued", args)
 	case "sync_desktop_session":
 		return s.proxyAction(ctx, "syncDesktopSession", args)
+	case "adopt_session":
+		var payload map[string]any
+		if len(bytes.TrimSpace(args)) > 0 {
+			if err := json.Unmarshal(args, &payload); err != nil {
+				return nil, err
+			}
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		envCtx := detectCallerSessionContext()
+		if _, ok := payload["callerCwd"]; !ok && envCtx.Cwd != "" {
+			payload["callerCwd"] = envCtx.Cwd
+		}
+		if v, _ := payload["orcaPaneKey"].(string); strings.TrimSpace(v) == "" && envCtx.OrcaPane != "" {
+			payload["orcaPaneKey"] = envCtx.OrcaPane
+		}
+		if _, ok := payload["callerEnvEngine"]; !ok && envCtx.Engine != "" {
+			payload["callerEnvEngine"] = envCtx.Engine
+		}
+		if _, ok := payload["callerEnvSessionId"]; !ok && envCtx.SessionID != "" {
+			payload["callerEnvSessionId"] = envCtx.SessionID
+		}
+		enriched, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		return s.proxyAction(ctx, "adoptExternalSession", enriched)
 	case "append_subtasks":
 		return s.proxyAction(ctx, "appendSubtasks", args)
 	case "remove_subtask":

@@ -339,13 +339,32 @@ type DualRunResolution struct {
 }
 
 // ResolveDualRunConflict inspects active TaskRunProjections for a single sync_key.
-// If >=2 hosts concurrently ran the same task while offline, the earliest HLC wins and all later runs
-// are returned as Losers (to be paused with Git Push & external writeback locked).
+// If >=2 DISTINCT hosts concurrently ran the same task while offline, the earliest HLC wins and all later
+// distinct hosts' runs are returned as Losers (to be paused with Git Push & external writeback locked).
+// Multiple active rows from the SAME OwnerHostID (e.g., an abrupt restart/upgrade leaving a <90s zombie
+// row from the previous process alongside the freshly reattached run) are collapsed to that host's newest
+// run and NEVER trigger a self-conflict.
 func ResolveDualRunConflict(runs []domain.TaskRunProjection, now time.Time, activeWindow time.Duration) DualRunResolution {
 	if activeWindow <= 0 {
 		activeWindow = 90 * time.Second
 	}
-	active := make([]domain.TaskRunProjection, 0, len(runs))
+	byHost := make(map[string]domain.TaskRunProjection, len(runs))
+	hostOrder := make([]string, 0, len(runs))
+	isNewerRun := func(cand, cur domain.TaskRunProjection) bool {
+		if (cand.HLC != "") != (cur.HLC != "") {
+			return cand.HLC != ""
+		}
+		if cand.HLC != cur.HLC {
+			return cand.HLC > cur.HLC
+		}
+		if !cand.UpdatedAt.Equal(cur.UpdatedAt) {
+			return cand.UpdatedAt.After(cur.UpdatedAt)
+		}
+		if !cand.HeartbeatAt.Equal(cur.HeartbeatAt) {
+			return cand.HeartbeatAt.After(cur.HeartbeatAt)
+		}
+		return cand.RunID > cur.RunID
+	}
 	for _, r := range runs {
 		if r.Status != domain.StatusRunning && r.Status != domain.StatusNeedsMe {
 			continue
@@ -356,7 +375,20 @@ func ResolveDualRunConflict(runs []domain.TaskRunProjection, now time.Time, acti
 		if !r.HeartbeatAt.IsZero() && now.Sub(r.HeartbeatAt) > activeWindow {
 			continue
 		}
-		active = append(active, r)
+		hostKey := strings.TrimSpace(r.OwnerHostID)
+		if hostKey == "" {
+			hostKey = "anon:" + strings.TrimSpace(r.RunID)
+		}
+		if prev, exists := byHost[hostKey]; !exists {
+			byHost[hostKey] = r
+			hostOrder = append(hostOrder, hostKey)
+		} else if isNewerRun(r, prev) {
+			byHost[hostKey] = r
+		}
+	}
+	active := make([]domain.TaskRunProjection, 0, len(hostOrder))
+	for _, hk := range hostOrder {
+		active = append(active, byHost[hk])
 	}
 	if len(active) <= 1 {
 		res := DualRunResolution{}
@@ -365,8 +397,8 @@ func ResolveDualRunConflict(runs []domain.TaskRunProjection, now time.Time, acti
 		}
 		return res
 	}
-	// Deterministic strict weak ordering: non-empty HLC precedes empty HLC; earliest HLC wins;
-	// tie-break by UpdatedAt, OwnerHostID, then RunID.
+	// Deterministic strict weak ordering across distinct hosts: non-empty HLC precedes empty HLC;
+	// earliest HLC wins; tie-break by UpdatedAt, OwnerHostID, then RunID.
 	sort.Slice(active, func(i, j int) bool {
 		hi, hj := active[i].HLC, active[j].HLC
 		if (hi != "") != (hj != "") {

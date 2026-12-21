@@ -5618,17 +5618,45 @@ func (e *Engine) checkDualRunConflicts(ctx context.Context) {
 		byTask[r.SyncKey] = append(byTask[r.SyncKey], r)
 	}
 	now := e.nowFn().UTC()
+	selfID := e.SelfHostID()
 	for _, list := range byTask {
 		if len(list) <= 1 {
 			continue
 		}
+		// Retire superseded zombie runs from our own host (e.g., left behind by an abrupt restart <90s ago)
+		// so they cannot pollute TaskRun projections or masquerade as concurrent executions.
+		var newestSelf *domain.TaskRunProjection
+		selfCount := 0
+		for i := range list {
+			r := &list[i]
+			if r.OwnerHostID != selfID || (r.Status != domain.StatusRunning && r.Status != domain.StatusNeedsMe) || r.ConflictPaused {
+				continue
+			}
+			selfCount++
+			if newestSelf == nil || r.HLC > newestSelf.HLC || (r.HLC == newestSelf.HLC && r.UpdatedAt.After(newestSelf.UpdatedAt)) {
+				newestSelf = r
+			}
+		}
+		if selfCount > 1 && newestSelf != nil {
+			for _, r := range list {
+				if r.OwnerHostID == selfID && r.RunID != newestSelf.RunID &&
+					(r.Status == domain.StatusRunning || r.Status == domain.StatusNeedsMe) && !r.ConflictPaused {
+					stale := r
+					stale.Status = domain.StatusPaused
+					stale.Phase = "已被新会话接替"
+					stale.UpdatedAt = now
+					_ = e.store.UpsertTaskRun(ctx, stale)
+				}
+			}
+		}
+
 		res := ResolveDualRunConflict(list, now, 90*time.Second)
-		if !res.HasConflict {
+		if !res.HasConflict || res.Winner.OwnerHostID == selfID {
 			continue
 		}
 		hadSelfLoser := false
 		for _, loser := range res.Losers {
-			if loser.OwnerHostID == e.SelfHostID() {
+			if loser.OwnerHostID == selfID {
 				loser.ConflictPaused = true
 				loser.Status = domain.StatusPaused
 				loser.Phase = "离线双开冲突已暂停（禁止推送/回写）"

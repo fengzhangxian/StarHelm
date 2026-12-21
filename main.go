@@ -220,6 +220,9 @@ func run(args []string) error {
 		ConnectEnabledProvider: connMgr.IsEnabled,
 		OnDualRunConflict: func(cCtx context.Context, res synceng.DualRunResolution) {
 			selfID := syncEng.SelfHostID()
+			if res.Winner.OwnerHostID == selfID {
+				return
+			}
 			for _, loser := range res.Losers {
 				if loser.OwnerHostID == selfID && loser.RunID != "" {
 					sched.PauseTaskForSyncConflict(cCtx, loser.RunID, res.Winner.OwnerHostName)

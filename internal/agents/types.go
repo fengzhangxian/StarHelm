@@ -23,9 +23,10 @@ type RunSpec struct {
 	ResumeSessionID   string
 	OrcaPaneKey          string // durable Orca tabId:leafId surviving Orca restart & PC reboot
 	OrcaSessionID        string // durable Orca session UUID
-	OrcaWorktreeID       string // durable Orca worktree/folder selector
-	OrcaResumeCmd        string // underlying agent CLI resume command (e.g. agy --conversation "...")
-	SubAgent             string // explicit internal agent/provider id (Orca --agent or T3 Code --provider)
+	OrcaWorktreeID         string // durable Orca worktree/folder selector
+	OrcaResumeCmd          string // underlying agent CLI resume command (e.g. agy --conversation "...")
+	ExternalTranscriptPath string // optional known local JSONL transcript path for SSOT rendering
+	SubAgent               string // explicit internal agent/provider id (Orca --agent or T3 Code --provider)
 	SubAgentDefaultModel string // fallback model slug when T3 Code --provider requires an explicit --model
 	PermissionMode       domain.PermissionMode
 	Model             string // optional CLI --model slug/alias
@@ -99,17 +100,19 @@ type OrcaRecoveryRequest struct {
 	WorkspacePath          string
 	OrcaPaneKey            string
 	OrcaSessionID          string
-	OrcaWorktreeID         string
-	OrcaResumeCmd          string
-	PermissionMode         domain.PermissionMode
-	Sandbox                string
-	AllowReopen            bool
-	BypassCache            bool
-	ExactOnly              bool            // true for CloseDesktopSession: never fuzzy-match Stage 1c (prevents closing unrelated tabs!)
-	TryAcquireReopen       func() bool     // optional gate called ONLY right before Stage-2 reopen (never burns cooldown for live sessions)
-	SkipFullScreenIfActive bool            // fast startup path: reuse agent-list cache and avoid slow 4-page full-screen scrollback reads
-	SkipScreenIfIdle       bool            // fast startup path for already-StatusReview tasks: skip screen read when agent is still idle/done
-	UsedHandles            map[string]bool // handles owned by other active tasks
+	OrcaWorktreeID           string
+	OrcaResumeCmd            string
+	ExternalTranscriptPath   string
+	PermissionMode           domain.PermissionMode
+	Sandbox                  string
+	AllowReopen              bool
+	BypassCache              bool
+	ExactOnly                bool            // true for CloseDesktopSession: never fuzzy-match Stage 1c (prevents closing unrelated tabs!)
+	TryAcquireReopen         func() bool     // optional gate called ONLY right before Stage-2 reopen (never burns cooldown for live sessions)
+	SkipFullScreenIfActive   bool            // fast startup path: reuse agent-list cache and avoid slow 4-page full-screen scrollback reads
+	SkipScreenIfIdle         bool            // fast startup path for already-StatusReview tasks: skip screen read when agent is still idle/done
+	CheckInterruptedOnActive bool            // verify paused tasks against live viewport before trusting stale cached "working"/"waiting"
+	UsedHandles              map[string]bool // handles owned by other active tasks
 	ExcludeHandles         map[string]bool // exited/broken handles that must NOT be re-matched by Stage 0/1/recent-reopen
 }
 
