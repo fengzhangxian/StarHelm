@@ -19,7 +19,16 @@ export {
 };
 
 export const CHANNEL_ALERTS = 'starhelm_alerts_v1';
+export const CHANNEL_ALERTS_SOUND_ONLY = 'starhelm_alerts_sound_only_v1';
+export const CHANNEL_ALERTS_VIBE_ONLY = 'starhelm_alerts_vibe_only_v1';
 export const CHANNEL_SILENT = 'starhelm_silent_v1';
+
+export function selectAndroidAlertChannelId(playSound: boolean, playVibe: boolean): string {
+  if (playSound && playVibe) return CHANNEL_ALERTS;
+  if (playSound) return CHANNEL_ALERTS_SOUND_ONLY;
+  if (playVibe) return CHANNEL_ALERTS_VIBE_ONLY;
+  return CHANNEL_SILENT;
+}
 
 let channelsReady = false;
 
@@ -137,6 +146,23 @@ export async function ensureNotificationChannels(): Promise<void> {
       lightColor: '#7A9BFF',
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
     });
+    await Notifications.setNotificationChannelAsync(CHANNEL_ALERTS_SOUND_ONLY, {
+      name: '星舵提醒（仅声音）',
+      importance: Notifications.AndroidImportance.MAX,
+      sound: 'default',
+      enableVibrate: false,
+      lightColor: '#7A9BFF',
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+    });
+    await Notifications.setNotificationChannelAsync(CHANNEL_ALERTS_VIBE_ONLY, {
+      name: '星舵提醒（仅震动）',
+      importance: Notifications.AndroidImportance.MAX,
+      sound: null,
+      enableVibrate: true,
+      vibrationPattern: [0, 180, 90, 220],
+      lightColor: '#7A9BFF',
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+    });
     await Notifications.setNotificationChannelAsync(CHANNEL_SILENT, {
       name: '星舵静音通知',
       importance: Notifications.AndroidImportance.DEFAULT,
@@ -181,8 +207,7 @@ export async function triggerLocalAlertNotification(params: {
   ignoreDnd?: boolean;
 }): Promise<boolean> {
   const platformOS = getPlatformOS();
-  const Notifications = getNotificationsModule();
-  if (platformOS === 'web' || !Notifications) return false;
+  if (platformOS === 'web') return false;
   const { title, body, prefs, data, urgent = false, ignoreDnd = false } = params;
   if (!ignoreDnd && isInDndWindow(prefs.dndStart, prefs.dndEnd)) {
     return false;
@@ -190,17 +215,18 @@ export async function triggerLocalAlertNotification(params: {
 
   const playSound = prefs.soundEnabled !== false;
   const playVibe = prefs.vibrateEnabled !== false;
-
-  if (playVibe) {
+  const triggerHapticFallback = () => {
+    if (!playVibe) return;
     const Haptics = getHapticsModule();
     Haptics?.notificationAsync(
       urgent ? Haptics.NotificationFeedbackType.Warning : Haptics.NotificationFeedbackType.Success,
     ).catch(() => {});
-    if (platformOS === 'android') {
-      try {
-        getReactNative()?.Vibration?.vibrate(urgent ? [0, 140, 80, 180] : 110);
-      } catch {}
-    }
+  };
+
+  const Notifications = getNotificationsModule();
+  if (!Notifications) {
+    triggerHapticFallback();
+    return false;
   }
 
   try {
@@ -211,7 +237,10 @@ export async function triggerLocalAlertNotification(params: {
       const req = await Notifications.requestPermissionsAsync();
       status = req.status;
     }
-    if (status !== 'granted') return false;
+    if (status !== 'granted') {
+      triggerHapticFallback();
+      return false;
+    }
 
     await Notifications.scheduleNotificationAsync({
       content: {
@@ -225,11 +254,15 @@ export async function triggerLocalAlertNotification(params: {
       },
       trigger:
         platformOS === 'android'
-          ? { channelId: playSound ? CHANNEL_ALERTS : CHANNEL_SILENT }
+          ? { channelId: selectAndroidAlertChannelId(playSound, playVibe) }
           : null,
     });
+    if (platformOS !== 'android') {
+      triggerHapticFallback();
+    }
     return true;
   } catch {
+    triggerHapticFallback();
     return false;
   }
 }
@@ -338,7 +371,9 @@ export function subscribePushDeepLinks(
 ): () => void {
   const Notifications = getNotificationsModule();
   if (getPlatformOS() === 'web' || !Notifications) return () => {};
+  let disposed = false;
   const handleResp = (resp: ExpoNotifications.NotificationResponse | null | undefined) => {
+    if (disposed) return;
     if (!resp) return;
     const id = String(resp.notification.request.identifier || '');
     if (id && id === lastHandledNotificationId) return;
@@ -362,5 +397,8 @@ export function subscribePushDeepLinks(
   };
   void Notifications.getLastNotificationResponseAsync().then(handleResp).catch(() => {});
   const sub = Notifications.addNotificationResponseReceivedListener(handleResp);
-  return () => sub.remove();
+  return () => {
+    disposed = true;
+    sub.remove();
+  };
 }

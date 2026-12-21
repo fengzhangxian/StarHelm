@@ -534,7 +534,7 @@ func TestOrcaPaneAlreadyLiveFallback(t *testing.T) {
 		Effort:         "high",
 		PermissionMode: domain.PermReadOnly,
 	})
-	for _, want := range []string{"codex", "-m gpt-5.4", `model_reasoning_effort="high"`, "-s read-only"} {
+	for _, want := range []string{"codex", "-m gpt-5.4", quoteOrcaShellArg(`model_reasoning_effort="high"`), "-s read-only"} {
 		if !strings.Contains(codexCmd, want) {
 			t.Fatalf("expected codex fallback command to contain %q, got %q", want, codexCmd)
 		}

@@ -198,6 +198,7 @@
     recentAppendedSubIds: new Set(),
     composerStaged: {}, // taskId -> [{ name, mimeType, dataBase64, previewUrl }]
     newLocalStaged: [], // [{ name, mimeType, dataBase64?, previewUrl?, localPath?, isImage? }]
+    _newLocalOpenSeq: 0,
     cpModalTaskId: '',
     cpSelectedOpts: [],
     cpStaged: [],
@@ -374,6 +375,7 @@
   }
   function closeModalLayer(el) {
     if (!el) return;
+    if (el.id === 'newLocalModal') ui._newLocalOpenSeq = (ui._newLocalOpenSeq || 0) + 1;
     if (activeModalOp && activeModalOp.layer === el) finishActiveModalOp(false);
     const prevFocus = modalPrevFocus.get(el);
     modalPrevFocus.delete(el);
@@ -22433,6 +22435,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'btnNewLocal' || id === 'btnEmptyNew') {
+      ui._newLocalOpenSeq = (ui._newLocalOpenSeq || 0) + 1;
       $('#nlTitle').value = '';
       $('#nlDesc').value = '';
       ui.newLocalStaged = [];
@@ -22460,6 +22463,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnNlPickFiles') { $('#nlFilePicker')?.click(); return; }
     if (id === 'btnEtPickFiles') { $('#etFilePicker')?.click(); return; }
     if (id === 'closeNewLocal' || id === 'cancelNewLocal') {
+      ui._newLocalOpenSeq = (ui._newLocalOpenSeq || 0) + 1;
       ui.newLocalStaged = [];
       updateNewLocalStagedInPlace();
       closeTermSlashMenu();
@@ -22469,6 +22473,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'confirmNewLocal') {
       await runGuardedAction('createLocalTask', $('#confirmNewLocal'), async () => {
         try {
+          const openSeq = ui._newLocalOpenSeq || 0;
           const target = $('#nlTarget')?.value || 'local';
           const staged = Array.isArray(ui.newLocalStaged) ? [...ui.newLocalStaged] : [];
           const attachments = staged
@@ -22488,10 +22493,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             attachments,
             filePaths,
           });
-          ui.newLocalStaged = [];
-          updateNewLocalStagedInPlace();
-          closeTermSlashMenu();
-          closeModalLayer($('#newLocalModal'));
+          if (openSeq === (ui._newLocalOpenSeq || 0)) {
+            ui.newLocalStaged = [];
+            updateNewLocalStagedInPlace();
+            closeTermSlashMenu();
+            closeModalLayer($('#newLocalModal'));
+          }
           const created = (snap?.tasks || []).find(x => !prevIds.has(x.id));
           if (created && ui.activePanel === 'tasks') ui.selectedId = created.id;
           setSnapshot(snap);
@@ -29010,7 +29017,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       hydrateInlineImages(host);
     }
     const btn = $('#confirmNewLocal');
-    if (btn && !btn.disabled) {
+    if (btn && !btn.classList.contains('is-loading')) {
       const n = (ui.newLocalStaged || []).length;
       btn.textContent = n ? `创建并附带 ${n} 个附件` : '创建并加入待派发';
     }
@@ -30802,7 +30809,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
-    if (!topModal && e.key === 'Enter' && !e.shiftKey && !e.altKey && e.target.id === 'cpAnswerInput' && !e.isComposing && e.keyCode !== 229) {
+    if (!topModal && e.key === 'Enter' && !e.shiftKey && !e.altKey && e.target.id === 'cpAnswerInput' && !isImeGuardBlocked(e)) {
       e.preventDefault();
       document.querySelector(`[data-cp-send="${CSS.escape(ui.selectedId)}"]`)?.click();
       return;
@@ -30828,7 +30835,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closeMentionMenu();
       e.preventDefault(); getActiveCommentRoot().querySelector(`[data-add-comment="${CSS.escape(ui.selectedId)}"]`)?.click(); return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isImeGuardBlocked(e)) {
       const topModal = getTopOpenModal();
       if (topModal) {
         const ctrlEnterMap = {
@@ -30973,6 +30980,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         if (topModal.id === 'newLocalModal') {
           e.preventDefault();
+          ui._newLocalOpenSeq = (ui._newLocalOpenSeq || 0) + 1;
           ui.newLocalStaged = [];
           updateNewLocalStagedInPlace();
           closeTermSlashMenu();

@@ -11,11 +11,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"starhelm/internal/sysutil"
 )
 
 func TestCompareVersions(t *testing.T) {
@@ -481,5 +485,103 @@ func TestDownloadAndInstallForVersionBypassesStaleCache(t *testing.T) {
 	}
 	if hits.Load() != 3 {
 		t.Fatalf("expected matching v0.3.0 cache to be reused (hits=3), got %d", hits.Load())
+	}
+}
+
+func TestDownloadAndInstallForVersionRejectsInvalidAssetNames(t *testing.T) {
+	var dlHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dlHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	badNames := []string{"..", "a/..", "../..", ".", "", "   "}
+	for _, bad := range badNames {
+		u := &Updater{
+			apiBaseURL: srv.URL,
+			repo:       "fengzhangxian/StarHelm",
+			currentVer: "0.1.0",
+			goos:       "windows",
+			goarch:     "amd64",
+			portable:   true,
+			cacheTTL:   60 * time.Second,
+			httpClient: srv.Client(),
+		}
+		u.storeCheckCache(CheckResult{
+			CurrentVersion: "0.1.0",
+			LatestVersion:  "0.2.0",
+			HasUpdate:      true,
+			InstallKind:    "windows_portable",
+			AssetName:      bad,
+			AssetURL:       srv.URL + "/dl/asset.zip",
+			ChecksumURL:    srv.URL + "/dl/checksums.txt",
+		})
+		_, err := u.DownloadAndInstallForVersion(context.Background(), "0.2.0", nil)
+		if err == nil || !strings.Contains(err.Error(), "非法更新文件名") {
+			t.Fatalf("AssetName=%q: expected 非法更新文件名 error, got err=%v", bad, err)
+		}
+	}
+	if dlHits.Load() != 0 {
+		t.Fatalf("expected zero download requests for invalid AssetName, got %d", dlHits.Load())
+	}
+}
+
+func TestBuildWindowsSwapCmdLineAndExecution(t *testing.T) {
+	// 1. Pure formatting checks (run on all OSes).
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "spaces_amp_parens",
+			in:   `C:\Users\R&D (1)\Temp\swap.cmd`,
+			want: `cmd.exe /d /s /c ""C:\Users\R&D (1)\Temp\swap.cmd""`,
+		},
+		{
+			name: "metachars_and_percent",
+			in:   `C:\Users\R&D (1)^a,b;c\100%Temp\swap.cmd`,
+			want: `cmd.exe /d /s /c ""C:\Users\R&D (1)^a,b;c\100%%Temp\swap.cmd""`,
+		},
+		{
+			name: "strips_crlf_and_quotes",
+			in:   "C:\\Temp\\bad\"\r\n&whoami.cmd",
+			want: `cmd.exe /d /s /c ""C:\Temp\bad&whoami.cmd""`,
+		},
+	}
+	for _, tc := range cases {
+		if got := buildWindowsSwapCmdLine(tc.in); got != tc.want {
+			t.Fatalf("%s: buildWindowsSwapCmdLine(%q) =\n  got:  %s\n  want: %s", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	// 2. Real end-to-end execution on Windows inside a directory with spaces, '&', and '()'.
+	if runtime.GOOS != "windows" {
+		return
+	}
+	specialDir := filepath.Join(t.TempDir(), "R&D (1)")
+	if err := os.MkdirAll(specialDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", specialDir, err)
+	}
+	scriptPath := filepath.Join(specialDir, "swap.cmd")
+	markerPath := filepath.Join(specialDir, "marker.txt")
+	scriptBody := "@echo off\r\necho swap-ok>\"%~dp0marker.txt\"\r\n"
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q): %v", scriptPath, err)
+	}
+
+	cmd := exec.Command("cmd.exe")
+	sysutil.HideCmdWindowNoConsole(cmd)
+	setWindowsSwapCmdLine(cmd, buildWindowsSwapCmdLine(scriptPath))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cmd.exe failed for %q: err=%v output=%q", scriptPath, err, string(out))
+	}
+	gotBytes, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("expected marker file %q to be created by swap.cmd: %v", markerPath, err)
+	}
+	if strings.TrimSpace(string(gotBytes)) != "swap-ok" {
+		t.Fatalf("unexpected marker contents: %q", string(gotBytes))
 	}
 }

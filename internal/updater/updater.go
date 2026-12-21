@@ -399,8 +399,8 @@ func (u *Updater) DownloadAndInstallForVersion(ctx context.Context, targetVersio
 	if err := os.MkdirAll(dlDir, 0o755); err != nil {
 		return ApplyResult{}, err
 	}
-	safeName := filepath.Base(chk.AssetName)
-	if safeName == "" || safeName == "." || safeName == string(filepath.Separator) {
+	safeName := filepath.Base(strings.TrimSpace(chk.AssetName))
+	if safeName == "" || safeName == "." || safeName == ".." || safeName == string(filepath.Separator) || strings.ContainsAny(safeName, "/\\") {
 		return ApplyResult{}, errors.New("非法更新文件名")
 	}
 	dstPath := filepath.Join(dlDir, safeName)
@@ -884,14 +884,30 @@ del /f /q "%%~f0" >nul 2>&1
 	)
 }
 
+func escapeWindowsCmdBatchArg(s string) string {
+	s = strings.NewReplacer("\r", "", "\n", "", `"`, "").Replace(s)
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
+// buildWindowsSwapCmdLine constructs a cmd.exe command line using /d /s /c ""path"".
+// Under /s /c, cmd.exe strips the outer pair of quotes unconditionally, leaving "path"
+// quoted so spaces and cmd metacharacters (&, (, ), ^, ,, ;) cannot break execution.
+func buildWindowsSwapCmdLine(scriptPath string) string {
+	return fmt.Sprintf(`cmd.exe /d /s /c ""%s""`, escapeWindowsCmdBatchArg(scriptPath))
+}
+
 func launchWindowsPortableSwap(pid int, exePath, newExePath string, launchArgs []string) error {
 	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("starhelm-swap-%d.cmd", pid))
+	if strings.ContainsAny(scriptPath, "\r\n\"") {
+		return errors.New("非法更新脚本路径")
+	}
 	script := buildWindowsPortableSwapScript(pid, exePath, newExePath, launchArgs)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		return err
 	}
-	cmd := exec.Command("cmd.exe", "/C", scriptPath)
+	cmd := exec.Command("cmd.exe")
 	sysutil.HideCmdWindowNoConsole(cmd)
+	setWindowsSwapCmdLine(cmd, buildWindowsSwapCmdLine(scriptPath))
 	return cmd.Start()
 }
 

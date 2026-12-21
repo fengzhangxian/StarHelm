@@ -247,10 +247,10 @@ function TaskDragGrip({
         activeRef.current = false;
         cbRef.current.onDragEnd(e.nativeEvent.pageX, e.nativeEvent.pageY);
       },
-      onPanResponderTerminate: e => {
+      onPanResponderTerminate: () => {
         if (!activeRef.current) return;
         activeRef.current = false;
-        cbRef.current.onDragEnd(e.nativeEvent.pageX, e.nativeEvent.pageY);
+        cbRef.current.onDragCancel();
       },
     }),
   ).current;

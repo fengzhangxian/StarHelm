@@ -3358,9 +3358,42 @@ func (s *Scheduler) AdviseCheckpoint(ctx context.Context, taskID string, useAI b
 	return fallback, nil
 }
 
+var (
+	crossReviewActiveMu  sync.Mutex
+	crossReviewActiveSet = make(map[string]struct{})
+)
+
+func (s *Scheduler) acquireCrossReviewGuard(tid string) (func(), bool) {
+	key := fmt.Sprintf("%p:%s", s, tid)
+	crossReviewActiveMu.Lock()
+	if _, exists := crossReviewActiveSet[key]; exists {
+		crossReviewActiveMu.Unlock()
+		return nil, false
+	}
+	crossReviewActiveSet[key] = struct{}{}
+	crossReviewActiveMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			crossReviewActiveMu.Lock()
+			delete(crossReviewActiveSet, key)
+			crossReviewActiveMu.Unlock()
+		})
+	}, true
+}
+
 // RunCrossReview performs an independent code/delivery review on a task and persists findings (#20).
 func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI bool) ([]domain.ReviewFinding, string, error) {
 	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, "", errors.New("任务不存在")
+	}
+	releaseGuard, acquired := s.acquireCrossReviewGuard(tid)
+	if !acquired {
+		return nil, "", fmt.Errorf("该任务正在交叉审查中，请稍候")
+	}
+	defer releaseGuard()
+
 	task, err := s.store.GetTask(ctx, tid)
 	if err != nil {
 		return nil, "", err
@@ -3375,14 +3408,21 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 		cur.CrossReviewStatus = "running"
 		return true, nil
 	})
-	s.emit("state:changed", nil)
 
 	finalized := false
 	defer func() {
 		if !finalized {
 			_, _ = s.store.UpdateTask(context.Background(), tid, func(cur *domain.Task) (bool, error) {
 				if cur.CrossReviewStatus == "running" {
-					cur.CrossReviewStatus = prevStatus
+					fallbackStatus := prevStatus
+					if fallbackStatus == "running" {
+						if len(cur.ReviewFindings) > 0 {
+							fallbackStatus = "issues"
+						} else {
+							fallbackStatus = ""
+						}
+					}
+					cur.CrossReviewStatus = fallbackStatus
 					return true, nil
 				}
 				return false, nil
@@ -3390,6 +3430,10 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 			s.emit("state:changed", nil)
 		}
 	}()
+	s.emit("state:changed", nil)
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 
 	// Ensure task.Files is populated (supporting multi-repo & committed diffs) before reviewing
 	if len(task.Files) == 0 && gitOpsResolveTaskWorkspace(task) != "" {

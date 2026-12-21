@@ -2183,24 +2183,28 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 		}
 	}
 
+	targetHostID, resolvedRepoPath, inheritedRepos := s.resolveReleaseFollowupTargetAndRepo(ctx, orig)
 	now := time.Now().UTC()
 	regID := "loc_" + uuid.NewString()[:8]
 	regTask := domain.Task{
-		ID:          regID,
-		SyncKey:     regSyncKey,
-		ExternalID:  regID,
-		Source:      domain.SourceLocal,
-		SourceLabel: "线上回归",
-		Title:       "线上只读回归：" + strings.TrimPrefix(orig.Title, "生产发布："),
-		Description: prompt,
-		Priority:    3,
-		RepoPath:    orig.RepoPath,
-		IsCodeTask:  false,
-		Tags:        []string{"线上回归", now.Format("01-02")},
-		Status:      domain.StatusInbox,
-		Phase:       "待派发",
+		ID:           regID,
+		SyncKey:      regSyncKey,
+		ExternalID:   regID,
+		Source:       domain.SourceLocal,
+		SourceLabel:  "线上回归",
+		Title:        "线上只读回归：" + strings.TrimPrefix(orig.Title, "生产发布："),
+		Description:  prompt,
+		Priority:     3,
+		TargetHostID: targetHostID,
+		RepoPath:     resolvedRepoPath,
+		RepoLabel:    orig.RepoLabel,
+		IsCodeTask:   false,
+		Tags:         []string{"线上回归", now.Format("01-02")},
+		Status:       domain.StatusInbox,
+		Phase:        "待派发",
 		Release: &domain.ReleaseRecord{
 			DeployMode:      "regression",
+			Repos:           inheritedRepos,
 			DeployTaskID:    orig.ID,
 			SourceTaskIDs:   append([]string(nil), orig.Release.SourceTaskIDs...),
 			Batch:           orig.Release.Batch,

@@ -101,6 +101,9 @@
     }
   }
 
+  let _smLastCompEndAt = 0;
+  let _smImeComposing = false;
+
   const S = {
     initialized: false,
     actTab: (() => { try { const v = localStorage.getItem('starhelm_pref_act_tab'); return ['all', 'checkpoint', 'source', 'automation', 'dismissed'].includes(v) ? v : 'all'; } catch { return 'all'; } })(),
@@ -7135,7 +7138,7 @@
       </div>` : '';
 
     const lessonsHtml = lessons.length ? lessons.map(l => `
-      <div style="border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px;opacity:${l.enabled ? '1' : '.58'}">
+      <div data-sm-lesson-row="${esc(l.id)}" style="border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px;opacity:${l.enabled ? '1' : '.58'}">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;flex:1;min-width:120px">
             <input type="checkbox" data-sm-lesson-toggle="${esc(l.id)}"${l.enabled ? ' checked' : ''} />
@@ -10761,34 +10764,45 @@
 
     if (t.matches('[data-sm-lesson-toggle]')) {
       const id = t.dataset.smLessonToggle;
-      const ls = (S.radarData?.lessons || []).find(l => l.id === id);
-      if (!ls) return;
-      const prev = ls.enabled;
-      ls.enabled = Boolean(t.checked);
-      try {
-        await callBackend('saveQualityLesson', {
-          id: ls.id,
-          project: ls.project || '',
-          repo: ls.repo || '',
-          title: ls.title,
-          rule: ls.rule,
-          enabled: ls.enabled,
-          evidenceCount: Number(ls.evidenceCount || 0),
-          sourceTaskIds: Array.isArray(ls.sourceTaskIds) ? ls.sourceTaskIds : [],
-        });
-        toast(ls.enabled ? '已启用该避坑规范' : '已停用该避坑规范');
-      } catch (err) {
-        ls.enabled = prev;
-        toast('更新状态失败：' + errMsg(err), 'warn');
-      }
-      const host = $('#smQualityRadar');
-      if (host) host.innerHTML = renderQualityRadarInner();
+      await runGuarded('sm:toggleLesson:' + id, t, async () => {
+        const ls = (S.radarData?.lessons || []).find(l => l.id === id);
+        if (!ls) return;
+        const prev = ls.enabled;
+        const nextEnabled = Boolean(t.checked);
+        ls.enabled = nextEnabled;
+        const applyRowState = (enabled) => {
+          const chk = t.isConnected ? t : document.querySelector(`[data-sm-lesson-toggle="${CSS.escape(id)}"]`);
+          if (chk) chk.checked = Boolean(enabled);
+          const row = chk?.closest?.('[data-sm-lesson-row]')
+            || document.querySelector(`[data-sm-lesson-row="${CSS.escape(id)}"]`)
+            || chk?.closest?.('label')?.parentElement?.parentElement;
+          if (row) row.style.opacity = enabled ? '1' : '.58';
+        };
+        applyRowState(nextEnabled);
+        try {
+          await callBackend('saveQualityLesson', {
+            id: ls.id,
+            project: ls.project || '',
+            repo: ls.repo || '',
+            title: ls.title,
+            rule: ls.rule,
+            enabled: ls.enabled,
+            evidenceCount: Number(ls.evidenceCount || 0),
+            sourceTaskIds: Array.isArray(ls.sourceTaskIds) ? ls.sourceTaskIds : [],
+          });
+          toast(ls.enabled ? '已启用该避坑规范' : '已停用该避坑规范');
+        } catch (err) {
+          ls.enabled = prev;
+          applyRowState(prev);
+          toast('更新状态失败：' + errMsg(err), 'warn');
+        }
+      });
       return;
     }
   }
 
   function handleWindowKeydownCapture(e) {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (_smImeComposing || e.isComposing || e.keyCode === 229 || (e.key === 'Enter' && (performance.now() - _smLastCompEndAt) < 60)) return;
     const core = C();
     const topModal = core?.getTopOpenModal ? core.getTopOpenModal() : null;
 
@@ -11494,12 +11508,24 @@
         }
       }, 60);
     }, true);
-    document.addEventListener('compositionstart', () => { S.imeComposing = true; }, true);
+    document.addEventListener('compositionstart', () => {
+      S.imeComposing = true;
+      _smImeComposing = true;
+    }, true);
     document.addEventListener('compositionend', e => {
       S.imeComposing = false;
+      _smImeComposing = false;
+      _smLastCompEndAt = performance.now();
       if (e.target) handleDocumentInput({ target: e.target, isComposing: false });
     }, true);
-    window.addEventListener('blur', () => { S.imeComposing = false; });
+    document.addEventListener('compositioncancel', () => {
+      S.imeComposing = false;
+      _smImeComposing = false;
+    }, true);
+    window.addEventListener('blur', () => {
+      S.imeComposing = false;
+      _smImeComposing = false;
+    });
     document.addEventListener('input', handleDocumentInput);
     document.addEventListener('change', handleDocumentChange);
     document.addEventListener('paste', handleDocumentPaste);

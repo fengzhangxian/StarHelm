@@ -419,25 +419,40 @@
 
   // Write large replay snapshots in 24 KiB frame-paced slices so xterm.js never stalls the WebView2 main thread.
   function writeBytesChunked(entry, bytes, gen, onDone) {
+    const abortDetached = () => {
+      if (entry.hydrateGen === gen && !entry.hostEl?.isConnected) {
+        entry.hydrating = false;
+        entry.needsResync = true;
+        entry.pendingChunks = [];
+        return true;
+      }
+      return false;
+    };
     const CHUNK = 24 * 1024;
     if (!bytes || !bytes.length) {
-      onDone();
+      if (abortDetached()) return;
+      if (entry.hydrateGen === gen) onDone();
       return;
     }
+    if (abortDetached()) return;
     if (bytes.length <= CHUNK) {
       entry.term.write(bytes, () => {
-        if (entry.hydrateGen === gen) onDone();
+        if (entry.hydrateGen !== gen) return;
+        if (abortDetached()) return;
+        onDone();
       });
       return;
     }
     let offset = 0;
     const step = () => {
-      if (entry.hydrateGen !== gen || !entry.hostEl?.isConnected) return;
+      if (entry.hydrateGen !== gen) return;
+      if (abortDetached()) return;
       const end = Math.min(bytes.length, offset + CHUNK);
       const slice = bytes.subarray(offset, end);
       offset = end;
       entry.term.write(slice, () => {
         if (entry.hydrateGen !== gen) return;
+        if (abortDetached()) return;
         if (offset < bytes.length) {
           requestAnimationFrame(step);
         } else {
@@ -496,11 +511,20 @@
           finishLive();
           return;
         }
-        entry.hydrating = false;
-        entry.pendingChunks = [];
         entry.lastCols = 0;
         entry.lastRows = 0;
         entry.seq = 0;
+        const finishOffline = () => {
+          if (entry.hydrateGen !== gen) return;
+          entry.hydrating = false;
+          if (entry.pendingChunks.length > 0) {
+            entry.pendingChunks = [];
+            if (entry.hostEl?.isConnected) hydrateFromBackend(entry, true);
+            else entry.needsResync = true;
+            return;
+          }
+          notifyStatusIfActive(entry, entry.live, info);
+        };
         if (info.plainScreen && info.plainScreen !== entry.offlineRendered) {
           entry.term.reset();
           entry.offlineRendered = info.plainScreen;
@@ -512,14 +536,16 @@
           }).join('\r\n');
           if (normalized.length > 24 * 1024 && typeof TextEncoder === 'function') {
             const bytes = new TextEncoder().encode(normalized);
-            writeBytesChunked(entry, bytes, gen, () => {
-              notifyStatusIfActive(entry, entry.live, info);
-            });
+            if (!bytes.length) {
+              finishOffline();
+              return;
+            }
+            writeBytesChunked(entry, bytes, gen, finishOffline);
             return;
           }
           entry.term.write(normalized);
         }
-        notifyStatusIfActive(entry, entry.live, info);
+        finishOffline();
       })
       .catch(() => {
         if (entry.hydrateGen === gen) {

@@ -4055,7 +4055,7 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 		peers = append(peers, info)
 	}
 
-	if st != nil && len(st.Members) > 0 {
+	if st != nil {
 		for _, m := range st.Members {
 			if strings.TrimSpace(m.Role) != domain.SyncRoleDesktopAdmin {
 				continue
@@ -4068,8 +4068,11 @@ func (s *Service) checkMultiHostUpdates(ctx context.Context, pollOnly, forceRefr
 			}
 			addDesktopEntry(m.HostID, m.HostName, isSelf, profPtr)
 		}
-		// Include any desktop peers present in heartbeats even if members list lags briefly.
+		// Include any desktop peers present in heartbeats even if members list is empty or lags briefly.
 		for _, p := range st.Peers {
+			if strings.TrimSpace(p.HostID) == "" {
+				continue
+			}
 			if strings.TrimSpace(p.Role) != "" && strings.TrimSpace(p.Role) != domain.SyncRoleDesktopAdmin {
 				continue
 			}
@@ -4483,28 +4486,45 @@ func (s *Service) triggerMultiHostUpdate(ctx context.Context, hostIDs []string, 
 					peerByID[strings.ToLower(hid)] = p
 				}
 			}
-			for _, m := range st.Members {
-				if strings.TrimSpace(m.Role) != domain.SyncRoleDesktopAdmin {
-					continue
-				}
-				hid := strings.TrimSpace(m.HostID)
+			addCandidate := func(rawHostID string, prof *domain.SyncPeerProfile) {
+				hid := strings.TrimSpace(rawHostID)
 				if hid == "" || (selfHostID != "" && strings.EqualFold(hid, selfHostID)) {
-					continue
+					return
 				}
 				lk := strings.ToLower(hid)
 				if seen[lk] {
-					continue
+					return
 				}
-				if p, ok := peerByID[lk]; ok {
-					if canRemote, _ := peerSupportsRemoteAutoUpdate(p.AppVersion); !canRemote {
-						continue
+				if prof != nil {
+					if canRemote, _ := peerSupportsRemoteAutoUpdate(prof.AppVersion); !canRemote {
+						return
 					}
-					if targetVersion != "" && strings.TrimSpace(p.AppVersion) != "" && updater.CompareVersions(p.AppVersion, targetVersion) >= 0 {
-						continue
+					if targetVersion != "" && strings.TrimSpace(prof.AppVersion) != "" && updater.CompareVersions(prof.AppVersion, targetVersion) >= 0 {
+						return
 					}
 				}
 				seen[lk] = true
 				remoteIDs = append(remoteIDs, hid)
+			}
+			for _, m := range st.Members {
+				if strings.TrimSpace(m.Role) != domain.SyncRoleDesktopAdmin {
+					continue
+				}
+				var profPtr *domain.SyncPeerProfile
+				if p, ok := peerByID[strings.ToLower(strings.TrimSpace(m.HostID))]; ok {
+					pCopy := p
+					profPtr = &pCopy
+				}
+				addCandidate(m.HostID, profPtr)
+			}
+			// Include desktop peers discovered via heartbeats even if st.Members is empty or lags briefly.
+			for _, p := range st.Peers {
+				role := strings.TrimSpace(p.Role)
+				if role != "" && role != domain.SyncRoleDesktopAdmin {
+					continue
+				}
+				pCopy := p
+				addCandidate(p.HostID, &pCopy)
 			}
 		}
 	}

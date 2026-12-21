@@ -3240,14 +3240,73 @@ func isOrcaPaneAlreadyLiveErr(detail string) bool {
 }
 
 func quoteOrcaShellArg(s string) string {
+	return quoteOrcaShellArgForOS(s, runtime.GOOS)
+}
+
+func quoteOrcaShellArgForOS(s, goos string) string {
+	// Strip CR/LF (and NUL) so no shell can execute injected command lines.
+	s = strings.NewReplacer("\x00", "", "\r", " ", "\n", " ").Replace(s)
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return `""`
 	}
-	if !strings.ContainsAny(s, " \t\"'&|<>^()%") {
+	needsQuote := strings.ContainsAny(s, " \t\"'&|<>^()%;`$!{}*?") || (goos != "windows" && strings.ContainsRune(s, '\\'))
+	if !needsQuote {
 		return s
 	}
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	if goos != "windows" {
+		// POSIX single-quoting prevents $, `, !, \, ", ;, glob, and brace expansion.
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	// Windows cmd.exe + CRT argv double-quoting: escape backslashes before quotes/end, escape " and %.
+	var sb strings.Builder
+	sb.WriteByte('"')
+	bsCount := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' {
+			bsCount++
+			continue
+		}
+		if c == '"' {
+			for j := 0; j < bsCount*2+1; j++ {
+				sb.WriteByte('\\')
+			}
+			bsCount = 0
+			sb.WriteByte('"')
+			continue
+		}
+		for j := 0; j < bsCount; j++ {
+			sb.WriteByte('\\')
+		}
+		bsCount = 0
+		if c == '%' {
+			sb.WriteString("%%")
+		} else {
+			sb.WriteByte(c)
+		}
+	}
+	for j := 0; j < bsCount*2; j++ {
+		sb.WriteByte('\\')
+	}
+	sb.WriteByte('"')
+	return sb.String()
+}
+
+func sanitizeCodexEffort(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
 }
 
 func buildOrcaTerminalFallbackCommand(agentID string, spec RunSpec) string {
@@ -3294,8 +3353,8 @@ func buildOrcaTerminalFallbackCommand(agentID string, spec RunSpec) string {
 		if m := strings.TrimSpace(spec.Model); m != "" {
 			parts = append(parts, "-m", quoteOrcaShellArg(m))
 		}
-		if ef := strings.ReplaceAll(strings.TrimSpace(spec.Effort), `"`, ""); ef != "" {
-			parts = append(parts, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, ef))
+		if cleanEf := sanitizeCodexEffort(spec.Effort); cleanEf != "" {
+			parts = append(parts, "-c", quoteOrcaShellArg(fmt.Sprintf(`model_reasoning_effort="%s"`, cleanEf)))
 		}
 		if dirHasFiles(spec.AttachDir) {
 			parts = append(parts, "--add-dir", quoteOrcaShellArg(filepath.Clean(spec.AttachDir)))
@@ -3316,6 +3375,20 @@ func buildOrcaTerminalFallbackCommand(agentID string, spec RunSpec) string {
 		parts = append(parts, "cursor-agent")
 		if m := strings.TrimSpace(spec.Model); m != "" {
 			parts = append(parts, "--model", quoteOrcaShellArg(m))
+		}
+		if dirHasFiles(spec.AttachDir) {
+			parts = append(parts, "--add-dir", quoteOrcaShellArg(filepath.Clean(spec.AttachDir)))
+		}
+		switch mode {
+		case domain.PermReadOnly:
+			parts = append(parts, "--mode", "ask", "--approve-mcps", "--trust")
+		default: // PermEditable, PermAutonomousLocal
+			parts = append(parts, "--force", "--approve-mcps", "--trust")
+		}
+		if sb == "on" {
+			parts = append(parts, "--sandbox", "enabled")
+		} else if sb == "off" {
+			parts = append(parts, "--sandbox", "disabled")
 		}
 	case "gemini":
 		parts = append(parts, "gemini")
