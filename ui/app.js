@@ -3848,18 +3848,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
-    // Remove stale review dock immediately when task transitioned out of `review` (e.g., review -> queued/running),
-    // also removing the now-empty #focusPinnedDock and keeping #termScreenBody pinned to bottom in the same frame.
+    // Remove stale bottom callout docks immediately when task transitions out of review / paused / needs_me
+    // (e.g., review/paused -> queued/running), also removing the now-empty #focusPinnedDock and keeping
+    // #termScreenBody pinned to bottom in the same frame so there is zero layout jump or leftover banner.
+    const tbBeforeDock = $('#termScreenBody');
+    const wasAtBottomBeforeDock = Boolean(tbBeforeDock && (tbBeforeDock.scrollHeight - tbBeforeDock.scrollTop - tbBeforeDock.clientHeight <= 56));
+    let removedBottomDock = false;
     if (t.st !== 'review') {
       const revDock = document.querySelector(`#mainStage .review-dock[data-review-dock="${CSS.escape(t.id)}"]`);
       if (revDock) {
-        const tb = $('#termScreenBody');
-        const wasAtBottom = Boolean(tb && (tb.scrollHeight - tb.scrollTop - tb.clientHeight <= 56));
-        const pinDock = revDock.closest('#focusPinnedDock');
         revDock.remove();
-        if (pinDock && pinDock.children.length === 0) pinDock.remove();
-        if (wasAtBottom && tb) tb.scrollTop = tb.scrollHeight;
+        removedBottomDock = true;
       }
+    }
+    if (t.st !== 'needs_me' && t.st !== 'paused') {
+      const cpDock = document.querySelector(`#mainStage .cp-dock[data-cp-dock="${CSS.escape(t.id)}"]`);
+      if (cpDock) {
+        cpDock.remove();
+        removedBottomDock = true;
+      }
+    }
+    const pinDock = $('#focusPinnedDock');
+    if (pinDock && (t.st === 'running' || t.st === 'queued' || pinDock.children.length === 0)) {
+      pinDock.remove();
+      removedBottomDock = true;
+    }
+    if (removedBottomDock && wasAtBottomBeforeDock && tbBeforeDock) {
+      tbBeforeDock.scrollTop = tbBeforeDock.scrollHeight;
     }
     const termShell = $('#termShell');
     if (termShell && termShell.dataset.termTask === t.id) {
