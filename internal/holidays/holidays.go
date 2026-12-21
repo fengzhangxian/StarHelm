@@ -209,9 +209,38 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 
 	var lastErr error
 	sawNotPublished := false
-	for _, src := range sources {
+	authoritativePending := false
+	for i, src := range sources {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if lastErr == nil {
+				lastErr = ctxErr
+			}
+			break
+		}
+		perSource := 4 * time.Second
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				if lastErr == nil {
+					lastErr = context.DeadlineExceeded
+				}
+				break
+			}
+			remainingSources := time.Duration(len(sources) - i)
+			share := remaining / remainingSources
+			if share < 2*time.Second {
+				share = 2 * time.Second
+			}
+			if share > 4*time.Second {
+				share = 4 * time.Second
+			}
+			if share > remaining {
+				share = remaining
+			}
+			perSource = share
+		}
 		urlStr := fmt.Sprintf(src.URLTemplate, year)
-		reqCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, perSource)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, urlStr, nil)
 		if err != nil {
 			cancel()
@@ -235,7 +264,17 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 			continue
 		}
 		if resp.StatusCode == http.StatusNotFound {
-			sawNotPublished = true
+			if src.Name == "starhelm-relay" {
+				// Old relays without /v1/holidays/{year} return plain-text 404; only treat explicit JSON pending as not-published.
+				if hasJSONPendingFlag(body) {
+					sawNotPublished = true
+					authoritativePending = true
+				} else {
+					lastErr = fmt.Errorf("%s status 404", src.Name)
+				}
+			} else {
+				sawNotPublished = true
+			}
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -249,6 +288,9 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 		}
 		if pending || len(days) == 0 {
 			sawNotPublished = true
+			if hasJSONPendingFlag(body) {
+				authoritativePending = true
+			}
 			continue
 		}
 		return YearEntry{
@@ -258,7 +300,7 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 			Days:      days,
 		}, nil
 	}
-	if sawNotPublished {
+	if (sawNotPublished && lastErr == nil) || authoritativePending {
 		return YearEntry{
 			Year:      year,
 			Source:    "pending",
@@ -270,6 +312,19 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 		lastErr = errors.New("no holiday sources configured")
 	}
 	return YearEntry{}, lastErr
+}
+
+func hasJSONPendingFlag(body []byte) bool {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return false
+	}
+	rawPending, ok := root["pending"]
+	if !ok {
+		return false
+	}
+	var isPending bool
+	return json.Unmarshal(rawPending, &isPending) == nil && isPending
 }
 
 // ParseUpstreamPayload parses holiday-cn JSON, StarHelm Relay JSON, or timor.tech JSON into "YYYY-MM-DD" -> "off"|"work".

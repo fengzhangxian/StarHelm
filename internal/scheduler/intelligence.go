@@ -1864,26 +1864,26 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 			normRole := intelNormalizeSplitRoleWithCfg(it.Role, cfg)
 			normTitle := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(it.Title)), " "))
 			wbKey := fmt.Sprintf("split_child:%s:%s:%s", parentSyncKey, normRole, syncShortHash(normTitle))
-			if syncCoord != nil {
-				if ex, exists := existingChildByNormTitle[normTitle]; exists && strings.TrimSpace(ex.YunxiaoID) != "" {
-					yxOutcomes[idx] = yxCreateOutcome{
-						res: sources.CreateLinkedWorkItemResult{
-							OrgID:            ex.YunxiaoOrgID,
-							ProjectID:        ex.YunxiaoProjectID,
-							WorkitemID:       ex.YunxiaoID,
-							SerialNumber:     ex.YunxiaoSerial,
-							URL:              ex.YunxiaoURL,
-							Status:           ex.YunxiaoStatus,
-							WorkitemTypeID:   ex.WorkitemTypeID,
-							WorkitemTypeName: ex.WorkitemTypeName,
-							WorkitemCategory: ex.WorkitemCategory,
-							RelationType:     ex.RelationType,
-							AssignedToID:     ex.AssigneeID,
-							AssignedToName:   ex.AssigneeName,
-						},
-					}
-					return
+			if ex, exists := existingChildByNormTitle[normTitle]; exists && strings.TrimSpace(ex.YunxiaoID) != "" {
+				yxOutcomes[idx] = yxCreateOutcome{
+					res: sources.CreateLinkedWorkItemResult{
+						OrgID:            ex.YunxiaoOrgID,
+						ProjectID:        ex.YunxiaoProjectID,
+						WorkitemID:       ex.YunxiaoID,
+						SerialNumber:     ex.YunxiaoSerial,
+						URL:              ex.YunxiaoURL,
+						Status:           ex.YunxiaoStatus,
+						WorkitemTypeID:   ex.WorkitemTypeID,
+						WorkitemTypeName: ex.WorkitemTypeName,
+						WorkitemCategory: ex.WorkitemCategory,
+						RelationType:     ex.RelationType,
+						AssignedToID:     ex.AssigneeID,
+						AssignedToName:   ex.AssigneeName,
+					},
 				}
+				return
+			}
+			if s.store != nil {
 				if has, _ := s.store.HasWritebackKey(ctx, wbKey); has {
 					yxOutcomes[idx] = yxCreateOutcome{dedupSkipped: true}
 					return
@@ -1905,8 +1905,10 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 				VerifierID:       strings.TrimSpace(it.VerifierID),
 				Attachments:      append([]domain.SplitRefFile(nil), it.Attachments...),
 			})
-			if syncCoord != nil && yxErr == nil && strings.TrimSpace(createdYX.WorkitemID) != "" {
-				_ = s.store.RecordWritebackSuccess(ctx, wbKey, parent.ID, domain.SourceYunxiao, createdYX.WorkitemID, strings.TrimSpace(it.Title))
+			if s.store != nil && yxErr == nil && strings.TrimSpace(createdYX.WorkitemID) != "" {
+				wbCtx, wbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = s.store.RecordWritebackSuccess(wbCtx, wbKey, parent.ID, domain.SourceYunxiao, createdYX.WorkitemID, strings.TrimSpace(it.Title))
+				wbCancel()
 			}
 			yxOutcomes[idx] = yxCreateOutcome{res: createdYX, err: yxErr}
 		}(i, item)
@@ -1984,7 +1986,7 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 		if item.CreateYunxiao {
 			outc := yxOutcomes[i]
 			if outc.dedupSkipped {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("「%s」已在其他主机创建云效子单，已自动去重跳过", title))
+				result.Warnings = append(result.Warnings, fmt.Sprintf("「%s」已创建云效子单，已自动去重跳过", title))
 			} else if outc.err != nil {
 				childRec.SyncError = outc.err.Error()
 				result.YunxiaoFailed++
@@ -2187,14 +2189,30 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 		}
 	}
 
-	if len(persistedChildren) > 0 {
-		_, _ = s.store.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
-			cur.SplitChildren = append(cur.SplitChildren, persistedChildren...)
+	if len(persistedChildren) > 0 || result.YunxiaoCreated > 0 {
+		persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer persistCancel()
+		_, _ = s.store.UpdateTask(persistCtx, parent.ID, func(cur *domain.Task) (bool, error) {
+			existingYX := make(map[string]bool, len(cur.SplitChildren))
+			for _, ex := range cur.SplitChildren {
+				if yid := strings.TrimSpace(ex.YunxiaoID); yid != "" {
+					existingYX[yid] = true
+				}
+			}
+			for _, ch := range persistedChildren {
+				if yid := strings.TrimSpace(ch.YunxiaoID); yid != "" {
+					if existingYX[yid] {
+						continue
+					}
+					existingYX[yid] = true
+				}
+				cur.SplitChildren = append(cur.SplitChildren, ch)
+			}
 			cur.SplitReviewed = false
 			cur.SplitReviewNote = ""
 			return true, nil
 		})
-		s.EvaluateSplitParentCompletion(ctx, parent.ID)
+		s.EvaluateSplitParentCompletion(persistCtx, parent.ID)
 		// Mark secondary merged tasks as split-reviewed so they cleanly move out of「未拆」without duplicating subtasks.
 		if len(mergedTaskIDs) > 0 {
 			seenM := map[string]bool{parent.ID: true}
@@ -2205,7 +2223,7 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 					continue
 				}
 				seenM[mid] = true
-				_, _ = s.store.UpdateTask(ctx, mid, func(cur *domain.Task) (bool, error) {
+				_, _ = s.store.UpdateTask(persistCtx, mid, func(cur *domain.Task) (bool, error) {
 					cur.SplitReviewed = true
 					cur.SplitReviewNote = mergeNote
 					cur.UpdatedAt = time.Now().UTC()
@@ -2214,10 +2232,12 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 				s.markSplitJobSkipped(mid)
 			}
 		}
+		s.refreshTrayBadge(persistCtx)
+	} else {
+		s.refreshTrayBadge(ctx)
 	}
 	result.SplitChildren = persistedChildren
 
-	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	return result, saveErr
 }

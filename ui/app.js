@@ -22519,9 +22519,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       openEditTaskModal(edT.dataset.editTask);
       return;
     }
-    if (id === 'closeEditTask' || id === 'cancelEditTask') { closeModalLayer($('#editTaskModal')); return; }
+    if (id === 'closeEditTask' || id === 'cancelEditTask') {
+      ui._editModalOpenSeq = (ui._editModalOpenSeq || 0) + 1;
+      closeModalLayer($('#editTaskModal'));
+      return;
+    }
     if (id === 'btnEditDeleteTask' && ui.editTaskId) {
       const tid = ui.editTaskId;
+      ui._editModalOpenSeq = (ui._editModalOpenSeq || 0) + 1;
       closeModalLayer($('#editTaskModal'));
       openDeleteTaskModal([tid]);
       return;
@@ -22590,16 +22595,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (id === 'confirmEditTask' && ui.editTaskId) {
-      await runGuardedAction('editTask:' + ui.editTaskId, $('#confirmEditTask'), async () => {
+      const tid = ui.editTaskId;
+      const closeBtn = $('#closeEditTask');
+      const cancelBtn = $('#cancelEditTask');
+      await runGuardedAction('editTask:' + tid, $('#confirmEditTask'), async () => {
         try {
+          if (closeBtn) closeBtn.disabled = true;
+          if (cancelBtn) cancelBtn.disabled = true;
           const meta = ui.editTaskMeta;
           const statusSel = $('#etStatus');
           const statusDirty = Boolean(statusSel && !statusSel.disabled && statusSel.dataset.dirty === '1' && statusSel.value !== '');
           const statusId = statusDirty ? statusSel.value : '';
           const statusName = statusDirty && statusSel.selectedOptions[0] ? statusSel.selectedOptions[0].textContent : '';
-          const curEditTask = (ui.snap?.tasks || []).find(x => x.id === ui.editTaskId);
+          const curEditTask = (ui.snap?.tasks || []).find(x => x.id === tid);
           if (statusDirty && curEditTask && Array.isArray(curEditTask.subtasks) && curEditTask.subtasks.length > 0 && isTerminalStatusOption(statusId, statusName)) {
-            closeModalLayer($('#editTaskModal'));
+            if (ui.editTaskId === tid) closeModalLayer($('#editTaskModal'));
             openCloseTaskModal(curEditTask);
             return;
           }
@@ -22615,7 +22625,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ? (rawEditDesc ? `${rawEditDesc}\n\n${ui.editHiddenAnchors}` : ui.editHiddenAnchors)
             : rawEditDesc;
           const res = await callBackend('editTask', {
-            taskId: ui.editTaskId,
+            taskId: tid,
             title: $('#etTitle').value,
             description: finalEditDesc,
             extraNotes: $('#etExtraNotes')?.value || '',
@@ -22631,11 +22641,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             hasProgress: Boolean(meta?.supportsProgress),
             lean: true,
           });
-          closeModalLayer($('#editTaskModal'));
+          if (ui.editTaskId === tid) closeModalLayer($('#editTaskModal'));
           applyLeanOrSnapshot(res, { preserveHydrated: true });
           if (res?.syncError) toast('本地已保存，远端同步提示：' + res.syncError);
           else toast('已保存并同步变更');
-        } catch (err) { toast('保存失败：' + (err?.message || err)); }
+        } catch (err) {
+          toast('保存失败：' + (err?.message || err));
+        } finally {
+          if (closeBtn && closeBtn.isConnected) closeBtn.disabled = false;
+          if (cancelBtn && cancelBtn.isConnected) cancelBtn.disabled = false;
+        }
       });
       return;
     }
@@ -22733,12 +22748,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
       const confirmBtn = $('#confirmCloseTask');
       const cancelBtn = $('#cancelCloseTask');
+      const closeBtn = $('#closeCloseTask');
       const loadingTxt = isBatch
         ? (syncRemote ? `正在同步完成（${selectedSubtaskIds.length} 项）…` : `正在完成（${selectedSubtaskIds.length} 项）…`)
         : (syncRemote ? '正在同步完成…' : '正在处理…');
       await runGuardedAction('lifecycle:' + tid, confirmBtn, async () => {
         try {
           if (cancelBtn) cancelBtn.disabled = true;
+          if (closeBtn) closeBtn.disabled = true;
           if (mode === 'accept') {
             const payload = { taskId: tid, writeback: syncRemote, note: noteVal, statusId, statusName };
             if (isBatch) {
@@ -22753,7 +22770,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (relSourceChecks.length) payload.markSourceReleasedIds = relSourceChecks;
             if (!isBatch && !relSourceChecks.length) payload.lean = true;
             const res = await callBackend('reviewAccept', payload);
-            closeModalLayer($('#closeTaskModal'));
+            if (ui.closeTaskId === tid) closeModalLayer($('#closeTaskModal'));
             if ($('#wbEditInput')) $('#wbEditInput').value = '';
             delete ui.drafts['wb:' + tid];
             delete ui.drafts['rvst:' + tid];
@@ -22782,7 +22799,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (relSourceChecks.length) payload.markSourceReleasedIds = relSourceChecks;
             if (!isBatch && !relSourceChecks.length) payload.lean = true;
             const res = await callBackend('closeTask', payload);
-            closeModalLayer($('#closeTaskModal'));
+            if (ui.closeTaskId === tid) closeModalLayer($('#closeTaskModal'));
             handleTasksCompleted([t || tid], res, { label: '任务已完结', quietAnim: openDtAfter });
             const relMsg = relSourceChecks.length
               ? `已完结，并标记 ${relSourceChecks.length} 项关联待发任务为「已发生产」`
@@ -22804,6 +22821,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           toast('操作失败：' + (err?.message || err), 'warn');
         } finally {
           if (cancelBtn && cancelBtn.isConnected) cancelBtn.disabled = false;
+          if (closeBtn && closeBtn.isConnected) closeBtn.disabled = false;
         }
       }, loadingTxt);
       return;
@@ -30989,6 +31007,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ) {
           e.preventDefault();
           if (topModal.id === 'deleteTaskModal') ui.deleteTaskIds = [];
+          if (topModal.id === 'editTaskModal') ui._editModalOpenSeq = (ui._editModalOpenSeq || 0) + 1;
           if (topModal.id === 'checkpointModal') {
             if (ui.cpModalTaskId) ui.cpDismissed.add(ui.cpModalTaskId);
             ui.cpModalTaskId = '';
@@ -37218,9 +37237,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           note = note ? `${note}\n${attLine}` : attLine;
         }
         const res = await callBackend('appendSubtasks', { taskId: targetId, addTaskIds: addIds, note });
-        ui.appendModalStaged = [];
-        renderAppendModalStagedInPlace();
-        closeModalLayer($('#appendSubtaskModal'));
+        if (ui.appendModal.targetId === targetId) {
+          ui.appendModalStaged = [];
+          renderAppendModalStagedInPlace();
+          closeModalLayer($('#appendSubtaskModal'));
+        }
         ui.batchChecked = ui.batchChecked.filter(id => !addIds.includes(id));
         addIds.forEach(id => ui.recentAppendedSubIds.add(id));
         setTimeout(() => addIds.forEach(id => ui.recentAppendedSubIds.delete(id)), 1800);
@@ -37296,7 +37317,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     await runGuardedAction('removeSub:' + targetId + ':' + subtaskId, btn, async () => {
       try {
         const res = await callBackend('removeSubtask', { taskId: targetId, subtaskId, note, revertChanges });
-        closeModalLayer($('#removeSubtaskModal'));
+        if (ui.removeModal.targetId === targetId && ui.removeModal.subtaskId === subtaskId) {
+          closeModalLayer($('#removeSubtaskModal'));
+        }
         if (res?.snapshot) setSnapshot(res.snapshot);
         toast(res?.result?.notifyHint || '已移出子任务并退回待派发');
       } catch (err) {
@@ -37337,7 +37360,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       submitAppendSubtasksModal();
     }
   });
-  $('#asSearchInput')?.addEventListener('input', () => renderAppendModalState());
+  $('#asSearchInput')?.addEventListener('input', e => {
+    if (e.isComposing || ui.imeComposing) return;
+    renderAppendModalState();
+  });
+  $('#asSearchInput')?.addEventListener('compositionend', () => renderAppendModalState());
   $('#asPickerList')?.addEventListener('change', e => {
     const chk = e.target.closest('input[data-as-pick]');
     if (!chk) return;

@@ -45,6 +45,23 @@ if (Platform.OS !== 'web') {
 }
 
 /**
+ * Escapes a JSON-serialized value so it can be safely embedded inside an inline HTML `<script>`
+ * tag without allowing `</script>` breakout or JS line-separator syntax errors.
+ */
+export function safeJsonForScript(val: unknown): string {
+  return JSON.stringify(val)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function safeCssValue(val: string): string {
+  return String(val || '').replace(/[<>]/g, '');
+}
+
+/**
  * Generates a self-contained HTML page that renders a Mermaid diagram using the offline bundled
  * `mermaid.min.js` asset on Android/Web (with CDN fallback for iOS/dev), matching StarHelm's theme.
  */
@@ -52,10 +69,12 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
   const dark = theme.mode === 'dark';
   const { bg, fg, nodeBg, nodeBorder, lineColor, secondaryBg } = theme.mermaid;
   const typo = getGlobalTypography();
-  const cssFont = resolveCssFontFamily(typo.fontPreset);
+  const cssFont = safeCssValue(resolveCssFontFamily(typo.fontPreset));
   const baseFontPx = Math.round(14 * (typo.fontScale / 100) * 10) / 10;
-  const errFg = theme.err;
-  const payload = JSON.stringify(String(code || ''));
+  const errFg = safeCssValue(theme.err);
+  const safeBgCss = safeCssValue(bg);
+  const safeFgCss = safeCssValue(fg);
+  const payload = safeJsonForScript(String(code || ''));
 
   const scriptSrcs =
     Platform.OS === 'android'
@@ -89,8 +108,8 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
   html, body {
     margin: 0;
     padding: ${fullScreen ? '14px' : '10px'};
-    background: ${bg};
-    color: ${fg};
+    background: ${safeBgCss};
+    color: ${safeFgCss};
     font-family: ${cssFont};
     font-size: ${baseFontPx}px;
     overflow-x: auto;
@@ -123,7 +142,7 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
   <div id="err"></div>
   <script>
     (function() {
-      var srcs = ${JSON.stringify(scriptSrcs)};
+      var srcs = ${safeJsonForScript(scriptSrcs)};
       var code = ${payload};
       function post(obj) {
         try {
@@ -146,13 +165,13 @@ export function buildMermaidHtml(code: string, theme: ThemePalette, fullScreen =
             theme: '${dark ? 'dark' : 'default'}',
             themeVariables: {
               darkMode: ${dark ? 'true' : 'false'},
-              background: '${bg}',
-              primaryColor: '${nodeBg}',
-              primaryTextColor: '${fg}',
-              primaryBorderColor: '${nodeBorder}',
-              lineColor: '${lineColor}',
-              secondaryColor: '${secondaryBg}',
-              tertiaryColor: '${secondaryBg}',
+              background: ${safeJsonForScript(bg)},
+              primaryColor: ${safeJsonForScript(nodeBg)},
+              primaryTextColor: ${safeJsonForScript(fg)},
+              primaryBorderColor: ${safeJsonForScript(nodeBorder)},
+              lineColor: ${safeJsonForScript(lineColor)},
+              secondaryColor: ${safeJsonForScript(secondaryBg)},
+              tertiaryColor: ${safeJsonForScript(secondaryBg)},
               fontSize: '13px'
             }
           });

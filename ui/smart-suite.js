@@ -262,6 +262,7 @@
     splitDraftSyncTimers: Object.create(null),
     splitJobsLoaded: false,
     splitDetailFetching: Object.create(null),
+    _splitStartingIds: new Set(),
 
     cpAdviceCache: Object.create(null),
     cpAdviceLoading: Object.create(null),
@@ -5864,6 +5865,8 @@
   }
 
   async function fetchSplitProposal(taskId, useAi, mode, opts = {}) {
+    if (!(S._splitStartingIds instanceof Set)) S._splitStartingIds = new Set();
+    if (S._splitStartingIds.has(taskId)) return;
     const freshReset = Boolean(opts.freshReset);
     const analyzeOnly = Boolean(opts.analyzeOnly);
     const ignoreAmbiguityBlock = Boolean(opts.ignoreAmbiguityBlock);
@@ -5882,38 +5885,39 @@
         return;
       }
     }
-    S.splitError = '';
-    S.splitRepoPickerOpen = false;
-    S.splitRolesManageOpen = false;
-    closeSplitMembersModal();
-    if (mode) S.splitMode = mode;
-    const effectiveMode = S.splitMode || mode || 'requirement';
-    const effectiveInspectCode = Boolean(S.splitInspectCode && hasRepos);
-    const effectiveInspectMode = effectiveInspectCode ? (S.splitCodeInspectMode || 'auto') : '';
-    const filePaths = (S.splitFiles || []).map(f => f.storedPath).filter(Boolean);
-    const usedPrompt = String(S.splitExtraPrompt || '').trim();
-    const revisionHistory = (!freshReset && Array.isArray(S.splitHistory))
-      ? S.splitHistory.slice(-6).map(h => ({
-          round: h.round,
-          prompt: h.prompt || '',
-          rationale: h.proposal?.rationale || '',
-          itemSummaries: (h.items || []).slice(0, 6).map(it => `[${it.roleLabel || splitRoleMeta(it.role).label}] ${it.title || ''}`),
-        }))
-      : [];
-    const cleanDraftItems = (!freshReset && S.splitItems.length)
-      ? S.splitItems.map(({ _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...rest }) => rest)
-      : [];
-    if (freshReset) {
-      S.splitItems = [];
-      S.splitHistory = [];
-      if (S.splitProposal) S.splitProposal = { ...S.splitProposal, items: [], rationale: '', clarification: null };
-      delete S.splitDrafts[taskId];
-    } else {
-      saveSplitDraftForCurrentTask(false);
-    }
-    S.splitLoading = true;
-    renderTaskSplitModal();
+    S._splitStartingIds.add(taskId);
     try {
+      S.splitError = '';
+      S.splitRepoPickerOpen = false;
+      S.splitRolesManageOpen = false;
+      closeSplitMembersModal();
+      if (mode) S.splitMode = mode;
+      const effectiveMode = S.splitMode || mode || 'requirement';
+      const effectiveInspectCode = Boolean(S.splitInspectCode && hasRepos);
+      const effectiveInspectMode = effectiveInspectCode ? (S.splitCodeInspectMode || 'auto') : '';
+      const filePaths = (S.splitFiles || []).map(f => f.storedPath).filter(Boolean);
+      const usedPrompt = String(S.splitExtraPrompt || '').trim();
+      const revisionHistory = (!freshReset && Array.isArray(S.splitHistory))
+        ? S.splitHistory.slice(-6).map(h => ({
+            round: h.round,
+            prompt: h.prompt || '',
+            rationale: h.proposal?.rationale || '',
+            itemSummaries: (h.items || []).slice(0, 6).map(it => `[${it.roleLabel || splitRoleMeta(it.role).label}] ${it.title || ''}`),
+          }))
+        : [];
+      const cleanDraftItems = (!freshReset && S.splitItems.length)
+        ? S.splitItems.map(({ _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...rest }) => rest)
+        : [];
+      if (freshReset) {
+        S.splitItems = [];
+        S.splitHistory = [];
+        if (S.splitProposal) S.splitProposal = { ...S.splitProposal, items: [], rationale: '', clarification: null };
+        delete S.splitDrafts[taskId];
+      } else {
+        saveSplitDraftForCurrentTask(false);
+      }
+      S.splitLoading = true;
+      renderTaskSplitModal();
       const res = await callBackend('startSplitJob', {
         taskId,
         useAi,
@@ -5953,7 +5957,11 @@
       }
       ensureSplitTickTimer();
       C()?.renderAll?.(true);
-      renderTaskSplitModal();
+      if (S.splitTaskId === taskId) {
+        renderTaskSplitModal();
+      } else if (C()?.ui?.activePanel === 'split') {
+        renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+      }
     } catch (err) {
       if (S.splitTaskId === taskId) {
         S.splitLoading = false;
@@ -5962,6 +5970,8 @@
         renderTaskSplitModal();
         toast('启动拆单失败：' + cleanMsg, 'warn');
       }
+    } finally {
+      S._splitStartingIds.delete(taskId);
     }
   }
 
@@ -9425,9 +9435,9 @@
           if (stillOnApplyingTask) {
             S.splitItems = [];
             S.splitMergedTaskIds = [];
+            closeModal($('#taskSplitModal'));
+            closeModal($('#dispatchModal'));
           }
-          closeModal($('#taskSplitModal'));
-          closeModal($('#dispatchModal'));
           ensureSplitTickTimer();
           C()?.renderAll?.(true);
           toast(`已提交后台建单（${validItems.length} 条${applyingMergedIds.length ? `，并自动归档 ${applyingMergedIds.length} 条合并任务` : ''}），可继续处理下一条`);

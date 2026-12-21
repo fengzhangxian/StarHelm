@@ -72,6 +72,31 @@ if (Platform.OS !== 'web') {
   }
 }
 
+function escapeHtmlAttr(val: string): string {
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function isAllowedSvgPreviewUri(uri: string): boolean {
+  const trimmed = String(uri || '').trim();
+  if (!trimmed) return false;
+  return /^(?:data:image\/svg\+xml[;,]|https?:|file:)/i.test(trimmed);
+}
+
+export function buildSvgPreviewHtml(uri: string, bg: string): string {
+  const trimmed = String(uri || '').trim();
+  const safeBg = escapeHtmlAttr(bg || '#ffffff');
+  if (!isAllowedSvgPreviewUri(trimmed)) {
+    return `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><style>html,body{margin:0;padding:12px;background:${safeBg};color:#888;font-family:sans-serif;font-size:13px;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}</style></head><body><span>不支持预览该图片地址</span></body></html>`;
+  }
+  const safeSrc = escapeHtmlAttr(trimmed);
+  return `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes"/><style>html,body{margin:0;padding:12px;background:${safeBg};display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}img{max-width:100%;height:auto;display:block}</style></head><body><img src="${safeSrc}" alt="SVG"/></body></html>`;
+}
+
 function injectResponsiveViewport(html: string): string {
   const src = String(html || '');
   if (/<meta[^>]+name=["']viewport["']/i.test(src)) return src;
@@ -698,10 +723,10 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
               {isSvgWebView && NativeWebView ? (
                 <NativeWebView
                   source={{
-                    html: `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes"/><style>html,body{margin:0;padding:12px;background:${theme.bg};display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}img{max-width:100%;height:auto;display:block}</style></head><body><img id="s"/><script>document.getElementById('s').src=${JSON.stringify(payload.dataUrl)};</script></body></html>`,
+                    html: buildSvgPreviewHtml(payload.dataUrl, theme.bg),
                   }}
                   originWhitelist={['*']}
-                  javaScriptEnabled
+                  javaScriptEnabled={false}
                   scalesPageToFit
                   setBuiltInZoomControls
                   setDisplayZoomControls={false}

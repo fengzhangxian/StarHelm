@@ -203,11 +203,14 @@ type Manager struct {
 	wakeTunnelCh chan struct{}
 	closed       atomic.Bool
 
-	loadSettingsFn       func(ctx context.Context) (domain.AppSettings, error)
-	runTunnelSessionFn   func(ctx context.Context, relayBaseURL string) error
-	tunnelBackoffInitial time.Duration
-	networkWatchInterval time.Duration
-	wsReplayHandoffHook  func()
+	loadSettingsFn          func(ctx context.Context) (domain.AppSettings, error)
+	runTunnelSessionFn      func(ctx context.Context, relayBaseURL string) error
+	tunnelBackoffInitial    time.Duration
+	tunnelBarrierTimeout    time.Duration
+	tunnelHeartbeatInterval time.Duration
+	tunnelPongTimeout       time.Duration
+	networkWatchInterval    time.Duration
+	wsReplayHandoffHook     func()
 
 	widgetPushMu       sync.Mutex
 	widgetPushTimer    *time.Timer
@@ -1411,13 +1414,15 @@ func (m *Manager) watchNetworkAndRunTunnel(ctx context.Context) {
 
 	waitBackoff := func() bool {
 		wait := jitterBackoff(backoff)
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
 		select {
 		case <-loopCtx.Done():
 			return false
 		case <-m.wakeTunnelCh:
 			backoff = initialBackoff
 			return true
-		case <-time.After(wait):
+		case <-timer.C:
 			backoff *= 2
 			if backoff > maxBackoff {
 				backoff = maxBackoff
@@ -1627,47 +1632,73 @@ func (m *Manager) runSingleTunnelSession(ctx context.Context, relayBaseURL strin
 	// Push initial allowlist & routes and wait for an ordered ping/pong barrier on the same control stream
 	// so Relay is guaranteed to have applied authorizedPubs before we advertise RelayConnected = true.
 	m.syncStateToRelay(sessCtx)
-	if err := sendSessionControl(connectproto.ControlMessage{Type: "ping"}); err == nil {
-		select {
-		case <-pongCh:
-		case <-time.After(3 * time.Second):
-		case <-sessCtx.Done():
-			return sessCtx.Err()
-		}
+	barrierTimeout := m.tunnelBarrierTimeout
+	if barrierTimeout <= 0 {
+		barrierTimeout = 5 * time.Second
+	}
+	drainPongCh(pongCh)
+	if err := sendSessionControl(connectproto.ControlMessage{Type: "ping"}); err != nil {
+		_ = ySess.Close()
+		return fmt.Errorf("relay initial sync barrier ping failed: %w", err)
+	}
+	barrierTimer := time.NewTimer(barrierTimeout)
+	select {
+	case <-pongCh:
+		barrierTimer.Stop()
+	case <-barrierTimer.C:
+		_ = ySess.Close()
+		return fmt.Errorf("relay initial sync barrier timed out after %s", barrierTimeout)
+	case <-sessCtx.Done():
+		barrierTimer.Stop()
+		_ = ySess.Close()
+		return sessCtx.Err()
 	}
 	m.setRelayStatus(true, authRes.RelayBaseURL, "")
 
+	heartbeatInterval := m.tunnelHeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 15 * time.Second
+	}
+	pongTimeout := m.tunnelPongTimeout
+	if pongTimeout <= 0 {
+		pongTimeout = 5 * time.Second
+	}
 	go func() {
-		tk := time.NewTicker(15 * time.Second)
+		tk := time.NewTicker(heartbeatInterval)
 		defer tk.Stop()
 		misses := 0
 		lastBeat := time.Now()
+		sleepGap := heartbeatInterval + 10*time.Second
 		for {
 			select {
 			case <-sessCtx.Done():
 				_ = ySess.Close()
 				return
 			case now := <-tk.C:
-				if now.Sub(lastBeat) > 25*time.Second {
+				if now.Sub(lastBeat) > sleepGap {
 					// Laptop woke from sleep — immediately reset stale socket!
 					_ = ySess.Close()
 					return
 				}
 				lastBeat = now
+				drainPongCh(pongCh)
 				if err := sendSessionControl(connectproto.ControlMessage{Type: "ping"}); err != nil {
 					_ = ySess.Close()
 					return
 				}
+				pongTimer := time.NewTimer(pongTimeout)
 				select {
 				case <-pongCh:
+					pongTimer.Stop()
 					misses = 0
-				case <-time.After(5 * time.Second):
+				case <-pongTimer.C:
 					misses++
 					if misses >= 2 {
 						_ = ySess.Close()
 						return
 					}
 				case <-sessCtx.Done():
+					pongTimer.Stop()
 					_ = ySess.Close()
 					return
 				}
@@ -1684,6 +1715,16 @@ func (m *Manager) runSingleTunnelSession(ctx context.Context, relayBaseURL strin
 	defer srv.Close()
 	err = srv.Serve(&yamuxListener{session: ySess})
 	return err
+}
+
+func drainPongCh(ch <-chan struct{}) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
 }
 
 type yamuxListener struct {

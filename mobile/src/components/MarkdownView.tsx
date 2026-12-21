@@ -123,6 +123,7 @@ let NativeSvgWebView: React.ComponentType<{
   source: { html: string };
   style?: object;
   originWhitelist?: string[];
+  javaScriptEnabled?: boolean;
   scrollEnabled?: boolean;
 }> | null = null;
 if (Platform.OS !== 'web') {
@@ -141,9 +142,29 @@ function isSvgImageUri(uri: string, target: string): boolean {
   return cleanTarget.endsWith('.svg');
 }
 
-function buildSvgPreviewHtml(uri: string, bg: string): string {
-  const safeSrc = JSON.stringify(uri);
-  return `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><style>html,body{margin:0;padding:6px;background:${bg};display:flex;align-items:center;justify-content:center;width:100%;height:100%;box-sizing:border-box;overflow:hidden}img{max-width:100%;max-height:100%;object-fit:contain;display:block}</style></head><body><img id="s"/><script>document.getElementById('s').src=${safeSrc};</script></body></html>`;
+function escapeHtmlAttr(val: string): string {
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function isAllowedSvgPreviewUri(uri: string): boolean {
+  const trimmed = String(uri || '').trim();
+  if (!trimmed) return false;
+  return /^(?:data:image\/svg\+xml[;,]|https?:|file:)/i.test(trimmed);
+}
+
+export function buildSvgPreviewHtml(uri: string, bg: string): string {
+  const trimmed = String(uri || '').trim();
+  const safeBg = escapeHtmlAttr(bg || '#ffffff');
+  if (!isAllowedSvgPreviewUri(trimmed)) {
+    return `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><style>html,body{margin:0;padding:8px;background:${safeBg};color:#888;font-family:sans-serif;font-size:12px;display:flex;align-items:center;justify-content:center;width:100%;height:100%;box-sizing:border-box;overflow:hidden}</style></head><body><span>不支持预览该图片地址</span></body></html>`;
+  }
+  const safeSrc = escapeHtmlAttr(trimmed);
+  return `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><style>html,body{margin:0;padding:6px;background:${safeBg};display:flex;align-items:center;justify-content:center;width:100%;height:100%;box-sizing:border-box;overflow:hidden}img{max-width:100%;max-height:100%;object-fit:contain;display:block}</style></head><body><img src="${safeSrc}" alt="SVG"/></body></html>`;
 }
 
 /**
@@ -198,17 +219,24 @@ export function InlinePreviewImage({
       return;
     }
     setLoading(true);
-    void resolveImageUri(target, taskId, false, false, baseDir).then(res => {
-      if (!alive || !mountedRef.current || resolveSeqRef.current !== reqSeq) return;
-      if (res) {
-        setUri(res);
-        setFailed(false);
-      } else {
+    void resolveImageUri(target, taskId, false, false, baseDir)
+      .then(res => {
+        if (!alive || !mountedRef.current || resolveSeqRef.current !== reqSeq) return;
+        if (res) {
+          setUri(res);
+          setFailed(false);
+        } else {
+          setUri(null);
+          setFailed(true);
+        }
+        setLoading(false);
+      })
+      .catch(() => {
+        if (!alive || !mountedRef.current || resolveSeqRef.current !== reqSeq) return;
         setUri(null);
         setFailed(true);
-      }
-      setLoading(false);
-    });
+        setLoading(false);
+      });
     return () => {
       alive = false;
     };
@@ -219,16 +247,24 @@ export function InlinePreviewImage({
       const reqSeq = ++resolveSeqRef.current;
       setProxyTried(true);
       setLoading(true);
-      void resolveImageUri(target, taskId, false, true, baseDir).then(res => {
-        if (!mountedRef.current || resolveSeqRef.current !== reqSeq) return;
-        if (res) {
-          setUri(res);
-          setFailed(false);
-        } else {
+      void resolveImageUri(target, taskId, false, true, baseDir)
+        .then(res => {
+          if (!mountedRef.current || resolveSeqRef.current !== reqSeq) return;
+          if (res) {
+            setUri(res);
+            setFailed(false);
+          } else {
+            setUri(null);
+            setFailed(true);
+          }
+          setLoading(false);
+        })
+        .catch(() => {
+          if (!mountedRef.current || resolveSeqRef.current !== reqSeq) return;
+          setUri(null);
           setFailed(true);
-        }
-        setLoading(false);
-      });
+          setLoading(false);
+        });
       return;
     }
     setFailed(true);
@@ -264,6 +300,7 @@ export function InlinePreviewImage({
           <NativeSvgWebView
             source={{ html: buildSvgPreviewHtml(uri, theme.bg) }}
             originWhitelist={['*']}
+            javaScriptEnabled={false}
             scrollEnabled={false}
             style={{ flex: 1, backgroundColor: theme.bg }}
           />

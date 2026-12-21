@@ -712,8 +712,10 @@ func (s *Scheduler) ScanWorktreeCleanup(ctx context.Context, olderThanDays int) 
 			safe = false
 			unsafeReason = "该任务位于「发版中心 · 待发生产」清单中，请发布到生产后再清理工作树"
 		} else if gitOpsIsGitRepo(ctx, absWS) {
-			statusOut, stErr := gitOpsRun(ctx, absWS, "-c", "core.quotepath=false", "status", "--porcelain")
-			if stErr != nil {
+			if gitFi, gitStatErr := os.Stat(filepath.Join(absWS, ".git")); gitStatErr == nil && gitFi.IsDir() {
+				safe = false
+				unsafeReason = "主仓库目录不可作为 worktree 清理"
+			} else if statusOut, stErr := gitOpsRun(ctx, absWS, "-c", "core.quotepath=false", "status", "--porcelain"); stErr != nil {
 				safe = false
 				unsafeReason = "无法读取 Git 状态"
 			} else if strings.TrimSpace(statusOut) != "" {
@@ -728,6 +730,9 @@ func (s *Scheduler) ScanWorktreeCleanup(ctx context.Context, olderThanDays int) 
 							unsafeReason = fmt.Sprintf("当前分支存在 %d 个未推送提交", ahead)
 						}
 					}
+				} else if unmerged := gitOpsCountUnmergedNoUpstream(ctx, absWS, repoPath); unmerged > 0 {
+					safe = false
+					unsafeReason = fmt.Sprintf("当前分支存在 %d 个未合并/未推送提交", unmerged)
 				}
 			}
 		} else {
@@ -858,6 +863,77 @@ func (s *Scheduler) CleanWorktreeCandidates(ctx context.Context, taskIDs []strin
 }
 
 // ---- Package-private helpers (all prefixed with gitOps to avoid symbol collisions) ----
+
+// gitOpsResolveMainWorktreeHead resolves the main repository HEAD commit SHA either from repoPath
+// or from `git worktree list --porcelain` (where the primary worktree is listed first).
+func gitOpsResolveMainWorktreeHead(ctx context.Context, absWS, repoPath string) string {
+	if repoPath != "" && gitOpsIsGitRepo(ctx, repoPath) {
+		if out, err := gitOpsRun(ctx, repoPath, "rev-parse", "--verify", "HEAD"); err == nil {
+			if sha := strings.TrimSpace(out); sha != "" {
+				return sha
+			}
+		}
+	}
+	wtOut, err := gitOpsRun(ctx, absWS, "worktree", "list", "--porcelain")
+	if err != nil {
+		return ""
+	}
+	var curWT, curHead string
+	for _, rawLine := range strings.Split(wtOut, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			if curWT != "" && curHead != "" && !gitOpsSamePath(curWT, absWS) {
+				return curHead
+			}
+			curWT, curHead = "", ""
+			continue
+		}
+		if strings.HasPrefix(line, "worktree ") {
+			curWT = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		} else if strings.HasPrefix(line, "HEAD ") {
+			h := strings.TrimSpace(strings.TrimPrefix(line, "HEAD "))
+			if h != "" && strings.Trim(h, "0") != "" {
+				curHead = h
+			}
+		}
+	}
+	if curWT != "" && curHead != "" && !gitOpsSamePath(curWT, absWS) {
+		return curHead
+	}
+	return ""
+}
+
+// gitOpsCountUnmergedNoUpstream counts commits reachable from HEAD when no @{u} upstream is configured
+// that are neither reachable from any remote-tracking ref nor ancestors of the main worktree HEAD.
+func gitOpsCountUnmergedNoUpstream(ctx context.Context, absWS, repoPath string) int {
+	if _, err := gitOpsRun(ctx, absWS, "rev-parse", "--verify", "HEAD"); err != nil {
+		return 0
+	}
+	remOut, remErr := gitOpsRun(ctx, absWS, "for-each-ref", "--format=%(refname)", "refs/remotes")
+	hasRemotes := remErr == nil && strings.TrimSpace(remOut) != ""
+	mainHead := gitOpsResolveMainWorktreeHead(ctx, absWS, repoPath)
+
+	var args []string
+	switch {
+	case hasRemotes && mainHead != "":
+		args = []string{"rev-list", "--count", "HEAD", "--not", mainHead, "--remotes"}
+	case mainHead != "":
+		args = []string{"rev-list", "--count", mainHead + "..HEAD"}
+	case hasRemotes:
+		args = []string{"rev-list", "--count", "HEAD", "--not", "--remotes"}
+	default:
+		args = []string{"rev-list", "--count", "HEAD", "--not", "--branches"}
+	}
+	out, err := gitOpsRun(ctx, absWS, args...)
+	if err != nil {
+		return 0
+	}
+	n, pErr := strconv.Atoi(strings.TrimSpace(out))
+	if pErr != nil || n < 0 {
+		return 0
+	}
+	return n
+}
 
 func gitOpsTimeoutCtx(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < d {

@@ -530,6 +530,40 @@ func (c *PeerClient) markRouteFailed(rt string, err error) {
 	}
 }
 
+func routeInList(baseURL string, routes []string) bool {
+	norm := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if norm == "" {
+		return false
+	}
+	for _, rt := range routes {
+		if strings.TrimRight(strings.TrimSpace(rt), "/") == norm {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *PeerClient) hasOtherAvailableRoute(routes []string, currentBaseURL string) bool {
+	sorted := sortPeerRoutes(routes)
+	cur := strings.TrimRight(strings.TrimSpace(currentBaseURL), "/")
+	now := time.Now()
+	if c.nowFn != nil {
+		now = c.nowFn()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, rt := range sorted {
+		if rt == cur {
+			continue
+		}
+		bo := c.routeBackoff[rt]
+		if bo.until.IsZero() || !now.Before(bo.until) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarget) (string, *peerCachedSession, error) {
 	targetHostID, remoteHostPub, err := c.resolveTargetIdentity(target)
 	if err != nil {
@@ -545,9 +579,13 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 		now = c.nowFn()
 	}
 	c.mu.Lock()
-	if cached := c.sessions[targetHostID]; cached != nil && now.Add(30*time.Second).Before(cached.expiresAt) {
-		c.mu.Unlock()
-		return targetHostID, cached, nil
+	if cached := c.sessions[targetHostID]; cached != nil {
+		if !routeInList(cached.baseURL, routes) {
+			delete(c.sessions, targetHostID)
+		} else if now.Add(30*time.Second).Before(cached.expiresAt) {
+			c.mu.Unlock()
+			return targetHostID, cached, nil
+		}
 	}
 	c.mu.Unlock()
 
@@ -562,9 +600,13 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 		now = time.Now()
 	}
 	c.mu.Lock()
-	if cached := c.sessions[targetHostID]; cached != nil && now.Add(30*time.Second).Before(cached.expiresAt) {
-		c.mu.Unlock()
-		return targetHostID, cached, nil
+	if cached := c.sessions[targetHostID]; cached != nil {
+		if !routeInList(cached.baseURL, routes) {
+			delete(c.sessions, targetHostID)
+		} else if now.Add(30*time.Second).Before(cached.expiresAt) {
+			c.mu.Unlock()
+			return targetHostID, cached, nil
+		}
 	}
 	c.mu.Unlock()
 
@@ -619,7 +661,17 @@ func (c *PeerClient) CallRPC(ctx context.Context, target PeerTarget, action stri
 		if err != nil {
 			return connectproto.MobileRPCResponse{}, 0, err
 		}
-		rpcResp, statusCode, retrySession, err := c.sendEncryptedRPC(ctx, targetHostID, sess, action, rawPayload, clientRequestID)
+		rpcResp, statusCode, retrySession, routeFailed, err := c.sendEncryptedRPC(ctx, targetHostID, sess, action, rawPayload, clientRequestID)
+		if routeFailed {
+			// On attempt == 0, only back off the failed route immediately if another non-backed-off
+			// route is available for failover (e.g. LAN -> Relay). If sess.baseURL is the sole
+			// remaining available route, skip backoff on attempt == 0 so attempt == 1 can
+			// immediately re-handshake on a fresh connection (and getOrEstablishSession will
+			// naturally apply backoff if the handshake itself fails).
+			if attempt > 0 || c.hasOtherAvailableRoute(target.Routes, sess.baseURL) {
+				c.markRouteFailed(sess.baseURL, err)
+			}
+		}
 		if retrySession && attempt == 0 {
 			c.invalidateSessionIfMatch(targetHostID, sess.sessionID)
 			continue
@@ -636,20 +688,20 @@ func (c *PeerClient) sendEncryptedRPC(
 	action string,
 	rawPayload json.RawMessage,
 	clientRequestID string,
-) (connectproto.MobileRPCResponse, int, bool, error) {
+) (connectproto.MobileRPCResponse, int, bool, bool, error) {
 	plain, err := json.Marshal(connectproto.MobileRPCRequest{
 		Action:          action,
 		Payload:         rawPayload,
 		ClientRequestID: clientRequestID,
 	})
 	if err != nil {
-		return connectproto.MobileRPCResponse{}, 0, false, err
+		return connectproto.MobileRPCResponse{}, 0, false, false, err
 	}
 
 	for skewAttempt := 0; skewAttempt < 2; skewAttempt++ {
 		nonce, err := connectproto.RandomNonce96()
 		if err != nil {
-			return connectproto.MobileRPCResponse{}, 0, false, err
+			return connectproto.MobileRPCResponse{}, 0, false, false, err
 		}
 		tsMs := c.nowMsForTarget(targetHostID)
 		aad := []byte(fmt.Sprintf("%s|%d", sess.sessionID, tsMs))
@@ -660,7 +712,7 @@ func (c *PeerClient) sendEncryptedRPC(
 			ct, err = connectproto.EncryptAESGCM(sess.c2sKey, nonce, plain, aad)
 		}
 		if err != nil {
-			return connectproto.MobileRPCResponse{}, 0, false, err
+			return connectproto.MobileRPCResponse{}, 0, false, false, err
 		}
 		reqNonceB64 := connectproto.EncodeB64(nonce)
 		envBytes, err := json.Marshal(connectproto.EncryptedHTTPEnvelope{
@@ -670,12 +722,12 @@ func (c *PeerClient) sendEncryptedRPC(
 			CiphertextB64: connectproto.EncodeB64(ct),
 		})
 		if err != nil {
-			return connectproto.MobileRPCResponse{}, 0, false, err
+			return connectproto.MobileRPCResponse{}, 0, false, false, err
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, sess.baseURL+"/api/rpc", bytes.NewReader(envBytes))
 		if err != nil {
-			return connectproto.MobileRPCResponse{}, 0, false, err
+			return connectproto.MobileRPCResponse{}, 0, false, false, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+sess.token)
@@ -683,18 +735,16 @@ func (c *PeerClient) sendEncryptedRPC(
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			c.markRouteFailed(sess.baseURL, err)
-			return connectproto.MobileRPCResponse{}, 0, true, err
+			return connectproto.MobileRPCResponse{}, 0, true, true, err
 		}
 		const maxPeerRPCResponseBytes = 2 * connectproto.MaxHTTPBodyBytes
 		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPeerRPCResponseBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
-			c.markRouteFailed(sess.baseURL, readErr)
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, readErr
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, true, readErr
 		}
 		if int64(len(rawBody)) > maxPeerRPCResponseBytes {
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, fmt.Errorf("peer rpc response exceeds %d bytes limit", maxPeerRPCResponseBytes)
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, false, fmt.Errorf("peer rpc response exceeds %d bytes limit", maxPeerRPCResponseBytes)
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized {
@@ -703,28 +753,25 @@ func (c *PeerClient) sendEncryptedRPC(
 				c.setClockOffset(targetHostID, skew.ServerTimeMs)
 				continue
 			}
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, fmt.Errorf("peer session unauthorized (%d): %s", resp.StatusCode, truncatePeerErrorBody(rawBody, 512))
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, true, false, fmt.Errorf("peer session unauthorized (%d): %s", resp.StatusCode, truncatePeerErrorBody(rawBody, 512))
 		}
 
 		var outEnv connectproto.EncryptedHTTPEnvelope
 		if err := json.Unmarshal(rawBody, &outEnv); err != nil || outEnv.CiphertextB64 == "" {
 			respErr := fmt.Errorf("unexpected peer rpc response (%d): %s", resp.StatusCode, truncatePeerErrorBody(rawBody, 512))
 			retry := resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode == http.StatusNotFound
-			if retry {
-				c.markRouteFailed(sess.baseURL, respErr)
-			}
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, retry, respErr
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, retry, retry, respErr
 		}
 		if outEnv.SessionID != sess.sessionID {
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, errors.New("peer rpc response session mismatch")
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, false, errors.New("peer rpc response session mismatch")
 		}
 		respNonce, err := connectproto.DecodeB64(outEnv.NonceB64)
 		if err != nil || len(respNonce) != 12 {
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, connectproto.ErrInvalidNonce
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, false, connectproto.ErrInvalidNonce
 		}
 		respCT, err := connectproto.DecodeB64(outEnv.CiphertextB64)
 		if err != nil {
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, false, err
 		}
 		var respAAD []byte
 		if sess.bindReqNonce {
@@ -739,15 +786,15 @@ func (c *PeerClient) sendEncryptedRPC(
 			pt, err = connectproto.DecryptAESGCM(sess.s2cKey, respNonce, respCT, respAAD)
 		}
 		if err != nil {
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, false, err
 		}
 		var rpcResp connectproto.MobileRPCResponse
 		if err := json.Unmarshal(pt, &rpcResp); err != nil {
-			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, err
+			return connectproto.MobileRPCResponse{}, resp.StatusCode, false, false, err
 		}
-		return rpcResp, resp.StatusCode, false, nil
+		return rpcResp, resp.StatusCode, false, false, nil
 	}
-	return connectproto.MobileRPCResponse{}, http.StatusUnauthorized, true, errors.New("peer rpc failed after clock skew retry")
+	return connectproto.MobileRPCResponse{}, http.StatusUnauthorized, true, false, errors.New("peer rpc failed after clock skew retry")
 }
 
 // PushHotOps sends a batch of causal SyncOps directly to an online same-space desktop peer.

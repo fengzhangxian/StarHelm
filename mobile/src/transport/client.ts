@@ -407,6 +407,7 @@ export class ConnectClient {
   private openTimeout: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimeout: ReturnType<typeof setTimeout> | null = null;
+  private pongDeadlineMs = 0;
   private pendingPongResolvers: Array<(ok: boolean) => void> = [];
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
@@ -834,6 +835,16 @@ export class ConnectClient {
       if (negotiatedBindReqNonce) {
         pinnedBindReqNonceByHost.set(this.host.hostId, true);
       }
+      const nowMs = Date.now();
+      if (typeof data.serverTimeMs === 'number' && data.serverTimeMs > 0) {
+        this.clockOffsetMs = data.serverTimeMs - nowMs;
+      }
+      const localExpiresAtMs =
+        data.expiresAtMs && data.serverTimeMs && data.expiresAtMs > data.serverTimeMs
+          ? nowMs + (data.expiresAtMs - data.serverTimeMs)
+          : data.expiresAtMs
+            ? data.expiresAtMs - this.clockOffsetMs
+            : nowMs + 3600_000;
       const shared = x25519SharedSecret(clientX.priv, hostXPub);
       const { c2sKey, s2cKey } = deriveSessionKeys(shared, th);
       return {
@@ -841,7 +852,7 @@ export class ConnectClient {
         token: data.token,
         c2sKey,
         s2cKey,
-        expiresAtMs: data.expiresAtMs || Date.now() + 3600_000,
+        expiresAtMs: localExpiresAtMs,
         baseUrl: route.baseUrl.replace(/\/+$/, ''),
         routeKind: route.kind,
         bindReqNonce: negotiatedBindReqNonce,
@@ -1094,6 +1105,7 @@ export class ConnectClient {
             clearTimeout(this.pongTimeout);
             this.pongTimeout = null;
           }
+          this.pongDeadlineMs = 0;
           this.resolvePendingPongs(true);
           return;
         }
@@ -1207,14 +1219,19 @@ export class ConnectClient {
     }
     return new Promise<boolean>(resolve => {
       this.pendingPongResolvers.push(resolve);
-      if (this.pongTimeout) clearTimeout(this.pongTimeout);
-      this.pongTimeout = setTimeout(() => {
-        this.pongTimeout = null;
-        this.markSessionClosed(this.session?.sessionId || this.wsSessionId);
-        this.session = null;
-        this.closeWebSocketOnly();
-        this.connect({ force: true }).catch(() => {});
-      }, timeoutMs);
+      const nextDeadlineMs = Date.now() + timeoutMs;
+      if (!this.pongTimeout || nextDeadlineMs < this.pongDeadlineMs) {
+        if (this.pongTimeout) clearTimeout(this.pongTimeout);
+        this.pongDeadlineMs = nextDeadlineMs;
+        this.pongTimeout = setTimeout(() => {
+          this.pongTimeout = null;
+          this.pongDeadlineMs = 0;
+          this.markSessionClosed(this.session?.sessionId || this.wsSessionId);
+          this.session = null;
+          this.closeWebSocketOnly();
+          this.connect({ force: true }).catch(() => {});
+        }, timeoutMs);
+      }
     });
   }
 
@@ -1262,6 +1279,7 @@ export class ConnectClient {
       clearTimeout(this.pongTimeout);
       this.pongTimeout = null;
     }
+    this.pongDeadlineMs = 0;
   }
 
   private closeWebSocketOnly(): void {

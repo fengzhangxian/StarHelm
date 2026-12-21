@@ -79,6 +79,28 @@ func (m *splitJobManager) findJobByRunLocked(taskID string, runID uint64, entry 
 	return "", nil
 }
 
+func (m *splitJobManager) findJobLocked(taskID string, entry *splitJobEntry) (string, *splitJobEntry) {
+	if e, ok := m.jobs[taskID]; ok && e != nil && (entry == nil || e == entry) {
+		return taskID, e
+	}
+	if entry != nil {
+		if curID := strings.TrimSpace(entry.job.TaskID); curID != "" {
+			if e, ok := m.jobs[curID]; ok && e == entry {
+				return curID, e
+			}
+		}
+		for k, e := range m.jobs {
+			if e == entry {
+				return k, e
+			}
+		}
+	}
+	if e, ok := m.jobs[taskID]; ok && e != nil {
+		return taskID, e
+	}
+	return "", nil
+}
+
 func normalizeSplitMaxConcurrency(n int) int {
 	if n < 1 {
 		return defaultSplitMaxConcurrency
@@ -1475,7 +1497,7 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 		if len(rewrittenWarnings) > 0 {
 			e.job.Notice = rewrittenWarnings[0]
 		}
-		m.emitChangedLocked(taskID)
+		m.emitChangedLocked(curKey)
 		return
 	}
 
@@ -1992,6 +2014,30 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 		m.mu.Lock()
 		curKey, cur := m.findJobByRunLocked(id, runID, entryPtr)
 		if cur == nil {
+			if res.YunxiaoCreated > 0 {
+				// CancelSplitJob bumped runID while Yunxiao subtasks were already created;
+				// lock the job as Done with DraftItems cleared so Retry can never duplicate them.
+				curKey, cur = m.findJobLocked(id, entryPtr)
+				if cur != nil && cur.job.DeletedAt == nil && !isSplitJobRunningStatus(cur.job.Status) {
+					resCopy := res
+					cur.job.ApplyResult = &resCopy
+					cur.job.DraftItems = nil
+					cur.job.Status = domain.SplitJobDone
+					cur.job.UpdatedAt = doneAt
+					cur.job.FinishedAt = &doneAt
+					cur.job.Stage = fmt.Sprintf("已建 %d 条云效单（取消时部分已生效）", res.YunxiaoCreated)
+					if aErr != nil {
+						cur.job.Notice = fmt.Sprintf("取消前已创建 %d 条云效子单，已锁定完成防止重复建单：%v", res.YunxiaoCreated, aErr)
+					} else {
+						cur.job.Notice = fmt.Sprintf("取消前已创建 %d 条云效子单，已锁定完成防止重复建单", res.YunxiaoCreated)
+					}
+					cur.job.Error = ""
+					m.emitChangedLocked(curKey)
+					m.mu.Unlock()
+					s.emit("state:changed", nil)
+					return
+				}
+			}
 			m.mu.Unlock()
 			return
 		}

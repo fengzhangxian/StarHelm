@@ -22,10 +22,11 @@ type relayHolidayCacheEntry struct {
 }
 
 type relayHolidayCache struct {
-	mu      sync.Mutex
-	dataDir string
-	entries map[int]relayHolidayCacheEntry
-	inflight map[int]*sync.Mutex
+	mu        sync.Mutex
+	dataDir   string
+	entries   map[int]relayHolidayCacheEntry
+	inflight  map[int]*sync.Mutex
+	fetchOpts holidays.FetchOptions // optional test override; empty in production
 }
 
 func newRelayHolidayCache(dataDir string) *relayHolidayCache {
@@ -95,8 +96,28 @@ func (c *relayHolidayCache) get(ctx context.Context, year int) (holidays.YearEnt
 	}
 
 	// Fetch directly from public upstreams (RelayURL intentionally empty to prevent self-recursion)
-	entry, err := holidays.FetchYear(ctx, year, holidays.FetchOptions{})
+	entry, err := holidays.FetchYear(ctx, year, c.fetchOpts)
 	if errors.Is(err, holidays.ErrNotPublishedYet) {
+		// Before caching pending: true, fall back to any valid disk cache or built-in schedule
+		// so known years (e.g. 2025-2026) are never poisoned as pending by upstream 404s.
+		if dp := c.diskPath(year); dp != "" {
+			if raw, rErr := os.ReadFile(dp); rErr == nil && len(raw) > 0 {
+				var cached holidays.YearEntry
+				if json.Unmarshal(raw, &cached) == nil && cached.Year == year && len(cached.Days) > 0 {
+					c.mu.Lock()
+					c.entries[year] = relayHolidayCacheEntry{entry: cached, pending: false, expiresAt: now.Add(6 * time.Hour)}
+					c.mu.Unlock()
+					return cached, false, nil
+				}
+			}
+		}
+		if builtin := filterYearDays(holidays.BuiltinStatutoryDays(), year); len(builtin) > 0 {
+			fallback := holidays.YearEntry{Year: year, Source: "builtin", FetchedAt: now, Days: builtin}
+			c.mu.Lock()
+			c.entries[year] = relayHolidayCacheEntry{entry: fallback, pending: false, expiresAt: now.Add(6 * time.Hour)}
+			c.mu.Unlock()
+			return fallback, false, nil
+		}
 		c.mu.Lock()
 		c.entries[year] = relayHolidayCacheEntry{
 			entry:     entry,
@@ -151,6 +172,21 @@ func filterYearDays(all map[string]string, year int) map[string]string {
 	return out
 }
 
+func (s *Server) holidayCache() *relayHolidayCache {
+	s.mu.RLock()
+	hc := s.holidays
+	s.mu.RUnlock()
+	if hc != nil {
+		return hc
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.holidays == nil {
+		s.holidays = newRelayHolidayCache(s.cfg.SyncDataDir)
+	}
+	return s.holidays
+}
+
 // handleHolidays serves GET /v1/holidays/{year} as a public, cached, zero-key holiday proxy
 // so corporate/offline-proxy StarHelm desktops can fetch Chinese statutory schedules directly from their Relay.
 func (s *Server) handleHolidays(w http.ResponseWriter, r *http.Request) {
@@ -171,12 +207,10 @@ func (s *Server) handleHolidays(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid year", http.StatusBadRequest)
 		return
 	}
-	if s.holidays == nil {
-		s.holidays = newRelayHolidayCache(s.cfg.SyncDataDir)
-	}
+	hc := s.holidayCache()
 	hCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	entry, pending, fErr := s.holidays.get(hCtx, year)
+	entry, pending, fErr := hc.get(hCtx, year)
 	if fErr != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)

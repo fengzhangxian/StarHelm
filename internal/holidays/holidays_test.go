@@ -2,6 +2,7 @@ package holidays
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -119,5 +120,108 @@ func TestShouldRefreshYearPolicy(t *testing.T) {
 	}
 	if ShouldRefreshYear(2027, populatedNext, nowDec) {
 		t.Fatalf("expected populated next-year cache <30d not to refresh")
+	}
+}
+
+func TestWave39FetchYearRelayPlainText404NotPending(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/relay/2027":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("404 page not found\n"))
+		case "/relay-pending/2029":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"year":2029,"pending":true,"days":{}}`))
+		case "/upstream-404/2027.json":
+			w.WriteHeader(http.StatusNotFound)
+		case "/upstream-502/2027.json", "/upstream-502/2029.json":
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Old starhelm-relay plain-text 404 + upstream 502 MUST return an error, NOT ErrNotPublishedYet.
+	_, err := FetchYear(context.Background(), 2027, FetchOptions{
+		HTTPClient: srv.Client(),
+		Sources: []SourceSpec{
+			{Name: "starhelm-relay", URLTemplate: srv.URL + "/relay/%d"},
+			{Name: "holiday-cn-fastly", URLTemplate: srv.URL + "/upstream-502/%d.json"},
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected error on relay plain-text 404 + upstream 502")
+	}
+	if errors.Is(err, ErrNotPublishedYet) {
+		t.Fatalf("plain-text 404 from starhelm-relay must NOT return ErrNotPublishedYet, got %v", err)
+	}
+
+	// 2. Upstream 404 + another upstream 502 MUST return error rather than poisoning negative cache.
+	_, err2 := FetchYear(context.Background(), 2027, FetchOptions{
+		HTTPClient: srv.Client(),
+		Sources: []SourceSpec{
+			{Name: "holiday-cn-fastly", URLTemplate: srv.URL + "/upstream-404/%d.json"},
+			{Name: "holiday-cn-github", URLTemplate: srv.URL + "/upstream-502/%d.json"},
+		},
+	})
+	if err2 == nil || errors.Is(err2, ErrNotPublishedYet) {
+		t.Fatalf("mixed 404 + 502 must NOT return ErrNotPublishedYet, got %v", err2)
+	}
+
+	// 3. Authoritative JSON pending: true from starhelm-relay DOES return ErrNotPublishedYet even if fallback 502s.
+	entry3, err3 := FetchYear(context.Background(), 2029, FetchOptions{
+		HTTPClient: srv.Client(),
+		Sources: []SourceSpec{
+			{Name: "starhelm-relay", URLTemplate: srv.URL + "/relay-pending/%d"},
+			{Name: "holiday-cn-fastly", URLTemplate: srv.URL + "/upstream-502/%d.json"},
+		},
+	})
+	if !errors.Is(err3, ErrNotPublishedYet) || entry3.Source != "pending" {
+		t.Fatalf("expected authoritative JSON pending to return ErrNotPublishedYet, got entry=%+v err=%v", entry3, err3)
+	}
+}
+
+func TestWave39FetchYearSlowMirrorBudgetFailover(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow/2027.json":
+			// Block longer than the 4s per-source budget until client cancels.
+			select {
+			case <-time.After(7 * time.Second):
+				w.WriteHeader(http.StatusGatewayTimeout)
+			case <-r.Context().Done():
+			}
+		case "/fast/2027.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"year":2027,"days":[{"date":"2027-01-01","isOffDay":true},{"date":"2027-02-06","isOffDay":true}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	entry, err := FetchYear(ctx, 2027, FetchOptions{
+		HTTPClient: srv.Client(),
+		Sources: []SourceSpec{
+			{Name: "slow-mirror", URLTemplate: srv.URL + "/slow/%d.json"},
+			{Name: "fast-mirror", URLTemplate: srv.URL + "/fast/%d.json"},
+		},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected failover to fast-mirror inside 10s budget, got err=%v (elapsed=%v)", err, elapsed)
+	}
+	if entry.Source != "fast-mirror" || entry.Days["2027-01-01"] != "off" {
+		t.Fatalf("unexpected failover entry: %+v", entry)
+	}
+	if elapsed > 7*time.Second {
+		t.Fatalf("expected slow source to be cut off near 4s budget, took %v", elapsed)
 	}
 }
