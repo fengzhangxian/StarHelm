@@ -7544,6 +7544,73 @@ body.has-open-dock .incoming-toast {
   transform-origin: center center; will-change: transform;
   -webkit-user-select: none; user-select: none; -webkit-user-drag: none;
 }
+.lb-counter {
+  font-size: 11.5px; font-weight: 600; color: var(--text-2);
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--surface-3); border: 1px solid var(--line);
+  font-variant-numeric: tabular-nums; flex-shrink: 0;
+}
+.lb-nav-btn {
+  position: absolute; top: 50%; transform: translateY(-50%); z-index: 4;
+  width: 40px; height: 40px; border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 20, 30, 0.54); color: #f8fafc;
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+}
+.lb-nav-btn.lb-prev { left: 16px; }
+.lb-nav-btn.lb-next { right: 16px; }
+.lb-nav-btn:hover {
+  background: rgba(15, 20, 30, 0.78); border-color: var(--accent);
+  transform: translateY(-50%) scale(1.06);
+}
+.lb-nav-btn:active { transform: translateY(-50%) scale(0.96); }
+.lb-nav-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[data-mode="light"] .lb-nav-btn {
+  background: rgba(255, 255, 255, 0.84); color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12);
+}
+[data-mode="light"] .lb-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.96); border-color: var(--accent);
+}
+.lb-loading-pill {
+  position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 4;
+  padding: 4px 12px; border-radius: 999px; font-size: 11.5px; color: #f8fafc;
+  background: rgba(15, 20, 30, 0.72); border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+[data-mode="light"] .lb-loading-pill {
+  background: rgba(255, 255, 255, 0.9); color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+.lb-thumbs {
+  display: flex; align-items: center; justify-content: safe center; gap: 7px;
+  padding: 8px 14px; border-top: 1px solid var(--line);
+  background: var(--surface-2); overflow-x: auto; flex-shrink: 0;
+}
+.lb-thumbs::-webkit-scrollbar { height: 5px; }
+.lb-thumbs::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
+.lb-thumb {
+  position: relative; flex: 0 0 auto; width: 46px; height: 46px; padding: 0;
+  border-radius: 7px; overflow: hidden; cursor: pointer;
+  border: 2px solid transparent; background: var(--surface-3);
+  opacity: 0.62; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums;
+  transition: opacity 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+.lb-thumb:hover { opacity: 0.92; border-color: var(--line-hi); }
+.lb-thumb.active {
+  opacity: 1; border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.lb-thumb img {
+  width: 100%; height: 100%; object-fit: cover; display: block;
+  -webkit-user-drag: none; user-select: none;
+}
 
 /* ==========================================================================
    Data Dashboard Panel (Theme-Aware Bento Grid + SVG Daily Trend Chart)

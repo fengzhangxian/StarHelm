@@ -948,6 +948,7 @@
     <div class="modal-box lb-modal-box" role="dialog" aria-modal="true" aria-labelledby="lbTitle">
       <div class="modal-hd" style="align-items:center;gap:10px">
         <strong id="lbTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0">图片预览</strong>
+        <span class="lb-counter" id="lbCounter" style="display:none"></span>
         <span id="lbDims" style="font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums;flex-shrink:0"></span>
         <div class="lb-tools no-modal-drag">
           <button class="btn lb-tbtn" id="lbZoomOut" title="缩小 (-)">−</button>
@@ -962,9 +963,13 @@
           <button class="icon-btn" id="closeLightbox" title="关闭 (Esc)" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
       </div>
-      <div class="lb-viewport" id="lbViewport" title="滚轮缩放 · 按住拖动平移 · 双击放大/还原">
+      <div class="lb-viewport" id="lbViewport" title="滚轮缩放 · 按住拖动平移 · 双击放大/还原 · ←/→ 切换图片">
+        <button type="button" class="lb-nav-btn lb-prev no-modal-drag" id="lbPrev" style="display:none" title="上一张 (←)" aria-label="上一张"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
         <img id="lbImg" alt="图片预览" draggable="false" />
+        <span class="lb-loading-pill" id="lbLoadingPill" style="display:none">加载原图中…</span>
+        <button type="button" class="lb-nav-btn lb-next no-modal-drag" id="lbNext" style="display:none" title="下一张 (→)" aria-label="下一张"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
       </div>
+      <div class="lb-thumbs no-modal-drag" id="lbThumbs" style="display:none" role="listbox" aria-label="图片列表"></div>
     </div>
   </div>
 
