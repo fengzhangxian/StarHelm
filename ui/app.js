@@ -8274,12 +8274,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function getPendingAppendedSubtasks(t) {
     if (!t || t.st !== 'review' || !Array.isArray(t.subtasks) || !t.subtasks.length) return [];
-    const lastOutMs = t.lastOutputAt ? Date.parse(t.lastOutputAt) : 0;
+    const parseMs = v => {
+      if (!v) return 0;
+      const ms = Date.parse(v);
+      return Number.isFinite(ms) ? ms : 0;
+    };
+    let latestRunMs = Math.max(parseMs(t.lastOutputAt), parseMs(t.endedAt), parseMs(t.completedAt));
+    if (Array.isArray(t.steps) && t.steps.length) {
+      for (let i = t.steps.length - 1; i >= 0; i--) {
+        const st = t.steps[i];
+        if (!st || (st.kind !== 'OUT' && st.kind !== 'TOOL' && st.kind !== 'THINK')) continue;
+        const ms = parseMs(st.ts || st.createdAt);
+        if (ms > latestRunMs) latestRunMs = ms;
+        break;
+      }
+    }
+    const updatedMs = parseMs(t.updatedAt);
     return t.subtasks.filter(s => {
       if (!s || s.isHost || s.done || !s.addedAt) return false;
-      const addMs = Date.parse(s.addedAt);
-      if (!Number.isFinite(addMs)) return false;
-      return !Number.isFinite(lastOutMs) || lastOutMs <= 0 || addMs > lastOutMs;
+      const addMs = parseMs(s.addedAt);
+      if (addMs <= 0) return false;
+      if (latestRunMs > 0) {
+        return addMs > latestRunMs;
+      }
+      // On remote-synced hosts, LastOutputAt is intentionally excluded from sync ops;
+      // fall back to synced UpdatedAt with a 15s grace window so freshly appended subtasks still show
+      // as pending, while historical subtasks from earlier turns/days never falsely resurface.
+      if (updatedMs > 0 && updatedMs - addMs > 15000) {
+        return false;
+      }
+      return true;
     });
   }
 
@@ -15906,7 +15930,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="review-dock-l">
               <i class="s-dot ${hasPendingAppended ? 'warn pulse' : 'review'}" style="flex-shrink:0"></i>
               <strong style="flex-shrink:0">${hasPendingAppended ? `有 ${pendingAppendedSubs.length} 项追加待办未执行` : `执行完毕 · ${esc(tLbl('review'))}`}</strong>
-              <span class="review-dock-snip${hasSummary ? ' is-clickable' : ''}"${hasSummary ? ` data-open-outcome="${esc(t.id)}"` : ''} data-md-tip-task="${esc(t.id)}">${esc(hasPendingAppended ? pendingAppendedSubs.map(s => `「${s.title || s.id}」`).join('、') : ((t.files || []).length > 0 ? (t.sec > 0 ? `耗时 ${fmt(t.sec)}` : '') : `纯文本交付${t.sec > 0 ? ` · ${fmt(t.sec)}` : ''}`))}</span>
+              <span class="review-dock-snip${hasPendingAppended || hasSummary ? ' is-clickable' : ''}"${hasPendingAppended ? ` data-open-req="${esc(pendingAppendedSubs.length === 1 ? (pendingAppendedSubs[0].id || pendingAppendedSubs[0].taskId || t.id) : t.id)}" title="查看追加子任务需求详情"` : (hasSummary ? ` data-open-outcome="${esc(t.id)}"` : '')} data-md-tip-task="${esc(t.id)}">${esc(hasPendingAppended ? pendingAppendedSubs.map(s => `「${s.title || s.id}」`).join('、') : ((t.files || []).length > 0 ? (t.sec > 0 ? `耗时 ${fmt(t.sec)}` : '') : `纯文本交付${t.sec > 0 ? ` · ${fmt(t.sec)}` : ''}`))}</span>
             </div>
             <div class="review-dock-acts">
               ${hasPendingAppended ? `<button type="button" class="btn primary" data-run-appended="${esc(t.id)}" title="唤醒原会话继续执行新追加的待办子任务">继续执行追加项 (${pendingAppendedSubs.length})</button>` : ''}
