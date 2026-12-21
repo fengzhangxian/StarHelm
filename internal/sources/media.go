@@ -52,8 +52,20 @@ var (
 		".mp3": true, ".wav": true, ".m4a": true, ".amr": true, ".ogg": true, ".aac": true, ".flac": true,
 		".apk": true, ".ipa": true, ".dmg": true,
 	}
-	mediaThisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
-	mediaCGNATPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	mediaBlockedV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),          // RFC 1122 "this network"
+		netip.MustParsePrefix("100.64.0.0/10"),      // RFC 6598 CGNAT / shared address space
+		netip.MustParsePrefix("240.0.0.0/4"),        // RFC 1112 reserved for future use
+		netip.MustParsePrefix("255.255.255.255/32"), // RFC 919 limited broadcast
+	}
+	mediaBlockedV6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 NAT64 well-known prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 NAT64 local-use prefix
+		netip.MustParsePrefix("2001::/32"),      // RFC 4380 Teredo tunneling
+		netip.MustParsePrefix("100::/64"),       // RFC 6666 discard-only address block
+		netip.MustParsePrefix("::/96"),          // RFC 4291 deprecated IPv4-compatible IPv6
+		netip.MustParsePrefix("2002::/16"),      // RFC 3056 6to4
+	}
 
 	errBlockedMediaTarget = errors.New("附件目标地址被安全策略拦截（禁止访问本机回环、私网、链路本地、云元数据、组播或未指定地址）")
 
@@ -1590,7 +1602,7 @@ func isBlockedMediaIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	if addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() ||
@@ -1600,8 +1612,18 @@ func isBlockedMediaIP(addr netip.Addr) bool {
 		addr.IsInterfaceLocalMulticast() {
 		return true
 	}
-	if addr.Is4() && (mediaThisNetworkPrefix.Contains(addr) || mediaCGNATPrefix.Contains(addr)) {
-		return true
+	if addr.Is4() {
+		for _, pfx := range mediaBlockedV4Prefixes {
+			if pfx.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pfx := range mediaBlockedV6Prefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
 	}
 	return false
 }

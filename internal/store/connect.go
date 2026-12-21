@@ -90,6 +90,8 @@ func (s *Store) UpsertPairedMobileDevice(ctx context.Context, dev domain.PairedM
 	if dev.PairedAt.IsZero() {
 		dev.PairedAt = now
 	}
+	pubKey := strings.TrimSpace(dev.DevicePubKey)
+	dev.DevicePubKey = pubKey
 	raw, err := json.Marshal(dev)
 	if err != nil {
 		return err
@@ -99,16 +101,13 @@ func (s *Store) UpsertPairedMobileDevice(ctx context.Context, dev domain.PairedM
 		return err
 	}
 	defer s.rollbackTx(tx)
-	_, err = tx.ExecContext(ctx, `
+	if _, err = tx.ExecContext(ctx, `DELETE FROM connect_paired_devices WHERE id = ? OR device_pub_key = ?`, dev.ID, pubKey); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `
 		INSERT INTO connect_paired_devices (id, device_pub_key, fingerprint, payload_json, updated_at)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(device_pub_key) DO UPDATE SET
-			id = excluded.id,
-			fingerprint = excluded.fingerprint,
-			payload_json = excluded.payload_json,
-			updated_at = excluded.updated_at`,
-		dev.ID, strings.TrimSpace(dev.DevicePubKey), dev.Fingerprint, string(raw), now.Format(time.RFC3339Nano))
-	if err != nil {
+		VALUES (?, ?, ?, ?, ?)`,
+		dev.ID, pubKey, dev.Fingerprint, string(raw), now.Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
 	return s.commitTxWith(tx, s.invalidatePairedDevicesCache)

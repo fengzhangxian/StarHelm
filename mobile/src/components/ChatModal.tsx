@@ -517,6 +517,7 @@ function ChatModalInner({
   const stoppingRef = useRef(false);
   const msgActionInFlightRef = useRef(false);
   const queueOpInFlightRef = useRef(false);
+  const pickingImgRef = useRef(false);
   const refSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refSearchSeqRef = useRef(0);
 
@@ -862,14 +863,16 @@ function ChatModalInner({
         listReqSeqRef.current++;
         const nextSess = { ...res.session, running: true };
         setSessions(prev => prev.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s)));
-        setDetail(prev => {
-          const existingMsgs = prev?.session?.id === nextSess.id ? prev.messages || [] : [];
-          const nextMsgs =
-            res.userMessage && !existingMsgs.some(m => m.id === res.userMessage!.id)
-              ? [...existingMsgs, res.userMessage!]
-              : existingMsgs;
-          return { session: nextSess, messages: nextMsgs, running: true };
-        });
+        if (activeIdRef.current === cur || (nextSess?.id && activeIdRef.current === nextSess.id)) {
+          setDetail(prev => {
+            const existingMsgs = prev?.session?.id === nextSess.id ? prev.messages || [] : [];
+            const nextMsgs =
+              res.userMessage && !existingMsgs.some(m => m.id === res.userMessage!.id)
+                ? [...existingMsgs, res.userMessage!]
+                : existingMsgs;
+            return { session: nextSess, messages: nextMsgs, running: true };
+          });
+        }
       }
       void refreshSessions(false);
     } catch (e) {
@@ -898,26 +901,35 @@ function ChatModalInner({
   };
 
   const handlePickImage = async () => {
+    if (pickingImgRef.current) return;
     if (pendingImgs.length >= MAX_PENDING_IMAGES) {
       Alert.alert('附件已达上限', `单条消息最多附带 ${MAX_PENDING_IMAGES} 张截图`);
       return;
     }
+    pickingImgRef.current = true;
+    const originSid = activeIdRef.current;
     try {
       const picked = await pickCompressedScreenshot();
-      if (!picked || !mountedRef.current) return;
-      setPendingImgs(prev => [
-        ...prev,
-        {
-          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name: picked.name,
-          mimeType: picked.mimeType,
-          dataBase64: `data:${picked.mimeType};base64,${picked.dataBase64}`,
-          previewUri: picked.uri,
-        },
-      ]);
+      if (!picked || !mountedRef.current || activeIdRef.current !== originSid) return;
+      setPendingImgs(prev =>
+        prev.length >= MAX_PENDING_IMAGES
+          ? prev
+          : [
+              ...prev,
+              {
+                id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                name: picked.name,
+                mimeType: picked.mimeType,
+                dataBase64: `data:${picked.mimeType};base64,${picked.dataBase64}`,
+                previewUri: picked.uri,
+              },
+            ],
+      );
     } catch (e) {
       if (!mountedRef.current) return;
       Alert.alert('选择图片失败', e instanceof Error ? e.message : String(e));
+    } finally {
+      pickingImgRef.current = false;
     }
   };
 

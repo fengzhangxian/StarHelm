@@ -3537,6 +3537,9 @@ func deleteKeysParallel(ctx context.Context, mb mailbox.SyncMailbox, keys []stri
 	}
 	if n == 1 || maxWorkers <= 1 {
 		for _, k := range keys {
+			if ctx.Err() != nil {
+				return
+			}
 			_ = mb.Delete(ctx, k, "")
 		}
 		return
@@ -3552,6 +3555,9 @@ func deleteKeysParallel(ctx context.Context, mb mailbox.SyncMailbox, keys []stri
 		go func() {
 			defer wg.Done()
 			for {
+				if ctx.Err() != nil {
+					return
+				}
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= n {
 					return
@@ -3733,9 +3739,43 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 		}
 
 		// Apply fetched peer listings in deterministic sorted peer order.
+		// Track woken peers that finished cleanly so any early error or partial chunk failure
+		// re-queues incomplete peers (and their snapshot wake flags) instead of silently dropping them.
+		completedPeers := make(map[string]bool, len(wokenPeers))
+		failedSnaps := make(map[string]bool)
+		requeueIncompleteWoken := func() {
+			if !targetedWake || len(wokenPeers) == 0 {
+				return
+			}
+			var incomplete []string
+			for _, hid := range wokenPeers {
+				if !completedPeers[hid] {
+					incomplete = append(incomplete, hid)
+				}
+			}
+			if len(incomplete) == 0 {
+				return
+			}
+			e.mu.Lock()
+			if e.pendingWakeHosts == nil {
+				e.pendingWakeHosts = make(map[string]bool)
+			}
+			for _, hid := range incomplete {
+				e.pendingWakeHosts[hid] = true
+				if wokenSnaps[hid] || failedSnaps[hid] {
+					if e.pendingWakeSnapshots == nil {
+						e.pendingWakeSnapshots = make(map[string]bool)
+					}
+					e.pendingWakeSnapshots[hid] = true
+				}
+			}
+			e.mu.Unlock()
+		}
+
 		for i := range peerResults {
 			pr := &peerResults[i]
 			if pr.err != nil {
+				requeueIncompleteWoken()
 				return totalSummary, pr.err
 			}
 			if pr.cursor == nil {
@@ -3743,6 +3783,7 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			}
 			if pr.opsNotMod && pr.snapNotMod {
 				// Both per-host listings returned 304 Not Modified: skip in O(1) / 0 bytes.
+				completedPeers[pr.hid] = true
 				continue
 			}
 			hid := pr.hid
@@ -3769,6 +3810,7 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			hostSummary, snapOK, opsOK, fatalErr := e.applyPeerHostChunks(ctx, mb, meta.SpaceID, meta.GroupEpoch, hid, sub.OpsKey, pr.cursor, snapKeys, opKeys)
 			totalSummary.Merge(hostSummary)
 			if fatalErr != nil {
+				requeueIncompleteWoken()
 				return totalSummary, fatalErr
 			}
 
@@ -3798,7 +3840,15 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 
 			pr.cursor.LastSeenAt = e.nowFn().UTC()
 			_ = e.store.SaveSyncCursor(ctx, *pr.cursor)
+
+			if !snapOK {
+				failedSnaps[hid] = true
+			}
+			if snapOK && opsOK {
+				completedPeers[hid] = true
+			}
 		}
+		requeueIncompleteWoken()
 		return totalSummary, nil
 	}
 
@@ -4595,12 +4645,16 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	renewStop := make(chan struct{})
 	var renewWG sync.WaitGroup
 	var leaseMu sync.Mutex
+	var leaseLost atomic.Bool
 	lastRenew := e.nowFn()
 	maybeRenewLease := func() {
 		leaseMu.Lock()
-		if e.nowFn().Sub(lastRenew) > 60*time.Second {
+		if !leaseLost.Load() && e.nowFn().Sub(lastRenew) > 60*time.Second {
 			if rErr := e.RenewLease(gcCtx, tok, 2*time.Minute); rErr == nil {
 				lastRenew = e.nowFn()
+			} else if isLeaseLostError(rErr) {
+				leaseLost.Store(true)
+				gcCancel()
 			}
 		}
 		leaseMu.Unlock()
@@ -4618,8 +4672,13 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 				return
 			case <-tk.C:
 				leaseMu.Lock()
-				if rErr := e.RenewLease(gcCtx, tok, 2*time.Minute); rErr == nil {
-					lastRenew = e.nowFn()
+				if !leaseLost.Load() {
+					if rErr := e.RenewLease(gcCtx, tok, 2*time.Minute); rErr == nil {
+						lastRenew = e.nowFn()
+					} else if isLeaseLostError(rErr) {
+						leaseLost.Store(true)
+						gcCancel()
+					}
 				}
 				leaseMu.Unlock()
 			}
@@ -4800,12 +4859,18 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 			}()
 		}
 		wg.Wait()
+		if leaseLost.Load() {
+			return false, nil
+		}
 		if firstErr != nil {
 			return false, firstErr
 		}
 	}
 
 	maybeRenewLease()
+	if leaseLost.Load() || gcCtx.Err() != nil || (tok != nil && !e.IsLeaseHeldBySelf(tok.LogicalName)) {
+		return false, nil
+	}
 	cutoff := e.nowFn().UTC().Add(-cutoffAge)
 	var keysToDelete []string
 	for _, b := range blobs {
@@ -4817,7 +4882,13 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 			keysToDelete = append(keysToDelete, b.Key)
 		}
 	}
+	if leaseLost.Load() || gcCtx.Err() != nil || (tok != nil && !e.IsLeaseHeldBySelf(tok.LogicalName)) {
+		return false, nil
+	}
 	deleteKeysParallel(gcCtx, mb, keysToDelete, mailboxDeleteWorkers)
+	if leaseLost.Load() || gcCtx.Err() != nil {
+		return false, nil
+	}
 	nowGC := e.nowFn().UTC()
 	var metaToSave *domain.SyncSpaceMeta
 	e.mu.Lock()
@@ -5613,6 +5684,12 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 				OwnerHostID: updated.Payload.OwnerHostID,
 				ExpiresAtMs: updated.Payload.ExpiresAtMs,
 			}, true, nil
+		} else if isLeaseLostError(rErr) {
+			e.mu.Lock()
+			if cur, ok := e.heldLeases[logicalName]; ok && cur != nil && cur.Payload.ClaimID == heldCopy.Payload.ClaimID {
+				delete(e.heldLeases, logicalName)
+			}
+			e.mu.Unlock()
 		}
 		// Renew failed (e.g., 412 conflict or expired): fall through cleanly to full lm.Acquire.
 	}
@@ -5621,29 +5698,16 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 	if err != nil {
 		var held *LeaseHeldError
 		if errors.As(err, &held) {
+			e.mu.Lock()
+			delete(e.heldLeases, logicalName)
 			if isWorkerLease && held.Holder.ExpiresAtMs > nowMs {
-				recheck := time.UnixMilli(held.Holder.ExpiresAtMs)
-				var capAt time.Time
-				if logicalName == "worker:dingtalk_intake" {
-					// Preserve fast standby takeover for early-releasable intake lease.
-					capAt = now.Add(45 * time.Second)
-				} else {
-					maxCap := 5 * time.Minute
-					if ttl > 0 && ttl < maxCap {
-						maxCap = ttl
-					}
-					capAt = now.Add(maxCap)
-				}
-				if recheck.After(capAt) {
-					recheck = capAt
-				}
-				e.mu.Lock()
+				recheck := remoteLeaseRecheckAt(logicalName, now, held.Holder.ExpiresAtMs, ttl)
 				if e.remoteLeaseHolders == nil {
 					e.remoteLeaseHolders = make(map[string]cachedRemoteLease)
 				}
 				e.remoteLeaseHolders[logicalName] = cachedRemoteLease{holder: held.Holder, recheckAt: recheck}
-				e.mu.Unlock()
 			}
+			e.mu.Unlock()
 			return nil, false, held
 		}
 		// When offline / unreachable, allow local execution (protected by offline dual-run circuit breaker on reconnect).
@@ -5675,6 +5739,35 @@ func (e *Engine) evictExpiredLeasesLocked() {
 	}
 }
 
+func isLeaseLostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var held *LeaseHeldError
+	return errors.Is(err, mailbox.ErrPreconditionFailed) ||
+		errors.Is(err, mailbox.ErrNotFound) ||
+		errors.As(err, &held)
+}
+
+func remoteLeaseRecheckAt(logicalName string, now time.Time, expiresAtMs int64, ttl time.Duration) time.Time {
+	recheck := time.UnixMilli(expiresAtMs)
+	var capAt time.Time
+	if logicalName == "worker:dingtalk_intake" {
+		// Preserve fast standby takeover for early-releasable intake lease.
+		capAt = now.Add(45 * time.Second)
+	} else {
+		maxCap := 5 * time.Minute
+		if ttl > 0 && ttl < maxCap {
+			maxCap = ttl
+		}
+		capAt = now.Add(maxCap)
+	}
+	if recheck.After(capAt) {
+		recheck = capAt
+	}
+	return recheck
+}
+
 func (e *Engine) RenewLease(ctx context.Context, tok *domain.SyncLeaseToken, ttl time.Duration) error {
 	if tok == nil {
 		return nil
@@ -5692,6 +5785,24 @@ func (e *Engine) RenewLease(ctx context.Context, tok *domain.SyncLeaseToken, ttl
 		return nil
 	}
 	if err := lm.Renew(ctx, &hCopy, ttl); err != nil {
+		if isLeaseLostError(err) {
+			var held *LeaseHeldError
+			hasHeldErr := errors.As(err, &held)
+			now := e.nowFn()
+			nowMs := now.UTC().UnixMilli()
+			e.mu.Lock()
+			if cur, ok := e.heldLeases[tok.LogicalName]; ok && cur != nil && cur.Payload.ClaimID == hCopy.Payload.ClaimID {
+				delete(e.heldLeases, tok.LogicalName)
+			}
+			if hasHeldErr && strings.HasPrefix(tok.LogicalName, "worker:") && held.Holder.ExpiresAtMs > nowMs {
+				recheck := remoteLeaseRecheckAt(tok.LogicalName, now, held.Holder.ExpiresAtMs, ttl)
+				if e.remoteLeaseHolders == nil {
+					e.remoteLeaseHolders = make(map[string]cachedRemoteLease)
+				}
+				e.remoteLeaseHolders[tok.LogicalName] = cachedRemoteLease{holder: held.Holder, recheckAt: recheck}
+			}
+			e.mu.Unlock()
+		}
 		return err
 	}
 	e.mu.Lock()

@@ -3139,10 +3139,10 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err != nil {
 			return tryRemotePreviewLocalFile(err)
 		}
-		ext := strings.ToLower(filepath.Ext(absPath))
-		if isBlockedExecutableExt(ext) {
+		if isBlockedExecutablePath(absPath) {
 			return nil, errors.New("安全限制：不支持预览可执行程序或系统二进制（" + filepath.Base(absPath) + "）")
 		}
+		ext := strings.ToLower(filepath.Ext(absPath))
 		fi, err := os.Stat(absPath)
 		if err != nil || fi.IsDir() {
 			return tryRemotePreviewLocalFile(errors.New("未找到本地文件：" + filepath.Base(absPath)))

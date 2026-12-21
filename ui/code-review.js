@@ -620,6 +620,13 @@
     }, 500);
   }
 
+  function cancelPendingDraftSave(id) {
+    if (!id) return;
+    clearTimeout(S.draftSaveTimers[id]);
+    delete S.draftSaveTimers[id];
+    delete S.dirtyDrafts[id];
+  }
+
   async function flushDraftSave(id) {
     clearTimeout(S.draftSaveTimers[id]);
     delete S.draftSaveTimers[id];
@@ -726,6 +733,7 @@
     if (req.action === 'PASS' || req.action === 'NOT_PASS' || req.action === 'COMMENT_ONLY') {
       await submitReview(item, req.action, false);
     } else if (req.action === 'dismiss') {
+      cancelPendingDraftSave(item.id);
       try {
         const res = await C().callBackend('dismissCodeReview', { id: item.id });
         if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
@@ -734,6 +742,7 @@
         rerenderIfActive(true);
       } catch (err) { C()?.toast?.('操作失败：' + (err?.message || err), 'warn'); updateDetailDOM(); }
     } else if (req.action === 'delete') {
+      cancelPendingDraftSave(item.id);
       try {
         const res = await C().callBackend('deleteCodeReview', { id: item.id });
         if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
@@ -2740,17 +2749,18 @@
       if (confirmRerun) {
         const id = confirmRerun.dataset.crConfirmRerun;
         if (!id || S.rerunningId === id) return;
+        cancelPendingDraftSave(id);
         const hint = document.getElementById('crRerunInput')?.value || S.rerunHint || '';
         S.rerunningId = id;
         confirmRerun.disabled = true;
         S.rerunOpen = false;
         S.rerunHint = '';
+        updateDetailDOM();
         try {
           const res = await C().callBackend('rerunCodeReview', { id, extraInstruction: hint.trim() });
           if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
           applyStats(res?.stats);
           C()?.toast?.('已重新加入评审队列');
-          rerenderIfActive(true);
         } catch (err) {
           const humanize = window.StarHelmCore?.humanizeErrorText;
           const msg = typeof humanize === 'function' ? humanize(err) : (err?.message || err);
@@ -2758,6 +2768,7 @@
         } finally {
           if (S.rerunningId === id) S.rerunningId = '';
           if (confirmRerun.isConnected) confirmRerun.disabled = false;
+          rerenderIfActive(true);
         }
         return;
       }

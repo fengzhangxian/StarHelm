@@ -806,8 +806,15 @@ export class ConnectClient {
         continue;
       }
       if (status === 403 && data.code === 'device_revoked') {
+        const revokedMsg = '当前手机授权已被电脑端吊销';
+        this.stop();
+        this.setStatus({
+          ...this.status,
+          state: 'offline',
+          error: revokedMsg,
+        });
         this.onRevoked?.();
-        throw new Error('当前手机授权已被电脑端吊销');
+        throw new Error(revokedMsg);
       }
       if (!ok || !data.sessionId || !data.token || !data.hostXPub || !data.hostSignature) {
         throw new Error(data.error || `握手失败 (HTTP ${status})`);

@@ -50,6 +50,77 @@ function parseIpv4Octets(host: string): [number, number, number, number] | null 
   return [nums[0], nums[1], nums[2], nums[3]];
 }
 
+function parseIpv4Number(part: string): number | null {
+  if (!part) return null;
+  let radix = 10;
+  let digits = part;
+  if (digits.length >= 2 && (digits.startsWith('0x') || digits.startsWith('0X'))) {
+    radix = 16;
+    digits = digits.slice(2);
+  } else if (digits.length >= 2 && digits.startsWith('0')) {
+    radix = 8;
+    digits = digits.slice(1);
+  }
+  if (!digits) return null;
+  if (radix === 16 && !/^[0-9a-f]+$/i.test(digits)) return null;
+  if (radix === 8 && !/^[0-7]+$/.test(digits)) return null;
+  if (radix === 10 && !/^\d+$/.test(digits)) return null;
+  let val = 0;
+  for (let i = 0; i < digits.length; i++) {
+    const d = parseInt(digits[i], radix);
+    val = val * radix + d;
+    if (val > 0xffffffff) return null;
+  }
+  return val;
+}
+
+function isNumericIpv4Candidate(host: string): boolean {
+  if (!host || host.includes(':')) return false;
+  const parts = host.split('.');
+  let hasNonEmpty = false;
+  let allNumericLike = true;
+  for (const part of parts) {
+    if (part === '') continue;
+    hasNonEmpty = true;
+    if (!/^(?:0x[0-9a-f]*|\d+)$/i.test(part)) {
+      allNumericLike = false;
+      break;
+    }
+  }
+  if (!hasNonEmpty) return false;
+  if (allNumericLike) return true;
+  const lastPart = parts[parts.length - 1];
+  return Boolean(lastPart && /^(?:0x[0-9a-f]+|\d+)$/i.test(lastPart));
+}
+
+export function parseFlexibleIpv4Octets(host: string): [number, number, number, number] | null {
+  if (!host || host.includes(':')) return null;
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    const parsed = parseIpv4Number(part);
+    if (parsed === null) return null;
+    nums.push(parsed);
+  }
+  for (let i = 0; i < nums.length - 1; i++) {
+    if (nums[i] > 255) return null;
+  }
+  const last = nums[nums.length - 1];
+  const maxLastExclusive = Math.pow(256, 5 - nums.length);
+  if (last >= maxLastExclusive) return null;
+  let ipv4 = last;
+  for (let i = 0; i < nums.length - 1; i++) {
+    ipv4 += nums[i] * Math.pow(256, 3 - i);
+  }
+  return [
+    (ipv4 >>> 24) & 0xff,
+    (ipv4 >>> 16) & 0xff,
+    (ipv4 >>> 8) & 0xff,
+    ipv4 & 0xff,
+  ];
+}
+
 function parseIpv6Groups(rawIp: string): number[] | null {
   const clean = rawIp.split('%')[0].toLowerCase();
   if (!clean) return null;
@@ -111,6 +182,14 @@ function isPrivateOrBlockedIpv6(groups: number[]): boolean {
   if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     return isPrivateOrBlockedIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
   }
+  // 64:ff9b:1::/48 Local-Use NAT64 (RFC 8215)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
+  // 2002::/16 6to4 (RFC 3056)
+  if (g0 === 0x2002) return true;
+  // 2001:0000::/32 Teredo (RFC 4380)
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  // 0100::/64 Discard-Only (RFC 6666)
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
   return false;
 }
 
@@ -147,35 +226,21 @@ export function validateSafeRemoteExportUrl(rawUrl: string): string {
     throw new Error('禁止导出本机或内网域名地址');
   }
 
-  const ipv4 = parseIpv4Octets(host);
-  if (ipv4) {
-    if (isPrivateOrBlockedIpv4(ipv4)) {
-      throw new Error('禁止导出内网、回环或保留 IP 地址');
-    }
-    return parsed.toString();
-  }
-
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) {
-    const intVal = Number(host);
-    if (!Number.isFinite(intVal) || intVal < 0 || intVal > 0xffffffff) {
-      throw new Error('无效的远程导出主机名');
-    }
-    const octets: [number, number, number, number] = [
-      (intVal >>> 24) & 0xff,
-      (intVal >>> 16) & 0xff,
-      (intVal >>> 8) & 0xff,
-      intVal & 0xff,
-    ];
-    if (isPrivateOrBlockedIpv4(octets)) {
-      throw new Error('禁止导出内网、回环或保留 IP 地址');
-    }
-    return parsed.toString();
-  }
-
   if (host.includes(':')) {
     const groups = parseIpv6Groups(host);
     if (!groups || isPrivateOrBlockedIpv6(groups)) {
       throw new Error('禁止导出内网、回环或保留 IPv6 地址');
+    }
+    return parsed.toString();
+  }
+
+  if (isNumericIpv4Candidate(host)) {
+    const ipv4 = parseFlexibleIpv4Octets(host);
+    if (!ipv4) {
+      throw new Error('无效的远程导出主机名');
+    }
+    if (isPrivateOrBlockedIpv4(ipv4)) {
+      throw new Error('禁止导出内网、回环或保留 IP 地址');
     }
     return parsed.toString();
   }

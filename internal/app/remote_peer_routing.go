@@ -2429,7 +2429,8 @@ func (s *Service) cacheRemoteSourceMediaFromResp(ctx context.Context, taskID, me
 	if strings.TrimSpace(mimeType) == "" {
 		mimeType = urlMime
 	}
-	if strings.TrimSpace(name) == "" {
+	name = strings.TrimRight(strings.TrimSpace(name), ". ")
+	if name == "" {
 		name = sanitizeCacheSegment(mediaID, "media")
 	}
 	if filepath.Ext(name) == "" {
@@ -2437,7 +2438,7 @@ func (s *Service) cacheRemoteSourceMediaFromResp(ctx context.Context, taskID, me
 			name += ext
 		}
 	}
-	if isBlockedExecutableExt(filepath.Ext(name)) {
+	if isBlockedExecutablePath(name) || isBlockedExecutableExt(filepath.Ext(strings.TrimRight(name, ". "))) {
 		return "", name, errors.New("安全限制：禁止缓存远端可执行程序或脚本（" + filepath.Base(name) + "）")
 	}
 
@@ -2512,7 +2513,11 @@ func (s *Service) materializeRemoteLocalFile(ctx context.Context, taskID, origPa
 		name = filepath.Base(strings.TrimSpace(origPath))
 	}
 	name = sanitizeCacheSegment(filepath.Base(name), "remote_file")
-	if isBlockedExecutableExt(filepath.Ext(name)) {
+	name = strings.TrimRight(name, ". ")
+	if name == "" {
+		name = "remote_file"
+	}
+	if isBlockedExecutablePath(name) || isBlockedExecutableExt(filepath.Ext(strings.TrimRight(name, ". "))) {
 		return "", name, errors.New("安全限制：禁止直接运行远端来源的可执行程序或脚本（" + name + "）")
 	}
 

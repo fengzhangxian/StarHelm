@@ -2880,7 +2880,10 @@ export class OfflineMailboxClient {
             pushFile(f);
           }
           for (const sd of subdirs) {
-            if (!visited.has(sd) && visited.size < WEBDAV_MAX_BFS_DIRS) {
+            if (!visited.has(sd)) {
+              if (visited.size >= WEBDAV_MAX_BFS_DIRS) {
+                throw new Error('WebDAV 目录数量超过上限，停止截断同步');
+              }
               visited.add(sd);
               queue.push(sd);
             }
@@ -3143,9 +3146,12 @@ export class OfflineMailboxClient {
     }
 
     const latestSnapTasks: Array<{ hostId: string; snapKey: string; genMs: number | null }> = [];
+    const expectedPartsByHost = new Map<string, number>();
     for (const [hostId, snapKeys] of snapshotsByHost.entries()) {
       if (snapKeys.length === 0) continue;
       const { latestParts } = selectLatestCompleteSnapshotGen(snapKeys);
+      if (latestParts.length === 0) continue;
+      expectedPartsByHost.set(hostId, latestParts.length);
       for (const snapKey of latestParts) {
         latestSnapTasks.push({
           hostId,
@@ -3200,16 +3206,48 @@ export class OfflineMailboxClient {
           const { data } = await this.getObject(item.snapKey);
           const plainBytes = await maybeGunzip(this.decryptHostObject(item.hostId, item.snapKey, data));
           const parsed = JSON.parse(bytesToUtf8(plainBytes)) as unknown;
-          return { item, parsed };
-        } catch {
-          // Ignore unreadable or mismatched-epoch snapshot from another host
-          return null;
+          return { item, parsed, error: null as unknown };
+        } catch (err) {
+          return { item, parsed: null as unknown, error: err };
         }
       });
 
+      const succeededCountByHost = new Map<string, number>();
+      const failedHosts = new Set<string>();
+      let firstSnapError: unknown = null;
+
       for (const res of snapResults) {
-        if (!res) continue;
+        if (res.error !== null || res.parsed === null) {
+          failedHosts.add(res.item.hostId);
+          if (firstSnapError === null) firstSnapError = res.error;
+        } else {
+          succeededCountByHost.set(
+            res.item.hostId,
+            (succeededCountByHost.get(res.item.hostId) || 0) + 1,
+          );
+        }
+      }
+
+      for (const [hostId, expectedCount] of expectedPartsByHost.entries()) {
+        if ((succeededCountByHost.get(hostId) || 0) < expectedCount) {
+          failedHosts.add(hostId);
+        }
+      }
+
+      if (latestSnapTasks.length > 0 && failedHosts.size >= expectedPartsByHost.size) {
+        const detail =
+          firstSnapError instanceof Error
+            ? firstSnapError.message
+            : firstSnapError
+              ? String(firstSnapError)
+              : 'snapshot download or decrypt failed';
+        throw new Error(`sync: all host snapshots failed (${detail})`);
+      }
+
+      for (const res of snapResults) {
+        if (res.error !== null || res.parsed === null) continue;
         const { item, parsed } = res;
+        if (failedHosts.has(item.hostId)) continue;
         let effectiveSnapMs = item.genMs;
         if (isOpChunkEnvelope(parsed)) {
           collectedOps.push(...parsed.ops);

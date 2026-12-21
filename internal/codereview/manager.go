@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +18,8 @@ import (
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
 	"starhelm/internal/store"
+	syncengine "starhelm/internal/sync"
+	"starhelm/internal/sync/mailbox"
 )
 
 // RunAIFunc abstracts AI review execution so unit tests can inject deterministic outputs cleanly.
@@ -1451,24 +1454,48 @@ func (m *Manager) runWorker(ctx context.Context, id string, gen uint64) {
 	m.executeReview(ctx, id, gen, hint)
 }
 
+func isCodeReviewLeaseLostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, mailbox.ErrPreconditionFailed) || errors.Is(err, mailbox.ErrNotFound) {
+		return true
+	}
+	var held *syncengine.LeaseHeldError
+	return errors.As(err, &held)
+}
+
 func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extraHint string) {
 	item, err := m.store.GetCodeReview(ctx, id)
 	if err != nil || item == nil {
 		return
 	}
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+
+	prevStatus := item.Status
+	if prevStatus == "" || prevStatus == domain.CRStatusReviewing {
+		prevStatus = domain.CRStatusQueued
+	}
+
 	syncCoord := m.activeSyncCoord()
+	selfHostID := ""
+	if syncCoord != nil {
+		selfHostID = strings.TrimSpace(syncCoord.SelfHostID())
+	}
+	var leaseLost atomic.Bool
 	var crLeaseMu sync.Mutex
 	var activeCRLeaseTok *domain.SyncLeaseToken
 	currentCRLeaseName := ""
 	if syncCoord != nil {
 		rk, lid, psid := crLeaseScopeKey(item)
 		currentCRLeaseName = fmt.Sprintf("cr:%s:%s:%s", rk, lid, psid)
-		tok, won, lErr := syncCoord.AcquireLease(ctx, currentCRLeaseName, fmt.Sprintf("cr_%d", gen), 5*time.Minute)
+		tok, won, lErr := syncCoord.AcquireLease(workCtx, currentCRLeaseName, fmt.Sprintf("cr_%d", gen), 5*time.Minute)
 		if !won || lErr != nil {
 			return
 		}
 		activeCRLeaseTok = tok
-		leaseRenewCtx, stopLeaseRenew := context.WithCancel(ctx)
+		leaseRenewCtx, stopLeaseRenew := context.WithCancel(workCtx)
 		renewInterval := m.leaseRenewInterval
 		if renewInterval <= 0 {
 			renewInterval = 60 * time.Second
@@ -1497,6 +1524,10 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 							*activeCRLeaseTok = tokCopy
 						}
 						crLeaseMu.Unlock()
+					} else if isCodeReviewLeaseLostError(rErr) {
+						leaseLost.Store(true)
+						cancelWork()
+						return
 					}
 				}
 			}
@@ -1507,24 +1538,22 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 			tokToRelease := activeCRLeaseTok
 			activeCRLeaseTok = nil
 			crLeaseMu.Unlock()
-			if tokToRelease != nil {
+			if tokToRelease != nil && !leaseLost.Load() {
 				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer rCancel()
 				_ = syncCoord.ReleaseLease(rCtx, tokToRelease)
 			}
 		}()
 	}
-	cfg, err := m.store.LoadSettings(ctx)
+	cfg, err := m.store.LoadSettings(workCtx)
 	if err != nil {
 		return
 	}
 	crCfg := cfg.EffectiveCodeReviewConfig()
 	now := time.Now().UTC()
 	item.Status = domain.CRStatusReviewing
-	if syncCoord != nil {
-		if hid := strings.TrimSpace(syncCoord.SelfHostID()); hid != "" {
-			item.ReviewerHostID = hid
-		}
+	if selfHostID != "" {
+		item.ReviewerHostID = selfHostID
 	}
 	item.Stage = "正在拉取 MR 与代码变更…"
 	item.ProgressText = ""
@@ -1533,14 +1562,14 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	item.StartedAt = &now
 	item.ErrorMsg = ""
 	item.UpdatedAt = now
-	if !m.persistReviewIfActive(ctx, id, gen, *item) {
+	if leaseLost.Load() || !m.persistReviewIfActive(workCtx, id, gen, *item) {
 		return
 	}
 
 	var progMu sync.Mutex
 	lastProgEmit := time.Time{}
 	updateProgress := func(stage, progressText string, doneBatches, totalBatches int, force bool) {
-		if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+		if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
 			return
 		}
 		progMu.Lock()
@@ -1560,15 +1589,16 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 			item.CompletedBatches = doneBatches
 		}
 		item.UpdatedAt = time.Now().UTC()
-		m.persistReviewIfActive(ctx, id, gen, *item)
+		m.persistReviewIfActive(workCtx, id, gen, *item)
 	}
 
 	startAt := time.Now()
 	fail := func(msg string) {
-		if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+		if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
 			return
 		}
 		item.Status = domain.CRStatusFailed
+		item.ReviewerHostID = ""
 		item.Verdict = "error"
 		item.Stage = ""
 		item.ProgressText = ""
@@ -1576,7 +1606,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		item.ErrorMsg = msg
 		item.DurationMs = time.Since(startAt).Milliseconds()
 		item.UpdatedAt = time.Now().UTC()
-		if !m.persistReviewIfActive(ctx, id, gen, *item) {
+		if !m.persistReviewIfActive(workCtx, id, gen, *item) {
 			return
 		}
 		if m.notifyFn != nil {
@@ -1584,7 +1614,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		}
 	}
 
-	ident, err := m.codeup.ResolveIdentity(ctx, cfg)
+	ident, err := m.codeup.ResolveIdentity(workCtx, cfg)
 	if err != nil {
 		fail("无法连接云效：" + err.Error())
 		return
@@ -1592,46 +1622,70 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	orgID := fallbackStr(item.OrgID, ident.OrgID)
 	repoRef := fallbackStr(item.RepoID, item.RepoPath)
 
-	mr, err := m.codeup.GetMRDetail(ctx, cfg, orgID, repoRef, item.LocalID)
+	mr, err := m.codeup.GetMRDetail(workCtx, cfg, orgID, repoRef, item.LocalID)
 	if err != nil {
 		fail("拉取 MR 详情失败：" + err.Error())
 		return
 	}
 	if item.TriggerSource != "manual" && (mr.State == "merged" || mr.State == "closed") {
-		if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+		if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
 			return
 		}
 		item.MRState = mr.State
 		item.Status = domain.CRStatusClosed
 		item.WritebackNote = "评审开始前该 MR 已" + map[string]string{"merged": "合并", "closed": "关闭"}[mr.State] + "。"
 		item.UpdatedAt = time.Now().UTC()
-		m.persistReviewIfActive(ctx, id, gen, *item)
+		m.persistReviewIfActive(workCtx, id, gen, *item)
 		return
 	}
 
 	// Re-check manual takeover before spending AI tokens.
 	if item.TriggerSource == "auto" {
 		if op := currentUserReviewerOpinion(mr.Reviewers, ident.UserID); op != "" {
-			if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+			if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
 				return
 			}
 			item.Status = domain.CRStatusManualTaken
 			item.WritebackNote = fmt.Sprintf("检测到你已在云效手动评审（%s），自动跳过。", op)
 			item.UpdatedAt = time.Now().UTC()
-			m.persistReviewIfActive(ctx, id, gen, *item)
+			m.persistReviewIfActive(workCtx, id, gen, *item)
 			return
 		}
 	}
 
-	patchSets, _ := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, item.LocalID)
+	patchSets, _ := m.codeup.ListPatchSets(workCtx, cfg, orgID, repoRef, item.LocalID)
 	fromPS, toPS := resolveLatestPatchSetPair(patchSets)
 	applyMRMetaToItem(item, mr, orgID, fromPS, toPS, countSourcePatchSetVersions(patchSets, toPS), time.Now().UTC())
 	if syncCoord != nil {
 		rk2, lid2, ps2 := crLeaseScopeKey(item)
 		nextLeaseName := fmt.Sprintf("cr:%s:%s:%s", rk2, lid2, ps2)
 		if nextLeaseName != currentCRLeaseName {
-			tok2, won2, lErr2 := syncCoord.AcquireLease(ctx, nextLeaseName, fmt.Sprintf("cr_%d", gen), 5*time.Minute)
+			tok2, won2, lErr2 := syncCoord.AcquireLease(workCtx, nextLeaseName, fmt.Sprintf("cr_%d", gen), 5*time.Minute)
 			if !won2 || lErr2 != nil {
+				var heldErr *syncengine.LeaseHeldError
+				if lErr2 != nil && !errors.As(lErr2, &heldErr) {
+					fail("获取新 PatchSet 评审租约失败：" + lErr2.Error())
+					return
+				}
+				// Another host already owns the upgraded patchset lease: revert local item cleanly
+				// ONLY if the stored item still shows reviewing owned by selfHostID so we never
+				// clobber a newer remote sync update.
+				if workCtx.Err() == nil && !leaseLost.Load() && m.isCurrentRun(id, gen) {
+					if cur, gErr := m.store.GetCodeReview(workCtx, id); gErr == nil && cur != nil {
+						if cur.Status == domain.CRStatusReviewing && strings.TrimSpace(cur.ReviewerHostID) == selfHostID {
+							reverted := *cur
+							reverted.Status = prevStatus
+							reverted.ReviewerHostID = ""
+							reverted.Stage = ""
+							reverted.ProgressText = ""
+							reverted.CompletedBatches = 0
+							reverted.TotalBatches = 0
+							reverted.StartedAt = nil
+							reverted.UpdatedAt = time.Now().UTC()
+							m.persistReviewIfActive(workCtx, id, gen, reverted)
+						}
+					}
+				}
 				return
 			}
 			crLeaseMu.Lock()
@@ -1655,9 +1709,9 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	}
 
 	localRepoPath, localRepoName := MatchLocalRepoPath(cfg.Repos, item.RepoName, item.RepoPath)
-	diffFiles, diffErr := m.codeup.CompareDiff(ctx, cfg, orgID, repoRef, fromRef, toRef)
+	diffFiles, diffErr := m.codeup.CompareDiff(workCtx, cfg, orgID, repoRef, fromRef, toRef)
 	if (diffErr != nil || len(diffFiles) == 0) && localRepoPath != "" {
-		if localFiles, lErr := ReadLocalGitDiffFallback(ctx, localRepoPath, fromRef, toRef); lErr == nil && len(localFiles) > 0 {
+		if localFiles, lErr := ReadLocalGitDiffFallback(workCtx, localRepoPath, fromRef, toRef); lErr == nil && len(localFiles) > 0 {
 			diffFiles = localFiles
 			diffErr = nil
 		}
@@ -1682,7 +1736,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		last := item.History[len(item.History)-1]
 		prevRound = &last
 		if last.CommitSHA != "" && toPS.CommitID != "" && last.CommitSHA != toPS.CommitID {
-			if incFiles, iErr := m.codeup.CompareDiff(ctx, cfg, orgID, repoRef, last.CommitSHA, toPS.CommitID); iErr == nil && len(incFiles) > 0 {
+			if incFiles, iErr := m.codeup.CompareDiff(workCtx, cfg, orgID, repoRef, last.CommitSHA, toPS.CommitID); iErr == nil && len(incFiles) > 0 {
 				incDiffText = AnnotateUnifiedDiff(incFiles, 12000, 0).AnnotatedText
 			}
 		}
@@ -1817,7 +1871,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	batchErrs := make([]error, len(batches))
 
 	if len(batches) == 1 {
-		batchOutputs[0], batchEngines[0], batchErrs[0] = runOneBatch(ctx, batches[0])
+		batchOutputs[0], batchEngines[0], batchErrs[0] = runOneBatch(workCtx, batches[0])
 	} else {
 		// Run up to 2 batches concurrently so large 3~6 batch MRs complete in ~30-60s total.
 		sem := make(chan struct{}, 2)
@@ -1829,17 +1883,17 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
-				case <-ctx.Done():
-					batchErrs[idx] = ctx.Err()
+				case <-workCtx.Done():
+					batchErrs[idx] = workCtx.Err()
 					return
 				}
-				batchOutputs[idx], batchEngines[idx], batchErrs[idx] = runOneBatch(ctx, batch)
+				batchOutputs[idx], batchEngines[idx], batchErrs[idx] = runOneBatch(workCtx, batch)
 			}(i, b)
 		}
 		wg.Wait()
 	}
 
-	if ctx.Err() != nil || !m.isCurrentRun(id, gen) {
+	if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
 		return
 	}
 	var firstErr error
@@ -1905,7 +1959,7 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 
 	// Verify MR state & latest commit SHA before any unattended auto-writeback (prevents approving unreviewed new pushes).
 	verifyAutoPublishFresh := func() (fresh bool, staleNote string, shouldRequeue bool) {
-		detNow, dErr := m.codeup.GetMRDetail(ctx, cfg, orgID, repoRef, item.LocalID)
+		detNow, dErr := m.codeup.GetMRDetail(workCtx, cfg, orgID, repoRef, item.LocalID)
 		if dErr == nil {
 			if detNow.State == "merged" || detNow.State == "closed" {
 				item.MRState = detNow.State
@@ -1917,13 +1971,17 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 				return false, fmt.Sprintf("检测到你已在云效手动提交评审结论（%s），已跳过自动回写。", opNow), false
 			}
 		}
-		if pssNow, pErr := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, item.LocalID); pErr == nil && len(pssNow) > 0 {
+		if pssNow, pErr := m.codeup.ListPatchSets(workCtx, cfg, orgID, repoRef, item.LocalID); pErr == nil && len(pssNow) > 0 {
 			_, latestTo := resolveLatestPatchSetPair(pssNow)
 			if latestTo.CommitID != "" && item.ReviewedCommitSHA != "" && latestTo.CommitID != item.ReviewedCommitSHA {
 				return false, "评审期间作者推送了新提交，已取消自动通过并加入增量复审。", true
 			}
 		}
 		return true, "", false
+	}
+
+	if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+		return
 	}
 
 	// Apply configured writeback scale cleanly.
@@ -1938,7 +1996,14 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 
 	case domain.CRWritebackDraft:
 		if item.Verdict == "issues" && len(findings) > 0 {
-			if pErr := m.publishToYunxiao(ctx, cfg, item, "COMMENT_ONLY", crCfg.CommentFormat, true); pErr != nil {
+			if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+				return
+			}
+			pErr := m.publishToYunxiao(workCtx, cfg, item, "COMMENT_ONLY", crCfg.CommentFormat, true)
+			if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+				return
+			}
+			if pErr != nil {
 				item.Status = domain.CRStatusAwaitingConfirm
 				item.WritebackNote = "写入云效草稿失败，已保留本地结果：" + pErr.Error()
 			}
@@ -1952,7 +2017,11 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 
 	case domain.CRWritebackSemiAuto:
 		if item.Verdict == "pass" && !item.HighRisk {
-			if okFresh, staleNote, requeue := verifyAutoPublishFresh(); !okFresh {
+			okFresh, staleNote, requeue := verifyAutoPublishFresh()
+			if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+				return
+			}
+			if !okFresh {
 				item.WritebackNote = staleNote
 				if requeue {
 					item.History = appendRoundHistory(item.History, *item)
@@ -1960,9 +2029,15 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 					item.TriggerSource = "incremental"
 					selfRequeue = true
 				}
-			} else if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
-				item.Status = domain.CRStatusAwaitingConfirm
-				item.WritebackNote = "自动通过回写失败，请手动提交：" + pErr.Error()
+			} else {
+				pErr := m.publishToYunxiao(workCtx, cfg, item, "PASS", crCfg.CommentFormat, false)
+				if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+					return
+				}
+				if pErr != nil {
+					item.Status = domain.CRStatusAwaitingConfirm
+					item.WritebackNote = "自动通过回写失败，请手动提交：" + pErr.Error()
+				}
 			}
 			// Silent on clean auto-PASS so we never interrupt user flow!
 		} else {
@@ -1978,7 +2053,11 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		}
 
 	case domain.CRWritebackFullAuto:
-		if okFresh, staleNote, requeue := verifyAutoPublishFresh(); !okFresh {
+		okFresh, staleNote, requeue := verifyAutoPublishFresh()
+		if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+			return
+		}
+		if !okFresh {
 			item.WritebackNote = staleNote
 			if requeue {
 				item.History = appendRoundHistory(item.History, *item)
@@ -1993,16 +2072,26 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 				if m.notifyFn != nil {
 					m.notifyFn("代码评审待你确认", item.DisplayTitle+"："+item.WritebackNote)
 				}
-			} else if pErr := m.publishToYunxiao(ctx, cfg, item, "PASS", crCfg.CommentFormat, false); pErr != nil {
-				item.Status = domain.CRStatusAwaitingConfirm
-				item.WritebackNote = "自动通过回写失败：" + pErr.Error()
+			} else {
+				pErr := m.publishToYunxiao(workCtx, cfg, item, "PASS", crCfg.CommentFormat, false)
+				if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+					return
+				}
+				if pErr != nil {
+					item.Status = domain.CRStatusAwaitingConfirm
+					item.WritebackNote = "自动通过回写失败：" + pErr.Error()
+				}
 			}
 		} else {
 			op := "COMMENT_ONLY"
 			if crCfg.IssueAction == domain.CRIssueActionNotPass {
 				op = "NOT_PASS"
 			}
-			if pErr := m.publishToYunxiao(ctx, cfg, item, op, crCfg.CommentFormat, false); pErr != nil {
+			pErr := m.publishToYunxiao(workCtx, cfg, item, op, crCfg.CommentFormat, false)
+			if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+				return
+			}
+			if pErr != nil {
 				item.Status = domain.CRStatusAwaitingConfirm
 				item.WritebackNote = "自动提交评审意见失败：" + pErr.Error()
 			} else if m.notifyFn != nil {
@@ -2011,7 +2100,10 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 		}
 	}
 
-	if !m.persistReviewIfActive(ctx, id, gen, *item) {
+	if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+		return
+	}
+	if !m.persistReviewIfActive(workCtx, id, gen, *item) {
 		return
 	}
 	if selfRequeue {

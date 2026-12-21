@@ -321,18 +321,60 @@ func OpenDingTalk() error {
 	return nil
 }
 
+// buildExplorerCmdLine safely constructs a Windows explorer.exe command line for OpenInExplorer
+// and RevealInExplorer, rejecting control/quote characters and preventing trailing-backslash
+// quote-escape corruption on drive roots (e.g. `D:\`).
+func buildExplorerCmdLine(selectTarget bool, path string) (string, error) {
+	if strings.ContainsAny(path, "\r\n\"\x00") {
+		return "", errors.New("路径包含非法控制或引号字符")
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", errors.New("路径为空")
+	}
+	clean := filepath.Clean(trimmed)
+	if clean == "" {
+		return "", errors.New("路径为空")
+	}
+
+	isDriveRoot := len(clean) == 3 &&
+		((clean[0] >= 'a' && clean[0] <= 'z') || (clean[0] >= 'A' && clean[0] <= 'Z')) &&
+		clean[1] == ':' && clean[2] == '\\'
+
+	var arg string
+	switch {
+	case isDriveRoot:
+		// Drive roots like `D:\` contain no spaces or commas; keeping them unquoted avoids
+		// Windows CommandLineToArgvW treating `\"` as an escaped quote while preserving
+		// exact root semantics for both `explorer.exe D:\` and `explorer.exe /select,D:\`.
+		arg = clean
+	case strings.HasSuffix(clean, `\`):
+		// Any other path ending in `\` (e.g. `\` or `\\?\D:\`) appends `.` inside quotes
+		// so the closing quote is never escaped by a trailing backslash.
+		arg = `"` + clean + `."`
+	default:
+		arg = `"` + clean + `"`
+	}
+
+	if selectTarget {
+		return `explorer.exe /select,` + arg, nil
+	}
+	return `explorer.exe ` + arg, nil
+}
+
 // OpenInExplorer opens a local directory in Windows Explorer and brings it to the foreground.
 func OpenInExplorer(dir string) error {
-	clean := filepath.Clean(strings.TrimSpace(dir))
-	if clean == "" {
-		return errors.New("目录路径为空")
+	cmdLine, err := buildExplorerCmdLine(false, dir)
+	if err != nil {
+		return err
 	}
+	clean := filepath.Clean(strings.TrimSpace(dir))
 	r, _ := shellExecuteSTA("explore", clean)
 	if r > 32 {
 		return nil
 	}
 	cmd := exec.Command("explorer.exe")
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf(`explorer.exe "%s"`, clean)}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: cmdLine}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -344,6 +386,9 @@ func OpenInExplorer(dir string) error {
 // Primary path uses native Shell API `SHOpenFolderAndSelectItems` (immune to path-quoting / HideWindow bugs);
 // fallback spawns `explorer.exe /select,"<path>"` visibly without HideWindow or CREATE_NO_WINDOW.
 func RevealInExplorer(targetPath string) error {
+	if strings.ContainsAny(targetPath, "\r\n\"\x00") {
+		return errors.New("路径包含非法控制或引号字符")
+	}
 	p := strings.TrimSpace(targetPath)
 	if p == "" {
 		return errors.New("文件路径为空")
@@ -358,8 +403,12 @@ func RevealInExplorer(targetPath string) error {
 	if err := revealViaShellSelect(clean); err == nil {
 		return nil
 	}
+	cmdLine, err := buildExplorerCmdLine(true, clean)
+	if err != nil {
+		return err
+	}
 	cmd := exec.Command("explorer.exe")
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf(`explorer.exe /select,"%s"`, clean)}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: cmdLine}
 	if err := cmd.Start(); err != nil {
 		return err
 	}

@@ -99,7 +99,7 @@
     pendingAttachments: [], // [{ name, mimeType, dataBase64, isImage, previewUrl }]
     sendingSessionId: '', // '' | '__draft__' | sessionId
     queueRpcBusy: false,
-    stopPending: false,
+    stopPendingSessionId: '', // '' | '__draft__' | sessionId
     refPopOpen: false,
     refQuery: '',
     refItems: [],
@@ -256,6 +256,11 @@
       return true;
     }
     return getActiveRemoteRunInfo().remoteRunning;
+  }
+
+  function isStopPendingForActive() {
+    const activeKey = getDraftKey(S.activeId);
+    return Boolean(S.stopPendingSessionId && S.stopPendingSessionId === activeKey);
   }
 
   function getActiveQueuedMessages() {
@@ -796,16 +801,17 @@
     const hasQueue = getActiveQueuedMessages().length > 0;
     const canSend = Boolean(String(S.input || '').trim() || S.pendingAttachments.length > 0);
     const busy = S.queueRpcBusy;
+    const stopPending = isStopPendingForActive();
     if (running) {
       if (canSend) {
         return `
           <div class="chat-send-group">
             <button type="button" class="chat-send-btn is-queue" data-chat-queue-send="1" ${busy ? 'disabled' : ''} title="加入待发队列，本轮完成后自动发送 (Enter)">排队</button>
             <button type="button" class="chat-send-btn is-now" data-chat-send-now="1" ${busy ? 'disabled' : ''} title="中止当前回复并立即发送 (Ctrl+Enter)">立即发</button>
-            <button type="button" class="chat-send-btn is-stop" data-chat-stop="1" title="停止生成 (Esc)">${ICONS.stop}<span>${S.stopPending ? '停止中' : '停止'}</span></button>
+            <button type="button" class="chat-send-btn is-stop" data-chat-stop="1" title="停止生成 (Esc)">${ICONS.stop}<span>${stopPending ? '停止中' : '停止'}</span></button>
           </div>`;
       }
-      return `<button type="button" class="chat-send-btn is-stop" data-chat-stop="1" title="停止生成 (Esc)">${ICONS.stop}<span>${S.stopPending ? '停止中' : '停止'}</span></button>`;
+      return `<button type="button" class="chat-send-btn is-stop" data-chat-stop="1" title="停止生成 (Esc)">${ICONS.stop}<span>${stopPending ? '停止中' : '停止'}</span></button>`;
     }
     if (hasQueue && canSend) {
       return `
@@ -1122,7 +1128,8 @@
     const running = isRunningForActive();
     const hasQueue = getActiveQueuedMessages().length > 0;
     const canSend = Boolean(String(S.input || '').trim() || S.pendingAttachments.length > 0);
-    const sig = `${running ? 1 : 0}|${hasQueue ? 1 : 0}|${canSend ? 1 : 0}|${S.queueRpcBusy ? 1 : 0}|${S.stopPending ? 1 : 0}`;
+    const stopPending = isStopPendingForActive();
+    const sig = `${running ? 1 : 0}|${hasQueue ? 1 : 0}|${canSend ? 1 : 0}|${S.queueRpcBusy ? 1 : 0}|${stopPending ? 1 : 0}`;
     let html = null;
     let hintText = null;
     for (const { root } of getVisibleSurfaces()) {
@@ -1333,7 +1340,7 @@
     S.queueRpcBusy = true;
     if (!isQueueIntent) {
       S.sendingSessionId = targetKey;
-      S.stopPending = false;
+      if (S.stopPendingSessionId === targetKey) S.stopPendingSessionId = '';
       S.editingMsgId = '';
       S.pendingScrollBottom = true;
     }
@@ -1359,11 +1366,19 @@
         queueMode: resolvedMode,
       });
       revokeAttachments(prevAtts);
-      const wantStop = S.stopPending;
+      const nextSid = res?.session?.id || '';
+      const wantStop = Boolean(
+        S.stopPendingSessionId
+        && (S.stopPendingSessionId === targetKey || (nextSid && S.stopPendingSessionId === nextSid))
+      );
       S.queueRpcBusy = false;
       if (!isQueueIntent) {
-        S.sendingSessionId = '';
-        S.stopPending = false;
+        if (S.sendingSessionId === targetKey || (nextSid && S.sendingSessionId === nextSid)) {
+          S.sendingSessionId = '';
+        }
+        if (wantStop) {
+          S.stopPendingSessionId = '';
+        }
       }
 
       if (res?.queued && res?.session?.id) {
@@ -1414,8 +1429,8 @@
     } catch (err) {
       S.queueRpcBusy = false;
       if (!isQueueIntent) {
-        S.sendingSessionId = '';
-        S.stopPending = false;
+        if (S.sendingSessionId === targetKey) S.sendingSessionId = '';
+        if (S.stopPendingSessionId === targetKey) S.stopPendingSessionId = '';
       }
       if (text) S.draftBySession[targetKey] = text;
       if (getDraftKey(S.activeId) === targetKey) {
@@ -1589,10 +1604,11 @@
 
   async function regenerateMessage(messageId) {
     if (!S.activeId || isRunningForActive() || S.queueRpcBusy) return;
+    const sid = S.activeId;
     S.queueRpcBusy = true;
     updateSendButtonInPlace();
     S.editingMsgId = '';
-    S.stopPending = false;
+    if (S.stopPendingSessionId === sid) S.stopPendingSessionId = '';
     S.pendingScrollBottom = true;
     try {
       const res = await C().callBackend('regenerateChatMessage', { sessionId: S.activeId, messageId });
@@ -1671,22 +1687,27 @@
   async function stopCurrentTurn() {
     if (!S.activeId) {
       if (S.sendingSessionId === '__draft__') {
-        S.stopPending = true;
+        S.stopPendingSessionId = '__draft__';
         updateSendButtonInPlace();
       }
       return;
     }
-    S.stopPending = true;
+    const sid = S.activeId;
+    S.stopPendingSessionId = sid;
     updateSendButtonInPlace();
     try {
-      await C().callBackend('stopChatTurn', { sessionId: S.activeId });
-      S.sendingSessionId = '';
-      S.stopPending = false;
-      await loadSessionDetail(S.activeId, true);
+      await C().callBackend('stopChatTurn', { sessionId: sid });
+      if (S.sendingSessionId === sid) S.sendingSessionId = '';
+      if (S.stopPendingSessionId === sid) S.stopPendingSessionId = '';
+      if (S.activeId === sid) {
+        await loadSessionDetail(sid, true);
+      } else {
+        updateSendButtonInPlace();
+      }
       await loadSessions(false);
       C()?.toast?.('已停止生成');
     } catch (err) {
-      S.stopPending = false;
+      if (S.stopPendingSessionId === sid) S.stopPendingSessionId = '';
       updateSendButtonInPlace();
       C()?.toast?.('停止失败：' + (err?.message || err), 'warn');
     }
@@ -1814,6 +1835,7 @@
 
   function addFilesToPending(fileList) {
     if (!fileList || !fileList.length) return;
+    const originDraftKey = getDraftKey(S.activeId);
     let remaining = MAX_PENDING_ATTACHMENTS - S.pendingAttachments.length;
     if (remaining <= 0) {
       C()?.toast?.(`单条消息最多附加 ${MAX_PENDING_ATTACHMENTS} 个附件`, 'warn');
@@ -1834,7 +1856,7 @@
       const reader = new FileReader();
       reader.onload = () => {
         const dataUrl = String(reader.result || '');
-        if (S.pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
+        if (getDraftKey(S.activeId) !== originDraftKey || S.pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
           if (previewUrl) try { URL.revokeObjectURL(previewUrl); } catch {}
           return;
         }

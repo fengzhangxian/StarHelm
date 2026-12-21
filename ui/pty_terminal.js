@@ -144,8 +144,11 @@
       }
       if (entry.hydrating) {
         // Buffer live chunks arriving while ptyAttach / chunked replay is in flight so initial replay is never interleaved!
-        entry.pendingChunks.push(msg);
-        if (entry.pendingChunks.length > 512) entry.pendingChunks.shift();
+        if (entry.pendingOverflow || entry.pendingChunks.length >= 512) {
+          entry.pendingOverflow = true;
+        } else {
+          entry.pendingChunks.push(msg);
+        }
         return;
       }
       applyChunk(entry, msg);
@@ -194,6 +197,8 @@
     if (entry.hydrating) {
       entry.needsResync = true;
       entry.hydrating = false;
+      entry.pendingChunks = [];
+      entry.pendingOverflow = false;
       entry.hydrateGen++;
     }
     entry.onStatus = null;
@@ -276,6 +281,7 @@
       needsResync: false,
       hydrateGen: 0,
       pendingChunks: [],
+      pendingOverflow: false,
       offlineRendered: '',
       mountedIn: null,
       resizeObs: null,
@@ -424,6 +430,7 @@
         entry.hydrating = false;
         entry.needsResync = true;
         entry.pendingChunks = [];
+        entry.pendingOverflow = false;
         return true;
       }
       return false;
@@ -463,11 +470,12 @@
     step();
   }
 
-  function hydrateFromBackend(entry, forceSnapshot) {
+  function hydrateFromBackend(entry, forceSnapshot, resyncDepth = 0) {
     if (!entry) return Promise.resolve();
     const gen = ++entry.hydrateGen;
     entry.hydrating = true;
     entry.pendingChunks = [];
+    entry.pendingOverflow = false;
     return callBackendSafe('ptyAttach', { taskId: entry.taskId })
       .then((info) => {
         if (entry.hydrateGen !== gen) return;
@@ -483,10 +491,26 @@
           entry.hydrating = false;
           entry.lastCols = info.cols || 0;
           entry.lastRows = info.rows || 0;
+          const overflowed = Boolean(entry.pendingOverflow);
           const queued = entry.pendingChunks;
           entry.pendingChunks = [];
+          entry.pendingOverflow = false;
+          const needsResync = overflowed || queued.some(
+            (ch) => ch && (ch.reset === true || (typeof ch.seq === 'number' && ch.seq < entry.seq))
+          );
+          if (needsResync) {
+            if (entry.hostEl?.isConnected) {
+              if (resyncDepth < 3) {
+                hydrateFromBackend(entry, true, resyncDepth + 1);
+                return;
+              }
+            } else {
+              entry.needsResync = true;
+              return;
+            }
+          }
           for (const ch of queued) {
-            if (typeof ch.seq !== 'number' || ch.seq > entry.seq) {
+            if (ch && (ch.reset === true || typeof ch.seq !== 'number' || ch.seq > entry.seq)) {
               applyChunk(entry, ch);
             }
           }
@@ -517,10 +541,14 @@
         const finishOffline = () => {
           if (entry.hydrateGen !== gen) return;
           entry.hydrating = false;
-          if (entry.pendingChunks.length > 0) {
+          if (entry.pendingChunks.length > 0 || entry.pendingOverflow) {
             entry.pendingChunks = [];
-            if (entry.hostEl?.isConnected) hydrateFromBackend(entry, true);
-            else entry.needsResync = true;
+            entry.pendingOverflow = false;
+            if (entry.hostEl?.isConnected) {
+              if (resyncDepth < 3) hydrateFromBackend(entry, true, resyncDepth + 1);
+            } else {
+              entry.needsResync = true;
+            }
             return;
           }
           notifyStatusIfActive(entry, entry.live, info);
@@ -551,6 +579,7 @@
         if (entry.hydrateGen === gen) {
           entry.hydrating = false;
           entry.pendingChunks = [];
+          entry.pendingOverflow = false;
         }
       });
   }
