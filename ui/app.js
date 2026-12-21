@@ -20080,7 +20080,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   let aboutMultiPollInFlight = false;
+  let aboutMultiPollGen = 0;
   function stopAboutMultiUpdatePolling() {
+    aboutMultiPollGen += 1;
     if (aboutMultiPollTimer) {
       clearInterval(aboutMultiPollTimer);
       aboutMultiPollTimer = null;
@@ -20121,9 +20123,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function startAboutMultiUpdatePolling() {
     if (aboutMultiPollTimer) return;
+    const gen = ++aboutMultiPollGen;
     aboutMultiPollTicks = 0;
     aboutMultiPollInFlight = false;
     const pollOnce = async () => {
+      if (gen !== aboutMultiPollGen) return;
       if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
       if (aboutMultiPollInFlight) return;
       aboutMultiPollTicks += 1;
@@ -20135,6 +20139,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       aboutMultiPollInFlight = true;
       try {
         const res = await callBackend('checkMultiHostUpdates', { pollOnly: true });
+        if (gen !== aboutMultiPollGen) return;
         if (res && typeof res === 'object') {
           ui.multiUpdateInfo = res;
           reconcileAboutMultiFeedback(res);
@@ -20146,14 +20151,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       } catch (_) {
       } finally {
-        aboutMultiPollInFlight = false;
+        if (gen === aboutMultiPollGen) {
+          aboutMultiPollInFlight = false;
+        }
       }
+      if (gen !== aboutMultiPollGen) return;
       if (!hasActiveAboutMultiUpdate()) {
         stopAboutMultiUpdatePolling();
       }
     };
     aboutMultiPollTimer = setInterval(pollOnce, 1500);
-    setTimeout(() => { if (aboutMultiPollTimer) pollOnce(); }, 700);
+    setTimeout(() => { if (aboutMultiPollTimer && gen === aboutMultiPollGen) pollOnce(); }, 700);
   }
 
   async function refreshAboutMultiHostUpdates(opts = {}) {
@@ -31965,7 +31973,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         inp.focus(); inp.select();
         inp.oninput = () => renderList(inp.value);
         inp.onkeydown = ev => {
-          if (ev.isComposing || ev.keyCode === 229) return;
+          if (isImeGuardBlocked(ev)) return;
           if (ev.key === 'Enter') {
             ev.preventDefault();
             const val = inp.value.trim();
@@ -32029,7 +32037,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (inp) {
         inp.focus(); inp.select();
         inp.onkeydown = ev => {
-          if (ev.isComposing || ev.keyCode === 229) return;
+          if (isImeGuardBlocked(ev)) return;
           if (ev.key === 'Enter') { ev.preventDefault(); commit(); } else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeInlinePop(); }
         };
       }
@@ -32727,7 +32735,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       };
       inp.onkeydown = ev => {
-        if (ev.isComposing || ev.keyCode === 229) return;
+        if (isImeGuardBlocked(ev)) return;
         if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
         else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(false); }
       };
@@ -32737,7 +32745,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     if (field === 'description' || field === 'extraNotes') {
       const descFieldVal = (t.fields || []).find(f => f.k === '描述' || f.k === '说明')?.v || '';
-      const origVal = field === 'description' ? (t.description || descFieldVal) : (t.extraNotes || '');
+      const origRaw = field === 'description' ? (t.description || descFieldVal) : (t.extraNotes || '');
+      const hiddenAnchors = field === 'description' ? extractInternalDingTalkAnchors(origRaw) : '';
+      const origVal = field === 'description' ? stripInternalDingTalkAnchors(origRaw) : origRaw;
       const wrap = document.createElement('div');
       wrap.className = 'inline-kv-editor';
       wrap.innerHTML = `<textarea class="inline-kv-ta">${esc(origVal)}</textarea>
@@ -32760,15 +32770,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const nextVal = ta.value;
         el.dataset.editing = '0';
         if (nextVal === origVal) { renderFocus(); return; }
+        const finalVal = (field === 'description' && hiddenAnchors)
+          ? (nextVal.trim() ? `${nextVal.trim()}\n\n${hiddenAnchors}` : hiddenAnchors)
+          : nextVal;
         ta.dataset.saving = '1';
         ta.disabled = true;
-        const ok = await saveInlineTaskPatch(taskId, field === 'description' ? { description: nextVal } : { extraNotes: nextVal });
-        if (!ok || ta.isConnected) renderFocus();
+        const ok = await saveInlineTaskPatch(taskId, field === 'description' ? { description: finalVal } : { extraNotes: finalVal });
+        if (!ok) {
+          el.dataset.editing = '1';
+          ta.dataset.saving = '0';
+          ta.disabled = false;
+          ta.focus();
+          return;
+        }
+        if (ta.isConnected) renderFocus();
       };
       wrap.querySelector('[data-ikv-cancel]').onclick = cancel;
       wrap.querySelector('[data-ikv-save]').onclick = save;
       ta.onkeydown = ev => {
-        if (ev.isComposing || ev.keyCode === 229) return;
+        if (isImeGuardBlocked(ev)) return;
         if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); save(); }
         else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); }
       };

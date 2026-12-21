@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -1662,16 +1663,29 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 			targetRef := "HEAD"
 			compareHead := liveHead
 			if req.FetchRemote && liveBr != "" && liveBr != "HEAD" {
-				if remHead, okRem := relRunGitStatus(probeCtx, rs.dir, "rev-parse", "--short=8", "origin/"+liveBr); okRem && remHead != "" {
-					targetRef = "origin/" + liveBr
-					compareHead = remHead
+				candRef := "origin/" + liveBr
+				if isSafeGitRefToken(candRef) {
+					if remHead, okRem := relRunGitStatus(probeCtx, rs.dir, "rev-parse", "--short=8", candRef); okRem && remHead != "" {
+						targetRef = candRef
+						compareHead = remHead
+					}
 				}
 			}
-			// If ANY task in the current release scope is already at live HEAD, this repo has zero unverified drift!
-			if rs.allCommits[strings.ToLower(compareHead)] || strings.EqualFold(rs.commit, compareHead) {
+			// If ANY task in the current release scope is already at live HEAD (exact or >=7-char SHA prefix),
+			// this repo has zero unverified drift!
+			if releaseCommitMatchesHead(rs.commit, compareHead) {
 				return
 			}
-			if logOut, okLog := relRunGitStatus(probeCtx, rs.dir, "log", "--oneline", "-n", "6", rs.commit+".."+targetRef); okLog {
+			for recorded := range rs.allCommits {
+				if releaseCommitMatchesHead(recorded, compareHead) {
+					return
+				}
+			}
+			if !isSafeGitRefToken(rs.commit) || !isSafeGitRefToken(targetRef) {
+				return
+			}
+			revRange := rs.commit + ".." + targetRef
+			if logOut, okLog := relRunGitStatus(probeCtx, rs.dir, "log", "--oneline", "-n", "6", revRange, "--"); okLog {
 				var commits []string
 				for _, l := range strings.Split(strings.ReplaceAll(logOut, "\r\n", "\n"), "\n") {
 					if l = strings.TrimSpace(l); l != "" {
@@ -1680,7 +1694,7 @@ func (s *Scheduler) CheckReleaseDrift(ctx context.Context, req domain.CheckRelea
 				}
 				if len(commits) > 0 {
 					cnt := len(commits)
-					if cStr, okC := relRunGitStatus(probeCtx, rs.dir, "rev-list", "--count", rs.commit+".."+targetRef); okC {
+					if cStr, okC := relRunGitStatus(probeCtx, rs.dir, "rev-list", "--count", revRange, "--"); okC {
 						if n, pErr := strconv.Atoi(strings.TrimSpace(cStr)); pErr == nil && n > 0 {
 							cnt = n
 						}
@@ -2103,33 +2117,36 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 	regManifestHash := syncShortHash("regression|" + origSyncKey + "|" + strings.Join(targetCheckIDs, ","))
 	regSyncKey := "release_deploy:" + regManifestHash
 	regWBKey := "release_run:" + regManifestHash
+	regCooldownKVKey := "release_reg_cooldown:" + regManifestHash
+	cooldown := releaseAutoRegressionCooldown()
+
+	keepLeaseForCooldown := false
 	if coord := s.activeSyncCoord(); coord != nil {
-		tok, won, lErr := coord.AcquireLease(ctx, regWBKey, orig.ID+":regression", 60*time.Second)
+		tok, won, lErr := coord.AcquireLease(ctx, regWBKey, orig.ID+":regression", cooldown)
 		if !won || lErr != nil {
-			return nil, errors.New("其他主机正在触发该发布单的线上自动回归，请勿重复执行")
+			return nil, errors.New("其他主机正在触发或刚触发该发布单的线上自动回归，请稍后再试")
 		}
 		if tok != nil {
 			defer func() {
+				if keepLeaseForCooldown {
+					return
+				}
 				rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer rCancel()
 				_ = coord.ReleaseLease(rCtx, tok)
 			}()
 		}
-		if has, _ := s.store.HasWritebackKey(ctx, regWBKey); has {
-			if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, regSyncKey); rErr == nil && existingID != "" {
-				if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil {
-					return &domain.RunReleaseAutoRegressionResult{
-						Mode:          "existing",
-						TaskID:        existingTask.ID,
-						Task:          existingTask,
-						TargetCount:   len(autoTargets),
-						ManualSkipped: len(manualSkipped),
-						Message:       "检测到其他主机已触发相同线上只读回归，已自动去重复用",
-					}, nil
-				}
-			}
-			return nil, errors.New("相同线上只读回归已由其他主机触发，已自动去重跳过")
-		}
+	}
+
+	if existingTask := s.findActiveReleaseRegressionTask(ctx, regSyncKey); existingTask != nil {
+		return &domain.RunReleaseAutoRegressionResult{
+			Mode:          "existing",
+			TaskID:        existingTask.ID,
+			Task:          existingTask,
+			TargetCount:   len(autoTargets),
+			ManualSkipped: len(manualSkipped),
+			Message:       "检测到进行中的相同线上只读回归任务，已自动去重复用",
+		}, nil
 	}
 
 	sendToLive := true
@@ -2139,10 +2156,20 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 	canSteerLive := sendToLive && orig.SessionID != "" &&
 		(orig.Status == domain.StatusRunning || orig.Status == domain.StatusReview || orig.Status == domain.StatusNeedsMe || orig.Status == domain.StatusPaused)
 	if canSteerLive {
-		if _, tErr := s.SendTerminalInput(ctx, orig.ID, prompt, true, false, false); tErr == nil {
-			if s.activeSyncCoord() != nil {
-				_ = s.store.RecordWritebackSuccess(ctx, regWBKey, orig.ID, domain.SourceLocal, regSyncKey, "regression_sent")
+		if rawTS, kvErr := s.store.GetKV(ctx, regCooldownKVKey); kvErr == nil && strings.TrimSpace(rawTS) != "" {
+			if lastMs, pErr := strconv.ParseInt(strings.TrimSpace(rawTS), 10, 64); pErr == nil && lastMs > 0 {
+				if elapsed := time.Since(time.UnixMilli(lastMs)); elapsed >= 0 && elapsed < cooldown {
+					remSec := int((cooldown - elapsed + time.Second - 1) / time.Second)
+					if remSec < 1 {
+						remSec = 1
+					}
+					return nil, fmt.Errorf("相同线上只读回归刚已触发，请 %d 秒后再试", remSec)
+				}
 			}
+		}
+		if _, tErr := s.SendTerminalInput(ctx, orig.ID, prompt, true, false, false); tErr == nil {
+			_ = s.store.SetKV(ctx, regCooldownKVKey, strconv.FormatInt(time.Now().UnixMilli(), 10))
+			keepLeaseForCooldown = true
 			updated, _ := s.store.GetTask(ctx, orig.ID)
 			return &domain.RunReleaseAutoRegressionResult{
 				Mode:          "sent",
@@ -2153,9 +2180,8 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 				Message:       fmt.Sprintf("已向当前发布会话发送 %d 项只读自动回归指令（跳过 %d 项写操作）", len(autoTargets), len(manualSkipped)),
 			}, nil
 		} else if sErr := s.SendSteer(ctx, orig.ID, prompt); sErr == nil {
-			if s.activeSyncCoord() != nil {
-				_ = s.store.RecordWritebackSuccess(ctx, regWBKey, orig.ID, domain.SourceLocal, regSyncKey, "regression_sent")
-			}
+			_ = s.store.SetKV(ctx, regCooldownKVKey, strconv.FormatInt(time.Now().UnixMilli(), 10))
+			keepLeaseForCooldown = true
 			updated, _ := s.store.GetTask(ctx, orig.ID)
 			return &domain.RunReleaseAutoRegressionResult{
 				Mode:          "sent",
@@ -2168,27 +2194,16 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 		}
 	}
 
-	if s.activeSyncCoord() != nil {
-		if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, regSyncKey); rErr == nil && existingID != "" {
-			if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil {
-				return &domain.RunReleaseAutoRegressionResult{
-					Mode:          "existing",
-					TaskID:        existingTask.ID,
-					Task:          existingTask,
-					TargetCount:   len(autoTargets),
-					ManualSkipped: len(manualSkipped),
-					Message:       "检测到已存在相同的线上只读回归任务，已自动复用",
-				}, nil
-			}
-		}
-	}
-
 	targetHostID, resolvedRepoPath, inheritedRepos := s.resolveReleaseFollowupTargetAndRepo(ctx, orig)
 	now := time.Now().UTC()
 	regID := "loc_" + uuid.NewString()[:8]
+	taskSyncKey := regSyncKey
+	if existingID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, regSyncKey); rErr == nil && existingID != "" {
+		taskSyncKey = regSyncKey + ":retry:" + regID
+	}
 	regTask := domain.Task{
 		ID:           regID,
-		SyncKey:      regSyncKey,
+		SyncKey:      taskSyncKey,
 		ExternalID:   regID,
 		Source:       domain.SourceLocal,
 		SourceLabel:  "线上回归",
@@ -2217,9 +2232,6 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 	if err := s.store.SaveTask(ctx, regTask); err != nil {
 		return nil, err
 	}
-	if s.activeSyncCoord() != nil {
-		_ = s.store.RecordWritebackSuccess(ctx, regWBKey, regTask.ID, domain.SourceLocal, regSyncKey, "regression_created")
-	}
 	s.emit("state:changed", nil)
 	return &domain.RunReleaseAutoRegressionResult{
 		Mode:          "created",
@@ -2229,6 +2241,67 @@ func (s *Scheduler) RunReleaseAutoRegression(ctx context.Context, req domain.Run
 		ManualSkipped: len(manualSkipped),
 		Message:       fmt.Sprintf("已生成只读自动回归任务（%d 项自动测，%d 项写操作留人工）", len(autoTargets), len(manualSkipped)),
 	}, nil
+}
+
+const defaultReleaseAutoRegressionCooldown = 60 * time.Second
+
+var releaseAutoRegressionCooldownOverride atomic.Int64
+
+func releaseAutoRegressionCooldown() time.Duration {
+	if ns := releaseAutoRegressionCooldownOverride.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultReleaseAutoRegressionCooldown
+}
+
+func isActiveReleaseRegressionStatus(st domain.TaskStatus) bool {
+	switch st {
+	case domain.StatusInbox, domain.StatusQueued, domain.StatusRunning, domain.StatusNeedsMe, domain.StatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Scheduler) findActiveReleaseRegressionTask(ctx context.Context, regSyncKey string) *domain.Task {
+	if s == nil || s.store == nil || strings.TrimSpace(regSyncKey) == "" {
+		return nil
+	}
+	if existingID, err := s.store.ResolveTaskIDBySyncKey(ctx, regSyncKey); err == nil && existingID != "" {
+		if existingTask, gErr := s.store.GetTask(ctx, existingID); gErr == nil && existingTask != nil && isActiveReleaseRegressionStatus(existingTask.Status) {
+			return existingTask
+		}
+	}
+	retryPrefix := regSyncKey + ":retry:"
+	if all, err := s.store.ListTasksLight(ctx); err == nil {
+		for _, t := range all {
+			if !isActiveReleaseRegressionStatus(t.Status) {
+				continue
+			}
+			if t.SyncKey == regSyncKey || strings.HasPrefix(t.SyncKey, retryPrefix) {
+				if full, gErr := s.store.GetTask(ctx, t.ID); gErr == nil && full != nil && isActiveReleaseRegressionStatus(full.Status) {
+					return full
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func releaseCommitMatchesHead(commit, compareHead string) bool {
+	lowCommit := strings.ToLower(strings.TrimSpace(commit))
+	lowCompare := strings.ToLower(strings.TrimSpace(compareHead))
+	if lowCommit == "" || lowCompare == "" {
+		return false
+	}
+	if lowCommit == lowCompare {
+		return true
+	}
+	if len(lowCommit) >= 7 && len(lowCompare) >= 7 &&
+		(strings.HasPrefix(lowCommit, lowCompare) || strings.HasPrefix(lowCompare, lowCommit)) {
+		return true
+	}
+	return false
 }
 
 // CreateReleaseRollback creates a reverse-order rollback task using the deploy task's saved rollback snapshot,

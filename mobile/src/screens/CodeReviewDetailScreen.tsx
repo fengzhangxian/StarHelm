@@ -413,6 +413,7 @@ export function CodeReviewDetailScreen({
       draftSaveSeqRef.current += 1;
       fileDiffSeqRef.current += 1;
       dirtyRef.current = false;
+      submitInFlightRef.current = false;
       setSummary(item.summary || '');
       setFindings(item.findings || []);
       setRepublishIds({});
@@ -422,6 +423,9 @@ export function CodeReviewDetailScreen({
       setFileDiffCache({});
       setFileDiffErr('');
       setFileDiffLoading(false);
+      setFindingEditor(null);
+      setRerunSheetOpen(false);
+      setMoreSheetOpen(false);
       setTab('review');
       return;
     }
@@ -439,6 +443,7 @@ export function CodeReviewDetailScreen({
       }
       draftSaveSeqRef.current += 1;
       fileDiffSeqRef.current += 1;
+      submitInFlightRef.current = false;
     };
   }, []);
 
@@ -649,7 +654,18 @@ export function CodeReviewDetailScreen({
     const capturedId = item.id;
     const submitFindings = buildSubmitFindings();
 
+    let settled = false;
+    const releaseOnCancel = () => {
+      if (settled) return;
+      settled = true;
+      submitInFlightRef.current = false;
+    };
+
     const executeSubmit = async (submitAsDraft: boolean) => {
+      if (!mountedRef.current || lastItemIdRef.current !== capturedId) {
+        releaseOnCancel();
+        return;
+      }
       try {
         if (saveTimerRef.current) {
           clearTimeout(saveTimerRef.current);
@@ -709,13 +725,6 @@ export function CodeReviewDetailScreen({
       msg = `将向云效发布${pendingPublishCnt > 0 ? ` ${pendingPublishCnt} 条意见与` : ''}评审总结（不阻塞合并）。`;
     }
 
-    let settled = false;
-    const releaseOnCancel = () => {
-      if (settled) return;
-      settled = true;
-      submitInFlightRef.current = false;
-    };
-
     Alert.alert(
       title,
       msg,
@@ -725,6 +734,10 @@ export function CodeReviewDetailScreen({
           text: op === 'NOT_PASS' ? '确认不通过' : '确认提交',
           style: op === 'NOT_PASS' ? 'destructive' : 'default',
           onPress: () => {
+            if (!mountedRef.current || lastItemIdRef.current !== capturedId) {
+              releaseOnCancel();
+              return;
+            }
             if (settled) return;
             settled = true;
             void executeSubmit(false);

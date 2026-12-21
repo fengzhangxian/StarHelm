@@ -938,13 +938,18 @@ func (d *PushDispatcher) sendFCM(ctx context.Context, req connectproto.RelayPush
 }
 
 var blockedWebhookPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network" (0.0.0.1 routes to loopback on Linux)
-	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / shared address space
-	netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 benchmarking / TUN fake-IP
-	netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 reserved / broadcast
-	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 well-known NAT64 prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 local-use NAT64 prefix
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network" (0.0.0.1 routes to loopback on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / shared address space
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking / TUN fake-IP
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 well-known NAT64 prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 local-use NAT64 prefix
+	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4 (embeds arbitrary IPv4)
+	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo (embeds arbitrary IPv4)
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 SIIT IPv4-translated
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only Address Block
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 Documentation prefix
 }
 
 func isBlockedWebhookIP(addr netip.Addr) bool {

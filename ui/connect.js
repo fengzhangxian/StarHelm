@@ -108,17 +108,23 @@
   }
 
   function startCountdown() {
-    clearInterval(S.countdownTimer);
+    if (S.countdownTimer) {
+      clearInterval(S.countdownTimer);
+      S.countdownTimer = null;
+    }
+    if (!S.pairing?.expiresAt) return;
     S.countdownTimer = setInterval(() => {
       const el = document.getElementById('connPairCountdown');
       if (!el || !S.pairing?.expiresAt) {
         clearInterval(S.countdownTimer);
+        S.countdownTimer = null;
         return;
       }
       const txt = fmtRemaining(S.pairing.expiresAt);
       if (txt === '已过期') {
         el.textContent = '二维码已过期，请刷新';
         clearInterval(S.countdownTimer);
+        S.countdownTimer = null;
         return;
       }
       if (document.hidden || document.documentElement.dataset.winHidden === 'true') return;
@@ -134,6 +140,9 @@
     const devices = Array.isArray(st.pairedDevices) ? st.pairedDevices : [];
     const pending = st.pendingApproval || null;
     const pairingValid = S.pairing && S.pairing.expiresAt && Date.parse(S.pairing.expiresAt) > Date.now();
+    if (isLiveEnabled && pairingValid) {
+      setTimeout(() => startCountdown(), 0);
+    }
 
     const routePill = (label, ok, detail) => `
       <span class="conn-route-pill ${ok ? 'is-ok' : 'is-muted'}" title="${esc(detail || label)}">
@@ -347,8 +356,18 @@
         const id = approveBtn.dataset.connApprove;
         if (!id || S.approvingIds.has(id)) return;
         const ok = approveBtn.dataset.connOk === '1';
+        const setApproveBtnsDisabled = disabled => {
+          let matched = false;
+          document.querySelectorAll('[data-conn-approve]').forEach(btn => {
+            if (btn.dataset.connApprove === id) {
+              btn.disabled = disabled;
+              matched = true;
+            }
+          });
+          if (!matched) approveBtn.disabled = disabled;
+        };
         S.approvingIds.add(id);
-        approveBtn.disabled = true;
+        setApproveBtnsDisabled(true);
         let shouldRerender = false;
         try {
           const res = await C()?.callBackend?.('approveConnectPair', { approvalId: id, approve: ok });
@@ -362,12 +381,7 @@
           C()?.toast?.('操作失败：' + (err?.message || err), 'warn');
         } finally {
           S.approvingIds.delete(id);
-          if (approveBtn.isConnected) approveBtn.disabled = false;
-          else if (!shouldRerender) {
-            document.querySelectorAll('[data-conn-approve]').forEach(btn => {
-              if (btn.dataset.connApprove === id) btn.disabled = false;
-            });
-          }
+          setApproveBtnsDisabled(false);
           if (shouldRerender) {
             window.dispatchEvent(new CustomEvent('starhelm:rerender-settings'));
           }

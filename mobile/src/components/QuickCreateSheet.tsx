@@ -184,6 +184,10 @@ export function QuickCreateSheet({
       } else {
         setCustomDue(presetDue);
       }
+      setCustomStartAt('');
+      setDpTime('');
+      setErr('');
+      setAiNote('');
     }
   }, [visible, presetDue]);
 
@@ -327,6 +331,7 @@ export function QuickCreateSheet({
 
   const handleSave = async (dispatchAfter = false) => {
     if (!title.trim() || submittingRef.current || submitting) return;
+    const seq = typeof openSeqRef !== 'undefined' ? openSeqRef.current : 0;
     submittingRef.current = true;
     setErr('');
     try {
@@ -345,11 +350,11 @@ export function QuickCreateSheet({
         dispatchAfter,
         targetHostId: dispatchAfter && targetHostId ? targetHostId : undefined,
       });
-      if (mountedRef.current) {
+      if (mountedRef.current && (typeof openSeqRef === 'undefined' || openSeqRef.current === seq)) {
         resetAndClose();
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && (typeof openSeqRef === 'undefined' || openSeqRef.current === seq)) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {

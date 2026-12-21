@@ -96,7 +96,7 @@ interface TaskDetailScreenProps {
   onOpenCheckpoint: () => void;
   onQuickReplyCheckpointOption?: (opt: string) => void;
   onReviewAccept: () => void;
-  onReviewRework: (reason: string) => void;
+  onReviewRework: (reason: string) => void | Promise<boolean | void>;
   onCancelTurn: () => void;
   onAbortTask: () => void;
   onWithdrawQueued: () => void;
@@ -217,11 +217,14 @@ export function TaskDetailScreen({
   const [image, setImage] = useState<PickedImageAttachment | null>(null);
   const [reworkOpen, setReworkOpen] = useState(false);
   const [reworkReason, setReworkReason] = useState('');
+  const [reworkSubmitting, setReworkSubmitting] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
   const [handoffBanner, setHandoffBanner] = useState<{ hostName: string; worktreePath?: string } | null>(null);
+  const mountedRef = useRef(true);
   const lastTaskIdRef = useRef(task.id);
   const sendingRef = useRef(false);
   const handoffRef = useRef(false);
+  const reworkSubmitRef = useRef(false);
   const commentSubmitRef = useRef(false);
   const commentEditRef = useRef(false);
 
@@ -282,10 +285,13 @@ export function TaskDetailScreen({
     uiTimersRef.current.add(id);
   };
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       lastTaskIdRef.current = '';
       sendingRef.current = false;
       handoffRef.current = false;
+      reworkSubmitRef.current = false;
       commentSubmitRef.current = false;
       commentEditRef.current = false;
       for (const t of uiTimersRef.current) clearTimeout(t);
@@ -432,6 +438,7 @@ export function TaskDetailScreen({
       lastTaskIdRef.current = task.id;
       sendingRef.current = false;
       handoffRef.current = false;
+      reworkSubmitRef.current = false;
       commentSubmitRef.current = false;
       commentEditRef.current = false;
       for (const t of uiTimersRef.current) clearTimeout(t);
@@ -440,6 +447,7 @@ export function TaskDetailScreen({
       setImage(null);
       setReworkOpen(false);
       setReworkReason('');
+      setReworkSubmitting(false);
       setHandingOff(false);
       setHandoffBanner(null);
       setAttrSheetMode(null);
@@ -636,6 +644,30 @@ export function TaskDetailScreen({
     } finally {
       if (lock && lastTaskIdRef.current === startedTaskId) {
         lock.current = false;
+      }
+    }
+  };
+
+  const handleSubmitRework = async () => {
+    const trimmed = reworkReason.trim();
+    if (!online || busy || !trimmed || reworkSubmitting || reworkSubmitRef.current) return;
+    reworkSubmitRef.current = true;
+    const startedTaskId = task.id;
+    setReworkSubmitting(true);
+    try {
+      const ok = await onReviewRework(trimmed);
+      if (ok !== false && mountedRef.current && lastTaskIdRef.current === startedTaskId) {
+        setReworkReason('');
+        setReworkOpen(false);
+      }
+    } catch {
+      // Preserve user's typed rework instructions when rework submission fails
+    } finally {
+      if (lastTaskIdRef.current === startedTaskId) {
+        reworkSubmitRef.current = false;
+        if (mountedRef.current) {
+          setReworkSubmitting(false);
+        }
       }
     }
   };
@@ -1068,18 +1100,15 @@ export function TaskDetailScreen({
                 onChangeText={setReworkReason}
                 placeholder="输入返工修改意见"
                 placeholderTextColor={theme.text3}
+                editable={!reworkSubmitting}
               />
               <GlassButton
                 theme={theme}
                 variant="warn"
                 size="sm"
-                label="确认返工"
-                onPress={() => {
-                  if (!reworkReason.trim()) return;
-                  onReviewRework(reworkReason.trim());
-                  setReworkReason('');
-                  setReworkOpen(false);
-                }}
+                label={reworkSubmitting ? '提交中…' : '确认返工'}
+                disabled={!online || busy || !reworkReason.trim() || reworkSubmitting}
+                onPress={() => void handleSubmitRework()}
               />
             </View>
           )}

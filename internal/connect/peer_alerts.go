@@ -675,9 +675,12 @@ func (m *Manager) buildPushRecord(ctx context.Context, dev domain.PairedMobileDe
 			spaceID = strings.TrimSpace(coord.SpaceID())
 		}
 	}
-	now := time.Now().UTC()
+	updatedAt := time.Now().UTC()
 	if m.nowFn != nil {
-		now = m.nowFn().UTC()
+		updatedAt = m.nowFn().UTC()
+	}
+	if dev.LastSeenAt != nil && !dev.LastSeenAt.IsZero() {
+		updatedAt = dev.LastSeenAt.UTC()
 	}
 	return PeerMobilePushRecord{
 		ID:               dev.ID,
@@ -694,7 +697,7 @@ func (m *Manager) buildPushRecord(ctx context.Context, dev domain.PairedMobileDe
 		NotifyCodeReview: dev.NotifyCodeReview,
 		DNDStart:         strings.TrimSpace(dev.DNDStart),
 		DNDEnd:           strings.TrimSpace(dev.DNDEnd),
-		UpdatedAt:        now,
+		UpdatedAt:        updatedAt,
 	}
 }
 
@@ -821,6 +824,24 @@ func (m *Manager) upsertSyncedMobilePush(ctx context.Context, rec PeerMobilePush
 			PairedAt:     pairedAt,
 		}
 	}
+	if existing != nil && existing.LastSeenAt != nil && !rec.UpdatedAt.IsZero() && rec.UpdatedAt.Before(*existing.LastSeenAt) {
+		if strings.TrimSpace(existing.PushToken) != "" {
+			return nil
+		}
+		changed := false
+		if strings.TrimSpace(rec.PushToken) != "" {
+			dev.PushToken = strings.TrimSpace(rec.PushToken)
+			changed = true
+		}
+		if strings.TrimSpace(rec.PushChannel) != "" && strings.TrimSpace(dev.PushChannel) != strings.TrimSpace(rec.PushChannel) {
+			dev.PushChannel = strings.TrimSpace(rec.PushChannel)
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return m.store.UpsertPairedPeer(ctx, dev)
+	}
 	if strings.TrimSpace(rec.Platform) != "" {
 		dev.Platform = strings.TrimSpace(rec.Platform)
 	}
@@ -945,18 +966,6 @@ func (m *Manager) PullMissingMobilePushFromPeers(ctx context.Context) int {
 		return 0
 	}
 
-	now := time.Now()
-	if m.nowFn != nil {
-		now = m.nowFn()
-	}
-	m.peerAlertMu.Lock()
-	if !m.lastPushPullAt.IsZero() && now.Sub(m.lastPushPullAt) < mobilePushPullMinGap {
-		m.peerAlertMu.Unlock()
-		return 0
-	}
-	m.lastPushPullAt = now
-	m.peerAlertMu.Unlock()
-
 	targets := m.listOnlineDesktopPeerTargets(ctx)
 	if len(targets) == 0 {
 		return 0
@@ -966,7 +975,19 @@ func (m *Manager) PullMissingMobilePushFromPeers(ctx context.Context) int {
 		return 0
 	}
 
+	now := time.Now()
+	if m.nowFn != nil {
+		now = m.nowFn()
+	}
+	m.peerAlertMu.Lock()
+	if !m.lastPushPullAt.IsZero() && now.Sub(m.lastPushPullAt) < mobilePushPullMinGap {
+		m.peerAlertMu.Unlock()
+		return 0
+	}
+	m.peerAlertMu.Unlock()
+
 	merged := 0
+	anyRPCSucceeded := false
 	for _, tgt := range targets {
 		pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		resp, status, callErr := client.CallRPC(pCtx, tgt, "peer.listMobilePush", map[string]any{"spaceId": spaceID}, "")
@@ -974,6 +995,7 @@ func (m *Manager) PullMissingMobilePushFromPeers(ctx context.Context) int {
 		if callErr != nil || !resp.OK || status != http.StatusOK {
 			continue
 		}
+		anyRPCSucceeded = true
 		mp, ok := resp.Data.(map[string]any)
 		if !ok {
 			continue
@@ -1002,6 +1024,13 @@ func (m *Manager) PullMissingMobilePushFromPeers(ctx context.Context) int {
 		if len(missingPubs) == 0 {
 			break
 		}
+	}
+	if anyRPCSucceeded {
+		m.peerAlertMu.Lock()
+		if m.lastPushPullAt.IsZero() || now.After(m.lastPushPullAt) {
+			m.lastPushPullAt = now
+		}
+		m.peerAlertMu.Unlock()
 	}
 	return merged
 }

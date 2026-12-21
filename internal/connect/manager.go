@@ -1968,6 +1968,14 @@ func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 	fp := connectproto.PubKeyFingerprint(devPub)
 	code6 := connectproto.ConfirmCode6(hostPub, devPub, body.PairCode)
 
+	if preExisting, _ := m.store.GetPairedMobileDeviceByPubKey(r.Context(), body.DevicePubKey); preExisting != nil && normalizePeerRole(preExisting.Role) == PeerRoleDesktopPeer {
+		writeBridgeJSON(w, http.StatusConflict, map[string]any{
+			"error": "该公钥已注册为同空间电脑端节点，不能作为手机设备配对",
+			"code":  "peer_role_conflict",
+		})
+		return
+	}
+
 	// Atomically verify & claim/consume the single-use pairing slot under m.mu.Lock() to prevent TOCTOU races.
 	if slot.requireCode6 {
 		decCh := make(chan bool, 1)
@@ -2046,7 +2054,15 @@ func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 
 	now := m.nowFn().UTC()
 	devID := "mob_" + uuid.NewString()[:8]
-	if existing, _ := m.store.GetPairedMobileDeviceByPubKey(r.Context(), body.DevicePubKey); existing != nil {
+	existing, _ := m.store.GetPairedMobileDeviceByPubKey(r.Context(), body.DevicePubKey)
+	if existing != nil {
+		if normalizePeerRole(existing.Role) == PeerRoleDesktopPeer {
+			writeBridgeJSON(w, http.StatusConflict, map[string]any{
+				"error": "该公钥已注册为同空间电脑端节点，不能作为手机设备配对",
+				"code":  "peer_role_conflict",
+			})
+			return
+		}
 		devID = existing.ID
 	}
 	dev := domain.PairedMobileDevice{
@@ -2056,12 +2072,29 @@ func (m *Manager) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 		Name:             fallbackName(body.DeviceName, "StarHelm 手机"),
 		Platform:         fallbackName(body.Platform, "mobile"),
 		Role:             PeerRoleMobile,
-		AccountID:        body.AccountID,
+		AccountID:        strings.TrimSpace(body.AccountID),
 		NotifyCheckpoint: true,
 		NotifyDone:       true,
 		NotifyCodeReview: true,
 		PairedAt:         now,
 		LastSeenAt:       &now,
+	}
+	if existing != nil {
+		dev.SpaceID = existing.SpaceID
+		dev.HostID = existing.HostID
+		dev.PushToken = existing.PushToken
+		dev.PushChannel = existing.PushChannel
+		dev.DNDStart = existing.DNDStart
+		dev.DNDEnd = existing.DNDEnd
+		dev.NotifyCheckpoint = existing.NotifyCheckpoint
+		dev.NotifyDone = existing.NotifyDone
+		dev.NotifyCodeReview = existing.NotifyCodeReview
+		if !existing.PairedAt.IsZero() {
+			dev.PairedAt = existing.PairedAt
+		}
+		if dev.AccountID == "" {
+			dev.AccountID = existing.AccountID
+		}
 	}
 	if err := m.store.UpsertPairedMobileDevice(r.Context(), dev); err != nil {
 		writeBridgeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

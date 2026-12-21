@@ -696,6 +696,31 @@ func sanitizeToolIdent(s string) string {
 	return s
 }
 
+const maxMCPToolNameLen = 64
+
+func deduplicateMCPToolName(baseName string, exists func(string) bool) string {
+	if len(baseName) > maxMCPToolNameLen {
+		baseName = baseName[:maxMCPToolNameLen]
+	}
+	if baseName == "" {
+		baseName = "mcp_tool"
+	}
+	fullName := baseName
+	for idx := 2; exists(fullName); idx++ {
+		suffix := fmt.Sprintf("_%d", idx)
+		maxPrefix := maxMCPToolNameLen - len(suffix)
+		prefix := baseName
+		if maxPrefix < 0 {
+			maxPrefix = 0
+		}
+		if len(prefix) > maxPrefix {
+			prefix = prefix[:maxPrefix]
+		}
+		fullName = prefix + suffix
+	}
+	return fullName
+}
+
 func NewMCPManager() *MCPManager {
 	return &MCPManager{routes: make(map[string]mcpToolRoute)}
 }
@@ -752,18 +777,11 @@ func (m *MCPManager) ConnectAll(ctx context.Context, servers []domain.MCPServerC
 			}
 			m.clients = append(m.clients, cli)
 			for _, t := range tools {
-				fullName := "mcp__" + srvSlug + "__" + sanitizeToolIdent(t.Name)
-				if len(fullName) > 64 {
-					fullName = fullName[:64]
-				}
-				// Ensure unique tool name
-				baseName := fullName
-				for idx := 2; ; idx++ {
-					if _, exists := m.routes[fullName]; !exists {
-						break
-					}
-					fullName = fmt.Sprintf("%s_%d", baseName, idx)
-				}
+				baseName := "mcp__" + srvSlug + "__" + sanitizeToolIdent(t.Name)
+				fullName := deduplicateMCPToolName(baseName, func(cand string) bool {
+					_, exists := m.routes[cand]
+					return exists
+				})
 				td := t
 				td.Name = fullName
 				if td.Description != "" {

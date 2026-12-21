@@ -483,15 +483,16 @@ export class ConnectClient {
     return (this.host.relayUrl || DEFAULT_CONNECT_RELAY_URL).trim().replace(/\/+$/, '');
   }
 
-  private async fetchRelayRoutes(): Promise<RouteCandidate[]> {
+  private async fetchRelayRoutes(signal?: AbortSignal): Promise<RouteCandidate[]> {
     const relayUrl = this.effectiveRelayUrl();
-    if (!relayUrl) return [];
+    if (!relayUrl || signal?.aborted) return [];
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) return [];
       try {
         const { status, ok, data } = await fetchWithTimeout(
           this.fetchFn,
           `${relayUrl}/v1/hosts/${this.host.hostId}/routes`,
-          { method: 'GET', headers: this.buildEdgeHeaders('relay') },
+          { method: 'GET', headers: this.buildEdgeHeaders('relay'), signal },
           4000,
           async res => {
             const json = (await res.json().catch(() => ({}))) as {
@@ -503,6 +504,7 @@ export class ConnectClient {
             return { status: res.status, ok: res.ok, data: json };
           },
         );
+        if (signal?.aborted) return [];
         if (status === 401 && data.code === 'clock_skew' && typeof data.serverTimeMs === 'number' && attempt === 0) {
           this.clockOffsetMs = data.serverTimeMs - Date.now();
           continue;
@@ -524,13 +526,17 @@ export class ConnectClient {
     return [];
   }
 
-  private async probeRoute(route: RouteCandidate): Promise<{ route: RouteCandidate; latencyMs: number }> {
+  private async probeRoute(
+    route: RouteCandidate,
+    signal?: AbortSignal,
+  ): Promise<{ route: RouteCandidate; latencyMs: number }> {
+    if (signal?.aborted) throw new Error('route probe aborted');
     const t0 = Date.now();
     const headers = this.buildEdgeHeaders(route.kind);
     const probe = await fetchWithTimeout(
       this.fetchFn,
       `${route.baseUrl.replace(/\/+$/, '')}/health`,
-      { method: 'GET', headers },
+      { method: 'GET', headers, signal },
       route.kind === 'lan' ? 1800 : 3500,
       async res => {
         if (res.status === 401) {
@@ -542,11 +548,12 @@ export class ConnectClient {
     );
     if (probe.status === 401 && probe.data) {
       if (probe.data.code === 'clock_skew' && typeof probe.data.serverTimeMs === 'number') {
+        if (signal?.aborted) throw new Error('route probe aborted');
         this.clockOffsetMs = probe.data.serverTimeMs - Date.now();
         const res2 = await fetchWithTimeout(
           this.fetchFn,
           `${route.baseUrl.replace(/\/+$/, '')}/health`,
-          { method: 'GET', headers: this.buildEdgeHeaders(route.kind) },
+          { method: 'GET', headers: this.buildEdgeHeaders(route.kind), signal },
           3000,
         );
         if (!res2.ok) throw new Error(`HTTP ${res2.status}`);
@@ -566,16 +573,30 @@ export class ConnectClient {
   public async selectBestRoute(): Promise<{ route: RouteCandidate; latencyMs: number }> {
     const startedAt = Date.now();
     const routeKey = (r: RouteCandidate) => `${r.kind}|${r.baseUrl.replace(/\/+$/, '')}`;
+    let routeSelected = false;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const signal = controller?.signal;
+    const markSelected = () => {
+      if (routeSelected) return;
+      routeSelected = true;
+      try {
+        controller?.abort();
+      } catch {}
+    };
 
     const raceList = (list: RouteCandidate[]) =>
       new Promise<{ route: RouteCandidate; latencyMs: number }>((resolve, reject) => {
+        if (routeSelected || signal?.aborted) {
+          reject(new Error('route already selected'));
+          return;
+        }
         if (list.length === 0) {
           reject(new Error('no routes'));
           return;
         }
         let fails = 0;
         for (const r of list) {
-          this.probeRoute(r)
+          this.probeRoute(r, signal)
             .then(resolve)
             .catch(() => {
               fails++;
@@ -595,13 +616,14 @@ export class ConnectClient {
       cachedLanRoutes.push(r);
     }
 
-    const relayRoutesPromise = this.fetchRelayRoutes();
+    const relayRoutesPromise = this.fetchRelayRoutes(signal);
     const cachedLanPromise = cachedLanRoutes.length > 0 ? raceList(cachedLanRoutes) : null;
     let cachedLanDone = cachedLanPromise === null;
     if (cachedLanPromise) {
       cachedLanPromise.then(
         () => {
           cachedLanDone = true;
+          markSelected();
         },
         () => {
           cachedLanDone = true;
@@ -611,6 +633,9 @@ export class ConnectClient {
 
     const discoveredPromise = (async (): Promise<{ route: RouteCandidate; latencyMs: number }> => {
       const relayRoutes = await relayRoutesPromise;
+      if (routeSelected || signal?.aborted) {
+        throw new Error('route already selected');
+      }
       const merged: RouteCandidate[] = [];
       const seen = new Set<string>();
       const add = (r: RouteCandidate) => {
@@ -635,6 +660,14 @@ export class ConnectClient {
       const hasAnyLan = cachedLanRoutes.length > 0 || extraLanRoutes.length > 0;
 
       const extraLanPromise = extraLanRoutes.length > 0 ? raceList(extraLanRoutes) : null;
+      if (extraLanPromise) {
+        extraLanPromise.then(
+          () => {
+            markSelected();
+          },
+          () => {},
+        );
+      }
 
       if (otherRoutes.length === 0) {
         if (extraLanPromise) return await extraLanPromise;
@@ -646,43 +679,74 @@ export class ConnectClient {
       }
 
       // Give LAN routes a 400ms head-start from selectBestRoute() start; start non-LAN immediately if all LAN probes fail earlier
-      const waitForOtherStart = new Promise<void>(resolve => {
+      const waitForOtherStart = new Promise<void>((resolve, reject) => {
+        if (routeSelected || signal?.aborted) {
+          reject(new Error('route already selected'));
+          return;
+        }
         const remainingMs = Math.max(0, 400 - (Date.now() - startedAt));
         if (remainingMs === 0 || (cachedLanDone && !extraLanPromise)) {
           resolve();
           return;
         }
         let settled = false;
+        let t: ReturnType<typeof setTimeout> | null = null;
+        const cleanup = () => {
+          if (t) {
+            clearTimeout(t);
+            t = null;
+          }
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('route already selected'));
+        };
         const done = () => {
           if (settled) return;
           settled = true;
-          clearTimeout(t);
+          cleanup();
+          if (routeSelected || signal?.aborted) {
+            reject(new Error('route already selected'));
+            return;
+          }
           resolve();
         };
-        const t = setTimeout(done, remainingMs);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        t = setTimeout(done, remainingMs);
         const lanPending: Promise<unknown>[] = [];
         if (cachedLanPromise) lanPending.push(cachedLanPromise);
         if (extraLanPromise) lanPending.push(extraLanPromise);
         if (lanPending.length > 0) {
           Promise.allSettled(lanPending).then(results => {
-            if (results.every(r => r.status === 'rejected')) {
+            if (routeSelected || signal?.aborted) {
+              onAbort();
+            } else if (results.every(r => r.status === 'rejected')) {
               done();
             }
           });
         }
       });
 
-      const delayedOthers = waitForOtherStart.then(() => raceList(otherRoutes));
+      const delayedOthers = waitForOtherStart.then(() => {
+        if (routeSelected || signal?.aborted) {
+          throw new Error('route already selected');
+        }
+        return raceList(otherRoutes);
+      });
       if (extraLanPromise) {
         return await Promise.any([extraLanPromise, delayedOthers]);
       }
       return await delayedOthers;
     })();
 
-    if (cachedLanPromise) {
-      return await Promise.any([cachedLanPromise, discoveredPromise]);
-    }
-    return await discoveredPromise;
+    const winner = cachedLanPromise
+      ? await Promise.any([cachedLanPromise, discoveredPromise])
+      : await discoveredPromise;
+    markSelected();
+    return winner;
   }
 
   public async connect(opts?: { silent?: boolean; force?: boolean }): Promise<ActiveSession> {

@@ -122,7 +122,9 @@
     // Task Detail state (used in detail window & highlight in main window)
     selectedTaskId: '',
     detailTask: null,
+    detailReqSeq: 0,
     detailLoading: false,
+    detailRenderDeferred: false,
     detailEditingDesc: false,
     detailSavingDesc: false,
     detailEditPreview: false,
@@ -2181,6 +2183,7 @@
   // Detail Window: load full task + prefetch attachment & sourceMedia previews
   async function loadDetailTask(taskId, side = 'right', animate = true) {
     if (!taskId) return;
+    const reqSeq = ++state.detailReqSeq;
     const isSwitch = state.selectedTaskId === taskId;
     state.selectedTaskId = taskId;
     state.detailSide = side === 'left' ? 'left' : 'right';
@@ -2206,7 +2209,7 @@
     if (!isSilentReload) renderDetailPane();
     try {
       const res = await callBackend('getTaskDetail', { taskId });
-      if (state.selectedTaskId !== taskId) return;
+      if (reqSeq !== state.detailReqSeq || state.selectedTaskId !== taskId) return;
       if (res?.task) {
         state.detailTask = res.task;
         if (!isSwitch) {
@@ -2222,7 +2225,7 @@
     } catch (_) {
       // Keep existing state
     } finally {
-      if (state.selectedTaskId === taskId) {
+      if (reqSeq === state.detailReqSeq && state.selectedTaskId === taskId) {
         state.detailLoading = false;
         renderDetailPane();
       }
@@ -2304,6 +2307,7 @@
     if (pane) pane.hidden = false;
     const t = state.detailTask;
     if (!t) {
+      state.detailRenderDeferred = false;
       const emptySig = `empty:${state.detailLoading ? 1 : 0}`;
       if (emptySig === state.lastDetailSig && $('#wDetailBody')?.childElementCount > 0) return;
       state.lastDetailSig = emptySig;
@@ -2340,14 +2344,23 @@
       state.defaultStationId || '', state.didaEnabled ? 1 : 0, todayYMD,
       attReadySig, smReadySig, state.inlineImgCacheRev, detailRhSig, detailHostsSig, state.detailTargetHostId || '',
     ].join('\u001f');
-    if (detailSig === state.lastDetailSig && $('#wDetailBody')?.childElementCount > 0) return;
-    state.lastDetailSig = detailSig;
+    if (!state.detailRenderDeferred && detailSig === state.lastDetailSig && $('#wDetailBody')?.childElementCount > 0) return;
 
-    $('#wDetailBadges').innerHTML = `
+    const badgesHtml = `
       ${statusBadgeHtml(t.st, true)}
       <span class="w-src-badge">${esc(sourceLabelText(t))}</span>
       ${renderWidgetRemoteHostBadge(t, false)}
     `;
+    if (state.detailEditingDesc && !state.detailEditPreview && document.activeElement?.id === 'wDetailDescInput') {
+      state.detailRenderDeferred = true;
+      const badgesEl = $('#wDetailBadges');
+      if (badgesEl && badgesEl.innerHTML !== badgesHtml) badgesEl.innerHTML = badgesHtml;
+      return;
+    }
+    state.detailRenderDeferred = false;
+    state.lastDetailSig = detailSig;
+
+    $('#wDetailBadges').innerHTML = badgesHtml;
 
     let descBlock = '';
     if (state.detailEditingDesc) {
@@ -2786,8 +2799,9 @@
   async function saveDetailEdit(patch, opts = null) {
     const t = state.detailTask;
     if (!t) return null;
+    const targetId = t.id;
     const req = {
-      taskId: t.id,
+      taskId: targetId,
       title: patch.title !== undefined ? patch.title : t.title,
       description: patch.description !== undefined ? patch.description : (t.description || ''),
       extraNotes: patch.extraNotes !== undefined ? patch.extraNotes : (t.extraNotes || ''),
@@ -2800,6 +2814,9 @@
     const res = await callBackend('editTask', req);
     if (!res?.task && res?.syncError) {
       throw new Error(res.syncError);
+    }
+    if (state.selectedTaskId !== targetId) {
+      return res;
     }
     if (res?.task) state.detailTask = res.task;
     else state.detailTask = { ...t, ...req };
@@ -6330,11 +6347,14 @@
         btn.disabled = true;
         btn.textContent = '保存中…';
       }
+      const targetTaskId = state.detailTask?.id || '';
       try {
         const res = await saveDetailEdit({ description: finalDesc }, { skipRender: true });
-        state.detailEditingDesc = false;
-        state.detailEditPreview = false;
-        renderDetailPane();
+        if (!targetTaskId || state.selectedTaskId === targetTaskId) {
+          state.detailEditingDesc = false;
+          state.detailEditPreview = false;
+          renderDetailPane();
+        }
         if (!res?.syncError) showToast('已更新任务描述');
       } catch (err) {
         showToast('保存描述失败：' + humanizeWidgetError(err));
@@ -9109,12 +9129,15 @@
     }
     if (event === 'widget:detail-closed') {
       if (IS_DETAIL_WINDOW) {
+        state.detailReqSeq += 1;
         clearTimeout(state.refreshTimer);
         state.refreshTimer = null;
         closePopovers();
         closeCustomDropdowns();
         state.selectedTaskId = '';
         state.detailTask = null;
+        state.detailLoading = false;
+        state.detailRenderDeferred = false;
         state.detailTargetHostId = '';
         state.detailEditingDesc = false;
         state.detailEditPreview = false;

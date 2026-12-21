@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -1737,6 +1738,8 @@ func (st *syncStore) UpdateSpaceAdmin(spaceID string, remark *string, quotaBytes
 	return st.summarizeSpace(e, now), nil
 }
 
+var removeSpaceDirFn = os.RemoveAll
+
 func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 	st.mu.RLock()
 	e, ok := st.spaces[spaceID]
@@ -1746,11 +1749,16 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 	}
 
 	e.mu.Lock()
+	st.mu.RLock()
+	stillCurrent := st.spaces[spaceID] == e
+	st.mu.RUnlock()
+	if !stillCurrent {
+		e.mu.Unlock()
+		return errSyncSpaceNotFound
+	}
+
+	wasDeleted := e.deleted
 	if e.deleted {
-		if e.deleting.Load() {
-			e.mu.Unlock()
-			return errSyncSpaceNotFound
-		}
 		if _, statErr := os.Stat(st.spaceDir(spaceID)); errors.Is(statErr, os.ErrNotExist) {
 			_ = os.Remove(st.spaceAdminMetaPath(spaceID))
 			e.deleting.Store(true)
@@ -1763,6 +1771,7 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 			st.mu.Unlock()
 			return errSyncSpaceNotFound
 		}
+		// Partial removal still has remnants on disk; allow retry to finish removing the directory.
 	}
 	e.deleted = true
 	e.deleting.Store(true)
@@ -1771,21 +1780,30 @@ func (st *syncStore) DeleteSpaceAdmin(spaceID string) error {
 	e.knownDirs = nil
 	var rmErr error
 	for attempt := 0; attempt < 6; attempt++ {
-		rmErr = os.RemoveAll(st.spaceDir(spaceID))
+		rmErr = removeSpaceDirFn(st.spaceDir(spaceID))
 		if rmErr == nil {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	var metaErr error
+	rolledBack := false
 	if rmErr == nil {
 		if err := os.Remove(st.spaceAdminMetaPath(spaceID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			metaErr = err
 		}
-	} else {
-		e.deleting.Store(false)
+	} else if !wasDeleted {
+		if info, gErr := os.Stat(filepath.Join(st.spaceDir(spaceID), "group.json")); gErr == nil && !info.IsDir() {
+			e.deleted = false
+			e.deleting.Store(false)
+			rolledBack = true
+		}
 	}
 	e.mu.Unlock()
+
+	if rolledBack {
+		return rmErr
+	}
 
 	e.closeAllSubscribers()
 

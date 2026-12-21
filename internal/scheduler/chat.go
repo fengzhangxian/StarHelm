@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -19,13 +20,205 @@ import (
 	"starhelm/internal/domain"
 	"starhelm/internal/sources"
 	"starhelm/internal/store"
+	synclib "starhelm/internal/sync"
+	"starhelm/internal/sync/mailbox"
 )
+
+const (
+	defaultChatLeaseTTL           = 120 * time.Second
+	defaultChatLeaseRenewInterval = 45 * time.Second
+)
+
+var (
+	chatLeaseTTLOverride           atomic.Int64
+	chatLeaseRenewIntervalOverride atomic.Int64
+)
+
+func chatSyncLeaseTimings() (ttl, renewInterval time.Duration) {
+	ttl = defaultChatLeaseTTL
+	if ns := chatLeaseTTLOverride.Load(); ns > 0 {
+		ttl = time.Duration(ns)
+	}
+	renewInterval = defaultChatLeaseRenewInterval
+	if ns := chatLeaseRenewIntervalOverride.Load(); ns > 0 {
+		renewInterval = time.Duration(ns)
+	}
+	return ttl, renewInterval
+}
+
+func isChatLeaseLostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, mailbox.ErrPreconditionFailed) || errors.Is(err, mailbox.ErrNotFound) {
+		return true
+	}
+	var held *synclib.LeaseHeldError
+	return errors.As(err, &held)
+}
+
+type chatLeaseHandle struct {
+	mu        sync.Mutex
+	tok       domain.SyncLeaseToken
+	onLost    func()
+	lost      bool
+	stopRenew context.CancelFunc
+	doneCh    chan struct{}
+	sched     *Scheduler
+	stopOnce  sync.Once
+	relOnce   sync.Once
+}
+
+func (h *chatLeaseHandle) setOnLeaseLost(fn func()) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	alreadyLost := h.lost
+	h.onLost = fn
+	h.mu.Unlock()
+	if alreadyLost && fn != nil {
+		fn()
+	}
+}
+
+func (h *chatLeaseHandle) isLost() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	lost := h.lost
+	h.mu.Unlock()
+	return lost
+}
+
+func (h *chatLeaseHandle) stopRenewOnly() {
+	if h == nil {
+		return
+	}
+	h.stopOnce.Do(func() {
+		if h.stopRenew != nil {
+			h.stopRenew()
+		}
+		if h.doneCh != nil {
+			select {
+			case <-h.doneCh:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	})
+}
+
+func (h *chatLeaseHandle) releaseOnce() {
+	if h == nil {
+		return
+	}
+	h.relOnce.Do(func() {
+		h.stopRenewOnly()
+		h.mu.Lock()
+		lost := h.lost
+		tokSnap := h.tok
+		h.mu.Unlock()
+		if lost || h.sched == nil {
+			return
+		}
+		if c := h.sched.activeSyncCoord(); c != nil {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer rCancel()
+			_ = c.ReleaseLease(rCtx, &tokSnap)
+		}
+	})
+}
+
+// acquireRenewableChatSyncLease acquires a distributed chat session lease and starts a lightweight
+// renewal ticker goroutine that keeps the lease alive across long turns and queued drain chains.
+// On terminal lease loss (ErrPreconditionFailed / ErrNotFound / *LeaseHeldError), it invokes onLeaseLost.
+func (s *Scheduler) acquireRenewableChatSyncLease(ctx context.Context, syncKey string, onLeaseLost func()) (*chatLeaseHandle, func(), bool) {
+	coord := s.activeSyncCoord()
+	if coord == nil {
+		return nil, func() {}, true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ttl, renewInterval := chatSyncLeaseTimings()
+	logicalName := "chat:" + syncKey
+	aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
+	tok, won, err := coord.AcquireLease(aCtx, logicalName, logicalName, ttl)
+	aCancel()
+	if !won || err != nil {
+		return nil, nil, false
+	}
+	if tok == nil {
+		return nil, func() {}, true
+	}
+
+	baseCtx := s.bgCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	renewCtx, stopRenew := context.WithCancel(baseCtx)
+	doneCh := make(chan struct{})
+	h := &chatLeaseHandle{
+		tok:       *tok,
+		onLost:    onLeaseLost,
+		stopRenew: stopRenew,
+		doneCh:    doneCh,
+		sched:     s,
+	}
+
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				c := s.activeSyncCoord()
+				if c == nil || s.quitting.Load() {
+					return
+				}
+				h.mu.Lock()
+				tokCopy := h.tok
+				h.mu.Unlock()
+
+				tCtx, tCancel := context.WithTimeout(renewCtx, 8*time.Second)
+				rErr := c.RenewLease(tCtx, &tokCopy, ttl)
+				tCancel()
+				if rErr != nil {
+					if renewCtx.Err() != nil {
+						return
+					}
+					if isChatLeaseLostError(rErr) {
+						h.mu.Lock()
+						h.lost = true
+						cb := h.onLost
+						h.mu.Unlock()
+						if cb != nil {
+							cb()
+						}
+						return
+					}
+					continue
+				}
+				h.mu.Lock()
+				h.tok = tokCopy
+				h.mu.Unlock()
+			}
+		}
+	}()
+
+	return h, h.releaseOnce, true
+}
 
 type chatRunState struct {
 	mu           sync.Mutex
 	requestID    string
 	cancel       context.CancelFunc
 	releaseLease func()
+	leaseHandle  *chatLeaseHandle
 	partial      string
 	engine       string
 	startedAt    time.Time
@@ -42,9 +235,55 @@ func (r *chatRunState) takeLeaseRelease() func() {
 	return fn
 }
 
+func (r *chatRunState) takeLeaseHandle() *chatLeaseHandle {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	h := r.leaseHandle
+	r.leaseHandle = nil
+	r.mu.Unlock()
+	return h
+}
+
+func (r *chatRunState) stopLeaseRenewOnly() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.releaseLease = nil
+	h := r.leaseHandle
+	r.leaseHandle = nil
+	r.mu.Unlock()
+	if h != nil {
+		h.stopRenewOnly()
+	}
+}
+
+func (r *chatRunState) wasLeaseLost() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	h := r.leaseHandle
+	r.mu.Unlock()
+	return h != nil && h.isLost()
+}
+
 func (r *chatRunState) releaseLeaseOnce() {
-	if fn := r.takeLeaseRelease(); fn != nil {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	fn := r.releaseLease
+	r.releaseLease = nil
+	h := r.leaseHandle
+	r.leaseHandle = nil
+	r.mu.Unlock()
+	if fn != nil {
 		fn()
+	} else if h != nil {
+		h.releaseOnce()
 	}
 }
 
@@ -551,19 +790,27 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	wantQueue := strings.EqualFold(strings.TrimSpace(req.QueueMode), "queue")
 	willQueueOnly := wantQueue && isCurrentlyRunning
 
+	var leaseHandle *chatLeaseHandle
 	var releaseLease func()
 	if !willQueueOnly {
 		var won bool
-		releaseLease, won = s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+		leaseHandle, releaseLease, won = s.acquireRenewableChatSyncLease(ctx, sess.SyncKey, nil)
 		if !won {
 			mu.Unlock()
 			return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
 		}
 	}
 	abortLease := func() {
-		if releaseLease != nil && !isCurrentlyRunning {
+		if isCurrentlyRunning {
+			if leaseHandle != nil {
+				leaseHandle.stopRenewOnly()
+				leaseHandle = nil
+			}
+			releaseLease = nil
+		} else if releaseLease != nil {
 			releaseLease()
 			releaseLease = nil
+			leaseHandle = nil
 		}
 	}
 
@@ -670,6 +917,9 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
+	if leaseHandle != nil {
+		leaseHandle.setOnLeaseLost(runCancel)
+	}
 	reqID := strings.TrimSpace(req.RequestID)
 	if reqID == "" {
 		reqID = "chatreq_" + uuid.NewString()[:8]
@@ -678,13 +928,14 @@ func (s *Scheduler) SendChatMessage(ctx context.Context, req domain.SendChatMess
 		requestID:    reqID,
 		cancel:       runCancel,
 		releaseLease: releaseLease,
+		leaseHandle:  leaseHandle,
 		startedAt:    time.Now(),
 	}
 	// Atomic Swap guarantees a concurrent send cancels the previous turn cleanly with zero double-run race.
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
 		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
-			// Detach previous turn's lease release so it doesn't drop the lease now owned by runState.
-			_ = st.takeLeaseRelease()
+			// Stop previous turn's lease renewal without releasing the distributed lease now owned by runState.
+			st.stopLeaseRenewOnly()
 			if st.cancel != nil {
 				st.cancel()
 			}
@@ -908,10 +1159,23 @@ func (s *Scheduler) SendChatQueuedMessageNow(ctx context.Context, sessionID, que
 	}
 	s.resolveChatSessionRepo(ctx, sess)
 	_, wasRunning := s.chatActive.Load(sess.ID)
-	releaseLease, won := s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+	leaseHandle, releaseLease, won := s.acquireRenewableChatSyncLease(ctx, sess.SyncKey, nil)
 	if !won {
 		mu.Unlock()
 		return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
+	}
+	abortLease := func() {
+		if wasRunning {
+			if leaseHandle != nil {
+				leaseHandle.stopRenewOnly()
+				leaseHandle = nil
+			}
+			releaseLease = nil
+		} else if releaseLease != nil {
+			releaseLease()
+			releaseLease = nil
+			leaseHandle = nil
+		}
 	}
 
 	now := time.Now().UTC()
@@ -926,9 +1190,7 @@ func (s *Scheduler) SendChatQueuedMessageNow(ctx context.Context, sessionID, que
 		CreatedAt:   now,
 	}
 	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
-		if !wasRunning {
-			releaseLease()
-		}
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
@@ -940,24 +1202,26 @@ func (s *Scheduler) SendChatQueuedMessageNow(ctx context.Context, sessionID, que
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = now
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
-		if !wasRunning {
-			releaseLease()
-		}
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
+	if leaseHandle != nil {
+		leaseHandle.setOnLeaseLost(runCancel)
+	}
 	reqID := "chatreq_" + uuid.NewString()[:8]
 	runState := &chatRunState{
 		requestID:    reqID,
 		cancel:       runCancel,
 		releaseLease: releaseLease,
+		leaseHandle:  leaseHandle,
 		startedAt:    time.Now(),
 	}
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
 		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
-			_ = st.takeLeaseRelease()
+			st.stopLeaseRenewOnly()
 			if st.cancel != nil {
 				st.cancel()
 			}
@@ -1033,10 +1297,23 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 	}
 	s.resolveChatSessionRepo(ctx, sess)
 	_, wasRunning := s.chatActive.Load(sess.ID)
-	releaseLease, won := s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+	leaseHandle, releaseLease, won := s.acquireRenewableChatSyncLease(ctx, sess.SyncKey, nil)
 	if !won {
 		mu.Unlock()
 		return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
+	}
+	abortLease := func() {
+		if wasRunning {
+			if leaseHandle != nil {
+				leaseHandle.stopRenewOnly()
+				leaseHandle = nil
+			}
+			releaseLease = nil
+		} else if releaseLease != nil {
+			releaseLease()
+			releaseLease = nil
+			leaseHandle = nil
+		}
 	}
 
 	var delIDs []string
@@ -1050,9 +1327,7 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 		}
 	}
 	if err := s.store.DeleteChatMessagesByIDs(ctx, sid, delIDs); err != nil {
-		if !wasRunning {
-			releaseLease()
-		}
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
@@ -1075,24 +1350,26 @@ func (s *Scheduler) RegenerateChatMessage(ctx context.Context, sessionID, messag
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = time.Now().UTC()
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
-		if !wasRunning {
-			releaseLease()
-		}
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
+	if leaseHandle != nil {
+		leaseHandle.setOnLeaseLost(runCancel)
+	}
 	reqID := "chatreq_" + uuid.NewString()[:8]
 	runState := &chatRunState{
 		requestID:    reqID,
 		cancel:       runCancel,
 		releaseLease: releaseLease,
+		leaseHandle:  leaseHandle,
 		startedAt:    time.Now(),
 	}
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
 		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
-			_ = st.takeLeaseRelease()
+			st.stopLeaseRenewOnly()
 			if st.cancel != nil {
 				st.cancel()
 			}
@@ -1153,10 +1430,23 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	}
 	s.resolveChatSessionRepo(ctx, sess)
 	_, wasRunning := s.chatActive.Load(sess.ID)
-	releaseLease, won := s.acquireShortSyncLease(ctx, "chat:"+sess.SyncKey, 3*time.Minute)
+	leaseHandle, releaseLease, won := s.acquireRenewableChatSyncLease(ctx, sess.SyncKey, nil)
 	if !won {
 		mu.Unlock()
 		return nil, errors.New("另一台设备正在该会话中回复，请稍候再试")
+	}
+	abortLease := func() {
+		if wasRunning {
+			if leaseHandle != nil {
+				leaseHandle.stopRenewOnly()
+				leaseHandle = nil
+			}
+			releaseLease = nil
+		} else if releaseLease != nil {
+			releaseLease()
+			releaseLease = nil
+			leaseHandle = nil
+		}
 	}
 
 	var delIDs []string
@@ -1171,9 +1461,7 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	}
 	if len(delIDs) > 0 {
 		if err := s.store.DeleteChatMessagesByIDs(ctx, sid, delIDs); err != nil {
-			if !wasRunning {
-				releaseLease()
-			}
+			abortLease()
 			mu.Unlock()
 			return nil, err
 		}
@@ -1188,9 +1476,7 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	}
 	userMsg.Content = text
 	if err := s.store.SaveChatMessage(ctx, userMsg); err != nil {
-		if !wasRunning {
-			releaseLease()
-		}
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
@@ -1205,24 +1491,26 @@ func (s *Scheduler) EditAndResendChatMessage(ctx context.Context, sessionID, mes
 	sess.LastPreview = truncateChatPreview(userMsg.Content, userMsg.Attachments)
 	sess.UpdatedAt = time.Now().UTC()
 	if err := s.store.SaveChatSession(ctx, *sess); err != nil {
-		if !wasRunning {
-			releaseLease()
-		}
+		abortLease()
 		mu.Unlock()
 		return nil, err
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
+	if leaseHandle != nil {
+		leaseHandle.setOnLeaseLost(runCancel)
+	}
 	reqID := "chatreq_" + uuid.NewString()[:8]
 	runState := &chatRunState{
 		requestID:    reqID,
 		cancel:       runCancel,
 		releaseLease: releaseLease,
+		leaseHandle:  leaseHandle,
 		startedAt:    time.Now(),
 	}
 	if prev, loaded := s.chatActive.Swap(sess.ID, runState); loaded {
 		if st, ok2 := prev.(*chatRunState); ok2 && st != nil {
-			_ = st.takeLeaseRelease()
+			st.stopLeaseRenewOnly()
 			if st.cancel != nil {
 				st.cancel()
 			}
@@ -1254,7 +1542,7 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 		if _, hasNewer := s.chatActive.Load(sess.ID); !hasNewer {
 			runState.releaseLeaseOnce()
 		} else {
-			_ = runState.takeLeaseRelease()
+			runState.stopLeaseRenewOnly()
 		}
 	}()
 
@@ -1341,7 +1629,9 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 	elapsedMs := time.Since(startedAt).Milliseconds()
 
 	if ctx.Err() != nil {
-		// If user clicked Stop after partial tokens already streamed, preserve the partial reply cleanly!
+		// If user clicked Stop after partial tokens already streamed, preserve the partial reply cleanly.
+		// If canceled due to distributed lease loss, skip saving partial content so two hosts never interleave replies.
+		leaseLost := runState.wasLeaseLost()
 		partial, partialEng := runState.snapshot()
 		partial = strings.TrimSpace(partial)
 		selfHostID := s.syncSelfHostID()
@@ -1355,7 +1645,7 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 					freshSess.ActiveHostID = ""
 					dirtySess = true
 				}
-				if partial != "" {
+				if partial != "" && !leaseLost {
 					now := time.Now().UTC()
 					stoppedMsg := domain.ChatMessage{
 						ID:         "cmsg_" + uuid.NewString()[:8],
@@ -1479,10 +1769,15 @@ func (s *Scheduler) executeChatTurn(ctx context.Context, runState *chatRunState,
 			}
 			var nextCancel context.CancelFunc
 			nextRunCtx, nextCancel = context.WithCancel(context.Background())
+			leaseH := runState.takeLeaseHandle()
+			if leaseH != nil {
+				leaseH.setOnLeaseLost(nextCancel)
+			}
 			nextRunState = &chatRunState{
 				requestID:    "chatreq_" + uuid.NewString()[:8],
 				cancel:       nextCancel,
 				releaseLease: runState.takeLeaseRelease(),
+				leaseHandle:  leaseH,
 				startedAt:    time.Now(),
 			}
 			s.chatActive.Store(sess.ID, nextRunState)

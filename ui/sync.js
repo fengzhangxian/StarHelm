@@ -50,6 +50,8 @@
     renamingHostId: '',
     renamingDraft: '',
     renamingSaving: false,
+    imeComposing: false,
+    lastCompositionEndAt: 0,
     settingPreferredBusy: false,
     migrateOpen: false,
     draftMailboxKind: null,
@@ -2573,6 +2575,19 @@
   }
 
   function bindGlobalHandlers() {
+    document.addEventListener('compositionstart', () => {
+      S.imeComposing = true;
+    }, true);
+    const clearSyncIme = e => {
+      if (e?.type === 'compositionend') {
+        S.lastCompositionEndAt = performance.now();
+      }
+      S.imeComposing = false;
+    };
+    document.addEventListener('compositionend', clearSyncIme, true);
+    document.addEventListener('compositioncancel', clearSyncIme, true);
+    window.addEventListener('blur', clearSyncIme);
+
     document.addEventListener('input', e => {
       captureDraftInput(e.target);
     });
@@ -2581,8 +2596,9 @@
       const target = e.target;
       if (!(target instanceof HTMLElement)) return;
       if (!target.matches('[data-sync-rename-input]')) return;
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.isComposing || S.imeComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
+        if ((performance.now() - (S.lastCompositionEndAt || 0)) < 60) return;
         e.preventDefault();
         e.stopPropagation();
         const hid = target.getAttribute('data-sync-rename-input') || S.renamingHostId;
