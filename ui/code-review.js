@@ -25,6 +25,8 @@
   const S = {
     loaded: false,
     loading: false,
+    loadPromise: null,
+    lastLoadedAt: 0,
     itemsVersion: 0,
     loadReqVersion: 0,
     syncing: false,
@@ -526,31 +528,39 @@
   async function loadReviews(force = false) {
     const core = C();
     if (!core?.callBackend) return;
-    if (S.loading && !force) return;
+    if (S.loading && !force) {
+      return S.loadPromise || undefined;
+    }
     const myLoadVersion = ++S.loadReqVersion;
     const myVersion = ++S.itemsVersion;
     S.loading = true;
-    try {
-      const res = await core.callBackend('listCodeReviews', {});
-      if (myVersion !== S.itemsVersion) return;
-      S.items = mergeItemsPreservingDrafts(res?.items);
-      applyStats(res?.stats);
-      S.loaded = true;
-      if (!S.selectedId && S.items.length) {
-        S.selectedId = S.items[0].id;
-      } else if (S.selectedId && !S.items.some(x => x.id === S.selectedId)) {
-        S.selectedId = S.items[0]?.id || '';
+    const p = (async () => {
+      try {
+        const res = await core.callBackend('listCodeReviews', {});
+        if (myVersion !== S.itemsVersion) return;
+        S.items = mergeItemsPreservingDrafts(res?.items);
+        applyStats(res?.stats);
+        S.loaded = true;
+        S.lastLoadedAt = Date.now();
+        if (!S.selectedId && S.items.length) {
+          S.selectedId = S.items[0].id;
+        } else if (S.selectedId && !S.items.some(x => x.id === S.selectedId)) {
+          S.selectedId = S.items[0]?.id || '';
+        }
+      } catch (err) {
+        if (force && myLoadVersion === S.loadReqVersion) {
+          core.toast?.('加载代码评审失败：' + (err?.message || err), 'warn');
+        }
+      } finally {
+        if (myLoadVersion === S.loadReqVersion) {
+          S.loading = false;
+          S.loadPromise = null;
+          rerenderIfActive(false);
+        }
       }
-    } catch (err) {
-      if (force && myLoadVersion === S.loadReqVersion) {
-        core.toast?.('加载代码评审失败：' + (err?.message || err), 'warn');
-      }
-    } finally {
-      if (myLoadVersion === S.loadReqVersion) {
-        S.loading = false;
-        rerenderIfActive(false);
-      }
-    }
+    })();
+    S.loadPromise = p;
+    return p;
   }
 
   async function syncReviews() {
@@ -1291,17 +1301,18 @@
   function renderDetailHTML(item) {
     const core = C();
     if (!item) {
+      const stillLoading = !S.loaded || (S.loading && !S.items.length);
       return `
         <div class="cr-empty-stage">
           <div class="cr-empty-ico" aria-hidden="true">
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
           </div>
-          <div class="cr-empty-title">${S.items.length ? '选择一条 MR 查看评审详情' : '暂无代码评审记录'}</div>
-          <div class="cr-empty-actions">
+          <div class="cr-empty-title">${stillLoading ? '正在加载代码评审记录…' : (S.items.length ? '选择一条 MR 查看评审详情' : '暂无代码评审记录')}</div>
+          ${stillLoading ? '' : `<div class="cr-empty-actions">
             ${S.listCollapsed ? '<button type="button" class="btn" data-cr-toggle-list-collapse="1">展开左侧列表</button>' : ''}
             <button type="button" class="btn primary" data-cr-open-trigger="1">+ 手动评审 MR</button>
             <button type="button" class="btn" data-cr-sync="1">${S.syncing ? '同步中…' : '同步指派给我的 MR'}</button>
-          </div>
+          </div>`}
         </div>`;
     }
 
@@ -1606,7 +1617,7 @@
 
   function renderListCardsHTML(list, sel) {
     if (!list.length) {
-      return `<div class="cr-list-empty">${S.loading ? '正在加载评审记录…' : '当前筛选下没有 MR'}</div>`;
+      return `<div class="cr-list-empty">${(!S.loaded || S.loading) ? '正在加载评审记录…' : '当前筛选下没有 MR'}</div>`;
     }
     return list.map(it => {
       const sm = STATUS_META[it.status] || { label: it.status, tone: 'muted' };
@@ -1847,6 +1858,9 @@
 
   function renderPanel(stage, snapArg, forceFull = false) {
     if (!stage) return;
+    if (!S.loaded && !S.loading) {
+      void loadReviews(false);
+    }
     const core = C();
     const snap = snapArg || core?.ui?.snap;
     const stats = S.stats || snap?.codeReviewStats || {};
@@ -3204,15 +3218,34 @@
       initialized = true;
       bindEvents();
     },
+    preload() {
+      if (S.loaded) return Promise.resolve();
+      return loadReviews(false);
+    },
     onActivate() {
-      loadReviews(!S.loaded);
+      if (!S.loaded || Date.now() - (S.lastLoadedAt || 0) > 2500) {
+        loadReviews(!S.loaded);
+      }
       const lastPollMs = S.stats?.lastPollAt ? Date.parse(S.stats.lastPollAt) : 0;
       if (!S.syncing && (!lastPollMs || Date.now() - lastPollMs > 30000)) {
         const core = C();
         if (core?.callBackend) {
+          const verBefore = S.itemsVersion;
           core.callBackend('syncCodeReviews', {}).then(res => {
             if (res?.stats) applyStats(res.stats);
-            if (isPanelActive()) loadReviews(false);
+            if (Array.isArray(res?.items) && S.itemsVersion === verBefore) {
+              S.items = mergeItemsPreservingDrafts(res.items);
+              S.loaded = true;
+              S.lastLoadedAt = Date.now();
+              if (!S.selectedId && S.items.length) {
+                S.selectedId = S.items[0].id;
+              } else if (S.selectedId && !S.items.some(x => x.id === S.selectedId)) {
+                S.selectedId = S.items[0]?.id || '';
+              }
+              rerenderIfActive(false);
+            } else if (isPanelActive()) {
+              loadReviews(false);
+            }
           }).catch(() => {});
         }
       }
@@ -3221,7 +3254,8 @@
       if (payload && typeof payload === 'object' && payload.stats) {
         applyStats(payload.stats);
       }
-      if (!isPanelActive() && !S.loaded) return;
+      const core = C();
+      if (!isPanelActive() && !S.loaded && core?.canFeature && !core.canFeature('codeReview')) return;
       clearTimeout(S.eventDebounceTimer);
       S.eventDebounceTimer = setTimeout(() => {
         S.eventDebounceTimer = null;

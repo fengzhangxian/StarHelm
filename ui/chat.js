@@ -85,6 +85,8 @@
 
   const S = {
     loaded: false,
+    loadPromise: null,
+    lastLoadedAt: 0,
     sessions: [],
     sessionsReqSeq: 0,
     activeId: '',
@@ -323,22 +325,31 @@
 
   async function loadSessions(selectFirstIfEmpty) {
     const reqSeq = ++S.sessionsReqSeq;
-    try {
-      const list = await C().callBackend('listChatSessions', null);
-      if (reqSeq !== S.sessionsReqSeq) return;
-      S.sessions = Array.isArray(list) ? list : [];
-      S.loaded = true;
-      if (S.activeId && !S.sessions.some(s => s.id === S.activeId)) {
-        S.activeId = '';
-        S.detail = null;
+    const p = (async () => {
+      try {
+        const list = await C().callBackend('listChatSessions', null);
+        if (reqSeq !== S.sessionsReqSeq) return;
+        S.sessions = Array.isArray(list) ? list : [];
+        S.loaded = true;
+        S.lastLoadedAt = Date.now();
+        if (S.activeId && !S.sessions.some(s => s.id === S.activeId)) {
+          S.activeId = '';
+          S.detail = null;
+        }
+        if (selectFirstIfEmpty && !S.activeId && S.sessions.length > 0) {
+          S.activeId = S.sessions[0].id;
+          await loadSessionDetail(S.activeId, true);
+          return;
+        }
+        updateAllRegions();
+      } catch {} finally {
+        if (reqSeq === S.sessionsReqSeq) {
+          S.loadPromise = null;
+        }
       }
-      if (selectFirstIfEmpty && !S.activeId && S.sessions.length > 0) {
-        S.activeId = S.sessions[0].id;
-        await loadSessionDetail(S.activeId, true);
-        return;
-      }
-      updateAllRegions();
-    } catch {}
+    })();
+    S.loadPromise = p;
+    return p;
   }
 
   async function loadSessionDetail(id, scrollBottom) {
@@ -2702,10 +2713,17 @@
 
   window.StarHelmChat = {
     init,
+    preload: () => {
+      if (S.loaded) return Promise.resolve();
+      if (S.loadPromise) return S.loadPromise;
+      return loadSessions(true);
+    },
     renderPanel,
     onActivate: () => {
       closeDrawer();
-      void loadSessions(true);
+      if (!S.loaded || Date.now() - (S.lastLoadedAt || 0) > 2500) {
+        void loadSessions(true);
+      }
     },
     onBackendEvent,
     onStreamEvent,

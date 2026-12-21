@@ -4501,6 +4501,10 @@
     }
   }
 
+  function preloadSplit() {
+    return loadSplitJobsFromBackend();
+  }
+
   function onSplitPanelActivate() {
     loadSplitJobsFromBackend();
     if (!S.splitTaskId || !getTaskById(S.splitTaskId)) {
@@ -11812,17 +11816,20 @@
       S.relSnapshotDirtyDuringGit = true;
       return;
     }
-    S.relData = null;
-    S.relRenderSig = '';
     const core = C();
-    if (core?.ui?.activePanel === 'releases') {
+    const hadRelData = Boolean(S.relData);
+    if (!hadRelData) S.relRenderSig = '';
+    if (core?.ui?.activePanel === 'releases' || hadRelData) {
       clearTimeout(S.relReloadTimer);
       S.relReloadTimer = setTimeout(() => {
         S.relReloadTimer = 0;
-        if (C()?.ui?.activePanel === 'releases' && !S.relRefreshingGit) {
+        if (!S.relRefreshingGit) {
           loadReleaseCenter(false);
         }
-      }, 220);
+      }, core?.ui?.activePanel === 'releases' ? 220 : 450);
+    } else {
+      S.relData = null;
+      S.relRenderSig = '';
     }
   }
 
@@ -11882,18 +11889,13 @@
       }
       if (isGit && !S.relRefreshingGit && S.relSnapshotDirtyDuringGit) {
         S.relSnapshotDirtyDuringGit = false;
-        if (C()?.ui?.activePanel === 'releases') {
-          clearTimeout(S.relReloadTimer);
-          S.relReloadTimer = setTimeout(() => {
-            S.relReloadTimer = 0;
-            if (C()?.ui?.activePanel === 'releases' && !S.relRefreshingGit) {
-              loadReleaseCenter(false);
-            }
-          }, 220);
-        } else {
-          S.relData = null;
-          S.relRenderSig = '';
-        }
+        clearTimeout(S.relReloadTimer);
+        S.relReloadTimer = setTimeout(() => {
+          S.relReloadTimer = 0;
+          if (!S.relRefreshingGit) {
+            loadReleaseCenter(false);
+          }
+        }, C()?.ui?.activePanel === 'releases' ? 220 : 450);
       }
     }
   }
@@ -15678,6 +15680,7 @@
     addSplitFilePaths,
     renderSplitChildrenSection,
     renderSplitWorkbenchPanel,
+    preloadSplit,
     onSplitPanelActivate,
     onSplitJobsEvent,
     getSplitJobList,

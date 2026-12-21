@@ -3819,8 +3819,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
     }
+    const prevCodeReviewEnabled = Boolean(ui.snap && canFeature('codeReview', ui.snap.settings));
     ui._lastLiveEventAt = Date.now();
     ui.snap = snap;
+    if (hadPrevSnap && !prevCodeReviewEnabled && canFeature('codeReview', snap?.settings)) {
+      window.StarHelmCodeReview?.preload?.();
+    }
     if (ui.settingsDraft && snap?.settings?.desktopWidget) {
       ui.settingsDraft.desktopWidget = { ...snap.settings.desktopWidget };
     }
@@ -3961,6 +3965,55 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     refreshSnapshot();
   }
 
+  function preloadAllViewsOnBoot(snap) {
+    if (ui._bootPreloadPromise) return ui._bootPreloadPromise;
+    const tasks = [];
+    const safePush = p => {
+      if (p && typeof p.then === 'function') {
+        tasks.push(Promise.resolve(p).catch(() => {}));
+      }
+    };
+    if (ui.selectedId) {
+      const selTask = (snap?.tasks || []).find(t => t.id === ui.selectedId);
+      if (selTask && taskNeedsLazyDetail(selTask)) {
+        safePush(ensureTaskDetailHydrated(selTask.id));
+      }
+    }
+    if (canFeature('codeReview', snap?.settings)) {
+      safePush(window.StarHelmCodeReview?.preload?.());
+    }
+    safePush(window.StarHelmChat?.preload?.());
+    safePush(loadDashboardStats(true));
+    safePush(window.StarHelmSmart?.loadQualityRadar?.(ui.dashDays, false));
+    if (canFeature('gitWorkbench', snap?.settings) || (snap?.tasks || []).some(t => Boolean(t.release?.stage))) {
+      safePush(window.StarHelmSmart?.loadReleaseCenter?.(false));
+    }
+    safePush(window.StarHelmSmart?.preloadSplit?.());
+    safePush(ui._bootAutoPromise || loadAutomationsData(false));
+    safePush(window.StarHelmSmart?.loadAutomationTemplates?.(false));
+    ui._bootPreloadPromise = Promise.allSettled(tasks).finally(() => {
+      ui._bootPreloadDone = true;
+    });
+    return ui._bootPreloadPromise;
+  }
+
+  function finalizeBootActivePanel() {
+    if (ui._bootActivePanelActivated) return;
+    ui._bootActivePanelActivated = true;
+    const curPanel = getActivePanel();
+    if (!curPanel || curPanel.id === 'tasks') return;
+    if (curPanel.id === 'matrix') {
+      const mIds = getMatrixTasks().slice(0, 16).map(x => x.id);
+      const nextSig = mIds.join(',');
+      if (ui._lastVisibleMatrixSig !== nextSig) {
+        ui._lastVisibleMatrixSig = nextSig;
+        callBackend('setVisibleTasks', { taskIds: mIds }).catch(() => {});
+      }
+    }
+    try { curPanel.onActivate?.(ui.snap); } catch (err) { console.error(err); }
+    renderAll(false);
+  }
+
   let _snapNextPromise = null;
   let _snapNextResolve = null;
   async function refreshSnapshot() {
@@ -3993,6 +4046,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         refreshTimer = null;
       }
       setSnapshot(snap);
+      const bootPreload = preloadAllViewsOnBoot(snap);
       const readyCnt = (snap?.stations || []).filter(s => s.ready).length;
       const bootElapsed = performance.now() - (ui.bootStartedAt || 0);
       if (snap?.startupRecovering && !ui.bootDismissed && bootElapsed < 6500) {
@@ -4009,6 +4063,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           clearTimeout(ui._bootRecoverTimer);
           ui._bootRecoverTimer = 0;
         }
+        if (!ui.bootDismissed && !ui._bootPreloadDone) {
+          const stEl = $('#bootStatusTxt');
+          if (stEl) stEl.textContent = '正在准备各模块数据…';
+          await Promise.race([bootPreload, new Promise(r => setTimeout(r, 1000))]);
+        }
+        finalizeBootActivePanel();
         dismissBootSplash(`已就绪 · ${readyCnt} 个本地工位在线`);
       }
     } catch (err) {
@@ -4413,7 +4473,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (panel.id === 'dashboard') {
       ui.lastDashSig = '';
-      loadDashboardStats(Boolean(ui.dashStats));
+      if (!ui.dashStats || Date.now() - (ui.dashLastFetchedAt || 0) > 2500) {
+        loadDashboardStats(Boolean(ui.dashStats));
+      }
     }
     try { panel.onActivate?.(ui.snap); } catch (err) { console.error(err); }
     renderAll(false);
@@ -40629,10 +40691,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
 
+  ui._bootAutoPromise = loadAutomationsData(false);
   refreshSnapshot();
   loadAppInfo();
   loadLocalSkills();
-  loadAutomationsData(false);
   // Quiet background update check 5s after boot (never blocks UI or shows errors when offline)
   setTimeout(() => { if (!ui.updateInfo) runCheckUpdate(true); }, 5000);
 })();
