@@ -748,7 +748,8 @@
     if (!item?.id || S.submitting) return;
     clearTimeout(S.draftSaveTimers[item.id]);
     delete S.draftSaveTimers[item.id];
-    delete S.dirtyDrafts[item.id];
+    const submittedDraft = S.dirtyDrafts[item.id] || { summary: item.summary || '', findings: item.findings || [] };
+    S.dirtyDrafts[item.id] = submittedDraft;
     S.submitting = true;
     updateDetailDOM();
     const cfgFmt = core?.ui?.snap?.settings?.codeReview?.commentFormat || 'inline_and_summary';
@@ -757,11 +758,14 @@
       const res = await core.callBackend('submitCodeReview', {
         id: item.id,
         opinion,
-        summary: item.summary || '',
-        findings: item.findings || [],
+        summary: submittedDraft.summary,
+        findings: submittedDraft.findings,
         commentFormat: fmt,
         asDraft: Boolean(asDraft),
       });
+      if (S.dirtyDrafts[item.id] === submittedDraft) {
+        delete S.dirtyDrafts[item.id];
+      }
       if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
       applyStats(res?.stats);
       delete S.summaryEditing[item.id];

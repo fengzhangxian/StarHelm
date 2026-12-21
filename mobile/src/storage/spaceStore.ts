@@ -243,6 +243,17 @@ export function reconcileSpacePeers(
 
   const next: PairedHostRecord[] = [];
   const emittedHostIds = new Set<string>();
+  const resolveAliasName = (hostId: string): string => {
+    const aliases = spaceInfo.memberAliases;
+    if (!aliases || typeof aliases !== 'object') return '';
+    const targetLower = hostId.trim().toLowerCase();
+    for (const [k, v] of Object.entries(aliases)) {
+      if (String(k || '').trim().toLowerCase() === targetLower && String(v || '').trim()) {
+        return String(v).trim();
+      }
+    }
+    return '';
+  };
 
   for (const existing of hosts) {
     const matchedPeer =
@@ -258,21 +269,13 @@ export function reconcileSpacePeers(
       const relayUrl = derivePeerRelayUrl(matchedPeer, spaceInfo, existing.relayUrl || sharedRelayUrl);
       const lastRoutes = mergePeerRoutes(matchedPeer, existing.lastRoutes, relayUrl);
       const hbMs = parseHeartbeatMs(matchedPeer.lastHeartbeat);
-      const aliasName = (() => {
-        const aliases = spaceInfo.memberAliases;
-        if (!aliases || typeof aliases !== 'object') return '';
-        const targetLower = matchedPeer.hostId.trim().toLowerCase();
-        for (const [k, v] of Object.entries(aliases)) {
-          if (String(k || '').trim().toLowerCase() === targetLower && String(v || '').trim()) {
-            return String(v).trim();
-          }
-        }
-        return '';
-      })();
-      next.push({
+      const aliasName = resolveAliasName(matchedPeer.hostId);
+      const customName = String(matchedPeer.customName || '').trim();
+      const rawHostName = String(matchedPeer.hostName || '').trim();
+      const reconciledExisting: PairedHostRecord = {
         ...existing,
         hostId: matchedPeer.hostId,
-        hostName: aliasName || matchedPeer.customName || matchedPeer.hostName || existing.hostName,
+        hostName: aliasName || customName || rawHostName || existing.hostName || matchedPeer.hostId,
         hostPubKey: matchedPeer.hostPubKey || existing.hostPubKey,
         deviceId: existing.deviceId || sharedDeviceId,
         relayUrl,
@@ -282,7 +285,14 @@ export function reconcileSpacePeers(
         role: existing.role || 'desktop_admin',
         activeRuns: typeof matchedPeer.activeRuns === 'number' ? matchedPeer.activeRuns : existing.activeRuns ?? 0,
         online: Boolean(matchedPeer.online),
-      });
+      };
+      if (typeof matchedPeer.connectEnabled === 'boolean') {
+        reconciledExisting.connectEnabled = matchedPeer.connectEnabled;
+      }
+      if (typeof matchedPeer.mobileConnectEnabled === 'boolean') {
+        reconciledExisting.mobileConnectEnabled = matchedPeer.mobileConnectEnabled;
+      }
+      next.push(reconciledExisting);
       continue;
     }
 
@@ -320,9 +330,12 @@ export function reconcileSpacePeers(
     const relayUrl = derivePeerRelayUrl(peer, spaceInfo, sharedRelayUrl);
     const lastRoutes = mergePeerRoutes(peer, undefined, relayUrl);
     const hbMs = parseHeartbeatMs(peer.lastHeartbeat);
-    next.push({
+    const aliasName = resolveAliasName(peer.hostId);
+    const customName = String(peer.customName || '').trim();
+    const rawHostName = String(peer.hostName || '').trim();
+    const discoveredPeer: PairedHostRecord = {
       hostId: peer.hostId,
-      hostName: peer.hostName || peer.hostId,
+      hostName: aliasName || customName || rawHostName || peer.hostId,
       hostPubKey: peer.hostPubKey || '',
       deviceId: sharedDeviceId,
       relayUrl,
@@ -332,7 +345,14 @@ export function reconcileSpacePeers(
       role: 'desktop_admin',
       activeRuns: typeof peer.activeRuns === 'number' ? peer.activeRuns : 0,
       online: Boolean(peer.online),
-    });
+    };
+    if (typeof peer.connectEnabled === 'boolean') {
+      discoveredPeer.connectEnabled = peer.connectEnabled;
+    }
+    if (typeof peer.mobileConnectEnabled === 'boolean') {
+      discoveredPeer.mobileConnectEnabled = peer.mobileConnectEnabled;
+    }
+    next.push(discoveredPeer);
   }
 
   return next;

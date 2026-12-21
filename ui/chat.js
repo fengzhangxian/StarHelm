@@ -1511,7 +1511,9 @@
   }
 
   async function sendQueuedMessageNow(qid) {
-    if (!S.activeId || !qid) return;
+    if (!S.activeId || !qid || S.queueRpcBusy) return;
+    S.queueRpcBusy = true;
+    updateSendButtonInPlace();
     if (S.editingQueuedId === qid) {
       S.editingQueuedId = '';
       S.editingQueuedText = '';
@@ -1541,6 +1543,9 @@
       }
     } catch (err) {
       C()?.toast?.('立即发送失败：' + (err?.message || err), 'warn');
+    } finally {
+      S.queueRpcBusy = false;
+      updateSendButtonInPlace();
     }
   }
 
@@ -1583,7 +1588,9 @@
   }
 
   async function regenerateMessage(messageId) {
-    if (!S.activeId || isRunningForActive()) return;
+    if (!S.activeId || isRunningForActive() || S.queueRpcBusy) return;
+    S.queueRpcBusy = true;
+    updateSendButtonInPlace();
     S.editingMsgId = '';
     S.stopPending = false;
     S.pendingScrollBottom = true;
@@ -1613,6 +1620,9 @@
       }
     } catch (err) {
       C()?.toast?.('重新生成失败：' + (err?.message || err), 'warn');
+    } finally {
+      S.queueRpcBusy = false;
+      updateSendButtonInPlace();
     }
   }
 
@@ -1622,7 +1632,9 @@
       C()?.toast?.('内容不能为空', 'warn');
       return;
     }
-    if (!S.activeId || isRunningForActive()) return;
+    if (!S.activeId || isRunningForActive() || S.queueRpcBusy) return;
+    S.queueRpcBusy = true;
+    updateSendButtonInPlace();
     S.editingMsgId = '';
     S.editingMsgText = '';
     S.pendingScrollBottom = true;
@@ -1650,6 +1662,9 @@
       }
     } catch (err) {
       C()?.toast?.('重发失败：' + (err?.message || err), 'warn');
+    } finally {
+      S.queueRpcBusy = false;
+      updateSendButtonInPlace();
     }
   }
 
@@ -1757,12 +1772,44 @@
     if (!S.pendingRefs.some(r => r.kind === it.kind && r.id === it.id)) {
       S.pendingRefs.push({ kind: it.kind, id: it.id, label: it.label, sub: it.sub || '' });
     }
-    const stripped = String(S.input || '').replace(/@[^\s@]*$/, '').trimEnd();
+    const activeTa = document.querySelector(S.drawerOpen ? '#chatDrawerLayer .chat-textarea' : '#chatStudio .chat-textarea');
+    let nextInput = String(S.input || '');
+    let nextCaret = nextInput.length;
+    if (activeTa) {
+      const val = String(activeTa.value || '');
+      const caret = typeof activeTa.selectionStart === 'number' ? activeTa.selectionStart : val.length;
+      const before = val.slice(0, caret);
+      const after = val.slice(caret);
+      const m = before.match(/(?:^|[\s\n])(@[^\s@]*)$/);
+      if (m) {
+        const start = caret - m[1].length;
+        const head = val.slice(0, start);
+        nextInput = (head.endsWith(' ') && after.startsWith(' '))
+          ? head + after.slice(1)
+          : head + after;
+        nextCaret = start;
+      } else {
+        nextInput = val;
+        nextCaret = caret;
+      }
+    } else {
+      nextInput = nextInput.replace(/(?:^|[\s\n])@[^\s@]*$/, '').trimEnd();
+      nextCaret = nextInput.length;
+    }
     S.refPopOpen = false;
-    syncTextareaValue(stripped);
+    syncTextareaValue(nextInput);
+    if (activeTa) {
+      try { activeTa.setSelectionRange(nextCaret, nextCaret); } catch {}
+    }
     updateRefPopoverInPlace();
     updatePendingStripInPlace();
-    setTimeout(() => focusActiveTextarea(), 10);
+    setTimeout(() => {
+      const ta = document.querySelector(S.drawerOpen ? '#chatDrawerLayer .chat-textarea' : '#chatStudio .chat-textarea');
+      if (ta) {
+        ta.focus();
+        try { ta.setSelectionRange(nextCaret, nextCaret); } catch {}
+      }
+    }, 10);
   }
 
   function addFilesToPending(fileList) {

@@ -152,6 +152,25 @@ func (w *dingTalkWorker) isInFlight(msgID string) bool {
 	return w.inFlightMsg[msgID]
 }
 
+func (w *dingTalkWorker) releaseInFlightEventLocked(ev dingTalkQueuedEvent) {
+	if w.inFlightMsg == nil {
+		return
+	}
+	if mid := strings.TrimSpace(ev.meta.MsgID); mid != "" {
+		delete(w.inFlightMsg, mid)
+	}
+	for _, mid := range ev.extraMsgIDs {
+		if mid = strings.TrimSpace(mid); mid != "" {
+			delete(w.inFlightMsg, mid)
+		}
+	}
+	for _, mid := range ev.meta.MergedMsgIDs {
+		if mid = strings.TrimSpace(mid); mid != "" {
+			delete(w.inFlightMsg, mid)
+		}
+	}
+}
+
 func (w *dingTalkWorker) shouldTriggerReconnectPoll() bool {
 	w.reconnectPollMu.Lock()
 	defer w.reconnectPollMu.Unlock()
@@ -742,9 +761,7 @@ func (w *dingTalkWorker) clearBatchTimer() {
 		w.seenMu.Lock()
 		for _, list := range dropped {
 			for _, ev := range list {
-				if ev.meta.MsgID != "" {
-					delete(w.inFlightMsg, ev.meta.MsgID)
-				}
+				w.releaseInFlightEventLocked(ev)
 			}
 		}
 		w.seenMu.Unlock()
@@ -1306,11 +1323,9 @@ func (w *dingTalkWorker) enqueuePending(ctx context.Context, key, effKind string
 			}
 			evicted := list[evictIdx]
 			list = append(list[:evictIdx], list[evictIdx+1:]...)
-			if evicted.meta.MsgID != "" {
-				w.seenMu.Lock()
-				delete(w.inFlightMsg, evicted.meta.MsgID)
-				w.seenMu.Unlock()
-			}
+			w.seenMu.Lock()
+			w.releaseInFlightEventLocked(evicted)
+			w.seenMu.Unlock()
 		}
 		list = append(list, dingTalkQueuedEvent{kind: effKind, prio: prio, meta: meta})
 	}
@@ -1561,12 +1576,7 @@ func (w *dingTalkWorker) clearPendingCIDAndInFlight(key string, timer *time.Time
 	if len(rawList) > 0 {
 		w.seenMu.Lock()
 		for _, ev := range rawList {
-			if ev.meta.MsgID != "" {
-				delete(w.inFlightMsg, ev.meta.MsgID)
-			}
-			for _, mid := range ev.extraMsgIDs {
-				delete(w.inFlightMsg, mid)
-			}
+			w.releaseInFlightEventLocked(ev)
 		}
 		w.seenMu.Unlock()
 	}
@@ -1597,7 +1607,7 @@ func (w *dingTalkWorker) flushPendingCID(ctx context.Context, key string, timer 
 	for _, ev := range rawList {
 		if ev.meta.MsgID != "" && (w.isAlreadyCommitted(ev.meta.MsgID, ev.kind) || w.alreadyProcessedForKind(ctx, ev.meta.CID, ev.meta.MsgID, ev.kind)) {
 			w.seenMu.Lock()
-			delete(w.inFlightMsg, ev.meta.MsgID)
+			w.releaseInFlightEventLocked(ev)
 			w.seenMu.Unlock()
 			continue
 		}
@@ -1608,12 +1618,7 @@ func (w *dingTalkWorker) flushPendingCID(ctx context.Context, key string, timer 
 	defer func() {
 		w.seenMu.Lock()
 		for _, it := range items {
-			if it.meta.MsgID != "" {
-				delete(w.inFlightMsg, it.meta.MsgID)
-			}
-			for _, mid := range it.extraMsgIDs {
-				delete(w.inFlightMsg, mid)
-			}
+			w.releaseInFlightEventLocked(it)
 		}
 		w.seenMu.Unlock()
 	}()

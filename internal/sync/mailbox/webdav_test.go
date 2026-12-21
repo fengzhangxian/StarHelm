@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -246,5 +247,146 @@ func TestWebDAVDepth1ParallelBFSAndMaxDirsFailClosed(t *testing.T) {
 	mbOverflow := NewWebDAVMailbox(srvOverflow.URL+"/dav", "sp1", "", "")
 	if _, err := mbOverflow.List(ctx, "hosts"); err == nil || !strings.Contains(err.Error(), "directory limit") {
 		t.Fatalf("expected fail-closed directory limit error, got err=%v", err)
+	}
+}
+
+func TestWebDAVAuthErrorsMapToErrForbidden(t *testing.T) {
+	ctx := context.Background()
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte("denied"))
+			}))
+			defer srv.Close()
+
+			mb := NewWebDAVMailbox(srv.URL+"/dav", "sp1", "u", "p")
+
+			if _, err := mb.List(ctx, "ops"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("List(%d): want ErrForbidden, got %v", code, err)
+			}
+			// Also check List when depthInfinityUnsupported is already set.
+			mbDepth1 := NewWebDAVMailbox(srv.URL+"/dav", "sp1", "u", "p")
+			mbDepth1.depthInfinityUnsupported.Store(true)
+			if _, err := mbDepth1.List(ctx, "ops"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("List depth=1(%d): want ErrForbidden, got %v", code, err)
+			}
+
+			if _, _, err := mb.Get(ctx, "ops/a.enc"); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("Get(%d): want ErrForbidden, got %v", code, err)
+			}
+			if err := mb.Delete(ctx, "ops/a.enc", ""); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("Delete(%d): want ErrForbidden, got %v", code, err)
+			}
+			// Put triggers MKCOL (ensureDir) first and should wrap ErrForbidden.
+			if _, err := mb.Put(ctx, "ops/a.enc", []byte("data")); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("Put/MKCOL(%d): want ErrForbidden, got %v", code, err)
+			}
+		})
+	}
+}
+
+func TestWebDAV403AuthDoesNotPoisonDepthInfinity(t *testing.T) {
+	ctx := context.Background()
+	var denyAll atomic.Bool
+	denyAll.Store(true)
+
+	var mu sync.Mutex
+	var seenDepths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		mu.Lock()
+		seenDepths = append(seenDepths, r.Header.Get("Depth"))
+		mu.Unlock()
+		if denyAll.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("forbidden"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/spaces/sp1/ops/recovered.enc</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getcontentlength>10</d:getcontentlength>
+        <d:getetag>"e-rec"</d:getetag>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>`))
+	}))
+	defer srv.Close()
+
+	mb := NewWebDAVMailbox(srv.URL+"/dav", "sp1", "u", "p")
+
+	// While both Depth: infinity and Depth: 1 return 403, List must return ErrForbidden
+	// and MUST NOT permanently mark depthInfinityUnsupported.
+	if _, err := mb.List(ctx, "ops"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden during 403 outage, got %v", err)
+	}
+	if mb.depthInfinityUnsupported.Load() {
+		t.Fatalf("expected depthInfinityUnsupported to remain false after 403 on both infinity and depth=1")
+	}
+
+	mu.Lock()
+	seenDepths = nil
+	mu.Unlock()
+
+	// Once permissions/credentials recover, List should still use Depth: infinity!
+	denyAll.Store(false)
+	objs, err := mb.List(ctx, "ops")
+	if err != nil {
+		t.Fatalf("List after recovery failed: %v", err)
+	}
+	if len(objs) != 1 || objs[0].Key != "ops/recovered.enc" {
+		t.Fatalf("unexpected recovered objects: %+v", objs)
+	}
+	mu.Lock()
+	gotDepths := append([]string(nil), seenDepths...)
+	mu.Unlock()
+	if len(gotDepths) != 1 || gotDepths[0] != "infinity" {
+		t.Fatalf("expected recovery List to use single Depth: infinity request, got %v", gotDepths)
+	}
+
+	// Verify that when Depth: infinity returns 403 but Depth: 1 succeeds (404), depthInfinityUnsupported IS flipped.
+	var fallbackDepths []string
+	srvFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fallbackDepths = append(fallbackDepths, r.Header.Get("Depth"))
+		mu.Unlock()
+		if r.Header.Get("Depth") == "infinity" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srvFallback.Close()
+
+	mbFallback := NewWebDAVMailbox(srvFallback.URL+"/dav", "sp1", "", "")
+	if objs, err := mbFallback.List(ctx, "ops"); err != nil || len(objs) != 0 {
+		t.Fatalf("expected empty nil error on Depth:1 404 fallback, got objs=%v err=%v", objs, err)
+	}
+	if !mbFallback.depthInfinityUnsupported.Load() {
+		t.Fatalf("expected depthInfinityUnsupported=true after Depth:1 fallback probe succeeded with 404")
+	}
+	mu.Lock()
+	fallbackDepths = nil
+	mu.Unlock()
+	if _, err := mbFallback.List(ctx, "ops"); err != nil {
+		t.Fatalf("second List on Depth:1 server failed: %v", err)
+	}
+	mu.Lock()
+	gotFallback := append([]string(nil), fallbackDepths...)
+	mu.Unlock()
+	if len(gotFallback) != 1 || gotFallback[0] != "1" {
+		t.Fatalf("expected second List to go straight to Depth: 1, got %v", gotFallback)
 	}
 }

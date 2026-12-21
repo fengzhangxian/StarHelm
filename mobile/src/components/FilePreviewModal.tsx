@@ -526,9 +526,15 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   const [exportBusy, setExportBusy] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const previewGenRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      previewGenRef.current += 1;
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
@@ -537,14 +543,21 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   }, []);
 
   useEffect(() => {
+    previewGenRef.current += 1;
     setViewMode('render');
     setRotationDeg(0);
     setResetSignal(0);
     setZoomAction({ seq: 0, factor: 1 });
     setImgScale(1);
     setImgDirty(false);
+    setExportBusy(false);
     setToastMsg('');
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
   }, [
+    activePreview,
     activePreview?.sourceTarget,
     activePreview?.payload?.dataUrl,
     activePreview?.title,
@@ -552,10 +565,12 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   ]);
 
   const showToast = (msg: string) => {
+    if (!mountedRef.current) return;
     setToastMsg(msg);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => {
       toastTimerRef.current = null;
+      if (!mountedRef.current) return;
       setToastMsg(cur => (cur === msg ? '' : cur));
     }, 2600);
   };
@@ -603,33 +618,46 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   );
 
   const handleSave = async () => {
-    if (!payload || exportBusy) return;
+    if (!payload || exportBusyRef.current) return;
+    exportBusyRef.current = true;
+    const gen = previewGenRef.current;
     setExportBusy(true);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
       const msg = await savePreviewPayloadLocally(payload, title);
+      if (!mountedRef.current || previewGenRef.current !== gen) return;
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       showToast(msg);
     } catch (e) {
+      if (!mountedRef.current || previewGenRef.current !== gen) return;
       const msg = e instanceof Error ? e.message : String(e);
       if (!msg.includes('取消')) {
         Alert.alert('保存失败', msg);
       }
     } finally {
-      setExportBusy(false);
+      exportBusyRef.current = false;
+      if (mountedRef.current && previewGenRef.current === gen) {
+        setExportBusy(false);
+      }
     }
   };
 
   const handleShare = async () => {
-    if (!payload || exportBusy) return;
+    if (!payload || exportBusyRef.current) return;
+    exportBusyRef.current = true;
+    const gen = previewGenRef.current;
     setExportBusy(true);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
       await sharePreviewPayload(payload, title);
     } catch (e) {
+      if (!mountedRef.current || previewGenRef.current !== gen) return;
       Alert.alert('分享失败', e instanceof Error ? e.message : String(e));
     } finally {
-      setExportBusy(false);
+      exportBusyRef.current = false;
+      if (mountedRef.current && previewGenRef.current === gen) {
+        setExportBusy(false);
+      }
     }
   };
 
@@ -870,7 +898,6 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                   data={visibleLines}
                   keyExtractor={(_, idx) => String(idx)}
                   renderItem={renderCodeLine}
-                  getItemLayout={(_, index) => ({ length: 19, offset: 19 * index, index })}
                   initialNumToRender={40}
                   windowSize={5}
                   maxToRenderPerBatch={40}

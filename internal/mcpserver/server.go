@@ -1475,33 +1475,62 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			if m, okM := res.(map[string]any); okM {
 				if tasksRaw, okT := m["tasks"].([]any); okT {
 					wantTitle := strings.TrimSpace(p.Title)
+					var best map[string]any
+					bestInbox := false
+					var bestCreated, bestUpdated time.Time
 					for _, item := range tasksRaw {
-						if tm, okItem := item.(map[string]any); okItem && strings.TrimSpace(fmt.Sprint(tm["title"])) == wantTitle {
-							return map[string]any{"ok": true, "task": tm}, nil
+						tm, okItem := item.(map[string]any)
+						if !okItem || strings.TrimSpace(fmt.Sprint(tm["title"])) != wantTitle {
+							continue
 						}
+						isInbox := strings.EqualFold(strings.TrimSpace(fmt.Sprint(tm["status"])), string(domain.StatusInbox))
+						candCreated := parseTaskMapTime(tm["createdAt"])
+						candUpdated := parseTaskMapTime(tm["updatedAt"])
+						if best == nil ||
+							(isInbox && !bestInbox) ||
+							(isInbox == bestInbox && taskMapNewerOrEqual(candCreated, candUpdated, bestCreated, bestUpdated)) {
+							best = tm
+							bestInbox = isInbox
+							bestCreated = candCreated
+							bestUpdated = candUpdated
+						}
+					}
+					if best != nil {
+						return map[string]any{"ok": true, "task": best}, nil
 					}
 				}
 			}
 			return map[string]any{"ok": true, "title": strings.TrimSpace(p.Title)}, nil
 		}
+		targetSource := strings.TrimSpace(p.TargetSource)
+		if targetSource != "" && !strings.EqualFold(targetSource, "local") {
+			return nil, fmt.Errorf("创建远端来源任务（%s）需要星舵桌面端（StarHelm.exe）处于运行状态", targetSource)
+		}
 		if s.store == nil {
 			return nil, errors.New("store unavailable")
 		}
 		now := time.Now().UTC()
+		id := "loc_" + uuid.NewString()[:8]
+		desc := strings.TrimSpace(p.Description)
 		t := domain.Task{
-			ID:          "loc_" + uuid.NewString()[:8],
-			Source:      domain.SourceLocal,
-			SourceLabel: "本地任务",
-			Title:       strings.TrimSpace(p.Title),
-			Description: strings.TrimSpace(p.Description),
-			Priority:    p.Priority,
-			DueAt:       strings.TrimSpace(p.Due),
-			Tags:        p.Tags,
-			RepoPath:    strings.TrimSpace(p.RepoPath),
-			IsCodeTask:  p.IsCodeTask,
-			Status:      domain.StatusInbox,
-			CreatedAt:   now,
-			UpdatedAt:   now,
+			ID:              id,
+			Source:          domain.SourceLocal,
+			ExternalID:      id,
+			SourceLabel:     "本地任务",
+			Title:           strings.TrimSpace(p.Title),
+			Description:     desc,
+			Priority:        p.Priority,
+			DueAt:           strings.TrimSpace(p.Due),
+			Tags:            p.Tags,
+			RepoPath:        strings.TrimSpace(p.RepoPath),
+			IsCodeTask:      p.IsCodeTask,
+			Status:          domain.StatusInbox,
+			WritebackStatus: domain.WritebackNone,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		if desc != "" {
+			t.Fields = []domain.TaskField{{Key: "说明", Value: desc}}
 		}
 		if err := s.store.SaveTask(ctx, t); err != nil {
 			return nil, err
@@ -1983,6 +2012,43 @@ func (s *Server) listTasksFallback(ctx context.Context, status, source, search s
 		}
 	}
 	return out, nil
+}
+
+func parseTaskMapTime(v any) time.Time {
+	switch tv := v.(type) {
+	case time.Time:
+		return tv.UTC()
+	case string:
+		s := strings.TrimSpace(tv)
+		if s == "" {
+			return time.Time{}
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.UTC()
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func taskMapNewerOrEqual(candCreated, candUpdated, bestCreated, bestUpdated time.Time) bool {
+	cPrimary := candCreated
+	if cPrimary.IsZero() {
+		cPrimary = candUpdated
+	}
+	bPrimary := bestCreated
+	if bPrimary.IsZero() {
+		bPrimary = bestUpdated
+	}
+	if !cPrimary.Equal(bPrimary) {
+		return cPrimary.After(bPrimary)
+	}
+	if !candUpdated.Equal(bestUpdated) {
+		return candUpdated.After(bestUpdated)
+	}
+	return true
 }
 
 func formatJSONText(v any) string {

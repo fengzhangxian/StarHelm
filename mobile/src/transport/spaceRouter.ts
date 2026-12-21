@@ -68,12 +68,29 @@ function peerLoadRatio(peer: MobileSpacePeer): number {
 }
 
 /**
- * Recommends the best online desktop peer for dispatching a new task:
- * ranks online peers by load ratio (`activeRuns / (maxConcurrency || 4)`), tie-breaking by
+ * Returns true when a space peer is both online and reachable for live Mobile Connect RPCs
+ * (excludes sync-only peers where `mobileConnectEnabled === false` or `connectEnabled === false`).
+ */
+export function isPeerConnectReachable(
+  p?: {
+    hostId?: string;
+    online?: boolean;
+    connectEnabled?: boolean;
+    mobileConnectEnabled?: boolean;
+  } | null,
+): boolean {
+  return Boolean(
+    p && p.hostId && p.online && p.mobileConnectEnabled !== false && p.connectEnabled !== false,
+  );
+}
+
+/**
+ * Recommends the best online Connect-reachable desktop peer for dispatching a new task:
+ * ranks reachable online peers by load ratio (`activeRuns / (maxConcurrency || 4)`), tie-breaking by
  * fewer active runs, local route quality (LAN > Tailscale > Relay), and freshest heartbeat.
  */
 export function recommendDispatchHost(peers: MobileSpacePeer[]): MobileSpacePeer | null {
-  const online = (peers || []).filter(p => Boolean(p && p.hostId && p.online));
+  const online = (peers || []).filter(p => isPeerConnectReachable(p));
   if (online.length === 0) return null;
   const sorted = [...online].sort((a, b) => {
     const ratioDiff = peerLoadRatio(a) - peerLoadRatio(b);
@@ -672,7 +689,7 @@ export class SpaceRouter {
   }
 
   public getOnlinePeers(): MobileSpacePeer[] {
-    return this.peers.filter(p => Boolean(p && p.hostId && p.online));
+    return this.peers.filter(p => isPeerConnectReachable(p));
   }
 
   public recommendDispatchHost(): MobileSpacePeer | null {
@@ -736,7 +753,7 @@ export class SpaceRouter {
       const targetId = String(ctx?.targetHostId || ctx?.task?.targetHostId || '').trim();
       if (targetId) {
         const target = this.peers.find(p => p.hostId === targetId);
-        if (target && target.online) {
+        if (target && isPeerConnectReachable(target)) {
           return {
             host: target,
             hostId: target.hostId,
@@ -786,7 +803,7 @@ export class SpaceRouter {
       const ownerId = String(ctx?.ownerHostId || ctx?.task?.ownerHostId || '').trim();
       if (ownerId) {
         const owner = this.peers.find(p => p.hostId === ownerId);
-        if (owner && owner.online) {
+        if (owner && isPeerConnectReachable(owner)) {
           return {
             host: owner,
             hostId: owner.hostId,

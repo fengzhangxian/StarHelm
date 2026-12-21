@@ -205,7 +205,7 @@ func (w *WebDAVMailbox) ensureDir(ctx context.Context, relDir string) error {
 			parts[i] = url.PathEscape(parts[i])
 		}
 		dirURL := w.baseURL + "/" + strings.Join(parts, "/") + "/"
-		resp, _, err := w.doWithBackoff(ctx, func() (*http.Request, error) {
+		resp, raw, err := w.doWithBackoff(ctx, func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, "MKCOL", dirURL, nil)
 		})
 		if err != nil {
@@ -217,6 +217,9 @@ func (w *WebDAVMailbox) ensureDir(ctx context.Context, relDir string) error {
 			w.knownDirs[cur] = true
 			w.mkcolMu.Unlock()
 			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w: webdav MKCOL %s (%d) %s", ErrForbidden, cur, resp.StatusCode, strings.TrimSpace(string(raw)))
 		}
 		return fmt.Errorf("webdav MKCOL %s failed (%d)", cur, resp.StatusCode)
 	}
@@ -370,6 +373,7 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 	var status int
 	var raw []byte
 	useDepth1 := w.depthInfinityUnsupported.Load()
+	probingDepth1 := false
 	if !useDepth1 {
 		ms, status, raw, err = w.propfindOnce(ctx, targetURL, "infinity")
 		if err != nil {
@@ -378,9 +382,14 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 		if status == http.StatusNotFound {
 			return nil, nil
 		}
+		if status == http.StatusUnauthorized {
+			return nil, fmt.Errorf("%w: webdav PROPFIND %s (%d) %s", ErrForbidden, p, status, strings.TrimSpace(string(raw)))
+		}
 		if ms == nil && (status == http.StatusForbidden || status == http.StatusBadRequest || status == http.StatusNotImplemented) {
-			w.depthInfinityUnsupported.Store(true)
+			// Do not flip depthInfinityUnsupported until a Depth: 1 fallback probe actually succeeds
+			// (207/200/404), so an auth/permission 403 does not permanently disable Depth: infinity.
 			useDepth1 = true
+			probingDepth1 = true
 		}
 	}
 
@@ -436,11 +445,21 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 							return
 						}
 						if dStatus == http.StatusNotFound {
+							if probingDepth1 {
+								w.depthInfinityUnsupported.Store(true)
+							}
 							continue
 						}
 						if dms == nil {
+							if dStatus == http.StatusUnauthorized || dStatus == http.StatusForbidden {
+								setErr(fmt.Errorf("%w: webdav PROPFIND(depth=1) %s (%d) %s", ErrForbidden, curDir, dStatus, strings.TrimSpace(string(dRaw))))
+								return
+							}
 							setErr(fmt.Errorf("webdav PROPFIND(depth=1) %s (%d): %s", curDir, dStatus, strings.TrimSpace(string(dRaw))))
 							return
+						}
+						if probingDepth1 {
+							w.depthInfinityUnsupported.Store(true)
 						}
 						files, subdirs := parseResponses(dms, curDir)
 						levelRes[idx] = dirScanResult{files: files, subdirs: subdirs}
@@ -475,6 +494,9 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 			frontier = nextFrontier
 		}
 	} else {
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			return nil, fmt.Errorf("%w: webdav PROPFIND %s (%d) %s", ErrForbidden, p, status, strings.TrimSpace(string(raw)))
+		}
 		return nil, fmt.Errorf("webdav PROPFIND %s (%d): %s", p, status, strings.TrimSpace(string(raw)))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
@@ -491,6 +513,9 @@ func (w *WebDAVMailbox) Get(ctx context.Context, key string) ([]byte, string, er
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, "", ErrNotFound
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, "", fmt.Errorf("%w: webdav GET %s (%d) %s", ErrForbidden, key, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("webdav GET %s (%d)", key, resp.StatusCode)
@@ -585,6 +610,9 @@ func (w *WebDAVMailbox) Delete(ctx context.Context, key string, expectedETag str
 	}
 	if resp.StatusCode == http.StatusPreconditionFailed {
 		return ErrPreconditionFailed
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w: webdav DELETE %s (%d) %s", ErrForbidden, key, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return fmt.Errorf("webdav DELETE %s (%d): %s", key, resp.StatusCode, strings.TrimSpace(string(raw)))
 }

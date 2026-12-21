@@ -14286,6 +14286,28 @@ func (s *Scheduler) PrepareQuit(ctx context.Context, keepDetachable bool) {
 	s.activeCount.Store(0)
 }
 
+// settleInterruptedAutomationRunOnStartup synchronously settles an orphaned running AutomationRun
+// in SQLite during startup recovery and syncs its parent AutomationRule.LastStatus.
+func (s *Scheduler) settleInterruptedAutomationRunOnStartup(ctx context.Context, taskID, errMsg string) bool {
+	if !isAutomationTaskID(taskID) || s.store == nil {
+		return false
+	}
+	run, err := s.store.GetAutomationRunByTask(ctx, taskID)
+	if err != nil || run == nil || !strings.EqualFold(strings.TrimSpace(run.Status), "running") {
+		return false
+	}
+	nowF := time.Now().UTC()
+	run.Status = "failed"
+	run.FinishedAt = &nowF
+	run.DurationSec = max(0, int(nowF.Sub(run.StartedAt).Seconds()))
+	run.Error = errMsg
+	if err := s.store.SaveAutomationRun(ctx, *run); err != nil {
+		return false
+	}
+	s.syncAutomationLastStatus(ctx, run.AutomationID)
+	return true
+}
+
 // RecoverOnStartup restores persisted active tasks (running + needs_me) cleanly after restart (§4.8 / G1).
 // Safe to call synchronously before ctrl.Run (SQLite-only, <1ms) and idempotent when called again from Bootstrap.
 func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
@@ -14297,6 +14319,7 @@ func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
 		return
 	}
 	changed := false
+	automationChanged := false
 	for _, t := range tasks {
 		if s.isOwnedByOtherHost(t.OwnerHostID) {
 			continue
@@ -14340,18 +14363,22 @@ func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
 			// Non-desktop CLI detachable sessions move to StatusPaused so replying/sending resumes via --resume,
 			// EXCEPT unattended automation tasks (auto_tsk_*) which should fail cleanly instead of hanging forever.
 			if isAutomationTaskID(t.ID) {
+				const errMsg = "宿主重启后自动化会话已中断"
 				_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 					nowF := time.Now().UTC()
 					freezeElapsed(cur, nowF)
 					recordTerminalTransition(cur, domain.StatusFailed, nowF)
 					cur.Phase = "重启已中断"
-					cur.LastError = "宿主重启后自动化会话已中断"
+					cur.LastError = errMsg
 					return true, nil
 				})
 				_, _ = s.store.AppendStep(ctx, domain.StepEvent{
 					TaskID: t.ID, RunID: t.ActiveRunID, Kind: "SYSTEM",
 					Title: "宿主重启后自动化会话已中断，已自动标记为失败，不影响后续定时触发。",
 				})
+				if s.settleInterruptedAutomationRunOnStartup(ctx, t.ID, errMsg) {
+					automationChanged = true
+				}
 				changed = true
 				continue
 			}
@@ -14368,22 +14395,29 @@ func (s *Scheduler) RecoverOnStartup(ctx context.Context) {
 			changed = true
 			continue
 		}
+		const nonDetachableErr = "重启后会话不可续接"
 		_, _ = s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 			nowF := time.Now().UTC()
 			freezeElapsed(cur, nowF)
 			recordTerminalTransition(cur, domain.StatusFailed, nowF)
 			cur.Phase = "重启不可续接"
-			cur.LastError = "重启后会话不可续接"
+			cur.LastError = nonDetachableErr
 			return true, nil
 		})
 		_, _ = s.store.AppendStep(ctx, domain.StepEvent{
 			TaskID: t.ID, RunID: t.ActiveRunID, Kind: "SYSTEM",
 			Title: "重启后会话不可续接，已标记为失败（保留工作目录，可重试或换工位重跑）。",
 		})
+		if s.settleInterruptedAutomationRunOnStartup(ctx, t.ID, nonDetachableErr) {
+			automationChanged = true
+		}
 		changed = true
 	}
 	if changed {
 		s.emit("state:changed", nil)
+	}
+	if automationChanged {
+		s.emit("automation:changed", nil)
 	}
 }
 

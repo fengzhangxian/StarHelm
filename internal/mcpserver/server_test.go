@@ -212,3 +212,104 @@ func TestMCPServerCompleteToolCoverageAndAutomationsCRUD(t *testing.T) {
 		t.Fatalf("expected starhelm://releases to return staged task, got %s", string(rb))
 	}
 }
+
+func TestMCPCreateTaskOfflineGuardExternalIDAndOnlineNewestMatch(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	offlineSrv := NewServer(dir, st, nil)
+
+	// 1. Offline remote targetSource must be rejected clearly without writing to SQLite.
+	for _, remoteSrc := range []string{"yunxiao", "dida365"} {
+		_, err := offlineSrv.callTool(context.Background(), "create_task", json.RawMessage(`{"title":"远端任务","targetSource":"`+remoteSrc+`"}`))
+		if err == nil {
+			t.Fatalf("expected offline create_task with targetSource=%q to fail", remoteSrc)
+		}
+		wantMsg := "创建远端来源任务（" + remoteSrc + "）需要星舵桌面端（StarHelm.exe）处于运行状态"
+		if err.Error() != wantMsg {
+			t.Fatalf("unexpected error for targetSource=%q: got %q, want %q", remoteSrc, err.Error(), wantMsg)
+		}
+	}
+	if existing, _ := st.ListTasks(context.Background()); len(existing) != 0 {
+		t.Fatalf("expected 0 tasks persisted after rejected remote offline create_task, got %d", len(existing))
+	}
+
+	// 2. Offline local task (including case-insensitive "LOCAL") populates ExternalID == ID, WritebackNone, and Fields.
+	res, err := offlineSrv.callTool(context.Background(), "create_task", json.RawMessage(`{"title":"离线本地任务","description":"任务详细说明","targetSource":"LOCAL"}`))
+	if err != nil {
+		t.Fatalf("offline local create_task failed: %v", err)
+	}
+	resMap, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map response, got %T", res)
+	}
+	created, ok := resMap["task"].(domain.Task)
+	if !ok {
+		t.Fatalf("expected domain.Task in response, got %T", resMap["task"])
+	}
+	if created.ID == "" || created.ExternalID != created.ID {
+		t.Fatalf("expected ExternalID == ID (%q), got %q", created.ID, created.ExternalID)
+	}
+	if created.WritebackStatus != domain.WritebackNone {
+		t.Fatalf("expected WritebackStatus=%q, got %q", domain.WritebackNone, created.WritebackStatus)
+	}
+	if len(created.Fields) != 1 || created.Fields[0].Key != "说明" || created.Fields[0].Value != "任务详细说明" {
+		t.Fatalf("expected Fields with 说明, got %+v", created.Fields)
+	}
+	persisted, err := st.GetTask(context.Background(), created.ID)
+	if err != nil || persisted == nil {
+		t.Fatalf("expected persisted task %q, err=%v", created.ID, err)
+	}
+	if persisted.ExternalID != persisted.ID || persisted.WritebackStatus != domain.WritebackNone {
+		t.Fatalf("persisted task metadata mismatch: %+v", persisted)
+	}
+
+	// 3. Online duplicate-title selection prefers inbox + newest createdAt/updatedAt, and last match on tie.
+	onlineSrv := NewServer(dir, st, func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+		if action != "createLocalTask" {
+			return map[string]any{"ok": true}, nil
+		}
+		var req struct {
+			Title string `json:"title"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		if req.Title == "同名重复任务" {
+			return map[string]any{
+				"tasks": []any{
+					map[string]any{"id": "t_done_newest", "title": "同名重复任务", "status": "done", "createdAt": "2026-12-21T05:00:00Z", "updatedAt": "2026-12-21T05:00:00Z"},
+					map[string]any{"id": "t_inbox_old", "title": "同名重复任务", "status": "inbox", "createdAt": "2026-12-20T01:00:00Z", "updatedAt": "2026-12-20T01:00:00Z"},
+					map[string]any{"id": "t_inbox_newest", "title": "同名重复任务", "status": "inbox", "createdAt": "2026-12-21T02:00:00Z", "updatedAt": "2026-12-21T02:00:00Z"},
+					map[string]any{"id": "t_inbox_stale_after", "title": "同名重复任务", "status": "inbox", "createdAt": "2026-12-19T01:00:00Z", "updatedAt": "2026-12-19T01:00:00Z"},
+				},
+			}, nil
+		}
+		return map[string]any{
+			"tasks": []any{
+				map[string]any{"id": "t_tie_first", "title": "同时间戳任务", "status": "inbox", "createdAt": "2026-12-21T02:00:00Z", "updatedAt": "2026-12-21T02:00:00Z"},
+				map[string]any{"id": "t_tie_last", "title": "同时间戳任务", "status": "inbox", "createdAt": "2026-12-21T02:00:00Z", "updatedAt": "2026-12-21T02:00:00Z"},
+			},
+		}, nil
+	})
+
+	dupRes, err := onlineSrv.callTool(context.Background(), "create_task", json.RawMessage(`{"title":"同名重复任务"}`))
+	if err != nil {
+		t.Fatalf("online create_task duplicate title failed: %v", err)
+	}
+	dupTask, _ := dupRes.(map[string]any)["task"].(map[string]any)
+	if dupTask["id"] != "t_inbox_newest" {
+		t.Fatalf("expected newest inbox task t_inbox_newest, got %+v", dupTask)
+	}
+
+	tieRes, err := onlineSrv.callTool(context.Background(), "create_task", json.RawMessage(`{"title":"同时间戳任务"}`))
+	if err != nil {
+		t.Fatalf("online create_task tie failed: %v", err)
+	}
+	tieTask, _ := tieRes.(map[string]any)["task"].(map[string]any)
+	if tieTask["id"] != "t_tie_last" {
+		t.Fatalf("expected last match t_tie_last on timestamp tie, got %+v", tieTask)
+	}
+}
