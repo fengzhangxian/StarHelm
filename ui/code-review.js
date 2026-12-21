@@ -80,6 +80,7 @@
     eventDebounceTimer: null,
     searchDebounceTimer: 0,
     diffSearchDebounceTimer: 0,
+    selectionFlushTimer: 0,
     escDiscardArmedKey: '',
     escDiscardArmedAt: 0,
     discardConfirming: false,
@@ -1800,6 +1801,10 @@
     if (activeSplit || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || (S.selectedId && S.summaryEditing[S.selectedId])) {
       return true;
     }
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed && String(sel).trim() && stage && (stage.contains(sel.anchorNode) || stage.contains(sel.focusNode))) {
+      return true;
+    }
     const ae = document.activeElement;
     if (!ae || !stage || !stage.contains(ae)) return false;
     const tag = (ae.tagName || '').toUpperCase();
@@ -2933,6 +2938,17 @@
     document.addEventListener('focusout', () => {
       if (!isPanelActive() || !S.pendingRefresh) return;
       setTimeout(() => flushPendingRefreshIfIdle(), 120);
+    });
+
+    document.addEventListener('selectionchange', () => {
+      if (!isPanelActive() || !S.pendingRefresh) return;
+      const sel = window.getSelection?.();
+      if (sel && !sel.isCollapsed && String(sel).trim()) return;
+      clearTimeout(S.selectionFlushTimer);
+      S.selectionFlushTimer = setTimeout(() => {
+        S.selectionFlushTimer = 0;
+        flushPendingRefreshIfIdle();
+      }, 120);
     });
 
     // Interactive panel splitters (left MR queue, right decision aside, diff file tree)

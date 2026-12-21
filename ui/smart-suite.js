@@ -1981,33 +1981,51 @@
     return raw.filter(p => p && (p.name || p.id));
   }
 
+  function hasSubConstraint(prop) {
+    const types = Array.isArray(prop?.workitemTypes) ? prop.workitemTypes : [];
+    return types.some(x => x && x.subCompatible === true);
+  }
+
   function getSplitTypesForCat(prop, cat) {
     const types = Array.isArray(prop?.workitemTypes) ? prop.workitemTypes : [];
     const want = cat === 'Req' ? 'Req' : (cat === 'Bug' ? 'Bug' : 'Task');
-    return types.filter(x => x && x.id && x.category === want);
+    const list = types.filter(x => x && x.id && x.category === want);
+    if (!hasSubConstraint(prop)) return list;
+    return [...list].sort((a, b) => Number(Boolean(b.subCompatible)) - Number(Boolean(a.subCompatible)));
   }
 
   function resolveSplitTypeForCat(prop, cat, preferredId) {
     const types = Array.isArray(prop?.workitemTypes) ? prop.workitemTypes : [];
     const want = cat === 'Req' ? 'Req' : (cat === 'Bug' ? 'Bug' : 'Task');
     if (preferredId) {
-      const exact = types.find(x => x.id === preferredId && x.category === want);
+      const exact = types.find(x => x && x.id === preferredId && x.category === want);
       if (exact) return { id: exact.id, name: exact.name || want };
     }
-    if (want === 'Req' && prop?.defaultReqTypeId) {
-      const m = types.find(x => x.id === prop.defaultReqTypeId);
-      return { id: prop.defaultReqTypeId, name: m?.name || '需求' };
+    const defId = want === 'Req' ? prop?.defaultReqTypeId : (want === 'Bug' ? prop?.defaultBugTypeId : prop?.defaultTaskTypeId);
+    const defName = want === 'Req' ? '需求' : (want === 'Bug' ? '缺陷' : '任务');
+    if (hasSubConstraint(prop)) {
+      if (defId) {
+        const dm = types.find(x => x && x.id === defId && x.category === want && x.subCompatible === true);
+        if (dm) return { id: dm.id, name: dm.name || defName };
+      }
+      const subFirst = types.find(x => x && x.category === want && x.subCompatible === true);
+      if (subFirst) return { id: subFirst.id, name: subFirst.name || defName };
     }
-    if (want === 'Bug' && prop?.defaultBugTypeId) {
-      const m = types.find(x => x.id === prop.defaultBugTypeId);
-      return { id: prop.defaultBugTypeId, name: m?.name || '缺陷' };
+    if (defId) {
+      const m = types.find(x => x && x.id === defId);
+      return { id: defId, name: m?.name || defName };
     }
-    if (want === 'Task' && prop?.defaultTaskTypeId) {
-      const m = types.find(x => x.id === prop.defaultTaskTypeId);
-      return { id: prop.defaultTaskTypeId, name: m?.name || '任务' };
-    }
-    const found = types.find(x => x.category === want);
-    return found ? { id: found.id, name: found.name } : { id: '', name: want === 'Req' ? '需求' : (want === 'Bug' ? '缺陷' : '任务') };
+    const found = types.find(x => x && x.category === want);
+    return found ? { id: found.id, name: found.name } : { id: '', name: defName };
+  }
+
+  function isSplitTypeSubCompatible(prop, cat, wtId) {
+    if (!hasSubConstraint(prop)) return true;
+    const types = Array.isArray(prop?.workitemTypes) ? prop.workitemTypes : [];
+    const resolved = resolveSplitTypeForCat(prop, cat, wtId);
+    if (!resolved?.id) return false;
+    const hit = types.find(x => x && x.id === resolved.id);
+    return Boolean(hit && hit.subCompatible === true);
   }
 
   function formatSprintOptionLabel(sp) {
@@ -3684,6 +3702,15 @@
             const catTypes = getSplitTypesForCat(prop, curCat);
             const resolvedWt = resolveSplitTypeForCat(prop, curCat, it.workitemTypeId);
             const curWtId = it.workitemTypeId || resolvedWt.id || '';
+            const subConstrained = Boolean(canYX && it.createYunxiao && !isNonYxTask && hasSubConstraint(prop));
+            const subCompat = !subConstrained || isSplitTypeSubCompatible(prop, curCat, curWtId);
+            const catHasSub = subConstrained
+              ? {
+                  Task: getSplitTypesForCat(prop, 'Task').some(x => x.subCompatible === true),
+                  Req: getSplitTypesForCat(prop, 'Req').some(x => x.subCompatible === true),
+                  Bug: getSplitTypesForCat(prop, 'Bug').some(x => x.subCompatible === true),
+                }
+              : { Task: true, Req: true, Bug: true };
             const curSprintId = it.sprintId || '';
             const curVersionId = Array.isArray(it.versionIds) && it.versionIds.length ? it.versionIds[0] : '';
             const curParticipantIds = Array.isArray(it.participantIds) ? it.participantIds : [];
@@ -3758,9 +3785,9 @@
                   </select>
                 </label>
                 ${canYX && it.createYunxiao ? `
-                <button type="button" class="sm-split-extra-toggle${showExtraDrawer || extraParamCount > 0 || curCat !== 'Task' ? ' is-on' : ''}" data-sm-split-yx-extra="${idx}" title="调整云效大类、工作项类型、迭代、版本、验证人、参与人等字段">
+                <button type="button" class="sm-split-extra-toggle${showExtraDrawer || extraParamCount > 0 || curCat !== 'Task' || !subCompat ? ' is-on' : ''}" data-sm-split-yx-extra="${idx}" title="调整云效大类、工作项类型、迭代、版本、验证人、参与人等字段">
                   <span>${esc(yxSummaryParts.join(' · '))}</span><span>${showExtraDrawer ? '▴' : '▾'}</span>
-                </button>` : ''}
+                </button>${!subCompat && !showExtraDrawer ? `<span class="sm-split-sub-warn" title="当前云效父单不支持将该类型挂为「子项」，建单时将自动建立「关联项」">仅关联·非子项</span>` : ''}` : ''}
                 <div class="sm-split-checks">
                   <label class="sm-split-chk${!canYX ? ' is-disabled' : ''}" title="${canYX ? (isNonYxTask ? '在所选云效项目中创建需求/缺陷/任务' : '在云效同项目创建子单并关联原需求') : '尚未连接云效'}">
                     <input type="checkbox" data-sm-split-toggle="createYunxiao" data-sm-split-idx="${idx}"${it.createYunxiao && canYX ? ' checked' : ''}${!canYX ? ' disabled' : ''} />
@@ -3777,18 +3804,19 @@
                 <label class="sm-split-ctrl">
                   <span>云效大类</span>
                   <select class="native-sel" style="height:25px;min-width:80px;width:auto;font-size:11.5px" data-sm-split-field="workitemCategory" data-sm-split-idx="${idx}">
-                    <option value="Task"${curCat === 'Task' ? ' selected' : ''}>任务</option>
-                    <option value="Req"${curCat === 'Req' ? ' selected' : ''}>需求</option>
-                    <option value="Bug"${curCat === 'Bug' ? ' selected' : ''}>缺陷</option>
+                    <option value="Task"${curCat === 'Task' ? ' selected' : ''}>任务${subConstrained && !catHasSub.Task ? '（仅关联）' : ''}</option>
+                    <option value="Req"${curCat === 'Req' ? ' selected' : ''}>需求${subConstrained && !catHasSub.Req ? '（仅关联）' : ''}</option>
+                    <option value="Bug"${curCat === 'Bug' ? ' selected' : ''}>缺陷${subConstrained && !catHasSub.Bug ? '（仅关联）' : ''}</option>
                   </select>
                 </label>
                 ${catTypes.length > 0 ? `
                 <label class="sm-split-ctrl">
                   <span>工作项类型</span>
                   <select class="native-sel" style="height:25px;min-width:104px;width:auto;font-size:11.5px" data-sm-split-field="workitemTypeId" data-sm-split-idx="${idx}">
-                    ${catTypes.map(wt => `<option value="${esc(wt.id)}"${curWtId === wt.id ? ' selected' : ''}>${esc(wt.name)}</option>`).join('')}
+                    ${catTypes.map(wt => `<option value="${esc(wt.id)}"${curWtId === wt.id ? ' selected' : ''}>${esc(wt.name)}${subConstrained && wt.subCompatible !== true ? '（仅关联）' : ''}</option>`).join('')}
                   </select>
                 </label>` : ''}
+                ${!subCompat ? `<span class="sm-split-sub-warn" title="当前云效父单不支持将该类型挂为「子项」，建单时将自动建立「关联项」">仅关联·非子项</span>` : ''}
                 ${yxSprints.length > 0 ? `
                 <label class="sm-split-ctrl">
                   <span>迭代</span>
@@ -10635,7 +10663,7 @@
         it.workitemTypeId = wtId;
         it.workitemTypeName = wtObj?.name || t.options?.[t.selectedIndex]?.textContent || '';
         saveSplitDraftForCurrentTask(true);
-        if (it._yxPreviewOpen) renderTaskSplitModal();
+        renderTaskSplitModal();
       }
       return;
     }

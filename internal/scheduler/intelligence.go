@@ -4932,7 +4932,44 @@ func intelBuildSplitPromptWithOptions(
 
 	b.WriteString("\n请只输出严格合法的 JSON 对象：\n")
 	b.WriteString(fmt.Sprintf(`{"rationale":"一句话简短说明整体拆分思路与查证结论","clarification":{"clarity":"clear|minor_gaps|needs_clarification","summary":"一句话评估需求清晰度（如：核心链路明确，有 2 处数据口径建议开工前确认）","items":[{"severity":"blocking|advisory","question":"具体待确认问题","impact":"不确认会影响哪端/什么","defaultAssumption":"不回复时的默认推进方案","suggestedOwner":"建议确认人/角色"}]},"items":[{"role":"%s","serviceName":"可选：目标服务/端名称","ownerScope":"self|other","assigneeName":"根据【团队成员分工说明】匹配到的最合适负责人姓名（配置了分工表时尽量必填）","assigneeId":"对应成员 id（如分工表中有提供则必填）","assigneeReason":"一句话说明为什么指派给该负责人（对照【团队成员分工说明】的具体匹配点，仅供本地审阅参考，绝不写入云效正文）","title":"简洁明确的子任务标题（含端/模块前缀，与最终负责端一致）","description":"工整自然的 Markdown 描述（写清本子单要做什么、接口/参数/数据口径与联调要求；多项必须用 \\n 逐条换行写列表并用 **加粗** 突出小标题或编号，严禁把 1) 2) 挤在一行；不含人名、指派依据及聊天口吻）","acceptance":"1~3条具体核对要点（多条必须用 \\n 逐条换行写成 1. ...\\n2. ...，可留空）","rationale":"一句话事实依据（说明为何该端需改动，仅本地参考）","dependsOnIndex":-1,"workitemCategory":"Task"}]}`, strings.Join(roleIDs, "|")) + "\n")
-	b.WriteString("工作项大类规则：研发拆分子任务 workitemCategory 默认一律填 \"Task\"（任务）；仅当明确要创建独立缺陷单时填 \"Bug\"，极少数明确要建子产品需求时才填 \"Req\"，不要因为父单是产品需求就照抄 \"Req\"。\n\n")
+	var subAllowedCats []string
+	if len(yxCtx.WorkitemTypes) > 0 {
+		seenSubCat := map[string]bool{}
+		for _, cat := range []string{"Task", "Req", "Bug"} {
+			for _, wt := range yxCtx.WorkitemTypes {
+				if wt.SubCompatible && strings.EqualFold(strings.TrimSpace(wt.Category), cat) && !seenSubCat[cat] {
+					seenSubCat[cat] = true
+					subAllowedCats = append(subAllowedCats, cat)
+				}
+			}
+		}
+		for _, wt := range yxCtx.WorkitemTypes {
+			cat := strings.TrimSpace(wt.Category)
+			if wt.SubCompatible && cat != "" && !seenSubCat[cat] {
+				seenSubCat[cat] = true
+				subAllowedCats = append(subAllowedCats, cat)
+			}
+		}
+	}
+	if len(subAllowedCats) == 1 && subAllowedCats[0] == "Task" {
+		b.WriteString("工作项大类规则：当前云效父单仅允许挂载 \"Task\"（任务）作为子项，所有条目的 workitemCategory 必须填 \"Task\"，严禁填 \"Req\" 或 \"Bug\"（否则云效无法建立父子子项关系）。\n\n")
+	} else if len(subAllowedCats) > 0 {
+		quoted := make([]string, 0, len(subAllowedCats))
+		hasTask := false
+		for _, c := range subAllowedCats {
+			quoted = append(quoted, `"`+c+`"`)
+			if c == "Task" {
+				hasTask = true
+			}
+		}
+		if hasTask {
+			b.WriteString(fmt.Sprintf("工作项大类规则：当前云效父单允许挂载为子项的工作项大类仅限 %s；研发拆分子任务 workitemCategory 默认一律填 \"Task\"（任务），不要因为父单是产品需求就照抄 \"Req\"，严禁填写上述范围外的大类（否则云效无法建立父子子项关系）。\n\n", strings.Join(quoted, " / ")))
+		} else {
+			b.WriteString(fmt.Sprintf("工作项大类规则：当前云效父单允许挂载为子项的工作项大类仅限 %s，所有条目的 workitemCategory 必须从上述允许范围中选择（优先 %s），严禁填写范围外的大类（否则云效无法建立父子子项关系）。\n\n", strings.Join(quoted, " / "), quoted[0]))
+		}
+	} else {
+		b.WriteString("工作项大类规则：研发拆分子任务 workitemCategory 默认一律填 \"Task\"（任务）；仅当明确要创建独立缺陷单时填 \"Bug\"，极少数明确要建子产品需求时才填 \"Req\"，不要因为父单是产品需求就照抄 \"Req\"。\n\n")
+	}
 
 	if len(cfg.Repos) > 0 {
 		repoNames := make([]string, 0, len(cfg.Repos))
@@ -6134,6 +6171,33 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 		intelAlignTitlePrefixToRole(it, cfg)
 	}
 
+	subCompatibleCats := map[string]bool{}
+	subCompatibleTypeIDs := map[string]bool{}
+	subCompatibleDefaultByCat := map[string]domain.YunxiaoWorkitemTypeOption{}
+	firstSubCat := ""
+	if task.Source == domain.SourceYunxiao {
+		for _, wt := range yxCtx.WorkitemTypes {
+			if !wt.SubCompatible {
+				continue
+			}
+			cat := strings.TrimSpace(wt.Category)
+			if cat == "" {
+				cat = "Task"
+			}
+			subCompatibleCats[cat] = true
+			if wt.ID != "" {
+				subCompatibleTypeIDs[wt.ID] = true
+				if _, exists := subCompatibleDefaultByCat[cat]; !exists {
+					subCompatibleDefaultByCat[cat] = wt
+				}
+			}
+			if firstSubCat == "" {
+				firstSubCat = cat
+			}
+		}
+	}
+	hasSubConstraint := len(subCompatibleCats) > 0
+
 	for i := range prop.Items {
 		it := &prop.Items[i]
 		it.Role = intelNormalizeSplitRoleWithCfg(it.Role, cfg)
@@ -6150,6 +6214,20 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 			it.WorkitemCategory = "Bug"
 		default:
 			it.WorkitemCategory = "Task"
+		}
+		if hasSubConstraint && !it.Locked {
+			if !subCompatibleCats[it.WorkitemCategory] {
+				if subCompatibleCats["Task"] {
+					it.WorkitemCategory = "Task"
+				} else if firstSubCat != "" {
+					it.WorkitemCategory = firstSubCat
+				}
+				it.WorkitemTypeID = ""
+				it.WorkitemTypeName = ""
+			} else if it.WorkitemTypeID != "" && !subCompatibleTypeIDs[it.WorkitemTypeID] {
+				it.WorkitemTypeID = ""
+				it.WorkitemTypeName = ""
+			}
 		}
 		if it.WorkitemTypeID != "" && len(yxCtx.WorkitemTypes) > 0 {
 			// Validate that WorkitemTypeID belongs to the current target project and matches WorkitemCategory.
@@ -6169,11 +6247,26 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 			}
 		}
 		if it.WorkitemTypeID == "" {
-			if it.WorkitemCategory == "Req" && yxCtx.DefaultReqTypeID != "" {
-				it.WorkitemTypeID = yxCtx.DefaultReqTypeID
-			} else if it.WorkitemCategory == "Bug" && yxCtx.DefaultBugTypeID != "" {
-				it.WorkitemTypeID = yxCtx.DefaultBugTypeID
-			} else if yxCtx.DefaultTaskTypeID != "" {
+			pickDefault := func(defID string) string {
+				if defID != "" && (!hasSubConstraint || it.Locked || subCompatibleTypeIDs[defID]) {
+					return defID
+				}
+				return ""
+			}
+			if it.WorkitemCategory == "Req" {
+				it.WorkitemTypeID = pickDefault(yxCtx.DefaultReqTypeID)
+			} else if it.WorkitemCategory == "Bug" {
+				it.WorkitemTypeID = pickDefault(yxCtx.DefaultBugTypeID)
+			} else {
+				it.WorkitemTypeID = pickDefault(yxCtx.DefaultTaskTypeID)
+			}
+			if it.WorkitemTypeID == "" && hasSubConstraint && !it.Locked {
+				if subDef, ok := subCompatibleDefaultByCat[it.WorkitemCategory]; ok {
+					it.WorkitemTypeID = subDef.ID
+					it.WorkitemTypeName = subDef.Name
+				}
+			}
+			if it.WorkitemTypeID == "" && yxCtx.DefaultTaskTypeID != "" {
 				it.WorkitemTypeID = yxCtx.DefaultTaskTypeID
 			}
 		}

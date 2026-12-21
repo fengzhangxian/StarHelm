@@ -6,6 +6,7 @@ import type {
   SplitRoleConfig,
   SubtaskSplitItem,
   SubtaskSplitProposal,
+  YunxiaoWorkitemTypeOption,
 } from '../types';
 
 export interface SplitRoleOption {
@@ -458,10 +459,15 @@ export function computeSplitFooterStats(
   };
 }
 
+export function hasSplitSubConstraint(proposal: SubtaskSplitProposal | null): boolean {
+  const types = Array.isArray(proposal?.workitemTypes) ? proposal.workitemTypes : [];
+  return types.some(x => Boolean(x && x.subCompatible === true));
+}
+
 export function getSplitTypesForCat(
   proposal: SubtaskSplitProposal | null,
   cat: string,
-): Array<{ id: string; name: string; category: string }> {
+): YunxiaoWorkitemTypeOption[] {
   const types = Array.isArray(proposal?.workitemTypes) ? proposal.workitemTypes : [];
   const want = cat === 'Req' ? 'Req' : cat === 'Bug' ? 'Bug' : 'Task';
   return types.filter(x => x && x.id && x.category === want);
@@ -475,25 +481,57 @@ export function resolveSplitTypeForCat(
   const types = Array.isArray(proposal?.workitemTypes) ? proposal.workitemTypes : [];
   const want = cat === 'Req' ? 'Req' : cat === 'Bug' ? 'Bug' : 'Task';
   if (preferredId) {
-    const exact = types.find(x => x.id === preferredId && x.category === want);
+    const exact = types.find(x => x && x.id === preferredId && x.category === want);
     if (exact) return { id: exact.id, name: exact.name || want };
   }
-  if (want === 'Req' && proposal?.defaultReqTypeId) {
-    const m = types.find(x => x.id === proposal.defaultReqTypeId);
-    return { id: proposal.defaultReqTypeId, name: m?.name || '需求' };
+  const catTypes = types.filter(x => x && x.id && x.category === want);
+  const defaultId =
+    want === 'Req'
+      ? proposal?.defaultReqTypeId
+      : want === 'Bug'
+        ? proposal?.defaultBugTypeId
+        : proposal?.defaultTaskTypeId;
+  const fallbackName = want === 'Req' ? '需求' : want === 'Bug' ? '缺陷' : '任务';
+
+  if (hasSplitSubConstraint(proposal)) {
+    const compatTypes = catTypes.filter(x => x.subCompatible === true);
+    if (compatTypes.length > 0) {
+      if (defaultId) {
+        const defCompat = compatTypes.find(x => x.id === defaultId);
+        if (defCompat) return { id: defCompat.id, name: defCompat.name || fallbackName };
+      }
+      const sysDefCompat = compatTypes.find(x => x.systemDefault === true);
+      if (sysDefCompat) return { id: sysDefCompat.id, name: sysDefCompat.name || fallbackName };
+      return { id: compatTypes[0].id, name: compatTypes[0].name || fallbackName };
+    }
   }
-  if (want === 'Bug' && proposal?.defaultBugTypeId) {
-    const m = types.find(x => x.id === proposal.defaultBugTypeId);
-    return { id: proposal.defaultBugTypeId, name: m?.name || '缺陷' };
+
+  if (defaultId) {
+    const m = types.find(x => x && x.id === defaultId);
+    return { id: defaultId, name: m?.name || fallbackName };
   }
-  if (want === 'Task' && proposal?.defaultTaskTypeId) {
-    const m = types.find(x => x.id === proposal.defaultTaskTypeId);
-    return { id: proposal.defaultTaskTypeId, name: m?.name || '任务' };
-  }
-  const found = types.find(x => x.category === want);
+  const sysDef = catTypes.find(x => x.systemDefault === true);
+  if (sysDef) return { id: sysDef.id, name: sysDef.name || fallbackName };
+  const found = catTypes[0];
   return found
     ? { id: found.id, name: found.name }
-    : { id: '', name: want === 'Req' ? '需求' : want === 'Bug' ? '缺陷' : '任务' };
+    : { id: '', name: fallbackName };
+}
+
+export function isSplitTypeSubCompatible(
+  proposal: SubtaskSplitProposal | null,
+  cat: string,
+  preferredId = '',
+): boolean {
+  if (!hasSplitSubConstraint(proposal)) return true;
+  const types = Array.isArray(proposal?.workitemTypes) ? proposal.workitemTypes : [];
+  const want = cat === 'Req' ? 'Req' : cat === 'Bug' ? 'Bug' : 'Task';
+  const resolved = resolveSplitTypeForCat(proposal, want, preferredId);
+  if (!resolved.id) return false;
+  const hit =
+    types.find(x => x && x.id === resolved.id && x.category === want) ||
+    types.find(x => x && x.id === resolved.id);
+  return hit?.subCompatible === true;
 }
 
 /**

@@ -6031,8 +6031,7 @@ body.has-open-dock .sel-act-pop { display: none !important; }
 .inline-kv-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-3); }
 
 /* Floating Inline Popover Menu */
-.inline-pop,
-#inlineEditPop.inline-pop {
+.inline-pop {
   position: fixed; z-index: 160; display: none; flex-direction: column; gap: 6px;
   min-width: 196px; max-width: 280px; max-height: 290px; padding: 8px;
   border-radius: 8px; border: 1px solid var(--line-hi);
@@ -6165,7 +6164,8 @@ body.has-open-dock .sel-act-pop { display: none !important; }
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
   padding-top: 8px; border-top: 1px solid var(--line);
 }
-.inline-pop.open { display: flex; }
+.inline-pop.open,
+#inlineEditPop.inline-pop.open { display: flex; }
 .inline-pop-hd { font-size: 11px; font-weight: 600; color: var(--text-3); padding: 0 2px; display: flex; justify-content: space-between; align-items: center; }
 .inline-pop-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; max-height: 210px; }
 .inline-pop-list::-webkit-scrollbar { width: 5px; }
@@ -10250,6 +10250,20 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
   background: rgba(var(--warn-rgb, 245, 158, 11), 0.10);
   border: 1px solid rgba(var(--warn-rgb, 245, 158, 11), 0.28);
 }
+.sm-split-sub-warn {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 7px; border-radius: 999px;
+  font-size: 11px; font-weight: 550; line-height: 1.35;
+  white-space: nowrap; flex-shrink: 0;
+  color: var(--warn, #f59e0b);
+  background: rgba(var(--warn-rgb, 245, 158, 11), 0.11);
+  border: 1px solid rgba(var(--warn-rgb, 245, 158, 11), 0.30);
+}
+[data-mode="light"] .sm-split-sub-warn {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(180, 83, 9, 0.28);
+}
 .sm-split-defaults-bar {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   padding: 5px 9px; border-radius: 6px; font-size: 11px;
@@ -10605,6 +10619,7 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 /* ==================== Optional Plugin: Yunxiao Code Review (StarHelm-Unified 3-Column Resizable Workbench) ==================== */
 body.is-cr-resizing, body.is-cr-resizing * {
   cursor: col-resize !important;
+  -webkit-user-select: none !important;
   user-select: none !important;
 }
 .cr-shell {
@@ -11462,6 +11477,70 @@ body.is-cr-resizing, body.is-cr-resizing * {
   border-radius: 7px; border: 1px solid var(--line); background: var(--surf-sub);
 }
 .cr-repo-rule-body { flex: 1; min-width: 0; font-size: 12px; color: var(--text-2); white-space: pre-wrap; line-height: 1.5; }
+
+/* Code Review: Full Text Selection & Clean Diff Copy */
+.cr-hd-repo,
+.cr-hd-num,
+.cr-hd-branch,
+.cr-detail-title,
+.cr-mr-desc-body,
+.cr-finding-body,
+.cr-finding-title,
+.cr-finding-detail,
+.cr-finding-sug,
+.cr-md-body,
+.cr-pass-card,
+.cr-diff-file-hd,
+.cr-diff-viewer-path,
+.cr-diff-vh-file,
+.cr-diff-vh-dir,
+.cr-diff-code,
+.cr-diff-line.is-hunk,
+.cr-diff-inline-finding,
+.cr-diff-if-title,
+.cr-diff-if-detail,
+.cr-diff-if-sug,
+.cr-hist-card,
+.cr-hist-hd,
+.cr-hist-sum,
+.cr-summary-prose,
+.cr-risk-row,
+.cr-kv > span:last-child,
+.cr-mono-val,
+.cr-wb-note,
+.cr-err-strip,
+.cr-live-card-txt,
+.cr-confirm-txt,
+.cr-repo-rule-body {
+  -webkit-user-select: text;
+  user-select: text;
+}
+.cr-diff-code,
+.cr-diff-line.is-hunk,
+.cr-finding-body,
+.cr-mr-desc-body,
+.cr-summary-prose,
+.cr-diff-if-title,
+.cr-diff-if-detail,
+.cr-diff-if-sug {
+  cursor: text;
+}
+.cr-diff-ln,
+.cr-diff-ln *,
+.cr-diff-sign,
+.cr-diff-add-btn,
+.cr-finding-acts,
+.cr-chk-wrap,
+.cr-splitter,
+.cr-detail-tabs,
+.cr-detail-tabs button,
+.cr-loc-btn,
+.cr-pass-ico,
+.cr-risk-dot,
+.cr-shell button {
+  -webkit-user-select: none;
+  user-select: none;
+}
 
 /* Responsive Breakpoints */
 @media (max-width: 1359px) {

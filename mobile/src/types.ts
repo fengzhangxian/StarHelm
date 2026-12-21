@@ -503,6 +503,8 @@ export interface YunxiaoWorkitemTypeOption {
   id: string;
   name: string;
   category: string; // 'Task' | 'Req' | 'Bug'
+  subCompatible?: boolean;
+  systemDefault?: boolean;
 }
 
 export interface YunxiaoSprintOption {

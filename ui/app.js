@@ -1006,11 +1006,13 @@
     if (!document.hidden) requestAnimationFrame(syncAllOpenModalsToViewport);
   });
   document.addEventListener('compositionstart', () => { ui.imeComposing = true; }, true);
+  let _pointerDownActive = false;
+  let _pointerDownTimer = 0;
   const flushDeferredRenderIfIdle = () => {
-    if (!ui.deferredRenderAll || !ui.snap || ui.imeComposing || isInlineTextEditing()) return;
+    if (!ui.deferredRenderAll || !ui.snap || ui.imeComposing || _pointerDownActive || isInlineTextEditing()) return;
     ui.deferredRenderAll = false;
     requestAnimationFrame(() => {
-      if (ui.imeComposing || isInlineTextEditing()) {
+      if (ui.imeComposing || _pointerDownActive || isInlineTextEditing()) {
         ui.deferredRenderAll = true;
         return;
       }
@@ -1020,6 +1022,24 @@
       restoreFocusState(fs);
     });
   };
+  document.addEventListener('pointerdown', () => {
+    _pointerDownActive = true;
+    clearTimeout(_pointerDownTimer);
+    _pointerDownTimer = setTimeout(() => { _pointerDownActive = false; }, 1500);
+  }, true);
+  const clearPointerDownAndFlush = () => {
+    if (!_pointerDownActive) return;
+    _pointerDownActive = false;
+    clearTimeout(_pointerDownTimer);
+    _pointerDownTimer = 0;
+    if (ui.deferredRenderAll) {
+      // Wait past browser click dispatch so clicking buttons (e.g. 发表评论) always fires on the original DOM node first.
+      setTimeout(flushDeferredRenderIfIdle, 180);
+    }
+  };
+  document.addEventListener('pointerup', clearPointerDownAndFlush, true);
+  document.addEventListener('pointercancel', clearPointerDownAndFlush, true);
+  window.addEventListener('blur', clearPointerDownAndFlush);
   const clearImeAndFlush = e => {
     if (e?.type === 'compositionend') {
       ui.lastCompositionEndAt = performance.now();
@@ -6438,6 +6458,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return true;
   }
 
+  function ensureSidebarRowVisible(scrollEl, rowEl) {
+    if (!scrollEl || !rowEl) return;
+    const sbRect = scrollEl.getBoundingClientRect();
+    const rRect = rowEl.getBoundingClientRect();
+    if (sbRect.height <= 0 || rRect.height <= 0) return;
+    const topPad = 36;
+    const botPad = 8;
+    const above = rRect.top < sbRect.top + topPad;
+    const below = rRect.bottom > sbRect.bottom - botPad;
+    if (!above && !below) return;
+    const topInScroll = (rRect.top - sbRect.top) + scrollEl.scrollTop;
+    if (above) {
+      scrollEl.scrollTop = Math.max(0, topInScroll - topPad);
+    } else {
+      scrollEl.scrollTop = Math.max(0, topInScroll + rRect.height - sbRect.height + botPad);
+    }
+    syncStickyGroupHeaders(scrollEl);
+  }
+
   function renderSidebar() {
     if (!ui.snap) return;
     const tasks = ui.snap.tasks || [];
@@ -6476,12 +6515,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               selEl.classList.add('selected');
               if (!drag.active && ui._lastScrolledSelId !== wantSel) {
                 ui._lastScrolledSelId = wantSel;
-                if (selEl.offsetTop + selEl.offsetHeight <= sbWrapElEarly.clientHeight - 8) {
-                  sbWrapElEarly.scrollTop = 0;
-                } else {
-                  selEl.scrollIntoView({ block: 'nearest' });
-                }
-                syncStickyGroupHeaders(sbWrapElEarly);
+                ensureSidebarRowVisible(sbWrapElEarly, selEl);
               }
             }
           }
@@ -6667,12 +6701,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           selEl.classList.add('selected');
           if (!drag.active && ui._lastScrolledSelId !== wantSel) {
             ui._lastScrolledSelId = wantSel;
-            if (selEl.offsetTop + selEl.offsetHeight <= sbWrapEl.clientHeight - 8) {
-              sbWrapEl.scrollTop = 0;
-            } else {
-              selEl.scrollIntoView({ block: 'nearest' });
-            }
-            syncStickyGroupHeaders(sbWrapEl);
+            ensureSidebarRowVisible(sbWrapEl, selEl);
           }
         }
       }
@@ -7037,12 +7066,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui._lastScrolledSelId = ui.selectedId;
         requestAnimationFrame(() => {
           try {
-            if (selRow.offsetTop + selRow.offsetHeight <= sbScrollEl.clientHeight - 8) {
-              sbScrollEl.scrollTop = 0;
-            } else {
-              selRow.scrollIntoView({ block: 'nearest' });
-            }
-            syncStickyGroupHeaders(sbScrollEl);
+            ensureSidebarRowVisible(sbScrollEl, selRow);
           } catch {}
         });
       }
@@ -13379,6 +13403,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       el.setSelectionRange(curStart, curEnd);
       autoSizeMdTextarea(el);
       if (scope === 'main' && cmtTid) ui.drafts['cmt:' + cmtTid] = el.value;
+      if (scope === 'main') syncCommentSubmitBtn(el);
       if (scope === 'edit' && ui.editingComment) ui.editingComment.content = el.value;
       return;
     }
@@ -13429,8 +13454,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     syncWysiwygEmptyClass(ed);
     const md = htmlToMarkdown(ed);
     if (scope === 'main' && ui.selectedId) ui.drafts['cmt:' + ui.selectedId] = md;
+    if (scope === 'main') syncCommentSubmitBtn(ed);
     if (scope === 'edit' && ui.editingComment) ui.editingComment.content = md;
     refreshToolbarActiveStates();
+  }
+
+  function syncCommentSubmitBtn(el) {
+    const composer = el?.closest?.('.comment-composer');
+    const addBtn = composer?.querySelector?.('[data-add-comment]');
+    if (!addBtn) return;
+    const val = el.id === 'taskCommentInput' ? String(el.value || '') : htmlToMarkdown(el);
+    addBtn.disabled = !val.trim();
   }
 
   function autoSizeMdTextarea(ta) {
@@ -13525,7 +13559,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${ui.cmtSourceMain
                 ? `<textarea id="taskCommentInput" placeholder="${esc(mainPh)}">${esc(draft)}</textarea>`
                 : `<div class="md-wysiwyg${draft.trim() ? '' : ' is-empty'}" id="taskCommentWysiwyg" contenteditable="true" data-placeholder="${esc(mainPh)}">${draft.trim() ? renderMarkdown(draft, t.id, { plain: true }) : ''}</div>`}
-              <button class="btn primary" data-add-comment="${esc(t.id)}"${draft.trim() ? '' : ' disabled'} style="height:32px;flex-shrink:0">${replyCtx ? '发送回复' : '发表评论'}</button>
+              <button type="button" class="btn primary" data-add-comment="${esc(t.id)}"${draft.trim() ? '' : ' disabled'} style="height:32px;flex-shrink:0">${replyCtx ? '发送回复' : '发表评论'}</button>
             </div>
           </div>
         </div>`}
@@ -13722,6 +13756,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ed.focus();
       syncWysiwygEmptyClass(ed);
       if (tid) ui.drafts['cmt:' + tid] = htmlToMarkdown(ed);
+      syncCommentSubmitBtn(ed);
       closeMentionMenu();
       return;
     }
@@ -13736,6 +13771,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ta.focus();
     ta.setSelectionRange(nextPos, nextPos);
     if (tid) ui.drafts['cmt:' + tid] = ta.value;
+    syncCommentSubmitBtn(ta);
     closeMentionMenu();
   }
   function triggerMentionButton() {
@@ -26449,8 +26485,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.preventDefault();
       return;
     }
-    // Keep text selection & caret inside WYSIWYG editor when clicking toolbar format buttons!
-    if (e.target.closest('.md-tb-btn[data-md-act]') || e.target.closest('.md-tb-btn[data-trigger-mention]')) {
+    // Keep text selection & caret inside WYSIWYG editor when clicking toolbar format buttons or comment submit buttons!
+    if (e.target.closest('.md-tb-btn[data-md-act]') || e.target.closest('.md-tb-btn[data-trigger-mention]') || e.target.closest('[data-add-comment]:not(:disabled)') || e.target.closest('[data-save-edit-cmt]:not(:disabled)')) {
       e.preventDefault();
     }
   });
@@ -29289,7 +29325,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (typeof plain === 'string' && plain.length) {
         document.execCommand('insertText', false, plain);
         syncWysiwygEmptyClass(inWysiwyg);
-        if (inWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) ui.drafts['cmt:' + ui.selectedId] = htmlToMarkdown(inWysiwyg);
+        if (inWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) {
+          ui.drafts['cmt:' + ui.selectedId] = htmlToMarkdown(inWysiwyg);
+          syncCommentSubmitBtn(inWysiwyg);
+        }
         if (inWysiwyg.id === 'cmtEditWysiwyg' && ui.editingComment) ui.editingComment.content = htmlToMarkdown(inWysiwyg);
       }
       return;
@@ -29430,7 +29469,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         dropWysiwyg.focus();
         document.execCommand('insertText', false, plain);
         syncWysiwygEmptyClass(dropWysiwyg);
-        if (dropWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) ui.drafts['cmt:' + ui.selectedId] = htmlToMarkdown(dropWysiwyg);
+        if (dropWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) {
+          ui.drafts['cmt:' + ui.selectedId] = htmlToMarkdown(dropWysiwyg);
+          syncCommentSubmitBtn(dropWysiwyg);
+        }
         if (dropWysiwyg.id === 'cmtEditWysiwyg' && ui.editingComment) ui.editingComment.content = htmlToMarkdown(dropWysiwyg);
       }
       return;
@@ -35154,8 +35196,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }, 120);
     }
-    if (ui.deferredRenderAll) {
-      setTimeout(flushDeferredRenderIfIdle, 30);
+    if (ui.deferredRenderAll && !_pointerDownActive) {
+      const rel = e.relatedTarget;
+      const delay = rel?.closest?.('.comment-composer, .cmt-edit-bar, .term-dock, .m-chat-dock, .composer-bar, .inline-kv-bar') ? 220 : 80;
+      setTimeout(flushDeferredRenderIfIdle, delay);
     }
   });
   const SCROLL_STICK_THRESHOLD = 64;

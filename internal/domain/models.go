@@ -1852,9 +1852,11 @@ type YunxiaoProjectOption struct {
 
 // YunxiaoWorkitemTypeOption describes an available child work item type on Yunxiao (e.g. Task, Req, or Bug).
 type YunxiaoWorkitemTypeOption struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Category string `json:"category"` // "Task" | "Req" | "Bug"
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Category      string `json:"category"` // "Task" | "Req" | "Bug"
+	SubCompatible bool   `json:"subCompatible,omitempty"`
+	SystemDefault bool   `json:"systemDefault,omitempty"`
 }
 
 // YunxiaoSprintOption describes a selectable sprint (迭代) in the target Yunxiao project.

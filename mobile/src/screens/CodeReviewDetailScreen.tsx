@@ -921,6 +921,7 @@ export function CodeReviewDetailScreen({
           style={[styles.navTitle, { color: theme.text1 }]}
           numberOfLines={1}
           ellipsizeMode="middle"
+          selectable
         >
           {item.repoName} #{item.localId}
         </Text>
@@ -1067,7 +1068,7 @@ export function CodeReviewDetailScreen({
                 {reviewerHostLabel ? (
                   <View style={[styles.statusPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                     <Ionicons name="desktop-outline" size={11.5} color={theme.text2} />
-                    <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                    <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1} selectable>
                       {reviewerHostLabel}
                     </Text>
                   </View>
@@ -1093,7 +1094,7 @@ export function CodeReviewDetailScreen({
             </View>
 
             {/* Row 2: Full-width MR title (never squeezed by right-side buttons) */}
-            <Text style={[styles.title, { color: theme.text1 }]}>
+            <Text style={[styles.title, { color: theme.text1 }]} selectable>
               {item.title || item.displayTitle}
             </Text>
 
@@ -1103,21 +1104,21 @@ export function CodeReviewDetailScreen({
                 {item.authorName ? (
                   <>
                     <Ionicons name="person-outline" size={12.5} color={theme.text3} />
-                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
+                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }} numberOfLines={1} selectable>
                       {item.authorName}
                     </Text>
                     <Text style={{ color: theme.text3, fontSize: 12 }}>·</Text>
                   </>
                 ) : null}
-                <Text style={{ color: theme.text3, fontSize: 12 }}>
+                <Text style={{ color: theme.text3, fontSize: 12 }} selectable>
                   {item.changedFiles || 0} 个文件
                 </Text>
               </View>
 
               <View style={[styles.diffStatPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                <Text style={[styles.monoDiffStat, { color: theme.ok }]}>+{item.addedLines || 0}</Text>
+                <Text style={[styles.monoDiffStat, { color: theme.ok }]} selectable>+{item.addedLines || 0}</Text>
                 <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
-                <Text style={[styles.monoDiffStat, { color: theme.err }]}>-{item.deletedLines || 0}</Text>
+                <Text style={[styles.monoDiffStat, { color: theme.err }]} selectable>-{item.deletedLines || 0}</Text>
               </View>
             </View>
 
@@ -1129,6 +1130,7 @@ export function CodeReviewDetailScreen({
                   style={[styles.branchFlowText, { color: theme.text2 }]}
                   numberOfLines={1}
                   ellipsizeMode="middle"
+                  selectable
                 >
                   {item.sourceBranch || '?'}
                 </Text>
@@ -1136,6 +1138,7 @@ export function CodeReviewDetailScreen({
                 <Text
                   style={[styles.branchFlowText, { color: theme.text1, fontWeight: '600' }]}
                   numberOfLines={1}
+                  selectable
                 >
                   {item.targetBranch || '?'}
                 </Text>
@@ -1151,7 +1154,7 @@ export function CodeReviewDetailScreen({
                 ]}
               >
                 <Ionicons name="warning-outline" size={13.5} color={theme.warn} />
-                <Text style={[styles.riskStripText, { color: theme.warn }]} numberOfLines={2}>
+                <Text style={[styles.riskStripText, { color: theme.warn }]} numberOfLines={2} selectable>
                   {(item.riskFlags || []).join(' · ')}
                 </Text>
               </View>
@@ -1171,11 +1174,11 @@ export function CodeReviewDetailScreen({
               <Ionicons name="checkmark" size={15} color={checkIconContrast} />
             </View>
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={[styles.publishBannerTitle, { color: theme.ok }]}>
+              <Text style={[styles.publishBannerTitle, { color: theme.ok }]} selectable>
                 {publishInfo.bannerTitle}
               </Text>
               {publishInfo.bannerSubtitle ? (
-                <Text style={[styles.publishBannerSub, { color: theme.text2 }]}>
+                <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
                   {publishInfo.bannerSubtitle}
                 </Text>
               ) : null}
@@ -1195,11 +1198,11 @@ export function CodeReviewDetailScreen({
               <Ionicons name="document-text-outline" size={14} color={draftIconContrast} />
             </View>
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={[styles.publishBannerTitle, { color: theme.warn }]}>
+              <Text style={[styles.publishBannerTitle, { color: theme.warn }]} selectable>
                 {publishInfo.bannerTitle}
               </Text>
               {publishInfo.bannerSubtitle ? (
-                <Text style={[styles.publishBannerSub, { color: theme.text2 }]}>
+                <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
                   {publishInfo.bannerSubtitle}
                 </Text>
               ) : null}
@@ -1217,10 +1220,10 @@ export function CodeReviewDetailScreen({
           >
             <Ionicons name="alert-circle" size={19} color={theme.err} />
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={[styles.publishBannerTitle, { color: theme.err }]}>
+              <Text style={[styles.publishBannerTitle, { color: theme.err }]} selectable>
                 {publishInfo.bannerTitle}
               </Text>
-              <Text style={[styles.publishBannerSub, { color: theme.text2 }]}>
+              <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
                 {publishInfo.bannerSubtitle}
               </Text>
             </View>
@@ -1233,11 +1236,11 @@ export function CodeReviewDetailScreen({
             <View style={styles.liveRow}>
               <ActivityIndicator size="small" color={theme.accent} />
               <View style={{ flex: 1, gap: 2 }}>
-                <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>
+                <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }} selectable>
                   {item.progressText || item.stage || (item.status === 'reviewing' ? 'AI 正在只读分析代码改动…' : '排队等待评审槽位…')}
                 </Text>
                 {(item.totalBatches || 0) > 1 && (
-                  <Text style={{ color: theme.text3, fontSize: 11.5 }}>
+                  <Text style={{ color: theme.text3, fontSize: 11.5 }} selectable>
                     批次进度：{Math.min(item.totalBatches || 1, (item.completedBatches || 0) + 1)} / {item.totalBatches}
                   </Text>
                 )}
@@ -1262,7 +1265,7 @@ export function CodeReviewDetailScreen({
           <GlassSurface theme={theme} blur={false} radius={RADIUS.md} style={{ borderColor: theme.errBorder }}>
             <View style={styles.liveRow}>
               <Ionicons name="alert-circle" size={18} color={theme.err} />
-              <Text style={{ color: theme.err, fontSize: 12.5, flex: 1, lineHeight: 18 }}>
+              <Text style={{ color: theme.err, fontSize: 12.5, flex: 1, lineHeight: 18 }} selectable>
                 {item.errorMsg}
               </Text>
               <GlassButton
@@ -1348,6 +1351,7 @@ export function CodeReviewDetailScreen({
                     style={[styles.diffPathText, { color: theme.text2 }]}
                     numberOfLines={1}
                     ellipsizeMode="head"
+                    selectable
                   >
                     {activeDiffFile}
                   </Text>
@@ -1375,7 +1379,7 @@ export function CodeReviewDetailScreen({
                 <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                   <View style={styles.stateCard}>
                     <Ionicons name="alert-circle-outline" size={20} color={theme.err} />
-                    <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }}>
+                    <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }} selectable>
                       加载失败：{fileDiffErr}
                     </Text>
                     <GlassButton
@@ -1417,7 +1421,7 @@ export function CodeReviewDetailScreen({
             <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
               <View style={styles.stateCard}>
                 <Ionicons name="alert-circle-outline" size={20} color={theme.err} />
-                <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }}>
+                <Text style={{ color: theme.err, fontSize: 13, textAlign: 'center' }} selectable>
                   加载 Diff 失败：{diffError}
                 </Text>
                 <GlassButton theme={theme} variant="glass" size="sm" label="重试" onPress={onLoadDiff} />
@@ -1465,7 +1469,7 @@ export function CodeReviewDetailScreen({
                         </View>
                         {h.commitSha ? (
                           <View style={[styles.miniBadge, { backgroundColor: theme.codeBg, borderColor: theme.border }]}>
-                            <Text style={{ color: theme.codeText, fontSize: 11, fontFamily: MONO_FONT }}>
+                            <Text style={{ color: theme.codeText, fontSize: 11, fontFamily: MONO_FONT }} selectable>
                               {h.commitSha.slice(0, 7)}
                             </Text>
                           </View>
@@ -1511,11 +1515,11 @@ export function CodeReviewDetailScreen({
                             </Text>
                           </View>
                         ) : hTime ? (
-                          <Text style={{ color: theme.text3, fontSize: 11, marginLeft: 'auto' }}>{hTime}</Text>
+                          <Text style={{ color: theme.text3, fontSize: 11, marginLeft: 'auto' }} selectable>{hTime}</Text>
                         ) : null}
                       </View>
                       {subLbl && hTime ? (
-                        <Text style={{ color: theme.text3, fontSize: 11 }}>{hTime}</Text>
+                        <Text style={{ color: theme.text3, fontSize: 11 }} selectable>{hTime}</Text>
                       ) : null}
                       {h.summary ? <MarkdownView theme={theme} content={h.summary} compact baseDir={matchedRepoPath} /> : null}
                     </View>
@@ -1544,6 +1548,7 @@ export function CodeReviewDetailScreen({
                       style={[styles.descPreviewText, { color: theme.text2 }]}
                       numberOfLines={1}
                       ellipsizeMode="tail"
+                      selectable
                     >
                       {cleanedDescPreview || '查看完整说明'}
                     </Text>
@@ -1635,7 +1640,7 @@ export function CodeReviewDetailScreen({
                     <MarkdownView theme={theme} content={summary} baseDir={matchedRepoPath} />
                   </View>
                 ) : (
-                  <Text style={{ color: theme.text3, fontSize: 13 }}>
+                  <Text style={{ color: theme.text3, fontSize: 13 }} selectable>
                     {isWorking ? '正在生成评审意见…' : '暂无评审意见，可直接编辑输入后发布'}
                   </Text>
                 )}
@@ -1702,7 +1707,7 @@ export function CodeReviewDetailScreen({
                 {showResidualWritebackNote ? (
                   <View style={[styles.infoNoteRow, { backgroundColor: theme.sub }]}>
                     <Ionicons name="information-circle-outline" size={14} color={theme.text3} />
-                    <Text style={{ color: theme.text3, fontSize: 12, flex: 1, lineHeight: 17 }}>
+                    <Text style={{ color: theme.text3, fontSize: 12, flex: 1, lineHeight: 17 }} selectable>
                       {item.writebackNote}
                     </Text>
                   </View>
@@ -1781,7 +1786,7 @@ export function CodeReviewDetailScreen({
                       : undefined;
 
                   return (
-                    <Pressable key={fKey} onPress={() => canEditOpinion && toggleFinding(idx)}>
+                    <View key={fKey}>
                       <GlassSurface
                         theme={theme}
                         blur={false}
@@ -1794,7 +1799,11 @@ export function CodeReviewDetailScreen({
                         <View style={[styles.findingInner, isDeemphasized ? { opacity: 0.86 } : null]}>
                           {/* Layer 1: Checkbox + Severity + Publish Badge + Edit */}
                           <View style={styles.findingTopRow}>
-                            <View style={styles.findingTopLeft}>
+                            <Pressable
+                              onPress={() => canEditOpinion && toggleFinding(idx)}
+                              hitSlop={6}
+                              style={styles.findingTopLeft}
+                            >
                               <Ionicons
                                 name={isSelected ? 'checkbox' : 'square-outline'}
                                 size={19}
@@ -1868,7 +1877,7 @@ export function CodeReviewDetailScreen({
                                   </Text>
                                 </View>
                               )}
-                            </View>
+                            </Pressable>
 
                             {canEditOpinion && (
                               <Pressable
@@ -1877,8 +1886,7 @@ export function CodeReviewDetailScreen({
                                   styles.editBtnPill,
                                   { backgroundColor: theme.sub, borderColor: theme.border },
                                 ]}
-                                onPress={e => {
-                                  e.stopPropagation();
+                                onPress={() => {
                                   setFindingEditor({
                                     index: idx,
                                     severity: isBlocker ? 'blocker' : 'suggestion',
@@ -1901,13 +1909,13 @@ export function CodeReviewDetailScreen({
                             theme={theme}
                             content={f.title}
                             style={{ ...styles.fTitle, color: theme.text1 }}
+                            selectable
                           />
 
                           {/* Layer 3: Standalone Readable File Location Pill (Filename + Line prioritized!) */}
                           {loc ? (
                             <Pressable
-                              onPress={e => {
-                                e.stopPropagation();
+                              onPress={() => {
                                 jumpToFindingFile(f.filePath);
                               }}
                               style={({ pressed }) => [
@@ -1925,6 +1933,7 @@ export function CodeReviewDetailScreen({
                                   style={[styles.fileLocName, { color: theme.accent }]}
                                   numberOfLines={1}
                                   ellipsizeMode="middle"
+                                  selectable
                                 >
                                   {loc.fileName}
                                 </Text>
@@ -1935,7 +1944,7 @@ export function CodeReviewDetailScreen({
                                       { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
                                     ]}
                                   >
-                                    <Text style={[styles.lineNumText, { color: theme.codeText }]}>
+                                    <Text style={[styles.lineNumText, { color: theme.codeText }]} selectable>
                                       {loc.lineLabel}
                                     </Text>
                                   </View>
@@ -1952,6 +1961,7 @@ export function CodeReviewDetailScreen({
                                   style={[styles.fileLocDir, { color: theme.text3 }]}
                                   numberOfLines={1}
                                   ellipsizeMode="head"
+                                  selectable
                                 >
                                   {loc.dirHint}
                                 </Text>
@@ -1993,7 +2003,10 @@ export function CodeReviewDetailScreen({
                           ) : null}
 
                           {fPublished && canEditOpinion && (
-                            <View style={[styles.publishedHintRow, { borderTopColor: theme.border }]}>
+                            <Pressable
+                              onPress={() => toggleFinding(idx)}
+                              style={[styles.publishedHintRow, { borderTopColor: theme.border }]}
+                            >
                               <Ionicons
                                 name={isRepublishChecked ? 'repeat-outline' : 'checkmark-done-outline'}
                                 size={12.5}
@@ -2010,11 +2023,11 @@ export function CodeReviewDetailScreen({
                                   ? '已勾选 · 提交时将再次发布此意见'
                                   : '已发至云效 · 勾选可再次发布'}
                               </Text>
-                            </View>
+                            </Pressable>
                           )}
                         </View>
                       </GlassSurface>
-                    </Pressable>
+                    </View>
                   );
                 })
               )}

@@ -37,7 +37,9 @@ import {
   getSplitModelsForStation,
   getSplitSubAgentsForStation,
   getSplitTypesForCat,
+  hasSplitSubConstraint,
   isSplitHostStation,
+  isSplitTypeSubCompatible,
   normalizeApplySplitItems,
   normalizeProposalItems,
   normalizeSplitRoleOptions,
@@ -3453,6 +3455,10 @@ function TaskSplitModalInner({
                                     it.workitemTypeId || '',
                                   );
                                   const wtName = it.workitemTypeName || resolvedWt.name;
+                                  const subConstrained = !isNonYxTask && hasSplitSubConstraint(proposal);
+                                  const typeSubCompatible =
+                                    !subConstrained ||
+                                    isSplitTypeSubCompatible(proposal, curCat, it.workitemTypeId || '');
                                   const curSprintObj = sprints.find(s => s.id === it.sprintId);
                                   const curSprintLbl = curSprintObj?.name || it.sprintName || '';
                                   const extraCnt =
@@ -3464,14 +3470,39 @@ function TaskSplitModalInner({
                                     <>
                                       <Pressable
                                         onPress={() => setPicker({ kind: 'category', idx })}
-                                        style={[styles.selChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                                        style={[
+                                          styles.selChip,
+                                          {
+                                            backgroundColor:
+                                              catTypes.length === 0 && !typeSubCompatible
+                                                ? theme.warnSoft
+                                                : theme.sub,
+                                            borderColor:
+                                              catTypes.length === 0 && !typeSubCompatible
+                                                ? theme.warnBorder
+                                                : theme.border,
+                                          },
+                                        ]}
                                       >
-                                        <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
+                                        <Text
+                                          style={{
+                                            color:
+                                              catTypes.length === 0 && !typeSubCompatible
+                                                ? theme.warn
+                                                : theme.text2,
+                                            fontSize: 12,
+                                            fontWeight: '600',
+                                          }}
+                                        >
                                           {curCat === 'Req'
-                                            ? '需求 ▾'
+                                            ? '需求'
                                             : curCat === 'Bug'
-                                              ? '缺陷 ▾'
-                                              : '任务 ▾'}
+                                              ? '缺陷'
+                                              : '任务'}
+                                          {catTypes.length === 0 && !typeSubCompatible
+                                            ? '（仅关联）'
+                                            : ''}{' '}
+                                          ▾
                                         </Text>
                                       </Pressable>
 
@@ -3481,16 +3512,25 @@ function TaskSplitModalInner({
                                           style={[
                                             styles.selChip,
                                             {
-                                              backgroundColor: theme.accentSoft,
-                                              borderColor: theme.accentBorder,
+                                              backgroundColor: typeSubCompatible
+                                                ? theme.accentSoft
+                                                : theme.warnSoft,
+                                              borderColor: typeSubCompatible
+                                                ? theme.accentBorder
+                                                : theme.warnBorder,
                                             },
                                           ]}
                                         >
                                           <Text
-                                            style={{ color: theme.accent, fontSize: 12, fontWeight: '600', maxWidth: 130 }}
+                                            style={{
+                                              color: typeSubCompatible ? theme.accent : theme.warn,
+                                              fontSize: 12,
+                                              fontWeight: '600',
+                                              maxWidth: 160,
+                                            }}
                                             numberOfLines={1}
                                           >
-                                            {wtName} ▾
+                                            {typeSubCompatible ? wtName : `${wtName}（仅关联）`} ▾
                                           </Text>
                                         </Pressable>
                                       )}
@@ -3576,6 +3616,39 @@ function TaskSplitModalInner({
                                   </Text>
                                 </Pressable>
                               </View>
+
+                              {canYX &&
+                                it.createYunxiao &&
+                                !isNonYxTask &&
+                                hasSplitSubConstraint(proposal) &&
+                                !isSplitTypeSubCompatible(
+                                  proposal,
+                                  it.workitemCategory === 'Req'
+                                    ? 'Req'
+                                    : it.workitemCategory === 'Bug'
+                                      ? 'Bug'
+                                      : 'Task',
+                                  it.workitemTypeId || '',
+                                ) && (
+                                  <View
+                                    style={{
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      gap: 5,
+                                      paddingHorizontal: 8,
+                                      paddingVertical: 5,
+                                      borderRadius: RADIUS.sm,
+                                      backgroundColor: theme.warnSoft,
+                                      borderWidth: StyleSheet.hairlineWidth,
+                                      borderColor: theme.warnBorder,
+                                    }}
+                                  >
+                                    <Ionicons name="information-circle-outline" size={13} color={theme.warn} />
+                                    <Text style={{ color: theme.warn, fontSize: 11.5, flex: 1 }}>
+                                      当前父单不支持挂为子项，将建为关联项
+                                    </Text>
+                                  </View>
+                                )}
 
                               <View style={{ flexDirection: 'row', gap: 10 }}>
                                 {canYX && (
@@ -4227,45 +4300,81 @@ function TaskSplitModalInner({
             theme={theme}
             onClose={() => setPicker(null)}
           >
-            {picker?.kind === 'category' && (
-              <View style={{ gap: 8, paddingBottom: 12 }}>
-                {(
-                  [
-                    ['Task', '任务 (Task)'],
-                    ['Req', '需求 (Req)'],
-                    ['Bug', '缺陷 (Bug)'],
-                  ] as const
-                ).map(([catVal, catLbl]) => {
-                  const active = (items[picker.idx]?.workitemCategory || 'Task') === catVal;
-                  return (
-                    <Pressable
-                      key={catVal}
-                      onPress={() => {
-                        const wt = resolveSplitTypeForCat(proposal, catVal);
-                        updateItem(picker.idx, {
-                          workitemCategory: catVal,
-                          workitemTypeId: wt.id,
-                          workitemTypeName: wt.name,
-                        });
-                        setPicker(null);
+            {picker?.kind === 'category' && (() => {
+              const subConstrained = !isNonYxTask && hasSplitSubConstraint(proposal);
+              const curIt = items[picker.idx];
+              const curCat =
+                curIt?.workitemCategory === 'Req'
+                  ? 'Req'
+                  : curIt?.workitemCategory === 'Bug'
+                    ? 'Bug'
+                    : 'Task';
+              const curCompatible =
+                !subConstrained ||
+                isSplitTypeSubCompatible(proposal, curCat, curIt?.workitemTypeId || '');
+              return (
+                <View style={{ gap: 8, paddingBottom: 12 }}>
+                  {(
+                    [
+                      ['Task', '任务 (Task)'],
+                      ['Req', '需求 (Req)'],
+                      ['Bug', '缺陷 (Bug)'],
+                    ] as const
+                  ).map(([catVal, catLbl]) => {
+                    const active = (curIt?.workitemCategory || 'Task') === catVal;
+                    const catSubCompatible =
+                      !subConstrained || isSplitTypeSubCompatible(proposal, catVal);
+                    const displayLbl = catSubCompatible ? catLbl : `${catLbl}（仅关联）`;
+                    return (
+                      <Pressable
+                        key={catVal}
+                        onPress={() => {
+                          const wt = resolveSplitTypeForCat(proposal, catVal);
+                          updateItem(picker.idx, {
+                            workitemCategory: catVal,
+                            workitemTypeId: wt.id,
+                            workitemTypeName: wt.name,
+                          });
+                          setPicker(null);
+                        }}
+                        style={[
+                          styles.pickRow,
+                          {
+                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                            borderColor: active ? theme.accent : theme.border,
+                          },
+                        ]}
+                      >
+                        <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                          {displayLbl}
+                        </Text>
+                        {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
+                      </Pressable>
+                    );
+                  })}
+                  {!curCompatible && (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                        borderRadius: RADIUS.sm,
+                        backgroundColor: theme.warnSoft,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: theme.warnBorder,
                       }}
-                      style={[
-                        styles.pickRow,
-                        {
-                          backgroundColor: active ? theme.accentSoft : theme.sub,
-                          borderColor: active ? theme.accent : theme.border,
-                        },
-                      ]}
                     >
-                      <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
-                        {catLbl}
+                      <Ionicons name="information-circle-outline" size={14} color={theme.warn} />
+                      <Text style={{ color: theme.warn, fontSize: 12, flex: 1 }}>
+                        当前父单不支持挂为子项，将建为关联项
                       </Text>
-                      {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
-                    </Pressable>
-                  );
-                })}
-              </View>
-            )}
+                    </View>
+                  )}
+                </View>
+              );
+            })()}
 
             {picker?.kind === 'workitemType' && (() => {
               const curIt = items[picker.idx];
@@ -4278,6 +4387,9 @@ function TaskSplitModalInner({
               const catTypes = getSplitTypesForCat(proposal, curCat);
               const resolvedWt = resolveSplitTypeForCat(proposal, curCat, curIt?.workitemTypeId || '');
               const activeId = curIt?.workitemTypeId || resolvedWt.id;
+              const subConstrained = !isNonYxTask && hasSplitSubConstraint(proposal);
+              const curCompatible =
+                !subConstrained || isSplitTypeSubCompatible(proposal, curCat, activeId);
               return (
                 <ScrollView style={{ maxHeight: 340 }}>
                   <View style={{ gap: 8, paddingBottom: 12 }}>
@@ -4288,6 +4400,8 @@ function TaskSplitModalInner({
                     ) : (
                       catTypes.map(t => {
                         const active = activeId === t.id;
+                        const tSubCompatible = !subConstrained || t.subCompatible === true;
+                        const displayName = tSubCompatible ? t.name : `${t.name}（仅关联）`;
                         return (
                           <Pressable
                             key={t.id}
@@ -4307,12 +4421,32 @@ function TaskSplitModalInner({
                             ]}
                           >
                             <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
-                              {t.name}
+                              {displayName}
                             </Text>
                             {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
                           </Pressable>
                         );
                       })
+                    )}
+                    {!curCompatible && (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 6,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: RADIUS.sm,
+                          backgroundColor: theme.warnSoft,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: theme.warnBorder,
+                        }}
+                      >
+                        <Ionicons name="information-circle-outline" size={14} color={theme.warn} />
+                        <Text style={{ color: theme.warn, fontSize: 12, flex: 1 }}>
+                          当前父单不支持挂为子项，将建为关联项
+                        </Text>
+                      </View>
                     )}
                   </View>
                 </ScrollView>
