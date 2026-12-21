@@ -31641,6 +31641,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function makeVirtualAnchor(x, y) {
     return {
+      isConnected: true,
       getBoundingClientRect: () => ({ left: x, right: x, top: y, bottom: y, width: 0, height: 0 }),
     };
   }
@@ -32040,7 +32041,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function positionDateTimePicker(pop, anchorEl) {
-    if (!pop || !anchorEl || !anchorEl.isConnected) return;
+    const validAnchor = Boolean(
+      anchorEl
+      && typeof anchorEl.getBoundingClientRect === 'function'
+      && (typeof Node === 'undefined' || !(anchorEl instanceof Node) || anchorEl.isConnected)
+    );
+    if (!pop || !validAnchor) {
+      closeDateTimePicker();
+      return;
+    }
     const r = anchorEl.getBoundingClientRect();
     pop.classList.add('open');
     pop.setAttribute('aria-hidden', 'false');
@@ -39651,12 +39660,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     pop.style.visibility = '';
     void pop.offsetWidth;
     pop.style.animation = '';
-  }
-
-  function makeVirtualAnchor(x, y) {
-    return {
-      getBoundingClientRect: () => ({ left: x, right: x, top: y, bottom: y, width: 0, height: 0 }),
-    };
   }
 
   function toDateTimeAnchor(anchor) {

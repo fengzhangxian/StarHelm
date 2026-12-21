@@ -10923,9 +10923,16 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 			s.emit("state:changed", nil)
 			return errors.New("原会话已断开且不支持续接，已转为失败并释放槽位，可直接重新派发")
 		}
+		s.promoteMu.Lock()
 		nextOrd := s.nextQueueOrder(ctx)
+		resumePrompt := mergeNotes(deliverAnswer, deferredSubNotice)
+		s.mu.Lock()
+		prevPending, hadPrev := s.pendingResumePrompt[taskID]
+		s.pendingResumePrompt[taskID] = mergeNotes(prevPending, resumePrompt)
+		s.mu.Unlock()
+
 		var queuedOK bool
-		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 			if cur.Status != domain.StatusPaused && cur.Status != domain.StatusNeedsMe {
 				return false, nil
 			}
@@ -10938,10 +10945,18 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 			queuedOK = true
 			return true, nil
 		})
-		if queuedOK {
+		if uErr != nil || !queuedOK {
+			queuedOK = false
 			s.mu.Lock()
-			s.pendingResumePrompt[taskID] = mergeNotes(deliverAnswer, deferredSubNotice)
+			if !hadPrev {
+				delete(s.pendingResumePrompt, taskID)
+			} else {
+				s.pendingResumePrompt[taskID] = prevPending
+			}
 			s.mu.Unlock()
+		}
+		s.promoteMu.Unlock()
+		if queuedOK {
 			s.PromoteQueue(ctx)
 		}
 		s.refreshTrayBadge(ctx)
@@ -10984,9 +10999,16 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 		s.mu.Unlock()
 		_ = h.Detach()
 		if t.Detachable && sid != "" {
+			s.promoteMu.Lock()
 			nextOrd := s.nextQueueOrder(ctx)
+			resumePrompt := mergeNotes(deliverAnswer, deferredSubNotice)
+			s.mu.Lock()
+			prevPending, hadPrev := s.pendingResumePrompt[taskID]
+			s.pendingResumePrompt[taskID] = mergeNotes(prevPending, resumePrompt)
+			s.mu.Unlock()
+
 			var queuedOK bool
-			_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 				if cur.Status != domain.StatusNeedsMe && cur.Status != domain.StatusPaused && cur.Status != domain.StatusRunning {
 					return false, nil
 				}
@@ -10999,10 +11021,18 @@ func (s *Scheduler) replyCheckpointInternal(ctx context.Context, taskID string, 
 				queuedOK = true
 				return true, nil
 			})
-			if queuedOK {
+			if uErr != nil || !queuedOK {
+				queuedOK = false
 				s.mu.Lock()
-				s.pendingResumePrompt[taskID] = mergeNotes(deliverAnswer, deferredSubNotice)
+				if !hadPrev {
+					delete(s.pendingResumePrompt, taskID)
+				} else {
+					s.pendingResumePrompt[taskID] = prevPending
+				}
 				s.mu.Unlock()
+			}
+			s.promoteMu.Unlock()
+			if queuedOK {
 				s.PromoteQueue(ctx)
 			}
 			s.refreshTrayBadge(ctx)
@@ -11132,9 +11162,15 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 					delete(s.lastStepTouch, taskID)
 					s.mu.Unlock()
 					_ = h.Detach()
+					s.promoteMu.Lock()
 					nextOrd := s.nextQueueOrder(ctx)
+					s.mu.Lock()
+					prevPending, hadPrev := s.pendingResumePrompt[taskID]
+					s.pendingResumePrompt[taskID] = mergeNotes(prevPending, text)
+					s.mu.Unlock()
+
 					var queuedOK bool
-					_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+					_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 						if cur.Status != domain.StatusRunning && cur.Status != domain.StatusNeedsMe && cur.Status != domain.StatusPaused && cur.Status != domain.StatusReview {
 							return false, nil
 						}
@@ -11147,11 +11183,22 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 						queuedOK = true
 						return true, nil
 					})
-					if queuedOK {
+					if uErr != nil || !queuedOK {
+						queuedOK = false
+						s.mu.Lock()
+						if !hadPrev {
+							delete(s.pendingResumePrompt, taskID)
+						} else {
+							s.pendingResumePrompt[taskID] = prevPending
+						}
+						s.mu.Unlock()
+					} else {
 						s.mu.Lock()
 						delete(s.pendingReattachMeta, taskID)
-						s.pendingResumePrompt[taskID] = mergeNotes(s.pendingResumePrompt[taskID], text)
 						s.mu.Unlock()
+					}
+					s.promoteMu.Unlock()
+					if queuedOK {
 						s.PromoteQueue(ctx)
 					}
 				} else {
@@ -11197,9 +11244,15 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 				s.refreshTrayBadge(ctx)
 			}
 		} else if t.Detachable && sid != "" {
+			s.promoteMu.Lock()
 			nextOrd := s.nextQueueOrder(ctx)
+			s.mu.Lock()
+			prevPending, hadPrev := s.pendingResumePrompt[taskID]
+			s.pendingResumePrompt[taskID] = mergeNotes(prevPending, text)
+			s.mu.Unlock()
+
 			var queuedOK bool
-			_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 				if cur.Status != domain.StatusRunning && cur.Status != domain.StatusNeedsMe && cur.Status != domain.StatusPaused && cur.Status != domain.StatusReview {
 					return false, nil
 				}
@@ -11212,11 +11265,22 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 				queuedOK = true
 				return true, nil
 			})
-			if queuedOK {
+			if uErr != nil || !queuedOK {
+				queuedOK = false
+				s.mu.Lock()
+				if !hadPrev {
+					delete(s.pendingResumePrompt, taskID)
+				} else {
+					s.pendingResumePrompt[taskID] = prevPending
+				}
+				s.mu.Unlock()
+			} else {
 				s.mu.Lock()
 				delete(s.pendingReattachMeta, taskID)
-				s.pendingResumePrompt[taskID] = mergeNotes(s.pendingResumePrompt[taskID], text)
 				s.mu.Unlock()
+			}
+			s.promoteMu.Unlock()
+			if queuedOK {
 				s.PromoteQueue(ctx)
 			}
 		} else {
@@ -11224,9 +11288,15 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 		}
 	} else if (t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved) && ((t.Detachable && hasResumableHandle(t, sid)) || s.hasLiveManagedPTY(taskID)) && !(t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:")) {
 		// Seamlessly resume restart-recovered, paused, shelved, or completed review detachable sessions through PromoteQueue (§4.8 / G1)
+		s.promoteMu.Lock()
 		nextOrd := s.nextQueueOrder(ctx)
+		s.mu.Lock()
+		prevPending, hadPrev := s.pendingResumePrompt[taskID]
+		s.pendingResumePrompt[taskID] = mergeNotes(prevPending, text)
+		s.mu.Unlock()
+
 		var queuedOK bool
-		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 			if cur.Status != domain.StatusPaused && cur.Status != domain.StatusReview && cur.Status != domain.StatusShelved {
 				return false, nil
 			}
@@ -11244,7 +11314,16 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 			queuedOK = true
 			return true, nil
 		})
-		if queuedOK {
+		if uErr != nil || !queuedOK {
+			queuedOK = false
+			s.mu.Lock()
+			if !hadPrev {
+				delete(s.pendingResumePrompt, taskID)
+			} else {
+				s.pendingResumePrompt[taskID] = prevPending
+			}
+			s.mu.Unlock()
+		} else {
 			if t.StationID == domain.StationCodex && runtime.GOOS == "windows" && strings.TrimSpace(sid) != "" {
 				// Windows ConPTY crossterm/PasteBurst drops CJK stdin bursts on parked Codex TUIs;
 				// retire the parked PTY so PromoteQueue resumes reliably via `codex resume <sid> --no-alt-screen ... <PROMPT>`.
@@ -11253,9 +11332,11 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 			s.mu.Lock()
 			delete(s.lastCheckpointNotify, taskID)
 			delete(s.pendingReattachMeta, taskID)
-			s.pendingResumePrompt[taskID] = mergeNotes(s.pendingResumePrompt[taskID], text)
 			s.mu.Unlock()
 			_ = s.store.ResolveAllCheckpoints(ctx, taskID, "已提交新指令并续接")
+		}
+		s.promoteMu.Unlock()
+		if queuedOK {
 			s.PromoteQueue(ctx)
 		}
 	} else {
@@ -12530,8 +12611,29 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 		}
 		targetStation = &st
 	}
-	nextOrd := s.nextQueueOrder(ctx)
 	fb := strings.TrimSpace(feedback)
+	rp := fb
+	if rp == "" {
+		rp = "验收未通过，请结合当前工作区状态继续检查并完善本次任务。"
+	}
+	// Hold promoteMu (strictly inside dispatchMu -> promoteMu -> s.mu order) across pendingResumePrompt
+	// update, StatusQueued commit, and pre-launch teardown so PromoteQueue never launches before state is ready.
+	s.promoteMu.Lock()
+	promoteUnlocked := false
+	unlockPromote := func() {
+		if !promoteUnlocked {
+			promoteUnlocked = true
+			s.promoteMu.Unlock()
+		}
+	}
+	defer unlockPromote()
+
+	nextOrd := s.nextQueueOrder(ctx)
+	s.mu.Lock()
+	prevPending, hadPrev := s.pendingResumePrompt[taskID]
+	s.pendingResumePrompt[taskID] = mergeNotes(prevPending, rp)
+	s.mu.Unlock()
+
 	var (
 		preReworkSnap domain.Task
 		clearedSess   bool
@@ -12600,10 +12702,17 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 		markReleaseBlockedLocked(cur, "任务已退回重做")
 		return true, nil
 	})
-	if err != nil {
-		return err
-	}
-	if updated == nil {
+	if err != nil || updated == nil {
+		s.mu.Lock()
+		if !hadPrev {
+			delete(s.pendingResumePrompt, taskID)
+		} else {
+			s.pendingResumePrompt[taskID] = prevPending
+		}
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
 		return errors.New("任务不存在")
 	}
 	if clearedSess && (preReworkSnap.SessionID != "" || preReworkSnap.OrcaPaneKey != "" || preReworkSnap.OrcaSessionID != "") {
@@ -12618,12 +12727,7 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 	s.resetAutoReopenBackoff(updated.ID)
 	s.clearReattachBackoff(updated.ID)
 	if hasResumableHandle(updated, updated.SessionID) {
-		rp := fb
-		if rp == "" {
-			rp = "验收未通过，请结合当前工作区状态继续检查并完善本次任务。"
-		}
 		s.mu.Lock()
-		s.pendingResumePrompt[updated.ID] = mergeNotes(s.pendingResumePrompt[updated.ID], rp)
 		delete(s.pendingReattachMeta, updated.ID)
 		s.mu.Unlock()
 	} else {
@@ -12635,6 +12739,7 @@ func (s *Scheduler) ReviewRework(ctx context.Context, taskID, feedback string, n
 		s.mu.Unlock()
 		_ = s.store.SaveTaskScreen(ctx, updated.ID, "")
 	}
+	unlockPromote()
 	unlockDispatch()
 	s.PromoteQueue(ctx)
 	s.refreshTrayBadge(ctx)

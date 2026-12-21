@@ -1968,19 +1968,52 @@ func (p *Prober) pingMCP(ctx context.Context, endpoint, bearer, extraHeaders str
 		}
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	// Some MCP servers return HTTP 200 with a JSON-RPC error payload (e.g. -32001 Unauthorized).
-	if strings.HasPrefix(trimmed, "{") {
+	// Some MCP servers return HTTP 200 with a JSON-RPC error payload (e.g. -32001 Unauthorized),
+	// either as plain JSON or wrapped inside an SSE (text/event-stream) event.
+	payload := trimmed
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "text/event-stream") || (!strings.HasPrefix(payload, "{") && strings.Contains(payload, "data:")) {
+		if ssePayload := extractFirstSSEData(string(bodyBytes)); ssePayload != "" {
+			payload = ssePayload
+		}
+	}
+	if strings.HasPrefix(payload, "{") {
 		var rpcErrCheck struct {
 			Error *struct {
 				Code    int    `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if json.Unmarshal([]byte(trimmed), &rpcErrCheck) == nil && rpcErrCheck.Error != nil {
+		if json.Unmarshal([]byte(payload), &rpcErrCheck) == nil && rpcErrCheck.Error != nil {
 			return fmt.Errorf("RPC %d: %s", rpcErrCheck.Error.Code, rpcErrCheck.Error.Message)
 		}
 	}
 	return nil
+}
+
+// extractFirstSSEData extracts and joins consecutive `data:` lines from the first
+// Server-Sent Events (SSE) event carrying data, stripping a single optional leading space after `data:`.
+func extractFirstSSEData(raw string) string {
+	normalized := strings.ReplaceAll(strings.TrimPrefix(raw, "\uFEFF"), "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	var dataLines []string
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			if len(dataLines) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := line[len("data:"):]
+			if strings.HasPrefix(val, " ") {
+				val = val[1:]
+			}
+			dataLines = append(dataLines, val)
+		}
+	}
+	return strings.TrimSpace(strings.Join(dataLines, "\n"))
 }
 
 // DiscoverLocalMCPEndpoints inspects local ~/.gemini/config/mcp_config.json and ~/.claude.json for Dida365 & Magpie endpoints.

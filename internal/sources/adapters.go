@@ -1800,6 +1800,41 @@ func (d *DidaAdapter) DeleteRemoteTask(ctx context.Context, cfg domain.AppSettin
 	return nil
 }
 
+func normalizeSortedStringList(items []string) string {
+	set := toTrimmedSet(items)
+	if len(set) == 0 {
+		return ""
+	}
+	list := make([]string, 0, len(set))
+	for k := range set {
+		list = append(list, k)
+	}
+	sort.Strings(list)
+	return strings.Join(list, "\x1f")
+}
+
+func didaInspectCacheKey(credKey string, cfg domain.AppSettings, task domain.Task) string {
+	var b strings.Builder
+	b.WriteString(credKey)
+	b.WriteByte(0)
+	b.WriteString(strconv.FormatBool(cfg.DidaIncludeInbox))
+	b.WriteByte(0)
+	b.WriteString(strings.ToLower(strings.TrimSpace(cfg.DidaTimeRange)))
+	b.WriteByte(0)
+	b.WriteString(strings.TrimSpace(cfg.DidaStartDate))
+	b.WriteByte(0)
+	b.WriteString(strings.TrimSpace(cfg.DidaEndDate))
+	b.WriteByte(0)
+	b.WriteString(normalizeSortedStringList(cfg.ExcludedDidaLists))
+	b.WriteByte(0)
+	b.WriteString(normalizeSortedStringList(cfg.DidaIncludeLists))
+	b.WriteByte(0)
+	b.WriteString(string(task.Source))
+	b.WriteByte(0)
+	b.WriteString(strconv.FormatBool(strings.TrimSpace(task.DingTalkAnchor) != ""))
+	return b.String()
+}
+
 // InspectMissingTask queries Dida365 directly by task_id to verify whether a task absent from FetchOpen
 // was actually completed, abandoned, deleted, or merely filtered out by local Settings.
 func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSettings, task domain.Task) RemoteTaskInspection {
@@ -1809,6 +1844,7 @@ func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSett
 	}
 	hdrs := ParseCustomHeaders(cfg.DidaMCPHeaders)
 	credKey := mcpSessionCacheKey(ep, cfg.DidaToken, hdrs)
+	inspectKey := didaInspectCacheKey(credKey, cfg, task)
 	hints := getDidaSyncHints(ctx)
 	now := d.now()
 	if !hints.ForceRefresh {
@@ -1816,7 +1852,7 @@ func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSett
 			return RemoteTaskInspection{Kind: RemoteStateUnknown}
 		}
 		d.mu.Lock()
-		if ce, ok := d.inspectCache[task.ExternalID]; ok && ce.key == credKey && now.Sub(ce.fetchedAt) < didaInspectCacheTTL {
+		if ce, ok := d.inspectCache[task.ExternalID]; ok && ce.key == inspectKey && now.Sub(ce.fetchedAt) < didaInspectCacheTTL {
 			cached := ce.info
 			d.mu.Unlock()
 			return cached
@@ -1895,7 +1931,7 @@ func (d *DidaAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppSett
 		}
 	}
 	d.inspectCache[task.ExternalID] = didaInspectCacheEntry{
-		key:       credKey,
+		key:       inspectKey,
 		info:      result,
 		fetchedAt: nowSave,
 	}

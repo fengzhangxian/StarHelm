@@ -4542,11 +4542,15 @@
   })();
 
   // Date Picker Popover Events (shared by both windows)
+  function syncDpTimeInput() {
+    const inp = $('#wDpTimeInput');
+    if (inp) state.dpTime = inp.value.trim();
+  }
   $('#wDatePopover').addEventListener('click', e => {
     e.stopPropagation();
     const moBtn = e.target.closest('[data-dp-month]');
     if (moBtn) {
-      state.dpTime = $('#wDpTimeInput')?.value?.trim() || state.dpTime;
+      syncDpTimeInput();
       state.dpMonth += Number(moBtn.dataset.dpMonth);
       if (state.dpMonth < 0) { state.dpMonth = 11; state.dpYear -= 1; }
       if (state.dpMonth > 11) { state.dpMonth = 0; state.dpYear += 1; }
@@ -4555,7 +4559,7 @@
     }
     const dayBtn = e.target.closest('[data-dp-ymd]');
     if (dayBtn) {
-      state.dpTime = $('#wDpTimeInput')?.value?.trim() || state.dpTime;
+      syncDpTimeInput();
       state.dpSelectedYMD = dayBtn.dataset.dpYmd;
       const d = parseYMD(state.dpSelectedYMD);
       if (d) { state.dpYear = d.getFullYear(); state.dpMonth = d.getMonth(); }
@@ -4564,6 +4568,7 @@
     }
     if (e.target.closest('[data-dp-clear]')) { applyDatePickerValue(''); return; }
     if (e.target.closest('[data-dp-today]')) {
+      syncDpTimeInput();
       const now = new Date();
       state.dpYear = now.getFullYear();
       state.dpMonth = now.getMonth();

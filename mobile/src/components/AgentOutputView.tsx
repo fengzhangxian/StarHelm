@@ -789,15 +789,17 @@ function TerminalActivityGroup({
   taskId?: string;
 }) {
   const [expanded, setExpanded] = useState(items.length <= 3);
+  const collapsible = items.length > 3;
+  const isExpanded = !collapsible || expanded;
   const errCount = items.filter(x => x.kind === 'error').length;
-  const shown = expanded
+  const shown = isExpanded
     ? items
     : items.filter((it, idx) => it.kind === 'error' || idx === items.length - 1);
   const hiddenCnt = items.length - shown.length;
 
   return (
     <View style={[styles.termActGroup, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-      {items.length > 3 && (
+      {collapsible && (
         <Pressable
           onPress={() => {
             Haptics.selectionAsync().catch(() => {});
@@ -808,15 +810,15 @@ function TerminalActivityGroup({
             shown.length > 0 && { borderBottomColor: theme.border, borderBottomWidth: StyleSheet.hairlineWidth },
           ]}
         >
-          <Ionicons name={expanded ? 'chevron-down' : 'chevron-forward'} size={13} color={theme.text3} />
+          <Ionicons name={isExpanded ? 'chevron-down' : 'chevron-forward'} size={13} color={theme.text3} />
           <Ionicons name="layers-outline" size={12.5} color={theme.text3} />
           <Text style={{ flex: 1, color: theme.text2, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
-            {expanded
+            {isExpanded
               ? `执行过程（共 ${items.length} 项）`
               : `已折叠 ${hiddenCnt} 项工具与思考${errCount > 0 ? ` · 含 ${errCount} 项异常` : ''}`}
           </Text>
           <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
-            {expanded ? '收起' : '展开'}
+            {isExpanded ? '收起' : '展开'}
           </Text>
         </Pressable>
       )}
@@ -1080,7 +1082,7 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
               );
             }
             if (seg.type === 'activity_group') {
-              return <TerminalActivityGroup key={idx} theme={theme} items={seg.items} taskId={taskId} />;
+              return <TerminalActivityGroup key={`${taskId || ''}_${idx}`} theme={theme} items={seg.items} taskId={taskId} />;
             }
             if (seg.type === 'checklist') {
               return <TerminalChecklistCard key={idx} theme={theme} title={seg.title} items={seg.items} />;

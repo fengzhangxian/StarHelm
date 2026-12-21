@@ -933,14 +933,15 @@ func (m *Manager) PullMissingMobilePushFromPeers(ctx context.Context) int {
 	if err != nil || len(devices) == 0 {
 		return 0
 	}
-	needsPull := false
+	missingPubs := make(map[string]bool)
 	for _, dev := range devices {
 		if strings.TrimSpace(dev.PushToken) == "" {
-			needsPull = true
-			break
+			if pub := strings.TrimSpace(dev.DevicePubKey); pub != "" {
+				missingPubs[pub] = true
+			}
 		}
 	}
-	if !needsPull {
+	if len(missingPubs) == 0 {
 		return 0
 	}
 
@@ -989,11 +990,16 @@ func (m *Manager) PullMissingMobilePushFromPeers(ctx context.Context) int {
 			if strings.TrimSpace(rec.PushToken) == "" {
 				continue
 			}
+			pub := strings.TrimSpace(rec.DevicePubKey)
+			if !missingPubs[pub] {
+				continue
+			}
 			if m.upsertSyncedMobilePush(ctx, rec) == nil {
+				delete(missingPubs, pub)
 				merged++
 			}
 		}
-		if merged > 0 {
+		if len(missingPubs) == 0 {
 			break
 		}
 	}

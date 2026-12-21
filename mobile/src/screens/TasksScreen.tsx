@@ -1232,6 +1232,7 @@ export const TasksScreen = React.memo(function TasksScreen({
 
   useEffect(() => {
     if (!showStationDock) {
+      stationRectsRef.current = {};
       railAnim.setValue(0);
       return;
     }
@@ -1358,19 +1359,26 @@ export const TasksScreen = React.memo(function TasksScreen({
     };
   }, [dragTasks, cancelDrag]);
 
+  // Cancel any in-flight drag immediately if host connection drops
+  useEffect(() => {
+    if (!online && dragTasks) {
+      cancelDrag();
+    }
+  }, [online, dragTasks, cancelDrag]);
+
   const endDrag = useCallback(
     (pageX: number, pageY: number, payloadTasks: MobileTaskSummary[]) => {
       const hit = hitTestStation(pageX, pageY) || hoverStationRef.current;
       setDragTasks(null);
       setHoverStationId(null);
       hoverStationRef.current = null;
-      if (hit && payloadTasks.length > 0) {
+      if ((typeof online === 'undefined' || online) && hit && payloadTasks.length > 0) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         onDispatchTasks(payloadTasks, hit);
         exitSelectMode();
       }
     },
-    [hitTestStation, onDispatchTasks, exitSelectMode],
+    [online, hitTestStation, onDispatchTasks, exitSelectMode],
   );
 
   const headerHostName =

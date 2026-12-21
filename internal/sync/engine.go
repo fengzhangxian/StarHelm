@@ -2058,7 +2058,7 @@ func (e *Engine) migrateHeldLeases(ctx context.Context, newLM *LeaseManager, key
 				e.heldLeases[h.LogicalName] = newH
 			}
 			e.mu.Unlock()
-			if oldMB != nil && h.ObjectKey != "" && h.ObjectKey != newH.ObjectKey {
+			if oldMB != nil && h.ObjectKey != "" && (oldMB != newLM.mb || h.ObjectKey != newH.ObjectKey) {
 				_ = oldMB.Delete(ctx, h.ObjectKey, "")
 			}
 		}
@@ -2108,30 +2108,41 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 			closeMailbox(newMB)
 		}
 	}()
+	var newGroupETag string
 	if rm, ok := newMB.(*mailbox.RelayMailbox); ok {
-		if _, _, err := rm.InitSpace(ctx, group, req.InviteToken); err != nil {
+		etag, _, initErr := rm.InitSpace(ctx, group, req.InviteToken)
+		if initErr != nil {
 			// If space already initialized on target relay, fetch current group ETag and update via PutIfMatch.
 			gRaw, _ := json.Marshal(group)
 			_, curETag, gErr := newMB.Get(ctx, "group.json")
 			if gErr != nil || strings.TrimSpace(curETag) == "" {
-				return nil, err
+				return nil, initErr
 			}
-			if _, pErr := newMB.PutIfMatch(ctx, "group.json", gRaw, curETag); pErr != nil {
-				return nil, err
+			etag, pErr := newMB.PutIfMatch(ctx, "group.json", gRaw, curETag)
+			if pErr != nil {
+				return nil, pErr
 			}
+			newGroupETag = etag
+		} else {
+			newGroupETag = etag
 		}
 	} else {
 		gRaw, _ := json.Marshal(group)
-		if _, err := newMB.Put(ctx, "group.json", gRaw); err != nil {
-			return nil, err
+		etag, pErr := newMB.Put(ctx, "group.json", gRaw)
+		if pErr != nil {
+			return nil, pErr
 		}
+		newGroupETag = etag
 	}
 
+	now := e.nowFn().UTC()
 	// Switch engine to new mailbox and upload full merged snapshot.
 	e.mu.Lock()
 	prevMB := e.mb
 	e.mb = newMB
 	installedMB = true
+	e.groupETag = newGroupETag
+	e.migratedToURL = ""
 	e.cfg.MailboxKind = newCfg.MailboxKind
 	if newCfg.RelayURL != "" {
 		e.cfg.RelayURL = newCfg.RelayURL
@@ -2145,7 +2156,13 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 			e.cfg.WebDAVPassword = newCfg.WebDAVPassword
 		}
 	}
-	e.leases = e.newLeaseManager(newMB, meta.SpaceID, meta.GroupEpoch, e.hostID, e.hostName, e.subkeys, e.clock)
+	if e.meta != nil {
+		e.meta.MailboxKind = newCfg.MailboxKind
+		e.meta.LastGroup = cloneGroupPtr(&group)
+		e.meta.UpdatedAt = now
+	}
+	newLM := e.newLeaseManager(newMB, meta.SpaceID, meta.GroupEpoch, e.hostID, e.hostName, e.subkeys, e.clock)
+	e.leases = newLM
 	e.resetHostListCachesLocked()
 	e.peerProfileHTTPETags = make(map[string]string)
 	e.uploadedBlobs = make(map[string]bool)
@@ -2155,6 +2172,7 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 	if prevMB != nil && prevMB != newMB {
 		defer closeMailbox(prevMB)
 	}
+	e.migrateHeldLeases(ctx, newLM, true, prevMB)
 
 	if baseOps, bErr := e.store.ExportBaselineOps(ctx, hostID, attachDays); bErr == nil {
 		_ = e.uploadSnapshot(ctx, baseOps, false)
@@ -2182,7 +2200,7 @@ func (e *Engine) MigrateMailbox(ctx context.Context, req CreateSpaceRequest) (*d
 	})
 	meta.MailboxKind = newCfg.MailboxKind
 	meta.LastGroup = cloneGroupPtr(&group)
-	meta.UpdatedAt = e.nowFn().UTC()
+	meta.UpdatedAt = now
 	_ = e.store.SaveSyncSpaceMeta(ctx, meta)
 
 	// Best-effort signed migration pointer on old mailbox so other peers detect the migration.

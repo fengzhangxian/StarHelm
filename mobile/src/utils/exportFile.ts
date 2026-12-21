@@ -4,11 +4,183 @@ import * as Sharing from 'expo-sharing';
 import * as MediaLibrary from 'expo-media-library';
 import type { PreviewFilePayload } from '../context/PreviewContext';
 
-function sanitizeFileName(raw: string, fallback = 'starhelm-file'): string {
+const MAX_EXPORT_FILENAME_LEN = 80;
+
+export function sanitizeFileName(raw: string, fallback = 'starhelm-file'): string {
   const cleaned = String(raw || '')
-    .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+    .replace(/[\\/:*?"<>|\r\n\0]+/g, '_')
     .trim();
-  return cleaned || fallback;
+  if (!cleaned || cleaned === '.' || cleaned === '..' || /^\.+$/.test(cleaned)) {
+    return fallback;
+  }
+  if (cleaned.length <= MAX_EXPORT_FILENAME_LEN) {
+    return cleaned;
+  }
+  const dotIdx = cleaned.lastIndexOf('.');
+  const hasExt = dotIdx > 0 && dotIdx < cleaned.length - 1;
+  const ext = hasExt ? cleaned.slice(dotIdx) : '';
+  if (ext && ext.length <= 12 && ext.length < MAX_EXPORT_FILENAME_LEN) {
+    const maxStemLen = MAX_EXPORT_FILENAME_LEN - ext.length;
+    const stem =
+      cleaned.slice(0, maxStemLen).replace(/\.+$/, '') ||
+      fallback.slice(0, maxStemLen);
+    return `${stem}${ext}`;
+  }
+  return cleaned.slice(0, MAX_EXPORT_FILENAME_LEN);
+}
+
+function isPrivateOrBlockedIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+  return false;
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (nums.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function parseIpv6Groups(rawIp: string): number[] | null {
+  const clean = rawIp.split('%')[0].toLowerCase();
+  if (!clean) return null;
+
+  let expanded = clean;
+  if (clean.includes('.')) {
+    const lastColon = clean.lastIndexOf(':');
+    if (lastColon < 0) return null;
+    const v4 = parseIpv4Octets(clean.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    expanded = `${clean.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = expanded.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  let rawGroups: string[];
+  if (doubleColonParts.length === 2) {
+    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
+    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    rawGroups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  } else {
+    rawGroups = expanded.split(':');
+    if (rawGroups.length !== 8) return null;
+  }
+
+  const groups: number[] = [];
+  for (const part of rawGroups) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    groups.push(parseInt(part, 16));
+  }
+  return groups;
+}
+
+function isPrivateOrBlockedIpv6(groups: number[]): boolean {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  const allZeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  // :: (unspecified) and ::1 (loopback)
+  if (allZeroPrefix && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
+  // fe80::/10 link-local
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // fc00::/7 ULA
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  // ff00::/8 multicast
+  if ((g0 & 0xff00) === 0xff00) return true;
+  // ::ffff:0:0/96 IPv4-mapped IPv6
+  if (allZeroPrefix && g5 === 0xffff) {
+    return isPrivateOrBlockedIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
+  }
+  // ::0:0/96 IPv4-compatible IPv6
+  if (allZeroPrefix && g5 === 0 && (g6 !== 0 || g7 > 1)) {
+    return isPrivateOrBlockedIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
+  }
+  // 64:ff9b::/96 NAT64 well-known prefix
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return isPrivateOrBlockedIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
+  }
+  return false;
+}
+
+export function validateSafeRemoteExportUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    throw new Error('无效的远程导出地址');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('无效的远程导出地址');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('仅允许导出 HTTPS 远程地址');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('远程导出地址不允许包含认证凭据');
+  }
+
+  const rawHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (!host) {
+    throw new Error('远程导出地址缺少有效主机名');
+  }
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error('禁止导出本机或内网域名地址');
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    if (isPrivateOrBlockedIpv4(ipv4)) {
+      throw new Error('禁止导出内网、回环或保留 IP 地址');
+    }
+    return parsed.toString();
+  }
+
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) {
+    const intVal = Number(host);
+    if (!Number.isFinite(intVal) || intVal < 0 || intVal > 0xffffffff) {
+      throw new Error('无效的远程导出主机名');
+    }
+    const octets: [number, number, number, number] = [
+      (intVal >>> 24) & 0xff,
+      (intVal >>> 16) & 0xff,
+      (intVal >>> 8) & 0xff,
+      intVal & 0xff,
+    ];
+    if (isPrivateOrBlockedIpv4(octets)) {
+      throw new Error('禁止导出内网、回环或保留 IP 地址');
+    }
+    return parsed.toString();
+  }
+
+  if (host.includes(':')) {
+    const groups = parseIpv6Groups(host);
+    if (!groups || isPrivateOrBlockedIpv6(groups)) {
+      throw new Error('禁止导出内网、回环或保留 IPv6 地址');
+    }
+    return parsed.toString();
+  }
+
+  return parsed.toString();
 }
 
 function guessExtFromMime(mime?: string): string {
@@ -126,11 +298,12 @@ async function materializePayloadToCache(
       return { uri: payload.dataUrl, fileName, mimeType, isBase64: true, isTempFile: false };
     }
     if (/^https?:\/\//i.test(payload.dataUrl)) {
+      const safeUrl = validateSafeRemoteExportUrl(payload.dataUrl);
       if (!/\.[a-z0-9]{2,5}$/i.test(fileName)) {
         fileName += '.png';
       }
       const uri = `${cacheDir}${EXPORT_TEMP_PREFIX}${Date.now()}_${fileName}`;
-      const dl = await downloadFileWithTimeout(payload.dataUrl, uri, EXPORT_DOWNLOAD_TIMEOUT_MS);
+      const dl = await downloadFileWithTimeout(safeUrl, uri, EXPORT_DOWNLOAD_TIMEOUT_MS);
       return { uri: dl.uri, fileName, mimeType: mimeType || 'image/png', isBase64: true, isTempFile: true };
     }
   }
@@ -204,11 +377,18 @@ export async function sharePreviewPayload(payload: PreviewFilePayload, titleFall
     throw new Error('当前设备不支持系统分享面板');
   }
   const mat = await materializePayloadToCache(payload, titleFallback);
-  await Sharing.shareAsync(mat.uri, {
-    mimeType: mat.mimeType,
-    UTI: Platform.OS === 'ios' ? guessIosUtiFromMime(mat.mimeType, mat.fileName) : undefined,
-    dialogTitle: `分享 ${mat.fileName}`,
-  });
+  try {
+    await Sharing.shareAsync(mat.uri, {
+      mimeType: mat.mimeType,
+      UTI: Platform.OS === 'ios' ? guessIosUtiFromMime(mat.mimeType, mat.fileName) : undefined,
+      dialogTitle: `分享 ${mat.fileName}`,
+    });
+  } catch (err) {
+    if (mat.isTempFile) {
+      await FileSystem.deleteAsync(mat.uri, { idempotent: true }).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**
@@ -285,12 +465,12 @@ export async function savePreviewPayloadLocally(
     // startup preview cache sweep cleans up old sh_exp_* files asynchronously.
     const available = await Sharing.isAvailableAsync();
     if (available) {
-      preserveForShareSheet = true;
       await Sharing.shareAsync(mat.uri, {
         mimeType: mat.mimeType,
         UTI: Platform.OS === 'ios' ? guessIosUtiFromMime(mat.mimeType, mat.fileName) : undefined,
         dialogTitle: `保存 ${mat.fileName}`,
       });
+      preserveForShareSheet = true;
       return `请在系统面板选择「存储到文件」：${mat.fileName}`;
     }
 
