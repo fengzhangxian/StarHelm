@@ -314,6 +314,19 @@ func FetchYunxiaoDevOpsStatus(ctx context.Context, cfg domain.AppSettings, task 
 	if parsed.DeployEnv == "" && parsed.PipelineName != "" {
 		parsed.DeployEnv = devopsInferDeployEnv(parsed.PipelineName, parsed.Branch)
 	}
+	// Guard against false-positive pipeline attribution:
+	// When the task has NO explicit pipeline reference (ID/name/URL) AND no matched MR yet,
+	// a fuzzy-matched pipeline's latest run belongs to some earlier unrelated change — never display it as
+	// "pipeline passed / deployed" for this task.
+	hasExplicitPipeRef := strings.TrimSpace(refs.PipelineID) != "" || strings.TrimSpace(refs.PipelineName) != "" || strings.TrimSpace(refs.PipelineURL) != ""
+	if !hasExplicitPipeRef && strings.TrimSpace(parsed.MRID) == "" && (parsed.MRStatus == "" || parsed.MRStatus == "none") {
+		parsed.PipelineID = ""
+		parsed.PipelineName = ""
+		parsed.PipelineStatus = "none"
+		parsed.PipelineURL = ""
+		parsed.DeployEnv = ""
+		parsed.FailureLogTail = ""
+	}
 	parsed.CheckedAt = time.Now().UTC()
 	if len(partialErrs) > 0 {
 		parsed.Error = strings.Join(partialErrs, "; ")
@@ -865,6 +878,15 @@ func devopsMatchPipeline(raw, branch, repoName string, hints []string) (pipeline
 	}
 	allHints = append(allHints, hints...)
 	normBranch := strings.ToLower(devopsNormalizeBranch(branch))
+	explicitProdHint := devopsInferDeployEnv(branch) == "prod"
+	if !explicitProdHint {
+		for _, h := range allHints {
+			if devopsInferDeployEnv(h) == "prod" {
+				explicitProdHint = true
+				break
+			}
+		}
+	}
 
 	bestScore := -1
 	for _, m := range objs {
@@ -876,6 +898,21 @@ func devopsMatchPipeline(raw, branch, repoName string, hints []string) (pipeline
 			continue
 		}
 		lowName := strings.ToLower(name)
+		candEnv := strings.TrimSpace(env)
+		if candEnv == "" {
+			candEnv = devopsInferDeployEnv(name, branch)
+		}
+		// Never fuzzy-match a production release pipeline unless the caller explicitly referenced a prod pipeline/branch.
+		exactHintMatch := false
+		for _, h := range allHints {
+			if strings.EqualFold(strings.TrimSpace(h), strings.TrimSpace(name)) {
+				exactHintMatch = true
+				break
+			}
+		}
+		if strings.EqualFold(candEnv, "prod") && !explicitProdHint && !exactHintMatch {
+			continue
+		}
 		score := 0
 		for idx, h := range allHints {
 			lh := strings.ToLower(strings.TrimSpace(h))
@@ -906,19 +943,25 @@ func devopsMatchPipeline(raw, branch, repoName string, hints []string) (pipeline
 				}
 			}
 		}
-		if normBranch != "" && !devopsIsGenericBranch(normBranch) && strings.Contains(lowName, normBranch) {
-			score += 30
+		if score > 0 {
+			if normBranch != "" && !devopsIsGenericBranch(normBranch) && strings.Contains(lowName, normBranch) {
+				score += 30
+			}
+			if !explicitProdHint {
+				switch strings.ToLower(candEnv) {
+				case "test", "dev":
+					score += 12
+				case "pre", "staging":
+					score += 6
+				}
+			}
 		}
 		if score > bestScore {
 			bestScore = score
 			pipelineID = id
 			pipelineName = name
 			pipelineURL = urlStr
-			if env != "" {
-				deployEnv = env
-			} else {
-				deployEnv = devopsInferDeployEnv(name, branch)
-			}
+			deployEnv = candEnv
 		}
 	}
 	if bestScore <= 0 && len(allHints) > 0 {

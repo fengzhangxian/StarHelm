@@ -187,18 +187,37 @@ func devopsDetectTaskBranch(ctx context.Context, t *domain.Task) string {
 	if t == nil {
 		return ""
 	}
-	dirs := []string{t.WorkspacePath, t.RepoPath}
-	for _, r := range gitOpsDiscoverTaskRepos(ctx, t) {
-		dirs = append(dirs, r.Dir)
+	// 1. Direct git repo on WorkspacePath / RepoPath takes top priority.
+	directBranch := devopsDetectGitBranch(ctx, t.WorkspacePath, t.RepoPath)
+	if directBranch != "" && !gitOpsIsGenericBranchName(directBranch) {
+		return directBranch
 	}
-	localBranch := devopsDetectGitBranch(ctx, dirs...)
-	if localBranch != "" && !gitOpsIsGenericBranchName(localBranch) {
-		return localBranch
-	}
+	// 2. For multi-repo parent workspaces (where WorkspacePath itself is not a git repo),
+	// prefer explicit branch hints from the task itself BEFORE scanning child repos,
+	// and only inspect child repos touched by task.Files so an unrelated sibling repo (e.g. docs/)
+	// checked out on a stale branch never hijacks this task's branch.
 	if hinted := sources.ExtractDevOpsBranchHint(*t); hinted != "" {
 		return hinted
 	}
-	return localBranch
+	touchedRepos := map[string]bool{}
+	for _, f := range t.Files {
+		norm := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(f.Path), "\\", "/"), "./")
+		if idx := strings.IndexByte(norm, '/'); idx > 0 {
+			touchedRepos[strings.ToLower(norm[:idx])] = true
+		}
+	}
+	if len(touchedRepos) > 0 {
+		var dirs []string
+		for _, r := range gitOpsDiscoverTaskRepos(ctx, t) {
+			if touchedRepos[strings.ToLower(strings.TrimSpace(r.Name))] {
+				dirs = append(dirs, r.Dir)
+			}
+		}
+		if b := devopsDetectGitBranch(ctx, dirs...); b != "" && !gitOpsIsGenericBranchName(b) {
+			return b
+		}
+	}
+	return directBranch
 }
 
 func devopsDetectGitBranch(ctx context.Context, dirs ...string) string {

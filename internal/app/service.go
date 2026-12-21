@@ -83,6 +83,8 @@ type Service struct {
 	remoteScreenPersistState map[string]*remoteScreenPersistEntry
 	remoteScreenFetchCounter atomic.Uint64
 	remoteScreenPersistWG    sync.WaitGroup
+	remoteChatHintMu         sync.Mutex
+	remoteChatActiveHints    map[string]remoteChatActiveHint
 	shutdownCtx              context.Context
 }
 
@@ -710,6 +712,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			"launchedInstaller": res.InstallerPath != "",
 			"snapshot":          snap,
 		}, nil
+
+	case "listSystemFonts":
+		return map[string]any{"fonts": listSystemFonts()}, nil
 
 	case "saveSettings":
 		var incoming domain.AppSettings
@@ -3586,6 +3591,48 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"ok": true}, nil
 
+	case "copyImage":
+		var p struct {
+			DataURL   string `json:"dataUrl"`
+			LocalPath string `json:"localPath"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		var imgBytes []byte
+		if du := strings.TrimSpace(p.DataURL); strings.HasPrefix(strings.ToLower(du), "data:") {
+			if comma := strings.IndexByte(du, ','); comma > 0 {
+				decoded, decErr := base64.StdEncoding.DecodeString(du[comma+1:])
+				if decErr != nil {
+					return nil, fmt.Errorf("图片数据解码失败: %w", decErr)
+				}
+				imgBytes = decoded
+			}
+		}
+		if len(imgBytes) == 0 && strings.TrimSpace(p.LocalPath) != "" {
+			lp := filepath.Clean(strings.TrimSpace(p.LocalPath))
+			const maxClipImgBytes = 50 * 1024 * 1024
+			fi, statErr := os.Stat(lp)
+			if statErr != nil || fi.IsDir() {
+				return nil, errors.New("本地图片文件不存在")
+			}
+			if fi.Size() > maxClipImgBytes {
+				return nil, errors.New("图片超过 50MB 复制上限")
+			}
+			b, readErr := os.ReadFile(lp)
+			if readErr != nil {
+				return nil, readErr
+			}
+			imgBytes = b
+		}
+		if len(imgBytes) == 0 {
+			return nil, errors.New("未提供可复制的图片数据")
+		}
+		if err := desktop.CopyImageToClipboard(imgBytes); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+
 	case "readClipboardText":
 		text, err := desktop.ReadClipboardText()
 		if err != nil {
@@ -3718,7 +3765,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		return map[string]bool{"ok": true, "cancelled": s.sched.CancelAutomationDraft(p.RequestID)}, nil
 
 	case "listChatSessions":
-		return s.sched.ListChatSessions(ctx)
+		sessions, err := s.sched.ListChatSessions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return s.overlayRemoteChatSessionList(ctx, sessions), nil
 
 	case "getChatSession":
 		var p struct {
@@ -3727,26 +3778,63 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
 		}
-		return s.sched.GetChatSession(ctx, p.ID)
+		det, err := s.sched.GetChatSession(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		return s.overlayRemoteChatSessionDetail(ctx, det), nil
 
 	case "createChatSession":
 		var p struct {
 			Title               string           `json:"title"`
 			RepoPath            string           `json:"repoPath"`
+			RepoCanonicalID     string           `json:"repoCanonicalId"`
 			StationID           domain.StationID `json:"stationId"`
+			TargetHostID        string           `json:"targetHostId"`
 			IncludeWorkspaceCtx *bool            `json:"includeWorkspaceCtx"`
 		}
 		if len(raw) > 0 {
 			_ = json.Unmarshal(raw, &p)
 		}
-		return s.sched.CreateChatSession(ctx, p.Title, p.RepoPath, p.StationID, p.IncludeWorkspaceCtx)
+		return s.sched.CreateChatSessionWithOptions(ctx, scheduler.CreateChatSessionOptions{
+			Title:               p.Title,
+			RepoPath:            p.RepoPath,
+			RepoCanonicalID:     p.RepoCanonicalID,
+			StationID:           p.StationID,
+			TargetHostID:        p.TargetHostID,
+			IncludeWorkspaceCtx: p.IncludeWorkspaceCtx,
+		})
 
 	case "updateChatSession":
 		var patch scheduler.ChatSessionPatch
 		if err := json.Unmarshal(raw, &patch); err != nil || strings.TrimSpace(patch.ID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
 		}
+		if patch.TargetHostID != nil {
+			rawHost := strings.TrimSpace(*patch.TargetHostID)
+			if rawHost != "" {
+				resolvedID, _, isSelf := s.resolveTargetHostIdentity(ctx, rawHost)
+				if isSelf {
+					empty := ""
+					patch.TargetHostID = &empty
+				} else if resolvedID != "" {
+					patch.TargetHostID = &resolvedID
+				}
+			}
+		}
 		return s.sched.UpdateChatSession(ctx, patch)
+
+	case "generateChatTitle":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("会话 ID 不能为空")
+		}
+		if res, routed, rErr := s.routeRemoteChatTurnAction(ctx, p.ID, "peer.generateChatTitle", map[string]any{"id": p.ID}, false, false); routed && rErr == nil {
+			return res, nil
+		}
+		return s.sched.GenerateChatSessionTitle(ctx, p.ID)
 
 	case "deleteChatSession":
 		var p struct {
@@ -3754,6 +3842,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
+		}
+		if remoteHostID, _, localSess, isRemote := s.resolveChatRemoteTarget(ctx, p.ID, "", true); isRemote && localSess != nil {
+			if strings.TrimSpace(localSess.ActiveHostID) != "" || s.getRemoteChatActiveHint(p.ID) != "" {
+				_, _ = s.callRemoteOwnerAction(ctx, remoteHostID, "peer.stopChatTurn", map[string]any{
+					"sessionId":      localSess.ID,
+					"sessionSyncKey": strings.TrimSpace(localSess.SyncKey),
+				}, 5*time.Second)
+			}
+			s.setRemoteChatActiveHint(p.ID, "")
 		}
 		if err := s.sched.DeleteChatSession(ctx, p.ID); err != nil {
 			return nil, err
@@ -3765,6 +3862,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
+		if res, routed, err := s.routeRemoteSendChatMessage(ctx, req); routed {
+			return res, err
+		}
 		return s.sched.SendChatMessage(ctx, req)
 
 	case "stopChatTurn":
@@ -3774,25 +3874,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
 		}
-		if !connect.IsIncomingPeerRPC(ctx) && s.store != nil {
-			if sess, sErr := s.store.GetChatSession(ctx, p.SessionID); sErr == nil && sess != nil {
-				activeHost := strings.TrimSpace(sess.ActiveHostID)
-				selfHost := s.currentSelfHostID(ctx)
-				if activeHost != "" && selfHost != "" && !strings.EqualFold(activeHost, selfHost) {
-					resp, rErr := s.callRemoteOwnerAction(ctx, activeHost, "peer.stopChatTurn", map[string]any{
-						"sessionId":      sess.ID,
-						"sessionSyncKey": strings.TrimSpace(sess.SyncKey),
-					}, 10*time.Second)
-					if rErr == nil && resp.OK {
-						stopped := true
-						if mp, ok := resp.Data.(map[string]any); ok {
-							if sv, ok := mp["stopped"].(bool); ok {
-								stopped = sv
-							}
-						}
-						return map[string]any{"ok": true, "stopped": stopped, "remoteHostId": activeHost}, nil
+		if remoteHostID, _, localSess, isRemote := s.resolveChatRemoteTarget(ctx, p.SessionID, "", true); isRemote && localSess != nil {
+			resp, rErr := s.callRemoteOwnerAction(ctx, remoteHostID, "peer.stopChatTurn", map[string]any{
+				"sessionId":      localSess.ID,
+				"sessionSyncKey": strings.TrimSpace(localSess.SyncKey),
+			}, 10*time.Second)
+			s.setRemoteChatActiveHint(p.SessionID, "")
+			if rErr == nil && resp.OK {
+				stopped := true
+				if mp, ok := resp.Data.(map[string]any); ok {
+					if sv, ok := mp["stopped"].(bool); ok {
+						stopped = sv
 					}
 				}
+				return map[string]any{"ok": true, "stopped": stopped, "remoteHostId": remoteHostID}, nil
 			}
 		}
 		return map[string]bool{"ok": true, "stopped": s.sched.StopChatTurn(p.SessionID)}, nil
@@ -3805,6 +3900,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
 		}
+		if res, routed, err := s.routeRemoteChatTurnAction(ctx, p.SessionID, "peer.regenerateChatMessage", map[string]any{
+			"messageId": p.MessageID,
+		}, false, true); routed {
+			return res, err
+		}
 		return s.sched.RegenerateChatMessage(ctx, p.SessionID, p.MessageID)
 
 	case "editAndResendChatMessage":
@@ -3815,6 +3915,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.MessageID) == "" {
 			return nil, errors.New("会话 ID 和消息 ID 不能为空")
+		}
+		if res, routed, err := s.routeRemoteChatTurnAction(ctx, p.SessionID, "peer.editAndResendChatMessage", map[string]any{
+			"messageId": p.MessageID,
+			"content":   p.Content,
+		}, false, true); routed {
+			return res, err
 		}
 		return s.sched.EditAndResendChatMessage(ctx, p.SessionID, p.MessageID, p.Content)
 
@@ -3827,6 +3933,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.QueuedID) == "" {
 			return nil, errors.New("会话 ID 和排队消息 ID 不能为空")
 		}
+		if res, routed, err := s.routeRemoteChatTurnAction(ctx, p.SessionID, "peer.updateChatQueuedMessage", map[string]any{
+			"queuedId": p.QueuedID,
+			"content":  p.Content,
+		}, true, false); routed && err == nil {
+			return res, nil
+		}
 		return s.sched.UpdateChatQueuedMessage(ctx, p.SessionID, p.QueuedID, p.Content)
 
 	case "removeChatQueuedMessage":
@@ -3836,6 +3948,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.QueuedID) == "" {
 			return nil, errors.New("会话 ID 和排队消息 ID 不能为空")
+		}
+		if res, routed, err := s.routeRemoteChatTurnAction(ctx, p.SessionID, "peer.removeChatQueuedMessage", map[string]any{
+			"queuedId": p.QueuedID,
+		}, true, false); routed && err == nil {
+			return res, nil
 		}
 		return s.sched.RemoveChatQueuedMessage(ctx, p.SessionID, p.QueuedID)
 
@@ -3847,6 +3964,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
 		}
+		if res, routed, err := s.routeRemoteChatTurnAction(ctx, p.SessionID, "peer.reorderChatQueuedMessages", map[string]any{
+			"orderedIds": p.OrderedIDs,
+		}, true, false); routed && err == nil {
+			return res, nil
+		}
 		return s.sched.ReorderChatQueuedMessages(ctx, p.SessionID, p.OrderedIDs)
 
 	case "clearChatQueuedMessages":
@@ -3855,6 +3977,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 			return nil, errors.New("会话 ID 不能为空")
+		}
+		if res, routed, err := s.routeRemoteChatTurnAction(ctx, p.SessionID, "peer.clearChatQueuedMessages", nil, true, false); routed && err == nil {
+			return res, nil
 		}
 		return s.sched.ClearChatQueuedMessages(ctx, p.SessionID)
 
@@ -3865,6 +3990,11 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.QueuedID) == "" {
 			return nil, errors.New("会话 ID 和排队消息 ID 不能为空")
+		}
+		if res, routed, err := s.routeRemoteChatTurnAction(ctx, p.SessionID, "peer.sendChatQueuedMessageNow", map[string]any{
+			"queuedId": p.QueuedID,
+		}, true, true); routed {
+			return res, err
 		}
 		return s.sched.SendChatQueuedMessageNow(ctx, p.SessionID, p.QueuedID)
 
@@ -5716,6 +5846,26 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return resp.Data, nil
 		}
 		return s.sched.AdviseCheckpoint(ctx, p.TaskID, useAI)
+
+	case "markReviewFindingsSent":
+		var p struct {
+			TaskID     string   `json:"taskId"`
+			FindingIDs []string `json:"findingIds"`
+			Indices    []int    `json:"indices"`
+			Lean       bool     `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		tk, err := s.sched.MarkReviewFindingsSent(ctx, p.TaskID, p.FindingIDs, p.Indices)
+		if err != nil {
+			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": tk}, nil
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": tk, "snapshot": snap}, nil
 
 	case "runCrossReview":
 		var p struct {

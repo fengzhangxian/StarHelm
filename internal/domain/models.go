@@ -596,8 +596,12 @@ type AppSettings struct {
 	ThemeID       string `json:"themeId"`
 	ColorMode     string `json:"colorMode"` // dark | light | system
 	CustomAccent  string `json:"customAccent,omitempty"`
-	FontPreset    string `json:"fontPreset,omitempty"` // modern | yahei | serif | mono
-	FontScale     int    `json:"fontScale,omitempty"`  // 92 | 100 | 108 | 116
+	FontPreset    string `json:"fontPreset,omitempty"`   // modern | yahei | serif | mono
+	FontUI        string `json:"fontUI,omitempty"`       // Custom UI chrome font family (empty = follow preset)
+	FontProse     string `json:"fontProse,omitempty"`    // Custom Markdown / document prose font family
+	FontTerminal  string `json:"fontTerminal,omitempty"` // Custom live terminal prose font family
+	FontCode      string `json:"fontCode,omitempty"`     // Custom code block / inline code / log font family
+	FontScale     int    `json:"fontScale,omitempty"`    // 92 | 100 | 108 | 116
 	GlassEnabled  bool   `json:"glassEnabled"`
 	GlassOpacity  int    `json:"glassOpacity"` // 0..100
 	BlurStrength  string `json:"blurStrength"` // off | soft | standard | rich
@@ -1510,14 +1514,18 @@ type ChatSession struct {
 	ID                  string              `json:"id"`
 	SyncKey             string              `json:"syncKey,omitempty"`
 	Title               string              `json:"title"`
+	TitleCustomized     bool                `json:"titleCustomized,omitempty"`
 	Pinned              bool                `json:"pinned,omitempty"`
 	StationID           StationID           `json:"stationId,omitempty"` // "" = auto
 	SubAgent            string              `json:"subAgent,omitempty"`
 	Model               string              `json:"model,omitempty"`
 	Effort              string              `json:"effort,omitempty"`
-	RepoPath            string              `json:"repoPath,omitempty"` // optional read-only local repo
+	RepoPath            string              `json:"repoPath,omitempty"` // optional local repo
 	RepoCanonicalID     string              `json:"repoCanonicalId,omitempty"`
+	TargetHostID        string              `json:"targetHostId,omitempty"` // preferred execution host ("" = local/default)
 	ActiveHostID        string              `json:"activeHostId,omitempty"`
+	NativeSessionID     string              `json:"nativeSessionId,omitempty"` // underlying CLI conversation/session UUID for native resume
+	NativeEngine        string              `json:"nativeEngine,omitempty"`    // canonical station key owning NativeSessionID (e.g. "agy", "claude")
 	IncludeWorkspaceCtx bool                `json:"includeWorkspaceCtx"`
 	LastPreview         string              `json:"lastPreview,omitempty"`
 	MessageCount        int                 `json:"messageCount,omitempty"`
@@ -1535,13 +1543,15 @@ type ChatSessionDetail struct {
 	Running         bool          `json:"running,omitempty"`
 	RemoteRunning   bool          `json:"remoteRunning,omitempty"`
 	ActiveHostID    string        `json:"activeHostId,omitempty"`
-	StreamingText   string        `json:"streamingText,omitempty"`
-	StreamingEngine string        `json:"streamingEngine,omitempty"`
+	StreamingText     string        `json:"streamingText,omitempty"`
+	StreamingEngine   string        `json:"streamingEngine,omitempty"`
+	StreamingActivity string        `json:"streamingActivity,omitempty"`
 }
 
 // SendChatMessageRequest submits a user message into a chat session (creating a session if sessionId is empty).
 type SendChatMessageRequest struct {
 	SessionID           string            `json:"sessionId,omitempty"`
+	SessionSyncKey      string            `json:"sessionSyncKey,omitempty"`
 	Content             string            `json:"content"`
 	Attachments         []AttachmentInput `json:"attachments,omitempty"`
 	Refs                []ChatReference   `json:"refs,omitempty"`
@@ -1550,6 +1560,8 @@ type SendChatMessageRequest struct {
 	Model               string            `json:"model,omitempty"`
 	Effort              string            `json:"effort,omitempty"`
 	RepoPath            string            `json:"repoPath,omitempty"`
+	RepoCanonicalID     string            `json:"repoCanonicalId,omitempty"`
+	TargetHostID        string            `json:"targetHostId,omitempty"`
 	IncludeWorkspaceCtx *bool             `json:"includeWorkspaceCtx,omitempty"`
 	QueueMode           string            `json:"queueMode,omitempty"` // "" | "now" | "queue"
 	RequestID           string            `json:"requestId,omitempty"`
@@ -1568,6 +1580,7 @@ type AttachmentInput struct {
 	Name       string `json:"name"`
 	MimeType   string `json:"mimeType"`
 	DataBase64 string `json:"dataBase64"`
+	BlobSHA256 string `json:"blobSha256,omitempty"`
 }
 
 // IncomingTasksPayload notifies the UI of newly arrived tasks after startup sync.
@@ -1735,14 +1748,15 @@ type RollbackResult struct {
 
 // ReviewFinding is an individual issue surfaced by independent cross-review (#20).
 type ReviewFinding struct {
-	ID         string `json:"id"`
-	Severity   string `json:"severity"` // high | medium | low
-	File       string `json:"file,omitempty"`
-	Line       int    `json:"line,omitempty"`
-	Title      string `json:"title"`
-	Detail     string `json:"detail"`
-	Suggestion string `json:"suggestion,omitempty"`
-	Resolved   bool   `json:"resolved,omitempty"`
+	ID         string     `json:"id"`
+	Severity   string     `json:"severity"` // high | medium | low
+	File       string     `json:"file,omitempty"`
+	Line       int        `json:"line,omitempty"`
+	Title      string     `json:"title"`
+	Detail     string     `json:"detail"`
+	Suggestion string     `json:"suggestion,omitempty"`
+	Resolved   bool       `json:"resolved,omitempty"`
+	SentAt     *time.Time `json:"sentAt,omitempty"`
 }
 
 // ReviewChecklistItem maps a requirement point to changed files and verification evidence (#12).

@@ -3,8 +3,15 @@
 package desktop
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"net/url"
 	"os"
 	"os/exec"
@@ -18,6 +25,8 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 	"golang.org/x/sys/windows/registry"
 
 	"starhelm/internal/domain"
@@ -33,8 +42,9 @@ var (
 	procEmptyClipboard             = user32Clip.NewProc("EmptyClipboard")
 	procSetClipboard               = user32Clip.NewProc("SetClipboardData")
 	procGetClipboardData           = user32Clip.NewProc("GetClipboardData")
-	procIsClipboardFormatAvailable = user32Clip.NewProc("IsClipboardFormatAvailable")
-	procGlobalAlloc                = kernel32Clip.NewProc("GlobalAlloc")
+	procIsClipboardFormatAvailable  = user32Clip.NewProc("IsClipboardFormatAvailable")
+	procRegisterClipboardFormatW    = user32Clip.NewProc("RegisterClipboardFormatW")
+	procGlobalAlloc                 = kernel32Clip.NewProc("GlobalAlloc")
 	procGlobalLock                 = kernel32Clip.NewProc("GlobalLock")
 	procGlobalUnlock               = kernel32Clip.NewProc("GlobalUnlock")
 	procGlobalFree                 = kernel32Clip.NewProc("GlobalFree")
@@ -43,9 +53,115 @@ var (
 )
 
 const (
+	cfDIB         = 8
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
 )
+
+// CopyImageToClipboard decodes any supported raster image (PNG/JPEG/GIF/WebP/BMP) and writes both
+// Windows CF_DIB (for universal paste into WeChat/DingTalk/browsers/apps) and PNG (for alpha fidelity)
+// directly into the Windows system clipboard with zero subprocesses.
+func CopyImageToClipboard(rawBytes []byte) error {
+	if len(rawBytes) == 0 {
+		return errors.New("图片内容为空")
+	}
+	img, _, err := image.Decode(bytes.NewReader(rawBytes))
+	if err != nil {
+		return fmt.Errorf("无法解析图片格式: %w", err)
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return errors.New("图片尺寸无效")
+	}
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(rgba, rgba.Bounds(), img, bounds.Min, draw.Src)
+
+	// Build 40-byte BITMAPINFOHEADER + bottom-up 32bpp BGRA pixel buffer for CF_DIB.
+	const hdrSize = 40
+	pixSize := w * h * 4
+	dib := make([]byte, hdrSize+pixSize)
+	binary.LittleEndian.PutUint32(dib[0:4], hdrSize)
+	binary.LittleEndian.PutUint32(dib[4:8], uint32(w))
+	binary.LittleEndian.PutUint32(dib[8:12], uint32(h)) // positive height = bottom-up DIB
+	binary.LittleEndian.PutUint16(dib[12:14], 1)       // planes
+	binary.LittleEndian.PutUint16(dib[14:16], 32)      // bitCount (BGRA)
+	binary.LittleEndian.PutUint32(dib[16:20], 0)       // BI_RGB
+	binary.LittleEndian.PutUint32(dib[20:24], uint32(pixSize))
+	for y := 0; y < h; y++ {
+		srcRow := y * rgba.Stride
+		dstRow := hdrSize + (h-1-y)*w*4
+		for x := 0; x < w; x++ {
+			sp := srcRow + x*4
+			dp := dstRow + x*4
+			dib[dp+0] = rgba.Pix[sp+2] // B
+			dib[dp+1] = rgba.Pix[sp+1] // G
+			dib[dp+2] = rgba.Pix[sp+0] // R
+			dib[dp+3] = rgba.Pix[sp+3] // A
+		}
+	}
+
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, rgba)
+	pngBytes := pngBuf.Bytes()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	clipboardMu.Lock()
+	defer clipboardMu.Unlock()
+
+	var r uintptr
+	var openErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		r, _, openErr = procOpenClipboard.Call(0)
+		if r != 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if r == 0 {
+		return errors.New("无法打开系统剪贴板: " + openErr.Error())
+	}
+	defer procCloseClipboard.Call()
+
+	procEmptyClipboard.Call()
+
+	writeFormat := func(formatID uintptr, data []byte) error {
+		if len(data) == 0 {
+			return nil
+		}
+		hMem, _, allocErr := procGlobalAlloc.Call(gmemMoveable, uintptr(len(data)))
+		if hMem == 0 {
+			return errors.New("剪贴板内存分配失败: " + allocErr.Error())
+		}
+		ptr, _, lockErr := procGlobalLock.Call(hMem)
+		if ptr == 0 {
+			procGlobalFree.Call(hMem)
+			return errors.New("剪贴板内存锁定失败: " + lockErr.Error())
+		}
+		procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+		procGlobalUnlock.Call(hMem)
+		res, _, setErr := procSetClipboard.Call(formatID, hMem)
+		if res == 0 {
+			procGlobalFree.Call(hMem)
+			return errors.New("写入系统剪贴板失败: " + setErr.Error())
+		}
+		return nil
+	}
+
+	if err := writeFormat(cfDIB, dib); err != nil {
+		return err
+	}
+	if len(pngBytes) > 0 {
+		if pngFmtName, err := syscall.UTF16PtrFromString("PNG"); err == nil {
+			if pngFmtID, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(pngFmtName))); pngFmtID != 0 {
+				_ = writeFormat(pngFmtID, pngBytes)
+			}
+		}
+	}
+	return nil
+}
 
 // CopyTextToClipboard writes UTF-16 text directly into the Windows system clipboard without spawning any subprocess.
 func CopyTextToClipboard(text string) error {

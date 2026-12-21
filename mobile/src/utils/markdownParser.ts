@@ -167,6 +167,63 @@ function lruSet<V>(cache: Map<string, V>, key: string, value: V, maxSize: number
   cache.set(key, value);
 }
 
+const MOBILE_DOC_FENCE_LANGS = new Set(['markdown', 'md', 'mdx', 'rmd', 'text', 'txt', 'plain', 'plaintext']);
+
+interface ParsedFenceOpen {
+  indent: number;
+  ch: string;
+  len: number;
+  lang: string;
+}
+
+interface ParsedFenceClose {
+  indent: number;
+  ch: string;
+  len: number;
+}
+
+function leadingFenceIndent(s: string): number {
+  let w = 0;
+  for (let k = 0; k < s.length; k++) {
+    const c = s.charCodeAt(k);
+    if (c === 32) w++;
+    else if (c === 9) w += 4;
+    else break;
+  }
+  return w;
+}
+
+function parseMobileFenceOpen(ln: string): ParsedFenceOpen | null {
+  const m = ln.match(/^(\s*)(`{3,}|~{3,})([^`~]*)$/);
+  if (!m) return null;
+  const lang = m[3].trim().split(/\s+/)[0].replace(/[^a-zA-Z0-9_+#.-]/g, '');
+  return { indent: leadingFenceIndent(m[1]), ch: m[2][0], len: m[2].length, lang };
+}
+
+function parseMobileFenceClose(ln: string): ParsedFenceClose | null {
+  const m = ln.match(/^([ \t]*)(`{3,}|~{3,})[ \t]*$/);
+  if (!m) return null;
+  return { indent: leadingFenceIndent(m[1]), ch: m[2][0], len: m[2].length };
+}
+
+function hasMobileNetFenceClosers(lines: string[], startIdx: number, ch: string, minLen: number, need: number): boolean {
+  if (need <= 0) return true;
+  let bal = 0;
+  for (let k = startIdx; k < lines.length; k++) {
+    const cm = parseMobileFenceClose(lines[k]);
+    if (cm) {
+      if (cm.ch === ch && cm.len >= minLen) {
+        bal++;
+        if (bal >= need) return true;
+      }
+      continue;
+    }
+    const om = parseMobileFenceOpen(lines[k]);
+    if (om && om.lang && om.ch === ch && om.len >= minLen) bal--;
+  }
+  return false;
+}
+
 export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
   const cacheKey = String(raw || '');
   if (cacheKey.length <= MAX_PARSER_CACHE_INPUT_LEN) {
@@ -199,21 +256,53 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
       continue;
     }
 
-    // Fenced code block (``` or ```` or ~~~)
-    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})([^`~]*)$/);
-    if (fenceMatch) {
-      const fenceChar = fenceMatch[1][0];
-      const fenceLen = fenceMatch[1].length;
-      const lang = fenceMatch[2].trim().split(/\s+/)[0].replace(/[^a-zA-Z0-9_+#.-]/g, '');
-      const closeRe = new RegExp(`^${fenceChar === '~' ? '~' : '`'}{${fenceLen},}\\s*$`);
+    // Fenced code block (``` or ```` or ~~~), supporting nested same-length fences inside ```markdown / indented blocks
+    const fenceOpen = parseMobileFenceOpen(line);
+    if (fenceOpen) {
+      const fenceChar = fenceOpen.ch;
+      const fenceLen = fenceOpen.len;
+      const lang = fenceOpen.lang;
+      const isDoc = MOBILE_DOC_FENCE_LANGS.has(lang.toLowerCase());
+      const nested: { ch: string; len: number; indent: number }[] = [];
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !closeRe.test(lines[i].trim())) {
-        codeLines.push(lines[i]);
+      while (i < lines.length) {
+        const curLn = lines[i];
+        const cm = parseMobileFenceClose(curLn);
+        if (cm && cm.ch === fenceChar && cm.len >= fenceLen) {
+          if (nested.length > 0) {
+            const top = nested[nested.length - 1];
+            if (cm.ch === top.ch && cm.len >= top.len && hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, nested.length)) {
+              nested.pop();
+              codeLines.push(curLn);
+              i++;
+              continue;
+            }
+            i++;
+            break;
+          }
+          if (cm.indent > fenceOpen.indent && hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, 2)) {
+            nested.push({ ch: cm.ch, len: cm.len, indent: cm.indent });
+            codeLines.push(curLn);
+            i++;
+            continue;
+          }
+          i++;
+          break;
+        }
+        const om = parseMobileFenceOpen(curLn);
+        if (om && om.lang && om.ch === fenceChar && om.len >= fenceLen && (isDoc || om.indent > fenceOpen.indent)) {
+          if (hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, nested.length + 2)) {
+            nested.push({ ch: om.ch, len: om.len, indent: om.indent });
+          }
+        }
+        codeLines.push(curLn);
         i++;
       }
-      if (i < lines.length) i++;
-      blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
+      const hasNonBlankCode = codeLines.some(l => l.trim() !== '');
+      if (lang || hasNonBlankCode) {
+        blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
+      }
       continue;
     }
 
@@ -1065,6 +1154,9 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
   let inFence = false;
   let fenceChar = '';
   let fenceLen = 0;
+  let fenceIndent = 0;
+  let fenceIsDoc = false;
+  const fenceNested: { ch: string; len: number; indent: number }[] = [];
 
   const flushMd = () => {
     const joined = mdBuf.join('\n').trim();
@@ -1083,20 +1175,42 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
 
     if (inFence) {
       mdBuf.push(ln);
-      const closeRe = new RegExp(`^${fenceChar === '~' ? '~' : '`'}{${fenceLen},}\\s*$`);
-      if (closeRe.test(tr)) {
-        inFence = false;
+      const cm = parseMobileFenceClose(ln);
+      if (cm && cm.ch === fenceChar && cm.len >= fenceLen) {
+        if (fenceNested.length > 0) {
+          const top = fenceNested[fenceNested.length - 1];
+          if (cm.ch === top.ch && cm.len >= top.len && hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, fenceNested.length)) {
+            fenceNested.pop();
+          } else {
+            inFence = false;
+            fenceNested.length = 0;
+          }
+        } else if (cm.indent > fenceIndent && hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, 2)) {
+          fenceNested.push({ ch: cm.ch, len: cm.len, indent: cm.indent });
+        } else {
+          inFence = false;
+        }
+        continue;
+      }
+      const om = parseMobileFenceOpen(ln);
+      if (om && om.lang && om.ch === fenceChar && om.len >= fenceLen && (fenceIsDoc || om.indent > fenceIndent)) {
+        if (hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, fenceNested.length + 2)) {
+          fenceNested.push({ ch: om.ch, len: om.len, indent: om.indent });
+        }
       }
       continue;
     }
 
     // Fenced code block opening -> stays inside markdown segment
-    const fm = tr.match(/^(`{3,}|~{3,})/);
+    const fm = parseMobileFenceOpen(ln);
     if (fm) {
       flushDiff();
       inFence = true;
-      fenceChar = fm[1][0];
-      fenceLen = fm[1].length;
+      fenceChar = fm.ch;
+      fenceLen = fm.len;
+      fenceIndent = fm.indent;
+      fenceIsDoc = MOBILE_DOC_FENCE_LANGS.has(fm.lang.toLowerCase());
+      fenceNested.length = 0;
       mdBuf.push(ln);
       continue;
     }

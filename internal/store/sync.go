@@ -3715,6 +3715,9 @@ func (s *Store) recordChatSessionOpTx(ctx context.Context, tx *sql.Tx, sess doma
 	clean := sess
 	clean.RepoPath = ""
 	clean.Running = false
+	clean.RemoteRunning = false
+	clean.NativeSessionID = ""
+	clean.NativeEngine = ""
 	clean.QueuedMessages = sanitizeChatQueuedMessagesForSync(sess.QueuedMessages)
 	hlc := nextHLC()
 	op := domain.SyncOp{
@@ -7557,13 +7560,28 @@ func (s *Store) applyRemoteChatOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 		}
 		sess.SyncKey = syncKey
 		sess.Running = false
+		sess.RemoteRunning = false
+		sess.NativeSessionID = ""
+		sess.NativeEngine = ""
 		sess.QueuedMessages = sanitizeChatQueuedMessagesForSync(sess.QueuedMessages)
 		var existingID, existingRaw string
 		if err := tx.QueryRowContext(ctx, `SELECT id, payload_json FROM chat_sessions WHERE sync_key = ?`, syncKey).Scan(&existingID, &existingRaw); err == nil && existingID != "" {
 			sess.ID = existingID
 			var prev domain.ChatSession
 			if json.Unmarshal([]byte(existingRaw), &prev) == nil {
-				sess.RepoPath = prev.RepoPath
+				if strings.EqualFold(strings.TrimSpace(prev.RepoCanonicalID), strings.TrimSpace(sess.RepoCanonicalID)) {
+					sess.RepoPath = prev.RepoPath
+				} else {
+					sess.RepoPath = ""
+				}
+				// Preserve host-local CLI resume handle only when execution engine/repo did not change.
+				if prev.StationID == sess.StationID &&
+					strings.TrimSpace(prev.SubAgent) == strings.TrimSpace(sess.SubAgent) &&
+					strings.TrimSpace(prev.Model) == strings.TrimSpace(sess.Model) &&
+					strings.EqualFold(strings.TrimSpace(prev.RepoCanonicalID), strings.TrimSpace(sess.RepoCanonicalID)) {
+					sess.NativeSessionID = prev.NativeSessionID
+					sess.NativeEngine = prev.NativeEngine
+				}
 			}
 		}
 		if sess.ID == "" {
@@ -9296,6 +9314,9 @@ ORDER BY updated_at DESC, run_id DESC`)
 			chatSyncByID[id] = sess.SyncKey
 			sess.RepoPath = ""
 			sess.Running = false
+			sess.RemoteRunning = false
+			sess.NativeSessionID = ""
+			sess.NativeEngine = ""
 			sess.QueuedMessages = sanitizeChatQueuedMessagesForSync(sess.QueuedMessages)
 			ts := sess.UpdatedAt
 			if ts.IsZero() {

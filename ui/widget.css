@@ -1744,8 +1744,16 @@ html[data-mode="light"] .w-md code { background: rgba(15, 23, 42, 0.08); color: 
 .w-md-code-wrap { margin: 8px 0; border-radius: 7px; overflow: hidden; border: 1px solid var(--w-divider); background: rgba(0, 0, 0, 0.34); }
 html[data-mode="light"] .w-md-code-wrap { background: rgba(15, 23, 42, 0.05); }
 .w-md-code-hd { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; font-size: 11px; color: var(--w-text-3); border-bottom: 1px solid var(--w-divider); }
+.w-md-code-acts { display: inline-flex; align-items: center; gap: 8px; }
+.w-md-preview-body { padding: 10px 12px; }
+.w-md-preview-body .w-md > :first-child { margin-top: 0; }
+.w-md-preview-body .w-md > :last-child { margin-bottom: 0; }
+.w-md-preview-src { display: none; }
+.w-md-preview-card.is-src .w-md-preview-body { display: none; }
+.w-md-preview-card.is-src .w-md-preview-src { display: block; }
 .w-md-copy-btn { border: none; background: transparent; color: var(--w-accent); font-size: 11px; cursor: pointer; }
 .w-md pre { margin: 0; padding: 9px 11px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
+.w-md pre.is-wrap { white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word; }
 .w-md pre code { padding: 0; background: transparent; color: var(--w-text-1); }
 .w-md-table-wrap { overflow-x: auto; margin: 8px 0; }
 .w-md-table { width: 100%; border-collapse: collapse; font-size: 12px; }

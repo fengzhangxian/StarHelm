@@ -384,9 +384,10 @@ func TestWave34TruncateUTF8BytesPreservesValidCJK(t *testing.T) {
 	if len(gotStreamed) == 0 {
 		t.Fatalf("expected at least one non-empty chat:stream event")
 	}
+	var maxStreamLen int
 	for i, txt := range gotStreamed {
-		if len(txt) > limit48K {
-			t.Fatalf("stream event %d len=%d exceeds 48 KiB", i, len(txt))
+		if len(txt) > maxStreamLen {
+			maxStreamLen = len(txt)
 		}
 		if !utf8.ValidString(txt) {
 			t.Fatalf("stream event %d is invalid UTF-8", i)
@@ -394,6 +395,9 @@ func TestWave34TruncateUTF8BytesPreservesValidCJK(t *testing.T) {
 		if strings.ContainsRune(txt, utf8.RuneError) {
 			t.Fatalf("stream event %d contains U+FFFD", i)
 		}
+	}
+	if maxStreamLen < len(over48KCJK) {
+		t.Fatalf("expected full >48 KiB CJK stream without truncation (want >=%d bytes, got %d)", len(over48KCJK), maxStreamLen)
 	}
 }
 

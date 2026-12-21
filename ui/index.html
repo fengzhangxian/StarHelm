@@ -958,6 +958,7 @@
           <button class="btn lb-tbtn" id="lbRotRight" title="顺时针旋转 90° (R)">↻</button>
           <button class="btn lb-tbtn" id="lbActual" title="1:1 原尺寸">1:1</button>
           <button class="btn lb-tbtn" id="lbReset" title="重置适应窗口 (0)">重置</button>
+          <button class="btn" id="lbCopyImg" style="height:26px;font-size:11.5px" title="复制图片 (Ctrl+C)">复制图片</button>
           <button class="btn" id="lbOpenLocal" style="display:none;height:26px;font-size:11.5px">用本地工具打开</button>
           <button class="btn" id="lbOpenDir" style="display:none;height:26px;font-size:11.5px">打开目录</button>
           <button class="icon-btn" id="closeLightbox" title="关闭 (Esc)" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
@@ -971,6 +972,7 @@
       </div>
       <div class="lb-thumbs no-modal-drag" id="lbThumbs" style="display:none" role="listbox" aria-label="图片列表"></div>
     </div>
+    <div class="lb-ctx-menu" id="lbContextMenu" role="menu" aria-label="图片操作菜单"></div>
   </div>
 
   <!-- Bottom-Right Incoming Task Notification Toast Host -->

@@ -1889,6 +1889,8 @@ func strFromAny(v any) string {
 }
 
 type streamTextCallbackKey struct{}
+type streamActivityCallbackKey struct{}
+type nativeSessionIDCallbackKey struct{}
 
 // WithStreamTextCallback attaches an optional live partial-text callback to ctx for SSE streaming callers.
 func WithStreamTextCallback(ctx context.Context, fn func(partial string)) context.Context {
@@ -1903,6 +1905,38 @@ func streamTextCallbackFromCtx(ctx context.Context) func(partial string) {
 		return nil
 	}
 	fn, _ := ctx.Value(streamTextCallbackKey{}).(func(string))
+	return fn
+}
+
+// WithStreamActivityCallback attaches an optional live tool/thinking activity callback to ctx.
+func WithStreamActivityCallback(ctx context.Context, fn func(activity string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamActivityCallbackKey{}, fn)
+}
+
+func streamActivityCallbackFromCtx(ctx context.Context) func(activity string) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(streamActivityCallbackKey{}).(func(string))
+	return fn
+}
+
+// WithNativeSessionIDCallback attaches an optional callback to capture the underlying CLI conversation/session ID.
+func WithNativeSessionIDCallback(ctx context.Context, fn func(sessionID string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, nativeSessionIDCallbackKey{}, fn)
+}
+
+func nativeSessionIDCallbackFromCtx(ctx context.Context) func(sessionID string) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(nativeSessionIDCallbackKey{}).(func(string))
 	return fn
 }
 

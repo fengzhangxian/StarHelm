@@ -1026,6 +1026,17 @@ func runCmdSplitOutputVisibleDesktop(ctx context.Context, dir, stdinText, exe st
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	baseEnv := os.Environ()
+	hasAgyDisable := false
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(strings.ToUpper(kv), "AGY_CLI_DISABLE_AUTO_UPDATE=") && strings.TrimSpace(kv[len("AGY_CLI_DISABLE_AUTO_UPDATE="):]) != "" {
+			hasAgyDisable = true
+			break
+		}
+	}
+	if !hasAgyDisable {
+		cmd.Env = append(baseEnv, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "DISABLE_AUTOUPDATER=1")
+	}
 	if stdinText != "" {
 		cmd.Stdin = strings.NewReader(stdinText)
 	}
@@ -2589,7 +2600,7 @@ func ReadOrcaTerminalFullScreenForTask(ctx context.Context, exePath, termID, tas
 	// If curScreen ALREADY starts with the CLI boot banner, nothing has scrolled off the top yet — NEVER prepend
 	// raw `--cursor` redraw fragments onto a fresh viewport (which would duplicate boot logos & partial prompts)!
 	if linesStartWithCLIBanner(strings.Split(curScreen, "\n")) {
-		return curScreen, summary, status, false, nil
+		return CleanOrcaStartupPreamble(curScreen), summary, status, false, nil
 	}
 	var streamLines []string
 	if tMeta.OldestCursor.Valid && tMeta.LatestCursor.Valid && tMeta.LatestCursor.Value > tMeta.OldestCursor.Value {
@@ -6061,6 +6072,9 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 						}
 						ssotCancel()
 					}
+					if !inPicker && initMainHash == "" {
+						initPayload = CleanOrcaStartupPreamble(initPayload)
+					}
 					lastScreen = fullScr
 					screenEmitMu.Lock()
 					lastEmittedScreen = initPayload
@@ -6201,7 +6215,8 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 			if !usedSSOT {
 				emitPayload = frame
 				if !inPicker {
-					fMain, _ := splitOrcaScreenFooter(strings.Split(frame, "\n"))
+					emitPayload = CleanOrcaStartupPreamble(frame)
+					fMain, _ := splitOrcaScreenFooter(strings.Split(emitPayload, "\n"))
 					if linesStartWithCLIBanner(fMain) {
 						replaceScreen = true
 					}
@@ -8747,41 +8762,195 @@ var (
 	orcaFenceCloseRe = regexp.MustCompile("^[ \\t]*(`{3,}|~{3,})[ \\t]*$")
 )
 
-// orcaOpenFenceState tracks Markdown code-fence parity across lines and reports whether
-// the sequence ends inside an unclosed fenced block (ch = '`' or '~', n >= 3).
-func orcaOpenFenceState(lines []string) (open bool, ch byte, n int) {
-	for _, raw := range lines {
-		plain := orcaAnsiRe.ReplaceAllString(raw, "")
-		if !open {
-			m := orcaFenceLineRe.FindStringSubmatch(plain)
-			if len(m) < 2 {
-				continue
-			}
-			open = true
-			ch = m[1][0]
-			n = len(m[1])
+type orcaNestedFence struct {
+	ch     byte
+	n      int
+	indent int
+}
+
+type orcaFenceTracker struct {
+	open   bool
+	ch     byte
+	n      int
+	indent int
+	lang   string
+	nested []orcaNestedFence
+}
+
+func isOrcaDocFenceLang(lang string) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "markdown", "md", "mdx", "rmd", "text", "txt", "plain", "plaintext":
+		return true
+	default:
+		return false
+	}
+}
+
+func leadingIndentWidth(s string) int {
+	w := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			w++
+		} else if s[i] == '\t' {
+			w += 4
 		} else {
-			if m := orcaFenceCloseRe.FindStringSubmatch(plain); len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n {
-				open = false
-				ch = 0
-				n = 0
+			break
+		}
+	}
+	return w
+}
+
+func parseOrcaFenceOpen(plain string) (indent int, ch byte, n int, lang string, ok bool) {
+	m := orcaFenceLineRe.FindStringSubmatch(plain)
+	if len(m) < 3 {
+		return 0, 0, 0, "", false
+	}
+	return leadingIndentWidth(plain), m[1][0], len(m[1]), strings.TrimSpace(m[2]), true
+}
+
+func parseOrcaFenceClose(plain string) (indent int, ch byte, n int, ok bool) {
+	m := orcaFenceCloseRe.FindStringSubmatch(plain)
+	if len(m) < 2 {
+		return 0, 0, 0, false
+	}
+	return leadingIndentWidth(plain), m[1][0], len(m[1]), true
+}
+
+func isOrcaFenceLookaheadStop(raw string) bool {
+	plain := orcaAnsiRe.ReplaceAllString(raw, "")
+	tr := strings.TrimSpace(plain)
+	if tr == "" {
+		return false
+	}
+	if strings.HasPrefix(tr, "❯ ") || strings.HasPrefix(plain, "> 任务：") {
+		return true
+	}
+	if r := []rune(tr); len(r) > 0 && r[0] >= 0xE0B0 && r[0] <= 0xE0B7 {
+		return true
+	}
+	return false
+}
+
+// hasOrcaNetFenceClosers checks whether lines[start:] contains at least `need` net matching
+// closing fences (accounting for paired inner language-tagged openers like ```json ... ```).
+func hasOrcaNetFenceClosers(lines []string, start int, ch byte, minLen int, need int, stopAtBoundary bool) bool {
+	if need <= 0 {
+		return true
+	}
+	bal := 0
+	for i := start; i < len(lines); i++ {
+		if stopAtBoundary && isOrcaFenceLookaheadStop(lines[i]) {
+			break
+		}
+		plain := orcaAnsiRe.ReplaceAllString(lines[i], "")
+		if _, cCh, cLen, ok := parseOrcaFenceClose(plain); ok {
+			if cCh == ch && cLen >= minLen {
+				bal++
+				if bal >= need {
+					return true
+				}
+			}
+			continue
+		}
+		if _, oCh, oLen, oLang, ok := parseOrcaFenceOpen(plain); ok && oLang != "" {
+			if oCh == ch && oLen >= minLen {
+				bal--
 			}
 		}
 	}
-	return open, ch, n
+	return false
+}
+
+func (t *orcaFenceTracker) reset() {
+	t.open = false
+	t.ch = 0
+	t.n = 0
+	t.indent = 0
+	t.lang = ""
+	t.nested = t.nested[:0]
+}
+
+// step advances the fence state machine at lines[idx] and reports whether this line toggled
+// the outer fence (opened or closed) or stayed inside/outside an outer fence.
+func (t *orcaFenceTracker) step(lines []string, idx int, stopAtBoundary bool) (isFenceLine bool) {
+	plain := orcaAnsiRe.ReplaceAllString(lines[idx], "")
+	if !t.open {
+		indent, ch, n, lang, ok := parseOrcaFenceOpen(plain)
+		if !ok {
+			return false
+		}
+		t.open = true
+		t.ch = ch
+		t.n = n
+		t.indent = indent
+		t.lang = lang
+		t.nested = t.nested[:0]
+		return true
+	}
+
+	if cIndent, cCh, cLen, ok := parseOrcaFenceClose(plain); ok {
+		if cCh == t.ch && cLen >= t.n {
+			if len(t.nested) > 0 {
+				top := t.nested[len(t.nested)-1]
+				if cCh == top.ch && cLen >= top.n && hasOrcaNetFenceClosers(lines, idx+1, t.ch, t.n, len(t.nested), stopAtBoundary) {
+					t.nested = t.nested[:len(t.nested)-1]
+					return false
+				}
+				t.reset()
+				return true
+			}
+			if cIndent > t.indent && hasOrcaNetFenceClosers(lines, idx+1, t.ch, t.n, 2, stopAtBoundary) {
+				t.nested = append(t.nested, orcaNestedFence{ch: cCh, n: cLen, indent: cIndent})
+				return false
+			}
+			t.reset()
+			return true
+		}
+		return false
+	}
+
+	if oIndent, oCh, oLen, oLang, ok := parseOrcaFenceOpen(plain); ok && oLang != "" {
+		if oCh == t.ch && oLen >= t.n && (isOrcaDocFenceLang(t.lang) || oIndent > t.indent) {
+			if hasOrcaNetFenceClosers(lines, idx+1, t.ch, t.n, len(t.nested)+2, stopAtBoundary) {
+				t.nested = append(t.nested, orcaNestedFence{ch: oCh, n: oLen, indent: oIndent})
+			}
+		}
+	}
+	return false
+}
+
+// orcaOpenFenceState tracks Markdown code-fence parity across lines (including nested same-length
+// fences inside ```markdown / indented blocks) and reports whether the sequence ends inside an
+// unclosed outer fenced block (ch = '`' or '~', n >= 3).
+func orcaOpenFenceState(lines []string) (open bool, ch byte, n int) {
+	var tr orcaFenceTracker
+	for i := range lines {
+		tr.step(lines, i, false)
+	}
+	return tr.open, tr.ch, tr.n
 }
 
 // balanceHeadTruncatedFences fixes fence parity after slicing off a leading prefix of lines:
 // if the dropped prefix left an open fence, advance past its closing fence (or drop the orphan closer)
 // so surviving prose/code parity is never inverted.
 func balanceHeadTruncatedFences(dropped, kept []string) []string {
-	open, ch, n := orcaOpenFenceState(dropped)
-	if !open || len(kept) == 0 {
+	if len(dropped) == 0 || len(kept) == 0 {
 		return kept
 	}
-	for i, raw := range kept {
-		plain := orcaAnsiRe.ReplaceAllString(raw, "")
-		if m := orcaFenceCloseRe.FindStringSubmatch(plain); len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n {
+	combined := make([]string, 0, len(dropped)+len(kept))
+	combined = append(combined, dropped...)
+	combined = append(combined, kept...)
+	var tr orcaFenceTracker
+	for i := 0; i < len(dropped); i++ {
+		tr.step(combined, i, false)
+	}
+	if !tr.open {
+		return kept
+	}
+	ch, n := tr.ch, tr.n
+	for i := 0; i < len(kept); i++ {
+		tr.step(combined, len(dropped)+i, false)
+		if !tr.open {
 			if i+1 < len(kept) {
 				return kept[i+1:]
 			}
@@ -10288,34 +10457,55 @@ func isOrcaNonCodeTurnBoundary(ln string) bool {
 // comes from rendered live TUI output (which omits ``` closers), emit a matching closing fence
 // before non-code prose/bullets/prompts so the unclosed fence can never swallow the rest of the chat.
 func spliceOrcaMainSafe(prevPrefix, newSuffix []string) []string {
-	open, ch, n := orcaOpenFenceState(prevPrefix)
-	if !open || len(newSuffix) == 0 {
+	if len(prevPrefix) == 0 || len(newSuffix) == 0 {
 		out := make([]string, 0, len(prevPrefix)+len(newSuffix))
 		out = append(out, prevPrefix...)
 		out = append(out, newSuffix...)
 		return out
 	}
+	combined := make([]string, 0, len(prevPrefix)+len(newSuffix))
+	combined = append(combined, prevPrefix...)
+	combined = append(combined, newSuffix...)
+	var tr orcaFenceTracker
+	for i := 0; i < len(prevPrefix); i++ {
+		tr.step(combined, i, false)
+	}
+	if !tr.open {
+		return combined
+	}
+	ch, n := tr.ch, tr.n
 	closer := strings.Repeat(string(ch), n)
-	// Check if newSuffix already closes the fence before any clear non-code turn boundary
+	// Check if newSuffix already closes the outer fence before any hard turn boundary;
+	// remember the earliest soft boundary (e.g. `• ` / `> `) only in case the fence is never closed
+	// (such as live TUI frames that omit closing ```), so markdown quotes/bullets inside a properly
+	// closed ```markdown block are never prematurely split.
 	closeBeforeBoundary := false
-	insertAt := 0
+	firstSoftBoundary := -1
+	insertAt := len(newSuffix)
 	for idx, ln := range newSuffix {
-		plain := orcaAnsiRe.ReplaceAllString(ln, "")
-		if m := orcaFenceCloseRe.FindStringSubmatch(plain); len(m) >= 2 && m[1][0] == ch && len(m[1]) >= n {
+		tr.step(combined, len(prevPrefix)+idx, false)
+		if !tr.open {
 			closeBeforeBoundary = true
 			break
 		}
-		if isOrcaNonCodeTurnBoundary(ln) {
-			insertAt = idx
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+		if isOrcaFullWidthRuleLine(plain) || strings.HasPrefix(plain, "❯ ") || strings.HasPrefix(plain, "> 任务：") {
+			if firstSoftBoundary >= 0 {
+				insertAt = firstSoftBoundary
+			} else {
+				insertAt = idx
+			}
 			break
 		}
-		insertAt = idx + 1
+		if firstSoftBoundary < 0 && isOrcaNonCodeTurnBoundary(ln) {
+			firstSoftBoundary = idx
+		}
 	}
 	if closeBeforeBoundary {
-		out := make([]string, 0, len(prevPrefix)+len(newSuffix))
-		out = append(out, prevPrefix...)
-		out = append(out, newSuffix...)
-		return out
+		return combined
+	}
+	if firstSoftBoundary >= 0 && firstSoftBoundary < insertAt {
+		insertAt = firstSoftBoundary
 	}
 	// Trim any trailing blank lines before closing fence
 	for insertAt > 0 && strings.TrimSpace(newSuffix[insertAt-1]) == "" {
@@ -10376,10 +10566,10 @@ func MergeOrcaScreenHistory(prevFull, newScreen string) string {
 		return prevFull
 	}
 	if strings.HasPrefix(newScreen, prevFull) {
-		return newScreen
+		return CleanOrcaStartupPreamble(newScreen)
 	}
 	if strings.HasPrefix(prevFull, newScreen) {
-		return prevFull
+		return CleanOrcaStartupPreamble(prevFull)
 	}
 	prevLines := strings.Split(prevFull, "\n")
 	newLines := strings.Split(newScreen, "\n")
@@ -10771,8 +10961,61 @@ var (
 	orcaAnsiRe         = regexp.MustCompile(`\x1b\[[0-9;:?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^][^\x1b]*(?:\x1b\\|\x9c)|\x1b[()#][0-9A-Za-z]`)
 	orcaPastedGlueRe   = regexp.MustCompile(`\[Pasted text #\d+\s+\+\d+\s+lines?\]\s*$`)
 	orcaShellPromptRe  = regexp.MustCompile(`^(?:❯|PS\s+[A-Za-z]:\\[^>]*>|[A-Za-z]:\\[^>]*>|[$%]\s+)`)
-	orcaBannerGlyphsRe = regexp.MustCompile(`[▄▀█]{3,}`)
+	orcaBannerGlyphsRe = regexp.MustCompile(`[▄▀█▌▐░▒▓■□]{2,}`)
 )
+
+// isOrcaPixelLogoLine reports whether a terminal line contains CLI pixel-art logo blocks
+// (including 2-char legs like `▄▀   ▀▄` or ANSI-colored blocks like rainbow Antigravity/Claude mascots).
+func isOrcaPixelLogoLine(ln string) bool {
+	plain := ln
+	if strings.IndexByte(plain, 0x1b) >= 0 {
+		plain = orcaAnsiRe.ReplaceAllString(plain, "")
+	}
+	plain = strings.TrimSpace(plain)
+	if plain == "" {
+		return false
+	}
+	blockCount := 0
+	for _, r := range plain {
+		if r >= 0x2580 && r <= 0x259F || r == '■' || r == '□' {
+			blockCount++
+		}
+	}
+	if blockCount < 2 {
+		return false
+	}
+	// Pure pixel-art logo line with >=2 block runes and only whitespace otherwise (e.g. `▄▀   ▀▄`, `▀▀▀▀▀▀`).
+	// Lines that combine a pixel mascot with real text (e.g. model header `▀▀▀▀▀▀▀▀  Gemini 4 Neon (High)`)
+	// are classified by isOrcaBootSplashAnchorNoise instead of being treated as bare logo art.
+	for _, r := range plain {
+		if r == ' ' || r == '\t' || (r >= 0x2580 && r <= 0x259F) || r == '■' || r == '□' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isOrcaPromptPrefixLine(tr string) (string, bool) {
+	for _, pfx := range []string{"> ", "❯ ", "› "} {
+		if strings.HasPrefix(tr, pfx) {
+			return strings.TrimSpace(strings.TrimPrefix(tr, pfx)), true
+		}
+	}
+	return "", false
+}
+
+func compactOrcaPromptKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 // isOrcaStandaloneSpinnerLine reports whether a trimmed line contains ONLY transient braille spinner dots (e.g. "⣯", "⠇").
 func isOrcaStandaloneSpinnerLine(tr string) bool {
@@ -11068,7 +11311,7 @@ func linesStartWithCLIBanner(lines []string) bool {
 		if tr == "" {
 			continue
 		}
-		if isOrcaCLIBannerHeaderLine(tr) || orcaBannerGlyphsRe.MatchString(tr) {
+		if isOrcaCLIBannerHeaderLine(tr) || isOrcaPixelLogoLine(tr) {
 			return true
 		}
 		seen++
@@ -11081,7 +11324,7 @@ func linesStartWithCLIBanner(lines []string) bool {
 
 func isOrcaAssistantOutputLine(ln string) bool {
 	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
-	if tr == "" || isOrcaCLIBannerHeaderLine(tr) || orcaBannerGlyphsRe.MatchString(tr) {
+	if tr == "" || isOrcaCLIBannerHeaderLine(tr) || isOrcaPixelLogoLine(tr) {
 		return false
 	}
 	if strings.HasPrefix(tr, "● ") || strings.HasPrefix(tr, "○ Thought") || strings.HasPrefix(tr, "▸ Thought") ||
@@ -11155,7 +11398,7 @@ func collapseOrcaStartupBannerDuplicates(lines []string) []string {
 	}
 
 	// Step 2: Within the remaining pre-assistant startup zone, collapse repeated / progressively-grown
-	// user prompt blocks (`> ...`) keeping only the final most complete prompt block.
+	// user prompt blocks (`> ...` / `❯ ...` / `› ...`) keeping only the final most complete prompt block.
 	type promptSpan struct {
 		start int
 		end   int
@@ -11164,15 +11407,17 @@ func collapseOrcaStartupBannerDuplicates(lines []string) []string {
 	var spans []promptSpan
 	for i := 0; i < startupEnd; i++ {
 		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[i], ""))
-		if !strings.HasPrefix(tr, "> ") {
+		firstBody, isPrompt := isOrcaPromptPrefixLine(tr)
+		if !isPrompt {
 			continue
 		}
 		j := i + 1
-		parts := []string{strings.TrimSpace(strings.TrimPrefix(tr, "> "))}
+		parts := []string{firstBody}
 		for j < startupEnd {
 			ntr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[j], ""))
-			if ntr == "" || strings.HasPrefix(ntr, "> ") || isOrcaFullWidthRuleLine(ntr) ||
-				isOrcaCLIBannerHeaderLine(ntr) || orcaBannerGlyphsRe.MatchString(ntr) || isOrcaFooterOrChrome(ntr) {
+			_, nextIsPrompt := isOrcaPromptPrefixLine(ntr)
+			if ntr == "" || nextIsPrompt || isOrcaFullWidthRuleLine(ntr) ||
+				isOrcaCLIBannerHeaderLine(ntr) || isOrcaPixelLogoLine(ntr) || isOrcaFooterOrChrome(ntr) {
 				break
 			}
 			parts = append(parts, ntr)
@@ -11183,17 +11428,21 @@ func collapseOrcaStartupBannerDuplicates(lines []string) []string {
 	}
 	if len(spans) >= 2 {
 		last := spans[len(spans)-1]
+		lastCompact := compactOrcaPromptKey(last.body)
 		dropRange := make([]bool, len(lines))
 		droppedAny := false
 		for k := 0; k < len(spans)-1; k++ {
 			prevBody := spans[k].body
+			prevCompact := compactOrcaPromptKey(prevBody)
 			sameOrPrefix := prevBody == last.body ||
+				(prevCompact != "" && prevCompact == lastCompact) ||
 				(len(prevBody) >= 3 && strings.HasPrefix(last.body, prevBody)) ||
+				(len([]rune(prevCompact)) >= 4 && strings.HasPrefix(lastCompact, prevCompact)) ||
 				isLikelyTerminalHandshakeLeak(prevBody)
 			if !sameOrPrefix {
-				pr := []rune(prevBody)
-				lr := []rune(last.body)
-				if len(pr) >= 12 && len(lr) >= 12 && string(pr[:12]) == string(lr[:12]) {
+				pr := []rune(prevCompact)
+				lr := []rune(lastCompact)
+				if len(pr) >= 10 && len(lr) >= 10 && string(pr[:10]) == string(lr[:10]) {
 					sameOrPrefix = true
 				}
 			}
@@ -11217,6 +11466,39 @@ func collapseOrcaStartupBannerDuplicates(lines []string) []string {
 				out = append(out, ln)
 			}
 			return out
+		}
+	}
+
+	// Step 3: If an orphaned/broken partial pixel-logo fragment (without a full CLI header line) sits
+	// above the first prompt in the startup zone, strip the broken fragment cleanly so half-rendered
+	// rainbow logos never flash before Turn 1.
+	if bannerCount == 0 && len(spans) >= 1 && spans[0].start > 0 {
+		hasOrphanLogo := false
+		allSplashOrBlank := true
+		for idx := 0; idx < spans[0].start; idx++ {
+			tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[idx], ""))
+			if tr == "" || isOrcaFullWidthRuleLine(tr) || isOrcaFooterOrChrome(tr) {
+				continue
+			}
+			if isOrcaPixelLogoLine(tr) {
+				hasOrphanLogo = true
+				continue
+			}
+			// Only treat broken partial logo + email/path chrome as orphan splash; preserve real model headers (e.g. "Gemini 4 Neon (High)").
+			strippedLogo := strings.TrimSpace(strings.TrimLeftFunc(strings.ToLower(tr), func(r rune) bool {
+				return r == ' ' || r == '\t' || (r >= 0x2580 && r <= 0x259F) || r == '■' || r == '□'
+			}))
+			if strippedLogo == "" || orcaAnchorEmailRe.MatchString(strippedLogo) || orcaAnchorDrivePathRe.MatchString(strippedLogo) {
+				if strings.ContainsAny(tr, "▄▀█▌▐■□") {
+					hasOrphanLogo = true
+				}
+				continue
+			}
+			allSplashOrBlank = false
+			break
+		}
+		if hasOrphanLogo && allSplashOrBlank {
+			return lines[spans[0].start:]
 		}
 	}
 	return lines
@@ -11416,13 +11698,16 @@ func stripOrcaExitedResumeNoticeLines(lines []string) []string {
 	return lines[:end]
 }
 
-// hasDupStartupPromptInHead checks with zero allocations whether head (<=4KB) contains >=2 `> `
-// prompt lines BEFORE the first assistant output line (so normal multi-turn transcripts stay on the O(1) fast path).
+// hasDupStartupPromptInHead checks whether head (<=4KB) contains >=2 prompt lines (`> `, `❯ `, `› `,
+// even when prefixed with ANSI color codes or indentation) or an orphaned partial pixel-art logo
+// BEFORE the first assistant output line.
 func hasDupStartupPromptInHead(head string) bool {
-	if strings.Count(head, "\n> ") < 2 && !(strings.HasPrefix(strings.TrimLeft(head, " \t"), "> ") && strings.Contains(head, "\n> ")) {
+	if !strings.Contains(head, "> ") && !strings.Contains(head, "❯ ") && !strings.Contains(head, "› ") {
 		return false
 	}
 	promptsBeforeAssist := 0
+	sawPixelLogo := false
+	sawBannerHeader := false
 	s := head
 	for len(s) > 0 {
 		var ln string
@@ -11446,9 +11731,17 @@ func hasDupStartupPromptInHead(head string) bool {
 			strings.HasPrefix(tr, "```") || strings.Contains(tr, "Thought for ") {
 			return false
 		}
-		if strings.HasPrefix(tr, "> ") {
+		if isOrcaPixelLogoLine(tr) {
+			sawPixelLogo = true
+		} else if (strings.Contains(tr, "CLI") || strings.Contains(tr, "Code") || strings.Contains(tr, "Codex") || strings.Contains(tr, "Agent") || strings.Contains(tr, "Welcome")) && isOrcaCLIBannerHeaderLine(tr) {
+			sawBannerHeader = true
+		}
+		if _, isPrompt := isOrcaPromptPrefixLine(tr); isPrompt {
 			promptsBeforeAssist++
 			if promptsBeforeAssist >= 2 {
+				return true
+			}
+			if sawPixelLogo && !sawBannerHeader {
 				return true
 			}
 		}
@@ -11842,7 +12135,7 @@ func countPromptLines(screen string) int {
 }
 
 var (
-	orcaAnchorEmailRe     = regexp.MustCompile(`(?i)^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$`)
+	orcaAnchorEmailRe     = regexp.MustCompile(`(?i)^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}(?:\s+\([^)\n]{1,48}\))?$`)
 	orcaAnchorDrivePathRe = regexp.MustCompile(`(?i)^(?:[a-z]:[\\/]|(?:/|~/))[^\s]{1,120}$`)
 	orcaTaskDirRefRe      = regexp.MustCompile(`(?i)tasks[\\/]([a-z0-9][a-z0-9_-]{3,48})[\\/]`)
 )
@@ -11851,6 +12144,9 @@ var (
 // (CLI banner, account email, workspace path, model name) so a newly booted session before Turn 1
 // can never fuzzy-match an unrelated older conversation via `orca search`.
 func isOrcaBootSplashAnchorNoise(tr string) bool {
+	if isOrcaPixelLogoLine(tr) {
+		return true
+	}
 	low := strings.ToLower(strings.TrimSpace(tr))
 	if low == "" {
 		return true
@@ -11858,10 +12154,13 @@ func isOrcaBootSplashAnchorNoise(tr string) bool {
 	if orcaAnchorEmailRe.MatchString(low) || orcaAnchorDrivePathRe.MatchString(low) {
 		return true
 	}
-	// Strip leading Unicode Block Elements (Claude Code ASCII pixel mascot: ▐▛███▛█ / ▝▜██████▀ / ▝▝ ▝▝)
+	// Strip leading Unicode Block Elements (Claude Code / Antigravity ASCII pixel mascot: ▐▛███▛█ / ▀▀▀▀▀▀ / ▄▀ ▀▄)
 	strippedLogo := strings.TrimSpace(strings.TrimLeftFunc(low, func(r rune) bool {
-		return r == ' ' || r == '\t' || (r >= 0x2580 && r <= 0x259F)
+		return r == ' ' || r == '\t' || (r >= 0x2580 && r <= 0x259F) || r == '■' || r == '□'
 	}))
+	if strippedLogo == "" || orcaAnchorEmailRe.MatchString(strippedLogo) || orcaAnchorDrivePathRe.MatchString(strippedLogo) {
+		return true
+	}
 	for _, prefix := range []string{
 		"antigravity cli", "claude code", "openai codex", ">_ openai codex", "codex cli", "cursor agent",
 		"to get started, describe a task", "/init -", "/status -", "/permissions -", "/model -", "/review -",
@@ -12650,45 +12949,34 @@ func sliceRunesPlain(s string, maxRunes int) string {
 // (matching Antigravity CLI's own visual quote bar) so assistant quotes are NEVER misclassified
 // as blue user-prompt bubbles (`> ...`), and auto-closes any dangling code fence at turn end.
 func formatAssistantTranscriptLines(raw string) []string {
-	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	rawLines := strings.Split(strings.TrimSpace(raw), "\n")
+	lines := make([]string, len(rawLines))
+	for i, rln := range rawLines {
+		lines[i] = strings.TrimRight(rln, "\r")
+	}
 	out := make([]string, 0, len(lines)+1)
-	inFence := false
-	var fenceCh byte
-	fenceLen := 0
-	for _, rln := range lines {
-		ln := strings.TrimRight(rln, "\r")
-		if m := orcaFenceLineRe.FindStringSubmatch(ln); len(m) >= 2 {
-			fCh := m[1][0]
-			fLen := len(m[1])
-			lang := strings.TrimSpace(m[2])
-			if !inFence {
-				inFence = true
-				fenceCh = fCh
-				fenceLen = fLen
-			} else if fCh == fenceCh && fLen >= fenceLen && lang == "" {
-				inFence = false
-				fenceCh = 0
-				fenceLen = 0
-			}
+	var tr orcaFenceTracker
+	for i, ln := range lines {
+		wasOpen := tr.open
+		toggled := tr.step(lines, i, false)
+		if toggled || wasOpen {
 			out = append(out, ln)
 			continue
 		}
-		if !inFence {
-			tr := strings.TrimSpace(ln)
-			if tr == ">" {
-				out = append(out, "│")
-				continue
-			}
-			if strings.HasPrefix(tr, "> ") {
-				lead := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
-				out = append(out, lead+"│ "+strings.TrimPrefix(tr, "> "))
-				continue
-			}
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == ">" {
+			out = append(out, "│")
+			continue
+		}
+		if strings.HasPrefix(trimmed, "> ") {
+			lead := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
+			out = append(out, lead+"│ "+strings.TrimPrefix(trimmed, "> "))
+			continue
 		}
 		out = append(out, ln)
 	}
-	if inFence && fenceLen >= 3 {
-		out = append(out, strings.Repeat(string(fenceCh), fenceLen))
+	if tr.open && tr.n >= 3 {
+		out = append(out, strings.Repeat(string(tr.ch), tr.n))
 	}
 	return out
 }
@@ -12818,9 +13106,13 @@ func extractOrcaCurrentActivity(lines []string) string {
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		s := strings.Join(strings.Fields(orcaAnsiRe.ReplaceAllString(lines[i], "")), " ")
-		if !isOrcaFooterOrChrome(s) {
-			return truncateLine(s, 96)
+		if isOrcaFooterOrChrome(s) || isOrcaPixelLogoLine(s) || isOrcaCLIBannerHeaderLine(s) || isOrcaBootSplashAnchorNoise(s) {
+			continue
 		}
+		if _, isPrompt := isOrcaPromptPrefixLine(s); isPrompt {
+			continue
+		}
+		return truncateLine(s, 96)
 	}
 	return ""
 }

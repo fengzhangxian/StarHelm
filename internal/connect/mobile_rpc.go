@@ -228,8 +228,18 @@ var desktopPeerExtraActions = map[string]bool{
 	"peer.getTaskScreen":           true,
 	"peer.runReleaseAutoRegression":  true,
 	"peer.createReleaseDeployTask":   true,
+	"peer.getChatSession":            true,
+	"peer.sendChatMessage":           true,
 	"peer.stopChatTurn":              true,
-	"peer.syncDesktopSession":      true,
+	"peer.regenerateChatMessage":     true,
+	"peer.editAndResendChatMessage":  true,
+	"peer.generateChatTitle":         true,
+	"peer.updateChatQueuedMessage":   true,
+	"peer.removeChatQueuedMessage":   true,
+	"peer.reorderChatQueuedMessages": true,
+	"peer.clearChatQueuedMessages":   true,
+	"peer.sendChatQueuedMessageNow":  true,
+	"peer.syncDesktopSession":        true,
 	"peer.triggerSelfUpdate":       true,
 	"peer.getSelfUpdateStatus":     true,
 	"peer.syncSourceUpdate":        true,
@@ -550,8 +560,13 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"peer.syncSourceUpdate", "peer.resetTaskToInbox", "peer.shelveTask":
 		desktopAct := strings.TrimPrefix(action, "peer.")
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), true)
-	case "peer.stopChatTurn":
-		return m.forwardDesktopRPC(ctx, "stopChatTurn", m.rewritePayloadChatSessionIDBySyncKey(ctx, raw), false)
+	case "peer.getChatSession", "peer.sendChatMessage", "peer.stopChatTurn",
+		"peer.regenerateChatMessage", "peer.editAndResendChatMessage", "peer.generateChatTitle",
+		"peer.updateChatQueuedMessage", "peer.removeChatQueuedMessage",
+		"peer.reorderChatQueuedMessages", "peer.clearChatQueuedMessages",
+		"peer.sendChatQueuedMessageNow":
+		desktopAct := strings.TrimPrefix(action, "peer.")
+		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadChatSessionIDBySyncKey(ctx, raw), false)
 	case "peer.triggerSelfUpdate":
 		return m.forwardDesktopRPC(ctx, "peerTriggerSelfUpdate", raw, false)
 	case "peer.getSelfUpdateStatus":

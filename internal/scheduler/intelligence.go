@@ -25,8 +25,10 @@ import (
 )
 
 const (
-	intelLessonsKVKey     = "quality_lessons_v1"
-	intelMaxCrossDiffSize = 12 * 1024
+	intelLessonsKVKey           = "quality_lessons_v1"
+	intelMaxCrossDiffSize       = 96 * 1024
+	intelMaxCrossPerFileDiff    = 16 * 1024
+	intelCrossReviewAITimeout   = 120 * time.Second
 )
 
 var (
@@ -3383,6 +3385,51 @@ func (s *Scheduler) acquireCrossReviewGuard(tid string) (func(), bool) {
 }
 
 // RunCrossReview performs an independent code/delivery review on a task and persists findings (#20).
+// MarkReviewFindingsSent stamps SentAt on selected cross-review findings so the workbench clearly
+// distinguishes issues already dispatched to the agent from pending ones.
+func (s *Scheduler) MarkReviewFindingsSent(ctx context.Context, taskID string, findingIDs []string, indices []int) (*domain.Task, error) {
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return nil, errors.New("taskId 不能为空")
+	}
+	idSet := make(map[string]bool, len(findingIDs))
+	for _, id := range findingIDs {
+		if clean := strings.TrimSpace(id); clean != "" {
+			idSet[clean] = true
+		}
+	}
+	idxSet := make(map[int]bool, len(indices))
+	for _, idx := range indices {
+		if idx >= 0 {
+			idxSet[idx] = true
+		}
+	}
+	if len(idSet) == 0 && len(idxSet) == 0 {
+		return s.store.GetTask(ctx, tid)
+	}
+	now := time.Now().UTC()
+	updated, err := s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
+		changed := false
+		for i := range cur.ReviewFindings {
+			fid := strings.TrimSpace(cur.ReviewFindings[i].ID)
+			if idxSet[i] || (fid != "" && idSet[fid]) {
+				ts := now
+				cur.ReviewFindings[i].SentAt = &ts
+				changed = true
+			}
+		}
+		if changed {
+			cur.UpdatedAt = now
+		}
+		return changed, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.emit("state:changed", nil)
+	return updated, nil
+}
+
 func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI bool) ([]domain.ReviewFinding, string, error) {
 	tid := strings.TrimSpace(taskID)
 	if tid == "" {
@@ -3435,21 +3482,55 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 		return nil, "", err
 	}
 
-	// Ensure task.Files is populated (supporting multi-repo & committed diffs) before reviewing
-	if len(task.Files) == 0 && gitOpsResolveTaskWorkspace(task) != "" {
+	// Refresh task.Files (supporting multi-repo & committed diffs) before reviewing so the reviewer
+	// always sees the latest changed-file list aligned with the workbench Diff view.
+	wsPath := gitOpsResolveTaskWorkspace(task)
+	if wsPath != "" {
 		if discovered := s.CollectTaskGitChanges(ctx, task); len(discovered) > 0 {
-			task.Files = discovered
-			_, _ = s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
-				if len(cur.Files) > 0 {
-					return false, nil
-				}
-				cur.Files = discovered
-				return true, nil
-			})
+			merged := intelMergeFileChanges(task.Files, discovered)
+			if len(merged) != len(task.Files) || len(task.Files) == 0 {
+				task.Files = merged
+				persisted := append([]domain.FileChange(nil), merged...)
+				_, _ = s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
+					cur.Files = persisted
+					return true, nil
+				})
+			}
 		}
 	}
 
-	diffStat, diffText := intelCollectGitDiff(ctx, *task, intelMaxCrossDiffSize)
+	// Hydrate execution evidence (terminal tail + key steps) so the reviewer has complete verification
+	// context even when VerifyResult is empty and evidence lives in terminal output or summary.
+	rawScreen := task.LiveScreen
+	if strings.TrimSpace(rawScreen) == "" {
+		if dbScr, sErr := s.store.GetTaskScreen(ctx, tid); sErr == nil && strings.TrimSpace(dbScr) != "" {
+			rawScreen = dbScr
+		}
+	}
+	screenTail := ""
+	if strings.TrimSpace(rawScreen) != "" {
+		screenTail = intelTruncateRunes(gitOpsStripANSITail(rawScreen, 12000), 4500)
+	}
+	var stepHighlights []string
+	if steps, stErr := s.store.ListSteps(ctx, tid, 48); stErr == nil && len(steps) > 0 {
+		stepHighlights = intelExtractCrossReviewStepHighlights(steps, 24)
+	}
+
+	gitBundle := intelCollectCrossReviewGitBundle(ctx, *task, intelMaxCrossDiffSize)
+	reviewCtx := intelCrossReviewContext{
+		Task:                 *task,
+		WorkspacePath:        wsPath,
+		ScopedFiles:          gitBundle.ScopedFiles,
+		ExcludedPreExisting:  gitBundle.ExcludedPreExisting,
+		CommitLog:            gitBundle.CommitLog,
+		DiffStat:             gitBundle.DiffStat,
+		DiffText:             gitBundle.DiffText,
+		TruncatedFiles:       gitBundle.TruncatedFiles,
+		OmittedFiles:         gitBundle.OmittedFiles,
+		ScreenTail:           screenTail,
+		StepHighlights:       stepHighlights,
+		ReadOnlyToolsEnabled: wsPath != "",
+	}
 
 	var findings []domain.ReviewFinding
 	engine := "本地静态审查"
@@ -3459,14 +3540,16 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 		cfg, _ := s.store.LoadSettings(ctx)
 		stations := s.intelSnapshotStations()
 		if intelHasReadyAI(cfg, stations) {
-			prompt := intelBuildCrossReviewPrompt(*task, diffStat, diffText)
+			prompt := intelBuildCrossReviewPromptFull(reviewCtx)
 			raw, aiEngine, aiErr := sources.RunUnifiedHelperAI(ctx, cfg, stations, sources.HelperAIOptions{
-				PreferredEngine:  intelPreferredEngine(cfg),
-				SystemPrompt:     "你是独立代码审查专家。请严格依据需求和 diff 找出真实缺陷与风险，只输出合法 JSON 数组。",
-				UserPrompt:       prompt,
-				Temperature:      0.1,
-				Timeout:          45 * time.Second,
-				BackgroundBudget: false,
+				PreferredEngine:    intelPreferredEngine(cfg),
+				SystemPrompt:       "你是严谨的独立代码与交付审查专家。请综合任务需求、补充说明、评论、提交记录、改动 Diff 以及全部验证证据（VerifyResult、交付摘要、终端日志、步骤记录、流水线状态）进行客观复审；若具备只读代码工具，遇到截断文件或需确认上下文时应先查阅源码再下结论，避免误报。只输出合法 JSON 数组。",
+				UserPrompt:         prompt,
+				Temperature:        0.1,
+				Timeout:            intelCrossReviewAITimeout,
+				BackgroundBudget:   false,
+				WorkDir:            wsPath,
+				AllowReadOnlyTools: wsPath != "",
 			})
 			if aiErr == nil && strings.TrimSpace(raw) != "" {
 				if parsed, ok := intelParseReviewFindingsJSON(raw); ok {
@@ -3479,7 +3562,7 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 	}
 
 	if !aiSucceeded {
-		findings = intelStaticCrossReview(*task, diffStat, diffText)
+		findings = intelStaticCrossReviewFull(reviewCtx)
 		engine = "本地静态审查"
 	}
 
@@ -3768,7 +3851,11 @@ func intelTruncateUTF8Bytes(s string, maxBytes int) string {
 	for len(b) > 0 && !utf8.Valid(b) {
 		b = b[:len(b)-1]
 	}
-	return string(b) + "\n... [已截断，超过 12KB 上限]"
+	kb := maxBytes / 1024
+	if kb <= 0 {
+		return string(b) + fmt.Sprintf("\n... [已截断，超过 %dB 上限]", maxBytes)
+	}
+	return string(b) + fmt.Sprintf("\n... [已截断，超过 %dKB 上限]", kb)
 }
 
 func intelEvaluateClarity(task domain.Task) (int, string, []string) {
@@ -7696,110 +7783,582 @@ func intelParseCheckpointAdviceJSON(taskID, cpID, raw string) (domain.Checkpoint
 	}, true
 }
 
-func intelCollectGitDiff(ctx context.Context, task domain.Task, maxBytes int) (string, string) {
+type intelCrossReviewGitBundle struct {
+	ScopedFiles         []domain.FileChange
+	ExcludedPreExisting []string
+	CommitLog           string
+	DiffStat            string
+	DiffText            string
+	TruncatedFiles      []string
+	OmittedFiles        []string
+}
+
+type intelCrossReviewContext struct {
+	Task                 domain.Task
+	WorkspacePath        string
+	ScopedFiles          []domain.FileChange
+	ExcludedPreExisting  []string
+	CommitLog            string
+	DiffStat             string
+	DiffText             string
+	TruncatedFiles       []string
+	OmittedFiles         []string
+	ScreenTail           string
+	StepHighlights       []string
+	ReadOnlyToolsEnabled bool
+}
+
+func intelMergeFileChanges(existing, discovered []domain.FileChange) []domain.FileChange {
+	if len(discovered) == 0 {
+		return existing
+	}
+	seen := make(map[string]int, len(existing)+len(discovered))
+	out := make([]domain.FileChange, 0, len(existing)+len(discovered))
+	add := func(fc domain.FileChange) {
+		p := gitOpsNormalizeRel(fc.Path)
+		if p == "" {
+			return
+		}
+		key := strings.ToLower(p)
+		fc.Path = p
+		if idx, ok := seen[key]; ok {
+			if (out[idx].Add == "" || out[idx].Add == "0") && fc.Add != "" {
+				out[idx].Add = fc.Add
+			}
+			if (out[idx].Del == "" || out[idx].Del == "0") && fc.Del != "" {
+				out[idx].Del = fc.Del
+			}
+			return
+		}
+		seen[key] = len(out)
+		out = append(out, fc)
+	}
+	// Put freshly discovered files first so accurate stats win, then preserve any prior recorded files.
+	for _, f := range discovered {
+		add(f)
+	}
+	for _, f := range existing {
+		add(f)
+	}
+	return out
+}
+
+func intelExtractCrossReviewStepHighlights(steps []domain.StepEvent, limit int) []string {
+	if len(steps) == 0 || limit <= 0 {
+		return nil
+	}
+	isInteresting := func(st domain.StepEvent) bool {
+		kind := strings.ToUpper(strings.TrimSpace(st.Kind))
+		title := strings.ToLower(strings.TrimSpace(st.Title + " " + st.Raw))
+		if kind == "CMD" || kind == "SYSTEM" || kind == "USER" {
+			return true
+		}
+		return intelContainsAny(title, []string{
+			"test", "build", "mvn", "gradle", "npm", "pytest", "go test", "curl",
+			"verify", "deploy", "commit", "merge", "mr", "error", "fail", "pass", "ok",
+			"验证", "测试", "构建", "部署", "提交", "报错", "失败", "通过", "接口", "数据库", "mysql",
+		})
+	}
+	selected := make([]domain.StepEvent, 0, limit)
+	for i := len(steps) - 1; i >= 0 && len(selected) < limit; i-- {
+		if isInteresting(steps[i]) {
+			selected = append(selected, steps[i])
+		}
+	}
+	if len(selected) == 0 {
+		start := len(steps) - limit
+		if start < 0 {
+			start = 0
+		}
+		selected = append(selected, steps[start:]...)
+	} else {
+		// Restore chronological order
+		for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+			selected[i], selected[j] = selected[j], selected[i]
+		}
+	}
+	out := make([]string, 0, len(selected))
+	for _, st := range selected {
+		text := strings.TrimSpace(st.Title)
+		if text == "" {
+			text = strings.TrimSpace(st.Raw)
+		}
+		if text == "" {
+			continue
+		}
+		text = intelTruncateRunes(strings.ReplaceAll(text, "\r\n", " "), 220)
+		prefix := strings.TrimSpace(st.Kind)
+		if st.Timestamp != "" {
+			prefix = st.Timestamp + " " + prefix
+		}
+		out = append(out, fmt.Sprintf("[%s] %s", strings.TrimSpace(prefix), text))
+	}
+	return out
+}
+
+func intelIsLockOrGeneratedFile(path string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(path)))
+	switch base {
+	case "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "go.sum", "cargo.lock", "poetry.lock", "composer.lock", "gemfile.lock":
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(path))
+	return strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") || strings.HasSuffix(low, ".map")
+}
+
+func intelCrossReviewFilePriority(path string) int {
+	if intelIsLockOrGeneratedFile(path) {
+		return 5
+	}
+	if intelIsCodeFile(path) && !intelIsTestFile(path) {
+		return 1
+	}
+	if intelIsTestFile(path) {
+		return 2
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".sql", ".yaml", ".yml", ".json", ".xml", ".properties", ".toml", ".conf", ".sh", ".ps1", ".dockerfile":
+		return 3
+	case ".md", ".txt", ".rst":
+		return 4
+	default:
+		return 3
+	}
+}
+
+func intelIsUntouchedPreExistingDirty(task domain.Task, repoDir, repoName, repoRel string) bool {
+	if task.Baseline == nil || len(task.Baseline.PreExistingDirty) == 0 {
+		return false
+	}
+	relKey := gitOpsNormalizeRel(repoRel)
+	if relKey == "" {
+		return false
+	}
+	dispKey := relKey
+	if repoName != "" {
+		dispKey = repoName + "/" + relKey
+	}
+	baseHash, ok := task.Baseline.PreExistingDirty[dispKey]
+	if !ok && repoName != "" {
+		baseHash, ok = task.Baseline.PreExistingDirty[relKey]
+	}
+	if !ok {
+		return false
+	}
+	full := filepath.Join(repoDir, filepath.FromSlash(relKey))
+	curHash := gitOpsHashFile(full)
+	return curHash == baseHash
+}
+
+func intelPrefixUnifiedDiffHeaders(repoName, raw string) string {
+	if repoName == "" || strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	lines := strings.Split(raw, "\n")
+	for i, ln := range lines {
+		if strings.HasPrefix(ln, "+++ b/") {
+			tail := strings.TrimPrefix(ln, "+++ b/")
+			if !strings.HasPrefix(tail, repoName+"/") {
+				lines[i] = "+++ b/" + repoName + "/" + tail
+			}
+		} else if strings.HasPrefix(ln, "--- a/") {
+			tail := strings.TrimPrefix(ln, "--- a/")
+			if !strings.HasPrefix(tail, repoName+"/") {
+				lines[i] = "--- a/" + repoName + "/" + tail
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func intelCollectCrossReviewGitBundle(ctx context.Context, task domain.Task, maxBytes int) intelCrossReviewGitBundle {
+	if maxBytes <= 0 {
+		maxBytes = intelMaxCrossDiffSize
+	}
 	repos := gitOpsDiscoverTaskRepos(ctx, &task)
 	if len(repos) == 0 {
-		return "", ""
+		return intelCrossReviewGitBundle{ScopedFiles: append([]domain.FileChange(nil), task.Files...)}
 	}
-	var statParts, diffParts []string
-	prefixDiffHeaders := func(repoName, raw string) string {
-		if repoName == "" || strings.TrimSpace(raw) == "" {
-			return raw
-		}
-		lines := strings.Split(raw, "\n")
-		for i, ln := range lines {
-			if strings.HasPrefix(ln, "+++ b/") {
-				lines[i] = "+++ b/" + repoName + "/" + strings.TrimPrefix(ln, "+++ b/")
-			} else if strings.HasPrefix(ln, "--- a/") {
-				lines[i] = "--- a/" + repoName + "/" + strings.TrimPrefix(ln, "--- a/")
-			}
-		}
-		return strings.Join(lines, "\n")
+
+	type repoInfo struct {
+		repo           gitOpsTaskRepo
+		hasHEAD        bool
+		curBranch      string
+		commits        []string
+		commitFiles    map[string]domain.FileChange // lower repoRel -> FileChange
+		wtFiles        map[string]bool              // lower repoRel -> tracked/untracked dirty
+		untrackedFiles map[string]bool              // lower repoRel -> untracked
+		baselineAnc    bool                         // task.Baseline.Commit is valid ancestor of HEAD in this repo
 	}
+
+	infos := make([]repoInfo, 0, len(repos))
+	repoByName := make(map[string]*repoInfo, len(repos))
+	var commitLogLines []string
+	var excludedPre []string
+	seenExcluded := map[string]bool{}
 
 	for _, r := range repos {
-		hasHEAD := false
-		if _, err := intelRunGit(ctx, r.Dir, 5*time.Second, "rev-parse", "--verify", "HEAD"); err == nil {
-			hasHEAD = true
+		ri := repoInfo{
+			repo:           r,
+			commitFiles:    make(map[string]domain.FileChange),
+			wtFiles:        make(map[string]bool),
+			untrackedFiles: make(map[string]bool),
+		}
+		if _, err := intelRunGit(ctx, r.Dir, 4*time.Second, "rev-parse", "--verify", "HEAD"); err == nil {
+			ri.hasHEAD = true
+		}
+		if br, err := intelRunGit(ctx, r.Dir, 4*time.Second, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+			ri.curBranch = strings.TrimSpace(br)
 		}
 
-		var stOut, dfOut string
-		if hasHEAD {
-			stOut, _ = intelRunGit(ctx, r.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", "--stat", "HEAD")
-			dfOut, _ = intelRunGit(ctx, r.Dir, 10*time.Second, "-c", "core.quotepath=false", "diff", "HEAD")
-		} else {
-			stOut, _ = intelRunGit(ctx, r.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", "--stat")
-			dfOut, _ = intelRunGit(ctx, r.Dir, 10*time.Second, "-c", "core.quotepath=false", "diff")
-			if strings.TrimSpace(dfOut) == "" {
-				stOut, _ = intelRunGit(ctx, r.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", "--cached", "--stat")
-				dfOut, _ = intelRunGit(ctx, r.Dir, 10*time.Second, "-c", "core.quotepath=false", "diff", "--cached")
+		// 1. Task commits matched by SHA/serial/branch
+		ri.commits = gitOpsFindTaskCommits(ctx, r.Dir, &task)
+
+		// Check if task.Baseline.Commit applies to this repo and is an ancestor of HEAD
+		if ri.hasHEAD && task.Baseline != nil && strings.TrimSpace(task.Baseline.Commit) != "" {
+			sameRepo := len(repos) == 1 || intelNormalizePath(task.Baseline.RepoPath) == intelNormalizePath(r.Dir)
+			if sameRepo {
+				baseSHA := strings.TrimSpace(task.Baseline.Commit)
+				if _, err := intelRunGit(ctx, r.Dir, 4*time.Second, "merge-base", "--is-ancestor", baseSHA, "HEAD"); err == nil {
+					ri.baselineAnc = true
+					// If no explicit commits were matched yet and HEAD advanced moderately on a non-generic branch
+					// (or single repo with <=12 commits since baseline), include Baseline.Commit..HEAD commits.
+					if len(ri.commits) == 0 {
+						if cntRaw, cErr := intelRunGit(ctx, r.Dir, 4*time.Second, "rev-list", "--count", baseSHA+"..HEAD"); cErr == nil {
+							if cnt, pErr := strconv.Atoi(strings.TrimSpace(cntRaw)); pErr == nil && cnt > 0 && cnt <= 15 {
+								if !gitOpsIsGenericBranchName(strings.ToLower(ri.curBranch)) || cnt <= 5 {
+									if logSHAs, lErr := intelRunGit(ctx, r.Dir, 5*time.Second, "rev-list", "--max-count=15", baseSHA+"..HEAD"); lErr == nil {
+										for _, sha := range strings.Split(strings.TrimSpace(logSHAs), "\n") {
+											sha = strings.TrimSpace(sha)
+											if sha != "" {
+												ri.commits = append(ri.commits, sha)
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 			}
 		}
 
-		// Also include untracked new files (up to 6 files, capped per file) so brand-new code gets reviewed!
+		if len(ri.commits) > 0 {
+			for _, fc := range gitOpsCollectCommitFiles(ctx, r.Dir, ri.commits) {
+				if rel := gitOpsNormalizeRel(fc.Path); rel != "" {
+					ri.commitFiles[strings.ToLower(rel)] = fc
+				}
+			}
+			for _, sha := range ri.commits {
+				if len(commitLogLines) >= 20 {
+					break
+				}
+				if line, err := intelRunGit(ctx, r.Dir, 4*time.Second, "show", "-s", "--format=%h %ad %s", "--date=short", sha); err == nil {
+					txt := strings.TrimSpace(line)
+					if txt != "" {
+						if r.Name != "" {
+							commitLogLines = append(commitLogLines, "["+r.Name+"] "+txt)
+						} else {
+							commitLogLines = append(commitLogLines, txt)
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Working tree status (excluding untouched pre-existing dirty files recorded in Baseline)
 		if porOut, pErr := intelRunGit(ctx, r.Dir, 5*time.Second, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"); pErr == nil {
-			untrackedAdded := 0
 			for _, e := range gitOpsParseStatusPorcelain(porOut) {
-				if !e.Untracked || e.RelPath == "" || untrackedAdded >= 6 {
+				rel := gitOpsNormalizeRel(e.RelPath)
+				if rel == "" {
 					continue
 				}
-				full := filepath.Join(r.Dir, filepath.FromSlash(e.RelPath))
-				dispRel := e.RelPath
-				if r.Name != "" {
-					dispRel = r.Name + "/" + e.RelPath
+				low := strings.ToLower(rel)
+				if _, inCommit := ri.commitFiles[low]; !inCommit && intelIsUntouchedPreExistingDirty(task, r.Dir, r.Name, rel) {
+					disp := rel
+					if r.Name != "" {
+						disp = r.Name + "/" + rel
+					}
+					if !seenExcluded[strings.ToLower(disp)] {
+						seenExcluded[strings.ToLower(disp)] = true
+						excludedPre = append(excludedPre, disp)
+					}
+					continue
 				}
-				if syn, _, isBin, sErr := gitOpsSyntheticNewFileDiff(full, e.RelPath, 4096); sErr == nil && !isBin && strings.TrimSpace(syn) != "" {
-					dfOut = strings.TrimRight(dfOut, "\n") + "\n" + syn
-					stOut = strings.TrimRight(stOut, "\n") + "\n " + dispRel + " | new untracked file"
-					untrackedAdded++
+				ri.wtFiles[low] = true
+				if e.Untracked {
+					ri.untrackedFiles[low] = true
 				}
 			}
 		}
 
-		// If working tree is clean (already committed/merged), fall back to task commits!
-		if strings.TrimSpace(dfOut) == "" {
-			if commits := gitOpsFindTaskCommits(ctx, r.Dir, &task); len(commits) > 0 {
-				var cDiffs, cStats []string
-				for _, sha := range commits {
-					parents := gitOpsCommitParents(ctx, r.Dir, sha)
-					var sTmp, dTmp string
-					if len(parents) >= 1 {
-						sTmp, _ = intelRunGit(ctx, r.Dir, 6*time.Second, "-c", "core.quotepath=false", "diff", "--stat", parents[0], sha)
-						dTmp, _ = intelRunGit(ctx, r.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", parents[0], sha)
-					} else {
-						sTmp, _ = intelRunGit(ctx, r.Dir, 6*time.Second, "-c", "core.quotepath=false", "show", "--stat", "--format=", sha)
-						dTmp, _ = intelRunGit(ctx, r.Dir, 8*time.Second, "-c", "core.quotepath=false", "show", "--format=", sha)
-					}
-					if strings.TrimSpace(sTmp) != "" {
-						cStats = append(cStats, strings.TrimSpace(sTmp))
-					}
-					if strings.TrimSpace(dTmp) != "" {
-						cDiffs = append(cDiffs, strings.TrimRight(dTmp, "\r\n"))
-					}
-					if len(parents) >= 2 {
-						break
-					}
-				}
-				stOut = strings.Join(cStats, "\n")
-				dfOut = strings.Join(cDiffs, "\n")
-			}
-		}
+		infos = append(infos, ri)
+	}
+	for i := range infos {
+		repoByName[strings.ToLower(infos[i].repo.Name)] = &infos[i]
+	}
 
-		if strings.TrimSpace(stOut) != "" {
-			if r.Name != "" {
-				statParts = append(statParts, "["+r.Name+"]\n"+strings.TrimSpace(stOut))
-			} else {
-				statParts = append(statParts, strings.TrimSpace(stOut))
+	// Build scoped file list:
+	// - Prefer task.Files (already scoped across multi-repo/commits by CollectTaskGitChanges),
+	//   filtering out any untouched Baseline.PreExistingDirty files not in task commits.
+	// - Supplement with any committed task files discovered above.
+	// - If still empty, include non-excluded working-tree files from single/matching repos.
+	type fileTarget struct {
+		fc       domain.FileChange
+		ri       *repoInfo
+		repoRel  string
+		dispPath string
+	}
+	targets := make([]fileTarget, 0, len(task.Files)+16)
+	seenTarget := map[string]bool{}
+
+	resolveRepoForPath := func(dispPath string) (*repoInfo, string) {
+		norm := gitOpsNormalizeRel(dispPath)
+		if norm == "" {
+			return nil, ""
+		}
+		if len(infos) == 1 && infos[0].repo.Name == "" {
+			return &infos[0], norm
+		}
+		if idx := strings.IndexByte(norm, '/'); idx > 0 {
+			prefix := strings.ToLower(norm[:idx])
+			if ri, ok := repoByName[prefix]; ok {
+				return ri, norm[idx+1:]
 			}
 		}
-		if strings.TrimSpace(dfOut) != "" {
-			diffParts = append(diffParts, prefixDiffHeaders(r.Name, strings.TrimRight(dfOut, "\r\n")))
+		if ri, ok := repoByName[""]; ok {
+			return ri, norm
+		}
+		return &infos[0], norm
+	}
+
+	addTarget := func(fc domain.FileChange, ri *repoInfo, repoRel string) {
+		repoRel = gitOpsNormalizeRel(repoRel)
+		if ri == nil || repoRel == "" {
+			return
+		}
+		disp := repoRel
+		if ri.repo.Name != "" {
+			disp = ri.repo.Name + "/" + repoRel
+		}
+		lowDisp := strings.ToLower(disp)
+		if seenTarget[lowDisp] {
+			return
+		}
+		lowRel := strings.ToLower(repoRel)
+		_, inCommit := ri.commitFiles[lowRel]
+		if !inCommit && intelIsUntouchedPreExistingDirty(task, ri.repo.Dir, ri.repo.Name, repoRel) {
+			if !seenExcluded[lowDisp] {
+				seenExcluded[lowDisp] = true
+				excludedPre = append(excludedPre, disp)
+			}
+			return
+		}
+		seenTarget[lowDisp] = true
+		fc.Path = disp
+		targets = append(targets, fileTarget{
+			fc:       fc,
+			ri:       ri,
+			repoRel:  repoRel,
+			dispPath: disp,
+		})
+	}
+
+	for _, fc := range task.Files {
+		ri, repoRel := resolveRepoForPath(fc.Path)
+		if ri != nil && repoRel != "" {
+			addTarget(fc, ri, repoRel)
+		}
+	}
+	for i := range infos {
+		ri := &infos[i]
+		for _, fc := range ri.commitFiles {
+			addTarget(fc, ri, fc.Path)
+		}
+	}
+	if len(targets) == 0 {
+		for i := range infos {
+			ri := &infos[i]
+			for lowRel := range ri.wtFiles {
+				addTarget(domain.FileChange{Path: lowRel}, ri, lowRel)
+			}
 		}
 	}
 
-	statOut := strings.TrimSpace(strings.Join(statParts, "\n"))
-	diffOut := intelTruncateUTF8Bytes(strings.Join(diffParts, "\n"), maxBytes)
-	return statOut, diffOut
+	// Sort targets so business code files get diff budget first, tests second, config third, docs/lockfiles last.
+	sort.SliceStable(targets, func(i, j int) bool {
+		pi := intelCrossReviewFilePriority(targets[i].dispPath)
+		pj := intelCrossReviewFilePriority(targets[j].dispPath)
+		if pi != pj {
+			return pi < pj
+		}
+		return strings.ToLower(targets[i].dispPath) < strings.ToLower(targets[j].dispPath)
+	})
+
+	extractFileDiff := func(ft fileTarget) string {
+		ri := ft.ri
+		repoRel := ft.repoRel
+		lowRel := strings.ToLower(repoRel)
+		fullPath := filepath.Join(ri.repo.Dir, filepath.FromSlash(repoRel))
+		if gitOpsIsBinaryFile(fullPath) {
+			return ""
+		}
+
+		// If Baseline.Commit is a valid ancestor and this file has both commits and/or WT changes since baseline,
+		// git diff <Baseline.Commit> -- <repoRel> yields a single unified diff covering commits + WT cleanly.
+		if ri.baselineAnc && len(ri.commits) > 0 && ri.wtFiles[lowRel] && !ri.untrackedFiles[lowRel] {
+			if out, err := intelRunGit(ctx, ri.repo.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", strings.TrimSpace(task.Baseline.Commit), "--", repoRel); err == nil && strings.TrimSpace(out) != "" {
+				return intelPrefixUnifiedDiffHeaders(ri.repo.Name, strings.TrimRight(out, "\r\n"))
+			}
+		}
+
+		var parts []string
+		// 1. Committed task diff for this file
+		if len(ri.commits) > 0 {
+			if _, hasCommit := ri.commitFiles[lowRel]; hasCommit {
+				if out := gitOpsCollectCommitFileDiff(ctx, ri.repo.Dir, repoRel, ri.commits); strings.TrimSpace(out) != "" {
+					parts = append(parts, intelPrefixUnifiedDiffHeaders(ri.repo.Name, strings.TrimRight(out, "\r\n")))
+				}
+			}
+		}
+
+		// 2. Working tree diff for this file (staged + unstaged or untracked new file)
+		wtDiff := ""
+		if ri.wtFiles[lowRel] || len(parts) == 0 {
+			if ri.untrackedFiles[lowRel] {
+				if syn, _, isBin, sErr := gitOpsSyntheticNewFileDiff(fullPath, repoRel, intelMaxCrossPerFileDiff); sErr == nil && !isBin && strings.TrimSpace(syn) != "" {
+					wtDiff = syn
+				}
+			} else if ri.hasHEAD {
+				if out, err := intelRunGit(ctx, ri.repo.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", "HEAD", "--", repoRel); err == nil && strings.TrimSpace(out) != "" {
+					wtDiff = out
+				}
+			} else {
+				if out, err := intelRunGit(ctx, ri.repo.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", "--", repoRel); err == nil && strings.TrimSpace(out) != "" {
+					wtDiff = out
+				}
+				if wtDiff == "" {
+					if out, err := intelRunGit(ctx, ri.repo.Dir, 8*time.Second, "-c", "core.quotepath=false", "diff", "--cached", "--", repoRel); err == nil && strings.TrimSpace(out) != "" {
+						wtDiff = out
+					}
+				}
+			}
+			// Fallback for untracked file not caught in porcelain (e.g. from task.Files directly)
+			if wtDiff == "" && len(parts) == 0 {
+				if _, lsErr := intelRunGit(ctx, ri.repo.Dir, 4*time.Second, "ls-files", "--error-unmatch", "--", repoRel); lsErr != nil {
+					if info, stErr := os.Stat(fullPath); stErr == nil && !info.IsDir() {
+						if syn, _, isBin, sErr := gitOpsSyntheticNewFileDiff(fullPath, repoRel, intelMaxCrossPerFileDiff); sErr == nil && !isBin && strings.TrimSpace(syn) != "" {
+							wtDiff = syn
+						}
+					}
+				}
+			}
+			// Final fallback if already committed in HEAD without explicit SHA match
+			if wtDiff == "" && len(parts) == 0 && ri.hasHEAD {
+				if out, err := intelRunGit(ctx, ri.repo.Dir, 6*time.Second, "-c", "core.quotepath=false", "show", "--format=", "HEAD", "--", repoRel); err == nil && strings.TrimSpace(out) != "" {
+					wtDiff = out
+				}
+			}
+		}
+		if strings.TrimSpace(wtDiff) != "" {
+			parts = append(parts, intelPrefixUnifiedDiffHeaders(ri.repo.Name, strings.TrimRight(wtDiff, "\r\n")))
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	scopedFiles := make([]domain.FileChange, 0, len(targets))
+	statLines := make([]string, 0, len(targets))
+	diffChunks := make([]string, 0, len(targets))
+	var truncatedFiles, omittedFiles []string
+
+	// Count how many non-lockfile targets need diff budget
+	budgetedTotal := 0
+	for _, ft := range targets {
+		if !intelIsLockOrGeneratedFile(ft.dispPath) {
+			budgetedTotal++
+		}
+	}
+	remainingBytes := maxBytes
+	remainingBudgeted := budgetedTotal
+
+	for _, ft := range targets {
+		if intelIsLockOrGeneratedFile(ft.dispPath) {
+			scopedFiles = append(scopedFiles, ft.fc)
+			statLines = append(statLines, fmt.Sprintf(" %s | (lock/generated file, raw diff omitted)", ft.dispPath))
+			continue
+		}
+		rawDiff := extractFileDiff(ft)
+		addCnt, delCnt := gitOpsCountDiffLines(rawDiff)
+		fc := ft.fc
+		if (fc.Add == "" || fc.Add == "0") && addCnt > 0 {
+			fc.Add = "+" + strconv.Itoa(addCnt)
+		}
+		if (fc.Del == "" || fc.Del == "0") && delCnt > 0 {
+			fc.Del = "-" + strconv.Itoa(delCnt)
+		}
+		scopedFiles = append(scopedFiles, fc)
+
+		statTag := ""
+		if fc.Add != "" || fc.Del != "" {
+			statTag = fmt.Sprintf(" (%s / %s)", fc.Add, fc.Del)
+		}
+		statLines = append(statLines, fmt.Sprintf(" %s%s", ft.dispPath, statTag))
+
+		if strings.TrimSpace(rawDiff) == "" {
+			remainingBudgeted--
+			continue
+		}
+		if remainingBytes < 512 {
+			omittedFiles = append(omittedFiles, ft.dispPath)
+			remainingBudgeted--
+			continue
+		}
+		perFileCap := intelMaxCrossPerFileDiff
+		if remainingBudgeted > 0 {
+			fairShare := remainingBytes / remainingBudgeted
+			if fairShare > perFileCap {
+				perFileCap = fairShare
+			}
+			if perFileCap > remainingBytes {
+				perFileCap = remainingBytes
+			}
+			if fairShare < 3*1024 && remainingBytes >= 3*1024 {
+				perFileCap = 3 * 1024
+			}
+		}
+		if perFileCap > remainingBytes {
+			perFileCap = remainingBytes
+		}
+
+		chunk := rawDiff
+		if len(chunk) > perFileCap {
+			b := []byte(chunk[:perFileCap])
+			for len(b) > 0 && !utf8.Valid(b) {
+				b = b[:len(b)-1]
+			}
+			chunk = string(b) + fmt.Sprintf("\n... [文件 %s 的 diff 已按配额截断，原始约 %dKB，展示前 %dKB]", ft.dispPath, (len(rawDiff)+1023)/1024, (len(b)+1023)/1024)
+			truncatedFiles = append(truncatedFiles, ft.dispPath)
+		}
+		diffChunks = append(diffChunks, chunk)
+		remainingBytes -= len(chunk) + 1
+		remainingBudgeted--
+	}
+
+	return intelCrossReviewGitBundle{
+		ScopedFiles:         scopedFiles,
+		ExcludedPreExisting: excludedPre,
+		CommitLog:           strings.Join(commitLogLines, "\n"),
+		DiffStat:            strings.Join(statLines, "\n"),
+		DiffText:            strings.Join(diffChunks, "\n"),
+		TruncatedFiles:      truncatedFiles,
+		OmittedFiles:        omittedFiles,
+	}
+}
+
+func intelCollectGitDiff(ctx context.Context, task domain.Task, maxBytes int) (string, string) {
+	bundle := intelCollectCrossReviewGitBundle(ctx, task, maxBytes)
+	return bundle.DiffStat, bundle.DiffText
 }
 
 func intelRunGit(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
@@ -7818,34 +8377,214 @@ func intelDirExists(p string) bool {
 }
 
 func intelBuildCrossReviewPrompt(task domain.Task, diffStat, diffText string) string {
+	return intelBuildCrossReviewPromptFull(intelCrossReviewContext{
+		Task:        task,
+		ScopedFiles: task.Files,
+		DiffStat:    diffStat,
+		DiffText:    diffText,
+	})
+}
+
+func intelBuildCrossReviewPromptFull(rc intelCrossReviewContext) string {
+	task := rc.Task
 	var b strings.Builder
-	b.WriteString("请作为独立审查者对以下任务交付成果进行代码与验收审查。\n")
-	b.WriteString("只输出合法 JSON 数组（若无问题输出 []），每项结构：\n")
-	b.WriteString(`[{"id":"rv_1","severity":"high|medium|low","file":"相对路径或空","line":0,"title":"问题标题","detail":"具体问题描述","suggestion":"修复建议"}]` + "\n\n")
-	b.WriteString("任务标题：" + task.Title + "\n")
-	if desc := strings.TrimSpace(task.Description); desc != "" {
-		b.WriteString("任务需求：\n" + intelTruncateRunes(desc, 800) + "\n")
+	b.WriteString("请作为独立代码与交付审查者，基于下方完整任务上下文、改动文件、提交记录、Diff 及全部验证证据进行严谨、客观的复审。\n")
+	b.WriteString("审查原则：\n")
+	b.WriteString("1. 严格以本任务的需求、补充说明、评论和实际归属改动为准，不要把无关文件或猜测当成缺陷。\n")
+	b.WriteString("2. 验证证据可能分布在「验证记录」「交付摘要」「DevOps 流水线状态」「关键执行步骤」以及「终端执行与验收日志」中；请综合全部证据核查，不要仅因「验证记录」单字段为空就误报未验证。\n")
+	if rc.ReadOnlyToolsEnabled {
+		b.WriteString("3. 若某文件因配额截断、或需要核对未改动的调用方/DTO/接口/测试代码，且当前环境提供只读文件查看工具，请先直接读取工作区源码核实后再下结论，不要在未核实前猜测漏改。\n")
+	} else {
+		b.WriteString("3. 若某文件确实因体积被截断而无法确认细节，请明确标注为 low 级别提示，不要误判为高/中危确认缺陷。\n")
 	}
+	b.WriteString("4. 只输出合法 JSON 数组（若无真实问题输出 []），每项结构：\n")
+	b.WriteString(`[{"id":"rv_1","severity":"high|medium|low","file":"相对路径或空","line":0,"title":"问题标题","detail":"具体问题描述","suggestion":"修复建议"}]` + "\n\n")
+
+	b.WriteString("=== 一、任务信息与完整需求 ===\n")
+	b.WriteString("任务标题：" + strings.TrimSpace(task.Title) + "\n")
+	var metaParts []string
+	if task.SourceLabel != "" {
+		metaParts = append(metaParts, "来源="+task.SourceLabel)
+	}
+	if task.SourceProject != "" {
+		metaParts = append(metaParts, "项目="+task.SourceProject)
+	}
+	if task.SourceStatus != "" {
+		metaParts = append(metaParts, "来源状态="+task.SourceStatus)
+	}
+	if task.BranchName != "" {
+		metaParts = append(metaParts, "分支="+task.BranchName)
+	}
+	if task.RepoLabel != "" {
+		metaParts = append(metaParts, "仓库="+task.RepoLabel)
+	}
+	if len(metaParts) > 0 {
+		b.WriteString("任务元信息：" + strings.Join(metaParts, " | ") + "\n")
+	}
+	if rc.WorkspacePath != "" {
+		b.WriteString("本地工作区：" + rc.WorkspacePath + "\n")
+	}
+	if desc := strings.TrimSpace(task.Description); desc != "" {
+		b.WriteString("\n任务需求详情：\n" + intelTruncateRunes(desc, 4500) + "\n")
+	}
+	if notes := strings.TrimSpace(task.ExtraNotes); notes != "" {
+		b.WriteString("\n用户补充要求：\n" + intelTruncateRunes(notes, 2000) + "\n")
+	}
+	if len(task.Fields) > 0 {
+		var fLines []string
+		for _, f := range task.Fields {
+			k := strings.TrimSpace(f.Key)
+			v := strings.TrimSpace(f.Value)
+			if k != "" && v != "" {
+				fLines = append(fLines, fmt.Sprintf("- %s：%s", k, intelTruncateRunes(v, 300)))
+			}
+			if len(fLines) >= 20 {
+				break
+			}
+		}
+		if len(fLines) > 0 {
+			b.WriteString("\n任务结构化字段：\n" + strings.Join(fLines, "\n") + "\n")
+		}
+	}
+	if len(task.Comments) > 0 {
+		start := len(task.Comments) - 12
+		if start < 0 {
+			start = 0
+		}
+		var cLines []string
+		for _, c := range task.Comments[start:] {
+			txt := strings.TrimSpace(c.Content)
+			if txt == "" {
+				continue
+			}
+			who := strings.TrimSpace(c.Author)
+			if who == "" {
+				who = "成员"
+			}
+			ts := strings.TrimSpace(c.CreatedAt)
+			if ts != "" {
+				cLines = append(cLines, fmt.Sprintf("- [%s %s] %s", who, ts, intelTruncateRunes(txt, 500)))
+			} else {
+				cLines = append(cLines, fmt.Sprintf("- [%s] %s", who, intelTruncateRunes(txt, 500)))
+			}
+		}
+		if len(cLines) > 0 {
+			b.WriteString("\n任务评论与需求澄清记录（最近）：\n" + strings.Join(cLines, "\n") + "\n")
+		}
+	}
+	if len(task.Subtasks) > 0 {
+		var sLines []string
+		for _, st := range task.Subtasks {
+			if strings.TrimSpace(st.Title) == "" {
+				continue
+			}
+			mark := "未完成"
+			if st.Done {
+				mark = "已完成"
+			}
+			sLines = append(sLines, fmt.Sprintf("- [%s] %s", mark, strings.TrimSpace(st.Title)))
+		}
+		if len(sLines) > 0 {
+			b.WriteString("\n关联子任务：\n" + strings.Join(sLines, "\n") + "\n")
+		}
+	}
+	if len(task.ReworkHistory) > 0 {
+		start := len(task.ReworkHistory) - 5
+		if start < 0 {
+			start = 0
+		}
+		var rwLines []string
+		for _, rw := range task.ReworkHistory[start:] {
+			if strings.TrimSpace(rw.Reason) != "" {
+				rwLines = append(rwLines, "- "+intelTruncateRunes(rw.Reason, 400))
+			}
+		}
+		if len(rwLines) > 0 {
+			b.WriteString("\n历史返工记录：\n" + strings.Join(rwLines, "\n") + "\n")
+		}
+	}
+
+	b.WriteString("\n=== 二、交付摘要与全部验证证据 ===\n")
 	if sum := strings.TrimSpace(task.Summary); sum != "" {
-		b.WriteString("交付摘要：" + intelTruncateRunes(sum, 500) + "\n")
+		b.WriteString("交付摘要：\n" + intelTruncateRunes(sum, 3000) + "\n")
+	} else {
+		b.WriteString("交付摘要：（空）\n")
+	}
+	if cav := strings.TrimSpace(task.Caveats); cav != "" {
+		b.WriteString("已知限制/注意事项：" + intelTruncateRunes(cav, 1200) + "\n")
+	}
+	if prog := strings.TrimSpace(task.LatestProgress); prog != "" {
+		b.WriteString("最新进展：" + intelTruncateRunes(prog, 800) + "\n")
 	}
 	if ver := strings.TrimSpace(task.VerifyResult); ver != "" {
-		b.WriteString("验证记录：" + intelTruncateRunes(ver, 500) + "\n")
+		b.WriteString("结构化验证记录：\n" + intelTruncateRunes(ver, 2500) + "\n")
 	} else {
-		b.WriteString("验证记录：（空）\n")
+		b.WriteString("结构化验证记录：（未单独填写，请结合下方交付摘要、执行步骤、终端日志与流水线状态综合核验）\n")
 	}
-	if len(task.Files) > 0 {
-		names := make([]string, 0, len(task.Files))
-		for _, fc := range task.Files {
-			names = append(names, fc.Path)
+	if task.DevOps != nil {
+		var dParts []string
+		if task.DevOps.RepoName != "" {
+			dParts = append(dParts, "仓库="+task.DevOps.RepoName)
 		}
-		b.WriteString("改动文件：" + strings.Join(names, ", ") + "\n")
+		if task.DevOps.Branch != "" {
+			dParts = append(dParts, "分支="+task.DevOps.Branch)
+		}
+		if task.DevOps.MRStatus != "" {
+			dParts = append(dParts, fmt.Sprintf("MR=%s(%s)", task.DevOps.MRStatus, task.DevOps.MRTitle))
+		}
+		if task.DevOps.PipelineStatus != "" {
+			dParts = append(dParts, fmt.Sprintf("流水线=%s(%s)", task.DevOps.PipelineStatus, task.DevOps.PipelineName))
+		}
+		if task.DevOps.DeployEnv != "" {
+			dParts = append(dParts, "部署环境="+task.DevOps.DeployEnv)
+		}
+		if len(dParts) > 0 {
+			b.WriteString("DevOps MR/流水线状态：" + strings.Join(dParts, " | ") + "\n")
+		}
+		if failTail := strings.TrimSpace(task.DevOps.FailureLogTail); failTail != "" {
+			b.WriteString("流水线报错日志尾部：\n" + intelTruncateRunes(failTail, 1500) + "\n")
+		}
 	}
-	if diffStat != "" {
-		b.WriteString("\nGit Diff Stat:\n" + diffStat + "\n")
+	if len(rc.StepHighlights) > 0 {
+		b.WriteString("\n关键执行步骤摘录：\n" + strings.Join(rc.StepHighlights, "\n") + "\n")
 	}
-	if diffText != "" {
-		b.WriteString("\nGit Diff (截断至 12KB):\n" + diffText + "\n")
+	if strings.TrimSpace(rc.ScreenTail) != "" {
+		b.WriteString("\n终端执行与验收输出（尾部摘录）：\n" + rc.ScreenTail + "\n")
+	}
+
+	b.WriteString("\n=== 三、本任务归属改动与 Diff ===\n")
+	if strings.TrimSpace(rc.CommitLog) != "" {
+		b.WriteString("本任务关联 Git 提交：\n" + rc.CommitLog + "\n")
+	}
+	files := rc.ScopedFiles
+	if len(files) == 0 {
+		files = task.Files
+	}
+	if len(files) > 0 {
+		names := make([]string, 0, len(files))
+		for _, fc := range files {
+			lbl := fc.Path
+			if fc.Add != "" || fc.Del != "" {
+				lbl += fmt.Sprintf(" (%s/%s)", fc.Add, fc.Del)
+			}
+			names = append(names, lbl)
+		}
+		b.WriteString(fmt.Sprintf("本任务改动文件（共 %d 个）：\n- %s\n", len(names), strings.Join(names, "\n- ")))
+	}
+	if len(rc.ExcludedPreExisting) > 0 {
+		b.WriteString(fmt.Sprintf("说明：已自动排除 %d 个任务开始前即存在且未被智能体修改的工作区脏文件，它们不属于本次任务改动。\n", len(rc.ExcludedPreExisting)))
+	}
+	if strings.TrimSpace(rc.DiffStat) != "" {
+		b.WriteString("\nGit Diff Stat:\n" + rc.DiffStat + "\n")
+	}
+	if len(rc.TruncatedFiles) > 0 {
+		b.WriteString("配额截断文件（共 " + strconv.Itoa(len(rc.TruncatedFiles)) + " 个）：" + strings.Join(rc.TruncatedFiles, ", ") + "\n")
+	}
+	if len(rc.OmittedFiles) > 0 {
+		b.WriteString("超出总配额未内联 Diff 的文件（共 " + strconv.Itoa(len(rc.OmittedFiles)) + " 个）：" + strings.Join(rc.OmittedFiles, ", ") + "\n")
+	}
+	if strings.TrimSpace(rc.DiffText) != "" {
+		b.WriteString(fmt.Sprintf("\nGit Diff（总配额 %dKB，按文件动态分配，代码文件优先）：\n%s\n", intelMaxCrossDiffSize/1024, rc.DiffText))
 	}
 	return b.String()
 }
@@ -7899,7 +8638,41 @@ func intelSanitizeReviewFindings(raw []domain.ReviewFinding) []domain.ReviewFind
 	return out
 }
 
+func intelHasEvidenceOfVerification(rc intelCrossReviewContext) bool {
+	verify := strings.TrimSpace(rc.Task.VerifyResult)
+	verifyLower := strings.ToLower(verify)
+	if verify != "" && !intelContainsAny(verifyLower, []string{"未验证", "未执行", "未运行", "跳过测试", "skip", "not run"}) {
+		return true
+	}
+	if rc.Task.DevOps != nil && strings.EqualFold(strings.TrimSpace(rc.Task.DevOps.PipelineStatus), "success") {
+		return true
+	}
+	evidenceCorpus := strings.ToLower(strings.Join([]string{
+		rc.Task.Summary,
+		rc.ScreenTail,
+		strings.Join(rc.StepHighlights, "\n"),
+	}, "\n"))
+	if strings.TrimSpace(evidenceCorpus) == "" {
+		return false
+	}
+	return intelContainsAny(evidenceCorpus, []string{
+		"go test", "mvn test", "npm test", "pytest", "build success", "tests run:",
+		"passed", "exit 0", "exit code 0", "单元测试通过", "编译通过", "接口验收", "测试通过", "验证通过",
+	})
+}
+
 func intelStaticCrossReview(task domain.Task, diffStat, diffText string) []domain.ReviewFinding {
+	return intelStaticCrossReviewFull(intelCrossReviewContext{
+		Task:        task,
+		ScopedFiles: task.Files,
+		DiffStat:    diffStat,
+		DiffText:    diffText,
+	})
+}
+
+func intelStaticCrossReviewFull(rc intelCrossReviewContext) []domain.ReviewFinding {
+	task := rc.Task
+	diffText := rc.DiffText
 	findings := make([]domain.ReviewFinding, 0)
 	nextID := 1
 	addFinding := func(sev, file string, line int, title, detail, suggestion string) {
@@ -7915,10 +8688,8 @@ func intelStaticCrossReview(task domain.Task, diffStat, diffText string) []domai
 		nextID++
 	}
 
-	// 1. Missing verification / test execution
-	verify := strings.TrimSpace(task.VerifyResult)
-	verifyLower := strings.ToLower(verify)
-	if verify == "" || intelContainsAny(verifyLower, []string{"未验证", "未执行", "未运行", "跳过测试", "skip", "not run"}) {
+	// 1. Missing verification / test execution (checks VerifyResult + Summary + ScreenTail + Steps + DevOps)
+	if !intelHasEvidenceOfVerification(rc) {
 		addFinding("medium", "", 0,
 			"缺少构建或测试验证记录",
 			"任务未记录已通过的单元测试、构建或关键路径验证结果，无法确认改动未引入回归。",
@@ -7938,7 +8709,11 @@ func intelStaticCrossReview(task domain.Task, diffStat, diffText string) []domai
 	hasTestFile := false
 	addedCodeLines := 0
 
-	for _, fc := range task.Files {
+	scanFiles := rc.ScopedFiles
+	if len(scanFiles) == 0 {
+		scanFiles = task.Files
+	}
+	for _, fc := range scanFiles {
 		fp := strings.TrimSpace(fc.Path)
 		if fp == "" {
 			continue

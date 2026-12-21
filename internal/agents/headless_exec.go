@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sysutil"
@@ -39,11 +41,13 @@ type HeadlessTurnSpec struct {
 	ImagePaths         []string
 	Model              string
 	Effort             string
-	PermissionMode     domain.PermissionMode
-	Mode                HeadlessMode
-	AllowReadOnlyTools  bool
-	EnableSlashCommands bool
-	StationOverride     domain.StationOverride
+	PermissionMode        domain.PermissionMode
+	Mode                  HeadlessMode
+	AllowReadOnlyTools    bool
+	AllowFullCapabilities bool
+	EnableSlashCommands   bool
+	ResumeSessionID       string
+	StationOverride       domain.StationOverride
 	CustomAgent        *domain.CustomAgentConfig
 	SystemPrompt       string
 	UserPrompt         string
@@ -116,6 +120,10 @@ func agyIsolatedMCPEnvWithDir() ([]string, string, func()) {
 			continue
 		}
 		k := kv[:eq]
+		ku := strings.ToUpper(k)
+		if ku == "ORCA_AGENT_HOOK_PORT" || ku == "ORCA_AGENT_HOOK_TOKEN" || ku == "ORCA_PANE_KEY" || ku == "ORCA_AGENT_HOOK_ENDPOINT" {
+			continue
+		}
 		if strings.EqualFold(k, "USERPROFILE") {
 			out = append(out, k+"="+tmpHome)
 			hasUserProfile = true
@@ -140,6 +148,7 @@ func agyIsolatedMCPEnvWithDir() ([]string, string, func()) {
 		// spawning detached `agy.exe --bg-updater` processes that flash Windows Terminal.
 		out = append(out, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
 	}
+	out = append(out, "DISABLE_AUTOUPDATER=1", "DISABLE_AUTO_UPDATE=true")
 	return out, tmpHome, func() { _ = os.RemoveAll(tmpHome) }
 }
 
@@ -312,7 +321,7 @@ func ResolveHostSubAgentKind(requestedSubAgent string, ov domain.StationOverride
 
 func resolveHeadlessWorkDir(spec HeadlessTurnSpec) string {
 	wd := strings.TrimSpace(spec.WorkDir)
-	if wd == "" && spec.AllowReadOnlyTools && len(spec.ExtraDirs) > 0 {
+	if wd == "" && (spec.AllowReadOnlyTools || spec.AllowFullCapabilities) && len(spec.ExtraDirs) > 0 {
 		wd = strings.TrimSpace(spec.ExtraDirs[0])
 	}
 	if wd != "" {
@@ -330,13 +339,16 @@ func combineHeadlessPrompts(systemPrompt, userPrompt string) string {
 	return userPrompt
 }
 
-// BuildClaudeHeadlessArgs constructs official Claude Code single-turn print args for both ephemeral & persistent modes.
+// BuildClaudeHeadlessArgs constructs official Claude Code single-turn print args for ephemeral, persistent, or full-capability modes.
 func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, string) {
 	validWorkDir := resolveHeadlessWorkDir(spec)
 	if legacy {
 		args := []string{"-p", "--output-format", "text", "--dangerously-skip-permissions"}
 		if m := strings.TrimSpace(spec.Model); m != "" {
 			args = append(args, "--model", m)
+		}
+		if spec.AllowFullCapabilities {
+			return args, validWorkDir
 		}
 		if spec.AllowReadOnlyTools {
 			args = append(args, "--tools", "Read,Grep,Glob")
@@ -348,7 +360,7 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 
 	effort := strings.ToLower(strings.TrimSpace(spec.Effort))
 	if effort != "low" && effort != "medium" && effort != "high" {
-		if spec.AllowReadOnlyTools {
+		if spec.AllowFullCapabilities || spec.AllowReadOnlyTools {
 			effort = "medium"
 		} else {
 			effort = "low"
@@ -360,7 +372,7 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 		"--dangerously-skip-permissions",
 		"--effort", effort,
 	}
-	if spec.Mode != HeadlessModePersistent {
+	if !spec.AllowFullCapabilities && spec.Mode != HeadlessModePersistent {
 		args = append(args,
 			"--strict-mcp-config",
 			"--mcp-config", `{"mcpServers":{}}`,
@@ -373,6 +385,15 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 	}
 	if m := strings.TrimSpace(spec.Model); m != "" {
 		args = append(args, "--model", m)
+	}
+	if spec.AllowFullCapabilities {
+		if rid := strings.TrimSpace(spec.ResumeSessionID); rid != "" {
+			args = append(args, "--resume", rid)
+		}
+		for _, d := range CollapseExtraDirs(validWorkDir, spec.ExtraDirs, 12) {
+			args = append(args, "--add-dir", d)
+		}
+		return args, validWorkDir
 	}
 	if spec.AllowReadOnlyTools {
 		args = append(args,
@@ -392,14 +413,18 @@ func BuildClaudeHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, stri
 	return args, validWorkDir
 }
 
-// BuildCodexHeadlessArgs constructs official `codex exec` read-only single-turn args.
+// BuildCodexHeadlessArgs constructs official `codex exec` single-turn args (read-only by default, or full-access when AllowFullCapabilities=true).
 func BuildCodexHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, string) {
 	args := []string{"exec", "--skip-git-repo-check"}
-	if !legacy && spec.Mode != HeadlessModePersistent {
+	if !legacy && !spec.AllowFullCapabilities && spec.Mode != HeadlessModePersistent {
 		args = append(args, "--ephemeral")
 	}
-	args = append(args, "-s", "read-only", "-c", `approval_policy="never"`)
-	if !legacy && spec.Mode != HeadlessModePersistent {
+	sandboxMode := "read-only"
+	if spec.AllowFullCapabilities {
+		sandboxMode = "danger-full-access"
+	}
+	args = append(args, "-s", sandboxMode, "-c", `approval_policy="never"`)
+	if !legacy && !spec.AllowFullCapabilities && spec.Mode != HeadlessModePersistent {
 		args = append(args, "-c", "features.hooks=false")
 	}
 	if m := strings.TrimSpace(spec.Model); m != "" {
@@ -412,7 +437,7 @@ func BuildCodexHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, strin
 	if validWorkDir != "" {
 		args = append(args, "-C", validWorkDir)
 	}
-	if spec.AllowReadOnlyTools {
+	if spec.AllowFullCapabilities || spec.AllowReadOnlyTools {
 		for _, d := range CollapseExtraDirs(validWorkDir, spec.ExtraDirs, 12) {
 			args = append(args, "--add-dir", d)
 		}
@@ -429,7 +454,11 @@ func BuildCodexHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, strin
 				seenImg[strings.ToLower(p)] = true
 				args = append(args, "-i", p)
 				imgCount++
-				if imgCount >= 6 {
+				maxImgs := 6
+				if spec.AllowFullCapabilities {
+					maxImgs = 16
+				}
+				if imgCount >= maxImgs {
 					break
 				}
 			}
@@ -439,42 +468,56 @@ func BuildCodexHeadlessArgs(spec HeadlessTurnSpec, legacy bool) ([]string, strin
 	return args, validWorkDir
 }
 
-// BuildAgyHeadlessArgs constructs official Antigravity CLI (`agy`) read-only single-turn args.
-// Uses `--dangerously-skip-permissions` + `--settings` hard-deny: allows native in-process `read_file`
-// when AllowReadOnlyTools=true while hard-denying `command(*)` (matching Claude's `--tools Read,Grep,Glob`)
-// so read-only Code Review / AI Split turns never spawn PowerShell/cmd.exe (which triggers Windows 11
-// Default Terminal COM handoff flashing visible black Windows Terminal windows on WinSta0\Default).
+// BuildAgyHeadlessArgs constructs official Antigravity CLI (`agy`) single-turn args.
+// In read-only/isolated mode (AllowFullCapabilities=false), hard-denies shell & write tools to prevent
+// unintended edits or Windows Terminal flashes. When AllowFullCapabilities=true (e.g. interactive Chat),
+// unlocks full MCP, shell, file, subagent, and slash-command capabilities matching the user's native agy CLI.
 func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
-	denyList := []string{
-		"write_file(*)",
-		"edit_file(*)",
-		"mcp(*)",
-		"invoke_subagent(*)",
-		"define_subagent(*)",
-		"swarm(*)",
-		"run_workflow(*)",
-		"schedule(*)",
-		"command(*)",
-	}
-	if !spec.AllowReadOnlyTools {
-		denyList = append(denyList, "read_file(*)", "search_web(*)")
-	}
-	settingsObj := map[string]any{
-		"allowNonWorkspaceAccess": spec.AllowReadOnlyTools,
-		"permissions": map[string]any{
-			"deny": denyList,
-		},
-	}
-	settingsBytes, _ := json.Marshal(settingsObj)
 	args := []string{
+		"--no-server",
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--dangerously-skip-permissions",
 	}
-	if !spec.EnableSlashCommands {
-		args = append(args, "--disable-slash-commands")
+	if spec.AllowFullCapabilities {
+		if rid := strings.TrimSpace(spec.ResumeSessionID); rid != "" {
+			args = append(args, "--conversation", rid)
+		}
+		settingsBytes, _ := json.Marshal(map[string]any{
+			"allowNonWorkspaceAccess": true,
+			"statusLine":              nil,
+			"title":                   nil,
+		})
+		args = append(args, "--settings", string(settingsBytes))
+	} else {
+		denyList := []string{
+			"write_file(*)",
+			"edit_file(*)",
+			"mcp(*)",
+			"invoke_subagent(*)",
+			"define_subagent(*)",
+			"swarm(*)",
+			"run_workflow(*)",
+			"schedule(*)",
+			"command(*)",
+		}
+		if !spec.AllowReadOnlyTools {
+			denyList = append(denyList, "read_file(*)", "search_web(*)")
+		}
+		settingsObj := map[string]any{
+			"allowNonWorkspaceAccess": spec.AllowReadOnlyTools,
+			"statusLine":              nil,
+			"title":                   nil,
+			"permissions": map[string]any{
+				"deny": denyList,
+			},
+		}
+		settingsBytes, _ := json.Marshal(settingsObj)
+		if !spec.EnableSlashCommands {
+			args = append(args, "--disable-slash-commands")
+		}
+		args = append(args, "--settings", string(settingsBytes))
 	}
-	args = append(args, "--settings", string(settingsBytes))
 	model := strings.TrimSpace(spec.Model)
 	if model != "" {
 		args = append(args, "--model", model)
@@ -483,14 +526,12 @@ func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
 	if !AgyModelHasExplicitEffort(model) {
 		if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max" {
 			args = append(args, "--effort", effort)
-		} else if model == "" && !spec.AllowReadOnlyTools {
+		} else if model == "" && !spec.AllowReadOnlyTools && !spec.AllowFullCapabilities {
 			args = append(args, "--effort", "low")
 		}
 	}
 	validWorkDir := resolveHeadlessWorkDir(spec)
-	// In ephemeral mode, allowNonWorkspaceAccess=true already lets agy read/rg any listed repository path directly
-	// without scanning huge multi-repo trees or loading workspace AGENTS.md rule packs; only mount --add-dir in persistent mode.
-	if spec.AllowReadOnlyTools && spec.Mode == HeadlessModePersistent {
+	if spec.AllowFullCapabilities || (spec.AllowReadOnlyTools && spec.Mode == HeadlessModePersistent) {
 		for _, d := range CollapseExtraDirs(validWorkDir, spec.ExtraDirs, 4) {
 			args = append(args, "--add-dir", d)
 		}
@@ -498,11 +539,16 @@ func BuildAgyHeadlessArgs(spec HeadlessTurnSpec) ([]string, string) {
 	return args, validWorkDir
 }
 
-// BuildCursorHeadlessSingleTurnArgs constructs official Cursor CLI read-only single-turn args.
+// BuildCursorHeadlessSingleTurnArgs constructs official Cursor CLI single-turn args.
 func BuildCursorHeadlessSingleTurnArgs(spec HeadlessTurnSpec) ([]string, string) {
-	args := []string{"-p", "--output-format", "text", "--mode", "ask", "--trust"}
-	if spec.Mode == HeadlessModePersistent {
-		args = append(args, "--approve-mcps")
+	var args []string
+	if spec.AllowFullCapabilities {
+		args = []string{"-p", "--output-format", "text", "--force", "--approve-mcps", "--trust"}
+	} else {
+		args = []string{"-p", "--output-format", "text", "--mode", "ask", "--trust"}
+		if spec.Mode == HeadlessModePersistent {
+			args = append(args, "--approve-mcps")
+		}
 	}
 	if m := strings.TrimSpace(spec.Model); m != "" {
 		args = append(args, "--model", m)
@@ -511,7 +557,7 @@ func BuildCursorHeadlessSingleTurnArgs(spec HeadlessTurnSpec) ([]string, string)
 	if validWorkDir != "" {
 		args = append(args, "--workspace", validWorkDir)
 	}
-	if spec.AllowReadOnlyTools {
+	if spec.AllowFullCapabilities || spec.AllowReadOnlyTools {
 		for _, d := range CollapseExtraDirs(validWorkDir, spec.ExtraDirs, 12) {
 			args = append(args, "--add-dir", d)
 		}
@@ -597,10 +643,457 @@ func resolveDirectWindowsCLI(stationID domain.StationID, exePath string, args []
 	return exe, args, nil
 }
 
+// runHiddenProcessStreaming starts a hidden process via sysutil.StartHiddenProcess, feeds stdin,
+// streams stdout chunks in real time to onStdoutChunk (when non-nil), drains stderr concurrently,
+// and kills the process immediately if ctx is canceled.
+func runHiddenProcessStreaming(
+	ctx context.Context,
+	exe string,
+	args []string,
+	dir string,
+	env []string,
+	stdinText string,
+	onStdoutChunk func([]byte),
+) ([]byte, []byte, error) {
+	proc, err := sysutil.StartHiddenProcess(ctx, exe, args, dir, env)
+	if err != nil {
+		return nil, nil, err
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = proc.Kill()
+		case <-done:
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if proc.Stdin != nil {
+			if stdinText != "" {
+				_, _ = io.WriteString(proc.Stdin, stdinText)
+			}
+			_ = proc.Stdin.Close()
+		}
+	}()
+
+	var stderrBuf bytes.Buffer
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if proc.Stderr != nil {
+			_, _ = io.Copy(&stderrBuf, proc.Stderr)
+			_ = proc.Stderr.Close()
+		}
+	}()
+
+	var stdoutBuf bytes.Buffer
+	if proc.Stdout != nil {
+		tmp := make([]byte, 4096)
+		for {
+			n, rErr := proc.Stdout.Read(tmp)
+			if n > 0 {
+				chunk := tmp[:n]
+				stdoutBuf.Write(chunk)
+				if onStdoutChunk != nil {
+					onStdoutChunk(chunk)
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		_ = proc.Stdout.Close()
+	}
+
+	wg.Wait()
+	waitErr := proc.Wait()
+	if ctx.Err() != nil {
+		return stdoutBuf.Bytes(), stderrBuf.Bytes(), ctx.Err()
+	}
+	return stdoutBuf.Bytes(), stderrBuf.Bytes(), waitErr
+}
+
+func humanizeStreamToolName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "工具"
+	}
+	if strings.HasPrefix(name, "mcp_") {
+		name = strings.TrimPrefix(name, "mcp_")
+	}
+	switch name {
+	case "read_file", "Read":
+		return "读取文件"
+	case "write_file", "Write":
+		return "写入文件"
+	case "edit_file", "Edit":
+		return "编辑文件"
+	case "run_command", "Bash":
+		return "执行命令"
+	case "search_web", "WebSearch":
+		return "网页搜索"
+	case "Grep", "Glob", "agy-fast_fast_batch_search":
+		return "检索代码"
+	case "call_mcp_tool":
+		return "调用 MCP 工具"
+	default:
+		if len(name) > 44 {
+			return name[:44] + "…"
+		}
+		return "调用 " + name
+	}
+}
+
+// agyStreamLineParser incrementally parses Antigravity CLI `--output-format stream-json` NDJSON lines
+// and invokes onPartial / onActivity / onSessionID in real time.
+type agyStreamLineParser struct {
+	pending        []byte
+	accum          strings.Builder
+	finalResult    string
+	streamErr      string
+	sessionID      string
+	sawNonTextStep bool
+	onPartial      func(string)
+	onActivity     func(string)
+	onSessionID    func(string)
+}
+
+func (p *agyStreamLineParser) recordSessionID(cid string) {
+	cid = strings.TrimSpace(cid)
+	if cid == "" || cid == p.sessionID {
+		return
+	}
+	p.sessionID = cid
+	if p.onSessionID != nil {
+		p.onSessionID(cid)
+	}
+}
+
+func (p *agyStreamLineParser) feed(chunk []byte) {
+	p.pending = append(p.pending, chunk...)
+	for {
+		nl := bytes.IndexByte(p.pending, '\n')
+		if nl < 0 {
+			break
+		}
+		line := bytes.TrimSpace(p.pending[:nl])
+		p.pending = p.pending[nl+1:]
+		p.processLine(line)
+	}
+}
+
+func (p *agyStreamLineParser) flush() {
+	if line := bytes.TrimSpace(p.pending); len(line) > 0 {
+		p.processLine(line)
+	}
+	p.pending = nil
+}
+
+func (p *agyStreamLineParser) processLine(line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	var env map[string]any
+	if json.Unmarshal(line, &env) != nil {
+		return
+	}
+	if cid, _ := env["conversation_id"].(string); cid != "" {
+		p.recordSessionID(cid)
+	}
+	if sid, _ := env["session_id"].(string); sid != "" {
+		p.recordSessionID(sid)
+	}
+	switch env["event"] {
+	case "init":
+		if initObj, ok := env["init"].(map[string]any); ok {
+			if cid, _ := initObj["conversation_id"].(string); cid != "" {
+				p.recordSessionID(cid)
+			}
+		}
+	case "result":
+		if resObj, ok := env["result"].(map[string]any); ok {
+			if cid, _ := resObj["conversation_id"].(string); cid != "" {
+				p.recordSessionID(cid)
+			}
+			if st, _ := resObj["status"].(string); st != "" && !strings.EqualFold(st, "SUCCESS") {
+				if em, _ := resObj["error"].(string); strings.TrimSpace(em) != "" {
+					p.streamErr = strings.TrimSpace(em)
+				} else {
+					p.streamErr = fmt.Sprintf("Antigravity status=%s", st)
+				}
+				return
+			}
+			if resp, _ := resObj["response"].(string); strings.TrimSpace(resp) != "" {
+				p.finalResult = strings.TrimSpace(resp)
+				if p.onActivity != nil {
+					p.onActivity("")
+				}
+				if p.onPartial != nil {
+					p.onPartial(p.finalResult)
+				}
+			}
+		}
+	case "step_update":
+		if su, ok := env["step_update"].(map[string]any); ok {
+			if cid, _ := su["conversation_id"].(string); cid != "" {
+				p.recordSessionID(cid)
+			}
+			stType, _ := su["step_type"].(string)
+			if stType == "agent_response" {
+				if delta, _ := su["text_delta"].(string); delta != "" {
+					if p.sawNonTextStep && p.accum.Len() > 0 && !strings.HasSuffix(p.accum.String(), "\n") && !strings.HasPrefix(delta, "\n") {
+						p.accum.WriteString("\n\n")
+					}
+					p.sawNonTextStep = false
+					p.accum.WriteString(delta)
+					if p.onActivity != nil {
+						p.onActivity("")
+					}
+					if p.onPartial != nil {
+						p.onPartial(p.accum.String())
+					}
+				}
+			} else if stType != "" {
+				p.sawNonTextStep = true
+				if p.onActivity != nil {
+					toolName, _ := su["tool_name"].(string)
+					if toolName == "" {
+						if ti, _ := su["tool_info"].(map[string]any); ti != nil {
+							toolName, _ = ti["name"].(string)
+						}
+					}
+					if toolName == "" {
+						toolName, _ = su["name"].(string)
+					}
+					if toolName != "" {
+						p.onActivity("正在" + humanizeStreamToolName(toolName) + "…")
+					} else if strings.Contains(strings.ToLower(stType), "think") || strings.Contains(strings.ToLower(stType), "thought") {
+						p.onActivity("正在深度思考…")
+					}
+				}
+			}
+		}
+	}
+}
+
+// claudeStreamLineParser incrementally parses Claude Code `--output-format stream-json --verbose --include-partial-messages`
+// NDJSON lines and emits partial assistant text, tool activity, and session_id live.
+type claudeStreamLineParser struct {
+	pending       []byte
+	accum         strings.Builder
+	finalResult   string
+	streamErr     string
+	sessionID     string
+	sawDelta      bool
+	sawToolOrTurn bool
+	onPartial     func(string)
+	onActivity    func(string)
+	onSessionID   func(string)
+}
+
+func (p *claudeStreamLineParser) recordSessionID(sid string) {
+	sid = strings.TrimSpace(sid)
+	if sid == "" || sid == p.sessionID {
+		return
+	}
+	p.sessionID = sid
+	if p.onSessionID != nil {
+		p.onSessionID(sid)
+	}
+}
+
+func (p *claudeStreamLineParser) feed(chunk []byte) {
+	p.pending = append(p.pending, chunk...)
+	for {
+		nl := bytes.IndexByte(p.pending, '\n')
+		if nl < 0 {
+			break
+		}
+		line := bytes.TrimSpace(p.pending[:nl])
+		p.pending = p.pending[nl+1:]
+		p.processLine(line)
+	}
+}
+
+func (p *claudeStreamLineParser) flush() {
+	if line := bytes.TrimSpace(p.pending); len(line) > 0 {
+		p.processLine(line)
+	}
+	p.pending = nil
+}
+
+func (p *claudeStreamLineParser) processLine(line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	var ev map[string]any
+	if json.Unmarshal(line, &ev) != nil {
+		return
+	}
+	if sid, _ := ev["session_id"].(string); sid != "" {
+		p.recordSessionID(sid)
+	}
+	evType, _ := ev["type"].(string)
+	switch evType {
+	case "stream_event":
+		inner, _ := ev["event"].(map[string]any)
+		if inner == nil {
+			return
+		}
+		innerType, _ := inner["type"].(string)
+		if innerType == "content_block_delta" {
+			if deltaObj, _ := inner["delta"].(map[string]any); deltaObj != nil {
+				if dt, _ := deltaObj["type"].(string); dt == "text_delta" {
+					if txt, _ := deltaObj["text"].(string); txt != "" {
+						if p.sawToolOrTurn && p.accum.Len() > 0 && !strings.HasSuffix(p.accum.String(), "\n") && !strings.HasPrefix(txt, "\n") {
+							p.accum.WriteString("\n\n")
+						}
+						p.sawToolOrTurn = false
+						p.sawDelta = true
+						p.accum.WriteString(txt)
+						if p.onActivity != nil {
+							p.onActivity("")
+						}
+						if p.onPartial != nil {
+							p.onPartial(p.accum.String())
+						}
+					}
+				}
+			}
+		} else if innerType == "content_block_start" {
+			if cb, _ := inner["content_block"].(map[string]any); cb != nil {
+				if cbType, _ := cb["type"].(string); cbType == "tool_use" {
+					p.sawToolOrTurn = true
+					if p.onActivity != nil {
+						name, _ := cb["name"].(string)
+						p.onActivity("正在" + humanizeStreamToolName(name) + "…")
+					}
+				}
+			}
+		}
+	case "assistant":
+		if p.sawDelta {
+			return
+		}
+		msg, _ := ev["message"].(map[string]any)
+		content, _ := msg["content"].([]any)
+		var turnText strings.Builder
+		for _, rawBlk := range content {
+			blk, _ := rawBlk.(map[string]any)
+			if blk == nil {
+				continue
+			}
+			if bt, _ := blk["type"].(string); bt == "text" {
+				if txt, _ := blk["text"].(string); txt != "" {
+					turnText.WriteString(txt)
+				}
+			}
+		}
+		if s := turnText.String(); s != "" {
+			if p.accum.Len() > 0 && !strings.HasSuffix(p.accum.String(), "\n") {
+				p.accum.WriteString("\n\n")
+			}
+			p.accum.WriteString(s)
+			if p.onActivity != nil {
+				p.onActivity("")
+			}
+			if p.onPartial != nil {
+				p.onPartial(p.accum.String())
+			}
+		}
+	case "result":
+		if isErr, _ := ev["is_error"].(bool); isErr {
+			if em, _ := ev["result"].(string); strings.TrimSpace(em) != "" {
+				p.streamErr = strings.TrimSpace(em)
+			}
+			return
+		}
+		if resStr, _ := ev["result"].(string); strings.TrimSpace(resStr) != "" {
+			p.finalResult = strings.TrimSpace(resStr)
+			if p.onActivity != nil {
+				p.onActivity("")
+			}
+			if p.onPartial != nil {
+				p.onPartial(p.finalResult)
+			}
+		}
+	}
+}
+
+func claudeArgsWithStreamJSON(args []string) []string {
+	out := make([]string, 0, len(args)+2)
+	replaced := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--output-format" && i+1 < len(args) {
+			out = append(out, "--output-format", "stream-json")
+			replaced = true
+			i++
+			continue
+		}
+		out = append(out, args[i])
+	}
+	if !replaced {
+		out = append(out, "--output-format", "stream-json")
+	}
+	out = append(out, "--verbose", "--include-partial-messages")
+	return out
+}
+
 func runClaudeHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
+	streamCb := streamTextCallbackFromCtx(ctx)
+	actCb := streamActivityCallbackFromCtx(ctx)
+	sessCb := nativeSessionIDCallbackFromCtx(ctx)
 	args, validWorkDir := BuildClaudeHeadlessArgs(spec, false)
+	if streamCb != nil || actCb != nil || sessCb != nil {
+		streamArgs := claudeArgsWithStreamJSON(args)
+		runExe, runArgs, _ := resolveDirectWindowsCLI(domain.StationClaude, spec.ExecutablePath, streamArgs)
+		parser := &claudeStreamLineParser{onPartial: streamCb, onActivity: actCb, onSessionID: sessCb}
+		out, stderrBytes, err := runHiddenProcessStreaming(ctx, runExe, runArgs, validWorkDir, nil, prompt, parser.feed)
+		parser.flush()
+		if parser.streamErr != "" {
+			return "", errors.New(parser.streamErr)
+		}
+		if parser.finalResult != "" {
+			return parser.finalResult, nil
+		}
+		if s := strings.TrimSpace(parser.accum.String()); s != "" {
+			return s, nil
+		}
+		errLow := strings.ToLower(string(stderrBytes))
+		// If this Claude CLI version does not support stream-json/include-partial-messages, fall through cleanly to text mode.
+		if err != nil && !strings.Contains(errLow, "unknown option") && !strings.Contains(errLow, "unrecognized") && !strings.Contains(errLow, "stream-json") && !strings.Contains(errLow, "include-partial-messages") {
+			if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
+				return "", errors.New(msg)
+			}
+			if msg := ExtractConciseCLIError(string(out)); msg != "" {
+				return "", errors.New(msg)
+			}
+			return "", err
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+
 	runExe, runArgs, _ := resolveDirectWindowsCLI(domain.StationClaude, spec.ExecutablePath, args)
-	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, runExe, runArgs, validWorkDir, nil, prompt)
+	var out, stderrBytes []byte
+	var err error
+	if streamCb != nil {
+		var acc strings.Builder
+		out, stderrBytes, err = runHiddenProcessStreaming(ctx, runExe, runArgs, validWorkDir, nil, prompt, func(chunk []byte) {
+			acc.Write(chunk)
+			if s := strings.TrimSpace(acc.String()); s != "" {
+				streamCb(s)
+			}
+		})
+	} else {
+		out, stderrBytes, err = sysutil.RunHiddenProcess(ctx, runExe, runArgs, validWorkDir, nil, prompt)
+	}
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		return strings.TrimSpace(string(out)), nil
 	}
@@ -629,9 +1122,22 @@ func runClaudeHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt st
 }
 
 func runCodexHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
+	streamCb := streamTextCallbackFromCtx(ctx)
 	args, validWorkDir := BuildCodexHeadlessArgs(spec, false)
 	env := CodexSandboxSafeEnv()
-	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, validWorkDir, env, prompt)
+	var out, stderrBytes []byte
+	var err error
+	if streamCb != nil {
+		var acc strings.Builder
+		out, stderrBytes, err = runHiddenProcessStreaming(ctx, spec.ExecutablePath, args, validWorkDir, env, prompt, func(chunk []byte) {
+			acc.Write(chunk)
+			if s := strings.TrimSpace(acc.String()); s != "" {
+				streamCb(s)
+			}
+		})
+	} else {
+		out, stderrBytes, err = sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, validWorkDir, env, prompt)
+	}
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		return strings.TrimSpace(string(out)), nil
 	}
@@ -659,11 +1165,14 @@ func runCodexHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt str
 }
 
 func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
+	streamCb := streamTextCallbackFromCtx(ctx)
+	actCb := streamActivityCallbackFromCtx(ctx)
+	sessCb := nativeSessionIDCallbackFromCtx(ctx)
 	payload := FormatAgyStreamInput(prompt)
 	args, validWorkDir := BuildAgyHeadlessArgs(spec)
 	var runEnv []string
 	runDir := validWorkDir
-	if spec.Mode != HeadlessModePersistent {
+	if !spec.AllowFullCapabilities && spec.Mode != HeadlessModePersistent {
 		if isoEnv, isoDir, cleanup := agyIsolatedMCPEnvWithDir(); len(isoEnv) > 0 {
 			runEnv = isoEnv
 			if isoDir != "" {
@@ -674,56 +1183,46 @@ func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt strin
 			defer cleanup()
 		}
 	} else {
-		runEnv = append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
-	}
-	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, runDir, runEnv, payload)
-	var finalResp strings.Builder
-	var streamErr string
-	for _, rawLine := range bytes.Split(out, []byte{'\n'}) {
-		line := bytes.TrimSpace(rawLine)
-		if len(line) == 0 {
-			continue
-		}
-		var env map[string]any
-		if json.Unmarshal(line, &env) != nil {
-			continue
-		}
-		switch env["event"] {
-		case "result":
-			if resObj, ok := env["result"].(map[string]any); ok {
-				if st, _ := resObj["status"].(string); st != "" && !strings.EqualFold(st, "SUCCESS") {
-					if em, _ := resObj["error"].(string); strings.TrimSpace(em) != "" {
-						streamErr = strings.TrimSpace(em)
-					} else {
-						streamErr = fmt.Sprintf("Antigravity status=%s", st)
-					}
+		baseEnv := os.Environ()
+		runEnv = make([]string, 0, len(baseEnv)+3)
+		for _, kv := range baseEnv {
+			if eq := strings.IndexByte(kv, '='); eq > 0 {
+				ku := strings.ToUpper(kv[:eq])
+				if ku == "ORCA_AGENT_HOOK_PORT" || ku == "ORCA_AGENT_HOOK_TOKEN" || ku == "ORCA_PANE_KEY" || ku == "ORCA_AGENT_HOOK_ENDPOINT" {
 					continue
 				}
-				if resp, _ := resObj["response"].(string); strings.TrimSpace(resp) != "" {
-					return strings.TrimSpace(resp), nil
-				}
 			}
-		case "step_update":
-			if su, ok := env["step_update"].(map[string]any); ok {
-				if su["step_type"] == "agent_response" {
-					if delta, _ := su["text_delta"].(string); delta != "" {
-						finalResp.WriteString(delta)
-					}
-				}
-			}
+			runEnv = append(runEnv, kv)
 		}
+		runEnv = append(runEnv, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "DISABLE_AUTOUPDATER=1", "DISABLE_AUTO_UPDATE=true")
 	}
-	if streamErr != "" {
-		return "", errors.New(streamErr)
+
+	parser := &agyStreamLineParser{onPartial: streamCb, onActivity: actCb, onSessionID: sessCb}
+	var stderrBytes []byte
+	var err error
+	if streamCb != nil || actCb != nil || sessCb != nil {
+		_, stderrBytes, err = runHiddenProcessStreaming(ctx, spec.ExecutablePath, args, runDir, runEnv, payload, parser.feed)
+	} else {
+		var out []byte
+		out, stderrBytes, err = sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, runDir, runEnv, payload)
+		parser.feed(out)
+	}
+	parser.flush()
+
+	if parser.streamErr != "" {
+		return "", errors.New(parser.streamErr)
+	}
+	if parser.finalResult != "" {
+		return parser.finalResult, nil
+	}
+	if s := strings.TrimSpace(parser.accum.String()); s != "" {
+		return s, nil
 	}
 	if err != nil {
 		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
 		}
 		return "", err
-	}
-	if s := strings.TrimSpace(finalResp.String()); s != "" {
-		return s, nil
 	}
 	if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 		return "", errors.New(msg)
@@ -732,9 +1231,22 @@ func runAgyHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt strin
 }
 
 func runCursorHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
+	streamCb := streamTextCallbackFromCtx(ctx)
 	args, validWorkDir := BuildCursorHeadlessSingleTurnArgs(spec)
 	runExe, runArgs, runEnv := resolveDirectWindowsCLI(domain.StationCursor, spec.ExecutablePath, args)
-	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, runExe, runArgs, validWorkDir, runEnv, prompt)
+	var out, stderrBytes []byte
+	var err error
+	if streamCb != nil {
+		var acc strings.Builder
+		out, stderrBytes, err = runHiddenProcessStreaming(ctx, runExe, runArgs, validWorkDir, runEnv, prompt, func(chunk []byte) {
+			acc.Write(chunk)
+			if s := strings.TrimSpace(acc.String()); s != "" {
+				streamCb(s)
+			}
+		})
+	} else {
+		out, stderrBytes, err = sysutil.RunHiddenProcess(ctx, runExe, runArgs, validWorkDir, runEnv, prompt)
+	}
 	if err != nil {
 		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)
@@ -745,6 +1257,7 @@ func runCursorHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt st
 }
 
 func runDeepSeekHarnessHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, prompt string) (string, error) {
+	streamCb := streamTextCallbackFromCtx(ctx)
 	ov := spec.StationOverride
 	if m := strings.TrimSpace(spec.Model); m != "" {
 		ov.DefaultModel = m
@@ -764,7 +1277,19 @@ func runDeepSeekHarnessHeadlessTurn(ctx context.Context, spec HeadlessTurnSpec, 
 		env = append(env, "DEEPSEEK_MODEL="+m)
 	}
 	wd := resolveHeadlessWorkDir(spec)
-	out, stderrBytes, err := sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, wd, env, prompt)
+	var out, stderrBytes []byte
+	var err error
+	if streamCb != nil {
+		var acc strings.Builder
+		out, stderrBytes, err = runHiddenProcessStreaming(ctx, spec.ExecutablePath, args, wd, env, prompt, func(chunk []byte) {
+			acc.Write(chunk)
+			if s := strings.TrimSpace(acc.String()); s != "" {
+				streamCb(s)
+			}
+		})
+	} else {
+		out, stderrBytes, err = sysutil.RunHiddenProcess(ctx, spec.ExecutablePath, args, wd, env, prompt)
+	}
 	if err != nil {
 		if msg := ExtractConciseCLIError(string(stderrBytes)); msg != "" {
 			return "", errors.New(msg)

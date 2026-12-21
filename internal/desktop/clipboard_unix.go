@@ -3,9 +3,14 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"net/url"
 	"os"
 	"os/exec"
@@ -14,8 +19,53 @@ import (
 	"strings"
 	"time"
 
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
+
 	"starhelm/internal/domain"
 )
+
+// CopyImageToClipboard writes an image as PNG to the macOS or Linux clipboard.
+func CopyImageToClipboard(rawBytes []byte) error {
+	if len(rawBytes) == 0 {
+		return errors.New("图片内容为空")
+	}
+	img, _, err := image.Decode(bytes.NewReader(rawBytes))
+	if err != nil {
+		return fmt.Errorf("无法解析图片格式: %w", err)
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if runtime.GOOS == "darwin" {
+		tmp, err := os.CreateTemp("", "starhelm-clip-*.png")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmp.Name()
+		_, wErr := tmp.Write(pngBuf.Bytes())
+		_ = tmp.Close()
+		defer os.Remove(tmpPath)
+		if wErr != nil {
+			return wErr
+		}
+		script := fmt.Sprintf(`set the clipboard to (read (POSIX file %q) as «class PNGf»)`, tmpPath)
+		return exec.CommandContext(ctx, "osascript", "-e", script).Run()
+	}
+	var cmd *exec.Cmd
+	if _, err := exec.LookPath("wl-copy"); err == nil {
+		cmd = exec.CommandContext(ctx, "wl-copy", "-t", "image/png")
+	} else if _, err := exec.LookPath("xclip"); err == nil {
+		cmd = exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-t", "image/png", "-i")
+	} else {
+		return errors.New("未找到支持图片的系统剪贴板工具（wl-copy / xclip）")
+	}
+	cmd.Stdin = bytes.NewReader(pngBuf.Bytes())
+	return cmd.Run()
+}
 
 // CopyTextToClipboard writes UTF-8 text to the macOS (pbcopy) or Linux clipboard.
 func CopyTextToClipboard(text string) error {

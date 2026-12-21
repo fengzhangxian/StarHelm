@@ -667,12 +667,26 @@
     }
     return clampModalGeom({ left: nextL, top: nextT, width: nextW, height: nextH }, { strict: true });
   }
+  function getModalContainingBlockOffset(box) {
+    const layer = box?.closest?.('.modal-layer');
+    if (!layer) return { ox: 0, oy: 0 };
+    const cs = getComputedStyle(layer);
+    const hasCB = (cs.backdropFilter && cs.backdropFilter !== 'none')
+      || (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none')
+      || (cs.filter && cs.filter !== 'none')
+      || (cs.transform && cs.transform !== 'none')
+      || (cs.contain && (cs.contain.includes('layout') || cs.contain.includes('paint')));
+    if (!hasCB) return { ox: 0, oy: 0 };
+    const lr = layer.getBoundingClientRect();
+    return { ox: Math.round(lr.left), oy: Math.round(lr.top) };
+  }
   function applyModalGeom(box, geom, opts) {
     if (!box || !geom) return null;
     const g = clampModalGeom(geom, opts);
+    const { ox, oy } = getModalContainingBlockOffset(box);
     box.classList.add('is-modal-positioned');
-    box.style.left = `${g.left}px`;
-    box.style.top = `${g.top}px`;
+    box.style.left = `${g.left - ox}px`;
+    box.style.top = `${g.top - oy}px`;
     box.style.width = `${g.width}px`;
     box.style.height = `${g.height}px`;
     return g;
@@ -1580,61 +1594,697 @@
       .replace(/\s+-\s+(?=[`*A-Za-z\u4e00-\u9fa5])/g, '\n- ');
   }
 
+  const HL_LANG_EXT_MAP = {
+    java: 'java', kt: 'kotlin', kts: 'kotlin', groovy: 'java', gradle: 'java', scala: 'java',
+    js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', node: 'js', nodejs: 'js',
+    ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'ts',
+    css: 'css', scss: 'css', sass: 'css', less: 'css', styl: 'css',
+    go: 'go', golang: 'go',
+    rs: 'rust', rust: 'rust',
+    py: 'python', pyw: 'python', pyi: 'python', python: 'python', python3: 'python',
+    json: 'json', jsonc: 'json', json5: 'json',
+    yml: 'yaml', yaml: 'yaml',
+    toml: 'ini', ini: 'ini', properties: 'ini', conf: 'ini', cfg: 'ini', env: 'ini',
+    sql: 'sql',
+    html: 'markup', htm: 'markup', xml: 'markup', xhtml: 'markup', svg: 'markup', vue: 'markup', svelte: 'markup', jsp: 'markup', ftl: 'markup', xsl: 'markup',
+    sh: 'bash', bash: 'bash', zsh: 'bash', fish: 'bash', shell: 'bash',
+    ps1: 'powershell', psm1: 'powershell', psd1: 'powershell', powershell: 'powershell',
+    dockerfile: 'dockerfile',
+    c: 'cpp', h: 'cpp', cc: 'cpp', cpp: 'cpp', cxx: 'cpp', hpp: 'cpp', hh: 'cpp', hxx: 'cpp',
+    cs: 'csharp', csharp: 'csharp',
+    swift: 'swift', dart: 'dart', php: 'php', rb: 'ruby', ruby: 'ruby', proto: 'proto',
+    md: 'markdown', markdown: 'markdown', mdx: 'markdown', rmd: 'markdown',
+    diff: 'diff', patch: 'diff',
+  };
+
+  function detectCodeLangFromPath(pathOrLang) {
+    const raw = String(pathOrLang || '').trim();
+    if (!raw) return '';
+    const low = raw.toLowerCase();
+    if (HL_LANG_EXT_MAP[low]) return HL_LANG_EXT_MAP[low];
+    const clean = low.replace(/[?#].*$/, '').replace(/\\/g, '/');
+    const base = clean.split('/').pop() || clean;
+    if (/^dockerfile(?:\..+)?$/.test(base)) return 'dockerfile';
+    if (base === 'makefile' || base === 'gnumakefile' || base === 'jenkinsfile') return base === 'jenkinsfile' ? 'java' : 'bash';
+    if (base === '.env' || base.startsWith('.env.')) return 'ini';
+    if (base === 'pom.xml' || base.endsWith('.csproj') || base.endsWith('.plist')) return 'markup';
+    const dot = base.lastIndexOf('.');
+    if (dot > 0 && dot < base.length - 1) {
+      const ext = base.slice(dot + 1);
+      if (HL_LANG_EXT_MAP[ext]) return HL_LANG_EXT_MAP[ext];
+    }
+    if (low === 'javascript') return 'js';
+    if (low === 'typescript') return 'ts';
+    if (low === 'c++') return 'cpp';
+    if (low === 'c#') return 'csharp';
+    return '';
+  }
+
+  const HL_KW_BY_LANG = {
+    java: new Set([
+      'package','import','public','private','protected','static','final','abstract','class','interface','record','enum','extends','implements',
+      'void','return','new','if','else','for','while','do','switch','case','default','break','continue','try','catch','finally','throw','throws',
+      'this','super','null','true','false','var','sealed','non-sealed','permits','synchronized','volatile','transient','native','strictfp',
+      'instanceof','assert','yield','boolean','int','long','double','float','char','byte','short','when',
+    ]),
+    kotlin: new Set([
+      'package','import','fun','val','var','class','object','interface','data','sealed','enum','open','override','private','protected','public',
+      'internal','companion','inline','suspend','return','if','else','when','for','while','do','break','continue','try','catch','finally','throw',
+      'this','super','null','true','false','is','as','in','out','by','constructor','init','lateinit','const','typealias','abstract','final',
+    ]),
+    js: new Set([
+      'import','export','from','default','const','let','var','function','async','await','return','if','else','for','of','in','while','do',
+      'switch','case','break','continue','try','catch','finally','throw','new','class','extends','static','get','set','this','super',
+      'null','undefined','true','false','typeof','instanceof','void','delete','yield','with','debugger','require','module','exports',
+    ]),
+    ts: new Set([
+      'import','export','from','default','const','let','var','function','async','await','return','if','else','for','of','in','while','do',
+      'switch','case','break','continue','try','catch','finally','throw','new','class','extends','implements','interface','type','enum',
+      'namespace','declare','abstract','readonly','private','public','protected','static','override','get','set','this','super','as','satisfies',
+      'keyof','typeof','instanceof','infer','is','asserts','void','delete','yield','null','undefined','true','false','require','module','exports',
+    ]),
+    go: new Set([
+      'package','import','func','return','var','const','type','struct','interface','map','chan','go','defer','select','case','default',
+      'if','else','for','range','switch','break','continue','fallthrough','goto','nil','true','false','iota',
+    ]),
+    rust: new Set([
+      'fn','pub','let','mut','const','static','struct','enum','trait','impl','for','in','while','loop','if','else','match','return','break',
+      'continue','use','mod','crate','super','self','Self','where','async','await','move','ref','type','unsafe','extern','as','dyn','true','false',
+    ]),
+    python: new Set([
+      'def','class','return','yield','async','await','import','from','as','if','elif','else','for','in','while','break','continue','pass',
+      'try','except','finally','raise','with','lambda','and','or','not','is','None','True','False','global','nonlocal','assert','del','match','case','self','cls',
+    ]),
+    sql: new Set([
+      'SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','JOIN','LEFT','RIGHT','INNER','OUTER','FULL','CROSS','ON',
+      'GROUP','BY','ORDER','HAVING','LIMIT','OFFSET','AS','AND','OR','NOT','NULL','IS','IN','EXISTS','BETWEEN','LIKE','ILIKE','CASE','WHEN',
+      'THEN','ELSE','END','DISTINCT','UNION','ALL','CREATE','TABLE','INDEX','UNIQUE','PRIMARY','KEY','FOREIGN','REFERENCES','ALTER','ADD',
+      'COLUMN','DROP','DEFAULT','COMMENT','CONSTRAINT','IF','ASC','DESC','WITH','RECURSIVE','OVER','PARTITION','ENGINE','CHARSET','COLLATE',
+      'AUTO_INCREMENT','UNSIGNED','NOT','TRUE','FALSE','BEGIN','COMMIT','ROLLBACK','EXPLAIN','ANALYZE','TRUNCATE','VIEW','TRIGGER',
+    ]),
+    bash: new Set([
+      'if','then','else','elif','fi','for','in','do','done','while','until','case','esac','function','return','exit','export','local','readonly',
+      'declare','typeset','unset','shift','source','eval','exec','trap','set','true','false','echo','printf','cd','pwd','ls','grep','sed','awk','curl',
+    ]),
+    powershell: new Set([
+      'function','param','begin','process','end','if','elseif','else','switch','for','foreach','while','do','until','break','continue','return',
+      'try','catch','finally','throw','trap','class','enum','using','filter','in','true','false','null',
+    ]),
+    dockerfile: new Set([
+      'FROM','AS','RUN','CMD','LABEL','MAINTAINER','EXPOSE','ENV','ADD','COPY','ENTRYPOINT','VOLUME','USER','WORKDIR','ARG','ONBUILD','STOPSIGNAL','HEALTHCHECK','SHELL',
+    ]),
+    cpp: new Set([
+      'include','define','ifdef','ifndef','endif','pragma','auto','bool','break','case','catch','char','class','const','constexpr','continue',
+      'default','delete','do','double','else','enum','explicit','extern','false','float','for','friend','goto','if','inline','int','long',
+      'mutable','namespace','new','noexcept','nullptr','operator','override','private','protected','public','return','short','signed','sizeof',
+      'static','struct','switch','template','this','throw','true','try','typedef','typename','union','unsigned','using','virtual','void','volatile','while',
+    ]),
+    csharp: new Set([
+      'using','namespace','public','private','protected','internal','static','readonly','const','class','struct','record','interface','enum',
+      'abstract','sealed','virtual','override','async','await','void','return','new','if','else','for','foreach','in','while','do','switch',
+      'case','default','break','continue','try','catch','finally','throw','this','base','null','true','false','var','bool','int','long','double',
+      'float','decimal','string','char','byte','object','get','set','init','where','select','from','orderby','is','as','typeof','nameof',
+    ]),
+    swift: new Set([
+      'import','func','let','var','class','struct','enum','protocol','extension','public','private','fileprivate','internal','open','static',
+      'final','override','mutating','async','await','throws','rethrows','try','catch','throw','return','if','else','guard','switch','case',
+      'default','for','in','while','repeat','break','continue','where','self','Self','super','nil','true','false','init','deinit','typealias','as','is',
+    ]),
+    dart: new Set([
+      'import','export','part','library','class','mixin','extension','enum','typedef','abstract','extends','implements','with','final','const',
+      'var','late','static','void','return','async','await','sync','yield','if','else','for','in','while','do','switch','case','default',
+      'break','continue','try','on','catch','finally','throw','rethrow','new','this','super','null','true','false','is','as','required','get','set',
+    ]),
+    php: new Set([
+      'namespace','use','class','interface','trait','extends','implements','public','private','protected','static','final','abstract','function',
+      'fn','return','new','if','elseif','else','for','foreach','as','while','do','switch','case','default','break','continue','try','catch',
+      'finally','throw','const','var','echo','print','null','true','false','array','match','readonly','enum','self','parent','static',
+    ]),
+    ruby: new Set([
+      'def','end','class','module','if','elsif','else','unless','case','when','for','in','while','until','do','break','next','redo','retry',
+      'return','yield','begin','rescue','ensure','raise','self','super','nil','true','false','and','or','not','require','require_relative','include','extend','attr_reader','attr_writer','attr_accessor',
+    ]),
+    proto: new Set([
+      'syntax','package','import','public','option','message','enum','service','rpc','returns','repeated','optional','required','oneof','map','reserved','extensions','extend','stream',
+    ]),
+  };
+
+  const HL_TYP_BY_LANG = {
+    go: new Set(['string','int','int8','int16','int32','int64','uint','uint8','uint16','uint32','uint64','uintptr','float32','float64','complex64','complex128','bool','byte','rune','error','any','comparable']),
+    rust: new Set(['i8','i16','i32','i64','i128','isize','u8','u16','u32','u64','u128','usize','f32','f64','bool','char','str','String','Vec','Option','Result','Box','Arc','Rc','HashMap','HashSet','BTreeMap']),
+    ts: new Set(['string','number','boolean','any','unknown','never','object','symbol','bigint','Promise','Array','Record','Partial','Required','Readonly','Pick','Omit','Map','Set','Buffer','Error','Date','RegExp']),
+    js: new Set(['String','Number','Boolean','Object','Array','Promise','Map','Set','WeakMap','WeakSet','Error','Date','RegExp','Buffer','JSON','Math','console','process','globalThis','window','document','URL']),
+    python: new Set(['int','str','float','bool','list','dict','set','tuple','bytes','bytearray','object','type','Any','Optional','Union','List','Dict','Set','Tuple','Callable','Sequence','Iterable','Mapping','Path']),
+    sql: new Set(['VARCHAR','CHAR','TEXT','MEDIUMTEXT','LONGTEXT','INT','INTEGER','BIGINT','SMALLINT','TINYINT','DECIMAL','NUMERIC','FLOAT','DOUBLE','BOOLEAN','BOOL','DATE','TIME','DATETIME','TIMESTAMP','JSON','BLOB','UUID']),
+    proto: new Set(['double','float','int32','int64','uint32','uint64','sint32','sint64','fixed32','fixed64','sfixed32','sfixed64','bool','string','bytes']),
+  };
+
   const HL_KW_SET = new Set([
-    'func','package','import','return','var','const','type','struct','interface','map','chan','go','defer','select','case','default',
-    'if','else','for','range','switch','break','continue','fallthrough','goto','nil','true','false','iota',
-    'function','let','class','extends','new','this','super','async','await','try','catch','finally','throw','export','from','as','of','in','typeof','instanceof','void','null','undefined',
-    'def','lambda','with','yield','pass','raise','except','elif','and','or','not','None','True','False','self','global','nonlocal',
-    'public','private','protected','static','final','abstract','implements','throws','synchronized','boolean','int','long','double','float','char','byte','short',
-    'fn','pub','mut','impl','trait','enum','match','use','mod','crate','where','loop','while','do',
-    'SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','AS','AND','OR','NOT','NULL','CREATE','TABLE','INDEX','ALTER','DROP',
+    ...HL_KW_BY_LANG.go, ...HL_KW_BY_LANG.js, ...HL_KW_BY_LANG.python, ...HL_KW_BY_LANG.java, ...HL_KW_BY_LANG.rust, ...HL_KW_BY_LANG.sql,
   ]);
   const HL_TYP_SET = new Set([
-    'string','int','int8','int16','int32','int64','uint','uint8','uint16','uint32','uint64','uintptr','float32','float64','bool','byte','rune','error','any',
-    'String','Number','Boolean','Object','Array','Promise','Map','Set','Error','Date','RegExp','Buffer','Context','Client','Transport','Dialer','Duration','Request','Response','Handler','Server',
+    ...HL_TYP_BY_LANG.go, ...HL_TYP_BY_LANG.ts, ...HL_TYP_BY_LANG.js, ...HL_TYP_BY_LANG.rust,
+    'String','Context','Client','Transport','Dialer','Duration','Request','Response','Handler','Server',
   ]);
 
-  function highlightCodeHTML(code, lang) {
-    const raw = String(code ?? '');
-    const l = String(lang || '').toLowerCase();
-    if (l === 'diff' || l === 'patch') {
-      return raw.split('\n').map(ln => {
-        if (/^@@\s/.test(ln)) return `<span class="t-code-diff-hunk">${esc(ln)}</span>`;
-        if (/^\+(?!\+\+)/.test(ln)) return `<span class="t-code-diff-add">${esc(ln)}</span>`;
-        if (/^-(?!--)/.test(ln)) return `<span class="t-code-diff-del">${esc(ln)}</span>`;
-        return esc(ln);
-      }).join('\n');
+  const DOC_WRAP_CODE_LANGS = new Set(['markdown', 'md', 'mdx', 'rmd', 'text', 'txt', 'plain', 'plaintext']);
+
+  function isDocWrapCodeLang(lang) {
+    return DOC_WRAP_CODE_LANGS.has(String(lang || '').trim().toLowerCase());
+  }
+
+  function leadingIndentWidth(s) {
+    let w = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c === 32) w++;
+      else if (c === 9) w += 4;
+      else break;
     }
-    if (!l || l === 'text' || l === 'txt' || l === 'plain') return esc(raw);
-    const isHashLang = /^(?:py|python|sh|bash|zsh|shell|yml|yaml|toml|ruby|rb|perl|ps1|powershell)$/.test(l);
-    const tokenRe = isHashLang
-      ? /(#[^\n]*|"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
-      : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    return w;
+  }
+
+  function parseMdFenceOpen(plainLine) {
+    if (!plainLine) return null;
+    const m = plainLine.match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+#-]*)(?:\s+[^\r\n`~]*)?\s*$/);
+    if (!m) return null;
+    return {
+      indent: leadingIndentWidth(m[1]),
+      ch: m[2][0],
+      len: m[2].length,
+      lang: (m[3] || '').trim(),
+    };
+  }
+
+  function parseMdFenceClose(plainLine) {
+    if (!plainLine) return null;
+    let i = 0;
+    let indent = 0;
+    const n = plainLine.length;
+    while (i < n) {
+      const c = plainLine.charCodeAt(i);
+      if (c === 32) { indent++; i++; }
+      else if (c === 9) { indent += 4; i++; }
+      else break;
+    }
+    if (i >= n) return null;
+    const chCode = plainLine.charCodeAt(i);
+    if (chCode !== 96 && chCode !== 126) return null;
+    let cnt = 0;
+    while (i < n && plainLine.charCodeAt(i) === chCode) {
+      cnt++;
+      i++;
+    }
+    if (cnt < 3) return null;
+    while (i < n) {
+      const c = plainLine.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 13) i++;
+      else return null;
+    }
+    return { indent, ch: chCode === 126 ? '~' : '`', len: cnt };
+  }
+
+  function isFenceLookaheadStop(plainLine) {
+    const tr = plainLine.trim();
+    if (!tr) return false;
+    if (/^[\uE0B0-\uE0B7]/.test(tr)) return true;
+    if (/^❯\s+\S/.test(tr) || /^>\s+任务：/.test(plainLine)) return true;
+    return false;
+  }
+
+  function hasNetFenceClosers(lines, startIdx, ch, minLen, need, stripAnsi, stopAtBoundary) {
+    if (need <= 0) return true;
+    let bal = 0;
+    for (let i = startIdx; i < lines.length; i++) {
+      const raw = String(lines[i] || '');
+      const plain = stripAnsi ? stripAnsiPlain(raw) : raw;
+      if (stopAtBoundary && isFenceLookaheadStop(plain)) break;
+      const cm = parseMdFenceClose(plain);
+      if (cm) {
+        if (cm.ch === ch && cm.len >= minLen) {
+          bal++;
+          if (bal >= need) return true;
+        }
+        continue;
+      }
+      const om = parseMdFenceOpen(plain);
+      if (om && om.lang && om.ch === ch && om.len >= minLen) {
+        bal--;
+      }
+    }
+    return false;
+  }
+
+  function createMdFenceTracker(opts) {
+    const stripAnsi = Boolean(opts && opts.stripAnsi);
+    const stopAtBoundary = Boolean(opts && opts.stopAtBoundary);
+    const isStreaming = Boolean(opts && opts.isStreaming);
+    const tracker = {
+      open: false,
+      ch: '',
+      len: 0,
+      indent: 0,
+      lang: '',
+      nested: [],
+      codeLines: 0,
+      reset() {
+        tracker.open = false;
+        tracker.ch = '';
+        tracker.len = 0;
+        tracker.indent = 0;
+        tracker.lang = '';
+        tracker.nested.length = 0;
+        tracker.codeLines = 0;
+      },
+      openWith(om) {
+        tracker.open = true;
+        tracker.ch = om.ch;
+        tracker.len = om.len;
+        tracker.indent = om.indent;
+        tracker.lang = om.lang || '';
+        tracker.nested.length = 0;
+        tracker.codeLines = 0;
+      },
+      // Returns: 'opened' | 'closed' | 'inside' | 'outside'
+      step(lines, idx) {
+        const raw = String(lines[idx] || '');
+        const plain = stripAnsi ? stripAnsiPlain(raw) : raw;
+        if (!tracker.open) {
+          const om = parseMdFenceOpen(plain);
+          if (!om) return 'outside';
+          tracker.openWith(om);
+          return 'opened';
+        }
+        const cm = parseMdFenceClose(plain);
+        if (cm && cm.ch === tracker.ch && cm.len >= tracker.len) {
+          if (tracker.nested.length > 0) {
+            const top = tracker.nested[tracker.nested.length - 1];
+            const canKeepOpen =
+              cm.ch === top.ch &&
+              cm.len >= top.len &&
+              (hasNetFenceClosers(lines, idx + 1, tracker.ch, tracker.len, tracker.nested.length, stripAnsi, stopAtBoundary) ||
+                (isStreaming && cm.indent >= top.indent && top.indent > tracker.indent));
+            if (canKeepOpen) {
+              tracker.nested.pop();
+              tracker.codeLines++;
+              return 'inside';
+            }
+            tracker.reset();
+            return 'closed';
+          }
+          if (cm.indent > tracker.indent && hasNetFenceClosers(lines, idx + 1, tracker.ch, tracker.len, 2, stripAnsi, stopAtBoundary)) {
+            tracker.nested.push({ ch: cm.ch, len: cm.len, indent: cm.indent });
+            tracker.codeLines++;
+            return 'inside';
+          }
+          tracker.reset();
+          return 'closed';
+        }
+        const om = parseMdFenceOpen(plain);
+        if (om && om.lang && om.ch === tracker.ch && om.len >= tracker.len && (isDocWrapCodeLang(tracker.lang) || om.indent > tracker.indent)) {
+          if (
+            hasNetFenceClosers(lines, idx + 1, tracker.ch, tracker.len, tracker.nested.length + 2, stripAnsi, stopAtBoundary) ||
+            (isStreaming && (isDocWrapCodeLang(tracker.lang) || om.indent > tracker.indent))
+          ) {
+            tracker.nested.push({ ch: om.ch, len: om.len, indent: om.indent });
+          }
+        }
+        tracker.codeLines++;
+        return 'inside';
+      },
+    };
+    return tracker;
+  }
+
+  function highlightMarkdownInlineSpan(text) {
+    const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
     let out = '';
     let last = 0;
     let m;
-    while ((m = tokenRe.exec(raw)) !== null) {
-      if (m.index > last) out += esc(raw.slice(last, m.index));
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out += esc(text.slice(last, m.index));
       const tok = m[0];
       last = m.index + tok.length;
-      if (tok.startsWith('//') || tok.startsWith('/*') || (isHashLang && tok.startsWith('#'))) {
-        out += `<span class="tok-com">${esc(tok)}</span>`;
-      } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+      if (tok.startsWith('`')) {
         out += `<span class="tok-str">${esc(tok)}</span>`;
-      } else if (/^(?:0x[0-9a-fA-F]+|\d)/.test(tok)) {
-        out += `<span class="tok-num">${esc(tok)}</span>`;
-      } else if (HL_KW_SET.has(tok) || (l === 'sql' && HL_KW_SET.has(tok.toUpperCase()))) {
+      } else {
+        out += `<span class="tok-md-strong">${esc(tok)}</span>`;
+      }
+    }
+    if (last < text.length) out += esc(text.slice(last));
+    return out;
+  }
+
+  function highlightMarkdownCodeHTML(raw) {
+    const lines = raw.split('\n');
+    let inInnerCode = false;
+    let innerCh = '';
+    let innerLen = 0;
+    return lines.map(ln => {
+      if (!ln) return '';
+      if (inInnerCode) {
+        const cm = parseMdFenceClose(ln);
+        if (cm && cm.ch === innerCh && cm.len >= innerLen) {
+          inInnerCode = false;
+          innerCh = '';
+          innerLen = 0;
+          return `<span class="tok-com">${esc(ln)}</span>`;
+        }
+        return esc(ln);
+      }
+      const fm = parseMdFenceOpen(ln);
+      if (fm) {
+        inInnerCode = true;
+        innerCh = fm.ch;
+        innerLen = fm.len;
+        return `<span class="tok-com">${esc(ln)}</span>`;
+      }
+      const hm = ln.match(/^(\s*)(#{1,6}\s+)(.*)$/);
+      if (hm) {
+        return `${esc(hm[1])}<span class="tok-fn">${esc(hm[2] + hm[3])}</span>`;
+      }
+      const bm = ln.match(/^(\s*)(?:([-*+•])|(\d+[.)]))(\s+)(.*)$/);
+      if (bm) {
+        const marker = bm[2] || bm[3];
+        return `${esc(bm[1])}<span class="tok-num">${esc(marker)}</span>${esc(bm[4])}${highlightMarkdownInlineSpan(bm[5])}`;
+      }
+      const qm = ln.match(/^(\s*)(>\s?)(.*)$/);
+      if (qm) {
+        return `${esc(qm[1])}<span class="tok-com">${esc(qm[2])}</span>${highlightMarkdownInlineSpan(qm[3])}`;
+      }
+      return highlightMarkdownInlineSpan(ln);
+    }).join('\n');
+  }
+
+  function highlightJSONLineHTML(line) {
+    const tokenRe = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(line)) !== null) {
+      if (m.index > last) out += esc(line.slice(last, m.index));
+      const tok = m[0];
+      last = m.index + tok.length;
+      if (tok.startsWith('//') || tok.startsWith('/*')) {
+        out += `<span class="tok-com">${esc(tok)}</span>`;
+      } else if (tok.startsWith('"')) {
+        const after = line.slice(last);
+        const cls = /^\s*:/.test(after) ? 'tok-prop' : 'tok-str';
+        out += `<span class="${cls}">${esc(tok)}</span>`;
+      } else if (tok === 'true' || tok === 'false' || tok === 'null') {
         out += `<span class="tok-kw">${esc(tok)}</span>`;
-      } else if (HL_TYP_SET.has(tok) || (/^[A-Z][A-Za-z0-9_]*$/.test(tok) && tok.length > 1 && l !== 'sql')) {
+      } else {
+        out += `<span class="tok-num">${esc(tok)}</span>`;
+      }
+    }
+    if (last < line.length) out += esc(line.slice(last));
+    return out;
+  }
+
+  function highlightCSSLineHTML(line, state) {
+    if (!line) return '';
+    let out = '';
+    let pos = 0;
+    if (state?.inBlockComment) {
+      const end = line.indexOf('*/');
+      if (end === -1) return `<span class="tok-com">${esc(line)}</span>`;
+      out += `<span class="tok-com">${esc(line.slice(0, end + 2))}</span>`;
+      state.inBlockComment = false;
+      pos = end + 2;
+    }
+    const rest = line.slice(pos);
+    const tokenRe = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@[A-Za-z_-]+|--[A-Za-z0-9_-]+|#[0-9a-fA-F]{3,8}\b|!important\b|\b\d+(?:\.\d+)?(?:px|rem|em|vh|vw|vmin|vmax|ch|%|s|ms|deg|rad|fr|dpi)?\b|\.[A-Za-z_-][A-Za-z0-9_-]*|::?[A-Za-z_-][A-Za-z0-9_-]*|\b[a-z][a-z0-9-]*(?=\s*:)|\b[A-Za-z_-][A-Za-z0-9_-]*(?=\s*\())/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(rest)) !== null) {
+      if (m.index > last) out += esc(rest.slice(last, m.index));
+      const tok = m[0];
+      last = m.index + tok.length;
+      if (tok.startsWith('/*')) {
+        if (state && !tok.endsWith('*/')) state.inBlockComment = true;
+        out += `<span class="tok-com">${esc(tok)}</span>`;
+      } else if (tok.startsWith('//')) {
+        out += `<span class="tok-com">${esc(tok)}</span>`;
+      } else if (tok.startsWith('"') || tok.startsWith("'")) {
+        out += `<span class="tok-str">${esc(tok)}</span>`;
+      } else if (tok.startsWith('@') || tok === '!important') {
+        out += `<span class="tok-kw">${esc(tok)}</span>`;
+      } else if (tok.startsWith('--')) {
+        out += `<span class="tok-attr">${esc(tok)}</span>`;
+      } else if (tok.startsWith('#') || /^\d/.test(tok)) {
+        out += `<span class="tok-num">${esc(tok)}</span>`;
+      } else if (tok.startsWith('.') || tok.startsWith(':')) {
         out += `<span class="tok-typ">${esc(tok)}</span>`;
-      } else if (raw[last] === '(') {
+      } else if (rest[last] === '(' || /^\s*\(/.test(rest.slice(last))) {
+        out += `<span class="tok-fn">${esc(tok)}</span>`;
+      } else {
+        out += `<span class="tok-prop">${esc(tok)}</span>`;
+      }
+    }
+    if (last < rest.length) out += esc(rest.slice(last));
+    return out;
+  }
+
+  function highlightMarkupLineHTML(line, state) {
+    if (!line) return '';
+    let out = '';
+    let pos = 0;
+    if (state?.inBlockComment) {
+      const end = line.indexOf('-->');
+      if (end === -1) return `<span class="tok-com">${esc(line)}</span>`;
+      out += `<span class="tok-com">${esc(line.slice(0, end + 3))}</span>`;
+      state.inBlockComment = false;
+      pos = end + 3;
+    }
+    const rest = line.slice(pos);
+    const tokenRe = /(<!--[\s\S]*?(?:-->|$)|<\/?[A-Za-z][A-Za-z0-9:._-]*|\/?>|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:[:@#v-][A-Za-z0-9_.:-]+|[A-Za-z_][A-Za-z0-9_.:-]*)(?=\s*=))/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(rest)) !== null) {
+      if (m.index > last) out += esc(rest.slice(last, m.index));
+      const tok = m[0];
+      last = m.index + tok.length;
+      if (tok.startsWith('<!--')) {
+        if (state && !tok.endsWith('-->')) state.inBlockComment = true;
+        out += `<span class="tok-com">${esc(tok)}</span>`;
+      } else if (tok.startsWith('</') || tok.startsWith('<')) {
+        out += `${esc(tok.startsWith('</') ? '</' : '<')}<span class="tok-kw">${esc(tok.replace(/^<\/?/, ''))}</span>`;
+      } else if (tok === '>' || tok === '/>') {
+        out += esc(tok);
+      } else if (tok.startsWith('"') || tok.startsWith("'")) {
+        out += `<span class="tok-str">${esc(tok)}</span>`;
+      } else {
+        out += `<span class="tok-attr">${esc(tok)}</span>`;
+      }
+    }
+    if (last < rest.length) out += esc(rest.slice(last));
+    return out;
+  }
+
+  function highlightYamlIniLineHTML(line, lang) {
+    if (!line) return '';
+    const trimmed = line.trim();
+    if (trimmed.startsWith('#') || (lang === 'ini' && trimmed.startsWith(';'))) {
+      return `<span class="tok-com">${esc(line)}</span>`;
+    }
+    if (lang === 'ini' && /^\s*\[[^\]]+\]\s*$/.test(line)) {
+      return `<span class="tok-typ">${esc(line)}</span>`;
+    }
+    const kv = lang === 'yaml'
+      ? line.match(/^(\s*(?:-\s+)?)([A-Za-z0-9_./-]+)(\s*:)([\s\S]*)$/)
+      : line.match(/^(\s*)([A-Za-z0-9_./-]+)(\s*=\s*)([\s\S]*)$/);
+    if (!kv) {
+      return highlightCodeLineCore(line, 'python', null);
+    }
+    const valRaw = kv[4];
+    let valHtml = '';
+    const vTokenRe = /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:true|false|null|yes|no|on|off)\b|\b\d+(?:\.\d+)?\b)/gi;
+    let last = 0;
+    let m;
+    while ((m = vTokenRe.exec(valRaw)) !== null) {
+      if (m.index > last) valHtml += esc(valRaw.slice(last, m.index));
+      const tok = m[0];
+      last = m.index + tok.length;
+      if (tok.startsWith('#')) valHtml += `<span class="tok-com">${esc(tok)}</span>`;
+      else if (tok.startsWith('"') || tok.startsWith("'")) valHtml += `<span class="tok-str">${esc(tok)}</span>`;
+      else if (/^\d/.test(tok)) valHtml += `<span class="tok-num">${esc(tok)}</span>`;
+      else valHtml += `<span class="tok-kw">${esc(tok)}</span>`;
+    }
+    if (last < valRaw.length) valHtml += esc(valRaw.slice(last));
+    return `${esc(kv[1])}<span class="tok-prop">${esc(kv[2])}</span>${esc(kv[3])}${valHtml}`;
+  }
+
+  function highlightCodeLineCore(line, lang, state) {
+    if (!line) return '';
+    const l = lang || '';
+    if (l === 'json') return highlightJSONLineHTML(line);
+    if (l === 'css') return highlightCSSLineHTML(line, state);
+    if (l === 'markup') return highlightMarkupLineHTML(line, state);
+    if (l === 'yaml' || l === 'ini') return highlightYamlIniLineHTML(line, l);
+
+    const isHashLang = l === 'python' || l === 'bash' || l === 'powershell' || l === 'dockerfile' || l === 'ruby';
+    const isSQL = l === 'sql';
+    const isRust = l === 'rust';
+    const isCStyle = !isHashLang;
+
+    let out = '';
+    let pos = 0;
+
+    // Continue multi-line block comment or Python triple-quoted string from previous line
+    if (state?.inPyTriple) {
+      const q = state.inPyTriple;
+      const end = line.indexOf(q);
+      if (end === -1) return `<span class="tok-str">${esc(line)}</span>`;
+      out += `<span class="tok-str">${esc(line.slice(0, end + 3))}</span>`;
+      state.inPyTriple = '';
+      pos = end + 3;
+    } else if (state?.inBlockComment) {
+      const end = line.indexOf('*/');
+      if (end === -1) return `<span class="tok-com">${esc(line)}</span>`;
+      out += `<span class="tok-com">${esc(line.slice(0, end + 2))}</span>`;
+      state.inBlockComment = false;
+      pos = end + 2;
+    } else if (isCStyle && !isSQL && /^\s*\*(?:\s|$|\/)/.test(line)) {
+      // Mid-Javadoc / mid-block-comment line when a diff hunk starts after `/**`
+      const end = line.indexOf('*/');
+      if (end === -1) return `<span class="tok-com">${esc(line)}</span>`;
+      out += `<span class="tok-com">${esc(line.slice(0, end + 2))}</span>`;
+      pos = end + 2;
+    }
+
+    const rest = line.slice(pos);
+    if (!rest) return out;
+
+    const kwSet = HL_KW_BY_LANG[l] || HL_KW_SET;
+    const typSet = HL_TYP_BY_LANG[l] || HL_TYP_SET;
+
+    let tokenRe;
+    if (isSQL) {
+      tokenRe = /(--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    } else if (l === 'python') {
+      tokenRe = /(#[^\n]*|"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|[fFrRbBuU]{0,2}"(?:\\.|[^"\\])*"|[fFrRbBuU]{0,2}'(?:\\.|[^'\\])*'|@[A-Za-z_][A-Za-z0-9_.]*|\b0[xXbBoO][0-9a-fA-F_]+\b|\b\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?(?:[eE][+-]?\d+)?[jJ]?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    } else if (isHashLang) {
+      tokenRe = /(#[^\n]*|"(?:\\.|[^"\\])*"|'[^']*'|`[^`]*`|\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_:]*|--?[A-Za-z][A-Za-z0-9_-]*|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    } else if (isRust) {
+      tokenRe = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|#!?\[[^\]]*\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|'[a-z_][a-z0-9_]*\b|\b[a-z_][a-z0-9_]*!|\b0[xXbBoO][0-9a-fA-F_]+\b|\b\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?(?:[eE][+-]?\d+)?(?:[iu](?:8|16|32|64|128|size)|f(?:32|64))?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    } else {
+      tokenRe = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|@[A-Za-z_][A-Za-z0-9_.]*|\b0[xXbBoO][0-9a-fA-F_]+\b|\b\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?(?:[eE][+-]?\d+)?[lLfFdDuU]?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    }
+
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(rest)) !== null) {
+      if (m.index > last) out += esc(rest.slice(last, m.index));
+      const tok = m[0];
+      last = m.index + tok.length;
+      if (tok.startsWith('/*')) {
+        if (state && !tok.endsWith('*/')) state.inBlockComment = true;
+        out += `<span class="tok-com">${esc(tok)}</span>`;
+      } else if (tok.startsWith('//') || (isSQL && tok.startsWith('--')) || (isHashLang && tok.startsWith('#'))) {
+        out += `<span class="tok-com">${esc(tok)}</span>`;
+      } else if (l === 'python' && (tok.startsWith('"""') || tok.startsWith("'''"))) {
+        const q = tok.slice(0, 3);
+        if (state && (tok.length < 6 || !tok.endsWith(q))) state.inPyTriple = q;
+        out += `<span class="tok-str">${esc(tok)}</span>`;
+      } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`') || (l === 'python' && /^[fFrRbBuU]{1,2}["']/.test(tok))) {
+        if (isRust && /^'[a-z_][a-z0-9_]*$/.test(tok)) {
+          out += `<span class="tok-attr">${esc(tok)}</span>`;
+        } else {
+          out += `<span class="tok-str">${esc(tok)}</span>`;
+        }
+      } else if (tok.startsWith('@') || (isRust && (tok.startsWith('#[') || tok.startsWith('#![')))) {
+        out += `<span class="tok-attr">${esc(tok)}</span>`;
+      } else if (isHashLang && (tok.startsWith('$') || tok.startsWith('-'))) {
+        out += `<span class="${tok.startsWith('$') ? 'tok-attr' : 'tok-prop'}">${esc(tok)}</span>`;
+      } else if (isRust && tok.endsWith('!')) {
+        out += `<span class="tok-fn">${esc(tok)}</span>`;
+      } else if (/^(?:0[xXbBoO][0-9a-fA-F_]+|\d)/.test(tok)) {
+        out += `<span class="tok-num">${esc(tok)}</span>`;
+      } else if (kwSet.has(tok) || ((isSQL || l === 'dockerfile' || l === 'powershell') && kwSet.has(tok.toUpperCase())) || (l === 'powershell' && kwSet.has(tok.toLowerCase()))) {
+        out += `<span class="tok-kw">${esc(tok)}</span>`;
+      } else if (typSet.has(tok) || (isSQL && typSet.has(tok.toUpperCase()))) {
+        out += `<span class="tok-typ">${esc(tok)}</span>`;
+      } else if (/^[A-Z][A-Z0-9_]{2,}$/.test(tok) && !isSQL && l !== 'dockerfile') {
+        out += `<span class="tok-const">${esc(tok)}</span>`;
+      } else if (/^[A-Z][A-Za-z0-9_]*$/.test(tok) && tok.length > 1 && !isSQL && l !== 'dockerfile') {
+        out += `<span class="tok-typ">${esc(tok)}</span>`;
+      } else if (rest[last] === '(') {
         out += `<span class="tok-fn">${esc(tok)}</span>`;
       } else {
         out += esc(tok);
       }
     }
-    if (last < raw.length) out += esc(raw.slice(last));
+    if (last < rest.length) out += esc(rest.slice(last));
     return out;
+  }
+
+  function createCodeHighlighter(langOrPath) {
+    const lang = detectCodeLangFromPath(langOrPath);
+    const state = { inBlockComment: false, inPyTriple: '' };
+    return {
+      lang,
+      reset() {
+        state.inBlockComment = false;
+        state.inPyTriple = '';
+      },
+      line(text) {
+        const s = String(text ?? '');
+        if (!lang || !s) return esc(s);
+        if (lang === 'markdown') return highlightMarkdownInlineSpan(s);
+        return highlightCodeLineCore(s, lang, state);
+      },
+    };
+  }
+
+  function highlightCodeLineHTML(line, langOrPath, state = null) {
+    const s = String(line ?? '');
+    const lang = detectCodeLangFromPath(langOrPath);
+    if (!lang || !s) return esc(s);
+    if (lang === 'markdown') return highlightMarkdownInlineSpan(s);
+    return highlightCodeLineCore(s, lang, state);
+  }
+
+  function highlightCodeHTML(code, lang) {
+    const raw = String(code ?? '');
+    const l = detectCodeLangFromPath(lang) || String(lang || '').toLowerCase();
+    if (l === 'diff' || l === 'patch') {
+      let curHl = null;
+      return raw.split('\n').map(ln => {
+        if (/^diff --git\s/.test(ln)) {
+          const dm = /\sb\/(\S+)$/.exec(ln);
+          curHl = dm ? createCodeHighlighter(dm[1]) : null;
+          return `<span class="tok-com">${esc(ln)}</span>`;
+        }
+        if (/^\+\+\+\s+b\/(.+)$/.test(ln)) {
+          const fp = ln.replace(/^\+\+\+\s+b\//, '').trim();
+          curHl = createCodeHighlighter(fp);
+          return `<span class="tok-com">${esc(ln)}</span>`;
+        }
+        if (/^---\s+a\//.test(ln) || /^index\s+[0-9a-f]+\.\.[0-9a-f]+/i.test(ln)) {
+          return `<span class="tok-com">${esc(ln)}</span>`;
+        }
+        if (/^@@\s/.test(ln)) {
+          curHl?.reset();
+          return `<span class="t-code-diff-hunk">${esc(ln)}</span>`;
+        }
+        if (/^\+(?!\+\+)/.test(ln)) {
+          const body = curHl ? curHl.line(ln.slice(1)) : esc(ln.slice(1));
+          return `<span class="t-code-diff-add"><span class="t-diff-sign">+</span>${body}</span>`;
+        }
+        if (/^-(?!--)/.test(ln)) {
+          const body = curHl ? curHl.line(ln.slice(1)) : esc(ln.slice(1));
+          return `<span class="t-code-diff-del"><span class="t-diff-sign">-</span>${body}</span>`;
+        }
+        if (curHl && ln.startsWith(' ')) {
+          return ' ' + curHl.line(ln.slice(1));
+        }
+        return curHl ? curHl.line(ln) : esc(ln);
+      }).join('\n');
+    }
+    if (!l || l === 'text' || l === 'txt' || l === 'plain' || l === 'plaintext') return esc(raw);
+    if (l === 'markdown' || l === 'md' || l === 'mdx' || l === 'rmd') return highlightMarkdownCodeHTML(raw);
+    const hl = createCodeHighlighter(l);
+    return raw.split('\n').map(ln => hl.line(ln)).join('\n');
   }
 
   function renderMermaidDiagramHTML(rawCode) {
@@ -1883,15 +2533,26 @@
   const MD_RENDER_CACHE_CAP = 256;
   const MD_INLINE_MEDIA_HINT_RE = /!\[|dingtalk-|mediaId|fileId|file:\/\/\/|\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)\b/i;
 
+  function renderMarkdownCardHTML(rawMd, lang, taskId, opts) {
+    const src = String(rawMd ?? '');
+    if (!src.trim()) return '';
+    const nestedOpts = { ...(opts || {}), mdNestDepth: (Number(opts?.mdNestDepth) || 0) + 1 };
+    const previewHtml = renderMarkdown(src, taskId || '', nestedOpts);
+    if (!previewHtml) return '';
+    const langLbl = lang || 'markdown';
+    return `<div class="term-md-card"><div class="term-code-hd"><span class="term-code-lang">${esc(langLbl)}</span><span class="term-md-acts"><button type="button" class="term-code-copy" data-toggle-md-src="1">源码</button><button type="button" class="term-code-copy" data-copy-code="1" data-copy-label="复制原文">复制原文</button></span></div><div class="term-md-preview">${previewHtml}</div><pre class="term-code-pre is-wrap term-md-src">${highlightCodeHTML(src, langLbl)}</pre></div>`;
+  }
+
   function renderMarkdown(rawText, taskId, opts) {
     const rawStr = String(rawText ?? '');
     if (!rawStr) return '';
     const isPlain = Boolean(opts?.plain);
+    const mdNestDepth = Number(opts?.mdNestDepth) || 0;
     const cacheable = rawStr.length <= 200000;
     let cacheKey = '';
     if (cacheable) {
       const hasInlineMedia = MD_INLINE_MEDIA_HINT_RE.test(rawStr);
-      cacheKey = `${taskId || ''}\x00${isPlain ? 1 : 0}\x00${hasInlineMedia ? (ui.mediaCacheRev || 0) : 0}\x00${rawStr}`;
+      cacheKey = `${taskId || ''}\x00${isPlain ? 1 : 0}\x00${mdNestDepth}\x00${hasInlineMedia ? (ui.mediaCacheRev || 0) : 0}\x00${rawStr}`;
       const hit = _mdRenderCache.get(cacheKey);
       if (hit !== undefined) {
         _mdRenderCache.delete(cacheKey);
@@ -1916,27 +2577,43 @@
       const trim = ln.trim();
       if (!trim) { i++; continue; }
 
-      // Fenced code block ``` (track exact fence length so 4-backtick blocks don't close early on inner ```)
-      const fenceMatch = trim.match(/^(`{3,})([^`]*)$/);
-      if (fenceMatch) {
-        const fenceLen = fenceMatch[1].length;
-        const lang = fenceMatch[2].trim().replace(/[^a-zA-Z0-9_+#.-]/g, '');
-        const closeRe = new RegExp(`^\`{${fenceLen},}\\s*$`);
+      // Fenced code block ``` / ~~~ (tracks fence length & nested inner fences inside ```markdown / indented blocks)
+      const fenceOpen = parseMdFenceOpen(ln);
+      if (fenceOpen) {
+        const lang = fenceOpen.lang.replace(/[^a-zA-Z0-9_+#.-]/g, '');
+        const ft = createMdFenceTracker({ stripAnsi: false });
+        ft.openWith(fenceOpen);
         const buf = [];
         i++;
-        while (i < lines.length && !closeRe.test(lines[i].trim())) {
+        while (i < lines.length) {
+          if (ft.step(lines, i) === 'closed') {
+            i++;
+            break;
+          }
           buf.push(lines[i]);
           i++;
         }
-        if (i < lines.length) i++;
-        const codeTxt = buf.join('\n');
+        let minInd = Infinity;
+        for (const bl of buf) {
+          if (!bl.trim()) continue;
+          const lead = (bl.match(/^(\s*)/)?.[1] || '').length;
+          if (lead < minInd) minInd = lead;
+        }
+        const dedentedBuf = (minInd > 0 && minInd < Infinity)
+          ? buf.map(bl => (bl.trim() ? bl.slice(minInd) : ''))
+          : buf;
+        const codeTxt = dedentedBuf.join('\n');
+        const wrapCls = isDocWrapCodeLang(lang) ? ' is-wrap' : '';
         if (isPlain) {
-          out.push(`<pre class="md-pre"${lang ? ` data-lang="${esc(lang)}"` : ''}><code>${esc(codeTxt)}</code></pre>`);
+          out.push(`<pre class="md-pre${wrapCls}"${lang ? ` data-lang="${esc(lang)}"` : ''}><code>${esc(codeTxt)}</code></pre>`);
         } else if (/^mermaid$/i.test(lang)) {
           const mmHtml = renderMermaidDiagramHTML(codeTxt);
           out.push(mmHtml || `<div class="t3-code-wrap"><div class="t3-code-hd"><span>mermaid</span><button type="button" class="t3-code-copy" data-copy-code="1">复制代码</button></div><pre class="md-pre" data-lang="mermaid"><code>${highlightCodeHTML(codeTxt, 'mermaid')}</code></pre></div>`);
+        } else if (/^(?:markdown|md)$/i.test(lang) && mdNestDepth < 1) {
+          const mdCardHtml = renderMarkdownCardHTML(codeTxt, lang, taskId, opts);
+          out.push(mdCardHtml || `<div class="t3-code-wrap"><div class="t3-code-hd"><span>${esc(lang)}</span><button type="button" class="t3-code-copy" data-copy-code="1">复制代码</button></div><pre class="md-pre${wrapCls}" data-lang="${esc(lang)}"><code>${highlightCodeHTML(codeTxt, lang)}</code></pre></div>`);
         } else {
-          out.push(`<div class="t3-code-wrap"><div class="t3-code-hd"><span>${esc(lang || 'text')}</span><button type="button" class="t3-code-copy" data-copy-code="1">复制代码</button></div><pre class="md-pre"${lang ? ` data-lang="${esc(lang)}"` : ''}><code>${highlightCodeHTML(codeTxt, lang)}</code></pre></div>`);
+          out.push(`<div class="t3-code-wrap"><div class="t3-code-hd"><span>${esc(lang || 'text')}</span><button type="button" class="t3-code-copy" data-copy-code="1">复制代码</button></div><pre class="md-pre${wrapCls}"${lang ? ` data-lang="${esc(lang)}"` : ''}><code>${highlightCodeHTML(codeTxt, lang)}</code></pre></div>`);
         }
         continue;
       }
@@ -2470,25 +3147,100 @@
   const FONT_PRESETS = {
     modern: {
       sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Noto Sans SC", "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif',
-      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", Consolas, monospace',
+      mono: '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", monospace',
     },
     yahei: {
       sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable Text", "Microsoft YaHei", system-ui, sans-serif',
-      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", Consolas, monospace',
+      mono: '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", monospace',
     },
     serif: {
       sans: '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "Segoe UI Variable Text", Georgia, serif',
-      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "Noto Serif SC", Consolas, monospace',
+      mono: '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "Noto Serif SC", "Microsoft YaHei UI", monospace',
     },
     mono: {
-      sans: '"SF Mono", Menlo, "JetBrains Mono", "PingFang SC", "Noto Sans SC", "Cascadia Code", "Microsoft YaHei UI", Consolas, monospace',
-      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
+      sans: '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", monospace',
+      mono: '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", monospace',
     },
     pure_mono: {
-      sans: '"SF Mono", Menlo, "JetBrains Mono", "PingFang SC", "Noto Sans SC", "Cascadia Code", "Microsoft YaHei UI", Consolas, monospace',
-      mono: '"SF Mono", Menlo, "JetBrains Mono", "Cascadia Code", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", Consolas, monospace',
+      sans: '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", monospace',
+      mono: '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", monospace',
     },
   };
+
+  function sanitizeFontFamilyName(raw) {
+    return String(raw || '').replace(/[\r\n"'\\;{}<>]/g, '').trim().slice(0, 80);
+  }
+
+  function composeCustomFontStack(customName, fallbackStack) {
+    const clean = sanitizeFontFamilyName(customName);
+    if (!clean) return fallbackStack;
+    return `"${clean}", ${fallbackStack}`;
+  }
+
+  let _sysFontsPromise = null;
+  function ensureSystemFontsLoaded() {
+    if (Array.isArray(ui.systemFonts) && ui.systemFonts.length) return;
+    if (_sysFontsPromise) return;
+    _sysFontsPromise = callBackend('listSystemFonts', {})
+      .then(res => {
+        const list = Array.isArray(res?.fonts) ? res.fonts : [];
+        ui.systemFonts = list;
+        if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'appearance') {
+          renderSettingsModal();
+        }
+      })
+      .catch(() => {})
+      .finally(() => { _sysFontsPromise = null; });
+  }
+
+  function buildFontSelectOptionsHTML(currentVal, kind) {
+    const cur = sanitizeFontFamilyName(currentVal);
+    const sys = Array.isArray(ui.systemFonts) ? ui.systemFonts : [];
+    const sysSet = new Set(sys.map(f => f.name));
+    const recList = kind === 'code'
+      ? ['JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'Fira Code', 'Maple Mono', 'Maple Mono NF CN', 'Sarasa Mono SC', 'Sarasa Term SC', 'SF Mono', 'Menlo', 'Consolas', 'Source Code Pro', 'Hack', 'Ubuntu Mono']
+      : kind === 'terminal'
+        ? ['Noto Sans SC', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable Text', 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'Maple Mono NF CN', 'Sarasa Mono SC', 'Consolas']
+        : ['Noto Sans SC', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable Text', 'Segoe UI', 'LXGW WenKai', 'Noto Serif SC', 'Source Han Sans SC', 'Inter', 'SF Pro Text'];
+
+    const matchedRec = sys.length
+      ? recList.filter(name => sysSet.has(name))
+      : recList.slice(0, 8);
+    const recSet = new Set(matchedRec);
+    if (kind === 'code' && sys.length) {
+      for (const f of sys) {
+        if (f.mono && !recSet.has(f.name) && /(?:mono|code|consolas|menlo|sarasa|maple|fira|hack|iosevka|ubuntu)/i.test(f.name)) {
+          matchedRec.push(f.name);
+          recSet.add(f.name);
+          if (matchedRec.length >= 16) break;
+        }
+      }
+    }
+
+    const opts = [`<option value=""${!cur ? ' selected' : ''}>跟随全局预设</option>`];
+    if (cur && !recSet.has(cur) && !sysSet.has(cur)) {
+      opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
+    }
+    if (matchedRec.length) {
+      opts.push(`<optgroup label="推荐字体">${matchedRec.map(n => `<option value="${esc(n)}"${cur === n ? ' selected' : ''}>${esc(n)}</option>`).join('')}</optgroup>`);
+    }
+    if (sys.length) {
+      const rest = sys.filter(f => !recSet.has(f.name));
+      if (kind === 'code') {
+        const restMono = rest.filter(f => f.mono);
+        const restOther = rest.filter(f => !f.mono);
+        if (restMono.length) {
+          opts.push(`<optgroup label="本机等宽字体">${restMono.map(f => `<option value="${esc(f.name)}"${cur === f.name ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</optgroup>`);
+        }
+        if (restOther.length) {
+          opts.push(`<optgroup label="本机其他字体">${restOther.map(f => `<option value="${esc(f.name)}"${cur === f.name ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</optgroup>`);
+        }
+      } else {
+        opts.push(`<optgroup label="本机全部字体">${rest.map(f => `<option value="${esc(f.name)}"${cur === f.name ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}</optgroup>`);
+      }
+    }
+    return opts.join('');
+  }
 
   const ICONS = {
     edit:    '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
@@ -2636,6 +3388,8 @@
     const fontPreset = FONT_PRESETS[rawPreset] ? rawPreset : 'modern';
     const sig = JSON.stringify([
       th.id, th.mode, fontPreset, Number(cfg.fontScale) || 100,
+      sanitizeFontFamilyName(cfg.fontUI), sanitizeFontFamilyName(cfg.fontProse),
+      sanitizeFontFamilyName(cfg.fontTerminal), sanitizeFontFamilyName(cfg.fontCode),
       cfg.customAccent || '', Boolean(cfg.glassEnabled),
       cfg.blurStrength || 'standard', cfg.glassOpacity ?? 72, cfg.motionLevel || 'full'
     ]);
@@ -2662,8 +3416,10 @@
 
     const tk = THEME_TOKENS[th.id] || THEME_TOKENS['carbon-slate'];
     const fontPair = FONT_PRESETS[fontPreset] || FONT_PRESETS.modern;
-    const fontSans = fontPair.sans;
-    const fontMono = fontPair.mono;
+    const fontSans = composeCustomFontStack(cfg.fontUI, fontPair.sans);
+    const fontProse = composeCustomFontStack(cfg.fontProse, fontSans);
+    const fontTerm = composeCustomFontStack(cfg.fontTerminal, fontProse);
+    const fontMono = composeCustomFontStack(cfg.fontCode, fontPair.mono);
     const scaleNum = [92, 100, 108, 116].includes(Number(cfg.fontScale)) ? Number(cfg.fontScale) : 100;
 
     let accentHex = tk.accent, accentText = tk.accentText || tk.accent, accentRgb = tk.accentRgb, accentFg = tk.accentFg, selRgba = tk.sel;
@@ -2787,7 +3543,10 @@
     setThemeStyleSheet(`:root, :root[data-theme="${th.id}"][data-mode="${th.mode}"] {
   color-scheme: ${th.mode};
   --font-sans: ${fontSans};
+  --font-prose: ${fontProse};
+  --font-term: ${fontTerm};
   --font-mono: ${fontMono};
+  --font-code: ${fontMono};
   --font-scale: ${(scaleNum / 100).toFixed(2)};
   --bg-rgb: ${tk.bgRgb};
   --rail-rgb: ${tk.railRgb};
@@ -4157,13 +4916,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.sourceNoticeHistOpenByTask?.[t.id] ? 1 : 0,
       t.dependsOnTaskId || '', t.autoDispatchOnDep ? 1 : 0,
       t.crossReviewStatus || '', (t.reviewFindings || []).length, t.reworkCount || 0,
-      t.devOps ? `${t.devOps.mrStatus || ''}:${t.devOps.pipelineStatus || ''}:${t.devOps.checkedAt || ''}` : '',
+      t.devOps ? `${t.devOps.mrStatus || ''}:${t.devOps.pipelineStatus || ''}:${t.devOps.deployEnv || ''}:${t.devOps.error || ''}` : '',
       t.extraNotes, (isLiveTermView && t.st === 'running') ? '' : t.phase, t.stalled, t.endedFrom || '', t.handedOffTo || '', t.handedOffAt || '', t.writebackStatus, t.writebackError || '', t.lastError || '',
       t.bay || '', t.bayName || '', t.sessionId || '', t.orcaPaneKey || '', t.orcaSessionId || '', t.orcaResumeCmd || '', t.detachable ? 1 : 0,
-      t.st === 'review' ? (t.lastOutputAt || '') : '',
+      (!isLiveTermView && t.st === 'review') ? (t.lastOutputAt || '') : '',
       t.workspacePath || '', t.repo || '', t.branchName || '',
       t.mode || '', t.model || '', t.effort || '', t.sandbox || '',
-      (isLiveTermView && t.st === 'running') ? '' : t.summary, t.verifyResult, fileSig,
+      (isLiveTermView && t.st === 'running') ? '' : t.summary, t.verifyResult,
+      (isLiveTermView && t.st === 'running') ? '' : fileSig,
       cmtSig, mediaSig, attSig, subSig, splitSig, (isLiveTermView && t.st === 'running') ? '' : stSig,
       isLiveTermView ? 0 : (t.steps?.length || 0),
       isLiveTermView ? '' : (lastStep ? `${lastStep.id || ''}:${lastStep.ts || ''}:${lastStep.title || ''}` : ''),
@@ -4765,6 +5525,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         if (cur && view === 'term' && $('#termScreenBody')) {
           syncFocusTerminalInPlace(cur, false);
+          syncFocusInspectorFilesInPlace(cur);
         }
         if (cur) window.StarHelmSmart?.patchReleasePipelineTaskBarInPlace?.(cur);
       }
@@ -5907,6 +6668,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
   }
 
+  function sortActiveSidebarTasks(list) {
+    if (!Array.isArray(list) || list.length <= 1) return list ? [...list] : [];
+    const dir = ui.sortDir === 'asc' ? 1 : -1;
+    const rankOf = t => (t.st === 'running' ? 0 : 1);
+    const startMs = t => {
+      const s = t.startedAt ? Date.parse(t.startedAt) : NaN;
+      if (Number.isFinite(s)) return s;
+      return taskCreatedMs(t);
+    };
+    return [...list].sort((a, b) => {
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
+      const rDiff = rankOf(a) - rankOf(b);
+      if (rDiff !== 0) return rDiff;
+      if (a.st === 'queued' && b.st === 'queued') {
+        const qa = Number(a.queueOrder || 0), qb = Number(b.queueOrder || 0);
+        if (qa !== qb) return qa - qb;
+      }
+      if (ui.sortBy !== 'default') {
+        // Respect explicit non-default user sorts (priority / time_created / time_due / requester / title)
+        return sortSidebarTasks([a, b])[0] === a ? -1 : 1;
+      }
+      // Under default sort, keep running tasks in stable startedAt/createdAt order so concurrent
+      // running tasks never ping-pong positions & rebuild #sbScroll every time a step/screen flushes!
+      const sa = startMs(a), sb = startMs(b);
+      if (sa !== sb) return (sa - sb) * dir;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+  }
+
   function sortHistoryTasks(list) {
     return sortSidebarTasks(list);
   }
@@ -6315,7 +7106,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (typeof isLegacySystemNotice === 'function' && isLegacySystemNotice(raw)) continue;
         // Never let transient Orca/desktop reconnect or reopen system notices mask the AI's actual summary/progress!
         if (st?.kind === 'SYSTEM' && /^(?:检测到 Orca 终端|检测到桌面端正在继续执行|Orca 终端画面|已重连 |启动失败：)/.test(raw)) continue;
-        const plain = stripMdPlain(raw).replace(/[┌╭╔┐╮╗└╰╚┘╯╝│║─━═├┤┬┴┼]+/g, ' ').replace(/\s+/g, ' ').trim();
+        const plain = stripMdPlain(raw).replace(/[┌╭╔┐╮╗└╰╚┘╯╝│║─━═├┤┬┴┼▄▀█▌▐░▒▓■□]+/g, ' ').replace(/\s+/g, ' ').trim();
         if (plain) return plain;
       }
     }
@@ -6494,13 +7285,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!sbScrollEl) return false;
     const existingEl = sbScrollEl.querySelector(`.row-item[data-select="${CSS.escape(merged.id)}"]`);
     if (!existingEl) return false;
-    if (ui.sortBy === 'default') {
+    if (ui.sortBy === 'default' && merged.st !== 'running') {
       const prevU = taskUpdatedMs(prev);
       const nextU = taskUpdatedMs(merged);
       if (prevU !== nextU) {
         const prevSib = existingEl.previousElementSibling;
-        const alreadyTopInGroup = !prevSib || !prevSib.classList.contains('row-item');
-        if (!(ui.sortDir !== 'asc' && nextU >= prevU && alreadyTopInGroup)) return false;
+        const nextSib = existingEl.nextElementSibling;
+        const prevTask = prevSib?.classList?.contains('row-item') ? getTaskById(prevSib.dataset.select) : null;
+        const nextTask = nextSib?.classList?.contains('row-item') ? getTaskById(nextSib.dataset.select) : null;
+        const samePinPrev = prevTask && Boolean(prevTask.pinned) === Boolean(merged.pinned);
+        const samePinNext = nextTask && Boolean(nextTask.pinned) === Boolean(merged.pinned);
+        const orderOK = ui.sortDir === 'asc'
+          ? ((!samePinPrev || taskUpdatedMs(prevTask) <= nextU) && (!samePinNext || nextU <= taskUpdatedMs(nextTask)))
+          : ((!samePinPrev || taskUpdatedMs(prevTask) >= nextU) && (!samePinNext || nextU >= taskUpdatedMs(nextTask)));
+        if (!orderOK) return false;
       }
     }
     const nowDate = new Date();
@@ -6698,9 +7496,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           break;
       }
     }
-    const autoTasks = [...sortSidebarTasks(autoRunningRaw), ...sortSidebarTasks(autoAttentionRaw), ...sortSidebarTasks(autoDoneRaw)];
+    const autoTasks = [...sortActiveSidebarTasks(autoRunningRaw), ...sortSidebarTasks(autoAttentionRaw), ...sortSidebarTasks(autoDoneRaw)];
     const attn = sortSidebarTasks(attnRaw);
-    const active = sortSidebarTasks(activeRaw);
+    const active = sortActiveSidebarTasks(activeRaw);
     const inboxAll = sortSidebarTasks(inboxAllRaw);
     const inbox = [];
     const splitTrack = [];
@@ -6735,7 +7533,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       history.map(digFn).join('\n'),
       handedOff.map(digFn).join('\n'),
       archived.map(digFn).join('\n'),
-      `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.snap.dwsStatus?.ready ? 1 : 0}:${ui.snap.dwsStatus?.needsAuth ? 1 : 0}:${ui.snap.dwsStatus?.transientError ? 1 : 0}:${ui.snap.dwsStatus?.path ? 1 : 0}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => x.code).join(',')}:${ui.snap.privilegeNotice?.code || ''}:${ui.snap.privilegeNotice?.canRelaunch ? 1 : 0}`
+      `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => `${x.code}:${x.severity}`).join(',')}:${ui.snap.privilegeNotice?.code || ''}:${ui.snap.privilegeNotice?.canRelaunch ? 1 : 0}`
     ].join('##');
     const inboxDigest = inbox.map(digFn).join('\n');
     const corePart = uiStatePart + '||' + listsDigest;
@@ -6980,9 +7778,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     );
     ui._lastSbFilterAnimKey = sbFilterAnimKey;
 
+    // Capture viewport anchor before rebuilding #sbScroll so restoring scroll stays pixel-locked
+    // even when an off-screen row above the fold changes height or count.
+    let scrollAnchor = null;
+    if (sbScrollEl && prevScrollTop > 0) {
+      const sbRectAnc = sbScrollEl.getBoundingClientRect();
+      const ancRows = sbScrollEl.querySelectorAll('.row-item[data-select]');
+      for (let i = 0; i < ancRows.length; i++) {
+        const el = ancRows[i];
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.bottom > sbRectAnc.top + 4) {
+          scrollAnchor = {
+            id: el.dataset.select,
+            group: el.closest('.sb-group')?.dataset?.sbGroup || '',
+            relTop: r.top - sbRectAnc.top,
+          };
+          break;
+        }
+      }
+    }
+
     // FLIP Phase 1 (FIRST): snapshot visible row & group-header positions before rebuilding #sbScroll
     const flipPrevRows = new Map();
     const flipPrevHeaders = new Map();
+    const flipPrevOrder = [];
     if (shouldFlipSidebar) {
       const sbRect = sbScrollEl.getBoundingClientRect();
       const minY = sbRect.top - 180;
@@ -6996,6 +7815,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (r.bottom >= minY) {
           const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
           flipPrevRows.set(el.dataset.select, { top: r.top, group: gKey });
+          flipPrevOrder.push(`${gKey}:${el.dataset.select}`);
         }
       }
       const prevHdEls = sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]');
@@ -7120,7 +7940,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${sbGroupHd({ key: 'archived', title: '已归档', count: archived.length, expanded: ui.showArchivedGrp, tone: 'archived' })}
           ${ui.showArchivedGrp ? archived.map(t => rowHTML(t, 0)).join('') : ''}
         </div>` : ''}`;
-    if (sbScrollEl && prevScrollTop > 0) sbScrollEl.scrollTop = prevScrollTop;
+    if (sbScrollEl && prevScrollTop > 0) {
+      sbScrollEl.scrollTop = prevScrollTop;
+      if (scrollAnchor) {
+        const ancEl = sbScrollEl.querySelector(`.row-item[data-select="${CSS.escape(scrollAnchor.id)}"]`);
+        const ancGroup = ancEl?.closest?.('.sb-group')?.dataset?.sbGroup || '';
+        if (ancEl && ancGroup === scrollAnchor.group) {
+          const sbRectAfter = sbScrollEl.getBoundingClientRect();
+          const newRelTop = ancEl.getBoundingClientRect().top - sbRectAfter.top;
+          const delta = Math.round(newRelTop - scrollAnchor.relTop);
+          if (Math.abs(delta) >= 1 && Math.abs(delta) <= 480) {
+            sbScrollEl.scrollTop = Math.max(0, sbScrollEl.scrollTop + delta);
+          }
+        }
+      }
+    }
     syncStickyGroupHeaders(sbScrollEl);
     if (sbScrollEl && ui.selectedId && !drag.active && ui._lastScrolledSelId !== ui.selectedId) {
       const selRow = sbScrollEl.querySelector(`.row-item[data-select="${CSS.escape(ui.selectedId)}"]`);
@@ -7134,16 +7968,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
 
-    // FLIP Phase 2-4 (LAST -> INVERT -> PLAY): smooth GPU-composited glide for cross-group moves & sibling shifts
+    // FLIP Phase 2-4 (LAST -> INVERT -> PLAY): smooth GPU-composited glide ONLY when rows actually
+    // changed group, order, or membership (never wiggle the whole list on minor height/badge refreshes!).
     if (shouldFlipSidebar && flipPrevRows.size > 0) {
       const sbRectNow = sbScrollEl.getBoundingClientRect();
       const minY = sbRectNow.top - 180;
       const maxY = sbRectNow.bottom + 180;
+      const curRowEls = sbScrollEl.querySelectorAll('.row-item[data-select]');
+      const flipCurOrder = [];
+      for (let i = 0; i < curRowEls.length; i++) {
+        const el = curRowEls[i];
+        const r = el.getBoundingClientRect();
+        if (r.height <= 0) continue;
+        if (r.top > maxY) break;
+        if (r.bottom >= minY) {
+          const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
+          flipCurOrder.push(`${gKey}:${el.dataset.select}`);
+        }
+      }
+      const orderUnchanged = flipCurOrder.length === flipPrevOrder.length && flipCurOrder.every((k, idx) => k === flipPrevOrder[idx]);
       const animItems = [];
       let sawCrossGroupMove = false;
       let appearCount = 0;
-      const curRowEls = sbScrollEl.querySelectorAll('.row-item[data-select]');
-      for (let i = 0; i < curRowEls.length; i++) {
+      for (let i = 0; !orderUnchanged && i < curRowEls.length; i++) {
         const el = curRowEls[i];
         if (el.classList.contains('is-fresh') || el.classList.contains('is-flight-placeholder') || el.classList.contains('is-impact-land')) continue;
         const r = el.getBoundingClientRect();
@@ -7166,7 +8013,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (crossGroup) sawCrossGroupMove = true;
         animItems.push({ el, dy, crossGroup, isHeader: false });
       }
-      const curHdEls = sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]');
+      const curHdEls = orderUnchanged ? [] : sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]');
       for (let i = 0; i < curHdEls.length; i++) {
         const el = curHdEls[i];
         const r = el.getBoundingClientRect();
@@ -8300,7 +9147,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const d = Math.max(0, Math.min(4, Number(depth) || 0));
     let mark = markerHtml;
     if (kind === 'bullet') {
-      const sym = d === 0 ? '•' : d === 1 ? '–' : '·';
+      const sym = d === 0 ? '•' : d === 1 ? '–' : '◦';
       mark = `<span class="t-bullet is-d${d}">${sym}</span>`;
     }
     const baseCls = lineCls || 'term-line';
@@ -8656,16 +9503,31 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }).filter(Boolean).join('');
   }
 
-  function patchTermBgTasksBar(bgEl, bgTaskLines) {
+  function patchTermBgTasksBar(bgEl, bgTaskLines, isRunning = false) {
     if (!bgEl) return false;
     const html = renderTermBgTasksHTML(bgTaskLines);
-    const nextDisp = html ? '' : 'none';
-    const visChanged = bgEl.style.display !== nextDisp;
-    if (bgEl.dataset.sig !== html) {
-      bgEl.dataset.sig = html;
-      bgEl.innerHTML = html;
+    const now = performance.now();
+    if (html) {
+      bgEl._lastNonEmptyAt = now;
+      const visChanged = bgEl.style.display === 'none';
+      if (bgEl.dataset.sig !== html) {
+        bgEl.dataset.sig = html;
+        bgEl.innerHTML = html;
+      }
+      if (visChanged) bgEl.style.display = '';
+      return visChanged;
     }
-    if (visChanged) bgEl.style.display = nextDisp;
+    // While running, hold the bar steady for 1.8s across transient single-frame PTY redraws
+    // so .term-dock never bounces #termScreenBody height up and down by 36px!
+    if (isRunning && bgEl.style.display !== 'none' && bgEl._lastNonEmptyAt && (now - bgEl._lastNonEmptyAt) < 1800) {
+      return false;
+    }
+    const visChanged = bgEl.style.display !== 'none';
+    if (bgEl.dataset.sig !== '') {
+      bgEl.dataset.sig = '';
+      bgEl.innerHTML = '';
+    }
+    if (visChanged) bgEl.style.display = 'none';
     return visChanged;
   }
 
@@ -9825,10 +10687,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const mmHtml = renderMermaidDiagramHTML(joinedCode);
       if (mmHtml) return mmHtml;
     }
+    if (/^(?:markdown|md)$/i.test(lang) && !isUnclosed && joinedCode.trim()) {
+      const mdCardHtml = renderMarkdownCardHTML(joinedCode, lang, '', null);
+      if (mdCardHtml) return mdCardHtml;
+    }
     const isDiff = /^(?:diff|patch)$/i.test(lang);
     const bodyHtml = highlightCodeHTML(joinedCode, lang || (isDiff ? 'diff' : ''));
     const langLbl = lang || (isDiff ? 'diff' : 'code');
-    return `<div class="term-code-block"><div class="term-code-hd"><span class="term-code-lang">${esc(langLbl)}${isUnclosed ? ' · 输出中' : ''}</span><button type="button" class="term-code-copy" data-copy-code="1">复制代码</button></div><pre class="term-code-pre">${bodyHtml}</pre></div>`;
+    const wrapCls = isDocWrapCodeLang(lang) ? ' is-wrap' : '';
+    return `<div class="term-code-block"><div class="term-code-hd"><span class="term-code-lang">${esc(langLbl)}${isUnclosed ? ' · 输出中' : ''}</span><button type="button" class="term-code-copy" data-copy-code="1">复制代码</button></div><pre class="term-code-pre${wrapCls}">${bodyHtml}</pre></div>`;
   }
 
   function isTermPromptStartLine(rawLine) {
@@ -9846,9 +10713,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function isTermPromptContinuationLine(rawLine) {
     const line = String(rawLine ?? '');
     if (line.includes('\x1b')) return false;
-    // Real CLI multi-line / wrapped user prompts align under the text after `> ` (2-4 leading spaces).
-    // Reject column-0 assistant paragraphs and deeper indented sub-bullets (e.g. "      • 场景：...").
-    if (!/^ {1,4}\S/.test(line)) return false;
+    // Real CLI multi-line / wrapped user prompts align under the text after `> ` (2-space transcript prefix,
+    // plus any user-indented sub-lines such as numbered review lists `     详情：...` up to 8 leading spaces).
+    // Reject column-0 assistant paragraphs and bullet/tool markers below.
+    if (!/^ {1,8}\S/.test(line)) return false;
     const tr = line.trim();
     if (!tr) return false;
     if (isTermRuleLine(tr) || /^(?:[-*_]\s*){3,}$/.test(tr)) return false;
@@ -10061,19 +10929,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         deduped.push(rawLine);
       }
 
-      // 5. Collapse duplicated short-prompt + live-spinner redraw stacks (`> 可以，补上。\n[spinner]\n> 可以，补上。\n[spinner 2s]` -> keep latest only!)
-      const isShortOrAnyPrompt = tr => (tr.startsWith('> ') || tr.startsWith('❯ ')) && tr.length >= 3;
+      // 5. Collapse duplicated prompt + transient/boot-splash redraw stacks (e.g. startup
+      //    `> 任务：...\n[broken rainbow logo / email / rule]\n> 任务：...` or `> 可以，补上。\n[spinner]\n> 可以，补上。`
+      //    -> keep latest prompt cleanly with zero sandwiched duplicate logo!)
+      const isShortOrAnyPrompt = tr => (tr.startsWith('> ') || tr.startsWith('❯ ') || tr.startsWith('› ')) && tr.length >= 3;
+      const isStartupSplashOrLogoLine = tr => {
+        if (!tr) return true;
+        if (/^[-─━═]{8,}$/.test(tr)) return true;
+        if (/[▄▀█▌▐░▒▓■□]{2,}/.test(tr)) return true;
+        if (/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?:\s+\([^)]{1,48}\))?$/i.test(tr)) return true;
+        if (/^(?:antigravity cli|claude code|openai codex|codex cli|cursor agent|gemini\s+\d|welcome to )/i.test(tr)) return true;
+        return false;
+      };
+      const collectPromptSpan = startIdx => {
+        const firstTr = stripAnsiPlain(deduped[startIdx] || '').trim();
+        const parts = [firstTr.replace(/^[>❯›]\s+/, '').trim()];
+        let endIdx = startIdx + 1;
+        while (endIdx < deduped.length) {
+          const nt = stripAnsiPlain(deduped[endIdx] || '').trim();
+          if (!nt || isShortOrAnyPrompt(nt) || isBrailleSpinnerLine(nt) || isStartupSplashOrLogoLine(nt) || /^[●○✓✔▸▾]/.test(nt)) break;
+          parts.push(nt);
+          endIdx++;
+        }
+        return { endIdx, key: parts.join('').replace(/\s+/g, '') };
+      };
       const dedupPrompts = [];
       for (let k = 0; k < deduped.length; k++) {
         const tr = stripAnsiPlain(deduped[k] || '').trim();
         if (isShortOrAnyPrompt(tr)) {
-          let j = k + 1;
+          const span1 = collectPromptSpan(k);
+          let j = span1.endIdx;
           let onlyTransient = true;
           let steps = 0;
-          while (j < deduped.length && steps < 10) {
+          while (j < deduped.length && steps < 18) {
             const jt = stripAnsiPlain(deduped[j] || '').trim();
             if (!jt) { j++; steps++; continue; }
-            if (jt === tr) break;
+            if (isShortOrAnyPrompt(jt)) break;
             if (isBrailleSpinnerLine(jt)) {
               j++; steps++;
               if (j < deduped.length && !/(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(jt) && isWrappedSpinnerCont(stripAnsiPlain(deduped[j] || '').trim())) {
@@ -10081,12 +10972,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               }
               continue;
             }
+            if (isStartupSplashOrLogoLine(jt)) {
+              j++; steps++;
+              continue;
+            }
             onlyTransient = false;
             break;
           }
-          if (onlyTransient && j < deduped.length && stripAnsiPlain(deduped[j] || '').trim() === tr) {
-            k = j - 1;
-            continue;
+          if (onlyTransient && j < deduped.length && isShortOrAnyPrompt(stripAnsiPlain(deduped[j] || '').trim())) {
+            const span2 = collectPromptSpan(j);
+            const samePrompt = span1.key && span2.key && (
+              span1.key === span2.key ||
+              (span1.key.length >= 6 && span2.key.startsWith(span1.key)) ||
+              (span2.key.length >= 6 && span1.key.startsWith(span2.key)) ||
+              (span1.key.length >= 12 && span2.key.length >= 12 && span1.key.slice(0, 12) === span2.key.slice(0, 12))
+            );
+            if (samePrompt) {
+              k = j - 1;
+              continue;
+            }
           }
         }
         dedupPrompts.push(deduped[k]);
@@ -10166,20 +11070,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const finalDeduped = [];
       let prevWasMore = false;
       let prevProseNorm = '';
-      let inCodeFenceDedup = false;
+      const dedupFence = createMdFenceTracker({ stripAnsi: true, stopAtBoundary: true, isStreaming: Boolean(isRunning) });
       for (let k = 0; k < withoutQ.length; k++) {
         const rawK = withoutQ[k] || '';
         const tr = stripAnsiPlain(rawK).trim();
-        if (/^(?:`{3,}|~{3,})/.test(tr)) {
-          inCodeFenceDedup = !inCodeFenceDedup;
+        const fenceEv = dedupFence.step(withoutQ, k);
+        if (fenceEv === 'opened' || fenceEv === 'closed') {
           prevProseNorm = '';
           prevWasMore = false;
           finalDeduped.push(rawK);
           continue;
         }
-        if (inCodeFenceDedup) {
-          finalDeduped.push(rawK);
-          continue;
+        if (fenceEv === 'inside') {
+          if (dedupFence.nested.length === 0 && isTermFenceAutoCloseBoundary(rawK, dedupFence.indent, dedupFence.codeLines - 1)) {
+            dedupFence.reset();
+          } else {
+            finalDeduped.push(rawK);
+            continue;
+          }
         }
         if (isTermInlineChromeLine(tr)) {
           continue;
@@ -10241,27 +11149,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         blankRun = 0;
 
-        // 1. Fenced code blocks (``` / ```` / ~~~) — with boundary auto-close so an unclosed fence
-        //    from a mid-stream frame or spliced transcript can NEVER swallow the rest of the conversation!
-        const fenceOpen = plainCur.match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\s+[^\r\n`~]*)?\s*$/);
+        // 1. Fenced code blocks (``` / ```` / ~~~) — supports nested inner fences inside ```markdown / indented blocks
+        //    and boundary auto-close so an unclosed fence can NEVER swallow the rest of the conversation!
+        const fenceOpen = parseMdFenceOpen(plainCur);
         if (fenceOpen) {
           listBaseCols = -1;
-          const fenceIndent = fenceOpen[1].length;
-          const fenceChar = fenceOpen[2][0];
-          const fenceLen = fenceOpen[2].length;
-          const lang = fenceOpen[3] || '';
+          const fenceIndent = fenceOpen.indent;
+          const lang = fenceOpen.lang || '';
+          const ft = createMdFenceTracker({ stripAnsi: true, stopAtBoundary: true, isStreaming: Boolean(isRunning) });
+          ft.openWith(fenceOpen);
           const codeLines = [];
           i++;
           let closed = false;
           let hitBoundary = false;
           while (i < seg.length) {
-            if (isMatchingFenceClose(stripAnsiPlain(seg[i] || ''), fenceChar, fenceLen)) {
-              closed = true;
-              i++;
+            if (ft.nested.length === 0 && isTermFenceAutoCloseBoundary(seg[i], fenceIndent, codeLines.length)) {
+              hitBoundary = true;
               break;
             }
-            if (isTermFenceAutoCloseBoundary(seg[i], fenceIndent, codeLines.length)) {
-              hitBoundary = true;
+            const ev = ft.step(seg, i);
+            if (ev === 'closed') {
+              closed = true;
+              i++;
               break;
             }
             codeLines.push(String(seg[i] || ''));
@@ -10270,11 +11179,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (hitBoundary) {
             while (codeLines.length && !stripAnsiPlain(codeLines[codeLines.length - 1]).trim()) codeLines.pop();
           }
-          // Skip orphaned closing fence (` ``` ` with no lang & no code before a turn boundary)
-          if (!closed && !lang && codeLines.length === 0) {
+          const showStreaming = !closed && !hitBoundary && Boolean(isRunning) && i >= seg.length;
+          // Skip orphaned closing fence or empty bare ``` / ``` blocks when not actively streaming
+          const hasNonBlankCode = codeLines.some(l => stripAnsiPlain(l).trim() !== '');
+          if (!lang && !showStreaming && !hasNonBlankCode) {
             continue;
           }
-          const showStreaming = !closed && !hitBoundary && Boolean(isRunning) && i >= seg.length;
           const renderedBlk = renderTermCodeBlockHTML(lang, codeLines, showStreaming);
           out.push(renderedBlk);
           // Skip redundant CLI-rendered Unicode box-drawing ASCII flowchart immediately following a rendered Mermaid SVG!
@@ -10440,7 +11350,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const startLine = String(seg[i] || '');
           const cand = [startLine];
           let j = i + 1;
-          while (j < seg.length && cand.length < 60) {
+          while (j < seg.length && cand.length < 240) {
             if (isTermPromptContinuationLine(seg[j])) {
               cand.push(String(seg[j] || ''));
               j++;
@@ -10463,7 +11373,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           let acceptMulti = false;
           if (cand.length > 1) {
             if (j < seg.length) {
-              acceptMulti = isTermPromptBoundaryLine(seg[j]) || cand.length >= 60;
+              acceptMulti = isTermPromptBoundaryLine(seg[j]) || cand.length >= 240;
             } else {
               const l1 = stripAnsiPlain(startLine).trim();
               const nonEmptyCont = cand.slice(1).map(x => stripAnsiPlain(x).trim()).filter(Boolean);
@@ -10474,7 +11384,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               const colonCont = /[：:]\s*$/.test(l1);
               const slashCmd = /^[>❯]\s+\/[A-Za-z0-9._:-]+/.test(l1);
               const hasStructuredCont = nonEmptyCont.some(x => /^(?:\d+[.、)]|[-*]\s)/.test(x) || /[：:]\s*$/.test(x));
-              const allCleanIndented = nonEmptyCont.length > 0 && cand.slice(1).every(x => !stripAnsiPlain(x).trim() || /^ {2,4}\S/.test(String(x)));
+              const allCleanIndented = nonEmptyCont.length > 0 && cand.slice(1).every(x => !stripAnsiPlain(x).trim() || /^ {2,8}\S/.test(String(x)));
               const attCont = tokenizeLeadingOrStandalonePromptPaths(l1.replace(/^[>❯]\s+/, '')).isStandalone;
               const looksLikeAiReply = /^(?:已确认|收到|可以验收|已完成|没有绝对|好的|明白|下面|以下是|核心结论|总结|结论)/.test(l2);
               acceptMulti = (openBr || numCont || startsList || colonCont || slashCmd || hasStructuredCont || allCleanIndented || attCont) && !looksLikeAiReply;
@@ -10625,11 +11535,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!Array.isArray(lines) || !lines.length) return [];
     const blocks = [];
     let cur = [];
-    let inFence = false;
-    let fenceCh = '';
-    let fenceN = 0;
-    let fenceIndent = 0;
-    let fenceCodeLines = 0;
+    const splitFence = createMdFenceTracker({ stripAnsi: true, stopAtBoundary: true });
     let inBox = false;
     let nextIsSplitGap = false;
     const flush = (markNextGap) => {
@@ -10645,9 +11551,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const raw = String(lines[i] || '');
       const ps = stripAnsiPlain(raw);
       const tr = ps.trim();
+      if (splitFence.open && splitFence.nested.length === 0 && isTermFenceAutoCloseBoundary(raw, splitFence.indent, splitFence.codeLines)) {
+        splitFence.reset();
+      }
       // Split right before a new top-level user prompt (`> ...`) outside code fences / Unicode box cards,
       // while NEVER splitting inside a TUI menu/Question block (`Question 3/3:\n> 1. ...`) or legacy `>` blockquotes!
-      if (!inFence && !inBox && cur.length > 0 && isTermPromptStartLine(raw)) {
+      if (!splitFence.open && !inBox && cur.length > 0 && isTermPromptStartLine(raw)) {
         const prevTr = stripAnsiPlain(cur[cur.length - 1] || '').trim();
         let insideTuiBlock = false;
         if (/^[>❯]\s*(?:\d+[.)]\s|\[[ xX✓✔]\]|[●○])/.test(tr)) {
@@ -10665,7 +11574,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
       // Also split gigantic single turns (>100 lines) cleanly at top-level blank lines outside tables/quotes/boxes
-      if (!inFence && !inBox && cur.length >= 100 && !tr) {
+      if (!splitFence.open && !inBox && cur.length >= 100 && !tr) {
         const nextRaw = i + 1 < lines.length ? String(lines[i + 1] || '') : '';
         const nextPs = stripAnsiPlain(nextRaw);
         const nextTr = nextPs.trim();
@@ -10677,26 +11586,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
       cur.push(raw);
-      if (!inFence) {
-        const mo = ps.match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\s+[^\r\n`~]*)?\s*$/);
-        if (mo) {
-          inFence = true;
-          fenceIndent = mo[1].length;
-          fenceCh = mo[2][0];
-          fenceN = mo[2].length;
-          fenceCodeLines = 0;
-          continue;
-        }
+      const fEv = splitFence.step(lines, i);
+      if (fEv === 'opened') {
+        continue;
+      }
+      if (!splitFence.open && fEv === 'outside') {
         if (!inBox && parseTermBoxTopBorder(ps)) {
           inBox = true;
         } else if (inBox && isTermBoxBottomBorder(ps)) {
           inBox = false;
-        }
-      } else {
-        if (isMatchingFenceClose(ps, fenceCh, fenceN) || isTermFenceAutoCloseBoundary(raw, fenceIndent, fenceCodeLines)) {
-          inFence = false;
-        } else {
-          fenceCodeLines++;
         }
       }
     }
@@ -10709,13 +11607,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Only differentiate tail signature when isRunning could affect an open streaming fence or hideQ could hide a Question
     let tailFlag = '|h';
     if (isTail) {
-      let fenceCount = 0;
+      let hasOpenFence = false;
       if (isRunning && (joined.indexOf('```') >= 0 || joined.indexOf('~~~') >= 0)) {
+        const ft = createMdFenceTracker({ stripAnsi: true, stopAtBoundary: true, isStreaming: true });
         for (let i = 0; i < blkLines.length; i++) {
-          if (/^\s*(?:`{3,}|~{3,})/.test(stripAnsiPlain(blkLines[i] || ''))) fenceCount++;
+          if (ft.open && ft.nested.length === 0 && isTermFenceAutoCloseBoundary(blkLines[i], ft.indent, ft.codeLines)) {
+            ft.reset();
+          }
+          ft.step(blkLines, i);
         }
+        hasOpenFence = ft.open;
       }
-      const needsRunFlag = isRunning && (fenceCount % 2 === 1);
+      const needsRunFlag = isRunning && hasOpenFence;
       const needsHideQ = Boolean(hideInterceptedQuestion && joined.indexOf('Question') >= 0);
       if (needsRunFlag || needsHideQ) {
         tailFlag = `|t${needsRunFlag ? '1' : '0'}|${needsHideQ ? 'hq1' : 'hq0'}`;
@@ -10855,31 +11758,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       checkNode = checkNode.previousElementSibling;
     }
     // Check code-fence parity ONLY inside this single trailing turn block (<= 100 lines -> ~0.01ms!)
-    let inOpenFence = false;
-    let fenceCh = '';
-    let fenceN = 0;
-    let fenceIndent = 0;
-    let fenceCodeLines = 0;
+    const tailFt = createMdFenceTracker({ stripAnsi: true, stopAtBoundary: true });
     for (let i = 0; i < firstDiff; i++) {
-      const ps = stripAnsiPlain(prevBlkLines[i] || '');
-      if (!inOpenFence) {
-        const mo = ps.match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\s+[^\r\n`~]*)?\s*$/);
-        if (mo) {
-          inOpenFence = true;
-          fenceIndent = mo[1].length;
-          fenceCh = mo[2][0];
-          fenceN = mo[2].length;
-          fenceCodeLines = 0;
-        }
-      } else if (isMatchingFenceClose(ps, fenceCh, fenceN)) {
-        inOpenFence = false;
-      } else if (isTermFenceAutoCloseBoundary(prevBlkLines[i], fenceIndent, fenceCodeLines)) {
-        inOpenFence = false;
-      } else {
-        fenceCodeLines++;
+      if (tailFt.open && tailFt.nested.length === 0 && isTermFenceAutoCloseBoundary(prevBlkLines[i], tailFt.indent, tailFt.codeLines)) {
+        tailFt.reset();
       }
+      tailFt.step(prevBlkLines, i);
     }
-    if (inOpenFence) return false;
+    if (tailFt.open) return false;
     const tail = nextBlkLines.slice(firstDiff);
     let prevBlank = false;
     for (let i = 0; i < tail.length; i++) {
@@ -11406,22 +12292,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (maxLines && lines.length > maxLines) {
       // Preserve Markdown code-fence parity when slicing tail lines for Matrix panes so an orphaned closer never inverts the rest!
       let openFenceLine = '';
-      let openChar = '';
-      let openLen = 0;
       const cutAt = lines.length - maxLines;
+      const cutFt = createMdFenceTracker({ stripAnsi: true, stopAtBoundary: true });
       for (let k = 0; k < cutAt; k++) {
-        const plainK = stripAnsiPlain(lines[k] || '');
-        if (!openFenceLine) {
-          const m = plainK.match(/^\s*(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\s+[^\r\n`~]*)?\s*$/);
-          if (!m) continue;
-          openFenceLine = lines[k];
-          openChar = m[1][0];
-          openLen = m[1].length;
-        } else if (isMatchingFenceClose(plainK, openChar, openLen)) {
+        if (cutFt.open && cutFt.nested.length === 0 && isTermFenceAutoCloseBoundary(lines[k], cutFt.indent, cutFt.codeLines)) {
+          cutFt.reset();
           openFenceLine = '';
-          openChar = '';
-          openLen = 0;
         }
+        const ev = cutFt.step(lines, k);
+        if (ev === 'opened') openFenceLine = lines[k];
+        else if (ev === 'closed') openFenceLine = '';
       }
       lines = lines.slice(cutAt);
       while (lines.length && !stripAnsiPlain(lines[0] || '').trim()) lines.shift();
@@ -11489,31 +12369,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       checkNode = checkNode.previousElementSibling;
     }
     // Never splice across an unclosed code fence in the untouched prefix (mirroring auto-close boundaries)
-    let inOpenFence = false;
-    let fenceCh = '';
-    let fenceN = 0;
-    let fenceIndent = 0;
-    let fenceCodeLines = 0;
+    const incFt = createMdFenceTracker({ stripAnsi: true, stopAtBoundary: true });
     for (let i = 0; i < firstDiff; i++) {
-      const ps = stripAnsiPlain(prevLines[i] || '');
-      if (!inOpenFence) {
-        const mo = ps.match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+-]*)(?:\s+[^\r\n`~]*)?\s*$/);
-        if (mo) {
-          inOpenFence = true;
-          fenceIndent = mo[1].length;
-          fenceCh = mo[2][0];
-          fenceN = mo[2].length;
-          fenceCodeLines = 0;
-        }
-      } else if (new RegExp(`^\\s*${fenceCh === '~' ? '~' : '`'}{${fenceN},}\\s*$`).test(ps)) {
-        inOpenFence = false;
-      } else if (isTermFenceAutoCloseBoundary(prevLines[i], fenceIndent, fenceCodeLines)) {
-        inOpenFence = false;
-      } else {
-        fenceCodeLines++;
+      if (incFt.open && incFt.nested.length === 0 && isTermFenceAutoCloseBoundary(prevLines[i], incFt.indent, incFt.codeLines)) {
+        incFt.reset();
       }
+      incFt.step(prevLines, i);
     }
-    if (inOpenFence) return false;
+    if (incFt.open) return false;
     const tail = nextLines.slice(firstDiff);
     let prevTailBlank = false;
     for (let i = 0; i < tail.length; i++) {
@@ -12495,8 +13358,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const kLbl = STEP_KIND_ZH[s.kind] || s.kind;
     const isThink = String(s.kind || '').toUpperCase() === 'THINK';
     const txtHtml = isThink ? renderMdInline(s.title, taskId, { plain: true }) : esc(s.title);
+    const renderStepDiffHTML = (rawDiff, stepTitle) => {
+      const titlePathMatch = String(stepTitle || '').match(/([\w./\\-]+\.[A-Za-z0-9]{1,10})\b/);
+      let hl = titlePathMatch ? createCodeHighlighter(titlePathMatch[1]) : null;
+      return rawDiff.split('\n').map(l => {
+        if (/^\+\+\+\s+b\/(.+)$/.test(l)) {
+          hl = createCodeHighlighter(l.replace(/^\+\+\+\s+b\//, '').trim());
+          return `<span class="tok-com">${esc(l)}</span>`;
+        }
+        if (/^diff --git\s/.test(l)) {
+          const dm = /\sb\/(\S+)$/.exec(l);
+          if (dm) hl = createCodeHighlighter(dm[1]);
+          return `<span class="tok-com">${esc(l)}</span>`;
+        }
+        if (/^@@\s/.test(l)) {
+          hl?.reset();
+          return `<span class="t-code-diff-hunk">${esc(l)}</span>`;
+        }
+        if (l.startsWith('+') && !l.startsWith('+++')) {
+          return `<span class="d-add"><span class="t-diff-sign">+</span>${hl ? hl.line(l.slice(1)) : esc(l.slice(1))}</span>`;
+        }
+        if (l.startsWith('-') && !l.startsWith('---')) {
+          return `<span class="d-del"><span class="t-diff-sign">-</span>${hl ? hl.line(l.slice(1)) : esc(l.slice(1))}</span>`;
+        }
+        if (hl && l.startsWith(' ')) return ' ' + hl.line(l.slice(1));
+        return hl ? hl.line(l) : esc(l);
+      }).join('\n');
+    };
     const diff = s.diff
-      ? `<div class="t3-wl-diff">${s.diff.split('\n').map(l => l.startsWith('+') ? `<span class="d-add">${esc(l)}</span>` : l.startsWith('-') ? `<span class="d-del">${esc(l)}</span>` : esc(l)).join('\n')}</div>`
+      ? `<div class="t3-wl-diff">${renderStepDiffHTML(s.diff, s.title)}</div>`
       : '';
     return `<div class="t3-wl-item ${kCls}">
       <div class="t3-wl-row">
@@ -15212,7 +16102,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           })()}
         </div>
         <div class="insp-resizer" data-insp-resizer="1" title="拖动调节右侧栏宽度（双击恢复默认）"></div>
-        <aside class="inspector"${ui.inspectorCollapsed ? ` data-lazy-inspector="${esc(t.id)}"` : ''}>
+        <aside class="inspector"${ui.inspectorCollapsed ? ` data-lazy-inspector="${esc(t.id)}"` : ` data-files-sig="${esc((t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|'))}"`}>
           ${ui.inspectorCollapsed ? '' : renderFocusInspectorBodyHTML(t)}
         </aside>
       </div>`;
@@ -15650,6 +16540,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </div>`;
   }
 
+  function syncFocusInspectorFilesInPlace(t) {
+    if (!t || ui.inspectorCollapsed) return;
+    const insp = document.querySelector('#mainStage aside.inspector');
+    if (!insp || insp.hasAttribute('data-lazy-inspector')) return;
+    const fileSig = (t.files || []).map(f => `${f.name}:${f.add || ''}:${f.del || ''}`).join('|');
+    if (insp.dataset.filesSig === fileSig) return;
+    insp.dataset.filesSig = fileSig;
+    const prevTop = insp.scrollTop;
+    insp.innerHTML = renderFocusInspectorBodyHTML(t);
+    if (prevTop > 0) insp.scrollTop = prevTop;
+  }
+
   // Ultra-fast <0.05ms dock-only updater: parses ONLY the ~3-6 line live footer/spinner/pills fragment
   // without scanning, hashing, touching #termScreenBody, or triggering forced synchronous layout!
   function syncFocusTerminalDockOnly(t, dockScreen) {
@@ -15665,7 +16567,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       dockChanged = true;
     }
     const bgBar = $('#termBgTasksBar');
-    if (bgBar && patchTermBgTasksBar(bgBar, dock.bgTaskLines)) {
+    if (bgBar && patchTermBgTasksBar(bgBar, dock.bgTaskLines, isRunning)) {
       dockChanged = true;
     }
     const pillsBar = $('#termPillsBar');
@@ -15716,7 +16618,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       dockChanged = true;
     }
     const bgEl = pane.querySelector(`[data-m-bgtasks="${CSS.escape(t.id)}"]`);
-    if (bgEl && patchTermBgTasksBar(bgEl, dock.bgTaskLines)) {
+    if (bgEl && patchTermBgTasksBar(bgEl, dock.bgTaskLines, isRunning)) {
       dockChanged = true;
     }
     const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
@@ -15784,7 +16686,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       dockChanged = true;
     }
     const bgBar = $('#termBgTasksBar');
-    if (bgBar && patchTermBgTasksBar(bgBar, parts.bgTaskLines)) {
+    if (bgBar && patchTermBgTasksBar(bgBar, parts.bgTaskLines, isRunning)) {
       dockChanged = true;
     }
     const pillsBar = $('#termPillsBar');
@@ -15909,7 +16811,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         dockChanged = true;
       }
       const bgEl = pane.querySelector(`[data-m-bgtasks="${CSS.escape(t.id)}"]`);
-      if (bgEl && patchTermBgTasksBar(bgEl, parts.bgTaskLines)) {
+      if (bgEl && patchTermBgTasksBar(bgEl, parts.bgTaskLines, isRunning)) {
         dockChanged = true;
       }
       const pillsEl = pane.querySelector(`[data-m-pills="${CSS.escape(t.id)}"]`);
@@ -19516,12 +20418,34 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           `).join('')}
         </div>
         <div class="s-sec">
-          <h4>字体与排版</h4>
-          <div class="s-row"><span>全局字体</span>
+          ${(() => {
+            ensureSystemFontsLoaded();
+            const hasCustomFont = Boolean(cfg.fontUI || cfg.fontProse || cfg.fontTerminal || cfg.fontCode);
+            return `<h4><span>字体与排版</span>${hasCustomFont ? '<button type="button" class="sb-mini-act" id="btnResetCustomFonts">恢复预设</button>' : ''}</h4>`;
+          })()}
+          <div class="s-row"><span>全局预设</span>
             <div class="seg-native">${[['modern','思源黑体（推荐）'],['yahei', isMacOS() ? '系统苹方' : '微软雅黑'],['serif','思源宋体'],['mono','极客等宽']].map(([k,l]) => `<button class="${((cfg.fontPreset==='pure_mono'?'mono':cfg.fontPreset)||'modern')===k?'active':''}" data-set-font="${k}">${l}</button>`).join('')}</div>
           </div>
           <div class="s-row"><span>字号缩放</span>
             <div class="seg-native">${[[92,'紧凑 92%'],[100,'标准 100%'],[108,'舒适 108%'],[116,'大号 116%']].map(([k,l]) => `<button class="${(Number(cfg.fontScale)||100)===k?'active':''}" data-set-fscale="${k}">${l}</button>`).join('')}</div>
+          </div>
+          <div class="s-row"><span>界面与导航</span>
+            <select class="font-cfg-sel" data-set-cfont="fontUI">${buildFontSelectOptionsHTML(cfg.fontUI, 'ui')}</select>
+          </div>
+          <div class="s-row"><span>Markdown 文档</span>
+            <select class="font-cfg-sel" data-set-cfont="fontProse">${buildFontSelectOptionsHTML(cfg.fontProse, 'prose')}</select>
+          </div>
+          <div class="s-row"><span>实时终端</span>
+            <select class="font-cfg-sel" data-set-cfont="fontTerminal">${buildFontSelectOptionsHTML(cfg.fontTerminal, 'terminal')}</select>
+          </div>
+          <div class="s-row"><span>代码与等宽</span>
+            <select class="font-cfg-sel" data-set-cfont="fontCode">${buildFontSelectOptionsHTML(cfg.fontCode, 'code')}</select>
+          </div>
+          <div class="font-preview-card">
+            <div class="font-pv-row"><span class="font-pv-lbl">界面</span><span class="font-pv-val is-ui">星舵工作台 · 任务收件箱与验收面板 2026-12-21</span></div>
+            <div class="font-pv-row"><span class="font-pv-lbl">文档</span><span class="font-pv-val is-prose">支持 <strong>Under 14 / 14–17</strong> 新枚举，兼容旧版答案与游客合并。</span></div>
+            <div class="font-pv-row"><span class="font-pv-lbl">终端</span><span class="font-pv-val is-term">● 已部署测试环境（13:58），模拟数据 7 档逐档读写验证通过。</span></div>
+            <div class="font-pv-row"><span class="font-pv-lbl">代码</span><span class="font-pv-val is-code">{"action": "submit", "age_range": "14_17", "revision": 1, "ok": true}</span></div>
           </div>
         </div>`;
     } else if (ui.settingsTab === 'projects') {
@@ -23668,6 +24592,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'lbRotRight') { lbState.rot = (lbState.rot + 90) % 360; applyLbTransform(); return; }
     if (id === 'lbActual') { lbToggleActual(); return; }
     if (id === 'lbReset') { lbResetView(); return; }
+    if (id === 'lbCopyImg') { void copyLightboxImage(); return; }
+    const lbCtxBtn = e.target.closest('[data-lb-ctx-act]');
+    if (lbCtxBtn) {
+      e.stopPropagation();
+      const act = lbCtxBtn.dataset.lbCtxAct;
+      closeLightboxContextMenu();
+      if (act === 'copy-image') { void copyLightboxImage(); return; }
+      if (act === 'copy-path' && ui.lbMeta?.localPath) {
+        copyTextSafe(ui.lbMeta.localPath).then(() => toast('已复制图片路径')).catch(() => toast('复制路径失败'));
+        return;
+      }
+      if (act === 'actual') { lbState.actual = true; lbState.scale = 1; lbState.tx = 0; lbState.ty = 0; applyLbTransform(); return; }
+      if (act === 'reset') { lbResetView(); return; }
+      if (act === 'rot-right') { lbState.rot = (lbState.rot + 90) % 360; applyLbTransform(); return; }
+      if (act === 'rot-left') { lbState.rot = (lbState.rot - 90) % 360; applyLbTransform(); return; }
+      if (act === 'open-local') { $('#lbOpenLocal')?.click(); return; }
+      if (act === 'open-dir') { $('#lbOpenDir')?.click(); return; }
+      return;
+    }
+    if (!e.target.closest('#lbContextMenu')) closeLightboxContextMenu();
     if (e.target.closest('#lbPrev')) { stepLightbox(-1); return; }
     if (e.target.closest('#lbNext')) { stepLightbox(1); return; }
     const lbThumbBtn = e.target.closest('[data-lb-idx]');
@@ -24705,7 +25649,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     // Click inside terminal viewport (Focus or Matrix) without selecting text -> auto-focus its zero-lag prompt input!
     const clickedTermBody = e.target.closest?.('#termScreenBody, [data-m-term-body]');
-    if (clickedTermBody && !e.target.closest?.('[data-open-url], [data-open-local-file], [data-open-local-image], [data-tui-pick-idx], [data-tui-kbd], [data-tui-act-delta], [data-copy-code]')) {
+    if (clickedTermBody && !e.target.closest?.('[data-open-url], [data-open-local-file], [data-open-local-image], [data-tui-pick-idx], [data-tui-kbd], [data-tui-act-delta], [data-copy-code], [data-toggle-mermaid-src], [data-toggle-md-src]')) {
       const selTxt = window.getSelection?.()?.toString() || '';
       if (!selTxt) {
         const inp = clickedTermBody.id === 'termScreenBody'
@@ -24825,13 +25769,29 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
+    const toggleMdBtn = e.target.closest('[data-toggle-md-src]');
+    if (toggleMdBtn) {
+      e.stopPropagation();
+      const wrap = toggleMdBtn.closest('.term-md-card');
+      if (wrap) {
+        const showSrc = wrap.classList.toggle('is-src');
+        toggleMdBtn.textContent = showSrc ? '预览' : '源码';
+      }
+      return;
+    }
     const copyCodeBtn = e.target.closest('[data-copy-code]');
     if (copyCodeBtn) {
       e.stopPropagation();
-      const codeEl = copyCodeBtn.closest('.t3-code-wrap, .term-code-block, .md-mermaid-wrap')?.querySelector('code, .term-code-pre');
+      const wrap = copyCodeBtn.closest('.t3-code-wrap, .term-code-block, .md-mermaid-wrap, .term-md-card');
+      const codeEl = wrap?.classList.contains('term-md-card')
+        ? wrap.querySelector(':scope > .term-md-src')
+        : wrap?.classList.contains('md-mermaid-wrap')
+          ? wrap.querySelector(':scope > .md-mermaid-src code, :scope > .md-mermaid-src')
+          : wrap?.querySelector('code, .term-code-pre');
       if (codeEl) {
         const txt = codeEl.textContent || '';
-        const onCopied = () => { copyCodeBtn.textContent = '已复制'; setTimeout(() => { if (copyCodeBtn.isConnected) copyCodeBtn.textContent = '复制代码'; }, 1200); };
+        const origLbl = copyCodeBtn.dataset.copyLabel || '复制代码';
+        const onCopied = () => { copyCodeBtn.textContent = '已复制'; setTimeout(() => { if (copyCodeBtn.isConnected) copyCodeBtn.textContent = origLbl; }, 1200); };
         callBackend('copyText', { text: txt })
           .then(onCopied)
           .catch(() => navigator.clipboard?.writeText(txt).then(onCopied).catch(() => toast('复制代码失败')));
@@ -26218,6 +27178,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const setMo = e.target.closest('[data-set-motion]'); if (setMo) { await saveCurrentSettings(c => { c.motionLevel = setMo.dataset.setMotion; }); return; }
     const setFn = e.target.closest('[data-set-font]'); if (setFn) { await saveCurrentSettings(c => { c.fontPreset = setFn.dataset.setFont; }); return; }
     const setFs = e.target.closest('[data-set-fscale]'); if (setFs) { await saveCurrentSettings(c => { c.fontScale = Number(setFs.dataset.setFscale); }); return; }
+    if (id === 'btnResetCustomFonts') {
+      await saveCurrentSettings(c => {
+        c.fontUI = '';
+        c.fontProse = '';
+        c.fontTerminal = '';
+        c.fontCode = '';
+      });
+      return;
+    }
     const setIs = e.target.closest('[data-set-iso]'); if (setIs) { await saveCurrentSettings(c => { c.isolationPolicy = setIs.dataset.setIso; }); return; }
     const rstOv = e.target.closest('[data-reset-ov]');
     if (rstOv) {
@@ -26647,6 +27616,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (e.target.closest?.('.md-wysiwyg')) refreshToolbarActiveStates();
   });
   document.addEventListener('change', async e => {
+    if (e.target && e.target.matches && e.target.matches('[data-set-cfont]')) {
+      const key = e.target.dataset.setCfont || '';
+      if (['fontUI', 'fontProse', 'fontTerminal', 'fontCode'].includes(key)) {
+        const val = sanitizeFontFamilyName(e.target.value || '');
+        await saveCurrentSettings(c => { c[key] = val; });
+      }
+      return;
+    }
     if (e.target && e.target.matches && e.target.matches('[data-repo-desc-input]')) {
       const rp = e.target.dataset.repoDescInput || '';
       const descVal = String(e.target.value || '').trim();
@@ -30487,8 +31464,94 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (text) pill.textContent = text;
     pill.style.display = visible ? 'inline-flex' : 'none';
   }
+  function closeLightboxContextMenu() {
+    const m = $('#lbContextMenu');
+    if (m) m.classList.remove('open');
+  }
+
+  async function copyLightboxImage() {
+    const img = $('#lbImg');
+    const localPath = String(ui.lbMeta?.localPath || '').trim();
+    const curSrc = String(img?.currentSrc || img?.src || '').trim();
+    let dataUrl = curSrc.startsWith('data:image/') ? curSrc : '';
+
+    if (!dataUrl && img && img.complete && img.naturalWidth > 0) {
+      try {
+        const cvs = document.createElement('canvas');
+        cvs.width = img.naturalWidth;
+        cvs.height = img.naturalHeight;
+        const ctx2d = cvs.getContext('2d');
+        if (ctx2d) {
+          ctx2d.drawImage(img, 0, 0);
+          dataUrl = cvs.toDataURL('image/png');
+        }
+      } catch (_) {}
+    }
+
+    if (dataUrl || localPath) {
+      try {
+        await callBackend('copyImage', { dataUrl, localPath });
+        toast('已复制图片到剪贴板');
+        return;
+      } catch (err) {
+        // Fallback to browser ClipboardItem API if backend call failed
+        if (dataUrl && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+          try {
+            const resp = await fetch(dataUrl);
+            const blob = await resp.blob();
+            const pngBlob = blob.type === 'image/png' ? blob : await new Promise((resolve, reject) => {
+              const cvs = document.createElement('canvas');
+              cvs.width = img.naturalWidth || 1;
+              cvs.height = img.naturalHeight || 1;
+              cvs.getContext('2d')?.drawImage(img, 0, 0);
+              cvs.toBlob(b => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png');
+            });
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+            toast('已复制图片到剪贴板');
+            return;
+          } catch (_) {}
+        }
+        toast('复制图片失败：' + (err?.message || err));
+        return;
+      }
+    }
+    toast('当前图片尚未加载完成');
+  }
+
+  function openLightboxContextMenu(clientX, clientY) {
+    const menu = $('#lbContextMenu');
+    if (!menu) return;
+    const hasLocal = Boolean(ui.lbMeta?.localPath);
+    const canOpenLocal = Boolean(ui.lbMeta?.localPath || (ui.lbMeta?.taskId && ui.lbMeta?.mediaId));
+    const items = [
+      `<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="copy-image"><span>复制图片</span><span class="lb-ctx-kbd">Ctrl+C</span></button>`,
+    ];
+    if (hasLocal) {
+      items.push(`<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="copy-path"><span>复制图片路径</span></button>`);
+    }
+    items.push('<div class="lb-ctx-sep"></div>');
+    items.push(`<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="actual"><span>1:1 原尺寸</span></button>`);
+    items.push(`<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="reset"><span>重置适应窗口</span><span class="lb-ctx-kbd">0</span></button>`);
+    items.push(`<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="rot-right"><span>顺时针旋转 90°</span><span class="lb-ctx-kbd">R</span></button>`);
+    items.push(`<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="rot-left"><span>逆时针旋转 90°</span><span class="lb-ctx-kbd">L</span></button>`);
+    if (canOpenLocal || hasLocal) {
+      items.push('<div class="lb-ctx-sep"></div>');
+      if (canOpenLocal) items.push(`<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="open-local"><span>用本地工具打开</span></button>`);
+      if (hasLocal) items.push(`<button type="button" class="lb-ctx-item" role="menuitem" data-lb-ctx-act="open-dir"><span>打开所在目录</span></button>`);
+    }
+    menu.innerHTML = items.join('');
+    menu.classList.add('open');
+    const mw = menu.offsetWidth || 184;
+    const mh = menu.offsetHeight || 220;
+    const x = Math.max(8, Math.min(clientX, window.innerWidth - mw - 8));
+    const y = Math.max(8, Math.min(clientY, window.innerHeight - mh - 8));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+  }
+
   function closeLightbox() {
     ui.lbSeq = (ui.lbSeq || 0) + 1;
+    closeLightboxContextMenu();
     setLbLoading(false);
     closeModalLayer($('#imageLightboxModal'));
   }
@@ -30911,7 +31974,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (lbState.scale === 1 && !lbState.actual) { lbState.scale = 2; applyLbTransform(); }
       else lbResetView();
     });
+    vp.addEventListener('contextmenu', e => {
+      if (!$('#imageLightboxModal')?.classList.contains('open')) return;
+      if (e.target.closest('.lb-nav-btn, .lb-loading-pill')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openLightboxContextMenu(e.clientX, e.clientY);
+    });
     vp.addEventListener('pointerdown', e => {
+      if (e.button === 0) closeLightboxContextMenu();
       if (e.button !== 0) return;
       if (e.target.closest('.lb-nav-btn, .lb-loading-pill')) return;
       const lbBox = $('#imageLightboxModal .modal-box');
@@ -30959,9 +32030,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (topModal?.id === 'imageLightboxModal') {
       if (e.key === 'Escape') {
         if (e.isComposing || e.keyCode === 229) return;
+        const lbCtx = $('#lbContextMenu');
+        if (lbCtx?.classList.contains('open')) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          closeLightboxContextMenu();
+          return;
+        }
         e.preventDefault();
         e.stopImmediatePropagation();
         closeLightbox();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        void copyLightboxImage();
         return;
       }
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -34601,6 +35684,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       const nextPeerSig = computeSyncPeerUiSig(ui.snap?.syncStatus);
       window.StarHelmSync?.onBackendEvent?.(payload);
+      window.StarHelmChat?.onSyncStatusChanged?.();
       if (ui.snap && nextPeerSig !== prevPeerSig) {
         if (document.hidden || document.documentElement.dataset.winHidden === 'true') {
           ui.deferredRenderAll = true;
@@ -40942,6 +42026,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
     ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages,
+    detectCodeLangFromPath, highlightCodeHTML, highlightCodeLineHTML, createCodeHighlighter,
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, removeTaskDelta, applyLeanOrSnapshot, refreshSnapshot, updateCodeReviewStats, toast, handleTasksCompleted,
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, openConfirmDialog, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,

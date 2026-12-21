@@ -1467,6 +1467,90 @@ func TestOrcaTerminalRenderingIntegrityAndFenceSafety(t *testing.T) {
 	}
 }
 
+func TestOrcaNestedMarkdownFenceSafety(t *testing.T) {
+	// 1. Real WTFP-1987 pattern: outer ```markdown containing indented ```json ... ``` blocks
+	draftReply := strings.Join([]string{
+		"### 四、建议云效评论草稿（WTFP-1987）",
+		"",
+		"> 以下草稿按联调需求整理：",
+		"",
+		"```markdown",
+		"服务端已完成改动并部署至测试环境。",
+		"",
+		"### 2. 脱敏请求 / 响应样例",
+		"- **提交新枚举请求**：",
+		"  ```json",
+		`  {"action":"submit","age_range":"14_17"}`,
+		"  ```",
+		"- **写后回包**：",
+		"  ```json",
+		`  {"code":0,"message":"ok"}`,
+		"  ```",
+		"> 备注：保留原值",
+		"",
+		"### 3. 兼容策略",
+		"@陈念鹏 现在可以直接联调。",
+		"```",
+	}, "\n")
+	fmtLines := formatAssistantTranscriptLines(draftReply)
+	joined := strings.Join(fmtLines, "\n")
+
+	// Must NOT append a spurious duplicate closing ``` at the end!
+	if strings.HasSuffix(joined, "\n```\n```") {
+		t.Fatalf("formatAssistantTranscriptLines appended spurious duplicate closing fence:\n%s", joined)
+	}
+	// Outer prose quote becomes `│ `, while quote inside nested ```markdown remains raw `> `
+	if !strings.Contains(joined, "│ 以下草稿按联调需求整理：") {
+		t.Fatalf("expected outer prose quote to convert to `│ `:\n%s", joined)
+	}
+	if !strings.Contains(joined, "\n> 备注：保留原值\n") {
+		t.Fatalf("expected quote inside ```markdown block to stay raw `> `:\n%s", joined)
+	}
+	if open, _, _ := orcaOpenFenceState(fmtLines); open {
+		t.Fatalf("expected balanced outer fence state after nested ```json blocks, got open=true:\n%s", joined)
+	}
+
+	// 2. Unindented nested ```json inside ```markdown
+	unindented := []string{
+		"```markdown",
+		"标题",
+		"```json",
+		`{"ok":true}`,
+		"```",
+		"结尾",
+		"```",
+	}
+	if open, _, _ := orcaOpenFenceState(unindented); open {
+		t.Fatalf("expected unindented nested ```json inside ```markdown to be balanced")
+	}
+
+	// 3. Unclosed outer ```go followed by an independent ```json ... ``` must NOT stay open
+	unclosedOuter := []string{
+		"```go",
+		"fmt.Println(1)",
+		"```json",
+		`{"ok":true}`,
+		"```",
+	}
+	if open, _, _ := orcaOpenFenceState(unclosedOuter); open {
+		t.Fatalf("expected unclosed outer ```go + standalone ```json ... ``` to close cleanly without swallowing rest")
+	}
+
+	// 4. Head truncation cutting right inside a nested ```json block inside ```markdown
+	dropped := fmtLines[:10] // ends inside first ```json
+	kept := fmtLines[10:]
+	balanced := balanceHeadTruncatedFences(dropped, kept)
+	if len(balanced) != 0 {
+		t.Fatalf("expected balanceHeadTruncatedFences to skip past the outer ```markdown closer, got %#v", balanced)
+	}
+
+	// 5. spliceOrcaMainSafe across a mid-nested boundary does NOT inject extra closer
+	spliced := spliceOrcaMainSafe(fmtLines[:10], fmtLines[10:])
+	if len(spliced) != len(fmtLines) {
+		t.Fatalf("expected spliceOrcaMainSafe not to inject extra closer when suffix closes outer fence; got len %d vs %d", len(spliced), len(fmtLines))
+	}
+}
+
 func TestMergeOrcaScreenHealsBrailleWorkingSpinnerAndAppendsNewTail(t *testing.T) {
 	rule := strings.Repeat("─", 80)
 	// Exact regression for real production mismatch:

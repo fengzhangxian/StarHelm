@@ -116,14 +116,19 @@ type HelperAIOptions struct {
 	NoTimeout          bool     // when true, never impose a deadline; run until completion or explicit ctx cancellation (e.g. AI split with Stop button)
 	MaxCandidates      int      // optional cap on how many fallback candidates to attempt serially (0 = unlimited)
 	BackgroundBudget   bool     // when true, enforces allowBackgroundCLICall() for local CLI engines (custom HTTP APIs exempt)
-	WorkDir             string   // optional working directory for read-only codebase inspection
-	AllowReadOnlyTools  bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
-	EnableSlashCommands bool     // when true, keeps slash skills/commands enabled on CLI engines (e.g. /weekly-report in chat)
-	AddDirs             []string // optional extra read-only directories (e.g. task attachments or extra repos)
-	ImagePaths         []string                        // optional local image files attached directly to engines that support native image flags (e.g. Codex -i)
-	Effort             string                          // optional CLI reasoning effort ("low" | "medium" | "high")
-	OnStatus           func(engine string)             // optional callback invoked when a candidate engine starts
-	OnChunk            func(partial string, eng string) // optional live partial-text streaming callback
+	WorkDir               string   // optional working directory for codebase inspection or full-capability chat
+	AllowReadOnlyTools    bool     // when true, allows read-only Read/Grep/Glob inspection on local CLI engines
+	AllowFullCapabilities bool     // when true, unlocks full CLI/MCP/shell/write capabilities (e.g. interactive Chat)
+	EnableSlashCommands   bool     // when true, keeps slash skills/commands enabled on CLI engines (e.g. /weekly-report in chat)
+	ResumeSessionID       string   // optional native CLI conversation/session ID to resume across turns
+	ResumeEngine          string   // canonical station key owning ResumeSessionID (e.g. "agy", "claude")
+	AddDirs               []string // optional extra directories (e.g. task attachments or extra repos)
+	ImagePaths            []string                           // optional local image files attached directly to engines that support native image flags (e.g. Codex -i)
+	Effort                string                             // optional CLI reasoning effort ("low" | "medium" | "high")
+	OnStatus              func(engine string)                // optional callback invoked when a candidate engine starts
+	OnChunk               func(partial string, eng string)   // optional live partial-text streaming callback
+	OnActivity            func(activity string, eng string)  // optional live tool/thinking activity callback
+	OnSessionID           func(nativeID string, engKey string) // optional callback capturing native CLI session ID
 }
 
 // RunUnifiedHelperAI dispatches a lightweight AI helper prompt to ANY configured StarHelm station:
@@ -230,22 +235,37 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 
 	// Unified headless turn builder delegating all CLI/HTTP execution to internal/agents.RunHeadlessTurn.
 	makeSpec := func(stID domain.StationID, exePath string) agents.HeadlessTurnSpec {
+		permMode := domain.PermReadOnly
+		execMode := opts.ExecMode
+		if opts.AllowFullCapabilities {
+			permMode = domain.PermAutonomousLocal
+			if execMode == "" {
+				execMode = agents.HeadlessModePersistent
+			}
+		}
+		resumeID := ""
+		if strings.TrimSpace(opts.ResumeSessionID) != "" &&
+			(strings.TrimSpace(opts.ResumeEngine) == "" || strings.EqualFold(strings.TrimSpace(opts.ResumeEngine), string(stID))) {
+			resumeID = strings.TrimSpace(opts.ResumeSessionID)
+		}
 		return agents.HeadlessTurnSpec{
-			StationID:          stID,
-			ExecutablePath:     exePath,
-			WorkDir:            opts.WorkDir,
-			ExtraDirs:          opts.AddDirs,
-			ImagePaths:         opts.ImagePaths,
-			Model:              opts.Model,
-			Effort:             opts.Effort,
-			PermissionMode:     domain.PermReadOnly,
-			Mode:                opts.ExecMode,
-			AllowReadOnlyTools:  opts.AllowReadOnlyTools,
-			EnableSlashCommands: opts.EnableSlashCommands,
-			StationOverride:     cfg.StationOverrides[stID],
-			SystemPrompt:       opts.SystemPrompt,
-			UserPrompt:         opts.UserPrompt,
-			Temperature:        opts.Temperature,
+			StationID:             stID,
+			ExecutablePath:        exePath,
+			WorkDir:               opts.WorkDir,
+			ExtraDirs:             opts.AddDirs,
+			ImagePaths:            opts.ImagePaths,
+			Model:                 opts.Model,
+			Effort:                opts.Effort,
+			PermissionMode:        permMode,
+			Mode:                  execMode,
+			AllowReadOnlyTools:    opts.AllowReadOnlyTools || opts.AllowFullCapabilities,
+			AllowFullCapabilities: opts.AllowFullCapabilities,
+			EnableSlashCommands:   opts.EnableSlashCommands || opts.AllowFullCapabilities,
+			ResumeSessionID:       resumeID,
+			StationOverride:       cfg.StationOverrides[stID],
+			SystemPrompt:          opts.SystemPrompt,
+			UserPrompt:            opts.UserPrompt,
+			Temperature:           opts.Temperature,
 		}
 	}
 	modelLabel := func(base, override string) string {
@@ -413,9 +433,10 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 		}
 	}
 
-	// When AllowReadOnlyTools is requested (code/image grounding), prefer local CLI engines (Claude/Codex/Agy/Cursor/Orca/T3Code)
-	// before pure-text HTTP APIs that cannot inspect local files or screenshots.
-	if opts.AllowReadOnlyTools && len(candidates) > 1 {
+	// When AllowReadOnlyTools or AllowFullCapabilities is requested, prefer local CLI engines (Claude/Codex/Agy/Cursor/Orca/T3Code)
+	// before pure-text HTTP APIs that cannot inspect local files, screenshots, or invoke local MCP tools.
+	needToolStation := opts.AllowReadOnlyTools || opts.AllowFullCapabilities
+	if needToolStation && len(candidates) > 1 {
 		var toolCapable, textOnly []aiCandidate
 		for _, c := range candidates {
 			if isToolCapableStationKey(c.key) {
@@ -477,7 +498,7 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 				tier = 2
 			}
 			tg := 0
-			if opts.AllowReadOnlyTools && !isToolCapableStationKey(c.key) {
+			if needToolStation && !isToolCapableStationKey(c.key) {
 				tg = 1
 			}
 			ranked = append(ranked, rankedCand{cand: c, origIdx: i, toolGroup: tg, tier: tier, successAt: h.lastSuccessAt})
@@ -536,6 +557,18 @@ func RunUnifiedHelperAI(ctx context.Context, cfg domain.AppSettings, stations []
 			engName := cand.name
 			cCtx = agents.WithStreamTextCallback(cCtx, func(partial string) {
 				opts.OnChunk(partial, engName)
+			})
+		}
+		if opts.OnActivity != nil {
+			engName := cand.name
+			cCtx = agents.WithStreamActivityCallback(cCtx, func(activity string) {
+				opts.OnActivity(activity, engName)
+			})
+		}
+		if opts.OnSessionID != nil {
+			engKey := cand.key
+			cCtx = agents.WithNativeSessionIDCallback(cCtx, func(nativeID string) {
+				opts.OnSessionID(nativeID, engKey)
 			})
 		}
 		out, err := cand.run(cCtx)

@@ -311,6 +311,7 @@
     devopsRefreshedAt: Object.create(null),
     wbLiveTimer: 0,
     crossReviewLoading: Object.create(null),
+    crossReviewSelected: Object.create(null),
     workbenchCollapsed: Object.create(null),
     workbenchAutoProbed: Object.create(null),
 
@@ -6401,9 +6402,13 @@
     const clLoading = Boolean(S.checklistLoading[t.id]);
     const checklist = S.checklistByTask[t.id] || null;
 
+    const sentCount = findings.filter(f => Boolean(f?.sentAt)).length;
+    const pendingCount = findings.length - sentCount;
     const crBadge = (() => {
       if (crLoading || crStatus === 'running') return '<span class="sm-badge-pill accent">复审中…</span>';
       if (crStatus === 'passed') return '<span class="sm-badge-pill ok">复审通过 ✓</span>';
+      if (findings.length > 0 && pendingCount === 0) return `<span class="sm-badge-pill accent">已发修复 (${sentCount})</span>`;
+      if (findings.length > 0 && sentCount > 0) return `<span class="sm-badge-pill warn">${pendingCount} 项待处理</span><span class="sm-badge-pill accent">${sentCount} 项已发修复</span>`;
       if (crStatus === 'issues' || findings.length > 0) return `<span class="sm-badge-pill warn">发现 ${findings.length || 1} 项待关注</span>`;
       return '<span class="sm-badge-pill">待复审</span>';
     })();
@@ -6478,27 +6483,63 @@
         </div>`;
     })() : '';
 
+    const getCrSelectedSet = () => {
+      const raw = S.crossReviewSelected[t.id];
+      const valid = new Set();
+      if (raw instanceof Set) {
+        for (const idx of raw) {
+          if (Number.isInteger(idx) && idx >= 0 && idx < findings.length) valid.add(idx);
+        }
+      }
+      if (valid.size > 0) S.crossReviewSelected[t.id] = valid;
+      else delete S.crossReviewSelected[t.id];
+      return valid;
+    };
+    const crSelSet = getCrSelectedSet();
+    const crCanBatch = !isTerminal && findings.length >= 2;
+    const crSelCount = crSelSet.size;
+    const crSelectAllPool = pendingCount > 0
+      ? findings.map((f, idx) => (f?.sentAt ? -1 : idx)).filter(idx => idx >= 0)
+      : findings.map((_, idx) => idx);
+    const crAllSelected = crCanBatch && crSelectAllPool.length > 0 && crSelectAllPool.every(idx => crSelSet.has(idx));
+    const crSelectAllLabel = pendingCount > 0 && sentCount > 0
+      ? `全选待处理（已选 ${crSelCount} / ${pendingCount}）`
+      : `全选（已选 ${crSelCount} / ${findings.length}）`;
+
     const crossReviewHtml = `
       <div class="sm-wb-sec">
         <div class="sm-sec-hd">
-          <div style="display:flex;align-items:center;gap:7px">
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
             <span class="sm-sec-title">${SM_ICONS.shield}<span>独立双视角复审</span></span>
             ${crBadge}
           </div>
           <button type="button" class="btn sm-mini-btn${crLoading ? ' is-loading' : ''}" data-sm-cross-review="${esc(t.id)}"${crLoading ? ' disabled' : ''}${(() => { const ro = window.StarHelmSync?.getRemoteOwnerInfo?.(t, C()?.ui?.snap); return ro ? ` title="将在「${esc(ro.hostName)}」执行独立复审"` : ''; })()}>${crLoading ? '<span class="btn-spin is-sm" aria-hidden="true"></span><span>复审中…</span>' : '独立复审'}</button>
         </div>
+        ${crCanBatch ? `
+          <div class="sm-cr-batch-bar">
+            <label class="sm-cr-selall">
+              <input type="checkbox" class="sm-cr-chk" data-sm-cr-select-all="${esc(t.id)}"${crAllSelected ? ' checked' : ''} />
+              <span>${crSelectAllLabel}</span>
+            </label>
+            <button type="button" class="btn primary sm-mini-btn" data-sm-fix-selected="${esc(t.id)}"${crSelCount === 0 ? ' disabled' : ''}>${SM_ICONS.wrench}<span>${crSelCount > 0 ? `合并发给智能体修复 (${crSelCount})` : '合并发给智能体修复'}</span></button>
+          </div>` : ''}
         ${findings.length ? `
           <div style="display:flex;flex-direction:column;gap:6px">
             ${findings.map((f, i) => {
               const sCls = f.severity === 'high' ? 'danger' : (f.severity === 'medium' ? 'warn' : '');
               const sLbl = f.severity === 'high' ? '高' : (f.severity === 'medium' ? '中' : '低');
+              const isSent = Boolean(f?.sentAt);
+              const sentTip = isSent ? `已于 ${new Date(f.sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} 发给智能体修复` : '';
+              const isSel = crCanBatch && crSelSet.has(i);
               return `
-                <div style="border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--surf-sub);display:flex;flex-direction:column;gap:4px">
+                <div class="sm-cr-card${isSel ? ' is-selected' : ''}${isSent ? ' is-sent' : ''}">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    ${crCanBatch ? `<input type="checkbox" class="sm-cr-chk" data-sm-cr-toggle="${esc(t.id)}" data-sm-cr-idx="${i}"${isSel ? ' checked' : ''} aria-label="选择第 ${i + 1} 项复审问题" />` : ''}
                     <span class="sm-badge-pill ${sCls}">${sLbl}</span>
+                    ${isSent ? `<span class="sm-badge-pill accent" title="${esc(sentTip)}">已发修复</span>` : ''}
                     <strong style="font-size:12px;color:var(--text-1)">${mdInline(f.title, t.id, { plain: true })}</strong>
                     ${f.file ? `<button type="button" class="sm-file-chip" data-open-diff="${esc(f.file)}" data-task-id="${esc(t.id)}" data-diff-line="${Number(f.line || 0)}">${esc(f.file)}${f.line ? `:${f.line}` : ''}</button>` : ''}
-                    ${!isTerminal ? `<button type="button" class="btn sm-mini-btn" style="margin-left:auto" data-sm-fix-finding="${esc(t.id)}" data-sm-finding-idx="${i}">${SM_ICONS.wrench}<span>发给智能体修复</span></button>` : ''}
+                    ${!isTerminal ? `<button type="button" class="btn sm-mini-btn${isSent ? ' is-resend' : ''}" style="margin-left:auto" data-sm-fix-finding="${esc(t.id)}" data-sm-finding-idx="${i}" title="${isSent ? esc(sentTip + '，点击可再次发送') : '发给智能体修复'}">${SM_ICONS.wrench}<span>${isSent ? '再次发送' : '发给智能体修复'}</span></button>` : ''}
                   </div>
                   ${f.detail ? `<div class="sm-md-compact md-prose" style="font-size:11.5px;color:var(--text-2);line-height:1.5">${mdBlock(f.detail, t.id)}</div>` : ''}
                   ${f.suggestion ? `<div class="sm-muted sm-md-compact md-prose"><strong>建议：</strong>${mdInline(f.suggestion, t.id)}</div>` : ''}
@@ -6596,13 +6637,15 @@
   function renderReviewWorkbenchTrigger(t) {
     const m = buildReviewWorkbenchModel(t);
     if (!m) return '';
+    const pendingFindingsCnt = m.findings.filter(f => !f?.sentAt).length;
     let toneCls = '';
     if (m.showDevops && m.devOps?.pipelineStatus === 'fail') toneCls = ' is-danger';
-    else if (m.crStatus === 'issues' || m.findings.length > 0) toneCls = ' is-warn';
+    else if (pendingFindingsCnt > 0 || (m.crStatus === 'issues' && m.findings.length === 0)) toneCls = ' is-warn';
     else if (m.crStatus === 'passed') toneCls = ' is-ok';
     const metaParts = [];
     if (m.canGit && m.files.length) metaParts.push(`${m.files.length}`);
-    if (m.findings.length) metaParts.push(`${m.findings.length} 风险`);
+    if (pendingFindingsCnt > 0) metaParts.push(`${pendingFindingsCnt} 风险`);
+    else if (m.findings.length > 0) metaParts.push('已发修复');
     else if (m.crStatus === 'passed') metaParts.push('复审 ✓');
     else if (m.showDevops && m.devOps?.pipelineStatus === 'fail') metaParts.push('流水线 ✕');
     const suffix = metaParts.length ? ` · ${metaParts.join(' · ')}` : '';
@@ -6829,6 +6872,24 @@
         S.diffParsedRows = parseUnifiedDiff(d.diff);
       }
       const rows = S.diffParsedRows;
+      const hl = C()?.createCodeHighlighter?.(S.diffFilePath) || null;
+      const renderDiffCell = (r) => {
+        if (r.kind === 'hunk' || r.kind === 'meta') {
+          hl?.reset();
+          return esc(r.text);
+        }
+        const rawText = String(r.text || '');
+        if ((r.kind === 'add' && rawText.startsWith('+')) || (r.kind === 'del' && rawText.startsWith('-'))) {
+          const sign = rawText[0];
+          const body = rawText.slice(1);
+          return `<span class="sm-diff-sign">${esc(sign)}</span>${hl ? hl.line(body) : esc(body)}`;
+        }
+        if (r.kind === 'ctx' && rawText.startsWith(' ')) {
+          const body = rawText.slice(1);
+          return `<span class="sm-diff-sign"> </span>${hl ? hl.line(body) : esc(body)}`;
+        }
+        return hl ? hl.line(rawText) : esc(rawText);
+      };
       let targetMatched = false;
       bodyHtml = `
         <div class="sm-diff-wrap">
@@ -6846,7 +6907,7 @@
                   <tr class="sm-diff-row is-${r.kind}${isTarget ? ' is-target-line' : ''}" data-sm-diff-tr="${rowIdx}"${isTarget ? ' data-sm-diff-target="1"' : ''}>
                     <td class="sm-diff-ln"${clickable ? ` data-sm-diff-row="${rowIdx}" title="点击对该行添加批注并打回智能体"` : ''}>${r.oldLn || ''}</td>
                     <td class="sm-diff-ln"${clickable ? ` data-sm-diff-row="${rowIdx}" title="点击对该行添加批注并打回智能体"` : ''}>${r.newLn || ''}</td>
-                    <td>${esc(r.text)}</td>
+                    <td>${renderDiffCell(r)}</td>
                   </tr>`;
                 if (!isCommentOpen) return rowHtml;
                 return rowHtml + buildInlineDiffCommentRowHTML(r);
@@ -9601,6 +9662,7 @@
         const crPayload = { taskId: tid, useAi: true };
         if (crRemoteOwner?.hostId) crPayload.targetHostId = crRemoteOwner.hostId;
         const res = await callBackend('runCrossReview', crPayload);
+        delete S.crossReviewSelected[tid];
         if (res?.snapshot) core?.setSnapshot(res.snapshot);
         const cnt = (res?.findings || []).length;
         toast(cnt ? `独立复审完成，发现 ${cnt} 项待关注问题` : '独立复审通过，未发现明显风险 ✓');
@@ -9614,6 +9676,60 @@
       return;
     }
 
+    const formatFindingsFixMsg = list => {
+      if (list.length === 1) {
+        const f = list[0];
+        const loc = f.file ? `${f.file}${f.line ? ':' + f.line : ''}` : '';
+        return `请修复独立复审发现的问题：\n【${f.title}】${loc ? ` (${loc})` : ''}\n${f.detail || ''}${f.suggestion ? `\n建议：${f.suggestion}` : ''}`;
+      }
+      const sevText = s => (s === 'high' ? '高' : (s === 'medium' ? '中' : '低'));
+      const blocks = list.map((f, n) => {
+        const loc = f.file ? `${f.file}${f.line ? ':' + f.line : ''}` : '';
+        const lines = [`${n + 1}. [${sevText(f.severity)}] ${f.title}${loc ? ` (${loc})` : ''}`];
+        if (f.detail) lines.push(`  详情：${f.detail}`);
+        if (f.suggestion) lines.push(`  建议：${f.suggestion}`);
+        return lines.join('\n');
+      });
+      return `请一并修复以下 ${list.length} 项独立复审发现的问题，全部处理完成后统一验证并汇报结果：\n\n${blocks.join('\n\n')}`;
+    };
+
+    const fixSelectedBtn = target.closest('[data-sm-fix-selected]');
+    if (fixSelectedBtn) {
+      const tid = fixSelectedBtn.dataset.smFixSelected;
+      const t = getTaskById(tid);
+      const allFindings = t?.reviewFindings || [];
+      const selSet = S.crossReviewSelected[tid];
+      const indices = selSet instanceof Set
+        ? [...selSet].filter(i => Number.isInteger(i) && i >= 0 && i < allFindings.length).sort((a, b) => a - b)
+        : [];
+      if (!indices.length) {
+        toast('请先勾选需要发送给智能体修复的复审项', 'warn');
+        return;
+      }
+      const picked = indices.map(i => allFindings[i]).filter(Boolean);
+      const msg = formatFindingsFixMsg(picked);
+      const useRework = Boolean(t && (t.st === 'review' || t.st === 'shelved' || t.st === 'failed') && !(t.detachable && t.sessionId));
+      await runGuarded(`sm:fixSelected:${tid}`, fixSelectedBtn, async () => {
+        try {
+          const res = useRework
+            ? await callBackend('reviewRework', { taskId: tid, feedback: msg, stationId: '', lean: true })
+            : await callBackend('sendSteer', { taskId: tid, text: msg, lean: true });
+          if (res) applyLeanRes(res);
+          const sentRes = await callBackend('markReviewFindingsSent', {
+            taskId: tid,
+            findingIds: picked.map(x => x.id).filter(Boolean),
+            indices,
+            lean: true,
+          }).catch(() => null);
+          if (sentRes) applyLeanRes(sentRes);
+          delete S.crossReviewSelected[tid];
+          closeSmartModal('reviewWorkbenchModal');
+          toast(`已将 ${picked.length} 项复审问题合并发给智能体修复`);
+        } catch (err) { toast('发送失败：' + errMsg(err), 'warn'); }
+      }, '发送中…');
+      return;
+    }
+
     const fixFindingBtn = target.closest('[data-sm-fix-finding]');
     if (fixFindingBtn) {
       const tid = fixFindingBtn.dataset.smFixFinding;
@@ -9621,8 +9737,7 @@
       const t = getTaskById(tid);
       const f = (t?.reviewFindings || [])[idx];
       if (!f) return;
-      const loc = f.file ? `${f.file}${f.line ? ':' + f.line : ''}` : '';
-      const msg = `请修复独立复审发现的问题：\n【${f.title}】${loc ? ` (${loc})` : ''}\n${f.detail || ''}${f.suggestion ? `\n建议：${f.suggestion}` : ''}`;
+      const msg = formatFindingsFixMsg([f]);
       const useRework = Boolean(t && (t.st === 'review' || t.st === 'shelved' || t.st === 'failed') && !(t.detachable && t.sessionId));
       await runGuarded(`sm:fixFinding:${tid}:${idx}`, fixFindingBtn, async () => {
         try {
@@ -9630,6 +9745,17 @@
             ? await callBackend('reviewRework', { taskId: tid, feedback: msg, stationId: '', lean: true })
             : await callBackend('sendSteer', { taskId: tid, text: msg, lean: true });
           if (res) applyLeanRes(res);
+          const sentRes = await callBackend('markReviewFindingsSent', {
+            taskId: tid,
+            findingIds: f.id ? [f.id] : [],
+            indices: [idx],
+            lean: true,
+          }).catch(() => null);
+          if (sentRes) applyLeanRes(sentRes);
+          if (S.crossReviewSelected[tid] instanceof Set) {
+            S.crossReviewSelected[tid].delete(idx);
+            if (S.crossReviewSelected[tid].size === 0) delete S.crossReviewSelected[tid];
+          }
           closeSmartModal('reviewWorkbenchModal');
           toast('已将该复审项发给智能体修复');
         } catch (err) { toast('发送失败：' + errMsg(err), 'warn'); }
@@ -10377,6 +10503,39 @@
   async function handleDocumentChange(e) {
     const t = e.target;
     const core = C();
+
+    if (t.matches('[data-sm-cr-toggle]')) {
+      const tid = t.dataset.smCrToggle;
+      const idx = Number(t.dataset.smCrIdx);
+      if (tid && Number.isInteger(idx) && idx >= 0) {
+        const set = S.crossReviewSelected[tid] instanceof Set ? S.crossReviewSelected[tid] : new Set();
+        if (t.checked) set.add(idx);
+        else set.delete(idx);
+        if (set.size > 0) S.crossReviewSelected[tid] = set;
+        else delete S.crossReviewSelected[tid];
+        refreshReviewWorkbenchModal();
+      }
+      return;
+    }
+    if (t.matches('[data-sm-cr-select-all]')) {
+      const tid = t.dataset.smCrSelectAll;
+      const task = getTaskById(tid);
+      const list = task?.reviewFindings || [];
+      if (tid && list.length > 0) {
+        if (t.checked) {
+          const set = new Set();
+          const hasPending = list.some(f => !f?.sentAt);
+          for (let i = 0; i < list.length; i++) {
+            if (!hasPending || !list[i]?.sentAt) set.add(i);
+          }
+          if (set.size > 0) S.crossReviewSelected[tid] = set;
+        } else {
+          delete S.crossReviewSelected[tid];
+        }
+        refreshReviewWorkbenchModal();
+      }
+      return;
+    }
 
     if (t.matches('[data-sm-clarify-toggle]')) {
       const idx = Number(t.dataset.smClarifyToggle);

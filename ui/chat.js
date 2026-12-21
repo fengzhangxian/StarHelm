@@ -5,7 +5,7 @@
   const C = () => window.StarHelmCore;
   const esc = s => (C()?.esc ? C().esc(s) : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
 
-  const MAX_PENDING_ATTACHMENTS = 8;
+  const MAX_PENDING_ATTACHMENTS = 20;
 
   const ICONS = {
     spark: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>',
@@ -122,12 +122,17 @@
     copiedTimer: null,
     draftStationId: '',
     draftRepoPath: '',
+    draftRepoCanonicalId: '',
+    draftTargetHostId: '',
     draftIncludeCtx: true,
     pendingScrollBottom: false,
     compactSidebarOpen: false,
     eventTimer: null,
     pendingEventSid: '',
     pendingEventScroll: true,
+    remotePollTimer: null,
+    remotePollInFlight: false,
+    remotePollSid: '',
   };
 
   function isImeBusy(e) {
@@ -184,23 +189,19 @@
     return '更早';
   }
 
-  function resolveAutoEngineHint(hasRepo) {
+  function resolveAutoEngineHint() {
     const ui = C()?.ui;
     const stations = (ui?.snap?.stations || []).filter(st => !st.isCustom && st.ready);
     const settings = ui?.snap?.settings || {};
     const byId = id => stations.find(s => s.id === id);
-    if (hasRepo) {
-      for (const id of ['antigravity', 'claude', 'codex', 'cursor']) {
-        const hit = byId(id);
-        if (hit) return hit.name;
-      }
-    }
-    if (settings.cloudAiBaseUrl && settings.cloudAiModel) {
-      return settings.cloudAiModel;
-    }
-    for (const id of ['antigravity', 'claude', 'codex', 'cursor']) {
+    // Must mirror backend pickAutoChatEngine(): prefer ready full-capability local CLI stations first
+    // (canonical StationIDs: "agy", "claude", "codex", "cursor"), then fall back to Cloud AI.
+    for (const id of ['agy', 'claude', 'codex', 'cursor']) {
       const hit = byId(id);
       if (hit) return hit.name;
+    }
+    if ((settings.cloudAiBaseUrl || settings.polishBaseUrl) && (settings.cloudAiModel || settings.polishModel || settings.hasCloudAiApiKey || settings.hasPolishApiKey)) {
+      return settings.cloudAiModel || settings.polishModel || '云端 AI';
     }
     return '';
   }
@@ -214,9 +215,97 @@
       title: '新对话',
       stationId: S.draftStationId,
       repoPath: S.draftRepoPath,
+      repoCanonicalId: S.draftRepoCanonicalId,
+      targetHostId: S.draftTargetHostId,
       includeWorkspaceCtx: S.draftIncludeCtx,
       running: false,
     };
+  }
+
+  function getAvailableChatHosts() {
+    const snap = C()?.ui?.snap;
+    const list = window.StarHelmSync?.getDispatchTargetHosts?.(snap);
+    return Array.isArray(list) ? list : [];
+  }
+
+  function resolveEffectiveTargetHost(sess) {
+    const rawId = String(sess?.targetHostId || '').trim();
+    const hosts = getAvailableChatHosts();
+    const selfHost = hosts.find(h => h.isSelf) || null;
+    if (!rawId || !isNonLocalHostId(rawId)) {
+      return {
+        isRemote: false,
+        hostId: '',
+        hostName: selfHost?.hostName || '本机',
+        host: selfHost,
+        online: true,
+        reachable: true,
+      };
+    }
+    const matched = hosts.find(h => !h.isSelf && String(h.hostId || '').toLowerCase() === rawId.toLowerCase()) || null;
+    const fallbackName = window.StarHelmSync?.resolveCustomHostName?.(rawId, C()?.ui?.snap) || rawId;
+    return {
+      isRemote: true,
+      hostId: matched?.hostId || rawId,
+      hostName: matched?.hostName || fallbackName,
+      host: matched,
+      online: matched ? Boolean(matched.online) : false,
+      reachable: matched ? Boolean(matched.reachable) : false,
+    };
+  }
+
+  function resolveChatStationsForTarget(targetInfo) {
+    const ui = C()?.ui;
+    const localReady = (ui?.snap?.stations || []).filter(st => !st.isCustom && st.ready);
+    const customAgents = (ui?.snap?.settings?.customAgents || []).filter(a => a.enabled);
+    if (!targetInfo?.isRemote) {
+      return {
+        stations: localReady,
+        customAgents,
+        autoHint: resolveAutoEngineHint(),
+      };
+    }
+    const remoteList = Array.isArray(targetInfo.host?.readyStations)
+      ? targetInfo.host.readyStations.filter(s => s && s.id && s.ready !== false)
+      : [];
+    if (remoteList.length > 0) {
+      const byId = id => remoteList.find(s => s.id === id);
+      let autoHint = '';
+      for (const id of ['agy', 'claude', 'codex', 'cursor', 'cloud_ai']) {
+        const hit = byId(id);
+        if (hit) { autoHint = hit.name || hit.id; break; }
+      }
+      if (!autoHint) autoHint = remoteList[0].name || remoteList[0].id || '';
+      return {
+        stations: remoteList.map(s => ({ id: s.id, name: s.name || s.id })),
+        customAgents: [],
+        autoHint,
+      };
+    }
+    const fallbackStations = (ui?.snap?.stations || [])
+      .filter(st => !st.isCustom)
+      .map(st => ({ id: st.id, name: st.name || st.id }));
+    return {
+      stations: fallbackStations,
+      customAgents: [],
+      autoHint: '',
+    };
+  }
+
+  function resolveLocalRepoMappingByPath(repoPath) {
+    const clean = String(repoPath || '').trim().replace(/\\/g, '/').toLowerCase();
+    if (!clean) return '';
+    const mappings = C()?.ui?.snap?.syncStatus?.localRepoMappings || [];
+    const hit = mappings.find(m => String(m?.localPath || '').trim().replace(/\\/g, '/').toLowerCase() === clean);
+    return String(hit?.repoCanonicalId || '').trim();
+  }
+
+  function resolveLocalRepoPathByCanonicalId(cid) {
+    const clean = String(cid || '').trim().toLowerCase();
+    if (!clean) return '';
+    const mappings = C()?.ui?.snap?.syncStatus?.localRepoMappings || [];
+    const hit = mappings.find(m => String(m?.repoCanonicalId || '').trim().toLowerCase() === clean && String(m?.localPath || '').trim());
+    return String(hit?.localPath || '').trim();
   }
 
   function getSelfHostId() {
@@ -352,9 +441,82 @@
     return p;
   }
 
+  function stopRemoteChatPolling() {
+    if (S.remotePollTimer) {
+      clearInterval(S.remotePollTimer);
+      S.remotePollTimer = null;
+    }
+    S.remotePollSid = '';
+  }
+
+  async function pollRemoteChatOnce() {
+    if (S.remotePollInFlight) return;
+    const sid = S.activeId;
+    if (!sid || (C()?.ui?.activePanel !== 'chat' && !S.drawerOpen) || document.hidden) {
+      stopRemoteChatPolling();
+      return;
+    }
+    const remoteRun = getActiveRemoteRunInfo();
+    if (!remoteRun.remoteRunning) {
+      stopRemoteChatPolling();
+      return;
+    }
+    S.remotePollInFlight = true;
+    try {
+      const det = await C().callBackend('getChatSession', { id: sid });
+      if (sid !== S.activeId || !det) return;
+      const prevMsgs = S.detail?.session?.id === sid ? (S.detail.messages || []) : [];
+      const nextMsgs = Array.isArray(det.messages) ? det.messages : [];
+      const prevQ = JSON.stringify(S.detail?.session?.queuedMessages || []);
+      const nextQ = JSON.stringify(det.session?.queuedMessages || []);
+      const stillRunning = Boolean(det.running || det.remoteRunning || det.session?.running || det.session?.remoteRunning);
+      const msgsChanged = nextMsgs.length !== prevMsgs.length
+        || (nextMsgs.length > 0 && (nextMsgs[nextMsgs.length - 1]?.id !== prevMsgs[prevMsgs.length - 1]?.id
+          || nextMsgs[nextMsgs.length - 1]?.content !== prevMsgs[prevMsgs.length - 1]?.content));
+
+      S.detail = det;
+      if (det.session?.id) {
+        S.sessions = sortSessions(S.sessions.map(s => (s.id === det.session.id ? { ...s, ...det.session, running: stillRunning, remoteRunning: Boolean(det.remoteRunning) } : s)));
+      }
+      if (!stillRunning) {
+        stopRemoteChatPolling();
+        S.pendingScrollBottom = true;
+        updateAllRegions();
+        void loadSessions(false);
+        return;
+      }
+      if (msgsChanged) {
+        S.pendingScrollBottom = true;
+        updateAllRegions();
+      } else {
+        if (!updateStreamBubbleInPlace(det.streamingText || '', det.streamingEngine || '', det.streamingActivity || '')) {
+          updateMessagesInPlace();
+        }
+        if (prevQ !== nextQ) updateQueueTrayInPlace(false);
+        updateSendButtonInPlace();
+      }
+    } catch {} finally {
+      S.remotePollInFlight = false;
+    }
+  }
+
+  function syncRemoteChatPolling() {
+    const visible = (C()?.ui?.activePanel === 'chat' || S.drawerOpen) && !document.hidden;
+    const remoteRun = getActiveRemoteRunInfo();
+    if (!visible || !S.activeId || !remoteRun.remoteRunning) {
+      stopRemoteChatPolling();
+      return;
+    }
+    if (S.remotePollTimer && S.remotePollSid === S.activeId) return;
+    stopRemoteChatPolling();
+    S.remotePollSid = S.activeId;
+    S.remotePollTimer = setInterval(() => { void pollRemoteChatOnce(); }, 550);
+  }
+
   async function loadSessionDetail(id, scrollBottom) {
     if (!id) {
       S.detail = null;
+      stopRemoteChatPolling();
       updateAllRegions();
       return;
     }
@@ -365,6 +527,7 @@
       S.detail = det || null;
       if (scrollBottom) S.pendingScrollBottom = true;
       updateAllRegions();
+      syncRemoteChatPolling();
     } catch (err) {
       if (seq === S.detailReqSeq && S.activeId === id) {
         C()?.toast?.('加载对话失败：' + (err?.message || err), 'warn');
@@ -456,35 +619,85 @@
 
   function buildCapsulesHTML(sess) {
     const ui = C()?.ui;
-    const stations = (ui?.snap?.stations || []).filter(st => !st.isCustom && st.ready);
-    const customAgents = (ui?.snap?.settings?.customAgents || []).filter(a => a.enabled);
-    const repos = ui?.snap?.settings?.repos || [];
+    const hosts = getAvailableChatHosts();
+    const targetInfo = resolveEffectiveTargetHost(sess);
+    const { stations, customAgents, autoHint } = resolveChatStationsForTarget(targetInfo);
     const curStation = String(sess.stationId || '');
-    const curRepo = String(sess.repoPath || '');
     const incCtx = sess.includeWorkspaceCtx !== false;
-    const autoHint = resolveAutoEngineHint(Boolean(curRepo));
 
-    const repoOpts = [
-      `<option value="">无关联仓库</option>`,
-      ...repos.map(r => `<option value="${esc(r.path)}"${curRepo === r.path ? ' selected' : ''}>只读 · ${esc(r.name)}</option>`),
-      ...(curRepo && !repos.some(r => r.path === curRepo) ? [`<option value="${esc(curRepo)}" selected>只读 · ${esc(curRepo.split(/[\\/]/).pop() || curRepo)}</option>`] : []),
-    ].join('');
+    const showHostSel = hosts.length > 1 || targetInfo.isRemote;
+    let hostSelHtml = '';
+    if (showHostSel) {
+      const hostOpts = hosts.map(h => {
+        const val = h.isSelf ? '' : h.hostId;
+        const isSel = h.isSelf ? !targetInfo.isRemote : (targetInfo.isRemote && targetInfo.hostId.toLowerCase() === String(h.hostId || '').toLowerCase());
+        const lbl = h.isSelf
+          ? `本机 · ${h.hostName}`
+          : (h.reachable
+            ? `${h.hostName} · ${h.loadText || '在线'}`
+            : `${h.hostName} (${h.online ? '未开直连' : '离线'})`);
+        return `<option value="${esc(val)}"${isSel ? ' selected' : ''}>${esc(lbl)}</option>`;
+      });
+      if (targetInfo.isRemote && !hosts.some(h => !h.isSelf && String(h.hostId || '').toLowerCase() === targetInfo.hostId.toLowerCase())) {
+        hostOpts.push(`<option value="${esc(targetInfo.hostId)}" selected>${esc(targetInfo.hostName)} (离线)</option>`);
+      }
+      const hostCls = ['chat-capsule-sel', 'chat-host-sel', targetInfo.isRemote ? 'is-active is-remote' : '', targetInfo.isRemote && !targetInfo.reachable ? 'is-offline' : ''].filter(Boolean).join(' ');
+      const hostTip = targetInfo.isRemote
+        ? `执行主机：${targetInfo.hostName}${targetInfo.reachable ? '（在线直连）' : (targetInfo.online ? '（未开启直连）' : '（当前离线）')}`
+        : `执行主机：本机（${targetInfo.hostName}）`;
+      hostSelHtml = `
+        <select class="${hostCls}" data-chat-host="1" title="${esc(hostTip)}">
+          ${hostOpts.join('')}
+        </select>`;
+    }
+
+    let repoOpts = '';
+    let hasActiveRepo = false;
+    if (targetInfo.isRemote) {
+      const remoteRepos = Array.isArray(targetInfo.host?.repoEntries) ? targetInfo.host.repoEntries : [];
+      const curCid = String(sess.repoCanonicalId || '').trim();
+      hasActiveRepo = Boolean(curCid);
+      repoOpts = [
+        `<option value="">无关联仓库</option>`,
+        ...remoteRepos.map(r => {
+          const cid = String(r.canonicalId || '').trim();
+          const isSel = curCid && curCid.toLowerCase() === cid.toLowerCase();
+          return `<option value="${esc('cid:' + cid)}"${isSel ? ' selected' : ''}>${esc(r.name || cid)}</option>`;
+        }),
+        ...(curCid && !remoteRepos.some(r => String(r.canonicalId || '').trim().toLowerCase() === curCid.toLowerCase())
+          ? [`<option value="${esc('cid:' + curCid)}" selected>${esc(curCid.split('/').pop() || curCid)}</option>`]
+          : []),
+      ].join('');
+    } else {
+      const repos = ui?.snap?.settings?.repos || [];
+      const curRepo = String(sess.repoPath || '');
+      hasActiveRepo = Boolean(curRepo);
+      repoOpts = [
+        `<option value="">无关联仓库</option>`,
+        ...repos.map(r => `<option value="${esc(r.path)}"${curRepo === r.path ? ' selected' : ''}>${esc(r.name)}</option>`),
+        ...(curRepo && !repos.some(r => r.path === curRepo) ? [`<option value="${esc(curRepo)}" selected>${esc(curRepo.split(/[\\/]/).pop() || curRepo)}</option>`] : []),
+      ].join('');
+    }
 
     const stationOpts = [
       `<option value="">${autoHint ? `自动 · ${esc(autoHint)}` : '自动引擎'}</option>`,
       ...stations.map(st => `<option value="${esc(st.id)}"${curStation === st.id ? ' selected' : ''}>${esc(st.name)}</option>`),
       ...customAgents.map(a => `<option value="${esc('custom:' + a.id)}"${curStation === 'custom:' + a.id ? ' selected' : ''}>${esc(a.name)}</option>`),
+      ...(curStation && !stations.some(st => st.id === curStation) && !customAgents.some(a => 'custom:' + a.id === curStation)
+        ? [`<option value="${esc(curStation)}" selected>${esc(curStation)}</option>`]
+        : []),
     ].join('');
 
     return `
       <div class="chat-capsules">
+        ${hostSelHtml}
         <button type="button" class="chat-capsule-btn${incCtx ? ' active' : ''}" data-chat-toggle-ctx="1" title="自动带入星舵实时任务、评审与自动化概览">
           ${ICONS.globe}<span>工作概览</span>
         </button>
-        <select class="chat-capsule-sel${curRepo ? ' is-active' : ''}" data-chat-repo="1" title="可选只读关联一个本地代码仓库">
+        <select class="chat-capsule-sel${hasActiveRepo ? ' is-active' : ''}" data-chat-repo="1" title="${targetInfo.isRemote ? `可选关联「${esc(targetInfo.hostName)}」上的代码仓库` : '可选关联一个本地代码仓库'}">
           ${repoOpts}
         </select>
-        <select class="chat-capsule-sel${curStation ? ' is-active' : ''}" data-chat-station="1" title="指定对话使用的 AI 引擎/工位">
+        <select class="chat-capsule-sel${curStation ? ' is-active' : ''}" data-chat-station="1" title="${targetInfo.isRemote ? `指定「${esc(targetInfo.hostName)}」上使用的 AI 引擎/工位` : '指定对话使用的 AI 引擎/工位'}">
           ${stationOpts}
         </select>
       </div>`;
@@ -551,6 +764,7 @@
     const isRunning = isRunningForActive();
     const streamingText = (S.detail?.session?.id === S.activeId && S.detail.streamingText) ? String(S.detail.streamingText) : '';
     const streamingEng = (S.detail?.session?.id === S.activeId && S.detail.streamingEngine) ? String(S.detail.streamingEngine) : '';
+    const streamingAct = (S.detail?.session?.id === S.activeId && S.detail.streamingActivity) ? String(S.detail.streamingActivity) : '';
 
     if (msgs.length === 0 && !isRunning) {
       const cards = getStarterCards();
@@ -652,7 +866,7 @@
             <div class="chat-thinking" data-chat-stream-status="1">
               <span class="chat-thinking-dots"><i></i><i></i><i></i></span>
               ${remoteStatusBadge}
-              <span>${streamingText ? `${streamingEng ? esc(streamingEng) + ' · ' : ''}正在输出…` : (remoteRun.remoteRunning ? '远端主机正在生成回复…' : `${streamingEng ? esc(streamingEng) + ' ' : ''}正在思考…`)}</span>
+              <span>${streamingAct ? `${streamingEng ? esc(streamingEng) + ' · ' : ''}${esc(streamingAct)}` : (streamingText ? `${streamingEng ? esc(streamingEng) + ' · ' : ''}正在输出…` : (remoteRun.remoteRunning ? '远端主机正在生成回复…' : `${streamingEng ? esc(streamingEng) + ' ' : ''}正在思考…`))}</span>
             </div>
           </div>
         </div>
@@ -860,9 +1074,12 @@
         const isAct = s.id === S.activeId;
         const plainPreview = s.lastPreview ? (C()?.stripMdPlain ? C().stripMdPlain(s.lastPreview) : s.lastPreview) : '';
         const isRemoteSessRunning = Boolean(s.remoteRunning || (s.activeHostId && isNonLocalHostId(s.activeHostId)));
+        const hasRemoteTarget = Boolean(s.targetHostId && isNonLocalHostId(s.targetHostId));
         const sessRemoteBadge = isRemoteSessRunning && s.activeHostId
           ? (window.StarHelmSync?.renderHostBadgeById?.(s.activeHostId, C()?.ui?.snap, { compact: true }) || '')
-          : '';
+          : (hasRemoteTarget
+            ? (window.StarHelmSync?.renderHostBadgeById?.(s.targetHostId, C()?.ui?.snap, { compact: true, prefix: '→ ', kind: 'target' }) || '')
+            : '');
         parts.push(`
           <div class="chat-sess-card${isAct ? ' active' : ''}" data-chat-select="${esc(s.id)}">
             <div class="chat-sess-top">
@@ -879,7 +1096,7 @@
             </div>
             ${plainPreview ? `<div class="chat-sess-preview">${esc(plainPreview)}</div>` : ''}
             <div class="chat-sess-foot">
-              <span>${s.repoPath ? '只读 · ' + esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}${(s.queuedMessages || []).length ? ` · 队列 ${s.queuedMessages.length}` : ''}</span>
+              <span>${s.repoPath ? esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}${(s.queuedMessages || []).length ? ` · 队列 ${s.queuedMessages.length}` : ''}</span>
               <span>${esc(fmtRelTime(s.updatedAt))}</span>
             </div>
           </div>`);
@@ -963,8 +1180,9 @@
     for (const { root, mode } of getVisibleSurfaces()) {
       const hd = root.querySelector('[data-chat-hd-slot]');
       if (!hd) continue;
-      if (S.renamingId && document.activeElement && hd.contains(document.activeElement) && document.activeElement.matches('[data-chat-rename-input]')) {
-        continue;
+      if (document.activeElement && hd.contains(document.activeElement)) {
+        if (S.renamingId && document.activeElement.matches('[data-chat-rename-input]')) continue;
+        if (document.activeElement.tagName === 'SELECT') continue;
       }
       hd.innerHTML = buildHeaderInnerHTML(mode);
     }
@@ -1041,9 +1259,10 @@
     if (consumedScroll) S.pendingScrollBottom = false;
   }
 
-  function updateStreamBubbleInPlace(text, engine) {
+  function updateStreamBubbleInPlace(text, engine, activity) {
     let anyUpdated = false;
     const raw = String(text || '');
+    const act = String(activity || '');
     const split = raw ? splitFinalizedMarkdownBlocks(raw) : null;
     for (const { root, mode } of getVisibleSurfaces()) {
       const ms = root.querySelector(`[data-chat-scroll="${mode}"]`);
@@ -1091,9 +1310,11 @@
         }
       }
       if (status) {
-        const nextStatus = raw
-          ? `${engine ? engine + ' · ' : ''}正在输出…`
-          : `${engine ? engine + ' ' : ''}正在思考…`;
+        const nextStatus = act
+          ? `${engine ? engine + ' · ' : ''}${act}`
+          : (raw
+            ? `${engine ? engine + ' · ' : ''}正在输出…`
+            : `${engine ? engine + ' ' : ''}正在思考…`);
         if (status.textContent !== nextStatus) status.textContent = nextStatus;
       }
       if (wasNearBottom) ms.scrollTop = ms.scrollHeight;
@@ -1270,6 +1491,7 @@
     updateRefPopoverInPlace();
     S.drawerOpen = false;
     syncDrawerTriggerState();
+    syncRemoteChatPolling();
     const layer = document.getElementById('chatDrawerLayer');
     if (layer) {
       layer.classList.remove('open');
@@ -1286,6 +1508,8 @@
     if (!S.activeId) {
       if (patch.stationId !== undefined) S.draftStationId = patch.stationId;
       if (patch.repoPath !== undefined) S.draftRepoPath = patch.repoPath;
+      if (patch.repoCanonicalId !== undefined) S.draftRepoCanonicalId = patch.repoCanonicalId;
+      if (patch.targetHostId !== undefined) S.draftTargetHostId = patch.targetHostId;
       if (patch.includeWorkspaceCtx !== undefined) S.draftIncludeCtx = Boolean(patch.includeWorkspaceCtx);
       updateHeaderInPlace();
       return;
@@ -1340,6 +1564,11 @@
     const isQueueIntent = resolvedMode === 'queue' && (running || hasQueue);
 
     const sess = currentSessionMeta();
+    const targetInfo = resolveEffectiveTargetHost(sess);
+    if (targetInfo.isRemote && !targetInfo.reachable) {
+      C()?.toast?.(`主机「${targetInfo.hostName}」当前${targetInfo.online ? '未开启直连' : '离线'}，无法发送消息，请切换主机或待其上线`, 'warn');
+      return;
+    }
     const targetSessionId = S.activeId || '';
     const targetKey = targetSessionId || '__draft__';
     if (!isQueueIntent && S.sendingSessionId === targetKey) return;
@@ -1372,7 +1601,9 @@
         attachments: attsPayload,
         refs: prevRefs,
         stationId: sess.stationId || '',
-        repoPath: sess.repoPath || '',
+        repoPath: targetInfo.isRemote ? '' : (sess.repoPath || ''),
+        repoCanonicalId: sess.repoCanonicalId || '',
+        targetHostId: targetInfo.isRemote ? targetInfo.hostId : '',
         includeWorkspaceCtx: sess.includeWorkspaceCtx !== false,
         queueMode: resolvedMode,
       });
@@ -1408,7 +1639,14 @@
       }
 
       if (res?.session?.id) {
-        const newSess = { ...res.session, running: !wantStop };
+        const isRemoteAct = Boolean(res.session.remoteRunning || (res.session.activeHostId && isNonLocalHostId(res.session.activeHostId)) || targetInfo.isRemote);
+        const activeHostId = String(res.session.activeHostId || res.remoteHostId || (isRemoteAct ? targetInfo.hostId : '')).trim();
+        const newSess = {
+          ...res.session,
+          running: !wantStop,
+          remoteRunning: !wantStop && isRemoteAct,
+          activeHostId: !wantStop ? activeHostId : '',
+        };
         S.sessionsReqSeq++;
         const exists = S.sessions.some(s => s.id === newSess.id);
         S.sessions = sortSessions(exists
@@ -1425,12 +1663,15 @@
             session: newSess,
             messages: nextMsgs,
             running: !wantStop,
+            remoteRunning: !wantStop && isRemoteAct,
+            activeHostId: !wantStop ? activeHostId : '',
             streamingText: '',
             streamingEngine: '',
           };
           S.pendingScrollBottom = true;
         }
         updateAllRegions();
+        syncRemoteChatPolling();
         if (wantStop) {
           C().callBackend('stopChatTurn', { sessionId: newSess.id }).catch(() => {});
         }
@@ -1551,7 +1792,8 @@
         queuedId: qid,
       });
       if (res?.session?.id && S.activeId === res.session.id) {
-        const nextSess = { ...res.session, running: true };
+        const isRem = Boolean(res.session.remoteRunning || (res.session.activeHostId && isNonLocalHostId(res.session.activeHostId)));
+        const nextSess = { ...res.session, running: true, remoteRunning: isRem };
         const prevMsgs = S.detail?.messages || [];
         const nextMsgs = res.userMessage && !prevMsgs.some(m => m.id === res.userMessage.id)
           ? [...prevMsgs, res.userMessage]
@@ -1560,12 +1802,15 @@
           session: nextSess,
           messages: nextMsgs,
           running: true,
+          remoteRunning: isRem,
+          activeHostId: nextSess.activeHostId || res.remoteHostId || '',
           streamingText: '',
           streamingEngine: '',
         };
         S.sessionsReqSeq++;
         S.sessions = sortSessions(S.sessions.map(s => (s.id === nextSess.id ? { ...s, ...nextSess } : s)));
         updateAllRegions();
+        syncRemoteChatPolling();
       }
     } catch (err) {
       C()?.toast?.('立即发送失败：' + (err?.message || err), 'warn');
@@ -1634,16 +1879,21 @@
           while (uIdx >= 0 && msgs[uIdx].role !== 'user') uIdx--;
           cutIdx = uIdx >= 0 ? uIdx + 1 : cutIdx;
         }
+        const isRem = Boolean(res.session.remoteRunning || (res.session.activeHostId && isNonLocalHostId(res.session.activeHostId)));
+        const nextSess = { ...res.session, running: true, remoteRunning: isRem };
         S.detail = {
-          session: { ...res.session, running: true },
+          session: nextSess,
           messages: msgs.slice(0, cutIdx),
           running: true,
+          remoteRunning: isRem,
+          activeHostId: nextSess.activeHostId || res.remoteHostId || '',
           streamingText: '',
           streamingEngine: '',
         };
         S.sessionsReqSeq++;
-        S.sessions = sortSessions(S.sessions.map(s => (s.id === res.session.id ? { ...s, ...res.session, running: true } : s)));
+        S.sessions = sortSessions(S.sessions.map(s => (s.id === res.session.id ? { ...s, ...nextSess } : s)));
         updateAllRegions();
+        syncRemoteChatPolling();
       }
     } catch (err) {
       C()?.toast?.('重新生成失败：' + (err?.message || err), 'warn');
@@ -1676,16 +1926,21 @@
         const idx = msgs.findIndex(m => m.id === messageId);
         const kept = idx >= 0 ? msgs.slice(0, idx) : msgs;
         const updatedUser = res.userMessage || (idx >= 0 ? { ...msgs[idx], content: clean } : null);
+        const isRem = Boolean(res.session.remoteRunning || (res.session.activeHostId && isNonLocalHostId(res.session.activeHostId)));
+        const nextSess = { ...res.session, running: true, remoteRunning: isRem };
         S.detail = {
-          session: { ...res.session, running: true },
+          session: nextSess,
           messages: updatedUser ? [...kept, updatedUser] : kept,
           running: true,
+          remoteRunning: isRem,
+          activeHostId: nextSess.activeHostId || res.remoteHostId || '',
           streamingText: '',
           streamingEngine: '',
         };
         S.sessionsReqSeq++;
-        S.sessions = sortSessions(S.sessions.map(s => (s.id === res.session.id ? { ...s, ...res.session, running: true } : s)));
+        S.sessions = sortSessions(S.sessions.map(s => (s.id === res.session.id ? { ...s, ...nextSess } : s)));
         updateAllRegions();
+        syncRemoteChatPolling();
       }
     } catch (err) {
       C()?.toast?.('重发失败：' + (err?.message || err), 'warn');
@@ -1857,8 +2112,8 @@
         C()?.toast?.(`单条消息最多附加 ${MAX_PENDING_ATTACHMENTS} 个附件`, 'warn');
         break;
       }
-      if (file.size > 15 * 1024 * 1024) {
-        C()?.toast?.(`文件「${file.name}」超过 15MB 上限`, 'warn');
+      if (file.size > 50 * 1024 * 1024) {
+        C()?.toast?.(`文件「${file.name}」超过 50MB 上限`, 'warn');
         continue;
       }
       remaining--;
@@ -1893,7 +2148,7 @@
     _streamPending = null;
     if (!p || p.sid !== S.activeId) return;
     _lastStreamPaintAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (!updateStreamBubbleInPlace(p.text, p.engine)) {
+    if (!updateStreamBubbleInPlace(p.text, p.engine, p.activity)) {
       updateMessagesInPlace();
     }
     updateSendButtonInPlace();
@@ -1905,16 +2160,20 @@
     if (C()?.ui?.activePanel !== 'chat' && !S.drawerOpen) return;
     const text = String(payload?.text || '');
     const engine = String(payload?.engine || '');
+    const hasActivity = Object.prototype.hasOwnProperty.call(payload || {}, 'activity');
+    const activity = hasActivity ? String(payload?.activity || '') : (S.detail?.streamingActivity || '');
     const isDone = Boolean(payload?.done || payload?.finished || payload?.ended);
     if (S.detail && S.detail.session?.id === sid) {
       S.detail.running = !isDone;
       if (text) S.detail.streamingText = text;
       if (engine) S.detail.streamingEngine = engine;
+      if (hasActivity) S.detail.streamingActivity = activity;
     }
     _streamPending = {
       sid,
       text: S.detail?.streamingText || text,
       engine: S.detail?.streamingEngine || engine,
+      activity: S.detail?.streamingActivity ?? activity,
     };
     if (isDone) {
       if (_streamTimer) { clearTimeout(_streamTimer); _streamTimer = 0; }
@@ -2368,8 +2627,42 @@
     document.addEventListener('change', async e => {
       const target = e.target;
       if (!target.closest?.('#chatStudio, #chatDrawerLayer')) return;
+      if (target.matches('[data-chat-host]')) {
+        const nextHostId = String(target.value || '').trim();
+        const sess = currentSessionMeta();
+        const curCid = String(sess.repoCanonicalId || resolveLocalRepoMappingByPath(sess.repoPath) || '').trim();
+        let nextRepoPath = '';
+        let nextRepoCid = '';
+        if (nextHostId) {
+          const hosts = getAvailableChatHosts();
+          const h = hosts.find(x => !x.isSelf && String(x.hostId || '').toLowerCase() === nextHostId.toLowerCase());
+          const remoteRepos = Array.isArray(h?.repoEntries) ? h.repoEntries : [];
+          if (curCid && remoteRepos.some(r => String(r.canonicalId || '').trim().toLowerCase() === curCid.toLowerCase())) {
+            nextRepoCid = curCid;
+          }
+        } else if (curCid) {
+          const lp = resolveLocalRepoPathByCanonicalId(curCid);
+          if (lp) {
+            nextRepoPath = lp;
+            nextRepoCid = curCid;
+          }
+        }
+        await updateActiveSessionPatch({
+          targetHostId: nextHostId,
+          repoPath: nextRepoPath,
+          repoCanonicalId: nextRepoCid,
+        });
+        return;
+      }
       if (target.matches('[data-chat-repo]')) {
-        await updateActiveSessionPatch({ repoPath: target.value || '' });
+        const raw = String(target.value || '').trim();
+        if (raw.startsWith('cid:')) {
+          const cid = raw.slice(4).trim();
+          await updateActiveSessionPatch({ repoPath: '', repoCanonicalId: cid });
+        } else {
+          const cid = raw ? resolveLocalRepoMappingByPath(raw) : '';
+          await updateActiveSessionPatch({ repoPath: raw, repoCanonicalId: cid });
+        }
         return;
       }
       if (target.matches('[data-chat-station]')) {
@@ -2702,6 +2995,152 @@
       e.stopPropagation();
       addFilesToPending(files);
     });
+
+    // Dedicated right-click context menu for Chat session cards & Chat sidebar (overrides global task menu)
+    let chatCtxEl = null;
+    let chatCtxSessionId = '';
+    const ensureChatCtxMenu = () => {
+      if (chatCtxEl && document.body.contains(chatCtxEl)) return chatCtxEl;
+      chatCtxEl = document.getElementById('chatCtxMenu');
+      if (!chatCtxEl) {
+        chatCtxEl = document.createElement('div');
+        chatCtxEl.id = 'chatCtxMenu';
+        chatCtxEl.className = 'ctx-menu';
+        chatCtxEl.setAttribute('role', 'menu');
+        chatCtxEl.setAttribute('aria-hidden', 'true');
+        document.body.appendChild(chatCtxEl);
+      }
+      return chatCtxEl;
+    };
+    const closeChatCtxMenu = () => {
+      if (!chatCtxEl) return;
+      chatCtxEl.classList.remove('open');
+      chatCtxEl.setAttribute('aria-hidden', 'true');
+      chatCtxSessionId = '';
+    };
+    const openChatCtxMenu = (itemsHtml, x, y, sid) => {
+      const m = ensureChatCtxMenu();
+      const globalM = document.getElementById('globalCtxMenu');
+      if (globalM) { globalM.classList.remove('open'); globalM.setAttribute('aria-hidden', 'true'); }
+      chatCtxSessionId = sid || '';
+      m.innerHTML = itemsHtml;
+      m.classList.add('open');
+      m.setAttribute('aria-hidden', 'false');
+      const mw = m.offsetWidth || 200;
+      const mh = m.offsetHeight || 220;
+      m.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, x)) + 'px';
+      m.style.top = Math.max(8, Math.min(window.innerHeight - mh - 8, y)) + 'px';
+    };
+
+    document.addEventListener('contextmenu', e => {
+      const card = e.target?.closest?.('.chat-sess-card[data-chat-select]');
+      if (card) {
+        const sid = card.dataset.chatSelect || '';
+        const sess = S.sessions.find(s => s.id === sid);
+        if (!sess) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const items = [];
+        if (sid !== S.activeId) {
+          items.push(`<button type="button" class="ctx-item" data-chat-ctx="open"><span>打开对话</span></button>`);
+        }
+        items.push(`<button type="button" class="ctx-item" data-chat-ctx="pin"><span>${sess.pinned ? '取消置顶' : '置顶对话'}</span></button>`);
+        items.push(`<button type="button" class="ctx-item" data-chat-ctx="rename"><span>重命名</span></button>`);
+        if (Number(sess.messageCount || 0) > 0) {
+          items.push(`<button type="button" class="ctx-item" data-chat-ctx="ai_title"><span>AI 重新生成标题</span></button>`);
+        }
+        items.push(`<button type="button" class="ctx-item" data-chat-ctx="copy_title"><span>复制标题</span></button>`);
+        items.push(`<div class="ctx-sep"></div>`);
+        items.push(`<button type="button" class="ctx-item" data-chat-ctx="new"><span>新建对话</span></button>`);
+        items.push(`<button type="button" class="ctx-item danger" data-chat-ctx="delete"><span>删除对话</span></button>`);
+        openChatCtxMenu(items.join(''), e.clientX, e.clientY, sid);
+        return;
+      }
+      const inSidebar = e.target?.closest?.('.chat-list-col');
+      if (inSidebar && !e.target?.closest?.('input, textarea')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const items = [
+          `<button type="button" class="ctx-item" data-chat-ctx="new"><span>新建对话</span></button>`,
+          `<button type="button" class="ctx-item" data-chat-ctx="refresh"><span>刷新对话列表</span></button>`,
+        ];
+        openChatCtxMenu(items.join(''), e.clientX, e.clientY, '');
+      }
+    }, true);
+
+    document.addEventListener('pointerdown', e => {
+      if (chatCtxEl?.classList.contains('open') && !e.target?.closest?.('#chatCtxMenu')) {
+        closeChatCtxMenu();
+      }
+    }, true);
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && chatCtxEl?.classList.contains('open')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeChatCtxMenu();
+      }
+    }, true);
+    window.addEventListener('blur', closeChatCtxMenu);
+    document.addEventListener('visibilitychange', () => {
+      syncRemoteChatPolling();
+    });
+
+    document.addEventListener('click', async e => {
+      const btn = e.target?.closest?.('#chatCtxMenu [data-chat-ctx]');
+      if (!btn) return;
+      e.stopPropagation();
+      const act = btn.dataset.chatCtx;
+      const sid = chatCtxSessionId;
+      closeChatCtxMenu();
+
+      if (act === 'new') {
+        document.querySelector('[data-chat-new]')?.click();
+        return;
+      }
+      if (act === 'refresh') {
+        await loadSessions(true);
+        return;
+      }
+      if (!sid) return;
+      const sess = S.sessions.find(s => s.id === sid);
+      if (act === 'open') {
+        document.querySelector(`.chat-sess-card[data-chat-select="${CSS.escape(sid)}"]`)?.click();
+        return;
+      }
+      if (act === 'pin') {
+        document.querySelector(`[data-chat-pin="${CSS.escape(sid)}"]`)?.click();
+        return;
+      }
+      if (act === 'rename') {
+        document.querySelector(`[data-chat-rename="${CSS.escape(sid)}"]`)?.click();
+        return;
+      }
+      if (act === 'delete') {
+        document.querySelector(`[data-chat-del="${CSS.escape(sid)}"]`)?.click();
+        return;
+      }
+      if (act === 'copy_title' && sess) {
+        const txt = String(sess.title || '新对话');
+        try { await C().callBackend('copyText', { text: txt }); }
+        catch { await navigator.clipboard?.writeText(txt).catch(() => {}); }
+        C()?.toast?.('已复制对话标题');
+        return;
+      }
+      if (act === 'ai_title') {
+        C()?.toast?.('正在生成对话标题…');
+        try {
+          const updated = await C().callBackend('generateChatTitle', { id: sid });
+          await loadSessions(false);
+          if (sid === S.activeId) {
+            if (S.detail?.session && updated?.title) S.detail.session.title = updated.title;
+            updateHeaderInPlace();
+          }
+          if (updated?.title) C()?.toast?.(`标题已更新：${updated.title}`);
+        } catch (err) {
+          C()?.toast?.('生成标题失败：' + (err?.message || err), 'warn');
+        }
+      }
+    });
   }
 
   let initialized = false;
@@ -2723,7 +3162,18 @@
       closeDrawer();
       if (!S.loaded || Date.now() - (S.lastLoadedAt || 0) > 2500) {
         void loadSessions(true);
+      } else {
+        updateHeaderInPlace();
+        updateSessionListInPlace();
+        syncRemoteChatPolling();
       }
+    },
+    onSyncStatusChanged: () => {
+      if (getVisibleSurfaces().length > 0) {
+        updateHeaderInPlace();
+        updateSessionListInPlace();
+      }
+      syncRemoteChatPolling();
     },
     onBackendEvent,
     onStreamEvent,

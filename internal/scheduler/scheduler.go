@@ -10245,6 +10245,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					if prevScreen != "" && prevScreen != ev.Screen {
 						emitScreen = agents.MergeOrcaScreenHistory(prevScreen, ev.Screen)
 					}
+					emitScreen = agents.CleanOrcaStartupPreamble(emitScreen)
 				}
 				s.mu.Lock()
 				if isTermScreenValidLocked() {
@@ -10252,7 +10253,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					if !ev.ReplaceScreen && s.liveScreenRev[taskID] != prevRev && s.liveScreens[taskID] != "" {
 						newestBase := s.liveScreens[taskID]
 						s.mu.Unlock()
-						emitScreen = agents.MergeOrcaScreenHistory(newestBase, ev.Screen)
+						emitScreen = agents.CleanOrcaStartupPreamble(agents.MergeOrcaScreenHistory(newestBase, ev.Screen))
 						s.mu.Lock()
 					}
 					if isTermScreenValidLocked() {

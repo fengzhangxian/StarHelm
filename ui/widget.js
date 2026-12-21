@@ -2053,7 +2053,43 @@
   const _mdRichCache = new Map();
   const MD_RICH_CACHE_MAX = 128;
 
-  function renderMarkdownRich(md, taskId = '') {
+  const W_DOC_WRAP_CODE_LANGS = new Set(['markdown', 'md', 'mdx', 'rmd', 'text', 'txt', 'plain', 'plaintext']);
+
+  function parseWidgetFenceOpen(ln) {
+    const m = String(ln || '').match(/^(\s*)(`{3,}|~{3,})([A-Za-z0-9_.+#-]*)(?:\s+[^\r\n`~]*)?\s*$/);
+    if (!m) return null;
+    let indent = 0;
+    for (let k = 0; k < m[1].length; k++) indent += m[1].charCodeAt(k) === 9 ? 4 : 1;
+    return { indent, ch: m[2][0], len: m[2].length, lang: (m[3] || '').trim() };
+  }
+
+  function parseWidgetFenceClose(ln) {
+    const m = String(ln || '').match(/^([ \t]*)(`{3,}|~{3,})[ \t]*$/);
+    if (!m) return null;
+    let indent = 0;
+    for (let k = 0; k < m[1].length; k++) indent += m[1].charCodeAt(k) === 9 ? 4 : 1;
+    return { indent, ch: m[2][0], len: m[2].length };
+  }
+
+  function hasWidgetNetFenceClosers(lines, startIdx, ch, minLen, need) {
+    if (need <= 0) return true;
+    let bal = 0;
+    for (let k = startIdx; k < lines.length; k++) {
+      const cm = parseWidgetFenceClose(lines[k]);
+      if (cm) {
+        if (cm.ch === ch && cm.len >= minLen) {
+          bal++;
+          if (bal >= need) return true;
+        }
+        continue;
+      }
+      const om = parseWidgetFenceOpen(lines[k]);
+      if (om && om.lang && om.ch === ch && om.len >= minLen) bal--;
+    }
+    return false;
+  }
+
+  function renderMarkdownRich(md, taskId = '', nestDepth = 0) {
     // Strip internal DingTalk anchor tokens (kept in DB only) & normalize multi-line [图片消息]\n(mediaId=...)
     const raw = stripInternalDingTalkAnchors(md)
       .replace(/\[([^\]]*)\]\s*\n\s*\(\s*((?:mediaId|fileId)\s*=\s*[^)\s]+)\s*\)/g, '[$1]($2)')
@@ -2061,8 +2097,8 @@
     if (!raw) return '';
     const hasInlineMedia = raw.includes('![') || raw.includes('mediaId');
     const cacheKey = hasInlineMedia
-      ? `${taskId}\x00${state.inlineImgCacheRev}\x00${raw}`
-      : `${taskId}\x00${raw}`;
+      ? `${taskId}\x00${nestDepth}\x00${state.inlineImgCacheRev}\x00${raw}`
+      : `${taskId}\x00${nestDepth}\x00${raw}`;
     if (_mdRichCache.has(cacheKey)) {
       const hit = _mdRichCache.get(cacheKey);
       _mdRichCache.delete(cacheKey);
@@ -2078,16 +2114,63 @@
       const trim = ln.trim();
       if (!trim) { i++; continue; }
 
-      const fence = trim.match(/^(`{3,})(.*)$/);
+      const fence = parseWidgetFenceOpen(ln);
       if (fence) {
-        const lang = fence[2].trim();
-        const closeRe = new RegExp(`^\`{${fence[1].length},}\\s*$`);
+        const lang = fence.lang;
+        const isDoc = W_DOC_WRAP_CODE_LANGS.has(lang.toLowerCase());
+        const nested = [];
         const buf = [];
         i++;
-        while (i < lines.length && !closeRe.test(lines[i].trim())) { buf.push(lines[i]); i++; }
-        if (i < lines.length) i++;
-        const codeTxt = buf.join('\n');
-        out.push(`<div class="w-md-code-wrap"><div class="w-md-code-hd"><span>${esc(lang || 'code')}</span><button type="button" class="w-md-copy-btn" data-copy-code="${esc(codeTxt)}">复制</button></div><pre><code>${esc(codeTxt)}</code></pre></div>`);
+        while (i < lines.length) {
+          const curLn = lines[i];
+          const cm = parseWidgetFenceClose(curLn);
+          if (cm && cm.ch === fence.ch && cm.len >= fence.len) {
+            if (nested.length > 0) {
+              const top = nested[nested.length - 1];
+              if (cm.ch === top.ch && cm.len >= top.len && hasWidgetNetFenceClosers(lines, i + 1, fence.ch, fence.len, nested.length)) {
+                nested.pop();
+                buf.push(curLn);
+                i++;
+                continue;
+              }
+              i++;
+              break;
+            }
+            if (cm.indent > fence.indent && hasWidgetNetFenceClosers(lines, i + 1, fence.ch, fence.len, 2)) {
+              nested.push({ ch: cm.ch, len: cm.len, indent: cm.indent });
+              buf.push(curLn);
+              i++;
+              continue;
+            }
+            i++;
+            break;
+          }
+          const om = parseWidgetFenceOpen(curLn);
+          if (om && om.lang && om.ch === fence.ch && om.len >= fence.len && (isDoc || om.indent > fence.indent)) {
+            if (hasWidgetNetFenceClosers(lines, i + 1, fence.ch, fence.len, nested.length + 2)) {
+              nested.push({ ch: om.ch, len: om.len, indent: om.indent });
+            }
+          }
+          buf.push(curLn);
+          i++;
+        }
+        let minInd = Infinity;
+        for (const bl of buf) {
+          if (!bl.trim()) continue;
+          const lead = (bl.match(/^(\s*)/)?.[1] || '').length;
+          if (lead < minInd) minInd = lead;
+        }
+        const dedentedBuf = (minInd > 0 && minInd < Infinity)
+          ? buf.map(bl => (bl.trim() ? bl.slice(minInd) : ''))
+          : buf;
+        const codeTxt = dedentedBuf.join('\n');
+        const wrapCls = isDoc ? ' class="is-wrap"' : '';
+        if (/^(?:markdown|md)$/i.test(lang) && nestDepth < 1 && codeTxt.trim()) {
+          const previewHtml = renderMarkdownRich(codeTxt, taskId, nestDepth + 1);
+          out.push(`<div class="w-md-code-wrap w-md-preview-card"><div class="w-md-code-hd"><span>${esc(lang)}</span><span class="w-md-code-acts"><button type="button" class="w-md-copy-btn" data-toggle-w-md-src="1">源码</button><button type="button" class="w-md-copy-btn" data-copy-code="${esc(codeTxt)}">复制原文</button></span></div><div class="w-md-preview-body">${previewHtml}</div><pre class="is-wrap w-md-preview-src"><code>${esc(codeTxt)}</code></pre></div>`);
+        } else {
+          out.push(`<div class="w-md-code-wrap"><div class="w-md-code-hd"><span>${esc(lang || 'code')}</span><button type="button" class="w-md-copy-btn" data-copy-code="${esc(codeTxt)}">复制</button></div><pre${wrapCls}><code>${esc(codeTxt)}</code></pre></div>`);
+        }
         continue;
       }
 
@@ -4423,6 +4506,16 @@
 
   // Global Interactive Handlers (Links -> Browser, Files -> Default App, Images -> Lightbox, Code -> Copy)
   document.addEventListener('click', async e => {
+    const toggleWMdSrc = e.target.closest('[data-toggle-w-md-src]');
+    if (toggleWMdSrc) {
+      e.stopPropagation();
+      const wrap = toggleWMdSrc.closest('.w-md-preview-card');
+      if (wrap) {
+        const showSrc = wrap.classList.toggle('is-src');
+        toggleWMdSrc.textContent = showSrc ? '预览' : '源码';
+      }
+      return;
+    }
     const copyCode = e.target.closest('[data-copy-code]');
     if (copyCode) {
       e.stopPropagation();

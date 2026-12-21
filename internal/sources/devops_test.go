@@ -394,3 +394,29 @@ func TestDevOpsMultiRepoAndDeliverableExtraction(t *testing.T) {
 		t.Fatalf("unexpected parsed Pipeline: %+v", parsed)
 	}
 }
+
+func TestDevOpsMatchPipelineNeverFuzzyPicksProdOverTestOrAlone(t *testing.T) {
+	pipeListWithProdFirst := `{"pipelines":[
+		{"id": 5407664, "name": "iot-pro-min-bffoona_release-prod", "url": "https://flow.aliyun.com/pipelines/5407664/current"},
+		{"id": 5407665, "name": "iot-test-bffoona-daily", "url": "https://flow.aliyun.com/pipelines/5407665/current"}
+	]}`
+	pID, pName, _, pEnv := devopsMatchPipeline(pipeListWithProdFirst, "feat/wtfp-1987-onboarding", "bffoona", []string{"bffoona"})
+	if pID != "5407665" || pName != "iot-test-bffoona-daily" || pEnv != "test" {
+		t.Fatalf("expected non-prod test pipeline to win over prod, got id=%q name=%q env=%q", pID, pName, pEnv)
+	}
+
+	// If ONLY a prod pipeline exists and the task didn't explicitly mention prod, do NOT fuzzy-match it.
+	onlyProd := `{"pipelines":[
+		{"id": 5407664, "name": "iot-pro-min-bffoona_release-prod", "url": "https://flow.aliyun.com/pipelines/5407664/current"}
+	]}`
+	pID2, pName2, _, pEnv2 := devopsMatchPipeline(onlyProd, "feat/wtfp-1987-onboarding", "bffoona", []string{"bffoona"})
+	if pID2 != "" || pName2 != "" || pEnv2 != "" {
+		t.Fatalf("expected prod-only pipeline NOT to be fuzzy-matched for feature branch, got id=%q name=%q env=%q", pID2, pName2, pEnv2)
+	}
+
+	// Explicit prod pipeline name hint MUST still match.
+	pID3, pName3, _, pEnv3 := devopsMatchPipeline(onlyProd, "release/prod", "bffoona", []string{"iot-pro-min-bffoona_release-prod"})
+	if pID3 != "5407664" || pName3 != "iot-pro-min-bffoona_release-prod" || pEnv3 != "prod" {
+		t.Fatalf("expected explicit prod hint to match, got id=%q name=%q env=%q", pID3, pName3, pEnv3)
+	}
+}
