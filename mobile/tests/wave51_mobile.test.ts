@@ -413,6 +413,8 @@ describe('Wave-51 T4-1: updater.ts normCacheDir & cancel race hardening', () => 
   it('drops trailing createDownloadResumable progress callbacks after cancel() is invoked', async () => {
     const { apkBytes, checksumsTxt } = makeApkPayload();
     const downloadDeferred = createDeferred<{ uri: string; status: number } | undefined>();
+    const cbRegistered = createDeferred<void>();
+    const handleDelivered = createDeferred<void>();
     let capturedProgressCb:
       | ((ev: { totalBytesWritten: number; totalBytesExpectedToWrite: number }) => void)
       | undefined;
@@ -428,6 +430,7 @@ describe('Wave-51 T4-1: updater.ts normCacheDir & cancel race hardening', () => 
       async deleteAsync() {},
       createDownloadResumable(_uri, _fileUri, _opts, cb) {
         capturedProgressCb = cb;
+        cbRegistered.resolve();
         return {
           downloadAsync: () => downloadDeferred.promise,
           async cancelAsync() {},
@@ -449,6 +452,7 @@ describe('Wave-51 T4-1: updater.ts normCacheDir & cancel race hardening', () => 
       p => progressEvents.push(p),
       h => {
         handle = h;
+        handleDelivered.resolve();
       },
       {
         platformOS: 'android',
@@ -458,7 +462,7 @@ describe('Wave-51 T4-1: updater.ts normCacheDir & cancel race hardening', () => 
       },
     );
 
-    await flushMicrotasks();
+    await Promise.all([cbRegistered.promise, handleDelivered.promise]);
     assert.ok(capturedProgressCb, 'download progress callback must be registered');
     assert.ok(handle, 'DownloadHandle must be delivered');
 
@@ -559,6 +563,7 @@ describe('Wave-51 T4-1: updater.ts normCacheDir & cancel race hardening', () => 
     const { apkBytes, checksumsTxt } = makeApkPayload();
     const deletedUris: string[] = [];
     const contentUriDeferred = createDeferred<string>();
+    const contentUriEntered = createDeferred<void>();
     let startActivityCalls = 0;
     let handle: DownloadHandle | undefined;
     const stages: string[] = [];
@@ -589,6 +594,7 @@ describe('Wave-51 T4-1: updater.ts normCacheDir & cancel race hardening', () => 
         return apkBytes.subarray(pos, pos + len).toString('base64');
       },
       getContentUriAsync() {
+        contentUriEntered.resolve();
         return contentUriDeferred.promise;
       },
     };
@@ -612,7 +618,7 @@ describe('Wave-51 T4-1: updater.ts normCacheDir & cancel race hardening', () => 
       },
     );
 
-    await flushMicrotasks(16);
+    await contentUriEntered.promise;
     assert.ok(stages.includes('installing'));
     assert.ok(handle);
 
