@@ -885,6 +885,7 @@ func cloneAppSettings(src domain.AppSettings) domain.AppSettings {
 		dst.Sync = &sy
 	}
 	dst.SyncMemberAliases = cloneStringMap(src.SyncMemberAliases)
+	dst.SyncPreferredExecHostID = strings.TrimSpace(src.SyncPreferredExecHostID)
 	if src.DesktopWidget != nil {
 		dw := *src.DesktopWidget
 		dst.DesktopWidget = &dw
@@ -1127,6 +1128,7 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 	if def.Repos == nil {
 		def.Repos = []domain.RepoEntry{}
 	}
+	def.SyncPreferredExecHostID = strings.TrimSpace(def.SyncPreferredExecHostID)
 	return def, nil
 }
 
@@ -1169,6 +1171,7 @@ func (s *Store) saveSettingsLocked(ctx context.Context, cfg *domain.AppSettings)
 		cfg.DingTalkVoiceLearnIntervalHours = 720
 	}
 	cfg.SyncMemberAliases = canonicalizeSyncMemberAliases(cfg.SyncMemberAliases)
+	cfg.SyncPreferredExecHostID = strings.TrimSpace(cfg.SyncPreferredExecHostID)
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("store: encode settings: %w", err)
@@ -1278,6 +1281,20 @@ func (s *Store) SetSyncMemberAlias(ctx context.Context, hostID, customName strin
 		return nil, err
 	}
 	return cloneStringMap(updated.SyncMemberAliases), nil
+}
+
+// SetSyncPreferredExecHost atomically sets or clears the space-wide preferred execution host
+// in AppSettings.SyncPreferredExecHostID and records an LWW CRDT op (sync_preferred_exec_host_id).
+func (s *Store) SetSyncPreferredExecHost(ctx context.Context, hostID string) (string, error) {
+	hid := strings.TrimSpace(hostID)
+	updated, err := s.UpdateSettings(ctx, func(cfg *domain.AppSettings) error {
+		cfg.SyncPreferredExecHostID = hid
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(updated.SyncPreferredExecHostID), nil
 }
 
 // SaveTask upserts a Task record (excluding hydrated slices which live in child tables).

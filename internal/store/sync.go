@@ -1781,7 +1781,7 @@ func isKnownSyncOpSchema(entityType, entityKey, field string) bool {
 	case "setting":
 		if entityKey == "app_settings" {
 			_, isAlias := parseSyncMemberAliasField(field)
-			return field == "credentials" || sharedAppSettingsKeySet[field] || isAlias
+			return field == "credentials" || sharedAppSettingsKeySet[field] || isAlias || field == syncPreferredExecHostField
 		}
 		if strings.HasPrefix(entityKey, "kv:") {
 			kvKey := strings.TrimSpace(strings.TrimPrefix(entityKey, "kv:"))
@@ -2493,6 +2493,7 @@ var sharedAppSettingsKeySet = func() map[string]bool {
 const (
 	syncMemberAliasFieldPrefix = "sync_member_alias:"
 	syncMemberAliasMaxRunes    = 32
+	syncPreferredExecHostField = "sync_preferred_exec_host_id"
 )
 
 func parseSyncMemberAliasField(field string) (string, bool) {
@@ -3825,6 +3826,7 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 	var prevShared map[string]string
 	var prevCreds syncedCredentialsBundle
 	var prevAliases map[string]string
+	var prevPreferredExecHostID string
 	prevSyncCreds := false
 	hasPrev := strings.TrimSpace(prevRaw) != ""
 	if hasPrev {
@@ -3833,6 +3835,7 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 			prevCreds = extractCredentialsBundle(prevCfg)
 			prevSyncCreds = prevCfg.EffectiveSyncConfig().SyncCredentials
 			prevAliases = canonicalizeSyncMemberAliases(prevCfg.SyncMemberAliases)
+			prevPreferredExecHostID = strings.TrimSpace(prevCfg.SyncPreferredExecHostID)
 		}
 	}
 	curShared := extractSharedSettingsMap(cfg)
@@ -3940,6 +3943,22 @@ func (s *Store) recordSharedSettingsOpsTx(ctx context.Context, tx *sql.Tx, prevR
 				CreatedAt:  now,
 			})
 		}
+	}
+	// LWW CRDT sync for space-wide preferred execution host (sync_preferred_exec_host_id).
+	curPreferredExecHostID := strings.TrimSpace(cfg.SyncPreferredExecHostID)
+	if (!hasPrev && curPreferredExecHostID != "") || (hasPrev && prevPreferredExecHostID != curPreferredExecHostID) {
+		hlc := nextHLC()
+		ops = append(ops, domain.SyncOp{
+			OpID:       s.nextOpID(hlc, hostID),
+			HLC:        hlc,
+			HostID:     hostID,
+			EntityType: "setting",
+			EntityKey:  "app_settings",
+			Field:      syncPreferredExecHostField,
+			OpKind:     "set",
+			ValueJSON:  marshalJSONString(curPreferredExecHostID),
+			CreatedAt:  now,
+		})
 	}
 	// Credentials are NEVER synced unless syncCredentials is explicitly enabled.
 	if s.isSyncCredentialsEnabledTx(ctx, tx, &cfg) {
@@ -8303,6 +8322,43 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = ex
 			return err == nil, false, err == nil, err
 		}
 
+		if op.Field == syncPreferredExecHostField {
+			var prefHostID string
+			trimmedJSON := strings.TrimSpace(op.ValueJSON)
+			if op.OpKind != "delete" && trimmedJSON != "" && trimmedJSON != "null" {
+				if uErr := json.Unmarshal([]byte(trimmedJSON), &prefHostID); uErr != nil {
+					return false, false, false, uErr
+				}
+			}
+			prefHostID = strings.TrimSpace(prefHostID)
+
+			m := loadCachedAppSettingsMapTx(ctx, tx, cache)
+			if prefHostID == "" {
+				delete(m, "syncPreferredExecHostId")
+			} else {
+				b, mErr := json.Marshal(prefHostID)
+				if mErr != nil {
+					return false, false, false, mErr
+				}
+				m["syncPreferredExecHostId"] = b
+			}
+			if cache != nil && cache.appSettings != nil {
+				cache.appSettings.rawMap = m
+				cache.appSettings.dirty = true
+				cache.appSettings.lastNowStr = nowStr
+				return true, false, true, nil
+			}
+			b, mErr := json.Marshal(m)
+			if mErr != nil {
+				return false, false, false, mErr
+			}
+			_, err = tx.ExecContext(ctx, `
+INSERT INTO kv_settings(key, value_json, updated_at) VALUES('app_settings', ?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+`, string(b), nowStr)
+			return err == nil, false, err == nil, err
+		}
+
 		if !sharedAppSettingsKeySet[op.Field] {
 			return false, true, false, nil
 		}
@@ -9258,6 +9314,26 @@ ORDER BY updated_at DESC, run_id DESC`)
 							CreatedAt:  opTS,
 						})
 					}
+				}
+				if prefHostID := strings.TrimSpace(cfg.SyncPreferredExecHostID); prefHostID != "" {
+					opTS := ts
+					hlc := recordedFieldHLC("setting", "app_settings", syncPreferredExecHostField)
+					if hlc == "" {
+						hlc = nextHistorical(ts)()
+					} else {
+						opTS = parseHLCTimeOrFallback(hlc, ts)
+					}
+					out = append(out, domain.SyncOp{
+						OpID:       s.nextOpID(hlc, hostID),
+						HLC:        hlc,
+						HostID:     hostID,
+						EntityType: "setting",
+						EntityKey:  "app_settings",
+						Field:      syncPreferredExecHostField,
+						OpKind:     "set",
+						ValueJSON:  marshalJSONString(prefHostID),
+						CreatedAt:  opTS,
+					})
 				}
 				if s.isSyncCredentialsEnabledTx(ctx, tx, &cfg) {
 					opTS := ts

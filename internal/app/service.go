@@ -8215,6 +8215,51 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			"snapshot":   snap,
 		}, nil
 
+	case "setSyncPreferredExecHost":
+		var p struct {
+			HostID string `json:"hostId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		type preferredHostSetter interface {
+			SetPreferredExecHost(ctx context.Context, targetHostID string) (*domain.SyncStatus, error)
+		}
+		setter, ok := any(eng).(preferredHostSetter)
+		if !ok {
+			return nil, errors.New("当前版本同步引擎暂不支持设置首选执行主机")
+		}
+		st, err := setter.SetPreferredExecHost(ctx, p.HostID)
+		if err != nil {
+			return nil, err
+		}
+		if connMgr := s.currentConnectManager(); connMgr != nil && s.store != nil {
+			go func() {
+				pushCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				if pending, pErr := s.store.ListPendingSyncOps(pushCtx, 100); pErr == nil && len(pending) > 0 {
+					connMgr.PushHotOpsToPeers(pushCtx, pending)
+				}
+			}()
+		}
+		if s.sched != nil {
+			s.sched.BumpStateVersion()
+		}
+		s.emitStateChanged()
+		var snap any
+		if s.sched != nil {
+			if sn, sErr := s.sched.Snapshot(ctx); sErr == nil {
+				snap = sn
+			}
+		}
+		return map[string]any{
+			"ok":         true,
+			"status":     st,
+			"syncStatus": st,
+			"snapshot":   snap,
+		}, nil
+
 	case "resolveMachineClone":
 		var p struct {
 			Mode string `json:"mode"`

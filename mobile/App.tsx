@@ -5532,6 +5532,27 @@ export default function App() {
                   activeHost={activeHost}
                   syncSpace={bootstrap?.syncSpace || null}
                   memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
+                  onSetPreferredExecHost={async hostId => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    const res = await clientRef.current.setSyncPreferredExecHost(hostId);
+                    setBootstrap(cur => {
+                      if (!cur) return cur;
+                      const nextSyncSpace = res?.syncSpace
+                        ? res.syncSpace
+                        : cur.syncSpace
+                          ? {
+                              ...cur.syncSpace,
+                              preferredExecHostId:
+                                res?.preferredExecHostId !== undefined
+                                  ? res.preferredExecHostId
+                                  : hostId,
+                              preferredExecHostOnline: res?.preferredExecHostOnline,
+                            }
+                          : cur.syncSpace;
+                      return { ...cur, syncSpace: nextSyncSpace };
+                    });
+                    return res;
+                  }}
                   conn={conn}
                   notifPrefs={notifPrefs}
                   devicePubFingerprint={devicePubFp}

@@ -6824,6 +6824,28 @@ func (s *Scheduler) isTargetedToOtherHost(targetHostID string) bool {
 	return true
 }
 
+type preferredHostDeferrer interface {
+	ShouldDeferToPreferredHost(ctx context.Context) (string, bool)
+}
+
+func shouldDeferToPreferredHost(ctx context.Context, coord domain.SyncCoordinator) (string, bool) {
+	if coord == nil || !coord.IsEnabled() {
+		return "", false
+	}
+	if d, ok := coord.(preferredHostDeferrer); ok {
+		return d.ShouldDeferToPreferredHost(ctx)
+	}
+	return "", false
+}
+
+func (s *Scheduler) shouldDeferAutoExecToPreferredHost(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	_, deferToPreferred := shouldDeferToPreferredHost(ctx, s.activeSyncCoord())
+	return deferToPreferred
+}
+
 func (s *Scheduler) resolveHostDisplayName(ctx context.Context, hostID, fallbackName string) string {
 	hid := strings.TrimSpace(hostID)
 	fb := strings.TrimSpace(fallbackName)
@@ -9399,6 +9421,7 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	deferUnpinned := s.shouldDeferAutoExecToPreferredHost(ctx)
 	used := 0
 	var queued []domain.Task
 	for _, t := range tasks {
@@ -9407,9 +9430,13 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 				used++
 			}
 		} else if t.Status == domain.StatusQueued {
-			if !s.isTargetedToOtherHost(t.TargetHostID) {
-				queued = append(queued, t)
+			if s.isTargetedToOtherHost(t.TargetHostID) {
+				continue
 			}
+			if strings.TrimSpace(t.TargetHostID) == "" && deferUnpinned {
+				continue
+			}
+			queued = append(queued, t)
 		}
 	}
 	sort.Slice(queued, func(i, j int) bool {
@@ -9427,6 +9454,9 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 			continue
 		}
 		if s.isTargetedToOtherHost(full.TargetHostID) {
+			continue
+		}
+		if strings.TrimSpace(full.TargetHostID) == "" && deferUnpinned {
 			continue
 		}
 		started, err := s.startTaskRun(ctx, *full, cfg)

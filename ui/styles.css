@@ -12289,6 +12289,65 @@ body.is-cr-resizing, body.is-cr-resizing * {
   color: var(--text-3);
   font-family: var(--font-ui, inherit);
 }
+.sync-members-hd-l {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.sync-pref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: calc(11px * var(--font-scale, 1));
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--accent-text, var(--accent));
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+}
+[data-mode="light"] .sync-pref-chip {
+  color: var(--accent-text, var(--accent));
+  background: color-mix(in srgb, var(--accent) 12%, var(--surf-card));
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.sync-pref-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: calc(11.2px * var(--font-scale, 1));
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--accent-text, var(--accent));
+  background: color-mix(in srgb, var(--accent) 15%, var(--surf-sub));
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+}
+[data-mode="light"] .sync-pref-pill {
+  color: var(--accent-text, var(--accent));
+  background: color-mix(in srgb, var(--accent) 11%, var(--surf-card));
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+}
+.sync-pref-pill.is-offline {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, var(--surf-sub));
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+}
+[data-mode="light"] .sync-pref-pill.is-offline {
+  color: #854a06;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(133, 74, 6, 0.30);
+}
 .sync-upd-pill {
   display: inline-flex;
   align-items: center;
@@ -12725,7 +12784,15 @@ body.is-cr-resizing, body.is-cr-resizing * {
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
-.pf-host-pill > span:not(.pf-host-load),
+.pf-host-pill.is-preferred {
+  max-width: 290px;
+}
+.pf-host-pill .sync-pref-chip {
+  padding: 0 5px;
+  font-size: calc(10.2px * var(--font-scale, 1));
+  line-height: 1.4;
+}
+.pf-host-pill > span:not(.pf-host-load):not(.sync-pref-chip),
 .pf-host-name {
   min-width: 0;
   max-width: 152px;

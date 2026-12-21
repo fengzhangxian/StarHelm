@@ -101,6 +101,12 @@ interface SettingsScreenProps {
   activeHost: PairedHostRecord | null;
   syncSpace?: MobileSyncSpaceInfo | null;
   memberAliases?: Record<string, string> | null;
+  onSetPreferredExecHost?: (hostId: string) => Promise<{
+    ok?: boolean;
+    preferredExecHostId?: string;
+    preferredExecHostOnline?: boolean;
+    syncSpace?: MobileSyncSpaceInfo;
+  } | void> | void;
   conn: ConnectionSnapshot;
   notifPrefs: NotificationPrefs;
   devicePubFingerprint: string;
@@ -160,6 +166,14 @@ const SEARCHABLE_SETTINGS: SearchableSettingItem[] = [
     title: '自定义中继地址',
     groupLabel: '连接与电脑管理',
     keywords: '中继 地址 relay 服务器 域名 托管',
+  },
+  {
+    id: 'conn-pref-exec-host',
+    subpage: 'connection',
+    icon: 'star-outline',
+    title: '优先执行主机',
+    groupLabel: '连接与电脑管理',
+    keywords: '优先 执行 主机 自动分配 多端 同步 接管 preferred host',
   },
   {
     id: 'conn-offline-mailbox',
@@ -440,6 +454,7 @@ export function SettingsScreen({
   activeHost,
   syncSpace,
   memberAliases,
+  onSetPreferredExecHost,
   conn,
   notifPrefs,
   devicePubFingerprint,
@@ -481,7 +496,101 @@ export function SettingsScreen({
   const [testingLocalNotif, setTestingLocalNotif] = useState(false);
   const savingSplitPrefRef = useRef(false);
   const [savingSplitPref, setSavingSplitPref] = useState(false);
+  const prefHostLockRef = useRef(false);
+  const [savingPrefHost, setSavingPrefHost] = useState(false);
+  const [preferredExecHostId, setPreferredExecHostId] = useState(
+    (syncSpace?.preferredExecHostId || '').trim(),
+  );
+  const [preferredExecHostOnline, setPreferredExecHostOnline] = useState<boolean | undefined>(
+    syncSpace?.preferredExecHostOnline,
+  );
   const subAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (prefHostLockRef.current) return;
+    setPreferredExecHostId((syncSpace?.preferredExecHostId || '').trim());
+    setPreferredExecHostOnline(syncSpace?.preferredExecHostOnline);
+  }, [syncSpace?.preferredExecHostId, syncSpace?.preferredExecHostOnline]);
+
+  const syncDesktopMembers = useMemo(() => {
+    if (!syncSpace) return [];
+    const seen = new Set<string>();
+    const out: Array<{ hostId: string; hostName: string; online: boolean }> = [];
+    for (const peer of syncSpace.peers || []) {
+      const id = String(peer?.hostId || '').trim();
+      if (!id || seen.has(id) || peer.role === 'mobile_client') continue;
+      seen.add(id);
+      out.push({
+        hostId: id,
+        hostName: peer.hostName || id,
+        online: Boolean(peer.online),
+      });
+    }
+    for (const member of syncSpace.members || []) {
+      const id = String(member?.hostId || '').trim();
+      if (!id || seen.has(id) || member.role === 'mobile_client') continue;
+      seen.add(id);
+      out.push({
+        hostId: id,
+        hostName: member.hostName || id,
+        online: Boolean(member.online),
+      });
+    }
+    return out;
+  }, [syncSpace]);
+
+  const handleSelectPreferredExecHost = async (rawHostId: string) => {
+    if (!onSetPreferredExecHost || conn.state !== 'connected') return;
+    if (prefHostLockRef.current) return;
+    const nextHostId = String(rawHostId || '').trim();
+    if (nextHostId === preferredExecHostId) return;
+    const prevHostId = preferredExecHostId;
+    const prevOnline = preferredExecHostOnline;
+    const targetMember = nextHostId
+      ? syncDesktopMembers.find(m => m.hostId === nextHostId)
+      : undefined;
+    prefHostLockRef.current = true;
+    setSavingPrefHost(true);
+    setPreferredExecHostId(nextHostId);
+    setPreferredExecHostOnline(nextHostId ? Boolean(targetMember?.online) : undefined);
+    Haptics.selectionAsync().catch(() => {});
+    try {
+      const res = await onSetPreferredExecHost(nextHostId);
+      if (mountedRef.current) {
+        const syncedId =
+          res && typeof res === 'object'
+            ? String(
+                res.syncSpace?.preferredExecHostId ??
+                  res.preferredExecHostId ??
+                  nextHostId,
+              ).trim()
+            : nextHostId;
+        const syncedOnline =
+          res && typeof res === 'object'
+            ? (res.syncSpace?.preferredExecHostOnline ??
+              res.preferredExecHostOnline ??
+              (syncedId
+                ? Boolean(syncDesktopMembers.find(m => m.hostId === syncedId)?.online)
+                : undefined))
+            : syncedId
+              ? Boolean(targetMember?.online)
+              : undefined;
+        setPreferredExecHostId(syncedId);
+        setPreferredExecHostOnline(syncedOnline);
+      }
+    } catch (e) {
+      if (mountedRef.current) {
+        setPreferredExecHostId(prevHostId);
+        setPreferredExecHostOnline(prevOnline);
+        Alert.alert('设置优先执行主机失败', e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      prefHostLockRef.current = false;
+      if (mountedRef.current) {
+        setSavingPrefHost(false);
+      }
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1009,6 +1118,157 @@ export function SettingsScreen({
                   </View>
                 </View>
               </GlassSurface>
+
+              {syncSpace && syncDesktopMembers.length > 0 && (
+                <>
+                  <Text style={[styles.groupLabel, { color: theme.text3 }]}>
+                    优先执行主机
+                  </Text>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+                    <View style={styles.cardInner}>
+                      <View style={styles.prefHostChipWrap}>
+                        <Pressable
+                          disabled={
+                            savingPrefHost || conn.state !== 'connected' || !onSetPreferredExecHost
+                          }
+                          onPress={() => void handleSelectPreferredExecHost('')}
+                          style={[
+                            styles.prefHostChip,
+                            {
+                              backgroundColor: !preferredExecHostId ? theme.accentSoft : theme.sub,
+                              borderColor: !preferredExecHostId ? theme.accent : theme.border,
+                              opacity:
+                                savingPrefHost || conn.state !== 'connected' || !onSetPreferredExecHost
+                                  ? 0.6
+                                  : 1,
+                            },
+                          ]}
+                        >
+                          <Ionicons
+                            name="sparkles-outline"
+                            size={12}
+                            color={!preferredExecHostId ? theme.accent : theme.text3}
+                          />
+                          <Text
+                            style={{
+                              color: !preferredExecHostId ? theme.accent : theme.text1,
+                              fontSize: 12.5,
+                              fontWeight: !preferredExecHostId ? '700' : '500',
+                            }}
+                          >
+                            自动分配
+                          </Text>
+                        </Pressable>
+
+                        {syncDesktopMembers.map(member => {
+                          const selected = preferredExecHostId === member.hostId;
+                          const offlineFailover =
+                            selected && (!member.online || preferredExecHostOnline === false);
+                          const displayName =
+                            resolvePeerHostName(
+                              member.hostId,
+                              syncSpace.peers,
+                              member.hostName,
+                              memberAliases || syncSpace.memberAliases,
+                            ) ||
+                            member.hostName ||
+                            member.hostId;
+                          return (
+                            <Pressable
+                              key={member.hostId}
+                              disabled={
+                                savingPrefHost ||
+                                conn.state !== 'connected' ||
+                                !onSetPreferredExecHost
+                              }
+                              onPress={() => void handleSelectPreferredExecHost(member.hostId)}
+                              style={[
+                                styles.prefHostChip,
+                                {
+                                  backgroundColor: selected ? theme.accentSoft : theme.sub,
+                                  borderColor: selected
+                                    ? offlineFailover
+                                      ? theme.warn
+                                      : theme.accent
+                                    : theme.border,
+                                  opacity:
+                                    savingPrefHost ||
+                                    conn.state !== 'connected' ||
+                                    !onSetPreferredExecHost
+                                      ? 0.6
+                                      : member.online || selected
+                                        ? 1
+                                        : 0.72,
+                                },
+                              ]}
+                            >
+                              <View
+                                style={[
+                                  styles.statusDot,
+                                  { backgroundColor: member.online ? theme.ok : theme.text3 },
+                                ]}
+                              />
+                              <Text
+                                style={{
+                                  color: selected ? theme.accent : theme.text1,
+                                  fontSize: 12.5,
+                                  fontWeight: selected ? '700' : '500',
+                                  maxWidth: 136,
+                                }}
+                                numberOfLines={1}
+                              >
+                                {displayName}
+                              </Text>
+                              {selected && (
+                                <View
+                                  style={[
+                                    styles.prefHostTag,
+                                    {
+                                      backgroundColor: theme.accentSoft,
+                                      borderColor: theme.accentBorder,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={{
+                                      color: theme.accent,
+                                      fontSize: 10.5,
+                                      fontWeight: '700',
+                                    }}
+                                  >
+                                    ★ 优先
+                                  </Text>
+                                </View>
+                              )}
+                              {offlineFailover && (
+                                <View
+                                  style={[
+                                    styles.prefHostTag,
+                                    {
+                                      backgroundColor: theme.warnSoft,
+                                      borderColor: theme.warnBorder,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={{
+                                      color: theme.warn,
+                                      fontSize: 10.5,
+                                      fontWeight: '700',
+                                    }}
+                                  >
+                                    离线·自动接管
+                                  </Text>
+                                </View>
+                              )}
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  </GlassSurface>
+                </>
+              )}
 
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>
                 离线盲信箱
@@ -2536,5 +2796,26 @@ const styles = StyleSheet.create({
   },
   manualMailboxBox: {
     gap: 8,
+  },
+  prefHostChipWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  prefHostChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: '100%',
+  },
+  prefHostTag: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });

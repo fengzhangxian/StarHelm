@@ -1946,6 +1946,15 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 	e.mu.Unlock()
 	_ = e.store.SaveSyncSpaceMeta(ctx, metaCopy)
 
+	// Clear preferred execution host if the revoked member was the configured preferred host.
+	if e.store != nil {
+		if cfg, cErr := e.store.LoadSettings(ctx); cErr == nil && strings.EqualFold(strings.TrimSpace(cfg.SyncPreferredExecHostID), targetHostID) {
+			if _, sErr := e.store.SetSyncPreferredExecHost(ctx, ""); sErr == nil {
+				e.NotifyLocalWrite()
+			}
+		}
+	}
+
 	// Re-acquire active held leases under the rotated LeasePathKey/LeaseKey.
 	e.migrateHeldLeases(ctx, newLM, true, mb)
 
@@ -5616,6 +5625,20 @@ func (e *Engine) handleMailboxError(ctx context.Context, err error) {
 
 // --- SyncCoordinator interface methods ---
 
+// LeasePreferredHostError indicates a non-preferred host deferred background/automatic
+// execution because the space's preferred execution host is currently online.
+type LeasePreferredHostError struct {
+	LogicalName     string
+	PreferredHostID string
+}
+
+func (e *LeasePreferredHostError) Error() string {
+	if e == nil {
+		return "已让位给优先执行主机"
+	}
+	return fmt.Sprintf("租约 %s 已让位给在线的优先执行主机 %s", e.LogicalName, e.PreferredHostID)
+}
+
 type cachedRemoteLease struct {
 	holder     LeasePayload
 	recheckAt  time.Time
@@ -5623,6 +5646,7 @@ type cachedRemoteLease struct {
 
 func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, ttl time.Duration) (*domain.SyncLeaseToken, bool, error) {
 	isWorkerLease := strings.HasPrefix(logicalName, "worker:")
+	isAutoLease := strings.HasPrefix(logicalName, "auto:")
 	e.mu.RLock()
 	if !e.enabled || e.leases == nil {
 		e.mu.RUnlock()
@@ -5640,6 +5664,33 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 		}
 	}
 	e.mu.RUnlock()
+
+	if isWorkerLease || isAutoLease {
+		if prefID, deferExec := e.ShouldDeferToPreferredHost(ctx); deferExec {
+			if isWorkerLease && hasHeld {
+				e.mu.Lock()
+				var toRelease *LeaseHandle
+				if cur, ok := e.heldLeases[logicalName]; ok && cur != nil && cur.Payload.ClaimID == heldCopy.Payload.ClaimID {
+					toRelease = cur
+					delete(e.heldLeases, logicalName)
+				}
+				e.mu.Unlock()
+				if toRelease != nil && lm != nil {
+					baseCtx := ctx
+					if baseCtx == nil {
+						baseCtx = context.Background()
+					}
+					relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+					_ = lm.Release(relCtx, toRelease)
+					cancel()
+				}
+			}
+			return nil, false, &LeasePreferredHostError{
+				LogicalName:     logicalName,
+				PreferredHostID: prefID,
+			}
+		}
+	}
 
 	now := e.nowFn()
 	nowMs := now.UTC().UnixMilli()
@@ -5771,6 +5822,21 @@ func remoteLeaseRecheckAt(logicalName string, now time.Time, expiresAtMs int64, 
 func (e *Engine) RenewLease(ctx context.Context, tok *domain.SyncLeaseToken, ttl time.Duration) error {
 	if tok == nil {
 		return nil
+	}
+	if strings.HasPrefix(tok.LogicalName, "worker:") {
+		if prefID, deferExec := e.ShouldDeferToPreferredHost(ctx); deferExec {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+			_ = e.ReleaseLease(relCtx, tok)
+			cancel()
+			return &LeasePreferredHostError{
+				LogicalName:     tok.LogicalName,
+				PreferredHostID: prefID,
+			}
+		}
 	}
 	e.mu.RLock()
 	lm := e.leases
@@ -7260,6 +7326,7 @@ func (e *Engine) Status(ctx context.Context) *domain.SyncStatus {
 	}
 
 	if e.store != nil {
+		st.PreferredExecHostID, st.PreferredExecHostOnline = e.PreferredExecHost(ctx)
 		aliases := e.effectiveMemberAliases(ctx)
 		if len(aliases) > 0 {
 			st.MemberAliases = make(map[string]string, len(aliases))
@@ -7435,6 +7502,169 @@ func (e *Engine) SetMemberAlias(ctx context.Context, targetHostID, customName st
 			defer cancel()
 			_ = e.publishProfileThrottled(pubCtx, true)
 		}()
+	}
+
+	e.NotifyLocalWrite()
+	if e.IsEnabled() {
+		select {
+		case e.wakeSyncCh <- struct{}{}:
+		default:
+		}
+	}
+	e.emitStatus(ctx)
+	return e.Status(ctx), nil
+}
+
+func (e *Engine) isPeerOnlineLocked(hostID string) bool {
+	if strings.EqualFold(strings.TrimSpace(hostID), strings.TrimSpace(e.hostID)) {
+		return true
+	}
+	now := e.nowFn()
+	if p, ok := e.peers[hostID]; ok {
+		return p.Online && !p.LastHeartbeat.IsZero() && now.Sub(p.LastHeartbeat) <= peerOnlineWindow
+	}
+	for k, p := range e.peers {
+		if strings.EqualFold(strings.TrimSpace(k), hostID) {
+			return p.Online && !p.LastHeartbeat.IsZero() && now.Sub(p.LastHeartbeat) <= peerOnlineWindow
+		}
+	}
+	return false
+}
+
+// PreferredExecHost returns the canonical host ID of the configured preferred execution desktop
+// host in the current Sync Space and whether it is currently online.
+func (e *Engine) PreferredExecHost(ctx context.Context) (hostID string, online bool) {
+	if e == nil || e.store == nil {
+		return "", false
+	}
+	e.mu.RLock()
+	enabled := e.enabled
+	e.mu.RUnlock()
+	if !enabled {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg, err := e.store.LoadSettings(ctx)
+	if err != nil {
+		return "", false
+	}
+	raw := strings.TrimSpace(cfg.SyncPreferredExecHostID)
+	if raw == "" {
+		return "", false
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.enabled {
+		return "", false
+	}
+
+	var canonHostID string
+	if e.group != nil {
+		for _, m := range e.group.Members {
+			if strings.EqualFold(strings.TrimSpace(m.HostID), raw) {
+				if m.Role == domain.SyncRoleMobileClient {
+					return "", false
+				}
+				canonHostID = strings.TrimSpace(m.HostID)
+				break
+			}
+		}
+	}
+	if canonHostID == "" && e.hostID != "" && strings.EqualFold(strings.TrimSpace(e.hostID), raw) {
+		canonHostID = strings.TrimSpace(e.hostID)
+	}
+	if canonHostID == "" {
+		return "", false
+	}
+	return canonHostID, e.isPeerOnlineLocked(canonHostID)
+}
+
+// ShouldDeferToPreferredHost reports whether this host should defer background/automatic
+// execution to an online preferred execution host.
+func (e *Engine) ShouldDeferToPreferredHost(ctx context.Context) (preferredHostID string, shouldDefer bool) {
+	if e == nil {
+		return "", false
+	}
+	pref, online := e.PreferredExecHost(ctx)
+	if pref != "" && !strings.EqualFold(pref, e.SelfHostID()) && online {
+		return pref, true
+	}
+	return "", false
+}
+
+// SetPreferredExecHost sets or clears the space-wide preferred execution host (must be a desktop
+// member in the current Sync Space or empty to restore automatic selection), persists it via LWW
+// CRDT sync, releases held worker:* leases when handing off to another online desktop host,
+// wakes async sync, and returns the updated SyncStatus.
+func (e *Engine) SetPreferredExecHost(ctx context.Context, targetHostID string) (*domain.SyncStatus, error) {
+	if e == nil || e.store == nil {
+		return nil, errors.New("sync engine not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target := strings.TrimSpace(targetHostID)
+
+	var canonHostID string
+	var newlyPreferredOnline bool
+	if target != "" {
+		e.mu.RLock()
+		if e.group != nil {
+			for _, m := range e.group.Members {
+				if strings.EqualFold(strings.TrimSpace(m.HostID), target) {
+					if m.Role == domain.SyncRoleMobileClient {
+						e.mu.RUnlock()
+						return nil, errors.New("移动端不能设为优先执行主机，请选择桌面端主机")
+					}
+					canonHostID = strings.TrimSpace(m.HostID)
+					break
+				}
+			}
+		}
+		if canonHostID == "" && e.hostID != "" && strings.EqualFold(strings.TrimSpace(e.hostID), target) {
+			canonHostID = strings.TrimSpace(e.hostID)
+		}
+		if canonHostID != "" && !strings.EqualFold(canonHostID, e.hostID) {
+			newlyPreferredOnline = e.isPeerOnlineLocked(canonHostID)
+		}
+		e.mu.RUnlock()
+
+		if canonHostID == "" {
+			return nil, fmt.Errorf("sync member %q not found in space", target)
+		}
+	}
+
+	if _, err := e.store.SetSyncPreferredExecHost(ctx, canonHostID); err != nil {
+		return nil, err
+	}
+
+	if canonHostID != "" && !strings.EqualFold(canonHostID, e.SelfHostID()) && newlyPreferredOnline && !e.closed.Load() {
+		var toRelease []*LeaseHandle
+		e.mu.Lock()
+		lm := e.leases
+		for logicalName, h := range e.heldLeases {
+			if !strings.HasPrefix(logicalName, "worker:") || h == nil {
+				continue
+			}
+			toRelease = append(toRelease, h)
+			delete(e.heldLeases, logicalName)
+		}
+		e.mu.Unlock()
+		if lm != nil && len(toRelease) > 0 {
+			go func(handles []*LeaseHandle) {
+				if e.closed.Load() {
+					return
+				}
+				relCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 5*time.Second)
+				defer cancel()
+				for _, h := range handles {
+					_ = lm.Release(relCtx, h)
+				}
+			}(toRelease)
+		}
 	}
 
 	e.NotifyLocalWrite()

@@ -494,6 +494,11 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 					noteFuture(nowUTC.Add(60 * time.Second))
 					continue
 				}
+				if targetHost == "" && s.shouldDeferAutoExecToPreferredHost(ctx) {
+					remainingPending = true
+					noteFuture(nowUTC.Add(15 * time.Second))
+					continue
+				}
 				// Avoid firing prematurely during cold boot before initial station probe completes.
 				s.mu.Lock()
 				stationsReady := len(s.stations) > 0

@@ -97,6 +97,8 @@ export interface MobileSyncSpaceInfo {
   peers: MobileSpacePeer[];
   members?: MobileSpaceMember[];
   memberAliases?: Record<string, string>;
+  preferredExecHostId?: string;
+  preferredExecHostOnline?: boolean;
 }
 
 export interface PendingOutboxItem {

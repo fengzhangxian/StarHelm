@@ -337,9 +337,11 @@ type SyncStatus struct {
 	LastSyncAt          *time.Time          `json:"lastSyncAt,omitempty"`
 	UsedBytes           int64               `json:"usedBytes,omitempty"`
 	QuotaBytes          int64               `json:"quotaBytes,omitempty"`
-	Members             []SyncGroupMember   `json:"members,omitempty"`
-	MemberAliases       map[string]string   `json:"memberAliases,omitempty"`
-	Peers               []SyncPeerProfile   `json:"peers,omitempty"`
+	Members                 []SyncGroupMember   `json:"members,omitempty"`
+	MemberAliases           map[string]string   `json:"memberAliases,omitempty"`
+	PreferredExecHostID     string              `json:"preferredExecHostId,omitempty"`
+	PreferredExecHostOnline bool                `json:"preferredExecHostOnline,omitempty"`
+	Peers                   []SyncPeerProfile   `json:"peers,omitempty"`
 	RepoMappings        []LocalRepoMapping  `json:"repoMappings,omitempty"`
 	CloneNotice         *MachineCloneNotice `json:"cloneNotice,omitempty"`
 	ClockSkewWarning    string              `json:"clockSkewWarning,omitempty"`

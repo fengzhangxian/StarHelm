@@ -58,6 +58,7 @@ type Manager struct {
 	baseCancel     context.CancelFunc
 	queue          []string
 	inQueue        map[string]bool
+	manualQueued   map[string]bool
 	active         map[string]context.CancelFunc
 	activeGen      map[string]uint64
 	pendingRequeue map[string]bool
@@ -109,6 +110,7 @@ func NewManager(opts Options) *Manager {
 		baseCtx:        baseCtx,
 		baseCancel:     baseCancel,
 		inQueue:        make(map[string]bool),
+		manualQueued:   make(map[string]bool),
 		active:         make(map[string]context.CancelFunc),
 		activeGen:      make(map[string]uint64),
 		pendingRequeue: make(map[string]bool),
@@ -134,6 +136,7 @@ func (m *Manager) Close() {
 	}
 	m.queue = nil
 	m.inQueue = make(map[string]bool)
+	m.manualQueued = make(map[string]bool)
 	m.mu.Unlock()
 	m.baseCancel()
 }
@@ -150,6 +153,20 @@ func (m *Manager) SetSyncCoordinator(coord domain.SyncCoordinator) {
 	m.mu.Lock()
 	m.syncCoord = coord
 	m.mu.Unlock()
+}
+
+type preferredHostDeferrer interface {
+	ShouldDeferToPreferredHost(ctx context.Context) (string, bool)
+}
+
+func shouldDeferToPreferredHost(ctx context.Context, coord domain.SyncCoordinator) (string, bool) {
+	if coord == nil || !coord.IsEnabled() {
+		return "", false
+	}
+	if d, ok := coord.(preferredHostDeferrer); ok {
+		return d.ShouldDeferToPreferredHost(ctx)
+	}
+	return "", false
 }
 
 func (m *Manager) activeSyncCoord() domain.SyncCoordinator {
@@ -340,7 +357,9 @@ func (m *Manager) recoverOnStartup(ctx context.Context) {
 					continue
 				}
 				if enabled {
-					m.enqueue(it.ID)
+					if _, deferToPreferred := shouldDeferToPreferredHost(ctx, syncCoord); !deferToPreferred {
+						m.enqueue(it.ID)
+					}
 					continue
 				}
 				// When CodeReview is disabled on this host in multi-host mode, only fail queued items
@@ -655,11 +674,18 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		m.mu.Unlock()
 	}()
 
-	// P0-6d: Guard automatic background polling with a distributed worker lease (TTL=3m)
-	// so multiple desktop hosts in the same Sync Space do not hammer Yunxiao Codeup concurrently.
-	// Manual user-triggered refreshes (manual=true) always bypass the poll lease.
+	// P0-6d: Guard automatic background polling with preferred execution host deferral & a distributed
+	// worker lease (TTL=3m) so multiple desktop hosts in the same Sync Space do not hammer Yunxiao Codeup
+	// concurrently. Manual user-triggered refreshes (manual=true) always bypass both checks.
 	if !manual {
 		if coord := m.activeSyncCoord(); coord != nil {
+			if _, deferToPreferred := shouldDeferToPreferredHost(ctx, coord); deferToPreferred {
+				nowSkip := time.Now().UTC()
+				m.mu.Lock()
+				m.lastPollAt = &nowSkip
+				m.mu.Unlock()
+				return m.SummaryStats(ctx), nil
+			}
 			lCtx, lCancel := context.WithTimeout(ctx, 5*time.Second)
 			_, won, lErr := coord.AcquireLease(lCtx, "worker:code_review_poll", "code_review_poll", 3*time.Minute)
 			lCancel()
@@ -994,11 +1020,59 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 	m.consecutiveErr = 0
 	m.mu.Unlock()
 
+	if cfg.EffectiveFeatures().CodeReview {
+		if picked := m.pickupQueuedReviews(ctx); picked > 0 {
+			changedAny = true
+		}
+	}
 	m.pumpQueue()
 	if changedAny || manual {
 		m.emitChanged(nil)
 	}
 	return m.SummaryStats(ctx), nil
+}
+
+// pickupQueuedReviews scans stored CRStatusQueued items when this host is eligible to execute
+// automatic reviews (preferred host itself, no preferred host configured, or preferred host offline),
+// ensuring queued items fail over seamlessly when the preferred host goes offline.
+func (m *Manager) pickupQueuedReviews(ctx context.Context) int {
+	if m == nil || m.store == nil {
+		return 0
+	}
+	coord := m.activeSyncCoord()
+	if _, deferToPreferred := shouldDeferToPreferredHost(ctx, coord); deferToPreferred {
+		return 0
+	}
+	items, err := m.store.ListActiveCodeReviews(ctx)
+	if err != nil {
+		return 0
+	}
+	selfHostID := ""
+	if coord != nil {
+		selfHostID = strings.TrimSpace(coord.SelfHostID())
+	}
+	picked := 0
+	for _, it := range items {
+		if it.Status != domain.CRStatusQueued {
+			continue
+		}
+		reviewerHost := strings.TrimSpace(it.ReviewerHostID)
+		if reviewerHost != "" && (selfHostID == "" || !strings.EqualFold(reviewerHost, selfHostID)) {
+			continue
+		}
+		m.mu.Lock()
+		already := m.inQueue[it.ID]
+		if !already {
+			_, already = m.active[it.ID]
+		}
+		m.mu.Unlock()
+		if already {
+			continue
+		}
+		m.enqueue(it.ID)
+		picked++
+	}
+	return picked
 }
 
 // TriggerManualReview parses a Codeup MR URL or shorthand (`bffoona #245`) or explicit repo+localID,
@@ -1098,7 +1172,7 @@ func (m *Manager) TriggerManualReview(ctx context.Context, input, repoHint, loca
 	if err := m.store.UpsertCodeReview(ctx, item); err != nil {
 		return nil, err
 	}
-	m.enqueue(item.ID)
+	m.enqueueManual(item.ID, "")
 	m.pumpQueue()
 	m.emitChanged(item.ID)
 	return &item, nil
@@ -1130,7 +1204,7 @@ func (m *Manager) RerunReview(ctx context.Context, id, extraInstruction string) 
 	if err := m.store.UpsertCodeReview(ctx, *item); err != nil {
 		return nil, err
 	}
-	m.enqueueWithHint(item.ID, strings.TrimSpace(extraInstruction))
+	m.enqueueManual(item.ID, strings.TrimSpace(extraInstruction))
 	m.pumpQueue()
 	m.emitChanged(item.ID)
 	return item, nil
@@ -1327,10 +1401,18 @@ func (m *Manager) SubmitToYunxiao(ctx context.Context, req domain.SubmitCodeRevi
 // --- Independent Concurrency Pool ---
 
 func (m *Manager) enqueue(id string) {
-	m.enqueueWithHint(id, "")
+	m.enqueueInternal(id, "", false)
 }
 
 func (m *Manager) enqueueWithHint(id, hint string) {
+	m.enqueueInternal(id, hint, false)
+}
+
+func (m *Manager) enqueueManual(id, hint string) {
+	m.enqueueInternal(id, hint, true)
+}
+
+func (m *Manager) enqueueInternal(id, hint string, manual bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -1338,6 +1420,12 @@ func (m *Manager) enqueueWithHint(id, hint string) {
 	}
 	if hint != "" {
 		m.extraHints[id] = hint
+	}
+	if manual {
+		if m.manualQueued == nil {
+			m.manualQueued = make(map[string]bool)
+		}
+		m.manualQueued[id] = true
 	}
 	if _, running := m.active[id]; running {
 		// Active worker is stopping or running stale revision; re-enqueue automatically once it exits!
@@ -1354,6 +1442,7 @@ func (m *Manager) enqueueWithHint(id, hint string) {
 func (m *Manager) cancelItem(id string) {
 	m.mu.Lock()
 	delete(m.pendingRequeue, id)
+	delete(m.manualQueued, id)
 	if cancel, ok := m.active[id]; ok && cancel != nil {
 		cancel()
 	}
@@ -1449,9 +1538,11 @@ func (m *Manager) runWorker(ctx context.Context, id string, gen uint64) {
 	m.mu.Lock()
 	hint := m.extraHints[id]
 	delete(m.extraHints, id)
+	isManual := m.manualQueued[id]
+	delete(m.manualQueued, id)
 	m.mu.Unlock()
 
-	m.executeReview(ctx, id, gen, hint)
+	m.executeReviewWithMode(ctx, id, gen, hint, isManual)
 }
 
 func isCodeReviewLeaseLostError(err error) bool {
@@ -1466,6 +1557,10 @@ func isCodeReviewLeaseLostError(err error) bool {
 }
 
 func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extraHint string) {
+	m.executeReviewWithMode(ctx, id, gen, extraHint, false)
+}
+
+func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint64, extraHint string, isManualTrigger bool) {
 	item, err := m.store.GetCodeReview(ctx, id)
 	if err != nil || item == nil {
 		return
@@ -1479,6 +1574,12 @@ func (m *Manager) executeReview(ctx context.Context, id string, gen uint64, extr
 	}
 
 	syncCoord := m.activeSyncCoord()
+	if !isManualTrigger && syncCoord != nil {
+		if _, deferToPreferred := shouldDeferToPreferredHost(workCtx, syncCoord); deferToPreferred {
+			// Leave the item in CRStatusQueued without acquiring cr:* lease so the online preferred host picks it up.
+			return
+		}
+	}
 	selfHostID := ""
 	if syncCoord != nil {
 		selfHostID = strings.TrimSpace(syncCoord.SelfHostID())

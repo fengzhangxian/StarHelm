@@ -186,6 +186,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.handoffTask":              true,
 	"mobile.getSyncSpace":             true,
 	"mobile.renameSyncMember":         true,
+	"mobile.setSyncPreferredExecHost": true,
+	"setSyncPreferredExecHost":        true,
 }
 
 // desktopPeerExtraActions defines additional RPC actions permitted ONLY for authorized same-space
@@ -335,13 +337,15 @@ type MobileSyncPeerInfo struct {
 
 // MobileSyncSpaceInfo describes the distributed Sync Space exposed to paired mobile clients.
 type MobileSyncSpaceInfo struct {
-	SpaceID       string                   `json:"spaceId"`
-	GroupEpoch    int                      `json:"groupEpoch"`
-	MailboxKind   string                   `json:"mailboxKind"`
-	RelayURL      string                   `json:"relayUrl,omitempty"`
-	Peers         []MobileSyncPeerInfo     `json:"peers"`
-	Members       []domain.SyncGroupMember `json:"members,omitempty"`
-	MemberAliases map[string]string        `json:"memberAliases,omitempty"`
+	SpaceID                 string                   `json:"spaceId"`
+	GroupEpoch              int                      `json:"groupEpoch"`
+	MailboxKind             string                   `json:"mailboxKind"`
+	RelayURL                string                   `json:"relayUrl,omitempty"`
+	PreferredExecHostID     string                   `json:"preferredExecHostId,omitempty"`
+	PreferredExecHostOnline bool                     `json:"preferredExecHostOnline,omitempty"`
+	Peers                   []MobileSyncPeerInfo     `json:"peers"`
+	Members                 []domain.SyncGroupMember `json:"members,omitempty"`
+	MemberAliases           map[string]string        `json:"memberAliases,omitempty"`
 }
 
 // MobileBootstrapData gives the mobile app everything needed for fast cold-start rendering & dispatch defaults.
@@ -510,6 +514,8 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.handleMobileGetSyncSpace(ctx)
 	case "mobile.renameSyncMember":
 		return m.handleMobileRenameSyncMember(ctx, raw)
+	case "mobile.setSyncPreferredExecHost", "setSyncPreferredExecHost":
+		return m.handleMobileSetSyncPreferredExecHost(ctx, raw)
 	case "mobile.handoffTask":
 		return m.handleMobileHandoffTask(ctx, raw)
 	case "peer.pushHotOps":
@@ -1666,13 +1672,15 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 	}
 
 	return &MobileSyncSpaceInfo{
-		SpaceID:       strings.TrimSpace(st.SpaceID),
-		GroupEpoch:    st.GroupEpoch,
-		MailboxKind:   strings.TrimSpace(st.MailboxKind),
-		RelayURL:      relayURL,
-		Peers:         peers,
-		Members:       membersCopy,
-		MemberAliases: aliasesCopy,
+		SpaceID:                 strings.TrimSpace(st.SpaceID),
+		GroupEpoch:              st.GroupEpoch,
+		MailboxKind:             strings.TrimSpace(st.MailboxKind),
+		RelayURL:                relayURL,
+		PreferredExecHostID:     strings.TrimSpace(st.PreferredExecHostID),
+		PreferredExecHostOnline: st.PreferredExecHostOnline,
+		Peers:                   peers,
+		Members:                 membersCopy,
+		MemberAliases:           aliasesCopy,
 	}
 }
 
@@ -1711,6 +1719,107 @@ func (m *Manager) handleMobileRenameSyncMember(ctx context.Context, raw json.Raw
 	mp["syncSpace"] = m.buildMobileSyncSpace(ctx)
 	resp.Data = mp
 	return resp
+}
+
+type preferredHostSetter interface {
+	SetPreferredExecHost(ctx context.Context, targetHostID string) (*domain.SyncStatus, error)
+}
+
+func (m *Manager) handleMobileSetSyncPreferredExecHost(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	var p struct {
+		HostID string `json:"hostId"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return connectproto.MobileRPCResponse{
+				OK:    false,
+				Code:  "bad_request",
+				Error: "无效的参数格式：" + err.Error(),
+			}
+		}
+	}
+	if coord := m.getSyncCoordinator(); coord != nil {
+		if setter, ok := coord.(preferredHostSetter); ok {
+			st, err := setter.SetPreferredExecHost(ctx, p.HostID)
+			if err != nil {
+				return connectproto.MobileRPCResponse{
+					OK:    false,
+					Code:  "rpc_error",
+					Error: err.Error(),
+				}
+			}
+			if m.store != nil {
+				go func() {
+					pushCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					defer cancel()
+					if pending, pErr := m.store.ListPendingSyncOps(pushCtx, 100); pErr == nil && len(pending) > 0 {
+						m.PushHotOpsToPeers(pushCtx, pending)
+					}
+				}()
+			}
+			if m.emitFn != nil {
+				m.emitFn("state:changed", nil)
+			}
+			syncSpace := m.buildMobileSyncSpace(ctx)
+			prefID := ""
+			prefOnline := false
+			if st != nil {
+				prefID = strings.TrimSpace(st.PreferredExecHostID)
+				prefOnline = st.PreferredExecHostOnline
+			} else if syncSpace != nil {
+				prefID = strings.TrimSpace(syncSpace.PreferredExecHostID)
+				prefOnline = syncSpace.PreferredExecHostOnline
+			}
+			return connectproto.MobileRPCResponse{
+				OK: true,
+				Data: map[string]any{
+					"ok":                      true,
+					"status":                  st,
+					"preferredExecHostId":     prefID,
+					"preferredExecHostOnline": prefOnline,
+					"syncSpace":               syncSpace,
+				},
+			}
+		}
+	}
+	if m.rpcFn != nil {
+		resp := m.forwardDesktopRPC(ctx, "setSyncPreferredExecHost", raw, true)
+		if !resp.OK {
+			return resp
+		}
+		mp, ok := resp.Data.(map[string]any)
+		if !ok || mp == nil {
+			mp = map[string]any{"ok": true}
+		} else {
+			cp := make(map[string]any, len(mp)+4)
+			for k, v := range mp {
+				if k == "snapshot" {
+					continue
+				}
+				cp[k] = v
+			}
+			mp = cp
+		}
+		delete(mp, "snapshot")
+		syncSpace := m.buildMobileSyncSpace(ctx)
+		prefID := ""
+		prefOnline := false
+		if syncSpace != nil {
+			prefID = strings.TrimSpace(syncSpace.PreferredExecHostID)
+			prefOnline = syncSpace.PreferredExecHostOnline
+		}
+		mp["ok"] = true
+		mp["preferredExecHostId"] = prefID
+		mp["preferredExecHostOnline"] = prefOnline
+		mp["syncSpace"] = syncSpace
+		resp.Data = mp
+		return resp
+	}
+	return connectproto.MobileRPCResponse{
+		OK:    false,
+		Code:  "sync_disabled",
+		Error: "当前主机未启用多机同步或暂不支持设置首选执行主机",
+	}
 }
 
 func (m *Manager) resolveTaskIDFromPayload(ctx context.Context, taskID, syncKey string) string {

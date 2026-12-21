@@ -30,6 +30,7 @@ import {
 } from '../crypto/e2ee.ts';
 import type {
   ConnectionSnapshot,
+  MobileSyncSpaceInfo,
   PairedHostRecord,
   QRPairingPayload,
   RouteCandidate,
@@ -1036,6 +1037,20 @@ export class ConnectClient {
       return rpcResp.data as T;
     }
     throw new Error('会话续期失败，请重试');
+  }
+
+  public async setSyncPreferredExecHost(hostId: string): Promise<{
+    ok?: boolean;
+    preferredExecHostId?: string;
+    preferredExecHostOnline?: boolean;
+    syncSpace?: MobileSyncSpaceInfo;
+  }> {
+    return this.call<{
+      ok?: boolean;
+      preferredExecHostId?: string;
+      preferredExecHostOnline?: boolean;
+      syncSpace?: MobileSyncSpaceInfo;
+    }>('setSyncPreferredExecHost', { hostId });
   }
 
   private openWebSocket(sess: ActiveSession): void {

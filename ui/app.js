@@ -4084,7 +4084,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const remoteSig = [
       remoteInfo ? `${remoteInfo.hostId}:${remoteInfo.hostName}:${remoteInfo.peerOnline ? 1 : 0}:${remoteInfo.connectEnabled ? 1 : 0}` : '',
       remoteBadgeInfo ? `${remoteBadgeInfo.kind}:${remoteBadgeInfo.hostId}:${remoteBadgeInfo.hostName}:${remoteBadgeInfo.online ? 1 : 0}:${remoteBadgeInfo.reachable ? 1 : 0}` : '',
-      t.st === 'inbox' ? `${(window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || []).map(h => `${h.hostId}:${h.hostName}:${h.reachable ? 1 : 0}:${h.loadText}`).join(',')}|${getQuickDispatchTargetHost()}` : '',
+      t.st === 'inbox' ? `${(window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || []).map(h => `${h.hostId}:${h.hostName}:${h.reachable ? 1 : 0}:${h.loadText}`).join(',')}|${getQuickDispatchTargetHost()}|${ui.snap?.syncStatus?.preferredExecHostId || ''}` : '',
     ].join('|');
     // Omit liveScreen content (and step/running-summary churn in live terminal view) from structural Focus sig
     // so streaming frames and background milestone steps patch #termScreenBody in-place without tearing down #mainStage!
@@ -4861,7 +4861,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       .map(h => `${h.hostId}:${h.hostName}:${h.online ? 1 : 0}:${h.reachable ? 1 : 0}:${h.loadText}:${(h.readyStations || []).length}:${(h.repoEntries || []).length}`)
       .join(',');
     return [
-      ui.pfBay, ui.pfStrategy, ui.pfTargetHostId || '', hostsSig, (ui.pfOrder || []).join(','), ui.snap?.settings?.defaultWorkspace || '',
+      ui.pfBay, ui.pfStrategy, ui.pfTargetHostId || '', hostsSig, ui.snap?.syncStatus?.preferredExecHostId || '', (ui.pfOrder || []).join(','), ui.snap?.settings?.defaultWorkspace || '',
       ...(ui.snap?.settings?.repos || []).map(r => `${r.path || ''}:${r.isGit ? 1 : 0}`),
       ...(ui.snap?.stations || []).map(s => `${s.id}:${s.ready ? 1 : 0}:${s.ver || ''}:${s.name || ''}:${s.reason || ''}:${(s.availableModels || []).join(',')}:${(s.subAgents || []).map(a => `${a.id}:${a.default ? 1 : 0}:${(a.availableModels || []).join(',')}`).join(';')}`),
       ...(ui.pfOrder || []).map(tid => {
@@ -14509,6 +14509,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>` : '';
       const hasSavedSession = Boolean(t.sessionId || t.orcaResumeCmd || t.orcaSessionId || t.orcaPaneKey);
+      const qPref = window.StarHelmSync?.getPreferredExecHostInfo?.(ui.snap?.syncStatus);
+      const qPrefLower = String(qPref?.hostId || '').trim().toLowerCase();
       const quickHostPickerHtml = qTargetHosts.length >= 2 ? `
         <div class="inbox-quick-host-wrap" title="选择一键派发的目标执行主机">
           <svg class="rhb-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
@@ -14516,7 +14518,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${qTargetHosts.map(h => {
               const val = h.isSelf ? '' : h.hostId;
               const isSel = h.isSelf ? !curQuickHost : (curQuickHost?.hostId === h.hostId);
-              const lbl = h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`;
+              const isPref = Boolean(qPrefLower && String(h.hostId || '').trim().toLowerCase() === qPrefLower);
+              const lbl = (h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`) + (isPref ? ' ★ 优先' : '');
               return `<option value="${esc(val)}"${isSel ? ' selected' : ''}${!h.reachable ? ' disabled' : ''}>${esc(lbl)}</option>`;
             }).join('')}
           </select>
@@ -17255,12 +17258,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const hostRowEl = $('#pfHostRow');
     if (hostRowEl) {
       if (hosts.length >= 2) {
+        const pref = window.StarHelmSync?.getPreferredExecHostInfo?.(ui.snap?.syncStatus);
+        const prefIdLower = String(pref?.hostId || '').trim().toLowerCase();
         hostRowEl.style.display = 'flex';
         hostRowEl.innerHTML = `
           <span class="pf-host-lbl">执行主机</span>
           <div class="pf-host-pills">
             ${hosts.map(h => {
               const isActive = h.isSelf ? !isRemoteHost : (selectedHost?.hostId === h.hostId);
+              const isPref = Boolean(prefIdLower && String(h.hostId || '').trim().toLowerCase() === prefIdLower);
               const dotTone = h.isSelf ? 'ok' : (!h.online ? 'offline' : (h.reachable ? 'ok' : 'amber'));
               const tip = h.isSelf
                 ? `本机执行（${h.hostName} · ${h.loadText}）`
@@ -17269,9 +17275,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                     : (!h.reachable
                         ? `「${h.hostName}」未开启直连，无法远程派发`
                         : `远程派发到「${h.hostName}」执行（当前负载：${h.loadText}）`));
-              return `<button type="button" class="pf-host-pill${isActive ? ' active' : ''}${h.isSelf ? ' is-self' : ''}" data-pf-host="${esc(h.isSelf ? '' : h.hostId)}"${!h.reachable ? ' disabled' : ''} title="${esc(tip)}">
+              return `<button type="button" class="pf-host-pill${isActive ? ' active' : ''}${h.isSelf ? ' is-self' : ''}${isPref ? ' is-preferred' : ''}" data-pf-host="${esc(h.isSelf ? '' : h.hostId)}"${!h.reachable ? ' disabled' : ''} title="${esc(tip)}">
                 <i class="pf-host-dot is-${dotTone}" aria-hidden="true"></i>
                 <span class="pf-host-name">${h.isSelf ? `本机 (${esc(h.hostName)})` : esc(h.hostName)}</span>
+                ${isPref ? '<span class="sync-pref-chip">★ 优先</span>' : ''}
                 <span class="pf-host-load">${esc(h.loadText)}</span>
               </button>`;
             }).join('')}
@@ -38467,17 +38474,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                 if (role === 'mobile' || role === 'mobile_client') return false;
                 return !selfHId || p.hostId.toLowerCase() !== selfHId.toLowerCase();
               }).map(p => ({ hostId: p.hostId, hostName: window.StarHelmSync?.resolveCustomHostName?.(p.hostId, ui.snap, p.hostName) || p.hostName || p.hostId, loadText: p.online ? (p.connectEnabled !== false ? '在线' : '未开直连') : '离线' })) : []);
+          const pref = window.StarHelmSync?.getPreferredExecHostInfo?.(ui.snap?.syncStatus);
+          const prefIdLower = String(pref?.hostId || '').trim().toLowerCase();
           const knownIds = new Set([selfHId.toLowerCase(), ...peerOpts.map(p => String(p.hostId || '').toLowerCase())].filter(Boolean));
           const orphanOpt = curRunHost && !knownIds.has(curRunHost.toLowerCase())
-            ? `<option value="${esc(curRunHost)}" selected>${esc(window.StarHelmSync?.resolveHostNameById?.(curRunHost, ui.snap) || curRunHost)}（历史主机）</option>`
+            ? `<option value="${esc(curRunHost)}" selected>${esc(window.StarHelmSync?.resolveHostNameById?.(curRunHost, ui.snap) || curRunHost)}（历史主机）${prefIdLower && curRunHost.toLowerCase() === prefIdLower ? ' · ★ 优先' : ''}</option>`
             : '';
           return `
         <div class="s-field">
           <label for="autoRunOnHost"><span>执行主机</span></label>
           <select id="autoRunOnHost" class="native-sel">
-            <option value=""${!curRunHost ? ' selected' : ''}>任意在线主机（自动抢占）</option>
-            ${selfHId ? `<option value="${esc(selfHId)}"${curRunHost && curRunHost.toLowerCase() === selfHId.toLowerCase() ? ' selected' : ''}>本机 (${esc(selfHName)})</option>` : ''}
-            ${peerOpts.map(p => `<option value="${esc(p.hostId)}"${curRunHost && curRunHost.toLowerCase() === String(p.hostId).toLowerCase() ? ' selected' : ''}>${esc(p.hostName)}（${esc(p.loadText)}）</option>`).join('')}
+            <option value=""${!curRunHost ? ' selected' : ''}>${pref ? `自动（优先：${esc(pref.displayName)}）` : '自动（任意在线主机）'}</option>
+            ${selfHId ? `<option value="${esc(selfHId)}"${curRunHost && curRunHost.toLowerCase() === selfHId.toLowerCase() ? ' selected' : ''}>本机 (${esc(selfHName)})${prefIdLower && selfHId.toLowerCase() === prefIdLower ? ' · ★ 优先' : ''}</option>` : ''}
+            ${peerOpts.map(p => `<option value="${esc(p.hostId)}"${curRunHost && curRunHost.toLowerCase() === String(p.hostId).toLowerCase() ? ' selected' : ''}>${esc(p.hostName)}（${esc(p.loadText)}）${prefIdLower && String(p.hostId || '').trim().toLowerCase() === prefIdLower ? ' · ★ 优先' : ''}</option>`).join('')}
             ${orphanOpt}
           </select>
         </div>`;
@@ -40020,6 +40029,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ? (ui.pfTargetHostId || '')
             : (tk?.scheduledDispatch?.targetHostId || tk?.targetHostId || getQuickDispatchTargetHost() || ''))
     ).trim();
+    const qpPref = window.StarHelmSync?.getPreferredExecHostInfo?.(ui.snap?.syncStatus);
+    const qpPrefLower = String(qpPref?.hostId || '').trim().toLowerCase();
     const hostRowHtml = hosts.length >= 2 ? `
       <div class="sh-qp-host-row" data-qp-stop="1">
         <label class="sh-qp-host-lbl" for="shQpTargetHost">执行主机</label>
@@ -40027,7 +40038,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${hosts.map(h => {
             const val = h.isSelf ? '' : h.hostId;
             const isSel = h.isSelf ? !preHostId : (preHostId.toLowerCase() === h.hostId.toLowerCase());
-            const lbl = h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`;
+            const isPref = Boolean(qpPrefLower && String(h.hostId || '').trim().toLowerCase() === qpPrefLower);
+            const lbl = (h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`) + (isPref ? ' ★ 优先' : '');
             return `<option value="${esc(val)}"${isSel ? ' selected' : ''}${!h.reachable && !isSel ? ' disabled' : ''}>${esc(lbl)}</option>`;
           }).join('')}
         </select>

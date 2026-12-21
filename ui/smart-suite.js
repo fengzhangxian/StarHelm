@@ -14325,6 +14325,8 @@
   function renderRelHostPickerHTML(selectId, compact = false) {
     const hosts = window.StarHelmSync?.getDispatchTargetHosts?.(C()?.ui?.snap) || [];
     if (hosts.length < 2) return '';
+    const pref = window.StarHelmSync?.getPreferredExecHostInfo?.(C()?.ui?.snap?.syncStatus);
+    const prefIdLower = String(pref?.hostId || '').trim().toLowerCase();
     const saved = String(S.relTargetHostId || '').trim();
     const validSaved = saved && hosts.some(h => !h.isSelf && h.hostId === saved && h.reachable) ? saved : '';
     if (saved && !validSaved) S.relTargetHostId = '';
@@ -14335,7 +14337,8 @@
           ${hosts.map(h => {
             const val = h.isSelf ? '' : h.hostId;
             const isSel = h.isSelf ? !validSaved : (validSaved === h.hostId);
-            const lbl = h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`;
+            const isPref = Boolean(prefIdLower && String(h.hostId || '').trim().toLowerCase() === prefIdLower);
+            const lbl = (h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`) + (isPref ? ' ★ 优先' : '');
             return `<option value="${esc(val)}"${isSel ? ' selected' : ''}${!h.reachable ? ' disabled' : ''}>${esc(lbl)}</option>`;
           }).join('')}
         </select>

@@ -999,6 +999,12 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			if s.isTargetedToOtherHost(rule.RunOnHostID) {
 				continue
 			}
+			if strings.TrimSpace(rule.RunOnHostID) == "" {
+				if _, deferToPreferred := shouldDeferToPreferredHost(ctx, coord); deferToPreferred {
+					hadDeferredDueRule = true
+					continue
+				}
+			}
 			leaseName := fmt.Sprintf("auto:%s:%s", ruleSyncKey, slotKey)
 			_, won, lErr := coord.AcquireLease(ctx, leaseName, rule.ID, 2*time.Minute)
 			if !won || lErr != nil {
@@ -1026,9 +1032,18 @@ func (s *Scheduler) tickAutomations(ctx context.Context, now time.Time) {
 			unlockRule()
 			continue
 		}
-		if s.activeSyncCoord() != nil && s.isTargetedToOtherHost(fresh.RunOnHostID) {
-			unlockRule()
-			continue
+		if coord := s.activeSyncCoord(); coord != nil {
+			if s.isTargetedToOtherHost(fresh.RunOnHostID) {
+				unlockRule()
+				continue
+			}
+			if strings.TrimSpace(fresh.RunOnHostID) == "" {
+				if _, deferToPreferred := shouldDeferToPreferredHost(ctx, coord); deferToPreferred {
+					unlockRule()
+					hadDeferredDueRule = true
+					continue
+				}
+			}
 		}
 		nextRun, nErr := ComputeNextAutomationRun(*fresh, nowUTC)
 		if nErr != nil {

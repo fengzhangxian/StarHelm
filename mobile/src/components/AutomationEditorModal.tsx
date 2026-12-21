@@ -46,6 +46,7 @@ import type {
   AutomationTrigger,
   MobileSpacePeer,
   MobileStationOption,
+  MobileSyncSpaceInfo,
   RepoEntry,
 } from '../types';
 import { formatPeerLoadLabel, resolvePeerHostName } from '../utils/dispatchHelpers';
@@ -59,6 +60,8 @@ export interface AutomationEditorModalProps {
   stations: MobileStationOption[];
   repos: RepoEntry[];
   spacePeers?: MobileSpacePeer[];
+  syncSpace?: MobileSyncSpaceInfo | null;
+  preferredExecHostId?: string;
   memberAliases?: Record<string, string> | null;
   dingTalkSuggestions: string[];
   online: boolean;
@@ -84,6 +87,8 @@ function AutomationEditorModalInner({
   stations,
   repos,
   spacePeers = [],
+  syncSpace = null,
+  preferredExecHostId,
   memberAliases = null,
   dingTalkSuggestions,
   online,
@@ -202,6 +207,26 @@ function AutomationEditorModalInner({
     () => computeAutoSchedulePreview(draft.trigger),
     [draft.trigger],
   );
+
+  const effectivePreferredExecHostId = (
+    preferredExecHostId ||
+    syncSpace?.preferredExecHostId ||
+    ''
+  ).trim();
+  const effectiveAliases = memberAliases || syncSpace?.memberAliases || null;
+  const effectivePeers = useMemo(
+    () => (spacePeers.length > 0 ? spacePeers : syncSpace?.peers || []),
+    [spacePeers, syncSpace?.peers],
+  );
+  const preferredExecHostName = useMemo(() => {
+    if (!effectivePreferredExecHostId) return '';
+    return resolvePeerHostName(
+      effectivePreferredExecHostId,
+      effectivePeers,
+      undefined,
+      effectiveAliases,
+    );
+  }, [effectivePreferredExecHostId, effectivePeers, effectiveAliases]);
 
   const curStation = stations.find(s => s.id === draft.stationId);
   const subAgents = curStation?.subAgents || [];
@@ -1270,7 +1295,7 @@ function AutomationEditorModalInner({
                     </View>
                   </View>
 
-                  {(spacePeers.length > 0 || Boolean(draft.runOnHostId)) && (
+                  {(effectivePeers.length > 0 || Boolean(draft.runOnHostId)) && (
                     <View style={styles.field}>
                       <Text style={[styles.lbl, { color: theme.text3 }]}>执行电脑</Text>
                       <View style={styles.chipWrap}>
@@ -1300,11 +1325,17 @@ function AutomationEditorModalInner({
                               fontWeight: !draft.runOnHostId ? '700' : '500',
                             }}
                           >
-                            任意在线电脑
+                            {preferredExecHostName
+                              ? `自动（优先：${preferredExecHostName}）`
+                              : '任意在线电脑'}
                           </Text>
                         </Pressable>
-                        {spacePeers.map(peer => {
+                        {effectivePeers.map(peer => {
                           const active = draft.runOnHostId === peer.hostId;
+                          const isPreferred =
+                            Boolean(effectivePreferredExecHostId) &&
+                            peer.role !== 'mobile_client' &&
+                            peer.hostId === effectivePreferredExecHostId;
                           const loadText = formatPeerLoadLabel(peer);
                           return (
                             <Pressable
@@ -1338,8 +1369,24 @@ function AutomationEditorModalInner({
                                 }}
                                 numberOfLines={1}
                               >
-                                {resolvePeerHostName(peer.hostId, spacePeers, peer.hostName, memberAliases)}
+                                {resolvePeerHostName(
+                                  peer.hostId,
+                                  effectivePeers,
+                                  peer.hostName,
+                                  effectiveAliases,
+                                )}
                               </Text>
+                              {isPreferred && (
+                                <Text
+                                  style={{
+                                    color: theme.accent,
+                                    fontSize: 10.5,
+                                    fontWeight: '700',
+                                  }}
+                                >
+                                  ★ 优先
+                                </Text>
+                              )}
                               <Text
                                 style={{
                                   color: active ? theme.accent : theme.text3,
@@ -1352,7 +1399,7 @@ function AutomationEditorModalInner({
                           );
                         })}
                         {Boolean(draft.runOnHostId) &&
-                          !spacePeers.some(p => p.hostId === draft.runOnHostId) && (
+                          !effectivePeers.some(p => p.hostId === draft.runOnHostId) && (
                             <Pressable
                               onPress={() => {
                                 Haptics.selectionAsync().catch(() => {});
