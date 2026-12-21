@@ -1741,7 +1741,8 @@ func (s *Syncer) incomingNeedsWriteTx(
 	progressDiff := inc.Progress > 0 && cur.Progress != inc.Progress
 	latestProgDiff := inc.LatestProgress != "" && cur.LatestProgress != inc.LatestProgress &&
 		(!isStaleIncomingProgress(*cur, inc.LatestProgress) || cur.LatestProgress == "")
-	closedCouldReopen := (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || (cur.Status == domain.StatusArchived && cur.ParentBatchID != "" && !parentBatchActive)) && incStatus == domain.StatusInbox
+	isClosedForReopen := cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || (cur.Status == domain.StatusArchived && cur.ParentBatchID != "" && !parentBatchActive)
+	closedCouldReopen := isClosedForReopen && incStatus == domain.StatusInbox
 
 	if !statusDiff && !assigneeDiff && !titleDiff && !descDiff && !startDiff && !dueDiff &&
 		!priorityDiff && !tagsDiff && !progressDiff && !latestProgDiff && !closedCouldReopen {
@@ -1828,7 +1829,7 @@ func (s *Syncer) incomingNeedsWriteTx(
 		}
 	}
 
-	justClosedGrace := (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) &&
+	justClosedGrace := isClosedForReopen &&
 		cur.CompletedAt != nil && now.Sub(*cur.CompletedAt) >= 0 && now.Sub(*cur.CompletedAt) < 30*time.Second &&
 		!isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID)
 	justHandedOffGrace := cur.Status == domain.StatusArchived &&
@@ -2081,6 +2082,7 @@ func (s *Syncer) upsertIncomingDetailedWithCache(ctx context.Context, inc domain
 			}
 			return false
 		}
+		isClosedForReopen := cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || (cur.Status == domain.StatusArchived && cur.ParentBatchID != "" && !parentBatchActive)
 		var closedAt time.Time
 		if cur.CompletedAt != nil && cur.CompletedAt.After(closedAt) {
 			closedAt = *cur.CompletedAt
@@ -2088,7 +2090,7 @@ func (s *Syncer) upsertIncomingDetailedWithCache(ctx context.Context, inc domain
 		if cur.EndedAt != nil && cur.EndedAt.After(closedAt) {
 			closedAt = *cur.EndedAt
 		}
-		if isRemoteGuardSource && (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) {
+		if isRemoteGuardSource && isClosedForReopen {
 			if hlc := clockCache.get(ctx, s.store, taskSyncKey, "lifecycle_bundle"); hlc != "" {
 				if clockTS, ok := parseSyncHLCTime(hlc); ok && clockTS.After(closedAt) {
 					closedAt = clockTS
@@ -2096,7 +2098,7 @@ func (s *Syncer) upsertIncomingDetailedWithCache(ctx context.Context, inc domain
 			}
 		}
 		staleClosedRemote := false
-		if isRemoteGuardSource && (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) && incStatus == domain.StatusInbox {
+		if isRemoteGuardSource && isClosedForReopen && incStatus == domain.StatusInbox {
 			if !remoteModAt.IsZero() && !closedAt.IsZero() && !remoteModAt.After(closedAt.Add(5*time.Second)) {
 				staleClosedRemote = true
 			} else if isDidaIncoming && cur.WritebackStatus != domain.WritebackSucceeded && cur.ParentBatchID == "" {
@@ -2138,7 +2140,7 @@ func (s *Syncer) upsertIncomingDetailedWithCache(ctx context.Context, inc domain
 		// Guard against an in-flight sync race immediately after a task was closed/synced remotely
 		// OR immediately after handing a task off to a colleague (async UpdateRemoteTask + search index lag):
 		// never let a stale pre-mutation snapshot within the grace window overwrite SourceStatus/SourceAssignee or bounce the task back!
-		justClosedGrace := (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled) &&
+		justClosedGrace := isClosedForReopen &&
 			cur.CompletedAt != nil && now.Sub(*cur.CompletedAt) >= 0 && now.Sub(*cur.CompletedAt) < 30*time.Second &&
 			!isExplicitReopenSourceStatus(inc.SourceStatus, inc.SourceStatusID)
 		justHandedOffGrace := cur.Status == domain.StatusArchived &&
@@ -2333,7 +2335,7 @@ func (s *Syncer) upsertIncomingDetailedWithCache(ctx context.Context, inc domain
 				c := endAt
 				cur.CompletedAt = &c
 			}
-		} else if (cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || (cur.Status == domain.StatusArchived && cur.ParentBatchID != "" && !parentBatchActive)) && incStatus == domain.StatusInbox {
+		} else if isClosedForReopen && incStatus == domain.StatusInbox {
 			// Remote source reopened a previously completed/closed task (including batch subtasks & status-only reopens):
 			// automatically return it to StatusInbox and detach ParentBatchID so it re-enters the user's todo list!
 			// Never bounce back a locally-only completed task (WritebackStatus != WritebackSucceeded and no ParentBatchID)

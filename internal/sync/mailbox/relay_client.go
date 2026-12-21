@@ -122,7 +122,7 @@ func (r *RelayMailbox) InitSpace(ctx context.Context, group domain.SyncSpaceGrou
 		return "", 0, err
 	}
 	r.quotaBytes.Store(out.QuotaBytes)
-	return strings.Trim(out.ETag, `"`), out.QuotaBytes, nil
+	return normalizeRelayETag(out.ETag), out.QuotaBytes, nil
 }
 
 func canonicalSyncRequestURI(reqURI string) string {
@@ -287,6 +287,28 @@ func formatRelayIfNoneMatch(etag string) string {
 	return `"` + strings.Trim(s, `"`) + `"`
 }
 
+func formatRelayIfMatch(etag string) string {
+	s := strings.TrimSpace(etag)
+	if s == "" {
+		return ""
+	}
+	if s == "*" {
+		return "*"
+	}
+	if strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+		inner := strings.Trim(strings.TrimSpace(s[2:]), `"`)
+		if inner == "" {
+			return ""
+		}
+		return `W/"` + inner + `"`
+	}
+	inner := strings.Trim(s, `"`)
+	if inner == "" {
+		return ""
+	}
+	return `"` + inner + `"`
+}
+
 func (r *RelayMailbox) ListWithOptions(ctx context.Context, prefix, after, ifNoneMatch string) ([]MailboxObject, string, bool, error) {
 	u := fmt.Sprintf("%s/v1/sync/spaces/%s/objects", r.baseURL, url.PathEscape(r.spaceID))
 	q := url.Values{}
@@ -367,10 +389,10 @@ func (r *RelayMailbox) PutWithOptions(ctx context.Context, key string, data []by
 		"Content-Type": "application/octet-stream",
 	}
 	if checkCAS {
-		if expectedETag == "" {
-			hdrs["If-None-Match"] = "*"
+		if im := formatRelayIfMatch(expectedETag); im != "" {
+			hdrs["If-Match"] = im
 		} else {
-			hdrs["If-Match"] = `"` + strings.Trim(expectedETag, `"`) + `"`
+			hdrs["If-None-Match"] = "*"
 		}
 	}
 	if opts.LeaseTTLSec > 0 {
@@ -386,14 +408,14 @@ func (r *RelayMailbox) PutWithOptions(ctx context.Context, key string, data []by
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return "", r.mapError(resp.StatusCode, raw)
 	}
-	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return normalizeRelayETag(resp.Header.Get("ETag")), nil
 }
 
 func (r *RelayMailbox) Delete(ctx context.Context, key string, expectedETag string) error {
 	var hdrs map[string]string
-	if expectedETag != "" {
+	if im := formatRelayIfMatch(expectedETag); im != "" {
 		hdrs = map[string]string{
-			"If-Match": `"` + strings.Trim(expectedETag, `"`) + `"`,
+			"If-Match": im,
 		}
 	}
 	resp, raw, err := r.doSigned(ctx, http.MethodDelete, r.objectURL(key), nil, hdrs)

@@ -29,6 +29,32 @@
   const getTaskFileCount = t => (Array.isArray(t?.files) && t.files.length) ? t.files.length : (Number(t?.fileCount) || 0);
   const openModal = el => { if (!el) return; if (C()?.openModalLayer) C().openModalLayer(el); else el.classList.add('open'); };
   const closeModal = el => { if (!el) return; if (C()?.closeModalLayer) C().closeModalLayer(el); else el.classList.remove('open'); };
+  function closeSmartModal(idOrEl) {
+    const id = typeof idOrEl === 'string' ? idOrEl : (idOrEl?.id || '');
+    const el = typeof idOrEl === 'string' ? $('#' + id) : idOrEl;
+    if (id === 'taskSplitModal') {
+      closeTaskSplitModal();
+      return;
+    }
+    if (id === 'splitMembersModal') {
+      closeSplitMembersModal();
+      renderTaskSplitModal();
+      return;
+    }
+    if (id === 'quickCaptureModal') {
+      S.qcSeq++;
+      S.qcParsing = false;
+    } else if (id === 'cmdModal') {
+      clearTimeout(S.cmdTimer);
+      S.cmdTimer = 0;
+      S.cmdSeq++;
+      S.cmdLoading = false;
+    } else if (id === 'reviewWorkbenchModal') {
+      S.wbModalTaskId = '';
+      stopWorkbenchLiveTicker();
+    }
+    closeModal(el || (id ? $('#' + id) : null));
+  }
   const safeHttpUrl = url => {
     const s = String(url || '').trim();
     return /^https?:\/\//i.test(s) ? s : '';
@@ -146,6 +172,10 @@
     relLoading: false,
     relRefreshingGit: false,
     relSeq: 0,
+    relGitSeq: 0,
+    relGitInFlight: 0,
+    relInFlight: 0,
+    relSnapshotDirtyDuringGit: false,
     relAnalysis: null,
     relAnalysisTab: 'tech',
     relEditTaskId: '',
@@ -900,6 +930,7 @@
 
   function scheduleGlobalSearch() {
     clearTimeout(S.cmdTimer);
+    S.cmdTimer = 0;
     const q = S.cmdQuery.trim();
     if (!q || (q.length < 2 && !/[\u4e00-\u9fa5]/.test(q))) {
       S.cmdSeq++;
@@ -912,6 +943,7 @@
     S.cmdLoading = true;
     renderEnhancedCmdList();
     S.cmdTimer = setTimeout(async () => {
+      S.cmdTimer = 0;
       try {
         const hits = await callBackend('globalSearch', { query: q, limit: 25 });
         if (S.cmdSeq !== seq) return;
@@ -950,6 +982,7 @@
     }
 
     clearTimeout(S.cmdTimer);
+    S.cmdTimer = 0;
     S.cmdSeq++;
     S.cmdTab = 'all';
     S.cmdQuery = '';
@@ -1057,7 +1090,7 @@
       const aiBtn = $('#smQcAiBtn');
       const subBtn = $('#smQcSubmitBtn');
       if (aiBtn && !aiBtn.dataset.loading) aiBtn.disabled = !hasContent;
-      if (subBtn && !subBtn.dataset.loading) subBtn.disabled = !hasContent;
+      if (subBtn && !subBtn.dataset.loading) subBtn.disabled = !hasContent || S.qcParsing;
     };
     $('#smQcRaw')?.addEventListener('input', syncQcActionState);
     $('#smQcTitle')?.addEventListener('input', syncQcActionState);
@@ -1306,7 +1339,7 @@
           || allTasks.filter(t => t.source === 'local' && t.title === title).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))[0];
 
         S.qcAttachments = [];
-        closeModal($('#quickCaptureModal'));
+        closeSmartModal('quickCaptureModal');
         if (created && core) {
           core.ui.selectedId = created.id;
           core.renderAll();
@@ -7532,10 +7565,7 @@
     // Generic modal close
     const closeBtn = target.closest('[data-sm-close-modal]');
     if (closeBtn) {
-      const mid = closeBtn.dataset.smCloseModal;
-      if (mid === 'taskSplitModal') closeTaskSplitModal();
-      else if (mid === 'splitMembersModal') closeSplitMembersModal();
-      else closeModal($('#' + mid));
+      closeSmartModal(closeBtn.dataset.smCloseModal);
       return;
     }
 
@@ -7649,7 +7679,7 @@
     if (cmdItemBtn) {
       const idx = Number(cmdItemBtn.dataset.smCmdIdx);
       const item = S.cmdItems[idx];
-      closeModal($('#cmdModal'));
+      closeSmartModal('cmdModal');
       if (item?.run) item.run();
       return;
     }
@@ -9519,9 +9549,7 @@
       return;
     }
     if (target.closest('[data-sm-close-wb]')) {
-      closeModal($('#reviewWorkbenchModal'));
-      S.wbModalTaskId = '';
-      stopWorkbenchLiveTicker();
+      closeSmartModal('reviewWorkbenchModal');
       return;
     }
 
@@ -9550,9 +9578,7 @@
             ? await callBackend('reviewRework', { taskId: tid, feedback: fixMsg, stationId: '', lean: true })
             : await callBackend('sendSteer', { taskId: tid, text: fixMsg, lean: true });
           if (res) applyLeanRes(res);
-          closeModal($('#reviewWorkbenchModal'));
-          S.wbModalTaskId = '';
-          stopWorkbenchLiveTicker();
+          closeSmartModal('reviewWorkbenchModal');
           toast('已将流水线报错发给智能体修复');
         } catch (err) { toast('发送失败：' + errMsg(err), 'warn'); }
       }, '发送中…');
@@ -9600,9 +9626,7 @@
             ? await callBackend('reviewRework', { taskId: tid, feedback: msg, stationId: '', lean: true })
             : await callBackend('sendSteer', { taskId: tid, text: msg, lean: true });
           if (res) applyLeanRes(res);
-          closeModal($('#reviewWorkbenchModal'));
-          S.wbModalTaskId = '';
-          stopWorkbenchLiveTicker();
+          closeSmartModal('reviewWorkbenchModal');
           toast('已将该复审项发给智能体修复');
         } catch (err) { toast('发送失败：' + errMsg(err), 'warn'); }
       }, '发送中…');
@@ -10868,7 +10892,7 @@
         e.stopImmediatePropagation();
         const item = S.cmdItems[S.cmdActiveIdx];
         if (!item) return;
-        closeModal(cmdModal);
+        closeSmartModal('cmdModal');
         item.run?.();
         return;
       }
@@ -10885,21 +10909,24 @@
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        closeModal(cmdModal);
+        closeSmartModal('cmdModal');
         return;
       }
     }
 
-    // Quick Capture submit shortcut (Ctrl+Enter or Enter inside single-line input)
+    // Quick Capture submit shortcut (Ctrl+Enter or Enter inside single-line text input)
     const qcModal = $('#quickCaptureModal');
     if (qcModal?.classList.contains('open') && (!topModal || topModal === qcModal)) {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
+        if (S.qcParsing || $('#smQcSubmitBtn')?.disabled) return;
         submitQuickCapture($('#smQcSubmitBtn'));
         return;
       }
-      if (e.key === 'Enter' && e.target?.tagName === 'INPUT') {
+      if (e.key === 'Enter' && e.target?.tagName === 'INPUT'
+        && !['checkbox', 'radio', 'file', 'button', 'submit'].includes(String(e.target.type || '').toLowerCase())) {
         e.preventDefault();
+        if (S.qcParsing || $('#smQcSubmitBtn')?.disabled) return;
         submitQuickCapture($('#smQcSubmitBtn'));
         return;
       }
@@ -10933,7 +10960,7 @@
     }
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       const relModal = e.target?.closest?.('#smRelManifestModal.open, #smRelMarkModal.open, #smRelBatchVerModal.open, #smRelArchiveModal.open, #smRelRollbackModal.open, #smRelPromoteModal.open');
-      if (relModal) {
+      if (relModal && (!topModal || topModal === relModal) && !document.querySelector('#smRelExtractPopover, #smRelMoreMenu, #smRelExecMenu, .sm-rel-pipe-pop')) {
         e.preventDefault();
         relModal.querySelector('.modal-ft .btn.primary:not(:disabled), .modal-ft .btn.danger:not(:disabled)')?.click();
         return;
@@ -11051,16 +11078,17 @@
         renderTaskSplitModal();
         return;
       }
-      const smartModals = ['splitMembersModal', 'inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal', 'quickCaptureModal', 'reviewWorkbenchModal', 'smRelManifestModal', 'smRelContextModal', 'smRelAnalysisModal', 'smRelMarkModal', 'smRelBatchVerModal', 'smRelArchiveModal', 'smRelPromoteModal', 'smRelRollbackModal'];
+      const smartModals = ['splitMembersModal', 'inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'batchCloseModal', 'worktreeCleanModal', 'quickCaptureModal', 'reviewWorkbenchModal', 'onboardingModal', 'smRelManifestModal', 'smRelContextModal', 'smRelAnalysisModal', 'smRelMarkModal', 'smRelBatchVerModal', 'smRelArchiveModal', 'smRelPromoteModal', 'smRelRollbackModal'];
       if (core?.getTopOpenModal) {
         const top = core.getTopOpenModal();
         if (top && smartModals.includes(top.id)) {
           e.preventDefault();
           e.stopImmediatePropagation();
-          if (top.id === 'taskSplitModal') closeTaskSplitModal();
-          else if (top.id === 'splitMembersModal') { closeSplitMembersModal(); renderTaskSplitModal(); }
-          else closeModal(top);
-          if (top.id === 'reviewWorkbenchModal') { S.wbModalTaskId = ''; stopWorkbenchLiveTicker(); }
+          if (top.id === 'onboardingModal') {
+            if (S.obCanClose === true) closeSmartModal('onboardingModal');
+            return;
+          }
+          closeSmartModal(top.id);
           return;
         }
       } else {
@@ -11069,10 +11097,11 @@
           if (m?.classList.contains('open')) {
             e.preventDefault();
             e.stopImmediatePropagation();
-            if (mid === 'taskSplitModal') closeTaskSplitModal();
-            else if (mid === 'splitMembersModal') { closeSplitMembersModal(); renderTaskSplitModal(); }
-            else closeModal(m);
-            if (mid === 'reviewWorkbenchModal') { S.wbModalTaskId = ''; stopWorkbenchLiveTicker(); }
+            if (mid === 'onboardingModal') {
+              if (S.obCanClose === true) closeSmartModal('onboardingModal');
+              return;
+            }
+            closeSmartModal(mid);
             return;
           }
         }
@@ -11491,15 +11520,10 @@
       else el.addEventListener('click', ev => { if (ev.target === el) fn(); });
     };
 
-    ['quickCaptureModal', 'reviewWorkbenchModal', 'inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'splitMembersModal', 'batchCloseModal', 'worktreeCleanModal'].forEach(id => {
-      bindBackdrop(id, () => {
-        if (id === 'taskSplitModal') closeTaskSplitModal();
-        else if (id === 'splitMembersModal') { closeSplitMembersModal(); renderTaskSplitModal(); }
-        else closeModal($('#' + id));
-        if (id === 'reviewWorkbenchModal') { S.wbModalTaskId = ''; stopWorkbenchLiveTicker(); }
-      });
+    ['cmdModal', 'quickCaptureModal', 'reviewWorkbenchModal', 'inlineDiffModal', 'rollbackModal', 'taskSplitModal', 'splitMembersModal', 'batchCloseModal', 'worktreeCleanModal'].forEach(id => {
+      bindBackdrop(id, () => closeSmartModal(id));
     });
-    bindBackdrop('onboardingModal', () => { if (S.obCanClose) closeModal($('#onboardingModal')); });
+    bindBackdrop('onboardingModal', () => { if (S.obCanClose === true) closeSmartModal('onboardingModal'); });
 
     $('#btnActivityBell')?.addEventListener('click', ev => {
       ev.stopPropagation();
@@ -11784,10 +11808,14 @@
     const nextSig = relComputeSnapSig(snap);
     if (nextSig === S.relSnapSig) return;
     S.relSnapSig = nextSig;
+    if (S.relRefreshingGit) {
+      S.relSnapshotDirtyDuringGit = true;
+      return;
+    }
     S.relData = null;
     S.relRenderSig = '';
     const core = C();
-    if (core?.ui?.activePanel === 'releases' && !S.relRefreshingGit) {
+    if (core?.ui?.activePanel === 'releases') {
       clearTimeout(S.relReloadTimer);
       S.relReloadTimer = setTimeout(() => {
         S.relReloadTimer = 0;
@@ -11809,13 +11837,24 @@
   async function loadReleaseCenter(refreshGit = false) {
     clearTimeout(S.relReloadTimer);
     S.relReloadTimer = 0;
-    const seq = ++S.relSeq;
+    const isGit = Boolean(refreshGit);
+    const seq = isGit ? ++S.relGitSeq : ++S.relSeq;
+    const startedGitSeq = S.relGitSeq;
+    S.relInFlight++;
     S.relLoading = true;
-    S.relRefreshingGit = Boolean(refreshGit);
-    if (refreshGit) rerenderReleaseCenterIfOpen(false);
+    if (isGit) {
+      S.relGitInFlight++;
+      S.relRefreshingGit = true;
+      rerenderReleaseCenterIfOpen(false);
+    }
     try {
-      const data = await callBackend('listReleaseCenter', { refreshGit: Boolean(refreshGit) });
-      if (seq !== S.relSeq) return data;
+      const data = await callBackend('listReleaseCenter', { refreshGit: isGit });
+      if (isGit) {
+        if (seq !== S.relGitSeq) return data;
+        S.relSeq++;
+      } else {
+        if (seq !== S.relSeq || startedGitSeq !== S.relGitSeq) return data;
+      }
       S.relData = data || relBuildFallbackView();
       const pool = S.relTab === 'released'
         ? (S.relData.released || [])
@@ -11826,14 +11865,35 @@
       }
       return S.relData;
     } catch (err) {
-      if (seq === S.relSeq && !S.relData) S.relData = relBuildFallbackView();
-      if (refreshGit) toast('刷新 Git 实况失败：' + errMsg(err));
+      const isCurrent = isGit ? (seq === S.relGitSeq) : (seq === S.relSeq && startedGitSeq === S.relGitSeq);
+      if (isCurrent && !S.relData) S.relData = relBuildFallbackView();
+      if (isGit) toast('刷新 Git 实况失败：' + errMsg(err));
       return S.relData;
     } finally {
-      if (seq === S.relSeq) {
-        S.relLoading = false;
-        S.relRefreshingGit = false;
+      S.relInFlight = Math.max(0, S.relInFlight - 1);
+      if (isGit) {
+        S.relGitInFlight = Math.max(0, S.relGitInFlight - 1);
+        S.relRefreshingGit = S.relGitInFlight > 0;
+      }
+      S.relLoading = S.relInFlight > 0;
+      const shouldRender = isGit ? (seq === S.relGitSeq) : (seq === S.relSeq && startedGitSeq === S.relGitSeq);
+      if (shouldRender || (!S.relLoading && !S.relRefreshingGit)) {
         rerenderReleaseCenterIfOpen(false);
+      }
+      if (isGit && !S.relRefreshingGit && S.relSnapshotDirtyDuringGit) {
+        S.relSnapshotDirtyDuringGit = false;
+        if (C()?.ui?.activePanel === 'releases') {
+          clearTimeout(S.relReloadTimer);
+          S.relReloadTimer = setTimeout(() => {
+            S.relReloadTimer = 0;
+            if (C()?.ui?.activePanel === 'releases' && !S.relRefreshingGit) {
+              loadReleaseCenter(false);
+            }
+          }, 220);
+        } else {
+          S.relData = null;
+          S.relRenderSig = '';
+        }
       }
     }
   }
@@ -12645,6 +12705,9 @@
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelManifestModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelManTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-modal-box" data-drop-scope="relmanifest">
           <div class="modal-hd">
@@ -12735,13 +12798,16 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
     if (!$('#smRelContextModal')) {
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelContextModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelCtxTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-analysis-box sm-rel-context-box">
           <div class="modal-hd">
@@ -12764,13 +12830,16 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
     if (!$('#smRelAnalysisModal')) {
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelAnalysisModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelAnaTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-analysis-box">
           <div class="modal-hd">
@@ -12795,13 +12864,16 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
     if (!$('#smRelMarkModal')) {
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelMarkModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelMarkTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-mark-box">
           <div class="modal-hd">
@@ -12835,13 +12907,16 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
     if (!$('#smRelBatchVerModal')) {
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelBatchVerModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelBatchVerTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-mark-box">
           <div class="modal-hd">
@@ -12867,13 +12942,16 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
     if (!$('#smRelPromoteModal')) {
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelPromoteModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelPromoteTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-promote-box">
           <div class="modal-hd">
@@ -12909,18 +12987,21 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
     if (!$('#smRelRollbackModal')) {
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelRollbackModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelRollbackTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-promote-box">
           <div class="modal-hd">
             <div class="sm-rel-promote-hd">
-              <h3>生成生产回滚任务（逆序）</h3>
+              <h3 id="smRelRollbackTitle">生成生产回滚任务（逆序）</h3>
               <span class="sm-rel-pill is-danger" id="smRelRollbackMeta"></span>
             </div>
             <button type="button" class="icon-btn" data-sm-close-modal="smRelRollbackModal" aria-label="关闭">${SM_ICONS.close}</button>
@@ -12946,13 +13027,16 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
     if (!$('#smRelArchiveModal')) {
       const m = document.createElement('div');
       m.className = 'modal-layer';
       m.id = 'smRelArchiveModal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.setAttribute('aria-labelledby', 'smRelArchTitle');
       m.innerHTML = `
         <div class="modal-box sm-rel-analysis-box sm-rel-context-box">
           <div class="modal-hd">
@@ -12988,7 +13072,7 @@
           </div>
         </div>`;
       document.body.appendChild(m);
-      C()?.bindSafeBackdropDismiss?.(m, () => closeModal(m));
+      C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
   }
 

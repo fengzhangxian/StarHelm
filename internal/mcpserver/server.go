@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1107,6 +1109,18 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) any {
 	}
 }
 
+func validateWakeAddr(addr string) bool {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
+		return false
+	}
+	return true
+}
+
 func (s *Server) loadWakeCredentials(forceReload bool) (string, string, bool) {
 	if s.dataRoot == "" {
 		return "", "", false
@@ -1130,7 +1144,7 @@ func (s *Server) loadWakeCredentials(forceReload bool) (string, string, bool) {
 	}
 	addr := strings.TrimSpace(string(addrBytes))
 	token := strings.TrimSpace(string(tokBytes))
-	if !strings.HasPrefix(addr, "127.0.0.1:") || token == "" {
+	if !validateWakeAddr(addr) || token == "" {
 		s.wakeAddr = ""
 		s.wakeToken = ""
 		return "", "", false
@@ -1483,7 +1497,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 						if !okItem || strings.TrimSpace(fmt.Sprint(tm["title"])) != wantTitle {
 							continue
 						}
-						isInbox := strings.EqualFold(strings.TrimSpace(fmt.Sprint(tm["status"])), string(domain.StatusInbox))
+						isInbox := strings.EqualFold(taskMapStatus(tm), string(domain.StatusInbox))
 						candCreated := parseTaskMapTime(tm["createdAt"])
 						candUpdated := parseTaskMapTime(tm["updatedAt"])
 						if best == nil ||
@@ -1554,18 +1568,43 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			return nil, errors.New("taskId 不能为空")
 		}
 		mergedReq := domain.TaskEditRequest{TaskID: strings.TrimSpace(patch.TaskID)}
+		var cur *domain.Task
 		if s.store != nil {
-			if cur, gErr := s.store.GetTask(ctx, mergedReq.TaskID); gErr == nil && cur != nil {
-				mergedReq.Title = cur.Title
-				mergedReq.Description = cur.Description
-				mergedReq.ExtraNotes = cur.ExtraNotes
-				mergedReq.StartAt = cur.StartAt
-				mergedReq.Due = cur.DueAt
-				mergedReq.Priority = cur.Priority
-				mergedReq.Tags = cur.Tags
-				mergedReq.StatusID = cur.SourceStatusID
-				mergedReq.StatusName = cur.SourceStatus
+			var gErr error
+			cur, gErr = s.store.GetTask(ctx, mergedReq.TaskID)
+			if gErr != nil {
+				return nil, gErr
 			}
+			if cur == nil {
+				return nil, errors.New("任务不存在")
+			}
+		} else {
+			if s.rpcCall == nil {
+				return nil, errors.New("store unavailable")
+			}
+			res, ok, rErr := s.rpcCall(ctx, "snapshot", json.RawMessage(`{}`))
+			if !ok {
+				return nil, errors.New("此操作（editTask）需要星舵桌面端（StarHelm.exe）处于运行状态")
+			}
+			if rErr != nil {
+				return nil, rErr
+			}
+			cur = findTaskInSnapshot(res, mergedReq.TaskID)
+			if cur == nil {
+				return nil, errors.New("任务不存在")
+			}
+		}
+		mergedReq.Title = cur.Title
+		mergedReq.Description = cur.Description
+		mergedReq.ExtraNotes = cur.ExtraNotes
+		mergedReq.StartAt = cur.StartAt
+		mergedReq.Due = cur.DueAt
+		mergedReq.Priority = cur.Priority
+		mergedReq.Tags = cur.Tags
+		mergedReq.StatusID = cur.SourceStatusID
+		mergedReq.StatusName = cur.SourceStatus
+		if patch.Description == nil && patch.ExtraNotes == nil {
+			mergedReq.PreserveOmittedBody = true
 		}
 		if patch.Title != nil {
 			mergedReq.Title = strings.TrimSpace(*patch.Title)
@@ -2012,6 +2051,63 @@ func (s *Server) listTasksFallback(ctx context.Context, status, source, search s
 		}
 	}
 	return out, nil
+}
+
+func taskMapStatus(tm map[string]any) string {
+	for _, k := range []string{"st", "status"} {
+		v, ok := tm[k]
+		if !ok || v == nil {
+			continue
+		}
+		if s := strings.TrimSpace(fmt.Sprint(v)); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func findTaskInSnapshot(res any, taskID string) *domain.Task {
+	if res == nil || taskID == "" {
+		return nil
+	}
+	switch v := res.(type) {
+	case domain.Snapshot:
+		for i := range v.Tasks {
+			if v.Tasks[i].ID == taskID {
+				cp := v.Tasks[i]
+				return &cp
+			}
+		}
+		return nil
+	case *domain.Snapshot:
+		if v == nil {
+			return nil
+		}
+		for i := range v.Tasks {
+			if v.Tasks[i].ID == taskID {
+				cp := v.Tasks[i]
+				return &cp
+			}
+		}
+		return nil
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return nil
+	}
+	var snap struct {
+		Tasks []domain.Task `json:"tasks"`
+	}
+	if err := json.Unmarshal(b, &snap); err != nil {
+		return nil
+	}
+	for i := range snap.Tasks {
+		if snap.Tasks[i].ID == taskID {
+			cp := snap.Tasks[i]
+			return &cp
+		}
+	}
+	return nil
 }
 
 func parseTaskMapTime(v any) time.Time {

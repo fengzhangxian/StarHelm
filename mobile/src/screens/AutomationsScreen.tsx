@@ -229,7 +229,7 @@ interface AutomationRunRowItemProps {
   spacePeers: MobileSpacePeer[];
   memberAliases: Record<string, string> | null;
   online: boolean;
-  onDeleteRun?: (id: string) => Promise<void>;
+  onDeleteRun?: (id: string) => void;
   onJumpToTask: (taskId: string) => void;
 }
 
@@ -266,23 +266,10 @@ const AutomationRunRowItem = React.memo(function AutomationRunRowItem({
           </Text>
           {online && onDeleteRun && !isRun && (
             <Pressable
+              accessibilityRole="button"
               accessibilityLabel="删除记录"
               hitSlop={8}
-              onPress={() => {
-                Haptics.selectionAsync().catch(() => {});
-                Alert.alert('删除执行记录', '确定删除这条自动化执行记录吗？', [
-                  { text: '取消', style: 'cancel' },
-                  {
-                    text: '删除',
-                    style: 'destructive',
-                    onPress: () => {
-                      void onDeleteRun(run.id).catch(e => {
-                        Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
-                      });
-                    },
-                  },
-                ]);
-              }}
+              onPress={() => onDeleteRun(run.id)}
             >
               <Ionicons name="trash-outline" size={16} color={theme.text3} />
             </Pressable>
@@ -470,6 +457,15 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
     [runs],
   );
 
+  useEffect(() => {
+    if (runsRuleFilter === 'all') return;
+    const existsInRules = rules.some(r => r.id === runsRuleFilter);
+    const existsInRuns = runs.some(r => r.automationId === runsRuleFilter);
+    if (!existsInRules && !existsInRuns) {
+      setRunsRuleFilter('all');
+    }
+  }, [runsRuleFilter, rules, runs]);
+
   const filteredRuns = useMemo(() => {
     if (runsRuleFilter === 'all') return runs;
     return runs.filter(r => r.automationId === runsRuleFilter);
@@ -499,6 +495,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
   const busyRuleIdRef = useRef<string | null>(null);
   const enablingTplRef = useRef<string | null>(null);
   const clearingRunsRef = useRef(false);
+  const deletingRunIdsRef = useRef<Set<string>>(new Set());
 
   const handleOpenEdit = useCallback((rule: AutomationRule) => {
     Haptics.selectionAsync().catch(() => {});
@@ -567,6 +564,38 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
     [onClearRuns],
   );
 
+  const handleConfirmDeleteRun = useCallback(
+    (runId: string) => {
+      if (!onDeleteRun || deletingRunIdsRef.current.has(runId)) return;
+      deletingRunIdsRef.current.add(runId);
+      void onDeleteRun(runId)
+        .catch(e => {
+          if (!mountedRef.current) return;
+          Alert.alert('删除失败', e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          deletingRunIdsRef.current.delete(runId);
+        });
+    },
+    [onDeleteRun],
+  );
+
+  const handleRequestDeleteRun = useCallback(
+    (runId: string) => {
+      if (!onDeleteRun || deletingRunIdsRef.current.has(runId)) return;
+      Haptics.selectionAsync().catch(() => {});
+      Alert.alert('删除执行记录', '确定删除这条自动化执行记录吗？', [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '删除',
+          style: 'destructive',
+          onPress: () => handleConfirmDeleteRun(runId),
+        },
+      ]);
+    },
+    [onDeleteRun, handleConfirmDeleteRun],
+  );
+
   const renderRuleItem = useCallback(
     ({ item: rule }: { item: AutomationRule }) => (
       <AutomationRuleRowItem
@@ -605,11 +634,11 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
         spacePeers={spacePeers}
         memberAliases={memberAliases}
         online={online}
-        onDeleteRun={onDeleteRun}
+        onDeleteRun={onDeleteRun ? handleRequestDeleteRun : undefined}
         onJumpToTask={onJumpToTask}
       />
     ),
-    [theme, spacePeers, memberAliases, online, onDeleteRun, onJumpToTask],
+    [theme, spacePeers, memberAliases, online, onDeleteRun, handleRequestDeleteRun, onJumpToTask],
   );
 
   const handleEnableTemplate = async (tpl: AutomationTemplate) => {

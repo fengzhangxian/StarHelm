@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
@@ -51,9 +51,23 @@ export function HostSwitcherSheet({
   const [renamingHostId, setRenamingHostId] = useState('');
   const [renameDraft, setRenameDraft] = useState('');
   const [renameSaving, setRenameSaving] = useState(false);
+  const mountedRef = useRef(true);
+  const renameSavingRef = useRef(false);
+  const renameGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      renameGenRef.current += 1;
+      renameSavingRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!visible) {
+      renameGenRef.current += 1;
+      renameSavingRef.current = false;
       setRenamingHostId('');
       setRenameDraft('');
       setRenameSaving(false);
@@ -87,18 +101,27 @@ export function HostSwitcherSheet({
   };
 
   const handleSaveRename = async (hostId: string) => {
-    if (!onRenameMember || renameSaving) return;
+    if (!onRenameMember || renameSavingRef.current) return;
     const nextName = renameDraft.trim().slice(0, 32);
+    const gen = ++renameGenRef.current;
+    renameSavingRef.current = true;
     setRenameSaving(true);
     try {
       await onRenameMember(hostId, nextName);
+      if (!mountedRef.current || renameGenRef.current !== gen) return;
       setRenamingHostId('');
       setRenameDraft('');
     } catch (err) {
+      if (!mountedRef.current || renameGenRef.current !== gen) return;
       const msg = err instanceof Error ? err.message : String(err || '请稍后重试');
       Alert.alert('修改名称失败', msg);
     } finally {
-      setRenameSaving(false);
+      if (renameGenRef.current === gen) {
+        renameSavingRef.current = false;
+        if (mountedRef.current) {
+          setRenameSaving(false);
+        }
+      }
     }
   };
 

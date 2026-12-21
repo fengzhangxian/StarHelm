@@ -40,6 +40,7 @@ type LeaseHandle struct {
 type LeaseHeldError struct {
 	LogicalName string
 	Holder      LeasePayload
+	Cause       error
 }
 
 func (e *LeaseHeldError) Error() string {
@@ -47,7 +48,14 @@ func (e *LeaseHeldError) Error() string {
 	if name == "" {
 		name = e.Holder.OwnerHostID
 	}
+	if name == "" {
+		return fmt.Sprintf("租约 %s 已失效或由其他主机持有", e.LogicalName)
+	}
 	return fmt.Sprintf("租约 %s 当前正由主机 %s 持有", e.LogicalName, name)
+}
+
+func (e *LeaseHeldError) Unwrap() error {
+	return e.Cause
 }
 
 // LeaseManager coordinates encrypted, zero-knowledge leases over any SyncMailbox (CAS or non-CAS).
@@ -267,18 +275,28 @@ func (m *LeaseManager) Renew(ctx context.Context, h *LeaseHandle, ttl time.Durat
 	}
 	var newETag string
 	if m.mb.SupportsCAS() {
+		if strings.TrimSpace(h.ETag) == "" {
+			return &LeaseHeldError{LogicalName: h.LogicalName}
+		}
 		if ext, ok := m.mb.(mailbox.ExtendedMailbox); ok {
 			newETag, err = ext.PutWithOptions(ctx, h.ObjectKey, ct, h.ETag, true, mailbox.PutOptions{LeaseTTLSec: ttlSec})
 		} else {
 			newETag, err = m.mb.PutIfMatch(ctx, h.ObjectKey, ct, h.ETag)
 		}
+		if errors.Is(err, mailbox.ErrPreconditionFailed) {
+			holder, _, ok, _ := m.Inspect(ctx, h.LogicalName)
+			if ok && holder.OwnerHostID != "" {
+				return &LeaseHeldError{LogicalName: h.LogicalName, Holder: holder, Cause: err}
+			}
+			return &LeaseHeldError{LogicalName: h.LogicalName, Cause: err}
+		}
 	} else {
-		// Non-CAS safety: verify we still hold the lease before renewing so we never clobber a new owner (§7.1).
+		// Non-CAS safety: verify we still hold the lease before renewing so we never clobber a new owner or resurrect a deleted/newer-epoch lease (§7.1).
 		cur, _, ok, iErr := m.Inspect(ctx, h.LogicalName)
 		if iErr != nil {
 			return iErr
 		}
-		if ok && cur.ClaimID != updated.ClaimID {
+		if !ok || cur.ClaimID != updated.ClaimID {
 			return &LeaseHeldError{LogicalName: h.LogicalName, Holder: cur}
 		}
 		newETag, err = m.mb.Put(ctx, h.ObjectKey, ct)

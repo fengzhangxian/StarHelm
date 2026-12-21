@@ -264,7 +264,7 @@ type davPropstat struct {
 
 type davProp struct {
 	ResourceType  davResourceType `xml:"resourcetype"`
-	ContentLength int64           `xml:"getcontentlength"`
+	ContentLength string          `xml:"getcontentlength"`
 	ETag          string          `xml:"getetag"`
 	LastModified  string          `xml:"getlastmodified"`
 }
@@ -322,8 +322,10 @@ func (w *WebDAVMailbox) List(ctx context.Context, prefix string) ([]MailboxObjec
 				if ps.Prop.ResourceType.Collection != nil {
 					isDir = true
 				}
-				if ps.Prop.ContentLength > 0 {
-					sz = ps.Prop.ContentLength
+				if rawLen := strings.TrimSpace(ps.Prop.ContentLength); rawLen != "" {
+					if parsed, pErr := strconv.ParseInt(rawLen, 10, 64); pErr == nil && parsed > 0 {
+						sz = parsed
+					}
 				}
 				if e := normalizeWebDAVETag(ps.Prop.ETag); e != "" {
 					etag = e

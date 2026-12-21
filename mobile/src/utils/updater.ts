@@ -584,19 +584,20 @@ export async function downloadAndInstallApk(
   if (!cacheDir) {
     throw new Error('无法访问应用缓存目录');
   }
+  const normCacheDir = cacheDir.endsWith('/') ? cacheDir : `${cacheDir}/`;
 
   // Clean up older cached APKs so storage stays tidy
   try {
-    const entries: string[] = await FileSystem.readDirectoryAsync(cacheDir);
+    const entries: string[] = await FileSystem.readDirectoryAsync(normCacheDir);
     await Promise.all(
       entries
         .filter(name => /^starhelm-update-.*\.apk$/i.test(name))
-        .map(name => FileSystem.deleteAsync(cacheDir + name, { idempotent: true })),
+        .map(name => FileSystem.deleteAsync(normCacheDir + name, { idempotent: true })),
     );
   } catch {}
 
   const safeVer = normalizeVersion(info.latestVersion).replace(/[^0-9A-Za-z._-]/g, '_') || 'latest';
-  const localUri = `${cacheDir}starhelm-update-${safeVer}.apk`;
+  const localUri = `${normCacheDir}starhelm-update-${safeVer}.apk`;
 
   let cancelled = false;
   const cancelCtrl = new AbortController();
@@ -660,6 +661,7 @@ export async function downloadAndInstallApk(
       localUri,
       {},
       (ev: { totalBytesWritten: number; totalBytesExpectedToWrite: number }) => {
+        if (cancelled) return;
         const total = ev.totalBytesExpectedToWrite > 0 ? ev.totalBytesExpectedToWrite : info.assetSize || 0;
         const pct = total > 0 ? Math.min(99, Math.max(0, Math.round((ev.totalBytesWritten / total) * 100))) : 0;
         onProgress({
@@ -738,7 +740,15 @@ export async function downloadAndInstallApk(
     deps?.intentLauncher ??
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     require('expo-intent-launcher');
+  if (cancelled) {
+    await cleanupLocalApk();
+    throw new Error('安装包下载已取消');
+  }
   const contentUri: string = await FileSystem.getContentUriAsync(verifiedUri);
+  if (cancelled) {
+    await cleanupLocalApk();
+    throw new Error('安装包下载已取消');
+  }
   // FLAG_GRANT_READ_URI_PERMISSION (1) | FLAG_ACTIVITY_NEW_TASK (0x10000000 = 268435456)
   await IntentLauncher.startActivityAsync('android.intent.action.VIEW', {
     data: contentUri,
@@ -746,6 +756,7 @@ export async function downloadAndInstallApk(
     type: 'application/vnd.android.package-archive',
   });
 
+  if (cancelled) return;
   onProgress({
     stage: 'done',
     percent: 100,

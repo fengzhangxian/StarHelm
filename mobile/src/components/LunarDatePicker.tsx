@@ -45,21 +45,33 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
   const startYmd = extractYmd(startYmdProp);
   const dueYmd = extractYmd(dueYmdProp);
 
-  const [activeTarget, setActiveTarget] = useState<DatePickerTarget>(enableRange ? initialTarget : 'due');
+  const [rawActiveTarget, setActiveTarget] = useState<DatePickerTarget>(enableRange ? initialTarget : 'due');
+  const activeTarget: DatePickerTarget = enableRange ? rawActiveTarget : 'due';
   const [dpYmMode, setDpYmMode] = useState(false);
 
-  const initialFocus = parseYmdDate(dueYmd) || parseYmdDate(startYmd) || new Date();
+  useEffect(() => {
+    if (!enableRange) {
+      setActiveTarget('due');
+    }
+  }, [enableRange]);
+
+  const activeYmd = enableRange && activeTarget === 'start' ? startYmd : dueYmd;
+  const initialFocus =
+    parseYmdDate(activeYmd) ||
+    parseYmdDate(dueYmd) ||
+    (enableRange ? parseYmdDate(startYmd) : null) ||
+    new Date();
   const [dpYear, setDpYear] = useState(() => initialFocus.getFullYear());
   const [dpMonth, setDpMonth] = useState(() => initialFocus.getMonth());
 
-  // Sync displayed month when external preset date jumps far away
+  // Sync displayed month when active date changes externally
   useEffect(() => {
-    const focus = parseYmdDate(activeTarget === 'start' ? startYmd : dueYmd);
+    const focus = parseYmdDate(activeYmd);
     if (focus) {
       setDpYear(focus.getFullYear());
       setDpMonth(focus.getMonth());
     }
-  }, [startYmd, dueYmd, activeTarget]);
+  }, [activeYmd]);
 
   const todayYmd = formatYmdLocal(new Date());
 
@@ -98,7 +110,7 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
     onSelectComplete?.('due', ymd);
   };
 
-  const focusedYmd = (activeTarget === 'start' ? startYmd : dueYmd) || dueYmd || startYmd || todayYmd;
+  const focusedYmd = activeYmd || dueYmd || (enableRange ? startYmd : '') || todayYmd;
   const focusedDate = parseYmdDate(focusedYmd) || new Date();
   const focusedMeta = getCalendarDayMeta(focusedDate, focusedYmd);
   const hasRange = Boolean(enableRange && startYmd && dueYmd && startYmd < dueYmd);
@@ -149,6 +161,8 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
             </View>
             {startYmd ? (
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="清除开始日期"
                 hitSlop={8}
                 onPress={e => {
                   e.stopPropagation();
@@ -194,6 +208,8 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
             </View>
             {dueYmd ? (
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="清除截止日期"
                 hitSlop={8}
                 onPress={e => {
                   e.stopPropagation();
@@ -210,6 +226,8 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
       {/* Symmetric Month Header */}
       <View style={styles.hd}>
         <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={dpYmMode ? '返回日历视图' : '切换年月选择'}
           style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
           onPress={() => setDpYmMode(v => !v)}
         >
@@ -221,6 +239,8 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
 
         <View style={[styles.navGroup, { backgroundColor: theme.bg, borderColor: theme.border }]}>
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={dpYmMode ? '上一年' : '上个月'}
             style={styles.navBtn}
             hitSlop={6}
             onPress={() => {
@@ -236,6 +256,8 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
             <Ionicons name="chevron-back" size={14} color={theme.text2} />
           </Pressable>
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="回到今天"
             style={styles.todayBtn}
             onPress={() => {
               const now = new Date();
@@ -248,6 +270,8 @@ export const LunarDatePicker = React.memo(function LunarDatePicker({
             <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>今天</Text>
           </Pressable>
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={dpYmMode ? '下一年' : '下个月'}
             style={styles.navBtn}
             hitSlop={6}
             onPress={() => {

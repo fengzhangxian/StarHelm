@@ -101,14 +101,18 @@ func relRunGitStatus(ctx context.Context, dir string, args ...string) (string, b
 }
 
 type relGitHeadCacheEntry struct {
-	branch    string
-	head      string
-	ok        bool
-	headPath  string
-	headMod   time.Time
-	refPath   string
-	refMod    time.Time
-	fetchedAt time.Time
+	branch           string
+	head             string
+	ok               bool
+	headPath         string
+	headMod          time.Time
+	refPath          string
+	refExists        bool
+	refMod           time.Time
+	packedRefsPath   string
+	packedRefsExists bool
+	packedRefsMod    time.Time
+	fetchedAt        time.Time
 }
 
 const (
@@ -170,10 +174,23 @@ func relInvalidateGitHeadCache(dirs ...string) {
 	}
 }
 
-func relResolveGitHeadAndRefPaths(dir, headPath string) (absHead string, branch string, absRef string, ok bool) {
+func relResolveGitCommonDir(gitDir string) string {
+	commonDir := gitDir
+	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if rel := strings.TrimSpace(string(rawCommon)); rel != "" {
+			if !filepath.IsAbs(rel) {
+				rel = filepath.Join(gitDir, filepath.FromSlash(rel))
+			}
+			commonDir = filepath.Clean(rel)
+		}
+	}
+	return commonDir
+}
+
+func relResolveGitHeadAndRefPaths(dir, headPath string) (absHead string, branch string, absRef string, absPackedRefs string, ok bool) {
 	p := strings.TrimSpace(headPath)
 	if p == "" {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)
@@ -181,23 +198,30 @@ func relResolveGitHeadAndRefPaths(dir, headPath string) (absHead string, branch 
 	p = filepath.Clean(p)
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		return p, "", "", false
+		return p, "", "", "", false
 	}
 	line := strings.TrimSpace(string(raw))
 	if line == "" {
-		return p, "", "", false
+		return p, "", "", "", false
 	}
 	if strings.HasPrefix(line, "ref:") {
 		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
 		if ref != "" {
-			refFile := filepath.Join(filepath.Dir(p), filepath.FromSlash(ref))
-			if strings.HasPrefix(ref, "refs/heads/") {
-				return p, strings.TrimPrefix(ref, "refs/heads/"), refFile, true
+			gitDir := filepath.Dir(p)
+			commonDir := relResolveGitCommonDir(gitDir)
+			refBase := commonDir
+			if strings.HasPrefix(ref, "refs/worktree/") || strings.HasPrefix(ref, "refs/bisect/") || strings.HasPrefix(ref, "refs/rewritten/") {
+				refBase = gitDir
 			}
-			return p, ref, refFile, true
+			refFile := filepath.Join(refBase, filepath.FromSlash(ref))
+			packedRefs := filepath.Join(commonDir, "packed-refs")
+			if strings.HasPrefix(ref, "refs/heads/") {
+				return p, strings.TrimPrefix(ref, "refs/heads/"), refFile, packedRefs, true
+			}
+			return p, ref, refFile, packedRefs, true
 		}
 	}
-	return p, "HEAD", "", true
+	return p, "HEAD", "", "", true
 }
 
 func relGitHeadEntryFresh(ent relGitHeadCacheEntry, now time.Time) bool {
@@ -212,7 +236,21 @@ func relGitHeadEntryFresh(ent relGitHeadCacheEntry, now time.Time) bool {
 	}
 	if ent.refPath != "" {
 		st, err := os.Stat(ent.refPath)
-		if err != nil || !st.ModTime().Equal(ent.refMod) {
+		if ent.refExists {
+			if err != nil || !st.ModTime().Equal(ent.refMod) {
+				return false
+			}
+		} else if err == nil || !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	if ent.packedRefsPath != "" {
+		st, err := os.Stat(ent.packedRefsPath)
+		if ent.packedRefsExists {
+			if err != nil || !st.ModTime().Equal(ent.packedRefsMod) {
+				return false
+			}
+		} else if err == nil || !errors.Is(err, os.ErrNotExist) {
 			return false
 		}
 	}
@@ -233,8 +271,9 @@ func relGitBranchAndHead(ctx context.Context, dir string) (string, string, bool)
 		return ent.branch, ent.head, ent.ok
 	}
 
-	var branch, head, absHead, absRef string
-	var headMod, refMod time.Time
+	var branch, head, absHead, absRef, absPackedRefs string
+	var headMod, refMod, packedRefsMod time.Time
+	var refExists, packedRefsExists bool
 	var ok bool
 	// Single git.exe invocation returning both HEAD file path and 8-char short SHA (zero ref-enumeration overhead).
 	if combined, cOK := relRunGitStatus(ctx, cleanDir, "rev-parse", "--git-path", "HEAD", "--short=8", "HEAD"); cOK && combined != "" {
@@ -245,7 +284,7 @@ func relGitBranchAndHead(ctx context.Context, dir string) (string, string, bool)
 			if head != "" {
 				ok = true
 				var brOK bool
-				absHead, branch, absRef, brOK = relResolveGitHeadAndRefPaths(cleanDir, headPath)
+				absHead, branch, absRef, absPackedRefs, brOK = relResolveGitHeadAndRefPaths(cleanDir, headPath)
 				if !brOK {
 					branch, _ = relRunGitStatus(ctx, cleanDir, "rev-parse", "--abbrev-ref", "HEAD")
 				}
@@ -256,10 +295,14 @@ func relGitBranchAndHead(ctx context.Context, dir string) (string, string, bool)
 				}
 				if absRef != "" {
 					if st, err := os.Stat(absRef); err == nil {
+						refExists = true
 						refMod = st.ModTime()
-					} else {
-						// Packed ref: don't bind a nonexistent loose ref path
-						absRef = ""
+					}
+				}
+				if absPackedRefs != "" {
+					if st, err := os.Stat(absPackedRefs); err == nil {
+						packedRefsExists = true
+						packedRefsMod = st.ModTime()
 					}
 				}
 			}
@@ -275,14 +318,18 @@ func relGitBranchAndHead(ctx context.Context, dir string) (string, string, bool)
 	}
 
 	putRelGitHeadCache(cacheKey, relGitHeadCacheEntry{
-		branch:    branch,
-		head:      head,
-		ok:        ok,
-		headPath:  absHead,
-		headMod:   headMod,
-		refPath:   absRef,
-		refMod:    refMod,
-		fetchedAt: time.Now(),
+		branch:           branch,
+		head:             head,
+		ok:               ok,
+		headPath:         absHead,
+		headMod:          headMod,
+		refPath:          absRef,
+		refExists:        refExists,
+		refMod:           refMod,
+		packedRefsPath:   absPackedRefs,
+		packedRefsExists: packedRefsExists,
+		packedRefsMod:    packedRefsMod,
+		fetchedAt:        time.Now(),
 	})
 	return branch, head, ok
 }
@@ -1442,6 +1489,28 @@ func (s *Scheduler) acquireReleaseRefineLease(ctx context.Context, t domain.Task
 	}, true
 }
 
+func preserveReleaseMetadata(dst, cur *domain.ReleaseRecord) {
+	if dst == nil || cur == nil {
+		return
+	}
+	dst.Stage = cur.Stage
+	dst.Batch = cur.Batch
+	dst.Notes = cur.Notes
+	dst.DirectProd = cur.DirectProd
+	dst.ManualEntry = cur.ManualEntry
+	dst.Collaborative = cur.Collaborative
+	dst.Contributor = cur.Contributor
+	dst.CollabCandidateID = cur.CollabCandidateID
+	dst.DeployMode = cur.DeployMode
+	dst.SourceTaskIDs = cur.SourceTaskIDs
+	dst.Blocked = cur.Blocked
+	dst.BlockedReason = cur.BlockedReason
+	dst.BlockOverridden = cur.BlockOverridden
+	dst.StagedAt = cur.StagedAt
+	dst.ReleasedAt = cur.ReleasedAt
+	dst.ReleaseTag = cur.ReleaseTag
+}
+
 func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
 	cleared := false
 	defer func() {
@@ -1471,21 +1540,7 @@ func (s *Scheduler) refineReleaseManifestAsync(taskID string) {
 			}
 			return false, nil
 		}
-		refined.Stage = cur.Release.Stage
-		refined.Batch = cur.Release.Batch
-		refined.Notes = cur.Release.Notes
-		refined.DirectProd = cur.Release.DirectProd
-		refined.ManualEntry = cur.Release.ManualEntry
-		refined.Collaborative = cur.Release.Collaborative
-		refined.Contributor = cur.Release.Contributor
-		refined.CollabCandidateID = cur.Release.CollabCandidateID
-		refined.DeployMode = cur.Release.DeployMode
-		refined.SourceTaskIDs = cur.Release.SourceTaskIDs
-		refined.Blocked = cur.Release.Blocked
-		refined.BlockedReason = cur.Release.BlockedReason
-		refined.StagedAt = cur.Release.StagedAt
-		refined.ReleasedAt = cur.Release.ReleasedAt
-		refined.ReleaseTag = cur.Release.ReleaseTag
+		preserveReleaseMetadata(&refined, cur.Release)
 		copyRec := refined
 		cur.Release = &copyRec
 		cur.UpdatedAt = time.Now().UTC()
@@ -1769,19 +1824,18 @@ func (s *Scheduler) populateAndRefineReleaseManifestWithCtx(ctx context.Context,
 		defer releaseLease()
 	}
 	updated := false
-	_, uErr := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+	baseSaveCtx := ctx
+	if baseSaveCtx == nil {
+		baseSaveCtx = context.Background()
+	}
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(baseSaveCtx), 5*time.Second)
+	defer saveCancel()
+	_, uErr := s.store.UpdateTask(saveCtx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Release == nil || cur.Release.UserEdited {
 			return false, nil
 		}
 		next := extracted
-		next.Stage = cur.Release.Stage
-		next.Batch = cur.Release.Batch
-		next.Notes = cur.Release.Notes
-		next.StagedAt = cur.Release.StagedAt
-		next.ReleasedAt = cur.Release.ReleasedAt
-		next.DirectProd = cur.Release.DirectProd
-		next.Blocked = cur.Release.Blocked
-		next.BlockedReason = cur.Release.BlockedReason
+		preserveReleaseMetadata(&next, cur.Release)
 		next.Refining = shouldRefine
 		next.UpdatedAt = time.Now().UTC()
 		cur.Release = &next

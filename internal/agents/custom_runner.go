@@ -389,6 +389,22 @@ func (s *customAgentSession) startAndRun(initialPrompt string) {
 	s.runTurnLoop(initialPrompt)
 }
 
+func mergePreemptedPrompt(base string, queued []string) string {
+	cur := base
+	for _, item := range queued {
+		nextPrompt := strings.TrimSpace(item)
+		if nextPrompt == "" {
+			continue
+		}
+		if strings.TrimSpace(cur) != "" {
+			cur = cur + "\n\n[补充/纠偏指令]\n" + nextPrompt
+		} else {
+			cur = nextPrompt
+		}
+	}
+	return cur
+}
+
 func (s *customAgentSession) runTurnLoop(prompt string) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
@@ -400,6 +416,11 @@ func (s *customAgentSession) runTurnLoop(prompt string) {
 			s.running = false
 			s.mu.Unlock()
 			return
+		}
+		if s.turnPreempted && len(s.pendingQ) > 0 {
+			curPrompt = mergePreemptedPrompt(curPrompt, s.pendingQ)
+			s.pendingQ = nil
+			s.turnPreempted = false
 		}
 		s.running = true
 		s.history = append(s.history, llmMessage{Role: "user", Content: curPrompt})
@@ -564,6 +585,11 @@ func (s *customAgentSession) executeAgentTurns() (string, error) {
 	turnCtx, turnCancel := context.WithCancel(s.ctx)
 	s.mu.Lock()
 	s.turnCancel = turnCancel
+	if s.turnPreempted && len(s.pendingQ) > 0 && len(s.history) > 0 && s.history[len(s.history)-1].Role == "user" {
+		s.history[len(s.history)-1].Content = mergePreemptedPrompt(s.history[len(s.history)-1].Content, s.pendingQ)
+		s.pendingQ = nil
+		s.turnPreempted = false
+	}
 	alreadyPreempted := s.turnPreempted
 	s.mu.Unlock()
 	if alreadyPreempted {

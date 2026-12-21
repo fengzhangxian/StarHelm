@@ -526,7 +526,8 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   const [exportBusy, setExportBusy] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const exportBusyRef = useRef(false);
+  const exportSeqRef = useRef(0);
+  const activeExportIdRef = useRef(0);
   const mountedRef = useRef(true);
   const previewGenRef = useRef(0);
 
@@ -535,6 +536,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
     return () => {
       mountedRef.current = false;
       previewGenRef.current += 1;
+      activeExportIdRef.current = 0;
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
@@ -544,6 +546,7 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
 
   useEffect(() => {
     previewGenRef.current += 1;
+    activeExportIdRef.current = 0;
     setViewMode('render');
     setRotationDeg(0);
     setResetSignal(0);
@@ -618,8 +621,9 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   );
 
   const handleSave = async () => {
-    if (!payload || exportBusyRef.current) return;
-    exportBusyRef.current = true;
+    if (!payload || activeExportIdRef.current !== 0) return;
+    const opId = ++exportSeqRef.current;
+    activeExportIdRef.current = opId;
     const gen = previewGenRef.current;
     setExportBusy(true);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -635,7 +639,9 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
         Alert.alert('保存失败', msg);
       }
     } finally {
-      exportBusyRef.current = false;
+      if (activeExportIdRef.current === opId) {
+        activeExportIdRef.current = 0;
+      }
       if (mountedRef.current && previewGenRef.current === gen) {
         setExportBusy(false);
       }
@@ -643,8 +649,9 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   };
 
   const handleShare = async () => {
-    if (!payload || exportBusyRef.current) return;
-    exportBusyRef.current = true;
+    if (!payload || activeExportIdRef.current !== 0) return;
+    const opId = ++exportSeqRef.current;
+    activeExportIdRef.current = opId;
     const gen = previewGenRef.current;
     setExportBusy(true);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -654,7 +661,9 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
       if (!mountedRef.current || previewGenRef.current !== gen) return;
       Alert.alert('分享失败', e instanceof Error ? e.message : String(e));
     } finally {
-      exportBusyRef.current = false;
+      if (activeExportIdRef.current === opId) {
+        activeExportIdRef.current = 0;
+      }
       if (mountedRef.current && previewGenRef.current === gen) {
         setExportBusy(false);
       }

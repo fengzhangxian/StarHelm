@@ -1183,7 +1183,7 @@ html[data-mode="light"] .w-cal-bar.is-drag-preview.is-landing-slot {
   background: rgba(47, 111, 228, 0.18);
   border-color: rgba(47, 111, 228, 0.68);
   border-left-color: rgba(47, 111, 228, 0.92);
-  color: rgba(15, 23, 42, 0.84);
+  color: transparent;
 }
 .w-cal-bar.is-drag-preview.p5 {
   background: rgba(229, 83, 75, 0.92);
@@ -1213,6 +1213,24 @@ html[data-mode="light"] .w-cal-bar.is-drag-preview.is-landing-slot {
   background: rgba(76, 141, 255, 0.28);
   border-color: rgba(147, 197, 253, 0.84);
   border-left-color: #93c5fd;
+}
+html[data-mode="light"] .w-cal-bar.is-drag-preview.p5.is-landing-slot {
+  background: rgba(220, 63, 63, 0.16);
+  border-color: rgba(220, 63, 63, 0.72);
+  border-left-color: #dc3f3f;
+  box-shadow: 0 2px 10px rgba(220, 63, 63, 0.18);
+}
+html[data-mode="light"] .w-cal-bar.is-drag-preview.p3.is-landing-slot {
+  background: rgba(199, 129, 12, 0.18);
+  border-color: rgba(199, 129, 12, 0.74);
+  border-left-color: #c7810c;
+  box-shadow: 0 2px 10px rgba(199, 129, 12, 0.18);
+}
+html[data-mode="light"] .w-cal-bar.is-drag-preview.p1.is-landing-slot {
+  background: rgba(47, 111, 228, 0.18);
+  border-color: rgba(47, 111, 228, 0.72);
+  border-left-color: #2f6fe4;
+  box-shadow: 0 2px 10px rgba(47, 111, 228, 0.18);
 }
 .w-cal-bar.is-drag-preview.cont-left {
   border-left: none;
