@@ -50,8 +50,8 @@ const (
 	idlePollInterval        = 45 * time.Second
 	lockedPollInterval      = 120 * time.Second
 	hotSyncPollInterval     = 60 * time.Second
-	profilePublishMinGap    = 150 * time.Second
-	peerOnlineWindow        = 5 * time.Minute
+	profilePublishMinGap    = 90 * time.Second
+	peerOnlineWindow        = 7 * time.Minute
 	groupRefreshMinGap      = 5 * time.Minute
 	migrationCheckMinGap         = 10 * time.Minute
 	fullHostDiscoverInterval     = 90 * time.Second
@@ -2289,16 +2289,52 @@ func (e *Engine) handleWakeEvent(ev mailbox.WakeEvent) {
 		e.mu.Unlock()
 	}
 	selfID := e.SelfHostID()
-	if ev.HostID != selfID && isWakeRelevantKey(ev.Key) {
-		wakeHost := strings.TrimSpace(ev.HostID)
-		if wakeHost == "" && strings.HasPrefix(ev.Key, "hosts/") {
-			if parts := strings.Split(ev.Key, "/"); len(parts) >= 3 {
-				wakeHost = strings.TrimSpace(parts[1])
+	wakeHost := strings.TrimSpace(ev.HostID)
+	if wakeHost == "" && strings.HasPrefix(ev.Key, "hosts/") {
+		if parts := strings.Split(ev.Key, "/"); len(parts) >= 3 {
+			wakeHost = strings.TrimSpace(parts[1])
+		}
+	}
+	if wakeHost != "" && wakeHost == selfID {
+		return
+	}
+	// Any authenticated Relay WS wake event emitted by another host proves that host just
+	// wrote to the space mailbox seconds ago (even for profile.enc heartbeats or leases that
+	// intentionally skip full ops/ syncs). Refresh its in-memory LastHeartbeat/Online immediately
+	// so peers never falsely flap offline while actively connected!
+	if wakeHost != "" && ev.HostID != selfID {
+		now := e.nowFn().UTC()
+		flippedOnline := false
+		needProfileRefresh := false
+		e.mu.Lock()
+		if curPeer, ok := e.peers[wakeHost]; ok {
+			wasOffline := !curPeer.Online
+			if now.After(curPeer.LastHeartbeat) {
+				curPeer.LastHeartbeat = now
 			}
+			curPeer.Online = true
+			e.peers[wakeHost] = curPeer
+			if wasOffline {
+				flippedOnline = true
+				needProfileRefresh = true
+			}
+		} else if strings.HasSuffix(ev.Key, "/profile.enc") {
+			needProfileRefresh = true
 		}
-		if wakeHost != "" && wakeHost == selfID {
-			return
+		e.mu.Unlock()
+		if flippedOnline {
+			e.emitStatus(e.lifecycleCtx())
 		}
+		if needProfileRefresh && strings.HasSuffix(ev.Key, "/profile.enc") {
+			go func() {
+				pCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 6*time.Second)
+				defer cancel()
+				e.RefreshPeerProfiles(pCtx)
+				e.emitStatus(pCtx)
+			}()
+		}
+	}
+	if ev.HostID != selfID && isWakeRelevantKey(ev.Key) {
 		if wakeHost != "" && ev.Key != "group.json" {
 			e.mu.Lock()
 			if e.pendingWakeHosts == nil {
@@ -3827,10 +3863,14 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			snapPrefix := fmt.Sprintf("hosts/%s/snapshots/", hid)
 
 			var snapKeys []string
+			var newestPeerObjTime time.Time
 			if !pr.snapNotMod {
 				for _, o := range pr.snapObjs {
 					if strings.HasPrefix(o.Key, snapPrefix) && len(o.Key) > len(snapPrefix) {
 						snapKeys = append(snapKeys, o.Key)
+						if o.ModTime.After(newestPeerObjTime) {
+							newestPeerObjTime = o.ModTime.UTC()
+						}
 					}
 				}
 			}
@@ -3839,6 +3879,9 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 				for _, o := range pr.opsObjs {
 					if strings.HasPrefix(o.Key, opsPrefix) && len(o.Key) > len(opsPrefix) {
 						opKeys = append(opKeys, o.Key)
+						if o.ModTime.After(newestPeerObjTime) {
+							newestPeerObjTime = o.ModTime.UTC()
+						}
 					}
 				}
 			}
@@ -3850,7 +3893,16 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 				return totalSummary, fatalErr
 			}
 
+			nowTouch := e.nowFn().UTC()
+			if newestPeerObjTime.After(nowTouch) {
+				newestPeerObjTime = nowTouch
+			}
 			e.mu.Lock()
+			if curPeer, ok := e.peers[hid]; ok && !newestPeerObjTime.IsZero() && newestPeerObjTime.After(curPeer.LastHeartbeat) {
+				curPeer.LastHeartbeat = newestPeerObjTime
+				curPeer.Online = nowTouch.Sub(curPeer.LastHeartbeat) <= peerOnlineWindow
+				e.peers[hid] = curPeer
+			}
 			if e.peerSnapETag == nil {
 				e.peerSnapETag = make(map[string]string)
 			}

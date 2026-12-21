@@ -5892,17 +5892,21 @@ input.sh-combo-inp.auto-time-inp.sh-combo-open {
 }
 .toast {
   position: fixed; top: 48px; left: 50%; right: auto; bottom: auto; transform: translateX(-50%); z-index: 1200;
-  max-width: min(380px, calc(100vw - 32px)); overflow: hidden;
-  display: inline-flex; align-items: center; gap: 10px;
-  padding: 8px 14px; border-radius: 9px; background: var(--surf-elev-solid);
+  max-width: min(560px, calc(100vw - 32px)); overflow: hidden;
+  display: inline-flex; align-items: flex-start; gap: 10px;
+  padding: 9px 15px; border-radius: 9px; background: var(--surf-elev-solid);
   border: 1px solid var(--accent-border); color: var(--text-1); font-size: calc(12.5px * var(--font-scale, 1));
-  box-shadow: 0 12px 32px rgba(0,0,0,0.34); white-space: nowrap; pointer-events: none;
+  line-height: 1.5;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.34); white-space: normal; pointer-events: auto;
   animation: toastSlideDown 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.toast-msg { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.toast.has-undo { pointer-events: auto; padding-right: 9px; }
+.toast-msg {
+  min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+  -webkit-user-select: text; user-select: text;
+}
+.toast.has-undo { pointer-events: auto; padding-right: 10px; }
 .toast-undo-btn {
-  height: 22px; padding: 0 9px; border-radius: 5px; flex-shrink: 0;
+  height: 22px; padding: 0 9px; border-radius: 5px; flex-shrink: 0; align-self: center;
   border: 1px solid var(--accent-border); background: var(--accent-soft);
   color: var(--accent-text, var(--accent)); font-size: 11.5px; font-weight: 600;
   cursor: pointer; transition: background 0.12s ease, border-color 0.12s ease, transform 0.1s ease;

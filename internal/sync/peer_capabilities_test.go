@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"starhelm/internal/domain"
+	"starhelm/internal/sync/mailbox"
 )
 
 func TestSyncPeerProfileCapabilitiesReposAndSigChangeRepublish(t *testing.T) {
@@ -235,5 +236,49 @@ func TestMobileConnectEnabledProfilePublish(t *testing.T) {
 	}
 	if peerA.MobileConnectEnabled == nil || !*peerA.MobileConnectEnabled {
 		t.Fatalf("expected full-Connect host to publish MobileConnectEnabled=true, got %v", peerA.MobileConnectEnabled)
+	}
+}
+
+func TestHandleWakeEventProfileRefreshesPeerOnlineImmediately(t *testing.T) {
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	_, engA, _, engB, _ := setupTwoEnginesWithSharedMemoryMailbox(t, nil)
+	engB.nowFn = func() time.Time { return now }
+
+	hostA := engA.SelfHostID()
+	engB.mu.Lock()
+	engB.peers[hostA] = domain.SyncPeerProfile{
+		HostID:        hostA,
+		HostName:      "公司主机",
+		Online:        false,
+		LastHeartbeat: now.Add(-10 * time.Minute),
+	}
+	engB.mu.Unlock()
+
+	// Receiving a Relay WS profile.enc wake event from hostA must flip hostA online immediately
+	// without queuing an unnecessary full ops/ sync wake!
+	engB.handleWakeEvent(mailbox.WakeEvent{
+		Type:   "wake",
+		HostID: hostA,
+		Key:    "hosts/" + hostA + "/profile.enc",
+	})
+
+	engB.mu.RLock()
+	p := engB.peers[hostA]
+	_, queuedOpsWake := engB.pendingWakeHosts[hostA]
+	engB.mu.RUnlock()
+	if !p.Online || !p.LastHeartbeat.Equal(now) {
+		t.Fatalf("expected peer %s immediately online at %v, got online=%v hb=%v", hostA, now, p.Online, p.LastHeartbeat)
+	}
+	if queuedOpsWake {
+		t.Fatalf("expected profile.enc wake NOT to trigger redundant ops/ sync wake")
+	}
+
+	// Verify cadence math: lockedPollInterval (120s) >= profilePublishMinGap (90s) so no heartbeat is skipped,
+	// and worst-case sender + receiver poll (2*180s = 6m) stays strictly below peerOnlineWindow (7m).
+	if lockedPollInterval < profilePublishMinGap {
+		t.Fatalf("lockedPollInterval (%v) < profilePublishMinGap (%v) would skip every other heartbeat", lockedPollInterval, profilePublishMinGap)
+	}
+	if 2*wsConnectedPollInterval >= peerOnlineWindow {
+		t.Fatalf("worst-case 2x wsConnectedPollInterval (%v) must stay below peerOnlineWindow (%v)", 2*wsConnectedPollInterval, peerOnlineWindow)
 	}
 }
