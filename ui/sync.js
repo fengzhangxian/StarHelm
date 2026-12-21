@@ -65,6 +65,7 @@
     remoteLastScreenText: Object.create(null),
     remotePollTaskId: '',
     remotePollTimer: null,
+    remotePollCurrentDelayMs: 0,
     remoteNudgeTimer: null,
     remotePollInFlight: false,
     remotePollInFlightGen: 0,
@@ -2160,8 +2161,10 @@
 
   function getRemotePollIntervalMs(task) {
     if (!task) return 0;
-    if (task.st === 'running' || task.st === 'needs_me') return 1500;
-    if (task.st === 'queued' || task.st === 'paused' || task.st === 'review') return 4000;
+    if (task.st === 'running') return 1500;
+    if (task.st === 'queued') return 4000;
+    if (task.st === 'needs_me') return 10000;
+    if (task.st === 'paused' || task.st === 'review') return 30000;
     return 0;
   }
 
@@ -2170,6 +2173,7 @@
       clearTimeout(S.remotePollTimer);
       S.remotePollTimer = null;
     }
+    S.remotePollCurrentDelayMs = 0;
     if (S.remoteNudgeTimer) {
       clearTimeout(S.remoteNudgeTimer);
       S.remoteNudgeTimer = null;
@@ -2250,9 +2254,12 @@
       clearTimeout(S.remotePollTimer);
       S.remotePollTimer = null;
     }
+    S.remotePollCurrentDelayMs = 0;
     if (!taskId || delayMs <= 0 || isWindowHiddenForRemotePoll()) return;
+    S.remotePollCurrentDelayMs = delayMs;
     S.remotePollTimer = setTimeout(async () => {
       S.remotePollTimer = null;
+      S.remotePollCurrentDelayMs = 0;
       if (S.remotePollGen !== gen || S.remotePollTaskId !== taskId || isWindowHiddenForRemotePoll()) return;
       const core = C();
       const ui = core?.ui;
@@ -2287,6 +2294,7 @@
         clearTimeout(S.remotePollTimer);
         S.remotePollTimer = null;
       }
+      S.remotePollCurrentDelayMs = 0;
       S.remotePollTaskId = task.id;
       return;
     }
@@ -2295,6 +2303,7 @@
         clearTimeout(S.remotePollTimer);
         S.remotePollTimer = null;
       }
+      S.remotePollCurrentDelayMs = 0;
       S.remotePollGen += 1;
       const gen = S.remotePollGen;
       S.remotePollTaskId = task.id;
@@ -2312,7 +2321,24 @@
         clearTimeout(S.remotePollTimer);
         S.remotePollTimer = null;
       }
+      S.remotePollCurrentDelayMs = 0;
       return;
+    }
+    if (S.remotePollTimer && S.remotePollCurrentDelayMs > intervalMs) {
+      clearTimeout(S.remotePollTimer);
+      S.remotePollTimer = null;
+      S.remotePollCurrentDelayMs = 0;
+      if (!S.remotePollInFlight) {
+        S.remotePollGen += 1;
+        const gen = S.remotePollGen;
+        fetchRemoteScreen(task.id, { manual: false }).then(() => {
+          if (S.remotePollGen !== gen || S.remotePollTaskId !== task.id || isWindowHiddenForRemotePoll()) return;
+          const curTask = (C()?.ui?.snap?.tasks || []).find(x => x.id === task.id) || task;
+          const nextMs = getRemotePollIntervalMs(curTask);
+          if (nextMs > 0) scheduleNextRemotePoll(task.id, nextMs, gen);
+        });
+        return;
+      }
     }
     if (!S.remotePollTimer && !S.remotePollInFlight) {
       scheduleNextRemotePoll(task.id, intervalMs, S.remotePollGen);
@@ -2324,6 +2350,7 @@
       clearTimeout(S.remotePollTimer);
       S.remotePollTimer = null;
     }
+    S.remotePollCurrentDelayMs = 0;
     if (!visible || isWindowHiddenForRemotePoll()) {
       return;
     }
@@ -2369,7 +2396,15 @@
       if (!ui || ui.canvasMode !== 'focus' || ui.activePanel !== 'tasks' || ui.selectedId !== taskId) return;
       const latestTask = (ui.snap?.tasks || []).find(x => x.id === taskId);
       if (!latestTask || !getRemoteOwnerInfo(latestTask, ui.snap)) return;
-      fetchRemoteScreen(taskId, { manual: false });
+      const gen = S.remotePollGen;
+      fetchRemoteScreen(taskId, { manual: false }).then(() => {
+        if (S.remotePollGen !== gen || S.remotePollTaskId !== taskId || isWindowHiddenForRemotePoll()) return;
+        if (!S.remotePollTimer && !S.remotePollInFlight) {
+          const curTask = (C()?.ui?.snap?.tasks || []).find(x => x.id === taskId);
+          const nextMs = getRemotePollIntervalMs(curTask);
+          if (nextMs > 0) scheduleNextRemotePoll(taskId, nextMs, gen);
+        }
+      });
     }, Math.max(100, Number(delayMs) || 450));
   }
 
@@ -3380,6 +3415,11 @@
     }
     pruneRemoteScreenCaches(snap);
     renderStatusBar(snap?.syncStatus || S.status);
+    const ui = C()?.ui;
+    if (ui && ui.canvasMode === 'focus' && ui.activePanel === 'tasks' && ui.selectedId && S.remotePollTaskId === ui.selectedId) {
+      const curTask = (snap?.tasks || []).find(x => x.id === ui.selectedId) || null;
+      syncRemoteScreenPolling(curTask, snap);
+    }
   }
 
   function onBackendEvent(payload) {

@@ -248,24 +248,33 @@ func decodeAdminJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty
 	return true
 }
 
+// AdminRequestBreakdown24h categorizes 24-hour relay requests by endpoint family.
+type AdminRequestBreakdown24h struct {
+	SyncList     int64 `json:"syncList"`
+	SyncLease    int64 `json:"syncLease"`
+	SyncObject   int64 `json:"syncObject"`
+	ConnectProxy int64 `json:"connectProxy"`
+}
+
 // AdminOverviewResponse summarizes zero-knowledge relay operational metrics.
 type AdminOverviewResponse struct {
-	SyncEnabled        bool                `json:"syncEnabled"`
-	RegistrationMode   string              `json:"registrationMode"`
-	TotalSpaces        int                 `json:"totalSpaces"`
-	OnlineDesktop      int                 `json:"onlineDesktop"`
-	OnlineMobile       int                 `json:"onlineMobile"`
-	ConnectHostsOnline int                 `json:"connectHostsOnline"`
-	TotalUsedBytes     int64               `json:"totalUsedBytes"`
-	TotalQuotaBytes    int64               `json:"totalQuotaBytes"`
-	Requests24h        int64               `json:"requests24h"`
-	RateLimits24h      int64               `json:"rateLimits24h"`
-	Errors24h          int64               `json:"errors24h"`
-	UptimeSec          int64               `json:"uptimeSec"`
-	ServerTimeMs       int64               `json:"serverTimeMs"`
-	PushSummary        *PushStatusResponse `json:"pushSummary,omitempty"`
-	AuditCount         int                 `json:"auditCount"`
-	RecentAudit        []AdminAuditEntry   `json:"recentAudit,omitempty"`
+	SyncEnabled         bool                      `json:"syncEnabled"`
+	RegistrationMode    string                    `json:"registrationMode"`
+	TotalSpaces         int                       `json:"totalSpaces"`
+	OnlineDesktop       int                       `json:"onlineDesktop"`
+	OnlineMobile        int                       `json:"onlineMobile"`
+	ConnectHostsOnline  int                       `json:"connectHostsOnline"`
+	TotalUsedBytes      int64                     `json:"totalUsedBytes"`
+	TotalQuotaBytes     int64                     `json:"totalQuotaBytes"`
+	Requests24h         int64                     `json:"requests24h"`
+	RateLimits24h       int64                     `json:"rateLimits24h"`
+	Errors24h           int64                     `json:"errors24h"`
+	RequestBreakdown24h *AdminRequestBreakdown24h `json:"requestBreakdown24h,omitempty"`
+	UptimeSec           int64                     `json:"uptimeSec"`
+	ServerTimeMs        int64                     `json:"serverTimeMs"`
+	PushSummary         *PushStatusResponse       `json:"pushSummary,omitempty"`
+	AuditCount          int                       `json:"auditCount"`
+	RecentAudit         []AdminAuditEntry         `json:"recentAudit,omitempty"`
 }
 
 // canonicalAdminPath strips any reverse-proxy subpath prefix before "/admin"
@@ -674,28 +683,36 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request, p *
 	}
 	now := s.nowFn()
 	pushSt := s.push.Status()
+	connectReqs := s.connectReqs.Sum(now)
+	breakdown := &AdminRequestBreakdown24h{
+		ConnectProxy: connectReqs,
+	}
 	resp := AdminOverviewResponse{
-		SyncEnabled:        s.syncStore != nil,
-		RegistrationMode:   RegistrationModeInviteOnly,
-		ConnectHostsOnline: s.HostsOnline(),
-		Requests24h:        s.connectReqs.Sum(now),
-		RateLimits24h:      s.connectRateLimits.Sum(now),
-		Errors24h:          s.connectErrors.Sum(now),
-		UptimeSec:          int64(now.Sub(s.startedAt).Seconds()),
-		ServerTimeMs:       now.UnixMilli(),
-		PushSummary:        &pushSt,
-		AuditCount:         s.adminAuth.AuditCount(),
+		SyncEnabled:         s.syncStore != nil,
+		RegistrationMode:    RegistrationModeInviteOnly,
+		ConnectHostsOnline:  s.HostsOnline(),
+		Requests24h:         connectReqs,
+		RateLimits24h:       s.connectRateLimits.Sum(now),
+		Errors24h:           s.connectErrors.Sum(now),
+		RequestBreakdown24h: breakdown,
+		UptimeSec:           int64(now.Sub(s.startedAt).Seconds()),
+		ServerTimeMs:        now.UnixMilli(),
+		PushSummary:         &pushSt,
+		AuditCount:          s.adminAuth.AuditCount(),
 	}
 	if p.HasPerm(PermAuditRead) {
 		resp.RecentAudit = s.adminAuth.ListAudit("", "", "", 8)
 	}
 	if s.syncStore != nil {
-		summaries, regMode, reqs, rl, errs := s.syncStore.AdminOverviewSnapshot()
+		summaries, regMode, reqs, rl, errs, syncBreakdown := s.syncStore.AdminOverviewSnapshot()
 		resp.RegistrationMode = regMode
 		resp.TotalSpaces = len(summaries)
 		resp.Requests24h += reqs
 		resp.RateLimits24h += rl
 		resp.Errors24h += errs
+		breakdown.SyncList = syncBreakdown.SyncList
+		breakdown.SyncLease = syncBreakdown.SyncLease
+		breakdown.SyncObject = syncBreakdown.SyncObject
 		for _, sp := range summaries {
 			resp.OnlineDesktop += sp.OnlineDesktop
 			resp.OnlineMobile += sp.OnlineMobile
@@ -1639,7 +1656,7 @@ func (st *syncStore) SweepSpaceExpiredLeases(spaceID string) (int, error) {
 	return st.sweepSpaceLeasesLocked(e, nowMs), nil
 }
 
-func (st *syncStore) AdminOverviewSnapshot() (spaces []SyncSpaceAdminSummary, regMode string, reqs24h, rateLimits24h, errors24h int64) {
+func (st *syncStore) AdminOverviewSnapshot() (spaces []SyncSpaceAdminSummary, regMode string, reqs24h, rateLimits24h, errors24h int64, breakdown AdminRequestBreakdown24h) {
 	now := st.nowFn().UTC()
 	st.mu.RLock()
 	regMode = st.registrationMode
@@ -1656,7 +1673,12 @@ func (st *syncStore) AdminOverviewSnapshot() (spaces []SyncSpaceAdminSummary, re
 	for _, e := range entries {
 		spaces = append(spaces, st.summarizeSpace(e, now))
 	}
-	return spaces, regMode, st.globalReqs.Sum(now), st.globalRateLimits.Sum(now), st.globalErrors.Sum(now)
+	breakdown = AdminRequestBreakdown24h{
+		SyncList:   st.globalListReqs.Sum(now),
+		SyncLease:  st.globalLeaseReqs.Sum(now),
+		SyncObject: st.globalObjectReqs.Sum(now),
+	}
+	return spaces, regMode, st.globalReqs.Sum(now), st.globalRateLimits.Sum(now), st.globalErrors.Sum(now), breakdown
 }
 
 func (st *syncStore) UpdateSpaceAdmin(spaceID string, remark *string, quotaBytes *int64, frozen *bool) (SyncSpaceAdminSummary, error) {

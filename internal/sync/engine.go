@@ -44,14 +44,14 @@ const (
 	archivalBlobRetentionAge = 7 * 24 * time.Hour
 	uploadDebounceWindow    = 1200 * time.Millisecond
 	activePollInterval      = 10 * time.Second
-	wsConnectedPollInterval = 60 * time.Second
+	wsConnectedPollInterval = 180 * time.Second
 	webdavActivePoll        = 20 * time.Second
 	idlePollInterval        = 45 * time.Second
 	lockedPollInterval      = 120 * time.Second
 	hotSyncPollInterval     = 60 * time.Second
-	profilePublishMinGap    = 90 * time.Second
-	peerOnlineWindow        = 4 * time.Minute
-	groupRefreshMinGap      = 60 * time.Second
+	profilePublishMinGap    = 150 * time.Second
+	peerOnlineWindow        = 5 * time.Minute
+	groupRefreshMinGap      = 5 * time.Minute
 	migrationCheckMinGap         = 10 * time.Minute
 	fullHostDiscoverInterval     = 90 * time.Second
 	maxOpsPerSnapshotPart        = 1500
@@ -262,6 +262,8 @@ type Engine struct {
 	hostsListETag          string
 	peerOpsETag            map[string]string
 	peerSnapETag           map[string]string
+	pendingWakeHosts       map[string]bool
+	pendingWakeSnapshots   map[string]bool
 	lastFullHostDiscover   time.Time
 	groupJustChanged       bool
 	heldLeases             map[string]*LeaseHandle
@@ -319,6 +321,7 @@ type Engine struct {
 	wakeUploadCh  chan struct{}
 	wakeSyncCh    chan struct{}
 	restartWakeCh chan struct{}
+	pollResetCh   chan struct{}
 	lifeCtx       context.Context
 	lifeCancel    context.CancelFunc
 	wsCancel      context.CancelFunc
@@ -356,6 +359,8 @@ func NewEngine(opts EngineOptions) *Engine {
 		peerProfileHTTPETags:   make(map[string]string),
 		peerOpsETag:            make(map[string]string),
 		peerSnapETag:           make(map[string]string),
+		pendingWakeHosts:       make(map[string]bool),
+		pendingWakeSnapshots:   make(map[string]bool),
 		heldLeases:             make(map[string]*LeaseHandle),
 		remoteLeaseHolders:     make(map[string]cachedRemoteLease),
 		uploadedBlobs:          make(map[string]bool),
@@ -366,6 +371,7 @@ func NewEngine(opts EngineOptions) *Engine {
 		wakeUploadCh:      make(chan struct{}, 1),
 		wakeSyncCh:        make(chan struct{}, 1),
 		restartWakeCh:     make(chan struct{}, 1),
+		pollResetCh:       make(chan struct{}, 1),
 		lifeCtx:           lifeCtx,
 		lifeCancel:        lifeCancel,
 	}
@@ -2222,6 +2228,44 @@ func isWakeRelevantKey(key string) bool {
 	return true
 }
 
+func (e *Engine) handleWakeEvent(ev mailbox.WakeEvent) {
+	if ev.Key == "group.json" {
+		e.mu.Lock()
+		e.groupCheckNeeded = true
+		e.mu.Unlock()
+	}
+	selfID := e.SelfHostID()
+	if ev.HostID != selfID && isWakeRelevantKey(ev.Key) {
+		wakeHost := strings.TrimSpace(ev.HostID)
+		if wakeHost == "" && strings.HasPrefix(ev.Key, "hosts/") {
+			if parts := strings.Split(ev.Key, "/"); len(parts) >= 3 {
+				wakeHost = strings.TrimSpace(parts[1])
+			}
+		}
+		if wakeHost != "" && wakeHost == selfID {
+			return
+		}
+		if wakeHost != "" && ev.Key != "group.json" {
+			e.mu.Lock()
+			if e.pendingWakeHosts == nil {
+				e.pendingWakeHosts = make(map[string]bool)
+			}
+			e.pendingWakeHosts[wakeHost] = true
+			if strings.Contains(ev.Key, "/snapshots/") {
+				if e.pendingWakeSnapshots == nil {
+					e.pendingWakeSnapshots = make(map[string]bool)
+				}
+				e.pendingWakeSnapshots[wakeHost] = true
+			}
+			e.mu.Unlock()
+		}
+		select {
+		case e.wakeSyncCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // RunLoop executes the background debounced uploader, adaptive poller, Relay WS wake listener,
 // periodic compaction, and 7-day orphan blob GC until ctx is canceled.
 func (e *Engine) RunLoop(ctx context.Context) {
@@ -2341,6 +2385,7 @@ func (e *Engine) RunLoop(ctx context.Context) {
 				connectedAt := time.Now()
 				_ = rm.WatchWakeWithStatus(wsCtx, func(up bool) {
 					e.mu.Lock()
+					prevUp := e.wsConnected
 					e.wsConnected = up
 					if up {
 						e.groupCheckNeeded = true
@@ -2352,18 +2397,14 @@ func (e *Engine) RunLoop(ctx context.Context) {
 						default:
 						}
 					}
-				}, func(ev mailbox.WakeEvent) {
-					if ev.Key == "group.json" {
-						e.mu.Lock()
-						e.groupCheckNeeded = true
-						e.mu.Unlock()
-					}
-					if ev.HostID != e.SelfHostID() && isWakeRelevantKey(ev.Key) {
+					if up != prevUp {
 						select {
-						case e.wakeSyncCh <- struct{}{}:
+						case e.pollResetCh <- struct{}{}:
 						default:
 						}
 					}
+				}, func(ev mailbox.WakeEvent) {
+					e.handleWakeEvent(ev)
 				})
 				if time.Since(connectedAt) >= 30*time.Second {
 					backoff = 2 * time.Second
@@ -2431,6 +2472,15 @@ func (e *Engine) RunLoop(ctx context.Context) {
 
 		case <-e.restartWakeCh:
 			startWSIfRelay()
+
+		case <-e.pollResetCh:
+			if !pollTimer.Stop() {
+				select {
+				case <-pollTimer.C:
+				default:
+				}
+			}
+			pollTimer.Reset(e.currentPollInterval())
 
 		case <-pollTimer.C:
 			if e.IsEnabled() {
@@ -2732,7 +2782,7 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	}
 
 	// 1. Refresh group.json and handle key rotations if another desktop_admin rotated epoch.
-	// Skip redundant HTTP round-trip when Relay WS is connected, group is cached, and <60s elapsed without group.json wake.
+	// Skip redundant HTTP round-trip when Relay WS is connected, group is cached, and <5m elapsed without group.json wake.
 	e.mu.RLock()
 	skipGroup := e.wsConnected && e.group != nil && e.groupETag != "" && !e.groupCheckNeeded && !e.lastGroupCheckAt.IsZero() && e.nowFn().Sub(e.lastGroupCheckAt) < groupRefreshMinGap
 	e.mu.RUnlock()
@@ -3204,6 +3254,8 @@ func (e *Engine) resetHostListCachesLocked() {
 	e.hostsListETag = ""
 	e.peerOpsETag = make(map[string]string)
 	e.peerSnapETag = make(map[string]string)
+	e.pendingWakeHosts = make(map[string]bool)
+	e.pendingWakeSnapshots = make(map[string]bool)
 	e.lastFullHostDiscover = time.Time{}
 	e.groupJustChanged = true
 }
@@ -3495,7 +3547,7 @@ func deleteKeysParallel(ctx context.Context, mb mailbox.SyncMailbox, keys []stri
 
 func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSummary, error) {
 	var totalSummary store.RemoteSyncChangeSummary
-	e.mu.RLock()
+	e.mu.Lock()
 	mb := e.mb
 	meta := *e.meta
 	sub := e.subkeys
@@ -3503,6 +3555,15 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 	prevListETag := e.hostsListETag
 	lastFullDiscover := e.lastFullHostDiscover
 	groupJustChanged := e.groupJustChanged
+	wsConnected := e.wsConnected
+	wokenPeersMap := e.pendingWakeHosts
+	wokenSnaps := e.pendingWakeSnapshots
+	if len(wokenPeersMap) > 0 {
+		e.pendingWakeHosts = make(map[string]bool)
+	}
+	if len(wokenSnaps) > 0 {
+		e.pendingWakeSnapshots = make(map[string]bool)
+	}
 	var knownPeers []string
 	peerIsMobile := map[string]bool{}
 	seenPeer := map[string]bool{}
@@ -3525,12 +3586,35 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			knownPeers = append(knownPeers, hid)
 		}
 	}
-	e.mu.RUnlock()
+	e.mu.Unlock()
 	sort.Strings(knownPeers)
+
+	var wokenPeers []string
+	for hid := range wokenPeersMap {
+		hid = strings.TrimSpace(hid)
+		if hid != "" && hid != selfHostID {
+			wokenPeers = append(wokenPeers, hid)
+		}
+	}
+	sort.Strings(wokenPeers)
 
 	il, hasIL := mb.(mailbox.IncrementalLister)
 	now := e.nowFn()
-	if hasIL && len(knownPeers) > 0 && !lastFullDiscover.IsZero() && now.Sub(lastFullDiscover) < fullHostDiscoverInterval && !groupJustChanged {
+	// Wave-42:
+	// Case A (Targeted WS-Wake Fast Path): list ONLY the woken peer(s)' ops/ (plus snapshots/ only when
+	// woken for snapshots or when cursor.LastChunk is empty) for <350ms latency with 1 HTTP request.
+	// Case B (WS-Connected Periodic Fallback Poll): when wsConnected && len(wokenPeers) == 0, fall straight
+	// through to the single ListWithOptions("hosts/", "", prevListETag) request (0-byte 304 when idle).
+	// Case C (WS-Disconnected Incremental Per-Peer Poll): preserve parallel per-peer ?after= listing within
+	// fullHostDiscoverInterval when WS is disconnected.
+	targetedWake := hasIL && len(wokenPeers) > 0 && !groupJustChanged && !lastFullDiscover.IsZero()
+	legacyPerPeer := hasIL && !targetedWake && !wsConnected && len(knownPeers) > 0 && !lastFullDiscover.IsZero() && now.Sub(lastFullDiscover) < fullHostDiscoverInterval && !groupJustChanged
+
+	if targetedWake || legacyPerPeer {
+		targetPeers := knownPeers
+		if targetedWake {
+			targetPeers = wokenPeers
+		}
 		type peerListTaskResult struct {
 			hid           string
 			cursor        *domain.SyncCursor
@@ -3543,9 +3627,9 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			snapNotMod    bool
 			err           error
 		}
-		peerResults := make([]peerListTaskResult, len(knownPeers))
+		peerResults := make([]peerListTaskResult, len(targetPeers))
 		const maxPeerListWorkers = 6
-		workers := len(knownPeers)
+		workers := len(targetPeers)
 		if workers > maxPeerListWorkers {
 			workers = maxPeerListWorkers
 		}
@@ -3553,7 +3637,7 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 		defer listCancel()
 
 		runPeerList := func(idx int) {
-			hid := knownPeers[idx]
+			hid := targetPeers[idx]
 			res := peerListTaskResult{hid: hid, snapNotMod: true}
 			cursor, _ := e.store.GetSyncCursor(listCtx, hid)
 			if cursor == nil {
@@ -3584,7 +3668,8 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			res.newOpsETag = newOpsETag
 			res.opsNotMod = opsNotMod
 
-			if !peerIsMobile[hid] {
+			shouldListSnaps := !peerIsMobile[hid] && (!targetedWake || wokenSnaps[hid] || cursor.LastChunk == "")
+			if shouldListSnaps {
 				snapPrefix := fmt.Sprintf("hosts/%s/snapshots/", hid)
 				snapObjs, newSnapETag, snapNotMod, sErr := il.ListWithOptions(listCtx, snapPrefix, "", prevSnapETag)
 				if sErr != nil {
@@ -3601,15 +3686,15 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 		}
 
 		if workers <= 1 {
-			for i := range knownPeers {
+			for i := range targetPeers {
 				runPeerList(i)
 				if peerResults[i].err != nil {
 					break
 				}
 			}
 		} else {
-			jobs := make(chan int, len(knownPeers))
-			for i := range knownPeers {
+			jobs := make(chan int, len(targetPeers))
+			for i := range targetPeers {
 				jobs <- i
 			}
 			close(jobs)
@@ -3709,9 +3794,14 @@ func (e *Engine) pullRemoteHosts(ctx context.Context) (store.RemoteSyncChangeSum
 			return totalSummary, err
 		}
 		if notModified {
+			nowPeer := e.nowFn()
 			e.mu.Lock()
-			e.lastFullHostDiscover = e.nowFn()
+			e.lastFullHostDiscover = nowPeer
 			e.groupJustChanged = false
+			for hid, curPeer := range e.peers {
+				curPeer.Online = nowPeer.Sub(curPeer.LastHeartbeat) <= peerOnlineWindow
+				e.peers[hid] = curPeer
+			}
 			e.mu.Unlock()
 			return totalSummary, nil
 		}
@@ -5443,31 +5533,96 @@ type cachedRemoteLease struct {
 }
 
 func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, ttl time.Duration) (*domain.SyncLeaseToken, bool, error) {
+	isWorkerLease := strings.HasPrefix(logicalName, "worker:")
 	e.mu.RLock()
 	if !e.enabled || e.leases == nil {
 		e.mu.RUnlock()
 		return nil, true, nil
 	}
 	lm := e.leases
+	selfHostID := e.hostID
 	cached, hasCached := e.remoteLeaseHolders[logicalName]
+	var heldCopy LeaseHandle
+	hasHeld := false
+	if isWorkerLease {
+		if h := e.heldLeases[logicalName]; h != nil {
+			heldCopy = *h
+			hasHeld = true
+		}
+	}
 	e.mu.RUnlock()
 
 	now := e.nowFn()
-	if hasCached && now.Before(cached.recheckAt) && cached.holder.ExpiresAtMs > now.UTC().UnixMilli() {
+	nowMs := now.UTC().UnixMilli()
+	if hasCached && now.Before(cached.recheckAt) && cached.holder.ExpiresAtMs > nowMs {
 		return nil, false, &LeaseHeldError{LogicalName: logicalName, Holder: cached.holder}
+	}
+
+	// Wave-42: Worker lease local short-circuit (0 HTTP) & direct If-Match renew fast path (1 PUT).
+	if isWorkerLease && hasHeld && heldCopy.Payload.OwnerHostID == selfHostID && heldCopy.Payload.ExpiresAtMs > nowMs {
+		effectiveTTL := ttl
+		if effectiveTTL <= 0 {
+			effectiveTTL = 90 * time.Second
+		}
+		renewMargin := 30 * time.Second
+		if effectiveTTL/4 < renewMargin {
+			renewMargin = effectiveTTL / 4
+		}
+		if heldCopy.Payload.ExpiresAtMs > nowMs+renewMargin.Milliseconds() {
+			return &domain.SyncLeaseToken{
+				LogicalName: heldCopy.LogicalName,
+				ObjectKey:   heldCopy.ObjectKey,
+				ETag:        heldCopy.ETag,
+				ClaimID:     heldCopy.Payload.ClaimID,
+				OwnerHostID: heldCopy.Payload.OwnerHostID,
+				ExpiresAtMs: heldCopy.Payload.ExpiresAtMs,
+			}, true, nil
+		}
+		if rErr := lm.Renew(ctx, &heldCopy, ttl); rErr == nil {
+			updated := heldCopy
+			e.mu.Lock()
+			if e.heldLeases == nil {
+				e.heldLeases = make(map[string]*LeaseHandle)
+			}
+			e.heldLeases[logicalName] = &updated
+			delete(e.remoteLeaseHolders, logicalName)
+			e.mu.Unlock()
+			return &domain.SyncLeaseToken{
+				LogicalName: updated.LogicalName,
+				ObjectKey:   updated.ObjectKey,
+				ETag:        updated.ETag,
+				ClaimID:     updated.Payload.ClaimID,
+				OwnerHostID: updated.Payload.OwnerHostID,
+				ExpiresAtMs: updated.Payload.ExpiresAtMs,
+			}, true, nil
+		}
+		// Renew failed (e.g., 412 conflict or expired): fall through cleanly to full lm.Acquire.
 	}
 
 	h, err := lm.Acquire(ctx, logicalName, runID, ttl)
 	if err != nil {
 		var held *LeaseHeldError
 		if errors.As(err, &held) {
-			if strings.HasPrefix(logicalName, "worker:") && held.Holder.ExpiresAtMs > now.UTC().UnixMilli() {
+			if isWorkerLease && held.Holder.ExpiresAtMs > nowMs {
 				recheck := time.UnixMilli(held.Holder.ExpiresAtMs)
-				capAt := now.Add(45 * time.Second)
+				var capAt time.Time
+				if logicalName == "worker:dingtalk_intake" {
+					// Preserve fast standby takeover for early-releasable intake lease.
+					capAt = now.Add(45 * time.Second)
+				} else {
+					maxCap := 5 * time.Minute
+					if ttl > 0 && ttl < maxCap {
+						maxCap = ttl
+					}
+					capAt = now.Add(maxCap)
+				}
 				if recheck.After(capAt) {
 					recheck = capAt
 				}
 				e.mu.Lock()
+				if e.remoteLeaseHolders == nil {
+					e.remoteLeaseHolders = make(map[string]cachedRemoteLease)
+				}
 				e.remoteLeaseHolders[logicalName] = cachedRemoteLease{holder: held.Holder, recheckAt: recheck}
 				e.mu.Unlock()
 			}
@@ -5477,6 +5632,9 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 		return nil, true, nil
 	}
 	e.mu.Lock()
+	if e.heldLeases == nil {
+		e.heldLeases = make(map[string]*LeaseHandle)
+	}
 	e.heldLeases[logicalName] = h
 	delete(e.remoteLeaseHolders, logicalName)
 	e.mu.Unlock()

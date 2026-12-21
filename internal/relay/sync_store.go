@@ -1035,6 +1035,9 @@ type syncStore struct {
 	spaces           map[string]*syncSpaceEntry
 
 	globalReqs        rolling24hCounter
+	globalListReqs    rolling24hCounter
+	globalLeaseReqs   rolling24hCounter
+	globalObjectReqs  rolling24hCounter
 	globalRateLimits  rolling24hCounter
 	globalErrors      rolling24hCounter
 	diskScanCount          atomic.Int64
@@ -2345,6 +2348,7 @@ func (st *syncStore) InitSpace(spaceID string, req SyncSpaceInitRequest) (SyncSp
 	entry.reqs24h.Inc(now)
 	st.spaces[spaceID] = entry
 	st.globalReqs.Inc(now)
+	st.globalObjectReqs.Inc(now)
 
 	return SyncSpaceInitResponse{
 		OK:         true,
@@ -2771,9 +2775,18 @@ func (s *Server) authenticateSyncRequest(r *http.Request, spaceID string, body [
 	return entry, caller, 0, nil
 }
 
+func (st *syncStore) incObjectReqCategory(key string, now time.Time) {
+	if strings.HasPrefix(key, "leases/") {
+		st.globalLeaseReqs.Inc(now)
+	} else {
+		st.globalObjectReqs.Inc(now)
+	}
+}
+
 func (s *Server) recordSpaceActivity(entry *syncSpaceEntry) {
 	now := s.nowFn().UTC()
 	s.syncStore.globalReqs.Inc(now)
+	s.syncStore.globalObjectReqs.Inc(now)
 	entry.reqs24h.Inc(now)
 	entry.touchActivity(now)
 	s.syncStore.maybeFlushSpaceMeta(entry, now)
@@ -2813,6 +2826,7 @@ func (s *Server) handleSyncListObjects(w http.ResponseWriter, r *http.Request, s
 	}
 
 	s.syncStore.globalReqs.Inc(now)
+	s.syncStore.globalListReqs.Inc(now)
 	entry.reqs24h.Inc(now)
 	entry.touchActivity(now)
 	s.syncStore.maybeFlushSpaceMeta(entry, now)
@@ -2863,6 +2877,7 @@ func (s *Server) handleSyncGetObject(w http.ResponseWriter, r *http.Request, spa
 	if !exists {
 		entry.mu.RUnlock()
 		s.syncStore.globalReqs.Inc(now)
+		s.syncStore.incObjectReqCategory(key, now)
 		entry.reqs24h.Inc(now)
 		entry.touchActivity(now)
 		s.syncStore.maybeFlushSpaceMeta(entry, now)
@@ -2874,6 +2889,7 @@ func (s *Server) handleSyncGetObject(w http.ResponseWriter, r *http.Request, spa
 		etag := meta.ETag
 		entry.mu.RUnlock()
 		s.syncStore.globalReqs.Inc(now)
+		s.syncStore.incObjectReqCategory(key, now)
 		entry.reqs24h.Inc(now)
 		entry.touchActivity(now)
 		s.syncStore.maybeFlushSpaceMeta(entry, now)
@@ -2894,6 +2910,7 @@ func (s *Server) handleSyncGetObject(w http.ResponseWriter, r *http.Request, spa
 	entry.mu.RUnlock()
 
 	s.syncStore.globalReqs.Inc(now)
+	s.syncStore.incObjectReqCategory(key, now)
 	entry.reqs24h.Inc(now)
 	entry.touchActivity(now)
 	s.syncStore.maybeFlushSpaceMeta(entry, now)
@@ -3563,6 +3580,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 	unlock()
 
 	s.syncStore.globalReqs.Inc(now)
+	s.syncStore.incObjectReqCategory(key, now)
 	entry.reqs24h.Inc(now)
 
 	if shouldBroadcastSyncWake(key) {
@@ -3810,6 +3828,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 	unlock()
 
 	s.syncStore.globalReqs.Inc(now)
+	s.syncStore.incObjectReqCategory(key, now)
 	entry.reqs24h.Inc(now)
 	w.WriteHeader(http.StatusNoContent)
 }

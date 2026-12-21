@@ -1040,6 +1040,9 @@
 
     const rlCount = ov.rateLimits24h || 0;
     const errCount = ov.errors24h || 0;
+    const reqBreakdown = ov.requestBreakdown24h;
+    const reqBreakdownHTML = reqBreakdown ? `
+          <div class="kpi-sub mono" style="display:block;font-size:11.5px;margin-top:-2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="24h 请求分类：列表(GET /objects)=${esc(reqBreakdown.syncList || 0)}，锁(leases/*)=${esc(reqBreakdown.syncLease || 0)}，对象(同步读写删与初始化)=${esc(reqBreakdown.syncObject || 0)}，隧道(Connect 代理与路由)=${esc(reqBreakdown.connectProxy || 0)}">列表 ${esc(reqBreakdown.syncList || 0)} · 锁 ${esc(reqBreakdown.syncLease || 0)} · 对象 ${esc(reqBreakdown.syncObject || 0)} · 隧道 ${esc(reqBreakdown.connectProxy || 0)}</div>` : '';
 
     let recentAuditHTML = '';
     if (hasPerm('audit:read')) {
@@ -1165,7 +1168,7 @@
           <div class="kpi-sub">
             <button type="button" class="badge badge-btn ${rlCount > 0 ? 'badge-warn' : 'badge-neutral'}" data-goto-events="1" data-event-severity="warn" data-event-query="rate_limit" data-stop="1" title="查看运行时限流与安全事件">限流 ${esc(rlCount)}</button>
             <button type="button" class="badge badge-btn ${errCount > 0 ? 'badge-danger' : 'badge-neutral'}" data-goto-events="1" data-event-severity="error" data-event-query="" data-stop="1" title="查看运行时异常事件">异常 ${esc(errCount)}</button>
-          </div>
+          </div>${reqBreakdownHTML}
         </div>
 
         <div class="kpi-card${canSystem ? ' is-clickable' : ''}" ${canSystem ? 'data-goto="system"' : ''}>
