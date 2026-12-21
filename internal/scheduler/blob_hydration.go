@@ -29,9 +29,18 @@ const (
 	screenBlobPeriodicMinInterval    = 30 * time.Second
 	screenBlobPeriodicMinChars       = 256
 	screenBlobMaxSteps               = 120
+	diffsBlobMaxFiles                = 80
+	diffsBlobMaxUncompressedBytes    = 4 * 1024 * 1024
+	diffsBlobRunningMinInterval      = 2 * time.Minute
+	maxDiffsCacheEntries             = 32
 	blobFailCooldown                 = 60 * time.Second
 	maxBlobTrackerEntries            = 512
 )
+
+type hydratedDiffsEntry struct {
+	sha   string
+	diffs map[string]domain.FileDiffResult
+}
 
 type taskStepsSyncReplacer interface {
 	ReplaceTaskStepsFromSync(ctx context.Context, taskID string, steps []domain.StepEvent) error
@@ -170,7 +179,204 @@ func (s *Scheduler) clearTaskBlobHydrationState(taskID string) {
 	s.blobHydrateMu.Lock()
 	delete(s.hydratedScreenSHA, taskID)
 	delete(s.hydratedStepsSHA, taskID)
+	delete(s.hydratedDiffs, taskID)
+	delete(s.diffsBlobLastUpload, taskID)
 	s.blobHydrateMu.Unlock()
+}
+
+func normalizeDiffBlobKey(p string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	s = strings.TrimPrefix(s, "./")
+	for strings.HasPrefix(s, "/") {
+		s = strings.TrimPrefix(s, "/")
+	}
+	return s
+}
+
+func (s *Scheduler) uploadTaskDiffsAsync(taskID string) {
+	id := strings.TrimSpace(taskID)
+	if s == nil || id == "" || s.getBlobUploadFn() == nil {
+		return
+	}
+	s.blobHydrateMu.Lock()
+	delete(s.diffsBlobLastUpload, id)
+	s.blobHydrateMu.Unlock()
+	s.uploadTaskScreenAndStepsAsync(id)
+}
+
+func (s *Scheduler) setHydratedDiffsCache(taskID, sha string, diffs map[string]domain.FileDiffResult) {
+	if s == nil || taskID == "" || sha == "" || len(diffs) == 0 {
+		return
+	}
+	s.blobHydrateMu.Lock()
+	if s.hydratedDiffs == nil {
+		s.hydratedDiffs = make(map[string]*hydratedDiffsEntry)
+	}
+	if len(s.hydratedDiffs) >= maxDiffsCacheEntries {
+		if _, exists := s.hydratedDiffs[taskID]; !exists {
+			for k := range s.hydratedDiffs {
+				delete(s.hydratedDiffs, k)
+				break
+			}
+		}
+	}
+	s.hydratedDiffs[taskID] = &hydratedDiffsEntry{sha: sha, diffs: diffs}
+	s.blobHydrateMu.Unlock()
+}
+
+func (s *Scheduler) shouldUploadTaskDiffs(t *domain.Task) bool {
+	if s == nil || t == nil || len(t.Files) == 0 {
+		return false
+	}
+	if strings.TrimSpace(t.DiffsBlobSHA256) == "" {
+		return true
+	}
+	if t.Status != domain.StatusRunning {
+		return true
+	}
+	s.blobHydrateMu.Lock()
+	last := s.diffsBlobLastUpload[t.ID]
+	s.blobHydrateMu.Unlock()
+	return last.IsZero() || time.Since(last) >= diffsBlobRunningMinInterval
+}
+
+func (s *Scheduler) collectTaskDiffsMap(ctx context.Context, t *domain.Task) map[string]domain.FileDiffResult {
+	if s == nil || t == nil || len(t.Files) == 0 {
+		return nil
+	}
+	if s.resolveTaskWorkspaceForGitOps(ctx, t) == "" {
+		return nil
+	}
+	diffs := make(map[string]domain.FileDiffResult, min(len(t.Files), diffsBlobMaxFiles))
+	totalBytes := 0
+	for i, fc := range t.Files {
+		if i >= diffsBlobMaxFiles || ctx.Err() != nil {
+			break
+		}
+		key := normalizeDiffBlobKey(fc.Path)
+		if key == "" {
+			continue
+		}
+		if _, dup := diffs[key]; dup {
+			continue
+		}
+		res, err := s.getTaskFileDiffLocal(ctx, t, fc.Path)
+		if err != nil {
+			continue
+		}
+		res.TaskID = ""
+		res.FilePath = key
+		estBytes := len(res.Diff) + len(key) + 128
+		if totalBytes+estBytes > diffsBlobMaxUncompressedBytes {
+			break
+		}
+		diffs[key] = res
+		totalBytes += estBytes
+	}
+	if len(diffs) == 0 {
+		return nil
+	}
+	return diffs
+}
+
+// GetTaskFileDiffFromBlob downloads and gunzips a task's E2EE synced file-diffs blob (cached per task+SHA)
+// so cross-device and offline diff review works without local repo access or an online owner host.
+func (s *Scheduler) GetTaskFileDiffFromBlob(ctx context.Context, taskID, filePath string) (domain.FileDiffResult, bool) {
+	id := strings.TrimSpace(taskID)
+	wantKey := normalizeDiffBlobKey(filePath)
+	if s == nil || s.store == nil || id == "" || wantKey == "" {
+		return domain.FileDiffResult{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	t, err := s.store.GetTaskMeta(ctx, id)
+	if err != nil || t == nil {
+		return domain.FileDiffResult{}, false
+	}
+	blobSHA := strings.ToLower(strings.TrimSpace(t.DiffsBlobSHA256))
+	if blobSHA == "" {
+		return domain.FileDiffResult{}, false
+	}
+
+	lookup := func(diffs map[string]domain.FileDiffResult) (domain.FileDiffResult, bool) {
+		if len(diffs) == 0 {
+			return domain.FileDiffResult{}, false
+		}
+		if res, ok := diffs[wantKey]; ok {
+			res.TaskID = id
+			if res.FilePath == "" {
+				res.FilePath = wantKey
+			}
+			return res, true
+		}
+		wantLow := strings.ToLower(wantKey)
+		for k, res := range diffs {
+			if strings.ToLower(k) == wantLow {
+				res.TaskID = id
+				if res.FilePath == "" {
+					res.FilePath = k
+				}
+				return res, true
+			}
+		}
+		return domain.FileDiffResult{}, false
+	}
+
+	s.blobHydrateMu.Lock()
+	cached := s.hydratedDiffs[id]
+	s.blobHydrateMu.Unlock()
+	if cached != nil && cached.sha == blobSHA {
+		return lookup(cached.diffs)
+	}
+
+	downloadFn := s.getBlobDownloadFn()
+	if downloadFn == nil || s.isBlobInFailCooldown(blobSHA) {
+		return domain.FileDiffResult{}, false
+	}
+
+	ml := s.mediaLockFor("diffs_blob:" + id)
+	ml.Lock()
+	defer ml.Unlock()
+
+	s.blobHydrateMu.Lock()
+	cached = s.hydratedDiffs[id]
+	s.blobHydrateMu.Unlock()
+	if cached != nil && cached.sha == blobSHA {
+		return lookup(cached.diffs)
+	}
+	if s.isBlobInFailCooldown(blobSHA) {
+		return domain.FileDiffResult{}, false
+	}
+
+	dlCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		dlCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	raw, err := downloadFn(dlCtx, blobSHA)
+	if err != nil || len(raw) == 0 {
+		s.markBlobFailed(blobSHA)
+		return domain.FileDiffResult{}, false
+	}
+	if sha256HexBytes(raw) != blobSHA {
+		s.markBlobFailed(blobSHA)
+		return domain.FileDiffResult{}, false
+	}
+	plain, err := gunzipBounded(raw, maxHydratedBlobUncompressedBytes)
+	if err != nil || len(plain) == 0 {
+		s.markBlobFailed(blobSHA)
+		return domain.FileDiffResult{}, false
+	}
+	var diffs map[string]domain.FileDiffResult
+	if err := json.Unmarshal(plain, &diffs); err != nil || len(diffs) == 0 {
+		s.markBlobFailed(blobSHA)
+		return domain.FileDiffResult{}, false
+	}
+	s.clearBlobFailed(blobSHA)
+	s.setHydratedDiffsCache(id, blobSHA, diffs)
+	return lookup(diffs)
 }
 
 func sha256HexBytes(b []byte) string {
@@ -438,7 +644,33 @@ func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskI
 		}
 	}
 
-	if newScreenSHA == "" && newStepsSHA == "" {
+	var newDiffsSHA string
+	var newDiffsMap map[string]domain.FileDiffResult
+	if s.shouldUploadTaskDiffs(t) {
+		if diffs := s.collectTaskDiffsMap(ctx, t); len(diffs) > 0 {
+			if rawJSON, mErr := json.Marshal(diffs); mErr == nil && len(rawJSON) > 0 {
+				if gz, gErr := gzipDeterministic(rawJSON); gErr == nil && len(gz) > 0 && len(gz) <= maxTaskBlobUploadBytes {
+					sha := sha256HexBytes(gz)
+					if sha != strings.ToLower(strings.TrimSpace(t.DiffsBlobSHA256)) {
+						if uErr := uploadFn(ctx, sha, gz); uErr == nil {
+							newDiffsSHA = sha
+							newDiffsMap = diffs
+						}
+					} else {
+						s.setHydratedDiffsCache(taskID, sha, diffs)
+					}
+				}
+			}
+		}
+		s.blobHydrateMu.Lock()
+		if s.diffsBlobLastUpload == nil {
+			s.diffsBlobLastUpload = make(map[string]time.Time)
+		}
+		s.diffsBlobLastUpload[taskID] = time.Now()
+		s.blobHydrateMu.Unlock()
+	}
+
+	if newScreenSHA == "" && newStepsSHA == "" && newDiffsSHA == "" {
 		return
 	}
 	if newScreenSHA != "" {
@@ -446,6 +678,9 @@ func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskI
 	}
 	if newStepsSHA != "" {
 		s.setHydratedStepsSHA(taskID, newStepsSHA)
+	}
+	if newDiffsSHA != "" && len(newDiffsMap) > 0 {
+		s.setHydratedDiffsCache(taskID, newDiffsSHA, newDiffsMap)
 	}
 	_, _ = s.store.UpdateTaskQuiet(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		changed := false
@@ -455,6 +690,10 @@ func (s *Scheduler) uploadTaskScreenAndStepsNow(parentCtx context.Context, taskI
 		}
 		if newStepsSHA != "" && !strings.EqualFold(strings.TrimSpace(cur.StepsBlobSHA256), newStepsSHA) {
 			cur.StepsBlobSHA256 = newStepsSHA
+			changed = true
+		}
+		if newDiffsSHA != "" && !strings.EqualFold(strings.TrimSpace(cur.DiffsBlobSHA256), newDiffsSHA) {
+			cur.DiffsBlobSHA256 = newDiffsSHA
 			changed = true
 		}
 		return changed, nil

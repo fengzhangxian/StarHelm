@@ -21179,9 +21179,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="about-multi-list">
           ${views.map(v => {
             const isHostBusy = ui.multiUpdateHostBusyId === v.hostId;
-            const showSingleBtn = (v.canAutoUpgrade || (v.state === 'failed' && v.supportsRemoteUpdate)) && !v.isUpgrading;
+            const canRetryMailbox = v.state === 'queued_mailbox' && v.supportsRemoteUpdate && v.online && v.connectEnabled;
+            const showSingleBtn = ((v.canAutoUpgrade || (v.state === 'failed' && v.supportsRemoteUpdate)) && !v.isUpgrading) || canRetryMailbox;
             const singleForce = v.state === 'busy' || (!v.isSelf && v.activeRuns > 0);
-            const singleBtnLbl = isHostBusy ? '下发中…' : (v.state === 'failed' ? '重试' : (singleForce ? '强制更新' : '更新'));
+            const singleBtnLbl = isHostBusy ? '下发中…' : ((v.state === 'failed' || canRetryMailbox) ? '重试' : (singleForce ? '强制更新' : '更新'));
             const singleBtnCls = singleForce ? 'danger' : 'primary';
             const verHtml = v.needsUpdate && v.latestVer
               ? `<span class="about-multi-ver">${esc(v.appVer || '未知版本')}<span class="about-multi-ver-arrow">→</span><span class="about-multi-ver-new">v${esc(v.latestVer)}</span></span>`
@@ -21356,6 +21357,189 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
+  const PENDING_FLEET_UPDATE_KEY = 'starhelm_pending_fleet_update';
+  const PENDING_FLEET_UPDATE_TTL_MS = 20 * 60 * 1000;
+
+  function compareUpdateSemver(a, b) {
+    const parse = (v) => String(v || '').trim().replace(/^[vV]/, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+      const da = pa[i] || 0;
+      const db = pb[i] || 0;
+      if (da !== db) return da > db ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function savePendingFleetUpdate(payload) {
+    try {
+      const targetVersion = String(payload?.targetVersion || '').trim();
+      const fromVersion = String(payload?.fromVersion || '').trim();
+      const hostIds = Array.isArray(payload?.hostIds) ? payload.hostIds.map(x => String(x || '').trim()).filter(Boolean) : [];
+      if (!hostIds.length) {
+        localStorage.removeItem(PENDING_FLEET_UPDATE_KEY);
+        return;
+      }
+      localStorage.setItem(PENDING_FLEET_UPDATE_KEY, JSON.stringify({
+        targetVersion,
+        fromVersion,
+        hostIds,
+        force: Boolean(payload?.force),
+        createdAt: Number(payload?.createdAt || Date.now()),
+      }));
+    } catch (_) {}
+  }
+
+  function readPendingFleetUpdate() {
+    try {
+      const raw = localStorage.getItem(PENDING_FLEET_UPDATE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') {
+        localStorage.removeItem(PENDING_FLEET_UPDATE_KEY);
+        return null;
+      }
+      const createdAt = Number(parsed.createdAt || 0);
+      if (!createdAt || (Date.now() - createdAt) > PENDING_FLEET_UPDATE_TTL_MS) {
+        localStorage.removeItem(PENDING_FLEET_UPDATE_KEY);
+        return null;
+      }
+      const hostIds = Array.isArray(parsed.hostIds) ? parsed.hostIds.map(x => String(x || '').trim()).filter(Boolean) : [];
+      if (!hostIds.length) {
+        localStorage.removeItem(PENDING_FLEET_UPDATE_KEY);
+        return null;
+      }
+      return {
+        targetVersion: String(parsed.targetVersion || '').trim(),
+        fromVersion: String(parsed.fromVersion || '').trim(),
+        hostIds,
+        force: Boolean(parsed.force),
+        createdAt,
+      };
+    } catch (_) {
+      try { localStorage.removeItem(PENDING_FLEET_UPDATE_KEY); } catch {}
+      return null;
+    }
+  }
+
+  function clearPendingFleetUpdate() {
+    try { localStorage.removeItem(PENDING_FLEET_UPDATE_KEY); } catch (_) {}
+  }
+
+  async function dispatchAboutRemoteMultiHostUpdate(remoteTargets, latestVer, force) {
+    if (!Array.isArray(remoteTargets) || remoteTargets.length === 0) return null;
+    const batchRes = await callBackend('triggerMultiHostUpdate', {
+      hostIds: remoteTargets.map(v => v.hostId),
+      includeSelf: false,
+      targetVersion: latestVer,
+      force: Boolean(force),
+    });
+    const resList = Array.isArray(batchRes?.results) ? batchRes.results : [];
+    ui.multiUpdateResults = resList;
+    if (!ui.multiUpdateHostFeedback) ui.multiUpdateHostFeedback = {};
+    for (const r of resList) {
+      if (!r?.hostId) continue;
+      ui.multiUpdateHostFeedback[r.hostId] = {
+        status: r.status || (r.accepted ? 'downloading' : (r.busy ? 'busy' : 'failed')),
+        channel: r.channel || '',
+        message: r.message || '',
+        error: r.error || '',
+        at: Date.now(),
+      };
+    }
+    const okCnt = Number(batchRes?.acceptedCount || 0);
+    const mailCnt = Number(batchRes?.mailboxCount || 0);
+    const msgParts = [];
+    if (okCnt - mailCnt > 0) msgParts.push(`${okCnt - mailCnt} 台直连升级已启动`);
+    if (mailCnt > 0) msgParts.push(`${mailCnt} 台已发往加密信箱等待上线`);
+    if (Number(batchRes?.busyCount || 0) > 0) msgParts.push(`${batchRes.busyCount} 台因运行任务跳过`);
+    if (Number(batchRes?.failedCount || 0) > 0) msgParts.push(`${batchRes.failedCount} 台失败`);
+    toast(`远端更新已下发：${msgParts.join('，') || '完成'}`);
+    startAboutMultiUpdatePolling();
+    if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+    return batchRes;
+  }
+
+  async function maybeResumePendingFleetUpdate() {
+    if (ui._fleetResumeChecked) return;
+    const pending = readPendingFleetUpdate();
+    if (!pending) {
+      ui._fleetResumeChecked = true;
+      return;
+    }
+    const curVer = String(ui.appInfo?.version || '').trim();
+    if (!curVer) return;
+    ui._fleetResumeChecked = true;
+
+    const normCur = curVer.replace(/^[vV]/, '');
+    const upgradedToTarget = pending.targetVersion ? compareUpdateSemver(curVer, pending.targetVersion) >= 0 : false;
+    const upgradedFromPrev = pending.fromVersion ? compareUpdateSemver(curVer, pending.fromVersion) > 0 : false;
+    if (!upgradedToTarget && !upgradedFromPrev) {
+      clearPendingFleetUpdate();
+      return;
+    }
+
+    // Clear immediately so a reload/reopen never re-triggers.
+    clearPendingFleetUpdate();
+
+    // Wait briefly for initial snapshot & settings so openSettingsModal('about') can open smoothly.
+    const waitStart = Date.now();
+    while (!ui.snap?.settings && (Date.now() - waitStart) < 6000) {
+      await new Promise(r => setTimeout(r, 200));
+    }
+    if (!ui.snap?.settings) return;
+
+    openSettingsModal('about');
+    toast(`本机已升级至 v${normCur}，正在自动检查并更新其余电脑…`);
+
+    try {
+      await runCheckUpdate(true);
+      const syncOn = Boolean(ui.snap?.syncStatus?.enabled && ui.snap?.syncStatus?.spaceId);
+      if (!syncOn) return;
+
+      // Give Connect tunnels / peer heartbeats a short warmup window right after restart so direct update succeeds on first shot.
+      const wantSet = new Set(pending.hostIds.map(x => x.toLowerCase()));
+      let multiRes = ui.multiUpdateInfo;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const peers = Array.isArray(multiRes?.peers) ? multiRes.peers : [];
+        const hasOnlineTarget = peers.some(p => !p.isSelf && p.online && (wantSet.size === 0 || wantSet.has(String(p.hostId || '').toLowerCase())));
+        if (hasOnlineTarget) break;
+        await new Promise(r => setTimeout(r, attempt === 0 ? 900 : 1200));
+        multiRes = await refreshAboutMultiHostUpdates({ pollOnly: false, forceRefresh: true, silent: true });
+      }
+      if (!multiRes) {
+        multiRes = await refreshAboutMultiHostUpdates({ pollOnly: false, forceRefresh: true, silent: true });
+      }
+      const latestVer = String(ui.updateInfo?.latestVersion || multiRes?.latestVersion || pending.targetVersion || curVer).trim();
+      const rawPeers = Array.isArray(multiRes?.peers) ? multiRes.peers : [];
+      const views = rawPeers.map(p => resolveAboutMultiPeerView(p, latestVer, ui.updateInfo));
+      const matched = views.filter(v => !v.isSelf && v.canAutoUpgrade && (wantSet.size === 0 || wantSet.has(v.hostId.toLowerCase())));
+      const readyTargets = matched.filter(v => pending.force || v.activeRuns === 0);
+      const busyTargets = matched.filter(v => !pending.force && v.activeRuns > 0);
+
+      if (readyTargets.length > 0) {
+        ui.multiUpdateInstalling = true;
+        if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+        try {
+          await dispatchAboutRemoteMultiHostUpdate(readyTargets, latestVer, pending.force);
+        } finally {
+          ui.multiUpdateInstalling = false;
+        }
+      }
+      if (busyTargets.length > 0) {
+        ui.multiUpdateConfirmOpen = true;
+        toast(`部分电脑（${busyTargets.map(v => v.hostName).join('、')}）正在运行任务，请确认是否强制更新`, 'warn');
+      } else if (readyTargets.length === 0) {
+        toast(`本机已升级至 v${normCur}，其余电脑已是最新版本`);
+      }
+      if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') renderSettingsModal();
+    } catch (err) {
+      toast('自动继续更新其他电脑失败：' + (err?.message || err), 'warn');
+    }
+  }
+
   async function loadAppInfo() {
     try {
       const info = await callBackend('appInfo');
@@ -21365,6 +21549,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if ($('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'about') {
           renderSettingsModal();
         }
+        maybeResumePendingFleetUpdate();
       }
     } catch {}
   }
@@ -22814,53 +22999,45 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.multiUpdateInstalling = true;
       renderSettingsModal();
       try {
-        if (remoteTargets.length > 0) {
-          const batchRes = await callBackend('triggerMultiHostUpdate', {
-            hostIds: remoteTargets.map(v => v.hostId),
-            includeSelf,
-            targetVersion: latestVer,
-            force,
-          });
-          const resList = Array.isArray(batchRes?.results) ? batchRes.results : [];
-          ui.multiUpdateResults = resList;
-          if (!ui.multiUpdateHostFeedback) ui.multiUpdateHostFeedback = {};
-          for (const r of resList) {
-            if (!r?.hostId) continue;
-            ui.multiUpdateHostFeedback[r.hostId] = {
-              status: r.status || (r.accepted ? 'downloading' : (r.busy ? 'busy' : 'failed')),
-              channel: r.channel || '',
-              message: r.message || '',
-              error: r.error || '',
-              at: Date.now(),
-            };
-          }
-          const okCnt = Number(batchRes?.acceptedCount || 0);
-          const mailCnt = Number(batchRes?.mailboxCount || 0);
-          const msgParts = [];
-          if (okCnt - mailCnt > 0) msgParts.push(`${okCnt - mailCnt} 台直连升级已启动`);
-          if (mailCnt > 0) msgParts.push(`${mailCnt} 台已发往加密信箱等待上线`);
-          if (Number(batchRes?.busyCount || 0) > 0) msgParts.push(`${batchRes.busyCount} 台因运行任务跳过`);
-          if (Number(batchRes?.failedCount || 0) > 0) msgParts.push(`${batchRes.failedCount} 台失败`);
-          toast(`远端更新已下发：${msgParts.join('，') || '完成'}`);
-          startAboutMultiUpdatePolling();
-          renderSettingsModal();
-        }
         if (includeSelf) {
-          if (remoteTargets.length > 0) await new Promise(r => setTimeout(r, 750));
+          const hasRemotesAfterSelf = remoteTargets.length > 0;
+          if (hasRemotesAfterSelf) {
+            savePendingFleetUpdate({
+              targetVersion: latestVer,
+              fromVersion: ui.appInfo?.version || ui.updateInfo?.currentVersion || mu?.currentVersion || '',
+              hostIds: remoteTargets.map(v => v.hostId),
+              force,
+              createdAt: Date.now(),
+            });
+          } else {
+            clearPendingFleetUpdate();
+          }
           ui.updateInstalling = true;
           ui.updateError = '';
-          ui.updateProgress = { stage: 'downloading', percent: 0, message: '远端已下发，正在下载本机更新...' };
+          ui.updateProgress = {
+            stage: 'downloading',
+            percent: 0,
+            message: hasRemotesAfterSelf
+              ? `优先更新本机，重启后将自动弹出更新并升级其余 ${remoteTargets.length} 台电脑...`
+              : '正在连接 GitHub 下载本机更新...',
+          };
           renderSettingsModal();
+          if (hasRemotesAfterSelf) {
+            toast(`优先更新本机，重启后将自动弹出系统更新并升级其余 ${remoteTargets.length} 台电脑`);
+          }
+          let selfAlreadyLatest = false;
           try {
             const res = await callBackend('downloadAndInstallUpdate', latestVer ? { targetVersion: latestVer } : {});
             if (res?.started === false) {
+              selfAlreadyLatest = true;
+              clearPendingFleetUpdate();
               const msg = res?.message || '当前已是最新版本';
               ui.updateProgress = null;
               if (selfView?.hostId && ui.multiUpdateHostFeedback?.[selfView.hostId]) {
                 delete ui.multiUpdateHostFeedback[selfView.hostId];
               }
               window.StarHelmSync?.onUpdateProgress?.({ stage: 'idle', percent: 0, message: msg });
-              toast(msg);
+              if (!hasRemotesAfterSelf) toast(msg);
             } else if (res?.started === true && res?.needExit === false) {
               ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: res?.message || '已打开安装包，请按系统提示完成安装' };
               if (selfView?.hostId && ui.multiUpdateHostFeedback?.[selfView.hostId]) {
@@ -22871,9 +23048,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             } else {
               ui.updateProgress = { stage: 'done', percent: 100, needExit: true, message: res?.message || '更新已启动' };
               window.StarHelmSync?.onUpdateProgress?.(ui.updateProgress);
-              toast(res?.message || '更新已启动');
+              toast(hasRemotesAfterSelf ? '本机更新就绪，重启后将自动更新其他电脑' : (res?.message || '更新已启动'));
             }
           } catch (uErr) {
+            clearPendingFleetUpdate();
             ui.updateError = String(uErr?.message || uErr || '下载更新失败');
             ui.updateProgress = null;
             window.StarHelmSync?.onUpdateProgress?.({ stage: 'error', percent: 0, message: ui.updateError });
@@ -22881,6 +23059,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           } finally {
             ui.updateInstalling = false;
           }
+          // If self turned out to already be latest (no restart), immediately proceed to remote peers.
+          if (selfAlreadyLatest && hasRemotesAfterSelf) {
+            await dispatchAboutRemoteMultiHostUpdate(remoteTargets, latestVer, force);
+          }
+        } else if (remoteTargets.length > 0) {
+          await dispatchAboutRemoteMultiHostUpdate(remoteTargets, latestVer, force);
         }
       } catch (err) {
         toast('多端一键更新失败：' + (err?.message || err));
@@ -42172,6 +42356,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, openConfirmDialog, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
+    savePendingFleetUpdate, clearPendingFleetUpdate,
     ensureTaskDetailHydrated, taskNeedsLazyDetail,
     saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, loadLocalSkills, getPromptTemplates, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,
     isTaskOverdue, computePostponedDue, postponeOverdueTasks,

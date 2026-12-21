@@ -3482,10 +3482,17 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 		return nil, "", err
 	}
 
-	// Refresh task.Files (supporting multi-repo & committed diffs) before reviewing so the reviewer
-	// always sees the latest changed-file list aligned with the workbench Diff view.
-	wsPath := gitOpsResolveTaskWorkspace(task)
+	// Refresh task.Files (supporting multi-repo, linked worktrees & committed diffs) before reviewing so
+	// the reviewer always sees the latest changed-file list aligned with the workbench Diff view.
+	wsPath := s.resolveTaskWorkspaceForGitOps(ctx, task)
+	if wsPath != "" && strings.TrimSpace(task.WorkspacePath) == "" {
+		task.WorkspacePath = wsPath
+	}
+	reviewWorkDir := wsPath
 	if wsPath != "" {
+		if discoveredRepos := gitOpsDiscoverTaskRepos(ctx, task); len(discoveredRepos) == 1 && strings.TrimSpace(discoveredRepos[0].Dir) != "" {
+			reviewWorkDir = discoveredRepos[0].Dir
+		}
 		if discovered := s.CollectTaskGitChanges(ctx, task); len(discovered) > 0 {
 			merged := intelMergeFileChanges(task.Files, discovered)
 			if len(merged) != len(task.Files) || len(task.Files) == 0 {
@@ -3499,9 +3506,14 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 		}
 	}
 
-	// Hydrate execution evidence (terminal tail + key steps) so the reviewer has complete verification
-	// context even when VerifyResult is empty and evidence lives in terminal output or summary.
-	rawScreen := task.LiveScreen
+	// Hydrate execution evidence (live in-memory screen first, then SQLite screen + key steps) so the
+	// reviewer always sees the latest follow-up fix/verification output even before periodic DB flush.
+	s.mu.Lock()
+	rawScreen := s.liveScreens[tid]
+	s.mu.Unlock()
+	if strings.TrimSpace(rawScreen) == "" {
+		rawScreen = task.LiveScreen
+	}
 	if strings.TrimSpace(rawScreen) == "" {
 		if dbScr, sErr := s.store.GetTaskScreen(ctx, tid); sErr == nil && strings.TrimSpace(dbScr) != "" {
 			rawScreen = dbScr
@@ -3519,7 +3531,7 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 	gitBundle := intelCollectCrossReviewGitBundle(ctx, *task, intelMaxCrossDiffSize)
 	reviewCtx := intelCrossReviewContext{
 		Task:                 *task,
-		WorkspacePath:        wsPath,
+		WorkspacePath:        reviewWorkDir,
 		ScopedFiles:          gitBundle.ScopedFiles,
 		ExcludedPreExisting:  gitBundle.ExcludedPreExisting,
 		CommitLog:            gitBundle.CommitLog,
@@ -3529,7 +3541,7 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 		OmittedFiles:         gitBundle.OmittedFiles,
 		ScreenTail:           screenTail,
 		StepHighlights:       stepHighlights,
-		ReadOnlyToolsEnabled: wsPath != "",
+		ReadOnlyToolsEnabled: reviewWorkDir != "",
 	}
 
 	var findings []domain.ReviewFinding
@@ -3548,8 +3560,8 @@ func (s *Scheduler) RunCrossReview(ctx context.Context, taskID string, useAI boo
 				Temperature:        0.1,
 				Timeout:            intelCrossReviewAITimeout,
 				BackgroundBudget:   false,
-				WorkDir:            wsPath,
-				AllowReadOnlyTools: wsPath != "",
+				WorkDir:            reviewWorkDir,
+				AllowReadOnlyTools: reviewWorkDir != "",
 			})
 			if aiErr == nil && strings.TrimSpace(raw) != "" {
 				if parsed, ok := intelParseReviewFindingsJSON(raw); ok {

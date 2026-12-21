@@ -536,6 +536,7 @@ func (s *Service) ensureSyncEngine() *synceng.Engine {
 				conn.SyncSpaceMembers(mCtx, grp)
 			}
 		},
+		OnRemoteUpdateCommand: s.HandleRemoteUpdateCommand,
 		EmitFn: func(ev string, payload any) {
 			if ev == "state:changed" {
 				s.InvalidateCalendarHolidaysCache()
@@ -5909,7 +5910,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					"taskId":  remoteTaskID,
 					"syncKey": remoteSyncKey,
 					"useAi":   useAI,
-				}, 60*time.Second)
+				}, 150*time.Second)
 				if err != nil {
 					return nil, err
 				}
@@ -6904,12 +6905,49 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				"syncKey":  remote.SyncKey,
 				"filePath": p.FilePath,
 			}, 20*time.Second)
-			if err != nil {
-				return nil, err
+			if err == nil {
+				return normalizeRemoteTaskIDField(resp.Data, remote.TaskID), nil
 			}
-			return normalizeRemoteTaskIDField(resp.Data, remote.TaskID), nil
+			if diff, okBlob := s.sched.GetTaskFileDiffFromBlob(ctx, p.TaskID, p.FilePath); okBlob {
+				return diff, nil
+			}
+			if localRes, localErr := s.sched.GetTaskFileDiff(ctx, p.TaskID, p.FilePath); localErr == nil {
+				return localRes, nil
+			}
+			if !connect.IsIncomingPeerRPC(ctx) {
+				for _, peerID := range s.onlineDesktopPeerHostIDs(ctx) {
+					if strings.EqualFold(strings.TrimSpace(peerID), strings.TrimSpace(remote.OwnerHostID)) {
+						continue
+					}
+					if pResp, pErr := s.callRemoteOwnerAction(ctx, peerID, "peer.getTaskFileDiff", map[string]any{
+						"taskId":   remote.TaskID,
+						"syncKey":  remote.SyncKey,
+						"filePath": p.FilePath,
+					}, 12*time.Second); pErr == nil && pResp.OK && pResp.Data != nil {
+						return normalizeRemoteTaskIDField(pResp.Data, remote.TaskID), nil
+					}
+				}
+			}
+			return nil, err
 		}
-		return s.sched.GetTaskFileDiff(ctx, p.TaskID, p.FilePath)
+		res, err := s.sched.GetTaskFileDiff(ctx, p.TaskID, p.FilePath)
+		if err == nil {
+			return res, nil
+		}
+		if diff, okBlob := s.sched.GetTaskFileDiffFromBlob(ctx, p.TaskID, p.FilePath); okBlob {
+			return diff, nil
+		}
+		if !connect.IsIncomingPeerRPC(ctx) {
+			syncKey := s.resolveTaskSyncKey(ctx, p.TaskID, nil)
+			if _, pResp, pErr := s.callAnyOnlineDesktopPeer(ctx, "", "peer.getTaskFileDiff", map[string]any{
+				"taskId":   p.TaskID,
+				"syncKey":  syncKey,
+				"filePath": p.FilePath,
+			}, 15*time.Second); pErr == nil && pResp.OK && pResp.Data != nil {
+				return normalizeRemoteTaskIDField(pResp.Data, p.TaskID), nil
+			}
+		}
+		return nil, err
 
 	case "generateReviewChecklist":
 		var p struct {

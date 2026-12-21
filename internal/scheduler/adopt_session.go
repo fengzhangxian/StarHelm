@@ -603,6 +603,9 @@ func (s *Scheduler) AdoptExternalSession(ctx context.Context, req domain.AdoptEx
 		s.startAdoptedTranscriptWatcher(task.ID, runID, stationID, resolvedSID, transcriptPath)
 	}
 
+	if len(gitFiles) > 0 {
+		s.uploadTaskDiffsAsync(task.ID)
+	}
 	s.refreshTrayBadge(ctx)
 	s.InvalidateSnapshotCache()
 	s.emit("state:changed", nil)

@@ -68,6 +68,9 @@ func (s *Scheduler) RefreshTaskGitChanges(ctx context.Context, taskID string, fo
 		return discoveredFiles, detectedBranch, uErr
 	}
 
+	if len(taskCopy.Files) > 0 && !ownedByOther {
+		s.uploadTaskDiffsAsync(id)
+	}
 	s.emit("state:changed", nil)
 	return taskCopy.Files, detectedBranch, nil
 }

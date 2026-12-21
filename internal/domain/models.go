@@ -426,6 +426,7 @@ type Task struct {
 	LiveScreen       string       `json:"liveScreen,omitempty"`
 	ScreenBlobSHA256 string       `json:"screenBlobSha256,omitempty"` // E2EE gzipped terminal screen blob SHA-256 for cross-device viewing
 	StepsBlobSHA256  string       `json:"stepsBlobSha256,omitempty"`  // E2EE gzipped execution steps blob SHA-256 for cross-device stream view
+	DiffsBlobSHA256  string       `json:"diffsBlobSha256,omitempty"`  // E2EE gzipped file diffs blob SHA-256 for cross-device & offline diff review
 
 	LastSyncedAt    *time.Time      `json:"lastSyncedAt,omitempty"`
 	CompletedAt     *time.Time      `json:"completedAt,omitempty"`

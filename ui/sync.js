@@ -755,50 +755,60 @@
     S.multiUpdateConfirmOpen = false;
     S.multiUpdateTriggering = true;
     rerender(true);
-    try {
-      let summaryParts = [];
-      if (targetRemote.length > 0) {
-        const res = await core.callBackend('triggerMultiHostUpdate', {
-          hostIds: targetRemote.map(p => p.hostId),
-          includeSelf,
-          targetVersion,
-          force,
-        });
-        const list = Array.isArray(res?.results) ? res.results : [];
-        for (const r of list) {
-          if (!r?.hostId) continue;
-          S.multiUpdateHostFeedback[r.hostId] = {
-            status: r.status || (r.accepted ? 'downloading' : (r.busy ? 'busy' : 'failed')),
-            channel: r.channel || '',
-            message: r.message || '',
-            error: r.error || '',
-            at: Date.now(),
-          };
-        }
-        const directCnt = Number(res?.acceptedCount || 0) - Number(res?.mailboxCount || 0);
-        const mailCnt = Number(res?.mailboxCount || 0);
-        const busyCnt = Number(res?.busyCount || 0);
-        const failCnt = Number(res?.failedCount || 0);
-        if (directCnt > 0) summaryParts.push(`${directCnt} 台直连升级已启动`);
-        if (mailCnt > 0) summaryParts.push(`${mailCnt} 台已发往加密信箱等待升级`);
-        if (busyCnt > 0) summaryParts.push(`${busyCnt} 台因运行中任务跳过`);
-        if (failCnt > 0) summaryParts.push(`${failCnt} 台失败`);
-        startMultiUpdatePolling();
+    const dispatchRemoteTargets = async () => {
+      if (targetRemote.length === 0) return;
+      const res = await core.callBackend('triggerMultiHostUpdate', {
+        hostIds: targetRemote.map(p => p.hostId),
+        includeSelf: false,
+        targetVersion,
+        force,
+      });
+      const list = Array.isArray(res?.results) ? res.results : [];
+      for (const r of list) {
+        if (!r?.hostId) continue;
+        S.multiUpdateHostFeedback[r.hostId] = {
+          status: r.status || (r.accepted ? 'downloading' : (r.busy ? 'busy' : 'failed')),
+          channel: r.channel || '',
+          message: r.message || '',
+          error: r.error || '',
+          at: Date.now(),
+        };
       }
+      const directCnt = Number(res?.acceptedCount || 0) - Number(res?.mailboxCount || 0);
+      const mailCnt = Number(res?.mailboxCount || 0);
+      const busyCnt = Number(res?.busyCount || 0);
+      const failCnt = Number(res?.failedCount || 0);
+      const summaryParts = [];
+      if (directCnt > 0) summaryParts.push(`${directCnt} 台直连升级已启动`);
+      if (mailCnt > 0) summaryParts.push(`${mailCnt} 台已发往加密信箱等待升级`);
+      if (busyCnt > 0) summaryParts.push(`${busyCnt} 台因运行中任务跳过`);
+      if (failCnt > 0) summaryParts.push(`${failCnt} 台失败`);
+      startMultiUpdatePolling();
       if (summaryParts.length > 0) {
         core.toast?.(`远端更新已下发：${summaryParts.join('，')}`, 'ok');
       }
       rerender(true);
+    };
+    try {
       if (includeSelf) {
-        if (targetRemote.length > 0) {
-          await new Promise(r => setTimeout(r, 700));
+        const hasRemotesAfterSelf = targetRemote.length > 0;
+        if (hasRemotesAfterSelf) {
+          core.savePendingFleetUpdate?.({
+            targetVersion,
+            fromVersion: core?.ui?.appInfo?.version || multi.currentVersion || '',
+            hostIds: targetRemote.map(p => p.hostId),
+            force,
+            createdAt: Date.now(),
+          });
+        } else {
+          core.clearPendingFleetUpdate?.();
         }
         if (selfHostId) {
           S.multiUpdateHostFeedback[selfHostId] = {
             status: 'downloading',
             channel: 'local',
             progress: 0,
-            message: '正在下载并安装本机更新…',
+            message: hasRemotesAfterSelf ? `优先更新本机，重启后将自动升级其余 ${targetRemote.length} 台电脑…` : '正在下载并安装本机更新…',
             at: Date.now(),
           };
         }
@@ -808,15 +818,22 @@
           core.ui.updateProgress = {
             stage: 'downloading',
             percent: 0,
-            message: targetRemote.length > 0 ? '远端已下发，正在下载本机更新...' : '正在下载本机更新...',
+            message: hasRemotesAfterSelf
+              ? `优先更新本机，重启后将自动弹出更新并升级其余 ${targetRemote.length} 台电脑...`
+              : '正在下载本机更新...',
           };
         }
         startMultiUpdatePolling();
         rerender(true);
-        core.toast?.(targetRemote.length > 0 ? '远端指令已发出，即将启动本机更新…' : '已启动本机下载并安装更新…', 'ok');
+        core.toast?.(hasRemotesAfterSelf
+          ? `优先更新本机，重启后将自动弹出系统更新并升级其余 ${targetRemote.length} 台电脑`
+          : '已启动本机下载并安装更新…', 'ok');
+        let selfAlreadyLatest = false;
         try {
           const selfRes = await core.callBackend('downloadAndInstallUpdate', targetVersion ? { targetVersion } : {});
           if (selfRes?.started === false) {
+            selfAlreadyLatest = true;
+            core.clearPendingFleetUpdate?.();
             const msg = selfRes?.message || '当前已是最新版本';
             if (core?.ui) core.ui.updateProgress = null;
             if (selfHostId) {
@@ -828,7 +845,7 @@
                 at: Date.now(),
               };
             }
-            core.toast?.(msg, 'ok');
+            if (!hasRemotesAfterSelf) core.toast?.(msg, 'ok');
           } else if (selfRes?.started === true && selfRes?.needExit === false) {
             const msg = selfRes?.message || '已打开安装包，请按系统提示完成安装';
             if (core?.ui) core.ui.updateProgress = { stage: 'manual_install', percent: 100, needExit: false, message: msg };
@@ -854,9 +871,10 @@
                 at: Date.now(),
               };
             }
-            core.toast?.(msg, 'ok');
+            core.toast?.(hasRemotesAfterSelf ? '本机更新就绪，重启后将自动更新其他电脑' : msg, 'ok');
           }
         } catch (selfErr) {
+          core.clearPendingFleetUpdate?.();
           const errMsg = String(selfErr?.message || selfErr || '下载更新失败');
           if (core?.ui) {
             core.ui.updateError = errMsg;
@@ -876,6 +894,11 @@
         } finally {
           if (core?.ui) core.ui.updateInstalling = false;
         }
+        if (selfAlreadyLatest && hasRemotesAfterSelf) {
+          await dispatchRemoteTargets();
+        }
+      } else if (targetRemote.length > 0) {
+        await dispatchRemoteTargets();
       }
     } catch (err) {
       core.toast?.('多端一键更新失败：' + (err?.message || err), 'warn');

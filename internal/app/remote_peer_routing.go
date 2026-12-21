@@ -4326,92 +4326,106 @@ func (s *Service) triggerOneRemotePeerUpdate(ctx context.Context, targetHostID, 
 	}
 
 	// 1. Prefer low-latency E2EE Connect direct peer action when Connect is configured.
+	// Retry once on transient transport errors (e.g. stale idle stream during parallel batch fan-out)
+	// so a second user click is never needed to trigger all online hosts.
 	var directErr error
 	if connMgr != nil {
-		reqID := ""
-		if tok, rErr := connectproto.RandomToken(10); rErr == nil && tok != "" {
-			reqID = "upd-" + tok
-		} else {
-			reqID = fmt.Sprintf("upd-%d", time.Now().UnixNano())
-		}
-		rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		resp, callErr := connMgr.CallPeerAction(rCtx, targetHostID, "peer.triggerSelfUpdate", map[string]any{
-			"targetVersion": targetVersion,
-			"force":         force,
-		}, reqID)
-		cancel()
-		if callErr == nil {
-			if resp.OK {
-				mp, _ := resp.Data.(map[string]any)
-				accepted, _ := mp["accepted"].(bool)
-				busy, _ := mp["busy"].(bool)
-				alreadyLatest, _ := mp["alreadyLatest"].(bool)
-				activeRuns := 0
-				if fv, ok := mp["activeRuns"].(float64); ok {
-					activeRuns = int(fv)
-				} else if iv, ok := mp["activeRuns"].(int); ok {
-					activeRuns = iv
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					break
+				case <-time.After(600 * time.Millisecond):
 				}
-				statusStr, _ := mp["status"].(string)
-				msg, _ := mp["message"].(string)
-				if busy {
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			reqID := ""
+			if tok, rErr := connectproto.RandomToken(10); rErr == nil && tok != "" {
+				reqID = "upd-" + tok
+			} else {
+				reqID = fmt.Sprintf("upd-%d", time.Now().UnixNano())
+			}
+			rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			resp, callErr := connMgr.CallPeerAction(rCtx, targetHostID, "peer.triggerSelfUpdate", map[string]any{
+				"targetVersion": targetVersion,
+				"force":         force,
+			}, reqID)
+			cancel()
+			if callErr == nil {
+				if resp.OK {
+					mp, _ := resp.Data.(map[string]any)
+					accepted, _ := mp["accepted"].(bool)
+					busy, _ := mp["busy"].(bool)
+					alreadyLatest, _ := mp["alreadyLatest"].(bool)
+					activeRuns := 0
+					if fv, ok := mp["activeRuns"].(float64); ok {
+						activeRuns = int(fv)
+					} else if iv, ok := mp["activeRuns"].(int); ok {
+						activeRuns = iv
+					}
+					statusStr, _ := mp["status"].(string)
+					msg, _ := mp["message"].(string)
+					if busy {
+						if msg == "" {
+							msg = fmt.Sprintf("「%s」当前有 %d 个运行中任务，可选择强制更新", hostName, activeRuns)
+						}
+						return MultiHostPeerTriggerResult{
+							HostID:        targetHostID,
+							HostName:      hostName,
+							Accepted:      false,
+							Busy:          true,
+							ActiveRuns:    activeRuns,
+							Channel:       "connect",
+							Status:        "busy",
+							TargetVersion: targetVersion,
+							Message:       msg,
+						}
+					}
+					if statusStr == "" {
+						if alreadyLatest {
+							statusStr = "up_to_date"
+						} else {
+							statusStr = "downloading"
+						}
+					}
 					if msg == "" {
-						msg = fmt.Sprintf("「%s」当前有 %d 个运行中任务，可选择强制更新", hostName, activeRuns)
+						if alreadyLatest {
+							msg = "已是最新"
+						} else {
+							msg = "已通过直连下发升级指令，对方正在下载更新"
+						}
 					}
 					return MultiHostPeerTriggerResult{
 						HostID:        targetHostID,
 						HostName:      hostName,
-						Accepted:      false,
-						Busy:          true,
-						ActiveRuns:    activeRuns,
+						Accepted:      accepted || alreadyLatest,
+						AlreadyLatest: alreadyLatest,
 						Channel:       "connect",
-						Status:        "busy",
+						Status:        statusStr,
 						TargetVersion: targetVersion,
 						Message:       msg,
 					}
 				}
-				if statusStr == "" {
-					if alreadyLatest {
-						statusStr = "up_to_date"
-					} else {
-						statusStr = "downloading"
-					}
-				}
-				if msg == "" {
-					if alreadyLatest {
-						msg = "已是最新"
-					} else {
-						msg = "已通过直连下发升级指令，对方正在下载更新"
-					}
+				// Peer answered with an explicit application error (do not silently mask it as unreachable).
+				errMsg := strings.TrimSpace(resp.Error)
+				if errMsg == "" {
+					errMsg = "远端主机拒绝了更新请求"
 				}
 				return MultiHostPeerTriggerResult{
 					HostID:        targetHostID,
 					HostName:      hostName,
-					Accepted:      accepted || alreadyLatest,
-					AlreadyLatest: alreadyLatest,
+					Accepted:      false,
 					Channel:       "connect",
-					Status:        statusStr,
+					Status:        "failed",
 					TargetVersion: targetVersion,
-					Message:       msg,
+					Error:         errMsg,
+					Message:       errMsg,
 				}
 			}
-			// Peer answered with an explicit application error (do not silently mask it as unreachable).
-			errMsg := strings.TrimSpace(resp.Error)
-			if errMsg == "" {
-				errMsg = "远端主机拒绝了更新请求"
-			}
-			return MultiHostPeerTriggerResult{
-				HostID:        targetHostID,
-				HostName:      hostName,
-				Accepted:      false,
-				Channel:       "connect",
-				Status:        "failed",
-				TargetVersion: targetVersion,
-				Error:         errMsg,
-				Message:       errMsg,
-			}
+			directErr = callErr
 		}
-		directErr = callErr
 	}
 
 	// 2. Fallback to encrypted Sync Mailbox command when peer Connect is disabled or unreachable.

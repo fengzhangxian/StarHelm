@@ -390,6 +390,46 @@ func (s *Scheduler) RollbackAgentChanges(ctx context.Context, taskID string) (do
 	return res, nil
 }
 
+// resolveTaskWorkspaceForGitOps resolves the task's local workspace/repo directory across
+// WorkspacePath, RepoPath, RepoCanonicalID (local_repo_mappings), and RepoLabel (settings.Repos).
+func (s *Scheduler) resolveTaskWorkspaceForGitOps(ctx context.Context, t *domain.Task) string {
+	if t == nil {
+		return ""
+	}
+	if ws := gitOpsResolveTaskWorkspace(t); ws != "" {
+		if info, err := os.Stat(ws); err == nil && info.IsDir() {
+			return ws
+		}
+	}
+	if s != nil {
+		canonicalID := ""
+		if t.ScheduledDispatch != nil {
+			canonicalID = strings.TrimSpace(t.ScheduledDispatch.RepoCanonicalID)
+		}
+		if mapped := s.resolveLocalRepoPath(ctx, t.RepoPath, canonicalID); mapped != "" {
+			if info, err := os.Stat(mapped); err == nil && info.IsDir() {
+				return mapped
+			}
+		}
+		if lbl := strings.TrimSpace(t.RepoLabel); lbl != "" && s.store != nil {
+			if cfg, err := s.store.LoadSettings(ctx); err == nil {
+				for _, r := range cfg.Repos {
+					rp := strings.TrimSpace(r.Path)
+					if rp == "" {
+						continue
+					}
+					if strings.EqualFold(strings.TrimSpace(r.Name), lbl) || strings.EqualFold(filepath.Base(rp), lbl) {
+						if info, sErr := os.Stat(rp); sErr == nil && info.IsDir() {
+							return rp
+						}
+					}
+				}
+			}
+		}
+	}
+	return gitOpsResolveTaskWorkspace(t)
+}
+
 // GetTaskFileDiff returns a scoped unified diff for inline code review with strict path-traversal
 // protection, binary file detection, synthetic diff for untracked new files, and 64KB cap (#12).
 func (s *Scheduler) GetTaskFileDiff(ctx context.Context, taskID, filePath string) (domain.FileDiffResult, error) {
@@ -400,8 +440,15 @@ func (s *Scheduler) GetTaskFileDiff(ctx context.Context, taskID, filePath string
 	if t == nil {
 		return domain.FileDiffResult{}, errors.New("任务不存在")
 	}
+	res, err := s.getTaskFileDiffLocal(ctx, t, filePath)
+	if err == nil && strings.TrimSpace(t.DiffsBlobSHA256) == "" && len(t.Files) > 0 && !s.isOwnedByOtherHost(t.OwnerHostID) {
+		s.uploadTaskDiffsAsync(t.ID)
+	}
+	return res, err
+}
 
-	wsPath := gitOpsResolveTaskWorkspace(t)
+func (s *Scheduler) getTaskFileDiffLocal(ctx context.Context, t *domain.Task, filePath string) (domain.FileDiffResult, error) {
+	wsPath := s.resolveTaskWorkspaceForGitOps(ctx, t)
 	if wsPath == "" {
 		return domain.FileDiffResult{}, errors.New("任务未关联本地工作区或仓库")
 	}
@@ -420,16 +467,22 @@ func (s *Scheduler) GetTaskFileDiff(ctx context.Context, taskID, filePath string
 		FilePath: cleanRel,
 	}
 
+	repoDir, repoRel, isGit, rErr := gitOpsResolveFileRepo(ctx, absWS, cleanRel)
+	if rErr != nil {
+		return domain.FileDiffResult{}, rErr
+	}
+	if isGit {
+		if preferred := gitOpsPreferTaskWorktree(ctx, repoDir, t); preferred != "" && preferred != repoDir {
+			repoDir = preferred
+			fullPath = filepath.Join(repoDir, filepath.FromSlash(repoRel))
+		}
+	}
+
 	// Binary check on current file on disk (NUL byte detection).
 	if gitOpsIsBinaryFile(fullPath) {
 		res.IsBinary = true
 		res.Diff = "Binary file (preview unavailable)"
 		return res, nil
-	}
-
-	repoDir, repoRel, isGit, rErr := gitOpsResolveFileRepo(ctx, absWS, cleanRel)
-	if rErr != nil {
-		return domain.FileDiffResult{}, rErr
 	}
 	var diffText string
 
@@ -1735,7 +1788,7 @@ func gitOpsDiscoverTaskRepos(ctx context.Context, t *domain.Task) []gitOpsTaskRe
 	}
 	absWS = filepath.Clean(absWS)
 	if gitOpsIsGitRepo(ctx, absWS) {
-		return []gitOpsTaskRepo{{Name: "", Dir: absWS}}
+		return []gitOpsTaskRepo{{Name: "", Dir: gitOpsPreferTaskWorktree(ctx, absWS, t)}}
 	}
 
 	entries, err := os.ReadDir(absWS)
@@ -1759,7 +1812,8 @@ func gitOpsDiscoverTaskRepos(ctx context.Context, t *domain.Task) []gitOpsTaskRe
 		return nil
 	}
 	if len(childNames) == 1 {
-		return []gitOpsTaskRepo{{Name: childNames[0], Dir: filepath.Join(absWS, childNames[0])}}
+		childDir := filepath.Join(absWS, childNames[0])
+		return []gitOpsTaskRepo{{Name: childNames[0], Dir: gitOpsPreferTaskWorktree(ctx, childDir, t)}}
 	}
 
 	wsSlashLow := strings.ToLower(strings.TrimRight(filepath.ToSlash(absWS), "/")) + "/"
@@ -1833,9 +1887,96 @@ func gitOpsDiscoverTaskRepos(ctx context.Context, t *domain.Task) []gitOpsTaskRe
 	}
 	out := make([]gitOpsTaskRepo, 0, len(matched))
 	for _, m := range matched {
-		out = append(out, m.repo)
+		repo := m.repo
+		repo.Dir = gitOpsPreferTaskWorktree(ctx, repo.Dir, t)
+		out = append(out, repo)
 	}
 	return out
+}
+
+// gitOpsPreferTaskWorktree checks if a git repository has a linked worktree matching the task's
+// serial (e.g. WTFP-1987) or task branch when the main repo is currently checked out on another branch.
+func gitOpsPreferTaskWorktree(ctx context.Context, repoDir string, t *domain.Task) string {
+	cleanDir := filepath.Clean(strings.TrimSpace(repoDir))
+	if cleanDir == "" || t == nil {
+		return cleanDir
+	}
+	serialLow := strings.ToLower(strings.TrimSpace(sources.ExtractDevOpsSerial(*t)))
+	serialCompact := strings.ReplaceAll(serialLow, "-", "")
+	branchLow := strings.ToLower(strings.TrimSpace(t.BranchName))
+	if gitOpsIsGenericBranchName(branchLow) {
+		branchLow = strings.ToLower(strings.TrimSpace(sources.ExtractDevOpsBranchHint(*t)))
+	}
+	if gitOpsIsGenericBranchName(branchLow) {
+		branchLow = ""
+	}
+	if serialLow == "" && branchLow == "" {
+		return cleanDir
+	}
+
+	matchesBranchOrPath := func(br, pathStr string) bool {
+		brLow := strings.ToLower(strings.TrimSpace(br))
+		if branchLow != "" && brLow == branchLow {
+			return true
+		}
+		if serialLow != "" {
+			if brLow != "" && (strings.Contains(brLow, serialLow) || (len(serialCompact) >= 5 && strings.Contains(strings.ReplaceAll(brLow, "-", ""), serialCompact))) {
+				return true
+			}
+			baseLow := strings.ToLower(filepath.Base(strings.TrimSpace(pathStr)))
+			if baseLow != "" && (strings.Contains(baseLow, serialLow) || (len(serialCompact) >= 5 && strings.Contains(strings.ReplaceAll(baseLow, "-", ""), serialCompact))) {
+				return true
+			}
+		}
+		return false
+	}
+
+	wCtx, wCancel := gitOpsTimeoutCtx(ctx, 3*time.Second)
+	defer wCancel()
+	if curBr, err := gitOpsRun(wCtx, cleanDir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		if matchesBranchOrPath(curBr, cleanDir) {
+			return cleanDir
+		}
+	}
+
+	wtOut, err := gitOpsRun(wCtx, cleanDir, "worktree", "list", "--porcelain")
+	if err != nil || strings.TrimSpace(wtOut) == "" {
+		return cleanDir
+	}
+	var curPath, curBranch string
+	checkEntry := func() string {
+		p := strings.TrimSpace(curPath)
+		if p == "" {
+			return ""
+		}
+		if !matchesBranchOrPath(curBranch, p) {
+			return ""
+		}
+		if info, sErr := os.Stat(p); sErr == nil && info.IsDir() {
+			return filepath.Clean(p)
+		}
+		return ""
+	}
+	for _, rawLine := range strings.Split(wtOut, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if line == "" {
+			if hit := checkEntry(); hit != "" {
+				return hit
+			}
+			curPath, curBranch = "", ""
+			continue
+		}
+		if strings.HasPrefix(line, "worktree ") {
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		} else if strings.HasPrefix(line, "branch ") {
+			br := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			curBranch = strings.TrimPrefix(br, "refs/heads/")
+		}
+	}
+	if hit := checkEntry(); hit != "" {
+		return hit
+	}
+	return cleanDir
 }
 
 func gitOpsIsLikelyCommitSHA(s string) bool {
@@ -1861,8 +2002,12 @@ func gitOpsIsLikelyCommitSHA(s string) bool {
 }
 
 func gitOpsIsGenericBranchName(b string) bool {
-	switch strings.ToLower(strings.TrimSpace(b)) {
+	low := strings.ToLower(strings.TrimSpace(b))
+	switch low {
 	case "", "main", "master", "dev", "develop", "development", "test", "staging", "release", "head":
+		return true
+	}
+	if strings.HasPrefix(low, "release/") {
 		return true
 	}
 	return false
@@ -2011,26 +2156,65 @@ func gitOpsFindTaskCommits(ctx context.Context, repoDir string, t *domain.Task) 
 		return nil
 	}
 
-	logOut, err := gitOpsRun(ctx, repoDir, "log", "-n", "40", "--format=%H\t%s")
-	if err != nil || strings.TrimSpace(logOut) == "" {
-		return nil
+	// If repoDir is checked out on a task-specific branch matching serialLow/branchLow,
+	// collect all commits on this branch ahead of main/master (so follow-up fix commits that omit
+	// the ticket serial in their subject are never missed).
+	if curBr, bErr := gitOpsRun(ctx, repoDir, "rev-parse", "--abbrev-ref", "HEAD"); bErr == nil {
+		curBrLow := strings.ToLower(strings.TrimSpace(curBr))
+		serialCompact := strings.ReplaceAll(serialLow, "-", "")
+		onTaskBranch := (branchLow != "" && curBrLow == branchLow) ||
+			(serialLow != "" && (strings.Contains(curBrLow, serialLow) || (len(serialCompact) >= 5 && strings.Contains(strings.ReplaceAll(curBrLow, "-", ""), serialCompact))))
+		if onTaskBranch && !gitOpsIsGenericBranchName(curBrLow) {
+			for _, baseRef := range []string{"origin/main", "main", "origin/master", "master"} {
+				if mb, mbErr := gitOpsRun(ctx, repoDir, "merge-base", baseRef, "HEAD"); mbErr == nil {
+					mb = strings.TrimSpace(mb)
+					if mb != "" {
+						if revOut, rErr := gitOpsRun(ctx, repoDir, "rev-list", "--max-count=12", mb+"..HEAD"); rErr == nil && strings.TrimSpace(revOut) != "" {
+							for _, sha := range strings.Split(strings.TrimSpace(revOut), "\n") {
+								sha = strings.TrimSpace(sha)
+								if sha != "" && !seenFull[sha] {
+									seenFull[sha] = true
+									verified = append(verified, sha)
+								}
+							}
+							break
+						}
+					}
+				}
+			}
+		}
 	}
-	for _, ln := range strings.Split(strings.TrimSpace(logOut), "\n") {
-		parts := strings.SplitN(strings.TrimRight(ln, "\r"), "\t", 2)
-		if len(parts) != 2 {
-			continue
+
+	logOut, err := gitOpsRun(ctx, repoDir, "log", "-n", "40", "--format=%H\t%s")
+	if err == nil && strings.TrimSpace(logOut) != "" {
+		for _, ln := range strings.Split(strings.TrimSpace(logOut), "\n") {
+			parts := strings.SplitN(strings.TrimRight(ln, "\r"), "\t", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			sha := strings.TrimSpace(parts[0])
+			subj := strings.ToLower(strings.TrimSpace(parts[1]))
+			if sha == "" || seenFull[sha] {
+				continue
+			}
+			if (serialLow != "" && strings.Contains(subj, serialLow)) ||
+				(branchLow != "" && strings.Contains(subj, branchLow)) {
+				seenFull[sha] = true
+				verified = append(verified, sha)
+				if len(verified) >= 12 {
+					break
+				}
+			}
 		}
-		sha := strings.TrimSpace(parts[0])
-		subj := strings.ToLower(strings.TrimSpace(parts[1]))
-		if sha == "" || seenFull[sha] {
-			continue
-		}
-		if (serialLow != "" && strings.Contains(subj, serialLow)) ||
-			(branchLow != "" && strings.Contains(subj, branchLow)) {
-			seenFull[sha] = true
-			verified = append(verified, sha)
-			if len(verified) >= 10 {
-				break
+	}
+	if len(verified) == 0 && serialLow != "" {
+		if allOut, aErr := gitOpsRun(ctx, repoDir, "log", "--all", "-n", "12", "-i", "--grep="+serialLow, "--format=%H"); aErr == nil && strings.TrimSpace(allOut) != "" {
+			for _, sha := range strings.Split(strings.TrimSpace(allOut), "\n") {
+				sha = strings.TrimSpace(sha)
+				if sha != "" && !seenFull[sha] {
+					seenFull[sha] = true
+					verified = append(verified, sha)
+				}
 			}
 		}
 	}

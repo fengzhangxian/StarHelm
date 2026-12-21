@@ -4627,7 +4627,7 @@ func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
 		}
 		if op.EntityType == "task" {
 			switch op.Field {
-			case "screen_blob_sha256", "steps_blob_sha256":
+			case "screen_blob_sha256", "steps_blob_sha256", "diffs_blob_sha256":
 				var h string
 				if json.Unmarshal([]byte(op.ValueJSON), &h) == nil {
 					if nh := strings.ToLower(strings.TrimSpace(h)); isValidHex64(nh) {
@@ -4659,6 +4659,7 @@ func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
 			BlobHash         string `json:"blobHash"`
 			ScreenBlobSHA256 string `json:"screenBlobSha256"`
 			StepsBlobSHA256  string `json:"stepsBlobSha256"`
+			DiffsBlobSHA256  string `json:"diffsBlobSha256"`
 			Attachments      []struct {
 				BlobSHA256 string `json:"blobSha256"`
 			} `json:"attachments"`
@@ -4677,6 +4678,9 @@ func collectBlobRefsFromOps(ops []domain.SyncOp, referenced map[string]bool) {
 				referenced[h] = true
 			}
 			if h := strings.ToLower(strings.TrimSpace(ref.StepsBlobSHA256)); h != "" {
+				referenced[h] = true
+			}
+			if h := strings.ToLower(strings.TrimSpace(ref.DiffsBlobSHA256)); h != "" {
 				referenced[h] = true
 			}
 			for _, att := range ref.Attachments {
@@ -5468,14 +5472,23 @@ func (e *Engine) SendRemoteUpdateCommand(ctx context.Context, targetHostID, targ
 	}
 	e.NotifyLocalWrite()
 	if !e.closed.Load() {
-		go func() {
-			if e.closed.Load() {
-				return
-			}
-			flushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			_ = e.FlushPendingOps(flushCtx)
-		}()
+		flushParent := ctx
+		if flushParent == nil {
+			flushParent = context.Background()
+		}
+		flushCtx, cancel := context.WithTimeout(flushParent, 8*time.Second)
+		flushErr := e.FlushPendingOps(flushCtx)
+		cancel()
+		if flushErr != nil && !e.closed.Load() {
+			go func() {
+				if e.closed.Load() {
+					return
+				}
+				retryCtx, retryCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer retryCancel()
+				_ = e.FlushPendingOps(retryCtx)
+			}()
+		}
 	}
 	return cmd, nil
 }
@@ -6667,7 +6680,7 @@ func (e *Engine) reclaimArchivedTaskBlobs(ctx context.Context) int {
 		if isTaskBlobRetentionActive(t, now) {
 			continue
 		}
-		hasRef := strings.TrimSpace(t.ScreenBlobSHA256) != "" || strings.TrimSpace(t.StepsBlobSHA256) != ""
+		hasRef := strings.TrimSpace(t.ScreenBlobSHA256) != "" || strings.TrimSpace(t.StepsBlobSHA256) != "" || strings.TrimSpace(t.DiffsBlobSHA256) != ""
 		if !hasRef {
 			for _, sm := range t.SourceMedia {
 				if strings.TrimSpace(sm.BlobSHA256) != "" {
@@ -6691,6 +6704,10 @@ func (e *Engine) reclaimArchivedTaskBlobs(ctx context.Context) int {
 			}
 			if strings.TrimSpace(cur.StepsBlobSHA256) != "" {
 				cur.StepsBlobSHA256 = ""
+				localChanged = true
+			}
+			if strings.TrimSpace(cur.DiffsBlobSHA256) != "" {
+				cur.DiffsBlobSHA256 = ""
 				localChanged = true
 			}
 			for i := range cur.SourceMedia {

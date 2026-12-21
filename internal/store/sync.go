@@ -1763,7 +1763,7 @@ var knownTaskSyncFields = map[string]bool{
 	"rework_count": true, "rework_history": true, "queued_messages": true,
 	"devops": true, "release": true, "active_checkpoint": true, "split_reviewed": true,
 	"split_review_note": true, "split_ready_prompted": true,
-	"screen_blob_sha256": true, "steps_blob_sha256": true, "created_at": true,
+	"screen_blob_sha256": true, "steps_blob_sha256": true, "diffs_blob_sha256": true, "created_at": true,
 }
 
 func isKnownSyncOpSchema(entityType, entityKey, field string) bool {
@@ -3260,6 +3260,7 @@ func (s *Store) buildTaskFieldOps(
 	emitIfChanged("split_ready_prompted", ot.SplitReadyPrompted, newTask.SplitReadyPrompted, true)
 	emitIfChanged("screen_blob_sha256", ot.ScreenBlobSHA256, newTask.ScreenBlobSHA256, true)
 	emitIfChanged("steps_blob_sha256", ot.StepsBlobSHA256, newTask.StepsBlobSHA256, true)
+	emitIfChanged("diffs_blob_sha256", ot.DiffsBlobSHA256, newTask.DiffsBlobSHA256, true)
 
 	if oldTask == nil && !newTask.CreatedAt.IsZero() {
 		emit("created_at", "set", newTask.CreatedAt.UTC().Format(time.RFC3339Nano))
@@ -6267,6 +6268,9 @@ func mergeDuplicateTaskIntoCanonicalTx(
 	if srcWins("steps_blob_sha256") {
 		merged.StepsBlobSHA256 = t.StepsBlobSHA256
 	}
+	if srcWins("diffs_blob_sha256") {
+		merged.DiffsBlobSHA256 = t.DiffsBlobSHA256
+	}
 	if srcWins("queue_order") {
 		merged.QueueOrder = t.QueueOrder
 	}
@@ -6765,6 +6769,8 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 		_ = json.Unmarshal(rawVal, &t.ScreenBlobSHA256)
 	case op.Field == "steps_blob_sha256":
 		_ = json.Unmarshal(rawVal, &t.StepsBlobSHA256)
+	case op.Field == "diffs_blob_sha256":
+		_ = json.Unmarshal(rawVal, &t.DiffsBlobSHA256)
 	case op.Field == "latest_progress":
 		_ = json.Unmarshal(rawVal, &t.LatestProgress)
 	case op.Field == "scheduled_dispatch_at":
@@ -9918,7 +9924,8 @@ func isBlobHashJSONKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "sha256", "blobsha256", "blob_sha256", "blobhash", "blob_hash", "hash",
 		"contentsha256", "content_sha256", "deltablobsha256", "delta_blob_sha256",
-		"screenblobsha256", "screen_blob_sha256", "stepsblobsha256", "steps_blob_sha256":
+		"screenblobsha256", "screen_blob_sha256", "stepsblobsha256", "steps_blob_sha256",
+		"diffsblobsha256", "diffs_blob_sha256":
 		return true
 	default:
 		return false
@@ -10074,6 +10081,9 @@ func (s *Store) ListReferencedBlobHashes(ctx context.Context) (map[string]bool, 
 				refs[norm] = true
 			}
 			if norm := normalizeExplicitBlobHash(t.StepsBlobSHA256); norm != "" {
+				refs[norm] = true
+			}
+			if norm := normalizeExplicitBlobHash(t.DiffsBlobSHA256); norm != "" {
 				refs[norm] = true
 			}
 			for _, sm := range t.SourceMedia {

@@ -1179,7 +1179,7 @@ func (m *Manager) getOrCreatePeerClient(ctx context.Context) *PeerClient {
 	if len(pub) != ed25519.PublicKeySize || len(priv) != ed25519.PrivateKeySize {
 		return nil
 	}
-	pc := NewPeerClient(pub, priv, &http.Client{Timeout: 35 * time.Second})
+	pc := NewPeerClient(pub, priv, &http.Client{Timeout: 180 * time.Second})
 	if m.nowFn != nil {
 		pc.nowFn = m.nowFn
 	}

@@ -64,6 +64,8 @@ type Scheduler struct {
 	blobHydrateMu         sync.Mutex
 	hydratedScreenSHA     map[string]string
 	hydratedStepsSHA      map[string]string
+	hydratedDiffs         map[string]*hydratedDiffsEntry
+	diffsBlobLastUpload   map[string]time.Time
 	blobFailUntil         map[string]time.Time
 	screenEmitLocks       sync.Map    // taskID -> *sync.Mutex (serializes per-task screen delta & seq emission)
 	splitRetryInFlight    sync.Map    // "parentID:childID" -> struct{} (prevents concurrent double-retry on Yunxiao)
@@ -8402,6 +8404,7 @@ func (s *Scheduler) Snapshot(ctx context.Context) (domain.Snapshot, error) {
 			tasks[i].OrcaResumeCmd = ""
 			tasks[i].ScreenBlobSHA256 = ""
 			tasks[i].StepsBlobSHA256 = ""
+			tasks[i].DiffsBlobSHA256 = ""
 			tasks[i].Steps = nil
 			tasks[i].Attachments = nil
 			if len(tasks[i].Subtasks) > 0 {
