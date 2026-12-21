@@ -4645,6 +4645,10 @@ func (e *Engine) RunOrphanBlobGC(ctx context.Context) error {
 }
 
 func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.Duration, waitIfBusy bool) (bool, error) {
+	return e.runOrphanBlobGCWithOptions(ctx, cutoffAge, waitIfBusy, false)
+}
+
+func (e *Engine) runOrphanBlobGCWithOptions(ctx context.Context, cutoffAge time.Duration, waitIfBusy, manualOverride bool) (bool, error) {
 	if cutoffAge < 0 {
 		cutoffAge = chunkRetentionAge
 	}
@@ -4666,10 +4670,11 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 		}()
 	}
 
-	tok, ok, err := e.AcquireLease(ctx, "worker:blob_gc", "", 2*time.Minute)
+	tok, ok, err := e.acquireLeaseInternal(ctx, "worker:blob_gc", "", 2*time.Minute, manualOverride)
 	if !ok {
 		var held *LeaseHeldError
-		if err == nil || errors.As(err, &held) {
+		var prefErr *LeasePreferredHostError
+		if err == nil || errors.As(err, &held) || (!manualOverride && errors.As(err, &prefErr)) {
 			return false, nil
 		}
 		return false, err
@@ -4686,7 +4691,7 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	maybeRenewLease := func() {
 		leaseMu.Lock()
 		if !leaseLost.Load() && e.nowFn().Sub(lastRenew) > 60*time.Second {
-			if rErr := e.RenewLease(gcCtx, tok, 2*time.Minute); rErr == nil {
+			if rErr := e.renewLeaseInternal(gcCtx, tok, 2*time.Minute, manualOverride); rErr == nil {
 				lastRenew = e.nowFn()
 			} else if isLeaseLostError(rErr) {
 				leaseLost.Store(true)
@@ -5132,7 +5137,7 @@ func (e *Engine) CompactAndGCNow(ctx context.Context) (map[string]any, error) {
 		e.handleMailboxError(ctx, err)
 		return nil, err
 	}
-	gcRan, err := e.runOrphanBlobGCWithCutoff(ctx, 1*time.Hour, true)
+	gcRan, err := e.runOrphanBlobGCWithOptions(ctx, 1*time.Hour, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -5718,6 +5723,10 @@ type cachedRemoteLease struct {
 }
 
 func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, ttl time.Duration) (*domain.SyncLeaseToken, bool, error) {
+	return e.acquireLeaseInternal(ctx, logicalName, runID, ttl, false)
+}
+
+func (e *Engine) acquireLeaseInternal(ctx context.Context, logicalName, runID string, ttl time.Duration, bypassPreferredDefer bool) (*domain.SyncLeaseToken, bool, error) {
 	isWorkerLease := strings.HasPrefix(logicalName, "worker:")
 	isAutoLease := strings.HasPrefix(logicalName, "auto:")
 	e.mu.RLock()
@@ -5738,7 +5747,7 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 	}
 	e.mu.RUnlock()
 
-	if isWorkerLease || isAutoLease {
+	if !bypassPreferredDefer && (isWorkerLease || isAutoLease) {
 		if prefID, deferExec := e.ShouldDeferAutoExecution(ctx, logicalName); deferExec {
 			if isWorkerLease && hasHeld {
 				e.mu.Lock()
@@ -5893,10 +5902,14 @@ func remoteLeaseRecheckAt(logicalName string, now time.Time, expiresAtMs int64, 
 }
 
 func (e *Engine) RenewLease(ctx context.Context, tok *domain.SyncLeaseToken, ttl time.Duration) error {
+	return e.renewLeaseInternal(ctx, tok, ttl, false)
+}
+
+func (e *Engine) renewLeaseInternal(ctx context.Context, tok *domain.SyncLeaseToken, ttl time.Duration, bypassPreferredDefer bool) error {
 	if tok == nil {
 		return nil
 	}
-	if strings.HasPrefix(tok.LogicalName, "worker:") {
+	if !bypassPreferredDefer && strings.HasPrefix(tok.LogicalName, "worker:") {
 		if prefID, deferExec := e.ShouldDeferAutoExecution(ctx, tok.LogicalName); deferExec {
 			baseCtx := ctx
 			if baseCtx == nil {

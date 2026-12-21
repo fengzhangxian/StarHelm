@@ -393,3 +393,30 @@ func TestWave48RevokeMemberAutoClearsPreferredExecHost(t *testing.T) {
 		t.Fatalf("expected persisted SyncPreferredExecHostID cleared after revoke, got %q", cfg.SyncPreferredExecHostID)
 	}
 }
+
+func TestWave48ManualCompactAndGCNowSucceedsOnNonPreferredHost(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+	engA, engB, _, _ := setupWave48TwoDesktopSpace(t, &now)
+	hostB := engB.SelfHostID()
+
+	// Set online hostB as preferred execution host on engA.
+	if _, err := engA.SetPreferredExecHost(ctx, hostB); err != nil {
+		t.Fatalf("SetPreferredExecHost hostB: %v", err)
+	}
+
+	// Background automatic GC on non-preferred engA must quietly defer without returning an error.
+	autoRan, autoErr := engA.runOrphanBlobGCWithCutoff(ctx, 1*time.Hour, true)
+	if autoErr != nil || autoRan {
+		t.Fatalf("expected automatic GC on non-preferred host to quietly defer (ran=false, err=nil), got ran=%v err=%v", autoRan, autoErr)
+	}
+
+	// Explicit manual CompactAndGCNow on non-preferred engA MUST succeed and NOT fail with LeasePreferredHostError!
+	report, err := engA.CompactAndGCNow(ctx)
+	if err != nil {
+		t.Fatalf("expected manual CompactAndGCNow to succeed on non-preferred host, got err=%v", err)
+	}
+	if skipped, _ := report["gcSkipped"].(bool); skipped {
+		t.Fatalf("expected manual CompactAndGCNow to run blob GC rather than skip, got report=%+v", report)
+	}
+}
